@@ -10,15 +10,28 @@ struct QuantShareEntry {
 
 impl QuantShareEntry {
     fn new(rows: usize, k: usize, stream: &Arc<Stream>) -> Self {
+        // Capacity rounds up to a multiple of 128 rows: the mmq kernel's
+        // smem staging reads J (32..128) tokens per tile regardless of the
+        // window's valid row count -- a tail window (e.g. rows=45) must
+        // still back ceil(rows/J)*J rows of reads (masked, but they must
+        // be IN-BOUNDS; the old shared pool was sized min(m,128) and so
+        // was, an exactly-rows buffer is not).
+        let cap = rows.div_ceil(128) * 128;
         Self {
-            gen: 0,
+            // Never matches a live generation: a freshly-allocated entry
+            // must MISS (quantize) on first use -- gen 0 would collide
+            // with the counter's initial value and silently replay the
+            // zero-filled buffers (found via the pp128 fingerprint shift:
+            // layer 0's QKV ran on zeros; MMLU/ppl stayed deceptively
+            // close at 96.8%/1.0065).
+            gen: u64::MAX,
             qs: Arc::new(
-                api::zeros::<u32>(&[rows * k / 4])
+                api::zeros::<u32>(&[cap * k / 4])
                     .sync_on(stream)
                     .expect("quant_share: qs alloc"),
             ),
             ds: Arc::new(
-                api::zeros::<u32>(&[rows * k.div_ceil(32)])
+                api::zeros::<u32>(&[cap * k.div_ceil(32)])
                     .sync_on(stream)
                     .expect("quant_share: ds alloc"),
             ),
@@ -26,19 +39,21 @@ impl QuantShareEntry {
     }
 
     /// Grow to a larger window for the same key (a later forward with a
-    /// bigger final chunk). Forces a re-quantize via gen = 0.
+    /// bigger final chunk). Forces a re-quantize via the never-matching
+    /// sentinel generation.
     fn grow(&mut self, rows: usize, k: usize, stream: &Arc<Stream>) {
+        let cap = rows.div_ceil(128) * 128;
         self.qs = Arc::new(
-            api::zeros::<u32>(&[rows * k / 4])
+            api::zeros::<u32>(&[cap * k / 4])
                 .sync_on(stream)
                 .expect("quant_share: qs grow"),
         );
         self.ds = Arc::new(
-            api::zeros::<u32>(&[rows * k.div_ceil(32)])
+            api::zeros::<u32>(&[cap * k.div_ceil(32)])
                 .sync_on(stream)
                 .expect("quant_share: ds grow"),
         );
-        self.gen = 0;
+        self.gen = u64::MAX;
     }
 }
 
