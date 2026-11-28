@@ -1,3 +1,47 @@
+/// One shared-quantize snapshot buffer pair (see
+/// `CutileGpuModel::quant_share_cache`). `gen` records which group last
+/// quantized into these buffers; a lookup is a hit only when it matches
+/// the current generation.
+struct QuantShareEntry {
+    gen: u64,
+    qs: Arc<Tensor<u32>>,
+    ds: Arc<Tensor<u32>>,
+}
+
+impl QuantShareEntry {
+    fn new(rows: usize, k: usize, stream: &Arc<Stream>) -> Self {
+        Self {
+            gen: 0,
+            qs: Arc::new(
+                api::zeros::<u32>(&[rows * k / 4])
+                    .sync_on(stream)
+                    .expect("quant_share: qs alloc"),
+            ),
+            ds: Arc::new(
+                api::zeros::<u32>(&[rows * k.div_ceil(32)])
+                    .sync_on(stream)
+                    .expect("quant_share: ds alloc"),
+            ),
+        }
+    }
+
+    /// Grow to a larger window for the same key (a later forward with a
+    /// bigger final chunk). Forces a re-quantize via gen = 0.
+    fn grow(&mut self, rows: usize, k: usize, stream: &Arc<Stream>) {
+        self.qs = Arc::new(
+            api::zeros::<u32>(&[rows * k / 4])
+                .sync_on(stream)
+                .expect("quant_share: qs grow"),
+        );
+        self.ds = Arc::new(
+            api::zeros::<u32>(&[rows * k.div_ceil(32)])
+                .sync_on(stream)
+                .expect("quant_share: ds grow"),
+        );
+        self.gen = 0;
+    }
+}
+
 /// Fused GPU forward pass for the transformer.
 ///
 /// All projection weight matrices are dequantized once at load time and uploaded to the GPU.
@@ -899,13 +943,21 @@ pub struct CutileGpuModel {
     /// group and reused by the sibling projections. Off everywhere else --
     /// no other call site can consult the cache.
     quant_share_active: Cell<bool>,
-    /// Quantized activations for the current shared-quantize group, keyed
-    /// (activation device ptr, row-window offset, k). Entries are only
-    /// valid while `quant_share_active` is true (the prefill loop clears
-    /// the map at every group boundary), so a reused norm scratch buffer
-    /// can never produce a stale hit.
-    quant_share_cache:
-        RefCell<HashMap<(usize, usize, usize), (Arc<Tensor<u32>>, Arc<Tensor<u32>>)>>,
+    /// Generation counter, bumped at every group boundary. An entry is a
+    /// cache HIT only within the group that quantized it -- the norm
+    /// scratch buffers are reused across layers/chunks, so pointer-keyed
+    /// entries must not survive past their group.
+    quant_share_gen: Cell<u64>,
+    /// Per-key Q8_1 snapshot buffers for the shared-quantize groups, keyed
+    /// (activation device ptr, row-window offset, k). Each key owns
+    /// DEDICATED buffers (2026-11-28 bug fix: the first version replayed
+    /// the shared pooled x_qs/x_ds, which a multi-window projection
+    /// (m > 128) overwrites before the siblings replay their earlier
+    /// windows -- corruption that grew with window count; pp128 was
+    /// byte-identical, MMLU/ppl were not). Buffers are reused across
+    /// groups keyed by (ptr, row, k): stream-ordered safe (single stream,
+    /// program order), re-quantized whenever the generation mismatches.
+    quant_share_cache: RefCell<HashMap<(usize, usize, usize), QuantShareEntry>>,
 
     // -- Multi-stream QKV concurrency ------------------------------------------
     //
@@ -2923,6 +2975,7 @@ impl CutileGpuModel {
             prefill_last_key: RefCell::new(None),
             prefill_last_row: RefCell::new(None),
             quant_share_active: Cell::new(false),
+            quant_share_gen: Cell::new(0),
             quant_share_cache: RefCell::new(HashMap::new()),
             greedy_argmax,
             greedy_out,
@@ -3388,6 +3441,7 @@ impl CutileGpuModel {
             prefill_last_key: RefCell::new(None),
             prefill_last_row: RefCell::new(None),
             quant_share_active: Cell::new(false),
+            quant_share_gen: Cell::new(0),
             quant_share_cache: RefCell::new(HashMap::new()),
             greedy_argmax,
             greedy_out,
@@ -6649,37 +6703,49 @@ impl CutileGpuModel {
                     // _prequant entry points (same kernel, same operands --
                     // byte-identical outputs). Scoped by
                     // `quant_share_active`, set only around the two call
-                    // groups in the prefill layer loop; every other path
-                    // quantizes per call exactly as before.
+                    // groups in the prefill layer loop. Each key owns
+                    // DEDICATED buffers (never the shared pooled x_qs --
+                    // see the struct doc for the multi-window aliasing bug
+                    // this avoids), reused across groups stream-ordered and
+                    // re-quantized when the generation mismatches.
                     let share = self.quant_share_active.get();
-                    let key = (
-                        a.device_pointer().cu_deviceptr() as usize,
-                        row,
-                        k,
-                    );
-                    let cached = if share {
-                        self.quant_share_cache.borrow().get(&key).cloned()
-                    } else {
-                        None
-                    };
-                    let (qs_use, ds_use) = match cached {
-                        Some(pair) => pair,
-                        None => {
+                    let (qs_use, ds_use) = if share {
+                        let key = (
+                            a.device_pointer().cu_deviceptr() as usize,
+                            row,
+                            k,
+                        );
+                        let gen = self.quant_share_gen.get();
+                        let mut cache = self.quant_share_cache.borrow_mut();
+                        let entry = cache
+                            .entry(key)
+                            .or_insert_with(|| QuantShareEntry::new(rows, k, &stream));
+                        if entry.qs.size() < rows * k / 4 || entry.ds.size() < rows * k.div_ceil(32)
+                        {
+                            entry.grow(rows, k, &stream);
+                        }
+                        if entry.gen != gen {
                             oxide
-                                .quantize_q8_1_window(a, row, &x_qs, &x_ds, rows, k)
+                                .quantize_q8_1_window(a, row, &entry.qs, &entry.ds, rows, k)
                                 .unwrap_or_else(|e| {
                                     panic!(
                                         "q4k prefill quantize {weight_name} rows {row}..{}: {e}",
                                         row + rows
                                     )
                                 });
-                            if share {
-                                self.quant_share_cache
-                                    .borrow_mut()
-                                    .insert(key, (x_qs.clone(), x_ds.clone()));
-                            }
-                            (x_qs.clone(), x_ds.clone())
+                            entry.gen = gen;
                         }
+                        (entry.qs.clone(), entry.ds.clone())
+                    } else {
+                        oxide
+                            .quantize_q8_1_window(a, row, &x_qs, &x_ds, rows, k)
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "q4k prefill quantize {weight_name} rows {row}..{}: {e}",
+                                    row + rows
+                                )
+                            });
+                        (x_qs.clone(), x_ds.clone())
                     };
                     if splits > 1 {
                         let partials = {
@@ -8767,7 +8833,7 @@ impl CutileGpuModel {
                 let k_dev = self.gemm_any_d2d_slot(&normed_dev, k_w_name, seq_len, SLOT_K);
                 let v_dev = self.gemm_any_d2d_slot(&normed_dev, v_w_name, seq_len, SLOT_V);
                 self.quant_share_active.set(false);
-                self.quant_share_cache.borrow_mut().clear();
+                self.quant_share_gen.set(self.quant_share_gen.get() + 1);
                 // QKV biases (Qwen2/Phi) -- this prefill path bypasses
                 // dispatch_qkv_multistream, so apply here (before rope).
                 let bias_of =
@@ -9238,7 +9304,7 @@ impl CutileGpuModel {
                     (act, Some(up_dev))
                 };
                 self.quant_share_active.set(false);
-                self.quant_share_cache.borrow_mut().clear();
+                self.quant_share_gen.set(self.quant_share_gen.get() + 1);
                 if self.debug_nan_trace {
                     self.nan_report(&format!("L{layer} post-attn-hidden"), &hidden_dev);
                     self.nan_report(&format!("L{layer} post-attn-norm"), &normed2_dev);
