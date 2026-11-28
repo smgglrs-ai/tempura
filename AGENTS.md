@@ -138,6 +138,9 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   On fishtank, large/new model downloads go to **`/data/models`** (3.7TB
   NVMe mount; it holds Bonsai-27B-gguf, BF16 conversions, mmproj files) —
   reference its paths directly; the home cache stays valid for reads.
+  NEVER stage models (or other multi-GB files) in `/tmp` on fishtank:
+  `/tmp` is tmpfs (RAM-backed) — a model copied there consumes host
+  memory directly and can OOM the box.
 
 - **server/** (`tempura-server`, ~4.2k lines, library) — Axum. OpenAI-compatible:
   `/v1/chat/completions` (SSE streaming, `stream_options.include_usage`,
