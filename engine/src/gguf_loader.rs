@@ -882,7 +882,7 @@ fn split_fused_ffn_up(
     ])
 }
 
-fn map_gguf_name(gguf_name: &str) -> Option<String> {
+fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
     match gguf_name {
         "token_embd.weight" => return Some("model.embed_tokens.weight".into()),
         "output_norm.weight" => return Some("model.norm.weight".into()),
@@ -927,7 +927,18 @@ fn map_gguf_name(gguf_name: &str) -> Option<String> {
             // FFN output norm unloaded entirely (Gemma-2-9B probe corr 0.35).
             // NOTE: olmo2-style arches that use post_attention_norm as a
             // Llama-style pre-FFN norm would need their own mapping.
-            "post_attention_norm.weight" => "self_attn.post_attention_norm.weight",
+            // Gemma-2 maps post_attention_norm to the attention-OUTPUT norm
+            // (applied before the residual add). The qwen35-family hybrids
+            // (qwen35/qwen35moe/qwen3next -- Qwen3.5/3.6/3.8, PrismML Bonsai)
+            // use it as a LLAMA-STYLE pre-FFN norm (llama.cpp qwen35.cpp:
+            // attn -> residual -> attn_post_norm -> FFN).
+            "post_attention_norm.weight" => {
+                if matches!(arch, "qwen35" | "qwen35moe" | "qwen3next") {
+                    "post_attention_layernorm.weight"
+                } else {
+                    "self_attn.post_attention_norm.weight"
+                }
+            }
             "post_ffw_norm.weight" => "mlp.post_ffw_norm.weight",
             "ssm_in.weight" => "ssm.in_proj.weight",
             "ssm_out.weight" => "ssm.out_proj.weight",
@@ -1239,7 +1250,12 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
     //   deepseek2, chatglm, glm4, granite, smollm3, ernie4.5, mistral3/4.
     // NEOX (split pairs (i, i+n/2)): qwen*, phi*, gemma*, falcon, gptneox,
     //   starcoder2, olmo2, plamo, stablelm, bitnet (also forced below).
-    // Qwen3.5/3.6 use IMROPE (interleaved multi-rope) = adjacent-pair RoPE.
+    // Qwen3.5/3.6/3.8 use IMROPE -- llama.cpp runs it through the SAME
+    // split-half rotate_pairs as NEOX (ggml-cpu/ops.cpp: MROPE|IMROPE ->
+    // rotate_pairs(n_dims, n_dims/2)) over the first rope.dimension_count
+    // channels, rest passed through (verified against llama.cpp 786da859,
+    // Qwen3.8-27B, 2026-11-28: the old "adjacent-pair" note was wrong --
+    // one of the reasons the first hybrid attempt failed).
     let rope_type = if matches!(
         arch,
         "llama"
@@ -1262,8 +1278,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             | "ernie45moe"
             | "mistral3"
             | "mistral4"
-    ) || ((arch == "qwen35" || arch == "qwen35moe") && !is_bitnet)
-    {
+    ) {
         crate::config::RopeType::Norm
     } else {
         crate::config::RopeType::Neox
@@ -1575,6 +1590,13 @@ impl GgufLoader {
         Ok(loader)
     }
 
+    fn arch_name(&self) -> &str {
+        self.metadata
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("llama")
+    }
+
     pub fn from_file_quantized(path: &Path) -> Result<Self, LoadError> {
         let file = std::fs::File::open(path)?;
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
@@ -1609,6 +1631,10 @@ impl GgufLoader {
             let value = read_metadata_value(data, &mut offset, value_type)?;
             metadata.insert(key, value);
         }
+        let arch = metadata
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("llama");
 
         let mut tensor_infos = Vec::with_capacity(tensor_count);
         for _ in 0..tensor_count {
@@ -1712,7 +1738,8 @@ impl GgufLoader {
 
             let tensor_data = &data[abs_offset..abs_offset + byte_size];
             let ne = num_elements as usize;
-            let mapped_name = map_gguf_name(&tv.name).unwrap_or_else(|| tv.name.clone());
+            let mapped_name =
+                map_gguf_name(&tv.name, arch).unwrap_or_else(|| tv.name.clone());
 
             let is_quantized =
                 !matches!(tv.dtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
@@ -1936,6 +1963,10 @@ impl GgufLoader {
             let value = read_metadata_value(data, &mut offset, value_type)?;
             metadata.insert(key, value);
         }
+        let arch = metadata
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("llama");
 
         let mut tensor_infos = Vec::with_capacity(tensor_count);
         for _ in 0..tensor_count {
@@ -2036,7 +2067,8 @@ impl GgufLoader {
                 | GgmlType::Q1_0 => vec![0.0f32; ne],
             };
 
-            let mapped_name = map_gguf_name(&info.name).unwrap_or_else(|| info.name.clone());
+            let mapped_name =
+                map_gguf_name(&info.name, arch).unwrap_or_else(|| info.name.clone());
             raw_tensors.insert(mapped_name.clone(), tensor_data.to_vec());
             tensor_dtypes.insert(mapped_name.clone(), info.dtype);
             tensors.insert(mapped_name, floats);
@@ -2079,6 +2111,11 @@ impl GgufLoader {
 
 impl GgufLoader {
     pub fn to_quantized_weights(self) -> crate::weights::QuantizedWeights {
+        let arch = self
+            .metadata
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("llama");
         let q2_shapes = self.q2_tensor_shapes();
         let q4k_shapes = self.q4k_tensor_shapes();
         let q6k_shapes = self.q6k_tensor_shapes();
@@ -2086,7 +2123,7 @@ impl GgufLoader {
         let mut f32_tensors = HashMap::new();
 
         for (name, dtype) in &self.tensor_dtypes {
-            let key = map_gguf_name(name).unwrap_or_else(|| name.clone());
+            let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
             if let Some(f32_data) = self.tensors.get(name) {
                 f32_tensors.insert(key, f32_data.clone());
             } else if let Some(raw) = self.raw_tensors.get(name) {
@@ -2098,7 +2135,7 @@ impl GgufLoader {
         }
 
         for (name, data) in &self.f16_raw_tensors {
-            let key = map_gguf_name(name).unwrap_or_else(|| name.clone());
+            let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
             f32_tensors.entry(key).or_insert_with(|| {
                 let count = data.len() / 2;
                 (0..count)
@@ -2125,7 +2162,7 @@ impl GgufLoader {
 
         if let Some(mmap) = self.mmap {
             for (name, &(off, len, dtype)) in &self.mmap_ranges {
-                let key = map_gguf_name(name).unwrap_or_else(|| name.clone());
+                let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
                 match dtype {
                     GgmlType::TQ1_0 | GgmlType::TL1 => {
                         qw.register_mmap_i2s(key, off, len);
@@ -2151,7 +2188,7 @@ impl GgufLoader {
             qw.set_mmap(mmap);
         } else {
             for (name, data) in &self.f16_raw_tensors {
-                let key = map_gguf_name(name).unwrap_or_else(|| name.clone());
+                let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
                 qw.insert_f16(key, data.clone());
             }
         }
@@ -2201,11 +2238,12 @@ impl GgufLoader {
 
     pub fn q4k_tensor_shapes(&self) -> HashMap<String, (usize, usize)> {
         let mut shapes = HashMap::new();
+        let arch = self.arch_name();
         for (name, &(_, _, dtype)) in &self.mmap_ranges {
             if dtype == GgmlType::Q4K {
                 if let Some(dims) = self.raw_tensor_dims.get(name) {
                     if dims.len() >= 2 {
-                        let key = map_gguf_name(name).unwrap_or_else(|| name.clone());
+                        let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
                         shapes.insert(key, (dims[1] as usize, dims[0] as usize));
                     }
                 }
@@ -2215,7 +2253,7 @@ impl GgufLoader {
             if *dtype == GgmlType::Q4K && !self.mmap_ranges.contains_key(name.as_str()) {
                 if let Some(dims) = self.raw_tensor_dims.get(name) {
                     if dims.len() >= 2 {
-                        let key = map_gguf_name(name).unwrap_or_else(|| name.clone());
+                        let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
                         shapes.insert(key, (dims[1] as usize, dims[0] as usize));
                     }
                 }
@@ -2226,11 +2264,12 @@ impl GgufLoader {
 
     pub fn q6k_tensor_shapes(&self) -> HashMap<String, (usize, usize)> {
         let mut shapes = HashMap::new();
+        let arch = self.arch_name();
         for (name, &(_, _, dtype)) in &self.mmap_ranges {
             if dtype == GgmlType::Q6K {
                 if let Some(dims) = self.raw_tensor_dims.get(name) {
                     if dims.len() >= 2 {
-                        let key = map_gguf_name(name).unwrap_or_else(|| name.clone());
+                        let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
                         shapes.insert(key, (dims[1] as usize, dims[0] as usize));
                     }
                 }
@@ -2240,7 +2279,7 @@ impl GgufLoader {
             if *dtype == GgmlType::Q6K && !self.mmap_ranges.contains_key(name.as_str()) {
                 if let Some(dims) = self.raw_tensor_dims.get(name) {
                     if dims.len() >= 2 {
-                        let key = map_gguf_name(name).unwrap_or_else(|| name.clone());
+                        let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
                         shapes.insert(key, (dims[1] as usize, dims[0] as usize));
                     }
                 }
@@ -2251,6 +2290,7 @@ impl GgufLoader {
 
     pub fn q2_tensor_shapes(&self) -> HashMap<String, (usize, usize)> {
         let mut shapes = HashMap::new();
+        let arch = self.arch_name();
         let mut q2_count = 0usize;
         for (name, &(_, _, dtype)) in &self.mmap_ranges {
             if dtype == GgmlType::Q2_0 {
@@ -2427,55 +2467,55 @@ mod tests {
     #[test]
     fn test_map_gguf_name() {
         assert_eq!(
-            map_gguf_name("token_embd.weight"),
+            map_gguf_name("token_embd.weight", "llama"),
             Some("model.embed_tokens.weight".into())
         );
         assert_eq!(
-            map_gguf_name("output_norm.weight"),
+            map_gguf_name("output_norm.weight", "llama"),
             Some("model.norm.weight".into())
         );
         assert_eq!(
-            map_gguf_name("output.weight"),
+            map_gguf_name("output.weight", "llama"),
             Some("lm_head.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.0.attn_norm.weight"),
+            map_gguf_name("blk.0.attn_norm.weight", "llama"),
             Some("model.layers.0.input_layernorm.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.5.ffn_norm.weight"),
+            map_gguf_name("blk.5.ffn_norm.weight", "llama"),
             Some("model.layers.5.post_attention_layernorm.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.12.attn_q.weight"),
+            map_gguf_name("blk.12.attn_q.weight", "llama"),
             Some("model.layers.12.self_attn.q_proj.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.3.attn_k.weight"),
+            map_gguf_name("blk.3.attn_k.weight", "llama"),
             Some("model.layers.3.self_attn.k_proj.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.3.attn_v.weight"),
+            map_gguf_name("blk.3.attn_v.weight", "llama"),
             Some("model.layers.3.self_attn.v_proj.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.3.attn_output.weight"),
+            map_gguf_name("blk.3.attn_output.weight", "llama"),
             Some("model.layers.3.self_attn.o_proj.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.7.ffn_gate.weight"),
+            map_gguf_name("blk.7.ffn_gate.weight", "llama"),
             Some("model.layers.7.mlp.gate_proj.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.7.ffn_up.weight"),
+            map_gguf_name("blk.7.ffn_up.weight", "llama"),
             Some("model.layers.7.mlp.up_proj.weight".into())
         );
         assert_eq!(
-            map_gguf_name("blk.7.ffn_down.weight"),
+            map_gguf_name("blk.7.ffn_down.weight", "llama"),
             Some("model.layers.7.mlp.down_proj.weight".into())
         );
-        assert_eq!(map_gguf_name("blk.0.unknown.weight"), None);
-        assert_eq!(map_gguf_name("some_random_tensor"), None);
+        assert_eq!(map_gguf_name("blk.0.unknown.weight", "llama"), None);
+        assert_eq!(map_gguf_name("some_random_tensor", "llama"), None);
     }
 
     #[test]

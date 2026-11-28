@@ -1591,7 +1591,12 @@ where
             == crate::config::RopeType::Norm
             || std::env::var("TEMPURA_DETERMINISTIC").is_ok()
         {
-            let mut rope = tempura_kernels::rope::CpuRoPEUnified::new(rope_mode, head_dim);
+            // n_dims must match the buffer the partial-RoPE paths hand us:
+            // qwen35-family partial rope compacts to rope_dim-wide heads
+            // (found via Qwen3.5-0.8B: Unified built with head_dim=256
+            // indexed past the rope_dim=64 q_rope buffer).
+            let rope_n_dims = cfg.rope_dim.unwrap_or(head_dim);
+            let mut rope = tempura_kernels::rope::CpuRoPEUnified::new(rope_mode, rope_n_dims);
             rope.attn_factor = cfg.rope_attn_factor;
             if let Some(ref arc_cache) = self.rope_cache {
                 rope.precomputed = Some(arc_cache.clone());
