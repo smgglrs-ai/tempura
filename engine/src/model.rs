@@ -5022,6 +5022,24 @@ where
                         rope_d,
                         scale,
                     );
+                    if std::env::var("TEMPURA_MLA_DUMP").is_ok() && layer == 0 {
+                        let dump = |name: &str, d: &[f32]| {
+                            std::fs::write(
+                                format!("/tmp/mla-dump-{name}.bin"),
+                                d.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                            )
+                            .unwrap();
+                        };
+                        dump("q_full", &q_full);
+                        dump("kv_a", &{
+                            // recompute kv_a pre-norm for the dump: reuse k_rows
+                            // is post-norm; dump the normed latent + k_pe rows
+                            k_rows.clone()
+                        });
+                        dump("q_abs", &q_abs);
+                        dump("attn_latent", &attn_latent);
+                        eprintln!("[MLA DUMP] layer 0 tensors written to /tmp/mla-dump-*.bin");
+                    }
 
                     // up-project per head through attn_v_b ([v_head][kv_lora]):
                     // head output is [seq][v_head], scattered token-major into
@@ -5081,6 +5099,16 @@ where
                     }
 
                     o_proj[..seq_len * h].fill(0.0);
+                    if std::env::var("TEMPURA_MLA_DUMP").is_ok() && layer == 0 {
+                        std::fs::write(
+                            "/tmp/mla-dump-attn_out_m.bin",
+                            attn_out_m
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .collect::<Vec<u8>>(),
+                        )
+                        .unwrap();
+                    }
                     qmm(
                         None,
                         &attn_out_m,
