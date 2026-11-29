@@ -84,14 +84,17 @@ correct; Llama-3.1-8B Q4_K_M has zero Q5_0/Q5_1 tensors).
   F16 GGUF (probe logits EXACT to 3 decimals). numpy on the Q4 file
   (gguf-py dequant): probe top5 matches the reference within Q4 noise.
 - ppl GATE (WikiText-2, n_ctx 512, llama.cpp scoring convention,
-  TEMPURA_PPL_CHUNKS=8 = 2040 tokens): tempura CPU 7.3483 vs
+  TEMPURA_PPL_CHUNKS=8 = 2040 tokens): pre-merge branch 7.3483; the
+  MERGED tree (after adopting main's legacy-quant dequant) 7.3119 vs
   llama-perplexity 7.2916 (their checkout @ 418f905, same GGUF, same
-  corpus, -ngl 0) = ratio **1.0078** — PASS (gate 1.10, family-matrix
-  pattern). 16-chunk run recorded below when finished. 0 NaN steps.
+  corpus, -ngl 0) = ratio **1.0028** — PASS (gate 1.10, family-matrix
+  pattern). 0 NaN steps.
 - Llama-3.1-8B regression (the loader is shared code): 2-chunk ppl
   tempura 5.6997 vs llama 5.4375 (ratio 1.048 — within the 2-chunk
   noise band, llama's own CI is +/-0.58; the file has NO Q5_0/Q5_1
-  tensors so the dequant fix cannot touch it); 8-chunk run in flight.
+  tensors so the dequant fix cannot touch it). The merged tree's full
+  engine suite (264 tests incl. main's gemma4/longtail additions) is
+  green.
 - Tokenizer note: tempura's tokenization of wiki.test.raw matches
   llama-tokenize EXACTLY for the first 118,560 tokens then diverges
   (one token count difference over 305k — some unicode edge case in
