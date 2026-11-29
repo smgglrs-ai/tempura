@@ -11012,9 +11012,9 @@ impl CutileGpuModel {
                     stream,
                 )
                 .expect("MLA GPU: q_pe scatter failed");
-                *ms.q_attn_buf.borrow_mut() = Some(q_attn.clone());
             }
-            let q_attn = ms.q_attn_buf.borrow().clone().unwrap();
+            *ms.q_attn_buf.borrow_mut() = Some(q_attn.clone());
+            let q_attn = q_attn.clone();
 
             // -- append the latent rows (K and V) and attend ------------------
             gpu_kv_cache
@@ -11084,9 +11084,9 @@ impl CutileGpuModel {
                     stream,
                 )
                 .expect("MLA GPU: v_b scatter failed");
-                *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
             }
-            let attn_out = ms.attn_out_buf.borrow().clone().unwrap();
+            *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
+            let attn_out = attn_out.clone();
 
             // -- o_proj + residual --------------------------------------------
             let o_dev = self.mla_gemm(
