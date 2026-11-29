@@ -7955,6 +7955,13 @@ where
         session.position += seq_len;
 
         let mut final_normed = hidden.clone();
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            let mut f = std::fs::File::create("/tmp/tempura_cpu_final_hidden.bin").unwrap();
+            for &v in &hidden[(seq_len - 1) * h..seq_len * h] {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
         let final_norm_w = qweights.get_f32("model.norm.weight").unwrap();
         if let Some(ref ln) = layernorm {
             let final_norm_b = qweights.get_f32("model.norm.bias");
