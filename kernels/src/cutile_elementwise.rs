@@ -538,7 +538,7 @@ pub fn pad_blocks_dev(
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: tensors are re-Arc'd from the launch return; accessed only
     // after subsequent stream ops.
-    let (dst_out, _src) = unsafe {
+    let launched = unsafe {
         kernels::cutile_pad_blocks(
             dst_part,
             src.clone(),
@@ -549,6 +549,7 @@ pub fn pad_blocks_dev(
         .async_on(stream)
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
+    let dst_out = launched.0;
     Ok(Arc::new(dst_out.unpartition()))
 }
 
@@ -578,7 +579,7 @@ pub fn gather_blocks_dev(
     };
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: see pad_blocks_dev.
-    let (dst_out, _src) = unsafe {
+    let launched = unsafe {
         kernels::cutile_gather_blocks(
             dst_part,
             src.clone(),
@@ -589,6 +590,7 @@ pub fn gather_blocks_dev(
         .async_on(stream)
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
+    let dst_out = launched.0;
     Ok(Arc::new(dst_out.unpartition()))
 }
 
@@ -618,7 +620,7 @@ pub fn gather_cols_dev(
     };
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: see pad_blocks_dev.
-    let (dst_out, _src) = unsafe {
+    let launched = unsafe {
         kernels::cutile_gather_cols(
             dst_part,
             src.clone(),
@@ -629,6 +631,7 @@ pub fn gather_cols_dev(
         .async_on(stream)
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
+    let dst_out = launched.0;
     Ok(Arc::new(dst_out.unpartition()))
 }
 
@@ -662,12 +665,13 @@ pub fn scale_dev(
     };
     let dst_part = dst_tensor.partition([CAST_B]);
     // SAFETY: see pad_blocks_dev.
-    let (dst_out, _src) = unsafe {
+    let launched = unsafe {
         kernels::cutile_scale(dst_part, src.clone(), s)
             .generics(vec![CAST_B.to_string()])
             .async_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
+    let dst_out = launched.0;
     Ok(Arc::new(dst_out.unpartition()))
 }
 
