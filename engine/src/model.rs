@@ -13767,6 +13767,7 @@ mod tests {
         cfg.num_attention_heads = 4;
         cfg.num_kv_heads = 2;
         cfg.vocab_size = 512;
+        cfg.max_seq_len = 1024;
         cfg.head_dim = 256; // FULL-attention head dim
         cfg.intermediate_size = 512;
         cfg.gemma4.as_mut().unwrap().head_dim_swa = 128;
