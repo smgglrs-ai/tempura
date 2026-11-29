@@ -11389,6 +11389,12 @@ impl CutileGpuModel {
             }
             if mla_trace {
                 self.nan_report(&format!("mla L{layer} post-ffn hidden"), &hidden_dev);
+                let h = self.download_device_tensor(&Self::mla_flat(&hidden_dev));
+                let last = &h[(seq_len - 1) * h_pad..seq_len * h_pad];
+                eprintln!(
+                    "[MLA GPU L{layer:02}] post-ffn last-tok norm={:.4}",
+                    last.iter().map(|v| v * v).sum::<f32>().sqrt()
+                );
             }
         }
 
