@@ -1803,8 +1803,14 @@ impl CutileGpuModel {
                     for l in 0..16usize {
                         gmax = gmax.max(vals[g * 16 + l].abs());
                     }
+                    // CEIL, not nearest: a nearest-rounded sc can leave a
+                    // group's values outside the +/-31 code range, and the
+                    // clamped encode then CLIPS them (found on the real
+                    // V2-Lite expert downs: outlier blocks produced ~12%
+                    // output errors).  ceil guarantees no clipping at a
+                    // slightly coarser step for small groups.
                     let sc = if d > 0.0 {
-                        (gmax / (31.0 * d)).round().clamp(1.0, 127.0) as i8
+                        (gmax / (31.0 * d)).ceil().clamp(1.0, 127.0) as i8
                     } else {
                         1
                     };
