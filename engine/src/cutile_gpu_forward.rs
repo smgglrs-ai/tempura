@@ -2103,6 +2103,12 @@ impl CutileGpuModel {
     ///
     /// Only layer 0 weights are exercised -- all layers share the same shapes.
     fn warmup_gemms(&self) {
+        // Gemma-4: per-layer shapes (dual head dims, per-layer FFN widths)
+        // do not fit the fixed dummy activations here -- skip; the eager
+        // forward JIT-compiles on first use (one slow first chunk).
+        if self.config.gemma4.is_some() {
+            return;
+        }
         let dummy_h = self.to_device(&vec![0.0f32; self.h_pad], 1, self.h_pad);
         let dummy_q = self.to_device(&vec![0.0f32; self.q_pad], 1, self.q_pad);
         let dummy_inter = self.to_device(&vec![0.0f32; self.inter_pad], 1, self.inter_pad);
