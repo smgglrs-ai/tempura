@@ -1093,6 +1093,148 @@ impl CutileRoPE {
         Ok(z_arc)
     }
 
+    /// Gemma-4 RoPE with a pair-count freeze: identical to
+    /// [`Self::forward_device_scratch`] except the cos/sin tables hold the
+    /// identity (freq 0 -> cos 1, sin 0) for every pair `d >= freeze_pairs`
+    /// -- the ggml rope_freqs 1e30-factor freeze, expressed as a pair-count
+    /// cutoff (Gemma-4 full-attention layers: partial NEOX over the first
+    /// `rot_pairs_full` pairs of the head_dim/2 split-half pairing).
+    ///
+    /// SCRATCH CONSTRAINT: the cos/sin cache is keyed by (theta, positions)
+    /// only -- a scratch used here with a given theta must never be reused
+    /// by another freeze value at the same theta (the Gemma-4 forward keeps
+    /// one scratch per layer class: SWA theta 10000 unfrozen, full theta
+    /// 1e6 frozen at rot_pairs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_device_scratch_freeze(
+        &self,
+        x_dev: &Arc<Tensor<f32>>,
+        positions: &[u32],
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        theta: f32,
+        freeze_pairs: usize,
+        scratch: &mut RopeScratch,
+        stream: &Arc<Stream>,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let num_sh = seq_len * n_heads;
+        if scratch.head_dim != head_dim {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_device_scratch_freeze: scratch head_dim {} != {head_dim} \
+                 (keep one scratch per Gemma-4 layer class)",
+                scratch.head_dim
+            )));
+        }
+        if !head_dim.is_multiple_of(2) {
+            return Err(KernelError::InvalidConfig(format!(
+                "head_dim must be even, got {head_dim}"
+            )));
+        }
+        let half = head_dim / 2;
+        let freeze = freeze_pairs.min(half);
+
+        scratch.ensure_capacity(num_sh, stream)?;
+
+        // cos/sin cache -- same contract as forward_device_scratch (the
+        // freeze is folded into the freq table, constant per scratch user).
+        let cs_hit = scratch.cs_theta == theta
+            && scratch.cs_positions.as_slice() == positions
+            && scratch.cos_t.is_some()
+            && scratch.sin_t.is_some();
+        let (cos_t, sin_t) = if cs_hit {
+            (
+                scratch.cos_t.clone().unwrap(),
+                scratch.sin_t.clone().unwrap(),
+            )
+        } else {
+            let mut freqs = vec![0.0f32; seq_len * half];
+            for s in 0..seq_len {
+                let pos = positions[s] as f32;
+                for d in 0..half {
+                    // Frozen tail: freq 0 -> cos 1, sin 0 (identity pair).
+                    freqs[s * half + d] = if d < freeze {
+                        pos / theta.powf(2.0 * d as f32 / head_dim as f32)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            let mut cos_exp = vec![0.0f32; num_sh * half];
+            let mut sin_exp = vec![0.0f32; num_sh * half];
+            for s in 0..seq_len {
+                for h in 0..n_heads {
+                    let sh = s * n_heads + h;
+                    for d in 0..half {
+                        let f = freqs[s * half + d];
+                        cos_exp[sh * half + d] = f.cos() * self.mscale;
+                        sin_exp[sh * half + d] = f.sin() * self.mscale;
+                    }
+                }
+            }
+            let upload_vec = |v: Vec<f32>| -> Result<Arc<Tensor<f32>>> {
+                Ok(api::copy_host_vec_to_device(&Arc::new(v))
+                    .sync_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                    .into())
+            };
+            let cos_t = upload_vec(cos_exp)?;
+            let sin_t = upload_vec(sin_exp)?;
+            scratch.cs_theta = theta;
+            scratch.cs_positions = positions.to_vec();
+            (cos_t, sin_t)
+        };
+
+        // Fused interleaved kernel (the standard path's default; the
+        // identity pairs load/store unchanged through it).
+        let z_tensor = scratch
+            .z
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .unwrap_or_else(|| {
+                api::zeros::<f32>(&[scratch.cap_num_sh * scratch.head_dim])
+                    .sync_on(stream)
+                    .expect("RopeScratch: z fallback alloc failed")
+            });
+        let z_arc = if let Some((b, tph)) = Self::tile_geometry(head_dim) {
+            let (z_t, _x, c_ret, s_ret) = unsafe {
+                kernels::cutile_rope_interleaved_tiled(
+                    z_tensor.partition([b]),
+                    x_dev.clone(),
+                    cos_t,
+                    sin_t,
+                )
+                .generics(vec![b.to_string(), tph.to_string()])
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            };
+            if !cs_hit {
+                scratch.cos_t = Some(c_ret);
+                scratch.sin_t = Some(s_ret);
+            }
+            Arc::new(z_t.unpartition())
+        } else {
+            let (z_t, _x, c_ret, s_ret) = unsafe {
+                kernels::cutile_rope_interleaved(
+                    z_tensor.partition([half]),
+                    x_dev.clone(),
+                    cos_t,
+                    sin_t,
+                )
+                .generics(vec![half.to_string()])
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            };
+            if !cs_hit {
+                scratch.cos_t = Some(c_ret);
+                scratch.sin_t = Some(s_ret);
+            }
+            Arc::new(z_t.unpartition())
+        };
+        scratch.z = Some(z_arc.clone());
+        Ok(z_arc)
+    }
+
     /// Fused RoPE-on-interleaved: ONE kernel replaces the
     /// deinterleave -> rope -> interleave chain (bitwise-equal output).
     ///

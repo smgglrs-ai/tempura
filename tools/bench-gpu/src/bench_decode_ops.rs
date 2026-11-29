@@ -1270,6 +1270,7 @@ fn main() {
                                 scale,
                                 &fa_stream,
                                 &mut scratch,
+                                None,
                             )
                             .expect("prefill_attention_device_paged failed");
                         let gpu = download(&out, &fa_stream);
@@ -3287,6 +3288,7 @@ fn main() {
                     scale,
                     &pool_stream,
                     &mut scratch,
+                    None,
                 )
                 .expect("paged pool attention failed");
             let gpu = download(&out, &pool_stream);
@@ -3383,7 +3385,7 @@ fn main() {
             let out = fa3
                 .prefill_attention_device_paged(
                     &q_dev, &k_view, &v_view, &table_dev, &kv_len_dev, seq_len, kv_len,
-                    N_HEADS, N_KV_HEADS, HEAD_DIM, scale, &tier_stream, &mut scratch,
+                    N_HEADS, N_KV_HEADS, HEAD_DIM, scale, &tier_stream, &mut scratch, None,
                 )
                 .expect("tiering paged attention failed");
             let gpu = download(&out, &tier_stream);

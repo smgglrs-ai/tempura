@@ -1088,6 +1088,14 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
             "ffn_gate_shexp.weight" => "mlp.shared_experts.gate_proj.weight",
             "ffn_up_shexp.weight" => "mlp.shared_experts.up_proj.weight",
             "ffn_down_shexp.weight" => "mlp.shared_experts.down_proj.weight",
+            // Gemma-4 PLE per-layer tensors + the layer output scalar.
+            // (These MUST stay ABOVE the `_` catch-all -- the mla merge
+            // left them below it, silently dropping every PLE mapping and
+            // breaking gemma-4 loading on main.)
+            "inp_gate.weight" => "ple.inp_gate.weight",
+            "proj.weight" => "ple.proj.weight",
+            "post_norm.weight" => "ple.post_norm.weight",
+            "layer_output_scale.weight" => "layer_output_scale.weight",
             "ffn_exp_probs_b.weight" => "mlp.exp_probs_bias.weight",
             _ => {
                 // deepseek2 fused 3D expert tensors, pre-split by
@@ -1110,11 +1118,6 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
                 }
                 return None;
             }
-            // Gemma-4 PLE per-layer tensors + the layer output scalar.
-            "inp_gate.weight" => "ple.inp_gate.weight",
-            "proj.weight" => "ple.proj.weight",
-            "post_norm.weight" => "ple.post_norm.weight",
-            "layer_output_scale.weight" => "layer_output_scale.weight",
         };
         return Some(format!("model.layers.{n}.{hf_suffix}"));
     }

@@ -12201,7 +12201,12 @@ impl CutileInferenceWrapper {
                     crate::cutile_kv_cache::CutileKvCache::new(&self.model.config, stream)
                 } else {
                     let cfg = &self.model.config;
-                    let bytes_per_token = 2 * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * 4;
+                    // Gemma-4: slot count = own-KV layers, kv_dim = the max
+                    // head dim (SWA rows zero-padded -- see
+                    // CutileKvCache::effective_dims).
+                    let (kv_slots, kv_dim) =
+                        crate::cutile_kv_cache::CutileKvCache::effective_dims(cfg);
+                    let bytes_per_token = 2 * kv_slots * kv_dim * 4;
                     let free = gm.free_vram_bytes();
                     let usable = free.saturating_sub(2 << 30) / 4;
                     let default_tokens =
@@ -12214,8 +12219,8 @@ impl CutileInferenceWrapper {
                         ))
                         .min(cfg.max_seq_len);
                     match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
-                        cfg.num_layers,
-                        cfg.num_kv_heads * cfg.head_dim,
+                        kv_slots,
+                        kv_dim,
                         tokens
                             .div_ceil(tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE),
                         stream.clone(),
@@ -12282,7 +12287,13 @@ impl CutileInferenceWrapper {
                             !name.contains(".mlp.") && name != "lm_head.weight"
                         });
                     } else {
-                        qw.free_gpu_uploaded(&["model.embed_tokens.weight"]);
+                        // Gemma-4 also keeps the PLE table host-side (per-chunk
+                        // row dequant in forward_gemma4).
+                        let mut keep = vec!["model.embed_tokens.weight"];
+                        if self.model.config.gemma4.is_some() {
+                            keep.push("model.per_layer_token_embd.weight");
+                        }
+                        qw.free_gpu_uploaded(&keep);
                     }
                     let rss_after = crate::model::current_rss_mb();
                     eprintln!(
@@ -12331,8 +12342,8 @@ impl CutileInferenceWrapper {
             .expect("new_batch_kv_caches: GPU model not loaded");
         let stream = gm.stream();
         let cfg = &self.model.config;
-        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        let bytes_per_token = 2 * cfg.num_layers * kv_dim * 4;
+        let (kv_slots, kv_dim) = crate::cutile_kv_cache::CutileKvCache::effective_dims(cfg);
+        let bytes_per_token = 2 * kv_slots * kv_dim * 4;
         // Pool sizing: quarter of free VRAM (the session pool takes a
         // quarter too; together they leave half for batch-graph scratch),
         // at least enough for n minimal runs.
@@ -12344,7 +12355,7 @@ impl CutileInferenceWrapper {
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
         let pool_pages = pool_tokens.div_ceil(block_size);
         match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
-            cfg.num_layers,
+            kv_slots,
             kv_dim,
             pool_pages,
             stream.clone(),
@@ -12393,8 +12404,8 @@ impl CutileInferenceWrapper {
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::cutile_kv_cache::GpuKvPagePool>>> {
         let gm = self.gpu_model.as_ref()?;
         let cfg = &self.model.config;
-        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        let bytes_per_token = 2 * cfg.num_layers * kv_dim * 4;
+        let (kv_slots, kv_dim) = crate::cutile_kv_cache::CutileKvCache::effective_dims(cfg);
+        let bytes_per_token = 2 * kv_slots * kv_dim * 4;
         let free = gm.free_vram_bytes();
         let usable = free.saturating_sub(2 << 30) / 4;
         let default_tokens = (usable / bytes_per_token.max(1))
@@ -12416,9 +12427,15 @@ impl CutileInferenceWrapper {
         // KiB/token, vLLM's production KV density) is OPT-IN via
         // TEMPURA_KV_DTYPE=e4m3 -- 3 mantissa bits make it lossier than
         // f16 (ppl-gated; see docs/status), so f16 stays the default.
-        let dtype = crate::cutile_kv_cache::KvDtype::from_env();
+        // Gemma-4 needs the f32 pool (the paged SWA-window kernel has no
+        // f16/e4m3 twin yet) -- force f32 there.
+        let dtype = if cfg.gemma4.is_some() {
+            crate::cutile_kv_cache::KvDtype::F32
+        } else {
+            crate::cutile_kv_cache::KvDtype::from_env()
+        };
         match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims_dtype(
-            cfg.num_layers,
+            kv_slots,
             kv_dim,
             pool_pages,
             gm.stream(),
@@ -12796,6 +12813,13 @@ impl InferenceModel for CutileInferenceWrapper {
                 session.position += token_ids.len();
                 return logits;
             }
+        }
+        // TEMPURA_NO_G4_GPU=1: bisect the gemma-4 GPU path off (CPU
+        // forward -- the ppl-cross-check vehicle).
+        if self.model.config.gemma4.is_some()
+            && std::env::var("TEMPURA_NO_G4_GPU").as_deref() == Ok("1")
+        {
+            return self.model.forward(session, token_ids);
         }
         // Fast path: device-to-device projections + GPU KV cache.
         if let (Some(gm), Some(qw), Some(kv_mutex)) = (
@@ -13822,6 +13846,92 @@ mod tests {
         let la = ma.forward_gemma4_quantized(&mut sa, &prompt, &qw);
         let lb = mb.forward_gemma4_quantized(&mut sb, &prompt, &qw);
         assert_ne!(la, lb, "rot_pairs_full must reach the full-layer rope");
+    }
+
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_gemma4_gpu_forward_matches_cpu() {
+        // The gemma-4 GPU path (forward_gemma4) must reproduce the
+        // CPU-validated forward_gemma4_quantized on the tiny config --
+        // every mechanism (dual head dims, SWA windows, KV-shared layers,
+        // PLE, partial rope, V-norm, post norms, layer_output_scale,
+        // softcap) is exercised with f32 weights, so the comparison
+        // isolates the GPU wiring from quantization-class differences.
+        // Dimensions are lifted over the GPU GEMV minimum (k_pad % 64).
+        let mut cfg = gemma4_tiny_config(512);
+        cfg.hidden_size = 512;
+        cfg.num_attention_heads = 4;
+        cfg.num_kv_heads = 2;
+        cfg.vocab_size = 512;
+        cfg.max_seq_len = 1024;
+        cfg.head_dim = 256; // FULL-attention head dim
+        cfg.intermediate_size = 512;
+        cfg.gemma4.as_mut().unwrap().head_dim_swa = 128;
+        cfg.gemma4.as_mut().unwrap().head_dim_full = 256;
+        cfg.gemma4.as_mut().unwrap().rot_pairs_full = 32;
+        cfg.gemma4.as_mut().unwrap().ffn_sizes = vec![512, 512, 1024, 512, 1024];
+        let prompt: Vec<u32> = (0..12).collect();
+
+        let cpu_model =
+            TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        let qw_cpu = gemma4_random_weights(&cfg, 11);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = cpu_model.forward_gemma4_quantized(&mut s_cpu, &prompt, &qw_cpu);
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(gemma4_random_weights(&cfg, 11));
+        assert!(
+            wrapper.gpu_model.is_some(),
+            "GPU model upload failed (see stderr)"
+        );
+        let mut s_gpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let gpu_logits = wrapper.forward(&mut s_gpu, &prompt);
+
+        assert_eq!(gpu_logits.len(), cfg.vocab_size);
+        assert!(
+            gpu_logits.iter().all(|v| v.is_finite()),
+            "GPU logits contain NaN/Inf"
+        );
+        let max_diff = cpu_logits
+            .iter()
+            .zip(gpu_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[g4-gpu-test] prefill logits max |cpu-gpu| = {max_diff:.3e} \
+             (argmax cpu {} vs gpu {})",
+            cpu_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0,
+            gpu_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0,
+        );
+        assert!(
+            max_diff <= 1e-3,
+            "gemma-4 GPU prefill diverges from CPU: max diff {max_diff:.3e}"
+        );
+
+        // Decode continuation (m=1 through the same eager loop).
+        let cpu_next =
+            cpu_model.forward_gemma4_quantized(&mut s_cpu, &[5], &qw_cpu);
+        let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
+        let max_diff_d = cpu_next
+            .iter()
+            .zip(gpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[g4-gpu-test] decode logits max |cpu-gpu| = {max_diff_d:.3e}");
+        assert!(
+            max_diff_d <= 1e-3,
+            "gemma-4 GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
+        );
     }
 
     #[test]

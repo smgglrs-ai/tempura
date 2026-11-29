@@ -406,9 +406,19 @@ not fit 32GB).
       softcap), per-slot KV-cache head dims, gemma4 SPM-style-BPE
       tokenizer, GGUF keys incl. scalar-or-array forms; REAL-MODEL
       VALIDATED on gemma-4-E2B-it Q4_K_M: ppl 123.5597 vs llama.cpp
-      123.1802 = 1.0031 PASS, coherent greedy; MoE (26B-A4B), 12B
-      Unified input path, vision/audio, MTP drafters, GPU paths =
-      recorded gaps — do not claim them
+      123.1802 = 1.0031 PASS, coherent greedy; 2026-11-29b (branch
+      g4-gpu): **GPU (cutile) PATH** — dedicated forward_gemma4 in
+      cutile_gpu_forward (the same mechanism set on the GPU machinery:
+      windowed paged flash attention, pair-frozen rope, per-head
+      block-rmsnorms, a uniform max-head-dim KV pool with zero-padded
+      SWA rows, KV-slot indirection, PLE on device; eager, decode
+      included, batch falls back to per-row), REAL-MODEL VALIDATED:
+      GPU ppl 124.2370 vs llama.cpp CUDA 123.1802 = 1.0086 PASS,
+      coherent greedy through the server; the m=1 CUDA graph / oxide
+      decode-attn / ragged batch fast paths, f16/e4m3 KV pools (window
+      kernel is f32-only), and non-pow2-h prefill perf = recorded
+      gaps; MoE (26B-A4B), 12B Unified input path, vision/audio, MTP
+      drafters remain gaps — do not claim them
 - [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent +
       chunked; VALIDATED on real qwen35-family weights: Qwen3.5-0.8B ppl
       1.0017x llama.cpp, Bonsai 2 4B 0.925x, chunked≡recurrent ≤1.4e-4)
