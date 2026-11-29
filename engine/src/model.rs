@@ -2605,7 +2605,7 @@ where
                 // (the GPU hybrid path is f32-class; used to prove the
                 // Bonsai decode divergence is band amplification, 2026-11-29).
                 if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1") {
-                    let n_elems = m * n * k;
+                    let n_elems = w.len() / dtype.type_size() * dtype.block_size();
                     let w_f32 =
                         tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, w, n_elems);
                     self.pipeline
