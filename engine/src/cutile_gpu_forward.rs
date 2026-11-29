@@ -11110,6 +11110,37 @@ impl CutileGpuModel {
             }
             *ms.q_attn_buf.borrow_mut() = Some(q_attn.clone());
             let q_attn = q_attn.clone();
+            if std::env::var("TEMPURA_MLA_DUMP").is_ok() && layer == 0 {
+                let dump = |name: &str, d: &[f32]| {
+                    std::fs::write(
+                        format!("/tmp/mla-dump-{name}.gpu.bin"),
+                        d.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                    )
+                    .unwrap();
+                };
+                let q_full_h = self.download_device_tensor(&q_full);
+                dump("q_full", &q_full_h);
+                let k_pad_h = self.download_device_tensor(&Self::mla_flat(&k_pad));
+                // compact [seq, cache_d] out of the padded pool row
+                let mut k_rows = vec![0.0f32; seq_len * cache_d];
+                for t in 0..seq_len {
+                    k_rows[t * cache_d..(t + 1) * cache_d]
+                        .copy_from_slice(&k_pad_h[t * pool_d..t * pool_d + cache_d]);
+                }
+                dump("k_rows", &k_rows);
+                let q_attn_h = self.download_device_tensor(&Self::mla_flat(&q_attn));
+                let mut q_abs = vec![0.0f32; seq_len * n_heads * cache_d];
+                for t in 0..seq_len {
+                    for hd in 0..n_heads {
+                        let src = (t * n_heads + hd) * pool_d;
+                        let dst = (t * n_heads + hd) * cache_d;
+                        q_abs[dst..dst + cache_d]
+                            .copy_from_slice(&q_attn_h[src..src + cache_d]);
+                    }
+                }
+                dump("q_abs", &q_abs);
+                eprintln!("[MLA GPU DUMP] layer 0 written to /tmp/mla-dump-*.gpu.bin");
+            }
             if mla_trace && layer < 2 {
                 self.nan_report(&format!("mla L{layer} q_attn"), &q_attn);
                 self.nan_report(&format!("mla L{layer} k_pad"), &k_pad);
@@ -11194,6 +11225,36 @@ impl CutileGpuModel {
             }
             *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
             let attn_out = attn_out.clone();
+            if std::env::var("TEMPURA_MLA_DUMP").is_ok() && layer == 0 {
+                let attn_h = self.download_device_tensor(&Self::mla_flat(&attn_flat));
+                let mut attn_latent = vec![0.0f32; seq_len * n_heads * kv_lora];
+                for t in 0..seq_len {
+                    for hd in 0..n_heads {
+                        let src = (t * n_heads + hd) * pool_d;
+                        let dst = (t * n_heads + hd) * kv_lora;
+                        attn_latent[dst..dst + kv_lora]
+                            .copy_from_slice(&attn_h[src..src + kv_lora]);
+                    }
+                }
+                std::fs::write(
+                    "/tmp/mla-dump-attn_latent.gpu.bin",
+                    attn_latent
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+                .unwrap();
+                let attn_out_h = self.download_device_tensor(&Self::mla_flat(&attn_out));
+                std::fs::write(
+                    "/tmp/mla-dump-attn_out_m.gpu.bin",
+                    attn_out_h
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+                .unwrap();
+                eprintln!("[MLA GPU DUMP] attn tensors written");
+            }
             if mla_trace && layer < 2 {
                 self.nan_report(&format!("mla L{layer} attn_flat"), &Self::mla_flat(&attn_flat));
                 self.nan_report(&format!("mla L{layer} attn_out"), &attn_out);
