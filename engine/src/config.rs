@@ -58,6 +58,10 @@ pub struct ModelConfig {
     /// existed and was then never applied).
     pub rope_attn_factor: f32,
     pub rope_scaling: Option<RopeScalingConfig>,
+    /// MLA (deepseek2): present = run the latent-attention path.
+    pub mla: Option<MlaConfig>,
+    /// deepseek2 MoE block shape (absent = plain dense FFN everywhere).
+    pub deepseek_moe: Option<DeepSeekMoeConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +100,70 @@ pub enum Architecture {
     Gemma,
     Falcon,
     Mpt,
+    /// DeepSeek-V2/V3/Kimi-K2 family: Multi-head Latent Attention. The KV
+    /// cache stores the compressed latent (kv_lora_rank + qk_rope_head_dim
+    /// per token, MQA-shaped) instead of per-head K/V; per-head K/V are
+    /// reconstructed at attention time via the absorbed up-projection
+    /// matrices (llama.cpp deepseek2.cpp MLA path).
+    DeepSeek,
+}
+
+/// Multi-head Latent Attention dimensions (DeepSeek-V2/V3, Kimi K2).
+///
+/// Weight set per layer (GGUF names):
+/// - `attn_q_a` [q_lora_rank, hidden] + `attn_q_a_norm` + `attn_q_b`
+///   [n_head*(qk_nope+qk_rope), q_lora_rank]  -- or plain `attn_q` when
+///   q_lora_rank == 0 (V2-Lite "lite" variants).
+/// - `attn_kv_a_mqa` [kv_lora_rank + qk_rope, hidden]: latent || k_rope.
+/// - `attn_kv_a_norm` (RMSNorm on the latent before caching).
+/// - `attn_k_b` [qk_nope, kv_lora, n_head] and `attn_v_b`
+///   [kv_lora, v_head, n_head] (the split absorbed form; fresh
+///   llama.cpp conversions emit these, old GGUFs have a fused attn_kv_b
+///   which we do not support).
+/// - `attn_output` [hidden, n_head*v_head].
+///
+/// Cache rows are [latent (kv_lora_rank) || k_rope (qk_rope_head_dim)];
+/// V is the latent prefix of the same row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MlaConfig {
+    /// 0 = no q-side low-rank (V2-Lite: q = attn_q directly).
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_rope_head_dim: usize,
+    pub qk_nope_head_dim: usize,
+    pub v_head_dim: usize,
+    /// Per-head q/k dim = qk_nope + qk_rope (llama.cpp key_length_mla).
+    pub q_head_dim: usize,
+    /// GGUF rope.scaling.yarn_log_multiplier with llama.cpp's /0.1 cancel
+    /// applied (deepseek2.cpp load_arch_hparams). 1.0 = no mscale correction.
+    pub yarn_log_mul: f32,
+}
+
+impl MlaConfig {
+    /// K cache row width: latent || rope part. Also the per-head width of
+    /// the absorbed Q (= q_nope_absorbed || q_pe).
+    pub fn cache_dim(&self) -> usize {
+        self.kv_lora_rank + self.qk_rope_head_dim
+    }
+}
+
+/// DeepSeek-style MoE block config (deepseek2 GGUF metadata).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeepSeekMoeConfig {
+    /// expert_feed_forward_length (moe_intermediate_size) -- distinct from
+    /// the dense-layer intermediate_size.
+    pub expert_intermediate_size: usize,
+    /// expert_shared_count.
+    pub n_shared_experts: usize,
+    /// leading_dense_block_count (first_k_dense_replace).
+    pub leading_dense_layers: usize,
+    /// false = softmax gating (V2/V2.5), true = sigmoid + selection bias
+    /// (V3/R1: e_score_correction_bias).
+    pub sigmoid_gating: bool,
+    /// expert_weights_norm (V3 norm_topk_prob).
+    pub weights_norm: bool,
+    /// expert_weights_scale (routed_scaling_factor). None/1.0 = skip.
+    pub routed_scaling_factor: Option<f32>,
 }
 
 impl Architecture {
@@ -103,7 +171,9 @@ impl Architecture {
         match name {
             "llama" | "llama4" | "qwen" | "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe"
             | "mistral" | "yi" | "deci" | "baichuan" | "stablelm" | "bitnet" | "internlm2"
-            | "deepseek" | "deepseek2" => Architecture::Llama,
+            | "deepseek" => Architecture::Llama,
+            // deepseek2 = MLA (V2-Lite/V2/V3/R1, Kimi K2 reuses the arch)
+            "deepseek2" | "deepseek2-ocr" | "kimi_k2" => Architecture::DeepSeek,
             "gpt2" | "gptj" | "gptneox" | "starcoder" | "refact" => Architecture::Gpt2,
             "phi2" | "phi3" | "phimoe" => Architecture::Phi,
             "gemma" | "gemma2" | "gemma3" => Architecture::Gemma,
@@ -215,6 +285,8 @@ impl ModelConfig {
             rope_dim: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
+            mla: None,
+            deepseek_moe: None,
         }
     }
 
@@ -256,6 +328,8 @@ impl ModelConfig {
             rope_dim: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
+            mla: None,
+            deepseek_moe: None,
         }
     }
 
@@ -297,6 +371,8 @@ impl ModelConfig {
             rope_dim: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
+            mla: None,
+            deepseek_moe: None,
         }
     }
 
@@ -338,6 +414,8 @@ impl ModelConfig {
             rope_dim: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
+            mla: None,
+            deepseek_moe: None,
         }
     }
 
@@ -379,6 +457,8 @@ impl ModelConfig {
             rope_dim: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
+            mla: None,
+            deepseek_moe: None,
         }
     }
 
@@ -504,6 +584,8 @@ impl ModelConfig {
             num_layers,
             vocab_size,
             max_seq_len,
+            mla: None,
+            deepseek_moe: None,
             head_dim,
             rope_theta,
             layer_norm_eps,

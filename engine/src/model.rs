@@ -796,6 +796,11 @@ where
             }
             return self.forward_quantized(session, token_ids, qw);
         }
+        if self.config.mla.is_some() {
+            // MLA runs through forward_quantized (typed/f32 weights both
+            // route there); the plain-f32 ModelWeights path has no MLA arm.
+            panic!("MLA (deepseek2) requires the quantized weights path");
+        }
         let weights = match &self.weights {
             Some(w) => w,
             None => return vec![0.0; self.config.vocab_size],
@@ -4782,6 +4787,280 @@ where
                     deltanet_layer_idx += 1;
 
                     // Fall through to FFN below
+                } else if let Some(ref mla) = cfg.mla {
+                    // ---- MLA (deepseek2): absorbed latent attention ----
+                    // Reference path (llama.cpp deepseek2.cpp is_mla branch).
+                    // The KV cache stores one latent row per token:
+                    // [c_kv (kv_lora) || k_pe (rope)]; V is the latent prefix.
+                    let prefix = format!("model.layers.{layer}");
+                    normed.copy_from_slice(&hidden);
+                    let input_ln_w =
+                        qweights.get_f32(&format!("{prefix}.input_layernorm.weight")).unwrap();
+                    tempura_kernels::rmsnorm::CpuRMSNormGgml
+                        .forward_into(&hidden, input_ln_w, &mut normed, h, cfg.layer_norm_eps)
+                        .unwrap();
+
+                    let kv_lora = mla.kv_lora_rank;
+                    let rope_d = mla.qk_rope_head_dim;
+                    let nope_d = mla.qk_nope_head_dim;
+                    let q_head_d = mla.q_head_dim;
+                    let v_head_d = mla.v_head_dim;
+                    let cache_d = mla.cache_dim();
+                    let q_dim_m = n_heads * q_head_d;
+                    let vo_dim = n_heads * v_head_d;
+
+                    // q: [seq][n_heads][q_head_d = nope || rope]
+                    let mut q_full = vec![0.0f32; seq_len * q_dim_m];
+                    if mla.q_lora_rank > 0 {
+                        let mut qa = vec![0.0f32; seq_len * mla.q_lora_rank];
+                        qmm(
+                            None,
+                            &normed,
+                            &format!("{prefix}.self_attn.q_a_proj.weight"),
+                            &mut qa,
+                            seq_len,
+                            mla.q_lora_rank,
+                            h,
+                        );
+                        let qan_w = qweights
+                            .get_f32(&format!("{prefix}.self_attn.q_a_layernorm.weight"))
+                            .unwrap();
+                        tempura_kernels::rmsnorm::CpuRMSNormGgml
+                            .forward(&mut qa, qan_w, mla.q_lora_rank, cfg.layer_norm_eps)
+                            .unwrap();
+                        qmm(
+                            None,
+                            &qa,
+                            &format!("{prefix}.self_attn.q_b_proj.weight"),
+                            &mut q_full,
+                            seq_len,
+                            q_dim_m,
+                            mla.q_lora_rank,
+                        );
+                    } else {
+                        // lite variant: direct q projection
+                        qmm(
+                            None,
+                            &normed,
+                            &format!("{prefix}.self_attn.q_proj.weight"),
+                            &mut q_full,
+                            seq_len,
+                            q_dim_m,
+                            h,
+                        );
+                    }
+
+                    // kv_a: [seq][cache_d = latent || k_pe]
+                    let mut k_rows = vec![0.0f32; seq_len * cache_d];
+                    {
+                        let mut kv_a = vec![0.0f32; seq_len * cache_d];
+                        qmm(
+                            None,
+                            &normed,
+                            &format!("{prefix}.self_attn.kv_a_proj_with_mqa.weight"),
+                            &mut kv_a,
+                            seq_len,
+                            cache_d,
+                            h,
+                        );
+                        // RMSNorm the latent (attn_kv_a_norm), pass k_pe through
+                        let kvan_w = qweights
+                            .get_f32(&format!("{prefix}.self_attn.kv_a_layernorm.weight"))
+                            .unwrap();
+                        let mut latent = vec![0.0f32; seq_len * kv_lora];
+                        for t in 0..seq_len {
+                            latent[t * kv_lora..(t + 1) * kv_lora]
+                                .copy_from_slice(&kv_a[t * cache_d..t * cache_d + kv_lora]);
+                            k_rows[t * cache_d + kv_lora..(t + 1) * cache_d].copy_from_slice(
+                                &kv_a[t * cache_d + kv_lora..(t + 1) * cache_d],
+                            );
+                        }
+                        tempura_kernels::rmsnorm::CpuRMSNormGgml
+                            .forward(&mut latent, kvan_w, kv_lora, cfg.layer_norm_eps)
+                            .unwrap();
+                        for t in 0..seq_len {
+                            k_rows[t * cache_d..t * cache_d + kv_lora]
+                                .copy_from_slice(&latent[t * kv_lora..(t + 1) * kv_lora]);
+                        }
+                    }
+
+                    // RoPE: q_pe = trailing rope_d of each q head; k_pe = the
+                    // kv_a tail. Norm-mode (adjacent pairs), YaRN mscale chain.
+                    let rope_tab = crate::mla::MlaRope::new(cfg, mla);
+                    rope_tab.apply(&mut q_full, n_heads, q_head_d, nope_d, &positions);
+                    rope_tab.apply(&mut k_rows, 1, cache_d, kv_lora, &positions);
+
+                    // absorb q_nope through attn_k_b (per head): the GGUF
+                    // blob per head is [kv_lora rows][nope_d contiguous] --
+                    // matmul_bt layout with n=kv_lora, k=nope_d.
+                    let kb_name = format!("{prefix}.self_attn.k_b_proj.weight");
+                    let vb_name = format!("{prefix}.self_attn.v_b_proj.weight");
+                    let mut q_abs = vec![0.0f32; seq_len * n_heads * cache_d];
+                    let mut q_nope_h = vec![0.0f32; seq_len * nope_d]; // gather buffer
+                    match qweights.get_typed(&kb_name) {
+                        Some((dtype, bytes)) => {
+                            let hb = bytes.len() / n_heads;
+                            debug_assert!(bytes.len() % n_heads == 0);
+                            for hd in 0..n_heads {
+                                for t in 0..seq_len {
+                                    let src = (t * n_heads + hd) * q_head_d;
+                                    q_nope_h[t * nope_d..(t + 1) * nope_d]
+                                        .copy_from_slice(&q_full[src..src + nope_d]);
+                                }
+                                let mut abs_h = vec![0.0f32; seq_len * kv_lora];
+                                tempura_kernels::ggml::mul_mat::mul_mat_q(
+                                    dtype,
+                                    &bytes[hd * hb..(hd + 1) * hb],
+                                    &q_nope_h,
+                                    &mut abs_h,
+                                    seq_len,
+                                    kv_lora,
+                                    nope_d,
+                                );
+                                for t in 0..seq_len {
+                                    let dst = (t * n_heads + hd) * cache_d;
+                                    q_abs[dst..dst + kv_lora]
+                                        .copy_from_slice(&abs_h[t * kv_lora..(t + 1) * kv_lora]);
+                                    // q_pe tail (already roped)
+                                    let src = (t * n_heads + hd) * q_head_d + nope_d;
+                                    q_abs[dst + kv_lora..dst + cache_d]
+                                        .copy_from_slice(&q_full[src..src + rope_d]);
+                                }
+                            }
+                        }
+                        None => {
+                            // f32 fallback (unit tests / unquantized weights)
+                            let w = qweights.get_f32(&kb_name).unwrap();
+                            let hb = w.len() / n_heads;
+                            for hd in 0..n_heads {
+                                for t in 0..seq_len {
+                                    let src = (t * n_heads + hd) * q_head_d;
+                                    q_nope_h[t * nope_d..(t + 1) * nope_d]
+                                        .copy_from_slice(&q_full[src..src + nope_d]);
+                                }
+                                let mut abs_h = vec![0.0f32; seq_len * kv_lora];
+                                self.pipeline
+                                    .matmul_bt(
+                                        &q_nope_h,
+                                        &w[hd * hb..(hd + 1) * hb],
+                                        &mut abs_h,
+                                        seq_len,
+                                        kv_lora,
+                                        nope_d,
+                                    )
+                                    .unwrap();
+                                for t in 0..seq_len {
+                                    let dst = (t * n_heads + hd) * cache_d;
+                                    q_abs[dst..dst + kv_lora]
+                                        .copy_from_slice(&abs_h[t * kv_lora..(t + 1) * kv_lora]);
+                                    let src = (t * n_heads + hd) * q_head_d + nope_d;
+                                    q_abs[dst + kv_lora..dst + cache_d]
+                                        .copy_from_slice(&q_full[src..src + rope_d]);
+                                }
+                            }
+                        }
+                    }
+
+                    // append the latent rows to the KV cache. V is the
+                    // latent prefix of K, so the v buffer is a duplicate the
+                    // attention never reads (reference; the pool question is
+                    // documented in docs/status).
+                    let cl = cache_layer_map_q[layer].unwrap();
+                    let v_pad = vec![0.0f32; seq_len * cache_d];
+                    session.cache.append_kv(cl, &k_rows, &v_pad, seq_len);
+                    let kv_len = session.cache.seq_len + seq_len;
+                    let k_cache = session.cache.k_data(cl, kv_len);
+                    let k_cache: &[f32] = match &k_cache {
+                        std::borrow::Cow::Borrowed(b) => b,
+                        std::borrow::Cow::Owned(o) => o,
+                    };
+
+                    let scale = crate::mla::mla_kq_scale(cfg, mla);
+                    let mut attn_latent = vec![0.0f32; seq_len * n_heads * kv_lora];
+                    crate::mla::mla_attention_absorbed(
+                        &q_abs,
+                        k_cache,
+                        &mut attn_latent,
+                        seq_len,
+                        kv_len,
+                        n_heads,
+                        kv_lora,
+                        rope_d,
+                        scale,
+                    );
+
+                    // up-project per head through attn_v_b ([v_head][kv_lora]):
+                    // head output is [seq][v_head], scattered token-major into
+                    // [seq][n_heads][v_head] for the o_proj.
+                    let mut attn_out_m = vec![0.0f32; seq_len * vo_dim];
+                    let mut lat_h = vec![0.0f32; seq_len * kv_lora]; // gather buffer
+                    let mut v_h = vec![0.0f32; seq_len * v_head_d]; // head output
+                    let up_project = |lat_h: &[f32], v_h: &mut [f32], w_bytes: &[u8], dtype| {
+                        tempura_kernels::ggml::mul_mat::mul_mat_q(
+                            dtype, w_bytes, lat_h, v_h, seq_len, v_head_d, kv_lora,
+                        );
+                    };
+                    match qweights.get_typed(&vb_name) {
+                        Some((dtype, bytes)) => {
+                            let hb = bytes.len() / n_heads;
+                            debug_assert!(bytes.len() % n_heads == 0);
+                            for hd in 0..n_heads {
+                                for t in 0..seq_len {
+                                    let src = (t * n_heads + hd) * kv_lora;
+                                    lat_h[t * kv_lora..(t + 1) * kv_lora]
+                                        .copy_from_slice(&attn_latent[src..src + kv_lora]);
+                                }
+                                up_project(&lat_h, &mut v_h, &bytes[hd * hb..(hd + 1) * hb], dtype);
+                                for t in 0..seq_len {
+                                    let dst = (t * n_heads + hd) * v_head_d;
+                                    attn_out_m[dst..dst + v_head_d]
+                                        .copy_from_slice(&v_h[t * v_head_d..(t + 1) * v_head_d]);
+                                }
+                            }
+                        }
+                        None => {
+                            let w = qweights.get_f32(&vb_name).unwrap();
+                            let hb = w.len() / n_heads;
+                            for hd in 0..n_heads {
+                                for t in 0..seq_len {
+                                    let src = (t * n_heads + hd) * kv_lora;
+                                    lat_h[t * kv_lora..(t + 1) * kv_lora]
+                                        .copy_from_slice(&attn_latent[src..src + kv_lora]);
+                                }
+                                self.pipeline
+                                    .matmul_bt(
+                                        &lat_h,
+                                        &w[hd * hb..(hd + 1) * hb],
+                                        &mut v_h,
+                                        seq_len,
+                                        v_head_d,
+                                        kv_lora,
+                                    )
+                                    .unwrap();
+                                for t in 0..seq_len {
+                                    let dst = (t * n_heads + hd) * v_head_d;
+                                    attn_out_m[dst..dst + v_head_d]
+                                        .copy_from_slice(&v_h[t * v_head_d..(t + 1) * v_head_d]);
+                                }
+                            }
+                        }
+                    }
+
+                    o_proj[..seq_len * h].fill(0.0);
+                    qmm(
+                        None,
+                        &attn_out_m,
+                        &format!("{prefix}.self_attn.o_proj.weight"),
+                        &mut o_proj[..seq_len * h],
+                        seq_len,
+                        h,
+                        vo_dim,
+                    );
+                    tempura_kernels::fused::residual_add(
+                        &mut hidden[..seq_len * h],
+                        &o_proj[..seq_len * h],
+                        seq_len * h,
+                    );
                 } else {
                     let input_ln_w = indexed_layers[layer].input_ln.unwrap();
                     if let Some(ref ln) = layernorm {
@@ -6079,7 +6358,135 @@ where
                     };
                     let _normed2_preq = &ffn_preq;
 
-                    if cfg.n_experts > 0 {
+                    if cfg.n_experts > 0 && cfg.deepseek_moe.is_some() {
+                        // ---- deepseek2 MoE: leading dense layers, sigmoid/
+                        // softmax routing, fused-expert tensors, shared
+                        // experts (llama.cpp deepseek2.cpp FFN branch) ----
+                        let ds = cfg.deepseek_moe.unwrap();
+                        let router_name = format!("model.layers.{layer}.mlp.gate.weight");
+                        let has_router = qweights.get_f32(&router_name).is_some()
+                            || qweights.get_typed(&router_name).is_some();
+                        if layer < ds.leading_dense_layers || !has_router {
+                            // leading dense FFN (rare: 1 layer in V2-Lite) or
+                            // a non-MoE layer in a mixed model -- plain
+                            // gate/up/down with cfg.intermediate_size
+                            let mut g = vec![0.0f32; seq_len * inter];
+                            let mut u = vec![0.0f32; seq_len * inter];
+                            qmm(None, ffn_input, &format!("model.layers.{layer}.mlp.gate_proj.weight"), &mut g, seq_len, inter, h);
+                            qmm(None, ffn_input, &format!("model.layers.{layer}.mlp.up_proj.weight"), &mut u, seq_len, inter, h);
+                            for i in 0..seq_len * inter {
+                                g[i] = tempura_kernels::portable_math::portable_silu(g[i]) * u[i];
+                            }
+                            let mut d = vec![0.0f32; seq_len * h];
+                            qmm(None, &g, &format!("model.layers.{layer}.mlp.down_proj.weight"), &mut d, seq_len, h, inter);
+                            for i in 0..seq_len * h {
+                                hidden[i] += d[i];
+                            }
+                        } else {
+                        let e_inter = ds.expert_intermediate_size;
+                        let mut router_logits = vec![0.0f32; seq_len * cfg.n_experts];
+                        qmm(
+                            None,
+                            ffn_input,
+                            &router_name,
+                            &mut router_logits,
+                            seq_len,
+                            cfg.n_experts,
+                            h,
+                        );
+                        // V3 selection bias (e_score_correction_bias): biases
+                        // SELECTION only, weights stay unbiased
+                        let bias: Option<Vec<f32>> = if ds.sigmoid_gating {
+                            qweights
+                                .get_f32(&format!("model.layers.{layer}.mlp.exp_probs_bias.weight"))
+                                .map(|b| b.to_vec())
+                        } else {
+                            None
+                        };
+                        let scale = ds.routed_scaling_factor.unwrap_or(1.0);
+                        down_out[..seq_len * h].fill(0.0);
+                        for t in 0..seq_len {
+                            let logits = &router_logits[t * cfg.n_experts..(t + 1) * cfg.n_experts];
+                            let scores: Vec<f32> = if ds.sigmoid_gating {
+                                logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect()
+                            } else {
+                                // softmax over all experts (V2/V2.5)
+                                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                let exps: Vec<f32> =
+                                    logits.iter().map(|l| (l - max).exp()).collect();
+                                let sum: f32 = exps.iter().sum();
+                                exps.iter().map(|e| e / sum).collect()
+                            };
+                            let mut indexed: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
+                            if let Some(ref b) = bias {
+                                for (i, s) in indexed.iter_mut().enumerate() {
+                                    s.1 += b[i];
+                                }
+                            }
+                            indexed.sort_by(|a, b| {
+                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            indexed.truncate(cfg.n_experts_used);
+                            let mut weights: Vec<f32> =
+                                indexed.iter().map(|(i, _)| scores[*i]).collect();
+                            if ds.weights_norm {
+                                let sum: f32 = weights.iter().sum();
+                                if sum > 0.0 {
+                                    for w in &mut weights {
+                                        *w /= sum;
+                                    }
+                                }
+                            }
+                            if scale != 1.0 {
+                                for w in &mut weights {
+                                    *w *= scale;
+                                }
+                            }
+                            let selected: Vec<(usize, f32)> = indexed
+                                .iter()
+                                .map(|(i, _)| *i)
+                                .zip(weights.iter().copied())
+                                .collect();
+                            // per-expert FFN on the token
+                            let tok_in = &ffn_input[t * h..(t + 1) * h];
+                            let tok_out = &mut down_out[t * h..(t + 1) * h];
+                            let mut gate_b = vec![0.0f32; e_inter];
+                            let mut up_b = vec![0.0f32; e_inter];
+                            for (e, w) in selected.iter().copied() {
+                                qmm(None, tok_in, &format!("model.layers.{layer}.mlp.experts.{e}.gate_proj.weight"), &mut gate_b, 1, e_inter, h);
+                                qmm(None, tok_in, &format!("model.layers.{layer}.mlp.experts.{e}.up_proj.weight"), &mut up_b, 1, e_inter, h);
+                                for i in 0..e_inter {
+                                    gate_b[i] = tempura_kernels::portable_math::portable_silu(gate_b[i]) * up_b[i];
+                                }
+                                let mut down_b = vec![0.0f32; h];
+                                qmm(None, &gate_b, &format!("model.layers.{layer}.mlp.experts.{e}.down_proj.weight"), &mut down_b, 1, h, e_inter);
+                                for i in 0..h {
+                                    tok_out[i] += w * down_b[i];
+                                }
+                            }
+                        }
+                        // shared experts: ONE fused FFN of width
+                        // n_shared * e_inter (llama.cpp ffn_*_shexp shapes)
+                        if ds.n_shared_experts > 0 {
+                            let s_inter = ds.n_shared_experts * e_inter;
+                            let mut s_gate = vec![0.0f32; seq_len * s_inter];
+                            let mut s_up = vec![0.0f32; seq_len * s_inter];
+                            qmm(None, ffn_input, &format!("model.layers.{layer}.mlp.shared_experts.gate_proj.weight"), &mut s_gate, seq_len, s_inter, h);
+                            qmm(None, ffn_input, &format!("model.layers.{layer}.mlp.shared_experts.up_proj.weight"), &mut s_up, seq_len, s_inter, h);
+                            for i in 0..seq_len * s_inter {
+                                s_gate[i] = tempura_kernels::portable_math::portable_silu(s_gate[i]) * s_up[i];
+                            }
+                            let mut s_down = vec![0.0f32; seq_len * h];
+                            qmm(None, &s_gate, &format!("model.layers.{layer}.mlp.shared_experts.down_proj.weight"), &mut s_down, seq_len, h, s_inter);
+                            for i in 0..seq_len * h {
+                                down_out[i] += s_down[i];
+                            }
+                        }
+                        for i in 0..seq_len * h {
+                            hidden[i] += down_out[i];
+                        }
+                        } // !dense_layer
+                    } else if cfg.n_experts > 0 {
                         let arch_name = match cfg.architecture {
                             crate::config::Architecture::Llama => "mixtral",
                             _ => "mixtral",
@@ -6660,6 +7067,22 @@ where
             );
         } else if let Some(w) = qweights.get_q2(lm_head_name) {
             tempura_kernels::quantized::q2_0_gemv(w, last_hidden, &mut logits, cfg.vocab_size, h);
+        } else if let Some((dtype, w)) = qweights.get_typed("model.embed_tokens.weight") {
+            // deepseek2 ties the output to the token embedding (no
+            // output.weight in the GGUF)
+            tempura_kernels::ggml::mul_mat::mul_mat_q(
+                dtype,
+                w,
+                last_hidden,
+                &mut logits,
+                1,
+                cfg.vocab_size,
+                h,
+            );
+        } else if let Some(w) = qweights.get_f32("model.embed_tokens.weight") {
+            self.pipeline
+                .matmul_bt(last_hidden, w, &mut logits, 1, cfg.vocab_size, h)
+                .unwrap();
         } else {
             let w = qweights.get_f32(lm_head_name).unwrap();
             // Tied-output Bonsai 2 (v2): the f32 lm_head rows are the
@@ -10994,6 +11417,9 @@ impl CutileInferenceWrapper {
             Some(g) => g,
             None => panic!("forward_batch_decode: GPU model not loaded"),
         };
+        if self.model.config.mla.is_some() {
+            panic!("MLA (deepseek2) batch decode: GPU path not yet implemented");
+        }
         let qw = self
             .model
             .quantized_weights
@@ -11021,6 +11447,9 @@ impl CutileInferenceWrapper {
             Some(g) => g,
             None => panic!("forward_batch_decode_stateful: GPU model not loaded"),
         };
+        if self.model.config.mla.is_some() {
+            panic!("MLA (deepseek2) batch decode: GPU path not yet implemented");
+        }
         let qw = self
             .model
             .quantized_weights
@@ -11043,6 +11472,9 @@ impl CutileInferenceWrapper {
             Some(g) => g,
             None => panic!("forward_batch_decode_stateful_greedy: GPU model not loaded"),
         };
+        if self.model.config.mla.is_some() {
+            panic!("MLA (deepseek2) batch decode: GPU path not yet implemented");
+        }
         let qw = self
             .model
             .quantized_weights
@@ -12661,6 +13093,258 @@ mod tests {
         assert!(!logits.iter().all(|&v| v == 0.0));
     }
 
+    /// End-to-end MLA forward through forward_quantized with synthetic f32
+    /// weights: lite q (no q_lora), absorbed attention, MoE (softmax, top-2)
+    /// + shared expert + 1 leading dense layer, tied lm_head. Checks
+    /// finiteness, non-degeneracy, cross-step state (KV growth) and
+    /// determinism across identically-seeded sessions.
+    #[test]
+    fn test_mla_forward_quantized_synthetic() {
+        use crate::config::{DeepSeekMoeConfig, MlaConfig};
+
+        let kv_lora = 12usize;
+        let rope_d = 8usize;
+        let nope_d = 10usize;
+        let v_head_d = 10usize;
+        let q_head_dim = nope_d + rope_d;
+        let n_heads = 2usize;
+        let h = 32usize;
+        let inter_dense = 16usize;
+        let e_inter = 8usize;
+        let n_experts = 4usize;
+
+        let mla = MlaConfig {
+            q_lora_rank: 0, // lite variant (V2-Lite)
+            kv_lora_rank: kv_lora,
+            qk_rope_head_dim: rope_d,
+            qk_nope_head_dim: nope_d,
+            v_head_dim: v_head_d,
+            q_head_dim,
+            yarn_log_mul: 1.0,
+        };
+
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.architecture = crate::config::Architecture::DeepSeek;
+        cfg.hidden_size = h;
+        cfg.intermediate_size = inter_dense;
+        cfg.num_attention_heads = n_heads;
+        cfg.num_kv_heads = 1; // MQA over the shared latent
+        cfg.head_dim = mla.cache_dim();
+        cfg.rope_dim = Some(rope_d);
+        cfg.rope_type = crate::config::RopeType::Norm;
+        cfg.mla = Some(mla);
+        cfg.n_experts = n_experts;
+        cfg.n_experts_used = 2;
+        cfg.deepseek_moe = Some(DeepSeekMoeConfig {
+            expert_intermediate_size: e_inter,
+            n_shared_experts: 1,
+            leading_dense_layers: 1,
+            sigmoid_gating: false,
+            weights_norm: false,
+            routed_scaling_factor: None,
+        });
+
+        // synthetic weights (deterministic LCG) -- a pure fn so both `run`
+        // and the multi-step section can build fresh copies
+        fn build_qw(
+            cfg: &ModelConfig,
+            mla: &MlaConfig,
+            n_heads: usize,
+            q_dim: usize,
+            vo_dim: usize,
+            cache_d: usize,
+            kv_lora: usize,
+            nope_d: usize,
+            v_head_d: usize,
+            inter_dense: usize,
+            e_inter: usize,
+            n_experts: usize,
+        ) -> crate::weights::QuantizedWeights {
+            let h = cfg.hidden_size;
+            let mut seed = 0xdee05eedu64;
+            let mut rnd = move || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 33) as f32 / u32::MAX as f32) * 1.0 - 0.5
+            };
+            let mut rw = |n: usize| (0..n).map(|_| rnd()).collect::<Vec<f32>>();
+            let mut qw = crate::weights::QuantizedWeights::empty();
+            let ins =
+                |qw: &mut crate::weights::QuantizedWeights, name: String, data: Vec<f32>| {
+                    qw.insert_f32(name, data);
+                };
+            ins(
+                &mut qw,
+                "model.embed_tokens.weight".into(),
+                rw(cfg.vocab_size * h),
+            );
+            ins(&mut qw, "model.norm.weight".into(), rw(h));
+            let _ = mla;
+            for layer in 0..cfg.num_layers {
+                let p = format!("model.layers.{layer}");
+                ins(&mut qw, format!("{p}.input_layernorm.weight"), rw(h));
+                ins(&mut qw, format!("{p}.post_attention_layernorm.weight"), rw(h));
+                ins(&mut qw, format!("{p}.self_attn.q_proj.weight"), rw(q_dim * h));
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+                    rw(cache_d * h),
+                );
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.kv_a_layernorm.weight"),
+                    rw(kv_lora),
+                );
+                // k_b: per head [kv_lora rows][nope cols]; v_b: per head [v_head][kv_lora]
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.k_b_proj.weight"),
+                    rw(n_heads * kv_lora * nope_d),
+                );
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.v_b_proj.weight"),
+                    rw(n_heads * v_head_d * kv_lora),
+                );
+                ins(&mut qw, format!("{p}.self_attn.o_proj.weight"), rw(h * vo_dim));
+                if layer < 1 {
+                    // leading dense FFN
+                    ins(&mut qw, format!("{p}.mlp.gate_proj.weight"), rw(inter_dense * h));
+                    ins(&mut qw, format!("{p}.mlp.up_proj.weight"), rw(inter_dense * h));
+                    ins(&mut qw, format!("{p}.mlp.down_proj.weight"), rw(h * inter_dense));
+                } else {
+                    ins(&mut qw, format!("{p}.mlp.gate.weight"), rw(n_experts * h));
+                    for e in 0..n_experts {
+                        ins(&mut qw, format!("{p}.mlp.experts.{e}.gate_proj.weight"), rw(e_inter * h));
+                        ins(&mut qw, format!("{p}.mlp.experts.{e}.up_proj.weight"), rw(e_inter * h));
+                        ins(&mut qw, format!("{p}.mlp.experts.{e}.down_proj.weight"), rw(h * e_inter));
+                    }
+                    let s_inter = 1 * e_inter;
+                    ins(&mut qw, format!("{p}.mlp.shared_experts.gate_proj.weight"), rw(s_inter * h));
+                    ins(&mut qw, format!("{p}.mlp.shared_experts.up_proj.weight"), rw(s_inter * h));
+                    ins(&mut qw, format!("{p}.mlp.shared_experts.down_proj.weight"), rw(h * s_inter));
+                }
+            }
+            // NOTE: no lm_head.weight -- tied to the embedding (deepseek2)
+            qw
+        }
+        let q_dim = n_heads * q_head_dim;
+        let vo_dim = n_heads * v_head_d;
+        let cache_d = mla.cache_dim();
+        let run = |tokens: &[u32]| {
+            let model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+            let mut m = model;
+            m.quantized_weights = Some(build_qw(
+                &cfg, &mla, n_heads, q_dim, vo_dim, cache_d, kv_lora, nope_d, v_head_d,
+                inter_dense, e_inter, n_experts,
+            ));
+            let mut session = InferenceSession::new(&cfg, TraceLevel::Off, 7);
+            m.forward(&mut session, tokens)
+        };
+
+        let l1 = run(&[1, 2, 3]);
+        assert_eq!(l1.len(), cfg.vocab_size);
+        assert!(l1.iter().all(|v| v.is_finite()));
+        assert!(l1.iter().any(|&v| v != 0.0));
+
+        // determinism: same tokens, fresh session -> identical logits
+        let l1b = run(&[1, 2, 3]);
+        let max_diff: f32 = l1.iter().zip(&l1b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert_eq!(max_diff, 0.0, "MLA forward must be deterministic");
+
+        // multi-step: continue the same session (KV grows, positions advance)
+        let model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        let mut m = model;
+        m.quantized_weights = Some(build_qw(
+            &cfg, &mla, n_heads, q_dim, vo_dim, cache_d, kv_lora, nope_d, v_head_d,
+            inter_dense, e_inter, n_experts,
+        ));
+        let mut session = InferenceSession::new(&cfg, TraceLevel::Off, 7);
+        let _ = m.forward(&mut session, &[1, 2, 3]);
+        let l2 = m.forward(&mut session, &[4]);
+        assert!(l2.iter().all(|v| v.is_finite()));
+        // the continuation must differ from a fresh single-token run (KV state)
+        let l2_fresh = run(&[4]);
+        let diff: f32 = l2.iter().zip(&l2_fresh).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(diff > 0.0, "cached continuation should differ from fresh");
+    }
+
+    /// The q_lora (non-lite) variant: q_a -> q_a_layernorm -> q_b.
+    #[test]
+    fn test_mla_forward_quantized_q_lora() {
+        use crate::config::MlaConfig;
+
+        let kv_lora = 8usize;
+        let rope_d = 4usize;
+        let nope_d = 6usize;
+        let v_head_d = 6usize;
+        let q_head_dim = nope_d + rope_d;
+        let n_heads = 2usize;
+        let h = 16usize;
+        let q_lora = 12usize;
+
+        let mla = MlaConfig {
+            q_lora_rank: q_lora,
+            kv_lora_rank: kv_lora,
+            qk_rope_head_dim: rope_d,
+            qk_nope_head_dim: nope_d,
+            v_head_dim: v_head_d,
+            q_head_dim,
+            yarn_log_mul: 1.0,
+        };
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.architecture = crate::config::Architecture::DeepSeek;
+        cfg.hidden_size = h;
+        cfg.intermediate_size = 12;
+        cfg.num_attention_heads = n_heads;
+        cfg.num_kv_heads = 1;
+        cfg.head_dim = mla.cache_dim();
+        cfg.rope_dim = Some(rope_d);
+        cfg.rope_type = crate::config::RopeType::Norm;
+        cfg.mla = Some(mla);
+
+        let mut seed = 0xabcdu64;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / u32::MAX as f32) - 0.5
+        };
+        let mut rw = |n: usize| (0..n).map(|_| rnd()).collect::<Vec<f32>>();
+
+        let mut qw = crate::weights::QuantizedWeights::empty();
+        qw.insert_f32("model.embed_tokens.weight".into(), rw(cfg.vocab_size * h));
+        qw.insert_f32("model.norm.weight".into(), rw(h));
+        let q_dim = n_heads * q_head_dim;
+        let vo_dim = n_heads * v_head_d;
+        let cache_d = mla.cache_dim();
+        for layer in 0..cfg.num_layers {
+            let p = format!("model.layers.{layer}");
+            qw.insert_f32(format!("{p}.input_layernorm.weight"), rw(h));
+            qw.insert_f32(format!("{p}.post_attention_layernorm.weight"), rw(h));
+            qw.insert_f32(format!("{p}.self_attn.q_a_proj.weight"), rw(q_lora * h));
+            qw.insert_f32(format!("{p}.self_attn.q_a_layernorm.weight"), rw(q_lora));
+            qw.insert_f32(format!("{p}.self_attn.q_b_proj.weight"), rw(q_dim * q_lora));
+            qw.insert_f32(format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), rw(cache_d * h));
+            qw.insert_f32(format!("{p}.self_attn.kv_a_layernorm.weight"), rw(kv_lora));
+            qw.insert_f32(format!("{p}.self_attn.k_b_proj.weight"), rw(n_heads * kv_lora * nope_d));
+            qw.insert_f32(format!("{p}.self_attn.v_b_proj.weight"), rw(n_heads * v_head_d * kv_lora));
+            qw.insert_f32(format!("{p}.self_attn.o_proj.weight"), rw(h * vo_dim));
+            qw.insert_f32(format!("{p}.mlp.gate_proj.weight"), rw(cfg.intermediate_size * h));
+            qw.insert_f32(format!("{p}.mlp.up_proj.weight"), rw(cfg.intermediate_size * h));
+            qw.insert_f32(format!("{p}.mlp.down_proj.weight"), rw(h * cfg.intermediate_size));
+        }
+
+        let model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        let mut m = model;
+        m.quantized_weights = Some(qw);
+        let mut session = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let logits = m.forward(&mut session, &[5, 6, 7]);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert!(logits.iter().any(|&v| v != 0.0));
+    }
+
     #[test]
     fn test_falcon_config_from_hf_json() {
         let json = r#"{
@@ -12760,6 +13444,8 @@ mod tests {
             rope_dim: None,
             architecture: crate::config::Architecture::Llama,
             n_experts: 0,
+            mla: None,
+            deepseek_moe: None,
             n_experts_used: 0,
             use_layernorm: false,
             use_alibi: false,
@@ -12910,6 +13596,8 @@ mod tests {
             rope_dim: None,
             architecture: crate::config::Architecture::Llama,
             n_experts: 0,
+            mla: None,
+            deepseek_moe: None,
             n_experts_used: 0,
             use_layernorm: false,
             use_alibi: false,

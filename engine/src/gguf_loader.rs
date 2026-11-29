@@ -832,6 +832,54 @@ fn split_fused_qkv(
     ])
 }
 
+/// Split a fused 3D deepseek2 expert tensor
+/// (`blk.N.ffn_{gate,up,down}_exps.weight`, ggml ne = [n_embd, n_ff,
+/// n_expert]) into per-expert 2D views. The blob is expert-major with each
+/// expert's [n_ff][n_embd] slice contiguous (the convert script stacks the
+/// per-expert HF tensors along dim 0), so the byte slices are exact.
+fn split_fused_deepseek_exps(
+    gguf_name: &str,
+    dims: &[u64],
+    byte_size: usize,
+) -> Option<Vec<(String, Vec<u64>, usize, usize)>> {
+    if dims.len() != 3 {
+        return None;
+    }
+    let (blk_n, proj, n_expert) = {
+        let name = gguf_name.strip_suffix(".weight")?;
+        let rest = name.strip_prefix("blk.")?;
+        let dot = rest.find('.')?;
+        let blk_n = &rest[..dot];
+        let suffix = &rest[dot + 1..];
+        // fused: "ffn_gate_exps"; pre-split view: "ffn_gate_exps.3" (skip)
+        let (proj, e) = suffix.split_once("_exps")?;
+        let e = if e.is_empty() { "" } else { e.strip_prefix('.')? };
+        if !e.is_empty() {
+            return None;
+        }
+        match proj {
+            "ffn_gate" | "ffn_up" | "ffn_down" => (blk_n.to_string(), proj, dims[2] as usize),
+            _ => return None,
+        }
+    };
+    if n_expert == 0 || byte_size % n_expert != 0 {
+        return None;
+    }
+    let part_len = byte_size / n_expert;
+    Some(
+        (0..n_expert)
+            .map(|e| {
+                (
+                    format!("blk.{blk_n}.{proj}_exps.{e}.weight"),
+                    vec![dims[0], dims[1]],
+                    e * part_len,
+                    part_len,
+                )
+            })
+            .collect(),
+    )
+}
+
 /// Split a fused `blk.N.ffn_up.weight` tensor (Phi-3/3.5: gate_up_proj, and
 /// GGUFs built with --fuse-qkv-style FFN fusion) into separate ffn_gate +
 /// ffn_up entries. Layout per llama.cpp phi3 + ggml_swiglu: the matrix is
@@ -953,7 +1001,43 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
             "ssm_ba.weight" => "ssm.beta_alpha.weight",
             "ssm_alpha.weight" => "ssm.alpha.weight",
             "ssm_beta.weight" => "ssm.beta.weight",
-            _ => return None,
+            // deepseek2 MLA (llama.cpp deepseek2.cpp; the split k_b/v_b form
+            // from fresh conversions -- the fused attn_kv_b of old GGUFs is
+            // NOT supported, re-convert with a current llama.cpp)
+            "attn_q_a.weight" => "self_attn.q_a_proj.weight",
+            "attn_q_a_norm.weight" => "self_attn.q_a_layernorm.weight",
+            "attn_q_b.weight" => "self_attn.q_b_proj.weight",
+            "attn_kv_a_mqa.weight" => "self_attn.kv_a_proj_with_mqa.weight",
+            "attn_kv_a_norm.weight" => "self_attn.kv_a_layernorm.weight",
+            "attn_k_b.weight" => "self_attn.k_b_proj.weight",
+            "attn_v_b.weight" => "self_attn.v_b_proj.weight",
+            // deepseek2 MoE (router / shared experts / V3 selection bias)
+            "ffn_gate_inp.weight" => "mlp.gate.weight",
+            "ffn_gate_shexp.weight" => "mlp.shared_experts.gate_proj.weight",
+            "ffn_up_shexp.weight" => "mlp.shared_experts.up_proj.weight",
+            "ffn_down_shexp.weight" => "mlp.shared_experts.down_proj.weight",
+            "ffn_exp_probs_b.weight" => "mlp.exp_probs_bias.weight",
+            _ => {
+                // deepseek2 fused 3D expert tensors, pre-split by
+                // split_fused_deepseek_exps into per-expert views named
+                // ffn_{gate,up,down}_exps.{e}.weight
+                if let Some(rest) = suffix.strip_suffix(".weight") {
+                    if let Some((proj, e)) = rest.split_once("_exps.") {
+                        let hf_proj = match proj {
+                            "ffn_gate" => "gate_proj",
+                            "ffn_up" => "up_proj",
+                            "ffn_down" => "down_proj",
+                            _ => return None,
+                        };
+                        if e.chars().all(|c| c.is_ascii_digit()) && !e.is_empty() {
+                            return Some(format!(
+                                "model.layers.{n}.mlp.experts.{e}.{hf_proj}.weight"
+                            ));
+                        }
+                    }
+                }
+                return None;
+            }
         };
         return Some(format!("model.layers.{n}.{hf_suffix}"));
     }
@@ -1355,6 +1439,68 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
 
     let head_dim = get_usize("attention.key_length").unwrap_or(hidden_size / num_attention_heads);
 
+    // deepseek2 (MLA): force the MQA-shaped latent cache -- 1 kv "head" of
+    // width kv_lora_rank + qk_rope (the GGUF attention.key_length already IS
+    // the latent width: the convert script writes key_length = kv_lora +
+    // qk_rope). head_count_kv is whatever the HF config said -- irrelevant,
+    // the absorbed path attends over one shared latent per token.
+    let mut num_kv_heads = num_kv_heads;
+    let mut mla: Option<crate::config::MlaConfig> = None;
+    let mut deepseek_moe: Option<crate::config::DeepSeekMoeConfig> = None;
+    if matches!(arch, "deepseek2" | "deepseek2-ocr" | "kimi_k2") {
+        let kv_lora_rank = get_usize("attention.kv_lora_rank").ok_or_else(|| {
+            LoadError::GgufParse("missing attention.kv_lora_rank (deepseek2 MLA)".into())
+        })?;
+        let qk_rope = get_usize("rope.dimension_count")
+            .ok_or_else(|| LoadError::GgufParse("missing rope.dimension_count".into()))?;
+        // key_length_mla = qk_nope + qk_rope (per-head q width)
+        let q_head_dim = get_usize("attention.key_length_mla").unwrap_or(192);
+        let qk_nope = q_head_dim - qk_rope;
+        let v_head_dim = get_usize("attention.value_length_mla").unwrap_or(128);
+        let q_lora_rank = get_usize("attention.q_lora_rank").unwrap_or(0);
+        // llama.cpp TAG_DEEPSEEK2_YARN_LOG_MUL_FIX: the convert script writes
+        // 0.1 * mscale_all_dim; the loader divides it back out.
+        let yarn_log_mul = metadata
+            .get(&format!("{arch}.rope.scaling.yarn_log_multiplier"))
+            .and_then(|v| v.as_f32())
+            .map(|v| v / 0.1)
+            .unwrap_or(1.0);
+        mla = Some(crate::config::MlaConfig {
+            q_lora_rank,
+            kv_lora_rank,
+            qk_rope_head_dim: qk_rope,
+            qk_nope_head_dim: qk_nope,
+            v_head_dim,
+            q_head_dim,
+            yarn_log_mul,
+        });
+        num_kv_heads = 1;
+        if get_usize("expert_count").unwrap_or(0) > 0 {
+            deepseek_moe = Some(crate::config::DeepSeekMoeConfig {
+                expert_intermediate_size: get_usize("expert_feed_forward_length")
+                    .unwrap_or(intermediate_size),
+                n_shared_experts: get_usize("expert_shared_count").unwrap_or(0),
+                leading_dense_layers: get_usize("leading_dense_block_count").unwrap_or(0),
+                sigmoid_gating: metadata
+                    .get(&format!("{arch}.expert_gating_func"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s == "sigmoid")
+                    .unwrap_or(false),
+                weights_norm: metadata
+                    .get(&format!("{arch}.expert_weights_norm"))
+                    .and_then(|v| match v {
+                        GgufValue::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(false),
+                routed_scaling_factor: metadata
+                    .get(&format!("{arch}.expert_weights_scale"))
+                    .and_then(|v| v.as_f32()),
+            });
+        }
+    }
+
+
     let is_bitnet = arch.contains("bitnet");
 
     let file_type = metadata.get("general.file_type").and_then(|v| v.as_u32());
@@ -1539,6 +1685,8 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         } else {
             get_usize("rope.dimension_count")
         },
+        mla,
+        deepseek_moe,
         rope_scaling: {
             let scaling_type_str = metadata
                 .get(&format!("{arch}.rope.scaling.type"))
@@ -1858,6 +2006,7 @@ impl GgufLoader {
             }
             if let Some(parts) = split_fused_qkv(&info.name, &info.dims, byte_size, &metadata)
                 .or_else(|| split_fused_ffn_up(&info.name, &info.dims, byte_size, &metadata))
+                .or_else(|| split_fused_deepseek_exps(&info.name, &info.dims, byte_size))
             {
                 for (name, dims, off, len) in parts {
                     views.push(TensorView {
@@ -2224,6 +2373,23 @@ impl GgufLoader {
 
             let mapped_name =
                 map_gguf_name(&info.name, arch).unwrap_or_else(|| info.name.clone());
+            // deepseek2 fused 3D expert tensors: also register per-expert
+            // slices (contiguous in both the raw blob and the dequanted
+            // floats -- the dequant kernels are elementwise-sequential).
+            if let Some(parts) = split_fused_deepseek_exps(&info.name, &info.dims, byte_size) {
+                let part_elems = ne / parts.len();
+                for (name, _dims, off, len) in parts {
+                    let mapped =
+                        map_gguf_name(&name, arch).unwrap_or_else(|| name.clone());
+                    raw_tensors.insert(
+                        mapped.clone(),
+                        tensor_data[off..off + len].to_vec(),
+                    );
+                    tensor_dtypes.insert(mapped.clone(), info.dtype);
+                    let fo = off * ne / byte_size;
+                    tensors.insert(mapped, floats[fo..fo + part_elems].to_vec());
+                }
+            }
             raw_tensors.insert(mapped_name.clone(), tensor_data.to_vec());
             tensor_dtypes.insert(mapped_name.clone(), info.dtype);
             tensors.insert(mapped_name, floats);
@@ -2659,6 +2825,68 @@ mod tests {
         );
         assert_eq!(map_gguf_name("blk.0.unknown.weight", "llama"), None);
         assert_eq!(map_gguf_name("some_random_tensor", "llama"), None);
+    }
+
+    #[test]
+    fn test_map_gguf_name_deepseek2_mla() {
+        assert_eq!(
+            map_gguf_name("blk.0.attn_q_a.weight", "deepseek2"),
+            Some("model.layers.0.self_attn.q_a_proj.weight".into())
+        );
+        assert_eq!(
+            map_gguf_name("blk.0.attn_q_a_norm.weight", "deepseek2"),
+            Some("model.layers.0.self_attn.q_a_layernorm.weight".into())
+        );
+        assert_eq!(
+            map_gguf_name("blk.0.attn_kv_a_mqa.weight", "deepseek2"),
+            Some("model.layers.0.self_attn.kv_a_proj_with_mqa.weight".into())
+        );
+        assert_eq!(
+            map_gguf_name("blk.0.attn_kv_a_norm.weight", "deepseek2"),
+            Some("model.layers.0.self_attn.kv_a_layernorm.weight".into())
+        );
+        assert_eq!(
+            map_gguf_name("blk.3.attn_k_b.weight", "deepseek2"),
+            Some("model.layers.3.self_attn.k_b_proj.weight".into())
+        );
+        assert_eq!(
+            map_gguf_name("blk.3.attn_v_b.weight", "deepseek2"),
+            Some("model.layers.3.self_attn.v_b_proj.weight".into())
+        );
+        assert_eq!(
+            map_gguf_name("blk.9.ffn_gate_inp.weight", "deepseek2"),
+            Some("model.layers.9.mlp.gate.weight".into())
+        );
+        assert_eq!(
+            map_gguf_name("blk.9.ffn_gate_shexp.weight", "deepseek2"),
+            Some("model.layers.9.mlp.shared_experts.gate_proj.weight".into())
+        );
+        // per-expert views (pre-split by split_fused_deepseek_exps)
+        assert_eq!(
+            map_gguf_name("blk.9.ffn_gate_exps.7.weight", "deepseek2"),
+            Some("model.layers.9.mlp.experts.7.gate_proj.weight".into())
+        );
+        assert_eq!(
+            map_gguf_name("blk.9.ffn_down_exps.63.weight", "deepseek2"),
+            Some("model.layers.9.mlp.experts.63.down_proj.weight".into())
+        );
+    }
+
+    #[test]
+    fn test_split_fused_deepseek_exps() {
+        // ggml ne = [n_embd, n_ff, n_expert]; blob expert-major
+        let parts =
+            split_fused_deepseek_exps("blk.1.ffn_gate_exps.weight", &[64, 32, 4], 4 * 32 * 64 * 2)
+                .expect("split");
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].0, "blk.1.ffn_gate_exps.0.weight");
+        assert_eq!(parts[3].0, "blk.1.ffn_gate_exps.3.weight");
+        assert_eq!(parts[0].1, vec![64, 32]);
+        assert_eq!(parts[1].2, 32 * 64 * 2); // byte offset of expert 1
+        assert_eq!(parts[0].3, 32 * 64 * 2);
+        // 2D tensors and per-expert views are NOT split
+        assert!(split_fused_deepseek_exps("blk.1.ffn_gate.weight", &[64, 32], 128).is_none());
+        assert!(split_fused_deepseek_exps("blk.1.ffn_gate_exps.0.weight", &[64, 32, 4], 128).is_none());
     }
 
     #[test]
@@ -3145,5 +3373,55 @@ mod tests {
             crate::config::Architecture::Llama
         );
         assert_eq!(loader.config.hidden_act, crate::config::HiddenAct::SiluGate);
+    }
+
+    #[test]
+    fn test_extract_config_deepseek2() {
+        let mut meta: HashMap<String, GgufValue> = HashMap::new();
+        let mut kv = |k: &str, v: GgufValue| meta.insert(k.into(), v);
+        kv("general.architecture", GgufValue::String("deepseek2".into()));
+        kv("deepseek2.embedding_length", GgufValue::U32(2048));
+        kv("deepseek2.feed_forward_length", GgufValue::U32(2048));
+        kv("deepseek2.attention.head_count", GgufValue::U32(16));
+        kv("deepseek2.attention.head_count_kv", GgufValue::U32(16));
+        kv("deepseek2.block_count", GgufValue::U32(27));
+        kv("deepseek2.vocab_size", GgufValue::U32(102400));
+        kv("deepseek2.context_length", GgufValue::U32(163840));
+        kv("deepseek2.attention.key_length", GgufValue::U32(576));
+        kv("deepseek2.attention.value_length", GgufValue::U32(512));
+        kv("deepseek2.attention.kv_lora_rank", GgufValue::U32(512));
+        kv("deepseek2.attention.key_length_mla", GgufValue::U32(192));
+        kv("deepseek2.attention.value_length_mla", GgufValue::U32(128));
+        kv("deepseek2.rope.dimension_count", GgufValue::U32(64));
+        kv("deepseek2.expert_count", GgufValue::U32(64));
+        kv("deepseek2.expert_used_count", GgufValue::U32(6));
+        kv("deepseek2.expert_shared_count", GgufValue::U32(2));
+        kv("deepseek2.leading_dense_block_count", GgufValue::U32(1));
+        kv("deepseek2.expert_feed_forward_length", GgufValue::U32(1536));
+        kv(
+            "deepseek2.rope.scaling.yarn_log_multiplier",
+            GgufValue::F32(0.1),
+        );
+
+        let cfg = extract_config(&meta).unwrap();
+        assert_eq!(cfg.architecture, crate::config::Architecture::DeepSeek);
+        assert_eq!(cfg.num_kv_heads, 1, "MLA forces the MQA-shaped cache");
+        assert_eq!(cfg.head_dim, 576, "cache row = kv_lora + qk_rope");
+        let mla = cfg.mla.expect("mla config");
+        assert_eq!(mla.kv_lora_rank, 512);
+        assert_eq!(mla.qk_rope_head_dim, 64);
+        assert_eq!(mla.qk_nope_head_dim, 128);
+        assert_eq!(mla.v_head_dim, 128);
+        assert_eq!(mla.q_head_dim, 192);
+        assert_eq!(mla.q_lora_rank, 0, "lite: no q_lora key");
+        assert!((mla.yarn_log_mul - 1.0).abs() < 1e-6, "0.1 GGUF / 0.1 cancel");
+        let moe = cfg.deepseek_moe.expect("moe config");
+        assert_eq!(moe.expert_intermediate_size, 1536);
+        assert_eq!(moe.n_shared_experts, 2);
+        assert_eq!(moe.leading_dense_layers, 1);
+        assert!(!moe.sigmoid_gating, "V2: softmax gating");
+        assert_eq!(cfg.n_experts, 64);
+        assert_eq!(cfg.n_experts_used, 6);
+        assert_eq!(cfg.rope_dim, Some(64));
     }
 }
