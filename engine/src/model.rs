@@ -1976,36 +1976,6 @@ where
                 if layer == 0 {
                     if let Some(ref path) = dump_path {
                         g4_dump(path, "Kcur_normed-0", &k[..seq_len * kv_dim]);
-                        // Cross-check the v_proj GEMM against an exact f32
-                        // dequant of the same weight bytes.
-                        let vname = format!("{prefix}.self_attn.v_proj.weight");
-                        let mut v_ref = vec![0.0f32; seq_len * kv_dim];
-                        if let Some(bytes) = qw.get_q6k(&vname) {
-                            let w_f32 = crate::gguf_loader::dequant_q6k(bytes, kv_dim * h);
-                            self.pipeline
-                                .matmul_bt(&normed, &w_f32, &mut v_ref, seq_len, kv_dim, h)
-                                .unwrap();
-                        } else if let Some((dtype, bytes)) = qw.get_typed(&vname) {
-                            let mut w2 = vec![0.0f32; kv_dim * h];
-                            let _ = crate::gguf_loader::dequant_table_row(
-                                dtype, bytes, &mut w2, kv_dim * h,
-                            );
-                            self.pipeline
-                                .matmul_bt(&normed, &w2, &mut v_ref, seq_len, kv_dim, h)
-                                .unwrap();
-                        }
-                        g4_dump(path, "v_proj_ref_f32-0", &v_ref);
-                        g4_dump(path, "v_proj_mm-0", &v[..seq_len * kv_dim]);
-                        if f32mm {
-                            let w_cache = get_weight_f32(&f32_weight_cache, &vname, kv_dim, h);
-                            let mut w_inline = vec![0.0f32; kv_dim * h];
-                            if let Some(bytes) = qw.get_q6k(&vname) {
-                                w_inline =
-                                    crate::gguf_loader::dequant_q6k(bytes, kv_dim * h);
-                            }
-                            g4_dump(path, "v_w_cache-0", &w_cache);
-                            g4_dump(path, "v_w_inline-0", &w_inline);
-                        }
                     }
                 }
                 // Gemma-4: unweighted per-head RMSNorm on V before the
@@ -2201,25 +2171,6 @@ where
                 if let Some(ref path) = dump_path {
                     g4_dump(path, "attn_post_norm-0", &normed2);
                     g4_dump(path, "attn_out-0", &attn_out[..seq_len * q_dim]);
-                    // Cross-check the o_proj GEMM against an exact f32
-                    // dequant of the same weight bytes.
-                    if let Some(bytes) = qw.get_q4k(&format!("{prefix}.self_attn.o_proj.weight")) {
-                        let w_f32 =
-                            crate::gguf_loader::dequant_q4k(bytes, h * q_dim);
-                        let mut o_ref = vec![0.0f32; seq_len * h];
-                        self.pipeline
-                            .matmul_bt(
-                                &attn_out[..seq_len * q_dim],
-                                &w_f32,
-                                &mut o_ref,
-                                seq_len,
-                                h,
-                                q_dim,
-                            )
-                            .unwrap();
-                        g4_dump(path, "o_proj_ref_f32-0", &o_ref);
-                        g4_dump(path, "o_proj_mm-0", &o_proj[..seq_len * h]);
-                    }
                 }
             }
 

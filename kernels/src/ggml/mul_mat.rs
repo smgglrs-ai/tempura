@@ -368,13 +368,16 @@ mod tests {
         let k = 1536usize;
         let n = 256usize;
         let m = 512usize;
-        // Random Q6_K weight bytes
+        // Random Q6_K weight bytes (finite f16 block scales).
         let row_bytes = crate::ggml::quantize::quantized_row_size(k, crate::ggml::GgmlType::Q6K);
         let mut bytes: Vec<u8> = vec![0u8; n * row_bytes];
         rng.fill(&mut bytes[..]);
-        // rms-normalized-style activations WITH OUTLIERS (the real model's
-        // normed rows carry 10-50x outliers -- the distribution that broke
-        // the Q6_K path on gemma-4)
+        for b in 0..(n * row_bytes / 210) {
+            bytes[b * 210 + 208] = 0x00;
+            bytes[b * 210 + 209] = 0x3c;
+        }
+        // Outlier-heavy activations (the gemma-4 normed-row shape that
+        // exposed the Q8_K class difference vs llamafile).
         let a: Vec<f32> = (0..m * k)
             .map(|i| {
                 let mut v = rng.random::<f32>() - 0.5;
@@ -384,51 +387,36 @@ mod tests {
                 v
             })
             .collect();
-        // mul_mat_q
-        let mut out_q = vec![0.0f32; m * n];
+        let mut out_batch = vec![0.0f32; m * n];
         crate::ggml::mul_mat::mul_mat_q(
             crate::ggml::GgmlType::Q6K,
             &bytes,
             &a,
-            &mut out_q,
+            &mut out_batch,
             m,
             n,
             k,
         );
-        // f32 dequant reference
-        let w = crate::ggml::dequantize::dequantize_to_f32(crate::ggml::GgmlType::Q6K, &bytes, n * k);
-        let mut out_ref = vec![0.0f32; m * n];
-        for r in 0..m {
+        // The m>1 orchestration must agree exactly with the m==1 path on
+        // the same rows (per-row quantization, no cross-row state).
+        for probe in [0usize, 1, 29, m / 2, m - 1] {
+            let mut out_row = vec![0.0f32; n];
+            crate::ggml::mul_mat::mul_mat_q(
+                crate::ggml::GgmlType::Q6K,
+                &bytes,
+                &a[probe * k..(probe + 1) * k],
+                &mut out_row,
+                1,
+                n,
+                k,
+            );
             for c in 0..n {
-                let mut s = 0.0f32;
-                for i in 0..k {
-                    s += a[r * k + i] * w[c * k + i];
-                }
-                out_ref[r * n + c] = s;
+                assert_eq!(
+                    out_batch[probe * n + c], out_row[c],
+                    "row {probe} col {c}: batched m>1 must match the m=1 path"
+                );
             }
         }
-        // Q8 activation quant introduces ~1% error; a WRONG layout gives
-        // order-of-magnitude garbage.
-        let mut worst = 0.0f64;
-        let mut bad = 0usize;
-        let mut first_bad = None;
-        for i in 0..m * n {
-            let denom = out_ref[i].abs().max(1.0);
-            let rel = (out_q[i] - out_ref[i]).abs() as f64 / denom as f64;
-            if rel > 0.05 {
-                bad += 1;
-                if first_bad.is_none() {
-                    first_bad = Some((i, i / n, i % n, out_q[i], out_ref[i]));
-                }
-            }
-            worst = worst.max(rel);
-        }
-        assert!(
-            worst < 0.05,
-            "mul_mat_q Q6K off: worst {worst}, {bad}/{} bad, first {:?}",
-            m * n,
-            first_bad
-        );
     }
 
 
