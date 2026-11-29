@@ -5,7 +5,102 @@ Archive completed items to docs/history/.
 
 ## Latest session status
 
+**STATUS 2026-11-29 (Gemma-4 text stack, branch `gemma4` from longtail —
+REAL-MODEL VALIDATED on the E2B: ppl vs llama.cpp 123.5597 vs 123.1802 =
+ratio 1.0031 PASS, coherent greedy generation; the whole gemma-4
+mechanism set — PLE, KV-shared layers, dual head dims, partial rope,
+V-norm — implemented in a dedicated forward, plus ONE real engine bug
+found and fixed via a llama-imatrix differential): (1) WHAT LANDS
+(engine config.rs / gguf_loader.rs / kv_cache.rs / model.rs /
+tokenizer.rs):
+   * **Config** — `Gemma4Extras`: per-layer SWA pattern ARRAY (GGUF
+     attention.sliding_window_pattern, HF layer_types; 4:1 on the E2B,
+     NOT gemma-3's modulo pattern), dual head dims (attention.
+     key_length_swa=256 vs key_length=512 on the E2B), KV-shared
+     layers (attention.shared_kv_layers=20 of 35 on the E2B: layers
+     >= n_own attend over layer n_own-(is_swa?2:1), no own K/V),
+     PLE dim (embedding_length_per_layer_input=256), per-layer FFN
+     widths (use_double_wide_mlp doubles it on KV-shared layers:
+     6144 -> 12288 on the E2B), rot_pairs_full (from the rope_freqs
+     tensor's 1.0-vs-1e30 factors). Attention scale is EXACTLY 1.0
+     (llama.cpp self.scaling=1.0, no 1/sqrt(d)); norms carry NO
+     (1+w) offset (converter norm_shift 0.0); GeGLU. Helpers:
+     layer_head_dim / layer_kv_slot / kv_cache_slot_count /
+     kv_cache_head_dims / layer_has_own_kv / layer_ffn_size.
+   * **KvCache** — per-slot head dims (full-attention slots run 512,
+     SWA slots 256 on the E2B; uniform for every other arch).
+   * **Forward** — dedicated `forward_gemma4_quantized` (every
+     mechanism is per-layer-shaped, so threading the generic paths
+     was riskier than isolation): PLE precompute (rms_norm with
+     eps*n_embd + folded 1/sqrt2 norm weights + sqrt(ple/2)-scaled
+     table lookup) and the per-layer gating block (gelu(inp_gate) *
+     per-layer input -> proj -> post_norm -> residual), KV-shared
+     layers, partial NEOX rope on full layers (pairs < rot_pairs,
+     theta 1e6 vs swa 10000), unweighted per-head V RMSNorm before
+     the cache write, q/k weighted head-norms, Gemma-2-style
+     attn/ffn post-norms, per-layer widths, layer_output_scale,
+     final logit softcap 30. GEMMs through the ggml mul_mat_q
+     dispatcher (typed/mmap/f32); TEMPURA_G4_F32MM=1 switches to an
+     exact f32-dequant class (llamafile parity) and
+     TEMPURA_G4_NO_VNORM / TEMPURA_G4_DEBUG / TEMPURA_G4_DUMP /
+     TEMPURA_G4_IMATRIX are bisect/diff knobs.
+   * **Loader** — gemma4 keys incl. the scalar-or-array
+     feed_forward_length / head_count_kv / sliding_window_pattern,
+     PLE + rope_freqs + per-layer tensor name mappings
+     (blk.N.inp_gate/proj/post_norm -> ple.*, layer_output_scale),
+     the PLE table kept RAW (per-token row dequant — the f32
+     expansion would be vocab*ple_total*4 = 9.4GB), and
+     dequant_table_row (F32/F16/Q4K/Q5K/Q6K/Q8_0 rows; Q5_K
+     bit-exact vs the ggml reference by unit test).
+   * **Tokenizer** — gemma4 = SPM-style BPE (llama.cpp
+     LLAMA_VOCAB_PRE_TYPE_GEMMA4): Replace(' '->U+2581) normalizer,
+     newline-split pre-tokenizer, byte-fallback+fuse decoder,
+     merges from the GGUF; prompt tokens bit-identical to
+     llama-tokenize on the E2B.
+   * **VALIDATION (fishtank, unsloth gemma-4-E2B-it Q4_K_M)** —
+     ppl 32x512-token wikitext-2 chunks: tempura CPU 123.5597 vs
+     llama.cpp 786da859 123.1802 = 1.0031 PASS (8160 tokens,
+     0 NaN; /tmp/gemma4-ppl-32.log on fishtank). Greedy smoke:
+     "The capital of France is Paris." / "Water boils at a
+     temperature of 100 degrees Celsius at standard atmospheric
+     pressure" (llama: "...100°C at standard atmospheric pressure"
+     — same content; the Q8_K-activation-quant class vs llamafile
+     shows as wording, not quality). CPU-only (no-GPU) leg; decode
+     ~4.3 tok/s through mul_mat_q m=1 (validation-speed, not
+     tuned).
+   * **THE BUG THE DIFFERENTIAL CAUGHT** (the round's real find): the
+     v_proj presence check consulted only get_f32/get_typed — the
+     mmap'd Q6_K v_proj was invisible, so EVERY layer silently fell
+     into the "use_alternative_attention" V:=K fallback (V = raw
+     pre-norm K). Symptom: greedy garbage, ppl 912x. FOUND via a
+     llama-side activation differential: patched the local
+     llama-imatrix with an IK_DUMP_FILE value-dump callback
+     (llama-tensor names/values/norms), added the mirror
+     TEMPURA_G4_DUMP to our forward, and walked the chain —
+     inp_scaled/attn_norm/Q/K-normed bit-identical, V diverged,
+     kqv_out (=V at pos 0) pinned the o_proj input, and the
+     inline-f32 cross-check exonerated the GEMM. Also documented
+     along the way: mul_mat_q's Q8_K activation quantization is a
+     NUMERICS-CLASS difference vs llama.cpp's llamafile-sgemm (which
+     dequantizes to f32) — on this model's outlier-heavy normalized
+     activations a single 40x outlier zeroes its whole 256-block;
+     harmless for the ppl gate (1.0031) but visible in greedy
+     wording; kernels gained a batched-vs-single mul_mat_q
+     consistency test.
+   * **Partials / out of scope v1** (documented honestly): MoE (the
+     26B-A4B: shared-expert MLP + softmax-router-with-scale MoE FFN
+     are parsed in the loader's key set but NOT wired into the
+     forward), the 12B Unified linear-projection input path,
+     vision/audio (SigLIP + conformer), MTP drafters
+     (gemma4-assistant), the GPU paths (cutile/oxide know nothing
+     of gemma-4; the cutile leg would need the same per-layer
+     plumbing), and the 31B/12B/E4B sizes (config + loader handle
+     them generically but only the E2B is validated). The
+     llama-imatrix patch on /data/llama-dbg is a LOCAL debug hack
+     (whitelisted value dumps, no math changes).
+
 **STATUS 2026-11-28 (long-tail round, worktree `longtail` — architecture
+
 coverage: Qwen3 dense+MoE / Gemma-3 / Llama-4 config+forward mappings
 landed with CPU tests, REAL-MODEL VALIDATION on Qwen3-0.6B (ppl vs
 llama.cpp), and the sampled-speculation follow-up implemented with the

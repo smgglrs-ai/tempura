@@ -109,7 +109,7 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   `VerifiedEquivalent` impl. GPU-vs-CPU comparisons under `cutile` feature.
 
 - **engine/** (`tempura-engine`, ~31k lines) —
-  - `config.rs`: `ModelConfig` maps 29 HF `model_type`s onto 6 architecture
+  - `config.rs`: `ModelConfig` maps 30+ HF `model_type`s onto 6 architecture
     families (Llama — incl. qwen*/mistral/yi/bitnet/deepseek — GPT-2, Phi,
     Gemma, Falcon, MPT) with per-family quirks: Gemma offset-RMSNorm +
     embedding scale + logit softcapping, Phi parallel attn+FFN, MPT ALiBi,
@@ -336,7 +336,18 @@ Qwen3.6-27B weights** — see open work.
       1.0038; f32 prefill path wired, quantized-decode SWA +
       paged-attention window = recorded gaps) + Llama-4 config-level only (rope pairing/patterns parsed;
       chunked attention + interleaved MoE NOT wired — do not claim
-      support)
+      support); 2026-11-29 (branch gemma4): **Gemma-4 TEXT stack** —
+      dedicated forward_gemma4_quantized (per-layer SWA pattern array,
+      dual head dims 256/512, KV-shared layers, PLE per-layer
+      embeddings, partial NEOX rope on full layers via the rope_freqs
+      factors, unweighted per-head V RMSNorm, attn scale 1.0, GeGLU,
+      double-wide MLP on KV-shared layers, layer_output_scale, final
+      softcap), per-slot KV-cache head dims, gemma4 SPM-style-BPE
+      tokenizer, GGUF keys incl. scalar-or-array forms; REAL-MODEL
+      VALIDATED on gemma-4-E2B-it Q4_K_M: ppl 123.5597 vs llama.cpp
+      123.1802 = 1.0031 PASS, coherent greedy; MoE (26B-A4B), 12B
+      Unified input path, vision/audio, MTP drafters, GPU paths =
+      recorded gaps — do not claim them
 - [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent + chunk)
 - [x] MoE (top-k routing, Qwen-style weight naming)
 - [x] BitNet b1.58 validated end-to-end vs microsoft/bitnet-b1.58-2B-4T-gguf
