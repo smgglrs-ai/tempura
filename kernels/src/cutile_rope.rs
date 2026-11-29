@@ -1832,3 +1832,50 @@ impl CutileRoPE {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod custom_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn custom_rope_two_positions_one_head() {
+        let rope = CutileRoPE::new().expect("rope init");
+        let stream = rope.stream().clone();
+        // x: [2 tokens][1 head][8] -- rope_dim 8, half 4
+        let x: Vec<f32> = vec![
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+            0.5, -1.0, 2.0, -3.0, 4.0, -5.0, 6.0, -7.0,
+        ];
+        let x_dev: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(x.clone()))
+            .sync_on(&stream)
+            .expect("upload")
+            .into();
+        // tables: pos 0 = identity, pos 1 = 90-degree rotation
+        let cos_pos: Vec<f32> = vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let sin_pos: Vec<f32> = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let mut scratch = RopeScratch::new(&stream, 1, 8).expect("scratch");
+        let out = rope
+            .forward_device_scratch_custom(
+                &x_dev,
+                &[0, 1],
+                &cos_pos,
+                &sin_pos,
+                2,
+                1,
+                8,
+                &mut scratch,
+                &stream,
+            )
+            .expect("rope");
+        let got = out.to_host_vec().sync_on(&stream).expect("download");
+        // expected: t0 unchanged; t1 pairs (x0,x1) -> (-x1, x0)
+        let want: Vec<f32> = vec![
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+            1.0, 0.5, 3.0, 2.0, 5.0, 4.0, 7.0, 6.0,
+        ];
+        let md: f32 = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        eprintln!("custom_rope_two_positions_one_head: got {got:?} want {want:?} maxdiff {md}");
+        assert!(md < 1e-5, "maxdiff {md}: got {got:?} want {want:?}");
+    }
+}
