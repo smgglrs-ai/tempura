@@ -6514,8 +6514,22 @@ where
                             let tok_out = &mut down_out[t * h..(t + 1) * h];
                             let mut gate_b = vec![0.0f32; e_inter];
                             let mut up_b = vec![0.0f32; e_inter];
+                            if dbg_moe && t == seq_len - 1 {
+                                eprintln!(
+                                    "[MLA L1 MoE] tok{t} ffn_input[0..4]={:?} norm={:.4}",
+                                    &tok_in[..4.min(h)],
+                                    tok_in.iter().map(|v| v * v).sum::<f32>().sqrt()
+                                );
+                            }
                             for (e, w) in selected.iter().copied() {
                                 qmm(None, tok_in, &format!("model.layers.{layer}.mlp.experts.{e}.gate_proj.weight"), &mut gate_b, 1, e_inter, h);
+                                if dbg_moe && t == seq_len - 1 && e == selected[0].0 {
+                                    eprintln!(
+                                        "[MLA L1 MoE] tok{t} expert {e} gate_b[0..4]={:?} norm={:.4}",
+                                        &gate_b[..4.min(e_inter)],
+                                        gate_b.iter().map(|v| v * v).sum::<f32>().sqrt()
+                                    );
+                                }
                                 qmm(None, tok_in, &format!("model.layers.{layer}.mlp.experts.{e}.up_proj.weight"), &mut up_b, 1, e_inter, h);
                                 for i in 0..e_inter {
                                     gate_b[i] = tempura_kernels::portable_math::portable_silu(gate_b[i]) * up_b[i];
