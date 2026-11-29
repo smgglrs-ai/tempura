@@ -111,12 +111,12 @@ pub mod kernels {
 /// GPU-side prism.hadamard forward transform (signs + blockwise FWHT +
 /// 1/sqrt(B) scale) over row-major [m x width] activations.
 ///
-/// Stateless per instance apart from two ping-pong scratch buffers that grow
-/// to the largest transform seen. Threaded through a RefCell by the caller
-/// (single engine thread, like every other cutile scratch).
+/// Holds two ping-pong scratch buffers that grow to the largest transform
+/// seen. Threaded through a RefCell by the caller (single engine thread,
+/// like every other cutile scratch).
 pub struct CutileHadamard {
-    scratch_a: Option<Arc<Tensor<f32>>>,
-    scratch_b: Option<Arc<Tensor<f32>>>,
+    scratch_a: Option<Tensor<f32>>,
+    scratch_b: Option<Tensor<f32>>,
 }
 
 unsafe impl Send for CutileHadamard {}
@@ -131,19 +131,18 @@ impl CutileHadamard {
     }
 
     fn ensure_scratch(
-        scratch: &mut Option<Arc<Tensor<f32>>>,
+        scratch: &mut Option<Tensor<f32>>,
         stream: &Arc<Stream>,
         n: usize,
-    ) -> std::result::Result<Arc<Tensor<f32>>, KernelError> {
+    ) -> std::result::Result<Tensor<f32>, KernelError> {
         if let Some(t) = scratch.as_ref() {
             if t.shape()[0] >= n as i32 {
                 return Ok(t.clone());
             }
         }
-        let t: Arc<Tensor<f32>> = api::zeros::<f32>(&[n])
+        let t: Tensor<f32> = api::zeros::<f32>(&[n])
             .sync_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
-            .into();
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         *scratch = Some(t.clone());
         Ok(t)
     }
@@ -176,18 +175,18 @@ impl CutileHadamard {
         let buf_b = Self::ensure_scratch(&mut self.scratch_b, stream, n)?;
 
         // 1. signs pass: x -> buf_a
-        let out_a = buf_a.partition([block]);
+        let out_a = buf_a.clone().partition([block]);
         let (_o, _x, _s, _nb) = kernels::hd_signs(out_a, x.clone(), signs.clone(), nb as i32)
             .generics(vec![block.to_string()])
             .sync_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
         // 2. butterfly stages, ping-pong between buf_a and buf_b
-        let mut src = buf_a;
-        let mut dst = buf_b;
+        let mut src: Arc<Tensor<f32>> = Arc::new(buf_a);
+        let mut dst: Arc<Tensor<f32>> = Arc::new(buf_b);
         let mut h = 1usize;
         while h < block {
-            let out_p = dst.partition([h]);
+            let out_p = dst.as_ref().clone().partition([h]);
             let (_o, _x) = kernels::hd_butterfly(out_p, src.clone())
                 .generics(vec![h.to_string()])
                 .sync_on(stream)
@@ -197,18 +196,17 @@ impl CutileHadamard {
         }
 
         // 3. scale pass: src -> fresh result tensor
-        let result: Arc<Tensor<f32>> = api::zeros::<f32>(&[n])
+        let result_t: Tensor<f32> = api::zeros::<f32>(&[n])
             .sync_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
-            .into();
-        let out_r = result.partition([block]);
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let out_r = result_t.clone().partition([block]);
         let scale = 1.0 / (block as f32).sqrt();
         let (_o, _x, _s) = kernels::hd_scale(out_r, src.clone(), scale)
             .generics(vec![block.to_string()])
             .sync_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
-        Ok(result)
+        Ok(Arc::new(result_t))
     }
 }
 
