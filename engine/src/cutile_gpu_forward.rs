@@ -8784,6 +8784,18 @@ impl CutileGpuModel {
             for i in 0..seq_len * h {
                 hidden[i] += sub_out[i];
             }
+            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+                let s2: f64 = sub_out.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                eprintln!(
+                    "[TT] L{layer:<3} kind={kind:?} post-sublayer n={} sub_norm={:.6} hidden_norm={:.6} first4={:?}",
+                    kind,
+                    seq_len,
+                    s2.sqrt(),
+                    h2.sqrt(),
+                    &hidden[..4.min(h)]
+                );
+            }
 
             // -- FFN on the GPU ------------------------------------------------
             // (rank-1 upload: rmsnorm_fused consumes flat [m * h_pad])
@@ -8845,6 +8857,14 @@ impl CutileGpuModel {
             assert_eq!(down_host.len(), seq_len * h, "forward_hybrid: down_proj");
             for i in 0..seq_len * h {
                 hidden[i] += down_host[i];
+            }
+            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                eprintln!(
+                    "[TT] L{layer:<3} post-ffn hidden_norm={:.6} first4={:?}",
+                    h2.sqrt(),
+                    &hidden[..4.min(h)]
+                );
             }
         }
 
