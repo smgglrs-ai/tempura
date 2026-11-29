@@ -8918,6 +8918,20 @@ impl CutileGpuModel {
             }
         }
 
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            if let Some(ref dn) = session.deltanet_state {
+                for idx in 0..dn.state_count() {
+                    let st = dn.state_mut(idx);
+                    let path = format!("/tmp/tempura_hybrid_dnstate{idx:03}.bin");
+                    let mut f = std::fs::File::create(&path).unwrap();
+                    for &v in st {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
+                }
+            }
+        }
+
         // -- final norm + lm_head (GPU) on the LAST row ------------------------
         let mut last = vec![0.0f32; h];
         last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);

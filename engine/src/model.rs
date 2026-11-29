@@ -7971,6 +7971,16 @@ where
         let mut final_normed = hidden.clone();
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
+            if let Some(ref dn) = session.deltanet_state {
+                for idx in 0..dn.state_count() {
+                    let st = dn.state_mut(idx);
+                    let path = format!("/tmp/tempura_cpu_dnstate{idx:03}.bin");
+                    let mut f2 = std::fs::File::create(&path).unwrap();
+                    for &v in st {
+                        f2.write_all(&v.to_le_bytes()).unwrap();
+                    }
+                }
+            }
             let mut f = std::fs::File::create("/tmp/tempura_cpu_final_hidden.bin").unwrap();
             for &v in &hidden[(seq_len - 1) * h..seq_len * h] {
                 f.write_all(&v.to_le_bytes()).unwrap();

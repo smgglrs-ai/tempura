@@ -40,6 +40,11 @@ impl DeltaNetState {
         }
     }
 
+    /// Number of DeltaNet state slots (one per DeltaNet layer).
+    pub fn state_count(&self) -> usize {
+        self.states.len()
+    }
+
     pub fn state_mut(&mut self, deltanet_layer_idx: usize) -> &mut [f32] {
         debug_assert!(tempura_kernel_api::VerifiedDeltaNetState::well_formed(self));
         &mut self.states[deltanet_layer_idx]
