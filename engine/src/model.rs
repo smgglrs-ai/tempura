@@ -1642,6 +1642,24 @@ where
         let n_layers = cfg.num_layers;
         let ple_total = ple * n_layers;
         let debug_layers = std::env::var("TEMPURA_G4_DEBUG").is_ok();
+        // TEMPURA_G4_IMATRIX: per-matmul-input column sums of squares --
+        // the same statistic llama-imatrix collects, for differential
+        // localization (compare against llama-imatrix --chunks 1 -b 512).
+        let imatrix_path = std::env::var("TEMPURA_G4_IMATRIX").ok();
+        let mut imx: std::collections::HashMap<String, Vec<f32>> =
+            std::collections::HashMap::new();
+        let imat_acc = |imx: &mut std::collections::HashMap<String, Vec<f32>>,
+                        name: &str,
+                        x: &[f32],
+                        rows: usize,
+                        k: usize| {
+            let e = imx.entry(name.to_string()).or_insert_with(|| vec![0.0; k]);
+            for t in 0..rows {
+                for j in 0..k {
+                    e[j] += x[t * k + j] * x[t * k + j];
+                }
+            }
+        };
 
         // Weight GEMM: typed bytes through the ggml dispatcher, f32
         // through the pipeline. (a: [m, k] row-major, out: [m, n].)
@@ -1798,6 +1816,9 @@ where
             }
 
             // --- Q (+ per-head q_norm) ---
+            if imatrix_path.is_some() {
+                imat_acc(&mut imx, &format!("blk.{layer}.attn_q.weight"), &normed, seq_len, h);
+            }
             mm(
                 &format!("{prefix}.self_attn.q_proj.weight"),
                 &normed,
@@ -1818,6 +1839,9 @@ where
 
             // --- K/V on layers that own a cache slot ---
             if has_kv {
+                if imatrix_path.is_some() {
+                    imat_acc(&mut imx, &format!("blk.{layer}.attn_k.weight"), &normed, seq_len, h);
+                }
                 mm(
                     &format!("{prefix}.self_attn.k_proj.weight"),
                     &normed,
@@ -1833,6 +1857,9 @@ where
                         .get_typed(&format!("{prefix}.self_attn.v_proj.weight"))
                         .is_some()
                 {
+                    if imatrix_path.is_some() {
+                        imat_acc(&mut imx, &format!("blk.{layer}.attn_v.weight"), &normed, seq_len, h);
+                    }
                     mm(
                         &format!("{prefix}.self_attn.v_proj.weight"),
                         &normed,
@@ -2007,6 +2034,15 @@ where
             }
 
             // --- o_proj + Gemma-2-style post norm + residual ---
+            if imatrix_path.is_some() {
+                imat_acc(
+                    &mut imx,
+                    &format!("blk.{layer}.attn_output.weight"),
+                    &attn_out[..seq_len * q_dim],
+                    seq_len,
+                    q_dim,
+                );
+            }
             mm(
                 &format!("{prefix}.self_attn.o_proj.weight"),
                 &attn_out[..seq_len * q_dim],
@@ -2042,6 +2078,10 @@ where
                     h,
                 );
             }
+            if imatrix_path.is_some() {
+                imat_acc(&mut imx, &format!("blk.{layer}.ffn_gate.weight"), &normed, seq_len, h);
+                imat_acc(&mut imx, &format!("blk.{layer}.ffn_up.weight"), &normed, seq_len, h);
+            }
             mm(
                 &format!("{prefix}.mlp.gate_proj.weight"),
                 &normed,
@@ -2060,6 +2100,15 @@ where
             );
             for i in 0..seq_len * inter {
                 gate[i] = tempura_kernels::ggml::ops_llama::gelu_f32(gate[i]) * up[i];
+            }
+            if imatrix_path.is_some() {
+                imat_acc(
+                    &mut imx,
+                    &format!("blk.{layer}.ffn_down.weight"),
+                    &gate[..seq_len * inter],
+                    seq_len,
+                    inter,
+                );
             }
             mm(
                 &format!("{prefix}.mlp.down_proj.weight"),
@@ -2088,6 +2137,9 @@ where
 
             // --- PLE per-layer block ---
             if ple > 0 {
+                if imatrix_path.is_some() {
+                    imat_acc(&mut imx, &format!("blk.{layer}.inp_gate.weight"), &hidden, seq_len, h);
+                }
                 mm(
                     &format!("{prefix}.ple.inp_gate.weight"),
                     &hidden,
@@ -2102,6 +2154,15 @@ where
                     for i in 0..ple {
                         g[i] = tempura_kernels::ggml::ops_llama::gelu_f32(g[i]) * inp[i];
                     }
+                }
+                if imatrix_path.is_some() {
+                    imat_acc(
+                        &mut imx,
+                        &format!("blk.{layer}.proj.weight"),
+                        &ple_buf[..seq_len * ple],
+                        seq_len,
+                        ple,
+                    );
                 }
                 mm(
                     &format!("{prefix}.ple.proj.weight"),
@@ -2153,6 +2214,31 @@ where
 
         // --- final norm + lm_head (tied) + softcap ---
         let output_norm_w = get_f32("model.norm.weight");
+        if let Some(ref path) = imatrix_path {
+            // lm_head input stats over ALL tokens (llama-imatrix shape)
+            let mut all_normed = vec![0.0f32; seq_len * h];
+            for t in 0..seq_len {
+                rms_into(
+                    &hidden[t * h..(t + 1) * h],
+                    output_norm_w,
+                    &mut all_normed[t * h..(t + 1) * h],
+                    h,
+                );
+            }
+            imat_acc(&mut imx, "lm_head.weight", &all_normed, seq_len, h);
+            use std::io::Write;
+            let mut f = std::fs::File::create(path).unwrap();
+            for (name, v) in &imx {
+                writeln!(f, "{name} {} {}", v.len(), seq_len).unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    v.iter().map(|x| format!("{x:.6e}")).collect::<Vec<_>>().join(" ")
+                )
+                .unwrap();
+            }
+            eprintln!("[g4-imatrix] wrote {} tensors to {path}", imx.len());
+        }
         let mut last_normed = vec![0.0f32; h];
         rms_into(
             &hidden[(seq_len - 1) * h..seq_len * h],
