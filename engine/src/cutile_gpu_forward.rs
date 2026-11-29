@@ -8756,6 +8756,14 @@ impl CutileGpuModel {
         for layer in 0..cfg.num_layers {
             let kind = cfg.layer_kinds.as_ref().unwrap()[layer];
             let prefix = format!("model.layers.{layer}");
+            if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+                use std::io::Write;
+                let path = format!("/tmp/tempura_hybrid_layer{layer:03}.bin");
+                let mut f = std::fs::File::create(&path).unwrap();
+                for &v in &hidden[..seq_len * h] {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
 
             // -- host sublayer (attention or GDN) ----------------------------
             let mut sub_out = vec![0.0f32; seq_len * h];

@@ -5127,6 +5127,15 @@ where
                     ref _ffn_post_norm_name,
                 ) = layer_names[layer];
 
+                if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+                    use std::io::Write;
+                    let path = format!("/tmp/tempura_cpu_layer{layer:03}.bin");
+                    let mut f = std::fs::File::create(&path).unwrap();
+                    for &v in &hidden[..seq_len * h] {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
+                }
+
                 if layer == 0 && std::env::var("TEMPURA_TRACE_TOKENS").is_ok() {
                     let _toks: Vec<u32> = (0..seq_len)
                         .map(|i| session.position as u32 + i as u32)
