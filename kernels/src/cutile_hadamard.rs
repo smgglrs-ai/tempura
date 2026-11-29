@@ -135,15 +135,14 @@ impl CutileHadamard {
         stream: &Arc<Stream>,
         n: usize,
     ) -> std::result::Result<Tensor<f32>, KernelError> {
-        if let Some(t) = scratch.as_ref() {
+        if let Some(t) = scratch.take() {
             if t.shape()[0] >= n as i32 {
-                return Ok(t.clone());
+                return Ok(t);
             }
         }
         let t: Tensor<f32> = api::zeros::<f32>(&[n])
             .sync_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-        *scratch = Some(t.clone());
         Ok(t)
     }
 
@@ -171,42 +170,49 @@ impl CutileHadamard {
         let n = m * width;
         let nb = width / block;
 
+        // The cutile entries CONSUME their tensor arguments and return them
+        // in the result tuple; the scratch tensors are taken, partitioned,
+        // and put back via unpartition (the RopeScratch pattern).
         let buf_a = Self::ensure_scratch(&mut self.scratch_a, stream, n)?;
         let buf_b = Self::ensure_scratch(&mut self.scratch_b, stream, n)?;
 
         // 1. signs pass: x -> buf_a
-        let out_a = buf_a.clone().partition([block]);
-        let (_o, _x, _s, _nb) = kernels::hd_signs(out_a, x.clone(), signs.clone(), nb as i32)
+        let out_a = buf_a.partition([block]);
+        let (out_a, _x, _s, _nb) = kernels::hd_signs(out_a, x.clone(), signs.clone(), nb as i32)
             .generics(vec![block.to_string()])
             .sync_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let mut cur = out_a.unpartition();
+        let mut other = buf_b;
 
-        // 2. butterfly stages, ping-pong between buf_a and buf_b
-        let mut src: Arc<Tensor<f32>> = Arc::new(buf_a);
-        let mut dst: Arc<Tensor<f32>> = Arc::new(buf_b);
+        // 2. butterfly stages, ping-pong between the two scratch tensors
         let mut h = 1usize;
         while h < block {
-            let out_p = dst.as_ref().clone().partition([h]);
-            let (_o, _x) = kernels::hd_butterfly(out_p, src.clone())
+            let out_p = other.partition([h]);
+            let (out_p, src_ret) = kernels::hd_butterfly(out_p, Arc::new(cur))
                 .generics(vec![h.to_string()])
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            std::mem::swap(&mut src, &mut dst);
+            cur = out_p.unpartition();
+            other = Arc::try_unwrap(src_ret)
+                .expect("hd_butterfly: scratch Arc reclaim (single ref)");
             h *= 2;
         }
 
-        // 3. scale pass: src -> fresh result tensor
+        // 3. scale pass: cur -> fresh result tensor
         let result_t: Tensor<f32> = api::zeros::<f32>(&[n])
             .sync_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-        let out_r = result_t.clone().partition([block]);
+        let out_r = result_t.partition([block]);
         let scale = 1.0 / (block as f32).sqrt();
-        let (_o, _x, _s) = kernels::hd_scale(out_r, src.clone(), scale)
+        let (out_r, _x, _s) = kernels::hd_scale(out_r, Arc::new(cur), scale)
             .generics(vec![block.to_string()])
             .sync_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
-        Ok(Arc::new(result_t))
+        self.scratch_a = Some(other);
+        self.scratch_b = None; // re-allocated on the next call (was consumed)
+        Ok(Arc::new(out_r.unpartition()))
     }
 }
 
