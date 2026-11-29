@@ -109,12 +109,20 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   `VerifiedEquivalent` impl. GPU-vs-CPU comparisons under `cutile` feature.
 
 - **engine/** (`tempura-engine`, ~31k lines) —
-  - `config.rs`: `ModelConfig` maps 29 HF `model_type`s onto 6 architecture
+  - `config.rs`: `ModelConfig` maps 31 HF `model_type`s onto 7 architecture
     families (Llama — incl. qwen*/mistral/yi/bitnet/deepseek — GPT-2, Phi,
-    Gemma, Falcon, MPT) with per-family quirks: Gemma offset-RMSNorm +
+    Gemma, Falcon, MPT, DeepSeek-MLA) with per-family quirks: Gemma offset-RMSNorm +
     embedding scale + logit softcapping, Phi parallel attn+FFN, MPT ALiBi,
     QK-norm, partial RoPE, sliding window, YaRN/NTK/LLaMA-3 rope scaling,
     MoE (n_experts), and hybrid `LayerKind::Attention|DeltaNet` layers.
+     The DeepSeek family (deepseek2/kimi_k2: V2-Lite/V2/V3/R1/K2) carries
+     `MlaConfig` + `DeepSeekMoeConfig` (latent dims, MoE shape/gating) and
+     forces the MQA-shaped latent KV cache.
+   - `mla.rs`: Multi-head Latent Attention CPU reference (llama.cpp
+     deepseek2.cpp absorbed semantics: the YaRN mscale chain, Norm-mode
+     rope on the qk_rope portions, per-head k_b absorb + MQA attention
+     over the latent rows + v_b up-projection; unit tests prove absorbed
+     == decompressed).
   - `model.rs` (~11k lines): `TransformerModel<A,N,R,M,S>` forward paths —
     f32, quantized GGUF, BitNet persistent-thread decode/prefill (zero heap
     allocs in the layer loop). `CutileInferenceWrapper` for GPU.
@@ -348,7 +356,16 @@ fused Q+sigmoid-gate projection).
 - [x] Safetensors (F32/BF16→MXFP4 tiling), HF config.json auto-detection
 - [x] Tokenizer: HF tokenizer.json, GGUF-metadata extraction, chat templates
       (Jinja2/HF), special-token registration
-- [x] 6 architecture families, 29 model_types mapped (see config.rs)
+- [x] 7 architecture families, 31 model_types mapped (see config.rs)
+- [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1, Kimi
+      K2): absorbed CPU path, latent KV cache (1 kv head x
+      kv_lora+qk_rope), deepseek MoE (softmax/sigmoid routing, top-k +
+      selection bias, shared experts, leading dense layers), YaRN mscale
+      chain, tied lm_head; VALIDATED on DeepSeek-V2-Lite Q4_K_M ppl
+      1.0078x llama.cpp (2026-11-29; fresh llama.cpp conversion with the
+      split attn_k_b/attn_v_b tensors -- old fused attn_kv_b GGUFs are
+      NOT supported, re-convert). GPU/batch/f32 paths: open work
+      (guarded with clear panics)
 - [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent +
       chunked; VALIDATED on real qwen35-family weights: Qwen3.5-0.8B ppl
       1.0017x llama.cpp, Bonsai 2 4B 0.925x, chunked≡recurrent ≤1.4e-4)

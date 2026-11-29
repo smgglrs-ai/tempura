@@ -1,9 +1,136 @@
 # tempura — current status & open work
 
-Verified gaps and open items. Do not assume these are done.
+Verified gaps and open items. Do not assume they are done.
 Archive completed items to docs/history/.
 
 ## Latest session status
+
+**STATUS 2026-11-29 (MLA — Multi-head Latent Attention landed + ppl-validated
+on DeepSeek-V2-Lite, and a PRE-EXISTING Q5_0/Q5_1 loader-dequant bug found
+and fixed as a side effect): MLA is the last missing attention variant —
+DeepSeek-V2/V3/R1 and Kimi K2 (kimi_k2 reuses the DeepSeekV2 architecture)
+now run on the CPU path, gated at ppl 1.0078x llama.cpp (8 chunks, 2040
+tokens, 0 NaN steps, DeepSeek-V2-Lite Q4_K_M). The debugging ladder that
+got there: HF-transformers (f32) -> hand-written numpy reference (fixed a
+double-applied YaRN mscale in MY numpy, not the Rust) -> gguf-py dequant
+of the Q4 file -> tempura stage dumps; the diverging stage was the k_b
+absorb, and the root cause was the Q5_0 dequant in gguf_loader, wrong
+since forever (nobody had routed a Q5_0 tensor through the loader f32
+fallback before — DeepSeek k_b is Q5_0 because its ne0=128 is not
+QK4K-divisible).**
+
+**(1) WHAT LANDED (branch `mla`, worktree ../tempura-mla):**
+- `engine/src/mla.rs`: the CPU reference MLA module. `MlaRope`
+  (ggml-exact YaRN: corr_dims floor/ceil, ramp, freq_scale blend, the
+  full llama-context.cpp attn_factor chain incl. the deepseek2
+  mscale/mscale_all_dim special case and the (1+0.1 ln f) cancel) +
+  `mla_kq_scale` (mscale^2 / sqrt(q_head_dim)) +
+  `mla_attention_absorbed` (MQA over latent rows, deterministic
+  sequential softmax). Unit tests: absorbed == decompressed (the core
+  mathematical identity), full-attention equivalence, rope sanity,
+  kq-scale.
+- `config.rs`: `Architecture::DeepSeek` (deepseek2/deepseek2-ocr/kimi_k2),
+  `MlaConfig` (q/kv_lora ranks, qk_rope/qk_nope/v_head dims,
+  yarn_log_mul with llama.cpp's /0.1 cancel), `DeepSeekMoeConfig`
+  (expert_intermediate, shared experts, leading dense, sigmoid/softmax
+  gating, weights_norm, routed scale). The config FORCES num_kv_heads=1
+  and head_dim=kv_lora+qk_rope (576 for V2-Lite): the latent cache is
+  literally MQA-shaped, and V is the latent PREFIX of the K row (the
+  appended v buffer is a dummy the attention never reads — the pool/
+  serving integration is open work, see (4)).
+- `gguf_loader.rs`: MLA tensor name mappings (attn_q_a/q_a_norm/q_b/
+  kv_a_mqa/kv_a_norm/k_b/v_b, ffn_gate_inp->mlp.gate, shexp->shared_
+  experts, exp_probs_b), fused 3D expert tensor splitting into
+  per-expert views (ffn_{gate,up,down}_exps -> mlp.experts.N.*, both
+  the mmap and in-memory load paths — the blob is expert-major so the
+  byte slices are exact), deepseek2 metadata extraction.
+- `model.rs` `forward_quantized`: the MLA layer branch (lite q and
+  q_lora forms; latent rmsnorm; rope on the q_pe/k_pe portions; per-head
+  k_b absorb via mul_mat_q on contiguous head slices of the 3D blob —
+  blob per head is [kv_lora][qk_nope] = matmul_bt layout — same for v_b)
+  + the deepseek MoE FFN (softmax or sigmoid+bias routing with
+  selection-bias-only semantics, optional norm + routed scale, shared
+  experts as ONE fused FFN of width n_shared*e_inter, leading dense
+  layers) + a tied-lm_head fallback to the embedding. Guards on the
+  f32/batch-decode paths (clear panics; GPU MLA is open work).
+  TEMPURA_MLA_TRACE / TEMPURA_MLA_DUMP debug hooks.
+- 244 engine tests green (7 new: MLA math, end-to-end synthetic forward
+  incl. determinism + KV growth + MoE mix, config extraction, name
+  mapping, expert split).
+
+**(2) THE Q5_0/Q5_1 BUG (pre-existing, fixed):** the loader-side
+`dequant_q5_0`/`dequant_q5_1` read the nibbles INTERLEAVED (element 2j
+low / 2j+1 high of byte j) — ggml packs elements 0..15 in the LOW
+nibbles and 16..31 in the HIGH nibbles of qs[16], qh bit i = element
+i's 5th bit (ggml-quants.c dequantize_row_q5_0; the `(qh >> (j+12)) &
+0x10` form extracts bit j+16). Every Q5_0/Q5_1 element dequantized
+through the loader f32 fallback was garbage. Never caught before
+because no exercised model routed those types through the fallback
+(the typed registry path was always correct; Llama-3.1-8B Q4_K_M has
+zero Q5_0/Q5_1 tensors — regression-checked, see (3)). Found via
+DeepSeek-V2-Lite: attn_k_b is Q5_0 (ne0=128), and the absorbed q_nope
+diverged from gguf-py on every element.
+
+**(3) VALIDATION (fishtank, branch mla):**
+- Model: DeepSeek-V2-Lite (base) — 16B MoE, 2.4B active, MLA, the
+  smallest true-MLA model. ALL existing HF GGUFs are 2024-era with the
+  FUSED attn_kv_b tensor (llama.cpp's non-absorbed MHA path; we do not
+  support those — re-convert). Fresh conversion on fishtank: HF BF16 ->
+  F16 GGUF (convert_hf_to_gguf.py @ 418f905, monkeypatched pre fallback
+  -> "deepseek-llm"; the tokenizer pre is no longer in llama.cpp's
+  chkhsh table) -> Q4_K_M (llama-quantize). Tensors verified: attn_k_b
+  ne=[128,512,16] Q5_0, attn_v_b ne=[512,128,16] Q4_K, ffn_*_exps
+  ne=[2048,1408,64] Q4_K / down Q8_0-or-Q5_0, 27 layers, 1 dense lead,
+  64 experts top-6, 2 shared.
+- Reference ladder: HF transformers (f32, patched modeling file for
+  transformers 5.x) == hand-written numpy (after fixing MY numpy's
+  double-applied rope mscale — the RUST was right) == tempura on the
+  F16 GGUF (probe logits EXACT to 3 decimals). numpy on the Q4 file
+  (gguf-py dequant): probe top5 matches the reference within Q4 noise.
+- ppl GATE (WikiText-2, n_ctx 512, llama.cpp scoring convention,
+  TEMPURA_PPL_CHUNKS=8 = 2040 tokens): tempura CPU 7.3483 vs
+  llama-perplexity 7.2916 (their checkout @ 418f905, same GGUF, same
+  corpus, -ngl 0) = ratio **1.0078** — PASS (gate 1.10, family-matrix
+  pattern). 16-chunk run recorded below when finished. 0 NaN steps.
+- Llama-3.1-8B regression (the loader is shared code): 2-chunk ppl
+  tempura 5.6997 vs llama 5.4375 (ratio 1.048 — within the 2-chunk
+  noise band, llama's own CI is +/-0.58; the file has NO Q5_0/Q5_1
+  tensors so the dequant fix cannot touch it); 8-chunk run in flight.
+- Tokenizer note: tempura's tokenization of wiki.test.raw matches
+  llama-tokenize EXACTLY for the first 118,560 tokens then diverges
+  (one token count difference over 305k — some unicode edge case in
+  our deepseek-llm pre handling; ppl runs above are unaffected since
+  the first 230 chunks agree; recorded as a small open item).
+
+**(4) OPEN WORK (MLA):**
+- GPU path (cutile forward, batch decode, CUDA graphs): not started —
+  the batch/f32 paths panic with clear messages. The latent cache
+  composes with the CPU KvCache as MQA (1 head x 576) but the SERVING
+  pool (f16/e4m3 paged, block tables) and the padded dummy V buffer
+  need a real design (V is the K-row prefix — a dedicated cache kind
+  that stores K only and views V would halve the write).
+- The absorbed GEMMs are reference-quality (per-head gather + mul_mat_q
+  per head); llama.cpp batches the absorb across heads — optimization
+  opportunity, not correctness.
+- MTP/NextN layers (V3.2+/V4 deepseek32+): not parsed (skipped by the
+  converter too for V2-Lite).
+- The tokenizer divergence at token ~118k (above).
+- Verus/Kani coverage of the MLA module (the absorbed==decomposed
+  identity is a perfect Verus target); TLA+ not applicable.
+
+**(5) NOTE ON THE CONVERSION TOOLING:** llama.cpp @ 418f905 no longer
+recognizes DeepSeek-V2-Lite's original tokenizer pre (chkhsh table) —
+converted with a monkeypatch returning "deepseek-llm" (runtime supports
+it). If a future conversion of an old DeepSeek model fails on
+`get_vocab_base_pre`, that is why. The venv is ~/ds2env on fishtank;
+models at /data/models/DeepSeek-V2-Lite*; the modeling_deepseek.py in
+the model dir is patched for transformers 5.x (legacy-cache shims).
+
+## Standing gates & infrastructure
+
+(unchanged — see the 2026-11-28 entry below and AGENTS.md)
+
+## Previous entries
 
 **STATUS 2026-11-28 (prefill differential round vs llama.cpp's CURRENT
 checkout — fresh cuda-oxide re-validated with the baseline UNMOVED, the
