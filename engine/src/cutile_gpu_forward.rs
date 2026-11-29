@@ -11510,6 +11510,7 @@ impl CutileGpuModel {
 
         // Host routing: per token, the selected (expert, weight) list.
         let mut selections: Vec<Vec<(usize, f32)>> = Vec::with_capacity(seq_len);
+        let moe_trace = std::env::var("TEMPURA_MLA_TRACE").is_ok() && layer == 1;
         for t in 0..seq_len {
             let logits = &router_logits[t * n_experts..(t + 1) * n_experts];
             let scores: Vec<f32> = if ds.sigmoid_gating {
@@ -11545,6 +11546,13 @@ impl CutileGpuModel {
                     *w *= scale;
                 }
             }
+            if moe_trace && t == seq_len - 1 {
+                eprintln!(
+                    "[MLA GPU L1 MoE] tok{t} top6={:?} w={:?}",
+                    indexed.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                    weights.iter().copied().collect::<Vec<_>>()
+                );
+            }
             selections.push(
                 indexed
                     .iter()
@@ -11556,6 +11564,15 @@ impl CutileGpuModel {
 
         // The padded [seq, h_pad] ffn input for the row gathers.
         let normed2_pad = self.mla_pad_rows(normed2_h, h, h_pad, seq_len);
+        if moe_trace {
+            let v = self.download_device_tensor(&Self::mla_flat(&normed2_pad));
+            let last = &v[(seq_len - 1) * h_pad..seq_len * h_pad];
+            eprintln!(
+                "[MLA GPU L1 MoE] ffn_input norm={:.4} [0..4]={:?}",
+                last.iter().map(|x| x * x).sum::<f32>().sqrt(),
+                &last[..4]
+            );
+        }
 
         // -- shared experts: ONE fused FFN, the initial accumulator ---------
         let mut acc_slot = 0usize;
