@@ -13753,6 +13753,80 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "cutile")]
+    fn test_gemma4_gpu_forward_matches_cpu() {
+        // The gemma-4 GPU path (forward_gemma4) must reproduce the
+        // CPU-validated forward_gemma4_quantized on the tiny config --
+        // every mechanism (dual head dims, SWA windows, KV-shared layers,
+        // PLE, partial rope, V-norm, post norms, layer_output_scale,
+        // softcap) is exercised with f32 weights, so the comparison
+        // isolates the GPU wiring from quantization-class differences.
+        let cfg = gemma4_tiny_config(8);
+        let prompt: Vec<u32> = (0..12).collect();
+
+        let cpu_model =
+            TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        let qw_cpu = gemma4_random_weights(&cfg, 11);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = cpu_model.forward_gemma4_quantized(&mut s_cpu, &prompt, &qw_cpu);
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(gemma4_random_weights(&cfg, 11));
+        assert!(
+            wrapper.gpu_model.is_some(),
+            "GPU model upload failed (see stderr)"
+        );
+        let mut s_gpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let gpu_logits = wrapper.forward(&mut s_gpu, &prompt);
+
+        assert_eq!(gpu_logits.len(), cfg.vocab_size);
+        assert!(
+            gpu_logits.iter().all(|v| v.is_finite()),
+            "GPU logits contain NaN/Inf"
+        );
+        let max_diff = cpu_logits
+            .iter()
+            .zip(gpu_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[g4-gpu-test] prefill logits max |cpu-gpu| = {max_diff:.3e} \
+             (argmax cpu {} vs gpu {})",
+            cpu_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0,
+            gpu_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0,
+        );
+        assert!(
+            max_diff <= 1e-3,
+            "gemma-4 GPU prefill diverges from CPU: max diff {max_diff:.3e}"
+        );
+
+        // Decode continuation (m=1 through the same eager loop).
+        let cpu_next =
+            cpu_model.forward_gemma4_quantized(&mut s_cpu, &[5], &qw_cpu);
+        let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
+        let max_diff_d = cpu_next
+            .iter()
+            .zip(gpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[g4-gpu-test] decode logits max |cpu-gpu| = {max_diff_d:.3e}");
+        assert!(
+            max_diff_d <= 1e-3,
+            "gemma-4 GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
+        );
+    }
+
+    #[test]
     fn test_layer_rope_theta_swa_layers() {
         // The SWA-layer local rope base must reach the forward path: two
         // models identical except rope_theta_swa produce different logits
