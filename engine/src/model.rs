@@ -4911,6 +4911,9 @@ where
                         if let Some(b) = qweights.get_q6k(name) {
                             return Some((tempura_kernels::ggml::GgmlType::Q6K, b));
                         }
+                        if let Some(b) = qweights.get_f16(name) {
+                            return Some((tempura_kernels::ggml::GgmlType::F16, b));
+                        }
                         None
                     };
                     let mut q_abs = vec![0.0f32; seq_len * n_heads * cache_d];
