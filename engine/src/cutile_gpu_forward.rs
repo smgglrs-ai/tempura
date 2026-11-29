@@ -8925,7 +8925,7 @@ impl CutileGpuModel {
                     let st = dn.state_mut(idx);
                     let path = format!("/tmp/tempura_hybrid_dnstate{idx:03}.bin");
                     let mut f = std::fs::File::create(&path).unwrap();
-                    for &v in st {
+                    for v in st.iter() {
                         f.write_all(&v.to_le_bytes()).unwrap();
                     }
                 }
