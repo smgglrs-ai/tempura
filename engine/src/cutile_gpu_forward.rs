@@ -8666,10 +8666,22 @@ impl CutileGpuModel {
                 .clone()
         };
 
-        self.hd
+        // The cutile entries take rank-1 `[-1]` tensors; the gemm-path
+        // activations are rank-2 [m, w]. Flatten in (zero-copy view), run
+        // the transform, reshape the result back.
+        let a_flat: Arc<Tensor<f32>> = a
+            .clone()
+            .reshape(&[mm * w])
+            .expect("hd_prepare: flatten failed")
+            .into();
+        let out = self
+            .hd
             .borrow_mut()
-            .transform(self.matmul.stream(), a, m, w, &signs, rt.block_size)
-            .expect("hd_prepare: GPU hadamard transform failed")
+            .transform(self.matmul.stream(), &a_flat, mm, w, &signs, rt.block_size)
+            .expect("hd_prepare: GPU hadamard transform failed");
+        out.reshape(&[mm, w])
+            .expect("hd_prepare: reshape failed")
+            .into()
     }
 
     /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN
