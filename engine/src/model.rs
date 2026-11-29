@@ -1690,13 +1690,62 @@ where
 
         // Weight GEMM: typed bytes through the ggml dispatcher, f32
         // through the pipeline. (a: [m, k] row-major, out: [m, n].)
-        let mm = |name: &str,
+        // TEMPURA_G4_F32MM=1: run every projection through an exact f32
+        // dequant of the weight bytes (llama.cpp's llamafile-sgemm class --
+        // no Q8_K activation quantization). The Q8_K-quantizing mul_mat_q
+        // class loses whole 256-blocks on this model's outlier-heavy
+        // normalized activations (found via the llama-imatrix differential:
+        // V diverged while Q/K matched exactly).
+        let f32mm = std::env::var("TEMPURA_G4_F32MM").is_ok();
+        let mut f32_weight_cache: std::collections::HashMap<String, std::sync::Arc<Vec<f32>>> =
+            std::collections::HashMap::new();
+        let get_weight_f32 = |cache: &mut std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
+                              name: &str,
+                              n: usize,
+                              k: usize|
+         -> std::sync::Arc<Vec<f32>> {
+            if let Some(w) = cache.get(name) {
+                return w.clone();
+            }
+            let w: Vec<f32> = if let Some(x) = qw.get_f32(name) {
+                x.to_vec()
+            } else if let Some(bytes) = qw.get_q4k(name) {
+                crate::gguf_loader::dequant_q4k(bytes, n * k)
+            } else if let Some(bytes) = qw.get_q6k(name) {
+                crate::gguf_loader::dequant_q6k(bytes, n * k)
+            } else if let Some((dtype, bytes)) = qw.get_typed(name) {
+                let mut out = vec![0.0f32; n * k];
+                let ok = crate::gguf_loader::dequant_table_row(dtype, bytes, &mut out, n * k);
+                assert!(ok, "gemma4 f32mm: no dequant for {name} ({dtype:?})");
+                out
+            } else if let Some(f16_bytes) = qw.get_f16(name) {
+                (0..n * k)
+                    .map(|i| {
+                        crate::gguf_loader::f16_to_f32(u16::from_le_bytes([
+                            f16_bytes[i * 2],
+                            f16_bytes[i * 2 + 1],
+                        ]))
+                    })
+                    .collect()
+            } else {
+                panic!("gemma4: missing tensor {name}");
+            };
+            let arc = std::sync::Arc::new(w);
+            cache.insert(name.to_string(), arc.clone());
+            arc
+        };
+        let mut mm = |name: &str,
                   a: &[f32],
                   out: &mut [f32],
                   m: usize,
                   n: usize,
                   k: usize| {
             use tempura_kernels::ggml::GgmlType as GT;
+            if f32mm {
+                let w = get_weight_f32(&mut f32_weight_cache, name, n, k);
+                self.pipeline.matmul_bt(a, &w, out, m, n, k).unwrap();
+                return;
+            }
             if let Some((dtype, bytes)) = qw.get_typed(name) {
                 tempura_kernels::ggml::mul_mat::mul_mat_q(dtype, bytes, a, out, m, n, k);
             } else if let Some(w) = qw.get_f32(name) {

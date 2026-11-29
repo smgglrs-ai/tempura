@@ -251,6 +251,187 @@ pub fn mul_mat_q_scalar(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_q6k_q8k_dot_outlier_activations() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(99);
+        let k = 1536usize;
+        let row_bytes = crate::ggml::quantize::quantized_row_size(k, crate::ggml::GgmlType::Q6K);
+        let mut wbytes: Vec<u8> = vec![0u8; row_bytes];
+        rng.fill(&mut wbytes[..]);
+        for b in 0..(row_bytes / 210) {
+            wbytes[b * 210 + 208] = 0x00;
+            wbytes[b * 210 + 209] = 0x3c;
+        }
+        // one big outlier at dim 16, rest small (the real normed shape)
+        let mut src: Vec<f32> = (0..k).map(|_| rng.random::<f32>() * 0.1).collect();
+        src[16] = 30.0;
+        let nb = k / 256;
+        use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
+        let wx: &[BlockQ6K] =
+            unsafe { std::slice::from_raw_parts(wbytes.as_ptr() as *const BlockQ6K, nb) };
+        let mut act_scalar: Vec<BlockQ8K> = vec![unsafe { std::mem::zeroed() }; nb];
+        crate::ggml::quantize::quantize_row_q8_k(&src, &mut act_scalar);
+        let mut act_avx: Vec<BlockQ8K> = vec![unsafe { std::mem::zeroed() }; nb];
+        unsafe { crate::ggml::vec_dot_avx2::quantize_row_q8_k_avx2(&src, &mut act_avx) };
+        let mut r_avx = unsafe {
+            crate::ggml::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(k, wx, &act_avx)
+        };
+        let mut r_scalar: f32 = 0.0;
+        crate::ggml::vec_dot::vec_dot(
+            k,
+            &mut r_scalar,
+            &wbytes,
+            unsafe {
+                std::slice::from_raw_parts(
+                    act_scalar.as_ptr() as *const u8,
+                    nb * std::mem::size_of::<BlockQ8K>(),
+                )
+            },
+            crate::ggml::GgmlType::Q6K,
+        );
+        let w = crate::ggml::dequantize::dequantize_to_f32(crate::ggml::GgmlType::Q6K, &wbytes, k);
+        let r_ref: f32 = w.iter().zip(src.iter()).map(|(a, b)| a * b).sum();
+        let _ = &mut r_avx;
+        let da = (r_avx - r_ref).abs() / r_ref.abs().max(1.0);
+        let ds = (r_scalar - r_ref).abs() / r_ref.abs().max(1.0);
+        assert!(da < 0.03, "avx2 {r_avx} vs ref {r_ref}");
+        assert!(ds < 0.03, "scalar {r_scalar} vs ref {r_ref}");
+    }
+
+
+    #[test]
+    fn test_q8k_quantize_avx2_matches_scalar() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let n = 1536usize;
+        let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() - 0.5).collect();
+        let nb = n / 256;
+        use crate::ggml::blocks::BlockQ8K;
+        let mut a: Vec<BlockQ8K> = vec![unsafe { std::mem::zeroed() }; nb];
+        let mut b: Vec<BlockQ8K> = vec![unsafe { std::mem::zeroed() }; nb];
+        crate::ggml::quantize::quantize_row_q8_k(&src, &mut a);
+        unsafe { crate::ggml::vec_dot_avx2::quantize_row_q8_k_avx2(&src, &mut b) };
+        for i in 0..nb {
+            assert_eq!(a[i].d, b[i].d, "block {i} scale mismatch");
+            for j in 0..256 {
+                assert_eq!(a[i].qs[j], b[i].qs[j], "block {i} elem {j} mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn test_vec_dot_q6k_q8k_avx2_matches_scalar() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let n = 1536usize;
+        let row_bytes = crate::ggml::quantize::quantized_row_size(n, crate::ggml::GgmlType::Q6K);
+        let mut wbytes: Vec<u8> = vec![0u8; row_bytes];
+        rng.fill(&mut wbytes[..]);
+        // force finite f16 block scales (random bytes give NaN patterns)
+        for b in 0..(row_bytes / 210) {
+            // BlockQ6K: ql[128] qh[64] scales[16] d(f16) -- d is LAST
+            wbytes[b * 210 + 208] = 0x00;
+            wbytes[b * 210 + 209] = 0x3c;
+        }
+        let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() - 0.5).collect();
+        let nb = n / 256;
+        use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
+        let mut act: Vec<BlockQ8K> = vec![unsafe { std::mem::zeroed() }; nb];
+        crate::ggml::quantize::quantize_row_q8_k(&src, &mut act);
+        let wx: &[BlockQ6K] = unsafe { std::slice::from_raw_parts(wbytes.as_ptr() as *const BlockQ6K, nb) };
+        let mut r_avx: f32 = 0.0;
+        unsafe {
+            r_avx = crate::ggml::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(n, wx, &act);
+        }
+        let mut r_sc: f32 = 0.0;
+        let act_bytes = unsafe {
+            std::slice::from_raw_parts(act.as_ptr() as *const u8, nb * std::mem::size_of::<BlockQ8K>())
+        };
+        crate::ggml::vec_dot::vec_dot(n, &mut r_sc, &wbytes, act_bytes, crate::ggml::GgmlType::Q6K);
+        // exact f32 reference over the dequantized weights x raw src
+        let w = crate::ggml::dequantize::dequantize_to_f32(crate::ggml::GgmlType::Q6K, &wbytes, n);
+        let r_ref: f32 = w.iter().zip(src.iter()).map(|(a, b)| a * b).sum();
+        let da = (r_avx - r_ref).abs() / r_ref.abs().max(1.0);
+        let ds = (r_sc - r_ref).abs() / r_ref.abs().max(1.0);
+        assert!(
+            da < 0.03 && ds < 0.03,
+            "avx2 {r_avx} scalar {r_sc} vs ref {r_ref}"
+        );
+    }
+
+    #[test]
+    fn test_mul_mat_q_q6k_matches_dequant_reference() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(202611292);
+        let k = 1536usize;
+        let n = 256usize;
+        let m = 512usize;
+        // Random Q6_K weight bytes
+        let row_bytes = crate::ggml::quantize::quantized_row_size(k, crate::ggml::GgmlType::Q6K);
+        let mut bytes: Vec<u8> = vec![0u8; n * row_bytes];
+        rng.fill(&mut bytes[..]);
+        // rms-normalized-style activations WITH OUTLIERS (the real model's
+        // normed rows carry 10-50x outliers -- the distribution that broke
+        // the Q6_K path on gemma-4)
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| {
+                let mut v = rng.random::<f32>() - 0.5;
+                if i % 97 == 0 {
+                    v *= 40.0;
+                }
+                v
+            })
+            .collect();
+        // mul_mat_q
+        let mut out_q = vec![0.0f32; m * n];
+        crate::ggml::mul_mat::mul_mat_q(
+            crate::ggml::GgmlType::Q6K,
+            &bytes,
+            &a,
+            &mut out_q,
+            m,
+            n,
+            k,
+        );
+        // f32 dequant reference
+        let w = crate::ggml::dequantize::dequantize_to_f32(crate::ggml::GgmlType::Q6K, &bytes, n * k);
+        let mut out_ref = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut s = 0.0f32;
+                for i in 0..k {
+                    s += a[r * k + i] * w[c * k + i];
+                }
+                out_ref[r * n + c] = s;
+            }
+        }
+        // Q8 activation quant introduces ~1% error; a WRONG layout gives
+        // order-of-magnitude garbage.
+        let mut worst = 0.0f64;
+        let mut bad = 0usize;
+        let mut first_bad = None;
+        for i in 0..m * n {
+            let denom = out_ref[i].abs().max(1.0);
+            let rel = (out_q[i] - out_ref[i]).abs() as f64 / denom as f64;
+            if rel > 0.05 {
+                bad += 1;
+                if first_bad.is_none() {
+                    first_bad = Some((i, i / n, i % n, out_q[i], out_ref[i]));
+                }
+            }
+            worst = worst.max(rel);
+        }
+        assert!(
+            worst < 0.05,
+            "mul_mat_q Q6K off: worst {worst}, {bad}/{} bad, first {:?}",
+            m * n,
+            first_bad
+        );
+    }
+
+
     use super::super::blocks::*;
     use super::super::dequantize::dequantize_row_q4_k;
     use super::super::helpers::f32_to_f16;
