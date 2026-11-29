@@ -2669,7 +2669,12 @@ impl CutileGpuModel {
         // Permute each head's rows (even -> first half, odd -> second) so
         // the existing kernels apply the adjacent-pair rotation. CPU-side
         // weights are a separate QuantizedWeights and are NOT touched.
-        if config.rope_type == crate::config::RopeType::Norm {
+        // MLA (deepseek2): NO split-half permutation -- the MLA rope is
+        // true Norm-mode (adjacent pairs) over the compact rope portion
+        // (forward_device_scratch_custom), and head_dim here is the
+        // latent cache width (576), not a q/k head dim -- permuting with
+        // it would scramble the q rows.
+        if config.rope_type == crate::config::RopeType::Norm && config.mla.is_none() {
             for layer in 0..config.num_layers {
                 let p = format!("model.layers.{layer}");
                 qw.permute_qk_rows_split_half(
