@@ -378,6 +378,7 @@ pub mod kernels {
         n_kv_heads: i32,
         heads_per_group: i32,
         softcap: f32,
+        window: i32,
     ) {
         // kv_len from device memory at EXECUTION TIME (graph-safe).
         let kv_len_t: Tile<i32, { [1] }> = kv_len_dev.partition(shape![1]).load([0]);
@@ -440,6 +441,23 @@ pub mod kernels {
         let max_kv_tile: i32 = ceil_div(causal_kv_max + 1, BC);
         let tile_count: i32 = min(num_kv_tiles, max_kv_tile);
 
+        // Sliding window (Gemma-3/4 SWA layers; window <= 0 = disabled, the
+        // historical behavior): token q attends kv in [q - window + 1, q].
+        // The window FLOOR of the tile's FIRST Q row lets whole out-of-
+        // window tiles be skipped (a mask-only variant reads every KV tile:
+        // at window 512 vs context 32k that is a 64x waste).
+        let j_start: i32 = if window > 0 {
+            let first_q_row: i32 = q_tile_idx * BR + cache_offset;
+            let window_lo: i32 = first_q_row - window + 1;
+            if window_lo > 0 {
+                window_lo / BC
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
         // Precompute per-lane Q row indices (absolute, including cache offset).
         let offs_m_iota: Tile<i32, { [BR] }> = iota(shape![BR]);
         let offs_m_base: Tile<i32, { [BR, 1] }> =
@@ -474,8 +492,9 @@ pub mod kernels {
         //
         // tile_count >= 1 always: kv_len >= 1 and causal_kv_max >= 0, so
         // both ceil_divs are >= 1 (see the tile_count computation above).
-        // Tile 0's page is page 0 of the table.
-        let page0_t: Tile<i32, { [1, 1] }> = part_bt.load([0i32, 0i32]);
+        // Tile 0's page is page 0 of the table (j_start's page in the
+        // windowed case -- see the j_start computation above).
+        let page0_t: Tile<i32, { [1, 1] }> = part_bt.load([j_start, 0i32]);
         let page0: i32 = tile_to_scalar(page0_t.reshape(shape![]));
         let pool_rows0: Tile<i32, { [BC] }> =
             (broadcast_scalar(page0 * BC, shape![BC]) + offs_n_iota) * kvh_mul + kvh_add;
@@ -504,7 +523,8 @@ pub mod kernels {
         );
         let mut v_cur = v_cur;
 
-        for j in 0i32..tile_count {
+        // Sliding-window loop start (j_start = 0 when windowed off).
+        for j in j_start..tile_count {
             // -- prefetch K(j+1) and V(j+1) (branch-free clamp) -----------
             let jn: i32 = if j + 1 < tile_count { j + 1 } else { tile_count - 1 };
             let page_n_t: Tile<i32, { [1, 1] }> = part_bt.load([jn, 0i32]);
@@ -559,7 +579,15 @@ pub mod kernels {
                 offs_n_base + broadcast_scalar(j * BC, shape![BR, BC]);
             let causal_mask: Tile<bool, { [BR, BC] }> = ge_tile(offs_m, offs_n);
             let bounds_mask: Tile<bool, { [BR, BC] }> = lt_tile(offs_n, kv_len_tile);
-            let combined_mask: Tile<bool, { [BR, BC] }> = causal_mask & bounds_mask;
+            let mut combined_mask: Tile<bool, { [BR, BC] }> = causal_mask & bounds_mask;
+            if window > 0 {
+                // Window mask: kv_col >= q_row - window + 1 (the CPU
+                // reference's window_start bound -- see naive_attention_ggml).
+                let window_lo: Tile<i32, { [BR, BC] }> =
+                    offs_m - broadcast_scalar(window - 1, shape![BR, BC]);
+                let window_mask: Tile<bool, { [BR, BC] }> = ge_tile(offs_n, window_lo);
+                combined_mask = combined_mask & window_mask;
+            }
             qk = qk + select(combined_mask, mask_add_true, mask_add_false);
 
             // Online softmax update.
@@ -2207,6 +2235,7 @@ impl CutileFlashAttention {
     /// Same contract as [`Self::prefill_attention_device`]: the returned
     /// tensor is written asynchronously; rely on stream ordering.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn prefill_attention_device_paged(
         &self,
         q_dev: &Arc<Tensor<f32>>,
@@ -2222,6 +2251,7 @@ impl CutileFlashAttention {
         scale: f32,
         stream: &Arc<Stream>,
         scratch: &mut PrefillAttnScratch,
+        window: Option<usize>,
     ) -> Result<Arc<Tensor<f32>>> {
         use cutile::tensor::Reshape;
 
@@ -2306,6 +2336,7 @@ impl CutileFlashAttention {
                 n_kv_heads as i32,
                 heads_per_group as i32,
                 self.softcap,
+                window.map(|w| w as i32).unwrap_or(0),
             )
             .generics(vec![br.to_string(), bc.to_string(), head_dim.to_string()])
             .grid((((seq_pad / br) * n_heads) as u32, 1, 1))

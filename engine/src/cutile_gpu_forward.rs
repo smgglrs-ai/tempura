@@ -9019,6 +9019,7 @@ impl CutileGpuModel {
                                     scale,
                                     self.matmul.stream(),
                                     &mut self.prefill_attn_scratch.borrow_mut(),
+                                    None,
                                 )
                                 .expect("CutileGpuModel: GPU paged prefill attention failed"),
                             crate::cutile_kv_cache::PagedAttnViews::F16(k_pool, v_pool) => self

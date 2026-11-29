@@ -237,6 +237,63 @@ pub mod kernels {
         out.store(g * tile_up);
     }
 
+    /// Gemma-4 SWA-layer zero-pad: scatter compact per-head C-blocks into a
+    /// wider (C*ratio) per-head layout.  `dst` is flat [rows * nblocks *
+    /// ratio * C]; program pid owns dst block pid -- data blocks (j % ratio
+    /// == 0) copy src block (r*nblocks + j/ratio), pad blocks store zeros
+    /// (every call, so the dst never needs separate zeroing).  Grid is
+    /// inferred from the dst partition.
+    #[cutile::entry()]
+    pub fn cutile_pad_blocks<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        nblocks: i32,
+        ratio: i32,
+    ) {
+        let pid = program_id(0);
+        let dst_bpr = nblocks * ratio;
+        let r = pid / dst_bpr;
+        let j = pid % dst_bpr;
+        if j % ratio == 0 {
+            let t = src.partition(shape![C]).load([r * nblocks + j / ratio]);
+            dst.store(t);
+        } else {
+            let z: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+            dst.store(z);
+        }
+    }
+
+    /// Inverse of [`cutile_pad_blocks`]: gather the compact [rows * nblocks
+    /// * C] layout back out of the padded [rows * nblocks * ratio * C]
+    /// tensor (Gemma-4 SWA attention output -> o_proj input).
+    #[cutile::entry()]
+    pub fn cutile_gather_blocks<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        nblocks: i32,
+        ratio: i32,
+    ) {
+        let pid = program_id(0);
+        let src_bpr = nblocks * ratio;
+        let r = pid / nblocks;
+        let h = pid % nblocks;
+        let t = src.partition(shape![C]).load([r * src_bpr + h * ratio]);
+        dst.store(t);
+    }
+
+    /// Element-wise scale: out[i] = x[i] * s (Gemma-4 layer_output_scale).
+    #[cutile::entry()]
+    pub fn cutile_scale<const B: i32>(
+        out: &mut Tensor<f32, { [B] }>,
+        x: &Tensor<f32, { [-1] }>,
+        s: f32,
+    ) {
+        let pid = program_id(0);
+        let tile = x.partition(shape![B]).load([pid]);
+        let st = broadcast_scalar(s, shape![B]);
+        out.store(tile * st);
+    }
+
     /// Q8 quantize-dequantize round-trip over 32-element blocks.
     ///
     /// Snaps each element to the nearest int8-representable value within
@@ -428,6 +485,128 @@ pub fn cast_e4m3_to_f32_dev(
     // SAFETY: see cast_f32_to_e4m3_dev.
     let (dst_out, _src) = unsafe {
         kernels::cutile_cast_e4m3_f32(dst_part, src.clone())
+            .generics(vec![CAST_B.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Gemma-4 SWA zero-pad (see `cutile_pad_blocks`): scatter the compact
+/// [rows * nblocks * c] tensor into `dst` at [rows * nblocks * ratio * c].
+/// `dst` is reclaimed via `Arc::try_unwrap` (same contract as the cast
+/// helpers); its size must be exactly rows*nblocks*ratio*c. `c` must be a
+/// power of two. Async on `stream`.
+pub fn pad_blocks_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    rows: usize,
+    nblocks: usize,
+    ratio: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    let n_dst = rows * nblocks * ratio * c;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => t
+            .reshape(&[n_dst])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "pad_blocks_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: tensors are re-Arc'd from the launch return; accessed only
+    // after subsequent stream ops.
+    let (dst_out, _src) = unsafe {
+        kernels::cutile_pad_blocks(
+            dst_part,
+            src.clone(),
+            nblocks as i32,
+            ratio as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Gemma-4 SWA compaction (see `cutile_gather_blocks`): the inverse of
+/// [`pad_blocks_dev`] -- gather [rows * nblocks * c] back out of the padded
+/// src. Same reclaim/async contract.
+pub fn gather_blocks_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    rows: usize,
+    nblocks: usize,
+    ratio: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    let n_dst = rows * nblocks * c;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => t
+            .reshape(&[n_dst])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "gather_blocks_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let (dst_out, _src) = unsafe {
+        kernels::cutile_gather_blocks(
+            dst_part,
+            src.clone(),
+            nblocks as i32,
+            ratio as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Element-wise scale of the first `n` elements (Gemma-4
+/// layer_output_scale). Same reclaim/async contract as the cast helpers;
+/// `dst` is resized to exactly n.
+pub fn scale_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    n: usize,
+    s: f32,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    let n_pad = n.div_ceil(CAST_B) * CAST_B;
+    if src.size() < n_pad {
+        return Err(KernelError::InvalidConfig(format!(
+            "scale_dev: src holds {} elements, need {n_pad}",
+            src.size()
+        )));
+    }
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_pad => t,
+        Ok(t) => t
+            .reshape(&[n])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "scale_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let dst_part = dst_tensor.partition([CAST_B]);
+    // SAFETY: see pad_blocks_dev.
+    let (dst_out, _src) = unsafe {
+        kernels::cutile_scale(dst_part, src.clone(), s)
             .generics(vec![CAST_B.to_string()])
             .async_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
