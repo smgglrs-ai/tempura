@@ -299,6 +299,16 @@ pub fn gdn_sublayer(
     }
 
     // -- delta-rule recurrence (pre-computed gates: ssm_a = 1.0 sentinel) ----
+    if std::env::var("TEMPURA_DN_DUMP").is_ok() && m > 1 {
+        use std::io::Write;
+        let pfx = format!("/tmp/dndmp_gpu_l{layer:03}");
+        let mut wr = |name: &str, d: &[f32]| {
+            let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+            for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+        };
+        wr("q", &q_dn); wr("k", &k_dn); wr("v", &v_dn);
+        wr("alpha", &alpha); wr("beta", &beta); wr("z", &z_gate);
+    }
     let state = dn_state.state_mut(dn_layer_idx);
     let mut dn_out = vec![0.0f32; m * dn_dim];
     let dk = tempura_kernels::deltanet::CpuDeltaNet;
@@ -332,6 +342,11 @@ pub fn gdn_sublayer(
         }
     }
 
+    if std::env::var("TEMPURA_DN_DUMP").is_ok() && m > 1 {
+        use std::io::Write;
+        let mut f = std::fs::File::create(format!("/tmp/dndmp_gpu_l{layer:03}_dnout.bin")).unwrap();
+        for &v in &dn_out { f.write_all(&v.to_le_bytes()).unwrap(); }
+    }
     let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
     qmm(qw, &dn_out, &out_proj_name, out, m, h, dn_dim);
 }

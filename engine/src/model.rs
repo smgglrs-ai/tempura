@@ -5587,6 +5587,16 @@ where
                     }
 
                     // GDN kernel with pre-computed gate (alpha) and beta -- ssm_a=1.0 means "pre-computed"
+                    if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len > 1 {
+                        use std::io::Write;
+                        let pfx = format!("/tmp/dndmp_cpu_l{layer:03}");
+                        let mut wr = |name: &str, d: &[f32]| {
+                            let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+                            for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                        };
+                        wr("q", &q_dn); wr("k", &k_dn); wr("v", &v_dn);
+                        wr("alpha", &alpha); wr("beta", &beta); wr("z", &z_gate);
+                    }
                     let dn_state = session.deltanet_state.as_mut().unwrap();
                     let state = dn_state.state_mut(deltanet_layer_idx);
                     let mut dn_out = vec![0.0f32; seq_len * dn_dim];
@@ -5651,6 +5661,11 @@ where
                     }
                     tt_stats("final_output-0", &dn_out);
 
+                    if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len > 1 {
+                        use std::io::Write;
+                        let mut f = std::fs::File::create(format!("/tmp/dndmp_cpu_l{layer:03}_dnout.bin")).unwrap();
+                        for &v in &dn_out { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    }
                     let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
                     let mut o_proj_dn = vec![0.0f32; seq_len * h];
                     qmm(
