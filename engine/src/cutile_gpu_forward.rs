@@ -10785,6 +10785,7 @@ impl CutileGpuModel {
         // stage -- race bisection (an async hazard makes later runs NaN
         // once the cutile JIT cache is warm; the first run's compile
         // syncs mask it).
+        let mla_trace = std::env::var("TEMPURA_MLA_TRACE").is_ok();
         let sync_stages = std::env::var("TEMPURA_MLA_SYNC").unwrap_or_default();
         let sync_after = |stage: &str| {
             if sync_stages.split(',').any(|s| s == stage || s == "all") {
@@ -11070,9 +11071,11 @@ impl CutileGpuModel {
             }
             *ms.q_attn_buf.borrow_mut() = Some(q_attn.clone());
             let q_attn = q_attn.clone();
-            if self.debug_nan_trace {
+            if mla_trace && layer < 2 {
                 self.nan_report(&format!("mla L{layer} q_attn"), &q_attn);
                 self.nan_report(&format!("mla L{layer} k_pad"), &k_pad);
+                self.nan_report(&format!("mla L{layer} latent_n"), &Self::mla_flat(&latent_n));
+                self.nan_report(&format!("mla L{layer} q_full"), &q_full);
             }
 
             sync_after("pre_attend");
@@ -11148,7 +11151,7 @@ impl CutileGpuModel {
             }
             *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
             let attn_out = attn_out.clone();
-            if self.debug_nan_trace {
+            if mla_trace && layer < 2 {
                 self.nan_report(&format!("mla L{layer} attn_flat"), &Self::mla_flat(&attn_flat));
                 self.nan_report(&format!("mla L{layer} attn_out"), &attn_out);
             }
@@ -11162,7 +11165,7 @@ impl CutileGpuModel {
             );
             let o_padded = self.mla_pad_rows(&o_dev, h, h_pad, seq_len);
             hidden_dev = add(&hidden_dev, &o_padded, seq_len * h_pad);
-            if self.debug_nan_trace {
+            if mla_trace && layer < 2 {
                 self.nan_report(&format!("mla L{layer} post-attn hidden"), &hidden_dev);
             }
 
@@ -11214,7 +11217,7 @@ impl CutileGpuModel {
                     qweights,
                 );
             }
-            if self.debug_nan_trace {
+            if mla_trace {
                 self.nan_report(&format!("mla L{layer} post-ffn hidden"), &hidden_dev);
             }
         }
