@@ -426,7 +426,10 @@ fn dequant_q5_0(data: &[u8], num_elements: usize) -> Vec<f32> {
             } else {
                 data[byte_idx] >> 4
             };
-            let high = ((high_bits >> j) & 1) as u8;
+            // qh bit mapping (ggml): element 2j -> bit j, element 2j+1 ->
+            // bit j+16 -- NOT bit-per-element
+            let bit = if j % 2 == 0 { j / 2 } else { j / 2 + 16 };
+            let high = ((high_bits >> bit) & 1) as u8;
             let q = (nibble | (high << 4)) as i32 - 16;
             output.push(q as f32 * scale);
         }
@@ -497,7 +500,8 @@ fn dequant_q5_1(data: &[u8], num_elements: usize) -> Vec<f32> {
             } else {
                 data[byte_idx] >> 4
             };
-            let high = ((high_bits >> j) & 1) as u8;
+            let bit = if j % 2 == 0 { j / 2 } else { j / 2 + 16 };
+            let high = ((high_bits >> bit) & 1) as u8;
             let q = (nibble | (high << 4)) as f32;
             output.push(q * scale + min);
         }
