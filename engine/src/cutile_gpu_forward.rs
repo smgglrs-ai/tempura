@@ -8869,6 +8869,13 @@ impl CutileGpuModel {
         // -- final norm + lm_head (GPU) on the LAST row ------------------------
         let mut last = vec![0.0f32; h];
         last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
+            for &v in &last {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
         let last_dev = self.to_device_flat_padded(&last, 1, h, self.h_pad);
         let final_w_dev = self
             .norm_weights
@@ -8888,6 +8895,20 @@ impl CutileGpuModel {
             )
             .expect("forward_hybrid: final RMSNorm failed");
         let logits_dev = self.lm_head_gemm(&normed_last, 1, SLOT_LOGITS);
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            let normed_host = self.download_device_tensor(&normed_last);
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed.bin").unwrap();
+            for i in 0..h {
+                // normed_last is [1, h_pad] -- strip the pad tail.
+                f.write_all(&normed_host[i].to_le_bytes()).unwrap();
+            }
+            let logits_dbg = self.download_logits(&logits_dev);
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_logits.bin").unwrap();
+            for &v in &logits_dbg {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
         self.download_logits(&logits_dev)
     }
 
