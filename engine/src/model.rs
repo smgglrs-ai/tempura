@@ -1991,6 +1991,21 @@ where
                         }
                         g4_dump(path, "v_proj_ref_f32-0", &v_ref);
                         g4_dump(path, "v_proj_mm-0", &v[..seq_len * kv_dim]);
+                        if f32mm {
+                            let w_cache = get_weight_f32(
+                                &mut f32_weight_cache,
+                                &vname,
+                                kv_dim,
+                                h,
+                            );
+                            let mut w_inline = vec![0.0f32; kv_dim * h];
+                            if let Some(bytes) = qw.get_q6k(&vname) {
+                                w_inline =
+                                    crate::gguf_loader::dequant_q6k(bytes, kv_dim * h);
+                            }
+                            g4_dump(path, "v_w_cache-0", &w_cache);
+                            g4_dump(path, "v_w_inline-0", &w_inline);
+                        }
                     }
                 }
                 // Gemma-4: unweighted per-head RMSNorm on V before the
