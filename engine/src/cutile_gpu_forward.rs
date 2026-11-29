@@ -9382,7 +9382,7 @@ impl CutileGpuModel {
                 out
             };
             let down_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&act, inter_l, seq_len, &format!(\"{p}.mlp.down_proj.weight\")),
+                &self.g4_gemm_in(&act, inter_l, seq_len, &format!("{p}.mlp.down_proj.weight")),
                 &format!("{p}.mlp.down_proj.weight"),
                 seq_len,
                 SLOT_DOWN,
