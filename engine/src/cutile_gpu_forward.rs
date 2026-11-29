@@ -11120,6 +11120,20 @@ impl CutileGpuModel {
                 };
                 let q_full_h = self.download_device_tensor(&q_full);
                 dump("q_full", &q_full_h);
+                let normed_h_d = self.download_device_tensor(&Self::mla_flat(&normed));
+                let mut normed_c = vec![0.0f32; seq_len * h];
+                for t in 0..seq_len {
+                    normed_c[t * h..(t + 1) * h]
+                        .copy_from_slice(&normed_h_d[t * h_pad..t * h_pad + h]);
+                }
+                dump("normed0", &normed_c);
+                let hidden_h = self.download_device_tensor(&Self::mla_flat(&hidden_dev));
+                let mut hidden_c = vec![0.0f32; seq_len * h];
+                for t in 0..seq_len {
+                    hidden_c[t * h..(t + 1) * h]
+                        .copy_from_slice(&hidden_h[t * h_pad..t * h_pad + h]);
+                }
+                dump("hidden0", &hidden_c);
                 let k_pad_h = self.download_device_tensor(&Self::mla_flat(&k_pad));
                 // compact [seq, cache_d] out of the padded pool row
                 let mut k_rows = vec![0.0f32; seq_len * cache_d];
