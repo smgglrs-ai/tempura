@@ -8771,7 +8771,8 @@ impl CutileGpuModel {
             }
 
             // -- FFN on the GPU ------------------------------------------------
-            let hidden_dev = self.to_device_padded(&hidden, seq_len, h, self.h_pad);
+            // (rank-1 upload: rmsnorm_fused consumes flat [m * h_pad])
+            let hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
             let post_ln_w_dev = self
                 .norm_weights
                 .get(&format!("{prefix}.post_attention_layernorm.weight"))
@@ -8835,7 +8836,7 @@ impl CutileGpuModel {
         // -- final norm + lm_head (GPU) on the LAST row ------------------------
         let mut last = vec![0.0f32; h];
         last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);
-        let last_dev = self.to_device_padded(&last, 1, h, self.h_pad);
+        let last_dev = self.to_device_flat_padded(&last, 1, h, self.h_pad);
         let final_w_dev = self
             .norm_weights
             .get("model.norm.weight")
