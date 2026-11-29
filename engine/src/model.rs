@@ -2117,6 +2117,25 @@ where
                 if let Some(ref path) = dump_path {
                     g4_dump(path, "attn_post_norm-0", &normed2);
                     g4_dump(path, "attn_out-0", &attn_out[..seq_len * q_dim]);
+                    // Cross-check the o_proj GEMM against an exact f32
+                    // dequant of the same weight bytes.
+                    if let Some(bytes) = qw.get_q4k(&format!("{prefix}.self_attn.o_proj.weight")) {
+                        let w_f32 =
+                            crate::gguf_loader::dequant_q4k(bytes, h * q_dim);
+                        let mut o_ref = vec![0.0f32; seq_len * h];
+                        self.pipeline
+                            .matmul_bt(
+                                &attn_out[..seq_len * q_dim],
+                                &w_f32,
+                                &mut o_ref,
+                                seq_len,
+                                h,
+                                q_dim,
+                            )
+                            .unwrap();
+                        g4_dump(path, "o_proj_ref_f32-0", &o_ref);
+                        g4_dump(path, "o_proj_mm-0", &o_proj[..seq_len * h]);
+                    }
                 }
             }
 
