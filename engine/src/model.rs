@@ -4916,6 +4916,22 @@ where
                         }
                         None
                     };
+                    // F16 blobs dequantize to f32 for the fallback path
+                    // (mul_mat_q has no F16 activation-quantize route)
+                    let get_f32like = |name: &str| -> Option<Vec<f32>> {
+                        if let Some(w) = qweights.get_f32(name) {
+                            return Some(w.to_vec());
+                        }
+                        qweights.get_f16(name).map(|b| {
+                            (0..b.len() / 2)
+                                .map(|i| {
+                                    let bits =
+                                        u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                                    tempura_kernels::ggml::helpers::f16_to_f32(bits)
+                                })
+                                .collect()
+                        })
+                    };
                     let mut q_abs = vec![0.0f32; seq_len * n_heads * cache_d];
                     let mut q_nope_h = vec![0.0f32; seq_len * nope_d]; // gather buffer
                     match get_blob(&kb_name) {
@@ -4950,8 +4966,8 @@ where
                             }
                         }
                         None => {
-                            // f32 fallback (unit tests / unquantized weights)
-                            let w = qweights.get_f32(&kb_name).unwrap();
+                            // f32/f16 fallback (unit tests / unquantized weights)
+                            let w = get_f32like(&kb_name).expect("k_b weight not found");
                             let hb = w.len() / n_heads;
                             for hd in 0..n_heads {
                                 for t in 0..seq_len {
@@ -5040,7 +5056,7 @@ where
                             }
                         }
                         None => {
-                            let w = qweights.get_f32(&vb_name).unwrap();
+                            let w = get_f32like(&vb_name).expect("v_b weight not found");
                             let hb = w.len() / n_heads;
                             for hd in 0..n_heads {
                                 for t in 0..seq_len {
