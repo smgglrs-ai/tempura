@@ -353,11 +353,25 @@ fused Q+sigmoid-gate projection).
 **Models & loading**
 - [x] GGUF v3 (all ggml quant types incl. IQ2*/IQ3*/IQ4*, TQ1_0/TQ2_0, I2S,
       upstream Q2_0 (Bonsai 2) + prism.hadamard folded-weight runtime,
-      BF16; mmap zero-copy I2S/F16 access)
+      BF16; mmap zero-copy I2S/F16 access);
+      2026-11-28 (longtail): the loader's private legacy-quant
+      dequants (Q4_0/Q4_1/Q5_0/Q5_1) FIXED to ggml's split-half
+      nibble layout (were sequential 2j/2j+1 -- silent per-block
+      weight permutation on every legacy-quant tensor; found via
+      gemma-3-1b's Q5_0 mix, pinned bit-exact to the kernels
+      reference by test)
 - [x] Safetensors (F32/BF16→MXFP4 tiling), HF config.json auto-detection
 - [x] Tokenizer: HF tokenizer.json, GGUF-metadata extraction, chat templates
       (Jinja2/HF), special-token registration
-- [x] 6 architecture families, 29 model_types mapped (see config.rs)
+- [x] 6 architecture families, 29 model_types mapped (see config.rs);
+      2026-11-28 (branch longtail): Qwen3 dense+MoE (qk_norm, MoE keys,
+      real-model ppl-validated on Qwen3-0.6B, CPU/llama ratio 1.0096)
+      + Gemma-3 (5:1 sliding/global interleave with per-layer rope base
+      + query scale, real-model ppl-validated on gemma-3-1b-it, ratio
+      1.0038; f32 prefill path wired, quantized-decode SWA +
+      paged-attention window = recorded gaps) + Llama-4 config-level only (rope pairing/patterns parsed;
+      chunked attention + interleaved MoE NOT wired — do not claim
+      support)
 - [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent +
       chunked; VALIDATED on real qwen35-family weights: Qwen3.5-0.8B ppl
       1.0017x llama.cpp, Bonsai 2 4B 0.925x, chunked≡recurrent ≤1.4e-4)
@@ -719,7 +733,17 @@ fused Q+sigmoid-gate projection).
       (1,2,4,5,8,16) NaN-free with bitwise-identical fresh-cache replay;
       single-seq 134 tok/s.
 
-**Decoding strategies**: speculative (target+draft; SERVING: greedy
+**Decoding strategies**: speculative (target+draft; SAMPLED/stochastic
+acceptance landed 2026-11-28 (branch longtail) on the CPU
+SpeculativeDecoder path: the standard Levy-Karp scheme — the draft
+samples from its own seeded distribution, accept w.p. min(1, p_t/p_d),
+rejection correction from the residual norm(max(p_t - p_d, 0)) —
+output-equivalent IN DISTRIBUTION to plain sampling (exact-math gate:
+30k-draw TV<0.02; the old naive rule fails it at TV=0.18; greedy
+temperature=0 unchanged/byte-identical); the serving batch spec + EAGLE
+paths remain greedy-only — recorded follow-up, EAGLE is the cheaper
+extension since its head provides a draft distribution);
+SERVING: greedy
 speculative decoding via `--draft-model <draft.gguf>` — a second small
 GPU model (e.g. Llama-3.2-1B for Llama-3.1-8B, same tokenizer family)
 drafts K tokens (TEMPURA_SPEC_K, default 4... measured best K=3) and the
