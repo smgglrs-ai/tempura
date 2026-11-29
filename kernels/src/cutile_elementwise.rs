@@ -915,12 +915,14 @@ mod gelu_tests {
         let stream = el.stream().clone();
         let n = 4096usize;
         let mut rng: u32 = 0x12345678;
-        let next = || {
-            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-            ((rng >> 8) as f32 / 8388608.0) - 3.0 // [-3, 3) + fat tails via cubes below
-        };
-        let gate: Vec<f32> = (0..n).map(|_| next() * next() * 4.0).collect();
-        let up: Vec<f32> = (0..n).map(|_| next()).collect();
+        // (a plain fn: a capturing closure called twice in one expression
+        // double-borrows `rng` -- pre-existing test-cfg build breakage)
+        fn next(rng: &mut u32) -> f32 {
+            *rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((*rng >> 8) as f32 / 8388608.0) - 3.0 // [-3, 3) + fat tails via cubes below
+        }
+        let gate: Vec<f32> = (0..n).map(|_| next(&mut rng) * next(&mut rng) * 4.0).collect();
+        let up: Vec<f32> = (0..n).map(|_| next(&mut rng)).collect();
         let gate_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(gate.clone()))
             .sync_on(&stream)
             .expect("upload gate")
