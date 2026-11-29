@@ -10545,13 +10545,16 @@ impl CutileGpuModel {
                 None => next_pow2(k),
             };
             let n = t.size();
-            if n >= cols {
+            if n == cols {
                 return t
                     .clone()
                     .reshape(&[1, n])
                     .expect("MLA GPU: gemv input reshape failed")
                     .into();
             }
+            // n != cols: compact (silu pads its output up to SILU_B) or
+            // zero-pad into the keyed [1, cols] buffer -- the coalesced
+            // GEMV requires x to be EXACTLY [1, k_pad].
             let stream = self.matmul.stream();
             let ms = self.mla.as_ref().unwrap();
             let padded: Arc<Tensor<f32>> = {
@@ -10573,7 +10576,7 @@ impl CutileGpuModel {
                 cuda_core::memcpy_dtod_async::<f32>(
                     padded.device_pointer().cu_deviceptr(),
                     t.device_pointer().cu_deviceptr(),
-                    n,
+                    n.min(cols),
                     stream,
                 )
                 .expect("MLA GPU: gemv pad D->D failed");
