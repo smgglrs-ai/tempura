@@ -717,6 +717,13 @@ struct G4State {
 
 pub struct CutileGpuModel {
     config: ModelConfig,
+    /// Gemma-4 per-layer state (None for every other arch).
+    g4: Option<G4State>,
+    /// Design capacity (elements) of each decode scratch slot, set by
+    /// preallocate_scratch -- the slot-heal path reallocates at this size
+    /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
+    /// widths alternate 6144/12288 through SLOT_GATE).
+    slot_capacity: RefCell<[usize; NUM_SLOTS]>,
     /// Hybrid (attention + DeltaNet) model, v1 GPU support: the attention
     /// sublayers and all FFNs run on the device; each DeltaNet sublayer is
     /// bridged to the HOST (`deltanet_host::gdn_sublayer`, the validated CPU
@@ -737,13 +744,6 @@ pub struct CutileGpuModel {
     /// DeltaNet state for the host bridge (v1: single-sequence, reset on
     /// position == 0 together with the KV cache).
     dn_state: RefCell<Option<crate::deltanet_state::DeltaNetState>>,
-    /// Gemma-4 per-layer state (None for every other arch).
-    g4: Option<G4State>,
-    /// Design capacity (elements) of each decode scratch slot, set by
-    /// preallocate_scratch -- the slot-heal path reallocates at this size
-    /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
-    /// widths alternate 6144/12288 through SLOT_GATE).
-    slot_capacity: RefCell<[usize; NUM_SLOTS]>,
     /// next_pow2(hidden_size.div_ceil(BK) * BK) -- padded column count for h-wide activations.
     h_pad: usize,
     /// next_pow2(q_dim.div_ceil(BK) * BK) -- padded column count for attention output (o_proj).
@@ -3148,6 +3148,8 @@ impl CutileGpuModel {
 
         let model = Self {
             config: config.clone(),
+            g4,
+            slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             is_hybrid: config.layer_kinds.is_some(),
             layer_kinds: config.layer_kinds.clone(),
             hadamard: qw.hadamard.clone(),
@@ -3158,8 +3160,6 @@ impl CutileGpuModel {
             } else {
                 None
             }),
-            g4,
-            slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             h_pad,
             q_pad,
             inter_pad,
@@ -8926,143 +8926,6 @@ impl CutileGpuModel {
         Some(packed[0])
     }
 
-    /// prism.hadamard device-side prepare (the GPU twin of the CPU
-    /// `HadamardRuntime::prepare`): signs + blockwise FWHT + 1/sqrt(B) over
-    /// the activation rows feeding a FOLDED weight. Returns a clone when the
-    /// weight is not folded (or no runtime is loaded).
-    ///
-    /// The transform runs over the activation's FULL row width (h_pad /
-    /// inter_pad / the compact inter): H is block-diagonal with block B, the
-    /// pad tail is zero, and the padded weight columns are zero, so values in
-    /// [0, k) are exact -- the tail blocks transform zeros among themselves.
-    /// Signs are defined on [0, k) and padded with +1 beyond.
-    fn hd_prepare(
-        &self,
-        a: &Arc<Tensor<f32>>,
-        weight_name: &str,
-        m: usize,
-    ) -> Arc<Tensor<f32>> {
-        let rt = self.hadamard.as_ref().expect("hd_prepare: no runtime");
-        if !rt.is_folded(weight_name) || !rt.knob_keep(weight_name) {
-            return a.clone();
-        }
-        assert!(
-            !weight_name.ends_with(".ssm.out_proj.weight"),
-            "hd_prepare: the GDN v-permuted out_proj runs through the host bridge, \
-             not the GPU gemm path ({weight_name})"
-        );
-        let shape = a.shape();
-        // Rank-2 [m, w] carries the geometry; rank-1 (flat silu outputs,
-        // scratch buffers) resolves w = len / m -- both are row-major
-        // [m * w] with the gemm's own m.
-        let (mm, w) = if shape.len() >= 2 {
-            (shape[0] as usize, shape[1] as usize)
-        } else {
-            let len = shape[0] as usize;
-            assert!(len % m == 0, "hd_prepare: rank-1 len {len} not divisible by m {m}");
-            (m, len / m)
-        };
-        assert_eq!(
-            mm, m,
-            "hd_prepare: activation rows {mm} != gemm m {m} ({weight_name})"
-        );
-        // The signs key is the weight's true input width k (CPU semantics);
-        // the transform width is the activation's row width w >= k.
-        let k = self
-            .device_weights
-            .get(weight_name)
-            .map(|d| d.k_raw)
-            .or_else(|| {
-                self.device_weights_q4k
-                    .get(weight_name)
-                    .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
-            })
-            .or_else(|| {
-                self.device_weights_q6k
-                    .get(weight_name)
-                    .map(|d| d.k_blocks * Q6K_QK)
-            })
-            .unwrap_or(w);
-        assert!(
-            w >= k && w % rt.block_size == 0 && k % rt.block_size == 0,
-            "hd_prepare: {weight_name} k={k} w={w} block={}",
-            rt.block_size
-        );
-
-        // Cached padded sign tensor per (k, w).
-        let signs: Arc<Tensor<f32>> = {
-            let mut cache = self.hd_signs.borrow_mut();
-            cache
-                .entry((k, w))
-                .or_insert_with(|| {
-                    let base = rt.signs.get(&k).expect("hd_prepare: missing signs vector");
-                    let mut full = vec![1.0f32; w];
-                    full[..k].copy_from_slice(base);
-                    let t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(full))
-                        .sync_on(self.matmul.stream())
-                        .expect("hd_prepare: signs upload failed")
-                        .into();
-                    t
-                })
-                .clone()
-        };
-
-        // The cutile entries take rank-1 `[-1]` tensors; the gemm-path
-        // activations are rank-2 [m, w]. Flatten in (zero-copy view), run
-        // the transform, reshape the result back.
-        let a_flat: Arc<Tensor<f32>> = a
-            .clone()
-            .reshape(&[mm * w])
-            .expect("hd_prepare: flatten failed")
-            .into();
-        if std::env::var("TEMPURA_DEBUG_HD").is_ok() {
-            eprintln!(
-                "[hd] {weight_name}: m={m} mm={mm} w={w} k={k} a.shape={:?} flat.shape={:?} \
-                 signs.shape={:?} block={}",
-                a.shape(),
-                a_flat.shape(),
-                signs.shape(),
-                rt.block_size
-            );
-        }
-        let out = self
-            .hd
-            .borrow_mut()
-            .transform(self.matmul.stream(), &a_flat, mm, w, &signs, rt.block_size)
-            .expect("hd_prepare: GPU hadamard transform failed");
-        // MATERIALIZE a clean copy: the transform result is a reshape VIEW
-        // whose partition-stride metadata confuses some consumers (the m=1
-        // coalesced GEMV misread it -- logits decorrelated while the prefill
-        // GEMM read the same view correctly; found via the Bonsai 4B probe,
-        // 2026-11-29). One extra D2D per transform removes the hazard class.
-        let clean: Tensor<f32> = api::zeros::<f32>(&[mm * w])
-            .sync_on(self.matmul.stream())
-            .expect("hd_prepare: clean alloc failed");
-        unsafe {
-            cuda_core::memcpy_dtod_async::<f32>(
-                clean.device_pointer().cu_deviceptr(),
-                out.device_pointer().cu_deviceptr(),
-                mm * w,
-                self.matmul.stream(),
-            )
-            .expect("hd_prepare: clean D2D copy failed");
-        }
-        clean
-            .reshape(&[mm, w])
-            .expect("hd_prepare: reshape failed")
-            .into()
-    }
-
-    /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN
-    /// sublayers run on the HOST (the validated CPU op sequence -- the GPU
-    /// attention stack has no qwen35 quirks and the GDN GPU kernel is future
-    /// work), FFN sublayers + final norm + lm_head run on the GPU with the
-    /// prism.hadamard folded-basis transform hooked into the GEMMs. The KV
-    /// cache and DeltaNet state live in the caller's `session` (CPU), so
-    /// this path is single-session and CUDA-graph-free.
-    ///
-    /// Same contract as [`Self::forward`]: returns the LAST token's logits.
-    pub fn forward_hybrid(
     /// Gemma-4 text forward (GPU): the validated CPU semantics
     /// (`forward_gemma4_quantized`) wired onto the existing GPU machinery
     /// -- per-layer GEMMs through `gemm_any_d2d_slot` (Q4K/Q6K/f32, the
@@ -9088,34 +8951,6 @@ impl CutileGpuModel {
         position: usize,
         token_ids: &[u32],
         qw: &QuantizedWeights,
-        session: &mut crate::session::InferenceSession,
-    ) -> Vec<f32> {
-        use crate::deltanet_host::{attn_sublayer, gdn_sublayer};
-
-        let cfg = &self.config;
-        let h = cfg.hidden_size;
-        let inter = cfg.intermediate_size;
-        let seq_len = token_ids.len();
-        let stream = self.matmul.stream();
-        assert!(
-            self.is_hybrid,
-            "forward_hybrid on a non-hybrid model"
-        );
-        assert_eq!(
-            cfg.n_experts, 0,
-            "forward_hybrid: MoE hybrids unsupported (v1)"
-        );
-        assert_eq!(
-            cfg.hidden_act,
-            crate::config::HiddenAct::SiluGate,
-            "forward_hybrid: non-SiluGate FFN unsupported (v1)"
-        );
-
-        let positions: Vec<u32> = (position..position + seq_len)
-            .map(|p| p as u32)
-            .collect();
-
-        // -- embeddings (host; the latent table inverse runs inside) --------
         gpu_kv_cache: &mut CutileKvCache,
     ) -> Vec<f32> {
         let cfg = &self.config;
@@ -9158,71 +8993,6 @@ impl CutileGpuModel {
         for (t, &tok) in token_ids.iter().enumerate() {
             qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
         }
-        if cfg.embedding_scale {
-            let scale = (h as f32).sqrt();
-            for v in &mut hidden {
-                *v *= scale;
-            }
-        }
-
-        let mut dn_layer_idx = 0usize;
-        for layer in 0..cfg.num_layers {
-            let kind = cfg.layer_kinds.as_ref().unwrap()[layer];
-            let prefix = format!("model.layers.{layer}");
-            if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-                use std::io::Write;
-                let path = format!("/tmp/tempura_hybrid_layer{layer:03}.bin");
-                let mut f = std::fs::File::create(&path).unwrap();
-                for &v in &hidden[..seq_len * h] {
-                    f.write_all(&v.to_le_bytes()).unwrap();
-                }
-            }
-
-            // -- host sublayer (attention or GDN) ----------------------------
-            let mut sub_out = vec![0.0f32; seq_len * h];
-            match kind {
-                crate::config::LayerKind::DeltaNet => {
-                    let dn_state = session
-                        .deltanet_state
-                        .as_mut()
-                        .expect("forward_hybrid: session missing DeltaNet state");
-                    gdn_sublayer(
-                        qw,
-                        cfg,
-                        layer,
-                        dn_layer_idx,
-                        &hidden,
-                        seq_len,
-                        dn_state,
-                        &mut sub_out,
-                    );
-                    dn_layer_idx += 1;
-                }
-                crate::config::LayerKind::Attention => {
-                    attn_sublayer(qw, cfg, layer, &hidden, seq_len, &positions, session, &mut sub_out);
-                }
-            }
-            for i in 0..seq_len * h {
-                hidden[i] += sub_out[i];
-            }
-            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
-                let s2: f64 = sub_out.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-                eprintln!(
-                    "[TT] L{layer:<3} kind={kind:?} post-sublayer n={seq_len} sub_norm={:.6} hidden_norm={:.6} first4={:?}",
-                    s2.sqrt(),
-                    h2.sqrt(),
-                    &hidden[..4.min(h)]
-                );
-            }
-
-            // -- FFN on the GPU ------------------------------------------------
-            // (rank-1 upload: rmsnorm_fused consumes flat [m * h_pad])
-            let hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
-            let post_ln_w_dev = self
-                .norm_weights
-                .get(&format!("{prefix}.post_attention_layernorm.weight"))
-                .expect("forward_hybrid: post_attention_layernorm weight not pre-uploaded");
         let emb_scale = (h as f32).sqrt();
         for v in hidden.iter_mut() {
             *v *= emb_scale;
@@ -9652,109 +9422,6 @@ impl CutileGpuModel {
                 .forward_device_fused_scratch(
                     stream,
                     hidden_dev.clone(),
-                    post_ln_w_dev,
-                    seq_len,
-                    h,
-                    self.h_pad,
-                    cfg.layer_norm_eps,
-                    &mut self.prefill_post_attn_norm_scratch.borrow_mut(),
-                )
-                .expect("forward_hybrid: post-attention RMSNorm failed");
-
-            // m==1 routes through the prefill-class GEMM: the m=1
-            // coalesced-GEMV path is the standing decode suspect (the
-            // lm_head needed the same treatment; see the bisect note there).
-            let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str| -> Arc<Tensor<f32>> {
-                if seq_len == 1 {
-                    let a2: Arc<Tensor<f32>> = a
-                        .clone()
-                        .reshape(&[1, self.h_pad])
-                        .expect("forward_hybrid: ffn operand reshape")
-                        .into();
-                    self.gemm_d2d(&a2, name, 1)
-                } else {
-                    self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
-                }
-            };
-            let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
-            let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
-            let silu_dev = self
-                .cutile_elementwise
-                .silu_mul_device_scratch(
-                    &gate_dev,
-                    &up_dev,
-                    seq_len,
-                    inter,
-                    &mut self.prefill_silu_scratch.borrow_mut(),
-                    stream,
-                )
-                .expect("forward_hybrid: GPU SiLU-mul failed");
-            // Pad [m, inter] -> [m, inter_pad] for the f32 down GEMM
-            // (free reshape when inter is a power of two).
-            let silu_padded =
-                self.pad_rows_device(&silu_dev, inter, self.inter_pad, seq_len, &self.down_pad_scratch);
-            let down_dev = if seq_len == 1 {
-                let a2: Arc<Tensor<f32>> = silu_padded
-                    .clone()
-                    .reshape(&[1, self.inter_pad])
-                    .expect("forward_hybrid: down operand reshape")
-                    .into();
-                self.gemm_d2d(&a2, &format!("{prefix}.mlp.down_proj.weight"), 1)
-            } else {
-                self.gemm_any_d2d_slot(
-                    &silu_padded,
-                    &format!("{prefix}.mlp.down_proj.weight"),
-                    seq_len,
-                    SLOT_DOWN,
-                )
-            };
-
-            // -- residual add (host) ------------------------------------------
-            let down_host = self.download_device_tensor(&down_dev);
-            assert_eq!(down_host.len(), seq_len * h, "forward_hybrid: down_proj");
-            for i in 0..seq_len * h {
-                hidden[i] += down_host[i];
-            }
-            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
-                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-                eprintln!(
-                    "[TT] L{layer:<3} post-ffn hidden_norm={:.6} first4={:?}",
-                    h2.sqrt(),
-                    &hidden[..4.min(h)]
-                );
-            }
-        }
-
-        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-            use std::io::Write;
-            if let Some(ref mut dn) = session.deltanet_state {
-                for idx in 0..dn.state_count() {
-                    let st = dn.state_mut(idx);
-                    let path = format!("/tmp/tempura_hybrid_dnstate{idx:03}.bin");
-                    let mut f = std::fs::File::create(&path).unwrap();
-                    for v in st.iter() {
-                        f.write_all(&v.to_le_bytes()).unwrap();
-                    }
-                }
-            }
-        }
-
-        // -- final norm + lm_head (GPU) on the LAST row ------------------------
-        let mut last = vec![0.0f32; h];
-        last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);
-        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-            use std::io::Write;
-            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
-            for &v in &last {
-                f.write_all(&v.to_le_bytes()).unwrap();
-            }
-        }
-        let last_dev = self.to_device_flat_padded(&last, 1, h, self.h_pad);
-        let final_w_dev = self
-            .norm_weights
-            .get("model.norm.weight")
-            .expect("forward_hybrid: model.norm weight not pre-uploaded");
-        let normed_last = self
                     self.norm_weights
                         .get(&format!("{p}.post_attention_layernorm.weight"))
                         .unwrap(),
@@ -9958,6 +9625,607 @@ impl CutileGpuModel {
             .forward_device_fused_scratch(
                 stream,
                 last_dev,
+                self.norm_weights.get("model.norm.weight").unwrap(),
+                1,
+                h,
+                self.h_pad,
+                eps,
+                &mut self.final_norm_scratch.borrow_mut(),
+            )
+            .expect("gemma-4 GPU: final norm failed");
+        let logits_dev = self.lm_head_gemm(&last_normed, 1, SLOT_LOGITS);
+        self.download_logits(&logits_dev)
+    }
+
+    /// PLE GEMMs bypass the decode slot pool: their n (ple_total / ple)
+    /// does not match any slot's design capacity, and the f32
+    /// coalesced-into path requires an EXACTLY [n] out tensor -- a shared
+    /// slot drains on every failed submit (found on the E2B decode path:
+    /// per_layer_model_proj n=8960 vs SLOT_GATE 12288). m>1 never touches
+    /// the slot pool (mmq/nograph or the allocating tiled GEMM).
+    fn g4_gemm_ple(&self, a: &Arc<Tensor<f32>>, name: &str, m: usize) -> Arc<Tensor<f32>> {
+        if m > 1 {
+            return self.gemm_any_d2d_slot(a, name, m, SLOT_GATE);
+        }
+        if self.device_weights.contains_key(name) {
+            return self.gemm_d2d(a, name, 1);
+        }
+        if self.device_weights_q4k.contains_key(name) {
+            return self.gemm_q4k_d2d(a, name);
+        }
+        if self.device_weights_q6k.contains_key(name) {
+            return self.gemm_q6k_d2d(a, name);
+        }
+        if self.device_weights_q2.contains_key(name) {
+            return self.gemm_q2_d2d(a, name);
+        }
+        self.gemm_any_d2d_slot(a, name, 1, SLOT_GATE)
+    }
+
+    /// Rank-1 view of a device tensor (the elementwise kernels partition
+    /// flat inputs; rmsnorm/GEMM outputs may carry a 2D runtime shape).
+    fn g4_flat(t: &Arc<Tensor<f32>>) -> Arc<Tensor<f32>> {
+        let n = t.size();
+        if n == 0 {
+            return t.clone();
+        }
+        t.clone()
+            .reshape(&[n])
+            .expect("gemma-4 GPU: flat reshape failed")
+            .into()
+    }
+
+    /// Per-head RMSNorm over a flat [m * num_heads * head_dim] tensor via
+    /// the fused block-rmsnorm (blocks = m*num_heads, B = head_dim).
+    fn g4_head_norm(        &self,
+        x: &Arc<Tensor<f32>>,
+        weight_name: &str,
+        m: usize,
+        num_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        scratch: &RefCell<RmsnormScratch>,
+    ) -> Arc<Tensor<f32>> {
+        let w = self
+            .norm_weights
+            .get(weight_name)
+            .unwrap_or_else(|| panic!("gemma-4 GPU: norm weight {weight_name} missing"));
+        self.cutile_rmsnorm
+            .forward_device_fused_scratch(
+                self.matmul.stream(),
+                Self::g4_flat(x),
+                w,
+                m * num_heads,
+                head_dim,
+                head_dim,
+                eps,
+                &mut scratch.borrow_mut(),
+            )
+            .expect("gemma-4 GPU: head norm failed")
+    }
+
+    /// Whether any quantized/f32 source holds `name` (the v_proj presence
+    /// check -- see the CPU round's use_alternative_attention bug).
+    fn g4_has_tensor(&self, name: &str) -> bool {
+        self.device_weights.contains_key(name)
+            || self.device_weights_q4k.contains_key(name)
+            || self.device_weights_q6k.contains_key(name)
+            || self.device_weights_q2.contains_key(name)
+            || self.device_weights_mxfp4_tiled.contains_key(name)
+    }
+
+    /// Reclaim a G4 staging buffer or allocate a fresh zeroed one of `n`
+    /// elements (the down_proj_pad pattern).
+    fn g4_take_buf(
+        &self,
+        cell: &RefCell<Option<Arc<Tensor<f32>>>>,
+        n: usize,
+    ) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
+        cell.borrow_mut()
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .filter(|t| t.size() == n)
+            .map(Arc::new)
+            .unwrap_or_else(|| {
+                Arc::new(
+                    api::zeros::<f32>(&[n])
+                        .sync_on(stream)
+                        .expect("gemma-4 GPU: staging alloc failed"),
+                )
+            })
+    }
+
+    /// Row pad [m, valid] -> [m, pad] via a keyed pre-zeroed buffer (the
+    /// pad_rows_device pattern, keyed (m, pad) for the per-layer widths).
+    fn g4_pad_rows(
+        &self,
+        src: &Arc<Tensor<f32>>,
+        valid_cols: usize,
+        pad_cols: usize,
+        m: usize,
+    ) -> Arc<Tensor<f32>> {
+        if pad_cols == valid_cols {
+            return src.clone();
+        }
+        let stream = self.matmul.stream();
+        let g4s = self.g4.as_ref().unwrap();
+        let padded: Arc<Tensor<f32>> = {
+            let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(m, pad_cols)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[m * pad_cols])
+                            .sync_on(stream)
+                            .expect("gemma-4 GPU: pad alloc failed"),
+                    );
+                    bufs.insert((m, pad_cols), buf.clone());
+                    buf
+                }
+            }
+        };
+        let src_base = src.device_pointer().cu_deviceptr();
+        let dst_base = padded.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * valid_cols * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * pad_cols * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, valid_cols, stream)
+                    .expect("gemma-4 GPU: pad D->D failed");
+            }
+        }
+        padded
+    }
+
+    /// Normalize a GEMM input for the gemma-4 loop to rank-2 [m, width]:
+    /// f32 weights run at their padded k_pad (zero columns appended);
+    /// quantized weights (Q4K/Q6K mmq/batch paths) want the COMPACT k
+    /// (a.size() == m*k exactly) -- strided activations (e.g. the
+    /// non-pow2-h [m, h_pad] rmsnorm output) are row-compacted or padded
+    /// to match.  m=1: [1, next_pow2(k)] (the gemv reshape contract; the
+    /// valid prefix + zero pad makes the wider read exact).
+    fn g4_gemm_in(
+        &self,
+        t: &Arc<Tensor<f32>>,
+        k: usize,
+        m: usize,
+        weight_name: &str,
+    ) -> Arc<Tensor<f32>> {
+        if m == 1 {
+            let cols = next_pow2(k);
+            let n = t.size();
+            if n >= cols {
+                return t
+                    .clone()
+                    .reshape(&[1, n])
+                    .expect("gemma-4 GPU: gemv input reshape failed")
+                    .into();
+            }
+            let stream = self.matmul.stream();
+            let g4s = self.g4.as_ref().unwrap();
+            let padded: Arc<Tensor<f32>> = {
+                let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
+                match bufs.get(&(1, cols)) {
+                    Some(buf) => buf.clone(),
+                    None => {
+                        let buf = Arc::new(
+                            api::zeros::<f32>(&[1, cols])
+                                .sync_on(stream)
+                                .expect("gemma-4 GPU: gemv pad alloc failed"),
+                        );
+                        bufs.insert((1, cols), buf.clone());
+                        buf
+                    }
+                }
+            };
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    padded.device_pointer().cu_deviceptr(),
+                    t.device_pointer().cu_deviceptr(),
+                    n,
+                    stream,
+                )
+                .expect("gemma-4 GPU: gemv pad D->D failed");
+            }
+            return padded;
+        }
+        // m > 1: target row width.
+        let width = match self.device_weights.get(weight_name) {
+            Some(dw) => dw.k_pad,
+            None => k,
+        };
+        let cur = t.size() / m;
+        if cur == width {
+            return t
+                .clone()
+                .reshape(&[m, width])
+                .expect("gemma-4 GPU: gemm input reshape failed")
+                .into();
+        }
+        // Row-wise copy (compact when cur > width, zero-pad when cur <
+        // width) into a keyed [m, width] buffer.
+        let stream = self.matmul.stream();
+        let g4s = self.g4.as_ref().unwrap();
+        let dst: Arc<Tensor<f32>> = {
+            let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(m, width)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[m, width])
+                            .sync_on(stream)
+                            .expect("gemma-4 GPU: gemm row-copy alloc failed"),
+                    );
+                    bufs.insert((m, width), buf.clone());
+                    buf
+                }
+            }
+        };
+        let copy_cols = cur.min(width);
+        let src_base = t.device_pointer().cu_deviceptr();
+        let dst_base = dst.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * cur * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * width * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, copy_cols, stream)
+                    .expect("gemma-4 GPU: gemm row-copy D->D failed");
+            }
+        }
+        dst
+    }
+
+    /// prism.hadamard device-side prepare (the GPU twin of the CPU
+    /// `HadamardRuntime::prepare`): signs + blockwise FWHT + 1/sqrt(B) over
+    /// the activation rows feeding a FOLDED weight. Returns a clone when the
+    /// weight is not folded (or no runtime is loaded).
+    ///
+    /// The transform runs over the activation's FULL row width (h_pad /
+    /// inter_pad / the compact inter): H is block-diagonal with block B, the
+    /// pad tail is zero, and the padded weight columns are zero, so values in
+    /// [0, k) are exact -- the tail blocks transform zeros among themselves.
+    /// Signs are defined on [0, k) and padded with +1 beyond.
+    fn hd_prepare(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        weight_name: &str,
+        m: usize,
+    ) -> Arc<Tensor<f32>> {
+        let rt = self.hadamard.as_ref().expect("hd_prepare: no runtime");
+        if !rt.is_folded(weight_name) || !rt.knob_keep(weight_name) {
+            return a.clone();
+        }
+        assert!(
+            !weight_name.ends_with(".ssm.out_proj.weight"),
+            "hd_prepare: the GDN v-permuted out_proj runs through the host bridge, \
+             not the GPU gemm path ({weight_name})"
+        );
+        let shape = a.shape();
+        // Rank-2 [m, w] carries the geometry; rank-1 (flat silu outputs,
+        // scratch buffers) resolves w = len / m -- both are row-major
+        // [m * w] with the gemm's own m.
+        let (mm, w) = if shape.len() >= 2 {
+            (shape[0] as usize, shape[1] as usize)
+        } else {
+            let len = shape[0] as usize;
+            assert!(len % m == 0, "hd_prepare: rank-1 len {len} not divisible by m {m}");
+            (m, len / m)
+        };
+        assert_eq!(
+            mm, m,
+            "hd_prepare: activation rows {mm} != gemm m {m} ({weight_name})"
+        );
+        // The signs key is the weight's true input width k (CPU semantics);
+        // the transform width is the activation's row width w >= k.
+        let k = self
+            .device_weights
+            .get(weight_name)
+            .map(|d| d.k_raw)
+            .or_else(|| {
+                self.device_weights_q4k
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+            })
+            .or_else(|| {
+                self.device_weights_q6k
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .unwrap_or(w);
+        assert!(
+            w >= k && w % rt.block_size == 0 && k % rt.block_size == 0,
+            "hd_prepare: {weight_name} k={k} w={w} block={}",
+            rt.block_size
+        );
+
+        // Cached padded sign tensor per (k, w).
+        let signs: Arc<Tensor<f32>> = {
+            let mut cache = self.hd_signs.borrow_mut();
+            cache
+                .entry((k, w))
+                .or_insert_with(|| {
+                    let base = rt.signs.get(&k).expect("hd_prepare: missing signs vector");
+                    let mut full = vec![1.0f32; w];
+                    full[..k].copy_from_slice(base);
+                    let t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(full))
+                        .sync_on(self.matmul.stream())
+                        .expect("hd_prepare: signs upload failed")
+                        .into();
+                    t
+                })
+                .clone()
+        };
+
+        // The cutile entries take rank-1 `[-1]` tensors; the gemm-path
+        // activations are rank-2 [m, w]. Flatten in (zero-copy view), run
+        // the transform, reshape the result back.
+        let a_flat: Arc<Tensor<f32>> = a
+            .clone()
+            .reshape(&[mm * w])
+            .expect("hd_prepare: flatten failed")
+            .into();
+        if std::env::var("TEMPURA_DEBUG_HD").is_ok() {
+            eprintln!(
+                "[hd] {weight_name}: m={m} mm={mm} w={w} k={k} a.shape={:?} flat.shape={:?} \
+                 signs.shape={:?} block={}",
+                a.shape(),
+                a_flat.shape(),
+                signs.shape(),
+                rt.block_size
+            );
+        }
+        let out = self
+            .hd
+            .borrow_mut()
+            .transform(self.matmul.stream(), &a_flat, mm, w, &signs, rt.block_size)
+            .expect("hd_prepare: GPU hadamard transform failed");
+        // MATERIALIZE a clean copy: the transform result is a reshape VIEW
+        // whose partition-stride metadata confuses some consumers (the m=1
+        // coalesced GEMV misread it -- logits decorrelated while the prefill
+        // GEMM read the same view correctly; found via the Bonsai 4B probe,
+        // 2026-11-29). One extra D2D per transform removes the hazard class.
+        let clean: Tensor<f32> = api::zeros::<f32>(&[mm * w])
+            .sync_on(self.matmul.stream())
+            .expect("hd_prepare: clean alloc failed");
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                clean.device_pointer().cu_deviceptr(),
+                out.device_pointer().cu_deviceptr(),
+                mm * w,
+                self.matmul.stream(),
+            )
+            .expect("hd_prepare: clean D2D copy failed");
+        }
+        clean
+            .reshape(&[mm, w])
+            .expect("hd_prepare: reshape failed")
+            .into()
+    }
+
+    /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN
+    /// sublayers run on the HOST (the validated CPU op sequence -- the GPU
+    /// attention stack has no qwen35 quirks and the GDN GPU kernel is future
+    /// work), FFN sublayers + final norm + lm_head run on the GPU with the
+    /// prism.hadamard folded-basis transform hooked into the GEMMs. The KV
+    /// cache and DeltaNet state live in the caller's `session` (CPU), so
+    /// this path is single-session and CUDA-graph-free.
+    ///
+    /// Same contract as [`Self::forward`]: returns the LAST token's logits.
+    pub fn forward_hybrid(
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qw: &QuantizedWeights,
+        session: &mut crate::session::InferenceSession,
+    ) -> Vec<f32> {
+        use crate::deltanet_host::{attn_sublayer, gdn_sublayer};
+
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let seq_len = token_ids.len();
+        let stream = self.matmul.stream();
+        assert!(
+            self.is_hybrid,
+            "forward_hybrid on a non-hybrid model"
+        );
+        assert_eq!(
+            cfg.n_experts, 0,
+            "forward_hybrid: MoE hybrids unsupported (v1)"
+        );
+        assert_eq!(
+            cfg.hidden_act,
+            crate::config::HiddenAct::SiluGate,
+            "forward_hybrid: non-SiluGate FFN unsupported (v1)"
+        );
+
+        let positions: Vec<u32> = (position..position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+
+        // -- embeddings (host; the latent table inverse runs inside) --------
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        if cfg.embedding_scale {
+            let scale = (h as f32).sqrt();
+            for v in &mut hidden {
+                *v *= scale;
+            }
+        }
+
+        let mut dn_layer_idx = 0usize;
+        for layer in 0..cfg.num_layers {
+            let kind = cfg.layer_kinds.as_ref().unwrap()[layer];
+            let prefix = format!("model.layers.{layer}");
+            if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+                use std::io::Write;
+                let path = format!("/tmp/tempura_hybrid_layer{layer:03}.bin");
+                let mut f = std::fs::File::create(&path).unwrap();
+                for &v in &hidden[..seq_len * h] {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
+
+            // -- host sublayer (attention or GDN) ----------------------------
+            let mut sub_out = vec![0.0f32; seq_len * h];
+            match kind {
+                crate::config::LayerKind::DeltaNet => {
+                    let dn_state = session
+                        .deltanet_state
+                        .as_mut()
+                        .expect("forward_hybrid: session missing DeltaNet state");
+                    gdn_sublayer(
+                        qw,
+                        cfg,
+                        layer,
+                        dn_layer_idx,
+                        &hidden,
+                        seq_len,
+                        dn_state,
+                        &mut sub_out,
+                    );
+                    dn_layer_idx += 1;
+                }
+                crate::config::LayerKind::Attention => {
+                    attn_sublayer(qw, cfg, layer, &hidden, seq_len, &positions, session, &mut sub_out);
+                }
+            }
+            for i in 0..seq_len * h {
+                hidden[i] += sub_out[i];
+            }
+            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+                let s2: f64 = sub_out.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                eprintln!(
+                    "[TT] L{layer:<3} kind={kind:?} post-sublayer n={seq_len} sub_norm={:.6} hidden_norm={:.6} first4={:?}",
+                    s2.sqrt(),
+                    h2.sqrt(),
+                    &hidden[..4.min(h)]
+                );
+            }
+
+            // -- FFN on the GPU ------------------------------------------------
+            // (rank-1 upload: rmsnorm_fused consumes flat [m * h_pad])
+            let hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
+            let post_ln_w_dev = self
+                .norm_weights
+                .get(&format!("{prefix}.post_attention_layernorm.weight"))
+                .expect("forward_hybrid: post_attention_layernorm weight not pre-uploaded");
+            let normed2_dev = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    hidden_dev.clone(),
+                    post_ln_w_dev,
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    cfg.layer_norm_eps,
+                    &mut self.prefill_post_attn_norm_scratch.borrow_mut(),
+                )
+                .expect("forward_hybrid: post-attention RMSNorm failed");
+
+            // m==1 routes through the prefill-class GEMM: the m=1
+            // coalesced-GEMV path is the standing decode suspect (the
+            // lm_head needed the same treatment; see the bisect note there).
+            let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str| -> Arc<Tensor<f32>> {
+                if seq_len == 1 {
+                    let a2: Arc<Tensor<f32>> = a
+                        .clone()
+                        .reshape(&[1, self.h_pad])
+                        .expect("forward_hybrid: ffn operand reshape")
+                        .into();
+                    self.gemm_d2d(&a2, name, 1)
+                } else {
+                    self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
+                }
+            };
+            let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
+            let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
+            let silu_dev = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(
+                    &gate_dev,
+                    &up_dev,
+                    seq_len,
+                    inter,
+                    &mut self.prefill_silu_scratch.borrow_mut(),
+                    stream,
+                )
+                .expect("forward_hybrid: GPU SiLU-mul failed");
+            // Pad [m, inter] -> [m, inter_pad] for the f32 down GEMM
+            // (free reshape when inter is a power of two).
+            let silu_padded =
+                self.pad_rows_device(&silu_dev, inter, self.inter_pad, seq_len, &self.down_pad_scratch);
+            let down_dev = if seq_len == 1 {
+                let a2: Arc<Tensor<f32>> = silu_padded
+                    .clone()
+                    .reshape(&[1, self.inter_pad])
+                    .expect("forward_hybrid: down operand reshape")
+                    .into();
+                self.gemm_d2d(&a2, &format!("{prefix}.mlp.down_proj.weight"), 1)
+            } else {
+                self.gemm_any_d2d_slot(
+                    &silu_padded,
+                    &format!("{prefix}.mlp.down_proj.weight"),
+                    seq_len,
+                    SLOT_DOWN,
+                )
+            };
+
+            // -- residual add (host) ------------------------------------------
+            let down_host = self.download_device_tensor(&down_dev);
+            assert_eq!(down_host.len(), seq_len * h, "forward_hybrid: down_proj");
+            for i in 0..seq_len * h {
+                hidden[i] += down_host[i];
+            }
+            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                eprintln!(
+                    "[TT] L{layer:<3} post-ffn hidden_norm={:.6} first4={:?}",
+                    h2.sqrt(),
+                    &hidden[..4.min(h)]
+                );
+            }
+        }
+
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            if let Some(ref mut dn) = session.deltanet_state {
+                for idx in 0..dn.state_count() {
+                    let st = dn.state_mut(idx);
+                    let path = format!("/tmp/tempura_hybrid_dnstate{idx:03}.bin");
+                    let mut f = std::fs::File::create(&path).unwrap();
+                    for v in st.iter() {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
+                }
+            }
+        }
+
+        // -- final norm + lm_head (GPU) on the LAST row ------------------------
+        let mut last = vec![0.0f32; h];
+        last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
+            for &v in &last {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+        let last_dev = self.to_device_flat_padded(&last, 1, h, self.h_pad);
+        let final_w_dev = self
+            .norm_weights
+            .get("model.norm.weight")
+            .expect("forward_hybrid: model.norm weight not pre-uploaded");
+        let normed_last = self
+            .cutile_rmsnorm
+            .forward_device_fused_scratch(
+                stream,
+                last_dev,
                 final_w_dev,
                 1,
                 h,
@@ -10003,6 +10271,684 @@ impl CutileGpuModel {
         self.download_logits(&logits_dev)
     }
 
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qw: &QuantizedWeights,
+        gpu_kv_cache: &mut CutileKvCache,
+    ) -> Vec<f32> {
+        let cfg = &self.config;
+        let g4s = self.g4.as_ref().expect("forward_gemma4: g4 state missing");
+        let g4x = cfg.gemma4.as_ref().unwrap();
+        let h = cfg.hidden_size;
+        let n_heads = cfg.num_attention_heads;
+        let n_kv_heads = cfg.num_kv_heads;
+        let seq_len = token_ids.len();
+        let eps = cfg.layer_norm_eps;
+        let ple = g4x.ple_dim;
+        let n_layers = cfg.num_layers;
+        let ple_total = ple * n_layers;
+        let hds = g4x.head_dim_swa;
+        let hdf = g4x.head_dim_full;
+        let stream = self.matmul.stream();
+        debug_assert!(
+            self.h_pad == h,
+            "gemma-4 GPU path: h={h} not BK-aligned (h_pad={}) -- unsupported shape",
+            self.h_pad
+        );
+
+        assert!(
+            gpu_kv_cache.kv_f32(),
+            "gemma-4 GPU path requires the f32 KV pool (TEMPURA_KV_DTYPE unset)"
+        );
+        if position == 0 {
+            gpu_kv_cache.reset();
+        }
+        if !gpu_kv_cache.can_append_device(seq_len) {
+            panic!(
+                "gemma-4 GPU: KV pool cannot hold {seq_len} more tokens \
+                 (cap {}); raise TEMPURA_KV_POOL_TOKENS",
+                gpu_kv_cache.gpu_capacity_tokens()
+            );
+        }
+
+        // --- embedding (CPU lookup, sqrt(h) Gemma scale) -------------------
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        let emb_scale = (h as f32).sqrt();
+        for v in hidden.iter_mut() {
+            *v *= emb_scale;
+        }
+        let mut hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
+
+        // --- PLE per-layer input (from the INITIAL embedding, once) -------
+        // inp[t][l][:] = rms_norm(W_proj @ emb_t) * (w/sqrt2)
+        //               + sqrt(ple/2) * ple_table[tok]
+        let ple_in: Option<Arc<Tensor<f32>>> = if ple > 0 {
+            let cache_hit = g4s
+                .ple_indevice
+                .borrow()
+                .as_ref()
+                .is_some_and(|(toks, _)| toks.as_slice() == token_ids);
+            Some(if cache_hit {
+                g4s.ple_indevice.borrow().as_ref().unwrap().1.clone()
+            } else {
+                // ple table rows (host dequant, the sqrt(ple/2) fold).
+                let tok_scale = (ple as f32 / 2.0).sqrt();
+                let mut ple_tok = vec![0.0f32; seq_len * ple_total];
+                if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
+                    let row_bytes =
+                        tempura_kernels::ggml::quantize::quantized_row_size(ple_total, dtype);
+                    for (t, &tok) in token_ids.iter().enumerate() {
+                        let off = tok as usize * row_bytes;
+                        let row = &bytes[off..off + row_bytes];
+                        let dst = &mut ple_tok[t * ple_total..(t + 1) * ple_total];
+                        assert!(
+                            crate::gguf_loader::dequant_table_row(dtype, row, dst, ple_total),
+                            "gemma-4 GPU: PLE table row dequant failed ({dtype:?})"
+                        );
+                        for v in dst.iter_mut() {
+                            *v *= tok_scale;
+                        }
+                    }
+                } else if let Some(table) = qw.get_f32("model.per_layer_token_embd.weight") {
+                    for (t, &tok) in token_ids.iter().enumerate() {
+                        let off = tok as usize * ple_total;
+                        let dst = &mut ple_tok[t * ple_total..(t + 1) * ple_total];
+                        dst.copy_from_slice(&table[off..off + ple_total]);
+                        for v in dst.iter_mut() {
+                            *v *= tok_scale;
+                        }
+                    }
+                } else {
+                    panic!("gemma-4 GPU: missing per_layer_token_embd");
+                }
+                let proj = self.g4_gemm_ple(
+                    &self.g4_gemm_in(&hidden_dev, h, seq_len, "model.per_layer_model_proj.weight"),
+                    "model.per_layer_model_proj.weight",
+                    seq_len,
+                );
+                // Block rmsnorm over each [ple] slice: eps*h (the folded
+                // projection scale) and the 1/sqrt2-folded weights.
+                let proj_norm_w = self
+                    .norm_weights
+                    .get("model.per_layer_proj_norm.weight")
+                    .expect("gemma-4 GPU: per_layer_proj_norm not uploaded");
+                let normed = self
+                    .cutile_rmsnorm
+                    .forward_device_fused_scratch(
+                        stream,
+                        Self::g4_flat(&proj),
+                        proj_norm_w,
+                        seq_len * n_layers,
+                        ple,
+                        ple,
+                        eps * h as f32,
+                        &mut g4s.ple_norm.borrow_mut(),
+                    )
+                    .expect("gemma-4 GPU: PLE proj norm failed");
+                let tok_dev: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(ple_tok))
+                    .sync_on(stream)
+                    .expect("gemma-4 GPU: PLE table upload failed")
+                    .into();
+                let summed = {
+                    let mut bufs = g4s.add_bufs.borrow_mut();
+                    let e = bufs.entry(seq_len * ple_total).or_insert(None);
+                    self.add_device_scratch(&Self::g4_flat(&normed), &tok_dev, seq_len * ple_total, e)
+                };
+                *g4s.ple_indevice.borrow_mut() = Some((token_ids.to_vec(), summed.clone()));
+                summed
+            })
+        } else {
+            None
+        };
+
+        let positions: Vec<u32> = (position..position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+        let attn_scale = cfg.layer_attn_scale(hdf);
+
+        for layer in 0..n_layers {
+            let p = format!("model.layers.{layer}");
+            let sliding = cfg.layer_is_sliding(layer);
+            let has_kv = cfg.layer_has_own_kv(layer);
+            let slot = cfg.layer_kv_slot(layer);
+            let hd = cfg.layer_head_dim(layer);
+            let q_dim_l = n_heads * hd;
+            let kv_dim_l = n_kv_heads * hd;
+            let inter_l = cfg.layer_ffn_size(layer);
+
+            // -- pre-attention norm -----------------------------------------
+            let normed_dev = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    hidden_dev.clone(),
+                    self.norm_weights
+                        .get(&format!("{p}.input_layernorm.weight"))
+                        .unwrap(),
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    eps,
+                    &mut self.prefill_pre_attn_norm_scratch.borrow_mut(),
+                )
+                .expect("gemma-4 GPU: pre-attention norm failed");
+
+            // -- Q + per-head q_norm -----------------------------------------
+            let q_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&normed_dev, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
+                &format!("{p}.self_attn.q_proj.weight"),
+                seq_len,
+                SLOT_Q,
+            );
+            let q_dev = self.g4_head_norm(
+                &q_dev,
+                &format!("{p}.self_attn.q_norm.weight"),
+                seq_len,
+                n_heads,
+                hd,
+                eps,
+                if sliding {
+                    &g4s.qnorm_swa
+                } else {
+                    &g4s.qnorm_full
+                },
+            );
+
+            // -- K/V on layers that own a slot --------------------------------
+            let (k_final, v_final, q_rot) = if has_kv {
+                self.quant_share_active.set(true);
+                let k_dev = self.gemm_any_d2d_slot(
+                    &self.g4_gemm_in(&normed_dev, h, seq_len, &format!("{p}.self_attn.k_proj.weight")),
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    seq_len,
+                    SLOT_K,
+                );
+                let v_name = format!("{p}.self_attn.v_proj.weight");
+                let v_dev = if self.g4_has_tensor(&v_name) {
+                    self.gemm_any_d2d_slot(
+                        &self.g4_gemm_in(&normed_dev, h, seq_len, &v_name),
+                        &v_name,
+                        seq_len,
+                        SLOT_V,
+                    )
+                } else {
+                    // use_alternative_attention: V := K (pre-rope,
+                    // pre-k_norm -- the CPU path's fallback).
+                    k_dev.clone()
+                };
+                self.quant_share_active.set(false);
+                self.quant_share_gen.set(self.quant_share_gen.get() + 1);
+
+                let k_dev = self.g4_head_norm(
+                    &k_dev,
+                    &format!("{p}.self_attn.k_norm.weight"),
+                    seq_len,
+                    n_kv_heads,
+                    hd,
+                    eps,
+                    if sliding {
+                        &g4s.knorm_swa
+                    } else {
+                        &g4s.knorm_full
+                    },
+                );
+                let v_dev = self.g4_head_norm(
+                    &v_dev,
+                    if sliding {
+                        "g4.vnorm_ones_swa"
+                    } else {
+                        "g4.vnorm_ones_full"
+                    },
+                    seq_len,
+                    n_kv_heads,
+                    hd,
+                    eps,
+                    if sliding {
+                        &g4s.vnorm_swa
+                    } else {
+                        &g4s.vnorm_full
+                    },
+                );
+
+                // RoPE: SWA layers rotate fully at theta_swa; full layers
+                // rotate the first rot_pairs pairs at the global theta.
+                let theta = cfg.layer_rope_theta(layer);
+                let (q_rot, k_rot) = if sliding {
+                    let qr = self
+                        .cutile_rope
+                        .forward_device_scratch(
+                            &Self::g4_flat(&q_dev),
+                            &positions,
+                            seq_len,
+                            n_heads,
+                            hds,
+                            theta,
+                            &mut g4s.rope_q_swa.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: SWA q rope failed");
+                    let kr = self
+                        .cutile_rope
+                        .forward_device_scratch(
+                            &Self::g4_flat(&k_dev),
+                            &positions,
+                            seq_len,
+                            n_kv_heads,
+                            hds,
+                            theta,
+                            &mut g4s.rope_k_swa.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: SWA k rope failed");
+                    (qr, kr)
+                } else {
+                    let qr = self
+                        .cutile_rope
+                        .forward_device_scratch_freeze(
+                            &Self::g4_flat(&q_dev),
+                            &positions,
+                            seq_len,
+                            n_heads,
+                            hdf,
+                            theta,
+                            g4x.rot_pairs_full,
+                            &mut g4s.rope_q_full.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: full q rope failed");
+                    let kr = self
+                        .cutile_rope
+                        .forward_device_scratch_freeze(
+                            &Self::g4_flat(&k_dev),
+                            &positions,
+                            seq_len,
+                            n_kv_heads,
+                            hdf,
+                            theta,
+                            g4x.rot_pairs_full,
+                            &mut g4s.rope_k_full.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: full k rope failed");
+                    (qr, kr)
+                };
+
+                // Zero-pad SWA rows up to the uniform pool head dim.
+                let (k_fin, v_fin) = if sliding {
+                    let k_st = self.g4_take_buf(&g4s.k_stage, seq_len * g4s.kv_dim_pool);
+                    let k_st = tempura_kernels::cutile_elementwise::pad_blocks_dev(
+                        &Self::g4_flat(&k_rot),
+                        k_st,
+                        seq_len,
+                        n_kv_heads,
+                        hdf / hds,
+                        hds,
+                        stream,
+                    )
+                    .expect("gemma-4 GPU: k pad failed");
+                    *g4s.k_stage.borrow_mut() = Some(k_st.clone());
+                    let v_st = self.g4_take_buf(&g4s.v_stage, seq_len * g4s.kv_dim_pool);
+                    let v_st = tempura_kernels::cutile_elementwise::pad_blocks_dev(
+                        &Self::g4_flat(&v_dev),
+                        v_st,
+                        seq_len,
+                        n_kv_heads,
+                        hdf / hds,
+                        hds,
+                        stream,
+                    )
+                    .expect("gemma-4 GPU: v pad failed");
+                    *g4s.v_stage.borrow_mut() = Some(v_st.clone());
+                    (k_st, v_st)
+                } else {
+                    (k_rot, v_dev)
+                };
+                (Some(k_fin), Some(v_fin), q_rot)
+            } else {
+                // KV-shared layer: Q only, rope, attend over the source slot.
+                let theta = cfg.layer_rope_theta(layer);
+                let q_rot = if sliding {
+                    self.cutile_rope
+                        .forward_device_scratch(
+                            &Self::g4_flat(&q_dev),
+                            &positions,
+                            seq_len,
+                            n_heads,
+                            hds,
+                            theta,
+                            &mut g4s.rope_q_swa.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: SWA q rope failed")
+                } else {
+                    self.cutile_rope
+                        .forward_device_scratch_freeze(
+                            &Self::g4_flat(&q_dev),
+                            &positions,
+                            seq_len,
+                            n_heads,
+                            hdf,
+                            theta,
+                            g4x.rot_pairs_full,
+                            &mut g4s.rope_q_full.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: full q rope failed")
+                };
+                (None, None, q_rot)
+            };
+
+            if let (Some(k_fin), Some(v_fin)) = (&k_final, &v_final) {
+                gpu_kv_cache
+                    .append_device_gpu_only(slot, k_fin, v_fin, seq_len)
+                    .expect("gemma-4 GPU: KV append failed");
+            }
+            let kv_len = gpu_kv_cache.seq_len() + seq_len;
+
+            // -- attention (paged, windowed on SWA layers) --------------------
+            let q_attn = if sliding {
+                let buf = self.g4_take_buf(&g4s.q_pad_buf, seq_len * n_heads * hdf);
+                let buf = tempura_kernels::cutile_elementwise::pad_blocks_dev(
+                    &Self::g4_flat(&q_rot),
+                    buf,
+                    seq_len,
+                    n_heads,
+                    hdf / hds,
+                    hds,
+                    stream,
+                )
+                .expect("gemma-4 GPU: q pad failed");
+                *g4s.q_pad_buf.borrow_mut() = Some(buf.clone());
+                buf
+            } else {
+                q_rot
+            };
+            let (views, block_table, kv_len_dev) = gpu_kv_cache
+                .paged_attn_inputs(slot, hdf, kv_len)
+                .expect("gemma-4 GPU: paged_attn_inputs failed");
+            let attn_flat = match views {
+                crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => self
+                    .flash_attn
+                    .prefill_attention_device_paged(
+                        &q_attn,
+                        &k_pool,
+                        &v_pool,
+                        &block_table,
+                        &kv_len_dev,
+                        seq_len,
+                        kv_len,
+                        n_heads,
+                        n_kv_heads,
+                        hdf,
+                        attn_scale,
+                        stream,
+                        &mut self.prefill_attn_scratch.borrow_mut(),
+                        cfg.layer_sliding_window(layer),
+                    )
+                    .expect("gemma-4 GPU: paged attention failed"),
+                _ => panic!("gemma-4 GPU: non-f32 KV pool on the gemma-4 path"),
+            };
+            // Compact the SWA attention output back to n_heads*hds.
+            let attn_compact = if sliding {
+                let buf = self.g4_take_buf(&g4s.attn_gather_buf, seq_len * q_dim_l);
+                let buf = tempura_kernels::cutile_elementwise::gather_blocks_dev(
+                    &Self::g4_flat(&attn_flat),
+                    buf,
+                    seq_len,
+                    n_heads,
+                    hdf / hds,
+                    hds,
+                    stream,
+                )
+                .expect("gemma-4 GPU: attn gather failed");
+                *g4s.attn_gather_buf.borrow_mut() = Some(buf.clone());
+                buf
+            } else {
+                attn_flat
+            };
+
+            // -- o_proj + post norm + residual ---------------------------------
+            let o_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&attn_compact, q_dim_l, seq_len, &format!("{p}.self_attn.o_proj.weight")),
+                &format!("{p}.self_attn.o_proj.weight"),
+                seq_len,
+                SLOT_O,
+            );
+            let o_padded = self.g4_pad_rows(&o_dev, h, self.h_pad, seq_len);
+            let o_normed = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    o_padded,
+                    self.norm_weights
+                        .get(&format!("{p}.self_attn.post_attention_norm.weight"))
+                        .unwrap(),
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    eps,
+                    &mut self.prefill_attn_post_norm_scratch.borrow_mut(),
+                )
+                .expect("gemma-4 GPU: attn post norm failed");
+            hidden_dev = {
+                let mut bufs = g4s.add_bufs.borrow_mut();
+                let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
+                self.add_device_scratch(&hidden_dev, &Self::g4_flat(&o_normed), seq_len * self.h_pad, e)
+            };
+
+            // -- FFN (GeGLU, per-layer width) -----------------------------------
+            let normed2_dev = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    hidden_dev.clone(),
+                    self.norm_weights
+                        .get(&format!("{p}.post_attention_layernorm.weight"))
+                        .unwrap(),
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    eps,
+                    &mut self.prefill_post_attn_norm_scratch.borrow_mut(),
+                )
+                .expect("gemma-4 GPU: post-attention norm failed");
+            self.quant_share_active.set(true);
+            let gate_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&normed2_dev, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
+                &format!("{p}.mlp.gate_proj.weight"),
+                seq_len,
+                SLOT_GATE,
+            );
+            let up_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&normed2_dev, h, seq_len, &format!("{p}.mlp.up_proj.weight")),
+                &format!("{p}.mlp.up_proj.weight"),
+                seq_len,
+                SLOT_UP,
+            );
+            self.quant_share_active.set(false);
+            self.quant_share_gen.set(self.quant_share_gen.get() + 1);
+            let act = {
+                let mut bufs = g4s.gelu_bufs.borrow_mut();
+                let e = bufs.entry(seq_len * inter_l).or_insert(None);
+                let out = self
+                    .cutile_elementwise
+                    .gelu_mul_device_scratch(
+                        &Self::g4_flat(&gate_dev),
+                        &Self::g4_flat(&up_dev),
+                        seq_len,
+                        inter_l,
+                        e,
+                        stream,
+                    )
+                    .expect("gemma-4 GPU: GeGLU failed");
+                *e = Some(out.clone());
+                out
+            };
+            let down_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&act, inter_l, seq_len, &format!("{p}.mlp.down_proj.weight")),
+                &format!("{p}.mlp.down_proj.weight"),
+                seq_len,
+                SLOT_DOWN,
+            );
+            let down_padded = self.g4_pad_rows(&down_dev, h, self.h_pad, seq_len);
+            let ffn_normed = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    down_padded,
+                    self.norm_weights
+                        .get(&format!("{p}.mlp.post_ffw_norm.weight"))
+                        .unwrap(),
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    eps,
+                    &mut self.prefill_ffn_post_norm_scratch.borrow_mut(),
+                )
+                .expect("gemma-4 GPU: ffn post norm failed");
+            hidden_dev = {
+                let mut bufs = g4s.add_bufs.borrow_mut();
+                let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
+                self.add_device_scratch(&hidden_dev, &Self::g4_flat(&ffn_normed), seq_len * self.h_pad, e)
+            };
+
+            // -- PLE per-layer block --------------------------------------------
+            if ple > 0 {
+                let inp_gate = self.g4_gemm_ple(
+                    &self.g4_gemm_in(&hidden_dev, h, seq_len, &format!("{p}.ple.inp_gate.weight")),
+                    &format!("{p}.ple.inp_gate.weight"),
+                    seq_len,
+                );
+                let ple_in = ple_in.as_ref().unwrap();
+                let inp_slice = {
+                    let buf = self.g4_take_buf(&g4s.ple_slice_buf, seq_len * ple);
+                    let buf = tempura_kernels::cutile_elementwise::gather_cols_dev(
+                        ple_in,
+                        buf,
+                        seq_len,
+                        n_layers,
+                        layer,
+                        ple,
+                        stream,
+                    )
+                    .expect("gemma-4 GPU: PLE slice gather failed");
+                    *g4s.ple_slice_buf.borrow_mut() = Some(buf.clone());
+                    buf
+                };
+                let g = {
+                    let mut bufs = g4s.gelu_bufs.borrow_mut();
+                    let e = bufs.entry(seq_len * ple).or_insert(None);
+                    let out = self
+                        .cutile_elementwise
+                        .gelu_mul_device_scratch(
+                            &Self::g4_flat(&inp_gate),
+                            &inp_slice,
+                            seq_len,
+                            ple,
+                            e,
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: PLE GeGLU failed");
+                    *e = Some(out.clone());
+                    out
+                };
+                let ple_out = self.g4_gemm_ple(
+                    &self.g4_gemm_in(&g, ple, seq_len, &format!("{p}.ple.proj.weight")),
+                    &format!("{p}.ple.proj.weight"),
+                    seq_len,
+                );
+                let ple_padded = self.g4_pad_rows(&ple_out, h, self.h_pad, seq_len);
+                let ple_normed = self
+                    .cutile_rmsnorm
+                    .forward_device_fused_scratch(
+                        stream,
+                        ple_padded,
+                        self.norm_weights
+                            .get(&format!("{p}.ple.post_norm.weight"))
+                            .unwrap(),
+                        seq_len,
+                        h,
+                        self.h_pad,
+                        eps,
+                        &mut self.prefill_attn_post_norm_scratch.borrow_mut(),
+                    )
+                    .expect("gemma-4 GPU: PLE post norm failed");
+                hidden_dev = {
+                    let mut bufs = g4s.add_bufs.borrow_mut();
+                    let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
+                    self.add_device_scratch(&hidden_dev, &Self::g4_flat(&ple_normed), seq_len * self.h_pad, e)
+                };
+            }
+
+            // -- layer_output_scale ----------------------------------------------
+            if let Some(s) = g4s.layer_output_scales[layer] {
+                let buf = self.g4_take_buf(&g4s.scale_buf, seq_len * self.h_pad);
+                let buf = tempura_kernels::cutile_elementwise::scale_dev(
+                    &hidden_dev,
+                    buf,
+                    seq_len * self.h_pad,
+                    s,
+                    stream,
+                )
+                .expect("gemma-4 GPU: layer_output_scale failed");
+                *g4s.scale_buf.borrow_mut() = Some(buf.clone());
+                hidden_dev = buf;
+            }
+        }
+
+        // --- final norm + lm_head (+ softcap in download_logits) -------------
+        let last_dev: Arc<Tensor<f32>> = if seq_len == 1 {
+            hidden_dev.clone()
+        } else {
+            // D->D copy of the last token's hidden row (the generic path's
+            // prefill_last_row buffer, same contract).
+            let last_flat: Arc<Tensor<f32>> = {
+                let mut lr = self.prefill_last_row.borrow_mut();
+                match lr.take() {
+                    Some(arc) => match Arc::try_unwrap(arc) {
+                        Ok(tensor) => Arc::new(
+                            tensor
+                                .reshape(&[self.h_pad])
+                                .expect("gemma-4: last-row reshape failed"),
+                        ),
+                        Err(arc_back) => {
+                            *lr = Some(arc_back);
+                            Arc::new(
+                                api::zeros::<f32>(&[self.h_pad])
+                                    .sync_on(stream)
+                                    .expect("gemma-4: last-row fallback alloc failed"),
+                            )
+                        }
+                    },
+                    None => Arc::new(
+                        api::zeros::<f32>(&[self.h_pad])
+                            .sync_on(stream)
+                            .expect("gemma-4: last-row first alloc failed"),
+                    ),
+                }
+            };
+            *self.prefill_last_row.borrow_mut() = Some(last_flat.clone());
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    last_flat.device_pointer().cu_deviceptr(),
+                    hidden_dev.device_pointer().cu_deviceptr()
+                        + (((seq_len - 1) * self.h_pad) as u64 * 4),
+                    self.h_pad,
+                    stream,
+                )
+                .expect("gemma-4: last-row D->D copy failed");
+            }
+            last_flat
+        };
+        let last_normed = self
+            .cutile_rmsnorm
+            .forward_device_fused_scratch(
+                stream,
+                last_dev,
                 self.norm_weights.get("model.norm.weight").unwrap(),
                 1,
                 h,
