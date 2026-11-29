@@ -136,7 +136,7 @@ impl CutileHadamard {
         n: usize,
     ) -> std::result::Result<Arc<Tensor<f32>>, KernelError> {
         if let Some(t) = scratch.as_ref() {
-            if t.shape()[0] >= n {
+            if t.shape()[0] >= n as i32 {
                 return Ok(t.clone());
             }
         }
@@ -176,7 +176,7 @@ impl CutileHadamard {
         let buf_b = Self::ensure_scratch(&mut self.scratch_b, stream, n)?;
 
         // 1. signs pass: x -> buf_a
-        let out_a = buf_a.partition([block as i32]);
+        let out_a = buf_a.partition([block]);
         let (_o, _x, _s, _nb) = kernels::hd_signs(out_a, x.clone(), signs.clone(), nb as i32)
             .generics(vec![block.to_string()])
             .sync_on(stream)
@@ -187,7 +187,7 @@ impl CutileHadamard {
         let mut dst = buf_b;
         let mut h = 1usize;
         while h < block {
-            let out_p = dst.partition([h as i32]);
+            let out_p = dst.partition([h]);
             let (_o, _x) = kernels::hd_butterfly(out_p, src.clone())
                 .generics(vec![h.to_string()])
                 .sync_on(stream)
@@ -201,7 +201,7 @@ impl CutileHadamard {
             .sync_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             .into();
-        let out_r = result.partition([block as i32]);
+        let out_r = result.partition([block]);
         let scale = 1.0 / (block as f32).sqrt();
         let (_o, _x, _s) = kernels::hd_scale(out_r, src.clone(), scale)
             .generics(vec![block.to_string()])
