@@ -39,6 +39,15 @@ fn qmm(
     let a = hd.as_deref().unwrap_or(a);
 
     if let Some((dtype, w)) = qw.get_typed(name) {
+        // TEMPURA_QMM_F32=1: f32-class bisect (see model.rs's qmm twin).
+        if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1") {
+            let n_elems = w.len() / dtype.type_size() * dtype.block_size();
+            let w_f32 = tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, w, n_elems);
+            tempura_kernels::matmul::CpuMatMul
+                .forward_b_transposed(a, &w_f32, out, m, n, k)
+                .unwrap();
+            return;
+        }
         tempura_kernels::ggml::mul_mat::mul_mat_q(dtype, w, a, out, m, n, k);
         return;
     }
