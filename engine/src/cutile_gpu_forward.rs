@@ -9357,22 +9357,32 @@ impl CutileGpuModel {
             let act = {
                 let mut bufs = g4s.gelu_bufs.borrow_mut();
                 let e = bufs.entry(seq_len * inter_l).or_insert(None);
+                let g_flat = Self::g4_flat(&gate_dev);
+                let u_flat = Self::g4_flat(&up_dev);
                 let out = self
                     .cutile_elementwise
                     .gelu_mul_device_scratch(
-                        &Self::g4_flat(&gate_dev),
-                        &Self::g4_flat(&up_dev),
+                        &g_flat,
+                        &u_flat,
                         seq_len,
                         inter_l,
                         e,
                         stream,
                     )
+                    .map_err(|err| {
+                        format!(
+                            "{err} | shapes gate={:?} up={:?} n={} inter={inter_l} seq={seq_len} layer={layer}",
+                            g_flat.shape(),
+                            u_flat.shape(),
+                            seq_len * inter_l
+                        )
+                    })
                     .expect("gemma-4 GPU: GeGLU failed");
                 *e = Some(out.clone());
                 out
             };
             let down_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&act, inter_l, seq_len, &format!("{p}.mlp.down_proj.weight")),
+                &self.g4_gemm_in(&act, inter_l, seq_len, &format!(\"{p}.mlp.down_proj.weight\")),
                 &format!("{p}.mlp.down_proj.weight"),
                 seq_len,
                 SLOT_DOWN,
