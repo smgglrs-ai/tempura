@@ -806,6 +806,10 @@ pub fn gather_off_dev(
             ))
         }
     };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: see pad_blocks_dev.
     let launched = unsafe {
@@ -857,6 +861,10 @@ pub fn scatter_off_dev(
             ))
         }
     };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: see pad_blocks_dev.
     let launched = unsafe {
@@ -904,6 +912,10 @@ pub fn gather_rows_dev(
             ))
         }
     };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: see pad_blocks_dev.
     let launched = unsafe {
@@ -951,6 +963,14 @@ pub fn moe_accum_dev(
             ))
         }
     };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let acc = acc
+        .clone()
+        .reshape(&[acc.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: see pad_blocks_dev.
     let launched = unsafe {
