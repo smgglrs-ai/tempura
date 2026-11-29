@@ -1633,10 +1633,12 @@ impl CutileGpuModel {
         Ok(())
     }
 
-    /// Upload a Q4_K weight from RAW GGUF block bytes (the maybe_upload_q4k
-    /// packing, but the caller owns the byte slice -- used for the MLA
-    /// per-head v_b slices of the fused 3D blob, whose head-major byte
-    /// ranges are contiguous).
+    /// Upload a Q4_K weight from RAW GGUF block bytes -- the caller owns
+    /// the byte slice (the MLA per-head v_b slices of the fused 3D blob,
+    /// whose head-major byte ranges are contiguous).  `raw` selects the
+    /// 36-u32 native GGUF layout (the oxide v4 kernels; MUST match the
+    /// oxide.uses_raw_gguf flag the prefill-batch dispatch checks) vs the
+    /// 42-u32 packed layout.
     fn upload_q4k_bytes(
         stream: &std::sync::Arc<cuda_core::Stream>,
         device_weights_q4k: &mut HashMap<String, DeviceWeightQ4K>,
@@ -1644,6 +1646,7 @@ impl CutileGpuModel {
         bytes: &[u8],
         n: usize,
         k: usize,
+        raw: bool,
     ) -> Result<(), tempura_kernels::KernelError> {
         debug_assert!(
             k % Q4K_BLOCK_SIZE == 0,
@@ -1656,6 +1659,31 @@ impl CutileGpuModel {
                 "upload_q4k_bytes {name}: expected {expected_bytes} bytes (n={n} k={k}), got {}",
                 bytes.len()
             )));
+        }
+        if raw {
+            // 144 bytes = 36 u32s per block, byte-reinterpreted (the
+            // maybe_upload_q4k_raw layout).
+            let raw_u32: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let tensor: Arc<Tensor<u32>> =
+                api::copy_host_vec_to_device(&Arc::new(raw_u32))
+                    .sync_on(stream)
+                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                    .reshape(&[n * k_blocks * 36])
+                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                    .into();
+            device_weights_q4k.insert(
+                name.to_string(),
+                DeviceWeightQ4K {
+                    tensor,
+                    n,
+                    k_blocks,
+                    uses_raw_gguf: true,
+                },
+            );
+            return Ok(());
         }
         let total_u32s = n * k_blocks * Q4K_PACKED_U32S;
         let mut packed: Vec<u32> = Vec::with_capacity(total_u32s);
@@ -3114,7 +3142,15 @@ impl CutileGpuModel {
                 Self::upload(&matmul, &mut dw, &name, &w, n, k)?;
             }
             for (name, bytes, n, k) in pend_q4k {
-                Self::upload_q4k_bytes(matmul.stream(), &mut dw_q4k, &name, &bytes, n, k)?;
+                Self::upload_q4k_bytes(
+                    matmul.stream(),
+                    &mut dw_q4k,
+                    &name,
+                    &bytes,
+                    n,
+                    k,
+                    upload_raw_q4k,
+                )?;
             }
             for (name, w, n, k, k_store) in pend_q6k {
                 Self::upload_q6k_requant_padded(
