@@ -7976,7 +7976,7 @@ where
                     let st = dn.state_mut(idx);
                     let path = format!("/tmp/tempura_cpu_dnstate{idx:03}.bin");
                     let mut f2 = std::fs::File::create(&path).unwrap();
-                    for &v in st {
+                    for v in st.iter() {
                         f2.write_all(&v.to_le_bytes()).unwrap();
                     }
                 }
