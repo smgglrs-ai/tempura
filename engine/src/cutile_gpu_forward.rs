@@ -10630,8 +10630,9 @@ impl CutileGpuModel {
             match bufs.get(&(m, width)) {
                 Some(buf) => buf.clone(),
                 None => {
+                    // rank-2 [m, width]: the tiled GEMM requires a rank-2 x
                     let buf = Arc::new(
-                        api::zeros::<f32>(&[m * width])
+                        api::zeros::<f32>(&[m, width])
                             .sync_on(stream)
                             .expect("MLA GPU: gemm row-copy alloc failed"),
                     );
