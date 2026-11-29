@@ -57,10 +57,12 @@ tokenizer.rs):
      newline-split pre-tokenizer, byte-fallback+fuse decoder,
      merges from the GGUF; prompt tokens bit-identical to
      llama-tokenize on the E2B.
-   * **VALIDATION (fishtank, unsloth gemma-4-E2B-it Q4_K_M)** —
-     ppl 32x512-token wikitext-2 chunks: tempura CPU 123.5597 vs
+   * **VALIDATION (fishtank, unsloth gemma-4-E2B-it)** —
+     Q4_K_M, 32x512-token wikitext-2 chunks: tempura CPU 123.5597 vs
      llama.cpp 786da859 123.1802 = 1.0031 PASS (8160 tokens,
-     0 NaN; /tmp/gemma4-ppl-32.log on fishtank). Greedy smoke:
+     0 NaN; /tmp/gemma4-ppl-32.log on fishtank). Q8_0, 8 chunks
+     (exercises the Q8_0 PLE-table row dequant): 182.0415 vs
+     181.1131 = 1.0051 PASS (/tmp/gemma4-ppl-q8.log). Greedy smoke:
      "The capital of France is Paris." / "Water boils at a
      temperature of 100 degrees Celsius at standard atmospheric
      pressure" (llama: "...100°C at standard atmospheric pressure"
