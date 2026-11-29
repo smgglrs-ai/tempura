@@ -2599,6 +2599,20 @@ where
             // Check typed_tensors FIRST -- routes all formats through ggml::mul_mat_q
             if let Some((dtype, w)) = qweights.get_typed(name) {
                 use tempura_kernels::ggml::GgmlType;
+                // TEMPURA_QMM_F32=1: dequantize typed tensors to f32 and run
+                // the exact-f32 matmul instead of the Q8-activation registry
+                // -- the numerics-class bisect for chaos-vs-bug questions
+                // (the GPU hybrid path is f32-class; used to prove the
+                // Bonsai decode divergence is band amplification, 2026-11-29).
+                if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1") {
+                    let n_elems = m * n * k;
+                    let w_f32 =
+                        tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, w, n_elems);
+                    self.pipeline
+                        .matmul_bt(a_f32, &w_f32, out, m, n, k)
+                        .unwrap();
+                    return;
+                }
                 // TEMPURA_CPU_SIMD=1: route Q4K/Q6K through the ggml
                 // SIMD registry (AVX2/VNNI/AVX-512 -- the same kernel
                 // family llama.cpp uses) instead of the scalar f32
