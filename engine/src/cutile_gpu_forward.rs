@@ -11052,6 +11052,10 @@ impl CutileGpuModel {
             }
             *ms.q_attn_buf.borrow_mut() = Some(q_attn.clone());
             let q_attn = q_attn.clone();
+            if self.debug_nan_trace {
+                self.nan_report(&format!("mla L{layer} q_attn"), &q_attn);
+                self.nan_report(&format!("mla L{layer} k_pad"), &k_pad);
+            }
 
             // -- append the latent rows (K and V) and attend ------------------
             gpu_kv_cache
@@ -11124,6 +11128,10 @@ impl CutileGpuModel {
             }
             *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
             let attn_out = attn_out.clone();
+            if self.debug_nan_trace {
+                self.nan_report(&format!("mla L{layer} attn_flat"), &Self::mla_flat(&attn_flat));
+                self.nan_report(&format!("mla L{layer} attn_out"), &attn_out);
+            }
 
             // -- o_proj + residual --------------------------------------------
             let o_dev = self.mla_gemm(
@@ -11133,6 +11141,9 @@ impl CutileGpuModel {
             );
             let o_padded = self.mla_pad_rows(&o_dev, h, h_pad, seq_len);
             hidden_dev = add(&hidden_dev, &o_padded, seq_len * h_pad);
+            if self.debug_nan_trace {
+                self.nan_report(&format!("mla L{layer} post-attn hidden"), &hidden_dev);
+            }
 
             // -- FFN ------------------------------------------------------------
             let normed2 = rmsnorm(
@@ -11180,6 +11191,9 @@ impl CutileGpuModel {
                     s_inter,
                     qweights,
                 );
+            }
+            if self.debug_nan_trace {
+                self.nan_report(&format!("mla L{layer} post-ffn hidden"), &hidden_dev);
             }
         }
 
