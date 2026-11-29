@@ -418,12 +418,14 @@ fn dequant_q5_0(data: &[u8], num_elements: usize) -> Vec<f32> {
         let bs = b * block_size;
         let scale = f16_to_f32(u16::from_le_bytes([data[bs], data[bs + 1]]));
         let qh = u32::from_le_bytes([data[bs + 2], data[bs + 3], data[bs + 4], data[bs + 5]]);
+        let mut vals = [0i32; 32];
         for j in 0..16 {
             let byte = data[bs + 6 + j];
-            let x0 = ((byte & 0x0F) | ((((qh >> j) & 1) as u8) << 4)) as i32 - 16;
-            let x1 = ((byte >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4)) as i32 - 16;
-            output.push(x0 as f32 * scale);
-            output.push(x1 as f32 * scale);
+            vals[j] = ((byte & 0x0F) | ((((qh >> j) & 1) as u8) << 4)) as i32 - 16;
+            vals[j + 16] = ((byte >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4)) as i32 - 16;
+        }
+        for v in vals {
+            output.push(v as f32 * scale);
         }
     }
     output
@@ -441,12 +443,14 @@ fn dequant_q5_1(data: &[u8], num_elements: usize) -> Vec<f32> {
         let scale = f16_to_f32(u16::from_le_bytes([data[bs], data[bs + 1]]));
         let min = f16_to_f32(u16::from_le_bytes([data[bs + 2], data[bs + 3]]));
         let qh = u32::from_le_bytes([data[bs + 4], data[bs + 5], data[bs + 6], data[bs + 7]]);
+        let mut vals = [0f32; 32];
         for j in 0..16 {
             let byte = data[bs + 8 + j];
-            let x0 = ((byte & 0x0F) | ((((qh >> j) & 1) as u8) << 4)) as f32;
-            let x1 = ((byte >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4)) as f32;
-            output.push(x0 * scale + min);
-            output.push(x1 * scale + min);
+            vals[j] = ((byte & 0x0F) | ((((qh >> j) & 1) as u8) << 4)) as f32;
+            vals[j + 16] = ((byte >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4)) as f32;
+        }
+        for v in vals {
+            output.push(v * scale + min);
         }
     }
     output
