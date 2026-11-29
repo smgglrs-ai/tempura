@@ -2021,7 +2021,7 @@ impl CutileGpuModel {
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
-            eprintln!("[upload] q4k-raw {name}: n={n} k_blocks={k_blocks} bytes={}", total_u32s * 4);
+            eprintln!("[upload] q4k-raw {name}: n={n} k_blocks={k_blocks} bytes={}", n * k_blocks * 144);
         }
         device_weights_q4k.insert(
             name.to_string(),
