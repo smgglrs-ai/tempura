@@ -5079,6 +5079,26 @@ where
                         &o_proj[..seq_len * h],
                         seq_len * h,
                     );
+                    if std::env::var("TEMPURA_MLA_TRACE").is_ok() {
+                        eprintln!(
+                            "[MLA L{layer:02}] post-attn last-tok norm={:.4} attn_out_norm={:.4} latent_norm={:.4}",
+                            hidden[(seq_len - 1) * h..seq_len * h]
+                                .iter()
+                                .map(|v| v * v)
+                                .sum::<f32>()
+                                .sqrt(),
+                            attn_out_m[(seq_len - 1) * vo_dim..seq_len * vo_dim]
+                                .iter()
+                                .map(|v| v * v)
+                                .sum::<f32>()
+                                .sqrt(),
+                            k_rows[(seq_len - 1) * cache_d..(seq_len - 1) * cache_d + kv_lora]
+                                .iter()
+                                .map(|v| v * v)
+                                .sum::<f32>()
+                                .sqrt(),
+                        );
+                    }
                 } else {
                     let input_ln_w = indexed_layers[layer].input_ln.unwrap();
                     if let Some(ref ln) = layernorm {
@@ -6504,6 +6524,16 @@ where
                             hidden[i] += down_out[i];
                         }
                         } // !dense_layer
+                        if std::env::var("TEMPURA_MLA_TRACE").is_ok() {
+                            eprintln!(
+                                "[MLA L{layer:02}] post-ffn  last-tok norm={:.4}",
+                                hidden[(seq_len - 1) * h..seq_len * h]
+                                    .iter()
+                                    .map(|v| v * v)
+                                    .sum::<f32>()
+                                    .sqrt(),
+                            );
+                        }
                     } else if cfg.n_experts > 0 {
                         let arch_name = match cfg.architecture {
                             crate::config::Architecture::Llama => "mixtral",
