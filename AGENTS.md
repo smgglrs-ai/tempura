@@ -400,7 +400,7 @@ fused Q+sigmoid-gate projection).
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/
       sigmoid routing, top-k + selection bias, shared experts, leading
       dense layers), YaRN mscale chain, tied lm_head; VALIDATED on
-      DeepSeek-V2-Lite Q4_K_M ppl 1.0078x llama.cpp (2026-11-29, fresh
+      DeepSeek-V2-Lite Q4_K_M ppl 1.0028x llama.cpp (2026-11-29, fresh
       llama.cpp conversion with the split attn_k_b/attn_v_b tensors --
       old fused attn_kv_b GGUFs are NOT supported, re-convert).
       GPU/batch/f32 paths: open work (guarded with clear panics)
