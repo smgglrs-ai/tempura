@@ -452,6 +452,48 @@ fn dequant_q5_1(data: &[u8], num_elements: usize) -> Vec<f32> {
     output
 }
 
+fn dequant_q6k(data: &[u8], num_elements: usize) -> Vec<f32> {
+    let num_blocks = num_elements / 256;
+    let block_size = 210;
+    let mut output = vec![0.0f32; num_elements];
+
+    for b in 0..num_blocks {
+        let bs = b * block_size;
+        let ql = &data[bs..bs + 128];
+        let qh = &data[bs + 128..bs + 192];
+        let scales = &data[bs + 192..bs + 208];
+        let d = f16_to_f32(u16::from_le_bytes([data[bs + 208], data[bs + 209]]));
+        let out = &mut output[b * 256..(b + 1) * 256];
+
+        for half in 0..2 {
+            let ql_off = half * 64;
+            let qh_off = half * 32;
+            let y_off = half * 128;
+
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[ql_off + l] & 0xF) | ((qh[qh_off + l] & 3) << 4)) as i32 - 32;
+                let q2 =
+                    ((ql[ql_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i32 - 32;
+                let q4 =
+                    ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i32 - 32;
+
+                let sc0 = scales[half * 8 + is] as i8 as f32;
+                let sc1 = scales[half * 8 + is + 2] as i8 as f32;
+                let sc2 = scales[half * 8 + is + 4] as i8 as f32;
+                let sc3 = scales[half * 8 + is + 6] as i8 as f32;
+
+                out[y_off + l] = d * sc0 * q1 as f32;
+                out[y_off + l + 32] = d * sc1 * q2 as f32;
+                out[y_off + l + 64] = d * sc2 * q3 as f32;
+                out[y_off + l + 96] = d * sc3 * q4 as f32;
+            }
+        }
+    }
+    output
+}
+
 fn dequant_q2k(data: &[u8], num_elements: usize) -> Vec<f32> {
     let num_blocks = num_elements / 256;
     let block_size = 84;
