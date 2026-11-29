@@ -1177,8 +1177,12 @@ impl CutileRoPE {
             (cos_t, sin_t)
         };
 
-        // Fused interleaved kernel (the standard path -- head_dim is a pow2
-        // on every MLA model: rope dims are 64).
+        // NORM-MODE (adjacent-pair) rotation: the fused
+        // cutile_rope_interleaved kernel pairs element j with j+half
+        // (NEOX split-half -- right for the standard llama path, WRONG
+        // for the MLA rope portions). Use the 3-kernel chain instead:
+        // deinterleave -> split-half rotate -> interleave (bitwise-equal
+        // to the CPU MlaRope::apply on adjacent pairs).
         let z_tensor = scratch
             .z
             .take()
@@ -1188,13 +1192,57 @@ impl CutileRoPE {
                     .sync_on(stream)
                     .expect("RopeScratch: z fallback alloc failed")
             });
+        let x_first_flat = scratch
+            .x_first
+            .take()
+            .expect("RopeScratch x_first missing");
+        let x_second_flat = scratch
+            .x_second
+            .take()
+            .expect("RopeScratch x_second missing");
+        let out_first_flat = scratch
+            .out_first
+            .take()
+            .expect("RopeScratch out_first missing");
+        let out_second_flat = scratch
+            .out_second
+            .take()
+            .expect("RopeScratch out_second missing");
 
-        let (z_t, _x, c_ret, s_ret) = unsafe {
-            kernels::cutile_rope_interleaved(
-                z_tensor.partition([half]),
+        let (x_first_dev, x_second_dev, _x) = unsafe {
+            kernels::cutile_deinterleave(
+                x_first_flat.partition([half]),
+                x_second_flat.partition([half]),
                 x_dev.clone(),
+            )
+            .generics(vec![half.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
+        let x_first_arc: Arc<Tensor<f32>> = Arc::new(x_first_dev.unpartition());
+        let x_second_arc: Arc<Tensor<f32>> = Arc::new(x_second_dev.unpartition());
+
+        let (out_f, out_s, xf_ret, xs_ret, c_ret, s_ret) = unsafe {
+            kernels::cutile_rope_kernel(
+                out_first_flat.partition([half]),
+                out_second_flat.partition([half]),
+                x_first_arc,
+                x_second_arc,
                 cos_t,
                 sin_t,
+            )
+            .generics(vec![half.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
+        let first_arc: Arc<Tensor<f32>> = Arc::new(out_f.unpartition());
+        let second_arc: Arc<Tensor<f32>> = Arc::new(out_s.unpartition());
+
+        let (z_t, of_ret, os_ret) = unsafe {
+            kernels::cutile_interleave(
+                z_tensor.partition([half]),
+                first_arc,
+                second_arc,
             )
             .generics(vec![half.to_string()])
             .async_on(stream)
@@ -1205,6 +1253,10 @@ impl CutileRoPE {
             scratch.cos_t = Some(c_ret);
             scratch.sin_t = Some(s_ret);
         }
+        scratch.x_first = Some(Arc::try_unwrap(xf_ret).expect("xf_ret not unique"));
+        scratch.x_second = Some(Arc::try_unwrap(xs_ret).expect("xs_ret not unique"));
+        scratch.out_first = Some(Arc::try_unwrap(of_ret).expect("of_ret not unique"));
+        scratch.out_second = Some(Arc::try_unwrap(os_ret).expect("os_ret not unique"));
 
         let z_arc = Arc::new(z_t.unpartition());
         scratch.z = Some(z_arc.clone());
