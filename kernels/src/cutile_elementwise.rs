@@ -358,7 +358,7 @@ pub mod kernels {
         let pid = program_id(0);
         let r = pid / width_c;
         let c = pid % width_c;
-        let src_row = tile_to_scalar(
+        let src_row: i32 = tile_to_scalar(
             idx.partition(shape![1]).load([r]).reshape(shape![]),
         );
         let t = src.partition(shape![C]).load([src_row * width_c + c]);
@@ -383,12 +383,12 @@ pub mod kernels {
         let pid = program_id(0);
         let t = pid / width_c;
         let c = pid % width_c;
-        let r = tile_to_scalar(
+        let r: i32 = tile_to_scalar(
             inv_idx.partition(shape![1]).load([t]).reshape(shape![]),
         );
         let cur = acc.partition(shape![C]).load([pid]);
         if r >= 0 {
-            let wt = tile_to_scalar(w.partition(shape![1]).load([t]).reshape(shape![]));
+            let wt: f32 = tile_to_scalar(w.partition(shape![1]).load([t]).reshape(shape![]));
             let add = src.partition(shape![C]).load([r * width_c + c]);
             dst.store(cur + add * broadcast_scalar(wt, shape![C]));
         } else {
