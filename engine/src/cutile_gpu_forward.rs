@@ -8788,9 +8788,7 @@ impl CutileGpuModel {
                 let s2: f64 = sub_out.iter().map(|v| (*v as f64) * (*v as f64)).sum();
                 let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
                 eprintln!(
-                    "[TT] L{layer:<3} kind={kind:?} post-sublayer n={} sub_norm={:.6} hidden_norm={:.6} first4={:?}",
-                    kind,
-                    seq_len,
+                    "[TT] L{layer:<3} kind={kind:?} post-sublayer n={seq_len} sub_norm={:.6} hidden_norm={:.6} first4={:?}",
                     s2.sqrt(),
                     h2.sqrt(),
                     &hidden[..4.min(h)]
