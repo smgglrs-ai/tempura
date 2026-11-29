@@ -5127,10 +5127,7 @@ impl CutileGpuModel {
                         None
                     }
                 },
-                None => {
-                    eprintln!("[slot-trace] empty take slot {slot}");
-                    None
-                }
+                None => None,
             }
         };
 
@@ -5224,10 +5221,7 @@ impl CutileGpuModel {
                         None
                     }
                 },
-                None => {
-                    eprintln!("[slot-trace] empty take slot {slot}");
-                    None
-                }
+                None => None,
             }
         };
 
@@ -5350,9 +5344,8 @@ impl CutileGpuModel {
                     // the gemma-4 decode path after ~3 ppl chunks.
                     eprintln!(
                         "[g4-slot-heal] gemm_q4k_d2d_slot: pool slot {slot} empty for \
-                         {weight_name} (n={}); reallocating\n{}",
-                        dw.n,
-                        std::backtrace::Backtrace::force_capture()
+                         {weight_name} (n={}); reallocating",
+                        dw.n
                     );
                     let stream = self.matmul.stream();
                     let heal_n = self.slot_capacity.borrow()[slot].max(dw.n);
@@ -5408,10 +5401,7 @@ impl CutileGpuModel {
                         None
                     }
                 },
-                None => {
-                    eprintln!("[slot-trace] empty take slot {slot}");
-                    None
-                }
+                None => None,
             }
         };
 
@@ -8989,11 +8979,10 @@ impl CutileGpuModel {
                 } else {
                     panic!("gemma-4 GPU: missing per_layer_token_embd");
                 }
-                let proj = self.gemm_any_d2d_slot(
+                let proj = self.g4_gemm_ple(
                     &self.g4_gemm_in(&hidden_dev, h, seq_len, "model.per_layer_model_proj.weight"),
                     "model.per_layer_model_proj.weight",
                     seq_len,
-                    SLOT_GATE,
                 );
                 // Block rmsnorm over each [ple] slice: eps*h (the folded
                 // projection scale) and the 1/sqrt2-folded weights.
@@ -9399,26 +9388,16 @@ impl CutileGpuModel {
             let act = {
                 let mut bufs = g4s.gelu_bufs.borrow_mut();
                 let e = bufs.entry(seq_len * inter_l).or_insert(None);
-                let g_flat = Self::g4_flat(&gate_dev);
-                let u_flat = Self::g4_flat(&up_dev);
                 let out = self
                     .cutile_elementwise
                     .gelu_mul_device_scratch(
-                        &g_flat,
-                        &u_flat,
+                        &Self::g4_flat(&gate_dev),
+                        &Self::g4_flat(&up_dev),
                         seq_len,
                         inter_l,
                         e,
                         stream,
                     )
-                    .map_err(|err| {
-                        format!(
-                            "{err} | shapes gate={:?} up={:?} n={} inter={inter_l} seq={seq_len} layer={layer}",
-                            g_flat.shape(),
-                            u_flat.shape(),
-                            seq_len * inter_l
-                        )
-                    })
                     .expect("gemma-4 GPU: GeGLU failed");
                 *e = Some(out.clone());
                 out
@@ -9453,11 +9432,10 @@ impl CutileGpuModel {
 
             // -- PLE per-layer block --------------------------------------------
             if ple > 0 {
-                let inp_gate = self.gemm_any_d2d_slot(
+                let inp_gate = self.g4_gemm_ple(
                     &self.g4_gemm_in(&hidden_dev, h, seq_len, &format!("{p}.ple.inp_gate.weight")),
                     &format!("{p}.ple.inp_gate.weight"),
                     seq_len,
-                    SLOT_GATE,
                 );
                 let ple_in = ple_in.as_ref().unwrap();
                 let inp_slice = {
@@ -9492,11 +9470,10 @@ impl CutileGpuModel {
                     *e = Some(out.clone());
                     out
                 };
-                let ple_out = self.gemm_any_d2d_slot(
+                let ple_out = self.g4_gemm_ple(
                     &self.g4_gemm_in(&g, ple, seq_len, &format!("{p}.ple.proj.weight")),
                     &format!("{p}.ple.proj.weight"),
                     seq_len,
-                    SLOT_DOWN,
                 );
                 let ple_padded = self.g4_pad_rows(&ple_out, h, self.h_pad, seq_len);
                 let ple_normed = self
@@ -9596,6 +9573,31 @@ impl CutileGpuModel {
             .expect("gemma-4 GPU: final norm failed");
         let logits_dev = self.lm_head_gemm(&last_normed, 1, SLOT_LOGITS);
         self.download_logits(&logits_dev)
+    }
+
+    /// PLE GEMMs bypass the decode slot pool: their n (ple_total / ple)
+    /// does not match any slot's design capacity, and the f32
+    /// coalesced-into path requires an EXACTLY [n] out tensor -- a shared
+    /// slot drains on every failed submit (found on the E2B decode path:
+    /// per_layer_model_proj n=8960 vs SLOT_GATE 12288). m>1 never touches
+    /// the slot pool (mmq/nograph or the allocating tiled GEMM).
+    fn g4_gemm_ple(&self, a: &Arc<Tensor<f32>>, name: &str, m: usize) -> Arc<Tensor<f32>> {
+        if m > 1 {
+            return self.gemm_any_d2d_slot(a, name, m, SLOT_GATE);
+        }
+        if self.device_weights.contains_key(name) {
+            return self.gemm_d2d(a, name, 1);
+        }
+        if self.device_weights_q4k.contains_key(name) {
+            return self.gemm_q4k_d2d(a, name);
+        }
+        if self.device_weights_q6k.contains_key(name) {
+            return self.gemm_q6k_d2d(a, name);
+        }
+        if self.device_weights_q2.contains_key(name) {
+            return self.gemm_q2_d2d(a, name);
+        }
+        self.gemm_any_d2d_slot(a, name, 1, SLOT_GATE)
     }
 
     /// Rank-1 view of a device tensor (the elementwise kernels partition
