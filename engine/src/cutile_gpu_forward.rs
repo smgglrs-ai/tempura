@@ -11026,6 +11026,9 @@ impl CutileGpuModel {
                     &kb_h,
                     seq_len,
                 );
+                if mla_trace && layer == 0 {
+                    self.nan_report(&format!("mla L0 abs head{hd}"), &Self::mla_flat(&abs));
+                }
                 // q_attn row = token; the head's block sits at column
                 // hd*pool_d of the [seq, n_heads*pool_d] tensor.
                 q_attn = tempura_kernels::cutile_elementwise::scatter_off_dev(
@@ -11137,6 +11140,10 @@ impl CutileGpuModel {
                     &vb_h,
                     seq_len,
                 );
+                if mla_trace && layer == 0 {
+                    self.nan_report(&format!("mla L0 v_h head{hd}"), &Self::mla_flat(&v_h));
+                    self.nan_report(&format!("mla L0 lat head{hd}"), &lat);
+                }
                 attn_out = tempura_kernels::cutile_elementwise::scatter_off_dev(
                     &Self::mla_flat(&v_h),
                     attn_out,
