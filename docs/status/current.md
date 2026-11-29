@@ -125,6 +125,128 @@ it). If a future conversion of an old DeepSeek model fails on
 models at /data/models/DeepSeek-V2-Lite*; the modeling_deepseek.py in
 the model dir is patched for transformers 5.x (legacy-cache shims).
 
+**STATUS 2026-11-29b (Gemma-4 GPU — the cutile path, branch `g4-gpu`: the
+recorded gap "GPU paths: cutile/oxide don't know gemma-4" is CLOSED for
+the text stack, ppl-validated on the E2B: tempura GPU 124.2370 vs
+llama.cpp (CUDA, their tree @ 786da859 debug build) 123.1802 = ratio
+**1.0086** — PASS (gate 1.10; the CPU cross-check re-measured 123.4944 =
+1.0026x). 32 chunks x 512, 8160 tokens, 0 NaN steps, 248 s. Coherent
+greedy generation through the server on GPU. Along the way a PRE-EXISTING
+MAIN REGRESSION found and fixed: the mla merge (2a3e1b8) left the
+gemma-4 PLE name-mapping match arms AFTER the deepseek `_` catch-all in
+gguf_loader.rs — unreachable (warn-only lint), every PLE tensor silently
+dropped, gemma-4 loading on main PANICKED ("missing tensor
+model.layers.0.ple.inp_gate.weight"). Main has been unable to load
+gemma-4 since that merge; nobody ran it on main between the gemma4 merge
+and now.)**
+
+**(1) WHAT LANDS (kernels):**
+- `cutile_flash_attn_heads_paged` (the f32 paged prefill kernel): a
+  `window` runtime param — the kv mask becomes [q-window+1, q] plus a
+  `j_start` whole-tile skip below the window floor (mask-only would read
+  every KV tile: at window 512 vs context 32k that is a 64x waste).
+  This also closes the longtail gemma-3 "paged-attention window"
+  recorded gap for the f32 pool. `window=None` (every existing caller)
+  is numerics-UNCHANGED (j_start=0, no extra mask).
+- `CutileRoPE::forward_device_scratch_freeze`: the gemma-4 full-layer
+  partial NEOX expressed as the standard split-half kernel with the
+  cos/sin tables holding the identity beyond `rot_pairs` (freq 0) —
+  the ggml rope_freqs 1e30-factor freeze as a pair-count cutoff. Same
+  fused `cutile_rope_interleaved` launch, same cache contract.
+- `cutile_elementwise`: `cutile_pad_blocks` / `cutile_gather_blocks`
+  (per-head C-block scatter/compact between the compact and C*ratio
+  layouts), `cutile_gather_cols` (PLE layer-slice extraction),
+  `cutile_scale` (layer_output_scale) + host wrappers.
+
+**(2) WHAT LANDS (engine):**
+- `forward_gemma4` in cutile_gpu_forward.rs — the validated CPU
+  semantics on the existing GPU machinery, EAGER (no CUDA graphs, no
+  oxide decode-attn, no batch fast paths; decode runs the same loop at
+  m=1; batch decode falls back to a composition-invariant per-row
+  loop through forward). Mechanism mapping: per-head q/k/V RMSNorm via
+  the fused block-rmsnorm (V unweighted, ones weights; the PLE
+  projection norm with eps*h and the 1/sqrt2 folded into the uploaded
+  weights); SWA layers rotate all head_dim_swa pairs at theta_swa,
+  full layers pair-frozen at theta 1e6; **uniform max-head-dim KV
+  pool** — kv_dim = n_kv*512, SWA K/V/q zero-padded 256-in-512
+  (`cutile_pad_blocks`) and the attention output compacted back
+  (`cutile_gather_blocks`); the padded tail contributes exact zeros to
+  every dot product; KV-shared layers read `layer_kv_slot` with no K/V
+  of their own; windowed paged attention at cfg scale (1.0); GeGLU at
+  per-layer widths; the PLE block with the per-layer-input precompute
+  (host PLE-table row dequant + proj GEMM + block-norm + add, cached
+  per chunk); Gemma-2-style post norms; layer_output_scale; final
+  softcap via download_logits.
+- Upload: per-layer (n, k) through the standard Q4K/Q6K/f32 priority
+  (no MXFP4 tiling — the correctness-first route), the PLE/extra-norm
+  set, layer_output_scale scalars captured at upload, no fixed-shape
+  gemm warmup (per-layer shapes JIT on first use).
+- `CutileKvCache::effective_dims`: gemma-4 = (own-KV layer count,
+  n_kv*max head dim), no host mirrors; the wrapper's session/serving
+  pool sizing follows; the serving pool is forced f32 for gemma-4 (the
+  window kernel has no f16/e4m3 twin yet).
+- `g4_gemm_in`: weight-aware GEMM input normalization — f32 weights
+  run at k_pad (zero columns), quantized at the COMPACT k (the mmq
+  contract a.size()==m*k), with row compaction for the non-pow2-h
+  strided rmsnorm outputs (E2B h=1536, h_pad 2048 — the k=h GEMMs
+  would otherwise silently fall off every fast path).
+- Unit test `test_gemma4_gpu_forward_matches_cpu`: the tiny gemma-4
+  config through CutileGpuModel vs `forward_gemma4_quantized`, f32
+  weights — prefill AND decode max |cpu-gpu| = 2e-4, argmax identical.
+  TEMPURA_NO_G4_GPU=1 bisects the GPU path off.
+- Also fixed (pre-existing, found by the cutile test build):
+  cutile_kv_cache tests used drifted APIs (`Device::new_stream` ->
+  context stream, k/v_device Option unwrap).
+
+**(3) THE TWO REAL BUGS THE VALIDATION CAUGHT (both pre-existing
+patterns, both now guarded):**
+- The loader PLE-mapping regression above (main-level: gemma-4 was
+  fully unloadable on main).
+- **The decode slot-pool drain**: the f32 `forward_gemv_coalesced_
+  d2d_into` requires an out tensor of EXACTLY [n] and CONSUMES it on
+  failure — a shared slot whose capacity differs (the PLE GEMMs, n=8960
+  vs SLOT_GATE 12288) drains the slot every call, silently (the
+  diagnostic eprintln is behind TEMPURA_DEBUG_F32_GEMV). Fixed by
+  routing the PLE GEMMs around the slot pool (`g4_gemm_ple`), plus a
+  self-healing reallocation in `gemm_q4k_d2d_slot` (sized from the new
+  `slot_capacity` table) so any future drain degrades to a realloc
+  instead of a panic. Symptom trail: "pool slot 4 empty" after ~3 ppl
+  chunks; the heal + drain eprintlns localize it in one run.
+
+**(4) VALIDATION (fishtank, RTX 5090):**
+- ppl (WikiText-2, 32x512, llama scoring): GPU 124.2370 / llama CUDA
+  123.1802 = **1.0086** PASS; CPU 123.4944 (1.0026x — the GPU delta is
+  the mmq f16-scale numerics class + the eager-decode Q8K-activation
+  class, same band the CPU round documented vs llamafile). 0 NaN.
+- Probe (257 tokens): GPU vs CPU logits same top-5, near-tie diffs.
+- Greedy smoke through the server: coherent E2B-it output (thinking
+  template, correct factual reasoning).
+- sanitizer gate (memcheck/racecheck/initcheck over the q4k/q6k probes
+  + bench-decode-ops): PASS (the window-param kernel is
+  numerics-unchanged at window=None, probe-gated by the existing
+  battery).
+- Perf (untuned, honest): prefill+decode ppl 248 s for 32 chunks; the
+  m=1 decode is the eager generic loop (~25 ms/token, ~40 tok/s —
+  10x the CPU's 4.3, but far off the graph-path Llama numbers).
+
+**(5) OPEN WORK (gemma-4 GPU follow-ups):**
+- Decode fast paths: the m=1 CUDA graph, oxide decode-attn, and the
+  ragged batch graphs all assume uniform head dims / no windows / no
+  KV indirection — the gemma-4 decode stays eager (the quirks list is
+  the same plumbing this round did for the eager path).
+- f16/e4m3 KV pools: the window param exists only on the f32 paged
+  kernel twin.
+- Prefill perf: the k=h GEMMs on non-pow2-h models (E2B h=1536) pay a
+  row-compaction D2D per layer and lose the shared-quantize group
+  (mmq needs compact rows); a fused strided mmq or an h_pad-native
+  variant would recover it.
+- MoE / 12B Unified / vision / MTP (unchanged from the CPU round's
+  partials list); the other sizes (31B/12B/E4B) unvalidated.
+- MLA GPU (the adjacent recorded gap): NOT attempted — budget went to
+  the drain/loader hunts. The latent-cache design question (V as the
+  K-row prefix; a K-only pool with V views) is recorded in the MLA
+  entry's open work.
+
 ## Standing gates & infrastructure
 
 (unchanged — see the 2026-11-28 entry below and AGENTS.md)

@@ -664,8 +664,66 @@ struct RaggedGraphState {
 ///
 /// Create once with [`CutileGpuModel::from_quantized`] at model load time, then call
 /// [`CutileGpuModel::forward`] for each inference step.
+/// Gemma-4 (text) GPU state: per-layer plumbing the Llama-shaped paths do
+/// not carry. Present iff `config.gemma4` -- every other arch leaves this
+/// None and takes the existing paths unchanged.
+struct G4State {
+    ple_dim: usize,
+    head_dim_swa: usize,
+    head_dim_full: usize,
+    /// n_kv_heads * max(head_dim) -- the uniform pool stride (SWA rows are
+    /// zero-padded up to it; see CutileKvCache::effective_dims).
+    kv_dim_pool: usize,
+    /// Per-layer layer_output_scale (None = 1.0).
+    layer_output_scales: Vec<Option<f32>>,
+    // RoPE scratch per (tensor, class): SWA layers rotate all head_dim_swa
+    // pairs at theta_swa; full layers rotate head_dim_full pairs at the
+    // global theta with the tail frozen (forward_device_scratch_freeze).
+    rope_q_swa: RefCell<RopeScratch>,
+    rope_k_swa: RefCell<RopeScratch>,
+    rope_q_full: RefCell<RopeScratch>,
+    rope_k_full: RefCell<RopeScratch>,
+    // Per-head RMSNorm scratch, keyed (role, class): q/k weighted, V
+    // unweighted (ones weight). Blocks = m*n_heads (q) / m*n_kv (k, v).
+    qnorm_swa: RefCell<RmsnormScratch>,
+    qnorm_full: RefCell<RmsnormScratch>,
+    knorm_swa: RefCell<RmsnormScratch>,
+    knorm_full: RefCell<RmsnormScratch>,
+    vnorm_swa: RefCell<RmsnormScratch>,
+    vnorm_full: RefCell<RmsnormScratch>,
+    // PLE projection norm (blocks m*n_layers of ple, folded 1/sqrt2 weights).
+    ple_norm: RefCell<RmsnormScratch>,
+    /// PLE per-layer-input tensor on device [m * ple_total], cached by the
+    /// token-id slice (recomputed per prefill chunk, reused across layers).
+    ple_indevice: RefCell<Option<(Vec<u32>, Arc<Tensor<f32>>)>>,
+    /// SWA q pad buffer [m, n_heads*head_dim_full].
+    q_pad_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// SWA K/V staging [m, kv_dim_pool] (zero-padded per call).
+    k_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+    v_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// SWA attention-out compaction [m, n_heads*head_dim_swa].
+    attn_gather_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// PLE layer-slice gather dst [m * ple].
+    ple_slice_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// layer_output_scale apply buffer [m * h_pad].
+    scale_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// gelu_mul outputs keyed by width (per-layer FFN widths alternate).
+    gelu_bufs: RefCell<HashMap<usize, Option<Arc<Tensor<f32>>>>>,
+    /// m=1 GEMV zero-pad buffers keyed (rows, pad_cols) (non-pow2 inter).
+    gemv_pad_bufs: RefCell<HashMap<(usize, usize), Arc<Tensor<f32>>>>,
+    /// Residual-add scratch keyed by element count.
+    add_bufs: RefCell<HashMap<usize, Option<Arc<Tensor<f32>>>>>,
+}
+
 pub struct CutileGpuModel {
     config: ModelConfig,
+    /// Gemma-4 per-layer state (None for every other arch).
+    g4: Option<G4State>,
+    /// Design capacity (elements) of each decode scratch slot, set by
+    /// preallocate_scratch -- the slot-heal path reallocates at this size
+    /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
+    /// widths alternate 6144/12288 through SLOT_GATE).
+    slot_capacity: RefCell<[usize; NUM_SLOTS]>,
     /// next_pow2(hidden_size.div_ceil(BK) * BK) -- padded column count for h-wide activations.
     h_pad: usize,
     /// next_pow2(q_dim.div_ceil(BK) * BK) -- padded column count for attention output (o_proj).
@@ -2050,6 +2108,12 @@ impl CutileGpuModel {
     ///
     /// Only layer 0 weights are exercised -- all layers share the same shapes.
     fn warmup_gemms(&self) {
+        // Gemma-4: per-layer shapes (dual head dims, per-layer FFN widths)
+        // do not fit the fixed dummy activations here -- skip; the eager
+        // forward JIT-compiles on first use (one slow first chunk).
+        if self.config.gemma4.is_some() {
+            return;
+        }
         let dummy_h = self.to_device(&vec![0.0f32; self.h_pad], 1, self.h_pad);
         let dummy_q = self.to_device(&vec![0.0f32; self.q_pad], 1, self.q_pad);
         let dummy_inter = self.to_device(&vec![0.0f32; self.inter_pad], 1, self.inter_pad);
@@ -2388,6 +2452,100 @@ impl CutileGpuModel {
             eprintln!("[mxfp4] tiled upload disabled (TEMPURA_NO_MXFP4=1)");
         }
 
+        // -- Gemma-4 upload: per-layer shapes + the PLE/extra-norm set ----
+        // Every projection carries its own (n, k) -- dual head dims
+        // (SWA/FULL), per-layer FFN widths, KV-shared layers carry no K/V --
+        // and the norm set grows q/k head-norms, the PLE block, and the
+        // V-norm ones weights. No MXFP4 tiling (the correctness-first
+        // route; the exact prefill GEMMs stay Q4K/Q6K).
+        if let Some(g4x) = config.gemma4.clone() {
+            let ones = |n: usize| vec![1.0f32; n];
+            for layer in 0..config.num_layers {
+                let p = format!("model.layers.{layer}");
+                let hd = config.layer_head_dim(layer);
+                let q_dim_l = n_heads * hd;
+                let kv_dim_l = n_kv_heads * hd;
+                let inter_l = config.layer_ffn_size(layer);
+
+                try_proj(format!("{p}.self_attn.q_proj.weight"), q_dim_l, h)?;
+                try_proj(format!("{p}.self_attn.o_proj.weight"), h, q_dim_l)?;
+                if config.layer_has_own_kv(layer) {
+                    try_proj(format!("{p}.self_attn.k_proj.weight"), kv_dim_l, h)?;
+                    try_proj(format!("{p}.self_attn.v_proj.weight"), kv_dim_l, h)?;
+                }
+                try_proj(format!("{p}.mlp.gate_proj.weight"), inter_l, h)?;
+                try_proj(format!("{p}.mlp.up_proj.weight"), inter_l, h)?;
+                try_proj(format!("{p}.mlp.down_proj.weight"), h, inter_l)?;
+                if g4x.ple_dim > 0 {
+                    try_proj(format!("{p}.ple.inp_gate.weight"), g4x.ple_dim, h)?;
+                    try_proj(format!("{p}.ple.proj.weight"), h, g4x.ple_dim)?;
+                }
+
+                // Norm weights: h-wide norms padded to h_pad; q/k head
+                // norms kept at their exact head dim (the per-head block
+                // rmsnorm partitions by it).
+                for (suffix, len, pad) in [
+                    ("input_layernorm", h, h_pad),
+                    ("post_attention_layernorm", h, h_pad),
+                    ("self_attn.post_attention_norm", h, h_pad),
+                    ("mlp.post_ffw_norm", h, h_pad),
+                    ("ple.post_norm", h, h_pad),
+                    ("self_attn.q_norm", hd, hd),
+                    ("self_attn.k_norm", hd, hd),
+                ] {
+                    let name = format!("{p}.{suffix}.weight");
+                    if let Some(w) = qw.get_f32(&name) {
+                        Self::upload_norm_weight(
+                            matmul.stream(),
+                            &mut nw,
+                            &name,
+                            w,
+                            len,
+                            pad,
+                        )?;
+                    }
+                }
+            }
+            if g4x.ple_dim > 0 {
+                let ple_total = g4x.ple_dim * config.num_layers;
+                try_proj("model.per_layer_model_proj.weight".to_string(), ple_total, h)?;
+                // The PLE projection norm, with the CPU path's folded
+                // 1/sqrt(2) constant premultiplied into the weights (the
+                // GPU block-rmsnorm applies x*inv*w).
+                if let Some(w) = qw.get_f32("model.per_layer_proj_norm.weight") {
+                    let folded: Vec<f32> =
+                        w.iter().map(|v| v * std::f32::consts::FRAC_1_SQRT_2).collect();
+                    Self::upload_norm_weight(
+                        matmul.stream(),
+                        &mut nw,
+                        "model.per_layer_proj_norm.weight",
+                        &folded,
+                        g4x.ple_dim,
+                        g4x.ple_dim,
+                    )?;
+                }
+                // V head-norm is UNWEIGHTED (llama.cpp ggml_rms_norm over
+                // the head dim) -- ones vectors per head-dim class.
+                Self::upload_norm_weight(
+                    matmul.stream(),
+                    &mut nw,
+                    "g4.vnorm_ones_swa",
+                    &ones(g4x.head_dim_swa),
+                    g4x.head_dim_swa,
+                    g4x.head_dim_swa,
+                )?;
+                Self::upload_norm_weight(
+                    matmul.stream(),
+                    &mut nw,
+                    "g4.vnorm_ones_full",
+                    &ones(g4x.head_dim_full),
+                    g4x.head_dim_full,
+                    g4x.head_dim_full,
+                )?;
+            }
+        } else
+        // -- standard (Llama-shaped) upload loop -----------------------------
+        {
         for layer in 0..config.num_layers {
             let p = format!("model.layers.{layer}");
 
@@ -2511,6 +2669,7 @@ impl CutileGpuModel {
                 )?;
             }
         }
+        } // end standard (non-gemma-4) upload
 
         // Final norm weight.
         if let Some(w) = qw.get_f32("model.norm.weight") {
@@ -2910,8 +3069,83 @@ impl CutileGpuModel {
             inter_pad,
         )?;
 
+        // Gemma-4 state: rope/norm scratches per layer class + the
+        // per-layer scales (the CPU path reads layer_output_scale from the
+        // GGUF; on GPU the f32 scalars are captured at upload).
+        let g4 = config.gemma4.as_ref().map(|g4x| {
+            let layer_output_scales = (0..config.num_layers)
+                .map(|l| {
+                    qw.get_f32(&format!("model.layers.{l}.layer_output_scale.weight"))
+                        .map(|s| s[0])
+                })
+                .collect();
+            G4State {
+                ple_dim: g4x.ple_dim,
+                head_dim_swa: g4x.head_dim_swa,
+                head_dim_full: g4x.head_dim_full,
+                kv_dim_pool: n_kv_heads * g4x.head_dim_swa.max(g4x.head_dim_full),
+                layer_output_scales,
+                rope_q_swa: RefCell::new(
+                    RopeScratch::new(matmul.stream(), n_heads, g4x.head_dim_swa)
+                        .expect("g4 rope scratch"),
+                ),
+                rope_k_swa: RefCell::new(
+                    RopeScratch::new(matmul.stream(), n_kv_heads, g4x.head_dim_swa)
+                        .expect("g4 rope scratch"),
+                ),
+                rope_q_full: RefCell::new(
+                    RopeScratch::new(matmul.stream(), n_heads, g4x.head_dim_full)
+                        .expect("g4 rope scratch"),
+                ),
+                rope_k_full: RefCell::new(
+                    RopeScratch::new(matmul.stream(), n_kv_heads, g4x.head_dim_full)
+                        .expect("g4 rope scratch"),
+                ),
+                qnorm_swa: RefCell::new(
+                    RmsnormScratch::new(matmul.stream(), n_heads, g4x.head_dim_swa)
+                        .expect("g4 rmsnorm scratch"),
+                ),
+                qnorm_full: RefCell::new(
+                    RmsnormScratch::new(matmul.stream(), n_heads, g4x.head_dim_full)
+                        .expect("g4 rmsnorm scratch"),
+                ),
+                knorm_swa: RefCell::new(
+                    RmsnormScratch::new(matmul.stream(), n_kv_heads, g4x.head_dim_swa)
+                        .expect("g4 rmsnorm scratch"),
+                ),
+                knorm_full: RefCell::new(
+                    RmsnormScratch::new(matmul.stream(), n_kv_heads, g4x.head_dim_full)
+                        .expect("g4 rmsnorm scratch"),
+                ),
+                vnorm_swa: RefCell::new(
+                    RmsnormScratch::new(matmul.stream(), n_kv_heads, g4x.head_dim_swa)
+                        .expect("g4 rmsnorm scratch"),
+                ),
+                vnorm_full: RefCell::new(
+                    RmsnormScratch::new(matmul.stream(), n_kv_heads, g4x.head_dim_full)
+                        .expect("g4 rmsnorm scratch"),
+                ),
+                ple_norm: RefCell::new(
+                    RmsnormScratch::new(matmul.stream(), config.num_layers, g4x.ple_dim.max(1))
+                        .expect("g4 rmsnorm scratch"),
+                ),
+                ple_indevice: RefCell::new(None),
+                q_pad_buf: RefCell::new(None),
+                k_stage: RefCell::new(None),
+                v_stage: RefCell::new(None),
+                attn_gather_buf: RefCell::new(None),
+                ple_slice_buf: RefCell::new(None),
+                scale_buf: RefCell::new(None),
+                gelu_bufs: RefCell::new(HashMap::new()),
+                gemv_pad_bufs: RefCell::new(HashMap::new()),
+                add_bufs: RefCell::new(HashMap::new()),
+            }
+        });
+
         let model = Self {
             config: config.clone(),
+            g4,
+            slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             h_pad,
             q_pad,
             inter_pad,
@@ -3381,6 +3615,8 @@ impl CutileGpuModel {
             h_pad,
             q_pad,
             inter_pad,
+            g4: None,
+            slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             device_weights: dw,
             device_weights_q4k: HashMap::new(),
             device_weights_q2: HashMap::new(),
@@ -4370,23 +4606,61 @@ impl CutileGpuModel {
         };
 
         let mut pool = self.scratch.borrow_mut();
-        pool[SLOT_Q] = alloc(q_dim);
-        pool[SLOT_K] = alloc(kv_dim);
-        pool[SLOT_V] = alloc(kv_dim);
+        // Gemma-4: slots sized by the per-layer MAXIMA (dual head dims,
+        // per-layer FFN widths -- a shared-layer k/v slot is never used).
+        let (q_dim_s, kv_dim_s, inter_s) = if self.config.gemma4.is_some() {
+            let g4x = self.config.gemma4.as_ref().unwrap();
+            let hd = g4x.head_dim_swa.max(g4x.head_dim_full);
+            let inter = (0..cfg.num_layers)
+                .map(|l| cfg.layer_ffn_size(l))
+                .max()
+                .unwrap_or(inter);
+            (
+                cfg.num_attention_heads * hd,
+                cfg.num_kv_heads * hd,
+                inter,
+            )
+        } else {
+            (q_dim, kv_dim, inter)
+        };
+        pool[SLOT_Q] = alloc(q_dim_s);
+        pool[SLOT_K] = alloc(kv_dim_s);
+        pool[SLOT_V] = alloc(kv_dim_s);
         pool[SLOT_O] = alloc(h);
-        pool[SLOT_GATE] = alloc(inter);
-        pool[SLOT_UP] = alloc(inter);
+        pool[SLOT_GATE] = alloc(inter_s);
+        pool[SLOT_UP] = alloc(inter_s);
         pool[SLOT_DOWN] = alloc(h);
         pool[SLOT_LOGITS] = alloc(vocab);
+        let mut cap = [0usize; NUM_SLOTS];
+        cap[SLOT_Q] = q_dim_s;
+        cap[SLOT_K] = kv_dim_s;
+        cap[SLOT_V] = kv_dim_s;
+        cap[SLOT_O] = h;
+        cap[SLOT_GATE] = inter_s;
+        cap[SLOT_UP] = inter_s;
+        cap[SLOT_DOWN] = h;
+        cap[SLOT_LOGITS] = vocab;
 
         // Pre-allocate Q8_1 scratch for the oxide Q4K GEMV -- must happen before
         // any CUDA graph capture since device allocation on a capturing stream
         // is not permitted (CUDA error 900).
         // max_k = inter_pad (largest activation vector fed to any Q4K projection)
         // max_n = inter     (largest output of any Q4K projection, gate/up proj)
+        drop(pool);
+        *self.slot_capacity.borrow_mut() = cap;
+
         if let Some(ref oxide) = self.oxide_q4k_gemv {
-            let max_k = self.inter_pad;
-            let max_n = inter;
+            // Gemma-4: the per-layer MAX FFN width (double-wide MLPs on
+            // KV-shared layers exceed cfg.intermediate_size).
+            let max_k = if self.config.gemma4.is_some() {
+                (0..cfg.num_layers)
+                    .map(|l| next_pow2(cfg.layer_ffn_size(l).div_ceil(BK) * BK))
+                    .max()
+                    .unwrap_or(self.inter_pad)
+            } else {
+                self.inter_pad
+            };
+            let max_n = inter_s;
             if oxide.has_q8_path() {
                 oxide
                     .pre_allocate_q8_scratch(max_k, max_n)
@@ -4401,7 +4675,7 @@ impl CutileGpuModel {
         if let Some(ref oxide) = self.oxide_q6k_gemv {
             if oxide.has_kpar() {
                 oxide
-                    .pre_allocate_kpar_output_scratch(inter.max(vocab))
+                    .pre_allocate_kpar_output_scratch(inter_s.max(vocab))
                     .expect("oxide Q6K: pre_allocate_kpar_output_scratch failed");
             }
         }
@@ -4951,6 +5225,7 @@ impl CutileGpuModel {
             }
         };
 
+        let had_tensor = maybe_tensor.is_some();
         if let Some(tensor) = maybe_tensor {
             if let Some(oxide) = &self.oxide_q6k_gemv {
                 if let Ok(result) =
@@ -4966,6 +5241,11 @@ impl CutileGpuModel {
                 self.scratch.borrow_mut()[slot] = Some(result.clone());
                 return result;
             }
+        }
+        if had_tensor {
+            eprintln!(
+                "[slot-drain] q6k {weight_name}: slot {slot} submit failed, slot left empty"
+            );
         }
 
         // Use oxide baseline if available (no kpar).
@@ -5055,16 +5335,53 @@ impl CutileGpuModel {
                         ),
                     }
                 } else {
-                    // Pool slot not pre-allocated. This should be impossible
-                    // after preallocate_scratch; include the pool state in the
-                    // panic to diagnose any recurrence.
-                    let pool_state: Vec<bool> =
-                        self.scratch.borrow().iter().map(|s| s.is_some()).collect();
-                    panic!(
-                        "gemm_q4k_d2d_slot: pool slot {slot} empty for weight \
-                         {weight_name} (n={}, k_blocks={}); pool occupied: {pool_state:?}",
-                        dw.n, dw.k_blocks
+                    // Pool slot empty (drained by a failed slot submit
+                    // somewhere upstream -- forward_*_into CONSUMES its out
+                    // argument on failure and the slot is never restored).
+                    // SELF-HEAL: allocate a fresh buffer and put it back in
+                    // the pool (the drained buffer was consumed by a FAILED
+                    // launch, so nothing still writes through it). Found on
+                    // the gemma-4 decode path after ~3 ppl chunks.
+                    eprintln!(
+                        "[g4-slot-heal] gemm_q4k_d2d_slot: pool slot {slot} empty for \
+                         {weight_name} (n={}); reallocating",
+                        dw.n
                     );
+                    let stream = self.matmul.stream();
+                    let heal_n = self.slot_capacity.borrow()[slot].max(dw.n);
+                    let fresh = Arc::new(
+                        api::zeros::<f32>(&[heal_n])
+                            .sync_on(stream)
+                            .expect("gemm_q4k_d2d_slot: slot heal alloc failed"),
+                    );
+                    self.scratch.borrow_mut()[slot] = Some(fresh.clone());
+                    let submitted = unsafe {
+                        if oxide.uses_raw_gguf {
+                            oxide.submit_sm120_kpar_into_slot(
+                                &a_flat,
+                                &dw.tensor,
+                                &fresh,
+                                dw.n,
+                                dw.k_blocks,
+                            )
+                        } else {
+                            oxide.submit_dp4a_kpar_into_slot(
+                                &a_flat,
+                                &dw.tensor,
+                                &fresh,
+                                dw.n,
+                                dw.k_blocks,
+                            )
+                        }
+                    };
+                    match submitted {
+                        Ok(result) => return result,
+                        Err(e) => panic!(
+                            "gemm_q4k_d2d_slot: kpar submit failed for {weight_name} \
+                             (n={}, k_blocks={}): {e}",
+                            dw.n, dw.k_blocks
+                        ),
+                    }
                 }
             }
             if oxide.has_q8_path() {
@@ -5088,6 +5405,7 @@ impl CutileGpuModel {
             }
         };
 
+        let had_tensor = maybe_tensor.is_some();
         if let Some(tensor) = maybe_tensor {
             if let Some(oxide) = &self.oxide_q4k_gemv {
                 if let Ok(result) =
@@ -5103,6 +5421,11 @@ impl CutileGpuModel {
                 self.scratch.borrow_mut()[slot] = Some(result.clone());
                 return result;
             }
+        }
+        if had_tensor {
+            eprintln!(
+                "[slot-drain] q4k {weight_name}: slot {slot} submit failed, slot left empty"
+            );
         }
 
         // Use oxide f32 kernel if available.
@@ -8497,6 +8820,7 @@ impl CutileGpuModel {
             || self.greedy_argmax.is_none()
             || self.greedy_out.is_none()
             || cfg.use_alibi
+            || cfg.gemma4.is_some()
             || !gpu_kv_cache.has_device_kv()
             || self.oxide_decode_attn.is_none()
             || position >= self.cutile_rope.table_max_pos()
@@ -8540,6 +8864,956 @@ impl CutileGpuModel {
         Some(packed[0])
     }
 
+    /// Gemma-4 text forward (GPU): the validated CPU semantics
+    /// (`forward_gemma4_quantized`) wired onto the existing GPU machinery
+    /// -- per-layer GEMMs through `gemm_any_d2d_slot` (Q4K/Q6K/f32, the
+    /// same exact-class kernels the Llama path uses), the block-rmsnorm
+    /// primitive for the per-head q/k/V norms and the PLE projection norm,
+    /// split-half RoPE (SWA: full rotation at theta_swa; full layers:
+    /// pair-frozen at rot_pairs via `forward_device_scratch_freeze`), and
+    /// the paged flash attention with the SWA window.
+    ///
+    /// KV layout: ONE uniform pool at n_kv*max(head_dim); SWA-layer K/V/q
+    /// rows are zero-padded up to head_dim_full (`cutile_pad_blocks`) and
+    /// the attention output compacted back (`cutile_gather_blocks`) -- the
+    /// padded tails contribute exact zeros to every dot product. KV-shared
+    /// layers read another layer's slot (`layer_kv_slot`), no K/V of their
+    /// own. Attention scale is cfg-driven (=1.0 on Gemma-4).
+    ///
+    /// v1 scope: eager (no CUDA graphs), decode runs the same loop at m=1,
+    /// the f32 KV pool only, single-sequence; batch decode falls back to
+    /// per-row `forward` calls (see `forward_batch_decode_greedy`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_gemma4(
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qw: &QuantizedWeights,
+        gpu_kv_cache: &mut CutileKvCache,
+    ) -> Vec<f32> {
+        let cfg = &self.config;
+        let g4s = self.g4.as_ref().expect("forward_gemma4: g4 state missing");
+        let g4x = cfg.gemma4.as_ref().unwrap();
+        let h = cfg.hidden_size;
+        let n_heads = cfg.num_attention_heads;
+        let n_kv_heads = cfg.num_kv_heads;
+        let seq_len = token_ids.len();
+        let eps = cfg.layer_norm_eps;
+        let ple = g4x.ple_dim;
+        let n_layers = cfg.num_layers;
+        let ple_total = ple * n_layers;
+        let hds = g4x.head_dim_swa;
+        let hdf = g4x.head_dim_full;
+        let stream = self.matmul.stream();
+        debug_assert!(
+            self.h_pad == h,
+            "gemma-4 GPU path: h={h} not BK-aligned (h_pad={}) -- unsupported shape",
+            self.h_pad
+        );
+
+        assert!(
+            gpu_kv_cache.kv_f32(),
+            "gemma-4 GPU path requires the f32 KV pool (TEMPURA_KV_DTYPE unset)"
+        );
+        if position == 0 {
+            gpu_kv_cache.reset();
+        }
+        if !gpu_kv_cache.can_append_device(seq_len) {
+            panic!(
+                "gemma-4 GPU: KV pool cannot hold {seq_len} more tokens \
+                 (cap {}); raise TEMPURA_KV_POOL_TOKENS",
+                gpu_kv_cache.gpu_capacity_tokens()
+            );
+        }
+
+        // --- embedding (CPU lookup, sqrt(h) Gemma scale) -------------------
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        let emb_scale = (h as f32).sqrt();
+        for v in hidden.iter_mut() {
+            *v *= emb_scale;
+        }
+        let mut hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
+
+        // --- PLE per-layer input (from the INITIAL embedding, once) -------
+        // inp[t][l][:] = rms_norm(W_proj @ emb_t) * (w/sqrt2)
+        //               + sqrt(ple/2) * ple_table[tok]
+        let ple_in: Option<Arc<Tensor<f32>>> = if ple > 0 {
+            let cache_hit = g4s
+                .ple_indevice
+                .borrow()
+                .as_ref()
+                .is_some_and(|(toks, _)| toks.as_slice() == token_ids);
+            Some(if cache_hit {
+                g4s.ple_indevice.borrow().as_ref().unwrap().1.clone()
+            } else {
+                // ple table rows (host dequant, the sqrt(ple/2) fold).
+                let tok_scale = (ple as f32 / 2.0).sqrt();
+                let mut ple_tok = vec![0.0f32; seq_len * ple_total];
+                if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
+                    let row_bytes =
+                        tempura_kernels::ggml::quantize::quantized_row_size(ple_total, dtype);
+                    for (t, &tok) in token_ids.iter().enumerate() {
+                        let off = tok as usize * row_bytes;
+                        let row = &bytes[off..off + row_bytes];
+                        let dst = &mut ple_tok[t * ple_total..(t + 1) * ple_total];
+                        assert!(
+                            crate::gguf_loader::dequant_table_row(dtype, row, dst, ple_total),
+                            "gemma-4 GPU: PLE table row dequant failed ({dtype:?})"
+                        );
+                        for v in dst.iter_mut() {
+                            *v *= tok_scale;
+                        }
+                    }
+                } else if let Some(table) = qw.get_f32("model.per_layer_token_embd.weight") {
+                    for (t, &tok) in token_ids.iter().enumerate() {
+                        let off = tok as usize * ple_total;
+                        let dst = &mut ple_tok[t * ple_total..(t + 1) * ple_total];
+                        dst.copy_from_slice(&table[off..off + ple_total]);
+                        for v in dst.iter_mut() {
+                            *v *= tok_scale;
+                        }
+                    }
+                } else {
+                    panic!("gemma-4 GPU: missing per_layer_token_embd");
+                }
+                let proj = self.g4_gemm_ple(
+                    &self.g4_gemm_in(&hidden_dev, h, seq_len, "model.per_layer_model_proj.weight"),
+                    "model.per_layer_model_proj.weight",
+                    seq_len,
+                );
+                // Block rmsnorm over each [ple] slice: eps*h (the folded
+                // projection scale) and the 1/sqrt2-folded weights.
+                let proj_norm_w = self
+                    .norm_weights
+                    .get("model.per_layer_proj_norm.weight")
+                    .expect("gemma-4 GPU: per_layer_proj_norm not uploaded");
+                let normed = self
+                    .cutile_rmsnorm
+                    .forward_device_fused_scratch(
+                        stream,
+                        Self::g4_flat(&proj),
+                        proj_norm_w,
+                        seq_len * n_layers,
+                        ple,
+                        ple,
+                        eps * h as f32,
+                        &mut g4s.ple_norm.borrow_mut(),
+                    )
+                    .expect("gemma-4 GPU: PLE proj norm failed");
+                let tok_dev: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(ple_tok))
+                    .sync_on(stream)
+                    .expect("gemma-4 GPU: PLE table upload failed")
+                    .into();
+                let summed = {
+                    let mut bufs = g4s.add_bufs.borrow_mut();
+                    let e = bufs.entry(seq_len * ple_total).or_insert(None);
+                    self.add_device_scratch(&Self::g4_flat(&normed), &tok_dev, seq_len * ple_total, e)
+                };
+                *g4s.ple_indevice.borrow_mut() = Some((token_ids.to_vec(), summed.clone()));
+                summed
+            })
+        } else {
+            None
+        };
+
+        let positions: Vec<u32> = (position..position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+        let attn_scale = cfg.layer_attn_scale(hdf);
+
+        for layer in 0..n_layers {
+            let p = format!("model.layers.{layer}");
+            let sliding = cfg.layer_is_sliding(layer);
+            let has_kv = cfg.layer_has_own_kv(layer);
+            let slot = cfg.layer_kv_slot(layer);
+            let hd = cfg.layer_head_dim(layer);
+            let q_dim_l = n_heads * hd;
+            let kv_dim_l = n_kv_heads * hd;
+            let inter_l = cfg.layer_ffn_size(layer);
+
+            // -- pre-attention norm -----------------------------------------
+            let normed_dev = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    hidden_dev.clone(),
+                    self.norm_weights
+                        .get(&format!("{p}.input_layernorm.weight"))
+                        .unwrap(),
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    eps,
+                    &mut self.prefill_pre_attn_norm_scratch.borrow_mut(),
+                )
+                .expect("gemma-4 GPU: pre-attention norm failed");
+
+            // -- Q + per-head q_norm -----------------------------------------
+            let q_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&normed_dev, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
+                &format!("{p}.self_attn.q_proj.weight"),
+                seq_len,
+                SLOT_Q,
+            );
+            let q_dev = self.g4_head_norm(
+                &q_dev,
+                &format!("{p}.self_attn.q_norm.weight"),
+                seq_len,
+                n_heads,
+                hd,
+                eps,
+                if sliding {
+                    &g4s.qnorm_swa
+                } else {
+                    &g4s.qnorm_full
+                },
+            );
+
+            // -- K/V on layers that own a slot --------------------------------
+            let (k_final, v_final, q_rot) = if has_kv {
+                self.quant_share_active.set(true);
+                let k_dev = self.gemm_any_d2d_slot(
+                    &self.g4_gemm_in(&normed_dev, h, seq_len, &format!("{p}.self_attn.k_proj.weight")),
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    seq_len,
+                    SLOT_K,
+                );
+                let v_name = format!("{p}.self_attn.v_proj.weight");
+                let v_dev = if self.g4_has_tensor(&v_name) {
+                    self.gemm_any_d2d_slot(
+                        &self.g4_gemm_in(&normed_dev, h, seq_len, &v_name),
+                        &v_name,
+                        seq_len,
+                        SLOT_V,
+                    )
+                } else {
+                    // use_alternative_attention: V := K (pre-rope,
+                    // pre-k_norm -- the CPU path's fallback).
+                    k_dev.clone()
+                };
+                self.quant_share_active.set(false);
+                self.quant_share_gen.set(self.quant_share_gen.get() + 1);
+
+                let k_dev = self.g4_head_norm(
+                    &k_dev,
+                    &format!("{p}.self_attn.k_norm.weight"),
+                    seq_len,
+                    n_kv_heads,
+                    hd,
+                    eps,
+                    if sliding {
+                        &g4s.knorm_swa
+                    } else {
+                        &g4s.knorm_full
+                    },
+                );
+                let v_dev = self.g4_head_norm(
+                    &v_dev,
+                    if sliding {
+                        "g4.vnorm_ones_swa"
+                    } else {
+                        "g4.vnorm_ones_full"
+                    },
+                    seq_len,
+                    n_kv_heads,
+                    hd,
+                    eps,
+                    if sliding {
+                        &g4s.vnorm_swa
+                    } else {
+                        &g4s.vnorm_full
+                    },
+                );
+
+                // RoPE: SWA layers rotate fully at theta_swa; full layers
+                // rotate the first rot_pairs pairs at the global theta.
+                let theta = cfg.layer_rope_theta(layer);
+                let (q_rot, k_rot) = if sliding {
+                    let qr = self
+                        .cutile_rope
+                        .forward_device_scratch(
+                            &Self::g4_flat(&q_dev),
+                            &positions,
+                            seq_len,
+                            n_heads,
+                            hds,
+                            theta,
+                            &mut g4s.rope_q_swa.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: SWA q rope failed");
+                    let kr = self
+                        .cutile_rope
+                        .forward_device_scratch(
+                            &Self::g4_flat(&k_dev),
+                            &positions,
+                            seq_len,
+                            n_kv_heads,
+                            hds,
+                            theta,
+                            &mut g4s.rope_k_swa.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: SWA k rope failed");
+                    (qr, kr)
+                } else {
+                    let qr = self
+                        .cutile_rope
+                        .forward_device_scratch_freeze(
+                            &Self::g4_flat(&q_dev),
+                            &positions,
+                            seq_len,
+                            n_heads,
+                            hdf,
+                            theta,
+                            g4x.rot_pairs_full,
+                            &mut g4s.rope_q_full.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: full q rope failed");
+                    let kr = self
+                        .cutile_rope
+                        .forward_device_scratch_freeze(
+                            &Self::g4_flat(&k_dev),
+                            &positions,
+                            seq_len,
+                            n_kv_heads,
+                            hdf,
+                            theta,
+                            g4x.rot_pairs_full,
+                            &mut g4s.rope_k_full.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: full k rope failed");
+                    (qr, kr)
+                };
+
+                // Zero-pad SWA rows up to the uniform pool head dim.
+                let (k_fin, v_fin) = if sliding {
+                    let k_st = self.g4_take_buf(&g4s.k_stage, seq_len * g4s.kv_dim_pool);
+                    let k_st = tempura_kernels::cutile_elementwise::pad_blocks_dev(
+                        &Self::g4_flat(&k_rot),
+                        k_st,
+                        seq_len,
+                        n_kv_heads,
+                        hdf / hds,
+                        hds,
+                        stream,
+                    )
+                    .expect("gemma-4 GPU: k pad failed");
+                    *g4s.k_stage.borrow_mut() = Some(k_st.clone());
+                    let v_st = self.g4_take_buf(&g4s.v_stage, seq_len * g4s.kv_dim_pool);
+                    let v_st = tempura_kernels::cutile_elementwise::pad_blocks_dev(
+                        &Self::g4_flat(&v_dev),
+                        v_st,
+                        seq_len,
+                        n_kv_heads,
+                        hdf / hds,
+                        hds,
+                        stream,
+                    )
+                    .expect("gemma-4 GPU: v pad failed");
+                    *g4s.v_stage.borrow_mut() = Some(v_st.clone());
+                    (k_st, v_st)
+                } else {
+                    (k_rot, v_dev)
+                };
+                (Some(k_fin), Some(v_fin), q_rot)
+            } else {
+                // KV-shared layer: Q only, rope, attend over the source slot.
+                let theta = cfg.layer_rope_theta(layer);
+                let q_rot = if sliding {
+                    self.cutile_rope
+                        .forward_device_scratch(
+                            &Self::g4_flat(&q_dev),
+                            &positions,
+                            seq_len,
+                            n_heads,
+                            hds,
+                            theta,
+                            &mut g4s.rope_q_swa.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: SWA q rope failed")
+                } else {
+                    self.cutile_rope
+                        .forward_device_scratch_freeze(
+                            &Self::g4_flat(&q_dev),
+                            &positions,
+                            seq_len,
+                            n_heads,
+                            hdf,
+                            theta,
+                            g4x.rot_pairs_full,
+                            &mut g4s.rope_q_full.borrow_mut(),
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: full q rope failed")
+                };
+                (None, None, q_rot)
+            };
+
+            if let (Some(k_fin), Some(v_fin)) = (&k_final, &v_final) {
+                gpu_kv_cache
+                    .append_device_gpu_only(slot, k_fin, v_fin, seq_len)
+                    .expect("gemma-4 GPU: KV append failed");
+            }
+            let kv_len = gpu_kv_cache.seq_len() + seq_len;
+
+            // -- attention (paged, windowed on SWA layers) --------------------
+            let q_attn = if sliding {
+                let buf = self.g4_take_buf(&g4s.q_pad_buf, seq_len * n_heads * hdf);
+                let buf = tempura_kernels::cutile_elementwise::pad_blocks_dev(
+                    &Self::g4_flat(&q_rot),
+                    buf,
+                    seq_len,
+                    n_heads,
+                    hdf / hds,
+                    hds,
+                    stream,
+                )
+                .expect("gemma-4 GPU: q pad failed");
+                *g4s.q_pad_buf.borrow_mut() = Some(buf.clone());
+                buf
+            } else {
+                q_rot
+            };
+            let (views, block_table, kv_len_dev) = gpu_kv_cache
+                .paged_attn_inputs(slot, hdf, kv_len)
+                .expect("gemma-4 GPU: paged_attn_inputs failed");
+            let attn_flat = match views {
+                crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => self
+                    .flash_attn
+                    .prefill_attention_device_paged(
+                        &q_attn,
+                        &k_pool,
+                        &v_pool,
+                        &block_table,
+                        &kv_len_dev,
+                        seq_len,
+                        kv_len,
+                        n_heads,
+                        n_kv_heads,
+                        hdf,
+                        attn_scale,
+                        stream,
+                        &mut self.prefill_attn_scratch.borrow_mut(),
+                        cfg.layer_sliding_window(layer),
+                    )
+                    .expect("gemma-4 GPU: paged attention failed"),
+                _ => panic!("gemma-4 GPU: non-f32 KV pool on the gemma-4 path"),
+            };
+            // Compact the SWA attention output back to n_heads*hds.
+            let attn_compact = if sliding {
+                let buf = self.g4_take_buf(&g4s.attn_gather_buf, seq_len * q_dim_l);
+                let buf = tempura_kernels::cutile_elementwise::gather_blocks_dev(
+                    &Self::g4_flat(&attn_flat),
+                    buf,
+                    seq_len,
+                    n_heads,
+                    hdf / hds,
+                    hds,
+                    stream,
+                )
+                .expect("gemma-4 GPU: attn gather failed");
+                *g4s.attn_gather_buf.borrow_mut() = Some(buf.clone());
+                buf
+            } else {
+                attn_flat
+            };
+
+            // -- o_proj + post norm + residual ---------------------------------
+            let o_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&attn_compact, q_dim_l, seq_len, &format!("{p}.self_attn.o_proj.weight")),
+                &format!("{p}.self_attn.o_proj.weight"),
+                seq_len,
+                SLOT_O,
+            );
+            let o_padded = self.g4_pad_rows(&o_dev, h, self.h_pad, seq_len);
+            let o_normed = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    o_padded,
+                    self.norm_weights
+                        .get(&format!("{p}.self_attn.post_attention_norm.weight"))
+                        .unwrap(),
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    eps,
+                    &mut self.prefill_attn_post_norm_scratch.borrow_mut(),
+                )
+                .expect("gemma-4 GPU: attn post norm failed");
+            hidden_dev = {
+                let mut bufs = g4s.add_bufs.borrow_mut();
+                let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
+                self.add_device_scratch(&hidden_dev, &Self::g4_flat(&o_normed), seq_len * self.h_pad, e)
+            };
+
+            // -- FFN (GeGLU, per-layer width) -----------------------------------
+            let normed2_dev = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    hidden_dev.clone(),
+                    self.norm_weights
+                        .get(&format!("{p}.post_attention_layernorm.weight"))
+                        .unwrap(),
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    eps,
+                    &mut self.prefill_post_attn_norm_scratch.borrow_mut(),
+                )
+                .expect("gemma-4 GPU: post-attention norm failed");
+            self.quant_share_active.set(true);
+            let gate_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&normed2_dev, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
+                &format!("{p}.mlp.gate_proj.weight"),
+                seq_len,
+                SLOT_GATE,
+            );
+            let up_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&normed2_dev, h, seq_len, &format!("{p}.mlp.up_proj.weight")),
+                &format!("{p}.mlp.up_proj.weight"),
+                seq_len,
+                SLOT_UP,
+            );
+            self.quant_share_active.set(false);
+            self.quant_share_gen.set(self.quant_share_gen.get() + 1);
+            let act = {
+                let mut bufs = g4s.gelu_bufs.borrow_mut();
+                let e = bufs.entry(seq_len * inter_l).or_insert(None);
+                let out = self
+                    .cutile_elementwise
+                    .gelu_mul_device_scratch(
+                        &Self::g4_flat(&gate_dev),
+                        &Self::g4_flat(&up_dev),
+                        seq_len,
+                        inter_l,
+                        e,
+                        stream,
+                    )
+                    .expect("gemma-4 GPU: GeGLU failed");
+                *e = Some(out.clone());
+                out
+            };
+            let down_dev = self.gemm_any_d2d_slot(
+                &self.g4_gemm_in(&act, inter_l, seq_len, &format!("{p}.mlp.down_proj.weight")),
+                &format!("{p}.mlp.down_proj.weight"),
+                seq_len,
+                SLOT_DOWN,
+            );
+            let down_padded = self.g4_pad_rows(&down_dev, h, self.h_pad, seq_len);
+            let ffn_normed = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    down_padded,
+                    self.norm_weights
+                        .get(&format!("{p}.mlp.post_ffw_norm.weight"))
+                        .unwrap(),
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    eps,
+                    &mut self.prefill_ffn_post_norm_scratch.borrow_mut(),
+                )
+                .expect("gemma-4 GPU: ffn post norm failed");
+            hidden_dev = {
+                let mut bufs = g4s.add_bufs.borrow_mut();
+                let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
+                self.add_device_scratch(&hidden_dev, &Self::g4_flat(&ffn_normed), seq_len * self.h_pad, e)
+            };
+
+            // -- PLE per-layer block --------------------------------------------
+            if ple > 0 {
+                let inp_gate = self.g4_gemm_ple(
+                    &self.g4_gemm_in(&hidden_dev, h, seq_len, &format!("{p}.ple.inp_gate.weight")),
+                    &format!("{p}.ple.inp_gate.weight"),
+                    seq_len,
+                );
+                let ple_in = ple_in.as_ref().unwrap();
+                let inp_slice = {
+                    let buf = self.g4_take_buf(&g4s.ple_slice_buf, seq_len * ple);
+                    let buf = tempura_kernels::cutile_elementwise::gather_cols_dev(
+                        ple_in,
+                        buf,
+                        seq_len,
+                        n_layers,
+                        layer,
+                        ple,
+                        stream,
+                    )
+                    .expect("gemma-4 GPU: PLE slice gather failed");
+                    *g4s.ple_slice_buf.borrow_mut() = Some(buf.clone());
+                    buf
+                };
+                let g = {
+                    let mut bufs = g4s.gelu_bufs.borrow_mut();
+                    let e = bufs.entry(seq_len * ple).or_insert(None);
+                    let out = self
+                        .cutile_elementwise
+                        .gelu_mul_device_scratch(
+                            &Self::g4_flat(&inp_gate),
+                            &inp_slice,
+                            seq_len,
+                            ple,
+                            e,
+                            stream,
+                        )
+                        .expect("gemma-4 GPU: PLE GeGLU failed");
+                    *e = Some(out.clone());
+                    out
+                };
+                let ple_out = self.g4_gemm_ple(
+                    &self.g4_gemm_in(&g, ple, seq_len, &format!("{p}.ple.proj.weight")),
+                    &format!("{p}.ple.proj.weight"),
+                    seq_len,
+                );
+                let ple_padded = self.g4_pad_rows(&ple_out, h, self.h_pad, seq_len);
+                let ple_normed = self
+                    .cutile_rmsnorm
+                    .forward_device_fused_scratch(
+                        stream,
+                        ple_padded,
+                        self.norm_weights
+                            .get(&format!("{p}.ple.post_norm.weight"))
+                            .unwrap(),
+                        seq_len,
+                        h,
+                        self.h_pad,
+                        eps,
+                        &mut self.prefill_attn_post_norm_scratch.borrow_mut(),
+                    )
+                    .expect("gemma-4 GPU: PLE post norm failed");
+                hidden_dev = {
+                    let mut bufs = g4s.add_bufs.borrow_mut();
+                    let e = bufs.entry(seq_len * self.h_pad).or_insert(None);
+                    self.add_device_scratch(&hidden_dev, &Self::g4_flat(&ple_normed), seq_len * self.h_pad, e)
+                };
+            }
+
+            // -- layer_output_scale ----------------------------------------------
+            if let Some(s) = g4s.layer_output_scales[layer] {
+                let buf = self.g4_take_buf(&g4s.scale_buf, seq_len * self.h_pad);
+                let buf = tempura_kernels::cutile_elementwise::scale_dev(
+                    &hidden_dev,
+                    buf,
+                    seq_len * self.h_pad,
+                    s,
+                    stream,
+                )
+                .expect("gemma-4 GPU: layer_output_scale failed");
+                *g4s.scale_buf.borrow_mut() = Some(buf.clone());
+                hidden_dev = buf;
+            }
+        }
+
+        // --- final norm + lm_head (+ softcap in download_logits) -------------
+        let last_dev: Arc<Tensor<f32>> = if seq_len == 1 {
+            hidden_dev.clone()
+        } else {
+            // D->D copy of the last token's hidden row (the generic path's
+            // prefill_last_row buffer, same contract).
+            let last_flat: Arc<Tensor<f32>> = {
+                let mut lr = self.prefill_last_row.borrow_mut();
+                match lr.take() {
+                    Some(arc) => match Arc::try_unwrap(arc) {
+                        Ok(tensor) => Arc::new(
+                            tensor
+                                .reshape(&[self.h_pad])
+                                .expect("gemma-4: last-row reshape failed"),
+                        ),
+                        Err(arc_back) => {
+                            *lr = Some(arc_back);
+                            Arc::new(
+                                api::zeros::<f32>(&[self.h_pad])
+                                    .sync_on(stream)
+                                    .expect("gemma-4: last-row fallback alloc failed"),
+                            )
+                        }
+                    },
+                    None => Arc::new(
+                        api::zeros::<f32>(&[self.h_pad])
+                            .sync_on(stream)
+                            .expect("gemma-4: last-row first alloc failed"),
+                    ),
+                }
+            };
+            *self.prefill_last_row.borrow_mut() = Some(last_flat.clone());
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    last_flat.device_pointer().cu_deviceptr(),
+                    hidden_dev.device_pointer().cu_deviceptr()
+                        + (((seq_len - 1) * self.h_pad) as u64 * 4),
+                    self.h_pad,
+                    stream,
+                )
+                .expect("gemma-4: last-row D->D copy failed");
+            }
+            last_flat
+        };
+        let last_normed = self
+            .cutile_rmsnorm
+            .forward_device_fused_scratch(
+                stream,
+                last_dev,
+                self.norm_weights.get("model.norm.weight").unwrap(),
+                1,
+                h,
+                self.h_pad,
+                eps,
+                &mut self.final_norm_scratch.borrow_mut(),
+            )
+            .expect("gemma-4 GPU: final norm failed");
+        let logits_dev = self.lm_head_gemm(&last_normed, 1, SLOT_LOGITS);
+        self.download_logits(&logits_dev)
+    }
+
+    /// PLE GEMMs bypass the decode slot pool: their n (ple_total / ple)
+    /// does not match any slot's design capacity, and the f32
+    /// coalesced-into path requires an EXACTLY [n] out tensor -- a shared
+    /// slot drains on every failed submit (found on the E2B decode path:
+    /// per_layer_model_proj n=8960 vs SLOT_GATE 12288). m>1 never touches
+    /// the slot pool (mmq/nograph or the allocating tiled GEMM).
+    fn g4_gemm_ple(&self, a: &Arc<Tensor<f32>>, name: &str, m: usize) -> Arc<Tensor<f32>> {
+        if m > 1 {
+            return self.gemm_any_d2d_slot(a, name, m, SLOT_GATE);
+        }
+        if self.device_weights.contains_key(name) {
+            return self.gemm_d2d(a, name, 1);
+        }
+        if self.device_weights_q4k.contains_key(name) {
+            return self.gemm_q4k_d2d(a, name);
+        }
+        if self.device_weights_q6k.contains_key(name) {
+            return self.gemm_q6k_d2d(a, name);
+        }
+        if self.device_weights_q2.contains_key(name) {
+            return self.gemm_q2_d2d(a, name);
+        }
+        self.gemm_any_d2d_slot(a, name, 1, SLOT_GATE)
+    }
+
+    /// Rank-1 view of a device tensor (the elementwise kernels partition
+    /// flat inputs; rmsnorm/GEMM outputs may carry a 2D runtime shape).
+    fn g4_flat(t: &Arc<Tensor<f32>>) -> Arc<Tensor<f32>> {
+        let n = t.size();
+        if n == 0 {
+            return t.clone();
+        }
+        t.clone()
+            .reshape(&[n])
+            .expect("gemma-4 GPU: flat reshape failed")
+            .into()
+    }
+
+    /// Per-head RMSNorm over a flat [m * num_heads * head_dim] tensor via
+    /// the fused block-rmsnorm (blocks = m*num_heads, B = head_dim).
+    fn g4_head_norm(        &self,
+        x: &Arc<Tensor<f32>>,
+        weight_name: &str,
+        m: usize,
+        num_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        scratch: &RefCell<RmsnormScratch>,
+    ) -> Arc<Tensor<f32>> {
+        let w = self
+            .norm_weights
+            .get(weight_name)
+            .unwrap_or_else(|| panic!("gemma-4 GPU: norm weight {weight_name} missing"));
+        self.cutile_rmsnorm
+            .forward_device_fused_scratch(
+                self.matmul.stream(),
+                Self::g4_flat(x),
+                w,
+                m * num_heads,
+                head_dim,
+                head_dim,
+                eps,
+                &mut scratch.borrow_mut(),
+            )
+            .expect("gemma-4 GPU: head norm failed")
+    }
+
+    /// Whether any quantized/f32 source holds `name` (the v_proj presence
+    /// check -- see the CPU round's use_alternative_attention bug).
+    fn g4_has_tensor(&self, name: &str) -> bool {
+        self.device_weights.contains_key(name)
+            || self.device_weights_q4k.contains_key(name)
+            || self.device_weights_q6k.contains_key(name)
+            || self.device_weights_q2.contains_key(name)
+            || self.device_weights_mxfp4_tiled.contains_key(name)
+    }
+
+    /// Reclaim a G4 staging buffer or allocate a fresh zeroed one of `n`
+    /// elements (the down_proj_pad pattern).
+    fn g4_take_buf(
+        &self,
+        cell: &RefCell<Option<Arc<Tensor<f32>>>>,
+        n: usize,
+    ) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
+        cell.borrow_mut()
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .filter(|t| t.size() == n)
+            .map(Arc::new)
+            .unwrap_or_else(|| {
+                Arc::new(
+                    api::zeros::<f32>(&[n])
+                        .sync_on(stream)
+                        .expect("gemma-4 GPU: staging alloc failed"),
+                )
+            })
+    }
+
+    /// Row pad [m, valid] -> [m, pad] via a keyed pre-zeroed buffer (the
+    /// pad_rows_device pattern, keyed (m, pad) for the per-layer widths).
+    fn g4_pad_rows(
+        &self,
+        src: &Arc<Tensor<f32>>,
+        valid_cols: usize,
+        pad_cols: usize,
+        m: usize,
+    ) -> Arc<Tensor<f32>> {
+        if pad_cols == valid_cols {
+            return src.clone();
+        }
+        let stream = self.matmul.stream();
+        let g4s = self.g4.as_ref().unwrap();
+        let padded: Arc<Tensor<f32>> = {
+            let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(m, pad_cols)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[m * pad_cols])
+                            .sync_on(stream)
+                            .expect("gemma-4 GPU: pad alloc failed"),
+                    );
+                    bufs.insert((m, pad_cols), buf.clone());
+                    buf
+                }
+            }
+        };
+        let src_base = src.device_pointer().cu_deviceptr();
+        let dst_base = padded.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * valid_cols * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * pad_cols * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, valid_cols, stream)
+                    .expect("gemma-4 GPU: pad D->D failed");
+            }
+        }
+        padded
+    }
+
+    /// Normalize a GEMM input for the gemma-4 loop to rank-2 [m, width]:
+    /// f32 weights run at their padded k_pad (zero columns appended);
+    /// quantized weights (Q4K/Q6K mmq/batch paths) want the COMPACT k
+    /// (a.size() == m*k exactly) -- strided activations (e.g. the
+    /// non-pow2-h [m, h_pad] rmsnorm output) are row-compacted or padded
+    /// to match.  m=1: [1, next_pow2(k)] (the gemv reshape contract; the
+    /// valid prefix + zero pad makes the wider read exact).
+    fn g4_gemm_in(
+        &self,
+        t: &Arc<Tensor<f32>>,
+        k: usize,
+        m: usize,
+        weight_name: &str,
+    ) -> Arc<Tensor<f32>> {
+        if m == 1 {
+            let cols = next_pow2(k);
+            let n = t.size();
+            if n >= cols {
+                return t
+                    .clone()
+                    .reshape(&[1, n])
+                    .expect("gemma-4 GPU: gemv input reshape failed")
+                    .into();
+            }
+            let stream = self.matmul.stream();
+            let g4s = self.g4.as_ref().unwrap();
+            let padded: Arc<Tensor<f32>> = {
+                let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
+                match bufs.get(&(1, cols)) {
+                    Some(buf) => buf.clone(),
+                    None => {
+                        let buf = Arc::new(
+                            api::zeros::<f32>(&[1, cols])
+                                .sync_on(stream)
+                                .expect("gemma-4 GPU: gemv pad alloc failed"),
+                        );
+                        bufs.insert((1, cols), buf.clone());
+                        buf
+                    }
+                }
+            };
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    padded.device_pointer().cu_deviceptr(),
+                    t.device_pointer().cu_deviceptr(),
+                    n,
+                    stream,
+                )
+                .expect("gemma-4 GPU: gemv pad D->D failed");
+            }
+            return padded;
+        }
+        // m > 1: target row width.
+        let width = match self.device_weights.get(weight_name) {
+            Some(dw) => dw.k_pad,
+            None => k,
+        };
+        let cur = t.size() / m;
+        if cur == width {
+            return t
+                .clone()
+                .reshape(&[m, width])
+                .expect("gemma-4 GPU: gemm input reshape failed")
+                .into();
+        }
+        // Row-wise copy (compact when cur > width, zero-pad when cur <
+        // width) into a keyed [m, width] buffer.
+        let stream = self.matmul.stream();
+        let g4s = self.g4.as_ref().unwrap();
+        let dst: Arc<Tensor<f32>> = {
+            let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(m, width)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[m, width])
+                            .sync_on(stream)
+                            .expect("gemma-4 GPU: gemm row-copy alloc failed"),
+                    );
+                    bufs.insert((m, width), buf.clone());
+                    buf
+                }
+            }
+        };
+        let copy_cols = cur.min(width);
+        let src_base = t.device_pointer().cu_deviceptr();
+        let dst_base = dst.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * cur * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * width * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, copy_cols, stream)
+                    .expect("gemma-4 GPU: gemm row-copy D->D failed");
+            }
+        }
+        dst
+    }
+
     pub fn forward(
         &self,
         position: usize,
@@ -8548,6 +9822,13 @@ impl CutileGpuModel {
         gpu_kv_cache: &mut CutileKvCache,
     ) -> Vec<f32> {
         let cfg = &self.config;
+        // Gemma-4: dedicated per-layer-shaped path (dual head dims, SWA
+        // windows, KV-shared layers, PLE, partial rope). No CUDA graphs,
+        // no oxide decode-attn, no batch fast paths in v1 -- eager
+        // device-to-device, decode included (m=1 runs the same loop).
+        if cfg.gemma4.is_some() {
+            return self.forward_gemma4(position, token_ids, qweights, gpu_kv_cache);
+        }
         let h = cfg.hidden_size;
         let n_heads = cfg.num_attention_heads;
         let n_kv_heads = cfg.num_kv_heads;
@@ -8883,7 +10164,7 @@ impl CutileGpuModel {
                     let qr = self
                         .cutile_rope
                         .forward_device_scratch(
-                            &q_dev,
+                            &Self::g4_flat(&q_dev),
                             &positions,
                             seq_len,
                             n_heads,
@@ -8896,7 +10177,7 @@ impl CutileGpuModel {
                     let kr = self
                         .cutile_rope
                         .forward_device_scratch(
-                            &k_dev,
+                            &Self::g4_flat(&k_dev),
                             &positions,
                             seq_len,
                             n_kv_heads,
@@ -9019,6 +10300,7 @@ impl CutileGpuModel {
                                     scale,
                                     self.matmul.stream(),
                                     &mut self.prefill_attn_scratch.borrow_mut(),
+                                    None,
                                 )
                                 .expect("CutileGpuModel: GPU paged prefill attention failed"),
                             crate::cutile_kv_cache::PagedAttnViews::F16(k_pool, v_pool) => self
@@ -12525,6 +13807,31 @@ impl CutileGpuModel {
         let m = token_ids.len();
         if m == 0 {
             return vec![];
+        }
+
+        // Gemma-4 v1: no batch fast paths (graphs, ragged batches) -- run
+        // each row through the single-sequence gemma-4 forward.
+        // Composition-invariant by construction (every row takes the same
+        // path regardless of m); correctness-first, perf follow-up.
+        if self.config.gemma4.is_some() {
+            return (0..m)
+                .map(|r| {
+                    let logits =
+                        self.forward(positions[r] as usize, &[token_ids[r]], qweights, &mut kv_caches[r]);
+                    kv_caches[r].advance(1);
+                    if greedy[r] {
+                        let arg = logits
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                            .map(|(i, _)| i as u32)
+                            .unwrap_or(0);
+                        crate::model::BatchDecodeOutput::Token(arg)
+                    } else {
+                        crate::model::BatchDecodeOutput::Logits(logits)
+                    }
+                })
+                .collect();
         }
 
         // NOTE: no m==1 special case.  Routing a lone sequence through
