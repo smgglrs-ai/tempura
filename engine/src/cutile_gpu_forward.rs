@@ -8902,6 +8902,15 @@ impl CutileGpuModel {
                 &mut self.final_norm_scratch.borrow_mut(),
             )
             .expect("forward_hybrid: final RMSNorm failed");
+        // Flatten [1, h_pad] -> [h_pad]: the m=1 f32 GEMV consumes rank-1
+        // decode activations (found via the Bonsai 4B probe: final normed
+        // rows matched the CPU bit-close while the lm_head logits
+        // decorrelated -- the rank-2 operand is misread in the GEMV).
+        let normed_last: Arc<Tensor<f32>> = normed_last
+            .clone()
+            .reshape(&[self.h_pad])
+            .expect("forward_hybrid: final-norm flatten")
+            .into();
         let logits_dev = self.lm_head_gemm(&normed_last, 1, SLOT_LOGITS);
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
