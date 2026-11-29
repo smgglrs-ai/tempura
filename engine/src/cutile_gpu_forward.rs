@@ -11412,12 +11412,15 @@ impl CutileGpuModel {
             // gather the expert's token rows [n_e, h_pad]
             let x_e = {
                 let n = n_e * h_pad;
+                // exact size: cutile infers the launch grid from the dst
+                // partition (realloc on expert row-count changes; the
+                // churn is a recorded perf follow-up)
                 let buf = ms
                     .moe_x_buf
                     .borrow_mut()
                     .take()
                     .and_then(|arc| Arc::try_unwrap(arc).ok())
-                    .filter(|t| t.size() >= n)
+                    .filter(|t| t.size() == n)
                     .map(Arc::new)
                     .unwrap_or_else(|| {
                         Arc::new(
