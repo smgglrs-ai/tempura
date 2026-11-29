@@ -2429,6 +2429,18 @@ impl CutileGpuModel {
         // f32 dequant path.
         try_proj("lm_head.weight".to_string(), vocab, h)?;
 
+        // TEMPURA_NO_MXFP4=1 skips MXFP4 tiling of the Q4K/BF16 projections so
+        // the batch decode graph dispatches the original Q4K/Q6K GEMV kernels
+        // instead of the MXFP4 tensor-core path -- numerical bisect switch for
+        // the batch pipeline (TEMPURA_NO_OXIDE_ATTN pattern). The tiled map
+        // stays empty and every dispatch site falls back naturally.
+        let mxfp4_tiling_disabled = std::env::var("TEMPURA_NO_MXFP4")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if mxfp4_tiling_disabled {
+            eprintln!("[mxfp4] tiled upload disabled (TEMPURA_NO_MXFP4=1)");
+        }
+
         // -- Gemma-4 upload: per-layer shapes + the PLE/extra-norm set ----
         // Every projection carries its own (n, k) -- dual head dims
         // (SWA/FULL), per-layer FFN widths, KV-shared layers carry no K/V --
@@ -2523,18 +2535,6 @@ impl CutileGpuModel {
         } else
         // -- standard (Llama-shaped) upload loop -----------------------------
         {
-        // TEMPURA_NO_MXFP4=1 skips MXFP4 tiling of the Q4K/BF16 projections so
-        // the batch decode graph dispatches the original Q4K/Q6K GEMV kernels
-        // instead of the MXFP4 tensor-core path -- numerical bisect switch for
-        // the batch pipeline (TEMPURA_NO_OXIDE_ATTN pattern). The tiled map
-        // stays empty and every dispatch site falls back naturally.
-        let mxfp4_tiling_disabled = std::env::var("TEMPURA_NO_MXFP4")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        if mxfp4_tiling_disabled {
-            eprintln!("[mxfp4] tiled upload disabled (TEMPURA_NO_MXFP4=1)");
-        }
-
         for layer in 0..config.num_layers {
             let p = format!("model.layers.{layer}");
 
