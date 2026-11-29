@@ -2836,9 +2836,13 @@ impl CutileGpuModel {
             //    the MoE expert/shared sets, and the Q8_0 down-projections
             //    re-encoded as Q6K with zero-padded K (no GPU format takes
             //    k=1408 natively).  No MXFP4 tiling (correctness-first).
+            //
+            //    try_proj mutably borrows the upload maps for the whole
+            //    layer loop, so every non-try_proj upload (per-head f32
+            //    k_b, native-Q4K v_b slices, requantized expert downs,
+            //    routers) is COLLECTED here and applied after the loop.
             let ds = config.deepseek_moe;
             let kv_lora = mlax.kv_lora_rank;
-            let rope_d = mlax.qk_rope_head_dim;
             let nope_d = mlax.qk_nope_head_dim;
             let v_head_d = mlax.v_head_dim;
             let q_head_d = mlax.q_head_dim;
@@ -2846,10 +2850,15 @@ impl CutileGpuModel {
             let q_dim_m = n_heads * q_head_d;
             let vo_dim = n_heads * v_head_d;
             let e_inter = ds.map(|d| d.expert_intermediate_size).unwrap_or(0);
-            let s_inter = ds.map(|d| d.n_shared_experts * d.expert_intermediate_size).unwrap_or(0);
+            let s_inter =
+                ds.map(|d| d.n_shared_experts * d.expert_intermediate_size).unwrap_or(0);
             // Q6K-padded K for the expert down-projections (k=1408 ->
             // 1536 on V2-Lite: Q4K/Q6K blocks are 256-wide).
             let e_inter_q6k = e_inter.div_ceil(Q6K_QK) * Q6K_QK;
+
+            let mut pend_f32: Vec<(String, Vec<f32>, usize, usize)> = Vec::new();
+            let mut pend_q4k: Vec<(String, Vec<u8>, usize, usize)> = Vec::new();
+            let mut pend_q6k: Vec<(String, Vec<f32>, usize, usize, usize)> = Vec::new();
 
             for layer in 0..config.num_layers {
                 let p = format!("model.layers.{layer}");
@@ -2860,100 +2869,93 @@ impl CutileGpuModel {
                 // -- attention projections ------------------------------------
                 if mlax.q_lora_rank > 0 {
                     try_proj(format!("{p}.self_attn.q_a_proj.weight"), mlax.q_lora_rank, h)?;
-                    try_proj(format!("{p}.self_attn.q_b_proj.weight"), q_dim_m, mlax.q_lora_rank)?;
+                    try_proj(
+                        format!("{p}.self_attn.q_b_proj.weight"),
+                        q_dim_m,
+                        mlax.q_lora_rank,
+                    )?;
                 } else {
                     try_proj(format!("{p}.self_attn.q_proj.weight"), q_dim_m, h)?;
                 }
                 try_proj(format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), cache_d, h)?;
                 try_proj(format!("{p}.self_attn.o_proj.weight"), h, vo_dim)?;
 
-                // k_b per head: Q5_0 (ne0=128 is not QK4K-divisible) ->
-                // f32 dequant, [kv_lora][nope] matmul_bt layout per head.
+                // k_b per head: Q5_0 (ne0=nope is not QK4K-divisible) or
+                // f32 -> f32 dequant, [kv_lora][nope] matmul_bt per head.
                 let kb_name = format!("{p}.self_attn.k_b_proj.weight");
-                if let Some((dtype, bytes)) = qw.get_typed(&kb_name) {
-                    let w = tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                        dtype, bytes, n_heads * kv_lora * nope_d,
-                    );
-                    let hb = w.len() / n_heads;
-                    for hd in 0..n_heads {
-                        let name = format!("{kb_name}.h{hd}");
-                        Self::upload(
-                            &matmul,
-                            &mut dw,
-                            &name,
-                            &w[hd * hb..(hd + 1) * hb],
-                            kv_lora,
-                            nope_d,
-                        )?;
-                    }
-                } else if let Some(w) = qw.get_f32(&kb_name) {
-                    let hb = w.len() / n_heads;
-                    for hd in 0..n_heads {
-                        let name = format!("{kb_name}.h{hd}");
-                        Self::upload(
-                            &matmul,
-                            &mut dw,
-                            &name,
-                            &w[hd * hb..(hd + 1) * hb],
-                            kv_lora,
-                            nope_d,
-                        )?;
-                    }
+                let kb_f32: Option<Vec<f32>> = if let Some((dtype, bytes)) =
+                    qw.get_typed(&kb_name)
+                {
+                    Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                        dtype,
+                        bytes,
+                        n_heads * kv_lora * nope_d,
+                    ))
                 } else {
-                    return Err(tempura_kernels::KernelError::InvalidConfig(format!(
-                        "MLA upload: {kb_name} not found"
-                    )));
+                    qw.get_f32(&kb_name).map(|w| w.to_vec())
+                };
+                match kb_f32 {
+                    Some(w) => {
+                        let hb = w.len() / n_heads;
+                        for hd in 0..n_heads {
+                            pend_f32.push((
+                                format!("{kb_name}.h{hd}"),
+                                w[hd * hb..(hd + 1) * hb].to_vec(),
+                                kv_lora,
+                                nope_d,
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                            "MLA upload: {kb_name} not found"
+                        )));
+                    }
                 }
 
                 // v_b per head: native Q4_K blob slices (per head
-                // [v_head][kv_lora], k=512 QK4K-divisible) when the mmap
-                // blob is Q4K; f32 fallback otherwise.
+                // [v_head][kv_lora], k=kv_lora QK4K-divisible on
+                // V2-Lite) when the blob is Q4K; f32 fallback otherwise.
                 let vb_name = format!("{p}.self_attn.v_b_proj.weight");
                 if let Some(bytes) = qw.get_q4k(&vb_name) {
                     let hb = bytes.len() / n_heads;
                     for hd in 0..n_heads {
-                        Self::upload_q4k_bytes(
-                            matmul.stream(),
-                            &mut dw_q4k,
-                            &format!("{vb_name}.h{hd}"),
-                            &bytes[hd * hb..(hd + 1) * hb],
+                        pend_q4k.push((
+                            format!("{vb_name}.h{hd}"),
+                            bytes[hd * hb..(hd + 1) * hb].to_vec(),
                             v_head_d,
                             kv_lora,
-                        )?;
-                    }
-                } else if let Some((dtype, bytes)) = qw.get_typed(&vb_name) {
-                    let w = tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                        dtype,
-                        bytes,
-                        n_heads * v_head_d * kv_lora,
-                    );
-                    let hb = w.len() / n_heads;
-                    for hd in 0..n_heads {
-                        Self::upload(
-                            &matmul,
-                            &mut dw,
-                            &format!("{vb_name}.h{hd}"),
-                            &w[hd * hb..(hd + 1) * hb],
-                            v_head_d,
-                            kv_lora,
-                        )?;
-                    }
-                } else if let Some(w) = qw.get_f32(&vb_name) {
-                    let hb = w.len() / n_heads;
-                    for hd in 0..n_heads {
-                        Self::upload(
-                            &matmul,
-                            &mut dw,
-                            &format!("{vb_name}.h{hd}"),
-                            &w[hd * hb..(hd + 1) * hb],
-                            v_head_d,
-                            kv_lora,
-                        )?;
+                        ));
                     }
                 } else {
-                    return Err(tempura_kernels::KernelError::InvalidConfig(format!(
-                        "MLA upload: {vb_name} not found"
-                    )));
+                    let vb_f32: Option<Vec<f32>> =
+                        if let Some((dtype, bytes)) = qw.get_typed(&vb_name) {
+                            Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                                dtype,
+                                bytes,
+                                n_heads * v_head_d * kv_lora,
+                            ))
+                        } else {
+                            qw.get_f32(&vb_name).map(|w| w.to_vec())
+                        };
+                    match vb_f32 {
+                        Some(w) => {
+                            let hb = w.len() / n_heads;
+                            for hd in 0..n_heads {
+                                pend_f32.push((
+                                    format!("{vb_name}.h{hd}"),
+                                    w[hd * hb..(hd + 1) * hb].to_vec(),
+                                    v_head_d,
+                                    kv_lora,
+                                ));
+                            }
+                        }
+                        None => {
+                            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                                "MLA upload: {vb_name} not found"
+                            )));
+                        }
+                    }
                 }
 
                 // -- norms ------------------------------------------------------
@@ -2961,11 +2963,22 @@ impl CutileGpuModel {
                     ("input_layernorm", h, h_pad),
                     ("post_attention_layernorm", h, h_pad),
                     ("self_attn.kv_a_layernorm", kv_lora, kv_lora),
-                    ("self_attn.q_a_layernorm", mlax.q_lora_rank.max(1), mlax.q_lora_rank.max(1)),
+                    (
+                        "self_attn.q_a_layernorm",
+                        mlax.q_lora_rank.max(1),
+                        mlax.q_lora_rank.max(1),
+                    ),
                 ] {
                     let name = format!("{p}.{suffix}.weight");
                     if let Some(w) = qw.get_f32(&name) {
-                        Self::upload_norm_weight(matmul.stream(), &mut nw, &name, w, len, pad)?;
+                        Self::upload_norm_weight(
+                            matmul.stream(),
+                            &mut nw,
+                            &name,
+                            w,
+                            len,
+                            pad,
+                        )?;
                     }
                 }
 
@@ -2977,51 +2990,38 @@ impl CutileGpuModel {
                     // V2-Lite: 10944 % 256 != 0) -> f32 dequant.
                     let down = format!("{p}.mlp.down_proj.weight");
                     if qw.get_q4k(&down).is_none() {
-                        let (w, n, k) = if let Some((dtype, bytes)) = qw.get_typed(&down) {
-                            (
-                                tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                        let w: Option<Vec<f32>> =
+                            if let Some((dtype, bytes)) = qw.get_typed(&down) {
+                                Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
                                     dtype, bytes, h * inter,
-                                ),
-                                h,
-                                inter,
-                            )
-                        } else if let Some(w) = qw.get_f32(&down) {
-                            (w.to_vec(), h, inter)
-                        } else {
-                            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
-                                "MLA upload: {down} not found"
-                            )));
-                        };
-                        Self::upload(&matmul, &mut dw, &down, &w, n, k)?;
+                                ))
+                            } else {
+                                qw.get_f32(&down).map(|w| w.to_vec())
+                            };
+                        match w {
+                            Some(w) => pend_f32.push((down, w, h, inter)),
+                            None => {
+                                return Err(tempura_kernels::KernelError::InvalidConfig(
+                                    format!("MLA upload: {down} not found"),
+                                ));
+                            }
+                        }
                     } else {
                         try_proj(down, h, inter)?;
                     }
                 } else {
                     // router (f32) + experts + shared experts
                     let router = format!("{p}.mlp.gate.weight");
-                    if let Some(w) = qw.get_f32(&router) {
-                        let tensor: Arc<Tensor<f32>> =
-                            api::copy_host_vec_to_device(&Arc::new(w.to_vec()))
-                                .sync_on(matmul.stream())
-                                .map_err(|e| {
-                                    tempura_kernels::KernelError::InvalidConfig(e.to_string())
-                                })?
-                                .into();
-                        let k_pad = next_pow2(h.div_ceil(BK) * BK);
-                        let n = w.len() / h;
-                        dw.insert(
-                            router,
-                            DeviceWeight {
-                                tensor,
-                                n,
-                                k_raw: h,
-                                k_pad,
-                            },
-                        );
-                    } else {
-                        return Err(tempura_kernels::KernelError::InvalidConfig(format!(
-                            "MLA upload: {router} not found"
-                        )));
+                    match qw.get_f32(&router) {
+                        Some(w) => {
+                            let n = w.len() / h;
+                            pend_f32.push((router, w.to_vec(), n, h));
+                        }
+                        None => {
+                            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                                "MLA upload: {router} not found"
+                            )));
+                        }
                     }
                     for e in 0..config.n_experts {
                         let ep = format!("{p}.mlp.experts.{e}");
@@ -3037,33 +3037,18 @@ impl CutileGpuModel {
                         // 256-divisible models) upload raw.
                         let down = format!("{ep}.down_proj.weight");
                         if let Some(bytes) = qw.get_q4k(&down) {
-                            let k_from_bytes = bytes.len() / (h * Q4K_BLOCK_BYTES)
-                                * Q4K_BLOCK_SIZE;
-                            Self::upload_q4k_bytes(
-                                matmul.stream(),
-                                &mut dw_q4k,
-                                &down,
-                                bytes,
-                                h,
-                                k_from_bytes,
-                            )?;
+                            let k_from_bytes =
+                                bytes.len() / (h * Q4K_BLOCK_BYTES) * Q4K_BLOCK_SIZE;
+                            pend_q4k.push((down, bytes.to_vec(), h, k_from_bytes));
                         } else if let Some(w) = qw.get_f32(&down) {
-                            Self::upload(&matmul, &mut dw, &down, w, h, e_inter)?;
+                            pend_f32.push((down, w.to_vec(), h, e_inter));
                         } else if let Some((dtype, bytes)) = qw.get_typed(&down) {
                             let w = tempura_kernels::ggml::dequantize::dequantize_to_f32(
                                 dtype,
                                 bytes,
                                 h * e_inter,
                             );
-                            Self::upload_q6k_requant_padded(
-                                matmul.stream(),
-                                &mut dw_q6k,
-                                &down,
-                                &w,
-                                h,
-                                e_inter,
-                                e_inter_q6k,
-                            )?;
+                            pend_q6k.push((down, w, h, e_inter, e_inter_q6k));
                         } else {
                             return Err(tempura_kernels::KernelError::InvalidConfig(format!(
                                 "MLA upload: {down} not found"
@@ -3071,11 +3056,43 @@ impl CutileGpuModel {
                         }
                     }
                     if s_inter > 0 {
-                        try_proj(format!("{p}.mlp.shared_experts.gate_proj.weight"), s_inter, h)?;
-                        try_proj(format!("{p}.mlp.shared_experts.up_proj.weight"), s_inter, h)?;
-                        try_proj(format!("{p}.mlp.shared_experts.down_proj.weight"), h, s_inter)?;
+                        try_proj(
+                            format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                            s_inter,
+                            h,
+                        )?;
+                        try_proj(
+                            format!("{p}.mlp.shared_experts.up_proj.weight"),
+                            s_inter,
+                            h,
+                        )?;
+                        try_proj(
+                            format!("{p}.mlp.shared_experts.down_proj.weight"),
+                            h,
+                            s_inter,
+                        )?;
                     }
                 }
+            }
+
+            // Apply the collected direct uploads (the try_proj closure's
+            // mutable borrows ended with the loop).
+            for (name, w, n, k) in pend_f32 {
+                Self::upload(&matmul, &mut dw, &name, &w, n, k)?;
+            }
+            for (name, bytes, n, k) in pend_q4k {
+                Self::upload_q4k_bytes(matmul.stream(), &mut dw_q4k, &name, &bytes, n, k)?;
+            }
+            for (name, w, n, k, k_store) in pend_q6k {
+                Self::upload_q6k_requant_padded(
+                    matmul.stream(),
+                    &mut dw_q6k,
+                    &name,
+                    &w,
+                    n,
+                    k,
+                    k_store,
+                )?;
             }
 
             // Tied lm_head (no output.weight in the GGUF): upload the
