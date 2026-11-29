@@ -5380,7 +5380,6 @@ impl CutileGpuModel {
         };
 
         if let Some(tensor) = maybe_tensor {
-        if let Some(tensor) = maybe_tensor {
             if let Some(oxide) = &self.oxide_q4k_gemv {
                 if let Ok(result) =
                     unsafe { oxide.submit_d2d_into(&a_flat, &dw.tensor, tensor, dw.n, dw.k_blocks) }
