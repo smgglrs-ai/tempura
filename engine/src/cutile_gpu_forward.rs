@@ -10963,6 +10963,24 @@ impl CutileGpuModel {
                 kv_lora,
                 &ms.latent_norm,
             );
+            if std::env::var("TEMPURA_MLA_DUMP").is_ok() && layer == 0 {
+                let kp = self.download_device_tensor(&Self::mla_flat(&k_pe));
+                std::fs::write(
+                    "/tmp/mla-dump-k_pe_pre.gpu.bin",
+                    kp.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                )
+                .unwrap();
+                std::fs::write(
+                    "/tmp/mla-dump-cos_pos.gpu.bin",
+                    cos_pos.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                )
+                .unwrap();
+                std::fs::write(
+                    "/tmp/mla-dump-sin_pos.gpu.bin",
+                    sin_pos.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                )
+                .unwrap();
+            }
             let k_pe_rot = self
                 .cutile_rope
                 .forward_device_scratch_custom(
@@ -11006,6 +11024,14 @@ impl CutileGpuModel {
             )
             .expect("MLA GPU: k_pe scatter failed");
             *ms.k_pad_buf.borrow_mut() = Some(k_pad.clone());
+            if std::env::var("TEMPURA_MLA_DUMP").is_ok() && layer == 0 {
+                let kp = self.download_device_tensor(&Self::mla_flat(&k_pe_rot));
+                std::fs::write(
+                    "/tmp/mla-dump-k_pe_post.gpu.bin",
+                    kp.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                )
+                .unwrap();
+            }
 
             // -- q rope over the per-head rope portions ----------------------
             let q_pe = {
