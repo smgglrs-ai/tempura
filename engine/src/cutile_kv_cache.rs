@@ -1587,7 +1587,8 @@ mod tests {
     fn make_stream() -> Arc<Stream> {
         use cuda_core::Device;
         let dev = Device::new(0).expect("no CUDA device");
-        dev.new_stream().expect("stream creation failed")
+        let ctx = dev.primary_context().expect("primary context failed");
+        ctx.new_stream().expect("stream creation failed")
     }
 
     #[test]
@@ -1725,8 +1726,18 @@ mod tests {
         unsafe {
             stream.synchronize().unwrap();
         }
-        let k_gpu: Vec<f32> = cache.k_device(0).to_host_vec().sync_on(&stream).unwrap();
-        let v_gpu: Vec<f32> = cache.v_device(0).to_host_vec().sync_on(&stream).unwrap();
+        let k_gpu: Vec<f32> = cache
+            .k_device(0)
+            .expect("k_device")
+            .to_host_vec()
+            .sync_on(&stream)
+            .unwrap();
+        let v_gpu: Vec<f32> = cache
+            .v_device(0)
+            .expect("v_device")
+            .to_host_vec()
+            .sync_on(&stream)
+            .unwrap();
         for i in 0..kv_dim {
             assert!(
                 (k_gpu[i] - k_vals[i]).abs() < 1e-5,
