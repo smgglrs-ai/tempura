@@ -5127,7 +5127,10 @@ impl CutileGpuModel {
                         None
                     }
                 },
-                None => None,
+                None => {
+                    eprintln!("[slot-trace] empty take slot {slot}");
+                    None
+                }
             }
         };
 
@@ -5221,7 +5224,10 @@ impl CutileGpuModel {
                         None
                     }
                 },
-                None => None,
+                None => {
+                    eprintln!("[slot-trace] empty take slot {slot}");
+                    None
+                }
             }
         };
 
@@ -5401,7 +5407,10 @@ impl CutileGpuModel {
                         None
                     }
                 },
-                None => None,
+                None => {
+                    eprintln!("[slot-trace] empty take slot {slot}");
+                    None
+                }
             }
         };
 
