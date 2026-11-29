@@ -405,84 +405,34 @@ fn dequant_q8_0(data: &[u8], num_elements: usize) -> Vec<f32> {
 }
 
 fn dequant_q5_0(data: &[u8], num_elements: usize) -> Vec<f32> {
+    // ggml block_q5_0: ggml_half d + uint8 qh[4] + uint8 qs[16]
+    // (ggml-common.h). Elements 0..15 come from the LOW nibbles of qs,
+    // 16..31 from the HIGH nibbles; element i takes qh bit i. The old
+    // interleaved nibble order silently scrambled every element (found via
+    // DeepSeek-V2-Lite attn_k_b, Q5_0, vs gguf-py/llama.cpp).
     let num_blocks = num_elements / 32;
-    // ggml block_q5_0: ggml_half d + uint8 q[16] (low nibbles) + uint8 qh[4]
-    // (high bits) -- the qh field comes AFTER the nibbles (found via
-    // DeepSeek-V2-Lite k_b, Q5_0, diverging from gguf-py/llama.cpp on every
-    // element; the old order read qh from bytes [2..6) -- scrambled values)
     let block_size = 22;
     let mut output = Vec::with_capacity(num_elements);
 
     for b in 0..num_blocks {
         let bs = b * block_size;
         let scale = f16_to_f32(u16::from_le_bytes([data[bs], data[bs + 1]]));
-        let high_bits =
-            u32::from_le_bytes([data[bs + 18], data[bs + 19], data[bs + 20], data[bs + 21]]);
-
-        for j in 0..32 {
-            let byte_idx = bs + 2 + j / 2;
-            let nibble = if j % 2 == 0 {
-                data[byte_idx] & 0x0F
-            } else {
-                data[byte_idx] >> 4
-            };
-            // qh bit mapping (ggml): element 2j -> bit j, element 2j+1 ->
-            // bit j+16 -- NOT bit-per-element
-            let bit = if j % 2 == 0 { j / 2 } else { j / 2 + 16 };
-            let high = ((high_bits >> bit) & 1) as u8;
-            let q = (nibble | (high << 4)) as i32 - 16;
-            output.push(q as f32 * scale);
-        }
-    }
-    output
-}
-
-fn dequant_q6k(data: &[u8], num_elements: usize) -> Vec<f32> {
-    let num_blocks = num_elements / 256;
-    let block_size = 210;
-    let mut output = vec![0.0f32; num_elements];
-
-    for b in 0..num_blocks {
-        let bs = b * block_size;
-        let ql = &data[bs..bs + 128];
-        let qh = &data[bs + 128..bs + 192];
-        let scales = &data[bs + 192..bs + 208];
-        let d = f16_to_f32(u16::from_le_bytes([data[bs + 208], data[bs + 209]]));
-        let out = &mut output[b * 256..(b + 1) * 256];
-
-        for half in 0..2 {
-            let ql_off = half * 64;
-            let qh_off = half * 32;
-            let y_off = half * 128;
-
-            for l in 0..32 {
-                let is = l / 16;
-                let q1 = ((ql[ql_off + l] & 0xF) | ((qh[qh_off + l] & 3) << 4)) as i32 - 32;
-                let q2 =
-                    ((ql[ql_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i32 - 32;
-                let q3 = ((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i32 - 32;
-                let q4 =
-                    ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i32 - 32;
-
-                let sc0 = scales[half * 8 + is] as i8 as f32;
-                let sc1 = scales[half * 8 + is + 2] as i8 as f32;
-                let sc2 = scales[half * 8 + is + 4] as i8 as f32;
-                let sc3 = scales[half * 8 + is + 6] as i8 as f32;
-
-                out[y_off + l] = d * sc0 * q1 as f32;
-                out[y_off + l + 32] = d * sc1 * q2 as f32;
-                out[y_off + l + 64] = d * sc2 * q3 as f32;
-                out[y_off + l + 96] = d * sc3 * q4 as f32;
-            }
+        let qh = u32::from_le_bytes([data[bs + 2], data[bs + 3], data[bs + 4], data[bs + 5]]);
+        for j in 0..16 {
+            let byte = data[bs + 6 + j];
+            let x0 = ((byte & 0x0F) | ((((qh >> j) & 1) as u8) << 4)) as i32 - 16;
+            let x1 = ((byte >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4)) as i32 - 16;
+            output.push(x0 as f32 * scale);
+            output.push(x1 as f32 * scale);
         }
     }
     output
 }
 
 fn dequant_q5_1(data: &[u8], num_elements: usize) -> Vec<f32> {
+    // ggml block_q5_1: ggml_half d + ggml_half m + uint8 qh[4] + uint8 qs[16]
+    // -- same nibble/qh layout as Q5_0 (split-half, not interleaved)
     let num_blocks = num_elements / 32;
-    // ggml block_q5_1: ggml_half d + ggml_half m + uint8 q[16] + uint8 qh[4]
-    // (nibbles BEFORE qh -- same field-order bug as dequant_q5_0, fixed here)
     let block_size = 24;
     let mut output = Vec::with_capacity(num_elements);
 
@@ -490,20 +440,13 @@ fn dequant_q5_1(data: &[u8], num_elements: usize) -> Vec<f32> {
         let bs = b * block_size;
         let scale = f16_to_f32(u16::from_le_bytes([data[bs], data[bs + 1]]));
         let min = f16_to_f32(u16::from_le_bytes([data[bs + 2], data[bs + 3]]));
-        let high_bits =
-            u32::from_le_bytes([data[bs + 20], data[bs + 21], data[bs + 22], data[bs + 23]]);
-
-        for j in 0..32 {
-            let byte_idx = bs + 4 + j / 2;
-            let nibble = if j % 2 == 0 {
-                data[byte_idx] & 0x0F
-            } else {
-                data[byte_idx] >> 4
-            };
-            let bit = if j % 2 == 0 { j / 2 } else { j / 2 + 16 };
-            let high = ((high_bits >> bit) & 1) as u8;
-            let q = (nibble | (high << 4)) as f32;
-            output.push(q * scale + min);
+        let qh = u32::from_le_bytes([data[bs + 4], data[bs + 5], data[bs + 6], data[bs + 7]]);
+        for j in 0..16 {
+            let byte = data[bs + 8 + j];
+            let x0 = ((byte & 0x0F) | ((((qh >> j) & 1) as u8) << 4)) as f32;
+            let x1 = ((byte >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4)) as f32;
+            output.push(x0 * scale + min);
+            output.push(x1 * scale + min);
         }
     }
     output
