@@ -8911,7 +8911,14 @@ impl CutileGpuModel {
             .reshape(&[self.h_pad])
             .expect("forward_hybrid: final-norm flatten")
             .into();
-        let logits_dev = self.lm_head_gemm(&normed_last, 1, SLOT_LOGITS);
+        let logits_dev = if true {
+            // Bisect (2026-11-29): the m=1 coalesced-GEMV path misreads this
+            // operand shape -- route through the prefill-class GEMM (the
+            // path the FFNs validated at m=64) until the GEMV is fixed.
+            self.gemm_d2d(&normed_last, "lm_head.weight", 1)
+        } else {
+            self.lm_head_gemm(&normed_last, 1, SLOT_LOGITS)
+        };
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
             let normed_host = self.download_device_tensor(&normed_last);
