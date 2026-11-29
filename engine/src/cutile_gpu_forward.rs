@@ -11764,6 +11764,23 @@ impl CutileGpuModel {
                         .sum::<f32>()
                         .sqrt()
                 );
+                if std::env::var("TEMPURA_MLA_DUMP").is_ok() {
+                    let a = self.download_device_tensor(&Self::mla_flat(&act));
+                    let dv = self.download_device_tensor(&Self::mla_flat(&down_pad));
+                    std::fs::write(
+                        "/tmp/mla-dump-expert-act.gpu.bin",
+                        a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        "/tmp/mla-dump-expert-down.gpu.bin",
+                        dv.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                    )
+                    .unwrap();
+                    eprintln!(
+                        "[MLA GPU L1 MoE] expert {e} act+down dumped (n_e={n_e}, e_inter={e_inter})"
+                    );
+                }
             }
 
             // accumulate into the other ping-pong buffer
