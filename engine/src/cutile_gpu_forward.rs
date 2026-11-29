@@ -2042,6 +2042,12 @@ impl CutileGpuModel {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
+        if std::env::var("TEMPURA_MLA_DUMP").is_ok()
+            && name == "model.layers.0.self_attn.q_proj.weight"
+        {
+            std::fs::write("/tmp/mla-dump-qproj-bytes.bin", bytes).unwrap();
+            eprintln!("[MLA DUMP] q_proj raw bytes ({}B) written", bytes.len());
+        }
         let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(raw_u32))
             .sync_on(stream)
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
