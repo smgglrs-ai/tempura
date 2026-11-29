@@ -5350,8 +5350,9 @@ impl CutileGpuModel {
                     // the gemma-4 decode path after ~3 ppl chunks.
                     eprintln!(
                         "[g4-slot-heal] gemm_q4k_d2d_slot: pool slot {slot} empty for \
-                         {weight_name} (n={}); reallocating",
-                        dw.n
+                         {weight_name} (n={}); reallocating\n{}",
+                        dw.n,
+                        std::backtrace::Backtrace::force_capture()
                     );
                     let stream = self.matmul.stream();
                     let heal_n = self.slot_capacity.borrow()[slot].max(dw.n);
