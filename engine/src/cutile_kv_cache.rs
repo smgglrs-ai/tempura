@@ -234,26 +234,45 @@ unsafe impl Send for CutileKvCache {}
 unsafe impl Sync for CutileKvCache {}
 
 impl CutileKvCache {
+    /// Effective (slot count, kv_dim) for a config. Every arch but
+    /// Gemma-4 is (num_layers, n_kv*head_dim). Gemma-4: only own-KV
+    /// layers get a slot, and the pool runs the MAX head dim -- SWA-layer
+    /// K/V rows are zero-padded from head_dim_swa up to head_dim_full so
+    /// every slot shares one stride (a 256-in-512 layout; the padded tail
+    /// contributes 0 to every dot product, V tails read back as zeros).
+    pub fn effective_dims(config: &ModelConfig) -> (usize, usize) {
+        match &config.gemma4 {
+            Some(g4) => {
+                let hd = g4.head_dim_swa.max(g4.head_dim_full);
+                (config.kv_cache_slot_count(), config.num_kv_heads * hd)
+            }
+            None => (config.num_layers, config.num_kv_heads * config.head_dim),
+        }
+    }
+
     /// Allocate host mirrors and GPU flat tensors for all layers.
     ///
     /// `stream` must be the same CUDA stream used by the matmul / attention
     /// kernels so that GPU operations are sequenced correctly.
     pub fn new(config: &ModelConfig, stream: Arc<Stream>) -> Result<Self, KernelError> {
-        let kv_dim = config.num_kv_heads * config.head_dim;
-        let layer_size = config.max_seq_len * kv_dim;
-        let k_host = (0..config.num_layers)
-            .map(|_| vec![0.0f32; layer_size])
-            .collect();
-        let v_host = (0..config.num_layers)
-            .map(|_| vec![0.0f32; layer_size])
-            .collect();
+        let (n_slots, kv_dim) = Self::effective_dims(config);
+        // Gemma-4 keeps NO host mirrors: the GPU forward always attends on
+        // device (the padded dual-head-dim pool has no host-attention
+        // fallback); allocating max_seq_len-sized mirrors would cost GBs.
+        let layer_size = if config.gemma4.is_some() {
+            0
+        } else {
+            config.max_seq_len * kv_dim
+        };
+        let k_host = (0..n_slots).map(|_| vec![0.0f32; layer_size]).collect();
+        let v_host = (0..n_slots).map(|_| vec![0.0f32; layer_size]).collect();
 
         let gpu_max_seq_len = config.max_seq_len.min(GPU_KV_MAX_SEQ_LEN);
         let gpu_layer_size = gpu_max_seq_len * kv_dim;
 
-        let mut k_device: Vec<Arc<Tensor<f32>>> = Vec::with_capacity(config.num_layers);
-        let mut v_device: Vec<Arc<Tensor<f32>>> = Vec::with_capacity(config.num_layers);
-        for _ in 0..config.num_layers {
+        let mut k_device: Vec<Arc<Tensor<f32>>> = Vec::with_capacity(n_slots);
+        let mut v_device: Vec<Arc<Tensor<f32>>> = Vec::with_capacity(n_slots);
+        for _ in 0..n_slots {
             let k_t: Arc<Tensor<f32>> = api::zeros::<f32>(&[gpu_layer_size])
                 .sync_on(&stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -270,7 +289,7 @@ impl CutileKvCache {
             k_host,
             v_host,
             seq_len: 0,
-            n_layers: config.num_layers,
+            n_layers: n_slots,
             kv_dim,
             max_seq_len: config.max_seq_len,
             stream,
@@ -304,14 +323,15 @@ impl CutileKvCache {
         initial_tokens: usize,
         stream: Arc<Stream>,
     ) -> Result<Self, KernelError> {
-        let kv_dim = config.num_kv_heads * config.head_dim;
-        let layer_size = config.max_seq_len * kv_dim;
-        let k_host = (0..config.num_layers)
-            .map(|_| vec![0.0f32; layer_size])
-            .collect();
-        let v_host = (0..config.num_layers)
-            .map(|_| vec![0.0f32; layer_size])
-            .collect();
+        let (n_slots, kv_dim) = Self::effective_dims(config);
+        // Gemma-4: no host mirrors (see `new`).
+        let layer_size = if config.gemma4.is_some() {
+            0
+        } else {
+            config.max_seq_len * kv_dim
+        };
+        let k_host = (0..n_slots).map(|_| vec![0.0f32; layer_size]).collect();
+        let v_host = (0..n_slots).map(|_| vec![0.0f32; layer_size]).collect();
 
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
         let need_pages = initial_tokens.div_ceil(block_size);
@@ -346,7 +366,7 @@ impl CutileKvCache {
             k_host,
             v_host,
             seq_len: 0,
-            n_layers: config.num_layers,
+            n_layers: n_slots,
             kv_dim,
             max_seq_len: config.max_seq_len,
             stream,

@@ -281,6 +281,23 @@ pub mod kernels {
         dst.store(t);
     }
 
+    /// Column-block gather: dst row r (C elements) = src block
+    /// (r * blocks_per_row + offset_blocks).  Extracts a contiguous
+    /// [rows, C] slice out of a [rows, blocks_per_row * C] tensor (Gemma-4
+    /// PLE: layer l's [m, ple] slice of the [m, n_layers*ple]
+    /// per-layer-input tensor).
+    #[cutile::entry()]
+    pub fn cutile_gather_cols<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        blocks_per_row: i32,
+        offset_blocks: i32,
+    ) {
+        let pid = program_id(0);
+        let t = src.partition(shape![C]).load([pid * blocks_per_row + offset_blocks]);
+        dst.store(t);
+    }
+
     /// Element-wise scale: out[i] = x[i] * s (Gemma-4 layer_output_scale).
     #[cutile::entry()]
     pub fn cutile_scale<const B: i32>(
@@ -567,6 +584,46 @@ pub fn gather_blocks_dev(
             src.clone(),
             nblocks as i32,
             ratio as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Column-block gather (see `cutile_gather_cols`): contiguous [rows * c]
+/// slice at block offset `offset_blocks` of the [rows * blocks_per_row * c]
+/// tensor. Same reclaim/async contract as [`pad_blocks_dev`].
+pub fn gather_cols_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    rows: usize,
+    blocks_per_row: usize,
+    offset_blocks: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    let n_dst = rows * c;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => t
+            .reshape(&[n_dst])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "gather_cols_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let (dst_out, _src) = unsafe {
+        kernels::cutile_gather_cols(
+            dst_part,
+            src.clone(),
+            blocks_per_row as i32,
+            offset_blocks as i32,
         )
         .generics(vec![c.to_string()])
         .async_on(stream)

@@ -12141,7 +12141,12 @@ impl CutileInferenceWrapper {
                     crate::cutile_kv_cache::CutileKvCache::new(&self.model.config, stream)
                 } else {
                     let cfg = &self.model.config;
-                    let bytes_per_token = 2 * cfg.num_layers * cfg.num_kv_heads * cfg.head_dim * 4;
+                    // Gemma-4: slot count = own-KV layers, kv_dim = the max
+                    // head dim (SWA rows zero-padded -- see
+                    // CutileKvCache::effective_dims).
+                    let (kv_slots, kv_dim) =
+                        crate::cutile_kv_cache::CutileKvCache::effective_dims(cfg);
+                    let bytes_per_token = 2 * kv_slots * kv_dim * 4;
                     let free = gm.free_vram_bytes();
                     let usable = free.saturating_sub(2 << 30) / 4;
                     let default_tokens =
@@ -12154,8 +12159,8 @@ impl CutileInferenceWrapper {
                         ))
                         .min(cfg.max_seq_len);
                     match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
-                        cfg.num_layers,
-                        cfg.num_kv_heads * cfg.head_dim,
+                        kv_slots,
+                        kv_dim,
                         tokens
                             .div_ceil(tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE),
                         stream.clone(),
@@ -12212,7 +12217,13 @@ impl CutileInferenceWrapper {
                 // CPU during GPU inference (token embedding lookup).
                 if let Some(ref mut qw) = self.model.quantized_weights {
                     let rss_before = crate::model::current_rss_mb();
-                    qw.free_gpu_uploaded(&["model.embed_tokens.weight"]);
+                    // Gemma-4 also keeps the PLE table host-side (per-chunk
+                    // row dequant in forward_gemma4).
+                    let mut keep = vec!["model.embed_tokens.weight"];
+                    if self.model.config.gemma4.is_some() {
+                        keep.push("model.per_layer_token_embd.weight");
+                    }
+                    qw.free_gpu_uploaded(&keep);
                     let rss_after = crate::model::current_rss_mb();
                     eprintln!(
                         "[cutile] freed CPU projection weights: {} MB -> {} MB (saved {} MB)",
@@ -12260,8 +12271,8 @@ impl CutileInferenceWrapper {
             .expect("new_batch_kv_caches: GPU model not loaded");
         let stream = gm.stream();
         let cfg = &self.model.config;
-        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        let bytes_per_token = 2 * cfg.num_layers * kv_dim * 4;
+        let (kv_slots, kv_dim) = crate::cutile_kv_cache::CutileKvCache::effective_dims(cfg);
+        let bytes_per_token = 2 * kv_slots * kv_dim * 4;
         // Pool sizing: quarter of free VRAM (the session pool takes a
         // quarter too; together they leave half for batch-graph scratch),
         // at least enough for n minimal runs.
@@ -12273,7 +12284,7 @@ impl CutileInferenceWrapper {
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
         let pool_pages = pool_tokens.div_ceil(block_size);
         match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
-            cfg.num_layers,
+            kv_slots,
             kv_dim,
             pool_pages,
             stream.clone(),
@@ -12322,8 +12333,8 @@ impl CutileInferenceWrapper {
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::cutile_kv_cache::GpuKvPagePool>>> {
         let gm = self.gpu_model.as_ref()?;
         let cfg = &self.model.config;
-        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        let bytes_per_token = 2 * cfg.num_layers * kv_dim * 4;
+        let (kv_slots, kv_dim) = crate::cutile_kv_cache::CutileKvCache::effective_dims(cfg);
+        let bytes_per_token = 2 * kv_slots * kv_dim * 4;
         let free = gm.free_vram_bytes();
         let usable = free.saturating_sub(2 << 30) / 4;
         let default_tokens = (usable / bytes_per_token.max(1))
@@ -12345,9 +12356,15 @@ impl CutileInferenceWrapper {
         // KiB/token, vLLM's production KV density) is OPT-IN via
         // TEMPURA_KV_DTYPE=e4m3 -- 3 mantissa bits make it lossier than
         // f16 (ppl-gated; see docs/status), so f16 stays the default.
-        let dtype = crate::cutile_kv_cache::KvDtype::from_env();
+        // Gemma-4 needs the f32 pool (the paged SWA-window kernel has no
+        // f16/e4m3 twin yet) -- force f32 there.
+        let dtype = if cfg.gemma4.is_some() {
+            crate::cutile_kv_cache::KvDtype::F32
+        } else {
+            crate::cutile_kv_cache::KvDtype::from_env()
+        };
         match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims_dtype(
-            cfg.num_layers,
+            kv_slots,
             kv_dim,
             pool_pages,
             gm.stream(),
@@ -12717,6 +12734,13 @@ impl InferenceModel for CutileInferenceWrapper {
         self.model.weights.is_some() || self.model.quantized_weights.is_some()
     }
     fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
+        // TEMPURA_NO_G4_GPU=1: bisect the gemma-4 GPU path off (CPU
+        // forward -- the ppl-cross-check vehicle).
+        if self.model.config.gemma4.is_some()
+            && std::env::var("TEMPURA_NO_G4_GPU").as_deref() == Ok("1")
+        {
+            return self.model.forward(session, token_ids);
+        }
         // Fast path: device-to-device projections + GPU KV cache.
         if let (Some(gm), Some(qw), Some(kv_mutex)) = (
             &self.gpu_model,
