@@ -5310,16 +5310,52 @@ impl CutileGpuModel {
                         ),
                     }
                 } else {
-                    // Pool slot not pre-allocated. This should be impossible
-                    // after preallocate_scratch; include the pool state in the
-                    // panic to diagnose any recurrence.
-                    let pool_state: Vec<bool> =
-                        self.scratch.borrow().iter().map(|s| s.is_some()).collect();
-                    panic!(
-                        "gemm_q4k_d2d_slot: pool slot {slot} empty for weight \
-                         {weight_name} (n={}, k_blocks={}); pool occupied: {pool_state:?}",
-                        dw.n, dw.k_blocks
+                    // Pool slot empty (drained by a failed slot submit
+                    // somewhere upstream -- forward_*_into CONSUMES its out
+                    // argument on failure and the slot is never restored).
+                    // SELF-HEAL: allocate a fresh buffer and put it back in
+                    // the pool (the drained buffer was consumed by a FAILED
+                    // launch, so nothing still writes through it). Found on
+                    // the gemma-4 decode path after ~3 ppl chunks.
+                    eprintln!(
+                        "[g4-slot-heal] gemm_q4k_d2d_slot: pool slot {slot} empty for \
+                         {weight_name} (n={}); reallocating",
+                        dw.n
                     );
+                    let stream = self.matmul.stream();
+                    let fresh = Arc::new(
+                        api::zeros::<f32>(&[dw.n.max(1)])
+                            .sync_on(stream)
+                            .expect("gemm_q4k_d2d_slot: slot heal alloc failed"),
+                    );
+                    self.scratch.borrow_mut()[slot] = Some(fresh.clone());
+                    let submitted = unsafe {
+                        if oxide.uses_raw_gguf {
+                            oxide.submit_sm120_kpar_into_slot(
+                                &a_flat,
+                                &dw.tensor,
+                                &fresh,
+                                dw.n,
+                                dw.k_blocks,
+                            )
+                        } else {
+                            oxide.submit_dp4a_kpar_into_slot(
+                                &a_flat,
+                                &dw.tensor,
+                                &fresh,
+                                dw.n,
+                                dw.k_blocks,
+                            )
+                        }
+                    };
+                    match submitted {
+                        Ok(result) => return result,
+                        Err(e) => panic!(
+                            "gemm_q4k_d2d_slot: kpar submit failed for {weight_name} \
+                             (n={}, k_blocks={}): {e}",
+                            dw.n, dw.k_blocks
+                        ),
+                    }
                 }
             }
             if oxide.has_q8_path() {
@@ -5343,6 +5379,7 @@ impl CutileGpuModel {
             }
         };
 
+        if let Some(tensor) = maybe_tensor {
         if let Some(tensor) = maybe_tensor {
             if let Some(oxide) = &self.oxide_q4k_gemv {
                 if let Ok(result) =
