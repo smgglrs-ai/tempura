@@ -429,7 +429,7 @@ fn dequant_q5_0(data: &[u8], num_elements: usize) -> Vec<f32> {
     out
 }
 
-fn dequant_q6k(data: &[u8], num_elements: usize) -> Vec<f32> {
+pub fn dequant_q6k(data: &[u8], num_elements: usize) -> Vec<f32> {
     let num_blocks = num_elements / 256;
     let block_size = 210;
     let mut output = vec![0.0f32; num_elements];

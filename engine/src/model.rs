@@ -1922,6 +1922,26 @@ where
                 if layer == 0 {
                     if let Some(ref path) = dump_path {
                         g4_dump(path, "Kcur_normed-0", &k[..seq_len * kv_dim]);
+                        // Cross-check the v_proj GEMM against an exact f32
+                        // dequant of the same weight bytes.
+                        let vname = format!("{prefix}.self_attn.v_proj.weight");
+                        let mut v_ref = vec![0.0f32; seq_len * kv_dim];
+                        if let Some(bytes) = qw.get_q6k(&vname) {
+                            let w_f32 = crate::gguf_loader::dequant_q6k(bytes, kv_dim * h);
+                            self.pipeline
+                                .matmul_bt(&normed, &w_f32, &mut v_ref, seq_len, kv_dim, h)
+                                .unwrap();
+                        } else if let Some((dtype, bytes)) = qw.get_typed(&vname) {
+                            let mut w2 = vec![0.0f32; kv_dim * h];
+                            let _ = crate::gguf_loader::dequant_table_row(
+                                dtype, bytes, &mut w2, kv_dim * h,
+                            );
+                            self.pipeline
+                                .matmul_bt(&normed, &w2, &mut v_ref, seq_len, kv_dim, h)
+                                .unwrap();
+                        }
+                        g4_dump(path, "v_proj_ref_f32-0", &v_ref);
+                        g4_dump(path, "v_proj_mm-0", &v[..seq_len * kv_dim]);
                     }
                 }
                 // Gemma-4: unweighted per-head RMSNorm on V before the
