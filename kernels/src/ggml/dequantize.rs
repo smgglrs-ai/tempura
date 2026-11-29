@@ -1015,6 +1015,12 @@ pub fn dequantize_to_f32(dtype: super::GgmlType, bytes: &[u8], n_elements: usize
             let blocks = cast_blocks_aligned::<BlockMxfp4>(bytes, n_elements, 32);
             dequantize_row_mxfp4(blocks, &mut out);
         }
+        GgmlType::Q2_0 => {
+            // Upstream ggml Q2_0 (QK=64, 18 B/block, codes -1/0/+1/+2) --
+            // the Bonsai 2 format; needed by the GPU f32-dequant upload.
+            let blocks = cast_blocks_aligned::<BlockQ2_0>(bytes, n_elements, 64);
+            dequantize_row_q2_0(blocks, &mut out);
+        }
         GgmlType::NVFP4 => {
             let blocks = cast_blocks_aligned::<BlockNvfp4>(bytes, n_elements, 64);
             dequantize_row_nvfp4(blocks, &mut out);
