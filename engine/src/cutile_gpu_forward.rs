@@ -719,6 +719,11 @@ pub struct CutileGpuModel {
     config: ModelConfig,
     /// Gemma-4 per-layer state (None for every other arch).
     g4: Option<G4State>,
+    /// Design capacity (elements) of each decode scratch slot, set by
+    /// preallocate_scratch -- the slot-heal path reallocates at this size
+    /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
+    /// widths alternate 6144/12288 through SLOT_GATE).
+    slot_capacity: RefCell<[usize; NUM_SLOTS]>,
     /// next_pow2(hidden_size.div_ceil(BK) * BK) -- padded column count for h-wide activations.
     h_pad: usize,
     /// next_pow2(q_dim.div_ceil(BK) * BK) -- padded column count for attention output (o_proj).
@@ -3140,6 +3145,7 @@ impl CutileGpuModel {
         let model = Self {
             config: config.clone(),
             g4,
+            slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             h_pad,
             q_pad,
             inter_pad,
@@ -3610,6 +3616,7 @@ impl CutileGpuModel {
             q_pad,
             inter_pad,
             g4: None,
+            slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             device_weights: dw,
             device_weights_q4k: HashMap::new(),
             device_weights_q2: HashMap::new(),
@@ -4624,12 +4631,24 @@ impl CutileGpuModel {
         pool[SLOT_UP] = alloc(inter_s);
         pool[SLOT_DOWN] = alloc(h);
         pool[SLOT_LOGITS] = alloc(vocab);
+        let mut cap = [0usize; NUM_SLOTS];
+        cap[SLOT_Q] = q_dim_s;
+        cap[SLOT_K] = kv_dim_s;
+        cap[SLOT_V] = kv_dim_s;
+        cap[SLOT_O] = h;
+        cap[SLOT_GATE] = inter_s;
+        cap[SLOT_UP] = inter_s;
+        cap[SLOT_DOWN] = h;
+        cap[SLOT_LOGITS] = vocab;
 
         // Pre-allocate Q8_1 scratch for the oxide Q4K GEMV -- must happen before
         // any CUDA graph capture since device allocation on a capturing stream
         // is not permitted (CUDA error 900).
         // max_k = inter_pad (largest activation vector fed to any Q4K projection)
         // max_n = inter     (largest output of any Q4K projection, gate/up proj)
+        drop(pool);
+        *self.slot_capacity.borrow_mut() = cap;
+
         if let Some(ref oxide) = self.oxide_q4k_gemv {
             // Gemma-4: the per-layer MAX FFN width (double-wide MLPs on
             // KV-shared layers exceed cfg.intermediate_size).
@@ -5323,8 +5342,9 @@ impl CutileGpuModel {
                         dw.n
                     );
                     let stream = self.matmul.stream();
+                    let heal_n = self.slot_capacity.borrow()[slot].max(dw.n);
                     let fresh = Arc::new(
-                        api::zeros::<f32>(&[dw.n.max(1)])
+                        api::zeros::<f32>(&[heal_n])
                             .sync_on(stream)
                             .expect("gemm_q4k_d2d_slot: slot heal alloc failed"),
                     );
@@ -5379,6 +5399,7 @@ impl CutileGpuModel {
             }
         };
 
+        let had_tensor = maybe_tensor.is_some();
         if let Some(tensor) = maybe_tensor {
             if let Some(oxide) = &self.oxide_q4k_gemv {
                 if let Ok(result) =
@@ -5394,6 +5415,11 @@ impl CutileGpuModel {
                 self.scratch.borrow_mut()[slot] = Some(result.clone());
                 return result;
             }
+        }
+        if had_tensor {
+            eprintln!(
+                "[slot-drain] q4k {weight_name}: slot {slot} submit failed, slot left empty"
+            );
         }
 
         // Use oxide f32 kernel if available.
