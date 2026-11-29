@@ -257,11 +257,16 @@ mod tests {
                 }
             }
 
-            let x_t: Arc<Tensor<f32>> =
-                api::copy_host_vec_to_device(&Arc::new(x.clone())).expect("upload");
-            let signs_t: Arc<Tensor<f32>> =
-                api::copy_host_vec_to_device(&Arc::new(signs.clone()))
-                    .expect("upload signs");
+            let x_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(x.clone()))
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .into();
+            let signs_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(signs.clone()))
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .into();
             let mut hd = CutileHadamard::new();
             let out = hd
                 .transform(&stream, &x_t, m, width, &signs_t, block)
