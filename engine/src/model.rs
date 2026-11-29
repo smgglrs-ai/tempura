@@ -7464,14 +7464,16 @@ where
                         }
                         } // !dense_layer
                         if std::env::var("TEMPURA_MLA_TRACE").is_ok() {
-                            eprintln!(
-                                "[MLA L{layer:02}] post-ffn  last-tok norm={:.4}",
-                                hidden[(seq_len - 1) * h..seq_len * h]
-                                    .iter()
-                                    .map(|v| v * v)
-                                    .sum::<f32>()
-                                    .sqrt(),
-                            );
+                            for t in 0..seq_len {
+                                eprintln!(
+                                    "[MLA L{layer:02}] post-ffn  tok{t} norm={:.4}",
+                                    hidden[t * h..(t + 1) * h]
+                                        .iter()
+                                        .map(|v| v * v)
+                                        .sum::<f32>()
+                                        .sqrt(),
+                                );
+                            }
                         }
                     } else if cfg.n_experts > 0 {
                         let arch_name = match cfg.architecture {
