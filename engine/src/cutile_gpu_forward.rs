@@ -8694,7 +8694,25 @@ impl CutileGpuModel {
             .borrow_mut()
             .transform(self.matmul.stream(), &a_flat, mm, w, &signs, rt.block_size)
             .expect("hd_prepare: GPU hadamard transform failed");
-        out.reshape(&[mm, w])
+        // MATERIALIZE a clean copy: the transform result is a reshape VIEW
+        // whose partition-stride metadata confuses some consumers (the m=1
+        // coalesced GEMV misread it -- logits decorrelated while the prefill
+        // GEMM read the same view correctly; found via the Bonsai 4B probe,
+        // 2026-11-29). One extra D2D per transform removes the hazard class.
+        let clean: Tensor<f32> = api::zeros::<f32>(&[mm * w])
+            .sync_on(self.matmul.stream())
+            .expect("hd_prepare: clean alloc failed");
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                clean.device_pointer().cu_deviceptr(),
+                out.device_pointer().cu_deviceptr(),
+                mm * w,
+                self.matmul.stream(),
+            )
+            .expect("hd_prepare: clean D2D copy failed");
+        }
+        clean
+            .reshape(&[mm, w])
             .expect("hd_prepare: reshape failed")
             .into()
     }
@@ -8911,9 +8929,9 @@ impl CutileGpuModel {
             .reshape(&[self.h_pad])
             .expect("forward_hybrid: final-norm flatten")
             .into();
-        // Bisect (2026-11-29): the m=1 coalesced-GEMV path misread this
-        // operand -- route through the prefill-class GEMM (the path the
-        // FFNs validated at m=64; it needs the rank-2 [1, h_pad] form).
+        // The lm_head runs through the prefill-class GEMM even at m=1: the
+        // m=1 coalesced-GEMV path misread the (pre-fix) transform view
+        // (Bonsai 4B probe, 2026-11-29) -- the GEMM is the validated route.
         let logits_dev = {
             let a2: Arc<Tensor<f32>> = normed_last
                 .clone()
