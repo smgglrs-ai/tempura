@@ -1839,6 +1839,62 @@ mod custom_tests {
 
     #[test]
     #[cfg(feature = "cutile")]
+    fn custom_rope_unit_test_dims() {
+        // unit-test-like: rope_dim 64, 12 positions, 4 heads, plain tables
+        let rope = CutileRoPE::new().expect("rope init");
+        let stream = rope.stream().clone();
+        let seq = 12usize;
+        let heads = 4usize;
+        let hd = 64usize;
+        let half = hd / 2;
+        let mut x = vec![0.0f32; seq * heads * hd];
+        let mut rng: u32 = 7;
+        for v in x.iter_mut() {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((rng >> 8) as f32 / 8388608.0) - 3.0;
+        }
+        let x_dev: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(x.clone()))
+            .sync_on(&stream)
+            .expect("upload")
+            .into();
+        let positions: Vec<u32> = (0..seq as u32).collect();
+        let theta = 10000.0f32;
+        let mut cos_pos = vec![0.0f32; seq * half];
+        let mut sin_pos = vec![0.0f32; seq * half];
+        for (t, &p) in positions.iter().enumerate() {
+            for j in 0..half {
+                let f = p as f32 / theta.powf(2.0 * j as f32 / hd as f32);
+                cos_pos[t * half + j] = f.cos();
+                sin_pos[t * half + j] = f.sin();
+            }
+        }
+        let mut scratch = RopeScratch::new(&stream, heads, hd).expect("scratch");
+        let out = rope
+            .forward_device_scratch_custom(
+                &x_dev, &positions, &cos_pos, &sin_pos, seq, heads, hd, &mut scratch, &stream,
+            )
+            .expect("rope");
+        let got = out.to_host_vec().sync_on(&stream).expect("download");
+        let mut want = x.clone();
+        for t in 0..seq {
+            for h in 0..heads {
+                let base = (t * heads + h) * hd;
+                for j in 0..half {
+                    let x0 = want[base + 2 * j];
+                    let x1 = want[base + 2 * j + 1];
+                    want[base + 2 * j] = x0 * cos_pos[t * half + j] - x1 * sin_pos[t * half + j];
+                    want[base + 2 * j + 1] =
+                        x0 * sin_pos[t * half + j] + x1 * cos_pos[t * half + j];
+                }
+            }
+        }
+        let md: f32 = got.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        eprintln!("custom_rope_unit_test_dims: maxdiff {md}");
+        assert!(md < 1e-4, "maxdiff {md}");
+    }
+
+    #[test]
+    #[cfg(feature = "cutile")]
     fn custom_rope_two_positions_one_head() {
         let rope = CutileRoPE::new().expect("rope init");
         let stream = rope.stream().clone();
