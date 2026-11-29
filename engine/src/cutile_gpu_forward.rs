@@ -10970,11 +10970,13 @@ impl CutileGpuModel {
                     &kb_h,
                     seq_len,
                 );
+                // q_attn row = token; the head's block sits at column
+                // hd*pool_d of the [seq, n_heads*pool_d] tensor.
                 q_attn = tempura_kernels::cutile_elementwise::scatter_off_dev(
                     &Self::mla_flat(&abs),
                     q_attn,
                     seq_len,
-                    pool_d,
+                    n_heads * pool_d,
                     hd * pool_d,
                     kv_lora,
                     c,
@@ -11003,7 +11005,7 @@ impl CutileGpuModel {
                     &qpe_h,
                     q_attn,
                     seq_len,
-                    pool_d,
+                    n_heads * pool_d,
                     hd * pool_d + kv_lora,
                     rope_d,
                     c,
