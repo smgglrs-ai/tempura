@@ -8679,6 +8679,16 @@ impl CutileGpuModel {
             .reshape(&[mm * w])
             .expect("hd_prepare: flatten failed")
             .into();
+        if std::env::var("TEMPURA_DEBUG_HD").is_ok() {
+            eprintln!(
+                "[hd] {weight_name}: m={m} mm={mm} w={w} k={k} a.shape={:?} flat.shape={:?} \
+                 signs.shape={:?} block={}",
+                a.shape(),
+                a_flat.shape(),
+                signs.shape(),
+                rt.block_size
+            );
+        }
         let out = self
             .hd
             .borrow_mut()
