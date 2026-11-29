@@ -682,7 +682,7 @@ pub struct CutileGpuModel {
     hadamard: Option<crate::hadamard::HadamardRuntime>,
     hd: RefCell<tempura_kernels::cutile_hadamard::CutileHadamard>,
     /// Cached per-width sign tensors for `hd` (uploaded once per width).
-    hd_signs: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
+    hd_signs: RefCell<HashMap<(usize, usize), Arc<Tensor<f32>>>>,
     /// DeltaNet state for the host bridge (v1: single-sequence, reset on
     /// position == 0 together with the KV cache).
     dn_state: RefCell<Option<crate::deltanet_state::DeltaNetState>>,
