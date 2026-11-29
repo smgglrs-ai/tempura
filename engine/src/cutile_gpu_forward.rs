@@ -5225,6 +5225,7 @@ impl CutileGpuModel {
             }
         };
 
+        let had_tensor = maybe_tensor.is_some();
         if let Some(tensor) = maybe_tensor {
             if let Some(oxide) = &self.oxide_q6k_gemv {
                 if let Ok(result) =
@@ -5240,6 +5241,11 @@ impl CutileGpuModel {
                 self.scratch.borrow_mut()[slot] = Some(result.clone());
                 return result;
             }
+        }
+        if had_tensor {
+            eprintln!(
+                "[slot-drain] q6k {weight_name}: slot {slot} submit failed, slot left empty"
+            );
         }
 
         // Use oxide baseline if available (no kpar).
