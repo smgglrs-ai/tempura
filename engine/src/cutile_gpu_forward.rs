@@ -3757,7 +3757,6 @@ impl CutileGpuModel {
         let model = Self {
             config: config.clone(),
             g4,
-            mla: None,
             mla,
             slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             h_pad,
@@ -4230,6 +4229,7 @@ impl CutileGpuModel {
             q_pad,
             inter_pad,
             g4: None,
+            mla: None,
             slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             device_weights: dw,
             device_weights_q4k: HashMap::new(),
