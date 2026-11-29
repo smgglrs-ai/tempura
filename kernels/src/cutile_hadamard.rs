@@ -267,11 +267,11 @@ mod tests {
                 .transform(&stream, &x_t, m, width, &signs_t, block)
                 .expect("transform");
 
-            let got: Vec<f32> = unsafe {
-                use cutile::prelude::DevicePtr;
-                let host = out.to_host_vec().sync_on(&stream).expect("download");
-                host
-            };
+            let got: Vec<f32> = out
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
             assert_eq!(got.len(), ref_out.len());
             let mut max_abs = 0.0f64;
             for (i, (g, r)) in got.iter().zip(ref_out.iter()).enumerate() {
