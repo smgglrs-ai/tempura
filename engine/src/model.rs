@@ -5038,6 +5038,17 @@ where
                         });
                         dump("q_abs", &q_abs);
                         dump("attn_latent", &attn_latent);
+                        if let Some(w) = get_f32like(&kb_name) {
+                            dump("k_b_f32", &w);
+                        }
+                        if let Some((dtype, bytes)) = get_blob(&vb_name) {
+                            std::fs::write(
+                                "/tmp/mla-dump-v_b_raw.bin",
+                                bytes,
+                            )
+                            .unwrap();
+                            eprintln!("[MLA DUMP] v_b dtype={dtype:?} len={}", bytes.len());
+                        }
                         eprintln!("[MLA DUMP] layer 0 tensors written to /tmp/mla-dump-*.bin");
                     }
 
