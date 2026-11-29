@@ -11702,6 +11702,7 @@ impl CutileGpuModel {
                 buf
             };
             let ep = format!("{p}.mlp.experts.{e}");
+            let trace_this = moe_trace && e == selections[seq_len - 1].first().map(|s| s.0).unwrap_or(usize::MAX);
             let gate = self.mla_gemm(
                 &self.mla_gemm_in(&x_e, h_pad, n_e, &format!("{ep}.gate_proj.weight")),
                 &format!("{ep}.gate_proj.weight"),
@@ -11731,6 +11732,16 @@ impl CutileGpuModel {
                 *e2 = Some(out.clone());
                 out
             };
+            if trace_this {
+                let g = self.download_device_tensor(&Self::mla_flat(&gate));
+                let a = self.download_device_tensor(&Self::mla_flat(&act));
+                eprintln!(
+                    "[MLA GPU L1 MoE] expert {e} n_e={n_e} gate_b[0..4]={:?} norm={:.4} act_last[0..4]={:?}",
+                    &g[..4.min(g.len())],
+                    g.iter().map(|v| v * v).sum::<f32>().sqrt(),
+                    &a[((n_e - 1) * e_inter)..((n_e - 1) * e_inter + 4)]
+                );
+            }
             // down: mla_gemm_in pads the [n_e, e_inter] activations to
             // the weight's stored width (Q6K k_store for the re-encoded
             // Q8_0 sources, k_pad for f32) -- the padded tail is zero on
@@ -11742,6 +11753,18 @@ impl CutileGpuModel {
                 h,
             );
             let down_pad = self.mla_pad_rows(&down, h, h_pad, n_e);
+            if trace_this {
+                let d = self.download_device_tensor(&Self::mla_flat(&down_pad));
+                eprintln!(
+                    "[MLA GPU L1 MoE] expert {e} down_last[0..4]={:?} norm={:.4}",
+                    &d[((n_e - 1) * h_pad)..((n_e - 1) * h_pad + 4)],
+                    d[(n_e - 1) * h_pad..n_e * h_pad]
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f32>()
+                        .sqrt()
+                );
+            }
 
             // accumulate into the other ping-pong buffer
             let dst_slot = 1 - acc_slot;
