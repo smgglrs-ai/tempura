@@ -1938,13 +1938,15 @@ where
                     kv_dim,
                     h,
                 );
-                if qw
-                    .get_f32(&format!("{prefix}.self_attn.v_proj.weight"))
-                    .is_some()
-                    || qw
-                        .get_typed(&format!("{prefix}.self_attn.v_proj.weight"))
-                        .is_some()
-                {
+                let has_v_proj = {
+                    let vn = format!("{prefix}.self_attn.v_proj.weight");
+                    qw.get_f32(&vn).is_some()
+                        || qw.get_typed(&vn).is_some()
+                        || qw.get_q4k(&vn).is_some()
+                        || qw.get_q6k(&vn).is_some()
+                        || qw.get_f16(&vn).is_some()
+                };
+                if has_v_proj {
                     if imatrix_path.is_some() {
                         imat_acc(&mut imx, &format!("blk.{layer}.attn_v.weight"), &normed, seq_len, h);
                     }
