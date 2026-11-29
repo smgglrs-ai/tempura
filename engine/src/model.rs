@@ -1684,10 +1684,38 @@ where
             .map(|p| p as u32)
             .collect();
 
+        if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+            let s2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            eprintln!(
+                "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+                "hidden_post_embed",
+                hidden.len(),
+                s2.sqrt(),
+                hidden[0],
+                hidden[1]
+            );
+        }
+
         let fwd_start = std::time::Instant::now();
         let qmm_nanos = std::sync::atomic::AtomicU64::new(0);
         let do_profile = std::env::var("TEMPURA_PROFILE").is_ok();
 
+        // prism.hadamard (Bonsai 2): activation-side runtime. The indexed
+        // path has no tensor names -- folded typed weights are keyed by
+        // their byte pointer instead.
+        let hd_rt = qweights.hadamard.as_ref();
+        let hd_ptr_names: std::collections::HashMap<usize, &str> = match hd_rt {
+            Some(rt) => rt
+                .folded
+                .iter()
+                .filter_map(|name| {
+                    qweights
+                        .get_typed(name)
+                        .map(|(_, w)| (w.as_ptr() as usize, name.as_str()))
+                })
+                .collect(),
+            None => std::collections::HashMap::new(),
+        };
         let qmm_inner = |preq: Option<&PreQuantizedActivations>,
                          a_f32: &[f32],
                          name: &str,
@@ -1695,6 +1723,18 @@ where
                          m: usize,
                          n: usize,
                          k: usize| {
+            // prism.hadamard (Bonsai 2): transform the activation into the
+            // folded basis before the matmul (signs + blockwise H, plus the
+            // GDN v-head permutation for ssm_out).
+            let hd_t: Option<Vec<f32>> = if let Some(rt) = &hd_rt {
+                rt.prepare(a_f32, name, m, k)
+            } else {
+                None
+            };
+            let a_f32 = match &hd_t {
+                Some(b) => b.as_slice(),
+                None => a_f32,
+            };
             // Check typed_tensors FIRST -- routes all formats through ggml::mul_mat_q
             if let Some((dtype, w)) = qweights.get_typed(name) {
                 use tempura_kernels::ggml::GgmlType;
@@ -1895,11 +1935,17 @@ where
                         return;
                     }
                 }
+                if std::env::var("TEMPURA_DBG_QMM").is_ok() {
+                    eprintln!("[QMM-Q4K] {name} m={m} n={n} k={k} w.len={}", w.len());
+                }
                 q4k.forward_b_transposed_q4k(a_f32, w, out, m, n, k)
                     .unwrap();
                 return;
             }
             if let Some(w) = qweights.get_q6k(name) {
+                if std::env::var("TEMPURA_DBG_QMM").is_ok() {
+                    eprintln!("[QMM-Q6K] {name} m={m} n={n} k={k} w.len={}", w.len());
+                }
                 if m == 1 {
                     if let Some(pq) = preq {
                         q4k.forward_q6k_preq(pq, a_f32, w, out, n).unwrap();
@@ -1940,6 +1986,23 @@ where
                                  n: usize,
                                  k: usize| {
             use crate::weights::PreIndexedWeight;
+            // prism.hadamard (Bonsai 2): typed weights in the folded set get
+            // their activation transformed first (keyed by byte pointer --
+            // the indexed path has no tensor name).
+            let hd_t: Option<Vec<f32>> =
+                if let (Some(rt), PreIndexedWeight::Typed(_, bytes)) = (&hd_rt, w) {
+                    if let Some(hd_name) = hd_ptr_names.get(&(bytes.as_ptr() as usize)) {
+                        rt.prepare(a_f32, hd_name, m, k)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            let a_f32 = match &hd_t {
+                Some(b) => b.as_slice(),
+                None => a_f32,
+            };
             match w {
                 PreIndexedWeight::Typed(dtype, bytes) => {
                     use tempura_kernels::ggml::GgmlType;
@@ -4282,6 +4345,20 @@ where
                     // Skip DeltaNet attention, fall through to FFN
                 } else if layer_kind == crate::config::LayerKind::DeltaNet {
                     let prefix = format!("model.layers.{layer}");
+                    let tt_stats = |name: &str, x: &[f32]| {
+                        if std::env::var("TEMPURA_TRACE_CMP").is_ok() && layer == 0 {
+                            let s2: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                            eprintln!(
+                                "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+                                name,
+                                x.len(),
+                                s2.sqrt(),
+                                x.first().copied().unwrap_or(0.0),
+                                x.get(1).copied().unwrap_or(0.0)
+                            );
+                        }
+                    };
+
                     let dn_heads = cfg.deltanet_num_heads.unwrap_or(n_kv_heads);
                     let dn_head_dim = cfg.deltanet_head_dim.unwrap_or(head_dim);
                     let dn_dim = dn_heads * dn_head_dim;
@@ -4315,6 +4392,38 @@ where
                         &normed[..4]
                     );
                     }
+                    if std::env::var("TEMPURA_TRACE_CMP").is_ok() && layer == 0 {
+                        let s2: f64 = normed[..seq_len * h]
+                            .iter()
+                            .map(|v| (*v as f64) * (*v as f64))
+                            .sum();
+                        eprintln!(
+                            "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+                            "attn_norm_out",
+                            seq_len * h,
+                            s2.sqrt(),
+                            normed[0],
+                            normed[1]
+                        );
+                        let qkv_name_dbg =
+                            format!("model.layers.{layer}.ssm.qkv_proj.weight");
+                        if let Some(rt) = &qweights.hadamard {
+                            if let Some(t) =
+                                rt.prepare(&normed[..seq_len * h], &qkv_name_dbg, seq_len, h)
+                            {
+                                let s2: f64 =
+                                    t.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                                eprintln!(
+                                    "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+                                    "hd_transformed",
+                                    t.len(),
+                                    s2.sqrt(),
+                                    t[0],
+                                    t[1]
+                                );
+                            }
+                        }
+                    }
 
                     let _mm = tempura_kernels::matmul::CpuMatMul;
                     let mut q_dn = vec![0.0f32; seq_len * dn_dim];
@@ -4334,11 +4443,21 @@ where
                     let has_in_proj = qweights.get_f32(&in_proj_name).is_some()
                         || qweights.get_q2(&in_proj_name).is_some();
                     let has_qkv = qweights.get_f32(&qkv_name).is_some()
-                        || qweights.get_q2(&qkv_name).is_some();
+                        || qweights.get_q2(&qkv_name).is_some()
+                        || qweights.get_typed(&qkv_name).is_some();
                     // Derive key_dim from QKV weight shape: qkv_cols = 2*key_dim + dn_dim
                     let qkv_bytes = qweights.get_q2(&qkv_name).map(|w| w.len()).unwrap_or(0);
                     let qkv_elements = if qkv_bytes > 0 {
                         qkv_bytes / Q2_0_BLOCK_BYTES * Q2_0_BLOCK_SIZE / h
+                    } else if let Some(cols) = qweights.typed_out_cols(&qkv_name, h) {
+                        // Upstream Q2_0 (Bonsai 2) and any registry type
+                        cols
+                    } else if let Some(w) = qweights.get_f32(&qkv_name) {
+                        // Q8_0/Q5K/etc attention tensors dequant to f32 at
+                        // load (Qwen3.8 Q4_K_M: Q8_0 attn) -- cols from the
+                        // f32 element count (found via the 18432-vs-10240
+                        // DimensionMismatch, 2026-11-28)
+                        w.len() / h
                     } else {
                         0
                     };
@@ -4375,6 +4494,18 @@ where
                         let qkv_cols = 2 * key_dim + dn_dim;
                         let mut qkv_buf = vec![0.0f32; seq_len * qkv_cols];
                         qmm(None, &normed, &qkv_name, &mut qkv_buf, seq_len, qkv_cols, h);
+                        if std::env::var("TEMPURA_TRACE_CMP").is_ok() && layer == 0 {
+                            let s2: f64 =
+                                qkv_buf.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                            eprintln!(
+                                "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+                                "linear_attn_qkv_mixed",
+                                qkv_buf.len(),
+                                s2.sqrt(),
+                                qkv_buf[0],
+                                qkv_buf[1]
+                            );
+                        }
                         qmm(None, &normed, &gate_name, &mut z_gate, seq_len, dn_dim, h);
                         if std::env::var("TEMPURA_TRACE_LAYERS").is_ok()
                             && seq_len == 1
@@ -4419,6 +4550,9 @@ where
                         qmm(None, &normed, &beta_name, &mut beta, seq_len, dn_heads, h);
                     }
 
+                    tt_stats("alpha-0", &alpha);
+                    tt_stats("beta-0", &beta);
+                    tt_stats("z_raw-0", &z_gate);
                     // Pre-compute gate and beta (matching qwen35.cpp lines 436-451)
                     // ssm_a stores -exp(A_log) directly (already negative per-head)
                     let ssm_a_w = qweights.get_f32(&format!("{prefix}.ssm.A_log"));
@@ -4487,15 +4621,38 @@ where
                             &conv_input,
                             seq_len,
                         );
+                        tt_stats("conv_output_raw-0", &conv_out);
                         // SiLU on entire conv output
                         for x in conv_out.iter_mut() {
                             *x = *x / (1.0 + (-*x).exp());
+                        }
+                        tt_stats("conv_output_silu-0", &conv_out);
+                        if std::env::var("TEMPURA_TRACE_CMP").is_ok() && layer == 0 {
+                            let qs: Vec<f32> = (0..seq_len)
+                                .flat_map(|t| conv_out[t * conv_dim..t * conv_dim + key_dim].to_vec())
+                                .collect();
+                            let ks: Vec<f32> = (0..seq_len)
+                                .flat_map(|t| {
+                                    conv_out[t * conv_dim + key_dim..t * conv_dim + 2 * key_dim]
+                                        .to_vec()
+                                })
+                                .collect();
+                            let vs: Vec<f32> = (0..seq_len)
+                                .flat_map(|t| {
+                                    conv_out[t * conv_dim + 2 * key_dim
+                                        ..t * conv_dim + 2 * key_dim + dn_dim]
+                                        .to_vec()
+                                })
+                                .collect();
+                            tt_stats("raw_q_slice-0", &qs);
+                            tt_stats("raw_k_slice-0", &ks);
+                            tt_stats("raw_v_slice-0", &vs);
                         }
                         // Split Q(key_dim), K(key_dim), V(dn_dim) and GQA-repeat Q/K to dn_dim
                         for t in 0..seq_len {
                             let src = &conv_out[t * conv_dim..];
                             for vh in 0..dn_heads {
-                                let kh = vh * n_k_heads / dn_heads;
+                                let kh = vh % n_k_heads; // round-robin GQA (ggml gated_delta_net: iq1 = iv1 % neq1)
                                 let q_src = kh * dn_head_dim;
                                 let k_src = key_dim + kh * dn_head_dim;
                                 q_dn[t * dn_dim + vh * dn_head_dim
@@ -4510,6 +4667,11 @@ where
                         }
                     }
 
+                    tt_stats("gate-0", &alpha);
+                    tt_stats("beta_sigmoid-0", &beta);
+                    tt_stats("q_conv_predelta-0", &q_dn);
+                    tt_stats("k_conv_predelta-0", &k_dn);
+                    tt_stats("v_conv_predelta-0", &v_dn);
                     // L2 normalize Q and K per head (qwen35.cpp lines 538-539)
                     for t in 0..seq_len {
                         for hd in 0..dn_heads {
@@ -4571,6 +4733,7 @@ where
                         .unwrap();
                     }
 
+                    tt_stats("attn_output-0", &dn_out);
                     if let Some(norm_w) = qweights.get_f32(&format!("{prefix}.ssm.norm.weight")) {
                         for t in 0..seq_len {
                             for head in 0..dn_heads {
@@ -4589,12 +4752,15 @@ where
                         }
                     }
 
+                    tt_stats("normed_attn_out-0", &dn_out);
+                    tt_stats("z-0", &z_gate);
                     if has_in_proj || has_qkv {
                         for i in 0..dn_out.len() {
                             let z_silu = z_gate[i] / (1.0 + (-z_gate[i]).exp());
                             dn_out[i] *= z_silu;
                         }
                     }
+                    tt_stats("final_output-0", &dn_out);
 
                     let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
                     let mut o_proj_dn = vec![0.0f32; seq_len * h];
@@ -4608,9 +4774,11 @@ where
                         dn_dim,
                     );
 
+                    tt_stats("linear_attn_out-0", &o_proj_dn);
                     for i in 0..hidden.len() {
                         hidden[i] += o_proj_dn[i];
                     }
+                    tt_stats("attn_residual-0", &hidden);
                     deltanet_layer_idx += 1;
 
                     // Fall through to FFN below
@@ -4681,6 +4849,15 @@ where
                             | Some(PreIndexedWeight::Q2Tiled { q2: Some(w) }) => {
                                 w.len() / ((h / Q2_0_BLOCK_SIZE) * Q2_0_BLOCK_BYTES)
                             }
+                            Some(PreIndexedWeight::Typed(_, w)) => {
+                                // Upstream Q2_0 (Bonsai 2) etc.: row bytes
+                                // from the typed length via the q_norm-free
+                                // generic path below.
+                                let _ = w;
+                                qweights
+                                    .typed_out_cols(&layer_names[layer].2, h)
+                                    .unwrap_or(q_dim)
+                            }
                             Some(w) if w.as_q4k().is_some() => {
                                 let bytes = w.as_q4k().unwrap();
                                 let row_bytes = (h / 256) * 144;
@@ -4690,6 +4867,12 @@ where
                             _ => q_dim,
                         }
                     };
+                    if std::env::var("TEMPURA_DBG_QGATE").is_ok() {
+                        eprintln!(
+                            "[DBG] layer {layer} q_weight_cols={q_weight_cols} q_dim={q_dim} iw={:?}",
+                            indexed_layers[layer].q_proj.is_some()
+                        );
+                    }
                     let has_q_gate = q_weight_cols > q_dim && !no_qgate;
                     let actual_q_cols = if has_q_gate { q_weight_cols } else { q_dim };
 
@@ -6454,12 +6637,44 @@ where
                 .unwrap();
         } else if let Some(w) = qweights.get_f16(lm_head_name) {
             tempura_kernels::f16_gemv::f16_gemv(last_hidden, w, &mut logits, cfg.vocab_size, h);
+        } else if let Some((dtype, w)) = qweights.get_typed(lm_head_name) {
+            // Upstream Q2_0 (Bonsai 2) and other registry types. The
+            // lm_head is a folded weight when the prism.hadamard runtime
+            // is active -- transform the final-normed hidden first.
+            let hd_t: Option<Vec<f32>> = match &qweights.hadamard {
+                Some(rt) => rt.prepare(last_hidden, lm_head_name, 1, h),
+                None => None,
+            };
+            let a: &[f32] = match &hd_t {
+                Some(b) => b.as_slice(),
+                None => last_hidden,
+            };
+            tempura_kernels::ggml::mul_mat::mul_mat_q(
+                dtype,
+                w,
+                a,
+                &mut logits,
+                1,
+                cfg.vocab_size,
+                h,
+            );
         } else if let Some(w) = qweights.get_q2(lm_head_name) {
             tempura_kernels::quantized::q2_0_gemv(w, last_hidden, &mut logits, cfg.vocab_size, h);
         } else {
             let w = qweights.get_f32(lm_head_name).unwrap();
+            // Tied-output Bonsai 2 (v2): the f32 lm_head rows are the
+            // LATENT token embedding -- the folded forward transform
+            // applies to the final hidden before this matmul.
+            let hd_t: Option<Vec<f32>> = match &qweights.hadamard {
+                Some(rt) => rt.prepare(last_hidden, lm_head_name, 1, h),
+                None => None,
+            };
+            let a: &[f32] = match &hd_t {
+                Some(b) => b.as_slice(),
+                None => last_hidden,
+            };
             self.pipeline
-                .matmul_bt(last_hidden, w, &mut logits, 1, cfg.vocab_size, h)
+                .matmul_bt(a, w, &mut logits, 1, cfg.vocab_size, h)
                 .unwrap();
         }
         apply_final_logit_softcap(&mut logits, cfg.final_logit_softcapping);
@@ -6857,7 +7072,7 @@ where
                                 conv_in[ch] = s / (1.0 + (-s).exp());
                             }
                             for vh in 0..dn_heads {
-                                let kh = vh * n_k_heads / dn_heads;
+                                let kh = vh % n_k_heads; // round-robin GQA (ggml gated_delta_net)
                                 q_s[vh * dn_head_dim..(vh + 1) * dn_head_dim].copy_from_slice(
                                     &conv_in[kh * dn_head_dim..kh * dn_head_dim + dn_head_dim],
                                 );
@@ -8414,13 +8629,16 @@ where
             .map(|l| {
                 let dn = dn_names[l].as_ref()?;
                 let qkv_cols = qweights
-                    .get_q2(&dn.qkv_proj)
-                    .map(|w| {
-                        let row_bytes = (h / Q2_0_BLOCK_SIZE) * Q2_0_BLOCK_BYTES;
-                        w.len() / row_bytes
+                    .typed_out_cols(&dn.qkv_proj, h)
+                    .or_else(|| {
+                        qweights.get_q2(&dn.qkv_proj).map(|w| {
+                            let row_bytes = (h / Q2_0_BLOCK_SIZE) * Q2_0_BLOCK_BYTES;
+                            w.len() / row_bytes
+                        })
                     })
                     .or_else(|| qweights.get_q2_tiled(&dn.qkv_proj).map(|(_, n, _)| n))
                     .or_else(|| qweights.get_tl2(&dn.qkv_proj).map(|t| t.m))
+                    .or_else(|| qweights.get_f32(&dn.qkv_proj).map(|w| w.len() / h))
                     .unwrap_or(dn_dim);
                 let key_dim = if qkv_cols > dn_dim {
                     (qkv_cols - dn_dim) / 2
@@ -8454,10 +8672,12 @@ where
         let q_weight_cols = first_attn
             .and_then(|l| {
                 let qn = &layer_names[l].2;
-                let row_bytes = (h / Q2_0_BLOCK_SIZE) * Q2_0_BLOCK_BYTES;
                 qweights
-                    .get_q2(qn)
-                    .map(|w| w.len() / row_bytes)
+                    .typed_out_cols(qn, h)
+                    .or_else(|| {
+                        let row_bytes = (h / Q2_0_BLOCK_SIZE) * Q2_0_BLOCK_BYTES;
+                        qweights.get_q2(qn).map(|w| w.len() / row_bytes)
+                    })
                     .or_else(|| qweights.get_q2_tiled(qn).map(|(_, n, _)| n))
                     .or_else(|| qweights.get_tl2(qn).map(|t| t.m))
             })
@@ -8836,7 +9056,7 @@ where
                             }
                             let cv = fsm!(cvp, dg.conv_dim);
                             for vh in 0..dn_heads {
-                                let kh = vh * dg.n_k_heads / dn_heads;
+                                let kh = vh % dg.n_k_heads; // round-robin GQA (ggml gated_delta_net)
                                 q_s[vh*dn_head_dim..(vh+1)*dn_head_dim].copy_from_slice(&cv[kh*dn_head_dim..kh*dn_head_dim+dn_head_dim]);
                                 k_s[vh*dn_head_dim..(vh+1)*dn_head_dim].copy_from_slice(&cv[dg.key_dim+kh*dn_head_dim..dg.key_dim+kh*dn_head_dim+dn_head_dim]);
                             }

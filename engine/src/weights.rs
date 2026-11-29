@@ -348,6 +348,10 @@ pub struct QuantizedWeights {
     mmap_q4k: HashMap<String, (usize, usize)>,
     mmap_q6k: HashMap<String, (usize, usize)>,
     mmap_q2: HashMap<String, (usize, usize)>,
+    /// mmap-backed typed tensors (upstream Q2_0 etc.): name -> (offset, len, type)
+    mmap_typed: HashMap<String, (usize, usize, tempura_kernels::ggml::GgmlType)>,
+    /// prism.hadamard activation runtime (Bonsai 2 folded weights)
+    pub hadamard: Option<crate::hadamard::HadamardRuntime>,
     q2_i2s: HashMap<String, (Vec<u8>, Vec<f32>, usize, usize)>,
     q2x4: HashMap<String, (Vec<u8>, usize, usize)>,
     q2_tiled: HashMap<String, (Vec<u8>, usize, usize)>,
@@ -379,6 +383,8 @@ impl QuantizedWeights {
             mmap_q4k: HashMap::new(),
             mmap_q6k: HashMap::new(),
             mmap_q2: HashMap::new(),
+            mmap_typed: HashMap::new(),
+            hadamard: None,
             q2_i2s: HashMap::new(),
             q2x4: HashMap::new(),
             q2_tiled: HashMap::new(),
@@ -412,6 +418,8 @@ impl QuantizedWeights {
             mmap_q4k: HashMap::new(),
             mmap_q6k: HashMap::new(),
             mmap_q2: HashMap::new(),
+            mmap_typed: HashMap::new(),
+            hadamard: None,
             q2_i2s: HashMap::new(),
             q2x4: HashMap::new(),
             q2_tiled: HashMap::new(),
@@ -475,6 +483,8 @@ impl QuantizedWeights {
             mmap_q4k: HashMap::new(),
             mmap_q6k: HashMap::new(),
             mmap_q2: HashMap::new(),
+            mmap_typed: HashMap::new(),
+            hadamard: None,
             q2_i2s: HashMap::new(),
             q2x4: HashMap::new(),
             q2_tiled: HashMap::new(),
@@ -502,6 +512,8 @@ impl QuantizedWeights {
             mmap_q4k: HashMap::new(),
             mmap_q6k: HashMap::new(),
             mmap_q2: HashMap::new(),
+            mmap_typed: HashMap::new(),
+            hadamard: None,
             q2_i2s: HashMap::new(),
             q2x4: HashMap::new(),
             q2_tiled: HashMap::new(),
@@ -796,6 +808,27 @@ impl QuantizedWeights {
         self.mmap_q2.insert(name, (offset, len));
     }
 
+    pub fn register_mmap_typed(
+        &mut self,
+        name: String,
+        offset: usize,
+        len: usize,
+        dtype: tempura_kernels::ggml::GgmlType,
+    ) {
+        self.mmap_typed.insert(name, (offset, len, dtype));
+    }
+
+    /// Output columns of a typed weight with input width k (row bytes from
+    /// the kernels registry). None if the tensor is not typed.
+    pub fn typed_out_cols(&self, name: &str, k: usize) -> Option<usize> {
+        let (dtype, w) = self.get_typed(name)?;
+        let row_bytes = tempura_kernels::ggml::quantize::quantized_row_size(k, dtype);
+        if row_bytes == 0 {
+            return None;
+        }
+        Some(w.len() / row_bytes)
+    }
+
     pub fn get_f32(&self, name: &str) -> Option<&[f32]> {
         self.f32_tensors.get(name).map(|v| v.as_slice())
     }
@@ -897,8 +930,49 @@ impl QuantizedWeights {
                     output[blk * 128 + i] = (q - 1) as f32 * scale;
                 }
             }
+        } else if let Some((dtype, w)) = self.get_typed("model.embed_tokens.weight") {
+            // Upstream Q2_0 (Bonsai 2): dequant the latent row
+            let row_bytes = tempura_kernels::ggml::quantize::quantized_row_size(hidden_size, dtype);
+            let row_off = token_id as usize * row_bytes;
+            let row = &w[row_off..row_off + row_bytes];
+            let mut tmp = vec![0.0f32; hidden_size];
+            tempura_kernels::ggml::dequantize::dequantize_row(
+                row,
+                &mut tmp,
+                dtype,
+                hidden_size,
+            );
+            output.copy_from_slice(&tmp);
         } else {
             panic!("no embedding weights found");
+        }
+        // prism.hadamard latent embedding: restore the primal basis
+        if std::env::var("TEMPURA_TRACE_RAW_EMBED").is_ok() {
+            let s2: f64 = output.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            eprintln!(
+                "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+                "raw_latent_row",
+                output.len(),
+                s2.sqrt(),
+                output[0],
+                output[1]
+            );
+        }
+        if let Some(rt) = &self.hadamard {
+            if rt.inverse.contains("model.embed_tokens.weight") {
+                rt.inverse_rows(output, hidden_size);
+                if std::env::var("TEMPURA_TRACE_RAW_EMBED").is_ok() {
+                    let s2: f64 = output.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                    eprintln!(
+                        "[TT] {:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+                        "post_inverse_row",
+                        output.len(),
+                        s2.sqrt(),
+                        output[0],
+                        output[1]
+                    );
+                }
+            }
         }
     }
 
@@ -1035,9 +1109,12 @@ impl QuantizedWeights {
     }
 
     pub fn get_typed(&self, name: &str) -> Option<(tempura_kernels::ggml::GgmlType, &[u8])> {
-        self.typed_tensors
-            .get(name)
-            .map(|(t, d)| (*t, d.as_slice()))
+        if let Some((t, d)) = self.typed_tensors.get(name) {
+            return Some((*t, d.as_slice()));
+        }
+        self.mmap_typed.get(name).and_then(|&(off, len, t)| {
+            self.mmap.as_ref().map(|m| (t, &m[off..off + len]))
+        })
     }
 
     pub fn tensor_type(&self, name: &str) -> Option<tempura_kernels::ggml::GgmlType> {

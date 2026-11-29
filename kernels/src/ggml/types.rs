@@ -40,9 +40,14 @@ pub enum GgmlType {
     MXFP4 = 39,
     NVFP4 = 40,
     Q1_0 = 41,
+    /// Upstream ggml Q2_0 (PrismML-upstreamed ternary, QK=64, 18 B/block:
+    /// f16 scale + 16 packed bytes; codes 00=-1, 01=0, 10=+1, 11=+2, value
+    /// = (code-1)*d). This is the layout Bonsai 2 GGUFs use; the OLD
+    /// PrismML fork layout (QK=128, 34 B) is legacy gen-1 only.
+    Q2_0 = 42,
 }
 
-pub const GGML_TYPE_COUNT: usize = 42;
+pub const GGML_TYPE_COUNT: usize = 43;
 
 impl GgmlType {
     pub fn from_u32(v: u32) -> Option<Self> {
@@ -81,6 +86,7 @@ impl GgmlType {
             39 => Some(Self::MXFP4),
             40 => Some(Self::NVFP4),
             41 => Some(Self::Q1_0),
+            42 => Some(Self::Q2_0),
             _ => None,
         }
     }
@@ -114,6 +120,7 @@ impl GgmlType {
             Self::MXFP4 => 32,
             Self::NVFP4 => 64,
             Self::Q1_0 => 128,
+            Self::Q2_0 => 64,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
             Self::IQ2XXS | Self::IQ2XS | Self::IQ2S => 256,
             Self::IQ3XXS | Self::IQ3S => 256,
@@ -157,6 +164,7 @@ impl GgmlType {
             Self::TQ1_0 => blocks::BLOCK_TQ1_0_SIZE,
             Self::TQ2_0 => blocks::BLOCK_TQ2_0_SIZE,
             Self::Q1_0 => blocks::BLOCK_Q1_0_SIZE,
+            Self::Q2_0 => 2 + 64 / 4,
             Self::MXFP4 => blocks::BLOCK_MXFP4_SIZE,
             Self::NVFP4 => blocks::BLOCK_NVFP4_SIZE,
         }
@@ -195,6 +203,7 @@ impl GgmlType {
             Self::IQ4XS => "iq4_xs",
             Self::TQ1_0 => "tq1_0",
             Self::TQ2_0 => "tq2_0",
+            Self::Q2_0 => "q2_0",
             Self::Q1_0 => "q1_0",
             Self::MXFP4 => "mxfp4",
             Self::NVFP4 => "nvfp4",
@@ -210,6 +219,7 @@ impl GgmlType {
             | Self::Q5_0
             | Self::Q8_0
             | Self::Q1_0
+            | Self::Q2_0
             | Self::MXFP4
             | Self::NVFP4
             | Self::IQ4NL => Self::Q8_0,

@@ -4,8 +4,7 @@ use super::iq_tables::KVALUES_MXFP4;
 
 // -- Basic quants (QK = 32) -------------------------------------------------
 
-pub fn dequantize_row_q4_0(blocks: &[BlockQ4_0], output: &mut [f32]) {
-    const QK: usize = 32;
+pub fn dequantize_row_q4_0(blocks: &[BlockQ4_0], output: &mut [f32]) {    const QK: usize = 32;
     assert_eq!(output.len(), blocks.len() * QK);
     for (i, blk) in blocks.iter().enumerate() {
         let d = f16_to_f32(blk.d);
@@ -864,6 +863,10 @@ pub fn dequantize_row(
         }
         Q1_0 => {
             dequantize_row_q1_0(data, output, num_elements);
+        }
+        Q2_0 => {
+            let blocks = cast_blocks_aligned::<BlockQ2_0>(data, num_elements, 64);
+            dequantize_row_q2_0(blocks, output);
         }
         MXFP4 => {
             let blocks = cast_blocks_aligned::<BlockMxfp4>(data, num_elements, 32);

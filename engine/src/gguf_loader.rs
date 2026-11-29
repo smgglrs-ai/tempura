@@ -670,10 +670,11 @@ pub fn dequant_q2_0_pub(data: &[u8], num_elements: usize) -> Vec<f32> {
 }
 
 fn dequant_q2_0(data: &[u8], num_elements: usize) -> Vec<f32> {
-    // PrismML Q2_0: QK=128, 34 bytes per block (2-byte f16 scale + 32 bytes packed)
-    // Encoding: (q - 1) * scale -> 00=-1, 01=0, 10=+1, 11=+2
-    const QK: usize = 128;
-    const BLOCK_BYTES: usize = 34;
+    // Upstream ggml Q2_0 (Bonsai 2): QK=64, 18 bytes per block (2-byte f16
+    // scale + 16 bytes packed). Encoding: (q - 1) * scale -> 00=-1, 01=0,
+    // 10=+1, 11=+2 (the old gen-1 PrismML QK=128/34 B layout is dropped).
+    const QK: usize = 64;
+    const BLOCK_BYTES: usize = 18;
     let num_blocks = num_elements / QK;
     let mut output = vec![0.0f32; num_elements];
     for blk in 0..num_blocks {
@@ -1017,6 +1018,32 @@ impl GgufValue {
         }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            GgufValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32_array(&self) -> Option<Vec<i32>> {
+        match self {
+            GgufValue::Array(arr) => {
+                let mut result = Vec::with_capacity(arr.len());
+                for v in arr {
+                    match v {
+                        GgufValue::I32(x) => result.push(*x),
+                        GgufValue::U32(x) => result.push(*x as i32),
+                        GgufValue::I64(x) => result.push(*x as i32),
+                        GgufValue::U64(x) => result.push(*x as i32),
+                        _ => return None,
+                    }
+                }
+                Some(result)
+            }
+            _ => None,
+        }
+    }
+
     pub fn as_f32_array(&self) -> Option<Vec<f32>> {
         match self {
             GgufValue::Array(arr) => {
@@ -1140,6 +1167,134 @@ fn detect_and_apply_hybrid_layers(
         .get(&format!("{arch}.ssm.time_step_a"))
         .and_then(|v| v.as_f32())
         .or_else(|| metadata.get("ssm.time_step_a").and_then(|v| v.as_f32()));
+}
+
+/// Parse prism.hadamard.* metadata (PrismML Bonsai 2) into the activation
+/// runtime. Weight names are GGUF names -- mapped to tempura HF-style names.
+fn build_hadamard_runtime(
+    metadata: &HashMap<String, GgufValue>,
+    config: &ModelConfig,
+) -> Option<crate::hadamard::HadamardRuntime> {
+    if metadata.get("prism.hadamard.version").is_none() {
+        return None;
+    }
+    let arch = metadata
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("llama");
+    let block_size = metadata
+        .get("prism.hadamard.block_size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1024) as usize;
+    let transform = metadata
+        .get("prism.hadamard.transform")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let axis = metadata
+        .get("prism.hadamard.axis")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let sign_mode = metadata
+        .get("prism.hadamard.sign_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("identity");
+    assert_eq!(transform, "normalized-sylvester-walsh-hadamard",
+        "unsupported prism.hadamard.transform: {transform}");
+    assert_eq!(axis, "input-last-dimension",
+        "unsupported prism.hadamard.axis: {axis}");
+    assert!(block_size.is_power_of_two(), "bad prism.hadamard.block_size");
+
+    let mut signs = std::collections::HashMap::new();
+    if sign_mode == "explicit" {
+        let widths = metadata
+            .get("prism.hadamard.sign_widths")
+            .and_then(|v| v.as_u32_array())
+            .unwrap_or_default();
+        let values = metadata
+            .get("prism.hadamard.sign_values")
+            .and_then(|v| v.as_i32_array())
+            .unwrap_or_default();
+        let mut off = 0usize;
+        for &w in &widths {
+            let w = w as usize;
+            assert!(off + w <= values.len(), "prism.hadamard sign overflow");
+            let vec: Vec<f32> = values[off..off + w]
+                .iter()
+                .map(|&v| v as f32)
+                .collect();
+            signs.insert(w, vec);
+            off += w;
+        }
+    }
+
+    let weight_names = metadata
+        .get("prism.hadamard.weight_names")
+        .and_then(|v| v.as_string_array())
+        .unwrap_or_default();
+    let folded: std::collections::HashSet<String> = weight_names
+        .iter()
+        .map(|n| {
+            map_gguf_name(n, arch)
+                .unwrap_or_else(|| (*n).to_string())
+        })
+        .collect();
+
+    let inverse = metadata
+        .get("prism.hadamard.inverse_weight_names")
+        .and_then(|v| v.as_string_array())
+        .unwrap_or_default()
+        .iter()
+        .map(|n| {
+            map_gguf_name(n, arch)
+                .unwrap_or_else(|| (*n).to_string())
+        })
+        .collect();
+
+    // GDN v-head permutation geometry: hd = ssm.state_size,
+    // n_k = ssm.group_count, rep = time_step_rank / group_count
+    let gdn_v_grouped = if metadata
+        .get("prism.hadamard.gdn_v_grouped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let hd = metadata
+            .get(&format!("{arch}.ssm.state_size"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(128) as usize;
+        let nk = metadata
+            .get(&format!("{arch}.ssm.group_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16) as usize;
+        let dt_rank = metadata
+            .get(&format!("{arch}.ssm.time_step_rank"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(48) as usize;
+        assert!(dt_rank % nk == 0);
+        Some((hd, nk, dt_rank / nk))
+    } else {
+        None
+    };
+
+    // Version 2 (tied output): no output.weight in weight_names -- the
+    // lm_head IS the latent token embedding; the forward transform applies
+    // to the final hidden before the lm_head matmul (llama.cpp
+    // load_hparams_hadamard ties token_embd into weight_blocks).
+    let mut folded = folded;
+    if metadata
+        .get("prism.hadamard.tied_output")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        folded.insert("lm_head.weight".to_string());
+    }
+
+    Some(crate::hadamard::HadamardRuntime {
+        block_size,
+        signs,
+        folded,
+        inverse,
+        gdn_v_grouped,
+    })
 }
 
 pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConfig, LoadError> {
@@ -1472,7 +1627,7 @@ fn convert_ggml_type(dtype: GgmlType) -> tempura_kernels::ggml::GgmlType {
         GgmlType::I2S => GT::TQ1_0,
         GgmlType::NVFP4 => GT::NVFP4,
         GgmlType::Q1_0 => GT::Q1_0,
-        GgmlType::Q2_0 => GT::Q2K,
+        GgmlType::Q2_0 => GT::Q2_0,
     }
 }
 
@@ -2159,6 +2314,7 @@ impl GgufLoader {
         }
 
         let mut qw = crate::weights::QuantizedWeights::new_typed(typed_tensors, f32_tensors);
+        qw.hadamard = build_hadamard_runtime(&self.metadata, &self.config);
 
         if let Some(mmap) = self.mmap {
             for (name, &(off, len, dtype)) in &self.mmap_ranges {
@@ -2180,7 +2336,11 @@ impl GgufLoader {
                         qw.register_mmap_q6k(key, off, len);
                     }
                     GgmlType::Q2_0 => {
-                        qw.register_mmap_q2(key, off, len);
+                        // Upstream Q2_0 (Bonsai 2): serve through the typed
+                        // registry path (get_typed -> mul_mat_q) instead of
+                        // the legacy gen-1 PrismML LUT kernels (which parse
+                        // the OLD QK=128/34 B layout).
+                        qw.register_mmap_typed(key, off, len, convert_ggml_type(GgmlType::Q2_0));
                     }
                     _ => {}
                 }
@@ -2294,29 +2454,12 @@ impl GgufLoader {
         let mut q2_count = 0usize;
         for (name, &(_, _, dtype)) in &self.mmap_ranges {
             if dtype == GgmlType::Q2_0 {
-                q2_count += 1;
-                if let Some(dims) = self.raw_tensor_dims.get(name) {
-                    if dims.len() >= 2 {
-                        shapes.insert(name.clone(), (dims[1] as usize, dims[0] as usize));
-                    }
-                }
-            }
-        }
-        if q2_count > 0 && shapes.is_empty() {
-            eprintln!(
-                "[Q2_0] {} Q2_0 in mmap_ranges but 0 matches in raw_tensor_dims ({} entries)",
-                q2_count,
-                self.raw_tensor_dims.len()
-            );
-            if let Some(first_q2) = self
-                .mmap_ranges
-                .iter()
-                .find(|(_, &(_, _, d))| d == GgmlType::Q2_0)
-            {
-                eprintln!("[Q2_0] Example mmap key: {:?}", first_q2.0);
-            }
-            if let Some(first_dim) = self.raw_tensor_dims.keys().next() {
-                eprintln!("[Q2_0] Example raw_dim key: {:?}", first_dim);
+                // Type 42 is the UPSTREAM ggml Q2_0 (QK=64, 18 B) since
+                // Bonsai 2 -- served through the typed registry path. The
+                // legacy gen-1 PrismML layout (QK=128, 34 B) that fed the
+                // LUT/tiled kernels is dropped: current llama.cpp cannot
+                // load those files either.
+                continue;
             }
         }
         shapes
