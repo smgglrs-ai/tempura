@@ -1093,6 +1093,124 @@ impl CutileRoPE {
         Ok(z_arc)
     }
 
+    /// RoPE with CALLER-SUPPLIED per-position cos/sin tables (MLA): the
+    /// YaRN mscale/corr-dim chain of llama.cpp's deepseek2 rope cannot be
+    /// expressed as (theta, attn_factor), so the engine computes the exact
+    /// tables on the host (engine `MlaRope::cos_sin`) and hands them over.
+    /// `cos_pos`/`sin_pos` are `[seq_len * half]` (one row per position);
+    /// the rotation is NORM-mode (adjacent pairs), same as
+    /// [`Self::forward_device_scratch`].  The tables are cached in the
+    /// scratch keyed by the positions slice, so the 27-layer loop uploads
+    /// once per chunk (decode: once per token).
+    ///
+    /// SCRATCH CONSTRAINT: keep one scratch per (tensor role) -- the cache
+    /// key cannot distinguish table CONTENT, only positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_device_scratch_custom(
+        &self,
+        x_dev: &Arc<Tensor<f32>>,
+        positions: &[u32],
+        cos_pos: &[f32],
+        sin_pos: &[f32],
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        scratch: &mut RopeScratch,
+        stream: &Arc<Stream>,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let num_sh = seq_len * n_heads;
+        if scratch.head_dim != head_dim {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_device_scratch_custom: scratch head_dim {} != {head_dim}",
+                scratch.head_dim
+            )));
+        }
+        if !head_dim.is_multiple_of(2) {
+            return Err(KernelError::InvalidConfig(format!(
+                "head_dim must be even, got {head_dim}"
+            )));
+        }
+        let half = head_dim / 2;
+        if cos_pos.len() != seq_len * half || sin_pos.len() != seq_len * half {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_device_scratch_custom: cos/sin rows {} != seq {seq_len} x half {half}",
+                cos_pos.len()
+            )));
+        }
+
+        scratch.ensure_capacity(num_sh, stream)?;
+
+        // Cache hit: same positions -> same tables (the MLA rope tables are
+        // a pure function of position).
+        let cs_hit = scratch.cs_positions.as_slice() == positions
+            && scratch.cos_t.is_some()
+            && scratch.sin_t.is_some()
+            && scratch.cs_theta.is_nan();
+        let (cos_t, sin_t) = if cs_hit {
+            (
+                scratch.cos_t.clone().unwrap(),
+                scratch.sin_t.clone().unwrap(),
+            )
+        } else {
+            // Expand per (seq, head): heads share the position's row.
+            let mut cos_exp = vec![0.0f32; num_sh * half];
+            let mut sin_exp = vec![0.0f32; num_sh * half];
+            for s in 0..seq_len {
+                for h in 0..n_heads {
+                    let sh = s * n_heads + h;
+                    cos_exp[sh * half..(sh + 1) * half]
+                        .copy_from_slice(&cos_pos[s * half..(s + 1) * half]);
+                    sin_exp[sh * half..(sh + 1) * half]
+                        .copy_from_slice(&sin_pos[s * half..(s + 1) * half]);
+                }
+            }
+            let upload_vec = |v: Vec<f32>| -> Result<Arc<Tensor<f32>>> {
+                Ok(api::copy_host_vec_to_device(&Arc::new(v))
+                    .sync_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                    .into())
+            };
+            let cos_t = upload_vec(cos_exp)?;
+            let sin_t = upload_vec(sin_exp)?;
+            scratch.cs_theta = f32::NAN;
+            scratch.cs_positions = positions.to_vec();
+            (cos_t, sin_t)
+        };
+
+        // Fused interleaved kernel (the standard path -- head_dim is a pow2
+        // on every MLA model: rope dims are 64).
+        let z_tensor = scratch
+            .z
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .unwrap_or_else(|| {
+                api::zeros::<f32>(&[scratch.cap_num_sh * scratch.head_dim])
+                    .sync_on(stream)
+                    .expect("RopeScratch: z fallback alloc failed")
+            });
+
+        let (z_t, _x, c_ret, s_ret) = unsafe {
+            kernels::cutile_rope_interleaved(
+                z_tensor.partition([half]),
+                x_dev.clone(),
+                cos_t,
+                sin_t,
+            )
+            .generics(vec![half.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
+
+        if !cs_hit {
+            scratch.cos_t = Some(c_ret);
+            scratch.sin_t = Some(s_ret);
+        }
+
+        let z_arc = Arc::new(z_t.unpartition());
+        scratch.z = Some(z_arc.clone());
+        Ok(z_arc)
+    }
+
     /// Gemma-4 RoPE with a pair-count freeze: identical to
     /// [`Self::forward_device_scratch`] except the cos/sin tables hold the
     /// identity (freq 0 -> cos 1, sin 0) for every pair `d >= freeze_pairs`

@@ -715,10 +715,69 @@ struct G4State {
     add_bufs: RefCell<HashMap<usize, Option<Arc<Tensor<f32>>>>>,
 }
 
+/// MLA (deepseek2) GPU state: the latent-attention plumbing the
+/// Llama-shaped paths do not carry. Present iff `config.mla` -- every
+/// other arch leaves this None and takes the existing paths unchanged.
+struct MlaGpuState {
+    /// Pool row width = next_pow2(cache_dim) (see
+    /// CutileKvCache::effective_dims): the pow2 tile constraint of the
+    /// paged flash attention. 576 -> 1024 on V2-Lite.
+    kv_dim_pool: usize,
+    /// C-tile granularity of the strided gather/scatter kernels (64: every
+    /// MLA offset/width -- kv_lora 512, rope 64, nope 128, v_head 128,
+    /// q_head_dim 192, h 2048 -- is a multiple).
+    c_tile: usize,
+    /// Per-tensor rope scratches (Norm-mode over the compact rope portion,
+    /// custom YaRN tables from engine MlaRope).
+    rope_q: RefCell<RopeScratch>,
+    rope_k: RefCell<RopeScratch>,
+    /// Latent (kv_a) RMSNorm: blocks = seq rows of kv_lora.
+    latent_norm: RefCell<RmsnormScratch>,
+    /// q_a RMSNorm (q_lora models; scratch reused as [seq, q_lora]).
+    qa_norm: RefCell<RmsnormScratch>,
+    /// q_attn staging [seq, n_heads, kv_dim_pool] (zero-padded absorbed q).
+    q_attn_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Padded latent K rows [seq, kv_dim_pool] (also written as V).
+    k_pad_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Gathered q_nope per head [seq, nope] (absorb GEMM input).
+    q_nope_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Absorbed q per head [seq, kv_lora] (GEMM output staging).
+    q_abs_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Gathered q_pe per head [seq, rope_dim].
+    q_pe_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Gathered attention-output latent per head [seq, kv_lora].
+    lat_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// v_b head output per head [seq, v_head].
+    v_h_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Attention output [seq, n_heads * v_head] (o_proj input).
+    attn_out_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// m=1 GEMV zero-pad buffers keyed (rows, pad_cols).
+    gemv_pad_bufs: RefCell<HashMap<(usize, usize), Arc<Tensor<f32>>>>,
+    /// Residual-add scratch keyed by element count.
+    add_bufs: RefCell<HashMap<usize, Option<Arc<Tensor<f32>>>>>,
+    /// SiLU-mul scratch keyed by width.
+    silu_bufs: RefCell<HashMap<usize, Option<Arc<Tensor<f32>>>>>,
+    /// MoE: gathered expert activation [max_rows, h_pad] (grown on demand).
+    moe_x_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// MoE accumulator ping-pong pair [seq, h_pad].
+    moe_acc: RefCell<[Option<Arc<Tensor<f32>>>; 2]>,
+    /// MoE per-expert inverse index [-1; seq] (i32, uploaded per expert).
+    moe_inv_buf: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// MoE per-expert weight row [seq] (f32, uploaded per expert).
+    moe_w_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// MoE expert gather index upload [rows] (i32).
+    moe_idx_buf: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Dense-layer down_proj pad buffer [m, k_pad(e_inter)] when the
+    /// f32 weight needs padded columns.
+    dense_down_pad: RefCell<Option<Arc<Tensor<f32>>>>,
+}
+
 pub struct CutileGpuModel {
     config: ModelConfig,
     /// Gemma-4 per-layer state (None for every other arch).
     g4: Option<G4State>,
+    /// MLA (deepseek2) per-layer state (None for every other arch).
+    mla: Option<MlaGpuState>,
     /// Design capacity (elements) of each decode scratch slot, set by
     /// preallocate_scratch -- the slot-heal path reallocates at this size
     /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
@@ -1573,6 +1632,220 @@ impl CutileGpuModel {
         Ok(())
     }
 
+    /// Upload a Q4_K weight from RAW GGUF block bytes (the maybe_upload_q4k
+    /// packing, but the caller owns the byte slice -- used for the MLA
+    /// per-head v_b slices of the fused 3D blob, whose head-major byte
+    /// ranges are contiguous).
+    fn upload_q4k_bytes(
+        stream: &std::sync::Arc<cuda_core::Stream>,
+        device_weights_q4k: &mut HashMap<String, DeviceWeightQ4K>,
+        name: &str,
+        bytes: &[u8],
+        n: usize,
+        k: usize,
+    ) -> Result<(), tempura_kernels::KernelError> {
+        debug_assert!(
+            k % Q4K_BLOCK_SIZE == 0,
+            "k={k} must be a multiple of Q4K_BLOCK_SIZE={Q4K_BLOCK_SIZE}"
+        );
+        let k_blocks = k / Q4K_BLOCK_SIZE;
+        let expected_bytes = n * k_blocks * Q4K_BLOCK_BYTES;
+        if bytes.len() != expected_bytes {
+            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                "upload_q4k_bytes {name}: expected {expected_bytes} bytes (n={n} k={k}), got {}",
+                bytes.len()
+            )));
+        }
+        let total_u32s = n * k_blocks * Q4K_PACKED_U32S;
+        let mut packed: Vec<u32> = Vec::with_capacity(total_u32s);
+
+        for row in 0..n {
+            for blk in 0..k_blocks {
+                let off = (row * k_blocks + blk) * Q4K_BLOCK_BYTES;
+                let block = &bytes[off..off + Q4K_BLOCK_BYTES];
+
+                let d_f16 = u16::from_le_bytes([block[0], block[1]]);
+                packed.push(f16_bits_to_f32_inline(d_f16).to_bits());
+                let dmin_f16 = u16::from_le_bytes([block[2], block[3]]);
+                packed.push(f16_bits_to_f32_inline(dmin_f16).to_bits());
+
+                let ps = &block[4..16];
+                let mut sc = [0u8; 8];
+                let mut m = [0u8; 8];
+                for i in 0..4usize {
+                    sc[i] = ps[i] & 0x3F;
+                    sc[i + 4] = ((ps[i + 8] & 0x0F) | ((ps[i] >> 6) << 4)) & 0x3F;
+                    m[i] = ps[i + 4] & 0x3F;
+                    m[i + 4] = ((ps[i + 8] >> 4) | ((ps[i + 4] >> 6) << 4)) & 0x3F;
+                }
+                for j in 0..4usize {
+                    packed.push(sc[2 * j] as u32 | ((sc[2 * j + 1] as u32) << 8));
+                }
+                for j in 0..4usize {
+                    packed.push(m[2 * j] as u32 | ((m[2 * j + 1] as u32) << 8));
+                }
+                let qs = &block[16..144];
+                for w in 0..32usize {
+                    let b0 = qs[w * 4] as u32;
+                    let b1 = qs[w * 4 + 1] as u32;
+                    let b2 = qs[w * 4 + 2] as u32;
+                    let b3 = qs[w * 4 + 3] as u32;
+                    packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                }
+            }
+        }
+
+        debug_assert_eq!(packed.len(), total_u32s);
+        let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(packed))
+            .sync_on(stream)
+            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+            .reshape(&[n * k_blocks * Q4K_PACKED_U32S])
+            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+            .into();
+        device_weights_q4k.insert(
+            name.to_string(),
+            DeviceWeightQ4K {
+                tensor,
+                n,
+                k_blocks,
+                uses_raw_gguf: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Requantize an f32 weight into the GPU Q6_K format with the K axis
+    /// ZERO-PADDED up to a multiple of 256 (MLA MoE: the Q8_0 expert
+    /// down-projections have k=1408, not Q4K/Q6K-divisible and unsupported
+    /// by any GPU weight format -- the values are dequantized to f32 and
+    /// re-encoded at Q6K-class precision with k_store = 1536; the padded
+    /// tail is exactly zero and the caller zero-pads the activations to
+    /// match).  `weights` is [n][k] row-major; `k_store` must be a multiple
+    /// of Q6K_QK and >= k.
+    ///
+    /// Encoder (naive uniform, ~Q6_K-class RMSE): per 256-block,
+    /// d = amax/(31*127) so the largest 16-group runs sc=127, and each
+    /// group's scale is sc_g = round(amax_g/(31*d)) clamped to [1,127];
+    /// q = round(w/(d*sc)) + 32 clamped to [0,63].  NOT ggml's
+    /// make_qx_quants search -- good enough that the double-quantization
+    /// (Q8_0 -> f32 -> this) stays inside the ppl gate; the unit test
+    /// bounds the round-trip error vs the Q6K reference class.
+    fn upload_q6k_requant_padded(
+        stream: &std::sync::Arc<cuda_core::Stream>,
+        device_weights_q6k: &mut HashMap<String, DeviceWeightQ6K>,
+        name: &str,
+        weights: &[f32],
+        n: usize,
+        k: usize,
+        k_store: usize,
+    ) -> Result<(), tempura_kernels::KernelError> {
+        if k_store % Q6K_QK != 0 || k_store < k || weights.len() != n * k {
+            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                "upload_q6k_requant_padded {name}: n={n} k={k} k_store={k_store} len={}",
+                weights.len()
+            )));
+        }
+        let k_blocks = k_store / Q6K_QK;
+        let total_u32s = n * k_blocks * Q6K_PACKED_U32S;
+        let mut packed: Vec<u32> = Vec::with_capacity(total_u32s);
+
+        let mut vals = [0.0f32; Q6K_QK];
+        let mut scales = [0i8; 16];
+        let mut ql = [0u8; 128];
+        let mut qh = [0u8; 64];
+        for row in 0..n {
+            for blk in 0..k_blocks {
+                let base = blk * Q6K_QK;
+                for (i, v) in vals.iter_mut().enumerate() {
+                    let idx = base + i;
+                    *v = if idx < k { weights[row * k + idx] } else { 0.0 };
+                }
+                // Per-block super-scale + 16 group scales.
+                let mut amax = 0.0f32;
+                for &v in vals.iter() {
+                    amax = amax.max(v.abs());
+                }
+                let d = if amax > 0.0 { amax / (31.0 * 127.0) } else { 0.0 };
+                for g in 0..16usize {
+                    let mut gmax = 0.0f32;
+                    for l in 0..16usize {
+                        gmax = gmax.max(vals[g * 16 + l].abs());
+                    }
+                    let sc = if d > 0.0 {
+                        (gmax / (31.0 * d)).round().clamp(1.0, 127.0) as i8
+                    } else {
+                        1
+                    };
+                    scales[g] = sc;
+                }
+                // Codes + ql/qh packing (the ggml Q6_K byte layout this
+                // repo's dequantizer reads: element `within` ->
+                // half=within/128, sub=(within%128)/32, l=within%32).
+                for within in 0..Q6K_QK {
+                    let half = within / 128;
+                    let sub = (within % 128) / 32;
+                    let l = within % 32;
+                    let g = within / 16;
+                    let step = d * scales[g] as f32;
+                    let q = if step > 0.0 {
+                        ((vals[within] / step).round() as i64 + 32).clamp(0, 63) as u8
+                    } else {
+                        32
+                    };
+                    let ql_idx = half * 64 + l + (sub % 2) * 32;
+                    let nibble = q & 0xF;
+                    let shift = (sub / 2) * 4;
+                    // Two subs share one ql byte at nibbles 0 and 4.
+                    ql[ql_idx] |= nibble << shift;
+                    let qh_idx = half * 32 + l;
+                    qh[qh_idx] |= (q >> 4) << (sub * 2);
+                }
+                // GPU packed layout (see upload_q6k_bytes).
+                packed.push(d.to_bits());
+                for w in 0..4usize {
+                    let b0 = ((scales[w * 4] as i32 + 128) as u8) as u32;
+                    let b1 = ((scales[w * 4 + 1] as i32 + 128) as u8) as u32;
+                    let b2 = ((scales[w * 4 + 2] as i32 + 128) as u8) as u32;
+                    let b3 = ((scales[w * 4 + 3] as i32 + 128) as u8) as u32;
+                    packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                }
+                for i in 0..32usize {
+                    let w = (ql[i * 4] as u32)
+                        | ((ql[i * 4 + 1] as u32) << 8)
+                        | ((ql[i * 4 + 2] as u32) << 16)
+                        | ((ql[i * 4 + 3] as u32) << 24);
+                    packed.push(w);
+                }
+                for i in 0..16usize {
+                    let w = (qh[i * 4] as u32)
+                        | ((qh[i * 4 + 1] as u32) << 8)
+                        | ((qh[i * 4 + 2] as u32) << 16)
+                        | ((qh[i * 4 + 3] as u32) << 24);
+                    packed.push(w);
+                }
+                ql.fill(0);
+                qh.fill(0);
+            }
+        }
+        debug_assert_eq!(packed.len(), total_u32s);
+
+        let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(packed))
+            .sync_on(stream)
+            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+            .reshape(&[n * k_blocks * Q6K_PACKED_U32S])
+            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+            .into();
+        device_weights_q6k.insert(
+            name.to_string(),
+            DeviceWeightQ6K {
+                tensor,
+                n,
+                k_blocks,
+            },
+        );
+        Ok(())
+    }
+
     /// Upload a Q4_K weight in packed GPU format (no f32 dequantization on the host).
     ///
     /// Converts the raw Q4_K bytes to the 42-u32-per-block GPU layout:
@@ -2111,7 +2384,7 @@ impl CutileGpuModel {
         // Gemma-4: per-layer shapes (dual head dims, per-layer FFN widths)
         // do not fit the fixed dummy activations here -- skip; the eager
         // forward JIT-compiles on first use (one slow first chunk).
-        if self.config.gemma4.is_some() {
+        if self.config.gemma4.is_some() || self.config.mla.is_some() {
             return;
         }
         let dummy_h = self.to_device(&vec![0.0f32; self.h_pad], 1, self.h_pad);
@@ -2401,6 +2674,21 @@ impl CutileGpuModel {
             }
         }
 
+        // MLA (deepseek2): the KV pool row is the POW2-PADDED latent row
+        // (the paged flash-attention tiles must be pow2; 576 -> 1024 on
+        // V2-Lite) and the attention output width is n_heads * q_head_dim
+        // (not the generic n_heads * head_dim -- head_dim here is the
+        // latent cache_dim).
+        let (q_dim, kv_dim) = if let Some(mlax) = &config.mla {
+            let mut pool = 1usize;
+            while pool < mlax.cache_dim() {
+                pool *= 2;
+            }
+            (n_heads * mlax.q_head_dim, pool)
+        } else {
+            (q_dim, kv_dim)
+        };
+
         let h_pad = next_pow2(h.div_ceil(BK) * BK);
         let q_pad = next_pow2(q_dim.div_ceil(BK) * BK);
         let inter_pad = next_pow2(inter.div_ceil(BK) * BK);
@@ -2542,6 +2830,274 @@ impl CutileGpuModel {
                     g4x.head_dim_full,
                     g4x.head_dim_full,
                 )?;
+            }
+        } else if let Some(mlax) = config.mla.clone() {
+            // -- DeepSeek/MLA upload: per-layer MLA names, per-head k_b/v_b,
+            //    the MoE expert/shared sets, and the Q8_0 down-projections
+            //    re-encoded as Q6K with zero-padded K (no GPU format takes
+            //    k=1408 natively).  No MXFP4 tiling (correctness-first).
+            let ds = config.deepseek_moe;
+            let kv_lora = mlax.kv_lora_rank;
+            let rope_d = mlax.qk_rope_head_dim;
+            let nope_d = mlax.qk_nope_head_dim;
+            let v_head_d = mlax.v_head_dim;
+            let q_head_d = mlax.q_head_dim;
+            let cache_d = mlax.cache_dim();
+            let q_dim_m = n_heads * q_head_dim;
+            let vo_dim = n_heads * v_head_d;
+            let e_inter = ds.map(|d| d.expert_intermediate_size).unwrap_or(0);
+            let s_inter = ds.map(|d| d.n_shared_experts * d.expert_intermediate_size).unwrap_or(0);
+            // Q6K-padded K for the expert down-projections (k=1408 ->
+            // 1536 on V2-Lite: Q4K/Q6K blocks are 256-wide).
+            let e_inter_q6k = e_inter.div_ceil(Q6K_QK) * Q6K_QK;
+
+            for layer in 0..config.num_layers {
+                let p = format!("model.layers.{layer}");
+                let dense_layer = ds.is_none()
+                    || layer < ds.unwrap().leading_dense_layers
+                    || qw.get_f32(&format!("{p}.mlp.gate.weight")).is_none();
+
+                // -- attention projections ------------------------------------
+                if mlax.q_lora_rank > 0 {
+                    try_proj(format!("{p}.self_attn.q_a_proj.weight"), mlax.q_lora_rank, h)?;
+                    try_proj(format!("{p}.self_attn.q_b_proj.weight"), q_dim_m, mlax.q_lora_rank)?;
+                } else {
+                    try_proj(format!("{p}.self_attn.q_proj.weight"), q_dim_m, h)?;
+                }
+                try_proj(format!("{p}.self_attn.kv_a_proj_with_mqa.weight"), cache_d, h)?;
+                try_proj(format!("{p}.self_attn.o_proj.weight"), h, vo_dim)?;
+
+                // k_b per head: Q5_0 (ne0=128 is not QK4K-divisible) ->
+                // f32 dequant, [kv_lora][nope] matmul_bt layout per head.
+                let kb_name = format!("{p}.self_attn.k_b_proj.weight");
+                if let Some((dtype, bytes)) = qw.get_typed(&kb_name) {
+                    let w = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                        dtype, bytes, n_heads * kv_lora * nope_d,
+                    );
+                    let hb = w.len() / n_heads;
+                    for hd in 0..n_heads {
+                        let name = format!("{kb_name}.h{hd}");
+                        Self::upload(
+                            &matmul,
+                            &mut dw,
+                            &name,
+                            &w[hd * hb..(hd + 1) * hb],
+                            kv_lora,
+                            nope_d,
+                        )?;
+                    }
+                } else if let Some(w) = qw.get_f32(&kb_name) {
+                    let hb = w.len() / n_heads;
+                    for hd in 0..n_heads {
+                        let name = format!("{kb_name}.h{hd}");
+                        Self::upload(
+                            &matmul,
+                            &mut dw,
+                            &name,
+                            &w[hd * hb..(hd + 1) * hb],
+                            kv_lora,
+                            nope_d,
+                        )?;
+                    }
+                } else {
+                    return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                        "MLA upload: {kb_name} not found"
+                    )));
+                }
+
+                // v_b per head: native Q4_K blob slices (per head
+                // [v_head][kv_lora], k=512 QK4K-divisible) when the mmap
+                // blob is Q4K; f32 fallback otherwise.
+                let vb_name = format!("{p}.self_attn.v_b_proj.weight");
+                if let Some(bytes) = qw.get_q4k(&vb_name) {
+                    let hb = bytes.len() / n_heads;
+                    for hd in 0..n_heads {
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{vb_name}.h{hd}"),
+                            &bytes[hd * hb..(hd + 1) * hb],
+                            v_head_d,
+                            kv_lora,
+                        )?;
+                    }
+                } else if let Some((dtype, bytes)) = qw.get_typed(&vb_name) {
+                    let w = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                        dtype,
+                        bytes,
+                        n_heads * v_head_d * kv_lora,
+                    );
+                    let hb = w.len() / n_heads;
+                    for hd in 0..n_heads {
+                        Self::upload(
+                            &matmul,
+                            &mut dw,
+                            &format!("{vb_name}.h{hd}"),
+                            &w[hd * hb..(hd + 1) * hb],
+                            v_head_d,
+                            kv_lora,
+                        )?;
+                    }
+                } else if let Some(w) = qw.get_f32(&vb_name) {
+                    let hb = w.len() / n_heads;
+                    for hd in 0..n_heads {
+                        Self::upload(
+                            &matmul,
+                            &mut dw,
+                            &format!("{vb_name}.h{hd}"),
+                            &w[hd * hb..(hd + 1) * hb],
+                            v_head_d,
+                            kv_lora,
+                        )?;
+                    }
+                } else {
+                    return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                        "MLA upload: {vb_name} not found"
+                    )));
+                }
+
+                // -- norms ------------------------------------------------------
+                for (suffix, len, pad) in [
+                    ("input_layernorm", h, h_pad),
+                    ("post_attention_layernorm", h, h_pad),
+                    ("self_attn.kv_a_layernorm", kv_lora, kv_lora),
+                    ("self_attn.q_a_layernorm", mlax.q_lora_rank.max(1), mlax.q_lora_rank.max(1)),
+                ] {
+                    let name = format!("{p}.{suffix}.weight");
+                    if let Some(w) = qw.get_f32(&name) {
+                        Self::upload_norm_weight(matmul.stream(), &mut nw, &name, w, len, pad)?;
+                    }
+                }
+
+                // -- FFN --------------------------------------------------------
+                if dense_layer {
+                    try_proj(format!("{p}.mlp.gate_proj.weight"), inter, h)?;
+                    try_proj(format!("{p}.mlp.up_proj.weight"), inter, h)?;
+                    // down is Q8_0 (k=inter not QK4K-divisible on
+                    // V2-Lite: 10944 % 256 != 0) -> f32 dequant.
+                    let down = format!("{p}.mlp.down_proj.weight");
+                    if qw.get_q4k(&down).is_none() {
+                        let (w, n, k) = if let Some((dtype, bytes)) = qw.get_typed(&down) {
+                            (
+                                tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                                    dtype, bytes, h * inter,
+                                ),
+                                h,
+                                inter,
+                            )
+                        } else if let Some(w) = qw.get_f32(&down) {
+                            (w.to_vec(), h, inter)
+                        } else {
+                            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                                "MLA upload: {down} not found"
+                            )));
+                        };
+                        Self::upload(&matmul, &mut dw, &down, &w, n, k)?;
+                    } else {
+                        try_proj(down, h, inter)?;
+                    }
+                } else {
+                    // router (f32) + experts + shared experts
+                    let router = format!("{p}.mlp.gate.weight");
+                    if let Some(w) = qw.get_f32(&router) {
+                        let tensor: Arc<Tensor<f32>> =
+                            api::copy_host_vec_to_device(&Arc::new(w.to_vec()))
+                                .sync_on(matmul.stream())
+                                .map_err(|e| {
+                                    tempura_kernels::KernelError::InvalidConfig(e.to_string())
+                                })?
+                                .into();
+                        let k_pad = next_pow2(h.div_ceil(BK) * BK);
+                        let n = w.len() / h;
+                        dw.insert(
+                            router,
+                            DeviceWeight {
+                                tensor,
+                                n,
+                                k_raw: h,
+                                k_pad,
+                            },
+                        );
+                    } else {
+                        return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                            "MLA upload: {router} not found"
+                        )));
+                    }
+                    for e in 0..config.n_experts {
+                        let ep = format!("{p}.mlp.experts.{e}");
+                        try_proj(format!("{ep}.gate_proj.weight"), e_inter, h)?;
+                        try_proj(format!("{ep}.up_proj.weight"), e_inter, h)?;
+                        // down: k=e_inter is not QK4K/Q6K-divisible on
+                        // V2-Lite (1408) and the file stores Q8_0, which
+                        // no GPU weight format takes -- dequantize and
+                        // re-encode as Q6K with zero-padded K (the forward
+                        // lets mla_gemm_in pad the activations to the
+                        // weight's stored width).  f32 sources (unit
+                        // tests) upload exact; native-Q4K blobs (k
+                        // 256-divisible models) upload raw.
+                        let down = format!("{ep}.down_proj.weight");
+                        if let Some(bytes) = qw.get_q4k(&down) {
+                            let k_from_bytes = bytes.len() / (h * Q4K_BLOCK_BYTES)
+                                * Q4K_BLOCK_SIZE;
+                            Self::upload_q4k_bytes(
+                                matmul.stream(),
+                                &mut dw_q4k,
+                                &down,
+                                bytes,
+                                h,
+                                k_from_bytes,
+                            )?;
+                        } else if let Some(w) = qw.get_f32(&down) {
+                            Self::upload(&matmul, &mut dw, &down, w, h, e_inter)?;
+                        } else if let Some((dtype, bytes)) = qw.get_typed(&down) {
+                            let w = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                                dtype,
+                                bytes,
+                                h * e_inter,
+                            );
+                            Self::upload_q6k_requant_padded(
+                                matmul.stream(),
+                                &mut dw_q6k,
+                                &down,
+                                &w,
+                                h,
+                                e_inter,
+                                e_inter_q6k,
+                            )?;
+                        } else {
+                            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                                "MLA upload: {down} not found"
+                            )));
+                        }
+                    }
+                    if s_inter > 0 {
+                        try_proj(format!("{p}.mlp.shared_experts.gate_proj.weight"), s_inter, h)?;
+                        try_proj(format!("{p}.mlp.shared_experts.up_proj.weight"), s_inter, h)?;
+                        try_proj(format!("{p}.mlp.shared_experts.down_proj.weight"), h, s_inter)?;
+                    }
+                }
+            }
+
+            // Tied lm_head (no output.weight in the GGUF): upload the
+            // embedding as the f32 lm_head -- the CPU path's tied
+            // fallback.  Real deepseek GGUFs carry a quantized
+            // output.weight (uploaded by the lm_head try_proj above), so
+            // this only fires for synthetic/tied checkpoints.
+            let lm_head_uploaded = dw.contains_key("lm_head.weight")
+                || dw_q4k.contains_key("lm_head.weight")
+                || dw_q6k.contains_key("lm_head.weight")
+                || dw_q2.contains_key("lm_head.weight");
+            if !lm_head_uploaded {
+                if let Some(embed) = qw.get_f32("model.embed_tokens.weight") {
+                    Self::upload(
+                        &matmul,
+                        &mut dw,
+                        "lm_head.weight",
+                        embed,
+                        config.vocab_size,
+                        h,
+                    )?;
+                }
             }
         } else
         // -- standard (Llama-shaped) upload loop -----------------------------
@@ -2891,12 +3447,14 @@ impl CutileGpuModel {
         // read past the cos/sin table and produce garbage rotations
         // (found 2026-11-13: ppl 2716 at ctx 8192; prefill-half ended
         // exactly at position 4095).  Worst case ~67MB VRAM at 131k ctx.
-        cutile_rope.precompute_table(
-            config.max_seq_len,
-            head_dim,
-            config.rope_theta,
-            matmul.stream(),
-        )?;
+        if config.mla.is_none() {
+            cutile_rope.precompute_table(
+                config.max_seq_len,
+                head_dim,
+                config.rope_theta,
+                matmul.stream(),
+            )?;
+        }
 
         // Scratch for exactly one decode step (seq_len=1). Prefill uses its own
         // scratch pair (prefill_q/k_rope_scratch) that grows to the chunk size
@@ -3142,9 +3700,64 @@ impl CutileGpuModel {
             }
         });
 
+        // MLA state: rope scratches over the compact rope portion (64 on
+        // V2-Lite), the latent norm scratch, and the staging buffers
+        // (lazily sized by the forward).
+        let mla = config.mla.as_ref().map(|mlax| {
+            let kv_dim_pool = {
+                let mut pool = 1usize;
+                while pool < mlax.cache_dim() {
+                    pool *= 2;
+                }
+                pool
+            };
+            MlaGpuState {
+                kv_dim_pool,
+                c_tile: 64,
+                rope_q: RefCell::new(
+                    RopeScratch::new(matmul.stream(), n_heads, mlax.qk_rope_head_dim)
+                        .expect("mla rope scratch"),
+                ),
+                rope_k: RefCell::new(
+                    RopeScratch::new(matmul.stream(), 1, mlax.qk_rope_head_dim)
+                        .expect("mla rope scratch"),
+                ),
+                latent_norm: RefCell::new(
+                    RmsnormScratch::new(matmul.stream(), 1, mlax.kv_lora_rank)
+                        .expect("mla latent norm scratch"),
+                ),
+                qa_norm: RefCell::new(
+                    RmsnormScratch::new(
+                        matmul.stream(),
+                        1,
+                        mlax.q_lora_rank.max(mlax.kv_lora_rank),
+                    )
+                    .expect("mla qa norm scratch"),
+                ),
+                q_attn_buf: RefCell::new(None),
+                k_pad_buf: RefCell::new(None),
+                q_nope_buf: RefCell::new(None),
+                q_abs_buf: RefCell::new(None),
+                q_pe_buf: RefCell::new(None),
+                lat_buf: RefCell::new(None),
+                v_h_buf: RefCell::new(None),
+                attn_out_buf: RefCell::new(None),
+                gemv_pad_bufs: RefCell::new(HashMap::new()),
+                add_bufs: RefCell::new(HashMap::new()),
+                silu_bufs: RefCell::new(HashMap::new()),
+                moe_x_buf: RefCell::new(None),
+                moe_acc: RefCell::new([None, None]),
+                moe_inv_buf: RefCell::new(None),
+                moe_w_buf: RefCell::new(None),
+                moe_idx_buf: RefCell::new(None),
+                dense_down_pad: RefCell::new(None),
+            }
+        });
+
         let model = Self {
             config: config.clone(),
             g4,
+            mla,
             slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             h_pad,
             q_pad,
@@ -8833,6 +9446,7 @@ impl CutileGpuModel {
             || self.greedy_out.is_none()
             || cfg.use_alibi
             || cfg.gemma4.is_some()
+            || cfg.mla.is_some()
             || !gpu_kv_cache.has_device_kv()
             || self.oxide_decode_attn.is_none()
             || position >= self.cutile_rope.table_max_pos()
@@ -9826,6 +10440,1053 @@ impl CutileGpuModel {
         dst
     }
 
+    // -- MLA (deepseek2) helpers ------------------------------------------
+
+    /// Reclaim an MLA staging buffer or allocate a fresh zeroed one of `n`
+    /// elements (the g4_take_buf pattern, over MlaGpuState).
+    fn mla_take_buf(
+        &self,
+        cell: &RefCell<Option<Arc<Tensor<f32>>>>,
+        n: usize,
+    ) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
+        cell.borrow_mut()
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .filter(|t| t.size() == n)
+            .map(Arc::new)
+            .unwrap_or_else(|| {
+                Arc::new(
+                    api::zeros::<f32>(&[n])
+                        .sync_on(stream)
+                        .expect("MLA GPU: staging alloc failed"),
+                )
+            })
+    }
+
+    /// Row pad [m, valid] -> [m, pad] via a keyed pre-zeroed buffer (the
+    /// g4_pad_rows pattern over MlaGpuState; used for the Q6K-padded
+    /// expert down-projection activations and h_pad row pads).
+    fn mla_pad_rows(
+        &self,
+        src: &Arc<Tensor<f32>>,
+        valid_cols: usize,
+        pad_cols: usize,
+        m: usize,
+    ) -> Arc<Tensor<f32>> {
+        if pad_cols == valid_cols {
+            return src.clone();
+        }
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let padded: Arc<Tensor<f32>> = {
+            let mut bufs = ms.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(m, pad_cols)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[m * pad_cols])
+                            .sync_on(stream)
+                            .expect("MLA GPU: pad alloc failed"),
+                    );
+                    bufs.insert((m, pad_cols), buf.clone());
+                    buf
+                }
+            }
+        };
+        let src_base = src.device_pointer().cu_deviceptr();
+        let dst_base = padded.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * valid_cols * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * pad_cols * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, valid_cols, stream)
+                    .expect("MLA GPU: pad D->D failed");
+            }
+        }
+        padded
+    }
+
+    /// Normalize a GEMM input for the MLA loop (the g4_gemm_in contract
+    /// over MlaGpuState): f32 weights run at k_pad, quantized at the
+    /// compact k; m=1 -> [1, next_pow2(k)].
+    fn mla_gemm_in(
+        &self,
+        t: &Arc<Tensor<f32>>,
+        k: usize,
+        m: usize,
+        weight_name: &str,
+    ) -> Arc<Tensor<f32>> {
+        if m == 1 {
+            let cols = next_pow2(k);
+            let n = t.size();
+            if n >= cols {
+                return t
+                    .clone()
+                    .reshape(&[1, n])
+                    .expect("MLA GPU: gemv input reshape failed")
+                    .into();
+            }
+            let stream = self.matmul.stream();
+            let ms = self.mla.as_ref().unwrap();
+            let padded: Arc<Tensor<f32>> = {
+                let mut bufs = ms.gemv_pad_bufs.borrow_mut();
+                match bufs.get(&(1, cols)) {
+                    Some(buf) => buf.clone(),
+                    None => {
+                        let buf = Arc::new(
+                            api::zeros::<f32>(&[1, cols])
+                                .sync_on(stream)
+                                .expect("MLA GPU: gemv pad alloc failed"),
+                        );
+                        bufs.insert((1, cols), buf.clone());
+                        buf
+                    }
+                }
+            };
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    padded.device_pointer().cu_deviceptr(),
+                    t.device_pointer().cu_deviceptr(),
+                    n,
+                    stream,
+                )
+                .expect("MLA GPU: gemv pad D->D failed");
+            }
+            return padded;
+        }
+        let width = match self.device_weights.get(weight_name) {
+            Some(dw) => dw.k_pad,
+            None => k,
+        };
+        let cur = t.size() / m;
+        if cur == width {
+            return t
+                .clone()
+                .reshape(&[m, width])
+                .expect("MLA GPU: gemm input reshape failed")
+                .into();
+        }
+        // Row-wise copy (compact when cur > width, zero-pad when cur <
+        // width) into a keyed [m, width] buffer (the g4_gemm_in tail).
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let dst: Arc<Tensor<f32>> = {
+            let mut bufs = ms.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(m, width)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[m * width])
+                            .sync_on(stream)
+                            .expect("MLA GPU: gemm row-copy alloc failed"),
+                    );
+                    bufs.insert((m, width), buf.clone());
+                    buf
+                }
+            }
+        };
+        let copy_cols = cur.min(width);
+        let src_base = t.device_pointer().cu_deviceptr();
+        let dst_base = dst.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * cur * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * width * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, copy_cols, stream)
+                    .expect("MLA GPU: gemm row-copy D->D failed");
+            }
+        }
+        dst
+    }
+
+    /// MLA GEMM dispatch: m>1 through the standard slot path, m=1 around
+    /// the decode slot pool (the g4_gemm_ple route -- the per-head absorb
+    /// GEMMs have n/k that match no slot's design capacity and would
+    /// drain it every call).
+    fn mla_gemm(&self, a: &Arc<Tensor<f32>>, name: &str, m: usize) -> Arc<Tensor<f32>> {
+        self.g4_gemm_ple(a, name, m)
+    }
+
+    /// Zero `n` f32 elements of a device buffer (cudaMemsetD32Async).
+    fn mla_zero(&self, t: &Arc<Tensor<f32>>, n: usize) {
+        let stream = self.matmul.stream();
+        unsafe {
+            cuda_core::sys::cuMemsetD32Async(
+                t.device_pointer().cu_deviceptr(),
+                0,
+                n as u32,
+                stream.cu_stream(),
+            );
+        }
+    }
+
+    /// Rank-1 view (the g4_flat contract).
+    fn mla_flat(t: &Arc<Tensor<f32>>) -> Arc<Tensor<f32>> {
+        let n = t.size();
+        if n == 0 {
+            return t.clone();
+        }
+        t.clone()
+            .reshape(&[n])
+            .expect("MLA GPU: flat reshape failed")
+            .into()
+    }
+
+    /// DeepSeek MLA forward (GPU): the CPU-validated absorbed semantics
+    /// (engine mla.rs / model.rs forward_quantized MLA branch) on the
+    /// existing GPU machinery -- per-layer GEMMs through `mla_gemm`
+    /// (Q4K/Q6K/f32), the latent RMSNorm + YaRN-mscale Norm-mode rope via
+    /// the custom-table rope path, MQA-shaped paged flash attention over
+    /// the latent rows, the per-head k_b absorb / v_b up-projection as
+    /// small GEMMs, and the deepseek MoE (host routing, per-expert
+    /// gathered GEMMs, race-free scatter-accumulate).
+    ///
+    /// KV layout: ONE latent row per token [c_kv || k_pe], zero-padded up
+    /// to the pow2 pool width (576 -> 1024 on V2-Lite; the padded tail
+    /// contributes exact zeros to every dot product). V is the latent
+    /// PREFIX of the K row -- v1 writes V := K (a duplicate the attention
+    /// reads only through kv_lora); a K-only pool with V views is the
+    /// recorded follow-up. Attention scale is `mla_kq_scale` (the YaRN
+    /// mscale^2 / sqrt(q_head_dim) chain).
+    ///
+    /// v1 scope: eager (no CUDA graphs, no oxide decode-attn, no batch
+    /// fast paths), the f32 KV pool, single-sequence; batch decode runs
+    /// per-row through `forward` (composition-invariant by construction).
+    /// The MoE router logits are downloaded for host routing (one sync
+    /// per MoE layer) and the expert down-projections run through the
+    /// Q6K re-encode (see upload_q6k_requant_padded).
+    fn forward_mla(
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qweights: &QuantizedWeights,
+        gpu_kv_cache: &mut CutileKvCache,
+    ) -> Vec<f32> {
+        let cfg = &self.config;
+        let mlax = cfg.mla.as_ref().expect("forward_mla: config.mla missing");
+        let ms = self.mla.as_ref().expect("forward_mla: mla state missing");
+        let h = cfg.hidden_size;
+        let h_pad = self.h_pad;
+        let n_heads = cfg.num_attention_heads;
+        let seq_len = token_ids.len();
+        let eps = cfg.layer_norm_eps;
+        let kv_lora = mlax.kv_lora_rank;
+        let rope_d = mlax.qk_rope_head_dim;
+        let nope_d = mlax.qk_nope_head_dim;
+        let v_head_d = mlax.v_head_dim;
+        let q_head_d = mlax.q_head_dim;
+        let cache_d = mlax.cache_dim();
+        let pool_d = ms.kv_dim_pool;
+        let c = ms.c_tile;
+        let q_dim_m = n_heads * q_head_d;
+        let vo_dim = n_heads * v_head_d;
+        let stream = self.matmul.stream();
+
+        assert!(
+            gpu_kv_cache.kv_f32(),
+            "MLA GPU path requires the f32 KV pool (TEMPURA_KV_DTYPE unset)"
+        );
+        if position == 0 {
+            gpu_kv_cache.reset();
+        }
+        if !gpu_kv_cache.can_append_device(seq_len) {
+            panic!(
+                "MLA GPU: KV pool cannot hold {seq_len} more tokens \
+                 (cap {}); raise TEMPURA_KV_POOL_TOKENS",
+                gpu_kv_cache.gpu_capacity_tokens()
+            );
+        }
+
+        // --- embedding (host lookup; deepseek has no embedding scale) ------
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qweights.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        let mut hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, h_pad);
+
+        let positions: Vec<u32> = (position..position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+        // The exact llama.cpp YaRN tables (mscale chain, corr dims) --
+        // computed once per call, uploaded once per layer-role via the
+        // rope scratch position cache.
+        let rope_tab = crate::mla::MlaRope::new(cfg, mlax);
+        let half = rope_d / 2;
+        let mut cos_pos = vec![0.0f32; seq_len * half];
+        let mut sin_pos = vec![0.0f32; seq_len * half];
+        for (t, &p) in positions.iter().enumerate() {
+            let (cos, sin) = rope_tab.cos_sin(p);
+            cos_pos[t * half..(t + 1) * half].copy_from_slice(&cos);
+            sin_pos[t * half..(t + 1) * half].copy_from_slice(&sin);
+        }
+        let attn_scale = crate::mla::mla_kq_scale(cfg, mlax);
+
+        let ds = cfg.deepseek_moe;
+        let e_inter = ds.map(|d| d.expert_intermediate_size).unwrap_or(0);
+        let e_inter_q6k = e_inter.div_ceil(Q6K_QK) * Q6K_QK;
+        let s_inter = ds.map(|d| d.n_shared_experts * d.expert_intermediate_size).unwrap_or(0);
+
+        let silu = |gate: &Arc<Tensor<f32>>,
+                    up: &Arc<Tensor<f32>>,
+                    m: usize,
+                    width: usize|
+         -> Arc<Tensor<f32>> {
+            let mut bufs = ms.silu_bufs.borrow_mut();
+            let e = bufs.entry(m * width).or_insert(None);
+            let out = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(gate, up, m, width, e, stream)
+                .expect("MLA GPU: SiLU-gate failed");
+            *e = Some(out.clone());
+            out
+        };
+        let add = |a: &Arc<Tensor<f32>>,
+                   b: &Arc<Tensor<f32>>,
+                   n: usize|
+         -> Arc<Tensor<f32>> {
+            let mut bufs = ms.add_bufs.borrow_mut();
+            let e = bufs.entry(n).or_insert(None);
+            self.add_device_scratch(a, b, n, e)
+        };
+        let rmsnorm = |x: Arc<Tensor<f32>>,
+                       w_name: &str,
+                       rows: usize,
+                       width: usize,
+                       scratch: &RefCell<RmsnormScratch>|
+         -> Arc<Tensor<f32>> {
+            let w = self
+                .norm_weights
+                .get(w_name)
+                .unwrap_or_else(|| panic!("MLA GPU: norm weight {w_name} missing"));
+            self.cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    Self::mla_flat(&x),
+                    w,
+                    rows,
+                    width,
+                    width,
+                    eps,
+                    &mut scratch.borrow_mut(),
+                )
+                .expect("MLA GPU: rmsnorm failed")
+        };
+
+        for layer in 0..cfg.num_layers {
+            let p = format!("model.layers.{layer}");
+
+            // -- pre-attention norm -----------------------------------------
+            let normed = rmsnorm(
+                hidden_dev.clone(),
+                &format!("{p}.input_layernorm.weight"),
+                seq_len,
+                h,
+                &self.prefill_pre_attn_norm_scratch,
+            );
+            // rmsnorm output rows are h_pad wide (the scratch contract) --
+            // compact to h for the quantized GEMM inputs below.
+            let normed_h = self.mla_pad_rows(&normed, h_pad, h, seq_len);
+
+            // -- q (lite: direct; q_lora: q_a -> norm -> q_b) ----------------
+            let q_full = if mlax.q_lora_rank > 0 {
+                let qa = self.mla_gemm(
+                    &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.q_a_proj.weight")),
+                    &format!("{p}.self_attn.q_a_proj.weight"),
+                    seq_len,
+                );
+                let qa_n = rmsnorm(
+                    qa,
+                    &format!("{p}.self_attn.q_a_layernorm.weight"),
+                    seq_len,
+                    mlax.q_lora_rank,
+                    &ms.qa_norm,
+                );
+                self.mla_gemm(
+                    &self.mla_gemm_in(&qa_n, mlax.q_lora_rank, seq_len, &format!("{p}.self_attn.q_b_proj.weight")),
+                    &format!("{p}.self_attn.q_b_proj.weight"),
+                    seq_len,
+                )
+            } else {
+                self.mla_gemm(
+                    &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
+                    &format!("{p}.self_attn.q_proj.weight"),
+                    seq_len,
+                )
+            };
+            let q_full = Self::mla_flat(&q_full); // [seq, n_heads, q_head_d]
+
+            // -- kv_a: latent + k_pe, latent normed, k_pe roped -------------
+            let kv_a = self.mla_gemm(
+                &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.kv_a_proj_with_mqa.weight")),
+                &format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+                seq_len,
+            );
+            let kv_a = Self::mla_flat(&kv_a); // [seq, cache_d]
+            let latent = {
+                let buf = self.mla_take_buf(&ms.q_abs_buf, seq_len * kv_lora);
+                let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
+                    &kv_a, buf, seq_len, cache_d, 0, kv_lora, c, stream,
+                )
+                .expect("MLA GPU: latent gather failed");
+                *ms.q_abs_buf.borrow_mut() = Some(buf.clone());
+                buf
+            };
+            let k_pe = {
+                let buf = self.mla_take_buf(&ms.q_pe_buf, seq_len * rope_d);
+                let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
+                    &kv_a, buf, seq_len, cache_d, kv_lora, rope_d, c, stream,
+                )
+                .expect("MLA GPU: k_pe gather failed");
+                *ms.q_pe_buf.borrow_mut() = Some(buf.clone());
+                buf
+            };
+            let latent_n = rmsnorm(
+                latent,
+                &format!("{p}.self_attn.kv_a_layernorm.weight"),
+                seq_len,
+                kv_lora,
+                &ms.latent_norm,
+            );
+            let k_pe_rot = self
+                .cutile_rope
+                .forward_device_scratch_custom(
+                    &Self::mla_flat(&k_pe),
+                    &positions,
+                    &cos_pos,
+                    &sin_pos,
+                    seq_len,
+                    1,
+                    rope_d,
+                    &mut ms.rope_k.borrow_mut(),
+                    stream,
+                )
+                .expect("MLA GPU: k rope failed");
+
+            // -- assemble the padded latent K row [seq, pool_d] --------------
+            // (V := K: the attention reads V only through the first
+            // kv_lora columns, which are the latent prefix of K.)
+            let k_pad = self.mla_take_buf(&ms.k_pad_buf, seq_len * pool_d);
+            self.mla_zero(&k_pad, seq_len * pool_d);
+            let k_pad = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                &Self::mla_flat(&latent_n),
+                k_pad,
+                seq_len,
+                pool_d,
+                0,
+                kv_lora,
+                c,
+                stream,
+            )
+            .expect("MLA GPU: latent scatter failed");
+            let k_pad = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                &Self::mla_flat(&k_pe_rot),
+                k_pad,
+                seq_len,
+                pool_d,
+                kv_lora,
+                rope_d,
+                c,
+                stream,
+            )
+            .expect("MLA GPU: k_pe scatter failed");
+            *ms.k_pad_buf.borrow_mut() = Some(k_pad.clone());
+
+            // -- q rope over the per-head rope portions ----------------------
+            let q_pe = {
+                let buf = self.mla_take_buf(&ms.q_nope_buf, seq_len * n_heads * rope_d);
+                let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
+                    &q_full,
+                    buf,
+                    seq_len * n_heads,
+                    q_head_d,
+                    nope_d,
+                    rope_d,
+                    c,
+                    stream,
+                )
+                .expect("MLA GPU: q_pe gather failed");
+                *ms.q_nope_buf.borrow_mut() = Some(buf.clone());
+                buf
+            };
+            let q_pe_rot = self
+                .cutile_rope
+                .forward_device_scratch_custom(
+                    &Self::mla_flat(&q_pe),
+                    &positions,
+                    &cos_pos,
+                    &sin_pos,
+                    seq_len,
+                    n_heads,
+                    rope_d,
+                    &mut ms.rope_q.borrow_mut(),
+                    stream,
+                )
+                .expect("MLA GPU: q rope failed");
+
+            // -- per-head absorb + q_attn assembly [seq, n_heads, pool_d] -----
+            let q_attn = self.mla_take_buf(&ms.q_attn_buf, seq_len * n_heads * pool_d);
+            self.mla_zero(&q_attn, seq_len * n_heads * pool_d);
+            let kb_name = format!("{p}.self_attn.k_b_proj.weight");
+            for hd in 0..n_heads {
+                // q_nope for head hd: [seq, nope_d] strided out of q_full.
+                let q_nope = {
+                    let buf = self.mla_take_buf(&ms.lat_buf, seq_len * nope_d);
+                    let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
+                        &q_full,
+                        buf,
+                        seq_len,
+                        q_dim_m,
+                        hd * q_head_d,
+                        nope_d,
+                        c,
+                        stream,
+                    )
+                    .expect("MLA GPU: q_nope gather failed");
+                    *ms.lat_buf.borrow_mut() = Some(buf.clone());
+                    buf
+                };
+                let kb_h = format!("{kb_name}.h{hd}");
+                let abs = self.mla_gemm(
+                    &self.mla_gemm_in(&q_nope, nope_d, seq_len, &kb_h),
+                    &kb_h,
+                    seq_len,
+                );
+                let q_attn = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                    &Self::mla_flat(&abs),
+                    q_attn,
+                    seq_len,
+                    pool_d,
+                    hd * pool_d,
+                    kv_lora,
+                    c,
+                    stream,
+                )
+                .expect("MLA GPU: absorbed q scatter failed");
+                // roped q_pe for head hd: [seq, rope_d] strided out of
+                // q_pe_rot.
+                let qpe_h = {
+                    let buf = self.mla_take_buf(&ms.q_pe_buf, seq_len * rope_d);
+                    let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
+                        &Self::mla_flat(&q_pe_rot),
+                        buf,
+                        seq_len,
+                        n_heads * rope_d,
+                        hd * rope_d,
+                        rope_d,
+                        c,
+                        stream,
+                    )
+                    .expect("MLA GPU: qpe_h gather failed");
+                    *ms.q_pe_buf.borrow_mut() = Some(buf.clone());
+                    buf
+                };
+                let q_attn = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                    &qpe_h,
+                    q_attn,
+                    seq_len,
+                    pool_d,
+                    hd * pool_d + kv_lora,
+                    rope_d,
+                    c,
+                    stream,
+                )
+                .expect("MLA GPU: q_pe scatter failed");
+                *ms.q_attn_buf.borrow_mut() = Some(q_attn.clone());
+            }
+            let q_attn = ms.q_attn_buf.borrow().clone().unwrap();
+
+            // -- append the latent rows (K and V) and attend ------------------
+            gpu_kv_cache
+                .append_device_gpu_only(layer, &k_pad, &k_pad, seq_len)
+                .expect("MLA GPU: KV append failed");
+            let kv_len = gpu_kv_cache.seq_len() + seq_len;
+            let (views, block_table, kv_len_dev) = gpu_kv_cache
+                .paged_attn_inputs(layer, pool_d, kv_len)
+                .expect("MLA GPU: paged_attn_inputs failed");
+            let attn_flat = match views {
+                crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => self
+                    .flash_attn
+                    .prefill_attention_device_paged(
+                        &q_attn,
+                        &k_pool,
+                        &v_pool,
+                        &block_table,
+                        &kv_len_dev,
+                        seq_len,
+                        kv_len,
+                        n_heads,
+                        1,
+                        pool_d,
+                        attn_scale,
+                        stream,
+                        &mut self.prefill_attn_scratch.borrow_mut(),
+                        None,
+                    )
+                    .expect("MLA GPU: paged attention failed"),
+                _ => panic!("MLA GPU: non-f32 KV pool"),
+            };
+
+            // -- per-head v_b up-projection -> attn_out [seq, vo_dim] ---------
+            let attn_out = self.mla_take_buf(&ms.attn_out_buf, seq_len * vo_dim);
+            let vb_name = format!("{p}.self_attn.v_b_proj.weight");
+            for hd in 0..n_heads {
+                let lat = {
+                    let buf = self.mla_take_buf(&ms.lat_buf, seq_len * kv_lora);
+                    let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
+                        &Self::mla_flat(&attn_flat),
+                        buf,
+                        seq_len,
+                        n_heads * pool_d,
+                        hd * pool_d,
+                        kv_lora,
+                        c,
+                        stream,
+                    )
+                    .expect("MLA GPU: attn latent gather failed");
+                    *ms.lat_buf.borrow_mut() = Some(buf.clone());
+                    buf
+                };
+                let vb_h = format!("{vb_name}.h{hd}");
+                let v_h = self.mla_gemm(
+                    &self.mla_gemm_in(&lat, kv_lora, seq_len, &vb_h),
+                    &vb_h,
+                    seq_len,
+                );
+                let attn_out = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                    &Self::mla_flat(&v_h),
+                    attn_out,
+                    seq_len,
+                    vo_dim,
+                    hd * v_head_d,
+                    v_head_d,
+                    c,
+                    stream,
+                )
+                .expect("MLA GPU: v_b scatter failed");
+                *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
+            }
+            let attn_out = ms.attn_out_buf.borrow().clone().unwrap();
+
+            // -- o_proj + residual --------------------------------------------
+            let o_dev = self.mla_gemm(
+                &self.mla_gemm_in(&attn_out, vo_dim, seq_len, &format!("{p}.self_attn.o_proj.weight")),
+                &format!("{p}.self_attn.o_proj.weight"),
+                seq_len,
+            );
+            let o_padded = self.mla_pad_rows(&o_dev, h, h_pad, seq_len);
+            hidden_dev = add(&hidden_dev, &o_padded, seq_len * h_pad);
+
+            // -- FFN ------------------------------------------------------------
+            let normed2 = rmsnorm(
+                hidden_dev.clone(),
+                &format!("{p}.post_attention_layernorm.weight"),
+                seq_len,
+                h,
+                &self.prefill_post_attn_norm_scratch,
+            );
+            let normed2_h = self.mla_pad_rows(&normed2, h_pad, h, seq_len);
+            let dense_layer = ds.is_none()
+                || layer < ds.unwrap().leading_dense_layers
+                || self.device_weights.get(&format!("{p}.mlp.gate.weight")).is_none();
+
+            if dense_layer {
+                let gate = self.mla_gemm(
+                    &self.mla_gemm_in(&normed2_h, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
+                    &format!("{p}.mlp.gate_proj.weight"),
+                    seq_len,
+                );
+                let up = self.mla_gemm(
+                    &self.mla_gemm_in(&normed2_h, h, seq_len, &format!("{p}.mlp.up_proj.weight")),
+                    &format!("{p}.mlp.up_proj.weight"),
+                    seq_len,
+                );
+                let act = silu(&Self::mla_flat(&gate), &Self::mla_flat(&up), seq_len, cfg.intermediate_size);
+                let down = self.mla_gemm(
+                    &self.mla_gemm_in(&act, cfg.intermediate_size, seq_len, &format!("{p}.mlp.down_proj.weight")),
+                    &format!("{p}.mlp.down_proj.weight"),
+                    seq_len,
+                );
+                let down_padded = self.mla_pad_rows(&down, h, h_pad, seq_len);
+                hidden_dev = add(&hidden_dev, &down_padded, seq_len * h_pad);
+            } else {
+                hidden_dev = self.forward_mla_moe(
+                    layer,
+                    &p,
+                    &normed2_h,
+                    hidden_dev,
+                    seq_len,
+                    h,
+                    h_pad,
+                    e_inter,
+                    e_inter_q6k,
+                    s_inter,
+                    qweights,
+                );
+            }
+        }
+
+        // --- final norm + lm_head (the g4 last-row contract) ------------------
+        let last_dev: Arc<Tensor<f32>> = if seq_len == 1 {
+            hidden_dev.clone()
+        } else {
+            let last_flat: Arc<Tensor<f32>> = {
+                let mut lr = self.prefill_last_row.borrow_mut();
+                match lr.take() {
+                    Some(arc) => match Arc::try_unwrap(arc) {
+                        Ok(tensor) => Arc::new(
+                            tensor
+                                .reshape(&[h_pad])
+                                .expect("MLA GPU: last-row reshape failed"),
+                        ),
+                        Err(arc_back) => {
+                            *lr = Some(arc_back);
+                            Arc::new(
+                                api::zeros::<f32>(&[h_pad])
+                                    .sync_on(stream)
+                                    .expect("MLA GPU: last-row fallback alloc failed"),
+                            )
+                        }
+                    },
+                    None => Arc::new(
+                        api::zeros::<f32>(&[h_pad])
+                            .sync_on(stream)
+                            .expect("MLA GPU: last-row first alloc failed"),
+                    ),
+                }
+            };
+            *self.prefill_last_row.borrow_mut() = Some(last_flat.clone());
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    last_flat.device_pointer().cu_deviceptr(),
+                    hidden_dev.device_pointer().cu_deviceptr()
+                        + (((seq_len - 1) * h_pad) as u64 * 4),
+                    h_pad,
+                    stream,
+                )
+                .expect("MLA GPU: last-row D->D copy failed");
+            }
+            last_flat
+        };
+        let last_normed = self
+            .cutile_rmsnorm
+            .forward_device_fused_scratch(
+                stream,
+                last_dev,
+                self.norm_weights.get("model.norm.weight").unwrap(),
+                1,
+                h,
+                h_pad,
+                eps,
+                &mut self.final_norm_scratch.borrow_mut(),
+            )
+            .expect("MLA GPU: final norm failed");
+        let logits_dev = self.lm_head_gemm(&last_normed, 1, SLOT_LOGITS);
+        self.download_logits(&logits_dev)
+    }
+
+    /// The deepseek MoE block on GPU (eager): router GEMM on device, host
+    /// routing (the exact CPU semantics -- softmax/sigmoid gating,
+    /// selection bias, top-k, weights_norm, routed scale), shared experts
+    /// as ONE fused FFN, then per-expert gathered gate/up/down GEMMs with
+    /// a race-free scatter-accumulate (one expert at a time; within an
+    /// expert every token has at most one row).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_mla_moe(
+        &self,
+        layer: usize,
+        p: &str,
+        normed2_h: &Arc<Tensor<f32>>, // [seq, h] compact
+        hidden_dev: Arc<Tensor<f32>>, // [seq, h_pad]
+        seq_len: usize,
+        h: usize,
+        h_pad: usize,
+        e_inter: usize,
+        e_inter_q6k: usize,
+        s_inter: usize,
+        qweights: &QuantizedWeights,
+    ) -> Arc<Tensor<f32>> {
+        let cfg = &self.config;
+        let ms = self.mla.as_ref().unwrap();
+        let ds = cfg.deepseek_moe.unwrap();
+        let stream = self.matmul.stream();
+        let c = ms.c_tile;
+        let n_experts = cfg.n_experts;
+        let n_used = cfg.n_experts_used;
+
+        // -- router (device GEMM -> host routing) ---------------------------
+        let router_name = format!("{p}.mlp.gate.weight");
+        let logits_dev = self.mla_gemm(
+            &self.mla_gemm_in(normed2_h, h, seq_len, &router_name),
+            &router_name,
+            seq_len,
+        );
+        let router_logits = self.download_device_tensor(&logits_dev);
+        assert_eq!(router_logits.len(), seq_len * n_experts);
+
+        // V3 selection bias (e_score_correction_bias): biases SELECTION
+        // only, weights stay unbiased.
+        let bias: Option<Vec<f32>> = if ds.sigmoid_gating {
+            qweights
+                .get_f32(&format!("{p}.mlp.exp_probs_bias.weight"))
+                .map(|b| b.to_vec())
+        } else {
+            None
+        };
+        let scale = ds.routed_scaling_factor.unwrap_or(1.0);
+
+        // Host routing: per token, the selected (expert, weight) list.
+        let mut selections: Vec<Vec<(usize, f32)>> = Vec::with_capacity(seq_len);
+        for t in 0..seq_len {
+            let logits = &router_logits[t * n_experts..(t + 1) * n_experts];
+            let scores: Vec<f32> = if ds.sigmoid_gating {
+                logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect()
+            } else {
+                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                exps.iter().map(|e| e / sum).collect()
+            };
+            let mut indexed: Vec<(usize, f32)> =
+                scores.iter().copied().enumerate().collect();
+            if let Some(ref b) = bias {
+                for (i, s) in indexed.iter_mut().enumerate() {
+                    s.1 += b[i];
+                }
+            }
+            indexed.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            indexed.truncate(n_used);
+            let mut weights: Vec<f32> = indexed.iter().map(|(i, _)| scores[*i]).collect();
+            if ds.weights_norm {
+                let sum: f32 = weights.iter().sum();
+                if sum > 0.0 {
+                    for w in &mut weights {
+                        *w /= sum;
+                    }
+                }
+            }
+            if scale != 1.0 {
+                for w in &mut weights {
+                    *w *= scale;
+                }
+            }
+            selections.push(
+                indexed
+                    .iter()
+                    .map(|(i, _)| *i)
+                    .zip(weights.iter().copied())
+                    .collect(),
+            );
+        }
+
+        // The padded [seq, h_pad] ffn input for the row gathers.
+        let normed2_pad = self.mla_pad_rows(normed2_h, h, h_pad, seq_len);
+
+        // -- shared experts: ONE fused FFN, the initial accumulator ---------
+        let mut acc_slot = 0usize;
+        let mut acc: Arc<Tensor<f32>> = if s_inter > 0 {
+            let gate = self.mla_gemm(
+                &self.mla_gemm_in(normed2_h, h, seq_len, &format!("{p}.mlp.shared_experts.gate_proj.weight")),
+                &format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                seq_len,
+            );
+            let up = self.mla_gemm(
+                &self.mla_gemm_in(normed2_h, h, seq_len, &format!("{p}.mlp.shared_experts.up_proj.weight")),
+                &format!("{p}.mlp.shared_experts.up_proj.weight"),
+                seq_len,
+            );
+            let act = {
+                let mut bufs = ms.silu_bufs.borrow_mut();
+                let e = bufs.entry(seq_len * s_inter).or_insert(None);
+                let out = self
+                    .cutile_elementwise
+                    .silu_mul_device_scratch(
+                        &Self::mla_flat(&gate),
+                        &Self::mla_flat(&up),
+                        seq_len,
+                        s_inter,
+                        e,
+                        stream,
+                    )
+                    .expect("MLA GPU: shared SiLU failed");
+                *e = Some(out.clone());
+                out
+            };
+            let down = self.mla_gemm(
+                &self.mla_gemm_in(&act, s_inter, seq_len, &format!("{p}.mlp.shared_experts.down_proj.weight")),
+                &format!("{p}.mlp.shared_experts.down_proj.weight"),
+                seq_len,
+            );
+            self.mla_pad_rows(&down, h, h_pad, seq_len)
+        } else {
+            // no shared experts: start from a zeroed accumulator
+            let buf = {
+                let mut moe_acc = ms.moe_acc.borrow_mut();
+                moe_acc[0]
+                    .take()
+                    .and_then(|arc| Arc::try_unwrap(arc).ok())
+                    .filter(|t| t.size() == seq_len * h_pad)
+                    .map(Arc::new)
+                    .unwrap_or_else(|| {
+                        Arc::new(
+                            api::zeros::<f32>(&[seq_len * h_pad])
+                                .sync_on(stream)
+                                .expect("MLA GPU: moe acc alloc failed"),
+                        )
+                    })
+            };
+            self.mla_zero(&buf, seq_len * h_pad);
+            buf
+        };
+
+        // -- routed experts --------------------------------------------------
+        for e in 0..n_experts {
+            let mut rows: Vec<usize> = Vec::new();
+            let mut wts: Vec<f32> = Vec::new();
+            for (t, sel) in selections.iter().enumerate() {
+                if let Some(&(ex, w)) = sel.iter().find(|&&(ex, _)| ex == e) {
+                    rows.push(t);
+                    wts.push(w);
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let n_e = rows.len();
+            // device uploads: gather idx [n_e], inverse idx [seq], weights [seq]
+            let idx_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(
+                rows.iter().map(|&r| r as i32).collect::<Vec<i32>>(),
+            ))
+            .sync_on(stream)
+            .expect("MLA GPU: moe idx upload failed")
+            .into();
+            let mut inv = vec![-1i32; seq_len];
+            let mut w_row = vec![0.0f32; seq_len];
+            for (r, &t) in rows.iter().enumerate() {
+                inv[t] = r as i32;
+                w_row[t] = wts[r];
+            }
+            let inv_dev: Arc<Tensor<i32>> =
+                api::copy_host_vec_to_device(&Arc::new(inv))
+                    .sync_on(stream)
+                    .expect("MLA GPU: moe inv upload failed")
+                    .into();
+            let w_dev: Arc<Tensor<f32>> =
+                api::copy_host_vec_to_device(&Arc::new(w_row))
+                    .sync_on(stream)
+                    .expect("MLA GPU: moe w upload failed")
+                    .into();
+
+            // gather the expert's token rows [n_e, h_pad]
+            let x_e = {
+                let n = n_e * h_pad;
+                let buf = ms
+                    .moe_x_buf
+                    .borrow_mut()
+                    .take()
+                    .and_then(|arc| Arc::try_unwrap(arc).ok())
+                    .filter(|t| t.size() >= n)
+                    .map(Arc::new)
+                    .unwrap_or_else(|| {
+                        Arc::new(
+                            api::zeros::<f32>(&[n])
+                                .sync_on(stream)
+                                .expect("MLA GPU: moe x alloc failed"),
+                        )
+                    });
+                let buf = tempura_kernels::cutile_elementwise::gather_rows_dev(
+                    &normed2_pad, buf, &idx_dev, n_e, h_pad, c, stream,
+                )
+                .expect("MLA GPU: moe row gather failed");
+                *ms.moe_x_buf.borrow_mut() = Some(buf.clone());
+                buf
+            };
+            let ep = format!("{p}.mlp.experts.{e}");
+            let gate = self.mla_gemm(
+                &self.mla_gemm_in(&x_e, h_pad, n_e, &format!("{ep}.gate_proj.weight")),
+                &format!("{ep}.gate_proj.weight"),
+                n_e,
+            );
+            let up = self.mla_gemm(
+                &self.mla_gemm_in(&x_e, h_pad, n_e, &format!("{ep}.up_proj.weight")),
+                &format!("{ep}.up_proj.weight"),
+                n_e,
+            );
+            let act = {
+                let mut bufs = ms.silu_bufs.borrow_mut();
+                let e2 = bufs.entry(n_e * e_inter).or_insert(None);
+                let out = self
+                    .cutile_elementwise
+                    .silu_mul_device_scratch(
+                        &Self::mla_flat(&gate),
+                        &Self::mla_flat(&up),
+                        n_e,
+                        e_inter,
+                        e2,
+                        stream,
+                    )
+                    .expect("MLA GPU: expert SiLU failed");
+                *e2 = Some(out.clone());
+                out
+            };
+            // down: mla_gemm_in pads the [n_e, e_inter] activations to
+            // the weight's stored width (Q6K k_store for the re-encoded
+            // Q8_0 sources, k_pad for f32) -- the padded tail is zero on
+            // both sides, so the extra K contributes exact zeros.
+            let down = self.mla_gemm(
+                &self.mla_gemm_in(&act, e_inter_q6k, n_e, &format!("{ep}.down_proj.weight")),
+                &format!("{ep}.down_proj.weight"),
+                n_e,
+            );
+            let down_pad = self.mla_pad_rows(&down, h, h_pad, n_e);
+
+            // accumulate into the other ping-pong buffer
+            let dst_slot = 1 - acc_slot;
+            let dst = {
+                let mut moe_acc = ms.moe_acc.borrow_mut();
+                let buf = moe_acc[dst_slot]
+                    .take()
+                    .and_then(|arc| Arc::try_unwrap(arc).ok())
+                    .filter(|t| t.size() == seq_len * h_pad)
+                    .map(Arc::new)
+                    .unwrap_or_else(|| {
+                        Arc::new(
+                            api::zeros::<f32>(&[seq_len * h_pad])
+                                .sync_on(stream)
+                                .expect("MLA GPU: moe acc alloc failed"),
+                        )
+                    });
+                buf
+            };
+            let dst = tempura_kernels::cutile_elementwise::moe_accum_dev(
+                &acc,
+                &down_pad,
+                dst,
+                &inv_dev,
+                &w_dev,
+                seq_len,
+                h_pad,
+                c,
+                stream,
+            )
+            .expect("MLA GPU: moe scatter-accumulate failed");
+            {
+                let mut moe_acc = ms.moe_acc.borrow_mut();
+                moe_acc[dst_slot] = Some(dst.clone());
+                moe_acc[acc_slot] = Some(acc.clone());
+            }
+            acc = dst;
+            acc_slot = dst_slot;
+        }
+
+        // residual add
+        let mut bufs = ms.add_bufs.borrow_mut();
+        let e = bufs.entry(seq_len * h_pad).or_insert(None);
+        self.add_device_scratch(&hidden_dev, &acc, seq_len * h_pad, e)
+    }
+
     pub fn forward(
         &self,
         position: usize,
@@ -9840,6 +11501,12 @@ impl CutileGpuModel {
         // device-to-device, decode included (m=1 runs the same loop).
         if cfg.gemma4.is_some() {
             return self.forward_gemma4(position, token_ids, qweights, gpu_kv_cache);
+        }
+        // MLA (deepseek2): dedicated latent-attention path (see
+        // forward_mla). Eager only -- no CUDA graphs, no oxide
+        // decode-attn, no batch fast paths in v1.
+        if cfg.mla.is_some() {
+            return self.forward_mla(position, token_ids, qweights, gpu_kv_cache);
         }
         let h = cfg.hidden_size;
         let n_heads = cfg.num_attention_heads;
@@ -13821,11 +15488,11 @@ impl CutileGpuModel {
             return vec![];
         }
 
-        // Gemma-4 v1: no batch fast paths (graphs, ragged batches) -- run
-        // each row through the single-sequence gemma-4 forward.
+        // Gemma-4 / MLA v1: no batch fast paths (graphs, ragged batches)
+        // -- run each row through the single-sequence forward.
         // Composition-invariant by construction (every row takes the same
         // path regardless of m); correctness-first, perf follow-up.
-        if self.config.gemma4.is_some() {
+        if self.config.gemma4.is_some() || self.config.mla.is_some() {
             return (0..m)
                 .map(|r| {
                     let logits =

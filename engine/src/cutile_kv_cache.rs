@@ -246,7 +246,25 @@ impl CutileKvCache {
                 let hd = g4.head_dim_swa.max(g4.head_dim_full);
                 (config.kv_cache_slot_count(), config.num_kv_heads * hd)
             }
-            None => (config.num_layers, config.num_kv_heads * config.head_dim),
+            None => {
+                // MLA (deepseek2): ONE shared latent row per token,
+                // MQA-shaped (1 kv head x cache_dim). The paged flash
+                // attention tiles must be pow2, so the pool row is padded
+                // up from cache_dim (576 -> 1024 on V2-Lite); the padded
+                // tail contributes exact zeros to every dot product (see
+                // forward_mla). V is the latent PREFIX of the K row -- the
+                // v1 GPU path duplicates the write (V := K); a K-only pool
+                // with V views is the recorded follow-up.
+                if let Some(mla) = &config.mla {
+                    let mut hd = 1usize;
+                    while hd < mla.cache_dim() {
+                        hd *= 2;
+                    }
+                    (config.num_layers, hd)
+                } else {
+                    (config.num_layers, config.num_kv_heads * config.head_dim)
+                }
+            }
         }
     }
 
@@ -259,7 +277,7 @@ impl CutileKvCache {
         // Gemma-4 keeps NO host mirrors: the GPU forward always attends on
         // device (the padded dual-head-dim pool has no host-attention
         // fallback); allocating max_seq_len-sized mirrors would cost GBs.
-        let layer_size = if config.gemma4.is_some() {
+        let layer_size = if config.gemma4.is_some() || config.mla.is_some() {
             0
         } else {
             config.max_seq_len * kv_dim
@@ -325,7 +343,7 @@ impl CutileKvCache {
     ) -> Result<Self, KernelError> {
         let (n_slots, kv_dim) = Self::effective_dims(config);
         // Gemma-4: no host mirrors (see `new`).
-        let layer_size = if config.gemma4.is_some() {
+        let layer_size = if config.gemma4.is_some() || config.mla.is_some() {
             0
         } else {
             config.max_seq_len * kv_dim
