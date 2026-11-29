@@ -1957,6 +1957,114 @@ composition-invariance note); not measured here.
 
 ## Latest session status
 
+**STATUS 2026-11-29 (gdn-gpu round 1, branch gdn-gpu — the hybrid-on-GPU
+campaign opened: the GPU FWHT kernel for prism.hadamard landed PROBE-GATED
+BIT-EXACT, the host GDN sublayer extracted + validated (and it caught a
+real latent CPU bug), the gen-1 Q2 GPU misparse hazard gated off; the full
+Bonsai-2-on-GPU path scoped with the real blocker list — an HONEST
+PARTIAL, no GPU ppl yet):**
+
+- (1) WHAT LANDED (branch gdn-gpu, all CPU-gated suites green: engine
+  265, kernels 591; cutile build + GPU probe on fishtank green):
+  - `kernels/src/cutile_hadamard.rs` — the GPU piece of the
+    prism.hadamard runtime (the brief's piece 3): cuTile kernels
+    `hd_signs<B>` / `hd_butterfly<H>` / `hd_scale<B>` implementing
+    signs -> blockwise FWHT -> 1/sqrt(B) as log2(B) butterfly stage
+    launches over ping-pong scratch (each stage pairs tiles 2g/2g+1 and
+    writes x+y/x-y; separate src/dst is REQUIRED — an in-place stage
+    races the odd program's loads against the even program's store
+    within a group). Same stage order and per-element arithmetic as the
+    CPU `HadamardRuntime::fwht`, so the transform is bit-equal by
+    construction: the probe (`transform_matches_cpu`, random data,
+    m×width in {(1,512),(3,1024),(2,2048),(5,512)}) measured
+    **max|diff| = 0e0 — BIT-IDENTICAL** on the RTX 5090. The CPU fwht
+    util is shared (`fwht_inplace`) so kernel and reference run one op
+    sequence.
+  - `engine/src/deltanet_host.rs` — the host GDN sublayer for the v1
+    hybrid bridge (the brief's piece 1, host side): the validated CPU
+    op sequence (2026-11-28 round) as a standalone fn over
+    QuantizedWeights + DeltaNetState, with its own qmm (hadamard
+    prepare + ggml registry mul_mat_q for typed upstream-Q2_0 + Q4K/
+    Q6K/f32 fallbacks). Validated by a NEW property test:
+    one chunked call == sequential per-token calls across shared state
+    (conv-history continuity across calls — exactly what the bridge
+    does between prefill chunks and decode steps). PASS.
+  - **A LATENT CPU BUG FOUND BY THAT TEST** (fixed in all three
+    model.rs twins + the extraction): the `beta_alpha` split used an
+    open-ended `&src[dn_heads..]` slice — panics ("source slice length
+    does not match") on every multi-token prefill token except the
+    last. No beta_alpha-layout model had ever run multi-token on CPU,
+    so it sat latent. Now `&src[dn_heads..2*dn_heads]`.
+  - `maybe_upload_q2` GATED OFF (the brief's piece 2, v1 option
+    "dequant path"): the packed GPU Q2 layout + CutileQ2Gemv/oxide Q2
+    kernels parse the DROPPED gen-1 PrismML layout (QK=128, 34 B/block
+    — cutile_quantized_gemm.rs's private constants); since the
+    2026-11-28 format switch every Q2_0 GGUF on disk is the upstream
+    layout (QK=64, 18 B/block) which the packer would SILENTLY
+    MISPARSE (wrong numerics, no error). It now declines → callers
+    fall through to the exact f32-dequant upload. Retargeting the Q2
+    GPU kernels to the upstream layout stays the recorded follow-up
+    (MANDATORY for Bonsai 2 27B — see (3)).
+  - CutileGpuModel fields staged for the bridge (is_hybrid,
+    layer_kinds, hadamard, hd, hd_signs, dn_state) — the wiring itself
+    is round 2.
+  - Also fixed pre-existing test-cfg build breakage: the cutile-gated
+    `cargo test -p tempura-kernels --features cutile` did not compile
+    on main at all (double-mutable-borrow closure in
+    cutile_elementwise's gelu test).
+
+- (2) THE V1 ARCHITECTURE DECIDED (for round 2): FFN sublayers + norms
+  + lm_head on GPU; attention AND GDN sublayers bridged to host (D2H →
+  validated CPU path → H2D). The GDN extraction is DONE; the attention
+  extraction (qwen35 quirks: fused Q+sigmoid-gate, QK-norm, IMROPE
+  split-half partial rope, round-robin GQA) is the main remaining
+  code. The GPU hadamard hook goes in `gemm_any_d2d_slot` +
+  `lm_head_gemm` (name-keyed, early-out when no runtime); transform
+  operates on the PADDED row (h_pad/inter_pad/inter): H is
+  block-diagonal so blocks below k never mix with the tail, the pad
+  tail is zero, and the padded weight columns are zero — values in
+  [0,k) are exact; signs pad with 1.0 beyond k.
+
+- (3) THE REAL BLOCKER LIST (what the scoping found — bigger than the
+  brief's three pieces):
+  - **The GPU attention stack has NONE of the qwen35 quirks** (no
+    q_norm/k_norm, no fused Q+sigmoid-gate split, no partial-ROPE over
+    the first rope dims of a wider head, and the CPU-side round-robin
+    GQA mapping is absent) — Qwen3-family attention has never run on
+    the GPU in tempura (the GPU stack serves Llama/Gemma/Phi). Bonsai
+    2's 12 attention layers need all of it. This is why v1 bridges
+    attention to host rather than extending the GPU attention path.
+  - **Bonsai 2 27B does NOT fit f32-dequant VRAM** (~108 GB > 32 GB;
+    f16 ~54 GB still over) — native upstream-Q2_0 GPU kernels are
+    REQUIRED for the 27B confirmation; the 4B fits f32 (~17-18 GB) and
+    is the v1 debug vehicle exactly as planned.
+  - free_gpu_uploaded drops ALL non-kept CPU tensors — the hybrid
+    bridge needs the ssm.* tensors kept (".ssm." names into the keep
+    list) and the f32 embedding stays CPU-side (the known 27B RAM
+    balloon).
+  - CUDA-graph/batch/spec paths need hybrid guards (host bridge is
+    not capturable; single-session v1).
+
+- (4) GATES THIS ROUND: local engine 265 + kernels 591 PASS; fishtank
+  cutile build PASS; GPU hadamard probe PASS (bit-exact); no shared
+  GPU-path files changed numerically (Q2 gate only declines;
+  debug_assert only fires on the old constant). The standing battery
+  was NOT run (no serving-path change on main yet — this is branch
+  work; run it before merging round 2).
+
+- (5) ROUND-2 CHECKLIST (in order): (a) extract the qwen35 attention
+  sublayer next to deltanet_host (host, session KV cache); (b) the
+  hybrid forward fn (new `forward_hybrid` in cutile_gpu_forward —
+  cleanest cut, no splicing of the graph-era loops): host embeddings +
+  attention/GDN, GPU FFN (hd_prepare hook in gemm_any_d2d_slot +
+  lm_head_gemm) via H2D/gemm/D2H per layer; (c) wire
+  CutileInferenceWrapper: hybrid → forward_hybrid, keep ".ssm." +
+  embed in free list; (d) Bonsai 2 4B GPU ppl gate vs llama.cpp CUDA
+  (llama runs these on GPU — the true comparison; /data/models, NEVER
+  /tmp); (e) retarget the Q2_0 GPU kernels to the upstream layout for
+  the 27B; (f) chunked GDN on GPU (the brief's piece 1, GPU side) once
+  the host bridge is ppl-gated.
+
 **STATUS 2026-11-17c (the MMLU precision gap CLOSED: TEMPURA_PREFILL_PRECISION
 =exact quality mode landed -- the MXFP4 prefill opt-out the 2026-11-13
 measurement called for; MMLU GPU 48.8% -> 62.8%, GPU/CPU agreement 58.0% ->

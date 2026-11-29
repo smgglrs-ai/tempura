@@ -93,6 +93,9 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     -cuda PTX loaders), `q4k/q6k_*_ptx.rs` (hand-written sm_120a PTX),
     `gpu_capabilities.rs` (runtime feature dispatch), `kv_scatter_write.rs`.
   - `deltanet.rs`: gated delta rule (linear attention) recurrent + chunked.
+  - `cutile_hadamard.rs`: GPU FWHT + signs + scale (prism.hadamard, Bonsai 2
+    folded weights) — log2(B) butterfly stage kernels, bit-equal to the CPU
+    reference (probe-gated; fishtank-only, needs the CUDA toolkit).
   - `turboquant.rs`: KV-cache compression. `moe.rs`, `guided.rs`,
     `sampler_chain.rs`, `thread_pool.rs`, `inference_pool.rs`.
 
@@ -338,6 +341,15 @@ the GDN GQA ROUND-ROBIN head mapping (ggml `iq1 = iv1 % neq1`, NOT block).
 Qwen3.8-27B = same qwen35 arch (16×[3×(GDN→FFN)+1×(GatedAttn→FFN)],
 IMROPE = split-half over the first 64 of 256 head dims, QK-norm,
 fused Q+sigmoid-gate projection).
+
+**GPU support (branch gdn-gpu, 2026-11-29 round 1 — IN FLIGHT, not on
+main)**: the GPU FWHT kernel (bit-exact probe), the host GDN sublayer
+(`engine/src/deltanet_host.rs`, chunk≡sequential-validated), and the gen-1
+Q2 upload-hazard gate are landed on the branch. The v1 target: FFN + norms
++ lm_head on GPU, attention + GDN sublayers host-bridged (the GPU attention
+stack has no qwen35 quirks — qk-norm / fused q-gate / partial rope — and
+Bonsai 27B needs native upstream-Q2_0 GPU kernels to fit VRAM). Full plan +
+blocker list in docs/status/current.md (2026-11-29 entry).
 
 ## Conventions
 
