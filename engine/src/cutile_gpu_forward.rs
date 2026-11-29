@@ -8912,7 +8912,7 @@ impl CutileGpuModel {
                     panic!("gemma-4 GPU: missing per_layer_token_embd");
                 }
                 let proj = self.gemm_any_d2d_slot(
-                    &self.g4_gemm_in(&hidden_dev, h, seq_len),
+                    &self.g4_gemm_in(&hidden_dev, h, seq_len, "model.per_layer_model_proj.weight"),
                     "model.per_layer_model_proj.weight",
                     seq_len,
                     SLOT_GATE,
@@ -8986,7 +8986,7 @@ impl CutileGpuModel {
 
             // -- Q + per-head q_norm -----------------------------------------
             let q_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&normed_dev, h, seq_len),
+                &self.g4_gemm_in(&normed_dev, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
                 &format!("{p}.self_attn.q_proj.weight"),
                 seq_len,
                 SLOT_Q,
@@ -9009,7 +9009,7 @@ impl CutileGpuModel {
             let (k_final, v_final, q_rot) = if has_kv {
                 self.quant_share_active.set(true);
                 let k_dev = self.gemm_any_d2d_slot(
-                    &self.g4_gemm_in(&normed_dev, h, seq_len),
+                    &self.g4_gemm_in(&normed_dev, h, seq_len, &format!("{p}.self_attn.k_proj.weight")),
                     &format!("{p}.self_attn.k_proj.weight"),
                     seq_len,
                     SLOT_K,
@@ -9017,7 +9017,7 @@ impl CutileGpuModel {
                 let v_name = format!("{p}.self_attn.v_proj.weight");
                 let v_dev = if self.g4_has_tensor(&v_name) {
                     self.gemm_any_d2d_slot(
-                        &self.g4_gemm_in(&normed_dev, h, seq_len),
+                        &self.g4_gemm_in(&normed_dev, h, seq_len, &v_name),
                         &v_name,
                         seq_len,
                         SLOT_V,
@@ -9260,7 +9260,7 @@ impl CutileGpuModel {
 
             // -- o_proj + post norm + residual ---------------------------------
             let o_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&attn_compact, q_dim_l, seq_len),
+                &self.g4_gemm_in(&attn_compact, q_dim_l, seq_len, &format!("{p}.self_attn.o_proj.weight")),
                 &format!("{p}.self_attn.o_proj.weight"),
                 seq_len,
                 SLOT_O,
@@ -9305,13 +9305,13 @@ impl CutileGpuModel {
                 .expect("gemma-4 GPU: post-attention norm failed");
             self.quant_share_active.set(true);
             let gate_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&normed2_dev, h, seq_len),
+                &self.g4_gemm_in(&normed2_dev, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
                 &format!("{p}.mlp.gate_proj.weight"),
                 seq_len,
                 SLOT_GATE,
             );
             let up_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&normed2_dev, h, seq_len),
+                &self.g4_gemm_in(&normed2_dev, h, seq_len, &format!("{p}.mlp.up_proj.weight")),
                 &format!("{p}.mlp.up_proj.weight"),
                 seq_len,
                 SLOT_UP,
@@ -9336,7 +9336,7 @@ impl CutileGpuModel {
                 out
             };
             let down_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemm_in(&act, inter_l, seq_len),
+                &self.g4_gemm_in(&act, inter_l, seq_len, &format!("{p}.mlp.down_proj.weight")),
                 &format!("{p}.mlp.down_proj.weight"),
                 seq_len,
                 SLOT_DOWN,
@@ -9366,7 +9366,7 @@ impl CutileGpuModel {
             // -- PLE per-layer block --------------------------------------------
             if ple > 0 {
                 let inp_gate = self.gemm_any_d2d_slot(
-                    &self.g4_gemm_in(&hidden_dev, h, seq_len),
+                    &self.g4_gemm_in(&hidden_dev, h, seq_len, &format!("{p}.ple.inp_gate.weight")),
                     &format!("{p}.ple.inp_gate.weight"),
                     seq_len,
                     SLOT_GATE,
@@ -9405,7 +9405,7 @@ impl CutileGpuModel {
                     out
                 };
                 let ple_out = self.gemm_any_d2d_slot(
-                    &self.g4_gemm_in(&g, ple, seq_len),
+                    &self.g4_gemm_in(&g, ple, seq_len, &format!("{p}.ple.proj.weight")),
                     &format!("{p}.ple.proj.weight"),
                     seq_len,
                     SLOT_DOWN,
@@ -9626,54 +9626,102 @@ impl CutileGpuModel {
         padded
     }
 
-    /// Normalize a GEMM input for the gemma-4 loop: rank-2 [m, cols].
-    /// m>1: compact [m, k] (the mmq/batch paths want exactly m*k).
-    /// m=1: [1, next_pow2(k)] -- zero-padded via a keyed buffer when the
-    /// source is narrower (the gemv reshape/coalesced contracts).
-    fn g4_gemm_in(&self, t: &Arc<Tensor<f32>>, k: usize, m: usize) -> Arc<Tensor<f32>> {
-        if m > 1 {
+    /// Normalize a GEMM input for the gemma-4 loop to rank-2 [m, width]:
+    /// f32 weights run at their padded k_pad (zero columns appended);
+    /// quantized weights (Q4K/Q6K mmq/batch paths) want the COMPACT k
+    /// (a.size() == m*k exactly) -- strided activations (e.g. the
+    /// non-pow2-h [m, h_pad] rmsnorm output) are row-compacted or padded
+    /// to match.  m=1: [1, next_pow2(k)] (the gemv reshape contract; the
+    /// valid prefix + zero pad makes the wider read exact).
+    fn g4_gemm_in(
+        &self,
+        t: &Arc<Tensor<f32>>,
+        k: usize,
+        m: usize,
+        weight_name: &str,
+    ) -> Arc<Tensor<f32>> {
+        if m == 1 {
+            let cols = next_pow2(k);
+            let n = t.size();
+            if n >= cols {
+                return t
+                    .clone()
+                    .reshape(&[1, n])
+                    .expect("gemma-4 GPU: gemv input reshape failed")
+                    .into();
+            }
+            let stream = self.matmul.stream();
+            let g4s = self.g4.as_ref().unwrap();
+            let padded: Arc<Tensor<f32>> = {
+                let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
+                match bufs.get(&(1, cols)) {
+                    Some(buf) => buf.clone(),
+                    None => {
+                        let buf = Arc::new(
+                            api::zeros::<f32>(&[1, cols])
+                                .sync_on(stream)
+                                .expect("gemma-4 GPU: gemv pad alloc failed"),
+                        );
+                        bufs.insert((1, cols), buf.clone());
+                        buf
+                    }
+                }
+            };
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    padded.device_pointer().cu_deviceptr(),
+                    t.device_pointer().cu_deviceptr(),
+                    n,
+                    stream,
+                )
+                .expect("gemma-4 GPU: gemv pad D->D failed");
+            }
+            return padded;
+        }
+        // m > 1: target row width.
+        let width = match self.device_weights.get(weight_name) {
+            Some(dw) => dw.k_pad,
+            None => k,
+        };
+        let cur = t.size() / m;
+        if cur == width {
             return t
                 .clone()
-                .reshape(&[m, k])
+                .reshape(&[m, width])
                 .expect("gemma-4 GPU: gemm input reshape failed")
                 .into();
         }
-        let cols = next_pow2(k);
-        let n = t.size();
-        if n >= cols {
-            return t
-                .clone()
-                .reshape(&[1, n])
-                .expect("gemma-4 GPU: gemv input reshape failed")
-                .into();
-        }
+        // Row-wise copy (compact when cur > width, zero-pad when cur <
+        // width) into a keyed [m, width] buffer.
         let stream = self.matmul.stream();
         let g4s = self.g4.as_ref().unwrap();
-        let padded: Arc<Tensor<f32>> = {
+        let dst: Arc<Tensor<f32>> = {
             let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
-            match bufs.get(&(1, cols)) {
+            match bufs.get(&(m, width)) {
                 Some(buf) => buf.clone(),
                 None => {
                     let buf = Arc::new(
-                        api::zeros::<f32>(&[1, cols])
+                        api::zeros::<f32>(&[m, width])
                             .sync_on(stream)
-                            .expect("gemma-4 GPU: gemv pad alloc failed"),
+                            .expect("gemma-4 GPU: gemm row-copy alloc failed"),
                     );
-                    bufs.insert((1, cols), buf.clone());
+                    bufs.insert((m, width), buf.clone());
                     buf
                 }
             }
         };
-        unsafe {
-            cuda_core::memcpy_dtod_async::<f32>(
-                padded.device_pointer().cu_deviceptr(),
-                t.device_pointer().cu_deviceptr(),
-                n,
-                stream,
-            )
-            .expect("gemma-4 GPU: gemv pad D->D failed");
+        let copy_cols = cur.min(width);
+        let src_base = t.device_pointer().cu_deviceptr();
+        let dst_base = dst.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * cur * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * width * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, copy_cols, stream)
+                    .expect("gemma-4 GPU: gemm row-copy D->D failed");
+            }
         }
-        padded
+        dst
     }
 
     pub fn forward(
