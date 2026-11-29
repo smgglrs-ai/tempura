@@ -285,7 +285,7 @@ fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
+pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) & 1) as u32;
     let exp = ((bits >> 10) & 0x1f) as u32;
     let frac = (bits & 0x3ff) as u32;
@@ -429,7 +429,7 @@ fn dequant_q5_0(data: &[u8], num_elements: usize) -> Vec<f32> {
     out
 }
 
-fn dequant_q6k(data: &[u8], num_elements: usize) -> Vec<f32> {
+pub fn dequant_q6k(data: &[u8], num_elements: usize) -> Vec<f32> {
     let num_blocks = num_elements / 256;
     let block_size = 210;
     let mut output = vec![0.0f32; num_elements];
@@ -592,7 +592,78 @@ pub fn dequant_q6k_row(data: &[u8], output: &mut [f32], num_elements: usize) {
     output[..num_elements].copy_from_slice(&v);
 }
 
-fn dequant_q4k(data: &[u8], num_elements: usize) -> Vec<f32> {
+pub fn dequant_q5k_row(data: &[u8], output: &mut [f32], num_elements: usize) {
+    let v = dequant_q5k(data, num_elements);
+    output[..num_elements].copy_from_slice(&v);
+}
+
+/// Dequantize one row of any GGUF type used by weight tables (the Gemma-4
+/// PLE embedding table is looked up per token, not dequantized wholesale).
+pub fn dequant_table_row(
+    dtype: tempura_kernels::ggml::GgmlType,
+    data: &[u8],
+    output: &mut [f32],
+    num_elements: usize,
+) -> bool {
+    match dtype {
+        tempura_kernels::ggml::GgmlType::F32 => {
+            let n = num_elements * 4;
+            if data.len() < n {
+                return false;
+            }
+            for i in 0..num_elements {
+                output[i] = f32::from_le_bytes([
+                    data[i * 4],
+                    data[i * 4 + 1],
+                    data[i * 4 + 2],
+                    data[i * 4 + 3],
+                ]);
+            }
+            true
+        }
+        tempura_kernels::ggml::GgmlType::F16 => {
+            let n = num_elements * 2;
+            if data.len() < n {
+                return false;
+            }
+            for i in 0..num_elements {
+                output[i] =
+                    f16_to_f32(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]));
+            }
+            true
+        }
+        tempura_kernels::ggml::GgmlType::Q4K => {
+            dequant_q4k_row(data, output, num_elements);
+            true
+        }
+        tempura_kernels::ggml::GgmlType::Q5K => {
+            dequant_q5k_row(data, output, num_elements);
+            true
+        }
+        tempura_kernels::ggml::GgmlType::Q6K => {
+            dequant_q6k_row(data, output, num_elements);
+            true
+        }
+        tempura_kernels::ggml::GgmlType::Q8_0 => {
+            let num_blocks = num_elements / 32;
+            for b in 0..num_blocks {
+                let bs = b * 34;
+                if bs + 34 > data.len() {
+                    return false;
+                }
+                let d = f16_to_f32(u16::from_le_bytes([data[bs], data[bs + 1]]));
+                for l in 0..32 {
+                    let q = data[bs + 2 + l] as i8 as f32;
+                    output[b * 32 + l] = q * d;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn dequant_q4k(data: &[u8], num_elements: usize) -> Vec<f32> {
     let num_blocks = num_elements / 256;
     let block_size = 144;
     let mut output = vec![0.0f32; num_elements];
@@ -884,6 +955,11 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
         "token_embd.weight" => return Some("model.embed_tokens.weight".into()),
         "output_norm.weight" => return Some("model.norm.weight".into()),
         "output.weight" => return Some("lm_head.weight".into()),
+        // Gemma-4 PLE (per-layer embeddings) + proportional-rope factors.
+        "per_layer_token_embd.weight" => return Some("model.per_layer_token_embd.weight".into()),
+        "per_layer_model_proj.weight" => return Some("model.per_layer_model_proj.weight".into()),
+        "per_layer_proj_norm.weight" => return Some("model.per_layer_proj_norm.weight".into()),
+        "rope_freqs.weight" => return Some("model.rope_freqs.weight".into()),
         _ => {}
     }
 
@@ -949,6 +1025,11 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
             "ssm_ba.weight" => "ssm.beta_alpha.weight",
             "ssm_alpha.weight" => "ssm.alpha.weight",
             "ssm_beta.weight" => "ssm.beta.weight",
+            // Gemma-4 PLE per-layer tensors + the layer output scalar.
+            "inp_gate.weight" => "ple.inp_gate.weight",
+            "proj.weight" => "ple.proj.weight",
+            "post_norm.weight" => "ple.post_norm.weight",
+            "layer_output_scale.weight" => "layer_output_scale.weight",
             _ => return None,
         };
         return Some(format!("model.layers.{n}.{hf_suffix}"));
@@ -1324,13 +1405,35 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
     let hidden_size = get_usize("embedding_length")
         .ok_or_else(|| LoadError::GgufParse("missing embedding_length in metadata".into()))?;
 
+    // Gemma-4 use_double_wide_mlp ships feed_forward_length as a per-layer
+    // ARRAY (KV-shared layers run 2x). Everything else is a scalar.
+    let gemma4_ffn_sizes: Option<Vec<usize>> = metadata
+        .get(&format!("{arch}.feed_forward_length"))
+        .and_then(|v| v.as_u32_array())
+        .filter(|_| arch == "gemma4")
+        .map(|arr| arr.into_iter().map(|v| v as usize).collect());
+
     let intermediate_size = get_usize("feed_forward_length")
+        .or_else(|| {
+            gemma4_ffn_sizes
+                .as_ref()
+                .and_then(|a| a.first().copied())
+        })
         .ok_or_else(|| LoadError::GgufParse("missing feed_forward_length in metadata".into()))?;
 
     let num_attention_heads = get_usize("attention.head_count")
         .ok_or_else(|| LoadError::GgufParse("missing attention.head_count in metadata".into()))?;
 
-    let num_kv_heads = get_usize("attention.head_count_kv").unwrap_or(num_attention_heads);
+    let num_kv_heads = get_usize("attention.head_count_kv")
+        .or_else(|| {
+            // Gemma-4 can ship head_count_kv as a per-layer array (SWA vs
+            // full layers) -- take the first value.
+            metadata
+                .get(&format!("{arch}.attention.head_count_kv"))
+                .and_then(|v| v.as_u32_array())
+                .and_then(|arr| arr.first().map(|v| *v as usize))
+        })
+        .unwrap_or(num_attention_heads);
 
     let num_layers = get_usize("block_count")
         .ok_or_else(|| LoadError::GgufParse("missing block_count in metadata".into()))?;
@@ -1344,11 +1447,11 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         .and_then(|v| v.as_f32())
         .unwrap_or(10000.0);
 
-    // Gemma-3: local (SWA-layer) rope base -- llama.cpp
+    // Gemma-3/4: local (SWA-layer) rope base -- llama.cpp
     // {arch}.rope.freq_base_swa, DEFAULTING to 10000 when the key is
     // absent (llama-hparams rope_freq_base_train_swa = 10000.0f; the
     // official gemma-3 GGUFs do not carry the key).
-    let rope_theta_swa = if arch == "gemma3" || arch == "llama4" {
+    let rope_theta_swa = if arch == "gemma3" || arch == "llama4" || arch == "gemma4" {
         Some(
             metadata
                 .get(&format!("{arch}.rope.freq_base_swa"))
@@ -1378,7 +1481,10 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
 
     // Gemma-3 query pre-attention scale: llama.cpp derives 1/sqrt(hidden/
     // heads) for the 27B (62 layers) and 1/sqrt(head_dim) otherwise.
-    let attn_scale_denominator = if arch == "gemma3" {
+    // Gemma-4: NO pre-attention scaling (self.scaling = 1.0).
+    let attn_scale_denominator = if arch == "gemma4" {
+        Some(1.0)
+    } else if arch == "gemma3" {
         Some(if num_layers == 62 {
             hidden_size as f32 / num_attention_heads as f32
         } else {
@@ -1417,7 +1523,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             // reference and treats all phi3 as swiglu).
             "phi3" => crate::config::HiddenAct::SiluGate,
             "phi2" | "phimoe" => crate::config::HiddenAct::Gelu,
-            "gemma" | "gemma2" | "gemma3" => crate::config::HiddenAct::GeGLU,
+            "gemma" | "gemma2" | "gemma3" | "gemma4" => crate::config::HiddenAct::GeGLU,
             "falcon" | "mpt" => crate::config::HiddenAct::Gelu,
             _ => crate::config::HiddenAct::SiluGate,
         }
@@ -1472,6 +1578,39 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
     };
 
     let architecture = crate::config::Architecture::from_gguf_name(arch);
+
+    // Gemma-4 extras (llama.cpp src/models/gemma4.cpp + conversion/gemma.py
+    // Gemma4Model.set_gguf_parameters):
+    // - attention.sliding_window_pattern as a per-layer ARRAY (1 = SWA),
+    // - attention.key_length_swa = SWA head dim (key_length = full),
+    // - attention.shared_kv_layers,
+    // - embedding_length_per_layer_input = PLE dim (0 = none),
+    // - per-layer feed_forward_length array (double-wide MLP),
+    // - full layers rotate only the pairs with ~1.0 factors in the
+    //   rope_freqs tensor (rot_pairs_full, patched in after tensor parse).
+    let gemma4 = if arch == "gemma4" {
+        let num_layers_l = num_layers;
+        let swa_pattern: Vec<bool> = metadata
+            .get(&format!("{arch}.attention.sliding_window_pattern"))
+            .and_then(|v| v.as_u32_array())
+            .map(|arr| arr.iter().map(|v| *v != 0).collect())
+            .unwrap_or_else(|| (0..num_layers_l).map(|il| il % 5 != 4).collect());
+        let head_dim_swa = get_usize("attention.key_length_swa").unwrap_or(head_dim);
+        let kv_shared_layers = get_usize("attention.shared_kv_layers").unwrap_or(0);
+        let ple_dim = get_usize("embedding_length_per_layer_input").unwrap_or(0);
+        let ffn_sizes = gemma4_ffn_sizes.unwrap_or_else(|| vec![intermediate_size; num_layers_l]);
+        Some(crate::config::Gemma4Extras {
+            swa_pattern,
+            head_dim_swa,
+            head_dim_full: head_dim,
+            rot_pairs_full: head_dim / 2,
+            kv_shared_layers,
+            ple_dim,
+            ffn_sizes,
+        })
+    } else {
+        None
+    };
 
     Ok(ModelConfig {
         hidden_size,
@@ -1570,6 +1709,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             .get(&format!("{arch}.rope.scaling.attn_factor"))
             .and_then(|v| v.as_f32())
             .unwrap_or(1.0),
+        gemma4,
         rope_dim: if std::env::var("TEMPURA_FULL_ROPE").is_ok() {
             None
         } else {
@@ -1954,7 +2094,13 @@ impl GgufLoader {
             // I2S/TL1 keep their special dequant routes below.
             let force_dequant = !has_typed_path
                 && !matches!(tv.dtype, GgmlType::I2S | GgmlType::TL1);
-            let keep_raw = if std::env::var("TEMPURA_F32_ALL").is_ok() {
+            let is_ple_table = mapped_name == "model.per_layer_token_embd.weight";
+            let keep_raw = if is_ple_table {
+                // Gemma-4 PLE table: keep the quantized bytes raw -- the
+                // per-token row dequant happens at lookup time (the f32
+                // expansion would be vocab * ple_dim * n_layers * 4 bytes).
+                true
+            } else if std::env::var("TEMPURA_F32_ALL").is_ok() {
                 false
             } else {
                 is_quantized
@@ -2070,6 +2216,18 @@ impl GgufLoader {
         }
         config.use_qk_norm = (0..config.num_layers)
             .any(|l| tensors.contains_key(&format!("model.layers.{l}.self_attn.q_norm.weight")));
+
+        // Gemma-4: the rope_freqs tensor [head_dim_full/2] carries 1.0 for
+        // rotating NEOX pairs and 1e30 for frozen ones (llama.cpp's
+        // proportional-rope-on-full-layers trick) -- count the live pairs.
+        if let Some(g4) = &mut config.gemma4 {
+            if let Some(freqs) = tensors.get("model.rope_freqs.weight") {
+                let pairs = freqs.iter().filter(|f| **f < 1e20).count();
+                if pairs > 0 {
+                    g4.rot_pairs_full = pairs;
+                }
+            }
+        }
 
         // Detect ternary/BitNet attention weights: if Q uses Q2_0/TQ2_0,
         // the converter did NOT permute Q/K -> need NeoX RoPE even for qwen35.
@@ -2279,6 +2437,18 @@ impl GgufLoader {
 
         config.use_qk_norm = (0..config.num_layers)
             .any(|l| tensors.contains_key(&format!("model.layers.{l}.self_attn.q_norm.weight")));
+
+        // Gemma-4: the rope_freqs tensor [head_dim_full/2] carries 1.0 for
+        // rotating NEOX pairs and 1e30 for frozen ones (llama.cpp's
+        // proportional-rope-on-full-layers trick) -- count the live pairs.
+        if let Some(g4) = &mut config.gemma4 {
+            if let Some(freqs) = tensors.get("model.rope_freqs.weight") {
+                let pairs = freqs.iter().filter(|f| **f < 1e20).count();
+                if pairs > 0 {
+                    g4.rot_pairs_full = pairs;
+                }
+            }
+        }
 
         detect_and_apply_hybrid_layers(
             &mut config,
@@ -2649,6 +2819,105 @@ mod tests {
     /// bit i -> element i). The sequential 2j/2j+1 reading silently
     /// permutes weights within every 32-element block (found via
     /// gemma-3-1b's Q5_0 tensors, 2026-11-28).
+
+    #[test]
+    fn test_extract_config_gemma4() {
+        // The unsloth gemma-4-E2B GGUF metadata shape: per-layer arrays,
+        // dual head dims, shared KV layers, PLE, double-wide FFN array.
+        let mut md: HashMap<String, GgufValue> = HashMap::new();
+        let put = |md: &mut HashMap<String, GgufValue>, k: &str, v: GgufValue| {
+            md.insert(k.to_string(), v);
+        };
+        put(&mut md, "general.architecture", GgufValue::String("gemma4".into()));
+        put(&mut md, "gemma4.embedding_length", GgufValue::U32(1536));
+        put(
+            &mut md,
+            "gemma4.feed_forward_length",
+            GgufValue::Array(
+                [6144, 6144, 6144, 12288, 12288]
+                    .iter()
+                    .map(|v| GgufValue::U32(*v))
+                    .collect(),
+            ),
+        );
+        put(&mut md, "gemma4.attention.head_count", GgufValue::U32(8));
+        put(&mut md, "gemma4.attention.head_count_kv", GgufValue::U32(1));
+        put(&mut md, "gemma4.block_count", GgufValue::U32(5));
+        put(&mut md, "gemma4.vocab_size", GgufValue::U32(1000));
+        put(&mut md, "gemma4.context_length", GgufValue::U32(4096));
+        put(&mut md, "gemma4.rope.freq_base", GgufValue::F32(1000000.0));
+        put(&mut md, "gemma4.attention.layer_norm_rms_epsilon", GgufValue::F32(1e-6));
+        put(&mut md, "gemma4.attention.key_length", GgufValue::U32(512));
+        put(&mut md, "gemma4.attention.value_length", GgufValue::U32(512));
+        put(&mut md, "gemma4.attention.key_length_swa", GgufValue::U32(256));
+        put(&mut md, "gemma4.attention.value_length_swa", GgufValue::U32(256));
+        put(&mut md, "gemma4.attention.sliding_window", GgufValue::U32(512));
+        put(&mut md, "gemma4.attention.shared_kv_layers", GgufValue::U32(2));
+        put(&mut md, "gemma4.embedding_length_per_layer_input", GgufValue::U32(256));
+        put(
+            &mut md,
+            "gemma4.attention.sliding_window_pattern",
+            GgufValue::Array(
+                [1u32, 1, 1, 1, 0].iter().map(|v| GgufValue::U32(*v)).collect(),
+            ),
+        );
+        put(&mut md, "gemma4.final_logit_softcapping", GgufValue::F32(30.0));
+        put(&mut md, "gemma4.rope.freq_base_swa", GgufValue::F32(10000.0));
+
+        let c = extract_config(&md).unwrap();
+        let g = c.gemma4.as_ref().expect("gemma4 extras");
+        assert_eq!(c.architecture, crate::config::Architecture::Gemma);
+        assert_eq!(c.hidden_act, crate::config::HiddenAct::GeGLU);
+        assert_eq!(c.head_dim, 512);
+        assert_eq!(g.head_dim_swa, 256);
+        assert_eq!(g.head_dim_full, 512);
+        assert_eq!(g.kv_shared_layers, 2);
+        assert_eq!(g.ple_dim, 256);
+        assert_eq!(g.ffn_sizes, vec![6144, 6144, 6144, 12288, 12288]);
+        assert_eq!(g.swa_pattern, vec![true, true, true, true, false]);
+        assert_eq!(c.rope_theta_swa, Some(10000.0));
+        assert_eq!(c.layer_attn_scale(512), 1.0);
+        // 3 own-KV slots; shared swa layer 3 reads slot 1, shared full
+        // layer 4 reads slot 2.
+        assert_eq!(c.kv_cache_slot_count(), 3);
+        assert_eq!(c.layer_kv_slot(3), 1);
+        assert_eq!(c.layer_kv_slot(4), 2);
+        assert_eq!(c.intermediate_size, 6144);
+        assert_eq!(c.final_logit_softcapping, Some(30.0));
+        assert_eq!(c.rope_type, crate::config::RopeType::Neox);
+    }
+
+    #[test]
+    fn test_q5k_dequant_matches_ggml_reference() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(20261129);
+        const BLOCKS: usize = 16;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut blocks: Vec<tempura_kernels::ggml::blocks::BlockQ5K> = Vec::new();
+        for _ in 0..BLOCKS {
+            let d = rng.random::<u16>() & 0x3FFF;
+            let dmin = rng.random::<u16>() & 0x3FFF;
+            let scales: [u8; 12] = rng.random();
+            let qh: [u8; 32] = rng.random();
+            let qs: [u8; 128] = rng.random();
+            bytes.extend_from_slice(&d.to_le_bytes());
+            bytes.extend_from_slice(&dmin.to_le_bytes());
+            bytes.extend_from_slice(&scales);
+            bytes.extend_from_slice(&qh);
+            bytes.extend_from_slice(&qs);
+            blocks.push(tempura_kernels::ggml::blocks::BlockQ5K {
+                d,
+                dmin,
+                scales,
+                qh,
+                qs,
+            });
+        }
+        let mut ref_out = vec![0.0f32; BLOCKS * 256];
+        tempura_kernels::ggml::dequantize::dequantize_row_q5_k(&blocks, &mut ref_out);
+        let ours = dequant_q5k(&bytes, BLOCKS * 256);
+        assert_eq!(ours, ref_out, "gguf_loader Q5_K dequant must be bit-exact vs the ggml reference");
+    }
     #[test]
     fn test_legacy_dequants_match_ggml_reference() {
         use rand::rngs::StdRng;

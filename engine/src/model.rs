@@ -101,6 +101,38 @@ fn apply_head_rmsnorm(
     }
 }
 
+/// NEOX RoPE rotating only the first `rot_pairs` pairs (d, d+head_dim/2).
+/// Gemma-4 full-attention layers: the GGUF rope_freqs tensor freezes the
+/// tail pairs with 1e30 factors (theta/ff -> 0 -> identity), which is
+/// exactly a pair-count cutoff at the ggml freq exponent 2d/head_dim.
+fn rope_neox_partial(
+    x: &mut [f32],
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rot_pairs: usize,
+    positions: &[u32],
+    theta: f32,
+) {
+    let half = head_dim / 2;
+    let pairs = rot_pairs.min(half);
+    for t in 0..seq_len {
+        let pos = positions[t] as f32;
+        for hh in 0..num_heads {
+            let off = (t * num_heads + hh) * head_dim;
+            for d in 0..pairs {
+                let freq = pos / theta.powf(2.0 * d as f32 / head_dim as f32);
+                let cos_val = freq.cos();
+                let sin_val = freq.sin();
+                let x0 = x[off + d];
+                let x1 = x[off + d + half];
+                x[off + d] = x0 * cos_val - x1 * sin_val;
+                x[off + d + half] = x0 * sin_val + x1 * cos_val;
+            }
+        }
+    }
+}
+
 /// Shared single-token attention layer processing (post-GEMV).
 /// Covers: Q-gate extraction, qk_norm, partial RoPE, KV cache append,
 /// attention, sigmoid gating, and attention sub-norm.
@@ -788,6 +820,9 @@ where
 
     pub fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
         if let Some(qw) = &self.quantized_weights {
+            if self.config.gemma4.is_some() {
+                return self.forward_gemma4_quantized(session, token_ids, qw);
+            }
             if self.use_persistent_thread_path(qw) {
                 if token_ids.len() == 1 {
                     return self.forward_bitnet_decode(session, token_ids[0], qw);
@@ -1575,8 +1610,805 @@ where
 
     #[allow(unused_imports)]
     #[allow(unused_imports)]
-    pub fn forward_quantized(
+    /// Gemma-4 text forward (quantized-weight path; GGUF loads always land
+    /// here, including all-f32 GGUFs). A dedicated function rather than
+    /// threaded-through generic paths because EVERY mechanism is
+    /// per-layer-shaped: head dims (SWA 256 / full 512), FFN widths
+    /// (double-wide on KV-shared layers), the SWA pattern array, KV-shared
+    /// layers (no own K/V -- they attend over layer n_own-(swa?2:1)), PLE
+    /// (per-layer embeddings), partial RoPE on full layers, attention
+    /// scale 1.0, and the unweighted per-head V RMSNorm.
+    ///
+    /// Reference: llama.cpp src/models/gemma4.cpp (llama_model_gemma4::
+    /// graph), conversion/gemma.py (Gemma4Model).
+    pub fn forward_gemma4_quantized(
         &self,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        qw: &crate::weights::QuantizedWeights,
+    ) -> Vec<f32> {
+        use tempura_kernels::ggml::GgmlType;
+        let cfg = &self.config;
+        let g4 = cfg
+            .gemma4
+            .as_ref()
+            .expect("forward_gemma4_quantized on a non-gemma4 config");
+        let h = cfg.hidden_size;
+        let n_heads = cfg.num_attention_heads;
+        let n_kv_heads = cfg.num_kv_heads;
+        let seq_len = token_ids.len();
+        let eps = cfg.layer_norm_eps;
+        let ple = g4.ple_dim;
+        let n_layers = cfg.num_layers;
+        let ple_total = ple * n_layers;
+        let debug_layers = std::env::var("TEMPURA_G4_DEBUG").is_ok();
+        // TEMPURA_G4_IMATRIX: per-matmul-input column sums of squares --
+        // the same statistic llama-imatrix collects, for differential
+        // localization (compare against llama-imatrix --chunks 1 -b 512).
+        let imatrix_path = std::env::var("TEMPURA_G4_IMATRIX").ok();
+        // TEMPURA_G4_DUMP: llama-imatrix-callback-shaped value dumps for
+        // layer 0 (+ final) -- first-48-values + squared norm per tensor,
+        // directly comparable against IK_DUMP_FILE output.
+        let dump_path = std::env::var("TEMPURA_G4_DUMP").ok();
+        let g4_dump = |path: &str, name: &str, x: &[f32]| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            let cap = x.len().min(48);
+            let n2: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            let _ = writeln!(
+                f,
+                "{name} ne={},{} cap={} data={} | n2={:.6e}",
+                x.len(),
+                1,
+                cap,
+                x[..cap]
+                    .iter()
+                    .map(|v| format!("{v:.6e}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                n2
+            );
+        };
+        let mut imx: std::collections::HashMap<String, Vec<f32>> =
+            std::collections::HashMap::new();
+        let imat_acc = |imx: &mut std::collections::HashMap<String, Vec<f32>>,
+                        name: &str,
+                        x: &[f32],
+                        rows: usize,
+                        k: usize| {
+            let e = imx.entry(name.to_string()).or_insert_with(|| vec![0.0; k]);
+            for t in 0..rows {
+                for j in 0..k {
+                    e[j] += x[t * k + j] * x[t * k + j];
+                }
+            }
+        };
+
+        // Weight GEMM: typed bytes through the ggml dispatcher, f32
+        // through the pipeline. (a: [m, k] row-major, out: [m, n].)
+        // TEMPURA_G4_F32MM=1: run every projection through an exact f32
+        // dequant of the weight bytes (llama.cpp's llamafile-sgemm class --
+        // no Q8_K activation quantization). The Q8_K-quantizing mul_mat_q
+        // class loses whole 256-blocks on this model's outlier-heavy
+        // normalized activations (found via the llama-imatrix differential:
+        // V diverged while Q/K matched exactly).
+        let f32mm = std::env::var("TEMPURA_G4_F32MM").is_ok();
+        let f32_weight_cache: std::cell::RefCell<
+            std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+        let get_weight_f32 = |cache: &std::cell::RefCell<
+                                  std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
+                              >,
+                              name: &str,
+                              n: usize,
+                              k: usize|
+         -> std::sync::Arc<Vec<f32>> {
+            if let Some(w) = cache.borrow().get(name) {
+                return w.clone();
+            }
+            let w: Vec<f32> = if let Some(x) = qw.get_f32(name) {
+                x.to_vec()
+            } else if let Some(bytes) = qw.get_q4k(name) {
+                crate::gguf_loader::dequant_q4k(bytes, n * k)
+            } else if let Some(bytes) = qw.get_q6k(name) {
+                crate::gguf_loader::dequant_q6k(bytes, n * k)
+            } else if let Some((dtype, bytes)) = qw.get_typed(name) {
+                let mut out = vec![0.0f32; n * k];
+                let ok = crate::gguf_loader::dequant_table_row(dtype, bytes, &mut out, n * k);
+                assert!(ok, "gemma4 f32mm: no dequant for {name} ({dtype:?})");
+                out
+            } else if let Some(f16_bytes) = qw.get_f16(name) {
+                (0..n * k)
+                    .map(|i| {
+                        crate::gguf_loader::f16_to_f32(u16::from_le_bytes([
+                            f16_bytes[i * 2],
+                            f16_bytes[i * 2 + 1],
+                        ]))
+                    })
+                    .collect()
+            } else {
+                panic!("gemma4: missing tensor {name}");
+            };
+            let arc = std::sync::Arc::new(w);
+            cache.borrow_mut().insert(name.to_string(), arc.clone());
+            arc
+        };
+        let mut mm = |name: &str,
+                  a: &[f32],
+                  out: &mut [f32],
+                  m: usize,
+                  n: usize,
+                  k: usize| {
+            use tempura_kernels::ggml::GgmlType as GT;
+            if f32mm {
+                let w = get_weight_f32(&f32_weight_cache, name, n, k);
+                self.pipeline.matmul_bt(a, &w, out, m, n, k).unwrap();
+                return;
+            }
+            if let Some((dtype, bytes)) = qw.get_typed(name) {
+                tempura_kernels::ggml::mul_mat::mul_mat_q(dtype, bytes, a, out, m, n, k);
+            } else if let Some(w) = qw.get_f32(name) {
+                self.pipeline.matmul_bt(a, w, out, m, n, k).unwrap();
+            } else if let Some(bytes) = qw.get_q4k(name) {
+                // mmap'd Q4_K (the loader leaves big tensors in the map)
+                tempura_kernels::ggml::mul_mat::mul_mat_q(GT::Q4K, bytes, a, out, m, n, k);
+            } else if let Some(bytes) = qw.get_q6k(name) {
+                tempura_kernels::ggml::mul_mat::mul_mat_q(GT::Q6K, bytes, a, out, m, n, k);
+            } else if let Some(f16_bytes) = qw.get_f16(name) {
+                let w: Vec<f32> = (0..n * k)
+                    .map(|i| {
+                        let b = u16::from_le_bytes([f16_bytes[i * 2], f16_bytes[i * 2 + 1]]);
+                        crate::gguf_loader::f16_to_f32(b)
+                    })
+                    .collect();
+                self.pipeline.matmul_bt(a, &w, out, m, n, k).unwrap();
+            } else {
+                panic!("gemma4: missing tensor {name}");
+            }
+        };
+        let get_f32 = |name: &str| -> &[f32] {
+            qw.get_f32(name).unwrap_or_else(|| panic!("gemma4: missing f32 tensor {name}"))
+        };
+        let rms_into = |x: &[f32], w: &[f32], out: &mut [f32], len: usize| {
+            self.pipeline
+                .rmsnorm_into(x, w, out, len, eps, TraceLevel::Off, &mut None)
+                .unwrap();
+        };
+
+        // --- embedding (scaled by sqrt(hidden), the Gemma constant) ---
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        let emb_scale = (h as f32).sqrt();
+        for v in hidden.iter_mut() {
+            *v *= emb_scale;
+        }
+        if let Some(ref path) = dump_path {
+            g4_dump(path, "inp_scaled", &hidden);
+        }
+
+        // --- PLE precompute (per-layer embeddings, E2B/E4B) ---
+        // inp_per_layer[t][l][i] = rms_norm(W_proj @ emb_t)[l] * (w_norm/sqrt2)
+        //                        + sqrt(ple/2) * ple_table[tok][l]
+        // (llama.cpp project_per_layer_inputs: the projection scale folds
+        // into eps -- rms_norm(x, eps*h) -- and the input scale into the
+        // norm weights.)
+        let mut inp_per_layer = if ple > 0 {
+            let mut ple_tok = vec![0.0f32; seq_len * ple_total];
+            let tok_scale = (ple as f32 / 2.0).sqrt();
+            if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
+                let row_bytes =
+                    tempura_kernels::ggml::quantize::quantized_row_size(ple_total, dtype);
+                for (t, &tok) in token_ids.iter().enumerate() {
+                    let off = tok as usize * row_bytes;
+                    let row = &bytes[off..off + row_bytes];
+                    let dst = &mut ple_tok[t * ple_total..(t + 1) * ple_total];
+                    crate::gguf_loader::dequant_table_row(dtype, row, dst, ple_total);
+                    for v in dst.iter_mut() {
+                        *v *= tok_scale;
+                    }
+                }
+            } else if let Some(table) = qw.get_f32("model.per_layer_token_embd.weight") {
+                for (t, &tok) in token_ids.iter().enumerate() {
+                    let off = tok as usize * ple_total;
+                    let dst = &mut ple_tok[t * ple_total..(t + 1) * ple_total];
+                    dst.copy_from_slice(&table[off..off + ple_total]);
+                    for v in dst.iter_mut() {
+                        *v *= tok_scale;
+                    }
+                }
+            } else {
+                panic!("gemma4: missing per_layer_token_embd");
+            }
+
+            let mut proj = vec![0.0f32; seq_len * ple_total];
+            mm(
+                "model.per_layer_model_proj.weight",
+                &hidden,
+                &mut proj,
+                seq_len,
+                ple_total,
+                h,
+            );
+            // rms_norm over each ple-dim slice with eps*h, then the folded
+            // norm weights (per_layer_proj_norm / sqrt(2)).
+            let proj_norm_w = get_f32("model.per_layer_proj_norm.weight");
+            let proj_eps = eps * h as f32;
+            let w_scale = std::f32::consts::FRAC_1_SQRT_2;
+            for t in 0..seq_len {
+                for l in 0..n_layers {
+                    let s = t * ple_total + l * ple;
+                    let slice = &mut proj[s..s + ple];
+                    let mean = slice.iter().map(|v| v * v).sum::<f32>() / ple as f32;
+                    let inv = 1.0 / (mean + proj_eps).sqrt();
+                    for (i, v) in slice.iter_mut().enumerate() {
+                        *v = *v * inv * proj_norm_w[i] * w_scale;
+                    }
+                }
+            }
+            for (a, b) in proj.iter_mut().zip(ple_tok.iter()) {
+                *a += b;
+            }
+            proj
+        } else {
+            Vec::new()
+        };
+
+        let positions: Vec<u32> = (session.position..session.position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+
+        let mut normed = vec![0.0f32; seq_len * h];
+        let mut normed2 = vec![0.0f32; seq_len * h];
+        let q_max = n_heads * g4.head_dim_full;
+        let mut q = vec![0.0f32; seq_len * q_max];
+        let mut k = vec![0.0f32; seq_len * n_kv_heads * g4.head_dim_full];
+        let mut v = vec![0.0f32; seq_len * n_kv_heads * g4.head_dim_full];
+        let mut attn_out = vec![0.0f32; seq_len * q_max];
+        let mut o_proj = vec![0.0f32; seq_len * h];
+        let inter_max = g4.ffn_sizes.iter().copied().max().unwrap_or(cfg.intermediate_size);
+        let mut gate = vec![0.0f32; seq_len * inter_max];
+        let mut up = vec![0.0f32; seq_len * inter_max];
+        let mut down_out = vec![0.0f32; seq_len * h];
+        let mut ple_buf = vec![0.0f32; seq_len * ple.max(1)];
+
+        for layer in 0..n_layers {
+            let head_dim = cfg.layer_head_dim(layer);
+            let q_dim = n_heads * head_dim;
+            let kv_dim = n_kv_heads * head_dim;
+            let inter = cfg.layer_ffn_size(layer);
+            let sliding = cfg.layer_is_sliding(layer);
+            let has_kv = cfg.layer_has_own_kv(layer);
+            let slot = cfg.layer_kv_slot(layer);
+            let prefix = format!("model.layers.{layer}");
+
+            let attn_norm_w = get_f32(&format!("{prefix}.input_layernorm.weight"));
+            for t in 0..seq_len {
+                rms_into(
+                    &hidden[t * h..(t + 1) * h],
+                    attn_norm_w,
+                    &mut normed[t * h..(t + 1) * h],
+                    h,
+                );
+            }
+
+            // --- Q (+ per-head q_norm) ---
+            if imatrix_path.is_some() {
+                imat_acc(&mut imx, &format!("blk.{layer}.attn_q.weight"), &normed, seq_len, h);
+            }
+            mm(
+                &format!("{prefix}.self_attn.q_proj.weight"),
+                &normed,
+                &mut q[..seq_len * q_dim],
+                seq_len,
+                q_dim,
+                h,
+            );
+            let q_norm_w = get_f32(&format!("{prefix}.self_attn.q_norm.weight"));
+            apply_head_rmsnorm(
+                &mut q[..seq_len * q_dim],
+                q_norm_w,
+                seq_len,
+                n_heads,
+                head_dim,
+                eps,
+            );
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "attn_norm-0", &normed);
+                    g4_dump(path, "Qcur_normed-0", &q[..seq_len * q_dim]);
+                }
+            }
+
+            // --- K/V on layers that own a cache slot ---
+            if has_kv {
+                if imatrix_path.is_some() {
+                    imat_acc(&mut imx, &format!("blk.{layer}.attn_k.weight"), &normed, seq_len, h);
+                }
+                mm(
+                    &format!("{prefix}.self_attn.k_proj.weight"),
+                    &normed,
+                    &mut k[..seq_len * kv_dim],
+                    seq_len,
+                    kv_dim,
+                    h,
+                );
+                let has_v_proj = {
+                    let vn = format!("{prefix}.self_attn.v_proj.weight");
+                    qw.get_f32(&vn).is_some()
+                        || qw.get_typed(&vn).is_some()
+                        || qw.get_q4k(&vn).is_some()
+                        || qw.get_q6k(&vn).is_some()
+                        || qw.get_f16(&vn).is_some()
+                };
+                if has_v_proj {
+                    if imatrix_path.is_some() {
+                        imat_acc(&mut imx, &format!("blk.{layer}.attn_v.weight"), &normed, seq_len, h);
+                    }
+                    mm(
+                        &format!("{prefix}.self_attn.v_proj.weight"),
+                        &normed,
+                        &mut v[..seq_len * kv_dim],
+                        seq_len,
+                        kv_dim,
+                        h,
+                    );
+                } else {
+                    // use_alternative_attention: no v_proj -- V := K
+                    // (pre-rope, pre-k_norm; llama.cpp takes Kcur before
+                    // the k_norm reshape chain).
+                    v[..seq_len * kv_dim].copy_from_slice(&k[..seq_len * kv_dim]);
+                }
+                let k_norm_w = get_f32(&format!("{prefix}.self_attn.k_norm.weight"));
+                apply_head_rmsnorm(
+                    &mut k[..seq_len * kv_dim],
+                    k_norm_w,
+                    seq_len,
+                    n_kv_heads,
+                    head_dim,
+                    eps,
+                );
+                if layer == 0 {
+                    if let Some(ref path) = dump_path {
+                        g4_dump(path, "Kcur_normed-0", &k[..seq_len * kv_dim]);
+                    }
+                }
+                // Gemma-4: unweighted per-head RMSNorm on V before the
+                // cache write (llama.cpp ggml_rms_norm over the head dim).
+                if std::env::var("TEMPURA_G4_NO_VNORM").is_err() {
+                for t in 0..seq_len {
+                    for hh in 0..n_kv_heads {
+                        let s = (t * n_kv_heads + hh) * head_dim;
+                        let head = &mut v[s..s + head_dim];
+                        let mean = head.iter().map(|x| x * x).sum::<f32>() / head_dim as f32;
+                        let inv = 1.0 / (mean + eps).sqrt();
+                        for x in head.iter_mut() {
+                            *x *= inv;
+                        }
+                    }
+                }
+                }
+                if layer == 0 {
+                    if let Some(ref path) = dump_path {
+                        g4_dump(path, "Vcur_normed-0", &v[..seq_len * kv_dim]);
+                    }
+                }
+
+                // RoPE: SWA layers rotate fully at theta_swa; full layers
+                // rotate only the first rot_pairs_full NEOX pairs at the
+                // global theta (the rope_freqs 1e30-factor freeze).
+                let theta = cfg.layer_rope_theta(layer);
+                if sliding {
+                    self.pipeline
+                        .rope(
+                            &mut q[..seq_len * q_dim],
+                            1,
+                            seq_len,
+                            n_heads,
+                            head_dim,
+                            &positions,
+                            theta,
+                            cfg.rope_attn_factor,
+                        )
+                        .unwrap();
+                    self.pipeline
+                        .rope(
+                            &mut k[..seq_len * kv_dim],
+                            1,
+                            seq_len,
+                            n_kv_heads,
+                            head_dim,
+                            &positions,
+                            theta,
+                            cfg.rope_attn_factor,
+                        )
+                        .unwrap();
+                } else {
+                    rope_neox_partial(
+                        &mut q[..seq_len * q_dim],
+                        seq_len,
+                        n_heads,
+                        head_dim,
+                        g4.rot_pairs_full,
+                        &positions,
+                        theta,
+                    );
+                    rope_neox_partial(
+                        &mut k[..seq_len * kv_dim],
+                        seq_len,
+                        n_kv_heads,
+                        head_dim,
+                        g4.rot_pairs_full,
+                        &positions,
+                        theta,
+                    );
+                }
+                if tempura_kernels::kv_quant_sim::kv_sim_enabled() {
+                    tempura_kernels::kv_quant_sim::kv_sim_roundtrip(
+                        &mut k[..seq_len * kv_dim],
+                        head_dim,
+                    );
+                    tempura_kernels::kv_quant_sim::kv_sim_roundtrip(
+                        &mut v[..seq_len * kv_dim],
+                        head_dim,
+                    );
+                }
+                session.cache.append_kv(
+                    slot,
+                    &k[..seq_len * kv_dim],
+                    &v[..seq_len * kv_dim],
+                    seq_len,
+                );
+            } else {
+                // KV-shared layer: Q only, attends over the source slot.
+                let theta = cfg.layer_rope_theta(layer);
+                if sliding {
+                    self.pipeline
+                        .rope(
+                            &mut q[..seq_len * q_dim],
+                            1,
+                            seq_len,
+                            n_heads,
+                            head_dim,
+                            &positions,
+                            theta,
+                            cfg.rope_attn_factor,
+                        )
+                        .unwrap();
+                } else {
+                    rope_neox_partial(
+                        &mut q[..seq_len * q_dim],
+                        seq_len,
+                        n_heads,
+                        head_dim,
+                        g4.rot_pairs_full,
+                        &positions,
+                        theta,
+                    );
+                }
+            }
+
+            // --- attention (scale 1.0; windowed on SWA layers) ---
+            let kv_len = session.cache.seq_len + seq_len;
+            let k_cache = session.cache.k_data(slot, kv_len);
+            let v_cache = session.cache.v_data(slot, kv_len);
+            let attn_scale = cfg.layer_attn_scale(head_dim);
+            if let Some(w) = cfg.layer_sliding_window(layer) {
+                tempura_kernels::attention::CpuAttention
+                    .forward_windowed(
+                        &q[..seq_len * q_dim],
+                        &k_cache,
+                        &v_cache,
+                        &mut attn_out[..seq_len * q_dim],
+                        1,
+                        seq_len,
+                        kv_len,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        attn_scale,
+                        w,
+                    )
+                    .unwrap();
+            } else {
+                self.pipeline
+                    .attention(
+                        &q[..seq_len * q_dim],
+                        &k_cache,
+                        &v_cache,
+                        &mut attn_out[..seq_len * q_dim],
+                        1,
+                        seq_len,
+                        kv_len,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        attn_scale,
+                    )
+                    .unwrap();
+            }
+
+            // --- o_proj + Gemma-2-style post norm + residual ---
+            if imatrix_path.is_some() {
+                imat_acc(
+                    &mut imx,
+                    &format!("blk.{layer}.attn_output.weight"),
+                    &attn_out[..seq_len * q_dim],
+                    seq_len,
+                    q_dim,
+                );
+            }
+            mm(
+                &format!("{prefix}.self_attn.o_proj.weight"),
+                &attn_out[..seq_len * q_dim],
+                &mut o_proj[..seq_len * h],
+                seq_len,
+                h,
+                q_dim,
+            );
+            let attn_post_norm_w = get_f32(&format!("{prefix}.self_attn.post_attention_norm.weight"));
+            for t in 0..seq_len {
+                rms_into(
+                    &o_proj[t * h..(t + 1) * h],
+                    attn_post_norm_w,
+                    &mut normed2[t * h..(t + 1) * h],
+                    h,
+                );
+                let (a, b) = (
+                    &mut hidden[t * h..(t + 1) * h],
+                    &normed2[t * h..(t + 1) * h],
+                );
+                for (x, y) in a.iter_mut().zip(b.iter()) {
+                    *x += y;
+                }
+            }
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "attn_post_norm-0", &normed2);
+                    g4_dump(path, "attn_out-0", &attn_out[..seq_len * q_dim]);
+                }
+            }
+
+            // --- FFN (GeGLU, per-layer width) + post norm + residual ---
+            let ffn_norm_w = get_f32(&format!("{prefix}.post_attention_layernorm.weight"));
+            for t in 0..seq_len {
+                rms_into(
+                    &hidden[t * h..(t + 1) * h],
+                    ffn_norm_w,
+                    &mut normed[t * h..(t + 1) * h],
+                    h,
+                );
+            }
+            if imatrix_path.is_some() {
+                imat_acc(&mut imx, &format!("blk.{layer}.ffn_gate.weight"), &normed, seq_len, h);
+                imat_acc(&mut imx, &format!("blk.{layer}.ffn_up.weight"), &normed, seq_len, h);
+            }
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "ffn_norm-0", &normed);
+                }
+            }
+            mm(
+                &format!("{prefix}.mlp.gate_proj.weight"),
+                &normed,
+                &mut gate[..seq_len * inter],
+                seq_len,
+                inter,
+                h,
+            );
+            mm(
+                &format!("{prefix}.mlp.up_proj.weight"),
+                &normed,
+                &mut up[..seq_len * inter],
+                seq_len,
+                inter,
+                h,
+            );
+            for i in 0..seq_len * inter {
+                gate[i] = tempura_kernels::ggml::ops_llama::gelu_f32(gate[i]) * up[i];
+            }
+            if imatrix_path.is_some() {
+                imat_acc(
+                    &mut imx,
+                    &format!("blk.{layer}.ffn_down.weight"),
+                    &gate[..seq_len * inter],
+                    seq_len,
+                    inter,
+                );
+            }
+            mm(
+                &format!("{prefix}.mlp.down_proj.weight"),
+                &gate[..seq_len * inter],
+                &mut down_out[..seq_len * h],
+                seq_len,
+                h,
+                inter,
+            );
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "ffn_out-0", &down_out[..seq_len * h]);
+                }
+            }
+            let ffn_post_norm_w = get_f32(&format!("{prefix}.mlp.post_ffw_norm.weight"));
+            for t in 0..seq_len {
+                rms_into(
+                    &down_out[t * h..(t + 1) * h],
+                    ffn_post_norm_w,
+                    &mut normed2[t * h..(t + 1) * h],
+                    h,
+                );
+                let (a, b) = (
+                    &mut hidden[t * h..(t + 1) * h],
+                    &normed2[t * h..(t + 1) * h],
+                );
+                for (x, y) in a.iter_mut().zip(b.iter()) {
+                    *x += y;
+                }
+            }
+
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "pe_in-0", &hidden[..seq_len * h]);
+                }
+            }
+            // --- PLE per-layer block ---
+            if ple > 0 {
+                if imatrix_path.is_some() {
+                    imat_acc(&mut imx, &format!("blk.{layer}.inp_gate.weight"), &hidden, seq_len, h);
+                }
+                mm(
+                    &format!("{prefix}.ple.inp_gate.weight"),
+                    &hidden,
+                    &mut ple_buf[..seq_len * ple],
+                    seq_len,
+                    ple,
+                    h,
+                );
+                for t in 0..seq_len {
+                    let g = &mut ple_buf[t * ple..(t + 1) * ple];
+                    let inp = &inp_per_layer[t * ple_total + layer * ple..t * ple_total + (layer + 1) * ple];
+                    for i in 0..ple {
+                        g[i] = tempura_kernels::ggml::ops_llama::gelu_f32(g[i]) * inp[i];
+                    }
+                }
+                if imatrix_path.is_some() {
+                    imat_acc(
+                        &mut imx,
+                        &format!("blk.{layer}.proj.weight"),
+                        &ple_buf[..seq_len * ple],
+                        seq_len,
+                        ple,
+                    );
+                }
+                mm(
+                    &format!("{prefix}.ple.proj.weight"),
+                    &ple_buf[..seq_len * ple],
+                    &mut down_out[..seq_len * h],
+                    seq_len,
+                    h,
+                    ple,
+                );
+                let ple_post_norm_w = get_f32(&format!("{prefix}.ple.post_norm.weight"));
+                for t in 0..seq_len {
+                    rms_into(
+                        &down_out[t * h..(t + 1) * h],
+                        ple_post_norm_w,
+                        &mut normed2[t * h..(t + 1) * h],
+                        h,
+                    );
+                    let (a, b) = (
+                        &mut hidden[t * h..(t + 1) * h],
+                        &normed2[t * h..(t + 1) * h],
+                    );
+                    for (x, y) in a.iter_mut().zip(b.iter()) {
+                        *x += y;
+                    }
+                }
+            }
+
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "per_layer_embd_out-0", &normed2);
+                    g4_dump(path, "l_out-0", &hidden[..seq_len * h]);
+                }
+            }
+            // --- layer output scalar (layer_scalar / per_dim_scale) ---
+            if let Some(s) = qw.get_f32(&format!("{prefix}.layer_output_scale.weight")) {
+                let s = s[0];
+                for v in hidden[..seq_len * h].iter_mut() {
+                    *v *= s;
+                }
+            }
+
+            if debug_layers {
+                let hn: f32 = hidden[(seq_len - 1) * h..seq_len * h]
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+                    .sqrt();
+                eprintln!(
+                    "[G4 L{layer}] sliding={sliding} has_kv={has_kv} slot={slot} hd={head_dim} inter={inter} hidden_norm={hn:.6}"
+                );
+            }
+        }
+        session.cache.advance(seq_len);
+        session.position += seq_len;
+
+        // --- final norm + lm_head (tied) + softcap ---
+        let output_norm_w = get_f32("model.norm.weight");
+        if let Some(ref path) = imatrix_path {
+            // lm_head input stats over ALL tokens (llama-imatrix shape)
+            let mut all_normed = vec![0.0f32; seq_len * h];
+            for t in 0..seq_len {
+                rms_into(
+                    &hidden[t * h..(t + 1) * h],
+                    output_norm_w,
+                    &mut all_normed[t * h..(t + 1) * h],
+                    h,
+                );
+            }
+            imat_acc(&mut imx, "lm_head.weight", &all_normed, seq_len, h);
+            use std::io::Write;
+            let mut f = std::fs::File::create(path).unwrap();
+            for (name, v) in &imx {
+                writeln!(f, "{name} {} {}", v.len(), seq_len).unwrap();
+                writeln!(
+                    f,
+                    "{}",
+                    v.iter().map(|x| format!("{x:.6e}")).collect::<Vec<_>>().join(" ")
+                )
+                .unwrap();
+            }
+            eprintln!("[g4-imatrix] wrote {} tensors to {path}", imx.len());
+        }
+        let mut last_normed = vec![0.0f32; h];
+        rms_into(
+            &hidden[(seq_len - 1) * h..seq_len * h],
+            output_norm_w,
+            &mut last_normed,
+            h,
+        );
+        if let Some(ref path) = dump_path {
+            let mut all_normed = vec![0.0f32; seq_len * h];
+            for t in 0..seq_len {
+                rms_into(
+                    &hidden[t * h..(t + 1) * h],
+                    output_norm_w,
+                    &mut all_normed[t * h..(t + 1) * h],
+                    h,
+                );
+            }
+            g4_dump(path, "result_norm", &all_normed);
+            let mut all_logits = vec![0.0f32; seq_len * cfg.vocab_size];
+            mm(
+                "lm_head.weight",
+                &all_normed,
+                &mut all_logits,
+                seq_len,
+                cfg.vocab_size,
+                h,
+            );
+            g4_dump(path, "result_output", &all_logits);
+        }
+        let mut logits = vec![0.0f32; cfg.vocab_size];
+        mm(
+            "lm_head.weight",
+            &last_normed,
+            &mut logits,
+            1,
+            cfg.vocab_size,
+            h,
+        );
+        apply_final_logit_softcap(&mut logits, cfg.final_logit_softcapping);
+        logits
+    }
+
+    pub fn forward_quantized(        &self,
         session: &mut InferenceSession,
         token_ids: &[u32],
         qweights: &crate::weights::QuantizedWeights,
@@ -12171,6 +13003,174 @@ mod tests {
         );
     }
 
+    // ---- Gemma-4 forward (dedicated quantized/f32-weights path) ----
+
+    fn gemma4_tiny_config(ple: usize) -> ModelConfig {
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.hidden_size = 32;
+        cfg.num_attention_heads = 2;
+        cfg.num_kv_heads = 1;
+        cfg.num_layers = 5;
+        cfg.vocab_size = 97;
+        cfg.max_seq_len = 64;
+        cfg.head_dim = 16; // FULL-attention head dim
+        cfg.intermediate_size = 24;
+        cfg.sliding_window = Some(4);
+        cfg.hidden_act = crate::config::HiddenAct::GeGLU;
+        cfg.architecture = crate::config::Architecture::Gemma;
+        cfg.embedding_scale = true;
+        cfg.use_qk_norm = true;
+        cfg.rope_theta = 1000000.0;
+        cfg.rope_theta_swa = Some(10000.0);
+        cfg.attn_scale_denominator = Some(1.0);
+        cfg.layer_norm_eps = 1e-6;
+        cfg.final_logit_softcapping = Some(30.0);
+        cfg.gemma4 = Some(crate::config::Gemma4Extras {
+            // Own-KV layers 0..2 (2 swa + 1 full); shared layer 3 (swa)
+            // reads slot 1, shared layer 4 (full) reads slot 2 -- the
+            // llama.cpp same-SWA-type source rule.
+            swa_pattern: vec![true, true, false, true, false],
+            head_dim_swa: 8,
+            head_dim_full: 16,
+            rot_pairs_full: 3,
+            kv_shared_layers: 2,
+            ple_dim: ple,
+            ffn_sizes: vec![24, 24, 48, 24, 48],
+        });
+        cfg
+    }
+
+    fn gemma4_random_weights(cfg: &ModelConfig, seed: u64) -> crate::weights::QuantizedWeights {
+        use rand::{Rng, SeedableRng};
+        let g4 = cfg.gemma4.as_ref().unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut t: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
+        let h = cfg.hidden_size;
+        let fill = |rng: &mut rand::rngs::StdRng, n: usize| -> Vec<f32> {
+            (0..n).map(|_| rng.random::<f32>() - 0.5).collect()
+        };
+        let embed = fill(&mut rng, cfg.vocab_size * h);
+        t.insert("model.embed_tokens.weight".into(), embed.clone());
+        t.insert("lm_head.weight".into(), embed);
+        t.insert("model.norm.weight".into(), fill(&mut rng, h));
+        if g4.ple_dim > 0 {
+            let ple = g4.ple_dim;
+            let ple_total = ple * cfg.num_layers;
+            t.insert(
+                "model.per_layer_token_embd.weight".into(),
+                fill(&mut rng, cfg.vocab_size * ple_total),
+            );
+            t.insert(
+                "model.per_layer_model_proj.weight".into(),
+                fill(&mut rng, ple_total * h),
+            );
+            t.insert("model.per_layer_proj_norm.weight".into(), fill(&mut rng, ple));
+        }
+        for l in 0..cfg.num_layers {
+            let hd = cfg.layer_head_dim(l);
+            let q_dim = cfg.num_attention_heads * hd;
+            let kv_dim = cfg.num_kv_heads * hd;
+            let inter = cfg.layer_ffn_size(l);
+            let p = format!("model.layers.{l}");
+            t.insert(format!("{p}.input_layernorm.weight"), fill(&mut rng, h));
+            t.insert(format!("{p}.self_attn.q_proj.weight"), fill(&mut rng, q_dim * h));
+            t.insert(format!("{p}.self_attn.q_norm.weight"), fill(&mut rng, hd));
+            t.insert(format!("{p}.self_attn.o_proj.weight"), fill(&mut rng, h * q_dim));
+            t.insert(
+                format!("{p}.self_attn.post_attention_norm.weight"),
+                fill(&mut rng, h),
+            );
+            t.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                fill(&mut rng, h),
+            );
+            t.insert(format!("{p}.mlp.gate_proj.weight"), fill(&mut rng, inter * h));
+            t.insert(format!("{p}.mlp.up_proj.weight"), fill(&mut rng, inter * h));
+            t.insert(format!("{p}.mlp.down_proj.weight"), fill(&mut rng, h * inter));
+            t.insert(format!("{p}.mlp.post_ffw_norm.weight"), fill(&mut rng, h));
+            if cfg.layer_has_own_kv(l) {
+                t.insert(format!("{p}.self_attn.k_proj.weight"), fill(&mut rng, kv_dim * h));
+                t.insert(format!("{p}.self_attn.k_norm.weight"), fill(&mut rng, hd));
+                t.insert(format!("{p}.self_attn.v_proj.weight"), fill(&mut rng, kv_dim * h));
+            }
+            if g4.ple_dim > 0 {
+                t.insert(
+                    format!("{p}.ple.inp_gate.weight"),
+                    fill(&mut rng, g4.ple_dim * h),
+                );
+                t.insert(
+                    format!("{p}.ple.proj.weight"),
+                    fill(&mut rng, h * g4.ple_dim),
+                );
+                t.insert(format!("{p}.ple.post_norm.weight"), fill(&mut rng, h));
+            }
+        }
+        crate::weights::QuantizedWeights::new_typed(std::collections::HashMap::new(), t)
+    }
+
+    #[test]
+    fn test_gemma4_forward_deterministic_and_shaped() {
+        let cfg = gemma4_tiny_config(8);
+        let qw = gemma4_random_weights(&cfg, 7);
+        let model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        let prompt: Vec<u32> = (0..12).collect();
+        let mut s1 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 2);
+        let l1 = model.forward_gemma4_quantized(&mut s1, &prompt, &qw);
+        let l2 = model.forward_gemma4_quantized(&mut s2, &prompt, &qw);
+        assert_eq!(l1.len(), cfg.vocab_size);
+        assert!(l1.iter().all(|v| v.is_finite()), "no NaN/Inf logits");
+        assert_eq!(l1, l2, "bit-deterministic across sessions");
+        assert_eq!(s1.position, 12);
+        assert_eq!(s1.cache.seq_len, 12);
+        // Continue decoding: the KV-shared layers must attend over the
+        // source slots' grown cache without panicking.
+        let l3 = model.forward_gemma4_quantized(&mut s1, &[5], &qw);
+        assert_eq!(l3.len(), cfg.vocab_size);
+        assert!(l3.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_gemma4_ple_changes_output() {
+        let cfg_with = gemma4_tiny_config(8);
+        let cfg_without = gemma4_tiny_config(0);
+        // Same seed: identical weights for every SHARED tensor name (the
+        // PLE tensors exist only in the with-PLE model).
+        let qw_with = gemma4_random_weights(&cfg_with, 11);
+        let qw_without = gemma4_random_weights(&cfg_without, 11);
+        let m_with = TransformerModel::new(cfg_with.clone(), KernelPipeline::cpu_verified());
+        let m_without =
+            TransformerModel::new(cfg_without.clone(), KernelPipeline::cpu_verified());
+        let prompt: Vec<u32> = (0..10).collect();
+        let mut s1 = InferenceSession::new(&cfg_with, TraceLevel::Off, 1);
+        let mut s2 = InferenceSession::new(&cfg_without, TraceLevel::Off, 1);
+        let l1 = m_with.forward_gemma4_quantized(&mut s1, &prompt, &qw_with);
+        let l2 = m_without.forward_gemma4_quantized(&mut s2, &prompt, &qw_without);
+        assert_ne!(
+            l1, l2,
+            "the per-layer embedding contribution must reach the logits"
+        );
+    }
+
+    #[test]
+    fn test_gemma4_rot_pairs_change_output() {
+        // Freezing more NEOX pairs on full-attention layers must change
+        // the logits (the partial-rope path is live).
+        let mut cfg_a = gemma4_tiny_config(0);
+        let mut cfg_b = cfg_a.clone();
+        cfg_a.gemma4.as_mut().unwrap().rot_pairs_full = 8;
+        cfg_b.gemma4.as_mut().unwrap().rot_pairs_full = 1;
+        let qw = gemma4_random_weights(&cfg_a, 13);
+        let ma = TransformerModel::new(cfg_a.clone(), KernelPipeline::cpu_verified());
+        let mb = TransformerModel::new(cfg_b.clone(), KernelPipeline::cpu_verified());
+        let prompt: Vec<u32> = (0..10).collect();
+        let mut sa = InferenceSession::new(&cfg_a, TraceLevel::Off, 1);
+        let mut sb = InferenceSession::new(&cfg_b, TraceLevel::Off, 1);
+        let la = ma.forward_gemma4_quantized(&mut sa, &prompt, &qw);
+        let lb = mb.forward_gemma4_quantized(&mut sb, &prompt, &qw);
+        assert_ne!(la, lb, "rot_pairs_full must reach the full-layer rope");
+    }
+
     #[test]
     fn test_layer_rope_theta_swa_layers() {
         // The SWA-layer local rope base must reach the forward path: two
@@ -12862,6 +13862,7 @@ mod tests {
             final_logit_softcapping: None,
             embedding_scale: false,
             rope_scaling: None,
+            gemma4: None,
         };
 
         let q_dim = heads * head_dim;
@@ -13016,6 +14017,7 @@ mod tests {
             final_logit_softcapping: None,
             embedding_scale: false,
             rope_scaling: None,
+            gemma4: None,
         };
 
         let q_dim = heads * head_dim;

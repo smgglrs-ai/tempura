@@ -288,6 +288,7 @@ impl Tokenizer {
         }
 
         let is_gpt2_bpe = model_type == "gpt2";
+        let is_gemma4_bpe = model_type == "gemma4";
 
         if let Some(ref mut inner) = inner {
             if is_gpt2_bpe {
@@ -295,6 +296,31 @@ impl Tokenizer {
                     tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
                 ));
                 inner.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+            }
+            if is_gemma4_bpe {
+                // Gemma-4 SPM-style BPE (llama.cpp LLAMA_VOCAB_PRE_TYPE_GEMMA4
+                // / HF tokenizer.json): the normalizer replaces ' ' with ▁
+                // (NO dummy prefix, NO GPT-2 byte encoding); BPE merges run
+                // over whole newline-split segments. Decoder: ▁ -> ' ' +
+                // byte fallback + fuse.
+                let normalizer =
+                    tokenizers::normalizers::Replace::new(" ", "▁").expect("gemma4 normalizer");
+                let pre = tokenizers::pre_tokenizers::split::Split::new(
+                    "\n",
+                    tokenizers::SplitDelimiterBehavior::MergedWithPrevious,
+                    false,
+                )
+                .expect("gemma4 pre-tokenizer");
+                let decoder = tokenizers::decoders::sequence::Sequence::new(vec![
+                    tokenizers::normalizers::Replace::new("▁", " ")
+                        .expect("gemma4 decoder")
+                        .into(),
+                    tokenizers::decoders::byte_fallback::ByteFallback::new().into(),
+                    tokenizers::decoders::fuse::Fuse::new().into(),
+                ]);
+                inner.with_normalizer(Some(normalizer));
+                inner.with_pre_tokenizer(Some(pre));
+                inner.with_decoder(Some(decoder));
             }
         }
 
@@ -335,7 +361,10 @@ impl Tokenizer {
                         _ => None,
                     })
                     .unwrap_or("");
-                matches!(arch, "llama" | "mistral" | "gemma" | "gemma2" | "gemma3")
+                matches!(
+                    arch,
+                    "llama" | "mistral" | "gemma" | "gemma2" | "gemma3" | "gemma4"
+                )
             }
         };
 
