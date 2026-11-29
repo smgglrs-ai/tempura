@@ -1386,6 +1386,9 @@ impl CutileGpuModel {
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
 
+        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+            eprintln!("[upload] f32 {name}: n={n} k={k_raw} bytes={}", n * k_pad * 4);
+        }
         device_weights.insert(
             name.to_string(),
             DeviceWeight {
@@ -1616,6 +1619,9 @@ impl CutileGpuModel {
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
 
+        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+            eprintln!("[upload] q6k {name}: n={n} k_blocks={k_blocks} bytes={}", total_u32s * 4);
+        }
         device_weights_q6k.insert(
             name.to_string(),
             DeviceWeightQ6K {
@@ -1697,6 +1703,9 @@ impl CutileGpuModel {
             .reshape(&[n * k_blocks * Q4K_PACKED_U32S])
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
+        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+            eprintln!("[upload] q4k-bytes {name}: n={n} k={k} bytes={}", total_u32s * 4);
+        }
         device_weights_q4k.insert(
             name.to_string(),
             DeviceWeightQ4K {
@@ -1830,6 +1839,9 @@ impl CutileGpuModel {
             .reshape(&[n * k_blocks * Q6K_PACKED_U32S])
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
+        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+            eprintln!("[upload] q6k-requant {name}: n={n} k={k} k_store={k_store} bytes={}", total_u32s * 4);
+        }
         device_weights_q6k.insert(
             name.to_string(),
             DeviceWeightQ6K {
@@ -1936,6 +1948,9 @@ impl CutileGpuModel {
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
 
+        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+            eprintln!("[upload] q4k {name}: n={n} k_blocks={k_blocks} bytes={}", total_u32s * 4);
+        }
         device_weights_q4k.insert(
             name.to_string(),
             DeviceWeightQ4K {
@@ -2005,6 +2020,9 @@ impl CutileGpuModel {
             .reshape(&[n * k_blocks * 36])
             .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
             .into();
+        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+            eprintln!("[upload] q4k-raw {name}: n={n} k_blocks={k_blocks} bytes={}", total_u32s * 4);
+        }
         device_weights_q4k.insert(
             name.to_string(),
             DeviceWeightQ4K {
