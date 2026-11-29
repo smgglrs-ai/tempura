@@ -901,11 +901,10 @@ pub fn gather_rows_dev(
         )));
     }
     let n_dst = rows * width;
-    // dst may be LARGER than n_dst (a grown-once scratch reused across
-    // experts with varying row counts) -- the explicit grid below covers
-    // exactly the first n_dst/c tiles.
+    // dst must be EXACTLY n_dst (cutile infers the launch grid from the
+    // output partition); the caller reallocs on row-count changes.
     let dst_tensor = match Arc::try_unwrap(dst) {
-        Ok(t) if t.size() >= n_dst => t,
+        Ok(t) if t.size() == n_dst => t,
         Ok(t) => {
             return Err(KernelError::InvalidConfig(format!(
                 "gather_rows_dev: dst holds {} elements, need {n_dst}",
@@ -932,7 +931,6 @@ pub fn gather_rows_dev(
             (width / c) as i32,
         )
         .generics(vec![c.to_string()])
-        .grid(((n_dst / c) as u32, 1, 1))
         .async_on(stream)
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
@@ -959,10 +957,8 @@ pub fn moe_accum_dev(
         )));
     }
     let n_dst = n_tokens * width;
-    // dst may be LARGER than n_dst (a grown-once scratch) -- the explicit
-    // grid covers exactly the first n_dst/c tiles.
     let dst_tensor = match Arc::try_unwrap(dst) {
-        Ok(t) if t.size() >= n_dst => t,
+        Ok(t) if t.size() == n_dst => t,
         Ok(t) => {
             return Err(KernelError::InvalidConfig(format!(
                 "moe_accum_dev: dst holds {} elements, need {n_dst}",
@@ -995,7 +991,6 @@ pub fn moe_accum_dev(
             (width / c) as i32,
         )
         .generics(vec![c.to_string()])
-        .grid(((n_dst / c) as u32, 1, 1))
         .async_on(stream)
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
