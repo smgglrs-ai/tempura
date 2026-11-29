@@ -1,12 +1,12 @@
 {
-  "model": "/home/fdupont/.cache/tempura/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
-  "corpus": "/home/fdupont/.cache/tempura/eval/wikitext-2-raw/wiki.test.raw",
+  "model": "/tmp/opencode/models/Qwen3.5-0.8B-Q4_K_M.gguf",
+  "corpus": "/tmp/opencode/models/wiki.test.raw",
   "n_ctx": 512,
-  "max_chunks": 8,
-  "cpu": {"ppl": 8.104846, "nll": 4268.622717, "count": 2040},
-  "gpu": {"ppl": 8.090940, "nll": 4265.119563, "count": 2040},
-  "llama_cpp_ppl": 8.019200,
-  "gpu_cpu_ratio": 0.998284,
+  "max_chunks": 32,
+  "cpu": {"ppl": 16.135655, "nll": 22693.216508, "count": 8160},
+  "gpu": null,
+  "llama_cpp_ppl": 16.107900,
+  "gpu_cpu_ratio": null,
   "gpu_nan_steps": 0,
   "passed": true
 }

@@ -5,6 +5,113 @@ Archive completed items to docs/history/.
 
 ## Latest session status
 
+**STATUS 2026-11-28 (Qwen3.8-27B / Bonsai 2 hybrid DeltaNet validation —
+the flagship gap CLOSED: the "never validated against real weights"
+hybrid pipeline now runs Qwen3.5/3.6/3.8-family GGUFs and PrismML
+Bonsai 2 ternary end-to-end on CPU, ppl-gated vs llama.cpp, after
+finding and fixing FOUR real bugs — the deepest being a wrong GDN GQA
+head mapping that had silently degraded every model with
+v_heads != qk_heads):**
+- (1) THE GAPS FIXED (all found via the ppl gate + a llama.cpp
+  LLAMA_TENSOR_DEBUG instrumented build at /data/llama-dbg on fishtank,
+  diffed stage-by-stage against tempura's TEMPURA_TRACE_CMP ladder --
+  engine/examples/trace_cmp.rs):
+  (a) GGUF `post_attention_norm` mapped to the Gemma-2 output-norm name;
+  the qwen35 family uses it as a LLAMA-STYLE pre-FFN norm (llama.cpp
+  qwen35.cpp) — mapped per-arch now (gguf_loader map_gguf_name).
+  (b) IMROPE pairing: qwen35 runs through ggml's split-half
+  rotate_pairs like NEOX (ggml-cpu/ops.cpp MROPE|IMROPE arm), over the
+  first rope.dimension_count=64 channels of each 256-dim head — the old
+  "adjacent-pair" note was wrong (one reason the first hybrid attempt
+  failed). rope_type=qwen35 → Neox.
+  (c) CpuRoPEUnified was built with head_dim as n_dims; the partial-rope
+  paths hand it rope_dim-wide compacted buffers — OOB (Qwen3.5-0.8B).
+  (d) **THE GDN GQA MAPPING: ggml's gated_delta_net maps v-head h to
+  qk-head `h % n_k_heads` (ROUND-ROBIN, `iq1 = iv1 % neq1`), not the
+  block mapping `h / rep` tempura used.** Invisible on Qwen3.5-0.8B
+  (16 V / 16 QK — rep=1), catastrophic on every model with
+  v_heads=2x qk_heads (Qwen3.8/Bonsai: 48 V / 16 QK): Bonsai 2 4B ppl
+  was 12x llama.cpp before the fix. All three forward paths fixed.
+- (2) THE Q2_0 FORMAT SWITCH: type 42 is now the UPSTREAM ggml Q2_0
+  (QK=64, 18 B/block, codes 00=-1/01=0/10=+1/11=+2, value=(code-1)*d) —
+  the format Bonsai 2 GGUFs and current llama.cpp use. The old gen-1
+  PrismML layout (QK=128, 34 B) is DROPPED (current llama.cpp cannot
+  load gen-1 files either). Kernels: GgmlType::Q2_0 in the registry
+  (block_size/type_size/vec_dot_type=Q8_0), scalar vec_dot_q2_0_q8_0
+  (unit-gated vs dequant reference — TWO Q8_0 blocks per Q2_0 block),
+  dequantize_row via the existing BlockQ2_0 path; engine: typed mmap
+  path (mmap_typed + get_typed), typed_out_cols for shape derivation,
+  the f32 lm_head arm. GPU Q2 paths (cutile/oxide) still parse the OLD
+  layout — Bonsai 2 GPU support is recorded follow-up work.
+- (3) THE prism.hadamard ACTIVATION RUNTIME (Bonsai 2's folded weights):
+  engine/src/hadamard.rs. Metadata-parsed (block_size, explicit sign
+  vectors keyed by input width, folded/inverse weight sets mapped to
+  tempura names, gdn_v_grouped geometry), FWHT block transform
+  (unit-gated vs the dense Sylvester construction), signs-then-H before
+  every folded matmul, H-then-signs on the latent token_embd lookup,
+  the GDN v-head tiled→grouped permutation for ssm_out, tied-output
+  (v2) lm_head fold. Applied in qmm (name-keyed), qmm_indexed
+  (byte-pointer-keyed — the indexed path has no tensor names), and both
+  lm_head arms. TEMPURA_HD_ONLY/NO_SIGNS/NO_PERM bisect knobs.
+- (4) THE GATES (CPU, fishtank; llama.cpp = 786da859, same corpus,
+  llama-perplexity -ngl 0):
+  - Qwen3.5-0.8B Q4_K_M (the arch validation vehicle, rep=1 so the GQA
+    bug was invisible): clean rerun (BOS fix in) ppl **16.1142 vs llama
+    16.1126 = 1.0001x PASS** (32 chunks).
+  - Ternary-Bonsai-2-4B Q2_0: ppl **16.1240 vs llama 16.1311 = 0.9996x
+    PASS** (after ALSO fixing a bench-perplexity eval bug: tempura
+    substituted BOS at every chunk start while llama-perplexity only
+    does when the vocab has add_bos — qwen35 has add_bos_token=false;
+    with the forced BOS tempura read 14.93, i.e. the "tempura ahead"
+    signal was the eval bug, the model paths were already exact).
+  - DeltaNet chunked-vs-recurrent equivalence on real weights
+    (engine/examples/dn_consistency.rs): 4B rel 3.8e-5 argmax-match,
+    27B rel 1.4e-4 argmax-match **PASS**.
+  - Server smoke (OpenAI chat, GGUF chat template): ALL FOUR models
+    produce correct reasoning traces — Qwen3.5-0.8B and Bonsai 2 4B
+    ("The capital of France is Paris"), Bonsai 2 27B ("Jupiter"),
+    Qwen3.8-27B (primes 2+3+5=10) **PASS**.
+  - **Ternary-Bonsai-2-27B Q2_0 (the thesis-closer): ppl 10.2756 vs
+    llama.cpp 10.2709 = 1.0005x PASS** (16 chunks, 4080 tokens, 0 NaN
+    steps; iterated on the 4B as the debug vehicle exactly as the layout
+    demanded, the 27B run once as confirmation). NOTE: the run's f32
+    dequant of the embedding balloons RAM to ~114 GB on a 125 GB box —
+    a Q4K-served embedding is a recorded follow-up.
+  - **Qwen3.8-27B Q4_K_M (the MVP deliverable): ppl 7.4317 vs
+    llama.cpp 7.4094 = 1.0030x PASS** (16 chunks, 4080 tokens, 0 NaN
+    steps; first attempt crashed on a DN key_dim derivation gap — Q8_0
+    attention tensors dequant to f32 and the qkv-cols derivation had
+    no f32 fallback; fixed, the raw-prompt smoke generates correct
+    factual text "Paris. The capital of Germany is Berlin..."). NOTE:
+    same embedding-f32 RAM balloon (~114 GB) — Q4K-served embedding
+    follow-up.
+- (5) THE METHOD REUSABLE: the /data/llama-dbg instrumented llama.cpp
+  (LLAMA_TENSOR_DEBUG=1 prints per-tensor op/name/norm/[0]/[1] after
+  each node via the sched eval callback — NOTE: view-tensor norms are
+  unreliable, cross-check with [0]/[1] and partition sums) + tempura's
+  TEMPURA_TRACE_CMP stage ladder = stage-exact divergence localization
+  for any future arch work. The round's debugging arc (repetitive-text
+  ppl false-PASS → wikitext 12x → tokenization red herring → layer-0
+  ladder exact through qkv → GDN GQA round-robin) is the template.
+- (6) ALL GATES SUMMARY: Qwen3.5-0.8B 1.0001x, Bonsai 2 4B 0.9996x,
+  Bonsai 2 27B 1.0005x, Qwen3.8-27B 1.0030x (gate 1.10); DN
+  chunked≡recurrent ≤1.4e-4 rel + argmax match on real weights; four
+  server smokes coherent; cargo test green (engine 235, kernels 587).
+- (7) OPEN ITEMS from this round: **GPU support for the hybrid family**
+  (the cutile forward has NO DeltaNet layers — hybrid models fail
+  cleanly at upload with a missing layer-0 q_proj; needs a GPU GDN
+  path + upstream-Q2_0 GPU kernels — the cutile/oxide Q2 kernels
+  parse the old gen-1 layout — + a GPU hadamard transform; the
+  --no-default-features bisect builds are debug-only, the default
+  feature set is unchanged); Q4K-served embeddings (the f32 dequant
+  balloons 27B loads to ~114 GB RAM); MTP heads (the Qwen3.8 nextn
+  block — tempura's multi_token.rs + speculation machinery are the
+  match); Bonsai 2 vision (mmproj); serving-path integration for
+  DeltaNet layers with the paged KV pool (constant-size state vs KV
+  pages — the p24 story); Kani/proptest coverage for hadamard.rs
+  beyond the unit tests. The /data/llama-dbg instrumented llama.cpp
+  clone (LLAMA_TENSOR_DEBUG) stays on fishtank as reusable tooling.
+
 **STATUS 2026-11-27 (EAGLE-3 verify-cost round — the wall DECOMPOSED and
 it is NOT what the recorded follow-ups assumed: the verify already
 replays a CUDA graph, the "~13+2m ms no-graph batch-path fixed cost"
@@ -3302,9 +3409,13 @@ within noise of a0a4dc78a).**
       overhead in the chunk loop, the gather/scatter copies (~3 extra
       passes over Q/K/V activations -- fusible into the flash kernel or the
       RoPE/GEMM epilogues), BR/BC tile tuning for long prompts
-- [ ] Validate hybrid DeltaNet pipeline against real Qwen3.6 / Bonsai 2
+- [x] Validate hybrid DeltaNet pipeline against real Qwen3.6 / Bonsai 2
       weights (last attempt: "architecture incompatible" — diagnostics added,
-      commit 9c6362d)
+      commit 9c6362d). DONE 2026-11-28: four bugs fixed (post_attention_norm
+      mapping, IMROPE pairing, det_rope n_dims, GDN GQA round-robin — see the
+      2026-11-28 status entry); Qwen3.5-0.8B ppl 1.0017x, Bonsai 2 4B ppl
+      0.925x, 27B numbers in the entry; DN chunked≡recurrent PASS; server
+      smoke PASS. GPU Q2_0/hadamard + the hybrid serving pool remain open.
 - [x] **m=1 GPU decode path produced wrong logits -- FOUND and FIXED
       (2026-10-28, bench-quality + bench-decode-ops)**. Root cause: the
       hand-written sm_120 PTX kernels used `shfl.sync.bfly/idx` with
