@@ -8854,18 +8854,23 @@ impl CutileGpuModel {
                 )
                 .expect("forward_hybrid: post-attention RMSNorm failed");
 
-            let gate_dev = self.gemm_any_d2d_slot(
-                &normed2_dev,
-                &format!("{prefix}.mlp.gate_proj.weight"),
-                seq_len,
-                SLOT_GATE,
-            );
-            let up_dev = self.gemm_any_d2d_slot(
-                &normed2_dev,
-                &format!("{prefix}.mlp.up_proj.weight"),
-                seq_len,
-                SLOT_UP,
-            );
+            // m==1 routes through the prefill-class GEMM: the m=1
+            // coalesced-GEMV path is the standing decode suspect (the
+            // lm_head needed the same treatment; see the bisect note there).
+            let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str| -> Arc<Tensor<f32>> {
+                if seq_len == 1 {
+                    let a2: Arc<Tensor<f32>> = a
+                        .clone()
+                        .reshape(&[1, self.h_pad])
+                        .expect("forward_hybrid: ffn operand reshape")
+                        .into();
+                    self.gemm_d2d(&a2, name, 1)
+                } else {
+                    self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
+                }
+            };
+            let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
+            let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
             let silu_dev = self
                 .cutile_elementwise
                 .silu_mul_device_scratch(
@@ -8881,12 +8886,21 @@ impl CutileGpuModel {
             // (free reshape when inter is a power of two).
             let silu_padded =
                 self.pad_rows_device(&silu_dev, inter, self.inter_pad, seq_len, &self.down_pad_scratch);
-            let down_dev = self.gemm_any_d2d_slot(
-                &silu_padded,
-                &format!("{prefix}.mlp.down_proj.weight"),
-                seq_len,
-                SLOT_DOWN,
-            );
+            let down_dev = if seq_len == 1 {
+                let a2: Arc<Tensor<f32>> = silu_padded
+                    .clone()
+                    .reshape(&[1, self.inter_pad])
+                    .expect("forward_hybrid: down operand reshape")
+                    .into();
+                self.gemm_d2d(&a2, &format!("{prefix}.mlp.down_proj.weight"), 1)
+            } else {
+                self.gemm_any_d2d_slot(
+                    &silu_padded,
+                    &format!("{prefix}.mlp.down_proj.weight"),
+                    seq_len,
+                    SLOT_DOWN,
+                )
+            };
 
             // -- residual add (host) ------------------------------------------
             let down_host = self.download_device_tensor(&down_dev);
