@@ -8912,7 +8912,7 @@ impl CutileGpuModel {
                     panic!("gemma-4 GPU: missing per_layer_token_embd");
                 }
                 let proj = self.gemm_any_d2d_slot(
-                    &hidden_dev,
+                    &self.g4_gemm_in(&hidden_dev, h, seq_len),
                     "model.per_layer_model_proj.weight",
                     seq_len,
                     SLOT_GATE,
@@ -8986,7 +8986,7 @@ impl CutileGpuModel {
 
             // -- Q + per-head q_norm -----------------------------------------
             let q_dev = self.gemm_any_d2d_slot(
-                &normed_dev,
+                &self.g4_gemm_in(&normed_dev, h, seq_len),
                 &format!("{p}.self_attn.q_proj.weight"),
                 seq_len,
                 SLOT_Q,
@@ -9009,14 +9009,19 @@ impl CutileGpuModel {
             let (k_final, v_final, q_rot) = if has_kv {
                 self.quant_share_active.set(true);
                 let k_dev = self.gemm_any_d2d_slot(
-                    &normed_dev,
+                    &self.g4_gemm_in(&normed_dev, h, seq_len),
                     &format!("{p}.self_attn.k_proj.weight"),
                     seq_len,
                     SLOT_K,
                 );
                 let v_name = format!("{p}.self_attn.v_proj.weight");
                 let v_dev = if self.g4_has_tensor(&v_name) {
-                    self.gemm_any_d2d_slot(&normed_dev, &v_name, seq_len, SLOT_V)
+                    self.gemm_any_d2d_slot(
+                        &self.g4_gemm_in(&normed_dev, h, seq_len),
+                        &v_name,
+                        seq_len,
+                        SLOT_V,
+                    )
                 } else {
                     // use_alternative_attention: V := K (pre-rope,
                     // pre-k_norm -- the CPU path's fallback).
@@ -9255,7 +9260,7 @@ impl CutileGpuModel {
 
             // -- o_proj + post norm + residual ---------------------------------
             let o_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemv_pad(&attn_compact, q_dim_l, seq_len),
+                &self.g4_gemm_in(&attn_compact, q_dim_l, seq_len),
                 &format!("{p}.self_attn.o_proj.weight"),
                 seq_len,
                 SLOT_O,
@@ -9300,13 +9305,13 @@ impl CutileGpuModel {
                 .expect("gemma-4 GPU: post-attention norm failed");
             self.quant_share_active.set(true);
             let gate_dev = self.gemm_any_d2d_slot(
-                &normed2_dev,
+                &self.g4_gemm_in(&normed2_dev, h, seq_len),
                 &format!("{p}.mlp.gate_proj.weight"),
                 seq_len,
                 SLOT_GATE,
             );
             let up_dev = self.gemm_any_d2d_slot(
-                &normed2_dev,
+                &self.g4_gemm_in(&normed2_dev, h, seq_len),
                 &format!("{p}.mlp.up_proj.weight"),
                 seq_len,
                 SLOT_UP,
@@ -9331,7 +9336,7 @@ impl CutileGpuModel {
                 out
             };
             let down_dev = self.gemm_any_d2d_slot(
-                &self.g4_gemv_pad(&act, inter_l, seq_len),
+                &self.g4_gemm_in(&act, inter_l, seq_len),
                 &format!("{p}.mlp.down_proj.weight"),
                 seq_len,
                 SLOT_DOWN,
@@ -9361,7 +9366,7 @@ impl CutileGpuModel {
             // -- PLE per-layer block --------------------------------------------
             if ple > 0 {
                 let inp_gate = self.gemm_any_d2d_slot(
-                    &hidden_dev,
+                    &self.g4_gemm_in(&hidden_dev, h, seq_len),
                     &format!("{p}.ple.inp_gate.weight"),
                     seq_len,
                     SLOT_GATE,
@@ -9400,7 +9405,7 @@ impl CutileGpuModel {
                     out
                 };
                 let ple_out = self.gemm_any_d2d_slot(
-                    &self.g4_gemv_pad(&g, ple, seq_len),
+                    &self.g4_gemm_in(&g, ple, seq_len),
                     &format!("{p}.ple.proj.weight"),
                     seq_len,
                     SLOT_DOWN,
@@ -9621,19 +9626,54 @@ impl CutileGpuModel {
         padded
     }
 
-    /// m=1 GEMV input pad: [valid] -> [next_pow2(valid)] (the
-    /// gemm_q*_d2d_slot reshape contract); m>1 returns the compact tensor
-    /// unchanged (the mmq/batch paths want exactly m*k).
-    fn g4_gemv_pad(
-        &self,
-        t: &Arc<Tensor<f32>>,
-        k: usize,
-        m: usize,
-    ) -> Arc<Tensor<f32>> {
-        if m > 1 || t.size() >= m * next_pow2(k) {
-            return t.clone();
+    /// Normalize a GEMM input for the gemma-4 loop: rank-2 [m, cols].
+    /// m>1: compact [m, k] (the mmq/batch paths want exactly m*k).
+    /// m=1: [1, next_pow2(k)] -- zero-padded via a keyed buffer when the
+    /// source is narrower (the gemv reshape/coalesced contracts).
+    fn g4_gemm_in(&self, t: &Arc<Tensor<f32>>, k: usize, m: usize) -> Arc<Tensor<f32>> {
+        if m > 1 {
+            return t
+                .clone()
+                .reshape(&[m, k])
+                .expect("gemma-4 GPU: gemm input reshape failed")
+                .into();
         }
-        self.g4_pad_rows(t, k, next_pow2(k), m)
+        let cols = next_pow2(k);
+        let n = t.size();
+        if n >= cols {
+            return t
+                .clone()
+                .reshape(&[1, n])
+                .expect("gemma-4 GPU: gemv input reshape failed")
+                .into();
+        }
+        let stream = self.matmul.stream();
+        let g4s = self.g4.as_ref().unwrap();
+        let padded: Arc<Tensor<f32>> = {
+            let mut bufs = g4s.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(1, cols)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[1, cols])
+                            .sync_on(stream)
+                            .expect("gemma-4 GPU: gemv pad alloc failed"),
+                    );
+                    bufs.insert((1, cols), buf.clone());
+                    buf
+                }
+            }
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                padded.device_pointer().cu_deviceptr(),
+                t.device_pointer().cu_deviceptr(),
+                n,
+                stream,
+            )
+            .expect("gemma-4 GPU: gemv pad D->D failed");
+        }
+        padded
     }
 
     pub fn forward(
