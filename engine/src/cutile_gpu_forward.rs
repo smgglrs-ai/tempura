@@ -8927,7 +8927,7 @@ impl CutileGpuModel {
                     .cutile_rmsnorm
                     .forward_device_fused_scratch(
                         stream,
-                        proj,
+                        Self::g4_flat(&proj),
                         proj_norm_w,
                         seq_len * n_layers,
                         ple,
@@ -9068,7 +9068,7 @@ impl CutileGpuModel {
                     let qr = self
                         .cutile_rope
                         .forward_device_scratch(
-                            &q_dev,
+                            &Self::g4_flat(&q_dev),
                             &positions,
                             seq_len,
                             n_heads,
@@ -9081,7 +9081,7 @@ impl CutileGpuModel {
                     let kr = self
                         .cutile_rope
                         .forward_device_scratch(
-                            &k_dev,
+                            &Self::g4_flat(&k_dev),
                             &positions,
                             seq_len,
                             n_kv_heads,
@@ -9096,7 +9096,7 @@ impl CutileGpuModel {
                     let qr = self
                         .cutile_rope
                         .forward_device_scratch_freeze(
-                            &q_dev,
+                            &Self::g4_flat(&q_dev),
                             &positions,
                             seq_len,
                             n_heads,
@@ -9110,7 +9110,7 @@ impl CutileGpuModel {
                     let kr = self
                         .cutile_rope
                         .forward_device_scratch_freeze(
-                            &k_dev,
+                            &Self::g4_flat(&k_dev),
                             &positions,
                             seq_len,
                             n_kv_heads,
@@ -9161,7 +9161,7 @@ impl CutileGpuModel {
                 let q_rot = if sliding {
                     self.cutile_rope
                         .forward_device_scratch(
-                            &q_dev,
+                            &Self::g4_flat(&q_dev),
                             &positions,
                             seq_len,
                             n_heads,
@@ -9174,7 +9174,7 @@ impl CutileGpuModel {
                 } else {
                     self.cutile_rope
                         .forward_device_scratch_freeze(
-                            &q_dev,
+                            &Self::g4_flat(&q_dev),
                             &positions,
                             seq_len,
                             n_heads,
@@ -9541,7 +9541,7 @@ impl CutileGpuModel {
         self.cutile_rmsnorm
             .forward_device_fused_scratch(
                 self.matmul.stream(),
-                x.clone(),
+                Self::g4_flat(x),
                 w,
                 m * num_heads,
                 head_dim,
@@ -10026,7 +10026,7 @@ impl CutileGpuModel {
                     let qr = self
                         .cutile_rope
                         .forward_device_scratch(
-                            &q_dev,
+                            &Self::g4_flat(&q_dev),
                             &positions,
                             seq_len,
                             n_heads,
@@ -10039,7 +10039,7 @@ impl CutileGpuModel {
                     let kr = self
                         .cutile_rope
                         .forward_device_scratch(
-                            &k_dev,
+                            &Self::g4_flat(&k_dev),
                             &positions,
                             seq_len,
                             n_kv_heads,
