@@ -4895,9 +4895,27 @@ where
                     // matmul_bt layout with n=kv_lora, k=nope_d.
                     let kb_name = format!("{prefix}.self_attn.k_b_proj.weight");
                     let vb_name = format!("{prefix}.self_attn.v_b_proj.weight");
+                    // per-head weight blob: typed (Q8_0/F16/...), mmap Q4K/
+                    // Q6K, or f32 (unit tests). NOT the repacked x8 forms --
+                    // their block layout cannot be sliced per head.
+                    let get_blob = |name: &str| -> Option<(
+                        tempura_kernels::ggml::GgmlType,
+                        &[u8],
+                    )> {
+                        if let Some((d, b)) = qweights.get_typed(name) {
+                            return Some((d, b));
+                        }
+                        if let Some(b) = qweights.get_q4k(name) {
+                            return Some((tempura_kernels::ggml::GgmlType::Q4K, b));
+                        }
+                        if let Some(b) = qweights.get_q6k(name) {
+                            return Some((tempura_kernels::ggml::GgmlType::Q6K, b));
+                        }
+                        None
+                    };
                     let mut q_abs = vec![0.0f32; seq_len * n_heads * cache_d];
                     let mut q_nope_h = vec![0.0f32; seq_len * nope_d]; // gather buffer
-                    match qweights.get_typed(&kb_name) {
+                    match get_blob(&kb_name) {
                         Some((dtype, bytes)) => {
                             let hb = bytes.len() / n_heads;
                             debug_assert!(bytes.len() % n_heads == 0);
@@ -5000,7 +5018,7 @@ where
                             dtype, w_bytes, lat_h, v_h, seq_len, v_head_d, kv_lora,
                         );
                     };
-                    match qweights.get_typed(&vb_name) {
+                    match get_blob(&vb_name) {
                         Some((dtype, bytes)) => {
                             let hb = bytes.len() / n_heads;
                             debug_assert!(bytes.len() % n_heads == 0);
