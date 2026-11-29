@@ -413,6 +413,20 @@ fused Q+sigmoid-gate projection).
       DeepSeek-V2-Lite Q4_K_M ppl 1.0028x llama.cpp (2026-11-29, fresh
       llama.cpp conversion with the split attn_k_b/attn_v_b tensors --
       old fused attn_kv_b GGUFs are NOT supported, re-convert).
+      GPU (cutile) PATH (2026-11-29c, branch mla-gpu): forward_mla on
+      the gemma-4 eager template — the latent row zero-padded to the
+      pow2 pool width (576→1024; V := K duplicate write), custom-table
+      Norm-mode rope carrying the exact YaRN mscale chain, per-head
+      k_b absorb / v_b up-projection as small GEMMs (k_b f32-dequanted
+      per head, v_b native-Q4K blob slices), MQA paged flash attention
+      at mla_kq_scale, and the deepseek MoE with host routing +
+      per-expert gathered GEMMs + race-free scatter-accumulate; the Q8_0
+      expert down-projections (k=1408, no GPU format) are re-encoded
+      as Q6K with zero-padded K. GPU-vs-CPU logits unit test
+      (test_mla_gpu_forward_matches_cpu) at 7.6e-6; REAL-MODEL ppl gate
+      vs llama.cpp CUDA: see docs/status 2026-11-29c. Eager only —
+      decode graphs / oxide decode-attn / batch fast paths and the
+      K-only latent pool (V views) remain open work
       GPU/batch/f32 paths: open work (guarded with clear panics)
 - [x] MoE (top-k routing, Qwen-style weight naming)
 - [x] BitNet b1.58 validated end-to-end vs microsoft/bitnet-b1.58-2B-4T-gguf

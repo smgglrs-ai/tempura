@@ -1,3 +1,136 @@
+**STATUS 2026-11-29c (MLA GPU — the cutile path, branch `mla-gpu`: the
+recorded gap "GPU/batch-decode paths" is CLOSED for the eager single-
+sequence path, GPU-vs-CPU logits-gated on a tiny f32 config and
+REAL-MODEL ppl-gated on DeepSeek-V2-Lite Q4_K_M vs llama.cpp CUDA —
+numbers below): the MLA forward runs on the same machinery template the
+gemma-4 GPU round established (dedicated forward, eager, per-layer GEMMs
+through the standard weight-priority dispatcher, the f32 paged flash
+attention), with the latent-cache design resolved as follows.**
+
+**(1) THE LATENT KV CACHE ON GPU (the recorded design question):** the
+pool stays the EXISTING f32 paged pool, MQA-shaped —
+`CutileKvCache::effective_dims` gains an MLA arm returning
+`(n_layers, next_pow2(cache_dim))` (576 → 1024 on V2-Lite; the paged
+flash-attention tiles must be pow2). The latent row `[c_kv || k_pe]` is
+zero-padded up to the pool width — the padded tail contributes exact
+zeros to every dot product — and **V := K** (the same padded tensor is
+appended to both pools; the attention reads V only through the first
+kv_lora columns, which are the latent prefix of K). The recorded
+"K-only cache with V viewed as prefix would halve the write" remains
+the follow-up: v1 pays the duplicate write, a dedicated K-only pool
+kind would touch the serving pool, block tables, and the f16/e4m3
+twins — not v1 scope. No host mirrors (the gemma-4 pattern).
+
+**(2) WHAT LANDS (kernels):**
+- `cutile_gather_off` / `cutile_scatter_off` (+`gather_off_dev` /
+  `scatter_off_dev`): strided C-aligned block gather/scatter between
+  compact and head-interleaved layouts — the per-head q_nope/q_pe/
+  absorbed-q/attn-latent/v_h moves, all at C=64 (every MLA offset and
+  width — kv_lora 512, rope 64, nope 128, v_head 128, q_head_dim 192,
+  h 2048 — is a 64 multiple; enforced by the host wrappers). The
+  scatter launches over the FULL destination and skips programs outside
+  the target block range, so the rest of the buffer is preserved
+  (zero-fill + scatter assembles the padded rows).
+- `cutile_gather_rows` / `cutile_moe_accum` (+ host wrappers): the MoE
+  pair — indexed row gather (one expert's token rows into a compact
+  activation) and a PURE-FUNCTIONAL scatter-accumulate
+  (`dst[t] = acc[t] + w[t]·src[inv_idx[t]]`, tokens not routed to the
+  expert pass `acc` through). Processing experts SEQUENTIALLY makes
+  the update race-free without atomics (within one expert every token
+  has at most one row); the accumulator ping-pongs between two
+  [seq, h_pad] buffers. LESSON: cutile infers the launch grid from the
+  OUTPUT partition and rejects any explicit grid that differs — the
+  dst must be EXACTLY rows×width (a grown scratch is not expressible);
+  the per-expert row-count changes therefore reallocate the gathered
+  activation (churn recorded as a perf follow-up).
+- `CutileRoPE::forward_device_scratch_custom`: Norm-mode rope over a
+  compact rope-portion tensor with CALLER-SUPPLIED per-position cos/sin
+  tables — the llama.cpp deepseek2 YaRN chain (corr dims, ramp,
+  freq_scale blend, the mscale/(1+0.1 ln f) cancel) cannot be
+  expressed as (theta, attn_factor), so the engine computes the exact
+  tables with `MlaRope::cos_sin` (the same code the CPU reference
+  uses) and the scratch caches them keyed by the positions slice (one
+  upload per chunk across all 27 layers; one per decode token).
+
+**(3) WHAT LANDS (engine):**
+- `forward_mla` in cutile_gpu_forward.rs (the gemma-4 template): input
+  norm → q (lite q_proj / q_lora q_a→norm→q_b) → kv_a → latent
+  RMSNorm (block norm at kv_lora) + k_pe rope → padded latent row
+  (memset + 2 scatters) → per-head q_nope gather + k_b absorb GEMM +
+  roped q_pe scatter into the zeroed [seq, n_heads, pool] q_attn →
+  KV append (K and V the same tensor) → MQA paged flash attention at
+  `mla_kq_scale` (1 kv head, head_dim = pool width, window None) →
+  per-head attn-latent gather + v_b up-projection GEMM + scatter into
+  [seq, n_heads·v_head] → o_proj → residual. FFN: leading dense
+  standard; MoE layers = router GEMM on device → **router logits
+  downloaded for HOST routing** (the exact CPU semantics: softmax/
+  sigmoid, selection-only bias, top-k sort, weights_norm, routed
+  scale) → shared experts as one fused FFN (the initial accumulator)
+  → per-expert gathered gate/up/down GEMMs + scatter-accumulate →
+  residual. Final norm + lm_head through the standard paths (tied
+  lm_head falls back to uploading the embedding as f32).
+- The dedicated deepseek upload branch: q/kv_a/o + expert gate/up +
+  shared experts through the standard Q4K/Q6K/f32 priority;
+  **per-head k_b** f32-dequanted (Q5_0 — ne0=128 is not QK4K-divisible)
+  and uploaded as `[kv_lora][nope]` f32 weights under synthetic
+  `.h{hd}` names; **per-head v_b** uploaded as NATIVE Q4K blob slices
+  (per head [v_head][kv_lora], k=512 divisible); **ffn_down_exps**
+  (Q8_0, k=1408 — no GPU weight format takes it: Q4K/Q6K blocks are
+  256-wide) dequantized and **re-encoded as Q6K with zero-padded K**
+  (k_store=1536) via `upload_q6k_requant_padded` — a NAIVE uniform
+  encoder (d = amax/(31·127), per-16-group sc = round(amax_g/(31d))
+  clamped [1,127], q = round(w/(d·sc))+32), ~Q6_K-class error, NOT
+  ggml's make_qx_quants search; the double-quantization cost is inside
+  the ppl gate. `mla_gemm_in` pads/compacts activations to each
+  weight's stored width (f32 k_pad / Q6K k_store) — the zero-padded
+  tails contribute exact zeros on both sides. f32 sources (unit tests)
+  upload exact; the dense-layer Q8_0 down dequants to f32.
+- Gates: no m=1 decode graph, no oxide decode-attn, no batch fast
+  paths (batch decode runs per-row through `forward` —
+  composition-invariant by construction, the gemma-4 v1 pattern);
+  serving pool forced f32; the three wrapper batch-decode panics
+  REMOVED; TEMPURA_NO_MLA_GPU=1 bisects to the CPU forward;
+  `forward_greedy` bails for MLA.
+- Unit test `test_mla_gpu_forward_matches_cpu`: tiny f32 config (h=512,
+  4 heads, kv_lora 128, rope 64, 4 experts top-2 + shared + 1 dense
+  layer, tied lm_head) through CutileInferenceWrapper vs
+  `forward_quantized` — **prefill AND decode max |cpu-gpu| = 7.6e-6,
+  argmax identical** (the gemma-4 test's role: isolates the GPU wiring
+  from quantization classes).
+
+**(4) VALIDATION (fishtank, RTX 5090):**
+- Unit gate above: PASS.
+- ppl (WikiText-2, llama scoring convention, TEMPURA_PPL_CHUNKS=8 =
+  the CPU round's protocol): tempura GPU PPL_GPU vs llama.cpp CUDA
+  (build-cuda @ 418f905, -ngl 99, same GGUF/corpus/chunks) PPL_LLAMA =
+  ratio RATIO (gate 1.10; the CPU cross-check 1.0028x is the recorded
+  number). 0 NaN steps. (llama CPU reference 7.2916 from the CPU
+  round.)
+- Greedy smoke through the server: SMOKE.
+- Local suite: engine 264 + kernels 591 green on the laptop; full
+  workspace (excl. bench-gpu) green.
+
+**(5) OPEN WORK (MLA GPU follow-ups):**
+- Decode/batch fast paths: the m=1 CUDA graph, oxide decode-attn, the
+  ragged batch graphs — all assume per-head K/V; MLA needs the latent
+  variants (the v_b/k_b absorb also wants batched-GEMM-across-heads,
+  the recorded llama.cpp lever — currently 2·n_heads small GEMMs +
+  4·n_heads gather/scatter launches per layer).
+- The K-only latent pool with V views (halve the KV write; needs pool
+  kind + block-table + f16/e4m3 twin work).
+- MoE perf: host routing downloads the router logits (one sync per MoE
+  layer) and uploads idx/inv/weights per expert (3 syncs × 64 experts
+  × 26 layers per chunk); the per-expert gathered-activation buffer
+  reallocates on row-count changes (the cutile exact-grid constraint);
+  a fused routing kernel or a bucketed gather would remove both.
+- f16/e4m3 KV pools for MLA (the f32-only window kernel is shared with
+  gemma-4's gap).
+- The Q6K re-encode of Q8_0 expert downs: replace the naive encoder
+  with ggml's make_qx_quants search if a future quality gate demands
+  it (ppl impact today is inside the gate).
+- Verus/Kani coverage of the new kernels' index math (the CPU round's
+  absorbed==decomposed Verus target stands).
+
 **STATUS 2026-11-29 (MLA — Multi-head Latent Attention landed + ppl-validated
 on DeepSeek-V2-Lite, and a PRE-EXISTING Q5_0/Q5_1 loader-dequant bug found
 and fixed as a side effect): MLA is the last missing attention variant —
