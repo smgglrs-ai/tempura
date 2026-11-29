@@ -7971,7 +7971,7 @@ where
         let mut final_normed = hidden.clone();
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
-            if let Some(ref dn) = session.deltanet_state {
+            if let Some(ref mut dn) = session.deltanet_state {
                 for idx in 0..dn.state_count() {
                     let st = dn.state_mut(idx);
                     let path = format!("/tmp/tempura_cpu_dnstate{idx:03}.bin");
