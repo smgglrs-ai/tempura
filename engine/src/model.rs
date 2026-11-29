@@ -8069,6 +8069,27 @@ where
             );
         } else if let Some(w) = qweights.get_q2(lm_head_name) {
             tempura_kernels::quantized::q2_0_gemv(w, last_hidden, &mut logits, cfg.vocab_size, h);
+        } else if let Some(w) = qweights.get_f32(lm_head_name) {
+            // Tied-output Bonsai 2 (v2): the f32 lm_head rows are the
+            // LATENT token embedding -- the folded forward transform
+            // applies to the final hidden before this matmul. NOTE: this
+            // arm MUST precede the embed-tied fallbacks below -- the
+            // prism.hadamard fold is applied HERE, and the deepseek2-style
+            // embed arms (added with the MLA round) shadowed it, silently
+            // dropping the transform for every tied-output Bonsai model
+            // (main regression found via the gdn-gpu ppl gate, 2026-11-29:
+            // Bonsai 4B CPU ppl 16.7 -> 665904).
+            let hd_t: Option<Vec<f32>> = match &qweights.hadamard {
+                Some(rt) => rt.prepare(last_hidden, lm_head_name, 1, h),
+                None => None,
+            };
+            let a: &[f32] = match &hd_t {
+                Some(b) => b.as_slice(),
+                None => last_hidden,
+            };
+            self.pipeline
+                .matmul_bt(a, w, &mut logits, 1, cfg.vocab_size, h)
+                .unwrap();
         } else if let Some((dtype, w)) = qweights.get_typed("model.embed_tokens.weight") {
             // deepseek2 ties the output to the token embedding (no
             // output.weight in the GGUF)
@@ -8086,21 +8107,7 @@ where
                 .matmul_bt(last_hidden, w, &mut logits, 1, cfg.vocab_size, h)
                 .unwrap();
         } else {
-            let w = qweights.get_f32(lm_head_name).unwrap();
-            // Tied-output Bonsai 2 (v2): the f32 lm_head rows are the
-            // LATENT token embedding -- the folded forward transform
-            // applies to the final hidden before this matmul.
-            let hd_t: Option<Vec<f32>> = match &qweights.hadamard {
-                Some(rt) => rt.prepare(last_hidden, lm_head_name, 1, h),
-                None => None,
-            };
-            let a: &[f32] = match &hd_t {
-                Some(b) => b.as_slice(),
-                None => last_hidden,
-            };
-            self.pipeline
-                .matmul_bt(a, w, &mut logits, 1, cfg.vocab_size, h)
-                .unwrap();
+            unreachable!("no lm_head/embedding weights found for the logits projection");
         }
         apply_final_logit_softcap(&mut logits, cfg.final_logit_softcapping);
 
