@@ -5887,6 +5887,12 @@ where
                         dump("q_full", &q_full);
                         dump("normed0", &normed[..seq_len * h]);
                         dump("hidden0", &hidden[..seq_len * h]);
+                        if let Some((dt, bytes)) =
+                            qweights.get_typed("model.layers.0.self_attn.q_proj.weight")
+                        {
+                            std::fs::write("/tmp/mla-dump-qproj-bytes.cpu.bin", bytes).unwrap();
+                            eprintln!("[MLA DUMP] cpu q_proj bytes ({dt:?}, {}B)", bytes.len());
+                        }
                         dump("kv_a", &{
                             // recompute kv_a pre-norm for the dump: reuse k_rows
                             // is post-norm; dump the normed latent + k_pe rows
