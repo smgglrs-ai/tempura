@@ -1511,7 +1511,7 @@ mod gelu_tests {
         let stream = el.stream().clone();
         let n = 4096usize;
         let mut rng: u32 = 0x12345678;
-        let next = || {
+        let mut next = || {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             ((rng >> 8) as f32 / 8388608.0) - 3.0 // [-3, 3) + fat tails via cubes below
         };
