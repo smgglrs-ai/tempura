@@ -8616,10 +8616,15 @@ impl CutileGpuModel {
              not the GPU gemm path ({weight_name})"
         );
         let shape = a.shape();
+        // Rank-2 [m, w] carries the geometry; rank-1 (flat silu outputs,
+        // scratch buffers) resolves w = len / m -- both are row-major
+        // [m * w] with the gemm's own m.
         let (mm, w) = if shape.len() >= 2 {
             (shape[0] as usize, shape[1] as usize)
         } else {
-            (1, shape[0] as usize)
+            let len = shape[0] as usize;
+            assert!(len % m == 0, "hd_prepare: rank-1 len {len} not divisible by m {m}");
+            (m, len / m)
         };
         assert_eq!(
             mm, m,
