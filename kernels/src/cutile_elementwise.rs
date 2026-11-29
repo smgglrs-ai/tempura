@@ -1162,15 +1162,26 @@ impl CutileElementwise {
             (gate.clone(), up.clone())
         } else {
             // Rare: inter not a multiple of B.  Download, pad, upload.
-            let gate_host = gate
+            // The inputs may be SLOT-POOLED GEMM outputs LARGER than
+            // seq_len*inter (the prefill batch reuses a buffer when one of
+            // >= m*n already exists at the slot -- models whose per-call n
+            // varies, e.g. the MLA MoE experts): download only the first n
+            // elements (the kernel reads exactly that prefix).
+            let gate_full = gate
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_host = up
+            let up_full = up
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let (gv, uv) = pad_pair(&gate_host, &up_host, n, n_pad);
+            if gate_full.len() < n || up_full.len() < n {
+                return Err(KernelError::DimensionMismatch {
+                    expected: n,
+                    got: gate_full.len().min(up_full.len()),
+                });
+            }
+            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -1259,15 +1270,26 @@ impl CutileElementwise {
         let (gate_t, up_t): (Arc<Tensor<f32>>, Arc<Tensor<f32>>) = if n_pad == n {
             (gate.clone(), up.clone())
         } else {
-            let gate_host = gate
+            // The inputs may be SLOT-POOLED GEMM outputs LARGER than
+            // seq_len*inter (the prefill batch reuses a buffer when one of
+            // >= m*n already exists at the slot -- models whose per-call n
+            // varies, e.g. the MLA MoE experts): download only the first n
+            // elements (the kernel reads exactly that prefix).
+            let gate_full = gate
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_host = up
+            let up_full = up
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let (gv, uv) = pad_pair(&gate_host, &up_host, n, n_pad);
+            if gate_full.len() < n || up_full.len() < n {
+                return Err(KernelError::DimensionMismatch {
+                    expected: n,
+                    got: gate_full.len().min(up_full.len()),
+                });
+            }
+            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -1337,15 +1359,26 @@ impl CutileElementwise {
         let (gate_t, up_t): (Arc<Tensor<f32>>, Arc<Tensor<f32>>) = if n_pad == n {
             (gate.clone(), up.clone())
         } else {
-            let gate_host = gate
+            // The inputs may be SLOT-POOLED GEMM outputs LARGER than
+            // seq_len*inter (the prefill batch reuses a buffer when one of
+            // >= m*n already exists at the slot -- models whose per-call n
+            // varies, e.g. the MLA MoE experts): download only the first n
+            // elements (the kernel reads exactly that prefix).
+            let gate_full = gate
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_host = up
+            let up_full = up
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let (gv, uv) = pad_pair(&gate_host, &up_host, n, n_pad);
+            if gate_full.len() < n || up_full.len() < n {
+                return Err(KernelError::DimensionMismatch {
+                    expected: n,
+                    got: gate_full.len().min(up_full.len()),
+                });
+            }
+            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
