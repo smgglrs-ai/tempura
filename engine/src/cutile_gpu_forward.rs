@@ -10194,10 +10194,13 @@ impl CutileGpuModel {
 
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
+            static FWD_IDX: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let fi = FWD_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(ref mut dn) = session.deltanet_state {
                 for idx in 0..dn.state_count() {
                     let st = dn.state_mut(idx);
-                    let path = format!("/tmp/tempura_hybrid_dnstate{idx:03}.bin");
+                    let path = format!("/tmp/tempura_hybrid_dn_f{fi:03}_l{idx:03}.bin");
                     let mut f = std::fs::File::create(&path).unwrap();
                     for v in st.iter() {
                         f.write_all(&v.to_le_bytes()).unwrap();

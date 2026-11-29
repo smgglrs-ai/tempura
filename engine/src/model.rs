@@ -7972,9 +7972,12 @@ where
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
             if let Some(ref mut dn) = session.deltanet_state {
+                static CPU_FWD_IDX: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let fi = CPU_FWD_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for idx in 0..dn.state_count() {
                     let st = dn.state_mut(idx);
-                    let path = format!("/tmp/tempura_cpu_dnstate{idx:03}.bin");
+                    let path = format!("/tmp/tempura_cpu_dn_f{fi:03}_l{idx:03}.bin");
                     let mut f2 = std::fs::File::create(&path).unwrap();
                     for v in st.iter() {
                         f2.write_all(&v.to_le_bytes()).unwrap();
