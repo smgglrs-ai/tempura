@@ -8911,13 +8911,16 @@ impl CutileGpuModel {
             .reshape(&[self.h_pad])
             .expect("forward_hybrid: final-norm flatten")
             .into();
-        let logits_dev = if true {
-            // Bisect (2026-11-29): the m=1 coalesced-GEMV path misreads this
-            // operand shape -- route through the prefill-class GEMM (the
-            // path the FFNs validated at m=64) until the GEMV is fixed.
-            self.gemm_d2d(&normed_last, "lm_head.weight", 1)
-        } else {
-            self.lm_head_gemm(&normed_last, 1, SLOT_LOGITS)
+        // Bisect (2026-11-29): the m=1 coalesced-GEMV path misread this
+        // operand -- route through the prefill-class GEMM (the path the
+        // FFNs validated at m=64; it needs the rank-2 [1, h_pad] form).
+        let logits_dev = {
+            let a2: Arc<Tensor<f32>> = normed_last
+                .clone()
+                .reshape(&[1, self.h_pad])
+                .expect("forward_hybrid: lm_head operand reshape")
+                .into();
+            self.gemm_d2d(&a2, "lm_head.weight", 1)
         };
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
