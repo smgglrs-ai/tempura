@@ -1697,14 +1697,17 @@ where
         // normalized activations (found via the llama-imatrix differential:
         // V diverged while Q/K matched exactly).
         let f32mm = std::env::var("TEMPURA_G4_F32MM").is_ok();
-        let mut f32_weight_cache: std::collections::HashMap<String, std::sync::Arc<Vec<f32>>> =
-            std::collections::HashMap::new();
-        let get_weight_f32 = |cache: &mut std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
+        let f32_weight_cache: std::cell::RefCell<
+            std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+        let get_weight_f32 = |cache: &std::cell::RefCell<
+                                  std::collections::HashMap<String, std::sync::Arc<Vec<f32>>>,
+                              >,
                               name: &str,
                               n: usize,
                               k: usize|
          -> std::sync::Arc<Vec<f32>> {
-            if let Some(w) = cache.get(name) {
+            if let Some(w) = cache.borrow().get(name) {
                 return w.clone();
             }
             let w: Vec<f32> = if let Some(x) = qw.get_f32(name) {
@@ -1731,7 +1734,7 @@ where
                 panic!("gemma4: missing tensor {name}");
             };
             let arc = std::sync::Arc::new(w);
-            cache.insert(name.to_string(), arc.clone());
+            cache.borrow_mut().insert(name.to_string(), arc.clone());
             arc
         };
         let mut mm = |name: &str,
@@ -1742,7 +1745,7 @@ where
                   k: usize| {
             use tempura_kernels::ggml::GgmlType as GT;
             if f32mm {
-                let w = get_weight_f32(&mut f32_weight_cache, name, n, k);
+                let w = get_weight_f32(&f32_weight_cache, name, n, k);
                 self.pipeline.matmul_bt(a, &w, out, m, n, k).unwrap();
                 return;
             }
@@ -1992,12 +1995,7 @@ where
                         g4_dump(path, "v_proj_ref_f32-0", &v_ref);
                         g4_dump(path, "v_proj_mm-0", &v[..seq_len * kv_dim]);
                         if f32mm {
-                            let w_cache = get_weight_f32(
-                                &mut f32_weight_cache,
-                                &vname,
-                                kv_dim,
-                                h,
-                            );
+                            let w_cache = get_weight_f32(&f32_weight_cache, &vname, kv_dim, h);
                             let mut w_inline = vec![0.0f32; kv_dim * h];
                             if let Some(bytes) = qw.get_q6k(&vname) {
                                 w_inline =
