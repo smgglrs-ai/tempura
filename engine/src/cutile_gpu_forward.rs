@@ -3041,31 +3041,46 @@ impl CutileGpuModel {
                         try_proj(format!("{ep}.gate_proj.weight"), e_inter, h)?;
                         try_proj(format!("{ep}.up_proj.weight"), e_inter, h)?;
                         // down: k=e_inter is not QK4K/Q6K-divisible on
-                        // V2-Lite (1408) and the file stores Q8_0, which
-                        // no GPU weight format takes -- dequantize and
-                        // re-encode as Q6K with zero-padded K (the forward
-                        // lets mla_gemm_in pad the activations to the
-                        // weight's stored width).  f32 sources (unit
-                        // tests) upload exact; native-Q4K blobs (k
-                        // 256-divisible models) upload raw.
+                        // V2-Lite (1408) and the file stores Q8_0 (which
+                        // the loader dequantizes to f32) -- no GPU weight
+                        // format takes it, and a raw f32 upload would cost
+                        // 16MB x 1664 experts = 26GB.  When k is not
+                        // 256-divisible the weight is ALWAYS re-encoded
+                        // as Q6K with zero-padded K (2.6MB per expert;
+                        // the forward lets mla_gemm_in pad the
+                        // activations to the stored width).  Native-Q4K
+                        // blobs and 256-divisible f32 sources upload
+                        // as-is.
                         let down = format!("{ep}.down_proj.weight");
                         if let Some(bytes) = qw.get_q4k(&down) {
                             let k_from_bytes =
                                 bytes.len() / (h * Q4K_BLOCK_BYTES) * Q4K_BLOCK_SIZE;
                             pend_q4k.push((down, bytes.to_vec(), h, k_from_bytes));
-                        } else if let Some(w) = qw.get_f32(&down) {
-                            pend_f32.push((down, w.to_vec(), h, e_inter));
-                        } else if let Some((dtype, bytes)) = qw.get_typed(&down) {
-                            let w = tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                                dtype,
-                                bytes,
-                                h * e_inter,
-                            );
-                            pend_q6k.push((down, w, h, e_inter, e_inter_q6k));
                         } else {
-                            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
-                                "MLA upload: {down} not found"
-                            )));
+                            let w: Option<Vec<f32>> =
+                                if let Some((dtype, bytes)) = qw.get_typed(&down) {
+                                    Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                                        dtype,
+                                        bytes,
+                                        h * e_inter,
+                                    ))
+                                } else {
+                                    qw.get_f32(&down).map(|w| w.to_vec())
+                                };
+                            match w {
+                                Some(w) => {
+                                    if e_inter % Q6K_QK == 0 {
+                                        pend_f32.push((down, w, h, e_inter));
+                                    } else {
+                                        pend_q6k.push((down, w, h, e_inter, e_inter_q6k));
+                                    }
+                                }
+                                None => {
+                                    return Err(tempura_kernels::KernelError::InvalidConfig(
+                                        format!("MLA upload: {down} not found"),
+                                    ));
+                                }
+                            }
                         }
                     }
                     if s_inter > 0 {
