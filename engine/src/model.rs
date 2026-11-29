@@ -13860,7 +13860,10 @@ mod tests {
         let n_heads = 4usize;
         let h = 512usize;
         let inter_dense = 256usize;
-        let e_inter = 128usize;
+        // 256 = Q6K-divisible: the unit test exercises the exact-f32
+        // expert-down path (the Q6K re-encode for non-divisible k is
+        // ppl-gated on the real model).
+        let e_inter = 256usize;
         let n_experts = 4usize;
         let n_layers = 4usize;
 
