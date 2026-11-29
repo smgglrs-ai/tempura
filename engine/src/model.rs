@@ -6459,6 +6459,7 @@ where
                         };
                         let scale = ds.routed_scaling_factor.unwrap_or(1.0);
                         down_out[..seq_len * h].fill(0.0);
+                        let dbg_moe = std::env::var("TEMPURA_MLA_TRACE").is_ok() && layer == 1;
                         for t in 0..seq_len {
                             let logits = &router_logits[t * cfg.n_experts..(t + 1) * cfg.n_experts];
                             let scores: Vec<f32> = if ds.sigmoid_gating {
@@ -6501,6 +6502,13 @@ where
                                 .map(|(i, _)| *i)
                                 .zip(weights.iter().copied())
                                 .collect();
+                            if dbg_moe && t == seq_len - 1 {
+                                eprintln!(
+                                    "[MLA L1 MoE] tok{t} top6={:?} w={:?}",
+                                    selected.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                                    selected.iter().map(|(_, w)| *w).collect::<Vec<_>>()
+                                );
+                            }
                             // per-expert FFN on the token
                             let tok_in = &ffn_input[t * h..(t + 1) * h];
                             let tok_out = &mut down_out[t * h..(t + 1) * h];
