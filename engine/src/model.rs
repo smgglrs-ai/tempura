@@ -1646,6 +1646,33 @@ where
         // the same statistic llama-imatrix collects, for differential
         // localization (compare against llama-imatrix --chunks 1 -b 512).
         let imatrix_path = std::env::var("TEMPURA_G4_IMATRIX").ok();
+        // TEMPURA_G4_DUMP: llama-imatrix-callback-shaped value dumps for
+        // layer 0 (+ final) -- first-48-values + squared norm per tensor,
+        // directly comparable against IK_DUMP_FILE output.
+        let dump_path = std::env::var("TEMPURA_G4_DUMP").ok();
+        let g4_dump = |path: &str, name: &str, x: &[f32]| {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            let cap = x.len().min(48);
+            let n2: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            let _ = writeln!(
+                f,
+                "{name} ne={},{} cap={} data={} | n2={:.6e}",
+                x.len(),
+                1,
+                cap,
+                x[..cap]
+                    .iter()
+                    .map(|v| format!("{v:.6e}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                n2
+            );
+        };
         let mut imx: std::collections::HashMap<String, Vec<f32>> =
             std::collections::HashMap::new();
         let imat_acc = |imx: &mut std::collections::HashMap<String, Vec<f32>>,
@@ -1708,6 +1735,9 @@ where
         let emb_scale = (h as f32).sqrt();
         for v in hidden.iter_mut() {
             *v *= emb_scale;
+        }
+        if let Some(ref path) = dump_path {
+            g4_dump(path, "inp_scaled", &hidden);
         }
 
         // --- PLE precompute (per-layer embeddings, E2B/E4B) ---
@@ -1836,6 +1866,12 @@ where
                 head_dim,
                 eps,
             );
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "attn_norm-0", &normed);
+                    g4_dump(path, "Qcur_normed-0", &q[..seq_len * q_dim]);
+                }
+            }
 
             // --- K/V on layers that own a cache slot ---
             if has_kv {
@@ -1883,6 +1919,11 @@ where
                     head_dim,
                     eps,
                 );
+                if layer == 0 {
+                    if let Some(ref path) = dump_path {
+                        g4_dump(path, "Kcur_normed-0", &k[..seq_len * kv_dim]);
+                    }
+                }
                 // Gemma-4: unweighted per-head RMSNorm on V before the
                 // cache write (llama.cpp ggml_rms_norm over the head dim).
                 if std::env::var("TEMPURA_G4_NO_VNORM").is_err() {
@@ -1897,6 +1938,11 @@ where
                         }
                     }
                 }
+                }
+                if layer == 0 {
+                    if let Some(ref path) = dump_path {
+                        g4_dump(path, "Vcur_normed-0", &v[..seq_len * kv_dim]);
+                    }
                 }
 
                 // RoPE: SWA layers rotate fully at theta_swa; full layers
@@ -2067,6 +2113,12 @@ where
                     *x += y;
                 }
             }
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "attn_post_norm-0", &normed2);
+                    g4_dump(path, "attn_out-0", &attn_out[..seq_len * q_dim]);
+                }
+            }
 
             // --- FFN (GeGLU, per-layer width) + post norm + residual ---
             let ffn_norm_w = get_f32(&format!("{prefix}.post_attention_layernorm.weight"));
@@ -2081,6 +2133,11 @@ where
             if imatrix_path.is_some() {
                 imat_acc(&mut imx, &format!("blk.{layer}.ffn_gate.weight"), &normed, seq_len, h);
                 imat_acc(&mut imx, &format!("blk.{layer}.ffn_up.weight"), &normed, seq_len, h);
+            }
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "ffn_norm-0", &normed);
+                }
             }
             mm(
                 &format!("{prefix}.mlp.gate_proj.weight"),
@@ -2118,6 +2175,11 @@ where
                 h,
                 inter,
             );
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "ffn_out-0", &down_out[..seq_len * h]);
+                }
+            }
             let ffn_post_norm_w = get_f32(&format!("{prefix}.mlp.post_ffw_norm.weight"));
             for t in 0..seq_len {
                 rms_into(
@@ -2135,6 +2197,11 @@ where
                 }
             }
 
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "pe_in-0", &hidden[..seq_len * h]);
+                }
+            }
             // --- PLE per-layer block ---
             if ple > 0 {
                 if imatrix_path.is_some() {
@@ -2190,6 +2257,12 @@ where
                 }
             }
 
+            if layer == 0 {
+                if let Some(ref path) = dump_path {
+                    g4_dump(path, "per_layer_embd_out-0", &normed2);
+                    g4_dump(path, "l_out-0", &hidden[..seq_len * h]);
+                }
+            }
             // --- layer output scalar (layer_scalar / per_dim_scale) ---
             if let Some(s) = qw.get_f32(&format!("{prefix}.layer_output_scale.weight")) {
                 let s = s[0];
@@ -2246,6 +2319,28 @@ where
             &mut last_normed,
             h,
         );
+        if let Some(ref path) = dump_path {
+            let mut all_normed = vec![0.0f32; seq_len * h];
+            for t in 0..seq_len {
+                rms_into(
+                    &hidden[t * h..(t + 1) * h],
+                    output_norm_w,
+                    &mut all_normed[t * h..(t + 1) * h],
+                    h,
+                );
+            }
+            g4_dump(path, "result_norm", &all_normed);
+            let mut all_logits = vec![0.0f32; seq_len * cfg.vocab_size];
+            mm(
+                "lm_head.weight",
+                &all_normed,
+                &mut all_logits,
+                seq_len,
+                cfg.vocab_size,
+                h,
+            );
+            g4_dump(path, "result_output", &all_logits);
+        }
         let mut logits = vec![0.0f32; cfg.vocab_size];
         mm(
             "lm_head.weight",
