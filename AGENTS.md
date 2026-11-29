@@ -342,14 +342,19 @@ Qwen3.8-27B = same qwen35 arch (16×[3×(GDN→FFN)+1×(GatedAttn→FFN)],
 IMROPE = split-half over the first 64 of 256 head dims, QK-norm,
 fused Q+sigmoid-gate projection).
 
-**GPU support (branch gdn-gpu, 2026-11-29 round 1 — IN FLIGHT, not on
-main)**: the GPU FWHT kernel (bit-exact probe), the host GDN sublayer
-(`engine/src/deltanet_host.rs`, chunk≡sequential-validated), and the gen-1
-Q2 upload-hazard gate are landed on the branch. The v1 target: FFN + norms
-+ lm_head on GPU, attention + GDN sublayers host-bridged (the GPU attention
-stack has no qwen35 quirks — qk-norm / fused q-gate / partial rope — and
-Bonsai 27B needs native upstream-Q2_0 GPU kernels to fit VRAM). Full plan +
-blocker list in docs/status/current.md (2026-11-29 entry).
+**GPU support (branch gdn-gpu, 2026-11-29 rounds 1-2 — IN FLIGHT, not on
+main)**: `forward_hybrid` (attention + GDN sublayers host-bridged via
+`engine/src/deltanet_host.rs`, FFN + lm_head on GPU with the bit-exact
+FWHT transform hooked into the gemms) is BUILT and prefill-validated
+(64-token probe logits match the CPU); the m=1 decode step has an
+isolated open bug (GPU ppl 644.74 vs CPU 14.4452 — see the 2026-11-29b
+status entry). ROUND 2 ALSO FOUND AND FIXED A MAIN REGRESSION: the MLA
+merge (215aa58) shadowed the Bonsai tied-lm_head fold — every tied-output
+Bonsai model's CPU ppl was broken on main (16.70 -> 665904); the fix is on
+the branch and validated at 1.00003 vs llama.cpp CUDA. MERGE THE BRANCH
+(or cherry-pick the lm_head-chain fix) BEFORE any Bonsai CPU gates.
+Bonsai 27B GPU additionally needs native upstream-Q2_0 kernels (f32 does
+not fit 32GB).
 
 ## Conventions
 

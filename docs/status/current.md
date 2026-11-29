@@ -1957,6 +1957,88 @@ composition-invariance note); not measured here.
 
 ## Latest session status
 
+## Latest session status
+
+**STATUS 2026-11-29b (gdn-gpu round 2, branch gdn-gpu — THE BIG ONE FOUND:
+a MAIN REGRESSION that broke every tied-output Bonsai model's CPU ppl, found
+and FIXED via the GPU gate attempt (Bonsai 4B CPU ppl restored to 14.4452 vs
+llama.cpp CUDA 14.4448 = 1.00003); the hybrid GPU path is BUILT and
+prefill-validated, but the m=1 DECODE step has a real, isolated bug — the
+GPU ppl gate HONESTLY FAILS at 644.74 (44.6x) with the culprit localized to
+the GDN state path at specific layers):**
+
+- (1) THE MAIN REGRESSION (fix committed, needs urgent merge or cherry-pick
+  to main): the MLA round (215aa58, merged 2026-11-29) added deepseek2
+  embed-tied arms to the forward_quantized lm_head chain BEFORE the Bonsai
+  f32-tied arm -- silently dropping the prism.hadamard fold transform for
+  every tied-output Bonsai model. Bonsai 2 4B CPU ppl: 16.70 -> 665904
+  (2 chunks). Found because the GPU ppl gate refused to pass; bisected
+  good=5e21f2f (qwen38-hybrid) / bad=fb5dea5, first bad = 215aa58; the
+  mechanism confirmed by arm instrumentation (q38 takes "f32-tied" with
+  rt.prepare, the broken tree takes "embed-typed" without). FIX: the
+  lm_head-specific f32-tied arm now precedes the embed-tied fallbacks
+  (deepseek2 unaffected -- no output.weight in its GGUFs). VALIDATED: the
+  fixed CPU 32-chunk ppl on Bonsai 2 4B = **14.4452 vs llama.cpp CUDA
+  (-ngl 99) 14.4448 = 1.00003** (the 2026-11-28 recorded 16.12/16.13 pair
+  was measured against the older llama build; the current tree gives 14.44
+  for both). NOTE: the recorded CPU gates of the OTHER tied-output models
+  (Bonsai 27B etc.) were run BEFORE the MLA merge -- main is currently
+  broken for all of them.
+- (2) THE HYBRID GPU PATH (forward_hybrid, all on the branch): embeddings +
+  attention + GDN sublayers on the HOST (engine/src/deltanet_host.rs --
+  attn_sublayer with the qwen35 quirks: fused Q+sigmoid-gate, QK-norm,
+  partial split-half rope; gdn_sublayer = the validated CPU op sequence,
+  now chunk-vs-sequential-tested), FFN + final norm + lm_head on the GPU
+  (rmsnorm / gemm / silu / pad / down / residual, with the round-1
+  bit-exact FWHT transform hooked into gemm_any_d2d_slot + lm_head_gemm +
+  gemm_d2d). Wiring: hybrid models skip the attention-weight uploads
+  (host-resident), free only the mlp/lm_head CPU tensors
+  (free_gpu_uploaded_with_pred), skip the VRAM-quarter KV pool;
+  InferenceModel forward/forward_with_kv/forward_greedy route hybrids to
+  forward_hybrid; gm.forward/forward_greedy/forward_batch_decode*/eagle
+  assert against hybrids (v1: single-session, no graphs/batch/spec).
+- (3) GPU-PATH BUGS FOUND AND FIXED ALONG THE WAY (all probe-verified on
+  Bonsai 2 4B, 64-token probe logits now match the fixed CPU to 0.4%):
+  (a) dequantize_to_f32 lacked the upstream-Q2_0 arm (the GPU f32-dequant
+  upload needs it); (b) the cutile launch grid follows the OUTPUT
+  partition's tile count -- an oversized reused scratch buffer inflated
+  the grid past the input extent (per-n scratch cache in CutileHadamard);
+  (c) the hd transform result is a reshape VIEW whose partition-stride
+  metadata is MISREAD by the m=1 coalesced GEMV (the same hazard
+  documented in forward_gemv_coalesced_d2d itself) -- hd_prepare now
+  materializes a clean D2D copy; (d) rmsnorm_fused consumes rank-1
+  tensors (rank-1 uploads in forward_hybrid); (e) the m=1 lm_head routes
+  through the prefill-class GEMM.
+- (4) THE PREFILL IS VALIDATED: the 64-token probe logits match the fixed
+  CPU (same top-5, 0.4% band); the per-layer hidden ladder matches
+  (maxdiff 0.002..0.016 over 32 layers, the Q8-vs-f32 activation class --
+  confirmed benign by the new TEMPURA_QMM_F32=1 CPU bisect: f32-class CPU
+  ppl 8.889 vs Q8-class 8.907 at CTX=68).
+- (5) THE OPEN BUG (the gate's blocker): the m=1 DECODE step. GPU ppl:
+  644.74 vs CPU 14.4452 (44.6x, 0 NaN, 32 chunks). Signature (per-layer
+  dumps of the last decode forward, CTX=68): the hidden ENTERING every
+  layer matches to 0.03-0.1%... until L4: input matches 0.085% but L4's
+  output is 22% off (L0-L3 tight, GDN layers included). The f32-class CPU
+  test rules out numerics-class chaos -- a structural m=1 bug around the
+  GDN STATE at specific layers. NEXT STEP (wired, one GPU window): the
+  TEMPURA_DUMP_LAYERS deltanet-state dumps now exist on BOTH paths
+  (/tmp/tempura_{cpu,hybrid}_dnstate{idx}.bin) -- diff dn-state 3 (= layer
+  4) after a CTX=68 run to see whether the state itself diverges (state
+  update path) or only its amplification (sublayer read path). The
+  suspect list: the conv-state history across the prefill->decode
+  boundary, or the recurrent state slot mapping. Debugging was
+  GPU-starved late in the round (the gemma-4 agent's compute-sanitizer
+  racecheck held the GPU for hours; one run OOM'd against it).
+- (6) TOOLING LANDED (all env-gated): TEMPURA_TRACE_CMP stage ladder +
+  per-layer hidden dumps + deltanet-state dumps on both paths;
+  TEMPURA_DEBUG_HD (hd call shapes); TEMPURA_QMM_F32=1 (CPU numerics-class
+  bisect); the round-1 GPU FWHT probe (bit-exact). The full-gate watcher
+  script pattern (/tmp/gdn_gate_watcher.sh on fishtank) ran the 32-chunk
+  gate automatically when the GPU freed.
+- (7) SUITES: engine 265 + kernels 591 local PASS; the cutile-gated
+  kernels tests PASS on fishtank (incl. the hadamard probe). The standing
+  battery on the final tree: NOT yet run (blocked on the decode fix).
+
 **STATUS 2026-11-29 (gdn-gpu round 1, branch gdn-gpu — the hybrid-on-GPU
 campaign opened: the GPU FWHT kernel for prism.hadamard landed PROBE-GATED
 BIT-EXACT, the host GDN sublayer extracted + validated (and it caught a
