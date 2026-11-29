@@ -1651,10 +1651,24 @@ where
                   m: usize,
                   n: usize,
                   k: usize| {
+            use tempura_kernels::ggml::GgmlType as GT;
             if let Some((dtype, bytes)) = qw.get_typed(name) {
                 tempura_kernels::ggml::mul_mat::mul_mat_q(dtype, bytes, a, out, m, n, k);
             } else if let Some(w) = qw.get_f32(name) {
                 self.pipeline.matmul_bt(a, w, out, m, n, k).unwrap();
+            } else if let Some(bytes) = qw.get_q4k(name) {
+                // mmap'd Q4_K (the loader leaves big tensors in the map)
+                tempura_kernels::ggml::mul_mat::mul_mat_q(GT::Q4K, bytes, a, out, m, n, k);
+            } else if let Some(bytes) = qw.get_q6k(name) {
+                tempura_kernels::ggml::mul_mat::mul_mat_q(GT::Q6K, bytes, a, out, m, n, k);
+            } else if let Some(f16_bytes) = qw.get_f16(name) {
+                let w: Vec<f32> = (0..n * k)
+                    .map(|i| {
+                        let b = u16::from_le_bytes([f16_bytes[i * 2], f16_bytes[i * 2 + 1]]);
+                        crate::gguf_loader::f16_to_f32(b)
+                    })
+                    .collect();
+                self.pipeline.matmul_bt(a, &w, out, m, n, k).unwrap();
             } else {
                 panic!("gemma4: missing tensor {name}");
             }
