@@ -6723,7 +6723,8 @@ impl CutileGpuModel {
                     // see the struct doc for the multi-window aliasing bug
                     // this avoids), reused across groups stream-ordered and
                     // re-quantized when the generation mismatches.
-                    let share = self.quant_share_active.get();
+                    let share = self.quant_share_active.get()
+                        && std::env::var("TEMPURA_NO_QUANT_SHARE").as_deref() != Ok("1");
                     let (qs_use, ds_use) = if share {
                         let key = (
                             a.device_pointer().cu_deviceptr() as usize,
@@ -6731,15 +6732,27 @@ impl CutileGpuModel {
                             k,
                         );
                         let gen = self.quant_share_gen.get();
+                        let dbg_qs = std::env::var("TEMPURA_DEBUG_QUANT_SHARE").is_ok();
                         let mut cache = self.quant_share_cache.borrow_mut();
                         let entry = cache
                             .entry(key)
-                            .or_insert_with(|| QuantShareEntry::new(rows, k, &stream));
+                            .or_insert_with(|| {
+                                if dbg_qs {
+                                    eprintln!("[qshare] ALLOC key={key:?} rows={rows} k={k}");
+                                }
+                                QuantShareEntry::new(rows, k, &stream)
+                            });
                         if entry.qs.size() < rows * k / 4 || entry.ds.size() < rows * k.div_ceil(32)
                         {
+                            if dbg_qs {
+                                eprintln!("[qshare] GROW key={key:?} rows={rows}");
+                            }
                             entry.grow(rows, k, &stream);
                         }
                         if entry.gen != gen {
+                            if dbg_qs {
+                                eprintln!("[qshare] MISS key={key:?} gen={gen} rows={rows} {weight_name}");
+                            }
                             oxide
                                 .quantize_q8_1_window(a, row, &entry.qs, &entry.ds, rows, k)
                                 .unwrap_or_else(|e| {

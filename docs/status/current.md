@@ -5,6 +5,77 @@ Archive completed items to docs/history/.
 
 ## Latest session status
 
+**STATUS 2026-11-28 (prefill differential round vs llama.cpp's CURRENT
+checkout — fresh cuda-oxide re-validated with the baseline UNMOVED, the
+current-checkout differential table rebuilt (their tree got FASTER:
+10077 tok/s pp128 at 786da859), THREE landed deltas taking exact-mode
+prefill 7959 -> ~8400 tok/s pp128 ALL BYTE-IDENTICAL (logits
+fingerprint 170452491303490 unchanged through every step), the two
+measured washes recorded honestly, and the remaining gap precisely
+attributed — attention is now the dominant delta and needs a
+tensor-core FA class, not tuning): (1) THE CUDA-OXIDE RE-VALIDATION
+(the fresh-pull gate the round opened with): both hosts' backends
+rebuilt from b9e9c240c (the Nov-10 .so was stale vs 18 codegen commits
+incl. #[verify], 64-bit pointer opt-in, ptx_asm 256 inputs), all oxide
+PTX crates rebuilt, probes PASS (q4k 448 arms, q6k), bench-real-model
+exact 7959 tok/s pp128 / decode 217 with fingerprint 170452491303490
+EXACTLY the standing baseline -- the update moved NOTHING; no
+stale-symbol or lease-protocol regression. llama.cpp rebuilt from the
+NEW ggml-org checkout (786da859; the fishtank binary was a stale Sept
+build) and re-measured: 10077 +/- 260 tok/s pp128 (the 418f905 record
+was 9752; cold-clock first runs read ~9300 +/- 1556 -- always re-run at
+boosted clocks). (2) THE NEW DIFFERENTIAL TABLE (nsys, per 128-token
+step, llama / ours-after): Q4K GEMMs 8.49 (incl. fixups) / 9.04; Q6K
+1.92 / 2.01+0.07 reduce; flash attn 0.66 (flash_attn_ext_f16 mma) /
+1.39 (paged f32); quantize 0.35 / 0.28 (WE WIN -- was 0.79);
+lm_head-last-row 0.26 (mul_mat_vec_q) / 0.41 (kpar8_db); silu 0.24 /
+0.16 (we win); norms 0.21 / 0.21; add 0.16 / 0.16; rope 0.17 / 0.26.
+GPU totals ~12.5 vs ~14.6 ms/step. (3) LANDED, all byte-identical:
+(a) SHARED-QUANTIZE GROUPS -- q/k/v and gate/up project the same
+activation but each mmq wrapper quantized it independently (7 Q8_1
+launches/layer where 4 suffice); the prefill loop now brackets the two
+groups with a flag and the Mmq arm replays a cache keyed (activation
+ptr, row window, k) through new _prequant host entries
+(forward_mmq{,_split}_batch_d2d_rows_prequant in
+oxide_q4k_gemv_host.rs); scoped by the flag so no other call site can
+hit it. 7959 -> 8106. (b) THE QUANTIZE KERNEL REWRITE
+(tools/oxide-gemv-q4k/src/main.rs): 8 lanes per 32-element block, each
+lane owning 4 consecutive elements and packing its u32 entirely in
+registers (the old 1-elem/lane layout spent 3 cross-lane pack shuffles
++ a 32-lane rowsum butterfly per block; host grid: 4 blocks/warp);
+per-element arithmetic, layouts, and the ds rowsum stash UNCHANGED.
+8106 -> 8239; quantize 0.79 -> ~0.28 ms/step -- we now BEAT llama's
+0.35 on the row that was 2.3x against us. (c) PREFILL ATTENTION BR=4
+(cutile_flash_attention.rs prefill_attention_device_paged, f32 path):
+BR sweep 4/8/16/32/64 = 8294 / 8365-8372 / 8074-8283 / 8187 / 7367
+tok/s. DEFAULT 4: at BR=4 the QK dot's f32 reduction order matches
+BR=16's -- the fingerprint is BYTE-IDENTICAL -- while BR=8 is ~1%
+faster but a sum-order class change (stays opt-in via
+TEMPURA_PAGED_BR=4|8|16|32|64). 8239 -> ~8400. (4) THE WASHES
+(measured, recorded, kept opt-in): lm_head last-row via q6k mmq at m=1
+(n=128256 -> 1002 CTAs) MATCHES the kpar8_db GEMV's ~0.41 ms end-to-
+end -- the per-CTA cp.async staging chain does not amortize over one
+token; TEMPURA_LM_HEAD_MMQ=1 opts in. The q6k GEMV variant bisect
+(TEMPURA_Q6K_KPAR=db|mbar|kpar) found no variant faster than db at
+the lm_head shape (mbar 8071, old kpar 8187 w/ decode 214). The
+prefill CUDA graph on cuda-oxide v0.6 still produces no output
+(TEMPURA_PREFILL_GRAPH=1 probe -- left disabled, as documented).
+(5) WHAT REMAINS (the honest attribution, per-step): attention 0.73 ms
+(0.63 after BR=4) -- llama's flash_attn_ext_f16 is an mma
+tensor-core FMHA; our paged kernel is a scalar-tile flash with block-
+table indirection (L2-resident at pp128 -- compute/latency-bound, NOT
+bandwidth: f16 pools would not help at short ctx). Closing it needs
+an mma FA kernel behind the paged interface (the block-table
+indirection must survive -- the pool depends on it), the recorded
+follow-up. Q4K GEMMs 0.55 ms -- llama's mul_mat_q FUSES the GLU
+(silu) into the GEMM epilogue (ggml_glu_op template param); our
+recorded estimate 0.6-0.9 ms for that restructure stands with its
+negative adjacent prior. lm_head 0.15 (their mul_mat_vec_q hits 1.63
+TB/s vs our db 1.05 at kb=16). rope 0.09. Host-side ~5% (8400
+measured vs ~8700 GPU-sum ceiling; the eager prefill loop's ~800
+launches/chunk). vs the CURRENT checkout (10077) we now stand at
+~0.83x. (6) GATES: [TO FILL -- battery results].**
+
 **STATUS 2026-11-27 (EAGLE-3 verify-cost round — the wall DECOMPOSED and
 it is NOT what the recorded follow-ups assumed: the verify already
 replays a CUDA graph, the "~13+2m ms no-graph batch-path fixed cost"
