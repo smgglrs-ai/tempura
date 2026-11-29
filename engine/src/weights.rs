@@ -862,28 +862,36 @@ impl QuantizedWeights {
     /// (the mmap itself is kept alive for any remaining CPU-resident slices).
     pub fn free_gpu_uploaded(&mut self, keep_keys: &[&str]) {
         let keep: std::collections::HashSet<&str> = keep_keys.iter().copied().collect();
+        self.free_gpu_uploaded_with_pred(|name| keep.contains(name));
+    }
 
-        self.q4k_tensors.retain(|k, _| keep.contains(k.as_str()));
-        self.q6k_tensors.retain(|k, _| keep.contains(k.as_str()));
-        self.tq2_tensors.retain(|k, _| keep.contains(k.as_str()));
-        self.i2s_tensors.retain(|k, _| keep.contains(k.as_str()));
-        self.tl2_tensors.retain(|k, _| keep.contains(k.as_str()));
-        self.f16_tensors.retain(|k, _| keep.contains(k.as_str()));
-        self.f32_tensors.retain(|k, _| keep.contains(k.as_str()));
-        self.typed_tensors.retain(|k, _| keep.contains(k.as_str()));
-        self.bf16_vecs.retain(|k, _| keep.contains(k.as_str()));
-        self.mmap_i2s.retain(|k, _| keep.contains(k.as_str()));
-        self.mmap_f16.retain(|k, _| keep.contains(k.as_str()));
-        self.mmap_q4k.retain(|k, _| keep.contains(k.as_str()));
-        self.mmap_q6k.retain(|k, _| keep.contains(k.as_str()));
-        self.mmap_q2.retain(|k, _| keep.contains(k.as_str()));
-        self.q2_i2s.retain(|k, _| keep.contains(k.as_str()));
-        self.q2x4.retain(|k, _| keep.contains(k.as_str()));
-        self.q2_tiled.retain(|k, _| keep.contains(k.as_str()));
+    /// Retain-only free (the predicate form of [`Self::free_gpu_uploaded`]):
+    /// drops every tensor whose name FAILS `keep`. The hybrid GPU path uses
+    /// this to free only the uploaded FFN/lm_head tensors while keeping the
+    /// host-bridged attention (`self_attn`) and GDN (`ssm`) weights plus
+    /// every norm/bias CPU-resident.
+    pub fn free_gpu_uploaded_with_pred(&mut self, keep: impl Fn(&str) -> bool) {
+        self.q4k_tensors.retain(|k, _| keep(k));
+        self.q6k_tensors.retain(|k, _| keep(k));
+        self.tq2_tensors.retain(|k, _| keep(k));
+        self.i2s_tensors.retain(|k, _| keep(k));
+        self.tl2_tensors.retain(|k, _| keep(k));
+        self.f16_tensors.retain(|k, _| keep(k));
+        self.f32_tensors.retain(|k, _| keep(k));
+        self.typed_tensors.retain(|k, _| keep(k));
+        self.bf16_vecs.retain(|k, _| keep(k));
+        self.mmap_i2s.retain(|k, _| keep(k));
+        self.mmap_f16.retain(|k, _| keep(k));
+        self.mmap_q4k.retain(|k, _| keep(k));
+        self.mmap_q6k.retain(|k, _| keep(k));
+        self.mmap_q2.retain(|k, _| keep(k));
+        self.q2_i2s.retain(|k, _| keep(k));
+        self.q2x4.retain(|k, _| keep(k));
+        self.q2_tiled.retain(|k, _| keep(k));
         self.q2_row_corrections
-            .retain(|k, _| keep.contains(k.as_str()));
-        self.q4k_repacked.retain(|k, _| keep.contains(k.as_str()));
-        self.q6k_repacked.retain(|k, _| keep.contains(k.as_str()));
+            .retain(|k, _| keep(k));
+        self.q4k_repacked.retain(|k, _| keep(k));
+        self.q6k_repacked.retain(|k, _| keep(k));
     }
 
     pub fn embed_token(&self, token_id: u32, hidden_size: usize, output: &mut [f32]) {

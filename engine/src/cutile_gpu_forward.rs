@@ -2382,13 +2382,21 @@ impl CutileGpuModel {
         for layer in 0..config.num_layers {
             let p = format!("model.layers.{layer}");
 
-            // Q / K / V projections: [q_dim/kv_dim, h]
-            try_proj(format!("{p}.self_attn.q_proj.weight"), q_dim, h)?;
-            try_proj(format!("{p}.self_attn.k_proj.weight"), kv_dim, h)?;
-            try_proj(format!("{p}.self_attn.v_proj.weight"), kv_dim, h)?;
+            // Hybrid (v1): the attention sublayers run on the HOST — their
+            // Q/K/V/O weights stay CPU/mmap-resident (NOT uploaded, NOT
+            // freed; see the keep-list in CutileInferenceWrapper::
+            // load_quantized). The GPU carries the FFNs + lm_head only.
+            let attn_on_gpu = config.layer_kinds.is_none();
 
-            // O projection: [h, q_dim]
-            try_proj(format!("{p}.self_attn.o_proj.weight"), h, q_dim)?;
+            // Q / K / V projections: [q_dim/kv_dim, h]
+            if attn_on_gpu {
+                try_proj(format!("{p}.self_attn.q_proj.weight"), q_dim, h)?;
+                try_proj(format!("{p}.self_attn.k_proj.weight"), kv_dim, h)?;
+                try_proj(format!("{p}.self_attn.v_proj.weight"), kv_dim, h)?;
+
+                // O projection: [h, q_dim]
+                try_proj(format!("{p}.self_attn.o_proj.weight"), h, q_dim)?;
+            }
 
             // FFN projections: gate/up [inter, h], down [h, inter]
             try_proj(format!("{p}.mlp.gate_proj.weight"), inter, h)?;
@@ -2398,15 +2406,20 @@ impl CutileGpuModel {
             // MXFP4 tiled upload: dequant Q4K -> f32 -> MXFP4 tiled format for sm_120a.
             // Best-effort; silently skips if shape is incompatible or Q4K data absent.
             if !mxfp4_tiling_disabled {
-                for (wname, n_dim, k_dim) in [
-                    (format!("{p}.self_attn.q_proj.weight"), q_dim, h),
-                    (format!("{p}.self_attn.k_proj.weight"), kv_dim, h),
-                    (format!("{p}.self_attn.v_proj.weight"), kv_dim, h),
-                    (format!("{p}.self_attn.o_proj.weight"), h, q_dim),
+                let mut mxfp4_candidates: Vec<(String, usize, usize)> = vec![
                     (format!("{p}.mlp.gate_proj.weight"), inter, h),
                     (format!("{p}.mlp.up_proj.weight"), inter, h),
                     (format!("{p}.mlp.down_proj.weight"), h, inter),
-                ] {
+                ];
+                if attn_on_gpu {
+                    mxfp4_candidates.extend([
+                        (format!("{p}.self_attn.q_proj.weight"), q_dim, h),
+                        (format!("{p}.self_attn.k_proj.weight"), kv_dim, h),
+                        (format!("{p}.self_attn.v_proj.weight"), kv_dim, h),
+                        (format!("{p}.self_attn.o_proj.weight"), h, q_dim),
+                    ]);
+                }
+                for (wname, n_dim, k_dim) in mxfp4_candidates {
                     // Try Q4K first (quantized GGUF), then BF16 (full-precision
                     // GGUF), then Q6K (lossy double-quantization -- see
                     // maybe_upload_mxfp4_tiled_from_q6k; Q4_K_M down_proj).
@@ -3531,8 +3544,13 @@ impl CutileGpuModel {
     /// thread; cuda-oxide ops bind internally, but a bare cuMemGetInfo_v2
     /// from a thread that never built the context (the engine thread)
     /// fails with rc=201 (INVALID_CONTEXT) and pool sizing sees 0 free.
-    pub fn free_vram_bytes(&self) -> usize {
-        let device = self.matmul.stream().context().device();
+    /// Whether this model is a hybrid (attention + DeltaNet) build routed
+    /// through [`Self::forward_hybrid`] (v1: host-bridged attention/GDN).
+    pub fn is_hybrid(&self) -> bool {
+        self.is_hybrid
+    }
+
+    pub fn free_vram_bytes(&self) -> usize {        let device = self.matmul.stream().context().device();
         let _ = device.primary_context().and_then(|c| c.bind_to_thread());
         let mut free: usize = 0;
         let mut total: usize = 0;
@@ -4554,6 +4572,16 @@ impl CutileGpuModel {
     /// download logits from SLOT_LOGITS after the launch and must keep
     /// finding them there.
     fn lm_head_gemm(&self, a: &Arc<Tensor<f32>>, m: usize, slot: usize) -> Arc<Tensor<f32>> {
+        // prism.hadamard: the (possibly tied, v2-folded) lm_head reads the
+        // folded basis -- transform the input rows first (no-op without a
+        // runtime; see hd_prepare).
+        let a_hd;
+        let a = if self.hadamard.is_some() {
+            a_hd = self.hd_prepare(a, "lm_head.weight", m);
+            &a_hd
+        } else {
+            a
+        };
         if self.device_weights.contains_key("lm_head.weight") {
             if m == 1 {
                 return self.gemm_d2d_slot(a, "lm_head.weight", 1, slot);
@@ -6880,6 +6908,17 @@ impl CutileGpuModel {
         m: usize,
         slot: usize,
     ) -> Arc<Tensor<f32>> {
+        // prism.hadamard (Bonsai 2 folded weights): transform the activation
+        // into the folded basis before the GEMM -- device-side twin of the
+        // CPU qmm's rt.prepare (bit-equal transform, probe-gated). No-op
+        // without a runtime (every non-Bonsai model).
+        let a_hd;
+        let a = if self.hadamard.is_some() {
+            a_hd = self.hd_prepare(a, weight_name, m);
+            &a_hd
+        } else {
+            a
+        };
         // -- Decode (m == 1): on-GPU dequant GEMV with pre-allocated scratch ---
         // TEMPURA_DECODE_F32_GEMV=1 bisects the quantized GEMVs off: the step
         // runs through the exact f32 host-dequant GEMM (prefill-style) instead.
@@ -8498,6 +8537,10 @@ impl CutileGpuModel {
         qweights: &QuantizedWeights,
         gpu_kv_cache: &mut CutileKvCache,
     ) -> Option<u32> {
+        assert!(
+            !self.is_hybrid,
+            "hybrid models must route through forward_hybrid (host-bridged layers)"
+        );
         let cfg = &self.config;
         let h = cfg.hidden_size;
         if token_ids.len() != 1
@@ -8547,6 +8590,261 @@ impl CutileGpuModel {
         Some(packed[0])
     }
 
+    /// prism.hadamard device-side prepare (the GPU twin of the CPU
+    /// `HadamardRuntime::prepare`): signs + blockwise FWHT + 1/sqrt(B) over
+    /// the activation rows feeding a FOLDED weight. Returns a clone when the
+    /// weight is not folded (or no runtime is loaded).
+    ///
+    /// The transform runs over the activation's FULL row width (h_pad /
+    /// inter_pad / the compact inter): H is block-diagonal with block B, the
+    /// pad tail is zero, and the padded weight columns are zero, so values in
+    /// [0, k) are exact -- the tail blocks transform zeros among themselves.
+    /// Signs are defined on [0, k) and padded with +1 beyond.
+    fn hd_prepare(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        weight_name: &str,
+        m: usize,
+    ) -> Arc<Tensor<f32>> {
+        let rt = self.hadamard.as_ref().expect("hd_prepare: no runtime");
+        if !rt.is_folded(weight_name) || !rt.knob_keep(weight_name) {
+            return a.clone();
+        }
+        assert!(
+            !weight_name.ends_with(".ssm.out_proj.weight"),
+            "hd_prepare: the GDN v-permuted out_proj runs through the host bridge, \
+             not the GPU gemm path ({weight_name})"
+        );
+        let shape = a.shape();
+        let (mm, w) = if shape.len() >= 2 {
+            (shape[0] as usize, shape[1] as usize)
+        } else {
+            (1, shape[0] as usize)
+        };
+        assert_eq!(
+            mm, m,
+            "hd_prepare: activation rows {mm} != gemm m {m} ({weight_name})"
+        );
+        // The signs key is the weight's true input width k (CPU semantics);
+        // the transform width is the activation's row width w >= k.
+        let k = self
+            .device_weights
+            .get(weight_name)
+            .map(|d| d.k_raw)
+            .or_else(|| {
+                self.device_weights_q4k
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+            })
+            .or_else(|| {
+                self.device_weights_q6k
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .unwrap_or(w);
+        assert!(
+            w >= k && w % rt.block_size == 0 && k % rt.block_size == 0,
+            "hd_prepare: {weight_name} k={k} w={w} block={}",
+            rt.block_size
+        );
+
+        // Cached padded sign tensor per (k, w).
+        let signs: Arc<Tensor<f32>> = {
+            let mut cache = self.hd_signs.borrow_mut();
+            cache
+                .entry((k, w))
+                .or_insert_with(|| {
+                    let base = rt.signs.get(&k).expect("hd_prepare: missing signs vector");
+                    let mut full = vec![1.0f32; w];
+                    full[..k].copy_from_slice(base);
+                    let t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(full))
+                        .sync_on(self.matmul.stream())
+                        .expect("hd_prepare: signs upload failed")
+                        .into();
+                    t
+                })
+                .clone()
+        };
+
+        self.hd
+            .borrow_mut()
+            .transform(self.matmul.stream(), a, m, w, &signs, rt.block_size)
+            .expect("hd_prepare: GPU hadamard transform failed")
+    }
+
+    /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN
+    /// sublayers run on the HOST (the validated CPU op sequence -- the GPU
+    /// attention stack has no qwen35 quirks and the GDN GPU kernel is future
+    /// work), FFN sublayers + final norm + lm_head run on the GPU with the
+    /// prism.hadamard folded-basis transform hooked into the GEMMs. The KV
+    /// cache and DeltaNet state live in the caller's `session` (CPU), so
+    /// this path is single-session and CUDA-graph-free.
+    ///
+    /// Same contract as [`Self::forward`]: returns the LAST token's logits.
+    pub fn forward_hybrid(
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qw: &QuantizedWeights,
+        session: &mut crate::session::InferenceSession,
+    ) -> Vec<f32> {
+        use crate::deltanet_host::{attn_sublayer, gdn_sublayer};
+
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let seq_len = token_ids.len();
+        let stream = self.matmul.stream();
+        assert!(
+            self.is_hybrid,
+            "forward_hybrid on a non-hybrid model"
+        );
+        assert_eq!(
+            cfg.n_experts, 0,
+            "forward_hybrid: MoE hybrids unsupported (v1)"
+        );
+        assert_eq!(
+            cfg.hidden_act,
+            crate::config::HiddenAct::SiluGate,
+            "forward_hybrid: non-SiluGate FFN unsupported (v1)"
+        );
+
+        let positions: Vec<u32> = (position..position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+
+        // -- embeddings (host; the latent table inverse runs inside) --------
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        if cfg.embedding_scale {
+            let scale = (h as f32).sqrt();
+            for v in &mut hidden {
+                *v *= scale;
+            }
+        }
+
+        let mut dn_layer_idx = 0usize;
+        for layer in 0..cfg.num_layers {
+            let kind = cfg.layer_kinds.as_ref().unwrap()[layer];
+            let prefix = format!("model.layers.{layer}");
+
+            // -- host sublayer (attention or GDN) ----------------------------
+            let mut sub_out = vec![0.0f32; seq_len * h];
+            match kind {
+                crate::config::LayerKind::DeltaNet => {
+                    let dn_state = session
+                        .deltanet_state
+                        .as_mut()
+                        .expect("forward_hybrid: session missing DeltaNet state");
+                    gdn_sublayer(
+                        qw,
+                        cfg,
+                        layer,
+                        dn_layer_idx,
+                        &hidden,
+                        seq_len,
+                        dn_state,
+                        &mut sub_out,
+                    );
+                    dn_layer_idx += 1;
+                }
+                crate::config::LayerKind::Attention => {
+                    attn_sublayer(qw, cfg, layer, &hidden, seq_len, &positions, session, &mut sub_out);
+                }
+            }
+            for i in 0..seq_len * h {
+                hidden[i] += sub_out[i];
+            }
+
+            // -- FFN on the GPU ------------------------------------------------
+            let hidden_dev = self.to_device_padded(&hidden, seq_len, h, self.h_pad);
+            let post_ln_w_dev = self
+                .norm_weights
+                .get(&format!("{prefix}.post_attention_layernorm.weight"))
+                .expect("forward_hybrid: post_attention_layernorm weight not pre-uploaded");
+            let normed2_dev = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    hidden_dev.clone(),
+                    post_ln_w_dev,
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    cfg.layer_norm_eps,
+                    &mut self.prefill_post_attn_norm_scratch.borrow_mut(),
+                )
+                .expect("forward_hybrid: post-attention RMSNorm failed");
+
+            let gate_dev = self.gemm_any_d2d_slot(
+                &normed2_dev,
+                &format!("{prefix}.mlp.gate_proj.weight"),
+                seq_len,
+                SLOT_GATE,
+            );
+            let up_dev = self.gemm_any_d2d_slot(
+                &normed2_dev,
+                &format!("{prefix}.mlp.up_proj.weight"),
+                seq_len,
+                SLOT_UP,
+            );
+            let silu_dev = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(
+                    &gate_dev,
+                    &up_dev,
+                    seq_len,
+                    inter,
+                    &mut self.prefill_silu_scratch.borrow_mut(),
+                    stream,
+                )
+                .expect("forward_hybrid: GPU SiLU-mul failed");
+            // Pad [m, inter] -> [m, inter_pad] for the f32 down GEMM
+            // (free reshape when inter is a power of two).
+            let silu_padded =
+                self.pad_rows_device(&silu_dev, inter, self.inter_pad, seq_len, &self.down_pad_scratch);
+            let down_dev = self.gemm_any_d2d_slot(
+                &silu_padded,
+                &format!("{prefix}.mlp.down_proj.weight"),
+                seq_len,
+                SLOT_DOWN,
+            );
+
+            // -- residual add (host) ------------------------------------------
+            let down_host = self.download_device_tensor(&down_dev);
+            assert_eq!(down_host.len(), seq_len * h, "forward_hybrid: down_proj");
+            for i in 0..seq_len * h {
+                hidden[i] += down_host[i];
+            }
+        }
+
+        // -- final norm + lm_head (GPU) on the LAST row ------------------------
+        let mut last = vec![0.0f32; h];
+        last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);
+        let last_dev = self.to_device_padded(&last, 1, h, self.h_pad);
+        let final_w_dev = self
+            .norm_weights
+            .get("model.norm.weight")
+            .expect("forward_hybrid: model.norm weight not pre-uploaded");
+        let normed_last = self
+            .cutile_rmsnorm
+            .forward_device_fused_scratch(
+                stream,
+                last_dev,
+                final_w_dev,
+                1,
+                h,
+                self.h_pad,
+                cfg.layer_norm_eps,
+                &mut self.final_norm_scratch.borrow_mut(),
+            )
+            .expect("forward_hybrid: final RMSNorm failed");
+        let logits_dev = self.lm_head_gemm(&normed_last, 1, SLOT_LOGITS);
+        self.download_logits(&logits_dev)
+    }
+
     pub fn forward(
         &self,
         position: usize,
@@ -8554,6 +8852,10 @@ impl CutileGpuModel {
         qweights: &QuantizedWeights,
         gpu_kv_cache: &mut CutileKvCache,
     ) -> Vec<f32> {
+        assert!(
+            !self.is_hybrid,
+            "hybrid models must route through forward_hybrid (host-bridged layers)"
+        );
         let cfg = &self.config;
         let h = cfg.hidden_size;
         let n_heads = cfg.num_attention_heads;
@@ -12496,6 +12798,11 @@ impl CutileGpuModel {
         qweights: &QuantizedWeights,
         kv_caches: &mut [CutileKvCache],
     ) -> Vec<Vec<f32>> {
+        assert!(
+            !self.is_hybrid,
+            "hybrid models: batch decode is v1-unsupported (host-bridged attention/GDN, \
+             single-session forward_hybrid only)"
+        );
         let out = self.forward_batch_decode_greedy(
             token_ids,
             positions,
@@ -12526,6 +12833,11 @@ impl CutileGpuModel {
         kv_caches: &mut [CutileKvCache],
         greedy: &[bool],
     ) -> Vec<crate::model::BatchDecodeOutput> {
+        assert!(
+            !self.is_hybrid,
+            "hybrid models: batch decode is v1-unsupported (host-bridged attention/GDN, \
+             single-session forward_hybrid only)"
+        );
         assert_eq!(token_ids.len(), kv_caches.len());
         assert_eq!(positions.len(), kv_caches.len());
         assert_eq!(greedy.len(), token_ids.len());
@@ -13907,6 +14219,9 @@ impl CutileGpuModel {
     /// Must be called BEFORE serving (allocates the tap buffers the decode
     /// graphs capture references to).
     pub fn eagle_upload(&mut self, w: crate::eagle::Eagle3Weights) -> Result<(), String> {
+        if self.is_hybrid {
+            return Err("eagle: hybrid models are v1-unsupported (host-bridged layers are not capturable)".into());
+        }
         if self.eagle.is_some() {
             return Err("eagle: head already loaded".into());
         }

@@ -76,7 +76,7 @@ fn q2_preq_into(a: &[f32], q8: &mut [i8], scales: &mut [f32], asum: &mut [i32], 
     }
 }
 
-fn apply_head_rmsnorm(
+pub(crate) fn apply_head_rmsnorm(
     x: &mut [f32],
     weight: &[f32],
     seq_len: usize,
@@ -663,7 +663,7 @@ pub struct TopLogprob {
     pub logprob: f32,
 }
 
-fn argmax(logits: &[f32]) -> u32 {
+pub(crate) fn argmax(logits: &[f32]) -> u32 {
     logits
         .iter()
         .enumerate()
@@ -12139,7 +12139,13 @@ impl CutileInferenceWrapper {
                 // rest), at least the old 4096-token default, at most
                 // max_seq_len.  TEMPURA_KV_POOL_TOKENS overrides;
                 // TEMPURA_NO_KV_POOL=1 bisects to the dedicated buffer.
-                let kv = if std::env::var("TEMPURA_NO_KV_POOL")
+                // Hybrid (v1): attention is host-bridged with the session's
+                // CPU KV cache -- no GPU KV pool (saves the VRAM quarter for
+                // the f32 FFN weights).
+                let kv = if self.model.config.layer_kinds.is_some() {
+                    eprintln!("[cutile] hybrid model: GPU KV cache minimal (host-bridged attention)");
+                    crate::cutile_kv_cache::CutileKvCache::new(&self.model.config, gm.stream())
+                } else if std::env::var("TEMPURA_NO_KV_POOL")
                     .as_deref()
                     .map(|v| v == "1")
                     .unwrap_or(false)
@@ -12219,7 +12225,18 @@ impl CutileInferenceWrapper {
                 // CPU during GPU inference (token embedding lookup).
                 if let Some(ref mut qw) = self.model.quantized_weights {
                     let rss_before = crate::model::current_rss_mb();
-                    qw.free_gpu_uploaded(&["model.embed_tokens.weight"]);
+                    if self.model.config.layer_kinds.is_some() {
+                        // Hybrid: only the FFN + lm_head tensors were
+                        // uploaded -- free exactly those; the host-bridged
+                        // attention (self_attn) and GDN (ssm) weights, every
+                        // norm/bias, and the embedding stay CPU/mmap-resident
+                        // for forward_hybrid's host sublayers.
+                        qw.free_gpu_uploaded_with_pred(|name| {
+                            !name.contains(".mlp.") && name != "lm_head.weight"
+                        });
+                    } else {
+                        qw.free_gpu_uploaded(&["model.embed_tokens.weight"]);
+                    }
                     let rss_after = crate::model::current_rss_mb();
                     eprintln!(
                         "[cutile] freed CPU projection weights: {} MB -> {} MB (saved {} MB)",
@@ -12724,6 +12741,15 @@ impl InferenceModel for CutileInferenceWrapper {
         self.model.weights.is_some() || self.model.quantized_weights.is_some()
     }
     fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
+        // Hybrid (v1): attention + GDN sublayers host-bridged, FFN + lm_head
+        // on the GPU; the KV cache and DeltaNet state live in the session.
+        if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
+            if gm.is_hybrid() {
+                let logits = gm.forward_hybrid(session.position, token_ids, qw, session);
+                session.position += token_ids.len();
+                return logits;
+            }
+        }
         // Fast path: device-to-device projections + GPU KV cache.
         if let (Some(gm), Some(qw), Some(kv_mutex)) = (
             &self.gpu_model,
@@ -12761,6 +12787,13 @@ impl InferenceModel for CutileInferenceWrapper {
     ) -> Option<Vec<f32>> {
         let gm = self.gpu_model.as_ref()?;
         let qw = self.model.quantized_weights.as_ref()?;
+        if gm.is_hybrid() {
+            // Hybrid: the session's CPU cache is authoritative; the pooled
+            // GPU run is unused (attention is host-bridged).
+            let logits = gm.forward_hybrid(session.position, token_ids, qw, session);
+            session.position += token_ids.len();
+            return Some(logits);
+        }
         let logits = gm.forward(session.position, token_ids, qw, kv);
         kv.advance(token_ids.len());
         session.cache.advance(token_ids.len());
@@ -12904,6 +12937,15 @@ impl InferenceModel for CutileInferenceWrapper {
             .is_some()
     }
     fn forward_greedy(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Option<u32> {
+        // Hybrid (v1): route through forward_hybrid and argmax on the host
+        // (the GPU greedy-argmax kernel is part of the graph-era decode path).
+        if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
+            if gm.is_hybrid() {
+                let logits = gm.forward_hybrid(session.position, token_ids, qw, session);
+                session.position += token_ids.len();
+                return Some(argmax(&logits));
+            }
+        }
         if let (Some(gm), Some(qw), Some(kv_mutex)) = (
             &self.gpu_model,
             &self.model.quantized_weights,

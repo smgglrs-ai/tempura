@@ -15,9 +15,10 @@
 
 use crate::config::{LayerKind, ModelConfig};
 use crate::deltanet_state::DeltaNetState;
+use crate::session::InferenceSession;
 use crate::weights::QuantizedWeights;
 use tempura_kernels::rmsnorm::CpuRMSNorm;
-use tempura_kernels::{DeltaNet, MatMul, MatMulQ, RMSNorm};
+use tempura_kernels::{Attention, DeltaNet, MatMul, MatMulQ, RMSNorm, RoPE};
 
 /// Minimal `qmm` for the GDN weight set: hadamard prepare (Bonsai 2 folded
 /// basis) + typed ggml registry (upstream Q2_0 / Q8_0 / ...) + the mmap
@@ -333,6 +334,235 @@ pub fn gdn_sublayer(
 
     let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
     qmm(qw, &dn_out, &out_proj_name, out, m, h, dn_dim);
+}
+
+/// Run one ATTENTION sublayer on the host (the hybrid GPU bridge's
+/// attention arm -- the qwen35-family quirks the GPU attention stack does
+/// not implement: fused Q+sigmoid-gate, QK-norm, partial split-half rope).
+///
+/// Op sequence mirrors the CPU forward's attention block (the 2026-11-28
+/// ppl-gated path); the KV cache is the SESSION's CPU cache (compacted
+/// attention-layer slots, `cfg.cache_layer_map()`), appended here exactly
+/// like the CPU forward.
+///
+/// `out` receives the o_proj result `[m * h]` BEFORE the residual add.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_sublayer(
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    layer: usize,
+    hidden: &[f32],
+    m: usize,
+    positions: &[u32],
+    session: &mut InferenceSession,
+    out: &mut [f32],
+) {
+    use crate::model::apply_head_rmsnorm;
+
+    debug_assert_eq!(hidden.len(), m * cfg.hidden_size);
+    debug_assert_eq!(out.len(), m * cfg.hidden_size);
+    assert_eq!(
+        cfg.layer_kinds.as_ref().map(|k| k[layer]),
+        Some(LayerKind::Attention),
+        "attn_sublayer called on a non-Attention layer"
+    );
+    assert!(!cfg.use_alibi, "hybrid bridge: ALiBi attention unsupported");
+    assert!(
+        cfg.attn_logit_softcapping.is_none(),
+        "hybrid bridge: softcapped attention unsupported"
+    );
+    assert!(
+        cfg.sliding_window.is_none(),
+        "hybrid bridge: sliding-window attention unsupported"
+    );
+
+    let h = cfg.hidden_size;
+    let n_heads = cfg.num_attention_heads;
+    let n_kv_heads = cfg.num_kv_heads;
+    let head_dim = cfg.head_dim;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    let prefix = format!("model.layers.{layer}");
+    let eps = cfg.layer_norm_eps;
+    let theta = cfg.layer_rope_theta(layer);
+
+    // -- input RMSNorm ------------------------------------------------------
+    let input_ln_w = qw.get_f32(&format!("{prefix}.input_layernorm.weight")).unwrap();
+    let mut normed = vec![0.0f32; m * h];
+    normed.copy_from_slice(hidden);
+    for row in 0..m {
+        CpuRMSNorm
+            .forward(&mut normed[row * h..(row + 1) * h], input_ln_w, h, eps)
+            .unwrap();
+    }
+
+    // -- Q/K/V projections (with the fused Q+gate width detection) ----------
+    let q_name = format!("{prefix}.self_attn.q_proj.weight");
+    let k_name = format!("{prefix}.self_attn.k_proj.weight");
+    let v_name = format!("{prefix}.self_attn.v_proj.weight");
+    let q_weight_cols = {
+        let mut cols = qw.typed_out_cols(&q_name, h).unwrap_or(q_dim);
+        if cols == q_dim {
+            let qkv_bytes = qw.get_q2(&q_name).map(|w| w.len()).unwrap_or(0);
+            if qkv_bytes > 0 {
+                use tempura_kernels::quantized::{Q2_0_BLOCK_BYTES, Q2_0_BLOCK_SIZE};
+                cols = qkv_bytes / Q2_0_BLOCK_BYTES * Q2_0_BLOCK_SIZE / h;
+            } else if let Some(w) = qw.get_f32(&q_name) {
+                cols = w.len() / h;
+            }
+        }
+        cols
+    };
+    let has_q_gate = q_weight_cols > q_dim;
+    let actual_q_cols = if has_q_gate { q_weight_cols } else { q_dim };
+
+    let mut q = vec![0.0f32; m * q_dim];
+    let mut k = vec![0.0f32; m * kv_dim];
+    let mut v = vec![0.0f32; m * kv_dim];
+    let mut q_gate_buf = if has_q_gate {
+        vec![0.0f32; m * actual_q_cols]
+    } else {
+        Vec::new()
+    };
+
+    if has_q_gate {
+        // Q+gate fused projection (Qwen3.5-family attention layers): the
+        // per-head layout is [q_head | gate_head].
+        qmm(qw, &normed, &q_name, &mut q_gate_buf, m, actual_q_cols, h);
+        for t in 0..m {
+            for hh in 0..n_heads {
+                let src = t * actual_q_cols + hh * head_dim * 2;
+                q[t * q_dim + hh * head_dim..t * q_dim + (hh + 1) * head_dim]
+                    .copy_from_slice(&q_gate_buf[src..src + head_dim]);
+            }
+        }
+    } else {
+        qmm(qw, &normed, &q_name, &mut q, m, q_dim, h);
+    }
+    qmm(qw, &normed, &k_name, &mut k, m, kv_dim, h);
+    qmm(qw, &normed, &v_name, &mut v, m, kv_dim, h);
+
+    // QKV biases (added before rope and qk-norm, matching HF).
+    for (name, buf, dim) in [
+        (format!("{prefix}.self_attn.q_proj.bias"), &mut q, q_dim),
+        (format!("{prefix}.self_attn.k_proj.bias"), &mut k, kv_dim),
+        (format!("{prefix}.self_attn.v_proj.bias"), &mut v, kv_dim),
+    ] {
+        if let Some(b) = qw.get_f32(&name) {
+            for t in 0..m {
+                let base = t * dim;
+                for i in 0..dim.min(b.len()) {
+                    buf[base + i] += b[i];
+                }
+            }
+        }
+    }
+
+    // -- QK-norm (per-head RMSNorm over q and k) -----------------------------
+    if cfg.use_qk_norm {
+        if let (Some(qnw), Some(knw)) = (
+            qw.get_f32(&format!("{prefix}.self_attn.q_norm.weight")),
+            qw.get_f32(&format!("{prefix}.self_attn.k_norm.weight")),
+        ) {
+            apply_head_rmsnorm(&mut q, qnw, m, n_heads, head_dim, eps);
+            apply_head_rmsnorm(&mut k, knw, m, n_kv_heads, head_dim, eps);
+        }
+    }
+
+    // -- RoPE (split-half convention; partial rope over the first rope_dim
+    //    channels of each head -- the 2026-11-28 IMROPE fix) ----------------
+    let rope_hd = cfg.rope_dim.unwrap_or(head_dim);
+    if rope_hd < head_dim {
+        let mut q_rope = vec![0.0f32; m * n_heads * rope_hd];
+        let mut k_rope = vec![0.0f32; m * n_kv_heads * rope_hd];
+        for t in 0..m {
+            for hh in 0..n_heads {
+                let src = t * q_dim + hh * head_dim;
+                let dst = t * n_heads * rope_hd + hh * rope_hd;
+                q_rope[dst..dst + rope_hd].copy_from_slice(&q[src..src + rope_hd]);
+            }
+            for hh in 0..n_kv_heads {
+                let src = t * kv_dim + hh * head_dim;
+                let dst = t * n_kv_heads * rope_hd + hh * rope_hd;
+                k_rope[dst..dst + rope_hd].copy_from_slice(&k[src..src + rope_hd]);
+            }
+        }
+        tempura_kernels::rope::CpuRoPE
+            .forward(&mut q_rope, 1, m, n_heads, rope_hd, positions, theta, cfg.rope_attn_factor)
+            .unwrap();
+        tempura_kernels::rope::CpuRoPE
+            .forward(&mut k_rope, 1, m, n_kv_heads, rope_hd, positions, theta, cfg.rope_attn_factor)
+            .unwrap();
+        for t in 0..m {
+            for hh in 0..n_heads {
+                let dst = t * q_dim + hh * head_dim;
+                let src = t * n_heads * rope_hd + hh * rope_hd;
+                q[dst..dst + rope_hd].copy_from_slice(&q_rope[src..src + rope_hd]);
+            }
+            for hh in 0..n_kv_heads {
+                let dst = t * kv_dim + hh * head_dim;
+                let src = t * n_kv_heads * rope_hd + hh * rope_hd;
+                k[dst..dst + rope_hd].copy_from_slice(&k_rope[src..src + rope_hd]);
+            }
+        }
+    } else {
+        tempura_kernels::rope::CpuRoPE
+            .forward(&mut q, 1, m, n_heads, head_dim, positions, theta, cfg.rope_attn_factor)
+            .unwrap();
+        tempura_kernels::rope::CpuRoPE
+            .forward(&mut k, 1, m, n_kv_heads, head_dim, positions, theta, cfg.rope_attn_factor)
+            .unwrap();
+    }
+
+    // -- KV cache append + attention -----------------------------------------
+    let cl = cfg.cache_layer_map()[layer].expect("attention layer cache slot");
+    session.cache.append_kv(cl, &k, &v, m);
+    let kv_len = session.cache.seq_len + m;
+    let k_cache = session.cache.k_data(cl, kv_len);
+    let v_cache = session.cache.v_data(cl, kv_len);
+
+    let mut attn_out = vec![0.0f32; m * q_dim];
+    tempura_kernels::attention::CpuAttention
+        .forward(
+            &q,
+            &k_cache,
+            &v_cache,
+            &mut attn_out,
+            1,
+            m,
+            kv_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            1.0 / (head_dim as f32).sqrt(),
+        )
+        .unwrap();
+
+    // Qwen3.5 softmax layers: sigmoid gate on the attention output (the
+    // per-head gate half of the fused Q projection).
+    if has_q_gate {
+        for t in 0..m {
+            for hh in 0..n_heads {
+                for d in 0..head_dim {
+                    let gate_val = q_gate_buf[t * actual_q_cols + hh * head_dim * 2 + head_dim + d];
+                    let sig = 1.0 / (1.0 + (-gate_val).exp());
+                    attn_out[t * q_dim + hh * head_dim + d] *= sig;
+                }
+            }
+        }
+    }
+
+    // attn sub-norm (qwen35-style, over the attention output) if present.
+    if let Some(sub_norm_w) = qw.get_f32(&format!("{prefix}.self_attn.attn_sub_norm.weight")) {
+        for row in 0..m {
+            CpuRMSNorm
+                .forward(&mut attn_out[row * q_dim..(row + 1) * q_dim], sub_norm_w, q_dim, eps)
+                .unwrap();
+        }
+    }
+
+    let o_name = format!("{prefix}.self_attn.o_proj.weight");
+    qmm(qw, &attn_out, &o_name, out, m, h, q_dim);
 }
 
 #[cfg(test)]

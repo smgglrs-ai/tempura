@@ -66,6 +66,39 @@ impl HadamardRuntime {
         }
     }
 
+    /// TEMPURA_HD_ONLY bisection-knob filter: whether the transform applies
+    /// to this weight (shared by the CPU `prepare` and the GPU hook so both
+    /// sides bisect identically).
+    pub fn knob_keep(&self, name: &str) -> bool {
+        let Ok(only) = std::env::var("TEMPURA_HD_ONLY") else {
+            return true;
+        };
+        let is_attn = name.contains(".self_attn.");
+        let is_dn = name.contains(".ssm.");
+        let is_ffn = name.contains(".mlp.");
+        let is_lm = name == "lm_head.weight";
+        match only.as_str() {
+            "no_qkv" => !name.ends_with(".ssm.qkv_proj.weight"),
+            "no_gate" => !name.ends_with(".ssm.gate_proj.weight"),
+            "no_ssmout" => !name.ends_with(".ssm.out_proj.weight"),
+            "no_attn" => !is_attn,
+            "no_ffn" => !is_ffn,
+            "no_lm" => !is_lm,
+            "no_dn" => !is_dn,
+            "attn" => is_attn,
+            "dn" => is_dn,
+            "qkv" => name.ends_with(".ssm.qkv_proj.weight"),
+            "gate" => name.ends_with(".ssm.gate_proj.weight"),
+            "ssmout" => name.ends_with(".ssm.out_proj.weight"),
+            "ffn" => is_ffn,
+            "lm" => is_lm,
+            "attn_ffn" => is_attn || is_ffn,
+            "dn_ffn" => is_dn || is_ffn,
+            "attn_dn" => is_attn || is_dn,
+            _ => true,
+        }
+    }
+
     /// Forward transform on row-major activations [m * width]:
     /// (optional GDN v permutation), signs, blockwise H. Returns a
     /// transformed copy, or None when the weight is not folded.
@@ -76,34 +109,8 @@ impl HadamardRuntime {
 
         let gdn_v = name.ends_with(".ssm.out_proj.weight");
         // Bisection knob: restrict the transform to a weight subset.
-        if let Ok(only) = std::env::var("TEMPURA_HD_ONLY") {
-            let is_attn = name.contains(".self_attn.");
-            let is_dn = name.contains(".ssm.");
-            let is_ffn = name.contains(".mlp.");
-            let is_lm = name == "lm_head.weight";
-            let keep = match only.as_str() {
-                "no_qkv" => !name.ends_with(".ssm.qkv_proj.weight"),
-                "no_gate" => !name.ends_with(".ssm.gate_proj.weight"),
-                "no_ssmout" => !name.ends_with(".ssm.out_proj.weight"),
-                "no_attn" => !is_attn,
-                "no_ffn" => !is_ffn,
-                "no_lm" => !is_lm,
-                "no_dn" => !is_dn,
-                "attn" => is_attn,
-                "dn" => is_dn,
-                "qkv" => name.ends_with(".ssm.qkv_proj.weight"),
-                "gate" => name.ends_with(".ssm.gate_proj.weight"),
-                "ssmout" => name.ends_with(".ssm.out_proj.weight"),
-                "ffn" => is_ffn,
-                "lm" => is_lm,
-                "attn_ffn" => is_attn || is_ffn,
-                "dn_ffn" => is_dn || is_ffn,
-                "attn_dn" => is_attn || is_dn,
-                _ => true,
-            };
-            if !keep {
-                return None;
-            }
+        if !self.knob_keep(name) {
+            return None;
         }
         self.transform(a, m, width, gdn_v)
     }
