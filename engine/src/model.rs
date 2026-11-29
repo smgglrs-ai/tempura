@@ -1858,6 +1858,7 @@ where
                 );
                 // Gemma-4: unweighted per-head RMSNorm on V before the
                 // cache write (llama.cpp ggml_rms_norm over the head dim).
+                if std::env::var("TEMPURA_G4_NO_VNORM").is_err() {
                 for t in 0..seq_len {
                     for hh in 0..n_kv_heads {
                         let s = (t * n_kv_heads + hh) * head_dim;
@@ -1868,6 +1869,7 @@ where
                             *x *= inv;
                         }
                     }
+                }
                 }
 
                 // RoPE: SWA layers rotate fully at theta_swa; full layers

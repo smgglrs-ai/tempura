@@ -2705,6 +2705,37 @@ mod tests {
     }
 
     #[test]
+    fn test_q5k_dequant_matches_ggml_reference() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(20261129);
+        const BLOCKS: usize = 16;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut blocks: Vec<tempura_kernels::ggml::blocks::BlockQ5K> = Vec::new();
+        for _ in 0..BLOCKS {
+            let d = rng.random::<u16>() & 0x3FFF;
+            let dmin = rng.random::<u16>() & 0x3FFF;
+            let scales: [u8; 12] = rng.random();
+            let qh: [u8; 32] = rng.random();
+            let qs: [u8; 128] = rng.random();
+            bytes.extend_from_slice(&d.to_le_bytes());
+            bytes.extend_from_slice(&dmin.to_le_bytes());
+            bytes.extend_from_slice(&scales);
+            bytes.extend_from_slice(&qh);
+            bytes.extend_from_slice(&qs);
+            blocks.push(tempura_kernels::ggml::blocks::BlockQ5K {
+                d,
+                dmin,
+                scales,
+                qh,
+                qs,
+            });
+        }
+        let mut ref_out = vec![0.0f32; BLOCKS * 256];
+        tempura_kernels::ggml::dequantize::dequantize_row_q5_k(&blocks, &mut ref_out);
+        let ours = dequant_q5k(&bytes, BLOCKS * 256);
+        assert_eq!(ours, ref_out, "gguf_loader Q5_K dequant must be bit-exact vs the ggml reference");
+    }
+    #[test]
     fn test_legacy_dequants_match_ggml_reference() {
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
