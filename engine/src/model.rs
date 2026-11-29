@@ -4911,9 +4911,6 @@ where
                         if let Some(b) = qweights.get_q6k(name) {
                             return Some((tempura_kernels::ggml::GgmlType::Q6K, b));
                         }
-                        if let Some(b) = qweights.get_f16(name) {
-                            return Some((tempura_kernels::ggml::GgmlType::F16, b));
-                        }
                         None
                     };
                     // F16 blobs dequantize to f32 for the fallback path
