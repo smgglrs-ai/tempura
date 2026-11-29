@@ -10536,7 +10536,14 @@ impl CutileGpuModel {
         weight_name: &str,
     ) -> Arc<Tensor<f32>> {
         if m == 1 {
-            let cols = next_pow2(k);
+            // f32 weights run the coalesced GEMV at their stored k_pad;
+            // quantized weights derive k from their block count (the
+            // passed k is the weight's element count -- e_inter_q6k for
+            // the re-encoded Q6K downs).
+            let cols = match self.device_weights.get(weight_name) {
+                Some(dw) => dw.k_pad,
+                None => next_pow2(k),
+            };
             let n = t.size();
             if n >= cols {
                 return t
