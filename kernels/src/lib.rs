@@ -59,6 +59,8 @@ pub mod oxide_decode_attn_host;
 #[cfg(feature = "cutile")]
 pub mod kv_scatter_write;
 #[cfg(feature = "cutile")]
+pub mod cutile_hadamard;
+#[cfg(feature = "cutile")]
 pub mod cutile_rmsnorm;
 #[cfg(feature = "cutile")]
 pub mod cutile_rope;

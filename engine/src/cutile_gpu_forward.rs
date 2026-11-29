@@ -666,6 +666,26 @@ struct RaggedGraphState {
 /// [`CutileGpuModel::forward`] for each inference step.
 pub struct CutileGpuModel {
     config: ModelConfig,
+    /// Hybrid (attention + DeltaNet) model, v1 GPU support: the attention
+    /// sublayers and all FFNs run on the device; each DeltaNet sublayer is
+    /// bridged to the HOST (`deltanet_host::gdn_sublayer`, the validated CPU
+    /// op sequence) with a D2H/H2D round-trip per layer per forward. The
+    /// state update is small, which is what makes this viable; a GPU
+    /// chunked/recurrent GDN kernel is the recorded follow-up.
+    is_hybrid: bool,
+    /// Mirrored `config.layer_kinds` for the layer loops (Some <=> hybrid).
+    layer_kinds: Option<Vec<crate::config::LayerKind>>,
+    /// prism.hadamard runtime (Bonsai 2 folded weights): the device-side
+    /// signs+FWHT transform (`cutile_hadamard`) applied before every folded
+    /// matmul in `gemm_any_d2d_slot` / `lm_head_gemm`, bit-equal to the CPU
+    /// `HadamardRuntime::prepare`.
+    hadamard: Option<crate::hadamard::HadamardRuntime>,
+    hd: RefCell<tempura_kernels::cutile_hadamard::CutileHadamard>,
+    /// Cached per-width sign tensors for `hd` (uploaded once per width).
+    hd_signs: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
+    /// DeltaNet state for the host bridge (v1: single-sequence, reset on
+    /// position == 0 together with the KV cache).
+    dn_state: RefCell<Option<crate::deltanet_state::DeltaNetState>>,
     /// next_pow2(hidden_size.div_ceil(BK) * BK) -- padded column count for h-wide activations.
     h_pad: usize,
     /// next_pow2(q_dim.div_ceil(BK) * BK) -- padded column count for attention output (o_proj).
@@ -1348,54 +1368,25 @@ impl CutileGpuModel {
             Some(b) => b,
             None => return Ok(false),
         };
-
+        // GATED OFF (2026-11-29, gdn-gpu round): the packed GPU Q2 layout and
+        // the CutileQ2Gemv/oxide Q2 kernels below parse the DROPPED gen-1
+        // PrismML layout (QK=128, 34 B/block -- see cutile_quantized_gemm.rs's
+        // private Q2_0_* constants). Every Q2_0 GGUF on disk since the
+        // 2026-11-28 format switch is the UPSTREAM ggml layout (QK=64,
+        // 18 B/block, value=(code-1)*d), which this packer would silently
+        // misparse -- wrong numerics with no error. Until the GPU Q2 kernels
+        // are retargeted (recorded follow-up; native-Q2 Bonsai 2 27B VRAM
+        // depends on it), decline the packed upload so the caller falls
+        // through to the exact f32-dequant path.
         debug_assert!(
-            k % Q2_0_QK == 0,
-            "k={k} must be a multiple of Q2_0_QK={Q2_0_QK}"
+            Q2_0_QK == 128,
+            "the packed GPU Q2 path parses the dropped gen-1 layout; \
+             retarget the kernels before re-enabling (k={k}, tensor {name}, \
+             {} bytes)",
+            bytes.len()
         );
-        let k_blocks = k / Q2_0_QK;
-        let total_u32s = n * k_blocks * Q2_0_PACKED_U32S;
-        let mut packed: Vec<u32> = Vec::with_capacity(total_u32s);
-
-        for row in 0..n {
-            for blk in 0..k_blocks {
-                let off = (row * k_blocks + blk) * Q2_0_BLOCK_BYTES;
-                let block = &bytes[off..off + Q2_0_BLOCK_BYTES];
-
-                // Slot 0: block scale (f16 -> f32, stored as u32 bit pattern).
-                let scale_f16_bits = u16::from_le_bytes([block[0], block[1]]);
-                let scale_f32 = f16_bits_to_f32_inline(scale_f16_bits);
-                packed.push(scale_f32.to_bits());
-
-                // Slots 1-8: 32 packed bytes -> 8 u32 words.
-                for w in 0..8usize {
-                    let b0 = block[2 + w * 4] as u32;
-                    let b1 = block[3 + w * 4] as u32;
-                    let b2 = block[4 + w * 4] as u32;
-                    let b3 = block[5 + w * 4] as u32;
-                    packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-                }
-            }
-        }
-
-        debug_assert_eq!(packed.len(), total_u32s);
-
-        let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(packed))
-            .sync_on(stream)
-            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
-            .reshape(&[n * k_blocks * Q2_0_PACKED_U32S])
-            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
-            .into();
-
-        device_weights_q2.insert(
-            name.to_string(),
-            DeviceWeightQ2 {
-                tensor,
-                n,
-                k_blocks,
-            },
-        );
-        Ok(true)
+        let _ = (stream, device_weights_q2, n, k);
+        Ok(false)
     }
 
     /// Upload a Q6_K weight in packed GPU format (no f32 dequantization).
@@ -2912,6 +2903,16 @@ impl CutileGpuModel {
 
         let model = Self {
             config: config.clone(),
+            is_hybrid: config.layer_kinds.is_some(),
+            layer_kinds: config.layer_kinds.clone(),
+            hadamard: qw.hadamard.clone(),
+            hd: RefCell::new(tempura_kernels::cutile_hadamard::CutileHadamard::new()),
+            hd_signs: RefCell::new(HashMap::new()),
+            dn_state: RefCell::new(if config.layer_kinds.is_some() {
+                Some(crate::deltanet_state::DeltaNetState::new(config))
+            } else {
+                None
+            }),
             h_pad,
             q_pad,
             inter_pad,
@@ -3385,6 +3386,12 @@ impl CutileGpuModel {
             device_weights_q4k: HashMap::new(),
             device_weights_q2: HashMap::new(),
             device_weights_q6k: HashMap::new(),
+            is_hybrid: false,
+            layer_kinds: None,
+            hadamard: None,
+            hd: RefCell::new(tempura_kernels::cutile_hadamard::CutileHadamard::new()),
+            hd_signs: RefCell::new(HashMap::new()),
+            dn_state: RefCell::new(None),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: HashMap::new(),
             mxfp4_gemm: None,

@@ -975,7 +975,10 @@ where
                     for t in 0..seq_len {
                         let src = &ba_proj[t * ba_cols..];
                         beta[t * dn_heads..(t + 1) * dn_heads].copy_from_slice(&src[..dn_heads]);
-                        alpha[t * dn_heads..(t + 1) * dn_heads].copy_from_slice(&src[dn_heads..]);
+                        // bounded end (latent multi-token prefill panic, see
+                        // the quantized-forward twin of this block)
+                        alpha[t * dn_heads..(t + 1) * dn_heads]
+                            .copy_from_slice(&src[dn_heads..2 * dn_heads]);
                     }
                 }
 
@@ -5401,8 +5404,12 @@ where
                             let src = &ba_proj[t * ba_cols..];
                             beta[t * dn_heads..(t + 1) * dn_heads]
                                 .copy_from_slice(&src[..dn_heads]);
+                            // bounded end (latent bug: the open-ended
+                            // &src[dn_heads..] panics for every token but
+                            // the last on multi-token prefill; found by the
+                            // deltanet_host chunk-vs-sequential test)
                             alpha[t * dn_heads..(t + 1) * dn_heads]
-                                .copy_from_slice(&src[dn_heads..]);
+                                .copy_from_slice(&src[dn_heads..2 * dn_heads]);
                         }
                     } else if has_separate {
                         qmm(None, &normed, &alpha_name, &mut alpha, seq_len, dn_heads, h);
