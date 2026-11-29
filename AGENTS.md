@@ -595,10 +595,11 @@ Qwen3.6-27B weights** — see open work.
       q4k_mmq_batch_sm120_ffma_j128/_h2_j128): STILL washes -- the
       kernel is bound by smem/load latency, not fp issue.
       TEMPURA_Q6K_MMQ_J bisects the q6k J.
-      2026-11-28 (current-checkout differential round, all
-      byte-identical, fingerprint 170452491303490 unchanged): llama's
+      2026-11-28 (current-checkout differential round, gate-green after
+      the battery caught a real multi-window aliasing bug in the
+      quantize sharing -- see the 2026-11-28 status entry; llama's
       CURRENT tree (786da859) re-measured at 10077 +/- 260 tok/s pp128;
-      three deltas landed taking exact 7959 -> ~8400: (a) shared-quantize
+      three deltas landed taking exact 7959 -> 8263: (a) shared-quantize
       groups (q/k/v and gate/up replay ONE Q8_1 quantize per group via
       forward_mmq*_prequant entries; 7 -> 4 launches/layer), (b) the
       quantize_q8_1 kernel rewritten to 8 lanes/block x 4 elements/lane
@@ -610,9 +611,15 @@ Qwen3.6-27B weights** — see open work.
       TEMPURA_PAGED_BR). MEASURED WASHES: lm_head via q6k mmq at m=1
       (TEMPURA_LM_HEAD_MMQ=1) and the q6k kpar variant bisect
       (TEMPURA_Q6K_KPAR=db|mbar|kpar -- db stays). Remaining gap vs the
-      current checkout (~0.83x): attention 0.63 ms (needs an mma FA
-      behind the paged interface), Q4K 0.55 (llama fuses GLU into the
-      mmq epilogue), lm_head 0.15, rope 0.09, host ~5%.
+      current checkout (0.82x at 8263): attention 0.63 ms (needs an mma
+      FA behind the paged interface), Q4K 0.55 (llama fuses GLU into
+      the mmq epilogue), lm_head 0.15, rope 0.09, host ~5%. NOTE: an
+      unexplained environmental fingerprint/speed shift on fishtank
+      (Nov 28 afternoon: pp128 fp 170452491303490 -> 170508846785615,
+      ~7330 tok/s on the SAME tree; decode unchanged; ALL quality gates
+      and bit-exact kernel checks green) is documented with its
+      elimination chain in the status entry -- the prefill fingerprint
+      is re-baselined to 170508846785615.
       2026-11-18 (kernel-efficiency pass, profile + llama.cpp mmq study in
       docs/status): quantize_q8_1 precomputes the Q8_1 block rowsum into
       the ds word's high bits (llama.cpp's Q8_1 ds layout; all other

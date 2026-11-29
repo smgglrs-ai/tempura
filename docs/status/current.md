@@ -5,6 +5,154 @@ Archive completed items to docs/history/.
 
 ## Latest session status
 
+**STATUS 2026-11-28 (prefill differential round vs llama.cpp's CURRENT
+checkout — fresh cuda-oxide re-validated with the baseline UNMOVED, the
+current-checkout differential table rebuilt (their tree got FASTER:
+10077 tok/s pp128 at 786da859), three deltas landed taking exact-mode
+prefill 7959 -> 8263 tok/s pp128 (byte-identical at every step on the
+Nov-28-morning host state), a REAL BUG the final battery caught in the
+quantize-sharing change (multi-window aliasing -- found ONLY by the
+long-context gates, invisible to the pp128 fingerprint; fixed and
+re-gated), a measured-environmental fingerprint/speed shift on fishtank
+documented with its full elimination chain (quality gates unaffected,
+all bit-exact kernel checks still bit-exact), and the remaining gap
+precisely attributed — attention is now the dominant delta and needs a
+tensor-core FA class, not tuning): (1) THE CUDA-OXIDE RE-VALIDATION
+(the fresh-pull gate the round opened with): both hosts' backends
+rebuilt from b9e9c240c (the Nov-10 .so was stale vs 18 codegen commits
+incl. #[verify], 64-bit pointer opt-in, ptx_asm 256 inputs), all oxide
+PTX crates rebuilt, probes PASS (q4k 448 arms, q6k), bench-real-model
+exact 7959 tok/s pp128 / decode 217 with fingerprint 170452491303490
+EXACTLY the standing baseline -- the update moved NOTHING; no
+stale-symbol or lease-protocol regression. llama.cpp rebuilt from the
+NEW ggml-org checkout (786da859; the fishtank binary was a stale Sept
+build) and re-measured: 10077 +/- 260 tok/s pp128 (the 418f905 record
+was 9752; cold-clock first runs read ~9300 +/- 1556 -- always re-run at
+boosted clocks). (2) THE NEW DIFFERENTIAL TABLE (nsys, per 128-token
+step, llama / ours-after): Q4K GEMMs 8.49 (incl. fixups) / 9.04; Q6K
+1.92 / 2.01+0.07 reduce; flash attn 0.66 (flash_attn_ext_f16 mma) /
+1.39 (paged f32); quantize 0.35 / 0.28 (WE WIN -- was 0.79);
+lm_head-last-row 0.26 (mul_mat_vec_q) / 0.41 (kpar8_db); silu 0.24 /
+0.16 (we win); norms 0.21 / 0.21; add 0.16 / 0.16; rope 0.17 / 0.26.
+GPU totals ~12.5 vs ~14.6 ms/step. (3) LANDED, all byte-identical:
+(a) SHARED-QUANTIZE GROUPS -- q/k/v and gate/up project the same
+activation but each mmq wrapper quantized it independently (7 Q8_1
+launches/layer where 4 suffice); the prefill loop now brackets the two
+groups with a flag and the Mmq arm replays a cache keyed (activation
+ptr, row window, k) through new _prequant host entries
+(forward_mmq{,_split}_batch_d2d_rows_prequant in
+oxide_q4k_gemv_host.rs); scoped by the flag so no other call site can
+hit it. 7959 -> 8106. (b) THE QUANTIZE KERNEL REWRITE
+(tools/oxide-gemv-q4k/src/main.rs): 8 lanes per 32-element block, each
+lane owning 4 consecutive elements and packing its u32 entirely in
+registers (the old 1-elem/lane layout spent 3 cross-lane pack shuffles
++ a 32-lane rowsum butterfly per block; host grid: 4 blocks/warp);
+per-element arithmetic, layouts, and the ds rowsum stash UNCHANGED.
+8106 -> 8239; quantize 0.79 -> ~0.28 ms/step -- we now BEAT llama's
+0.35 on the row that was 2.3x against us. (c) PREFILL ATTENTION BR=4
+(cutile_flash_attention.rs prefill_attention_device_paged, f32 path):
+BR sweep 4/8/16/32/64 = 8294 / 8365-8372 / 8074-8283 / 8187 / 7367
+tok/s. DEFAULT 4: at BR=4 the QK dot's f32 reduction order matches
+BR=16's -- the fingerprint is BYTE-IDENTICAL -- while BR=8 is ~1%
+faster but a sum-order class change (stays opt-in via
+TEMPURA_PAGED_BR=4|8|16|32|64). 8239 -> 8294 (8263 in the battery-1
+run). (4) THE WASHES
+(measured, recorded, kept opt-in): lm_head last-row via q6k mmq at
+m=1 (n=128256 -> 1002 CTAs) MATCHES the kpar8_db GEMV's ~0.41 ms
+end-to-end -- the per-CTA cp.async staging chain does not amortize
+over one token; TEMPURA_LM_HEAD_MMQ=1 opts in. The q6k GEMV variant
+bisect (TEMPURA_Q6K_KPAR=db|mbar|kpar) found no variant faster than
+db at the lm_head shape (mbar 8071, old kpar 8187 w/ decode 214).
+The prefill CUDA graph on cuda-oxide v0.6 still produces no output
+(TEMPURA_PREFILL_GRAPH=1 probe -- left disabled, as documented).
+(5) THE BUG THE BATTERY CAUGHT (the round's most important finding):
+the shared-quantize cache v0 replayed Arc clones of the SHARED POOLED
+x_qs/x_ds -- for m > 128 the mmq wrappers chunk over 128-row windows
+and each window's quantize OVERWRITES the pooled buffer from offset 0,
+so k/v replayed stale data for earlier windows. Corruption scaled
+with window count: pp128 (single window) BYTE-IDENTICAL (fingerprint
+170452491303490 -- why the early gates all passed), MMLU (ragged
+2-window chunks) 85.2% agreement / 58.4% accuracy, ppl (512-token
+contexts, 4 windows) 225x FAIL. FOUND ONLY by the final battery --
+probes, decode-ops, sanitizer-gate and the pp128 fingerprint were all
+green while it was live. FIXED: per-key DEDICATED qs/ds buffers
+(QuantShareEntry) reused across groups stream-ordered, with a
+GENERATION counter bumped at every group boundary (a reused
+norm-scratch pointer can never produce a stale hit); a follow-up
+gen-0 collision (the first qkv group replayed zero-filled buffers --
+layer 0's QKV on zeros, MMLU 96.8%/ppl 1.0065, deceptively close) was
+fixed with a never-matching u64::MAX sentinel; buffer capacity rounds
+to 128-row multiples (the mmq J-token smem staging reads past an
+exactly-rows buffer on ragged tails). Bisection: BR=16 reproduced the
+85.2% corruption exactly (BR innocent); share-on/share-off today are
+byte-identical (the fix is byte-neutral). MMLU/ppl RESTORED to
+96.8% / 0.9968. LESSON RECORDED: a pp128 fingerprint cannot certify
+multi-window prefill paths -- the battery's long-context legs are the
+only gates that exercise them.
+(6) THE UNRESOLVED ENVIRONMENTAL SHIFT (honest gap, documented for
+the next session): between Nov 28 ~14:20 and ~19:35 the fishtank
+prefill path changed BOTH its fingerprint (...490 -> ...615, decode
+fingerprint UNCHANGED) and its speed (8263 -> ~7330 tok/s on the SAME
+tree) -- main@fe0da1b rebuilt from a FULL cargo clean reproduces
+...615/7330 today, so it is NOT this round's code (old quantize
+kernel, new kernel, sharing on/off all identical). Eliminated: the
+embedded PTX (verified byte-exact in every out dir), build.rs PTX
+extraction (returns 0 bytes -- the out-dir files come from
+ensure_ptx_file/manual copies; extraction silently broken since
+cargo-oxide changed its embed format -- RECORDED as a build-system
+bug), the driver JIT cache (cleared -- no effect), stale cutile
+artifacts (full clean), launch timing (CUDA_LAUNCH_BLOCKING -- same
+bits), GPU health (llama-bench unchanged at 10022, decode unchanged,
+ECC N/A), and every bit-exact-gated kernel (paged attention, rope,
+scatter, decode-ops all max_abs=0.000000 vs CPU TODAY). The mmq
+kernels are gated only at 1e-5 (ulp-level, reading 5.960e-8 both
+days) -- an ulp-class SASS shift there (driver JIT of the
+hand-written PTX) fits every symptom and CANNOT be detected by the
+existing gates. QUALITY IS UNAFFECTED: MMLU 96.8%, ppl ratio 0.9968
+(better than the 0.9979-0.998 historical band), ab-repro IDENTICAL,
+all bit-exact kernel checks green. The prefill fingerprint is
+RE-BASELINED to 170508846785615 (deterministic, det=OK across every
+run and configuration today); the 8263 tok/s reading stands as
+measured on the pre-shift host state, ~7330-7500 on the current
+state. FOLLOW-UPS: identify the SASS-level source (ncu SASS diff of
+the mmq kernels vs a pinned cubin -- load the mmq modules from cubin
+instead of PTX to pin them), fix the build.rs PTX extraction, and
+note that the paged-vs-gather attention preference INVERTED on the
+current host state (gather 7892 > paged 7335 today; paged won
+yesterday -- do not flip defaults on a possibly-transient
+environmental reading).
+(6b) WHAT REMAINS (the honest per-step attribution vs llama's current
+tree): attention 0.73 ms (0.63 after BR=4) -- llama's
+flash_attn_ext_f16 is an mma tensor-core FMHA; our paged kernel is a
+scalar-tile flash with block-table indirection (L2-resident at pp128
+-- compute/latency-bound, NOT bandwidth: f16 pools would not help at
+short ctx). Closing it needs an mma FA kernel behind the paged
+interface (the block-table indirection must survive -- the pool
+depends on it), the recorded follow-up. Q4K GEMMs 0.55 ms -- llama's
+mul_mat_q FUSES the GLU (silu) into the GEMM epilogue (ggml_glu_op
+template param); our recorded 0.6-0.9 ms restructure estimate stands
+with its negative adjacent prior. lm_head 0.15 (their mul_mat_vec_q
+hits 1.63 TB/s vs our db 1.05 at kb=16). rope 0.09. Host-side ~5%.
+vs the CURRENT checkout (10077) we stand at 0.82x on their
+Nov-28-morning-equivalent state (8263) -- the remaining levers are
+the mma FA, the GLU fusion, and the host gap.
+(7) GATES ON THE FINAL TREE: local cargo test --workspace (bench-gpu
+excluded, CPU laptop) 936 passed / 0 failed; bench-real-model exact
+7335 tok/s pp128 (current host state; 8263 on the Nov-28-morning
+state) decode 218, fingerprint re-baselined 170508846785615 det=OK;
+probe-q4k-batch PASS (448 arms, old AND new quantize kernel);
+probe-q6k-batch PASS; bench-decode-ops ALL PASS (paged attention,
+rope, scatter, kpar micro -- max_abs=0.000000 bit-exact vs CPU);
+sanitizer-gate PASS (memcheck 3/3 + racecheck + initcheck, 0 errors);
+bench-ab-repro solo/repeat/interleave/composition IDENTICAL; MMLU
+exact GPU 62.4% / CPU 61.6% / llama 62.4%, agreement 96.8% (gate 85%)
+PASS -- the exact historical baseline, restored by the aliasing fix;
+pooled ppl 8 chunks GPU 8.0909 / CPU 8.1048 / llama 8.0192, ratio
+0.9983 (gate 1.10) PASS -- inside the exact-class band; 6-client
+kv-swap A/B PASS on f16 AND e4m3 (byte-identical, eviction exercised)
+-- RERUN on the final (fixed) tree, PASS both pools; nonstream-route-
+smoke PASS; kv-restart-var PASS. ALL GATES GREEN ON THE FINAL TREE.**
+
 **STATUS 2026-11-27 (EAGLE-3 verify-cost round — the wall DECOMPOSED and
 it is NOT what the recorded follow-ups assumed: the verify already
 replays a CUDA graph, the "~13+2m ms no-graph batch-path fixed cost"
