@@ -9360,8 +9360,8 @@ impl CutileGpuModel {
                 let out = self
                     .cutile_elementwise
                     .gelu_mul_device_scratch(
-                        &gate_dev,
-                        &up_dev,
+                        &Self::g4_flat(&gate_dev),
+                        &Self::g4_flat(&up_dev),
                         seq_len,
                         inter_l,
                         e,
@@ -9429,7 +9429,7 @@ impl CutileGpuModel {
                     let out = self
                         .cutile_elementwise
                         .gelu_mul_device_scratch(
-                            &inp_gate,
+                            &Self::g4_flat(&inp_gate),
                             &inp_slice,
                             seq_len,
                             ple,
