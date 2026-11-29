@@ -2843,7 +2843,7 @@ impl CutileGpuModel {
             let v_head_d = mlax.v_head_dim;
             let q_head_d = mlax.q_head_dim;
             let cache_d = mlax.cache_dim();
-            let q_dim_m = n_heads * q_head_dim;
+            let q_dim_m = n_heads * q_head_d;
             let vo_dim = n_heads * v_head_d;
             let e_inter = ds.map(|d| d.expert_intermediate_size).unwrap_or(0);
             let s_inter = ds.map(|d| d.n_shared_experts * d.expert_intermediate_size).unwrap_or(0);
@@ -3757,6 +3757,7 @@ impl CutileGpuModel {
         let model = Self {
             config: config.clone(),
             g4,
+            mla: None,
             mla,
             slot_capacity: RefCell::new([0usize; NUM_SLOTS]),
             h_pad,
@@ -10615,7 +10616,7 @@ impl CutileGpuModel {
             cuda_core::sys::cuMemsetD32Async(
                 t.device_pointer().cu_deviceptr(),
                 0,
-                n as u32,
+                n,
                 stream.cu_stream(),
             );
         }
@@ -10925,7 +10926,7 @@ impl CutileGpuModel {
                 .expect("MLA GPU: q rope failed");
 
             // -- per-head absorb + q_attn assembly [seq, n_heads, pool_d] -----
-            let q_attn = self.mla_take_buf(&ms.q_attn_buf, seq_len * n_heads * pool_d);
+            let mut q_attn = self.mla_take_buf(&ms.q_attn_buf, seq_len * n_heads * pool_d);
             self.mla_zero(&q_attn, seq_len * n_heads * pool_d);
             let kb_name = format!("{p}.self_attn.k_b_proj.weight");
             for hd in 0..n_heads {
@@ -10952,7 +10953,7 @@ impl CutileGpuModel {
                     &kb_h,
                     seq_len,
                 );
-                let q_attn = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                q_attn = tempura_kernels::cutile_elementwise::scatter_off_dev(
                     &Self::mla_flat(&abs),
                     q_attn,
                     seq_len,
@@ -10981,7 +10982,7 @@ impl CutileGpuModel {
                     *ms.q_pe_buf.borrow_mut() = Some(buf.clone());
                     buf
                 };
-                let q_attn = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                q_attn = tempura_kernels::cutile_elementwise::scatter_off_dev(
                     &qpe_h,
                     q_attn,
                     seq_len,
@@ -11028,7 +11029,7 @@ impl CutileGpuModel {
             };
 
             // -- per-head v_b up-projection -> attn_out [seq, vo_dim] ---------
-            let attn_out = self.mla_take_buf(&ms.attn_out_buf, seq_len * vo_dim);
+            let mut attn_out = self.mla_take_buf(&ms.attn_out_buf, seq_len * vo_dim);
             let vb_name = format!("{p}.self_attn.v_b_proj.weight");
             for hd in 0..n_heads {
                 let lat = {
@@ -11053,7 +11054,7 @@ impl CutileGpuModel {
                     &vb_h,
                     seq_len,
                 );
-                let attn_out = tempura_kernels::cutile_elementwise::scatter_off_dev(
+                attn_out = tempura_kernels::cutile_elementwise::scatter_off_dev(
                     &Self::mla_flat(&v_h),
                     attn_out,
                     seq_len,
