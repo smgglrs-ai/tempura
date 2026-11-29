@@ -8015,7 +8015,7 @@ where
             use std::io::Write;
             let path = "/tmp/tempura_final_normed.bin";
             let mut f = std::fs::File::create(path).unwrap();
-            for &v in &final_normed[..h] {
+            for &v in &final_normed[(seq_len - 1) * h..seq_len * h] {
                 f.write_all(&v.to_le_bytes()).unwrap();
             }
         }
