@@ -727,10 +727,10 @@ struct MlaGpuState {
     /// MLA offset/width -- kv_lora 512, rope 64, nope 128, v_head 128,
     /// q_head_dim 192, h 2048 -- is a multiple).
     c_tile: usize,
-    /// Per-tensor rope scratches (Norm-mode over the compact rope portion,
-    /// custom YaRN tables from engine MlaRope).
-    rope_q: RefCell<RopeScratch>,
-    rope_k: RefCell<RopeScratch>,
+    /// Private m>1 GEMM output buffers keyed by element count (the
+    /// slot-pooled prefill outputs would alias across the MLA weight set
+    /// -- see mla_gemm).
+    mla_out_bufs: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
     /// Latent (kv_a) RMSNorm: blocks = seq rows of kv_lora.
     latent_norm: RefCell<RmsnormScratch>,
     /// q_a RMSNorm (q_lora models; scratch reused as [seq, q_lora]).
@@ -3806,14 +3806,6 @@ impl CutileGpuModel {
             MlaGpuState {
                 kv_dim_pool,
                 c_tile: 64,
-                rope_q: RefCell::new(
-                    RopeScratch::new(matmul.stream(), n_heads, mlax.qk_rope_head_dim)
-                        .expect("mla rope scratch"),
-                ),
-                rope_k: RefCell::new(
-                    RopeScratch::new(matmul.stream(), 1, mlax.qk_rope_head_dim)
-                        .expect("mla rope scratch"),
-                ),
                 latent_norm: RefCell::new(
                     RmsnormScratch::new(matmul.stream(), 1, mlax.kv_lora_rank)
                         .expect("mla latent norm scratch"),
@@ -3826,6 +3818,7 @@ impl CutileGpuModel {
                     )
                     .expect("mla qa norm scratch"),
                 ),
+                mla_out_bufs: RefCell::new(HashMap::new()),
                 q_attn_buf: RefCell::new(None),
                 k_pad_buf: RefCell::new(None),
                 q_nope_buf: RefCell::new(None),
@@ -10705,9 +10698,53 @@ impl CutileGpuModel {
     /// MLA GEMM dispatch: m>1 through the standard slot path, m=1 around
     /// the decode slot pool (the g4_gemm_ple route -- the per-head absorb
     /// GEMMs have n/k that match no slot's design capacity and would
-    /// drain it every call).
-    fn mla_gemm(&self, a: &Arc<Tensor<f32>>, name: &str, m: usize) -> Arc<Tensor<f32>> {
-        self.g4_gemm_ple(a, name, m)
+    /// drain it every call).  The m>1 Q4K prefill-batch path returns a
+    /// SLOT-POOLED output buffer (reused across every GEMM routed through
+    /// the same slot -- the standard layer loop gives each projection its
+    /// OWN slot; the MLA path has far more weights than slots), so the
+    /// result is COPIED into a private exact-size buffer before return --
+    /// holding the raw pooled tensor across the next GEMM would alias
+    /// (found on V2-Lite: kv_a's 2x576 write clobbered t0 heads 0-5 of
+    /// the still-live q_full).
+    fn mla_gemm(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        name: &str,
+        m: usize,
+        n_out: usize,
+    ) -> Arc<Tensor<f32>> {
+        let out = self.g4_gemm_ple(a, name, m);
+        let want = m * n_out;
+        if out.size() < want {
+            panic!("MLA GPU: GEMM {name} produced {} elements, need {want}", out.size());
+        }
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let dst: Arc<Tensor<f32>> = {
+            let mut bufs = ms.mla_out_bufs.borrow_mut();
+            match bufs.get(&want) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[want])
+                            .sync_on(stream)
+                            .expect("MLA GPU: gemm out alloc failed"),
+                    );
+                    bufs.insert(want, buf.clone());
+                    buf
+                }
+            }
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                dst.device_pointer().cu_deviceptr(),
+                out.device_pointer().cu_deviceptr(),
+                want,
+                stream,
+            )
+            .expect("MLA GPU: gemm out D->D failed");
+        }
+        dst
     }
 
     /// Zero `n` f32 elements of a device buffer (cudaMemsetD32Async).
@@ -10811,17 +10848,8 @@ impl CutileGpuModel {
             .map(|p| p as u32)
             .collect();
         // The exact llama.cpp YaRN tables (mscale chain, corr dims) --
-        // computed once per call, uploaded once per layer-role via the
-        // rope scratch position cache.
+        // applied on the host by MlaRope::apply (the CPU reference).
         let rope_tab = crate::mla::MlaRope::new(cfg, mlax);
-        let half = rope_d / 2;
-        let mut cos_pos = vec![0.0f32; seq_len * half];
-        let mut sin_pos = vec![0.0f32; seq_len * half];
-        for (t, &p) in positions.iter().enumerate() {
-            let (cos, sin) = rope_tab.cos_sin(p);
-            cos_pos[t * half..(t + 1) * half].copy_from_slice(&cos);
-            sin_pos[t * half..(t + 1) * half].copy_from_slice(&sin);
-        }
         let attn_scale = crate::mla::mla_kq_scale(cfg, mlax);
         // TEMPURA_MLA_SYNC=stage1,stage2: stream sync after each named
         // stage -- race bisection (an async hazard makes later runs NaN
@@ -10909,6 +10937,7 @@ impl CutileGpuModel {
                     &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.q_a_proj.weight")),
                     &format!("{p}.self_attn.q_a_proj.weight"),
                     seq_len,
+                    mlax.q_lora_rank,
                 );
                 let qa_n = rmsnorm(
                     qa,
@@ -10921,12 +10950,14 @@ impl CutileGpuModel {
                     &self.mla_gemm_in(&qa_n, mlax.q_lora_rank, seq_len, &format!("{p}.self_attn.q_b_proj.weight")),
                     &format!("{p}.self_attn.q_b_proj.weight"),
                     seq_len,
+                    q_dim_m,
                 )
             } else {
                 self.mla_gemm(
                     &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
                     &format!("{p}.self_attn.q_proj.weight"),
                     seq_len,
+                    q_dim_m,
                 )
             };
             let q_full = Self::mla_flat(&q_full); // [seq, n_heads, q_head_d]
@@ -10936,6 +10967,7 @@ impl CutileGpuModel {
                 &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.kv_a_proj_with_mqa.weight")),
                 &format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
                 seq_len,
+                cache_d,
             );
             let kv_a = Self::mla_flat(&kv_a); // [seq, cache_d]
             let latent = {
@@ -10970,31 +11002,26 @@ impl CutileGpuModel {
                     kp.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
                 )
                 .unwrap();
-                std::fs::write(
-                    "/tmp/mla-dump-cos_pos.gpu.bin",
-                    cos_pos.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-                )
-                .unwrap();
-                std::fs::write(
-                    "/tmp/mla-dump-sin_pos.gpu.bin",
-                    sin_pos.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-                )
-                .unwrap();
             }
-            let k_pe_rot = self
-                .cutile_rope
-                .forward_device_scratch_custom(
-                    &Self::mla_flat(&k_pe),
-                    &positions,
-                    &cos_pos,
-                    &sin_pos,
-                    seq_len,
-                    1,
-                    rope_d,
-                    &mut ms.rope_k.borrow_mut(),
-                    stream,
-                )
-                .expect("MLA GPU: k rope failed");
+            // Norm-mode rope ON THE HOST: the cutile rope kernels pair
+            // element j with j+half (NEOX split-half -- the standard path
+            // permutes Q/K weight rows to match); the MLA rope portions
+            // are 64-wide tails of wider projections and cannot be
+            // row-permuted into that shape. The rope tensors are tiny
+            // ([seq, n_heads, 64]); MlaRope::apply is the exact CPU
+            // reference. A device Norm-mode rope kernel is the recorded
+            // follow-up.
+            let rope_host = |dev: &Arc<Tensor<f32>>, heads: usize| -> Arc<Tensor<f32>> {
+                let mut h = self.download_device_tensor(dev);
+                rope_tab.apply(&mut h, heads, rope_d, 0, &positions);
+                let out: Arc<Tensor<f32>> =
+                    api::copy_host_vec_to_device(&Arc::new(h))
+                        .sync_on(stream)
+                        .expect("MLA GPU: rope upload failed")
+                        .into();
+                out
+            };
+            let k_pe_rot = rope_host(&Self::mla_flat(&k_pe), 1);
 
             // -- assemble the padded latent K row [seq, pool_d] --------------
             // (V := K: the attention reads V only through the first
@@ -11050,20 +11077,7 @@ impl CutileGpuModel {
                 *ms.q_nope_buf.borrow_mut() = Some(buf.clone());
                 buf
             };
-            let q_pe_rot = self
-                .cutile_rope
-                .forward_device_scratch_custom(
-                    &Self::mla_flat(&q_pe),
-                    &positions,
-                    &cos_pos,
-                    &sin_pos,
-                    seq_len,
-                    n_heads,
-                    rope_d,
-                    &mut ms.rope_q.borrow_mut(),
-                    stream,
-                )
-                .expect("MLA GPU: q rope failed");
+            let q_pe_rot = rope_host(&Self::mla_flat(&q_pe), n_heads);
 
             sync_after("pre_absorb");
             // -- per-head absorb + q_attn assembly [seq, n_heads, pool_d] -----
@@ -11093,6 +11107,7 @@ impl CutileGpuModel {
                     &self.mla_gemm_in(&q_nope, nope_d, seq_len, &kb_h),
                     &kb_h,
                     seq_len,
+                    kv_lora,
                 );
                 if mla_trace && layer == 0 {
                     self.nan_report(&format!("mla L0 abs head{hd}"), &Self::mla_flat(&abs));
@@ -11252,6 +11267,7 @@ impl CutileGpuModel {
                     &self.mla_gemm_in(&lat, kv_lora, seq_len, &vb_h),
                     &vb_h,
                     seq_len,
+                    v_head_d,
                 );
                 if mla_trace && layer == 0 {
                     self.nan_report(&format!("mla L0 v_h head{hd}"), &Self::mla_flat(&v_h));
@@ -11312,6 +11328,7 @@ impl CutileGpuModel {
                 &self.mla_gemm_in(&attn_out, vo_dim, seq_len, &format!("{p}.self_attn.o_proj.weight")),
                 &format!("{p}.self_attn.o_proj.weight"),
                 seq_len,
+                h,
             );
             let o_padded = self.mla_pad_rows(&o_dev, h, h_pad, seq_len);
             hidden_dev = add(&hidden_dev, &o_padded, seq_len * h_pad);
@@ -11338,17 +11355,20 @@ impl CutileGpuModel {
                     &self.mla_gemm_in(&normed2_h, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
                     &format!("{p}.mlp.gate_proj.weight"),
                     seq_len,
+                    cfg.intermediate_size,
                 );
                 let up = self.mla_gemm(
                     &self.mla_gemm_in(&normed2_h, h, seq_len, &format!("{p}.mlp.up_proj.weight")),
                     &format!("{p}.mlp.up_proj.weight"),
                     seq_len,
+                    cfg.intermediate_size,
                 );
                 let act = silu(&Self::mla_flat(&gate), &Self::mla_flat(&up), seq_len, cfg.intermediate_size);
                 let down = self.mla_gemm(
                     &self.mla_gemm_in(&act, cfg.intermediate_size, seq_len, &format!("{p}.mlp.down_proj.weight")),
                     &format!("{p}.mlp.down_proj.weight"),
                     seq_len,
+                    h,
                 );
                 let down_padded = self.mla_pad_rows(&down, h, h_pad, seq_len);
                 hidden_dev = add(&hidden_dev, &down_padded, seq_len * h_pad);
@@ -11466,6 +11486,7 @@ impl CutileGpuModel {
             &self.mla_gemm_in(normed2_h, h, seq_len, &router_name),
             &router_name,
             seq_len,
+            n_experts,
         );
         let router_logits = self.download_device_tensor(&logits_dev);
         assert_eq!(router_logits.len(), seq_len * n_experts);
@@ -11537,11 +11558,13 @@ impl CutileGpuModel {
                 &self.mla_gemm_in(normed2_h, h, seq_len, &format!("{p}.mlp.shared_experts.gate_proj.weight")),
                 &format!("{p}.mlp.shared_experts.gate_proj.weight"),
                 seq_len,
+                s_inter,
             );
             let up = self.mla_gemm(
                 &self.mla_gemm_in(normed2_h, h, seq_len, &format!("{p}.mlp.shared_experts.up_proj.weight")),
                 &format!("{p}.mlp.shared_experts.up_proj.weight"),
                 seq_len,
+                s_inter,
             );
             let act = {
                 let mut bufs = ms.silu_bufs.borrow_mut();
@@ -11564,6 +11587,7 @@ impl CutileGpuModel {
                 &self.mla_gemm_in(&act, s_inter, seq_len, &format!("{p}.mlp.shared_experts.down_proj.weight")),
                 &format!("{p}.mlp.shared_experts.down_proj.weight"),
                 seq_len,
+                h,
             );
             self.mla_pad_rows(&down, h, h_pad, seq_len)
         } else {
@@ -11657,11 +11681,13 @@ impl CutileGpuModel {
                 &self.mla_gemm_in(&x_e, h_pad, n_e, &format!("{ep}.gate_proj.weight")),
                 &format!("{ep}.gate_proj.weight"),
                 n_e,
+                e_inter,
             );
             let up = self.mla_gemm(
                 &self.mla_gemm_in(&x_e, h_pad, n_e, &format!("{ep}.up_proj.weight")),
                 &format!("{ep}.up_proj.weight"),
                 n_e,
+                e_inter,
             );
             let act = {
                 let mut bufs = ms.silu_bufs.borrow_mut();
@@ -11688,6 +11714,7 @@ impl CutileGpuModel {
                 &self.mla_gemm_in(&act, e_inter_q6k, n_e, &format!("{ep}.down_proj.weight")),
                 &format!("{ep}.down_proj.weight"),
                 n_e,
+                h,
             );
             let down_pad = self.mla_pad_rows(&down, h, h_pad, n_e);
 
