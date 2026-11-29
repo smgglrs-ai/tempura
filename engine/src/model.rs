@@ -13762,14 +13762,17 @@ mod tests {
         // softcap) is exercised with f32 weights, so the comparison
         // isolates the GPU wiring from quantization-class differences.
         // Dimensions are lifted over the GPU GEMV minimum (k_pad % 64).
-        let mut cfg = gemma4_tiny_config(64);
-        cfg.hidden_size = 128;
-        cfg.head_dim = 64; // FULL-attention head dim
-        cfg.intermediate_size = 128;
-        cfg.gemma4.as_mut().unwrap().head_dim_swa = 32;
-        cfg.gemma4.as_mut().unwrap().head_dim_full = 64;
-        cfg.gemma4.as_mut().unwrap().rot_pairs_full = 8;
-        cfg.gemma4.as_mut().unwrap().ffn_sizes = vec![128, 128, 256, 128, 256];
+        let mut cfg = gemma4_tiny_config(512);
+        cfg.hidden_size = 512;
+        cfg.num_attention_heads = 4;
+        cfg.num_kv_heads = 2;
+        cfg.vocab_size = 512;
+        cfg.head_dim = 256; // FULL-attention head dim
+        cfg.intermediate_size = 512;
+        cfg.gemma4.as_mut().unwrap().head_dim_swa = 128;
+        cfg.gemma4.as_mut().unwrap().head_dim_full = 256;
+        cfg.gemma4.as_mut().unwrap().rot_pairs_full = 32;
+        cfg.gemma4.as_mut().unwrap().ffn_sizes = vec![512, 512, 1024, 512, 1024];
         let prompt: Vec<u32> = (0..12).collect();
 
         let cpu_model =
