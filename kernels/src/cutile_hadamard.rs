@@ -115,8 +115,13 @@ pub mod kernels {
 /// seen. Threaded through a RefCell by the caller (single engine thread,
 /// like every other cutile scratch).
 pub struct CutileHadamard {
-    scratch_a: Option<Tensor<f32>>,
-    scratch_b: Option<Tensor<f32>>,
+    /// Ping-pong scratch per EXACT element count: the cutile launch grid is
+    /// inferred from the output partition's tile count, so a reused
+    /// larger-than-needed buffer would inflate the grid past the input's
+    /// extent (launch check failure -- found on the Bonsai 4B hybrid run:
+    /// layer-0 down_proj grew the scratch, layer-1 gate then launched
+    /// 8224 blocks over a 2056-tile input).
+    scratch: std::cell::RefCell<std::collections::HashMap<usize, (Option<Tensor<f32>>, Option<Tensor<f32>)>>,
 }
 
 unsafe impl Send for CutileHadamard {}
@@ -125,25 +130,32 @@ unsafe impl Sync for CutileHadamard {}
 impl CutileHadamard {
     pub fn new() -> Self {
         Self {
-            scratch_a: None,
-            scratch_b: None,
+            scratch: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
     }
 
-    fn ensure_scratch(
-        scratch: &mut Option<Tensor<f32>>,
+    /// Take (or allocate) the ping-pong pair for exactly `n` elements.
+    /// Returns the map slot's buffers; the caller puts them back.
+    fn take_scratch_pair(
+        &self,
         stream: &Arc<Stream>,
         n: usize,
-    ) -> std::result::Result<Tensor<f32>, KernelError> {
-        if let Some(t) = scratch.take() {
-            if t.shape()[0] >= n as i32 {
-                return Ok(t);
-            }
-        }
-        let t: Tensor<f32> = api::zeros::<f32>(&[n])
-            .sync_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-        Ok(t)
+    ) -> std::result::Result<(Tensor<f32>, Tensor<f32>), KernelError> {
+        let mut map = self.scratch.borrow_mut();
+        let slot = map.entry(n).or_insert((None, None));
+        let a = match slot.0.take() {
+            Some(t) => t,
+            None => api::zeros::<f32>(&[n])
+                .sync_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        };
+        let b = match slot.1.take() {
+            Some(t) => t,
+            None => api::zeros::<f32>(&[n])
+                .sync_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        };
+        Ok((a, b))
     }
 
     /// Transform `x` (flat [m*width] device tensor) into a freshly
@@ -173,8 +185,7 @@ impl CutileHadamard {
         // The cutile entries CONSUME their tensor arguments and return them
         // in the result tuple; the scratch tensors are taken, partitioned,
         // and put back via unpartition (the RopeScratch pattern).
-        let buf_a = Self::ensure_scratch(&mut self.scratch_a, stream, n)?;
-        let buf_b = Self::ensure_scratch(&mut self.scratch_b, stream, n)?;
+        let (buf_a, buf_b) = self.take_scratch_pair(stream, n)?;
 
         // 1. signs pass: x -> buf_a
         let out_a = buf_a.partition([block]);
@@ -205,13 +216,18 @@ impl CutileHadamard {
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         let out_r = result_t.partition([block]);
         let scale = 1.0 / (block as f32).sqrt();
-        let (out_r, _x, _s) = kernels::hd_scale(out_r, Arc::new(cur), scale)
+        let (out_r, x_ret, _s) = kernels::hd_scale(out_r, Arc::new(cur), scale)
             .generics(vec![block.to_string()])
             .sync_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
-        self.scratch_a = Some(other);
-        self.scratch_b = None; // re-allocated on the next call (was consumed)
+        // Reclaim both ping-pong buffers for the next same-n transform.
+        let cur_back = Arc::try_unwrap(x_ret)
+            .expect("hd_scale: scratch Arc reclaim (single ref)");
+        let mut map = self.scratch.borrow_mut();
+        let slot = map.entry(n).or_insert((None, None));
+        slot.0 = Some(other);
+        slot.1 = Some(cur_back);
         Ok(Arc::new(out_r.unpartition()))
     }
 }
