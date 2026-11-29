@@ -121,7 +121,7 @@ pub struct CutileHadamard {
     /// extent (launch check failure -- found on the Bonsai 4B hybrid run:
     /// layer-0 down_proj grew the scratch, layer-1 gate then launched
     /// 8224 blocks over a 2056-tile input).
-    scratch: std::cell::RefCell<std::collections::HashMap<usize, (Option<Tensor<f32>>, Option<Tensor<f32>)>>,
+    scratch: std::cell::RefCell<std::collections::HashMap<usize, (Option<Tensor<f32>>, Option<Tensor<f32>>)>>,
 }
 
 unsafe impl Send for CutileHadamard {}
