@@ -765,11 +765,6 @@ struct MlaGpuState {
     moe_inv_buf: RefCell<Option<Arc<Tensor<i32>>>>,
     /// MoE per-expert weight row [seq] (f32, uploaded per expert).
     moe_w_buf: RefCell<Option<Arc<Tensor<f32>>>>,
-    /// MoE expert gather index upload [rows] (i32).
-    moe_idx_buf: RefCell<Option<Arc<Tensor<i32>>>>,
-    /// Dense-layer down_proj pad buffer [m, k_pad(e_inter)] when the
-    /// f32 weight needs padded columns.
-    dense_down_pad: RefCell<Option<Arc<Tensor<f32>>>>,
 }
 
 pub struct CutileGpuModel {
@@ -3766,8 +3761,6 @@ impl CutileGpuModel {
                 moe_acc: RefCell::new([None, None]),
                 moe_inv_buf: RefCell::new(None),
                 moe_w_buf: RefCell::new(None),
-                moe_idx_buf: RefCell::new(None),
-                dense_down_pad: RefCell::new(None),
             }
         });
 
