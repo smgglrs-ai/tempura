@@ -19,6 +19,9 @@ pub struct KvCache {
     num_layers: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    /// Per-slot head dim (uniform except Gemma-4, whose full-attention
+    /// slots run a wider head than the SWA slots).
+    head_dims: Vec<usize>,
     max_seq_len: usize,
     compressor: Option<Box<dyn KvCacheCompressor>>,
     k_compressed: Vec<Option<CompressedKV>>,
@@ -91,8 +94,9 @@ pub fn append_f32_as_f16(dst: &mut [u16], src: &[f32]) {
 
 impl KvCache {
     pub fn new(config: &ModelConfig) -> Self {
-        let num_cache_layers = config.num_attention_layers();
-        let layer_size = config.max_seq_len * config.num_kv_heads * config.head_dim;
+        let num_cache_layers = config.kv_cache_slot_count();
+        let head_dims = config.kv_cache_head_dims();
+        let slot_size = |l: usize| config.max_seq_len * config.num_kv_heads * head_dims[l];
         // llama.cpp always stores KV cache in F16. Use F16 when the model config
         // requests it (set by the GGUF loader for LLaMA-family models) or for
         // SquaredRelu (BitNet). The tiny_test() config leaves use_f16_kv=false
@@ -100,36 +104,36 @@ impl KvCache {
         let use_f16 = is_x86_feature_detected!("f16c")
             && (config.use_f16_kv || config.hidden_act == crate::config::HiddenAct::SquaredRelu);
         let k: Vec<Vec<f32>> = (0..num_cache_layers)
-            .map(|_| {
+            .map(|l| {
                 if use_f16 {
                     Vec::new()
                 } else {
-                    vec![0.0; layer_size]
+                    vec![0.0; slot_size(l)]
                 }
             })
             .collect();
         let v: Vec<Vec<f32>> = (0..num_cache_layers)
-            .map(|_| {
+            .map(|l| {
                 if use_f16 {
                     Vec::new()
                 } else {
-                    vec![0.0; layer_size]
+                    vec![0.0; slot_size(l)]
                 }
             })
             .collect();
         let k_f16: Vec<Vec<u16>> = (0..num_cache_layers)
-            .map(|_| {
+            .map(|l| {
                 if use_f16 {
-                    vec![0u16; layer_size]
+                    vec![0u16; slot_size(l)]
                 } else {
                     Vec::new()
                 }
             })
             .collect();
         let v_f16: Vec<Vec<u16>> = (0..num_cache_layers)
-            .map(|_| {
+            .map(|l| {
                 if use_f16 {
-                    vec![0u16; layer_size]
+                    vec![0u16; slot_size(l)]
                 } else {
                     Vec::new()
                 }
@@ -147,6 +151,7 @@ impl KvCache {
             num_layers: num_cache_layers,
             num_kv_heads: config.num_kv_heads,
             head_dim: config.head_dim,
+            head_dims,
             max_seq_len: config.max_seq_len,
             compressor: None,
             k_compressed: Vec::new(),
@@ -156,7 +161,8 @@ impl KvCache {
     }
 
     pub fn new_compressed(config: &ModelConfig, compressor: Box<dyn KvCacheCompressor>) -> Self {
-        let num_cache_layers = config.num_attention_layers();
+        let num_cache_layers = config.kv_cache_slot_count();
+        let head_dims = config.kv_cache_head_dims();
         let k: Vec<Vec<f32>> = (0..num_cache_layers).map(|_| Vec::new()).collect();
         let v: Vec<Vec<f32>> = (0..num_cache_layers).map(|_| Vec::new()).collect();
         let k_compressed: Vec<Option<CompressedKV>> = (0..num_cache_layers).map(|_| None).collect();
@@ -173,6 +179,7 @@ impl KvCache {
             num_layers: num_cache_layers,
             num_kv_heads: config.num_kv_heads,
             head_dim: config.head_dim,
+            head_dims,
             max_seq_len: config.max_seq_len,
             compressor: Some(compressor),
             k_compressed,
@@ -186,7 +193,7 @@ impl KvCache {
     }
 
     pub fn append_kv(&mut self, layer: usize, new_k: &[f32], new_v: &[f32], num_new_tokens: usize) {
-        let stride = self.num_kv_heads * self.head_dim;
+        let stride = self.num_kv_heads * self.head_dims[layer];
         let src_len = num_new_tokens * stride;
 
         if self.compressed {
@@ -258,10 +265,10 @@ impl KvCache {
         }
         debug_assert!(keep_from <= self.seq_len);
         let n_keep = self.seq_len - keep_from;
-        let stride = self.num_kv_heads * self.head_dim;
 
         if self.use_f16 {
             for layer in 0..self.num_layers {
+                let stride = self.num_kv_heads * self.head_dims[layer];
                 self.k_f16[layer].copy_within(keep_from * stride..(keep_from + n_keep) * stride, 0);
                 self.k_f16[layer][n_keep * stride..self.seq_len * stride].fill(0);
                 self.v_f16[layer].copy_within(keep_from * stride..(keep_from + n_keep) * stride, 0);
@@ -269,6 +276,7 @@ impl KvCache {
             }
         } else {
             for layer in 0..self.num_layers {
+                let stride = self.num_kv_heads * self.head_dims[layer];
                 self.k[layer].copy_within(keep_from * stride..(keep_from + n_keep) * stride, 0);
                 self.k[layer][n_keep * stride..self.seq_len * stride].fill(0.0);
                 self.v[layer].copy_within(keep_from * stride..(keep_from + n_keep) * stride, 0);
@@ -281,22 +289,22 @@ impl KvCache {
     }
 
     pub fn k_data_f16(&self, layer: usize, total_len: usize) -> &[u16] {
-        let len = total_len * self.num_kv_heads * self.head_dim;
+        let len = total_len * self.num_kv_heads * self.head_dims[layer];
         &self.k_f16[layer][..len]
     }
 
     pub fn v_data_f16(&self, layer: usize, total_len: usize) -> &[u16] {
-        let len = total_len * self.num_kv_heads * self.head_dim;
+        let len = total_len * self.num_kv_heads * self.head_dims[layer];
         &self.v_f16[layer][..len]
     }
 
     pub fn k_slice(&self, layer: usize) -> &[f32] {
-        let len = self.seq_len * self.num_kv_heads * self.head_dim;
+        let len = self.seq_len * self.num_kv_heads * self.head_dims[layer];
         &self.k[layer][..len]
     }
 
     pub fn v_slice(&self, layer: usize) -> &[f32] {
-        let len = self.seq_len * self.num_kv_heads * self.head_dim;
+        let len = self.seq_len * self.num_kv_heads * self.head_dims[layer];
         &self.v[layer][..len]
     }
 
@@ -315,10 +323,12 @@ impl KvCache {
                     let compressor = self.compressor.as_ref().unwrap();
                     Cow::Owned(compressor.decompress(c).unwrap())
                 }
-                None => Cow::Owned(vec![0.0f32; num_tokens * self.num_kv_heads * self.head_dim]),
+                None => {
+                    Cow::Owned(vec![0.0f32; num_tokens * self.num_kv_heads * self.head_dims[layer]])
+                }
             }
         } else if self.use_f16 {
-            let len = num_tokens * self.num_kv_heads * self.head_dim;
+            let len = num_tokens * self.num_kv_heads * self.head_dims[layer];
             let mut out = vec![0.0f32; len];
             #[cfg(target_arch = "x86_64")]
             unsafe {
@@ -326,7 +336,7 @@ impl KvCache {
             }
             Cow::Owned(out)
         } else {
-            let len = num_tokens * self.num_kv_heads * self.head_dim;
+            let len = num_tokens * self.num_kv_heads * self.head_dims[layer];
             Cow::Borrowed(&self.k[layer][..len])
         }
     }
@@ -338,10 +348,12 @@ impl KvCache {
                     let compressor = self.compressor.as_ref().unwrap();
                     Cow::Owned(compressor.decompress(c).unwrap())
                 }
-                None => Cow::Owned(vec![0.0f32; num_tokens * self.num_kv_heads * self.head_dim]),
+                None => {
+                    Cow::Owned(vec![0.0f32; num_tokens * self.num_kv_heads * self.head_dims[layer]])
+                }
             }
         } else if self.use_f16 {
-            let len = num_tokens * self.num_kv_heads * self.head_dim;
+            let len = num_tokens * self.num_kv_heads * self.head_dims[layer];
             let mut out = vec![0.0f32; len];
             #[cfg(target_arch = "x86_64")]
             unsafe {
@@ -349,7 +361,7 @@ impl KvCache {
             }
             Cow::Owned(out)
         } else {
-            let len = num_tokens * self.num_kv_heads * self.head_dim;
+            let len = num_tokens * self.num_kv_heads * self.head_dims[layer];
             Cow::Borrowed(&self.v[layer][..len])
         }
     }

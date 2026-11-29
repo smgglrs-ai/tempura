@@ -115,14 +115,14 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     embedding scale + logit softcapping, Phi parallel attn+FFN, MPT ALiBi,
     QK-norm, partial RoPE, sliding window, YaRN/NTK/LLaMA-3 rope scaling,
     MoE (n_experts), and hybrid `LayerKind::Attention|DeltaNet` layers.
-     The DeepSeek family (deepseek2/kimi_k2: V2-Lite/V2/V3/R1/K2) carries
-     `MlaConfig` + `DeepSeekMoeConfig` (latent dims, MoE shape/gating) and
-     forces the MQA-shaped latent KV cache.
-   - `mla.rs`: Multi-head Latent Attention CPU reference (llama.cpp
-     deepseek2.cpp absorbed semantics: the YaRN mscale chain, Norm-mode
-     rope on the qk_rope portions, per-head k_b absorb + MQA attention
-     over the latent rows + v_b up-projection; unit tests prove absorbed
-     == decompressed).
+    The DeepSeek family (deepseek2/kimi_k2: V2-Lite/V2/V3/R1/K2) carries
+    `MlaConfig` + `DeepSeekMoeConfig` (latent dims, MoE shape/gating) and
+    forces the MQA-shaped latent KV cache.
+  - `mla.rs`: Multi-head Latent Attention CPU reference (llama.cpp
+    deepseek2.cpp absorbed semantics: the YaRN mscale chain, Norm-mode
+    rope on the qk_rope portions, per-head k_b absorb + MQA attention
+    over the latent rows + v_b up-projection; unit tests prove absorbed
+    == decompressed).
   - `model.rs` (~11k lines): `TransformerModel<A,N,R,M,S>` forward paths —
     f32, quantized GGUF, BitNet persistent-thread decode/prefill (zero heap
     allocs in the layer loop). `CutileInferenceWrapper` for GPU.
@@ -265,7 +265,16 @@ locally.
      function names between source and Verus re-declarations
    - **Cross-validation** against llama.cpp itself via C-generated vectors
      (`tests-ggml/`)
-   - cuda-oxide and NVIDIA hardware are trusted infrastructure (like rustc/CPU)
+   - **Lean 4 (`#[verify]`, cuda-oxide preview)** proves Rust-level OXIDE
+     kernels at compile time — `no_oob_idx`, `disjoint_writes`,
+     `no_data_race`, `uniform_barriers` — and erases the proven bounds
+     checks before PTX lowering (first verified kernel: `quantize_q8_1`,
+     2026-11-28; recipe + boundary report in kernels/AGENTS.md and
+     docs/status). Hand-written PTX kernels and raw-pointer oxide kernels
+     remain trusted-infrastructure/beyond the grammar today.
+   - cuda-oxide's PTX codegen and NVIDIA hardware are trusted infrastructure
+     (like rustc/CPU); the Lean verification sits INSIDE the cuda-oxide
+     build, so its TCB adds only the lean-exporter + Lean kernel.
 
 4. **Inference traces are first-class.** Every forward pass produces a
    structured `InferenceTrace` at configurable granularity. The API exposes
@@ -352,23 +361,49 @@ fused Q+sigmoid-gate projection).
 **Models & loading**
 - [x] GGUF v3 (all ggml quant types incl. IQ2*/IQ3*/IQ4*, TQ1_0/TQ2_0, I2S,
       upstream Q2_0 (Bonsai 2) + prism.hadamard folded-weight runtime,
-      BF16; mmap zero-copy I2S/F16 access)
+      BF16; mmap zero-copy I2S/F16 access);
+      2026-11-28 (longtail): the loader's private legacy-quant
+      dequants (Q4_0/Q4_1/Q5_0/Q5_1) FIXED to ggml's split-half
+      nibble layout (were sequential 2j/2j+1 -- silent per-block
+      weight permutation on every legacy-quant tensor; found via
+      gemma-3-1b's Q5_0 mix, pinned bit-exact to the kernels
+      reference by test)
 - [x] Safetensors (F32/BF16→MXFP4 tiling), HF config.json auto-detection
 - [x] Tokenizer: HF tokenizer.json, GGUF-metadata extraction, chat templates
       (Jinja2/HF), special-token registration
-- [x] 7 architecture families, 31 model_types mapped (see config.rs)
-- [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1, Kimi
-      K2): absorbed CPU path, latent KV cache (1 kv head x
-      kv_lora+qk_rope), deepseek MoE (softmax/sigmoid routing, top-k +
-      selection bias, shared experts, leading dense layers), YaRN mscale
-      chain, tied lm_head; VALIDATED on DeepSeek-V2-Lite Q4_K_M ppl
-      1.0078x llama.cpp (2026-11-29; fresh llama.cpp conversion with the
-      split attn_k_b/attn_v_b tensors -- old fused attn_kv_b GGUFs are
-      NOT supported, re-convert). GPU/batch/f32 paths: open work
-      (guarded with clear panics)
+- [x] 7 architecture families (6 + DeepSeek-MLA), 29+ model_types
+      mapped (see config.rs);
+      2026-11-28 (branch longtail): Qwen3 dense+MoE (qk_norm, MoE keys,
+      real-model ppl-validated on Qwen3-0.6B, CPU/llama ratio 1.0096)
+      + Gemma-3 (5:1 sliding/global interleave with per-layer rope base
+      + query scale, real-model ppl-validated on gemma-3-1b-it, ratio
+      1.0038; f32 prefill path wired, quantized-decode SWA +
+      paged-attention window = recorded gaps) + Llama-4 config-level only (rope pairing/patterns parsed;
+      chunked attention + interleaved MoE NOT wired — do not claim
+      support); 2026-11-29 (branch gemma4): **Gemma-4 TEXT stack** —
+      dedicated forward_gemma4_quantized (per-layer SWA pattern array,
+      dual head dims 256/512, KV-shared layers, PLE per-layer
+      embeddings, partial NEOX rope on full layers via the rope_freqs
+      factors, unweighted per-head V RMSNorm, attn scale 1.0, GeGLU,
+      double-wide MLP on KV-shared layers, layer_output_scale, final
+      softcap), per-slot KV-cache head dims, gemma4 SPM-style-BPE
+      tokenizer, GGUF keys incl. scalar-or-array forms; REAL-MODEL
+      VALIDATED on gemma-4-E2B-it Q4_K_M: ppl 123.5597 vs llama.cpp
+      123.1802 = 1.0031 PASS, coherent greedy; MoE (26B-A4B), 12B
+      Unified input path, vision/audio, MTP drafters, GPU paths =
+      recorded gaps — do not claim them
 - [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent +
       chunked; VALIDATED on real qwen35-family weights: Qwen3.5-0.8B ppl
       1.0017x llama.cpp, Bonsai 2 4B 0.925x, chunked≡recurrent ≤1.4e-4)
+- [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
+      Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
+      kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/
+      sigmoid routing, top-k + selection bias, shared experts, leading
+      dense layers), YaRN mscale chain, tied lm_head; VALIDATED on
+      DeepSeek-V2-Lite Q4_K_M ppl 1.0078x llama.cpp (2026-11-29, fresh
+      llama.cpp conversion with the split attn_k_b/attn_v_b tensors --
+      old fused attn_kv_b GGUFs are NOT supported, re-convert).
+      GPU/batch/f32 paths: open work (guarded with clear panics)
 - [x] MoE (top-k routing, Qwen-style weight naming)
 - [x] BitNet b1.58 validated end-to-end vs microsoft/bitnet-b1.58-2B-4T-gguf
 
@@ -727,7 +762,17 @@ fused Q+sigmoid-gate projection).
       (1,2,4,5,8,16) NaN-free with bitwise-identical fresh-cache replay;
       single-seq 134 tok/s.
 
-**Decoding strategies**: speculative (target+draft; SERVING: greedy
+**Decoding strategies**: speculative (target+draft; SAMPLED/stochastic
+acceptance landed 2026-11-28 (branch longtail) on the CPU
+SpeculativeDecoder path: the standard Levy-Karp scheme — the draft
+samples from its own seeded distribution, accept w.p. min(1, p_t/p_d),
+rejection correction from the residual norm(max(p_t - p_d, 0)) —
+output-equivalent IN DISTRIBUTION to plain sampling (exact-math gate:
+30k-draw TV<0.02; the old naive rule fails it at TV=0.18; greedy
+temperature=0 unchanged/byte-identical); the serving batch spec + EAGLE
+paths remain greedy-only — recorded follow-up, EAGLE is the cheaper
+extension since its head provides a draft distribution);
+SERVING: greedy
 speculative decoding via `--draft-model <draft.gguf>` — a second small
 GPU model (e.g. Llama-3.2-1B for Llama-3.1-8B, same tokenizer family)
 drafts K tokens (TEMPURA_SPEC_K, default 4... measured best K=3) and the

@@ -1,10 +1,3 @@
-# tempura — current status & open work
-
-Verified gaps and open items. Do not assume they are done.
-Archive completed items to docs/history/.
-
-## Latest session status
-
 **STATUS 2026-11-29 (MLA — Multi-head Latent Attention landed + ppl-validated
 on DeepSeek-V2-Lite, and a PRE-EXISTING Q5_0/Q5_1 loader-dequant bug found
 and fixed as a side effect): MLA is the last missing attention variant —
@@ -58,18 +51,21 @@ QK4K-divisible).**
   incl. determinism + KV growth + MoE mix, config extraction, name
   mapping, expert split).
 
-**(2) THE Q5_0/Q5_1 BUG (pre-existing, fixed):** the loader-side
-`dequant_q5_0`/`dequant_q5_1` read the nibbles INTERLEAVED (element 2j
-low / 2j+1 high of byte j) — ggml packs elements 0..15 in the LOW
-nibbles and 16..31 in the HIGH nibbles of qs[16], qh bit i = element
-i's 5th bit (ggml-quants.c dequantize_row_q5_0; the `(qh >> (j+12)) &
-0x10` form extracts bit j+16). Every Q5_0/Q5_1 element dequantized
-through the loader f32 fallback was garbage. Never caught before
-because no exercised model routed those types through the fallback
-(the typed registry path was always correct; Llama-3.1-8B Q4_K_M has
-zero Q5_0/Q5_1 tensors — regression-checked, see (3)). Found via
-DeepSeek-V2-Lite: attn_k_b is Q5_0 (ne0=128), and the absorbed q_nope
-diverged from gguf-py on every element.
+**(2) THE Q5_0/Q5_1 BUG (pre-existing; fixed CONCURRENTLY on the longtail
+branch and here — at merge we adopt main's 8c17699, which also covers
+Q4_0/Q4_1 and is test-pinned; our independent finding + the merged fix):**
+the loader-side `dequant_q5_0`/`dequant_q5_1` read the nibbles
+INTERLEAVED (element 2j low / 2j+1 high of byte j) — ggml packs elements
+0..15 in the LOW nibbles and 16..31 in the HIGH nibbles of qs[16], qh
+bit i = element i's 5th bit (ggml-quants.c dequantize_row_q5_0; the
+`(qh >> (j+12)) & 0x10` form extracts bit j+16). Every Q5_0/Q5_1 element
+dequantized through the loader f32 fallback was garbage. longtail found
+it via gemma-3-1b's Q5_0 mix; this branch found it independently via
+DeepSeek-V2-Lite (attn_k_b is Q5_0 because ne0=128 is not QK4K-divisible;
+the absorbed q_nope diverged from gguf-py on every element — k_b f32
+maxdiff 0.32 -> 0.0 after the fix). No exercised model had routed those
+types through the fallback before (the typed registry path was always
+correct; Llama-3.1-8B Q4_K_M has zero Q5_0/Q5_1 tensors).
 
 **(3) VALIDATION (fishtank, branch mla):**
 - Model: DeepSeek-V2-Lite (base) — 16B MoE, 2.4B active, MLA, the
@@ -132,7 +128,101 @@ the model dir is patched for transformers 5.x (legacy-cache shims).
 
 ## Previous entries
 
-**STATUS 2026-11-28 (prefill differential round vs llama.cpp's CURRENT
+**STATUS 2026-11-29 (Gemma-4 text stack, branch `gemma4` from longtail —
+REAL-MODEL VALIDATED on the E2B: ppl vs llama.cpp 123.5597 vs 123.1802 =
+ratio 1.0031 PASS, coherent greedy generation; the whole gemma-4
+mechanism set — PLE, KV-shared layers, dual head dims, partial rope,
+V-norm — implemented in a dedicated forward, plus ONE real engine bug
+found and fixed via a llama-imatrix differential): (1) WHAT LANDS
+(engine config.rs / gguf_loader.rs / kv_cache.rs / model.rs /
+tokenizer.rs):
+   * **Config** — `Gemma4Extras`: per-layer SWA pattern ARRAY (GGUF
+     attention.sliding_window_pattern, HF layer_types; 4:1 on the E2B,
+     NOT gemma-3's modulo pattern), dual head dims (attention.
+     key_length_swa=256 vs key_length=512 on the E2B), KV-shared
+     layers (attention.shared_kv_layers=20 of 35 on the E2B: layers
+     >= n_own attend over layer n_own-(is_swa?2:1), no own K/V),
+     PLE dim (embedding_length_per_layer_input=256), per-layer FFN
+     widths (use_double_wide_mlp doubles it on KV-shared layers:
+     6144 -> 12288 on the E2B), rot_pairs_full (from the rope_freqs
+     tensor's 1.0-vs-1e30 factors). Attention scale is EXACTLY 1.0
+     (llama.cpp self.scaling=1.0, no 1/sqrt(d)); norms carry NO
+     (1+w) offset (converter norm_shift 0.0); GeGLU. Helpers:
+     layer_head_dim / layer_kv_slot / kv_cache_slot_count /
+     kv_cache_head_dims / layer_has_own_kv / layer_ffn_size.
+   * **KvCache** — per-slot head dims (full-attention slots run 512,
+     SWA slots 256 on the E2B; uniform for every other arch).
+   * **Forward** — dedicated `forward_gemma4_quantized` (every
+     mechanism is per-layer-shaped, so threading the generic paths
+     was riskier than isolation): PLE precompute (rms_norm with
+     eps*n_embd + folded 1/sqrt2 norm weights + sqrt(ple/2)-scaled
+     table lookup) and the per-layer gating block (gelu(inp_gate) *
+     per-layer input -> proj -> post_norm -> residual), KV-shared
+     layers, partial NEOX rope on full layers (pairs < rot_pairs,
+     theta 1e6 vs swa 10000), unweighted per-head V RMSNorm before
+     the cache write, q/k weighted head-norms, Gemma-2-style
+     attn/ffn post-norms, per-layer widths, layer_output_scale,
+     final logit softcap 30. GEMMs through the ggml mul_mat_q
+     dispatcher (typed/mmap/f32); TEMPURA_G4_F32MM=1 switches to an
+     exact f32-dequant class (llamafile parity) and
+     TEMPURA_G4_NO_VNORM / TEMPURA_G4_DEBUG / TEMPURA_G4_DUMP /
+     TEMPURA_G4_IMATRIX are bisect/diff knobs.
+   * **Loader** — gemma4 keys incl. the scalar-or-array
+     feed_forward_length / head_count_kv / sliding_window_pattern,
+     PLE + rope_freqs + per-layer tensor name mappings
+     (blk.N.inp_gate/proj/post_norm -> ple.*, layer_output_scale),
+     the PLE table kept RAW (per-token row dequant — the f32
+     expansion would be vocab*ple_total*4 = 9.4GB), and
+     dequant_table_row (F32/F16/Q4K/Q5K/Q6K/Q8_0 rows; Q5_K
+     bit-exact vs the ggml reference by unit test).
+   * **Tokenizer** — gemma4 = SPM-style BPE (llama.cpp
+     LLAMA_VOCAB_PRE_TYPE_GEMMA4): Replace(' '->U+2581) normalizer,
+     newline-split pre-tokenizer, byte-fallback+fuse decoder,
+     merges from the GGUF; prompt tokens bit-identical to
+     llama-tokenize on the E2B.
+   * **VALIDATION (fishtank, unsloth gemma-4-E2B-it)** —
+     Q4_K_M, 32x512-token wikitext-2 chunks: tempura CPU 123.5597 vs
+     llama.cpp 786da859 123.1802 = 1.0031 PASS (8160 tokens,
+     0 NaN; /tmp/gemma4-ppl-32.log on fishtank). Q8_0, 8 chunks
+     (exercises the Q8_0 PLE-table row dequant): 182.0415 vs
+     181.1131 = 1.0051 PASS (/tmp/gemma4-ppl-q8.log). Greedy smoke:
+     "The capital of France is Paris." / "Water boils at a
+     temperature of 100 degrees Celsius at standard atmospheric
+     pressure" (llama: "...100°C at standard atmospheric pressure"
+     — same content; the Q8_K-activation-quant class vs llamafile
+     shows as wording, not quality). CPU-only (no-GPU) leg; decode
+     ~4.3 tok/s through mul_mat_q m=1 (validation-speed, not
+     tuned).
+   * **THE BUG THE DIFFERENTIAL CAUGHT** (the round's real find): the
+     v_proj presence check consulted only get_f32/get_typed — the
+     mmap'd Q6_K v_proj was invisible, so EVERY layer silently fell
+     into the "use_alternative_attention" V:=K fallback (V = raw
+     pre-norm K). Symptom: greedy garbage, ppl 912x. FOUND via a
+     llama-side activation differential: patched the local
+     llama-imatrix with an IK_DUMP_FILE value-dump callback
+     (llama-tensor names/values/norms), added the mirror
+     TEMPURA_G4_DUMP to our forward, and walked the chain —
+     inp_scaled/attn_norm/Q/K-normed bit-identical, V diverged,
+     kqv_out (=V at pos 0) pinned the o_proj input, and the
+     inline-f32 cross-check exonerated the GEMM. Also documented
+     along the way: mul_mat_q's Q8_K activation quantization is a
+     NUMERICS-CLASS difference vs llama.cpp's llamafile-sgemm (which
+     dequantizes to f32) — on this model's outlier-heavy normalized
+     activations a single 40x outlier zeroes its whole 256-block;
+     harmless for the ppl gate (1.0031) but visible in greedy
+     wording; kernels gained a batched-vs-single mul_mat_q
+     consistency test.
+   * **Partials / out of scope v1** (documented honestly): MoE (the
+     26B-A4B: shared-expert MLP + softmax-router-with-scale MoE FFN
+     are parsed in the loader's key set but NOT wired into the
+     forward), the 12B Unified linear-projection input path,
+     vision/audio (SigLIP + conformer), MTP drafters
+     (gemma4-assistant), the GPU paths (cutile/oxide know nothing
+     of gemma-4; the cutile leg would need the same per-layer
+     plumbing), and the 31B/12B/E4B sizes (config + loader handle
+     them generically but only the E2B is validated). The
+     llama-imatrix patch on /data/llama-dbg is a LOCAL debug hack
+     (whitelisted value dumps, no math changes).**STATUS 2026-11-28 (prefill differential round vs llama.cpp's CURRENT
 checkout — fresh cuda-oxide re-validated with the baseline UNMOVED, the
 current-checkout differential table rebuilt (their tree got FASTER:
 10077 tok/s pp128 at 786da859), three deltas landed taking exact-mode
@@ -386,6 +476,232 @@ v_heads != qk_heads):**
   pages — the p24 story); Kani/proptest coverage for hadamard.rs
   beyond the unit tests. The /data/llama-dbg instrumented llama.cpp
   clone (LLAMA_TENSOR_DEBUG) stays on fishtank as reusable tooling.
+
+**STATUS 2026-11-28 (cuda-oxide `#[verify]` ADOPTED: the PTX-layer
+verification gap is now PARTIALLY CLOSED — `quantize_q8_1`
+(tools/oxide-gemv-q4k) is tempura's first Lean-4-VERIFIED oxide kernel,
+`no_oob_idx(x, out_qs, out_ds)` + `disjoint_writes(out_qs, out_ds)`
+proved at compile time with 3 mir.assert bounds checks ERASED before PTX
+lowering, all runtime gates green + outputs A/B byte-identical vs the
+old PTX; the adoption recipe + the honest boundary report below).**
+Work: branch `verify-adoption`, worktree ../tempura-verify; upstream
+cuda-oxide at b9e9c240c (the #1851 `#[verify]` preview + the hardening
+chain through the full launch_contract requires grammar).
+
+1. **WHAT WAS PROVED.** `quantize_q8_1` quantizes f32 activations to the
+   Q8_1 packed format (the activation side of EVERY q4k/q6k GEMV and mmq
+   launch; its ds-word layout change was the 2026-11-18 follow-up; the
+   OOB class it guards against is the 2026-11-17 dual_block bug class).
+   The contract:
+   `#[launch_contract(domain=1, block=(128,1,1), requires=(x.len() >= k,
+   out_ds.len()*32 >= k, out_qs.len() >= out_ds.len()*8))]` +
+   `#[verify(no_oob_idx(x, out_qs, out_ds), disjoint_writes(out_qs,
+   out_ds))]`. Lean 4.33.1 (via elan, the CudaOxide library in
+   cuda-oxide/oxide-proofs-preview) discharged every VC with 0 sorryAx;
+   the backend erased the 3 proven bounds checks. The kernel's two
+   `unsafe get_unchecked_mut` stores became safe indexed stores —
+   the exact pattern the capability exists for.
+
+2. **RUNTIME GATES (fishtank, RTX 5090, all with the VERIFIED PTX
+   loaded).** bench-decode-ops: 97 PASS / 0 FAIL; bench-probe-q4k-batch:
+   PASS; compute-sanitizer memcheck over both: 0 errors; A/B vs the old
+   PTX (main tree binary): every q8/quantize-related printed value
+   byte-identical (only timing jitter differs). The PTX entry ABI is
+   unchanged (`&mut [u32]` and `DisjointSlice` both lower to {ptr, len};
+   only the pointer alignment attribute became more precise).
+
+3. **THE BOUNDARY REPORT (upstream-feedback document — what the current
+   grammar CANNOT express for tempura's kernels):**
+   - **Hand-written PTX-string kernels are outside entirely** —
+     `q4k_gemv_sm120_kpar8_dual_block` (the OOB-read bug),
+     `q4k_mmq_batch_sm120` + j64/j128 (bank-conflict padding, k-split),
+     `q6k_mmq_batch_sm120` (SWAR unpack), `kv_scatter_write*`. The
+     fragment-mapping invariants (the invented-mapping bug class) have
+     no contract clause at all today; these would need PTX-level
+     verification (a different layer than #1851's MIR-level).
+   - **Raw-pointer oxide kernels fail closed**: oxide-decode-attn's
+     `oxide_decode_attn*` take `*mut f32` / `*const u64` (per-request
+     device-resident run-base pointers + device-read kv_lens — the
+     frozen-position-RoPE fix design). Verifying them needs a
+     re-signature to slices with explicit length params (a real
+     refactor; the device indirection itself may never be expressible).
+   - **Helper-inlining budget**: `#[inline(always)]` helpers past a few
+     statements are NOT MIR-inlined at the PostMem2Reg pause
+     (`f32_to_f16_bits`, ~25 stmts, had to be expanded manually; helpers
+     calling `#[inline(never)]` shuffle intrinsics are never inlined).
+     Kernels with large dequant helpers (`q4k_gemv_decode`'s
+     `unpack_scales_6bit`) need manual expansion before they can be
+     verified — mechanical but invasive.
+   - **u32 index math is verified modulo 2^32**: guards like
+     `q8_blk*32 < k` cannot imply `q8_blk < len` (wraparound) — all
+     guard/index arithmetic must be lifted to u64.
+   - **`disjoint_writes` witness automation handles only
+     global-index-shaped write maps** (identity, len-1-idx, and —
+     discovered this round — exact guarded divisions like gid/4 by
+     lane%4==0 writers). Arbitrary derived packing indices fail.
+   - **`requires` grammar**: no division (`out_qs.len() >= k/4` is
+     inexpressible; used `out_ds.len()*32 >= k` instead).
+   - **Verdict**: the capability is genuinely useful TODAY for
+     slice-based Rust oxide kernels with simple write maps (the
+     quantizer, the elementwise/cast kernels), and every fail-closed
+     error message was precise and actionable. The bug-history
+     priority kernels mostly live past the boundary.
+
+4. **FOLLOW-UPS (recorded, not done):** (a) verify the remaining
+   slice-based kernels in oxide-gemv-q4k/q6k (each needs the helper
+   expansion + u64 index lift); (b) upstream conversation: PTX-level
+   contracts for the hand-written kernels, a `div` in requires, a
+   fragment-mapping clause; (c) authoring features (`#[device(export)]`,
+   256-input ptx_asm!) untouched this round — the host wrappers' manual
+   symbol export remains the candidate.
+
+   MERGE NOTE (2026-11-29): main independently landed a faster 8-lane
+   rewrite of `quantize_q8_1` the same day (byte-identical outputs,
+   quantize 0.79 -> 0.28 ms/step, part of the prefill differential
+   round). The merge keeps the 8-lane kernel as the PRODUCTION
+   `quantize_q8_1` and preserves this branch's Lean-verified 32-lane
+   form as `quantize_q8_1_verified` (same #[launch_contract]/#[verify]
+   clauses, still compiled + verified in-crate). Follow-up (d):
+   re-express the 8-lane kernel in the verified grammar — its helper
+   calls (`quantize_q8_1_elem`, `f32_to_f16_bits`) must be
+   inline-expanded per the recipe's helper rule.
+
+**STATUS 2026-11-28 (long-tail round, worktree `longtail` — architecture
+
+coverage: Qwen3 dense+MoE / Gemma-3 / Llama-4 config+forward mappings
+landed with CPU tests, REAL-MODEL VALIDATION on Qwen3-0.6B (ppl vs
+llama.cpp), and the sampled-speculation follow-up implemented with the
+standard stochastic-acceptance scheme + distributional gates): (1)
+ARCHITECTURE COVERAGE (engine/src/config.rs + gguf_loader.rs +
+model.rs). The name-level mapping already existed (qwen3/qwen3moe/
+gemma3/llama4 in from_gguf_name); what was missing is the QUIRKS:
+   * **Qwen3** — use_qk_norm now set for qwen3/qwen3moe HF configs
+     (GGUF path already detected it via q_norm tensors); qwen3moe MoE
+     keys (num_experts/num_experts_per_tok) + moe_intermediate_size
+     fallback (HF configs of MoE models carry no plain
+     intermediate_size). No bias, SiLU, NEOX pairing — all inherited.
+     REAL-MODEL VALIDATED: Qwen3-0.6B-Q8_0 (pulled to the fishtank
+     cache) loads + runs GPU and CPU; ppl vs llama.cpp 418f905:
+     tempura CPU 19.0673 vs llama 18.8857 = ratio 1.0096 PASS
+     (the 1.10-ratio pattern; 32x512-token wikitext-2 chunks,
+     8160 tokens, 0 NaN steps). GPU-side note: the cutile leg
+     PANICS on this model (gemm_d2d_slot rank error, tied-embed
+     lm_head shape -- cutile_gpu_forward.rs:4598, recorded
+     follow-up, /tmp/longtail-logs/ppl-qwen3.log on fishtank).
+   * **Gemma-3** — the 5:1 sliding/global interleave (GGUF
+     {arch}.attention.sliding_window_pattern + {arch}.rope.
+     freq_base_swa; HF sliding_window_pattern + rope_local_base_freq)
+     with llama.cpp's exact layer rule (set_swa_pattern(n,
+     dense_first=false): layer il is SWA iff il % n < n-1 — layers
+     0-4 SWA, 5 global, ...); per-layer rope base (10000 local vs 1e6
+     global) routed through layer_rope_theta at EVERY rope call site
+     in the layer loops (f32 + quantized prefill + decode paths);
+     windowed prefill attention in the f32 path (CpuAttention.
+     forward_windowed: causal+window, previously prefill had NO
+     window support at all); the query pre-attention scale
+     (attn_scale_denominator: HF query_pre_attn_scalar, or llama.cpp's
+     62-layer hidden/heads rule for GGUF 27B) routed through
+     layer_attn_scale; softcap keys already parsed (gemma-3 configs
+     carry null — the removal is the default). GGUF loader now reads
+     attention.sliding_window at all (was always None!). GAPS
+     (recorded, do not assume): the QUANTIZED decode path
+     (forward_quantized decode) has no per-layer window support
+     (only the f32 prefill path is wired — matters beyond ctx 512
+     for the 1B (window 512) / 1024 for 4B+); CpuPagedAttention has
+     no window parameter.
+   * **Llama-4** — config-level only, honestly partial: NORM rope
+     pairing fixed on the HF path (GGUF already had it), the 3:1
+     chunked/full interleave + no-rope-layer-step ((il+1)%4==0 skips
+     RoPE, llama.cpp rope_pattern) parsed with layer_uses_rope; the
+     forward wiring is NOT done — Llama-4 needs chunked attention
+     with attention temperature (attn_temp_floor_scale 8192, scale
+     0.1, offset 1.0), interleaved MoE every interleave_moe_layer_
+     step with shared experts, and per-layer no-RoPE routing. Do not
+     claim Llama-4 support.
+   * ModelConfig gained per-layer helpers (layer_is_sliding,
+     layer_sliding_window, layer_rope_theta, layer_attn_scale,
+     layer_uses_rope) + 4 new fields (sliding_window_pattern,
+     rope_theta_swa, attn_scale_denominator, no_rope_layer_step).
+   * **Gemma-3 REAL-MODEL VALIDATED**: gemma-3-1b-it Q4_K_M
+     (unsloth mix: q/k/gate/up Q5_0, v Q8_0, attn_output Q4_K,
+     ffn_down Q6_K/Q4_K) — tempura CPU ppl 27.0098 vs llama
+     26.9085 = ratio 1.0038 PASS (same corpus/chunking), greedy
+     generation coherent ("The capital of France is Paris. The
+     largest city..."). This flushed out TWO real bugs:
+     (a) the GGUF loader's private legacy-quant dequants
+     (Q4_0/Q4_1/Q5_0/Q5_1) read the 32-value blocks SEQUENTIALLY
+     (2j/2j+1) instead of ggml's SPLIT-HALF layout (qs[j] low
+     nibble = element j, high nibble = element j+16; qh bit i =
+     element i) -- every Q5_0 tensor in the model was silently
+     weight-permuted within each 32-element block (nll/token ~17,
+     garbage). FIXED to the split-half layout + pinned bit-exact
+     to the kernels crate's ggml reference by a random-block unit
+     test. NOTE: this bug affected ANY GGUF model with legacy-
+     quant tensors loaded through the f32-dequant route (Q4_0,
+     Q4_1, Q5_0, Q5_1, mixed-quant files) -- not gemma-specific.
+     The kernels crate's own dequant was always correct; the
+     C cross-validation only exercises that path.
+     (b) llama.cpp's rope_freq_base_train_swa DEFAULTS to 10000
+     when the GGUF omits {arch}.rope.freq_base_swa (the official
+     gemma-3 GGUFs do) -- fixed + the interleave-pattern defaults
+     (6/4) when attention.sliding_window_pattern is absent.
+   * CPU gates: 6 new config tests + 2 forward tests (the interleave
+     changes output vs full attention with identical weights AND is
+     bit-deterministic; rope_theta_swa reaches the forward path).
+     Workspace suite (excl. bench-gpu, laptop): all green (24 test
+     binaries, 0 failures).
+(2) SAMPLED SPECULATION (engine/src/speculative.rs) — the recorded
+follow-up "greedy-only leaves temperature>0 on plain decode" is
+CLOSED on the standalone-draft (SpeculativeDecoder) path: the standard
+Levy-Karp/Medusa stochastic acceptance replaces the old naive rule.
+The OLD rule was WRONG in two ways: the draft drafted GREEDILY
+(sample_token(.., None) = argmax — degenerates p_d to a point mass)
+and acceptance was deterministic (accept iff p_t >= p_d) with the
+rejection correction drawn from the FULL p_t — both skew the output
+distribution. The NEW scheme: the draft SAMPLES from its own
+post-chain distribution (draft session's seeded RNG); accept d with
+prob min(1, p_t(d)/p_d(d)) (draw from the target session's seeded
+RNG); on rejection the correction comes from the residual
+norm(max(p_t - p_d, 0)) — emitted tokens are then draws from EXACTLY
+the target's conditionals (output-equivalent IN DISTRIBUTION to plain
+sampling; deliberately NOT byte-identical). Greedy (temperature=0) is
+unchanged — byte-identity preserved. GATES, with the honest
+statistics recorded: (a) PRIMARY — an exact-math simulation test
+(30k draws, adversarial p_t/p_d, TV < 0.02) which the OLD scheme
+FAILS at TV=0.18 (the gate has teeth); (b) end-to-end likelihood
+gate — E[log p_target(token_2)] agrees between plain and spec decode
+(measured delta 0.005 nats, gate 0.08 at n=1500; the old scheme is
+statistically indistinguishable from correct at tiny-model scale —
+measured 0.006 vs 0.005 — so histogram/likelihood tests at practical
+n have NO power; the exact-math gate is the real one, the likelihood
+gate checks the wiring); (c) per-seed determinism (same seed ->
+identical output). Kani harnesses for the residual (in-bounds,
+normalized) and the acceptance ratio. (3) REAL-MODEL VALIDATION of the sampled-spec path
+(tools/bench-gpu/src/bin/spec_probe, fishtank): target
+Qwen3-0.6B-Q8_0 + draft Qwen2.5-0.5B-Instruct-Q8_0 (same 151936
+vocab; draft pulled to /data/models -- the new fishtank model
+store, 3.7TB NVMe; ~/.cache/tempura/models stays valid for
+reads), temp 0.8 / top-k 40 / top-p 0.95, K=4, 8 seeds x 48
+tokens: DETERMINISM PASS (same seed -> byte-identical 48-token
+run); LIKELIHOOD PASS (mean logp plain -1.3240 vs spec -1.2510,
+delta 0.073 < 0.25 gate -- within 1 SE at n=384/leg);
+acceptance 184/745 = 0.247 (a weak-draft pair by design: the
+rejection + residual-correction path is heavily exercised).
+Run log: /tmp/longtail-logs/spec-probe.log on fishtank.
+(3b) SCOPE of the sampled-spec
+work: the standalone-draft CPU path (v1 machinery). The SERVING batch
+spec path + EAGLE remain greedy-only — extending stochastic
+acceptance there needs the verify forward to expose per-row
+distributions (currently argmax-only on GPU) and per-session
+acceptance RNG plumbing through the batch scheduler; the EAGLE head
+does provide a draft distribution (its lm_head over the draft vocab +
+d2t mapping), so EAGLE is the cheaper of the two to extend —
+recorded as the follow-up, not done this round. (4) WORKTREE
+DISCIPLINE: all of this landed on branch `longtail` (worktree
+../tempura-longtail + the fishtank clone ~/Code/github.com/smgglrs-
+ai/tempura-longtail, tmux session longtail-gpu, logs /tmp/longtail-
+logs/) — NOT in the main tree (the parallel agent owns it). Merge to
+main pending the GPU validation being green + coordination.**
 
 **STATUS 2026-11-27 (EAGLE-3 verify-cost round — the wall DECOMPOSED and
 it is NOT what the recorded follow-ups assumed: the verify already

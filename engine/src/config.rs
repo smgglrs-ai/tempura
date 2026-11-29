@@ -50,6 +50,25 @@ pub struct ModelConfig {
     pub ssm_a: Option<f32>,
     pub dt_bias: Option<Vec<f32>>,
     pub rope_dim: Option<usize>,
+    /// Gemma-3 / Llama-4 interleaved attention pattern: layer `il` is
+    /// sliding-window iff `il % pattern < pattern - 1` (llama.cpp
+    /// `set_swa_pattern(n, dense_first=false)`; GGUF
+    /// {arch}.attention.sliding_window_pattern, HF sliding_window_pattern).
+    /// Gemma-3: 6 (5 SWA + 1 global). Llama-4: 4 (3 chunked + 1 full).
+    pub sliding_window_pattern: Option<usize>,
+    /// RoPE base for sliding-window layers (Gemma-3: 10000 local vs 1e6
+    /// global; GGUF {arch}.rope.freq_base_swa, HF rope_local_base_freq).
+    pub rope_theta_swa: Option<f32>,
+    /// Attention scale denominator: scale = 1/sqrt(this) instead of
+    /// 1/sqrt(head_dim). Gemma-3 query_pre_attn_scalar (12B/27B use 256
+    /// with head_dim 256/128... llama.cpp derives it by model type:
+    /// 27B -> 1/sqrt(hidden/heads), else 1/sqrt(head_dim)).
+    pub attn_scale_denominator: Option<f32>,
+    /// Llama-4 no-RoPE layer step: layer `il` skips RoPE iff
+    /// `(il + 1) % step == 0` (llama.cpp rope_pattern). Parsed but NOT yet
+    /// wired into the forward paths (recorded gap: Llama-4 also needs
+    /// chunked attention + interleaved MoE).
+    pub no_rope_layer_step: Option<usize>,
     /// RoPE mscale (llama.cpp rope_attn_factor / YaRN mscale): multiplies
     /// the rope cos/sin, scaling rotated Q and K. Read UNCONDITIONALLY from
     /// {arch}.rope.scaling.attn_factor -- Phi longrope applies 1.1902 even
@@ -62,6 +81,36 @@ pub struct ModelConfig {
     pub mla: Option<MlaConfig>,
     /// deepseek2 MoE block shape (absent = plain dense FFN everywhere).
     pub deepseek_moe: Option<DeepSeekMoeConfig>,
+    /// Gemma-4 architecture extras (all five sizes, text stack). Present
+    /// iff the model is a gemma4; see Gemma4Extras for the mechanism list.
+    pub gemma4: Option<Gemma4Extras>,
+}
+
+/// Gemma-4 per-layer architecture (llama.cpp src/models/gemma4.cpp):
+/// - per-layer SWA pattern ARRAY (attention.sliding_window_pattern as an
+///   array, HF layer_types) -- not the Gemma-3 modulo pattern;
+/// - per-layer-TYPE head dims: SWA layers attention.key_length_swa (HF
+///   head_dim), full layers attention.key_length (HF global_head_dim);
+/// - full-attention layers rotate only the first `rot_pairs_full` NEOX
+///   pairs (HF partial_rotary_factor 0.25; the GGUF ships a rope_freqs
+///   tensor whose 1e30 factors freeze the tail pairs);
+/// - KV-shared layers (attention.shared_kv_layers): the last N layers
+///   carry no K/V -- they attend over layer `n_own - (is_swa ? 2 : 1)`;
+/// - PLE (per-layer embeddings, E2B/E4B only:
+///   embedding_length_per_layer_input, HF hidden_size_per_layer_input);
+/// - per-layer FFN width (use_double_wide_mlp doubles it on KV-shared
+///   layers; GGUF feed_forward_length as an array);
+/// - attention scale is exactly 1.0 (no 1/sqrt(d)); V gets an unweighted
+///   per-head RMSNorm before the cache write.
+#[derive(Debug, Clone)]
+pub struct Gemma4Extras {
+    pub swa_pattern: Vec<bool>,
+    pub head_dim_swa: usize,
+    pub head_dim_full: usize,
+    pub rot_pairs_full: usize,
+    pub kv_shared_layers: usize,
+    pub ple_dim: usize,
+    pub ffn_sizes: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,7 +225,9 @@ impl Architecture {
             "deepseek2" | "deepseek2-ocr" | "kimi_k2" => Architecture::DeepSeek,
             "gpt2" | "gptj" | "gptneox" | "starcoder" | "refact" => Architecture::Gpt2,
             "phi2" | "phi3" | "phimoe" => Architecture::Phi,
-            "gemma" | "gemma2" | "gemma3" => Architecture::Gemma,
+            "gemma" | "gemma2" | "gemma3" | "gemma4" | "gemma4_text" | "gemma4-assistant" => {
+                Architecture::Gemma
+            }
             "falcon" => Architecture::Falcon,
             "mpt" => Architecture::Mpt,
             _ => Architecture::Llama,
@@ -283,10 +334,15 @@ impl ModelConfig {
             ssm_a: None,
             dt_bias: None,
             rope_dim: None,
+            sliding_window_pattern: None,
+            rope_theta_swa: None,
+            attn_scale_denominator: None,
+            no_rope_layer_step: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
             mla: None,
             deepseek_moe: None,
+            gemma4: None,
         }
     }
 
@@ -326,10 +382,15 @@ impl ModelConfig {
             ssm_a: None,
             dt_bias: None,
             rope_dim: None,
+            sliding_window_pattern: None,
+            rope_theta_swa: None,
+            attn_scale_denominator: None,
+            no_rope_layer_step: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
             mla: None,
             deepseek_moe: None,
+            gemma4: None,
         }
     }
 
@@ -369,10 +430,15 @@ impl ModelConfig {
             ssm_a: None,
             dt_bias: None,
             rope_dim: None,
+            sliding_window_pattern: None,
+            rope_theta_swa: None,
+            attn_scale_denominator: None,
+            no_rope_layer_step: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
             mla: None,
             deepseek_moe: None,
+            gemma4: None,
         }
     }
 
@@ -412,10 +478,15 @@ impl ModelConfig {
             ssm_a: None,
             dt_bias: None,
             rope_dim: None,
+            sliding_window_pattern: None,
+            rope_theta_swa: None,
+            attn_scale_denominator: None,
+            no_rope_layer_step: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
             mla: None,
             deepseek_moe: None,
+            gemma4: None,
         }
     }
 
@@ -455,10 +526,15 @@ impl ModelConfig {
             ssm_a: None,
             dt_bias: None,
             rope_dim: None,
+            sliding_window_pattern: None,
+            rope_theta_swa: None,
+            attn_scale_denominator: None,
+            no_rope_layer_step: None,
             rope_attn_factor: 1.0,
             rope_scaling: None,
             mla: None,
             deepseek_moe: None,
+            gemma4: None,
         }
     }
 
@@ -468,7 +544,17 @@ impl ModelConfig {
     }
 
     pub fn from_hf_json(json: &str) -> Result<Self, ConfigError> {
-        let v: serde_json::Value = serde_json::from_str(json)?;
+        let root: serde_json::Value = serde_json::from_str(json)?;
+        // Gemma-4 HF configs nest the text stack under text_config (the
+        // top level is the multimodal wrapper). The GGUF converter reads
+        // the same nesting.
+        let v: &serde_json::Value = if root.get("model_type").and_then(|t| t.as_str())
+            == Some("gemma4")
+        {
+            root.get("text_config").unwrap_or(&root)
+        } else {
+            &root
+        };
 
         let hidden_size = v["hidden_size"]
             .as_u64()
@@ -487,6 +573,8 @@ impl ModelConfig {
             as usize;
         let intermediate_size = v["intermediate_size"]
             .as_u64()
+            // Qwen3-MoE carries only the per-expert size
+            .or_else(|| v["moe_intermediate_size"].as_u64())
             .ok_or(ConfigError::MissingField("intermediate_size"))?
             as usize;
         let vocab_size = v["vocab_size"]
@@ -511,16 +599,21 @@ impl ModelConfig {
             .and_then(|v| v.as_f64())
             .unwrap_or(1e-5) as f32;
 
+        let model_type = v.get("model_type").and_then(|v| v.as_str());
+
         let hidden_act = match v.get("hidden_act").and_then(|v| v.as_str()) {
             Some("relu2") => HiddenAct::SquaredRelu,
             Some("gelu") | Some("gelu_new") => HiddenAct::Gelu,
             Some("gelu_fast") | Some("gelu_quick") => HiddenAct::GeluQuick,
             Some("relu") => HiddenAct::Relu,
             Some("geglu") => HiddenAct::GeGLU,
+            // Gemma-4: "gelu_pytorch_tanh" gated FFN = GeGLU (llama.cpp
+            // LLM_FFN_GELU + LLM_FFN_PAR).
+            _ if matches!(model_type, Some("gemma4") | Some("gemma4_text")) => {
+                HiddenAct::GeGLU
+            }
             _ => HiddenAct::SiluGate,
         };
-
-        let model_type = v.get("model_type").and_then(|v| v.as_str());
 
         let architecture = match model_type {
             Some(mt) => Architecture::from_gguf_name(mt),
@@ -528,7 +621,7 @@ impl ModelConfig {
         };
 
         let rope_type = match model_type {
-            Some("bitnet") => RopeType::Norm,
+            Some("bitnet") | Some("llama4") => RopeType::Norm,
             _ => RopeType::Neox,
         };
 
@@ -576,6 +669,177 @@ impl ModelConfig {
             })
         });
 
+        // Qwen3: per-head Q/K RMSNorm on every layer, no attention bias,
+        // SiLU FFN, NEOX rope pairing (same as qwen2). MoE variants carry
+        // their expert counts under moe-specific keys with a per-expert
+        // intermediate size.
+        let use_qk_norm = match model_type {
+            Some("qwen3") | Some("qwen3moe") => true,
+            Some("gemma4") | Some("gemma4_text") => true,
+            _ => false,
+        };
+
+        let (n_experts, n_experts_used, intermediate_size) = match model_type {
+            Some("qwen3moe") => (
+                v.get("num_experts")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize,
+                v.get("num_experts_per_tok")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize,
+                v.get("moe_intermediate_size")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(intermediate_size),
+            ),
+            _ => (0, 0, intermediate_size),
+        };
+
+        // Gemma-3: interleaved 5:1 sliding/global layers with a separate
+        // local rope base, and the pre-attention query scale. llama.cpp
+        // derives the scale denominator by model type (27B:
+        // hidden/heads, else head_dim); HF carries it explicitly as
+        // query_pre_attn_scalar.
+        let sliding_window_pattern = match model_type {
+            Some("gemma3") => v
+                .get("sliding_window_pattern")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize),
+            Some("llama4") => Some(4),
+            _ => None,
+        };
+        let rope_theta_swa = match model_type {
+            Some("gemma3") => Some(
+                v.get("rope_local_base_freq")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(10000.0) as f32,
+            ),
+            _ => None,
+        };
+        let attn_scale_denominator = match model_type {
+            Some("gemma3") => {
+                let scalar = v
+                    .get("query_pre_attn_scalar")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as f32);
+                scalar.or({
+                    // llama.cpp rule when the HF key is absent (GGUF loads):
+                    // 27B -> hidden/heads, else head_dim.
+                    if num_layers == 62 {
+                        Some(hidden_size as f32 / num_attention_heads as f32)
+                    } else {
+                        Some(head_dim as f32)
+                    }
+                })
+            }
+            _ => None,
+        };
+        let no_rope_layer_step = match model_type {
+            Some("llama4") => Some(4),
+            _ => None,
+        };
+
+        // Gemma-4 (HF text_config): layer_types array, SWA/full head dims,
+        // KV-shared layers, PLE, double-wide MLP, rope_parameters per layer
+        // type (full layers use "proportional" rope = partial rotation).
+        let is_gemma4 = matches!(model_type, Some("gemma4") | Some("gemma4_text"));
+        let gemma4 = if is_gemma4 {
+            let head_dim_swa = head_dim;
+            let head_dim_full = v
+                .get("global_head_dim")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(head_dim_swa);
+            let swa_pattern: Vec<bool> = v
+                .get("layer_types")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|t| t.as_str() == Some("sliding_attention"))
+                        .collect()
+                })
+                .unwrap_or_else(|| (0..num_layers).map(|il| il % 5 != 4).collect());
+            let kv_shared_layers = v
+                .get("num_kv_shared_layers")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let double_wide = v
+                .get("use_double_wide_mlp")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ffn_sizes = if double_wide && kv_shared_layers > 0 {
+                let first_shared = num_layers - kv_shared_layers;
+                (0..num_layers)
+                    .map(|il| {
+                        if il < first_shared {
+                            intermediate_size
+                        } else {
+                            intermediate_size * 2
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![intermediate_size; num_layers]
+            };
+            let partial_rotary_full = v
+                .get("rope_parameters")
+                .and_then(|rp| rp.get("full_attention"))
+                .and_then(|rp| rp.get("partial_rotary_factor"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32;
+            let rot_pairs_full =
+                (head_dim_full as f32 * partial_rotary_full / 2.0).round() as usize;
+            let ple_dim = v
+                .get("hidden_size_per_layer_input")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            Some(Gemma4Extras {
+                swa_pattern,
+                head_dim_swa,
+                head_dim_full,
+                rot_pairs_full,
+                kv_shared_layers,
+                ple_dim,
+                ffn_sizes,
+            })
+        } else {
+            None
+        };
+        // ModelConfig.head_dim is the FULL-attention head dim (matches the
+        // GGUF attention.key_length); the SWA dim rides in the extras.
+        let head_dim = if is_gemma4 {
+            gemma4.as_ref().map(|g| g.head_dim_full).unwrap_or(head_dim)
+        } else {
+            head_dim
+        };
+        let attn_scale_denominator = if is_gemma4 {
+            // Gemma-4 self.scaling = 1.0 (llama.cpp hparams.f_attention_scale
+            // = 1.0f): NO 1/sqrt(head_dim) in the softmax.
+            Some(1.0)
+        } else {
+            attn_scale_denominator
+        };
+        let rope_theta_swa = if is_gemma4 {
+            Some(
+                v.get("rope_parameters")
+                    .and_then(|rp| rp.get("sliding_attention"))
+                    .and_then(|rp| rp.get("rope_theta"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(10000.0) as f32,
+            )
+        } else {
+            rope_theta_swa
+        };
+        let rope_theta = if is_gemma4 {
+            v.get("rope_parameters")
+                .and_then(|rp| rp.get("full_attention"))
+                .and_then(|rp| rp.get("rope_theta"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(rope_theta as f64) as f32
+        } else {
+            rope_theta
+        };
+
         Ok(Self {
             hidden_size,
             intermediate_size,
@@ -591,7 +855,7 @@ impl ModelConfig {
             layer_norm_eps,
             tensor_parallel_size: 1,
             quantization,
-            use_qk_norm: false,
+            use_qk_norm,
             use_f16_kv: false,
             sliding_window: v
                 .get("sliding_window")
@@ -600,14 +864,8 @@ impl ModelConfig {
             hidden_act,
             rope_type,
             architecture,
-            n_experts: v
-                .get("num_local_experts")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            n_experts_used: v
-                .get("num_experts_per_tok")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
+            n_experts,
+            n_experts_used,
             use_layernorm: matches!(
                 architecture,
                 Architecture::Falcon | Architecture::Mpt | Architecture::Phi
@@ -625,7 +883,9 @@ impl ModelConfig {
                 || v.get("parallel_attn")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
-            rmsnorm_offset: matches!(architecture, Architecture::Gemma),
+            // Gemma-4 norms carry no (1+w) offset (converter norm_shift
+            // 0.0, HF plain RMSNorm weights).
+            rmsnorm_offset: matches!(architecture, Architecture::Gemma) && !is_gemma4,
             attn_logit_softcapping: v
                 .get("attn_logit_softcapping")
                 .and_then(|v| v.as_f64())
@@ -641,8 +901,13 @@ impl ModelConfig {
             ssm_a: None,
             dt_bias: None,
             rope_dim: None,
+            sliding_window_pattern,
+            rope_theta_swa,
+            attn_scale_denominator,
+            no_rope_layer_step,
             rope_attn_factor: 1.0,
             rope_scaling,
+            gemma4,
         })
     }
 
@@ -663,6 +928,136 @@ impl ModelConfig {
                     })
                     .collect()
             }
+        }
+    }
+
+    /// Layer `il` uses a sliding attention window (Gemma-3/Llama-4
+    /// interleave). A plain `sliding_window` with no pattern applies to
+    /// every layer. Gemma-4 carries an explicit per-layer pattern array.
+    pub fn layer_is_sliding(&self, layer: usize) -> bool {
+        if let Some(g4) = &self.gemma4 {
+            return g4.swa_pattern.get(layer).copied().unwrap_or(true);
+        }
+        if self.sliding_window.is_none() {
+            return false;
+        }
+        match self.sliding_window_pattern {
+            None => true,
+            Some(n) if n > 0 => layer % n < n - 1,
+            Some(_) => true,
+        }
+    }
+
+    /// Effective head dim for layer `il` (Gemma-4: SWA layers use
+    /// key_length_swa, full layers key_length).
+    pub fn layer_head_dim(&self, layer: usize) -> usize {
+        match &self.gemma4 {
+            Some(g4) => {
+                if self.layer_is_sliding(layer) {
+                    g4.head_dim_swa
+                } else {
+                    g4.head_dim_full
+                }
+            }
+            None => self.head_dim,
+        }
+    }
+
+    /// FFN width for layer `il` (Gemma-4 double-wide MLP on KV-shared
+    /// layers).
+    pub fn layer_ffn_size(&self, layer: usize) -> usize {
+        match &self.gemma4 {
+            Some(g4) => g4.ffn_sizes.get(layer).copied().unwrap_or(self.intermediate_size),
+            None => self.intermediate_size,
+        }
+    }
+
+    /// Number of KV cache slots (Gemma-4: only layers with own KV get a
+    /// slot; KV-shared layers read another layer's cache).
+    pub fn kv_cache_slot_count(&self) -> usize {
+        match &self.gemma4 {
+            Some(g4) => self.num_layers.saturating_sub(g4.kv_shared_layers),
+            None => self.num_attention_layers(),
+        }
+    }
+
+    /// Per-slot head dims for the KV cache (Gemma-4 slots have mixed
+    /// head dims: full-attention slots run key_length).
+    pub fn kv_cache_head_dims(&self) -> Vec<usize> {
+        match &self.gemma4 {
+            Some(_) => (0..self.kv_cache_slot_count())
+                .map(|slot| self.layer_head_dim(slot))
+                .collect(),
+            None => vec![self.head_dim; self.kv_cache_slot_count()],
+        }
+    }
+
+    /// KV cache slot that layer `il` reads. Gemma-4 KV-shared layers
+    /// attend over layer `n_own - (is_swa(il) ? 2 : 1)` (llama.cpp
+    /// kv_source_impl) -- a shared SWA layer reads the last SWA layer
+    /// with own KV, a shared full layer the last full one.
+    pub fn layer_kv_slot(&self, layer: usize) -> usize {
+        match &self.gemma4 {
+            Some(g4) => {
+                let n_own = self.num_layers - g4.kv_shared_layers;
+                if layer < n_own {
+                    layer
+                } else {
+                    n_own - if self.layer_is_sliding(layer) { 2 } else { 1 }
+                }
+            }
+            None => self
+                .cache_layer_map()
+                .get(layer)
+                .copied()
+                .flatten()
+                .unwrap_or(layer),
+        }
+    }
+
+    /// Whether layer `il` owns its KV cache slot (writes K/V).
+    pub fn layer_has_own_kv(&self, layer: usize) -> bool {
+        match &self.gemma4 {
+            Some(g4) => layer < self.num_layers - g4.kv_shared_layers,
+            None => matches!(
+                self.layer_kinds.as_ref().map(|k| k[layer]),
+                None | Some(crate::config::LayerKind::Attention)
+            ),
+        }
+    }
+
+    /// Effective sliding window for layer `il` (None = full attention).
+    pub fn layer_sliding_window(&self, layer: usize) -> Option<usize> {
+        if self.layer_is_sliding(layer) {
+            self.sliding_window
+        } else {
+            None
+        }
+    }
+
+    /// Effective RoPE base for layer `il` (SWA layers carry their own base
+    /// on Gemma-3: 10000 local vs 1e6 global).
+    pub fn layer_rope_theta(&self, layer: usize) -> f32 {
+        if self.layer_is_sliding(layer) {
+            self.rope_theta_swa.unwrap_or(self.rope_theta)
+        } else {
+            self.rope_theta
+        }
+    }
+
+    /// Effective attention scale for layer `il`.
+    pub fn layer_attn_scale(&self, head_dim: usize) -> f32 {
+        let denom = self
+            .attn_scale_denominator
+            .unwrap_or(head_dim as f32);
+        1.0 / denom.sqrt()
+    }
+
+    /// Layer `il` applies RoPE (Llama-4 skips every `step`-th layer).
+    pub fn layer_uses_rope(&self, layer: usize) -> bool {
+        match self.no_rope_layer_step {
+            Some(step) if step > 0 => (layer + 1) % step != 0,
+            _ => true,
         }
     }
 
@@ -905,6 +1300,89 @@ mod tests {
         assert_eq!(c.architecture, Architecture::Gemma);
     }
 
+
+    #[test]
+    fn test_from_hf_json_gemma4_text_config() {
+        // E2B-shaped (scaled down): nested text_config, layer_types array,
+        // dual head dims, KV-shared layers, PLE, double-wide MLP.
+        let json = r#"{
+            "model_type": "gemma4",
+            "text_config": {
+                "model_type": "gemma4_text",
+                "hidden_size": 1536,
+                "intermediate_size": 6144,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 1,
+                "num_hidden_layers": 10,
+                "vocab_size": 262144,
+                "max_position_embeddings": 131072,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "hidden_size_per_layer_input": 256,
+                "num_kv_shared_layers": 4,
+                "use_double_wide_mlp": true,
+                "sliding_window": 512,
+                "rms_norm_eps": 1e-6,
+                "hidden_activation": "gelu_pytorch_tanh",
+                "final_logit_softcapping": 30.0,
+                "layer_types": ["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],
+                "rope_parameters": {
+                    "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"},
+                    "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+                }
+            }
+        }"#;
+        let c = ModelConfig::from_hf_json(json).unwrap();
+        let g = c.gemma4.as_ref().expect("gemma4 extras");
+        assert_eq!(c.architecture, Architecture::Gemma);
+        assert_eq!(c.hidden_act, HiddenAct::GeGLU);
+        assert!(c.use_qk_norm);
+        assert!(!c.rmsnorm_offset, "gemma4 norms carry no (1+w) offset");
+        assert!(c.embedding_scale);
+        assert_eq!(c.head_dim, 512, "head_dim is the FULL-attention dim");
+        assert_eq!(g.head_dim_swa, 256);
+        assert_eq!(g.head_dim_full, 512);
+        assert_eq!(g.rot_pairs_full, 64, "512 * 0.25 / 2");
+        assert_eq!(g.kv_shared_layers, 4);
+        assert_eq!(g.ple_dim, 256);
+        assert_eq!(g.ffn_sizes, vec![6144; 6].into_iter().chain(vec![12288; 4]).collect::<Vec<_>>());
+        assert_eq!(c.layer_rope_theta(0), 10000.0, "SWA theta");
+        assert_eq!(c.layer_rope_theta(4), 1000000.0, "full theta");
+        assert_eq!(c.layer_attn_scale(512), 1.0, "self.scaling = 1.0");
+        assert_eq!(c.layer_attn_scale(256), 1.0);
+        assert_eq!(c.layer_head_dim(0), 256);
+        assert_eq!(c.layer_head_dim(4), 512);
+        assert_eq!(c.kv_cache_slot_count(), 6);
+        assert_eq!(c.layer_kv_slot(5), 5, "own layer");
+        // Shared SWA layer 6 reads slot 6-2=4 (SWA); shared full layer 9
+        // reads slot 6-1=5 (full).
+        assert_eq!(c.layer_kv_slot(6), 4);
+        assert_eq!(c.layer_kv_slot(9), 5);
+        assert!(!c.layer_has_own_kv(9));
+        assert!(c.layer_has_own_kv(5));
+        assert_eq!(c.kv_cache_head_dims(), vec![256, 256, 256, 256, 512, 256]);
+        assert_eq!(c.final_logit_softcapping, Some(30.0));
+    }
+
+    #[test]
+    fn test_gemma4_swa_pattern_layers() {
+        let mut c = ModelConfig::tiny_test();
+        c.sliding_window = Some(8);
+        c.gemma4 = Some(crate::config::Gemma4Extras {
+            swa_pattern: vec![true, true, true, true, false],
+            head_dim_swa: 16,
+            head_dim_full: 16,
+            rot_pairs_full: 4,
+            kv_shared_layers: 0,
+            ple_dim: 0,
+            ffn_sizes: vec![32; 5],
+        });
+        c.num_layers = 5;
+        for il in 0..5 {
+            assert_eq!(c.layer_is_sliding(il), il != 4);
+        }
+    }
+
     #[test]
     fn test_tiny_gemma_preset() {
         let c = ModelConfig::tiny_gemma();
@@ -971,6 +1449,155 @@ mod tests {
         assert_eq!(ModelConfig::llama2_7b().architecture, Architecture::Llama);
         assert_eq!(ModelConfig::micro_llama().architecture, Architecture::Llama);
         assert_eq!(ModelConfig::tiny_test().architecture, Architecture::Llama);
+    }
+
+    #[test]
+    fn test_from_hf_json_qwen3() {
+        let json = r#"{
+            "model_type": "qwen3",
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 28,
+            "vocab_size": 151936,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "max_position_embeddings": 40960
+        }"#;
+        let c = ModelConfig::from_hf_json(json).unwrap();
+        assert_eq!(c.architecture, Architecture::Llama);
+        assert_eq!(c.rope_type, RopeType::Neox);
+        assert!(c.use_qk_norm, "Qwen3 must enable qk_norm");
+        assert_eq!(c.n_experts, 0);
+        assert_eq!(c.head_dim, 128);
+    }
+
+    #[test]
+    fn test_from_hf_json_qwen3moe() {
+        let json = r#"{
+            "model_type": "qwen3moe",
+            "hidden_size": 2048,
+            "moe_intermediate_size": 768,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 28,
+            "vocab_size": 151936,
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "norm_topk_prob": true
+        }"#;
+        let c = ModelConfig::from_hf_json(json).unwrap();
+        assert_eq!(c.architecture, Architecture::Llama);
+        assert!(c.use_qk_norm);
+        assert_eq!(c.n_experts, 128);
+        assert_eq!(c.n_experts_used, 8);
+        assert_eq!(c.intermediate_size, 768, "moe_intermediate_size fallback");
+    }
+
+    #[test]
+    fn test_from_hf_json_gemma3_interleave() {
+        let json = r#"{
+            "model_type": "gemma3",
+            "hidden_size": 1152,
+            "intermediate_size": 6912,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "num_hidden_layers": 26,
+            "vocab_size": 262144,
+            "head_dim": 256,
+            "query_pre_attn_scalar": 256,
+            "hidden_act": "geglu",
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "rope_local_base_freq": 10000.0,
+            "sliding_window": 1024,
+            "sliding_window_pattern": 6
+        }"#;
+        let c = ModelConfig::from_hf_json(json).unwrap();
+        assert_eq!(c.architecture, Architecture::Gemma);
+        assert_eq!(c.sliding_window, Some(1024));
+        assert_eq!(c.sliding_window_pattern, Some(6));
+        assert_eq!(c.rope_theta_swa, Some(10000.0));
+        assert_eq!(c.attn_scale_denominator, Some(256.0));
+        assert_eq!(c.hidden_act, HiddenAct::GeGLU);
+        // 5:1 interleave: layers 0-4 SWA, layer 5 global (llama.cpp
+        // set_swa_pattern(n, dense_first=false): il % n < n - 1).
+        for il in 0..26 {
+            let expect_swa = il % 6 < 5;
+            assert_eq!(
+                c.layer_is_sliding(il),
+                expect_swa,
+                "layer {il} sliding={expect_swa}"
+            );
+            assert_eq!(c.layer_sliding_window(il), if expect_swa { Some(1024) } else { None });
+        }
+        assert_eq!(c.layer_rope_theta(0), 10000.0);
+        assert_eq!(c.layer_rope_theta(5), 1000000.0);
+        assert!((c.layer_attn_scale(256) - 1.0 / 256.0f32.sqrt()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_from_hf_json_gemma3_27b_scale_rule() {
+        // Without query_pre_attn_scalar, the 62-layer (27B) model uses
+        // hidden/heads as the scale denominator (llama.cpp).
+        let json = r#"{
+            "model_type": "gemma3",
+            "hidden_size": 5376,
+            "intermediate_size": 28672,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 16,
+            "num_hidden_layers": 62,
+            "vocab_size": 262144,
+            "head_dim": 128,
+            "sliding_window": 1024,
+            "sliding_window_pattern": 6
+        }"#;
+        let c = ModelConfig::from_hf_json(json).unwrap();
+        assert_eq!(c.attn_scale_denominator, Some(5376.0 / 32.0));
+    }
+
+    #[test]
+    fn test_from_hf_json_llama4_pattern() {
+        let json = r#"{
+            "model_type": "llama4",
+            "hidden_size": 5120,
+            "intermediate_size": 8192,
+            "num_attention_heads": 40,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 48,
+            "vocab_size": 202048,
+            "head_dim": 128,
+            "interleave_moe_layer_step": 1,
+            "sliding_window": 8192
+        }"#;
+        let c = ModelConfig::from_hf_json(json).unwrap();
+        assert_eq!(c.architecture, Architecture::Llama);
+        assert_eq!(c.rope_type, RopeType::Norm, "llama4 is a NORM-rope arch");
+        assert_eq!(c.no_rope_layer_step, Some(4));
+        // llama.cpp rope_pattern: (il + 1) % step != 0 -> layers 3, 7, 11...
+        // skip RoPE.
+        assert!(c.layer_uses_rope(0));
+        assert!(!c.layer_uses_rope(3));
+        assert!(c.layer_uses_rope(4));
+        assert!(!c.layer_uses_rope(7));
+        assert_eq!(c.sliding_window_pattern, Some(4));
+        assert!(c.layer_is_sliding(0));
+        assert!(!c.layer_is_sliding(3));
+    }
+
+    #[test]
+    fn test_sliding_window_without_pattern_applies_to_all_layers() {
+        let mut c = ModelConfig::tiny_test();
+        c.sliding_window = Some(64);
+        assert!(c.layer_is_sliding(0));
+        assert!(c.layer_is_sliding(1));
+        assert_eq!(c.layer_sliding_window(1), Some(64));
+        // No window configured at all.
+        let plain = ModelConfig::tiny_test();
+        assert!(!plain.layer_is_sliding(0));
+        assert_eq!(plain.layer_sliding_window(0), None);
     }
 
     #[test]

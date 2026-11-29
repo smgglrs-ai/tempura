@@ -32,7 +32,7 @@
  *   The 4 j-groups are fully unrolled, each processing 2 elements per lane.
  */
 
-use cuda_device::{DisjointSlice, DynamicSharedArray, kernel, ptx_asm, thread, warp};
+use cuda_device::{DisjointSlice, DynamicSharedArray, kernel, launch_contract, ptx_asm, thread, verify, warp};
 // NOTE: dp4a_s32 requires the upstream oxide backend (cuda-oxide/crates/rustc-codegen-cuda)
 // which includes dp4a in its intrinsic catalog. The fork backend (crates/rustc-codegen-cuda)
 // does not. Build q4k_gemv_decode_q8 only when the upstream backend is available.
@@ -1005,6 +1005,151 @@ mod kernels {
                     (f32_to_f16_bits(d) as u32) | ((sumqi & 0xFFFF) << 16);
             }
         }
+
+    // MERGE NOTE (2026-11-29, verify-adoption merge): main independently
+    // landed a faster 8-lane rewrite of quantize_q8_1 (same day, byte-identical
+    // outputs, 0.79 -> 0.28 ms/step) which stays the PRODUCTION entry point;
+    // this Lean-verified 32-lane form is kept as quantize_q8_1_verified so the
+    // #[verify] proof + adoption recipe remain live in-crate. Follow-up:
+    // re-express the 8-lane kernel in the verified grammar (helpers must be
+    // inline-expanded; see kernels/AGENTS.md recipe).
+    // NOTE: the params are `&mut [u32]` (not DisjointSlice) so the derived
+    // write indices (q8_blk*8 + lane/4, q8_blk) can be safe indexed stores
+    // Lean reasons about -- DisjointSlice's safe accessor only accepts the
+    // thread's own 1D coordinate. Both lower to the same {ptr, len} ABI, so
+    // the tempura host wrapper's raw 7-param launch is unchanged.
+    /// Quantize f32 activations to Q8_1 packed format on GPU.
+    ///
+    /// Each warp (32 lanes) handles one 32-element Q8_1 block:
+    ///   out_qs[blk * 8 .. blk * 8 + 8] = 8 u32s of packed i8 (4 per u32)
+    ///   out_ds[blk]                      = f16 scale d as u16 in low 16 bits
+    ///
+    /// Grid:  (ceil(K/32) + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK blocks
+    /// Block: WARPS_PER_BLOCK * 32 threads
+    ///
+    /// Lean 4 verification (2026-11-28, cuda-oxide #[verify] preview):
+    /// - `no_oob_idx(x, out_qs, out_ds)`: every access stays in bounds given
+    ///   the launch requires (`x.len() >= k`, `out_ds.len() * 32 >= k`,
+    ///   `out_qs.len() >= out_ds.len() * 8`) -- the SAME invariant whose
+    ///   violation class shipped the 2026-11-17 dual_block OOB reads (that
+    ///   kernel is hand-written PTX, outside #[verify]'s reach; see
+    ///   docs/status + kernels/AGENTS.md boundary report).
+    /// - `disjoint_writes(out_qs, out_ds)`: distinct 1D threads never write
+    ///   the same slot. The write indices are expressed as exact divisions of
+    ///   the global thread index (gid/4 for the lane%4==0 qs writers,
+    ///   gid/32 for the lane==0 ds writer) so the per-writer map is
+    ///   injective on the guarded writer domain.
+    /// The previously-`unsafe` get_unchecked_mut writes are now safe indexed
+    /// stores whose mir.assert bounds checks Lean proves redundant (and the
+    /// backend erases before PTX lowering).
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (x.len() >= k, out_ds.len() * 32 >= k, out_qs.len() >= out_ds.len() * 8),
+    )]
+    #[verify(no_oob_idx(x, out_qs, out_ds), disjoint_writes(out_qs, out_ds))]
+    #[kernel]
+    pub fn quantize_q8_1_verified(
+        out_qs: &mut [u32],  // [K/4] packed i8 activations
+        out_ds: &mut [u32],  // [K/32] f16 scale (u16 in low bits)
+        x: &[f32],
+        k: u32,
+    ) {
+        let tid     = thread::threadIdx_x();
+        let bid     = thread::blockIdx_x();
+        let warp_id = tid / 32;
+        let lane    = tid % 32;
+        let q8_blk  = bid * WARPS_PER_BLOCK + warp_id;  // Q8_1 block index
+        let elem    = q8_blk * 32 + lane;
+
+        let xi  = if elem < k { x[elem as usize] } else { 0.0_f32 };
+        let axi = if xi < 0.0 { -xi } else { xi };
+
+        // Butterfly warp-reduce max, expanded inline: the Lean exporter
+        // fail-closes on un-inlined helper calls, and helpers that call
+        // inline(never) shuffle intrinsics are not MIR-inlined before the
+        // PostMem2Reg pause. warp::shuffle_xor_f32 itself is a whitelisted
+        // cuda_device call.
+        let mut amax = axi;
+        let mut t = warp::shuffle_xor_f32(amax, 16); if t > amax { amax = t; }
+        t = warp::shuffle_xor_f32(amax, 8);  if t > amax { amax = t; }
+        t = warp::shuffle_xor_f32(amax, 4);  if t > amax { amax = t; }
+        t = warp::shuffle_xor_f32(amax, 2);  if t > amax { amax = t; }
+        t = warp::shuffle_xor_f32(amax, 1);  if t > amax { amax = t; }
+        let d = if amax == 0.0 { 1.0_f32 } else { amax / 127.0_f32 };
+
+        // Quantize: round to nearest, clamp to [-127, 127]
+        let qf = xi / d;
+        let rounded = (qf + if qf >= 0.0 { 0.5 } else { -0.5 }) as i32;
+        let qi = if rounded > 127 { 127 } else if rounded < -127 { -127 } else { rounded };
+        let qi_u8 = (qi as u32) & 0xFF;
+
+        // Pack 4 lanes per u32: lane l writes with 3 shuffles to collect neighbours.
+        let qi0 = warp::shuffle(qi_u8, (lane / 4) * 4 + 0);
+        let qi1 = warp::shuffle(qi_u8, (lane / 4) * 4 + 1);
+        let qi2 = warp::shuffle(qi_u8, (lane / 4) * 4 + 2);
+        let qi3 = warp::shuffle(qi_u8, (lane / 4) * 4 + 3);
+        let packed_qi = qi0 | (qi1 << 8) | (qi2 << 16) | (qi3 << 24);
+
+        // Lane 0 of each 4-group writes one packed u32 to out_qs.
+        // The write index is expressed as gid/4 (== q8_blk*8 + lane/4 for the
+        // lane%4==0 writers, since block=128 is a multiple of 4) and the guard
+        // math is u64: the Lean VC discharge is over u32 modular arithmetic
+        // otherwise, where `q8_blk*32 < k` does NOT imply
+        // `q8_blk < out_ds.len()` (wraparound) and the no_oob proof fails.
+        if lane % 4 == 0 {
+            let gid = (bid as u64) * 128 + tid as u64;
+            // Guard: the word's first element is in range. For the lane%4==0
+            // writers the word's first element index IS gid (word = gid/4 and
+            // gid%4==0), so the guard is exactly gid < k -- identical to the
+            // original q8_blk*32 + (lane/4)*4 < k.
+            if gid < k as u64 {
+                out_qs[(gid / 4) as usize] = packed_qi;
+            }
+        }
+        // Exact integer warp sum of the block's q8 values (|sum| <= 32*127
+        // < 2^12, fits s16). Stashed in the HIGH 16 bits of the ds word for
+        // the mma128 prefill kernel's Q4K min-term: the rowsum is then one
+        // b16 load instead of ~38 scalar ops + 4 shuffles per (row,
+        // sub-block, m16 tile). All other consumers read only the low f16
+        // and ignore the high bits. The stored integer equals the sum the
+        // mma kernels computed inline (same addends), so per-row numerics
+        // are unchanged.
+        let mut sumqi = qi as u32;
+        let mut delta = 16u32;
+        while delta >= 1 {
+            sumqi = sumqi.wrapping_add(warp::shuffle_xor(sumqi, delta));
+            delta /= 2;
+        }
+        // Lane 0 writes the f16 scale + the rowsum. f32_to_f16_bits is
+        // expanded inline: the #[verify] path cannot call it -- helpers past
+        // the MIR always-inline size budget stay un-inlined at the
+        // PostMem2Reg pause and the Lean exporter fail-closes on the call.
+        // Body is a byte-for-byte copy of the shared helper (including the
+        // f16-subnormal normalization -- the 2026-10-28 bug fix).
+        let gid = (bid as u64) * 128 + tid as u64;
+        if lane == 0 && gid < k as u64 {
+            let bits = d.to_bits();
+            let sign = (bits >> 16) & 0x8000;
+            let exp = (bits >> 23) & 0xFF;
+            let mant = bits & 0x7FFFFF;
+            let h = if exp == 0 {
+                if mant == 0 {
+                    sign
+                } else {
+                    let s = mant.leading_zeros() - 11; // 0..=9
+                    let m = mant << s;
+                    sign | (((113 - s) as u32) << 10) | ((m & 0x3FF) >> 1)
+                }
+            } else if exp == 255 {
+                sign | 0x7C00 | (mant >> 13)
+            } else {
+                sign | (((exp - 127 + 15) as u32) << 10) | (mant >> 13)
+            };
+            // q8_blk == gid/32 exactly for the lane==0 writer (block=128).
+            out_ds[(gid / 32) as usize] = h | ((sumqi & 0xFFFF) << 16);
+        }
+    }
     }
 
     /// Q4_K GEMV v2: K-loop parallelism + mini-warp dp4a (combined Opt 7+8).
@@ -2033,7 +2178,10 @@ fn main() {
     let mut out_dev  = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc out");
     let mut out_dev2 = DeviceBuffer::<f32>::zeroed(&stream, n).expect("alloc out2");
 
-    let module = kernels::load(&ctx).expect("load oxide q4k module");
+    // SAFETY: this binary embeds the crate's PTX module; the launch_contract
+    // requires on quantize_q8_1_verified are enforced by this crate's own test
+    // launches below (tempura's host wrapper checks them at its call sites).
+    let module = unsafe { kernels::load(&ctx) }.expect("load oxide q4k module");
 
     let wpb = WARPS_PER_BLOCK as usize;
     // v1 (fallback): ceil(N/WARPS_PER_BLOCK) blocks, no shared memory.
