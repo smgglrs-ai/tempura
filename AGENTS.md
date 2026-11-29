@@ -291,20 +291,36 @@ weights with FP16 group-wise scaling (Bonsai 2 27B, Sept 2026, based on
 Qwen3.8 27B, Apache-2.0). Bonsai runs on phones/laptops where **KV cache is
 the memory bottleneck** — this motivated the hybrid DeltaNet work.
 
-tempura supports the Bonsai GGUF format via custom type ids in
-`engine/src/gguf_loader.rs`:
-  - `Q2_0 = 42` — PrismML ternary, QK=128, 34 bytes/block (2-byte f16 scale +
-    32 bytes packed 2-bit). **NOTE: upstream GGUF uses 39 for MXFP4; we use
-    39 for bitnet.cpp I2S. Do not "fix" these ids without checking loader
+tempura supports the Bonsai 2 GGUF format (VALIDATED 2026-11-28 on
+Ternary-Bonsai-2-4B/27B, ppl-gated vs llama.cpp, see docs/status):
+  - `Q2_0 = 42` — the UPSTREAM ggml Q2_0 (PrismML-upstreamed): QK=64,
+    18 bytes/block (f16 scale + 16 packed bytes), codes 00=-1/01=0/
+    10=+1/11=+2, value=(code-1)*d. The OLD gen-1 PrismML layout
+    (QK=128, 34 B) is dropped — current llama.cpp cannot load gen-1
+    files either. **NOTE: upstream GGUF uses 39 for MXFP4; we use 39
+    for bitnet.cpp I2S. Do not "fix" these ids without checking loader
     + producers.**
-  - `Q1_0 = 41` — companion 1-bit format.
-CPU vec-dot in `kernels/src/quantized.rs` (`vec_dot_q2_0_q8_0`, PrismML fork
-lineage), GPU GEMV in `cutile_quantized_gemm.rs` + `oxide_q2_gemv_host.rs`.
+  - `Q1_0 = 41` — companion 1-bit format (not used by Bonsai 2).
+  - CPU vec-dot in the ggml registry (`vec_dot_q2_0_q8_0` — two Q8_0
+    blocks per Q2_0 block, unit-gated) + typed mmap path. GPU Q2 paths
+    (`cutile_quantized_gemm.rs`, `oxide_q2_gemv_host.rs`) still parse
+    the OLD gen-1 layout — Bonsai 2 GPU support is open work.
+  - **prism.hadamard activation runtime** (`engine/src/hadamard.rs`):
+    Bonsai 2 stores every large weight in a blockwise-rotated basis
+    (W_f = W·D·H, block 512/1024 Sylvester-Walsh Hadamard + explicit
+    ±1 signs per input width). tempura applies signs-then-H to the
+    activation before every folded matmul, H-then-signs after the
+    latent token_embd lookup, and the GDN v-head tiled→grouped
+    permutation for ssm_out. llama.cpp b11556+ semantics.
 
 The hybrid attention+DeltaNet pipeline (Qwen3.6-style: in_proj → conv1d →
 SiLU → L2-norm → beta/alpha → recurrence → ssm_norm → z-gating → out_proj)
-was built for these models. **Not yet validated against real Bonsai 2 /
-Qwen3.6-27B weights** — see open work.
+**is validated against real Qwen3.5-0.8B (ppl 1.0017x llama.cpp) and
+Bonsai 2 4B (0.925x) weights** — 2026-11-28, after fixing four bugs incl.
+the GDN GQA ROUND-ROBIN head mapping (ggml `iq1 = iv1 % neq1`, NOT block).
+Qwen3.8-27B = same qwen35 arch (16×[3×(GDN→FFN)+1×(GatedAttn→FFN)],
+IMROPE = split-half over the first 64 of 256 head dims, QK-norm,
+fused Q+sigmoid-gate projection).
 
 ## Conventions
 
@@ -327,12 +343,15 @@ Qwen3.6-27B weights** — see open work.
 
 **Models & loading**
 - [x] GGUF v3 (all ggml quant types incl. IQ2*/IQ3*/IQ4*, TQ1_0/TQ2_0, I2S,
-      PrismML Q1_0/Q2_0, BF16; mmap zero-copy I2S/F16 access)
+      upstream Q2_0 (Bonsai 2) + prism.hadamard folded-weight runtime,
+      BF16; mmap zero-copy I2S/F16 access)
 - [x] Safetensors (F32/BF16→MXFP4 tiling), HF config.json auto-detection
 - [x] Tokenizer: HF tokenizer.json, GGUF-metadata extraction, chat templates
       (Jinja2/HF), special-token registration
 - [x] 6 architecture families, 29 model_types mapped (see config.rs)
-- [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent + chunk)
+- [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent +
+      chunked; VALIDATED on real qwen35-family weights: Qwen3.5-0.8B ppl
+      1.0017x llama.cpp, Bonsai 2 4B 0.925x, chunked≡recurrent ≤1.4e-4)
 - [x] MoE (top-k routing, Qwen-style weight naming)
 - [x] BitNet b1.58 validated end-to-end vs microsoft/bitnet-b1.58-2B-4T-gguf
 

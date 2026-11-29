@@ -3,6 +3,36 @@ use super::helpers::f16_to_f32;
 
 // -- Q8_0 family (basic quants, QK = 32) ------------------------------------
 
+/// Upstream ggml Q2_0 x Q8_0 dot (QK=64, 18 B/block weight layout; value
+/// = (code-1)*d). Matches llama.cpp's ggml_vec_dot_q2_0_q8_0 reference
+/// class: per-block i32 accumulation of (code-1)*q8, scaled by d*d8 in f32.
+pub fn vec_dot_q2_0_q8_0(n: usize, x: &[u8], y: &[BlockQ8_0]) -> f32 {
+    const QK: usize = 64;
+    const BLOCK_BYTES: usize = 2 + QK / 4;
+    assert_eq!(n % QK, 0);
+    let nb = n / QK;
+    assert!(x.len() >= nb * BLOCK_BYTES);
+    assert!(y.len() >= nb);
+    // Two Q8_0 blocks (32 el) per Q2_0 block (64 el), each with its own scale.
+    let mut sumf = 0.0f32;
+    for i in 0..nb {
+        let off = i * BLOCK_BYTES;
+        let d = f16_to_f32(u16::from_le_bytes([x[off], x[off + 1]]));
+        let qs = &x[off + 2..off + BLOCK_BYTES];
+        for half in 0..2 {
+            let yb = &y[i * 2 + half];
+            let mut sumi: i32 = 0;
+            for j in 0..QK / 2 {
+                let jj = half * (QK / 2) + j;
+                let q = (qs[jj / 4] >> ((jj % 4) * 2)) & 0x03;
+                sumi += (q as i32 - 1) * yb.qs[j] as i32;
+            }
+            sumf += sumi as f32 * d * f16_to_f32(yb.d);
+        }
+    }
+    sumf
+}
+
 pub fn vec_dot_q4_0_q8_0(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     const QK: usize = 32;
     let nb = n / QK;
@@ -1121,6 +1151,11 @@ pub fn vec_dot(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: su
             let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
             *result = vec_dot_q2_k_q8_k(n, x, y);
         }
+        Q2_0 => {
+            // activations are Q8_0: n/32 blocks (two per Q2_0 block)
+            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            *result = vec_dot_q2_0_q8_0(n, vx, y);
+        }
         Q3K => {
             let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ3K, n / 256) };
             let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
@@ -1523,5 +1558,65 @@ mod kani_proofs {
             bsums: kani::any(),
         };
         let _ = vec_dot_tq2_0_q8_k(256, &[x], &[y]);
+    }
+}
+
+#[cfg(test)]
+mod q2_0_tests {
+    use super::*;
+
+    #[test]
+    fn vec_dot_q2_0_q8_0_matches_dequant_reference() {
+        use super::super::blocks::{BlockQ2_0, BlockQ8_0};
+        use super::super::quantize::quantize_row_q8_0;
+        let k = 512usize; // 8 blocks of 64
+        fn next(rng: &mut u64) -> u64 {
+            *rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *rng
+        }
+        fn rand_f32(rng: &mut u64) -> f32 {
+            ((next(rng) >> 33) as f64 / u32::MAX as f64 - 0.5) as f32 * 2.0
+        }
+        fn rand_u8(rng: &mut u64) -> u8 {
+            (next(rng) >> 33) as u8
+        }
+        let mut rng = 1123581321u64;
+        // random Q2_0 weights: block scale + random 2-bit codes
+        let nb = k / 64;
+        let mut w = vec![0u8; nb * 18];
+        for b in 0..nb {
+            let d = (0.5 + rand_f32(&mut rng).abs() * 3.0) as f32;
+            let bits = super::super::helpers::f32_to_f16(d);
+            w[b * 18] = (bits & 0xFF) as u8;
+            w[b * 18 + 1] = (bits >> 8) as u8;
+            for j in 0..16 {
+                w[b * 18 + 2 + j] = rand_u8(&mut rng);
+            }
+        }
+        // random f32 activations -> Q8_0
+        let act: Vec<f32> = (0..k).map(|_| rand_f32(&mut rng)).collect();
+        let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; k / 32];
+        quantize_row_q8_0(&act, &mut q8);
+        // reference: dequant weights, exact f32 dot with the Q8_0-dequantized act
+        let mut w_f32 = vec![0.0f32; k];
+        let blocks = unsafe {
+            std::slice::from_raw_parts(w.as_ptr() as *const BlockQ2_0, k / 64)
+        };
+        super::super::dequantize::dequantize_row_q2_0(blocks, &mut w_f32);
+        let mut a_f32 = vec![0.0f32; k];
+        for (i, blk) in q8.iter().enumerate() {
+            let d = super::super::helpers::f16_to_f32(blk.d);
+            for j in 0..32 {
+                a_f32[i * 32 + j] = blk.qs[j] as f32 * d;
+            }
+        }
+        let ref_dot: f32 = w_f32.iter().zip(a_f32.iter()).map(|(a, b)| a * b).sum();
+        let got = vec_dot_q2_0_q8_0(k, &w, &q8);
+        assert!(
+            (got - ref_dot).abs() < 1e-3 * ref_dot.abs().max(1.0),
+            "got {got} vs ref {ref_dot}"
+        );
     }
 }

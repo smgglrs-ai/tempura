@@ -202,7 +202,19 @@ fn main() {
 
     let tokenizer = Tokenizer::from_gguf_metadata(&metadata)
         .expect("tokenizer extraction failed (perplexity needs the real tokenizer)");
-    let bos = tokenizer.bos_token_id();
+    // llama-perplexity substitutes BOS at chunk starts ONLY when the vocab
+    // has add_bos (qwen35: add_bos_token=false -- no substitution). Passing
+    // bos unconditionally diverged the eval (found via Bonsai 2 4B: tempura
+    // 14.93 vs llama 16.13 with BOS-forced, matching without).
+    let add_bos = metadata
+        .get("tokenizer.ggml.add_bos_token")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let bos = if add_bos {
+        tokenizer.bos_token_id()
+    } else {
+        None
+    };
     println!("  Tokenizer: ok (bos={bos:?})");
 
     let t1 = Instant::now();
