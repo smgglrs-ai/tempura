@@ -406,17 +406,21 @@ fn dequant_q8_0(data: &[u8], num_elements: usize) -> Vec<f32> {
 
 fn dequant_q5_0(data: &[u8], num_elements: usize) -> Vec<f32> {
     let num_blocks = num_elements / 32;
-    let block_size = 22; // 2 bytes scale + 4 bytes high-bits + 16 bytes low nibbles
+    // ggml block_q5_0: ggml_half d + uint8 q[16] (low nibbles) + uint8 qh[4]
+    // (high bits) -- the qh field comes AFTER the nibbles (found via
+    // DeepSeek-V2-Lite k_b, Q5_0, diverging from gguf-py/llama.cpp on every
+    // element; the old order read qh from bytes [2..6) -- scrambled values)
+    let block_size = 22;
     let mut output = Vec::with_capacity(num_elements);
 
     for b in 0..num_blocks {
         let bs = b * block_size;
         let scale = f16_to_f32(u16::from_le_bytes([data[bs], data[bs + 1]]));
         let high_bits =
-            u32::from_le_bytes([data[bs + 2], data[bs + 3], data[bs + 4], data[bs + 5]]);
+            u32::from_le_bytes([data[bs + 18], data[bs + 19], data[bs + 20], data[bs + 21]]);
 
         for j in 0..32 {
-            let byte_idx = bs + 6 + j / 2;
+            let byte_idx = bs + 2 + j / 2;
             let nibble = if j % 2 == 0 {
                 data[byte_idx] & 0x0F
             } else {
@@ -474,7 +478,9 @@ fn dequant_q6k(data: &[u8], num_elements: usize) -> Vec<f32> {
 
 fn dequant_q5_1(data: &[u8], num_elements: usize) -> Vec<f32> {
     let num_blocks = num_elements / 32;
-    let block_size = 24; // 2 bytes scale + 2 bytes min + 4 bytes high-bits + 16 bytes low nibbles
+    // ggml block_q5_1: ggml_half d + ggml_half m + uint8 q[16] + uint8 qh[4]
+    // (nibbles BEFORE qh -- same field-order bug as dequant_q5_0, fixed here)
+    let block_size = 24;
     let mut output = Vec::with_capacity(num_elements);
 
     for b in 0..num_blocks {
@@ -482,10 +488,10 @@ fn dequant_q5_1(data: &[u8], num_elements: usize) -> Vec<f32> {
         let scale = f16_to_f32(u16::from_le_bytes([data[bs], data[bs + 1]]));
         let min = f16_to_f32(u16::from_le_bytes([data[bs + 2], data[bs + 3]]));
         let high_bits =
-            u32::from_le_bytes([data[bs + 4], data[bs + 5], data[bs + 6], data[bs + 7]]);
+            u32::from_le_bytes([data[bs + 20], data[bs + 21], data[bs + 22], data[bs + 23]]);
 
         for j in 0..32 {
-            let byte_idx = bs + 8 + j / 2;
+            let byte_idx = bs + 4 + j / 2;
             let nibble = if j % 2 == 0 {
                 data[byte_idx] & 0x0F
             } else {
