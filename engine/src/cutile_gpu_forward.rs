@@ -10865,6 +10865,7 @@ impl CutileGpuModel {
         // applied on the host by MlaRope::apply (the CPU reference).
         let rope_tab = crate::mla::MlaRope::new(cfg, mlax);
         let attn_scale = crate::mla::mla_kq_scale(cfg, mlax);
+        let mla_trace = std::env::var("TEMPURA_MLA_TRACE").is_ok();
 
         let ds = cfg.deepseek_moe;
         let e_inter = ds.map(|d| d.expert_intermediate_size).unwrap_or(0);
