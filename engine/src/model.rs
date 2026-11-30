@@ -2915,7 +2915,7 @@ where
                 if let PreIndexedWeight::Typed(dtype, bytes) = w {
                     let n_elems = bytes.len() / dtype.type_size() * dtype.block_size();
                     let w_f32 =
-                        tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, n_elems);
+                        tempura_kernels::ggml::dequantize::dequantize_to_f32(*dtype, bytes, n_elems);
                     self.pipeline
                         .matmul_bt(a_f32, &w_f32, out, m, n, k)
                         .unwrap();
