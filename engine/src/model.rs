@@ -6857,6 +6857,16 @@ where
                     let kv_len = session.cache.seq_len + seq_len;
                     let k_cache = session.cache.k_data(cl_q, kv_len);
                     let v_cache = session.cache.v_data(cl_q, kv_len);
+                    if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len == 1 {
+                        use std::io::Write;
+                        let kc: &[f32] = &k_cache;
+                        let vc: &[f32] = &v_cache;
+                        let mut f = std::fs::File::create(format!("/tmp/attdmp_cpu_l{layer:03}_kcache.bin")).unwrap();
+                        for &v in kc { f.write_all(&v.to_le_bytes()).unwrap(); }
+                        let mut f = std::fs::File::create(format!("/tmp/attdmp_cpu_l{layer:03}_vcache.bin")).unwrap();
+                        for &v in vc { f.write_all(&v.to_le_bytes()).unwrap(); }
+                        eprintln!("[ATTD] cpu L{layer} m=1 kv_len={kv_len} cl={cl_q} kcache.len={}", kc.len());
+                    }
 
                     if std::env::var("TEMPURA_TRACE_LAYERS").is_ok() && seq_len == 1 && layer == 3 {
                         let qn: f32 = q[..q_dim].iter().map(|x| x * x).sum::<f32>().sqrt();

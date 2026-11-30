@@ -550,6 +550,16 @@ pub fn attn_sublayer(
     let k_cache = session.cache.k_data(cl, kv_len);
     let v_cache = session.cache.v_data(cl, kv_len);
 
+    if std::env::var("TEMPURA_DN_DUMP").is_ok() && m == 1 {
+        use std::io::Write;
+        let kc: &[f32] = &k_cache;
+        let vc: &[f32] = &v_cache;
+        let mut f = std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_kcache.bin")).unwrap();
+        for &v in kc { f.write_all(&v.to_le_bytes()).unwrap(); }
+        let mut f = std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_vcache.bin")).unwrap();
+        for &v in vc { f.write_all(&v.to_le_bytes()).unwrap(); }
+        eprintln!("[ATTD] L{layer} m=1 kv_len={kv_len} cl={cl} kcache.len={}", kc.len());
+    }
     let mut attn_out = vec![0.0f32; m * q_dim];
     if std::env::var("TEMPURA_DN_DUMP").is_ok() && m == 1 {
         use std::io::Write;
