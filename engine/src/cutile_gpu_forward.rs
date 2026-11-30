@@ -974,6 +974,13 @@ pub struct CutileGpuModel {
     /// asynchronously, so o and down cannot share one.
     oproj_pad_scratch: RefCell<std::collections::HashMap<usize, Arc<Tensor<f32>>>>,
     down_pad_scratch: RefCell<std::collections::HashMap<usize, Arc<Tensor<f32>>>>,
+    /// Hybrid-path (forward_hybrid) scratch for the DEVICE-RESIDENT residual
+    /// stream: h->h_pad pad buffers for the sublayer/FFN-down outputs (the
+    /// compact [m, h] rows the gemms emit) + the residual-add pool.  Separate
+    /// maps from down_pad_scratch: that one holds [m, inter_pad] silu pads
+    /// keyed by the same m -- sharing would alias two different row widths.
+    hybrid_h_pad_scratch: RefCell<std::collections::HashMap<usize, Arc<Tensor<f32>>>>,
+    hybrid_resid_add_scratch: RefCell<Option<Arc<Tensor<f32>>>>,
     /// Pooled buffers for on-device prefill attention (`prefill_attention_device`):
     /// head-major Q/K/V gathers, flash output, interleaved output.  Grown on
     /// demand per (seq_pad, kv_pad); zero steady-state allocs per layer.
@@ -4189,6 +4196,8 @@ impl CutileGpuModel {
             }),
             gdn: RefCell::new(gdn_state),
             gdn_pad_scratch: RefCell::new(HashMap::new()),
+            hybrid_h_pad_scratch: RefCell::new(HashMap::new()),
+            hybrid_resid_add_scratch: RefCell::new(None),
             h_pad,
             q_pad,
             inter_pad,
@@ -4673,6 +4682,8 @@ impl CutileGpuModel {
             dn_state: RefCell::new(None),
             gdn: RefCell::new(None),
             gdn_pad_scratch: RefCell::new(HashMap::new()),
+            hybrid_h_pad_scratch: RefCell::new(HashMap::new()),
+            hybrid_resid_add_scratch: RefCell::new(None),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: HashMap::new(),
             mxfp4_gemm: None,
@@ -5125,6 +5136,49 @@ impl CutileGpuModel {
         t.to_host_vec()
             .sync_on(self.matmul.stream())
             .expect("CutileGpuModel: device->host download failed")
+    }
+
+    /// Download `[m, pad]` device rows as compact `[m, valid]` host rows
+    /// (strips the zero pad tail).  Zero-copy full download when unpadded.
+    fn download_rows_compact(&self, t: &Arc<Tensor<f32>>, m: usize, valid: usize) -> Vec<f32> {
+        if t.size() == m * valid {
+            return self.download_device_tensor(t);
+        }
+        assert_eq!(t.size() % m, 0, "download_rows_compact: rows don't divide");
+        let pad = t.size() / m;
+        let host = self.download_device_tensor(t);
+        let mut out = Vec::with_capacity(m * valid);
+        for r in 0..m {
+            out.extend_from_slice(&host[r * pad..r * pad + valid]);
+        }
+        out
+    }
+
+    /// Download ONLY the last row of a `[m, pad]` device tensor, compacted
+    /// to `valid` elements (the final-norm input of the hybrid forward: one
+    /// row per forward, no full-tensor D2H).
+    fn download_last_row_compact(&self, t: &Arc<Tensor<f32>>, m: usize, valid: usize) -> Vec<f32> {
+        let pad = t.size() / m;
+        if t.size() == m * valid {
+            let host = self.download_device_tensor(t);
+            return host[(m - 1) * valid..].to_vec();
+        }
+        let mut out = vec![0.0f32; valid];
+        let src = t.device_pointer().cu_deviceptr() + (((m - 1) * pad) * std::mem::size_of::<f32>()) as u64;
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<f32>(
+                out.as_mut_ptr(),
+                src,
+                valid,
+                self.matmul.stream(),
+            )
+        }
+        .expect("download_last_row_compact: D->H copy failed");
+        self.matmul
+            .stream()
+            .synchronize()
+            .expect("download_last_row_compact: sync failed");
+        out
     }
 
     /// Download logits and apply Gemma-2 final logit softcapping
@@ -12623,7 +12677,363 @@ impl CutileGpuModel {
         out
     }
 
+    /// Hybrid forward with a DEVICE-RESIDENT residual stream (2026-11-30e,
+    /// the recorded lever from the gdn-kernel round's wash analysis): the
+    /// embeddings upload ONCE per forward, `hidden` never leaves the GPU
+    /// across the layer loop, and every residual add runs on device.  The
+    /// only host crossings left are the 8 host-bridged attention sublayers
+    /// (D2H+H2D each, until the GPU attention port) and the final single-row
+    /// download.  GDN layers run fully on device (gdn_sublayer_gpu); the
+    /// FFN's down_proj result is added on device -- the per-layer download
+    /// that dominated the bus traffic is gone.
+    ///
+    /// TEMPURA_HOST_RESIDUAL=1 bisects to the old host-resident structure;
+    /// TEMPURA_NO_GDN_GPU=1 bridges the GDN sublayers back to the host
+    /// (hidden still crosses D2H/H2D at those layers, via the compact
+    /// download/upload helpers).
     pub fn forward_hybrid(
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qw: &QuantizedWeights,
+        session: &mut crate::session::InferenceSession,
+    ) -> Vec<f32> {
+        use crate::deltanet_host::{attn_sublayer, gdn_sublayer};
+
+        if std::env::var("TEMPURA_HOST_RESIDUAL").is_ok() {
+            return self.forward_hybrid_host_residual(position, token_ids, qw, session);
+        }
+
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let seq_len = token_ids.len();
+        let stream = self.matmul.stream();
+        assert!(self.is_hybrid, "forward_hybrid on a non-hybrid model");
+        assert_eq!(
+            cfg.n_experts, 0,
+            "forward_hybrid: MoE hybrids unsupported (v1)"
+        );
+        assert_eq!(
+            cfg.hidden_act,
+            crate::config::HiddenAct::SiluGate,
+            "forward_hybrid: non-SiluGate FFN unsupported (v1)"
+        );
+
+        let positions: Vec<u32> = (position..position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+
+        // -- embeddings (host; the latent table inverse runs inside) --------
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        if cfg.embedding_scale {
+            let scale = (h as f32).sqrt();
+            for v in &mut hidden {
+                *v *= scale;
+            }
+        }
+
+        // New session: zero the GPU GDN states (once per forward -- a
+        // per-layer reset would wipe earlier layers' rolls).
+        if position == 0 {
+            if let Some(g) = self.gdn.borrow_mut().as_mut() {
+                g.reset(stream);
+            }
+        }
+
+        // The residual stream: device-resident [seq_len, h_pad] for the
+        // whole layer loop.  ONE upload per forward.
+        let mut hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
+        let hidden_host_dump = |hd: &Arc<Tensor<f32>>| -> Vec<f32> {
+            self.download_rows_compact(hd, seq_len, h)
+        };
+
+        let mut dn_layer_idx = 0usize;
+        for layer in 0..cfg.num_layers {
+            let kind = cfg.layer_kinds.as_ref().unwrap()[layer];
+            let prefix = format!("model.layers.{layer}");
+            if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+                use std::io::Write;
+                let host = hidden_host_dump(&hidden_dev);
+                let path = format!("/tmp/tempura_hybrid_layer{layer:03}.bin");
+                let mut f = std::fs::File::create(&path).unwrap();
+                for &v in &host[..seq_len * h] {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
+
+            // -- sublayer -> device residual add --------------------------------
+            let sub_dev: Arc<Tensor<f32>> = match kind {
+                crate::config::LayerKind::DeltaNet => {
+                    let sub = if self.gdn.borrow().is_some() {
+                        self.gdn_sublayer_gpu(
+                            layer,
+                            dn_layer_idx,
+                            &hidden_dev,
+                            seq_len,
+                            position,
+                        )
+                    } else {
+                        // TEMPURA_NO_GDN_GPU host bridge: the residual rows
+                        // cross D2H, run the validated CPU op sequence, and
+                        // the sublayer output crosses back H2D.
+                        let hidden_host = self.download_rows_compact(&hidden_dev, seq_len, h);
+                        let mut sub_out = vec![0.0f32; seq_len * h];
+                        let dn_state = session
+                            .deltanet_state
+                            .as_mut()
+                            .expect("forward_hybrid: session missing DeltaNet state");
+                        gdn_sublayer(
+                            qw,
+                            cfg,
+                            layer,
+                            dn_layer_idx,
+                            &hidden_host,
+                            seq_len,
+                            dn_state,
+                            &mut sub_out,
+                        );
+                        self.to_device_flat_padded(&sub_out, seq_len, h, self.h_pad)
+                    };
+                    dn_layer_idx += 1;
+                    sub
+                }
+                crate::config::LayerKind::Attention => {
+                    // v1: the attention sublayer stays host-bridged (the
+                    // GPU qwen35-attention port is the recorded follow-up).
+                    let hidden_host = self.download_rows_compact(&hidden_dev, seq_len, h);
+                    let mut sub_out = vec![0.0f32; seq_len * h];
+                    attn_sublayer(
+                        qw,
+                        cfg,
+                        layer,
+                        &hidden_host,
+                        seq_len,
+                        &positions,
+                        session,
+                        &mut sub_out,
+                    );
+                    self.to_device_flat_padded(&sub_out, seq_len, h, self.h_pad)
+                }
+            };
+            let sub_pad =
+                self.pad_rows_device(&sub_dev, h, self.h_pad, seq_len, &self.hybrid_h_pad_scratch);
+            hidden_dev = self.add_device_scratch(
+                &hidden_dev,
+                &sub_pad,
+                seq_len * self.h_pad,
+                &mut self.hybrid_resid_add_scratch.borrow_mut(),
+            );
+            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+                let host = hidden_host_dump(&hidden_dev);
+                let h2: f64 = host.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                eprintln!(
+                    "[TT] L{layer:<3} kind={kind:?} post-sublayer n={seq_len} hidden_norm={:.6} first4={:?}",
+                    h2.sqrt(),
+                    &host[..4.min(h)]
+                );
+            }
+
+            // -- FFN on the GPU (down_proj result added ON DEVICE) ------------
+            let post_ln_w_dev = self
+                .norm_weights
+                .get(&format!("{prefix}.post_attention_layernorm.weight"))
+                .expect("forward_hybrid: post_attention_layernorm weight not pre-uploaded");
+            let normed2_dev = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    hidden_dev.clone(),
+                    post_ln_w_dev,
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    cfg.layer_norm_eps,
+                    &mut self.prefill_post_attn_norm_scratch.borrow_mut(),
+                )
+                .expect("forward_hybrid: post-attention RMSNorm failed");
+
+            // m==1 routes through the prefill-class GEMM: the m=1
+            // coalesced-GEMV path is the standing decode suspect (see the
+            // bisect note in forward_hybrid_host_residual's twin).
+            let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str| -> Arc<Tensor<f32>> {
+                if seq_len == 1 {
+                    let a2: Arc<Tensor<f32>> = a
+                        .clone()
+                        .reshape(&[1, self.h_pad])
+                        .expect("forward_hybrid: ffn operand reshape")
+                        .into();
+                    self.gemm_d2d(&a2, name, 1)
+                } else {
+                    self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
+                }
+            };
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let n2 = self.download_rows_compact(&normed2_dev, seq_len, h);
+                wr("normed2", &n2);
+            }
+            let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
+            let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let g_h = self.download_device_tensor(&gate_dev);
+                let g_flat: Vec<f32> = g_h.iter().take(seq_len * cfg.intermediate_size).copied().collect();
+                wr("gate", &g_flat);
+                let u_h = self.download_device_tensor(&up_dev);
+                let u_flat: Vec<f32> = u_h.iter().take(seq_len * cfg.intermediate_size).copied().collect();
+                wr("up", &u_flat);
+            }
+            let silu_dev = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(
+                    &gate_dev,
+                    &up_dev,
+                    seq_len,
+                    cfg.intermediate_size,
+                    &mut self.prefill_silu_scratch.borrow_mut(),
+                    stream,
+                )
+                .expect("forward_hybrid: GPU SiLU-mul failed");
+            // Pad [m, inter] -> [m, inter_pad] for the f32 down GEMM
+            // (free reshape when inter is a power of two).
+            let silu_padded = self.pad_rows_device(
+                &silu_dev,
+                cfg.intermediate_size,
+                self.inter_pad,
+                seq_len,
+                &self.down_pad_scratch,
+            );
+            let down_dev = if seq_len == 1 {
+                let a2: Arc<Tensor<f32>> = silu_padded
+                    .clone()
+                    .reshape(&[1, self.inter_pad])
+                    .expect("forward_hybrid: down operand reshape")
+                    .into();
+                self.gemm_d2d(&a2, &format!("{prefix}.mlp.down_proj.weight"), 1)
+            } else {
+                self.gemm_any_d2d_slot(
+                    &silu_padded,
+                    &format!("{prefix}.mlp.down_proj.weight"),
+                    seq_len,
+                    SLOT_DOWN,
+                )
+            };
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let d_h = self.download_rows_compact(&down_dev, seq_len, h);
+                wr("down", &d_h);
+            }
+
+            // -- residual add (DEVICE) -----------------------------------------
+            let down_pad = self.pad_rows_device(
+                &down_dev,
+                h,
+                self.h_pad,
+                seq_len,
+                &self.hybrid_h_pad_scratch,
+            );
+            hidden_dev = self.add_device_scratch(
+                &hidden_dev,
+                &down_pad,
+                seq_len * self.h_pad,
+                &mut self.hybrid_resid_add_scratch.borrow_mut(),
+            );
+            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+                let host = hidden_host_dump(&hidden_dev);
+                let h2: f64 = host.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                eprintln!(
+                    "[TT] L{layer:<3} post-ffn hidden_norm={:.6} first4={:?}",
+                    h2.sqrt(),
+                    &host[..4.min(h)]
+                );
+            }
+        }
+
+        // Advance the session KV counter (the host-bridged attention arm
+        // appends at the CURRENT seq_len offset; append_kv does not bump it
+        // -- the 2026-11-30 round-3 bug).
+        session.cache.advance(seq_len);
+
+        // -- final norm + lm_head (GPU) on the LAST row ------------------------
+        let last = self.download_last_row_compact(&hidden_dev, seq_len, h);
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
+            for &v in &last {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+        let last_dev = self.to_device_flat_padded(&last, 1, h, self.h_pad);
+        let final_w_dev = self
+            .norm_weights
+            .get("model.norm.weight")
+            .expect("forward_hybrid: model.norm weight not pre-uploaded");
+        let normed_last = self
+            .cutile_rmsnorm
+            .forward_device_fused_scratch(
+                stream,
+                last_dev,
+                final_w_dev,
+                1,
+                h,
+                self.h_pad,
+                cfg.layer_norm_eps,
+                &mut self.final_norm_scratch.borrow_mut(),
+            )
+            .expect("forward_hybrid: final RMSNorm failed");
+        // Flatten [1, h_pad] -> [h_pad]: the GEMM consumes rank-1/rank-2
+        // via the reshape below (the m=1 GEMV misread lesson, see the
+        // host_residual twin).
+        let normed_last: Arc<Tensor<f32>> = normed_last
+            .clone()
+            .reshape(&[self.h_pad])
+            .expect("forward_hybrid: final-norm flatten")
+            .into();
+        let logits_dev = {
+            let a2: Arc<Tensor<f32>> = normed_last
+                .clone()
+                .reshape(&[1, self.h_pad])
+                .expect("forward_hybrid: lm_head operand reshape")
+                .into();
+            self.gemm_d2d(&a2, "lm_head.weight", 1)
+        };
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            let normed_host = self.download_device_tensor(&normed_last);
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed.bin").unwrap();
+            for i in 0..h {
+                f.write_all(&normed_host[i].to_le_bytes()).unwrap();
+            }
+            let logits_dbg = self.download_logits(&logits_dev);
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_logits.bin").unwrap();
+            for &v in &logits_dbg {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+        self.download_logits(&logits_dev)
+    }
+
+    /// The pre-2026-11-30e structure: the residual stream lives on the HOST,
+    /// every layer pays H2D+D2H (the GDN arm's sub_out download, the FFN's
+    /// down_proj download for the host residual add).  Kept as the
+    /// TEMPURA_HOST_RESIDUAL=1 bisect for the device-resident path below.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_hybrid_host_residual(
         &self,
         position: usize,
         token_ids: &[u32],
