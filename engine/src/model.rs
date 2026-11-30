@@ -2909,6 +2909,19 @@ where
                 Some(b) => b.as_slice(),
                 None => a_f32,
             };
+            // TEMPURA_QMM_F32=1 (the indexed twin of qmm_inner's arm): the
+            // exact-f32 numerics-class bisect for the FFN projections.
+            if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1") {
+                if let PreIndexedWeight::Typed(dtype, bytes) = w {
+                    let n_elems = bytes.len() / dtype.type_size() * dtype.block_size();
+                    let w_f32 =
+                        tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, n_elems);
+                    self.pipeline
+                        .matmul_bt(a_f32, &w_f32, out, m, n, k)
+                        .unwrap();
+                    return;
+                }
+            }
             match w {
                 PreIndexedWeight::Typed(dtype, bytes) => {
                     use tempura_kernels::ggml::GgmlType;
