@@ -10272,6 +10272,12 @@ impl CutileGpuModel {
             }
         }
 
+        // Advance the session KV counter (append_kv writes at the CURRENT
+        // seq_len offset but does NOT bump it -- forward_quantized's twin
+        // call; without this every decode step attends to only itself,
+        // kv_len = 0 + 1, found via the Bonsai m=1 hunt, 2026-11-30).
+        session.cache.advance(seq_len);
+
         // -- final norm + lm_head (GPU) on the LAST row ------------------------
         let mut last = vec![0.0f32; h];
         last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);
