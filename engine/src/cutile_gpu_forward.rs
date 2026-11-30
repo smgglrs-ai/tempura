@@ -10606,6 +10606,7 @@ impl CutileGpuModel {
     fn mla_gemm_in(
         &self,
         t: &Arc<Tensor<f32>>,
+        cur: usize,
         k: usize,
         m: usize,
         weight_name: &str,
@@ -10662,7 +10663,10 @@ impl CutileGpuModel {
             Some(dw) => dw.k_pad,
             None => k,
         };
-        let cur = t.size() / m;
+        // `cur` is the CALLER-supplied true row width: inferring it from
+        // t.size()/m breaks on flat-padded tensors (the SiLU output pads
+        // n up to a 256 multiple with a TAIL, making size/m = 1411 for a
+        // 1408-wide 37-row activation -- every row past 0 shifted).
         if cur == width {
             return t
                 .clone()
@@ -10944,7 +10948,7 @@ impl CutileGpuModel {
             // -- q (lite: direct; q_lora: q_a -> norm -> q_b) ----------------
             let q_full = if mlax.q_lora_rank > 0 {
                 let qa = self.mla_gemm(
-                    &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.q_a_proj.weight")),
+                    &self.mla_gemm_in(&normed_h, h, h, seq_len, &format!("{p}.self_attn.q_a_proj.weight")),
                     &format!("{p}.self_attn.q_a_proj.weight"),
                     seq_len,
                     mlax.q_lora_rank,
@@ -10957,14 +10961,14 @@ impl CutileGpuModel {
                     &ms.qa_norm,
                 );
                 self.mla_gemm(
-                    &self.mla_gemm_in(&qa_n, mlax.q_lora_rank, seq_len, &format!("{p}.self_attn.q_b_proj.weight")),
+                    &self.mla_gemm_in(&qa_n, mlax.q_lora_rank, mlax.q_lora_rank, seq_len, &format!("{p}.self_attn.q_b_proj.weight")),
                     &format!("{p}.self_attn.q_b_proj.weight"),
                     seq_len,
                     q_dim_m,
                 )
             } else {
                 self.mla_gemm(
-                    &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
+                    &self.mla_gemm_in(&normed_h, h, h, seq_len, &format!("{p}.self_attn.q_proj.weight")),
                     &format!("{p}.self_attn.q_proj.weight"),
                     seq_len,
                     q_dim_m,
@@ -10974,7 +10978,7 @@ impl CutileGpuModel {
 
             // -- kv_a: latent + k_pe, latent normed, k_pe roped -------------
             let kv_a = self.mla_gemm(
-                &self.mla_gemm_in(&normed_h, h, seq_len, &format!("{p}.self_attn.kv_a_proj_with_mqa.weight")),
+                &self.mla_gemm_in(&normed_h, h, h, seq_len, &format!("{p}.self_attn.kv_a_proj_with_mqa.weight")),
                 &format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
                 seq_len,
                 cache_d,
@@ -11114,7 +11118,7 @@ impl CutileGpuModel {
                 };
                 let kb_h = format!("{kb_name}.h{hd}");
                 let abs = self.mla_gemm(
-                    &self.mla_gemm_in(&q_nope, nope_d, seq_len, &kb_h),
+                    &self.mla_gemm_in(&q_nope, nope_d, nope_d, seq_len, &kb_h),
                     &kb_h,
                     seq_len,
                     kv_lora,
@@ -11274,7 +11278,7 @@ impl CutileGpuModel {
                 };
                 let vb_h = format!("{vb_name}.h{hd}");
                 let v_h = self.mla_gemm(
-                    &self.mla_gemm_in(&lat, kv_lora, seq_len, &vb_h),
+                    &self.mla_gemm_in(&lat, kv_lora, kv_lora, seq_len, &vb_h),
                     &vb_h,
                     seq_len,
                     v_head_d,
@@ -11335,7 +11339,7 @@ impl CutileGpuModel {
             sync_after("pre_oproj");
             // -- o_proj + residual --------------------------------------------
             let o_dev = self.mla_gemm(
-                &self.mla_gemm_in(&attn_out, vo_dim, seq_len, &format!("{p}.self_attn.o_proj.weight")),
+                &self.mla_gemm_in(&attn_out, vo_dim, vo_dim, seq_len, &format!("{p}.self_attn.o_proj.weight")),
                 &format!("{p}.self_attn.o_proj.weight"),
                 seq_len,
                 h,
@@ -11375,7 +11379,7 @@ impl CutileGpuModel {
                 );
                 let act = silu(&Self::mla_flat(&gate), &Self::mla_flat(&up), seq_len, cfg.intermediate_size);
                 let down = self.mla_gemm(
-                    &self.mla_gemm_in(&act, cfg.intermediate_size, seq_len, &format!("{p}.mlp.down_proj.weight")),
+                    &self.mla_gemm_in(&act, cfg.intermediate_size, cfg.intermediate_size, seq_len, &format!("{p}.mlp.down_proj.weight")),
                     &format!("{p}.mlp.down_proj.weight"),
                     seq_len,
                     h,
@@ -11501,7 +11505,7 @@ impl CutileGpuModel {
         // -- router (device GEMM -> host routing) ---------------------------
         let router_name = format!("{p}.mlp.gate.weight");
         let logits_dev = self.mla_gemm(
-            &self.mla_gemm_in(normed2_h, h, seq_len, &router_name),
+            &self.mla_gemm_in(normed2_h, h, h, seq_len, &router_name),
             &router_name,
             seq_len,
             n_experts,
@@ -11590,13 +11594,13 @@ impl CutileGpuModel {
         let mut acc_slot = 0usize;
         let mut acc: Arc<Tensor<f32>> = if s_inter > 0 {
             let gate = self.mla_gemm(
-                &self.mla_gemm_in(normed2_h, h, seq_len, &format!("{p}.mlp.shared_experts.gate_proj.weight")),
+                &self.mla_gemm_in(normed2_h, h, h, seq_len, &format!("{p}.mlp.shared_experts.gate_proj.weight")),
                 &format!("{p}.mlp.shared_experts.gate_proj.weight"),
                 seq_len,
                 s_inter,
             );
             let up = self.mla_gemm(
-                &self.mla_gemm_in(normed2_h, h, seq_len, &format!("{p}.mlp.shared_experts.up_proj.weight")),
+                &self.mla_gemm_in(normed2_h, h, h, seq_len, &format!("{p}.mlp.shared_experts.up_proj.weight")),
                 &format!("{p}.mlp.shared_experts.up_proj.weight"),
                 seq_len,
                 s_inter,
@@ -11619,7 +11623,7 @@ impl CutileGpuModel {
                 out
             };
             let down = self.mla_gemm(
-                &self.mla_gemm_in(&act, s_inter, seq_len, &format!("{p}.mlp.shared_experts.down_proj.weight")),
+                &self.mla_gemm_in(&act, s_inter, s_inter, seq_len, &format!("{p}.mlp.shared_experts.down_proj.weight")),
                 &format!("{p}.mlp.shared_experts.down_proj.weight"),
                 seq_len,
                 h,
@@ -11714,13 +11718,13 @@ impl CutileGpuModel {
             let ep = format!("{p}.mlp.experts.{e}");
             let trace_this = moe_trace && e == selections[seq_len - 1].first().map(|s| s.0).unwrap_or(usize::MAX);
             let gate = self.mla_gemm(
-                &self.mla_gemm_in(&x_e, h_pad, n_e, &format!("{ep}.gate_proj.weight")),
+                &self.mla_gemm_in(&x_e, h_pad, h_pad, n_e, &format!("{ep}.gate_proj.weight")),
                 &format!("{ep}.gate_proj.weight"),
                 n_e,
                 e_inter,
             );
             let up = self.mla_gemm(
-                &self.mla_gemm_in(&x_e, h_pad, n_e, &format!("{ep}.up_proj.weight")),
+                &self.mla_gemm_in(&x_e, h_pad, h_pad, n_e, &format!("{ep}.up_proj.weight")),
                 &format!("{ep}.up_proj.weight"),
                 n_e,
                 e_inter,
@@ -11757,7 +11761,7 @@ impl CutileGpuModel {
             // Q8_0 sources, k_pad for f32) -- the padded tail is zero on
             // both sides, so the extra K contributes exact zeros.
             let down = self.mla_gemm(
-                &self.mla_gemm_in(&act, e_inter_q6k, n_e, &format!("{ep}.down_proj.weight")),
+                &self.mla_gemm_in(&act, e_inter, e_inter_q6k, n_e, &format!("{ep}.down_proj.weight")),
                 &format!("{ep}.down_proj.weight"),
                 n_e,
                 h,
