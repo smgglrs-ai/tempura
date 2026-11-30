@@ -1460,7 +1460,7 @@ fn build_glu_writeback(
         // reads + silu + store, bar (both bars UNCONDITIONAL -- the token
         // skips branch only across the predicated loads, never a bar).
         direct.push_str(&format!(
-            "    and.u32 %r310, %r7, 3;\n    shl.b32 %r311, %r310, 7;\n    shl.b32 %r312, %r19, 2;\n    add.u32 %r313, %r311, %r312;\n    shl.b32 %r313, %r313, 2;\n    add.u32 %r313, %r313, %r18;\n    add.u32 %r313, %r313, {exch_off};\n"
+            "    and.b32 %r310, %r7, 3;\n    shl.b32 %r311, %r310, 7;\n    shl.b32 %r312, %r19, 2;\n    add.u32 %r313, %r311, %r312;\n    shl.b32 %r313, %r313, 2;\n    add.u32 %r313, %r313, %r18;\n    add.u32 %r313, %r313, {exch_off};\n"
         ));
         for jt in 0..jt_count {
             for i in 0..4usize {
