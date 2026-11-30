@@ -298,6 +298,104 @@ pub mod kernels {
         dst.store(t);
     }
 
+    /// Strided block gather (MLA): dst tile pid = src tile
+    /// (row * src_stride_c + src_off_c + ch), where pid decomposes as
+    /// (row, ch) with ch in 0..chunks.  Extracts a [rows, chunks*C] slice
+    /// at a C-aligned offset out of a [rows, src_stride_c*C] tensor --
+    /// e.g. head h's q_nope block out of the [seq, heads, q_head_dim] q
+    /// projection.  All offsets/strides are in C-tile units.
+    #[cutile::entry()]
+    pub fn cutile_gather_off<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        src_stride_c: i32,
+        src_off_c: i32,
+        chunks: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / chunks;
+        let ch = pid % chunks;
+        let t = src.partition(shape![C]).load([r * src_stride_c + src_off_c + ch]);
+        dst.store(t);
+    }
+
+    /// Strided block scatter (MLA): the inverse of [`cutile_gather_off`] --
+    /// writes src tile pid into dst tile (row * dst_stride_c + dst_off_c +
+    /// ch).  Launched over the FULL destination tile count (rows *
+    /// dst_stride_c); programs outside the target block range store
+    /// nothing, so the rest of dst is preserved (zero-fill it beforehand
+    /// when the tail must read as zero, e.g. the pow2-padded latent rows).
+    #[cutile::entry()]
+    pub fn cutile_scatter_off<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        dst_stride_c: i32,
+        dst_off_c: i32,
+        chunks: i32,
+        rows: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / dst_stride_c;
+        let c = pid % dst_stride_c;
+        if c >= dst_off_c && c < dst_off_c + chunks && r < rows {
+            let t = src
+                .partition(shape![C])
+                .load([r * chunks + (c - dst_off_c)]);
+            dst.store(t);
+        }
+    }
+
+    /// Indexed row gather (MoE): dst row r = src row idx[r].  One program
+    /// per (row, C-tile); `width_c` is the row width in C-tiles.  Gathers
+    /// the token rows routed to one expert into a compact activation.
+    #[cutile::entry()]
+    pub fn cutile_gather_rows<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        idx: &Tensor<i32, { [-1] }>,
+        width_c: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / width_c;
+        let c = pid % width_c;
+        let src_row: i32 = tile_to_scalar(
+            idx.partition(shape![1]).load([r]).reshape(shape![]),
+        );
+        let t = src.partition(shape![C]).load([src_row * width_c + c]);
+        dst.store(t);
+    }
+
+    /// MoE scatter-accumulate (one expert, race-free): for token t,
+    /// dst[t] = acc[t] + (inv_idx[t] >= 0 ? w[t] * src[inv_idx[t]] : 0).
+    /// `inv_idx` maps each token to its row in this expert's gathered
+    /// activation (-1 = not routed here), so every token has at most one
+    /// contributing row and the pure-functional update needs no atomics.
+    /// `acc` and `dst` are separate buffers (ping-pong across experts).
+    #[cutile::entry()]
+    pub fn cutile_moe_accum<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        acc: &Tensor<f32, { [-1] }>,
+        src: &Tensor<f32, { [-1] }>,
+        inv_idx: &Tensor<i32, { [-1] }>,
+        w: &Tensor<f32, { [-1] }>,
+        width_c: i32,
+    ) {
+        let pid = program_id(0);
+        let t = pid / width_c;
+        let c = pid % width_c;
+        let r: i32 = tile_to_scalar(
+            inv_idx.partition(shape![1]).load([t]).reshape(shape![]),
+        );
+        let cur = acc.partition(shape![C]).load([pid]);
+        if r >= 0 {
+            let wt: f32 = tile_to_scalar(w.partition(shape![1]).load([t]).reshape(shape![]));
+            let add = src.partition(shape![C]).load([r * width_c + c]);
+            dst.store(cur + add * broadcast_scalar(wt, shape![C]));
+        } else {
+            dst.store(cur);
+        }
+    }
+
     /// Element-wise scale: out[i] = x[i] * s (Gemma-4 layer_output_scale).
     #[cutile::entry()]
     pub fn cutile_scale<const B: i32>(
@@ -675,6 +773,231 @@ pub fn scale_dev(
     Ok(Arc::new(dst_out.unpartition()))
 }
 
+/// Strided block gather (see `cutile_gather_off`): dst [rows * chunks * c]
+/// = the C-aligned (src_off, width chunks*c) slice of the [rows *
+/// src_stride * c] tensor.  Same reclaim/async contract as
+/// [`pad_blocks_dev`].
+pub fn gather_off_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    rows: usize,
+    src_stride: usize,
+    src_off: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    let chunks = width / c;
+    if width % c != 0 || src_off % c != 0 || src_stride % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "gather_off_dev: width {width}, off {src_off}, stride {src_stride} \
+             must all be multiples of C={c}"
+        )));
+    }
+    let n_dst = rows * width;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => t
+            .reshape(&[n_dst])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "gather_off_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_gather_off(
+            dst_part,
+            src.clone(),
+            (src_stride / c) as i32,
+            (src_off / c) as i32,
+            chunks as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Strided block scatter (see `cutile_scatter_off`): writes src [rows *
+/// chunks * c] into the C-aligned (dst_off, width chunks*c) block of the
+/// [rows * dst_stride * c] tensor; the rest of dst is PRESERVED (launch
+/// covers the full destination).  Same reclaim/async contract.
+pub fn scatter_off_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    rows: usize,
+    dst_stride: usize,
+    dst_off: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    let chunks = width / c;
+    if width % c != 0 || dst_off % c != 0 || dst_stride % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "scatter_off_dev: width {width}, off {dst_off}, stride {dst_stride} \
+             must all be multiples of C={c}"
+        )));
+    }
+    let n_dst = rows * dst_stride;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => t
+            .reshape(&[n_dst])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "scatter_off_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_scatter_off(
+            dst_part,
+            src.clone(),
+            (dst_stride / c) as i32,
+            (dst_off / c) as i32,
+            chunks as i32,
+            rows as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Indexed row gather (see `cutile_gather_rows`): dst [rows * width] rows
+/// gathered by `idx` [rows] out of the [n_tokens * width] src.
+pub fn gather_rows_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    idx: &Arc<Tensor<i32>>,
+    rows: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if width % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "gather_rows_dev: width {width} must be a multiple of C={c}"
+        )));
+    }
+    let n_dst = rows * width;
+    // dst must be EXACTLY n_dst (cutile infers the launch grid from the
+    // output partition); the caller reallocs on row-count changes.
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => {
+            return Err(KernelError::InvalidConfig(format!(
+                "gather_rows_dev: dst holds {} elements, need {n_dst}",
+                t.size()
+            )))
+        }
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "gather_rows_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_gather_rows(
+            dst_part,
+            src.clone(),
+            idx.clone(),
+            (width / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// MoE scatter-accumulate (see `cutile_moe_accum`): dst [n_tokens * width]
+/// = acc + w * src[inv_idx] (tokens with inv_idx < 0 pass through acc).
+pub fn moe_accum_dev(
+    acc: &Arc<Tensor<f32>>,
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    inv_idx: &Arc<Tensor<i32>>,
+    w: &Arc<Tensor<f32>>,
+    n_tokens: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if width % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_accum_dev: width {width} must be a multiple of C={c}"
+        )));
+    }
+    let n_dst = n_tokens * width;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => {
+            return Err(KernelError::InvalidConfig(format!(
+                "moe_accum_dev: dst holds {} elements, need {n_dst}",
+                t.size()
+            )))
+        }
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "moe_accum_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let acc = acc
+        .clone()
+        .reshape(&[acc.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_moe_accum(
+            dst_part,
+            acc.clone(),
+            src.clone(),
+            inv_idx.clone(),
+            w.clone(),
+            (width / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
 /// GPU-accelerated elementwise operations using NVIDIA cuTile Rust (`cutile-rs`).
 ///
 /// Covers: vector add, SiLU-gated projection, and Q8 round-trip quantisation.
@@ -839,15 +1162,26 @@ impl CutileElementwise {
             (gate.clone(), up.clone())
         } else {
             // Rare: inter not a multiple of B.  Download, pad, upload.
-            let gate_host = gate
+            // The inputs may be SLOT-POOLED GEMM outputs LARGER than
+            // seq_len*inter (the prefill batch reuses a buffer when one of
+            // >= m*n already exists at the slot -- models whose per-call n
+            // varies, e.g. the MLA MoE experts): download only the first n
+            // elements (the kernel reads exactly that prefix).
+            let gate_full = gate
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_host = up
+            let up_full = up
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let (gv, uv) = pad_pair(&gate_host, &up_host, n, n_pad);
+            if gate_full.len() < n || up_full.len() < n {
+                return Err(KernelError::DimensionMismatch {
+                    expected: n,
+                    got: gate_full.len().min(up_full.len()),
+                });
+            }
+            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -936,15 +1270,26 @@ impl CutileElementwise {
         let (gate_t, up_t): (Arc<Tensor<f32>>, Arc<Tensor<f32>>) = if n_pad == n {
             (gate.clone(), up.clone())
         } else {
-            let gate_host = gate
+            // The inputs may be SLOT-POOLED GEMM outputs LARGER than
+            // seq_len*inter (the prefill batch reuses a buffer when one of
+            // >= m*n already exists at the slot -- models whose per-call n
+            // varies, e.g. the MLA MoE experts): download only the first n
+            // elements (the kernel reads exactly that prefix).
+            let gate_full = gate
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_host = up
+            let up_full = up
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let (gv, uv) = pad_pair(&gate_host, &up_host, n, n_pad);
+            if gate_full.len() < n || up_full.len() < n {
+                return Err(KernelError::DimensionMismatch {
+                    expected: n,
+                    got: gate_full.len().min(up_full.len()),
+                });
+            }
+            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -1014,15 +1359,26 @@ impl CutileElementwise {
         let (gate_t, up_t): (Arc<Tensor<f32>>, Arc<Tensor<f32>>) = if n_pad == n {
             (gate.clone(), up.clone())
         } else {
-            let gate_host = gate
+            // The inputs may be SLOT-POOLED GEMM outputs LARGER than
+            // seq_len*inter (the prefill batch reuses a buffer when one of
+            // >= m*n already exists at the slot -- models whose per-call n
+            // varies, e.g. the MLA MoE experts): download only the first n
+            // elements (the kernel reads exactly that prefix).
+            let gate_full = gate
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let up_host = up
+            let up_full = up
                 .to_host_vec()
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            let (gv, uv) = pad_pair(&gate_host, &up_host, n, n_pad);
+            if gate_full.len() < n || up_full.len() < n {
+                return Err(KernelError::DimensionMismatch {
+                    expected: n,
+                    got: gate_full.len().min(up_full.len()),
+                });
+            }
+            let (gv, uv) = pad_pair(&gate_full[..n], &up_full[..n], n, n_pad);
             let gt = api::copy_host_vec_to_device(&gv)
                 .sync_on(stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -1199,14 +1555,12 @@ mod gelu_tests {
         let stream = el.stream().clone();
         let n = 4096usize;
         let mut rng: u32 = 0x12345678;
-        // (a plain fn: a capturing closure called twice in one expression
-        // double-borrows `rng` -- pre-existing test-cfg build breakage)
-        fn next(rng: &mut u32) -> f32 {
-            *rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-            ((*rng >> 8) as f32 / 8388608.0) - 3.0 // [-3, 3) + fat tails via cubes below
-        }
-        let gate: Vec<f32> = (0..n).map(|_| next(&mut rng) * next(&mut rng) * 4.0).collect();
-        let up: Vec<f32> = (0..n).map(|_| next(&mut rng)).collect();
+        let mut next = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((rng >> 8) as f32 / 8388608.0) - 3.0 // [-3, 3) + fat tails via cubes below
+        };
+        let gate: Vec<f32> = (0..n).map(|_| next() * next() * 4.0).collect();
+        let up: Vec<f32> = (0..n).map(|_| next()).collect();
         let gate_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(gate.clone()))
             .sync_on(&stream)
             .expect("upload gate")
