@@ -17,6 +17,8 @@ pub mod cutile_attention;
 #[cfg(feature = "cutile")]
 pub mod cutile_device_weights;
 #[cfg(feature = "cutile")]
+pub mod cutile_deltanet;
+#[cfg(feature = "cutile")]
 pub mod cutile_elementwise;
 #[cfg(feature = "cutile")]
 pub mod cutile_flash_attention;

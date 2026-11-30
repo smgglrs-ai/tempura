@@ -418,6 +418,111 @@ patterns, both now guarded):**
   K-row prefix; a K-only pool with V views) is recorded in the MLA
   entry's open work.
 
+**STATUS 2026-11-30d (gdn-kernel round — the GPU GDN path: the recorded
+follow-up "GPU chunked GDN kernel" is LANDED as a row-parallel cuTile
+recurrence, removing the host bridge from forward_hybrid's DeltaNet
+arm; tiny-config GPU-vs-CPU logits-gated at 1.1e-5, REAL-MODEL ppl
+gated on Bonsai 2 4B — numbers below):**
+
+**(1) WHAT LANDED (branch `gdn-kernel`, all cutile-gated suites green:
+kernels 621 + engine 273 PASS on fishtank):**
+- `kernels/src/cutile_deltanet.rs` — the GDN op chain as cuTile JIT
+  kernels, each probe-gated vs the CPU reference (random data, the
+  standing rule): `gdn_gates` (beta sigmoid + alpha softplus*dt*A_log),
+  `gdn_conv` (conv1d + bias + history; the conv weight is TRANSPOSED to
+  [K, conv_dim] at upload so each channel tile is contiguous),
+  `gdn_hist_update` (the roll into a caller-owned ping-pong buffer -- no
+  per-token allocs), `gdn_post_conv` (SiLU + GQA round-robin split +
+  per-head L2 norm), `gdn_recurrent`, `gdn_norm_z` (per-head RMSNorm +
+  SiLU z-gating, reading the TRANSPOSED recurrence output through a
+  rank-2 [-1,1] gather view -- the paged_gather workaround; rank-1
+  gathers fail to JIT).
+- **THE KEY STRUCTURE**: the delta-rule recurrence is ROW-PARALLEL.
+  With the CPU state layout S[h][j][i], every output row j evolves
+  independently (decay, delta = beta*(v_j - <S_j,k>), outer-product
+  update, out_j = <S_j,q>*scale) -- one program per (head, j) runs the
+  whole token loop with NO cross-program communication and per-element
+  arithmetic that matches the CPU reference exactly. The per-token
+  output scalar folds into a [M]-tile via select(iota == t) and stores
+  once (transposed [dn_dim, M] layout, M = next_pow2(m) -- both
+  recurrence outputs share the grid dn_dim exactly, satisfying cutile's
+  output-partition grid inference). m=1 and chunked m>1 runs of the
+  same kernel are BIT-IDENTICAL (probe-gated) -- the chunked≡recurrent
+  GPU property for free. The three dot products use reduce_sum's tree
+  order where the CPU sums sequentially (bounded ~1e-6, probe-gated
+  1e-5; the ppl gate is the arbiter).
+- Engine: `gdn_sublayer_gpu` on CutileGpuModel (input RMSNorm ->
+  projections through the standard GEMM machinery, hadamard fold
+  included -> gates -> conv+hist -> post_conv -> recurrence -> norm+z ->
+  out_proj), `GdnGpuState` (per-layer device state + conv-history
+  ping-pong + small tensors), the GDN weight-set upload (f32-dequant
+  projections -- the packed GPU Q2 kernels still parse the dropped
+  gen-1 layout; conv1d transposed; A_log/dt defaults -1/0), dedicated
+  SLOT_GDN_* gemm slots (the mla aliasing lesson: the qkv and in_proj
+  forms have DIFFERENT n through the same projection point).
+  TEMPURA_NO_GDN_GPU=1 bisects to the validated host bridge (kept as
+  fallback + cross-check); TEMPURA_GDN_SYNC=1 syncs+prints per stage
+  (async-error localization ladder).
+- Unit test `test_gdn_gpu_forward_matches_cpu`: tiny f32 config (h=512,
+  8 heads x 64, BOTH weight forms -- layer 0 qkv+gate, layer 1 in_proj)
+  through CutileInferenceWrapper vs forward_quantized: prefill
+  9.4e-6, m=3 continuation 1.15e-5, m=1 decode 1.14e-5 (the mla/gemma4
+  pattern).
+
+**(2) THE THREE BUGS THE LADDER CAUGHT** (all pre-existing-path or
+test-harness class, found via the tiny-config test + stage dumps):
+1. **The position==0 state reset ran at EVERY GDN layer** of a
+   prefill -- layer 1's reset wiped layer 0's just-rolled conv history
+   (symptom: continuation diverged 5.5e0 while fresh prefills matched
+   at 1e-5; found by dumping per-layer hist slot norms -- layer 0's
+   roll vanished between its store and the next call). FIX: the reset
+   moved to forward_hybrid, ONCE per forward.
+2. **`gemm_any_d2d_slot`'s plain-f32 m>1 tail expects rank-2**: rank-1
+   flat activations (silu / GDN norm_z outputs) hit
+   "cutile_gemm_b_transposed expects rank 2" when inter_pad == inter
+   (the padded path reshapes; the no-pad clone does not). Never hit on
+   Bonsai (its FFN goes through the Q2 host-dequant arm which
+   rank-fixes); fixed with a general rank-fix in the tail.
+3. **A latent tiny-test hazard, not a code bug**: comparing a shared
+   CPU session's [6]-then-[6,7,8] against a GPU session's [6,7,8]
+   "diverged" -- the arms must mirror sequences exactly (per-arm CPU
+   sessions now). Also: the pre-existing
+   test_hybrid_forward_with_deltanet inserts a 2*dn_dim-sized conv1d
+   weight for an in_proj layer (conv_dim = 3*dn_dim there) -- the CPU
+   path floor-divides kernel_size to 2 and runs consistently-wrong on
+   both arms; noted, not fixed (test-only weights).
+
+**(3) THE GATES (fishtank, RTX 5090, free-card runs)**: Bonsai 2 4B,
+32 chunks / 8160 tokens -- tempura GPU (GDN on GPU) **ppl 14.4472 vs
+llama.cpp 14.4448 = 1.00017, GPU/CPU 1.0001, 0 NaN, PASS** (the
+host-bridged baseline was 14.4475 = 1.0002; the 3e-4 delta is the
+tree-order sum class). 8-chunk A/B, same checkout, free card both
+arms: GPU-GDN 477.6s vs host-bridge 484.6s. compute-sanitizer memcheck
+over the tiny-config test: 0 errors.
+
+**(3b) THE HONEST PERF VERDICT: A WASH (1.015x).** Removing the GDN
+host compute buys ~nothing at this workload because forward_hybrid is
+BUS-BOUND, not GDN-compute-bound: (a) the residual stream lives on the
+host, so every GDN layer still pays H2D+D2H (the bridge's transfers,
+not its compute, were the cost), (b) the FFN itself DOWNLOADS
+down_proj per layer for the host residual add, (c) the attention
+sublayers (8 of 32 layers) remain host-bridged -- their CPU compute
+(showed ~1200% CPU util during the GPU arm) and transfers stay. The
+recorded lever for any actual speedup: keep `hidden` DEVICE-RESIDENT
+across the layer loop (bridge only at the 8 attention layers -- or
+port the attention arm next), eliminating the per-layer FFN download
+and the GDN round-trips. The GPU GDN kernels are now the validated
+substrate for that; the path stays DEFAULT-ON (equal quality, removes
+the hd_prepare assert hazard, unblocks the residual-on-device work).
+
+**(4) SCOPE / REMAINING (unchanged from the v1 list unless noted):**
+attention sublayers still host-bridged (the next bridge to remove);
+native upstream-Q2_0 GPU kernels (27B VRAM); CUDA-graph/batch/spec
+hybrid paths; the 27B confirmation. The per-forward H2D/D2H of the
+hidden at each GDN layer remains (the attention bridge forces host
+residency of the residual stream) -- removing it needs the attention
+arm on GPU first.
+
 ## Standing gates & infrastructure
 
 (unchanged — see the 2026-11-28 entry below and AGENTS.md)

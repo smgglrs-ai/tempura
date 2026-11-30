@@ -407,7 +407,18 @@ const SLOT_EAGLE_UP: usize = 14;
 const SLOT_EAGLE_DOWN: usize = 15;
 const SLOT_EAGLE_LOGITS: usize = 16;
 const SLOT_EAGLE_FC_OUT: usize = 17;
-const NUM_SLOTS: usize = 18;
+// GDN sublayer slots (gdn-kernel round): QKV/beta_alpha are consumed by
+// the conv/gates kernels while still live; the gate (z) output lives
+// until the norm+z kernel AFTER the recurrence -- dedicated slots keep
+// the (slot, n, m)-keyed pools from aliasing (the mla lesson).
+const SLOT_GDN_QKV: usize = 18;
+const SLOT_GDN_INPROJ: usize = 19;
+const SLOT_GDN_GATE: usize = 20;
+const SLOT_GDN_ALPHA: usize = 21;
+const SLOT_GDN_BA: usize = 22;
+const SLOT_GDN_BETA: usize = 23;
+const SLOT_GDN_OUT: usize = 24;
+const NUM_SLOTS: usize = 25;
 
 /// Decode-class tap capacity: rows of the largest batch whose taps stay
 /// valid (a plain multi-client batch decode at m larger than this leaves
@@ -801,6 +812,13 @@ pub struct CutileGpuModel {
     /// DeltaNet state for the host bridge (v1: single-sequence, reset on
     /// position == 0 together with the KV cache).
     dn_state: RefCell<Option<crate::deltanet_state::DeltaNetState>>,
+    /// GPU GDN path (gdn-kernel round): launcher + per-layer device state
+    /// (recurrence state, conv-history ping-pong) + uploaded small tensors.
+    /// None when the model is not hybrid or the GDN weight set failed to
+    /// upload (the host bridge covers it). TEMPURA_NO_GDN_GPU=1 bisects.
+    gdn: RefCell<Option<GdnGpuState>>,
+    /// [m, dn_pad] pad buffers for the out_proj operand (dn_dim -> dn_pad).
+    gdn_pad_scratch: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
     /// next_pow2(hidden_size.div_ceil(BK) * BK) -- padded column count for h-wide activations.
     h_pad: usize,
     /// next_pow2(q_dim.div_ceil(BK) * BK) -- padded column count for attention output (o_proj).
@@ -1293,6 +1311,65 @@ unsafe impl Sync for BatchDecodeGraph {}
 // but tempura uses a single-threaded inference path per model instance.
 unsafe impl Send for CutileGpuModel {}
 unsafe impl Sync for CutileGpuModel {}
+
+/// Per-layer GPU GDN geometry + device state (the gdn-kernel round).
+///
+/// The projections run through the standard GEMM machinery (f32-dequant
+/// uploads under the HF names); this holds everything else: the
+/// `CutileDeltaNet` launcher, per-layer recurrence state and conv-history
+/// ping-pong pair, and the small tensors (transposed conv1d weight, bias,
+/// ssm.norm, A_log, dt bias).
+struct GdnGpuState {
+    dn: tempura_kernels::cutile_deltanet::CutileDeltaNet,
+    /// Per DeltaNet layer: geometry derived at upload (mirror of
+    /// deltanet_host's shape logic).
+    geom: Vec<GdnLayerGeom>,
+    /// Per DeltaNet layer: recurrence state [heads*hd*hd] (Option for the
+    /// take/put discipline -- the launcher consumes and returns it).
+    state: Vec<Option<Tensor<f32>>>,
+    /// Per DeltaNet layer: conv history ping-pong pair ([(K-1)*conv_dim]).
+    hist: Vec<[Option<Tensor<f32>>; 2]>,
+    hist_cur: Vec<usize>,
+    state_n: usize,
+    /// GDN v-head permutation geometry (tiled -> grouped, the host
+    /// bridge's perm_gdn_v): (nk, rep); (heads, 1) = identity.
+    v_perm: (usize, usize),
+    /// Per-layer history sizes (conv_dim differs between the qkv and
+    /// in_proj weight forms).
+    hist_n: Vec<usize>,
+    small: HashMap<String, Arc<Tensor<f32>>>,
+}
+
+#[derive(Clone)]
+struct GdnLayerGeom {
+    has_in_proj: bool,
+    has_ba: bool,
+    qkv_cols: usize,
+    key_dim: usize,
+    conv_dim: usize,
+    kernel_size: usize,
+}
+
+impl GdnGpuState {
+    /// Zero the recurrence states + conv histories (new session --
+    /// position == 0, the same reset point as the KV cache).
+    fn reset(&mut self, stream: &Arc<Stream>) {
+        let zeros = |n: usize| -> Tensor<f32> {
+            api::zeros::<f32>(&[n])
+                .sync_on(stream)
+                .expect("gdn reset: zeros alloc")
+        };
+        for s in &mut self.state {
+            *s = Some(zeros(self.state_n));
+        }
+        for (hh, n) in self.hist.iter_mut().zip(self.hist_n.iter()) {
+            *hh = [Some(zeros(*n)), Some(zeros(*n))];
+        }
+        for c in &mut self.hist_cur {
+            *c = 0;
+        }
+    }
+}
 
 /// Query free device VRAM using cuMemGetInfo_v2.
 /// Returns 0 on failure (caller treats it as "no headroom").
@@ -2419,6 +2496,232 @@ impl CutileGpuModel {
         Ok(())
     }
 
+    /// Upload the GDN weight set for the GPU DeltaNet path (see the
+    /// `GdnGpuState` doc). Returns None when any required piece is absent
+    /// or the geometry is outside the kernels' envelope (non-pow2
+    /// head_dim), leaving the host bridge in charge.
+    fn upload_gdn(
+        matmul: &CutileMatMul,
+        qw: &QuantizedWeights,
+        config: &ModelConfig,
+        dw: &mut HashMap<String, DeviceWeight>,
+    ) -> Result<Option<GdnGpuState>, tempura_kernels::KernelError> {
+        let stream = matmul.stream();
+        use tempura_kernels::quantized::{Q2_0_BLOCK_BYTES, Q2_0_BLOCK_SIZE};
+        let h = config.hidden_size;
+        let heads = config.deltanet_num_heads.unwrap_or(config.num_kv_heads);
+        let hd = config.deltanet_head_dim.unwrap_or(config.head_dim);
+        let dn_dim = heads * hd;
+        if !hd.is_power_of_two() || heads == 0 {
+            // The cutile tile dims ([HD] tiles) must be powers of two.
+            return Ok(None);
+        }
+        let kinds = config.layer_kinds.as_ref().unwrap();
+
+        // Weight-column derivation, mirroring deltanet_host.
+        let proj_cols = |name: &str| -> Option<usize> {
+            if let Some(c) = qw.typed_out_cols(name, h) {
+                return Some(c);
+            }
+            let qb = qw.get_q2(name).map(|w| w.len()).unwrap_or(0);
+            if qb > 0 {
+                return Some(qb / Q2_0_BLOCK_BYTES * Q2_0_BLOCK_SIZE / h);
+            }
+            qw.get_f32(name).map(|w| w.len() / h)
+        };
+
+        let upl = |v: Vec<f32>| -> Result<Arc<Tensor<f32>>, tempura_kernels::KernelError> {
+            Ok(api::copy_host_vec_to_device(&Arc::new(v))
+                .sync_on(stream)
+                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                .into())
+        };
+
+        let mut geom = Vec::new();
+        let mut small: HashMap<String, Arc<Tensor<f32>>> = HashMap::new();
+        let mut dn_layers = 0usize;
+        for (layer, kind) in kinds.iter().enumerate() {
+            if *kind != crate::config::LayerKind::DeltaNet {
+                continue;
+            }
+            let p = format!("model.layers.{layer}");
+            let in_proj_name = format!("{p}.ssm.in_proj.weight");
+            let qkv_name = format!("{p}.ssm.qkv_proj.weight");
+            let gate_name = format!("{p}.ssm.gate_proj.weight");
+            let ba_name = format!("{p}.ssm.beta_alpha.weight");
+            let alpha_name = format!("{p}.ssm.alpha.weight");
+            let beta_name = format!("{p}.ssm.beta.weight");
+            let out_proj_name = format!("{p}.ssm.out_proj.weight");
+
+            let has_in_proj = proj_cols(&in_proj_name).is_some();
+            let qkv_cols = proj_cols(&qkv_name);
+            let has_qkv = qkv_cols.is_some();
+            if !has_in_proj && !has_qkv {
+                return Ok(None);
+            }
+            let qkv_cols = qkv_cols.unwrap_or(4 * dn_dim);
+            let key_dim = if has_qkv && qkv_cols > dn_dim {
+                (qkv_cols - dn_dim) / 2
+            } else {
+                dn_dim
+            };
+            let conv_dim = 2 * key_dim + dn_dim;
+
+            // conv1d (F32 [K, conv_dim] in GGUF = [conv_dim, K] ch-major
+            // in the flat vec -- deltanet_host indexes conv_w[ch*K + ki]).
+            // F32-only, mirroring deltanet_host (its conv block is
+            // likewise gated on get_f32).
+            let conv_w = match qw.get_f32(&format!("{p}.ssm.conv1d.weight")) {
+                Some(w) => w.to_vec(),
+                None => return Ok(None),
+            };
+            if conv_w.is_empty() || conv_w.len() % conv_dim != 0 {
+                return Ok(None);
+            }
+            let ks = conv_w.len() / conv_dim;
+            // Transposed [K, conv_dim] upload (contiguous per-kernel-pass
+            // channel tiles for gdn_conv).
+            let mut w_t = vec![0.0f32; conv_w.len()];
+            for ch in 0..conv_dim {
+                for ki in 0..ks {
+                    w_t[ki * conv_dim + ch] = conv_w[ch * ks + ki];
+                }
+            }
+            if tempura_kernels::cutile_deltanet::CutileDeltaNet::conv_tile(
+                if has_in_proj { 4 * dn_dim } else { qkv_cols },
+                conv_dim,
+            ) < 16
+                && conv_dim % 16 != 0
+            {
+                return Ok(None);
+            }
+            small.insert(format!("{p}.ssm.conv1d.weight"), upl(w_t)?);
+            if let Some(b) = Self::dequantize(qw, &format!("{p}.ssm.conv1d.bias"), conv_dim) {
+                small.insert(format!("{p}.ssm.conv1d.bias"), upl(b)?);
+            } else {
+                small.insert(
+                    format!("{p}.ssm.conv1d.bias"),
+                    upl(vec![0.0f32; conv_dim])?,
+                );
+            }
+            match Self::dequantize(qw, &format!("{p}.ssm.norm.weight"), hd) {
+                Some(w) => {
+                    small.insert(format!("{p}.ssm.norm.weight"), upl(w)?);
+                }
+                None => {
+                    small.insert(format!("{p}.ssm.norm.weight"), upl(vec![1.0f32; hd])?);
+                }
+            }
+            let a_log = qw
+                .get_f32(&format!("{p}.ssm.A_log"))
+                .map(|w| w.to_vec())
+                .unwrap_or_else(|| vec![-1.0f32; heads]);
+            small.insert(format!("{p}.ssm.A_log"), upl(a_log)?);
+            let dtb = qw
+                .get_f32(&format!("{p}.ssm.dt_proj.bias"))
+                .map(|w| w.to_vec())
+                .unwrap_or_else(|| vec![0.0f32; heads]);
+            small.insert(format!("{p}.ssm.dt_proj.bias"), upl(dtb)?);
+
+            // Projections (f32-dequant; k = h for the input side, dn_dim
+            // for out_proj -- same maybe_upload as the FFN weights).
+            if has_in_proj {
+                Self::maybe_upload(matmul, dw, qw, &in_proj_name, 4 * dn_dim, h)?;
+            } else {
+                Self::maybe_upload(matmul, dw, qw, &qkv_name, qkv_cols, h)?;
+                Self::maybe_upload(matmul, dw, qw, &gate_name, dn_dim, h)?;
+            }
+            let has_ba = proj_cols(&ba_name).is_some();
+            if has_ba {
+                Self::maybe_upload(matmul, dw, qw, &ba_name, 2 * heads, h)?;
+            } else {
+                Self::maybe_upload(matmul, dw, qw, &alpha_name, heads, h)?;
+                Self::maybe_upload(matmul, dw, qw, &beta_name, heads, h)?;
+            }
+            Self::maybe_upload(matmul, dw, qw, &out_proj_name, h, dn_dim)?;
+
+            // Every projection must have landed (a missing one means the
+            // host bridge is the only correct path).
+            let mut ok = has_in_proj || has_qkv;
+            if has_in_proj {
+                ok = ok && dw.contains_key(&in_proj_name);
+            } else {
+                ok = ok
+                    && dw.contains_key(&qkv_name)
+                    && dw.contains_key(&gate_name);
+            }
+            if !has_ba {
+                ok = ok && dw.contains_key(&alpha_name) && dw.contains_key(&beta_name);
+            } else {
+                ok = ok && dw.contains_key(&ba_name);
+            }
+            ok = ok && dw.contains_key(&out_proj_name);
+            if !ok {
+                return Ok(None);
+            }
+
+            geom.push(GdnLayerGeom {
+                has_in_proj,
+                has_ba,
+                qkv_cols,
+                key_dim,
+                conv_dim,
+                kernel_size: ks,
+            });
+            dn_layers += 1;
+        }
+        if dn_layers == 0 {
+            return Ok(None);
+        }
+
+        let state_n = heads * hd * hd;
+        let hist_n: Vec<usize> = geom
+            .iter()
+            .map(|g| (g.kernel_size - 1) * g.conv_dim)
+            .collect();
+        let zeros = |n: usize| -> Result<Tensor<f32>, tempura_kernels::KernelError> {
+            Ok(api::zeros::<f32>(&[n])
+                .sync_on(stream)
+                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?)
+        };
+        // The v-head permutation geometry (None => identity).
+        let v_perm = qw
+            .hadamard
+            .as_ref()
+            .and_then(|rt| rt.gdn_v_grouped)
+            .map(|(_hd, nk, rep)| (nk, rep))
+            .unwrap_or((heads, 1));
+        if v_perm.0 * v_perm.1 != heads {
+            // The permutation would not be a bijection over dn_dim --
+            // geometry this path does not model; the host bridge covers.
+            return Ok(None);
+        }
+        eprintln!(
+            "[gdn-gpu] {dn_layers} DeltaNet layers on GPU (heads={heads}, hd={hd}, v_perm nk={} rep={})",
+            v_perm.0, v_perm.1
+        );
+        Ok(Some(GdnGpuState {
+            dn: tempura_kernels::cutile_deltanet::CutileDeltaNet::new(),
+            geom,
+            v_perm,
+            state: (0..dn_layers)
+                .map(|_| zeros(state_n).map(Some))
+                .collect::<Result<Vec<_>, _>>()?,
+            hist: (0..dn_layers)
+                .map(|i| {
+                    Ok([
+                        Some(zeros(hist_n[i])?),
+                        Some(zeros(hist_n[i])?),
+                    ])
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            hist_cur: vec![0; dn_layers],
+            state_n,
+            hist_n,
+            small,
+        }))
+    }
+
     /// Pre-compile all cuTile GEMM kernel specializations by firing a dummy `m=1`
     /// device-to-device call for each distinct matrix shape used by this model.
     ///
@@ -3337,6 +3640,25 @@ impl CutileGpuModel {
             Self::upload_norm_weight(matmul.stream(), &mut nw, "model.norm.weight", w, h, h_pad)?;
         }
 
+        // Hybrid GDN weight set for the GPU DeltaNet path (gdn-kernel
+        // round): projections through the f32-dequant upload (the packed
+        // GPU Q2 kernels parse the dropped gen-1 PrismML layout), small
+        // tensors as raw device vectors. None on any missing piece -- the
+        // validated host bridge covers it. TEMPURA_NO_GDN_GPU=1 bisects.
+        let gdn_state: Option<GdnGpuState> = if config.layer_kinds.is_some()
+            && std::env::var("TEMPURA_NO_GDN_GPU").as_deref() != Ok("1")
+        {
+            match Self::upload_gdn(&matmul, qw, config, &mut dw) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("[gdn-gpu] upload failed, host bridge covers: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Attention QKV biases (Qwen2/Phi-family): upload un-padded -- the
         // bias add runs on the raw [q_dim]/[kv_dim] projection outputs,
         // before the q_pad padding for the O projection.
@@ -3865,6 +4187,8 @@ impl CutileGpuModel {
             } else {
                 None
             }),
+            gdn: RefCell::new(gdn_state),
+            gdn_pad_scratch: RefCell::new(HashMap::new()),
             h_pad,
             q_pad,
             inter_pad,
@@ -4347,6 +4671,8 @@ impl CutileGpuModel {
             hd: RefCell::new(tempura_kernels::cutile_hadamard::CutileHadamard::new()),
             hd_signs: RefCell::new(HashMap::new()),
             dn_state: RefCell::new(None),
+            gdn: RefCell::new(None),
+            gdn_pad_scratch: RefCell::new(HashMap::new()),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: HashMap::new(),
             mxfp4_gemm: None,
@@ -4490,6 +4816,12 @@ impl CutileGpuModel {
     /// through [`Self::forward_hybrid`] (v1: host-bridged attention/GDN).
     pub fn is_hybrid(&self) -> bool {
         self.is_hybrid
+    }
+
+    /// Whether the GPU GDN path is active (weight set uploaded,
+    /// TEMPURA_NO_GDN_GPU unset -- the host bridge covers otherwise).
+    pub fn gdn_enabled(&self) -> bool {
+        self.gdn.borrow().is_some()
     }
 
     pub fn free_vram_bytes(&self) -> usize {        let device = self.matmul.stream().context().device();
@@ -8269,6 +8601,24 @@ impl CutileGpuModel {
                     .expect("gemm_any_d2d_slot Q2_0 prefill GEMM failed");
             }
         }
+        // The plain-f32 tail consumes rank-2 [m, k_pad]; rank-1 flat
+        // activations (silu / GDN norm_z outputs) need the rank fix --
+        // pad_prefill_activation_for_f32_gemm does this for the host-dequant
+        // arms (found by the GDN tiny-config test: inter_pad == inter left
+        // the silu output rank-1).
+        if m > 1 && a.shape().len() == 1 {
+            let k_pad = self
+                .device_weights
+                .get(weight_name)
+                .map(|dw| dw.k_pad)
+                .unwrap_or(self.h_pad);
+            let a2: Arc<Tensor<f32>> = a
+                .clone()
+                .reshape(&[m, k_pad])
+                .expect("gemm_any_d2d_slot: rank fix reshape")
+                .into();
+            return self.gemm_d2d_slot(&a2, weight_name, m, slot);
+        }
         self.gemm_d2d_slot(a, weight_name, m, slot)
     }
 
@@ -11895,11 +12245,10 @@ impl CutileGpuModel {
         if !rt.is_folded(weight_name) || !rt.knob_keep(weight_name) {
             return a.clone();
         }
-        assert!(
-            !weight_name.ends_with(".ssm.out_proj.weight"),
-            "hd_prepare: the GDN v-permuted out_proj runs through the host bridge, \
-             not the GPU gemm path ({weight_name})"
-        );
+        // (The GDN out_proj's v-head tiled->grouped permutation is applied
+        // by gdn_norm_z's store index on the GPU path -- the host bridge's
+        // perm_gdn_v equivalent -- so the signs+FWHT transform below is
+        // the complete remaining fold.)
         let shape = a.shape();
         // Rank-2 [m, w] carries the geometry; rank-1 (flat silu outputs,
         // scratch buffers) resolves w = len / m -- both are row-major
@@ -12040,6 +12389,240 @@ impl CutileGpuModel {
     /// this path is single-session and CUDA-graph-free.
     ///
     /// Same contract as [`Self::forward`]: returns the LAST token's logits.
+    /// Run one DeltaNet sublayer fully on the GPU (the gdn-kernel round):
+    /// input RMSNorm -> projections (standard GEMM machinery, hadamard
+    /// fold included) -> gates -> conv1d(+hist) -> SiLU/split/L2 ->
+    /// row-parallel recurrence -> per-head norm + z-gate -> out_proj.
+    /// Semantics mirror `deltanet_host::gdn_sublayer` (probe-gated kernels,
+    /// bounded reduce_sum tree order in the three dot products).
+    ///
+    /// `hidden_dev` is [m * h_pad] flat; returns the out_proj result
+    /// [m, h] (BEFORE the residual add, like the host bridge).
+    fn gdn_sublayer_gpu(
+        &self,
+        layer: usize,
+        dn_layer_idx: usize,
+        hidden_dev: &Arc<Tensor<f32>>,
+        m: usize,
+        position: usize,
+    ) -> Arc<Tensor<f32>> {
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let heads = cfg.deltanet_num_heads.unwrap_or(cfg.num_kv_heads);
+        let hd = cfg.deltanet_head_dim.unwrap_or(cfg.head_dim);
+        let dn_dim = heads * hd;
+        let eps = cfg.layer_norm_eps;
+        let prefix = format!("model.layers.{layer}");
+        let stream = self.matmul.stream();
+
+        let mut gdn = self.gdn.borrow_mut();
+        let g = gdn.as_mut().expect("gdn_sublayer_gpu: state");
+        let geom = g.geom[dn_layer_idx].clone();
+        let nk_heads = geom.key_dim / hd;
+
+        // (Session reset happens ONCE PER FORWARD in forward_hybrid --
+        // resetting here would wipe earlier layers' rolled history during
+        // a position-0 prefill, found via the tiny-config carry test.)
+        // TEMPURA_GDN_SYNC=1: synchronize after every stage (localizes
+        // async CUDA errors to the offending kernel).
+        let stage_sync = |name: &str| {
+            if std::env::var("TEMPURA_GDN_SYNC").is_ok() {
+                stream.synchronize().expect("sync");
+                eprintln!("[gdn-sync] {name} ok");
+            }
+        };
+
+        // -- input RMSNorm (the FFN-path machinery, h_pad activation) ------
+        let in_ln = self
+            .norm_weights
+            .get(&format!("{prefix}.input_layernorm.weight"))
+            .expect("gdn_sublayer_gpu: input_layernorm not pre-uploaded");
+        let normed = self
+            .cutile_rmsnorm
+            .forward_device_fused_scratch(
+                stream,
+                hidden_dev.clone(),
+                in_ln,
+                m,
+                h,
+                self.h_pad,
+                eps,
+                &mut self.prefill_pre_attn_norm_scratch.borrow_mut(),
+            )
+            .expect("gdn_sublayer_gpu: input RMSNorm failed");
+
+        // -- projections --------------------------------------------------
+        let in_proj_name = format!("{prefix}.ssm.in_proj.weight");
+        let qkv_name = format!("{prefix}.ssm.qkv_proj.weight");
+        let gate_name = format!("{prefix}.ssm.gate_proj.weight");
+        let ba_name = format!("{prefix}.ssm.beta_alpha.weight");
+        let alpha_name = format!("{prefix}.ssm.alpha.weight");
+        let beta_name = format!("{prefix}.ssm.beta.weight");
+        let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
+        let gemm = |a: &Arc<Tensor<f32>>, name: &str, slot: usize| -> Arc<Tensor<f32>> {
+            if m == 1 {
+                let a2: Arc<Tensor<f32>> = a
+                    .clone()
+                    .reshape(&[1, self.h_pad])
+                    .expect("gdn_sublayer_gpu: operand reshape")
+                    .into();
+                self.gemm_d2d(&a2, name, 1)
+            } else {
+                self.gemm_any_d2d_slot(a, name, m, slot)
+            }
+        };
+
+        // x = the projection output whose conv-input prefix feeds conv1d;
+        // z = the z-gate tensor (in_proj slice or the gate GEMM).
+        let (x_dev, x_cols, z_dev, z_cols, z_off) = if geom.has_in_proj {
+            let d = gemm(&normed, &in_proj_name, SLOT_GDN_INPROJ);
+            (d.clone(), 4 * dn_dim, d, 4 * dn_dim, 3 * dn_dim)
+        } else {
+            let d = gemm(&normed, &qkv_name, SLOT_GDN_QKV);
+            let zt = gemm(&normed, &gate_name, SLOT_GDN_GATE);
+            (d, geom.qkv_cols, zt, dn_dim, 0)
+        };
+
+        // -- gates (beta sigmoid, alpha softplus*dt*A_log) ----------------
+        let dtb = g
+            .small
+            .get(&format!("{prefix}.ssm.dt_proj.bias"))
+            .expect("gdn_sublayer_gpu: dt bias");
+        let alog = g
+            .small
+            .get(&format!("{prefix}.ssm.A_log"))
+            .expect("gdn_sublayer_gpu: A_log");
+        let (alpha_g, beta_g) = if geom.has_ba {
+            let ba = gemm(&normed, &ba_name, SLOT_GDN_BA);
+            g.dn
+                .gates(stream, &ba, &ba, dtb, alog, m, heads, 2 * heads, heads, 0)
+                .expect("gdn_sublayer_gpu: gates")
+        } else {
+            let a = gemm(&normed, &alpha_name, SLOT_GDN_ALPHA);
+            let b = gemm(&normed, &beta_name, SLOT_GDN_BETA);
+            g.dn
+                .gates(stream, &a, &b, dtb, alog, m, heads, heads, 0, 0)
+                .expect("gdn_sublayer_gpu: gates")
+        };
+
+        stage_sync("gemms+gates");
+        // -- conv1d + history roll ----------------------------------------
+        let conv_w = g
+            .small
+            .get(&format!("{prefix}.ssm.conv1d.weight"))
+            .expect("gdn_sublayer_gpu: conv weight");
+        let conv_b = g
+            .small
+            .get(&format!("{prefix}.ssm.conv1d.bias"))
+            .expect("gdn_sublayer_gpu: conv bias");
+        let cur = g.hist_cur[dn_layer_idx];
+        let hist_cur = Arc::new(
+            g.hist[dn_layer_idx][cur]
+                .take()
+                .expect("gdn_sublayer_gpu: hist cur"),
+        );
+        let conv_out = g
+            .dn
+            .conv(
+                stream,
+                &x_dev,
+                conv_w,
+                &hist_cur,
+                conv_b,
+                m,
+                x_cols,
+                geom.conv_dim,
+                geom.kernel_size,
+            )
+            .expect("gdn_sublayer_gpu: conv");
+        let hist_next_buf = g.hist[dn_layer_idx][1 - cur]
+            .take()
+            .expect("gdn_sublayer_gpu: hist next");
+        let hist_next = g
+            .dn
+            .hist_update(
+                stream,
+                hist_next_buf,
+                &x_dev,
+                &hist_cur,
+                m,
+                x_cols,
+                geom.conv_dim,
+                geom.kernel_size,
+            )
+            .expect("gdn_sublayer_gpu: hist update");
+        // hist_cur's Arc is dead after the launches; the old buffer
+        // becomes the next ping-pong target.
+        g.hist[dn_layer_idx][cur] = Arc::try_unwrap(hist_cur).ok();
+        g.hist[dn_layer_idx][1 - cur] = Some(hist_next);
+        g.hist_cur[dn_layer_idx] = 1 - cur;
+        stage_sync("conv+hist");
+        // -- SiLU + split + L2, then the recurrence ------------------------
+        let (q, k, v) = g
+            .dn
+            .post_conv(stream, conv_out, m, heads, nk_heads, hd, geom.conv_dim, eps)
+            .expect("gdn_sublayer_gpu: post_conv");
+        let state_t = g.state[dn_layer_idx]
+            .take()
+            .expect("gdn_sublayer_gpu: state");
+        let (state_t, out_t) = g
+            .dn
+            .recurrent(stream, state_t, q, k, v, alpha_g, beta_g, m, heads, hd)
+            .expect("gdn_sublayer_gpu: recurrent");
+        g.state[dn_layer_idx] = Some(state_t);
+
+        stage_sync("post_conv+recurrent");
+        // -- per-head norm + z gating -> out_proj --------------------------
+        let norm_w = g
+            .small
+            .get(&format!("{prefix}.ssm.norm.weight"))
+            .expect("gdn_sublayer_gpu: ssm.norm");
+        let nz = g
+            .dn
+            .norm_z(
+                stream,
+                out_t,
+                &z_dev,
+                norm_w,
+                m,
+                heads,
+                hd,
+                eps,
+                g.v_perm.0,
+                g.v_perm.1,
+                z_cols,
+                z_off,
+            )
+            .expect("gdn_sublayer_gpu: norm_z");
+        let nz_arc = Arc::new(nz);
+        let dn_pad = self
+            .device_weights
+            .get(&out_proj_name)
+            .expect("gdn_sublayer_gpu: out_proj weight")
+            .k_pad;
+        let nz_pad = self.pad_rows_device(&nz_arc, dn_dim, dn_pad, m, &self.gdn_pad_scratch);
+        let out = if m == 1 {
+            let a2: Arc<Tensor<f32>> = nz_pad
+                .clone()
+                .reshape(&[1, dn_pad])
+                .expect("gdn_sublayer_gpu: out_proj operand reshape")
+                .into();
+            self.gemm_d2d(&a2, &out_proj_name, 1)
+        } else {
+            // norm_z emits a flat rank-1 buffer -- the tiled GEMM wants
+            // rank-2 [m, dn_pad].
+            let a2: Arc<Tensor<f32>> = nz_pad
+                .clone()
+                .reshape(&[m, dn_pad])
+                .expect("gdn_sublayer_gpu: out_proj operand reshape")
+                .into();
+            self.gemm_any_d2d_slot(&a2, &out_proj_name, m, SLOT_GDN_OUT)
+        };
+        stage_sync("norm_z+out_proj");
+        g.dn.ret_arc(nz_arc);
+        out
+    }
+
     pub fn forward_hybrid(
         &self,
         position: usize,
@@ -12084,6 +12667,14 @@ impl CutileGpuModel {
             }
         }
 
+        // New session: zero the GPU GDN states (once per forward -- a
+        // per-layer reset would wipe earlier layers' rolls).
+        if position == 0 {
+            if let Some(g) = self.gdn.borrow_mut().as_mut() {
+                g.reset(stream);
+            }
+        }
+
         let mut dn_layer_idx = 0usize;
         for layer in 0..cfg.num_layers {
             let kind = cfg.layer_kinds.as_ref().unwrap()[layer];
@@ -12097,24 +12688,45 @@ impl CutileGpuModel {
                 }
             }
 
-            // -- host sublayer (attention or GDN) ----------------------------
+            // -- sublayer (attention host-bridged; GDN on the GPU when the
+            //    weight set uploaded, host bridge otherwise) ---------------
             let mut sub_out = vec![0.0f32; seq_len * h];
             match kind {
                 crate::config::LayerKind::DeltaNet => {
-                    let dn_state = session
-                        .deltanet_state
-                        .as_mut()
-                        .expect("forward_hybrid: session missing DeltaNet state");
-                    gdn_sublayer(
-                        qw,
-                        cfg,
-                        layer,
-                        dn_layer_idx,
-                        &hidden,
-                        seq_len,
-                        dn_state,
-                        &mut sub_out,
-                    );
+                    let gpu_gdn = self.gdn.borrow().is_some();
+                    if gpu_gdn {
+                        let hidden_dev =
+                            self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
+                        let sub_dev = self.gdn_sublayer_gpu(
+                            layer,
+                            dn_layer_idx,
+                            &hidden_dev,
+                            seq_len,
+                            position,
+                        );
+                        let sub_host = self.download_device_tensor(&sub_dev);
+                        assert_eq!(
+                            sub_host.len(),
+                            seq_len * h,
+                            "forward_hybrid: gdn_sublayer_gpu out"
+                        );
+                        sub_out.copy_from_slice(&sub_host);
+                    } else {
+                        let dn_state = session
+                            .deltanet_state
+                            .as_mut()
+                            .expect("forward_hybrid: session missing DeltaNet state");
+                        gdn_sublayer(
+                            qw,
+                            cfg,
+                            layer,
+                            dn_layer_idx,
+                            &hidden,
+                            seq_len,
+                            dn_state,
+                            &mut sub_out,
+                        );
+                    }
                     dn_layer_idx += 1;
                 }
                 crate::config::LayerKind::Attention => {

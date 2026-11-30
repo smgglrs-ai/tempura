@@ -96,6 +96,11 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   - `cutile_hadamard.rs`: GPU FWHT + signs + scale (prism.hadamard, Bonsai 2
     folded weights) — log2(B) butterfly stage kernels, bit-equal to the CPU
     reference (probe-gated; fishtank-only, needs the CUDA toolkit).
+  - `cutile_deltanet.rs`: GPU GDN op chain (gates/conv1d+hist/post-conv/
+    ROW-PARALLEL recurrence/norm+z) — the device twin of
+    engine/src/deltanet_host.rs, probe-gated vs the CPU reference.
+    folded weights) — log2(B) butterfly stage kernels, bit-equal to the CPU
+    reference (probe-gated; fishtank-only, needs the CUDA toolkit).
   - `turboquant.rs`: KV-cache compression. `moe.rs`, `guided.rs`,
     `sampler_chain.rs`, `thread_pool.rs`, `inference_pool.rs`.
 
@@ -342,16 +347,25 @@ Qwen3.8-27B = same qwen35 arch (16×[3×(GDN→FFN)+1×(GatedAttn→FFN)],
 IMROPE = split-half over the first 64 of 256 head dims, QK-norm,
 fused Q+sigmoid-gate projection).
 
-**GPU support (branch gdn-gpu, VALIDATED 2026-11-30)**: `forward_hybrid`
-(attention + GDN sublayers host-bridged via `engine/src/deltanet_host.rs`,
-FFN + final norm + lm_head on GPU with the bit-exact FWHT transform hooked
-into the gemms) — Bonsai 2 4B GPU ppl **14.4475 vs llama.cpp CUDA 14.4448
-= 1.0002** (32 chunks, 0 NaN), coherent greedy through the OpenAI server.
+**GPU support (branches gdn-gpu + gdn-kernel, VALIDATED 2026-11-30)**:
+`forward_hybrid` (FFN + final norm + lm_head on GPU with the bit-exact
+FWHT transform hooked into the gemms; GDN sublayers on GPU since the
+gdn-kernel round via `kernels/src/cutile_deltanet.rs` — a ROW-PARALLEL
+cuTile recurrence, one program per (head, state-row), per-element
+arithmetic matching the CPU reference, probe-gated; the projections run
+through the standard GEMM machinery, TEMPURA_NO_GDN_GPU=1 bisects to the
+host bridge in `engine/src/deltanet_host.rs`, kept as fallback +
+cross-check) — Bonsai 2 4B GPU ppl **14.4475 vs llama.cpp CUDA 14.4448
+= 1.0002** (32 chunks, 0 NaN; host-bridged baseline), coherent greedy
+through the OpenAI server. The attention sublayers remain host-bridged.
 v1 scope: single-session, eager, no CUDA-graph/batch/spec paths (guarded
-with asserts); the GPU chunked GDN kernel, native upstream-Q2_0 kernels
-(the 27B needs them — f32 does not fit 32GB), and the 27B confirmation
-are open work. NOTE: forward_hybrid advances the session KV counter
-itself (append_kv writes but does not bump seq_len — the round-3 bug).
+with asserts); the GPU attention bridge removal, native upstream-Q2_0
+kernels (the 27B needs them — f32 does not fit 32GB), and the 27B
+confirmation are open work. NOTE: forward_hybrid advances the session
+KV counter itself (append_kv writes but does not bump seq_len — the
+round-3 bug) and resets the GPU GDN device state ONCE PER FORWARD at
+position==0 (a per-layer reset wiped earlier layers' conv rolls — the
+gdn-kernel round's bug).
 The branch also carries the fix for the tied-lm_head fold shadowing (the
 MLA merge broke every Bonsai CPU ppl, 16.70 -> 665904; fixed + validated
 1.00003 vs llama CUDA) and compiles where the bare cherry-pick on main

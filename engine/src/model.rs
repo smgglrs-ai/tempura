@@ -15577,5 +15577,197 @@ mod tests {
             "logits should be non-zero"
         );
     }
+
+    /// The GPU GDN path (gdn_sublayer_gpu, the gdn-kernel round) must
+    /// reproduce the CPU-validated `forward_quantized` hybrid branch on a
+    /// tiny f32 config -- every mechanism (input norm, qkv/in_proj
+    /// projections, gates, conv1d with history, SiLU/split/L2, the
+    /// row-parallel recurrence, per-head ssm.norm + z gating, out_proj)
+    /// runs with f32 weights, so the comparison isolates the GPU wiring
+    /// from quantization-class differences. Exercises BOTH weight forms:
+    /// layer 0 = the Bonsai qkv+gate form, layer 1 = in_proj. Prefill AND
+    /// decode (the state/conv-history carry across calls).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_gdn_gpu_forward_matches_cpu() {
+        use crate::config::LayerKind;
+        use crate::weights::QuantizedWeights;
+
+        let h = 512usize;
+        let heads = 8usize; // deltanet heads
+        let hd = 64usize;
+        let dn_dim = heads * hd; // 512 (>= the GEMV BK minimum)
+        let nk_heads = 2usize; // GQA key heads -> key_dim 128
+        let key_dim = nk_heads * hd;
+        let qkv_cols = 2 * key_dim + dn_dim; // 768
+        let ks = 4usize;
+        let inter = 512usize;
+        let vocab = 512usize;
+        let n_attn_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let attn_hd = 128usize;
+        let q_dim = n_attn_heads * attn_hd;
+        let kv_dim = n_kv_heads * attn_hd;
+
+        let mut config = ModelConfig::tiny_test();
+        config.hidden_size = h;
+        config.intermediate_size = inter;
+        config.vocab_size = vocab;
+        config.num_layers = 3;
+        config.layer_kinds = Some(vec![
+            LayerKind::DeltaNet,
+            LayerKind::DeltaNet,
+            LayerKind::Attention,
+        ]);
+        config.num_attention_heads = n_attn_heads;
+        config.num_kv_heads = n_kv_heads;
+        config.head_dim = attn_hd;
+        config.deltanet_num_heads = Some(heads);
+        config.deltanet_head_dim = Some(hd);
+        config.max_seq_len = 256;
+
+        let build_qw = |seed: u64| -> QuantizedWeights {
+            use rand::rngs::StdRng;
+            use rand::{Rng, SeedableRng};
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut rand_vec =
+                |size: usize| -> Vec<f32> { (0..size).map(|_| rng.random_range(-0.1..0.1)).collect() };
+
+            let mut qw = QuantizedWeights::empty();
+            qw.insert_f32("model.embed_tokens.weight".into(), rand_vec(vocab * h));
+            qw.insert_f32("model.norm.weight".into(), vec![1.0; h]);
+            qw.insert_f32("lm_head.weight".into(), rand_vec(vocab * h));
+
+            for (i, kind) in config.layer_kinds.as_ref().unwrap().iter().enumerate() {
+                let prefix = format!("model.layers.{i}");
+                qw.insert_f32(format!("{prefix}.input_layernorm.weight"), vec![1.0; h]);
+                qw.insert_f32(format!("{prefix}.post_attention_layernorm.weight"), vec![1.0; h]);
+                qw.insert_f32(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+                match kind {
+                    LayerKind::Attention => {
+                        qw.insert_f32(format!("{prefix}.self_attn.q_proj.weight"), rand_vec(q_dim * h));
+                        qw.insert_f32(format!("{prefix}.self_attn.k_proj.weight"), rand_vec(kv_dim * h));
+                        qw.insert_f32(format!("{prefix}.self_attn.v_proj.weight"), rand_vec(kv_dim * h));
+                        qw.insert_f32(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
+                    }
+                    LayerKind::DeltaNet => {
+                        // Layer 0: qkv + gate form (Bonsai). Layer 1: in_proj.
+                        // conv_dim = 2*key_dim + dn_dim in BOTH forms; the
+                        // in_proj form's key_dim = dn_dim.
+                        let qkv_form = i == 0;
+                        let conv_dim_l = if qkv_form { qkv_cols } else { 3 * dn_dim };
+                        if qkv_form {
+                            qw.insert_f32(
+                                format!("{prefix}.ssm.qkv_proj.weight"),
+                                rand_vec(qkv_cols * h),
+                            );
+                            qw.insert_f32(
+                                format!("{prefix}.ssm.gate_proj.weight"),
+                                rand_vec(dn_dim * h),
+                            );
+                        } else {
+                            qw.insert_f32(
+                                format!("{prefix}.ssm.in_proj.weight"),
+                                rand_vec(4 * dn_dim * h),
+                            );
+                        }
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.out_proj.weight"),
+                            rand_vec(h * dn_dim),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.beta_alpha.weight"),
+                            rand_vec(2 * heads * h),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.conv1d.weight"),
+                            rand_vec(conv_dim_l * ks),
+                        );
+                        qw.insert_f32(format!("{prefix}.ssm.conv1d.bias"), rand_vec(conv_dim_l));
+                        qw.insert_f32(format!("{prefix}.ssm.norm.weight"), vec![1.0; hd]);
+                        qw.insert_f32(format!("{prefix}.ssm.A_log"), rand_vec(heads));
+                        qw.insert_f32(format!("{prefix}.ssm.dt_proj.bias"), rand_vec(heads));
+                    }
+                }
+            }
+
+            qw
+        };
+        let qw = build_qw(7);
+
+        // CPU reference: the validated quantized hybrid branch.
+        let pipeline = KernelPipeline::cpu_verified();
+        let cpu_model = TransformerModel::new(config.clone(), pipeline);
+        let mut s_cpu = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let prompt = [1u32, 2, 3, 4, 5];
+        let cpu_logits = cpu_model.forward_quantized(&mut s_cpu, &prompt, &qw);
+
+        // CPU continuation references (before qw moves into the wrapper).
+        let mut s_cpu_3 = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let _ = cpu_model.forward_quantized(&mut s_cpu_3, &prompt, &qw);
+        let cpu_next3 = cpu_model.forward_quantized(&mut s_cpu_3, &[6, 7, 8], &qw);
+        let mut s_cpu_1 = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let _ = cpu_model.forward_quantized(&mut s_cpu_1, &prompt, &qw);
+        let cpu_next = cpu_model.forward_quantized(&mut s_cpu_1, &[6], &qw);
+
+        // GPU: hybrid routes through forward_hybrid -> gdn_sublayer_gpu.
+        let mut wrapper = CutileInferenceWrapper::new(config.clone());
+        wrapper.load_quantized(qw);
+        assert!(
+            wrapper.gpu_model.as_ref().is_some_and(|g| g.gdn_enabled())
+                || std::env::var("TEMPURA_NO_GDN_GPU").is_ok(),
+            "GPU model or GDN path not active (see stderr)"
+        );
+        let mut s_gpu = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let gpu_logits = wrapper.forward(&mut s_gpu, &prompt);
+
+        assert_eq!(gpu_logits.len(), vocab);
+        assert!(gpu_logits.iter().all(|v| v.is_finite()), "NaN/Inf logits");
+        let max_diff = cpu_logits
+            .iter()
+            .zip(gpu_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[gdn-gpu-test] prefill logits max |cpu-gpu| = {max_diff:.3e}");
+        assert!(
+            max_diff <= 2e-3,
+            "GDN GPU prefill diverges from CPU: max diff {max_diff:.3e}"
+        );
+
+        // Continuation arms, each with its own CPU session mirroring the
+        // GPU session exactly (a shared CPU session would desynchronize
+        // the compared sequences -- an earlier version of this test
+        // compared [6]-then-[6,7,8] against [6,7,8] and "diverged").
+        let gpu_next3 = wrapper.forward(&mut s_gpu, &[6, 7, 8]);
+        let max_diff_3 = cpu_next3
+            .iter()
+            .zip(gpu_next3.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[gdn-gpu-test] m=3 continuation max |cpu-gpu| = {max_diff_3:.3e}");
+        assert!(
+            max_diff_3 <= 2e-3,
+            "GDN GPU m=3 continuation diverges: max diff {max_diff_3:.3e}"
+        );
+
+        // Decode continuation (m=1; state + conv history carry).
+        let mut wrapper_1 = CutileInferenceWrapper::new(config.clone());
+        wrapper_1.load_quantized(build_qw(7));
+        let mut s_gpu_1 = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let _ = wrapper_1.forward(&mut s_gpu_1, &prompt);
+        let gpu_next = wrapper_1.forward(&mut s_gpu_1, &[6]);
+        let max_diff_d = cpu_next
+            .iter()
+            .zip(gpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[gdn-gpu-test] decode logits max |cpu-gpu| = {max_diff_d:.3e}");
+        assert!(
+            max_diff_d <= 2e-3,
+            "GDN GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
+        );
+    }
 }
 // TEMPORARY: dump all layer hidden states
