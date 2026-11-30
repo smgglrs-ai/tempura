@@ -10579,453 +10579,6 @@ impl CutileGpuModel {
         dst
     }
 
-<<<<<<< HEAD
-    /// prism.hadamard device-side prepare (the GPU twin of the CPU
-    /// `HadamardRuntime::prepare`): signs + blockwise FWHT + 1/sqrt(B) over
-    /// the activation rows feeding a FOLDED weight. Returns a clone when the
-    /// weight is not folded (or no runtime is loaded).
-    ///
-    /// The transform runs over the activation's FULL row width (h_pad /
-    /// inter_pad / the compact inter): H is block-diagonal with block B, the
-    /// pad tail is zero, and the padded weight columns are zero, so values in
-    /// [0, k) are exact -- the tail blocks transform zeros among themselves.
-    /// Signs are defined on [0, k) and padded with +1 beyond.
-    fn hd_prepare(
-        &self,
-        a: &Arc<Tensor<f32>>,
-        weight_name: &str,
-        m: usize,
-    ) -> Arc<Tensor<f32>> {
-        let rt = self.hadamard.as_ref().expect("hd_prepare: no runtime");
-        if !rt.is_folded(weight_name) || !rt.knob_keep(weight_name) {
-            return a.clone();
-        }
-        assert!(
-            !weight_name.ends_with(".ssm.out_proj.weight"),
-            "hd_prepare: the GDN v-permuted out_proj runs through the host bridge, \
-             not the GPU gemm path ({weight_name})"
-        );
-        let shape = a.shape();
-        // Rank-2 [m, w] carries the geometry; rank-1 (flat silu outputs,
-        // scratch buffers) resolves w = len / m -- both are row-major
-        // [m * w] with the gemm's own m.
-        let (mm, w) = if shape.len() >= 2 {
-            (shape[0] as usize, shape[1] as usize)
-        } else {
-            let len = shape[0] as usize;
-            assert!(len % m == 0, "hd_prepare: rank-1 len {len} not divisible by m {m}");
-            (m, len / m)
-        };
-        assert_eq!(
-            mm, m,
-            "hd_prepare: activation rows {mm} != gemm m {m} ({weight_name})"
-        );
-        // The signs key is the weight's true input width k (CPU semantics);
-        // the transform width is the activation's row width w >= k.
-        let k = self
-            .device_weights
-            .get(weight_name)
-            .map(|d| d.k_raw)
-            .or_else(|| {
-                self.device_weights_q4k
-                    .get(weight_name)
-                    .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
-            })
-            .or_else(|| {
-                self.device_weights_q6k
-                    .get(weight_name)
-                    .map(|d| d.k_blocks * Q6K_QK)
-            })
-            .unwrap_or(w);
-        assert!(
-            w >= k && w % rt.block_size == 0 && k % rt.block_size == 0,
-            "hd_prepare: {weight_name} k={k} w={w} block={}",
-            rt.block_size
-        );
-
-        // Cached padded sign tensor per (k, w).
-        let signs: Arc<Tensor<f32>> = {
-            let mut cache = self.hd_signs.borrow_mut();
-            cache
-                .entry((k, w))
-                .or_insert_with(|| {
-                    let base = rt.signs.get(&k).expect("hd_prepare: missing signs vector");
-                    let mut full = vec![1.0f32; w];
-                    full[..k].copy_from_slice(base);
-                    let t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(full))
-                        .sync_on(self.matmul.stream())
-                        .expect("hd_prepare: signs upload failed")
-                        .into();
-                    t
-                })
-                .clone()
-        };
-
-        // The cutile entries take rank-1 `[-1]` tensors; the gemm-path
-        // activations are rank-2 [m, w]. Flatten in (zero-copy view), run
-        // the transform, reshape the result back.
-        let a_flat: Arc<Tensor<f32>> = a
-            .clone()
-            .reshape(&[mm * w])
-            .expect("hd_prepare: flatten failed")
-            .into();
-        // DIAGNOSTIC (2026-11-30): the reshape-view input is misread by the
-        // transform kernels in the real path (the standalone probe with a
-        // fresh upload is bit-exact) -- materialize through a host
-        // round-trip under TEMPURA_HD_MATERIALIZE=1.
-        let a_mat;
-        let a_flat = if std::env::var("TEMPURA_HD_MATERIALIZE").as_deref() == Ok("1") {
-            let host = self.download_device_tensor(&a_flat);
-            a_mat = Arc::new(
-                api::copy_host_vec_to_device(&Arc::new(host))
-                    .sync_on(self.matmul.stream())
-                    .expect("hd_prepare: materialize upload failed"),
-            );
-            a_mat
-        } else {
-            a_flat
-        };
-        if std::env::var("TEMPURA_DEBUG_HD").is_ok() {
-            eprintln!(
-                "[hd] {weight_name}: m={m} mm={mm} w={w} k={k} a.shape={:?} flat.shape={:?} \
-                 signs.shape={:?} block={}",
-                a.shape(),
-                a_flat.shape(),
-                signs.shape(),
-                rt.block_size
-            );
-        }
-        let out = self
-            .hd
-            .borrow_mut()
-            .transform(self.matmul.stream(), &a_flat, mm, w, &signs, rt.block_size)
-            .expect("hd_prepare: GPU hadamard transform failed");
-        // MATERIALIZE a clean copy: the transform result is a reshape VIEW
-        // whose partition-stride metadata confuses some consumers (the m=1
-        // coalesced GEMV misread it -- logits decorrelated while the prefill
-        // GEMM read the same view correctly; found via the Bonsai 4B probe,
-        // 2026-11-29). One extra D2D per transform removes the hazard class.
-        let clean: Tensor<f32> = api::zeros::<f32>(&[mm * w])
-            .sync_on(self.matmul.stream())
-            .expect("hd_prepare: clean alloc failed");
-        unsafe {
-            cuda_core::memcpy_dtod_async::<f32>(
-                clean.device_pointer().cu_deviceptr(),
-                out.device_pointer().cu_deviceptr(),
-                mm * w,
-                self.matmul.stream(),
-            )
-            .expect("hd_prepare: clean D2D copy failed");
-        }
-        let out_arc: Arc<Tensor<f32>> = clean
-            .reshape(&[mm, w])
-            .expect("hd_prepare: reshape failed")
-            .into();
-        if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight") {
-            use std::io::Write;
-            let host = self.download_device_tensor(&out_arc);
-            // [mm, w] row-strided: the first k elements of each row.
-            let flat: Vec<f32> = (0..mm)
-                .flat_map(|r| host[r * w..r * w + k].iter().copied())
-                .collect();
-            let mut f = std::fs::File::create("/tmp/ffndmp_gpu_transformed.bin").unwrap();
-            for &v in &flat {
-                f.write_all(&v.to_le_bytes()).unwrap();
-            }
-        }
-        out_arc
-    }
-
-    /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN
-    /// sublayers run on the HOST (the validated CPU op sequence -- the GPU
-    /// attention stack has no qwen35 quirks and the GDN GPU kernel is future
-    /// work), FFN sublayers + final norm + lm_head run on the GPU with the
-    /// prism.hadamard folded-basis transform hooked into the GEMMs. The KV
-    /// cache and DeltaNet state live in the caller's `session` (CPU), so
-    /// this path is single-session and CUDA-graph-free.
-    ///
-    /// Same contract as [`Self::forward`]: returns the LAST token's logits.
-    pub fn forward_hybrid(
-        &self,
-        position: usize,
-        token_ids: &[u32],
-        qw: &QuantizedWeights,
-        session: &mut crate::session::InferenceSession,
-    ) -> Vec<f32> {
-        use crate::deltanet_host::{attn_sublayer, gdn_sublayer};
-
-        let cfg = &self.config;
-        let h = cfg.hidden_size;
-        let inter = cfg.intermediate_size;
-        let seq_len = token_ids.len();
-        let stream = self.matmul.stream();
-        assert!(
-            self.is_hybrid,
-            "forward_hybrid on a non-hybrid model"
-        );
-        assert_eq!(
-            cfg.n_experts, 0,
-            "forward_hybrid: MoE hybrids unsupported (v1)"
-        );
-        assert_eq!(
-            cfg.hidden_act,
-            crate::config::HiddenAct::SiluGate,
-            "forward_hybrid: non-SiluGate FFN unsupported (v1)"
-        );
-=======
-    // -- MLA (deepseek2) helpers ------------------------------------------
-
-    /// Reclaim an MLA staging buffer or allocate a fresh zeroed one of `n`
-    /// elements (the g4_take_buf pattern, over MlaGpuState).
-    fn mla_take_buf(
-        &self,
-        cell: &RefCell<Option<Arc<Tensor<f32>>>>,
-        n: usize,
-    ) -> Arc<Tensor<f32>> {
-        let stream = self.matmul.stream();
-        cell.borrow_mut()
-            .take()
-            .and_then(|arc| Arc::try_unwrap(arc).ok())
-            .filter(|t| t.size() == n)
-            .map(Arc::new)
-            .unwrap_or_else(|| {
-                Arc::new(
-                    api::zeros::<f32>(&[n])
-                        .sync_on(stream)
-                        .expect("MLA GPU: staging alloc failed"),
-                )
-            })
-    }
-
-    /// Row pad [m, valid] -> [m, pad] via a keyed pre-zeroed buffer (the
-    /// g4_pad_rows pattern over MlaGpuState; used for the Q6K-padded
-    /// expert down-projection activations and h_pad row pads).
-    fn mla_pad_rows(
-        &self,
-        src: &Arc<Tensor<f32>>,
-        valid_cols: usize,
-        pad_cols: usize,
-        m: usize,
-    ) -> Arc<Tensor<f32>> {
-        if pad_cols == valid_cols {
-            return src.clone();
-        }
-        let stream = self.matmul.stream();
-        let ms = self.mla.as_ref().unwrap();
-        let padded: Arc<Tensor<f32>> = {
-            let mut bufs = ms.gemv_pad_bufs.borrow_mut();
-            match bufs.get(&(m, pad_cols)) {
-                Some(buf) => buf.clone(),
-                None => {
-                    let buf = Arc::new(
-                        api::zeros::<f32>(&[m * pad_cols])
-                            .sync_on(stream)
-                            .expect("MLA GPU: pad alloc failed"),
-                    );
-                    bufs.insert((m, pad_cols), buf.clone());
-                    buf
-                }
-            }
-        };
-        let src_base = src.device_pointer().cu_deviceptr();
-        let dst_base = padded.device_pointer().cu_deviceptr();
-        for r in 0..m {
-            let src_p = src_base + (r * valid_cols * std::mem::size_of::<f32>()) as u64;
-            let dst_p = dst_base + (r * pad_cols * std::mem::size_of::<f32>()) as u64;
-            unsafe {
-                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, valid_cols, stream)
-                    .expect("MLA GPU: pad D->D failed");
-            }
-        }
-        padded
-    }
-
-    /// Normalize a GEMM input for the MLA loop (the g4_gemm_in contract
-    /// over MlaGpuState): f32 weights run at k_pad, quantized at the
-    /// compact k; m=1 -> [1, next_pow2(k)].
-    fn mla_gemm_in(
-        &self,
-        t: &Arc<Tensor<f32>>,
-        cur: usize,
-        k: usize,
-        m: usize,
-        weight_name: &str,
-    ) -> Arc<Tensor<f32>> {
-        if m == 1 {
-            // f32 weights run the coalesced GEMV at their stored k_pad;
-            // quantized weights derive k from their block count (the
-            // passed k is the weight's element count -- e_inter_q6k for
-            // the re-encoded Q6K downs).
-            let cols = match self.device_weights.get(weight_name) {
-                Some(dw) => dw.k_pad,
-                None => next_pow2(k),
-            };
-            let n = t.size();
-            if n == cols {
-                return t
-                    .clone()
-                    .reshape(&[1, n])
-                    .expect("MLA GPU: gemv input reshape failed")
-                    .into();
-            }
-            // n != cols: compact (silu pads its output up to SILU_B) or
-            // zero-pad into the keyed [1, cols] buffer -- the coalesced
-            // GEMV requires x to be EXACTLY [1, k_pad].
-            let stream = self.matmul.stream();
-            let ms = self.mla.as_ref().unwrap();
-            let padded: Arc<Tensor<f32>> = {
-                let mut bufs = ms.gemv_pad_bufs.borrow_mut();
-                match bufs.get(&(1, cols)) {
-                    Some(buf) => buf.clone(),
-                    None => {
-                        let buf = Arc::new(
-                            api::zeros::<f32>(&[1, cols])
-                                .sync_on(stream)
-                                .expect("MLA GPU: gemv pad alloc failed"),
-                        );
-                        bufs.insert((1, cols), buf.clone());
-                        buf
-                    }
-                }
-            };
-            unsafe {
-                cuda_core::memcpy_dtod_async::<f32>(
-                    padded.device_pointer().cu_deviceptr(),
-                    t.device_pointer().cu_deviceptr(),
-                    n.min(cols),
-                    stream,
-                )
-                .expect("MLA GPU: gemv pad D->D failed");
-            }
-            return padded;
-        }
-        let width = match self.device_weights.get(weight_name) {
-            Some(dw) => dw.k_pad,
-            None => k,
-        };
-        // `cur` is the CALLER-supplied true row width: inferring it from
-        // t.size()/m breaks on flat-padded tensors (the SiLU output pads
-        // n up to a 256 multiple with a TAIL, making size/m = 1411 for a
-        // 1408-wide 37-row activation -- every row past 0 shifted).
-        if cur == width {
-            return t
-                .clone()
-                .reshape(&[m, width])
-                .expect("MLA GPU: gemm input reshape failed")
-                .into();
-        }
-        // Row-wise copy (compact when cur > width, zero-pad when cur <
-        // width) into a keyed [m, width] buffer (the g4_gemm_in tail).
-        let stream = self.matmul.stream();
-        let ms = self.mla.as_ref().unwrap();
-        let dst: Arc<Tensor<f32>> = {
-            let mut bufs = ms.gemv_pad_bufs.borrow_mut();
-            match bufs.get(&(m, width)) {
-                Some(buf) => buf.clone(),
-                None => {
-                    // rank-2 [m, width]: the tiled GEMM requires a rank-2 x
-                    let buf = Arc::new(
-                        api::zeros::<f32>(&[m, width])
-                            .sync_on(stream)
-                            .expect("MLA GPU: gemm row-copy alloc failed"),
-                    );
-                    bufs.insert((m, width), buf.clone());
-                    buf
-                }
-            }
-        };
-        let copy_cols = cur.min(width);
-        let src_base = t.device_pointer().cu_deviceptr();
-        let dst_base = dst.device_pointer().cu_deviceptr();
-        for r in 0..m {
-            let src_p = src_base + (r * cur * std::mem::size_of::<f32>()) as u64;
-            let dst_p = dst_base + (r * width * std::mem::size_of::<f32>()) as u64;
-            unsafe {
-                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, copy_cols, stream)
-                    .expect("MLA GPU: gemm row-copy D->D failed");
-            }
-        }
-        dst
-    }
-
-    /// MLA GEMM dispatch: m>1 through the standard slot path, m=1 around
-    /// the decode slot pool (the g4_gemm_ple route -- the per-head absorb
-    /// GEMMs have n/k that match no slot's design capacity and would
-    /// drain it every call).  The m>1 Q4K prefill-batch path returns a
-    /// SLOT-POOLED output buffer (reused across every GEMM routed through
-    /// the same slot -- the standard layer loop gives each projection its
-    /// OWN slot; the MLA path has far more weights than slots), so the
-    /// result is COPIED into a private exact-size buffer before return --
-    /// holding the raw pooled tensor across the next GEMM would alias
-    /// (found on V2-Lite: kv_a's 2x576 write clobbered t0 heads 0-5 of
-    /// the still-live q_full).
-    fn mla_gemm(
-        &self,
-        a: &Arc<Tensor<f32>>,
-        name: &str,
-        m: usize,
-        n_out: usize,
-    ) -> Arc<Tensor<f32>> {
-        let out = self.g4_gemm_ple(a, name, m);
-        let want = m * n_out;
-        if out.size() < want {
-            panic!("MLA GPU: GEMM {name} produced {} elements, need {want}", out.size());
-        }
-        let stream = self.matmul.stream();
-        let ms = self.mla.as_ref().unwrap();
-        let key = (name.to_string(), want);
-        let dst: Arc<Tensor<f32>> = {
-            let mut bufs = ms.mla_out_bufs.borrow_mut();
-            match bufs.get(&key) {
-                Some(buf) => buf.clone(),
-                None => {
-                    let buf = Arc::new(
-                        api::zeros::<f32>(&[want])
-                            .sync_on(stream)
-                            .expect("MLA GPU: gemm out alloc failed"),
-                    );
-                    bufs.insert(key, buf.clone());
-                    buf
-                }
-            }
-        };
-        unsafe {
-            cuda_core::memcpy_dtod_async::<f32>(
-                dst.device_pointer().cu_deviceptr(),
-                out.device_pointer().cu_deviceptr(),
-                want,
-                stream,
-            )
-            .expect("MLA GPU: gemm out D->D failed");
-        }
-        dst
-    }
-
-    /// Zero `n` f32 elements of a device buffer (cudaMemsetD32Async).
-    fn mla_zero(&self, t: &Arc<Tensor<f32>>, n: usize) {
-        let stream = self.matmul.stream();
-        unsafe {
-            cuda_core::sys::cuMemsetD32Async(
-                t.device_pointer().cu_deviceptr(),
-                0,
-                n,
-                stream.cu_stream(),
-            );
-        }
-    }
-
-    /// Rank-1 view (the g4_flat contract).
-    fn mla_flat(t: &Arc<Tensor<f32>>) -> Arc<Tensor<f32>> {
-        let n = t.size();
-        if n == 0 {
-            return t.clone();
-        }
-        t.clone()
-            .reshape(&[n])
-            .expect("MLA GPU: flat reshape failed")
-            .into()
-    }
-
     /// DeepSeek MLA forward (GPU): the CPU-validated absorbed semantics
     /// (engine mla.rs / model.rs forward_quantized MLA branch) on the
     /// existing GPU machinery -- per-layer GEMMs through `mla_gemm`
@@ -11097,209 +10650,10 @@ impl CutileGpuModel {
             qweights.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
         }
         let mut hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, h_pad);
->>>>>>> origin/main
 
         let positions: Vec<u32> = (position..position + seq_len)
             .map(|p| p as u32)
             .collect();
-<<<<<<< HEAD
-
-        // -- embeddings (host; the latent table inverse runs inside) --------
-        let mut hidden = vec![0.0f32; seq_len * h];
-        for (t, &tok) in token_ids.iter().enumerate() {
-            qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
-        }
-        if cfg.embedding_scale {
-            let scale = (h as f32).sqrt();
-            for v in &mut hidden {
-                *v *= scale;
-            }
-        }
-
-        let mut dn_layer_idx = 0usize;
-        for layer in 0..cfg.num_layers {
-            let kind = cfg.layer_kinds.as_ref().unwrap()[layer];
-            let prefix = format!("model.layers.{layer}");
-            if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-                use std::io::Write;
-                let path = format!("/tmp/tempura_hybrid_layer{layer:03}.bin");
-                let mut f = std::fs::File::create(&path).unwrap();
-                for &v in &hidden[..seq_len * h] {
-                    f.write_all(&v.to_le_bytes()).unwrap();
-                }
-            }
-
-            // -- host sublayer (attention or GDN) ----------------------------
-            let mut sub_out = vec![0.0f32; seq_len * h];
-            match kind {
-                crate::config::LayerKind::DeltaNet => {
-                    let dn_state = session
-                        .deltanet_state
-                        .as_mut()
-                        .expect("forward_hybrid: session missing DeltaNet state");
-                    gdn_sublayer(
-                        qw,
-                        cfg,
-                        layer,
-                        dn_layer_idx,
-                        &hidden,
-                        seq_len,
-                        dn_state,
-                        &mut sub_out,
-                    );
-                    dn_layer_idx += 1;
-                }
-                crate::config::LayerKind::Attention => {
-                    attn_sublayer(qw, cfg, layer, &hidden, seq_len, &positions, session, &mut sub_out);
-                }
-            }
-            for i in 0..seq_len * h {
-                hidden[i] += sub_out[i];
-            }
-            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
-                let s2: f64 = sub_out.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-                eprintln!(
-                    "[TT] L{layer:<3} kind={kind:?} post-sublayer n={seq_len} sub_norm={:.6} hidden_norm={:.6} first4={:?}",
-                    s2.sqrt(),
-                    h2.sqrt(),
-                    &hidden[..4.min(h)]
-                );
-            }
-
-            // -- FFN on the GPU ------------------------------------------------
-            // (rank-1 upload: rmsnorm_fused consumes flat [m * h_pad])
-            let hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
-            let post_ln_w_dev = self
-                .norm_weights
-                .get(&format!("{prefix}.post_attention_layernorm.weight"))
-                .expect("forward_hybrid: post_attention_layernorm weight not pre-uploaded");
-            let normed2_dev = self
-                .cutile_rmsnorm
-                .forward_device_fused_scratch(
-                    stream,
-                    hidden_dev.clone(),
-                    post_ln_w_dev,
-                    seq_len,
-                    h,
-                    self.h_pad,
-                    cfg.layer_norm_eps,
-                    &mut self.prefill_post_attn_norm_scratch.borrow_mut(),
-                )
-                .expect("forward_hybrid: post-attention RMSNorm failed");
-
-            // m==1 routes through the prefill-class GEMM: the m=1
-            // coalesced-GEMV path is the standing decode suspect (the
-            // lm_head needed the same treatment; see the bisect note there).
-            let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str| -> Arc<Tensor<f32>> {
-                if seq_len == 1 {
-                    let a2: Arc<Tensor<f32>> = a
-                        .clone()
-                        .reshape(&[1, self.h_pad])
-                        .expect("forward_hybrid: ffn operand reshape")
-                        .into();
-                    self.gemm_d2d(&a2, name, 1)
-                } else {
-                    self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
-                }
-            };
-            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
-                use std::io::Write;
-                let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
-                };
-                let n2 = self.download_device_tensor(&normed2_dev);
-                let flat: Vec<f32> = (0..seq_len)
-                    .flat_map(|r| n2[r * self.h_pad..r * self.h_pad + h].iter().copied())
-                    .collect();
-                wr("normed2", &flat);
-            }
-            let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
-            let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
-            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
-                use std::io::Write;
-                let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
-                };
-                let g_h = self.download_device_tensor(&gate_dev);
-                let g_flat: Vec<f32> = g_h.iter().take(seq_len * inter).copied().collect();
-                wr("gate", &g_flat);
-                let u_h = self.download_device_tensor(&up_dev);
-                let u_flat: Vec<f32> = u_h.iter().take(seq_len * inter).copied().collect();
-                wr("up", &u_flat);
-            }
-            let silu_dev = self
-                .cutile_elementwise
-                .silu_mul_device_scratch(
-                    &gate_dev,
-                    &up_dev,
-                    seq_len,
-                    inter,
-                    &mut self.prefill_silu_scratch.borrow_mut(),
-                    stream,
-                )
-                .expect("forward_hybrid: GPU SiLU-mul failed");
-            // Pad [m, inter] -> [m, inter_pad] for the f32 down GEMM
-            // (free reshape when inter is a power of two).
-            let silu_padded =
-                self.pad_rows_device(&silu_dev, inter, self.inter_pad, seq_len, &self.down_pad_scratch);
-            let down_dev = if seq_len == 1 {
-                let a2: Arc<Tensor<f32>> = silu_padded
-                    .clone()
-                    .reshape(&[1, self.inter_pad])
-                    .expect("forward_hybrid: down operand reshape")
-                    .into();
-                self.gemm_d2d(&a2, &format!("{prefix}.mlp.down_proj.weight"), 1)
-            } else {
-                self.gemm_any_d2d_slot(
-                    &silu_padded,
-                    &format!("{prefix}.mlp.down_proj.weight"),
-                    seq_len,
-                    SLOT_DOWN,
-                )
-            };
-
-            // -- residual add (host) ------------------------------------------
-            let down_host = self.download_device_tensor(&down_dev);
-            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
-                use std::io::Write;
-                let mut wr = |name: &str, d: &[f32]| {
-                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
-                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
-                };
-                let d_flat: Vec<f32> = down_host.iter().take(seq_len * h).copied().collect();
-                wr("down", &d_flat);
-            }
-            assert_eq!(down_host.len(), seq_len * h, "forward_hybrid: down_proj");
-            for i in 0..seq_len * h {
-                hidden[i] += down_host[i];
-            }
-            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
-                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-                eprintln!(
-                    "[TT] L{layer:<3} post-ffn hidden_norm={:.6} first4={:?}",
-                    h2.sqrt(),
-                    &hidden[..4.min(h)]
-                );
-            }
-        }
-
-        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-            use std::io::Write;
-            static FWD_IDX: std::sync::atomic::AtomicUsize =
-                std::sync::atomic::AtomicUsize::new(0);
-            let fi = FWD_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(ref mut dn) = session.deltanet_state {
-                for idx in 0..dn.state_count() {
-                    let st = dn.state_mut(idx);
-                    let path = format!("/tmp/tempura_hybrid_dn_f{fi:03}_l{idx:03}.bin");
-                    let mut f = std::fs::File::create(&path).unwrap();
-                    for v in st.iter() {
-                        f.write_all(&v.to_le_bytes()).unwrap();
-                    }
-=======
         // The exact llama.cpp YaRN tables (mscale chain, corr dims) --
         // applied on the host by MlaRope::apply (the CPU reference).
         let rope_tab = crate::mla::MlaRope::new(cfg, mlax);
@@ -11832,35 +11186,10 @@ impl CutileGpuModel {
                         "[MLA GPU L{layer:02}] post-ffn tok{t} norm={:.4}",
                         row.iter().map(|v| v * v).sum::<f32>().sqrt()
                     );
->>>>>>> origin/main
                 }
             }
         }
 
-<<<<<<< HEAD
-        // Advance the session KV counter (append_kv writes at the CURRENT
-        // seq_len offset but does NOT bump it -- forward_quantized's twin
-        // call; without this every decode step attends to only itself,
-        // kv_len = 0 + 1, found via the Bonsai m=1 hunt, 2026-11-30).
-        session.cache.advance(seq_len);
-
-        // -- final norm + lm_head (GPU) on the LAST row ------------------------
-        let mut last = vec![0.0f32; h];
-        last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);
-        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-            use std::io::Write;
-            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
-            for &v in &last {
-                f.write_all(&v.to_le_bytes()).unwrap();
-            }
-        }
-        let last_dev = self.to_device_flat_padded(&last, 1, h, self.h_pad);
-        let final_w_dev = self
-            .norm_weights
-            .get("model.norm.weight")
-            .expect("forward_hybrid: model.norm weight not pre-uploaded");
-        let normed_last = self
-=======
         // --- final norm + lm_head (the g4 last-row contract) ------------------
         let last_dev: Arc<Tensor<f32>> = if seq_len == 1 {
             hidden_dev.clone()
@@ -11904,65 +11233,10 @@ impl CutileGpuModel {
             last_flat
         };
         let last_normed = self
->>>>>>> origin/main
             .cutile_rmsnorm
             .forward_device_fused_scratch(
                 stream,
                 last_dev,
-<<<<<<< HEAD
-                final_w_dev,
-                1,
-                h,
-                self.h_pad,
-                cfg.layer_norm_eps,
-                &mut self.final_norm_scratch.borrow_mut(),
-            )
-            .expect("forward_hybrid: final RMSNorm failed");
-        // Flatten [1, h_pad] -> [h_pad]: the m=1 f32 GEMV consumes rank-1
-        // decode activations (found via the Bonsai 4B probe: final normed
-        // rows matched the CPU bit-close while the lm_head logits
-        // decorrelated -- the rank-2 operand is misread in the GEMV).
-        let normed_last: Arc<Tensor<f32>> = normed_last
-            .clone()
-            .reshape(&[self.h_pad])
-            .expect("forward_hybrid: final-norm flatten")
-            .into();
-        // The lm_head runs through the prefill-class GEMM even at m=1: the
-        // m=1 coalesced-GEMV path misread the (pre-fix) transform view
-        // (Bonsai 4B probe, 2026-11-29) -- the GEMM is the validated route.
-        let logits_dev = {
-            let a2: Arc<Tensor<f32>> = normed_last
-                .clone()
-                .reshape(&[1, self.h_pad])
-                .expect("forward_hybrid: lm_head operand reshape")
-                .into();
-            self.gemm_d2d(&a2, "lm_head.weight", 1)
-        };
-        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-            use std::io::Write;
-            let normed_host = self.download_device_tensor(&normed_last);
-            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed.bin").unwrap();
-            for i in 0..h {
-                // normed_last is [1, h_pad] -- strip the pad tail.
-                f.write_all(&normed_host[i].to_le_bytes()).unwrap();
-            }
-            let logits_dbg = self.download_logits(&logits_dev);
-            let mut f = std::fs::File::create("/tmp/tempura_hybrid_logits.bin").unwrap();
-            for &v in &logits_dbg {
-                f.write_all(&v.to_le_bytes()).unwrap();
-            }
-        }
-        self.download_logits(&logits_dev)
-    }
-
-
-    /// PLE GEMMs bypass the decode slot pool: their n (ple_total / ple)
-    /// does not match any slot's design capacity, and the f32
-    /// coalesced-into path requires an EXACTLY [n] out tensor -- a shared
-    /// slot drains on every failed submit (found on the E2B decode path:
-    /// per_layer_model_proj n=8960 vs SLOT_GATE 12288). m>1 never touches
-    /// the slot pool (mmq/nograph or the allocating tiled GEMM).
-=======
                 self.norm_weights.get("model.norm.weight").unwrap(),
                 1,
                 h,
@@ -12343,7 +11617,482 @@ impl CutileGpuModel {
         let e = bufs.entry(seq_len * h_pad).or_insert(None);
         self.add_device_scratch(&hidden_dev, &acc, seq_len * h_pad, e)
     }
->>>>>>> origin/main
+
+    /// prism.hadamard device-side prepare (the GPU twin of the CPU
+    /// `HadamardRuntime::prepare`): signs + blockwise FWHT + 1/sqrt(B) over
+    /// the activation rows feeding a FOLDED weight. Returns a clone when the
+    /// weight is not folded (or no runtime is loaded).
+    ///
+    /// The transform runs over the activation's FULL row width (h_pad /
+    /// inter_pad / the compact inter): H is block-diagonal with block B, the
+    /// pad tail is zero, and the padded weight columns are zero, so values in
+    /// [0, k) are exact -- the tail blocks transform zeros among themselves.
+    /// Signs are defined on [0, k) and padded with +1 beyond.
+    fn hd_prepare(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        weight_name: &str,
+        m: usize,
+    ) -> Arc<Tensor<f32>> {
+        let rt = self.hadamard.as_ref().expect("hd_prepare: no runtime");
+        if !rt.is_folded(weight_name) || !rt.knob_keep(weight_name) {
+            return a.clone();
+        }
+        assert!(
+            !weight_name.ends_with(".ssm.out_proj.weight"),
+            "hd_prepare: the GDN v-permuted out_proj runs through the host bridge, \
+             not the GPU gemm path ({weight_name})"
+        );
+        let shape = a.shape();
+        // Rank-2 [m, w] carries the geometry; rank-1 (flat silu outputs,
+        // scratch buffers) resolves w = len / m -- both are row-major
+        // [m * w] with the gemm's own m.
+        let (mm, w) = if shape.len() >= 2 {
+            (shape[0] as usize, shape[1] as usize)
+        } else {
+            let len = shape[0] as usize;
+            assert!(len % m == 0, "hd_prepare: rank-1 len {len} not divisible by m {m}");
+            (m, len / m)
+        };
+        assert_eq!(
+            mm, m,
+            "hd_prepare: activation rows {mm} != gemm m {m} ({weight_name})"
+        );
+        // The signs key is the weight's true input width k (CPU semantics);
+        // the transform width is the activation's row width w >= k.
+        let k = self
+            .device_weights
+            .get(weight_name)
+            .map(|d| d.k_raw)
+            .or_else(|| {
+                self.device_weights_q4k
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+            })
+            .or_else(|| {
+                self.device_weights_q6k
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .unwrap_or(w);
+        assert!(
+            w >= k && w % rt.block_size == 0 && k % rt.block_size == 0,
+            "hd_prepare: {weight_name} k={k} w={w} block={}",
+            rt.block_size
+        );
+
+        // Cached padded sign tensor per (k, w).
+        let signs: Arc<Tensor<f32>> = {
+            let mut cache = self.hd_signs.borrow_mut();
+            cache
+                .entry((k, w))
+                .or_insert_with(|| {
+                    let base = rt.signs.get(&k).expect("hd_prepare: missing signs vector");
+                    let mut full = vec![1.0f32; w];
+                    full[..k].copy_from_slice(base);
+                    let t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(full))
+                        .sync_on(self.matmul.stream())
+                        .expect("hd_prepare: signs upload failed")
+                        .into();
+                    t
+                })
+                .clone()
+        };
+
+        // The cutile entries take rank-1 `[-1]` tensors; the gemm-path
+        // activations are rank-2 [m, w]. Flatten in (zero-copy view), run
+        // the transform, reshape the result back.
+        let a_flat: Arc<Tensor<f32>> = a
+            .clone()
+            .reshape(&[mm * w])
+            .expect("hd_prepare: flatten failed")
+            .into();
+        // DIAGNOSTIC (2026-11-30): the reshape-view input is misread by the
+        // transform kernels in the real path (the standalone probe with a
+        // fresh upload is bit-exact) -- materialize through a host
+        // round-trip under TEMPURA_HD_MATERIALIZE=1.
+        let a_mat;
+        let a_flat = if std::env::var("TEMPURA_HD_MATERIALIZE").as_deref() == Ok("1") {
+            let host = self.download_device_tensor(&a_flat);
+            a_mat = Arc::new(
+                api::copy_host_vec_to_device(&Arc::new(host))
+                    .sync_on(self.matmul.stream())
+                    .expect("hd_prepare: materialize upload failed"),
+            );
+            a_mat
+        } else {
+            a_flat
+        };
+        if std::env::var("TEMPURA_DEBUG_HD").is_ok() {
+            eprintln!(
+                "[hd] {weight_name}: m={m} mm={mm} w={w} k={k} a.shape={:?} flat.shape={:?} \
+                 signs.shape={:?} block={}",
+                a.shape(),
+                a_flat.shape(),
+                signs.shape(),
+                rt.block_size
+            );
+        }
+        let out = self
+            .hd
+            .borrow_mut()
+            .transform(self.matmul.stream(), &a_flat, mm, w, &signs, rt.block_size)
+            .expect("hd_prepare: GPU hadamard transform failed");
+        // MATERIALIZE a clean copy: the transform result is a reshape VIEW
+        // whose partition-stride metadata confuses some consumers (the m=1
+        // coalesced GEMV misread it -- logits decorrelated while the prefill
+        // GEMM read the same view correctly; found via the Bonsai 4B probe,
+        // 2026-11-29). One extra D2D per transform removes the hazard class.
+        let clean: Tensor<f32> = api::zeros::<f32>(&[mm * w])
+            .sync_on(self.matmul.stream())
+            .expect("hd_prepare: clean alloc failed");
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                clean.device_pointer().cu_deviceptr(),
+                out.device_pointer().cu_deviceptr(),
+                mm * w,
+                self.matmul.stream(),
+            )
+            .expect("hd_prepare: clean D2D copy failed");
+        }
+        let out_arc: Arc<Tensor<f32>> = clean
+            .reshape(&[mm, w])
+            .expect("hd_prepare: reshape failed")
+            .into();
+        if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight") {
+            use std::io::Write;
+            let host = self.download_device_tensor(&out_arc);
+            // [mm, w] row-strided: the first k elements of each row.
+            let flat: Vec<f32> = (0..mm)
+                .flat_map(|r| host[r * w..r * w + k].iter().copied())
+                .collect();
+            let mut f = std::fs::File::create("/tmp/ffndmp_gpu_transformed.bin").unwrap();
+            for &v in &flat {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+        out_arc
+    }
+
+    /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN
+    /// sublayers run on the HOST (the validated CPU op sequence -- the GPU
+    /// attention stack has no qwen35 quirks and the GDN GPU kernel is future
+    /// work), FFN sublayers + final norm + lm_head run on the GPU with the
+    /// prism.hadamard folded-basis transform hooked into the GEMMs. The KV
+    /// cache and DeltaNet state live in the caller's `session` (CPU), so
+    /// this path is single-session and CUDA-graph-free.
+    ///
+    /// Same contract as [`Self::forward`]: returns the LAST token's logits.
+    pub fn forward_hybrid(
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qw: &QuantizedWeights,
+        session: &mut crate::session::InferenceSession,
+    ) -> Vec<f32> {
+        use crate::deltanet_host::{attn_sublayer, gdn_sublayer};
+
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let seq_len = token_ids.len();
+        let stream = self.matmul.stream();
+        assert!(
+            self.is_hybrid,
+            "forward_hybrid on a non-hybrid model"
+        );
+        assert_eq!(
+            cfg.n_experts, 0,
+            "forward_hybrid: MoE hybrids unsupported (v1)"
+        );
+        assert_eq!(
+            cfg.hidden_act,
+            crate::config::HiddenAct::SiluGate,
+            "forward_hybrid: non-SiluGate FFN unsupported (v1)"
+        );
+
+        let positions: Vec<u32> = (position..position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+
+        // -- embeddings (host; the latent table inverse runs inside) --------
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qw.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        if cfg.embedding_scale {
+            let scale = (h as f32).sqrt();
+            for v in &mut hidden {
+                *v *= scale;
+            }
+        }
+
+        let mut dn_layer_idx = 0usize;
+        for layer in 0..cfg.num_layers {
+            let kind = cfg.layer_kinds.as_ref().unwrap()[layer];
+            let prefix = format!("model.layers.{layer}");
+            if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+                use std::io::Write;
+                let path = format!("/tmp/tempura_hybrid_layer{layer:03}.bin");
+                let mut f = std::fs::File::create(&path).unwrap();
+                for &v in &hidden[..seq_len * h] {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
+
+            // -- host sublayer (attention or GDN) ----------------------------
+            let mut sub_out = vec![0.0f32; seq_len * h];
+            match kind {
+                crate::config::LayerKind::DeltaNet => {
+                    let dn_state = session
+                        .deltanet_state
+                        .as_mut()
+                        .expect("forward_hybrid: session missing DeltaNet state");
+                    gdn_sublayer(
+                        qw,
+                        cfg,
+                        layer,
+                        dn_layer_idx,
+                        &hidden,
+                        seq_len,
+                        dn_state,
+                        &mut sub_out,
+                    );
+                    dn_layer_idx += 1;
+                }
+                crate::config::LayerKind::Attention => {
+                    attn_sublayer(qw, cfg, layer, &hidden, seq_len, &positions, session, &mut sub_out);
+                }
+            }
+            for i in 0..seq_len * h {
+                hidden[i] += sub_out[i];
+            }
+            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+                let s2: f64 = sub_out.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                eprintln!(
+                    "[TT] L{layer:<3} kind={kind:?} post-sublayer n={seq_len} sub_norm={:.6} hidden_norm={:.6} first4={:?}",
+                    s2.sqrt(),
+                    h2.sqrt(),
+                    &hidden[..4.min(h)]
+                );
+            }
+
+            // -- FFN on the GPU ------------------------------------------------
+            // (rank-1 upload: rmsnorm_fused consumes flat [m * h_pad])
+            let hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
+            let post_ln_w_dev = self
+                .norm_weights
+                .get(&format!("{prefix}.post_attention_layernorm.weight"))
+                .expect("forward_hybrid: post_attention_layernorm weight not pre-uploaded");
+            let normed2_dev = self
+                .cutile_rmsnorm
+                .forward_device_fused_scratch(
+                    stream,
+                    hidden_dev.clone(),
+                    post_ln_w_dev,
+                    seq_len,
+                    h,
+                    self.h_pad,
+                    cfg.layer_norm_eps,
+                    &mut self.prefill_post_attn_norm_scratch.borrow_mut(),
+                )
+                .expect("forward_hybrid: post-attention RMSNorm failed");
+
+            // m==1 routes through the prefill-class GEMM: the m=1
+            // coalesced-GEMV path is the standing decode suspect (the
+            // lm_head needed the same treatment; see the bisect note there).
+            let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str| -> Arc<Tensor<f32>> {
+                if seq_len == 1 {
+                    let a2: Arc<Tensor<f32>> = a
+                        .clone()
+                        .reshape(&[1, self.h_pad])
+                        .expect("forward_hybrid: ffn operand reshape")
+                        .into();
+                    self.gemm_d2d(&a2, name, 1)
+                } else {
+                    self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
+                }
+            };
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let n2 = self.download_device_tensor(&normed2_dev);
+                let flat: Vec<f32> = (0..seq_len)
+                    .flat_map(|r| n2[r * self.h_pad..r * self.h_pad + h].iter().copied())
+                    .collect();
+                wr("normed2", &flat);
+            }
+            let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
+            let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let g_h = self.download_device_tensor(&gate_dev);
+                let g_flat: Vec<f32> = g_h.iter().take(seq_len * inter).copied().collect();
+                wr("gate", &g_flat);
+                let u_h = self.download_device_tensor(&up_dev);
+                let u_flat: Vec<f32> = u_h.iter().take(seq_len * inter).copied().collect();
+                wr("up", &u_flat);
+            }
+            let silu_dev = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(
+                    &gate_dev,
+                    &up_dev,
+                    seq_len,
+                    inter,
+                    &mut self.prefill_silu_scratch.borrow_mut(),
+                    stream,
+                )
+                .expect("forward_hybrid: GPU SiLU-mul failed");
+            // Pad [m, inter] -> [m, inter_pad] for the f32 down GEMM
+            // (free reshape when inter is a power of two).
+            let silu_padded =
+                self.pad_rows_device(&silu_dev, inter, self.inter_pad, seq_len, &self.down_pad_scratch);
+            let down_dev = if seq_len == 1 {
+                let a2: Arc<Tensor<f32>> = silu_padded
+                    .clone()
+                    .reshape(&[1, self.inter_pad])
+                    .expect("forward_hybrid: down operand reshape")
+                    .into();
+                self.gemm_d2d(&a2, &format!("{prefix}.mlp.down_proj.weight"), 1)
+            } else {
+                self.gemm_any_d2d_slot(
+                    &silu_padded,
+                    &format!("{prefix}.mlp.down_proj.weight"),
+                    seq_len,
+                    SLOT_DOWN,
+                )
+            };
+
+            // -- residual add (host) ------------------------------------------
+            let down_host = self.download_device_tensor(&down_dev);
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let d_flat: Vec<f32> = down_host.iter().take(seq_len * h).copied().collect();
+                wr("down", &d_flat);
+            }
+            assert_eq!(down_host.len(), seq_len * h, "forward_hybrid: down_proj");
+            for i in 0..seq_len * h {
+                hidden[i] += down_host[i];
+            }
+            if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
+                let h2: f64 = hidden.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+                eprintln!(
+                    "[TT] L{layer:<3} post-ffn hidden_norm={:.6} first4={:?}",
+                    h2.sqrt(),
+                    &hidden[..4.min(h)]
+                );
+            }
+        }
+
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            static FWD_IDX: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let fi = FWD_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(ref mut dn) = session.deltanet_state {
+                for idx in 0..dn.state_count() {
+                    let st = dn.state_mut(idx);
+                    let path = format!("/tmp/tempura_hybrid_dn_f{fi:03}_l{idx:03}.bin");
+                    let mut f = std::fs::File::create(&path).unwrap();
+                    for v in st.iter() {
+                        f.write_all(&v.to_le_bytes()).unwrap();
+                    }
+                }
+            }
+        }
+
+        // Advance the session KV counter (append_kv writes at the CURRENT
+        // seq_len offset but does NOT bump it -- forward_quantized's twin
+        // call; without this every decode step attends to only itself,
+        // kv_len = 0 + 1, found via the Bonsai m=1 hunt, 2026-11-30).
+        session.cache.advance(seq_len);
+
+        // -- final norm + lm_head (GPU) on the LAST row ------------------------
+        let mut last = vec![0.0f32; h];
+        last.copy_from_slice(&hidden[(seq_len - 1) * h..seq_len * h]);
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
+            for &v in &last {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+        let last_dev = self.to_device_flat_padded(&last, 1, h, self.h_pad);
+        let final_w_dev = self
+            .norm_weights
+            .get("model.norm.weight")
+            .expect("forward_hybrid: model.norm weight not pre-uploaded");
+        let normed_last = self
+            .cutile_rmsnorm
+            .forward_device_fused_scratch(
+                stream,
+                last_dev,
+                final_w_dev,
+                1,
+                h,
+                self.h_pad,
+                cfg.layer_norm_eps,
+                &mut self.final_norm_scratch.borrow_mut(),
+            )
+            .expect("forward_hybrid: final RMSNorm failed");
+        // Flatten [1, h_pad] -> [h_pad]: the m=1 f32 GEMV consumes rank-1
+        // decode activations (found via the Bonsai 4B probe: final normed
+        // rows matched the CPU bit-close while the lm_head logits
+        // decorrelated -- the rank-2 operand is misread in the GEMV).
+        let normed_last: Arc<Tensor<f32>> = normed_last
+            .clone()
+            .reshape(&[self.h_pad])
+            .expect("forward_hybrid: final-norm flatten")
+            .into();
+        // The lm_head runs through the prefill-class GEMM even at m=1: the
+        // m=1 coalesced-GEMV path misread the (pre-fix) transform view
+        // (Bonsai 4B probe, 2026-11-29) -- the GEMM is the validated route.
+        let logits_dev = {
+            let a2: Arc<Tensor<f32>> = normed_last
+                .clone()
+                .reshape(&[1, self.h_pad])
+                .expect("forward_hybrid: lm_head operand reshape")
+                .into();
+            self.gemm_d2d(&a2, "lm_head.weight", 1)
+        };
+        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+            use std::io::Write;
+            let normed_host = self.download_device_tensor(&normed_last);
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed.bin").unwrap();
+            for i in 0..h {
+                // normed_last is [1, h_pad] -- strip the pad tail.
+                f.write_all(&normed_host[i].to_le_bytes()).unwrap();
+            }
+            let logits_dbg = self.download_logits(&logits_dev);
+            let mut f = std::fs::File::create("/tmp/tempura_hybrid_logits.bin").unwrap();
+            for &v in &logits_dbg {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+        self.download_logits(&logits_dev)
+    }
+
+
+    /// PLE GEMMs bypass the decode slot pool: their n (ple_total / ple)
+    /// does not match any slot's design capacity, and the f32
+    /// coalesced-into path requires an EXACTLY [n] out tensor -- a shared
+    /// slot drains on every failed submit (found on the E2B decode path:
+    /// per_layer_model_proj n=8960 vs SLOT_GATE 12288). m>1 never touches
+    /// the slot pool (mmq/nograph or the allocating tiled GEMM).
+
 
     pub fn forward(
         &self,
