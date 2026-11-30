@@ -10579,6 +10579,257 @@ impl CutileGpuModel {
         dst
     }
 
+    /// Reclaim an MLA staging buffer or allocate a fresh zeroed one of `n`
+    /// elements (the g4_take_buf pattern, over MlaGpuState).
+    fn mla_take_buf(
+        &self,
+        cell: &RefCell<Option<Arc<Tensor<f32>>>>,
+        n: usize,
+    ) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
+        cell.borrow_mut()
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .filter(|t| t.size() == n)
+            .map(Arc::new)
+            .unwrap_or_else(|| {
+                Arc::new(
+                    api::zeros::<f32>(&[n])
+                        .sync_on(stream)
+                        .expect("MLA GPU: staging alloc failed"),
+                )
+            })
+    }
+
+    /// Row pad [m, valid] -> [m, pad] via a keyed pre-zeroed buffer (the
+    /// g4_pad_rows pattern over MlaGpuState; used for the Q6K-padded
+    /// expert down-projection activations and h_pad row pads).
+    fn mla_pad_rows(
+        &self,
+        src: &Arc<Tensor<f32>>,
+        valid_cols: usize,
+        pad_cols: usize,
+        m: usize,
+    ) -> Arc<Tensor<f32>> {
+        if pad_cols == valid_cols {
+            return src.clone();
+        }
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let padded: Arc<Tensor<f32>> = {
+            let mut bufs = ms.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(m, pad_cols)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[m * pad_cols])
+                            .sync_on(stream)
+                            .expect("MLA GPU: pad alloc failed"),
+                    );
+                    bufs.insert((m, pad_cols), buf.clone());
+                    buf
+                }
+            }
+        };
+        let src_base = src.device_pointer().cu_deviceptr();
+        let dst_base = padded.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * valid_cols * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * pad_cols * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, valid_cols, stream)
+                    .expect("MLA GPU: pad D->D failed");
+            }
+        }
+        padded
+    }
+
+    /// Normalize a GEMM input for the MLA loop (the g4_gemm_in contract
+    /// over MlaGpuState): f32 weights run at k_pad, quantized at the
+    /// compact k; m=1 -> [1, next_pow2(k)].
+    fn mla_gemm_in(
+        &self,
+        t: &Arc<Tensor<f32>>,
+        cur: usize,
+        k: usize,
+        m: usize,
+        weight_name: &str,
+    ) -> Arc<Tensor<f32>> {
+        if m == 1 {
+            // f32 weights run the coalesced GEMV at their stored k_pad;
+            // quantized weights derive k from their block count (the
+            // passed k is the weight's element count -- e_inter_q6k for
+            // the re-encoded Q6K downs).
+            let cols = match self.device_weights.get(weight_name) {
+                Some(dw) => dw.k_pad,
+                None => next_pow2(k),
+            };
+            let n = t.size();
+            if n == cols {
+                return t
+                    .clone()
+                    .reshape(&[1, n])
+                    .expect("MLA GPU: gemv input reshape failed")
+                    .into();
+            }
+            // n != cols: compact (silu pads its output up to SILU_B) or
+            // zero-pad into the keyed [1, cols] buffer -- the coalesced
+            // GEMV requires x to be EXACTLY [1, k_pad].
+            let stream = self.matmul.stream();
+            let ms = self.mla.as_ref().unwrap();
+            let padded: Arc<Tensor<f32>> = {
+                let mut bufs = ms.gemv_pad_bufs.borrow_mut();
+                match bufs.get(&(1, cols)) {
+                    Some(buf) => buf.clone(),
+                    None => {
+                        let buf = Arc::new(
+                            api::zeros::<f32>(&[1, cols])
+                                .sync_on(stream)
+                                .expect("MLA GPU: gemv pad alloc failed"),
+                        );
+                        bufs.insert((1, cols), buf.clone());
+                        buf
+                    }
+                }
+            };
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    padded.device_pointer().cu_deviceptr(),
+                    t.device_pointer().cu_deviceptr(),
+                    n.min(cols),
+                    stream,
+                )
+                .expect("MLA GPU: gemv pad D->D failed");
+            }
+            return padded;
+        }
+        let width = match self.device_weights.get(weight_name) {
+            Some(dw) => dw.k_pad,
+            None => k,
+        };
+        // `cur` is the CALLER-supplied true row width: inferring it from
+        // t.size()/m breaks on flat-padded tensors (the SiLU output pads
+        // n up to a 256 multiple with a TAIL, making size/m = 1411 for a
+        // 1408-wide 37-row activation -- every row past 0 shifted).
+        if cur == width {
+            return t
+                .clone()
+                .reshape(&[m, width])
+                .expect("MLA GPU: gemm input reshape failed")
+                .into();
+        }
+        // Row-wise copy (compact when cur > width, zero-pad when cur <
+        // width) into a keyed [m, width] buffer (the g4_gemm_in tail).
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let dst: Arc<Tensor<f32>> = {
+            let mut bufs = ms.gemv_pad_bufs.borrow_mut();
+            match bufs.get(&(m, width)) {
+                Some(buf) => buf.clone(),
+                None => {
+                    // rank-2 [m, width]: the tiled GEMM requires a rank-2 x
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[m, width])
+                            .sync_on(stream)
+                            .expect("MLA GPU: gemm row-copy alloc failed"),
+                    );
+                    bufs.insert((m, width), buf.clone());
+                    buf
+                }
+            }
+        };
+        let copy_cols = cur.min(width);
+        let src_base = t.device_pointer().cu_deviceptr();
+        let dst_base = dst.device_pointer().cu_deviceptr();
+        for r in 0..m {
+            let src_p = src_base + (r * cur * std::mem::size_of::<f32>()) as u64;
+            let dst_p = dst_base + (r * width * std::mem::size_of::<f32>()) as u64;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(dst_p, src_p, copy_cols, stream)
+                    .expect("MLA GPU: gemm row-copy D->D failed");
+            }
+        }
+        dst
+    }
+
+    /// MLA GEMM dispatch: m>1 through the standard slot path, m=1 around
+    /// the decode slot pool (the g4_gemm_ple route -- the per-head absorb
+    /// GEMMs have n/k that match no slot's design capacity and would
+    /// drain it every call).  The m>1 Q4K prefill-batch path returns a
+    /// SLOT-POOLED output buffer (reused across every GEMM routed through
+    /// the same slot -- the standard layer loop gives each projection its
+    /// OWN slot; the MLA path has far more weights than slots), so the
+    /// result is COPIED into a private exact-size buffer before return --
+    /// holding the raw pooled tensor across the next GEMM would alias
+    /// (found on V2-Lite: kv_a's 2x576 write clobbered t0 heads 0-5 of
+    /// the still-live q_full).
+    fn mla_gemm(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        name: &str,
+        m: usize,
+        n_out: usize,
+    ) -> Arc<Tensor<f32>> {
+        let out = self.g4_gemm_ple(a, name, m);
+        let want = m * n_out;
+        if out.size() < want {
+            panic!("MLA GPU: GEMM {name} produced {} elements, need {want}", out.size());
+        }
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let key = (name.to_string(), want);
+        let dst: Arc<Tensor<f32>> = {
+            let mut bufs = ms.mla_out_bufs.borrow_mut();
+            match bufs.get(&key) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[want])
+                            .sync_on(stream)
+                            .expect("MLA GPU: gemm out alloc failed"),
+                    );
+                    bufs.insert(key, buf.clone());
+                    buf
+                }
+            }
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                dst.device_pointer().cu_deviceptr(),
+                out.device_pointer().cu_deviceptr(),
+                want,
+                stream,
+            )
+            .expect("MLA GPU: gemm out D->D failed");
+        }
+        dst
+    }
+
+    /// Zero `n` f32 elements of a device buffer (cudaMemsetD32Async).
+    fn mla_zero(&self, t: &Arc<Tensor<f32>>, n: usize) {
+        let stream = self.matmul.stream();
+        unsafe {
+            cuda_core::sys::cuMemsetD32Async(
+                t.device_pointer().cu_deviceptr(),
+                0,
+                n,
+                stream.cu_stream(),
+            );
+        }
+    }
+
+    /// Rank-1 view (the g4_flat contract).
+    fn mla_flat(t: &Arc<Tensor<f32>>) -> Arc<Tensor<f32>> {
+        let n = t.size();
+        if n == 0 {
+            return t.clone();
+        }
+        t.clone()
+            .reshape(&[n])
+            .expect("MLA GPU: flat reshape failed")
+            .into()
+    }
+
     /// DeepSeek MLA forward (GPU): the CPU-validated absorbed semantics
     /// (engine mla.rs / model.rs forward_quantized MLA branch) on the
     /// existing GPU machinery -- per-layer GEMMs through `mla_gemm`
@@ -11617,6 +11868,7 @@ impl CutileGpuModel {
         let e = bufs.entry(seq_len * h_pad).or_insert(None);
         self.add_device_scratch(&hidden_dev, &acc, seq_len * h_pad, e)
     }
+
 
     /// prism.hadamard device-side prepare (the GPU twin of the CPU
     /// `HadamardRuntime::prepare`): signs + blockwise FWHT + 1/sqrt(B) over
