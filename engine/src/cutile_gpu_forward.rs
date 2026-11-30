@@ -9965,6 +9965,18 @@ impl CutileGpuModel {
             .reshape(&[mm * w])
             .expect("hd_prepare: flatten failed")
             .into();
+        // DIAGNOSTIC (2026-11-30): the reshape-view input is misread by the
+        // transform kernels in the real path (the standalone probe with a
+        // fresh upload is bit-exact) -- materialize through a host
+        // round-trip under TEMPURA_HD_MATERIALIZE=1.
+        let a_mat;
+        let a_flat = if std::env::var("TEMPURA_HD_MATERIALIZE").as_deref() == Ok("1") {
+            let host = self.download_device_tensor(&a_flat);
+            a_mat = self.to_device(&host, 1, mm * w);
+            a_mat
+        } else {
+            a_flat
+        };
         if std::env::var("TEMPURA_DEBUG_HD").is_ok() {
             eprintln!(
                 "[hd] {weight_name}: m={m} mm={mm} w={w} k={k} a.shape={:?} flat.shape={:?} \
