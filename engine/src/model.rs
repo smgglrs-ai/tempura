@@ -6838,6 +6838,16 @@ where
                             head_dim,
                         );
                     }
+                    if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len == 1 {
+                        use std::io::Write;
+                        let pfx = format!("/tmp/attdmp_cpu_l{layer:03}");
+                        let mut wr = |name: &str, d: &[f32]| {
+                            let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+                            for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                        };
+                        wr("q", &q[..q_dim]); wr("k", &k[..kv_dim]); wr("v", &v[..kv_dim]);
+                        if has_q_gate { wr("qgate", &q_gate_buf[..actual_q_cols]); }
+                    }
                     session.cache.append_kv(
                         cl_q,
                         &k[..seq_len * kv_dim],
@@ -6974,6 +6984,11 @@ where
                             .unwrap();
                     }
 
+                    if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len == 1 {
+                        use std::io::Write;
+                        let mut f = std::fs::File::create(format!("/tmp/attdmp_cpu_l{layer:03}_attnout.bin")).unwrap();
+                        for &v in &attn_out[..q_dim] { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    }
                     // Qwen3.5 softmax layers: sigmoid gate on attention output
                     // Gate is interleaved: q_gate_buf[h*2*hd + hd .. h*2*hd + 2*hd] per head
                     if has_q_gate && !q_gate_buf.is_empty() {

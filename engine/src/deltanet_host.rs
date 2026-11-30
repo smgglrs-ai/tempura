@@ -551,6 +551,16 @@ pub fn attn_sublayer(
     let v_cache = session.cache.v_data(cl, kv_len);
 
     let mut attn_out = vec![0.0f32; m * q_dim];
+    if std::env::var("TEMPURA_DN_DUMP").is_ok() && m == 1 {
+        use std::io::Write;
+        let pfx = format!("/tmp/attdmp_gpu_l{layer:03}");
+        let mut wr = |name: &str, d: &[f32]| {
+            let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+            for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+        };
+        wr("q", &q); wr("k", &k); wr("v", &v);
+        if has_q_gate { wr("qgate", &q_gate_buf); }
+    }
     tempura_kernels::attention::CpuAttention
         .forward(
             &q,
@@ -590,6 +600,13 @@ pub fn attn_sublayer(
         }
     }
 
+    if std::env::var("TEMPURA_DN_DUMP").is_ok() && m == 1 {
+        use std::io::Write;
+        let mut f = std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_attnout.bin")).unwrap();
+        for &v in &attn_out { f.write_all(&v.to_le_bytes()).unwrap(); }
+        let mut f2 = std::fs::File::create(format!("/tmp/attdmp_gpu_l{layer:03}_oout.bin")).unwrap();
+        for v in out.iter() { f2.write_all(&v.to_le_bytes()).unwrap(); }
+    }
     let o_name = format!("{prefix}.self_attn.o_proj.weight");
     qmm(qw, &attn_out, &o_name, out, m, h, q_dim);
 }
