@@ -2631,9 +2631,12 @@ impl CutileFlashAttention {
     /// identical host logic and launch geometry, but launches
     /// `cutile_flash_attn_heads_paged_tc` (f16-operand tensor-core QK^T /
     /// P·V, f32 accumulators -- llama.cpp's flash_attn_ext_f16 numerics
-    /// class; NOT bit-identical to the f32 kernel).  BR defaults to 16
-    /// (the tensor-core mma tile; the f32 kernel's BR=4 optimum does not
-    /// apply) and is sweepable via TEMPURA_PAGED_TC_BR=16|32|64.
+    /// class; NOT bit-identical to the f32 kernel).  BR defaults to 64
+    /// (measured pp128 sweep 2026-11-30: BR=16 8463, BR=32 8560, BR=64
+    /// 8789 tok/s -- the tensor-core mma amortizes over larger Q tiles,
+    /// unlike the scalar kernel whose BR=4 optimum reflected FFMA
+    /// reduction-order constraints) and is sweepable via
+    /// TEMPURA_PAGED_TC_BR=16|32|64|128.
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_attention_device_paged_tc(
         &self,
@@ -2683,8 +2686,8 @@ impl CutileFlashAttention {
         let br: usize = std::env::var("TEMPURA_PAGED_TC_BR")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .filter(|v| matches!(v, 16 | 32 | 64))
-            .unwrap_or(16);
+            .filter(|v| matches!(v, 16 | 32 | 64 | 128))
+            .unwrap_or(64);
         let seq_pad = seq_len.div_ceil(br) * br;
         let q_dim = n_heads * head_dim;
         let heads_per_group = n_heads / n_kv_heads;
