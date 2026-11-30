@@ -727,10 +727,13 @@ struct MlaGpuState {
     /// MLA offset/width -- kv_lora 512, rope 64, nope 128, v_head 128,
     /// q_head_dim 192, h 2048 -- is a multiple).
     c_tile: usize,
-    /// Private m>1 GEMM output buffers keyed by element count (the
-    /// slot-pooled prefill outputs would alias across the MLA weight set
-    /// -- see mla_gemm).
-    mla_out_bufs: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
+    /// Private m>1 GEMM output buffers keyed (weight name, element
+    /// count).  KEYED BY NAME: the size-only key let every n=2048 GEMM
+    /// (o_proj, shared down, expert downs) share ONE buffer -- an expert
+    /// down clobbered the still-live shared-expert accumulator (the
+    /// uncorrelated-but-right-norm MoE garbage on V2-Lite).  Same weight
+    /// across layers reuses its buffer stream-ordered.
+    mla_out_bufs: RefCell<HashMap<(String, usize), Arc<Tensor<f32>>>>,
     /// Latent (kv_a) RMSNorm: blocks = seq rows of kv_lora.
     latent_norm: RefCell<RmsnormScratch>,
     /// q_a RMSNorm (q_lora models; scratch reused as [seq, q_lora]).
@@ -10726,9 +10729,10 @@ impl CutileGpuModel {
         }
         let stream = self.matmul.stream();
         let ms = self.mla.as_ref().unwrap();
+        let key = (name.to_string(), want);
         let dst: Arc<Tensor<f32>> = {
             let mut bufs = ms.mla_out_bufs.borrow_mut();
-            match bufs.get(&want) {
+            match bufs.get(&key) {
                 Some(buf) => buf.clone(),
                 None => {
                     let buf = Arc::new(
@@ -10736,7 +10740,7 @@ impl CutileGpuModel {
                             .sync_on(stream)
                             .expect("MLA GPU: gemm out alloc failed"),
                     );
-                    bufs.insert(want, buf.clone());
+                    bufs.insert(key, buf.clone());
                     buf
                 }
             }
