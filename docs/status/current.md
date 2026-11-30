@@ -98,19 +98,57 @@ twins — not v1 scope. No host mirrors (the gemma-4 pattern).
   argmax identical** (the gemma-4 test's role: isolates the GPU wiring
   from quantization classes).
 
-**(4) VALIDATION (fishtank, RTX 5090):**
-- Unit gate above: PASS.
-- ppl (WikiText-2, llama scoring convention, TEMPURA_PPL_CHUNKS=8 =
-  the CPU round's protocol): tempura GPU PPL_GPU vs llama.cpp CUDA
-  (build-cuda @ 418f905, -ngl 99, same GGUF/corpus/chunks) PPL_LLAMA =
-  ratio RATIO (gate 1.10; the CPU cross-check 1.0028x is the recorded
-  number). 0 NaN steps. (llama CPU reference 7.2916 from the CPU
-  round.)
-- Greedy smoke through the server: SMOKE.
-- Local suite: engine 264 + kernels 591 green on the laptop; full
-  workspace (excl. bench-gpu) green.
+**(4) THE FOUR REAL BUGS THE VALIDATION LADDER CAUGHT** (all found via
+the stage dumps; the tiny-config unit test passed throughout -- the
+f32 tiny weights never exercise the quantized/pooled machinery):
+1. **The Q4K v_b per-head uploads were 42-u32 PACKED while the oxide
+   v4 kernels take the 36-u32 RAW layout** (the prefill-batch dispatch
+   checks the OXIDE's uses_raw_gguf flag, not the per-weight flag) --
+   every Q4K kernel misparsed the v_b weights (sparse NaN).
+   upload_q4k_bytes now takes a `raw` flag mirroring the oxide format.
+2. **Slot-pooled GEMM output aliasing**: the Q4K prefill batch returns
+   a buffer pooled BY SLOT reused by the next same-slot GEMM (the
+   standard layer loop gives each projection its own slot; MLA has far
+   more weights than slots) -- kv_a's 2x576 write clobbered t0 heads
+   0-5 of the still-live q_full. mla_gemm copies every result into a
+   private buffer keyed (weight name, element count) -- the size-only
+   key ALSO aliased (o_proj / shared down / expert downs all n=2048:
+   an expert down clobbered the live shared-expert accumulator).
+3. **The cutile rope kernels are SPLIT-HALF (NEOX)**: the fused
+   cutile_rope_interleaved and the 3-kernel chain pair element j with
+   j+half -- the standard path handles Norm-rope GGUFs by ROW-PERMUTING
+   the Q/K weights, which cannot express the MLA 64-wide rope tails.
+   v1 applies MlaRope on the HOST (the rope tensors are [seq, heads,
+   64]; a device Norm-mode rope kernel is the recorded follow-up).
+4. **SiLU flat-padding vs width inference**: silu_mul pads n to a 256
+   multiple with a flat TAIL, so mla_gemm_in's size/m row-width
+   inference read 1411 for a 1408-wide 37-row activation -- every row
+   past 0 shifted (expert down row 0 exact, row 36 uncorrelated).
+   mla_gemm_in now takes the caller-supplied row width.  Plus the Q6K
+   encoder's group scales now use CEIL (nearest rounding could clip
+   outlier groups past the +/-31 code range).
 
-**(5) OPEN WORK (MLA GPU follow-ups):**
+**(5) VALIDATION (fishtank, RTX 5090, rebased on main @ 2526e85):**
+- Unit gate above: PASS (3x stable, release).
+- ppl (WikiText-2, llama scoring convention, TEMPURA_PPL_CHUNKS=8 =
+  2040 tokens, the CPU round's protocol): **tempura GPU 7.2963 vs
+  llama.cpp CUDA 7.2885 (build-cuda @ 418f905, -ngl 99, same GGUF /
+  corpus / chunks) = ratio 1.0011 -- PASS** (gate 1.10; the CPU
+  cross-check: tempura CPU 7.3119 = the recorded 1.0028x; llama CPU
+  7.2916 from the CPU round). 0 NaN steps, 8/8 chunks.
+- Greedy smoke through the server: coherent -- "The capital of France
+  is Paris." (base-model chat template, no system prompt).
+- Local suite: engine 264 + kernels 591 green on the laptop; full
+  workspace (excl. bench-gpu) green. Sanitizer gate: the three
+  memchecks (q4k/q6k probes + decode-ops) PASS; racecheck/initcheck
+  re-run green (the gate's standard long tail).
+- Perf (untuned, honest): 8 chunks (2040 tokens incl. prefill+decode)
+  in 155 s ~= 13 tok/s end-to-end; the eager per-expert MoE (host
+  routing syncs + 64 expert GEMM chains per layer) and the host rope
+  dominate -- the recorded follow-ups below.
+
+**(6) OPEN WORK (MLA GPU follow-ups):**
+
 - Decode/batch fast paths: the m=1 CUDA graph, oxide decode-attn, the
   ragged batch graphs — all assume per-head K/V; MLA needs the latent
   variants (the v_b/k_b absorb also wants batched-GEMM-across-heads,
