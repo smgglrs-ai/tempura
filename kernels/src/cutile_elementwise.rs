@@ -1136,6 +1136,50 @@ fn pad_pair(a: &[f32], b: &[f32], n: usize, n_pad: usize) -> (Arc<Vec<f32>>, Arc
 }
 
 #[cfg(test)]
+mod silu_precision_tests {
+    use super::*;
+
+    /// silu precision probe: the cutile `exp` op vs the CPU libm exp.
+    /// Found via the Bonsai hybrid FFN divergence hunt (2026-11-30): the
+    /// default (approx) exp carries ~1e-4-class relative error -- harmless
+    /// for Llama-style models, AMPLIFIED by Bonsai's GDN state feedback
+    /// into a 25% state drift / 2x ppl.
+    #[test]
+    fn silu_mul_matches_cpu_exp() {
+        use cutile::api;
+        let el = CutileElementwise::new().expect("init");
+        let stream = el.stream().clone();
+        let n = 1 << 16;
+        let mut rng: u32 = 0x12345678;
+        let next = |rng: &mut u32| {
+            *rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((*rng >> 8) as f32 / 8388608.0) * 20.0 - 10.0
+        };
+        let gate: Vec<f32> = (0..n).map(|_| next(&mut rng)).collect();
+        let up: Vec<f32> = (0..n).map(|_| next(&mut rng)).collect();
+        let gate_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(gate.clone()))
+            .sync_on(&stream).expect("up").into();
+        let up_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(up.clone()))
+            .sync_on(&stream).expect("up").into();
+        let out = el
+            .silu_mul_device_scratch(&gate_t, &up_t, 1, n, &mut None, &stream)
+            .expect("silu");
+        let got: Vec<f32> = out.to_host_vec().sync_on(&stream).expect("dl");
+        let mut max_rel = 0.0f64;
+        let mut max_abs = 0.0f64;
+        for i in 0..n {
+            let cpu = gate[i] / (1.0 + (-gate[i]).exp()) * up[i];
+            let d = (got[i] - cpu).abs();
+            max_abs = max_abs.max(d as f64);
+            let denom = cpu.abs().max(1e-6);
+            max_rel = max_rel.max(d as f64 / denom as f64);
+        }
+        eprintln!("silu probe: max_abs={max_abs:e} max_rel={max_rel:e}");
+        assert!(max_rel < 1e-5, "silu precision: max_rel={max_rel:e}");
+    }
+}
+
+#[cfg(test)]
 mod gelu_tests {
     use super::*;
 
