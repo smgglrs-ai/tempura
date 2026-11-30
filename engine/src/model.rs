@@ -5631,7 +5631,11 @@ where
                     }
 
                     // GDN kernel with pre-computed gate (alpha) and beta -- ssm_a=1.0 means "pre-computed"
-                    if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len > 1 {
+                    if std::env::var("TEMPURA_DN_DUMP").is_ok() {
+                        static CPU_DEC_IDX: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        let _di = CPU_DEC_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if seq_len > 1 || _di == 0 {
                         use std::io::Write;
                         let pfx = format!("/tmp/dndmp_cpu_l{layer:03}");
                         let mut wr = |name: &str, d: &[f32]| {
@@ -5640,6 +5644,7 @@ where
                         };
                         wr("q", &q_dn); wr("k", &k_dn); wr("v", &v_dn);
                         wr("alpha", &alpha); wr("beta", &beta); wr("z", &z_gate);
+                        }
                     }
                     let dn_state = session.deltanet_state.as_mut().unwrap();
                     let state = dn_state.state_mut(deltanet_layer_idx);

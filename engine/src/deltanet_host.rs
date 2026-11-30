@@ -308,7 +308,10 @@ pub fn gdn_sublayer(
     }
 
     // -- delta-rule recurrence (pre-computed gates: ssm_a = 1.0 sentinel) ----
-    if std::env::var("TEMPURA_DN_DUMP").is_ok() && m > 1 {
+    if std::env::var("TEMPURA_DN_DUMP").is_ok() {
+        static DEC_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let di = DEC_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if m > 1 || di == 0 {
         use std::io::Write;
         let pfx = format!("/tmp/dndmp_gpu_l{layer:03}");
         let mut wr = |name: &str, d: &[f32]| {
@@ -317,6 +320,8 @@ pub fn gdn_sublayer(
         };
         wr("q", &q_dn); wr("k", &k_dn); wr("v", &v_dn);
         wr("alpha", &alpha); wr("beta", &beta); wr("z", &z_gate);
+        let _ = di;
+        }
     }
     let state = dn_state.state_mut(dn_layer_idx);
     let mut dn_out = vec![0.0f32; m * dn_dim];
