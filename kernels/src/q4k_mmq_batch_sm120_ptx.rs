@@ -933,10 +933,14 @@ fn build_glu_entry(entry: &str, j: usize, warp_split: bool) -> String {
     let acc_up = 40 + acc_count;
 
     // ---- staging: BOTH weight regions + ONE activation set -------------
-    let stage_w_gate = STAGE_W.replace("BUF_W_QS", &GLU_BUF_W_QS_G.to_string());
+    // Label suffixes uniquify the two STAGE_W copies within one entry.
+    let stage_w_gate = STAGE_W
+        .replace("BUF_W_QS", &GLU_BUF_W_QS_G.to_string())
+        .replace("STAGE_W_", "STAGE_WG_");
     let stage_w_up = STAGE_W
         .replace("%rd0", "%rd14")
-        .replace("BUF_W_QS", &GLU_BUF_W_QS_U.to_string());
+        .replace("BUF_W_QS", &GLU_BUF_W_QS_U.to_string())
+        .replace("STAGE_W_", "STAGE_WU_");
     let stage_a = STAGE_A
         .replace("AQITER", &format!("{}", j / 4))
         .replace("BUF_A_QS", &GLU_BUF_A_QS.to_string())
@@ -954,12 +958,16 @@ fn build_glu_entry(entry: &str, j: usize, warp_split: bool) -> String {
     } else {
         let gate = format!(
             "{WDM_LOAD}{}",
-            WDM_BODY.replace("BUF_W_DM", &GLU_BUF_W_DM_G.to_string())
+            WDM_BODY
+                .replace("BUF_W_DM", &GLU_BUF_W_DM_G.to_string())
+                .replace("WDM_", "WDMG_")
         );
         let up = format!(
             "{}{}",
             WDM_LOAD.replace("%rd0", "%rd14"),
-            WDM_BODY.replace("BUF_W_DM", &GLU_BUF_W_DM_U.to_string())
+            WDM_BODY
+                .replace("BUF_W_DM", &GLU_BUF_W_DM_U.to_string())
+                .replace("WDM_", "WDMU_")
         );
         (gate, up)
     };
@@ -1010,8 +1018,8 @@ PLANE_DONE:
     add.u32 %r121, %r121, %r250;           // this thread's w_dm region
     ld.shared.b32 %r122, [%r121];          // (ax_lo, ay_lo) half2
     ld.shared.b32 %r123, [%r121 + 288];    // (ax_hi, ay_hi) (8*36)
-    mov.b32 {{%h7, %h8}}, %r122;
-    mov.b32 {{%h9, %h14}}, %r123;
+    mov.b32 {%h7, %h8}, %r122;
+    mov.b32 {%h9, %h14}, %r123;
     cvt.f32.f16 %f30, %h7;                 // ax_lo
     cvt.f32.f16 %f32, %h8;                 // ay_lo
     cvt.f32.f16 %f31, %h9;                 // ax_hi
@@ -1074,8 +1082,8 @@ PLANE_DONE:
     add.u32 %r121, %r121, GDMG;
     ld.shared.b32 %r122, [%r121];          // (ax_lo, ay_lo) half2
     ld.shared.b32 %r123, [%r121 + 288];    // (ax_hi, ay_hi) (8*36)
-    mov.b32 {{%h7, %h8}}, %r122;
-    mov.b32 {{%h9, %h14}}, %r123;
+    mov.b32 {%h7, %h8}, %r122;
+    mov.b32 {%h9, %h14}, %r123;
     cvt.f32.f16 %f30, %h7;                 // ax_lo (gate)
     cvt.f32.f16 %f32, %h8;                 // ay_lo (gate)
     cvt.f32.f16 %f31, %h9;                 // ax_hi (gate)
@@ -1083,8 +1091,8 @@ PLANE_DONE:
     add.u32 %r124, %r121, GDMU;
     ld.shared.b32 %r125, [%r124];          // (ax_lo, ay_lo) half2 (up)
     ld.shared.b32 %r126, [%r124 + 288];
-    mov.b32 {{%h20, %h21}}, %r125;
-    mov.b32 {{%h22, %h23}}, %r126;
+    mov.b32 {%h20, %h21}, %r125;
+    mov.b32 {%h22, %h23}, %r126;
     cvt.f32.f16 %f34, %h20;                // ax_lo (up)
     cvt.f32.f16 %f36, %h21;                // ay_lo (up)
     cvt.f32.f16 %f35, %h22;                // ax_hi (up)
