@@ -5885,6 +5885,14 @@ where
                             .unwrap();
                         };
                         dump("q_full", &q_full);
+                        dump("normed0", &normed[..seq_len * h]);
+                        dump("hidden0", &hidden[..seq_len * h]);
+                        if let Some((dt, bytes)) =
+                            qweights.get_typed("model.layers.0.self_attn.q_proj.weight")
+                        {
+                            std::fs::write("/tmp/mla-dump-qproj-bytes.cpu.bin", bytes).unwrap();
+                            eprintln!("[MLA DUMP] cpu q_proj bytes ({dt:?}, {}B)", bytes.len());
+                        }
                         dump("kv_a", &{
                             // recompute kv_a pre-norm for the dump: reuse k_rows
                             // is post-norm; dump the normed latent + k_pe rows
@@ -7456,14 +7464,16 @@ where
                         }
                         } // !dense_layer
                         if std::env::var("TEMPURA_MLA_TRACE").is_ok() {
-                            eprintln!(
-                                "[MLA L{layer:02}] post-ffn  last-tok norm={:.4}",
-                                hidden[(seq_len - 1) * h..seq_len * h]
-                                    .iter()
-                                    .map(|v| v * v)
-                                    .sum::<f32>()
-                                    .sqrt(),
-                            );
+                            for t in 0..seq_len {
+                                eprintln!(
+                                    "[MLA L{layer:02}] post-ffn  tok{t} norm={:.4}",
+                                    hidden[t * h..(t + 1) * h]
+                                        .iter()
+                                        .map(|v| v * v)
+                                        .sum::<f32>()
+                                        .sqrt(),
+                                );
+                            }
                         }
                     } else if cfg.n_experts > 0 {
                         let arch_name = match cfg.architecture {
@@ -12365,7 +12375,7 @@ impl CutileInferenceWrapper {
         // f16 (ppl-gated; see docs/status), so f16 stays the default.
         // Gemma-4 needs the f32 pool (the paged SWA-window kernel has no
         // f16/e4m3 twin yet) -- force f32 there.
-        let dtype = if cfg.gemma4.is_some() {
+        let dtype = if cfg.gemma4.is_some() || cfg.mla.is_some() {
             crate::cutile_kv_cache::KvDtype::F32
         } else {
             crate::cutile_kv_cache::KvDtype::from_env()
@@ -12424,9 +12434,6 @@ impl CutileInferenceWrapper {
             Some(g) => g,
             None => panic!("forward_batch_decode: GPU model not loaded"),
         };
-        if self.model.config.mla.is_some() {
-            panic!("MLA (deepseek2) batch decode: GPU path not yet implemented");
-        }
         let qw = self
             .model
             .quantized_weights
@@ -12454,9 +12461,6 @@ impl CutileInferenceWrapper {
             Some(g) => g,
             None => panic!("forward_batch_decode_stateful: GPU model not loaded"),
         };
-        if self.model.config.mla.is_some() {
-            panic!("MLA (deepseek2) batch decode: GPU path not yet implemented");
-        }
         let qw = self
             .model
             .quantized_weights
@@ -12479,9 +12483,6 @@ impl CutileInferenceWrapper {
             Some(g) => g,
             None => panic!("forward_batch_decode_stateful_greedy: GPU model not loaded"),
         };
-        if self.model.config.mla.is_some() {
-            panic!("MLA (deepseek2) batch decode: GPU path not yet implemented");
-        }
         let qw = self
             .model
             .quantized_weights
@@ -12741,10 +12742,12 @@ impl InferenceModel for CutileInferenceWrapper {
         self.model.weights.is_some() || self.model.quantized_weights.is_some()
     }
     fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
-        // TEMPURA_NO_G4_GPU=1: bisect the gemma-4 GPU path off (CPU
-        // forward -- the ppl-cross-check vehicle).
-        if self.model.config.gemma4.is_some()
-            && std::env::var("TEMPURA_NO_G4_GPU").as_deref() == Ok("1")
+        // TEMPURA_NO_G4_GPU / TEMPURA_NO_MLA_GPU=1: bisect the GPU path
+        // off (CPU forward -- the ppl-cross-check vehicle).
+        if (self.model.config.gemma4.is_some()
+            && std::env::var("TEMPURA_NO_G4_GPU").as_deref() == Ok("1"))
+            || (self.model.config.mla.is_some()
+                && std::env::var("TEMPURA_NO_MLA_GPU").as_deref() == Ok("1"))
         {
             return self.model.forward(session, token_ids);
         }
@@ -13842,6 +13845,200 @@ mod tests {
         assert!(
             max_diff_d <= 1e-3,
             "gemma-4 GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
+        );
+    }
+
+    /// The MLA GPU path (forward_mla) must reproduce the CPU-validated
+    /// forward_quantized MLA branch on a tiny config -- every mechanism
+    /// (lite q, latent norm + YaRN rope, per-head k_b absorb, MQA attention
+    /// over the padded latent pool, per-head v_b up-projection, o_proj,
+    /// dense + MoE layers with shared experts, host routing, tied
+    /// lm_head) is exercised with f32 weights, so the comparison isolates
+    /// the GPU wiring from quantization-class differences.  Dimensions
+    /// are lifted over the GPU GEMV minimum and the 64-element
+    /// gather/scatter tile granularity.
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_mla_gpu_forward_matches_cpu() {
+        use crate::config::{DeepSeekMoeConfig, MlaConfig};
+
+        let kv_lora = 128usize;
+        let rope_d = 64usize;
+        let nope_d = 128usize;
+        let v_head_d = 128usize;
+        let q_head_dim = nope_d + rope_d;
+        let n_heads = 4usize;
+        let h = 512usize;
+        let inter_dense = 256usize;
+        // 256 = Q6K-divisible: the unit test exercises the exact-f32
+        // expert-down path (the Q6K re-encode for non-divisible k is
+        // ppl-gated on the real model).
+        let e_inter = 256usize;
+        let n_experts = 4usize;
+        let n_layers = 4usize;
+
+        let mla = MlaConfig {
+            q_lora_rank: 0, // lite variant (V2-Lite)
+            kv_lora_rank: kv_lora,
+            qk_rope_head_dim: rope_d,
+            qk_nope_head_dim: nope_d,
+            v_head_dim: v_head_d,
+            q_head_dim,
+            yarn_log_mul: 1.0,
+        };
+
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.architecture = crate::config::Architecture::DeepSeek;
+        cfg.hidden_size = h;
+        cfg.intermediate_size = inter_dense;
+        cfg.num_attention_heads = n_heads;
+        cfg.num_kv_heads = 1;
+        cfg.head_dim = mla.cache_dim();
+        cfg.num_layers = n_layers;
+        cfg.rope_dim = Some(rope_d);
+        cfg.rope_type = crate::config::RopeType::Norm;
+        cfg.rope_scaling = None;
+        cfg.rope_attn_factor = 1.0;
+        cfg.mla = Some(mla);
+        cfg.n_experts = n_experts;
+        cfg.n_experts_used = 2;
+        cfg.vocab_size = 512;
+        cfg.max_seq_len = 1024;
+        cfg.deepseek_moe = Some(DeepSeekMoeConfig {
+            expert_intermediate_size: e_inter,
+            n_shared_experts: 1,
+            leading_dense_layers: 1,
+            sigmoid_gating: false,
+            weights_norm: false,
+            routed_scaling_factor: None,
+        });
+
+        let q_dim = n_heads * q_head_dim;
+        let vo_dim = n_heads * v_head_d;
+        let cache_d = mla.cache_dim();
+        let build_qw = |seed: u64| -> crate::weights::QuantizedWeights {
+            let mut s = seed;
+            let mut rnd = move || {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 33) as f32 / u32::MAX as f32) * 1.0 - 0.5
+            };
+            let mut rw = |n: usize| (0..n).map(|_| rnd()).collect::<Vec<f32>>();
+            let mut qw = crate::weights::QuantizedWeights::empty();
+            let ins = |qw: &mut crate::weights::QuantizedWeights,
+                       name: String,
+                       data: Vec<f32>| {
+                qw.insert_f32(name, data);
+            };
+            ins(
+                &mut qw,
+                "model.embed_tokens.weight".into(),
+                rw(cfg.vocab_size * h),
+            );
+            ins(&mut qw, "model.norm.weight".into(), rw(h));
+            for layer in 0..n_layers {
+                let p = format!("model.layers.{layer}");
+                ins(&mut qw, format!("{p}.input_layernorm.weight"), rw(h));
+                ins(&mut qw, format!("{p}.post_attention_layernorm.weight"), rw(h));
+                ins(&mut qw, format!("{p}.self_attn.q_proj.weight"), rw(q_dim * h));
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.kv_a_proj_with_mqa.weight"),
+                    rw(cache_d * h),
+                );
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.kv_a_layernorm.weight"),
+                    rw(kv_lora),
+                );
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.k_b_proj.weight"),
+                    rw(n_heads * kv_lora * nope_d),
+                );
+                ins(
+                    &mut qw,
+                    format!("{p}.self_attn.v_b_proj.weight"),
+                    rw(n_heads * v_head_d * kv_lora),
+                );
+                ins(&mut qw, format!("{p}.self_attn.o_proj.weight"), rw(h * vo_dim));
+                if layer < 1 {
+                    ins(&mut qw, format!("{p}.mlp.gate_proj.weight"), rw(inter_dense * h));
+                    ins(&mut qw, format!("{p}.mlp.up_proj.weight"), rw(inter_dense * h));
+                    ins(&mut qw, format!("{p}.mlp.down_proj.weight"), rw(h * inter_dense));
+                } else {
+                    ins(&mut qw, format!("{p}.mlp.gate.weight"), rw(n_experts * h));
+                    for e in 0..n_experts {
+                        ins(&mut qw, format!("{p}.mlp.experts.{e}.gate_proj.weight"), rw(e_inter * h));
+                        ins(&mut qw, format!("{p}.mlp.experts.{e}.up_proj.weight"), rw(e_inter * h));
+                        ins(&mut qw, format!("{p}.mlp.experts.{e}.down_proj.weight"), rw(h * e_inter));
+                    }
+                    let s_inter = 1 * e_inter;
+                    ins(&mut qw, format!("{p}.mlp.shared_experts.gate_proj.weight"), rw(s_inter * h));
+                    ins(&mut qw, format!("{p}.mlp.shared_experts.up_proj.weight"), rw(s_inter * h));
+                    ins(&mut qw, format!("{p}.mlp.shared_experts.down_proj.weight"), rw(h * s_inter));
+                }
+            }
+            // NOTE: no lm_head.weight -- tied to the embedding (deepseek2)
+            qw
+        };
+
+        let prompt: Vec<u32> = (0..12).collect();
+        let mut cpu_model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        cpu_model.quantized_weights = Some(build_qw(11));
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = cpu_model.forward(&mut s_cpu, &prompt);
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(build_qw(11));
+        assert!(
+            wrapper.gpu_model.is_some(),
+            "GPU model upload failed (see stderr)"
+        );
+        let mut s_gpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let gpu_logits = wrapper.forward(&mut s_gpu, &prompt);
+
+        assert_eq!(gpu_logits.len(), cfg.vocab_size);
+        assert!(
+            gpu_logits.iter().all(|v| v.is_finite()),
+            "GPU logits contain NaN/Inf"
+        );
+        let max_diff = cpu_logits
+            .iter()
+            .zip(gpu_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0
+        };
+        eprintln!(
+            "[mla-gpu-test] prefill logits max |cpu-gpu| = {max_diff:.3e} \
+             (argmax cpu {} vs gpu {})",
+            argmax(&cpu_logits),
+            argmax(&gpu_logits),
+        );
+        assert!(
+            max_diff <= 2e-4,
+            "MLA GPU prefill diverges from CPU: max diff {max_diff:.3e}"
+        );
+
+        // decode: continue the same sessions (KV state grows on both).
+        let cpu_next = cpu_model.forward(&mut s_cpu, &[5]);
+        let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
+        let max_diff_d = cpu_next
+            .iter()
+            .zip(gpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[mla-gpu-test] decode logits max |cpu-gpu| = {max_diff_d:.3e}");
+        assert!(
+            max_diff_d <= 2e-4,
+            "MLA GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
         );
     }
 
