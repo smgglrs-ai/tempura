@@ -12937,6 +12937,7 @@ impl InferenceModel for CutileInferenceWrapper {
                     .lock()
                     .expect("GPU KV cache mutex poisoned");
                 let logits = gm.forward_hybrid(session.position, token_ids, qw, session, &mut kv);
+                kv.advance(token_ids.len());
                 session.position += token_ids.len();
                 return logits;
             }
@@ -12997,6 +12998,7 @@ impl InferenceModel for CutileInferenceWrapper {
                 .lock()
                 .expect("GPU KV cache mutex poisoned");
             let logits = gm.forward_hybrid(session.position, token_ids, qw, session, &mut kv);
+            kv.advance(token_ids.len());
             session.position += token_ids.len();
             return Some(logits);
         }
@@ -13154,6 +13156,7 @@ impl InferenceModel for CutileInferenceWrapper {
                     .lock()
                     .expect("GPU KV cache mutex poisoned");
                 let logits = gm.forward_hybrid(session.position, token_ids, qw, session, &mut kv);
+                kv.advance(token_ids.len());
                 session.position += token_ids.len();
                 return Some(argmax(&logits));
             }
