@@ -10865,19 +10865,6 @@ impl CutileGpuModel {
         // applied on the host by MlaRope::apply (the CPU reference).
         let rope_tab = crate::mla::MlaRope::new(cfg, mlax);
         let attn_scale = crate::mla::mla_kq_scale(cfg, mlax);
-        // TEMPURA_MLA_SYNC=stage1,stage2: stream sync after each named
-        // stage -- race bisection (an async hazard makes later runs NaN
-        // once the cutile JIT cache is warm; the first run's compile
-        // syncs mask it).
-        let mla_trace = std::env::var("TEMPURA_MLA_TRACE").is_ok();
-        let sync_stages = std::env::var("TEMPURA_MLA_SYNC").unwrap_or_default();
-        let sync_after = |stage: &str| {
-            if sync_stages.split(',').any(|s| s == stage || s == "all") {
-                unsafe {
-                    stream.synchronize().ok();
-                }
-            }
-        };
 
         let ds = cfg.deepseek_moe;
         let e_inter = ds.map(|d| d.expert_intermediate_size).unwrap_or(0);
@@ -11093,7 +11080,6 @@ impl CutileGpuModel {
             };
             let q_pe_rot = rope_host(&Self::mla_flat(&q_pe), n_heads);
 
-            sync_after("pre_absorb");
             // -- per-head absorb + q_attn assembly [seq, n_heads, pool_d] -----
             let mut q_attn = self.mla_take_buf(&ms.q_attn_buf, seq_len * n_heads * pool_d);
             self.mla_zero(&q_attn, seq_len * n_heads * pool_d);
@@ -11223,7 +11209,6 @@ impl CutileGpuModel {
                 self.nan_report(&format!("mla L{layer} q_full"), &q_full);
             }
 
-            sync_after("pre_attend");
             // -- append the latent rows (K and V) and attend ------------------
             gpu_kv_cache
                 .append_device_gpu_only(layer, &k_pad, &k_pad, seq_len)
@@ -11255,7 +11240,6 @@ impl CutileGpuModel {
                 _ => panic!("MLA GPU: non-f32 KV pool"),
             };
 
-            sync_after("pre_vproj");
             // -- per-head v_b up-projection -> attn_out [seq, vo_dim] ---------
             let mut attn_out = self.mla_take_buf(&ms.attn_out_buf, seq_len * vo_dim);
             let vb_name = format!("{p}.self_attn.v_b_proj.weight");
@@ -11336,7 +11320,6 @@ impl CutileGpuModel {
                 self.nan_report(&format!("mla L{layer} attn_out"), &attn_out);
             }
 
-            sync_after("pre_oproj");
             // -- o_proj + residual --------------------------------------------
             let o_dev = self.mla_gemm(
                 &self.mla_gemm_in(&attn_out, vo_dim, vo_dim, seq_len, &format!("{p}.self_attn.o_proj.weight")),
@@ -11350,7 +11333,6 @@ impl CutileGpuModel {
                 self.nan_report(&format!("mla L{layer} post-attn hidden"), &hidden_dev);
             }
 
-            sync_after("pre_ffn");
             // -- FFN ------------------------------------------------------------
             let normed2 = rmsnorm(
                 hidden_dev.clone(),
