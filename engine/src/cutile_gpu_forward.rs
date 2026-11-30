@@ -8664,6 +8664,15 @@ impl CutileGpuModel {
                         if stride < k || a.size() < m * stride {
                             return None;
                         }
+                        static ROUTE_LOGGED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !ROUTE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!(
+                                "[q2-gpu] prefill rows kernel active ({weight_name}: n={}, \
+                                 k_blocks={}, m={m}, stride={stride})",
+                                dw.n, dw.k_blocks
+                            );
+                        }
                         Some(
                             oxide
                                 .forward_rows_d2d(a, &dw.tensor, dw.n, dw.k_blocks, m, stride)
