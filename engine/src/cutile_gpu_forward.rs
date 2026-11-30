@@ -13443,25 +13443,55 @@ impl CutileGpuModel {
                             .paged_attn_inputs(layer, head_dim, kv_len)
                             .expect("CutileGpuModel: paged_attn_inputs failed");
                         let attn_flat = match views {
-                            crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => self
-                                .flash_attn
-                                .prefill_attention_device_paged(
-                                    &q_rot_dev,
-                                    &k_pool,
-                                    &v_pool,
-                                    &block_table,
-                                    &kv_len_dev,
-                                    seq_len,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv_heads,
-                                    head_dim,
-                                    scale,
-                                    self.matmul.stream(),
-                                    &mut self.prefill_attn_scratch.borrow_mut(),
-                                    None,
-                                )
-                                .expect("CutileGpuModel: GPU paged prefill attention failed"),
+                            crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => {
+                                // Tensor-core FA (f16 operands, f32 acc --
+                                // llama.cpp's flash_attn_ext_f16 class) on
+                                // the f32 pool; the numerics class differs
+                                // from the scalar f32 kernel, gated by the
+                                // MMLU/ppl battery.  TEMPURA_NO_TC_ATTN=1
+                                // bisects back to the f32 kernel.
+                                let use_tc =
+                                    std::env::var("TEMPURA_NO_TC_ATTN").as_deref() != Ok("1");
+                                if use_tc {
+                                    self.flash_attn
+                                        .prefill_attention_device_paged_tc(
+                                            &q_rot_dev,
+                                            &k_pool,
+                                            &v_pool,
+                                            &block_table,
+                                            &kv_len_dev,
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv_heads,
+                                            head_dim,
+                                            scale,
+                                            self.matmul.stream(),
+                                            &mut self.prefill_attn_scratch.borrow_mut(),
+                                            None,
+                                        )
+                                        .expect("CutileGpuModel: GPU TC paged prefill attention failed")
+                                } else {
+                                    self.flash_attn
+                                        .prefill_attention_device_paged(
+                                            &q_rot_dev,
+                                            &k_pool,
+                                            &v_pool,
+                                            &block_table,
+                                            &kv_len_dev,
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv_heads,
+                                            head_dim,
+                                            scale,
+                                            self.matmul.stream(),
+                                            &mut self.prefill_attn_scratch.borrow_mut(),
+                                            None,
+                                        )
+                                        .expect("CutileGpuModel: GPU paged prefill attention failed")
+                                }
+                            }
                             crate::cutile_kv_cache::PagedAttnViews::F16(k_pool, v_pool) => self
                                 .flash_attn
                                 .prefill_attention_device_paged_f16(

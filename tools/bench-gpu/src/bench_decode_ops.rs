@@ -1299,6 +1299,80 @@ fn main() {
                             );
                         }
                     }
+
+                    // ---- 3b-tc. TENSOR-CORE paged prefill attention ----
+                    // f16-operand mma (llama.cpp flash_attn_ext_f16 class):
+                    // NOT bit-identical to the CPU f32 reference -- gated by
+                    // a CLASS BAND (f16 operand rounding of Q/K/P/V), not
+                    // the 1e-4 bit-exactness gate.  Determinism re-run
+                    // stays bitwise (same kernel, same inputs).
+                    {
+                        let mut first_tc: Option<Vec<f32>> = None;
+                        for call in 0..2 {
+                            let out = fa
+                                .prefill_attention_device_paged_tc(
+                                    &q_dev,
+                                    &k_pool_dev,
+                                    &v_pool_dev,
+                                    &table_dev,
+                                    &kv_len_dev,
+                                    seq_len,
+                                    kv_len,
+                                    N_HEADS,
+                                    N_KV_HEADS,
+                                    HEAD_DIM,
+                                    scale,
+                                    &fa_stream,
+                                    &mut scratch,
+                                    None,
+                                )
+                                .expect("prefill_attention_device_paged_tc failed");
+                            let gpu = download(&out, &fa_stream);
+                            match &first_tc {
+                                None => first_tc = Some(gpu),
+                                Some(f) => {
+                                    let bad = f
+                                        .iter()
+                                        .zip(&gpu)
+                                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                                        .count();
+                                    println!(
+                                        "  paged attn TC determinism ({label} seq={seq_len} kv={kv_len}): bad={bad}/{} -> {}",
+                                        gpu.len(),
+                                        if bad == 0 { "DETERMINISTIC" } else { "NONDETERMINISTIC" }
+                                    );
+                                    all_ok &= bad == 0;
+                                }
+                            }
+                            if call == 0 {
+                                let f = first_tc.as_ref().unwrap();
+                                // Band: every output element is a convex
+                                // combination of V rows (softmax weights),
+                                // so the f16-operand error is bounded by
+                                // the V/Q/K f16 grid (2^-11 rel) times the
+                                // row magnitudes.  5e-3 abs covers the
+                                // unit-variance probe data with margin
+                                // (measured ~1e-3); tighten only with a
+                                // measured margin re-audit.
+                                let mut max_abs = 0.0f32;
+                                let mut bad = 0usize;
+                                for (a, b) in f.iter().zip(&cpu) {
+                                    let d = (a - b).abs();
+                                    if d > 5e-3 {
+                                        bad += 1;
+                                    }
+                                    max_abs = max_abs.max(d);
+                                }
+                                let ok = bad == 0;
+                                println!(
+                                    "  paged attn TC {label} (seq={seq_len} kv={kv_len})    max_abs={max_abs:.6} bad={bad}/{} -> {}",
+                                    f.len(),
+                                    if ok { "PASS" } else { "FAIL" }
+                                );
+                                all_ok &= ok;
+                            }
+                        }
+                    }
                 }
             }
         }
