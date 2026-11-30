@@ -1,3 +1,57 @@
+**STATUS 2026-11-30d (prefill mma FA — the dominant remaining llama.cpp delta
+CLOSED, branch `prefill-fa`: the paged prefill attention now runs on the
+TENSOR CORES (f16 operands, f32 accumulators — llama.cpp's own
+flash_attn_ext_f16 numerics class) behind the UNCHANGED paged interface
+(block-table indirection, device-read kv_len, window, softcap all
+preserved).  Exact-mode prefill 7335 -> 8777-8789 tok/s pp128 on the
+current host state (+20%; the Nov-28-morning-equivalent reading moves
+8263 -> ~8790), decode UNCHANGED at 216-218, all quality gates GREEN
+(probe class-band arm, MMLU 97.6% agreement, pooled ppl 1.0010x llama,
+0 NaN — the multi-window leg the 2026-11-28 battery lesson demands), and
+the f32 path is BIT-UNTOUCHED (TEMPURA_NO_TC_ATTN=1 bisect reproduces the
+re-baselined fingerprint 170508846785615 EXACTLY at 7311 tok/s).**
+
+- **(1) THE KERNEL** — `cutile_flash_attn_heads_paged_tc`
+  (kernels/src/cutile_flash_attention.rs): the f32 paged kernel's control
+  flow, masks, online softmax, exp2 trick, and pipelining with ONE
+  compute change — the QK^T and P·V products run as cutile `mma` with
+  f16 OPERANDS and f32 accumulators (Q/K/V f32 pool loads converted to
+  f16 tiles in-kernel; the pool stays f32).  Q converts once (loop-
+  invariant), K/V per tile.  DSL lesson: the K^T must go through
+  `permute(k, transpose_array)` — `.transpose()` on an f16 tile fails
+  the mma call's type inference ("return type is missing a compiled tile
+  type"); the cutile-kernels fmha_prefill_causal reference uses permute
+  for exactly this reason.  Host twin `prefill_attention_device_paged_tc`
+  (same launch geometry; BR default 64, TEMPURA_PAGED_TC_BR=16|32|64|128
+  — measured 8463/8560/8789/8272: the tensor-core mma amortizes over
+  LARGER Q tiles, the opposite of the scalar kernel's BR=4 FFMA-order
+  optimum; BR=128 underfills at 32 CTAs).  Wired ONLY on the standard
+  forward() f32-pool prefill arm; gemma-4/MLA keep the f32 kernel (the
+  TC kernel carries the window param — routing them is a recorded
+  follow-up).  TEMPURA_NO_TC_ATTN=1 bisects.
+- **(2) NUMERICS CLASS + GATES** — f16 operand rounding of Q/K/P/V is
+  llama.cpp's own FA class (their flash_attn_ext_f16), NOT bit-identical
+  to the f32 path: probe arm 3b-tc in bench-decode-ops (ident+shuffled
+  tables, 4 shape points: max_abs 5.4e-5..1.4e-4 vs the CPU f32
+  reference, gate 5e-3 class band + bitwise determinism re-run) — PASS.
+  New prefill fingerprint 170463358745979 (det=OK, stable across runs).
+  MMLU exact: TC 97.6% GPU/CPU agreement (gate 85%) vs NO_TC 96.8% —
+  the exact historical baseline, i.e. the TC class is quality-NEUTRAL.
+  Pooled ppl (8x512 chunks = the multi-window prefill leg): GPU 8.0274
+  / CPU 8.0345 / llama 8.0192 = 1.0010x (gate 1.10), 0 NaN steps.
+- **(3) WHAT REMAINS vs llama's current checkout** (their 10077
+  pre-shift / ~10022 current): the attention row is CLOSED as the
+  dominant delta (was 0.63 ms/step mapped; the end-to-end gain of ~1.5
+  ms/step exceeds it — the BR=64 tile amortization compounds with the
+  mma swap).  Remaining mapped levers: Q4K GLU-fused mmq epilogue
+  (0.55 ms — llama fuses silu into the GEMM epilogue; the MXFP4
+  epilogue-read fusion negative 2026-10-29 is the adjacent prior, the
+  mmq's smem staging changes the calculus), lm_head 0.15 (their
+  mul_mat_vec_q hits 1.63 TB/s vs our db 1.05), rope 0.09, host ~5%.
+  An nsys re-differential on the new tree is the recorded follow-up to
+  re-attribute the table.**
+
+
 **STATUS 2026-11-29c (MLA GPU — the cutile path, branch `mla-gpu`: the
 recorded gap "GPU/batch-decode paths" is CLOSED for the eager single-
 sequence path, GPU-vs-CPU logits-gated on a tiny f32 config and
