@@ -90,7 +90,7 @@ use tempura_kernels::cutile_elementwise::CutileElementwise;
 use tempura_kernels::cutile_flash_attention::{CutileFlashAttention, PrefillAttnScratch};
 use tempura_kernels::cutile_matmul::CutileMatMul;
 use tempura_kernels::cutile_quantized_gemm::{
-    CutileQ2Gemv, CutileQ4Gemv, CutileQ6kGemv, Q2_0_BLOCK_BYTES, Q2_0_PACKED_U32S, Q2_0_QK,
+    CutileQ2Gemv, CutileQ4Gemv, CutileQ6kGemv, Q2_0_PACKED_U32S, Q2_0_QK,
     Q4K_PACKED_U32S, Q6K_PACKED_U32S, Q6K_QK,
 };
 use tempura_kernels::cutile_rmsnorm::{CutileRmsNorm, RmsnormScratch};
@@ -12386,6 +12386,11 @@ impl CutileGpuModel {
                 self.device_weights_q6k
                     .get(weight_name)
                     .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .or_else(|| {
+                self.device_weights_q2
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q2_0_QK)
             })
             .unwrap_or(w);
         assert!(
