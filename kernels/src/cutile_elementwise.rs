@@ -1305,6 +1305,16 @@ impl CutileElementwise {
                 got: gate.size().min(x.size()),
             });
         }
+        // The attention output arrives rank-2 [m, q_dim]; the kernel takes
+        // rank-1 (the gdn flat() pattern).
+        let gate: Arc<Tensor<f32>> = gate
+            .reshape(&[n])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            .into();
+        let x: Arc<Tensor<f32>> = x
+            .reshape(&[n])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            .into();
         let out_tensor = match scratch.take().and_then(|arc| Arc::try_unwrap(arc).ok()) {
             Some(t) if t.size() == n => t,
             _ => api::zeros::<f32>(&[n])
