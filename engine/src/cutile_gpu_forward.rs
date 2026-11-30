@@ -13264,6 +13264,10 @@ impl CutileGpuModel {
             if let Some(g) = self.gdn.borrow_mut().as_mut() {
                 g.reset(stream);
             }
+            // Fresh sequence: drop the wrapper-level GPU KV run (the
+            // standard forward's reset -- without it every chunk after
+            // the first attends to the previous chunk's tokens).
+            gpu_kv_cache.reset();
         }
 
         // The residual stream: device-resident [seq_len, h_pad] for the
