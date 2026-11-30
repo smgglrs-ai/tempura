@@ -10004,7 +10004,10 @@ impl CutileGpuModel {
         if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight") {
             use std::io::Write;
             let host = self.download_device_tensor(&out_arc);
-            let flat: Vec<f32> = host.iter().take(mm * k).copied().collect();
+            // [mm, w] row-strided: the first k elements of each row.
+            let flat: Vec<f32> = (0..mm)
+                .flat_map(|r| host[r * w..r * w + k].iter().copied())
+                .collect();
             let mut f = std::fs::File::create("/tmp/ffndmp_gpu_transformed.bin").unwrap();
             for &v in &flat {
                 f.write_all(&v.to_le_bytes()).unwrap();
