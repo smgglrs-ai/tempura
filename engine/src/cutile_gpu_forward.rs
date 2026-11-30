@@ -1344,6 +1344,9 @@ struct HybridAttnState {
     /// Fused-q split outputs (pooled).
     qgate_q: RefCell<Option<Arc<Tensor<f32>>>>,
     qgate_g: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Zero q bias for layers without one (the split kernel always adds
+    /// a bias tile).
+    q_bias_zeros: Arc<Tensor<f32>>,
     /// Sigmoid-gated attention output (pooled).
     sigmoid_out: RefCell<Option<Arc<Tensor<f32>>>>,
 }
@@ -2858,15 +2861,20 @@ impl CutileGpuModel {
                 let q_pad = next_pow2(q_dim.div_ceil(BK) * BK);
                 Self::upload_norm_weight(stream, nw, &sub_name, &w, q_dim, q_pad)?;
             }
-            // QKV biases at their ACTUAL widths (the fused q bias covers
-            // the gate half too -- applied to the fused tensor before the
-            // split, exactly like the host bridge).
-            for (proj, dim) in [("q_proj", qc), ("k_proj", kv_dim), ("v_proj", kv_dim)] {
+            // QKV biases. NOTE the q bias semantics match the CPU forward
+            // reference exactly (forward_quantized): the first q_dim
+            // entries are added to the SPLIT q (split-layout indexing of
+            // the fused bias vector) and the gate half gets NO bias. Real
+            // Bonsai models carry no attention biases, so this only
+            // matters for reference-matching on synthetic configs -- the
+            // upload truncates the fused bias to its first q_dim entries
+            // and the forward applies it post-split.
+            for (proj, dim) in [("q_proj", q_dim), ("k_proj", kv_dim), ("v_proj", kv_dim)] {
                 let name = format!("{p}.self_attn.{proj}.bias");
-                if let Some(b) = Self::dequantize(qw, &name, dim) {
-                    if b.len() == dim {
+                if let Some(b) = qw.get_f32(&name) {
+                    if b.len() >= dim {
                         let tensor: Arc<Tensor<f32>> =
-                            api::copy_host_vec_to_device(&Arc::new(b))
+                            api::copy_host_vec_to_device(&Arc::new(b[..dim].to_vec()))
                                 .sync_on(stream)
                                 .map_err(|e| {
                                     tempura_kernels::KernelError::InvalidConfig(e.to_string())
@@ -2887,8 +2895,16 @@ impl CutileGpuModel {
              kv_heads={n_kv_heads}, hd={head_dim}, rope_dim={rope_dim}, fused_q={})",
             q_cols.iter().any(|&c| c == 2 * q_dim)
         );
+        let q_bias_zeros: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(vec![
+            0.0f32;
+            n_heads * head_dim
+        ]))
+        .sync_on(stream)
+        .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+        .into();
         Ok(Some(HybridAttnState {
             q_cols,
+            q_bias_zeros,
             rope_q: RefCell::new(RopeScratch::new(stream, 1, head_dim)?),
             rope_k: RefCell::new(RopeScratch::new(stream, 1, head_dim)?),
             qnorm: RefCell::new(RmsnormScratch::new(stream, 1, head_dim)?),
@@ -12946,15 +12962,22 @@ impl CutileGpuModel {
         let bias_of = |w: &str| format!("{}.bias", w.strip_suffix(".weight").unwrap_or(w));
 
         // Q (fused with the sigmoid gate on qwen35) + K + V; biases BEFORE
-        // the split (the fused bias covers the gate half) and before
-        // qk-norm/rope, matching the host bridge.
+        // qk-norm/rope, matching the CPU reference. The q bias rides the
+        // split kernel (forward_quantized's semantics: the first q_dim
+        // bias entries on the SPLIT q, no gate bias; zeros when the model
+        // has no q bias -- real Bonsai models carry none).
         let (q_dev, gate_dev) = if has_q_gate {
             let qg = gemm(&normed, &q_name, SLOT_Q);
-            let qg = self.apply_qkv_bias(qg, &bias_of(&q_name), SLOT_Q);
+            let q_bias = self
+                .qkv_biases
+                .get(&bias_of(&q_name))
+                .cloned()
+                .unwrap_or_else(|| ha.q_bias_zeros.clone());
             let (q, g) = self
                 .cutile_elementwise
                 .qgate_split_device_scratch(
                     &qg,
+                    &q_bias,
                     m,
                     n_heads,
                     head_dim,
@@ -12972,6 +12995,20 @@ impl CutileGpuModel {
         let k_dev = self.apply_qkv_bias(k_dev, &bias_of(&k_name), SLOT_K);
         let v_dev = gemm(&normed, &v_name, SLOT_V);
         let v_dev = self.apply_qkv_bias(v_dev, &bias_of(&v_name), SLOT_V);
+        if std::env::var("TEMPURA_DN_DUMP").is_ok() {
+            use std::io::Write;
+            let pfx = format!("/tmp/attdmp_agpu_l{layer:03}_m{m}");
+            let mut wr = |name: &str, d: &[f32]| {
+                let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+                for &v in d {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            };
+            let q_h = self.download_device_tensor(&q_dev);
+            wr("q_prenorm", &q_h[..(m * q_dim).min(q_h.len())]);
+            let k_h = self.download_device_tensor(&k_dev);
+            wr("k_prenorm", &k_h[..(m * kv_dim).min(k_h.len())]);
+        }
 
         // -- QK-norm (per-head RMSNorm over head_dim) -------------------------
         let head_norm = |x: Arc<Tensor<f32>>,
@@ -13044,8 +13081,38 @@ impl CutileGpuModel {
             .reshape(&[k_dev.size()])
             .expect("attn_sublayer_gpu: k flatten")
             .into();
+        if std::env::var("TEMPURA_DN_DUMP").is_ok() {
+            use std::io::Write;
+            let pfx = format!("/tmp/attdmp_agpu_l{layer:03}_m{m}");
+            let mut wr = |name: &str, d: &[f32]| {
+                let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+                for &v in d {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            };
+            let v_h = self.download_device_tensor(&v_dev);
+            wr("v", &v_h[..(m * kv_dim).min(v_h.len())]);
+            wr("q_postnorm", &self.download_device_tensor(&q_flat)[..(m * q_dim).min(q_flat.size())]);
+            wr("k_postnorm", &self.download_device_tensor(&k_flat)[..(m * kv_dim).min(k_flat.size())]);
+            if let Some(g) = &gate_dev {
+                let g_h = self.download_device_tensor(g);
+                wr("qgate", &g_h[..(m * q_dim).min(g_h.len())]);
+            }
+        }
         let q_rot = rope(&q_flat, n_heads, &mut ha.rope_q.borrow_mut());
         let k_rot = rope(&k_flat, n_kv_heads, &mut ha.rope_k.borrow_mut());
+        if std::env::var("TEMPURA_DN_DUMP").is_ok() {
+            use std::io::Write;
+            let pfx = format!("/tmp/attdmp_agpu_l{layer:03}_m{m}");
+            let mut wr = |name: &str, d: &[f32]| {
+                let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
+                for &v in d {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            };
+            wr("q_rot", &self.download_device_tensor(&q_rot)[..(m * q_dim).min(q_rot.size())]);
+            wr("k_rot", &self.download_device_tensor(&k_rot)[..(m * kv_dim).min(k_rot.size())]);
+        }
 
         // -- KV append + paged attention --------------------------------------
         let slot = cfg.cache_layer_map()[layer].expect("attn_sublayer_gpu: cache slot");
@@ -13094,6 +13161,14 @@ impl CutileGpuModel {
                 .expect("attn_sublayer_gpu: sigmoid gate failed"),
             None => attn_flat,
         };
+        if std::env::var("TEMPURA_DN_DUMP").is_ok() {
+            use std::io::Write;
+            let pfx = format!("/tmp/attdmp_agpu_l{layer:03}_m{m}");
+            let mut f = std::fs::File::create(format!("{pfx}_attnout.bin")).unwrap();
+            for v in self.download_device_tensor(&attn_out) {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
 
         // -- optional attn sub-norm, then pad for the o_proj GEMM -------------
         let sub_norm_name = format!("{prefix}.self_attn.attn_sub_norm.weight");

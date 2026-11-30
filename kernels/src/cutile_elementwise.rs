@@ -79,16 +79,22 @@ pub mod kernels {
     /// Qwen3.5-family fused Q+sigmoid-gate split: the q_proj GEMM emits
     /// per head [q_head | gate_head] (2*HD per head). One program per
     /// (m*heads) head loads its two fused tiles and stores them into the
-    /// compact q [m*heads*HD] and gate [m*heads*HD] outputs.
+    /// compact q [m*heads*HD] and gate [m*heads*HD] outputs. The q tile
+    /// gets the per-head bias tile added (forward_quantized's semantics:
+    /// the first q_dim bias entries on the SPLIT q, no gate bias --
+    /// callers without a q bias pass zeros).
     #[cutile::entry()]
-    pub fn cutile_qgate_split<const B: i32>(
+    pub fn cutile_qgate_split<const B: i32, const N_HEADS: i32>(
         q_out: &mut Tensor<f32, { [B] }>,
         g_out: &mut Tensor<f32, { [B] }>,
         fused: &Tensor<f32, { [-1] }>,
+        q_bias: &Tensor<f32, { [-1] }>,
     ) {
         let pid = program_id(0);
+        let h = pid % N_HEADS;
         let fp = fused.partition(shape![B]);
-        q_out.store(fp.load([2 * pid]));
+        let b = q_bias.partition(shape![B]).load([h]);
+        q_out.store(fp.load([2 * pid]) + b);
         g_out.store(fp.load([2 * pid + 1]));
     }
 
@@ -1245,6 +1251,7 @@ impl CutileElementwise {
     pub fn qgate_split_device_scratch(
         &self,
         fused: &Arc<Tensor<f32>>,
+        q_bias: &Arc<Tensor<f32>>,
         m: usize,
         heads: usize,
         head_dim: usize,
@@ -1256,6 +1263,12 @@ impl CutileElementwise {
             return Err(KernelError::InvalidConfig(format!(
                 "qgate_split: head_dim {head_dim} must be a power of two"
             )));
+        }
+        if q_bias.size() != heads * head_dim {
+            return Err(KernelError::DimensionMismatch {
+                expected: heads * head_dim,
+                got: q_bias.size(),
+            });
         }
         let n = m * heads * head_dim;
         let fused: Arc<Tensor<f32>> = fused
@@ -1272,13 +1285,14 @@ impl CutileElementwise {
         };
         let q_tensor = take(q_scratch);
         let g_tensor = take(g_scratch);
-        let (q_p, g_p, _) = unsafe {
+        let (q_p, g_p, _, _) = unsafe {
             kernels::cutile_qgate_split(
                 q_tensor.partition([head_dim]),
                 g_tensor.partition([head_dim]),
                 fused.clone(),
+                q_bias.clone(),
             )
-            .generics(vec![head_dim.to_string()])
+            .generics(vec![head_dim.to_string(), heads.to_string()])
             .async_on(stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
         };
@@ -1742,8 +1756,8 @@ mod qwen35_tests {
         t.to_host_vec().sync_on(stream).expect("download")
     }
 
-    /// cutile_qgate_split vs the host attn bridge's per-head split on
-    /// random data (the fused [q|gate] per-head layout).
+    /// cutile_qgate_split vs the host reference on random data (the fused
+    /// [q|gate] per-head layout + the split-layout q bias).
     #[test]
     fn qgate_split_matches_cpu() {
         let el = CutileElementwise::new().expect("init");
@@ -1751,9 +1765,11 @@ mod qwen35_tests {
         let (m, heads, hd) = (3usize, 4usize, 256usize);
         let cols = heads * 2 * hd;
         let fused = rand_vec(m * cols, 7);
+        let bias = rand_vec(heads * hd, 8);
         let (q, g) = el
             .qgate_split_device_scratch(
                 &upload(&stream, &fused),
+                &upload(&stream, &bias),
                 m,
                 heads,
                 hd,
@@ -1769,8 +1785,8 @@ mod qwen35_tests {
                 let src = t * cols + h * hd * 2;
                 for d in 0..hd {
                     let qi = t * heads * hd + h * hd + d;
-                    assert_eq!(
-                        q_got[qi], fused[src + d],
+                    assert!(
+                        (q_got[qi] - (fused[src + d] + bias[h * hd + d])).abs() < 1e-6,
                         "q[{qi}] (t={t} h={h} d={d})"
                     );
                     assert_eq!(
