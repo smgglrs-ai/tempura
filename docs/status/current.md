@@ -2081,6 +2081,61 @@ composition-invariance note); not measured here.
 
 ## Latest session status
 
+**STATUS 2026-11-30 (gdn-gpu round 3 — THE HYBRID GPU GATE IS GREEN: Bonsai 2
+4B runs on the RTX 5090 with ppl 14.4475 vs llama.cpp CUDA 14.4448 = 1.0002
+(gate 1.10), 0 NaN, 32 chunks/8160 tokens, GPU/CPU 1.00016; coherent greedy
+through the OpenAI server; the m=1 decode bug was a ONE-LINE KV-counter
+omission, found by a fully-instrumented dump ladder):**
+
+- (1) THE BUG (the round-2 blocker): `KvCache::append_kv` writes K/V at
+  `dst_offset = seq_len * stride` but does NOT bump `seq_len` -- the CPU
+  forward advances the counter after its layer loop, `forward_hybrid` did
+  not. Every decode step's attention therefore ran with kv_len = 0 + 1
+  (attending to ONLY the current token): the first attention layer's
+  output was 91% wrong, every GDN state after it drifted ~4%/step to 25%,
+  and the 32-chunk GPU ppl sat at 644.74 (44.6x). FIX: one line --
+  `session.cache.advance(seq_len)` in forward_hybrid. The hunt's ladder
+  (all numbers in the round-3 commits): prefill bit-exact under the
+  all-f32 control (TEMPURA_QMM_F32 now covers qmm + qmm_indexed +
+  deltanet_host); first-decode GDN q/k/v/alpha/beta/dnout exact
+  (dn0-2 states exact); attention q/k/v/qgate exact but attnout 91% off;
+  cache slices 36 tokens (CPU) vs 1 (GPU) -> the counter.
+- (2) THE GATES (fishtank, RTX 5090): tempura GPU 14.4475 / tempura CPU
+  14.4452 / llama.cpp CUDA (-ngl 99) 14.4448 -- **GPU vs llama-CUDA ratio
+  1.0002, GPU/CPU 1.00016, PASS** (the true comparison: llama runs this
+  model on CUDA). Server smoke: coherent reasoning-trace generation
+  through /v1/chat/completions (greedy, temp 0). CTX=68 1-chunk: GPU
+  8.9157 vs CPU 8.9065. Local suites: engine 265 + kernels 591 PASS;
+  cutile-gated kernels tests + the FWHT probe (now at the REAL Bonsai FFN
+  shapes incl. padded signs, all bit-exact) PASS.
+- (3) ALSO THIS ROUND: merged main (gemma-4 GPU round + the lm_head
+  cherry-pick; the cutile_gpu_forward merge resolved surgically --
+  forward_gemma4 and the hybrid methods coexist). FOUND DURING MERGE
+  CHECKS: (a) main's cherry-pick 2526e85 does NOT COMPILE with
+  --features cutile (it carried the gemm_d2d hd hook without the
+  supporting fields -- the default-feature suite missed it); the gdn-gpu
+  branch has the full context and compiles; (b) the cutile-gated
+  `test_spec_row_views_share_run_and_drop_clean` KV-pool test fails
+  PRE-EXISTING at the gemma-4 merge (8826846) -- not from this branch;
+  the gemma-4 round's gates did not include the cutile test suite.
+- (4) THE V1 ARCHITECTURE (as designed in round 1): embeddings +
+  attention + GDN sublayers on the HOST (engine/src/deltanet_host.rs --
+  the validated CPU op sequences with the qwen35 quirks), FFN + final
+  norm + lm_head on the GPU with the bit-exact FWHT transform hooked
+  into gemm_any_d2d_slot / lm_head_gemm / gemm_d2d. Perf: ~32 min for
+  the 32-chunk ppl run (prefill + 255 decode steps/chunk, single
+  session, eager, host-bridged). The GPU chunked GDN kernel, native
+  upstream-Q2_0 GPU kernels (needed for the 27B: f32 does not fit
+  32GB), CUDA-graph/batch/spec hybrid paths, and the 27B confirmation
+  remain the recorded follow-ups.
+- (5) TOOLING LANDED (all env-gated, kept): TEMPURA_QMM_F32 (f32-class
+  CPU bisect, now all three qmm paths), TEMPURA_DN_DUMP (GDN/attention/
+  FFN/cache intermediate dumps, phase-separated filenames),
+  TEMPURA_DEBUG_HD, TEMPURA_HD_MATERIALIZE, TEMPURA_TRACE_CMP ladders +
+  per-layer hidden + per-forward deltanet-state dumps.
+
+## Latest session status
+
 **STATUS 2026-11-29b (gdn-gpu round 2, branch gdn-gpu — THE BIG ONE FOUND:
 a MAIN REGRESSION that broke every tied-output Bonsai model's CPU ppl, found
 and FIXED via the GPU gate attempt (Bonsai 4B CPU ppl restored to 14.4452 vs

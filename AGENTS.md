@@ -342,19 +342,20 @@ Qwen3.8-27B = same qwen35 arch (16×[3×(GDN→FFN)+1×(GatedAttn→FFN)],
 IMROPE = split-half over the first 64 of 256 head dims, QK-norm,
 fused Q+sigmoid-gate projection).
 
-**GPU support (branch gdn-gpu, 2026-11-29 rounds 1-2 — IN FLIGHT, not on
-main)**: `forward_hybrid` (attention + GDN sublayers host-bridged via
-`engine/src/deltanet_host.rs`, FFN + lm_head on GPU with the bit-exact
-FWHT transform hooked into the gemms) is BUILT and prefill-validated
-(64-token probe logits match the CPU); the m=1 decode step has an
-isolated open bug (GPU ppl 644.74 vs CPU 14.4452 — see the 2026-11-29b
-status entry). ROUND 2 ALSO FOUND AND FIXED A MAIN REGRESSION: the MLA
-merge (215aa58) shadowed the Bonsai tied-lm_head fold — every tied-output
-Bonsai model's CPU ppl was broken on main (16.70 -> 665904); the fix is on
-the branch and validated at 1.00003 vs llama.cpp CUDA. MERGE THE BRANCH
-(or cherry-pick the lm_head-chain fix) BEFORE any Bonsai CPU gates.
-Bonsai 27B GPU additionally needs native upstream-Q2_0 kernels (f32 does
-not fit 32GB).
+**GPU support (branch gdn-gpu, VALIDATED 2026-11-30)**: `forward_hybrid`
+(attention + GDN sublayers host-bridged via `engine/src/deltanet_host.rs`,
+FFN + final norm + lm_head on GPU with the bit-exact FWHT transform hooked
+into the gemms) — Bonsai 2 4B GPU ppl **14.4475 vs llama.cpp CUDA 14.4448
+= 1.0002** (32 chunks, 0 NaN), coherent greedy through the OpenAI server.
+v1 scope: single-session, eager, no CUDA-graph/batch/spec paths (guarded
+with asserts); the GPU chunked GDN kernel, native upstream-Q2_0 kernels
+(the 27B needs them — f32 does not fit 32GB), and the 27B confirmation
+are open work. NOTE: forward_hybrid advances the session KV counter
+itself (append_kv writes but does not bump seq_len — the round-3 bug).
+The branch also carries the fix for the tied-lm_head fold shadowing (the
+MLA merge broke every Bonsai CPU ppl, 16.70 -> 665904; fixed + validated
+1.00003 vs llama CUDA) and compiles where the bare cherry-pick on main
+does not (2526e85 lacks the hd fields under --features cutile).
 
 ## Conventions
 
