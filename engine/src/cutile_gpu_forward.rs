@@ -9997,10 +9997,20 @@ impl CutileGpuModel {
             )
             .expect("hd_prepare: clean D2D copy failed");
         }
-        clean
+        let out_arc: Arc<Tensor<f32>> = clean
             .reshape(&[mm, w])
             .expect("hd_prepare: reshape failed")
-            .into()
+            .into();
+        if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight") {
+            use std::io::Write;
+            let host = self.download_device_tensor(&out_arc);
+            let flat: Vec<f32> = host.iter().take(mm * k).copied().collect();
+            let mut f = std::fs::File::create("/tmp/ffndmp_gpu_transformed.bin").unwrap();
+            for &v in &flat {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+        out_arc
     }
 
     /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN

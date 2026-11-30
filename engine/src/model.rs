@@ -2592,6 +2592,20 @@ where
             } else {
                 None
             };
+            if std::env::var("TEMPURA_DN_DUMP").is_ok()
+                && name.ends_with("model.layers.0.mlp.gate_proj.weight")
+                && m > 1
+            {
+                use std::io::Write;
+                let d: &[f32] = match &hd_t {
+                    Some(b) => b.as_slice(),
+                    None => a_f32,
+                };
+                let mut f = std::fs::File::create("/tmp/ffndmp_cpu_transformed.bin").unwrap();
+                for &v in d {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
             let a_f32 = match &hd_t {
                 Some(b) => b.as_slice(),
                 None => a_f32,
