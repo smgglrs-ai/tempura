@@ -326,6 +326,10 @@ fn mmq_cpu_mirror_split(
 }
 
 fn main() {
+    // Cache the cutile cubins to disk (TEMPURA_GLU_SASS_DUMP hunt): the
+    // silu_mul kernel's exact SASS is the bit-identity target of the GLU
+    // epilogue -- ~/.cache/cutile/kernels, then cuobjdump -sass.
+    let _ = cutile::jit_cache::enable_default();
     let shapes: &[(usize, usize, &str)] = &[
         (64, 1, "tiny [n=64, k=256]"),
         (64, 2, "tiny2 [n=64, k=512]"),
