@@ -11366,13 +11366,13 @@ impl CutileGpuModel {
 
             if dense_layer {
                 let gate = self.mla_gemm(
-                    &self.mla_gemm_in(&normed2_h, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
+                    &self.mla_gemm_in(&normed2_h, h, h, seq_len, &format!("{p}.mlp.gate_proj.weight")),
                     &format!("{p}.mlp.gate_proj.weight"),
                     seq_len,
                     cfg.intermediate_size,
                 );
                 let up = self.mla_gemm(
-                    &self.mla_gemm_in(&normed2_h, h, seq_len, &format!("{p}.mlp.up_proj.weight")),
+                    &self.mla_gemm_in(&normed2_h, h, h, seq_len, &format!("{p}.mlp.up_proj.weight")),
                     &format!("{p}.mlp.up_proj.weight"),
                     seq_len,
                     cfg.intermediate_size,
