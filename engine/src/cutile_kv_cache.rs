@@ -1616,10 +1616,14 @@ mod tests {
         let config = ModelConfig::tiny_test();
         let stream = make_stream();
         let kv_dim = config.num_kv_heads * config.head_dim;
+        // new_pooled rounds `initial_tokens` up with growth headroom
+        // (+16 pages min) -- the pool must hold that or allocation
+        // fails with "KV pool exhausted" (the pool itself is fine).
+        let total_pages = CutileKvCache::pages_for_tokens(4) + 16 + 8;
         let pool = GpuKvPagePool::new_with_dims(
             config.num_layers,
             kv_dim,
-            8,
+            total_pages,
             stream.clone(),
         )
         .unwrap();
