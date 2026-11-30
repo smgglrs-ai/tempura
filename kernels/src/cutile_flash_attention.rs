@@ -770,6 +770,12 @@ pub mod kernels {
         let kvh_add: Tile<i32, { [BC] }> = broadcast_scalar(kv_head, shape![BC]);
         let part_bt = block_table.partition(shape![1, 1]);
 
+        // K^T via permute (the cutile-kernels fmha_prefill_causal pattern --
+        // .transpose() on an f16 tile fails the mma's type inference).
+        let transpose: Array<{ [1, 0] }> = Array::<{ [1, 0] }> {
+            dims: &[1i32, 0i32],
+        };
+
         // Manual software pipelining (K(j+1)/V(j+1) prefetched before tile
         // j's compute; the last iteration re-loads the final tile).
         let page0_t: Tile<i32, { [1, 1] }> = part_bt.load([j_start, 0i32]);
@@ -836,7 +842,8 @@ pub mod kernels {
 
             // S = Q @ K^T  [BR x BC] -- tensor core, f16 operands, f32 acc.
             let mut qk: Tile<f32, { [BR, BC] }> = constant(0.0f32, shape![BR, BC]);
-            qk = mma(tq, k_cur.transpose(), qk);
+            let k_trans: Tile<half::f16, { [D, BC] }> = permute(k_cur, transpose);
+            qk = mma(tq, k_trans, qk);
             // Gemma-2 attention logit softcapping (see cutile_flash_attn_heads).
             if softcap > 0.0 {
                 let scale_t: Tile<f32, { [BR, BC] }> = broadcast_scalar(scale, shape![BR, BC]);
