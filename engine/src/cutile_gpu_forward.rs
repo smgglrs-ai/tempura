@@ -10179,7 +10179,9 @@ impl CutileGpuModel {
                     for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
                 };
                 let n2 = self.download_device_tensor(&normed2_dev);
-                let flat: Vec<f32> = n2.iter().take(seq_len * h).copied().collect();
+                let flat: Vec<f32> = (0..seq_len)
+                    .flat_map(|r| n2[r * self.h_pad..r * self.h_pad + h].iter().copied())
+                    .collect();
                 wr("normed2", &flat);
             }
             let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
