@@ -5297,14 +5297,19 @@ impl CutileGpuModel {
     ///
     /// Falls back silently (returns a zero tensor) if the weight is absent.
     fn gemm_d2d(&self, a: &Arc<Tensor<f32>>, weight_name: &str, m: usize) -> Arc<Tensor<f32>> {
-        // NOTE: main @ 2526e85 left a prism.hadamard hook here referencing
-        // self.hadamard / self.hd_prepare, which exist NOWHERE on main --
-        // the cutile build of main has been broken since (the real
-        // implementation lives on the gdn branch: hadamard field +
-        // CutileHadamard runtime + hd_signs cache).  The dangling hook is
-        // dropped here to restore compilation; the gdn merge brings the
-        // real one back.
-        let a = a;
+        // prism.hadamard: the folded-basis transform before the GEMM (same
+        // hook as gemm_any_d2d_slot / lm_head_gemm). The hybrid lm_head and
+        // the m=1 FFN gemms route through here -- dropping this hook (as
+        // main's compile-fix 3f28060 did, and the mla merge carried) skips
+        // the fold transform for every gemm_d2d consumer and wrecks the
+        // Bonsai logits (the 2026-11-30 merge-regression round).
+        let a_hd;
+        let a = if self.hadamard.is_some() {
+            a_hd = self.hd_prepare(a, weight_name, m);
+            &a_hd
+        } else {
+            a
+        };
         let dw = match self.device_weights.get(weight_name) {
             Some(d) => d,
             None => {
