@@ -313,7 +313,7 @@ pub fn gdn_sublayer(
         let di = DEC_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if m > 1 || di == 0 {
         use std::io::Write;
-        let pfx = format!("/tmp/dndmp_gpu_l{layer:03}");
+        let pfx = format!("/tmp/dndmp_gpu_m{m}_l{layer:03}");
         let mut wr = |name: &str, d: &[f32]| {
             let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
             for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
@@ -358,7 +358,7 @@ pub fn gdn_sublayer(
 
     if std::env::var("TEMPURA_DN_DUMP").is_ok() && m > 1 {
         use std::io::Write;
-        let mut f = std::fs::File::create(format!("/tmp/dndmp_gpu_l{layer:03}_dnout.bin")).unwrap();
+        let mut f = std::fs::File::create(format!("/tmp/dndmp_gpu_m{m}_l{layer:03}_dnout.bin")).unwrap();
         for &v in &dn_out { f.write_all(&v.to_le_bytes()).unwrap(); }
     }
     let out_proj_name = format!("{prefix}.ssm.out_proj.weight");

@@ -5637,7 +5637,7 @@ where
                         let _di = CPU_DEC_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if seq_len > 1 || _di == 0 {
                         use std::io::Write;
-                        let pfx = format!("/tmp/dndmp_cpu_l{layer:03}");
+                        let pfx = format!("/tmp/dndmp_cpu_m{seq_len}_l{layer:03}");
                         let mut wr = |name: &str, d: &[f32]| {
                             let mut f = std::fs::File::create(format!("{pfx}_{name}.bin")).unwrap();
                             for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
@@ -5712,7 +5712,7 @@ where
 
                     if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len > 1 {
                         use std::io::Write;
-                        let mut f = std::fs::File::create(format!("/tmp/dndmp_cpu_l{layer:03}_dnout.bin")).unwrap();
+                        let mut f = std::fs::File::create(format!("/tmp/dndmp_cpu_m{seq_len}_l{layer:03}_dnout.bin")).unwrap();
                         for &v in &dn_out { f.write_all(&v.to_le_bytes()).unwrap(); }
                     }
                     let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
