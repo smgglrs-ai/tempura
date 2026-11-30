@@ -993,9 +993,25 @@ fn main() {
                                     .expect("ref download");
                                 let mut mismatches = 0usize;
                                 let mut max_abs = 0f64;
+                                let mut dbg_dumped = 0usize;
+                                let dbg = std::env::var("TEMPURA_DEBUG_GLU").is_ok();
+                                let g_host =
+                                    g_out.to_host_vec().sync_on(&stream).expect("g download");
+                                let u_host =
+                                    u_out.to_host_vec().sync_on(&stream).expect("u download");
                                 for i in 0..m * n {
                                     if got[i].to_bits() != want[i].to_bits() {
                                         mismatches += 1;
+                                        if dbg && dbg_dumped < 8 {
+                                            dbg_dumped += 1;
+                                            println!(
+                                                "    [glu-dbg] i={i} g={:08x} ({:e}) u={:08x} ({:e}) got={:08x} ({:e}) want={:08x} ({:e})",
+                                                g_host[i].to_bits(), g_host[i],
+                                                u_host[i].to_bits(), u_host[i],
+                                                got[i].to_bits(), got[i],
+                                                want[i].to_bits(), want[i],
+                                            );
+                                        }
                                     }
                                     max_abs = max_abs.max((got[i] - want[i]).abs() as f64);
                                 }
