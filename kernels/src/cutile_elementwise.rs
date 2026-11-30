@@ -76,6 +76,38 @@ pub mod kernels {
         out.store(silu * tile_up);
     }
 
+    /// Qwen3.5-family fused Q+sigmoid-gate split: the q_proj GEMM emits
+    /// per head [q_head | gate_head] (2*HD per head). One program per
+    /// (m*heads) head loads its two fused tiles and stores them into the
+    /// compact q [m*heads*HD] and gate [m*heads*HD] outputs.
+    #[cutile::entry()]
+    pub fn cutile_qgate_split<const B: i32>(
+        q_out: &mut Tensor<f32, { [B] }>,
+        g_out: &mut Tensor<f32, { [B] }>,
+        fused: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid = program_id(0);
+        let fp = fused.partition(shape![B]);
+        q_out.store(fp.load([2 * pid]));
+        g_out.store(fp.load([2 * pid + 1]));
+    }
+
+    /// Sigmoid-gated attention output (qwen35): out[i] = sigmoid(gate[i]) * x[i].
+    #[cutile::entry()]
+    pub fn cutile_sigmoid_mul<const B: i32>(
+        out: &mut Tensor<f32, { [B] }>,
+        gate: &Tensor<f32, { [-1] }>,
+        x: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid = program_id(0);
+        let tile_g = gate.partition(shape![B]).load([pid]);
+        let tile_x = x.partition(shape![B]).load([pid]);
+        let neg_one = broadcast_scalar(-1.0_f32, shape![B]);
+        let pos_one = broadcast_scalar(1.0_f32, shape![B]);
+        let sig = pos_one / (pos_one + exp(tile_g * neg_one));
+        out.store(sig * tile_x);
+    }
+
     /// f32 -> f16 element cast (p24 f16 KV pool): one program per B-element
     /// block.  Used by the KV append path -- the pool stores half the
     /// bytes; conversion happens in registers.
@@ -1205,6 +1237,87 @@ impl CutileElementwise {
         Ok(Arc::new(out_t.unpartition()))
     }
 
+    /// Split the fused Q+sigmoid-gate projection (qwen35 attention):
+    /// `fused` is [m, heads, 2*head_dim] with per-head [q | gate]; returns
+    /// compact (q, gate) each [m, heads*head_dim]. head_dim must be a power
+    /// of two (the [head_dim] partition). Pooled via the caller's scratches
+    /// (the silu take/try_unwrap discipline).
+    pub fn qgate_split_device_scratch(
+        &self,
+        fused: &Arc<Tensor<f32>>,
+        m: usize,
+        heads: usize,
+        head_dim: usize,
+        q_scratch: &mut Option<Arc<Tensor<f32>>>,
+        g_scratch: &mut Option<Arc<Tensor<f32>>>,
+        stream: &Arc<Stream>,
+    ) -> Result<(Arc<Tensor<f32>>, Arc<Tensor<f32>>)> {
+        if !head_dim.is_power_of_two() {
+            return Err(KernelError::InvalidConfig(format!(
+                "qgate_split: head_dim {head_dim} must be a power of two"
+            )));
+        }
+        let n = m * heads * head_dim;
+        let take = |scratch: &mut Option<Arc<Tensor<f32>>>| -> Tensor<f32> {
+            match scratch.take().and_then(|arc| Arc::try_unwrap(arc).ok()) {
+                Some(t) if t.size() == n => t,
+                _ => api::zeros::<f32>(&[n])
+                    .sync_on(stream)
+                    .expect("qgate_split: alloc failed"),
+            }
+        };
+        let q_tensor = take(q_scratch);
+        let g_tensor = take(g_scratch);
+        let (q_p, g_p, _) = unsafe {
+            kernels::cutile_qgate_split(
+                q_tensor.partition([head_dim]),
+                g_tensor.partition([head_dim]),
+                fused.clone(),
+            )
+            .generics(vec![head_dim.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
+        let q = Arc::new(q_p.unpartition());
+        let g = Arc::new(g_p.unpartition());
+        *q_scratch = Some(q.clone());
+        *g_scratch = Some(g.clone());
+        Ok((q, g))
+    }
+
+    /// Sigmoid-gated multiply (qwen35 attention output gating):
+    /// out[i] = sigmoid(gate[i]) * x[i], exact-size [n] inputs, pooled out.
+    pub fn sigmoid_mul_device_scratch(
+        &self,
+        gate: &Arc<Tensor<f32>>,
+        x: &Arc<Tensor<f32>>,
+        n: usize,
+        scratch: &mut Option<Arc<Tensor<f32>>>,
+        stream: &Arc<Stream>,
+    ) -> Result<Arc<Tensor<f32>>> {
+        if gate.size() != n || x.size() != n {
+            return Err(KernelError::DimensionMismatch {
+                expected: n,
+                got: gate.size().min(x.size()),
+            });
+        }
+        let out_tensor = match scratch.take().and_then(|arc| Arc::try_unwrap(arc).ok()) {
+            Some(t) if t.size() == n => t,
+            _ => api::zeros::<f32>(&[n])
+                .sync_on(stream)
+                .expect("sigmoid_mul: alloc failed"),
+        };
+        let (out_p, _, _) = unsafe {
+            kernels::cutile_sigmoid_mul(out_tensor.partition([SILU_B]), gate.clone(), x.clone())
+                .generics(vec![SILU_B.to_string()])
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
+        let out = Arc::new(out_p.unpartition());
+        *scratch = Some(out.clone());
+        Ok(out)
+    }
+
     /// SiLU-gated multiply reusing a pre-allocated output buffer.
     ///
     /// Identical to `silu_mul_device` but avoids the `api::zeros.sync_on` allocation
@@ -1222,6 +1335,7 @@ impl CutileElementwise {
         stream: &Arc<Stream>,
     ) -> Result<Arc<Tensor<f32>>> {
         let n = seq_len * inter;
+        let n_pad = n.div_ceil(SILU_B) * SILU_B;
         let n_pad = n.div_ceil(SILU_B) * SILU_B;
         // Launch on the CALLER's stream (see silu_mul_device): this struct's
         // private stream has no events tying it to the surrounding ops.
@@ -1586,5 +1700,101 @@ mod gelu_tests {
         }
         assert!(max_err < 1e-4, "max err {max_err}");
         eprintln!("gelu_mul max err {max_err:.2e}");
+    }
+}
+
+#[cfg(test)]
+mod qwen35_tests {
+    use super::*;
+    use cutile::api;
+
+    fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let h = (seed.wrapping_mul(i as u64 + 1)).wrapping_mul(6364136223846793005);
+                ((h >> 33) as i32 % 2001) as f32 / 1000.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn upload(stream: &Arc<cuda_core::Stream>, v: &[f32]) -> Arc<Tensor<f32>> {
+        api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+            .sync_on(stream)
+            .expect("upload")
+            .into()
+    }
+
+    fn download(stream: &Arc<cuda_core::Stream>, t: &Arc<Tensor<f32>>) -> Vec<f32> {
+        t.to_host_vec().sync_on(stream).expect("download")
+    }
+
+    /// cutile_qgate_split vs the host attn bridge's per-head split on
+    /// random data (the fused [q|gate] per-head layout).
+    #[test]
+    fn qgate_split_matches_cpu() {
+        let el = CutileElementwise::new().expect("init");
+        let stream = el.stream().clone();
+        let (m, heads, hd) = (3usize, 4usize, 256usize);
+        let cols = heads * 2 * hd;
+        let fused = rand_vec(m * cols, 7);
+        let (q, g) = el
+            .qgate_split_device_scratch(
+                &upload(&stream, &fused),
+                m,
+                heads,
+                hd,
+                &mut None,
+                &mut None,
+                &stream,
+            )
+            .expect("qgate split");
+        let q_got = download(&stream, &q);
+        let g_got = download(&stream, &g);
+        for t in 0..m {
+            for h in 0..heads {
+                let src = t * cols + h * hd * 2;
+                for d in 0..hd {
+                    let qi = t * heads * hd + h * hd + d;
+                    assert_eq!(
+                        q_got[qi], fused[src + d],
+                        "q[{qi}] (t={t} h={h} d={d})"
+                    );
+                    assert_eq!(
+                        g_got[qi], fused[src + hd + d],
+                        "g[{qi}] (t={t} h={h} d={d})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// cutile_sigmoid_mul vs the CPU formula on random data.
+    #[test]
+    fn sigmoid_mul_matches_cpu() {
+        let el = CutileElementwise::new().expect("init");
+        let stream = el.stream().clone();
+        let n = 8192usize;
+        let gate = rand_vec(n, 9);
+        let x = rand_vec(n, 10);
+        let out = el
+            .sigmoid_mul_device_scratch(
+                &upload(&stream, &gate),
+                &upload(&stream, &x),
+                n,
+                &mut None,
+                &stream,
+            )
+            .expect("sigmoid mul");
+        let got = download(&stream, &out);
+        for i in 0..n {
+            let sig = 1.0f32 / (1.0 + (-gate[i]).exp());
+            let want = sig * x[i];
+            assert!(
+                (got[i] - want).abs() < 1e-6,
+                "sigmoid_mul[{i}]: gpu={} cpu={}",
+                got[i],
+                want
+            );
+        }
     }
 }
