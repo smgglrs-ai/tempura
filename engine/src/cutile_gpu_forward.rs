@@ -232,10 +232,12 @@ struct DeviceWeight {
 /// Q2_0 quantized weight tensor resident on the GPU.
 ///
 /// Packed format: [n x k_blocks x Q2_0_PACKED_U32S] u32 elements.
-/// Each block of 128 elements occupies 9 u32 slots:
+/// Each block of 64 elements (UPSTREAM ggml Q2_0, the Bonsai 2 format)
+/// occupies 5 u32 slots:
 ///   slot 0      : f32 bits of block scale (f16 -> f32 at upload time)
-///   slots 1..=8 : 8 u32 words of 2-bit packed weights (16 values per u32)
-/// Dequant in kernel: (q - 1) x scale, q ??? {0,1,2,3}.
+///   slots 1..=4 : 4 u32 words of 2-bit packed weights (16 values per u32;
+///                 the raw on-disk qs bytes as LE u32 words)
+/// Dequant in kernel: (q - 1) x scale, q in {0,1,2,3}.
 struct DeviceWeightQ2 {
     /// Packed u32 tensor on GPU, flat shape [n x k_blocks x Q2_0_PACKED_U32S].
     tensor: Arc<Tensor<u32>>,
@@ -1546,11 +1548,21 @@ impl CutileGpuModel {
 
     /// Upload a Q2_0 weight in packed GPU format (no f32 dequantization).
     ///
-    /// Converts the raw Q2_0 bytes to the 9-u32-per-block GPU layout:
+    /// Converts the raw UPSTREAM ggml Q2_0 bytes (QK=64, 18 B/block: f16
+    /// scale + 16 packed bytes) to the 5-u32-per-block GPU layout:
     ///   u32[0]    = f32 bits of block scale (f16 -> f32)
-    ///   u32[1..8] = 8 u32 words of packed 2-bit data
+    ///   u32[1..5] = the 16 packed bytes as 4 little-endian u32 words
+    /// (16 2-bit codes per word; element e of the block is bit-pair e%16 of
+    /// word e/16 -- identical to the on-disk layout, so the data words are a
+    /// byte-copy).
+    ///
+    /// The tensor bytes come from the TYPED registry (`get_typed`): upstream
+    /// Q2_0 GGUFs register through `register_mmap_typed`, so `get_q2` (the
+    /// dropped gen-1 PrismML mmap path) stays empty for them.
     ///
     /// Returns `false` (and does nothing) when the tensor is absent.
+    /// TEMPURA_NO_Q2_GPU=1 bisects the packed upload off (the caller falls
+    /// through to the exact f32-dequant path).
     fn maybe_upload_q2(
         stream: &std::sync::Arc<cuda_core::Stream>,
         device_weights_q2: &mut HashMap<String, DeviceWeightQ2>,
@@ -1559,29 +1571,86 @@ impl CutileGpuModel {
         n: usize,
         k: usize,
     ) -> Result<bool, tempura_kernels::KernelError> {
-        let bytes = match qw.get_q2(name) {
-            Some(b) => b,
-            None => return Ok(false),
+        if std::env::var("TEMPURA_NO_Q2_GPU").as_deref() == Ok("1") {
+            eprintln!("[cutile] Q2_0 packed upload disabled (TEMPURA_NO_Q2_GPU=1)");
+            return Ok(false);
+        }
+        // Upstream Q2_0 (Bonsai 2) serves through the typed registry; the
+        // legacy gen-1 `get_q2` mmap path is dropped (nothing populates it
+        // since the 2026-11-28 format switch).
+        let bytes: &[u8] = match qw.get_typed(name) {
+            Some((tempura_kernels::ggml::GgmlType::Q2_0, b)) => b,
+            _ => return Ok(false),
         };
-        // GATED OFF (2026-11-29, gdn-gpu round): the packed GPU Q2 layout and
-        // the CutileQ2Gemv/oxide Q2 kernels below parse the DROPPED gen-1
-        // PrismML layout (QK=128, 34 B/block -- see cutile_quantized_gemm.rs's
-        // private Q2_0_* constants). Every Q2_0 GGUF on disk since the
-        // 2026-11-28 format switch is the UPSTREAM ggml layout (QK=64,
-        // 18 B/block, value=(code-1)*d), which this packer would silently
-        // misparse -- wrong numerics with no error. Until the GPU Q2 kernels
-        // are retargeted (recorded follow-up; native-Q2 Bonsai 2 27B VRAM
-        // depends on it), decline the packed upload so the caller falls
-        // through to the exact f32-dequant path.
+        Self::upload_q2_bytes(stream, device_weights_q2, name, bytes, n, k)?;
+        Ok(true)
+    }
+
+    /// Pack raw GGUF upstream-Q2_0 block bytes (18 per block) into the GPU's
+    /// 5-u32-per-block layout and upload.
+    fn upload_q2_bytes(
+        stream: &std::sync::Arc<cuda_core::Stream>,
+        device_weights_q2: &mut HashMap<String, DeviceWeightQ2>,
+        name: &str,
+        bytes: &[u8],
+        n: usize,
+        k: usize,
+    ) -> Result<(), tempura_kernels::KernelError> {
+        use tempura_kernels::gpu_block_layout::{
+            Q2_0_BLOCK_BYTES, Q2_0_PACKED_U32S, Q2_0_QK,
+        };
         debug_assert!(
-            Q2_0_QK == 128,
-            "the packed GPU Q2 path parses the dropped gen-1 layout; \
-             retarget the kernels before re-enabling (k={k}, tensor {name}, \
-             {} bytes)",
-            bytes.len()
+            k % Q2_0_QK == 0,
+            "k={k} must be a multiple of Q2_0_QK={Q2_0_QK}"
         );
-        let _ = (stream, device_weights_q2, n, k);
-        Ok(false)
+        let k_blocks = k / Q2_0_QK;
+        let total_u32s = n * k_blocks * Q2_0_PACKED_U32S;
+        let mut packed: Vec<u32> = Vec::with_capacity(total_u32s);
+
+        for row in 0..n {
+            for blk in 0..k_blocks {
+                let off = (row * k_blocks + blk) * Q2_0_BLOCK_BYTES;
+                let block = &bytes[off..off + Q2_0_BLOCK_BYTES];
+                let d_bits = u16::from_le_bytes([block[0], block[1]]);
+                packed.push(f16_bits_to_f32_inline(d_bits).to_bits());
+                // Slots 1..5: the 16 qs bytes as 4 LE u32 words. The on-disk
+                // 2-bit code layout (byte b holds elements 4b..4b+3 at bits
+                // 2j) makes the LE u32 read EXACTLY the kernel's
+                // word/bit-pair indexing -- no repacking needed.
+                for w in 0..4usize {
+                    packed.push(
+                        (block[2 + w * 4] as u32)
+                            | ((block[3 + w * 4] as u32) << 8)
+                            | ((block[4 + w * 4] as u32) << 16)
+                            | ((block[5 + w * 4] as u32) << 24),
+                    );
+                }
+            }
+        }
+        debug_assert_eq!(packed.len(), total_u32s);
+
+        let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(packed))
+            .sync_on(stream)
+            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+            .reshape(&[total_u32s])
+            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+            .into();
+
+        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+            eprintln!(
+                "[upload] q2_0 {name}: n={n} k_blocks={k_blocks} bytes={}",
+                total_u32s * 4
+            );
+        }
+        device_weights_q2.insert(
+            name.to_string(),
+            DeviceWeightQ2 {
+                tensor,
+                n,
+                k_blocks,
+            },
+        );
+        Ok(())
     }
 
     /// Upload a Q6_K weight in packed GPU format (no f32 dequantization).
@@ -8569,7 +8638,45 @@ impl CutileGpuModel {
                 }
             }
 
-            // Q2_0 prefill: reconstruct f32 from packed GPU format.
+            // Q2_0 prefill: NATIVE rows kernel (per-row bit-identical to the
+            // decode GEMV; the packed weights stay L1/L2-hot across the row
+            // loop). Activation row pitch: rank-2 [m, stride] tensors carry
+            // it in the shape; rank-1 flat tensors are exactly m rows of
+            // size/m (the hybrid normed2/silu_padded layout). Falls through
+            // to the host-dequant reconstruct when the oxide rows entry is
+            // absent or the pitch inference does not hold.
+            if m > 1 {
+                if let Some(dw) = self.device_weights_q2.get(weight_name) {
+                    let k = dw.k_blocks * Q2_0_QK;
+                    let native = || -> Option<Arc<Tensor<f32>>> {
+                        let oxide = self.oxide_q2_gemv.as_ref()?;
+                        if !oxide.has_rows() {
+                            return None;
+                        }
+                        let shape = a.shape();
+                        let stride = if shape.len() == 2 && shape[0] as usize == m {
+                            shape[1] as usize
+                        } else if a.size() % m == 0 {
+                            a.size() / m
+                        } else {
+                            return None;
+                        };
+                        if stride < k || a.size() < m * stride {
+                            return None;
+                        }
+                        Some(
+                            oxide
+                                .forward_rows_d2d(a, &dw.tensor, dw.n, dw.k_blocks, m, stride)
+                                .ok()?,
+                        )
+                    };
+                    if let Some(out) = native() {
+                        return out;
+                    }
+                }
+            }
+
+            // Q2_0 prefill fallback: reconstruct f32 from packed GPU format.
             if let Some(dw) = self.device_weights_q2.get(weight_name) {
                 let k = dw.k_blocks * Q2_0_QK;
                 let packed_host: Vec<u32> = Arc::clone(&dw.tensor)
@@ -8582,7 +8689,7 @@ impl CutileGpuModel {
                         let base = (n * dw.k_blocks + blk) * Q2_0_PACKED_U32S;
                         let scale = f32::from_bits(packed_host[base]);
                         let k_base = blk * Q2_0_QK;
-                        for word in 0..8usize {
+                        for word in 0..4usize {
                             let word_data = packed_host[base + 1 + word];
                             for bit_pair in 0..16usize {
                                 let q = ((word_data >> (bit_pair * 2)) & 3) as i32 - 1;
@@ -12768,20 +12875,13 @@ impl CutileGpuModel {
                 )
                 .expect("forward_hybrid: post-attention RMSNorm failed");
 
-            // m==1 routes through the prefill-class GEMM: the m=1
-            // coalesced-GEMV path is the standing decode suspect (the
-            // lm_head needed the same treatment; see the bisect note there).
+            // All FFN GEMMs route through gemm_any_d2d_slot: with the native
+            // Q2_0 upload active the Bonsai FFN/lm_head weights live in
+            // device_weights_q2 (the m=1 oxide GEMV + the m>1 rows kernel;
+            // per-row bit-identical). The f32 bisect route
+            // (TEMPURA_NO_Q2_GPU=1) falls through to the exact f32 paths.
             let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str| -> Arc<Tensor<f32>> {
-                if seq_len == 1 {
-                    let a2: Arc<Tensor<f32>> = a
-                        .clone()
-                        .reshape(&[1, self.h_pad])
-                        .expect("forward_hybrid: ffn operand reshape")
-                        .into();
-                    self.gemm_d2d(&a2, name, 1)
-                } else {
-                    self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
-                }
+                self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
             };
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
@@ -12825,21 +12925,12 @@ impl CutileGpuModel {
             // (free reshape when inter is a power of two).
             let silu_padded =
                 self.pad_rows_device(&silu_dev, inter, self.inter_pad, seq_len, &self.down_pad_scratch);
-            let down_dev = if seq_len == 1 {
-                let a2: Arc<Tensor<f32>> = silu_padded
-                    .clone()
-                    .reshape(&[1, self.inter_pad])
-                    .expect("forward_hybrid: down operand reshape")
-                    .into();
-                self.gemm_d2d(&a2, &format!("{prefix}.mlp.down_proj.weight"), 1)
-            } else {
-                self.gemm_any_d2d_slot(
-                    &silu_padded,
-                    &format!("{prefix}.mlp.down_proj.weight"),
-                    seq_len,
-                    SLOT_DOWN,
-                )
-            };
+            let down_dev = self.gemm_any_d2d_slot(
+                &silu_padded,
+                &format!("{prefix}.mlp.down_proj.weight"),
+                seq_len,
+                SLOT_DOWN,
+            );
 
             // -- residual add (host) ------------------------------------------
             let down_host = self.download_device_tensor(&down_dev);
@@ -12926,16 +13017,13 @@ impl CutileGpuModel {
             .reshape(&[self.h_pad])
             .expect("forward_hybrid: final-norm flatten")
             .into();
-        // The lm_head runs through the prefill-class GEMM even at m=1: the
-        // m=1 coalesced-GEMV path misread the (pre-fix) transform view
-        // (Bonsai 4B probe, 2026-11-29) -- the GEMM is the validated route.
+        // The lm_head routes through gemm_any_d2d_slot like the FFN: the
+        // native Q2_0 lm_head (Bonsai) dispatches the m=1 oxide GEMV on the
+        // packed weights; the f32 route keeps the prefill-class GEMM
+        // (gemm_d2d_slot's m=1 coalesced GEMV was the standing decode
+        // suspect -- the Bonsai 4B probe, 2026-11-29).
         let logits_dev = {
-            let a2: Arc<Tensor<f32>> = normed_last
-                .clone()
-                .reshape(&[1, self.h_pad])
-                .expect("forward_hybrid: lm_head operand reshape")
-                .into();
-            self.gemm_d2d(&a2, "lm_head.weight", 1)
+            self.gemm_any_d2d_slot(&normed_last, "lm_head.weight", 1, SLOT_LOGITS)
         };
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
