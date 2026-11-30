@@ -7597,7 +7597,7 @@ where
                                 inter,
                                 h,
                             );
-                            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+                            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                                 use std::io::Write;
                                 let mut wr = |name: &str, d: &[f32]| {
                                     let mut f = std::fs::File::create(format!("/tmp/ffndmp_cpu_{name}.bin")).unwrap();
@@ -7749,7 +7749,7 @@ where
                                         );
                                     }
                                 }
-                                if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+                                if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                                     use std::io::Write;
                                     let mut wr = |name: &str, d: &[f32]| {
                                         let mut f = std::fs::File::create(format!("/tmp/ffndmp_cpu_{name}.bin")).unwrap();
@@ -7967,7 +7967,7 @@ where
                                 inter,
                             );
                         }
-                        if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+                        if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                             use std::io::Write;
                             let mut f = std::fs::File::create("/tmp/ffndmp_cpu_down.bin").unwrap();
                             for &v in &down_out[..seq_len * h] {

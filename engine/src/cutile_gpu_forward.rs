@@ -10172,7 +10172,7 @@ impl CutileGpuModel {
                     self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
                 }
             };
-            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
                     let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
@@ -10186,7 +10186,7 @@ impl CutileGpuModel {
             }
             let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
             let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
-            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
                     let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
@@ -10232,7 +10232,7 @@ impl CutileGpuModel {
 
             // -- residual add (host) ------------------------------------------
             let down_host = self.download_device_tensor(&down_dev);
-            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
                     let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
