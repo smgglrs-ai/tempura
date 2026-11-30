@@ -1336,11 +1336,11 @@ struct HybridAttnState {
     q_cols: Vec<usize>,
     /// Partial-rope scratches (dedicated per tensor class: the partial
     /// tables are rope_half-wide, never share with a full-width caller).
-    rope_q: RopeScratch,
-    rope_k: RopeScratch,
+    rope_q: RefCell<RopeScratch>,
+    rope_k: RefCell<RopeScratch>,
     /// Per-head Q/K RMSNorm (head_dim-wide rows).
-    qnorm: RmsnormScratch,
-    knorm: RmsnormScratch,
+    qnorm: RefCell<RmsnormScratch>,
+    knorm: RefCell<RmsnormScratch>,
     /// Fused-q split outputs (pooled).
     qgate_q: RefCell<Option<Arc<Tensor<f32>>>>,
     qgate_g: RefCell<Option<Arc<Tensor<f32>>>>,
@@ -2889,10 +2889,10 @@ impl CutileGpuModel {
         );
         Ok(Some(HybridAttnState {
             q_cols,
-            rope_q: RopeScratch::new(stream, 1, head_dim)?,
-            rope_k: RopeScratch::new(stream, 1, head_dim)?,
-            qnorm: RmsnormScratch::new(stream, 1, head_dim)?,
-            knorm: RmsnormScratch::new(stream, 1, head_dim)?,
+            rope_q: RefCell::new(RopeScratch::new(stream, 1, head_dim)?),
+            rope_k: RefCell::new(RopeScratch::new(stream, 1, head_dim)?),
+            qnorm: RefCell::new(RmsnormScratch::new(stream, 1, head_dim)?),
+            knorm: RefCell::new(RmsnormScratch::new(stream, 1, head_dim)?),
             qgate_q: RefCell::new(None),
             qgate_g: RefCell::new(None),
             sigmoid_out: RefCell::new(None),
