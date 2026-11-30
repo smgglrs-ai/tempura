@@ -2250,6 +2250,31 @@ composition-invariance note); not measured here.
 
 ## Latest session status
 
+**STATUS 2026-11-30c (cutile test fix — the `test_spec_row_views_share_run_and_drop_clean`
+KV-pool "regression" was a TEST-SIZING bug from birth, not a gemma-4 code
+regression; fixed + all gates green, pushed to main 6b6df2f):**
+
+- (1) ROOT CAUSE: the test allocated an 8-page `GpuKvPagePool` but
+  `CutileKvCache::new_pooled(initial_tokens=4)` asks for
+  `need_pages.max(need_pages + 16)` = 17 pages (the +16-page/256-token
+  growth headroom from 60fc67e) → `alloc_pages` returned None → panic
+  "KV pool exhausted" at the unwrap. The test was born broken in d64cb74
+  (Nov 22, spec-decode serving round): for the non-gemma4 `tiny_test`
+  config the 8826846 merge's `effective_dims` returns the SAME
+  (num_layers, kv_dim), so the gemma-4 merge changed nothing on this
+  path — the cutile-gated unit suite simply had not been run between
+  d64cb74 and the gemma-4 round. The spec_row_views run/drop
+  bookkeeping itself is sound (views: run_pages=0, pool=None, shared
+  base_page — all asserted and passing).
+- (2) FIX (test-only, engine/src/cutile_kv_cache.rs): size the pool as
+  `pages_for_tokens(4) + 16 + 8` so it holds the headroom + margin.
+  No production code touched → no kv-swap battery needed.
+- (3) GATES (all green): fishtank `cargo test -p tempura-engine
+  --features cutile` 272 passed / 0 failed (the test itself now
+  passes); fishtank `cargo test -p tempura-kernels --features cutile`
+  616+5 passed; laptop `cargo test --workspace --exclude
+  tempura-bench-gpu` 0 failures.
+
 ## Latest session status
 
 **STATUS 2026-11-30b (gdn-gpu round 4 — merge-regression caught and fixed,
