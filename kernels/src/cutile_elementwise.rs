@@ -1258,6 +1258,10 @@ impl CutileElementwise {
             )));
         }
         let n = m * heads * head_dim;
+        let fused: Arc<Tensor<f32>> = fused
+            .reshape(&[fused.size()])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            .into();
         let take = |scratch: &mut Option<Arc<Tensor<f32>>>| -> Tensor<f32> {
             match scratch.take().and_then(|arc| Arc::try_unwrap(arc).ok()) {
                 Some(t) if t.size() == n => t,
