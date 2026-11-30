@@ -724,10 +724,24 @@ does not (2526e85 lacks the hd fields under --features cutile).
       reduction order, BR=8 is +1% but a sum-order class change, opt-in
       TEMPURA_PAGED_BR). MEASURED WASHES: lm_head via q6k mmq at m=1
       (TEMPURA_LM_HEAD_MMQ=1) and the q6k kpar variant bisect
-      (TEMPURA_Q6K_KPAR=db|mbar|kpar -- db stays). Remaining gap vs the
-      current checkout (0.82x at 8263): attention 0.63 ms (needs an mma
-      FA behind the paged interface), Q4K 0.55 (llama fuses GLU into
-      the mmq epilogue), lm_head 0.15, rope 0.09, host ~5%. NOTE: an
+      (TEMPURA_Q6K_KPAR=db|mbar|kpar -- db stays).
+      2026-11-30 (branch prefill-fa): TENSOR-CORE PAGED PREFILL
+      ATTENTION -- cutile_flash_attn_heads_paged_tc (f16 operands, f32
+      acc, llama's flash_attn_ext_f16 class) behind the unchanged paged
+      interface; BR=64 (TEMPURA_PAGED_TC_BR sweep 16/32/64/128 =
+      8463/8560/8789/8272 tok/s pp128), TEMPURA_NO_TC_ATTN=1 bisects
+      (reproduces the f32 fingerprint 170508846785615 exactly).
+      Exact-mode prefill 7335 -> 8777-8789 tok/s pp128 on the current
+      host state (+20%; attention was the dominant mapped delta at
+      0.63 ms/step).  Gates: bench-decode-ops 3b-tc class-band arm
+      (max_abs 1.4e-4 vs CPU f32, gate 5e-3) + bitwise determinism,
+      MMLU 97.6% agreement (f32 path 96.8% = baseline), pooled ppl
+      1.0010x, 0 NaN; new prefill fingerprint 170463358745979 det=OK.
+      Wired on the standard forward() f32-pool arm only (gemma-4/MLA
+      keep the f32 kernel -- the TC kernel carries the window param,
+      routing them is open work).  Remaining gap vs the current
+      checkout: Q4K GLU-fused mmq epilogue (0.55 ms), lm_head 0.15,
+      rope 0.09, host ~5%. NOTE: an
       unexplained environmental fingerprint/speed shift on fishtank
       (Nov 28 afternoon: pp128 fp 170452491303490 -> 170508846785615,
       ~7330 tok/s on the SAME tree; decode unchanged; ALL quality gates
