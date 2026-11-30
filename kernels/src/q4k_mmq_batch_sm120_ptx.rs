@@ -70,8 +70,54 @@ pub const ENTRY_H2_J128: &str = "q4k_mmq_batch_sm120_h2_j128";
 /// Split-reduce entry (same module): out[i] = sum_s partials[s][i], s in
 /// fixed order 0..splits-1 (deterministic combine for grid.z k-splits).
 pub const ENTRY_REDUCE: &str = "q4k_mmq_split_reduce";
+/// GLU-fused entries (2026-11-30, the last mapped prefill delta): gate and
+/// up share the SAME activation, so one CTA computes BOTH matrices (the
+/// activation side -- B fragments, a_qs/a_ds staging, the Q8_1 quantize --
+/// is staged once) and applies silu(gate)*up in the writeback epilogue.
+/// The separate silu_mul pass (and the gate/up HBM round-trips) disappear.
+/// Two aspects:
+///   - j64: every thread accumulates BOTH matrices (2x J/2 f32 accs; at
+///     J=64 that is 64 accs/thread -- the same budget as the unfused J=128).
+///   - j128: warp-split -- warps 0-3 own gate, warps 4-7 own up (the same
+///     per-thread register budget as the unfused J=128); the writeback
+///     exchanges the gate accumulators through a 2 KiB smem tile (NOT L2:
+///     the 2026-10-29 MXFP4 epilogue-read fusion died on scattered
+///     cross-CTA HBM reads; here the partner value comes from a sibling
+///     warp's registers via coalesced smem).
+/// Numerics: the gate and up accumulators individually keep the exact
+/// unfused op sequence and (kb, g, jt) order; silu-mul is applied to the
+/// same f32 values with the cutile silu_mul op sequence (ex2.approx exp,
+/// div.rn reciprocal -- probe-gated BITWISE vs the unfused pair).
+/// k-split composes: splits > 1 writes gate/up partials to SEPARATE
+/// buffers and the fused `q4k_mmq_glu_split_reduce` applies silu-mul after
+/// the fixed-order ascending-z combine (bit-identical to the unfused
+/// split + silu_mul sequence).
+pub const ENTRY_GLU_J64: &str = "q4k_mmq_glu_batch_sm120_j64";
+pub const ENTRY_GLU_J128: &str = "q4k_mmq_glu_batch_sm120_j128";
+pub const ENTRY_GLU_REDUCE: &str = "q4k_mmq_glu_split_reduce";
 /// Dynamic shared memory: the J=32 staging buffer (padded strides).
 pub const DYNAMIC_SMEM: usize = 32768;
+/// GLU smem layout (bytes): two weight regions + the SHARED activation
+/// regions + (j128 only, allocated unconditionally for layout uniformity)
+/// the 2 KiB writeback exchange tile.
+pub const GLU_BUF_W_QS_G: u32 = 0;
+pub const GLU_BUF_W_DM_G: u32 = 18432;
+pub const GLU_BUF_W_QS_U: u32 = 23040;
+pub const GLU_BUF_W_DM_U: u32 = 41472;
+pub const GLU_BUF_A_QS: u32 = 46080;
+pub const GLU_EXCHANGE: usize = 2048;
+
+/// (total smem bytes, a_ds offset) for a GLU J variant.
+pub fn glu_geometry(j: usize) -> (usize, u32) {
+    assert!(j == 64 || j == 128, "GLU J must be 64/128; got {j}");
+    let a_ds = GLU_BUF_A_QS + (j * 272) as u32;
+    (GLU_BUF_A_QS as usize + j * 304 + GLU_EXCHANGE, a_ds)
+}
+
+/// Dynamic smem bytes for a GLU J variant.
+pub fn glu_dynamic_smem(j: usize) -> usize {
+    glu_geometry(j).0
+}
 /// Buffer layout offsets (bytes) -- the J-independent weight regions.
 pub const BUF_W_QS: u32 = 0;
 pub const BUF_W_DM: u32 = 18432;
@@ -272,10 +318,11 @@ const JT_BODY_H2: &str = r#"
         add.f32 %f{ACC3}, %f{ACC3}, %f219;
 "#;
 
-/// cp.async staging of k-block `%r21` into the buffer at base `%r28`.
-/// AQITER = a_qs words per thread (J/4); the ds section is appended per-J
-/// by `stage_ds` (g-major layout with a J-dependent group stride).
-const STAGE_BODY: &str = r#"
+/// cp.async staging of the k-block's WEIGHT words (w_qs raw nibbles) into
+/// the buffer at base `%r28`, region `BUF_W_QS`. Thread t handles words
+/// t + i*256 (16 each). Split out of the historical STAGE_BODY so the GLU
+/// entries can stage TWO weight regions + ONE activation set.
+const STAGE_W: &str = r#"
         // ---- w_qs raw words: thread t handles words t + i*256 (16 each)
         mov.u32 %r95, 0;
 STAGE_W_LOOP:
@@ -304,7 +351,12 @@ STAGE_W_LOOP:
         add.u32 %r95, %r95, 1;
         bra STAGE_W_LOOP;
 STAGE_W_DONE:
+"#;
 
+/// cp.async staging of the k-block's ACTIVATION words (a_qs) into the
+/// buffer at base `%r28`, region `BUF_A_QS`. AQITER = a_qs words per
+/// thread (J/4).
+const STAGE_A: &str = r#"
         // ---- a_qs words: thread t handles words t + i*256 (J/4 each)
         mov.u32 %r95, 0;
 STAGE_A_LOOP:
@@ -528,7 +580,10 @@ fn build_module() -> String {
     m.push_str(&build_entry(ENTRY_J128, JT_BODY, "", 16, 128));
     m.push_str(&build_entry(ENTRY_FFMA_J128, JT_BODY_FFMA, "", 16, 128));
     m.push_str(&build_entry(ENTRY_H2_J128, JT_BODY_H2, G_EXTRA_H2, 24, 128));
+    m.push_str(&build_glu_entry(ENTRY_GLU_J64, 64, false));
+    m.push_str(&build_glu_entry(ENTRY_GLU_J128, 128, true));
     m.push_str(SPLIT_REDUCE);
+    m.push_str(GLU_REDUCE);
     m
 }
 
@@ -630,7 +685,7 @@ fn build_entry(entry: &str, jt_body: &str, g_extra: &str, h_regs: usize, j: usiz
                 ));
             }
         }
-        let stage = STAGE_BODY
+        let stage = format!("{STAGE_W}{STAGE_A}")
             .replace("AQITER", &format!("{}", j / 4))
             .to_string();
         format!(
@@ -840,6 +895,689 @@ KB_DONE:
 
 use std::sync::OnceLock;
 
+/// SiLU(g) * u applied to register values, matching the cutile
+/// `silu_mul_device_scratch` op sequence (the bit-identity target of the
+/// fused path): cutile's default `exp` is approx-class (ex2.approx after
+/// the log2e product -- see the silu precision probe in
+/// cutile_elementwise.rs) and its default f32 division is
+/// `cuda_tile.divf` with NearestEven rounding (div.rn.f32).
+/// Placeholders: {G} gate value, {U} up value, {T*} scratch regs.
+const GLU_SILU: &str = r#"
+        mul.f32 {T0}, {G}, 0fBFB8AA3B;      // -g * log2(e)
+        ex2.approx.f32 {T1}, {T0};          // exp(-g)
+        add.f32 {T1}, {T1}, 0f3F800000;     // 1 + exp(-g)
+        div.rn.f32 {T2}, {T3}, {T1};        // 1 / denom  ({T3} holds 1.0)
+        mul.f32 {T4}, {G}, {T2};            // silu(g)
+        mul.f32 {OUT}, {T4}, {U};           // silu(g) * u
+"#;
+
+/// Build one GLU-fused `.visible .entry`. `warp_split` selects the J=128
+/// aspect (warps 0-3 = gate, 4-7 = up, register budget identical to the
+/// unfused J=128; the writeback exchanges the gate accumulators through
+/// the 2 KiB smem tile). Otherwise (J=64) every thread accumulates both
+/// matrices (64 f32 accs/thread, the unfused-J=128 budget).
+///
+/// Register conventions are inherited from `build_entry`'s templates
+/// (STAGE_W/STAGE_A/stage_ds/WDM_LOAD/WDM_BODY/JT_BODY): %rd0 weights,
+/// %rd1/%rd2 activations, %rd3 out, %r1 k_blocks, %r2 n, %r4 n_base,
+/// %r5 tid, %r6 m, %r47 splits, %rd31 the grid.z partial offset. GLU adds:
+/// %rd14 up weights, %rd15 gate partials, %rd16 up partials, %f34-%f37 the
+/// up ax/ay (j64), %r74-%r77 the up A-fragments (j64), %p20/%r250/%r251/
+/// %rd20/%rd21 the warp-half selects (j128).
+fn build_glu_entry(entry: &str, j: usize, warp_split: bool) -> String {
+    let (smem_bytes, buf_a_ds) = glu_geometry(j);
+    let exch_off = smem_bytes - GLU_EXCHANGE;
+    let jt_count = j / 8;
+    let acc_count = j / 2; // per matrix
+    let acc_gate = 40; // f40.. f(40+acc_count-1)
+    let acc_up = 40 + acc_count;
+
+    // ---- staging: BOTH weight regions + ONE activation set -------------
+    let stage_w_gate = STAGE_W.replace("BUF_W_QS", &GLU_BUF_W_QS_G.to_string());
+    let stage_w_up = STAGE_W
+        .replace("%rd0", "%rd14")
+        .replace("BUF_W_QS", &GLU_BUF_W_QS_U.to_string());
+    let stage_a = STAGE_A
+        .replace("AQITER", &format!("{}", j / 4))
+        .replace("BUF_A_QS", &GLU_BUF_A_QS.to_string())
+        .to_string();
+
+    // ---- w_dm computation (f16 scale pre-extraction) --------------------
+    // j64: run for BOTH matrices (sequential, register reuse safe).
+    // j128 warp-split: ONE run, on this thread's matrix (bases selected).
+    let (wdm_gate, wdm_up) = if warp_split {
+        let load = WDM_LOAD.replace("%rd0", "%rd20");
+        let body = WDM_BODY
+            .replace("BUF_W_DM", "%r250")
+            .to_string();
+        (format!("{load}{body}"), String::new())
+    } else {
+        let gate = format!(
+            "{WDM_LOAD}{}",
+            WDM_BODY.replace("BUF_W_DM", &GLU_BUF_W_DM_G.to_string())
+        );
+        let up = format!(
+            "{}{}",
+            WDM_LOAD.replace("%rd0", "%rd14"),
+            WDM_BODY.replace("BUF_W_DM", &GLU_BUF_W_DM_U.to_string())
+        );
+        (gate, up)
+    };
+
+    // ---- G_LOOP compute section -----------------------------------------
+    let g_setup = r#"
+    mov.u32 %r29, 0;                       // buffer base (dyn smem)
+    shl.b32 %r60, %r8, 2;                  // goff = tid4*4
+    mov.u32 %r25, 0;                       // g
+G_LOOP:
+    setp.ge.u32 %p16, %r25, 8;
+    @%p16 bra G_DONE;
+
+    // A fragments: raw weight words, nibble planes unpacked here.
+    shr.u32 %r26, %r25, 1;                 // j = g>>1
+    shl.b32 %r27, %r26, 5;                 // j*32 bytes
+    add.u32 %r233, %r29, %r11;             // buf + neuron_rel*144
+    add.u32 %r233, %r233, %r27;
+    add.u32 %r233, %r233, %r239;           // + tid4*4
+"#;
+    let (a_frags, plane, dm_loads, jt_bodies) = if warp_split {
+        let a_frags = r#"
+    add.u32 %r233, %r233, %r251;           // this thread's matrix region
+    ld.shared.b32 %r235, [%r233];
+    ld.shared.b32 %r236, [%r233 + 1152];   // neuron+8 row (8*144)
+    ld.shared.b32 %r237, [%r233 + 16];
+    ld.shared.b32 %r238, [%r233 + 1168];
+    and.b32 %r234, %r25, 1;
+    setp.eq.u32 %p17, %r234, 0;
+    mov.u32 %r99, 0x0F0F0F0F;
+    @%p17 bra PLANE_LO;
+    shr.u32 %r70, %r235, 4; and.b32 %r70, %r70, %r99;
+    shr.u32 %r71, %r236, 4; and.b32 %r71, %r71, %r99;
+    shr.u32 %r72, %r237, 4; and.b32 %r72, %r72, %r99;
+    shr.u32 %r73, %r238, 4; and.b32 %r73, %r73, %r99;
+    bra PLANE_DONE;
+PLANE_LO:
+    and.b32 %r70, %r235, %r99;
+    and.b32 %r71, %r236, %r99;
+    and.b32 %r72, %r237, %r99;
+    and.b32 %r73, %r238, %r99;
+PLANE_DONE:
+"#;
+        let dm = r#"
+    add.u32 %r121, %r29, %r13;             // buf + neuron_rel*36
+    shl.b32 %r120, %r25, 2;                // g*4
+    add.u32 %r121, %r121, %r120;
+    add.u32 %r121, %r121, %r250;           // this thread's w_dm region
+    ld.shared.b32 %r122, [%r121];          // (ax_lo, ay_lo) half2
+    ld.shared.b32 %r123, [%r121 + 288];    // (ax_hi, ay_hi) (8*36)
+    mov.b32 {{%h7, %h8}}, %r122;
+    mov.b32 {{%h9, %h14}}, %r123;
+    cvt.f32.f16 %f30, %h7;                 // ax_lo
+    cvt.f32.f16 %f32, %h8;                 // ay_lo
+    cvt.f32.f16 %f31, %h9;                 // ax_hi
+    cvt.f32.f16 %f33, %h14;                // ay_hi
+"#;
+        let mut jt = String::new();
+        for jt_i in 0..jt_count {
+            jt.push_str(
+                &JT_BODY
+                    .replace("JT2048", &format!("{}", jt_i * 2176))
+                    .replace("JT32", &format!("{}", jt_i * 32))
+                    .replace("DSGSHIFT", &format!("{}", log2(j * 4)))
+                    .replace("{ACC0}", &format!("{}", acc_gate + jt_i * 4))
+                    .replace("{ACC1}", &format!("{}", acc_gate + jt_i * 4 + 1))
+                    .replace("{ACC2}", &format!("{}", acc_gate + jt_i * 4 + 2))
+                    .replace("{ACC3}", &format!("{}", acc_gate + jt_i * 4 + 3)),
+            );
+        }
+        (a_frags.to_string(), String::new(), dm.to_string(), jt)
+    } else {
+        // j64 double-accumulator: gate + up A-fragments, gate + up dm.
+        let a_frags = r#"
+    ld.shared.b32 %r235, [%r233];
+    ld.shared.b32 %r236, [%r233 + 1152];   // neuron+8 row (8*144)
+    ld.shared.b32 %r237, [%r233 + 16];
+    ld.shared.b32 %r238, [%r233 + 1168];
+    ld.shared.b32 %r245, [%r233 + UWQS];   // up region (+23040)
+    ld.shared.b32 %r246, [%r233 + 24192];
+    ld.shared.b32 %r247, [%r233 + 23056];
+    ld.shared.b32 %r248, [%r233 + 24208];
+    and.b32 %r234, %r25, 1;
+    setp.eq.u32 %p17, %r234, 0;
+    mov.u32 %r99, 0x0F0F0F0F;
+    @%p17 bra PLANE_LO;
+    shr.u32 %r70, %r235, 4; and.b32 %r70, %r70, %r99;
+    shr.u32 %r71, %r236, 4; and.b32 %r71, %r71, %r99;
+    shr.u32 %r72, %r237, 4; and.b32 %r72, %r72, %r99;
+    shr.u32 %r73, %r238, 4; and.b32 %r73, %r73, %r99;
+    shr.u32 %r74, %r245, 4; and.b32 %r74, %r74, %r99;
+    shr.u32 %r75, %r246, 4; and.b32 %r75, %r75, %r99;
+    shr.u32 %r76, %r247, 4; and.b32 %r76, %r76, %r99;
+    shr.u32 %r77, %r248, 4; and.b32 %r77, %r77, %r99;
+    bra PLANE_DONE;
+PLANE_LO:
+    and.b32 %r70, %r235, %r99;
+    and.b32 %r71, %r236, %r99;
+    and.b32 %r72, %r237, %r99;
+    and.b32 %r73, %r238, %r99;
+    and.b32 %r74, %r245, %r99;
+    and.b32 %r75, %r246, %r99;
+    and.b32 %r76, %r247, %r99;
+    and.b32 %r77, %r248, %r99;
+PLANE_DONE:
+"#
+        .replace("UWQS", &GLU_BUF_W_QS_U.to_string());
+        let dm = r#"
+    add.u32 %r121, %r29, %r13;             // buf + neuron_rel*36
+    shl.b32 %r120, %r25, 2;                // g*4
+    add.u32 %r121, %r121, %r120;
+    add.u32 %r121, %r121, GDMG;
+    ld.shared.b32 %r122, [%r121];          // (ax_lo, ay_lo) half2
+    ld.shared.b32 %r123, [%r121 + 288];    // (ax_hi, ay_hi) (8*36)
+    mov.b32 {{%h7, %h8}}, %r122;
+    mov.b32 {{%h9, %h14}}, %r123;
+    cvt.f32.f16 %f30, %h7;                 // ax_lo (gate)
+    cvt.f32.f16 %f32, %h8;                 // ay_lo (gate)
+    cvt.f32.f16 %f31, %h9;                 // ax_hi (gate)
+    cvt.f32.f16 %f33, %h14;                // ay_hi (gate)
+    add.u32 %r124, %r121, GDMU;
+    ld.shared.b32 %r125, [%r124];          // (ax_lo, ay_lo) half2 (up)
+    ld.shared.b32 %r126, [%r124 + 288];
+    mov.b32 {{%h20, %h21}}, %r125;
+    mov.b32 {{%h22, %h23}}, %r126;
+    cvt.f32.f16 %f34, %h20;                // ax_lo (up)
+    cvt.f32.f16 %f36, %h21;                // ay_lo (up)
+    cvt.f32.f16 %f35, %h22;                // ax_hi (up)
+    cvt.f32.f16 %f37, %h23;                // ay_hi (up)
+"#
+        .replace("GDMG", &GLU_BUF_W_DM_G.to_string())
+        .replace("GDMU", &(GLU_BUF_W_DM_U - GLU_BUF_W_DM_G).to_string());
+        // jt bodies: one per tile, gate mma + up mma on SHARED B/ds.
+        let mut jt = String::new();
+        for jt_i in 0..jt_count {
+            jt.push_str(
+                &GLU_JT_BODY
+                    .replace("JT2048", &format!("{}", jt_i * 2176))
+                    .replace("JT32", &format!("{}", jt_i * 32))
+                    .replace("DSGSHIFT", &format!("{}", log2(j * 4)))
+                    .replace("{ACCG0}", &format!("{}", acc_gate + jt_i * 4))
+                    .replace("{ACCG1}", &format!("{}", acc_gate + jt_i * 4 + 1))
+                    .replace("{ACCG2}", &format!("{}", acc_gate + jt_i * 4 + 2))
+                    .replace("{ACCG3}", &format!("{}", acc_gate + jt_i * 4 + 3))
+                    .replace("{ACCU0}", &format!("{}", acc_up + jt_i * 4))
+                    .replace("{ACCU1}", &format!("{}", acc_up + jt_i * 4 + 1))
+                    .replace("{ACCU2}", &format!("{}", acc_up + jt_i * 4 + 2))
+                    .replace("{ACCU3}", &format!("{}", acc_up + jt_i * 4 + 3)),
+            );
+        }
+        (a_frags, String::new(), dm, jt)
+    };
+
+    // ---- accumulators ----------------------------------------------------
+    let acc_total = if warp_split { acc_count } else { acc_count * 2 };
+    let mut acc_zero = String::new();
+    for i in 0..acc_total {
+        acc_zero.push_str(&format!("    mov.f32 %f{}, 0f00000000;\n", 40 + i));
+    }
+
+    // ---- warp-half selects (j128) ----------------------------------------
+    let half_select = if warp_split {
+        r#"
+    // warp half: warps 0-3 = gate, 4-7 = up. %r250/%r251 select this
+    // thread's smem regions, %rd20 its weight pointer, %rd21 its partials
+    // pointer (splits > 1).
+    setp.ge.u32 %p20, %r7, 4;
+    mov.u32 %r250, GDMGS;
+    mov.u32 %r251, 0;
+    @%p20 mov.u32 %r250, GDMUS;
+    @%p20 mov.u32 %r251, UWQSS;
+    mov.b64 %rd20, %rd0;
+    @%p20 mov.b64 %rd20, %rd14;
+    mov.b64 %rd21, %rd15;
+    @%p20 mov.b64 %rd21, %rd16;
+"#
+        .replace("GDMGS", &GLU_BUF_W_DM_G.to_string())
+        .replace("GDMUS", &GLU_BUF_W_DM_U.to_string())
+        .replace("UWQSS", &GLU_BUF_W_QS_U.to_string())
+    } else {
+        String::new()
+    };
+
+    // ---- writeback ---------------------------------------------------------
+    let wb = build_glu_writeback(j, warp_split, acc_gate, acc_up, exch_off);
+
+    format!(
+        r#"
+// GLU-fused J = {j} ({aspect}): {smem_bytes} bytes dynamic smem.
+// Grid (n/128, ceil(m/{j}), splits), block (256,1,1).
+.visible .entry {entry}(
+    .param .u64 param_gate_w,
+    .param .u64 param_up_w,
+    .param .u64 param_act_qs,
+    .param .u64 param_act_ds,
+    .param .u64 param_out,
+    .param .u32 param_n,
+    .param .u32 param_k_blocks,
+    .param .u32 param_m,
+    .param .u32 param_splits,
+    .param .u64 param_pg,
+    .param .u64 param_pu
+)
+{{
+    .reg .u32  %r<340>;
+    .reg .u64  %rd<40>;
+    .reg .f32  %f<290>;
+    .reg .pred %p<36>;
+    .reg .b16  %h<28>;
+
+    ld.param.u64 %rd0, [param_gate_w];
+    ld.param.u64 %rd14, [param_up_w];
+    ld.param.u64 %rd1, [param_act_qs];
+    ld.param.u64 %rd2, [param_act_ds];
+    ld.param.u64 %rd3, [param_out];
+    ld.param.u32 %r2,  [param_n];
+    ld.param.u32 %r1,  [param_k_blocks];
+    ld.param.u32 %r6,  [param_m];
+    ld.param.u32 %r47, [param_splits];
+    ld.param.u64 %rd15, [param_pg];
+    ld.param.u64 %rd16, [param_pu];
+
+    mov.u32 %r18, dyn_smem;
+
+    // ---- k-split range (grid.z): CTA z owns k-blocks [z*kb/S, (z+1)*kb/S).
+    mov.u32 %r42, %ctaid.z;
+    mul.lo.u32 %r44, %r42, %r1;
+    div.u32 %r45, %r44, %r47;             // kb_lo
+    add.u32 %r46, %r42, 1;
+    mul.lo.u32 %r46, %r46, %r1;
+    div.u32 %r46, %r46, %r47;             // kb_hi
+    // partials tile offset (bytes): z * m * n * 4
+    mul.lo.u32 %r43, %r6, %r2;            // m*n (u32: <= 128*14336)
+    cvt.u64.u32 %rd31, %r42;
+    cvt.u64.u32 %rd32, %r43;
+    mul.lo.u64 %rd31, %rd31, %rd32;
+    shl.b64 %rd31, %rd31, 2;
+
+    // ---- thread decomposition ---------------------------------------------
+    mov.u32 %r5, %tid.x;
+    and.b32 %r19, %r5, 31;         // lane
+    shr.u32 %r7, %r5, 5;           // warp_id w (0..7)
+    and.b32 %r8, %r19, 3;          // tid4 = lane & 3
+    shr.u32 %r9, %r19, 2;          // gid = lane >> 2 (0..7)
+
+    // n_base = blockIdx.x * 128; token_base = blockIdx.y * J
+    mov.u32 %r3, %ctaid.x;
+    shl.b32 %r4, %r3, 7;           // n_base
+    mov.u32 %r39, %ctaid.y;
+    shl.b32 %r40, %r39, {tblog2};          // token_base = blockIdx.y * J
+
+    // per-thread constants:
+    shl.b32 %r10, %r7, 4;
+    add.u32 %r10, %r10, %r9;       // neuron_rel = w*16 + gid
+    mul.lo.u32 %r13, %r10, 36;     // dm word offset (padded stride)
+    mul.lo.u32 %r11, %r10, 144;    // w_qs row byte offset (padded)
+    shl.b32 %r41, %r8, 1;          // 2*tid4 (writeback col base)
+    shl.b32 %r239, %r8, 2;         // tid4*4 (A-fragment word offset)
+    add.u32 %r281, %r4, %r10;      // n_base + neuron_rel
+{half_select}
+    // silu constant
+    mov.f32 %f259, 0f3F800000;     // 1.0
+
+    // ---- zero the f32 accumulators ----------------------------------------
+{acc_zero}
+
+    // ---- outer loop: k_blocks (this CTA's split range) ---------------------
+    mov.u32 %r21, %r45;                   // kb = kb_lo
+
+KB_LOOP:
+    setp.ge.u32 %p5, %r21, %r46;
+    @%p5 bra KB_DONE;
+
+    // all warps done computing on the buffer before restaging it
+    bar.sync 0;
+
+    mov.u32 %r28, 0;                       // single buffer
+{stage_w_gate}
+{stage_w_up}
+{stage_a}
+{stage_ds}
+    cp.async.commit_group;
+{wdm_gate}
+{wdm_up}
+
+    cp.async.wait_group 0;
+    bar.sync 0;
+
+    // =====================================================================
+    // COMPUTE(kb)
+    // =====================================================================
+{g_setup}
+{a_frags}
+{plane}
+{dm_loads}
+    // per-thread a_qs / a_ds row bases (a_qs padded stride 272)
+    mul.lo.u32 %r152, %r9, 272;
+    add.u32 %r150, %r29, %r152;
+    add.u32 %r150, %r150, BUF_A_QS;
+    shl.b32 %r153, %r8, 3;                 // 2*tid4*4
+    add.u32 %r151, %r29, %r153;
+    add.u32 %r151, %r151, BUF_A_DS;
+
+{jt_bodies}
+
+    // next g
+    add.u32 %r60, %r60, 32;
+    add.u32 %r25, %r25, 1;
+    bra G_LOOP;
+G_DONE:
+
+    add.u32 %r21, %r21, 1;
+    bra KB_LOOP;
+KB_DONE:
+
+    // ---- writeback ---------------------------------------------------------
+{wb}
+
+    ret;
+}}
+"#,
+        aspect = if warp_split { "warp-split" } else { "double-accumulator" },
+        acc_zero = acc_zero,
+        stage_w_gate = stage_w_gate,
+        stage_w_up = stage_w_up,
+        stage_a = stage_a,
+        stage_ds = stage_ds(j),
+        wdm_gate = wdm_gate,
+        wdm_up = wdm_up,
+        g_setup = g_setup,
+        a_frags = a_frags,
+        plane = plane,
+        dm_loads = dm_loads,
+        jt_bodies = jt_bodies,
+        half_select = half_select,
+        wb = wb,
+        entry = entry,
+        tblog2 = log2(j),
+        j = j,
+        smem_bytes = smem_bytes,
+    )
+    .replace("BUF_A_QS", &GLU_BUF_A_QS.to_string())
+    .replace("BUF_A_DS", &buf_a_ds.to_string())
+}
+
+/// One (g, jt) tile of the j64 double-accumulator GLU compute: the B
+/// fragment and Q8_1 ds words are loaded ONCE and feed BOTH mmas (the
+/// activation-side saving of the fusion); the scale chains and epilogues
+/// are the unfused JT_BODY sequences for gate (%f30-%f33, %r70-%r73,
+/// {ACCG*}) and up (%f34-%f37, %r74-%r77, {ACCU*}).
+const GLU_JT_BODY: &str = r#"
+        // B fragment (8 tokens x 32k): col = gid -> token jt*8+gid
+        add.u32  %r201, %r150, %r60;
+        add.u32  %r201, %r201, JT2048;
+        ld.shared.b32 %r202, [%r201];
+        ld.shared.b32 %r203, [%r201 + 16];
+        // ds pair (tokens 2*tid4, 2*tid4+1 of the tile), group-major
+        shl.b32  %r204, %r25, DSGSHIFT;
+        add.u32  %r205, %r151, %r204;
+        add.u32  %r205, %r205, JT32;
+        ld.shared.v2.b32 {%r206, %r207}, [%r205];
+        mov.b32 {%h10, %h11}, %r206;        // d8[c0], rowsum[c0]
+        mov.b32 {%h12, %h13}, %r207;        // d8[c1], rowsum[c1]
+        cvt.f32.f16 %f200, %h10;
+        cvt.f32.f16 %f201, %h12;
+        cvt.s32.s16 %r208, %h11;
+        cvt.rn.f32.s32 %f202, %r208;
+        cvt.s32.s16 %r209, %h13;
+        cvt.rn.f32.s32 %f203, %r209;
+        // shared min-terms (matrix-independent)
+        mul.f32 %f214, %f200, %f202;        // tb[c0] = d8_c0 * rs_c0
+        mul.f32 %f215, %f201, %f203;        // tb[c1]
+        // gate scale products
+        mul.f32 %f210, %f30, %f200;
+        mul.f32 %f211, %f30, %f201;
+        mul.f32 %f212, %f31, %f200;
+        mul.f32 %f213, %f31, %f201;
+        mul.f32 %f216, %f32, %f214;
+        mul.f32 %f217, %f32, %f215;
+        mul.f32 %f218, %f33, %f214;
+        mul.f32 %f219, %f33, %f215;
+        // up scale products
+        mul.f32 %f230, %f34, %f200;
+        mul.f32 %f231, %f34, %f201;
+        mul.f32 %f232, %f35, %f200;
+        mul.f32 %f233, %f35, %f201;
+        mul.f32 %f236, %f36, %f214;
+        mul.f32 %f237, %f36, %f215;
+        mul.f32 %f238, %f37, %f214;
+        mul.f32 %f239, %f37, %f215;
+        // gate MMA
+        mov.u32 %r220, 0; mov.u32 %r221, 0;
+        mov.u32 %r222, 0; mov.u32 %r223, 0;
+        mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+            {%r220, %r221, %r222, %r223},
+            {%r70, %r71, %r72, %r73},
+            {%r202, %r203},
+            {%r220, %r221, %r222, %r223};
+        cvt.rn.f32.s32 %f220, %r220;
+        fma.rn.f32 %f{ACCG0}, %f220, %f210, %f{ACCG0};
+        add.f32 %f{ACCG0}, %f{ACCG0}, %f216;
+        cvt.rn.f32.s32 %f221, %r221;
+        fma.rn.f32 %f{ACCG1}, %f221, %f211, %f{ACCG1};
+        add.f32 %f{ACCG1}, %f{ACCG1}, %f217;
+        cvt.rn.f32.s32 %f222, %r222;
+        fma.rn.f32 %f{ACCG2}, %f222, %f212, %f{ACCG2};
+        add.f32 %f{ACCG2}, %f{ACCG2}, %f218;
+        cvt.rn.f32.s32 %f223, %r223;
+        fma.rn.f32 %f{ACCG3}, %f223, %f213, %f{ACCG3};
+        add.f32 %f{ACCG3}, %f{ACCG3}, %f219;
+        // up MMA (same B fragment)
+        mov.u32 %r224, 0; mov.u32 %r225, 0;
+        mov.u32 %r226, 0; mov.u32 %r227, 0;
+        mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+            {%r224, %r225, %r226, %r227},
+            {%r74, %r75, %r76, %r77},
+            {%r202, %r203},
+            {%r224, %r225, %r226, %r227};
+        cvt.rn.f32.s32 %f224, %r224;
+        fma.rn.f32 %f{ACCU0}, %f224, %f230, %f{ACCU0};
+        add.f32 %f{ACCU0}, %f{ACCU0}, %f236;
+        cvt.rn.f32.s32 %f225, %r225;
+        fma.rn.f32 %f{ACCU1}, %f225, %f231, %f{ACCU1};
+        add.f32 %f{ACCU1}, %f{ACCU1}, %f237;
+        cvt.rn.f32.s32 %f226, %r226;
+        fma.rn.f32 %f{ACCU2}, %f226, %f232, %f{ACCU2};
+        add.f32 %f{ACCU2}, %f{ACCU2}, %f238;
+        cvt.rn.f32.s32 %f227, %r227;
+        fma.rn.f32 %f{ACCU3}, %f227, %f233, %f{ACCU3};
+        add.f32 %f{ACCU3}, %f{ACCU3}, %f239;
+"#;
+
+/// Writeback generator for the GLU entries. splits == 1 applies
+/// silu(gate)*up at the store (j128: gate accumulators exchanged through
+/// the smem tile); splits > 1 stores gate/up partials SEPARATELY (the
+/// fused reduce applies the GLU after the fixed-order combine).
+fn build_glu_writeback(
+    j: usize,
+    warp_split: bool,
+    acc_gate: usize,
+    acc_up: usize,
+    exch_off: usize,
+) -> String {
+    let jt_count = j / 8;
+    // token/neuron/addr prologue per (jt, i), writing the byte offset to
+    // %rd30; skips to `label_end` when token >= m.
+    let addr = |jt: usize, i: usize, label_end: &str| -> String {
+        format!(
+            "        add.u32 %r300, %r40, {tok};\n        add.u32 %r300, %r300, %r41;\n        setp.ge.u32 %p30, %r300, %r6;\n        @%p30 bra {label_end};\n        add.u32 %r302, %r281, {neur};\n        mad.lo.u32 %r301, %r300, %r2, %r302;\n        shl.b32 %r301, %r301, 2;\n        cvt.u64.u32 %rd30, %r301;\n",
+            tok = jt * 8 + (i & 1),
+            neur = 8 * (i >> 1),
+            label_end = label_end,
+        )
+    };
+    let mut direct = String::new();
+    let mut split = String::new();
+    if !warp_split {
+        // j64: both accumulators in-thread.
+        for jt in 0..jt_count {
+            for i in 0..4usize {
+                let accg = acc_gate + jt * 4 + i;
+                let accu = acc_up + jt * 4 + i;
+                let end = format!("GLU_WB_D_{jt}_{i}");
+                direct.push_str(&addr(jt, i, &end));
+                direct.push_str(
+                    &GLU_SILU
+                        .replace("{G}", &format!("%f{accg}"))
+                        .replace("{U}", &format!("%f{accu}"))
+                        .replace("{OUT}", "%f264")
+                        .replace("{T0}", "%f260")
+                        .replace("{T1}", "%f261")
+                        .replace("{T2}", "%f262")
+                        .replace("{T3}", "%f259")
+                        .replace("{T4}", "%f263"),
+                );
+                direct.push_str(&format!(
+                    "        add.u64 %rd30, %rd30, %rd3;\n        st.global.f32 [%rd30], %f264;\n{end}:\n"
+                ));
+                // split path
+                let end2 = format!("GLU_WB_S_{jt}_{i}");
+                split.push_str(&addr(jt, i, &end2));
+                split.push_str(&format!(
+                    "        add.u64 %rd33, %rd30, %rd31;\n        add.u64 %rd33, %rd33, %rd15;\n        st.global.f32 [%rd33], %f{accg};\n        add.u64 %rd34, %rd30, %rd31;\n        add.u64 %rd34, %rd34, %rd16;\n        st.global.f32 [%rd34], %f{accu};\n{end2}:\n"
+                ));
+            }
+        }
+    } else {
+        // j128 warp-split. Exchange slot base (bytes): dyn_smem + exch_off
+        // + (((w&3)*32 + lane)*4 + i)*4. Gate half stores, bar, up half
+        // reads + silu + store, bar (both bars UNCONDITIONAL -- the token
+        // skips branch only across the predicated loads, never a bar).
+        direct.push_str(&format!(
+            "    and.u32 %r310, %r7, 3;\n    shl.b32 %r311, %r310, 7;\n    shl.b32 %r312, %r19, 2;\n    add.u32 %r313, %r311, %r312;\n    shl.b32 %r313, %r313, 2;\n    add.u32 %r313, %r313, %r18;\n    add.u32 %r313, %r313, {exch_off};\n"
+        ));
+        for jt in 0..jt_count {
+            for i in 0..4usize {
+                let acc = acc_gate + jt * 4 + i;
+                direct.push_str(&format!(
+                    "    @!%p20 st.shared.f32 [%r313 + {i4}], %f{acc};\n",
+                    i4 = i * 4
+                ));
+            }
+            direct.push_str("    bar.sync 0;\n");
+            for i in 0..4usize {
+                let acc = acc_gate + jt * 4 + i;
+                let end = format!("GLU_XW_{jt}_{i}");
+                direct.push_str(&format!("    @!%p20 bra {end};\n"));
+                direct.push_str(&addr(jt, i, &end));
+                direct.push_str(&format!(
+                    "    add.u64 %rd30, %rd30, %rd3;\n    ld.shared.f32 %f270, [%r313 + {i4}];\n",
+                    i4 = i * 4
+                ));
+                direct.push_str(
+                    &GLU_SILU
+                        .replace("{G}", "%f270")
+                        .replace("{U}", &format!("%f{acc}"))
+                        .replace("{OUT}", "%f275")
+                        .replace("{T0}", "%f271")
+                        .replace("{T1}", "%f272")
+                        .replace("{T2}", "%f273")
+                        .replace("{T3}", "%f259")
+                        .replace("{T4}", "%f274"),
+                );
+                direct.push_str(&format!(
+                    "    st.global.f32 [%rd30], %f275;\n{end}:\n"
+                ));
+            }
+            direct.push_str("    bar.sync 0;\n");
+        }
+        // split path: each half stores its own partials buffer.
+        for jt in 0..jt_count {
+            for i in 0..4usize {
+                let acc = acc_gate + jt * 4 + i;
+                let end = format!("GLU_WP_{jt}_{i}");
+                split.push_str(&addr(jt, i, &end));
+                split.push_str(&format!(
+                    "    add.u64 %rd35, %rd30, %rd31;\n    add.u64 %rd35, %rd35, %rd21;\n    st.global.f32 [%rd35], %f{acc};\n{end}:\n"
+                ));
+            }
+        }
+    }
+    format!(
+        r#"    setp.ne.u32 %p31, %r47, 1;
+    @%p31 bra GLU_WB_SPLIT;
+{direct}
+    bra GLU_WB_DONE;
+GLU_WB_SPLIT:
+{split}
+GLU_WB_DONE:
+"#
+    )
+}
+
+/// Fused split combine: out[i] = silu(sum_s pg[s][i]) * sum_s pu[s][i],
+/// s ascending (the unfused reduce order), silu in the cutile op class.
+/// Grid (ceil(total/256),1,1), block (256,1,1).
+const GLU_REDUCE: &str = r#"
+.visible .entry q4k_mmq_glu_split_reduce(
+    .param .u64 param_out,
+    .param .u64 param_pg,
+    .param .u64 param_pu,
+    .param .u32 param_total,
+    .param .u32 param_splits
+)
+{
+    .reg .u32  %r<12>;
+    .reg .u64  %rd<14>;
+    .reg .f32  %f<8>;
+    .reg .pred %p<4>;
+
+    ld.param.u64 %rd0, [param_out];
+    ld.param.u64 %rd1, [param_pg];
+    ld.param.u64 %rd2, [param_pu];
+    ld.param.u32 %r2,  [param_total];
+    ld.param.u32 %r3,  [param_splits];
+
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r6, %r4, 256, %r5;
+    setp.ge.u32 %p1, %r6, %r2;
+    @%p1 bra RED_DONE;
+
+    cvt.u64.u32 %rd3, %r6;
+    shl.b64 %rd3, %rd3, 2;
+
+    mov.u32 %r8, 0;
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+RED_LOOP:
+    setp.ge.u32 %p2, %r8, %r3;
+    @%p2 bra RED_FIN;
+    mul.wide.u32 %rd4, %r8, %r2;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd5, %rd5, %rd3;
+    ld.global.f32 %f2, [%rd5];
+    add.f32 %f0, %f0, %f2;
+    add.u64 %rd6, %rd2, %rd4;
+    add.u64 %rd6, %rd6, %rd3;
+    ld.global.f32 %f3, [%rd6];
+    add.f32 %f1, %f1, %f3;
+    add.u32 %r8, %r8, 1;
+    bra RED_LOOP;
+RED_FIN:
+    mul.f32 %f4, %f0, 0fBFB8AA3B;         // -g * log2(e)
+    ex2.approx.f32 %f5, %f4;              // exp(-g)
+    add.f32 %f5, %f5, 0f3F800000;         // 1 + exp(-g)
+    mov.f32 %f6, 0f3F800000;
+    div.rn.f32 %f6, %f6, %f5;             // 1 / denom
+    mul.f32 %f4, %f0, %f6;                // silu(g)
+    mul.f32 %f4, %f4, %f1;                // silu(g) * u
+    add.u64 %rd7, %rd0, %rd3;
+    st.global.f32 [%rd7], %f4;
+RED_DONE:
+    ret;
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,23 +1593,45 @@ mod tests {
         assert!(p.contains(".visible .entry q4k_mmq_batch_sm120_j64"));
         assert!(p.contains(".visible .entry q4k_mmq_batch_sm120_j128"));
         assert!(p.contains(".visible .entry q4k_mmq_split_reduce"));
-        // jt bodies per entry: 4 (J=32 default/ffma/h2) + 8 (J=64)
-        // + 16 (J=128 scalar/ffma/h2)
-        assert_eq!(p.matches("mma.sync.aligned.m16n8k32").count(), 68);
-        // writebacks: 16*3 + 32 + 64*3 + 1 (reduce)
-        assert_eq!(p.matches("st.global.f32").count(), 273);
-        // single-buffered staging per entry: 3 textual cp.async sites each
-        assert_eq!(p.matches("cp.async.ca.shared.global").count(), 21);
-        assert_eq!(p.matches("cp.async.commit_group").count(), 7);
         assert!(p.contains(".visible .entry q4k_mmq_batch_sm120_ffma_j128"));
         assert!(p.contains(".visible .entry q4k_mmq_batch_sm120_h2_j128"));
         assert!(p.contains(".extern .shared .align 16 .b8 dyn_smem[]"));
-        // J=128 geometry: 57344-byte buffer, 16 token tiles
-        assert!(p.contains("// J = 128: 61952 bytes dynamic smem, 16 token tiles"));
+        // GLU-fused entries + reduce (2026-11-30)
+        assert!(p.contains(".visible .entry q4k_mmq_glu_batch_sm120_j64"));
+        assert!(p.contains(".visible .entry q4k_mmq_glu_batch_sm120_j128"));
+        assert!(p.contains(".visible .entry q4k_mmq_glu_split_reduce"));
+        // jt bodies per entry: 4 (J=32 default/ffma/h2) + 8 (J=64)
+        // + 16 (J=128 scalar/ffma/h2) + GLU: j64 = 8 tiles x 2 mmas,
+        // j128 = 16 tiles x 1 mma (warp-split: one matrix per thread)
+        assert_eq!(p.matches("mma.sync.aligned.m16n8k32").count(), 68 + 16 + 16);
+        // writebacks: 16*3 + 32 + 64*3 + 1 (reduce)
+        //   + GLU j64: 32 direct + 64 split (gate+up partial stores)
+        //   + GLU j128: 64 direct (up half) + 64 split
+        //   + GLU reduce: 1
+        assert_eq!(p.matches("st.global.f32").count(), 273 + 96 + 128 + 1);
+        // single-buffered staging per entry: 3 textual cp.async sites each
+        // (GLU: 4 -- the second weight region)
+        assert_eq!(p.matches("cp.async.ca.shared.global").count(), 21 + 4 + 4);
+        assert_eq!(p.matches("cp.async.commit_group").count(), 7 + 2);
+        // GLU silu: one div.rn per direct writeback element + the reduce
+        assert_eq!(p.matches("div.rn.f32").count(), 32 + 64 + 1);
+        assert!(p.contains(".visible .entry q4k_mmq_glu_batch_sm120_j128"));
+        // GLU j64 geometry: 67584 bytes (65536 + 2048 exchange)
+        assert!(p.contains("// GLU-fused J = 64 (double-accumulator): 67584 bytes dynamic smem"));
+        assert!(p.contains("// GLU-fused J = 128 (warp-split): 87040 bytes dynamic smem"));
         // per-J staging iteration counts (J/4 a_qs words per thread)
         assert!(p.contains("setp.ge.u32 %p13, %r95, 8;"));
         assert!(p.contains("setp.ge.u32 %p13, %r95, 16;"));
         assert!(p.contains("setp.ge.u32 %p13, %r95, 32;"));
+    }
+
+    #[test]
+    fn glu_geometry_matches() {
+        // j64: 46080 weights + 64*272 a_qs + 64*4 a_ds + 2048 exchange
+        assert_eq!(glu_geometry(64), (67584, 63488));
+        // j128: 46080 + 128*272 + 128*4 + 2048
+        assert_eq!(glu_geometry(128), (87040, 80896));
+        assert_eq!(glu_dynamic_smem(128), 87040);
     }
 
     #[test]
@@ -882,7 +1642,7 @@ mod tests {
         assert!(p.contains(".visible .entry q4k_mmq_split_reduce"));
         // 8 fmas per jt body in the ffma entries; module-wide: default 16
         // + ffma 32 + h2 16 + j64 32 + j128 64 + ffma_j128 128 + h2_j128 64
-        assert_eq!(p.matches("fma.rn.f32").count(), 352);
+        assert_eq!(p.matches("fma.rn.f32").count(), 352 + 64 + 64);
         // h2: packed pos products, two per jt body
         let p = ptx_h2();
         assert!(p.contains(".visible .entry q4k_mmq_batch_sm120_h2"));

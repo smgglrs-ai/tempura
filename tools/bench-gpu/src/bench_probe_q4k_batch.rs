@@ -30,6 +30,7 @@ use cutile::api;
 use cutile::prelude::{DeviceOp, ToHostVec};
 use cutile::tensor::Tensor;
 use tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv;
+use tempura_kernels::cutile_elementwise::CutileElementwise;
 
 /// Deterministic xorshift RNG (no external crates).
 struct Rng(u64);
@@ -340,6 +341,7 @@ fn main() {
         .new_stream()
         .expect("stream");
     let oxide = OxideQ4kGemv::try_load(stream.clone()).expect("oxide q4k load");
+    let elementwise = CutileElementwise::new().expect("cutile elementwise init");
     println!(
         "probe-q4k-batch: kpar_batch={} mma_batch={} streamk_batch={}",
         oxide.has_sm120_kpar_batch(),
@@ -369,6 +371,15 @@ fn main() {
             }
         }
         let packed = upload(&packed_host, &stream);
+        // Second random weight matrix for the GLU-fused arms (gate/up pair).
+        let mut packed_up_host = vec![0u32; n * k_blocks * 36];
+        for row in 0..n {
+            for blk in 0..k_blocks {
+                let base = (row * k_blocks + blk) * 36;
+                build_block(&mut rng, &mut packed_up_host[base..base + 36]);
+            }
+        }
+        let packed_up = upload(&packed_up_host, &stream);
 
         for &m in &[1usize, 2, 4, 6, 16, 64, 128] {
             // Random activations [m * k].
@@ -883,6 +894,118 @@ fn main() {
                                 println!(
                                     "  {label} m={m} {tag}: {} (vs kpar max rel err {max_rel:.3e}, bad rows {bad_rows}/{m}, gate 2e-3; vs mirror: max rel {mirror_max:.3e}, gate 1e-5)",
                                     if bad_rows == 0 { "OK" } else { "MISMATCH" },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5d) GLU-fused mmq (2026-11-30): gate+up+silu in one launch.
+            //     The gate is BITWISE vs the unfused engine sequence
+            //     (mmq gate + mmq up + cutile silu_mul on the same inputs,
+            //     all on-device) -- the fused accumulators keep the exact
+            //     unfused op sequence and the epilogue silu must replicate
+            //     the cutile op class (ex2.approx + div.rn). Any mismatch
+            //     is a silu-lowering or exchange bug, not a class change.
+            if n % 128 == 0 {
+                for j in [64usize, 128] {
+                    if !oxide.has_mmq_glu_batch(j) {
+                        any_fail = true;
+                        println!("  {label} glu-j{j}: FAIL (kernel not loaded)");
+                        continue;
+                    }
+                    for splits in [1usize, 2, 4] {
+                        if splits > k_blocks.max(1) {
+                            continue;
+                        }
+                        // Unfused reference: the engine's exact sequence.
+                        let g_out = Arc::new(
+                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("g alloc"),
+                        );
+                        let u_out = Arc::new(
+                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("u alloc"),
+                        );
+                        let partials = Arc::new(
+                            api::zeros::<f32>(&[splits * m * n])
+                                .sync_on(&stream)
+                                .expect("partials alloc"),
+                        );
+                        if splits == 1 {
+                            oxide
+                                .forward_mmq_batch_d2d_rows(
+                                    &x, 0, &packed, &g_out, 0, m, n, k_blocks, &x_qs, &x_ds, 32,
+                                )
+                                .expect("ref gate mmq");
+                            oxide
+                                .forward_mmq_batch_d2d_rows(
+                                    &x, 0, &packed_up, &u_out, 0, m, n, k_blocks, &x_qs, &x_ds,
+                                    32,
+                                )
+                                .expect("ref up mmq");
+                        } else {
+                            oxide
+                                .forward_mmq_split_batch_d2d_rows(
+                                    &x, 0, &packed, &g_out, 0, m, n, k_blocks, &x_qs, &x_ds,
+                                    splits, &partials, 32,
+                                )
+                                .expect("ref gate mmq split");
+                            oxide
+                                .forward_mmq_split_batch_d2d_rows(
+                                    &x, 0, &packed_up, &u_out, 0, m, n, k_blocks, &x_qs, &x_ds,
+                                    splits, &partials, 32,
+                                )
+                                .expect("ref up mmq split");
+                        }
+                        let silu_ref = elementwise
+                            .silu_mul_device_scratch(&g_out, &u_out, m, n, &mut None, &stream)
+                            .expect("ref silu_mul");
+                        // Fused launch.
+                        let out = Arc::new(
+                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                        );
+                        let pg = Arc::new(
+                            api::zeros::<f32>(&[splits * m * n])
+                                .sync_on(&stream)
+                                .expect("pg alloc"),
+                        );
+                        let pu = Arc::new(
+                            api::zeros::<f32>(&[splits * m * n])
+                                .sync_on(&stream)
+                                .expect("pu alloc"),
+                        );
+                        let res = oxide.forward_mmq_glu_batch_d2d_rows(
+                            &x, 0, &packed, &packed_up, &out, 0, m, n, k_blocks, &x_qs, &x_ds,
+                            splits, &pg, &pu, j,
+                        );
+                        let tag = format!("glu-j{j} S={splits}");
+                        match res {
+                            Err(e) => {
+                                any_fail = true;
+                                println!("  {label} m={m} {tag}: FAIL (launch error: {e})");
+                            }
+                            Ok(()) => {
+                                let got =
+                                    out.to_host_vec().sync_on(&stream).expect("out download");
+                                let want = silu_ref
+                                    .to_host_vec()
+                                    .sync_on(&stream)
+                                    .expect("ref download");
+                                let mut mismatches = 0usize;
+                                let mut max_abs = 0f64;
+                                for i in 0..m * n {
+                                    if got[i].to_bits() != want[i].to_bits() {
+                                        mismatches += 1;
+                                    }
+                                    max_abs = max_abs.max((got[i] - want[i]).abs() as f64);
+                                }
+                                if mismatches > 0 {
+                                    any_fail = true;
+                                }
+                                println!(
+                                    "  {label} m={m} {tag}: {} (bitwise vs unfused mmq pair + cutile silu: {} mismatches, max abs {max_abs:.3e})",
+                                    if mismatches == 0 { "OK" } else { "MISMATCH" },
+                                    mismatches
                                 );
                             }
                         }

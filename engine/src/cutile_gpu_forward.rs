@@ -593,6 +593,11 @@ struct NoGraphBatchScratch {
     /// Q6K mmq grid.z k-split partials [splits * m * n] f32, keyed
     /// (splits, m, n) -- same contract as the q4k pool.
     q6k_mmq_partials: std::collections::HashMap<(usize, usize, usize), Arc<Tensor<f32>>>,
+    /// GLU-fused q4k mmq k-split partials (gate, up), each
+    /// [splits * m * n] f32, keyed (splits, m, n) -- written by the fused
+    /// split CTAs, read by the fused GLU reduce in the same stream.
+    q4k_mmq_glu_partials:
+        std::collections::HashMap<(usize, usize, usize), (Arc<Tensor<f32>>, Arc<Tensor<f32>>)>,
     /// Q4K batch compact activation rows [m * k] f32, keyed (slot, k, m) --
     /// the row-strided GEMM input repacked to contiguous rows when
     /// row_stride != k. Fully overwritten by D->D row copies in stream order.
@@ -7892,6 +7897,179 @@ impl CutileGpuModel {
         Some(out)
     }
 
+    /// GLU-fused q4k prefill FFN projections (2026-11-30, the last mapped
+    /// llama.cpp prefill delta): gate and up of the SAME activation in ONE
+    /// mmq launch with silu(gate)*up applied in the writeback epilogue --
+    /// the separate cutile silu_mul pass, its 3*m*n HBM round-trip, and
+    /// the second launch's activation staging all disappear. Falls back to
+    /// the caller's unfused path (returns None) unless BOTH weights are
+    /// Q4K with n % 128 == 0, m > 16, and the fused J variant is loaded.
+    /// Numerics: bit-identical to (mmq gate + mmq up + cutile silu_mul) by
+    /// construction -- same per-matrix op sequence, silu in the cutile op
+    /// class (probe-gated bitwise on-device). TEMPURA_NO_GLU_MMQ=1
+    /// bisects; TEMPURA_Q4K_MMQ_GLU_J=64|128 and
+    /// TEMPURA_Q4K_MMQ_GLU_SPLIT=<n>|0 tune the aspect.
+    fn gemm_q4k_prefill_glu_batch(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        gate_name: &str,
+        up_name: &str,
+        m: usize,
+    ) -> Option<Arc<Tensor<f32>>> {
+        if std::env::var("TEMPURA_NO_GLU_MMQ").as_deref() == Ok("1") {
+            return None;
+        }
+        if m <= 16 {
+            return None;
+        }
+        let oxide = self.oxide_q4k_gemv.as_ref()?;
+        if !oxide.uses_raw_gguf {
+            return None;
+        }
+        let dwg = self.device_weights_q4k.get(gate_name)?;
+        let dwu = self.device_weights_q4k.get(up_name)?;
+        if dwg.n != dwu.n || dwg.k_blocks != dwu.k_blocks {
+            return None;
+        }
+        let n = dwg.n;
+        let k = dwg.k_blocks * Q4K_BLOCK_SIZE;
+        if n % 128 != 0 || a.size() != m * k {
+            return None;
+        }
+        // The unfused default is the mmq variant -- the fused path only
+        // makes sense there (same class; the probe gates the pair).
+        let sel = std::env::var("TEMPURA_Q4K_PREFILL_KERNEL").unwrap_or_default();
+        if sel != "mmq" && sel != "" {
+            return None;
+        }
+        // J: the j128 warp-split amortizes the (doubled) weight staging over
+        // 2x tokens at the same 1 CTA/SM occupancy; j64 is the fallback
+        // aspect. Splits: the fused grid is (n/128, ceil(m/J)) = 112 CTAs at
+        // the gate/up shape on 170 SMs (66% fill) -- S=2 fills it.
+        let mut j = 128;
+        let mut splits = 2usize;
+        if let Ok(v) = std::env::var("TEMPURA_Q4K_MMQ_GLU_J") {
+            if let Ok(p) = v.parse::<usize>() {
+                if matches!(p, 64 | 128) {
+                    j = p;
+                }
+            }
+        }
+        if !oxide.has_mmq_glu_batch(j) {
+            if j == 128 && oxide.has_mmq_glu_batch(64) {
+                j = 64;
+            } else {
+                return None;
+            }
+        }
+        if let Ok(v) = std::env::var("TEMPURA_Q4K_MMQ_GLU_SPLIT") {
+            if let Ok(p) = v.parse::<usize>() {
+                splits = p;
+            } else if v == "0" {
+                splits = 1;
+            }
+        }
+        splits = splits.min(dwu.k_blocks);
+        let stream = self.matmul.stream();
+        // silu output [m, n] compact -- the FFN's post-silu activation.
+        let out = {
+            let mut scratch = self.prefill_silu_scratch.borrow_mut();
+            if scratch.as_ref().is_none_or(|t| t.size() < m * n) {
+                *scratch = Some(Arc::new(
+                    api::zeros::<f32>(&[m * n])
+                        .sync_on(stream)
+                        .expect("q4k glu prefill output buffer alloc"),
+                ));
+            }
+            scratch.as_ref().unwrap().clone()
+        };
+        let mut row = 0usize;
+        while row < m {
+            let rows = (m - row).min(128);
+            // Shared-quantize group discipline (the unfused path's): the
+            // cached qs/ds are keyed (activation ptr, row window, k).
+            let (qs_use, ds_use) = {
+                let key = (a.device_pointer().cu_deviceptr() as usize, row, k);
+                let gen = self.quant_share_gen.get();
+                let mut cache = self.quant_share_cache.borrow_mut();
+                let entry = cache.entry(key).or_insert_with(|| QuantShareEntry::new(rows, k, &stream));
+                if entry.qs.size() < rows * k / 4 || entry.ds.size() < rows * k.div_ceil(32) {
+                    entry.grow(rows, k, &stream);
+                }
+                if entry.gen != gen {
+                    oxide
+                        .quantize_q8_1_window(a, row, &entry.qs, &entry.ds, rows, k)
+                        .unwrap_or_else(|e| {
+                            panic!("q4k glu prefill quantize rows {row}..{}: {e}", row + rows)
+                        });
+                    entry.gen = gen;
+                }
+                (entry.qs.clone(), entry.ds.clone())
+            };
+            let res = if splits > 1 {
+                let (pg, pu) = {
+                    let mut pool = self.nograph.borrow_mut();
+                    let entry = pool
+                        .q4k_mmq_glu_partials
+                        .entry((splits, 128.min(m), n))
+                        .or_insert_with(|| {
+                            let rows_max = 128.min(m);
+                            (
+                                Arc::new(
+                                    api::zeros::<f32>(&[splits * rows_max * n])
+                                        .sync_on(stream)
+                                        .expect("glu pg alloc"),
+                                ),
+                                Arc::new(
+                                    api::zeros::<f32>(&[splits * rows_max * n])
+                                        .sync_on(stream)
+                                        .expect("glu pu alloc"),
+                                ),
+                            )
+                        })
+                        .clone();
+                    entry
+                };
+                oxide.forward_mmq_glu_batch_d2d_rows_prequant(
+                    a, row, &dwg.tensor, &dwu.tensor, &out, row, rows, n, dwg.k_blocks, &qs_use,
+                    &ds_use, splits, &pg, &pu, j,
+                )
+            } else {
+                // Unsplit still needs valid (unused) partial pointers.
+                let (pg, pu) = {
+                    let mut pool = self.nograph.borrow_mut();
+                    pool.q4k_mmq_glu_partials
+                        .entry((1, 128.min(m), n))
+                        .or_insert_with(|| {
+                            let rows_max = 128.min(m);
+                            (
+                                Arc::new(
+                                    api::zeros::<f32>(&[rows_max * n])
+                                        .sync_on(stream)
+                                        .expect("glu pg alloc"),
+                                ),
+                                Arc::new(
+                                    api::zeros::<f32>(&[rows_max * n])
+                                        .sync_on(stream)
+                                        .expect("glu pu alloc"),
+                                ),
+                            )
+                        })
+                        .clone()
+                };
+                oxide.forward_mmq_glu_batch_d2d_rows_prequant(
+                    a, row, &dwg.tensor, &dwu.tensor, &out, row, rows, n, dwg.k_blocks, &qs_use,
+                    &ds_use, 1, &pg, &pu, j,
+                )
+            };
+            res.unwrap_or_else(|e| {
+                panic!("q4k glu prefill batch rows {row}..{}: {e}", row + rows)
+            });
+            row += rows;
+        }
+        Some(out)
+    }
+
     /// Prepare an m>1 activation for the host-dequant f32 fallback GEMM.
     ///
     /// The fallback GEMM runs at `k_pad` (next-pow2) columns with zero padding.
@@ -13123,9 +13301,29 @@ impl CutileGpuModel {
                 // consults the cache. Cleared after the binding, before
                 // down_proj (whose silu output is a fresh activation).
                 self.quant_share_active.set(true);
-                let gate_dev =
-                    self.gemm_any_d2d_slot(&normed2_dev, gate_w_name, seq_len, SLOT_GATE);
-                let (gate_silu_n_dev, up_dev_dbg) = if seq_len > 1
+                // GLU-fused mmq first (2026-11-30): gate+up+silu in ONE
+                // launch when both weights are Q4K and the fused kernel is
+                // loaded -- bit-identical to the unfused pair (probe-gated);
+                // TEMPURA_NO_GLU_MMQ=1 bisects back to the sequence below.
+                // On the fused path `gate_dev` holds the SILU OUTPUT (the
+                // only post-gate tensor that exists) -- the nan-trace and
+                // DN_DUMP labels are approximate there.
+                let want_glu =
+                    seq_len > 1 && cfg.hidden_act != crate::config::HiddenAct::GeGLU;
+                let glu_fused = if want_glu {
+                    self.gemm_q4k_prefill_glu_batch(
+                        &normed2_dev, gate_w_name, up_w_name, seq_len,
+                    )
+                } else {
+                    None
+                };
+                let gate_dev = match &glu_fused {
+                    Some(act) => act.clone(),
+                    None => self.gemm_any_d2d_slot(&normed2_dev, gate_w_name, seq_len, SLOT_GATE),
+                };
+                let (gate_silu_n_dev, up_dev_dbg) = if let Some(act) = glu_fused {
+                    (act, None)
+                } else if seq_len > 1
                     && cfg.hidden_act != crate::config::HiddenAct::GeGLU
                 {
                     match self.gemm_mxfp4_prefill_ep(

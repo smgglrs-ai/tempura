@@ -118,6 +118,9 @@ pub struct OxideQ4kGemv {
     cu_mmq_batch_j128:          Option<CUfunction>,
     cu_mmq_ffma_j128:           Option<CUfunction>,
     cu_mmq_h2_j128:             Option<CUfunction>,
+    cu_mmq_glu_j64:             Option<CUfunction>,
+    cu_mmq_glu_j128:            Option<CUfunction>,
+    cu_mmq_glu_reduce:          Option<CUfunction>,
     /// 0 = scalar epilogue, 1 = ffma, 2 = h2 (TEMPURA_Q4K_MMQ_EPILOGUE).
     mmq_epilogue:               u8,
     /// Optional sm_120 stream-K batch GEMM (persistent blocks, grid=(SM_COUNT,1,1)).
@@ -721,6 +724,50 @@ impl OxideQ4kGemv {
                     None => (None, None, None, None),
             };
 
+            // -- GLU-fused mmq variants (2026-11-30) live in the same module.
+            let (cu_mmq_glu_j64, cu_mmq_glu_j128, cu_mmq_glu_reduce) = match cu_mmq_mod {
+                Some(m) => {
+                    let mut get = |entry: &str, smem: usize| -> Option<CUfunction> {
+                        let c = CString::new(entry).unwrap_or_default();
+                        let mut f = std::mem::MaybeUninit::uninit();
+                        let rc = unsafe {
+                            cuda_core::sys::cuModuleGetFunction(f.as_mut_ptr(), m, c.as_ptr())
+                        };
+                        if rc != CUDA_SUCCESS {
+                            return None;
+                        }
+                        let f = unsafe { f.assume_init() };
+                        let rc_attr = unsafe {
+                            cuda_core::sys::cuFuncSetAttribute(
+                                f,
+                                cuda_core::sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                smem as i32,
+                            )
+                        };
+                        if rc_attr != CUDA_SUCCESS {
+                            eprintln!(
+                                "oxide-gemv-q4k: cuFuncSetAttribute(smem {smem}) failed for \
+                                  {entry} (rc={rc_attr})"
+                            );
+                            return None;
+                        }
+                        Some(f)
+                    };
+                    (
+                        get(
+                            q4k_mmq_batch_sm120_ptx::ENTRY_GLU_J64,
+                            q4k_mmq_batch_sm120_ptx::glu_dynamic_smem(64),
+                        ),
+                        get(
+                            q4k_mmq_batch_sm120_ptx::ENTRY_GLU_J128,
+                            q4k_mmq_batch_sm120_ptx::glu_dynamic_smem(128),
+                        ),
+                        get(q4k_mmq_batch_sm120_ptx::ENTRY_GLU_REDUCE, 0),
+                    )
+                }
+                None => (None, None, None),
+            };
+
             // -- Load sm_120 stream-K persistent batch GEMM PTX ----------------
             // Grid (SM_COUNT,1,1): all SMs busy simultaneously; each block processes
             // ceil(N_col_tiles/SM_COUNT) output column tiles sequentially.
@@ -897,7 +944,7 @@ impl OxideQ4kGemv {
             // Q8_1 scratch) when uses_raw_gguf=true, so K/V weights can also be native.
             let uses_raw_gguf = uses_sm120;
             Some(Self {
-                cu_module, cu_function, cu_q8_quantize, cu_q8_gemv, cu_q8_dp4a_kpar4, cu_q8_dp4a, cu_q8_dp4a_raw, cu_q8_dp4a_kpar8, cu_batch_gemv, cu_colocated, cu_smem, cu_fused_silu, cu_sm120_module, cu_sm120_dp4a_kpar8, cu_sm120_fused_module: cu_sm120_fused_mod, cu_sm120_fused_silu, cu_sm120_batch_module: cu_sm120_batch_mod, cu_sm120_batch, cu_mma_batch_module: cu_mma_batch_mod, cu_mma_batch, cu_mma128_batch_module: cu_mma128_mod, cu_mma128_batch, cu_mma128w_batch_module: cu_mma128w_mod, cu_mma128w_batch, cu_mmq_batch_module: cu_mmq_mod, cu_mmq_batch, cu_mmq_reduce, cu_mmq_batch_j64, cu_mmq_batch_j128, cu_mmq_ffma_j128, cu_mmq_h2_j128, mmq_epilogue: if epilogue_sel == "ffma" { 1 } else if epilogue_sel == "h2" { 2 } else { 0 }, cu_streamk_module: cu_streamk_mod, cu_streamk, cu_sm120_kpar_batch_module: cu_kpar_batch_mod, cu_sm120_kpar_batch, cu_sm120_kpar_batch_rp_module: cu_kpar_batch_rp_mod, cu_sm120_kpar_batch_rp, sm_count: caps.sm_count, kpar_dispatch, uses_raw_gguf, stream,
+                cu_module, cu_function, cu_q8_quantize, cu_q8_gemv, cu_q8_dp4a_kpar4, cu_q8_dp4a, cu_q8_dp4a_raw, cu_q8_dp4a_kpar8, cu_batch_gemv, cu_colocated, cu_smem, cu_fused_silu, cu_sm120_module, cu_sm120_dp4a_kpar8, cu_sm120_fused_module: cu_sm120_fused_mod, cu_sm120_fused_silu, cu_sm120_batch_module: cu_sm120_batch_mod, cu_sm120_batch, cu_mma_batch_module: cu_mma_batch_mod, cu_mma_batch, cu_mma128_batch_module: cu_mma128_mod, cu_mma128_batch, cu_mma128w_batch_module: cu_mma128w_mod, cu_mma128w_batch, cu_mmq_batch_module: cu_mmq_mod, cu_mmq_batch, cu_mmq_reduce, cu_mmq_batch_j64, cu_mmq_batch_j128, cu_mmq_ffma_j128, cu_mmq_h2_j128, cu_mmq_glu_j64, cu_mmq_glu_j128, cu_mmq_glu_reduce, mmq_epilogue: if epilogue_sel == "ffma" { 1 } else if epilogue_sel == "h2" { 2 } else { 0 }, cu_streamk_module: cu_streamk_mod, cu_streamk, cu_sm120_kpar_batch_module: cu_kpar_batch_mod, cu_sm120_kpar_batch, cu_sm120_kpar_batch_rp_module: cu_kpar_batch_rp_mod, cu_sm120_kpar_batch_rp, sm_count: caps.sm_count, kpar_dispatch, uses_raw_gguf, stream,
                 q8_qs_scratch:      std::cell::RefCell::new(None),
                 q8_ds_scratch:      std::cell::RefCell::new(None),
                 q8_out_scratch:     std::cell::RefCell::new(None),
@@ -2799,6 +2846,232 @@ impl OxideQ4kGemv {
 
         // No stream.synchronize() -- caller owns the sync.
         Ok(())
+    }
+
+    /// GLU-fused mmq batch (2026-11-30): gate and up projections of the
+    /// SAME activation in ONE launch -- `out[t][j] = silu(gate[t][j]) *
+    /// up[t][j]` with the silu-mul applied in the writeback epilogue (the
+    /// separate cutile silu_mul pass and the gate/up HBM round-trips
+    /// disappear; the activation side is staged/quantized ONCE). Numerics:
+    /// each matrix keeps the exact unfused mmq op sequence; the silu-mul
+    /// replicates the cutile silu_mul op class (probe-gated BITWISE vs the
+    /// unfused pair + cutile silu). `splits > 1` composes through the
+    /// `q4k_mmq_glu_split_reduce` entry (fixed-order combine, then GLU).
+    /// Requires n % 128 == 0, m in 2..=128, j in {64, 128}.
+    pub fn forward_mmq_glu_batch_d2d_rows(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        x_row: usize,
+        packed_gate: &Arc<Tensor<u32>>,
+        packed_up: &Arc<Tensor<u32>>,
+        out: &Arc<Tensor<f32>>,
+        out_row: usize,
+        m: usize,
+        n: usize,
+        k_blocks: usize,
+        x_qs: &Arc<Tensor<u32>>,
+        x_ds: &Arc<Tensor<u32>>,
+        splits: usize,
+        partials_gate: &Arc<Tensor<f32>>,
+        partials_up: &Arc<Tensor<f32>>,
+        j: usize,
+    ) -> Result<()> {
+        self.forward_mmq_glu_batch_d2d_rows_inner(
+            x, x_row, packed_gate, packed_up, out, out_row, m, n, k_blocks, x_qs, x_ds,
+            splits, partials_gate, partials_up, j, true,
+        )
+    }
+
+    /// Same as [`forward_mmq_glu_batch_d2d_rows`] but SKIPS the internal
+    /// Q8_1 quantize (the caller guarantees `x_qs`/`x_ds` hold the
+    /// quantized window -- the fused launch needs it only ONCE for both
+    /// matrices). Byte-identical to the quantizing variant by construction.
+    pub fn forward_mmq_glu_batch_d2d_rows_prequant(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        x_row: usize,
+        packed_gate: &Arc<Tensor<u32>>,
+        packed_up: &Arc<Tensor<u32>>,
+        out: &Arc<Tensor<f32>>,
+        out_row: usize,
+        m: usize,
+        n: usize,
+        k_blocks: usize,
+        x_qs: &Arc<Tensor<u32>>,
+        x_ds: &Arc<Tensor<u32>>,
+        splits: usize,
+        partials_gate: &Arc<Tensor<f32>>,
+        partials_up: &Arc<Tensor<f32>>,
+        j: usize,
+    ) -> Result<()> {
+        self.forward_mmq_glu_batch_d2d_rows_inner(
+            x, x_row, packed_gate, packed_up, out, out_row, m, n, k_blocks, x_qs, x_ds,
+            splits, partials_gate, partials_up, j, false,
+        )
+    }
+
+    fn forward_mmq_glu_batch_d2d_rows_inner(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        x_row: usize,
+        packed_gate: &Arc<Tensor<u32>>,
+        packed_up: &Arc<Tensor<u32>>,
+        out: &Arc<Tensor<f32>>,
+        out_row: usize,
+        m: usize,
+        n: usize,
+        k_blocks: usize,
+        x_qs: &Arc<Tensor<u32>>,
+        x_ds: &Arc<Tensor<u32>>,
+        splits: usize,
+        partials_gate: &Arc<Tensor<f32>>,
+        partials_up: &Arc<Tensor<f32>>,
+        j: usize,
+        quantize: bool,
+    ) -> Result<()> {
+        let glu_fn = match j {
+            64 => self.cu_mmq_glu_j64,
+            128 => self.cu_mmq_glu_j128,
+            _ => {
+                return Err(KernelError::InvalidConfig(format!(
+                    "forward_mmq_glu_batch_d2d_rows: J must be 64/128; got {j}"
+                )))
+            }
+        }
+        .ok_or_else(|| {
+            KernelError::InvalidConfig(format!(
+                "forward_mmq_glu_batch_d2d_rows: J={j} variant not loaded"
+            ))
+        })?;
+        if m == 0 || m > 128 {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_mmq_glu_batch_d2d_rows: m must be in 1..=128; got {m}"
+            )));
+        }
+        if n % 128 != 0 {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_mmq_glu_batch_d2d_rows: n must be a multiple of 128; got {n}"
+            )));
+        }
+        let k = k_blocks * 256;
+        let row_bytes = k * 4;
+        let x_row_bytes = x_row * row_bytes;
+        let out_row_bytes = out_row * n * 4;
+        if x_row_bytes + m * row_bytes > x.size() * 4 {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_mmq_glu_batch_d2d_rows: x slice [{x_row}, {}+{m}) x {k} exceeds \
+                 tensor ({} f32)",
+                x_row,
+                x.size()
+            )));
+        }
+        if out_row_bytes + m * n * 4 > out.size() * 4 {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_mmq_glu_batch_d2d_rows: out slice [{out_row}, {}+{m}) x {n} \
+                 exceeds tensor ({} f32)",
+                out_row,
+                out.size()
+            )));
+        }
+        for (name, partials) in [("gate", partials_gate), ("up", partials_up)] {
+            if partials.size() < splits * m * n {
+                return Err(KernelError::InvalidConfig(format!(
+                    "forward_mmq_glu_batch_d2d_rows: {name} partials hold {} f32, need \
+                     {splits}*{m}*{n}",
+                    partials.size()
+                )));
+            }
+        }
+        let cu_stream = self.stream.cu_stream();
+        if quantize {
+            self.quantize_q8_1_window(x, x_row, x_qs, x_ds, m, k)?;
+        }
+
+        // Launch the fused GLU kernel: grid (n/128, ceil(m/J), splits).
+        {
+            let gw_ptr: u64 = packed_gate.device_pointer().cu_deviceptr();
+            let uw_ptr: u64 = packed_up.device_pointer().cu_deviceptr();
+            let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+            let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+            let ou_ptr: u64 = out.device_pointer().cu_deviceptr() + out_row_bytes as u64;
+            let pg_ptr: u64 = partials_gate.device_pointer().cu_deviceptr();
+            let pu_ptr: u64 = partials_up.device_pointer().cu_deviceptr();
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
+            let m_u32: u32 = m as u32;
+            let splits_u32: u32 = splits as u32;
+            let mut params: [*mut c_void; 11] = [
+                &gw_ptr as *const _ as *mut c_void,
+                &uw_ptr as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &ou_ptr as *const _ as *mut c_void,
+                &n_u32  as *const _ as *mut c_void,
+                &kb_u32 as *const _ as *mut c_void,
+                &m_u32  as *const _ as *mut c_void,
+                &splits_u32 as *const _ as *mut c_void,
+                &pg_ptr as *const _ as *mut c_void,
+                &pu_ptr as *const _ as *mut c_void,
+            ];
+            let grid_x = n_u32 / 128;
+            let grid_y = ((m_u32 as usize + j - 1) / j) as u32;
+            let block_dim = 256u32;
+            unsafe {
+                launch_kernel(
+                    glu_fn,
+                    (grid_x, grid_y, splits_u32),
+                    (block_dim, 1, 1),
+                    q4k_mmq_batch_sm120_ptx::glu_dynamic_smem(j) as u32,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("mmq_glu q4k gemm rows: {e}")))?;
+        }
+
+        // Fused split combine: out = silu(sum_s pg) * sum_s pu.
+        if splits > 1 {
+            let glu_reduce = self.cu_mmq_glu_reduce.ok_or_else(|| {
+                KernelError::InvalidConfig("q4k_mmq_glu_split_reduce not loaded".into())
+            })?;
+            let ou_ptr: u64 = out.device_pointer().cu_deviceptr() + out_row_bytes as u64;
+            let pg_ptr: u64 = partials_gate.device_pointer().cu_deviceptr();
+            let pu_ptr: u64 = partials_up.device_pointer().cu_deviceptr();
+            let total_u32: u32 = (m * n) as u32;
+            let splits_u32: u32 = splits as u32;
+            let mut params: [*mut c_void; 5] = [
+                &ou_ptr as *const _ as *mut c_void,
+                &pg_ptr as *const _ as *mut c_void,
+                &pu_ptr as *const _ as *mut c_void,
+                &total_u32 as *const _ as *mut c_void,
+                &splits_u32 as *const _ as *mut c_void,
+            ];
+            let grid_x = (total_u32 + 255) / 256;
+            unsafe {
+                launch_kernel(
+                    glu_reduce,
+                    (grid_x, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("mmq_glu_split_reduce: {e}")))?;
+        }
+
+        // No stream.synchronize() -- caller owns the sync.
+        Ok(())
+    }
+
+    /// Whether the GLU-fused mmq J variant is loaded (sm_120 + module
+    /// entries + the smem attribute accepted).
+    pub fn has_mmq_glu_batch(&self, j: usize) -> bool {
+        match j {
+            64 => self.cu_mmq_glu_j64.is_some(),
+            128 => self.cu_mmq_glu_j128.is_some(),
+            _ => false,
+        }
     }
 
     /// Stream-K batch GEMM: grid=(SM_COUNT,1,1), persistent blocks.
