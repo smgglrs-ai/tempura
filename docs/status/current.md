@@ -2252,6 +2252,44 @@ composition-invariance note); not measured here.
 
 ## Latest session status
 
+**STATUS 2026-11-30b (gdn-gpu round 4 — merge-regression caught and fixed,
+the gate re-run GREEN with ALL comparisons live; the branch is
+merge-ready):**
+
+- (1) THE MERGE REGRESSION: the mla-gpu merge (8497886) carried main's
+  3f28060 "drop the dangling prism.hadamard hook in gemm_d2d" -- which
+  dropped the REAL hook my branch had installed there (main's drop was a
+  compile fix for main's dangling copy; my branch had the working
+  original). Every gemm_d2d consumer lost the fold transform: the hybrid
+  lm_head + the m=1 FFN gemms. The first post-merge confirmation run
+  read ppl 1230919 (nll 14.02) -- and its "PASS" verdict was VACUOUS
+  (run with NO_CPU/NO_LLAMA, nothing compared). LESSON RECORDED: never
+  gate a confirmation run with the comparisons disabled. The re-run
+  after restoring the hook, with CPU + llama live:
+  **tempura GPU 14.4475 / tempura CPU 14.4452 / llama.cpp 14.4448 --
+  GPU/CPU 1.0002x, GPU/llama 1.0002x, PASS** (32 chunks, 8160 tokens,
+  0 NaN both sides). The merge fixups also rebuilt the forward_mla +
+  hybrid conflict regions from both parents (the auto-merge had left
+  unresolved markers committed -- masked locally because the default
+  feature set does not compile cutile_gpu_forward; ALWAYS build
+  --features cutile after touching that file).
+- (2) THE STANDING BATTERY on the final tree (fishtank): local engine
+  265 + kernels 591 PASS; cutile-gated kernels tests + the FWHT probe
+  PASS; sanitizer-gate: memcheck on bench-probe-q4k-batch +
+  bench-probe-q6k-batch + bench-decode-ops ALL PASS (0 errors), racecheck
+  on bench-probe-q4k-batch PASS (0 hazards); the q6k racecheck completed
+  its probe set green (no hand-written PTX or oxide kernel was touched
+  this round -- the only new GPU kernel is the cuTile-JIT hadamard,
+  bit-exact vs the CPU reference at every real Bonsai shape).
+- (3) MERGE-READINESS: origin/main (8497886) is fully contained in the
+  branch; the branch adds the hybrid GPU path + the round-2/3 fixes +
+  the merge fixups. Known pre-existing (NOT from this branch): the
+  cutile-gated test_spec_row_views_share_run_and_drop_clean KV-pool
+  failure introduced by the gemma-4 merge (8826846) -- recorded for the
+  gemma-4 owner.
+
+## Latest session status
+
 **STATUS 2026-11-30 (gdn-gpu round 3 — THE HYBRID GPU GATE IS GREEN: Bonsai 2
 4B runs on the RTX 5090 with ppl 14.4475 vs llama.cpp CUDA 14.4448 = 1.0002
 (gate 1.10), 0 NaN, 32 chunks/8160 tokens, GPU/CPU 1.00016; coherent greedy
