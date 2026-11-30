@@ -249,19 +249,33 @@ mod tests {
             .expect("stream");
 
         let block = 512usize;
-        for (m, width) in [(1usize, 512usize), (3, 1024), (2, 2048), (5, 512)] {
+        // (m, width, k): the real Bonsai FFN shapes, including the PADDED-
+        // signs case (k < width: signs defined on [0,k), +1 beyond, the
+        // activation tail zero) -- found necessary after the hybrid-FFN
+        // divergence hunt (2026-11-30).
+        for (m, width, k) in [
+            (1usize, 512usize, 512usize),
+            (3, 1024, 1024),
+            (2, 2048, 2048),
+            (5, 512, 512),
+            (64, 4096, 2560),
+            (35, 16384, 9216),
+            (1, 4096, 2560),
+        ] {
             let n = m * width;
             let x: Vec<f32> = (0..n)
                 .map(|i| (((i * 2654435761) % 10007) as f32 / 5003.5) - 1.0)
                 .collect();
-            let signs: Vec<f32> = (0..width)
+            let signs_k: Vec<f32> = (0..k)
                 .map(|i| if ((i * 48271) % 65537) % 2 == 0 { 1.0 } else { -1.0 })
                 .collect();
+            let mut signs = vec![1.0f32; width];
+            signs[..k].copy_from_slice(&signs_k);
 
             // CPU reference (engine/src/hadamard.rs semantics)
             let mut ref_out = x.clone();
             for row in ref_out.chunks_mut(width) {
-                for (v, &s) in row.iter_mut().zip(signs.iter()) {
+                for (v, &s) in row.iter_mut().zip(signs_k.iter()) {
                     *v *= s;
                 }
                 for blk in row.chunks_mut(block) {
