@@ -10143,8 +10143,31 @@ impl CutileGpuModel {
                     self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
                 }
             };
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let n2 = self.download_device_tensor(&normed2_dev);
+                let flat: Vec<f32> = n2.iter().take(seq_len * h).copied().collect();
+                wr("normed2", &flat);
+            }
             let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
             let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let g_h = self.download_device_tensor(&gate_dev);
+                let g_flat: Vec<f32> = g_h.iter().take(seq_len * inter).copied().collect();
+                wr("gate", &g_flat);
+                let u_h = self.download_device_tensor(&up_dev);
+                let u_flat: Vec<f32> = u_h.iter().take(seq_len * inter).copied().collect();
+                wr("up", &u_flat);
+            }
             let silu_dev = self
                 .cutile_elementwise
                 .silu_mul_device_scratch(
@@ -10178,6 +10201,15 @@ impl CutileGpuModel {
 
             // -- residual add (host) ------------------------------------------
             let down_host = self.download_device_tensor(&down_dev);
+            if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+                use std::io::Write;
+                let mut wr = |name: &str, d: &[f32]| {
+                    let mut f = std::fs::File::create(format!("/tmp/ffndmp_gpu_{name}.bin")).unwrap();
+                    for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                };
+                let d_flat: Vec<f32> = down_host.iter().take(seq_len * h).copied().collect();
+                wr("down", &d_flat);
+            }
             assert_eq!(down_host.len(), seq_len * h, "forward_hybrid: down_proj");
             for i in 0..seq_len * h {
                 hidden[i] += down_host[i];

@@ -7916,6 +7916,17 @@ where
                                 inter,
                             );
                         }
+                        if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 && seq_len > 1 {
+                            use std::io::Write;
+                            let mut wr = |name: &str, d: &[f32]| {
+                                let mut f = std::fs::File::create(format!("/tmp/ffndmp_cpu_{name}.bin")).unwrap();
+                                for &v in d { f.write_all(&v.to_le_bytes()).unwrap(); }
+                            };
+                            wr("normed2", &ffn_input[..seq_len * h]);
+                            wr("gate", &gate[..seq_len * inter]);
+                            wr("up", &up[..seq_len * inter]);
+                            wr("down", &down_out[..seq_len * h]);
+                        }
                         if cfg.parallel_attn_ffn {
                             for i in 0..seq_len * h {
                                 hidden[i] += o_proj[i] + down_out[i];
