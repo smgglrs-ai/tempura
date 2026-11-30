@@ -328,8 +328,25 @@ Ternary-Bonsai-2-4B/27B, ppl-gated vs llama.cpp, see docs/status):
   - `Q1_0 = 41` — companion 1-bit format (not used by Bonsai 2).
   - CPU vec-dot in the ggml registry (`vec_dot_q2_0_q8_0` — two Q8_0
     blocks per Q2_0 block, unit-gated) + typed mmap path. GPU Q2 paths
-    (`cutile_quantized_gemm.rs`, `oxide_q2_gemv_host.rs`) still parse
-    the OLD gen-1 layout — Bonsai 2 GPU support is open work.
+    (`cutile_quantized_gemm.rs`, `oxide_q2_gemv_host.rs`) RETARGETED to
+    the upstream layout (2026-11-30, branch q2-gpu): 5-u32-per-block GPU
+    format (f32 scale + the 16 raw qs bytes as LE u32 words — element e
+    is bit-pair e%16 of word e/16, so packing is a byte-copy); decode
+    GEMV (oxide `q2_0_gemv_decode`, smem-staged x, >48 KB staging
+    opted in via cuFuncSetAttribute) + prefill rows kernel
+    (`q2_0_gemv_rows`: row loop inside the program, x from global with a
+    row-stride param, per-row BIT-IDENTICAL to the decode kernel);
+    maybe_upload_q2 re-enabled (bytes from the TYPED registry — get_q2
+    stays empty for upstream files; TEMPURA_NO_Q2_GPU=1 bisects);
+    forward_hybrid's FFN + lm_head route through gemm_any_d2d_slot so
+    the packed weights dispatch; hd_prepare's signs-key lookup gained
+    the Q2 arm. VALIDATED on Bonsai 2 4B (GPU ppl 14.4435 vs llama
+    14.4448-class = 0.9999x, 32 chunks, 0 NaN) and **27B on GPU**
+    (ppl 10.2727 vs llama.cpp 10.2709 = 1.0002x in-bench / 1.0018x vs
+    the recorded number, 16 chunks, 0 NaN, ~9.0 GB VRAM on 32 GB) —
+    see docs/status 2026-11-30d. The m>=2 ragged batch graphs / CUDA
+    decode graphs for Q2 (serving path) remain open work (hybrid
+    serving is v1 single-session eager anyway).
   - **prism.hadamard activation runtime** (`engine/src/hadamard.rs`):
     Bonsai 2 stores every large weight in a blockwise-rotated basis
     (W_f = W·D·H, block 512/1024 Sylvester-Walsh Hadamard + explicit
@@ -359,13 +376,14 @@ cross-check) — Bonsai 2 4B GPU ppl **14.4475 vs llama.cpp CUDA 14.4448
 = 1.0002** (32 chunks, 0 NaN; host-bridged baseline), coherent greedy
 through the OpenAI server. The attention sublayers remain host-bridged.
 v1 scope: single-session, eager, no CUDA-graph/batch/spec paths (guarded
-with asserts); the GPU attention bridge removal, native upstream-Q2_0
-kernels (the 27B needs them — f32 does not fit 32GB), and the 27B
-confirmation are open work. NOTE: forward_hybrid advances the session
-KV counter itself (append_kv writes but does not bump seq_len — the
-round-3 bug) and resets the GPU GDN device state ONCE PER FORWARD at
-position==0 (a per-layer reset wiped earlier layers' conv rolls — the
-gdn-kernel round's bug).
+with asserts); the GPU attention bridge removal remains open work, and
+the native upstream-Q2_0 kernels + the 27B confirmation LANDED
+2026-11-30 (branch q2-gpu — see the PrismML section above; 27B GPU ppl
+10.2727 = 1.0002x llama, ~9.0 GB VRAM). NOTE: forward_hybrid advances
+the session KV counter itself (append_kv writes but does not bump
+seq_len — the round-3 bug) and resets the GPU GDN device state ONCE PER
+FORWARD at position==0 (a per-layer reset wiped earlier layers' conv
+rolls — the gdn-kernel round's bug).
 The branch also carries the fix for the tied-lm_head fold shadowing (the
 MLA merge broke every Bonsai CPU ppl, 16.70 -> 665904; fixed + validated
 1.00003 vs llama CUDA) and compiles where the bare cherry-pick on main

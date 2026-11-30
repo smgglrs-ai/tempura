@@ -1546,6 +1546,34 @@ impl CutileGpuModel {
         Ok(())
     }
 
+    /// Standard projection upload priority (Q4K -> Q6K -> Q2_0 -> f32
+    /// dequant), shared by the layer loop's `try_proj` and the GDN geometry
+    /// upload. Returns whether the weight landed in ANY device map.
+    #[allow(clippy::too_many_arguments)]
+    fn try_upload_proj_std(
+        matmul: &CutileMatMul,
+        dw: &mut HashMap<String, DeviceWeight>,
+        dw_q4k: &mut HashMap<String, DeviceWeightQ4K>,
+        dw_q6k: &mut HashMap<String, DeviceWeightQ6K>,
+        dw_q2: &mut HashMap<String, DeviceWeightQ2>,
+        qw: &QuantizedWeights,
+        name: &str,
+        n: usize,
+        k: usize,
+    ) -> Result<bool, tempura_kernels::KernelError> {
+        if Self::maybe_upload_q4k(matmul.stream(), dw_q4k, qw, name, n, k)? {
+            return Ok(true);
+        }
+        if Self::maybe_upload_q6k(matmul.stream(), dw_q6k, qw, name, n, k)? {
+            return Ok(true);
+        }
+        if Self::maybe_upload_q2(matmul.stream(), dw_q2, qw, name, n, k)? {
+            return Ok(true);
+        }
+        Self::maybe_upload(matmul, dw, qw, name, n, k)?;
+        Ok(dw.contains_key(name))
+    }
+
     /// Upload a Q2_0 weight in packed GPU format (no f32 dequantization).
     ///
     /// Converts the raw UPSTREAM ggml Q2_0 bytes (QK=64, 18 B/block: f16
@@ -2569,11 +2597,15 @@ impl CutileGpuModel {
     /// `GdnGpuState` doc). Returns None when any required piece is absent
     /// or the geometry is outside the kernels' envelope (non-pow2
     /// head_dim), leaving the host bridge in charge.
+    #[allow(clippy::too_many_arguments)]
     fn upload_gdn(
         matmul: &CutileMatMul,
         qw: &QuantizedWeights,
         config: &ModelConfig,
         dw: &mut HashMap<String, DeviceWeight>,
+        dw_q4k: &mut HashMap<String, DeviceWeightQ4K>,
+        dw_q6k: &mut HashMap<String, DeviceWeightQ6K>,
+        dw_q2: &mut HashMap<String, DeviceWeightQ2>,
     ) -> Result<Option<GdnGpuState>, tempura_kernels::KernelError> {
         let stream = matmul.stream();
         use tempura_kernels::quantized::{Q2_0_BLOCK_BYTES, Q2_0_BLOCK_SIZE};
@@ -2692,39 +2724,52 @@ impl CutileGpuModel {
                 .unwrap_or_else(|| vec![0.0f32; heads]);
             small.insert(format!("{p}.ssm.dt_proj.bias"), upl(dtb)?);
 
-            // Projections (f32-dequant; k = h for the input side, dn_dim
-            // for out_proj -- same maybe_upload as the FFN weights).
+            // Projections through the STANDARD quant priority (Q4K -> Q6K ->
+            // Q2_0 -> f32 dequant): the Bonsai GDN tensors are upstream Q2_0
+            // and the f32 dequant of the 27B's 48 GDN layers does not fit
+            // 32 GB VRAM (native Q2 does, ~9 GB total). k = h for the input
+            // side, dn_dim for out_proj -- same chain as the FFN weights.
+            fn landed(
+                dw: &HashMap<String, DeviceWeight>,
+                dw_q4k: &HashMap<String, DeviceWeightQ4K>,
+                dw_q6k: &HashMap<String, DeviceWeightQ6K>,
+                dw_q2: &HashMap<String, DeviceWeightQ2>,
+                name: &str,
+            ) -> bool {
+                dw.contains_key(name)
+                    || dw_q4k.contains_key(name)
+                    || dw_q6k.contains_key(name)
+                    || dw_q2.contains_key(name)
+            }
             if has_in_proj {
-                Self::maybe_upload(matmul, dw, qw, &in_proj_name, 4 * dn_dim, h)?;
+                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &in_proj_name, 4 * dn_dim, h)?;
             } else {
-                Self::maybe_upload(matmul, dw, qw, &qkv_name, qkv_cols, h)?;
-                Self::maybe_upload(matmul, dw, qw, &gate_name, dn_dim, h)?;
+                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &qkv_name, qkv_cols, h)?;
+                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &gate_name, dn_dim, h)?;
             }
             let has_ba = proj_cols(&ba_name).is_some();
             if has_ba {
-                Self::maybe_upload(matmul, dw, qw, &ba_name, 2 * heads, h)?;
+                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &ba_name, 2 * heads, h)?;
             } else {
-                Self::maybe_upload(matmul, dw, qw, &alpha_name, heads, h)?;
-                Self::maybe_upload(matmul, dw, qw, &beta_name, heads, h)?;
+                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &alpha_name, heads, h)?;
+                Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &beta_name, heads, h)?;
             }
-            Self::maybe_upload(matmul, dw, qw, &out_proj_name, h, dn_dim)?;
+            Self::try_upload_proj_std(matmul, dw, dw_q4k, dw_q6k, dw_q2, qw, &out_proj_name, h, dn_dim)?;
 
             // Every projection must have landed (a missing one means the
             // host bridge is the only correct path).
             let mut ok = has_in_proj || has_qkv;
             if has_in_proj {
-                ok = ok && dw.contains_key(&in_proj_name);
+                ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &in_proj_name);
             } else {
-                ok = ok
-                    && dw.contains_key(&qkv_name)
-                    && dw.contains_key(&gate_name);
+                ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &qkv_name) && landed(dw, dw_q4k, dw_q6k, dw_q2, &gate_name);
             }
             if !has_ba {
-                ok = ok && dw.contains_key(&alpha_name) && dw.contains_key(&beta_name);
+                ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &alpha_name) && landed(dw, dw_q4k, dw_q6k, dw_q2, &beta_name);
             } else {
-                ok = ok && dw.contains_key(&ba_name);
+                ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &ba_name);
             }
-            ok = ok && dw.contains_key(&out_proj_name);
+            ok = ok && landed(dw, dw_q4k, dw_q6k, dw_q2, &out_proj_name);
             if !ok {
                 return Ok(None);
             }
@@ -3717,7 +3762,7 @@ impl CutileGpuModel {
         let gdn_state: Option<GdnGpuState> = if config.layer_kinds.is_some()
             && std::env::var("TEMPURA_NO_GDN_GPU").as_deref() != Ok("1")
         {
-            match Self::upload_gdn(&matmul, qw, config, &mut dw) {
+            match Self::upload_gdn(&matmul, qw, config, &mut dw, &mut dw_q4k, &mut dw_q6k, &mut dw_q2) {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("[gdn-gpu] upload failed, host bridge covers: {e}");
@@ -12580,17 +12625,13 @@ impl CutileGpuModel {
         let alpha_name = format!("{prefix}.ssm.alpha.weight");
         let beta_name = format!("{prefix}.ssm.beta.weight");
         let out_proj_name = format!("{prefix}.ssm.out_proj.weight");
+        // All GDN projection GEMMs route through gemm_any_d2d_slot: with the
+        // native Q2_0 upload the Bonsai GDN tensors live in device_weights_q2
+        // (the m=1 oxide GEMV / m>1 rows kernel), exactly like the hybrid FFN
+        // (q2-gpu round). The f32 bisect (TEMPURA_NO_Q2_GPU=1) falls through
+        // to the exact f32 paths.
         let gemm = |a: &Arc<Tensor<f32>>, name: &str, slot: usize| -> Arc<Tensor<f32>> {
-            if m == 1 {
-                let a2: Arc<Tensor<f32>> = a
-                    .clone()
-                    .reshape(&[1, self.h_pad])
-                    .expect("gdn_sublayer_gpu: operand reshape")
-                    .into();
-                self.gemm_d2d(&a2, name, 1)
-            } else {
-                self.gemm_any_d2d_slot(a, name, m, slot)
-            }
+            self.gemm_any_d2d_slot(a, name, m, slot)
         };
 
         // x = the projection output whose conv-input prefix feeds conv1d;
@@ -12716,19 +12757,38 @@ impl CutileGpuModel {
             )
             .expect("gdn_sublayer_gpu: norm_z");
         let nz_arc = Arc::new(nz);
-        let dn_pad = self
+        // out_proj's stored row width: whichever map holds it (f32 k_pad,
+        // or k rounded to the quant block for the packed formats -- the
+        // Q2 native upload, q2-gpu round). pad_rows_device zero-pads the
+        // norm_z rows up to it; the pad tail contributes exact zeros.
+        let out_proj_k = self
             .device_weights
             .get(&out_proj_name)
-            .expect("gdn_sublayer_gpu: out_proj weight")
-            .k_pad;
+            .map(|d| d.k_raw)
+            .or_else(|| {
+                self.device_weights_q4k
+                    .get(&out_proj_name)
+                    .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+            })
+            .or_else(|| {
+                self.device_weights_q6k
+                    .get(&out_proj_name)
+                    .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .or_else(|| {
+                self.device_weights_q2
+                    .get(&out_proj_name)
+                    .map(|d| d.k_blocks * Q2_0_QK)
+            })
+            .expect("gdn_sublayer_gpu: out_proj weight");
+        let dn_pad = next_pow2(out_proj_k.div_ceil(BK) * BK);
         let nz_pad = self.pad_rows_device(&nz_arc, dn_dim, dn_pad, m, &self.gdn_pad_scratch);
         let out = if m == 1 {
-            let a2: Arc<Tensor<f32>> = nz_pad
-                .clone()
-                .reshape(&[1, dn_pad])
-                .expect("gdn_sublayer_gpu: out_proj operand reshape")
-                .into();
-            self.gemm_d2d(&a2, &out_proj_name, 1)
+            // gemm_q2_d2d_slot consumes the flat rank-1 operand (it
+            // reshapes internally); the f32 route's gemm_d2d_slot m=1
+            // coalesced GEMV likewise takes rank-1 (the hybrid lm_head
+            // flattening note, 2026-11-29).
+            self.gemm_any_d2d_slot(&nz_pad, &out_proj_name, 1, SLOT_GDN_OUT)
         } else {
             // norm_z emits a flat rank-1 buffer -- the tiled GEMM wants
             // rank-2 [m, dn_pad].
