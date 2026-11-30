@@ -9972,7 +9972,11 @@ impl CutileGpuModel {
         let a_mat;
         let a_flat = if std::env::var("TEMPURA_HD_MATERIALIZE").as_deref() == Ok("1") {
             let host = self.download_device_tensor(&a_flat);
-            a_mat = self.to_device(&host, 1, mm * w);
+            a_mat = Arc::new(
+                api::copy_host_vec_to_device(&Arc::new(host))
+                    .sync_on(self.matmul.stream())
+                    .expect("hd_prepare: materialize upload failed"),
+            );
             a_mat
         } else {
             a_flat
