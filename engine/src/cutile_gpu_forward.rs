@@ -8780,6 +8780,22 @@ impl CutileGpuModel {
                 .into();
             return self.gemm_d2d_slot(&a2, weight_name, m, slot);
         }
+        // f32 fallthrough: the m=1 coalesced GEMV requires a RANK-2 [1, w]
+        // operand, but the hybrid/GDN paths hand the gemm the flat rank-1
+        // rmsnorm outputs (and hd_prepare's clean copy is rank-1 too).
+        // Normalize the rank here -- every other m=1 consumer (the quant
+        // slot GEMVs) reshapes internally and is rank-agnostic.
+        let a_f32;
+        let a = if m == 1 && a.shape().len() == 1 {
+            let w = a.shape()[0] as usize;
+            a_f32 = Arc::clone(a)
+                .reshape(&[1, w])
+                .expect("gemm_any_d2d_slot: m=1 rank-1 -> [1, w] reshape")
+                .into();
+            &a_f32
+        } else {
+            a
+        };
         self.gemm_d2d_slot(a, weight_name, m, slot)
     }
 
