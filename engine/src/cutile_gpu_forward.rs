@@ -11778,12 +11778,12 @@ impl CutileGpuModel {
                     let a = self.download_device_tensor(&Self::mla_flat(&act));
                     let dv = self.download_device_tensor(&Self::mla_flat(&down_pad));
                     std::fs::write(
-                        "/tmp/mla-dump-expert-act.gpu.bin",
+                        format!("/tmp/mla-dump-expert-act.{e}.{n_e}.gpu.bin"),
                         a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
                     )
                     .unwrap();
                     std::fs::write(
-                        "/tmp/mla-dump-expert-down.gpu.bin",
+                        format!("/tmp/mla-dump-expert-down.{e}.{n_e}.gpu.bin"),
                         dv.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
                     )
                     .unwrap();
