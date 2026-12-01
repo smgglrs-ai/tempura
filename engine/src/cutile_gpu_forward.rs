@@ -745,13 +745,25 @@ struct MlaGpuState {
     /// MLA offset/width -- kv_lora 512, rope 64, nope 128, v_head 128,
     /// q_head_dim 192, h 2048 -- is a multiple).
     c_tile: usize,
-    /// Private m>1 GEMM output buffers keyed (weight name, element
-    /// count).  KEYED BY NAME: the size-only key let every n=2048 GEMM
-    /// (o_proj, shared down, expert downs) share ONE buffer -- an expert
-    /// down clobbered the still-live shared-expert accumulator (the
-    /// uncorrelated-but-right-norm MoE garbage on V2-Lite).  Same weight
-    /// across layers reuses its buffer stream-ordered.
-    mla_out_bufs: RefCell<HashMap<(String, usize), Arc<Tensor<f32>>>>,
+    /// Private GEMM output buffers keyed by weight name, GROW-ONLY
+    /// capacity (the 2026-12-01d OOM fix: the old (name, element-count)
+    /// key allocated a NEW buffer for every distinct n_e the per-expert
+    /// prefill path produced -- unbounded growth, ~1.5-2 GB/chunk, OOM'd
+    /// the 8-chunk ppl at chunk 3).  KEYED BY NAME: the size-only key let
+    /// every n=2048 GEMM (o_proj, shared down, expert downs) share ONE
+    /// buffer -- an expert down clobbered the still-live shared-expert
+    /// accumulator (the uncorrelated-but-right-norm MoE garbage on
+    /// V2-Lite).  Same weight across layers reuses its buffer
+    /// stream-ordered; callers receive an exact-size alias VIEW of the
+    /// first `want` elements (the backing buffer may be larger).
+    mla_out_bufs: RefCell<HashMap<String, Arc<Tensor<f32>>>>,
+    /// Per-expert gate/up/down GEMM output rotation (prefill path): three
+    /// grow-only cells shared across ALL experts -- the per-NAME pool
+    /// above would still hold ~5k expert-named buffers (2+ GB steady
+    /// state at 512-token chunks).  Liveness: gate (cell 0) and up (cell
+    /// 1) are both consumed by the SiLU; the down (cell 0 again -- gate
+    /// is dead by then) is consumed by the scatter-accumulate.
+    moe_expert_bufs: RefCell<[Option<Arc<Tensor<f32>>>; 2]>,
     /// Latent (kv_a) RMSNorm: blocks = seq rows of kv_lora.
     latent_norm: RefCell<RmsnormScratch>,
     /// q_a RMSNorm (q_lora models; scratch reused as [seq, q_lora]).
@@ -4639,6 +4651,7 @@ impl CutileGpuModel {
                     .expect("mla qa norm scratch"),
                 ),
                 mla_out_bufs: RefCell::new(HashMap::new()),
+                moe_expert_bufs: RefCell::new([None, None]),
                 q_attn_buf: RefCell::new(None),
                 k_pad_buf: RefCell::new(None),
                 q_nope_buf: RefCell::new(None),
@@ -11847,7 +11860,13 @@ impl CutileGpuModel {
         let ms = self.mla.as_ref().unwrap();
         let padded: Arc<Tensor<f32>> = {
             let mut bufs = ms.gemv_pad_bufs.borrow_mut();
-            match bufs.get(&(m, pad_cols)) {
+            // Bounded: the (m, width) key grows one entry per distinct
+            // per-expert row count; evict the whole (Arc-valued) map when
+            // it outgrows the cap -- live tensors survive via their Arcs.
+            if bufs.len() > 32 {
+                bufs.clear();
+            }
+                        match bufs.get(&(m, pad_cols)) {
                 Some(buf) => buf.clone(),
                 None => {
                     let buf = Arc::new(
@@ -11908,7 +11927,13 @@ impl CutileGpuModel {
             let ms = self.mla.as_ref().unwrap();
             let padded: Arc<Tensor<f32>> = {
                 let mut bufs = ms.gemv_pad_bufs.borrow_mut();
-                match bufs.get(&(1, cols)) {
+            // Bounded: the (m, width) key grows one entry per distinct
+            // per-expert row count; evict the whole (Arc-valued) map when
+            // it outgrows the cap -- live tensors survive via their Arcs.
+            if bufs.len() > 32 {
+                bufs.clear();
+            }
+                            match bufs.get(&(1, cols)) {
                     Some(buf) => buf.clone(),
                     None => {
                         let buf = Arc::new(
@@ -11953,7 +11978,13 @@ impl CutileGpuModel {
         let ms = self.mla.as_ref().unwrap();
         let dst: Arc<Tensor<f32>> = {
             let mut bufs = ms.gemv_pad_bufs.borrow_mut();
-            match bufs.get(&(m, width)) {
+            // Bounded: the (m, width) key grows one entry per distinct
+            // per-expert row count; evict the whole (Arc-valued) map when
+            // it outgrows the cap -- live tensors survive via their Arcs.
+            if bufs.len() > 32 {
+                bufs.clear();
+            }
+                        match bufs.get(&(m, width)) {
                 Some(buf) => buf.clone(),
                 None => {
                     // rank-2 [m, width]: the tiled GEMM requires a rank-2 x
@@ -12006,20 +12037,26 @@ impl CutileGpuModel {
         }
         let stream = self.matmul.stream();
         let ms = self.mla.as_ref().unwrap();
-        let key = (name.to_string(), want);
+        let key = name.to_string();
         let dst: Arc<Tensor<f32>> = {
             let mut bufs = ms.mla_out_bufs.borrow_mut();
-            match bufs.get(&key) {
-                Some(buf) => buf.clone(),
-                None => {
-                    let buf = Arc::new(
-                        api::zeros::<f32>(&[want])
-                            .sync_on(stream)
-                            .expect("MLA GPU: gemm out alloc failed"),
-                    );
-                    bufs.insert(key, buf.clone());
-                    buf
-                }
+            let need = match bufs.get(&key) {
+                Some(buf) => buf.size() < want,
+                None => true,
+            };
+            if need {
+                // Grow-only: replaces the undersized backing buffer; the
+                // old one frees when its last view clone drops (the
+                // stream-ordered copy below never touches it).
+                let buf: Arc<Tensor<f32>> = Arc::new(
+                    api::zeros::<f32>(&[want])
+                        .sync_on(stream)
+                        .expect("MLA GPU: gemm out alloc failed"),
+                );
+                bufs.insert(key, buf.clone());
+                buf
+            } else {
+                bufs.get(&key).unwrap().clone()
             }
         };
         unsafe {
@@ -12031,7 +12068,75 @@ impl CutileGpuModel {
             )
             .expect("MLA GPU: gemm out D->D failed");
         }
-        dst
+        Self::mla_view(&dst, want)
+    }
+
+    /// Exact-size [n] alias view of the first `n` elements of `buf` (the
+    /// grow-only pool's backing buffer may be larger; consumers read
+    /// exactly `n`).  Rank-1, matching the fresh-alloc shape the callers
+    /// were written against.
+    fn mla_view(buf: &Arc<Tensor<f32>>, n: usize) -> Arc<Tensor<f32>> {
+        // SAFETY: read/alias view of a pool backing buffer that outlives
+        // every view (held by the same MlaGpuState map); 4-byte aligned.
+        unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                buf.device_pointer().cu_deviceptr(),
+                buf.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        }
+        .into()
+    }
+
+    /// [`Self::mla_gemm`] into a CALLER-PROVIDED rotation cell (the
+    /// per-expert prefill loop: two grow-only cells serve every expert's
+    /// gate/up/down -- the per-name pool would hold ~5k expert buffers).
+    /// `cell` 0 = gate, 1 = up; the down reuses cell 0 (gate is dead
+    /// after the SiLU).
+    fn mla_gemm_cell(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        name: &str,
+        m: usize,
+        n_out: usize,
+        cell: usize,
+    ) -> Arc<Tensor<f32>> {
+        let out = self.g4_gemm_ple(a, name, m);
+        let want = m * n_out;
+        if out.size() < want {
+            panic!("MLA GPU: GEMM {name} produced {} elements, need {want}", out.size());
+        }
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let dst: Arc<Tensor<f32>> = {
+            let mut cells = ms.moe_expert_bufs.borrow_mut();
+            let need = match &cells[cell] {
+                Some(buf) => buf.size() < want,
+                None => true,
+            };
+            if need {
+                let buf: Arc<Tensor<f32>> = Arc::new(
+                    api::zeros::<f32>(&[want])
+                        .sync_on(stream)
+                        .expect("MLA GPU: gemm cell alloc failed"),
+                );
+                cells[cell] = Some(buf.clone());
+                buf
+            } else {
+                cells[cell].as_ref().unwrap().clone()
+            }
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                dst.device_pointer().cu_deviceptr(),
+                out.device_pointer().cu_deviceptr(),
+                want,
+                stream,
+            )
+            .expect("MLA GPU: gemm cell D->D failed");
+        }
+        Self::mla_view(&dst, want)
     }
 
     /// Zero `n` f32 elements of a device buffer (cudaMemsetD32Async).
@@ -12151,7 +12256,13 @@ impl CutileGpuModel {
                     width: usize|
          -> Arc<Tensor<f32>> {
             let mut bufs = ms.silu_bufs.borrow_mut();
-            let e = bufs.entry(m * width).or_insert(None);
+                // Bounded (the 2026-12-01d OOM fix): the size-only key grows
+                // one entry per distinct expert row count -- evict the whole
+                // (Arc-valued) map at the cap; live tensors survive via Arcs.
+                if bufs.len() > 24 {
+                    bufs.clear();
+                }
+                            let e = bufs.entry(m * width).or_insert(None);
             let out = self
                 .cutile_elementwise
                 .silu_mul_device_scratch(gate, up, m, width, e, stream)
@@ -13070,7 +13181,13 @@ impl CutileGpuModel {
             );
             let act = {
                 let mut bufs = ms.silu_bufs.borrow_mut();
-                let e = bufs.entry(seq_len * s_inter).or_insert(None);
+                // Bounded (the 2026-12-01d OOM fix): the size-only key grows
+                // one entry per distinct expert row count -- evict the whole
+                // (Arc-valued) map at the cap; live tensors survive via Arcs.
+                if bufs.len() > 24 {
+                    bufs.clear();
+                }
+                                let e = bufs.entry(seq_len * s_inter).or_insert(None);
                 let out = self
                     .cutile_elementwise
                     .silu_mul_device_scratch(
@@ -13247,7 +13364,13 @@ impl CutileGpuModel {
             *ms.moe_u_out.borrow_mut() = Some(u_out.clone());
             let act = {
                 let mut bufs = ms.silu_bufs.borrow_mut();
-                let e = bufs.entry(n_used * e_inter).or_insert(None);
+                // Bounded (the 2026-12-01d OOM fix): the size-only key grows
+                // one entry per distinct expert row count -- evict the whole
+                // (Arc-valued) map at the cap; live tensors survive via Arcs.
+                if bufs.len() > 24 {
+                    bufs.clear();
+                }
+                                let e = bufs.entry(n_used * e_inter).or_insert(None);
                 let out = self
                     .cutile_elementwise
                     .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, e, stream)
@@ -13428,20 +13551,28 @@ impl CutileGpuModel {
             };
             let ep = format!("{p}.mlp.experts.{e}");
             let trace_this = moe_trace && e == selections[seq_len - 1].first().map(|s| s.0).unwrap_or(usize::MAX);
-            let gate = self.mla_gemm(
+            let gate = self.mla_gemm_cell(
                 &self.mla_gemm_in(&x_e, h_pad, h_pad, n_e, &format!("{ep}.gate_proj.weight")),
                 &format!("{ep}.gate_proj.weight"),
                 n_e,
                 e_inter,
+                0,
             );
-            let up = self.mla_gemm(
+            let up = self.mla_gemm_cell(
                 &self.mla_gemm_in(&x_e, h_pad, h_pad, n_e, &format!("{ep}.up_proj.weight")),
                 &format!("{ep}.up_proj.weight"),
                 n_e,
                 e_inter,
+                1,
             );
             let act = {
                 let mut bufs = ms.silu_bufs.borrow_mut();
+                // Bounded (the 2026-12-01d OOM fix): the size-only key grows
+                // one entry per distinct expert row count -- evict the whole
+                // (Arc-valued) map at the cap; live tensors survive via Arcs.
+                if bufs.len() > 24 {
+                    bufs.clear();
+                }
                 let e2 = bufs.entry(n_e * e_inter).or_insert(None);
                 let out = self
                     .cutile_elementwise
@@ -13471,11 +13602,12 @@ impl CutileGpuModel {
             // the weight's stored width (Q6K k_store for the re-encoded
             // Q8_0 sources, k_pad for f32) -- the padded tail is zero on
             // both sides, so the extra K contributes exact zeros.
-            let down = self.mla_gemm(
+            let down = self.mla_gemm_cell(
                 &self.mla_gemm_in(&act, e_inter, e_inter_q6k, n_e, &format!("{ep}.down_proj.weight")),
                 &format!("{ep}.down_proj.weight"),
                 n_e,
                 h,
+                0,
             );
             let down_pad = self.mla_pad_rows(&down, h, h_pad, n_e);
             if trace_this {
