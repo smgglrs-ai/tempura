@@ -1126,28 +1126,197 @@ mod kernels {
         // the MIR always-inline size budget stay un-inlined at the
         // PostMem2Reg pause and the Lean exporter fail-closes on the call.
         // Body is a byte-for-byte copy of the shared helper (including the
-        // f16-subnormal normalization -- the 2026-10-28 bug fix).
+        // round-to-nearest f16-subnormal path and the exp16>=31 inf clamp
+        // -- the bcb9221 fix; the 2026-12-01 round found the previous
+        // inline diverged from the helper for d < 127*2^-14).
         let gid = (bid as u64) * 128 + tid as u64;
         if lane == 0 && gid < k as u64 {
             let bits = d.to_bits();
             let sign = (bits >> 16) & 0x8000;
             let exp = (bits >> 23) & 0xFF;
             let mant = bits & 0x7FFFFF;
-            let h = if exp == 0 {
-                if mant == 0 {
-                    sign
-                } else {
-                    let s = mant.leading_zeros() - 11; // 0..=9
-                    let m = mant << s;
-                    sign | (((113 - s) as u32) << 10) | ((m & 0x3FF) >> 1)
-                }
-            } else if exp == 255 {
+            let h = if exp == 255 {
                 sign | 0x7C00 | (mant >> 13)
             } else {
-                sign | (((exp - 127 + 15) as u32) << 10) | (mant >> 13)
+                let exp16 = (exp as i32) - 127 + 15;
+                if exp16 <= 0 {
+                    if exp16 < -10 {
+                        sign
+                    } else {
+                        let shift = 14 - exp16; // 14..=24
+                        let full = 0x0080_0000u32 | mant;
+                        let sub = full >> shift;
+                        let rem = full & ((1u32 << shift) - 1);
+                        let half = 1u32 << (shift - 1);
+                        let sub = if rem >= half { sub + 1 } else { sub };
+                        if sub >= 0x400 {
+                            sign | 0x0400
+                        } else {
+                            sign | sub
+                        }
+                    }
+                } else if exp16 >= 31 {
+                    sign | 0x7C00
+                } else {
+                    sign | ((exp16 as u32) << 10) | (mant >> 13)
+                }
             };
             // q8_blk == gid/32 exactly for the lane==0 writer (block=128).
             out_ds[(gid / 32) as usize] = h | ((sumqi & 0xFFFF) << 16);
+        }
+    }
+
+    /// The PRODUCTION 8-lane `quantize_q8_1` re-expressed in the verified
+    /// grammar (2026-11-30, the recorded verify-adoption follow-up).
+    /// Byte-identical outputs by construction: per-element arithmetic,
+    /// qs/ds layouts, and the ds rowsum stash are unchanged, and the
+    /// reductions (max and integer-sum butterflies) are exact regardless
+    /// of tree shape. Helpers expanded inline per the kernels/AGENTS.md
+    /// recipe (`quantize_q8_1_elem` x4, `f32_to_f16_bits` -- the full
+    /// helper body incl. the round-to-nearest f16-subnormal path; the
+    /// 2026-12-01 round found and fixed a divergence there).
+    ///
+    /// Write-index derivation (recipe rule 4): a warp covers 4 Q8_1
+    /// blocks = 128 elements = 32 output words, so for the global thread
+    /// index gid (= bid*128 + tid):
+    ///   blk * 8 + s == gid   exactly (every lane owns one 4-element
+    ///                        quartet and writes one u32 at index gid),
+    ///   blk == gid / 8,  s == gid % 8,  base == gid * 4.
+    /// The qs writer domain is all threads with gid*4 < k (the word's
+    /// first element in range) -- injective since the index IS gid; the
+    /// ds writer domain is gid%8 == 0 (s == 0) with index gid/8 --
+    /// injective on that domain. All guard math is u64 (recipe rule 3).
+    ///
+    /// Lean 4 verification (cuda-oxide #[verify] preview):
+    /// - `no_oob_idx(x, out_qs, out_ds)`: x reads at gid*4+{0..3} guarded
+    ///   by < k <= x.len(); out_qs[gid] guarded by gid*4 < k with
+    ///   out_qs.len() >= out_ds.len()*8 >= 8*ceil(k/32) > k/4 > gid;
+    ///   out_ds[gid/8] guarded by the block-existence check
+    ///   gid/8 < ceil(k/32) (== 32*blk < k).
+    /// - `disjoint_writes(out_qs, out_ds)`: both writer maps are exact
+    ///   divisions of gid (identity and /8), injective on their guarded
+    ///   domains.
+    ///
+    /// NOTE: `quantize_q8_1` (DisjointSlice form) stays the production
+    /// entry point until the fishtank round swaps the launch to this
+    /// twin and re-runs the probe/sanitizer battery (the same adoption
+    /// ladder `quantize_q8_1_verified` documents).
+    #[launch_contract(
+        domain = 1,
+        block = (128, 1, 1),
+        requires = (x.len() >= k, out_ds.len() * 32 >= k, out_qs.len() >= out_ds.len() * 8),
+    )]
+    #[verify(no_oob_idx(x, out_qs, out_ds), disjoint_writes(out_qs, out_ds))]
+    #[kernel]
+    pub fn quantize_q8_1_verified8(
+        out_qs: &mut [u32],  // [K/4] packed i8 activations
+        out_ds: &mut [u32],  // [K/32] f16 scale (u16 in low bits)
+        x: &[f32],
+        k: u32,
+    ) {
+        let tid = thread::threadIdx_x();
+        let bid = thread::blockIdx_x();
+        let gid = (bid as u64) * 128 + tid as u64;
+        // Q8_1 block existence: gid/8 < ceil(k/32)  <=>  32*(gid/8) < k
+        // (ceil(k/32) is the least m with 32m >= k).
+        let n_blocks = ((k as u64) + 31) / 32;
+        if gid / 8 < n_blocks {
+            let base = gid * 4; // this lane's 4-element quartet start
+            // Per-element range guard: identical zero-fill semantics to
+            // the production kernel for any k.
+            let x0 = if base < k as u64 { x[base as usize] } else { 0.0_f32 };
+            let x1 = if base + 1 < k as u64 { x[(base + 1) as usize] } else { 0.0_f32 };
+            let x2 = if base + 2 < k as u64 { x[(base + 2) as usize] } else { 0.0_f32 };
+            let x3 = if base + 3 < k as u64 { x[(base + 3) as usize] } else { 0.0_f32 };
+
+            let a0 = if x0 < 0.0 { -x0 } else { x0 };
+            let a1 = if x1 < 0.0 { -x1 } else { x1 };
+            let a2 = if x2 < 0.0 { -x2 } else { x2 };
+            let a3 = if x3 < 0.0 { -x3 } else { x3 };
+            let mut m = a0;
+            if a1 > m { m = a1; }
+            if a2 > m { m = a2; }
+            if a3 > m { m = a3; }
+            // 8-lane max butterfly (XOR deltas 1/2/4 stay inside the
+            // aligned 8-lane group owning the block).
+            let mut amax = m;
+            let t = warp::shuffle_xor_f32(amax, 1); if t > amax { amax = t; }
+            let t = warp::shuffle_xor_f32(amax, 2); if t > amax { amax = t; }
+            let t = warp::shuffle_xor_f32(amax, 4); if t > amax { amax = t; }
+
+            let d = if amax == 0.0 { 1.0_f32 } else { amax / 127.0_f32 };
+
+            // Quantize x4: quantize_q8_1_elem expanded inline (the
+            // #[verify] exporter fail-closes on un-inlined helper calls).
+            let qf0 = x0 / d;
+            let r0 = (qf0 + if qf0 >= 0.0 { 0.5 } else { -0.5 }) as i32;
+            let qi0 = if r0 > 127 { 127 } else if r0 < -127 { -127 } else { r0 };
+            let qf1 = x1 / d;
+            let r1 = (qf1 + if qf1 >= 0.0 { 0.5 } else { -0.5 }) as i32;
+            let qi1 = if r1 > 127 { 127 } else if r1 < -127 { -127 } else { r1 };
+            let qf2 = x2 / d;
+            let r2 = (qf2 + if qf2 >= 0.0 { 0.5 } else { -0.5 }) as i32;
+            let qi2 = if r2 > 127 { 127 } else if r2 < -127 { -127 } else { r2 };
+            let qf3 = x3 / d;
+            let r3 = (qf3 + if qf3 >= 0.0 { 0.5 } else { -0.5 }) as i32;
+            let qi3 = if r3 > 127 { 127 } else if r3 < -127 { -127 } else { r3 };
+
+            let packed = ((qi0 as u32) & 0xFF)
+                | (((qi1 as u32) & 0xFF) << 8)
+                | (((qi2 as u32) & 0xFF) << 16)
+                | (((qi3 as u32) & 0xFF) << 24);
+
+            // Word-write guard: the quartet's first element is in range.
+            // The word index is gid exactly (blk*8 + s == gid).
+            if base < k as u64 {
+                out_qs[gid as usize] = packed;
+            }
+            // Exact integer 8-lane sum of the block's q8 values
+            // (|sum| <= 32*127 < 2^12, fits s16; equals the 32-lane
+            // butterfly modulo 2^32 and only the low 16 bits are stored).
+            let mut sumqi = (qi0.wrapping_add(qi1).wrapping_add(qi2).wrapping_add(qi3)) as u32;
+            sumqi = sumqi.wrapping_add(warp::shuffle_xor(sumqi, 1));
+            sumqi = sumqi.wrapping_add(warp::shuffle_xor(sumqi, 2));
+            sumqi = sumqi.wrapping_add(warp::shuffle_xor(sumqi, 4));
+            // s == 0 writes the f16 scale + rowsum. f32_to_f16_bits
+            // expanded inline (byte-for-byte copy incl. the round-to-
+            // nearest f16-subnormal path -- the bcb9221 fix; the 2026-12-01
+            // round found the previous inline diverged from the helper for
+            // d < 127*2^-14, garbage bits included).
+            if gid % 8 == 0 {
+                let bits = d.to_bits();
+                let sign = (bits >> 16) & 0x8000;
+                let exp = (bits >> 23) & 0xFF;
+                let mant = bits & 0x7FFFFF;
+                let h = if exp == 255 {
+                    sign | 0x7C00 | (mant >> 13)
+                } else {
+                    let exp16 = (exp as i32) - 127 + 15;
+                    if exp16 <= 0 {
+                        if exp16 < -10 {
+                            sign
+                        } else {
+                            let shift = 14 - exp16; // 14..=24
+                            let full = 0x0080_0000u32 | mant;
+                            let sub = full >> shift;
+                            let rem = full & ((1u32 << shift) - 1);
+                            let half = 1u32 << (shift - 1);
+                            let sub = if rem >= half { sub + 1 } else { sub };
+                            if sub >= 0x400 {
+                                sign | 0x0400
+                            } else {
+                                sign | sub
+                            }
+                        }
+                    } else if exp16 >= 31 {
+                        sign | 0x7C00
+                    } else {
+                        sign | ((exp16 as u32) << 10) | (mant >> 13)
+                    }
+                };
+                // blk == gid/8 exactly for the s==0 writer (block=128).
+                out_ds[(gid / 8) as usize] = h | ((sumqi & 0xFFFF) << 16);
+            }
         }
     }
     }
