@@ -312,7 +312,10 @@ pub fn compare_fused_residual_add(n: usize) -> KernelTestResult {
 mod tests {
     use super::*;
 
+    // Tests calling the x86-gated compare_* fns are themselves x86-only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_i2s_dot_scalar_vs_avx2() {
         for k in [128, 256, 512, 1024, 2560] {
             let r = compare_i2s_dot(k);
@@ -321,6 +324,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_i2s_quant_scalar_vs_avx2() {
         for k in [32, 64, 128, 256, 512, 2560] {
             let r = compare_i2s_quant(k);
@@ -329,6 +333,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_tl2_vs_direct_scalar() {
         for (m, k) in [(128, 128), (256, 384), (128, 256), (256, 256)] {
             let r = compare_tl2_vs_direct(m, k, 0.0);
@@ -341,6 +346,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_f16_dot_bit_exact() {
         for k in [8, 16, 32, 64, 128, 256, 512, 2560] {
             let r = compare_f16_dot(k, 0.0);
@@ -353,6 +359,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_per_tensor_quant_bit_exact() {
         for k in [8, 16, 32, 64, 128, 256, 2560] {
             let r = compare_per_tensor_quant(k);
@@ -365,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_fused_sqrelu_bit_exact() {
         for n in [1, 7, 8, 15, 16, 31, 32, 63, 64, 128, 2560] {
             let r = compare_fused_sqrelu(n);
@@ -377,6 +385,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_fused_residual_add_bit_exact() {
         for n in [1, 7, 8, 15, 16, 31, 32, 63, 64, 128, 2560] {
             let r = compare_fused_residual_add(n);
