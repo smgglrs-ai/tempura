@@ -7942,12 +7942,15 @@ impl CutileGpuModel {
         if sel != "mmq" && sel != "" {
             return None;
         }
-        // J: the j128 warp-split amortizes the (doubled) weight staging over
-        // 2x tokens at the same 1 CTA/SM occupancy; j64 is the fallback
-        // aspect. Splits: the fused grid is (n/128, ceil(m/J)) = 112 CTAs at
-        // the gate/up shape on 170 SMs (66% fill) -- S=2 fills it.
+        // J/S calibration (fishtank, Llama-3.1-8B Q4_K_M exact pp128, the
+        // 2026-12-01 sweep; same-session baseline 7691 tok/s):
+        //   j64:  S1 7523 / S2 8185 / S3 8124
+        //   j128: S1 8219 / S2 7976 / S3 8681-8728 / S4 8373 / S5 7994
+        // j128 S=3 wins: the fused grid is (n/128, ceil(m/128)) = 112 CTAs
+        // on 170 SMs (66% fill) -- S=3 fills it (336 CTAs, ~2 waves); the
+        // unsplit j128 wins over S=2 (224 CTAs, 1.3 waves with a tail).
         let mut j = 128;
-        let mut splits = 2usize;
+        let mut splits = 3usize;
         if let Ok(v) = std::env::var("TEMPURA_Q4K_MMQ_GLU_J") {
             if let Ok(p) = v.parse::<usize>() {
                 if matches!(p, 64 | 128) {
