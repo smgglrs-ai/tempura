@@ -12925,11 +12925,19 @@ impl InferenceModel for CutileInferenceWrapper {
         self.model.weights.is_some() || self.model.quantized_weights.is_some()
     }
     fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
-        // Hybrid (v1): attention + GDN sublayers host-bridged, FFN + lm_head
-        // on the GPU; the KV cache and DeltaNet state live in the session.
+        // Hybrid: GDN + (when uploaded) attention sublayers on the GPU,
+        // FFN + lm_head on the GPU; the GPU KV pool carries the attention
+        // layers, the DeltaNet state lives in the model's GDN state.
         if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
             if gm.is_hybrid() {
-                let logits = gm.forward_hybrid(session.position, token_ids, qw, session);
+                let mut kv = self
+                    .gpu_kv_cache
+                    .as_ref()
+                    .expect("hybrid GPU forward: no GPU KV cache")
+                    .lock()
+                    .expect("GPU KV cache mutex poisoned");
+                let logits = gm.forward_hybrid(session.position, token_ids, qw, session, &mut kv);
+                kv.advance(token_ids.len());
                 session.position += token_ids.len();
                 return logits;
             }
@@ -12981,9 +12989,16 @@ impl InferenceModel for CutileInferenceWrapper {
         let gm = self.gpu_model.as_ref()?;
         let qw = self.model.quantized_weights.as_ref()?;
         if gm.is_hybrid() {
-            // Hybrid: the session's CPU cache is authoritative; the pooled
-            // GPU run is unused (attention is host-bridged).
-            let logits = gm.forward_hybrid(session.position, token_ids, qw, session);
+            // Hybrid: the GPU KV pool (self.gpu_kv_cache) carries the
+            // attention layers; the passed `kv` run is unused.
+            let mut kv = self
+                .gpu_kv_cache
+                .as_ref()
+                .expect("hybrid GPU forward: no GPU KV cache")
+                .lock()
+                .expect("GPU KV cache mutex poisoned");
+            let logits = gm.forward_hybrid(session.position, token_ids, qw, session, &mut kv);
+            kv.advance(token_ids.len());
             session.position += token_ids.len();
             return Some(logits);
         }
@@ -13134,7 +13149,14 @@ impl InferenceModel for CutileInferenceWrapper {
         // (the GPU greedy-argmax kernel is part of the graph-era decode path).
         if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
             if gm.is_hybrid() {
-                let logits = gm.forward_hybrid(session.position, token_ids, qw, session);
+                let mut kv = self
+                    .gpu_kv_cache
+                    .as_ref()
+                    .expect("hybrid GPU forward: no GPU KV cache")
+                    .lock()
+                    .expect("GPU KV cache mutex poisoned");
+                let logits = gm.forward_hybrid(session.position, token_ids, qw, session, &mut kv);
+                kv.advance(token_ids.len());
                 session.position += token_ids.len();
                 return Some(argmax(&logits));
             }
@@ -15881,6 +15903,185 @@ mod tests {
         assert!(
             max_diff_d <= 2e-3,
             "GDN GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
+        );
+    }
+
+    /// The GPU ATTENTION path (attn_sublayer_gpu, the 2026-11-30e round)
+    /// must reproduce the CPU-validated hybrid attention on a tiny f32
+    /// config exercising every qwen35 quirk: fused Q+sigmoid-gate
+    /// projection, q/k/v biases, per-head QK-norm, and PARTIAL rope (64 of
+    /// 128 head dims). Prefill, m=3 continuation, and m=1 decode.
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_hybrid_attn_gpu_forward_matches_cpu() {
+        use crate::config::LayerKind;
+        use crate::weights::QuantizedWeights;
+
+        let h = 512usize;
+        let inter = 512usize;
+        let vocab = 512usize;
+        let n_attn_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let attn_hd = 128usize;
+        let q_dim = n_attn_heads * attn_hd;
+        let kv_dim = n_kv_heads * attn_hd;
+        let heads = 8usize; // deltanet heads
+        let hd = 64usize;
+        let dn_dim = heads * hd;
+        let ks = 4usize;
+
+        let mut config = ModelConfig::tiny_test();
+        config.hidden_size = h;
+        config.intermediate_size = inter;
+        config.vocab_size = vocab;
+        config.num_layers = 3;
+        // The REAL interleave order: GDN -> (bridged) attention -> GDN --
+        // exercises the device-residual handoff into and out of the host
+        // attention bridge between GPU GDN layers.
+        config.layer_kinds = Some(vec![
+            LayerKind::DeltaNet,
+            LayerKind::Attention,
+            LayerKind::DeltaNet,
+        ]);
+        config.num_attention_heads = n_attn_heads;
+        config.num_kv_heads = n_kv_heads;
+        config.head_dim = attn_hd;
+        config.deltanet_num_heads = Some(heads);
+        config.deltanet_head_dim = Some(hd);
+        config.use_qk_norm = true;
+        config.rope_dim = Some(64); // partial rope over the first 64 of 128
+        config.max_seq_len = 256;
+
+        let build_qw = |seed: u64| -> QuantizedWeights {
+            use rand::rngs::StdRng;
+            use rand::{Rng, SeedableRng};
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut rand_vec =
+                |size: usize| -> Vec<f32> { (0..size).map(|_| rng.random_range(-0.1..0.1)).collect() };
+
+            let mut qw = QuantizedWeights::empty();
+            qw.insert_f32("model.embed_tokens.weight".into(), rand_vec(vocab * h));
+            qw.insert_f32("model.norm.weight".into(), vec![1.0; h]);
+            qw.insert_f32("lm_head.weight".into(), rand_vec(vocab * h));
+
+            for (i, kind) in config.layer_kinds.as_ref().unwrap().iter().enumerate() {
+                let prefix = format!("model.layers.{i}");
+                qw.insert_f32(format!("{prefix}.input_layernorm.weight"), vec![1.0; h]);
+                qw.insert_f32(format!("{prefix}.post_attention_layernorm.weight"), vec![1.0; h]);
+                qw.insert_f32(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+                match kind {
+                    LayerKind::Attention => {
+                        // Fused Q+sigmoid-gate: per-head [q | gate].
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.q_proj.weight"),
+                            rand_vec(2 * q_dim * h),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.q_proj.bias"),
+                            rand_vec(2 * q_dim),
+                        );
+                        qw.insert_f32(format!("{prefix}.self_attn.k_proj.weight"), rand_vec(kv_dim * h));
+                        qw.insert_f32(format!("{prefix}.self_attn.k_proj.bias"), rand_vec(kv_dim));
+                        qw.insert_f32(format!("{prefix}.self_attn.v_proj.weight"), rand_vec(kv_dim * h));
+                        qw.insert_f32(format!("{prefix}.self_attn.v_proj.bias"), rand_vec(kv_dim));
+                        qw.insert_f32(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
+                        qw.insert_f32(format!("{prefix}.self_attn.q_norm.weight"), rand_vec(attn_hd));
+                        qw.insert_f32(format!("{prefix}.self_attn.k_norm.weight"), rand_vec(attn_hd));
+                    }
+                    LayerKind::DeltaNet => {
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.in_proj.weight"),
+                            rand_vec(4 * dn_dim * h),
+                        );
+                        qw.insert_f32(format!("{prefix}.ssm.out_proj.weight"), rand_vec(h * dn_dim));
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.beta_alpha.weight"),
+                            rand_vec(2 * heads * h),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.conv1d.weight"),
+                            rand_vec(3 * dn_dim * ks),
+                        );
+                        qw.insert_f32(format!("{prefix}.ssm.conv1d.bias"), rand_vec(3 * dn_dim));
+                        qw.insert_f32(format!("{prefix}.ssm.norm.weight"), vec![1.0; hd]);
+                        qw.insert_f32(format!("{prefix}.ssm.A_log"), rand_vec(heads));
+                        qw.insert_f32(format!("{prefix}.ssm.dt_proj.bias"), rand_vec(heads));
+                    }
+                }
+            }
+            qw
+        };
+        let qw = build_qw(11);
+
+        // CPU reference: the validated quantized hybrid branch.
+        let pipeline = KernelPipeline::cpu_verified();
+        let cpu_model = TransformerModel::new(config.clone(), pipeline);
+        let mut s_cpu = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let prompt = [1u32, 2, 3, 4, 5];
+        let cpu_logits = cpu_model.forward_quantized(&mut s_cpu, &prompt, &qw);
+
+        let mut s_cpu_3 = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let _ = cpu_model.forward_quantized(&mut s_cpu_3, &prompt, &qw);
+        let cpu_next3 = cpu_model.forward_quantized(&mut s_cpu_3, &[6, 7, 8], &qw);
+        let mut s_cpu_1 = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let _ = cpu_model.forward_quantized(&mut s_cpu_1, &prompt, &qw);
+        let cpu_next = cpu_model.forward_quantized(&mut s_cpu_1, &[6], &qw);
+
+        // GPU: hybrid routes through forward_hybrid -> attn_sublayer_gpu.
+        let mut wrapper = CutileInferenceWrapper::new(config.clone());
+        wrapper.load_quantized(qw);
+        assert!(
+            wrapper
+                .gpu_model
+                .as_ref()
+                .is_some_and(|g| g.hybrid_attn_enabled())
+                || std::env::var("TEMPURA_NO_ATTN_GPU").is_ok(),
+            "GPU attention path not active (see stderr)"
+        );
+        let mut s_gpu = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let gpu_logits = wrapper.forward(&mut s_gpu, &prompt);
+
+        assert_eq!(gpu_logits.len(), vocab);
+        assert!(gpu_logits.iter().all(|v| v.is_finite()), "NaN/Inf logits");
+        let max_diff = cpu_logits
+            .iter()
+            .zip(gpu_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[hybrid-attn-gpu-test] prefill logits max |cpu-gpu| = {max_diff:.3e}");
+        assert!(
+            max_diff <= 2e-3,
+            "attn GPU prefill diverges from CPU: max diff {max_diff:.3e}"
+        );
+
+        let gpu_next3 = wrapper.forward(&mut s_gpu, &[6, 7, 8]);
+        let max_diff_3 = cpu_next3
+            .iter()
+            .zip(gpu_next3.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[hybrid-attn-gpu-test] m=3 continuation max |cpu-gpu| = {max_diff_3:.3e}");
+        assert!(
+            max_diff_3 <= 2e-3,
+            "attn GPU m=3 continuation diverges: max diff {max_diff_3:.3e}"
+        );
+
+        let mut wrapper_1 = CutileInferenceWrapper::new(config.clone());
+        wrapper_1.load_quantized(build_qw(11));
+        let mut s_gpu_1 = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let _ = wrapper_1.forward(&mut s_gpu_1, &prompt);
+        let gpu_next = wrapper_1.forward(&mut s_gpu_1, &[6]);
+        let max_diff_d = cpu_next
+            .iter()
+            .zip(gpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[hybrid-attn-gpu-test] decode logits max |cpu-gpu| = {max_diff_d:.3e}");
+        assert!(
+            max_diff_d <= 2e-3,
+            "attn GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
         );
     }
 }

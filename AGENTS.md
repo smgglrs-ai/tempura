@@ -370,30 +370,36 @@ Qwen3.8-27B = same qwen35 arch (16×[3×(GDN→FFN)+1×(GatedAttn→FFN)],
 IMROPE = split-half over the first 64 of 256 head dims, QK-norm,
 fused Q+sigmoid-gate projection).
 
-**GPU support (branches gdn-gpu + gdn-kernel, VALIDATED 2026-11-30)**:
-`forward_hybrid` (FFN + final norm + lm_head on GPU with the bit-exact
-FWHT transform hooked into the gemms; GDN sublayers on GPU since the
-gdn-kernel round via `kernels/src/cutile_deltanet.rs` — a ROW-PARALLEL
-cuTile recurrence, one program per (head, state-row), per-element
-arithmetic matching the CPU reference, probe-gated; the projections run
-through the standard GEMM machinery, TEMPURA_NO_GDN_GPU=1 bisects to the
-host bridge in `engine/src/deltanet_host.rs`, kept as fallback +
-cross-check) — Bonsai 2 4B GPU ppl **14.4475 vs llama.cpp CUDA 14.4448
-= 1.0002** (32 chunks, 0 NaN; host-bridged baseline), coherent greedy
-through the OpenAI server. The attention sublayers remain host-bridged.
-v1 scope: single-session, eager, no CUDA-graph/batch/spec paths (guarded
-with asserts); the GPU attention bridge removal remains open work, and
-the native upstream-Q2_0 kernels + the 27B confirmation LANDED
-2026-11-30 (branch q2-gpu — see the PrismML section above; 27B GPU ppl
-10.2715 = 1.0001x llama, ~11 GB VRAM). NOTE: forward_hybrid advances
-the session KV counter itself (append_kv writes but does not bump
-seq_len — the round-3 bug) and resets the GPU GDN device state ONCE PER
+**GPU support (branches gdn-gpu + gdn-kernel + hybrid-resident, VALIDATED
+2026-12-01)**: `forward_hybrid` is FULLY device-resident (the residual
+stream never crosses; the FFN down_proj D2H and GDN round-trips are
+GONE) AND the qwen35 attention sublayers run on GPU
+(`attn_sublayer_gpu`: fused Q+sigmoid-gate split kernel with the q bias
+folded in, per-head QK-norm, IMROPE partial rope over 64-of-256 dims
+(cutile_rope_interleaved_partial), wrapper-level paged KV, sigmoid
+gating; TEMPURA_NO_ATTN_GPU=1 bisects to the host bridge in
+engine/src/deltanet_host.rs). GDN sublayers on GPU since gdn-kernel
+(kernels/src/cutile_deltanet.rs — ROW-PARALLEL recurrence,
+probe-gated; TEMPURA_NO_GDN_GPU=1 bisects). With main's q2-gpu merge,
+the hybrid GDN/FFN/lm_head projections ride the PACKED Q2 kernels
+(gemm_any_d2d_slot: m=1 oxide GEMV, m>1 rows kernel) — the f32-dequant
+route is the TEMPURA_NO_Q2_GPU=1 bisect. GATES: Bonsai 2 4B 32-chunk
+ppl **14.4461 vs llama.cpp CUDA 14.4448 = 1.00009x**, 0 NaN,
+bit-identical to the f32 path; **27B 16-chunk 10.2719 = 1.0001x**
+(attention on GPU, ~20.6 GB on 32 GB); 8-chunk process time
+486.0 -> 341.5 s (-30%) across the round; coherent greedy server
+smoke. v1 scope: single-session, eager, no CUDA-graph/batch/spec paths
+(guarded with asserts); warmup_gemms does not cover the hybrid kernel
+specializations (JIT warm-up dominates short runs — recorded follow-up
+in docs/status 2026-12-01e); the 4B's lm_head is TIED (f32) while the
+27B's is a real Q2_0 output.weight — both route gemm_any_d2d_slot (a
+gemm_d2d call there silently zeroes packed weights; fixed twice, see
+the status entry). NOTE: forward_hybrid advances the session KV counter
+itself and resets the wrapper-level GPU KV + GDN device state ONCE PER
 FORWARD at position==0 (a per-layer reset wiped earlier layers' conv
-rolls — the gdn-kernel round's bug).
-The branch also carries the fix for the tied-lm_head fold shadowing (the
-MLA merge broke every Bonsai CPU ppl, 16.70 -> 665904; fixed + validated
-1.00003 vs llama CUDA) and compiles where the bare cherry-pick on main
-does not (2526e85 lacks the hd fields under --features cutile).
+rolls — the gdn-kernel round's bug). The branch also carries the fix
+for the tied-lm_head fold shadowing (the MLA merge broke every Bonsai
+CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 
 ## Conventions
 

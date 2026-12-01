@@ -215,6 +215,48 @@ pub mod kernels {
         }
     }
 
+    /// PARTIAL split-half rope (qwen35-family IMROPE, the hybrid attention
+    /// port): rotates the FIRST `rope_dim` channels of each `head_dim`-wide
+    /// head with the split-half pairing (d, d + rope_dim/2) -- the pairing
+    /// the CPU path gets by gathering the rope portion into a compact
+    /// [m, heads, rope_dim] tensor and running CpuRoPE at head_dim=
+    /// rope_dim -- and passes the [rope_dim, head_dim) tail through
+    /// UNCHANGED (one kernel replaces the gather/rope/scatter chain).
+    ///
+    /// Grid: num_sh * TPH programs over [RH]-tiles (RH = rope_dim/2,
+    /// TPH = head_dim/RH tiles per head); program pid covers (sh = pid/TPH,
+    /// within-head tile j = pid%TPH): j==0 is the pair-first half, j==1 the
+    /// pair-second half (rotated against tile j==0), j>=2 the frozen tail
+    /// (loaded and stored unchanged). cos/sin tables are [num_sh * RH],
+    /// element sh*RH + d holding the (seq_pos = sh/n_heads, dim d) rotation.
+    #[cutile::entry()]
+    pub fn cutile_rope_interleaved_partial<const RH: i32, const TPH: i32>(
+        z: &mut Tensor<f32, { [RH] }>,
+        x: &Tensor<f32, { [-1] }>,
+        cos_table: &Tensor<f32, { [-1] }>,
+        sin_table: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid = program_id(0);
+        let sh = pid / TPH;
+        let j = pid % TPH;
+        let xp = x.partition(shape![RH]);
+        if j == 0 {
+            let tile_x0 = xp.load([pid]);
+            let tile_x1 = xp.load([pid + 1]);
+            let tile_cos = cos_table.partition(shape![RH]).load([sh]);
+            let tile_sin = sin_table.partition(shape![RH]).load([sh]);
+            z.store(tile_x0 * tile_cos - tile_x1 * tile_sin);
+        } else if j == 1 {
+            let tile_x0 = xp.load([pid - 1]);
+            let tile_x1 = xp.load([pid]);
+            let tile_cos = cos_table.partition(shape![RH]).load([sh]);
+            let tile_sin = sin_table.partition(shape![RH]).load([sh]);
+            z.store(tile_x0 * tile_sin + tile_x1 * tile_cos);
+        } else {
+            z.store(xp.load([pid]));
+        }
+    }
+
     /// Tiled full-table rotation for the non-graph decode fast path on
     /// non-power-of-two head dims: cos/sin come from the precomputed
     /// [max_pos * half] table (or a caller-gathered ONE-ROW buffer with
@@ -1235,6 +1277,119 @@ impl CutileRoPE {
         Ok(z_arc)
     }
 
+    /// PARTIAL split-half rope over the first `rope_dim` channels of each
+    /// `head_dim`-wide head (qwen35-family IMROPE): the exact CPU-semantics
+    /// pairing (d, d + rope_dim/2) computed from theta with the ROPE_DIM
+    /// denominator, tail channels passed through unchanged.  The cos/sin
+    /// tables are [num_sh * rope_dim/2] -- NARROWER than the full-width
+    /// methods' [num_sh * head_dim/2]: a scratch used here must never be
+    /// reused by a full-width caller at the same theta (keep one dedicated
+    /// partial scratch per tensor class, the freeze-scratch rule).
+    ///
+    /// Power-of-two rope halves only (the [RH] partition); head_dim must be
+    /// a multiple of rope_dim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_device_scratch_partial(
+        &self,
+        x_dev: &Arc<Tensor<f32>>,
+        positions: &[u32],
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        theta: f32,
+        scratch: &mut RopeScratch,
+        stream: &Arc<Stream>,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let num_sh = seq_len * n_heads;
+        if scratch.head_dim != head_dim {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_device_scratch_partial: scratch head_dim {} != {head_dim} \
+                 (keep one dedicated partial-rope scratch per tensor class)",
+                scratch.head_dim
+            )));
+        }
+        if rope_dim % 2 != 0 || head_dim % rope_dim != 0 || !rope_dim.is_power_of_two() {
+            return Err(KernelError::InvalidConfig(format!(
+                "partial rope: rope_dim {rope_dim} must be an even power of two dividing \
+                 head_dim {head_dim}"
+            )));
+        }
+        let rh = rope_dim / 2;
+        let tph = head_dim / rh;
+        scratch.ensure_capacity(num_sh, stream)?;
+
+        let cs_hit = scratch.cs_theta == theta
+            && scratch.cs_positions.as_slice() == positions
+            && scratch.cos_t.is_some()
+            && scratch.sin_t.is_some();
+        let (cos_t, sin_t) = if cs_hit {
+            (
+                scratch.cos_t.clone().unwrap(),
+                scratch.sin_t.clone().unwrap(),
+            )
+        } else {
+            let mut freqs = vec![0.0f32; seq_len * rh];
+            for s in 0..seq_len {
+                let pos = positions[s] as f32;
+                for d in 0..rh {
+                    freqs[s * rh + d] = pos / theta.powf(2.0 * d as f32 / rope_dim as f32);
+                }
+            }
+            let mut cos_exp = vec![0.0f32; num_sh * rh];
+            let mut sin_exp = vec![0.0f32; num_sh * rh];
+            for s in 0..seq_len {
+                for h in 0..n_heads {
+                    let sh = s * n_heads + h;
+                    for d in 0..rh {
+                        let f = freqs[s * rh + d];
+                        cos_exp[sh * rh + d] = f.cos() * self.mscale;
+                        sin_exp[sh * rh + d] = f.sin() * self.mscale;
+                    }
+                }
+            }
+            let upload_vec = |v: Vec<f32>| -> Result<Arc<Tensor<f32>>> {
+                Ok(api::copy_host_vec_to_device(&Arc::new(v))
+                    .sync_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                    .into())
+            };
+            let cos_t = upload_vec(cos_exp)?;
+            let sin_t = upload_vec(sin_exp)?;
+            scratch.cs_theta = theta;
+            scratch.cs_positions = positions.to_vec();
+            (cos_t, sin_t)
+        };
+
+        let z_tensor = scratch
+            .z
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .unwrap_or_else(|| {
+                api::zeros::<f32>(&[scratch.cap_num_sh * scratch.head_dim])
+                    .sync_on(stream)
+                    .expect("RopeScratch: z fallback alloc failed")
+            });
+        let (z_t, _x, c_ret, s_ret) = unsafe {
+            kernels::cutile_rope_interleaved_partial(
+                z_tensor.partition([rh]),
+                x_dev.clone(),
+                cos_t,
+                sin_t,
+            )
+            .generics(vec![rh.to_string(), tph.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
+        if !cs_hit {
+            scratch.cos_t = Some(c_ret);
+            scratch.sin_t = Some(s_ret);
+        }
+        let z_arc = Arc::new(z_t.unpartition());
+        scratch.z = Some(z_arc.clone());
+        Ok(z_arc)
+    }
+
     /// Fused RoPE-on-interleaved: ONE kernel replaces the
     /// deinterleave -> rope -> interleave chain (bitwise-equal output).
     ///
@@ -1715,3 +1870,102 @@ impl CutileRoPE {
     }
 }
 
+
+#[cfg(test)]
+mod partial_tests {
+    use super::*;
+
+    fn dev_stream() -> (Arc<Device>, Arc<Stream>) {
+        let device = Arc::new(Device::new(0).expect("cuda device"));
+        let stream = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream");
+        (device, stream)
+    }
+
+    fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let h = (seed.wrapping_mul(i as u64 + 1)).wrapping_mul(6364136223846793005);
+                ((h >> 33) as i32 % 2001) as f32 / 1000.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// The CPU reference = the host attn bridge's exact op sequence:
+    /// gather the first rope_dim channels per head, run CpuRoPE at
+    /// head_dim = rope_dim (split-half within the rope portion), scatter
+    /// back, tail untouched.
+    fn partial_rope_ref(
+        x: &[f32],
+        m: usize,
+        heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        positions: &[u32],
+        theta: f32,
+    ) -> Vec<f32> {
+        let mut out = x.to_vec();
+        let half = rope_dim / 2;
+        for s in 0..m {
+            let pos = positions[s] as f32;
+            for h in 0..heads {
+                let off = (s * heads + h) * head_dim;
+                for d in 0..half {
+                    let freq = pos / theta.powf(2.0 * d as f32 / rope_dim as f32);
+                    let cos_val = freq.cos();
+                    let sin_val = freq.sin();
+                    let x0 = out[off + d];
+                    let x1 = out[off + d + half];
+                    out[off + d] = x0 * cos_val - x1 * sin_val;
+                    out[off + d + half] = x0 * sin_val + x1 * cos_val;
+                }
+            }
+        }
+        out
+    }
+
+    /// The Bonsai/qwen35 shape: head_dim 256, rope over the first 64.
+    #[test]
+    fn partial_rope_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (m, heads, head_dim, rope_dim) = (5usize, 3usize, 256usize, 64usize);
+        let theta = 10000.0f32;
+        let x = rand_vec(m * heads * head_dim, 42);
+        let positions: Vec<u32> = vec![0, 1, 2, 37, 511];
+        let x_dev: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(x.clone()))
+            .sync_on(&stream)
+            .expect("upload")
+            .into();
+        let rope = CutileRoPE::new().expect("rope");
+        let mut scratch = RopeScratch::new(&stream, 1, head_dim).expect("scratch");
+        let out = rope
+            .forward_device_scratch_partial(
+                &x_dev,
+                &positions,
+                m,
+                heads,
+                head_dim,
+                rope_dim,
+                theta,
+                &mut scratch,
+                &stream,
+            )
+            .expect("partial rope");
+        let got = out
+            .to_host_vec()
+            .sync_on(&stream)
+            .expect("download");
+        let want = partial_rope_ref(&x, m, heads, head_dim, rope_dim, &positions, theta);
+        for i in 0..want.len() {
+            assert!(
+                (got[i] - want[i]).abs() < 1e-6,
+                "partial rope [{i}]: gpu={} cpu={}",
+                got[i],
+                want[i]
+            );
+        }
+    }
+}

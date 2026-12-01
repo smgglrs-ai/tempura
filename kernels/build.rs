@@ -145,6 +145,19 @@ fn ensure_ptx_file(ptx_path: &std::path::Path, crate_root_ptx: &std::path::Path)
     );
 }
 
+// A cached oxide binary from a previous `cargo oxide build` is STALE when the
+// kernel source is newer (the 2026-12-01 stale-PTX incident: the q2-gpu
+// retarget changed src/main.rs, build.rs re-ran via rerun-if-changed, but the
+// exists()-only check extracted the PRE-RETARGET gen-1 PTX from the old
+// binary -> smem overflow / DriverError 700 at module load).
+fn oxide_binary_stale(oxide_crate_dir: &std::path::Path, oxide_binary: &std::path::Path) -> bool {
+    let src_newer = |p: &std::path::Path| match (p.metadata(), oxide_binary.metadata()) {
+        (Ok(s), Ok(b)) => s.modified().map_or(true, |sm| b.modified().map_or(true, |bm| sm > bm)),
+        _ => true,
+    };
+    src_newer(&oxide_crate_dir.join("src/main.rs")) || src_newer(&oxide_crate_dir.join("Cargo.toml"))
+}
+
 fn build_oxide_q2_gemv(out_dir: &str) {
     use std::process::Command;    use std::path::Path;
 
@@ -171,7 +184,7 @@ fn build_oxide_q2_gemv(out_dir: &str) {
     // If it does, just extract the PTX. If not, run `cargo oxide build` first.
     let oxide_binary = oxide_crate_dir.join("target/release/oxide-gemv");
 
-    if !oxide_binary.exists() {
+    if !oxide_binary.exists() || oxide_binary_stale(&oxide_crate_dir, &oxide_binary) {
         // Run `cargo oxide build` to compile the kernel.
         eprintln!("build.rs: running `cargo oxide build` for oxide_q2_gemv kernel...");
         let status = Command::new("cargo")
@@ -283,7 +296,7 @@ fn build_oxide_q4k_gemv(out_dir: &str) {
 
     let oxide_binary = oxide_crate_dir.join("target/release/oxide-gemv-q4k");
 
-    if !oxide_binary.exists() {
+    if !oxide_binary.exists() || oxide_binary_stale(&oxide_crate_dir, &oxide_binary) {
         eprintln!("build.rs: running `cargo oxide build` for oxide_q4k_gemv kernel...");
         let status = Command::new("cargo")
             .arg("oxide")
@@ -390,7 +403,7 @@ fn build_oxide_q6k_gemv(out_dir: &str) {
 
     let oxide_binary = oxide_crate_dir.join("target/release/oxide-gemv-q6k");
 
-    if !oxide_binary.exists() {
+    if !oxide_binary.exists() || oxide_binary_stale(&oxide_crate_dir, &oxide_binary) {
         eprintln!("build.rs: running `cargo oxide build` for oxide_q6k_gemv kernel...");
         let status = Command::new("cargo")
             .arg("oxide")
