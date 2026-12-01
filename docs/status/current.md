@@ -1,3 +1,83 @@
+**STATUS 2026-12-01b (MLA GPU perf round, branch `mla-fast`: the three
+recorded follow-ups LANDED quality-neutral — device Norm-mode rope,
+single-upload MoE routing metadata, K-only latent pool — but the honest
+verdict is they are ~4% end-to-end WASHES; nsys attribution shows the
+eager path is bounded by the f32 paged FA at pool width 1024 (45% of GPU
+time) and a 3.4M-launch/1.1M-sync host storm (~60% of wall).  Two
+further levers were built, measured, and REVERTED as negative results —
+the TC attention kernel at D=1024 and the exact-width (576) pool.  ppl
+HELD at 7.2963 = the v1 recorded value on every arm; 0 NaN; the
+tiny-config logits test held at 7.6e-6; engine cutile tests 274/274 on
+fishtank at every commit.)**
+
+- **(1) WHAT LANDED (all on `mla-fast`, merged with main @ cf822e0 —
+  the GLU-mmq/TC-FA commits merged CLEAN, no conflicts):**
+  - `cutile_rope_norm` (kernels/src/cutile_elementwise.rs) — the device
+    Norm-mode rope: adjacent-pair rotation in NATIVE layout (no row
+    permutation; the standard cutile rope kernels are split-half/NEOX),
+    caller-supplied YaRN cos/sin tables.  Bit-exact vs `MlaRope::apply`
+    (unit test: 5 positions x 3 heads, YaRN tables).  Removes the
+    per-layer D2H/H2D host-rope round-trip.
+    `TEMPURA_NO_MLA_DEV_ROPE=1` bisects.
+  - Single-upload MoE routing metadata: `gather_rows_off` +
+    `moe_accum_sel` — rows counting-sorted by expert + per-(token,slot)
+    selection arrays uploaded as 5 small tensors per MoE layer,
+    replacing the 3 x 64-expert x 26-layer per-expert H2D uploads.
+    Same host routing math (softmax/sigmoid, bias, top-k, weights_norm).
+    `TEMPURA_NO_MOE_SEL=1` bisects.  NOTE: `sel_row` must be
+    expert-LOCAL (the gathered activation's row index); and cutile's
+    JIT rejects compound assignments (`k += 1` -> `k = k + 1`).
+  - K-only latent KV pool: `v_views_k` on CutileKvCache — `V := K` view
+    (the attention reads V only through the latent prefix), the
+    duplicate V append write skipped.  `TEMPURA_NO_KV_KVIEW=1` bisects.
+- **(2) THE HONEST TIMING TABLE** (fishtank, DeepSeek-V2-Lite Q4_K_M,
+  WikiText-2 8 chunks = 2040 tokens, TEMPURA_PPL_NO_CPU=1 — the CPU
+  reference pass takes ~30 min and is skippable via
+  `TEMPURA_PPL_CPU_REF=7.3119`; every arm ppl 7.2963, 0 NaN, PASS):
+
+  | arm | time |
+  |---|---|
+  | ALL ON (branch default) | 170.5 s |
+  | NO_KV_KVIEW | 173.0 s |
+  | NO_MLA_DEV_ROPE | 171.3 s |
+  | NO_MOE_SEL | 175.1 s |
+  | ALL OFF (v1 state) | 176.9 s |
+
+  Total ~3.6% — the three follow-ups were the RECORDED walls of the
+  v1 round but are NOT the walls of the current tree.
+- **(3) THE REAL WALLS (nsys, 2 chunks / 58.7 s wall / ~21 s GPU-busy):**
+  `cutile_flash_attn_heads_paged` f32 = 45% of GPU time (13,770
+  launches = 27 layers x 510 decode tokens, avg 709 us each — the
+  zero-padded 1024-wide MQA row); `cutile_gemm_b_transposed` = 36%
+  (234k tiny per-head absorb/v_b + expert GEMMs); 1.4M
+  gather/scatter_off launches (the per-head moves); 3.36M total
+  cuLaunchKernel + 1.15M cuStreamSynchronize (19.8 s API time) —
+  ~60% of wall is host gaps between tiny launches.
+- **(4) NEGATIVE RESULTS (built, measured, reverted — do not revisit
+  without a new angle):**
+  - TC attention (`cutile_flash_attn_heads_paged_tc`) routed onto MLA:
+    ppl 7.2966 (f16-operand class, PASS) but SLOWER — 193.7 vs 168.7
+    s/8ch at BR=64; the BR=16/32 sweep hung in pathological JIT at
+    D=1024 (minutes per variant, killed).  The kernel was designed for
+    D=128; the [BR,1024] acc/f16 tiles do not fit.  Reverted.
+  - Exact-width pool (576 = 64x9, dropping the 44% zero padding):
+    BLOCKED by cutile — `make_gather_scatter_view: tile dimensions
+    must be positive powers of two`.  The pow2 constraint is in the
+    RUNTIME, not an engine assumption.  Reverted.  The recorded lever
+    is a TWO-SLICE FA split (D=512 + D=64 pow2 views over the same
+    row, QK partials summed) — real kernel work, not attempted.
+- **(5) OPEN WORK (updated, impact order):** the two-slice pow2 FA
+  split (FA is 45% of GPU time); de-storming the per-head absorb/v_b
+  chain (batched-GEMM-across-heads — the llama.cpp lever — would
+  remove 2*n_heads GEMMs + 4*n_heads gather/scatters per layer);
+  device-side MoE routing (the router-logits D2H sync per MoE layer
+  remains — host reads top-k/counts, device builds token lists);
+  f16/e4m3 MLA pools (the f16 pool twin exists for the standard path;
+  MLA needs the latent-prefix V-view plumbing); the m=1 decode graph /
+  oxide decode-attn / ragged batch latent variants (v1 gates stand).
+
+---
+
 **STATUS 2026-12-01 (Q4K GLU-fused mmq epilogue — the last mapped llama.cpp
 prefill delta CLOSED, branch `glu-epilogue`: gate and up project the SAME
 activation, so ONE mmq launch now computes BOTH matrices with the

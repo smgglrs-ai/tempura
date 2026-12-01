@@ -467,20 +467,32 @@ does not (2526e85 lacks the hd fields under --features cutile).
       old fused attn_kv_b GGUFs are NOT supported, re-convert).
       GPU (cutile) PATH (2026-11-29c, branch mla-gpu, VALIDATED): the
       latent row zero-padded to the pow2 pool width (576→1024; V := K
-      duplicate write), HOST Norm-mode rope (the cutile rope kernels
-      are split-half/NEOX — a device Norm-mode kernel is open work),
-      per-head k_b absorb / v_b up-projection as small GEMMs (k_b
-      f32-dequanted per head, v_b native-RAW-Q4K blob slices), MQA
-      paged flash attention at mla_kq_scale, and the deepseek MoE with
-      host routing + per-expert gathered GEMMs + race-free
-      scatter-accumulate; the Q8_0 expert down-projections (k=1408, no
-      GPU format) are re-encoded as Q6K with zero-padded K (ceil group
-      scales). GPU-vs-CPU logits unit test at 7.6e-6; ppl 7.2963 vs
-      llama.cpp CUDA 7.2885 = 1.0011 PASS (8 chunks, 0 NaN). Eager
-      only (~13 tok/s end-to-end) — decode graphs / oxide decode-attn /
-      batch fast paths and the K-only latent pool (V views) remain
-      open work
-      GPU/batch/f32 paths: open work (guarded with clear panics)
+      duplicate write), per-head k_b absorb / v_b up-projection as small
+      GEMMs (k_b f32-dequanted per head, v_b native-RAW-Q4K blob
+      slices), MQA paged flash attention at mla_kq_scale, and the
+      deepseek MoE with host routing + per-expert gathered GEMMs +
+      race-free scatter-accumulate; the Q8_0 expert down-projections
+      (k=1408, no GPU format) are re-encoded as Q6K with zero-padded K
+      (ceil group scales). GPU-vs-CPU logits unit test at 7.6e-6; ppl
+      7.2963 vs llama.cpp CUDA 7.2885 = 1.0011 PASS (8 chunks, 0
+      NaN). Eager only (~13 tok/s end-to-end) — decode graphs / oxide
+      decode-attn / batch fast paths remain open work.
+      2026-12-01b (branch mla-fast, merged with main @ cf822e0, ppl
+      HELD 7.2963 on every arm): DEVICE Norm-mode rope
+      (cutile_rope_norm, bit-exact vs MlaRope::apply; bisect
+      TEMPURA_NO_MLA_DEV_ROPE=1), single-upload MoE routing metadata
+      (gather_rows_off + moe_accum_sel, 5 tensors/layer replacing
+      3x64x26 per-expert H2D; TEMPURA_NO_MOE_SEL=1), and the K-only
+      latent pool (V views of K, duplicate append write skipped;
+      TEMPURA_NO_KV_KVIEW=1) — honest verdict: ~4% end-to-end WASHES
+      (176.9 -> 170.5 s/8ch); nsys shows the walls are the f32 paged
+      FA at pool width 1024 (45% of GPU time) and a 3.4M-launch
+      host storm.  NEGATIVES (reverted, do not revisit): the TC
+      attention kernel at D=1024 (slower, JIT pathological at other
+      BR) and the exact-width 576 pool (cutile gather-scatter views
+      are pow2-only).  Recorded levers: two-slice pow2 FA split,
+      batched-across-heads absorb, device-side MoE routing, f16/e4m3
+      latent pools — see docs/status 2026-12-01b.
 - [x] MoE (top-k routing, Qwen-style weight naming)
 - [x] BitNet b1.58 validated end-to-end vs microsoft/bitnet-b1.58-2B-4T-gguf
 
