@@ -781,6 +781,16 @@ struct MlaGpuState {
     moe_inv_buf: RefCell<Option<Arc<Tensor<i32>>>>,
     /// MoE per-expert weight row [seq] (f32, uploaded per expert).
     moe_w_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Device Norm-mode rope: cos/sin tables [seq, rope_dim/2], uploaded
+    /// once per forward (keyed by the positions slice) and shared by all
+    /// layers -- the exact MlaRope::cos_sin values, so the kernel output
+    /// is bit-identical to the host reference.
+    rope_cos: RefCell<Option<Arc<Tensor<f32>>>>,
+    rope_sin: RefCell<Option<Arc<Tensor<f32>>>>,
+    rope_pos_key: RefCell<Vec<u32>>,
+    /// Rope outputs: k_pe [seq, rope_dim] and q_pe [seq, heads, rope_dim].
+    rope_z_k: RefCell<Option<Arc<Tensor<f32>>>>,
+    rope_z_q: RefCell<Option<Arc<Tensor<f32>>>>,
 }
 
 pub struct CutileGpuModel {
@@ -4283,6 +4293,11 @@ impl CutileGpuModel {
                 moe_acc: RefCell::new([None, None]),
                 moe_inv_buf: RefCell::new(None),
                 moe_w_buf: RefCell::new(None),
+                rope_cos: RefCell::new(None),
+                rope_sin: RefCell::new(None),
+                rope_pos_key: RefCell::new(Vec::new()),
+                rope_z_k: RefCell::new(None),
+                rope_z_q: RefCell::new(None),
             }
         });
 
@@ -11581,14 +11596,37 @@ impl CutileGpuModel {
                 )
                 .unwrap();
             }
-            // Norm-mode rope ON THE HOST: the cutile rope kernels pair
-            // element j with j+half (NEOX split-half -- the standard path
-            // permutes Q/K weight rows to match); the MLA rope portions
-            // are 64-wide tails of wider projections and cannot be
-            // row-permuted into that shape. The rope tensors are tiny
-            // ([seq, n_heads, 64]); MlaRope::apply is the exact CPU
-            // reference. A device Norm-mode rope kernel is the recorded
-            // follow-up.
+            // Norm-mode rope ON THE DEVICE (cutile_rope_norm): adjacent-
+            // pair rotation over the compact rope portions with caller-
+            // supplied cos/sin tables -- the exact MlaRope::cos_sin values
+            // (the YaRN mscale chain cannot be expressed as (theta,
+            // attn_factor)), uploaded ONCE per forward and shared by all
+            // layers. The kernel arithmetic is op-for-op the host
+            // reference, so the output is BIT-IDENTICAL to MlaRope::apply
+            // (which stays as the TEMPURA_NO_MLA_DEV_ROPE=1 bisect path).
+            let dev_rope = std::env::var("TEMPURA_NO_MLA_DEV_ROPE").as_deref() != Ok("1");
+            {
+                let key_match = ms.rope_pos_key.borrow().as_slice() == positions.as_slice();
+                if dev_rope && !key_match {
+                    let half = rope_d / 2;
+                    let mut cos_v = vec![0.0f32; seq_len * half];
+                    let mut sin_v = vec![0.0f32; seq_len * half];
+                    for (t, &pos) in positions.iter().enumerate() {
+                        let (c, s) = rope_tab.cos_sin(pos);
+                        cos_v[t * half..(t + 1) * half].copy_from_slice(&c);
+                        sin_v[t * half..(t + 1) * half].copy_from_slice(&s);
+                    }
+                    let up = |v: Vec<f32>| -> Arc<Tensor<f32>> {
+                        api::copy_host_vec_to_device(&Arc::new(v))
+                            .sync_on(stream)
+                            .expect("MLA GPU: rope table upload failed")
+                            .into()
+                    };
+                    ms.rope_cos.replace(Some(up(cos_v)));
+                    ms.rope_sin.replace(Some(up(sin_v)));
+                    *ms.rope_pos_key.borrow_mut() = positions.clone();
+                }
+            }
             let rope_host = |dev: &Arc<Tensor<f32>>, heads: usize| -> Arc<Tensor<f32>> {
                 let mut h = self.download_device_tensor(dev);
                 rope_tab.apply(&mut h, heads, rope_d, 0, &positions);
@@ -11599,7 +11637,40 @@ impl CutileGpuModel {
                         .into();
                 out
             };
-            let k_pe_rot = rope_host(&Self::mla_flat(&k_pe), 1);
+            let rope_dev = |dev: &Arc<Tensor<f32>>,
+                            heads: usize,
+                            z: &RefCell<Option<Arc<Tensor<f32>>>>|
+             -> Arc<Tensor<f32>> {
+                let n = seq_len * heads * rope_d;
+                let z = self.mla_take_buf(z, n);
+                let out = tempura_kernels::cutile_elementwise::rope_norm_dev(
+                    dev,
+                    z,
+                    ms.rope_cos.borrow().as_ref().unwrap(),
+                    ms.rope_sin.borrow().as_ref().unwrap(),
+                    seq_len * heads,
+                    rope_d,
+                    heads,
+                    stream,
+                )
+                .expect("MLA GPU: device rope failed");
+                out
+            };
+            let apply_rope = |dev: &Arc<Tensor<f32>>,
+                              heads: usize,
+                              z: &RefCell<Option<Arc<Tensor<f32>>>>|
+             -> Arc<Tensor<f32>> {
+                let out = if dev_rope {
+                    rope_dev(dev, heads, z)
+                } else {
+                    rope_host(dev, heads)
+                };
+                if dev_rope {
+                    *z.borrow_mut() = Some(out.clone());
+                }
+                out
+            };
+            let k_pe_rot = apply_rope(&Self::mla_flat(&k_pe), 1, &ms.rope_z_k);
 
             // -- assemble the padded latent K row [seq, pool_d] --------------
             // (V := K: the attention reads V only through the first
@@ -11655,7 +11726,7 @@ impl CutileGpuModel {
                 *ms.q_nope_buf.borrow_mut() = Some(buf.clone());
                 buf
             };
-            let q_pe_rot = rope_host(&Self::mla_flat(&q_pe), n_heads);
+            let q_pe_rot = apply_rope(&Self::mla_flat(&q_pe), n_heads, &ms.rope_z_q);
 
             // -- per-head absorb + q_attn assembly [seq, n_heads, pool_d] -----
             let mut q_attn = self.mla_take_buf(&ms.q_attn_buf, seq_len * n_heads * pool_d);

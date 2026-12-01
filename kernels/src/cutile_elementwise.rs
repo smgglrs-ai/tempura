@@ -345,6 +345,44 @@ pub mod kernels {
         }
     }
 
+    /// Norm-mode (adjacent-pair) RoPE over a compact rope-portion tensor
+    /// (MLA): the device twin of `engine/src/mla.rs` `MlaRope::apply`.
+    /// x is flat [num_sh * rope_dim] (num_sh = seq * heads); pair j of
+    /// head sh is (x[2p], x[2p+1]) with p = sh*half + j, rotated by
+    /// (cos, sin) from CALLER-SUPPLIED tables -- the exact llama.cpp
+    /// deepseek2 YaRN chain (corr dims, mscale) cannot be expressed as
+    /// (theta, attn_factor), so the engine computes the tables with the
+    /// same `MlaRope::cos_sin` the CPU reference uses and uploads them
+    /// once per positions slice (cached across layers).
+    ///
+    /// Grid: one [2]-tile program per pair (z.size()/2). The rotation
+    /// arithmetic (x0*c - x1*s, x0*s + x1*c on [1]-tiles) is op-for-op
+    /// the host reference -- BIT-IDENTICAL output.
+    #[cutile::entry()]
+    pub fn cutile_rope_norm(
+        z: &mut Tensor<f32, { [2] }>,
+        x: &Tensor<f32, { [-1] }>,
+        cos_table: &Tensor<f32, { [-1] }>,
+        sin_table: &Tensor<f32, { [-1] }>,
+        heads: i32,
+        half: i32,
+    ) {
+        let pid = program_id(0);
+        let sh = pid / half;
+        let j = pid % half;
+        let t = sh / heads;
+        let c: Tile<f32, { [1] }> = cos_table.partition(shape![1]).load([t * half + j]);
+        let s: Tile<f32, { [1] }> = sin_table.partition(shape![1]).load([t * half + j]);
+        let x0: Tile<f32, { [1] }> = x.partition(shape![1]).load([2 * pid]);
+        let x1: Tile<f32, { [1] }> = x.partition(shape![1]).load([2 * pid + 1]);
+        let o0: Tile<f32, { [1] }> = x0 * c - x1 * s;
+        let o1: Tile<f32, { [1] }> = x0 * s + x1 * c;
+        let idx: Tile<i32, { [2] }> = iota(shape![2]);
+        let mask: Tile<bool, { [2] }> = eq_tile(idx, broadcast_scalar(0, shape![2]));
+        let out: Tile<f32, { [2] }> = select(mask, o0.broadcast(shape![2]), o1.broadcast(shape![2]));
+        z.store(out);
+    }
+
     /// Indexed row gather (MoE): dst row r = src row idx[r].  One program
     /// per (row, C-tile); `width_c` is the row width in C-tiles.  Gathers
     /// the token rows routed to one expert into a compact activation.
@@ -877,6 +915,69 @@ pub fn scatter_off_dev(
             rows as i32,
         )
         .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Norm-mode (adjacent-pair) RoPE (see `cutile_rope_norm`): rotates the
+/// flat [num_sh * rope_dim] tensor in place into `dst` (reclaimed, same
+/// contract as `gather_off_dev`).  `cos_table`/`sin_table` are
+/// [seq * (rope_dim/2)] -- row t holds the rotation for positions[t]
+/// (the engine builds them with `MlaRope::cos_sin`, cached per positions
+/// slice so ONE upload serves every layer of a forward).
+pub fn rope_norm_dev(
+    x: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    cos_table: &Arc<Tensor<f32>>,
+    sin_table: &Arc<Tensor<f32>>,
+    num_sh: usize,
+    rope_dim: usize,
+    heads: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    let half = rope_dim / 2;
+    if rope_dim % 2 != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "rope_norm_dev: rope_dim {rope_dim} must be even"
+        )));
+    }
+    let n = num_sh * rope_dim;
+    if cos_table.size() != num_sh / heads * half || sin_table.size() != num_sh / heads * half {
+        return Err(KernelError::InvalidConfig(format!(
+            "rope_norm_dev: table size {} != seq*half {}",
+            cos_table.size(),
+            num_sh / heads * half
+        )));
+    }
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n => t,
+        Ok(t) => t
+            .reshape(&[n])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "rope_norm_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let x = x
+        .clone()
+        .reshape(&[x.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([2]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_rope_norm(
+            dst_part,
+            x,
+            cos_table.as_ref(),
+            sin_table.as_ref(),
+            heads as i32,
+            half as i32,
+        )
         .async_on(stream)
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
