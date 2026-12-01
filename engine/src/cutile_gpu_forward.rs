@@ -11138,7 +11138,26 @@ impl CutileGpuModel {
         if m > 1 {
             return self.gemm_any_d2d_slot(a, name, m, SLOT_GATE);
         }
-        if self.device_weights.contains_key(name) {
+        // m == 1 f32: the GEMV kernels, NOT gemm_d2d's BM=64 mma -- the
+        // mma runs 1 valid row in a [64, BN] tile (the documented BM=1
+        // scalar-fallback class; the MLA router + dense-down GEMMs
+        // measured ~240us EACH through it in the mla-fast2 nsys, 38% of
+        // GPU time at 13,770 launches). The input contract matches
+        // mla_gemm_in/g4_gemm_in's m=1 [1, k_pad]; non-conforming
+        // inputs keep the old (slow but correct) mma path.
+        if let Some(dw) = self.device_weights.get(name) {
+            if a.size() == dw.k_pad {
+                if dw.k_pad % 128 == 0 {
+                    return self
+                        .matmul
+                        .forward_gemv_coalesced_d2d(a, &dw.tensor, dw.n, dw.k_pad)
+                        .expect("g4_gemm_ple: f32 m=1 coalesced GEMV failed");
+                }
+                return self
+                    .matmul
+                    .forward_gemv_device_to_device(a, &dw.tensor, dw.n, dw.k_pad)
+                    .expect("g4_gemm_ple: f32 m=1 GEMV failed");
+            }
             return self.gemm_d2d(a, name, 1);
         }
         if self.device_weights_q4k.contains_key(name) {
