@@ -1,3 +1,20 @@
+**STATUS 2026-12-01 (aarch64 port round 1 — branch `aarch64-port`, dev host
+GB10 / Cortex-X925+A725 / RHEL 10 / nightly-2026-04-03): the FULL WORKSPACE
+now `cargo check`-compiles on aarch64. Method: non-x86 targets alias the
+arch entry points (quants_llama -> quants_llama_generic), scalar fallbacks
+where the math is cheap (q4k_dot_q8, i2s_gemv_cols, i2s_quantize_into,
+attention NEON f16 helpers), and LOUD gating for the AVX2-only fast paths
+(repacked 8x8 GEMM, tiled Q2 LUT, TL2 ternary LUT kernels — the loader
+skips TL2 repacking off x86 so the stubs are unreachable by construction).
+One REAL all-arch bug fixed as a drive-by: kernels/build.rs early-returned
+on `cargo oxide build` failure WITHOUT running ensure_ptx_file, so the
+documented crate-root-PTX fallback never fired and include_bytes!
+hard-failed fresh builds on hosts without oxide binaries. NEON/SVE
+optimization of the hot kernels is INTENTIONALLY DEFERRED (CPU runs the
+generic scalar paths); next: cuda-oxide rustc codegen backend on the GB10
+(aarch64 host, GPU is SM 121a) to bring up the NVIDIA path before the
+SIMD work.**
+
 **STATUS 2026-11-30d (prefill mma FA — the dominant remaining llama.cpp delta
 CLOSED, branch `prefill-fa`: the paged prefill attention now runs on the
 TENSOR CORES (f16 operands, f32 accumulators — llama.cpp's own
