@@ -886,30 +886,28 @@ pub mod kernels {
         r_total: i32,
     ) {
         let e: i32 = program_id(0);
-        let m_view = m_parts.partition(shape![1]);
-        let l_view = l_parts.partition(shape![1]);
+        let m_view = m_parts.partition(shape![1, 1]);
+        let l_view = l_parts.partition(shape![1, 1]);
         let acc_pv: GatherScatterView<f32, { [1, KL] }, 0> =
             make_gather_scatter_view(acc_parts, shape![1, KL], padding::None);
 
-        let mut m_star_t: Tile<f32, { [1] }> = constant(f32::NEG_INFINITY, shape![1]);
+        let mut m_star: f32 = f32::NEG_INFINITY;
         for s in 0..n_splits {
-            let ms: Tile<f32, { [1] }> = m_view.load([s * r_total + e]);
-            m_star_t = max_tile(m_star_t, ms);
+            let ms_t: Tile<f32, { [1, 1] }> = m_view.load([s * r_total + e, 0i32]);
+            let ms: f32 = tile_to_scalar(ms_t.reshape(shape![]));
+            m_star = if ms > m_star { ms } else { m_star };
         }
-        let m_star_2d: Tile<f32, { [1, 1] }> = m_star_t.reshape(shape![1, 1]);
-        let m_star_bc: Tile<f32, { [1, KL] }> = m_star_2d.broadcast(shape![1, KL]);
+        let m_star_t: Tile<f32, { [1, 1] }> = broadcast_scalar(m_star, shape![1, 1]);
 
         let mut acc: Tile<f32, { [1, KL] }> = constant(0.0f32, shape![1, KL]);
-        let mut l_star: Tile<f32, { [1] }> = constant(0.0f32, shape![1]);
+        let mut l_star: f32 = 0.0f32;
         for s in 0..n_splits {
-            let ms: Tile<f32, { [1] }> = m_view.load([s * r_total + e]);
-            let ls: Tile<f32, { [1] }> = l_view.load([s * r_total + e]);
-            let ms_2d: Tile<f32, { [1, 1] }> = ms.reshape(shape![1, 1]);
-            let ms_bc: Tile<f32, { [1, KL] }> = ms_2d.broadcast(shape![1, KL]);
+            let ms_t: Tile<f32, { [1, 1] }> = m_view.load([s * r_total + e, 0i32]);
+            let ls_t: Tile<f32, { [1, 1] }> = l_view.load([s * r_total + e, 0i32]);
+            let ls: f32 = tile_to_scalar(ls_t.reshape(shape![]));
             // alpha = exp2(m_s - m*): 0 for the empty splits (-inf).
-            let alpha_t: Tile<f32, { [1, KL] }> = exp2(ms_bc - m_star_bc, ftz::Disabled);
-            let alpha_l_2d: Tile<f32, { [1, 1] }> = exp2(ms_2d - m_star_2d, ftz::Disabled);
-            let alpha_l: Tile<f32, { [1] }> = alpha_l_2d.reshape(shape![1]);
+            let alpha_t: Tile<f32, { [1, 1] }> = exp2(ms_t - m_star_t, ftz::Disabled);
+            let alpha: f32 = tile_to_scalar(alpha_t.reshape(shape![]));
             let row: Tile<i32, { [1] }> = broadcast_scalar(s * r_total + e, shape![1]);
             let (as_row, _): (Tile<f32, { [1, KL] }>, Token) = load_view_raw(
                 &acc_pv,
@@ -922,11 +920,11 @@ pub mod kernels {
                 [false, false],
                 shape![1, KL],
             );
-            acc = acc + alpha_t * as_row;
-            l_star = l_star + alpha_l * ls;
+            acc = acc + broadcast_scalar(alpha, shape![1, KL]) * as_row;
+            l_star = l_star + alpha * ls;
         }
-        let l_star_2d: Tile<f32, { [1, 1] }> = l_star.reshape(shape![1, 1]);
-        let norm: Tile<f32, { [1, KL] }> = true_div(acc, l_star_2d.broadcast(shape![1, KL]));
+        let l_star_t: Tile<f32, { [1, 1] }> = broadcast_scalar(l_star, shape![1, 1]);
+        let norm: Tile<f32, { [1, KL] }> = true_div(acc, l_star_t.broadcast(shape![1, KL]));
         let out_pv: GatherScatterView<f32, { [1, KL] }, 0> =
             make_gather_scatter_view(out, shape![1, KL], padding::Zero);
         let out_row: Tile<i32, { [1] }> = broadcast_scalar(e, shape![1]);
