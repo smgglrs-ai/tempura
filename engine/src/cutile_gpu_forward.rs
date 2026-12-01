@@ -6348,6 +6348,13 @@ impl CutileGpuModel {
         m: usize,
         slot: usize,
     ) -> Arc<Tensor<f32>> {
+        if std::env::var("TEMPURA_DEBUG_GEMV").is_ok() && weight_name.contains("lm_head") {
+            eprintln!(
+                "[gemv] {weight_name} m={m}: dw={:?} out_a_shape={:?}",
+                self.device_weights.get(weight_name).map(|d| (d.n, d.k_pad)),
+                a.shape()
+            );
+        }
         let dw = match self.device_weights.get(weight_name) {
             Some(d) => d,
             None => {
