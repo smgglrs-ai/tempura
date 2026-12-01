@@ -1048,6 +1048,112 @@ fn main() {
             }
         }
     }
+    // -- grouped MoE kpar8 (q4k_gemv_sm120_kpar8_moe) --------------------
+    // A random 8-expert raw-Q4K blob with a DUPLICATE expert id in the
+    // selection, both x_row_stride modes (0 = shared row, gate/up; 1 =
+    // per-slot rows, down).  Gate: BIT-IDENTICAL per (slot, neuron) to a
+    // per-expert kpar8 launch on the same blob bytes (the MLA decode MoE
+    // path's kernel -- the mla-fast3 round).
+    {
+        let n_moe = 256usize;
+        let kb_moe = 8usize;
+        let experts = 8usize;
+        let slots = 4usize;
+        let k_moe = kb_moe * 256;
+        let mut rng = Rng(0x5EED_0B0Bu64);
+        let mut blob_host = vec![0u32; experts * n_moe * kb_moe * 36];
+        for e in 0..experts {
+            for row in 0..n_moe {
+                for blk in 0..kb_moe {
+                    let base = ((e * n_moe + row) * kb_moe + blk) * 36;
+                    build_block(&mut rng, &mut blob_host[base..base + 36]);
+                }
+            }
+        }
+        let blob = upload(&blob_host, &stream);
+        let sel_host: Vec<i32> = vec![3, 0, 7, 3];
+        let sel = upload(&sel_host, &stream);
+        let mut x_host = vec![0f32; slots * k_moe];
+        for v in x_host.iter_mut() {
+            *v = rng.f32_in(-1.0, 1.0);
+        }
+        let x = upload(&x_host, &stream);
+        let mut ref_packed: Vec<Arc<Tensor<u32>>> = Vec::new();
+        for e in 0..experts {
+            let start = e * n_moe * kb_moe * 36;
+            ref_packed.push(upload(&blob_host[start..start + n_moe * kb_moe * 36], &stream));
+        }
+        let x_qs = Arc::new(
+            api::zeros::<u32>(&[slots * k_moe / 4])
+                .sync_on(&stream)
+                .expect("qs alloc"),
+        );
+        let x_ds = Arc::new(
+            api::zeros::<u32>(&[slots * k_moe / 32])
+                .sync_on(&stream)
+                .expect("ds alloc"),
+        );
+        for (stride, tag) in [(0usize, "shared-row (gate/up)"), (1usize, "per-slot rows (down)")] {
+            let mut want: Vec<f32> = Vec::with_capacity(slots * n_moe);
+            for s in 0..slots {
+                let e = sel_host[s] as usize;
+                let row_idx = s * stride;
+                let row = upload(&x_host[row_idx * k_moe..(row_idx + 1) * k_moe], &stream);
+                let out = Arc::new(
+                    api::zeros::<f32>(&[n_moe])
+                        .sync_on(&stream)
+                        .expect("kpar out alloc"),
+                );
+                let res = unsafe {
+                    oxide.submit_sm120_kpar_kv_into_slot(
+                        &row,
+                        &ref_packed[e],
+                        Arc::try_unwrap(out).expect("sole out ref"),
+                        n_moe,
+                        kb_moe,
+                        stream.cu_stream(),
+                    )
+                };
+                let out = res.expect("kpar gemv");
+                want.extend(out.to_host_vec().sync_on(&stream).expect("kpar download"));
+            }
+            let out = Arc::new(
+                api::zeros::<f32>(&[slots * n_moe])
+                    .sync_on(&stream)
+                    .expect("moe out alloc"),
+            );
+            oxide
+                .forward_moe_grouped_rows(
+                    &x,
+                    0,
+                    &blob,
+                    &sel,
+                    &out,
+                    0,
+                    slots,
+                    n_moe,
+                    kb_moe,
+                    stride,
+                    &x_qs,
+                    &x_ds,
+                )
+                .expect("moe grouped launch");
+            let got = out.to_host_vec().sync_on(&stream).expect("moe download");
+            let mut mismatches = 0usize;
+            for i in 0..slots * n_moe {
+                if got[i].to_bits() != want[i].to_bits() {
+                    mismatches += 1;
+                }
+            }
+            if mismatches > 0 {
+                any_fail = true;
+            }
+            println!(
+                "  moe blob [n={n_moe}, k={k_moe}] x {experts} experts, {slots} slots {tag}: {} (bit-identical to per-expert kpar8; {mismatches} mismatches)",
+                if mismatches == 0 { "OK" } else { "MISMATCH" },
+            );
+        }
+    }
     println!(
         "\n=== probe-q4k-batch: {} ===",
         if any_fail { "FAIL" } else { "PASS" }
