@@ -329,6 +329,10 @@ fn main() {
         oxide.has_sm120_db_batch(),
         "q6k_gemv_sm120_kpar8_db_batch not loaded (PTX load failed?)"
     );
+    assert!(
+        oxide.has_kpar_moe(),
+        "q6k_gemv_sm120_kpar8_moe not loaded (PTX load failed?)"
+    );
 
     let mut any_fail = false;
     for &(n, k_blocks, label) in shapes {
@@ -405,6 +409,135 @@ fn main() {
                 println!(
                     "  {label} m={m} db_batch: {} (bit-identical to per-row kpar8_db)",
                     if exact { "OK" } else { "MISMATCH" }
+                );
+            }
+
+            // 1b) q6k_gemv_sm120_kpar8_moe (mla-fast4 grouped MoE down):
+            //     MUST be bit-identical per (slot, neuron) to per-expert
+            //     kpar8_db launches on the same blob bytes -- an 8-expert
+            //     blob with INDEPENDENT random bytes per expert (uniform
+            //     data cannot catch offset bugs), DUPLICATE-expert
+            //     selections, both x_row_stride modes (per-slot rows +
+            //     shared row 0) and a padded out_row_stride.
+            //     (Down-projection-sized shapes only -- an 8x lm_head
+            //     blob would be ~27 GB.)
+            if n <= 4096 {
+                const N_EXPERTS: usize = 8;
+                let n_slots = m.min(6);
+                let per_expert = n * k_blocks * 53;
+                let mut blob_host = vec![0u32; N_EXPERTS * per_expert];
+                for e in 0..N_EXPERTS {
+                    let mut erng = Rng(0x6D6F_6500 + e as u64 * 7919 + n as u64);
+                    for row in 0..n {
+                        for blk in 0..k_blocks {
+                            let base = e * per_expert + (row * k_blocks + blk) * 53;
+                            build_block(&mut erng, &mut blob_host[base..base + 53]);
+                        }
+                    }
+                }
+                let blob = upload(&blob_host, &stream);
+                // Duplicate-heavy selection (incl. the same expert across
+                // consecutive slots -- the offset math must not alias).
+                let sel_host: Vec<i32> = (0..n_slots)
+                    .map(|s| ((s * 5 + 1) % N_EXPERTS) as i32)
+                    .collect();
+                let sel = upload(&sel_host, &stream);
+                // Per-(slot, expert) references: per-expert kpar8_db
+                // launches on the expert's blob slice, fed the SAME x row
+                // the moe kernel reads for that slot.
+                let mut moe_refs: Vec<Vec<f32>> = Vec::with_capacity(n_slots);
+                for s in 0..n_slots {
+                    let e = sel_host[s] as usize;
+                    let view: Arc<Tensor<u32>> = unsafe {
+                        Tensor::<u32>::borrow_raw_parts(
+                            blob.device_pointer().cu_deviceptr()
+                                + ((e * per_expert) as u64 * 4),
+                            blob.context().clone(),
+                            vec![per_expert as i32],
+                            vec![1],
+                        )
+                    }
+                    .into();
+                    let row = upload(&x_host[s * k..(s + 1) * k], &stream);
+                    let out = oxide
+                        .forward_kpar_d2d(&row, &view, n, k_blocks)
+                        .expect("per-expert kpar gemv");
+                    moe_refs.push(out.to_host_vec().sync_on(&stream).expect("kpar download"));
+                }
+                let out_stride = n + 16;
+                let out = Arc::new(
+                    api::zeros::<f32>(&[n_slots * out_stride])
+                        .sync_on(&stream)
+                        .expect("out alloc"),
+                );
+                // Mode A: per-slot activation rows (the down path).
+                oxide
+                    .forward_moe_grouped_rows(
+                        &x, 0, &blob, &sel, &out, 0, n_slots, n, k_blocks, k, out_stride,
+                    )
+                    .expect("moe gemv per-slot");
+                let got = out.to_host_vec().sync_on(&stream).expect("out download");
+                let mut exact = true;
+                for s in 0..n_slots {
+                    for c in 0..n {
+                        if got[s * out_stride + c].to_bits() != moe_refs[s][c].to_bits() {
+                            exact = false;
+                        }
+                    }
+                }
+                if !exact {
+                    any_fail = true;
+                }
+                println!(
+                    "  {label} m={m} kpar8_moe per-slot-rows: {} (bit-identical to per-expert kpar8_db)",
+                    if exact { "OK" } else { "MISMATCH" }
+                );
+                // Mode B: shared activation row 0 (x_row_stride = 0).
+                let mut shared_refs: Vec<Vec<f32>> = Vec::with_capacity(n_slots);
+                for s in 0..n_slots {
+                    let e = sel_host[s] as usize;
+                    let view: Arc<Tensor<u32>> = unsafe {
+                        Tensor::<u32>::borrow_raw_parts(
+                            blob.device_pointer().cu_deviceptr()
+                                + ((e * per_expert) as u64 * 4),
+                            blob.context().clone(),
+                            vec![per_expert as i32],
+                            vec![1],
+                        )
+                    }
+                    .into();
+                    let row = upload(&x_host[0..k], &stream);
+                    let out = oxide
+                        .forward_kpar_d2d(&row, &view, n, k_blocks)
+                        .expect("per-expert kpar gemv");
+                    shared_refs.push(out.to_host_vec().sync_on(&stream).expect("kpar download"));
+                }
+                let out2 = Arc::new(
+                    api::zeros::<f32>(&[n_slots * n])
+                        .sync_on(&stream)
+                        .expect("out alloc"),
+                );
+                let x0 = upload(&x_host[0..k], &stream);
+                oxide
+                    .forward_moe_grouped_rows(
+                        &x0, 0, &blob, &sel, &out2, 0, n_slots, n, k_blocks, 0, n,
+                    )
+                    .expect("moe gemv shared-row");
+                let got2 = out2.to_host_vec().sync_on(&stream).expect("out download");
+                let mut exact2 = true;
+                for s in 0..n_slots {
+                    for c in 0..n {
+                        if got2[s * n + c].to_bits() != shared_refs[s][c].to_bits() {
+                            exact2 = false;
+                        }
+                    }
+                }
+                if !exact2 {
+                    any_fail = true;
+                }
+                println!(
+                    "  {label} m={m} kpar8_moe shared-row: {} (bit-identical to per-expert kpar8_db)",
+                    if exact2 { "OK" } else { "MISMATCH" }
                 );
             }
 

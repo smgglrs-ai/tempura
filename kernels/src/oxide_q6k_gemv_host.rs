@@ -72,6 +72,12 @@ pub struct OxideQ6kGemv {
     /// db GEMV; the no-graph serving batch path).
     cu_sm120_db_batch_module: Option<CUmodule>,
     cu_function_sm120_db_batch: Option<CUfunction>,
+    /// sm_120 grouped-MoE module: q6k_gemv_sm120_kpar8_moe (the kpar8_db
+    /// warp structure over a contiguous expert blob with device-read
+    /// expert ids -- the mla-fast4 grouped Q6K down; bit-identical per
+    /// (slot, neuron) to a per-expert db launch on the same bytes).
+    cu_moe_module: Option<CUmodule>,
+    cu_kpar_moe: Option<CUfunction>,
     /// q6k_mma128_batch_sm120: LARGE-m INT8 tensor-core batch (m <= 128,
     /// weights once, Q8_1 activations).
     cu_mma128_module: Option<CUmodule>,
@@ -107,6 +113,9 @@ impl Drop for OxideQ6kGemv {
             let _ = unsafe { cuda_core::sys::cuModuleUnload(m) };
         }
         if let Some(m) = self.cu_sm120_db_batch_module.take() {
+            let _ = unsafe { cuda_core::sys::cuModuleUnload(m) };
+        }
+        if let Some(m) = self.cu_moe_module.take() {
             let _ = unsafe { cuda_core::sys::cuModuleUnload(m) };
         }
         if let Some(m) = self.cu_mma128_module.take() {
@@ -499,6 +508,56 @@ impl OxideQ6kGemv {
             (None, None)
         };
 
+        // -- Try sm_120 grouped-MoE PTX (q6k_gemv_sm120_kpar8_moe) ----------
+        // The kpar8_db warp structure over a contiguous [n_experts, n,
+        // k_blocks, 53-u32] blob with device-read expert ids (the
+        // mla-fast4 grouped Q6K down-projection). Loads independently.
+        let (cu_moe_module, cu_kpar_moe) = if !sm120_force_off && sm120_cc_ok {
+            let ptx_cstr = CString::new(crate::q6k_gemv_v4_ptx::PTX_MOE).unwrap_or_default();
+            let mut moe_mod = std::mem::MaybeUninit::uninit();
+            let rc = unsafe {
+                cuda_core::sys::cuModuleLoadData(
+                    moe_mod.as_mut_ptr(),
+                    ptx_cstr.as_ptr() as *const _,
+                )
+            };
+            if rc == CUDA_SUCCESS {
+                let moe_mod = unsafe { moe_mod.assume_init() };
+                let entry_cstr = CString::new(crate::q6k_gemv_v4_ptx::ENTRY_MOE)
+                    .unwrap_or_default();
+                let mut fn_out = std::mem::MaybeUninit::uninit();
+                let rc2 = unsafe {
+                    cuda_core::sys::cuModuleGetFunction(
+                        fn_out.as_mut_ptr(),
+                        moe_mod,
+                        entry_cstr.as_ptr(),
+                    )
+                };
+                if rc2 == CUDA_SUCCESS {
+                    eprintln!(
+                        "oxide-gemv-q6k: loaded sm120 kpar8_moe variant (entry={})",
+                        crate::q6k_gemv_v4_ptx::ENTRY_MOE,
+                    );
+                    (Some(moe_mod), Some(unsafe { fn_out.assume_init() }))
+                } else {
+                    eprintln!(
+                        "oxide-gemv-q6k: cuModuleGetFunction(kpar8_moe) failed (rc={rc2}); \
+                         grouped MoE Q6K unavailable"
+                    );
+                    let _ = unsafe { cuda_core::sys::cuModuleUnload(moe_mod) };
+                    (None, None)
+                }
+            } else {
+                eprintln!(
+                    "oxide-gemv-q6k: cuModuleLoadData(kpar8_moe PTX) failed (rc={rc}); \
+                     grouped MoE Q6K unavailable"
+                );
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         // -- Try sm_120 MMQ-structured batch PTX (q6k_mmq_batch_sm120) -------
         // The 2026-11-20 port of the q4k mmq winner: 128 neurons x 32 tokens
         // per CTA, cp.async smem staging, f16 (d*sc) pre-extraction --
@@ -659,6 +718,8 @@ impl OxideQ6kGemv {
             cu_function_sm120_batch,
             cu_sm120_db_batch_module,
             cu_function_sm120_db_batch,
+            cu_moe_module,
+            cu_kpar_moe,
             cu_mma128_module,
             cu_mma128_batch,
             cu_mmq_module,
@@ -679,6 +740,101 @@ impl OxideQ6kGemv {
     /// Returns `true` when the sm_120 cp.async mbar kpar variant was loaded.
     pub fn has_sm120_mbar(&self) -> bool {
         self.cu_function_sm120_mbar.is_some()
+    }
+
+    /// Returns `true` when the grouped MoE kpar8 kernel is loaded.
+    pub fn has_kpar_moe(&self) -> bool {
+        self.cu_kpar_moe.is_some()
+    }
+
+    /// Grouped MoE Q6K GEMV (see [`crate::q6k_gemv_v4_ptx::PTX_MOE`]):
+    /// computes out[k, n] = blob[sel[k]] . x_row(k) for ALL selection
+    /// slots in ONE launch -- grid (n_slots, n), per-slot math
+    /// bit-identical to a per-expert kpar8_db launch on the same blob
+    /// bytes.
+    ///
+    /// `blob` is the contiguous [n_experts, n, k_blocks, 53-u32]
+    /// native-Q6K weight blob; `sel` is the i32 [n_slots] expert-id
+    /// tensor. The activation is RAW f32 (the Q6K GEMV class -- no Q8
+    /// quantize): slot k reads row `x_row + k * x_row_stride` of `x`
+    /// (in f32 ELEMENTS), k_blocks*256 wide -- the caller stages the
+    /// per-slot silu rows zero-padded to the stored K. The output lands
+    /// at `out_row + k * out_row_stride + row` (slot-major). All
+    /// launches are async (no sync, no alloc) -- decode-loop safe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_moe_grouped_rows(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        x_row: usize,
+        blob: &Arc<Tensor<u32>>,
+        sel: &Arc<Tensor<i32>>,
+        out: &Arc<Tensor<f32>>,
+        out_row: usize,
+        n_slots: usize,
+        n: usize,
+        k_blocks: usize,
+        x_row_stride: usize,
+        out_row_stride: usize,
+    ) -> Result<()> {
+        if n_slots == 0 || n_slots > 16 {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_moe_grouped_rows: n_slots must be in 1..=16; got {n_slots}"
+            )));
+        }
+        let moe_fn = match self.cu_kpar_moe {
+            Some(f) => f,
+            None => return Err(KernelError::InvalidConfig("kpar8_moe not loaded".into())),
+        };
+        let k = k_blocks * 256;
+        if x_row + (n_slots - 1) * x_row_stride + k > x.size() {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_moe_grouped_rows: x slice [{x_row}, +{n_slots} rows x {k}] exceeds tensor ({})",
+                x.size()
+            )));
+        }
+        if sel.size() < n_slots {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_moe_grouped_rows: sel has {} entries, need {n_slots}",
+                sel.size()
+            )));
+        }
+        if out_row + (n_slots - 1) * out_row_stride + n > out.size() {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_moe_grouped_rows: out slice [{out_row}, +{n_slots} rows x {n}] exceeds tensor ({})",
+                out.size()
+            )));
+        }
+        let cu_stream = self.stream.cu_stream();
+        let out_ptr: u64 = out.device_pointer().cu_deviceptr() + (out_row * 4) as u64;
+        let sel_ptr: u64 = sel.device_pointer().cu_deviceptr();
+        let x_ptr: u64 = x.device_pointer().cu_deviceptr() + (x_row * 4) as u64;
+        let wt_ptr: u64 = blob.device_pointer().cu_deviceptr();
+        let n_u32: u32 = n as u32;
+        let kb_u32: u32 = k_blocks as u32;
+        let xs_u32: u32 = x_row_stride as u32;
+        let os_u32: u32 = out_row_stride as u32;
+        let mut params: [*mut c_void; 8] = [
+            &out_ptr as *const _ as *mut c_void,
+            &sel_ptr as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &wt_ptr as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
+            &kb_u32 as *const _ as *mut c_void,
+            &xs_u32 as *const _ as *mut c_void,
+            &os_u32 as *const _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                moe_fn,
+                (n_slots as u32, n_u32, 1),
+                (256, 1, 1),  // 8 warps (kpar8_db structure)
+                0,            // static smem in PTX (5380 bytes)
+                cu_stream,
+                &mut params,
+            )
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("q6k moe gemv: {e}")))?;
+        Ok(())
     }
 
     /// Returns `true` when the sm_120 batch variant (M rows, 2..=16) was loaded.

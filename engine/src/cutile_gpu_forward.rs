@@ -833,6 +833,10 @@ struct MlaGpuState {
     moe_x_qs: RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
     moe_x_ds: RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
     moe_g_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Grouped Q6K down staging [n_used, e_inter_q6k] (zero-padded rows:
+    /// the pad tail is zeroed at alloc and never written -- the weight
+    /// K-pad contributes exact zeros).
+    moe_down_x: RefCell<Option<Arc<Tensor<f32>>>>,
     moe_u_out: RefCell<Option<Arc<Tensor<f32>>>>,
     moe_slots: RefCell<Option<Arc<Tensor<f32>>>>,
 }
@@ -2021,18 +2025,20 @@ impl CutileGpuModel {
     /// make_qx_quants search -- good enough that the double-quantization
     /// (Q8_0 -> f32 -> this) stays inside the ppl gate; the unit test
     /// bounds the round-trip error vs the Q6K reference class.
-    fn upload_q6k_requant_padded(
-        stream: &std::sync::Arc<cuda_core::Stream>,
-        device_weights_q6k: &mut HashMap<String, DeviceWeightQ6K>,
-        name: &str,
+    /// The encoder half of [`Self::upload_q6k_requant_padded`] (extracted
+    /// for the grouped MoE down blob -- the mla-fast4 contiguous
+    /// [n_experts, n, k_blocks, 53-u32] concat built from the SAME
+    /// per-expert encoding, so the blob bytes are identical to the
+    /// per-expert uploads').
+    fn encode_q6k_padded(
         weights: &[f32],
         n: usize,
         k: usize,
         k_store: usize,
-    ) -> Result<(), tempura_kernels::KernelError> {
+    ) -> Result<Vec<u32>, tempura_kernels::KernelError> {
         if k_store % Q6K_QK != 0 || k_store < k || weights.len() != n * k {
             return Err(tempura_kernels::KernelError::InvalidConfig(format!(
-                "upload_q6k_requant_padded {name}: n={n} k={k} k_store={k_store} len={}",
+                "encode_q6k_padded: n={n} k={k} k_store={k_store} len={}",
                 weights.len()
             )));
         }
@@ -2125,6 +2131,27 @@ impl CutileGpuModel {
             }
         }
         debug_assert_eq!(packed.len(), total_u32s);
+        Ok(packed)
+    }
+
+    fn upload_q6k_requant_padded(
+        stream: &std::sync::Arc<cuda_core::Stream>,
+        device_weights_q6k: &mut HashMap<String, DeviceWeightQ6K>,
+        name: &str,
+        weights: &[f32],
+        n: usize,
+        k: usize,
+        k_store: usize,
+    ) -> Result<(), tempura_kernels::KernelError> {
+        if k_store % Q6K_QK != 0 || k_store < k || weights.len() != n * k {
+            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                "upload_q6k_requant_padded {name}: n={n} k={k} k_store={k_store} len={}",
+                weights.len()
+            )));
+        }
+        let k_blocks = k_store / Q6K_QK;
+        let total_u32s = n * k_blocks * Q6K_PACKED_U32S;
+        let packed = Self::encode_q6k_padded(weights, n, k, k_store)?;
 
         let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(packed))
             .sync_on(stream)
@@ -3582,6 +3609,9 @@ impl CutileGpuModel {
             // Grouped-MoE blob views: (expert weight name, blob name,
             // expert index) -- applied after the blob uploads.
             let mut moe_blob_views: Vec<(String, String, usize)> = Vec::new();
+            // Grouped Q6K down blobs (mla-fast4): (layer prefix, packed
+            // u32 concat of all experts' requant-encoded downs).
+            let mut moe_down_blob_layers: Vec<(String, Vec<u32>)> = Vec::new();
 
             for layer in 0..config.num_layers {
                 let p = format!("model.layers.{layer}");
@@ -3777,8 +3807,26 @@ impl CutileGpuModel {
                                 && qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
                                     .map_or(false, |b| b.len() == blob_bytes_per_expert)
                         });
+                    // Grouped Q6K DOWN blob (mla-fast4): when EVERY
+                    // expert's down takes the requant path (no Q4K-native
+                    // downs, k not Q6K-divisible), the SAME per-expert
+                    // encoding is concatenated into ONE
+                    // [n_experts, h, k_blocks, 53-u32] blob for the
+                    // grouped q6k moe kernel; the per-expert entries
+                    // become non-owning views (the prefill path is
+                    // unchanged).
+                    let moe_down_blob_ok = e_inter > 0
+                        && e_inter % Q6K_QK != 0
+                        && (0..config.n_experts).all(|e| {
+                            qw.get_q4k(&format!("{p}.mlp.experts.{e}.down_proj.weight"))
+                                .is_none()
+                        });
                     let mut moe_blob_gate: Vec<u8> = Vec::new();
                     let mut moe_blob_up: Vec<u8> = Vec::new();
+                    let mut moe_blob_down: Vec<u32> = Vec::new();
+                    if moe_down_blob_ok {
+                        moe_down_blob_layers.push((p.clone(), Vec::new()));
+                    }
                     for e in 0..config.n_experts {
                         let ep = format!("{p}.mlp.experts.{e}");
                         if moe_blob_ok {
@@ -3823,6 +3871,15 @@ impl CutileGpuModel {
                                 Some(w) => {
                                     if e_inter % Q6K_QK == 0 {
                                         pend_f32.push((down, w, h, e_inter));
+                                    } else if moe_down_blob_ok {
+                                        // Same encoding as the per-expert
+                                        // upload (encode_q6k_padded) --
+                                        // the grouped blob's bytes are
+                                        // IDENTICAL, so the per-slot math
+                                        // is bit-identical either way.
+                                        moe_blob_down.extend(Self::encode_q6k_padded(
+                                            &w, h, e_inter, e_inter_q6k,
+                                        )?);
                                     } else {
                                         pend_q6k.push((down, w, h, e_inter, e_inter_q6k));
                                     }
@@ -3864,6 +3921,13 @@ impl CutileGpuModel {
                                 e,
                             ));
                         }
+                    }
+                    if moe_down_blob_ok {
+                        debug_assert_eq!(
+                            moe_blob_down.len(),
+                            config.n_experts * h * (e_inter_q6k / Q6K_QK) * Q6K_PACKED_U32S
+                        );
+                        moe_down_blob_layers.last_mut().unwrap().1 = moe_blob_down;
                     }
                     if s_inter > 0 {
                         try_proj(
@@ -3936,6 +4000,66 @@ impl CutileGpuModel {
                         n: n_e,
                         k_blocks: blob.k_blocks,
                         uses_raw_gguf: true,
+                    },
+                );
+            }
+            // Grouped Q6K down blobs (mla-fast4): ONE contiguous upload
+            // per layer + non-owning per-expert views (the prefill
+            // per-expert path dispatches by name onto the views, exactly
+            // like the Q4K gate/up blobs; the bytes are the IDENTICAL
+            // per-expert encoding, so per-slot math is bit-identical
+            // either way).
+            for (p, moe_blob_down) in moe_down_blob_layers {
+                if moe_blob_down.is_empty() {
+                    continue;
+                }
+                let dbn = format!("{p}.mlp.moe_blob.down");
+                let kb = e_inter_q6k / Q6K_QK;
+                let n_blob = config.n_experts * h;
+                let tensor: Arc<Tensor<u32>> = api::copy_host_vec_to_device(&Arc::new(moe_blob_down))
+                    .sync_on(matmul.stream())
+                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                    .reshape(&[n_blob * kb * Q6K_PACKED_U32S])
+                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                    .into();
+                if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                    eprintln!(
+                        "[upload] q6k moe down blob {dbn}: experts={} n={h} k_store={e_inter_q6k} bytes={}",
+                        config.n_experts,
+                        n_blob * kb * Q6K_PACKED_U32S * 4
+                    );
+                }
+                for e in 0..config.n_experts {
+                    let dptr = tensor.device_pointer().cu_deviceptr()
+                        + ((e * h * kb * Q6K_PACKED_U32S) as u64 * std::mem::size_of::<u32>() as u64);
+                    // SAFETY: the view aliases the blob's storage at a
+                    // 4-byte aligned offset (212 B per Q6K block); the
+                    // blob tensor is kept alive by the same dw_q6k map
+                    // and the weights are read-only on every path.
+                    let view: Arc<Tensor<u32>> = unsafe {
+                        Tensor::<u32>::borrow_raw_parts(
+                            dptr,
+                            tensor.context().clone(),
+                            vec![(h * kb * Q6K_PACKED_U32S) as i32],
+                            vec![1],
+                        )
+                    }
+                    .into();
+                    dw_q6k.insert(
+                        format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                        DeviceWeightQ6K {
+                            tensor: view,
+                            n: h,
+                            k_blocks: kb,
+                        },
+                    );
+                }
+                dw_q6k.insert(
+                    dbn,
+                    DeviceWeightQ6K {
+                        tensor,
+                        n: n_blob,
+                        k_blocks: kb,
                     },
                 );
             }
@@ -4683,6 +4807,7 @@ impl CutileGpuModel {
                 moe_x_qs: RefCell::new(HashMap::new()),
                 moe_x_ds: RefCell::new(HashMap::new()),
                 moe_g_out: RefCell::new(None),
+                moe_down_x: RefCell::new(None),
                 moe_u_out: RefCell::new(None),
                 moe_slots: RefCell::new(None),
             }
@@ -13378,54 +13503,103 @@ impl CutileGpuModel {
                 *e = Some(out.clone());
                 out
             };
-            // per-slot Q6K downs into the slot-major [n_used, h_pad] rows
-            // (the down blob / grouped Q6K kernel is the recorded
-            // follow-up; the per-slot mla_gemm chain is bit-identical to
-            // the per-expert path's down at n_e=1).
+            // per-slot Q6K downs: the grouped q6k moe kernel (mla-fast4)
+            // -- ONE launch over the contiguous down blob, reading the
+            // silu rows (staged zero-padded to the stored K) and writing
+            // the slot-major [n_used, h_pad] rows directly. The kernel is
+            // kpar8_db verbatim per (slot, neuron) -- bit-identical to
+            // the per-slot mla_gemm chain (which routes through the db
+            // GEMV by default) on the same blob bytes.
+            // TEMPURA_NO_Q6K_MOE_GROUPED=1 bisects to the per-slot loop
+            // (6 GEMV launches + 12 D->D copies).
+            let dbn = format!("{p}.mlp.moe_blob.down");
+            let down_grouped = self
+                .oxide_q6k_gemv
+                .as_ref()
+                .map(|o| o.has_kpar_moe())
+                .unwrap_or(false)
+                && self.device_weights_q6k.contains_key(&dbn)
+                && std::env::var("TEMPURA_NO_Q6K_MOE_GROUPED").as_deref() != Ok("1");
             let slots = self.mla_take_buf(&ms.moe_slots, n_used * h_pad);
             let slots_ptr = slots.device_pointer().cu_deviceptr();
-            for (slot, &(ex, _)) in selections[0].iter().enumerate() {
-                let down_name = format!("{p}.mlp.experts.{ex}.down_proj.weight");
-                // stage silu row `slot` into the keyed zero-padded
-                // [1, e_inter_q6k] GEMV input (silu rows are e_inter
-                // strided; the pad tail stays zero across steps).
-                let stage = {
-                    let mut bufs = ms.gemv_pad_bufs.borrow_mut();
-                    match bufs.get(&(1, e_inter_q6k)) {
-                        Some(b) => b.clone(),
-                        None => {
-                            let b: Arc<Tensor<f32>> = api::zeros::<f32>(&[e_inter_q6k])
-                                .sync_on(stream)
-                                .expect("MLA GPU: moe down stage alloc failed")
-                                .into();
-                            bufs.insert((1, e_inter_q6k), b.clone());
-                            b
-                        }
+            if down_grouped {
+                let bw_d = self.device_weights_q6k.get(&dbn).unwrap();
+                let stage = self.mla_take_buf(&ms.moe_down_x, n_used * e_inter_q6k);
+                let stage_ptr = stage.device_pointer().cu_deviceptr();
+                let act_ptr = act.device_pointer().cu_deviceptr();
+                for slot in 0..n_used {
+                    unsafe {
+                        cuda_core::memcpy_dtod_async::<f32>(
+                            stage_ptr + ((slot * e_inter_q6k) as u64 * 4),
+                            act_ptr + ((slot * e_inter) as u64 * 4),
+                            e_inter,
+                            stream,
+                        )
+                        .expect("MLA GPU: moe down stage copy failed");
                     }
-                };
-                unsafe {
-                    cuda_core::memcpy_dtod_async::<f32>(
-                        stage.device_pointer().cu_deviceptr(),
-                        act.device_pointer().cu_deviceptr() + ((slot * e_inter) as u64 * 4),
-                        e_inter,
-                        stream,
-                    )
-                    .expect("MLA GPU: moe down stage copy failed");
                 }
-                let down = self.mla_gemm(
-                    &self.mla_gemm_in(&stage, e_inter, e_inter_q6k, 1, &down_name),
-                    &down_name,
-                    1,
-                    h,
-                );
-                unsafe {
-                    cuda_core::memcpy_dtod_async::<f32>(
-                        slots_ptr + ((slot * h_pad) as u64 * 4),
-                        down.device_pointer().cu_deviceptr(),
+                *ms.moe_down_x.borrow_mut() = Some(stage.clone());
+                self.oxide_q6k_gemv
+                    .as_ref()
+                    .unwrap()
+                    .forward_moe_grouped_rows(
+                        &stage,
+                        0,
+                        &bw_d.tensor,
+                        &sel_expert_dev,
+                        &slots,
+                        0,
+                        n_used,
                         h,
-                        stream,
+                        bw_d.k_blocks,
+                        e_inter_q6k,
+                        h_pad,
                     )
-                    .expect("MLA GPU: moe slot copy failed");
+                    .expect("MLA GPU: grouped q6k down failed");
+            } else {
+                for (slot, &(ex, _)) in selections[0].iter().enumerate() {
+                    let down_name = format!("{p}.mlp.experts.{ex}.down_proj.weight");
+                    // stage silu row `slot` into the keyed zero-padded
+                    // [1, e_inter_q6k] GEMV input (silu rows are e_inter
+                    // strided; the pad tail stays zero across steps).
+                    let stage = {
+                        let mut bufs = ms.gemv_pad_bufs.borrow_mut();
+                        match bufs.get(&(1, e_inter_q6k)) {
+                            Some(b) => b.clone(),
+                            None => {
+                                let b: Arc<Tensor<f32>> = api::zeros::<f32>(&[e_inter_q6k])
+                                    .sync_on(stream)
+                                    .expect("MLA GPU: moe down stage alloc failed")
+                                    .into();
+                                bufs.insert((1, e_inter_q6k), b.clone());
+                                b
+                            }
+                        }
+                    };
+                    unsafe {
+                        cuda_core::memcpy_dtod_async::<f32>(
+                            stage.device_pointer().cu_deviceptr(),
+                            act.device_pointer().cu_deviceptr() + ((slot * e_inter) as u64 * 4),
+                            e_inter,
+                            stream,
+                        )
+                        .expect("MLA GPU: moe down stage copy failed");
+                    }
+                    let down = self.mla_gemm(
+                        &self.mla_gemm_in(&stage, e_inter, e_inter_q6k, 1, &down_name),
+                        &down_name,
+                        1,
+                        h,
+                    );
+                    unsafe {
+                        cuda_core::memcpy_dtod_async::<f32>(
+                            slots_ptr + ((slot * h_pad) as u64 * 4),
+                            down.device_pointer().cu_deviceptr(),
+                            h,
+                            stream,
+                        )
+                        .expect("MLA GPU: moe slot copy failed");
+                    }
                 }
             }
             *ms.moe_slots.borrow_mut() = Some(slots.clone());
