@@ -958,9 +958,14 @@ impl CutileMatMul {
         n: usize,
         k_pad: usize,
     ) -> Result<Arc<Tensor<f32>>> {
+        // The kernel's BK falls back to 128 for k_pad not divisible by
+        // 512 (the original debug_assert checked 512 and fired on the
+        // 128-divisible shapes the fallback exists for -- found by the
+        // mla-fast2 tiny-config decode path, k_pad=256).
+        let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128usize };
         debug_assert!(
-            k_pad.is_multiple_of(BK_GEMV_COALESCED),
-            "k_pad={k_pad} must be divisible by BK_GEMV_COALESCED={BK_GEMV_COALESCED}"
+            k_pad.is_multiple_of(bk),
+            "k_pad={k_pad} must be divisible by bk={bk}"
         );
         let stream = &self.stream;
 
@@ -1004,9 +1009,12 @@ impl CutileMatMul {
         n: usize,
         k_pad: usize,
     ) -> Result<Arc<Tensor<f32>>> {
+        // See forward_gemv_coalesced_d2d: the kernel's BK falls back to
+        // 128 for k_pad not divisible by 512.
+        let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128usize };
         debug_assert!(
-            k_pad.is_multiple_of(BK_GEMV_COALESCED),
-            "k_pad={k_pad} must be divisible by BK_GEMV_COALESCED={BK_GEMV_COALESCED}"
+            k_pad.is_multiple_of(bk),
+            "k_pad={k_pad} must be divisible by bk={bk}"
         );
         let stream = &self.stream;
 
