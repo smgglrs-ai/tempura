@@ -3374,6 +3374,9 @@ impl CutileGpuModel {
             let mut pend_f32: Vec<(String, Vec<f32>, usize, usize)> = Vec::new();
             let mut pend_q4k: Vec<(String, Vec<u8>, usize, usize)> = Vec::new();
             let mut pend_q6k: Vec<(String, Vec<f32>, usize, usize, usize)> = Vec::new();
+            // Grouped-MoE blob views: (expert weight name, blob name,
+            // expert index) -- applied after the blob uploads.
+            let mut moe_blob_views: Vec<(String, String, usize)> = Vec::new();
 
             for layer in 0..config.num_layers {
                 let p = format!("model.layers.{layer}");
@@ -3552,33 +3555,37 @@ impl CutileGpuModel {
                     // Grouped-MoE decode blobs: the contiguous raw-Q4K
                     // concat of ALL experts' gate/up (uniform shapes) --
                     // the single-launch grouped kpar8 input
-                    // (forward_mla_moe's decode arm).  Built only when
-                    // every expert is native Q4K AND the raw 36-u32
-                    // format is in use; the namespaced moe_blob.* keys
-                    // are never dispatched by the generic GEMM paths.
-                    let mut moe_blob_gate: Vec<u8> = Vec::new();
-                    let mut moe_blob_up: Vec<u8> = Vec::new();
-                    let mut moe_blob_ok =
-                        upload_raw_q4k && e_inter > 0 && h % Q4K_BLOCK_SIZE == 0;
+                    // (forward_mla_moe's decode arm).  When built, the
+                    // per-expert gate/up DEVICE TENSORS ARE REPLACED by
+                    // non-owning views into the blob (borrow_raw_parts)
+                    // -- the blob substitutes the 64 uploads instead of
+                    // duplicating them (~zero net VRAM; duplicating both
+                    // OOM'd the 8-chunk ppl at chunk 3).
                     let blob_bytes_per_expert =
                         e_inter * (h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
+                    let moe_blob_ok = upload_raw_q4k
+                        && e_inter > 0
+                        && h % Q4K_BLOCK_SIZE == 0
+                        && (0..config.n_experts).all(|e| {
+                            qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                .map_or(false, |b| b.len() == blob_bytes_per_expert)
+                                && qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                    .map_or(false, |b| b.len() == blob_bytes_per_expert)
+                        });
+                    let mut moe_blob_gate: Vec<u8> = Vec::new();
+                    let mut moe_blob_up: Vec<u8> = Vec::new();
                     for e in 0..config.n_experts {
                         let ep = format!("{p}.mlp.experts.{e}");
-                        try_proj(format!("{ep}.gate_proj.weight"), e_inter, h)?;
-                        try_proj(format!("{ep}.up_proj.weight"), e_inter, h)?;
                         if moe_blob_ok {
-                            match qw.get_q4k(&format!("{ep}.gate_proj.weight")) {
-                                Some(b) if b.len() == blob_bytes_per_expert => {
-                                    moe_blob_gate.extend_from_slice(b)
-                                }
-                                _ => moe_blob_ok = false,
-                            }
-                            match qw.get_q4k(&format!("{ep}.up_proj.weight")) {
-                                Some(b) if b.len() == blob_bytes_per_expert => {
-                                    moe_blob_up.extend_from_slice(b)
-                                }
-                                _ => moe_blob_ok = false,
-                            }
+                            moe_blob_gate.extend_from_slice(
+                                qw.get_q4k(&format!("{ep}.gate_proj.weight")).unwrap(),
+                            );
+                            moe_blob_up.extend_from_slice(
+                                qw.get_q4k(&format!("{ep}.up_proj.weight")).unwrap(),
+                            );
+                        } else {
+                            try_proj(format!("{ep}.gate_proj.weight"), e_inter, h)?;
+                            try_proj(format!("{ep}.up_proj.weight"), e_inter, h)?;
                         }
                         // down: k=e_inter is not QK4K/Q6K-divisible on
                         // V2-Lite (1408) and the file stores Q8_0 (which
@@ -3639,6 +3646,19 @@ impl CutileGpuModel {
                             n_blob,
                             h,
                         ));
+                        for e in 0..config.n_experts {
+                            let ep = format!("{p}.mlp.experts.{e}");
+                            moe_blob_views.push((
+                                format!("{ep}.gate_proj.weight"),
+                                format!("{p}.mlp.moe_blob.gate"),
+                                e,
+                            ));
+                            moe_blob_views.push((
+                                format!("{ep}.up_proj.weight"),
+                                format!("{p}.mlp.moe_blob.up"),
+                                e,
+                            ));
+                        }
                     }
                     if s_inter > 0 {
                         try_proj(
@@ -3675,6 +3695,44 @@ impl CutileGpuModel {
                     k,
                     upload_raw_q4k,
                 )?;
+            }
+            // Per-expert gate/up views into the grouped blobs: the expert
+            // weights live ONCE, in the blob -- the per-expert entries are
+            // non-owning alias tensors (read-only GEMV consumption; the
+            // blob entry in the same map outlives them, and dropping a
+            // borrowed tensor never frees the storage).
+            for (wname, bname, e) in moe_blob_views {
+                let blob = dw_q4k
+                    .get(&bname)
+                    .unwrap_or_else(|| panic!("MLA upload: blob {bname} missing"));
+                let n_e = blob.n / config.n_experts;
+                // 36 u32s per raw-GGUF Q4K block (Q4K_PACKED_U32S is the
+                // 42-slot REPACKED format).
+                let elems = n_e * blob.k_blocks * 36;
+                let dptr = blob.tensor.device_pointer().cu_deviceptr()
+                    + ((e * elems) as u64 * std::mem::size_of::<u32>() as u64);
+                // SAFETY: the view aliases the blob's storage at a 4-byte
+                // aligned offset (144 B per Q4K block); the blob tensor is
+                // kept alive by the same dw_q4k map and the weights are
+                // read-only on every consumption path.
+                let view: Arc<Tensor<u32>> = unsafe {
+                    Tensor::<u32>::borrow_raw_parts(
+                        dptr,
+                        blob.tensor.context().clone(),
+                        vec![elems as i32],
+                        vec![1],
+                    )
+                }
+                .into();
+                dw_q4k.insert(
+                    wname,
+                    DeviceWeightQ4K {
+                        tensor: view,
+                        n: n_e,
+                        k_blocks: blob.k_blocks,
+                        uses_raw_gguf: true,
+                    },
+                );
             }
             for (name, w, n, k, k_store) in pend_q6k {
                 Self::upload_q6k_requant_padded(
