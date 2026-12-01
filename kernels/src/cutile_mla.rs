@@ -1341,7 +1341,7 @@ pub fn flash_attn_mla_split_dev(
             r_total as i32,
         )
         .generics(vec![kv_lora.to_string()])
-        .grid((seq_len * n_heads) as u32, 1, 1)
+        .grid(((seq_len * n_heads) as u32, 1, 1))
         .async_on(stream)
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
