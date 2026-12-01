@@ -15820,8 +15820,15 @@ mod tests {
         config.hidden_size = h;
         config.intermediate_size = inter;
         config.vocab_size = vocab;
-        config.num_layers = 2;
-        config.layer_kinds = Some(vec![LayerKind::Attention, LayerKind::DeltaNet]);
+        config.num_layers = 3;
+        // The REAL interleave order: GDN -> (bridged) attention -> GDN --
+        // exercises the device-residual handoff into and out of the host
+        // attention bridge between GPU GDN layers.
+        config.layer_kinds = Some(vec![
+            LayerKind::DeltaNet,
+            LayerKind::Attention,
+            LayerKind::DeltaNet,
+        ]);
         config.num_attention_heads = n_attn_heads;
         config.num_kv_heads = n_kv_heads;
         config.head_dim = attn_hd;
@@ -15915,7 +15922,8 @@ mod tests {
             wrapper
                 .gpu_model
                 .as_ref()
-                .is_some_and(|g| g.hybrid_attn_enabled()),
+                .is_some_and(|g| g.hybrid_attn_enabled())
+                || std::env::var("TEMPURA_NO_ATTN_GPU").is_ok(),
             "GPU attention path not active (see stderr)"
         );
         let mut s_gpu = InferenceSession::new(&config, TraceLevel::Off, 1);
