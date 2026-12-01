@@ -22,6 +22,10 @@ name = "bench-real-model"
 path = "src/bench_real_model.rs"
 
 [[bin]]
+name = "bench-host-sublayers"
+path = "src/bench_host_sublayers.rs"
+
+[[bin]]
 name = "bench-speculative"
 path = "src/bench_speculative.rs"
 
