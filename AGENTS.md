@@ -748,6 +748,32 @@ does not (2526e85 lacks the hd fields under --features cutile).
       and bit-exact kernel checks green) is documented with its
       elimination chain in the status entry -- the prefill fingerprint
       is re-baselined to 170508846785615.
+      2026-12-01 (branch glu-epilogue): the Q4K GLU-FUSED MMQ EPILOGUE
+      LANDED -- `q4k_mmq_glu_batch_sm120_j64/_j128` +
+      `q4k_mmq_glu_split_reduce` (kernels/src/q4k_mmq_batch_sm120_ptx.rs):
+      gate+up of the SAME activation in ONE launch (double-accumulator,
+      both weight regions + ONE shared activation set staged, B
+      fragments/ds loaded once per tile and feeding BOTH mmas, silu(g)*u
+      in the writeback; splits>1 through separate gate/up partials + a
+      fused fixed-order reduce).  Engine: gemm_q4k_prefill_glu_batch
+      (m>16, both weights Q4K n%128==0, wholesale fallback otherwise;
+      TEMPURA_NO_GLU_MMQ=1 bisects; default J=128 S=3).
+      MEASURED (exact pp128, same-session baseline 7691): j128 S3
+      8681-8728 (+13%; j64 S2 8185, j128 S1 8219, S2 7976, S4 8373, S5
+      7994), decode unchanged.  NUMERICS: the GEMM side is bit-clean
+      (j64/j128 produce identical mismatch sets vs the unfused pair);
+      the silu epilogue replicates the cutile op sequence but cutile's
+      silu is a SASS-ONLY lowering (tileiras emits cubin with no PTX
+      stage -- split-argument ex2 with FFMA.RM, unexpressible in PTX;
+      MUFU.RCP+Newton division) so BIT-identity is structurally
+      unreachable; the measured residual is <= 7e-10 abs / ~3.5e-6 rel
+      on 1-6% of elements -- the mmq's own documented ulp/contraction
+      class.  Probe arm 5d in bench-probe-q4k-batch gates it at 1e-5
+      vs the on-device unfused sequence (168 arms, measured max 7e-10).
+      A warp-split J=128 aspect was designed and rejected pre-landing
+      (each half would need the full 128-neuron tile -> 2x accs --
+      probe-confirmed mismatched pairing).  The remaining llama gap:
+      lm_head 0.15, rope 0.09, host ~5%.
       2026-11-18 (kernel-efficiency pass, profile + llama.cpp mmq study in
       docs/status): quantize_q8_1 precomputes the Q8_1 block rowsum into
       the ds word's high bits (llama.cpp's Q8_1 ds layout; all other

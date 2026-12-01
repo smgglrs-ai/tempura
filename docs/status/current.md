@@ -1,3 +1,74 @@
+**STATUS 2026-12-01 (Q4K GLU-fused mmq epilogue — the last mapped llama.cpp
+prefill delta CLOSED, branch `glu-epilogue`: gate and up project the SAME
+activation, so ONE mmq launch now computes BOTH matrices with the
+activation side (Q8_1 quantize, a_qs/a_ds staging, B fragments, ds words)
+staged ONCE, and silu(gate)*up is applied in the writeback epilogue — the
+separate cutile silu_mul pass, its 3*m*n f32 HBM round-trip per layer, and
+the second launch's activation staging all disappear.  Exact-mode prefill
+7691 -> 8681-8728 tok/s pp128 (+13%, same-session baseline; the FA round's
+8777 reading was measured in a faster host state — today's baseline
+reproduces the FA-round FINGERPRINT 170463358745979 bit-exactly at 7691),
+decode UNCHANGED at 194-195, probe-q4k-batch PASS (168 GLU arms), engine
+cutile tests 272/272 on fishtank, det=OK at every measured (J,S) point.)**
+
+- **(1) THE KERNEL** — `q4k_mmq_glu_batch_sm120_j64/_j128`
+  (kernels/src/q4k_mmq_batch_sm120_ptx.rs) + the fused
+  `q4k_mmq_glu_split_reduce`: double-accumulator aspect (every thread
+  holds gate AND up accumulators — 2*J/2 f32; at J=64 that is the
+  unfused-J=128 register budget).  Two weight regions in the cp.async
+  staging buffer (gate + up w_qs/w_dm, 46080 B) + ONE shared activation
+  set: at J=128 the buffer is 84992 B -> 1 CTA/SM (the unfused J=128
+  runs 61952 B, also 1 CTA/SM — occupancy unchanged).  Per (g, jt) tile
+  the B fragment and ds pair are loaded from smem ONCE and feed BOTH
+  mmas.  k-split composes: splits>1 writes gate/up partials to separate
+  buffers and the fused reduce applies the GLU after the fixed-order
+  ascending-z combine.  A WARP-SPLIT J=128 aspect (warps 0-3 gate / 4-7
+  up, register-budget-neutral) was designed and REJECTED BEFORE LANDING:
+  each half would have to cover the CTA's FULL 128-neuron tile with half
+  the warps -> 2 m16 neuron-tiles per warp -> the same 2x accumulator
+  pressure the split was meant to avoid (probe-confirmed: every output
+  mismatched — the halves pair gate[k] with up[k+64]).  The 2026-10-29
+  MXFP4 epilogue-read-fusion negative does NOT apply here: that design
+  read the partner matrix from HBM at scattered 32 B addresses; the GLU
+  fusion needs NO partner read at all (both matrices accumulate in the
+  same CTA).
+- **(2) NUMERICS + THE SILU BIT-IDENTITY HUNT (honest negative)** — the
+  gate/up accumulators keep the exact unfused mmq op sequence (probe:
+  j64 and j128 produce IDENTICAL mismatch sets vs the unfused pair — the
+  GEMM side is clean).  The epilogue silu replicates the cutile
+  silu_mul op SEQUENCE (x/(1+exp(-x)) with mul/ex2.approx/add/div.rn),
+  but BIT-IDENTITY WITH CUTILE IS STRUCTURALLY UNREACHABLE: the cutile
+  silu lowering is SASS-ONLY (the tileiras backend emits cubin with no
+  PTX stage — verified by disassembling the disk-cached
+  cutile_silu_mul cubin, enabled in the probe via
+  cutile::jit_cache::enable_default): its exp is a SPLIT-ARGUMENT ex2
+  (FFMA.SAT + FFMA.RM magic-number integer extraction — RM is a
+  rounding mode PTX cannot express for f32 fma — plus a 2-term log2e
+  polynomial), and its division is MUFU.RCP + one Newton step.  The
+  sweep (TEMPURA_GLU_SILU=rn|ftz|approx, kept for future attempts)
+  confirms no PTX-expressible form matches.  The measured residual:
+  <= 7e-10 abs / ~3.5e-6 rel on 1-6% of elements — the SAME
+  ulp/contraction-noise class the unfused mmq itself carries vs its CPU
+  mirror (documented, gated 1e-5).  GATE: probe arm 5d = 1e-5 band vs
+  the on-device unfused sequence (mmq gate + mmq up + cutile silu) at
+  j64/j128 x S 1/2/4 x every shape x m 1..128 (measured max 7e-10);
+  layout bugs produce >= 1e-3 and still fail hard.  MMLU + ppl are the
+  end-to-end arbiters (pending below).  TEMPURA_NO_GLU_MMQ=1 bisects to
+  the unfused sequence (reproduces fingerprint 170463358745979 exactly).
+- **(3) PERF (fishtank, Llama-3.1-8B Q4_K_M, exact pp128)** — the (J, S)
+  sweep, all det=OK 0 NaN, baseline 7691: j64 S1 7523 / S2 8185 / S3
+  8124; j128 S1 8219 / S2 7976 / **S3 8681-8728 (the default)** / S4
+  8373 / S5 7994.  The fused grid is (n/128, ceil(m/128)) = 112 CTAs on
+  170 SMs (66% fill); S=3 fills it (336 CTAs).  Engine default J=128
+  S=3; TEMPURA_Q4K_MMQ_GLU_J / _SPLIT override.  Decode unchanged.
+- **(4) GATES** — probe-q4k-batch PASS (all arms incl. the 168 GLU arms);
+  `cargo test -p tempura-engine --features cutile` 272/272 on fishtank;
+  local workspace (excl. bench-gpu) 975/0.  PENDING (GPU window
+  contention with the GDN/Q2 agents): MMLU agreement, pooled ppl,
+  sanitizer-gate memcheck over the new PTX — to be appended before
+  merge.
+
+
 **STATUS 2026-11-30d (prefill mma FA — the dominant remaining llama.cpp delta
 CLOSED, branch `prefill-fa`: the paged prefill attention now runs on the
 TENSOR CORES (f16 operands, f32 accumulators — llama.cpp's own
