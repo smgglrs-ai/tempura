@@ -13946,8 +13946,12 @@ impl CutileGpuModel {
             // m==1 routes through the prefill-class GEMM: the m=1
             // coalesced-GEMV path is the standing decode suspect (see the
             // bisect note in forward_hybrid_host_residual's twin).
-            let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str| -> Arc<Tensor<f32>> {
-                if seq_len == 1 {
+            // Rank-1 flat output ALWAYS: the Q2 rows kernel returns rank-2
+            // [m, n] while the f32 fallthrough returns flat [m*n] -- the
+            // silu_mul/pad_rows consumers below are rank-1 (the sigmoid_mul
+            // discipline, a1bb674).
+            let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str, slot: usize| -> Arc<Tensor<f32>> {
+                let out: Arc<Tensor<f32>> = if seq_len == 1 {
                     let a2: Arc<Tensor<f32>> = a
                         .clone()
                         .reshape(&[1, self.h_pad])
@@ -13955,8 +13959,15 @@ impl CutileGpuModel {
                         .into();
                     self.gemm_d2d(&a2, name, 1)
                 } else {
-                    self.gemm_any_d2d_slot(a, name, seq_len, SLOT_GATE)
-                }
+                    self.gemm_any_d2d_slot(a, name, seq_len, slot)
+                };
+                // Flatten rank-2 [m, n] (the Q2 rows kernel) to [m*n]:
+                // the silu_mul / pad_rows consumers are rank-1 (the
+                // sigmoid_mul discipline, a1bb674).
+                let len = out.size();
+                out.reshape(&[len])
+                    .expect("forward_hybrid: ffn output flatten")
+                    .into()
             };
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
@@ -13967,8 +13978,10 @@ impl CutileGpuModel {
                 let n2 = self.download_rows_compact(&normed2_dev, seq_len, h);
                 wr("normed2", &n2);
             }
-            let gate_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"));
-            let up_dev = ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"));
+            let gate_dev =
+                ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.gate_proj.weight"), SLOT_GATE);
+            let up_dev =
+                ffn_gemm(&normed2_dev, &format!("{prefix}.mlp.up_proj.weight"), SLOT_UP);
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
