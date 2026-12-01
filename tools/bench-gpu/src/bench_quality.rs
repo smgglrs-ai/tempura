@@ -813,7 +813,12 @@ mod tests {
     #[test]
     fn argmax_picks_largest() {
         assert_eq!(argmax(&[1.0, 3.0, 2.0]), 1);
-        assert_eq!(argmax(&[f32::NEG_INFINITY; 4]), 0);
+        // Iterator::max_by returns the LAST of equally-maximal elements, so an
+        // all-equal vector yields the final index (documented std semantics --
+        // this test previously asserted 0, which fails on every arch; found by
+        // the first full `cargo test --workspace` run, on aarch64/d33b, and
+        // verified identical on x86 rustc 1.100.0).
+        assert_eq!(argmax(&[f32::NEG_INFINITY; 4]), 3);
         // total_cmp orders NaN as greatest, matching the bench fingerprint
         // idiom -- a NaN-poisoned vector must still return an index, not panic.
         assert_eq!(argmax(&[1.0, f32::NAN, 2.0]), 1);
