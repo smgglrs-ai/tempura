@@ -6459,9 +6459,20 @@ where
                             );
                         }
                     } else {
-                        // Pre-build batched LUT once for QKV (all share the same normed input with k=h)
+                        // Pre-build batched LUT once for QKV (all share the same normed input with k=h).
+                        // On non-x86_64 the TL2 kernels don't exist and no TL2
+                        // tensors are created (loader skips the repack), so the
+                        // LUT is never consumed -- the Some(tl2q)/Some(tl2k)
+                        // guards below handle None.
                         let qkv_lut = if seq_len > 1 {
-                            tempura_kernels::tl2::tl2_preprocess_batched(&normed, h, seq_len)
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                tempura_kernels::tl2::tl2_preprocess_batched(&normed, h, seq_len)
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                None
+                            }
                         } else {
                             None
                         };
