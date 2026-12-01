@@ -378,7 +378,8 @@ pub mod kernels {
         let o0: Tile<f32, { [1] }> = x0 * c - x1 * s;
         let o1: Tile<f32, { [1] }> = x0 * s + x1 * c;
         let idx: Tile<i32, { [2] }> = iota(shape![2]);
-        let mask: Tile<bool, { [2] }> = eq_tile(idx, broadcast_scalar(0, shape![2]));
+        let zero: i32 = 0;
+        let mask: Tile<bool, { [2] }> = eq_tile(idx, broadcast_scalar(zero, shape![2]));
         let out: Tile<f32, { [2] }> = select(mask, o0.broadcast(shape![2]), o1.broadcast(shape![2]));
         z.store(out);
     }
