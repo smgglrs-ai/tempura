@@ -649,7 +649,14 @@ pub mod kernels {
         let log2: f32 = tile_to_scalar(log(two));
         let qk_scale: Tile<f32, { [BR, BC] }> = broadcast_scalar(scale / log2, shape![BR, BC]);
 
-        let mut m_i: Tile<f32, { [BR, 1] }> = constant(f32::NEG_INFINITY, shape![BR, 1]);
+        // m_i starts at FINITE -FLT_MAX, not -inf: a split whose range
+        // STARTS on a fully-masked tile (the row's causal boundary sits
+        // in an earlier split's range) would compute
+        // exp2(-inf - (-inf)) = NaN. With -FLT_MAX every alpha/p term
+        // underflows to exactly 0 as before (bit-identical partials) and
+        // the all-masked case stays finite. The FUSED kernel cannot hit
+        // this (tile 0 always contains column 0, valid for every row).
+        let mut m_i: Tile<f32, { [BR, 1] }> = constant(f32::MIN, shape![BR, 1]);
         let mut l_i: Tile<f32, { [BR, 1] }> = constant(0.0f32, shape![BR, 1]);
         let mut acc: Tile<f32, { [BR, KL] }> = constant(0.0f32, shape![BR, KL]);
 
