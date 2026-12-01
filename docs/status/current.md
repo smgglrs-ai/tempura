@@ -55,12 +55,13 @@ re-baselined fingerprint 170508846785615 EXACTLY at 7311 tok/s).**
 the recorded blocker "Bonsai 2 27B on GPU" is CLOSED: the GPU Q2_0
 GEMV/GEMM class is retargeted from the dropped gen-1 PrismML layout to
 the upstream ggml layout, maybe_upload_q2 is re-enabled, and the 27B
-runs on GPU at ~9.0 GB VRAM with ppl 10.2727 vs llama.cpp 10.2709 =
-1.0002x in-bench (1.0018x vs the recorded CPU-round reference) — 16
+runs on GPU at ~11 GB VRAM with ppl 10.2715 vs llama.cpp 10.2709 =
+1.0001x in-bench — 16
 chunks, 4080 tokens, 0 NaN steps; the 4B gate is UNDISTURBED at
-14.4435 = 0.9999x. One real bug found by the ladder (hd_prepare's
+14.4465 = 0.9999x (both on the FINAL tree: GPU GDN + native Q2). One
+real bug found by the ladder (hd_prepare's
 signs-key lookup had no Q2 arm) + one PRE-EXISTING main breakage fixed
-as a drive-by (`cargo kani` did not compile — see (5)).**
+as a drive-by (`cargo kani` did not compile — see (6)).**
 
 **(1) THE FORMAT (upstream ggml Q2_0, QK=64, 18 B/block: f16 scale +
 16 packed bytes, value=(code-1)*d).** GPU packed layout: 5 u32 per
@@ -106,30 +107,48 @@ packer, and the Kani bounds.
   k fell back to the activation width, and rt.signs.get(&k) panicked at
   the first folded GEMM (4B GPU leg, chunk 1). Fixed with the Q2 arm.
 
-**(4) VALIDATION (fishtank, RTX 5090).**
+**(4) THE GDN-KERNEL INTERACTION (rebase onto the 3ed4da1 GPU-GDN
+merge, the final tree): upload_gdn f32-dequanted every GDN projection
+(the 27B's 48 GDN layers at f32 do not fit 32 GB) and its m=1 gemms
+called gemm_d2d (f32 map only -- ZEROS for Q2 weights) with the
+out_proj row width read from the f32 map (panic). Fixed: the GDN
+projections upload through the standard Q4K -> Q6K -> Q2_0 -> f32
+priority (new shared try_upload_proj_std), the projection closure and
+out_proj route through gemm_any_d2d_slot at every m, and
+gemm_any_d2d_slot's f32 fallthrough normalizes rank-1 m=1 activations
+to [1, w] (the coalesced GEMV requires rank-2; the gdn unit test
+caught it -- the hybrid rmsnorm producers emit flat rank-1 rows).
+BONUS: native-Q2 GDN projections cut the 4B VRAM 19 GB -> 7.3 GB and
+the 27B run time 1947 s -> 1044 s (the GPU GDN replaces the host
+bridge).**
+
+**(5) VALIDATION (fishtank, RTX 5090, FINAL TREE = GPU GDN + native
+Q2).**
 - Standalone oxide-gemv (random data, LCG-seeded): decode vs CPU f32
   reference (band 1e-4*abssum+1e-5, measured 6e-5-class), rows kernel
   vs reference with a PADDED stride, and rows-vs-decode BIT-identity —
   all PASS. compute-sanitizer memcheck: 0 errors; racecheck: 0 hazards.
 - kernels cutile tests: 616 green (the Q2 GPU probe upgraded to RANDOM
   data — uniform data cannot catch layout bugs — with the
-  cancellation-aware band gate). engine cutile tests: 272 green.
-- **4B gate (routing must not disturb it): tempura GPU ppl 14.4435,
-  32 chunks, 0 NaN, ratio 0.9999x vs the in-bench llama leg — PASS**
-  (the f32 route recorded 14.4475; the native route is the same
-  numerics class, marginally closer).
+  cancellation-aware band gate). engine cutile tests: 273 green (incl.
+  the gdn GPU-vs-CPU unit test through the new routing).
+- **4B gate: tempura GPU ppl 14.4465, 32 chunks, 8160 tokens, 0 NaN,
+  0.9999x vs the in-bench llama leg — PASS** (host-bridge +
+  native-Q2-FFN reading was 14.4435; the f32 route recorded 14.4475 —
+  all the same class). 645 s.
 - **27B (the prize): Ternary-Bonsai-2-27B-Q2_0.gguf, 16 chunks (the
-  CPU-round protocol): tempura GPU ppl 10.2727 (avg nll 2.3295, 4080
-  tokens, 0 NaN) vs llama.cpp 10.2709 = 1.0002x in-bench PASS** (vs
-  the recorded CPU-round llama number: 1.0018x; our own CPU 27B:
-  10.2756 = 0.9997x — GPU and CPU agree to 3 decimals). VRAM: 9.0 GB
-  of 32 GB (96+ native Q2 FFN tensors + f32 lm_head ~2.2 GB + pools);
-  the ~108 GB f32-dequant blocker is gone. Runtime 1947 s for 16
-  chunks (32 min) — untuned: the host-bridged GDN/attention sublayers
-  dominate (the recorded gdn-gpu open work), not the Q2 GEMVs.
+  CPU-round protocol): tempura GPU ppl 10.2715 (avg nll 2.3294, 4080
+  tokens, 0 NaN) = 1.0001x vs llama.cpp in-bench PASS** (llama
+  10.2709; our CPU 27B 10.2756; the host-bridge reading was 10.2727 —
+  the GPU-GDN numerics class shifts the third decimal only). VRAM:
+  ~11 GB of 32 GB; the ~108 GB f32-dequant blocker is gone. 1044 s
+  for 16 chunks.
+- Greedy smoke through the OpenAI server on the FINAL binary: "...
+  Need final one word: Jupiter." and "... Final: Paris." — coherent,
+  matching the CPU-round smokes.
 - Kani: all 5 Q2_0 layout harnesses verify green post-retarget.
 
-**(5) DRIVE-BY FIX (pre-existing on main): `cargo kani --package
+**(6) DRIVE-BY FIX (pre-existing on main): `cargo kani --package
 tempura-kernels` DID NOT COMPILE** — sampling.rs's cfg(kani)-only
 kani_proofs module imports super::Sampler but references CpuSampler
 unqualified (E0433; only kani builds ever compile that module, so
@@ -137,7 +156,7 @@ cargo test never saw it — kani.yml CI must have been red since the
 fused top-k-heap sampler landed). Fixed with the missing import; the
 5 Q2 harnesses then verified.
 
-**(6) OPEN WORK (Q2 GPU follow-ups).**
+**(7) OPEN WORK (Q2 GPU follow-ups).**
 - Q2 on the serving batch paths: the m>=2 ragged batch CUDA graphs and
   the m=1 decode graph have no Q2 arm (the hybrid path is v1
   single-session eager with asserts anyway — nothing regressed, but a
@@ -147,8 +166,9 @@ fused top-k-heap sampler landed). Fixed with the missing import; the
   directly with i8 LUT expansion — perf, not correctness).
 - The f32 lm_head on Bonsai (2.2 GB at 27B): upload it as native Q2
   (it is tied to the Q2 embedding) — VRAM, not quality.
-- The GPU chunked GDN kernel (unchanged gdn-gpu open work — the
-  dominant cost of the 27B run).**
+- Attention remains host-bridged on the hybrid GPU path (the recorded
+  gdn-kernel open work; the Q2 routing here covers any future GPU
+  attention projections through the same gemm_any_d2d_slot chain).**
 
 **STATUS 2026-11-29c (MLA GPU — the cutile path, branch `mla-gpu`: the
 recorded gap "GPU/batch-decode paths" is CLOSED for the eager single-

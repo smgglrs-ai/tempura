@@ -340,11 +340,13 @@ Ternary-Bonsai-2-4B/27B, ppl-gated vs llama.cpp, see docs/status):
     stays empty for upstream files; TEMPURA_NO_Q2_GPU=1 bisects);
     forward_hybrid's FFN + lm_head route through gemm_any_d2d_slot so
     the packed weights dispatch; hd_prepare's signs-key lookup gained
-    the Q2 arm. VALIDATED on Bonsai 2 4B (GPU ppl 14.4435 vs llama
+    the Q2 arm. VALIDATED on Bonsai 2 4B (GPU ppl 14.4465 vs llama
     14.4448-class = 0.9999x, 32 chunks, 0 NaN) and **27B on GPU**
-    (ppl 10.2727 vs llama.cpp 10.2709 = 1.0002x in-bench / 1.0018x vs
-    the recorded number, 16 chunks, 0 NaN, ~9.0 GB VRAM on 32 GB) —
-    see docs/status 2026-11-30d. The m>=2 ragged batch graphs / CUDA
+    (ppl 10.2715 vs llama.cpp 10.2709 = 1.0001x in-bench, 16 chunks,
+    0 NaN, ~11 GB VRAM on 32 GB, 1044 s/16 chunks with the GPU GDN) —
+    see docs/status 2026-11-30e. The GPU-GDN sublayer's projections
+    route through the same chain (upload_gdn -> try_upload_proj_std;
+    the m=1 gemms through gemm_any_d2d_slot). The m>=2 ragged batch graphs / CUDA
     decode graphs for Q2 (serving path) remain open work (hybrid
     serving is v1 single-session eager anyway).
   - **prism.hadamard activation runtime** (`engine/src/hadamard.rs`):
@@ -379,7 +381,7 @@ v1 scope: single-session, eager, no CUDA-graph/batch/spec paths (guarded
 with asserts); the GPU attention bridge removal remains open work, and
 the native upstream-Q2_0 kernels + the 27B confirmation LANDED
 2026-11-30 (branch q2-gpu — see the PrismML section above; 27B GPU ppl
-10.2727 = 1.0002x llama, ~9.0 GB VRAM). NOTE: forward_hybrid advances
+10.2715 = 1.0001x llama, ~11 GB VRAM). NOTE: forward_hybrid advances
 the session KV counter itself (append_kv writes but does not bump
 seq_len — the round-3 bug) and resets the GPU GDN device state ONCE PER
 FORWARD at position==0 (a per-layer reset wiped earlier layers' conv
