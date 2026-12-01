@@ -14074,6 +14074,7 @@ mod tests {
     fn test_mla_rope_norm_device_bit_exact() {
         use crate::config::{MlaConfig, RopeScalingConfig, RopeScalingType};
         use crate::mla::MlaRope;
+        use cutile::prelude::{DeviceOp as _, ToHostVec as _};
 
         let rope_d = 64usize;
         let mla = MlaConfig {
