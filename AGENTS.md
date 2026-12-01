@@ -757,10 +757,20 @@ does not (2526e85 lacks the hd fields under --features cutile).
       in the writeback; splits>1 through separate gate/up partials + a
       fused fixed-order reduce).  Engine: gemm_q4k_prefill_glu_batch
       (m>16, both weights Q4K n%128==0, wholesale fallback otherwise;
-      TEMPURA_NO_GLU_MMQ=1 bisects; default J=128 S=3).
+      TEMPURA_NO_GLU_MMQ=1 bisects; default J=128 S=3).  The GLU
+      output buffer is EXACT-SIZE m*n (realloc on mismatch, the
+      silu_mul discipline — a0a1436): a grow-only buffer silently
+      broke variable-m workloads (down_proj's exact-size gate ->
+      per-call host-dequant at 8.2 s/MMLU-question + wrong-row reads
+      at 58.0% accuracy; constant-m pp128/ppl never exposed it — the
+      MMLU gate caught it); partials keyed at the fixed 128-row cap.
       MEASURED (exact pp128, same-session baseline 7691): j128 S3
       8681-8728 (+13%; j64 S2 8185, j128 S1 8219, S2 7976, S4 8373, S5
-      7994), decode unchanged.  NUMERICS: the GEMM side is bit-clean
+      7994), decode unchanged; post-fix a0a1436 in the fast host
+      state: 9860 tok/s pp128 det=OK (new fp 170541132943326), decode
+      216, MMLU 96.8% agreement / GPU 62.4%, pooled ppl 8x512 GPU/
+      llama 0.9996x, sanitizer gate PASS — see docs/status 2026-12-01
+      +(5).  NUMERICS: the GEMM side is bit-clean
       (j64/j128 produce identical mismatch sets vs the unfused pair);
       the silu epilogue replicates the cutile op sequence but cutile's
       silu is a SASS-ONLY lowering (tileiras emits cubin with no PTX

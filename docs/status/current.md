@@ -67,6 +67,53 @@ cutile tests 272/272 on fishtank, det=OK at every measured (J,S) point.)**
   contention with the GDN/Q2 agents): MMLU agreement, pooled ppl,
   sanitizer-gate memcheck over the new PTX — to be appended before
   merge.
+- **(5) THE PENDING GATES CAUGHT A REAL BUG (2026-12-01b, fixed in
+  a0a1436)** — MMLU initially ran at 8.2 s/question with GPU accuracy
+  58.0% / agreement 91.2% (vs 62.8% / ~97% with TEMPURA_NO_GLU_MMQ=1
+  at 25.7 s). ROOT CAUSE: the GLU output buffer in
+  prefill_silu_scratch was GROW-ONLY (size() < m*n keeps an oversized
+  buffer), but every downstream consumer of the silu output requires
+  an EXACT-sized [m, inter] tensor — gemm_q6k_prefill_mma128 gates on
+  a.size() == m*k (declined -> down_proj fell to the PER-CALL
+  HOST-DEQUANT f32 GEMM: packed Q6K weight download + host dequant +
+  f32 upload per layer, the 80x slowdown, nsys: cutile_gemm_b_transposed
+  at grid (1..2,64) = the n=4096 down_proj), and the f32 fallback's
+  pad_prefill_activation_for_f32_gemm derives its row stride from
+  a.size()/m — the oversized buffer made it READ WRONG ROWS (the
+  accuracy drop). pp128/ppl never exposed it: CONSTANT m keeps the
+  buffer exact (the dead agent's sweep was m 1..128 at row=0 + pp128
+  + ppl 256/512 — all constant-m within a question; MMLU's variable-m
+  prompts (avg 103 tokens) make every smaller-m question after a
+  larger one hit the stale-size buffer). The unfused path was immune
+  because silu_mul_device_scratch REALLOCATES at exact n_pad on every
+  size mismatch — the invariant the fused path replaced. FIX (a0a1436):
+  exact m*n realloc (the silu_mul discipline) + the GLU split partials
+  keyed at the FIXED 128-row chunk cap instead of 128.min(m) (the
+  variable key allocated one ~34 MB partials pair per DISTINCT m —
+  ~100 entries on MMLU). Post-fix gates, all on a0a1436:
+  MMLU (250q, exact): GPU 62.4% / CPU 61.6% / agreement 96.8% PASS
+  (gate 85%; the historical exact-mode class — the TC-attention round
+  measured 97.6%, CPU itself carries a ~±0.8pt near-tie band), GPU
+  phase 24.8 s (NO_GLU bisect: 62.8% / 25.7 s — the fusion is now
+  FASTER than the unfused sequence end-to-end). Pooled ppl 8x512
+  (multi-window leg): GPU 8.0161 / CPU 8.0345 / llama 8.0192 =
+  0.9996x GPU/llama, 0.9977x GPU/CPU, 0 NaN steps PASS. Sanitizer
+  gate (full clean re-run on the idle GPU): PASS — memcheck
+  bench-probe-q4k-batch/q6k-batch/decode-ops 0 errors, racecheck q4k
+  0 hazards (all 168 GLU arms), racecheck q6k only the documented
+  kpar8_db handoff hazards, initcheck 0 errors. NOTE: the dead
+  agent's earlier sanitizer run had bench-decode-ops FAIL (exit 101,
+  1 memcheck error) — a clean re-run on the idle GPU plus an isolated
+  re-run of that one tool both PASS with 0 errors: GPU-window
+  contention with the concurrent GDN/Q2 agent runs, not a code defect.
+  bench-real-model on a0a1436: pp128 9860 tok/s det=OK (new prefill
+  fingerprint 170541132943326 — the GLU epilogue's ulp-class numerics;
+  TEMPURA_NO_GLU_MMQ=1 reproduces the unfused 170463358745979),
+  decode 216 tok/s unchanged. The 9860 absolute reading is the
+  fast-host-state class (the FA round's 8777 was measured in the same
+  state; the dead agent's 7691 -> 8681-8728 sweep was the slow state —
+  the +13% same-session delta is the honest number). Engine cutile
+  tests 272/272 post-fix, local workspace 975/0 post-fix. MERGED.
 
 
 **STATUS 2026-11-30d (prefill mma FA — the dominant remaining llama.cpp delta
