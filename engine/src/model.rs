@@ -14065,6 +14065,119 @@ mod tests {
     /// the GPU wiring from quantization-class differences.  Dimensions
     /// are lifted over the GPU GEMV minimum and the 64-element
     /// gather/scatter tile granularity.
+    /// The device Norm-mode rope kernel (`cutile_rope_norm`) must be
+    /// BIT-IDENTICAL to the CPU reference `MlaRope::apply` (same op order,
+    /// same caller-supplied cos/sin tables) -- the property that lets the
+    /// GPU forward swap the host rope out without a numerics-class change.
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_mla_rope_norm_device_bit_exact() {
+        use crate::config::{MlaConfig, RopeScalingConfig, RopeScalingType};
+        use crate::mla::MlaRope;
+
+        let rope_d = 64usize;
+        let mla = MlaConfig {
+            q_lora_rank: 0,
+            kv_lora_rank: 512,
+            qk_rope_head_dim: rope_d,
+            qk_nope_head_dim: 128,
+            v_head_dim: 128,
+            q_head_dim: 192,
+            yarn_log_mul: 1.0,
+        };
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.rope_dim = Some(rope_d);
+        cfg.rope_type = crate::config::RopeType::Norm;
+        // YaRN: exercise the mscale/corr-dim chain in the tables.
+        cfg.rope_scaling = Some(RopeScalingConfig {
+            scaling_type: RopeScalingType::YaRN,
+            factor: 32.0,
+            original_context_length: 4096,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            yarn_attn_factor: 1.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+        });
+        let rope_tab = MlaRope::new(&cfg, &mla);
+
+        let device = std::sync::Arc::new(cuda_core::Device::new(0).expect("cuda device"));
+        let stream = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream");
+        let up = |v: Vec<f32>| -> std::sync::Arc<cutile::tensor::Tensor<f32>> {
+            cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(v))
+                .sync_on(&stream)
+                .expect("upload")
+                .into()
+        };
+
+        let seq = 5usize;
+        let heads = 3usize;
+        let positions: Vec<u32> = vec![0, 1, 7, 63, 512];
+        let mut x = Vec::with_capacity(seq * heads * rope_d);
+        let mut s = 0x5eedu64;
+        for _ in 0..seq * heads * rope_d {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            x.push(((s >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0);
+        }
+
+        // Host reference.
+        let mut host = x.clone();
+        rope_tab.apply(&mut host, heads, rope_d, 0, &positions);
+
+        // Device: tables from the SAME MlaRope::cos_sin (the engine contract).
+        let half = rope_d / 2;
+        let mut cos_v = vec![0.0f32; seq * half];
+        let mut sin_v = vec![0.0f32; seq * half];
+        for (t, &pos) in positions.iter().enumerate() {
+            let (c, sn) = rope_tab.cos_sin(pos);
+            cos_v[t * half..(t + 1) * half].copy_from_slice(&c);
+            sin_v[t * half..(t + 1) * half].copy_from_slice(&sn);
+        }
+        let x_dev = up(x);
+        let cos_dev = up(cos_v);
+        let sin_dev = up(sin_v);
+        let z = up(vec![0.0f32; seq * heads * rope_d]);
+        let out = tempura_kernels::cutile_elementwise::rope_norm_dev(
+            &x_dev,
+            z,
+            &cos_dev,
+            &sin_dev,
+            seq * heads,
+            rope_d,
+            heads,
+            &stream,
+        )
+        .expect("rope_norm_dev");
+        let dev: Vec<f32> = out
+            .to_host_vec()
+            .sync_on(&stream)
+            .expect("download");
+
+        assert_eq!(dev.len(), host.len());
+        let mismatches: Vec<usize> = host
+            .iter()
+            .zip(dev.iter())
+            .enumerate()
+            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            mismatches.is_empty(),
+            "device Norm-mode rope not bit-identical to MlaRope::apply: \
+             {} mismatches, first at {:?} (host {:?} vs dev {:?})",
+            mismatches.len(),
+            mismatches.first(),
+            mismatches.first().map(|&i| host[i]),
+            mismatches.first().map(|&i| dev[i]),
+        );
+    }
+
     #[test]
     #[cfg(feature = "cutile")]
     fn test_mla_gpu_forward_matches_cpu() {
