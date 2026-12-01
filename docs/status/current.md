@@ -1,3 +1,30 @@
+**STATUS 2026-12-01c (aarch64 NEON round 1 — branch `aarch64-neon` (off
+`aarch64-port`), bench/test host gx10-a772 / Cortex-X925: first NEON+dotprod
+kernels landed. New `kernels/src/ggml/quants_llama_neon.rs` = direct
+translation of llama.cpp ggml-cpu/arch/arm/quants.c (`__ARM_NEON` +
+`__ARM_FEATURE_DOTPROD` branches); it REPLACES four of the generic-scalar
+aliases at the end of quants_llama.rs: ggml_vec_dot_q4_K_q8_K (the ~62%-of-
+decode-cycles kernel), q6_K_q8_K, q4_0_q8_0, q8_0_q8_0. Entry points
+runtime-detect `dotprod` (X925/A725 have it) and fall back to
+quants_llama_generic otherwise; the 4 `#[target_feature(neon,dotprod)]`
+inner kernels use vdotq_s32/SDOT accumulators, the q6_K `isum -
+32*isum_mins` bias trick, and a folded `-8*sum(q8)` bias for q4_0.
+Correctness: 4 new aarch64-gated tests vs the scalar generic reference on
+random blocks (k=256..11008) — q8_0/q4_0 integer-exact (==), q4_K/q6_K
+within 1e-5 relative (f32 reassociation only); full suite on X925:
+529 passed + 1 ignored (bench) = baseline 525 + 4. Bench
+(`neon_bench_vec_dots --ignored --nocapture`, single core): q4_K 3.0x /
+12.8 GB/s weight streaming, q6_K 1.7x / 10.8 GB/s, q4_0 1.8x / 7.6 GB/s,
+q8_0 ~1.0x (the scalar generic is already LLVM-auto-vectorized there —
+explicit NEON kept for guaranteed codegen). Remaining, ranked for next
+slice: (1) quantized.rs prefill paths q4k_dot_q8_scalar + q6k_dot_block
+(plain-block, BlockQ8K-free shapes — need their own NEON ports, they are
+the pp512 bottleneck), (2) q5_K/q3_K/q2_K vec_dots in quants_llama_neon
+(same alias-replacement pattern), (3) q8_0 via FP16 arithmetic variant
+(llama.cpp uses fp16 vector arith on cores with it — ~2x the SDOT version
+on some parts), (4) I2S/TL2 LUT paths off x86 are stubbed (bigger job),
+(5) SVE2/MMLA variants of q4_K/q6_K for the 2-row nrc=2 GEMM shape.**
+
 **STATUS 2026-12-01b (aarch64 GPU path UP — same branch `aarch64-port`, dev
 host GB10: the full Rust→CUDA toolchain runs natively on aarch64. cuda-oxide
 `rustc-codegen-cuda` backend built with rust 1.99.1 (the SAME toolchain
