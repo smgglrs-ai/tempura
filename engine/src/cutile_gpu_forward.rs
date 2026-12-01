@@ -12058,57 +12058,25 @@ impl CutileGpuModel {
                 .paged_attn_inputs(layer, pool_d, kv_len)
                 .expect("MLA GPU: paged_attn_inputs failed");
             let attn_flat = match views {
-                crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => {
-                    // Tensor-core paged attention (the prefill-fa round's
-                    // cutile_flash_attn_heads_paged_tc): f16 operands, f32
-                    // accumulators, in-kernel f32->f16 conversion -- the
-                    // pool stays f32.  The f32 scalar kernel at the MLA
-                    // pool width (1024) was 45% of GPU time (nsys
-                    // 2026-12-01); NOT bit-identical (f16 operand class),
-                    // gated by the logits unit test + the ppl battery.
-                    // TEMPURA_NO_TC_ATTN=1 bisects to the f32 kernel.
-                    let use_tc =
-                        std::env::var("TEMPURA_NO_TC_ATTN").as_deref() != Ok("1");
-                    if use_tc {
-                        self.flash_attn
-                            .prefill_attention_device_paged_tc(
-                                &q_attn,
-                                &k_pool,
-                                &v_pool,
-                                &block_table,
-                                &kv_len_dev,
-                                seq_len,
-                                kv_len,
-                                n_heads,
-                                1,
-                                pool_d,
-                                attn_scale,
-                                stream,
-                                &mut self.prefill_attn_scratch.borrow_mut(),
-                                None,
-                            )
-                            .expect("MLA GPU: TC paged attention failed")
-                    } else {
-                        self.flash_attn
-                            .prefill_attention_device_paged(
-                                &q_attn,
-                                &k_pool,
-                                &v_pool,
-                                &block_table,
-                                &kv_len_dev,
-                                seq_len,
-                                kv_len,
-                                n_heads,
-                                1,
-                                pool_d,
-                                attn_scale,
-                                stream,
-                                &mut self.prefill_attn_scratch.borrow_mut(),
-                                None,
-                            )
-                            .expect("MLA GPU: paged attention failed")
-                    }
-                }
+                crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => self
+                    .flash_attn
+                    .prefill_attention_device_paged(
+                        &q_attn,
+                        &k_pool,
+                        &v_pool,
+                        &block_table,
+                        &kv_len_dev,
+                        seq_len,
+                        kv_len,
+                        n_heads,
+                        1,
+                        pool_d,
+                        attn_scale,
+                        stream,
+                        &mut self.prefill_attn_scratch.borrow_mut(),
+                        None,
+                    )
+                    .expect("MLA GPU: paged attention failed"),
                 _ => panic!("MLA GPU: non-f32 KV pool"),
             };
 
