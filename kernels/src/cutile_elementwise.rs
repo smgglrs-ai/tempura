@@ -435,6 +435,74 @@ pub mod kernels {
         }
     }
 
+    /// Indexed row gather at a global offset (MoE): dst row r = src row
+    /// idx_all[start + r].  Same as [`cutile_gather_rows`] but the index
+    /// vector is the ONE routing-metadata upload (rows sorted by expert,
+    /// `start` = the expert's offset) -- no per-expert H2D.
+    #[cutile::entry()]
+    pub fn cutile_gather_rows_off<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        idx_all: &Tensor<i32, { [-1] }>,
+        start: i32,
+        width_c: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / width_c;
+        let c = pid % width_c;
+        let src_row: i32 = tile_to_scalar(
+            idx_all.partition(shape![1]).load([start + r]).reshape(shape![]),
+        );
+        let t = src.partition(shape![C]).load([src_row * width_c + c]);
+        dst.store(t);
+    }
+
+    /// MoE scatter-accumulate from the selection metadata: for token t,
+    /// dst[t] = acc[t] + w * src[row] where (w, row) is the entry of t's
+    /// top-k selection list matching `expert` (scanned in selection
+    /// order -- a token selects an expert at most once, so at most one
+    /// entry matches).  Same op order as [`cutile_moe_accum`].
+    #[cutile::entry()]
+    pub fn cutile_moe_accum_sel<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        acc: &Tensor<f32, { [-1] }>,
+        src: &Tensor<f32, { [-1] }>,
+        sel_expert: &Tensor<i32, { [-1] }>,
+        sel_weight: &Tensor<f32, { [-1] }>,
+        sel_row: &Tensor<i32, { [-1] }>,
+        expert: i32,
+        n_used: i32,
+        width_c: i32,
+    ) {
+        let pid = program_id(0);
+        let t = pid / width_c;
+        let c = pid % width_c;
+        let mut row: i32 = -1;
+        let mut wt: f32 = 0.0;
+        let mut k: i32 = 0;
+        while k < n_used {
+            let e_k: i32 = tile_to_scalar(
+                sel_expert.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+            );
+            if e_k == expert {
+                wt = tile_to_scalar(
+                    sel_weight.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+                );
+                row = tile_to_scalar(
+                    sel_row.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+                );
+            }
+            k += 1;
+        }
+        let cur = acc.partition(shape![C]).load([pid]);
+        if row >= 0 {
+            let add = src.partition(shape![C]).load([row * width_c + c]);
+            dst.store(cur + add * broadcast_scalar(wt, shape![C]));
+        } else {
+            dst.store(cur);
+        }
+    }
+
     /// Element-wise scale: out[i] = x[i] * s (Gemma-4 layer_output_scale).
     #[cutile::entry()]
     pub fn cutile_scale<const B: i32>(
@@ -1090,6 +1158,133 @@ pub fn moe_accum_dev(
             src.clone(),
             inv_idx.clone(),
             w.clone(),
+            (width / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Indexed row gather at a global offset (see `cutile_gather_rows_off`):
+/// dst [rows * width] rows gathered from `idx_all[start..start+rows]` out
+/// of the [n_tokens * width] src.  Same reclaim contract as
+/// [`gather_rows_dev`].
+pub fn gather_rows_off_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    idx_all: &Arc<Tensor<i32>>,
+    start: usize,
+    rows: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if width % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "gather_rows_off_dev: width {width} must be a multiple of C={c}"
+        )));
+    }
+    if start + rows > idx_all.size() {
+        return Err(KernelError::InvalidConfig(format!(
+            "gather_rows_off_dev: start {start} + rows {rows} exceeds idx_all {}",
+            idx_all.size()
+        )));
+    }
+    let n_dst = rows * width;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => t
+            .reshape(&[n_dst])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "gather_rows_off_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_gather_rows_off(
+            dst_part,
+            src,
+            idx_all.clone(),
+            start as i32,
+            (width / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// MoE scatter-accumulate from the selection metadata (see
+/// `cutile_moe_accum_sel`): dst [n_tokens * width] = acc + w*src[row]
+/// for the tokens whose top-k list contains `expert`, passthrough
+/// otherwise.  Same reclaim contract as [`moe_accum_dev`].
+pub fn moe_accum_sel_dev(
+    acc: &Arc<Tensor<f32>>,
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    sel_expert: &Arc<Tensor<i32>>,
+    sel_weight: &Arc<Tensor<f32>>,
+    sel_row: &Arc<Tensor<i32>>,
+    expert: usize,
+    n_used: usize,
+    n_tokens: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if width % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_accum_sel_dev: width {width} must be a multiple of C={c}"
+        )));
+    }
+    let n_dst = n_tokens * width;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => {
+            return Err(KernelError::InvalidConfig(format!(
+                "moe_accum_sel_dev: dst holds {} elements, need {n_dst}",
+                t.size()
+            )))
+        }
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "moe_accum_sel_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let acc = acc
+        .clone()
+        .reshape(&[acc.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_moe_accum_sel(
+            dst_part,
+            acc,
+            src,
+            sel_expert.clone(),
+            sel_weight.clone(),
+            sel_row.clone(),
+            expert as i32,
+            n_used as i32,
             (width / c) as i32,
         )
         .generics(vec![c.to_string()])

@@ -12280,43 +12280,99 @@ impl CutileGpuModel {
             buf
         };
 
+        // -- routing metadata: ONE upload per layer ------------------------
+        // Rows sorted by expert (counting sort) + the per-(token, slot)
+        // selection arrays: replaces the 3 x per-expert H2D uploads
+        // (idx/inv/w x 64 experts x 26 layers per forward) with 5 small
+        // tensors.  TEMPURA_NO_MOE_SEL=1 bisects to the per-expert upload
+        // path (same host routing, same accum op order).
+        let sel_meta = std::env::var("TEMPURA_NO_MOE_SEL").as_deref() != Ok("1");
+        let mut counts = vec![0usize; n_experts];
+        for sel in &selections {
+            for &(ex, _) in sel {
+                counts[ex] += 1;
+            }
+        }
+        let mut starts = vec![0i32; n_experts + 1];
+        for e in 0..n_experts {
+            starts[e + 1] = starts[e] + counts[e] as i32;
+        }
+        let mut row_token = vec![0i32; starts[n_experts] as usize];
+        let mut fill = starts[..n_experts].to_vec();
+        let mut sel_expert = vec![0i32; seq_len * n_used];
+        let mut sel_weight = vec![0.0f32; seq_len * n_used];
+        let mut sel_row = vec![-1i32; seq_len * n_used];
+        for (t, sel) in selections.iter().enumerate() {
+            for (k, &(ex, w)) in sel.iter().enumerate() {
+                sel_expert[t * n_used + k] = ex as i32;
+                sel_weight[t * n_used + k] = w;
+                let r = fill[ex];
+                fill[ex] += 1;
+                row_token[r as usize] = t as i32;
+                sel_row[t * n_used + k] = r;
+            }
+        }
+        let up_i32 = |v: Vec<i32>| -> Arc<Tensor<i32>> {
+            api::copy_host_vec_to_device(&Arc::new(v))
+                .sync_on(stream)
+                .expect("MLA GPU: moe meta upload failed")
+                .into()
+        };
+        let up_f32 = |v: Vec<f32>| -> Arc<Tensor<f32>> {
+            api::copy_host_vec_to_device(&Arc::new(v))
+                .sync_on(stream)
+                .expect("MLA GPU: moe meta upload failed")
+                .into()
+        };
+        let row_token_dev = up_i32(row_token);
+        let sel_expert_dev = up_i32(sel_expert);
+        let sel_weight_dev = up_f32(sel_weight);
+        let sel_row_dev = up_i32(sel_row);
+
         // -- routed experts --------------------------------------------------
         for e in 0..n_experts {
-            let mut rows: Vec<usize> = Vec::new();
-            let mut wts: Vec<f32> = Vec::new();
-            for (t, sel) in selections.iter().enumerate() {
-                if let Some(&(ex, w)) = sel.iter().find(|&&(ex, _)| ex == e) {
-                    rows.push(t);
-                    wts.push(w);
-                }
-            }
-            if rows.is_empty() {
+            let n_e = counts[e];
+            if n_e == 0 {
                 continue;
             }
-            let n_e = rows.len();
             // device uploads: gather idx [n_e], inverse idx [seq], weights [seq]
-            let idx_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(
-                rows.iter().map(|&r| r as i32).collect::<Vec<i32>>(),
-            ))
-            .sync_on(stream)
-            .expect("MLA GPU: moe idx upload failed")
-            .into();
-            let mut inv = vec![-1i32; seq_len];
-            let mut w_row = vec![0.0f32; seq_len];
-            for (r, &t) in rows.iter().enumerate() {
-                inv[t] = r as i32;
-                w_row[t] = wts[r];
-            }
-            let inv_dev: Arc<Tensor<i32>> =
-                api::copy_host_vec_to_device(&Arc::new(inv))
-                    .sync_on(stream)
-                    .expect("MLA GPU: moe inv upload failed")
-                    .into();
-            let w_dev: Arc<Tensor<f32>> =
-                api::copy_host_vec_to_device(&Arc::new(w_row))
-                    .sync_on(stream)
-                    .expect("MLA GPU: moe w upload failed")
-                    .into();
+            // (the per-expert bisect path; the sel_meta path reads the
+            // shared routing-metadata tensors instead)
+            let (idx_dev, inv_dev, w_dev) = if sel_meta {
+                (row_token_dev.clone(), sel_expert_dev.clone(), sel_weight_dev.clone())
+            } else {
+                let mut rows: Vec<usize> = Vec::with_capacity(n_e);
+                let mut wts: Vec<f32> = Vec::with_capacity(n_e);
+                for (t, sel) in selections.iter().enumerate() {
+                    if let Some(&(_, w)) = sel.iter().find(|&&(ex, _)| ex == e) {
+                        rows.push(t);
+                        wts.push(w);
+                    }
+                }
+                let idx_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(
+                    rows.iter().map(|&r| r as i32).collect::<Vec<i32>>(),
+                ))
+                .sync_on(stream)
+                .expect("MLA GPU: moe idx upload failed")
+                .into();
+                let mut inv = vec![-1i32; seq_len];
+                let mut w_row = vec![0.0f32; seq_len];
+                for (r, &t) in rows.iter().enumerate() {
+                    inv[t] = r as i32;
+                    w_row[t] = wts[r];
+                }
+                let inv_dev: Arc<Tensor<i32>> =
+                    api::copy_host_vec_to_device(&Arc::new(inv))
+                        .sync_on(stream)
+                        .expect("MLA GPU: moe inv upload failed")
+                        .into();
+                let w_dev: Arc<Tensor<f32>> =
+                    api::copy_host_vec_to_device(&Arc::new(w_row))
+                        .sync_on(stream)
+                        .expect("MLA GPU: moe w upload failed")
+                        .into();
+                (idx_dev, inv_dev, w_dev)
+            };
 
             // gather the expert's token rows [n_e, h_pad]
             let x_e = {
@@ -12338,10 +12394,17 @@ impl CutileGpuModel {
                                 .expect("MLA GPU: moe x alloc failed"),
                         )
                     });
-                let buf = tempura_kernels::cutile_elementwise::gather_rows_dev(
-                    &normed2_pad, buf, &idx_dev, n_e, h_pad, c, stream,
-                )
-                .expect("MLA GPU: moe row gather failed");
+                let buf = if sel_meta {
+                    tempura_kernels::cutile_elementwise::gather_rows_off_dev(
+                        &normed2_pad, buf, &row_token_dev, starts[e] as usize, n_e, h_pad, c, stream,
+                    )
+                    .expect("MLA GPU: moe row gather failed")
+                } else {
+                    tempura_kernels::cutile_elementwise::gather_rows_dev(
+                        &normed2_pad, buf, &idx_dev, n_e, h_pad, c, stream,
+                    )
+                    .expect("MLA GPU: moe row gather failed")
+                };
                 *ms.moe_x_buf.borrow_mut() = Some(buf.clone());
                 buf
             };
@@ -12445,18 +12508,36 @@ impl CutileGpuModel {
                     });
                 buf
             };
-            let dst = tempura_kernels::cutile_elementwise::moe_accum_dev(
-                &acc,
-                &down_pad,
-                dst,
-                &inv_dev,
-                &w_dev,
-                seq_len,
-                h_pad,
-                c,
-                stream,
-            )
-            .expect("MLA GPU: moe scatter-accumulate failed");
+            let dst = if sel_meta {
+                tempura_kernels::cutile_elementwise::moe_accum_sel_dev(
+                    &acc,
+                    &down_pad,
+                    dst,
+                    &sel_expert_dev,
+                    &sel_weight_dev,
+                    &sel_row_dev,
+                    e,
+                    n_used,
+                    seq_len,
+                    h_pad,
+                    c,
+                    stream,
+                )
+                .expect("MLA GPU: moe scatter-accumulate failed")
+            } else {
+                tempura_kernels::cutile_elementwise::moe_accum_dev(
+                    &acc,
+                    &down_pad,
+                    dst,
+                    &inv_dev,
+                    &w_dev,
+                    seq_len,
+                    h_pad,
+                    c,
+                    stream,
+                )
+                .expect("MLA GPU: moe scatter-accumulate failed")
+            };
             {
                 let mut moe_acc = ms.moe_acc.borrow_mut();
                 moe_acc[dst_slot] = Some(dst.clone());
