@@ -656,7 +656,9 @@ pub mod kernels {
         // underflows to exactly 0 as before (bit-identical partials) and
         // the all-masked case stays finite. The FUSED kernel cannot hit
         // this (tile 0 always contains column 0, valid for every row).
-        let mut m_i: Tile<f32, { [BR, 1] }> = constant(f32::MIN, shape![BR, 1]);
+        // (f32::MIN as a literal: the DSL's constant() rejects the
+        // associated const -- -FLT_MAX = -3.4028235e38.)
+        let mut m_i: Tile<f32, { [BR, 1] }> = constant(-3.4028234663852886e38f32, shape![BR, 1]);
         let mut l_i: Tile<f32, { [BR, 1] }> = constant(0.0f32, shape![BR, 1]);
         let mut acc: Tile<f32, { [BR, KL] }> = constant(0.0f32, shape![BR, KL]);
 
