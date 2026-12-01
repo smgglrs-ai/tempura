@@ -14434,7 +14434,11 @@ impl CutileGpuModel {
         // (gemm_d2d_slot's m=1 coalesced GEMV was the standing decode
         // suspect -- the Bonsai 4B probe, 2026-11-29).
         let logits_dev = {
-            self.gemm_any_d2d_slot(&normed_last, "lm_head.weight", 1, SLOT_LOGITS)
+            let r = self.gemm_any_d2d_slot(&normed_last, "lm_head.weight", 1, SLOT_LOGITS);
+            if std::env::var("TEMPURA_DEBUG_GEMV").is_ok() {
+                eprintln!("[gemv] lm_head RESULT size={} shape={:?}", r.size(), r.shape());
+            }
+            r
         };
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
