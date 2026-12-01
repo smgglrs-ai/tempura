@@ -12309,7 +12309,10 @@ impl CutileGpuModel {
                 let r = fill[ex];
                 fill[ex] += 1;
                 row_token[r as usize] = t as i32;
-                sel_row[t * n_used + k] = r;
+                // expert-LOCAL row (the gathered activation's row index):
+                // moe_accum_sel indexes the per-expert src, so subtract
+                // the expert's start offset from the global row.
+                sel_row[t * n_used + k] = r - starts[ex];
             }
         }
         let up_i32 = |v: Vec<i32>| -> Arc<Tensor<i32>> {
