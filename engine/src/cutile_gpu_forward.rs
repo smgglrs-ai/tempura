@@ -14113,12 +14113,11 @@ impl CutileGpuModel {
             .expect("forward_hybrid: final-norm flatten")
             .into();
         let logits_dev = {
-            let a2: Arc<Tensor<f32>> = normed_last
-                .clone()
-                .reshape(&[1, self.h_pad])
-                .expect("forward_hybrid: lm_head operand reshape")
-                .into();
-            self.gemm_d2d(&a2, "lm_head.weight", 1)
+            // gemm_any_d2d_slot (NOT gemm_d2d): the 27B's lm_head is a REAL
+            // Q2_0 output.weight (the 4B's is tied -> f32) -- gemm_d2d's
+            // f32-only lookup silently zeroes it. Same class as the FFN
+            // m=1 fix; hd_prepare rides gemm_any's top.
+            self.gemm_any_d2d_slot(&normed_last, "lm_head.weight", 1, SLOT_LOGITS)
         };
         if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
             use std::io::Write;
