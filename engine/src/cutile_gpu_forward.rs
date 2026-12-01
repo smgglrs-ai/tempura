@@ -815,6 +815,14 @@ struct MlaGpuState {
     fa_acc_parts: RefCell<Option<Arc<Tensor<f32>>>>,
     /// The split count the partial buffers are sized for (0 = unset).
     fa_splits: Cell<usize>,
+    /// Grouped-MoE decode scratch: Q8_1 activation keyed by k (elements;
+    /// qs k/4 u32s, ds k/32 u32s), gate/up outputs [n_used*e_inter],
+    /// slot-major down rows [n_used, h_pad].
+    moe_x_qs: RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    moe_x_ds: RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    moe_g_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    moe_u_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    moe_slots: RefCell<Option<Arc<Tensor<f32>>>>,
 }
 
 pub struct CutileGpuModel {
@@ -3541,10 +3549,37 @@ impl CutileGpuModel {
                             )));
                         }
                     }
+                    // Grouped-MoE decode blobs: the contiguous raw-Q4K
+                    // concat of ALL experts' gate/up (uniform shapes) --
+                    // the single-launch grouped kpar8 input
+                    // (forward_mla_moe's decode arm).  Built only when
+                    // every expert is native Q4K AND the raw 36-u32
+                    // format is in use; the namespaced moe_blob.* keys
+                    // are never dispatched by the generic GEMM paths.
+                    let mut moe_blob_gate: Vec<u8> = Vec::new();
+                    let mut moe_blob_up: Vec<u8> = Vec::new();
+                    let mut moe_blob_ok =
+                        upload_raw_q4k && e_inter > 0 && h % Q4K_BLOCK_SIZE == 0;
+                    let blob_bytes_per_expert =
+                        e_inter * (h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
                     for e in 0..config.n_experts {
                         let ep = format!("{p}.mlp.experts.{e}");
                         try_proj(format!("{ep}.gate_proj.weight"), e_inter, h)?;
                         try_proj(format!("{ep}.up_proj.weight"), e_inter, h)?;
+                        if moe_blob_ok {
+                            match qw.get_q4k(&format!("{ep}.gate_proj.weight")) {
+                                Some(b) if b.len() == blob_bytes_per_expert => {
+                                    moe_blob_gate.extend_from_slice(b)
+                                }
+                                _ => moe_blob_ok = false,
+                            }
+                            match qw.get_q4k(&format!("{ep}.up_proj.weight")) {
+                                Some(b) if b.len() == blob_bytes_per_expert => {
+                                    moe_blob_up.extend_from_slice(b)
+                                }
+                                _ => moe_blob_ok = false,
+                            }
+                        }
                         // down: k=e_inter is not QK4K/Q6K-divisible on
                         // V2-Lite (1408) and the file stores Q8_0 (which
                         // the loader dequantizes to f32) -- no GPU weight
@@ -3587,6 +3622,27 @@ impl CutileGpuModel {
                                 }
                             }
                         }
+                    }
+                    if moe_blob_ok {
+                        let n_blob = config.n_experts * e_inter;
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.gate"),
+                            &moe_blob_gate,
+                            n_blob,
+                            h,
+                            true,
+                        )?;
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.up"),
+                            &moe_blob_up,
+                            n_blob,
+                            h,
+                            true,
+                        )?;
                     }
                     if s_inter > 0 {
                         try_proj(
@@ -4345,6 +4401,11 @@ impl CutileGpuModel {
                 fa_l_parts: RefCell::new(None),
                 fa_acc_parts: RefCell::new(None),
                 fa_splits: Cell::new(0),
+                moe_x_qs: RefCell::new(HashMap::new()),
+                moe_x_ds: RefCell::new(HashMap::new()),
+                moe_g_out: RefCell::new(None),
+                moe_u_out: RefCell::new(None),
+                moe_slots: RefCell::new(None),
             }
         });
 
@@ -12754,6 +12815,188 @@ impl CutileGpuModel {
         let sel_expert_dev = up_i32(sel_expert);
         let sel_weight_dev = up_f32(sel_weight);
         let sel_row_dev = up_i32(sel_row);
+
+        // -- grouped decode arm (m=1) --------------------------------------
+        // gate+up for ALL selected experts in ONE grouped kpar8 launch
+        // each (the per-expert chain was 234k q4k_gemv launches = 13% of
+        // GPU time + their host gaps, nsys 2026-12-01c), per-slot Q6K
+        // downs, ONE slot-major combine over the shared-expert
+        // accumulator. TEMPURA_NO_MOE_GROUPED=1 bisects to the per-expert
+        // loop below (same host routing, same selections).
+        let gbn = format!("{p}.mlp.moe_blob.gate");
+        let ubn = format!("{p}.mlp.moe_blob.up");
+        let grouped = seq_len == 1
+            && std::env::var("TEMPURA_NO_MOE_GROUPED").as_deref() != Ok("1")
+            && n_used <= 16
+            && self
+                .oxide_q4k_gemv
+                .as_ref()
+                .map(|o| o.has_kpar_moe())
+                .unwrap_or(false)
+            && self.device_weights_q4k.contains_key(&gbn)
+            && self.device_weights_q4k.contains_key(&ubn);
+        if grouped {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let bw_g = self.device_weights_q4k.get(&gbn).unwrap();
+            let bw_u = self.device_weights_q4k.get(&ubn).unwrap();
+            let k = bw_g.k_blocks * Q4K_BLOCK_SIZE;
+            let qs = {
+                let mut m = ms.moe_x_qs.borrow_mut();
+                m.get(&k).cloned().unwrap_or_else(|| {
+                    let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[k / 4])
+                        .sync_on(stream)
+                        .expect("MLA GPU: moe qs alloc failed")
+                        .into();
+                    m.insert(k, t.clone());
+                    t
+                })
+            };
+            let ds = {
+                let mut m = ms.moe_x_ds.borrow_mut();
+                m.get(&k).cloned().unwrap_or_else(|| {
+                    let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[k / 32])
+                        .sync_on(stream)
+                        .expect("MLA GPU: moe ds alloc failed")
+                        .into();
+                    m.insert(k, t.clone());
+                    t
+                })
+            };
+            let g_out = self.mla_take_buf(&ms.moe_g_out, n_used * e_inter);
+            ox.forward_moe_grouped_rows(
+                normed2_h,
+                0,
+                &bw_g.tensor,
+                &sel_expert_dev,
+                &g_out,
+                0,
+                n_used,
+                e_inter,
+                bw_g.k_blocks,
+                0,
+                &qs,
+                &ds,
+            )
+            .expect("MLA GPU: grouped gate failed");
+            *ms.moe_g_out.borrow_mut() = Some(g_out.clone());
+            let u_out = self.mla_take_buf(&ms.moe_u_out, n_used * e_inter);
+            ox.forward_moe_grouped_rows(
+                normed2_h,
+                0,
+                &bw_u.tensor,
+                &sel_expert_dev,
+                &u_out,
+                0,
+                n_used,
+                e_inter,
+                bw_u.k_blocks,
+                0,
+                &qs,
+                &ds,
+            )
+            .expect("MLA GPU: grouped up failed");
+            *ms.moe_u_out.borrow_mut() = Some(u_out.clone());
+            let act = {
+                let mut bufs = ms.silu_bufs.borrow_mut();
+                let e = bufs.entry(n_used * e_inter).or_insert(None);
+                let out = self
+                    .cutile_elementwise
+                    .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, e, stream)
+                    .expect("MLA GPU: grouped expert SiLU failed");
+                *e = Some(out.clone());
+                out
+            };
+            // per-slot Q6K downs into the slot-major [n_used, h_pad] rows
+            // (the down blob / grouped Q6K kernel is the recorded
+            // follow-up; the per-slot mla_gemm chain is bit-identical to
+            // the per-expert path's down at n_e=1).
+            let slots = self.mla_take_buf(&ms.moe_slots, n_used * h_pad);
+            let slots_ptr = slots.device_pointer().cu_deviceptr();
+            for (slot, &(ex, _)) in selections[0].iter().enumerate() {
+                let down_name = format!("{p}.mlp.experts.{ex}.down_proj.weight");
+                // stage silu row `slot` into the keyed zero-padded
+                // [1, e_inter_q6k] GEMV input (silu rows are e_inter
+                // strided; the pad tail stays zero across steps).
+                let stage = {
+                    let mut bufs = ms.gemv_pad_bufs.borrow_mut();
+                    match bufs.get(&(1, e_inter_q6k)) {
+                        Some(b) => b.clone(),
+                        None => {
+                            let b: Arc<Tensor<f32>> = api::zeros::<f32>(&[e_inter_q6k])
+                                .sync_on(stream)
+                                .expect("MLA GPU: moe down stage alloc failed")
+                                .into();
+                            bufs.insert((1, e_inter_q6k), b.clone());
+                            b
+                        }
+                    }
+                };
+                unsafe {
+                    cuda_core::memcpy_dtod_async::<f32>(
+                        stage.device_pointer().cu_deviceptr(),
+                        act.device_pointer().cu_deviceptr() + ((slot * e_inter) as u64 * 4),
+                        e_inter,
+                        stream,
+                    )
+                    .expect("MLA GPU: moe down stage copy failed");
+                }
+                let down = self.mla_gemm(
+                    &self.mla_gemm_in(&stage, e_inter, e_inter_q6k, 1, &down_name),
+                    &down_name,
+                    1,
+                    h,
+                );
+                unsafe {
+                    cuda_core::memcpy_dtod_async::<f32>(
+                        slots_ptr + ((slot * h_pad) as u64 * 4),
+                        down.device_pointer().cu_deviceptr(),
+                        h,
+                        stream,
+                    )
+                    .expect("MLA GPU: moe slot copy failed");
+                }
+            }
+            *ms.moe_slots.borrow_mut() = Some(slots.clone());
+            // ONE slot-major combine over the shared-expert accumulator
+            // (fixed ascending slot order -- deterministic; a sum-order
+            // class change vs the per-expert accumulate, ppl-gated).
+            let dst_slot = 1 - acc_slot;
+            let dst = {
+                let mut moe_acc = ms.moe_acc.borrow_mut();
+                let buf = moe_acc[dst_slot]
+                    .take()
+                    .and_then(|arc| Arc::try_unwrap(arc).ok())
+                    .filter(|t| t.size() == seq_len * h_pad)
+                    .map(Arc::new)
+                    .unwrap_or_else(|| {
+                        Arc::new(
+                            api::zeros::<f32>(&[seq_len * h_pad])
+                                .sync_on(stream)
+                                .expect("MLA GPU: moe acc alloc failed"),
+                        )
+                    });
+                buf
+            };
+            let out = tempura_kernels::cutile_elementwise::moe_weighted_rows_dev(
+                &acc,
+                &slots,
+                &sel_weight_dev,
+                dst,
+                n_used,
+                h_pad,
+                c,
+                stream,
+            )
+            .expect("MLA GPU: moe weighted combine failed");
+            {
+                let mut moe_acc = ms.moe_acc.borrow_mut();
+                moe_acc[dst_slot] = Some(out.clone());
+                moe_acc[acc_slot] = Some(acc.clone());
+            }
+            let mut bufs = ms.add_bufs.borrow_mut();
+            let e = bufs.entry(seq_len * h_pad).or_insert(None);
+            return self.add_device_scratch(&hidden_dev, &out, seq_len * h_pad, e);
+        }
 
         // -- routed experts --------------------------------------------------
         for e in 0..n_experts {

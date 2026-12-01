@@ -503,6 +503,34 @@ pub mod kernels {
         }
     }
 
+    /// Slot-major MoE combine (decode): dst[j] = acc[j] + sum_k
+    /// sel_weight[k] * src[k * width + j] over the [n_slots, width]
+    /// grouped down-projection output -- fixed ascending k order
+    /// (deterministic). The grouped-arm twin of [`cutile_moe_accum_sel`].
+    #[cutile::entry()]
+    pub fn cutile_moe_weighted_rows<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        acc: &Tensor<f32, { [-1] }>,
+        src: &Tensor<f32, { [-1] }>,
+        sel_weight: &Tensor<f32, { [-1] }>,
+        n_slots: i32,
+        width_c: i32,
+    ) {
+        let pid = program_id(0);
+        let c = pid % width_c;
+        let mut out = acc.partition(shape![C]).load([pid]);
+        let mut k: i32 = 0;
+        while k < n_slots {
+            let wt: f32 = tile_to_scalar(
+                sel_weight.partition(shape![1]).load([k]).reshape(shape![]),
+            );
+            let add = src.partition(shape![C]).load([k * width_c + c]);
+            out = out + add * broadcast_scalar(wt, shape![C]);
+            k = k + 1;
+        }
+        dst.store(out);
+    }
+
     /// Element-wise scale: out[i] = x[i] * s (Gemma-4 layer_output_scale).
     #[cutile::entry()]
     pub fn cutile_scale<const B: i32>(
@@ -1285,6 +1313,81 @@ pub fn moe_accum_sel_dev(
             sel_row.clone(),
             expert as i32,
             n_used as i32,
+            (width / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Slot-major MoE combine (see [`kernels::cutile_moe_weighted_rows`]):
+/// dst = acc + sum_k sel_weight[k] * src[k, :] over the [n_slots, width]
+/// grouped down-projection output, fixed ascending k order. `dst` follows
+/// the reclaim contract (exactly width elements).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_weighted_rows_dev(
+    acc: &Arc<Tensor<f32>>,
+    src: &Arc<Tensor<f32>>,
+    sel_weight: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    n_slots: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if width % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_weighted_rows_dev: width {width} must be a multiple of C={c}"
+        )));
+    }
+    if src.size() < n_slots * width {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_weighted_rows_dev: src holds {} elements, need {}",
+            src.size(),
+            n_slots * width
+        )));
+    }
+    if sel_weight.size() < n_slots {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_weighted_rows_dev: sel_weight holds {} entries, need {n_slots}",
+            sel_weight.size()
+        )));
+    }
+    let n_dst = width;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => {
+            return Err(KernelError::InvalidConfig(format!(
+                "moe_weighted_rows_dev: dst holds {} elements, need {n_dst}",
+                t.size()
+            )))
+        }
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "moe_weighted_rows_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let acc = acc
+        .clone()
+        .reshape(&[acc.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_moe_weighted_rows(
+            dst_part,
+            acc,
+            src,
+            sel_weight.clone(),
+            n_slots as i32,
             (width / c) as i32,
         )
         .generics(vec![c.to_string()])
