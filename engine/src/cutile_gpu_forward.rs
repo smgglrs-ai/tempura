@@ -3625,24 +3625,20 @@ impl CutileGpuModel {
                     }
                     if moe_blob_ok {
                         let n_blob = config.n_experts * e_inter;
-                        Self::upload_q4k_bytes(
-                            matmul.stream(),
-                            &mut dw_q4k,
-                            &format!("{p}.mlp.moe_blob.gate"),
-                            &moe_blob_gate,
+                        // Deferred through pend_q4k: the try_proj closure
+                        // still holds the dw_q4k borrow here.
+                        pend_q4k.push((
+                            format!("{p}.mlp.moe_blob.gate"),
+                            moe_blob_gate,
                             n_blob,
                             h,
-                            true,
-                        )?;
-                        Self::upload_q4k_bytes(
-                            matmul.stream(),
-                            &mut dw_q4k,
-                            &format!("{p}.mlp.moe_blob.up"),
-                            &moe_blob_up,
+                        ));
+                        pend_q4k.push((
+                            format!("{p}.mlp.moe_blob.up"),
+                            moe_blob_up,
                             n_blob,
                             h,
-                            true,
-                        )?;
+                        ));
                     }
                     if s_inter > 0 {
                         try_proj(
