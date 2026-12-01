@@ -6622,6 +6622,15 @@ impl CutileGpuModel {
                 dw.k_blocks * tempura_kernels::cutile_quantized_gemm::Q2_0_QK,
             )])
             .expect("gemm_q2_d2d_slot: reshape failed");
+        if std::env::var("TEMPURA_DEBUG_GEMV").is_ok() && weight_name.contains("lm_head") {
+            eprintln!(
+                "[gemv] q2 {weight_name}: dw.n={} k_blocks={} a_flat={} a_in_shape={:?}",
+                dw.n,
+                dw.k_blocks,
+                a_flat.size(),
+                a.shape()
+            );
+        }
 
         let maybe_tensor = {
             let mut pool = self.scratch.borrow_mut();
