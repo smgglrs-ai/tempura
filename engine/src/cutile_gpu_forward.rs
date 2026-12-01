@@ -13943,26 +13943,14 @@ impl CutileGpuModel {
                 )
                 .expect("forward_hybrid: post-attention RMSNorm failed");
 
-            // m==1 routes through the prefill-class GEMM: the m=1
-            // coalesced-GEMV path is the standing decode suspect (see the
-            // bisect note in forward_hybrid_host_residual's twin).
-            // Rank-1 flat output ALWAYS: the Q2 rows kernel returns rank-2
-            // [m, n] while the f32 fallthrough returns flat [m*n] -- the
-            // silu_mul/pad_rows consumers below are rank-1 (the sigmoid_mul
-            // discipline, a1bb674).
+            // ALWAYS gemm_any_d2d_slot: the Q2 weights live in
+            // device_weights_q2 -- gemm_d2d's f32-only lookup silently
+            // returns zeros for them at m=1 (and main's validated m=1
+            // oxide GEMV is the fast decode route anyway).
             let ffn_gemm = |a: &Arc<Tensor<f32>>, name: &str, slot: usize| -> Arc<Tensor<f32>> {
-                let out: Arc<Tensor<f32>> = if seq_len == 1 {
-                    let a2: Arc<Tensor<f32>> = a
-                        .clone()
-                        .reshape(&[1, self.h_pad])
-                        .expect("forward_hybrid: ffn operand reshape")
-                        .into();
-                    self.gemm_d2d(&a2, name, 1)
-                } else {
-                    self.gemm_any_d2d_slot(a, name, seq_len, slot)
-                };
-                // Flatten rank-2 [m, n] (the Q2 rows kernel) to [m*n]:
-                // the silu_mul / pad_rows consumers are rank-1 (the
+                let out = self.gemm_any_d2d_slot(a, name, seq_len, slot);
+                // Flatten rank-2 [m, n] (the f32/mxfp4 prefill paths) to
+                // [m*n]: the silu_mul / pad_rows consumers are rank-1 (the
                 // sigmoid_mul discipline, a1bb674).
                 let len = out.size();
                 out.reshape(&[len])
@@ -14015,21 +14003,12 @@ impl CutileGpuModel {
                 seq_len,
                 &self.down_pad_scratch,
             );
-            let down_dev = if seq_len == 1 {
-                let a2: Arc<Tensor<f32>> = silu_padded
-                    .clone()
-                    .reshape(&[1, self.inter_pad])
-                    .expect("forward_hybrid: down operand reshape")
-                    .into();
-                self.gemm_d2d(&a2, &format!("{prefix}.mlp.down_proj.weight"), 1)
-            } else {
-                self.gemm_any_d2d_slot(
-                    &silu_padded,
-                    &format!("{prefix}.mlp.down_proj.weight"),
-                    seq_len,
-                    SLOT_DOWN,
-                )
-            };
+            let down_dev = self.gemm_any_d2d_slot(
+                &silu_padded,
+                &format!("{prefix}.mlp.down_proj.weight"),
+                seq_len,
+                SLOT_DOWN,
+            );
             if std::env::var("TEMPURA_DN_DUMP").is_ok() && layer == 0 {
                 use std::io::Write;
                 let mut wr = |name: &str, d: &[f32]| {
