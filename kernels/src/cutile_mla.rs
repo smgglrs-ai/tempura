@@ -1058,7 +1058,9 @@ mod tests {
         let pool = rand_vec(kv_len * pool_d, 93);
         let n_pages = kv_len.div_ceil(MLA_FA_BC);
         let block_table: Vec<i32> = (0..n_pages as i32).collect();
-        let bt_dev = up_i32(&stream, &block_table);
+        let bt_dev = up_i32(&stream, &block_table)
+            .reshape(&[n_pages, 1])
+            .expect("bt reshape");
         let want = fa_mla_ref(
             &q_lat, &q_rope, &pool, &block_table, seq, kv_len, cache_offset, nh, kv_lora,
             rope_d, pool_d, scale,
