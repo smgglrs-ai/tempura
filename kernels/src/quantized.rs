@@ -826,11 +826,18 @@ pub unsafe fn q4k_preq_range_raw(
                 gsums_ptr.add(blk * Q4K_GROUPS),
                 Q4K_GROUPS,
             );
-            sum += if USE_VNNI {
-                q4k_dot_q8_vnni(block, aq, a_sc, a_gs)
-            } else {
-                q4k_dot_q8_avx2(block, aq, a_sc, a_gs)
-            };
+            #[cfg(target_arch = "x86_64")]
+            {
+                sum += if USE_VNNI {
+                    q4k_dot_q8_vnni(block, aq, a_sc, a_gs)
+                } else {
+                    q4k_dot_q8_avx2(block, aq, a_sc, a_gs)
+                };
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                sum += q4k_dot_q8_scalar(block, aq, a_sc, a_gs);
+            }
         }
         *out_ptr.add(j) = sum;
     }
@@ -928,6 +935,37 @@ pub unsafe fn quantize_rows_q8kx4_range(
     }
 }
 
+/// Scalar (portable) Q4K-block x pre-quantized-Q8 dot product — identical math
+/// to `q4k_dot_q8_avx2` above, for non-x86_64 targets until the NEON port
+/// lands. Used by `q4k_preq_range_raw` (prefill with pre-quantized activations).
+#[cfg(not(target_arch = "x86_64"))]
+fn q4k_dot_q8_scalar(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums: &[f32]) -> f32 {
+    let d = q4k_block_d(block);
+    let dmin = q4k_block_dmin(block);
+    let packed_scales = &block[4..16];
+    let qs = &block[16..144];
+    let (sc, m) = q4k_unpack_scales(packed_scales);
+
+    let mut result = 0.0f32;
+    for j in 0..4 {
+        // Same nibble/activation pairing as the AVX2 path: the low nibbles of
+        // qs[j*64..j*64+32] pair with a_q8[j*64..j*64+32], the high nibbles of
+        // the SAME bytes pair with a_q8[j*64+32..j*64+64].
+        let mut idot_lo = 0i32;
+        let mut idot_hi = 0i32;
+        for i in 0..32 {
+            let byte = qs[j * 64 + i] as i32;
+            idot_lo += (byte & 0xF) * a_q8[j * 64 + i] as i32;
+            idot_hi += (byte >> 4) * a_q8[j * 64 + 32 + i] as i32;
+        }
+        result += d * sc[2 * j] * a_scale * idot_lo as f32;
+        result += d * sc[2 * j + 1] * a_scale * idot_hi as f32;
+        result -= dmin * m[2 * j] * a_group_sums[2 * j];
+        result -= dmin * m[2 * j + 1] * a_group_sums[2 * j + 1];
+    }
+    result
+}
+
 /// Q4Kx8 (repacked) weight x Q8Kx4 activation GEMM for output rows j_start..j_end.
 /// j_start and (j_end-j_start) must be multiples of 8. m must be a multiple of 4.
 /// q8kx4_act: [m/4 * bpr] BlockQ8Kx4, indexed as group=i/4, block=blk.
@@ -960,7 +998,14 @@ pub unsafe fn q4k_prefill_gemm_x8_range(
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    crate::ggml::repack_llama2::ggml_gemm_q4_k_8x8_q8_k(k, s, n, vx, q8kx4_act as *const u8, m, nc);
+    {
+        // The 8x8 maddubs GEMM has no NEON port yet. The dispatchers that
+        // select the repacked-prefill path must not reach here on non-x86
+        // (forward_prefill_q4kx8 returns false and the caller falls back to
+        // the row-wise generic GEMM). Fail loudly if a dispatcher leaks.
+        let _ = (s, vx, nc);
+        panic!("q4k_prefill_gemm_x8_range: repacked Q4Kx8 prefill GEMM is x86-only until the NEON port lands");
+    }
 }
 
 /// Q6K repacked (Q6Kx8) x Q8Kx4 activation batch GEMM for `j_start..j_end` weight rows.
@@ -1202,11 +1247,14 @@ impl crate::inference_pool::KernelJob for FusedQ6kPreq3Job {
                         Q6K_BLOCK_SIZE,
                     )
                 };
-                sum += if use_avx2 {
-                    unsafe { q6k_dot_block_avx2(block, a_sl) }
-                } else {
-                    q6k_dot_block(block, a_sl)
-                };
+            sum += if use_avx2 {
+                #[cfg(target_arch = "x86_64")]
+                { unsafe { q6k_dot_block_avx2(block, a_sl) } }
+                #[cfg(not(target_arch = "x86_64"))]
+                { unreachable!("use_avx2 is const false on non-x86_64") }
+            } else {
+                q6k_dot_block(block, a_sl)
+            };
             }
             unsafe {
                 *o_ptr = sum;
@@ -1251,7 +1299,10 @@ impl crate::inference_pool::KernelJob for FusedQ6kPreq2Job {
                     )
                 };
                 sum += if use_avx2 {
-                    unsafe { q6k_dot_block_avx2(block, a_sl) }
+                    #[cfg(target_arch = "x86_64")]
+                    { unsafe { q6k_dot_block_avx2(block, a_sl) } }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    { unreachable!("use_avx2 is const false on non-x86_64") }
                 } else {
                     q6k_dot_block(block, a_sl)
                 };
@@ -9845,6 +9896,7 @@ pub unsafe fn q2_lut_gemv_tiled(
     tile_start: usize,
     tile_end: usize,
 ) {
+    #[cfg(target_arch = "x86_64")]
     if q2_lut_tile_size() == 64
         && is_x86_feature_detected!("avx512f")
         && is_x86_feature_detected!("avx512bw")
@@ -9852,6 +9904,13 @@ pub unsafe fn q2_lut_gemv_tiled(
         q2_lut_gemv_tiled_avx512(tiled, lut, output, n, k, tile_start, tile_end);
     } else {
         q2_lut_gemv_tiled_avx2(tiled, lut, output, n, k, tile_start, tile_end);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // Tiled-LUT Q2 GEMV is AVX2/AVX-512 only; the Q2 decode dispatchers
+        // must use the scalar/vec_dot path on non-x86 until the NEON port.
+        let _ = (tiled, lut, output, n, k, tile_start, tile_end);
+        panic!("q2_lut_gemv_tiled: tiled-LUT Q2 GEMV is x86-only until the NEON port lands");
     }
 }
 
@@ -10337,5 +10396,39 @@ mod gemm_sigsegv_repro {
 
         let all_finite = out.iter().all(|x| x.is_finite());
         assert!(all_finite, "output contains non-finite values for m={m}, n={n}, k={k}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-x86_64: scalar I2S entry points (same math as the x86 fallbacks).
+// The AVX2/VNNI/AVX-512 kernels above need a NEON port; until then these use
+// the arch-neutral scalar quantizer / vec_dot.
+// ---------------------------------------------------------------------------
+#[cfg(not(target_arch = "x86_64"))]
+pub fn i2s_quantize_into(a: &[f32], dst: &mut [i8]) -> (f32, i32) {
+    quantize_row_i8_s(a, dst)
+}
+
+/// Single-threaded I2S GEMV on column range [col_start, col_end) -- scalar
+/// version of the x86_64 dispatcher above.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn i2s_gemv_cols(
+    preq_q8: &[i8],
+    preq_scale: f32,
+    preq_sum: i32,
+    b_quantized: &[u8],
+    w_scale: f32,
+    output_addr: usize,
+    col_start: usize,
+    col_end: usize,
+    k: usize,
+) {
+    let row_packed_bytes = k / 4;
+    for j in col_start..col_end {
+        let w = &b_quantized[j * row_packed_bytes..(j + 1) * row_packed_bytes];
+        let raw = vec_dot_i2_i8_s(w, preq_q8, k);
+        unsafe {
+            *(output_addr as *mut f32).add(j) = (raw - preq_sum) as f32 / preq_scale * w_scale;
+        }
     }
 }

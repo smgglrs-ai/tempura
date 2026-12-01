@@ -189,21 +189,21 @@ fn build_oxide_q2_gemv(out_dir: &str) {
                      oxide Q2_0 GEMV kernel disabled",
                     s.code()
                 );
-                return;
+                return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv.ptx"));
             }
             Err(e) => {
                 eprintln!(
                     "build.rs: failed to invoke `cargo oxide build` ({e}); \
                      oxide Q2_0 GEMV kernel disabled"
                 );
-                return;
+                return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv.ptx"));
             }
         }
     }
 
     if !oxide_binary.exists() {
         eprintln!("build.rs: oxide binary not found after build; oxide kernel disabled");
-        return;
+        return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv.ptx"));
     }
 
     // Extract PTX from the compiled binary using Python.
@@ -300,21 +300,21 @@ fn build_oxide_q4k_gemv(out_dir: &str) {
                      oxide Q4_K GEMV kernel disabled",
                     s.code()
                 );
-                return;
+                return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv_q4k.ptx"));
             }
             Err(e) => {
                 eprintln!(
                     "build.rs: failed to invoke `cargo oxide build` for Q4K ({e}); \
                      oxide Q4_K GEMV kernel disabled"
                 );
-                return;
+                return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv_q4k.ptx"));
             }
         }
     }
 
     if !oxide_binary.exists() {
         eprintln!("build.rs: oxide-gemv-q4k binary not found after build; Q4K kernel disabled");
-        return;
+        return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv_q4k.ptx"));
     }
 
     let extract_script = r#"
@@ -407,21 +407,21 @@ fn build_oxide_q6k_gemv(out_dir: &str) {
                      oxide Q6_K GEMV kernel disabled",
                     s.code()
                 );
-                return;
+                return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv_q6k.ptx"));
             }
             Err(e) => {
                 eprintln!(
                     "build.rs: failed to invoke `cargo oxide build` for Q6K ({e}); \
                      oxide Q6_K GEMV kernel disabled"
                 );
-                return;
+                return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv_q6k.ptx"));
             }
         }
     }
 
     if !oxide_binary.exists() {
         eprintln!("build.rs: oxide-gemv-q6k binary not found after build; Q6K kernel disabled");
-        return;
+        return ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv_q6k.ptx"));
     }
 
     let extract_script = r#"

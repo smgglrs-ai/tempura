@@ -101,7 +101,14 @@ impl KvCache {
         // requests it (set by the GGUF loader for LLaMA-family models) or for
         // SquaredRelu (BitNet). The tiny_test() config leaves use_f16_kv=false
         // so tests continue to use the F32 path.
-        let use_f16 = is_x86_feature_detected!("f16c")
+        // On non-x86_64 there is no F16C; F16 KV storage stays off until the
+        // NEON f16 attention path lands (attention.rs has NEON dot/add f16
+        // helpers, but the KV store itself uses scalar f32 here for now).
+        #[cfg(target_arch = "x86_64")]
+        let f16c_ok = is_x86_feature_detected!("f16c");
+        #[cfg(not(target_arch = "x86_64"))]
+        let f16c_ok = false;
+        let use_f16 = f16c_ok
             && (config.use_f16_kv || config.hidden_act == crate::config::HiddenAct::SquaredRelu);
         let k: Vec<Vec<f32>> = (0..num_cache_layers)
             .map(|l| {
