@@ -619,12 +619,12 @@ pub mod kernels {
             // smallest matching index (the stable-sort tie rule).
             let cand: Tile<i32, { [E] }> =
                 select(eq, idx, broadcast_scalar(E, shape![E]));
-            let bi: i32 = tile_to_scalar(reduce_min(cand, 0).reshape(shape![]));
+            let bi_t: Tile<i32, { [1] }> = reduce_min(cand, 0);
+            let bi: i32 = tile_to_scalar(bi_t.reshape(shape![]));
             let lane_eq: Tile<bool, { [E] }> =
                 eq_tile(idx, broadcast_scalar(bi, shape![E]));
-            let sc: f32 = tile_to_scalar(
-                reduce_min(select(lane_eq, scores, big_f), 0).reshape(shape![]),
-            );
+            let sc_t: Tile<f32, { [1] }> = reduce_min(select(lane_eq, scores, big_f), 0);
+            let sc: f32 = tile_to_scalar(sc_t.reshape(shape![]));
             wsum = wsum + sc;
             if s == k {
                 my_e = bi;
@@ -1598,8 +1598,27 @@ pub fn moe_route_dev(
         .clone()
         .reshape(&[n_used])
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-    let se_part = sel_expert.partition([1]);
-    let sw_part = sel_weight.partition([1]);
+    // The sel cells are PERSISTENT (caller-managed, written every call) --
+    // partition takes the tensor by value, so partition cheap alias views.
+    // SAFETY: read/alias views of buffers kept alive by the caller's Arcs.
+    let se_view: Tensor<i32> = unsafe {
+        Tensor::<i32>::borrow_raw_parts(
+            sel_expert.device_pointer().cu_deviceptr(),
+            sel_expert.context().clone(),
+            vec![n_used as i32],
+            vec![1],
+        )
+    };
+    let sw_view: Tensor<f32> = unsafe {
+        Tensor::<f32>::borrow_raw_parts(
+            sel_weight.device_pointer().cu_deviceptr(),
+            sel_weight.context().clone(),
+            vec![n_used as i32],
+            vec![1],
+        )
+    };
+    let se_part = se_view.partition([1]);
+    let sw_part = sw_view.partition([1]);
     // SAFETY: see moe_weighted_rows_dev.
     unsafe {
         kernels::cutile_moe_route(
@@ -2534,7 +2553,8 @@ mod tests {
                                 &logits_h, &bias_h, n_used, sigmoid, wnorm, scale,
                             );
                             assert_eq!(
-                                got_e, want_e,
+                                got_e.iter().map(|&v| v as usize).collect::<Vec<_>>(),
+                                want_e,
                                 "expert ids differ (E={e} k={n_used} sig={sigmoid} bias={has_bias})"
                             );
                             for k in 0..n_used {
