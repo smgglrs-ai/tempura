@@ -541,6 +541,108 @@ pub mod kernels {
         }
     }
 
+    /// Device-side MoE routing (mla-fast4): the EXACT host semantics of
+    /// forward_mla_moe's routing (sigmoid/softmax scores, V3 selection
+    /// bias, stable-sort top-k, unbiased weights, optional weights_norm +
+    /// routed scale) computed from the on-device router logits -- kills
+    /// the per-layer router D2H sync of the decode loop.
+    ///
+    /// Grid: [n_used] programs; EVERY program redundantly computes the
+    /// full top-n_used selection (n_used <= 16 sequential tile argmax
+    /// rounds over the [E]-wide score tile -- a few hundred lane-ops)
+    /// and stores ONLY its own slot's (expert, weight) -- plain
+    /// per-program tile stores, no cross-program ordering.
+    ///
+    /// Host-semantics replication:
+    ///   - sigmoid: 1/(1+exp(-l)) per lane (the host formula); softmax:
+    ///     max-reduce, per-lane exp(l-max), SEQUENTIAL ascending sum
+    ///     (the host `exps.iter().sum()` order), per-lane /sum
+    ///   - selection key = score + bias[i]; iterative argmax with strict
+    ///     > over ascending index = the host stable descending sort's
+    ///     first n_used (ties -> smallest index), knock-out via lane mask
+    ///   - weights = the UNBIASED scores in selection order; wsum
+    ///     accumulated sequentially in selection order (the host
+    ///     `weights.iter().sum()` order)
+    ///   - weights_norm: w /= wsum when wsum > 0; then w *= routed_scale
+    ///
+    /// E must be a power of two (the tile width). exp is the device f32
+    /// exp -- ulp-class differences vs the host libm can flip near-tied
+    /// selections; gated by the kernels unit test + the real-model ppl.
+    #[cutile::entry()]
+    pub fn cutile_moe_route<const E: i32>(
+        sel_expert: &mut Tensor<i32, { [1] }>,
+        sel_weight: &mut Tensor<f32, { [1] }>,
+        logits: &Tensor<f32, { [-1] }>,
+        bias: &Tensor<f32, { [-1] }>,
+        n_used: i32,
+        sigmoid_gating: i32,
+        weights_norm: i32,
+        routed_scale: f32,
+    ) {
+        let k = program_id(0);
+        let lt: Tile<f32, { [E] }> = logits.partition(shape![E]).load([0]);
+        let bias_t: Tile<f32, { [E] }> = bias.partition(shape![E]).load([0]);
+        let scores: Tile<f32, { [E] }> = if sigmoid_gating != 0 {
+            let one = broadcast_scalar(1.0_f32, shape![E]);
+            let neg_one = broadcast_scalar(-1.0_f32, shape![E]);
+            one / (one + exp(lt * neg_one))
+        } else {
+            // softmax with the host's sequential ascending sum order.
+            let m_t: Tile<f32, { [1] }> = reduce_max(lt, 0);
+            let m: f32 = tile_to_scalar(m_t.reshape(shape![]));
+            let mut i: i32 = 0;
+            let mut sum: f32 = 0.0;
+            while i < E {
+                let l: f32 = tile_to_scalar(
+                    logits.partition(shape![1]).load([i]).reshape(shape![]),
+                );
+                let e: f32 = tile_to_scalar(
+                    exp(broadcast_scalar(l - m, shape![1])).reshape(shape![]),
+                );
+                sum = sum + e;
+                i = i + 1;
+            }
+            exp(lt - broadcast_scalar(m, shape![E])) / broadcast_scalar(sum, shape![E])
+        };
+        let mut work: Tile<f32, { [E] }> = scores + bias_t;
+        let idx: Tile<i32, { [E] }> = iota(shape![E]);
+        let big_f = constant(1e30_f32, shape![E]);
+        let neg_flt_max = constant(-3.4028234663852886e38_f32, shape![E]);
+        let mut wsum: f32 = 0.0;
+        let mut my_e: i32 = 0;
+        let mut my_w: f32 = 0.0;
+        let mut s: i32 = 0;
+        while s < n_used {
+            let m_t: Tile<f32, { [1] }> = reduce_max(work, 0);
+            let mb: Tile<f32, { [E] }> = m_t.reshape(shape![1]).broadcast(shape![E]);
+            let eq: Tile<bool, { [E] }> = eq_tile(work, mb);
+            // smallest matching index (the stable-sort tie rule).
+            let cand: Tile<i32, { [E] }> =
+                select(eq, idx, broadcast_scalar(E, shape![E]));
+            let bi: i32 = tile_to_scalar(reduce_min(cand, 0).reshape(shape![]));
+            let lane_eq: Tile<bool, { [E] }> =
+                eq_tile(idx, broadcast_scalar(bi, shape![E]));
+            let sc: f32 = tile_to_scalar(
+                reduce_min(select(lane_eq, scores, big_f), 0).reshape(shape![]),
+            );
+            wsum = wsum + sc;
+            if s == k {
+                my_e = bi;
+                my_w = sc;
+            }
+            work = select(lane_eq, neg_flt_max, work);
+            s = s + 1;
+        }
+        if weights_norm != 0 && wsum > 0.0 {
+            my_w = my_w / wsum;
+        }
+        if routed_scale != 1.0 {
+            my_w = my_w * routed_scale;
+        }
+        sel_expert.store(broadcast_scalar(my_e, shape![1]));
+        sel_weight.store(broadcast_scalar(my_w, shape![1]));
+    }
+
     /// Slot-major MoE combine (decode): dst[j] = acc[j] + sum_k
     /// sel_weight[k] * src[k * width + j] over the [n_slots, width]
     /// grouped down-projection output -- fixed ascending k order
@@ -1436,6 +1538,87 @@ pub fn moe_weighted_rows_dev(
     Ok(Arc::new(dst_out.unpartition()))
 }
 
+/// Device-side MoE routing launch (see [`kernels::cutile_moe_route`]):
+/// computes sel_expert[n_used] / sel_weight[n_used] from the on-device
+/// router logits [n_experts] + bias [n_experts] (pass zeros when the
+/// model has no e_score_correction_bias). `n_experts` must be a power
+/// of two (the tile width). Both output tensors are caller-managed
+/// persistent buffers (written every call, read downstream on the same
+/// stream) -- no alloc, no sync.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_route_dev(
+    logits: &Arc<Tensor<f32>>,
+    bias: &Arc<Tensor<f32>>,
+    sel_expert: &Arc<Tensor<i32>>,
+    sel_weight: &Arc<Tensor<f32>>,
+    n_experts: usize,
+    n_used: usize,
+    sigmoid_gating: bool,
+    weights_norm: bool,
+    routed_scale: f32,
+    stream: &Arc<Stream>,
+) -> Result<()> {
+    if !n_experts.is_power_of_two() {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_route_dev: n_experts {n_experts} must be a power of two (tile width)"
+        )));
+    }
+    if n_used == 0 || n_used > 16 {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_route_dev: n_used must be in 1..=16; got {n_used}"
+        )));
+    }
+    if logits.size() < n_experts || bias.size() < n_experts {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_route_dev: logits {} / bias {} < n_experts {n_experts}",
+            logits.size(),
+            bias.size()
+        )));
+    }
+    if sel_expert.size() < n_used || sel_weight.size() < n_used {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_route_dev: sel tensors hold {}/{}, need {n_used}",
+            sel_expert.size(),
+            sel_weight.size()
+        )));
+    }
+    let logits = logits
+        .clone()
+        .reshape(&[n_experts])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let bias = bias
+        .clone()
+        .reshape(&[n_experts])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let sel_expert = sel_expert
+        .clone()
+        .reshape(&[n_used])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let sel_weight = sel_weight
+        .clone()
+        .reshape(&[n_used])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let se_part = sel_expert.partition([1]);
+    let sw_part = sel_weight.partition([1]);
+    // SAFETY: see moe_weighted_rows_dev.
+    unsafe {
+        kernels::cutile_moe_route(
+            se_part,
+            sw_part,
+            logits,
+            bias,
+            n_used as i32,
+            sigmoid_gating as i32,
+            weights_norm as i32,
+            routed_scale,
+        )
+        .generics(vec![n_experts.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// GPU-accelerated elementwise operations using NVIDIA cuTile Rust (`cutile-rs`).
 ///
 /// Covers: vector add, SiLU-gated projection, and Q8 round-trip quantisation.
@@ -2225,6 +2408,148 @@ mod qwen35_tests {
                 got[i],
                 want
             );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "cutile"))]
+mod tests {
+    use super::*;
+
+    /// The EXACT host routing semantics of forward_mla_moe (engine):
+    /// sigmoid/softmax scores, V3 selection bias, stable descending sort
+    /// + truncate, unbiased weights, weights_norm, routed scale.
+    fn host_route(
+        logits: &[f32],
+        bias: &[f32],
+        n_used: usize,
+        sigmoid_gating: bool,
+        weights_norm: bool,
+        scale: f32,
+    ) -> (Vec<usize>, Vec<f32>) {
+        let scores: Vec<f32> = if sigmoid_gating {
+            logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect()
+        } else {
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            exps.iter().map(|e| e / sum).collect()
+        };
+        let mut indexed: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
+        for (i, s) in indexed.iter_mut().enumerate() {
+            s.1 += bias[i];
+        }
+        indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        indexed.truncate(n_used);
+        let mut weights: Vec<f32> = indexed.iter().map(|(i, _)| scores[*i]).collect();
+        if weights_norm {
+            let sum: f32 = weights.iter().sum();
+            if sum > 0.0 {
+                for w in &mut weights {
+                    *w /= sum;
+                }
+            }
+        }
+        if scale != 1.0 {
+            for w in &mut weights {
+                *w *= scale;
+            }
+        }
+        (indexed.iter().map(|(i, _)| *i).collect(), weights)
+    }
+
+    /// cutile_moe_route vs the host reference: both gating modes, bias on
+    /// (V3 selection bias) and off (zeros), weights_norm + routed scale,
+    /// E in {8, 64}, n_used in {1, 6}. Expert IDs must match EXACTLY
+    /// (random wide-range logits -- score gaps far above the device-exp
+    /// ulp class); weights gated at 2e-6 abs (device vs host exp ulps).
+    #[test]
+    fn test_cutile_moe_route_matches_host() {
+        let device = Arc::new(Device::new(0).expect("device"));
+        let stream = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream");
+        struct Rng(u64);
+        impl Rng {
+            fn next_u32(&mut self) -> u32 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x as u32
+            }
+            fn f32_in(&mut self, lo: f32, hi: f32) -> f32 {
+                lo + (self.next_u32() as f64 / u32::MAX as f64) as f32 * (hi - lo)
+            }
+        }
+        let mut rng = Rng(0x524F_5554);
+        for &e in &[8usize, 64] {
+            for &n_used in &[1usize, 6] {
+                for &sigmoid in &[true, false] {
+                    for &has_bias in &[false, true] {
+                        for &wnorm in &[false, true] {
+                            let scale = if wnorm { 2.5f32 } else { 1.0 };
+                            let logits_h: Vec<f32> =
+                                (0..e).map(|_| rng.f32_in(-6.0, 6.0)).collect();
+                            let bias_h: Vec<f32> = if has_bias {
+                                (0..e).map(|_| rng.f32_in(-0.3, 0.3)).collect()
+                            } else {
+                                vec![0.0; e]
+                            };
+                            let logits: Arc<Tensor<f32>> = api::copy_host_vec_to_device(
+                                &Arc::new(logits_h.clone()),
+                            )
+                            .sync_on(&stream)
+                            .expect("logits upload")
+                            .into();
+                            let bias: Arc<Tensor<f32>> = api::copy_host_vec_to_device(
+                                &Arc::new(bias_h.clone()),
+                            )
+                            .sync_on(&stream)
+                            .expect("bias upload")
+                            .into();
+                            let sel_e: Arc<Tensor<i32>> =
+                                api::zeros::<i32>(&[n_used]).sync_on(&stream).expect("se").into();
+                            let sel_w: Arc<Tensor<f32>> =
+                                api::zeros::<f32>(&[n_used]).sync_on(&stream).expect("sw").into();
+                            moe_route_dev(
+                                &logits,
+                                &bias,
+                                &sel_e,
+                                &sel_w,
+                                e,
+                                n_used,
+                                sigmoid,
+                                wnorm,
+                                scale,
+                                &stream,
+                            )
+                            .expect("route launch");
+                            let got_e = sel_e.to_host_vec().sync_on(&stream).expect("se dl");
+                            let got_w = sel_w.to_host_vec().sync_on(&stream).expect("sw dl");
+                            let (want_e, want_w) = host_route(
+                                &logits_h, &bias_h, n_used, sigmoid, wnorm, scale,
+                            );
+                            assert_eq!(
+                                got_e, want_e,
+                                "expert ids differ (E={e} k={n_used} sig={sigmoid} bias={has_bias})"
+                            );
+                            for k in 0..n_used {
+                                assert!(
+                                    (got_w[k] - want_w[k]).abs() <= 2e-6,
+                                    "weight[{k}] {} vs {} (E={e} k={n_used} sig={sigmoid} \
+                                     bias={has_bias} wnorm={wnorm})",
+                                    got_w[k],
+                                    want_w[k]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
