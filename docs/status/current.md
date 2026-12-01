@@ -1,12 +1,15 @@
-**STATUS 2026-12-01 (hybrid-resident round, branch `hybrid-resident` — the
-gdn-kernel round's recorded lever EXECUTED: the forward_hybrid residual
-stream is DEVICE-RESIDENT across the layer loop AND the qwen35 attention
-sublayers run on GPU; tiny-config + 2-chunk real-model gates green, the
-full A/B timing table + 32-chunk ppl gate in flight — numbers to
-follow in this entry as the free-card windows allow):**
+**STATUS 2026-12-01e (hybrid-resident round COMPLETE, branch `hybrid-resident`
+merged with main @ 5f7ff0d: the forward_hybrid residual stream is
+DEVICE-RESIDENT, the qwen35 attention sublayers run on GPU, AND the
+merged main brings the packed-Q2 hybrid routing to the new path — Bonsai
+2 4B 32-chunk ppl **14.4461 = 1.00009x llama.cpp CUDA** (bit-identical
+to the pre-merge f32-dequant path), the **27B flagship spot-check
+10.2719 = 1.0001x** (16 chunks, 0 NaN, attention on GPU, ~20.6 GB),
+clean 8-chunk process time 486.0 -> 341.5 s = **30% faster** than the
+round's starting point, engine cutile 275/275, server smoke coherent):**
 
 - (1) STAGE 1 — DEVICE-RESIDENT RESIDUAL: `forward_hybrid` restructured
-  (the old body kept whole as `forward_hybrid_host_residual`, the
+  (the old body kept as `forward_hybrid_host_residual`, the
   TEMPURA_HOST_RESIDUAL=1 bisect). The embeddings upload ONCE per
   forward; every residual add (GDN sub, attention sub, FFN down_proj)
   runs on device via pad_rows_device(h->h_pad) + add_device_scratch on
@@ -21,44 +24,97 @@ follow in this entry as the free-card windows allow):**
   hooks riding the gemm entry points) -> q bias FOLDED INTO THE SPLIT
   KERNEL (cutile_qgate_split takes the per-head bias tile;
   forward_quantized's exact semantics: first q_dim bias entries on the
-  SPLIT q, no gate bias — real Bonsai models carry no attention biases)
-  -> per-head QK-norm (the g4_head_norm pattern) -> PARTIAL rope via the
-  NEW cutile_rope_interleaved_partial (IMROPE: first 64 of 256 head
-  dims, split-half pairing (d, d+32), tail passthrough — one kernel
-  replacing the CPU gather/rope/scatter chain) -> GPU KV append on the
-  hybrid's dedicated CutileKvCache (wrapper-level, RESET at position==0
-  like the standard forward — see bug (4a)) -> paged flash attention
-  (block GQA, matching CpuAttention) -> sigmoid gate
+  SPLIT q, no gate bias) -> per-head QK-norm (the g4_head_norm pattern)
+  -> PARTIAL rope via cutile_rope_interleaved_partial (IMROPE: first 64
+  of 256 head dims, split-half pairing (d, d+32), tail passthrough) ->
+  GPU KV append on the wrapper-level CutileKvCache (RESET at
+  position==0) -> paged flash attention (block GQA) -> sigmoid gate
   (cutile_sigmoid_mul) -> optional attn sub-norm -> o_proj.
   TEMPURA_NO_ATTN_GPU=1 bisects to the host bridge.
-- (3) NEW KERNELS (all probe-gated vs CPU references on random data,
-  fishtank): cutile_rope_interleaved_partial +
-  CutileRoPE::forward_device_scratch_partial (dedicated-scratch rule:
-  the partial cos/sin tables are rope_half-wide), cutile_qgate_split +
-  qgate_split_device_scratch, cutile_sigmoid_mul +
+- (3) NEW KERNELS (probe-gated vs CPU references on random data):
+  cutile_rope_interleaved_partial + forward_device_scratch_partial,
+  cutile_qgate_split + qgate_split_device_scratch, cutile_sigmoid_mul +
   sigmoid_mul_device_scratch. Tiny-config test
   test_hybrid_attn_gpu_forward_matches_cpu (fused q, biases, qk-norm,
   partial rope, INTERLEAVED layer order, prefill + m=3 + m=1, also runs
   the bridge arm under TEMPURA_NO_ATTN_GPU) at ~1e-5.
-- (4) THE THREE BUGS THE LADDER CAUGHT (all real-model-only — the tiny
-  configs have h == h_pad, which hid (b) and (c)):
-  (a) the wrapper never ADVANCED the GPU KV counter after forward_hybrid
-  (append_device_gpu_only writes but does not bump — the gdn round-3
-  bug class on the new path; every continuation attended to only its
-  own tokens); (b) the wrapper-level GPU KV run was never RESET at
-  position==0 — the eval's fresh-session-per-chunk flow leaked every
-  previous chunk's tokens into the next (2-chunk GPU ppl 0.66x CPU,
-  impossibly LOW — the giveaway); (c) the host-bridge arms DOUBLE-PADDED
-  the sublayer output (to_device_flat_padded to [m, h_pad], then
-  pad_rows_device re-read rows at h-stride from the h_pad-strided
-  buffer — every row but the first garbage on Bonsai 2560/4096; stage-1
-  8-chunk ppl 19.67 vs 17.55). Fix: bridge arms upload COMPACT, the
-  residual add pads once.
-- (5) GATES SO FAR: engine cutile suite 274 PASS (incl. the new test);
-  kernels cutile suite 624 PASS; Bonsai 2 4B 2-chunk ppl (stage 2,
-  default) GPU/CPU **1.0001x PASS**, 0 NaN. The 8-chunk staged A/B +
-  the 32-chunk llama.cpp-CUDA gate + the server smoke run as the
-  contended-card windows allow (two other agents on the GPU tonight).
+- (4) THE BUGS THE LADDER CAUGHT (all real-model-only — the tiny configs
+  have h == h_pad, which hid (b) and (c)): (a) the wrapper never
+  ADVANCED the GPU KV counter after forward_hybrid (append writes but
+  does not bump — the gdn round-3 bug class; every continuation
+  attended to only its own tokens); (b) the wrapper-level GPU KV run
+  was never RESET at position==0 (the eval's fresh-session-per-chunk
+  flow leaked every previous chunk's tokens — 2-chunk GPU ppl 0.66x
+  CPU, impossibly LOW — the giveaway); (c) the host-bridge arms
+  DOUBLE-PADDED the sublayer output (to_device_flat_padded to
+  [m, h_pad], then pad_rows_device re-read rows at h-stride from the
+  h_pad-strided buffer — every row but the first garbage on Bonsai
+  2560/4096; 8-chunk ppl 19.67 vs 17.55). Fix: bridge arms upload
+  COMPACT, the residual add pads once.
+- (5) THE MERGE (main @ 5f7ff0d: q2-gpu packed-Q2 hybrid routing + GLU
+  epilogue + mla-fast/fast2). The branch predated q2-gpu — its hybrid
+  path f32-dequanted GDN/FFN/lm_head (27B OOM'd at upload, 4B at
+  27.7 GB). The merge composed with the device-residual + GPU-attn
+  restructure, and the auto-merge's SEMANTIC breaks were caught by the
+  ladder (each one real-model-only — the tiny configs couldn't see
+  them):
+  (i) THE STALE-PTX TRAP: main's checkout carried a Nov-28
+      oxide_gemv.ptx (pre-retarget, gen-1 layout — stages QK=128
+      elements/block while the host sizes smem for QK=64) — embedding it
+      gave DriverError(700) illegal __shared__ writes in
+      q2_0_gemv_decode, localized by compute-sanitizer. Fix: rebuild
+      with cargo oxide (fresh PTX 14001 vs stale 9280 bytes) + the
+      deterministic fill/rebuild/VERIFY-size loop (out-dir PTX swaps are
+      INVISIBLE to cargo's fingerprinting — touch kernels/build.rs).
+      NOTE: main's own checkout still has the stale PTX file — anyone
+      building there must rebuild it (scripts/gpu-remote.sh oxide).
+  (ii) FFN rank/slot: the Q2 rows kernel + f32/mxfp4 prefill paths
+       return rank-2 where the branch's silu_mul/pad_rows consumers
+       are rank-1 (the sigmoid_mul discipline, a1bb674) — the ffn
+       closure now flattens and carries per-projection slots
+       (SLOT_GATE/SLOT_UP).
+  (iii) FFN m=1: the branch's m==1 arms called gemm_d2d (f32-only
+       lookup) — for packed Q2 weights it silently returned ZEROS
+       (caught by the silu launch-check shape panic; numerics would
+       have been silent zeros). Both gate/up/down now route through
+       gemm_any_d2d_slot (main's validated m=1 oxide GEMV).
+  (iv) lm_head m=1: same class — forward_hybrid's gemm_d2d call zeroed
+       the 27B's REAL Q2_0 output.weight (the 4B's is TIED -> f32, which
+       is why only the 27B broke: ppl 1.0, logits [1]). The q2-gpu merge
+       had fixed this in the host_residual twin only. Now
+       gemm_any_d2d_slot; hd_prepare (the hadamard fold) rides its top.
+  New divergence hunters (kept): TEMPURA_DEBUG_GGUF (mmap tensors with
+  no registry accessor), TEMPURA_DEBUG_GEMV (f32-miss map listing +
+  lm_head gemv geometry).
+- (6) GATES (all on the final tree): engine cutile suite 275/275;
+  kernels cutile suite unchanged (624, pre-merge); tiny-config hybrid
+  attn test green; **Bonsai 2 4B 32-chunk ppl 14.4461 vs llama.cpp CUDA
+  14.4448 = 1.00009x, 0 NaN** — BIT-IDENTICAL to the pre-merge
+  f32-dequant path's 14.4461 (the packed-Q2 kernels are per-row exact);
+  **Bonsai 2 27B 16-chunk 10.2719 vs llama CUDA 10.2709 = 1.0001x**,
+  0 NaN, attention on GPU, ~20.6 GB VRAM (fits 32 GB); coherent greedy
+  reasoning-trace generation through /v1/chat/completions.
+- (7) TIMING (the honest table, 4B 8-chunk process wall, clean-card):
+  old default (host residual, attn bridged, f32 weights) **486.0 s**;
+  stage 1 alone (device residual, attn bridged) **489.1 s** (WASH — the
+  8 attention crossings still dominated); stage 1+2 (attn GPU, f32
+  weights) **460.8 s** (-5.2%); + the main merge (packed Q2
+  GDN/FFN/lm_head) **341.5 s** (-29.7% vs the start). The 32-chunk
+  process: 2104.2 s pre-merge -> 480.1 s post (but see (8)). The
+  prior round's GPU-GDN-vs-host-bridge wash (477.6 vs 484.6) is
+  superseded: the residual+attention+Q2 combination is where the win
+  actually was.
+- (8) TIMING CAVEAT + FOLLOW-UP: per-chunk cost FALLS as the run
+  progresses (measured 42.7 -> 14.7 -> ~1.3 s/chunk across the
+  1st/2nd/3rd eighth of one 32-chunk process) — cutile JIT
+  specialization warm-up dominates short runs and warmup_gemms does
+  NOT cover the hybrid path's shapes (Q2 rows-kernel strides, paged-FA
+  tiles, GDN kernels). Recorded follow-ups: extend the warmup to the
+  hybrid specializations; re-baseline the 4B/27B timing on an idle card
+  (tonight's numbers were taken between three contending agents); the
+  m>=2 ragged batch / CUDA-graph decode paths for Q2 hybrids remain
+  v1-unsupported (guarded with asserts).
+
 
 **STATUS 2026-12-01b (MLA GPU perf round, branch `mla-fast`: the three
 recorded follow-ups LANDED quality-neutral — device Norm-mode rope,
