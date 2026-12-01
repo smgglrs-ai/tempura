@@ -514,6 +514,24 @@ does not (2526e85 lacks the hd fields under --features cutile).
       deterministic); tiny-config logits held at 7.6e-6.  Remaining
       walls (nsys): the m=1 decode FA at BR=4 (57%) + the per-expert
       MoE GEMV chain — see docs/status 2026-12-01c.
+      2026-12-01d (branch mla-fast3): BOTH remaining walls LANDED —
+      the decode FA is SPLIT-KV/flash-decoding
+      (`cutile_flash_attn_heads_paged_mla_split` + the fixed-order
+      `cutile_fa_mla_combine`; seq_len<=BR routes through it, auto
+      splits = 256/n_heads, TEMPURA_MLA_FA_SPLITS bisects; the split
+      kernel's m_i starts at finite -FLT_MAX because a range that
+      STARTS on a fully-masked tile NaNs on -inf - (-inf)), and the
+      MoE per-expert GEMV chain is GROUPED
+      (`q4k_gemv_sm120_kpar8_moe`: one launch per layer per projection
+      over the selected slots, expert ids from the device sel tensor,
+      contiguous raw-Q4K blob that REPLACES the per-expert gate/up
+      tensors via borrow_raw_parts alias views — duplicating both OOMs;
+      per-slot Q6K downs + the slot-major `cutile_moe_weighted_rows`
+      combine; TEMPURA_NO_MOE_GROUPED=1 bisects; probe arm in
+      bench-probe-q4k-batch gates it bit-identical).  ppl gate PASS on
+      every arm (0.9965-0.9975, 0 NaN, nll bit-stable); open:
+      device-side routing, the grouped Q6K down blob, the mla_out_bufs
+      unbounded growth — see docs/status 2026-12-01d.
 - [x] MoE (top-k routing, Qwen-style weight naming)
 - [x] BitNet b1.58 validated end-to-end vs microsoft/bitnet-b1.58-2B-4T-gguf
 

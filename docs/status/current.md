@@ -1,8 +1,127 @@
+**STATUS 2026-12-01d (MLA GPU perf round 3, branch `mla-fast3`: BOTH nsys
+walls of the 2026-12-01c attribution LANDED — the m=1 decode FA is now
+SPLIT-KV (flash-decoding: `cutile_flash_attn_heads_paged_mla_split` +
+fixed-order `cutile_fa_mla_combine`, seq_len<=BR routes through it, auto
+splits = 256/n_heads = 16 on V2-Lite, TEMPURA_MLA_FA_SPLITS bisects) and
+the per-expert MoE GEMV chain is now GROUPED
+(`q4k_gemv_sm120_kpar8_moe`: ONE launch per layer per projection over
+the gathered token-expert slots, reading expert ids from the device sel
+tensor + a contiguous raw-Q4K blob that REPLACES the 64 per-expert
+gate/up uploads via borrow_raw_parts alias views — net ~zero VRAM;
+per-slot Q6K downs + ONE slot-major combine `cutile_moe_weighted_rows`;
+TEMPURA_NO_MOE_GROUPED=1 bisects).  8-chunk ppl gate PASS on every arm
+(ratios 0.9965-0.9975 vs the 1.10 gate, 0 NaN, nll bit-stable across
+runs AND across GPU contention); kernels cutile mla 6/6 + probe-q4k-batch
+PASS with the new moe arm bit-identical (both x_row_stride modes); engine
+cutile 274/274.  TIMING: measured under heavy hybrid-agent contention —
+see the table + the honest caveat in (2).)**
+
+- **(1) WHAT LANDED (all on `mla-fast3`, main @ 5f7ff0d + 8 commits):**
+  - **Split-KV decode FA** (`kernels/src/cutile_mla.rs`): the m=1 fused
+    two-slice FA launch ran n_heads=16 CTAs on 170 SMs — grid-starved,
+    57% of GPU time at 280 us avg.  The split kernel gives each of
+    n_splits programs per (q_tile, head) a kv-tile sub-range and writes
+    UNNORMALIZED (m, l, acc) partials at row split*r_total + elem_row;
+    the combine merges them in fixed ascending split order (m* = max,
+    l*/acc* rescaled by exp2(m_s - m*), out = acc*/l*).  Empty splits
+    (early decode steps, kv < splits*BC) store m=-inf/l=0/acc=0 and fold
+    to exact zeros.  TWO DEBUG LESSONS: (a) cutile's DSL rejects
+    f32::NEG_INFINITY / f32::MIN and scalar fp expressions in kernel
+    bodies — the combine keeps all scalar math in [1,1] tiles and the
+    -FLT_MAX init is a LITERAL; (b) a split whose range STARTS on a
+    fully-masked tile (the row's causal boundary sits in an EARLIER
+    split's range) NaNs on exp2(-inf - (-inf)) — the fused kernel cannot
+    hit this (tile 0 always contains column 0); fixed by initializing
+    m_i at finite -FLT_MAX (exp2(-FLT_MAX - x) underflows to the same
+    exact 0, so the partials are value-identical).  Numerics: S>1
+    changes the softmax reduction order (cross-split combine) —
+    ulp-class, NOT bit-identical to the fused kernel; gated by the
+    tiny-config logits test (HELD, engine 274/274) + ppl.
+  - **Grouped MoE decode GEMV** (`kernels/src/q4k_gemv_v4_ptx.rs` +
+    `oxide_q4k_gemv_host.rs::forward_moe_grouped_rows`): PTX_BATCH_RP's
+    per-row kpar8 warp structure with (i) the expert id read from a
+    device i32 tensor at blockIdx.x = slot, (ii) the weight base offset
+    e*n_rows + n_out into a contiguous [n_experts, n, k_blocks, 36-u32]
+    raw-Q4K blob, (iii) x_row_stride selecting the activation row
+    (0 = shared row for gate/up, k = per-slot for down).  Bit-identical
+    per (slot, neuron) to a per-expert kpar8 launch on the same bytes BY
+    CONSTRUCTION (cloned instruction sequence) AND by the new
+    bench-probe-q4k-batch moe arm (8-expert blob, duplicate-expert sel,
+    both stride modes, 0 mismatches).
+  - **The blob REPLACES the per-expert tensors** (engine upload): the
+    first cut DUPLICATED the blobs next to the 64 per-expert gate/up
+    tensors (26 layers x 2 x 113 MB = 5.9 GB) and OOM'd the 8-chunk ppl
+    at chunk 3 — the PRE-EXISTING per-chunk mla_out_bufs/silu_bufs
+    growth (unbounded (name, n_e)-keyed buffers, ~1.5-2 GB/chunk;
+    mla-fast2 finished at ~21 GB) left no headroom.  Now the per-expert
+    gate/up DeviceWeightQ4K entries are non-owning
+    `Tensor::borrow_raw_parts` alias views into the blob (same dw_q4k
+    map, read-only consumption, drop never frees) — the prefill
+    per-expert path is UNCHANGED (dispatches by name onto the views) and
+    the net VRAM is ~zero.  The recorded follow-up stands: FIX the
+    mla_out_bufs growth (bucket the keys or grow-only per name).
+  - **Decode arm in forward_mla_moe** (m=1): router + host routing
+    unchanged (the D2H sync remains — device-side routing is still the
+    recorded lever), then quantize ONCE + grouped gate + grouped up +
+    one silu over [n_used, e_inter] + per-slot Q6K downs (mla_gemm on
+    the slot rows, staged through the keyed zero-padded [1,
+    e_inter_q6k] buffer) + ONE `cutile_moe_weighted_rows` combine over
+    the shared-expert accumulator (fixed ascending slot order,
+    deterministic).  ~45 launches/layer -> ~25; the 12 gate/up GEMV
+    launches become 2 with 6x the CTAs.
+- **(2) THE TIMING TABLE** (fishtank, DeepSeek-V2-Lite Q4_K_M, WikiText-2
+  8 chunks, TEMPURA_PPL_NO_CPU=1): the ppl gates below ran in a clean
+  GPU window; the WALL times ran under heavy hybrid-agent contention
+  (two 9-20 GB co-processes; the 2026-12-01b entry documents the same
+  class of interference at 259 s vs 170 s) — the RELATIVE ordering is
+  trustworthy, the absolute walls are not:
+
+  | arm | ppl ratio (gate 1.10) | nll | wall |
+  |---|---|---|---|
+  | baseline (SPLITS=1, NO_MOE_GROUPED) | 0.9970 PASS | 3460.9570 | (contended) |
+  | + FA split (SPLITS=16) | 0.9965 PASS | 3459.2735 | (contended) |
+  | + grouped MoE | 0.9973 PASS | 3461.5287 | 86.0 s |
+  | + BOTH (default) | 0.9975 PASS | 3461.1602 | 81.3 s |
+  | BOTH SPLITS=8 | 0.9967 PASS | — | (contended) |
+
+  Every nll is BIT-STABLE across re-runs and contention (deterministic).
+- **(3) VALIDATION LADDER:** kernels cutile mla 6/6 (the two new split
+  tests: prefill-shaped seq 13 / kv 20 / S=3 with an EMPTY split tail +
+  decode-shaped seq 1 / kv 100 / S=8, both vs the CPU FA reference at
+  1e-4); probe-q4k-batch PASS incl. the new moe arm (bit-identical,
+  0 mismatches, both stride modes); engine cutile 274/274 (tiny-config
+  MLA GPU-vs-CPU logits gate held — note the tiny-config uses f32
+  experts, so the grouped ARM itself is validated by the real-model ppl
+  gate + the probe, not the tiny-config test); the real gate
+  DeepSeek-V2-Lite 8-chunk ppl PASS at 0.9965-0.9975 with 0 NaN on
+  every arm; determinism: BOTH-arm nll identical across two runs and
+  across contention.
+- **(4) NEGATIVES / NEAR-MISSES:** (a) duplicating the blobs next to
+  the per-expert tensors OOMs (see (1)) — the borrow_raw_parts views are
+  the load-bearing fix; (b) SPLITS=32 completed all 8 chunks then OOM'd
+  in the final lm_head alloc — the pre-existing mla_out_bufs growth,
+  NOT the split path (the baseline arm passes; the margin is just thin
+  at 32 splits' extra partial traffic); (c) the timing suite was run
+  THREE times and poisoned twice by co-processes — the wait_free polling
+  script is the pattern to reuse.
+- **(5) OPEN WORK (updated, impact order):** device-side MoE routing
+  (kills the remaining per-layer router D2H sync — the last host-gap
+  source in the decode loop); the grouped Q6K DOWN blob (the per-slot
+  down chain is now the biggest MoE cost — needs either the q6k kpar8_db
+  grouped port or a Q4K requant of the re-encoded downs, ppl-gated);
+  FIX the mla_out_bufs/silu_bufs unbounded growth (bucket or grow-only
+  per name — the OOM margin); nsys re-attribution of the new state
+  (what falls next — likely the per-slot downs + the shared-expert
+  chain); the m>=2 / serving batch paths for the split FA and grouped
+  MoE (this round is m=1-only, matching v1's single-session scope).
+
+---
+
 **STATUS 2026-12-01c (MLA GPU perf round 2, branch `mla-fast2`: BOTH recorded
 top levers LANDED plus a third found by the post-round nsys — DeepSeek-V2-Lite
 8-chunk ppl wall 164.7 -> 59.7 s (2.86x, same-session A/B), ppl IMPROVED
 7.2963 -> 7.2902 = 0.9998x llama.cpp (gate 1.10, PASS), 0 NaN, deterministic
-across runs; tiny-config GPU-vs-CPU logits held at 7.6e-6 UNCHANGED; engine
+across runs; tiny-config GPU-vs-CPU logits held at 7.629e-6 UNCHANGED; engine
 cutile 274/274, kernels cutile 626+5, laptop workspace 975/0.)**
 
 - **(1) WHAT LANDED (all on `mla-fast2`, merged with main @ ad67d28 clean):**
