@@ -4260,12 +4260,18 @@ impl CutileGpuModel {
         // V2-Lite), the latent norm scratch, and the staging buffers
         // (lazily sized by the forward).
         let mla = config.mla.as_ref().map(|mlax| {
-            let kv_dim_pool = {
+            // must match CutileKvCache::effective_dims (the exact-width
+            // pool; TEMPURA_MLA_PAD_POOL=1 restores the pow2 pool)
+            let kv_dim_pool = if std::env::var("TEMPURA_MLA_PAD_POOL").as_deref()
+                == Ok("1")
+            {
                 let mut pool = 1usize;
                 while pool < mlax.cache_dim() {
                     pool *= 2;
                 }
                 pool
+            } else {
+                mlax.cache_dim()
             };
             MlaGpuState {
                 kv_dim_pool,
