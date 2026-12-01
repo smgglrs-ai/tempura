@@ -1,3 +1,66 @@
+**STATUS 2026-12-01 (hybrid-resident round, branch `hybrid-resident` — the
+gdn-kernel round's recorded lever EXECUTED: the forward_hybrid residual
+stream is DEVICE-RESIDENT across the layer loop AND the qwen35 attention
+sublayers run on GPU; tiny-config + 2-chunk real-model gates green, the
+full A/B timing table + 32-chunk ppl gate in flight — numbers to
+follow in this entry as the free-card windows allow):**
+
+- (1) STAGE 1 — DEVICE-RESIDENT RESIDUAL: `forward_hybrid` restructured
+  (the old body kept whole as `forward_hybrid_host_residual`, the
+  TEMPURA_HOST_RESIDUAL=1 bisect). The embeddings upload ONCE per
+  forward; every residual add (GDN sub, attention sub, FFN down_proj)
+  runs on device via pad_rows_device(h->h_pad) + add_device_scratch on
+  dedicated hybrid scratch maps. The FFN's per-layer down_proj D2H and
+  the GDN round-trips are GONE; the remaining crossings were the 8
+  host-bridged attention layers (D2H+H2D each) + one last-row download
+  (`download_last_row_compact`, a single-row memcpy_dtoh).
+- (2) STAGE 2 — QWEN35 ATTENTION ON GPU (`attn_sublayer_gpu`, the device
+  twin of deltanet_host::attn_sublayer): input RMSNorm -> Q/K/V through
+  the standard GEMM machinery (fused Q+sigmoid-gate width detected per
+  layer — Bonsai's real q_proj is 2*q_dim — with the prism.hadamard fold
+  hooks riding the gemm entry points) -> q bias FOLDED INTO THE SPLIT
+  KERNEL (cutile_qgate_split takes the per-head bias tile;
+  forward_quantized's exact semantics: first q_dim bias entries on the
+  SPLIT q, no gate bias — real Bonsai models carry no attention biases)
+  -> per-head QK-norm (the g4_head_norm pattern) -> PARTIAL rope via the
+  NEW cutile_rope_interleaved_partial (IMROPE: first 64 of 256 head
+  dims, split-half pairing (d, d+32), tail passthrough — one kernel
+  replacing the CPU gather/rope/scatter chain) -> GPU KV append on the
+  hybrid's dedicated CutileKvCache (wrapper-level, RESET at position==0
+  like the standard forward — see bug (4a)) -> paged flash attention
+  (block GQA, matching CpuAttention) -> sigmoid gate
+  (cutile_sigmoid_mul) -> optional attn sub-norm -> o_proj.
+  TEMPURA_NO_ATTN_GPU=1 bisects to the host bridge.
+- (3) NEW KERNELS (all probe-gated vs CPU references on random data,
+  fishtank): cutile_rope_interleaved_partial +
+  CutileRoPE::forward_device_scratch_partial (dedicated-scratch rule:
+  the partial cos/sin tables are rope_half-wide), cutile_qgate_split +
+  qgate_split_device_scratch, cutile_sigmoid_mul +
+  sigmoid_mul_device_scratch. Tiny-config test
+  test_hybrid_attn_gpu_forward_matches_cpu (fused q, biases, qk-norm,
+  partial rope, INTERLEAVED layer order, prefill + m=3 + m=1, also runs
+  the bridge arm under TEMPURA_NO_ATTN_GPU) at ~1e-5.
+- (4) THE THREE BUGS THE LADDER CAUGHT (all real-model-only — the tiny
+  configs have h == h_pad, which hid (b) and (c)):
+  (a) the wrapper never ADVANCED the GPU KV counter after forward_hybrid
+  (append_device_gpu_only writes but does not bump — the gdn round-3
+  bug class on the new path; every continuation attended to only its
+  own tokens); (b) the wrapper-level GPU KV run was never RESET at
+  position==0 — the eval's fresh-session-per-chunk flow leaked every
+  previous chunk's tokens into the next (2-chunk GPU ppl 0.66x CPU,
+  impossibly LOW — the giveaway); (c) the host-bridge arms DOUBLE-PADDED
+  the sublayer output (to_device_flat_padded to [m, h_pad], then
+  pad_rows_device re-read rows at h-stride from the h_pad-strided
+  buffer — every row but the first garbage on Bonsai 2560/4096; stage-1
+  8-chunk ppl 19.67 vs 17.55). Fix: bridge arms upload COMPACT, the
+  residual add pads once.
+- (5) GATES SO FAR: engine cutile suite 274 PASS (incl. the new test);
+  kernels cutile suite 624 PASS; Bonsai 2 4B 2-chunk ppl (stage 2,
+  default) GPU/CPU **1.0001x PASS**, 0 NaN. The 8-chunk staged A/B +
+  the 32-chunk llama.cpp-CUDA gate + the server smoke run as the
+  contended-card windows allow (two other agents on the GPU tonight).
+
+
 **STATUS 2026-11-30d (prefill mma FA — the dominant remaining llama.cpp delta
 CLOSED, branch `prefill-fa`: the paged prefill attention now runs on the
 TENSOR CORES (f16 operands, f32 accumulators — llama.cpp's own
@@ -10,6 +73,7 @@ current host state (+20%; the Nov-28-morning-equivalent reading moves
 0 NaN — the multi-window leg the 2026-11-28 battery lesson demands), and
 the f32 path is BIT-UNTOUCHED (TEMPURA_NO_TC_ATTN=1 bisect reproduces the
 re-baselined fingerprint 170508846785615 EXACTLY at 7311 tok/s).**
+
 
 - **(1) THE KERNEL** — `cutile_flash_attn_heads_paged_tc`
   (kernels/src/cutile_flash_attention.rs): the f32 paged kernel's control
