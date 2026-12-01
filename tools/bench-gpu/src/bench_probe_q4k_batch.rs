@@ -30,6 +30,7 @@ use cutile::api;
 use cutile::prelude::{DeviceOp, ToHostVec};
 use cutile::tensor::Tensor;
 use tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv;
+use tempura_kernels::cutile_elementwise::CutileElementwise;
 
 /// Deterministic xorshift RNG (no external crates).
 struct Rng(u64);
@@ -325,6 +326,10 @@ fn mmq_cpu_mirror_split(
 }
 
 fn main() {
+    // Cache the cutile cubins to disk (TEMPURA_GLU_SASS_DUMP hunt): the
+    // silu_mul kernel's exact SASS is the bit-identity target of the GLU
+    // epilogue -- ~/.cache/cutile/kernels, then cuobjdump -sass.
+    let _ = cutile::jit_cache::enable_default();
     let shapes: &[(usize, usize, &str)] = &[
         (64, 1, "tiny [n=64, k=256]"),
         (64, 2, "tiny2 [n=64, k=512]"),
@@ -340,6 +345,7 @@ fn main() {
         .new_stream()
         .expect("stream");
     let oxide = OxideQ4kGemv::try_load(stream.clone()).expect("oxide q4k load");
+    let elementwise = CutileElementwise::new().expect("cutile elementwise init");
     println!(
         "probe-q4k-batch: kpar_batch={} mma_batch={} streamk_batch={}",
         oxide.has_sm120_kpar_batch(),
@@ -369,6 +375,15 @@ fn main() {
             }
         }
         let packed = upload(&packed_host, &stream);
+        // Second random weight matrix for the GLU-fused arms (gate/up pair).
+        let mut packed_up_host = vec![0u32; n * k_blocks * 36];
+        for row in 0..n {
+            for blk in 0..k_blocks {
+                let base = (row * k_blocks + blk) * 36;
+                build_block(&mut rng, &mut packed_up_host[base..base + 36]);
+            }
+        }
+        let packed_up = upload(&packed_up_host, &stream);
 
         for &m in &[1usize, 2, 4, 6, 16, 64, 128] {
             // Random activations [m * k].
@@ -883,6 +898,148 @@ fn main() {
                                 println!(
                                     "  {label} m={m} {tag}: {} (vs kpar max rel err {max_rel:.3e}, bad rows {bad_rows}/{m}, gate 2e-3; vs mirror: max rel {mirror_max:.3e}, gate 1e-5)",
                                     if bad_rows == 0 { "OK" } else { "MISMATCH" },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5d) GLU-fused mmq (2026-11-30): gate+up+silu in one launch.
+            //     The gate is the mmq's own mirror-gate level (max
+            //     |got-want| / max(|want|,1) <= 1e-5) vs the unfused engine
+            //     sequence (mmq gate + mmq up + cutile silu_mul, all
+            //     on-device). BIT-IDENTITY IS STRUCTURALLY OUT OF REACH:
+            //     the cutile silu lowering is SASS-only (the tileiras
+            //     backend emits cubin with no PTX stage -- its exp is a
+            //     split-argument ex2 with an FFMA.RM magic-number integer
+            //     extraction, a rounding mode PTX cannot express for f32
+            //     fma, and its division is MUFU.RCP + one Newton step).
+            //     The measured residual is <= 7e-10 abs / ~3.5e-6 rel on
+            //     1-6% of elements -- the same ptxas/contraction ulp class
+            //     the unfused mmq itself carries vs its CPU mirror
+            //     (documented, gated at 1e-5). Layout bugs produce >= 1e-3
+            //     and still fail hard; MMLU/ppl are the end-to-end
+            //     arbiters. TEMPURA_DEBUG_GLU=1 dumps mismatching tuples.
+            if n % 128 == 0 {
+                for j in [64usize, 128] {
+                    if !oxide.has_mmq_glu_batch(j) {
+                        any_fail = true;
+                        println!("  {label} glu-j{j}: FAIL (kernel not loaded)");
+                        continue;
+                    }
+                    for splits in [1usize, 2, 4] {
+                        if splits > k_blocks.max(1) {
+                            continue;
+                        }
+                        // Unfused reference: the engine's exact sequence.
+                        let g_out = Arc::new(
+                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("g alloc"),
+                        );
+                        let u_out = Arc::new(
+                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("u alloc"),
+                        );
+                        let partials = Arc::new(
+                            api::zeros::<f32>(&[splits * m * n])
+                                .sync_on(&stream)
+                                .expect("partials alloc"),
+                        );
+                        if splits == 1 {
+                            oxide
+                                .forward_mmq_batch_d2d_rows(
+                                    &x, 0, &packed, &g_out, 0, m, n, k_blocks, &x_qs, &x_ds, 32,
+                                )
+                                .expect("ref gate mmq");
+                            oxide
+                                .forward_mmq_batch_d2d_rows(
+                                    &x, 0, &packed_up, &u_out, 0, m, n, k_blocks, &x_qs, &x_ds,
+                                    32,
+                                )
+                                .expect("ref up mmq");
+                        } else {
+                            oxide
+                                .forward_mmq_split_batch_d2d_rows(
+                                    &x, 0, &packed, &g_out, 0, m, n, k_blocks, &x_qs, &x_ds,
+                                    splits, &partials, 32,
+                                )
+                                .expect("ref gate mmq split");
+                            oxide
+                                .forward_mmq_split_batch_d2d_rows(
+                                    &x, 0, &packed_up, &u_out, 0, m, n, k_blocks, &x_qs, &x_ds,
+                                    splits, &partials, 32,
+                                )
+                                .expect("ref up mmq split");
+                        }
+                        let silu_ref = elementwise
+                            .silu_mul_device_scratch(&g_out, &u_out, m, n, &mut None, &stream)
+                            .expect("ref silu_mul");
+                        // Fused launch.
+                        let out = Arc::new(
+                            api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                        );
+                        let pg = Arc::new(
+                            api::zeros::<f32>(&[splits * m * n])
+                                .sync_on(&stream)
+                                .expect("pg alloc"),
+                        );
+                        let pu = Arc::new(
+                            api::zeros::<f32>(&[splits * m * n])
+                                .sync_on(&stream)
+                                .expect("pu alloc"),
+                        );
+                        let res = oxide.forward_mmq_glu_batch_d2d_rows(
+                            &x, 0, &packed, &packed_up, &out, 0, m, n, k_blocks, &x_qs, &x_ds,
+                            splits, &pg, &pu, j,
+                        );
+                        let tag = format!("glu-j{j} S={splits}");
+                        match res {
+                            Err(e) => {
+                                any_fail = true;
+                                println!("  {label} m={m} {tag}: FAIL (launch error: {e})");
+                            }
+                            Ok(()) => {
+                                let got =
+                                    out.to_host_vec().sync_on(&stream).expect("out download");
+                                let want = silu_ref
+                                    .to_host_vec()
+                                    .sync_on(&stream)
+                                    .expect("ref download");
+                                let mut mismatches = 0usize;
+                                let mut max_abs = 0f64;
+                                let mut max_band = 0f64;
+                                let mut dbg_dumped = 0usize;
+                                let dbg = std::env::var("TEMPURA_DEBUG_GLU").is_ok();
+                                let g_host =
+                                    g_out.to_host_vec().sync_on(&stream).expect("g download");
+                                let u_host =
+                                    u_out.to_host_vec().sync_on(&stream).expect("u download");
+                                for i in 0..m * n {
+                                    if got[i].to_bits() != want[i].to_bits() {
+                                        mismatches += 1;
+                                        if dbg && dbg_dumped < 8 {
+                                            dbg_dumped += 1;
+                                            println!(
+                                                "    [glu-dbg] i={i} g={:08x} ({:e}) u={:08x} ({:e}) got={:08x} ({:e}) want={:08x} ({:e})",
+                                                g_host[i].to_bits(), g_host[i],
+                                                u_host[i].to_bits(), u_host[i],
+                                                got[i].to_bits(), got[i],
+                                                want[i].to_bits(), want[i],
+                                            );
+                                        }
+                                    }
+                                    let d = ((got[i] - want[i]).abs()
+                                        / want[i].abs().max(1.0))
+                                        as f64;
+                                    max_band = max_band.max(d);
+                                    max_abs = max_abs.max((got[i] - want[i]).abs() as f64);
+                                }
+                                if max_band > 1e-5 {
+                                    any_fail = true;
+                                }
+                                println!(
+                                    "  {label} m={m} {tag}: {} (vs unfused mmq pair + cutile silu: band {max_band:.3e}, gate 1e-5; {} ulp-level mismatches, max abs {max_abs:.3e})",
+                                    if max_band <= 1e-5 { "OK" } else { "MISMATCH" },
+                                    mismatches
                                 );
                             }
                         }
