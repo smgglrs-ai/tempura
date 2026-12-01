@@ -1,3 +1,20 @@
+**STATUS 2026-12-01b (aarch64 GPU path UP — same branch `aarch64-port`, dev
+host GB10: the full Rust→CUDA toolchain runs natively on aarch64. cuda-oxide
+`rustc-codegen-cuda` backend built with rust 1.99.1 (the SAME toolchain
+combo `scripts/gpu-remote.sh` uses on x86 — the pinned nightly-2026-04-03
+does NOT compile current cuda-oxide: rustc_public API drift in
+mir-importer), `cargo-oxide` installed, and all four oxide kernels compile
+natively: Q2_0, Q4K (incl. its Lean #[verify] obligations — elan/Lean 4.36
+installed, disjoint_writes PROVED, 3 mir.assert bounds elided), Q6K, and
+e4m3 decode-attn. All four kernel test suites PASS on the GB10 GPU (SM
+121a, PTX JIT) with CPU-reference agreement (Q2 rows kernel bit-identical
+to decode kernel; q4k/q6k max_err 0.0; attn max_diff 1e-7).
+`bench-kernels` (cuTile microbench) runs end-to-end: m>=128 matmuls
+3.2-3.7x vs the scalar-aarch64 CPU path, decode-sized GEMV still cuTile-
+slow as on x86 pre-oxide (the oxide GEMV kernels are the fix — wire them
+into bench-real-model next, needs GGUF weights on the node). CPU side:
+kernels test suite 525/525 GREEN (see previous entry).**
+
 **STATUS 2026-12-01 (aarch64 port round 1 — branch `aarch64-port`, dev host
 GB10 / Cortex-X925+A725 / RHEL 10 / nightly-2026-04-03): the FULL WORKSPACE
 now `cargo check`-compiles on aarch64. Method: non-x86 targets alias the
