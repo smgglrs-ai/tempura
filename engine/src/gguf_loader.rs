@@ -2692,6 +2692,23 @@ impl GgufLoader {
         if let Some(mmap) = self.mmap {
             for (name, &(off, len, dtype)) in &self.mmap_ranges {
                 let key = map_gguf_name(name, arch).unwrap_or_else(|| name.clone());
+                // Diagnostic: mmap tensors whose dtype has no registry
+                // accessor are silently unreachable downstream (the 27B
+                // lm_head hit the gemm zeros fallback this way).
+                // TEMPURA_DEBUG_GGUF=1 lists them at load.
+                if !matches!(
+                    dtype,
+                    GgmlType::TQ1_0
+                        | GgmlType::TL1
+                        | GgmlType::F16
+                        | GgmlType::BF16
+                        | GgmlType::Q4K
+                        | GgmlType::Q6K
+                        | GgmlType::Q2_0
+                ) && std::env::var("TEMPURA_DEBUG_GGUF").is_ok()
+                {
+                    eprintln!("[gguf] {key} (gguf {name}) dtype {dtype:?}: no registry accessor");
+                }
                 match dtype {
                     GgmlType::TQ1_0 | GgmlType::TL1 => {
                         qw.register_mmap_i2s(key, off, len);
