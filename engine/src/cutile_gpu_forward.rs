@@ -13323,7 +13323,8 @@ impl CutileGpuModel {
                             dn_state,
                             &mut sub_out,
                         );
-                        self.to_device_flat_padded(&sub_out, seq_len, h, self.h_pad)
+                        // Compact upload; the residual add below pads once.
+                        self.to_device_flat_padded(&sub_out, seq_len, h, h)
                     };
                     dn_layer_idx += 1;
                     sub
@@ -13354,7 +13355,8 @@ impl CutileGpuModel {
                             session,
                             &mut sub_out,
                         );
-                        self.to_device_flat_padded(&sub_out, seq_len, h, self.h_pad)
+                        // Compact upload; the residual add below pads once.
+                        self.to_device_flat_padded(&sub_out, seq_len, h, h)
                     };
                     attn_layer_idx += 1;
                     sub
