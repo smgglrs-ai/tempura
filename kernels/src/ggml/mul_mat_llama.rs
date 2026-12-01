@@ -77,20 +77,19 @@ use super::GgmlType;
 /// enables the mmla kernel that processes 2 weight rows x 2 activation rows per
 /// call. On x86 this is always 1.
 pub fn nrows_for_type(t: GgmlType) -> usize {
-    // ARM nrows=2 path requires target_feature="neon" + ARM_FEATURE_MATMUL_INT8.
-    // We only target x86_64 here.
-    #[cfg(target_arch = "aarch64")]
+    // ARM nrows=2 path requires target_feature="neon" + ARM_FEATURE_MATMUL_INT8
+    // AND the 2-row mmla kernels -- which are not ported yet. Returning 2 here
+    // without those kernels silently produces zeros (found on GB10/aarch64:
+    // mul_mat_llama_q8_0_roundtrip). Re-enable together with the NEON mmla port.
+    #[cfg(all(target_arch = "aarch64", feature = "arm-mmla"))]
     {
-        use std::arch::is_aarch64_feature_detected;
-        if is_aarch64_feature_detected!("i8mm") {
-            match t {
-                GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q8_0 | GgmlType::Q4K
-                | GgmlType::Q6K => return 2,
-                _ => {}
-            }
-        }
+        let _ = t;
+        unimplemented!("arm-mmla 2-row kernels are not ported yet");
     }
-    let _ = t;
+    #[cfg(all(target_arch = "aarch64", not(feature = "arm-mmla")))]
+    {
+        let _ = t;
+    }
     1
 }
 

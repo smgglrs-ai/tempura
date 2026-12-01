@@ -2520,7 +2520,7 @@ pub fn tl2_gemv_direct_scalar(
 // x quantized activations) from the I2S format directly. DualPipeline tests
 // compare this oracle against the AVX2 TL2 path.
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 

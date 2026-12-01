@@ -2366,7 +2366,7 @@ pub fn gemm_q4k_8x8_scalar(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::super::helpers::f32_to_f16;
     use super::super::quantize::{quantize_row_q8_0, quantize_row_q8_k};

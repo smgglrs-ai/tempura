@@ -249,7 +249,7 @@ pub fn mul_mat_q_scalar(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
 
     #[test]
