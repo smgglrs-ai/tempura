@@ -262,23 +262,10 @@ impl CutileKvCache {
                 // v1 GPU path duplicates the write (V := K); a K-only pool
                 // with V views is the recorded follow-up.
                 if let Some(mla) = &config.mla {
-                    // EXACT cache_dim pool width (576 on V2-Lite): the f32
-                    // paged FA kernel takes D as a plain const generic and
-                    // 576 is a 64 multiple -- the v1 next_pow2 padding
-                    // (576 -> 1024) made every FA launch read 44% dead
-                    // zeros (45% of GPU time, nsys 2026-12-01).  The f16
-                    // operand TC kernel at D=1024 was measured SLOWER
-                    // (193.7 vs 168.7 s / 8 chunks) -- reverted.
-                    // TEMPURA_MLA_PAD_POOL=1 restores the pow2 pool.
-                    let hd = if std::env::var("TEMPURA_MLA_PAD_POOL").as_deref() == Ok("1") {
-                        let mut hd = 1usize;
-                        while hd < mla.cache_dim() {
-                            hd *= 2;
-                        }
-                        hd
-                    } else {
-                        mla.cache_dim()
-                    };
+                    let mut hd = 1usize;
+                    while hd < mla.cache_dim() {
+                        hd *= 2;
+                    }
                     (config.num_layers, hd)
                 } else {
                     (config.num_layers, config.num_kv_heads * config.head_dim)
