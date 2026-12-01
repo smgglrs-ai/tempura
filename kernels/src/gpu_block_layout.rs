@@ -15,18 +15,24 @@ use crate::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES, Q6K_BL
 pub const Q6K_QK: usize = 256;
 pub const Q6K_PACKED_U32S: usize = 53; // 1 (d) + 4 (scales) + 32 (ql) + 16 (qh) = 53
 
-// Q2_0 (PrismML): 2-bit quantized, 128 elements per block, 34 bytes per block
+// Q2_0 (UPSTREAM ggml, the Bonsai 2 format since 2026-11-28): 2-bit
+// quantized, 64 elements per block, 18 bytes per block
 //   [0..2]   d  (f16 scale)
-//   [2..34]  qs (32 bytes = 128 elements x 2 bits, 4 elements per byte)
+//   [2..18]  qs (16 bytes = 64 elements x 2 bits, 4 elements per byte)
 // Dequant: (((qs[i/4] >> (2*(i%4))) & 3) - 1) x d
 // Encoding: q=0->-1, q=1->0, q=2->+1, q=3->+2
+// (The old gen-1 PrismML layout QK=128/34 B is DROPPED -- current
+//  llama.cpp cannot load gen-1 files either.)
 //
-// GPU packed format (9 u32 per block):
+// GPU packed format (5 u32 per block):
 //   u32[0]    = f32 bits of scale (f16 -> f32 at upload time)
-//   u32[1..8] = 8 u32 words of packed 2-bit data (each holds 16 elements)
-pub const Q2_0_QK: usize = 128;
-pub const Q2_0_BLOCK_BYTES: usize = 34; // raw on-disk bytes per block
-pub const Q2_0_PACKED_U32S: usize = 9;  // u32 slots per block in GPU format
+//   u32[1..5] = the 16 raw qs bytes as 4 little-endian u32 words (16
+//               2-bit codes each; element e of the block is bit-pair
+//               e%16 of word e/16 -- identical to the on-disk layout
+//               read as LE u32s, so packing is a byte-copy)
+pub const Q2_0_QK: usize = 64;
+pub const Q2_0_BLOCK_BYTES: usize = 18; // raw on-disk bytes per block
+pub const Q2_0_PACKED_U32S: usize = 5;  // u32 slots per block in GPU format
 
 // Q4_K: 4-bit quantized, 256 elements per block, 144 bytes per block
 //     out[j*64+l]    = d * sc[2*j]   * (qs[j*32+l] & 0xF)  - dmin * m[2*j]
@@ -116,15 +122,15 @@ mod kani_proofs {
 
     // -- Q2_0 block layout and bit-extraction safety ---------------------------
 
-    /// Byte indices accessed during Q2_0 block upload are within the 34-byte block.
+    /// Byte indices accessed during Q2_0 block upload are within the 18-byte block.
     ///
-    /// Upload loop: block[2 + w*4 + b] for w in 0..8, b in 0..4.
-    /// Max index: 2 + 7*4 + 3 = 33. Block size = 34.
+    /// Upload loop: block[2 + w*4 + b] for w in 0..4, b in 0..4.
+    /// Max index: 2 + 3*4 + 3 = 17. Block size = 18.
     #[kani::proof]
     fn q2_0_block_byte_indices_in_bounds() {
         let w: usize = kani::any();
         let b: usize = kani::any();
-        kani::assume(w < 8);
+        kani::assume(w < 4);
         kani::assume(b < 4);
         let idx = 2 + w * 4 + b;
         assert!(idx < Q2_0_BLOCK_BYTES);
@@ -160,11 +166,11 @@ mod kani_proofs {
         assert!(exp != 0xFF);
     }
 
-    /// Packed GPU slot indices: `1 + word` < Q2_0_PACKED_U32S (= 9) for word in 0..8.
+    /// Packed GPU slot indices: `1 + word` < Q2_0_PACKED_U32S (= 5) for word in 0..4.
     #[kani::proof]
     fn q2_0_packed_word_slot_in_bounds() {
         let word: usize = kani::any();
-        kani::assume(word < 8);
+        kani::assume(word < 4);
         let offset_in_block = 1 + word;
         assert!(offset_in_block < Q2_0_PACKED_U32S);
     }

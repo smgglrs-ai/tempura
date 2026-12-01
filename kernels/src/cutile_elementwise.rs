@@ -383,6 +383,45 @@ pub mod kernels {
         }
     }
 
+    /// Norm-mode (adjacent-pair) RoPE over a compact rope-portion tensor
+    /// (MLA): the device twin of `engine/src/mla.rs` `MlaRope::apply`.
+    /// x is flat [num_sh * rope_dim] (num_sh = seq * heads); pair j of
+    /// head sh is (x[2p], x[2p+1]) with p = sh*half + j, rotated by
+    /// (cos, sin) from CALLER-SUPPLIED tables -- the exact llama.cpp
+    /// deepseek2 YaRN chain (corr dims, mscale) cannot be expressed as
+    /// (theta, attn_factor), so the engine computes the tables with the
+    /// same `MlaRope::cos_sin` the CPU reference uses and uploads them
+    /// once per positions slice (cached across layers).
+    ///
+    /// Grid: one [2]-tile program per pair (z.size()/2). The rotation
+    /// arithmetic (x0*c - x1*s, x0*s + x1*c on [1]-tiles) is op-for-op
+    /// the host reference -- BIT-IDENTICAL output.
+    #[cutile::entry()]
+    pub fn cutile_rope_norm(
+        z: &mut Tensor<f32, { [2] }>,
+        x: &Tensor<f32, { [-1] }>,
+        cos_table: &Tensor<f32, { [-1] }>,
+        sin_table: &Tensor<f32, { [-1] }>,
+        heads: i32,
+        half: i32,
+    ) {
+        let pid = program_id(0);
+        let sh = pid / half;
+        let j = pid % half;
+        let t = sh / heads;
+        let c: Tile<f32, { [1] }> = cos_table.partition(shape![1]).load([t * half + j]);
+        let s: Tile<f32, { [1] }> = sin_table.partition(shape![1]).load([t * half + j]);
+        let x0: Tile<f32, { [1] }> = x.partition(shape![1]).load([2 * pid]);
+        let x1: Tile<f32, { [1] }> = x.partition(shape![1]).load([2 * pid + 1]);
+        let o0: Tile<f32, { [1] }> = x0 * c - x1 * s;
+        let o1: Tile<f32, { [1] }> = x0 * s + x1 * c;
+        let idx: Tile<i32, { [2] }> = iota(shape![2]);
+        let zero: i32 = 0;
+        let mask: Tile<bool, { [2] }> = eq_tile(idx, broadcast_scalar(zero, shape![2]));
+        let out: Tile<f32, { [2] }> = select(mask, o0.broadcast(shape![2]), o1.broadcast(shape![2]));
+        z.store(out);
+    }
+
     /// Indexed row gather (MoE): dst row r = src row idx[r].  One program
     /// per (row, C-tile); `width_c` is the row width in C-tiles.  Gathers
     /// the token rows routed to one expert into a compact activation.
@@ -428,6 +467,74 @@ pub mod kernels {
         if r >= 0 {
             let wt: f32 = tile_to_scalar(w.partition(shape![1]).load([t]).reshape(shape![]));
             let add = src.partition(shape![C]).load([r * width_c + c]);
+            dst.store(cur + add * broadcast_scalar(wt, shape![C]));
+        } else {
+            dst.store(cur);
+        }
+    }
+
+    /// Indexed row gather at a global offset (MoE): dst row r = src row
+    /// idx_all[start + r].  Same as [`cutile_gather_rows`] but the index
+    /// vector is the ONE routing-metadata upload (rows sorted by expert,
+    /// `start` = the expert's offset) -- no per-expert H2D.
+    #[cutile::entry()]
+    pub fn cutile_gather_rows_off<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        idx_all: &Tensor<i32, { [-1] }>,
+        start: i32,
+        width_c: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / width_c;
+        let c = pid % width_c;
+        let src_row: i32 = tile_to_scalar(
+            idx_all.partition(shape![1]).load([start + r]).reshape(shape![]),
+        );
+        let t = src.partition(shape![C]).load([src_row * width_c + c]);
+        dst.store(t);
+    }
+
+    /// MoE scatter-accumulate from the selection metadata: for token t,
+    /// dst[t] = acc[t] + w * src[row] where (w, row) is the entry of t's
+    /// top-k selection list matching `expert` (scanned in selection
+    /// order -- a token selects an expert at most once, so at most one
+    /// entry matches).  Same op order as [`cutile_moe_accum`].
+    #[cutile::entry()]
+    pub fn cutile_moe_accum_sel<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        acc: &Tensor<f32, { [-1] }>,
+        src: &Tensor<f32, { [-1] }>,
+        sel_expert: &Tensor<i32, { [-1] }>,
+        sel_weight: &Tensor<f32, { [-1] }>,
+        sel_row: &Tensor<i32, { [-1] }>,
+        expert: i32,
+        n_used: i32,
+        width_c: i32,
+    ) {
+        let pid = program_id(0);
+        let t = pid / width_c;
+        let c = pid % width_c;
+        let mut row: i32 = -1;
+        let mut wt: f32 = 0.0;
+        let mut k: i32 = 0;
+        while k < n_used {
+            let e_k: i32 = tile_to_scalar(
+                sel_expert.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+            );
+            if e_k == expert {
+                wt = tile_to_scalar(
+                    sel_weight.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+                );
+                row = tile_to_scalar(
+                    sel_row.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+                );
+            }
+            k = k + 1;
+        }
+        let cur = acc.partition(shape![C]).load([pid]);
+        if row >= 0 {
+            let add = src.partition(shape![C]).load([row * width_c + c]);
             dst.store(cur + add * broadcast_scalar(wt, shape![C]));
         } else {
             dst.store(cur);
@@ -922,6 +1029,69 @@ pub fn scatter_off_dev(
     Ok(Arc::new(dst_out.unpartition()))
 }
 
+/// Norm-mode (adjacent-pair) RoPE (see `cutile_rope_norm`): rotates the
+/// flat [num_sh * rope_dim] tensor in place into `dst` (reclaimed, same
+/// contract as `gather_off_dev`).  `cos_table`/`sin_table` are
+/// [seq * (rope_dim/2)] -- row t holds the rotation for positions[t]
+/// (the engine builds them with `MlaRope::cos_sin`, cached per positions
+/// slice so ONE upload serves every layer of a forward).
+pub fn rope_norm_dev(
+    x: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    cos_table: &Arc<Tensor<f32>>,
+    sin_table: &Arc<Tensor<f32>>,
+    num_sh: usize,
+    rope_dim: usize,
+    heads: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    let half = rope_dim / 2;
+    if rope_dim % 2 != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "rope_norm_dev: rope_dim {rope_dim} must be even"
+        )));
+    }
+    let n = num_sh * rope_dim;
+    if cos_table.size() != num_sh / heads * half || sin_table.size() != num_sh / heads * half {
+        return Err(KernelError::InvalidConfig(format!(
+            "rope_norm_dev: table size {} != seq*half {}",
+            cos_table.size(),
+            num_sh / heads * half
+        )));
+    }
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n => t,
+        Ok(t) => t
+            .reshape(&[n])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "rope_norm_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let x = x
+        .clone()
+        .reshape(&[x.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([2]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_rope_norm(
+            dst_part,
+            x,
+            cos_table.as_ref(),
+            sin_table.as_ref(),
+            heads as i32,
+            half as i32,
+        )
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
 /// Indexed row gather (see `cutile_gather_rows`): dst [rows * width] rows
 /// gathered by `idx` [rows] out of the [n_tokens * width] src.
 pub fn gather_rows_dev(
@@ -1026,6 +1196,133 @@ pub fn moe_accum_dev(
             src.clone(),
             inv_idx.clone(),
             w.clone(),
+            (width / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Indexed row gather at a global offset (see `cutile_gather_rows_off`):
+/// dst [rows * width] rows gathered from `idx_all[start..start+rows]` out
+/// of the [n_tokens * width] src.  Same reclaim contract as
+/// [`gather_rows_dev`].
+pub fn gather_rows_off_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    idx_all: &Arc<Tensor<i32>>,
+    start: usize,
+    rows: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if width % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "gather_rows_off_dev: width {width} must be a multiple of C={c}"
+        )));
+    }
+    if start + rows > idx_all.size() {
+        return Err(KernelError::InvalidConfig(format!(
+            "gather_rows_off_dev: start {start} + rows {rows} exceeds idx_all {}",
+            idx_all.size()
+        )));
+    }
+    let n_dst = rows * width;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => t
+            .reshape(&[n_dst])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "gather_rows_off_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_gather_rows_off(
+            dst_part,
+            src,
+            idx_all.clone(),
+            start as i32,
+            (width / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// MoE scatter-accumulate from the selection metadata (see
+/// `cutile_moe_accum_sel`): dst [n_tokens * width] = acc + w*src[row]
+/// for the tokens whose top-k list contains `expert`, passthrough
+/// otherwise.  Same reclaim contract as [`moe_accum_dev`].
+pub fn moe_accum_sel_dev(
+    acc: &Arc<Tensor<f32>>,
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    sel_expert: &Arc<Tensor<i32>>,
+    sel_weight: &Arc<Tensor<f32>>,
+    sel_row: &Arc<Tensor<i32>>,
+    expert: usize,
+    n_used: usize,
+    n_tokens: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if width % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_accum_sel_dev: width {width} must be a multiple of C={c}"
+        )));
+    }
+    let n_dst = n_tokens * width;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => {
+            return Err(KernelError::InvalidConfig(format!(
+                "moe_accum_sel_dev: dst holds {} elements, need {n_dst}",
+                t.size()
+            )))
+        }
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "moe_accum_sel_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let acc = acc
+        .clone()
+        .reshape(&[acc.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_moe_accum_sel(
+            dst_part,
+            acc,
+            src,
+            sel_expert.clone(),
+            sel_weight.clone(),
+            sel_row.clone(),
+            expert as i32,
+            n_used as i32,
             (width / c) as i32,
         )
         .generics(vec![c.to_string()])

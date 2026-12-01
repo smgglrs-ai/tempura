@@ -177,6 +177,12 @@ pub struct CutileKvCache {
     /// F16 variant = the p24 f16 serving pool (halved KV density).
     k_device: LayerTensors,
     v_device: LayerTensors,
+    /// MLA K-only latent pool: V is a VIEW of K (the latent row's first
+    /// kv_lora columns are exactly the V content; the attention reads V
+    /// only through that prefix).  When set, `d2d_into_pool` skips the
+    /// duplicate V write (halving the KV append traffic) and
+    /// `paged_attn_inputs` hands out K's tensor as the V view.
+    v_views_k: bool,
     gpu_max_seq_len: usize,
     /// True when `append_device_gpu_only` has been called at least once since the
     /// last `sync_host_from_device`.  Signals that the host mirror is stale for
@@ -313,6 +319,8 @@ impl CutileKvCache {
             stream,
             k_device: LayerTensors::F32(k_device),
             v_device: LayerTensors::F32(v_device),
+            v_views_k: config.mla.is_some()
+                && std::env::var("TEMPURA_NO_KV_KVIEW").as_deref() != Ok("1"),
             f16_stage: None,
             e4m3_stage: None,
             f32_stage: None,
@@ -390,6 +398,8 @@ impl CutileKvCache {
             stream,
             k_device,
             v_device,
+            v_views_k: config.mla.is_some()
+                && std::env::var("TEMPURA_NO_KV_KVIEW").as_deref() != Ok("1"),
             gpu_max_seq_len,
             host_stale: false,
             block_table_dev: None,
@@ -709,8 +719,13 @@ impl CutileKvCache {
             unsafe {
                 cuda_core::memcpy_dtod_async::<f32>(k_dst, k_src, num_elems, &self.stream)
                     .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-                cuda_core::memcpy_dtod_async::<f32>(v_dst, v_src, num_elems, &self.stream)
-                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+                // MLA K-only pool: V is a view of K -- the duplicate V
+                // write is skipped (the attention reads V only through
+                // the latent prefix of the K row).
+                if !self.v_views_k {
+                    cuda_core::memcpy_dtod_async::<f32>(v_dst, v_src, num_elems, &self.stream)
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+                }
             }
             return Ok(());
         }
@@ -740,7 +755,13 @@ impl CutileKvCache {
                         .into(),
                 ),
             };
-            for src in [k_new, v_new] {
+            // MLA K-only pool: V is a view of K -- skip the V cast+copy.
+            let srcs: &[&Arc<Tensor<f32>>] = if self.v_views_k {
+                &[k_new]
+            } else {
+                &[k_new, v_new]
+            };
+            for src in srcs {
                 let cast_src = if pad_needed && src.size() < n_pad {
                     self.padded_cast_src(src, num_elems, n_pad)?
                 } else {
@@ -786,7 +807,13 @@ impl CutileKvCache {
                         .into(),
                 ),
             };
-            for src in [k_new, v_new] {
+            // MLA K-only pool: V is a view of K -- skip the V cast+copy.
+            let srcs: &[&Arc<Tensor<f32>>] = if self.v_views_k {
+                &[k_new]
+            } else {
+                &[k_new, v_new]
+            };
+            for src in srcs {
                 let cast_src = if pad_needed && src.size() < n_pad {
                     self.padded_cast_src(src, num_elems, n_pad)?
                 } else {
@@ -1044,6 +1071,7 @@ impl CutileKvCache {
                 stream: Arc::clone(&self.stream),
                 k_device: self.k_device.share(),
                 v_device: self.v_device.share(),
+                v_views_k: self.v_views_k,
                 gpu_max_seq_len: self.gpu_max_seq_len,
                 host_stale: false,
                 pool: None,
@@ -1180,6 +1208,8 @@ impl CutileKvCache {
                 .product::<usize>(),
         };
         let rows = tensor_elems / head_dim;
+        // MLA K-only pool: V is a view of K (the latent prefix).
+        let v_views_k = self.v_views_k;
         let views = match &self.k_device {
             LayerTensors::F32(_) => PagedAttnViews::F32(
                 self.k_device
@@ -1187,11 +1217,19 @@ impl CutileKvCache {
                     .unwrap()
                     .reshape(&[rows, head_dim])
                     .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
-                self.v_device
-                    .f32_tensor(layer)
-                    .unwrap()
-                    .reshape(&[rows, head_dim])
-                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+                if v_views_k {
+                    self.k_device
+                        .f32_tensor(layer)
+                        .unwrap()
+                        .reshape(&[rows, head_dim])
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                } else {
+                    self.v_device
+                        .f32_tensor(layer)
+                        .unwrap()
+                        .reshape(&[rows, head_dim])
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                },
             ),
             LayerTensors::F16(_) => PagedAttnViews::F16(
                 self.k_device
@@ -1199,11 +1237,19 @@ impl CutileKvCache {
                     .unwrap()
                     .reshape(&[rows, head_dim])
                     .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
-                self.v_device
-                    .f16_tensor(layer)
-                    .unwrap()
-                    .reshape(&[rows, head_dim])
-                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+                if v_views_k {
+                    self.k_device
+                        .f16_tensor(layer)
+                        .unwrap()
+                        .reshape(&[rows, head_dim])
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                } else {
+                    self.v_device
+                        .f16_tensor(layer)
+                        .unwrap()
+                        .reshape(&[rows, head_dim])
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                },
             ),
             LayerTensors::E4M3(_) => PagedAttnViews::E4M3(
                 self.k_device
@@ -1211,11 +1257,19 @@ impl CutileKvCache {
                     .unwrap()
                     .reshape(&[rows, head_dim])
                     .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
-                self.v_device
-                    .e4m3_tensor(layer)
-                    .unwrap()
-                    .reshape(&[rows, head_dim])
-                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+                if v_views_k {
+                    self.k_device
+                        .e4m3_tensor(layer)
+                        .unwrap()
+                        .reshape(&[rows, head_dim])
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                } else {
+                    self.v_device
+                        .e4m3_tensor(layer)
+                        .unwrap()
+                        .reshape(&[rows, head_dim])
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                },
             ),
         };
 

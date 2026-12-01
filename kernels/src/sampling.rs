@@ -363,7 +363,7 @@ impl Sampler for CudaSampler {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::Sampler;
+    use super::{CpuSampler, Sampler};
 
     #[kani::proof]
     fn sampler_top_k_index_in_bounds() {

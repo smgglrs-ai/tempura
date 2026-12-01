@@ -41,15 +41,17 @@ use std::sync::Arc;
 //   q6 = lo | (hi<<4); weight = d x scale[group] x (q6 ??? 32)
 
 // -- Q2_0 block layout constants ----------------------------------------------
-// Q2_0 (PrismML): 2-bit quantized, 128 elements per block, 34 bytes per block
+// Q2_0 (UPSTREAM ggml, the Bonsai 2 format): 2-bit quantized, 64 elements per
+// block, 18 bytes per block
 //   [0..2]   d  (f16 scale)
-//   [2..34]  qs (32 bytes = 128 elements x 2 bits, 4 elements per byte)
+//   [2..18]  qs (16 bytes = 64 elements x 2 bits, 4 elements per byte)
 // Dequant: (((qs[i/4] >> (2*(i%4))) & 3) - 1) x d
 // Encoding: q=0->-1, q=1->0, q=2->+1, q=3->+2
 //
-// GPU packed format (9 u32 per block):
+// GPU packed format (5 u32 per block):
 //   u32[0]    = f32 bits of scale (f16 -> f32 at upload time)
-//   u32[1..8] = 8 u32 words of packed 2-bit data (each holds 16 elements)
+//   u32[1..5] = 4 u32 words of packed 2-bit data (16 elements each; the raw
+//               on-disk qs bytes read as little-endian u32 words)
 
 // -- Q4_K block layout constants ----------------------------------------------
 // Q4_K: 4-bit quantized, 256 elements per block, 144 bytes per block
@@ -79,11 +81,11 @@ pub mod kernels {
 
     /// Q2_0 dequantized GEMV: z[1] = Sigma_k dequant(packed[pid_n, k]) x x[k]
     ///
-    /// Packed layout: [N x K_BLOCKS x 9] u32 (conceptually [N, K_BLOCKS, 9]):
+    /// Packed layout: [N x K_BLOCKS x 5] u32 (conceptually [N, K_BLOCKS, 5]):
     ///   packed[n, blk, 0]    = f32 bits of block scale (converted from f16)
-    ///   packed[n, blk, 1..8] = 8 u32 words of 2-bit weights
-    ///     bits[2i+1 : 2i] of word w = q of element blk*128 + w*16 + i
-    ///     dequant: (q - 1) x scale, q ??? {0,1,2,3} -> values ??? {-1,0,1,2} x scale
+    ///   packed[n, blk, 1..5] = 4 u32 words of 2-bit weights
+    ///     bits[2i+1 : 2i] of word w = q of element blk*64 + w*16 + i
+    ///     dequant: (q - 1) x scale, q in {0,1,2,3} -> values {-1,0,1,2} x scale
     ///
     /// Grid: (N, 1, 1) -- one program per output neuron.
     #[cutile::entry]
@@ -98,15 +100,15 @@ pub mod kernels {
         let mut acc: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
 
         for blk in 0i32..K_BLOCKS {
-            let pack_base = pid_n * K_BLOCKS * 9 + blk * 9;
-            let x_base = blk * 128;
+            let pack_base = pid_n * K_BLOCKS * 5 + blk * 5;
+            let x_base = blk * 64;
 
             // Load block scale stored as f32 bits in the first u32 slot.
             let scale_u32: Tile<u32, { [1] }> = part_p.load([pack_base]);
             let scale: Tile<f32, { [1] }> = bitcast(scale_u32);
 
-            // Process 8 u32 words; each holds 16 2-bit quantised weight values.
-            for word in 0i32..8 {
+            // Process 4 u32 words; each holds 16 2-bit quantised weight values.
+            for word in 0i32..4 {
                 let word_data: Tile<u32, { [1] }> = part_p.load([pack_base + 1 + word]);
                 let x_word_base = x_base + word * 16;
 
@@ -148,7 +150,7 @@ pub mod kernels {
     /// consecutive output tiles via `iter_indices()` and computes one dot product
     /// per iteration, reducing kernel launch overhead by BNx vs. the scalar variant.
     ///
-    /// Packed layout: same as `cutile_q2_0_gemv` -- `[N x K_BLOCKS x 9]` u32.
+    /// Packed layout: same as `cutile_q2_0_gemv` -- `[N x K_BLOCKS x 5]` u32.
     /// Inputs x and packed must be reshaped to rank-2 `[1, K]` / `[1, total]`
     /// at the dispatch level so that `[1, 1]` tile loads are type-consistent
     /// with the `[1, 1]` accumulator.
@@ -171,13 +173,13 @@ pub mod kernels {
             let mut acc: Tile<f32, { [1, 1] }> = broadcast_scalar(0.0_f32, shape![1, 1]);
 
             for blk in 0i32..K_BLOCKS {
-                let pack_base = n * K_BLOCKS * 9 + blk * 9;
-                let x_base = blk * 128;
+                let pack_base = n * K_BLOCKS * 5 + blk * 5;
+                let x_base = blk * 64;
 
                 let scale_u32: Tile<u32, { [1, 1] }> = part_p.load([0, pack_base]);
                 let scale: Tile<f32, { [1, 1] }> = bitcast(scale_u32);
 
-                for word in 0i32..8 {
+                for word in 0i32..4 {
                     let word_data: Tile<u32, { [1, 1] }> =
                         part_p.load([0, pack_base + 1 + word]);
                     let x_word_base = x_base + word * 16;
@@ -1883,7 +1885,7 @@ mod tests {
                 let block = &raw[off..off + Q2_0_BLOCK_BYTES];
                 let scale_bits = u16::from_le_bytes([block[0], block[1]]);
                 packed.push(f16b_to_f32(scale_bits).to_bits());
-                for w in 0..8usize {
+                for w in 0..4usize {
                     let b0 = block[2 + w * 4] as u32;
                     let b1 = block[3 + w * 4] as u32;
                     let b2 = block[4 + w * 4] as u32;
@@ -2157,41 +2159,52 @@ mod tests {
         use cutile::api;
         use cutile::prelude::DeviceOp;
 
-        // Build a 4-output, K=128 Q2_0 GEMV:
-        // Row 0: scale=1.0, all q=2 -> dequant = +1.0
-        // Row 1: scale=2.0, all q=1 -> dequant =  0.0
-        // Row 2: scale=1.0, all q=0 -> dequant = -1.0
-        // Row 3: scale=1.0, all q=3 -> dequant = +2.0
-        let n = 4;
-        let k = Q2_0_QK;
-        let k_blocks = 1;
-        let test_cases: &[(f32, u8, f32)] = &[
-            (1.0, 2, 1.0),  // row 0: scale=1, q=2 -> +1
-            (2.0, 1, 0.0),  // row 1: scale=2, q=1 ->  0
-            (1.0, 0, -1.0), // row 2: scale=1, q=0 -> -1
-            (1.0, 3, 2.0),  // row 3: scale=1, q=3 -> +2
-        ];
+        // RANDOM-data probe (uniform-data tests cannot catch layout bugs):
+        // random 2-bit codes, random f16-exact scales, random activations,
+        // compared against a CPU f32 dequant+dot reference. 8 rows x 6 blocks
+        // (k=384) exercises multiple blocks per row.
+        let n = 8;
+        let k_blocks = 6usize;
+        let k = Q2_0_QK * k_blocks;
 
-        // Activation: all ones -> dot = sum of row weights
-        let x_vals = vec![1.0f32; k];
+        // Simple deterministic LCG (no external deps, stable across hosts).
+        let mut rng_state: u64 = 0x243F_6A88_85A3_08D3;
+        let mut next_u32 = move || {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng_state >> 33) as u32
+        };
 
-        // Build raw Q2_0 bytes and pack.
+        // Build raw Q2_0 bytes and pack. Scales are f16-exact (real GGUF d is
+        // f16; random f32 scales would expose double-rounding that never
+        // occurs in production).
         let mut packed: Vec<u32> = Vec::with_capacity(n * k_blocks * Q2_0_PACKED_U32S);
-        let mut expected: Vec<f32> = Vec::with_capacity(n);
-        for &(d, q_val, elem_val) in test_cases {
-            let block = make_q2_0_block(d, q_val);
-            let scale_bits = u16::from_le_bytes([block[0], block[1]]);
-            let scale_f32 = f16_to_f32(scale_bits);
-            packed.push(scale_f32.to_bits());
-            for w in 0..8usize {
-                let b0 = block[2 + w * 4] as u32;
-                let b1 = block[3 + w * 4] as u32;
-                let b2 = block[4 + w * 4] as u32;
-                let b3 = block[5 + w * 4] as u32;
-                packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        let mut expected = vec![0.0f32; n];
+        let mut abssums = vec![0.0f32; n];
+        let mut x_vals = vec![0.0f32; k];
+        for xv in x_vals.iter_mut() {
+            *xv = (next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        }
+        for row in 0..n {
+            for blk in 0..k_blocks {
+                let d_f16 = f32_to_f16_bits((next_u32() as f32 / u32::MAX as f32) * 0.2 - 0.1);
+                let scale_f32 = f16_to_f32(d_f16);
+                packed.push(scale_f32.to_bits());
+                for w in 0..4usize {
+                    // Random bytes = 4 random 2-bit codes each; the raw LE
+                    // u32 IS the GPU word (element e = bit-pair e%16 of
+                    // word e/16 -- same as the on-disk layout).
+                    let word = next_u32();
+                    packed.push(word);
+                    for bit_pair in 0..16usize {
+                        let q = ((word >> (bit_pair * 2)) & 3) as i32 - 1;
+                        let elem = blk * Q2_0_QK + w * 16 + bit_pair;
+                        expected[row] += q as f32 * scale_f32 * x_vals[elem];
+                        abssums[row] += scale_f32.abs() * x_vals[elem].abs();
+                    }
+                }
             }
-            // Expected: k elements each = elem_val, activation all 1 -> dot = k * elem_val
-            expected.push(k as f32 * elem_val);
         }
 
         // Upload to GPU and dispatch the kernel.
@@ -2220,10 +2233,13 @@ mod tests {
             .sync_on(q2_gemv.stream())
             .expect("download");
 
+        // Tightly-bounded gate (f32 accumulation-order class, not bit-exact
+        // vs the sequential CPU reference): 1e-4 * sum|terms| + 1e-5.
         for (i, (&got, &exp)) in out.iter().zip(expected.iter()).enumerate() {
             assert!(
-                (got - exp).abs() < 1e-2,
-                "row {i}: got {got}, expected {exp}"
+                (got - exp).abs() <= 1e-4 * abssums[i] + 1e-5,
+                "row {i}: got {got}, expected {exp} (abssum {})",
+                abssums[i]
             );
         }
     }
@@ -2259,7 +2275,7 @@ mod tests {
             let scale_bits = u16::from_le_bytes([block[0], block[1]]);
             let scale_f32 = f16_to_f32(scale_bits);
             packed.push(scale_f32.to_bits());
-            for w in 0..8usize {
+            for w in 0..4usize {
                 let b0 = block[2 + w * 4] as u32;
                 let b1 = block[3 + w * 4] as u32;
                 let b2 = block[4 + w * 4] as u32;

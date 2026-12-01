@@ -328,8 +328,27 @@ Ternary-Bonsai-2-4B/27B, ppl-gated vs llama.cpp, see docs/status):
   - `Q1_0 = 41` — companion 1-bit format (not used by Bonsai 2).
   - CPU vec-dot in the ggml registry (`vec_dot_q2_0_q8_0` — two Q8_0
     blocks per Q2_0 block, unit-gated) + typed mmap path. GPU Q2 paths
-    (`cutile_quantized_gemm.rs`, `oxide_q2_gemv_host.rs`) still parse
-    the OLD gen-1 layout — Bonsai 2 GPU support is open work.
+    (`cutile_quantized_gemm.rs`, `oxide_q2_gemv_host.rs`) RETARGETED to
+    the upstream layout (2026-11-30, branch q2-gpu): 5-u32-per-block GPU
+    format (f32 scale + the 16 raw qs bytes as LE u32 words — element e
+    is bit-pair e%16 of word e/16, so packing is a byte-copy); decode
+    GEMV (oxide `q2_0_gemv_decode`, smem-staged x, >48 KB staging
+    opted in via cuFuncSetAttribute) + prefill rows kernel
+    (`q2_0_gemv_rows`: row loop inside the program, x from global with a
+    row-stride param, per-row BIT-IDENTICAL to the decode kernel);
+    maybe_upload_q2 re-enabled (bytes from the TYPED registry — get_q2
+    stays empty for upstream files; TEMPURA_NO_Q2_GPU=1 bisects);
+    forward_hybrid's FFN + lm_head route through gemm_any_d2d_slot so
+    the packed weights dispatch; hd_prepare's signs-key lookup gained
+    the Q2 arm. VALIDATED on Bonsai 2 4B (GPU ppl 14.4465 vs llama
+    14.4448-class = 0.9999x, 32 chunks, 0 NaN) and **27B on GPU**
+    (ppl 10.2715 vs llama.cpp 10.2709 = 1.0001x in-bench, 16 chunks,
+    0 NaN, ~11 GB VRAM on 32 GB, 1044 s/16 chunks with the GPU GDN) —
+    see docs/status 2026-11-30e. The GPU-GDN sublayer's projections
+    route through the same chain (upload_gdn -> try_upload_proj_std;
+    the m=1 gemms through gemm_any_d2d_slot). The m>=2 ragged batch graphs / CUDA
+    decode graphs for Q2 (serving path) remain open work (hybrid
+    serving is v1 single-session eager anyway).
   - **prism.hadamard activation runtime** (`engine/src/hadamard.rs`):
     Bonsai 2 stores every large weight in a blockwise-rotated basis
     (W_f = W·D·H, block 512/1024 Sylvester-Walsh Hadamard + explicit
@@ -359,13 +378,14 @@ cross-check) — Bonsai 2 4B GPU ppl **14.4475 vs llama.cpp CUDA 14.4448
 = 1.0002** (32 chunks, 0 NaN; host-bridged baseline), coherent greedy
 through the OpenAI server. The attention sublayers remain host-bridged.
 v1 scope: single-session, eager, no CUDA-graph/batch/spec paths (guarded
-with asserts); the GPU attention bridge removal, native upstream-Q2_0
-kernels (the 27B needs them — f32 does not fit 32GB), and the 27B
-confirmation are open work. NOTE: forward_hybrid advances the session
-KV counter itself (append_kv writes but does not bump seq_len — the
-round-3 bug) and resets the GPU GDN device state ONCE PER FORWARD at
-position==0 (a per-layer reset wiped earlier layers' conv rolls — the
-gdn-kernel round's bug).
+with asserts); the GPU attention bridge removal remains open work, and
+the native upstream-Q2_0 kernels + the 27B confirmation LANDED
+2026-11-30 (branch q2-gpu — see the PrismML section above; 27B GPU ppl
+10.2715 = 1.0001x llama, ~11 GB VRAM). NOTE: forward_hybrid advances
+the session KV counter itself (append_kv writes but does not bump
+seq_len — the round-3 bug) and resets the GPU GDN device state ONCE PER
+FORWARD at position==0 (a per-layer reset wiped earlier layers' conv
+rolls — the gdn-kernel round's bug).
 The branch also carries the fix for the tied-lm_head fold shadowing (the
 MLA merge broke every Bonsai CPU ppl, 16.70 -> 665904; fixed + validated
 1.00003 vs llama CUDA) and compiles where the bare cherry-pick on main
@@ -447,20 +467,32 @@ does not (2526e85 lacks the hd fields under --features cutile).
       old fused attn_kv_b GGUFs are NOT supported, re-convert).
       GPU (cutile) PATH (2026-11-29c, branch mla-gpu, VALIDATED): the
       latent row zero-padded to the pow2 pool width (576→1024; V := K
-      duplicate write), HOST Norm-mode rope (the cutile rope kernels
-      are split-half/NEOX — a device Norm-mode kernel is open work),
-      per-head k_b absorb / v_b up-projection as small GEMMs (k_b
-      f32-dequanted per head, v_b native-RAW-Q4K blob slices), MQA
-      paged flash attention at mla_kq_scale, and the deepseek MoE with
-      host routing + per-expert gathered GEMMs + race-free
-      scatter-accumulate; the Q8_0 expert down-projections (k=1408, no
-      GPU format) are re-encoded as Q6K with zero-padded K (ceil group
-      scales). GPU-vs-CPU logits unit test at 7.6e-6; ppl 7.2963 vs
-      llama.cpp CUDA 7.2885 = 1.0011 PASS (8 chunks, 0 NaN). Eager
-      only (~13 tok/s end-to-end) — decode graphs / oxide decode-attn /
-      batch fast paths and the K-only latent pool (V views) remain
-      open work
-      GPU/batch/f32 paths: open work (guarded with clear panics)
+      duplicate write), per-head k_b absorb / v_b up-projection as small
+      GEMMs (k_b f32-dequanted per head, v_b native-RAW-Q4K blob
+      slices), MQA paged flash attention at mla_kq_scale, and the
+      deepseek MoE with host routing + per-expert gathered GEMMs +
+      race-free scatter-accumulate; the Q8_0 expert down-projections
+      (k=1408, no GPU format) are re-encoded as Q6K with zero-padded K
+      (ceil group scales). GPU-vs-CPU logits unit test at 7.6e-6; ppl
+      7.2963 vs llama.cpp CUDA 7.2885 = 1.0011 PASS (8 chunks, 0
+      NaN). Eager only (~13 tok/s end-to-end) — decode graphs / oxide
+      decode-attn / batch fast paths remain open work.
+      2026-12-01b (branch mla-fast, merged with main @ cf822e0, ppl
+      HELD 7.2963 on every arm): DEVICE Norm-mode rope
+      (cutile_rope_norm, bit-exact vs MlaRope::apply; bisect
+      TEMPURA_NO_MLA_DEV_ROPE=1), single-upload MoE routing metadata
+      (gather_rows_off + moe_accum_sel, 5 tensors/layer replacing
+      3x64x26 per-expert H2D; TEMPURA_NO_MOE_SEL=1), and the K-only
+      latent pool (V views of K, duplicate append write skipped;
+      TEMPURA_NO_KV_KVIEW=1) — honest verdict: ~4% end-to-end WASHES
+      (176.9 -> 170.5 s/8ch); nsys shows the walls are the f32 paged
+      FA at pool width 1024 (45% of GPU time) and a 3.4M-launch
+      host storm.  NEGATIVES (reverted, do not revisit): the TC
+      attention kernel at D=1024 (slower, JIT pathological at other
+      BR) and the exact-width 576 pool (cutile gather-scatter views
+      are pow2-only).  Recorded levers: two-slice pow2 FA split,
+      batched-across-heads absorb, device-side MoE routing, f16/e4m3
+      latent pools — see docs/status 2026-12-01b.
 - [x] MoE (top-k routing, Qwen-style weight naming)
 - [x] BitNet b1.58 validated end-to-end vs microsoft/bitnet-b1.58-2B-4T-gguf
 
@@ -762,6 +794,42 @@ does not (2526e85 lacks the hd fields under --features cutile).
       and bit-exact kernel checks green) is documented with its
       elimination chain in the status entry -- the prefill fingerprint
       is re-baselined to 170508846785615.
+      2026-12-01 (branch glu-epilogue): the Q4K GLU-FUSED MMQ EPILOGUE
+      LANDED -- `q4k_mmq_glu_batch_sm120_j64/_j128` +
+      `q4k_mmq_glu_split_reduce` (kernels/src/q4k_mmq_batch_sm120_ptx.rs):
+      gate+up of the SAME activation in ONE launch (double-accumulator,
+      both weight regions + ONE shared activation set staged, B
+      fragments/ds loaded once per tile and feeding BOTH mmas, silu(g)*u
+      in the writeback; splits>1 through separate gate/up partials + a
+      fused fixed-order reduce).  Engine: gemm_q4k_prefill_glu_batch
+      (m>16, both weights Q4K n%128==0, wholesale fallback otherwise;
+      TEMPURA_NO_GLU_MMQ=1 bisects; default J=128 S=3).  The GLU
+      output buffer is EXACT-SIZE m*n (realloc on mismatch, the
+      silu_mul discipline — a0a1436): a grow-only buffer silently
+      broke variable-m workloads (down_proj's exact-size gate ->
+      per-call host-dequant at 8.2 s/MMLU-question + wrong-row reads
+      at 58.0% accuracy; constant-m pp128/ppl never exposed it — the
+      MMLU gate caught it); partials keyed at the fixed 128-row cap.
+      MEASURED (exact pp128, same-session baseline 7691): j128 S3
+      8681-8728 (+13%; j64 S2 8185, j128 S1 8219, S2 7976, S4 8373, S5
+      7994), decode unchanged; post-fix a0a1436 in the fast host
+      state: 9860 tok/s pp128 det=OK (new fp 170541132943326), decode
+      216, MMLU 96.8% agreement / GPU 62.4%, pooled ppl 8x512 GPU/
+      llama 0.9996x, sanitizer gate PASS — see docs/status 2026-12-01
+      +(5).  NUMERICS: the GEMM side is bit-clean
+      (j64/j128 produce identical mismatch sets vs the unfused pair);
+      the silu epilogue replicates the cutile op sequence but cutile's
+      silu is a SASS-ONLY lowering (tileiras emits cubin with no PTX
+      stage -- split-argument ex2 with FFMA.RM, unexpressible in PTX;
+      MUFU.RCP+Newton division) so BIT-identity is structurally
+      unreachable; the measured residual is <= 7e-10 abs / ~3.5e-6 rel
+      on 1-6% of elements -- the mmq's own documented ulp/contraction
+      class.  Probe arm 5d in bench-probe-q4k-batch gates it at 1e-5
+      vs the on-device unfused sequence (168 arms, measured max 7e-10).
+      A warp-split J=128 aspect was designed and rejected pre-landing
+      (each half would need the full 128-neuron tile -> 2x accs --
+      probe-confirmed mismatched pairing).  The remaining llama gap:
+      lm_head 0.15, rope 0.09, host ~5%.
       2026-11-18 (kernel-efficiency pass, profile + llama.cpp mmq study in
       docs/status): quantize_q8_1 precomputes the Q8_1 block rowsum into
       the ds word's high bits (llama.cpp's Q8_1 ds layout; all other
