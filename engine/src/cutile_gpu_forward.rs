@@ -13516,12 +13516,12 @@ impl CutileGpuModel {
             Arc<Tensor<i32>>,
             Arc<Tensor<i32>>,
             Arc<Tensor<f32>>,
-        ) = if let Some((se, sw)) = route_sel {
+        ) = if let Some((se, sw)) = route_sel.as_ref() {
             let dummy: Arc<Tensor<i32>> = api::zeros::<i32>(&[1])
                 .sync_on(stream)
                 .expect("MLA GPU: moe meta dummy alloc failed")
                 .into();
-            (dummy.clone(), dummy, se, sw)
+            (dummy.clone(), dummy, se.clone(), sw.clone())
         } else {
             for sel in &selections {
                 for &(ex, _) in sel {

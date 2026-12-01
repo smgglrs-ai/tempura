@@ -548,89 +548,128 @@ pub mod kernels {
     /// the per-layer router D2H sync of the decode loop.
     ///
     /// Grid: [n_used] programs; EVERY program redundantly computes the
-    /// full top-n_used selection (n_used <= 16 sequential tile argmax
-    /// rounds over the [E]-wide score tile -- a few hundred lane-ops)
-    /// and stores ONLY its own slot's (expert, weight) -- plain
-    /// per-program tile stores, no cross-program ordering.
+    /// full top-n_used selection (a scalar scan over the experts per
+    /// round -- n_used x E [1]-tile loads, a few hundred ops) and stores
+    /// ONLY its own slot's (expert, weight). Scores are RECOMPUTED per
+    /// access from the logits (deterministic ops -- identical values).
     ///
-    /// Host-semantics replication:
-    ///   - sigmoid: 1/(1+exp(-l)) per lane (the host formula); softmax:
-    ///     max-reduce, per-lane exp(l-max), SEQUENTIAL ascending sum
-    ///     (the host `exps.iter().sum()` order), per-lane /sum
+    /// Host-semantics replication (all math SCALAR, op-for-op the host
+    /// loop):
+    ///   - sigmoid: 1/(1+exp(-l)); softmax: scalar max fold, scalar
+    ///     sequential ascending sum (the host `exps.iter().sum()` order),
+    ///     per-access e/sum
     ///   - selection key = score + bias[i]; iterative argmax with strict
     ///     > over ascending index = the host stable descending sort's
-    ///     first n_used (ties -> smallest index), knock-out via lane mask
+    ///     first n_used (ties -> smallest index); the selected set is a
+    ///     [E]-wide f32 mask tile (membership via reduce_sum -- the
+    ///     FA-proven f32 reduction; the cutile compiler cannot
+    ///     instantiate reduce_min over i32 tiles)
     ///   - weights = the UNBIASED scores in selection order; wsum
-    ///     accumulated sequentially in selection order (the host
-    ///     `weights.iter().sum()` order)
+    ///     accumulated sequentially (the host `weights.iter().sum()`)
     ///   - weights_norm: w /= wsum when wsum > 0; then w *= routed_scale
     ///
-    /// E must be a power of two (the tile width). exp is the device f32
-    /// exp -- ulp-class differences vs the host libm can flip near-tied
-    /// selections; gated by the kernels unit test + the real-model ppl.
+    /// E must be a power of two (the mask tile width). exp is the device
+    /// f32 exp -- ulp-class differences vs the host libm can flip
+    /// near-tied selections; gated by the kernels unit test + the
+    /// real-model ppl.
     #[cutile::entry()]
     pub fn cutile_moe_route<const E: i32>(
         sel_expert: &mut Tensor<i32, { [1] }>,
         sel_weight: &mut Tensor<f32, { [1] }>,
         logits: &Tensor<f32, { [-1] }>,
         bias: &Tensor<f32, { [-1] }>,
+        n_experts: i32,
         n_used: i32,
         sigmoid_gating: i32,
         weights_norm: i32,
         routed_scale: f32,
     ) {
         let k = program_id(0);
-        let lt: Tile<f32, { [E] }> = logits.partition(shape![E]).load([0]);
-        let bias_t: Tile<f32, { [E] }> = bias.partition(shape![E]).load([0]);
-        let scores: Tile<f32, { [E] }> = if sigmoid_gating != 0 {
-            let one = broadcast_scalar(1.0_f32, shape![E]);
-            let neg_one = broadcast_scalar(-1.0_f32, shape![E]);
-            one / (one + exp(lt * neg_one))
-        } else {
-            // softmax with the host's sequential ascending sum order.
-            let m_t: Tile<f32, { [1] }> = reduce_max(lt, 0);
-            let m: f32 = tile_to_scalar(m_t.reshape(shape![]));
+        let idx: Tile<i32, { [E] }> = iota(shape![E]);
+        let zero_f: Tile<f32, { [E] }> = constant(0.0_f32, shape![E]);
+        let one_f: Tile<f32, { [E] }> = constant(1.0_f32, shape![E]);
+        let mut sel_mask: Tile<f32, { [E] }> = zero_f;
+
+        // Scalar softmax statistics (the host order: max fold, sequential
+        // ascending sum) -- computed once, reused per score access.
+        let mut smax: f32 = -3.4028234663852886e38;
+        let mut ssum: f32 = 0.0;
+        if sigmoid_gating == 0 {
             let mut i: i32 = 0;
-            let mut sum: f32 = 0.0;
-            while i < E {
+            while i < n_experts {
+                let l: f32 = tile_to_scalar(
+                    logits.partition(shape![1]).load([i]).reshape(shape![]),
+                );
+                if l > smax {
+                    smax = l;
+                }
+                i = i + 1;
+            }
+            let mut i: i32 = 0;
+            while i < n_experts {
                 let l: f32 = tile_to_scalar(
                     logits.partition(shape![1]).load([i]).reshape(shape![]),
                 );
                 let e: f32 = tile_to_scalar(
-                    exp(broadcast_scalar(l - m, shape![1])).reshape(shape![]),
+                    exp(broadcast_scalar(l - smax, shape![1])).reshape(shape![]),
                 );
-                sum = sum + e;
+                ssum = ssum + e;
                 i = i + 1;
             }
-            exp(lt - broadcast_scalar(m, shape![E])) / broadcast_scalar(sum, shape![E])
-        };
-        let mut work: Tile<f32, { [E] }> = scores + bias_t;
-        let idx: Tile<i32, { [E] }> = iota(shape![E]);
-        let big_f = constant(1e30_f32, shape![E]);
-        let neg_flt_max = constant(-3.4028234663852886e38_f32, shape![E]);
+        }
+
         let mut wsum: f32 = 0.0;
         let mut my_e: i32 = 0;
         let mut my_w: f32 = 0.0;
         let mut s: i32 = 0;
         while s < n_used {
-            let m_t: Tile<f32, { [1] }> = reduce_max(work, 0);
-            let mb: Tile<f32, { [E] }> = m_t.reshape(shape![1]).broadcast(shape![E]);
-            let eq: Tile<bool, { [E] }> = eq_tile(work, mb);
-            // smallest matching index (the stable-sort tie rule).
-            let cand: Tile<i32, { [E] }> =
-                select(eq, idx, broadcast_scalar(E, shape![E]));
-            let bi_t: Tile<i32, { [1] }> = reduce_min(cand, 0);
-            let bi: i32 = tile_to_scalar(bi_t.reshape(shape![]));
-            let lane_eq: Tile<bool, { [E] }> =
-                eq_tile(idx, broadcast_scalar(bi, shape![E]));
-            let sc_t: Tile<f32, { [1] }> = reduce_min(select(lane_eq, scores, big_f), 0);
-            let sc: f32 = tile_to_scalar(sc_t.reshape(shape![]));
-            wsum = wsum + sc;
-            if s == k {
-                my_e = bi;
-                my_w = sc;
+            let mut best_key: f32 = -3.4028234663852886e38;
+            let mut best_i: i32 = -1;
+            let mut best_sc: f32 = 0.0;
+            let mut i: i32 = 0;
+            while i < n_experts {
+                // membership: is expert i already selected? (f32 mask
+                // reduce -- see the doc comment)
+                let lane_eq: Tile<bool, { [E] }> =
+                    eq_tile(idx, broadcast_scalar(i, shape![E]));
+                let msum: Tile<f32, { [1] }> =
+                    reduce_sum(select(lane_eq, sel_mask, zero_f), 0);
+                let member: f32 = tile_to_scalar(msum.reshape(shape![]));
+                if member < 0.5 {
+                    let l: f32 = tile_to_scalar(
+                        logits.partition(shape![1]).load([i]).reshape(shape![]),
+                    );
+                    let b_i: f32 = tile_to_scalar(
+                        bias.partition(shape![1]).load([i]).reshape(shape![]),
+                    );
+                    let sc: f32 = if sigmoid_gating != 0 {
+                        let e: f32 = tile_to_scalar(
+                            exp(broadcast_scalar(-l, shape![1])).reshape(shape![]),
+                        );
+                        1.0 / (1.0 + e)
+                    } else {
+                        let e: f32 = tile_to_scalar(
+                            exp(broadcast_scalar(l - smax, shape![1])).reshape(shape![]),
+                        );
+                        e / ssum
+                    };
+                    let key: f32 = sc + b_i;
+                    if key > best_key {
+                        best_key = key;
+                        best_i = i;
+                        best_sc = sc;
+                    }
+                }
+                i = i + 1;
             }
-            work = select(lane_eq, neg_flt_max, work);
+            wsum = wsum + best_sc;
+            if s == k {
+                my_e = best_i;
+                my_w = best_sc;
+            }
+            let lane_eq: Tile<bool, { [E] }> =
+                eq_tile(idx, broadcast_scalar(best_i, shape![E]));
+            sel_mask = select(lane_eq, one_f, sel_mask);
             s = s + 1;
         }
         if weights_norm != 0 && wsum > 0.0 {
@@ -1626,6 +1665,7 @@ pub fn moe_route_dev(
             sw_part,
             logits,
             bias,
+            n_experts as i32,
             n_used as i32,
             sigmoid_gating as i32,
             weights_norm as i32,
