@@ -7975,9 +7975,18 @@ impl CutileGpuModel {
         splits = splits.min(dwu.k_blocks);
         let stream = self.matmul.stream();
         // silu output [m, n] compact -- the FFN's post-silu activation.
+        // EXACT-SIZE discipline (silu_mul_device_scratch's): the buffer must
+        // be exactly m*n, not merely >= m*n. The down_proj fast paths gate
+        // on `a.size() == m * k` (gemm_q6k_prefill_mma128), and the f32
+        // fallback derives its row stride from a.size()/m -- a grow-only
+        // buffer makes every smaller-m call after a larger one fall to the
+        // per-call host-dequant GEMM AND read wrong rows through the
+        // garbage stride (found via MMLU's variable-m prompts, 2026-12-01:
+        // 8.2 s/question + 58.0% vs 62.8% -- pp128/ppl's constant m never
+        // exposed it).
         let out = {
             let mut scratch = self.prefill_silu_scratch.borrow_mut();
-            if scratch.as_ref().is_none_or(|t| t.size() < m * n) {
+            if scratch.as_ref().is_none_or(|t| t.size() != m * n) {
                 *scratch = Some(Arc::new(
                     api::zeros::<f32>(&[m * n])
                         .sync_on(stream)
@@ -8012,19 +8021,22 @@ impl CutileGpuModel {
             let res = if splits > 1 {
                 let (pg, pu) = {
                     let mut pool = self.nograph.borrow_mut();
+                    // Keyed at the FIXED 128-row chunk cap (chunks are always
+                    // <= 128 rows): keying at 128.min(m) would allocate one
+                    // partials pair per DISTINCT m on variable-m workloads
+                    // (MMLU: ~100 entries x ~34 MB).
                     let entry = pool
                         .q4k_mmq_glu_partials
-                        .entry((splits, 128.min(m), n))
+                        .entry((splits, 128, n))
                         .or_insert_with(|| {
-                            let rows_max = 128.min(m);
                             (
                                 Arc::new(
-                                    api::zeros::<f32>(&[splits * rows_max * n])
+                                    api::zeros::<f32>(&[splits * 128 * n])
                                         .sync_on(stream)
                                         .expect("glu pg alloc"),
                                 ),
                                 Arc::new(
-                                    api::zeros::<f32>(&[splits * rows_max * n])
+                                    api::zeros::<f32>(&[splits * 128 * n])
                                         .sync_on(stream)
                                         .expect("glu pu alloc"),
                                 ),
@@ -8042,17 +8054,16 @@ impl CutileGpuModel {
                 let (pg, pu) = {
                     let mut pool = self.nograph.borrow_mut();
                     pool.q4k_mmq_glu_partials
-                        .entry((1, 128.min(m), n))
+                        .entry((1, 128, n))
                         .or_insert_with(|| {
-                            let rows_max = 128.min(m);
                             (
                                 Arc::new(
-                                    api::zeros::<f32>(&[rows_max * n])
+                                    api::zeros::<f32>(&[128 * n])
                                         .sync_on(stream)
                                         .expect("glu pg alloc"),
                                 ),
                                 Arc::new(
-                                    api::zeros::<f32>(&[rows_max * n])
+                                    api::zeros::<f32>(&[128 * n])
                                         .sync_on(stream)
                                         .expect("glu pu alloc"),
                                 ),
