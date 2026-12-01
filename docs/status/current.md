@@ -1,3 +1,98 @@
+**STATUS 2026-12-01c (MLA GPU perf round 2, branch `mla-fast2`: BOTH recorded
+top levers LANDED plus a third found by the post-round nsys — DeepSeek-V2-Lite
+8-chunk ppl wall 164.7 -> 59.7 s (2.86x, same-session A/B), ppl IMPROVED
+7.2963 -> 7.2902 = 0.9998x llama.cpp (gate 1.10, PASS), 0 NaN, deterministic
+across runs; tiny-config GPU-vs-CPU logits held at 7.6e-6 UNCHANGED; engine
+cutile 274/274, kernels cutile 626+5, laptop workspace 975/0.)**
+
+- **(1) WHAT LANDED (all on `mla-fast2`, merged with main @ ad67d28 clean):**
+  - **Batched-across-heads absorb + v_b** (`kernels/src/cutile_mla.rs`,
+    `cutile_mla_absorb`/`cutile_mla_vproj`): ONE launch per layer per op for
+    ALL heads, reading q_nope/attn-latent STRIDED out of their producers and
+    writing the compact q_lat/attn_out directly — the per-head chain
+    (2*n_heads tiny GEMMs + 4*n_heads gather/scatters + the mla_gemm private-
+    buffer D2D copies per layer) is GONE. Access pattern: the `gdn_norm_z` /
+    `cutile_gather_off` convention — every tensor typed at a pow2 tile width
+    (BK=64), arbitrary sparse row indices through GatherScatterViews (the
+    tile width always equals the typed width; narrower-tile-over-wider-tensor
+    semantics are NOT relied on). k_b is the whole f32-dequanted blob; v_b
+    f32-dequanted (Q4K-sourced when the typed registry misses it) — the v_b
+    numerics class changes from native-Q4K-GEMM to f32-GEMM, ppl-gated
+    (0.9998x, fine). Whole-blob f32 uploads live in MlaGpuState
+    (kb_blobs/vb_blobs) alongside the per-head weights.
+    `TEMPURA_NO_MLA_BATCH=1` bisects to the per-head chain.
+  - **The two-slice pow2 FA split, FUSED** (`cutile_flash_attn_heads_paged_mla`
+    <BR, BC, KL, RD>): the recorded lever, but with the QK partials summed
+    IN-REGISTERS BEFORE the softmax — qk = mma(q_lat, k_lat^T) +
+    mma(q_rope, k_rope^T) — so NO cross-slice softmax combine pass exists
+    (mathematically exact; no max/sum-rescale merge needed) and the softmax
+    stays single-pass. The pool is viewed at KL width (latent, which is also
+    V — V:=K) and RD width (roped) — the 576->1024 zero padding is never
+    read, V and the output are read/written at kv_lora width only, the
+    garbage columns beyond kv_lora are dropped by construction. Q arrives as
+    two compact tensors (q_lat from the batched absorb; q_pe_rot IS q_rope —
+    the per-head q_pe scatter disappeared entirely). No softcap/window (MLA
+    uses neither). Control flow/masking/prefetch copied from the f32 paged
+    kernel. NUMERICS: the QK reduction order changes (512-mma + 64-mma vs
+    the 1024-mma tree) — ulp-class, gated by the tiny-config test (UNCHANGED
+    at 7.629e-6!) and ppl. The pow2-view-blocked 576 pool from the mla-fast
+    negative round is moot: no tile ever exceeds KL=512 in width.
+  - **m=1 f32 GEMV fix (found by the post-batching nsys)**: `gemm_d2d` ran
+    m=1 f32 GEMMs through `cutile_gemm_b_transposed` — the BM=64 mma with
+    ONE valid row (the documented BM=1 scalar-fallback class). The MLA
+    router + dense-layer down GEMMs measured ~240 us EACH, 13,770 launches
+    = 38% of GPU time (the #1 kernel after the first two levers landed).
+    `g4_gemm_ple`'s m=1 f32 arm now routes through the coalesced/strided
+    GEMV kernels (input-contract-guarded: `a.size() == dw.k_pad`, else the
+    old path) — measured ~5 us/launch afterwards (~48x per-launch).
+    Drive-by fix: the coalesced-GEMV debug asserts checked BK=512 while the
+    kernel's own fallback handles 128-divisible k_pad (fired on the
+    tiny-config decode path, k_pad=256 — a latent assert bug, production
+    gated on %128 already).
+- **(2) THE TIMING TABLE** (fishtank, DeepSeek-V2-Lite Q4_K_M, WikiText-2
+  8 chunks = 2040 tokens, TEMPURA_PPL_NO_CPU=1, all in the same free-GPU
+  window; every arm ppl-gated, 0 NaN):
+
+  | arm | ppl (vs llama 7.2916) | time |
+  |---|---|---|
+  | ALL OFF (v1 state, NO_MLA_BATCH=1) | 7.2963 = 1.0006x | 164.7 s |
+  | + batched absorb/vproj + split FA | 7.2921 = 1.0001x | 76.4 s |
+  | + m=1 f32 GEMV fix (branch default) | **7.2902 = 0.9998x** | **59.7 s** |
+
+  2.86x end-to-end. (A later re-run under GPU contention with the hybrid
+  agent reproduced ppl 7.2902 EXACTLY — deterministic — at 259 s wall;
+  the timing table numbers are the free-window ones.)
+- **(3) THE NEW nsys ATTRIBUTION** (2 chunks, post-all-fixes, free window
+  for the kernel table): `cutile_flash_attn_heads_paged_mla` = 57% of GPU
+  time (13,770 = 27 layers x 510 decode steps, avg 280 us — the m=1 decode
+  FA attends over the growing kv at BR=4 with 1 valid row); q4k_gemv
+  kpar8 = 13% (234k per-expert decode GEMVs); q6k kpar8 = 7%; vproj 4% /
+  absorb 1% (7-20 us per launch — the former 36% wall is now noise);
+  `cutile_gemv_coalesced` = 1% (68 ms total; the fixed router chain);
+  `cutile_gemm_b_transposed` GONE from the table (was 38%). The host-gap
+  storm shrank with it (76.4 -> 59.7 s came almost entirely from the GEMV
+  fix).
+- **(4) VALIDATION LADDER:** kernels cutile unit tests (absorb m=13/m=1,
+  vproj, FA-MLA vs CPU references incl. block-table indirection + causal
+  boundary, random data — the standing rule) 4/4 PASS on first GPU run;
+  engine cutile 274/274 (tiny-config MLA GPU-vs-CPU logits 7.629e-6
+  UNCHANGED, argmax identical — the absorb/vproj f32-GEMM and QK-split
+  classes are inside the same ULP envelope on that config); laptop
+  workspace 975/0; the real gate V2-Lite 8-chunk ppl PASS at 0.9998x with
+  0 NaN; greedy server smoke coherent ("The capital of France is Paris.",
+  matching the v1 smoke).
+- **(5) OPEN WORK (updated, impact order):** the m=1 DECODE path is now the
+  wall — the FA at BR=4 with 1 valid row (57%) and the per-expert MoE GEMV
+  chain (234k launches; 13% GPU + the remaining host gaps): a decode-
+  specialized FA (BR=1 FFMA variant or the m=1 CUDA graph with the latent
+  pool), device-side MoE routing (kills the router D2H sync per MoE layer
+  per decode step), and a batched/grouped per-expert GEMV are the levers.
+  The absorb/v_b batched kernels at prefill m>1 could take larger BM/BN
+  (currently 16/64/64, unswept). f16/e4m3 latent pools and the serving
+  batch/graph paths for MLA remain as before.
+
+---
+
 **STATUS 2026-12-01b (MLA GPU perf round, branch `mla-fast`: the three
 recorded follow-ups LANDED quality-neutral — device Norm-mode rope,
 single-upload MoE routing metadata, K-only latent pool — but the honest
