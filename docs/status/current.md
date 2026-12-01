@@ -68,6 +68,12 @@ round's starting point, engine cutile 275/275, server smoke coherent):**
       INVISIBLE to cargo's fingerprinting — touch kernels/build.rs).
       NOTE: main's own checkout still has the stale PTX file — anyone
       building there must rebuild it (scripts/gpu-remote.sh oxide).
+      ROOT-CAUSE FIX LANDED (466eac6): kernels/build.rs now REBUILDS a
+      cached oxide binary when src/main.rs/Cargo.toml is newer (the
+      exists()-only check was the hole — rerun-if-changed re-ran the
+      script, which then extracted the stale gen-1 PTX from the old
+      binary). Applies to all three extracted crates; decode-attn's
+      tracked PTX was already same-commit clean.
   (ii) FFN rank/slot: the Q2 rows kernel + f32/mxfp4 prefill paths
        return rank-2 where the branch's silu_mul/pad_rows consumers
        are rank-1 (the sigmoid_mul discipline, a1bb674) — the ffn
