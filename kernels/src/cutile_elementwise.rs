@@ -492,7 +492,7 @@ pub mod kernels {
                     sel_row.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
                 );
             }
-            k += 1;
+            k = k + 1;
         }
         let cur = acc.partition(shape![C]).load([pid]);
         if row >= 0 {
