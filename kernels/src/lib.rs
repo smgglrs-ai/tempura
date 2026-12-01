@@ -25,6 +25,8 @@ pub mod cutile_flash_attention;
 #[cfg(feature = "cutile")]
 pub mod cutile_matmul;
 #[cfg(feature = "cutile")]
+pub mod cutile_mla;
+#[cfg(feature = "cutile")]
 pub mod cutile_matmul_host;
 #[cfg(feature = "cutile")]
 pub mod cutile_paged_gather;

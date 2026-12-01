@@ -99,6 +99,10 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   - `cutile_deltanet.rs`: GPU GDN op chain (gates/conv1d+hist/post-conv/
     ROW-PARALLEL recurrence/norm+z) — the device twin of
     engine/src/deltanet_host.rs, probe-gated vs the CPU reference.
+  - `cutile_mla.rs`: batched MLA kernels — the all-heads k_b absorb /
+    v_b up-projection (one launch per layer per op, strided typed-width
+    gather views) and the FUSED two-slice paged flash attention
+    (QK partials summed pre-softmax, latent-only V/out).
     folded weights) — log2(B) butterfly stage kernels, bit-equal to the CPU
     reference (probe-gated; fishtank-only, needs the CUDA toolkit).
   - `turboquant.rs`: KV-cache compression. `moe.rs`, `guided.rs`,
@@ -499,6 +503,23 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       are pow2-only).  Recorded levers: two-slice pow2 FA split,
       batched-across-heads absorb, device-side MoE routing, f16/e4m3
       latent pools — see docs/status 2026-12-01b.
+      2026-12-01c (branch mla-fast2, merged with main @ ad67d28): the
+      two recorded top levers LANDED plus one found post-round —
+      `kernels/src/cutile_mla.rs` BATCHES the k_b absorb and v_b
+      up-projection across heads (ONE launch per layer per op, strided
+      reads via typed-width gather views, whole-blob f32 weights in
+      MlaGpuState; TEMPURA_NO_MLA_BATCH=1 bisects), the FA is the
+      FUSED two-slice split `cutile_flash_attn_heads_paged_mla`
+      <BR,BC,KL,RD> (QK partials summed in-registers PRE-softmax — no
+      combine pass; V/out at kv_lora width; the 576->1024 padding
+      never read), and m=1 f32 GEMMs route through the GEMV kernels
+      (the router + dense-down ran the BM=64 mma with 1 valid row —
+      13,770 x ~240us = 38% of GPU time, now ~5us each).
+      DeepSeek-V2-Lite 8-chunk wall 164.7 -> 59.7 s (2.86x same-session
+      A/B), ppl IMPROVED 7.2963 -> 7.2902 = 0.9998x llama (0 NaN,
+      deterministic); tiny-config logits held at 7.6e-6.  Remaining
+      walls (nsys): the m=1 decode FA at BR=4 (57%) + the per-expert
+      MoE GEMV chain — see docs/status 2026-12-01c.
 - [x] MoE (top-k routing, Qwen-style weight naming)
 - [x] BitNet b1.58 validated end-to-end vs microsoft/bitnet-b1.58-2B-4T-gguf
 

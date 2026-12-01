@@ -796,6 +796,17 @@ struct MlaGpuState {
     /// Rope outputs: k_pe [seq, rope_dim] and q_pe [seq, heads, rope_dim].
     rope_z_k: RefCell<Option<Arc<Tensor<f32>>>>,
     rope_z_q: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Batched-absorb k_b blobs (the [n_heads, kv_lora, nope] f32
+    /// dequant, flat) keyed by the plain weight name -- the single-launch
+    /// `cutile_mla_absorb` input (TEMPURA_NO_MLA_BATCH=1 bisects off).
+    kb_blobs: RefCell<HashMap<String, Arc<Tensor<f32>>>>,
+    /// Batched v_b blobs ([n_heads, v_head, kv_lora] f32 dequant, flat)
+    /// -- the single-launch `cutile_mla_vproj` input.
+    vb_blobs: RefCell<HashMap<String, Arc<Tensor<f32>>>>,
+    /// Absorbed q staging [seq*n_heads, kv_lora] (batched arm).
+    q_lat_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Split-width FA output staging [seq*n_heads, kv_lora] (batched arm).
+    fa_out_buf: RefCell<Option<Arc<Tensor<f32>>>>,
 }
 
 pub struct CutileGpuModel {
@@ -3423,6 +3434,10 @@ impl CutileGpuModel {
         // and the norm set grows q/k head-norms, the PLE block, and the
         // V-norm ones weights. No MXFP4 tiling (the correctness-first
         // route; the exact prefill GEMMs stay Q4K/Q6K).
+        // Full-blob f32 uploads for the batched MLA absorb/v_b kernels
+        // (collected in the MLA upload branch, applied to MlaGpuState
+        // after the state is built).
+        let mut mla_blobs: Vec<(u8, String, Vec<f32>)> = Vec::new();
         if let Some(g4x) = config.gemma4.clone() {
             let ones = |n: usize| vec![1.0f32; n];
             for layer in 0..config.num_layers {
@@ -3582,6 +3597,8 @@ impl CutileGpuModel {
                                 nope_d,
                             ));
                         }
+                        // The whole-blob f32 twin for the batched absorb.
+                        mla_blobs.push((0, kb_name.clone(), w));
                     }
                     None => {
                         return Err(tempura_kernels::KernelError::InvalidConfig(format!(
@@ -3593,8 +3610,28 @@ impl CutileGpuModel {
                 // v_b per head: native Q4_K blob slices (per head
                 // [v_head][kv_lora], k=kv_lora QK4K-divisible on
                 // V2-Lite) when the blob is Q4K; f32 fallback otherwise.
+                // The batched vproj kernel additionally gets the whole
+                // f32-dequanted blob (typed registry, Q4K registry, or
+                // native f32 -- whichever serves it).
                 let vb_name = format!("{p}.self_attn.v_b_proj.weight");
-                if let Some(bytes) = qw.get_q4k(&vb_name) {
+                let vb_q4k = qw.get_q4k(&vb_name).map(|b| b.to_vec());
+                let vb_f32: Option<Vec<f32>> =
+                    if let Some((dtype, bytes)) = qw.get_typed(&vb_name) {
+                        Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                            dtype,
+                            bytes,
+                            n_heads * v_head_d * kv_lora,
+                        ))
+                    } else if let Some(bytes) = &vb_q4k {
+                        Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                            tempura_kernels::ggml::GgmlType::Q4K,
+                            bytes,
+                            n_heads * v_head_d * kv_lora,
+                        ))
+                    } else {
+                        qw.get_f32(&vb_name).map(|w| w.to_vec())
+                    };
+                if let Some(bytes) = &vb_q4k {
                     let hb = bytes.len() / n_heads;
                     for hd in 0..n_heads {
                         pend_q4k.push((
@@ -3604,34 +3641,23 @@ impl CutileGpuModel {
                             kv_lora,
                         ));
                     }
-                } else {
-                    let vb_f32: Option<Vec<f32>> =
-                        if let Some((dtype, bytes)) = qw.get_typed(&vb_name) {
-                            Some(tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                                dtype,
-                                bytes,
-                                n_heads * v_head_d * kv_lora,
-                            ))
-                        } else {
-                            qw.get_f32(&vb_name).map(|w| w.to_vec())
-                        };
-                    match vb_f32 {
-                        Some(w) => {
-                            let hb = w.len() / n_heads;
-                            for hd in 0..n_heads {
-                                pend_f32.push((
-                                    format!("{vb_name}.h{hd}"),
-                                    w[hd * hb..(hd + 1) * hb].to_vec(),
-                                    v_head_d,
-                                    kv_lora,
-                                ));
-                            }
-                        }
-                        None => {
-                            return Err(tempura_kernels::KernelError::InvalidConfig(format!(
-                                "MLA upload: {vb_name} not found"
-                            )));
-                        }
+                } else if let Some(w) = &vb_f32 {
+                    let hb = w.len() / n_heads;
+                    for hd in 0..n_heads {
+                        pend_f32.push((
+                            format!("{vb_name}.h{hd}"),
+                            w[hd * hb..(hd + 1) * hb].to_vec(),
+                            v_head_d,
+                            kv_lora,
+                        ));
+                    }
+                }
+                match vb_f32 {
+                    Some(w) => mla_blobs.push((1, vb_name.clone(), w)),
+                    None => {
+                        return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                            "MLA upload: {vb_name} not found"
+                        )));
                     }
                 }
 
@@ -4515,8 +4541,31 @@ impl CutileGpuModel {
                 rope_pos_key: RefCell::new(Vec::new()),
                 rope_z_k: RefCell::new(None),
                 rope_z_q: RefCell::new(None),
+                kb_blobs: RefCell::new(HashMap::new()),
+                vb_blobs: RefCell::new(HashMap::new()),
+                q_lat_buf: RefCell::new(None),
+                fa_out_buf: RefCell::new(None),
             }
         });
+
+        // The batched absorb/v_b kernels' whole-blob f32 weights.
+        if let Some(ms) = mla.as_ref() {
+            for (kind, name, w) in mla_blobs {
+                let tensor: Arc<Tensor<f32>> =
+                    api::copy_host_vec_to_device(&Arc::new(w))
+                        .sync_on(matmul.stream())
+                        .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                            e.to_string(),
+                        ))?
+                        .into();
+                let mut bufs = if kind == 0 {
+                    ms.kb_blobs.borrow_mut()
+                } else {
+                    ms.vb_blobs.borrow_mut()
+                };
+                bufs.insert(name, tensor);
+            }
+        }
 
         let model = Self {
             config: config.clone(),
@@ -11384,7 +11433,26 @@ impl CutileGpuModel {
         if m > 1 {
             return self.gemm_any_d2d_slot(a, name, m, SLOT_GATE);
         }
-        if self.device_weights.contains_key(name) {
+        // m == 1 f32: the GEMV kernels, NOT gemm_d2d's BM=64 mma -- the
+        // mma runs 1 valid row in a [64, BN] tile (the documented BM=1
+        // scalar-fallback class; the MLA router + dense-down GEMMs
+        // measured ~240us EACH through it in the mla-fast2 nsys, 38% of
+        // GPU time at 13,770 launches). The input contract matches
+        // mla_gemm_in/g4_gemm_in's m=1 [1, k_pad]; non-conforming
+        // inputs keep the old (slow but correct) mma path.
+        if let Some(dw) = self.device_weights.get(name) {
+            if a.size() == dw.k_pad {
+                if dw.k_pad % 128 == 0 {
+                    return self
+                        .matmul
+                        .forward_gemv_coalesced_d2d(a, &dw.tensor, dw.n, dw.k_pad)
+                        .expect("g4_gemm_ple: f32 m=1 coalesced GEMV failed");
+                }
+                return self
+                    .matmul
+                    .forward_gemv_device_to_device(a, &dw.tensor, dw.n, dw.k_pad)
+                    .expect("g4_gemm_ple: f32 m=1 GEMV failed");
+            }
             return self.gemm_d2d(a, name, 1);
         }
         if self.device_weights_q4k.contains_key(name) {
@@ -12215,11 +12283,46 @@ impl CutileGpuModel {
             };
             let q_pe_rot = apply_rope(&Self::mla_flat(&q_pe), n_heads, &ms.rope_z_q);
 
-            // -- per-head absorb + q_attn assembly [seq, n_heads, pool_d] -----
-            let mut q_attn = self.mla_take_buf(&ms.q_attn_buf, seq_len * n_heads * pool_d);
-            self.mla_zero(&q_attn, seq_len * n_heads * pool_d);
+            // -- absorb: batched (ONE launch for all heads) or per-head -----
+            // The batched arm (default) replaces 2*n_heads GEMMs +
+            // 4*n_heads gather/scatters per layer with ONE
+            // cutile_mla_absorb launch writing the compact
+            // [seq*n_heads, kv_lora] q_lat; TEMPURA_NO_MLA_BATCH=1
+            // bisects back to the per-head chain.
             let kb_name = format!("{p}.self_attn.k_b_proj.weight");
-            for hd in 0..n_heads {
+            let vb_name = format!("{p}.self_attn.v_b_proj.weight");
+            let batched = std::env::var("TEMPURA_NO_MLA_BATCH").as_deref() != Ok("1")
+                && ms.kb_blobs.borrow().contains_key(&kb_name)
+                && ms.vb_blobs.borrow().contains_key(&vb_name);
+            let q_lat: Option<Arc<Tensor<f32>>> = if batched {
+                let kb_blob = ms.kb_blobs.borrow().get(&kb_name).cloned().unwrap();
+                let buf = self.mla_take_buf(&ms.q_lat_buf, seq_len * n_heads * kv_lora);
+                let out = tempura_kernels::cutile_mla::mla_absorb_dev(
+                    &q_full,
+                    &kb_blob,
+                    buf,
+                    seq_len,
+                    n_heads,
+                    q_head_d,
+                    nope_d,
+                    kv_lora,
+                    stream,
+                )
+                .expect("MLA GPU: batched absorb failed");
+                *ms.q_lat_buf.borrow_mut() = Some(out.clone());
+                if mla_trace && layer == 0 {
+                    self.nan_report("mla L0 q_lat", &out);
+                }
+                Some(out)
+            } else {
+                None
+            };
+            let mut q_attn = self.mla_take_buf(&ms.q_attn_buf, seq_len * n_heads * pool_d);
+            if !batched {
+                self.mla_zero(&q_attn, seq_len * n_heads * pool_d);
+            }
+            // (zero iterations on the batched arm -- q_attn unused there)
+            for hd in (0..n_heads).filter(|_| !batched) {
                 // q_nope for head hd: [seq, nope_d] strided out of q_full.
                 let q_nope = {
                     let buf = self.mla_take_buf(&ms.lat_buf, seq_len * nope_d);
@@ -12324,16 +12427,22 @@ impl CutileGpuModel {
                         .copy_from_slice(&k_pad_h[t * pool_d..t * pool_d + cache_d]);
                 }
                 dump("k_rows", &k_rows);
-                let q_attn_h = self.download_device_tensor(&Self::mla_flat(&q_attn));
-                let mut q_abs = vec![0.0f32; seq_len * n_heads * cache_d];
-                for t in 0..seq_len {
-                    for hd in 0..n_heads {
-                        let src = (t * n_heads + hd) * pool_d;
-                        let dst = (t * n_heads + hd) * cache_d;
-                        q_abs[dst..dst + cache_d]
-                            .copy_from_slice(&q_attn_h[src..src + cache_d]);
+                let q_abs: Vec<f32> = if batched {
+                    // q_lat is already the compact [seq*nh, kv_lora] form.
+                    self.download_device_tensor(q_lat.as_ref().unwrap())
+                } else {
+                    let q_attn_h = self.download_device_tensor(&Self::mla_flat(&q_attn));
+                    let mut q = vec![0.0f32; seq_len * n_heads * cache_d];
+                    for t in 0..seq_len {
+                        for hd in 0..n_heads {
+                            let src = (t * n_heads + hd) * pool_d;
+                            let dst = (t * n_heads + hd) * cache_d;
+                            q[dst..dst + cache_d]
+                                .copy_from_slice(&q_attn_h[src..src + cache_d]);
+                        }
                     }
-                }
+                    q
+                };
                 dump("q_abs", &q_abs);
                 eprintln!("[MLA GPU DUMP] layer 0 written to /tmp/mla-dump-*.gpu.bin");
             }
@@ -12353,32 +12462,83 @@ impl CutileGpuModel {
                 .paged_attn_inputs(layer, pool_d, kv_len)
                 .expect("MLA GPU: paged_attn_inputs failed");
             let attn_flat = match views {
-                crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => self
-                    .flash_attn
-                    .prefill_attention_device_paged(
-                        &q_attn,
-                        &k_pool,
-                        &v_pool,
-                        &block_table,
-                        &kv_len_dev,
-                        seq_len,
-                        kv_len,
-                        n_heads,
-                        1,
-                        pool_d,
-                        attn_scale,
-                        stream,
-                        &mut self.prefill_attn_scratch.borrow_mut(),
-                        None,
-                    )
-                    .expect("MLA GPU: paged attention failed"),
+                crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => {
+                    if batched {
+                        // The split-width FA: QK = q_lat.k_lat + q_rope.k_rope
+                        // (partials summed pre-softmax), V and output at
+                        // kv_lora width -- the 576->1024 zero padding is
+                        // never read. q_pe_rot IS the q_rope tensor
+                        // ([seq*n_heads, rope_d] flat).
+                        let buf =
+                            self.mla_take_buf(&ms.fa_out_buf, seq_len * n_heads * kv_lora);
+                        let out = tempura_kernels::cutile_mla::flash_attn_mla_dev(
+                            q_lat.as_ref().unwrap(),
+                            &Self::mla_flat(&q_pe_rot),
+                            &k_pool,
+                            &block_table,
+                            &kv_len_dev,
+                            buf,
+                            seq_len,
+                            kv_len,
+                            n_heads,
+                            kv_lora,
+                            rope_d,
+                            pool_d,
+                            attn_scale,
+                            stream,
+                        )
+                        .expect("MLA GPU: split-width paged attention failed");
+                        *ms.fa_out_buf.borrow_mut() = Some(out.clone());
+                        out
+                    } else {
+                        self.flash_attn
+                            .prefill_attention_device_paged(
+                                &q_attn,
+                                &k_pool,
+                                &v_pool,
+                                &block_table,
+                                &kv_len_dev,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                1,
+                                pool_d,
+                                attn_scale,
+                                stream,
+                                &mut self.prefill_attn_scratch.borrow_mut(),
+                                None,
+                            )
+                            .expect("MLA GPU: paged attention failed")
+                    }
+                }
                 _ => panic!("MLA GPU: non-f32 KV pool"),
             };
 
-            // -- per-head v_b up-projection -> attn_out [seq, vo_dim] ---------
+            // -- v_b up-projection -> attn_out [seq, vo_dim] ------------------
+            // (batched: ONE cutile_mla_vproj launch for all heads, reading
+            // the split-width FA's [seq*n_heads, kv_lora] latent output
+            // strided and writing attn_out directly)
             let mut attn_out = self.mla_take_buf(&ms.attn_out_buf, seq_len * vo_dim);
-            let vb_name = format!("{p}.self_attn.v_b_proj.weight");
-            for hd in 0..n_heads {
+            if batched {
+                let vb_blob = ms.vb_blobs.borrow().get(&vb_name).cloned().unwrap();
+                let out = tempura_kernels::cutile_mla::mla_vproj_dev(
+                    &attn_flat,
+                    &vb_blob,
+                    attn_out,
+                    seq_len,
+                    n_heads,
+                    kv_lora,
+                    v_head_d,
+                    stream,
+                )
+                .expect("MLA GPU: batched v_b up-projection failed");
+                *ms.attn_out_buf.borrow_mut() = Some(out.clone());
+                attn_out = out;
+                if mla_trace && layer == 0 {
+                    self.nan_report("mla L0 attn_out (batched)", &attn_out);
+                }
+            } else {
+                for hd in 0..n_heads {
                 let lat = {
                     let buf = self.mla_take_buf(&ms.lat_buf, seq_len * kv_lora);
                     let buf = tempura_kernels::cutile_elementwise::gather_off_dev(
@@ -12417,15 +12577,17 @@ impl CutileGpuModel {
                     stream,
                 )
                 .expect("MLA GPU: v_b scatter failed");
+                }
+                *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
             }
-            *ms.attn_out_buf.borrow_mut() = Some(attn_out.clone());
             let attn_out = attn_out.clone();
             if std::env::var("TEMPURA_MLA_DUMP").is_ok() && layer == 0 {
                 let attn_h = self.download_device_tensor(&Self::mla_flat(&attn_flat));
                 let mut attn_latent = vec![0.0f32; seq_len * n_heads * kv_lora];
+                let src_stride = if batched { kv_lora } else { pool_d };
                 for t in 0..seq_len {
                     for hd in 0..n_heads {
-                        let src = (t * n_heads + hd) * pool_d;
+                        let src = (t * n_heads + hd) * src_stride;
                         let dst = (t * n_heads + hd) * kv_lora;
                         attn_latent[dst..dst + kv_lora]
                             .copy_from_slice(&attn_h[src..src + kv_lora]);
