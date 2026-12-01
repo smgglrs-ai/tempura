@@ -13,8 +13,9 @@ TEMPURA_NO_MOE_GROUPED=1 bisects).  8-chunk ppl gate PASS on every arm
 (ratios 0.9965-0.9975 vs the 1.10 gate, 0 NaN, nll bit-stable across
 runs AND across GPU contention); kernels cutile mla 6/6 + probe-q4k-batch
 PASS with the new moe arm bit-identical (both x_row_stride modes); engine
-cutile 274/274.  TIMING: measured under heavy hybrid-agent contention —
-see the table + the honest caveat in (2).)**
+cutile 274/274; laptop workspace 975/0; greedy server smoke coherent
+ ("The capital of France is Paris.").  Same-window clean timing:
+ 100.4 -> 76.1 s (1.32x) — see the table.)**
 
 - **(1) WHAT LANDED (all on `mla-fast3`, main @ 5f7ff0d + 8 commits):**
   - **Split-KV decode FA** (`kernels/src/cutile_mla.rs`): the m=1 fused
@@ -70,21 +71,30 @@ see the table + the honest caveat in (2).)**
     deterministic).  ~45 launches/layer -> ~25; the 12 gate/up GEMV
     launches become 2 with 6x the CTAs.
 - **(2) THE TIMING TABLE** (fishtank, DeepSeek-V2-Lite Q4_K_M, WikiText-2
-  8 chunks, TEMPURA_PPL_NO_CPU=1): the ppl gates below ran in a clean
-  GPU window; the WALL times ran under heavy hybrid-agent contention
-  (two 9-20 GB co-processes; the 2026-12-01b entry documents the same
-  class of interference at 259 s vs 170 s) — the RELATIVE ordering is
-  trustworthy, the absolute walls are not:
+  8 chunks, TEMPURA_PPL_NO_CPU=1; walls are the WHOLE bench invocation
+  incl. the ~26 s model load, measured BACK-TO-BACK in one free-GPU
+  window at 23:44-23:49 — the earlier timing attempts were poisoned by
+  9-25 GB hybrid-agent co-processes (the 2026-12-01b entry documents
+  the same interference class); every arm's nll was BIT-IDENTICAL across
+  the clean, contended, and re-run windows):
 
   | arm | ppl ratio (gate 1.10) | nll | wall |
   |---|---|---|---|
-  | baseline (SPLITS=1, NO_MOE_GROUPED) | 0.9970 PASS | 3460.9570 | (contended) |
-  | + FA split (SPLITS=16) | 0.9965 PASS | 3459.2735 | (contended) |
-  | + grouped MoE | 0.9973 PASS | 3461.5287 | 86.0 s |
-  | + BOTH (default) | 0.9975 PASS | 3461.1602 | 81.3 s |
-  | BOTH SPLITS=8 | 0.9967 PASS | — | (contended) |
+  | baseline (SPLITS=1, NO_MOE_GROUPED) | 0.9970 PASS | 3460.9570 | 100.4 s |
+  | + FA split (SPLITS=16) | 0.9965 PASS | 3459.2735 | 92.9 s |
+  | + grouped MoE | 0.9973 PASS | 3461.5287 | 83.7 s |
+  | + BOTH (default) | 0.9975 PASS | 3461.1602 | **76.1 s** |
+  | BOTH SPLITS=8 | 0.9967 PASS | 3461.0231 | 78.5 s* |
 
-  Every nll is BIT-STABLE across re-runs and contention (deterministic).
+  (*a lighter-contention window; SPLITS=16 stays the auto default.)
+  End-to-end 1.32x same-window.  NOTE the honest attribution inversion:
+  the grouped MoE bought MORE wall (-16.7 s) than the FA split (-7.5 s)
+  despite the FA being 57% of GPU TIME — the wall is host-gap-bound,
+  and the MoE grouping removes ~20 launches/layer of host work while
+  the FA split only shortens an already-latency-bound kernel.  The
+  absolute baseline is NOT comparable to the morning's 59.7 s record
+  (the documented fishtank host-state shift + the load-time inclusion);
+  the same-window A/B is the number that stands.
 - **(3) VALIDATION LADDER:** kernels cutile mla 6/6 (the two new split
   tests: prefill-shaped seq 13 / kv 20 / S=3 with an EMPTY split tail +
   decode-shaped seq 1 / kv 100 / S=8, both vs the CPU FA reference at
@@ -94,8 +104,10 @@ see the table + the honest caveat in (2).)**
   experts, so the grouped ARM itself is validated by the real-model ppl
   gate + the probe, not the tiny-config test); the real gate
   DeepSeek-V2-Lite 8-chunk ppl PASS at 0.9965-0.9975 with 0 NaN on
-  every arm; determinism: BOTH-arm nll identical across two runs and
-  across contention.
+  every arm; determinism: BOTH-arm nll identical across three runs and
+  across contention; laptop workspace 975/0; greedy server smoke
+  coherent through the OpenAI server ("The capital of France is
+  Paris." / "The largest planet in the solar system is Jupiter.").
 - **(4) NEGATIVES / NEAR-MISSES:** (a) duplicating the blobs next to
   the per-expert tensors OOMs (see (1)) — the borrow_raw_parts views are
   the load-bearing fix; (b) SPLITS=32 completed all 8 chunks then OOM'd
