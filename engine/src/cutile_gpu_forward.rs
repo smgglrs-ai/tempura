@@ -807,6 +807,14 @@ struct MlaGpuState {
     q_lat_buf: RefCell<Option<Arc<Tensor<f32>>>>,
     /// Split-width FA output staging [seq*n_heads, kv_lora] (batched arm).
     fa_out_buf: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Split-KV decode FA partials (flash-decoding): m/l sized
+    /// splits*seq_pad*n_heads, acc that x kv_lora -- constant while the
+    /// split count is fixed, so the buffers are reclaimed via cells.
+    fa_m_parts: RefCell<Option<Arc<Tensor<f32>>>>,
+    fa_l_parts: RefCell<Option<Arc<Tensor<f32>>>>,
+    fa_acc_parts: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// The split count the partial buffers are sized for (0 = unset).
+    fa_splits: Cell<usize>,
 }
 
 pub struct CutileGpuModel {
@@ -4333,6 +4341,10 @@ impl CutileGpuModel {
                 vb_blobs: RefCell::new(HashMap::new()),
                 q_lat_buf: RefCell::new(None),
                 fa_out_buf: RefCell::new(None),
+                fa_m_parts: RefCell::new(None),
+                fa_l_parts: RefCell::new(None),
+                fa_acc_parts: RefCell::new(None),
+                fa_splits: Cell::new(0),
             }
         });
 
@@ -12174,25 +12186,82 @@ impl CutileGpuModel {
                         // kv_lora width -- the 576->1024 zero padding is
                         // never read. q_pe_rot IS the q_rope tensor
                         // ([seq*n_heads, rope_d] flat).
+                        //
+                        // DECODE (seq_len <= BR, one q tile) routes through
+                        // the SPLIT-KV variant (flash-decoding): the fused
+                        // kernel's m=1 launch ran n_heads CTAs on 170 SMs --
+                        // grid-starved, 57% of GPU time at 280 us avg (nsys
+                        // 2026-12-01c). Splits multiply the grid; the
+                        // partial buffers are size-stable (seq_pad is
+                        // constant on this arm). TEMPURA_MLA_FA_SPLITS
+                        // overrides the auto count; =1 bisects back to the
+                        // fused kernel bit-identically.
+                        let fa_br = tempura_kernels::cutile_mla::MLA_FA_BR;
+                        let auto_splits = (tempura_kernels::cutile_mla::MLA_FA_DEC_CTA_TARGET
+                            / n_heads)
+                            .clamp(1, 32);
+                        let splits: usize = if seq_len <= fa_br {
+                            std::env::var("TEMPURA_MLA_FA_SPLITS")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .filter(|&s| s >= 1)
+                                .unwrap_or(auto_splits)
+                        } else {
+                            1
+                        };
                         let buf =
                             self.mla_take_buf(&ms.fa_out_buf, seq_len * n_heads * kv_lora);
-                        let out = tempura_kernels::cutile_mla::flash_attn_mla_dev(
-                            q_lat.as_ref().unwrap(),
-                            &Self::mla_flat(&q_pe_rot),
-                            &k_pool,
-                            &block_table,
-                            &kv_len_dev,
-                            buf,
-                            seq_len,
-                            kv_len,
-                            n_heads,
-                            kv_lora,
-                            rope_d,
-                            pool_d,
-                            attn_scale,
-                            stream,
-                        )
-                        .expect("MLA GPU: split-width paged attention failed");
+                        let out = if splits > 1 {
+                            let seq_pad = seq_len.div_ceil(fa_br) * fa_br;
+                            let r_total = seq_pad * n_heads;
+                            let want = splits * r_total;
+                            let mp = self.mla_take_buf(&ms.fa_m_parts, want);
+                            let lp = self.mla_take_buf(&ms.fa_l_parts, want);
+                            let ap = self.mla_take_buf(&ms.fa_acc_parts, want * kv_lora);
+                            let out = tempura_kernels::cutile_mla::flash_attn_mla_split_dev(
+                                q_lat.as_ref().unwrap(),
+                                &Self::mla_flat(&q_pe_rot),
+                                &k_pool,
+                                &block_table,
+                                &kv_len_dev,
+                                buf,
+                                mp.clone(),
+                                lp.clone(),
+                                ap.clone(),
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                kv_lora,
+                                rope_d,
+                                pool_d,
+                                attn_scale,
+                                splits,
+                                stream,
+                            )
+                            .expect("MLA GPU: split paged attention failed");
+                            *ms.fa_m_parts.borrow_mut() = Some(mp);
+                            *ms.fa_l_parts.borrow_mut() = Some(lp);
+                            *ms.fa_acc_parts.borrow_mut() = Some(ap);
+                            out
+                        } else {
+                            tempura_kernels::cutile_mla::flash_attn_mla_dev(
+                                q_lat.as_ref().unwrap(),
+                                &Self::mla_flat(&q_pe_rot),
+                                &k_pool,
+                                &block_table,
+                                &kv_len_dev,
+                                buf,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                kv_lora,
+                                rope_d,
+                                pool_d,
+                                attn_scale,
+                                stream,
+                            )
+                            .expect("MLA GPU: split-width paged attention failed")
+                        };
                         *ms.fa_out_buf.borrow_mut() = Some(out.clone());
                         out
                     } else {
