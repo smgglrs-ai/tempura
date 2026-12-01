@@ -6352,6 +6352,18 @@ impl CutileGpuModel {
             Some(d) => d,
             None => {
                 let stream = self.matmul.stream();
+                // Divergence hunter: a miss here silently zeroes the GEMM
+                // (the 27B lm_head round). TEMPURA_DEBUG_GEMV lists which
+                // maps hold the name.
+                if std::env::var("TEMPURA_DEBUG_GEMV").is_ok() {
+                    eprintln!(
+                        "[gemv] {weight_name} m={m}: f32 MISS (q4k={} q6k={} q2={} mxfp4={})",
+                        self.device_weights_q4k.contains_key(weight_name),
+                        self.device_weights_q6k.contains_key(weight_name),
+                        self.device_weights_q2.contains_key(weight_name),
+                        self.device_weights_mxfp4_tiled.contains_key(weight_name),
+                    );
+                }
                 return Arc::new(
                     api::zeros::<f32>(&[m, 1])
                         .sync_on(stream)
