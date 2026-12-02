@@ -7690,6 +7690,23 @@ impl CutileGpuModel {
             return x;
         };
         let cols = bias.size();
+        // gemm_f32_m1_named parks its output in a NAME-keyed pool; drop
+        // that reference when it aliases x so the try_unwrap below can
+        // reclaim (the same lifecycle note as the slot pool below). The
+        // biased tensor is re-parked after the in-place apply.
+        let mut wname_park: Option<String> = None;
+        {
+            let wname = if let Some(stem) = bias_name.strip_suffix(".bias") {
+                format!("{stem}.weight")
+            } else {
+                bias_name.to_string()
+            };
+            let mut bufs = self.hybrid_gemv_bufs.borrow_mut();
+            if bufs.get(&wname).map(|p| Arc::ptr_eq(p, &x)).unwrap_or(false) {
+                bufs.remove(&wname);
+                wname_park = Some(wname);
+            }
+        }
         // Take the pool's reference so x is uniquely owned.
         let mut pooled = self.scratch.borrow_mut()[slot].take();
         // The slot-pool lifecycle (decode GEMVs) writes the projection into
@@ -7742,6 +7759,10 @@ impl CutileGpuModel {
                 let mut pool = self.scratch.borrow_mut();
                 if pool[slot].is_none() {
                     pool[slot] = Some(arc.clone());
+                }
+                drop(pool);
+                if let Some(w) = wname_park {
+                    self.hybrid_gemv_bufs.borrow_mut().insert(w, arc.clone());
                 }
                 arc
             }
