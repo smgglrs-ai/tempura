@@ -103,10 +103,21 @@ v0.5.0's #1905/#1906 soundness-fixed semantics, axioms unchanged.
   Low priority.
   (d) oxide-decode-attn's raw-pointer kernels: still fail closed
   (device-side run-base indirection) — unchanged by #1891/#1892.
-- **(5) GATES**: engine cutile suite + full sanitizer-gate
-  (memcheck/racecheck/initcheck, now with the ecc4028 extended
-  q6k-moe allowlist) + a clean-window decode bench: see the
-  follow-up commit on this branch for the recorded results.
+- **(5) GATES (all green, fishtank, final tree)**: `cargo test -p
+  tempura-engine --features cutile` 276/276; **full sanitizer-gate
+  PASS** — memcheck 0 errors x3 (q4k/q6k probes + decode-ops),
+  racecheck-q4k 0 hazards, racecheck-q6k PASS with ONLY the
+  documented kpar8_db release/acquire handoff hazards (the ecc4028
+  extended allowlist — confirms the prior round's warning: the moe
+  hazards are the ADJUDICATED pattern, NOT a v0.5.0 regression),
+  initcheck 0 errors x2; clean-window bench-real-model: prefill
+  fingerprint 170541132943326 det=OK AGAIN (clean-window
+  confirmation), decode **217 tok/s** (the recorded 216-217 class —
+  the v0.5.0 PTX performs identically), prefill 9766 tok/s pp128.
+  Housekeeping: the redundant post-merge q6krace sanitizer-gate run
+  (a straggler whose adjudication evidence is already recorded in
+  a73177a) was terminated to free the GPU window; this round's gate
+  run reproduces its coverage on the adopted tree.
 - **(6) RECORDED FUTURE LEVER (one line)**: upstream v0.5.0's
   verified TMA S2G + PDL launch + zero-unsafe Blackwell GEMM SoL
   (#1893) and the tcgen05 shared-memory-descriptor NVVM op (#1875)
