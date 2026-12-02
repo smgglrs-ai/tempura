@@ -14170,6 +14170,7 @@ impl CutileGpuModel {
             return None;
         }
         let cu_exec = unsafe { cu_exec_uninit.assume_init() };
+        eprintln!("[mla_graph] decode graph captured ({} layers)", cfg.num_layers);
         let rc_up = unsafe { cuda_core::sys::cuGraphUpload(cu_exec, cu_stream) };
         if rc_up != 0 {
             eprintln!("[mla_graph] cuGraphUpload rc={rc_up} (continuing; first launch uploads)");
