@@ -372,7 +372,7 @@ impl MoeRoutePtx {
         let caps = crate::gpu_capabilities::GpuCapabilities::query(
             stream.context().device().cu_device(),
         );
-        if caps.cc() < MIN_CC {
+        if (caps.cc() as i32) < MIN_CC {
             eprintln!("moe-route-ptx: cc {} < sm_120, skipping", caps.cc());
             return None;
         }
