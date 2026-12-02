@@ -1,3 +1,102 @@
+**STATUS 2026-12-02e (branch `lean-argmax`: the two #1891/#1892 oxadopt
+ports — greedy_argmax SWAPPED TO THE LEAN-VERIFIED KERNEL (fingerprint
+gate held EXACTLY), the kpar8_db twin PROVEN + bitwise-oracle-gated
+(NOT swapped — follow-up round), and the scoped-atomics handoff
+recorded as a precise grammar boundary.)**
+
+- **(1) greedy_argmax — LAUNCH SWAP LANDED** (the §4(a) port,
+  `tools/oxide-argmax`, new standalone oxide crate): the decode-path
+  greedy argmax over f32 logits (was a hand-written sm_120 PTX string
+  in kernels/src/greedy_argmax.rs) is now the Rust-level oxide kernel
+  `greedy_argmax_u64` — #1891's argmax_rows control flow (block-strided
+  8-element multi-read loop, u64 guard math, SharedArray<u64,8> warp
+  partials + linear scan) + #1892's verified `.gpu`-scoped atomicMax
+  (`DeviceAtomicU64::fetch_max`) for the cross-CTA combine. Semantics
+  identical by construction (packed (key<<32)|idx integer max is
+  associative/commutative/idempotent; the tie-break lives in the packed
+  idx). Proved: no_oob_idx (out, logits, partials), no_data_race (out,
+  partials), uniform_barriers, 5 elided bounds; axioms exactly
+  [propext, Classical.choice, Quot.sound], 0 sorryAx (laptop lake +
+  fishtank `cargo oxide build` "[lean-verifier] Verified kernel
+  greedy_argmax_u64 ... bounds elided: 5"). The emitted PTX has ZERO
+  trap instructions. ABI: slice params (out {ptr,len}, logits {ptr,len},
+  n) — the host wrapper branches on which module it loaded;
+  TEMPURA_NO_VERIFIED_ARGMAX=1 bisects to the old PTX (kept in-tree).
+  GATES (fishtank, worktree tempura-lean-argmax): the crate harness
+  oracle-exact + deterministic x2 at n in {1..128256} incl. all-ties
+  (high-idx wins) / all-negative / needle; **bench-real-model
+  fingerprints held EXACTLY on BOTH arms** — decode bits_sum
+  203820431232949 and prefill 170541132943326 det=OK nan=0/0 identical
+  verified-vs-PTX (the argmax outputs are the token stream: same token
+  ids by construction), decode 216/217 tok/s, prefill 9748/9757 (the
+  standing class). kernels/build.rs builds/extracts the crate under the
+  oxide-gemv feature (empty-file fallback otherwise);
+  scripts/gpu-remote.sh oxide + PTX re-copy include it.
+- **(2) q6k_gemv_kpar8_db_verified — PROVEN TWIN, NOT SWAPPED**
+  (`tools/oxide-gemv-q6k`, the §4(b) port): the kpar8_db GEMV
+  re-expressed in the #[verify] grammar. BIT-IDENTICAL numerics by
+  construction — the full 8-step register-exchange consume (fma via
+  `f32::mul_add`, the explicit fused op the dialect guarantees),
+  dual-block order (A = warp_id+16k then A+8), 5-step xor butterfly,
+  lane-0 partials + thread-0 sequential sum from +0.0, 53-u32 native
+  format, warp-shuffle gather with the PTX's exact masked indices.
+  Proved (laptop lake + fishtank inline, **30 bounds elided**):
+  no_oob_idx (out, x, packed — INCLUDING the nonlinear
+  `packed.len() >= n*k_blocks*53` bound), no_data_race (out, PARTS),
+  uniform_barriers. Fishtank harness: **bitwise vs an exact-order CPU
+  oracle** at k_blocks in {16,17,5,23} (B-skip + partial warps),
+  random scales/ql/qh, f16-exact d. TWO numerics-neutral restructures
+  were required (see authoring rules 8-9): a CTA-UNIFORM K-loop trip
+  count (n_pairs, guarded bodies — the warp-dependent loop exit broke
+  uniform_barriers) and a BARRIER-ORDERED final handoff. REMAINING for
+  a production swap (the lean-swap8 ladder): tempura host-wrapper
+  wiring + probe arm vs the PTX kernel on the same device data +
+  decode tok/s A/B (the barrier handoff costs warps 1-7 an early-exit)
+  + racecheck allowlist re-audit. The PTX kernel stays the production
+  route until then.
+- **(3) THE SCOPED-ATOMICS BOUNDARY (the honest negative, precisely
+  located).** The PRIZE target — proving the kpar8_db
+  red.release.cta/ld.acquire.cta handoff itself via #1892 atomics and
+  retiring the racecheck allowlist — is NOT expressible in the current
+  grammar. Evidence chain (all on generated-module copies, decide
+  probes): with the faithful poll (BlockAtomicU32 release/acquire, or
+  plain smem — ATOMICS DO NOT EXEMPT), `checkUniformBarriersWith`
+  evaluates FALSE at conjunct c8 — the COUNTER and PARTS accesses are
+  `exposedSharedReadBlocks` with EMPTY `sharedInitDominators`, because
+  the model's only recognized write->read ORDERING edges are CTA
+  barriers and mbarrier completion (`sharedInitDominators`:
+  directWriters / writers / syncsAfterWrite / mbarReady — no
+  release/acquire). The kpar8_db landing therefore proves
+  no_data_race for the BARRIER-ordered equivalent (values and sum
+  order bit-identical), NOT for the poll. RECORDED FOLLOW-UPS: (a) an
+  mbarrier arrive/wait handoff (cuda_device `ManagedBarrier` — the
+  model's recognized alternative) could restore the barrier-free
+  early-exit AND be provable — untested this round; (b) upstream
+  grammar extension: teach sharedInitDominators the release/acquire
+  edge. The racecheck allowlist entry STAYS (the production PTX
+  kernel is unchanged).
+- **(4) AUTHORING RULES 7-9** (kernels/AGENTS.md, each cost a debug
+  round): (7) `cargo oxide lean-export` rc=0 is NOT the gate — the
+  exporter emits `mir_refl_rhs` for CFG certificates UNCONDITIONALLY;
+  a kernel with a genuinely-false uniform_barriers check still
+  lean-exports cleanly and only fails at lake (with a confusing
+  "declaration type mismatch"). ALWAYS run the lake step; localize
+  failures by decide-probing the check's conjuncts on a defs-only copy
+  (c3 = barrier guards .tr, c8 = exposed shared reads). (8)
+  warp-divergent loop exits before a sync_threads break
+  uniform_barriers — restructure to CTA-uniform trip counts with
+  guarded bodies. (9) release/acquire polls cannot order shared
+  memory in the model (see (3)). Also learned: `f32::mul_add` is the
+  explicit fused op (fma.rn.f32-exact, unaffected by the
+  CUDA_OXIDE_NO_FMA contraction switch) — the bit-identity tool for
+  fp ports; macro_rules! inside the kernel expands pre-MIR and is
+  export-safe (the 8-step consume is one macro, invoked twice).
+- **(5) SANITIZER-GATE** for the argmax swap: running on fishtank at
+  branch tip (memcheck x3 + racecheck/initcheck on the probes);
+  result recorded below before merge.  Full battery at branch tip:
+  engine cutile tests + the probe arms re-run at merge time if main
+  moved.
+
 **STATUS 2026-12-02d (branch `oxadopt-v2`: cuda-oxide v0.5.0 ADOPTION
 ROUND COMPLETE — the deferred round recovered from the prior
 OOM-killed attempt (its fishtank backend build + PTX rebuild were
