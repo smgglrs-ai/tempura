@@ -6,6 +6,15 @@ We use upstream cuda-oxide main at `~/Code/github.com/NVLabs/cuda-oxide`
 (switched from the fork 2026-10-29: no tempura kernel used the fork-only
 features — mma.sync, invariant.load, multi-output ptx_asm — and upstream
 gained libm-to-libdevice, u64 cooperative groups, and #[nounroll]).
+**Adopted v0.5.0 (32b93c104) 2026-12-02** (branch `oxadopt-v2`, 13
+commits past the b9e9c240c baseline): backend .so rebuilt on both hosts
+(cross-host md5-identical), all oxide PTX regenerated — the pp128
+fingerprint held EXACTLY (170541132943326, det=OK), so the adoption is
+output-neutral/silent. #1841's small-array auto-unroll is a no-op on all
+tempura oxide kernels (byte-identical PTX under
+CUDA_OXIDE_NO_AUTO_UNROLL=1). See docs/status 2026-12-02d for the round,
+including the #1891/#1892 #[verify]-grammar scoping (greedy_argmax +
+kpar8_db ports are the recorded Lean candidates).
 
 **`cargo oxide build` uses a
 cached backend `.so` from `~/.cargo/cuda-oxide/`** — point it at the local
