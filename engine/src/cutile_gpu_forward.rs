@@ -5728,6 +5728,12 @@ impl CutileGpuModel {
         self.hybrid_attn.borrow().is_some()
     }
 
+    /// Whether the hybrid m=1 decode CUDA graph is currently captured (test
+    /// visibility -- the tiny-config capture ladder).
+    pub fn hybrid_graph_active(&self) -> bool {
+        self.hybrid_graph.borrow().is_some()
+    }
+
     /// Whether the GPU GDN path is active (weight set uploaded,
     /// TEMPURA_NO_GDN_GPU unset -- the host bridge covers otherwise).
     pub fn gdn_enabled(&self) -> bool {
@@ -15791,6 +15797,13 @@ impl CutileGpuModel {
             self.gemm_any_d2d_slot(&a2, &out_proj_name, m, SLOT_GDN_OUT)
         };
         stage_sync("norm_z+out_proj");
+        // Drop the padded operand BEFORE the pool return: when dn_pad ==
+        // dn_dim, pad_rows_device hands back a CLONE of nz_arc (no padding
+        // needed) and ret_arc's try_unwrap would fail -- the norm_z output
+        // buffer then never returns to the pool, draining it by one per
+        // layer (every GDN layer re-allocates; CUDA-graph capture dies with
+        // DriverError 900 on the alloc).
+        drop(nz_pad);
         g.dn.ret_arc(nz_arc);
         out
     }
