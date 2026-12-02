@@ -188,10 +188,11 @@ fn build_oxide_q2_gemv(out_dir: &str) {
         // Run `cargo oxide build` to compile the kernel.
         eprintln!("build.rs: running `cargo oxide build` for oxide_q2_gemv kernel...");
         let status = Command::new("cargo")
-            .arg("oxide")
-            .arg("build")
-            .arg("--manifest-path")
-            .arg(oxide_crate_dir.join("Cargo.toml"))
+            // cargo-oxide >= 0.4.0 rejects `--manifest-path` (found
+            // 2026-12-02 on fishtank: "unexpected argument"); run from the
+            // crate dir instead, which every driver version accepts.
+            .current_dir(&oxide_crate_dir)
+            .args(["oxide", "build"])
             .status();
 
         match status {
@@ -304,10 +305,11 @@ fn build_oxide_q4k_gemv(out_dir: &str) {
     if !oxide_binary.exists() || oxide_binary_stale(&oxide_crate_dir, &oxide_binary) {
         eprintln!("build.rs: running `cargo oxide build` for oxide_q4k_gemv kernel...");
         let status = Command::new("cargo")
-            .arg("oxide")
-            .arg("build")
-            .arg("--manifest-path")
-            .arg(oxide_crate_dir.join("Cargo.toml"))
+            // cargo-oxide >= 0.4.0 rejects `--manifest-path` (found
+            // 2026-12-02 on fishtank: "unexpected argument"); run from the
+            // crate dir instead, which every driver version accepts.
+            .current_dir(&oxide_crate_dir)
+            .args(["oxide", "build"])
             .status();
 
         match status {
@@ -416,10 +418,11 @@ fn build_oxide_q6k_gemv(out_dir: &str) {
     if !oxide_binary.exists() || oxide_binary_stale(&oxide_crate_dir, &oxide_binary) {
         eprintln!("build.rs: running `cargo oxide build` for oxide_q6k_gemv kernel...");
         let status = Command::new("cargo")
-            .arg("oxide")
-            .arg("build")
-            .arg("--manifest-path")
-            .arg(oxide_crate_dir.join("Cargo.toml"))
+            // cargo-oxide >= 0.4.0 rejects `--manifest-path` (found
+            // 2026-12-02 on fishtank: "unexpected argument"); run from the
+            // crate dir instead, which every driver version accepts.
+            .current_dir(&oxide_crate_dir)
+            .args(["oxide", "build"])
             .status();
 
         match status {
