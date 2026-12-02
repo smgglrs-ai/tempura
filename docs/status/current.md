@@ -1,4 +1,110 @@
+**STATUS 2026-12-02b (branch `mla-graph`: CUDA-GRAPH CAPTURE FOR THE
+MLA m=1 DECODE STEP -- the mla-fast4 nsys mandate (614k launches + 294k
+D2D + 70k allocs per 2-chunk profile = ~23 launches + 11 copies + 2.7
+allocs per layer-step) STRUCTURALLY REMOVED.  The full 27-layer decode
+step (latent projections, device rope, absorbed split-KV FA,
+device-routed grouped MoE, norms, lm_head) captures into ONE CUDA graph
+after a 3-step eager warm-up and replays with every per-step value
+DEVICE-READ.  BIT-IDENTICAL to the eager default arm: the 8-chunk
+DeepSeek-V2-Lite Q4_K_M ppl nll is EXACTLY 3461.6401 on BOTH arms
+(matching the recorded mla-fast4 default-arm nll), logits fingerprints
+identical, 0 NaN.  DECODE 119 -> 161 tok/s (+35%, ITL 8.42 -> 6.20 ms);
+8-chunk eval 30.2 -> 26.2 s.  llama.cpp ref ppl 7.2916 = 1.0002x
+HELD.)**
+
+- **(1) WHAT LANDED (`engine/src/cutile_gpu_forward.rs` +
+  `cutile_kv_cache.rs`, branch `mla-graph` off main @ 5c1868c):**
+  - **`forward_mla_decode_graph`** -- the m=1 route through `forward()`.
+    Captures `forward_mla_body` (the MLA forward minus embedding upload,
+    now factored out of `forward_mla`) between begin/end capture on the
+    4th consecutive graph-eligible step (3 eager warm-up steps stabilize
+    every decode-shaped pool address first -- capture bakes addresses).
+    Replays thereafter; any EAGER forward_mla (prefill chunk, bisect
+    arm) DROPS the cached graph (pooled buffers may have been grown,
+    evicted, or replaced) -- re-capture is once per prefill chunk (8
+    captures in the ppl run).  Validation per replay: per-layer K pool
+    ptrs, block-table + kv_len scalar ptrs, capacity_gen, rope-table
+    ptrs.
+  - **Per-step values device-read (the single-capture pattern):** the FA
+    already read kv_len from the persistent device scalar -- a new
+    `paged_attn_inputs_no_write` keeps the scalar's H2D OUT of the
+    capture (a memcpy recorded inside would replay the capture-time
+    value; the wrapper writes it before each replay); the KV APPEND
+    routes through `kv_scatter_write.copy_with_device_offset` (the plain
+    append is a D2D memcpy with the position BAKED from host seq_len --
+    the frozen-position RoPE bug class; the write offset is read from a
+    persistent `mla_kv_write_off` scalar); the rope cos/sin tables
+    persist with their CONTENT refreshed in place by the wrapper (the
+    eager path REPLACES the tensors per position); the embedding rides
+    the shared `d_embed` buffer.
+  - **Capture-legal dispatches (`mla_gemm_graph` + helpers):** f32 m=1
+    GEMVs run the coalesced GEMV DIRECTLY into the per-name
+    `mla_out_bufs` pool via `forward_gemv_coalesced_d2d_into` (same
+    kernel -> bit-identical, and the eager fresh-output + copy-out D2D
+    disappear); q4k/q6k keep the shared-scratch kpar launches +
+    copy-out (the oxide q8/kpar output scratches are pre-allocated at
+    graph setup, sized over the m=1 name set); the residual adds
+    rotate TWO fixed cells per width (`add_device_scratch_rot` -- the
+    eager reclaim cannot reuse a buffer that is still an INPUT to the
+    recorded add: layer L's second add reads layer L's first add's
+    output, so eager allocated a fresh buffer for EVERY decode-step
+    add); SiLU widths not divisible by SILU_B (the dense-layer
+    intermediate) stage gate/up D2D into pre-zeroed [n_pad] buffers and
+    run the same kernel over n_pad (the eager path host-pads via
+    D2H/H2D -- a sync per dense layer per step eager, and illegal in
+    capture; the staged zero tail matches the eager host pad exactly,
+    so the readable prefix is bit-identical); the route_grouped
+    metadata dummy is a persistent cell (was alloc+stream-sync per
+    layer per step).
+  - **Eligibility = the DEFAULT arm only** (batched absorb blobs
+    present, split FA, device routing, grouped MoE, device rope, every
+    m=1 GEMM name f32-with-128-divisible-k_pad / q4k / q6k, lm_head
+    dispatchable): every bisect env (TEMPURA_NO_MLA_BATCH /
+    NO_MOE_GROUPED / NO_Q6K_MOE_GROUPED / NO_MOE_ROUTE / NO_MLA_DEV_ROPE
+    / MLA_TRACE / MLA_DUMP / DEBUG_NAN) opts the graph OFF so the bisect
+    chain keeps measuring the eager path.  TEMPURA_NO_MLA_GRAPH=1 is
+    the whole-graph bisect.  Capture failures (driver rc, body panic
+    via catch_unwind + discarded partial graph) set a permanent
+    unsupported flag and fall back to eager for the token.
+- **(2) THE TIMING TABLE** (fishtank, DeepSeek-V2-Lite Q4_K_M,
+  WikiText-2, TEMPURA_PPL_NO_CPU=1, 8 chunks; bench-real-model for
+  decode; llama.cpp reference ppl 7.2916, decode ref 209 tok/s):
+
+  | arm | ppl (vs llama) | nll | eval 8-chunk | decode tok/s | ITL P50 |
+  |---|---|---|---|---|---|
+  | eager (TEMPURA_NO_MLA_GRAPH=1) | 7.2932 = 1.0002x | 3461.6401 | 30.2 s | 119 | 8.42 ms |
+  | graph (default) | 7.2932 = 1.0002x | 3461.6401 (BIT-IDENTICAL) | 26.2 s | **161** | **6.20 ms** |
+
+  Determinism: the graph arm's nll identical across runs (3461.6401
+  twice) AND identical to the recorded mla-fast4 default-arm value;
+  bench-real-model logits fingerprint bits_sum=329517464537448 on BOTH
+  arms; prefill det=OK.  Decode +35%: the launch/copy/alloc storm is
+  gone (the per-layer-step host work was ~23 launches + 11 copies +
+  2.7 allocs; now ~1 graph launch + 5 small H2Ds per step).  The
+  remaining gap to llama.cpp's 209 tok/s is KERNEL time -- the m=1
+  split FA (35% of GPU time, the recorded mla-fast4 wall (a)) and the
+  kpar8 GEMV chain, not host overhead.
+- **(3) VALIDATION LADDER:** engine cutile 275/275; kernels cutile
+  632 + 5 doc / 0 fail; the real gate 8-chunk ppl PASS on both arms
+  (nll bit-identical, 0 NaN); determinism across runs; coherent greedy
+  server smoke through /v1/chat/completions with streaming on
+  --device cuda ("The capital of France is Paris.", graph captured per
+  session); laptop non-cutile cargo check clean.  No new PTX kernels
+  (all kernels pre-existing; kv_scatter_write.copy_with_device_offset
+  is the Llama-path f32 scatter) -- sanitizer-gate not re-run (no new
+  kernel surface).
+- **(4) OPEN WORK:** the m>=2 / serving batch path still runs the eager
+  MLA loop (the Llama-path ragged-graph machinery is the template --
+  the MLA body is now capture-shaped, so the follow-up is the
+  composition-invariant multi-session capture); the FA-split wall
+  remains the top kernel (mla-fast4 (a)); the graph captures once per
+  prefill chunk (a cheap ~50 ms class re-capture; a chunk-keyed graph
+  cache would amortize it on long-decode workloads); prefill remains
+  ~727 tok/s pp128 (10.1x off llama -- unchanged scope, the recorded
+  MLA prefill follow-ups).
+
 **STATUS 2026-12-02 (MLA GPU perf round 4, branch `mla-fast4`: all three
+
 recorded mla-fast3 follow-ups LANDED -- the grouped Q6K DOWN blob
 (`q6k_gemv_sm120_kpar8_moe`, db-verbatim per slot, probe-gated
 bit-identical), DEVICE-SIDE MoE ROUTING (`moe_route_sm120`, a

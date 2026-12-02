@@ -549,6 +549,33 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       split FA (35% of GPU time) and the launch/copy storm (614k
       launches + 294k D->D per 2-chunk profile) — see docs/status
       2026-12-02.
+      2026-12-02b (branch mla-graph): **CUDA-GRAPH CAPTURE FOR THE m=1
+      DECODE STEP** (the launch-storm structural fix) —
+      `forward_mla_decode_graph` captures the full 27-layer step after
+      a 3-step eager warm-up, every per-step value device-read (the FA's
+      kv_len scalar written by the wrapper before each replay via the
+      new paged_attn_inputs_no_write; the KV append through
+      kv_scatter_write.copy_with_device_offset reading a device
+      write-offset scalar — the plain append bakes the position; the
+      rope tables' CONTENT refreshed in-place; the embedding in the
+      shared d_embed).  Capture-legal dispatches: f32 m=1 GEMVs run
+      the coalesced GEMV directly into the per-name mla_out_bufs pool
+      (bit-identical, the copy-out D2D gone); q4k/q6k keep the
+      pre-allocated shared-scratch kpar + copy-out; residual adds
+      rotate two fixed cells (the eager reclaim cannot reuse a buffer
+      that is still an input to the recorded add); non-SILU_B-divisible
+      SiLU widths stage through pre-zeroed pad buffers (the eager path
+      host-pads via D2H/H2D).  Eligibility = the DEFAULT arm only
+      (every bisect env opts the graph off); TEMPURA_NO_MLA_GRAPH=1
+      bisects the whole graph; any eager forward_mla (prefill)
+      invalidates the cache (re-capture once per prefill chunk).
+      BIT-IDENTICAL: 8-chunk ppl nll 3461.6401 EXACTLY on both arms
+      (= the mla-fast4 recorded value), logits fingerprints equal, 0
+      NaN.  DECODE 119 -> 161 tok/s (+35%, ITL 8.42 -> 6.20 ms); eval
+      30.2 -> 26.2 s; ppl 7.2932 = 1.0002x llama held.  Open: the
+      m>=2/serving batch path stays eager (the ragged-graph machinery
+      is the template), the split-FA kernel wall remains.  See
+      docs/status 2026-12-02b.
       2026-12-01d (branch mla-fast3): BOTH remaining walls LANDED —
       the decode FA is SPLIT-KV/flash-decoding
       (`cutile_flash_attn_heads_paged_mla_split` + the fixed-order
