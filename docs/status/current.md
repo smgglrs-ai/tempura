@@ -1,3 +1,152 @@
+**STATUS 2026-12-02 (MLA GPU perf round 4, branch `mla-fast4`: all three
+recorded mla-fast3 follow-ups LANDED -- the grouped Q6K DOWN blob
+(`q6k_gemv_sm120_kpar8_moe`, db-verbatim per slot, probe-gated
+bit-identical), DEVICE-SIDE MoE ROUTING (`moe_route_sm120`, a
+hand-written PTX router after the cutile JIT proved unable to compile
+the kernel shape), and the mla_out_bufs/silu_bufs UNBOUNDED GROWTH FIX
+(the OOM margin; 16-chunk ppl now clean where SPLITS=32 OOM'd at 8) --
+plus the honest post-round nsys re-attribution.  8-chunk ppl gate PASS
+on every arm (nll BIT-IDENTICAL for the kernel arms; device routing at
+ppl 7.2932 = 1.0002x llama, deterministic across runs), 0 NaN, kernels
+cutile 632+1/0, engine cutile 275/275, probe-q6k-batch PASS incl. the
+new moe arms, coherent greedy server smoke.  Same-window clean timing:
+92.1 -> 88.5 s wall (the round is a MODEST win, honestly recorded --
+see (4)): the eval portion 33.3 -> 31.0 s.)**
+
+- **(1) WHAT LANDED (branch `mla-fast4`, main @ 0c70a0a + 8 commits):**
+  - **The grouped Q6K down blob** (`kernels/src/q6k_gemv_v4_ptx.rs`
+    PTX_MOE/ENTRY_MOE + `oxide_q6k_gemv_host::forward_moe_grouped_rows`):
+    the kpar8_db warp structure VERBATIM (script-generated from the db
+    source; only the addressing generalized -- grid (n_slots, n), the
+    expert id read from a device i32 sel tensor into a contiguous
+    [n_experts, n, k_blocks, 53-u32] blob at 64-bit global-row offsets,
+    per-slot f32 activation rows via x_row_stride, slot-major output
+    via out_row_stride).  The engine upload extracts
+    `encode_q6k_padded` from upload_q6k_requant_padded (IDENTICAL
+    encoding) and concatenates all experts' downs into ONE
+    `{p}.mlp.moe_blob.down` with non-owning per-expert views (the
+    prefill per-expert path dispatches onto the views unchanged; ~zero
+    net VRAM).  The decode arm stages the silu rows into a keyed
+    zero-padded [n_used, e_inter_q6k] buffer (pad tail zeroed at alloc,
+    never written) and runs ONE launch into the slot-major [n_used,
+    h_pad] rows -- replaces 6 GEMV launches + 12 D->D copies per layer
+    per step.  TEMPURA_NO_Q6K_MOE_GROUPED=1 bisects to the per-slot
+    loop.  Because the per-slot path routes through kpar8_db by
+    default (TEMPURA_Q6K_KPAR unset), the grouped arm is
+    BIT-IDENTICAL: the 8-chunk nll is byte-equal to the baseline arm
+    (3461.1602), and the new bench-probe-q6k-batch arm 1b (8-expert
+    blob with INDEPENDENT random bytes per expert, duplicate-expert
+    sel, both x_row_stride modes + padded out_row_stride) gates 0
+    mismatches at every shape.
+  - **Device-side MoE routing** (`kernels/src/moe_route_ptx.rs`): the
+    router GEMM's output NO LONGER CROSSES TO THE HOST on the m=1
+    fully-grouped arm -- the last per-layer D2H sync is gone.
+    `moe_route_sm120` is a HAND-WRITTEN sm_120 PTX kernel (one warp per
+    selection slot; smem scores + taken flags): sigmoid 1/(1+exp(-l))
+    per expert (host formula; exp = ex2.approx x log2e -- ulp class,
+    gated at 2e-6 by the unit test), softmax with warp max + per-expert
+    exp + LANE-0 SEQUENTIAL sum (the host exps.iter().sum() order), V3
+    selection bias, iterative argmax over biased keys with strict > /
+    ascending index + CROSS-LANE MIN-INDEX tie resolution (the host
+    stable descending sort exactly), knock-out via taken flags,
+    weights_norm + routed scale.  n_experts <= 2048, n_used <= 16.
+    WHY PTX AND NOT CUTILE: four restructures of a cutile routing
+    kernel (tile reductions, then [E]-tile exp + immutable-alias
+    readback, then a two-stage scores+pick split with trivial bodies)
+    ALL hit the SAME cutile JIT panic -- type inference ->
+    generics.rs:1067 pointer instantiation iterating ElementType impls
+    (i4/bf16/f16/u64/f8e5m3fnu across runs), even with a
+    load+store-only body and proven signatures; bisected empirically on
+    fishtank, recorded here so the next kernel author does not re-try.
+    The oxide-PTX substrate (cuModuleLoadData + launch_kernel) compiled
+    it on the first try.  Unit test vs the host reference: expert IDs
+    EXACT across both gating modes x bias on/off x weights_norm/scale x
+    E in {8,33,64,100} x n_used in {1,6}; weights <= 2e-6 (one real
+    bug caught by the test: the log2(e) bits were ln(2)'s).
+    Engine: `mla_route_moe` launches the router into persistent
+    [n_used] sel cells (the selection bias uploads once per layer);
+    the fully-grouped arm needs NOTHING from the host.  Bisect chain:
+    TEMPURA_NO_MOE_ROUTE=1 (host routing, grouped downs) ->
+    TEMPURA_NO_Q6K_MOE_GROUPED=1 (per-slot downs; needs host
+    selections) -> TEMPURA_NO_MOE_GROUPED=1 (per-expert).  Numerics:
+    the routed nll differs from the host-routed arm in the ex2.approx
+    ulp class (3461.6401 vs 3461.1602) -- ppl 7.2932 = 1.0002x llama
+    CUDA, well inside the 0.997-0.999 class; deterministic across
+    runs.
+  - **The mla_out_bufs/silu_bufs growth fix** (the OOM margin,
+    2026-12-01d follow-up): mla_out_bufs is now keyed by NAME ONLY,
+    GROW-ONLY capacity, returning exact-size alias views
+    (borrow_raw_parts) of the first `want` elements (the old (name,
+    want) key allocated a fresh buffer per distinct per-expert row
+    count -- ~1.5-2 GB/chunk, unbounded); the per-expert prefill
+    gate/up/down route through TWO grow-only rotation cells
+    (moe_expert_bufs -- the per-name pool would still hold ~5k
+    expert-named buffers); silu_bufs (24) and the MLA gemv_pad_bufs
+    sites (32) gain Arc-safe whole-map eviction caps.  PROOF: the
+    16-chunk ppl runs clean on the default arm (the mla-fast3 round
+    OOM'd at 8 chunks with SPLITS=32's extra partials; the 2026-12-01d
+    blob duplication OOM'd at chunk 3).
+- **(2) THE TIMING TABLE** (fishtank, DeepSeek-V2-Lite Q4_K_M,
+  WikiText-2, TEMPURA_PPL_NO_CPU=1, 8 chunks; walls are the WHOLE
+  bench invocation incl. the ~26 s model load + the llama.cpp
+  reference run, measured BACK-TO-BACK in one free-GPU window at
+  02:0x; every arm's llama reference ppl 7.2916):
+
+  | arm | ppl (vs llama) | nll | eval | wall |
+  |---|---|---|---|---|
+  | per-expert (TEMPURA_NO_MOE_GROUPED=1) | 7.2861 = 0.9994x | 3459.2735 | 48.8 s | 107.2 s |
+  | baseline = mla-fast3 default (NO_ROUTE+NO_Q6K) | 7.2937 = 1.0003x | 3461.1602 | 33.3 s | 92.1 s |
+  | + grouped Q6K down (NO_ROUTE=1) | 7.2937 (nll BIT-IDENTICAL) | 3461.1602 | 31.8 s | 89.4 s |
+  | + device routing (default) | 7.2932 = 1.0002x | 3461.6401 | 31.0 s | 88.5 s |
+
+  HONEST VERDICT: a modest round -- 92.1 -> 88.5 s wall (1.04x), eval
+  33.3 -> 31.0 s.  The two big items each bought ~1.5 s of eval: the
+  per-slot downs they replaced were already cheap kernels (20 us
+  grouped vs ~6 x 5 us per-slot + copies), and the router D2H it
+  killed was a small sync (moe_route_sm120 itself is 4.3 us/layer/step
+  = 1% of GPU time).  The 50-s-class target was NOT reached; the
+  absolute baseline also sits ~16 s above the mla-fast3 window's
+  76.1 s (the documented fishtank host-state shift class -- the
+  same-window A/B is the number that stands, and the baseline arm's
+  nll reproduces mla-fast3's BOTH-arm nll 3461.1602 EXACTLY).
+- **(3) VALIDATION LADDER:** kernels cutile 632 passed + the new
+  moe_route_ptx test (633 total, 2 ignored); engine cutile 275/275;
+  bench-probe-q6k-batch PASS with the new kpar8_moe arms bit-identical
+  (0 mismatches, both stride modes, duplicate experts, independent
+  per-expert bytes -- the q4k-moe-arm pattern, down-sized shapes only:
+  an 8x lm_head blob would be ~27 GB); the real gate 8-chunk ppl PASS
+  on every arm, 0 NaN; determinism: the default arm's nll identical
+  across runs AND across the A/B window; 16-chunk ppl PASS (the OOM
+  margin); coherent greedy server smoke through /v1/chat/completions
+  ("Paris." / "Jupiter."); laptop workspace tests green.
+- **(4) POST-ROUND NSYS RE-ATTRIBUTION** (2-chunk profile, default
+  arm) -- the next walls, impact order:
+  (a) the m=1 SPLIT decode FA is STILL the top kernel at 35% of GPU
+  time (93 us avg, 13.7k instances) -- flash-decoding at BR=4/16
+  splits remains grid-challenged on 170 SMs; the recorded levers are
+  the two-slice pow2 split and f16/e4m3 latent pools;
+  (b) the LAUNCH/ COPY STORM: 614k cuLaunchKernel (2.5 us avg) + 294k
+  cuMemcpyDtoDAsync (3.2 us) + 70k alloc/free pairs for ~26k layer-
+  steps = ~23 launches + 11 copies + 2.7 allocs per layer-step -- the
+  mla_gemm copy-out discipline, the moe_x_buf exact-size reallocs, and
+  the per-op small kernels (quantize_q8_1 113k, rmsnorm 42k, adds
+  28k); the structural fix is CUDA-graph capture of the m=1 decode
+  step (out of v1 eager scope -- the recorded m>=2 graph machinery is
+  the template) or launch fusion;
+  (c) q4k_gemv_sm120_dp4a_kpar8_dual_block at 10% (75.8k instances --
+  the dense-layer + shared-expert GEMVs; the shared experts could ride
+  the moe blobs' grouped launches);
+  (d) the grouped kernels themselves are healthy: q4k moe 7% (20 us),
+  q6k moe 7% (20 us), moe_route 1% (4.3 us), combine <1%.
+- **(5) OPEN WORK (updated):** the FA-split wall (a) and the launch
+  storm (b) above; the m>=2 / serving batch paths for the grouped Q6K
+  down + device routing (this round is m=1-only, matching v1's
+  single-session scope); the cutile JIT pointer-instantiation panic
+  (affects any kernel needing dynamic-index loads over mut tensors or
+  the shapes tried here -- moe_route_ptx is the workaround template).
+
+---
+
 **STATUS 2026-12-01d (MLA GPU perf round 3, branch `mla-fast3`: BOTH nsys
 walls of the 2026-12-01c attribution LANDED — the m=1 decode FA is now
 SPLIT-KV (flash-decoding: `cutile_flash_attn_heads_paged_mla_split` +

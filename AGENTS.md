@@ -520,6 +520,35 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       deterministic); tiny-config logits held at 7.6e-6.  Remaining
       walls (nsys): the m=1 decode FA at BR=4 (57%) + the per-expert
       MoE GEMV chain — see docs/status 2026-12-01c.
+      2026-12-02 (branch mla-fast4, round 4): the three recorded
+      follow-ups LANDED — the grouped Q6K DOWN blob
+      (q6k_gemv_sm120_kpar8_moe: the kpar8_db warp structure verbatim
+      over a contiguous [n_experts, n, k_blocks, 53-u32] blob with
+      device-read expert ids + per-slot silu rows; the per-expert
+      encoding extracted as encode_q6k_padded and concatenated, so the
+      blob bytes are IDENTICAL and the arm is bit-identical — probe
+      arm 1b + nll byte-equal), DEVICE-SIDE MoE ROUTING
+      (moe_route_sm120, a HAND-WRITTEN sm_120 PTX router: one warp per
+      slot, smem scores/taken, host-exact sigmoid/softmax/selection-
+      bias/stable-sort/weights_norm semantics with ex2.approx ulps;
+      the m=1 fully-grouped decode arm never touches the host — the
+      last per-layer router D2H is gone; NOTE the cutile JIT CANNOT
+      compile this kernel shape — its type inference panics in
+      generics.rs pointer instantiation across four restructures,
+      recorded in docs/status 2026-12-02), and the
+      mla_out_bufs/silu_bufs unbounded-growth fix (name-keyed
+      grow-only + alias views, per-expert rotation cells, eviction
+      caps; 16-chunk ppl clean where the round-3 state OOM'd at 8).
+      Bisect chain: TEMPURA_NO_MOE_ROUTE -> TEMPURA_NO_Q6K_MOE_GROUPED
+      -> TEMPURA_NO_MOE_GROUPED.  Gates: ppl 7.2937/7.2932 vs llama
+      7.2916 (kernel arms bit-identical nll; routing ulp class), 0
+      NaN, kernels 633, engine 275/275, probe-q6k-batch moe arms
+      bit-identical, coherent server smoke.  Honest timing (same
+      window): 92.1 -> 88.5 s wall, eval 33.3 -> 31.0 s — a MODEST
+      round; the nsys re-attribution puts the next walls at the m=1
+      split FA (35% of GPU time) and the launch/copy storm (614k
+      launches + 294k D->D per 2-chunk profile) — see docs/status
+      2026-12-02.
       2026-12-01d (branch mla-fast3): BOTH remaining walls LANDED —
       the decode FA is SPLIT-KV/flash-decoding
       (`cutile_flash_attn_heads_paged_mla_split` + the fixed-order
