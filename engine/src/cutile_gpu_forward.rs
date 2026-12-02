@@ -6293,6 +6293,16 @@ impl CutileGpuModel {
             .forward_gemv_coalesced_d2d_into(a, &dw.tensor, out_tensor, dw.n, dw.k_pad)
         {
             Ok(result) => {
+                if std::env::var("TEMPURA_HYBRID_GEMV_DEBUG").is_ok() {
+                    let ref_out = self.gemm_d2d(a, weight_name, 1);
+                    let r = self.download_device_tensor(&result);
+                    let o = self.download_device_tensor(&ref_out);
+                    let md = r.iter().zip(o.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                    eprintln!(
+                        "[hybrid-gemv-dbg] {weight_name}: n={} k_pad={} a_shape={:?} max|gemv-bt|={md:.3e}",
+                        dw.n, dw.k_pad, a.shape(), md
+                    );
+                }
                 self.hybrid_gemv_bufs
                     .borrow_mut()
                     .insert(weight_name.to_string(), result.clone());
