@@ -297,6 +297,19 @@ fn upload<T: cutile::DType + Default + Clone>(
 }
 
 fn main() {
+    // Cap on m for the mmq-split / J-variant arms (the ones allocating
+    // splits*m*n f32 partials). Unset = no cap. sanitizer-gate's racecheck
+    // run sets 16: racecheck's per-access tracking consumes most of the
+    // 32 GB card over the full battery, and the lm_head m=128 split S=4
+    // partials (263 MB) OOM'd with every kernel gate already exercised at
+    // m<=16 on every shape (the split kernels are m-independent dispatches
+    // of the same mmq entry -- the m<=16 arms gate them against the same
+    // CPU mirrors).
+    let split_m_cap: usize = std::env::var("TEMPURA_Q6K_PROBE_MAX_SPLIT_M")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
+
     let shapes: &[(usize, usize, &str)] = &[
         (1024, 16, "v_proj [n=1024, k=4096]"),
         (4096, 16, "proj [n=4096, k=4096]"),
@@ -835,7 +848,7 @@ fn main() {
                     //     (1e-5) + the class band vs the mma128 reference
                     //     (2e-3*abssum -- the split changes only the f32
                     //     sum order).
-                    if oxide.has_mmq_split_batch() && k_blocks >= 2 {
+                    if oxide.has_mmq_split_batch() && k_blocks >= 2 && m <= split_m_cap {
                         for splits in [2usize, 4usize] {
                             if splits > k_blocks {
                                 continue;
@@ -910,6 +923,9 @@ fn main() {
                     //     sequence is J-independent, so the SAME mirrors gate
                     //     them (ulp-level vs the mirror, class band vs mma128).
                     for j in [64usize, 128] {
+                        if m > split_m_cap {
+                            continue;
+                        }
                         for splits in [1usize, 2] {
                             if splits > k_blocks.max(1) {
                                 continue;
