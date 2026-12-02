@@ -73,6 +73,29 @@ untested, and two real defects in it were found and fixed on the way.**
   with full-execution proofs of the heap PRIMITIVES sift_down/sift_up
   (8-slot fixed array, all-symbolic contents, multiset preservation via
   bitwise pair comparison): 2 harnesses, ~2 min, green.
+- **(3b) RESIDUAL-DISTRIBUTION HARNESS FIXED (found by the full-suite
+  run)** — `speculative::residual_distribution_in_bounds_and_normalized`
+  (landed 4957c3c) was a NEVER-RUN runaway: n in [1,2,7,64] over fully
+  symbolic f32 Vecs with no unwind bound — at n=64 CBMC climbed past
+  4.8 GB RSS in 36 min before being killed (the
+  sampler_full_execution_no_panic class; the harness plausibly never
+  completed anywhere — the kani suite was compile-broken from the
+  fused-sampler commit until 46db0c5). It was also semantically wrong:
+  with no distribution assumption, the zero-residual fallback copies
+  the target whose sum need not be <= 1. Rework: n=1 over symbolic
+  probability-valued inputs (exercises BOTH branches — positive
+  residual renorms to exactly 1.0, zero residual falls back), unwind 9,
+  VERIFICATION SUCCESSFUL in <5 min; the n=2 form still exceeded a
+  25-min cap (the f32 renorm division over two symbolic slots is
+  beyond bounded CBMC) — larger-n semantics stay with
+  test_residual_distribution_unit.
+- **(6) FULL LOCAL SUITE (fishtank `verif` tmux, CPU-only, serial)** —
+  kani kernels 211/211 exit=0; kani engine 43/43 (42 in the bulk run +
+  the reworked residual re-run green); verus 1389 verified / 0 errors;
+  cargo test --workspace (excl. bench-gpu, GPU held by other agents)
+  exit=0. Laptop stayed execution-free per the user directive (the
+  two "failures" seen on the laptop post-rebase were resource kills,
+  confirmed by clean fishtank re-runs).
 - **(4) DELTANET chunked==recurrent PROVABILITY ASSESSMENT** (written,
   no new proof): on CPU the property holds BY CONSTRUCTION —
   `forward_chunk` (kernels/src/deltanet.rs) is literally a for-loop
