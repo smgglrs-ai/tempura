@@ -544,8 +544,8 @@ pub mod kernels {
     /// Device-side MoE routing, stage 1 (mla-fast4): scores from the
     /// router logits -- sigmoid 1/(1+exp(-l)) (exactly the
     /// cutile_silu_mul formula) or softmax (scalar max fold + [E]-tile
-    /// exp + SEQUENTIAL scalar sum = the host `exps.iter().sum()` order
-    /// via the immutable logits readback). ONE program; stores the
+    /// exp + SEQUENTIAL scalar sum via the immutable readback alias =
+    /// the host `exps.iter().sum()` order). ONE program; stores the
     /// [n_experts] score row.
     #[cutile::entry()]
     pub fn cutile_moe_scores<const E: i32>(
@@ -556,9 +556,9 @@ pub mod kernels {
     ) {
         let lt: Tile<f32, { [E] }> = logits.partition(shape![E]).load([0]);
         let one: Tile<f32, { [E] }> = broadcast_scalar(1.0_f32, shape![E]);
-        let out: Tile<f32, { [E] }> = if sigmoid_gating != 0 {
+        if sigmoid_gating != 0 {
             let neg_one = broadcast_scalar(-1.0_f32, shape![E]);
-            one / (one + exp(lt * neg_one))
+            scores.store(one / (one + exp(lt * neg_one)));
         } else {
             // scalar max fold (host order)
             let mut smax: f32 = -3.4028234663852886e38;
@@ -575,8 +575,6 @@ pub mod kernels {
             let exps: Tile<f32, { [E] }> = exp(lt - broadcast_scalar(smax, shape![E]));
             scores.store(exps);
             // sequential ascending sum (the host exps.iter().sum() order)
-            // -- read back through the IMMUTABLE alias of the same buffer
-            // (dynamic-index loads on &mut tensors do not compile).
             let mut ssum: f32 = 0.0;
             let mut i: i32 = 0;
             while i < E {
@@ -586,9 +584,8 @@ pub mod kernels {
                 ssum = ssum + ev;
                 i = i + 1;
             }
-            exps / broadcast_scalar(ssum, shape![E])
-        };
-        scores.store(out);
+            scores.store(exps / broadcast_scalar(ssum, shape![E]));
+        }
     }
 
     /// Device-side MoE routing, stage 2 (mla-fast4): the top-k selection
@@ -614,18 +611,6 @@ pub mod kernels {
         routed_scale: f32,
     ) {
         let k = program_id(0);
-        let key_at = |i: i32| -> f32 {
-            let sc: f32 = tile_to_scalar(
-                scores.partition(shape![1]).load([i]).reshape(shape![]),
-            );
-            let b: f32 = tile_to_scalar(
-                bias.partition(shape![1]).load([i]).reshape(shape![]),
-            );
-            sc + b
-        };
-        let score_at = |i: i32| -> f32 {
-            tile_to_scalar(scores.partition(shape![1]).load([i]).reshape(shape![]))
-        };
         let mut wsum: f32 = 0.0;
         let mut my_e: i32 = 0;
         let mut my_w: f32 = 0.0;
@@ -634,12 +619,24 @@ pub mod kernels {
             let want_rank: i32 = s + 1;
             let mut i: i32 = 0;
             while i < E {
-                let key_i: f32 = key_at(i);
+                let sc_i: f32 = tile_to_scalar(
+                    scores.partition(shape![1]).load([i]).reshape(shape![]),
+                );
+                let b_i: f32 = tile_to_scalar(
+                    bias.partition(shape![1]).load([i]).reshape(shape![]),
+                );
+                let key_i: f32 = sc_i + b_i;
                 // rank(i) = 1 + #{j beating i under the tie rule}
                 let mut rank: i32 = 1;
                 let mut j: i32 = 0;
                 while j < E {
-                    let key_j: f32 = key_at(j);
+                    let sc_j: f32 = tile_to_scalar(
+                        scores.partition(shape![1]).load([j]).reshape(shape![]),
+                    );
+                    let b_j: f32 = tile_to_scalar(
+                        bias.partition(shape![1]).load([j]).reshape(shape![]),
+                    );
+                    let key_j: f32 = sc_j + b_j;
                     let beats: bool = key_j > key_i || (key_j == key_i && j < i);
                     if beats {
                         rank = rank + 1;
@@ -647,11 +644,10 @@ pub mod kernels {
                     j = j + 1;
                 }
                 if rank == want_rank {
-                    let sc: f32 = score_at(i);
-                    wsum = wsum + sc;
+                    wsum = wsum + sc_i;
                     if s == k {
                         my_e = i;
-                        my_w = sc;
+                        my_w = sc_i;
                     }
                 }
                 i = i + 1;
