@@ -1632,7 +1632,17 @@ pub fn moe_route_dev(
             vec![1],
         )
     };
-    let score_part = score_view.partition([n_experts]);
+    let score_part = {
+        let v: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                score_buf.device_pointer().cu_deviceptr(),
+                score_buf.context().clone(),
+                vec![n_experts as i32],
+                vec![1],
+            )
+        };
+        v.partition([n_experts])
+    };
     let logits_arg = logits.clone();
     let bias_arg = bias.clone();
     // The immutable readback alias of the score buffer (a second view of
