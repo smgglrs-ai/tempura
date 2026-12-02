@@ -14100,11 +14100,9 @@ impl CutileGpuModel {
             unsafe {
                 cuda_core::sys::cuGraphLaunch(dg.cu_exec, cu_stream);
             }
-            unsafe {
-                stream
-                    .synchronize()
-                    .expect("MLA graph: stream sync after replay failed");
-            }
+            stream
+                .synchronize()
+                .expect("MLA graph: stream sync after replay failed");
             drop(graph_cache);
             let logits = self.scratch.borrow()[SLOT_LOGITS]
                 .clone()
@@ -14135,7 +14133,7 @@ impl CutileGpuModel {
         self.mla_graph_pre_step(position, token_ids[0], qweights, gpu_kv_cache);
         self.quiesce_retirement_before_capture(&stream);
         let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
-        if stream.begin_capture(relaxed).is_err() {
+        if unsafe { stream.begin_capture(relaxed) }.is_err() {
             self.mla_graph_unsupported.set(true);
             return None;
         }
@@ -14221,11 +14219,9 @@ impl CutileGpuModel {
         unsafe {
             cuda_core::sys::cuGraphLaunch(cu_exec, cu_stream);
         }
-        unsafe {
-            stream
-                .synchronize()
-                .expect("MLA graph: stream sync after first launch failed");
-        }
+        stream
+            .synchronize()
+            .expect("MLA graph: stream sync after first launch failed");
         Some(self.download_logits(&logits_dev))
     }
 
