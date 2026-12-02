@@ -6299,8 +6299,8 @@ impl CutileGpuModel {
                     let o = self.download_device_tensor(&ref_out);
                     let md = r.iter().zip(o.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
                     eprintln!(
-                        "[hybrid-gemv-dbg] {weight_name}: n={} k_pad={} a_shape={:?} max|gemv-bt|={md:.3e}",
-                        dw.n, dw.k_pad, a.shape(), md
+                        "[hybrid-gemv-dbg] {}: n={} k_pad={} a={:?} maxdiff={:.3e}",
+                        weight_name, dw.n, dw.k_pad, a.shape(), md
                     );
                 }
                 self.hybrid_gemv_bufs
