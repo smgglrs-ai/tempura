@@ -12489,12 +12489,15 @@ impl CutileGpuModel {
             )
             .expect("MLA graph: silu up stage failed");
         }
-        let out_t = bufs
-            .out
-            .clone()
-            .reshape(&[n_pad])
-            .expect("MLA graph: silu out reshape failed")
-            .partition([SILU_B]);
+        let out_owned: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                bufs.out.device_pointer().cu_deviceptr(),
+                bufs.out.context().clone(),
+                vec![n_pad as i32],
+                vec![1],
+            )
+        };
+        let out_t = out_owned.partition([SILU_B]);
         let (out_t, _g, _u) = unsafe {
             tempura_kernels::cutile_elementwise::kernels::cutile_silu_mul(
                 out_t,
@@ -14132,7 +14135,7 @@ impl CutileGpuModel {
         self.mla_graph_pre_step(position, token_ids[0], qweights, gpu_kv_cache);
         self.quiesce_retirement_before_capture(&stream);
         let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
-        if unsafe { stream.begin_capture(relaxed) }.is_err() {
+        if stream.begin_capture(relaxed).is_err() {
             self.mla_graph_unsupported.set(true);
             return None;
         }
@@ -14145,13 +14148,13 @@ impl CutileGpuModel {
         let logits_dev = match body {
             Ok(v) => v,
             Err(_) => {
-                let _ = stream.end_capture(); // discard the partial graph
+                let _ = unsafe { stream.end_capture() }; // discard the partial graph
                 self.mla_graph_unsupported.set(true);
                 eprintln!("[mla_graph] capture body panicked -- graph disabled, eager fallback");
                 return None;
             }
         };
-        let cu_graph = match stream.end_capture() {
+        let cu_graph = match unsafe { stream.end_capture() } {
             Ok(g) => g,
             Err(e) => {
                 self.mla_graph_unsupported.set(true);
