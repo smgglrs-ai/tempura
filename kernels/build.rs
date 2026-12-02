@@ -236,6 +236,11 @@ if idx == -1:
     sys.exit(1)
 
 ptx_start = idx + len(tag)
+# cargo-oxide >= 0.4.0 pads the .oxart tag with NUL bytes before the
+# content; without this skip the scan-to-next-NUL extracts an EMPTY PTX
+# (found 2026-12-02 against a 0.4.0-built binary).
+while ptx_start < len(data) and data[ptx_start] == 0:
+    ptx_start += 1
 ptx_end = ptx_start
 while ptx_end < len(data) and data[ptx_end] != 0:
     ptx_end += 1
@@ -343,6 +348,11 @@ if idx == -1:
     sys.exit(1)
 
 ptx_start = idx + len(tag)
+# cargo-oxide >= 0.4.0 pads the .oxart tag with NUL bytes before the
+# content; without this skip the scan-to-next-NUL extracts an EMPTY PTX
+# (found 2026-12-02 against a 0.4.0-built binary).
+while ptx_start < len(data) and data[ptx_start] == 0:
+    ptx_start += 1
 ptx_end = ptx_start
 while ptx_end < len(data) and data[ptx_end] != 0:
     ptx_end += 1
@@ -450,6 +460,11 @@ if idx == -1:
     sys.exit(1)
 
 ptx_start = idx + len(tag)
+# cargo-oxide >= 0.4.0 pads the .oxart tag with NUL bytes before the
+# content; without this skip the scan-to-next-NUL extracts an EMPTY PTX
+# (found 2026-12-02 against a 0.4.0-built binary).
+while ptx_start < len(data) and data[ptx_start] == 0:
+    ptx_start += 1
 ptx_end = ptx_start
 while ptx_end < len(data) and data[ptx_end] != 0:
     ptx_end += 1
