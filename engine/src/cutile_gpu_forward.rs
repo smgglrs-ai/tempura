@@ -6283,7 +6283,7 @@ impl CutileGpuModel {
         let out_tensor = {
             let mut bufs = self.hybrid_gemv_bufs.borrow_mut();
             match bufs.remove(weight_name) {
-                Some(arc) => match Arc::try_unwrap(arc) {
+                Some(arc) => match Arc::try_unwrap(arc.clone()) {
                     Ok(t) if t.size() == dw.n => t,
                     _ => {
                         eprintln!(
