@@ -6283,18 +6283,20 @@ impl CutileGpuModel {
         let out_tensor = {
             let mut bufs = self.hybrid_gemv_bufs.borrow_mut();
             match bufs.remove(weight_name) {
-                Some(arc) => match Arc::try_unwrap(arc.clone()) {
-                    Ok(t) if t.size() == dw.n => t,
-                    _ => {
-                        eprintln!(
-                            "[hybrid-gemv] {weight_name}: pool unwrap failed (refs={}), reallocating",
-                            Arc::strong_count(&arc)
-                        );
-                        api::zeros::<f32>(&[dw.n])
-                            .sync_on(stream)
-                            .expect("gemm_f32_m1_named: alloc failed")
+                Some(arc) => {
+                    let refs = Arc::strong_count(&arc);
+                    match Arc::try_unwrap(arc) {
+                        Ok(t) if t.size() == dw.n => t,
+                        _ => {
+                            eprintln!(
+                                "[hybrid-gemv] {weight_name}: pool unwrap failed (refs={refs}), reallocating"
+                            );
+                            api::zeros::<f32>(&[dw.n])
+                                .sync_on(stream)
+                                .expect("gemm_f32_m1_named: alloc failed")
+                        }
                     }
-                },
+                }
                 None => {
                     eprintln!("[hybrid-gemv] {weight_name}: pool MISS, reallocating");
                     api::zeros::<f32>(&[dw.n])
@@ -7773,7 +7775,14 @@ impl CutileGpuModel {
                 let arc = Arc::new(out_part.unpartition());
                 let mut pool = self.scratch.borrow_mut();
                 if pool[slot].is_none() {
-                    pool[slot] = Some(arc.clone());
+                    // Restore the buffer taken at the top when it did not
+                    // alias x (the preallocated slot cell); only when that
+                    // buffer was consumed (it aliased x) does the biased
+                    // tensor re-populate the slot. Parking the biased tensor
+                    // in BOTH the slot pool and the name pool would leave a
+                    // dangling second reference -- the next named-GEMV take
+                    // could not unwrap (the 2026-12-02 capture round).
+                    pool[slot] = pooled.or(Some(arc.clone()));
                 }
                 drop(pool);
                 if let Some(w) = wname_park {
