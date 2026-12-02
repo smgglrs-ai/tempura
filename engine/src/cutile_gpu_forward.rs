@@ -15576,12 +15576,16 @@ impl CutileGpuModel {
             // Values bit-identical to the ping-pong (pure copies); on graph
             // drop the eager path resumes from hist[cur] with the live
             // history exactly where it left off.
-            let live = g.hist[dn_layer_idx][cur]
-                .take()
-                .expect("gdn_sublayer_gpu: hist live (graph)");
-            let snap = g.hist[dn_layer_idx][1 - cur]
-                .clone()
-                .expect("gdn_sublayer_gpu: hist snap (graph)");
+            let live = Arc::new(
+                g.hist[dn_layer_idx][cur]
+                    .take()
+                    .expect("gdn_sublayer_gpu: hist live (graph)"),
+            );
+            let snap = Arc::new(
+                g.hist[dn_layer_idx][1 - cur]
+                    .take()
+                    .expect("gdn_sublayer_gpu: hist snap (graph)"),
+            );
             unsafe {
                 cuda_core::memcpy_dtod_async::<f32>(
                     snap.device_pointer().cu_deviceptr(),
@@ -15620,9 +15624,13 @@ impl CutileGpuModel {
                     geom.kernel_size,
                 )
                 .expect("gdn_sublayer_gpu: hist update (graph)");
-            // Park the updated history back in the live slot; the snapshot
-            // Arc stays parked in the other slot for the next replay.
+            // Park the updated history in the live slot and the snapshot
+            // back in the other slot for the next replay.
             g.hist[dn_layer_idx][cur] = Some(updated);
+            g.hist[dn_layer_idx][1 - cur] = Some(
+                Arc::try_unwrap(snap)
+                    .expect("gdn_sublayer_gpu: hist snap uniquely owned (graph)"),
+            );
             conv_out
         } else {
             let hist_cur = Arc::new(
@@ -15930,11 +15938,11 @@ impl CutileGpuModel {
                 // address-unstable); use the persistent per-layer tables
                 // whose CONTENT the wrapper refreshes before each replay.
                 // Same kernel, same values -- bit-identical.
-                let tabs = self
-                    .hybrid_rope_tables
-                    .borrow()
+                let tables = self.hybrid_rope_tables.borrow();
+                let tables = tables
                     .as_ref()
-                    .expect("attn_sublayer_gpu: hybrid rope tables missing (setup miss)")
+                    .expect("attn_sublayer_gpu: hybrid rope tables missing (setup miss)");
+                let tabs = tables
                     .get(attn_layer_idx)
                     .expect("attn_sublayer_gpu: rope table idx");
                 let (cos_t, sin_t) = if is_q {
