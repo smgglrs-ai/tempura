@@ -196,6 +196,7 @@ for d in target/release/build/tempura-kernels-*/out; do
     cp tools/oxide-gemv-q4k/oxide_gemv_q4k.ptx       "\$d/oxide_q4k_gemv.ptx" 2>/dev/null || true
     cp tools/oxide-gemv-q6k/oxide_gemv_q6k.ptx       "\$d/oxide_q6k_gemv.ptx" 2>/dev/null || true
     cp tools/oxide-decode-attn/oxide_decode_attn.ptx "\$d/oxide_decode_attn.ptx" 2>/dev/null || true
+    cp tools/oxide-argmax/oxide_argmax.ptx           "\$d/oxide_argmax.ptx" 2>/dev/null || true
 done
 cargo run --manifest-path tools/bench-gpu/Cargo.toml --release --bin $bin_dashed -- "\${args[@]}"
 s=\$?
@@ -266,7 +267,7 @@ build_upstream() {
 }
 echo "--- cargo oxide build: tools/oxide-gemv (upstream backend) ---"
 (cd tools/oxide-gemv && build_upstream)
-for crate in oxide-gemv-q4k oxide-gemv-q6k oxide-decode-attn; do
+for crate in oxide-gemv-q4k oxide-gemv-q6k oxide-decode-attn oxide-argmax; do
     echo "--- cargo oxide build: tools/$crate (upstream dp4a backend, 1.99.1) ---"
     (cd "tools/$crate" && build_upstream)
 done
@@ -276,6 +277,7 @@ for d in target/release/build/tempura-kernels-*/out; do
     cp tools/oxide-gemv-q4k/oxide_gemv_q4k.ptx       "$d/oxide_q4k_gemv.ptx" 2>/dev/null || true
     cp tools/oxide-gemv-q6k/oxide_gemv_q6k.ptx       "$d/oxide_q6k_gemv.ptx" 2>/dev/null || true
     cp tools/oxide-decode-attn/oxide_decode_attn.ptx "$d/oxide_decode_attn.ptx" 2>/dev/null || true
+    cp tools/oxide-argmax/oxide_argmax.ptx           "$d/oxide_argmax.ptx" 2>/dev/null || true
 done
 echo "PTX copied into tempura-kernels build dirs"
 EOF

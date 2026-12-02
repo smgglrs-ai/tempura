@@ -104,6 +104,19 @@ fn main() {
         build_oxide_q2_gemv(&out_dir);
         build_oxide_q4k_gemv(&out_dir);
         build_oxide_q6k_gemv(&out_dir);
+        build_oxide_argmax(&out_dir);
+    } else {
+        // oxide_argmax.ptx must exist for include_bytes! in greedy_argmax.rs
+        // even when the feature is off: an empty file makes the runtime
+        // loader fall back to the hand-written PTX (same semantics as the
+        // feature being off).
+        ensure_ptx_file(
+            &std::path::Path::new(&out_dir).join("oxide_argmax.ptx"),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("tools/oxide-argmax/oxide_argmax.ptx"),
+        );
     }
 }
 
@@ -537,6 +550,131 @@ sys.exit(1)
         &ptx_path,
         &oxide_crate_dir.join("oxide_gemv_q6k.ptx"),
     );
+}
+
+// Lean-verified greedy argmax (tools/oxide-argmax, the #1891/#1892 port of
+// the hand-written PTX kernel). Same build/extract pattern as the GEMV
+// crates; failure is non-fatal and the runtime loader falls back to the
+// in-tree PTX string (greedy_argmax.rs).
+fn build_oxide_argmax(out_dir: &str) {
+    use std::process::Command;
+    use std::path::Path;
+
+    let oxide_crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tools/oxide-argmax");
+
+    let ptx_path = Path::new(out_dir).join("oxide_argmax.ptx");
+
+    println!(
+        "cargo:rerun-if-changed={}",
+        oxide_crate_dir.join("src/main.rs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        oxide_crate_dir.join("Cargo.toml").display()
+    );
+
+    let oxide_binary = oxide_crate_dir.join("target/release/oxide-argmax");
+
+    if !oxide_binary.exists() || oxide_binary_stale(&oxide_crate_dir, &oxide_binary) {
+        eprintln!("build.rs: running `cargo oxide build` for oxide_argmax kernel...");
+        let status = Command::new("cargo")
+            // cargo-oxide >= 0.4.0 rejects `--manifest-path`; run from the
+            // crate dir instead.
+            .current_dir(&oxide_crate_dir)
+            .args(["oxide", "build"])
+            .status();
+
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                eprintln!(
+                    "build.rs: `cargo oxide build` for argmax failed (exit {:?}); \
+                     verified argmax kernel disabled",
+                    s.code()
+                );
+                ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_argmax.ptx"));
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "build.rs: failed to invoke `cargo oxide build` for argmax ({e}); \
+                     verified argmax kernel disabled"
+                );
+                ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_argmax.ptx"));
+                return;
+            }
+        }
+    }
+
+    if !oxide_binary.exists() {
+        eprintln!("build.rs: oxide-argmax binary not found after build; verified argmax disabled");
+        ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_argmax.ptx"));
+        return;
+    }
+
+    let extract_script = r#"
+import sys, struct
+
+with open(sys.argv[1], 'rb') as f:
+    data = f.read()
+
+want = b'oxide_argmax.ptx'
+pos = data.find(b'OXIDEART')
+while pos != -1:
+    if pos + 32 > len(data):
+        break
+    version, hlen = struct.unpack_from('<HH', data, pos + 8)
+    if hlen != 32 or version not in (1, 2):
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    (total,) = struct.unpack_from('<I', data, pos + 12)
+    blob = data[pos:pos + total]
+    if len(blob) < total:
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    name_len, target_len, payload_count, _entries = struct.unpack_from('<HHHH', blob, 16)
+    cur = 32 + name_len + target_len
+    for idx in range(payload_count):
+        rec = cur + idx * 24
+        doff, dlen, noff = struct.unpack_from('<III', blob, rec + 4)
+        (nlen,) = struct.unpack_from('<H', blob, rec + 16)
+        if blob[noff:noff + nlen] == want:
+            sys.stdout.buffer.write(blob[doff:doff + dlen])
+            sys.exit(0)
+    pos = data.find(b'OXIDEART', pos + 1)
+print('payload %s not found in .oxart section' % want.decode(), file=sys.stderr)
+sys.exit(1)
+"#;
+
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(extract_script)
+        .arg(oxide_binary.to_str().unwrap())
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+            std::fs::write(&ptx_path, &out.stdout).unwrap();
+            eprintln!(
+                "build.rs: oxide argmax PTX extracted -> {} ({} bytes)",
+                ptx_path.display(),
+                out.stdout.len()
+            );
+        }
+        Ok(out) => {
+            eprintln!(
+                "build.rs: argmax PTX extraction failed; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Err(e) => {
+            eprintln!("build.rs: python3 not available ({e}); verified argmax disabled");
+        }
+    }
+    ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_argmax.ptx"));
 }
 
 fn e8m0_to_f32_half_build(x: u8) -> f32 {
