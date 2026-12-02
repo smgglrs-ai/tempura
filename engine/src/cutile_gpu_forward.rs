@@ -17329,6 +17329,7 @@ impl CutileGpuModel {
                             &hidden_dev,
                             seq_len,
                             position,
+                            false,
                         );
                         let sub_host = self.download_device_tensor(&sub_dev);
                         assert_eq!(
