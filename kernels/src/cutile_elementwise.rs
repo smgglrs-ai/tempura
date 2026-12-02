@@ -541,52 +541,22 @@ pub mod kernels {
         }
     }
 
-    /// Device-side MoE routing (mla-fast4): the EXACT host semantics of
-    /// forward_mla_moe's routing (sigmoid/softmax scores, V3 selection
-    /// bias, stable-sort top-k, unbiased weights, optional weights_norm +
-    /// routed scale) computed from the on-device router logits -- kills
-    /// the per-layer router D2H sync of the decode loop.
-    ///
-    /// Grid: [n_used] programs; EVERY program redundantly computes the
-    /// full top-n_used selection and stores ONLY its own slot's (expert,
-    /// weight). Construction (every op a pattern proven in shipped
-    /// kernels -- the cutile JIT cannot instantiate some [1]-tile
-    /// reductions/exps, see the round-4 log):
-    ///   - scores as an [E]-tile (sigmoid: 1/(1+exp(-l)) exactly the
-    ///     cutile_silu_mul formula; softmax: scalar max fold, [E]-tile
-    ///     exp, SEQUENTIAL scalar sum from the scratch readback = the
-    ///     host `exps.iter().sum()` order), stored to `score_buf`;
-    ///     per-access scores are scalar loads from that buffer (every
-    ///     program writes IDENTICAL bytes -- a benign same-value race)
-    ///   - selection: scalar argmax with strict > over ascending index
-    ///     (the host stable descending sort's first n_used; ties ->
-    ///     smallest index); the selected set is an [E]-wide f32 mask
-    ///     tile, stored to `mask_buf` and read back with own-store
-    ///     scalar loads (same-thread global coherence)
-    ///   - weights = the UNBIASED scores in selection order; wsum
-    ///     accumulated sequentially (the host `weights.iter().sum()`);
-    ///     weights_norm: w /= wsum when wsum > 0; then w *= routed_scale
-    ///
-    /// E must be a power of two (the tile width). exp is the device f32
-    /// exp -- ulp-class differences vs the host libm can flip near-tied
-    /// selections; gated by the kernels unit test + the real-model ppl.
+    /// Device-side MoE routing, stage 1 (mla-fast4): scores from the
+    /// router logits -- sigmoid 1/(1+exp(-l)) (exactly the
+    /// cutile_silu_mul formula) or softmax (scalar max fold + [E]-tile
+    /// exp + SEQUENTIAL scalar sum = the host `exps.iter().sum()` order
+    /// via the immutable logits readback). ONE program; stores the
+    /// [n_experts] score row.
     #[cutile::entry()]
-    pub fn cutile_moe_route<const E: i32>(
-        sel_expert: &mut Tensor<i32, { [1] }>,
-        sel_weight: &mut Tensor<f32, { [1] }>,
-        score_buf: &mut Tensor<f32, { [E] }>,
-        mask_buf: &mut Tensor<f32, { [E] }>,
+    pub fn cutile_moe_scores<const E: i32>(
+        scores: &mut Tensor<f32, { [E] }>,
+        scores_rd: &Tensor<f32, { [-1] }>,
         logits: &Tensor<f32, { [-1] }>,
-        bias: &Tensor<f32, { [-1] }>,
-        n_used: i32,
         sigmoid_gating: i32,
-        weights_norm: i32,
-        routed_scale: f32,
     ) {
-        let k = program_id(0);
         let lt: Tile<f32, { [E] }> = logits.partition(shape![E]).load([0]);
         let one: Tile<f32, { [E] }> = broadcast_scalar(1.0_f32, shape![E]);
-        let scores: Tile<f32, { [E] }> = if sigmoid_gating != 0 {
+        let out: Tile<f32, { [E] }> = if sigmoid_gating != 0 {
             let neg_one = broadcast_scalar(-1.0_f32, shape![E]);
             one / (one + exp(lt * neg_one))
         } else {
@@ -603,65 +573,89 @@ pub mod kernels {
                 i = i + 1;
             }
             let exps: Tile<f32, { [E] }> = exp(lt - broadcast_scalar(smax, shape![E]));
-            score_buf.store(exps);
+            scores.store(exps);
             // sequential ascending sum (the host exps.iter().sum() order)
+            // -- read back through the IMMUTABLE alias of the same buffer
+            // (dynamic-index loads on &mut tensors do not compile).
             let mut ssum: f32 = 0.0;
             let mut i: i32 = 0;
             while i < E {
-                let e: f32 = tile_to_scalar(
-                    score_buf.partition(shape![1]).load([i]).reshape(shape![]),
+                let ev: f32 = tile_to_scalar(
+                    scores_rd.partition(shape![1]).load([i]).reshape(shape![]),
                 );
-                ssum = ssum + e;
+                ssum = ssum + ev;
                 i = i + 1;
             }
             exps / broadcast_scalar(ssum, shape![E])
         };
-        score_buf.store(scores);
+        scores.store(out);
+    }
 
-        let zero_f: Tile<f32, { [E] }> = constant(0.0_f32, shape![E]);
-        let one_f: Tile<f32, { [E] }> = constant(1.0_f32, shape![E]);
-        let idx: Tile<i32, { [E] }> = iota(shape![E]);
-        let mut sel_mask: Tile<f32, { [E] }> = zero_f;
-        mask_buf.store(sel_mask);
-
+    /// Device-side MoE routing, stage 2 (mla-fast4): the top-k selection
+    /// -- the EXACT host semantics (V3 selection bias, stable-sort order,
+    /// unbiased weights, weights_norm + routed scale) from the score row.
+    /// Grid [n_used]; every program redundantly computes the full
+    /// selection and stores ONLY its own slot's (expert, weight).
+    ///
+    /// Selection rule: the s-th picked expert is the unique i with
+    /// rank(i) == s + 1, where rank(i) = 1 + #{j : key_j > key_i or
+    /// (key_j == key_i and j < i)} with key = score + bias -- the host
+    /// stable descending sort's first n_used (ties -> smallest index).
+    /// O(n_used x E^2) scalar ops (a few hundred thousand lane-ops on
+    /// V2-Lite's 64 experts -- trivial next to the GEMVs it feeds).
+    #[cutile::entry()]
+    pub fn cutile_moe_pick<const E: i32>(
+        sel_expert: &mut Tensor<i32, { [1] }>,
+        sel_weight: &mut Tensor<f32, { [1] }>,
+        scores: &Tensor<f32, { [-1] }>,
+        bias: &Tensor<f32, { [-1] }>,
+        n_used: i32,
+        weights_norm: i32,
+        routed_scale: f32,
+    ) {
+        let k = program_id(0);
+        let key_at = |i: i32| -> f32 {
+            let sc: f32 = tile_to_scalar(
+                scores.partition(shape![1]).load([i]).reshape(shape![]),
+            );
+            let b: f32 = tile_to_scalar(
+                bias.partition(shape![1]).load([i]).reshape(shape![]),
+            );
+            sc + b
+        };
+        let score_at = |i: i32| -> f32 {
+            tile_to_scalar(scores.partition(shape![1]).load([i]).reshape(shape![]))
+        };
         let mut wsum: f32 = 0.0;
         let mut my_e: i32 = 0;
         let mut my_w: f32 = 0.0;
         let mut s: i32 = 0;
         while s < n_used {
-            let mut best_key: f32 = -3.4028234663852886e38;
-            let mut best_i: i32 = -1;
-            let mut best_sc: f32 = 0.0;
+            let want_rank: i32 = s + 1;
             let mut i: i32 = 0;
             while i < E {
-                let member: f32 = tile_to_scalar(
-                    mask_buf.partition(shape![1]).load([i]).reshape(shape![]),
-                );
-                if member < 0.5 {
-                    let sc: f32 = tile_to_scalar(
-                        score_buf.partition(shape![1]).load([i]).reshape(shape![]),
-                    );
-                    let b_i: f32 = tile_to_scalar(
-                        bias.partition(shape![1]).load([i]).reshape(shape![]),
-                    );
-                    let key: f32 = sc + b_i;
-                    if key > best_key {
-                        best_key = key;
-                        best_i = i;
-                        best_sc = sc;
+                let key_i: f32 = key_at(i);
+                // rank(i) = 1 + #{j beating i under the tie rule}
+                let mut rank: i32 = 1;
+                let mut j: i32 = 0;
+                while j < E {
+                    let key_j: f32 = key_at(j);
+                    let beats: bool = key_j > key_i || (key_j == key_i && j < i);
+                    if beats {
+                        rank = rank + 1;
+                    }
+                    j = j + 1;
+                }
+                if rank == want_rank {
+                    let sc: f32 = score_at(i);
+                    wsum = wsum + sc;
+                    if s == k {
+                        my_e = i;
+                        my_w = sc;
                     }
                 }
                 i = i + 1;
             }
-            wsum = wsum + best_sc;
-            if s == k {
-                my_e = best_i;
-                my_w = best_sc;
-            }
-            let lane_eq: Tile<bool, { [E] }> =
-                eq_tile(idx, broadcast_scalar(best_i, shape![E]));
-            sel_mask = select(lane_eq, one_f, sel_mask);
-            mask_buf.store(sel_mask);
             s = s + 1;
         }
         if weights_norm != 0 && wsum > 0.0 {
@@ -1569,14 +1563,13 @@ pub fn moe_weighted_rows_dev(
     Ok(Arc::new(dst_out.unpartition()))
 }
 
-/// Device-side MoE routing launch (see [`kernels::cutile_moe_route`]):
+/// Device-side MoE routing launch (mla-fast4): the two-stage
+/// [`kernels::cutile_moe_scores`] + [`kernels::cutile_moe_pick`] pair --
 /// computes sel_expert[n_used] / sel_weight[n_used] from the on-device
 /// router logits [n_experts] + bias [n_experts] (pass zeros when the
-/// model has no e_score_correction_bias). `n_experts` must be a power
-/// of two (the tile width). All four output/scratch tensors are
-/// CALLER-MANAGED persistent buffers (score/mask are written every call
-/// and read back by the same program; sel tensors are read downstream on
-/// the same stream) -- no alloc, no sync.
+/// model has no e_score_correction_bias). `n_experts` must be a power of
+/// two (the tile width). All output/scratch tensors are CALLER-MANAGED
+/// persistent buffers -- no alloc, no sync, no D2H.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_route_dev(
     logits: &Arc<Tensor<f32>>,
@@ -1584,7 +1577,6 @@ pub fn moe_route_dev(
     sel_expert: &Arc<Tensor<i32>>,
     sel_weight: &Arc<Tensor<f32>>,
     score_buf: &Arc<Tensor<f32>>,
-    mask_buf: &Arc<Tensor<f32>>,
     n_experts: usize,
     n_used: usize,
     sigmoid_gating: bool,
@@ -1616,11 +1608,10 @@ pub fn moe_route_dev(
             sel_weight.size()
         )));
     }
-    if score_buf.size() < n_experts || mask_buf.size() < n_experts {
+    if score_buf.size() < n_experts {
         return Err(KernelError::InvalidConfig(format!(
-            "moe_route_dev: scratch {}/{} < n_experts {n_experts}",
-            score_buf.size(),
-            mask_buf.size()
+            "moe_route_dev: score buf {} < n_experts {n_experts}",
+            score_buf.size()
         )));
     }
     let logits = logits
@@ -1631,6 +1622,31 @@ pub fn moe_route_dev(
         .clone()
         .reshape(&[n_experts])
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    // The persistent cells are partitioned by value -- alias views.
+    // SAFETY: read/alias views of buffers kept alive by the caller's Arcs.
+    let score_view: Tensor<f32> = unsafe {
+        Tensor::<f32>::borrow_raw_parts(
+            score_buf.device_pointer().cu_deviceptr(),
+            score_buf.context().clone(),
+            vec![n_experts as i32],
+            vec![1],
+        )
+    };
+    let score_part = score_view.partition([n_experts]);
+    let logits_arg = logits.clone();
+    let bias_arg = bias.clone();
+    // SAFETY: see moe_weighted_rows_dev.
+    unsafe {
+        kernels::cutile_moe_scores(
+            score_part,
+            score_view.clone(),
+            logits_arg,
+            sigmoid_gating as i32,
+        )
+        .generics(vec![n_experts.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    }
     let sel_expert = sel_expert
         .clone()
         .reshape(&[n_used])
@@ -1639,17 +1655,6 @@ pub fn moe_route_dev(
         .clone()
         .reshape(&[n_used])
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-    let score_buf = score_buf
-        .clone()
-        .reshape(&[n_experts])
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-    let mask_buf = mask_buf
-        .clone()
-        .reshape(&[n_experts])
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-    // The sel/scratch tensors are persistent cells -- partition takes the
-    // tensor by value, so partition cheap alias views.
-    // SAFETY: read/alias views of buffers kept alive by the caller's Arcs.
     let se_view: Tensor<i32> = unsafe {
         Tensor::<i32>::borrow_raw_parts(
             sel_expert.device_pointer().cu_deviceptr(),
@@ -1666,37 +1671,16 @@ pub fn moe_route_dev(
             vec![1],
         )
     };
-    let score_view: Tensor<f32> = unsafe {
-        Tensor::<f32>::borrow_raw_parts(
-            score_buf.device_pointer().cu_deviceptr(),
-            score_buf.context().clone(),
-            vec![n_experts as i32],
-            vec![1],
-        )
-    };
-    let mask_view: Tensor<f32> = unsafe {
-        Tensor::<f32>::borrow_raw_parts(
-            mask_buf.device_pointer().cu_deviceptr(),
-            mask_buf.context().clone(),
-            vec![n_experts as i32],
-            vec![1],
-        )
-    };
     let se_part = se_view.partition([1]);
     let sw_part = sw_view.partition([1]);
-    let score_part = score_view.partition([1]);
-    let mask_part = mask_view.partition([1]);
     // SAFETY: see moe_weighted_rows_dev.
     unsafe {
-        kernels::cutile_moe_route(
+        kernels::cutile_moe_pick(
             se_part,
             sw_part,
-            score_part,
-            mask_part,
-            logits,
+            score_view,
             bias,
             n_used as i32,
-            sigmoid_gating as i32,
             weights_norm as i32,
             routed_scale,
         )
@@ -2605,15 +2589,12 @@ mod tests {
                                 api::zeros::<f32>(&[n_used]).sync_on(&stream).expect("sw").into();
                             let sc_buf: Arc<Tensor<f32>> =
                                 api::zeros::<f32>(&[e]).sync_on(&stream).expect("sc").into();
-                            let mk_buf: Arc<Tensor<f32>> =
-                                api::zeros::<f32>(&[e]).sync_on(&stream).expect("mk").into();
                             moe_route_dev(
                                 &logits,
                                 &bias,
                                 &sel_e,
                                 &sel_w,
                                 &sc_buf,
-                                &mk_buf,
                                 e,
                                 n_used,
                                 sigmoid,

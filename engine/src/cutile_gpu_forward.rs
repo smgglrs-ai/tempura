@@ -842,7 +842,6 @@ struct MlaGpuState {
     moe_sel_weight: RefCell<Option<Arc<Tensor<f32>>>>,
     moe_route_bias: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
     moe_route_score: RefCell<Option<Arc<Tensor<f32>>>>,
-    moe_route_mask: RefCell<Option<Arc<Tensor<f32>>>>,
     /// Grouped Q6K down staging [n_used, e_inter_q6k] (zero-padded rows:
     /// the pad tail is zeroed at alloc and never written -- the weight
     /// K-pad contributes exact zeros).
@@ -4822,7 +4821,6 @@ impl CutileGpuModel {
                 moe_sel_weight: RefCell::new(None),
                 moe_route_bias: RefCell::new(HashMap::new()),
                 moe_route_score: RefCell::new(None),
-                moe_route_mask: RefCell::new(None),
                 moe_u_out: RefCell::new(None),
                 moe_slots: RefCell::new(None),
             }
@@ -13258,25 +13256,12 @@ impl CutileGpuModel {
             }
             c.as_ref().unwrap().clone()
         };
-        let mk_buf = {
-            let mut c = ms.moe_route_mask.borrow_mut();
-            if c.as_ref().map(|t| t.size() != n_experts).unwrap_or(true) {
-                *c = Some(
-                    api::zeros::<f32>(&[n_experts])
-                        .sync_on(stream)
-                        .expect("MLA GPU: moe route mask buf alloc failed")
-                        .into(),
-                );
-            }
-            c.as_ref().unwrap().clone()
-        };
         tempura_kernels::cutile_elementwise::moe_route_dev(
             logits_dev,
             &bias,
             &se,
             &sw,
             &sc_buf,
-            &mk_buf,
             n_experts,
             n_used,
             ds.sigmoid_gating,
