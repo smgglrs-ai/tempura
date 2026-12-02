@@ -548,55 +548,52 @@ pub mod kernels {
     /// the per-layer router D2H sync of the decode loop.
     ///
     /// Grid: [n_used] programs; EVERY program redundantly computes the
-    /// full top-n_used selection (a scalar scan over the experts per
-    /// round -- n_used x E [1]-tile loads, a few hundred ops) and stores
-    /// ONLY its own slot's (expert, weight). Scores are RECOMPUTED per
-    /// access from the logits (deterministic ops -- identical values).
-    ///
-    /// Host-semantics replication (all math SCALAR, op-for-op the host
-    /// loop):
-    ///   - sigmoid: 1/(1+exp(-l)); softmax: scalar max fold, scalar
-    ///     sequential ascending sum (the host `exps.iter().sum()` order),
-    ///     per-access e/sum
-    ///   - selection key = score + bias[i]; iterative argmax with strict
-    ///     > over ascending index = the host stable descending sort's
-    ///     first n_used (ties -> smallest index); the selected set is a
-    ///     [E]-wide f32 mask tile (membership via reduce_sum -- the
-    ///     FA-proven f32 reduction; the cutile compiler cannot
-    ///     instantiate reduce_min over i32 tiles)
+    /// full top-n_used selection and stores ONLY its own slot's (expert,
+    /// weight). Construction (every op a pattern proven in shipped
+    /// kernels -- the cutile JIT cannot instantiate some [1]-tile
+    /// reductions/exps, see the round-4 log):
+    ///   - scores as an [E]-tile (sigmoid: 1/(1+exp(-l)) exactly the
+    ///     cutile_silu_mul formula; softmax: scalar max fold, [E]-tile
+    ///     exp, SEQUENTIAL scalar sum from the scratch readback = the
+    ///     host `exps.iter().sum()` order), stored to `score_buf`;
+    ///     per-access scores are scalar loads from that buffer (every
+    ///     program writes IDENTICAL bytes -- a benign same-value race)
+    ///   - selection: scalar argmax with strict > over ascending index
+    ///     (the host stable descending sort's first n_used; ties ->
+    ///     smallest index); the selected set is an [E]-wide f32 mask
+    ///     tile, stored to `mask_buf` and read back with own-store
+    ///     scalar loads (same-thread global coherence)
     ///   - weights = the UNBIASED scores in selection order; wsum
-    ///     accumulated sequentially (the host `weights.iter().sum()`)
-    ///   - weights_norm: w /= wsum when wsum > 0; then w *= routed_scale
+    ///     accumulated sequentially (the host `weights.iter().sum()`);
+    ///     weights_norm: w /= wsum when wsum > 0; then w *= routed_scale
     ///
-    /// E must be a power of two (the mask tile width). exp is the device
-    /// f32 exp -- ulp-class differences vs the host libm can flip
-    /// near-tied selections; gated by the kernels unit test + the
-    /// real-model ppl.
+    /// E must be a power of two (the tile width). exp is the device f32
+    /// exp -- ulp-class differences vs the host libm can flip near-tied
+    /// selections; gated by the kernels unit test + the real-model ppl.
     #[cutile::entry()]
     pub fn cutile_moe_route<const E: i32>(
         sel_expert: &mut Tensor<i32, { [1] }>,
         sel_weight: &mut Tensor<f32, { [1] }>,
+        score_buf: &mut Tensor<f32, { [E] }>,
+        mask_buf: &mut Tensor<f32, { [E] }>,
         logits: &Tensor<f32, { [-1] }>,
         bias: &Tensor<f32, { [-1] }>,
-        n_experts: i32,
         n_used: i32,
         sigmoid_gating: i32,
         weights_norm: i32,
         routed_scale: f32,
     ) {
         let k = program_id(0);
-        let idx: Tile<i32, { [E] }> = iota(shape![E]);
-        let zero_f: Tile<f32, { [E] }> = constant(0.0_f32, shape![E]);
-        let one_f: Tile<f32, { [E] }> = constant(1.0_f32, shape![E]);
-        let mut sel_mask: Tile<f32, { [E] }> = zero_f;
-
-        // Scalar softmax statistics (the host order: max fold, sequential
-        // ascending sum) -- computed once, reused per score access.
-        let mut smax: f32 = -3.4028234663852886e38;
-        let mut ssum: f32 = 0.0;
-        if sigmoid_gating == 0 {
+        let lt: Tile<f32, { [E] }> = logits.partition(shape![E]).load([0]);
+        let one: Tile<f32, { [E] }> = broadcast_scalar(1.0_f32, shape![E]);
+        let scores: Tile<f32, { [E] }> = if sigmoid_gating != 0 {
+            let neg_one = broadcast_scalar(-1.0_f32, shape![E]);
+            one / (one + exp(lt * neg_one))
+        } else {
+            // scalar max fold (host order)
+            let mut smax: f32 = -3.4028234663852886e38;
             let mut i: i32 = 0;
-            while i < n_experts {
+            while i < E {
                 let l: f32 = tile_to_scalar(
                     logits.partition(shape![1]).load([i]).reshape(shape![]),
                 );
@@ -605,18 +602,27 @@ pub mod kernels {
                 }
                 i = i + 1;
             }
+            let exps: Tile<f32, { [E] }> = exp(lt - broadcast_scalar(smax, shape![E]));
+            score_buf.store(exps);
+            // sequential ascending sum (the host exps.iter().sum() order)
+            let mut ssum: f32 = 0.0;
             let mut i: i32 = 0;
-            while i < n_experts {
-                let l: f32 = tile_to_scalar(
-                    logits.partition(shape![1]).load([i]).reshape(shape![]),
-                );
+            while i < E {
                 let e: f32 = tile_to_scalar(
-                    exp(broadcast_scalar(l - smax, shape![1])).reshape(shape![]),
+                    score_buf.partition(shape![1]).load([i]).reshape(shape![]),
                 );
                 ssum = ssum + e;
                 i = i + 1;
             }
-        }
+            exps / broadcast_scalar(ssum, shape![E])
+        };
+        score_buf.store(scores);
+
+        let zero_f: Tile<f32, { [E] }> = constant(0.0_f32, shape![E]);
+        let one_f: Tile<f32, { [E] }> = constant(1.0_f32, shape![E]);
+        let idx: Tile<i32, { [E] }> = iota(shape![E]);
+        let mut sel_mask: Tile<f32, { [E] }> = zero_f;
+        mask_buf.store(sel_mask);
 
         let mut wsum: f32 = 0.0;
         let mut my_e: i32 = 0;
@@ -627,32 +633,17 @@ pub mod kernels {
             let mut best_i: i32 = -1;
             let mut best_sc: f32 = 0.0;
             let mut i: i32 = 0;
-            while i < n_experts {
-                // membership: is expert i already selected? (f32 mask
-                // reduce -- see the doc comment)
-                let lane_eq: Tile<bool, { [E] }> =
-                    eq_tile(idx, broadcast_scalar(i, shape![E]));
-                let msum: Tile<f32, { [1] }> =
-                    reduce_sum(select(lane_eq, sel_mask, zero_f), 0);
-                let member: f32 = tile_to_scalar(msum.reshape(shape![]));
+            while i < E {
+                let member: f32 = tile_to_scalar(
+                    mask_buf.partition(shape![1]).load([i]).reshape(shape![]),
+                );
                 if member < 0.5 {
-                    let l: f32 = tile_to_scalar(
-                        logits.partition(shape![1]).load([i]).reshape(shape![]),
+                    let sc: f32 = tile_to_scalar(
+                        score_buf.partition(shape![1]).load([i]).reshape(shape![]),
                     );
                     let b_i: f32 = tile_to_scalar(
                         bias.partition(shape![1]).load([i]).reshape(shape![]),
                     );
-                    let sc: f32 = if sigmoid_gating != 0 {
-                        let e: f32 = tile_to_scalar(
-                            exp(broadcast_scalar(-l, shape![1])).reshape(shape![]),
-                        );
-                        1.0 / (1.0 + e)
-                    } else {
-                        let e: f32 = tile_to_scalar(
-                            exp(broadcast_scalar(l - smax, shape![1])).reshape(shape![]),
-                        );
-                        e / ssum
-                    };
                     let key: f32 = sc + b_i;
                     if key > best_key {
                         best_key = key;
@@ -670,6 +661,7 @@ pub mod kernels {
             let lane_eq: Tile<bool, { [E] }> =
                 eq_tile(idx, broadcast_scalar(best_i, shape![E]));
             sel_mask = select(lane_eq, one_f, sel_mask);
+            mask_buf.store(sel_mask);
             s = s + 1;
         }
         if weights_norm != 0 && wsum > 0.0 {
@@ -1581,15 +1573,18 @@ pub fn moe_weighted_rows_dev(
 /// computes sel_expert[n_used] / sel_weight[n_used] from the on-device
 /// router logits [n_experts] + bias [n_experts] (pass zeros when the
 /// model has no e_score_correction_bias). `n_experts` must be a power
-/// of two (the tile width). Both output tensors are caller-managed
-/// persistent buffers (written every call, read downstream on the same
-/// stream) -- no alloc, no sync.
+/// of two (the tile width). All four output/scratch tensors are
+/// CALLER-MANAGED persistent buffers (score/mask are written every call
+/// and read back by the same program; sel tensors are read downstream on
+/// the same stream) -- no alloc, no sync.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_route_dev(
     logits: &Arc<Tensor<f32>>,
     bias: &Arc<Tensor<f32>>,
     sel_expert: &Arc<Tensor<i32>>,
     sel_weight: &Arc<Tensor<f32>>,
+    score_buf: &Arc<Tensor<f32>>,
+    mask_buf: &Arc<Tensor<f32>>,
     n_experts: usize,
     n_used: usize,
     sigmoid_gating: bool,
@@ -1621,6 +1616,13 @@ pub fn moe_route_dev(
             sel_weight.size()
         )));
     }
+    if score_buf.size() < n_experts || mask_buf.size() < n_experts {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_route_dev: scratch {}/{} < n_experts {n_experts}",
+            score_buf.size(),
+            mask_buf.size()
+        )));
+    }
     let logits = logits
         .clone()
         .reshape(&[n_experts])
@@ -1637,8 +1639,16 @@ pub fn moe_route_dev(
         .clone()
         .reshape(&[n_used])
         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-    // The sel cells are PERSISTENT (caller-managed, written every call) --
-    // partition takes the tensor by value, so partition cheap alias views.
+    let score_buf = score_buf
+        .clone()
+        .reshape(&[n_experts])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let mask_buf = mask_buf
+        .clone()
+        .reshape(&[n_experts])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    // The sel/scratch tensors are persistent cells -- partition takes the
+    // tensor by value, so partition cheap alias views.
     // SAFETY: read/alias views of buffers kept alive by the caller's Arcs.
     let se_view: Tensor<i32> = unsafe {
         Tensor::<i32>::borrow_raw_parts(
@@ -1656,16 +1666,35 @@ pub fn moe_route_dev(
             vec![1],
         )
     };
+    let score_view: Tensor<f32> = unsafe {
+        Tensor::<f32>::borrow_raw_parts(
+            score_buf.device_pointer().cu_deviceptr(),
+            score_buf.context().clone(),
+            vec![n_experts as i32],
+            vec![1],
+        )
+    };
+    let mask_view: Tensor<f32> = unsafe {
+        Tensor::<f32>::borrow_raw_parts(
+            mask_buf.device_pointer().cu_deviceptr(),
+            mask_buf.context().clone(),
+            vec![n_experts as i32],
+            vec![1],
+        )
+    };
     let se_part = se_view.partition([1]);
     let sw_part = sw_view.partition([1]);
+    let score_part = score_view.partition([1]);
+    let mask_part = mask_view.partition([1]);
     // SAFETY: see moe_weighted_rows_dev.
     unsafe {
         kernels::cutile_moe_route(
             se_part,
             sw_part,
+            score_part,
+            mask_part,
             logits,
             bias,
-            n_experts as i32,
             n_used as i32,
             sigmoid_gating as i32,
             weights_norm as i32,
@@ -2574,11 +2603,17 @@ mod tests {
                                 api::zeros::<i32>(&[n_used]).sync_on(&stream).expect("se").into();
                             let sel_w: Arc<Tensor<f32>> =
                                 api::zeros::<f32>(&[n_used]).sync_on(&stream).expect("sw").into();
+                            let sc_buf: Arc<Tensor<f32>> =
+                                api::zeros::<f32>(&[e]).sync_on(&stream).expect("sc").into();
+                            let mk_buf: Arc<Tensor<f32>> =
+                                api::zeros::<f32>(&[e]).sync_on(&stream).expect("mk").into();
                             moe_route_dev(
                                 &logits,
                                 &bias,
                                 &sel_e,
                                 &sel_w,
+                                &sc_buf,
+                                &mk_buf,
                                 e,
                                 n_used,
                                 sigmoid,
