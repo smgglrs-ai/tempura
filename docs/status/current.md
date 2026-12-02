@@ -121,10 +121,84 @@ untested, and two real defects in it were found and fixed on the way.**
 - **(5) COVERAGE (machine-re-counted 2026-12-01)**: Kani 254
   `#[kani::proof]` harnesses (211 kernels + 43 engine); Verus 83
   modules / 622 proof-fn declarations. AGENTS.md updated.
-- **OPEN / NEXT**: fishtank round for the verified8 twin (oxide build +
-  probes + launch swap); the gemma4 n_own<2 GGUF validation gap; a
+- **OPEN / NEXT**: the gemma4 n_own<2 GGUF validation gap; a
   device Norm-mode MLA rope kernel (pre-existing); the DeltaNet
-  chunked-telescoping Verus module when a true chunked kernel lands.
+  chunked-telescoping Verus module when a true chunked kernel lands;
+  the q6k_gemv_sm120_kpar8_moe racecheck-hazard adjudication (see
+  2026-12-02c below -- pre-existing on main, not the db-handoff
+  allowlist pattern).
+
+**STATUS 2026-12-02c (branch `lean-swap8`: THE 8-LANE quantize_q8_1
+LEAN-VERIFIED FISHTANK ROUND -- LAUNCH SWAP LANDED.  The verif-round's
+recorded remaining step is complete: the production Q8_1 quantizer in
+tools/oxide-gemv-q4k is now the Lean-verified 8-lane kernel, proved +
+erased at build time, byte-identical at runtime.)**
+
+- **(0) STRUCTURAL DEFECT FIXED FIRST** — the verif-round merge (7e9dd13)
+  left the old DisjointSlice `quantize_q8_1` WITHOUT its closing fn
+  brace, NESTING both verified twins inside its body (they were never
+  visible at `mod kernels` level; the module PTX would have silently
+  dropped them -- the checked-in PTX predates the twins so no build had
+  caught it).  Restored the top-level structure, retired the
+  DisjointSlice body, renamed `quantize_q8_1_verified8` ->
+  `quantize_q8_1` (the host wrapper launches by name; identical
+  {ptr,len} ABI, zero host changes).  Laptop re-gate before fishtank:
+  `cargo oxide lean-export` exit 0 (both kernels top-level with
+  contracts) + `lake env lean` on both generated modules: ALL theorems
+  proved, axioms propext/Classical.choice/Quot.sound only.
+- **(1) THE OXIDE BUILD GATE (fishtank, cargo-oxide 0.4.0 private
+  install at ~/my-cargo-root + elan leanprover/lean4:v4.33.1 + lake
+  build of the CudaOxide lib)**: `cargo oxide build` in
+  tools/oxide-gemv-q4k prints, inline:
+  `[lean-verifier] Verified kernel quantize_q8_1` -- no_oob_idx(x,
+  out_qs, out_ds) + disjoint_writes(out_qs, out_ds) proved, **bounds
+  elided: 6** proven mir.assert checks removed before PTX lowering --
+  and the same for the 32-lane `quantize_q8_1_verified` twin (bounds
+  elided: 3).  ERASURE EVIDENCE in the emitted PTX: both verified
+  kernels have ZERO trap instructions while every other kernel in the
+  same module carries 2-42 (their unproven mir.assert checks); the
+  module now has 13 entries (pre-swap nesting would have emitted 11).
+  CONTROL NEGATIVE (the fail-closed grammar): the same `&mut [T]`
+  kernel CANNOT be built without the proof -- cuda_device rejects
+  `&mut [T]` in a kernel unless `#[verify(... disjoint_writes ...)]`
+  discharges exclusivity, with or without the launch_contract.  There
+  is no unverified compilation path for this kernel shape.
+- **(2) RUNTIME GATES (fishtank, RTX 5090, fresh worktree, PTX from the
+  verified build)**: bench-decode-ops ALL PASS; bench-probe-q4k-batch
+  **PASS** (every arm incl. mmq/mmq-split/glu-j64/j128, bit-identical
+  + ulp-level gates unchanged); sanitizer-gate: memcheck 0 errors x3
+  bins, racecheck q4k 0 hazards, initcheck 0 errors x2 -- but
+  racecheck-q6k FAILED on hazards in `q6k_gemv_sm120_kpar8_moe+0x19a0`
+  (5 shown): PRE-EXISTING on main, NOT this branch -- the kernel landed
+  in e1ad5f1 (mla-fast3) AFTER the last full green gate (5702d9f), and
+  this branch does not touch any hand-written PTX kernel.  It is the
+  kpar8_db structure "verbatim" per the kernel's own docs, but the
+  hazard offset is not the allowlist's db/db_batch pattern; per the
+  AGENTS.md rule (re-audit against SASS, do not blindly extend) this is
+  RECORDED for adjudication, gate stays red on that phase for main.
+- **(3) THE BYTE-IDENTITY GATE (the swap condition)**:
+  bench-real-model on Meta-Llama-3.1-8B-Instruct-Q4_K_M: prefill logits
+  fingerprint **bits_sum=170541132943326 det=OK nan=0/0 -- EXACTLY the
+  recorded main value** (GPU-shared with a concurrent bench-perplexity:
+  prefill 8218 tok/s pp128, decode 185 tok/s; the fingerprint gate is
+  the swap criterion, not the speed).  THE SWAP LANDED.
+- **(4) build.rs ROUND-TRIP BUGS FOUND + FIXED (the 466eac6
+  stale-rebuild path, exercised in a fresh worktree)**: (a) cargo-oxide
+  0.4.0 REJECTS `--manifest-path` -> build.rs's own oxide rebuild failed
+  and silently disabled all three oxide kernels; fixed by running
+  `cargo oxide build` with current_dir.  (b) the .oxart OXIDEART
+  container (0.4.0) broke the PTX extractors TWICE: NUL padding after
+  the tag -> empty extraction, and no NUL terminator before the next
+  record -> 18 bytes of trailing symbol name that failed
+  cuModuleLoadData rc=218 (found via bench-probe-q4k-batch + ptxas
+  "Parsing error near q4k_gemv_decode_q8"); fixed by parsing the
+  container format properly (32-byte header, 24-byte payload records
+  with exact offset/len, from the oxide-artifacts crate spec).  After
+  the fix the extracted OUT_DIR PTX is md5-identical to the
+  driver-written crate-root PTX.
+- **(5) RULE CHECK**: `cargo test -p tempura-engine --features cutile`
+  green in the worktree (per-commit rule).  Adoption ladder complete:
+  the kernel now has a passing Lean contract AND green runtime probes.
 
 **STATUS 2026-12-02b (branch `mla-graph`: CUDA-GRAPH CAPTURE FOR THE
 MLA m=1 DECODE STEP -- the mla-fast4 nsys mandate (614k launches + 294k

@@ -170,6 +170,21 @@ exclusivity), `no_data_race`/`uniform_barriers` (shared memory + barriers),
 `tmem_lifecycle`. Proven `mir.assert` bounds checks are ERASED before PTX
 lowering, so a verified kernel's PTX has zero trap branches. First tempura
 kernel verified this way: `quantize_q8_1` in tools/oxide-gemv-q4k (2026-11-28).
+SINCE 2026-12-02 (branch `lean-swap8`) the PRODUCTION 8-lane
+`quantize_q8_1` IS the Lean-verified form (was `quantize_q8_1_verified8`;
+the pre-swap DisjointSlice body is retired): fishtank `cargo oxide build`
+proves no_oob_idx + disjoint_writes inline ("bounds elided: 6"), the
+emitted PTX has ZERO trap instructions in both verified kernels (vs 2-42
+in the module's unverified ones), and the runtime battery + the pp128
+fingerprint (170541132943326, det=OK) are UNCHANGED — the adoption
+ladder's byte-identity gate held. The 32-lane `quantize_q8_1_verified`
+twin stays as the recipe document. The grammar is FAIL-CLOSED: a kernel
+taking `&mut [T]` cannot compile without the `disjoint_writes` proof.
+NOTE (cargo-oxide 0.4.0): `--manifest-path` is rejected (kernels/build.rs
+now invokes it via current_dir) and the `.oxart` OXIDEART container must
+be parsed by format (kernels/build.rs does; the old scan-to-NUL
+extractors produced empty or trailing-junk PTX that failed
+cuModuleLoadData rc=218).
 
 Prerequisites (LAPTOP works for `cargo oxide lean-export`; full
 `cargo oxide build` needs the CUDA toolkit — run it on fishtank):
