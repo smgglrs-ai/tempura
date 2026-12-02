@@ -214,10 +214,12 @@ impl CutileHadamard {
 
         // 1. signs pass: x -> buf_a
         let out_a = buf_a.partition([block]);
-        let (out_a, _x, _s, _nb) = kernels::hd_signs(out_a, x.clone(), signs.clone(), nb as i32)
-            .generics(vec![block.to_string()])
-            .async_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (out_a, _x, _s, _nb) = unsafe {
+            kernels::hd_signs(out_a, x.clone(), signs.clone(), nb as i32)
+                .generics(vec![block.to_string()])
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
         let mut cur = out_a.unpartition();
         let mut other = buf_b;
 
@@ -225,10 +227,12 @@ impl CutileHadamard {
         let mut h = 1usize;
         while h < block {
             let out_p = other.partition([h]);
-            let (out_p, src_ret) = kernels::hd_butterfly(out_p, Arc::new(cur))
-                .generics(vec![h.to_string()])
-                .async_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+            let (out_p, src_ret) = unsafe {
+                kernels::hd_butterfly(out_p, Arc::new(cur))
+                    .generics(vec![h.to_string()])
+                    .async_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            };
             cur = out_p.unpartition();
             other = Arc::try_unwrap(src_ret)
                 .expect("hd_butterfly: scratch Arc reclaim (single ref)");
@@ -238,10 +242,12 @@ impl CutileHadamard {
         // 3. scale pass: cur -> the caller-owned output
         let out_r = out.partition([block]);
         let scale = 1.0 / (block as f32).sqrt();
-        let (out_r, x_ret, _s) = kernels::hd_scale(out_r, Arc::new(cur), scale)
-            .generics(vec![block.to_string()])
-            .async_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (out_r, x_ret, _s) = unsafe {
+            kernels::hd_scale(out_r, Arc::new(cur), scale)
+                .generics(vec![block.to_string()])
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
 
         // Reclaim both ping-pong buffers for the next same-n transform.
         let cur_back = Arc::try_unwrap(x_ret)
