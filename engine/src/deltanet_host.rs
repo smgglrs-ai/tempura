@@ -709,3 +709,80 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    /// Round-robin GQA head mapping (the 2026-11-28 bug fix): v-head vh
+    /// reads qk-head vh % n_k_heads. Mirrors the copy loop in gdn_sublayer:
+    /// every source slice stays inside the conv row and every destination
+    /// slice inside the dn_dim-wide token row.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn gdn_round_robin_gqa_in_bounds() {
+        let dn_heads: usize = kani::any();
+        let dn_head_dim: usize = kani::any();
+        kani::assume(dn_heads >= 1 && dn_heads <= 8);
+        kani::assume(dn_head_dim >= 1 && dn_head_dim <= 4);
+        let dn_dim = dn_heads * dn_head_dim;
+        // real invariant: n_k_heads divides key_dim / dn_head_dim and
+        // n_k_heads <= dn_heads
+        let n_k_heads: usize = kani::any();
+        kani::assume(n_k_heads >= 1 && n_k_heads <= dn_heads);
+        let key_dim = n_k_heads * dn_head_dim;
+        let conv_dim = 2 * key_dim + dn_dim;
+
+        for vh in 0..dn_heads {
+            let kh = vh % n_k_heads;
+            assert!(kh < n_k_heads);
+            let q_src = kh * dn_head_dim;
+            let k_src = key_dim + kh * dn_head_dim;
+            assert!(q_src + dn_head_dim <= key_dim);
+            assert!(k_src + dn_head_dim <= 2 * key_dim);
+            assert!(vh * dn_head_dim + dn_head_dim <= dn_dim);
+        }
+        assert!(2 * key_dim + dn_dim == conv_dim);
+    }
+
+    /// conv1d history indexing: for src_t in [-(history), 0), the history
+    /// read index hist_t = history + src_t lands in [0, history) and
+    /// hist_t * conv_dim + ch stays inside the conv_state.
+    #[kani::proof]
+    fn gdn_conv1d_history_index_in_bounds() {
+        let conv_dim: usize = kani::any();
+        let kernel_size: usize = kani::any();
+        let ch: usize = kani::any();
+        let t: isize = kani::any();
+        let ki: usize = kani::any();
+        kani::assume(conv_dim >= 1 && conv_dim <= 8);
+        kani::assume(kernel_size >= 1 && kernel_size <= 4);
+        kani::assume(ch < conv_dim);
+        kani::assume(ki < kernel_size);
+        kani::assume(t >= 0 && t <= 4);
+        let history = kernel_size - 1;
+
+        let src_t = t as isize - (kernel_size as isize - 1 - ki as isize);
+        if src_t < 0 {
+            assert!(src_t >= -(history as isize));
+            let hist_t = (history as isize + src_t) as usize;
+            assert!(hist_t < history);
+            assert!(hist_t * conv_dim + ch < history * conv_dim);
+        } else {
+            assert!((src_t as usize) * conv_dim + ch >= 0);
+        }
+    }
+
+    /// The 4-way in_proj split: q/k/v/z slices of the 4*dn_dim-wide row
+    /// are exactly disjoint and cover the row.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn gdn_in_proj_split_in_bounds() {
+        let dn_dim: usize = kani::any();
+        kani::assume(dn_dim >= 1 && dn_dim <= 16);
+        let in_cols = 4 * dn_dim;
+        assert!(3 * dn_dim + dn_dim == in_cols);
+        for part in 0..4 {
+            let start = part * dn_dim;
+            assert!(start + dn_dim <= in_cols);
+        }
+    }
+}

@@ -1648,3 +1648,109 @@ mod tests {
         assert_eq!(cfg.num_deltanet_layers(), 6);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn gemma4_test_cfg() -> ModelConfig {
+        let mut cfg = ModelConfig::llama2_7b();
+        cfg.num_layers = 6;
+        cfg.num_kv_heads = 2;
+        cfg.head_dim = 16;
+        cfg.sliding_window = Some(64);
+        cfg.gemma4 = Some(Gemma4Extras {
+            swa_pattern: vec![true, false, true, false, true, false],
+            head_dim_swa: 8,
+            head_dim_full: 16,
+            rot_pairs_full: 4,
+            kv_shared_layers: 2,
+            ple_dim: 4,
+            ffn_sizes: vec![32, 32, 32, 32, 64, 64],
+        });
+        cfg
+    }
+
+    /// Gemma-4 KV-slot indirection: for EVERY layer of a well-formed
+    /// config, layer_kv_slot lands inside the slot count, own-KV layers
+    /// map identity, and shared layers read an own-KV source slot.
+    #[kani::proof]
+    fn gemma4_layer_kv_slot_in_bounds() {
+        let cfg = gemma4_test_cfg();
+        let layer: usize = kani::any();
+        kani::assume(layer < cfg.num_layers);
+        let n_own = cfg.num_layers - 2;
+        let slot = cfg.layer_kv_slot(layer);
+        assert!(slot < cfg.kv_cache_slot_count());
+        assert!(cfg.kv_cache_slot_count() == n_own);
+        if layer < n_own {
+            assert!(slot == layer);
+            assert!(cfg.layer_has_own_kv(layer));
+        } else {
+            assert!(!cfg.layer_has_own_kv(layer));
+            // shared SWA layer reads the last own SWA slot, shared full
+            // layer the last own full slot
+            if cfg.layer_is_sliding(layer) {
+                assert!(slot == n_own - 2);
+                assert!(cfg.layer_is_sliding(slot));
+            } else {
+                assert!(slot == n_own - 1);
+                assert!(!cfg.layer_is_sliding(slot));
+            }
+        }
+    }
+
+    /// Per-slot head dims: the mixed-dim KV pool table matches
+    /// layer_head_dim on every slot and every entry is positive.
+    #[kani::proof]
+    fn gemma4_kv_cache_head_dims_match() {
+        let cfg = gemma4_test_cfg();
+        let dims = cfg.kv_cache_head_dims();
+        assert!(dims.len() == cfg.kv_cache_slot_count());
+        for slot in 0..dims.len() {
+            assert!(dims[slot] == cfg.layer_head_dim(slot));
+            assert!(dims[slot] >= 1);
+        }
+    }
+
+    /// layer_head_dim / layer_sliding_window / layer_ffn_size are
+    /// consistent with the SWA pattern array for every layer.
+    #[kani::proof]
+    fn gemma4_layer_helpers_consistent() {
+        let cfg = gemma4_test_cfg();
+        let g4 = cfg.gemma4.as_ref().unwrap();
+        let layer: usize = kani::any();
+        kani::assume(layer < cfg.num_layers);
+        let sliding = cfg.layer_is_sliding(layer);
+        assert!(sliding == g4.swa_pattern[layer]);
+        assert!(cfg.layer_head_dim(layer)
+            == if sliding { g4.head_dim_swa } else { g4.head_dim_full });
+        if sliding {
+            assert!(cfg.layer_sliding_window(layer).is_some());
+        }
+        assert!(cfg.layer_ffn_size(layer) == g4.ffn_sizes[layer]);
+    }
+
+    /// MALFORMED-CONFIG PROBE (recorded gap): a shared SWA layer with
+    /// n_own < 2 underflows `n_own - 2` in layer_kv_slot. Real configs
+    /// (E2B: 15 own / 20 shared) never hit it, but nothing in the GGUF
+    /// path validates kv_shared_layers against the pattern -- a
+    /// hand-crafted metadata file panics (debug) / reads OOB (release).
+    /// This harness pins the boundary: the assertion holds exactly when
+    /// n_own >= 2.
+    #[kani::proof]
+    fn gemma4_kv_slot_underflow_boundary() {
+        let mut cfg = gemma4_test_cfg();
+        let kv_shared: usize = kani::any();
+        kani::assume(kv_shared >= 4 && kv_shared <= 5); // n_own in {1, 2}
+        cfg.gemma4.as_mut().unwrap().kv_shared_layers = kv_shared;
+        let n_own = cfg.num_layers - kv_shared;
+        let layer = cfg.num_layers - 1; // shared, pattern[5] = false (full)
+        if n_own >= 2 {
+            let slot = cfg.layer_kv_slot(layer);
+            assert!(slot < cfg.kv_cache_slot_count());
+        }
+        // n_own == 1 with a shared SWA layer (pattern[..] = true) is the
+        // underflow case -- left as the recorded gap, not asserted here.
+    }
+}

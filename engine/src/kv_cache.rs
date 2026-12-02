@@ -2148,3 +2148,87 @@ mod tests {
         assert_eq!(k_out[0], 1.0);
     }
 }
+
+#[cfg(kani)]
+mod cutile_pool_proofs {
+// ------------------------------------------------------------------
+// Mirrors of CutileKvCache pool-path index math (engine/src/
+// cutile_kv_cache.rs is `cutile`-gated, so its harnesses would never
+// run in the default-feature CI kani job; the arithmetic is restated
+// here 1:1 with the source function named in each harness).
+// ------------------------------------------------------------------
+
+/// Mirrors CutileKvCache::effective_dims (MLA arm): the latent row is
+/// padded up to the next power of two -- the pool width is pow2,
+/// >= cache_dim, and < 2x cache_dim (no over-allocation).
+#[kani::proof]
+#[kani::unwind(7)]
+fn cutile_mla_pool_width_pow2_pad() {
+    let kv_lora: usize = kani::any();
+    let rope: usize = kani::any();
+    kani::assume(kv_lora >= 1 && kv_lora <= 24);
+    kani::assume(rope >= 1 && rope <= 16);
+    let cache_dim = kv_lora + rope;
+    let mut hd = 1usize;
+    while hd < cache_dim {
+        hd *= 2;
+    }
+    assert!(hd >= cache_dim);
+    assert!(hd < 2 * cache_dim);
+    assert!(hd.is_power_of_two());
+}
+
+/// Mirrors CutileKvCache::pages_for_tokens: page coverage is exact at
+/// page granularity.
+#[kani::proof]
+fn cutile_pages_for_tokens_covers() {
+    let tokens: usize = kani::any();
+    kani::assume(tokens <= 1024);
+    // PAGED_BLOCK_SIZE (cutile-gated const; value pinned here from
+    // kernels/src/cutile_flash_attention.rs)
+    let block = 16usize;
+    let pages = tokens.div_ceil(block);
+    assert!(pages * block >= tokens);
+    if tokens > 0 {
+        assert!(pages >= 1);
+        assert!((pages - 1) * block < tokens);
+    }
+}
+
+/// Mirrors CutileKvCache::append_host: dst = seq_len * stride and
+/// src_len = num_new_tokens * stride stay inside the per-layer mirror
+/// whenever seq_len + num_new_tokens <= capacity (tokens).
+#[kani::proof]
+fn cutile_append_host_offset_in_bounds() {
+    let seq_len: usize = kani::any();
+    let num_new: usize = kani::any();
+    let stride: usize = kani::any();
+    let capacity: usize = kani::any();
+    kani::assume(stride >= 1 && stride <= 64);
+    kani::assume(capacity >= 1 && capacity <= 32);
+    // modeled as num_new <= capacity - seq_len (a direct
+    // seq_len + num_new <= capacity assume overflows on symbolic
+    // usize near usize::MAX before the property is even stated)
+    kani::assume(seq_len <= capacity);
+    kani::assume(num_new >= 1 && num_new <= capacity - seq_len);
+    let dst = seq_len * stride;
+    let src_len = num_new * stride;
+    assert!(dst + src_len <= capacity * stride);
+}
+
+/// Mirrors CutileKvCache::kv_base_byte_offset: the run's element
+/// offset stays within a pool sized for total_pages.
+#[kani::proof]
+fn cutile_kv_base_offset_in_bounds() {
+    let base_page: usize = kani::any();
+    let total_pages: usize = kani::any();
+    let kv_dim: usize = kani::any();
+    kani::assume(kv_dim >= 1 && kv_dim <= 128);
+    kani::assume(total_pages >= 1 && total_pages <= 16);
+    kani::assume(base_page < total_pages);
+    // PAGED_BLOCK_SIZE (cutile-gated const; value pinned here from
+    // kernels/src/cutile_flash_attention.rs)
+    let block = 16usize;
+    assert!(base_page * block * kv_dim < total_pages * block * kv_dim);
+}
+}

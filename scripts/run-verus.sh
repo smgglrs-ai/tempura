@@ -242,6 +242,7 @@ MODULES=(
     ggml_quants
     nvfp4
     deltanet
+    mla
     hybrid_dispatch
     quantized_gemv
     gpu_kernels
