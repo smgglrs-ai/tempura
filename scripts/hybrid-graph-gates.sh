@@ -27,6 +27,10 @@ run_arm () {
   echo "=== tg bench ($TAG) ==="
   $BENCH --host http://127.0.0.1:$PORT --pp 32 --tg 256 --runs 3 --warmup 1 2>&1 | grep -E "tok/s" | tail -8
   kill $PID 2>/dev/null; wait $PID 2>/dev/null
+  echo "=== server diagnostics ($TAG) ==="
+  echo "captures: $(grep -c 'decode graph captured' /tmp/hg-server-$TAG.log)"
+  echo "stale-recaptures: $(grep -c 'stale -- re-capturing' /tmp/hg-server-$TAG.log)"
+  grep -E "DeltaNet layers on GPU|attention layers on GPU|hybrid_graph" /tmp/hg-server-$TAG.log | sort | uniq -c | head -8
   sleep 3
 }
 
