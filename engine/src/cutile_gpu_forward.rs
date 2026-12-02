@@ -6285,13 +6285,22 @@ impl CutileGpuModel {
             match bufs.remove(weight_name) {
                 Some(arc) => match Arc::try_unwrap(arc) {
                     Ok(t) if t.size() == dw.n => t,
-                    _ => api::zeros::<f32>(&[dw.n])
-                        .sync_on(stream)
-                        .expect("gemm_f32_m1_named: alloc failed"),
+                    _ => {
+                        eprintln!(
+                            "[hybrid-gemv] {weight_name}: pool unwrap failed (refs={}), reallocating",
+                            Arc::strong_count(&arc)
+                        );
+                        api::zeros::<f32>(&[dw.n])
+                            .sync_on(stream)
+                            .expect("gemm_f32_m1_named: alloc failed")
+                    }
                 },
-                None => api::zeros::<f32>(&[dw.n])
-                    .sync_on(stream)
-                    .expect("gemm_f32_m1_named: alloc failed"),
+                None => {
+                    eprintln!("[hybrid-gemv] {weight_name}: pool MISS, reallocating");
+                    api::zeros::<f32>(&[dw.n])
+                        .sync_on(stream)
+                        .expect("gemm_f32_m1_named: alloc failed")
+                }
             }
         };
         match self
