@@ -224,7 +224,8 @@ cd tools/oxide-gemv-q4k && cargo oxide build
 #    clauses + "bounds elided: N ...".
 ```
 
-Authoring rules learned the hard way (each cost a debug round, 2026-11-28):
+Authoring rules learned the hard way (each cost a debug round, 2026-11-28;
+three more added 2026-12-02 by the lean-argmax round):
 
 1. **Signature**: outputs as `&mut [T]` (NOT `DisjointSlice`) when write
    indices are derived — `DisjointSlice`'s safe accessor only accepts the
@@ -248,18 +249,56 @@ Authoring rules learned the hard way (each cost a debug round, 2026-11-28):
    the witness automation.
 5. **requires grammar**: `slice.len()`, u32 scalars, literals, `+ - *`,
    all 6 comparisons (e.g. `out_qs.len() >= out_ds.len() * 8`). Division
-   is NOT supported.
+   is NOT supported. NONLINEAR bounds DO work: the kpar8_db port proves
+   `packed.len() >= n * k_blocks * 53` with `(row*k_blocks + blk)*53 + w`
+   index math in u64 (2026-12-02).
 6. **Verification is additive**: the runtime gates (bench-decode-ops,
    bench-probe-*, sanitizer-gate) must still pass with the verified PTX —
    a kernel with a passing Lean contract AND green runtime probes is
    strictly better. A/B the outputs against the old PTX when the
    guards were reformulated (tempura's probes print exact values).
+7. **`lean-export` rc=0 is NOT the gate** (2026-12-02, lean-argmax round):
+   the exporter emits `mir_refl_rhs` for the CFG certificates
+   UNCONDITIONALLY — a kernel whose uniform_barriers check is genuinely
+   FALSE still lean-exports cleanly and only fails at `lake env lean`
+   (or at `cargo oxide build`'s inline verifier) with a confusing
+   "declaration type mismatch ... expected checkUniformBarriersWith ...
+   = true". ALWAYS run the lake step on the laptop before fishtank.
+   To localize a failing check, `decide`-probe the conjuncts on a
+   defs-only copy of the generated module (c3 = barrier guards are .tr,
+   c8 = exposed shared reads vs sharedInitDominators; see the 2026-12-02
+   status entry for the probe recipe).
+8. **Warp-divergent loop exits break `uniform_barriers`** (2026-12-02):
+   a `sync_threads` placed AFTER a loop whose exit condition is
+   warp-dependent (`while blk_a < k_blocks` with `blk_a` starting at
+   `warp_id`) fails the barrier-uniformity check — the barrier's derived
+   active guard is not `.tr`. Restructure to a CTA-UNIFORM trip count
+   (`n_pairs = ceil(k_blocks/16)`, every thread iterates it) with the
+   per-warp work as a guarded body. Numerics-neutral if the per-warp
+   block ORDER is preserved (the kpar8_db port keeps blk_a =
+   warp_id + 16*pair exactly).
+9. **Release/acquire polls cannot order shared memory in the model**
+   (2026-12-02): the kpar8_db handoff pattern (red.release.cta counter +
+   ld.acquire.cta poll, racecheck-allowlisted) is NOT expressible —
+   shared accesses (PLAIN or ATOMIC — atomics do NOT exempt) whose
+   write->read ordering rests on a release/acquire pair classify as
+   exposed reads with no init dominator (conjunct c8 fails;
+   sharedInitDominators recognizes only CTA barriers and mbarrier
+   completion edges as write->read edges). The provable form is
+   write -> sync_threads -> read (values/order unchanged), or an
+   mbarrier arrive/wait handoff (ManagedBarrier — the recognized
+   alternative, untested). Recorded boundary + the mbarrier follow-up
+   in docs/status 2026-12-02e.
 
 Scope today: Rust-level `#[cuda_module]` kernels only. The hand-written
 PTX-string kernels (q4k_gemv_v4_ptx.rs, q4k_mmq_*, q6k_*, kv_scatter_write)
 and the raw-pointer oxide kernels (oxide-decode-attn's `*mut f32` +
 device-side run-base indirection) are OUTSIDE the grammar — see the boundary
-report in docs/status/current.md (2026-11-28).
+report in docs/status/current.md (2026-11-28, updated 2026-12-02e). Verified
+tempura kernels: `quantize_q8_1` (production, lean-swap8), `greedy_argmax_u64`
+(tools/oxide-argmax, 2026-12-02e — production route swapped after the
+fishtank gate battery), `q6k_gemv_kpar8_db_verified` (tools/oxide-gemv-q6k,
+2026-12-02e — proven twin, NOT yet swapped into production).
 
 FIXED (2026-11-17): the hand-written q4k_mma_batch / q4k_streamk_batch PTX
 kernels were numerically WRONG from their introduction until 2026-11-16
