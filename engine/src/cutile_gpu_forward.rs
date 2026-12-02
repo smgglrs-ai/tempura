@@ -15454,7 +15454,11 @@ impl CutileGpuModel {
                 let mut clean_map = self.hd_clean.borrow_mut();
                 match clean_map.remove(&(mm * w)) {
                     Some(arc) => match Arc::try_unwrap(arc) {
-                        Ok(t) if t.size() == mm * w => t,
+                        // Rank-normalize: pooled buffers come back as
+                        // reshape views (the take_buf discipline).
+                        Ok(t) if t.size() == mm * w => {
+                            t.reshape(&[mm * w]).expect("hd_prepare: rank normalize")
+                        }
                         _ => api::zeros::<f32>(&[mm * w])
                             .sync_on(self.matmul.stream())
                             .expect("hd_prepare: clean alloc failed"),
@@ -15477,15 +15481,23 @@ impl CutileGpuModel {
                     clean,
                 )
                 .expect("hd_prepare: GPU hadamard transform failed");
-            self.hd_clean
-                .borrow_mut()
-                .insert(mm * w, out_arc.clone());
-            out_arc
+            // Park the RESHAPE VIEW and drop the base Arc: the view is then
+            // the sole holder of the cutile storage, so the next
+            // transform_into's mutable partition of the pooled buffer is
+            // sound (a live base + view pair trips cutile's
+            // "shared tensor storage" assert -- the 27B warmup). A caller
+            // still holding the view makes the next take's try_unwrap fail
+            // -> graceful fresh alloc.
+            let view: Arc<Tensor<f32>> = out_arc
+                .clone()
+                .reshape(&[mm, w])
+                .expect("hd_prepare: reshape failed")
+                .into();
+            drop(out_arc);
+            self.hd_clean.borrow_mut().insert(mm * w, view.clone());
+            view
         };
-        let out_arc: Arc<Tensor<f32>> = out
-            .reshape(&[mm, w])
-            .expect("hd_prepare: reshape failed")
-            .into();
+        out
         if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight") {
             use std::io::Write;
             let host = self.download_device_tensor(&out_arc);
