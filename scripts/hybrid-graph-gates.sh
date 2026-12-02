@@ -11,7 +11,7 @@ SRV=./target/release/tempura
 
 run_arm () {
   local MODEL=$1 TAG=$2 PORT=$3; shift 3
-  env "$@" $SRV serve --model $MODEL --port $PORT > /tmp/hg-server-$TAG.log 2>&1 &
+  env "$@" $SRV serve --model $MODEL --port $PORT --device cuda > /tmp/hg-server-$TAG.log 2>&1 &
   local PID=$!
   for i in $(seq 1 90); do
     curl -s http://127.0.0.1:$PORT/health > /dev/null 2>&1 && break
