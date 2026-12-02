@@ -15497,10 +15497,9 @@ impl CutileGpuModel {
             self.hd_clean.borrow_mut().insert(mm * w, view.clone());
             view
         };
-        out
         if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight") {
             use std::io::Write;
-            let host = self.download_device_tensor(&out_arc);
+            let host = self.download_device_tensor(&out);
             // [mm, w] row-strided: the first k elements of each row.
             let flat: Vec<f32> = (0..mm)
                 .flat_map(|r| host[r * w..r * w + k].iter().copied())
@@ -15510,7 +15509,7 @@ impl CutileGpuModel {
                 f.write_all(&v.to_le_bytes()).unwrap();
             }
         }
-        out_arc
+        out
     }
 
     /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN
