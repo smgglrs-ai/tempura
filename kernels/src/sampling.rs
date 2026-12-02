@@ -390,34 +390,82 @@ mod kani_proofs {
         assert!(n - 1 < n);
     }
 
+    // topk_heap_selection_in_bounds (full execution of topk_descending):
+    // OUT OF REACH for bounded Kani 0.67 -- RECORDED 2026-12-01 after two
+    // bounded attempts (symbolic n,k + vec![0f32; n] blew CBMC past
+    // 10.6 GB RSS / 18 min; the concrete n=4/k=2 fixed-array rework still
+    // aborted inside CBMC's allocator modeling -- with_capacity + push
+    // with symbolic f32-driven control flow unwinds finish_grow /
+    // same_allocation internals without bound). Same class as
+    // sampler_full_execution_no_panic, removed 2026-11-05. The end-to-end
+    // properties (provenance, best-first sortedness) stay covered by the
+    // unit tests below; what Kani CAN honestly prove is full execution of
+    // the heap PRIMITIVES (sift_up/sift_down: all indexing, all symbolic
+    // contents, zero allocation), which is where the fused-sampler merge
+    // put the new index arithmetic.
     #[kani::proof]
-    fn topk_heap_selection_in_bounds() {
-        // The fused decode sampler's bounded min-heap: no panics, no OOB,
-        // every returned (value, index) comes from the input.
-        let n: usize = kani::any();
-        kani::assume(n >= 1 && n <= 8);
-        let k: usize = kani::any();
-        kani::assume(k >= 1 && k <= 8);
-        let mut values = vec![0f32; n];
-        for v in values.iter_mut() {
+    #[kani::unwind(12)]
+    fn topk_heap_sift_down_in_bounds() {
+        // Fixed 8-slot heap: every (value, index) pair symbolic, start
+        // position symbolic. sift_down's swap chain from any start in an
+        // 8-element heap is at most 3 swaps deep; unwind 12 covers the
+        // loop plus slack.
+        let mut heap: [(f32, usize); 8] = [(0f32, 0usize); 8];
+        for (v, i) in heap.iter_mut() {
             let bits: u32 = kani::any();
             let f = f32::from_bits(bits);
             kani::assume(!f.is_nan());
             *v = f;
+            *i = (kani::any::<usize>()) % 8;
         }
-        let top = CpuSampler::topk_descending(&values, k);
-        assert!(top.len() <= k.min(n));
-        for &(v, idx) in &top {
-            assert!(idx < n);
-            assert!(v == values[idx]);
-            assert!(v != f32::NEG_INFINITY);
-        }
-        // Sorted best-first: no later element is strictly better than an
-        // earlier one.
-        for i in 0..top.len() {
-            for j in (i + 1)..top.len() {
-                assert!(!CpuSampler::cand_lt(&top[i], &top[j]));
+        let orig = heap;
+        let start: usize = (kani::any::<usize>()) % 8;
+        CpuSampler::sift_down(&mut heap, start);
+        // no panic, no OOB -- and the entry multiset is preserved
+        // (sift_down only swaps): every original entry occurs exactly as
+        // often afterwards, compared bitwise (f32 == would conflate
+        // +0.0/-0.0).
+        for j in 0..8 {
+            let mut c_orig = 0usize;
+            let mut c_new = 0usize;
+            for q in 0..8 {
+                if orig[q].0.to_bits() == orig[j].0.to_bits() && orig[q].1 == orig[j].1 {
+                    c_orig += 1;
+                }
+                if heap[q].0.to_bits() == orig[j].0.to_bits() && heap[q].1 == orig[j].1 {
+                    c_new += 1;
+                }
             }
+            assert!(c_orig == c_new);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn topk_heap_sift_up_in_bounds() {
+        let mut heap: [(f32, usize); 8] = [(0f32, 0usize); 8];
+        for (v, i) in heap.iter_mut() {
+            let bits: u32 = kani::any();
+            let f = f32::from_bits(bits);
+            kani::assume(!f.is_nan());
+            *v = f;
+            *i = (kani::any::<usize>()) % 8;
+        }
+        let orig = heap;
+        let start: usize = (kani::any::<usize>()) % 8;
+        CpuSampler::sift_up(&mut heap, start);
+        for j in 0..8 {
+            let mut c_orig = 0usize;
+            let mut c_new = 0usize;
+            for q in 0..8 {
+                if orig[q].0.to_bits() == orig[j].0.to_bits() && orig[q].1 == orig[j].1 {
+                    c_orig += 1;
+                }
+                if heap[q].0.to_bits() == orig[j].0.to_bits() && heap[q].1 == orig[j].1 {
+                    c_new += 1;
+                }
+            }
+            assert!(c_orig == c_new);
         }
     }
 }

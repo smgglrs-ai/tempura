@@ -484,3 +484,104 @@ mod tests {
         assert!((s - 1.0 / (mla.q_head_dim as f32).sqrt()).abs() < 1e-6);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// mla_attention_absorbed index math, mirrored from the real loops
+    /// (the function itself allocates a symbolic-length scores Vec per
+    /// (t, h) -- the CBMC symbolic-allocation unwind trap that killed
+    /// sampler_full_execution_no_panic -- so the index arithmetic is
+    /// restated here; the numerical behavior stays with the unit tests
+    /// and the exact-arithmetic identity is proved in
+    /// verus-verified/src/mla.rs).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn mla_attention_absorbed_index_in_bounds() {
+        let seq_len: usize = kani::any();
+        let n_heads: usize = kani::any();
+        let kv_lora: usize = kani::any();
+        let rope_dim: usize = kani::any();
+        let kv_len: usize = kani::any();
+        kani::assume(seq_len >= 1 && seq_len <= 2);
+        kani::assume(n_heads >= 1 && n_heads <= 2);
+        kani::assume(kv_lora >= 1 && kv_lora <= 2);
+        kani::assume(rope_dim >= 1 && rope_dim <= 2);
+        kani::assume(kv_len >= seq_len && kv_len <= 4);
+
+        let row = kv_lora + rope_dim;
+        let q_len = seq_len * n_heads * row;
+        let k_len = kv_len * row;
+        let out_len = seq_len * n_heads * kv_lora;
+        let q_start = kv_len - seq_len;
+
+        for t in 0..seq_len {
+            let attend = q_start + t + 1;
+            assert!(attend >= 1 && attend <= kv_len);
+            for h in 0..n_heads {
+                // q row slice: (t * n_heads + h) * row .. + row
+                let q_base = (t * n_heads + h) * row;
+                assert!(q_base + row <= q_len);
+                for s in 0..attend {
+                    // k row slice: s * row .. + row
+                    assert!(s * row + row <= k_len);
+                }
+                // out slice: (t * n_heads + h) * kv_lora .. + kv_lora
+                let o_base = (t * n_heads + h) * kv_lora;
+                assert!(o_base + kv_lora <= out_len);
+                // weighted latent sum reads only the kv_lora prefix
+                for s in 0..attend {
+                    assert!(s * row + kv_lora <= k_len);
+                }
+            }
+        }
+    }
+
+    /// MlaRope::apply index math: the in-place rotation touches
+    /// base + j*2 + {0,1}, all inside x when the rope portion fits in the
+    /// head stride (rope_off + rope_dim <= stride).
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn mla_rope_apply_index_in_bounds() {
+        let seq_len: usize = kani::any();
+        let n_heads: usize = kani::any();
+        let stride: usize = kani::any();
+        let rope_off: usize = kani::any();
+        let rope_dim: usize = kani::any();
+        kani::assume(seq_len >= 1 && seq_len <= 4);
+        kani::assume(n_heads >= 1 && n_heads <= 2);
+        kani::assume(stride >= 1 && stride <= 8);
+        kani::assume(rope_dim >= 2 && rope_dim <= 4 && rope_dim % 2 == 0);
+        kani::assume(rope_off <= stride);
+        kani::assume(rope_off + rope_dim <= stride);
+
+        let x_len = seq_len * n_heads * stride;
+        for t in 0..seq_len {
+            for h in 0..n_heads {
+                let base = (t * n_heads + h) * stride + rope_off;
+                for j in 0..rope_dim / 2 {
+                    assert!(base + j * 2 < x_len);
+                    assert!(base + j * 2 + 1 < x_len);
+                }
+            }
+        }
+    }
+
+    /// Causality: q_start = kv_len - seq_len is a valid non-negative
+    /// offset and every query's mask length is in [1, kv_len].
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn mla_causal_attend_bounds() {
+        let seq_len: usize = kani::any();
+        let kv_len: usize = kani::any();
+        kani::assume(seq_len >= 1 && seq_len <= 8);
+        kani::assume(kv_len >= seq_len && kv_len <= 16);
+        let q_start = kv_len - seq_len;
+        for t in 0..seq_len {
+            let attend = q_start + t + 1;
+            assert!(attend >= 1);
+            assert!(attend <= kv_len);
+        }
+    }
+}

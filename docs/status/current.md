@@ -1,3 +1,205 @@
+**STATUS 2026-12-01 (verif-round — the OOM-killed 2026-11-30 verification
+round RECOVERED and completed, branch `verif-round`, laptop-only, zero
+GPU use). The dead agent's 13 dirty files were triaged: items (1) MLA
+Verus proof, (2) the 8-lane quantize Lean twin, and (3) the Kani
+harness backlog were mid-flight and are now landed in three validated
+commits; item (4) is a written assessment below. Everything that landed
+was re-run by me — nothing from the orphaned worktree was trusted
+untested, and two real defects in it were found and fixed on the way.**
+
+- **(0) TRIAGE** — the orphaned state: the MLA Verus module (573 lines,
+  untracked), `quantize_q8_1_verified8` in tools/oxide-gemv-q4k, Kani
+  harnesses in config.rs/deltanet_host.rs/kv_cache.rs/mla.rs + a
+  sampling.rs kani-module compile fix, and oxide build junk (discarded).
+  Two defects found during validation: (a) the 4 cutile pool-path
+  harnesses were inside `#[cfg(test)] mod tests` in kv_cache.rs where
+  kani never compiled them (only 10 of 14 harnesses ran in the dead
+  agent's last invocation) — moved to their own `#[cfg(kani)] mod
+  cutile_pool_proofs`; one harness also needed its assume restructured
+  (`seq_len + num_new <= capacity` overflows on symbolic usize before
+  the property is stated). (b) the inlined `f32_to_f16_bits` in BOTH
+  oxide verified twins was NOT byte-identical to the shared helper — it
+  lacked the round-to-nearest f16-subnormal path + the exp16>=31 inf
+  clamp (the bcb9221 fix) and produces garbage bits for d < 127*2^-14
+  (blocks with amax < ~0.0078 — exactly the case the fix exists for);
+  both twins now inline the true helper body.
+- **(1) MLA absorbed==decompressed — VERUS, 41 proofs**
+  (`verus-verified/src/mla.rs`, run evidence: `verus src/mla.rs` →
+  "41 verified, 0 errors"). Both equivalences for ALL sizes and values
+  at EXACT-arithmetic level (int = idealized reals, rounding excluded —
+  stated as the honest gap in the module header; the ulp-level
+  divergence stays with the unit tests + DualPipeline): the per-head
+  SCORE identity (q_abs . c == q . k_nope with k_nope = W_UK^T c) and
+  the V-PROJECTION linearity (attend-then-up-project ==
+  up-project-then-attend, what lets mla_attention_absorbed emit weighted
+  latents). Both are instantiations of one master swap lemma
+  (lemma_mla_swap, induction on the column prefix) over a flat
+  row-major matrix, plus unbounded indexing-safety lemmas for
+  mla_attention_absorbed / MlaRope::apply / causal masking. Registered
+  in lib.rs + run-verus.sh (module list).
+- **(2) 8-LANE quantize_q8_1 IN THE LEAN VERIFIED GRAMMAR — LAPTOP GATE
+  GREEN** (`quantize_q8_1_verified8` in tools/oxide-gemv-q4k): the
+  production 8-lane kernel re-expressed per the kernels/AGENTS.md recipe
+  (helpers inline-expanded, write indices as exact divisions of gid —
+  out_qs[gid] since blk*8+s == gid at block=128, out_ds[gid/8] on the
+  gid%8==0 writer — guard math in u64). Laptop-side verification
+  COMPLETED: `cargo oxide lean-export` (needs CUDA_TOOLKIT_PATH=
+  ~/cuda-headers header stub + LD_LIBRARY_PATH to the 1.99.1 toolchain
+  lib — no CUDA toolkit on the laptop) then `lake env lean` on both
+  generated modules: ALL theorems proved (verified8: no_oob_idx x3,
+  disjoint_writes x2, 6 assert-redundant; the 32-lane twin: same +
+  3 assert-redundant), axioms propext/Classical.choice/Quot.sound only.
+  REMAINING (fishtank, next GPU round): `cargo oxide build` (erases the
+  proven bounds checks, emits PTX), the probe/sanitizer battery, and
+  the launch swap per the adoption ladder — quantize_q8_1
+  (DisjointSlice) stays the production entry until then.
+- **(3) KANI: 16 new harnesses, all green** (kani 0.67.0,
+  `--ignore-global-asm`, laptop): gemma4 KV-slot indirection +
+  head-dim-table + helper consistency + the n_own<2 underflow boundary
+  probe (RECORDED GAP: nothing on the GGUF path validates
+  kv_shared_layers against the SWA pattern — a hand-crafted metadata
+  file panics in debug / reads OOB in release; real E2B configs never
+  hit it); deltanet_host round-robin GQA mapping (the 2026-11-28 bug
+  class), conv1d history indexing, in_proj split disjointness; MLA
+  absorbed index math + rope indices + causal bounds; the cutile
+  pool-path mirrors in kv_cache.rs (cutile_kv_cache.rs is cutile-gated,
+  its harnesses would never run in the default-feature CI job). The
+  sampling full-execution harness is RECORDED OUT OF REACH: the old
+  topk_heap_selection_in_bounds (which main has compileable again since
+  46db0c5 — it will grind CI unbounded, this branch replaces it) blew
+  CBMC past 10.6 GB RSS / 18 min even in a concrete n=4/k=2 rework —
+  the with_capacity/push allocator modeling with symbolic f32-driven
+  control flow, the sampler_full_execution_no_panic class. Replaced
+  with full-execution proofs of the heap PRIMITIVES sift_down/sift_up
+  (8-slot fixed array, all-symbolic contents, multiset preservation via
+  bitwise pair comparison): 2 harnesses, ~2 min, green.
+- **(3b) RESIDUAL-DISTRIBUTION HARNESS FIXED (found by the full-suite
+  run)** — `speculative::residual_distribution_in_bounds_and_normalized`
+  (landed 4957c3c) was a NEVER-RUN runaway: n in [1,2,7,64] over fully
+  symbolic f32 Vecs with no unwind bound — at n=64 CBMC climbed past
+  4.8 GB RSS in 36 min before being killed (the
+  sampler_full_execution_no_panic class; the harness plausibly never
+  completed anywhere — the kani suite was compile-broken from the
+  fused-sampler commit until 46db0c5). It was also semantically wrong:
+  with no distribution assumption, the zero-residual fallback copies
+  the target whose sum need not be <= 1. Rework: n=1 over symbolic
+  probability-valued inputs (exercises BOTH branches — positive
+  residual renorms to exactly 1.0, zero residual falls back), unwind 9,
+  VERIFICATION SUCCESSFUL in <5 min; the n=2 form still exceeded a
+  25-min cap (the f32 renorm division over two symbolic slots is
+  beyond bounded CBMC) — larger-n semantics stay with
+  test_residual_distribution_unit.
+- **(6) FULL LOCAL SUITE (fishtank `verif` tmux, CPU-only, serial)** —
+  kani kernels 211/211 exit=0; kani engine 43/43 (42 in the bulk run +
+  the reworked residual re-run green); verus 1389 verified / 0 errors;
+  cargo test --workspace (excl. bench-gpu, GPU held by other agents)
+  exit=0. Laptop stayed execution-free per the user directive (the
+  two "failures" seen on the laptop post-rebase were resource kills,
+  confirmed by clean fishtank re-runs).
+- **(4) DELTANET chunked==recurrent PROVABILITY ASSESSMENT** (written,
+  no new proof): on CPU the property holds BY CONSTRUCTION —
+  `forward_chunk` (kernels/src/deltanet.rs) is literally a for-loop
+  over the same `recurrent_step` the recurrent path calls; there is no
+  separate chunked algorithm to equate. The GPU twin
+  (cutile_deltanet.rs) is row-parallel over the same per-element
+  arithmetic, probe-gated vs the CPU reference. The two residual
+  provable obligations: (a) the CROSS-CALL equivalence the engine
+  bridge actually depends on — one chunked call == token-by-token calls
+  sharing DeltaNetState (conv1d history + state threading) — is
+  float-level and covered by gdn_sublayer_chunk_matches_sequential_calls;
+  an exact-arithmetic Verus statement would need the conv1d
+  ring-buffer indexing + the state thread modeled as one long token
+  stream: feasible, medium effort, no new math. (b) the mathematically
+  interesting one — the CHUNKED UT-transform / cumulative-decay
+  telescoping identity (S_t = (prod decay) S_0 + sum of rank-1 updates
+  regrouped) that a future true chunked GPU kernel would need — is a
+  semiring sum-swap in exactly the mla.rs lemma_mla_swap style
+  (associativity/commutativity/distributivity only), assessed FEASIBLE
+  as a future verus-verified/src module reusing that machinery; not
+  attempted this round since no such kernel exists yet (proving a
+  identity nothing consumes is not the tempura standard).
+- **(5) COVERAGE (machine-re-counted 2026-12-01)**: Kani 254
+  `#[kani::proof]` harnesses (211 kernels + 43 engine); Verus 83
+  modules / 622 proof-fn declarations. AGENTS.md updated.
+- **OPEN / NEXT**: the gemma4 n_own<2 GGUF validation gap; a
+  device Norm-mode MLA rope kernel (pre-existing); the DeltaNet
+  chunked-telescoping Verus module when a true chunked kernel lands;
+  the q6k_gemv_sm120_kpar8_moe racecheck-hazard adjudication (see
+  2026-12-02c below -- pre-existing on main, not the db-handoff
+  allowlist pattern).
+
+**STATUS 2026-12-02c (branch `lean-swap8`: THE 8-LANE quantize_q8_1
+LEAN-VERIFIED FISHTANK ROUND -- LAUNCH SWAP LANDED.  The verif-round's
+recorded remaining step is complete: the production Q8_1 quantizer in
+tools/oxide-gemv-q4k is now the Lean-verified 8-lane kernel, proved +
+erased at build time, byte-identical at runtime.)**
+
+- **(0) STRUCTURAL DEFECT FIXED FIRST** — the verif-round merge (7e9dd13)
+  left the old DisjointSlice `quantize_q8_1` WITHOUT its closing fn
+  brace, NESTING both verified twins inside its body (they were never
+  visible at `mod kernels` level; the module PTX would have silently
+  dropped them -- the checked-in PTX predates the twins so no build had
+  caught it).  Restored the top-level structure, retired the
+  DisjointSlice body, renamed `quantize_q8_1_verified8` ->
+  `quantize_q8_1` (the host wrapper launches by name; identical
+  {ptr,len} ABI, zero host changes).  Laptop re-gate before fishtank:
+  `cargo oxide lean-export` exit 0 (both kernels top-level with
+  contracts) + `lake env lean` on both generated modules: ALL theorems
+  proved, axioms propext/Classical.choice/Quot.sound only.
+- **(1) THE OXIDE BUILD GATE (fishtank, cargo-oxide 0.4.0 private
+  install at ~/my-cargo-root + elan leanprover/lean4:v4.33.1 + lake
+  build of the CudaOxide lib)**: `cargo oxide build` in
+  tools/oxide-gemv-q4k prints, inline:
+  `[lean-verifier] Verified kernel quantize_q8_1` -- no_oob_idx(x,
+  out_qs, out_ds) + disjoint_writes(out_qs, out_ds) proved, **bounds
+  elided: 6** proven mir.assert checks removed before PTX lowering --
+  and the same for the 32-lane `quantize_q8_1_verified` twin (bounds
+  elided: 3).  ERASURE EVIDENCE in the emitted PTX: both verified
+  kernels have ZERO trap instructions while every other kernel in the
+  same module carries 2-42 (their unproven mir.assert checks); the
+  module now has 13 entries (pre-swap nesting would have emitted 11).
+  CONTROL NEGATIVE (the fail-closed grammar): the same `&mut [T]`
+  kernel CANNOT be built without the proof -- cuda_device rejects
+  `&mut [T]` in a kernel unless `#[verify(... disjoint_writes ...)]`
+  discharges exclusivity, with or without the launch_contract.  There
+  is no unverified compilation path for this kernel shape.
+- **(2) RUNTIME GATES (fishtank, RTX 5090, fresh worktree, PTX from the
+  verified build)**: bench-decode-ops ALL PASS; bench-probe-q4k-batch
+  **PASS** (every arm incl. mmq/mmq-split/glu-j64/j128, bit-identical
+  + ulp-level gates unchanged); sanitizer-gate: memcheck 0 errors x3
+  bins, racecheck q4k 0 hazards, initcheck 0 errors x2 -- but
+  racecheck-q6k FAILED on hazards in `q6k_gemv_sm120_kpar8_moe+0x19a0`
+  (5 shown): PRE-EXISTING on main, NOT this branch -- the kernel landed
+  in e1ad5f1 (mla-fast3) AFTER the last full green gate (5702d9f), and
+  this branch does not touch any hand-written PTX kernel.  It is the
+  kpar8_db structure "verbatim" per the kernel's own docs, but the
+  hazard offset is not the allowlist's db/db_batch pattern; per the
+  AGENTS.md rule (re-audit against SASS, do not blindly extend) this is
+  RECORDED for adjudication, gate stays red on that phase for main.
+- **(3) THE BYTE-IDENTITY GATE (the swap condition)**:
+  bench-real-model on Meta-Llama-3.1-8B-Instruct-Q4_K_M: prefill logits
+  fingerprint **bits_sum=170541132943326 det=OK nan=0/0 -- EXACTLY the
+  recorded main value** (GPU-shared with a concurrent bench-perplexity:
+  prefill 8218 tok/s pp128, decode 185 tok/s; the fingerprint gate is
+  the swap criterion, not the speed).  THE SWAP LANDED.
+- **(4) build.rs ROUND-TRIP BUGS FOUND + FIXED (the 466eac6
+  stale-rebuild path, exercised in a fresh worktree)**: (a) cargo-oxide
+  0.4.0 REJECTS `--manifest-path` -> build.rs's own oxide rebuild failed
+  and silently disabled all three oxide kernels; fixed by running
+  `cargo oxide build` with current_dir.  (b) the .oxart OXIDEART
+  container (0.4.0) broke the PTX extractors TWICE: NUL padding after
+  the tag -> empty extraction, and no NUL terminator before the next
+  record -> 18 bytes of trailing symbol name that failed
+  cuModuleLoadData rc=218 (found via bench-probe-q4k-batch + ptxas
+  "Parsing error near q4k_gemv_decode_q8"); fixed by parsing the
+  container format properly (32-byte header, 24-byte payload records
+  with exact offset/len, from the oxide-artifacts crate spec).  After
+  the fix the extracted OUT_DIR PTX is md5-identical to the
+  driver-written crate-root PTX.
+- **(5) RULE CHECK**: `cargo test -p tempura-engine --features cutile`
+  green in the worktree (per-commit rule).  Adoption ladder complete:
+  the kernel now has a passing Lean contract AND green runtime probes.
+
 **STATUS 2026-12-02b (branch `mla-graph`: CUDA-GRAPH CAPTURE FOR THE
 MLA m=1 DECODE STEP -- the mla-fast4 nsys mandate (614k launches + 294k
 D2D + 70k allocs per 2-chunk profile = ~23 launches + 11 copies + 2.7
@@ -801,7 +1003,6 @@ cutile tests 272/272 on fishtank, det=OK at every measured (J,S) point.)**
   state; the dead agent's 7691 -> 8681-8728 sweep was the slow state —
   the +13% same-session delta is the honest number). Engine cutile
   tests 272/272 post-fix, local workspace 975/0 post-fix. MERGED.
-
 
 **STATUS 2026-11-30d (prefill mma FA — the dominant remaining llama.cpp delta
 CLOSED, branch `prefill-fa`: the paged prefill attention now runs on the

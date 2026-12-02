@@ -189,7 +189,7 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   (`system_fingerprint`, `owned_by`, OTel `service.name`) are `tempura`.
 
 - **verus-verified/** (standalone, own `rust-toolchain.toml`, stable 1.96.0) —
-  deductive proofs for ALL inputs. 81 modules, 600 proof functions. Re-declares
+  deductive proofs for ALL inputs. 83 modules, 622 proof functions. Re-declares
   critical structures in `verus!{}` blocks with specs; proves indexing safety,
   struct invariants, state machines, GQA mapping, causal masking, tensor
   parallel sharding, FP8/f16 encodings, BitNet TQ2/I2S packing roundtrips,
@@ -1090,7 +1090,7 @@ cargo test               # 907 test functions (26 ignored)
                          # member, defaults to the cutile feature); on
                          # CPU-only hosts use --exclude tempura-bench-gpu
 cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
-                         # 248 Kani harnesses (kernels+engine). The flag is
+                         # 254 Kani harnesses (kernels+engine). The flag is
                          # REQUIRED: the gemm->pulp dep contains global ASM
                          # that Kani 0.67 cannot compile (without it the
                          # job fails -- CI was silently red on this from
@@ -1101,7 +1101,7 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # the system toolchain; the repo's
                          # rust-toolchain.toml nightly-2026-04-03 is for
                          # cargo oxide only)
-./scripts/run-verus.sh   # 600 Verus proof functions, 81 modules
+./scripts/run-verus.sh   # 622 Verus proof functions, 83 modules
 cargo run -p tempura -- --help   # CLI: serve, pull, list, inspect
 cargo run -p tempura -- serve --model /path/to/model.gguf --port 8080
 ```
@@ -1181,7 +1181,7 @@ code:
 
 ```sh
 cargo test                            # unit + property tests (907 tests)
-cargo kani --package tempura-kernels  # Kani: bounded model checking (240 harnesses)
+cargo kani --package tempura-kernels  # Kani: bounded model checking (254 harnesses)
 ./scripts/run-verus.sh               # Verus: deductive unbounded proofs (588 proof fns, 80 modules)
 ```
 
@@ -1203,14 +1203,17 @@ Kani 0.67.0 runs in CI on every PR and push (`.github/workflows/kani.yml`).
 
 ### Coverage Summary (2026-11-05, machine-counted)
 
-**Kani:** 248 `#[kani::proof]` harnesses across kernels/ and engine/ —
+**Kani:** 254 `#[kani::proof]` harnesses across kernels/ and engine/ —
 attention, RMSNorm, RoPE, matmul, sampling, turboquant, quantized
 (Q4K/Q5K/Q6K/Q2_0/TQ2/I2S/MXFP4 E2M1/UE8M0/NVFP4 UE4M3), KV cache (plain/paged/fp8),
 model, speculative, disaggregated, weights, GGUF, GPU dispatch (grid dims,
 buffer sizes, batch graph eligibility), tl2 LUT, deltanet, MoE, fused,
-guided, ggml ops/repack/vec_dot/dequantize/quantize.
+guided, ggml ops/repack/vec_dot/dequantize/quantize, MLA (absorbed index
+math + rope), gemma4 (KV-slot indirection, per-slot head dims), deltanet
+host (round-robin GQA, conv1d history), cutile pool-path mirrors, heap
+sift primitives (topk fused sampler).
 
-**Verus:** 81 modules, 600 proof functions — indexing safety for all Kani
+**Verus:** 83 modules, 622 proof functions — indexing safety for all Kani
 harnesses that generalize (pure integer/bit), plus struct invariants, loop
 proofs, state machines, GPU kernel decomposition, GQA head mapping, tensor
 parallel sharding, causal masking, flash attention tiles, FP8/f16 encoding,
