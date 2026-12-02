@@ -6272,6 +6272,19 @@ impl CutileGpuModel {
         if std::env::var("TEMPURA_HYBRID_NAMED_GEMV_OFF").is_ok() {
             return self.gemm_d2d(a, weight_name, 1);
         }
+        // prism.hadamard: the folded-basis transform before the GEMM (the
+        // gemm_d2d hook -- the 2026-12-02 capture round DROPPED it here and
+        // the Bonsai attention GEMVs consumed unfolded activations: ppl
+        // 234819 (worse than random) with 0 NaN, caught by the real-model
+        // gate; the tiny-config test has no hadamard runtime and could not
+        // see it).
+        let a_hd;
+        let a = if self.hadamard.is_some() {
+            a_hd = self.hd_prepare(a, weight_name, 1);
+            &a_hd
+        } else {
+            a
+        };
         let dw = match self.device_weights.get(weight_name) {
             Some(d) => d,
             None => return self.gemm_d2d(a, weight_name, 1),
