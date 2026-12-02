@@ -554,6 +554,9 @@ impl CutileDeltaNet {
             // Normalize rank: pooled buffers may come back as reshape views.
             return t.reshape(&[n]).map_err(err);
         }
+        if std::env::var("TEMPURA_GDN_BUF_DEBUG").is_ok() {
+            eprintln!("[gdn-buf] MISS n={n} (stack empty)");
+        }
         Ok(api::zeros::<f32>(&[n])
             .sync_on(stream)
             .map_err(err)?)
