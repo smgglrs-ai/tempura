@@ -101,6 +101,7 @@ use tempura_kernels::oxide_decode_attn_host::OxideDecodeAttn;
 use tempura_kernels::oxide_q2_gemv_host::OxideQ2Gemv;
 use tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv;
 use tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv;
+use tempura_kernels::moe_route_ptx::MoeRoutePtx;
 use tempura_kernels::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE};
 
 use crate::config::ModelConfig;
@@ -841,7 +842,6 @@ struct MlaGpuState {
     moe_sel_expert: RefCell<Option<Arc<Tensor<i32>>>>,
     moe_sel_weight: RefCell<Option<Arc<Tensor<f32>>>>,
     moe_route_bias: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
-    moe_route_score: RefCell<Option<Arc<Tensor<f32>>>>,
     /// Grouped Q6K down staging [n_used, e_inter_q6k] (zero-padded rows:
     /// the pad tail is zeroed at alloc and never written -- the weight
     /// K-pad contributes exact zeros).
@@ -967,6 +967,8 @@ pub struct CutileGpuModel {
     oxide_q4k_gemv: Option<OxideQ4kGemv>,
     /// Hand-optimized oxide Q6_K GEMV kernel (replaces cuTile for M=1 decode).
     oxide_q6k_gemv: Option<OxideQ6kGemv>,
+    /// Hand-written sm_120 PTX MoE router (device-side top-k).
+    moe_route_ptx: Option<MoeRoutePtx>,
     /// Q6_K on-GPU GEMV dispatcher -- shares the same CUDA stream as `matmul`.
     q6k_gemv: CutileQ6kGemv,
     flash_attn: CutileFlashAttention,
@@ -4384,6 +4386,7 @@ impl CutileGpuModel {
         let oxide_q2_gemv = OxideQ2Gemv::try_load(matmul.stream().clone());
         let oxide_q4k_gemv = oxide_q4k_gemv_early; // reuse the early-loaded instance (upload format already matched)
         let oxide_q6k_gemv = OxideQ6kGemv::try_load(matmul.stream().clone());
+        let moe_route_ptx = MoeRoutePtx::try_load(matmul.stream().clone());
         // Oxide decode attention (kv_len read from device pointer at execution time).
         // TEMPURA_NO_OXIDE_ATTN=1 disables the module (attention falls back to
         // cuTile flash-attn, SiLU to the cutile elementwise path) -- numerical
@@ -4820,7 +4823,6 @@ impl CutileGpuModel {
                 moe_sel_expert: RefCell::new(None),
                 moe_sel_weight: RefCell::new(None),
                 moe_route_bias: RefCell::new(HashMap::new()),
-                moe_route_score: RefCell::new(None),
                 moe_u_out: RefCell::new(None),
                 moe_slots: RefCell::new(None),
             }
@@ -4891,6 +4893,7 @@ impl CutileGpuModel {
             debug_nan_trace,
             oxide_q4k_gemv,
             oxide_q6k_gemv,
+            moe_route_ptx,
             flash_attn,
             cutile_rmsnorm,
             cutile_rope,
@@ -5119,6 +5122,7 @@ impl CutileGpuModel {
         let oxide_q2_gemv = OxideQ2Gemv::try_load(matmul.stream().clone());
         let oxide_q4k_gemv = OxideQ4kGemv::try_load(matmul.stream().clone());
         let oxide_q6k_gemv = OxideQ6kGemv::try_load(matmul.stream().clone());
+        let moe_route_ptx = MoeRoutePtx::try_load(matmul.stream().clone());
         let oxide_decode_attn = if softcap_model {
             eprintln!("[cutile] oxide decode-attn disabled (attention softcapping -- PTX kernel has no softcap support)");
             None
@@ -5371,6 +5375,7 @@ impl CutileGpuModel {
             debug_nan_trace,
             oxide_q4k_gemv,
             oxide_q6k_gemv,
+            moe_route_ptx,
             flash_attn,
             cutile_rmsnorm,
             cutile_rope,
@@ -13244,32 +13249,21 @@ impl CutileGpuModel {
             }
             (e.as_ref().unwrap().clone(), w.as_ref().unwrap().clone())
         };
-        let sc_buf = {
-            let mut c = ms.moe_route_score.borrow_mut();
-            if c.as_ref().map(|t| t.size() != n_experts).unwrap_or(true) {
-                *c = Some(
-                    api::zeros::<f32>(&[n_experts])
-                        .sync_on(stream)
-                        .expect("MLA GPU: moe route score buf alloc failed")
-                        .into(),
-                );
-            }
-            c.as_ref().unwrap().clone()
-        };
-        tempura_kernels::cutile_elementwise::moe_route_dev(
-            logits_dev,
-            &bias,
-            &se,
-            &sw,
-            &sc_buf,
-            n_experts,
-            n_used,
-            ds.sigmoid_gating,
-            ds.weights_norm,
-            ds.routed_scaling_factor.unwrap_or(1.0),
-            stream,
-        )
-        .expect("MLA GPU: device moe routing failed");
+        self.moe_route_ptx
+            .as_ref()
+            .expect("MLA GPU: moe_route_ptx not loaded")
+            .route(
+                logits_dev,
+                &bias,
+                &se,
+                &sw,
+                n_experts,
+                n_used,
+                ds.sigmoid_gating,
+                ds.weights_norm,
+                ds.routed_scaling_factor.unwrap_or(1.0),
+            )
+            .expect("MLA GPU: device moe routing failed");
         (se, sw)
     }
 
@@ -13342,7 +13336,8 @@ impl CutileGpuModel {
                 .contains_key(&format!("{p}.mlp.moe_blob.up"));
         let route_grouped = grouped_pre
             && down_grouped
-            && n_experts.is_power_of_two()
+            && self.moe_route_ptx.is_some()
+            && n_experts <= 2048
             && std::env::var("TEMPURA_NO_MOE_ROUTE").as_deref() != Ok("1");
 
         // Device routing output (route_grouped only): the persistent
