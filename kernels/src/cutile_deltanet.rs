@@ -523,7 +523,14 @@ pub mod kernels {
 /// reused only after every consumer launch on the shared stream, so
 /// reuse is ordered by the stream (the gemm-slot pattern).
 pub struct CutileDeltaNet {
-    bufs: std::cell::RefCell<std::collections::HashMap<usize, Tensor<f32>>>,
+    /// Size-keyed buffer STACK (LIFO). The old single-entry map dropped
+    /// same-size puts (insert replaces) -- q/k/v and alpha/beta share sizes,
+    /// so every step re-allocated 3-4 buffers and no address was ever stable
+    /// across steps (fatal under CUDA-graph capture, which bakes addresses).
+    /// A stack keeps every put: the take/put sequence of a deterministic
+    /// decode step cycles the same buffer set, so addresses stabilize after
+    /// the first step.
+    bufs: std::cell::RefCell<std::collections::HashMap<usize, Vec<Tensor<f32>>>>,
 }
 
 unsafe impl Send for CutileDeltaNet {}
@@ -543,7 +550,7 @@ impl CutileDeltaNet {
     }
 
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
-        if let Some(t) = self.bufs.borrow_mut().remove(&n) {
+        if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
             // Normalize rank: pooled buffers may come back as reshape views.
             return t.reshape(&[n]).map_err(err);
         }
@@ -554,7 +561,7 @@ impl CutileDeltaNet {
 
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
         debug_assert_eq!(t.size(), n);
-        self.bufs.borrow_mut().insert(n, t);
+        self.bufs.borrow_mut().entry(n).or_default().push(t);
     }
 
     /// Largest power-of-two channel tile dividing `conv_dim` (and the
@@ -761,7 +768,7 @@ impl CutileDeltaNet {
     /// Return a pooled output buffer after its consumer launched (the
     /// gemm-slot reuse discipline: single stream, consumed-before-reuse).
     pub fn recurrent_ret(&self, t: Tensor<f32>) {
-        self.bufs.borrow_mut().insert(t.size(), t);
+        self.bufs.borrow_mut().entry(t.size()).or_default().push(t);
     }
 
     /// [`Self::recurrent_ret`] from an Arc the consumer held (best effort:
@@ -769,7 +776,7 @@ impl CutileDeltaNet {
     /// on the next call -- correct, just slower).
     pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
         if let Ok(t) = Arc::try_unwrap(t) {
-            self.bufs.borrow_mut().insert(t.size(), t);
+            self.bufs.borrow_mut().entry(t.size()).or_default().push(t);
         }
     }
 
@@ -818,7 +825,7 @@ impl CutileDeltaNet {
         .async_on(stream)
         .map_err(err)? };
         let dn_back = Arc::try_unwrap(dn).expect("gdn_norm_z: dn Arc reclaim");
-        self.bufs.borrow_mut().insert(dn_size, dn_back);
+        self.bufs.borrow_mut().entry(dn_size).or_default().push(dn_back);
         Ok(out_part.unpartition())
     }
 }

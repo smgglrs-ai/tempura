@@ -863,6 +863,99 @@ impl CutileRoPE {
         Ok(Arc::new(z_t.unpartition()))
     }
 
+    /// Host-side cos/sin tables for [`Self::forward_device_scratch_partial_persistent`]:
+    /// the EXACT formula of `forward_device_scratch_partial`'s cache-miss path
+    /// (the wrapper refreshes persistent device tensors with this content
+    /// before each CUDA-graph replay -- bit-identical to the eager upload).
+    pub fn partial_cos_sin_host(
+        &self,
+        position: u32,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        theta: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let rh = rope_dim / 2;
+        let num_sh = n_heads;
+        let mut freqs = vec![0.0f32; rh];
+        let pos = position as f32;
+        for d in 0..rh {
+            freqs[d] = pos / theta.powf(2.0 * d as f32 / rope_dim as f32);
+        }
+        let mut cos_exp = vec![0.0f32; num_sh * rh];
+        let mut sin_exp = vec![0.0f32; num_sh * rh];
+        for h in 0..n_heads {
+            for d in 0..rh {
+                let f = freqs[d];
+                cos_exp[h * rh + d] = f.cos() * self.mscale;
+                sin_exp[h * rh + d] = f.sin() * self.mscale;
+            }
+        }
+        (cos_exp, sin_exp)
+    }
+
+    /// [`Self::forward_device_scratch_partial`] with CALLER-PROVIDED
+    /// persistent cos/sin tables (CUDA-graph capture: the eager path
+    /// allocates + uploads fresh tables per position, which is illegal
+    /// inside capture and address-unstable across steps; the wrapper
+    /// refreshes the persistent tensors' CONTENT before each replay).
+    /// Same kernel, same generics, same z scratch -- bit-identical to the
+    /// eager cache-hit path given equal table content.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_device_scratch_partial_persistent(
+        &self,
+        x_dev: &Arc<Tensor<f32>>,
+        cos_t: Arc<Tensor<f32>>,
+        sin_t: Arc<Tensor<f32>>,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        scratch: &mut RopeScratch,
+        stream: &Arc<Stream>,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let num_sh = seq_len * n_heads;
+        if scratch.head_dim != head_dim {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_device_scratch_partial_persistent: scratch head_dim {} != {head_dim}",
+                scratch.head_dim
+            )));
+        }
+        if rope_dim % 2 != 0 || head_dim % rope_dim != 0 || !rope_dim.is_power_of_two() {
+            return Err(KernelError::InvalidConfig(format!(
+                "partial rope: rope_dim {rope_dim} must be an even power of two dividing \
+                 head_dim {head_dim}"
+            )));
+        }
+        let rh = rope_dim / 2;
+        let tph = head_dim / rh;
+        scratch.ensure_capacity(num_sh, stream)?;
+
+        let z_tensor = scratch
+            .z
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .unwrap_or_else(|| {
+                api::zeros::<f32>(&[scratch.cap_num_sh * scratch.head_dim])
+                    .sync_on(stream)
+                    .expect("RopeScratch: z fallback alloc failed")
+            });
+        let (z_t, _x, _c, _s) = unsafe {
+            kernels::cutile_rope_interleaved_partial(
+                z_tensor.partition([rh]),
+                x_dev.clone(),
+                cos_t,
+                sin_t,
+            )
+            .generics(vec![rh.to_string(), tph.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
+        let z_arc = Arc::new(z_t.unpartition());
+        scratch.z = Some(z_arc.clone());
+        Ok(z_arc)
+    }
+
     /// Apply RoPE on device, reusing pre-allocated scratch buffers.
     ///
     /// Falls back to the allocating `forward_device` path when `seq_len * n_heads`
