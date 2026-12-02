@@ -6263,6 +6263,9 @@ impl CutileGpuModel {
     /// gemm_d2d for non-f32 weights or k_pad not divisible by 128 (the
     /// graph eligibility check rejects those models).
     fn gemm_f32_m1_named(&self, a: &Arc<Tensor<f32>>, weight_name: &str) -> Arc<Tensor<f32>> {
+        if std::env::var("TEMPURA_HYBRID_NAMED_GEMV_OFF").is_ok() {
+            return self.gemm_d2d(a, weight_name, 1);
+        }
         let dw = match self.device_weights.get(weight_name) {
             Some(d) => d,
             None => return self.gemm_d2d(a, weight_name, 1),
@@ -16535,7 +16538,9 @@ impl CutileGpuModel {
         // (the eager path used to D2H + re-upload it; a pure copy, so the
         // values are identical, but the round trip is per-step host work
         // and illegal inside CUDA-graph capture).
-        let last_dev: Arc<Tensor<f32>> = if seq_len == 1 {
+        let last_dev: Arc<Tensor<f32>> = if seq_len == 1
+            && std::env::var("TEMPURA_HYBRID_DIRECT_LAST_OFF").is_err()
+        {
             hidden_dev.clone()
         } else {
             let last = self.download_last_row_compact(&hidden_dev, seq_len, h);
