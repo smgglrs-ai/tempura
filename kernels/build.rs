@@ -230,23 +230,38 @@ import sys, struct
 with open(sys.argv[1], 'rb') as f:
     data = f.read()
 
-tag = b'oxide_gemv.ptx\x00'
-idx = data.find(tag)
-if idx == -1:
-    print('PTX tag not found in binary', file=sys.stderr)
-    sys.exit(1)
-
-ptx_start = idx + len(tag)
-# cargo-oxide >= 0.4.0 pads the .oxart tag with NUL bytes before the
-# content; without this skip the scan-to-next-NUL extracts an EMPTY PTX
-# (found 2026-12-02 against a 0.4.0-built binary).
-while ptx_start < len(data) and data[ptx_start] == 0:
-    ptx_start += 1
-ptx_end = ptx_start
-while ptx_end < len(data) and data[ptx_end] != 0:
-    ptx_end += 1
-
-sys.stdout.buffer.write(data[ptx_start:ptx_end])
+# Parse the .oxart OXIDEART container (oxide-artifacts crate format:
+# 32-byte header, 24-byte payload records with exact data offset/len).
+# The old find-tag-then-scan-to-NUL heuristic broke twice against
+# cargo-oxide 0.4.0 binaries (NUL padding after the tag -> empty
+# extraction; no NUL terminator before the next record -> trailing junk
+# that fails cuModuleLoadData with rc=218). Found 2026-12-02.
+want = b'oxide_gemv.ptx'
+pos = data.find(b'OXIDEART')
+while pos != -1:
+    if pos + 32 > len(data):
+        break
+    version, hlen = struct.unpack_from('<HH', data, pos + 8)
+    if hlen != 32 or version not in (1, 2):
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    (total,) = struct.unpack_from('<I', data, pos + 12)
+    blob = data[pos:pos + total]
+    if len(blob) < total:
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    name_len, target_len, payload_count, _entries = struct.unpack_from('<HHHH', blob, 16)
+    cur = 32 + name_len + target_len
+    for idx in range(payload_count):
+        rec = cur + idx * 24
+        doff, dlen, noff = struct.unpack_from('<III', blob, rec + 4)
+        (nlen,) = struct.unpack_from('<H', blob, rec + 16)
+        if blob[noff:noff + nlen] == want:
+            sys.stdout.buffer.write(blob[doff:doff + dlen])
+            sys.exit(0)
+    pos = data.find(b'OXIDEART', pos + 1)
+print('payload %s not found in .oxart section' % want.decode(), file=sys.stderr)
+sys.exit(1)
 "#;
 
     let output = Command::new("python3")
@@ -338,28 +353,37 @@ fn build_oxide_q4k_gemv(out_dir: &str) {
     }
 
     let extract_script = r#"
-import sys
+import sys, struct
 
 with open(sys.argv[1], 'rb') as f:
     data = f.read()
 
-tag = b'oxide_gemv_q4k.ptx\x00'
-idx = data.find(tag)
-if idx == -1:
-    print('PTX tag not found in binary', file=sys.stderr)
-    sys.exit(1)
-
-ptx_start = idx + len(tag)
-# cargo-oxide >= 0.4.0 pads the .oxart tag with NUL bytes before the
-# content; without this skip the scan-to-next-NUL extracts an EMPTY PTX
-# (found 2026-12-02 against a 0.4.0-built binary).
-while ptx_start < len(data) and data[ptx_start] == 0:
-    ptx_start += 1
-ptx_end = ptx_start
-while ptx_end < len(data) and data[ptx_end] != 0:
-    ptx_end += 1
-
-sys.stdout.buffer.write(data[ptx_start:ptx_end])
+want = b'oxide_gemv_q4k.ptx'
+pos = data.find(b'OXIDEART')
+while pos != -1:
+    if pos + 32 > len(data):
+        break
+    version, hlen = struct.unpack_from('<HH', data, pos + 8)
+    if hlen != 32 or version not in (1, 2):
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    (total,) = struct.unpack_from('<I', data, pos + 12)
+    blob = data[pos:pos + total]
+    if len(blob) < total:
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    name_len, target_len, payload_count, _entries = struct.unpack_from('<HHHH', blob, 16)
+    cur = 32 + name_len + target_len
+    for idx in range(payload_count):
+        rec = cur + idx * 24
+        doff, dlen, noff = struct.unpack_from('<III', blob, rec + 4)
+        (nlen,) = struct.unpack_from('<H', blob, rec + 16)
+        if blob[noff:noff + nlen] == want:
+            sys.stdout.buffer.write(blob[doff:doff + dlen])
+            sys.exit(0)
+    pos = data.find(b'OXIDEART', pos + 1)
+print('payload %s not found in .oxart section' % want.decode(), file=sys.stderr)
+sys.exit(1)
 "#;
 
     let output = Command::new("python3")
@@ -451,28 +475,37 @@ fn build_oxide_q6k_gemv(out_dir: &str) {
     }
 
     let extract_script = r#"
-import sys
+import sys, struct
 
 with open(sys.argv[1], 'rb') as f:
     data = f.read()
 
-tag = b'oxide_gemv_q6k.ptx\x00'
-idx = data.find(tag)
-if idx == -1:
-    print('PTX tag not found in binary', file=sys.stderr)
-    sys.exit(1)
-
-ptx_start = idx + len(tag)
-# cargo-oxide >= 0.4.0 pads the .oxart tag with NUL bytes before the
-# content; without this skip the scan-to-next-NUL extracts an EMPTY PTX
-# (found 2026-12-02 against a 0.4.0-built binary).
-while ptx_start < len(data) and data[ptx_start] == 0:
-    ptx_start += 1
-ptx_end = ptx_start
-while ptx_end < len(data) and data[ptx_end] != 0:
-    ptx_end += 1
-
-sys.stdout.buffer.write(data[ptx_start:ptx_end])
+want = b'oxide_gemv_q6k.ptx'
+pos = data.find(b'OXIDEART')
+while pos != -1:
+    if pos + 32 > len(data):
+        break
+    version, hlen = struct.unpack_from('<HH', data, pos + 8)
+    if hlen != 32 or version not in (1, 2):
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    (total,) = struct.unpack_from('<I', data, pos + 12)
+    blob = data[pos:pos + total]
+    if len(blob) < total:
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    name_len, target_len, payload_count, _entries = struct.unpack_from('<HHHH', blob, 16)
+    cur = 32 + name_len + target_len
+    for idx in range(payload_count):
+        rec = cur + idx * 24
+        doff, dlen, noff = struct.unpack_from('<III', blob, rec + 4)
+        (nlen,) = struct.unpack_from('<H', blob, rec + 16)
+        if blob[noff:noff + nlen] == want:
+            sys.stdout.buffer.write(blob[doff:doff + dlen])
+            sys.exit(0)
+    pos = data.find(b'OXIDEART', pos + 1)
+print('payload %s not found in .oxart section' % want.decode(), file=sys.stderr)
+sys.exit(1)
 "#;
 
     let output = Command::new("python3")
