@@ -1,2 +1,0 @@
-cargo:rerun-if-changed=build.rs
-cargo:rerun-if-changed=../tools/oxide-decode-attn/oxide_decode_attn.ptx
