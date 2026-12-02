@@ -75,7 +75,11 @@ fn f16_to_f32(h: u32) -> f32 {
 }
 
 /// f32 -> f16 bits stored in low 16 of u16, device-safe.
+/// Unused by kernels since the launch swap (both verified twins inline the
+/// body per the Lean recipe); kept as the semantic reference the twins'
+/// inline copies are byte-compared against.
 #[inline(always)]
+#[allow(dead_code)]
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = (bits >> 31) << 15;
@@ -125,7 +129,10 @@ fn warp_reduce_max_f32(mut v: f32) -> f32 {
 /// One Q8_1 element quantize: round-to-nearest via trunc(qf +/- 0.5),
 /// clamp to [-127, 127]. Identical arithmetic to the pre-2026-11-28
 /// quantize_q8_1 kernel (byte-identity requirement).
+/// Unused by kernels since the launch swap (the verified twin inlines the
+/// body); kept as the semantic reference.
 #[inline(always)]
+#[allow(dead_code)]
 fn quantize_q8_1_elem(xi: f32, d: f32) -> i32 {
     let qf = xi / d;
     let rounded = (qf + if qf >= 0.0 { 0.5 } else { -0.5 }) as i32;
@@ -912,107 +919,17 @@ mod kernels {
         }
     }
 
-    /// Quantize f32 activations to Q8_1 packed format on GPU.
-    ///
-    /// 2026-11-28 layout (the 0.79-vs-0.34 ms differential lever): 8 lanes
-    /// per 32-element Q8_1 block, each lane owning 4 CONSECUTIVE elements
-    /// and building its packed u32 entirely in registers -- the old
-    /// 1-element-per-lane layout spent 3 cross-lane pack shuffles + a
-    /// 32-lane rowsum butterfly per block. A warp covers 4 blocks; the
-    /// 8-lane max/sum butterflies use XOR deltas 1/2/4, which stay inside
-    /// the aligned 8-lane group owning the block. Per-element arithmetic
-    /// (amax -> d = amax/127 -> trunc-rounded q -> clamp) and the qs/ds
-    /// layouts are UNCHANGED, so the emitted bytes are IDENTICAL to the
-    /// previous kernel (max and integer-sum reductions are exact
-    /// regardless of tree shape).
-    ///
-    ///   out_qs[blk * 8 + s] = lane s's packed i8 quartet
-    ///   out_ds[blk]         = f16 scale d (low u16) | exact q8 rowsum (high u16)
-    ///
-    /// Grid:  ceil(n_blocks / (WARPS_PER_BLOCK * 4)) blocks
-    /// Block: WARPS_PER_BLOCK * 32 threads
-    #[kernel]
-    pub fn quantize_q8_1(
-        mut out_qs: DisjointSlice<u32>,  // [K/4] packed i8 activations
-        mut out_ds: DisjointSlice<u32>,  // [K/32] f16 scale (u16 in low bits)
-        x: &[f32],
-        k: u32,
-    ) {
-        let tid     = thread::threadIdx_x();
-        let bid     = thread::blockIdx_x();
-        let warp_id = tid / 32;
-        let lane    = tid % 32;
-        let n_blocks = (k + 31) / 32;
-        let gw  = bid * WARPS_PER_BLOCK + warp_id;  // global warp id
-        let blk = gw * 4 + lane / 8;                // this lane's Q8_1 block
-        if blk >= n_blocks {
-            return;
-        }
-        let s    = lane % 8;
-        let base = blk * 32 + s * 4;
-
-        // Load this lane's 4 elements (per-element range guard: identical
-        // zero-fill semantics to the previous kernel for any k).
-        let x0 = if base     < k { unsafe { *x.get_unchecked(base as usize) } } else { 0.0_f32 };
-        let x1 = if base + 1 < k { unsafe { *x.get_unchecked((base + 1) as usize) } } else { 0.0_f32 };
-        let x2 = if base + 2 < k { unsafe { *x.get_unchecked((base + 2) as usize) } } else { 0.0_f32 };
-        let x3 = if base + 3 < k { unsafe { *x.get_unchecked((base + 3) as usize) } } else { 0.0_f32 };
-
-        let a0 = if x0 < 0.0 { -x0 } else { x0 };
-        let a1 = if x1 < 0.0 { -x1 } else { x1 };
-        let a2 = if x2 < 0.0 { -x2 } else { x2 };
-        let a3 = if x3 < 0.0 { -x3 } else { x3 };
-        let mut m = a0;
-        if a1 > m { m = a1; }
-        if a2 > m { m = a2; }
-        if a3 > m { m = a3; }
-        let mut amax = m;
-        let t = warp::shuffle_xor_f32(amax, 1); if t > amax { amax = t; }
-        let t = warp::shuffle_xor_f32(amax, 2); if t > amax { amax = t; }
-        let t = warp::shuffle_xor_f32(amax, 4); if t > amax { amax = t; }
-
-        let d = if amax == 0.0 { 1.0_f32 } else { amax / 127.0_f32 };
-
-        // Quantize: round to nearest (trunc of qf +/- 0.5), clamp to [-127, 127]
-        let qi0 = quantize_q8_1_elem(x0, d);
-        let qi1 = quantize_q8_1_elem(x1, d);
-        let qi2 = quantize_q8_1_elem(x2, d);
-        let qi3 = quantize_q8_1_elem(x3, d);
-
-        let packed = ((qi0 as u32) & 0xFF)
-            | (((qi1 as u32) & 0xFF) << 8)
-            | (((qi2 as u32) & 0xFF) << 16)
-            | (((qi3 as u32) & 0xFF) << 24);
-
-        // Word-write guard identical to the previous kernel (write only
-        // when the quartet's first element is in range).
-        if base < k {
-            unsafe { *out_qs.get_unchecked_mut((blk * 8 + s) as usize) = packed; }
-        }
-        // Exact integer warp sum of the block's q8 values (|sum| <= 32*127
-        // < 2^12, fits s16; the 8-lane butterfly equals the old 32-lane
-        // one modulo 2^32, and only the low 16 bits are stored). Stashed
-        // in the HIGH 16 bits of the ds word for the mma128 prefill
-        // kernel's Q4K min-term; all other consumers read only the low
-        // f16 and ignore the high bits.
-        let mut sumqi = (qi0.wrapping_add(qi1).wrapping_add(qi2).wrapping_add(qi3)) as u32;
-        sumqi = sumqi.wrapping_add(warp::shuffle_xor(sumqi, 1));
-        sumqi = sumqi.wrapping_add(warp::shuffle_xor(sumqi, 2));
-        sumqi = sumqi.wrapping_add(warp::shuffle_xor(sumqi, 4));
-        if s == 0 {
-            unsafe {
-                *out_ds.get_unchecked_mut(blk as usize) =
-                    (f32_to_f16_bits(d) as u32) | ((sumqi & 0xFFFF) << 16);
-            }
-        }
-
-    // MERGE NOTE (2026-11-29, verify-adoption merge): main independently
-    // landed a faster 8-lane rewrite of quantize_q8_1 (same day, byte-identical
-    // outputs, 0.79 -> 0.28 ms/step) which stays the PRODUCTION entry point;
-    // this Lean-verified 32-lane form is kept as quantize_q8_1_verified so the
-    // #[verify] proof + adoption recipe remain live in-crate. Follow-up:
-    // re-express the 8-lane kernel in the verified grammar (helpers must be
-    // inline-expanded; see kernels/AGENTS.md recipe).
+    // LAUNCH SWAP (2026-12-02, the recorded verify-adoption follow-up): the
+    // production entry point `quantize_q8_1` below IS the Lean-verified 8-lane
+    // form (was `quantize_q8_1_verified8`); the pre-swap DisjointSlice body is
+    // retired (git history: 7e9dd13) -- byte-identical outputs by construction
+    // (per-element arithmetic, qs/ds layouts and the ds rowsum stash are
+    // unchanged; the max/integer-sum butterflies are exact regardless of tree
+    // shape), and the fishtank round re-proved the contract in
+    // `cargo oxide build` (zero trap branches in the emitted PTX) and re-ran
+    // the probe/sanitizer battery + the pp128 fingerprint gate unchanged.
+    // This 32-lane twin stays as the recipe document for the #[verify]
+    // grammar (the first kernel verified, 2026-11-28).
     // NOTE: the params are `&mut [u32]` (not DisjointSlice) so the derived
     // write indices (q8_blk*8 + lane/4, q8_blk) can be safe indexed stores
     // Lean reasons about -- DisjointSlice's safe accessor only accepts the
@@ -1166,8 +1083,11 @@ mod kernels {
         }
     }
 
-    /// The PRODUCTION 8-lane `quantize_q8_1` re-expressed in the verified
-    /// grammar (2026-11-30, the recorded verify-adoption follow-up).
+    /// The PRODUCTION `quantize_q8_1`: the 8-lane kernel re-expressed in the
+    /// verified grammar (2026-11-30 twin, LAUNCH-SWAPPED 2026-12-02 after the
+    /// fishtank round: Lean re-proved in `cargo oxide build`, proven bounds
+    /// checks erased from the PTX, probe/sanitizer battery + pp128
+    /// fingerprint unchanged).
     /// Byte-identical outputs by construction: per-element arithmetic,
     /// qs/ds layouts, and the ds rowsum stash are unchanged, and the
     /// reductions (max and integer-sum butterflies) are exact regardless
@@ -1197,10 +1117,10 @@ mod kernels {
     ///   divisions of gid (identity and /8), injective on their guarded
     ///   domains.
     ///
-    /// NOTE: `quantize_q8_1` (DisjointSlice form) stays the production
-    /// entry point until the fishtank round swaps the launch to this
-    /// twin and re-runs the probe/sanitizer battery (the same adoption
-    /// ladder `quantize_q8_1_verified` documents).
+    /// NOTE: the pre-swap DisjointSlice form used `get_unchecked_mut` writes
+    /// (no static bounds reasoning); this form's writes are SAFE indexed
+    /// stores whose mir.assert checks Lean proves redundant -- same {ptr,
+    /// len} ABI, so the tempura host wrapper's raw launch is unchanged.
     #[launch_contract(
         domain = 1,
         block = (128, 1, 1),
@@ -1208,7 +1128,7 @@ mod kernels {
     )]
     #[verify(no_oob_idx(x, out_qs, out_ds), disjoint_writes(out_qs, out_ds))]
     #[kernel]
-    pub fn quantize_q8_1_verified8(
+    pub fn quantize_q8_1(
         out_qs: &mut [u32],  // [K/4] packed i8 activations
         out_ds: &mut [u32],  // [K/32] f16 scale (u16 in low bits)
         x: &[f32],
@@ -1318,7 +1238,6 @@ mod kernels {
                 out_ds[(gid / 8) as usize] = h | ((sumqi & 0xFFFF) << 16);
             }
         }
-    }
     }
 
     /// Q4_K GEMV v2: K-loop parallelism + mini-warp dp4a (combined Opt 7+8).
