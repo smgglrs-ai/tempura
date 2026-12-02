@@ -563,6 +563,12 @@ impl CutileKvCache {
         self.k_device.ptr(layer) + self.kv_base_byte_offset()
     }
 
+    /// [`Self::pool_row_base`] for the V pool (the hybrid attention path's
+    /// device-offset scatter append -- K and V are separate pools there).
+    pub fn pool_row_base_v(&self, layer: usize) -> cuda_core::sys::CUdeviceptr {
+        self.v_device.ptr(layer) + self.kv_base_byte_offset()
+    }
+
     /// The persistent device kv_len scalar tensor (created by
     /// `paged_attn_inputs`; `None` before the first call).
     pub fn kv_len_dev_tensor(&self) -> Option<Arc<Tensor<i32>>> {

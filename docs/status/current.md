@@ -6116,6 +6116,96 @@ within noise of a0a4dc78a).**
       cross-validation vectors via tests-ggml/gen_test_vectors.c next time
       a llama.cpp build is available; GPU NVFP4 kernels (Blackwell
       cvt.rn.satfinite.e2m1x2) remain open.
+**STATUS 2026-12-02f (hybrid-graph round COMPLETE, branch `hybrid-graph`:
+CUDA-GRAPH CAPTURE FOR THE HYBRID (BONSAI) m=1 DECODE STEP —
+BIT-IDENTICAL to the eager default arm on both models, nll EXACTLY equal,
+4B decode +23% / 27B +12% through the server, engine cutile 276/276,
+coherent greedy server smoke on both arms):**
+
+- THE GRAPH (`forward_hybrid_decode_graph` in cutile_gpu_forward.rs):
+  captures the full hybrid body after 3 warm-up steps, replays
+  thereafter. Capture-stable machinery, each mirroring the mla-graph
+  checklist: (a) per-step values DEVICE-READ — the embedding row
+  (d_embed H2D), the per-attention-layer rope tables (persistent
+  per-layer cos/sin quads, CONTENT refreshed in place per replay by
+  `hybrid_graph_pre_step` — the host formula is the eager cache-miss
+  path verbatim, so the tables are bit-equal), the kv_len scalar
+  (`paged_attn_inputs_no_write`), and the KV write offset
+  (`kv_scatter_write.copy_with_device_offset` — the plain append bakes
+  the host seq_len). (b) the CONV-HISTORY PING-PONG is NOT baked: the
+  graph mode uses a SNAPSHOT pattern — each captured step D2D-copies
+  hist[cur] -> hist[1-cur] (the snapshot), conv reads hist[cur],
+  hist_update reads the snapshot + x and writes hist[cur] IN PLACE
+  (stream-ordered after conv's read); the eager ping-pong phase never
+  flips under the graph and values are pure-copy identical. (c) the
+  GDN recurrence state is updated IN PLACE by gdn_recurrent (input ==
+  output buffer — the state advances across replays by construction);
+  the CutileDeltaNet buffer pool became a SIZE-KEYED LIFO STACK (the
+  old single-entry map dropped same-size puts — q/k/v and alpha/beta
+  share sizes — so addresses never stabilized and capture baked
+  one-shot buffers). (d) residual adds run a FIXED TWO-CELL ROTATION
+  (`hybrid_add_rot`) — the eager single-cell reclaim would reuse a
+  buffer that is an input to a recorded op. (e) the m=1 GEMMs route
+  through the NAME-KEYED coalesced-GEMV pool (f32, 128-divisible
+  k_pad) or the packed-Q2 oxide GEMV — both address-stable; the qkv
+  bias apply unwraps and re-parks the pooled tensor so no dangling
+  second Arc reference blocks the next take (the 2026-12-02 capture
+  round's aliasing fixes). (f) the hadamard fold writes its final
+  scale stage into a POOLED clean buffer (`transform_into`) and parks
+  the RESHAPE VIEW as the sole storage holder (a live base+view pair
+  trips cutile's shared-storage assert on the 27B warmup). Stale-graph
+  validation covers the KV pool K/V pointers, block table, kv_len
+  scalar, capacity_gen, GDN state + history pointers, and all rope
+  table pointers; any eager forward (prefill chunk, bisect arm)
+  invalidates. TEMPURA_NO_HYBRID_GRAPH=1 is the whole-graph bisect;
+  every other bisect env opts the graph off at eligibility.
+- THE DIVERGENCE HUNT (eager-vs-graph, the round's mid-section): the
+  debug ladder was per-step lp precision + TEMPURA_PPL_DUMP_LOGITS_STEP
+  (full logit dumps at chunk-0 scored position first+k on both arms).
+  Final state: step-4 and step-5 27B dumps BYTE-IDENTICAL between arms,
+  and the full-chunk nll is EXACTLY equal on both arms — the earlier
+  divergence was the buffer-lifecycle bug set above (dropped-fold
+  ppl regression from a missing hd_prepare hook in gemm_f32_m1_named,
+  the gdn pool map dropping same-size puts, the qkv-bias pool
+  aliasing, the hd_prepare tail left broken mid-edit), fixed across
+  c77648e..97826c1; the cuda-oxide "mutable partition from shared
+  tensor storage" panic on the 27B warmup was the same class (the
+  parked-view fix, c8b5b1d).
+- SERVING (the round's second find): GPU hybrid serving PANICKED on
+  current main — the p24 multi-session engine routes every decode tick
+  through forward_batch_with_kvs_greedy, whose hybrid assert
+  ("batch decode is v1-unsupported", from the gdn-gpu round) fires on
+  the FIRST decode step (prefill is fine — it goes through
+  forward_with_kv's hybrid branch). Fix: `hybrid_batch_step` on
+  CutileInferenceWrapper routes the m=1 tick through forward_hybrid
+  against the WRAPPER-level GPU KV cache (the per-session pool runs
+  are unused on hybrid) — which carries the decode graph. v1 stays
+  single-session: m>1 hybrid ticks keep the assert (concurrent hybrid
+  clients remain unsupported). The server also silently runs CPU
+  without `--device cuda` (pre-existing; scripts/hybrid-graph-gates.sh
+  passes it).
+- GATES (fishtank, RTX 5090): Bonsai 2 4B 32-chunk ppl **14.4461 =
+  1.0001x llama.cpp CUDA** (nll 21063.7543 EXACTLY equal on both arms,
+  0 NaN); 27B 16-chunk **10.2719 = 1.0001x** (nll 8861.0019 EXACTLY
+  equal both arms, 0 NaN; graph-arm re-runs nll-stable =
+  determinism). TIMING (server tg256 greedy, 3 runs each):
+  4B eager 32.9 -> graph **40.5 tok/s (+23%)**; 27B eager 9.7 ->
+  graph **10.9 tok/s (+12%)**; pp unchanged (prefill identical); eval
+  wall 4B 32-chunk 210.9 -> 166.2 s, 27B 16-chunk 415.8 -> 374.3 s.
+  5 captures per graph-arm server session (one per request — each
+  prefill invalidates; ~0 cost), 0 stale re-captures at these context
+  lengths (the wrapper-level f32 pool is 4096 tokens). Engine
+  `cargo test -p tempura-engine --features cutile` 276/276 (incl. the
+  tiny-config hybrid-graph capture test, greedy-vs-CPU <= 2e-3 +
+  graph-active assert). Coherent greedy server smoke on both arms,
+  identical completions.
+- Open: the m>=2/ragged batch hybrid path (v1 assert, needs per-session
+  GDN state on device), capture currently re-runs after every prefill
+  chunk (per-request, cheap), the GDN/attention JIT warm-up still
+  dominates short generations (recorded 2026-12-01e follow-up), and
+  contexts beyond the 4096-token wrapper pool will trigger growth ->
+  re-capture (extend-in-place keeps pointers; a realloc re-captures
+  via the pointer validation).
+
 - [ ] Multimodal input (Bonsai 2 is text+image; no vision encoder path)
 - [ ] TQ1_0 GPU kernel (CPU-only today)
-

@@ -12,6 +12,7 @@ tempura-debug-out.txt
 
 # Build artifacts (non-default target dirs)
 target-nofma/
+target-check/
 
 # Claude Code worktrees
 .claude/worktrees/

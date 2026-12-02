@@ -245,6 +245,61 @@ impl Drop for MlaDecodeGraph {
 unsafe impl Send for MlaDecodeGraph {}
 unsafe impl Sync for MlaDecodeGraph {}
 
+/// Persistent per-attention-layer rope tables for the hybrid decode graph
+/// (cos/sin content refreshed in place by the wrapper before each replay --
+/// the mla-graph rope-table pattern; per-layer because
+/// `layer_rope_theta` may differ).
+struct HybridRopeTables {
+    cos_q: Arc<Tensor<f32>>,
+    sin_q: Arc<Tensor<f32>>,
+    cos_k: Arc<Tensor<f32>>,
+    sin_k: Arc<Tensor<f32>>,
+    /// The layer index (for theta lookup during refresh).
+    layer: usize,
+}
+
+/// Hybrid (Bonsai/qwen35) m=1 decode CUDA graph -- the forward_mla_decode_graph
+/// template applied to forward_hybrid. Captures the full layer loop (GDN
+/// sublayers with the in-place recurrence state + snapshot-stable conv
+/// history, attention sublayers with the device-offset KV append +
+/// persistent rope tables, FFN + lm_head) after a 3-step eager warm-up and
+/// replays with every per-step value DEVICE-READ. BIT-IDENTICAL to the
+/// eager default arm: same kernels, same op order, same values -- only
+/// buffer addresses and the launch mechanism differ.
+struct HybridDecodeGraph {
+    cu_exec: cuda_core::sys::CUgraphExec,
+    cu_graph: cuda_core::sys::CUgraph, // kept alive; node handles reference it
+    device: Arc<cuda_core::Device>,
+    /// K/V pool device pointers per ATTENTION layer (cache_layer_map slot).
+    captured_k_ptrs: Vec<u64>,
+    captured_v_ptrs: Vec<u64>,
+    captured_block_table_ptr: u64,
+    captured_kv_len_dev_ptr: u64,
+    captured_capacity_gen: usize,
+    /// GDN recurrence-state + conv-history buffer pointers per DeltaNet
+    /// layer (the position-0 reset replaces these tensors -- re-capture).
+    captured_gdn_state_ptrs: Vec<u64>,
+    captured_gdn_hist_ptrs: Vec<u64>,
+    /// Persistent rope-table pointers (content refreshed per replay).
+    captured_rope_ptrs: Vec<u64>,
+}
+
+impl Drop for HybridDecodeGraph {
+    fn drop(&mut self) {
+        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        if !self.cu_exec.is_null() {
+            let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(self.cu_exec) };
+        }
+        if !self.cu_graph.is_null() {
+            let _ = unsafe { cuda_core::sys::cuGraphDestroy(self.cu_graph) };
+        }
+    }
+}
+
+// SAFETY: the exec handle is only ever used from a single inference thread.
+unsafe impl Send for HybridDecodeGraph {}
+unsafe impl Sync for HybridDecodeGraph {}
+
 /// Which numerics contract `forward_decode_inner` must honor.
 ///
 /// `Wrapper` is the single-seq CUDA-graph path used by the wrapper's own
@@ -1263,6 +1318,37 @@ pub struct CutileGpuModel {
     /// L's first add's output).
     mla_graph_add_rot: RefCell<HashMap<usize, [Option<Arc<Tensor<f32>>>; 2]>>,
     mla_graph_add_ctr: Cell<usize>,
+    /// Hybrid (Bonsai/qwen35) m=1 decode CUDA graph (see HybridDecodeGraph).
+    /// None until the warm-up completes and a capture succeeds.
+    hybrid_graph: RefCell<Option<HybridDecodeGraph>>,
+    hybrid_graph_warmups: Cell<usize>,
+    hybrid_graph_unsupported: Cell<bool>,
+    /// True while the hybrid m=1 decode step is being CAPTURED: the sublayers
+    /// take their graph-mode branches (device-offset KV append, persistent
+    /// rope tables, snapshot conv history, rotation residual adds).
+    hybrid_graph_capturing: Cell<bool>,
+    /// Graph-mode residual-add rotation for the hybrid residual stream
+    /// (two cells per width -- the same dataflow argument as
+    /// mla_graph_add_rot: hidden_dev of layer L is an input to layer L's
+    /// second add, so the eager single-cell reclaim would allocate).
+    hybrid_graph_add_rot: RefCell<HashMap<usize, [Option<Arc<Tensor<f32>>>; 2]>>,
+    hybrid_graph_add_ctr: Cell<usize>,
+    /// Persistent device scalar the captured KV scatter-append reads as the
+    /// write offset (refreshed by the wrapper before each replay).
+    hybrid_kv_write_off: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Persistent per-attention-layer rope tables (content refreshed per
+    /// replay; allocated once at graph prepare).
+    hybrid_rope_tables: RefCell<Option<Vec<HybridRopeTables>>>,
+    /// Name-keyed exact-size output buffers for the m=1 f32 coalesced GEMV
+    /// (the hybrid attention projections -- the fused Q+gate output is
+    /// 2*q_dim, too wide for the SLOT_Q pool cell; name-keying also makes
+    /// the addresses capture-stable where forward_bt_device_to_device
+    /// allocated per call).
+    hybrid_gemv_bufs: RefCell<HashMap<String, Arc<Tensor<f32>>>>,
+    /// Per-width clean-copy buffers for hd_prepare (the hadamard transform
+    /// writes into them via transform_into -- stable addresses under
+    /// capture; the eager path allocated a fresh tensor per folded GEMM).
+    hd_clean: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
     /// Per-RUN decode graphs for the serving m=1 route (PooledM1 mode).
     /// Keyed by (layer-0 K run base pointer, pool dtype tag): a pooled
     /// graph is a "decode step on the run at base X in dtype D" template
@@ -5049,6 +5135,16 @@ impl CutileGpuModel {
             mla_graph_capturing: Cell::new(false),
             mla_graph_add_rot: RefCell::new(HashMap::new()),
             mla_graph_add_ctr: Cell::new(0),
+            hybrid_graph: RefCell::new(None),
+            hybrid_graph_warmups: Cell::new(0),
+            hybrid_graph_unsupported: Cell::new(false),
+            hybrid_graph_capturing: Cell::new(false),
+            hybrid_graph_add_rot: RefCell::new(HashMap::new()),
+            hybrid_graph_add_ctr: Cell::new(0),
+            hybrid_kv_write_off: RefCell::new(None),
+            hybrid_rope_tables: RefCell::new(None),
+            hybrid_gemv_bufs: RefCell::new(HashMap::new()),
+            hd_clean: RefCell::new(HashMap::new()),
             pooled_decode_graphs: RefCell::new(HashMap::new()),
             cached_prefill_graph: RefCell::new(None),
             prefill_last_key: RefCell::new(None),
@@ -5537,6 +5633,16 @@ impl CutileGpuModel {
             mla_graph_capturing: Cell::new(false),
             mla_graph_add_rot: RefCell::new(HashMap::new()),
             mla_graph_add_ctr: Cell::new(0),
+            hybrid_graph: RefCell::new(None),
+            hybrid_graph_warmups: Cell::new(0),
+            hybrid_graph_unsupported: Cell::new(false),
+            hybrid_graph_capturing: Cell::new(false),
+            hybrid_graph_add_rot: RefCell::new(HashMap::new()),
+            hybrid_graph_add_ctr: Cell::new(0),
+            hybrid_kv_write_off: RefCell::new(None),
+            hybrid_rope_tables: RefCell::new(None),
+            hybrid_gemv_bufs: RefCell::new(HashMap::new()),
+            hd_clean: RefCell::new(HashMap::new()),
             pooled_decode_graphs: RefCell::new(HashMap::new()),
             cached_prefill_graph: RefCell::new(None),
             prefill_last_key: RefCell::new(None),
@@ -5620,6 +5726,12 @@ impl CutileGpuModel {
     /// uploaded; TEMPURA_NO_ATTN_GPU=1 declines).
     pub fn hybrid_attn_enabled(&self) -> bool {
         self.hybrid_attn.borrow().is_some()
+    }
+
+    /// Whether the hybrid m=1 decode CUDA graph is currently captured (test
+    /// visibility -- the tiny-config capture ladder).
+    pub fn hybrid_graph_active(&self) -> bool {
+        self.hybrid_graph.borrow().is_some()
     }
 
     /// Whether the GPU GDN path is active (weight set uploaded,
@@ -6099,6 +6211,141 @@ impl CutileGpuModel {
         let result = Arc::new(out_part.unpartition());
         entry[cell] = Some(result.clone());
         result
+    }
+
+    /// Hybrid-graph residual add: TWO rotation cells per element count (the
+    /// add_device_scratch_rot dataflow argument -- the eager single-cell
+    /// reclaim cannot reuse a buffer that is still an INPUT to the recorded
+    /// add, so eager allocates a fresh buffer for every decode-step add;
+    /// under capture the addresses must be FIXED). Kernel identical to the
+    /// eager add -- bitwise-equal.
+    fn hybrid_add_rot(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        b: &Arc<Tensor<f32>>,
+        n: usize,
+    ) -> Arc<Tensor<f32>> {
+        const BLOCK: usize = 256;
+        let stream = self.matmul.stream();
+        let n_pad = n.div_ceil(BLOCK) * BLOCK;
+        let idx = self.hybrid_graph_add_ctr.get();
+        self.hybrid_graph_add_ctr.set(idx.wrapping_add(1));
+        let cell = idx & 1;
+        let mut rot = self.hybrid_graph_add_rot.borrow_mut();
+        let entry = rot.entry(n_pad).or_insert([None, None]);
+        let out_tensor = match entry[cell].take() {
+            Some(arc) => match Arc::try_unwrap(arc) {
+                Ok(tensor) if tensor.size() == n_pad => tensor
+                    .reshape(&[n_pad])
+                    .expect("hybrid_add_rot: reshape failed"),
+                _ => panic!("hybrid graph: add rotation cell {n_pad}/{cell} missing at capture"),
+            },
+            None => panic!("hybrid graph: add rotation cell {n_pad}/{cell} not pre-allocated"),
+        };
+        let out_part = out_tensor.partition([BLOCK]);
+        let (out_part, _, _) = unsafe {
+            tempura_kernels::cutile_elementwise::kernels::cutile_vector_add(
+                out_part,
+                a.clone(),
+                b.clone(),
+            )
+            .generics(vec![BLOCK.to_string()])
+            .async_on(stream)
+            .expect("hybrid_add_rot: kernel failed")
+        };
+        let result = Arc::new(out_part.unpartition());
+        entry[cell] = Some(result.clone());
+        result
+    }
+
+    /// m=1 f32 GEMV into a NAME-KEYED exact-size pooled buffer (the hybrid
+    /// attention projections). The eager path previously called gemm_d2d ->
+    /// forward_bt_device_to_device, which ALLOCATES per call and runs the
+    /// BM=64 mma with one valid row (~240 us/launch, the mla-fast2 finding)
+    /// -- this routes the coalesced GEMV (~5 us) into a stable buffer
+    /// instead. Numerics change vs the old eager route (GEMV vs mma), but
+    /// BOTH the eager and graph arms use this route, so the arms stay
+    /// bit-identical; the ppl gate re-validates the class. Falls back to
+    /// gemm_d2d for non-f32 weights or k_pad not divisible by 128 (the
+    /// graph eligibility check rejects those models).
+    fn gemm_f32_m1_named(&self, a: &Arc<Tensor<f32>>, weight_name: &str) -> Arc<Tensor<f32>> {
+        if std::env::var("TEMPURA_HYBRID_NAMED_GEMV_OFF").is_ok() {
+            return self.gemm_d2d(a, weight_name, 1);
+        }
+        // prism.hadamard: the folded-basis transform before the GEMM (the
+        // gemm_d2d hook -- the 2026-12-02 capture round DROPPED it here and
+        // the Bonsai attention GEMVs consumed unfolded activations: ppl
+        // 234819 (worse than random) with 0 NaN, caught by the real-model
+        // gate; the tiny-config test has no hadamard runtime and could not
+        // see it).
+        let a_hd;
+        let a = if self.hadamard.is_some() {
+            a_hd = self.hd_prepare(a, weight_name, 1);
+            &a_hd
+        } else {
+            a
+        };
+        let dw = match self.device_weights.get(weight_name) {
+            Some(d) => d,
+            None => return self.gemm_d2d(a, weight_name, 1),
+        };
+        if dw.k_pad % 128 != 0 {
+            return self.gemm_d2d(a, weight_name, 1);
+        }
+        let stream = self.matmul.stream();
+        let out_tensor = {
+            let mut bufs = self.hybrid_gemv_bufs.borrow_mut();
+            match bufs.remove(weight_name) {
+                Some(arc) => {
+                    let refs = Arc::strong_count(&arc);
+                    match Arc::try_unwrap(arc) {
+                        Ok(t) if t.size() == dw.n => t,
+                        _ => {
+                            eprintln!(
+                                "[hybrid-gemv] {weight_name}: pool unwrap failed (refs={refs}), reallocating"
+                            );
+                            api::zeros::<f32>(&[dw.n])
+                                .sync_on(stream)
+                                .expect("gemm_f32_m1_named: alloc failed")
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("[hybrid-gemv] {weight_name}: pool MISS, reallocating");
+                    api::zeros::<f32>(&[dw.n])
+                        .sync_on(stream)
+                        .expect("gemm_f32_m1_named: alloc failed")
+                }
+            }
+        };
+        match self
+            .matmul
+            .forward_gemv_coalesced_d2d_into(a, &dw.tensor, out_tensor, dw.n, dw.k_pad)
+        {
+            Ok(result) => {
+                if std::env::var("TEMPURA_HYBRID_GEMV_DEBUG").is_ok() {
+                    let ref_out = self.gemm_d2d(a, weight_name, 1);
+                    let r = self.download_device_tensor(&result);
+                    let o = self.download_device_tensor(&ref_out);
+                    let md = r.iter().zip(o.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                    eprintln!(
+                        "[hybrid-gemv-dbg] {}: n={} k_pad={} a={:?} maxdiff={:.3e}",
+                        weight_name, dw.n, dw.k_pad, a.shape(), md
+                    );
+                }
+                self.hybrid_gemv_bufs
+                    .borrow_mut()
+                    .insert(weight_name.to_string(), result.clone());
+                result
+            }
+            Err(e) => {
+                // The into-variant consumed the buffer on failure; drop the
+                // pool entry and fall back to the allocating path.
+                self.hybrid_gemv_bufs.borrow_mut().remove(weight_name);
+                eprintln!("[hybrid-gemv] {weight_name}: coalesced into failed ({e:?})");
+                self.gemm_d2d(a, weight_name, 1)
+            }
+        }
     }
 
     /// Allocate all pre-allocated device tensors required by the batch decode CUDA graph.
@@ -7473,6 +7720,23 @@ impl CutileGpuModel {
             return x;
         };
         let cols = bias.size();
+        // gemm_f32_m1_named parks its output in a NAME-keyed pool; drop
+        // that reference when it aliases x so the try_unwrap below can
+        // reclaim (the same lifecycle note as the slot pool below). The
+        // biased tensor is re-parked after the in-place apply.
+        let mut wname_park: Option<String> = None;
+        {
+            let wname = if let Some(stem) = bias_name.strip_suffix(".bias") {
+                format!("{stem}.weight")
+            } else {
+                bias_name.to_string()
+            };
+            let mut bufs = self.hybrid_gemv_bufs.borrow_mut();
+            if bufs.get(&wname).map(|p| Arc::ptr_eq(p, &x)).unwrap_or(false) {
+                bufs.remove(&wname);
+                wname_park = Some(wname);
+            }
+        }
         // Take the pool's reference so x is uniquely owned.
         let mut pooled = self.scratch.borrow_mut()[slot].take();
         // The slot-pool lifecycle (decode GEMVs) writes the projection into
@@ -7524,7 +7788,18 @@ impl CutileGpuModel {
                 let arc = Arc::new(out_part.unpartition());
                 let mut pool = self.scratch.borrow_mut();
                 if pool[slot].is_none() {
-                    pool[slot] = Some(arc.clone());
+                    // Restore the buffer taken at the top when it did not
+                    // alias x (the preallocated slot cell); only when that
+                    // buffer was consumed (it aliased x) does the biased
+                    // tensor re-populate the slot. Parking the biased tensor
+                    // in BOTH the slot pool and the name pool would leave a
+                    // dangling second reference -- the next named-GEMV take
+                    // could not unwrap (the 2026-12-02 capture round).
+                    pool[slot] = pooled.or(Some(arc.clone()));
+                }
+                drop(pool);
+                if let Some(w) = wname_park {
+                    self.hybrid_gemv_bufs.borrow_mut().insert(w, arc.clone());
                 }
                 arc
             }
@@ -15168,35 +15443,63 @@ impl CutileGpuModel {
                 rt.block_size
             );
         }
-        let out = self
-            .hd
-            .borrow_mut()
-            .transform(self.matmul.stream(), &a_flat, mm, w, &signs, rt.block_size)
-            .expect("hd_prepare: GPU hadamard transform failed");
-        // MATERIALIZE a clean copy: the transform result is a reshape VIEW
-        // whose partition-stride metadata confuses some consumers (the m=1
-        // coalesced GEMV misread it -- logits decorrelated while the prefill
-        // GEMM read the same view correctly; found via the Bonsai 4B probe,
-        // 2026-11-29). One extra D2D per transform removes the hazard class.
-        let clean: Tensor<f32> = api::zeros::<f32>(&[mm * w])
-            .sync_on(self.matmul.stream())
-            .expect("hd_prepare: clean alloc failed");
-        unsafe {
-            cuda_core::memcpy_dtod_async::<f32>(
-                clean.device_pointer().cu_deviceptr(),
-                out.device_pointer().cu_deviceptr(),
-                mm * w,
-                self.matmul.stream(),
-            )
-            .expect("hd_prepare: clean D2D copy failed");
-        }
-        let out_arc: Arc<Tensor<f32>> = clean
-            .reshape(&[mm, w])
-            .expect("hd_prepare: reshape failed")
-            .into();
+        let out = {
+            // Pooled clean-copy buffer per width (stable address under
+            // CUDA-graph capture; the eager path previously allocated a
+            // fresh tensor per folded GEMM -- an alloc + a D2D per GEMM per
+            // step). The transform's final scale stage writes into it
+            // directly (transform_into); the D2D materialization copy is
+            // gone. Values identical: pure copies removed.
+            let clean = {
+                let mut clean_map = self.hd_clean.borrow_mut();
+                match clean_map.remove(&(mm * w)) {
+                    Some(arc) => match Arc::try_unwrap(arc) {
+                        // Rank-normalize: pooled buffers come back as
+                        // reshape views (the take_buf discipline).
+                        Ok(t) if t.size() == mm * w => {
+                            t.reshape(&[mm * w]).expect("hd_prepare: rank normalize")
+                        }
+                        _ => api::zeros::<f32>(&[mm * w])
+                            .sync_on(self.matmul.stream())
+                            .expect("hd_prepare: clean alloc failed"),
+                    },
+                    None => api::zeros::<f32>(&[mm * w])
+                        .sync_on(self.matmul.stream())
+                        .expect("hd_prepare: clean alloc failed"),
+                }
+            };
+            let out_arc = self
+                .hd
+                .borrow_mut()
+                .transform_into(
+                    self.matmul.stream(),
+                    &a_flat,
+                    mm,
+                    w,
+                    &signs,
+                    rt.block_size,
+                    clean,
+                )
+                .expect("hd_prepare: GPU hadamard transform failed");
+            // Park the RESHAPE VIEW and drop the base Arc: the view is then
+            // the sole holder of the cutile storage, so the next
+            // transform_into's mutable partition of the pooled buffer is
+            // sound (a live base + view pair trips cutile's
+            // "shared tensor storage" assert -- the 27B warmup). A caller
+            // still holding the view makes the next take's try_unwrap fail
+            // -> graceful fresh alloc.
+            let view: Arc<Tensor<f32>> = out_arc
+                .clone()
+                .reshape(&[mm, w])
+                .expect("hd_prepare: reshape failed")
+                .into();
+            drop(out_arc);
+            self.hd_clean.borrow_mut().insert(mm * w, view.clone());
+            view
+        };
         if std::env::var("TEMPURA_DN_DUMP").is_ok() && weight_name.ends_with("mlp.gate_proj.weight") {
             use std::io::Write;
-            let host = self.download_device_tensor(&out_arc);
+            let host = self.download_device_tensor(&out);
             // [mm, w] row-strided: the first k elements of each row.
             let flat: Vec<f32> = (0..mm)
                 .flat_map(|r| host[r * w..r * w + k].iter().copied())
@@ -15206,7 +15509,7 @@ impl CutileGpuModel {
                 f.write_all(&v.to_le_bytes()).unwrap();
             }
         }
-        out_arc
+        out
     }
 
     /// Hybrid (attention + DeltaNet) forward, v1: attention and GDN
@@ -15234,6 +15537,7 @@ impl CutileGpuModel {
         hidden_dev: &Arc<Tensor<f32>>,
         m: usize,
         position: usize,
+        graph: bool,
     ) -> Arc<Tensor<f32>> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -15341,46 +15645,118 @@ impl CutileGpuModel {
             .get(&format!("{prefix}.ssm.conv1d.bias"))
             .expect("gdn_sublayer_gpu: conv bias");
         let cur = g.hist_cur[dn_layer_idx];
-        let hist_cur = Arc::new(
-            g.hist[dn_layer_idx][cur]
+        let conv_out = if graph {
+            // CUDA-graph capture: the eager ping-pong (conv reads hist[cur],
+            // hist_update writes hist[1-cur], then the phase flips) would
+            // bake ONE phase into the graph -- a replay would keep reading
+            // the stale buffer. SNAPSHOT pattern instead: hist[cur] is THE
+            // history (never flipped while the graph lives); each captured
+            // step (1) copies it into hist[1-cur] (the snapshot), (2) conv
+            // reads hist[cur], (3) hist_update reads the SNAPSHOT + x and
+            // writes hist[cur] IN PLACE (safe: the snapshot is a distinct
+            // buffer, so the shifted-row read has no cross-thread race).
+            // Values bit-identical to the ping-pong (pure copies); on graph
+            // drop the eager path resumes from hist[cur] with the live
+            // history exactly where it left off.
+            let live = Arc::new(
+                g.hist[dn_layer_idx][cur]
+                    .take()
+                    .expect("gdn_sublayer_gpu: hist live (graph)"),
+            );
+            let snap = Arc::new(
+                g.hist[dn_layer_idx][1 - cur]
+                    .take()
+                    .expect("gdn_sublayer_gpu: hist snap (graph)"),
+            );
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    snap.device_pointer().cu_deviceptr(),
+                    live.device_pointer().cu_deviceptr(),
+                    g.hist_n[dn_layer_idx],
+                    stream,
+                )
+                .expect("gdn_sublayer_gpu: hist snapshot D2D failed");
+            }
+            let conv_out = g
+                .dn
+                .conv(
+                    stream,
+                    &x_dev,
+                    conv_w,
+                    &live,
+                    conv_b,
+                    m,
+                    x_cols,
+                    geom.conv_dim,
+                    geom.kernel_size,
+                )
+                .expect("gdn_sublayer_gpu: conv");
+            let live_owned = Arc::try_unwrap(live)
+                .expect("gdn_sublayer_gpu: hist live uniquely owned (graph)");
+            let updated = g
+                .dn
+                .hist_update(
+                    stream,
+                    live_owned,
+                    &x_dev,
+                    &snap,
+                    m,
+                    x_cols,
+                    geom.conv_dim,
+                    geom.kernel_size,
+                )
+                .expect("gdn_sublayer_gpu: hist update (graph)");
+            // Park the updated history in the live slot and the snapshot
+            // back in the other slot for the next replay.
+            g.hist[dn_layer_idx][cur] = Some(updated);
+            g.hist[dn_layer_idx][1 - cur] = Some(
+                Arc::try_unwrap(snap)
+                    .expect("gdn_sublayer_gpu: hist snap uniquely owned (graph)"),
+            );
+            conv_out
+        } else {
+            let hist_cur = Arc::new(
+                g.hist[dn_layer_idx][cur]
+                    .take()
+                    .expect("gdn_sublayer_gpu: hist cur"),
+            );
+            let conv_out = g
+                .dn
+                .conv(
+                    stream,
+                    &x_dev,
+                    conv_w,
+                    &hist_cur,
+                    conv_b,
+                    m,
+                    x_cols,
+                    geom.conv_dim,
+                    geom.kernel_size,
+                )
+                .expect("gdn_sublayer_gpu: conv");
+            let hist_next_buf = g.hist[dn_layer_idx][1 - cur]
                 .take()
-                .expect("gdn_sublayer_gpu: hist cur"),
-        );
-        let conv_out = g
-            .dn
-            .conv(
-                stream,
-                &x_dev,
-                conv_w,
-                &hist_cur,
-                conv_b,
-                m,
-                x_cols,
-                geom.conv_dim,
-                geom.kernel_size,
-            )
-            .expect("gdn_sublayer_gpu: conv");
-        let hist_next_buf = g.hist[dn_layer_idx][1 - cur]
-            .take()
-            .expect("gdn_sublayer_gpu: hist next");
-        let hist_next = g
-            .dn
-            .hist_update(
-                stream,
-                hist_next_buf,
-                &x_dev,
-                &hist_cur,
-                m,
-                x_cols,
-                geom.conv_dim,
-                geom.kernel_size,
-            )
-            .expect("gdn_sublayer_gpu: hist update");
-        // hist_cur's Arc is dead after the launches; the old buffer
-        // becomes the next ping-pong target.
-        g.hist[dn_layer_idx][cur] = Arc::try_unwrap(hist_cur).ok();
-        g.hist[dn_layer_idx][1 - cur] = Some(hist_next);
-        g.hist_cur[dn_layer_idx] = 1 - cur;
+                .expect("gdn_sublayer_gpu: hist next");
+            let hist_next = g
+                .dn
+                .hist_update(
+                    stream,
+                    hist_next_buf,
+                    &x_dev,
+                    &hist_cur,
+                    m,
+                    x_cols,
+                    geom.conv_dim,
+                    geom.kernel_size,
+                )
+                .expect("gdn_sublayer_gpu: hist update");
+            // hist_cur's Arc is dead after the launches; the old buffer
+            // becomes the next ping-pong target.
+            g.hist[dn_layer_idx][cur] = Arc::try_unwrap(hist_cur).ok();
+            g.hist[dn_layer_idx][1 - cur] = Some(hist_next);
+            g.hist_cur[dn_layer_idx] = 1 - cur;
+            conv_out
+        };
         stage_sync("conv+hist");
         // -- SiLU + split + L2, then the recurrence ------------------------
         let (q, k, v) = g
@@ -15463,6 +15839,13 @@ impl CutileGpuModel {
             self.gemm_any_d2d_slot(&a2, &out_proj_name, m, SLOT_GDN_OUT)
         };
         stage_sync("norm_z+out_proj");
+        // Drop the padded operand BEFORE the pool return: when dn_pad ==
+        // dn_dim, pad_rows_device hands back a CLONE of nz_arc (no padding
+        // needed) and ret_arc's try_unwrap would fail -- the norm_z output
+        // buffer then never returns to the pool, draining it by one per
+        // layer (every GDN layer re-allocates; CUDA-graph capture dies with
+        // DriverError 900 on the alloc).
+        drop(nz_pad);
         g.dn.ret_arc(nz_arc);
         out
     }
@@ -15484,6 +15867,7 @@ impl CutileGpuModel {
         m: usize,
         positions: &[u32],
         gpu_kv_cache: &mut crate::cutile_kv_cache::CutileKvCache,
+        graph: bool,
     ) -> Arc<Tensor<f32>> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -15526,12 +15910,15 @@ impl CutileGpuModel {
         let o_name = format!("{prefix}.self_attn.o_proj.weight");
         let gemm = |a: &Arc<Tensor<f32>>, name: &str, slot: usize| -> Arc<Tensor<f32>> {
             if m == 1 {
+                // The named coalesced-GEMV route (both arms -- see
+                // gemm_f32_m1_named; the old gemm_d2d route allocated per
+                // call and ran the BM=64 mma at one valid row).
                 let a2: Arc<Tensor<f32>> = a
                     .clone()
                     .reshape(&[1, self.h_pad])
                     .expect("attn_sublayer_gpu: operand reshape")
                     .into();
-                self.gemm_d2d(&a2, name, 1)
+                self.gemm_f32_m1_named(&a2, name)
             } else {
                 self.gemm_any_d2d_slot(a, name, m, slot)
             }
@@ -15629,8 +16016,43 @@ impl CutileGpuModel {
 
         // -- rope (partial over the first rope_dim channels on qwen35) --------
         let rope_dim = cfg.rope_dim.unwrap_or(head_dim);
-        let rope = |x: &Arc<Tensor<f32>>, heads: usize, scratch: &mut RopeScratch| -> Arc<Tensor<f32>> {
-            if rope_dim < head_dim {
+        let rope = |x: &Arc<Tensor<f32>>,
+                    heads: usize,
+                    is_q: bool,
+                    scratch: &mut RopeScratch|
+         -> Arc<Tensor<f32>> {
+            if graph {
+                // CUDA-graph capture: the eager path allocates + uploads
+                // fresh cos/sin tables per position (illegal in capture,
+                // address-unstable); use the persistent per-layer tables
+                // whose CONTENT the wrapper refreshes before each replay.
+                // Same kernel, same values -- bit-identical.
+                let tables = self.hybrid_rope_tables.borrow();
+                let tables = tables
+                    .as_ref()
+                    .expect("attn_sublayer_gpu: hybrid rope tables missing (setup miss)");
+                let tabs = tables
+                    .get(attn_layer_idx)
+                    .expect("attn_sublayer_gpu: rope table idx");
+                let (cos_t, sin_t) = if is_q {
+                    (tabs.cos_q.clone(), tabs.sin_q.clone())
+                } else {
+                    (tabs.cos_k.clone(), tabs.sin_k.clone())
+                };
+                self.cutile_rope
+                    .forward_device_scratch_partial_persistent(
+                        x,
+                        cos_t,
+                        sin_t,
+                        m,
+                        heads,
+                        head_dim,
+                        rope_dim,
+                        scratch,
+                        stream,
+                    )
+                    .expect("attn_sublayer_gpu: partial rope (graph) failed")
+            } else if rope_dim < head_dim {
                 self.cutile_rope
                     .forward_device_scratch_partial(
                         x,
@@ -15676,8 +16098,8 @@ impl CutileGpuModel {
                 wr("qgate", &g_h[..(m * q_dim).min(g_h.len())]);
             }
         }
-        let q_rot = rope(&q_flat, n_heads, &mut ha.rope_q.borrow_mut());
-        let k_rot = rope(&k_flat, n_kv_heads, &mut ha.rope_k.borrow_mut());
+        let q_rot = rope(&q_flat, n_heads, true, &mut ha.rope_q.borrow_mut());
+        let k_rot = rope(&k_flat, n_kv_heads, false, &mut ha.rope_k.borrow_mut());
         if std::env::var("TEMPURA_DN_DUMP").is_ok() {
             use std::io::Write;
             let pfx = format!("/tmp/attdmp_agpu_l{layer:03}_m{m}");
@@ -15693,13 +16115,62 @@ impl CutileGpuModel {
 
         // -- KV append + paged attention --------------------------------------
         let slot = cfg.cache_layer_map()[layer].expect("attn_sublayer_gpu: cache slot");
-        gpu_kv_cache
-            .append_device_gpu_only(slot, &k_rot, &v_dev, m)
-            .expect("attn_sublayer_gpu: KV append failed");
+        if graph {
+            // CUDA-graph capture: the plain append is a D2D memcpy with the
+            // write offset BAKED from the host seq_len (the frozen-position
+            // bug class) -- route through the device-offset scatter-write
+            // kernel instead (reads hybrid_kv_write_off at execution time;
+            // a pure copy, so bit-identical to the memcpy).
+            let write_off = self
+                .hybrid_kv_write_off
+                .borrow()
+                .clone()
+                .expect("attn_sublayer_gpu: hybrid kv write-off scalar missing (setup miss)");
+            let k_flat: Arc<Tensor<f32>> = k_rot
+                .clone()
+                .reshape(&[kv_dim])
+                .expect("attn_sublayer_gpu: k flatten for scatter")
+                .into();
+            let v_flat: Arc<Tensor<f32>> = v_dev
+                .clone()
+                .reshape(&[kv_dim])
+                .expect("attn_sublayer_gpu: v flatten for scatter")
+                .into();
+            self.kv_scatter_write
+                .copy_with_device_offset(
+                    k_flat.device_pointer().cu_deviceptr(),
+                    gpu_kv_cache.pool_row_base(slot),
+                    write_off.device_pointer().cu_deviceptr(),
+                    kv_dim as u32,
+                    stream.cu_stream(),
+                )
+                .expect("attn_sublayer_gpu: K scatter append failed");
+            self.kv_scatter_write
+                .copy_with_device_offset(
+                    v_flat.device_pointer().cu_deviceptr(),
+                    gpu_kv_cache.pool_row_base_v(slot),
+                    write_off.device_pointer().cu_deviceptr(),
+                    kv_dim as u32,
+                    stream.cu_stream(),
+                )
+                .expect("attn_sublayer_gpu: V scatter append failed");
+        } else {
+            gpu_kv_cache
+                .append_device_gpu_only(slot, &k_rot, &v_dev, m)
+                .expect("attn_sublayer_gpu: KV append failed");
+        }
         let kv_len = gpu_kv_cache.seq_len() + m;
-        let (views, block_table, kv_len_dev) = gpu_kv_cache
-            .paged_attn_inputs(slot, head_dim, kv_len)
-            .expect("attn_sublayer_gpu: paged_attn_inputs failed");
+        let (views, block_table, kv_len_dev) = if graph {
+            // No kv_len H2D inside the capture (the wrapper writes the
+            // persistent scalar BEFORE each replay).
+            gpu_kv_cache
+                .paged_attn_inputs_no_write(slot, head_dim, kv_len)
+                .expect("attn_sublayer_gpu: paged_attn_inputs failed")
+        } else {
+            gpu_kv_cache
+                .paged_attn_inputs(slot, head_dim, kv_len)
+                .expect("attn_sublayer_gpu: paged_attn_inputs failed")
+        };
         let attn_scale = 1.0 / (head_dim as f32).sqrt();
         let attn_flat = match views {
             crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => self
@@ -15770,7 +16241,12 @@ impl CutileGpuModel {
 
         // -- o_proj ------------------------------------------------------------
         if m == 1 {
-            self.gemm_d2d(&o_in, &o_name, 1)
+            let o_in2: Arc<Tensor<f32>> = o_in
+                .clone()
+                .reshape(&[1, self.q_pad])
+                .expect("attn_sublayer_gpu: o_proj operand reshape")
+                .into();
+            self.gemm_f32_m1_named(&o_in2, &o_name)
         } else {
             self.gemm_any_d2d_slot(&o_in, &o_name, m, SLOT_O)
         }
@@ -15819,9 +16295,26 @@ impl CutileGpuModel {
             "forward_hybrid: non-SiluGate FFN unsupported (v1)"
         );
 
-        let positions: Vec<u32> = (position..position + seq_len)
-            .map(|p| p as u32)
-            .collect();
+        // m=1 decode: try the CUDA graph first (capture on the 4th
+        // consecutive eligible step, replay thereafter). Returns None when
+        // ineligible (warm-up, bisect arm, capture failure) -- the eager
+        // path below covers the token.
+        if seq_len == 1 {
+            if let Some(logits) =
+                self.forward_hybrid_decode_graph(position, token_ids, qw, session, gpu_kv_cache)
+            {
+                return logits;
+            }
+        }
+
+        // Any EAGER hybrid forward (prefill chunk, bisect arm, warm-up step)
+        // invalidates the cached m=1 decode graph: pooled buffers may have
+        // been grown, evicted or replaced, so the baked pointers can no
+        // longer be trusted (the forward_mla invalidation rule).
+        if !self.hybrid_graph_capturing.get() {
+            *self.hybrid_graph.borrow_mut() = None;
+            self.hybrid_graph_warmups.set(0);
+        }
 
         // -- embeddings (host; the latent table inverse runs inside) --------
         let mut hidden = vec![0.0f32; seq_len * h];
@@ -15849,7 +16342,44 @@ impl CutileGpuModel {
 
         // The residual stream: device-resident [seq_len, h_pad] for the
         // whole layer loop.  ONE upload per forward.
-        let mut hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
+        let hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, self.h_pad);
+        let logits_dev =
+            self.forward_hybrid_body(position, seq_len, hidden_dev, qw, session, gpu_kv_cache, false);
+        // Advance the session KV counter (the host-bridged attention arm
+        // appends at the CURRENT seq_len offset; append_kv does not bump it
+        // -- the 2026-11-30 round-3 bug).
+        session.cache.advance(seq_len);
+        self.download_logits(&logits_dev)
+    }
+
+    /// The hybrid forward body from a device-resident (padded) embedding to
+    /// the device logits tensor -- everything between is device-to-device.
+    /// `graph` selects the CUDA-graph-capture branches (device-offset KV
+    /// scatter append, persistent rope tables, snapshot conv history,
+    /// rotation residual adds; callers must have prepared the rope tables /
+    /// kv_len scalar / write offset and set `hybrid_graph_capturing`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_hybrid_body(
+        &self,
+        position: usize,
+        seq_len: usize,
+        hidden_dev_in: Arc<Tensor<f32>>,
+        qw: &QuantizedWeights,
+        session: &mut crate::session::InferenceSession,
+        gpu_kv_cache: &mut crate::cutile_kv_cache::CutileKvCache,
+        graph: bool,
+    ) -> Arc<Tensor<f32>> {
+        use crate::deltanet_host::{attn_sublayer, gdn_sublayer};
+
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let stream = self.matmul.stream();
+
+        let positions: Vec<u32> = (position..position + seq_len)
+            .map(|p| p as u32)
+            .collect();
+
+        let mut hidden_dev = hidden_dev_in;
         let hidden_host_dump = |hd: &Arc<Tensor<f32>>| -> Vec<f32> {
             self.download_rows_compact(hd, seq_len, h)
         };
@@ -15879,6 +16409,7 @@ impl CutileGpuModel {
                             &hidden_dev,
                             seq_len,
                             position,
+                            graph,
                         )
                     } else {
                         // TEMPURA_NO_GDN_GPU host bridge: the residual rows
@@ -15918,6 +16449,7 @@ impl CutileGpuModel {
                             seq_len,
                             &positions,
                             gpu_kv_cache,
+                            graph,
                         )
                     } else {
                         let hidden_host = self.download_rows_compact(&hidden_dev, seq_len, h);
@@ -15941,12 +16473,18 @@ impl CutileGpuModel {
             };
             let sub_pad =
                 self.pad_rows_device(&sub_dev, h, self.h_pad, seq_len, &self.hybrid_h_pad_scratch);
-            hidden_dev = self.add_device_scratch(
-                &hidden_dev,
-                &sub_pad,
-                seq_len * self.h_pad,
-                &mut self.hybrid_resid_add_scratch.borrow_mut(),
-            );
+            hidden_dev = if graph {
+                // Capture: fixed two-cell rotation (the eager single-cell
+                // reclaim would allocate -- hidden_dev is an input here).
+                self.hybrid_add_rot(&hidden_dev, &sub_pad, seq_len * self.h_pad)
+            } else {
+                self.add_device_scratch(
+                    &hidden_dev,
+                    &sub_pad,
+                    seq_len * self.h_pad,
+                    &mut self.hybrid_resid_add_scratch.borrow_mut(),
+                )
+            };
             if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
                 let host = hidden_host_dump(&hidden_dev);
                 let h2: f64 = host.iter().map(|v| (*v as f64) * (*v as f64)).sum();
@@ -16060,12 +16598,16 @@ impl CutileGpuModel {
                 seq_len,
                 &self.hybrid_h_pad_scratch,
             );
-            hidden_dev = self.add_device_scratch(
-                &hidden_dev,
-                &down_pad,
-                seq_len * self.h_pad,
-                &mut self.hybrid_resid_add_scratch.borrow_mut(),
-            );
+            hidden_dev = if graph {
+                self.hybrid_add_rot(&hidden_dev, &down_pad, seq_len * self.h_pad)
+            } else {
+                self.add_device_scratch(
+                    &hidden_dev,
+                    &down_pad,
+                    seq_len * self.h_pad,
+                    &mut self.hybrid_resid_add_scratch.borrow_mut(),
+                )
+            };
             if std::env::var("TEMPURA_TRACE_CMP").is_ok() {
                 let host = hidden_host_dump(&hidden_dev);
                 let h2: f64 = host.iter().map(|v| (*v as f64) * (*v as f64)).sum();
@@ -16077,21 +16619,26 @@ impl CutileGpuModel {
             }
         }
 
-        // Advance the session KV counter (the host-bridged attention arm
-        // appends at the CURRENT seq_len offset; append_kv does not bump it
-        // -- the 2026-11-30 round-3 bug).
-        session.cache.advance(seq_len);
-
         // -- final norm + lm_head (GPU) on the LAST row ------------------------
-        let last = self.download_last_row_compact(&hidden_dev, seq_len, h);
-        if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
-            use std::io::Write;
-            let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
-            for &v in &last {
-                f.write_all(&v.to_le_bytes()).unwrap();
+        // m=1: the residual stream IS the last row -- consume it directly
+        // (the eager path used to D2H + re-upload it; a pure copy, so the
+        // values are identical, but the round trip is per-step host work
+        // and illegal inside CUDA-graph capture).
+        let last_dev: Arc<Tensor<f32>> = if seq_len == 1
+            && std::env::var("TEMPURA_HYBRID_DIRECT_LAST_OFF").is_err()
+        {
+            hidden_dev.clone()
+        } else {
+            let last = self.download_last_row_compact(&hidden_dev, seq_len, h);
+            if std::env::var("TEMPURA_DUMP_LAYERS").is_ok() {
+                use std::io::Write;
+                let mut f = std::fs::File::create("/tmp/tempura_hybrid_final_normed_pre.bin").unwrap();
+                for &v in &last {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
             }
-        }
-        let last_dev = self.to_device_flat_padded(&last, 1, h, self.h_pad);
+            self.to_device_flat_padded(&last, 1, h, self.h_pad)
+        };
         let final_w_dev = self
             .norm_weights
             .get("model.norm.weight")
@@ -16137,7 +16684,663 @@ impl CutileGpuModel {
                 f.write_all(&v.to_le_bytes()).unwrap();
             }
         }
-        self.download_logits(&logits_dev)
+        logits_dev
+    }
+
+    const HYBRID_GRAPH_WARMUP_STEPS: usize = 3;
+
+    /// Index of `layer` within the DeltaNet subsequence (GdnGpuState's
+    /// geom/state vectors are DeltaNet-indexed).
+    fn dn_idx_of(cfg: &crate::config::ModelConfig, layer: usize) -> usize {
+        cfg.layer_kinds
+            .as_ref()
+            .unwrap()[..layer]
+            .iter()
+            .filter(|k| **k == crate::config::LayerKind::DeltaNet)
+            .count()
+    }
+
+    /// Inverse of [`Self::dn_idx_of`]: the model layer of DeltaNet index
+    /// `dn_idx`.
+    fn layer_of_dn(cfg: &crate::config::ModelConfig, dn_idx: usize) -> usize {
+        let mut seen = 0usize;
+        for (layer, kind) in cfg.layer_kinds.as_ref().unwrap().iter().enumerate() {
+            if *kind == crate::config::LayerKind::DeltaNet {
+                if seen == dn_idx {
+                    return layer;
+                }
+                seen += 1;
+            }
+        }
+        panic!("layer_of_dn: no DeltaNet layer at index {dn_idx}");
+    }
+
+    /// Whether an m=1 GEMM name is dispatchable on a capture-stable route
+    /// (f32 coalesced GEMV with 128-divisible k_pad into the slot/name
+    /// pools, or a packed format with its oxide kernel loaded).
+    fn hybrid_m1_weight_ok(&self, name: &str) -> bool {
+        if let Some(dw) = self.device_weights.get(name) {
+            return dw.k_pad % 128 == 0;
+        }
+        if self.device_weights_q2.contains_key(name) {
+            return self.oxide_q2_gemv.is_some();
+        }
+        if self.device_weights_q4k.contains_key(name) {
+            return self.oxide_q4k_gemv.is_some();
+        }
+        if self.device_weights_q6k.contains_key(name) {
+            return self.oxide_q6k_gemv.is_some();
+        }
+        false
+    }
+
+    /// Whether the hybrid m=1 decode step can be CUDA-graph captured on
+    /// this model + arm mix. The graph captures the DEFAULT eager arm only:
+    /// every bisect env falls back to eager so the bisect chain keeps
+    /// measuring the eager path. TEMPURA_NO_HYBRID_GRAPH=1 is the
+    /// whole-graph bisect.
+    fn hybrid_graph_eligible(&self) -> bool {
+        if self.hybrid_graph_unsupported.get() {
+            return false;
+        }
+        if std::env::var("TEMPURA_NO_HYBRID_GRAPH").as_deref() == Ok("1") {
+            return false;
+        }
+        if self.debug_nan_trace {
+            return false;
+        }
+        for key in [
+            "TEMPURA_HOST_RESIDUAL",
+            "TEMPURA_NO_GDN_GPU",
+            "TEMPURA_NO_ATTN_GPU",
+            "TEMPURA_NO_Q2_GPU",
+            "TEMPURA_DECODE_F32_GEMV",
+            "TEMPURA_GDN_SYNC",
+            "TEMPURA_DN_DUMP",
+            "TEMPURA_DUMP_LAYERS",
+            "TEMPURA_TRACE_CMP",
+            "TEMPURA_HD_MATERIALIZE",
+        ] {
+            if std::env::var(key).is_ok() {
+                return false;
+            }
+        }
+        let cfg = &self.config;
+        if !self.is_hybrid || cfg.n_experts != 0 {
+            return false;
+        }
+        if self.gdn.borrow().is_none() || self.hybrid_attn.borrow().is_none() {
+            return false;
+        }
+        // The m=1 GEMM name set (mirrors the body's calls).
+        for layer in 0..cfg.num_layers {
+            let p = format!("model.layers.{layer}");
+            match cfg.layer_kinds.as_ref().unwrap()[layer] {
+                crate::config::LayerKind::DeltaNet => {
+                    let g = self.gdn.borrow();
+                    let g = g.as_ref().unwrap();
+                    let geom = &g.geom[Self::dn_idx_of(cfg, layer)];
+                    let mut names = vec![format!("{p}.ssm.out_proj.weight")];
+                    if geom.has_in_proj {
+                        names.push(format!("{p}.ssm.in_proj.weight"));
+                    } else {
+                        names.push(format!("{p}.ssm.qkv_proj.weight"));
+                        names.push(format!("{p}.ssm.gate_proj.weight"));
+                    }
+                    if geom.has_ba {
+                        names.push(format!("{p}.ssm.beta_alpha.weight"));
+                    } else {
+                        names.push(format!("{p}.ssm.alpha.weight"));
+                        names.push(format!("{p}.ssm.beta.weight"));
+                    }
+                    for name in &names {
+                        if !self.hybrid_m1_weight_ok(name) {
+                            return false;
+                        }
+                    }
+                }
+                crate::config::LayerKind::Attention => {
+                    for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                        let name = format!("{p}.self_attn.{proj}.weight");
+                        match self.device_weights.get(&name) {
+                            // The named coalesced-GEMV route requires
+                            // 128-divisible k_pad (f32 only on this path).
+                            Some(dw) if dw.k_pad % 128 == 0 => {}
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                if !self.hybrid_m1_weight_ok(&format!("{p}.mlp.{proj}.weight")) {
+                    return false;
+                }
+            }
+        }
+        self.hybrid_m1_weight_ok("lm_head.weight")
+    }
+
+    /// Pre-allocate every buffer the captured body (and the eager warm-up
+    /// steps that precede the capture) touches that lazy allocation would
+    /// otherwise leave address-unstable: the GDN slot-pool cells (SLOT_GDN_*
+    /// are NOT covered by preallocate_scratch -- every Q2 GEMV allocated
+    /// fresh per call eager), the persistent rope tables, the device KV
+    /// write-offset scalar, and the residual-add rotation cells. Returns
+    /// false when the per-slot geometry is inconsistent across layers (not
+    /// capturable -- fall back to eager).
+    fn hybrid_graph_prepare(&self) -> bool {
+        let stream = self.matmul.stream();
+        let cfg = &self.config;
+        // -- GDN slot-pool cells (exact n per slot from the weights) -------
+        let mut gdn = self.gdn.borrow_mut();
+        let g = gdn.as_mut().expect("hybrid_graph_prepare: gdn state");
+        let mut slot_n: [usize; NUM_SLOTS] = [0; NUM_SLOTS];
+        for (dn_idx, geom) in g.geom.iter().enumerate() {
+            let layer = Self::layer_of_dn(cfg, dn_idx);
+            let p = format!("model.layers.{layer}");
+            let weight_n = |name: &str| -> Option<usize> {
+                self.device_weights
+                    .get(name)
+                    .map(|d| d.n)
+                    .or_else(|| self.device_weights_q2.get(name).map(|d| d.n))
+                    .or_else(|| self.device_weights_q4k.get(name).map(|d| d.n))
+                    .or_else(|| self.device_weights_q6k.get(name).map(|d| d.n))
+            };
+            let entries: Vec<(usize, &str)> = if geom.has_in_proj {
+                vec![(SLOT_GDN_INPROJ, "ssm.in_proj.weight")]
+            } else {
+                vec![
+                    (SLOT_GDN_QKV, "ssm.qkv_proj.weight"),
+                    (SLOT_GDN_GATE, "ssm.gate_proj.weight"),
+                ]
+            }
+            .into_iter()
+            .chain(if geom.has_ba {
+                vec![(SLOT_GDN_BA, "ssm.beta_alpha.weight")]
+            } else {
+                vec![
+                    (SLOT_GDN_ALPHA, "ssm.alpha.weight"),
+                    (SLOT_GDN_BETA, "ssm.beta.weight"),
+                ]
+            })
+            .chain([(SLOT_GDN_OUT, "ssm.out_proj.weight")])
+            .collect();
+            for (slot, suffix) in entries {
+                let n = weight_n(&format!("{p}.{suffix}"));
+                let Some(n) = n else {
+                    return false;
+                };
+                if slot_n[slot] == 0 {
+                    slot_n[slot] = n;
+                } else if slot_n[slot] != n {
+                    // A slot serving two widths cannot be pooled -- decline.
+                    return false;
+                }
+            }
+        }
+        {
+            let mut pool = self.scratch.borrow_mut();
+            for (slot, &n) in slot_n.iter().enumerate() {
+                if n == 0 {
+                    continue;
+                }
+                let ok = pool[slot]
+                    .as_ref()
+                    .map(|arc| arc.size() == n)
+                    .unwrap_or(false);
+                if !ok {
+                    // Replace (dropping only the pool's reference -- a live
+                    // alias stays valid until its consumer drops it).
+                    pool[slot] = Some(Arc::new(
+                        api::zeros::<f32>(&[n])
+                            .sync_on(stream)
+                            .expect("hybrid_graph_prepare: gdn slot alloc failed"),
+                    ));
+                }
+            }
+        }
+        // -- persistent rope tables (one quad per attention layer) ---------
+        {
+            let cfg = &self.config;
+            let n_heads = cfg.num_attention_heads;
+            let n_kv_heads = cfg.num_kv_heads;
+            let head_dim = cfg.head_dim;
+            let rope_dim = cfg.rope_dim.unwrap_or(head_dim);
+            let rh = rope_dim / 2;
+            let mut tables = self.hybrid_rope_tables.borrow_mut();
+            if tables.is_none() {
+                let mk = |n: usize| {
+                    Arc::new(
+                        api::zeros::<f32>(&[n])
+                            .sync_on(stream)
+                            .expect("hybrid_graph_prepare: rope table alloc failed"),
+                    )
+                };
+                let mut v = Vec::new();
+                for (layer, kind) in cfg.layer_kinds.as_ref().unwrap().iter().enumerate() {
+                    if *kind != crate::config::LayerKind::Attention {
+                        continue;
+                    }
+                    v.push(HybridRopeTables {
+                        cos_q: mk(n_heads * rh),
+                        sin_q: mk(n_heads * rh),
+                        cos_k: mk(n_kv_heads * rh),
+                        sin_k: mk(n_kv_heads * rh),
+                        layer,
+                    });
+                }
+                *tables = Some(v);
+            }
+        }
+        // -- device KV write-offset scalar ----------------------------------
+        if self.hybrid_kv_write_off.borrow().is_none() {
+            *self.hybrid_kv_write_off.borrow_mut() = Some(Arc::new(
+                api::zeros::<i32>(&[1])
+                    .sync_on(stream)
+                    .expect("hybrid_graph_prepare: write-off alloc failed"),
+            ));
+        }
+        // -- residual-add rotation cells (m=1: the only add width is h_pad) -
+        {
+            const BLOCK: usize = 256;
+            let n_pad = self.h_pad.div_ceil(BLOCK) * BLOCK;
+            let mut rot = self.hybrid_graph_add_rot.borrow_mut();
+            let entry = rot.entry(n_pad).or_insert([None, None]);
+            for cell in 0..2 {
+                if entry[cell].is_none() {
+                    entry[cell] = Some(Arc::new(
+                        api::zeros::<f32>(&[n_pad])
+                            .sync_on(stream)
+                            .expect("hybrid_graph_prepare: add rotation alloc failed"),
+                    ));
+                }
+            }
+        }
+        true
+    }
+
+    /// Refresh every per-step device input the captured graph reads: the
+    /// embedding row (d_embed), the per-attention-layer rope tables (in-place
+    /// into the persistent tensors the graph baked), the kv_len scalar, and
+    /// the KV write offset. All host->device, all BEFORE the graph launch --
+    /// the graph itself contains no per-step value.
+    fn hybrid_graph_pre_step(
+        &self,
+        position: usize,
+        token: u32,
+        qweights: &QuantizedWeights,
+        gpu_kv_cache: &crate::cutile_kv_cache::CutileKvCache,
+    ) {
+        let stream = self.matmul.stream();
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        // embedding (with the eager path's optional scale + zero pad)
+        let mut embed = vec![0.0f32; self.h_pad];
+        qweights.embed_token(token, h, &mut embed[..h]);
+        if cfg.embedding_scale {
+            let scale = (h as f32).sqrt();
+            for v in &mut embed[..h] {
+                *v *= scale;
+            }
+        }
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                self.d_embed.device_pointer().cu_deviceptr(),
+                embed.as_ptr(),
+                self.h_pad,
+                stream,
+            )
+            .expect("hybrid graph: embed H2D failed");
+        }
+        // rope tables (content refresh; the formula is
+        // forward_device_scratch_partial's cache-miss path verbatim)
+        {
+            let n_heads = cfg.num_attention_heads;
+            let n_kv_heads = cfg.num_kv_heads;
+            let head_dim = cfg.head_dim;
+            let rope_dim = cfg.rope_dim.unwrap_or(head_dim);
+            let tables = self.hybrid_rope_tables.borrow();
+            let tables = tables.as_ref().expect("hybrid graph: rope tables missing");
+            for t in tables {
+                let theta = cfg.layer_rope_theta(t.layer);
+                let (cq, sq) =
+                    self.cutile_rope
+                        .partial_cos_sin_host(position as u32, n_heads, head_dim, rope_dim, theta);
+                let (ck, sk) = self.cutile_rope.partial_cos_sin_host(
+                    position as u32,
+                    n_kv_heads,
+                    head_dim,
+                    rope_dim,
+                    theta,
+                );
+                let h2d = |t: &Arc<Tensor<f32>>, v: &[f32]| {
+                    unsafe {
+                        cuda_core::memcpy_htod_async::<f32>(
+                            t.device_pointer().cu_deviceptr(),
+                            v.as_ptr(),
+                            v.len(),
+                            stream,
+                        )
+                    }
+                    .expect("hybrid graph: rope table H2D failed");
+                };
+                h2d(&t.cos_q, &cq);
+                h2d(&t.sin_q, &sq);
+                h2d(&t.cos_k, &ck);
+                h2d(&t.sin_k, &sk);
+            }
+        }
+        // kv_len scalar (device-read by the paged FA at execution time)
+        let kv_len = gpu_kv_cache.seq_len() + 1;
+        let kv_len_dev = gpu_kv_cache
+            .kv_len_dev_tensor()
+            .expect("hybrid graph: kv_len scalar missing (warm-up miss)");
+        let kv_len_i = kv_len as i32;
+        unsafe {
+            cuda_core::memcpy_htod_async::<i32>(
+                kv_len_dev.device_pointer().cu_deviceptr(),
+                &kv_len_i as *const i32,
+                1,
+                stream,
+            )
+            .expect("hybrid graph: kv_len H2D failed");
+        }
+        // KV write offset (device-read by the scatter append)
+        let off = gpu_kv_cache.seq_len() as i32;
+        let wo = self
+            .hybrid_kv_write_off
+            .borrow()
+            .clone()
+            .expect("hybrid graph: write-off scalar missing (prepare miss)");
+        unsafe {
+            cuda_core::memcpy_htod_async::<i32>(
+                wo.device_pointer().cu_deviceptr(),
+                &off as *const i32,
+                1,
+                stream,
+            )
+            .expect("hybrid graph: write-off H2D failed");
+        }
+    }
+
+    /// The m=1 hybrid decode step through the CUDA graph (capture on the
+    /// HYBRID_GRAPH_WARMUP_STEPS-th eligible step, replay thereafter).
+    /// Returns None when the step must run eager (ineligible arm, warm-up,
+    /// capture failure with unsupported set -- the caller then runs the
+    /// plain eager path for THIS token). BIT-IDENTICAL to the eager default
+    /// arm: same kernels, same op order, same values -- only buffer
+    /// addresses and the launch mechanism differ.
+    fn forward_hybrid_decode_graph(
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qweights: &QuantizedWeights,
+        session: &mut crate::session::InferenceSession,
+        gpu_kv_cache: &mut crate::cutile_kv_cache::CutileKvCache,
+    ) -> Option<Vec<f32>> {
+        if token_ids.len() != 1 || !self.hybrid_graph_eligible() {
+            return None;
+        }
+        if !gpu_kv_cache.can_append_device(1) || !gpu_kv_cache.kv_f32() {
+            return None;
+        }
+        let cfg = &self.config;
+        let stream = self.matmul.stream();
+        let cu_stream = stream.cu_stream();
+
+        // New session: the state reset REPLACES the GDN state/history
+        // tensors and rewinds the KV run -- the cached graph's baked
+        // pointers are stale by construction. Reset OUTSIDE the capture
+        // (the wrapper-level, once-per-forward reset point).
+        if position == 0 {
+            if let Some(g) = self.gdn.borrow_mut().as_mut() {
+                g.reset(stream);
+            }
+            gpu_kv_cache.reset();
+            *self.hybrid_graph.borrow_mut() = None;
+            self.hybrid_graph_warmups.set(0);
+        }
+
+        // -- validate the cached graph against the current run ------------
+        {
+            let mut graph_cache = self.hybrid_graph.borrow_mut();
+            if let Some(dg) = graph_cache.as_ref() {
+                let kinds = cfg.layer_kinds.as_ref().unwrap();
+                let mut attn_idx = 0usize;
+                let mut dn_idx = 0usize;
+                let gdn = self.gdn.borrow();
+                let g = gdn.as_ref().unwrap();
+                let mut stale = false;
+                for (layer, kind) in kinds.iter().enumerate() {
+                    match kind {
+                        crate::config::LayerKind::Attention => {
+                            let slot = cfg.cache_layer_map()[layer].unwrap();
+                            let (k, v) = gpu_kv_cache.kv_device_tensors(slot).unwrap();
+                            stale = stale
+                                || k.device_pointer().cu_deviceptr() != dg.captured_k_ptrs[attn_idx]
+                                || v.device_pointer().cu_deviceptr() != dg.captured_v_ptrs[attn_idx];
+                            attn_idx += 1;
+                        }
+                        crate::config::LayerKind::DeltaNet => {
+                            let state = g.state[dn_idx].as_ref().unwrap();
+                            let hist = g.hist[dn_idx][g.hist_cur[dn_idx]].as_ref().unwrap();
+                            stale = stale
+                                || state.device_pointer().cu_deviceptr()
+                                    != dg.captured_gdn_state_ptrs[dn_idx]
+                                || hist.device_pointer().cu_deviceptr()
+                                    != dg.captured_gdn_hist_ptrs[dn_idx];
+                            dn_idx += 1;
+                        }
+                    }
+                }
+                stale = stale
+                    || gpu_kv_cache
+                        .block_table_tensor()
+                        .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_block_table_ptr)
+                        .unwrap_or(true)
+                    || gpu_kv_cache
+                        .kv_len_dev_tensor()
+                        .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_kv_len_dev_ptr)
+                        .unwrap_or(true)
+                    || gpu_kv_cache.capacity_gen() != dg.captured_capacity_gen
+                    || self
+                        .hybrid_rope_tables
+                        .borrow()
+                        .as_ref()
+                        .map(|ts| {
+                            ts.iter().enumerate().any(|(i, t)| {
+                                t.cos_q.device_pointer().cu_deviceptr()
+                                    != dg.captured_rope_ptrs[i * 4]
+                                    || t.sin_q.device_pointer().cu_deviceptr()
+                                        != dg.captured_rope_ptrs[i * 4 + 1]
+                                    || t.cos_k.device_pointer().cu_deviceptr()
+                                        != dg.captured_rope_ptrs[i * 4 + 2]
+                                    || t.sin_k.device_pointer().cu_deviceptr()
+                                        != dg.captured_rope_ptrs[i * 4 + 3]
+                            })
+                        })
+                        .unwrap_or(true);
+                if stale {
+                    eprintln!("[hybrid_graph] cached graph stale -- re-capturing");
+                    *graph_cache = None;
+                    self.hybrid_graph_warmups.set(0);
+                }
+            }
+        }
+
+        {
+            let graph_cache = self.hybrid_graph.borrow();
+            if let Some(ref dg) = *graph_cache {
+                // -- replay ----------------------------------------------------
+                self.hybrid_graph_pre_step(position, token_ids[0], qweights, gpu_kv_cache);
+                unsafe {
+                    cuda_core::sys::cuGraphLaunch(dg.cu_exec, cu_stream);
+                }
+                stream
+                    .synchronize()
+                    .expect("hybrid graph: stream sync after replay failed");
+                drop(graph_cache);
+                let logits = self.scratch.borrow()[SLOT_LOGITS]
+                    .clone()
+                    .expect("hybrid graph: SLOT_LOGITS empty after replay");
+                return Some(self.download_logits(&logits));
+            }
+        }
+
+        // -- warm-up / capture ------------------------------------------------
+        let w = self.hybrid_graph_warmups.get();
+        if w < Self::HYBRID_GRAPH_WARMUP_STEPS {
+            self.hybrid_graph_warmups.set(w + 1);
+            if !self.hybrid_graph_prepare() {
+                self.hybrid_graph_unsupported.set(true);
+                return None;
+            }
+            // Eager step INLINE (not via forward_hybrid -- that would reset
+            // the warm-up counter through its graph invalidation).
+            let h = cfg.hidden_size;
+            let mut hidden = vec![0.0f32; h];
+            qweights.embed_token(token_ids[0], h, &mut hidden[..h]);
+            if cfg.embedding_scale {
+                let scale = (h as f32).sqrt();
+                for v in &mut hidden {
+                    *v *= scale;
+                }
+            }
+            let hidden_dev = self.to_device_flat_padded(&hidden, 1, h, self.h_pad);
+            let logits_dev =
+                self.forward_hybrid_body(position, 1, hidden_dev, qweights, session, gpu_kv_cache, false);
+            return Some(self.download_logits(&logits_dev));
+        }
+
+        if !self.hybrid_graph_prepare() {
+            self.hybrid_graph_unsupported.set(true);
+            return None;
+        }
+        self.hybrid_graph_pre_step(position, token_ids[0], qweights, gpu_kv_cache);
+        self.quiesce_retirement_before_capture(&stream);
+        let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
+        if unsafe { stream.begin_capture(relaxed) }.is_err() {
+            self.hybrid_graph_unsupported.set(true);
+            return None;
+        }
+        self.hybrid_graph_capturing.set(true);
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let embed_dev = self.d_embed.clone();
+            self.forward_hybrid_body(position, 1, embed_dev, qweights, session, gpu_kv_cache, true)
+        }));
+        self.hybrid_graph_capturing.set(false);
+        let logits_dev = match body {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = unsafe { stream.end_capture() }; // discard the partial graph
+                self.hybrid_graph_unsupported.set(true);
+                eprintln!("[hybrid_graph] capture body panicked -- graph disabled, eager fallback");
+                return None;
+            }
+        };
+        let cu_graph = match unsafe { stream.end_capture() } {
+            Ok(g) => g,
+            Err(e) => {
+                self.hybrid_graph_unsupported.set(true);
+                eprintln!("[hybrid_graph] end_capture failed: {e:?} -- graph disabled");
+                return None;
+            }
+        };
+        let mut cu_exec_uninit = std::mem::MaybeUninit::<cuda_core::sys::CUgraphExec>::uninit();
+        let rc_inst = unsafe {
+            cuda_core::sys::cuGraphInstantiateWithFlags(cu_exec_uninit.as_mut_ptr(), cu_graph, 0)
+        };
+        if rc_inst != 0 {
+            self.hybrid_graph_unsupported.set(true);
+            eprintln!("[hybrid_graph] instantiate rc={rc_inst} -- graph disabled");
+            return None;
+        }
+        let cu_exec = unsafe { cu_exec_uninit.assume_init() };
+        eprintln!(
+            "[hybrid_graph] decode graph captured ({} layers)",
+            cfg.num_layers
+        );
+        let rc_up = unsafe { cuda_core::sys::cuGraphUpload(cu_exec, cu_stream) };
+        if rc_up != 0 {
+            eprintln!("[hybrid_graph] cuGraphUpload rc={rc_up} (continuing; first launch uploads)");
+        }
+        // Record every baked pointer the replay validation checks.
+        let kinds = cfg.layer_kinds.as_ref().unwrap();
+        let gdn = self.gdn.borrow();
+        let g = gdn.as_ref().unwrap();
+        let mut captured_k_ptrs = Vec::new();
+        let mut captured_v_ptrs = Vec::new();
+        for (layer, kind) in kinds.iter().enumerate() {
+            if *kind == crate::config::LayerKind::Attention {
+                let slot = cfg.cache_layer_map()[layer].unwrap();
+                let (k, v) = gpu_kv_cache.kv_device_tensors(slot).unwrap();
+                captured_k_ptrs.push(k.device_pointer().cu_deviceptr());
+                captured_v_ptrs.push(v.device_pointer().cu_deviceptr());
+            }
+        }
+        // (the GDN vectors are index-aligned to DeltaNet layers)
+        let mut captured_gdn_state_ptrs = Vec::new();
+        let mut captured_gdn_hist_ptrs = Vec::new();
+        for dn_idx in 0..g.state.len() {
+            captured_gdn_state_ptrs.push(
+                g.state[dn_idx]
+                    .as_ref()
+                    .unwrap()
+                    .device_pointer()
+                    .cu_deviceptr(),
+            );
+            let cur = g.hist_cur[dn_idx];
+            captured_gdn_hist_ptrs.push(
+                g.hist[dn_idx][cur]
+                    .as_ref()
+                    .unwrap()
+                    .device_pointer()
+                    .cu_deviceptr(),
+            );
+        }
+        let captured_rope_ptrs: Vec<u64> = self
+            .hybrid_rope_tables
+            .borrow()
+            .as_ref()
+            .expect("hybrid graph: rope tables missing at capture")
+            .iter()
+            .flat_map(|t| {
+                [
+                    t.cos_q.device_pointer().cu_deviceptr(),
+                    t.sin_q.device_pointer().cu_deviceptr(),
+                    t.cos_k.device_pointer().cu_deviceptr(),
+                    t.sin_k.device_pointer().cu_deviceptr(),
+                ]
+            })
+            .collect();
+        *self.hybrid_graph.borrow_mut() = Some(HybridDecodeGraph {
+            cu_exec,
+            cu_graph,
+            device: Arc::new(stream.context().device()),
+            captured_k_ptrs,
+            captured_v_ptrs,
+            captured_block_table_ptr: gpu_kv_cache
+                .block_table_tensor()
+                .expect("hybrid graph: block table missing")
+                .device_pointer()
+                .cu_deviceptr(),
+            captured_kv_len_dev_ptr: gpu_kv_cache
+                .kv_len_dev_tensor()
+                .expect("hybrid graph: kv_len scalar missing")
+                .device_pointer()
+                .cu_deviceptr(),
+            captured_capacity_gen: gpu_kv_cache.capacity_gen(),
+            captured_gdn_state_ptrs,
+            captured_gdn_hist_ptrs,
+            captured_rope_ptrs,
+        });
+        unsafe {
+            cuda_core::sys::cuGraphLaunch(cu_exec, cu_stream);
+        }
+        stream
+            .synchronize()
+            .expect("hybrid graph: stream sync after first launch failed");
+        Some(self.download_logits(&logits_dev))
     }
 
     /// The pre-2026-11-30e structure: the residual stream lives on the HOST,
@@ -16225,6 +17428,7 @@ impl CutileGpuModel {
                             &hidden_dev,
                             seq_len,
                             position,
+                            false,
                         );
                         let sub_host = self.download_device_tensor(&sub_dev);
                         assert_eq!(

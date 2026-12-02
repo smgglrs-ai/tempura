@@ -13014,6 +13014,9 @@ impl InferenceModel for CutileInferenceWrapper {
         positions: &[u32],
         kv_caches: &mut [crate::cutile_kv_cache::CutileKvCache],
     ) -> Option<Vec<Vec<f32>>> {
+        if let Some(logits) = self.hybrid_batch_step(token_ids, positions) {
+            return Some(logits);
+        }
         if self.gpu_model.is_none() || self.model.quantized_weights.is_none() {
             return None;
         }
@@ -13035,6 +13038,23 @@ impl InferenceModel for CutileInferenceWrapper {
         kv_caches: &mut [crate::cutile_kv_cache::CutileKvCache],
         greedy: &[bool],
     ) -> Option<Vec<BatchDecodeOutput>> {
+        if let Some(logits) = self.hybrid_batch_step(token_ids, positions) {
+            // Greedy rows reduce on the host (the GPU greedy-argmax kernel
+            // rides the graph-era non-hybrid decode path only).
+            return Some(
+                logits
+                    .into_iter()
+                    .zip(greedy)
+                    .map(|(l, g)| {
+                        if *g {
+                            BatchDecodeOutput::Token(argmax(&l))
+                        } else {
+                            BatchDecodeOutput::Logits(l)
+                        }
+                    })
+                    .collect(),
+            );
+        }
         if self.gpu_model.is_none() || self.model.quantized_weights.is_none() {
             return None;
         }
@@ -13345,6 +13365,39 @@ impl InferenceModel for CutileInferenceWrapper {
 
 #[cfg(feature = "cutile")]
 impl CutileInferenceWrapper {
+    /// Hybrid v1 serving hook for the engine's batch decode tick: hybrid
+    /// models have no batch kernel path (the assert in
+    /// forward_batch_decode*), so route the tick through forward_hybrid --
+    /// which carries the m=1 CUDA decode graph -- against the WRAPPER-level
+    /// GPU KV cache (the per-session `kv` runs are unused on hybrid).  v1
+    /// is single-session: an m>1 tick (concurrent hybrid clients) falls
+    /// through to the v1-unsupported assert.  The scratch session is safe
+    /// on the default full-GPU arm (the host-bridge bisect arms read the
+    /// session's CPU state and are serving-unsupported); the caller does
+    /// the position/cache bookkeeping on the real session.
+    fn hybrid_batch_step(
+        &self,
+        token_ids: &[u32],
+        positions: &[u32],
+    ) -> Option<Vec<Vec<f32>>> {
+        let gm = self.gpu_model.as_ref()?;
+        let qw = self.model.quantized_weights.as_ref()?;
+        if !gm.is_hybrid() || token_ids.len() != 1 {
+            return None;
+        }
+        let mut kv = self
+            .gpu_kv_cache
+            .as_ref()
+            .expect("hybrid GPU forward: no GPU KV cache")
+            .lock()
+            .expect("GPU KV cache mutex poisoned");
+        let mut scratch =
+            InferenceSession::new(&self.model.config, crate::TraceLevel::Off, 1);
+        let logits =
+            gm.forward_hybrid(positions[0] as usize, &[token_ids[0]], qw, &mut scratch, &mut kv);
+        kv.advance(1);
+        Some(vec![logits])
+    }
     /// Build the GPU model (weight upload + kernel compile) from the
     /// already-populated quantized/f32 weights.  Called by load_weights,
     /// and directly by callers that inject weights without a loader
@@ -16082,6 +16135,158 @@ mod tests {
         assert!(
             max_diff_d <= 2e-3,
             "attn GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
+        );
+    }
+
+    /// The hybrid m=1 decode CUDA GRAPH (forward_hybrid_decode_graph): run
+    /// enough single-token steps to pass the 3-step warm-up and CAPTURE
+    /// (step 4+), then verify every subsequent replay's logits against the
+    /// CPU reference -- the tiny-config ladder for the capture path (the
+    /// single-step test above only exercises the warm-up branch; the
+    /// 2026-12-02 pool-drain bug class was real-model-only until this).
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_hybrid_decode_graph_matches_cpu() {
+        use crate::config::LayerKind;
+        use crate::weights::QuantizedWeights;
+
+        let h = 512usize;
+        let inter = 512usize;
+        let vocab = 512usize;
+        let n_attn_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let attn_hd = 128usize;
+        let q_dim = n_attn_heads * attn_hd;
+        let kv_dim = n_kv_heads * attn_hd;
+        let heads = 8usize;
+        let hd = 64usize;
+        let dn_dim = heads * hd;
+        let ks = 4usize;
+
+        let mut config = ModelConfig::tiny_test();
+        config.hidden_size = h;
+        config.intermediate_size = inter;
+        config.vocab_size = vocab;
+        config.num_layers = 3;
+        config.layer_kinds = Some(vec![
+            LayerKind::DeltaNet,
+            LayerKind::Attention,
+            LayerKind::DeltaNet,
+        ]);
+        config.num_attention_heads = n_attn_heads;
+        config.num_kv_heads = n_kv_heads;
+        config.head_dim = attn_hd;
+        config.deltanet_num_heads = Some(heads);
+        config.deltanet_head_dim = Some(hd);
+        config.use_qk_norm = true;
+        config.rope_dim = Some(64);
+        config.max_seq_len = 256;
+
+        let build_qw = |seed: u64| -> QuantizedWeights {
+            use rand::rngs::StdRng;
+            use rand::{Rng, SeedableRng};
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut rand_vec =
+                |size: usize| -> Vec<f32> { (0..size).map(|_| rng.random_range(-0.1..0.1)).collect() };
+            let mut qw = QuantizedWeights::empty();
+            qw.insert_f32("model.embed_tokens.weight".into(), rand_vec(vocab * h));
+            qw.insert_f32("model.norm.weight".into(), vec![1.0; h]);
+            qw.insert_f32("lm_head.weight".into(), rand_vec(vocab * h));
+            for (i, kind) in config.layer_kinds.as_ref().unwrap().iter().enumerate() {
+                let prefix = format!("model.layers.{i}");
+                qw.insert_f32(format!("{prefix}.input_layernorm.weight"), vec![1.0; h]);
+                qw.insert_f32(format!("{prefix}.post_attention_layernorm.weight"), vec![1.0; h]);
+                qw.insert_f32(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
+                qw.insert_f32(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+                match kind {
+                    LayerKind::Attention => {
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.q_proj.weight"),
+                            rand_vec(2 * q_dim * h),
+                        );
+                        qw.insert_f32(format!("{prefix}.self_attn.q_proj.bias"), rand_vec(2 * q_dim));
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.k_proj.weight"),
+                            rand_vec(kv_dim * h),
+                        );
+                        qw.insert_f32(format!("{prefix}.self_attn.k_proj.bias"), rand_vec(kv_dim));
+                        qw.insert_f32(
+                            format!("{prefix}.self_attn.v_proj.weight"),
+                            rand_vec(kv_dim * h),
+                        );
+                        qw.insert_f32(format!("{prefix}.self_attn.v_proj.bias"), rand_vec(kv_dim));
+                        qw.insert_f32(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
+                        qw.insert_f32(format!("{prefix}.self_attn.q_norm.weight"), rand_vec(attn_hd));
+                        qw.insert_f32(format!("{prefix}.self_attn.k_norm.weight"), rand_vec(attn_hd));
+                    }
+                    LayerKind::DeltaNet => {
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.in_proj.weight"),
+                            rand_vec(4 * dn_dim * h),
+                        );
+                        qw.insert_f32(format!("{prefix}.ssm.out_proj.weight"), rand_vec(h * dn_dim));
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.beta_alpha.weight"),
+                            rand_vec(2 * heads * h),
+                        );
+                        qw.insert_f32(
+                            format!("{prefix}.ssm.conv1d.weight"),
+                            rand_vec(3 * dn_dim * ks),
+                        );
+                        qw.insert_f32(format!("{prefix}.ssm.conv1d.bias"), rand_vec(3 * dn_dim));
+                        qw.insert_f32(format!("{prefix}.ssm.norm.weight"), vec![1.0; hd]);
+                        qw.insert_f32(format!("{prefix}.ssm.A_log"), rand_vec(heads));
+                        qw.insert_f32(format!("{prefix}.ssm.dt_proj.bias"), rand_vec(heads));
+                    }
+                }
+            }
+            qw
+        };
+        if std::env::var("TEMPURA_NO_HYBRID_GRAPH").is_ok() {
+            eprintln!("[hybrid-graph-test] TEMPURA_NO_HYBRID_GRAPH set -- skipping");
+            return;
+        }
+        let qw = build_qw(23);
+
+        // CPU reference: prompt + 12 single-token decode steps.
+        let pipeline = KernelPipeline::cpu_verified();
+        let cpu_model = TransformerModel::new(config.clone(), pipeline);
+        let prompt = [1u32, 2, 3, 4, 5];
+        let mut s_cpu = InferenceSession::new(&config, TraceLevel::Off, 1);
+        let _ = cpu_model.forward_quantized(&mut s_cpu, &prompt, &qw);
+        let mut cpu_steps = Vec::new();
+        for t in 6u32..18 {
+            cpu_steps.push(cpu_model.forward_quantized(&mut s_cpu, &[t], &qw));
+        }
+
+        // GPU: prompt prefill, then 12 m=1 steps -- the graph captures on
+        // step 4 and replays on 5..12.
+        let mut wrapper = CutileInferenceWrapper::new(config.clone());
+        wrapper.load_quantized(qw);
+        let mut s_gpu = crate::session::InferenceSession::new(&wrapper.config(), crate::TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_gpu, &prompt);
+        for (i, cpu) in cpu_steps.iter().enumerate() {
+            let tok = 6u32 + i as u32;
+            let gpu = wrapper.forward(&mut s_gpu, &[tok]);
+            assert!(gpu.iter().all(|v| v.is_finite()), "NaN/Inf logits (step {i})");
+            let max_diff = cpu
+                .iter()
+                .zip(gpu.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("[hybrid-graph-test] step {i} max |cpu-gpu| = {max_diff:.3e}");
+            assert!(
+                max_diff <= 2e-3,
+                "hybrid decode graph step {i} diverges from CPU: max diff {max_diff:.3e}"
+            );
+        }
+        assert!(
+            wrapper
+                .gpu_model
+                .as_ref()
+                .is_some_and(|g| g.hybrid_graph_active()),
+            "hybrid decode graph never captured (12 m=1 steps past the warm-up)"
         );
     }
 }

@@ -123,7 +123,11 @@ pub fn perplexity(
     let mut nll = 0.0f64;
     let mut count = 0usize;
     let mut nan_steps = 0usize;
-    let mut logprobs = if opts.collect_logprobs { Vec::new() } else { Vec::new() };
+    let mut logprobs = if opts.collect_logprobs {
+        Vec::new()
+    } else {
+        Vec::new()
+    };
     let debug_topn = std::env::var("TEMPURA_PPL_DEBUG_TOPN")
         .ok()
         .and_then(|s| s.parse::<usize>().ok());
@@ -166,7 +170,7 @@ pub fn perplexity(
                     let mut idx: Vec<usize> = (0..logits.len()).collect();
                     idx.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
                     eprintln!(
-                        "  [dbg] chunk0 pos {j}: target={} lp={lp:.3} top5={:?}",
+                        "  [dbg] chunk0 pos {j}: target={} lp={lp:.6} top5={:?}",
                         chunk[j + 1],
                         idx.iter()
                             .take(5)
@@ -174,10 +178,17 @@ pub fn perplexity(
                             .collect::<Vec<_>>()
                     );
                 }
-                // TEMPURA_PPL_DUMP_LOGITS=path: full logit vector at chunk 0,
-                // first scored position -- correlation diff vs llama.cpp's
-                // --save-all-logits distribution.
-                if i == 0 && j == first {
+            }
+            // TEMPURA_PPL_DUMP_LOGITS=path (+ TEMPURA_PPL_DUMP_LOGITS_STEP=k,
+            // default 0 = the first scored position, i.e. the prefill
+            // logits): full logit vector at chunk 0, scored position
+            // `first + k` -- eager-vs-graph bit-diff localization.
+            if i == 0 {
+                let step = std::env::var("TEMPURA_PPL_DUMP_LOGITS_STEP")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if j == first + step {
                     if let Ok(path) = std::env::var("TEMPURA_PPL_DUMP_LOGITS") {
                         use std::io::Write;
                         let mut f = std::fs::File::create(&path).unwrap();
@@ -246,7 +257,8 @@ pub fn perplexity_pooled(
     eprintln!(
         "  [ppl-pooled] serving-path mode ({} KV pool, {} chunks of n_ctx={})",
         dtype.as_str(),
-        n_chunk, n_ctx
+        n_chunk,
+        n_ctx
     );
 
     // TEMPURA_PPL_SPAWN_THREAD=1: run the loop on a fresh thread -- the
@@ -327,8 +339,7 @@ fn perplexity_pooled_inner(
         } else {
             None
         };
-        let mut logits =
-            model.forward_with_kv(&mut session, &chunk[..first + 1], &mut kv)?;
+        let mut logits = model.forward_with_kv(&mut session, &chunk[..first + 1], &mut kv)?;
         if logits.iter().any(|v| v.is_nan()) {
             nan_steps += 1;
         }
@@ -815,7 +826,10 @@ mod tests {
 
     #[test]
     fn extracts_marker_answers() {
-        assert_eq!(extract_answer("So 2+2 = 4.\nAnswer: 4"), Some("4".to_string()));
+        assert_eq!(
+            extract_answer("So 2+2 = 4.\nAnswer: 4"),
+            Some("4".to_string())
+        );
         assert_eq!(
             extract_answer("The total is 1,200 dollars. Answer: 1200"),
             Some("1200".to_string())

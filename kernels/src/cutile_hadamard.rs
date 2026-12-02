@@ -171,6 +171,30 @@ impl CutileHadamard {
         signs: &Arc<Tensor<f32>>,
         block: usize,
     ) -> Result<Arc<Tensor<f32>>> {
+        let n = m * width;
+        let out = api::zeros::<f32>(&[n])
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        self.transform_into(stream, x, m, width, signs, block, out)
+    }
+
+    /// [`Self::transform`] writing the final scale stage into a
+    /// CALLER-OWNED output buffer (stable address -- CUDA-graph capture).
+    /// All stage launches are `async_on`: `sync_on` blocks on the stream
+    /// (illegal on a capturing stream, and ~10 host round-trips per folded
+    /// GEMM per step eager). Single-stream ordering keeps the stages
+    /// correctly sequenced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transform_into(
+        &mut self,
+        stream: &Arc<Stream>,
+        x: &Arc<Tensor<f32>>,
+        m: usize,
+        width: usize,
+        signs: &Arc<Tensor<f32>>,
+        block: usize,
+        out: Tensor<f32>,
+    ) -> Result<Arc<Tensor<f32>>> {
         assert!(
             block.is_power_of_two(),
             "hadamard block_size must be a power of two"
@@ -181,6 +205,7 @@ impl CutileHadamard {
         );
         let n = m * width;
         let nb = width / block;
+        assert_eq!(out.size(), n, "hadamard transform_into: out size");
 
         // The cutile entries CONSUME their tensor arguments and return them
         // in the result tuple; the scratch tensors are taken, partitioned,
@@ -189,10 +214,12 @@ impl CutileHadamard {
 
         // 1. signs pass: x -> buf_a
         let out_a = buf_a.partition([block]);
-        let (out_a, _x, _s, _nb) = kernels::hd_signs(out_a, x.clone(), signs.clone(), nb as i32)
-            .generics(vec![block.to_string()])
-            .sync_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (out_a, _x, _s, _nb) = unsafe {
+            kernels::hd_signs(out_a, x.clone(), signs.clone(), nb as i32)
+                .generics(vec![block.to_string()])
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
         let mut cur = out_a.unpartition();
         let mut other = buf_b;
 
@@ -200,26 +227,27 @@ impl CutileHadamard {
         let mut h = 1usize;
         while h < block {
             let out_p = other.partition([h]);
-            let (out_p, src_ret) = kernels::hd_butterfly(out_p, Arc::new(cur))
-                .generics(vec![h.to_string()])
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+            let (out_p, src_ret) = unsafe {
+                kernels::hd_butterfly(out_p, Arc::new(cur))
+                    .generics(vec![h.to_string()])
+                    .async_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            };
             cur = out_p.unpartition();
             other = Arc::try_unwrap(src_ret)
                 .expect("hd_butterfly: scratch Arc reclaim (single ref)");
             h *= 2;
         }
 
-        // 3. scale pass: cur -> fresh result tensor
-        let result_t: Tensor<f32> = api::zeros::<f32>(&[n])
-            .sync_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-        let out_r = result_t.partition([block]);
+        // 3. scale pass: cur -> the caller-owned output
+        let out_r = out.partition([block]);
         let scale = 1.0 / (block as f32).sqrt();
-        let (out_r, x_ret, _s) = kernels::hd_scale(out_r, Arc::new(cur), scale)
-            .generics(vec![block.to_string()])
-            .sync_on(stream)
-            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (out_r, x_ret, _s) = unsafe {
+            kernels::hd_scale(out_r, Arc::new(cur), scale)
+                .generics(vec![block.to_string()])
+                .async_on(stream)
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        };
 
         // Reclaim both ping-pong buffers for the next same-n transform.
         let cur_back = Arc::try_unwrap(x_ret)
