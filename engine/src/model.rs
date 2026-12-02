@@ -13008,12 +13008,48 @@ impl InferenceModel for CutileInferenceWrapper {
         session.position += token_ids.len();
         Some(logits)
     }
+    /// Hybrid v1 serving hook for the engine's batch decode tick: hybrid
+    /// models have no batch kernel path (the assert in
+    /// forward_batch_decode*), so route the tick through forward_hybrid --
+    /// which carries the m=1 CUDA decode graph -- against the WRAPPER-level
+    /// GPU KV cache (the per-session `kv` runs are unused on hybrid).  v1
+    /// is single-session: an m>1 tick (concurrent hybrid clients) falls
+    /// through to the v1-unsupported assert.  The scratch session is safe
+    /// on the default full-GPU arm (the host-bridge bisect arms read the
+    /// session's CPU state and are serving-unsupported); the caller does
+    /// the position/cache bookkeeping on the real session.
+    fn hybrid_batch_step(
+        &self,
+        token_ids: &[u32],
+        positions: &[u32],
+    ) -> Option<Vec<Vec<f32>>> {
+        let gm = self.gpu_model.as_ref()?;
+        let qw = self.model.quantized_weights.as_ref()?;
+        if !gm.is_hybrid() || token_ids.len() != 1 {
+            return None;
+        }
+        let mut kv = self
+            .gpu_kv_cache
+            .as_ref()
+            .expect("hybrid GPU forward: no GPU KV cache")
+            .lock()
+            .expect("GPU KV cache mutex poisoned");
+        let mut scratch =
+            InferenceSession::new(&self.model.config, crate::TraceLevel::Off, 1);
+        let logits =
+            gm.forward_hybrid(positions[0] as usize, &[token_ids[0]], qw, &mut scratch, &mut kv);
+        kv.advance(1);
+        Some(vec![logits])
+    }
     fn forward_batch_with_kvs(
         &self,
         token_ids: &[u32],
         positions: &[u32],
         kv_caches: &mut [crate::cutile_kv_cache::CutileKvCache],
     ) -> Option<Vec<Vec<f32>>> {
+        if let Some(logits) = self.hybrid_batch_step(token_ids, positions) {
+            return Some(logits);
+        }
         if self.gpu_model.is_none() || self.model.quantized_weights.is_none() {
             return None;
         }
@@ -13035,6 +13071,23 @@ impl InferenceModel for CutileInferenceWrapper {
         kv_caches: &mut [crate::cutile_kv_cache::CutileKvCache],
         greedy: &[bool],
     ) -> Option<Vec<BatchDecodeOutput>> {
+        if let Some(logits) = self.hybrid_batch_step(token_ids, positions) {
+            // Greedy rows reduce on the host (the GPU greedy-argmax kernel
+            // rides the graph-era non-hybrid decode path only).
+            return Some(
+                logits
+                    .into_iter()
+                    .zip(greedy)
+                    .map(|(l, g)| {
+                        if *g {
+                            BatchDecodeOutput::Token(argmax(&l))
+                        } else {
+                            BatchDecodeOutput::Logits(l)
+                        }
+                    })
+                    .collect(),
+            );
+        }
         if self.gpu_model.is_none() || self.model.quantized_weights.is_none() {
             return None;
         }
