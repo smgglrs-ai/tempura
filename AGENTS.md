@@ -388,8 +388,20 @@ ppl **14.4461 vs llama.cpp CUDA 14.4448 = 1.00009x**, 0 NaN,
 bit-identical to the f32 path; **27B 16-chunk 10.2719 = 1.0001x**
 (attention on GPU, ~20.6 GB on 32 GB); 8-chunk process time
 486.0 -> 341.5 s (-30%) across the round; coherent greedy server
-smoke. v1 scope: single-session, eager, no CUDA-graph/batch/spec paths
-(guarded with asserts); warmup_gemms does not cover the hybrid kernel
+smoke. v1 scope: single-session, no batch/spec paths (guarded with
+asserts); the m=1 DECODE STEP runs through a CUDA GRAPH since the
+hybrid-graph round (2026-12-02f, branch hybrid-graph):
+`forward_hybrid_decode_graph` captures the full body after 3 warm-up
+steps (device-read kv_len/write-offset/rope-table-content, conv-history
+SNAPSHOT pattern, two-cell residual rotation, LIFO GDN buffer pool,
+name-keyed GEMV pools, parked hd views); BIT-IDENTICAL to eager (nll
+EXACTLY equal both arms, 4B 14.4461 / 27B 10.2719 = 1.0001x llama, 0
+NaN), server tg256 4B 32.9->40.5 (+23%) / 27B 9.7->10.9 tok/s (+12%),
+TEMPURA_NO_HYBRID_GRAPH=1 bisects; the engine's m=1 batch decode tick
+routes through forward_hybrid (hybrid_batch_step) so GPU hybrid serving
+works again (the p24 multi-session engine hit the v1 batch assert on
+main); m>1 hybrid ticks still assert (concurrent hybrid clients
+unsupported); warmup_gemms does not cover the hybrid kernel
 specializations (JIT warm-up dominates short runs — recorded follow-up
 in docs/status 2026-12-01e); the 4B's lm_head is TIED (f32) while the
 27B's is a real Q2_0 output.weight — both route gemm_any_d2d_slot (a
