@@ -85,7 +85,7 @@ pub const PTX: &str = r#"
 
     mov.u32 %r4, %tid.x;           // lane (block is exactly one warp)
     mov.u32 %r5, %ctaid.x;         // this program's selection slot
-    mov.f32 %f21, 0f3F317218;      // log2(e) = 1.4426950408889634
+    mov.f32 %f21, 0f3FB8AA3B;      // log2(e) = 1.4426950408889634
 
     // ---- taken[] = 0 (strided over lanes) ------------------------------
     mov.u32 %r6, %r4;
