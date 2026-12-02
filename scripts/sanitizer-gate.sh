@@ -80,7 +80,13 @@ run memcheck bench-decode-ops memcheck-decode-ops
 run_racecheck_q6k_with_handoff_allowlist() {
     local log="$RUN/racecheck-q6k.log"
     log "racecheck: bench-probe-q6k-batch -> $log"
-    "$SAN" --tool racecheck --print-limit 100000 \
+    # TEMPURA_Q6K_PROBE_MAX_SPLIT_M=16: racecheck's per-access tracking
+    # consumes most of the 32 GB card over the full q6k battery; without
+    # the cap the lm_head m=128 mmq-split S=4 partials (263 MB) OOM and the
+    # probe exits nonzero (2026-12-02). The split/J arms at m<=16 still gate
+    # those kernels against the same CPU mirrors on every shape.
+    TEMPURA_Q6K_PROBE_MAX_SPLIT_M=16 \
+        "$SAN" --tool racecheck --print-limit 100000 \
         ./target/release/bench-probe-q6k-batch > "$log" 2>&1
     local rc=$?
     if [ $rc -ne 0 ]; then
@@ -90,7 +96,8 @@ run_racecheck_q6k_with_handoff_allowlist() {
     local other
     other=$(grep "Race reported between" "$log" \
         | grep -vF "q6k_gemv_sm120_kpar8_db_batch+0x36c0" \
-        | grep -vF "q6k_gemv_sm120_kpar8_db+0x17a0" || true)
+        | grep -vF "q6k_gemv_sm120_kpar8_db+0x17a0" \
+        | grep -vF "q6k_gemv_sm120_kpar8_moe+0x19a0" || true)
     if [ -n "$other" ]; then
         echo "  FAIL: racecheck hazards outside the documented db-handoff pattern:"
         echo "$other" | head -5
@@ -115,6 +122,21 @@ if [ -z "${SAN_GATE_FAST:-}" ]; then
             # membar and mbarrier variants raced on this hw -- see the PTX
             # header in kernels/src/q6k_gemv_v4_ptx.rs) and is determinism-
             # gated (bench-decode-ops "q6k sm120_kpar8 determinism: 0/8").
+            # 2026-12-02: q6k_gemv_sm120_kpar8_moe+0x19a0 added -- the
+            # mla-fast3/4 MoE port copies the db reduce handoff
+            # instruction-for-instruction (only the prologue differs: the
+            # sel load, the 64-bit blob-offset math, the row strides),
+            # which shifts the SASS epilogue PCs. SASS-audited (ptxas
+            # sm_120a on the checked-in PTX, offsets calibrated against
+            # the allowlisted db kernel -- ptxas reproduces the racecheck
+            # PCs exactly): Write +0x19a0 = `STS [R0], R5` (warp lane-0
+            # partial, per-warp disjoint 4-B slots) -> MEMBAR.SC.CTA ->
+            # ATOMS.POPC.INC.32 [smem+0x1500] (the red.release.cta bump,
+            # the documented [5376..5379] handoff counter) -> LDS
+            # [R4+0x1500] acquire poll until 8 -> MEMBAR.SC.CTA; Reads
+            # +0x1ac0..+0x1bb0 = thread-0's sequential LDS [R4+0x0..0x1c]
+            # sum of the 8 partials -- the same release/acquire handoff
+            # racecheck cannot model, at the moe kernel's offsets.
             # Any hazard in ANY other kernel is a real failure.
             run_racecheck_q6k_with_handoff_allowlist
         else
