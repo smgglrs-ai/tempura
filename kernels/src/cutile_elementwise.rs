@@ -1635,11 +1635,22 @@ pub fn moe_route_dev(
     let score_part = score_view.partition([n_experts]);
     let logits_arg = logits.clone();
     let bias_arg = bias.clone();
+    // The immutable readback alias of the score buffer (a second view of
+    // the same device memory -- Tensor is not Clone).
+    // SAFETY: alias view of a buffer kept alive by the caller's Arc.
+    let score_rd: Tensor<f32> = unsafe {
+        Tensor::<f32>::borrow_raw_parts(
+            score_buf.device_pointer().cu_deviceptr(),
+            score_buf.context().clone(),
+            vec![n_experts as i32],
+            vec![1],
+        )
+    };
     // SAFETY: see moe_weighted_rows_dev.
     unsafe {
         kernels::cutile_moe_scores(
             score_part,
-            score_view.clone(),
+            score_rd,
             logits_arg,
             sigmoid_gating as i32,
         )
