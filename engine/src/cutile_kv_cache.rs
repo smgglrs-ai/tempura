@@ -549,6 +549,32 @@ impl CutileKvCache {
         self.seq_len
     }
 
+    /// Whether V is a view of K (the MLA K-only latent pool). When true the
+    /// device-offset scatter append writes only the K row.
+    pub fn v_views_k(&self) -> bool {
+        self.v_views_k
+    }
+
+    /// Device base pointer of layer `layer`'s K pool rows (the byte offset of
+    /// row 0 of this run) -- the destination base for the device-offset
+    /// scatter-write append (CUDA-graph capture: the write offset is read
+    /// from device memory at execution time).
+    pub fn pool_row_base(&self, layer: usize) -> cuda_core::sys::CUdeviceptr {
+        self.k_device.ptr(layer) + self.kv_base_byte_offset()
+    }
+
+    /// The persistent device kv_len scalar tensor (created by
+    /// `paged_attn_inputs`; `None` before the first call).
+    pub fn kv_len_dev_tensor(&self) -> Option<Arc<Tensor<i32>>> {
+        self.kv_len_dev.clone()
+    }
+
+    /// The persistent affine block-table tensor (created by
+    /// `paged_attn_inputs`; `None` before the first call).
+    pub fn block_table_tensor(&self) -> Option<Arc<Tensor<i32>>> {
+        self.block_table_dev.clone()
+    }
+
     pub fn n_layers(&self) -> usize {
         self.n_layers
     }
@@ -1180,6 +1206,45 @@ impl CutileKvCache {
         ),
         KernelError,
     > {
+        self.paged_attn_inputs_opt(layer, head_dim, kv_len, true)
+    }
+
+    /// [`Self::paged_attn_inputs`] WITHOUT the kv_len H->D write: returns the
+    /// persistent scalar tensor for the CALLER to update (CUDA-graph decode
+    /// capture -- a memcpy recorded inside the capture would replay the
+    /// capture-time value; the graph wrapper writes the scalar BEFORE each
+    /// replay instead). The block table / kv_len tensor are still created on
+    /// first use (call the write variant once during warm-up).
+    pub fn paged_attn_inputs_no_write(
+        &mut self,
+        layer: usize,
+        head_dim: usize,
+        kv_len: usize,
+    ) -> Result<
+        (
+            PagedAttnViews,
+            Arc<Tensor<i32>>,
+            Arc<Tensor<i32>>,
+        ),
+        KernelError,
+    > {
+        self.paged_attn_inputs_opt(layer, head_dim, kv_len, false)
+    }
+
+    fn paged_attn_inputs_opt(
+        &mut self,
+        layer: usize,
+        head_dim: usize,
+        kv_len: usize,
+        write_kv_len: bool,
+    ) -> Result<
+        (
+            PagedAttnViews,
+            Arc<Tensor<i32>>,
+            Arc<Tensor<i32>>,
+        ),
+        KernelError,
+    > {
         use cutile::tensor::Reshape;
 
         if head_dim == 0 || self.kv_dim % head_dim != 0 {
@@ -1301,15 +1366,17 @@ impl CutileKvCache {
         // Update the kv_len scalar: 4 bytes, async, execution-time read.
         let kv_len_i = kv_len as i32;
         let kv_len_dev = self.kv_len_dev.as_ref().unwrap();
-        unsafe {
-            cuda_core::memcpy_htod_async::<i32>(
-                kv_len_dev.device_pointer().cu_deviceptr(),
-                &kv_len_i as *const i32,
-                1,
-                &self.stream,
-            )
+        if write_kv_len {
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    kv_len_dev.device_pointer().cu_deviceptr(),
+                    &kv_len_i as *const i32,
+                    1,
+                    &self.stream,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("paged_attn_inputs kv_len H2D: {e}")))?;
         }
-        .map_err(|e| KernelError::InvalidConfig(format!("paged_attn_inputs kv_len H2D: {e}")))?;
 
         Ok((
             views,

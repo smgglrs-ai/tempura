@@ -187,6 +187,64 @@ impl Drop for DecodeGraph {
 unsafe impl Send for DecodeGraph {}
 unsafe impl Sync for DecodeGraph {}
 
+/// CUDA graph for the MLA (deepseek2) m=1 decode step (2026-12-02, the
+/// mla-fast4 nsys mandate: 23 launches + 11 copies + 2.7 allocs per
+/// layer-step on the eager path). Captured on the Nth m=1 step after the
+/// eager warm-up has stabilized every pooled buffer address; replayed
+/// thereafter.
+///
+/// Every per-step value is read from DEVICE memory at execution time (the
+/// established single-capture pattern): the FA reads `kv_len_dev` (written
+/// by the wrapper before each replay), the KV append is the
+/// device-offset scatter-write reading `mla_kv_write_off`, and the RoPE
+/// cos/sin tables live in persistent tensors whose CONTENT the wrapper
+/// refreshes before each replay. No kernel-node parameter patching, no
+/// re-capture on position advance.
+///
+/// Composition invariance: the captured body is the default eager arm
+/// (batched absorb + split FA + device-routed grouped MoE + device rope)
+/// and produces BIT-IDENTICAL logits to the eager path (same kernels, same
+/// op order -- only the buffer addresses and launch mechanism differ).
+/// Any eager forward_mla call (prefill chunk, bisect arm) DROPS the cached
+/// graph: pooled buffers may have been grown, evicted or replaced
+/// (mla_out_bufs growth, gemv_pad_bufs eviction, rope table replacement),
+/// so the baked pointers can no longer be trusted. Re-capture is cheap and
+/// rare (once per prefill chunk).
+struct MlaDecodeGraph {
+    cu_exec: cuda_core::sys::CUgraphExec,
+    cu_graph: cuda_core::sys::CUgraph, // kept alive; node handles reference it
+    device: Arc<cuda_core::Device>,
+    /// K pool device pointers per layer (the K-only latent pool; V views K).
+    captured_k_ptrs: Vec<u64>,
+    /// Block-table + kv_len scalar device pointers (per-run tensors).
+    captured_block_table_ptr: u64,
+    captured_kv_len_dev_ptr: u64,
+    /// Pooled-cache capacity generation at capture time (in-place growth
+    /// keeps pointers but outgrows the captured run -- re-capture).
+    captured_capacity_gen: usize,
+    /// Persistent rope table pointers (the wrapper refreshes CONTENT; a
+    /// replacement by an eager prefill forces re-capture via the eager
+    /// invalidation, but validate anyway).
+    captured_rope_cos_ptr: u64,
+    captured_rope_sin_ptr: u64,
+}
+
+impl Drop for MlaDecodeGraph {
+    fn drop(&mut self) {
+        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        if !self.cu_exec.is_null() {
+            let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(self.cu_exec) };
+        }
+        if !self.cu_graph.is_null() {
+            let _ = unsafe { cuda_core::sys::cuGraphDestroy(self.cu_graph) };
+        }
+    }
+}
+
+// SAFETY: the exec handle is only ever used from a single inference thread.
+unsafe impl Send for MlaDecodeGraph {}
+unsafe impl Sync for MlaDecodeGraph {}
+
 /// Which numerics contract `forward_decode_inner` must honor.
 ///
 /// `Wrapper` is the single-seq CUDA-graph path used by the wrapper's own
@@ -848,6 +906,27 @@ struct MlaGpuState {
     moe_down_x: RefCell<Option<Arc<Tensor<f32>>>>,
     moe_u_out: RefCell<Option<Arc<Tensor<f32>>>>,
     moe_slots: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Persistent [1] i32 dummy for the route_grouped metadata tuple (was
+    /// a fresh alloc + sync per layer per step -- illegal inside CUDA-graph
+    /// capture and a needless launch-blocker eager).
+    moe_meta_dummy: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Device-side KV write offset (tokens) for the m=1 decode graph: the
+    /// scatter-write append reads it at execution time so the captured
+    /// memcpy-free append never bakes a position.
+    mla_kv_write_off: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Graph-capture SiLU staging for widths not divisible by SILU_B (the
+    /// eager path host-pads via a D2H/H2D round-trip -- illegal inside
+    /// capture): gate/up staged D2D into pre-zeroed [n_pad] buffers (the
+    /// tail stays zero, matching the eager host pad exactly), silu over
+    /// n_pad into a fixed out cell, exact-n alias view returned.
+    mla_silu_pad: RefCell<HashMap<usize, Arc<MlaSiluPadBufs>>>,
+}
+
+/// Fixed-address staging triple for one graph-capture SiLU width.
+struct MlaSiluPadBufs {
+    gate: Arc<Tensor<f32>>,
+    up: Arc<Tensor<f32>>,
+    out: Arc<Tensor<f32>>,
 }
 
 pub struct CutileGpuModel {
@@ -1164,6 +1243,26 @@ pub struct CutileGpuModel {
     /// allowing per-step parameters (pos, kv_len, KV cache write offset) to vary
     /// while the graph topology stays fixed.
     cached_decode_graph: RefCell<Option<DecodeGraph>>,
+    /// MLA m=1 decode CUDA graph (see MlaDecodeGraph). None until the
+    /// warm-up completes and a capture succeeds.
+    mla_graph: RefCell<Option<MlaDecodeGraph>>,
+    /// Consecutive graph-eligible m=1 steps since the last invalidation;
+    /// the graph captures once this reaches MLA_GRAPH_WARMUP_STEPS.
+    mla_graph_warmups: Cell<usize>,
+    /// Set when the model/config/arm mix cannot be captured (non-default
+    /// bisect arm, unsupported weight format, capture failure) -- the
+    /// wrapper then always falls through to the eager path.
+    mla_graph_unsupported: Cell<bool>,
+    /// True while the m=1 decode step is being CAPTURED: mla_gemm routes
+    /// into pooled output buffers, the residual adds rotate two cells, and
+    /// the body takes its graph-mode branches.
+    mla_graph_capturing: Cell<bool>,
+    /// Graph-mode residual-add rotation (two cells per element count: the
+    /// eager scratch reclaim cannot reuse a buffer that is still an INPUT
+    /// to the very add being recorded -- layer L's second add reads layer
+    /// L's first add's output).
+    mla_graph_add_rot: RefCell<HashMap<usize, [Option<Arc<Tensor<f32>>>; 2]>>,
+    mla_graph_add_ctr: Cell<usize>,
     /// Per-RUN decode graphs for the serving m=1 route (PooledM1 mode).
     /// Keyed by (layer-0 K run base pointer, pool dtype tag): a pooled
     /// graph is a "decode step on the run at base X in dtype D" template
@@ -4825,6 +4924,9 @@ impl CutileGpuModel {
                 moe_route_bias: RefCell::new(HashMap::new()),
                 moe_u_out: RefCell::new(None),
                 moe_slots: RefCell::new(None),
+                moe_meta_dummy: RefCell::new(None),
+                mla_kv_write_off: RefCell::new(None),
+                mla_silu_pad: RefCell::new(HashMap::new()),
             }
         });
 
@@ -4941,6 +5043,12 @@ impl CutileGpuModel {
             kv_scatter_write,
             final_norm_scratch: RefCell::new(final_norm_scratch),
             cached_decode_graph: RefCell::new(None),
+            mla_graph: RefCell::new(None),
+            mla_graph_warmups: Cell::new(0),
+            mla_graph_unsupported: Cell::new(false),
+            mla_graph_capturing: Cell::new(false),
+            mla_graph_add_rot: RefCell::new(HashMap::new()),
+            mla_graph_add_ctr: Cell::new(0),
             pooled_decode_graphs: RefCell::new(HashMap::new()),
             cached_prefill_graph: RefCell::new(None),
             prefill_last_key: RefCell::new(None),
@@ -5423,6 +5531,12 @@ impl CutileGpuModel {
             kv_scatter_write,
             final_norm_scratch: RefCell::new(final_norm_scratch),
             cached_decode_graph: RefCell::new(None),
+            mla_graph: RefCell::new(None),
+            mla_graph_warmups: Cell::new(0),
+            mla_graph_unsupported: Cell::new(false),
+            mla_graph_capturing: Cell::new(false),
+            mla_graph_add_rot: RefCell::new(HashMap::new()),
+            mla_graph_add_ctr: Cell::new(0),
             pooled_decode_graphs: RefCell::new(HashMap::new()),
             cached_prefill_graph: RefCell::new(None),
             prefill_last_key: RefCell::new(None),
@@ -5934,6 +6048,56 @@ impl CutileGpuModel {
         };
         let result = Arc::new(out_part.unpartition());
         *scratch = Some(result.clone());
+        result
+    }
+
+    /// Graph-capture residual add: TWO rotation cells per element count.
+    /// The eager scratch reclaim (`add_device_scratch`) cannot reuse a
+    /// buffer that is still an INPUT to the add being recorded -- layer L's
+    /// second residual add reads layer L's first add's output, so the eager
+    /// path allocates a fresh buffer for every decode-step add (the
+    /// alloc-storm component in the mla-fast4 nsys). Under capture the
+    /// addresses must be FIXED: cell = counter % 2 ping-pongs, which matches
+    /// the dataflow (each add reads the previous add's cell and writes the
+    /// other). Kernel identical to the eager add -- bitwise-equal.
+    fn add_device_scratch_rot(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        b: &Arc<Tensor<f32>>,
+        n: usize,
+    ) -> Arc<Tensor<f32>> {
+        const BLOCK: usize = 256;
+        let stream = self.matmul.stream();
+        let n_pad = n.div_ceil(BLOCK) * BLOCK;
+        let idx = self.mla_graph_add_ctr.get();
+        self.mla_graph_add_ctr.set(idx.wrapping_add(1));
+        let cell = idx & 1;
+        let mut rot = self.mla_graph_add_rot.borrow_mut();
+        let entry = rot.entry(n_pad).or_insert([None, None]);
+        let out_tensor = match entry[cell].take() {
+            Some(arc) => match Arc::try_unwrap(arc) {
+                Ok(tensor) if tensor.size() == n_pad => tensor
+                    .reshape(&[n_pad])
+                    .expect("add_device_scratch_rot: reshape failed"),
+                _ => panic!(
+                    "MLA graph: add rotation cell {n_pad}/{cell} missing at capture"
+                ),
+            },
+            None => panic!("MLA graph: add rotation cell {n_pad}/{cell} not pre-allocated"),
+        };
+        let out_part = out_tensor.partition([BLOCK]);
+        let (out_part, _, _) = unsafe {
+            tempura_kernels::cutile_elementwise::kernels::cutile_vector_add(
+                out_part,
+                a.clone(),
+                b.clone(),
+            )
+            .generics(vec![BLOCK.to_string()])
+            .async_on(stream)
+            .expect("add_device_scratch_rot: kernel failed")
+        };
+        let result = Arc::new(out_part.unpartition());
+        entry[cell] = Some(result.clone());
         result
     }
 
@@ -12155,6 +12319,226 @@ impl CutileGpuModel {
         dst
     }
 
+    /// [`Self::mla_gemm`] for the m=1 CUDA-graph capture: every dispatch
+    /// writes into the per-name `mla_out_bufs` pool (stable addresses --
+    /// the graph bakes them) with ZERO allocation and ZERO stream syncs.
+    /// f32 weights run the coalesced GEMV DIRECTLY into the pool buffer
+    /// (skipping g4_gemm_ple's fresh output + the copy-out D2D -- the same
+    /// kernel, so bit-identical); quantized weights keep the shared-scratch
+    /// kpar launches + the copy-out discipline (the scratch paths are
+    /// capture-legal once pre-allocated by the graph setup).
+    fn mla_gemm_graph(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        name: &str,
+        n_out: usize,
+    ) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let want = n_out;
+        // The per-name pool buffer (grow-only; exists by now -- the eager
+        // warm-up ran this exact GEMM and inserted it).
+        let dst: Arc<Tensor<f32>> = {
+            let mut bufs = ms.mla_out_bufs.borrow_mut();
+            let need = match bufs.get(name) {
+                Some(buf) => buf.size() < want,
+                None => true,
+            };
+            if need {
+                // Cannot grow inside capture -- the eligibility warm-up
+                // guarantees this never fires.
+                panic!("MLA graph: GEMM {name} pool buffer missing/undersized at capture");
+            }
+            bufs.get(name).unwrap().clone()
+        };
+        if let Some(dw) = self.device_weights.get(name) {
+            assert!(
+                a.size() == dw.k_pad && dw.k_pad.is_multiple_of(128),
+                "MLA graph: f32 GEMM {name} non-conforming (a={}, k_pad={})",
+                a.size(),
+                dw.k_pad
+            );
+            // Owned exact-size alias view of the pool buffer's first `want`
+            // elements (the coalesced-into contract requires [n]).
+            let view: Tensor<f32> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    dst.device_pointer().cu_deviceptr(),
+                    dst.context().clone(),
+                    vec![want as i32],
+                    vec![1],
+                )
+            };
+            return self
+                .matmul
+                .forward_gemv_coalesced_d2d_into(a, &dw.tensor, view, dw.n, dw.k_pad)
+                .expect("MLA graph: f32 coalesced GEMV failed");
+        }
+        if self.device_weights_q4k.contains_key(name) {
+            let dw = self.device_weights_q4k.get(name).unwrap();
+            let a_flat = Arc::clone(a)
+                .reshape(&[next_pow2(dw.k_blocks * tempura_kernels::Q4K_BLOCK_SIZE)])
+                .expect("MLA graph: q4k reshape failed");
+            let out = self
+                .oxide_q4k_gemv
+                .as_ref()
+                .unwrap()
+                .forward_best_kpar_d2d(&a_flat, &dw.tensor, dw.n, dw.k_blocks)
+                .expect("MLA graph: q4k kpar GEMV failed");
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    dst.device_pointer().cu_deviceptr(),
+                    out.device_pointer().cu_deviceptr(),
+                    want,
+                    stream,
+                )
+                .expect("MLA graph: q4k copy-out failed");
+            }
+            return Self::mla_view(&dst, want);
+        }
+        if self.device_weights_q6k.contains_key(name) {
+            let dw = self.device_weights_q6k.get(name).unwrap();
+            let a_flat = Arc::clone(a)
+                .reshape(&[next_pow2(
+                    dw.k_blocks * tempura_kernels::cutile_quantized_gemm::Q6K_QK,
+                )])
+                .expect("MLA graph: q6k reshape failed");
+            let out = self
+                .oxide_q6k_gemv
+                .as_ref()
+                .unwrap()
+                .forward_kpar_d2d(&a_flat, &dw.tensor, dw.n, dw.k_blocks)
+                .expect("MLA graph: q6k kpar GEMV failed");
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    dst.device_pointer().cu_deviceptr(),
+                    out.device_pointer().cu_deviceptr(),
+                    want,
+                    stream,
+                )
+                .expect("MLA graph: q6k copy-out failed");
+            }
+            return Self::mla_view(&dst, want);
+        }
+        panic!("MLA graph: GEMM {name} has no capture-legal dispatch (eligibility miss)");
+    }
+
+    /// Graph-capture SiLU-gate: capture-legal for EVERY width. Widths
+    /// divisible by SILU_B reuse the eager scratch cell (verified
+    /// un-aliased + exact-size at capture); other widths stage gate/up
+    /// D2D into pre-zeroed [n_pad] buffers and run the SAME kernel over
+    /// n_pad -- the staged tail is zero (matching the eager host pad), so
+    /// the readable prefix [0, n) is BIT-IDENTICAL to the eager result.
+    fn mla_silu_graph(
+        &self,
+        gate: &Arc<Tensor<f32>>,
+        up: &Arc<Tensor<f32>>,
+        m: usize,
+        width: usize,
+    ) -> Arc<Tensor<f32>> {
+        const SILU_B: usize = 256; // cutile_elementwise::SILU_B (private there)
+        let stream = self.matmul.stream();
+        let ms = self.mla.as_ref().unwrap();
+        let n = m * width;
+        let n_pad = n.div_ceil(SILU_B) * SILU_B;
+        if n_pad == n {
+            // Verify the eager scratch cell is reusable WITHOUT allocation
+            // (the take/try_unwrap inside silu_mul_device_scratch must hit
+            // the reclaim branch: exactly sized and uniquely referenced).
+            {
+                let bufs = ms.silu_bufs.borrow();
+                let slot = bufs
+                    .get(&n)
+                    .and_then(|e| e.as_ref())
+                    .unwrap_or_else(|| panic!("MLA graph: silu scratch n={n} missing at capture"));
+                assert!(
+                    slot.size() == n_pad,
+                    "MLA graph: silu scratch n={n} sized {} at capture",
+                    slot.size()
+                );
+                assert!(
+                    Arc::strong_count(slot) == 1,
+                    "MLA graph: silu scratch n={n} aliased at capture"
+                );
+            }
+            let mut bufs = ms.silu_bufs.borrow_mut();
+            let e = bufs.entry(n).or_insert(None);
+            return self
+                .cutile_elementwise
+                .silu_mul_device_scratch(gate, up, m, width, e, stream)
+                .expect("MLA graph: SiLU-gate failed");
+        }
+        let bufs = {
+            let mut pads = ms.mla_silu_pad.borrow_mut();
+            pads.get(&n_pad)
+                .cloned()
+                .unwrap_or_else(|| panic!("MLA graph: silu pad staging n_pad={n_pad} missing at capture"))
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                bufs.gate.device_pointer().cu_deviceptr(),
+                gate.device_pointer().cu_deviceptr(),
+                n,
+                stream,
+            )
+            .expect("MLA graph: silu gate stage failed");
+            cuda_core::memcpy_dtod_async::<f32>(
+                bufs.up.device_pointer().cu_deviceptr(),
+                up.device_pointer().cu_deviceptr(),
+                n,
+                stream,
+            )
+            .expect("MLA graph: silu up stage failed");
+        }
+        let out_t = bufs
+            .out
+            .clone()
+            .reshape(&[n_pad])
+            .expect("MLA graph: silu out reshape failed")
+            .partition([SILU_B]);
+        let (out_t, _g, _u) = unsafe {
+            tempura_kernels::cutile_elementwise::kernels::cutile_silu_mul(
+                out_t,
+                bufs.gate.clone(),
+                bufs.up.clone(),
+            )
+            .generics(vec![SILU_B.to_string()])
+            .async_on(stream)
+            .expect("MLA graph: silu kernel failed")
+        };
+        let _ = out_t;
+        Self::mla_view(&bufs.out, n)
+    }
+
+    /// The MLA SiLU-gate (eager path = the bounded silu_bufs scratch map;
+    /// graph capture = [`Self::mla_silu_graph`]).
+    fn mla_silu(
+        &self,
+        gate: &Arc<Tensor<f32>>,
+        up: &Arc<Tensor<f32>>,
+        m: usize,
+        width: usize,
+    ) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
+        if self.mla_graph_capturing.get() {
+            return self.mla_silu_graph(gate, up, m, width);
+        }
+        let ms = self.mla.as_ref().unwrap();
+        let mut bufs = ms.silu_bufs.borrow_mut();
+        // Bounded (the 2026-12-01d OOM fix): the size-only key grows
+        // one entry per distinct expert row count -- evict the whole
+        // (Arc-valued) map at the cap; live tensors survive via Arcs.
+        if bufs.len() > 24 {
+            bufs.clear();
+        }
+        let e = bufs.entry(m * width).or_insert(None);
+        let out = self
+            .cutile_elementwise
+            .silu_mul_device_scratch(gate, up, m, width, e, stream)
+            .expect("MLA GPU: SiLU-gate failed");
+        *e = Some(out.clone());
+        out
+    }
+
     /// MLA GEMM dispatch: m>1 through the standard slot path, m=1 around
     /// the decode slot pool (the g4_gemm_ple route -- the per-head absorb
     /// GEMMs have n/k that match no slot's design capacity and would
@@ -12173,6 +12557,9 @@ impl CutileGpuModel {
         m: usize,
         n_out: usize,
     ) -> Arc<Tensor<f32>> {
+        if m == 1 && self.mla_graph_capturing.get() {
+            return self.mla_gemm_graph(a, name, n_out);
+        }
         let out = self.g4_gemm_ple(a, name, m);
         let want = m * n_out;
         if out.size() < want {
@@ -12337,13 +12724,63 @@ impl CutileGpuModel {
         qweights: &QuantizedWeights,
         gpu_kv_cache: &mut CutileKvCache,
     ) -> Vec<f32> {
+        // Any EAGER MLA forward (prefill chunk, bisect arm, warm-up step)
+        // invalidates the cached m=1 decode graph: pooled buffers may have
+        // been grown, evicted or replaced (mla_out_bufs growth,
+        // gemv_pad_bufs eviction, the rope-table replacement), so the
+        // graph's baked pointers can no longer be trusted.
+        if !self.mla_graph_capturing.get() {
+            *self.mla_graph.borrow_mut() = None;
+            self.mla_graph_warmups.set(0);
+        }
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let h_pad = self.h_pad;
+        let seq_len = token_ids.len();
+        if position == 0 {
+            gpu_kv_cache.reset();
+        }
+        if !gpu_kv_cache.can_append_device(seq_len) {
+            panic!(
+                "MLA GPU: KV pool cannot hold {seq_len} more tokens \
+                 (cap {}); raise TEMPURA_KV_POOL_TOKENS",
+                gpu_kv_cache.gpu_capacity_tokens()
+            );
+        }
+
+        // --- embedding (host lookup; deepseek has no embedding scale) ------
+        let mut hidden = vec![0.0f32; seq_len * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            qweights.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
+        }
+        let hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, h_pad);
+        let logits_dev =
+            self.forward_mla_body(position, seq_len, hidden_dev, qweights, gpu_kv_cache, false);
+        self.download_logits(&logits_dev)
+    }
+
+    /// The MLA forward body from a device-resident (padded) embedding to
+    /// the device logits tensor -- everything between is device-to-device.
+    /// `graph` selects the CUDA-graph-capture branches (device-offset KV
+    /// scatter append, no-write paged attention inputs, rotation adds;
+    /// callers must have pre-uploaded the rope tables / kv_len scalar /
+    /// write offset and set `mla_graph_capturing`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_mla_body(
+        &self,
+        position: usize,
+        seq_len: usize,
+        hidden_dev: Arc<Tensor<f32>>,
+        qweights: &QuantizedWeights,
+        gpu_kv_cache: &mut CutileKvCache,
+        graph: bool,
+    ) -> Arc<Tensor<f32>> {
         let cfg = &self.config;
         let mlax = cfg.mla.as_ref().expect("forward_mla: config.mla missing");
         let ms = self.mla.as_ref().expect("forward_mla: mla state missing");
         let h = cfg.hidden_size;
         let h_pad = self.h_pad;
         let n_heads = cfg.num_attention_heads;
-        let seq_len = token_ids.len();
         let eps = cfg.layer_norm_eps;
         let kv_lora = mlax.kv_lora_rank;
         let rope_d = mlax.qk_rope_head_dim;
@@ -12361,23 +12798,8 @@ impl CutileGpuModel {
             gpu_kv_cache.kv_f32(),
             "MLA GPU path requires the f32 KV pool (TEMPURA_KV_DTYPE unset)"
         );
-        if position == 0 {
-            gpu_kv_cache.reset();
-        }
-        if !gpu_kv_cache.can_append_device(seq_len) {
-            panic!(
-                "MLA GPU: KV pool cannot hold {seq_len} more tokens \
-                 (cap {}); raise TEMPURA_KV_POOL_TOKENS",
-                gpu_kv_cache.gpu_capacity_tokens()
-            );
-        }
-
-        // --- embedding (host lookup; deepseek has no embedding scale) ------
-        let mut hidden = vec![0.0f32; seq_len * h];
-        for (t, &tok) in token_ids.iter().enumerate() {
-            qweights.embed_token(tok, h, &mut hidden[t * h..(t + 1) * h]);
-        }
-        let mut hidden_dev = self.to_device_flat_padded(&hidden, seq_len, h, h_pad);
+        assert!(!graph || seq_len == 1, "MLA graph: decode (m=1) only");
+        let mut hidden_dev = hidden_dev;
 
         let positions: Vec<u32> = (position..position + seq_len)
             .map(|p| p as u32)
@@ -12398,25 +12820,15 @@ impl CutileGpuModel {
                     m: usize,
                     width: usize|
          -> Arc<Tensor<f32>> {
-            let mut bufs = ms.silu_bufs.borrow_mut();
-                // Bounded (the 2026-12-01d OOM fix): the size-only key grows
-                // one entry per distinct expert row count -- evict the whole
-                // (Arc-valued) map at the cap; live tensors survive via Arcs.
-                if bufs.len() > 24 {
-                    bufs.clear();
-                }
-                            let e = bufs.entry(m * width).or_insert(None);
-            let out = self
-                .cutile_elementwise
-                .silu_mul_device_scratch(gate, up, m, width, e, stream)
-                .expect("MLA GPU: SiLU-gate failed");
-            *e = Some(out.clone());
-            out
+            self.mla_silu(gate, up, m, width)
         };
         let add = |a: &Arc<Tensor<f32>>,
                    b: &Arc<Tensor<f32>>,
                    n: usize|
          -> Arc<Tensor<f32>> {
+            if self.mla_graph_capturing.get() {
+                return self.add_device_scratch_rot(a, b, n);
+            }
             let mut bufs = ms.add_bufs.borrow_mut();
             let e = bufs.entry(n).or_insert(None);
             self.add_device_scratch(a, b, n, e)
@@ -12541,9 +12953,16 @@ impl CutileGpuModel {
             // reference, so the output is BIT-IDENTICAL to MlaRope::apply
             // (which stays as the TEMPURA_NO_MLA_DEV_ROPE=1 bisect path).
             let dev_rope = std::env::var("TEMPURA_NO_MLA_DEV_ROPE").as_deref() != Ok("1");
+            assert!(
+                !graph || dev_rope,
+                "MLA graph: requires the device rope (TEMPURA_NO_MLA_DEV_ROPE unset)"
+            );
             {
                 let key_match = ms.rope_pos_key.borrow().as_slice() == positions.as_slice();
-                if dev_rope && !key_match {
+                // Graph mode: the wrapper refreshed the persistent tables'
+                // CONTENT before capture/replay -- never replace the tensors
+                // here (the captured graph bakes their addresses).
+                if !graph && dev_rope && !key_match {
                     let half = rope_d / 2;
                     let mut cos_v = vec![0.0f32; seq_len * half];
                     let mut sin_v = vec![0.0f32; seq_len * half];
@@ -12835,13 +13254,46 @@ impl CutileGpuModel {
             }
 
             // -- append the latent rows (K and V) and attend ------------------
-            gpu_kv_cache
-                .append_device_gpu_only(layer, &k_pad, &k_pad, seq_len)
-                .expect("MLA GPU: KV append failed");
+            if graph {
+                // CUDA-graph capture: the plain append is a D2D memcpy with
+                // the write offset BAKED from the host seq_len -- a replay
+                // would keep writing the capture-time position. Route
+                // through the device-offset scatter-write kernel instead
+                // (reads mla_kv_write_off at execution time; a pure copy, so
+                // bit-identical to the memcpy).
+                assert!(
+                    gpu_kv_cache.v_views_k(),
+                    "MLA graph: requires the K-only latent pool"
+                );
+                let write_off = ms.mla_kv_write_off.borrow().clone().expect(
+                    "MLA graph: kv write-off scalar not pre-allocated (setup miss)",
+                );
+                self.kv_scatter_write
+                    .copy_with_device_offset(
+                        Self::mla_flat(&k_pad).device_pointer().cu_deviceptr(),
+                        gpu_kv_cache.pool_row_base(layer),
+                        write_off.device_pointer().cu_deviceptr(),
+                        pool_d as u32,
+                        stream.cu_stream(),
+                    )
+                    .expect("MLA graph: KV scatter append failed");
+            } else {
+                gpu_kv_cache
+                    .append_device_gpu_only(layer, &k_pad, &k_pad, seq_len)
+                    .expect("MLA GPU: KV append failed");
+            }
             let kv_len = gpu_kv_cache.seq_len() + seq_len;
-            let (views, block_table, kv_len_dev) = gpu_kv_cache
-                .paged_attn_inputs(layer, pool_d, kv_len)
-                .expect("MLA GPU: paged_attn_inputs failed");
+            let (views, block_table, kv_len_dev) = if graph {
+                // No kv_len H2D inside the capture (the wrapper writes the
+                // persistent scalar BEFORE each replay).
+                gpu_kv_cache
+                    .paged_attn_inputs_no_write(layer, pool_d, kv_len)
+                    .expect("MLA GPU: paged_attn_inputs failed")
+            } else {
+                gpu_kv_cache
+                    .paged_attn_inputs(layer, pool_d, kv_len)
+                    .expect("MLA GPU: paged_attn_inputs failed")
+            };
             let attn_flat = match views {
                 crate::cutile_kv_cache::PagedAttnViews::F32(k_pool, v_pool) => {
                     if batched {
@@ -13187,7 +13639,591 @@ impl CutileGpuModel {
             )
             .expect("MLA GPU: final norm failed");
         let logits_dev = self.lm_head_gemm(&last_normed, 1, SLOT_LOGITS);
-        self.download_logits(&logits_dev)
+        logits_dev
+    }
+
+    /// Eager m=1 steps after an invalidation before the first capture.
+    /// Three steps let every decode-shaped pool buffer (mla_out_bufs,
+    /// gemv_pad_bufs, silu cells, FA partials, MoE grouped scratch, the
+    /// slot-pooled lm_head) reach its steady-state address -- capture bakes
+    /// addresses, so nothing the captured body touches may still be moving.
+    const MLA_GRAPH_WARMUP_STEPS: usize = 3;
+
+    /// Whether the m=1 MLA decode step can be CUDA-graph captured on this
+    /// model + arm mix. The graph captures the DEFAULT eager arm only
+    /// (batched absorb + split FA + device-routed grouped MoE + device
+    /// rope): every bisect env falls back to eager so the bisect chain
+    /// keeps measuring the eager path.
+    fn mla_graph_eligible(&self) -> bool {
+        if self.mla_graph_unsupported.get() {
+            return false;
+        }
+        if std::env::var("TEMPURA_NO_MLA_GRAPH").as_deref() == Ok("1") {
+            return false;
+        }
+        if self.debug_nan_trace
+            || std::env::var("TEMPURA_MLA_TRACE").is_ok()
+            || std::env::var("TEMPURA_MLA_DUMP").is_ok()
+        {
+            return false;
+        }
+        for key in [
+            "TEMPURA_NO_MLA_DEV_ROPE",
+            "TEMPURA_NO_MLA_BATCH",
+            "TEMPURA_NO_MOE_GROUPED",
+            "TEMPURA_NO_Q6K_MOE_GROUPED",
+            "TEMPURA_NO_MOE_ROUTE",
+        ] {
+            if std::env::var(key).as_deref() == Ok("1") {
+                return false;
+            }
+        }
+        let cfg = &self.config;
+        let Some(mlax) = cfg.mla.as_ref() else {
+            return false;
+        };
+        let Some(ms) = self.mla.as_ref() else {
+            return false;
+        };
+        let ds = cfg.deepseek_moe;
+        let n_used = cfg.n_experts_used;
+        for layer in 0..cfg.num_layers {
+            let p = format!("model.layers.{layer}");
+            // batched absorb + v_b up-projection blobs
+            if !ms
+                .kb_blobs
+                .borrow()
+                .contains_key(&format!("{p}.self_attn.k_b_proj.weight"))
+                || !ms
+                    .vb_blobs
+                    .borrow()
+                    .contains_key(&format!("{p}.self_attn.v_b_proj.weight"))
+            {
+                return false;
+            }
+            // the m=1 GEMM name set (mirrors forward_mla_body's calls)
+            let mut names: Vec<String> = Vec::new();
+            if mlax.q_lora_rank > 0 {
+                names.push(format!("{p}.self_attn.q_a_proj.weight"));
+                names.push(format!("{p}.self_attn.q_b_proj.weight"));
+            } else {
+                names.push(format!("{p}.self_attn.q_proj.weight"));
+            }
+            names.push(format!("{p}.self_attn.kv_a_proj_with_mqa.weight"));
+            names.push(format!("{p}.self_attn.o_proj.weight"));
+            let dense_layer = ds.is_none()
+                || layer < ds.map(|d| d.leading_dense_layers).unwrap_or(0)
+                || self
+                    .device_weights
+                    .get(&format!("{p}.mlp.gate.weight"))
+                    .is_none();
+            if dense_layer {
+                names.push(format!("{p}.mlp.gate_proj.weight"));
+                names.push(format!("{p}.mlp.up_proj.weight"));
+                names.push(format!("{p}.mlp.down_proj.weight"));
+            } else {
+                names.push(format!("{p}.mlp.gate.weight"));
+                let d = ds.unwrap();
+                if d.n_shared_experts > 0 {
+                    names.push(format!("{p}.mlp.shared_experts.gate_proj.weight"));
+                    names.push(format!("{p}.mlp.shared_experts.up_proj.weight"));
+                    names.push(format!("{p}.mlp.shared_experts.down_proj.weight"));
+                }
+                // grouped decode arm requirements (forward_mla_moe)
+                if n_used > 16
+                    || cfg.n_experts > 2048
+                    || self.moe_route_ptx.is_none()
+                    || self
+                        .oxide_q4k_gemv
+                        .as_ref()
+                        .map(|o| !o.has_kpar_moe())
+                        .unwrap_or(true)
+                    || self
+                        .oxide_q6k_gemv
+                        .as_ref()
+                        .map(|o| !o.has_kpar_moe())
+                        .unwrap_or(true)
+                    || !self
+                        .device_weights_q4k
+                        .contains_key(&format!("{p}.mlp.moe_blob.gate"))
+                    || !self
+                        .device_weights_q4k
+                        .contains_key(&format!("{p}.mlp.moe_blob.up"))
+                    || !self.device_weights_q6k.contains_key(&format!("{p}.mlp.moe_blob.down"))
+                {
+                    return false;
+                }
+            }
+            for name in &names {
+                if let Some(dw) = self.device_weights.get(name) {
+                    // f32: the coalesced-into GEMV requires 128-divisible k_pad
+                    if dw.k_pad % 128 != 0 {
+                        return false;
+                    }
+                } else if !self.device_weights_q4k.contains_key(name)
+                    && !self.device_weights_q6k.contains_key(name)
+                {
+                    return false;
+                }
+            }
+        }
+        // lm_head dispatchable at m=1 (f32 slot pool / q4k / q6k)
+        if !(self.device_weights.contains_key("lm_head.weight")
+            || self.device_weights_q4k.contains_key("lm_head.weight")
+            || self.device_weights_q6k.contains_key("lm_head.weight"))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Pre-allocate every buffer the captured body touches that the eager
+    /// warm-up cannot be trusted to have stabilized: the oxide q4k/q6k
+    /// GEMV output scratches (sized to the m=1 name set), the two-cell
+    /// residual-add rotation, the SiLU pad-staging triples for
+    /// non-SILU_B-divisible widths, and the device KV write-offset scalar.
+    fn mla_graph_setup(&self) -> bool {
+        let stream = self.matmul.stream();
+        let cfg = &self.config;
+        let ms = match self.mla.as_ref() {
+            Some(m) => m,
+            None => return false,
+        };
+        // the m=1 GEMM name set (same walk as eligibility)
+        let mut names: Vec<String> = vec!["lm_head.weight".to_string()];
+        let mlax = cfg.mla.as_ref().unwrap();
+        let ds = cfg.deepseek_moe;
+        for layer in 0..cfg.num_layers {
+            let p = format!("model.layers.{layer}");
+            if mlax.q_lora_rank > 0 {
+                names.push(format!("{p}.self_attn.q_a_proj.weight"));
+                names.push(format!("{p}.self_attn.q_b_proj.weight"));
+            } else {
+                names.push(format!("{p}.self_attn.q_proj.weight"));
+            }
+            names.push(format!("{p}.self_attn.kv_a_proj_with_mqa.weight"));
+            names.push(format!("{p}.self_attn.o_proj.weight"));
+            let dense_layer = ds.is_none()
+                || layer < ds.map(|d| d.leading_dense_layers).unwrap_or(0)
+                || self
+                    .device_weights
+                    .get(&format!("{p}.mlp.gate.weight"))
+                    .is_none();
+            if dense_layer {
+                names.push(format!("{p}.mlp.gate_proj.weight"));
+                names.push(format!("{p}.mlp.up_proj.weight"));
+                names.push(format!("{p}.mlp.down_proj.weight"));
+            } else {
+                names.push(format!("{p}.mlp.gate.weight"));
+                if ds.map(|d| d.n_shared_experts).unwrap_or(0) > 0 {
+                    names.push(format!("{p}.mlp.shared_experts.gate_proj.weight"));
+                    names.push(format!("{p}.mlp.shared_experts.up_proj.weight"));
+                    names.push(format!("{p}.mlp.shared_experts.down_proj.weight"));
+                }
+            }
+        }
+        // oxide GEMV output scratches
+        let mut q4k_max_k = 0usize;
+        let mut q4k_max_n = 0usize;
+        let mut q6k_max_n = 0usize;
+        for name in &names {
+            if let Some(dw) = self.device_weights_q4k.get(name) {
+                q4k_max_k = q4k_max_k.max(dw.k_blocks * tempura_kernels::Q4K_BLOCK_SIZE);
+                q4k_max_n = q4k_max_n.max(dw.n);
+            }
+            if let Some(dw) = self.device_weights_q6k.get(name) {
+                q6k_max_n = q6k_max_n.max(dw.n);
+            }
+        }
+        if q4k_max_k > 0 {
+            if let Some(ox) = self.oxide_q4k_gemv.as_ref() {
+                if ox
+                    .pre_allocate_q8_scratch(q4k_max_k, q4k_max_n)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        if q6k_max_n > 0 {
+            if let Some(ox) = self.oxide_q6k_gemv.as_ref() {
+                if ox.pre_allocate_kpar_output_scratch(q6k_max_n).is_err() {
+                    return false;
+                }
+            }
+        }
+        // residual-add rotation cells (m=1: the only add width is h_pad)
+        {
+            const BLOCK: usize = 256;
+            let n_pad = self.h_pad.div_ceil(BLOCK) * BLOCK;
+            let mut rot = self.mla_graph_add_rot.borrow_mut();
+            let entry = rot.entry(n_pad).or_insert([None, None]);
+            for cell in 0..2 {
+                if entry[cell].is_none() {
+                    entry[cell] = Some(Arc::new(
+                        api::zeros::<f32>(&[n_pad])
+                            .sync_on(stream)
+                            .expect("MLA graph setup: add rotation alloc failed"),
+                    ));
+                }
+            }
+        }
+        // SiLU pad staging for non-SILU_B-divisible m=1 widths
+        {
+            const SILU_B: usize = 256;
+            let mut widths: Vec<usize> = Vec::new();
+            if let Some(d) = ds {
+                widths.push(cfg.n_experts_used * d.expert_intermediate_size);
+                if d.n_shared_experts > 0 {
+                    widths.push(d.n_shared_experts * d.expert_intermediate_size);
+                }
+            } else {
+                widths.push(cfg.intermediate_size);
+            }
+            // dense layers exist alongside MoE when leading_dense_layers > 0
+            if ds.is_some() && cfg.num_layers > 0 {
+                let has_dense = cfg.num_layers > ds.map(|d| d.leading_dense_layers).unwrap_or(0);
+                if has_dense {
+                    widths.push(cfg.intermediate_size);
+                }
+            }
+            for w in widths {
+                let n = w; // m=1
+                if n % SILU_B == 0 {
+                    continue;
+                }
+                let n_pad = n.div_ceil(SILU_B) * SILU_B;
+                let mut pads = ms.mla_silu_pad.borrow_mut();
+                if !pads.contains_key(&n_pad) {
+                    let mk = || {
+                        Arc::new(
+                            api::zeros::<f32>(&[n_pad])
+                                .sync_on(stream)
+                                .expect("MLA graph setup: silu staging alloc failed"),
+                        )
+                    };
+                    pads.insert(
+                        n_pad,
+                        Arc::new(MlaSiluPadBufs {
+                            gate: mk(),
+                            up: mk(),
+                            out: mk(),
+                        }),
+                    );
+                }
+            }
+        }
+        // device KV write-offset scalar
+        if ms.mla_kv_write_off.borrow().is_none() {
+            *ms.mla_kv_write_off.borrow_mut() = Some(Arc::new(
+                api::zeros::<i32>(&[1])
+                    .sync_on(stream)
+                    .expect("MLA graph setup: write-off alloc failed"),
+            ));
+        }
+        // persistent moe meta dummy (usually already warm)
+        if ms.moe_meta_dummy.borrow().is_none() {
+            *ms.moe_meta_dummy.borrow_mut() = Some(Arc::new(
+                api::zeros::<i32>(&[1])
+                    .sync_on(stream)
+                    .expect("MLA graph setup: moe dummy alloc failed"),
+            ));
+        }
+        true
+    }
+
+    /// Refresh every per-step device input the captured graph reads:
+    /// embedding row (d_embed), rope cos/sin table rows (in-place into the
+    /// persistent tensors the graph baked), the kv_len scalar, and the KV
+    /// write offset. All host->device, all BEFORE the graph launch -- the
+    /// graph itself contains no per-step value.
+    fn mla_graph_pre_step(
+        &self,
+        position: usize,
+        token: u32,
+        qweights: &QuantizedWeights,
+        gpu_kv_cache: &CutileKvCache,
+    ) {
+        let stream = self.matmul.stream();
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let h_pad = self.h_pad;
+        let ms = self.mla.as_ref().unwrap();
+        // embedding (deepseek has no embedding scale)
+        let mut embed = vec![0.0f32; h_pad];
+        qweights.embed_token(token, h, &mut embed[..h]);
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                self.d_embed.device_pointer().cu_deviceptr(),
+                embed.as_ptr(),
+                h_pad,
+                stream,
+            )
+            .expect("MLA graph: embed H2D failed");
+        }
+        // rope tables (in-place; the tensors persist across steps)
+        let mlax = cfg.mla.as_ref().unwrap();
+        let rope_tab = crate::mla::MlaRope::new(cfg, mlax);
+        let half = mlax.qk_rope_head_dim / 2;
+        let (cos, sin) = rope_tab.cos_sin(position as u32);
+        let cos_t = ms
+            .rope_cos
+            .borrow()
+            .clone()
+            .expect("MLA graph: rope cos table missing (warm-up miss)");
+        let sin_t = ms
+            .rope_sin
+            .borrow()
+            .clone()
+            .expect("MLA graph: rope sin table missing (warm-up miss)");
+        assert_eq!(cos_t.size(), half, "MLA graph: rope table size");
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                cos_t.device_pointer().cu_deviceptr(),
+                cos.as_ptr(),
+                half,
+                stream,
+            )
+            .expect("MLA graph: rope cos H2D failed");
+            cuda_core::memcpy_htod_async::<f32>(
+                sin_t.device_pointer().cu_deviceptr(),
+                sin.as_ptr(),
+                half,
+                stream,
+            )
+            .expect("MLA graph: rope sin H2D failed");
+        }
+        *ms.rope_pos_key.borrow_mut() = vec![position as u32];
+        // kv_len scalar (device-read by the FA at execution time)
+        let kv_len = gpu_kv_cache.seq_len() + 1;
+        let kv_len_dev = gpu_kv_cache
+            .kv_len_dev_tensor()
+            .expect("MLA graph: kv_len scalar missing (warm-up miss)");
+        let kv_len_i = kv_len as i32;
+        unsafe {
+            cuda_core::memcpy_htod_async::<i32>(
+                kv_len_dev.device_pointer().cu_deviceptr(),
+                &kv_len_i as *const i32,
+                1,
+                stream,
+            )
+            .expect("MLA graph: kv_len H2D failed");
+        }
+        // KV write offset (device-read by the scatter append)
+        let off = gpu_kv_cache.seq_len() as i32;
+        let wo = ms
+            .mla_kv_write_off
+            .borrow()
+            .clone()
+            .expect("MLA graph: write-off scalar missing (setup miss)");
+        unsafe {
+            cuda_core::memcpy_htod_async::<i32>(
+                wo.device_pointer().cu_deviceptr(),
+                &off as *const i32,
+                1,
+                stream,
+            )
+            .expect("MLA graph: write-off H2D failed");
+        }
+    }
+
+    /// The m=1 MLA decode step through the CUDA graph (capture on the
+    /// MLA_GRAPH_WARMUP_STEPS-th eligible step, replay thereafter).
+    /// Returns None when the step must run eager (ineligible arm, warm-up
+    /// exhausted through forward_mla, capture failure with unsupported
+    /// set -- the caller then runs the plain eager path for THIS token).
+    /// BIT-IDENTICAL to the eager default arm by construction: same
+    /// kernels, same op order, same values -- only buffer addresses and
+    /// the launch mechanism differ.
+    fn forward_mla_decode_graph(
+        &self,
+        position: usize,
+        token_ids: &[u32],
+        qweights: &QuantizedWeights,
+        gpu_kv_cache: &mut CutileKvCache,
+    ) -> Option<Vec<f32>> {
+        if token_ids.len() != 1 || !self.mla_graph_eligible() {
+            return None;
+        }
+        if position == 0 {
+            gpu_kv_cache.reset();
+        }
+        if !gpu_kv_cache.can_append_device(1) || !gpu_kv_cache.kv_f32() || !gpu_kv_cache.v_views_k()
+        {
+            return None;
+        }
+        let cfg = &self.config;
+        let stream = self.matmul.stream();
+        let cu_stream = stream.cu_stream();
+
+        // -- validate the cached graph against the current run ------------
+        let mut graph_cache = self.mla_graph.borrow_mut();
+        if let Some(dg) = graph_cache.as_ref() {
+            let ms = self.mla.as_ref().unwrap();
+            let stale = (0..cfg.num_layers).any(|l| {
+                gpu_kv_cache
+                    .kv_device_tensors(l)
+                    .map(|(k, _)| k.device_pointer().cu_deviceptr() != dg.captured_k_ptrs[l])
+                    .unwrap_or(true)
+            }) || gpu_kv_cache
+                .block_table_tensor()
+                .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_block_table_ptr)
+                .unwrap_or(true)
+                || gpu_kv_cache
+                    .kv_len_dev_tensor()
+                    .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_kv_len_dev_ptr)
+                    .unwrap_or(true)
+                || gpu_kv_cache.capacity_gen() != dg.captured_capacity_gen
+                || ms.rope_cos
+                    .borrow()
+                    .as_ref()
+                    .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_rope_cos_ptr)
+                    .unwrap_or(true)
+                || ms.rope_sin
+                    .borrow()
+                    .as_ref()
+                    .map(|t| t.device_pointer().cu_deviceptr() != dg.captured_rope_sin_ptr)
+                    .unwrap_or(true);
+            if stale {
+                eprintln!("[mla_graph] cached graph stale -- re-capturing");
+                *graph_cache = None;
+                self.mla_graph_warmups.set(0);
+            }
+        }
+
+        if let Some(ref dg) = *graph_cache {
+            // -- replay --------------------------------------------------------
+            self.mla_graph_pre_step(position, token_ids[0], qweights, gpu_kv_cache);
+            unsafe {
+                cuda_core::sys::cuGraphLaunch(dg.cu_exec, cu_stream);
+            }
+            unsafe {
+                stream
+                    .synchronize()
+                    .expect("MLA graph: stream sync after replay failed");
+            }
+            drop(graph_cache);
+            let logits = self.scratch.borrow()[SLOT_LOGITS]
+                .clone()
+                .expect("MLA graph: SLOT_LOGITS empty after replay");
+            return Some(self.download_logits(&logits));
+        }
+        drop(graph_cache);
+
+        // -- warm-up / capture ------------------------------------------------
+        let w = self.mla_graph_warmups.get();
+        if w < Self::MLA_GRAPH_WARMUP_STEPS {
+            self.mla_graph_warmups.set(w + 1);
+            // Eager step INLINE (not via forward_mla -- that would reset
+            // the warm-up counter through its graph invalidation).
+            let h = cfg.hidden_size;
+            let mut hidden = vec![0.0f32; h];
+            qweights.embed_token(token_ids[0], h, &mut hidden[..h]);
+            let hidden_dev = self.to_device_flat_padded(&hidden, 1, h, self.h_pad);
+            let logits_dev =
+                self.forward_mla_body(position, 1, hidden_dev, qweights, gpu_kv_cache, false);
+            return Some(self.download_logits(&logits_dev));
+        }
+
+        if !self.mla_graph_setup() {
+            self.mla_graph_unsupported.set(true);
+            return None;
+        }
+        self.mla_graph_pre_step(position, token_ids[0], qweights, gpu_kv_cache);
+        self.quiesce_retirement_before_capture(&stream);
+        let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
+        if unsafe { stream.begin_capture(relaxed) }.is_err() {
+            self.mla_graph_unsupported.set(true);
+            return None;
+        }
+        self.mla_graph_capturing.set(true);
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let embed_dev = self.d_embed.clone();
+            self.forward_mla_body(position, 1, embed_dev, qweights, gpu_kv_cache, true)
+        }));
+        self.mla_graph_capturing.set(false);
+        let logits_dev = match body {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = stream.end_capture(); // discard the partial graph
+                self.mla_graph_unsupported.set(true);
+                eprintln!("[mla_graph] capture body panicked -- graph disabled, eager fallback");
+                return None;
+            }
+        };
+        let cu_graph = match stream.end_capture() {
+            Ok(g) => g,
+            Err(e) => {
+                self.mla_graph_unsupported.set(true);
+                eprintln!("[mla_graph] end_capture failed: {e:?} -- graph disabled");
+                return None;
+            }
+        };
+        let mut cu_exec_uninit = std::mem::MaybeUninit::<cuda_core::sys::CUgraphExec>::uninit();
+        let rc_inst = unsafe {
+            cuda_core::sys::cuGraphInstantiateWithFlags(cu_exec_uninit.as_mut_ptr(), cu_graph, 0)
+        };
+        if rc_inst != 0 {
+            self.mla_graph_unsupported.set(true);
+            eprintln!("[mla_graph] instantiate rc={rc_inst} -- graph disabled");
+            return None;
+        }
+        let cu_exec = unsafe { cu_exec_uninit.assume_init() };
+        let rc_up = unsafe { cuda_core::sys::cuGraphUpload(cu_exec, cu_stream) };
+        if rc_up != 0 {
+            eprintln!("[mla_graph] cuGraphUpload rc={rc_up} (continuing; first launch uploads)");
+        }
+        let ms = self.mla.as_ref().unwrap();
+        let captured_k_ptrs: Vec<u64> = (0..cfg.num_layers)
+            .map(|l| {
+                gpu_kv_cache
+                    .kv_device_tensors(l)
+                    .expect("MLA graph: f32 K pool")
+                    .0
+                    .device_pointer()
+                    .cu_deviceptr()
+            })
+            .collect();
+        *self.mla_graph.borrow_mut() = Some(MlaDecodeGraph {
+            cu_exec,
+            cu_graph,
+            device: Arc::new(stream.context().device()),
+            captured_k_ptrs,
+            captured_block_table_ptr: gpu_kv_cache
+                .block_table_tensor()
+                .expect("MLA graph: block table missing")
+                .device_pointer()
+                .cu_deviceptr(),
+            captured_kv_len_dev_ptr: gpu_kv_cache
+                .kv_len_dev_tensor()
+                .expect("MLA graph: kv_len scalar missing")
+                .device_pointer()
+                .cu_deviceptr(),
+            captured_capacity_gen: gpu_kv_cache.capacity_gen(),
+            captured_rope_cos_ptr: ms
+                .rope_cos
+                .borrow()
+                .as_ref()
+                .expect("MLA graph: rope cos missing")
+                .device_pointer()
+                .cu_deviceptr(),
+            captured_rope_sin_ptr: ms
+                .rope_sin
+                .borrow()
+                .as_ref()
+                .expect("MLA graph: rope sin missing")
+                .device_pointer()
+                .cu_deviceptr(),
+        });
+        unsafe {
+            cuda_core::sys::cuGraphLaunch(cu_exec, cu_stream);
+        }
+        unsafe {
+            stream
+                .synchronize()
+                .expect("MLA graph: stream sync after first launch failed");
+        }
+        Some(self.download_logits(&logits_dev))
     }
 
     /// Device-side MoE routing (mla-fast4): launches
@@ -13457,29 +14493,7 @@ impl CutileGpuModel {
                 seq_len,
                 s_inter,
             );
-            let act = {
-                let mut bufs = ms.silu_bufs.borrow_mut();
-                // Bounded (the 2026-12-01d OOM fix): the size-only key grows
-                // one entry per distinct expert row count -- evict the whole
-                // (Arc-valued) map at the cap; live tensors survive via Arcs.
-                if bufs.len() > 24 {
-                    bufs.clear();
-                }
-                let e = bufs.entry(seq_len * s_inter).or_insert(None);
-                let out = self
-                    .cutile_elementwise
-                    .silu_mul_device_scratch(
-                        &Self::mla_flat(&gate),
-                        &Self::mla_flat(&up),
-                        seq_len,
-                        s_inter,
-                        e,
-                        stream,
-                    )
-                    .expect("MLA GPU: shared SiLU failed");
-                *e = Some(out.clone());
-                out
-            };
+            let act = self.mla_silu(&Self::mla_flat(&gate), &Self::mla_flat(&up), seq_len, s_inter);
             let down = self.mla_gemm(
                 &self.mla_gemm_in(&act, s_inter, s_inter, seq_len, &format!("{p}.mlp.shared_experts.down_proj.weight")),
                 &format!("{p}.mlp.shared_experts.down_proj.weight"),
@@ -13527,10 +14541,22 @@ impl CutileGpuModel {
             Arc<Tensor<i32>>,
             Arc<Tensor<f32>>,
         ) = if let Some((se, sw)) = route_sel.as_ref() {
-            let dummy: Arc<Tensor<i32>> = api::zeros::<i32>(&[1])
-                .sync_on(stream)
-                .expect("MLA GPU: moe meta dummy alloc failed")
-                .into();
+            // Persistent cell (was a fresh alloc + stream sync per layer per
+            // step -- a launch blocker eager and ILLEGAL inside CUDA-graph
+            // capture).
+            let dummy: Arc<Tensor<i32>> = {
+                let mut d = ms.moe_meta_dummy.borrow_mut();
+                match d.take() {
+                    Some(t) => t,
+                    None => Arc::new(
+                        api::zeros::<i32>(&[1])
+                            .sync_on(stream)
+                            .expect("MLA GPU: moe meta dummy alloc failed")
+                            .into(),
+                    ),
+                }
+            };
+            *ms.moe_meta_dummy.borrow_mut() = Some(dummy.clone());
             (dummy.clone(), dummy, se.clone(), sw.clone())
         } else {
             for sel in &selections {
@@ -13650,22 +14676,7 @@ impl CutileGpuModel {
             )
             .expect("MLA GPU: grouped up failed");
             *ms.moe_u_out.borrow_mut() = Some(u_out.clone());
-            let act = {
-                let mut bufs = ms.silu_bufs.borrow_mut();
-                // Bounded (the 2026-12-01d OOM fix): the size-only key grows
-                // one entry per distinct expert row count -- evict the whole
-                // (Arc-valued) map at the cap; live tensors survive via Arcs.
-                if bufs.len() > 24 {
-                    bufs.clear();
-                }
-                                let e = bufs.entry(n_used * e_inter).or_insert(None);
-                let out = self
-                    .cutile_elementwise
-                    .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, e, stream)
-                    .expect("MLA GPU: grouped expert SiLU failed");
-                *e = Some(out.clone());
-                out
-            };
+            let act = self.mla_silu(&g_out, &u_out, n_used, e_inter);
             // per-slot Q6K downs: the grouped q6k moe kernel (mla-fast4)
             // -- ONE launch over the contiguous down blob, reading the
             // silu rows (staged zero-padded to the stored K) and writing
@@ -15479,9 +16490,14 @@ impl CutileGpuModel {
             return self.forward_gemma4(position, token_ids, qweights, gpu_kv_cache);
         }
         // MLA (deepseek2): dedicated latent-attention path (see
-        // forward_mla). Eager only -- no CUDA graphs, no oxide
-        // decode-attn, no batch fast paths in v1.
+        // forward_mla). Eager prefill; the m=1 decode step routes through
+        // the CUDA graph (forward_mla_decode_graph) once the pools warm.
         if cfg.mla.is_some() {
+            if let Some(logits) =
+                self.forward_mla_decode_graph(position, token_ids, qweights, gpu_kv_cache)
+            {
+                return logits;
+            }
             return self.forward_mla(position, token_ids, qweights, gpu_kv_cache);
         }
         let h = cfg.hidden_size;
