@@ -328,14 +328,19 @@ fn main() {
     let oxide4 = tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv::try_load(stream.clone())
         .expect("oxide q4k load (for quantize_q8_1_window)");
     println!(
-        "probe-q6k-batch: kpar={} db={} db_batch={} two_phase_batch={} mma128={} mmq={}",
+        "probe-q6k-batch: kpar={} db={} db_batch={} two_phase_batch={} mma128={} mmq={} verified_twin={} mbar_twin={}",
         oxide.has_kpar(),
         oxide.has_sm120_mbar(),
         oxide.has_sm120_db_batch(),
         oxide.has_sm120_batch(),
         oxide.has_mma128_batch(),
         oxide.has_mmq_batch(),
+        oxide.has_verified_db(),
+        oxide.has_mbar_db(),
     );
+    if !oxide.has_verified_db() {
+        println!("probe-q6k-batch: WARNING: Lean-verified kpar8_db twin not loaded (or TEMPURA_NO_VERIFIED_Q6K=1) -- arm 0 verified gate skipped");
+    }
     assert!(oxide.has_mma128_batch(), "q6k_mma128_batch_sm120 not loaded");
     assert!(oxide.has_mmq_batch(), "q6k_mmq_batch_sm120 not loaded");
     assert!(
@@ -370,9 +375,11 @@ fn main() {
             }
             let x = upload(&x_host, &stream);
 
-            // Ground truth: the per-row kpar dispatch (selects kpar8_db by
-            // default -- the exact kernel the no-graph path launches per
-            // row via gemm_q6k_d2d_slot -> forward_kpar_d2d).
+            // Ground truth: the per-row kpar dispatch (selects the
+            // Lean-verified kpar8_db twin by default -- the kernel the
+            // no-graph path launches per row via gemm_q6k_d2d_slot ->
+            // forward_kpar_d2d; TEMPURA_NO_VERIFIED_Q6K=1 bisects to the
+            // PTX db kernel).
             let mut ref_rows: Vec<Vec<f32>> = Vec::with_capacity(m);
             for r in 0..m {
                 let row = upload(&x_host[r * k..(r + 1) * k], &stream);
@@ -380,6 +387,77 @@ fn main() {
                     .forward_kpar_d2d(&row, &packed, n, k_blocks)
                     .expect("per-row kpar gemv");
                 ref_rows.push(out.to_host_vec().sync_on(&stream).expect("kpar download"));
+            }
+
+            // 0) The Lean-verified twins vs the hand-written PTX db kernel,
+            //    FORCED launches on the same device data (the 2026-12-03
+            //    production-swap wiring gate): the twins are bit-identical
+            //    to the PTX kernel by construction, so any mismatch is a
+            //    host/ABI wiring bug. Gates THREE things per row: the
+            //    forced PTX db output vs the default dispatch's ref_rows
+            //    (the wiring; valid under both TEMPURA_NO_VERIFIED_Q6K
+            //    states since every selectable kernel is bit-identical),
+            //    the forced verified twin vs the forced PTX (the twin's
+            //    ABI), and the forced mbarrier twin vs the forced PTX
+            //    (same reduction order; the mbarrier replaces only the
+            //    synchronization).
+            {
+                let mut exact_dispatch = true;
+                let mut exact_v = oxide.has_verified_db();
+                let mut exact_m = oxide.has_mbar_db();
+                for r in 0..m {
+                    let row = upload(&x_host[r * k..(r + 1) * k], &stream);
+                    let ptx = oxide
+                        .forward_ptx_db_d2d(&row, &packed, n, k_blocks)
+                        .expect("forced PTX db launch");
+                    let got_ptx = ptx.to_host_vec().sync_on(&stream).expect("ptx download");
+                    for c in 0..n {
+                        if got_ptx[c].to_bits() != ref_rows[r][c].to_bits() {
+                            exact_dispatch = false;
+                        }
+                    }
+                    if oxide.has_verified_db() {
+                        let v = oxide
+                            .forward_verified_db_d2d(&row, &packed, n, k_blocks)
+                            .expect("forced verified twin launch");
+                        let got_v = v.to_host_vec().sync_on(&stream).expect("verified download");
+                        for c in 0..n {
+                            if got_v[c].to_bits() != got_ptx[c].to_bits() {
+                                exact_v = false;
+                            }
+                        }
+                    }
+                    if oxide.has_mbar_db() {
+                        let mbar = oxide
+                            .forward_mbar_db_d2d(&row, &packed, n, k_blocks)
+                            .expect("forced mbar twin launch");
+                        let got_m = mbar.to_host_vec().sync_on(&stream).expect("mbar download");
+                        for c in 0..n {
+                            if got_m[c].to_bits() != got_ptx[c].to_bits() {
+                                exact_m = false;
+                            }
+                        }
+                    }
+                }
+                if !exact_dispatch || !exact_v || !exact_m {
+                    any_fail = true;
+                }
+                println!(
+                    "  {label} m={m} dispatch-vs-ptx_db: {}",
+                    if exact_dispatch { "OK" } else { "MISMATCH" }
+                );
+                if oxide.has_verified_db() {
+                    println!(
+                        "  {label} m={m} verified_twin: {} (bit-identical to forced PTX kpar8_db)",
+                        if exact_v { "OK" } else { "MISMATCH" }
+                    );
+                }
+                if oxide.has_mbar_db() {
+                    println!(
+                        "  {label} m={m} mbar_twin: {} (bit-identical to forced PTX kpar8_db)",
+                        if exact_m { "OK" } else { "MISMATCH" }
+                    );
+                }
             }
 
             // 1) q6k_gemv_sm120_kpar8_db_batch: MUST be bit-identical to the

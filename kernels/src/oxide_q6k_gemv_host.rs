@@ -43,6 +43,9 @@ static OXIDE_Q6K_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oxide_q6
 
 const KERNEL_ENTRY: &str = "q6k_gemv_dp4a";
 const KERNEL_ENTRY_KPAR: &str = "q6k_gemv_dp4a_kpar8";
+/// Lean-verified twins in the same oxide module (2026-12-03).
+const ENTRY_DB_VERIFIED: &str = "q6k_gemv_kpar8_db_verified";
+const ENTRY_DB_MBAR: &str = "q6k_gemv_kpar8_db_mbar";
 const WARPS_PER_BLOCK: u32 = 4;
 const BLOCK_DIM: u32 = WARPS_PER_BLOCK * 32; // 128
 const WARPS_PER_BLOCK_KPAR: u32 = 8;
@@ -63,6 +66,16 @@ pub struct OxideQ6kGemv {
     /// prefetch. Preferred over kpar8 for ANY k_blocks since 2026-10-29
     /// (TEMPURA_NO_Q6K_DB=1 bisects back to the cp.async variant).
     cu_function_sm120_db:   Option<CUfunction>,
+    /// q6k_gemv_kpar8_db_verified (oxide module, Lean-verified twin of the
+    /// db GEMV -- barrier-ordered cross-warp handoff). The PRODUCTION
+    /// decode route since 2026-12-03 (bit-identical to the PTX db kernel
+    /// by construction; bench-probe-q6k-batch arm 0 gates the wiring).
+    /// TEMPURA_NO_VERIFIED_Q6K=1 bisects back to the PTX db kernel.
+    cu_function_db_verified: Option<CUfunction>,
+    /// q6k_gemv_kpar8_db_mbar (oxide module, Lean-verified mbarrier-handoff
+    /// twin -- warps 1-7 keep the PTX kernel's early exit). Opt-in via
+    /// TEMPURA_Q6K_KPAR=mbar (measurement arm; see docs/status 2026-12-03).
+    cu_function_db_mbar: Option<CUfunction>,
     /// sm_120 batch module: q6k_gemv_sm120_batch (M rows, shared weight reads).
     cu_sm120_batch_module:  Option<CUmodule>,
     /// q6k_gemv_sm120_batch: true-batch kernel, one block per output neuron. (sm_120+).
@@ -144,15 +157,16 @@ impl OxideQ6kGemv {
 
         // -- Try oxide-compiled PTX (feature-gated) -----------------------------
         #[cfg(not(feature = "oxide-gemv"))]
-        let (cu_module, cu_function, cu_function_kpar): (CUmodule, CUfunction, Option<CUfunction>) =
-            (std::ptr::null_mut(), std::ptr::null_mut(), None);
+        let (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar): (
+            CUmodule, CUfunction, Option<CUfunction>, Option<CUfunction>, Option<CUfunction>,
+        ) = (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None);
 
         #[cfg(feature = "oxide-gemv")]
-        let (cu_module, cu_function, cu_function_kpar) = {
+        let (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar) = {
             let oxide_ok = !OXIDE_Q6K_PTX.is_empty();
             if !oxide_ok {
                 eprintln!("oxide-gemv-q6k: embedded PTX is empty; oxide variants unavailable");
-                (std::ptr::null_mut(), std::ptr::null_mut(), None)
+                (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None)
             } else {
                 let ptx_str = match std::str::from_utf8(OXIDE_Q6K_PTX) {
                     Ok(s) => s,
@@ -182,7 +196,7 @@ impl OxideQ6kGemv {
                     }
                 };
                 if cu_module.is_null() {
-                    (std::ptr::null_mut(), std::ptr::null_mut(), None)
+                    (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None)
                 } else {
                     let entry = match CString::new(KERNEL_ENTRY) {
                         Ok(c) => c,
@@ -205,31 +219,48 @@ impl OxideQ6kGemv {
                             func.assume_init()
                         }
                     };
-                    let cu_function_kpar =
-                        CString::new(KERNEL_ENTRY_KPAR).ok().and_then(|entry_kpar| {
-                            let mut func = std::mem::MaybeUninit::uninit();
-                            let ret = unsafe {
-                                cuda_core::sys::cuModuleGetFunction(
-                                    func.as_mut_ptr(),
-                                    cu_module,
-                                    entry_kpar.as_ptr(),
-                                )
-                            };
-                            if ret == CUDA_SUCCESS {
-                                eprintln!(
-                                    "oxide-gemv-q6k: loaded kpar variant (entry={})",
-                                    KERNEL_ENTRY_KPAR
-                                );
-                                Some(unsafe { func.assume_init() })
-                            } else {
-                                eprintln!(
-                                    "oxide-gemv-q6k: kpar variant not found \
-                                     (code={ret}); using dp4a baseline"
-                                );
-                                None
-                            }
-                        });
-                    (cu_module, cu_function, cu_function_kpar)
+                    let mut get_entry = |name: &str| -> Option<CUfunction> {
+                        let c = CString::new(name).ok()?;
+                        let mut func = std::mem::MaybeUninit::uninit();
+                        let ret = unsafe {
+                            cuda_core::sys::cuModuleGetFunction(
+                                func.as_mut_ptr(),
+                                cu_module,
+                                c.as_ptr(),
+                            )
+                        };
+                        if ret == CUDA_SUCCESS {
+                            Some(unsafe { func.assume_init() })
+                        } else {
+                            eprintln!(
+                                "oxide-gemv-q6k: cuModuleGetFunction('{name}') failed (code={ret})"
+                            );
+                            None
+                        }
+                    };
+                    let cu_function_kpar = get_entry(KERNEL_ENTRY_KPAR);
+                    if cu_function_kpar.is_some() {
+                        eprintln!(
+                            "oxide-gemv-q6k: loaded kpar variant (entry={})",
+                            KERNEL_ENTRY_KPAR
+                        );
+                    }
+                    // Lean-verified twins (2026-12-03): the production
+                    // decode route (verified) + the mbarrier-handoff
+                    // measurement arm. Missing entries just disable them.
+                    let cu_function_db_verified = get_entry(ENTRY_DB_VERIFIED);
+                    if cu_function_db_verified.is_some() {
+                        eprintln!(
+                            "oxide-gemv-q6k: loaded Lean-verified kpar8_db twin (entry={ENTRY_DB_VERIFIED})"
+                        );
+                    }
+                    let cu_function_db_mbar = get_entry(ENTRY_DB_MBAR);
+                    if cu_function_db_mbar.is_some() {
+                        eprintln!(
+                            "oxide-gemv-q6k: loaded Lean-verified mbarrier kpar8_db twin (entry={ENTRY_DB_MBAR})"
+                        );
+                    }
+                    (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar)
                 }
             }
         };
@@ -670,7 +701,9 @@ impl OxideQ6kGemv {
         // Return Some only when at least one kernel is available.
         let any_loaded = !cu_function.is_null()
             || cu_function_kpar.is_some()
-            || cu_function_sm120_mbar.is_some();
+            || cu_function_sm120_mbar.is_some()
+            || cu_function_db_verified.is_some()
+            || cu_function_db_mbar.is_some();
         if !any_loaded {
             // Unload the oxide module if it was loaded (sm120 failed too).
             if !cu_module.is_null() {
@@ -714,6 +747,18 @@ impl OxideQ6kGemv {
             } else {
                 cu_function_sm120_db_raw
             },
+            cu_function_db_verified: if std::env::var("TEMPURA_NO_VERIFIED_Q6K")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                eprintln!(
+                    "oxide-gemv-q6k: TEMPURA_NO_VERIFIED_Q6K=1, using the hand-written PTX kpar8_db"
+                );
+                None
+            } else {
+                cu_function_db_verified
+            },
+            cu_function_db_mbar,
             cu_sm120_batch_module,
             cu_function_sm120_batch,
             cu_sm120_db_batch_module,
@@ -847,6 +892,116 @@ impl OxideQ6kGemv {
     /// GEMV) was loaded.
     pub fn has_sm120_db_batch(&self) -> bool {
         self.cu_function_sm120_db_batch.is_some()
+    }
+
+    /// Returns `true` when the Lean-verified kpar8_db twin (oxide module)
+    /// was loaded AND not bisected off (TEMPURA_NO_VERIFIED_Q6K=1).
+    pub fn has_verified_db(&self) -> bool {
+        self.cu_function_db_verified.is_some()
+    }
+
+    /// Returns `true` when the Lean-verified mbarrier-handoff kpar8_db twin
+    /// (oxide module) was loaded.
+    pub fn has_mbar_db(&self) -> bool {
+        self.cu_function_db_mbar.is_some()
+    }
+
+    /// FORCED launch of one m=1 db-flavored kernel on explicit tensors --
+    /// bypasses `select_kpar_fn` so the probe can compare the PTX db
+    /// kernel, the Lean-verified twin, and the mbarrier twin against each
+    /// other on the SAME device data (the wiring gate; the twins are
+    /// bit-identical to the PTX kernel by construction, so any mismatch is
+    /// a host/ABI bug). Allocates + syncs -- probe/bench only, NEVER the
+    /// decode path (use `forward_kpar_d2d` there).
+    fn forward_db_forced_d2d(
+        &self,
+        f: CUfunction,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        n: usize,
+        k_blocks: usize,
+        label: &str,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let out = api::zeros::<f32>(&[n])
+            .sync_on(&self.stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let out_ptr: u64 = out.device_pointer().cu_deviceptr();
+        let out_len: u64 = n as u64;
+        let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+        let x_len: u64 = x.size() as u64;
+        let packed_ptr: u64 = packed.device_pointer().cu_deviceptr();
+        let packed_len: u64 = packed.size() as u64;
+        let n_u32 = n as u32;
+        let k_blocks_u32 = k_blocks as u32;
+        let mut params: [*mut c_void; 8] = [
+            &out_ptr      as *const _ as *mut c_void,
+            &out_len      as *const _ as *mut c_void,
+            &x_ptr        as *const _ as *mut c_void,
+            &x_len        as *const _ as *mut c_void,
+            &packed_ptr   as *const _ as *mut c_void,
+            &packed_len   as *const _ as *mut c_void,
+            &n_u32        as *const _ as *mut c_void,
+            &k_blocks_u32 as *const _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                f,
+                (n as u32, 1, 1),
+                (BLOCK_DIM_KPAR, 1, 1), // 8 warps (kpar8_db structure)
+                0,                      // static smem only (PARTS / handoff)
+                self.stream.cu_stream(),
+                &mut params,
+            )
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("{label}: {e}")))?;
+        unsafe {
+            self.stream
+                .synchronize()
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        }
+        Ok(Arc::new(out))
+    }
+
+    /// Forced PTX `q6k_gemv_sm120_kpar8_db` launch (probe arm 0 reference).
+    pub fn forward_ptx_db_d2d(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        n: usize,
+        k_blocks: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let f = self
+            .cu_function_sm120_db
+            .ok_or_else(|| KernelError::InvalidConfig("PTX kpar8_db not loaded".into()))?;
+        self.forward_db_forced_d2d(f, x, packed, n, k_blocks, "q6k_gemv_sm120_kpar8_db (forced)")
+    }
+
+    /// Forced Lean-verified twin launch (probe arm 0).
+    pub fn forward_verified_db_d2d(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        n: usize,
+        k_blocks: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let f = self
+            .cu_function_db_verified
+            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_kpar8_db_verified not loaded".into()))?;
+        self.forward_db_forced_d2d(f, x, packed, n, k_blocks, "q6k_gemv_kpar8_db_verified (forced)")
+    }
+
+    /// Forced mbarrier-twin launch (probe arm 0).
+    pub fn forward_mbar_db_d2d(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        n: usize,
+        k_blocks: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let f = self
+            .cu_function_db_mbar
+            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_kpar8_db_mbar not loaded".into()))?;
+        self.forward_db_forced_d2d(f, x, packed, n, k_blocks, "q6k_gemv_kpar8_db_mbar (forced)")
     }
 
     /// Returns `true` when the sm_120 LARGE-m MMA batch kernel
@@ -1588,7 +1743,14 @@ impl OxideQ6kGemv {
     }
 
     /// Select the best available kpar function:
-    /// sm120_kpar8_db > sm120_kpar8 > dp4a_kpar8 > None.
+    /// verified_db (Lean twin) > sm120_kpar8_db > sm120_kpar8 > dp4a_kpar8 > None.
+    /// - The Lean-verified twin (`q6k_gemv_kpar8_db_verified`, oxide module)
+    ///   is bit-identical to the PTX db kernel by construction (same op
+    ///   sequence, barrier-ordered handoff instead of the release/acquire
+    ///   poll) -- the production decode route since 2026-12-03.
+    ///   TEMPURA_NO_VERIFIED_Q6K=1 bisects back to the PTX db kernel;
+    ///   TEMPURA_Q6K_KPAR=mbar selects the mbarrier-handoff twin
+    ///   (measurement arm), =db/=kpar force the older kernels.
     /// - The dual-block direct-load variant (`_db`) has no CTA loop barriers,
     ///   so it works for ANY k_blocks (its B-block is simply invalid on the
     ///   ragged tail).
@@ -1599,19 +1761,32 @@ impl OxideQ6kGemv {
     fn select_kpar_fn(&self, k_blocks: usize) -> Option<(CUfunction, bool)> {
         // TEMPURA_Q6K_KPAR bisect (2026-11-28, the lm_head-last-row
         // differential: 0.41 ms vs llama's 0.26 at the [128256, 4096]
-        // shape): db (default) | mbar | kpar. Cached OnceLock -- this
-        // fires per GEMV on the decode path.
+        // shape): verified (default) | mbar | db | mbar-old | kpar.
+        // Cached OnceLock -- this fires per GEMV on the decode path.
         static SEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let sel: &str = SEL.get_or_init(|| std::env::var("TEMPURA_Q6K_KPAR").unwrap_or_default());
         if sel == "kpar" {
             return self.cu_function_kpar.map(|f| (f, false));
         }
         if sel == "mbar" {
+            if let Some(f) = self.cu_function_db_mbar {
+                return Some((f, true));
+            }
+        }
+        if sel == "db" {
+            if let Some(f) = self.cu_function_sm120_db {
+                return Some((f, true));
+            }
+        }
+        if sel == "mbar-old" {
             if let Some(f) = self.cu_function_sm120_mbar {
                 if k_blocks % 8 == 0 {
                     return Some((f, true));
                 }
             }
+        }
+        if let Some(f) = self.cu_function_db_verified {
+            return Some((f, true));
         }
         if let Some(f) = self.cu_function_sm120_db {
             return Some((f, true));
