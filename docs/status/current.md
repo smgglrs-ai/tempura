@@ -1,3 +1,132 @@
+**STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
+RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
+is PROVEN and becomes the production m>=2 no-graph serving batch route
+(cargo-oxide-build inline verification: 186 bounds elided, no_data_race,
+uniform_barriers; probe bit-identical at every shape x m; lake RC=0), and
+the racecheck allowlist drops the `db` + `db_batch` entries. The `moe`
+entry STAYS with a precisely-measured boundary: five lake rounds on the
+Lean-verified moe twin hit #[verify]-model seams on every front — the twin
+is removed from the module (fail-closed build) and the hand-written PTX
+kernel remains the production MLA grouped-down route.)**
+
+- **(1) THE db_batch PROOF — the requires shape was the whole game.** The
+  unrolled-row twin's out writes are `out[R*n + row]` with R a LITERAL per
+  site: omega linearizes R*n, but the `out.len() >= m*n` requires gives it
+  the opaque atom m*n with NO linear relation to n — every site's
+  no-OOB VC fails. Two fix attempts measured and rejected: `(m - 1) * n +
+  n` (the moe-style mono shape) still fails because `mir_mul_mono` SKIPS
+  numeral-operand products, so the R*n <= (m-1)*n link is never injected
+  (mono only pairs variable-x-variable products). THE FIX: state the
+  requires NUMERAL-LINEAR: `out.len() >= 16 * n` (with `m <= 16` already
+  required) — every site closes by omega alone (R*n + row <= 15*n + n-1
+  < 16*n <= out.len). HONEST BY CONSTRUCTION: the engine's no-graph batch
+  out pool (SHARED q4k/q6k, keyed (slot, n, m)) now allocates
+  ceil16(m)*n — every 16-row chunk slice keeps a >= 16*n tail; the
+  wrapper's twin branch REQUIRES the tail and falls back to the PTX
+  kernel otherwise; the probe's default-dispatch arm + forced launchers
+  allocate padded. Consumers read rows [0, m) only; pad rows are never
+  written (guarded sites). fishtank gates: `cargo oxide build` inline
+  lean-verifier PASSES (db_batch: 186 bounds elided + no_data_race +
+  uniform_barriers; db/db_mbar unchanged), the crate self-test bitwise
+  vs the exact-order CPU oracle at k_blocks {16,17,5} x m {1,2,5,16}
+  ALL PASS, and bench-probe-q6k-batch is 0-mismatch across every shape
+  (v_proj/proj/down/lm_head x m 1..128): default-dispatch db_batch,
+  forced-PTX, and forced-twin all bit-identical per row. (Authoring
+  rule 11: a numeral-coefficient site index needs a numeral-linear
+  requires — the m-variable atom form is unprovable and the mono pass
+  cannot bridge it.)
+- **(2) THE MOE NEGATIVE (the honest boundary, five rounds).** The
+  Lean-verified moe twin could not clear the model's seams
+  simultaneously; every fix moved the failure:
+  (a) the PTX-faithful `((e*n_rows+row)*k_blocks+blk)*53+lane` index
+  exceeded the model's 36-node symbolic-tree budget (widenDeepVal ->
+  .unk ptr -> indexOpt none -> validSymFunc FALSE — localized by
+  decide-probing validSymBlockRange over the exported MIR, the rule-7
+  recipe extended to per-block structural checks);
+  (b) flattening to additive host-computed strides
+  (e*e_stride + row*row_stride + blk*53 + lane — distributivity-exact,
+  ABI extended to 16 params) fixed the tree depth but the packed-read
+  asserts need the mono fact e*e_stride <= (n_experts-1)*e_stride,
+  whose ple (e <= n_experts-1) lives under the ite-clamp's path
+  condition — dropped by the mono pre-pass;
+  (c) a u32 `% n_experts` clamp (omega knows x%n<n) broke
+  mirUni_valid — the uniformity checker cannot see that
+  rem-of-loaded-by-uniform-param preserves warp uniformity — and
+  regressed shared0;
+  (d) fresh sreg reads + a local guard at the out write fixed
+  no_oob_idx_param0 but BROKE the race VC (each sreg read havoc's to a
+  fresh atom untied from the thread's coordinate havoc — two
+  hypothetical threads could collide on one index);
+  (e) reverting to top-read writes under one dominating guarded body
+  still left no_data_race_param0 unprovable — the write's block-index
+  values survive the pair-loop header joins as havoc COPIES
+  (hvc_510/hvc_511) whose link to the guard's path condition persists
+  only as a mod-2^32 residue, so the mono facts fire on a different
+  copy than the write index uses. The twin is REMOVED from the oxide
+  module (#[verify] is fail-closed at cargo-oxide-build time — a
+  lake-red kernel cannot ship); source + diagnostics in git history
+  (e0bf09a..a5bcc1e) and the tombstone doc in
+  tools/oxide-gemv-q6k/src/main.rs. The production moe route stays the
+  hand-written PTX kernel; its racecheck allowlist entry STAYS. The
+  recorded upstream levers: teach mir_mul_mono numeral-coefficient
+  products; teach sharedInitDominators/the VC havoc model to preserve
+  sreg-read identity through loop joins (or havoc each sreg LEAF once);
+  teach the uniformity checker mod-of-uniform. RE-TRIED after the
+  upstream pull (51c65cdc5: #1921 2D-index support + #1928 loop-
+  invariant stabilization, CudaOxide lib cleanly rebuilt on fishtank,
+  twin resurrected from a5bcc1e at b8630dc): the r5 twin fails
+  IDENTICALLY (same 5 errors at the same lines — validSymFunc,
+  no_data_race_param0, asserts 12-15) — the new tactics do not cover
+  the structural/race seams; reverted at 90510f6. The boundary is
+  current as of lib 51c65cdc5.
+- **(3) THE ALLOWLIST (final state).** scripts/sanitizer-gate.sh: the
+  racecheck run now sets TEMPURA_Q6K_PROBE_NO_PTX_ARMS=1 — the probe's
+  forced-PTX reference arms (db m=1 + db_batch) skip, the twins gate
+  against the per-row refs instead (bit-identical by construction, so
+  the same wiring gate); the NORMAL probe run still forces the PTX
+  kernels and gates them bitwise. The allowlist greps keep ONLY
+  `q6k_gemv_sm120_kpar8_moe+0x19a0` (production PTX route, see (2)).
+  The db (+0x17a0) and db_batch (+0x36c0) entries are DELETED — their
+  kernels are no longer launched by any production path or by the
+  racecheck probe run (reachable only via the TEMPURA_NO_VERIFIED_Q6K=1
+  debug bisect).
+- **(4) GATES (fishtank, worktree tempura-q6kretire, branch tip
+  90510f6).** cargo oxide build: inline lean-verifier PASSES (db_batch
+  186 bounds elided + no_data_race + uniform_barriers; db 30; db_mbar
+  30). Crate self-test: bitwise vs the exact-order CPU oracle at
+  k_blocks {16,17,5} x m {1,2,5,16} ALL PASS. bench-probe-q6k-batch:
+  0 mismatches across every shape (v_proj n=1024 / proj n=4096 / down
+  n=4096 / lm_head n=128256) x m {1,2,4,6,16,64,128} — default
+  dispatch, forced PTX, and forced twin all bit-identical per row;
+  kpar8_moe PTX arms unchanged-OK. bench-batch (Llama-3.1-8B Q4_K_M):
+  GRAPH path M=1..16 all NaN-free + deterministic, M=2..16 tok/s 247 /
+  428 / 502 / 674 / 932; NO-GRAPH path (TEMPURA_NO_M1_GRAPH=1
+  TEMPURA_NO_M2P_GRAPH=1 — the db_batch twin's route) M=1..16 all
+  verified AND the batch fingerprints are BIT-IDENTICAL to the graph
+  path at EVERY M (M=1 221610425684170/argmax 2; M=2 708352263642636;
+  M=4 1416704527285272; M=5 1770880659106590; M=8 2833409054570544;
+  M=16 5666818109141088; all argmax 320, nan 0/0, det OK) — the
+  db_batch numerics-class question is closed: NO class change, the
+  twin's batch outputs are byte-identical to the graph-path kernels'.
+  MLA gate (DeepSeek-V2-Lite Q4_K_M, 32-chunk ppl): GPU ppl 6.1470 /
+  CPU 6.1666 / llama.cpp 6.1736, GPU/CPU 0.9968, GPU/llama 0.9957, 0
+  NaN — the bench's own verdict PASS; a main-ecf62bd baseline run of the
+  SAME bench gives the IDENTICAL result (GPU ppl 6.1470, GPU/CPU 0.9968,
+  PASS) — attribution clean, the branch touches no MLA code path.
+  sanitizer-gate FULL PASS (memcheck 0 x3, racecheck-q4k 0 hazards,
+  racecheck-q6k PASS with ONLY the documented moe handoff hazards —
+  the RETIRED allowlist form: the db/db_batch greps are deleted and no
+  hazard outside the moe entry appears; initcheck 0 x2).
+  bench-real-model (Llama-3.1-8B Q4_K_M): decode fingerprint
+  **203820431232949** and prefill **170541132943326 det=OK nan=0/0**
+  both held EXACTLY; decode 234 tok/s, prefill 10221 tok/s. PERF
+  (no-graph batch, the twin's route, twin vs TEMPURA_NO_VERIFIED_Q6K=1
+  PTX bisect): m=1 181 vs 173 (+4.6%), m=2 247 vs 248, m=4 428 vs 430,
+  m=5 501 vs 503, m=8 674 vs 679, m=16 926 vs 951 (-2.6%) — a wash
+  through mid-m, the twin is faster at m=1 and ~2.6% slower at m=16
+  (the PTX kernel's L2 prefetches pay off at high m; the verification
+  swap buys the proof at that cost — recorded honestly).
+
 **STATUS 2026-12-03 (branch `q6k-verified-swap`: BOTH 2026-12-02e Port-2
 follow-ups LANDED — the Lean-verified kpar8_db twin is now the PRODUCTION
 decode route (bit-identical, fingerprint held EXACTLY, and FASTER than the
@@ -7,6 +136,8 @@ exact thing the release/acquire poll cannot express), bit-identical,
 1024-launch stress-clean, racecheck-clean — the adjudicated-trusted pattern
 now has a proven replacement; the racecheck allowlist itself stays because
 db_batch/moe remain hand-written PTX production paths.)**
+
+
 
 - **(1) THE PRODUCTION SWAP (lean-swap8 ladder complete for kpar8_db).**
   `select_kpar_fn` (kernels/src/oxide_q6k_gemv_host.rs) now prefers

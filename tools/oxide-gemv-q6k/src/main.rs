@@ -37,6 +37,7 @@ use cuda_host::cuda_module;
 use cuda_core::{CudaContext, DeviceBuffer};
 use cuda_core::LaunchConfig;
 use cuda_core::LaunchConfig1D;
+use cuda_core::LaunchConfig2D;
 
 const WARPS_PER_BLOCK: u32 = 4;
 const WARPS_PER_BLOCK_KPAR: u32 = 8;
@@ -717,6 +718,541 @@ mod kernels {
             out[row as usize] = sum;
         }
     }
+
+    /// Lean-verified port of the hand-written `q6k_gemv_sm120_kpar8_db_batch`
+    /// PTX kernel (kernels/src/q6k_gemv_v4_ptx.rs) -- the m>=2 no-graph
+    /// serving batch path (the 2026-12-03 racecheck-allowlist retirement
+    /// round). The kpar8_db warp structure with an m-loop over activation
+    /// rows: each thread loads its weight-block words ONCE per K-loop
+    /// iteration and computes all m rows' FMAs against them, so the weight
+    /// matrix is read once per launch for the whole batch.
+    ///
+    /// PER-ROW BIT-IDENTICAL to the per-row kernels (`q6k_gemv_kpar8_db`
+    /// PTX / `q6k_gemv_kpar8_db_verified` twin) by construction: the f5
+    /// step products are computed once per block (row-independent) and each
+    /// row's FMA order, the block order (blkA = warp_id, +16; A then A+8),
+    /// the 5-step butterfly, the lane-0 partials and the thread-0
+    /// sequential sum are the db sequence verbatim -- no batch-composition
+    /// dependence, at any m in 1..=16.
+    ///
+    /// Structural deltas vs the PTX (numerics-neutral):
+    /// - the PTX keeps the 16 per-row accumulators in LOCAL memory
+    ///   (`lacc[64]`); this port uses a per-thread 16-slot window of a
+    ///   SharedArray (`LACC[tid*16 + r]`, 16 KiB static smem) -- same
+    ///   values through the same arithmetic, and smem is faster than
+    ///   local on this access pattern;
+    /// - the cross-warp handoff is ONE CTA barrier (the provable form)
+    ///   instead of the release/acquire counter poll;
+    /// - the K-loop has a CTA-uniform trip count (n_pairs, guarded
+    ///   bodies) -- the #[verify] uniform_barriers discipline.
+    ///
+    /// Lean 4 verification:
+    /// - `no_oob_idx(out, x, packed, PARTS, LACC)`: out at r*n + row
+    ///   (r < m, row < n, u64 math; the out requires is the LINEAR
+    ///   `out.len() >= 16*n` -- the engine pads the batch out buffer to
+    ///   a 16-row multiple so every chunk slice keeps the tail; the
+    ///   m*n-atom form is unprovable because the unrolled sites' R*n
+    ///   indices are numeral-linear and mir_mul_mono cannot link them
+    ///   to the m*n atom); x at r*k + blk*256 + s*32 + lane
+    ///   (r < m, blk < k_blocks); packed at (row*k_blocks + blk)*53 +
+    ///   {0..52}; PARTS at r*8 + warp_id < 128 (m <= 16, warp_id < 8);
+    ///   LACC at tid*16 + r < 4096 (tid < 256, r < 16).
+    /// - `no_data_race(out, PARTS, LACC)`: out[r*n+row] written by exactly
+    ///   one thread (tid==0 of block `row`); each PARTS slot written by
+    ///   exactly one thread (lane==0 of warp warp_id, row iteration r);
+    ///   each LACC slot written/read ONLY by its owning thread
+    ///   (tid*16 + r is injective across threads for r < 16).
+    /// - `uniform_barriers`: the single `sync_threads` executes
+    ///   unconditionally after CTA-uniform loops (n_pairs, m are uniform
+    ///   parameters).
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            m >= 1,
+            out.len() >= 16 * n,
+            x.len() >= m * k_blocks * 256,
+            packed.len() >= n * k_blocks * 53,
+            m <= 16,
+        ),
+    )]
+    #[verify(
+        no_oob_idx(out, x, packed, PARTS, LACC),
+        no_data_race(out, PARTS, LACC),
+        uniform_barriers
+    )]
+    #[kernel]
+    pub fn q6k_gemv_kpar8_db_batch_verified(
+        out: &mut [f32],
+        x: &[f32],
+        packed: &[u32],
+        n: u32,
+        k_blocks: u32,
+        m: u32,
+    ) {
+        /// 16 rows x 8 warps cross-warp partials (the PTX's smem_buf[0..512]).
+        static mut PARTS: SharedArray<f32, 128> = SharedArray::UNINIT;
+        /// Per-thread row accumulators: thread tid owns LACC[tid*16 + r]
+        /// for r in 0..m (the PTX's local-memory lacc[64]).
+        static mut LACC: SharedArray<f32, 4096> = SharedArray::UNINIT;
+
+        let row = thread::blockIdx_x();
+        if row >= n {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let lane = warp::lane_id();
+        let warp_id = (tid / 32) as u32;
+        let q = lane >> 2; // lane_div4
+        let byte_shift = (lane & 3) * 8;
+        let sc_shift_even = (lane >> 4) * 8; // 0 or 8
+        let sc_shift_odd = sc_shift_even + 16; // 16 or 24
+        let lslot = tid * 16; // this thread's LACC window
+
+        // Zero lacc[0..16) -- STRAIGHT-LINE, no loop: every LACC read must be
+        // dominated by an unconditional init store (the Lean
+        // sharedInitDominators check cannot certify a LOOP-BODY writer -- the
+        // body is CFG-bypassable at m < 16, leaving the K-loop/butterfly LACC
+        // reads "exposed"). Rows >= m stay zero -- the K-loop's r < m guard
+        // skips them, so numerics are unchanged. 16 literal statements (the
+        // #[verify] rewriter does not lift static-mut accesses inside macro
+        // expansions).
+        LACC[lslot] = 0.0_f32;
+        LACC[lslot + 1] = 0.0_f32;
+        LACC[lslot + 2] = 0.0_f32;
+        LACC[lslot + 3] = 0.0_f32;
+        LACC[lslot + 4] = 0.0_f32;
+        LACC[lslot + 5] = 0.0_f32;
+        LACC[lslot + 6] = 0.0_f32;
+        LACC[lslot + 7] = 0.0_f32;
+        LACC[lslot + 8] = 0.0_f32;
+        LACC[lslot + 9] = 0.0_f32;
+        LACC[lslot + 10] = 0.0_f32;
+        LACC[lslot + 11] = 0.0_f32;
+        LACC[lslot + 12] = 0.0_f32;
+        LACC[lslot + 13] = 0.0_f32;
+        LACC[lslot + 14] = 0.0_f32;
+        LACC[lslot + 15] = 0.0_f32;
+
+        // Per-block unpack: the register-exchange consume into the 8
+        // row-independent step products f5_0..f5_7 (the db multiply
+        // order), computed ONCE per block. Macro-expanded (the Lean
+        // exporter fail-closes on un-inlined calls); NOTE the macro
+        // touches NO statics -- the #[verify] rewriter does not lift
+        // static-mut accesses inside macro expansions (E0133), so the
+        // LACC row loops are written out literally for blocks A and B.
+        macro_rules! unpack_f5 {
+            ($rw:expr, $pw:expr) => {{
+                let ra: u32 = $rw;
+                let pa: u32 = $pw;
+                let d = f32::from_bits(warp::shuffle(ra, 0));
+                let sc_01 = warp::shuffle(ra, 1);
+                let sc_23 = warp::shuffle(ra, 2);
+                let sc_45 = warp::shuffle(ra, 3);
+                let sc_67 = warp::shuffle(ra, 4);
+                let ql_a = (warp::shuffle(ra, 5 + q) >> byte_shift) & 255;
+                let ql_b = (warp::shuffle(ra, 13 + q) >> byte_shift) & 255;
+                let ql_c = (warp::shuffle(ra, 21 + q) >> byte_shift) & 255;
+                let ql_d_idx = (29 + q) & 31;
+                let ql_d_ra = warp::shuffle(ra, ql_d_idx);
+                let ql_d_pa = warp::shuffle(pa, ql_d_idx);
+                let ql_d = ((if q < 3 { ql_d_ra } else { ql_d_pa }) >> byte_shift) & 255;
+                let qh_0 = (warp::shuffle(pa, (37 + q) & 31) >> byte_shift) & 255;
+                let qh_1 = (warp::shuffle(pa, (45 + q) & 31) >> byte_shift) & 255;
+
+                let f5_0 = {
+                    let sc = ((sc_01 >> sc_shift_even) & 255) as f32 - 128.0;
+                    let q6 = (ql_a & 15) | ((qh_0 & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    f5 * v
+                };
+                let f5_1 = {
+                    let sc = ((sc_01 >> sc_shift_odd) & 255) as f32 - 128.0;
+                    let q6 = (ql_b & 15) | (((qh_0 >> 2) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    f5 * v
+                };
+                let f5_2 = {
+                    let sc = ((sc_23 >> sc_shift_even) & 255) as f32 - 128.0;
+                    let q6 = ((ql_a >> 4) & 15) | (((qh_0 >> 4) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    f5 * v
+                };
+                let f5_3 = {
+                    let sc = ((sc_23 >> sc_shift_odd) & 255) as f32 - 128.0;
+                    let q6 = ((ql_b >> 4) & 15) | (((qh_0 >> 6) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    f5 * v
+                };
+                let f5_4 = {
+                    let sc = ((sc_45 >> sc_shift_even) & 255) as f32 - 128.0;
+                    let q6 = (ql_c & 15) | ((qh_1 & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    f5 * v
+                };
+                let f5_5 = {
+                    let sc = ((sc_45 >> sc_shift_odd) & 255) as f32 - 128.0;
+                    let q6 = (ql_d & 15) | (((qh_1 >> 2) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    f5 * v
+                };
+                let f5_6 = {
+                    let sc = ((sc_67 >> sc_shift_even) & 255) as f32 - 128.0;
+                    let q6 = ((ql_c >> 4) & 15) | (((qh_1 >> 4) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    f5 * v
+                };
+                let f5_7 = {
+                    let sc = ((sc_67 >> sc_shift_odd) & 255) as f32 - 128.0;
+                    let q6 = ((ql_d >> 4) & 15) | (((qh_1 >> 6) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    f5 * v
+                };
+                (f5_0, f5_1, f5_2, f5_3, f5_4, f5_5, f5_6, f5_7)
+            }};
+        }
+
+        // K-loop, CTA-UNIFORM trip count; per-warp block ownership as a
+        // guarded body. IDENTICAL block order to the PTX db_batch.
+        let n_pairs = (k_blocks + 15) / 16;
+        let mut pair: u32 = 0;
+        while pair < n_pairs {
+            let blk_a = pair * 16 + warp_id;
+            if blk_a < k_blocks {
+                let base_a = (row as u64 * k_blocks as u64 + blk_a as u64) * 53;
+                let ra = packed[(base_a + lane as u64) as usize];
+                let pa = if lane < 21 {
+                    packed[(base_a + 32 + lane as u64) as usize]
+                } else {
+                    0
+                };
+                // Block B words issued before A's consume (the PTX's
+                // memory-level parallelism); branch-skipped when invalid.
+                let blk_b = blk_a + 8;
+                let (rb, pb) = if blk_b < k_blocks {
+                    let base_b = (row as u64 * k_blocks as u64 + blk_b as u64) * 53;
+                    let rb = packed[(base_b + lane as u64) as usize];
+                    let pb = if lane < 21 {
+                        packed[(base_b + 32 + lane as u64) as usize]
+                    } else {
+                        0
+                    };
+                    (rb, pb)
+                } else {
+                    (0, 0)
+                };
+
+                // -- Block A: f5 once, then all m rows (the PTX's RLOOP_A).
+                let (fa0, fa1, fa2, fa3, fa4, fa5, fa6, fa7) = unpack_f5!(ra, pa);
+                let mut r: u32 = 0;
+                while r < m {
+                    // (r*k_blocks + blk)*256 == r*k256 + blk*256 in u64; the
+                    // single-product form is the shape the Lean automation
+                    // proves against x.len() >= m*k_blocks*256 (mir_mul_mono
+                    // cannot link the hoisted k256 product to the requires).
+                    let xb = ((r as u64) * (k_blocks as u64) + blk_a as u64) * 256 + lane as u64;
+                    let mut a = LACC[lslot + r as usize];
+                    a = fa0.mul_add(x[xb as usize], a);
+                    a = fa1.mul_add(x[(xb + 32) as usize], a);
+                    a = fa2.mul_add(x[(xb + 64) as usize], a);
+                    a = fa3.mul_add(x[(xb + 96) as usize], a);
+                    a = fa4.mul_add(x[(xb + 128) as usize], a);
+                    a = fa5.mul_add(x[(xb + 160) as usize], a);
+                    a = fa6.mul_add(x[(xb + 192) as usize], a);
+                    a = fa7.mul_add(x[(xb + 224) as usize], a);
+                    LACC[lslot + r as usize] = a;
+                    r += 1;
+                }
+
+                // -- Block B (skipped entirely when blkB >= k_blocks).
+                if blk_b < k_blocks {
+                    let (fb0, fb1, fb2, fb3, fb4, fb5, fb6, fb7) = unpack_f5!(rb, pb);
+                    let mut r: u32 = 0;
+                    while r < m {
+                        let xb = ((r as u64) * (k_blocks as u64) + blk_b as u64) * 256 + lane as u64;
+                        let mut a = LACC[lslot + r as usize];
+                        a = fb0.mul_add(x[xb as usize], a);
+                        a = fb1.mul_add(x[(xb + 32) as usize], a);
+                        a = fb2.mul_add(x[(xb + 64) as usize], a);
+                        a = fb3.mul_add(x[(xb + 96) as usize], a);
+                        a = fb4.mul_add(x[(xb + 128) as usize], a);
+                        a = fb5.mul_add(x[(xb + 160) as usize], a);
+                        a = fb6.mul_add(x[(xb + 192) as usize], a);
+                        a = fb7.mul_add(x[(xb + 224) as usize], a);
+                        LACC[lslot + r as usize] = a;
+                        r += 1;
+                    }
+                }
+            }
+            pair += 1;
+        }
+
+        // Per-row reduction: 5-step full-warp butterfly, lane 0 stores the
+        // warp partial at PARTS[r*8 + warp_id] (the PTX's RRED).
+        let mut r: u32 = 0;
+        while r < m {
+            let mut acc = LACC[lslot + r as usize];
+            acc = acc + warp::shuffle_xor_f32(acc, 16);
+            acc = acc + warp::shuffle_xor_f32(acc, 8);
+            acc = acc + warp::shuffle_xor_f32(acc, 4);
+            acc = acc + warp::shuffle_xor_f32(acc, 2);
+            acc = acc + warp::shuffle_xor_f32(acc, 1);
+            if lane == 0 {
+                PARTS[(r as usize) * 8 + warp_id as usize] = acc;
+            }
+            r += 1;
+        }
+
+        // Cross-warp handoff -- BARRIER-ORDERED (the provable form; the
+        // PTX's red.release.cta/ld.acquire.cta poll is not certifiable in
+        // the Lean CFG model). Numerics UNCHANGED: identical partial
+        // values, identical thread-0 sequential sums.
+        thread::sync_threads();
+        if tid == 0 {
+            // 16 UNROLLED guarded row-sums -- CONSTANT r per site. A havoc'd
+            // loop r makes the out[r*n + row] write-pair race VC nonlinear
+            // (omega cannot cancel the variable coefficient on n); with
+            // constant r every collision pair is linear arithmetic (same
+            // site: k*n cancels; cross site: (k-k')*n vs |bx2-bx1| < n).
+            // Per-row add chain and write index are IDENTICAL to the PTX.
+            if 0 < m {
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[0];
+                sum = sum + PARTS[1];
+                sum = sum + PARTS[2];
+                sum = sum + PARTS[3];
+                sum = sum + PARTS[4];
+                sum = sum + PARTS[5];
+                sum = sum + PARTS[6];
+                sum = sum + PARTS[7];
+                out[(row as u64) as usize] = sum;
+            }
+            if 1 < m {
+                let base = 8;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((1 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 2 < m {
+                let base = 16;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((2 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 3 < m {
+                let base = 24;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((3 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 4 < m {
+                let base = 32;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((4 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 5 < m {
+                let base = 40;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((5 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 6 < m {
+                let base = 48;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((6 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 7 < m {
+                let base = 56;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((7 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 8 < m {
+                let base = 64;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((8 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 9 < m {
+                let base = 72;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((9 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 10 < m {
+                let base = 80;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((10 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 11 < m {
+                let base = 88;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((11 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 12 < m {
+                let base = 96;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((12 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 13 < m {
+                let base = 104;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((13 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 14 < m {
+                let base = 112;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((14 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 15 < m {
+                let base = 120;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((15 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+        }
+    }
+
+    /// REMOVED (2026-12-03, q6k-allowlist-retire): the Lean-verified
+    /// `q6k_gemv_kpar8_moe` twin. Five lake rounds could not clear the
+    /// #[verify] model's seams simultaneously -- every fix moved the
+    /// failure: the deep ((e*n_rows+row)*k_blocks+blk)*53 index exceeded
+    /// the 36-node symbolic budget (widenDeepVal -> .unk ptr ->
+    /// validSymFunc false); flattening to additive host-computed strides
+    /// fixed the depth but the packed asserts need mono facts the ite
+    /// clamp's path-condition hides; the % clamp broke mirUni_valid (the
+    /// uniformity checker cannot see rem-of-loaded-by-uniform); fresh
+    /// sreg reads at the out write fixed no_oob but broke the race VC
+    /// (fresh havoc copies untied from the thread's coordinates); the
+    /// dominating-guard body still left no_data_race_param0 unprovable
+    /// (the write's block-index havoc copies link to the guard only via
+    /// a mod-2^32 residue). The twin's source + the full diagnostic
+    /// chain live in git history (commits e0bf09a..a5bcc1e) and
+    /// docs/status 2026-12-03b. The PRODUCTION moe route stays the
+    /// hand-written PTX kernel and its racecheck allowlist entry STAYS.
+    /// #[verify] is fail-closed at cargo-oxide-build time, so the
+    /// lake-red twin cannot ship in the module.
 
     /// mbarrier-handoff variant of the verified kpar8_db twin (the
     /// 2026-12-03 allowlist-retirement attempt): identical numerics to
@@ -1619,6 +2155,101 @@ fn main() {
             println!(
                 "oxide-gemv-q6k test 5 stress (mbar, k_blocks={kb5}): PASSED ({STRESS} relaunches, bitwise vs oracle)"
             );
+        }
+        // -- Test 6: Lean-verified db_batch twin vs the EXACT-ORDER CPU
+        // oracle (per row: the m=1 oracle on that row's x slice -- the
+        // batch kernel is per-row bit-identical to the per-row db GEMV).
+        {
+            let n6: usize = 48;
+            for &kb6 in &[16usize, 17, 5] {
+                let k6 = kb6 * 256;
+                for &m6 in &[1usize, 2, 5, 16] {
+                    // x is [m, k] row-major; each row random.
+                    let x6: Vec<f32> = (0..m6 * k6)
+                        .map(|_| f32::from_bits(0x3F80_0000u32 | (next_u32() >> 9)))
+                        .collect();
+                    let mut packed6 = vec![0u32; n6 * kb6 * 53];
+                    for row in 0..n6 {
+                        for blk in 0..kb6 {
+                            let base = (row * kb6 + blk) * 53;
+                            let d = 0.25 * ((next_u32() % 7) as f32) + 0.25;
+                            packed6[base] = d.to_bits();
+                            for w in 0..4usize {
+                                packed6[base + 1 + w] = next_u32();
+                            }
+                            for w in 0..32usize {
+                                packed6[base + 5 + w] = next_u32();
+                            }
+                            for w in 0..16usize {
+                                packed6[base + 37 + w] = next_u32();
+                            }
+                        }
+                    }
+
+                    // Per-row oracle: the m=1 exact-order oracle on row
+                    // r's x slice, collected into the [m, n] output.
+                    let mut expected = vec![0.0_f32; m6 * n6];
+                    for r in 0..m6 {
+                        let row_out = oracle(&x6[r * k6..], &packed6, n6, kb6);
+                        expected[r * n6..(r + 1) * n6].copy_from_slice(&row_out);
+                    }
+
+                    let x6_dev = DeviceBuffer::from_host(&stream, &x6).expect("upload x6");
+                    let p6_dev = DeviceBuffer::from_host(&stream, &packed6).expect("upload p6");
+                    // 16-row-padded out (the twin's linear out contract:
+                    // out.len >= 16*n; rows >= m stay zero).
+                    let mut o6 = DeviceBuffer::<f32>::zeroed(&stream, 16 * n6)
+                        .expect("alloc o6");
+
+                    let cfg6 = LaunchConfig1D::new(n6 as u32, 256, 0);
+                    let prep6 = module
+                        .prepare_q6k_gemv_kpar8_db_batch_verified(cfg6)
+                        .expect("prepare t6");
+                    module
+                        .q6k_gemv_kpar8_db_batch_verified(
+                            stream.as_ref(),
+                            &prep6,
+                            &mut o6,
+                            &x6_dev,
+                            &p6_dev,
+                            n6 as u32,
+                            kb6 as u32,
+                            m6 as u32,
+                        )
+                        .expect("verified db_batch launch t6");
+
+                    let got = o6.to_host_vec(&stream).expect("download t6");
+                    let mut mismatches = 0usize;
+                    let mut first = String::new();
+                    for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                        if g.to_bits() != e.to_bits() {
+                            mismatches += 1;
+                            if mismatches == 1 {
+                                first = format!(
+                                    "idx {i}: got {} ({:08x}) expected {} ({:08x})",
+                                    g,
+                                    g.to_bits(),
+                                    e,
+                                    e.to_bits()
+                                );
+                            }
+                        }
+                    }
+                    if mismatches == 0 {
+                        println!(
+                            "oxide-gemv-q6k test 6 (verified db_batch, k_blocks={kb6}, m={m6}): \
+                             PASSED (bitwise vs exact-order oracle, n={n6})"
+                        );
+                    } else {
+                        eprintln!(
+                            "oxide-gemv-q6k test 6 FAILED (k_blocks={kb6}, m={m6}): \
+                             {mismatches}/{} outputs differ; first: {first}",
+                            m6 * n6
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
     }
 

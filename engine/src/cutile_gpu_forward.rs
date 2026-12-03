@@ -8259,13 +8259,19 @@ impl CutileGpuModel {
             // Output [m, n]: same cached buffer the per-row path uses. Safe
             // to reuse -- the kernel fully overwrites rows [0, m) x [0, n)
             // (one block per output neuron, direct st.global writes).
+            // Padded to a multiple of 16 rows (SHARED pool with the q4k
+            // batch path): every 16-row chunk slice then keeps a >= 16*n
+            // tail for the Lean-verified db_batch twin's linear out
+            // contract (the PTX kernels need only rows*n; consumers read
+            // rows [0, m) only).
             let out: Arc<Tensor<f32>> = {
+                let pad_rows = (m + 15) / 16 * 16;
                 let mut pool = self.nograph.borrow_mut();
                 match pool.gemm_out.get(&(slot, n, m)) {
                     Some(buf) => buf.clone(),
                     None => {
                         let buf = Arc::new(
-                            api::zeros::<f32>(&[m * n])
+                            api::zeros::<f32>(&[pad_rows * n])
                                 .sync_on(stream)
                                 .expect("gemm_any_d2d_batch: output alloc"),
                         );
@@ -8420,13 +8426,19 @@ impl CutileGpuModel {
             // Output [m, n]: same cached buffer the per-row path uses. Safe
             // to reuse -- the kernel fully overwrites rows [0, m) x [0, n)
             // (one block per output neuron, direct st.global writes).
+            // Padded to a multiple of 16 rows (SHARED pool with the q4k
+            // batch path): every 16-row chunk slice then keeps a >= 16*n
+            // tail for the Lean-verified db_batch twin's linear out
+            // contract (the PTX kernels need only rows*n; consumers read
+            // rows [0, m) only).
             let out: Arc<Tensor<f32>> = {
+                let pad_rows = (m + 15) / 16 * 16;
                 let mut pool = self.nograph.borrow_mut();
                 match pool.gemm_out.get(&(slot, n, m)) {
                     Some(buf) => buf.clone(),
                     None => {
                         let buf = Arc::new(
-                            api::zeros::<f32>(&[m * n])
+                            api::zeros::<f32>(&[pad_rows * n])
                                 .sync_on(stream)
                                 .expect("gemm_any_d2d_batch: output alloc"),
                         );
