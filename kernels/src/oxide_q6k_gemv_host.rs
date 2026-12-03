@@ -1155,7 +1155,11 @@ impl OxideQ6kGemv {
         k_blocks: usize,
         label: &str,
     ) -> Result<Arc<Tensor<f32>>> {
-        let out = api::zeros::<f32>(&[m * n])
+        // 16-row-padded out: the Lean-verified twin's linear contract
+        // (out.len >= 16*n); harmless for the PTX reference arm (it
+        // writes rows [0, m) only and the probe reads m*n elements).
+        let out_rows = (m + 15) / 16 * 16;
+        let out = api::zeros::<f32>(&[out_rows * n])
             .sync_on(&self.stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         let out_ptr: u64 = out.device_pointer().cu_deviceptr();
@@ -1439,9 +1443,18 @@ impl OxideQ6kGemv {
         // (n,1,1) x 256, static smem only) -- per-row bit-identical to the
         // PTX kernel by construction (bench-probe-q6k-batch arm 1a gates
         // the wiring under both bisect states). TEMPURA_NO_VERIFIED_Q6K=1
-        // bisects back to the hand-written PTX kernel.
+        // bisects back to the hand-written PTX kernel. The twin's Lean
+        // contract bounds out LINEARLY (out.len >= 16*n -- the m*n atom
+        // form is unprovable: the unrolled sites' R*n indices are
+        // numeral-linear and cannot link to the m*n atom via
+        // mir_mul_mono), so the twin needs a 16-row tail; the engine's
+        // padded pool buffer provides it and anything shorter falls
+        // back to the PTX kernel (which needs only rows*n).
         let db_batch_fn = match self.cu_function_db_batch_verified {
-            Some(f) => f,
+            Some(f) if out.size() as u64 - (out_row_bytes / 4) as u64 >= 16 * n as u64 => f,
+            Some(_) => self
+                .cu_function_sm120_db_batch
+                .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into()))?,
             None => self
                 .cu_function_sm120_db_batch
                 .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into()))?,

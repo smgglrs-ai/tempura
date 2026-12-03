@@ -748,7 +748,12 @@ mod kernels {
     ///
     /// Lean 4 verification:
     /// - `no_oob_idx(out, x, packed, PARTS, LACC)`: out at r*n + row
-    ///   (r < m, row < n, u64 math); x at r*k + blk*256 + s*32 + lane
+    ///   (r < m, row < n, u64 math; the out requires is the LINEAR
+    ///   `out.len() >= 16*n` -- the engine pads the batch out buffer to
+    ///   a 16-row multiple so every chunk slice keeps the tail; the
+    ///   m*n-atom form is unprovable because the unrolled sites' R*n
+    ///   indices are numeral-linear and mir_mul_mono cannot link them
+    ///   to the m*n atom); x at r*k + blk*256 + s*32 + lane
     ///   (r < m, blk < k_blocks); packed at (row*k_blocks + blk)*53 +
     ///   {0..52}; PARTS at r*8 + warp_id < 128 (m <= 16, warp_id < 8);
     ///   LACC at tid*16 + r < 4096 (tid < 256, r < 16).
@@ -766,7 +771,7 @@ mod kernels {
         block = (256, 1, 1),
         requires = (
             m >= 1,
-            out.len() >= (m - 1) * n + n,
+            out.len() >= 16 * n,
             x.len() >= m * k_blocks * 256,
             packed.len() >= n * k_blocks * 53,
             m <= 16,
@@ -1252,7 +1257,8 @@ mod kernels {
     ///   in-bounds for ANY device sel content (the engine's device-side
     ///   router always emits valid ids, so the clamp is dead code in
     ///   production -- but the PTX kernel would read out of bounds on a
-    ///   malformed router, and this port computes expert 0 instead:
+    ///   malformed router, and this port lands on a deterministic
+    ///   in-range expert via the mod instead:
     ///   strictly safer, never different on valid input);
     /// - the cross-warp handoff is ONE CTA barrier (the provable form)
     ///   instead of the release/acquire counter poll;
@@ -1311,13 +1317,17 @@ mod kernels {
             return;
         }
 
-        // e = sel[slot], clamped into [0, n_experts) -- see the doc
-        // comment: numerics-neutral for every valid sel, provably
-        // in-bounds for ANY device sel content. u32 domain: a negative
-        // i32 reinterprets as a huge u32 and clamps to 0 exactly like
-        // the old `e_raw >= 0 && e_raw < n_experts as i32` form.
+        // e = sel[slot] % n_experts -- numerics-identical to the PTX
+        // kernel for every VALID sel (0 <= e < n_experts: the mod is a
+        // no-op); for a malformed router value the PTX kernel reads OOB
+        // (undefined) while this port lands on a deterministic in-range
+        // expert -- strictly safer, never different on valid input. The
+        // mod form (not an ite clamp) keeps e's bound OMEGA-DERIVABLE
+        // (x % n < n) so the mir_mul_mono pass can prove e <= n_exp-1
+        // -- the ite-joined value's bound lived under a path condition
+        // the mono pre-pass drops.
         let e_raw = sel[slot as usize];
-        let e: u32 = if e_raw < n_experts { e_raw } else { 0 };
+        let e: u32 = e_raw % n_experts;
 
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id();
@@ -1514,20 +1524,14 @@ mod kernels {
             sum = sum + PARTS[5];
             sum = sum + PARTS[6];
             sum = sum + PARTS[7];
-            // Fresh sreg reads + a LOCAL guard at the write: the top-of-
-            // kernel early-return guards bound the ORIGINAL block-index
-            // reads, but the values that reach this point (after the
-            // pair-loop header joins) are havoc'd COPIES whose link to
-            // the guard's path condition did not survive the join --
-            // the mono facts fired on different atoms than the write
-            // index used. Guarding the fresh reads here keeps the
-            // bound adjacent to the write. Always true when the top
-            // guards passed (same sregs), so numerics are unchanged.
-            let slot_w = thread::blockIdx_x();
-            let row_w = thread::blockIdx_y();
-            if slot_w < n_slots && row_w < n_rows {
-                out[((slot_w as u64) * (out_row_stride as u64) + row_w as u64) as usize] = sum;
-            }
+            // The write uses the TOP-of-kernel slot/row reads (the same
+            // symbolic values as the thread's block coordinates -- the
+            // race VC needs the write index tied to the coordinate havoc
+            // atoms; a r3 experiment re-reading the sregs fresh at the
+            // write fixed the no-OOB VC but BROKE the race VC: the fresh
+            // havoc copies are independent of the thread's coordinates,
+            // so two hypothetical threads could collide on one index).
+            out[((slot as u64) * (out_row_stride as u64) + row as u64) as usize] = sum;
         }
     }
 
@@ -2473,7 +2477,9 @@ fn main() {
 
                     let x6_dev = DeviceBuffer::from_host(&stream, &x6).expect("upload x6");
                     let p6_dev = DeviceBuffer::from_host(&stream, &packed6).expect("upload p6");
-                    let mut o6 = DeviceBuffer::<f32>::zeroed(&stream, m6 * n6)
+                    // 16-row-padded out (the twin's linear out contract:
+                    // out.len >= 16*n; rows >= m stay zero).
+                    let mut o6 = DeviceBuffer::<f32>::zeroed(&stream, 16 * n6)
                         .expect("alloc o6");
 
                     let cfg6 = LaunchConfig1D::new(n6 as u32, 256, 0);
