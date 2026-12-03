@@ -289,6 +289,24 @@ three more added 2026-12-02 by the lean-argmax round):
    mbarrier arrive/wait handoff (ManagedBarrier — the recognized
    alternative, untested). Recorded boundary + the mbarrier follow-up
    in docs/status 2026-12-02e.
+10. **mbarrier authoring** — see the mbarrier block below (2026-12-03).
+11. **Numeral-coefficient site indices need numeral-linear requires**
+   (2026-12-03b, db_batch): when write sites are UNROLLED with literal
+   row coefficients (out[R*n + row], R = 0..15), omega linearizes R*n
+   but a variable-coefficient requires atom (out.len >= m*n, or the
+   mono shape (m-1)*n + n) can NEVER link to it — mir_mul_mono SKIPS
+   numeral-operand products, so the R*n <= (m-1)*n fact is never
+   injected. State the requires numeral-linear (out.len >= 16*n with
+   m <= 16) and make the HOST honest for it (the engine's batch out
+   pool pads to ceil16(m) rows; the wrapper falls back to the PTX
+   kernel when the tail is missing). Conversely (the moe negative,
+   2026-12-03b): the model's other seams — 36-node symbolic-tree
+   budget per index (widenDeepVal), mono ple's hidden under ite path
+   conditions, rem-of-uniform breaking the uniformity checker, and
+   sreg-read havoc copies through loop joins that break the race VC's
+   coordinate tying — are measured boundaries, not authoring errors;
+   see docs/status 2026-12-03b (2) before porting a kernel whose
+   indices multiply LOADED values or re-read sregs near writes.
 
 Scope today: Rust-level `#[cuda_module]` kernels only. The hand-written
 PTX-string kernels (q4k_gemv_v4_ptx.rs, q4k_mmq_*, q6k_*, kv_scatter_write)
@@ -307,7 +325,17 @@ mbarrier-handoff twin: warps 1-7 keep the PTX early exit; Lean-proved
 (no_data_race on PARTS passes via the mbarReady edge — the release/acquire
 poll CANNOT prove this), bit-identical, 1024-launch stress-clean, 234 tok/s;
 opt-in via TEMPURA_Q6K_KPAR=mbar while the sync_threads twin stays the
-default — the conservative provable form).
+default — the conservative provable form),
+`q6k_gemv_kpar8_db_batch_verified` (tools/oxide-gemv-q6k, 2026-12-03b —
+PRODUCTION m>=2 no-graph serving batch route since the q6k-allowlist-retire
+round: 16 unrolled guarded row-sum sites, straight-line LACC zeroing,
+numeral-linear out.len >= 16*n contract with the engine's ceil16-padded
+batch out pool; inline-verified at cargo oxide build (186 bounds elided,
+no_data_race, uniform_barriers), probe bit-identical per row at every
+shape x m; TEMPURA_NO_VERIFIED_Q6K=1 bisects to the PTX db_batch kernel,
+and the wrapper also falls back to PTX when the out slice lacks the 16*n
+tail). The Lean-verified moe twin was REMOVED after five lake-red rounds —
+the recorded boundary is in docs/status 2026-12-03b (2) and rule 11.
 
 **mbarrier authoring (2026-12-03, rule 10):** the #[verify] grammar's
 recognized mbarrier form is RAW `cuda_device::barrier::mbarrier_*` calls
