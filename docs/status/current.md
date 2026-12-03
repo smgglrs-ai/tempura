@@ -91,11 +91,13 @@ recorded as a precise grammar boundary.)**
   CUDA_OXIDE_NO_FMA contraction switch) — the bit-identity tool for
   fp ports; macro_rules! inside the kernel expands pre-MIR and is
   export-safe (the 8-step consume is one macro, invoked twice).
-- **(5) SANITIZER-GATE** for the argmax swap: running on fishtank at
-  branch tip (memcheck x3 + racecheck/initcheck on the probes);
-  result recorded below before merge.  Full battery at branch tip:
-  engine cutile tests + the probe arms re-run at merge time if main
-  moved.
+- **(5) GATES (fishtank, worktree tempura-lean-argmax, branch tip)**:
+  **sanitizer-gate FULL PASS** — memcheck 0 errors x3 (q4k/q6k probes +
+  decode-ops), racecheck-q4k 0 hazards, racecheck-q6k PASS with ONLY the
+  documented kpar8_db release/acquire handoff hazards (the allowlist --
+  unchanged, as expected: the production PTX kernel is untouched by this
+  round), initcheck 0 errors x2.  Engine cutile tests re-run at branch
+  tip before the merge.
 
 **STATUS 2026-12-02d (branch `oxadopt-v2`: cuda-oxide v0.5.0 ADOPTION
 ROUND COMPLETE — the deferred round recovered from the prior
