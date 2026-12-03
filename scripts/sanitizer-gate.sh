@@ -86,6 +86,7 @@ run_racecheck_q6k_with_handoff_allowlist() {
     # probe exits nonzero (2026-12-02). The split/J arms at m<=16 still gate
     # those kernels against the same CPU mirrors on every shape.
     TEMPURA_Q6K_PROBE_MAX_SPLIT_M=16 \
+        TEMPURA_Q6K_PROBE_NO_PTX_ARMS=1 \
         "$SAN" --tool racecheck --print-limit 100000 \
         ./target/release/bench-probe-q6k-batch > "$log" 2>&1
     local rc=$?
@@ -95,8 +96,6 @@ run_racecheck_q6k_with_handoff_allowlist() {
     fi
     local other
     other=$(grep "Race reported between" "$log" \
-        | grep -vF "q6k_gemv_sm120_kpar8_db_batch+0x36c0" \
-        | grep -vF "q6k_gemv_sm120_kpar8_db+0x17a0" \
         | grep -vF "q6k_gemv_sm120_kpar8_moe+0x19a0" || true)
     if [ -n "$other" ]; then
         echo "  FAIL: racecheck hazards outside the documented db-handoff pattern:"
@@ -143,16 +142,25 @@ if [ -z "${SAN_GATE_FAST:-}" ]; then
             # decode route NO LONGER uses the PTX kpar8_db kernel (it
             # routes through the Lean-verified oxide twin
             # q6k_gemv_kpar8_db_verified; TEMPURA_NO_VERIFIED_Q6K=1
-            # bisects). The racecheck-q6k run now exercises BOTH
-            # Lean-verified twins (probe arm 0) and attributes ZERO
-            # hazards to either — the mbarrier-handoff twin
-            # (q6k_gemv_kpar8_db_mbar) is racecheck-VISIBLE-clean, unlike
-            # the release/acquire poll these entries cover. The entries
-            # STAY because db_batch (m>=2 no-graph serving batch),
-            # kpar8_moe (MLA grouped down) and the probe's arm-0 PTX
-            # reference still launch the PTX kernels. Retirement path:
-            # port db_batch + kpar8_moe to the verified-twin family, then
-            # delete these lines (docs/status 2026-12-03).
+            # bisects).
+            # 2026-12-03b (branch q6k-allowlist-retire): the db and
+            # db_batch allowlist entries are RETIRED -- the Lean-verified
+            # db_batch twin (q6k_gemv_kpar8_db_batch_verified, linear
+            # out.len >= 16*n contract + the engine's 16-row-padded batch
+            # out pool) is the PRODUCTION m>=2 no-graph serving batch
+            # route, and this racecheck run sets
+            # TEMPURA_Q6K_PROBE_NO_PTX_ARMS=1 so the probe's forced-PTX
+            # reference arms never launch the retired PTX kernels (the
+            # normal probe run still gates them bitwise). The moe entry
+            # STAYS: the Lean-verified moe twin was removed after five
+            # lake-red rounds (the #[verify] model's seams: symbolic-tree
+            # budget, mono-vs-ite, havoc-copy joins, rem-uniformity --
+            # full chain in docs/status 2026-12-03b), so
+            # q6k_gemv_sm120_kpar8_moe remains the production MLA grouped
+            # down route and its release/acquire handoff hazards stay
+            # allowlisted below. Any hazard in ANY other kernel is a real
+            # failure.
+            #
             run_racecheck_q6k_with_handoff_allowlist
         else
             run "$tool" bench-probe-q6k-batch "$tool-q6k"

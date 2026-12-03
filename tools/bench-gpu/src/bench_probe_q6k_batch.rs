@@ -407,27 +407,47 @@ fn main() {
             //    (same reduction order; the mbarrier replaces only the
             //    synchronization).
             {
+                // TEMPURA_Q6K_PROBE_NO_PTX_ARMS=1 (set by the racecheck
+                // sanitizer-gate run): skip the forced PTX launches so
+                // racecheck never sees the retired-from-production PTX
+                // db kernel; the twins then compare against the per-row
+                // refs (the same wiring gate -- the twins are
+                // bit-identical to the PTX kernel by construction).
+                let no_ptx_arms = std::env::var("TEMPURA_Q6K_PROBE_NO_PTX_ARMS").is_ok();
                 let mut exact_dispatch = true;
                 let mut exact_v = oxide.has_verified_db();
                 let mut exact_m = oxide.has_mbar_db();
                 for r in 0..m {
                     let row = upload(&x_host[r * k..(r + 1) * k], &stream);
-                    let ptx = oxide
-                        .forward_ptx_db_d2d(&row, &packed, n, k_blocks)
-                        .expect("forced PTX db launch");
-                    let got_ptx = ptx.to_host_vec().sync_on(&stream).expect("ptx download");
-                    for c in 0..n {
-                        if got_ptx[c].to_bits() != ref_rows[r][c].to_bits() {
-                            exact_dispatch = false;
+                    let got_ptx: Vec<f32> = if no_ptx_arms {
+                        Vec::new()
+                    } else {
+                        let ptx = oxide
+                            .forward_ptx_db_d2d(&row, &packed, n, k_blocks)
+                            .expect("forced PTX db launch");
+                        ptx.to_host_vec().sync_on(&stream).expect("ptx download")
+                    };
+                    if !no_ptx_arms {
+                        for c in 0..n {
+                            if got_ptx[c].to_bits() != ref_rows[r][c].to_bits() {
+                                exact_dispatch = false;
+                            }
                         }
                     }
+                    let ptx_or_ref = |c: usize| -> u32 {
+                        if no_ptx_arms {
+                            ref_rows[r][c].to_bits()
+                        } else {
+                            got_ptx[c].to_bits()
+                        }
+                    };
                     if oxide.has_verified_db() {
                         let v = oxide
                             .forward_verified_db_d2d(&row, &packed, n, k_blocks)
                             .expect("forced verified twin launch");
                         let got_v = v.to_host_vec().sync_on(&stream).expect("verified download");
                         for c in 0..n {
-                            if got_v[c].to_bits() != got_ptx[c].to_bits() {
+                            if got_v[c].to_bits() != ptx_or_ref(c) {
                                 exact_v = false;
                             }
                         }
@@ -438,7 +458,7 @@ fn main() {
                             .expect("forced mbar twin launch");
                         let got_m = mbar.to_host_vec().sync_on(&stream).expect("mbar download");
                         for c in 0..n {
-                            if got_m[c].to_bits() != got_ptx[c].to_bits() {
+                            if got_m[c].to_bits() != ptx_or_ref(c) {
                                 exact_m = false;
                             }
                         }
@@ -447,10 +467,12 @@ fn main() {
                 if !exact_dispatch || !exact_v || !exact_m {
                     any_fail = true;
                 }
-                println!(
-                    "  {label} m={m} dispatch-vs-ptx_db: {}",
-                    if exact_dispatch { "OK" } else { "MISMATCH" }
-                );
+                if !no_ptx_arms {
+                    println!(
+                        "  {label} m={m} dispatch-vs-ptx_db: {}",
+                        if exact_dispatch { "OK" } else { "MISMATCH" }
+                    );
+                }
                 if oxide.has_verified_db() {
                     println!(
                         "  {label} m={m} verified_twin: {} (bit-identical to forced PTX kpar8_db)",
@@ -469,8 +491,11 @@ fn main() {
             //    per-row reference. This is the gate for the no-graph batch
             //    path's Q6K arm. (m <= 16 per launch: larger m chunks.)
             {
+                // 16-row padded out (the Lean-verified twin's linear out
+                // contract; the PTX kernel writes rows [0, m) only).
+                let out_rows = (m + 15) / 16 * 16;
                 let out = Arc::new(
-                    api::zeros::<f32>(&[m * n]).sync_on(&stream).expect("out alloc"),
+                    api::zeros::<f32>(&[out_rows * n]).sync_on(&stream).expect("out alloc"),
                 );
                 let mut row = 0usize;
                 while row < m {
@@ -513,20 +538,29 @@ fn main() {
                 // routed through the Lean-verified twin), and the forced
                 // verified twin vs the forced PTX on the SAME device
                 // data (the twin's ABI). m capped at 16 (the kernel's
-                // local row budget).
+                // local row budget). TEMPURA_Q6K_PROBE_NO_PTX_ARMS=1
+                // (the racecheck run) skips the PTX launch; the twin
+                // then compares against the per-row refs.
                 {
                     let m_c = m.min(16);
                     let x_c = upload(&x_host[0..m_c * k], &stream);
+                    let no_ptx_arms = std::env::var("TEMPURA_Q6K_PROBE_NO_PTX_ARMS").is_ok();
                     let mut exact_ptx = true;
                     let mut exact_v = oxide.has_verified_db_batch();
-                    let ptx_out = oxide
-                        .forward_ptx_db_batch_d2d(&x_c, &packed, m_c, n, k_blocks)
-                        .expect("forced PTX db_batch launch");
-                    let got_ptx = ptx_out.to_host_vec().sync_on(&stream).expect("ptx download");
-                    for r in 0..m_c {
-                        for c in 0..n {
-                            if got_ptx[r * n + c].to_bits() != ref_rows[r][c].to_bits() {
-                                exact_ptx = false;
+                    let got_ptx: Vec<f32> = if no_ptx_arms {
+                        Vec::new()
+                    } else {
+                        let ptx_out = oxide
+                            .forward_ptx_db_batch_d2d(&x_c, &packed, m_c, n, k_blocks)
+                            .expect("forced PTX db_batch launch");
+                        ptx_out.to_host_vec().sync_on(&stream).expect("ptx download")
+                    };
+                    if !no_ptx_arms {
+                        for r in 0..m_c {
+                            for c in 0..n {
+                                if got_ptx[r * n + c].to_bits() != ref_rows[r][c].to_bits() {
+                                    exact_ptx = false;
+                                }
                             }
                         }
                     }
@@ -537,7 +571,12 @@ fn main() {
                         let got_v = v_out.to_host_vec().sync_on(&stream).expect("v download");
                         for r in 0..m_c {
                             for c in 0..n {
-                                if got_v[r * n + c].to_bits() != got_ptx[r * n + c].to_bits() {
+                                let want = if no_ptx_arms {
+                                    ref_rows[r][c].to_bits()
+                                } else {
+                                    got_ptx[r * n + c].to_bits()
+                                };
+                                if got_v[r * n + c].to_bits() != want {
                                     exact_v = false;
                                 }
                             }
@@ -546,10 +585,12 @@ fn main() {
                     if !exact_ptx || !exact_v {
                         any_fail = true;
                     }
-                    println!(
-                        "  {label} m={m} db_batch forced-ptx: {}",
-                        if exact_ptx { "OK" } else { "MISMATCH" }
-                    );
+                    if !no_ptx_arms {
+                        println!(
+                            "  {label} m={m} db_batch forced-ptx: {}",
+                            if exact_ptx { "OK" } else { "MISMATCH" }
+                        );
+                    }
                     if oxide.has_verified_db_batch() {
                         println!(
                             "  {label} m={m} db_batch verified_twin: {} (bit-identical to forced PTX db_batch)",

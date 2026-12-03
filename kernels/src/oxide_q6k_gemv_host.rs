@@ -900,15 +900,18 @@ impl OxideQ6kGemv {
             )));
         }
         let cu_stream = self.stream.cu_stream();
-        // Prefer the Lean-verified kpar8_moe twin (2026-12-03). DIFFERENT
-        // ABI from the PTX entry: Rust slices ({ptr, len} pairs) plus the
-        // n_slots/n_experts bounds params and the two additive strides
-        // (e_stride/row_stride, host-computed), so this branch builds its
-        // own parameter array. Per-(slot, neuron) bit-identical to the PTX
-        // kernel on valid sel (bench-probe-q6k-batch arm 1b gates the
-        // wiring); the twin additionally CLAMPS a malformed device sel
-        // into [0, n_experts) where the PTX kernel would read OOB.
-        // TEMPURA_NO_VERIFIED_Q6K=1 bisects back to the PTX kernel.
+        // Lean-verified kpar8_moe twin branch (2026-12-03): the twin was
+        // REMOVED from the oxide module after five lake-red rounds (the
+        // #[verify] model's seams -- symbolic-tree budget, mono-vs-ite,
+        // havoc-copy joins, rem-uniformity; see docs/status 2026-12-03b
+        // and the tombstone in tools/oxide-gemv-q6k/src/main.rs), so
+        // cu_function_moe_verified is always None here and the PTX
+        // kernel stays the route. The branch is kept for the twin's
+        // return (the ABI below is its 16-param form with the additive
+        // e_stride/row_stride). Per-(slot, neuron) bit-identical to the
+        // PTX kernel on valid sel (bench-probe-q6k-batch arm 1b gates
+        // the wiring); the twin additionally clamps a malformed device
+        // sel into [0, n_experts) where the PTX kernel would read OOB.
         if let Some(moe_fn) = self.cu_function_moe_verified {
             let per_expert = n
                 .checked_mul(k_blocks)
