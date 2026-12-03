@@ -804,12 +804,30 @@ mod kernels {
         let sc_shift_odd = sc_shift_even + 16; // 16 or 24
         let lslot = tid * 16; // this thread's LACC window
 
-        // Zero lacc[0..m) (the PTX's ZLOOP).
-        let mut r: u32 = 0;
-        while r < m {
-            LACC[lslot + r as usize] = 0.0_f32;
-            r += 1;
-        }
+        // Zero lacc[0..16) -- STRAIGHT-LINE, no loop: every LACC read must be
+        // dominated by an unconditional init store (the Lean
+        // sharedInitDominators check cannot certify a LOOP-BODY writer -- the
+        // body is CFG-bypassable at m < 16, leaving the K-loop/butterfly LACC
+        // reads "exposed"). Rows >= m stay zero -- the K-loop's r < m guard
+        // skips them, so numerics are unchanged. 16 literal statements (the
+        // #[verify] rewriter does not lift static-mut accesses inside macro
+        // expansions).
+        LACC[lslot] = 0.0_f32;
+        LACC[lslot + 1] = 0.0_f32;
+        LACC[lslot + 2] = 0.0_f32;
+        LACC[lslot + 3] = 0.0_f32;
+        LACC[lslot + 4] = 0.0_f32;
+        LACC[lslot + 5] = 0.0_f32;
+        LACC[lslot + 6] = 0.0_f32;
+        LACC[lslot + 7] = 0.0_f32;
+        LACC[lslot + 8] = 0.0_f32;
+        LACC[lslot + 9] = 0.0_f32;
+        LACC[lslot + 10] = 0.0_f32;
+        LACC[lslot + 11] = 0.0_f32;
+        LACC[lslot + 12] = 0.0_f32;
+        LACC[lslot + 13] = 0.0_f32;
+        LACC[lslot + 14] = 0.0_f32;
+        LACC[lslot + 15] = 0.0_f32;
 
         // Per-block unpack: the register-exchange consume into the 8
         // row-independent step products f5_0..f5_7 (the db multiply
@@ -994,11 +1012,26 @@ mod kernels {
         // values, identical thread-0 sequential sums.
         thread::sync_threads();
         if tid == 0 {
-            let mut r: u32 = 0;
-            while r < m {
-                let base = (r as usize) * 8;
-                // Thread-0 SEQUENTIAL sum starting from +0.0 (the PTX's
-                // exact add chain).
+            // 16 UNROLLED guarded row-sums -- CONSTANT r per site. A havoc'd
+            // loop r makes the out[r*n + row] write-pair race VC nonlinear
+            // (omega cannot cancel the variable coefficient on n); with
+            // constant r every collision pair is linear arithmetic (same
+            // site: k*n cancels; cross site: (k-k')*n vs |bx2-bx1| < n).
+            // Per-row add chain and write index are IDENTICAL to the PTX.
+            if 0 < m {
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[0];
+                sum = sum + PARTS[1];
+                sum = sum + PARTS[2];
+                sum = sum + PARTS[3];
+                sum = sum + PARTS[4];
+                sum = sum + PARTS[5];
+                sum = sum + PARTS[6];
+                sum = sum + PARTS[7];
+                out[(row as u64) as usize] = sum;
+            }
+            if 1 < m {
+                let base = 8;
                 let mut sum = 0.0_f32;
                 sum = sum + PARTS[base];
                 sum = sum + PARTS[base + 1];
@@ -1008,8 +1041,189 @@ mod kernels {
                 sum = sum + PARTS[base + 5];
                 sum = sum + PARTS[base + 6];
                 sum = sum + PARTS[base + 7];
-                out[((r as u64) * (n as u64) + row as u64) as usize] = sum;
-                r += 1;
+                out[((1 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 2 < m {
+                let base = 16;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((2 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 3 < m {
+                let base = 24;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((3 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 4 < m {
+                let base = 32;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((4 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 5 < m {
+                let base = 40;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((5 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 6 < m {
+                let base = 48;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((6 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 7 < m {
+                let base = 56;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((7 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 8 < m {
+                let base = 64;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((8 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 9 < m {
+                let base = 72;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((9 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 10 < m {
+                let base = 80;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((10 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 11 < m {
+                let base = 88;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((11 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 12 < m {
+                let base = 96;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((12 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 13 < m {
+                let base = 104;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((13 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 14 < m {
+                let base = 112;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((14 as u64) * (n as u64) + row as u64) as usize] = sum;
+            }
+            if 15 < m {
+                let base = 120;
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[base];
+                sum = sum + PARTS[base + 1];
+                sum = sum + PARTS[base + 2];
+                sum = sum + PARTS[base + 3];
+                sum = sum + PARTS[base + 4];
+                sum = sum + PARTS[base + 5];
+                sum = sum + PARTS[base + 6];
+                sum = sum + PARTS[base + 7];
+                out[((15 as u64) * (n as u64) + row as u64) as usize] = sum;
             }
         }
     }
