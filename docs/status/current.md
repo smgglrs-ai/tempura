@@ -1,3 +1,90 @@
+**STATUS 2026-12-03 (branch `q6k-verified-swap`: BOTH 2026-12-02e Port-2
+follow-ups LANDED — the Lean-verified kpar8_db twin is now the PRODUCTION
+decode route (bit-identical, fingerprint held EXACTLY, and FASTER than the
+PTX kernel: 231 vs 218 tok/s, no trade-off), and the mbarrier handoff
+ATTEMPT SUCCEEDED — Lean-proved (no_data_race via the mbarReady edge, the
+exact thing the release/acquire poll cannot express), bit-identical,
+1024-launch stress-clean, racecheck-clean — the adjudicated-trusted pattern
+now has a proven replacement; the racecheck allowlist itself stays because
+db_batch/moe remain hand-written PTX production paths.)**
+
+- **(1) THE PRODUCTION SWAP (lean-swap8 ladder complete for kpar8_db).**
+  `select_kpar_fn` (kernels/src/oxide_q6k_gemv_host.rs) now prefers
+  `q6k_gemv_kpar8_db_verified` from the oxide module; the hand-written
+  `q6k_gemv_sm120_kpar8_db` PTX stays in-tree and reachable —
+  TEMPURA_NO_VERIFIED_Q6K=1 bisects the swap, TEMPURA_Q6K_KPAR=verified
+  forces it explicitly, =db forces the PTX, and the old cp.async value
+  moved to =mbar-old (the =mbar value now selects the new mbarrier twin).
+  New probe arm 0 in bench-probe-q6k-batch (all 4 shapes x 7 m values):
+  forced-PTX-db vs the default dispatch (the wiring, valid under both
+  bisect states), forced verified twin vs forced PTX (the ABI), forced
+  mbar twin vs forced PTX — ALL bit-identical, 28/28/28 OK, 0 mismatch.
+  GATES (fishtank, Llama-3.1-8B Q4_K_M): decode fingerprint
+  **203820431232949** and prefill **170541132943326 det=OK nan=0/0** held
+  EXACTLY on ALL THREE arms (verified / PTX / mbar); decode tok/s, 3 reps
+  each, REMARKABLY stable: **verified twin 231/231/231, PTX db
+  218/218/218, mbar twin 233/234/234** — the verified twin is +6% FASTER
+  than the hand-written PTX kernel (the twin omits the PTX's L2 prefetches
+  and dead B-block loads, and the oxide backend's scheduling beats the
+  hand-written SASS on this shape), so the swap is a pure win — no
+  additive-rule trade-off to record. sanitizer-gate FULL PASS (memcheck 0
+  x3, racecheck-q4k 0 hazards, racecheck-q6k PASS with only the documented
+  handoff hazards, initcheck 0 x2). DEFAULT: the sync_threads twin (the
+  most conservative provable form); the mbar twin stays opt-in
+  (TEMPURA_Q6K_KPAR=mbar) at a measured +1% — see (2).
+- **(2) THE MBARRIER HANDOFF — PROVEN (the 2026-12-02e follow-up (a)).**
+  `q6k_gemv_kpar8_db_mbar` (tools/oxide-gemv-q6k): identical numerics to
+  the verified twin (same K-loop, butterfly, lane-0 partials, thread-0
+  sequential sum — bit-identical by construction, gated vs the exact-order
+  CPU oracle AND vs the twin on the same device data), with the cross-warp
+  handoff as an mbarrier arrive/test_wait spin (warps 1-7 keep the PTX
+  kernel's early exit). LEAN: laptop lake + fishtank inline — no_oob_idx,
+  no_data_race(out, PARTS), uniform_barriers ALL proved, axioms exactly
+  [propext, Classical.choice, Quot.sound], 0 sorryAx. THE KEY RESULT:
+  **no_data_race on PARTS PASSES via the mbarrier completion edge** —
+  the CFG model's sharedInitDominators recognizes mbarrier arrive/wait
+  as a write->read ordering edge, where the release/acquire poll is
+  invisible (rule 9's boundary). So the kpar8_db cross-warp handoff is
+  now provable in its early-exit form — the boundary is closed for this
+  kernel. AUTHORING (rule 10, kernels/AGENTS.md): the #[verify] grammar's
+  recognized mbarrier form is RAW `cuda_device::barrier::mbarrier_*`
+  calls on an in-body `static mut BAR: Barrier` (the macro's
+  VerifiedSharedArrayRewriter lifts exactly those); the ManagedBarrier
+  TYPESTATE methods are NOT recognized (manual unsafe is forbidden in
+  #[verify] kernels), and the `mbarrier_wait` spin helper is an
+  un-inlined call the exporter rejects — write the test_wait spin inline.
+  Init: thread 0 mbarrier_init(8) + fence_proxy_async_shared_cta + a
+  DOUBLE sync_threads (the Blackwell DEFER_BLOCKING lesson). HARDWARE
+  RACE (the 2026-10-29 record: a hand-rolled PTX mbarrier try_wait
+  handoff raced on this hw): the library-managed blocking form is CLEAN —
+  crate harness test 5 stress: 256 relaunches x 4 k_blocks shapes with
+  fresh random data, bitwise vs the oracle every launch, PLUS the
+  sanitizer-gate racecheck run (which exercises the twin on every shape x
+  m). RACECHECK (the allowlist question): the full racecheck-q6k log
+  attributes ALL 227 hazards to the three hand-written PTX kernels
+  (q6k_gemv_sm120_kpar8_db+0x17a0: 206, _db_batch+0x36c0: 9,
+  _kpar8_moe+0x19a0: 12) and ZERO to either twin — the mbarrier handoff
+  is racecheck-VISIBLE-clean (hazards GONE, not allowlisted), unlike the
+  release/acquire poll. **The allowlist entries STAY** — but for a
+  precise reason: db_batch (the m>=2 no-graph serving batch) and
+  kpar8_moe (the MLA grouped down) are still hand-written PTX PRODUCTION
+  paths with the release/acquire handoff, and the probe's arm 0 still
+  launches the PTX db kernel as the wiring reference. The m=1 production
+  route no longer touches any allowlisted kernel. RETIREMENT PATH
+  (recorded follow-up): port db_batch + kpar8_moe to the verified-twin
+  family (the mbar twin is the template — same handoff, m-loop / blob
+  prologue), then drop the PTX launches from the probe and delete the
+  allowlist lines. PERF (honest): mbar twin 233-234 vs sync_threads twin
+  231 tok/s (+1%) — the early exit buys a little; it stays opt-in while
+  the sync_threads form is the default (the conservative provable form,
+  and the mbar variant's race-freedom rests on mbarrier semantics + the
+  stress gate rather than a full CTA barrier's by-construction ordering).
+- **(3) RULES + DOCS**: kernels/AGENTS.md — the verified-kernels list
+  (kpar8_db_verified = production, the mbar twin), rule 10 (the raw
+  mbarrier authoring form), the sanitizer-gate allowlist comment extended
+  with the 2026-12-03 evidence. Engine cutile tests re-run at branch tip
+  before the merge.
+
 **STATUS 2026-12-02e (branch `lean-argmax`: the two #1891/#1892 oxadopt
 ports — greedy_argmax SWAPPED TO THE LEAN-VERIFIED KERNEL (fingerprint
 gate held EXACTLY), the kpar8_db twin PROVEN + bitwise-oracle-gated

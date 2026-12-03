@@ -138,6 +138,21 @@ if [ -z "${SAN_GATE_FAST:-}" ]; then
             # sum of the 8 partials -- the same release/acquire handoff
             # racecheck cannot model, at the moe kernel's offsets.
             # Any hazard in ANY other kernel is a real failure.
+            #
+            # 2026-12-03 (branch q6k-verified-swap): the m=1 production
+            # decode route NO LONGER uses the PTX kpar8_db kernel (it
+            # routes through the Lean-verified oxide twin
+            # q6k_gemv_kpar8_db_verified; TEMPURA_NO_VERIFIED_Q6K=1
+            # bisects). The racecheck-q6k run now exercises BOTH
+            # Lean-verified twins (probe arm 0) and attributes ZERO
+            # hazards to either — the mbarrier-handoff twin
+            # (q6k_gemv_kpar8_db_mbar) is racecheck-VISIBLE-clean, unlike
+            # the release/acquire poll these entries cover. The entries
+            # STAY because db_batch (m>=2 no-graph serving batch),
+            # kpar8_moe (MLA grouped down) and the probe's arm-0 PTX
+            # reference still launch the PTX kernels. Retirement path:
+            # port db_batch + kpar8_moe to the verified-twin family, then
+            # delete these lines (docs/status 2026-12-03).
             run_racecheck_q6k_with_handoff_allowlist
         else
             run "$tool" bench-probe-q6k-batch "$tool-q6k"
