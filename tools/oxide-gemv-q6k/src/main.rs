@@ -765,7 +765,8 @@ mod kernels {
         domain = 1,
         block = (256, 1, 1),
         requires = (
-            out.len() >= m * n,
+            m >= 1,
+            out.len() >= (m - 1) * n + n,
             x.len() >= m * k_blocks * 256,
             packed.len() >= n * k_blocks * 53,
             m <= 16,
@@ -1259,19 +1260,23 @@ mod kernels {
     ///
     /// ABI NOTE: unlike the PTX moe entry (8 raw pointers/scalars), this
     /// kernel takes Rust slices ({ptr, len} pairs) plus the extra
-    /// n_slots/n_experts bounds params -- the tempura host wrapper
-    /// launches it through its own parameter array.
+    /// n_slots/n_experts bounds params and the two host-computed additive
+    /// strides (e_stride = n_rows*k_blocks*53, row_stride = k_blocks*53 --
+    /// the flattened index form the Lean automation proves) -- the tempura
+    /// host wrapper launches it through its own parameter array.
     #[launch_bounds(256)]
     #[launch_contract(
         domain = 2,
         block = (256, 1, 1),
         requires = (
             n_slots >= 1,
+            n_experts >= 1,
+            n_rows >= 1,
+            k_blocks >= 1,
             sel.len() >= n_slots,
             x.len() >= (n_slots - 1) * x_row_stride + k_blocks * 256,
             out.len() >= (n_slots - 1) * out_row_stride + n_rows,
-            packed.len() >= n_experts * n_rows * k_blocks * 53,
-            n_experts >= 1,
+            packed.len() >= (n_experts - 1) * e_stride + (n_rows - 1) * row_stride + (k_blocks - 1) * 53 + 53,
         ),
     )]
     #[verify(
@@ -1282,7 +1287,7 @@ mod kernels {
     #[kernel]
     pub fn q6k_gemv_kpar8_moe_verified(
         out: &mut [f32],
-        sel: &[i32],
+        sel: &[u32],
         x: &[f32],
         packed: &[u32],
         n_rows: u32,
@@ -1291,6 +1296,8 @@ mod kernels {
         out_row_stride: u32,
         n_slots: u32,
         n_experts: u32,
+        e_stride: u32,
+        row_stride: u32,
     ) {
         /// 8 f32 warp partials for the cross-warp handoff.
         static mut PARTS: SharedArray<f32, 8> = SharedArray::UNINIT;
@@ -1306,13 +1313,11 @@ mod kernels {
 
         // e = sel[slot], clamped into [0, n_experts) -- see the doc
         // comment: numerics-neutral for every valid sel, provably
-        // in-bounds for ANY device sel content.
+        // in-bounds for ANY device sel content. u32 domain: a negative
+        // i32 reinterprets as a huge u32 and clamps to 0 exactly like
+        // the old `e_raw >= 0 && e_raw < n_experts as i32` form.
         let e_raw = sel[slot as usize];
-        let e: u32 = if e_raw >= 0 && e_raw < n_experts as i32 {
-            e_raw as u32
-        } else {
-            0
-        };
+        let e: u32 = if e_raw < n_experts { e_raw } else { 0 };
 
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id();
@@ -1322,8 +1327,20 @@ mod kernels {
         let sc_shift_even = (lane >> 4) * 8; // 0 or 8
         let sc_shift_odd = sc_shift_even + 16; // 16 or 24
 
-        // Global weight row (block units): (e * n_rows + row) * k_blocks.
-        let grow = (e as u64) * (n_rows as u64) + row as u64;
+        // Flattened additive weight-row base: the OLD form
+        // ((e*n_rows + row)*k_blocks + blk)*53 equals
+        // e*(n_rows*k_blocks*53) + row*(k_blocks*53) + blk*53 by
+        // distributivity (exact in u64, no overflow at these bounds),
+        // but the Lean side could not prove it: the product-of-a-sum
+        // breaks the mir_mul_mono shapes (the m*n = (m-1)*n + n sum
+        // identity is not injectable), and the nested tree exceeded the
+        // model's 36-node symbolic budget (the ptr offset widened to
+        // .unk -> indexOpt none -> validSymFunc false). The additive
+        // form passes the host-computed strides as u32 params (1-node
+        // leaves) so every product in the index is a plain
+        // havoc/scalar x param mono step.
+        let e_base = (e as u64) * (e_stride as u64);
+        let r_base = (row as u64) * (row_stride as u64);
         let xslot = (slot as u64) * (x_row_stride as u64);
 
         let mut acc = 0.0_f32;
@@ -1441,7 +1458,7 @@ mod kernels {
         while pair < n_pairs {
             let blk_a = pair * 16 + warp_id;
             if blk_a < k_blocks {
-                let base_a = (grow * k_blocks as u64 + blk_a as u64) * 53;
+                let base_a = e_base + r_base + (blk_a as u64) * 53;
                 let ra = packed[(base_a + lane as u64) as usize];
                 let pa = if lane < 21 {
                     packed[(base_a + 32 + lane as u64) as usize]
@@ -1450,7 +1467,7 @@ mod kernels {
                 };
                 let blk_b = blk_a + 8;
                 let (rb, pb) = if blk_b < k_blocks {
-                    let base_b = (grow * k_blocks as u64 + blk_b as u64) * 53;
+                    let base_b = e_base + r_base + (blk_b as u64) * 53;
                     let rb = packed[(base_b + lane as u64) as usize];
                     let pb = if lane < 21 {
                         packed[(base_b + 32 + lane as u64) as usize]
@@ -1497,7 +1514,20 @@ mod kernels {
             sum = sum + PARTS[5];
             sum = sum + PARTS[6];
             sum = sum + PARTS[7];
-            out[((slot as u64) * (out_row_stride as u64) + row as u64) as usize] = sum;
+            // Fresh sreg reads + a LOCAL guard at the write: the top-of-
+            // kernel early-return guards bound the ORIGINAL block-index
+            // reads, but the values that reach this point (after the
+            // pair-loop header joins) are havoc'd COPIES whose link to
+            // the guard's path condition did not survive the join --
+            // the mono facts fired on different atoms than the write
+            // index used. Guarding the fresh reads here keeps the
+            // bound adjacent to the write. Always true when the top
+            // guards passed (same sregs), so numerics are unchanged.
+            let slot_w = thread::blockIdx_x();
+            let row_w = thread::blockIdx_y();
+            if slot_w < n_slots && row_w < n_rows {
+                out[((slot_w as u64) * (out_row_stride as u64) + row_w as u64) as usize] = sum;
+            }
         }
     }
 
@@ -2510,8 +2540,8 @@ fn main() {
                 for &n_slots7 in &[1usize, 3, 16] {
                     // sel: random expert ids (some repeats -- multiple
                     // slots may select the same expert).
-                    let sel7: Vec<i32> = (0..n_slots7)
-                        .map(|_| (next_u32() % n_experts7 as u32) as i32)
+                    let sel7: Vec<u32> = (0..n_slots7)
+                        .map(|_| next_u32() % n_experts7 as u32)
                         .collect();
                     // x is [n_slots, k] (x_row_stride == k, the production
                     // staging contract).
@@ -2573,6 +2603,8 @@ fn main() {
                             out_stride7 as u32,
                             n_slots7 as u32,
                             n_experts7 as u32,
+                            (n_rows7 * kb7 * 53) as u32,
+                            (kb7 * 53) as u32,
                         )
                         .expect("verified moe launch t7");
 

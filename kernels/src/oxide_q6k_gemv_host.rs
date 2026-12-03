@@ -902,8 +902,9 @@ impl OxideQ6kGemv {
         let cu_stream = self.stream.cu_stream();
         // Prefer the Lean-verified kpar8_moe twin (2026-12-03). DIFFERENT
         // ABI from the PTX entry: Rust slices ({ptr, len} pairs) plus the
-        // n_slots/n_experts bounds params, so this branch builds its own
-        // parameter array. Per-(slot, neuron) bit-identical to the PTX
+        // n_slots/n_experts bounds params and the two additive strides
+        // (e_stride/row_stride, host-computed), so this branch builds its
+        // own parameter array. Per-(slot, neuron) bit-identical to the PTX
         // kernel on valid sel (bench-probe-q6k-batch arm 1b gates the
         // wiring); the twin additionally CLAMPS a malformed device sel
         // into [0, n_experts) where the PTX kernel would read OOB.
@@ -921,6 +922,12 @@ impl OxideQ6kGemv {
                 )));
             }
             let n_experts = blob.size() / per_expert;
+            // Flattened additive strides for the Lean-verified twin (the
+            // kernel indexes packed as e*e_stride + row*row_stride +
+            // blk*53 + lane -- distributivity-exact vs the PTX's
+            // ((e*n_rows + row)*k_blocks + blk)*53 form).
+            let e_stride: u32 = per_expert as u32;
+            let row_stride: u32 = (k_blocks * 53) as u32;
             let out_ptr: u64 = out.device_pointer().cu_deviceptr() + (out_row * 4) as u64;
             let out_len: u64 = out.size() as u64 - out_row as u64;
             let sel_ptr: u64 = sel.device_pointer().cu_deviceptr();
@@ -935,7 +942,7 @@ impl OxideQ6kGemv {
             let os_u32: u32 = out_row_stride as u32;
             let ns_u32: u32 = n_slots as u32;
             let ne_u32: u32 = n_experts as u32;
-            let mut params: [*mut c_void; 14] = [
+            let mut params: [*mut c_void; 16] = [
                 &out_ptr as *const _ as *mut c_void,
                 &out_len as *const _ as *mut c_void,
                 &sel_ptr as *const _ as *mut c_void,
@@ -950,6 +957,8 @@ impl OxideQ6kGemv {
                 &os_u32 as *const _ as *mut c_void,
                 &ns_u32 as *const _ as *mut c_void,
                 &ne_u32 as *const _ as *mut c_void,
+                &e_stride as *const _ as *mut c_void,
+                &row_stride as *const _ as *mut c_void,
             ];
             unsafe {
                 launch_kernel(
@@ -1298,6 +1307,8 @@ impl OxideQ6kGemv {
             )));
         }
         let n_experts = blob.size() / per_expert;
+        let e_stride: u32 = per_expert as u32;
+        let row_stride: u32 = (k_blocks * 53) as u32;
         let out = api::zeros::<f32>(&[n_slots * out_row_stride])
             .sync_on(&self.stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
@@ -1315,7 +1326,7 @@ impl OxideQ6kGemv {
         let os_u32: u32 = out_row_stride as u32;
         let ns_u32: u32 = n_slots as u32;
         let ne_u32: u32 = n_experts as u32;
-        let mut params: [*mut c_void; 14] = [
+        let mut params: [*mut c_void; 16] = [
             &out_ptr as *const _ as *mut c_void,
             &out_len as *const _ as *mut c_void,
             &sel_ptr as *const _ as *mut c_void,
@@ -1330,6 +1341,8 @@ impl OxideQ6kGemv {
             &os_u32  as *const _ as *mut c_void,
             &ns_u32  as *const _ as *mut c_void,
             &ne_u32  as *const _ as *mut c_void,
+            &e_stride as *const _ as *mut c_void,
+            &row_stride as *const _ as *mut c_void,
         ];
         unsafe {
             launch_kernel(
