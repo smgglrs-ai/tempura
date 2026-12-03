@@ -298,7 +298,34 @@ report in docs/status/current.md (2026-11-28, updated 2026-12-02e). Verified
 tempura kernels: `quantize_q8_1` (production, lean-swap8), `greedy_argmax_u64`
 (tools/oxide-argmax, 2026-12-02e — production route swapped after the
 fishtank gate battery), `q6k_gemv_kpar8_db_verified` (tools/oxide-gemv-q6k,
-2026-12-02e — proven twin, NOT yet swapped into production).
+PRODUCTION decode route since 2026-12-03 — bit-identical to the PTX db kernel
+by construction, probe arm 0 gates the wiring, decode fingerprint held
+EXACTLY, and it measured FASTER than the PTX kernel: 231 vs 218 tok/s on
+Llama-3.1-8B Q4_K_M, 3/3 reps; TEMPURA_NO_VERIFIED_Q6K=1 bisects to the PTX),
+`q6k_gemv_kpar8_db_mbar` (tools/oxide-gemv-q6k, 2026-12-03 — the
+mbarrier-handoff twin: warps 1-7 keep the PTX early exit; Lean-proved
+(no_data_race on PARTS passes via the mbarReady edge — the release/acquire
+poll CANNOT prove this), bit-identical, 1024-launch stress-clean, 234 tok/s;
+opt-in via TEMPURA_Q6K_KPAR=mbar while the sync_threads twin stays the
+default — the conservative provable form).
+
+**mbarrier authoring (2026-12-03, rule 10):** the #[verify] grammar's
+recognized mbarrier form is RAW `cuda_device::barrier::mbarrier_*` calls
+(`mbarrier_init`/`mbarrier_arrive`/`mbarrier_test_wait`) whose first argument
+targets an in-body `static mut BAR: Barrier = Barrier::UNINIT` — the macro's
+VerifiedSharedArrayRewriter lifts exactly those into compiler-scoped unsafe
+blocks (kernels/…/cuda-macros/src/verify.rs is_verified_async_barrier_call).
+The `ManagedBarrier` TYPESTATE methods (`from_static().init(n)`, `.arrive()`,
+`.wait()`) are NOT recognized: manual `unsafe` blocks are forbidden in
+#[verify] kernels, so the typestate API is unusable there. `mbarrier_wait`
+(the blocking spin helper) is an un-inlined call the exporter rejects — write
+the `while !mbarrier_test_wait(...)` spin inline. Init by one thread +
+`fence_proxy_async_shared_cta()` + a DOUBLE `sync_threads` (the Blackwell
+DEFER_BLOCKING lesson: mbarrier ops do not require completion, so a single
+bar.sync can let an arrive-on hit an uninit mbarrier). The 2026-10-29
+"mbarrier raced on this hw" record applied to the hand-rolled PTX try_wait
+form; the library-managed blocking form is 1024-launch stress-clean and
+bitwise-stable (2026-12-03) — see docs/status 2026-12-03.
 
 FIXED (2026-11-17): the hand-written q4k_mma_batch / q4k_streamk_batch PTX
 kernels were numerically WRONG from their introduction until 2026-11-16
