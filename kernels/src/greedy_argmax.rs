@@ -135,6 +135,22 @@ DONE:
 /// Kernel entry-point name.
 pub const ENTRY: &str = "greedy_argmax_u64";
 
+/// Lean-verified oxide PTX for `greedy_argmax_u64` (tools/oxide-argmax,
+/// 2026-12-02 port per docs/status 2026-12-02d §4(a)): #1891's argmax_rows
+/// control flow + #1892's verified `.gpu`-scoped atomicMax. Proven clauses:
+/// no_oob_idx (out, logits, smem partials), no_data_race (out, partials),
+/// uniform_barriers, 5 elided bounds checks. Semantics identical to the
+/// in-tree PTX by construction (packed-integer max is
+/// associative/commutative/idempotent; the tie-break is in the packed idx).
+///
+/// DIFFERENT ABI from the PTX kernel: slice params — out {ptr, len},
+/// logits {ptr, len}, n u32 (5 words vs the 3 raw-pointer words). The host
+/// wrapper below branches on which module it loaded.
+///
+/// Empty when the oxide-gemv feature is off or the crate was not built
+/// (`cargo oxide build` absent) — then the hand-written PTX above is used.
+const VERIFY_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oxide_argmax.ptx"));
+
 /// Host wrapper: computes `argmax(logits)` on the GPU.
 ///
 /// The output is a 1-element u32 device tensor, pre-zeroed by the caller
@@ -148,6 +164,9 @@ pub struct GreedyArgmax {
     module: cuda_core::sys::CUmodule,
     func:   cuda_core::sys::CUfunction,
     stream: Arc<Stream>,
+    /// True when the loaded module is the Lean-verified oxide build (the
+    /// 5-word slice ABI); false for the hand-written PTX (3 raw pointers).
+    verified: bool,
 }
 
 unsafe impl Send for GreedyArgmax {}
@@ -156,7 +175,17 @@ unsafe impl Sync for GreedyArgmax {}
 impl GreedyArgmax {
     pub fn try_load(stream: Arc<Stream>) -> Option<Self> {
         const CUDA_SUCCESS: u32 = 0;
-        let ptx = CString::new(PTX).unwrap_or_default();
+        // Verified-module selection (lean-swap8 pattern): the oxide PTX when
+        // present, the hand-written PTX otherwise. TEMPURA_NO_VERIFIED_ARGMAX=1
+        // bisects back to the hand-written kernel.
+        let (ptx_bytes, verified) = if VERIFY_PTX.is_empty()
+            || std::env::var_os("TEMPURA_NO_VERIFIED_ARGMAX").is_some()
+        {
+            (PTX.as_bytes().to_vec(), false)
+        } else {
+            (VERIFY_PTX.to_vec(), true)
+        };
+        let ptx = CString::new(ptx_bytes).unwrap_or_default();
         let mut module = std::mem::MaybeUninit::uninit();
         let rc = unsafe {
             cuda_core::sys::cuModuleLoadData(
@@ -179,11 +208,15 @@ impl GreedyArgmax {
             unsafe { cuda_core::sys::cuModuleUnload(module) };
             return None;
         }
-        eprintln!("[greedy-argmax] loaded {ENTRY}");
+        eprintln!(
+            "[greedy-argmax] loaded {ENTRY}{}",
+            if verified { " (Lean-verified oxide)" } else { "" }
+        );
         Some(Self {
             module,
             func: unsafe { func.assume_init() },
             stream,
+            verified,
         })
     }
 
@@ -210,11 +243,30 @@ impl GreedyArgmax {
         }
         let n32 = n as u32;
         let grid = n.div_ceil(256 * 8).max(1) as u32;
-        let mut params: [*mut std::ffi::c_void; 3] = [
-            &out_ptr as *const _ as *mut std::ffi::c_void,
-            &logits_ptr as *const _ as *mut std::ffi::c_void,
-            &n32 as *const _ as *mut std::ffi::c_void,
-        ];
+        // The verified oxide module takes SLICE params (out {ptr, len},
+        // logits {ptr, len}, n) — the launch_contract requires
+        // `logits.len() >= n`, satisfied by passing len == n (the kernel's
+        // own guard is `idx < n`); out is the 1-element (8-byte) packed
+        // slot. The hand-written PTX takes 3 raw pointer words.
+        // Slice lens must outlive the launch call (cuLaunchKernel reads the
+        // param words through these addresses).
+        let out_len: u64 = 1;
+        let logits_len: u64 = n as u64;
+        let mut params: Vec<*mut std::ffi::c_void> = if self.verified {
+            vec![
+                &out_ptr as *const _ as *mut std::ffi::c_void,
+                &out_len as *const _ as *mut std::ffi::c_void,
+                &logits_ptr as *const _ as *mut std::ffi::c_void,
+                &logits_len as *const _ as *mut std::ffi::c_void,
+                &n32 as *const _ as *mut std::ffi::c_void,
+            ]
+        } else {
+            vec![
+                &out_ptr as *const _ as *mut std::ffi::c_void,
+                &logits_ptr as *const _ as *mut std::ffi::c_void,
+                &n32 as *const _ as *mut std::ffi::c_void,
+            ]
+        };
         unsafe {
             launch_kernel(
                 self.func,
