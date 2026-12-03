@@ -717,6 +717,276 @@ mod kernels {
             out[row as usize] = sum;
         }
     }
+
+    /// mbarrier-handoff variant of the verified kpar8_db twin (the
+    /// 2026-12-03 allowlist-retirement attempt): identical numerics to
+    /// `q6k_gemv_kpar8_db_verified` (same K-loop, butterfly, lane-0
+    /// partials, thread-0 sequential sum), but the cross-warp handoff is
+    /// an mbarrier arrive/wait (ManagedBarrier -- the Lean CFG model's
+    /// RECOGNIZED alternative to the release/acquire poll, which is not
+    /// expressible) instead of `sync_threads`. Warps 1-7 exit right after
+    /// their lane-0 arrival (the PTX kernel's early exit, restored);
+    /// thread 0 (warp 0 lane 0) arrives, waits, then sums.
+    ///
+    /// Handoff shape: expected arrival count 8 (lane 0 of each of the 8
+    /// warps arrives exactly once, AFTER storing its own PARTS slot --
+    /// mbarrier.arrive's release semantics order the same-thread store;
+    /// thread 0's wait completes only when all 8 arrivals have landed,
+    /// then its PARTS reads are ordered by the wait's acquire). The
+    /// barrier is initialized once at kernel entry by thread 0
+    /// (mbarrier.init + fence, then a double sync_threads publishes the
+    /// init -- see the Blackwell DEFER_BLOCKING note in the body).
+    ///
+    /// RISK (recorded): the 2026-10-29 hand-rolled PTX mbarrier handoff
+    /// RACED on this hw/ptxas (try_wait passed before the partials were
+    /// visible -- see the q6k_gemv_v4_ptx.rs header). This variant uses
+    /// the library's blocking `wait` (a test_wait spin) with same-thread
+    /// store-then-arrive; the crate harness gates it bitwise vs the
+    /// exact-order CPU oracle across repeated launches, and racecheck
+    /// adjudicates the smem hazards. If it races, the honest boundary in
+    /// docs/status extends to cover the library-managed form too.
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 1,
+        block = (256, 1, 1),
+        requires = (
+            out.len() >= n,
+            x.len() >= k_blocks * 256,
+            packed.len() >= n * k_blocks * 53,
+        ),
+    )]
+    #[verify(
+        no_oob_idx(out, x, packed, PARTS),
+        no_data_race(out, PARTS),
+        uniform_barriers
+    )]
+    #[kernel]
+    pub fn q6k_gemv_kpar8_db_mbar(
+        out: &mut [f32],
+        x: &[f32],
+        packed: &[u32],
+        n: u32,
+        k_blocks: u32,
+    ) {
+        /// 8 f32 warp partials for the cross-warp handoff.
+        static mut PARTS: SharedArray<f32, 8> = SharedArray::UNINIT;
+        /// The mbarrier for the producer->consumer handoff (8 arrivals).
+        /// Raw `mbarrier_*` calls on this static are the #[verify]
+        /// grammar's recognized form (the macro lifts them into
+        /// compiler-scoped unsafe blocks); the ManagedBarrier typestate
+        /// methods are NOT recognized.
+        static mut BAR: cuda_device::barrier::Barrier = cuda_device::barrier::Barrier::UNINIT;
+
+        let row = thread::blockIdx_x();
+        if row >= n {
+            return;
+        }
+        let tid = thread::threadIdx_x() as usize;
+        let lane = warp::lane_id();
+        let warp_id = (tid / 32) as u32;
+        let q = lane >> 2; // lane_div4
+        let byte_shift = (lane & 3) * 8;
+        let sc_shift_even = (lane >> 4) * 8; // 0 or 8
+        let sc_shift_odd = sc_shift_even + 16; // 16 or 24
+
+        let mut acc = 0.0_f32;
+
+        // Barrier init (uniform, at kernel entry): thread 0 runs
+        // mbarrier.init(count=8) + the proxy fence, then TWO sync_threads
+        // publish it CTA-wide -- the Blackwell lesson from the cp.async
+        // kernel (q6k_gemv_v4_ptx.rs): bar.sync lowers to
+        // BAR.SYNC.DEFER_BLOCKING and mbarrier ops do NOT require
+        // completion, so a single barrier can let an arrive-on hit an
+        // mbarrier whose init has not landed; a SECOND bar.sync forces
+        // the first to complete.
+        if tid == 0 {
+            cuda_device::barrier::mbarrier_init(&raw mut BAR, 8);
+            cuda_device::barrier::fence_proxy_async_shared_cta();
+        }
+        thread::sync_threads();
+        thread::sync_threads();
+
+        // Per-block consume: identical to the verified twin (macro-expanded
+        // -- the Lean exporter fail-closes on un-inlined calls).
+        macro_rules! consume {
+            ($rw:expr, $pw:expr, $blk:expr) => {{
+                let ra: u32 = $rw;
+                let pa: u32 = $pw;
+                let d = f32::from_bits(warp::shuffle(ra, 0));
+                let sc_01 = warp::shuffle(ra, 1);
+                let sc_23 = warp::shuffle(ra, 2);
+                let sc_45 = warp::shuffle(ra, 3);
+                let sc_67 = warp::shuffle(ra, 4);
+                let ql_a = (warp::shuffle(ra, 5 + q) >> byte_shift) & 255;
+                let ql_b = (warp::shuffle(ra, 13 + q) >> byte_shift) & 255;
+                let ql_c = (warp::shuffle(ra, 21 + q) >> byte_shift) & 255;
+                let ql_d_idx = (29 + q) & 31;
+                let ql_d_ra = warp::shuffle(ra, ql_d_idx);
+                let ql_d_pa = warp::shuffle(pa, ql_d_idx);
+                let ql_d = ((if q < 3 { ql_d_ra } else { ql_d_pa }) >> byte_shift) & 255;
+                let qh_0 = (warp::shuffle(pa, (37 + q) & 31) >> byte_shift) & 255;
+                let qh_1 = (warp::shuffle(pa, (45 + q) & 31) >> byte_shift) & 255;
+
+                let x_base = ($blk as u64) * 256 + lane as u64;
+                // step 0
+                {
+                    let xv = x[x_base as usize];
+                    let sc = ((sc_01 >> sc_shift_even) & 255) as f32 - 128.0;
+                    let q6 = (ql_a & 15) | ((qh_0 & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    let f5 = f5 * v;
+                    acc = f5.mul_add(xv, acc);
+                }
+                // step 1
+                {
+                    let xv = x[(x_base + 32) as usize];
+                    let sc = ((sc_01 >> sc_shift_odd) & 255) as f32 - 128.0;
+                    let q6 = (ql_b & 15) | (((qh_0 >> 2) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    let f5 = f5 * v;
+                    acc = f5.mul_add(xv, acc);
+                }
+                // step 2
+                {
+                    let xv = x[(x_base + 64) as usize];
+                    let sc = ((sc_23 >> sc_shift_even) & 255) as f32 - 128.0;
+                    let q6 = ((ql_a >> 4) & 15) | (((qh_0 >> 4) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    let f5 = f5 * v;
+                    acc = f5.mul_add(xv, acc);
+                }
+                // step 3
+                {
+                    let xv = x[(x_base + 96) as usize];
+                    let sc = ((sc_23 >> sc_shift_odd) & 255) as f32 - 128.0;
+                    let q6 = ((ql_b >> 4) & 15) | (((qh_0 >> 6) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    let f5 = f5 * v;
+                    acc = f5.mul_add(xv, acc);
+                }
+                // step 4
+                {
+                    let xv = x[(x_base + 128) as usize];
+                    let sc = ((sc_45 >> sc_shift_even) & 255) as f32 - 128.0;
+                    let q6 = (ql_c & 15) | ((qh_1 & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    let f5 = f5 * v;
+                    acc = f5.mul_add(xv, acc);
+                }
+                // step 5
+                {
+                    let xv = x[(x_base + 160) as usize];
+                    let sc = ((sc_45 >> sc_shift_odd) & 255) as f32 - 128.0;
+                    let q6 = (ql_d & 15) | (((qh_1 >> 2) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    let f5 = f5 * v;
+                    acc = f5.mul_add(xv, acc);
+                }
+                // step 6
+                {
+                    let xv = x[(x_base + 192) as usize];
+                    let sc = ((sc_67 >> sc_shift_even) & 255) as f32 - 128.0;
+                    let q6 = ((ql_c >> 4) & 15) | (((qh_1 >> 4) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    let f5 = f5 * v;
+                    acc = f5.mul_add(xv, acc);
+                }
+                // step 7
+                {
+                    let xv = x[(x_base + 224) as usize];
+                    let sc = ((sc_67 >> sc_shift_odd) & 255) as f32 - 128.0;
+                    let q6 = ((ql_d >> 4) & 15) | (((qh_1 >> 6) & 3) << 4);
+                    let v = (q6 as f32) - 32.0;
+                    let f5 = d * sc;
+                    let f5 = f5 * v;
+                    acc = f5.mul_add(xv, acc);
+                }
+            }};
+        }
+
+        // K-loop: CTA-UNIFORM trip count, identical block order/numerics to
+        // the verified twin and the PTX kernel.
+        let n_pairs = (k_blocks + 15) / 16;
+        let mut pair: u32 = 0;
+        while pair < n_pairs {
+            let blk_a = pair * 16 + warp_id;
+            if blk_a < k_blocks {
+                let base_a = (row as u64 * k_blocks as u64 + blk_a as u64) * 53;
+                let ra = packed[(base_a + lane as u64) as usize];
+                let pa = if lane < 21 {
+                    packed[(base_a + 32 + lane as u64) as usize]
+                } else {
+                    0
+                };
+                let blk_b = blk_a + 8;
+                let (rb, pb) = if blk_b < k_blocks {
+                    let base_b = (row as u64 * k_blocks as u64 + blk_b as u64) * 53;
+                    let rb = packed[(base_b + lane as u64) as usize];
+                    let pb = if lane < 21 {
+                        packed[(base_b + 32 + lane as u64) as usize]
+                    } else {
+                        0
+                    };
+                    (rb, pb)
+                } else {
+                    (0, 0)
+                };
+
+                consume!(ra, pa, blk_a);
+                if blk_b < k_blocks {
+                    consume!(rb, pb, blk_b);
+                }
+            }
+            pair += 1;
+        }
+
+        // 5-step full-warp xor butterfly (identical to the PTX's
+        // shfl.sync.bfly chain).
+        acc = acc + warp::shuffle_xor_f32(acc, 16);
+        acc = acc + warp::shuffle_xor_f32(acc, 8);
+        acc = acc + warp::shuffle_xor_f32(acc, 4);
+        acc = acc + warp::shuffle_xor_f32(acc, 2);
+        acc = acc + warp::shuffle_xor_f32(acc, 1);
+
+        // Cross-warp handoff -- MBARRIER arrive/wait. Lane 0 of each warp
+        // stores its partial then arrives (8 arrivals); every thread NOT
+        // involved in the consume exits immediately (the PTX kernel's
+        // early exit). Thread 0 (warp 0 lane 0) arrives, WAITS for all 8
+        // (a test_wait spin -- the recognized mbarrier form; the
+        // `mbarrier_wait` helper is an un-inlined call the exporter
+        // rejects), then sums -- mbarrier completion orders the PARTS
+        // writes before the reads (the Lean model's mbarReady edge;
+        // racecheck models it too). Identical values and sum order to
+        // both other variants.
+        if lane == 0 {
+            PARTS[tid / 32] = acc;
+            let token = cuda_device::barrier::mbarrier_arrive(&raw mut BAR);
+            if warp_id == 0 {
+                while !cuda_device::barrier::mbarrier_test_wait(&raw mut BAR, token) {
+                    // spin
+                }
+                // Thread-0 SEQUENTIAL sum starting from +0.0 (identical to
+                // the PTX / verified-twin add chain).
+                let mut sum = 0.0_f32;
+                sum = sum + PARTS[0];
+                sum = sum + PARTS[1];
+                sum = sum + PARTS[2];
+                sum = sum + PARTS[3];
+                sum = sum + PARTS[4];
+                sum = sum + PARTS[5];
+                sum = sum + PARTS[6];
+                sum = sum + PARTS[7];
+                out[row as usize] = sum;
+            }
+        }
+    }
 }
 
 // -- Host-side correctness test ------------------------------------------------
@@ -1185,6 +1455,170 @@ fn main() {
                 );
                 std::process::exit(1);
             }
+        }
+
+        // -- Test 5: mbarrier-handoff variant -- same gates as test 4
+        // (bitwise vs the exact-order oracle) PLUS a repeat-stress loop
+        // (a handoff race is nondeterministic: one launch is not
+        // evidence; 256 relaunches on fresh random data per shape) and a
+        // direct bit-identity check vs the verified twin on the same
+        // device data (the mbarrier replaces only the synchronization).
+        let n5: usize = 48;
+        for &kb5 in &[16usize, 17, 5, 23] {
+            let k5 = kb5 * 256;
+            let x5: Vec<f32> = (0..k5)
+                .map(|_| f32::from_bits(0x3F80_0000u32 | (next_u32() >> 9)))
+                .collect();
+            let mut packed5 = vec![0u32; n5 * kb5 * 53];
+            for row in 0..n5 {
+                for blk in 0..kb5 {
+                    let base = (row * kb5 + blk) * 53;
+                    let d = 0.25 * ((next_u32() % 7) as f32) + 0.25;
+                    packed5[base] = d.to_bits();
+                    for w in 0..4usize {
+                        packed5[base + 1 + w] = next_u32();
+                    }
+                    for w in 0..32usize {
+                        packed5[base + 5 + w] = next_u32();
+                    }
+                    for w in 0..16usize {
+                        packed5[base + 37 + w] = next_u32();
+                    }
+                }
+            }
+
+            let expected5 = oracle(&x5, &packed5, n5, kb5);
+
+            let mut x5_dev = DeviceBuffer::from_host(&stream, &x5).expect("upload x5");
+            let mut p5_dev = DeviceBuffer::from_host(&stream, &packed5).expect("upload packed5");
+            let mut o5 = DeviceBuffer::<f32>::zeroed(&stream, n5).expect("alloc o5");
+            let mut o5_ref = DeviceBuffer::<f32>::zeroed(&stream, n5).expect("alloc o5_ref");
+
+            let cfg5 = LaunchConfig1D::new(n5 as u32, 256, 0);
+            let prep5 = module.prepare_q6k_gemv_kpar8_db_mbar(cfg5).expect("prepare t5");
+            let prep5_ref = module
+                .prepare_q6k_gemv_kpar8_db_verified(cfg5)
+                .expect("prepare t5 ref");
+            module
+                .q6k_gemv_kpar8_db_mbar(
+                    stream.as_ref(),
+                    &prep5,
+                    &mut o5,
+                    &x5_dev,
+                    &p5_dev,
+                    n5 as u32,
+                    kb5 as u32,
+                )
+                .expect("mbar kpar8_db launch t5");
+            module
+                .q6k_gemv_kpar8_db_verified(
+                    stream.as_ref(),
+                    &prep5_ref,
+                    &mut o5_ref,
+                    &x5_dev,
+                    &p5_dev,
+                    n5 as u32,
+                    kb5 as u32,
+                )
+                .expect("verified kpar8_db launch t5 ref");
+
+            let got5 = o5.to_host_vec(&stream).expect("download t5");
+            let got5_ref = o5_ref.to_host_vec(&stream).expect("download t5 ref");
+            let mut mismatches = 0usize;
+            let mut first = String::new();
+            for (i, (&g, &e)) in got5.iter().zip(expected5.iter()).enumerate() {
+                if g.to_bits() != e.to_bits() {
+                    mismatches += 1;
+                    if mismatches == 1 {
+                        first = format!(
+                            "row {i}: got {} ({:08x}) expected {} ({:08x})",
+                            g,
+                            g.to_bits(),
+                            e,
+                            e.to_bits()
+                        );
+                    }
+                }
+            }
+            if mismatches > 0 {
+                eprintln!(
+                    "oxide-gemv-q6k test 5 FAILED (mbar, k_blocks={kb5}): {mismatches}/{n5} rows differ vs oracle; first: {first}"
+                );
+                std::process::exit(1);
+            }
+            let mut diff_ref = 0usize;
+            for (_i, (&g, &r)) in got5.iter().zip(got5_ref.iter()).enumerate() {
+                if g.to_bits() != r.to_bits() {
+                    diff_ref += 1;
+                }
+            }
+            if diff_ref > 0 {
+                eprintln!(
+                    "oxide-gemv-q6k test 5 FAILED (mbar vs verified twin, k_blocks={kb5}): {diff_ref}/{n5} rows differ"
+                );
+                std::process::exit(1);
+            }
+            println!(
+                "oxide-gemv-q6k test 5 (mbar kpar8_db, k_blocks={kb5}): PASSED (bitwise vs oracle AND vs the verified twin, n={n5})"
+            );
+
+            // Repeat-stress: fresh random data each launch, bitwise vs the
+            // oracle every time (a handoff race corrupts PARTS reads --
+            // nondeterministic wrong sums; one-shot passes are not
+            // evidence). 256 launches per shape.
+            const STRESS: usize = 256;
+            let mut stress_packed = vec![0u32; n5 * kb5 * 53];
+            for it in 0..STRESS {
+                let x_s: Vec<f32> = (0..k5)
+                    .map(|_| f32::from_bits(0x3F80_0000u32 | (next_u32() >> 9)))
+                    .collect();
+                for row in 0..n5 {
+                    for blk in 0..kb5 {
+                        let base = (row * kb5 + blk) * 53;
+                        let d = 0.25 * ((next_u32() % 7) as f32) + 0.25;
+                        stress_packed[base] = d.to_bits();
+                        for w in 0..4usize {
+                            stress_packed[base + 1 + w] = next_u32();
+                        }
+                        for w in 0..32usize {
+                            stress_packed[base + 5 + w] = next_u32();
+                        }
+                        for w in 0..16usize {
+                            stress_packed[base + 37 + w] = next_u32();
+                        }
+                    }
+                }
+                x5_dev.copy_from_host(&stream, &x_s).expect("stress x upload");
+                p5_dev.copy_from_host(&stream, &stress_packed).expect("stress packed upload");
+                module
+                    .q6k_gemv_kpar8_db_mbar(
+                        stream.as_ref(),
+                        &prep5,
+                        &mut o5,
+                        &x5_dev,
+                        &p5_dev,
+                        n5 as u32,
+                        kb5 as u32,
+                    )
+                    .expect("mbar stress launch");
+                let got = o5.to_host_vec(&stream).expect("stress download");
+                let exp = oracle(&x_s, &stress_packed, n5, kb5);
+                let mut bad = 0usize;
+                for (&g, &e) in got.iter().zip(exp.iter()) {
+                    if g.to_bits() != e.to_bits() {
+                        bad += 1;
+                    }
+                }
+                if bad > 0 {
+                    eprintln!(
+                        "oxide-gemv-q6k test 5 STRESS FAILED (mbar, k_blocks={kb5}, iter {it}): {bad}/{n5} rows differ -- handoff race suspected"
+                    );
+                    std::process::exit(1);
+                }
+            }
+            println!(
+                "oxide-gemv-q6k test 5 stress (mbar, k_blocks={kb5}): PASSED ({STRESS} relaunches, bitwise vs oracle)"
+            );
         }
     }
 
