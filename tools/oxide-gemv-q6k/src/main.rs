@@ -1310,24 +1310,25 @@ mod kernels {
 
         let slot = thread::blockIdx_x();
         let row = thread::blockIdx_y();
-        if row >= n_rows {
-            return;
-        }
-        if slot >= n_slots {
-            return;
-        }
+        // Guarded body (NOT early returns): the early-return form made
+        // the write's block-index values flow through the pair-loop
+        // header joins as havoc'd COPIES (hvc_510/hvc_511) whose link to
+        // the guard's path condition survived only as a mod-2^32 residue
+        // -- the mono facts fired on a different copy than the write
+        // index used. A single dominating guard keeps the bound adjacent
+        // to every use. CTA-uniform (block coordinates), so the
+        // sync_threads inside stays uniform.
+        if row < n_rows && slot < n_slots {
 
-        // e = sel[slot] % n_experts -- numerics-identical to the PTX
-        // kernel for every VALID sel (0 <= e < n_experts: the mod is a
-        // no-op); for a malformed router value the PTX kernel reads OOB
-        // (undefined) while this port lands on a deterministic in-range
-        // expert -- strictly safer, never different on valid input. The
-        // mod form (not an ite clamp) keeps e's bound OMEGA-DERIVABLE
-        // (x % n < n) so the mir_mul_mono pass can prove e <= n_exp-1
-        // -- the ite-joined value's bound lived under a path condition
-        // the mono pre-pass drops.
+        // e = sel[slot], clamped into [0, n_experts) -- numerics-neutral
+        // for every valid sel, provably in-bounds for ANY device sel
+        // content. u32 domain: a negative i32 reinterprets as a huge u32
+        // and clamps to 0 exactly like the old i32 form. (A u32 `%`
+        // clamp was tried in r4 and REVERTED: the uniformity checker
+        // cannot see that rem-of-loaded-by-uniform-param preserves
+        // warp uniformity -- mirUni_valid failed.)
         let e_raw = sel[slot as usize];
-        let e: u32 = e_raw % n_experts;
+        let e: u32 = if e_raw < n_experts { e_raw } else { 0 };
 
         let tid = thread::threadIdx_x() as usize;
         let lane = warp::lane_id();
@@ -1532,6 +1533,7 @@ mod kernels {
             // havoc copies are independent of the thread's coordinates,
             // so two hypothetical threads could collide on one index).
             out[((slot as u64) * (out_row_stride as u64) + row as u64) as usize] = sum;
+        }
         }
     }
 
