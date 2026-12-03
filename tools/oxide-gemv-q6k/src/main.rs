@@ -803,7 +803,6 @@ mod kernels {
         let sc_shift_even = (lane >> 4) * 8; // 0 or 8
         let sc_shift_odd = sc_shift_even + 16; // 16 or 24
         let lslot = tid * 16; // this thread's LACC window
-        let k256 = k_blocks as u64 * 256;
 
         // Zero lacc[0..m) (the PTX's ZLOOP).
         let mut r: u32 = 0;
@@ -932,7 +931,11 @@ mod kernels {
                 let (fa0, fa1, fa2, fa3, fa4, fa5, fa6, fa7) = unpack_f5!(ra, pa);
                 let mut r: u32 = 0;
                 while r < m {
-                    let xb = (r as u64) * k256 + (blk_a as u64) * 256 + lane as u64;
+                    // (r*k_blocks + blk)*256 == r*k256 + blk*256 in u64; the
+                    // single-product form is the shape the Lean automation
+                    // proves against x.len() >= m*k_blocks*256 (mir_mul_mono
+                    // cannot link the hoisted k256 product to the requires).
+                    let xb = ((r as u64) * (k_blocks as u64) + blk_a as u64) * 256 + lane as u64;
                     let mut a = LACC[lslot + r as usize];
                     a = fa0.mul_add(x[xb as usize], a);
                     a = fa1.mul_add(x[(xb + 32) as usize], a);
@@ -951,7 +954,7 @@ mod kernels {
                     let (fb0, fb1, fb2, fb3, fb4, fb5, fb6, fb7) = unpack_f5!(rb, pb);
                     let mut r: u32 = 0;
                     while r < m {
-                        let xb = (r as u64) * k256 + (blk_b as u64) * 256 + lane as u64;
+                        let xb = ((r as u64) * (k_blocks as u64) + blk_b as u64) * 256 + lane as u64;
                         let mut a = LACC[lslot + r as usize];
                         a = fb0.mul_add(x[xb as usize], a);
                         a = fb1.mul_add(x[(xb + 32) as usize], a);
