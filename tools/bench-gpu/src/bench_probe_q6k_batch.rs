@@ -328,7 +328,7 @@ fn main() {
     let oxide4 = tempura_kernels::oxide_q4k_gemv_host::OxideQ4kGemv::try_load(stream.clone())
         .expect("oxide q4k load (for quantize_q8_1_window)");
     println!(
-        "probe-q6k-batch: kpar={} db={} db_batch={} two_phase_batch={} mma128={} mmq={} verified_twin={} mbar_twin={}",
+        "probe-q6k-batch: kpar={} db={} db_batch={} two_phase_batch={} mma128={} mmq={} verified_twin={} mbar_twin={} verified_db_batch={} verified_moe={}",
         oxide.has_kpar(),
         oxide.has_sm120_mbar(),
         oxide.has_sm120_db_batch(),
@@ -337,9 +337,14 @@ fn main() {
         oxide.has_mmq_batch(),
         oxide.has_verified_db(),
         oxide.has_mbar_db(),
+        oxide.has_verified_db_batch(),
+        oxide.has_verified_moe(),
     );
     if !oxide.has_verified_db() {
         println!("probe-q6k-batch: WARNING: Lean-verified kpar8_db twin not loaded (or TEMPURA_NO_VERIFIED_Q6K=1) -- arm 0 verified gate skipped");
+    }
+    if !oxide.has_verified_db_batch() || !oxide.has_verified_moe() {
+        println!("probe-q6k-batch: WARNING: Lean-verified db_batch/moe twins not loaded (or TEMPURA_NO_VERIFIED_Q6K=1) -- forced verified gates skipped");
     }
     assert!(oxide.has_mma128_batch(), "q6k_mma128_batch_sm120 not loaded");
     assert!(oxide.has_mmq_batch(), "q6k_mmq_batch_sm120 not loaded");
@@ -501,6 +506,57 @@ fn main() {
                     "  {label} m={m} db_batch: {} (bit-identical to per-row kpar8_db)",
                     if exact { "OK" } else { "MISMATCH" }
                 );
+
+                // 1a-forced) The db_batch wiring gate (the 2026-12-03
+                // verified-swap pattern): forced PTX db_batch vs the
+                // per-row refs (the default dispatch above may have
+                // routed through the Lean-verified twin), and the forced
+                // verified twin vs the forced PTX on the SAME device
+                // data (the twin's ABI). m capped at 16 (the kernel's
+                // local row budget).
+                {
+                    let m_c = m.min(16);
+                    let x_c = upload(&x_host[0..m_c * k], &stream);
+                    let mut exact_ptx = true;
+                    let mut exact_v = oxide.has_verified_db_batch();
+                    let ptx_out = oxide
+                        .forward_ptx_db_batch_d2d(&x_c, &packed, m_c, n, k_blocks)
+                        .expect("forced PTX db_batch launch");
+                    let got_ptx = ptx_out.to_host_vec().sync_on(&stream).expect("ptx download");
+                    for r in 0..m_c {
+                        for c in 0..n {
+                            if got_ptx[r * n + c].to_bits() != ref_rows[r][c].to_bits() {
+                                exact_ptx = false;
+                            }
+                        }
+                    }
+                    if oxide.has_verified_db_batch() {
+                        let v_out = oxide
+                            .forward_verified_db_batch_d2d(&x_c, &packed, m_c, n, k_blocks)
+                            .expect("forced verified db_batch launch");
+                        let got_v = v_out.to_host_vec().sync_on(&stream).expect("v download");
+                        for r in 0..m_c {
+                            for c in 0..n {
+                                if got_v[r * n + c].to_bits() != got_ptx[r * n + c].to_bits() {
+                                    exact_v = false;
+                                }
+                            }
+                        }
+                    }
+                    if !exact_ptx || !exact_v {
+                        any_fail = true;
+                    }
+                    println!(
+                        "  {label} m={m} db_batch forced-ptx: {}",
+                        if exact_ptx { "OK" } else { "MISMATCH" }
+                    );
+                    if oxide.has_verified_db_batch() {
+                        println!(
+                            "  {label} m={m} db_batch verified_twin: {} (bit-identical to forced PTX db_batch)",
+                            if exact_v { "OK" } else { "MISMATCH" }
+                        );
+                    }
+                }
             }
 
             // 1b) q6k_gemv_sm120_kpar8_moe (mla-fast4 grouped MoE down):
@@ -583,6 +639,33 @@ fn main() {
                     "  {label} m={m} kpar8_moe per-slot-rows: {} (bit-identical to per-expert kpar8_db)",
                     if exact { "OK" } else { "MISMATCH" }
                 );
+                // 1b-forced) The moe wiring gate (the verified-swap
+                // pattern): forced verified twin vs forced PTX moe on the
+                // SAME device data (the twin has a DIFFERENT ABI -- the
+                // comparison catches host/ABI bugs; the per-expert
+                // bit-identity is already gated above through the default
+                // dispatch).
+                if oxide.has_verified_moe() {
+                    let v_out = oxide
+                        .forward_verified_moe_d2d(&x, &blob, &sel, n_slots, n, k_blocks, k, out_stride)
+                        .expect("forced verified moe launch");
+                    let got_v = v_out.to_host_vec().sync_on(&stream).expect("v download");
+                    let mut exact_v = true;
+                    for s in 0..n_slots {
+                        for c in 0..n {
+                            if got_v[s * out_stride + c].to_bits() != moe_refs[s][c].to_bits() {
+                                exact_v = false;
+                            }
+                        }
+                    }
+                    if !exact_v {
+                        any_fail = true;
+                    }
+                    println!(
+                        "  {label} m={m} kpar8_moe verified_twin: {} (bit-identical to per-expert kpar8_db)",
+                        if exact_v { "OK" } else { "MISMATCH" }
+                    );
+                }
                 // Mode B: shared activation row 0 (x_row_stride = 0).
                 let mut shared_refs: Vec<Vec<f32>> = Vec::with_capacity(n_slots);
                 for s in 0..n_slots {

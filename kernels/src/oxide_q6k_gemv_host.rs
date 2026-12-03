@@ -46,6 +46,10 @@ const KERNEL_ENTRY_KPAR: &str = "q6k_gemv_dp4a_kpar8";
 /// Lean-verified twins in the same oxide module (2026-12-03).
 const ENTRY_DB_VERIFIED: &str = "q6k_gemv_kpar8_db_verified";
 const ENTRY_DB_MBAR: &str = "q6k_gemv_kpar8_db_mbar";
+/// Lean-verified batch/moe twins in the same oxide module (2026-12-03,
+/// the allowlist-retirement round).
+const ENTRY_DB_BATCH_VERIFIED: &str = "q6k_gemv_kpar8_db_batch_verified";
+const ENTRY_MOE_VERIFIED: &str = "q6k_gemv_kpar8_moe_verified";
 const WARPS_PER_BLOCK: u32 = 4;
 const BLOCK_DIM: u32 = WARPS_PER_BLOCK * 32; // 128
 const WARPS_PER_BLOCK_KPAR: u32 = 8;
@@ -76,6 +80,17 @@ pub struct OxideQ6kGemv {
     /// twin -- warps 1-7 keep the PTX kernel's early exit). Opt-in via
     /// TEMPURA_Q6K_KPAR=mbar (measurement arm; see docs/status 2026-12-03).
     cu_function_db_mbar: Option<CUfunction>,
+    /// q6k_gemv_kpar8_db_batch_verified (oxide module, Lean-verified twin
+    /// of the db_batch PTX -- the m>=2 no-graph serving batch path;
+    /// per-row bit-identical to the per-row db kernels). Preferred over
+    /// the PTX db_batch since 2026-12-03; TEMPURA_NO_VERIFIED_Q6K=1
+    /// bisects back to the PTX kernel.
+    cu_function_db_batch_verified: Option<CUfunction>,
+    /// q6k_gemv_kpar8_moe_verified (oxide module, Lean-verified twin of
+    /// the grouped-MoE PTX -- the MLA grouped Q6K down; per-(slot,
+    /// neuron) bit-identical to the per-row db kernels). Preferred over
+    /// the PTX moe since 2026-12-03; TEMPURA_NO_VERIFIED_Q6K=1 bisects.
+    cu_function_moe_verified: Option<CUfunction>,
     /// sm_120 batch module: q6k_gemv_sm120_batch (M rows, shared weight reads).
     cu_sm120_batch_module:  Option<CUmodule>,
     /// q6k_gemv_sm120_batch: true-batch kernel, one block per output neuron. (sm_120+).
@@ -157,16 +172,17 @@ impl OxideQ6kGemv {
 
         // -- Try oxide-compiled PTX (feature-gated) -----------------------------
         #[cfg(not(feature = "oxide-gemv"))]
-        let (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar): (
+        let (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar, cu_function_db_batch_verified, cu_function_moe_verified): (
             CUmodule, CUfunction, Option<CUfunction>, Option<CUfunction>, Option<CUfunction>,
-        ) = (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None);
+            Option<CUfunction>, Option<CUfunction>,
+        ) = (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None, None, None);
 
         #[cfg(feature = "oxide-gemv")]
-        let (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar) = {
+        let (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar, cu_function_db_batch_verified, cu_function_moe_verified) = {
             let oxide_ok = !OXIDE_Q6K_PTX.is_empty();
             if !oxide_ok {
                 eprintln!("oxide-gemv-q6k: embedded PTX is empty; oxide variants unavailable");
-                (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None)
+                (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None, None, None)
             } else {
                 let ptx_str = match std::str::from_utf8(OXIDE_Q6K_PTX) {
                     Ok(s) => s,
@@ -196,7 +212,7 @@ impl OxideQ6kGemv {
                     }
                 };
                 if cu_module.is_null() {
-                    (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None)
+                    (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None, None, None)
                 } else {
                     let entry = match CString::new(KERNEL_ENTRY) {
                         Ok(c) => c,
@@ -260,7 +276,22 @@ impl OxideQ6kGemv {
                             "oxide-gemv-q6k: loaded Lean-verified mbarrier kpar8_db twin (entry={ENTRY_DB_MBAR})"
                         );
                     }
-                    (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar)
+                    // Lean-verified batch/moe twins (2026-12-03, the
+                    // allowlist-retirement round). Missing entries just
+                    // disable them (the PTX kernels stay the route).
+                    let cu_function_db_batch_verified = get_entry(ENTRY_DB_BATCH_VERIFIED);
+                    if cu_function_db_batch_verified.is_some() {
+                        eprintln!(
+                            "oxide-gemv-q6k: loaded Lean-verified kpar8_db_batch twin (entry={ENTRY_DB_BATCH_VERIFIED})"
+                        );
+                    }
+                    let cu_function_moe_verified = get_entry(ENTRY_MOE_VERIFIED);
+                    if cu_function_moe_verified.is_some() {
+                        eprintln!(
+                            "oxide-gemv-q6k: loaded Lean-verified kpar8_moe twin (entry={ENTRY_MOE_VERIFIED})"
+                        );
+                    }
+                    (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar, cu_function_db_batch_verified, cu_function_moe_verified)
                 }
             }
         };
@@ -732,6 +763,12 @@ impl OxideQ6kGemv {
             cu_function_sm120_mbar.is_some(),
             cu_function_sm120_batch.is_some(),
         );
+        // The TEMPURA_NO_VERIFIED_Q6K bisect opts the whole Lean-verified
+        // q6k family (m=1 db twin, db_batch twin, moe twin) back to the
+        // hand-written PTX kernels.
+        let no_verified_q6k = std::env::var("TEMPURA_NO_VERIFIED_Q6K")
+            .map(|v| v == "1")
+            .unwrap_or(false);
         Some(Self {
             cu_module,
             cu_function,
@@ -747,10 +784,7 @@ impl OxideQ6kGemv {
             } else {
                 cu_function_sm120_db_raw
             },
-            cu_function_db_verified: if std::env::var("TEMPURA_NO_VERIFIED_Q6K")
-                .map(|v| v == "1")
-                .unwrap_or(false)
-            {
+            cu_function_db_verified: if no_verified_q6k {
                 eprintln!(
                     "oxide-gemv-q6k: TEMPURA_NO_VERIFIED_Q6K=1, using the hand-written PTX kpar8_db"
                 );
@@ -759,6 +793,22 @@ impl OxideQ6kGemv {
                 cu_function_db_verified
             },
             cu_function_db_mbar,
+            cu_function_db_batch_verified: if no_verified_q6k {
+                eprintln!(
+                    "oxide-gemv-q6k: TEMPURA_NO_VERIFIED_Q6K=1, using the hand-written PTX db_batch"
+                );
+                None
+            } else {
+                cu_function_db_batch_verified
+            },
+            cu_function_moe_verified: if no_verified_q6k {
+                eprintln!(
+                    "oxide-gemv-q6k: TEMPURA_NO_VERIFIED_Q6K=1, using the hand-written PTX kpar8_moe"
+                );
+                None
+            } else {
+                cu_function_moe_verified
+            },
             cu_sm120_batch_module,
             cu_function_sm120_batch,
             cu_sm120_db_batch_module,
@@ -850,6 +900,70 @@ impl OxideQ6kGemv {
             )));
         }
         let cu_stream = self.stream.cu_stream();
+        // Prefer the Lean-verified kpar8_moe twin (2026-12-03). DIFFERENT
+        // ABI from the PTX entry: Rust slices ({ptr, len} pairs) plus the
+        // n_slots/n_experts bounds params, so this branch builds its own
+        // parameter array. Per-(slot, neuron) bit-identical to the PTX
+        // kernel on valid sel (bench-probe-q6k-batch arm 1b gates the
+        // wiring); the twin additionally CLAMPS a malformed device sel
+        // into [0, n_experts) where the PTX kernel would read OOB.
+        // TEMPURA_NO_VERIFIED_Q6K=1 bisects back to the PTX kernel.
+        if let Some(moe_fn) = self.cu_function_moe_verified {
+            let per_expert = n
+                .checked_mul(k_blocks)
+                .and_then(|v| v.checked_mul(53))
+                .ok_or_else(|| KernelError::InvalidConfig("q6k moe: blob size overflow".into()))?;
+            if per_expert == 0 || blob.size() % per_expert != 0 {
+                return Err(KernelError::InvalidConfig(format!(
+                    "forward_moe_grouped_rows: blob size {} not a multiple of \
+                     n*k_blocks*53 = {per_expert}",
+                    blob.size()
+                )));
+            }
+            let n_experts = blob.size() / per_expert;
+            let out_ptr: u64 = out.device_pointer().cu_deviceptr() + (out_row * 4) as u64;
+            let out_len: u64 = out.size() as u64 - out_row as u64;
+            let sel_ptr: u64 = sel.device_pointer().cu_deviceptr();
+            let sel_len: u64 = sel.size() as u64;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr() + (x_row * 4) as u64;
+            let x_len: u64 = x.size() as u64 - x_row as u64;
+            let wt_ptr: u64 = blob.device_pointer().cu_deviceptr();
+            let wt_len: u64 = blob.size() as u64;
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
+            let xs_u32: u32 = x_row_stride as u32;
+            let os_u32: u32 = out_row_stride as u32;
+            let ns_u32: u32 = n_slots as u32;
+            let ne_u32: u32 = n_experts as u32;
+            let mut params: [*mut c_void; 14] = [
+                &out_ptr as *const _ as *mut c_void,
+                &out_len as *const _ as *mut c_void,
+                &sel_ptr as *const _ as *mut c_void,
+                &sel_len as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &wt_ptr as *const _ as *mut c_void,
+                &wt_len as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
+                &kb_u32 as *const _ as *mut c_void,
+                &xs_u32 as *const _ as *mut c_void,
+                &os_u32 as *const _ as *mut c_void,
+                &ns_u32 as *const _ as *mut c_void,
+                &ne_u32 as *const _ as *mut c_void,
+            ];
+            unsafe {
+                launch_kernel(
+                    moe_fn,
+                    (n_slots as u32, n_u32, 1),
+                    (256, 1, 1),  // 8 warps (kpar8_db structure)
+                    0,            // static smem only (PARTS)
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("q6k moe gemv (verified): {e}")))?;
+            return Ok(());
+        }
         let out_ptr: u64 = out.device_pointer().cu_deviceptr() + (out_row * 4) as u64;
         let sel_ptr: u64 = sel.device_pointer().cu_deviceptr();
         let x_ptr: u64 = x.device_pointer().cu_deviceptr() + (x_row * 4) as u64;
@@ -904,6 +1018,18 @@ impl OxideQ6kGemv {
     /// (oxide module) was loaded.
     pub fn has_mbar_db(&self) -> bool {
         self.cu_function_db_mbar.is_some()
+    }
+
+    /// Returns `true` when the Lean-verified db_batch twin (oxide module)
+    /// was loaded AND not bisected off (TEMPURA_NO_VERIFIED_Q6K=1).
+    pub fn has_verified_db_batch(&self) -> bool {
+        self.cu_function_db_batch_verified.is_some()
+    }
+
+    /// Returns `true` when the Lean-verified kpar8_moe twin (oxide module)
+    /// was loaded AND not bisected off (TEMPURA_NO_VERIFIED_Q6K=1).
+    pub fn has_verified_moe(&self) -> bool {
+        self.cu_function_moe_verified.is_some()
     }
 
     /// FORCED launch of one m=1 db-flavored kernel on explicit tensors --
@@ -1004,6 +1130,226 @@ impl OxideQ6kGemv {
         self.forward_db_forced_d2d(f, x, packed, n, k_blocks, "q6k_gemv_kpar8_db_mbar (forced)")
     }
 
+    /// FORCED launch of one db_batch-flavored kernel (the hand-written
+    /// PTX `q6k_gemv_sm120_kpar8_db_batch` or its Lean-verified oxide
+    /// twin) on explicit tensors -- the probe's arm-1a wiring gate: both
+    /// share the 9-param ABI and are per-row bit-identical by
+    /// construction, so any mismatch vs the per-row refs is a host/ABI
+    /// bug. Allocates + syncs -- probe/bench only.
+    fn forward_db_batch_forced_d2d(
+        &self,
+        f: CUfunction,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        m: usize,
+        n: usize,
+        k_blocks: usize,
+        label: &str,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let out = api::zeros::<f32>(&[m * n])
+            .sync_on(&self.stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let out_ptr: u64 = out.device_pointer().cu_deviceptr();
+        let out_len: u64 = out.size() as u64;
+        let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+        let x_len: u64 = x.size() as u64;
+        let packed_ptr: u64 = packed.device_pointer().cu_deviceptr();
+        let packed_len: u64 = packed.size() as u64;
+        let n_u32 = n as u32;
+        let k_blocks_u32 = k_blocks as u32;
+        let m_u32 = m as u32;
+        let mut params: [*mut c_void; 9] = [
+            &out_ptr      as *const _ as *mut c_void,
+            &out_len      as *const _ as *mut c_void,
+            &x_ptr        as *const _ as *mut c_void,
+            &x_len        as *const _ as *mut c_void,
+            &packed_ptr   as *const _ as *mut c_void,
+            &packed_len   as *const _ as *mut c_void,
+            &n_u32        as *const _ as *mut c_void,
+            &k_blocks_u32 as *const _ as *mut c_void,
+            &m_u32        as *const _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                f,
+                (n as u32, 1, 1),
+                (BLOCK_DIM_KPAR, 1, 1), // 8 warps (kpar8_db structure)
+                0,
+                self.stream.cu_stream(),
+                &mut params,
+            )
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("{label}: {e}")))?;
+        unsafe {
+            self.stream
+                .synchronize()
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        }
+        Ok(Arc::new(out))
+    }
+
+    /// Forced PTX `q6k_gemv_sm120_kpar8_db_batch` launch (probe arm 1a
+    /// reference).
+    pub fn forward_ptx_db_batch_d2d(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        m: usize,
+        n: usize,
+        k_blocks: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let f = self
+            .cu_function_sm120_db_batch
+            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into()))?;
+        self.forward_db_batch_forced_d2d(f, x, packed, m, n, k_blocks, "q6k_gemv_sm120_kpar8_db_batch (forced)")
+    }
+
+    /// Forced Lean-verified db_batch twin launch (probe arm 1a).
+    pub fn forward_verified_db_batch_d2d(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        m: usize,
+        n: usize,
+        k_blocks: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let f = self
+            .cu_function_db_batch_verified
+            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_kpar8_db_batch_verified not loaded".into()))?;
+        self.forward_db_batch_forced_d2d(f, x, packed, m, n, k_blocks, "q6k_gemv_kpar8_db_batch_verified (forced)")
+    }
+
+    /// Forced PTX `q6k_gemv_sm120_kpar8_moe` launch (probe arm 1b
+    /// reference). Allocates + syncs -- probe/bench only.
+    pub fn forward_ptx_moe_d2d(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        blob: &Arc<Tensor<u32>>,
+        sel: &Arc<Tensor<i32>>,
+        n_slots: usize,
+        n: usize,
+        k_blocks: usize,
+        x_row_stride: usize,
+        out_row_stride: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let f = self
+            .cu_kpar_moe
+            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_moe not loaded".into()))?;
+        let out = api::zeros::<f32>(&[n_slots * out_row_stride])
+            .sync_on(&self.stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let out_ptr: u64 = out.device_pointer().cu_deviceptr();
+        let sel_ptr: u64 = sel.device_pointer().cu_deviceptr();
+        let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+        let wt_ptr: u64 = blob.device_pointer().cu_deviceptr();
+        let n_u32: u32 = n as u32;
+        let kb_u32: u32 = k_blocks as u32;
+        let xs_u32: u32 = x_row_stride as u32;
+        let os_u32: u32 = out_row_stride as u32;
+        let mut params: [*mut c_void; 8] = [
+            &out_ptr as *const _ as *mut c_void,
+            &sel_ptr as *const _ as *mut c_void,
+            &x_ptr   as *const _ as *mut c_void,
+            &wt_ptr  as *const _ as *mut c_void,
+            &n_u32   as *const _ as *mut c_void,
+            &kb_u32  as *const _ as *mut c_void,
+            &xs_u32  as *const _ as *mut c_void,
+            &os_u32  as *const _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                f,
+                (n_slots as u32, n_u32, 1),
+                (256, 1, 1),
+                0,
+                self.stream.cu_stream(),
+                &mut params,
+            )
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("q6k_gemv_sm120_kpar8_moe (forced): {e}")))?;
+        unsafe {
+            self.stream
+                .synchronize()
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        }
+        Ok(Arc::new(out))
+    }
+
+    /// Forced Lean-verified kpar8_moe twin launch (probe arm 1b).
+    pub fn forward_verified_moe_d2d(
+        &self,
+        x: &Arc<Tensor<f32>>,
+        blob: &Arc<Tensor<u32>>,
+        sel: &Arc<Tensor<i32>>,
+        n_slots: usize,
+        n: usize,
+        k_blocks: usize,
+        x_row_stride: usize,
+        out_row_stride: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let f = self
+            .cu_function_moe_verified
+            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_kpar8_moe_verified not loaded".into()))?;
+        let per_expert = n * k_blocks * 53;
+        if per_expert == 0 || blob.size() % per_expert != 0 {
+            return Err(KernelError::InvalidConfig(format!(
+                "forward_verified_moe_d2d: blob size {} not a multiple of n*k_blocks*53 = {per_expert}",
+                blob.size()
+            )));
+        }
+        let n_experts = blob.size() / per_expert;
+        let out = api::zeros::<f32>(&[n_slots * out_row_stride])
+            .sync_on(&self.stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let out_ptr: u64 = out.device_pointer().cu_deviceptr();
+        let out_len: u64 = out.size() as u64;
+        let sel_ptr: u64 = sel.device_pointer().cu_deviceptr();
+        let sel_len: u64 = sel.size() as u64;
+        let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+        let x_len: u64 = x.size() as u64;
+        let wt_ptr: u64 = blob.device_pointer().cu_deviceptr();
+        let wt_len: u64 = blob.size() as u64;
+        let n_u32: u32 = n as u32;
+        let kb_u32: u32 = k_blocks as u32;
+        let xs_u32: u32 = x_row_stride as u32;
+        let os_u32: u32 = out_row_stride as u32;
+        let ns_u32: u32 = n_slots as u32;
+        let ne_u32: u32 = n_experts as u32;
+        let mut params: [*mut c_void; 14] = [
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &sel_ptr as *const _ as *mut c_void,
+            &sel_len as *const _ as *mut c_void,
+            &x_ptr   as *const _ as *mut c_void,
+            &x_len   as *const _ as *mut c_void,
+            &wt_ptr  as *const _ as *mut c_void,
+            &wt_len  as *const _ as *mut c_void,
+            &n_u32   as *const _ as *mut c_void,
+            &kb_u32  as *const _ as *mut c_void,
+            &xs_u32  as *const _ as *mut c_void,
+            &os_u32  as *const _ as *mut c_void,
+            &ns_u32  as *const _ as *mut c_void,
+            &ne_u32  as *const _ as *mut c_void,
+        ];
+        unsafe {
+            launch_kernel(
+                f,
+                (n_slots as u32, n_u32, 1),
+                (256, 1, 1),
+                0,
+                self.stream.cu_stream(),
+                &mut params,
+            )
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("q6k_gemv_kpar8_moe_verified (forced): {e}")))?;
+        unsafe {
+            self.stream
+                .synchronize()
+                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        }
+        Ok(Arc::new(out))
+    }
+
     /// Returns `true` when the sm_120 LARGE-m MMA batch kernel
     /// (q6k_mma128_batch_sm120) was loaded. NOTE: this kernel takes Q8_1-
     /// quantized activations (llama.cpp's Q6_K x Q8_K class), NOT raw f32
@@ -1076,9 +1422,17 @@ impl OxideQ6kGemv {
                 out.size()
             )));
         }
-        let db_batch_fn = self
-            .cu_function_sm120_db_batch
-            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into()))?;
+        // Prefer the Lean-verified db_batch twin (same 9-param ABI, grid
+        // (n,1,1) x 256, static smem only) -- per-row bit-identical to the
+        // PTX kernel by construction (bench-probe-q6k-batch arm 1a gates
+        // the wiring under both bisect states). TEMPURA_NO_VERIFIED_Q6K=1
+        // bisects back to the hand-written PTX kernel.
+        let db_batch_fn = match self.cu_function_db_batch_verified {
+            Some(f) => f,
+            None => self
+                .cu_function_sm120_db_batch
+                .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into()))?,
+        };
 
         let out_ptr: u64 = out.device_pointer().cu_deviceptr() as u64 + out_row_bytes as u64;
         let out_len: u64 = out.size() as u64 - (out_row_bytes / 4) as u64;
