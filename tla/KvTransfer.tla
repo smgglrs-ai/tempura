@@ -138,4 +138,30 @@ Liveness ==
 
 Spec == Init /\ [][Next]_vars
 
+(* Liveness model (checked by TLC via KvTransferLiveness.cfg; the safety
+   SPECIFICATION Spec above is unchanged). Weak fairness on the three
+   progress actions:
+     ShipNew      -- the sender eventually ships a not-yet-shipped page
+     DeliverNew   -- the backend eventually delivers a sent-but-not-yet-
+                     absorbed page (arbitrary order, arbitrary batching are
+                     still free choices; only *stalling* is ruled out)
+     RePrefill    -- a failed session eventually re-prefills
+   Fail stays unfair (a permanently failing backend must not be forced to
+   occur); under these assumptions the receiver always reaches a decodable
+   state. *)
+
+ShipAny == \E newPages \in SUBSET Pages : Ship(newPages)
+ShipNew == \E p \in Pages \ sent : Ship({p})
+DeliverAny == \E batch \in SUBSET sent : batch # {} /\ Deliver(batch)
+DeliverNew == \E p \in sent \ arrived : Deliver({p})
+
+FairSpec == Init /\ [][Next]_vars
+    /\ WF_vars(ShipNew)
+    /\ WF_vars(DeliverNew)
+    /\ WF_vars(RePrefill)
+
+LivenessFair ==
+    /\ [] (phase # "Hydrated" /\ failed = FALSE ~> phase = "Hydrated" \/ failed = TRUE)
+    /\ (failed = TRUE ~> phase = "RfPrefilled")
+
 =============================================================================

@@ -178,6 +178,7 @@ MODULES=(
     model
     speculative
     disaggregated
+    net_transfer
     weights
     gguf
     # Struct/loop/monotonicity invariants (beyond Kani)
