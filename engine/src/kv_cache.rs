@@ -947,20 +947,44 @@ pub struct PagedKvCache {
     page_stride: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum HydrateError {
+    #[error("out of KV cache pages")]
+    OutOfPages,
+    #[error("hydrated block shape mismatch")]
+    BadShape,
+}
+
 impl PagedKvCache {
     pub fn new(config: &crate::config::ModelConfig, total_pages: usize, block_size: usize) -> Self {
-        let num_cache_layers = config.num_attention_layers();
-        let page_stride = block_size * config.num_kv_heads * config.head_dim;
-        let k_pages = (0..num_cache_layers)
+        Self::with_dims(
+            config.num_attention_layers(),
+            config.num_kv_heads,
+            config.head_dim,
+            block_size,
+            total_pages,
+            config.max_seq_len,
+        )
+    }
+
+    /// Dimensional constructor (the Kani-friendly core: no ModelConfig).
+    pub fn with_dims(
+        num_layers: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        block_size: usize,
+        total_pages: usize,
+        max_seq_len: usize,
+    ) -> Self {
+        let page_stride = block_size * num_kv_heads * head_dim;
+        let k_pages = (0..num_layers)
             .map(|_| vec![0.0f32; total_pages * page_stride])
             .collect();
-        let v_pages = (0..num_cache_layers)
+        let v_pages = (0..num_layers)
             .map(|_| vec![0.0f32; total_pages * page_stride])
             .collect();
-        let max_blocks = config.max_seq_len.div_ceil(block_size);
-        let block_tables = (0..num_cache_layers)
-            .map(|_| BlockTable::new(max_blocks))
-            .collect();
+        let max_blocks = max_seq_len.div_ceil(block_size);
+        let block_tables = (0..num_layers).map(|_| BlockTable::new(max_blocks)).collect();
 
         Self {
             k_pages,
@@ -968,12 +992,28 @@ impl PagedKvCache {
             block_tables,
             allocator: PageAllocator::new(total_pages),
             seq_len: 0,
-            num_layers: num_cache_layers,
-            num_kv_heads: config.num_kv_heads,
-            head_dim: config.head_dim,
+            num_layers,
+            num_kv_heads,
+            head_dim,
             block_size,
             page_stride,
         }
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    pub fn num_kv_heads(&self) -> usize {
+        self.num_kv_heads
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    pub fn page_stride(&self) -> usize {
+        self.page_stride
     }
 
     pub fn block_size(&self) -> usize {
@@ -1017,6 +1057,36 @@ impl PagedKvCache {
 
     pub fn advance(&mut self, num_tokens: usize) {
         self.seq_len += num_tokens;
+    }
+
+    /// Land one transferred logical block: allocate a fresh physical page,
+    /// copy its K/V rows, set the block-table entry. Blocks may land in ANY
+    /// order — the block table is the out-of-order absorption point — and
+    /// each distinct logical block must land exactly once (the caller's
+    /// assembler dedups; a repeat call would orphan the previously allocated
+    /// physical page).
+    pub fn hydrate_block(
+        &mut self,
+        layer: usize,
+        logical_block: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), HydrateError> {
+        let stride = self.num_kv_heads * self.head_dim;
+        if layer >= self.num_layers
+            || logical_block >= self.block_tables[layer].max_blocks()
+            || k.len() != v.len()
+            || k.len() % stride != 0
+            || k.len() > self.page_stride
+        {
+            return Err(HydrateError::BadShape);
+        }
+        let phys = self.allocator.allocate().ok_or(HydrateError::OutOfPages)?;
+        let base = phys * self.page_stride;
+        self.k_pages[layer][base..base + k.len()].copy_from_slice(k);
+        self.v_pages[layer][base..base + v.len()].copy_from_slice(v);
+        self.block_tables[layer].set_block(logical_block, phys);
+        Ok(())
     }
 
     pub fn reset(&mut self) {

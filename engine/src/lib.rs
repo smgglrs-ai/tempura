@@ -39,8 +39,8 @@ pub use config::{ConfigError, ModelConfig, QuantConfig, QuantFormat};
 #[cfg(feature = "cutile")]
 pub use cutile_gpu_forward::CutileGpuModel;
 pub use kv_cache::{
-    BlockTable, Fp8PagedKvCache, KvCache, KvCachePool, PageAllocator, PagedKvCache, PoolError,
-    PrefixCacheTable, PrefixMatch, SharedPrefixCache, DEFAULT_BLOCK_SIZE,
+    BlockTable, Fp8PagedKvCache, HydrateError, KvCache, KvCachePool, PageAllocator, PagedKvCache,
+    PoolError, PrefixCacheTable, PrefixMatch, SharedPrefixCache, DEFAULT_BLOCK_SIZE,
 };
 #[cfg(feature = "cutile")]
 pub use model::CutileInferenceWrapper;

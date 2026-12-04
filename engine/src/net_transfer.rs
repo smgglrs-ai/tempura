@@ -236,6 +236,10 @@ impl PageAssembler {
         &self.header
     }
 
+    pub fn into_header(self) -> SessionHeader {
+        self.header
+    }
+
     pub fn duplicates_seen(&self) -> usize {
         self.duplicates
     }
@@ -525,6 +529,238 @@ pub fn header_from_session(transfer: &SessionTransfer, block_size: usize) -> Ses
     }
 }
 
+// -- Paged-cache transfer (the production p24 shape) -------------------------
+//
+// The wire format is unchanged: PageId {layer, block} maps naturally to
+// (layer, logical block index) and the page payload is the physical page's
+// K and V rows for that logical block. The last logical block is trimmed to
+// its valid tokens exactly like the contiguous path.
+
+use crate::kv_cache::PagedKvCache;
+
+pub fn header_from_paged(
+    cache: &PagedKvCache,
+    position: usize,
+    seed: u64,
+    last_logits: Vec<f32>,
+) -> SessionHeader {
+    SessionHeader {
+        position: position as u64,
+        seed,
+        seq_len: cache.seq_len as u64,
+        num_layers: cache.num_layers() as u32,
+        num_kv_heads: cache.num_kv_heads() as u32,
+        head_dim: cache.head_dim() as u32,
+        block_size: cache.block_size() as u32,
+        last_logits,
+    }
+}
+
+pub fn paged_to_pages(cache: &PagedKvCache) -> Vec<ShippedPage> {
+    let stride = cache.num_kv_heads() * cache.head_dim();
+    let mut pages = Vec::new();
+    for layer in 0..cache.num_layers() {
+        let bt = cache.block_table(layer);
+        for block in 0..bt.num_blocks() {
+            let phys = bt.get_block(block).expect("num_blocks bounds set blocks");
+            let base = phys * cache.page_stride();
+            let valid = (cache.seq_len - block * cache.block_size()).min(cache.block_size());
+            pages.push(ShippedPage {
+                id: PageId {
+                    layer: layer as u32,
+                    block: block as u32,
+                },
+                valid_tokens: valid as u32,
+                k: cache.k_pages(layer)[base..base + valid * stride].to_vec(),
+                v: cache.v_pages(layer)[base..base + valid * stride].to_vec(),
+            });
+        }
+    }
+    pages
+}
+
+/// A hydrated paged session: the paged cache plus the control-plane state.
+pub struct PagedSession {
+    pub cache: PagedKvCache,
+    pub position: usize,
+    pub seed: u64,
+    pub last_logits: Vec<f32>,
+}
+
+impl PagedSession {
+    /// Materialize the paged cache into the contiguous transfer shape (the
+    /// CPU decode worker consumes `SessionTransfer`).
+    pub fn into_transfer(self) -> SessionTransfer {
+        let n_layers = self.cache.num_layers();
+        let seq = self.cache.seq_len;
+        let k_data = (0..n_layers).map(|l| self.cache.k_contiguous(l, seq)).collect();
+        let v_data = (0..n_layers).map(|l| self.cache.v_contiguous(l, seq)).collect();
+        SessionTransfer {
+            cache: crate::kv_cache::KvCacheTransfer {
+                k_data,
+                v_data,
+                seq_len: seq,
+                num_layers: n_layers,
+                num_kv_heads: self.cache.num_kv_heads(),
+                head_dim: self.cache.head_dim(),
+            },
+            position: self.position,
+            seed: self.seed,
+            last_logits: self.last_logits,
+        }
+    }
+}
+
+/// Paged twin of [`PageAssembler`]: same conservation invariants (no
+/// double-count, hydrated ⟺ all expected distinct pages, foreign pages
+/// rejected), but each accepted page immediately lands in a fresh
+/// [`PagedKvCache`] physical page and sets its block-table entry — the block
+/// table IS the out-of-order absorption point. Conservation adds one page:
+/// `cache.allocator().in_use() == arrived_pages()` at all times.
+pub struct PagedPageAssembler {
+    assembler: PageAssembler,
+    cache: PagedKvCache,
+}
+
+impl PagedPageAssembler {
+    pub fn new(
+        header: SessionHeader,
+        total_pages: usize,
+        max_seq_len: usize,
+    ) -> Result<Self, TransferError> {
+        if header.block_size == 0
+            || header.seq_len > max_seq_len as u64
+            || header.expected_pages() > total_pages
+        {
+            return Err(TransferError::BadHeader);
+        }
+        let cache = PagedKvCache::with_dims(
+            header.num_layers as usize,
+            header.num_kv_heads as usize,
+            header.head_dim as usize,
+            header.block_size as usize,
+            total_pages,
+            max_seq_len,
+        );
+        Ok(Self {
+            assembler: PageAssembler::new(header),
+            cache,
+        })
+    }
+
+    pub fn insert(&mut self, page: ShippedPage) -> Result<bool, TransferError> {
+        let is_new = self.assembler.insert(page.clone())?;
+        if is_new {
+            let stride = self.cache.num_kv_heads() * self.cache.head_dim();
+            self.cache
+                .hydrate_block(
+                    page.id.layer as usize,
+                    page.id.block as usize,
+                    &page.k,
+                    &page.v,
+                )
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            debug_assert_eq!(page.valid_tokens as usize * stride, page.k.len());
+        }
+        Ok(is_new)
+    }
+
+    pub fn arrived_pages(&self) -> usize {
+        self.assembler.arrived_pages()
+    }
+
+    pub fn hydrated(&self) -> bool {
+        self.assembler.hydrated()
+    }
+
+    pub fn into_paged(self) -> Result<PagedSession, TransferError> {
+        if !self.hydrated() {
+            return Err(TransferError::Backend(format!(
+                "session not hydrated: {}/{} pages",
+                self.arrived_pages(),
+                self.assembler.header().expected_pages()
+            )));
+        }
+        let h = self.assembler.into_header();
+        let mut cache = self.cache;
+        cache.advance(h.seq_len as usize);
+        Ok(PagedSession {
+            cache,
+            position: h.position as usize,
+            seed: h.seed,
+            last_logits: h.last_logits,
+        })
+    }
+}
+
+/// Receiver-side driver over any endpoint for the paged path.
+pub struct PagedSessionReceiver {
+    pub endpoint: Box<dyn TransferEndpoint>,
+    assembler: Option<PagedPageAssembler>,
+    total_pages: usize,
+    max_seq_len: usize,
+}
+
+impl PagedSessionReceiver {
+    pub fn new(
+        endpoint: Box<dyn TransferEndpoint>,
+        total_pages: usize,
+        max_seq_len: usize,
+    ) -> Self {
+        Self {
+            endpoint,
+            assembler: None,
+            total_pages,
+            max_seq_len,
+        }
+    }
+
+    pub fn step(&mut self) -> Result<ReceiverState, TransferError> {
+        let events = self.endpoint.poll()?;
+        for ev in events {
+            match ev {
+                Arrived::Header(h) => {
+                    if self.assembler.is_none() {
+                        self.assembler =
+                            Some(PagedPageAssembler::new(h, self.total_pages, self.max_seq_len)?);
+                    }
+                }
+                Arrived::Page(p) => {
+                    if let Some(asm) = self.assembler.as_mut() {
+                        asm.insert(p)?;
+                    } else {
+                        return Err(TransferError::UnexpectedPage { id: p.id });
+                    }
+                }
+            }
+        }
+        Ok(self.state())
+    }
+
+    pub fn state(&self) -> ReceiverState {
+        match &self.assembler {
+            None => ReceiverState::AwaitingHeader,
+            Some(asm) => {
+                if asm.hydrated() {
+                    ReceiverState::Hydrated
+                } else {
+                    ReceiverState::Receiving {
+                        arrived: asm.arrived_pages(),
+                        expected: asm.assembler.header().expected_pages(),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn into_paged(self) -> Result<PagedSession, TransferError> {
+        self.assembler
+            .ok_or(TransferError::BadHeader)?
+            .into_paged()
+    }
+}
+
+
 use vstd::prelude::*;
 
 verus! {
@@ -671,6 +907,78 @@ mod kani_proofs {
             assert_eq!(session.cache.k_data[layer].len(), blocks * 4 * stride);
         }
     }
+
+    #[kani::proof]
+    #[kani::unwind(64)]
+    fn paged_assembler_absorbs_any_arrival_order() {
+        let num_layers: usize = kani::any();
+        let blocks: usize = kani::any();
+        let total_pages: usize = 64;
+        let max_seq_len: usize = 64;
+        kani::assume(num_layers >= 1 && num_layers <= 3);
+        kani::assume(blocks >= 1 && blocks <= 3);
+        let expected = num_layers * blocks;
+        let header = SessionHeader {
+            position: 8,
+            seed: 1,
+            seq_len: (blocks * 4) as u64,
+            num_layers: num_layers as u32,
+            num_kv_heads: 1,
+            head_dim: 1,
+            block_size: 4,
+            last_logits: vec![0.0; 2],
+        };
+        let mut asm =
+            PagedPageAssembler::new(header.clone(), total_pages, max_seq_len).unwrap();
+        let stride = 4usize;
+        let mk = |layer: usize, block: usize| ShippedPage {
+            id: PageId {
+                layer: layer as u32,
+                block: block as u32,
+            },
+            valid_tokens: 4,
+            k: vec![(layer * 10 + block) as f32; stride],
+            v: vec![-((layer * 10 + block) as f32); stride],
+        };
+        let order: Vec<usize> = (0..expected).collect();
+        let mut perm = order.clone();
+        for i in 0..perm.len() {
+            let j: usize = kani::any();
+            kani::assume(j < perm.len());
+            perm.swap(i, j);
+        }
+        for &idx in &perm {
+            let layer = idx / blocks;
+            let block = idx % blocks;
+            let r = asm.insert(mk(layer, block)).unwrap();
+            assert!(r);
+            // conservation: every landed page owns exactly one physical page
+            assert!(asm.cache.allocator().in_use() == asm.arrived_pages());
+        }
+        assert!(asm.hydrated());
+        assert!(asm.cache.allocator().in_use() == expected);
+        // duplicates must not allocate or un-hydrate
+        for &idx in &perm {
+            let layer = idx / blocks;
+            let block = idx % blocks;
+            let r = asm.insert(mk(layer, block)).unwrap();
+            assert!(!r);
+            assert!(asm.cache.allocator().in_use() == expected);
+        }
+        let session = asm.into_paged().unwrap();
+        assert_eq!(session.cache.seq_len, blocks * 4);
+        assert_eq!(session.position, 8);
+        for layer in 0..num_layers {
+            assert_eq!(session.cache.block_table(layer).num_blocks(), blocks);
+            let k = session.cache.k_contiguous(layer, blocks * 4);
+            for block in 0..blocks {
+                let want = (layer * 10 + block) as f32;
+                for t in 0..4 {
+                    assert!(k[block * 4 + t] == want);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -795,5 +1103,91 @@ mod tests {
             v: vec![0.0; 48],
         };
         assert!(matches!(asm.insert(short), Err(TransferError::BadPage)));
+    }
+
+    fn demo_paged_cache() -> crate::kv_cache::PagedKvCache {
+        use crate::kv_cache::PagedKvCache;
+        // 2 layers, 3 kv heads, head_dim 4, block 4, seq 10 (3 blocks, last partial)
+        let mut cache = PagedKvCache::with_dims(2, 3, 4, 4, 32, 64);
+        let stride = 3 * 4;
+        for layer in 0..2 {
+            let k: Vec<f32> = (0..10 * stride).map(|i| (i + layer * 100) as f32).collect();
+            let v: Vec<f32> = (0..10 * stride).map(|i| -((i + layer * 100) as f32)).collect();
+            cache.append_kv(layer, &k, &v, 10);
+        }
+        cache.advance(10);
+        cache
+    }
+
+    #[test]
+    fn paged_roundtrip_out_of_order_with_duplicates() {
+        let cache = demo_paged_cache();
+        let header = header_from_paged(&cache, 10, 7, vec![0.25, -0.5, 1.5]);
+        assert_eq!(header.blocks_per_layer(), 3);
+        let pages = paged_to_pages(&cache);
+        assert_eq!(pages.len(), 6);
+        // last logical block is partial (10 = 4+4+2)
+        assert_eq!(pages[2].valid_tokens, 2);
+        assert_eq!(pages[2].k.len(), 2 * 12);
+
+        let mut pair = LoopbackPair::new();
+        let mut rx = PagedSessionReceiver::new(Box::new(pair.b), 32, 64);
+        let mut tx = pair.a;
+        tx.send_header(&header).unwrap();
+        let mut shuffled: Vec<_> = pages.clone();
+        shuffled.reverse();
+        tx.send_pages(shuffled).unwrap();
+        tx.send_pages(vec![pages[0].clone()]).unwrap();
+
+        loop {
+            let state = rx.step().unwrap();
+            if state == ReceiverState::Hydrated {
+                break;
+            }
+        }
+        let hydrated = rx.into_paged().unwrap();
+        assert_eq!(hydrated.position, 10);
+        assert_eq!(hydrated.seed, 7);
+        assert_eq!(hydrated.last_logits, vec![0.25, -0.5, 1.5]);
+        assert_eq!(hydrated.cache.seq_len, 10);
+        assert_eq!(hydrated.cache.allocator().in_use(), 6);
+        for layer in 0..2 {
+            assert_eq!(hydrated.cache.block_table(layer).num_blocks(), 3);
+            assert_eq!(
+                hydrated.cache.k_contiguous(layer, 10),
+                cache.k_contiguous(layer, 10)
+            );
+            assert_eq!(
+                hydrated.cache.v_contiguous(layer, 10),
+                cache.v_contiguous(layer, 10)
+            );
+        }
+        // materialization back to the contiguous shape matches the source rows
+        let transfer = hydrated.into_transfer();
+        assert_eq!(transfer.cache.k_data[0], cache.k_contiguous(0, 10));
+        assert_eq!(transfer.cache.v_data[1], cache.v_contiguous(1, 10));
+    }
+
+    #[test]
+    fn paged_assembler_rejects_foreign_and_undersized_pool() {
+        let cache = demo_paged_cache();
+        let header = header_from_paged(&cache, 10, 7, vec![]);
+        // 6 expected pages > 4 total
+        assert!(matches!(
+            PagedPageAssembler::new(header.clone(), 4, 64),
+            Err(TransferError::BadHeader)
+        ));
+        let mut asm = PagedPageAssembler::new(header, 32, 64).unwrap();
+        let foreign = ShippedPage {
+            id: PageId { layer: 9, block: 0 },
+            valid_tokens: 4,
+            k: vec![0.0; 48],
+            v: vec![0.0; 48],
+        };
+        assert!(matches!(
+            asm.insert(foreign),
+            Err(TransferError::UnexpectedPage { .. })
+        ));
+        assert_eq!(asm.cache.allocator().in_use(), 0);
     }
 }
