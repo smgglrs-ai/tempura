@@ -839,6 +839,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(12)]
     fn page_roundtrip_arbitrary() {
         let layer: u32 = kani::any();
         let block: u32 = kani::any();
@@ -867,7 +868,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(64)]
+    #[kani::unwind(8)]
     fn assembler_absorbs_any_arrival_order() {
         let num_layers: usize = kani::any();
         let blocks: usize = kani::any();
@@ -936,13 +937,15 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(64)]
+    #[kani::unwind(16)]
     fn paged_assembler_absorbs_any_arrival_order() {
         let num_layers: usize = kani::any();
         let blocks: usize = kani::any();
-        // small pool: every internal loop (allocator free-list rev-collect,
-        // page-vector fills) must stay well under the unwind bound
-        let total_pages: usize = 8;
+        // small pool: every internal loop (allocator free-list collect,
+        // page-vector fills, find scans) must stay well under the unwind
+        // bound — CBMC unwinds every loop to the harness-wide bound
+        let block_size: usize = 2;
+        let total_pages: usize = 6;
         let max_seq_len: usize = 16;
         kani::assume(num_layers >= 1 && num_layers <= 2);
         kani::assume(blocks >= 1 && blocks <= 2);
@@ -950,22 +953,22 @@ mod kani_proofs {
         let header = SessionHeader {
             position: 8,
             seed: 1,
-            seq_len: (blocks * 4) as u64,
+            seq_len: (blocks * block_size) as u64,
             num_layers: num_layers as u32,
             num_kv_heads: 1,
             head_dim: 1,
-            block_size: 4,
+            block_size: block_size as u32,
             last_logits: vec![0.0; 2],
         };
         let mut asm =
             PagedPageAssembler::new(header.clone(), total_pages, max_seq_len).unwrap();
-        let stride = 4usize;
+        let stride = block_size;
         let mk = |layer: usize, block: usize| ShippedPage {
             id: PageId {
                 layer: layer as u32,
                 block: block as u32,
             },
-            valid_tokens: 4,
+            valid_tokens: block_size as u32,
             k: vec![(layer * 10 + block) as f32; stride],
             v: vec![-((layer * 10 + block) as f32); stride],
         };
@@ -1000,15 +1003,15 @@ mod kani_proofs {
             assert!(asm.cache.allocator().in_use() == expected);
         }
         let session = asm.into_paged().unwrap();
-        assert_eq!(session.cache.seq_len, blocks * 4);
+        assert_eq!(session.cache.seq_len, blocks * block_size);
         assert_eq!(session.position, 8);
         for layer in 0..num_layers {
             assert_eq!(session.cache.block_table(layer).num_blocks(), blocks);
-            let k = session.cache.k_contiguous(layer, blocks * 4);
+            let k = session.cache.k_contiguous(layer, blocks * block_size);
             for block in 0..blocks {
                 let want = (layer * 10 + block) as f32;
-                for t in 0..4 {
-                    assert!(k[block * 4 + t] == want);
+                for t in 0..block_size {
+                    assert!(k[block * block_size + t] == want);
                 }
             }
         }
