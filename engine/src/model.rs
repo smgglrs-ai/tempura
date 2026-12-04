@@ -12415,7 +12415,12 @@ impl CutileInferenceWrapper {
                 // CPU during GPU inference (token embedding lookup).
                 if let Some(ref mut qw) = self.model.quantized_weights {
                     let rss_before = crate::model::current_rss_mb();
-                    if self.model.config.layer_kinds.is_some() {
+                    if self.model.config.qwen4.is_some() {
+                        // Qwen4 stage 1: host-bridged -- every tensor stays
+                        // CPU/mmap-resident (the norms/small tensors, the
+                        // PLE table gather and the CPU qmm fallback all
+                        // read qw directly).
+                    } else if self.model.config.layer_kinds.is_some() {
                         // Hybrid: only the FFN + lm_head tensors were
                         // uploaded -- free exactly those; the host-bridged
                         // attention (self_attn) and GDN (ssm) weights, every
@@ -12938,6 +12943,23 @@ impl InferenceModel for CutileInferenceWrapper {
         // FFN + lm_head on the GPU; the GPU KV pool carries the attention
         // layers, the DeltaNet state lives in the model's GDN state.
         if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
+            // Qwen4 (qwen4exp): stage-1 GPU path -- every projection GEMM
+            // on the device (host-bridged), the layer loop/state on the
+            // CPU reference. TEMPURA_NO_Q4_GPU=1 bisects to the CPU
+            // forward (the ppl-cross-check vehicle).
+            if self.model.config.qwen4.is_some() {
+                if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1") {
+                    return self.model.forward(session, token_ids);
+                }
+                return crate::qwen4::forward_qwen4_on_gpu(
+                    gm,
+                    qw,
+                    &self.model.config,
+                    self.model.config.qwen4.as_ref().unwrap(),
+                    session,
+                    token_ids,
+                );
+            }
             if gm.is_hybrid() {
                 let mut kv = self
                     .gpu_kv_cache
@@ -12997,6 +13019,22 @@ impl InferenceModel for CutileInferenceWrapper {
     ) -> Option<Vec<f32>> {
         let gm = self.gpu_model.as_ref()?;
         let qw = self.model.quantized_weights.as_ref()?;
+        // Qwen4 (qwen4exp): stage-1 GPU path (host-bridged GEMMs, the
+        // CPU layer loop/state; the passed `kv` run is unused -- the QSA
+        // K/V live in the session cache). TEMPURA_NO_Q4_GPU=1 bisects.
+        if self.model.config.qwen4.is_some() {
+            if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1") {
+                return Some(self.model.forward(session, token_ids));
+            }
+            return Some(crate::qwen4::forward_qwen4_on_gpu(
+                gm,
+                qw,
+                &self.model.config,
+                self.model.config.qwen4.as_ref().unwrap(),
+                session,
+                token_ids,
+            ));
+        }
         if gm.is_hybrid() {
             // Hybrid: the GPU KV pool (self.gpu_kv_cache) carries the
             // attention layers; the passed `kv` run is unused.
@@ -13177,6 +13215,37 @@ impl InferenceModel for CutileInferenceWrapper {
         // Hybrid (v1): route through forward_hybrid and argmax on the host
         // (the GPU greedy-argmax kernel is part of the graph-era decode path).
         if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
+            // Qwen4 (qwen4exp): stage-1 GPU path (host-bridged GEMMs);
+            // greedy argmax on the host logits row.
+            if self.model.config.qwen4.is_some() {
+                if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1") {
+                    return Some(
+                        self.model
+                            .forward(session, token_ids)
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                            .unwrap()
+                            .0 as u32,
+                    );
+                }
+                let logits = crate::qwen4::forward_qwen4_on_gpu(
+                    gm,
+                    qw,
+                    &self.model.config,
+                    self.model.config.qwen4.as_ref().unwrap(),
+                    session,
+                    token_ids,
+                );
+                return Some(
+                    logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                        .unwrap()
+                        .0 as u32,
+                );
+            }
             if gm.is_hybrid() {
                 let mut kv = self
                     .gpu_kv_cache
@@ -13392,6 +13461,11 @@ impl CutileInferenceWrapper {
         let gm = self.gpu_model.as_ref()?;
         let qw = self.model.quantized_weights.as_ref()?;
         if !gm.is_hybrid() || token_ids.len() != 1 {
+            return None;
+        }
+        // Qwen4 v1: single-session eager only (the qwen35-shaped hybrid
+        // batch machinery does not carry the qwen4 layer loop).
+        if self.model.config.qwen4.is_some() {
             return None;
         }
         let mut kv = self
@@ -14138,6 +14212,275 @@ mod tests {
             max_diff_d <= 1e-3,
             "gemma-4 GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
         );
+    }
+
+    fn qwen4_tiny_config() -> ModelConfig {
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.hidden_size = 128;
+        cfg.num_attention_heads = 8; // QSA query heads
+        cfg.num_kv_heads = 4; // QSA kv heads (also the GDN head fallback)
+        cfg.head_dim = 32;
+        cfg.num_layers = 5;
+        cfg.vocab_size = 256;
+        cfg.max_seq_len = 256;
+        cfg.intermediate_size = 128; // MoE expert width (dense fallback)
+        cfg.layer_norm_eps = 1e-5;
+        cfg.rope_theta = 10000.0;
+        cfg.rope_dim = Some(32);
+        cfg.n_experts = 4;
+        cfg.n_experts_used = 2;
+        cfg.layer_kinds = Some(vec![
+            crate::config::LayerKind::DeltaNet,
+            crate::config::LayerKind::DeltaNet,
+            crate::config::LayerKind::Attention,
+            crate::config::LayerKind::DeltaNet,
+            crate::config::LayerKind::DeltaNet,
+        ]);
+        cfg.deltanet_num_heads = Some(8);
+        cfg.deltanet_head_dim = Some(32);
+        cfg.qwen4 = Some(crate::config::Qwen4Extras {
+            hc: 4,
+            hc_low_rank: 64,
+            indexer_n_heads: 2,
+            indexer_head_dim: 32,
+            indexer_top_k: 8,
+            kpool: 2,
+            gdn_sigmoid_z: true,
+            rope_sections: [2, 2, 1, 0],
+            mtp_layers: 0,
+            ple: Some(crate::config::Qwen4Ple {
+                layer: 1,
+                ngram_size: 3,
+                heads_per_ngram: 2,
+                conv_kernel: 3,
+                eos_token: 5,
+                image_token: None,
+                head_dim: 32,
+                n_heads: 4,
+                multipliers: vec![1_000_003, 1_000_033, 1_000_037],
+                head_offsets: vec![0, 32, 64, 128],
+                head_vocab_sizes: vec![32, 32, 64, 64],
+            }),
+        });
+        cfg
+    }
+
+    fn qwen4_random_weights(cfg: &ModelConfig, seed: u64) -> crate::weights::QuantizedWeights {
+        use rand::{Rng, SeedableRng};
+        let q4 = cfg.qwen4.as_ref().unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut t: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
+        let h = cfg.hidden_size;
+        let hc = q4.hc;
+        let hc_dim = h * hc;
+        let lr = q4.hc_low_rank;
+        let dn_heads = cfg.deltanet_num_heads.unwrap();
+        let dn_hd = cfg.deltanet_head_dim.unwrap();
+        let dn_dim = dn_heads * dn_hd;
+        let key_dim = dn_dim; // qkvz: 2*key_dim + dn_dim rows + dn_dim z rows
+        let conv_dim = 2 * key_dim + dn_dim;
+        let kern = 4usize;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let idx_dim = q4.indexer_head_dim;
+        let e_inter = cfg.intermediate_size;
+        let n_experts = cfg.n_experts;
+        let fill = |rng: &mut rand::rngs::StdRng, n: usize| -> Vec<f32> {
+            (0..n).map(|_| rng.random::<f32>() - 0.5).collect()
+        };
+        let embed = fill(&mut rng, cfg.vocab_size * h);
+        t.insert("model.embed_tokens.weight".into(), embed.clone());
+        t.insert("lm_head.weight".into(), embed);
+        // PLE shared table (f32 arm of the row gather)
+        if let Some(ple) = &q4.ple {
+            let rows: u64 = ple
+                .head_offsets
+                .iter()
+                .zip(&ple.head_vocab_sizes)
+                .map(|(o, s)| o + s)
+                .max()
+                .unwrap_or(0);
+            t.insert(
+                "model.per_layer_token_embd.weight".into(),
+                fill(&mut rng, rows as usize * ple.head_dim),
+            );
+        }
+        for l in 0..cfg.num_layers {
+            let p = format!("model.layers.{l}");
+            for side in ["hc_attn", "hc_ffn"] {
+                t.insert(format!("{p}.{side}_norm.weight"), fill(&mut rng, hc * h));
+                t.insert(
+                    format!("{p}.{side}_down_inject.weight"),
+                    fill(&mut rng, (lr + hc) * hc_dim),
+                );
+                t.insert(format!("{p}.{side}_up.weight"), fill(&mut rng, hc_dim * lr));
+            }
+            match cfg.layer_kinds.as_ref().unwrap()[l] {
+                crate::config::LayerKind::DeltaNet => {
+                    t.insert(
+                        format!("{p}.ssm.qkvz_proj.weight"),
+                        fill(&mut rng, (3 * dn_dim + dn_dim) * h),
+                    );
+                    t.insert(
+                        format!("{p}.ssm.beta_alpha.weight"),
+                        fill(&mut rng, 2 * dn_heads * h),
+                    );
+                    t.insert(format!("{p}.ssm.A_log"), fill(&mut rng, dn_heads));
+                    t.insert(format!("{p}.ssm.dt_proj.bias"), fill(&mut rng, dn_heads));
+                    t.insert(
+                        format!("{p}.ssm.conv1d.weight"),
+                        fill(&mut rng, conv_dim * kern),
+                    );
+                    t.insert(format!("{p}.ssm.conv1d.bias"), fill(&mut rng, conv_dim));
+                    t.insert(format!("{p}.ssm.norm.weight"), fill(&mut rng, dn_hd));
+                    t.insert(format!("{p}.ssm.out_proj.weight"), fill(&mut rng, h * dn_dim));
+                }
+                crate::config::LayerKind::Attention => {
+                    t.insert(format!("{p}.self_attn.q_proj.weight"), fill(&mut rng, 2 * q_dim * h));
+                    t.insert(format!("{p}.self_attn.k_proj.weight"), fill(&mut rng, kv_dim * h));
+                    t.insert(format!("{p}.self_attn.v_proj.weight"), fill(&mut rng, kv_dim * h));
+                    t.insert(format!("{p}.self_attn.o_proj.weight"), fill(&mut rng, h * q_dim));
+                    t.insert(format!("{p}.self_attn.q_norm.weight"), fill(&mut rng, cfg.head_dim));
+                    t.insert(format!("{p}.self_attn.k_norm.weight"), fill(&mut rng, cfg.head_dim));
+                    t.insert(
+                        format!("{p}.self_attn.indexer_k_proj.weight"),
+                        fill(&mut rng, idx_dim * h),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.indexer_q_proj.weight"),
+                        fill(&mut rng, q4.indexer_n_heads * idx_dim * h),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.indexer_q_norm.weight"),
+                        fill(&mut rng, idx_dim),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.indexer_k_norm.weight"),
+                        fill(&mut rng, idx_dim),
+                    );
+                }
+            }
+            // MoE on every layer (the qwen4exp shape) + shared expert
+            t.insert(format!("{p}.mlp.gate.weight"), fill(&mut rng, n_experts * h));
+            for e in 0..n_experts {
+                t.insert(format!("{p}.mlp.experts.{e}.gate_proj.weight"), fill(&mut rng, e_inter * h));
+                t.insert(format!("{p}.mlp.experts.{e}.up_proj.weight"), fill(&mut rng, e_inter * h));
+                t.insert(format!("{p}.mlp.experts.{e}.down_proj.weight"), fill(&mut rng, h * e_inter));
+            }
+            t.insert(format!("{p}.mlp.shared_experts.gate_proj.weight"), fill(&mut rng, e_inter * h));
+            t.insert(format!("{p}.mlp.shared_experts.up_proj.weight"), fill(&mut rng, e_inter * h));
+            t.insert(format!("{p}.mlp.shared_experts.down_proj.weight"), fill(&mut rng, h * e_inter));
+            t.insert(format!("{p}.mlp.gate_inp_shexp.weight"), fill(&mut rng, h));
+            if let Some(ple) = &q4.ple {
+                if ple.layer == l {
+                    t.insert(format!("{p}.ple.key.weight"), fill(&mut rng, hc_dim * h));
+                    t.insert(format!("{p}.ple.value.weight"), fill(&mut rng, h * h));
+                    t.insert(format!("{p}.ple.norm_key.weight"), fill(&mut rng, hc * h));
+                    t.insert(format!("{p}.ple.norm_query.weight"), fill(&mut rng, hc * h));
+                    t.insert(format!("{p}.ple.norm_conv.weight"), fill(&mut rng, hc * h));
+                    t.insert(
+                        format!("{p}.ple.conv1d.weight"),
+                        fill(&mut rng, hc_dim * ple.conv_kernel),
+                    );
+                }
+            }
+        }
+        t.insert("model.hc_head_norm.weight".into(), fill(&mut rng, hc * h));
+        t.insert("model.hc_head_down.weight".into(), fill(&mut rng, lr * hc_dim));
+        t.insert("model.hc_head_up.weight".into(), fill(&mut rng, hc_dim * lr));
+        crate::weights::QuantizedWeights::new_typed(std::collections::HashMap::new(), t)
+    }
+
+    #[test]
+    fn test_qwen4_forward_deterministic_and_shaped() {
+        let cfg = qwen4_tiny_config();
+        let qw = qwen4_random_weights(&cfg, 7);
+        let prompt: Vec<u32> = (0..12).collect();
+        let mut s1 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 2);
+        let fwd = |s: &mut InferenceSession| {
+            crate::qwen4::forward_qwen4(
+                &qw,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                s,
+                &prompt,
+            )
+        };
+        let l1 = fwd(&mut s1);
+        let l2 = fwd(&mut s2);
+        assert_eq!(l1.len(), cfg.vocab_size);
+        assert!(l1.iter().all(|v| v.is_finite()), "no NaN/Inf logits");
+        assert_eq!(l1, l2, "bit-deterministic across sessions");
+        assert_eq!(s1.position, 12);
+        // decode continuation (state threading: conv history, PLE n-gram,
+        // QSA indexer caches)
+        let l3 = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut s1, &[5]);
+        assert_eq!(l3.len(), cfg.vocab_size);
+        assert!(l3.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_gpu_forward_matches_cpu() {
+        // Stage-1 GPU path (every projection GEMM through
+        // qwen4_gpu_qmm, f32 weights): must reproduce the CPU reference
+        // on the tiny config -- the divergence ladder for the real-model
+        // gate. Exercised mechanisms: HC mixers, sigmoid-z GDN, QSA
+        // (indexer + selection + gated attention), softmax-topk MoE +
+        // sigmoid shared expert, PLE (hash gather + gated residual +
+        // dilated conv), IMROPE, the head mixer + lm_head.
+        let cfg = qwen4_tiny_config();
+        let prompt: Vec<u32> = (0..12).collect();
+
+        let qw_cpu = qwen4_random_weights(&cfg, 11);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_random_weights(&cfg, 11));
+        assert!(
+            wrapper.gpu_model.is_some(),
+            "GPU model upload failed (see stderr)"
+        );
+        let mut s_gpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let gpu_logits = wrapper.forward(&mut s_gpu, &prompt);
+
+        assert_eq!(gpu_logits.len(), cfg.vocab_size);
+        assert!(
+            gpu_logits.iter().all(|v| v.is_finite()),
+            "GPU logits contain NaN/Inf"
+        );
+        let cmp = |cpu: &[f32], gpu: &[f32], tag: &str| {
+            let max_diff = cpu
+                .iter()
+                .zip(gpu.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("[q4-gpu-test] {tag} logits max |cpu-gpu| = {max_diff:.3e}");
+            assert!(
+                max_diff <= 1e-3,
+                "qwen4 GPU {tag} diverges from CPU: max diff {max_diff:.3e}"
+            );
+        };
+        cmp(&cpu_logits, &gpu_logits, "prefill");
+
+        // Decode continuation (m=1 GEMVs through the same bridge).
+        let cpu_next = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[5],
+        );
+        let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
+        cmp(&cpu_next, &gpu_next, "decode");
     }
 
     /// The MLA GPU path (forward_mla) must reproduce the CPU-validated
