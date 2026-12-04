@@ -1146,9 +1146,20 @@ fn apply_ple(
     let ncw = qw.get_f32(&format!("{prefix}.ple.norm_conv.weight")).unwrap();
     grouped_norm(&mut gated, ncw);
 
-    let conv_w = qw
-        .get_f32(&format!("{prefix}.ple.conv1d.weight"))
-        .unwrap_or_else(|| panic!("qwen4: missing {prefix}.ple.conv1d.weight"));
+    // F32 in the official GGUFs, F16 in the unsloth quants
+    let conv_w_owned: Vec<f32>;
+    let conv_w: &[f32] = if let Some(w) = qw.get_f32(&format!("{prefix}.ple.conv1d.weight")) {
+        w
+    } else if let Some(bytes) = qw.get_f16(&format!("{prefix}.ple.conv1d.weight")) {
+        conv_w_owned = (0..bytes.len() / 2)
+            .map(|i| {
+                crate::gguf_loader::f16_to_f32(u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]))
+            })
+            .collect();
+        &conv_w_owned
+    } else {
+        panic!("qwen4: missing {prefix}.ple.conv1d.weight")
+    };
     // GGUF [kern, 1, hc_dim] (converter squeezes the HF [hc_dim, 1, kern]):
     // element (k, c) at k + c*kern -> w[c * kern + k]
     let kern = ple.conv_kernel;
