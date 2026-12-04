@@ -173,33 +173,33 @@ fn hc_mix(
 
     let mut lo = vec![0.0f32; m * lr];
     let mut inject = vec![0.0f32; m * hc];
-    match inject_name {
-        Some(iname) => {
-            // separate down [hc_dim, lr] + inject [hc_dim, hc]
-            qmm(qw, &xn, down_name, &mut lo, m, lr, hc_dim);
-            for v in lo.iter_mut() {
-                *v *= 1.0 / hc as f32;
-            }
-            qmm(qw, &xn, iname, &mut inject, m, hc, hc_dim);
-            for v in inject.iter_mut() {
-                *v *= 1.0 / hc as f32;
-            }
+    // the converter writes the MERGED [down | inject] tensor for the trunk
+    // mixers; the final head mixer has a plain down [hc_dim, lr] and no
+    // inject. Detect by the weight's output width.
+    let down_cols = qw
+        .typed_out_cols(down_name, hc_dim)
+        .or_else(|| qw.get_f32(down_name).map(|w| w.len() / hc_dim));
+    if down_cols == Some(lr) {
+        // head mixer: plain down, no inject
+        qmm(qw, &xn, down_name, &mut lo, m, lr, hc_dim);
+        for v in lo.iter_mut() {
+            *v *= 1.0 / hc as f32;
         }
-        None => {
-            // merged down_inject [hc_dim, lr + hc]: one matmul for both,
-            // scaled 1/hc before the split (llama.cpp build_hc_mix)
-            let n_lo = lr + hc;
-            let mut lo_inject = vec![0.0f32; m * n_lo];
-            qmm(qw, &xn, down_name, &mut lo_inject, m, n_lo, hc_dim);
-            for v in lo_inject.iter_mut() {
-                *v *= 1.0 / hc as f32;
-            }
-            for t in 0..m {
-                lo[t * lr..(t + 1) * lr].copy_from_slice(&lo_inject[t * n_lo..t * n_lo + lr]);
-                inject[t * hc..(t + 1) * hc]
-                    .copy_from_slice(&lo_inject[t * n_lo + lr..(t + 1) * n_lo]);
-            }
+    } else {
+        // merged down_inject [hc_dim, lr + hc]: one matmul for both,
+        // scaled 1/hc before the split (llama.cpp build_hc_mix)
+        let n_lo = lr + hc;
+        let mut lo_inject = vec![0.0f32; m * n_lo];
+        qmm(qw, &xn, down_name, &mut lo_inject, m, n_lo, hc_dim);
+        for v in lo_inject.iter_mut() {
+            *v *= 1.0 / hc as f32;
         }
+        for t in 0..m {
+            lo[t * lr..(t + 1) * lr].copy_from_slice(&lo_inject[t * n_lo..t * n_lo + lr]);
+            inject[t * hc..(t + 1) * hc]
+                .copy_from_slice(&lo_inject[t * n_lo + lr..(t + 1) * n_lo]);
+        }
+        let _ = inject_name;
     }
     for v in lo.iter_mut() {
         *v = silu(*v);
