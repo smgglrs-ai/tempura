@@ -7113,6 +7113,24 @@ impl CutileGpuModel {
                     .pre_allocate_q8_scratch(max_k, max_n)
                     .expect("pre_allocate_q8_scratch failed");
             }
+            // The qwen4 bridge slot: pre-allocate at the max Q4K n so the
+            // m=1 kpar borrow path never self-heals (each heal is a synced
+            // device alloc; the expert gate/up GEMVs at n=512 fired it
+            // ~96x per decode step before this).
+            if self.config.qwen4.is_some() && max_n > 0 {
+                let mut pool = self.scratch.borrow_mut();
+                if pool[SLOT_Q4_BRIDGE].is_none() {
+                    pool[SLOT_Q4_BRIDGE] = Some(
+                        Arc::new(
+                            api::zeros::<f32>(&[max_n])
+                                .sync_on(stream)
+                                .expect("preallocate_scratch: q4 bridge slot"),
+                        ),
+                    );
+                }
+                let mut cap = self.slot_capacity.borrow_mut();
+                cap[SLOT_Q4_BRIDGE] = cap[SLOT_Q4_BRIDGE].max(max_n);
+            }
         }
 
         // Pre-allocate kpar output scratch for the Q6K sm120 kpar8 GEMV.
@@ -10332,6 +10350,43 @@ impl CutileGpuModel {
         n: usize,
         k: usize,
     ) -> Option<Vec<f32>> {
+        // TEMPURA_Q4_GEMM_STATS=1: dispatch counters (hit by dtype /
+        // fallback), printed every 10k calls -- the bridge's CPU-fallback
+        // share is the real wall signal (GPU ~1% busy, host-dominated
+        // chunks found via nsys 2026-12-04).
+        if std::env::var("TEMPURA_Q4_GEMM_STATS").is_ok() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static TOTAL: AtomicU64 = AtomicU64::new(0);
+            static F32: AtomicU64 = AtomicU64::new(0);
+            static Q4K: AtomicU64 = AtomicU64::new(0);
+            static Q6K: AtomicU64 = AtomicU64::new(0);
+            static Q2: AtomicU64 = AtomicU64::new(0);
+            let t = TOTAL.fetch_add(1, Ordering::Relaxed);
+            if self.device_weights.contains_key(weight_name) {
+                F32.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q4k.contains_key(weight_name) {
+                Q4K.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q6k.contains_key(weight_name) {
+                Q6K.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q2.contains_key(weight_name) {
+                Q2.fetch_add(1, Ordering::Relaxed);
+            }
+            if t % 10000 == 9999 {
+                eprintln!(
+                    "[q4-gemm-stats] total={} f32={} q4k={} q6k={} q2={} (misses={})",
+                    t + 1,
+                    F32.load(Ordering::Relaxed),
+                    Q4K.load(Ordering::Relaxed),
+                    Q6K.load(Ordering::Relaxed),
+                    Q2.load(Ordering::Relaxed),
+                    t + 1
+                        - F32.load(Ordering::Relaxed)
+                        - Q4K.load(Ordering::Relaxed)
+                        - Q6K.load(Ordering::Relaxed)
+                        - Q2.load(Ordering::Relaxed),
+                );
+            }
+        }
         if let Some(dw) = self.device_weights.get(weight_name) {
             let a = self.to_device_padded(x, m, k, dw.k_pad);
             let out = self
@@ -10364,9 +10419,57 @@ impl CutileGpuModel {
         } else {
             a
         };
-        // Drain the bridge slot: force the allocating GEMV paths (the
-        // bridge's per-call shapes are not slot-stable).
-        self.scratch.borrow_mut()[SLOT_Q4_BRIDGE] = None;
+        // Slot reuse instead of a drain (stage 2, the decode lever): the
+        // bridge's slot is DEDICATED (no other family path touches
+        // SLOT_Q4_BRIDGE) and each call's result is downloaded before the
+        // next GEMV writes, so stream-ordered reuse of one buffer is safe.
+        // The old unconditional drain forced the kpar self-heal on EVERY
+        // m=1 quant GEMV (a fresh synced device alloc + pool put-back that
+        // the next call drained again -- ~195k [g4-slot-heal] allocs per
+        // 2-chunk ppl run, ~2 tok/s decode). Drain ONLY for the dtypes
+        // that actually write into the slot: Q4K always (the kpar
+        // borrow-write), Q6K/Q2 only on their into-slot fallbacks (the
+        // Q6K oxide-kpar route allocates its own output and never touches
+        // the slot -- draining for it left the pool empty and the next
+        // Q4K GEMV self-healed again, the residual ~96 heals/step found on
+        // the 2-chunk probe). TEMPURA_Q4_BRIDGE_DRAIN=1 restores the
+        // stage-1 behavior (bisect).
+        let forced_drain =
+            m > 1 || std::env::var("TEMPURA_Q4_BRIDGE_DRAIN").as_deref() == Ok("1");
+        if forced_drain {
+            self.scratch.borrow_mut()[SLOT_Q4_BRIDGE] = None;
+        } else {
+            let q6k_uses_slot = self
+                .oxide_q6k_gemv
+                .as_ref()
+                .map(|o| !o.has_kpar())
+                .unwrap_or(true);
+            let slot_user_n = self
+                .device_weights_q4k
+                .get(weight_name)
+                .map(|d| d.n)
+                .or_else(|| {
+                    if q6k_uses_slot {
+                        self.device_weights_q6k.get(weight_name).map(|d| d.n)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    // Q2 always takes the into-slot path.
+                    self.device_weights_q2.get(weight_name).map(|d| d.n)
+                });
+            if let Some(need) = slot_user_n {
+                let mut pool = self.scratch.borrow_mut();
+                let fits = pool[SLOT_Q4_BRIDGE]
+                    .as_ref()
+                    .map(|t| t.size() >= need)
+                    .unwrap_or(true);
+                if !fits {
+                    pool[SLOT_Q4_BRIDGE] = None;
+                }
+            }
+        }
         let out = self.gemm_any_d2d_slot(&a, weight_name, m, SLOT_Q4_BRIDGE);
         let host = self.download_device_tensor(&out);
         // The pooled prefill outputs can be LARGER than m*n (grown by an

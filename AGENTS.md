@@ -512,6 +512,19 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       coherent greedy server smoke. v1 single-session eager (no batch/
       graphs); stage-2 device-residual + QSA/HC/PLE kernels + decode
       perf (~2 tok/s) recorded as follow-ups (docs/status 2026-12-04e)
+- 2026-12-05 (branch qwen4-gpu2, stage-2 round 1): the bridge
+  slot-drain fix (capacity-aware reuse + dtype-filtered drain + the
+  preallocated SLOT_Q4_BRIDGE; 98.7k -> 941 synced allocs per 2-chunk
+  run, TEMPURA_Q4_BRIDGE_DRAIN=1 bisects) + the GROUND-TRUTH
+  diagnosis: TEMPURA_Q4_GEMM_STATS counters prove ZERO device-map
+  misses with ~390k bridged GEMMs per chunk (~1523 per decode step,
+  MoE experts bridged individually); nsys shows GPU ~1% busy -- the
+  walls are per-crossing host overhead (~74us/GEMM), NOT kernels.
+  Decode: 2.1 tok/s server / 8.8 tok/s eval-class; prefill 58.1
+  s/chunk. 32-chunk gate HELD: ppl 6.1440 = 1.0186x llama CUDA, 0
+  NaN. Next-round priority (docs/status 2026-12-05): grouped MoE
+  decode via the mla-fast3 blob machinery first (~2x decode), then
+  the device-resident forward.
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/
