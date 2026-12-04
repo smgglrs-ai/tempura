@@ -864,7 +864,20 @@ mod kani_proofs {
             v,
         };
         let bytes = page.to_bytes();
-        assert!(ShippedPage::from_bytes(&bytes) == Some(page));
+        let decoded = ShippedPage::from_bytes(&bytes);
+        assert!(decoded.is_some());
+        // field-wise asserts (not Option<ShippedPage> ==): the derived
+        // structural equality generates the VCC bulk that OOMs CBMC's
+        // propositional reduction
+        let decoded = decoded.unwrap();
+        assert!(decoded.id == page.id);
+        assert!(decoded.valid_tokens == page.valid_tokens);
+        let mut i = 0;
+        while i < n {
+            assert!(decoded.k[i] == page.k[i]);
+            assert!(decoded.v[i] == page.v[i]);
+            i += 1;
+        }
     }
 
     #[kani::proof]
