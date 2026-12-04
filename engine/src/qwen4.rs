@@ -1288,10 +1288,13 @@ fn apply_ple(
         td_dump("ple_gated_value-1", &gated);
     }
     // group norm + dilated causal depthwise conv over the hc_dim channels
+    // (the RESIDUAL adds the RAW gated value; only the conv input is
+    // normed -- llama.cpp build_ple keeps the two apart)
     let ncw = qw.get_f32(&format!("{prefix}.ple.norm_conv.weight")).unwrap();
-    grouped_norm(&mut gated, ncw);
+    let mut gated_normed = gated.clone();
+    grouped_norm(&mut gated_normed, ncw);
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
-        td_dump("ple_norm_conv-1", &gated);
+        td_dump("ple_norm_conv-1", &gated_normed);
     }
 
     // F32 in the official GGUFs, F16 in the unsloth quants
@@ -1320,7 +1323,7 @@ fn apply_ple(
     let mut padded = vec![0.0f32; (hist + m) * hc_dim];
     let copy_n = hist_len.min(hist);
     padded[..copy_n * hc_dim].copy_from_slice(&q4state.ple_hist[..copy_n * hc_dim]);
-    padded[hist * hc_dim..].copy_from_slice(&gated);
+    padded[hist * hc_dim..].copy_from_slice(&gated_normed);
 
     let mut conv_out = vec![0.0f32; m * hc_dim];
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
