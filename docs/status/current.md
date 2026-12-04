@@ -74,7 +74,7 @@ coordinator remain open.)**
   (MemType::Vram + GPUDirect) after the DRAM path is two-process
   proven.
 
-**UPDATE (same day, same branch): THE TWO-PROCESS ACCEPTANCE TEST
+**UPDATE 1 (same day, same branch): THE TWO-PROCESS ACCEPTANCE TEST
 PASSES.** `engine/examples/nixl_pd.rs` (local|prefill|decode modes) +
 gate `scripts/pd-network-equivalence.sh`: PrefillWorker in one PROCESS,
 DecodeWorker in another, session KV shipped over NIXL/UCX via the
@@ -85,6 +85,26 @@ test, over the network) minus the coordinator mode. Both processes
 rebuild the deterministic tiny model from the same seed — the weights
 ride the model store, only the KV session crosses the wire (the real
 deployment shape).
+
+**UPDATE 2 (same day): CROSS-HOST TRANSFER WORKS — laptop → fishtank over
+the LAN.** `MdExchange::Tcp` (receiver binds a tiny TCP sidecar, sender
+connects; the NIXL md blob + arena address cross out-of-band), gate
+`scripts/pd-crosshost-equivalence.sh`: prefill on the LAPTOP ships the
+session KV over NIXL/UCX to the decode worker on FISHTANK (192.168.1.x,
+UCX tcp transport), tokens [178, 244, 27, 27, 93] IDENTICAL to the
+local single-process reference — PASS as a committed, re-runnable
+script. UCX LESSONS (all baked into the gate): (a) UCX binds its worker
+to LOOPBACK by default on these hosts — the sender's `load_remote_md`
+hangs forever dialing 127.0.0.1:port on the remote; fix =
+`UCX_NET_DEVICES=<lan-if>` + `UCX_TLS=tcp,self,sm` on BOTH ends;
+(b) `pkill -f` self-matches the ssh wrapper cmdline — use `pkill -x`;
+(c) non-interactive ssh has no /usr/local/cuda/bin on PATH (NIXL's
+meson wants nvcc when it finds the CUDA runtime); (d) fishtank's system
+abseil is newer than the subproject — NIXL needs
+CXXFLAGS=-Wno-error=deprecated-declarations there. fishtank now has
+UCX 1.19 (--enable-mt) + NIXL (UCX+POSIX plugins) at ~/.local/{ucx,nixl}
+— cloned from ai-dynamo/nixl @ bf36ea0e + the python-off meson patch
+(pybind11 absent on both hosts; upstreamable).
 
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
