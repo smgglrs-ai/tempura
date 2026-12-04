@@ -4430,7 +4430,17 @@ impl CutileGpuModel {
                 std::collections::HashMap::new();
             for (name, n, k) in &jobs {
                 let (name, n, k) = (name.as_str(), *n, *k);
-                if Self::maybe_upload_q4k(matmul.stream(), &mut dw_q4k, qw, name, n, k)? {
+                // Same raw/packed choice as try_proj: the sm120 oxide
+                // kernels parse the NATIVE 36-u32 GGUF Q4K bytes
+                // (uses_raw_gguf) -- uploading the 42-u32 packed layout
+                // fed every batch GEMV misparsed garbage (found via the
+                // layer-8 MoE NaN ladder on the 35B).
+                let uploaded_q4k = if upload_raw_q4k {
+                    Self::maybe_upload_q4k_raw(matmul.stream(), &mut dw_q4k, qw, name, n, k)?
+                } else {
+                    Self::maybe_upload_q4k(matmul.stream(), &mut dw_q4k, qw, name, n, k)?
+                };
+                if uploaded_q4k {
                     continue;
                 }
                 if Self::maybe_upload_q6k(matmul.stream(), &mut dw_q6k, qw, name, n, k)? {
