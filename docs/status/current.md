@@ -1,4 +1,49 @@
-**STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
+**STATUS 2026-12-04 (branch `rustpure` — the Rust-purity round, STAGES 1+2:
+upstream cuda-oxide 32ad24eed ADOPTED, output-neutral (backend .so rebuilt
++ CudaOxide Lean lib cleanly rebuilt on fishtank, all four oxide crates
+re-PTX'd — decode fingerprint 203820431232949 and prefill fingerprint
+170541132943326 both held EXACTLY, det=OK, 0 NaN; #1917 + #1918 changed NO
+tempura output), and the q6k moe twin RE-TRIED on the new Lean — FAILS
+with the same boundary signature, the allowlist's moe entry STAYS. One
+adoption-round fix: the q6k host's moe_verified entry probe is
+now gated on ptx_str.contains(ENTRY_MOE_VERIFIED) — probing for the
+removed twin made cuModuleGetFunction return CUDA_ERROR_NOT_FOUND on
+every load, which compute-sanitizer counts as a memcheck error (1 in
+probe-q6k, 2 in decode-ops); the probe only runs when the module exports
+the entry, so the re-trial resurrect path is unchanged.)**
+
+- **Gates (fishtank, worktree tempura-rustpure, tip e378522):** cargo
+  oxide build inline lean-verifier PASSES on the new lib (db 30 / db_mbar
+  30 / db_batch 186 bounds elided, no_data_race, uniform_barriers);
+  bench-probe-q6k-batch + bench-probe-q4k-batch + bench-decode-ops rc=0
+  (0 mismatches; the moe blob arms bit-identical); engine cutile suite
+  `cargo test -p tempura-engine --features cutile` **276/276**;
+  sanitizer-gate FULL PASS (memcheck 0 x3, racecheck-q4k 0 hazards,
+  racecheck-q6k PASS with ONLY the moe-allowlist entry — 33 hazards all
+  in the documented handoff class, initcheck 0 x2); bench-real-model
+  (Llama-3.1-8B Q4_K_M): decode 233 tok/s fp 203820431232949, prefill
+  9995 tok/s pp128 fp 170541132943326 det=OK nan=0/0.
+
+- **STAGE 2 — the moe twin RE-TRIAL on 32ad24eed (#1917/#1918): FAILS,
+  the boundary HOLDS.** The r5 twin (resurrected from b8630dc at eebbda5,
+  reverted at 85bf0ee) fails `cargo oxide build` with the SAME signature
+  class as both prior trials: (1) `validSymFunc` — mirFunc_valid
+  declaration type mismatch (the symbolic-tree/inductive-invariant seam;
+  the verifier's own hint: "simplify loop-carried state or hoist complex
+  pointer conditionals"), (2) `no_data_race` on the atomic slice, (3)
+  FOUR omega-unprovable assert goals (the packed-read/clamp bounds —
+  the r5 asserts 12-15 class; omega counterexamples on the
+  e*e_stride + row*row_stride + blk*53 + lane index atoms). #1917's
+  exact lossless uniform branch keys did NOT change the outcome — the
+  moe twin's failures were never uniformity-key collisions. The
+  racecheck allowlist's moe entry STAYS (production moe route stays the
+  hand-written PTX kernel); the twin is removed again (fail-closed
+  build). The boundary is current as of lib 32ad24eed. Recorded upstream
+  levers unchanged: mir_mul_mono numeral-coefficient products,
+  sharedInitDominators/havoc-model sreg identity through loop joins,
+  uniformity-checker mod-of-uniform.
+
+: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route
 (cargo-oxide-build inline verification: 186 bounds elided, no_data_race,
