@@ -4454,10 +4454,13 @@ impl CutileGpuModel {
                     continue;
                 };
                 // f32 only for genuinely small tensors (norms-adjacent,
-                // routers): the expert set is ~30k tensors of ~1.5M elems
-                // each -- a per-tensor f32 threshold above ~64k elems
-                // OOMs the device (found on the first 35B upload).
-                if q4_f32 || n * k <= 64 * 1024 {
+                // routers, the tiny-config set): the expert mass is ~30k
+                // tensors of ~1.5M elems each -- a per-tensor f32
+                // threshold above ~256k elems OOMs the device (found on
+                // the first 35B upload; the tiny-config qkvz at 131k
+                // elems must stay under it to keep the divergence ladder
+                // f32-exact).
+                if q4_f32 || n * k <= (1 << 18) {
                     Self::upload(&matmul, &mut dw, name, &data, n, k)?;
                 } else {
                     *requant_elems

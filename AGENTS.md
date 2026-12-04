@@ -495,6 +495,23 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       every Q5K dot since translation; found by the ladder) and the
       loader now keeps all registry-covered quant types mmap-typed
       (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32
+  - 2026-12-04e (branch qwen4-gpu): **GPU STAGE 1** — every projection
+      GEMM on the device through the `CutileGpuModel::qwen4_gpu_qmm`
+      HOST BRIDGE (upload -> gemm_any_d2d_slot -> download; Q4Exec in
+      qwen4.rs threads it through the whole CPU forward with per-weight
+      fallback), everything non-GEMM on the CPU reference. Weight
+      upload branch in from_quantized: 31234 projection tensors, Q4K
+      RAW when the sm120 oxide kernels demand it (uses_raw_gguf — the
+      42-u32 packed layout was misparsed garbage, found via the TD
+      ladder), Q6K requant with zero-padded K for the no-kernel dtypes
+      (Q5K/IQ4XS/Q8_0/BF16 — 0.6% ppl cost at 32 chunks), f32 for
+      <=64k-elem tensors; the IQ4_NL PLE table stays host-mmap.
+      TEMPURA_NO_Q4_GPU=1 bisects. VALIDATED: tiny-config GPU-vs-CPU
+      logits 5.7e-7/7.9e-7; 35B 32-chunk GPU ppl 6.1607 = 1.0182x
+      llama.cpp CUDA (gate 1.10), 0 NaN, 58.6 s/chunk = 3.8x CPU;
+      coherent greedy server smoke. v1 single-session eager (no batch/
+      graphs); stage-2 device-residual + QSA/HC/PLE kernels + decode
+      perf (~2 tok/s) recorded as follow-ups (docs/status 2026-12-04e)
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/

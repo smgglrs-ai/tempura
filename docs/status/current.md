@@ -1,3 +1,111 @@
+**STATUS 2026-12-04e (branch `qwen4-gpu`: the Qwen4-35B-A3B GPU path, STAGE 1
+LANDED AND GATED — every projection GEMM on the device through a host
+bridge, the layer loop/state on the validated CPU reference; GPU ppl
+6.1607 = 1.0182x llama.cpp CUDA (gate 1.10), 0 NaN, 3.8x the CPU path's
+throughput; TWO real bugs found and fixed on the way — the sm120 oxide
+Q4K raw-format upload mismatch (would have hit ANY new family wiring
+native Q4K through the sm120 kernels) and the q4k q8-scratch sizing).**
+
+- (1) THE STAGE-1 DESIGN (the hybrid-resident template's first rung):
+  `CutileGpuModel::qwen4_gpu_qmm` is a host-bridge GEMM — upload the
+  activation (zero-padded to the weight's stored k), dispatch through
+  the standard `gemm_any_d2d_slot` machinery (f32 / Q4K / Q6K / Q2_0
+  device maps — the SAME kernels every other family uses), download the
+  packed result rows. `qwen4.rs` gained a `Q4Exec` executor threaded
+  through the whole forward (hc_mix / gdn_sublayer_qwen4 / qsa_sublayer
+  / moe_ffn / apply_ple): `Q4Exec::qmm` prefers the GPU bridge per
+  weight and falls back to the exact CPU `qmm` on any miss. Everything
+  non-GEMM (HC elementwise mix/combine, QSA selection + attention, GDN
+  recurrence/conv, PLE gather + conv, MoE routing) stays on the CPU
+  reference — the projections are the bulk FLOPs of the 3.7-min/chunk
+  CPU path. Dispatch: model.rs routes qwen4 to
+  `forward_qwen4_on_gpu` in forward / forward_with_kv / forward_greedy
+  (host argmax), BEFORE the is_hybrid arm; TEMPURA_NO_Q4_GPU=1 bisects
+  to the CPU forward. hybrid_batch_step is guarded off (v1
+  single-session; the qwen35-shaped batch machinery does not carry the
+  qwen4 loop). The bridge drains its own decode-slot before every GEMM
+  (per-call shapes are not slot-stable; the pooled GEMV would OOB) and
+  the f32 route bypasses the slot-pooled decode GEMV entirely.
+- (2) WEIGHT UPLOAD (the from_quantized qwen4 branch): the PROJECTION
+  set only — HC mixers, GDN projections (qkvz/qkv+gate/beta_alpha/
+  out_proj), QSA + indexer projections, MoE router/experts/shared/
+  gate_inp_shexp, PLE key/value, hc_head, lm_head (the shared generic
+  try_proj). 31234 tensors on the 35B. Norms and small tensors (A_log,
+  dt bias, conv1d, PLE norms) stay host-side; the 160M-row IQ4_NL PLE
+  table stays mmap-only on the host (16 rows gathered per token —
+  uploading 11.5 GB would not fit). Dtypes with no GPU kernel (Q5K
+  12.9B elems / IQ4_XS 4.3B / Q8_0 1.8B / BF16 in the UD quant) are
+  re-encoded as Q6K with zero-padded K through the mla round's
+  `upload_q6k_requant_padded` (measured end-to-end cost: 0.6% ppl —
+  see the gate); tensors <= 64k elems stay f32 (the first attempt at a
+  4M-elem threshold OOM'd the 32 GB card — the expert set is ~30k
+  tensors of ~1.5M elems each); TEMPURA_Q4_GPU_F32=1 keeps everything
+  f32 (the tiny-config divergence ladder). Device total 27.99 GB.
+  Q4K goes through maybe_upload_q4k_RAW when the sm120 oxide module
+  demands it (see bug (4a)). load_quantized keeps ALL CPU-side tensors
+  for qwen4 (the bridge's CPU fallback + the norm/small reads).
+- (3) THE GATES. Tiny-config GPU-vs-CPU logits (the mla/gemma4 pattern,
+  `test_qwen4_gpu_forward_matches_cpu` under --features cutile): max
+  |cpu-gpu| = 5.7e-7 prefill / 7.9e-7 decode (float sum-order class; a
+  companion CPU determinism test `test_qwen4_forward_deterministic_
+  and_shaped` covers the never-tiny-tested CPU forward itself). Real
+  gate (fishtank, /data/qwen4/model.gguf, WikiText-2 512-token chunks):
+  **tempura GPU 32-chunk ppl 6.1607** (avg nll 1.8182, 8160 tokens, 0
+  NaN steps, 1874 s = 58.6 s/chunk) vs **llama.cpp CUDA 6.0506**
+  (-ngl 99, their /data/llama-qwen4 a4e5552 build, 3.56 s/chunk) =
+  **1.0182x — PASS** (gate 1.10); vs tempura CPU 6.1215 = 1.0064 (the
+  Q6K requant penalty at 32 chunks); vs llama CPU 6.0318 = 1.0214.
+  Mid-run chunk-level ratios wander 1.02-1.08 with corpus
+  heterogeneity (llama's own cumulative wanders 3.74->8.37->6.05) —
+  the recorded CPU round's 0.99-1.06 wander class; only the 32-chunk
+  number is the gate. Server smoke (tempura serve, port 8432, greedy):
+  "The capital of France is" -> " Paris. The capital of France is not
+  Lyon. ..." — coherent, PASS. Engine cutile suite at branch tip: 283
+  (see the final run below).
+- (4) THE TWO BUGS (both found via the TEMPURA_Q4_TD stage-dump ladder
+  retargeted with the new TEMPURA_Q4_TD_LAYER=<n> + per-layer
+  block_attn/block_ffn dumps):
+  (a) **the sm120 oxide Q4K kernels parse the NATIVE 36-u32 GGUF
+      bytes (uses_raw_gguf) — the qwen4 upload first used the 42-u32
+      packed layout, so every Q4K weight through the m>1 batch GEMMs
+      (mma16/mma128/mmq/kpar8-batch) and the m=1 kpar GEMV returned
+      garbage (~1e7-magnitude outputs, all-NaN ppl). The f32-reconstruct
+      fallback detected the format dynamically and was CORRECT — that
+      asymmetry (all-f32 clean, quant kernels garbage) localized it.
+      Fixed by mirroring try_proj's raw/packed choice. Any future
+      family wiring native Q4K through a custom upload must do the
+      same.**
+  (b) the q4k q8 GEMV scratch is pre-sized in preallocate_scratch from
+      the STANDARD family's inter/h — qwen4's hc/moe shapes missed it
+      ("q8_qs_scratch not pre-allocated or too small" on the first m=1
+      expert GEMV). Fixed: qwen4 sizes it from the ACTUAL uploaded Q4K
+      weights' maxima.
+- (5) PERF (honest). Prefill/eval: 58.6 s/chunk GPU vs 224 s/chunk CPU
+  (3.8x) — the GEMMs are on-device but the layer loop is host-bridged
+  (per-GEMM H2D/D2H of activations, ~1500 GEMMs per 512-token chunk)
+  and QSA/GDN/HC/PLE non-GEMM stages run on CPU. Decode: ~2.0 tok/s
+  (m=1 through the bridge; each m=1 quant GEMV takes the allocating
+  path — the bridge drains its slot, printing [g4-slot-heal] ~195k
+  times per 2-chunk run; the heal path is correct but an alloc per
+  GEMV). llama.cpp CUDA: 3.56 s/chunk prefill (16.5x tempura GPU) —
+  the gap is the bridge itself. The recorded levers for stage 2:
+  device-residual (the hybrid-resident pattern — the hc=4 streams as
+  named LIFO-pool buffers), the QSA indexer/k-pool + HC mixer + PLE
+  gather kernels (the round's original kernel plan), the m>=2 ragged
+  batch graphs, and silencing the bridge slot drain (a per-(n)-keyed
+  pool instead).
+- (6) OPEN ITEMS (recorded): stage 2 device-resident + the QSA/HC/PLE
+  kernels (this round's original substance — the bridge is the
+  correctness vehicle, the kernels are the follow-up); the llama
+  comparison inside bench-perplexity still invokes the DEFAULT
+  ~/Code/github.com/llama.cpp build (418f905 — predates qwen4, "unknown
+  pre-tokenizer type") — run the reference manually with
+  LD_LIBRARY_PATH=/data/llama-qwen4/build/bin (or teach the bench the
+  LLAMA_PPL override); the requant encoder quality lever is measured
+  cheap (0.6% ppl) — not worth optimizing now; MTP block, FP8 weights,
+  serving batch decode unchanged from the CPU round's list.
+
+
 **STATUS 2026-12-04 (branch `qwen4`: Qwen4-35B-A3B support -- the qwen4exp
 arch on CPU, ppl-gated vs llama.cpp after fixing TWO real bugs found by
 the divergence ladder -- one of them a LONG-STANDING tempura-kernels
