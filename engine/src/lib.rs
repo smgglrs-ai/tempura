@@ -20,6 +20,9 @@ pub mod eagle;
 pub mod model;pub mod mla;
 pub mod moe;
 pub mod multi_token;
+pub mod net_transfer;
+#[cfg(feature = "nixl")]
+pub mod nixl_backend;
 pub mod pipeline;
 pub mod prefix_cache;
 pub mod schema;

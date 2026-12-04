@@ -10,6 +10,7 @@ default = []
 cuda = ["tempura-kernels/cuda"]
 cutile = ["tempura-kernels/cutile", "dep:cutile", "dep:cuda-core"]
 oxide-gemv = ["tempura-kernels/oxide-gemv", "cutile"]
+nixl = ["dep:nixl-sys"]
 edge-metrics = []
 openmp = ["tempura-kernels/openmp"]
 
@@ -32,6 +33,7 @@ cuda-core = { path = "../../../NVLabs/cuda-oxide/cuda-core", optional = true }
 minijinja = { version = "2", features = ["json"] }
 vstd = { workspace = true }
 hf-chat-template = "0.2.1"
+nixl-sys = { path = "../vendor/nixl-sys", optional = true }
 
 [package.metadata.verus]
 verify = true

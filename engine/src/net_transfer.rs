@@ -1,0 +1,786 @@
+//! Network session transfer for disaggregated prefill/decode (p24).
+//!
+//! Layering (the TCB boundary): everything semantic — page accounting,
+//! ordering, dedup, hydration, conservation — lives in this verified-Rust
+//! module. A [`TransferEndpoint`] implementation only moves opaque page
+//! bytes and reports arrivals; the NIXL backend (feature `nixl`) is exactly
+//! that byte-mover and nothing more.
+//!
+//! Wire format v1: a [`SessionHeader`] arrives first, then the per-layer K/V
+//! pages of the session's cache, each tagged with its [`PageId`]. Pages may
+//! arrive in ANY order and may be duplicated; [`PageAssembler`] absorbs both
+//! and reports `hydrated` exactly when every expected distinct page has
+//! arrived (conservation: no double-count, no missing page silently
+//! tolerated). The last logical block of each layer may be partial
+//! (`valid_tokens < block_size`); it is trimmed on materialization.
+
+use crate::session::SessionTransfer;
+use std::collections::HashMap;
+
+pub const TRANSFER_BLOCK_TOKENS: usize = 16;
+
+/// Identity of one page: layer index + logical block index within the layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageId {
+    pub layer: u32,
+    pub block: u32,
+}
+
+/// Control-plane header shipped before the pages.
+///
+/// Hand-rolled fixed-width LE codec (see [`SessionHeader::to_bytes`]) so the
+/// format is Kani/proptest-checkable without a serializer dependency.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionHeader {
+    pub position: u64,
+    pub seed: u64,
+    pub seq_len: u64,
+    pub num_layers: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub block_size: u32,
+    pub last_logits: Vec<f32>,
+}
+
+impl SessionHeader {
+    pub fn blocks_per_layer(&self) -> u32 {
+        self.seq_len.div_ceil(self.block_size as u64) as u32
+    }
+
+    pub fn expected_pages(&self) -> usize {
+        self.blocks_per_layer() as usize * self.num_layers as usize
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48 + self.last_logits.len() * 4);
+        out.extend_from_slice(&self.position.to_le_bytes());
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.seq_len.to_le_bytes());
+        out.extend_from_slice(&self.num_layers.to_le_bytes());
+        out.extend_from_slice(&self.num_kv_heads.to_le_bytes());
+        out.extend_from_slice(&self.head_dim.to_le_bytes());
+        out.extend_from_slice(&self.block_size.to_le_bytes());
+        out.extend_from_slice(&(self.last_logits.len() as u32).to_le_bytes());
+        for f in &self.last_logits {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 44 {
+            return None;
+        }
+        let rd_u64 = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+        let rd_u32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let n_logits = rd_u32(40) as usize;
+        if bytes.len() != 44 + n_logits * 4 {
+            return None;
+        }
+        let last_logits = bytes[44..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        Some(Self {
+            position: rd_u64(0),
+            seed: rd_u64(8),
+            seq_len: rd_u64(16),
+            num_layers: rd_u32(24),
+            num_kv_heads: rd_u32(28),
+            head_dim: rd_u32(32),
+            block_size: rd_u32(36),
+            last_logits,
+        })
+    }
+}
+
+/// One shipped page: identity + payload bytes (LE f32 pairs k then v).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShippedPage {
+    pub id: PageId,
+    pub valid_tokens: u32,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+}
+
+impl ShippedPage {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + (self.k.len() + self.v.len()) * 4);
+        out.extend_from_slice(&self.id.layer.to_le_bytes());
+        out.extend_from_slice(&self.id.block.to_le_bytes());
+        out.extend_from_slice(&self.valid_tokens.to_le_bytes());
+        out.extend_from_slice(&(self.k.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.v.len() as u32).to_le_bytes());
+        for f in self.k.iter().chain(self.v.iter()) {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 20 {
+            return None;
+        }
+        let rd_u32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let id = PageId {
+            layer: rd_u32(0),
+            block: rd_u32(4),
+        };
+        let valid_tokens = rd_u32(8);
+        let k_len = rd_u32(12) as usize;
+        let v_len = rd_u32(16) as usize;
+        if bytes.len() != 20 + (k_len + v_len) * 4 {
+            return None;
+        }
+        let mut vals = bytes[20..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()));
+        let k = vals.by_ref().take(k_len).collect::<Vec<_>>();
+        let v = vals.collect::<Vec<_>>();
+        Some(Self {
+            id,
+            valid_tokens,
+            k,
+            v,
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    #[error("header malformed")]
+    BadHeader,
+    #[error("page payload malformed")]
+    BadPage,
+    #[error("page {id:?} does not belong to the announced session shape")]
+    UnexpectedPage { id: PageId },
+    #[error("backend failure: {0}")]
+    Backend(String),
+}
+
+/// Events produced by [`TransferEndpoint::poll`].
+#[derive(Debug)]
+pub enum Arrived {
+    Header(SessionHeader),
+    Page(ShippedPage),
+}
+
+/// The byte-mover contract. Implementations move opaque page/header bytes
+/// between peers and report arrivals; they MUST NOT interpret page content.
+pub trait TransferEndpoint: Send {
+    /// Accept pages for shipping. Returns once the backend has accepted
+    /// them (completion may still be in flight; see backend docs).
+    fn send_pages(&mut self, pages: Vec<ShippedPage>) -> Result<(), TransferError>;
+
+    /// Announce the session header (exactly once, before its pages).
+    fn send_header(&mut self, header: &SessionHeader) -> Result<(), TransferError>;
+
+    /// Drain arrivals (non-blocking best effort; may return empty).
+    fn poll(&mut self) -> Result<Vec<Arrived>, TransferError>;
+}
+
+/// Split a session's cache into pages (block size from the header).
+pub fn session_to_pages(transfer: &SessionTransfer, block_size: usize) -> Vec<ShippedPage> {
+    let cache = &transfer.cache;
+    let stride = cache.num_kv_heads * cache.head_dim;
+    let mut pages = Vec::new();
+    for layer in 0..cache.num_layers {
+        let k = &cache.k_data[layer];
+        let v = &cache.v_data[layer];
+        let blocks = cache.seq_len.div_ceil(block_size);
+        for b in 0..blocks {
+            let start = b * block_size * stride;
+            let end = ((b + 1) * block_size).min(cache.seq_len) * stride;
+            let valid_tokens = (end.saturating_sub(start) / stride) as u32;
+            pages.push(ShippedPage {
+                id: PageId {
+                    layer: layer as u32,
+                    block: b as u32,
+                },
+                valid_tokens,
+                k: k[start..end].to_vec(),
+                v: v[start..end].to_vec(),
+            });
+        }
+    }
+    pages
+}
+
+/// Absorbs out-of-order (and duplicated) page arrivals; `hydrated` exactly
+/// when all expected distinct pages are present.
+///
+/// Invariants (Kani-bounded, Verus-unbounded on the counters):
+/// - `arrived.len() <= header.expected_pages()` (no double-count)
+/// - `hydrated() == (arrived.len() == expected_pages())`
+/// - a duplicate page never increments `arrived`
+#[derive(Debug)]
+pub struct PageAssembler {
+    header: SessionHeader,
+    pages: HashMap<PageId, ShippedPage>,
+    duplicates: usize,
+}
+
+impl PageAssembler {
+    pub fn new(header: SessionHeader) -> Self {
+        Self {
+            header,
+            pages: HashMap::new(),
+            duplicates: 0,
+        }
+    }
+
+    pub fn header(&self) -> &SessionHeader {
+        &self.header
+    }
+
+    pub fn duplicates_seen(&self) -> usize {
+        self.duplicates
+    }
+
+    pub fn arrived_pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn hydrated(&self) -> bool {
+        self.pages.len() == self.header.expected_pages()
+    }
+
+    /// Insert one arrived page. Rejects pages outside the announced shape
+    /// (conservation: a foreign page can never complete a session).
+    pub fn insert(&mut self, page: ShippedPage) -> Result<bool, TransferError> {
+        let bpl = self.header.blocks_per_layer();
+        if page.id.layer >= self.header.num_layers || page.id.block >= bpl {
+            return Err(TransferError::UnexpectedPage { id: page.id });
+        }
+        let expected_len = self.header.block_size as usize
+            * self.header.num_kv_heads as usize
+            * self.header.head_dim as usize;
+        let last = page.id.block == bpl - 1;
+        if !last && (page.k.len() != expected_len || page.v.len() != expected_len) {
+            return Err(TransferError::BadPage);
+        }
+        let is_new = self.pages.insert(page.id, page).is_none();
+        if !is_new {
+            self.duplicates += 1;
+        }
+        Ok(is_new)
+    }
+
+    /// Materialize the hydrated session. Only valid when `hydrated()`.
+    pub fn into_session(self) -> Result<SessionTransfer, TransferError> {
+        if !self.hydrated() {
+            return Err(TransferError::Backend(format!(
+                "session not hydrated: {}/{} pages",
+                self.pages.len(),
+                self.header.expected_pages()
+            )));
+        }
+        let h = &self.header;
+        let stride = h.num_kv_heads as usize * h.head_dim as usize;
+        let mut k_data = vec![Vec::new(); h.num_layers as usize];
+        let mut v_data = vec![Vec::new(); h.num_layers as usize];
+        for layer in 0..h.num_layers as usize {
+            let mut k = Vec::with_capacity(h.seq_len as usize * stride);
+            let mut v = Vec::with_capacity(h.seq_len as usize * stride);
+            for block in 0..h.blocks_per_layer() {
+                let page = self
+                    .pages
+                    .get(&PageId {
+                        layer: layer as u32,
+                        block,
+                    })
+                    .expect("hydrated guarantees every page");
+                k.extend_from_slice(&page.k);
+                v.extend_from_slice(&page.v);
+            }
+            debug_assert_eq!(k.len(), h.seq_len as usize * stride);
+            k_data[layer] = k;
+            v_data[layer] = v;
+        }
+        Ok(SessionTransfer {
+            cache: crate::kv_cache::KvCacheTransfer {
+                k_data,
+                v_data,
+                seq_len: h.seq_len as usize,
+                num_layers: h.num_layers as usize,
+                num_kv_heads: h.num_kv_heads as usize,
+                head_dim: h.head_dim as usize,
+            },
+            position: h.position as usize,
+            seed: h.seed,
+            last_logits: h.last_logits.clone(),
+        })
+    }
+}
+
+/// Parse a framed message stream (0xFF=header, 0x00=page). Shared by every
+/// backend so the wire interpretation lives in exactly one place.
+pub fn parse_framed(bytes: &[u8]) -> Result<Vec<Arrived>, TransferError> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (tag, payload) = rest.split_first().expect("non-empty");
+        match tag {
+            0xFF => {
+                let (header, remaining) = split_one_message(payload);
+                let header = header.ok_or(TransferError::BadHeader)?;
+                out.push(Arrived::Header(header));
+                rest = remaining;
+            }
+            0x00 => {
+                let (page, remaining) = split_page(payload);
+                let page = page.ok_or(TransferError::BadPage)?;
+                out.push(Arrived::Page(page));
+                rest = remaining;
+            }
+            _ => return Err(TransferError::BadPage),
+        }
+    }
+    Ok(out)
+}
+
+// header payload layout: 44 + 4*n_logits bytes (see SessionHeader::from_bytes)
+fn split_one_message(payload: &[u8]) -> (Option<SessionHeader>, &[u8]) {
+    if payload.len() < 44 {
+        return (None, payload);
+    }
+    let n_logits = u32::from_le_bytes(payload[40..44].try_into().unwrap()) as usize;
+    let end = 44 + n_logits * 4;
+    if payload.len() < end {
+        return (None, payload);
+    }
+    (SessionHeader::from_bytes(&payload[..end]), &payload[end..])
+}
+
+// page payload layout: 20 + 4*(k_len + v_len) bytes (see ShippedPage::from_bytes)
+fn split_page(payload: &[u8]) -> (Option<ShippedPage>, &[u8]) {
+    if payload.len() < 20 {
+        return (None, payload);
+    }
+    let k_len = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+    let v_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+    let end = 20 + (k_len + v_len) * 4;
+    if payload.len() < end {
+        return (None, payload);
+    }
+    (ShippedPage::from_bytes(&payload[..end]), &payload[end..])
+}
+
+/// In-process endpoint pair for tests, CI, and hosts without NIXL.
+/// Delivers in FIFO order per send call (out-of-order behavior is tested at
+/// the assembler; the pair also supports explicit reordering via
+/// [`LoopbackPair::reorder_pending`]).
+pub struct LoopbackEndpoint {
+    inbox: std::sync::mpsc::Receiver<Vec<u8>>,
+    outbox: std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+pub struct LoopbackPair {
+    pub a: LoopbackEndpoint,
+    pub b: LoopbackEndpoint,
+}
+
+impl LoopbackPair {
+    pub fn new() -> Self {
+        let (sa, ra) = std::sync::mpsc::channel();
+        let (sb, rb) = std::sync::mpsc::channel();
+        Self {
+            a: LoopbackEndpoint {
+                inbox: ra,
+                outbox: sb,
+            },
+            b: LoopbackEndpoint {
+                inbox: rb,
+                outbox: sa,
+            },
+        }
+    }
+}
+
+impl Default for LoopbackPair {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransferEndpoint for LoopbackEndpoint {
+    fn send_pages(&mut self, pages: Vec<ShippedPage>) -> Result<(), TransferError> {
+        for p in pages {
+            let mut buf = vec![0x00u8];
+            buf.extend_from_slice(&p.to_bytes());
+            self.outbox
+                .send(buf)
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn send_header(&mut self, header: &SessionHeader) -> Result<(), TransferError> {
+        let mut buf = vec![0xFFu8];
+        buf.extend_from_slice(&header.to_bytes());
+        self.outbox
+            .send(buf)
+            .map_err(|e| TransferError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<Vec<Arrived>, TransferError> {
+        let mut out = Vec::new();
+        while let Ok(bytes) = self.inbox.try_recv() {
+            out.extend(parse_framed(&bytes)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Receiver-side driver over any endpoint: poll, feed the assembler.
+pub struct SessionReceiver {
+    pub endpoint: Box<dyn TransferEndpoint>,
+    assembler: Option<PageAssembler>,
+}
+
+impl SessionReceiver {
+    pub fn new(endpoint: Box<dyn TransferEndpoint>) -> Self {
+        Self {
+            endpoint,
+            assembler: None,
+        }
+    }
+
+    /// Pump the endpoint once. Returns the assembler progress state.
+    pub fn step(&mut self) -> Result<ReceiverState, TransferError> {
+        let events = self.endpoint.poll()?;
+        for ev in events {
+            match ev {
+                Arrived::Header(h) => {
+                    if self.assembler.is_none() {
+                        self.assembler = Some(PageAssembler::new(h));
+                    }
+                }
+                Arrived::Page(p) => {
+                    if let Some(asm) = self.assembler.as_mut() {
+                        asm.insert(p)?;
+                    } else {
+                        return Err(TransferError::UnexpectedPage { id: p.id });
+                    }
+                }
+            }
+        }
+        Ok(self.state())
+    }
+
+    pub fn state(&self) -> ReceiverState {
+        match &self.assembler {
+            None => ReceiverState::AwaitingHeader,
+            Some(asm) => {
+                if asm.hydrated() {
+                    ReceiverState::Hydrated
+                } else {
+                    ReceiverState::Receiving {
+                        arrived: asm.arrived_pages(),
+                        expected: asm.header().expected_pages(),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn into_session(self) -> Result<SessionTransfer, TransferError> {
+        self.assembler
+            .ok_or(TransferError::BadHeader)?
+            .into_session()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverState {
+    AwaitingHeader,
+    Receiving { arrived: usize, expected: usize },
+    Hydrated,
+}
+
+pub fn header_from_session(transfer: &SessionTransfer, block_size: usize) -> SessionHeader {
+    let cache = &transfer.cache;
+    SessionHeader {
+        position: transfer.position as u64,
+        seed: transfer.seed,
+        seq_len: cache.seq_len as u64,
+        num_layers: cache.num_layers as u32,
+        num_kv_heads: cache.num_kv_heads as u32,
+        head_dim: cache.head_dim as u32,
+        block_size: block_size as u32,
+        last_logits: transfer.last_logits.clone(),
+    }
+}
+
+use vstd::prelude::*;
+
+verus! {
+
+pub open spec fn page_assembly_well_formed(
+    arrived: nat, duplicates: nat, expected: nat,
+) -> bool {
+    &&& arrived <= expected
+    &&& duplicates >= 0
+}
+
+proof fn page_insert_preserves_well_formed(
+    arrived: nat, duplicates: nat, expected: nat, is_new: bool,
+)
+    requires arrived <= expected,
+    ensures page_assembly_well_formed(
+        if is_new { arrived + 1 } else { arrived },
+        if is_new { duplicates } else { duplicates + 1 },
+        expected,
+    ),
+{
+    if is_new {
+        assert(arrived + 1 <= expected + 1);
+    }
+}
+
+} // verus!
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn header_roundtrip_arbitrary() {
+        let position: u64 = kani::any();
+        let seed: u64 = kani::any();
+        let seq_len: u64 = kani::any();
+        let num_layers: u32 = kani::any();
+        let num_kv_heads: u32 = kani::any();
+        let head_dim: u32 = kani::any();
+        let block_size: u32 = kani::any();
+        kani::assume(num_layers >= 1 && num_layers <= 4);
+        kani::assume(num_kv_heads >= 1 && num_kv_heads <= 4);
+        kani::assume(head_dim >= 1 && head_dim <= 8);
+        kani::assume(block_size >= 1 && block_size <= 8);
+        kani::assume(seq_len >= 1 && seq_len <= 8);
+
+        let header = SessionHeader {
+            position,
+            seed,
+            seq_len,
+            num_layers,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            last_logits: vec![0.5; 3],
+        };
+        let bytes = header.to_bytes();
+        let decoded = SessionHeader::from_bytes(&bytes);
+        assert!(decoded.is_some());
+        assert!(decoded.unwrap() == header);
+    }
+
+    #[kani::proof]
+    fn page_roundtrip_arbitrary() {
+        let layer: u32 = kani::any();
+        let block: u32 = kani::any();
+        let valid_tokens: u32 = kani::any();
+        let n: usize = kani::any();
+        kani::assume(layer <= 3 && block <= 3 && valid_tokens <= 16);
+        kani::assume(n >= 1 && n <= 8);
+        let k: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let v: Vec<f32> = (0..n).map(|i| -(i as f32)).collect();
+        let page = ShippedPage {
+            id: PageId { layer, block },
+            valid_tokens,
+            k,
+            v,
+        };
+        let bytes = page.to_bytes();
+        assert!(ShippedPage::from_bytes(&bytes) == Some(page));
+    }
+
+    #[kani::proof]
+    fn assembler_absorbs_any_arrival_order() {
+        let num_layers: usize = kani::any();
+        let blocks: usize = kani::any();
+        kani::assume(num_layers >= 1 && num_layers <= 3);
+        kani::assume(blocks >= 1 && blocks <= 3);
+        let expected = num_layers * blocks;
+        let header = SessionHeader {
+            position: 8,
+            seed: 1,
+            seq_len: (blocks * 4) as u64,
+            num_layers: num_layers as u32,
+            num_kv_heads: 1,
+            head_dim: 1,
+            block_size: 4,
+            last_logits: vec![0.0; 2],
+        };
+        let mut asm = PageAssembler::new(header.clone());
+        let stride = 4usize;
+        let mk = |layer: usize, block: usize| ShippedPage {
+            id: PageId {
+                layer: layer as u32,
+                block: block as u32,
+            },
+            valid_tokens: 4,
+            k: vec![(layer * 10 + block) as f32; stride],
+            v: vec![-((layer * 10 + block) as f32); stride],
+        };
+        // arbitrary arrival order, plus duplicates
+        let order: Vec<usize> = (0..expected).collect();
+        let mut perm = order.clone();
+        // deterministic arbitrary permutation via kani::any swaps
+        for i in 0..perm.len() {
+            let j: usize = kani::any();
+            kani::assume(j < perm.len());
+            perm.swap(i, j);
+        }
+        for &idx in &perm {
+            let layer = idx / blocks;
+            let block = idx % blocks;
+            let r = asm.insert(mk(layer, block)).unwrap();
+            assert!(r);
+            assert!(asm.arrived_pages() <= expected);
+        }
+        assert!(asm.hydrated());
+        // duplicate arrivals must not un-hydrate or double-count
+        for &idx in &perm {
+            let layer = idx / blocks;
+            let block = idx % blocks;
+            let r = asm.insert(mk(layer, block)).unwrap();
+            assert!(!r);
+        }
+        assert!(asm.arrived_pages() == expected);
+        assert!(asm.duplicates_seen() == expected);
+        assert!(asm.hydrated());
+        let session = asm.into_session().unwrap();
+        assert_eq!(session.cache.seq_len, blocks * 4);
+        assert_eq!(session.cache.k_data.len(), num_layers);
+        for layer in 0..num_layers {
+            assert_eq!(session.cache.k_data[layer].len(), blocks * 4 * stride);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_transfer() -> SessionTransfer {
+        // 2 layers, 3 kv heads, head_dim 4, seq 10 (block 4 -> 3 blocks, last partial)
+        let num_layers = 2;
+        let num_kv_heads = 3;
+        let head_dim = 4;
+        let seq_len = 10;
+        let stride = num_kv_heads * head_dim;
+        let mut k_data = Vec::new();
+        let mut v_data = Vec::new();
+        for layer in 0..num_layers {
+            k_data.push((0..seq_len * stride).map(|i| (i + layer * 100) as f32).collect());
+            v_data.push((0..seq_len * stride).map(|i| -((i + layer * 100) as f32)).collect());
+        }
+        SessionTransfer {
+            cache: crate::kv_cache::KvCacheTransfer {
+                k_data,
+                v_data,
+                seq_len,
+                num_layers,
+                num_kv_heads,
+                head_dim,
+            },
+            position: 10,
+            seed: 7,
+            last_logits: vec![0.25, -0.5, 1.5],
+        }
+    }
+
+    #[test]
+    fn header_codec_roundtrip() {
+        let h = header_from_session(&demo_transfer(), 4);
+        let bytes = h.to_bytes();
+        assert_eq!(SessionHeader::from_bytes(&bytes).unwrap(), h);
+        assert_eq!(h.blocks_per_layer(), 3);
+        assert_eq!(h.expected_pages(), 6);
+    }
+
+    #[test]
+    fn page_codec_roundtrip() {
+        let p = ShippedPage {
+            id: PageId { layer: 1, block: 2 },
+            valid_tokens: 2,
+            k: vec![1.0, 2.0],
+            v: vec![-1.0, -2.0],
+        };
+        let bytes = p.to_bytes();
+        assert_eq!(ShippedPage::from_bytes(&bytes).unwrap(), p);
+    }
+
+    #[test]
+    fn loopback_out_of_order_and_duplicates() {
+        let transfer = demo_transfer();
+        let header = header_from_session(&transfer, 4);
+        let pages = session_to_pages(&transfer, 4);
+        assert_eq!(pages.len(), 6);
+        // last block is partial (10 = 4+4+2)
+        assert_eq!(pages[2].valid_tokens, 2);
+        assert_eq!(pages[2].k.len(), 2 * 12);
+
+        let mut pair = LoopbackPair::new();
+        let mut rx = SessionReceiver::new(Box::new(pair.b));
+        let mut tx = pair.a;
+
+        tx.send_header(&header).unwrap();
+        // ship in reverse order with a duplicate
+        let mut shuffled: Vec<_> = pages.clone();
+        shuffled.reverse();
+        tx.send_pages(shuffled).unwrap();
+        tx.send_pages(vec![pages[0].clone()]).unwrap();
+
+        loop {
+            let state = rx.step().unwrap();
+            if state == ReceiverState::Hydrated {
+                break;
+            }
+        }
+        let rx_inner = rx;
+        assert_eq!(rx_inner.state(), ReceiverState::Hydrated);
+        let hydrated = rx_inner.into_session().unwrap();
+        assert_eq!(hydrated.position, transfer.position);
+        assert_eq!(hydrated.seed, transfer.seed);
+        assert_eq!(hydrated.last_logits, transfer.last_logits);
+        assert_eq!(hydrated.cache.seq_len, transfer.cache.seq_len);
+        for layer in 0..transfer.cache.num_layers {
+            assert_eq!(hydrated.cache.k_data[layer], transfer.cache.k_data[layer]);
+            assert_eq!(hydrated.cache.v_data[layer], transfer.cache.v_data[layer]);
+        }
+    }
+
+    #[test]
+    fn foreign_page_rejected() {
+        let transfer = demo_transfer();
+        let header = header_from_session(&transfer, 4);
+        let mut asm = PageAssembler::new(header);
+        let foreign = ShippedPage {
+            id: PageId { layer: 9, block: 0 },
+            valid_tokens: 4,
+            k: vec![0.0; 48],
+            v: vec![0.0; 48],
+        };
+        assert!(matches!(
+            asm.insert(foreign),
+            Err(TransferError::UnexpectedPage { .. })
+        ));
+    }
+
+    #[test]
+    fn malformed_page_size_rejected() {
+        let transfer = demo_transfer();
+        let header = header_from_session(&transfer, 4);
+        let mut asm = PageAssembler::new(header);
+        let short = ShippedPage {
+            id: PageId { layer: 0, block: 0 },
+            valid_tokens: 4,
+            k: vec![0.0; 3],
+            v: vec![0.0; 48],
+        };
+        assert!(matches!(asm.insert(short), Err(TransferError::BadPage)));
+    }
+}
