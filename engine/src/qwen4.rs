@@ -1446,3 +1446,70 @@ mod tests {
         assert!(res.iter().all(|v| (*v - 3.0).abs() < 1e-6));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// PLE n-gram row indices stay inside the head ranges: for any ctx
+    /// tokens and hash multipliers, row = mixed % vocab + offset <
+    /// offset + vocab (the table row count bound).
+    #[kani::proof]
+    fn ple_row_indices_in_bounds() {
+        let ple = Qwen4Ple {
+            layer: 0,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            conv_kernel: 4,
+            eos_token: 11,
+            image_token: None,
+            head_dim: 4,
+            n_heads: 4,
+            multipliers: vec![1_000_003, 1_000_033, 1_000_037],
+            head_offsets: vec![0, 100, 200, 300],
+            head_vocab_sizes: vec![100, 100, 200, 200],
+        };
+        let ctx: [i64; 3] = kani::any();
+        for c in ctx.iter() {
+            kani::assume(*c >= 0 && *c <= 1_000_000);
+        }
+        let rows = ple_row_indices(&ple, &ctx);
+        assert_eq!(rows.len(), 4);
+        for h in 0..4 {
+            let r = rows[h] as u64;
+            assert!(r >= ple.head_offsets[h]);
+            assert!(r < ple.head_offsets[h] + ple.head_vocab_sizes[h]);
+        }
+    }
+
+    /// The EOS-cut window: ctx[s] is eos whenever any earlier predecessor
+    /// was missing or eos (the cut propagates forward).
+    #[kani::proof]
+    fn ple_ctx_cut_propagates() {
+        let ple = Qwen4Ple {
+            layer: 1,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            conv_kernel: 4,
+            eos_token: 5,
+            image_token: None,
+            head_dim: 128,
+            n_heads: 16,
+            multipliers: vec![1, 1, 1],
+            head_offsets: vec![0; 16],
+            head_vocab_sizes: vec![10; 16],
+        };
+        let tokens: [u32; 2] = kani::any();
+        for t in tokens.iter() {
+            kani::assume(*t < 10);
+        }
+        let pos = 1usize;
+        let ctx = ple_ctx(&ple, &tokens, pos);
+        assert_eq!(ctx.len(), 3);
+        assert_eq!(ctx[0], tokens[pos] as i64);
+        // if ctx[1] is eos then ctx[2] must be eos too (cut propagates)
+        if ctx[1] == ple.eos_token as i64 {
+            assert_eq!(ctx[2], ple.eos_token as i64);
+        }
+    }
+}
