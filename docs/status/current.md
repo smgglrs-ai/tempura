@@ -5463,6 +5463,26 @@ within noise of a0a4dc78a).**
 
 ## Open work (verified gaps — do not assume these are done)
 
+- [ ] **Qwen4 support (ADDED 2026-12-04 — released today: Qwen/Qwen4-35B-A3B,
+      Apache-2.0, GGUFs on HF incl. unsloth Q4_K_M that llama-cli loads)**.
+      The architecture (per the HF model card + Qwen3.8-Flash-Next preview):
+      40 layers = 10 cycles of [3x Gated DeltaNet + 1x Qwen Sparse Attention
+      (QSA)], every layer paired with MoE (256 experts, 8 routed + 1 shared,
+      ~3B active of 35B); PLE N-GRAM embedding (+20B params: a 10M
+      bigram/trigram table at layer 2, only 16 rows read per token) with a
+      GATED RESIDUAL over 4 parallel streams; 1M context; vision encoder
+      (out of scope v1, the standing precedent). OVERLAP with existing
+      machinery: GDN (qwen35 hybrid, GPU-validated), deepseek/Qwen MoE
+      routing, gemma-4 PLE (kin, but the N-gram lookup semantics are new).
+      NEW mechanisms to build: QSA (sparse attention with token selection —
+      "up to 512 selected groups, 2,048 selected tokens"; structurally
+      MoE-routing-shaped selection over the KV) and the 4-stream gated
+      residual. Validation: ppl vs llama.cpp if their support is real
+      (community GGUFs load with llama-cli TODAY — verify their numerics
+      maturity first; else the HF-transformers ladder like the MLA round).
+      Vehicle: the 35B-A3B Q4_K_M (fits /data/models); a smaller Qwen4
+      variant if one ships.
+
 - [ ] **Native paged attention kernel (planned: .lean/plan.yml
       p20-paged-attention-kernel). NEXT UP (decided 2026-11-11, after the
       cuda-oxide update to a0a4dc78a absorbed + CI made green): the item is
