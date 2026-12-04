@@ -125,6 +125,85 @@ minimal base; the GPU warning inside the container is UCX scanning
 device nodes (harmless, CPU path); `podman network create` gives
 container-name DNS for free — the sidecar needs no published ports.
 
+**UPDATE 4 (same day, branch `network-disagg`): ROUND 4 — PAGE-GRANULAR
+TRANSFER OF THE PAGED CACHE (the production p24 protocol).** The wire
+format, MdExchange brokers, and NIXL byte-mover are UNCHANGED; what
+changed is the cache shape on both ends.
+- **Sender:** `paged_to_pages(&PagedKvCache)` + `header_from_paged` —
+  PageId {layer, logical block} maps onto the paged cache's block
+  tables; each ShippedPage payload is the physical page's K/V rows for
+  that logical block, the last logical block trimmed to its valid
+  tokens (same convention as the contiguous path, so
+  PageAssembler::insert's size checks apply unchanged).
+- **Receiver:** `PagedKvCache::hydrate_block` (new) allocates a FRESH
+  physical page per landed block, copies its rows, and sets the
+  BlockTable entry — the block table IS the out-of-order absorption
+  point (blocks land in any order; per-layer tables absorb
+  independently). `PagedPageAssembler` wraps the round-3 PageAssembler
+  (dedup/foreign rejection/conservation unchanged) and extends
+  conservation: `cache.allocator().in_use() == arrived_pages()` at all
+  times. `PagedPageAssembler::new` rejects `seq_len > max_seq_len`,
+  `expected_pages > total_pages`, and `block_size == 0` up front;
+  `hydrate_block` shape-checks (layer/logical-block bounds, k==v len,
+  stride multiple, <= page_stride). `PagedSessionReceiver` is the
+  endpoint-driver twin of SessionReceiver; `PagedSession::
+  into_transfer` materializes via k/v_contiguous for the CPU decode
+  worker. `PagedKvCache::with_dims` (dimensional constructor, `new`
+  delegates) + num_layers/num_kv_heads/head_dim/page_stride accessors.
+- **Gates (fishtank, netdisagg-xhost, tip 689d57d):** engine battery
+  274/274 (271 + 3 new: paged roundtrip out-of-order+duplicates,
+  pool-exhaustion/foreign rejection, and the e2e
+  `test_network_paged_transfer_matches_local_pipeline` — prefill into a
+  real PagedKvCache, ship pages REVERSED + a duplicate, hydrate into a
+  FRESH PagedKvCache, k/v_contiguous byte-equal to the source, decode
+  token-identical to single-process). All three pd gates PASS with the
+  same tokens [178, 244, 27, 27, 93]: pd-network (same-host
+  two-process), pd-podman (two containers), pd-crosshost (laptop
+  prefill -> LAN NIXL/UCX -> fishtank decode).
+- **Kani — HONEST VERDICT (one --harness per run, xhost,
+  --ignore-global-asm; findings hold for the whole round-3/4 harness
+  set):** `header_roundtrip_arbitrary` VERIFICATION SUCCESSFUL.
+  `page_roundtrip_arbitrary` NOT VERIFIED: symex completes (31 s,
+  29,100 VCCs / 9,317 after simplification) but CBMC reproducibly dies
+  in PROPOSITIONAL REDUCTION ("appears to have run out of memory") at
+  ~260 s wall — three mitigations measured (payload n<=4;
+  from_bytes chunks_exact+map/take/collect rewritten as index loops;
+  Option<ShippedPage> structural equality replaced with field-wise
+  asserts; #[kani::unwind(12)]): none changed the profile.
+  `assembler_absorbs_any_arrival_order` and the NEW
+  `paged_assembler_absorbs_any_arrival_order` TIMEOUT at both 2400 s
+  and 5400 s — stuck in CBMC SYMEX (never reaches VCC generation;
+  2424 loop-unwinding messages in 90 min ~= 2.2 s/step). Bounds
+  shrunk to layers <= 2 x blocks <= 2, unwind(8)/(16), 6-page pool,
+  block_size 2; PageAssembler::find rewritten from iter().position()
+  to an index loop; ShippedPage::from_bytes and the harness Vec
+  constructions de-iterator-ized. Profiled blow-up: ~2/3 of the unwind
+  messages sit in code UNREACHABLE from the harness logic (core
+  memchr_naive/memchr_aligned/memcmp, fmt LowerHex, tokenizers Vec
+  extends: 788+240+241+136+112 of 2424) — CBMC unwinds every loop in
+  the constructed goto model to the harness-wide unwind bound, and
+  with the Vec<(PageId, ShippedPage)> heap state each step costs ~2 s.
+  NEXT LEVERS (future round): kani::stub the unrelated
+  instantiations, cfg(kani) fixed-array storage in the assembler, or
+  verify the assembler in a minimal standalone crate. The harnesses
+  stay in-tree (not deleted, not faked); not wired into kani.yml CI
+  this round by instruction. Kani lessons recorded: (a) a harness
+  with NO #[kani::unwind] unwinds symbolic-bound loops unbounded —
+  CBMC segfaulted (status 139) at iteration 4095; (b) the unwind
+  bound applies tree-wide, so bound 64 made every fill/find loop cost
+  64 unwind steps — bound tightly; (c) symbolic-length iterator
+  chains (chunks_exact().map().collect(), iter().position(),
+  (0..n).map().collect()) are the grind shape; index loops +
+  while+push are the tractable form.
+- **v1 limits:** decode-side hydration materializes to contiguous
+  (no paged-resident CPU decode — TransformerModel's forward consumes
+  the plain KvCache); one physical page per logical block, no partial
+  last-page packing across sessions; the nixl_pd example gained no
+  paged mode (the wire bytes are identical — paged_to_pages emits the
+  same ShippedPage stream, so a paged mode only swaps the sender's
+  source and the receiver's hydration, both gated by the unit + e2e
+  tests here).
+
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route

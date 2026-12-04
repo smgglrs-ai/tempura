@@ -147,7 +147,12 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     `disaggregated.rs` (`PrefillWorker`/`DecodeWorker` traits +
     `SessionTransfer`), `net_transfer.rs` (p24 network KV transfer:
     page-granular SessionTransfer protocol, out-of-order `PageAssembler`,
-    loopback endpoint — always compiled), `nixl_backend.rs` (feature
+    loopback endpoint — always compiled; PAGED path (2026-12-04):
+    `paged_to_pages`/`PagedPageAssembler`/`PagedSessionReceiver` ship a
+    PagedKvCache session's logical blocks and hydrate them into a fresh
+    PagedKvCache with the BLOCK TABLE as the out-of-order absorption
+    point — conservation `allocator.in_use() == arrived_pages`,
+    e2e-token-identical to the monolithic path), `nixl_backend.rs` (feature
     `nixl`: the NIXL/UCX byte-mover over `vendor/nixl-sys`; semantics
     live in net_transfer.rs above it), `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),
