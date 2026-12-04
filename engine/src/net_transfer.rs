@@ -839,7 +839,6 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
     fn page_roundtrip_arbitrary() {
         let layer: u32 = kani::any();
         let block: u32 = kani::any();
@@ -881,7 +880,6 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
     fn assembler_absorbs_any_arrival_order() {
         let num_layers: usize = kani::any();
         let blocks: usize = kani::any();
@@ -950,13 +948,13 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
     fn paged_assembler_absorbs_any_arrival_order() {
         let num_layers: usize = kani::any();
         let blocks: usize = kani::any();
         // small pool: every internal loop (allocator free-list collect,
-        // page-vector fills, find scans) must stay well under the unwind
-        // bound — CBMC unwinds every loop to the harness-wide bound
+        // page-vector fills, find scans) must stay tightly assumed-bounded
+        // -- CBMC unwinds loops dynamically and the assumes cap every trip
+        // count
         let block_size: usize = 2;
         let total_pages: usize = 6;
         let max_seq_len: usize = 16;
