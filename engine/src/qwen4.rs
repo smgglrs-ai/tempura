@@ -728,6 +728,9 @@ pub fn forward_qwen4(
             Some(&format!("{prefix}.hc_attn_inject.weight")),
         );
 
+        if std::env::var("TEMPURA_Q4_TD").is_ok() {
+            td_dump(&format!("hc_mixed_attn-{layer}"), &cur);
+        }
         match layer_kinds[layer] {
             LayerKind::DeltaNet => {
                 gdn_sublayer_qwen4(
