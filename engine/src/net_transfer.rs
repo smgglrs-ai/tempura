@@ -15,7 +15,6 @@
 //! (`valid_tokens < block_size`); it is trimmed on materialization.
 
 use crate::session::SessionTransfer;
-use std::collections::HashMap;
 
 pub const TRANSFER_BLOCK_TOKENS: usize = 16;
 
@@ -209,14 +208,18 @@ pub fn session_to_pages(transfer: &SessionTransfer, block_size: usize) -> Vec<Sh
 /// Absorbs out-of-order (and duplicated) page arrivals; `hydrated` exactly
 /// when all expected distinct pages are present.
 ///
+/// Storage is a linear-scan Vec (not a HashMap): the page count per session
+/// is small (hundreds), and linear search keeps indexing decidable for
+/// Kani/Verus — a symbolic-keyed HashMap is opaque to both.
+///
 /// Invariants (Kani-bounded, Verus-unbounded on the counters):
-/// - `arrived.len() <= header.expected_pages()` (no double-count)
-/// - `hydrated() == (arrived.len() == expected_pages())`
-/// - a duplicate page never increments `arrived`
+/// - `pages.len() <= header.expected_pages()` (no double-count)
+/// - `hydrated() == (pages.len() == expected_pages())`
+/// - a duplicate page never increments the page count
 #[derive(Debug)]
 pub struct PageAssembler {
     header: SessionHeader,
-    pages: HashMap<PageId, ShippedPage>,
+    pages: Vec<(PageId, ShippedPage)>,
     duplicates: usize,
 }
 
@@ -224,7 +227,7 @@ impl PageAssembler {
     pub fn new(header: SessionHeader) -> Self {
         Self {
             header,
-            pages: HashMap::new(),
+            pages: Vec::new(),
             duplicates: 0,
         }
     }
@@ -245,6 +248,10 @@ impl PageAssembler {
         self.pages.len() == self.header.expected_pages()
     }
 
+    fn find(&self, id: PageId) -> Option<usize> {
+        self.pages.iter().position(|(pid, _)| *pid == id)
+    }
+
     /// Insert one arrived page. Rejects pages outside the announced shape
     /// (conservation: a foreign page can never complete a session).
     pub fn insert(&mut self, page: ShippedPage) -> Result<bool, TransferError> {
@@ -259,11 +266,16 @@ impl PageAssembler {
         if !last && (page.k.len() != expected_len || page.v.len() != expected_len) {
             return Err(TransferError::BadPage);
         }
-        let is_new = self.pages.insert(page.id, page).is_none();
-        if !is_new {
-            self.duplicates += 1;
+        match self.find(page.id) {
+            Some(_) => {
+                self.duplicates += 1;
+                Ok(false)
+            }
+            None => {
+                self.pages.push((page.id, page));
+                Ok(true)
+            }
         }
-        Ok(is_new)
     }
 
     /// Materialize the hydrated session. Only valid when `hydrated()`.
@@ -283,13 +295,13 @@ impl PageAssembler {
             let mut k = Vec::with_capacity(h.seq_len as usize * stride);
             let mut v = Vec::with_capacity(h.seq_len as usize * stride);
             for block in 0..h.blocks_per_layer() {
-                let page = self
-                    .pages
-                    .get(&PageId {
+                let idx = self
+                    .find(PageId {
                         layer: layer as u32,
                         block,
                     })
                     .expect("hydrated guarantees every page");
+                let page = &self.pages[idx].1;
                 k.extend_from_slice(&page.k);
                 v.extend_from_slice(&page.v);
             }
@@ -597,6 +609,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(64)]
     fn assembler_absorbs_any_arrival_order() {
         let num_layers: usize = kani::any();
         let blocks: usize = kani::any();
