@@ -12415,7 +12415,12 @@ impl CutileInferenceWrapper {
                 // CPU during GPU inference (token embedding lookup).
                 if let Some(ref mut qw) = self.model.quantized_weights {
                     let rss_before = crate::model::current_rss_mb();
-                    if self.model.config.layer_kinds.is_some() {
+                    if self.model.config.qwen4.is_some() {
+                        // Qwen4 stage 1: host-bridged -- every tensor stays
+                        // CPU/mmap-resident (the norms/small tensors, the
+                        // PLE table gather and the CPU qmm fallback all
+                        // read qw directly).
+                    } else if self.model.config.layer_kinds.is_some() {
                         // Hybrid: only the FFN + lm_head tensors were
                         // uploaded -- free exactly those; the host-bridged
                         // attention (self_attn) and GDN (ssm) weights, every
@@ -14390,19 +14395,27 @@ mod tests {
     fn test_qwen4_forward_deterministic_and_shaped() {
         let cfg = qwen4_tiny_config();
         let qw = qwen4_random_weights(&cfg, 7);
-        let model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         let prompt: Vec<u32> = (0..12).collect();
         let mut s1 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 2);
-        let l1 = model.forward(&mut s1, &prompt);
-        let l2 = model.forward(&mut s2, &prompt);
+        let fwd = |s: &mut InferenceSession| {
+            crate::qwen4::forward_qwen4(
+                &qw,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                s,
+                &prompt,
+            )
+        };
+        let l1 = fwd(&mut s1);
+        let l2 = fwd(&mut s2);
         assert_eq!(l1.len(), cfg.vocab_size);
         assert!(l1.iter().all(|v| v.is_finite()), "no NaN/Inf logits");
         assert_eq!(l1, l2, "bit-deterministic across sessions");
         assert_eq!(s1.position, 12);
         // decode continuation (state threading: conv history, PLE n-gram,
         // QSA indexer caches)
-        let l3 = model.forward(&mut s1, &[5]);
+        let l3 = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut s1, &[5]);
         assert_eq!(l3.len(), cfg.vocab_size);
         assert!(l3.iter().all(|v| v.is_finite()));
     }
@@ -14420,10 +14433,15 @@ mod tests {
         let cfg = qwen4_tiny_config();
         let prompt: Vec<u32> = (0..12).collect();
 
-        let cpu_model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         let qw_cpu = qwen4_random_weights(&cfg, 11);
         let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
-        let cpu_logits = cpu_model.forward(&mut s_cpu, &prompt);
+        let cpu_logits = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
 
         let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
         wrapper.load_quantized(qwen4_random_weights(&cfg, 11));
@@ -14454,7 +14472,13 @@ mod tests {
         cmp(&cpu_logits, &gpu_logits, "prefill");
 
         // Decode continuation (m=1 GEMVs through the same bridge).
-        let cpu_next = cpu_model.forward(&mut s_cpu, &[5]);
+        let cpu_next = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[5],
+        );
         let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
         cmp(&cpu_next, &gpu_next, "decode");
     }
