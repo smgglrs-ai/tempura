@@ -10340,17 +10340,22 @@ impl CutileGpuModel {
         self.scratch.borrow_mut()[SLOT_Q4_BRIDGE] = None;
         let out = self.gemm_any_d2d_slot(&a, weight_name, m, SLOT_Q4_BRIDGE);
         let host = self.download_device_tensor(&out);
+        // The pooled prefill outputs can be LARGER than m*n (grown by an
+        // earlier bigger call); the GEMM writes the m rows PACKED at the
+        // start -- extract [r*n, (r+1)*n) slices, not stride rows.
+        if host.len() < m * n {
+            panic!(
+                "qwen4_gpu_qmm: {weight_name} output too small: got {} elems, \
+                 expected m*n = {m}*{n} (out shape {:?})",
+                host.len(),
+                out.shape()
+            );
+        }
         if host.len() == m * n {
             return Some(host);
         }
-        assert_eq!(
-            host.len() % m,
-            0,
-            "qwen4_gpu_qmm: {weight_name} output not row-divisible"
-        );
-        let stride = host.len() / m;
         Some((0..m)
-            .flat_map(|r| host[r * stride..r * stride + n].iter().copied())
+            .flat_map(|r| host[r * n..(r + 1) * n].iter().copied())
             .collect())
     }
 
