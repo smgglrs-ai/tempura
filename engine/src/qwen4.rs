@@ -865,6 +865,9 @@ fn qsa_sublayer(
     qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_dim, h);
     qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_dim, h);
 
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
+        td_dump("qfull-3", &qfull);
+    }
     // -- per-head QK-norm ---------------------------------------------------
     let qnw = qw.get_f32(&format!("{prefix}.self_attn.q_norm.weight")).unwrap();
     let knw = qw.get_f32(&format!("{prefix}.self_attn.k_norm.weight")).unwrap();
@@ -884,6 +887,10 @@ fn qsa_sublayer(
         .get_f32(&format!("{prefix}.self_attn.indexer_q_norm.weight"))
         .unwrap();
     apply_head_rmsnorm(&mut q_idx, iqnw, m, n_idx_h, idx_dim, eps);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
+        td_dump("indexer_q-3", &q_idx);
+        td_dump("indexer_k_raw-3", &k_raw);
+    }
     imrope_text(&mut q_idx, m, n_idx_h, idx_dim, idx_rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
 
     // store raw keys at their cells
@@ -999,6 +1006,9 @@ fn qsa_sublayer(
         }
     }
 
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
+        td_dump("attn_pregate-3", &attn_out);
+    }
     // sigmoid gate per head + o_proj
     if has_q_gate {
         for t in 0..m {
@@ -1011,6 +1021,9 @@ fn qsa_sublayer(
         }
     }
     qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
+        td_dump("attn_output-3", out);
+    }
 }
 
 /// MoE FFN with sigmoid-gated shared expert (build_layer_ffn: softmax
