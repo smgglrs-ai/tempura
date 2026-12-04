@@ -67,12 +67,28 @@ quants loadable at all).**
   TEMPURA_QMM_F32 changes the corr by <0.001. Tokenization identical
   (297193 tokens, 580 chunks both sides; pre=qwen4 tiktoken through the
   existing gpt2-BPE path).
+- (6b) THE THIRD BUG (found by the SMOKE, would have silently inflated
+  every eval): forward() must return ONE vocab-wide logits row for the
+  LAST position -- my m-row return made eval score the prefill position
+  off ROW 0 (argmax over 5x vocab picked out-of-vocab token ids,
+  panicking embed_token in the server; eval's first scored position per
+  chunk used wrong-row logits). FIXED (last-row return;
+  TEMPURA_Q4_ALL_LOGITS=1 restores all rows for probing). Server smoke
+  after the fix: raw completions "The capital of France is Paris."
+  (coherent factual, greedy) and chat "the largest planet in the solar
+  system ... Answer: Jupiter" -- both PASS through
+  tempura serve (port 8431, no chat template in the GGUF so the raw
+  fallback renders plain prompts; the Qwen4 tokenizer-compat template
+  integration is a recorded follow-up).
 - (6) GATES (fishtank, CPU, vehicle unsloth UD-Q4_K_M merged 35GB at
   /data/qwen4/model.gguf -- sha256-verified against the HF LFS oids):
   llama.cpp a4e5552 CPU -ngl 0: 2-chunk ppl 4.8309, 32-chunk ppl
-  PPL32_LLAMA. tempura CPU: 2-chunk ppl 5.2907 (ratio 1.0952),
-  32-chunk ppl PPL32_TEMPURA (ratio PPL32_RATIO, gate 1.10 --
-  VERDICT_PPL), 0 NaN steps; per-chunk ~200 s (llama ~17 s -- the v1
+  6.0318 +/- 0.17. tempura CPU: 32-chunk ppl **6.1215** (avg nll
+  1.8118, 8160 tokens, 0 NaN steps, 7174 s = ~3.7 min/chunk vs llama's
+  17 s) = **1.0149x llama.cpp -- PASS** (gate 1.10). The mid-run
+  2-chunk 1.095 included the row-0 logits bug below; chunk-level
+  cumulative ratios wander 0.99-1.06 with corpus heterogeneity and
+  converge at 32. per-chunk ~200 s (llama ~17 s -- the v1
   scalar attention + per-expert GEMVs are unoptimized, correctness
   first). Full local suite: engine 270 + kernels suites pass.
 - (7) FISHTANK FS INCIDENT (operational, not tempura): the
