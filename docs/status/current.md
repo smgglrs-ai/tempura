@@ -1,3 +1,91 @@
+**STATUS 2026-12-05 (branch `qwen4-gpu2`: Qwen4 GPU STAGE 2, round 1 —
+the bridge slot-drain fix landed + the GROUND-TRUTH DIAGNOSIS of the
+decode/prefill walls; the device-resident forward is correctly scoped
+as the next round's build from this evidence. GPU ppl gate HELD.)**
+
+- (1) WHAT LANDED (stage 2a, the recorded decode lever): the
+  `qwen4_gpu_qmm` host bridge no longer unconditionally drains
+  `SLOT_Q4_BRIDGE`. The stage-1 drain forced the Q4K kpar self-heal on
+  EVERY m=1 quant GEMV (a fresh synced device alloc + pool put-back the
+  next call drained again: ~195k `[g4-slot-heal]` allocs per 2-chunk
+  ppl run). The slot is bridge-dedicated and each result is downloaded
+  before the next GEMV writes, so stream-ordered reuse of one buffer is
+  safe. Two refinements after the first attempt halved the heals but
+  left ~96/step: (a) the !fits drain must only fire for dtypes that
+  actually WRITE the slot -- Q4K always (kpar borrow-write); Q6K only
+  when the oxide kpar route is absent (the Q6K oxide-kpar path
+  allocates its own output and never touches the slot -- draining for
+  the Q6K hc mixers n=8192 / lm_head left the pool empty and the next
+  Q4K expert GEMV healed again); (b) the bridge slot is PREALLOCATED at
+  the qwen4 Q4K max-n in preallocate_scratch so it never regrows.
+  Result: 98,718 -> 941 heals per 2-chunk run (the residue = the two
+  prefill m>1 drains + first-step warm-up). TEMPURA_Q4_BRIDGE_DRAIN=1
+  restores the stage-1 behavior (bisect).
+- (2) THE HONEST HEADLINE: the heal fix did NOT move the wall (2-chunk
+  GPU 115.4 -> 114.4 s, ppl 5.0210 unchanged, 0 NaN, deterministic
+  across reruns; ONE outlier run printed 5.0225 -- a single non-
+  reproduced 0.03% nll deviation, recorded as an observation, not
+  characterized). The eval wall was never the alloc.
+- (3) THE DIAGNOSIS (this round's real deliverable -- two probes):
+  (a) `TEMPURA_Q4_GEMM_STATS` dispatch counters (landed, env-gated):
+  **ZERO device-map misses** -- every bridge GEMM hits the device
+  (f32/q4k/q6k/q2 maps). ~390k bridge calls per 512-token chunk =
+  ~1,523 bridged GEMMs per m=1 decode step (40 layers x ~38: hc 4,
+  sublayer ~6, MoE 8 experts x 3 + router + shared 4).
+  (b) nsys on a chunk: **GPU ~1% busy**; the wall is pure host-side
+  per-crossing overhead -- each bridged GEMM pays String name
+  format! + HashMap lookup, RefCell/Arc traffic, an activation H2D
+  upload and a result D2H download with a stream sync (~74 us each at
+  decode; 113 ms/step = 8.8 tok/s eval-class; the server's generate
+  loop adds un-attributed host cost on top for 2.1 tok/s).
+  PREFILL (58.1 s/chunk,
+  16x llama CUDA's 3.56 s) is the same crossing storm at m=512 PLUS
+  per-expert GEMMs at m~16 (~247 non-empty experts x 3 per layer --
+  the stage-1 "~1500 GEMMs/chunk" estimate was ~25x low; the real
+  count is ~390k/chunk because the MoE experts are bridged
+  individually).
+  CONSEQUENCE FOR STAGE 2: the win is NOT new kernels first -- it is
+  killing crossings. Even before the full device-resident forward,
+  the biggest single lever is the MoE: grouping the decode experts
+  through the mla-fast3/4 machinery (contiguous per-layer expert
+  blobs + `q4k_gemv_sm120_kpar8_moe` / the q6k grouped down + device
+  or host routing) would replace 24 of the ~38 crossings per layer
+  with ~5 (one xin upload, grouped gate/up with the on-device silu
+  epilogue, grouped down, one D2H) -- roughly 2x decode. The full
+  device-resident forward (hc=4 streams as named LIFO buffers, HC
+  mixer/combine + QSA + GDN + PLE as cutile kernels, hybrid-resident
+  template) remains the structural fix for both walls and is the
+  next round's build.
+- (4) GATES (this round, all on /data/qwen4/model.gguf): engine cutile
+  suite 283/283 at both commits; tiny-config GPU-vs-CPU logits
+  unchanged (in suite); 2-chunk GPU ppl 5.0210 x3 deterministic,
+  0 NaN; **32-chunk gate PASS: GPU ppl 6.1440 = 1.0186x llama.cpp
+  CUDA (llama side re-run in-bench via LLAMA_PPL=/data/llama-qwen4/
+  build/bin/llama-perplexity + LD_LIBRARY_PATH), 0 NaN steps,
+  1858.7 s = 58.1 s/chunk** (stage-1 baseline: 6.1607 = 1.0182x,
+  58.6 s/chunk -- ppl within the corpus wander class, wall -0.5 s =
+  the heal fix's honest non-effect). Server smoke (port 8433, greedy):
+  "The capital of France is" -> " Paris. The capital of France is not
+  Lyon. ..." -- coherent, PASS. Decode measured BOTH classes: server
+  generation 32 tok in 16.1 s = **2.1 tok/s** (the stage-1 "~2 tok/s"
+  was server-class); eval scoring steps 113 ms = **8.8 tok/s**
+  equivalent -- the 4x server gap is un-attributed host-side per-token
+  overhead (trace recording / response building; recorded follow-up).
+- (5) OPEN ITEMS (recorded, priority order for the next round):
+  1. grouped MoE for qwen4 decode (the mla-fast3 blob + dispatch
+     template; the experts are mixed-dtype Q4K gate/up + Q6K-requant
+     down -- the blob builder must mirror maybe_upload_q4k_RAW's
+     format choice per tensor);
+  2. the device-resident forward (hybrid-resident template; the GDN
+     chain through cutile_deltanet with the sigmoid-z delta; HC
+     grouped-RMSNorm + sigmoid-gate + mean-reduce kernels; QSA
+     indexer selection via the moe_route top-k pattern + cell-index
+     indirection FA);
+  3. the m=1 decode graph LAST;
+  4. the one-off 5.0225 nll outlier (un-characterized; rerun 3x
+     reproduced 5.0210 exactly -- if it recurs, compute-sanitizer).
+
+
 **STATUS 2026-12-04e (branch `qwen4-gpu`: the Qwen4-35B-A3B GPU path, STAGE 1
 LANDED AND GATED — every projection GEMM on the device through a host
 bridge, the layer loop/state on the validated CPU reference; GPU ppl
