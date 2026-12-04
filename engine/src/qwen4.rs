@@ -33,6 +33,50 @@ use tempura_kernels::{DeltaNet, RMSNorm};
 /// for qwen4) + typed ggml registry + mmap Q4K/Q6K + f32 fallback.
 pub(crate) use crate::deltanet_host::qmm;
 
+/// Stage-1 GPU executor: when a `CutileGpuModel` holds the projection,
+/// `qmm` runs as upload -> device GEMM -> download (see
+/// `CutileGpuModel::qwen4_gpu_qmm`); anything missing from the device
+/// maps falls through to the exact CPU path. All non-GEMM stages (the
+/// HC elementwise mix/combine, QSA selection + attention, the GDN
+/// recurrence, PLE conv, MoE routing) stay on this CPU reference.
+pub(crate) struct Q4Exec<'a> {
+    #[cfg(feature = "cutile")]
+    pub gpu: Option<&'a crate::cutile_gpu_forward::CutileGpuModel>,
+}
+
+impl<'a> Q4Exec<'a> {
+    pub(crate) fn cpu() -> Self {
+        Q4Exec {
+            #[cfg(feature = "cutile")]
+            gpu: None,
+        }
+    }
+}
+
+impl Q4Exec<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn qmm(
+        &self,
+        qw: &QuantizedWeights,
+        a: &[f32],
+        name: &str,
+        out: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) {
+        #[cfg(feature = "cutile")]
+        if let Some(g) = self.gpu {
+            if let Some(res) = g.qwen4_gpu_qmm(a, name, m, n, k) {
+                debug_assert_eq!(res.len(), out.len());
+                out.copy_from_slice(&res);
+                return;
+            }
+        }
+        exec.qmm(qw, a, name, out, m, n, k);
+    }
+}
+
 /// Per-session Qwen4 state: the QSA indexer caches and the PLE n-gram
 /// window/conv history. The GDN conv/recurrence state lives in the
 /// session's `DeltaNetState`; the attention K/V in the session's
@@ -158,6 +202,7 @@ fn imrope_text(
 /// stream [m * h] and the inject weights [m * hc] (zeros when the mixer
 /// has no inject -- the final head mixer).
 fn hc_mix(
+    exec: &Q4Exec,
     qw: &QuantizedWeights,
     cfg: &ModelConfig,
     q4: &Qwen4Extras,
@@ -197,7 +242,7 @@ fn hc_mix(
         .or_else(|| qw.get_f32(down_name).map(|w| w.len() / hc_dim));
     if down_cols == Some(lr) {
         // head mixer: plain down, no inject
-        qmm(qw, &xn, down_name, &mut lo, m, lr, hc_dim);
+        exec.qmm(qw, &xn, down_name, &mut lo, m, lr, hc_dim);
         for v in lo.iter_mut() {
             *v *= 1.0 / hc as f32;
         }
@@ -206,7 +251,7 @@ fn hc_mix(
         // scaled 1/hc before the split (llama.cpp build_hc_mix)
         let n_lo = lr + hc;
         let mut lo_inject = vec![0.0f32; m * n_lo];
-        qmm(qw, &xn, down_name, &mut lo_inject, m, n_lo, hc_dim);
+        exec.qmm(qw, &xn, down_name, &mut lo_inject, m, n_lo, hc_dim);
         for v in lo_inject.iter_mut() {
             *v *= 1.0 / hc as f32;
         }
@@ -226,7 +271,7 @@ fn hc_mix(
     }
 
     let mut gate = vec![0.0f32; m * hc_dim];
-    qmm(qw, &lo, up_name, &mut gate, m, hc_dim, lr);
+    exec.qmm(qw, &lo, up_name, &mut gate, m, hc_dim, lr);
     if std::env::var("TEMPURA_Q4_TD").is_ok() && norm_name.contains("layers.0.") {
         td_dump("hc_lo_silu-0", &lo);
         td_dump("hc_gate-0", &gate);
@@ -268,6 +313,7 @@ fn hc_combine(res_hc: &mut [f32], block_out: &[f32], inject: &[f32], m: usize, h
 /// qwen4). Takes the HC-mixer output (no input norm here -- the mixer
 /// replaces it). `out` receives the out_proj result BEFORE the combine.
 fn gdn_sublayer_qwen4(
+    exec: &Q4Exec,
     qw: &QuantizedWeights,
     cfg: &ModelConfig,
     q4: &Qwen4Extras,
@@ -317,15 +363,15 @@ fn gdn_sublayer_qwen4(
     if has_qkvz {
         let full = qkv_cols + dn_dim;
         let mut buf = vec![0.0f32; m * full];
-        qmm(qw, input, &qkvz_name, &mut buf, m, full, h);
+        exec.qmm(qw, input, &qkvz_name, &mut buf, m, full, h);
         for t in 0..m {
             qkv[t * qkv_cols..(t + 1) * qkv_cols].copy_from_slice(&buf[t * full..t * full + qkv_cols]);
             z_gate[t * dn_dim..(t + 1) * dn_dim]
                 .copy_from_slice(&buf[t * full + qkv_cols..(t + 1) * full]);
         }
     } else if has_qkv {
-        qmm(qw, input, &qkv_name, &mut qkv, m, qkv_cols, h);
-        qmm(qw, input, &gate_name, &mut z_gate, m, dn_dim, h);
+        exec.qmm(qw, input, &qkv_name, &mut qkv, m, qkv_cols, h);
+        exec.qmm(qw, input, &gate_name, &mut z_gate, m, dn_dim, h);
     } else {
         panic!("qwen4: layer {layer} has neither qkvz nor qkv GDN projection");
     }
@@ -339,7 +385,7 @@ fn gdn_sublayer_qwen4(
     let mut alpha = vec![0.0f32; m * dn_heads];
     if qw.get_f32(&ba_name).is_some() || qw.get_typed(&ba_name).is_some() {
         let mut ba = vec![0.0f32; m * 2 * dn_heads];
-        qmm(qw, input, &ba_name, &mut ba, m, 2 * dn_heads, h);
+        exec.qmm(qw, input, &ba_name, &mut ba, m, 2 * dn_heads, h);
         for t in 0..m {
             beta[t * dn_heads..(t + 1) * dn_heads]
                 .copy_from_slice(&ba[t * 2 * dn_heads..t * 2 * dn_heads + dn_heads]);
@@ -348,8 +394,8 @@ fn gdn_sublayer_qwen4(
             );
         }
     } else {
-        qmm(qw, input, &format!("{prefix}.ssm.beta.weight"), &mut beta, m, dn_heads, h);
-        qmm(qw, input, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, dn_heads, h);
+        exec.qmm(qw, input, &format!("{prefix}.ssm.beta.weight"), &mut beta, m, dn_heads, h);
+        exec.qmm(qw, input, &format!("{prefix}.ssm.alpha.weight"), &mut alpha, m, dn_heads, h);
     }
 
     // beta = sigmoid(beta); gate = softplus(alpha + dt_bias) * ssm_a
@@ -488,7 +534,7 @@ fn gdn_sublayer_qwen4(
     if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
         td_dump("dn_out-0", &dn_out);
     }
-    qmm(qw, &dn_out, &format!("{prefix}.ssm.out_proj.weight"), out, m, h, dn_dim);
+    exec.qmm(qw, &dn_out, &format!("{prefix}.ssm.out_proj.weight"), out, m, h, dn_dim);
     if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
         td_dump("linear_attn_out-0", out);
     }
@@ -580,6 +626,44 @@ fn ple_ctx(ple: &Qwen4Ple, tokens: &[u32], pos: usize) -> Vec<i64> {
 /// The full Qwen4 CPU forward. Returns logits [m * vocab].
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 pub fn forward_qwen4(
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    q4: &Qwen4Extras,
+    session: &mut InferenceSession,
+    token_ids: &[u32],
+) -> Vec<f32> {
+    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids)
+}
+
+/// Stage-1 GPU entry (TEMPURA_NO_Q4_GPU=1 bisects to the CPU forward):
+/// every projection GEMM runs on the device via
+/// [`CutileGpuModel::qwen4_gpu_qmm`]; the layer loop, state and all
+/// non-GEMM stages are the CPU reference unchanged.
+#[cfg(feature = "cutile")]
+#[allow(clippy::too_many_arguments)]
+pub fn forward_qwen4_on_gpu(
+    gpu: &crate::cutile_gpu_forward::CutileGpuModel,
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    q4: &Qwen4Extras,
+    session: &mut InferenceSession,
+    token_ids: &[u32],
+) -> Vec<f32> {
+    forward_qwen4_exec(
+        &Q4Exec {
+            gpu: Some(gpu),
+        },
+        qw,
+        cfg,
+        q4,
+        session,
+        token_ids,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn forward_qwen4_exec(
+    exec: &Q4Exec,
     qw: &QuantizedWeights,
     cfg: &ModelConfig,
     q4: &Qwen4Extras,
@@ -711,7 +795,7 @@ pub fn forward_qwen4(
         if let Some(ple) = &q4.ple {
             if ple.layer == layer {
                 let emb = ple_emb.as_ref().unwrap();
-                apply_ple(qw, cfg, q4, ple, layer, emb, &mut res_hc, m, &mut q4state);
+                apply_ple(exec, qw, cfg, q4, ple, layer, emb, &mut res_hc, m, &mut q4state);
             }
         }
 
@@ -720,6 +804,7 @@ pub fn forward_qwen4(
         }
         // -- attention-side HC mixer ---------------------------------------
         let (cur, inject) = hc_mix(
+            exec,
             qw,
             cfg,
             q4,
@@ -737,6 +822,7 @@ pub fn forward_qwen4(
         match layer_kinds[layer] {
             LayerKind::DeltaNet => {
                 gdn_sublayer_qwen4(
+                    exec,
                     qw,
                     cfg,
                     q4,
@@ -751,6 +837,7 @@ pub fn forward_qwen4(
             }
             LayerKind::Attention => {
                 qsa_sublayer(
+                    exec,
                     qw,
                     cfg,
                     q4,
@@ -770,6 +857,7 @@ pub fn forward_qwen4(
 
         // -- FFN-side HC mixer + MoE ---------------------------------------
         let (fcur, finject) = hc_mix(
+            exec,
             qw,
             cfg,
             q4,
@@ -780,7 +868,7 @@ pub fn forward_qwen4(
             &format!("{prefix}.hc_ffn_up.weight"),
             Some(&format!("{prefix}.hc_ffn_inject.weight")),
         );
-        moe_ffn(qw, cfg, layer, &fcur, m, &mut block_out);
+        moe_ffn(exec, qw, cfg, layer, &fcur, m, &mut block_out);
         if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
             td_dump("ffn_moe_out-0", &block_out);
         }
@@ -789,6 +877,7 @@ pub fn forward_qwen4(
 
     // -- final head mixer + lm_head ----------------------------------------
     let (mixed, _) = hc_mix(
+        exec,
         qw,
         cfg,
         q4,
@@ -810,7 +899,7 @@ pub fn forward_qwen4(
     let last = if all { 0 } else { (m - 1) * h };
     let mut logits = vec![0.0f32; rows * cfg.vocab_size];
     for r in 0..rows {
-        qmm(
+        exec.qmm(
             qw,
             &mixed[last + r * h..last + (r + 1) * h],
             "lm_head.weight",
@@ -834,6 +923,7 @@ pub fn forward_qwen4(
 /// build_attn_qsa, single sequence, cache-order cells).
 #[allow(clippy::too_many_arguments)]
 fn qsa_sublayer(
+    exec: &Q4Exec,
     qw: &QuantizedWeights,
     cfg: &ModelConfig,
     q4: &Qwen4Extras,
@@ -870,7 +960,7 @@ fn qsa_sublayer(
         .unwrap_or(2 * q_dim);
     let has_q_gate = q_cols > q_dim;
     let mut qfull = vec![0.0f32; m * q_cols];
-    qmm(qw, input, &q_name, &mut qfull, m, q_cols, h);
+    exec.qmm(qw, input, &q_name, &mut qfull, m, q_cols, h);
     let mut q = vec![0.0f32; m * q_dim];
     let mut gate = vec![0.0f32; m * q_dim];
     for t in 0..m {
@@ -884,8 +974,8 @@ fn qsa_sublayer(
     }
     let mut k = vec![0.0f32; m * kv_dim];
     let mut v = vec![0.0f32; m * kv_dim];
-    qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_dim, h);
-    qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_dim, h);
+    exec.qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_dim, h);
+    exec.qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_dim, h);
 
     if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
         td_dump("qfull-3", &qfull);
@@ -902,9 +992,9 @@ fn qsa_sublayer(
 
     // -- indexer: raw keys (no norm, no rope) + normed/roped queries --------
     let mut k_raw = vec![0.0f32; m * idx_dim];
-    qmm(qw, input, &format!("{prefix}.self_attn.indexer_k_proj.weight"), &mut k_raw, m, idx_dim, h);
+    exec.qmm(qw, input, &format!("{prefix}.self_attn.indexer_k_proj.weight"), &mut k_raw, m, idx_dim, h);
     let mut q_idx = vec![0.0f32; m * n_idx_h * idx_dim];
-    qmm(qw, input, &format!("{prefix}.self_attn.indexer_q_proj.weight"), &mut q_idx, m, n_idx_h * idx_dim, h);
+    exec.qmm(qw, input, &format!("{prefix}.self_attn.indexer_q_proj.weight"), &mut q_idx, m, n_idx_h * idx_dim, h);
     let iqnw = qw
         .get_f32(&format!("{prefix}.self_attn.indexer_q_norm.weight"))
         .unwrap();
@@ -1042,7 +1132,7 @@ fn qsa_sublayer(
             }
         }
     }
-    qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
+    exec.qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
     if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
         td_dump("attn_output-3", out);
     }
@@ -1050,7 +1140,15 @@ fn qsa_sublayer(
 
 /// MoE FFN with sigmoid-gated shared expert (build_layer_ffn: softmax
 /// gating, norm weights, llama.cpp clamps the weight sum to F16_MIN).
-fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32], m: usize, out: &mut [f32]) {
+fn moe_ffn(
+    exec: &Q4Exec,
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    layer: usize,
+    input: &[f32],
+    m: usize,
+    out: &mut [f32],
+) {
     let h = cfg.hidden_size;
     let prefix = format!("model.layers.{layer}");
     let n_experts = cfg.n_experts;
@@ -1078,19 +1176,19 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
         let mut gate = vec![0.0f32; m * e_inter];
         let mut up = vec![0.0f32; m * e_inter];
         let mut mid = vec![0.0f32; m * e_inter];
-        qmm(qw, input, &format!("{prefix}.mlp.gate_proj.weight"), &mut gate, m, e_inter, h);
-        qmm(qw, input, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, e_inter, h);
+        exec.qmm(qw, input, &format!("{prefix}.mlp.gate_proj.weight"), &mut gate, m, e_inter, h);
+        exec.qmm(qw, input, &format!("{prefix}.mlp.up_proj.weight"), &mut up, m, e_inter, h);
         for i in 0..mid.len() {
             mid[i] = silu(gate[i]) * up[i];
         }
-        qmm(qw, &mid, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, e_inter);
+        exec.qmm(qw, &mid, &format!("{prefix}.mlp.down_proj.weight"), out, m, h, e_inter);
         return;
     }
     let e_inter = e_inter.unwrap();
 
     // router: softmax over all experts, top-k, renormalize
     let mut router = vec![0.0f32; m * n_experts];
-    qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
+    exec.qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
     if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && m == 1 {
         td_dump("ffn_moe_logits-0", &router);
         let mut mx = f32::NEG_INFINITY;
@@ -1166,8 +1264,8 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
         let mut mid = vec![0.0f32; toks.len() * e_inter];
         let mut eout = vec![0.0f32; toks.len() * h];
         let td_this = std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && e == 164 && m == 1;
-        qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
-        qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
+        exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
+        exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
         if td_this {
             td_dump("moe_e164_gate", &gate);
             td_dump("moe_e164_up", &up);
@@ -1178,7 +1276,7 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
         if td_this {
             td_dump("moe_e164_swiglu", &mid);
         }
-        qmm(qw, &mid, &format!("{prefix}.mlp.experts.{e}.down_proj.weight"), &mut eout, toks.len(), h, e_inter);
+        exec.qmm(qw, &mid, &format!("{prefix}.mlp.experts.{e}.down_proj.weight"), &mut eout, toks.len(), h, e_inter);
         if td_this {
             td_dump("moe_e164_down", &eout);
         }
@@ -1208,13 +1306,13 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
         let mut s_mid = vec![0.0f32; m * s_inter];
         let mut s_out = vec![0.0f32; m * h];
         let mut shared_gate = vec![0.0f32; m];
-        qmm(qw, input, &format!("{prefix}.mlp.shared_experts.gate_proj.weight"), &mut s_gate, m, s_inter, h);
-        qmm(qw, input, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, s_inter, h);
+        exec.qmm(qw, input, &format!("{prefix}.mlp.shared_experts.gate_proj.weight"), &mut s_gate, m, s_inter, h);
+        exec.qmm(qw, input, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, s_inter, h);
         for i in 0..s_mid.len() {
             s_mid[i] = silu(s_gate[i]) * s_up[i];
         }
-        qmm(qw, &s_mid, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut s_out, m, h, s_inter);
-        qmm(qw, input, &sh_gate_name, &mut shared_gate, m, 1, h);
+        exec.qmm(qw, &s_mid, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut s_out, m, h, s_inter);
+        exec.qmm(qw, input, &sh_gate_name, &mut shared_gate, m, 1, h);
         for t in 0..m {
             let g = sigmoid(shared_gate[t]);
             for j in 0..h {
@@ -1229,6 +1327,7 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
 /// add over the hc streams.
 #[allow(clippy::too_many_arguments)]
 fn apply_ple(
+    exec: &Q4Exec,
     qw: &QuantizedWeights,
     cfg: &ModelConfig,
     q4: &Qwen4Extras,
@@ -1249,8 +1348,8 @@ fn apply_ple(
     // key [m, hc_dim], value [m, h]
     let mut key = vec![0.0f32; m * hc_dim];
     let mut value = vec![0.0f32; m * h];
-    qmm(qw, emb, &format!("{prefix}.ple.key.weight"), &mut key, m, hc_dim, emb_dim);
-    qmm(qw, emb, &format!("{prefix}.ple.value.weight"), &mut value, m, h, emb_dim);
+    exec.qmm(qw, emb, &format!("{prefix}.ple.key.weight"), &mut key, m, hc_dim, emb_dim);
+    exec.qmm(qw, emb, &format!("{prefix}.ple.value.weight"), &mut value, m, h, emb_dim);
 
     let grouped_norm = |x: &mut [f32], w: &[f32]| {
         for t in 0..m {
