@@ -89,6 +89,13 @@ fn arena_capacity() -> usize {
         << 20
 }
 
+/// Remote-capable NIXL backend to use (TEMPURA_NIXL_BACKEND, default UCX —
+/// the POSIX plugin supportsLocal only and cannot carry agent-to-agent
+/// transfers or metadata).
+fn backend_name() -> String {
+    std::env::var("TEMPURA_NIXL_BACKEND").unwrap_or_else(|_| "UCX".to_string())
+}
+
 /// Out-of-band metadata broker: how a receiver's NIXL metadata + arena
 /// location reach the sender before any transfer.
 #[derive(Clone)]
@@ -182,10 +189,10 @@ impl NixlReceiver {
     pub fn new(name: &str, exchange: &MdExchange) -> Result<Self, TransferError> {
         let agent = Agent::new(name).map_err(|e| TransferError::Backend(e.to_string()))?;
         let (_mems, params) = agent
-            .get_plugin_params("POSIX")
+            .get_plugin_params(&backend_name())
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         let backend = agent
-            .create_backend("POSIX", &params)
+            .create_backend(&backend_name(), &params)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         let mut arena = DramBuffer::new(vec![0u8; arena_capacity()]);
         arena.register_with(&agent)?;
@@ -229,13 +236,16 @@ impl TransferEndpoint for NixlReceiver {
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         for (_agent_name, messages) in taken.iter() {
             for msg in messages {
-                if msg.len() != 8 {
-                    return Err(TransferError::Backend("bad notification".into()));
-                }
                 let stream_len: usize = msg
                     .trim()
                     .parse()
-                    .map_err(|_| TransferError::Backend("bad notification".into()))?;
+                    .map_err(|_| {
+                        TransferError::Backend(format!(
+                            "bad notification: {:?} (len {})",
+                            msg,
+                            msg.len()
+                        ))
+                    })?;
                 let arena = &self.arena.data;
                 if stream_len > arena.len() {
                     return Err(TransferError::Backend("stream longer than arena".into()));
@@ -263,10 +273,10 @@ impl NixlSender {
     pub fn new(name: &str, receiver_name: &str, exchange: &MdExchange) -> Result<Self, TransferError> {
         let agent = Agent::new(name).map_err(|e| TransferError::Backend(e.to_string()))?;
         let (_mems, params) = agent
-            .get_plugin_params("POSIX")
+            .get_plugin_params(&backend_name())
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         let backend = agent
-            .create_backend("POSIX", &params)
+            .create_backend(&backend_name(), &params)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         Ok(Self {
             agent,
@@ -304,6 +314,12 @@ impl NixlSender {
 
         let stream = std::mem::take(&mut self.pending);
         let stream_len = stream.len();
+        if self.remote_len > 0 && stream_len > self.remote_len {
+            return Err(TransferError::Backend(format!(
+                "stream {stream_len}B exceeds receiver arena {}B",
+                self.remote_len
+            )));
+        }
         let mut local = DramBuffer::new(stream);
         local.register_with(&self.agent)?;
 
@@ -314,7 +330,9 @@ impl NixlSender {
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         let mut remote_dlist = XferDescList::new(MemType::Dram)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
-        remote_dlist.add_desc(self.remote_addr, self.remote_len, 0);
+        // NIXL pairs local/remote descriptors by size: the remote desc must
+        // cover exactly the stream bytes at the arena's base.
+        remote_dlist.add_desc(self.remote_addr, stream_len, 0);
 
         let mut xfer_args = OptArgs::new().map_err(|e| TransferError::Backend(e.to_string()))?;
         xfer_args

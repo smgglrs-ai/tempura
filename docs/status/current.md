@@ -1,3 +1,82 @@
+**STATUS 2026-12-04 (branch `network-disagg`: p24 network KV transfer —
+ROUND 1. The PD-disaggregation byte-mover EXISTS and WORKS over real
+NIXL/UCX: page-granular SessionTransfer shipping with out-of-order +
+duplicate absorption, verified-Rust semantics over a trusted byte-mover
+boundary, real UCX roundtrip + loopback e2e gates PASS, TLA+ transfer
+state machine model-checked clean. Two-process + zero-copy + server
+coordinator remain open.)**
+
+- **(1) THE LAYERING (the TCB decision from the 2026-12-03/04 design
+  discussion, now code).** `engine/src/net_transfer.rs` (always compiled)
+  owns EVERYTHING semantic: the wire format (hand-rolled fixed-width LE
+  codecs for `SessionHeader` + `ShippedPage` — no serializer dep,
+  Kani-checkable), `session_to_pages`/`PageAssembler` (block-granular
+  page split of a `SessionTransfer`, ANY arrival order, duplicates
+  counted-not-absorbed, foreign/malformed pages rejected, `hydrated`
+  IFF all expected distinct pages present), `LoopbackEndpoint` +
+  `SessionReceiver` (the requested/in-flight/hydrated state machine).
+  `engine/src/nixl_backend.rs` (feature `nixl`) is the byte-mover and
+  NOTHING else: it moves one framed stream into the peer's registered
+  DRAM arena via a NIXL Write and reports the stream length through the
+  transfer's notification. NIXL/UCX are trusted infrastructure (same
+  tier as libcuda); every ordering/dedup/conservation decision is in
+  verified Rust above the FFI.
+- **(2) VENDORED BINDING.** `vendor/nixl-sys/` = upstream
+  ai-dynamo/nixl `src/bindings/rust` @ bf36ea0e, de-workspaced, source
+  UNMODIFIED (Apache-2.0), standalone workspace (root Cargo.toml
+  `exclude`). Optional engine dep behind feature `nixl`; default builds
+  and CI never see it. The binding itself is bindgen over a C shim
+  (wrapper.cpp) — the unsafe surface is upstream's, audited not owned.
+- **(3) NO-ROOT NIXL+UCX RUNTIME ON THE LAPTOP (repro recipe).** NIXL
+  built from the kv-mesh external/nixl checkout (meson, POSIX+UCX
+  plugins, python bindings disabled via a local 3-line meson patch —
+  pybind11 absent; upstreamable) into ~/.local/nixl; UCX 1.19.0 from
+  source into ~/.local/ucx with `--enable-mt` (REQUIRED — stock UCX
+  lacks the MT support the NIXL UCX plugin needs: "UCX library does not
+  support multi-threading") and GCC-16 needs
+  -Wno-error=discarded-qualifiers/-deprecated-openmp. Test env:
+  TEMPURA_NIXL_TESTS=1 NIXL_PREFIX=~/.local/nixl
+  LD_LIBRARY_PATH=~/.local/nixl/lib64:~/.local/ucx/lib
+  NIXL_PLUGIN_DIR=~/.local/nixl/lib64/plugins. LEARNED THE HARD WAY:
+  the POSIX plugin is supportsRemote()=false — cross-agent transfers
+  and get_local_md REQUIRE UCX (or another remote-capable backend);
+  UCX works fine over loopback TCP/shm with no NIC. NIXL pairs
+  local/remote xfer descriptors BY SIZE — the remote desc must cover
+  exactly the stream bytes, not the whole arena.
+- **(4) GATES (all green).** (a) loopback e2e
+  `test_network_transfer_matches_local_pipeline` (disaggregated.rs):
+  prefill → pages shipped in REVERSE order → hydration → decode ==
+  single-process generate, byte-identical tokens (the p11 gate over
+  the wire protocol); (b) REAL NIXL roundtrip
+  `nixl_backend::tests::nixl_posix_roundtrip` (ignored-by-default,
+  TEMPURA_NIXL_TESTS=1): both agents in-process over UCX, byte-exact
+  K/V page equality end-to-end; (c) 271/271 engine tests; (d) TLA+
+  `tla/KvTransfer.tla` TLC-checked clean (58951 states: page
+  conservation, no double-count, no early hydration, no progress after
+  fail, terminal stutter for decodable states); (e) Kani harnesses
+  (header/page codec roundtrips + assembler-absorbs-any-arrival-order
+  with arbitrary permutations + duplicates) running on fishtank (the
+  memory-expensive-stuff-on-fishtank rule; the local run was killed at
+  21/30 GB). Inline verus!{} specs for the assembler conservation
+  counters; canonical proofs to extend in verus-verified/ next round.
+- **(5) V1 LIMITS (recorded, do not paper over).** ONE flush in flight
+  (single-slot arena, no seq/ack — a second flush can overwrite an
+  unread stream); copy-based staging (zero-copy directly from
+  PagedKvCache page memory is the follow-up); fixed 64 MiB arena
+  (TEMPURA_NIXL_ARENA_MB); receiver can only be a receiver.
+- **(6) OPEN (next rounds).** Two-process acceptance test (the actual
+  p24 criterion: PrefillWorker + DecodeWorker in SEPARATE processes,
+  MdExchange::dir file-based handoff is already implemented but
+  unexercised); cross-host laptop↔fishtank transfer (UCX needed on
+  fishtank — build pending); page-granular transfer of the PAGED cache
+  (BlockTable-level, not the plain KvCache's contiguous rows — the
+  assembler already absorbs out-of-order logical blocks, the block
+  table IS the absorption point per the plan); server coordinator mode
+  (route prefill vs decode); verus-verified/ canonical proofs +
+  run-verus.sh module; kani.yml shard for the new harnesses; GPU/VRAM
+  (MemType::Vram + GPUDirect) after the DRAM path is two-process
+  proven.
+
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route

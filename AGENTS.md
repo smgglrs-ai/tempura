@@ -145,7 +145,11 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     TQ1_0/TQ2_0/I2S + PrismML Q1_0/Q2_0 custom ternary (see below).
   - `speculative.rs` (target+draft), `multi_token.rs` (Medusa heads),
     `disaggregated.rs` (`PrefillWorker`/`DecodeWorker` traits +
-    `SessionTransfer`), `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
+    `SessionTransfer`), `net_transfer.rs` (p24 network KV transfer:
+    page-granular SessionTransfer protocol, out-of-order `PageAssembler`,
+    loopback endpoint — always compiled), `nixl_backend.rs` (feature
+    `nixl`: the NIXL/UCX byte-mover over `vendor/nixl-sys`; semantics
+    live in net_transfer.rs above it), `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),
     `tokenizer.rs` (HF tokenizers + GGUF-metadata extraction + chat
     templates), `trace.rs`/`trace_diff.rs` (first-class traces),
@@ -197,8 +201,10 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   `run-verus.sh`.
 
 - **tla/** — TLA+ specs checked with TLC: `BatchScheduler.tla` (KV slot
-  conservation, no double-schedule, no starvation liveness) and
-  `SpeculativeDecoding.tla`.
+  conservation, no double-schedule, no starvation liveness),
+  `SpeculativeDecoding.tla`, and `KvTransfer.tla` (the p24 network KV
+  transfer state machine: page conservation, no double-count, no early
+  hydration, fail→re-prefill fallback).
 
 - **tests-ggml/** — `gen_test_vectors.c` runs against real llama.cpp to
   produce reference binaries (Q4_0/Q4K/Q6K/IQ4XS/IQ4NL quantize/dequant/dot,
@@ -422,7 +428,9 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - Feature flags:
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
     `oxide-gemv`, `npu-intel`, `npu-qualcomm`, `openmp`
-  - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`
+  - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
+    `nixl` (network KV transfer via vendored `vendor/nixl-sys` — needs a
+    local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04)
   - server (lib): `cuda`, `cutile`, `otlp`, `openmp`
   - cli: same four, forwarded to tempura-server (the `tempura` binary lives
     here — `cargo build -p tempura --features otlp` etc.)
