@@ -106,6 +106,25 @@ UCX 1.19 (--enable-mt) + NIXL (UCX+POSIX plugins) at ~/.local/{ucx,nixl}
 — cloned from ai-dynamo/nixl @ bf36ea0e + the python-off meson patch
 (pybind11 absent on both hosts; upstreamable).
 
+**UPDATE 3 (same day): ALL GATES NOW RUN ON FISHTANK — including a
+PODMAN variant.** (a) same-host two-instance gate (bare metal, decode
+on 0.0.0.0:9760 + prefill via 127.0.0.1:9760 sidecar, default UCX —
+loopback is FINE same-host): PASS, tokens identical. (b)
+`scripts/pd-podman-equivalence.sh` (run on the GPU host): TWO
+CONTAINERS on a dedicated podman bridge network — separate netns means
+UCX CANNOT shortcut through host shared memory, the TCP path is
+exercised for real; bind-mounted example binary + ~/.local/{nixl,ucx}
++ staged system abseil (the minimal fedora:45 base lacks libabsl_*),
+`--security-opt label=disable` for the ro bind mounts (SELinux),
+UCX_NET_DEVICES=eth0 + podman DNS (pd-decode:9753) for the sidecar:
+PASS, tokens [178, 244, 27, 27, 93] identical, re-runnable from the
+committed script. (c) the full engine battery + the real-NIXL roundtrip
+moved to fishtank (the memory-expensive-stuff rule; laptop stays for
+editing). Container lessons recorded: only abseil is missing from the
+minimal base; the GPU warning inside the container is UCX scanning
+device nodes (harmless, CPU path); `podman network create` gives
+container-name DNS for free — the sidecar needs no published ports.
+
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route
