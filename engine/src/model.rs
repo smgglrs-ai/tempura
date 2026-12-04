@@ -15394,6 +15394,7 @@ mod tests {
             embedding_scale: false,
             rope_scaling: None,
             gemma4: None,
+            qwen4: None,
         };
 
         let q_dim = heads * head_dim;
@@ -15551,6 +15552,7 @@ mod tests {
             embedding_scale: false,
             rope_scaling: None,
             gemma4: None,
+            qwen4: None,
         };
 
         let q_dim = heads * head_dim;
