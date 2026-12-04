@@ -7113,6 +7113,24 @@ impl CutileGpuModel {
                     .pre_allocate_q8_scratch(max_k, max_n)
                     .expect("pre_allocate_q8_scratch failed");
             }
+            // The qwen4 bridge slot: pre-allocate at the max Q4K n so the
+            // m=1 kpar borrow path never self-heals (each heal is a synced
+            // device alloc; the expert gate/up GEMVs at n=512 fired it
+            // ~96x per decode step before this).
+            if self.config.qwen4.is_some() && max_n > 0 {
+                let mut pool = self.scratch.borrow_mut();
+                if pool[SLOT_Q4_BRIDGE].is_none() {
+                    pool[SLOT_Q4_BRIDGE] = Some(
+                        Arc::new(
+                            api::zeros::<f32>(&[max_n])
+                                .sync_on(stream)
+                                .expect("preallocate_scratch: q4 bridge slot"),
+                        ),
+                    );
+                }
+                let mut cap = self.slot_capacity.borrow_mut();
+                cap[SLOT_Q4_BRIDGE] = cap[SLOT_Q4_BRIDGE].max(max_n);
+            }
         }
 
         // Pre-allocate kpar output scratch for the Q6K sm120 kpar8 GEMV.
@@ -10371,36 +10389,48 @@ impl CutileGpuModel {
         // The old unconditional drain forced the kpar self-heal on EVERY
         // m=1 quant GEMV (a fresh synced device alloc + pool put-back that
         // the next call drained again -- ~195k [g4-slot-heal] allocs per
-        // 2-chunk ppl run, ~2 tok/s decode). Keep a drain only when the
-        // pooled buffer would be too small for this n (the into-slot GEMV
-        // would OOB) or for the m>1 prefill paths (their pool keying is
-        // (slot, n, m) in the nograph pool, but the shared `scratch` slot
-        // discipline there predates the bridge -- keep it drained).
-        // TEMPURA_Q4_BRIDGE_DRAIN=1 restores the stage-1 behavior (bisect).
+        // 2-chunk ppl run, ~2 tok/s decode). Drain ONLY for the dtypes
+        // that actually write into the slot: Q4K always (the kpar
+        // borrow-write), Q6K/Q2 only on their into-slot fallbacks (the
+        // Q6K oxide-kpar route allocates its own output and never touches
+        // the slot -- draining for it left the pool empty and the next
+        // Q4K GEMV self-healed again, the residual ~96 heals/step found on
+        // the 2-chunk probe). TEMPURA_Q4_BRIDGE_DRAIN=1 restores the
+        // stage-1 behavior (bisect).
         let forced_drain =
             m > 1 || std::env::var("TEMPURA_Q4_BRIDGE_DRAIN").as_deref() == Ok("1");
         if forced_drain {
             self.scratch.borrow_mut()[SLOT_Q4_BRIDGE] = None;
         } else {
-            // The into-slot m=1 paths write dw.n elements; the Q6K/Q2
-            // oxide-kpar routes allocate their own output and never touch
-            // the slot (a no-op check for them). Use the DEVICE weight's n
-            // (the buffer must fit what the kernel writes, not the caller's
-            // logical slice).
-            let need = self
+            let q6k_uses_slot = self
+                .oxide_q6k_gemv
+                .as_ref()
+                .map(|o| !o.has_kpar())
+                .unwrap_or(true);
+            let slot_user_n = self
                 .device_weights_q4k
                 .get(weight_name)
                 .map(|d| d.n)
-                .or_else(|| self.device_weights_q6k.get(weight_name).map(|d| d.n))
-                .or_else(|| self.device_weights_q2.get(weight_name).map(|d| d.n))
-                .unwrap_or(n);
-            let mut pool = self.scratch.borrow_mut();
-            let fits = pool[SLOT_Q4_BRIDGE]
-                .as_ref()
-                .map(|t| t.size() >= need)
-                .unwrap_or(true);
-            if !fits {
-                pool[SLOT_Q4_BRIDGE] = None;
+                .or_else(|| {
+                    if q6k_uses_slot {
+                        self.device_weights_q6k.get(weight_name).map(|d| d.n)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    // Q2 always takes the into-slot path.
+                    self.device_weights_q2.get(weight_name).map(|d| d.n)
+                });
+            if let Some(need) = slot_user_n {
+                let mut pool = self.scratch.borrow_mut();
+                let fits = pool[SLOT_Q4_BRIDGE]
+                    .as_ref()
+                    .map(|t| t.size() >= need)
+                    .unwrap_or(true);
+                if !fits {
+                    pool[SLOT_Q4_BRIDGE] = None;
+                }
             }
         }
         let out = self.gemm_any_d2d_slot(&a, weight_name, m, SLOT_Q4_BRIDGE);
