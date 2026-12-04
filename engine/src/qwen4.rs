@@ -542,8 +542,6 @@ pub fn forward_qwen4(
     let p0 = session.position;
     let positions: Vec<u32> = (p0..p0 + m).map(|p| p as u32).collect();
     let layer_kinds = cfg.layer_kinds.as_ref().expect("qwen4: layer_kinds unset");
-    let cache_layer_map = cfg.cache_layer_map();
-
     let mut q4state = match session.qwen4_state.take() {
         Some(st) => st,
         None => {
@@ -814,7 +812,7 @@ fn qsa_sublayer(
             .get_f32(&format!("{prefix}.self_attn.indexer_k_norm.weight"))
             .unwrap();
         let n_complete = (p0 + m) / kpool;
-        let prev = pooled_prev(q4state, attn_idx, idx_dim, n_complete);
+        let prev = (q4state.idx_pooled[attn_idx].len() / idx_dim).min(n_complete);
         {
             let pooled = &mut q4state.idx_pooled[attn_idx];
             if pooled.len() < n_complete * idx_dim {
@@ -922,11 +920,6 @@ fn qsa_sublayer(
         }
     }
     qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
-}
-
-/// Pools already pooled in a previous call (before this call's resize).
-fn pooled_prev(q4state: &Qwen4State, attn_idx: usize, idx_dim: usize, n_complete: usize) -> usize {
-    (q4state.idx_pooled[attn_idx].len() / idx_dim).min(n_complete)
 }
 
 /// MoE FFN with sigmoid-gated shared expert (build_layer_ffn: softmax
