@@ -25,7 +25,7 @@ use tempura_kernels::{Attention, DeltaNet, MatMul, MatMulQ, RMSNorm, RoPE};
 /// Q4K/Q6K and f32 fallbacks. Mirrors `qmm_inner` in `model.rs` minus the
 /// prequantized-activation fast paths (the host bridge is not decode-hot
 /// enough to need them).
-fn qmm(
+pub(crate) fn qmm(
     qw: &QuantizedWeights,
     a: &[f32],
     name: &str,

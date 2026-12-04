@@ -455,38 +455,24 @@ pub fn vec_dot_q5_k_q8_k(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) -> f32 {
         let mut ql_off = 0usize;
         let mut q8_off = 0usize;
 
-        for _chunk in 0..QK / 64 {
+        // ggml-quants.c dequantize_row_q5_K: chunk j covers elements
+        // [64j, 64j+64); element 64j+l takes bit 2j of qh[l] and element
+        // 64j+32+l takes bit 2j+1 of qh[l] (u1 = 1<<2j, u2 = 2<<2j).
+        // (The old code read qh as element-indexed bits -- wrong layout,
+        // found via the qwen4 UD-Q4_K_M expert-down divergence ladder.)
+        for chunk in 0..QK / 64 {
             let sc0 = scales_bytes[is] as i32;
             let sc1 = scales_bytes[is + 1] as i32;
             is += 2;
-            // iterate element by element with direct high-bit lookup
+            let u1 = 1u8 << (2 * chunk);
+            let u2 = 2u8 << (2 * chunk);
             for l in 0..32 {
-                let byte_idx = ql_off + l;
-                let q_lo = (ql[byte_idx] & 0xF) as i32;
-                let hbit_idx = byte_idx;
-                let hbit_byte = hbit_idx / 8;
-                let hbit_shift = hbit_idx % 8;
-                let hbit = if hbit_byte < qh.len() {
-                    ((qh[hbit_byte] >> hbit_shift) & 1) as i32
-                } else {
-                    0
-                };
-                let q = q_lo | (hbit << 4);
-                isum += sc0 * q * y[i].qs[q8_off + l] as i32;
+                let q_lo = (ql[ql_off + l] & 0xF) as i32 + if qh[l] & u1 != 0 { 16 } else { 0 };
+                isum += sc0 * q_lo * y[i].qs[q8_off + l] as i32;
             }
             for l in 0..32 {
-                let byte_idx = ql_off + l;
-                let q_hi = (ql[byte_idx] >> 4) as i32;
-                let hbit_idx = byte_idx + 128; // high nibbles correspond to positions 128..255
-                let hbit_byte = hbit_idx / 8;
-                let hbit_shift = hbit_idx % 8;
-                let hbit = if hbit_byte < qh.len() {
-                    ((qh[hbit_byte] >> hbit_shift) & 1) as i32
-                } else {
-                    0
-                };
-                let q = q_hi | (hbit << 4);
-                isum += sc1 * q * y[i].qs[q8_off + 32 + l] as i32;
+                let q_hi = (ql[ql_off + l] >> 4) as i32 + if qh[l] & u2 != 0 { 16 } else { 0 };
+                isum += sc1 * q_hi * y[i].qs[q8_off + 32 + l] as i32;
             }
             ql_off += 32;
             q8_off += 64;
@@ -1274,6 +1260,68 @@ mod tests {
         assert!(
             (dot - expected).abs() < 0.001,
             "dot={dot}, expected={expected}"
+        );
+    }
+
+    /// Q5_K vec_dot vs the dequant reference (ggml-quants.c layout:
+    /// element 64j+l takes bit 2j of qh[l], element 64j+32+l bit 2j+1).
+    /// The dot previously read qh as element-indexed bits -- found via the
+    /// qwen4 UD-Q4_K_M expert-down divergence ladder (norms inflated
+    /// ~1.2x, [0] values wrong) while TEMPURA_QMM_F32 matched llama.cpp
+    /// exactly. Q5K was never in the C cross-validation set.
+    #[test]
+    fn q5_k_dot_vs_dequant() {
+        use super::super::dequantize::dequantize_row_q5_k;
+        use super::super::helpers::{f16_to_f32, f32_to_f16};
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(1234);
+
+        let blk = BlockQ5K {
+            d: f32_to_f16(0.75),
+            dmin: f32_to_f16(0.5),
+            scales: {
+                let mut sc = [0u8; 12];
+                for b in sc.iter_mut() {
+                    *b = rng.random_range(0..63);
+                }
+                sc
+            },
+            qh: {
+                let mut qh = [0u8; 32];
+                for b in qh.iter_mut() {
+                    *b = rng.random_range(0..=255);
+                }
+                qh
+            },
+            qs: {
+                let mut qs = [0u8; 128];
+                for b in qs.iter_mut() {
+                    *b = rng.random_range(0..=255);
+                }
+                qs
+            },
+        };
+        let mut deq = [0.0f32; 256];
+        dequantize_row_q5_k(&[blk], &mut deq);
+
+        let act: Vec<f32> = (0..256).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let mut q8 = [BlockQ8K {
+            d: 0.0,
+            qs: [0i8; 256],
+            bsums: [0i16; 16],
+        }];
+        quantize_row_q8_k(&act, &mut q8);
+        let dot = vec_dot_q5_k_q8_k(256, &[blk], &q8);
+
+        let d = q8[0].d;
+        let mut expected = 0.0f32;
+        for i in 0..256 {
+            expected += deq[i] * (q8[0].qs[i] as f32 * d);
+        }
+        assert!(
+            (dot - expected).abs() < 0.02 * expected.abs().max(1.0),
+            "q5_k dot={dot} expected~{expected}"
         );
     }
 

@@ -196,7 +196,11 @@ fn main() {
     let t0 = Instant::now();
     let loader_gpu =
         GgufLoader::from_file_quantized(&model_path).expect("failed to open GGUF file");
-    let config = loader_gpu.config.clone();
+    let mut config = loader_gpu.config.clone();
+    // eval sessions only ever hold n_ctx tokens (non-overlapping chunks);
+    // a 1M native context (qwen4) would allocate ~23 GB of CPU KV per
+    // session. Clamp -- llama.cpp's -c does the same.
+    config.max_seq_len = config.max_seq_len.min(n_ctx);
     let metadata = loader_gpu.metadata.clone();
     println!("  Parsed in {:.2}s", t0.elapsed().as_secs_f64());
 

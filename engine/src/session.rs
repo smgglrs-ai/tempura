@@ -25,6 +25,8 @@ pub struct InferenceSession {
     pub cache: KvCache,
     pub paged_cache: Option<PagedKvCache>,
     pub deltanet_state: Option<DeltaNetState>,
+    /// Qwen4 (qwen4exp): QSA indexer caches + PLE n-gram history.
+    pub qwen4_state: Option<crate::qwen4::Qwen4State>,
     pub trace: InferenceTrace,
     pub trace_level: TraceLevel,
     pub position: usize,
@@ -44,6 +46,11 @@ impl InferenceSession {
             cache: KvCache::new(config),
             paged_cache: None,
             deltanet_state,
+            qwen4_state: if config.qwen4.is_some() {
+                Some(crate::qwen4::Qwen4State::new(config))
+            } else {
+                None
+            },
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -69,6 +76,11 @@ impl InferenceSession {
             cache: KvCache::new(config),
             paged_cache: Some(PagedKvCache::new(config, total_pages, block_size)),
             deltanet_state,
+            qwen4_state: if config.qwen4.is_some() {
+                Some(crate::qwen4::Qwen4State::new(config))
+            } else {
+                None
+            },
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -83,6 +95,7 @@ impl InferenceSession {
             cache,
             paged_cache: None,
             deltanet_state: None,
+            qwen4_state: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -146,6 +159,7 @@ impl InferenceSession {
             cache,
             paged_cache: None,
             deltanet_state: None,
+            qwen4_state: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), transfer.seed),
             trace_level,
             position: transfer.position,

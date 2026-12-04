@@ -904,6 +904,55 @@ fn split_fused_qkv(
 /// n_expert]) into per-expert 2D views. The blob is expert-major with each
 /// expert's [n_ff][n_embd] slice contiguous (the convert script stacks the
 /// per-expert HF tensors along dim 0), so the byte slices are exact.
+/// Split a fused 3D `blk.N.ffn_gate_up_exps.weight` (llama.cpp
+/// create_tensor_gate_up_exps, ggml ne = [n_embd, 2*n_ff, n_expert]) into
+/// per-expert gate/up pairs. Expert-major, each expert's [2*n_ff][n_embd]
+/// slice contiguous with gate rows first (llama.cpp build_moe_ffn reads
+/// the same halves). n_ff is block-aligned for every standard quant type,
+/// so the byte slices are exact.
+fn split_fused_gate_up_exps(
+    gguf_name: &str,
+    dims: &[u64],
+    byte_size: usize,
+) -> Option<Vec<(String, Vec<u64>, usize, usize)>> {
+    if dims.len() != 3 {
+        return None;
+    }
+    let name = gguf_name.strip_suffix(".weight")?;
+    let rest = name.strip_prefix("blk.")?;
+    let dot = rest.find('.')?;
+    let blk_n = &rest[..dot];
+    if !rest[dot + 1..].starts_with("ffn_gate_up_exps") {
+        return None;
+    }
+    let n_expert = dims[2] as usize;
+    let k = dims[0] as usize;
+    let n_rows = dims[1] as usize;
+    if n_rows % 2 != 0 || n_expert == 0 || byte_size % n_expert != 0 {
+        return None;
+    }
+    let n_ff = n_rows / 2;
+    let part_len = byte_size / n_expert;
+    let row_bytes = part_len / n_rows;
+    let mut out = Vec::with_capacity(2 * n_expert);
+    for e in 0..n_expert {
+        let base = e * part_len;
+        out.push((
+            format!("blk.{blk_n}.ffn_gate_exps.{e}.weight"),
+            vec![k as u64, n_ff as u64],
+            base,
+            n_ff * row_bytes,
+        ));
+        out.push((
+            format!("blk.{blk_n}.ffn_up_exps.{e}.weight"),
+            vec![k as u64, n_ff as u64],
+            base + n_ff * row_bytes,
+            n_ff * row_bytes,
+        ));
+    }
+    Some(out)
+}
+
 fn split_fused_deepseek_exps(
     gguf_name: &str,
     dims: &[u64],
@@ -1005,9 +1054,15 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
         "output.weight" => return Some("lm_head.weight".into()),
         // Gemma-4 PLE (per-layer embeddings) + proportional-rope factors.
         "per_layer_token_embd.weight" => return Some("model.per_layer_token_embd.weight".into()),
+        "per_layer_token_embd.scale" => return Some("model.per_layer_token_embd.scale".into()),
         "per_layer_model_proj.weight" => return Some("model.per_layer_model_proj.weight".into()),
         "per_layer_proj_norm.weight" => return Some("model.per_layer_proj_norm.weight".into()),
         "rope_freqs.weight" => return Some("model.rope_freqs.weight".into()),
+        // Qwen4 (qwen4exp) head hyper-connection mixer -- there is no
+        // output_norm, the final HC mixer IS the output norm.
+        "output_hc_norm.weight" => return Some("model.hc_head_norm.weight".into()),
+        "output_hc_down.weight" => return Some("model.hc_head_down.weight".into()),
+        "output_hc_up.weight" => return Some("model.hc_head_up.weight".into()),
         _ => {}
     }
 
@@ -1073,6 +1128,31 @@ fn map_gguf_name(gguf_name: &str, arch: &str) -> Option<String> {
             "ssm_ba.weight" => "ssm.beta_alpha.weight",
             "ssm_alpha.weight" => "ssm.alpha.weight",
             "ssm_beta.weight" => "ssm.beta.weight",
+            // Qwen4 (qwen4exp): hyper-connection mixers, the merged
+            // [qkv | z] GDN projection, the QSA indexer, the shared-expert
+            // router and the PLE n-gram module.
+            "hc_attn_norm.weight" => "hc_attn_norm.weight",
+            "hc_attn_down.weight" => "hc_attn_down.weight",
+            "hc_attn_up.weight" => "hc_attn_up.weight",
+            "hc_attn_inject.weight" => "hc_attn_inject.weight",
+            "hc_attn_down_inject.weight" => "hc_attn_down_inject.weight",
+            "hc_ffn_norm.weight" => "hc_ffn_norm.weight",
+            "hc_ffn_down.weight" => "hc_ffn_down.weight",
+            "hc_ffn_up.weight" => "hc_ffn_up.weight",
+            "hc_ffn_inject.weight" => "hc_ffn_inject.weight",
+            "hc_ffn_down_inject.weight" => "hc_ffn_down_inject.weight",
+            "attn_qkv_gate.weight" => "ssm.qkvz_proj.weight",
+            "indexer.q_proj.weight" => "self_attn.indexer_q_proj.weight",
+            "indexer.k_proj.weight" => "self_attn.indexer_k_proj.weight",
+            "indexer.q_norm.weight" => "self_attn.indexer_q_norm.weight",
+            "indexer.k_norm.weight" => "self_attn.indexer_k_norm.weight",
+            "ffn_gate_inp_shexp.weight" => "mlp.gate_inp_shexp.weight",
+            "ple_key.weight" => "ple.key.weight",
+            "ple_value.weight" => "ple.value.weight",
+            "ple_norm_key.weight" => "ple.norm_key.weight",
+            "ple_norm_query.weight" => "ple.norm_query.weight",
+            "ple_norm_conv.weight" => "ple.norm_conv.weight",
+            "ple_conv1d.weight" => "ple.conv1d.weight",
             // deepseek2 MLA (llama.cpp deepseek2.cpp; the split k_b/v_b form
             // from fresh conversions -- the fused attn_kv_b of old GGUFs is
             // NOT supported, re-convert with a current llama.cpp)
@@ -1189,6 +1269,27 @@ impl GgufValue {
         }
     }
 
+    /// Full-width integer array (PLE hash multipliers are 45-bit u64s;
+    /// as_u32_array would truncate them).
+    pub fn as_u64_array(&self) -> Option<Vec<u64>> {
+        match self {
+            GgufValue::Array(arr) => {
+                let mut result = Vec::with_capacity(arr.len());
+                for v in arr {
+                    match v {
+                        GgufValue::U64(x) => result.push(*x),
+                        GgufValue::I64(x) => result.push(*x as u64),
+                        GgufValue::U32(x) => result.push(*x as u64),
+                        GgufValue::I32(x) => result.push(*x as u64),
+                        _ => return None,
+                    }
+                }
+                Some(result)
+            }
+            _ => None,
+        }
+    }
+
     pub fn as_i32_array(&self) -> Option<Vec<i32>> {
         match self {
             GgufValue::Array(arr) => {
@@ -1255,6 +1356,12 @@ fn detect_and_apply_hybrid_layers(
         .get("general.architecture")
         .and_then(|v| v.as_str())
         .unwrap_or("llama");
+
+    // Qwen4 sets layer_kinds (and the GDN geometry) in extract_config,
+    // including the attention.recurrent_layers array form.
+    if config.layer_kinds.is_some() {
+        return;
+    }
 
     // Primary detection: full_attention_interval metadata (Qwen3.5/3.6)
     let interval = metadata
@@ -1506,6 +1613,10 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
                 .as_ref()
                 .and_then(|a| a.first().copied())
         })
+        // all-MoE models (qwen4: every layer routed) carry only the
+        // expert sizes -- llama.cpp n_ff falls back the same way
+        .or_else(|| get_usize("expert_feed_forward_length"))
+        .or_else(|| get_usize("expert_shared_feed_forward_length"))
         .ok_or_else(|| LoadError::GgufParse("missing feed_forward_length in metadata".into()))?;
 
     let num_attention_heads = get_usize("attention.head_count")
@@ -1574,6 +1685,24 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
     let mut num_kv_heads = num_kv_heads;
     let mut mla: Option<crate::config::MlaConfig> = None;
     let mut deepseek_moe: Option<crate::config::DeepSeekMoeConfig> = None;
+    if matches!(arch, "qwen4exp" | "qwen4") && get_usize("expert_count").unwrap_or(0) > 0 {
+        // qwen4 MoE shape for moe_ffn's width fallback (softmax gating,
+        // norm weights, sigmoid-gated shared expert handled by the qwen4
+        // forward itself; unsloth UD quants mix Q4K/Q5K/Q8_0/IQ* per layer,
+        // so the expert width cannot always be derived from the tensor
+        // accessor)
+        deepseek_moe = Some(crate::config::DeepSeekMoeConfig {
+            expert_intermediate_size: get_usize("expert_feed_forward_length")
+                .unwrap_or(intermediate_size),
+            n_shared_experts: 1,
+            leading_dense_layers: 0,
+            sigmoid_gating: false,
+            weights_norm: true,
+            routed_scaling_factor: metadata
+                .get(&format!("{arch}.expert_weights_scale"))
+                .and_then(|v| v.as_f32()),
+        });
+    }
     if matches!(arch, "deepseek2" | "deepseek2-ocr" | "kimi_k2") {
         let kv_lora_rank = get_usize("attention.kv_lora_rank").ok_or_else(|| {
             LoadError::GgufParse("missing attention.kv_lora_rank (deepseek2 MLA)".into())
@@ -1759,6 +1888,152 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
         None
     };
 
+    // Qwen4 extras (llama.cpp src/models/qwen4exp.cpp load_arch_hparams).
+    // The GGUF arch name is "qwen4exp" (Qwen3.8-Flash-Next AND Qwen4 share
+    // it; llama.cpp PR #33626 maps Qwen4* HF classes onto the same
+    // converter).
+    let qwen4: Option<crate::config::Qwen4Extras> = if matches!(arch, "qwen4exp" | "qwen4") {
+        let hc = get_usize("hyper_connection.count").unwrap_or(4);
+        let hc_low_rank = get_usize("hyper_connection.low_rank").unwrap_or(256);
+        let indexer_n_heads = get_usize("attention.indexer.head_count").unwrap_or(4);
+        let indexer_head_dim = get_usize("attention.indexer.key_length").unwrap_or(128);
+        let indexer_top_k = get_usize("attention.indexer.top_k").unwrap_or(2048);
+        let kpool = metadata
+            .get(&format!("{arch}.attention.compress_ratios"))
+            .and_then(|v| v.as_u32_array())
+            .and_then(|a| a.iter().find(|r| **r > 0).map(|r| *r as usize))
+            .unwrap_or(4);
+        let mut rope_sections = [0u32; 4];
+        if let Some(sections) = metadata
+            .get(&format!("{arch}.rope.dimension_sections"))
+            .and_then(|v| v.as_u32_array())
+        {
+            for (i, s) in sections.iter().take(4).enumerate() {
+                rope_sections[i] = *s;
+            }
+        }
+        let mtp_layers = get_usize("nextn_predict_layers").unwrap_or(0);
+
+        // PLE n-gram hash embedding: {arch}.ple.layers is 0-BASED (the
+        // converter already subtracts 1 from HF's 1-based ple_layer_ids).
+        let ple_layers: Vec<usize> = metadata
+            .get(&format!("{arch}.ple.layers"))
+            .and_then(|v| v.as_u32_array())
+            .map(|a| a.iter().map(|v| *v as usize).collect())
+            .unwrap_or_default();
+        let ple = if ple_layers.len() == 1 {
+            let ngram_size = get_usize("ple.ngram_size").unwrap_or(3);
+            let heads_per_ngram = get_usize("ple.heads_per_ngram").unwrap_or(8);
+            let conv_kernel = get_usize("ple.conv_kernel").ok_or_else(|| {
+                LoadError::GgufParse("missing ple.conv_kernel (qwen4 PLE)".into())
+            })?;
+            let eos_token = get_usize("ple.eos_token_id").unwrap_or(0) as u32;
+            let image_token = get_usize("ple.image_token_id").map(|v| v as u32);
+            let head_dim = get_usize("embedding_length_per_layer").unwrap_or_else(|| {
+                // ple_head_dim * n_heads must equal n_embd; the row dim is
+                // the table's width.
+                hidden_size / ((ngram_size - 1) * heads_per_ngram)
+            });
+            let multipliers = metadata
+                .get(&format!("{arch}.ple.layer_multipliers"))
+                .and_then(|v| v.as_u64_array())
+                .ok_or_else(|| {
+                    LoadError::GgufParse("missing ple.layer_multipliers (qwen4 PLE)".into())
+                })?;
+            let head_offsets = metadata
+                .get(&format!("{arch}.ple.head_offsets"))
+                .and_then(|v| v.as_u64_array())
+                .ok_or_else(|| {
+                    LoadError::GgufParse("missing ple.head_offsets (qwen4 PLE)".into())
+                })?;
+            let head_vocab_sizes = metadata
+                .get(&format!("{arch}.ple.head_vocab_sizes"))
+                .and_then(|v| v.as_u64_array())
+                .ok_or_else(|| {
+                    LoadError::GgufParse("missing ple.head_vocab_sizes (qwen4 PLE)".into())
+                })?;
+            Some(crate::config::Qwen4Ple {
+                layer: ple_layers[0],
+                ngram_size,
+                heads_per_ngram,
+                conv_kernel,
+                eos_token,
+                image_token,
+                head_dim,
+                n_heads: (ngram_size - 1) * heads_per_ngram,
+                multipliers,
+                head_offsets,
+                head_vocab_sizes,
+            })
+        } else {
+            if !ple_layers.is_empty() {
+                return Err(LoadError::GgufParse(
+                    "qwen4: only one PLE layer is supported".into(),
+                ));
+            }
+            None
+        };
+
+        Some(crate::config::Qwen4Extras {
+            hc,
+            hc_low_rank,
+            indexer_n_heads,
+            indexer_head_dim,
+            indexer_top_k,
+            kpool,
+            // qwen4exp build_norm_gated: sigmoid output gate, not silu (the
+            // one numerical delta from qwen35's GDN).
+            gdn_sigmoid_z: true,
+            rope_sections,
+            mtp_layers,
+            ple,
+        })
+    } else {
+        None
+    };
+
+    // Qwen4 layer kinds: attention.recurrent_layers array (1/true = GDN),
+    // or full_attention_interval (default 4, qwen4exp.cpp), 1-based from
+    // the end like qwen35: layer i is attention iff (i+1) % interval == 0.
+    let qwen4_layer_kinds: Option<Vec<crate::config::LayerKind>> = if qwen4.is_some() {
+        let recr_bool: Option<Vec<bool>> = metadata
+            .get(&format!("{arch}.attention.recurrent_layers"))
+            .and_then(|v| match v {
+                GgufValue::Array(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match item {
+                            GgufValue::Bool(b) => out.push(*b),
+                            GgufValue::U32(x) => out.push(*x != 0),
+                            GgufValue::I32(x) => out.push(*x != 0),
+                            GgufValue::U64(x) => out.push(*x != 0),
+                            GgufValue::I64(x) => out.push(*x != 0),
+                            _ => return None,
+                        }
+                    }
+                    Some(out)
+                }
+                _ => None,
+            });
+        Some(
+            (0..num_layers)
+                .map(|l| {
+                    let is_recr = match &recr_bool {
+                        Some(a) => a.get(l).map(|v| *v).unwrap_or(false),
+                        None => (l + 1) % 4 != 0,
+                    };
+                    if is_recr {
+                        crate::config::LayerKind::DeltaNet
+                    } else {
+                        crate::config::LayerKind::Attention
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+
     Ok(ModelConfig {
         hidden_size,
         intermediate_size,
@@ -1847,9 +2122,17 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             .get(&format!("{arch}.final_logit_softcapping"))
             .and_then(|v| v.as_f32()),
         embedding_scale: matches!(architecture, crate::config::Architecture::Gemma),
-        layer_kinds: None,
-        deltanet_num_heads: None,
-        deltanet_head_dim: None,
+        layer_kinds: qwen4_layer_kinds,
+        // qwen4 GDN geometry: V heads = ssm.time_step_rank, head dim =
+        // ssm.state_size (llama.cpp: n_v_heads = dt_rank, head_k/v_dim =
+        // d_state). Set here so DeltaNetState::new sizes without relying
+        // on detect_and_apply_hybrid_layers.
+        deltanet_num_heads: qwen4.as_ref().map(|_| {
+            get_usize("ssm.time_step_rank").unwrap_or(num_kv_heads)
+        }),
+        deltanet_head_dim: qwen4
+            .as_ref()
+            .map(|_| get_usize("ssm.state_size").unwrap_or(head_dim)),
         ssm_a: None,
         dt_bias: None,
         rope_attn_factor: metadata
@@ -1857,6 +2140,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             .and_then(|v| v.as_f32())
             .unwrap_or(1.0),
         gemma4,
+        qwen4,
         rope_dim: if std::env::var("TEMPURA_FULL_ROPE").is_ok() {
             None
         } else {
@@ -2056,10 +2340,10 @@ impl GgufLoader {
         // Quantized path uses mmap; for multi-shard we fall back to from_bytes_quantized
         // which loads without mmap so we can merge shards.
         let data0 = std::fs::read(&shards[0])?;
-        let mut loader = Self::from_bytes_quantized(&data0)?;
+        let mut loader = Self::from_bytes_quantized(&data0, false)?;
         for shard_path in &shards[1..] {
             let data = std::fs::read(shard_path)?;
-            let shard = Self::from_bytes_quantized(&data)?;
+            let shard = Self::from_bytes_quantized(&data, false)?;
             loader.tensors.extend(shard.tensors);
             loader.raw_tensors.extend(shard.raw_tensors);
             loader.tensor_dtypes.extend(shard.tensor_dtypes);
@@ -2080,12 +2364,12 @@ impl GgufLoader {
     pub fn from_file_quantized(path: &Path) -> Result<Self, LoadError> {
         let file = std::fs::File::open(path)?;
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
-        let mut loader = Self::from_bytes_quantized(&mmap)?;
+        let mut loader = Self::from_bytes_quantized(&mmap, true)?;
         loader.mmap = Some(mmap);
         Ok(loader)
     }
 
-    fn from_bytes_quantized(data: &[u8]) -> Result<Self, LoadError> {
+    fn from_bytes_quantized(data: &[u8], has_mmap: bool) -> Result<Self, LoadError> {
         let mut offset = 0usize;
 
         let magic = read_u32(data, &mut offset)?;
@@ -2184,6 +2468,7 @@ impl GgufLoader {
             if let Some(parts) = split_fused_qkv(&info.name, &info.dims, byte_size, &metadata)
                 .or_else(|| split_fused_ffn_up(&info.name, &info.dims, byte_size, &metadata))
                 .or_else(|| split_fused_deepseek_exps(&info.name, &info.dims, byte_size))
+                .or_else(|| split_fused_gate_up_exps(&info.name, &info.dims, byte_size))
             {
                 for (name, dims, off, len) in parts {
                     views.push(TensorView {
@@ -2240,11 +2525,32 @@ impl GgufLoader {
                     | GgmlType::F32
                     | GgmlType::F16
                     | GgmlType::BF16
+                    // qwen4 (unsloth UD quants mix these with Q4K/Q6K):
+                    // the ggml vec_dot registry covers them, so they can
+                    // stay mmap-typed instead of ballooning to f32 in RAM
+                    | GgmlType::Q8_0
+                    | GgmlType::Q5K
+                    | GgmlType::Q2K
+                    | GgmlType::Q3K
+                    | GgmlType::IQ4NL
+                    | GgmlType::IQ3S
+                    | GgmlType::IQ2S
+                    | GgmlType::IQ4XS
+                    | GgmlType::IQ1S
+                    | GgmlType::IQ1M
             );
             // I2S/TL1 keep their special dequant routes below.
             let force_dequant = !has_typed_path
                 && !matches!(tv.dtype, GgmlType::I2S | GgmlType::TL1);
             let is_ple_table = mapped_name == "model.per_layer_token_embd.weight";
+            if is_ple_table && has_mmap {
+                // Qwen4's n-gram table is tens of GB (160M rows x 128): keep
+                // it mmap-only, no RAM copy, any dtype -- rows are gathered
+                // and dequantized at lookup time (the gemma-4 PLE pattern).
+                mmap_ranges.insert(mapped_name.clone(), (abs_offset, byte_size, tv.dtype));
+                tensor_dtypes.insert(mapped_name.clone(), tv.dtype);
+                continue;
+            }
             let keep_raw = if is_ple_table {
                 // Gemma-4 PLE table: keep the quantized bytes raw -- the
                 // per-token row dequant happens at lookup time (the f32
@@ -2283,6 +2589,16 @@ impl GgufLoader {
                         | GgmlType::Q4K
                         | GgmlType::Q6K
                         | GgmlType::Q2_0
+                        | GgmlType::Q8_0
+                        | GgmlType::Q5K
+                        | GgmlType::Q2K
+                        | GgmlType::Q3K
+                        | GgmlType::IQ4NL
+                        | GgmlType::IQ3S
+                        | GgmlType::IQ2S
+                        | GgmlType::IQ4XS
+                        | GgmlType::IQ1S
+                        | GgmlType::IQ1M
                 );
             if use_mmap {
                 mmap_ranges.insert(mapped_name.clone(), (abs_offset, byte_size, tv.dtype));
@@ -2731,6 +3047,25 @@ impl GgufLoader {
                         // the legacy gen-1 PrismML LUT kernels (which parse
                         // the OLD QK=128/34 B layout).
                         qw.register_mmap_typed(key, off, len, convert_ggml_type(GgmlType::Q2_0));
+                    }
+                    // The qwen4 PLE table (any dtype, tens of GB) stays
+                    // mmap-only; rows are gathered at lookup time.
+                    GgmlType::F32 => {
+                        qw.register_mmap_typed(key, off, len, convert_ggml_type(GgmlType::F32));
+                    }
+                    // The registry-covered quant types (qwen4's mixed
+                    // Q8_0/Q5K/IQ* GGUFs)
+                    GgmlType::Q8_0
+                    | GgmlType::Q5K
+                    | GgmlType::Q2K
+                    | GgmlType::Q3K
+                    | GgmlType::IQ4NL
+                    | GgmlType::IQ3S
+                    | GgmlType::IQ2S
+                    | GgmlType::IQ4XS
+                    | GgmlType::IQ1S
+                    | GgmlType::IQ1M => {
+                        qw.register_mmap_typed(key, off, len, convert_ggml_type(dtype));
                     }
                     _ => {}
                 }

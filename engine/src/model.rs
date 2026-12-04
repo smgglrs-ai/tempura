@@ -820,6 +820,15 @@ where
 
     pub fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
         if let Some(qw) = &self.quantized_weights {
+            if self.config.qwen4.is_some() {
+                return crate::qwen4::forward_qwen4(
+                    qw,
+                    &self.config,
+                    self.config.qwen4.as_ref().unwrap(),
+                    session,
+                    token_ids,
+                );
+            }
             if self.config.gemma4.is_some() {
                 return self.forward_gemma4_quantized(session, token_ids, qw);
             }
@@ -15385,6 +15394,7 @@ mod tests {
             embedding_scale: false,
             rope_scaling: None,
             gemma4: None,
+            qwen4: None,
         };
 
         let q_dim = heads * head_dim;
@@ -15542,6 +15552,7 @@ mod tests {
             embedding_scale: false,
             rope_scaling: None,
             gemma4: None,
+            qwen4: None,
         };
 
         let q_dim = heads * head_dim;

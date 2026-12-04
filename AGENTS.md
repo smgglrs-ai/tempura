@@ -479,6 +479,22 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent +
       chunked; VALIDATED on real qwen35-family weights: Qwen3.5-0.8B ppl
       1.0017x llama.cpp, Bonsai 2 4B 0.925x, chunked≡recurrent ≤1.4e-4)
+- [x] Qwen4 (qwen4exp arch: Qwen4-35B-A3B, Qwen3.8-Flash-Next) CPU
+      forward -- engine/src/qwen4.rs: hc=4 hyper-connection residual
+      streams (two low-rank mixers/layer + head mixer replace every
+      norm), QSA sparse attention (MQA indexer over pools of 4 cells,
+      top-512-pools+tail selection, dense GQA over the selected cells),
+      sigmoid-z GDN, softmax-topk MoE with sigmoid-gated shared expert
+      on every layer, PLE n-gram hash embedding (16 rows/token from the
+      mmap-only IQ4NL table, EOS-cut windows, gated residual + dilated
+      depthwise conv), IMROPE with rope.dimension_sections. MTP block
+      and vision NOT loaded (v1). VALIDATED vs llama.cpp a4e5552 on
+      unsloth UD-Q4_K_M (2026-12-04, see docs/status): stage ladder
+      exact, 32-token logit corr 0.99+, ppl gate see docs/status. Also
+      FIXED: the tempura-kernels Q5_K vec_dot qh layout bug (inflated
+      every Q5K dot since translation; found by the ladder) and the
+      loader now keeps all registry-covered quant types mmap-typed
+      (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/
