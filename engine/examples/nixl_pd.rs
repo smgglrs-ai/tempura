@@ -124,8 +124,15 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
     // optional 4th arg: host:port switches MdExchange from file-dir to TCP
-    // (cross-host). decode BINDS it; prefill CONNECTS to it.
-    let tcp: Option<std::net::SocketAddr> = args.get(4).and_then(|s| s.parse().ok());
+    // (cross-host). decode BINDS it; prefill CONNECTS to it. Hostnames are
+    // resolved (SocketAddr::parse rejects them).
+    let tcp: Option<std::net::SocketAddr> = args.get(4).and_then(|s| {
+        if let Ok(a) = s.parse() {
+            return Some(a);
+        }
+        use std::net::ToSocketAddrs;
+        s.to_socket_addrs().ok().and_then(|mut it| it.next())
+    });
 
     let exchange = match tcp {
         Some(addr) => MdExchange::tcp(addr),
