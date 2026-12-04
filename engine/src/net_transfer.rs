@@ -1027,6 +1027,155 @@ mod kani_proofs {
             }
         }
     }
+
+    // Fixed-shape twins of the two arrival-order harnesses above: the
+    // symbolic layer/block dimensions make every loop bound a NONLINEAR
+    // product that CBMC cannot prune, so dynamic unwinding runs to the 4096
+    // cap (the recorded segfault class). Here the shape is concrete (2x2),
+    // which makes every production-code loop trip count concrete, while the
+    // ARRIVAL ORDER stays fully symbolic (the property under proof).
+    // No #[kani::unwind]: the attribute makes Kani pass --unwind to CBMC,
+    // whose static goto-unwind pass expands every loop in the whole crate
+    // model to the bound (the round-4 tree-wide blow-up).
+    #[kani::proof]
+    fn assembler_absorbs_any_arrival_order_fixed_dims() {
+        let num_layers = 2usize;
+        let blocks = 2usize;
+        let expected = num_layers * blocks;
+        let header = SessionHeader {
+            position: 8,
+            seed: 1,
+            seq_len: (blocks * 4) as u64,
+            num_layers: num_layers as u32,
+            num_kv_heads: 1,
+            head_dim: 1,
+            block_size: 4,
+            last_logits: vec![0.0; 2],
+        };
+        let mut asm = PageAssembler::new(header.clone());
+        let stride = 4usize;
+        let mk = |layer: usize, block: usize| ShippedPage {
+            id: PageId {
+                layer: layer as u32,
+                block: block as u32,
+            },
+            valid_tokens: 4,
+            k: vec![(layer * 10 + block) as f32; stride],
+            v: vec![-((layer * 10 + block) as f32); stride],
+        };
+        let mut order: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < expected {
+            order.push(i);
+            i += 1;
+        }
+        let mut perm = order.clone();
+        // deterministic arbitrary permutation via kani::any swaps
+        for i in 0..perm.len() {
+            let j: usize = kani::any();
+            kani::assume(j < perm.len());
+            perm.swap(i, j);
+        }
+        for &idx in &perm {
+            let layer = idx / blocks;
+            let block = idx % blocks;
+            let r = asm.insert(mk(layer, block)).unwrap();
+            assert!(r);
+            assert!(asm.arrived_pages() <= expected);
+        }
+        assert!(asm.hydrated());
+        // duplicate arrivals must not un-hydrate or double-count
+        for &idx in &perm {
+            let layer = idx / blocks;
+            let block = idx % blocks;
+            let r = asm.insert(mk(layer, block)).unwrap();
+            assert!(!r);
+        }
+        assert!(asm.arrived_pages() == expected);
+        assert!(asm.duplicates_seen() == expected);
+        assert!(asm.hydrated());
+        let session = asm.into_session().unwrap();
+        assert_eq!(session.cache.seq_len, blocks * 4);
+        assert_eq!(session.cache.k_data.len(), num_layers);
+        for layer in 0..num_layers {
+            assert_eq!(session.cache.k_data[layer].len(), blocks * 4 * stride);
+        }
+    }
+
+    #[kani::proof]
+    fn paged_assembler_absorbs_any_arrival_order_fixed_dims() {
+        let num_layers = 2usize;
+        let blocks = 2usize;
+        let block_size: usize = 2;
+        let total_pages: usize = 6;
+        let max_seq_len: usize = 16;
+        let expected = num_layers * blocks;
+        let header = SessionHeader {
+            position: 8,
+            seed: 1,
+            seq_len: (blocks * block_size) as u64,
+            num_layers: num_layers as u32,
+            num_kv_heads: 1,
+            head_dim: 1,
+            block_size: block_size as u32,
+            last_logits: vec![0.0; 2],
+        };
+        let mut asm =
+            PagedPageAssembler::new(header.clone(), total_pages, max_seq_len).unwrap();
+        let stride = block_size;
+        let mk = |layer: usize, block: usize| ShippedPage {
+            id: PageId {
+                layer: layer as u32,
+                block: block as u32,
+            },
+            valid_tokens: block_size as u32,
+            k: vec![(layer * 10 + block) as f32; stride],
+            v: vec![-((layer * 10 + block) as f32); stride],
+        };
+        let mut order: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < expected {
+            order.push(i);
+            i += 1;
+        }
+        let mut perm = order.clone();
+        for i in 0..perm.len() {
+            let j: usize = kani::any();
+            kani::assume(j < perm.len());
+            perm.swap(i, j);
+        }
+        for &idx in &perm {
+            let layer = idx / blocks;
+            let block = idx % blocks;
+            let r = asm.insert(mk(layer, block)).unwrap();
+            assert!(r);
+            // conservation: every landed page owns exactly one physical page
+            assert!(asm.cache.allocator().in_use() == asm.arrived_pages());
+        }
+        assert!(asm.hydrated());
+        assert!(asm.cache.allocator().in_use() == expected);
+        // duplicates must not allocate or un-hydrate
+        for &idx in &perm {
+            let layer = idx / blocks;
+            let block = idx % blocks;
+            let r = asm.insert(mk(layer, block)).unwrap();
+            assert!(!r);
+            assert!(asm.cache.allocator().in_use() == expected);
+        }
+        let session = asm.into_paged().unwrap();
+        assert_eq!(session.cache.seq_len, blocks * block_size);
+        assert_eq!(session.position, 8);
+        for layer in 0..num_layers {
+            assert_eq!(session.cache.block_table(layer).num_blocks(), blocks);
+            let k = session.cache.k_contiguous(layer, blocks * block_size);
+            for block in 0..blocks {
+                let want = (layer * 10 + block) as f32;
+                for t in 0..block_size {
+                    assert!(k[block * block_size + t] == want);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
