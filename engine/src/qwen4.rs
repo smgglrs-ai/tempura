@@ -715,6 +715,9 @@ pub fn forward_qwen4(
             }
         }
 
+        if std::env::var("TEMPURA_Q4_TD").is_ok() {
+            td_dump(&format!("res_hc_post_ple_or_layer-{layer}"), &res_hc);
+        }
         // -- attention-side HC mixer ---------------------------------------
         let (cur, inject) = hc_mix(
             qw,
