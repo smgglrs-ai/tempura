@@ -1613,6 +1613,10 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
                 .as_ref()
                 .and_then(|a| a.first().copied())
         })
+        // all-MoE models (qwen4: every layer routed) carry only the
+        // expert sizes -- llama.cpp n_ff falls back the same way
+        .or_else(|| get_usize("expert_feed_forward_length"))
+        .or_else(|| get_usize("expert_shared_feed_forward_length"))
         .ok_or_else(|| LoadError::GgufParse("missing feed_forward_length in metadata".into()))?;
 
     let num_attention_heads = get_usize("attention.head_count")
