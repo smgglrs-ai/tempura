@@ -1226,12 +1226,22 @@ fn apply_ple(
         }
     };
 
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("ple_value-1", &value);
+        td_dump("ple_key_raw-1", &key);
+    }
     let nkw = qw.get_f32(&format!("{prefix}.ple.norm_key.weight")).unwrap();
     grouped_norm(&mut key, nkw);
     let mut query = vec![0.0f32; m * hc_dim];
     query.copy_from_slice(res_hc);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("ple_key_normed-1", &key);
+    }
     let nqw = qw.get_f32(&format!("{prefix}.ple.norm_query.weight")).unwrap();
     grouped_norm(&mut query, nqw);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("ple_query_normed-1", &query);
+    }
 
     // gate = sigmoid(sgn(s) * sqrt(|s|)), s = <key, query> / sqrt(h);
     // gated = value broadcast over the streams, scaled by the gate
@@ -1243,6 +1253,9 @@ fn apply_ple(
             for i in 0..h {
                 dot += key[off + i] * query[off + i];
             }
+            if std::env::var("TEMPURA_Q4_TD").is_ok() && t == 0 && s == 0 {
+                eprintln!("[TQ] ple_s-1 stream{s}={sv:.6}");
+            }
             let sv = dot / (h as f32).sqrt();
             let mag = sv.abs().max(1e-6).sqrt();
             let g = sigmoid(sv.signum() * mag);
@@ -1252,9 +1265,15 @@ fn apply_ple(
         }
     }
 
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("ple_gated_value-1", &gated);
+    }
     // group norm + dilated causal depthwise conv over the hc_dim channels
     let ncw = qw.get_f32(&format!("{prefix}.ple.norm_conv.weight")).unwrap();
     grouped_norm(&mut gated, ncw);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("ple_norm_conv-1", &gated);
+    }
 
     // F32 in the official GGUFs, F16 in the unsloth quants
     let conv_w_owned: Vec<f32>;
@@ -1297,6 +1316,9 @@ fn apply_ple(
             }
             conv_out[t * hc_dim + c] = silu(s);
         }
+    }
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("ple_conv_out-1", &conv_out);
     }
     // keep the last hist rows as the new history
     q4state.ple_hist.clear();
