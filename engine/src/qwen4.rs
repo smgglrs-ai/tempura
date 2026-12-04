@@ -984,7 +984,7 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
             probs[*b]
                 .partial_cmp(&probs[*a])
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then(b.cmp(a))
+                .then(a.cmp(b))
         });
         order.truncate(n_used);
         let mut wsum = 0.0f32;
