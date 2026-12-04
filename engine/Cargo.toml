@@ -38,6 +38,10 @@ nixl-sys = { path = "../vendor/nixl-sys", optional = true }
 [package.metadata.verus]
 verify = true
 
+[[example]]
+name = "nixl_pd"
+required-features = ["nixl"]
+
 [[bench]]
 name = "inference_bench"
 harness = false
