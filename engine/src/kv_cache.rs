@@ -412,11 +412,14 @@ impl KvCache {
     }
 
     pub fn to_transfer(&self) -> KvCacheTransfer {
+        // f16 (and compressed) caches up-convert losslessly; the wire format
+        // is f32 and from_transfer re-encodes into whatever the receiving
+        // config selects.
         let k_data: Vec<Vec<f32>> = (0..self.num_layers)
-            .map(|layer| self.k_slice(layer).to_vec())
+            .map(|layer| self.k_data_for_len(layer, self.seq_len).into_owned())
             .collect();
         let v_data: Vec<Vec<f32>> = (0..self.num_layers)
-            .map(|layer| self.v_slice(layer).to_vec())
+            .map(|layer| self.v_data_for_len(layer, self.seq_len).into_owned())
             .collect();
         KvCacheTransfer {
             k_data,
@@ -1470,6 +1473,49 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_transfer_f16_cache_roundtrip_is_lossless() {
+        if !is_x86_feature_detected!("f16c") {
+            return;
+        }
+        let mut config = ModelConfig::tiny_test();
+        config.use_f16_kv = true;
+        let mut cache = KvCache::new(&config);
+        assert!(cache.use_f16);
+        let stride = config.num_kv_heads * config.head_dim;
+
+        for i in 0..4 {
+            let k: Vec<f32> = (0..stride).map(|d| (i * 10 + d) as f32 * 0.25).collect();
+            let v: Vec<f32> = (0..stride).map(|d| -((i * 10 + d) as f32) * 0.25).collect();
+            cache.append_kv(0, &k, &v, 1);
+            cache.advance(1);
+        }
+
+        let transfer = cache.to_transfer();
+        assert_eq!(transfer.seq_len, 4);
+        // the f16-stored values must up-convert to exactly what f16 holds
+        let expected: Vec<f32> = {
+            let mut raw: Vec<f32> = (0..4)
+                .flat_map(|i| (0..stride).map(move |d| (i * 10 + d) as f32 * 0.25))
+                .collect();
+            let mut enc = vec![0u16; raw.len()];
+            append_f32_as_f16(&mut enc, &raw);
+            let mut back = vec![0.0f32; raw.len()];
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                f16_slice_to_f32(&enc, &mut back);
+            }
+            back
+        };
+        assert_eq!(transfer.k_data[0], expected);
+
+        let mut hydrated = KvCache::from_transfer(transfer, &config);
+        assert!(hydrated.use_f16);
+        assert_eq!(hydrated.seq_len, 4);
+        assert_eq!(hydrated.k_data(0, 4).to_vec(), cache.k_data(0, 4).to_vec());
+        assert_eq!(hydrated.v_data(0, 4).to_vec(), cache.v_data(0, 4).to_vec());
+    }
 
     #[test]
     fn test_kv_cache_shift_preserves_data() {

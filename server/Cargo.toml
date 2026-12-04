@@ -7,6 +7,7 @@ description = "OpenAI-compatible HTTP server library for tempura"
 
 [dependencies]
 tempura-engine = { path = "../engine" }
+rand = "0.9"
 tempura-kernels = { path = "../kernels" }
 tempura-model = { path = "../model" }
 axum = "0.8"
@@ -41,6 +42,7 @@ cuda = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "cutile"]
 cutile = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "dep:cutile"]
 otlp = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
 openmp = ["tempura-engine/openmp"]
+nixl = ["tempura-engine/nixl"]
 
 [dev-dependencies]
 tower = "0.5"
