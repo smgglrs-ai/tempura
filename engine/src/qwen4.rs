@@ -134,6 +134,49 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// TD layer gating: default mirrors the original hardcoded probes
+/// (0/1/3); TEMPURA_Q4_TD_LAYER=<n> retargets every dump to layer n
+/// (divergence hunting beyond the first layers).
+fn td_enabled() -> bool {
+    std::env::var("TEMPURA_Q4_TD").is_ok()
+}
+
+fn td_target() -> Option<usize> {
+    std::env::var("TEMPURA_Q4_TD_LAYER")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+}
+
+fn td_num(layer: usize) -> bool {
+    if !td_enabled() {
+        return false;
+    }
+    match td_target() {
+        Some(t) => t == layer,
+        None => layer == 0,
+    }
+}
+
+fn td_num3(layer: usize) -> bool {
+    if !td_enabled() {
+        return false;
+    }
+    match td_target() {
+        Some(t) => t == layer,
+        None => layer == 3,
+    }
+}
+
+fn td_name(name: &str) -> bool {
+    if !td_enabled() {
+        return false;
+    }
+    match td_target() {
+        Some(t) => name.contains(&format!("layers.{t}.")) || name.contains("hc_head"),
+        None => name.contains("layers.0."),
+    }
+}
+
 /// rms_norm(x) * w over one row (CpuRMSNorm in place).
 fn rms_norm_row(x: &mut [f32], w: &[f32], eps: f32) {
     CpuRMSNorm.forward(x, w, x.len(), eps).unwrap();
@@ -262,7 +305,7 @@ fn hc_mix(
         }
         let _ = inject_name;
     }
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && norm_name.contains("layers.0.") {
+    if td_name(norm_name) {
         td_dump("hc_norm-0", &xn);
         td_dump("hc_lo_scaled-0", &lo);
     }
@@ -272,7 +315,7 @@ fn hc_mix(
 
     let mut gate = vec![0.0f32; m * hc_dim];
     exec.qmm(qw, &lo, up_name, &mut gate, m, hc_dim, lr);
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && norm_name.contains("layers.0.") {
+    if td_name(norm_name) {
         td_dump("hc_lo_silu-0", &lo);
         td_dump("hc_gate-0", &gate);
     }
@@ -288,7 +331,7 @@ fn hc_mix(
             mixed[t * h + i] = acc / hc as f32;
         }
     }
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && norm_name.contains("layers.0.") {
+    if td_name(norm_name) {
         td_dump("hc_mixed-0", &mixed);
         td_dump("hc_inject-0", &inject);
     }
@@ -376,7 +419,7 @@ fn gdn_sublayer_qwen4(
         panic!("qwen4: layer {layer} has neither qkvz nor qkv GDN projection");
     }
 
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+    if td_num(layer) {
         td_dump("linear_attn_qkv-0", &qkv);
         td_dump("z-0", &z_gate);
     }
@@ -451,14 +494,14 @@ fn gdn_sublayer_qwen4(
             conv_out[t * conv_dim + ch] = s;
         }
     }
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+    if td_num(layer) {
         td_dump("conv_output_raw-0", &conv_out);
     }
     dn_state.update_conv_state(dn_idx, conv_dim, kernel_size, &conv_input, m);
     for x in conv_out.iter_mut() {
         *x = silu(*x);
     }
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+    if td_num(layer) {
         td_dump("conv_output_silu-0", &conv_out);
         td_dump("beta-0", &beta);
         td_dump("alpha-0", &alpha);
@@ -495,7 +538,7 @@ fn gdn_sublayer_qwen4(
         }
     }
 
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+    if td_num(layer) {
         td_dump("q_conv_predelta-0", &q_dn);
         td_dump("k_conv_predelta-0", &k_dn);
         td_dump("v_conv_predelta-0", &v_dn);
@@ -531,11 +574,11 @@ fn gdn_sublayer_qwen4(
             dn_out[i] *= silu(z_gate[i]);
         }
     }
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+    if td_num(layer) {
         td_dump("dn_out-0", &dn_out);
     }
     exec.qmm(qw, &dn_out, &format!("{prefix}.ssm.out_proj.weight"), out, m, h, dn_dim);
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+    if td_num(layer) {
         td_dump("linear_attn_out-0", out);
     }
 }
@@ -853,10 +896,12 @@ fn forward_qwen4_exec(
                 attn_idx += 1;
             }
         }
+        if td_enabled() {
+            td_dump(&format!("block_attn-{layer}"), &block_out);
+        }
         hc_combine(&mut res_hc, &block_out, &inject, m, h, hc);
 
-        // -- FFN-side HC mixer + MoE ---------------------------------------
-        let (fcur, finject) = hc_mix(
+        // -- FFN-side HC mixer + MoE ---------------------------------------        let (fcur, finject) = hc_mix(
             exec,
             qw,
             cfg,
@@ -869,7 +914,10 @@ fn forward_qwen4_exec(
             Some(&format!("{prefix}.hc_ffn_inject.weight")),
         );
         moe_ffn(exec, qw, cfg, layer, &fcur, m, &mut block_out);
-        if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+        if td_enabled() {
+            td_dump(&format!("block_ffn-{layer}"), &block_out);
+        }
+        if td_num(layer) {
             td_dump("ffn_moe_out-0", &block_out);
         }
         hc_combine(&mut res_hc, &block_out, &finject, m, h, hc);
@@ -977,7 +1025,7 @@ fn qsa_sublayer(
     exec.qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_dim, h);
     exec.qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_dim, h);
 
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
+    if td_num3(layer) {
         td_dump("qfull-3", &qfull);
     }
     // -- per-head QK-norm ---------------------------------------------------
@@ -999,7 +1047,7 @@ fn qsa_sublayer(
         .get_f32(&format!("{prefix}.self_attn.indexer_q_norm.weight"))
         .unwrap();
     apply_head_rmsnorm(&mut q_idx, iqnw, m, n_idx_h, idx_dim, eps);
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
+    if td_num3(layer) {
         td_dump("indexer_q-3", &q_idx);
         td_dump("indexer_k_raw-3", &k_raw);
     }
@@ -1118,7 +1166,7 @@ fn qsa_sublayer(
         }
     }
 
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
+    if td_num3(layer) {
         td_dump("attn_pregate-3", &attn_out);
     }
     // sigmoid gate per head + o_proj
@@ -1133,7 +1181,7 @@ fn qsa_sublayer(
         }
     }
     exec.qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 3 {
+    if td_num3(layer) {
         td_dump("attn_output-3", out);
     }
 }
