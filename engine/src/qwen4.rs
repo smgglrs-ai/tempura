@@ -901,7 +901,8 @@ fn forward_qwen4_exec(
         }
         hc_combine(&mut res_hc, &block_out, &inject, m, h, hc);
 
-        // -- FFN-side HC mixer + MoE ---------------------------------------        let (fcur, finject) = hc_mix(
+        // -- FFN-side HC mixer + MoE ---------------------------------------
+        let (fcur, finject) = hc_mix(
             exec,
             qw,
             cfg,
