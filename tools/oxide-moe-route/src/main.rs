@@ -355,8 +355,8 @@ fn run_case(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== oxide-moe-route: Rust oxide MoE router (moe_route_sm120) ===\n");
     let ctx = CudaContext::new(0)?;
-    let stream = ctx.new_stream()?;
-    let module = kernels::LoadedModule::load(&stream)?;
+    let stream = ctx.default_stream();
+    let module = unsafe { kernels::load(&ctx) }?;
 
     // The tempura-side test matrix (moe_route_ptx.rs): E x n_used x gating
     // x bias x norm. Random wide-range logits keep score gaps far above
