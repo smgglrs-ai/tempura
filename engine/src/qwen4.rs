@@ -962,6 +962,11 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
         .or_else(|| {
             qw.get_f32(&format!("{prefix}.mlp.experts.0.gate_proj.weight"))
                 .map(|w| w.len() / h)
+        })
+        .or_else(|| {
+            cfg.deepseek_moe
+                .as_ref()
+                .map(|d| d.expert_intermediate_size)
         });
 
     if n_experts == 0 || e_inter.is_none() {
@@ -1015,8 +1020,14 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
             wsum += probs[e];
         }
         wsum = wsum.max(6.103515625e-5);
+        // routed_scaling_factor (llama.cpp w_scale; absent/1.0 = skip)
+        let w_scale = cfg
+            .deepseek_moe
+            .as_ref()
+            .and_then(|d| d.routed_scaling_factor)
+            .unwrap_or(1.0);
         for e in order {
-            sel[e].push((t, probs[e] / wsum));
+            sel[e].push((t, probs[e] / wsum * w_scale));
         }
     }
 

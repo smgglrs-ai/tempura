@@ -1685,6 +1685,24 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
     let mut num_kv_heads = num_kv_heads;
     let mut mla: Option<crate::config::MlaConfig> = None;
     let mut deepseek_moe: Option<crate::config::DeepSeekMoeConfig> = None;
+    if matches!(arch, "qwen4exp" | "qwen4") && get_usize("expert_count").unwrap_or(0) > 0 {
+        // qwen4 MoE shape for moe_ffn's width fallback (softmax gating,
+        // norm weights, sigmoid-gated shared expert handled by the qwen4
+        // forward itself; unsloth UD quants mix Q4K/Q5K/Q8_0/IQ* per layer,
+        // so the expert width cannot always be derived from the tensor
+        // accessor)
+        deepseek_moe = Some(crate::config::DeepSeekMoeConfig {
+            expert_intermediate_size: get_usize("expert_feed_forward_length")
+                .unwrap_or(intermediate_size),
+            n_shared_experts: 1,
+            leading_dense_layers: 0,
+            sigmoid_gating: false,
+            weights_norm: true,
+            routed_scaling_factor: metadata
+                .get(&format!("{arch}.expert_weights_scale"))
+                .and_then(|v| v.as_f32()),
+        });
+    }
     if matches!(arch, "deepseek2" | "deepseek2-ocr" | "kimi_k2") {
         let kv_lora_rank = get_usize("attention.kv_lora_rank").ok_or_else(|| {
             LoadError::GgufParse("missing attention.kv_lora_rank (deepseek2 MLA)".into())
