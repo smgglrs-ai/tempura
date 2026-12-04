@@ -802,8 +802,24 @@ pub fn forward_qwen4(
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("result_norm", &mixed);
     }
-    let mut logits = vec![0.0f32; m * cfg.vocab_size];
-    qmm(qw, &mixed, "lm_head.weight", &mut logits, m, cfg.vocab_size, h);
+    // the forward() contract: ONE vocab-wide logit row for the LAST
+    // position (eval/generate argmax/softmax over the whole slice). The
+    // all-positions form is available for probing via TEMPURA_Q4_ALL_LOGITS.
+    let all = std::env::var("TEMPURA_Q4_ALL_LOGITS").is_ok();
+    let rows = if all { m } else { 1 };
+    let last = if all { 0 } else { (m - 1) * h };
+    let mut logits = vec![0.0f32; rows * cfg.vocab_size];
+    for r in 0..rows {
+        qmm(
+            qw,
+            &mixed[last + r * h..last + (r + 1) * h],
+            "lm_head.weight",
+            &mut logits[r * cfg.vocab_size..(r + 1) * cfg.vocab_size],
+            1,
+            cfg.vocab_size,
+            h,
+        );
+    }
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("result_output", &logits[..h.min(logits.len())]);
     }
