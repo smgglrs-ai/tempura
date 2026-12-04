@@ -131,11 +131,18 @@ impl ShippedPage {
         if bytes.len() != 20 + (k_len + v_len) * 4 {
             return None;
         }
-        let mut vals = bytes[20..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()));
-        let k = vals.by_ref().take(k_len).collect::<Vec<_>>();
-        let v = vals.collect::<Vec<_>>();
+        let mut k = Vec::with_capacity(k_len);
+        let mut v = Vec::with_capacity(v_len);
+        // index loops (not chunks_exact + map/collect): symbolic-length
+        // iterator chains grind CBMC's unwinding phase
+        for i in 0..k_len {
+            let o = 20 + i * 4;
+            k.push(f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()));
+        }
+        for i in 0..v_len {
+            let o = 20 + (k_len + i) * 4;
+            v.push(f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()));
+        }
         Some(Self {
             id,
             valid_tokens,
@@ -253,7 +260,14 @@ impl PageAssembler {
     }
 
     fn find(&self, id: PageId) -> Option<usize> {
-        self.pages.iter().position(|(pid, _)| *pid == id)
+        // index loop (not iter().position()): symbolic-length slice
+        // iterators grind CBMC's unwinding phase
+        for i in 0..self.pages.len() {
+            if self.pages[i].0 == id {
+                return Some(i);
+            }
+        }
+        None
     }
 
     /// Insert one arrived page. Rejects pages outside the announced shape
@@ -834,8 +848,14 @@ mod kani_proofs {
         // payload bound kept tight: from_bytes collects two Vecs over a
         // symbolic length, which dominates Kani time
         kani::assume(n >= 1 && n <= 4);
-        let k: Vec<f32> = (0..n).map(|i| i as f32).collect();
-        let v: Vec<f32> = (0..n).map(|i| -(i as f32)).collect();
+        let mut k: Vec<f32> = Vec::new();
+        let mut v: Vec<f32> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            k.push(i as f32);
+            v.push(-(i as f32));
+            i += 1;
+        }
         let page = ShippedPage {
             id: PageId { layer, block },
             valid_tokens,
@@ -876,7 +896,12 @@ mod kani_proofs {
             v: vec![-((layer * 10 + block) as f32); stride],
         };
         // arbitrary arrival order, plus duplicates
-        let order: Vec<usize> = (0..expected).collect();
+        let mut order: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < expected {
+            order.push(i);
+            i += 1;
+        }
         let mut perm = order.clone();
         // deterministic arbitrary permutation via kani::any swaps
         for i in 0..perm.len() {
@@ -944,7 +969,12 @@ mod kani_proofs {
             k: vec![(layer * 10 + block) as f32; stride],
             v: vec![-((layer * 10 + block) as f32); stride],
         };
-        let order: Vec<usize> = (0..expected).collect();
+        let mut order: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < expected {
+            order.push(i);
+            i += 1;
+        }
         let mut perm = order.clone();
         for i in 0..perm.len() {
             let j: usize = kani::any();
