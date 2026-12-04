@@ -64,18 +64,27 @@ coordinator remain open.)**
   unread stream); copy-based staging (zero-copy directly from
   PagedKvCache page memory is the follow-up); fixed 64 MiB arena
   (TEMPURA_NIXL_ARENA_MB); receiver can only be a receiver.
-- **(6) OPEN (next rounds).** Two-process acceptance test (the actual
-  p24 criterion: PrefillWorker + DecodeWorker in SEPARATE processes,
-  MdExchange::dir file-based handoff is already implemented but
-  unexercised); cross-host laptop↔fishtank transfer (UCX needed on
-  fishtank — build pending); page-granular transfer of the PAGED cache
-  (BlockTable-level, not the plain KvCache's contiguous rows — the
-  assembler already absorbs out-of-order logical blocks, the block
-  table IS the absorption point per the plan); server coordinator mode
-  (route prefill vs decode); verus-verified/ canonical proofs +
+- **(6) OPEN (next rounds).** Cross-host laptop↔fishtank transfer (UCX
+  needed on fishtank — build pending); page-granular transfer of the
+  PAGED cache (BlockTable-level, not the plain KvCache's contiguous
+  rows — the assembler already absorbs out-of-order logical blocks, the
+  block table IS the absorption point per the plan); server coordinator
+  mode (route prefill vs decode); verus-verified/ canonical proofs +
   run-verus.sh module; kani.yml shard for the new harnesses; GPU/VRAM
   (MemType::Vram + GPUDirect) after the DRAM path is two-process
   proven.
+
+**UPDATE (same day, same branch): THE TWO-PROCESS ACCEPTANCE TEST
+PASSES.** `engine/examples/nixl_pd.rs` (local|prefill|decode modes) +
+gate `scripts/pd-network-equivalence.sh`: PrefillWorker in one PROCESS,
+DecodeWorker in another, session KV shipped over NIXL/UCX via the
+file-based `MdExchange::dir` handoff — tokens [178, 244, 27, 27, 93]
+IDENTICAL to single-process generate (tiny_test model, greedy, seed 42,
+5 tokens). This is the p24 acceptance criterion (the p11 end-to-end
+test, over the network) minus the coordinator mode. Both processes
+rebuild the deterministic tiny model from the same seed — the weights
+ride the model store, only the KV session crosses the wire (the real
+deployment shape).
 
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
