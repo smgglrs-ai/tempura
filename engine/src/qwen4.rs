@@ -1238,7 +1238,7 @@ fn moe_ffn(
     // router: softmax over all experts, top-k, renormalize
     let mut router = vec![0.0f32; m * n_experts];
     exec.qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && m == 1 {
+    if td_num(layer) {
         td_dump("ffn_moe_logits-0", &router);
         let mut mx = f32::NEG_INFINITY;
         for v in &router {
@@ -1276,7 +1276,7 @@ fn moe_ffn(
                 .then(a.cmp(b))
         });
         order.truncate(n_used);
-        if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && m == 1 {
+        if td_num(layer) {
             eprintln!("[TQ] moe_topk-0 experts={order:?}");
             let ws: Vec<f32> = order.iter().map(|&e| probs[e]).collect();
             td_dump("ffn_moe_weights-0", &ws);
@@ -1299,6 +1299,7 @@ fn moe_ffn(
 
     // per-expert batched FFN (expert-major accumulation; llama.cpp sums
     // per token in expert order -- float sum-order class difference only)
+    let td_e = sel.iter().position(|s| !s.is_empty()).unwrap_or(0);
     for e in 0..n_experts {
         if sel[e].is_empty() {
             continue;
@@ -1312,7 +1313,7 @@ fn moe_ffn(
         let mut up = vec![0.0f32; toks.len() * e_inter];
         let mut mid = vec![0.0f32; toks.len() * e_inter];
         let mut eout = vec![0.0f32; toks.len() * h];
-        let td_this = std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && e == 164 && m == 1;
+        let td_this = td_num(layer) && e == td_e;
         exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
         exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
         if td_this {
@@ -1334,7 +1335,7 @@ fn moe_ffn(
                 out[t * h + j] += w * eout[i * h + j];
             }
         }
-        if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && m == 1 {
+        if td_num(layer) {
             let n2: f64 = eout.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
             eprintln!("[TQ] moe_e{e}_unweighted_norm={n2:.6} w={}", sel[e][0].1);
         }
