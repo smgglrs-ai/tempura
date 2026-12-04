@@ -461,7 +461,7 @@ fn qsa_select_cells(
         pooled_scores[*b]
             .partial_cmp(&pooled_scores[*a])
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(b.cmp(a))
+            .then(a.cmp(b))
     });
     order.truncate(n_top);
 
