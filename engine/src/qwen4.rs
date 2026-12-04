@@ -73,7 +73,7 @@ impl Q4Exec<'_> {
                 return;
             }
         }
-        exec.qmm(qw, a, name, out, m, n, k);
+        qmm(qw, a, name, out, m, n, k);
     }
 }
 

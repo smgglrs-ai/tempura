@@ -13014,6 +13014,22 @@ impl InferenceModel for CutileInferenceWrapper {
     ) -> Option<Vec<f32>> {
         let gm = self.gpu_model.as_ref()?;
         let qw = self.model.quantized_weights.as_ref()?;
+        // Qwen4 (qwen4exp): stage-1 GPU path (host-bridged GEMMs, the
+        // CPU layer loop/state; the passed `kv` run is unused -- the QSA
+        // K/V live in the session cache). TEMPURA_NO_Q4_GPU=1 bisects.
+        if self.model.config.qwen4.is_some() {
+            if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1") {
+                return Some(self.model.forward(session, token_ids));
+            }
+            return Some(crate::qwen4::forward_qwen4_on_gpu(
+                gm,
+                qw,
+                &self.model.config,
+                self.model.config.qwen4.as_ref().unwrap(),
+                session,
+                token_ids,
+            ));
+        }
         if gm.is_hybrid() {
             // Hybrid: the GPU KV pool (self.gpu_kv_cache) carries the
             // attention layers; the passed `kv` run is unused.
@@ -13194,22 +13210,36 @@ impl InferenceModel for CutileInferenceWrapper {
         // Hybrid (v1): route through forward_hybrid and argmax on the host
         // (the GPU greedy-argmax kernel is part of the graph-era decode path).
         if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
-            // Qwen4 (qwen4exp): stage-1 GPU path -- every projection GEMM
-            // on the device (host-bridged), the layer loop/state on the
-            // CPU reference. TEMPURA_NO_Q4_GPU=1 bisects to the CPU
-            // forward (the ppl-cross-check vehicle).
+            // Qwen4 (qwen4exp): stage-1 GPU path (host-bridged GEMMs);
+            // greedy argmax on the host logits row.
             if self.model.config.qwen4.is_some() {
                 if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1") {
-                    return Some(self.model.forward(session, token_ids));
+                    return Some(
+                        self.model
+                            .forward(session, token_ids)
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                            .unwrap()
+                            .0 as u32,
+                    );
                 }
-                return Some(crate::qwen4::forward_qwen4_on_gpu(
+                let logits = crate::qwen4::forward_qwen4_on_gpu(
                     gm,
                     qw,
                     &self.model.config,
                     self.model.config.qwen4.as_ref().unwrap(),
                     session,
                     token_ids,
-                ));
+                );
+                return Some(
+                    logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                        .unwrap()
+                        .0 as u32,
+                );
             }
             if gm.is_hybrid() {
                 let mut kv = self
@@ -14258,9 +14288,13 @@ mod tests {
         t.insert("lm_head.weight".into(), embed);
         // PLE shared table (f32 arm of the row gather)
         if let Some(ple) = &q4.ple {
-            let rows: u64 = ple.head_offsets.iter().zip(&ple.head_vocab_sizes).map(
-                |(o, s)| o + s,
-            ).max().unwrap_or(&0);
+            let rows: u64 = ple
+                .head_offsets
+                .iter()
+                .zip(&ple.head_vocab_sizes)
+                .map(|(o, s)| o + s)
+                .max()
+                .unwrap_or(0);
             t.insert(
                 "model.per_layer_token_embd.weight".into(),
                 fill(&mut rng, rows as usize * ple.head_dim),
