@@ -7070,15 +7070,31 @@ impl CutileGpuModel {
         if let Some(ref oxide) = self.oxide_q4k_gemv {
             // Gemma-4: the per-layer MAX FFN width (double-wide MLPs on
             // KV-shared layers exceed cfg.intermediate_size).
-            let max_k = if self.config.gemma4.is_some() {
-                (0..cfg.num_layers)
+            // Qwen4: the standard-family scratch sizes do not cover the
+            // hc/moe projection shapes -- size from the ACTUAL uploaded
+            // Q4K weights (the kpar GEMV's q8 scratch is checked at
+            // launch; found on the first 35B expert GEMV).
+            let (max_k, max_n) = if self.config.qwen4.is_some() {
+                let mut mk = 0usize;
+                let mut mn = 0usize;
+                for d in self.device_weights_q4k.values() {
+                    mk = mk.max(d.k_blocks * Q4K_BLOCK_SIZE);
+                    mn = mn.max(d.n);
+                }
+                if mk == 0 || mn == 0 {
+                    (self.inter_pad, inter_s)
+                } else {
+                    (next_pow2(mk.div_ceil(BK) * BK), mn)
+                }
+            } else if self.config.gemma4.is_some() {
+                let k = (0..cfg.num_layers)
                     .map(|l| next_pow2(cfg.layer_ffn_size(l).div_ceil(BK) * BK))
                     .max()
-                    .unwrap_or(self.inter_pad)
+                    .unwrap_or(self.inter_pad);
+                (k, inter_s)
             } else {
-                self.inter_pad
+                (self.inter_pad, inter_s)
             };
-            let max_n = inter_s;
             if oxide.has_q8_path() {
                 oxide
                     .pre_allocate_q8_scratch(max_k, max_n)
