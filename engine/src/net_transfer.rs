@@ -18,6 +18,11 @@ use crate::session::SessionTransfer;
 
 pub const TRANSFER_BLOCK_TOKENS: usize = 16;
 
+// Kani-only scan cap for PageAssembler::find (see the cfg(kani) arm there):
+// large enough for every harness's assumed page count.
+#[cfg(kani)]
+pub const KANI_SCAN_CAP: usize = 8;
+
 /// Identity of one page: layer index + logical block index within the layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageId {
@@ -262,12 +267,29 @@ impl PageAssembler {
     fn find(&self, id: PageId) -> Option<usize> {
         // index loop (not iter().position()): symbolic-length slice
         // iterators grind CBMC's unwinding phase
-        for i in 0..self.pages.len() {
-            if self.pages[i].0 == id {
-                return Some(i);
+        let n = self.pages.len();
+        let mut hit = None;
+        let mut i = 0;
+        // Kani arm: a symbolic Vec length is not prunable by CBMC's dynamic
+        // unwinding (it grinds past the iteration cap), and #[kani::unwind]
+        // triggers CBMC's tree-wide static loop expansion (the round-4
+        // blow-up) -- so under kani the scan runs to a fixed cap with an
+        // in-bounds guard instead. First-match semantics identical to the
+        // production arm whenever pages.len() <= KANI_SCAN_CAP (every
+        // harness assumes this; the cfg(test) battery exercises the
+        // unbounded arm).
+        #[cfg(kani)]
+        let cap = KANI_SCAN_CAP;
+        #[cfg(not(kani))]
+        let cap = n;
+        while i < cap {
+            if i < n && self.pages[i].0 == id {
+                hit = Some(i);
+                break;
             }
+            i += 1;
         }
-        None
+        hit
     }
 
     /// Insert one arrived page. Rejects pages outside the announced shape
