@@ -913,8 +913,10 @@ mod kani_proofs {
     fn paged_assembler_absorbs_any_arrival_order() {
         let num_layers: usize = kani::any();
         let blocks: usize = kani::any();
-        let total_pages: usize = 64;
-        let max_seq_len: usize = 64;
+        // small pool: every internal loop (allocator free-list rev-collect,
+        // page-vector fills) must stay well under the unwind bound
+        let total_pages: usize = 12;
+        let max_seq_len: usize = 16;
         kani::assume(num_layers >= 1 && num_layers <= 3);
         kani::assume(blocks >= 1 && blocks <= 3);
         let expected = num_layers * blocks;
