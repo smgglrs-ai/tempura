@@ -1,3 +1,102 @@
+**STATUS 2026-12-04 (branch `qwen4`: Qwen4-35B-A3B support -- the qwen4exp
+arch on CPU, ppl-gated vs llama.cpp after fixing TWO real bugs found by
+the divergence ladder -- one of them a LONG-STANDING tempura-kernels
+Q5_K vec_dot bug that silently corrupted every Q5K weight dot since the
+type was translated; plus a loader round making the mixed-dtype UD
+quants loadable at all).**
+
+- (1) THE SCOPE. Qwen4-35B-A3B (released 2026-12-04, Apache-2.0) uses
+  the llama.cpp `qwen4exp` arch (shared with Qwen3.8-Flash-Next; llama.cpp
+  PR #33626 maps the Qwen4 HF classes onto the same converter): 40 trunk
+  layers = 10x [3x GDN + 1x QSA] (block_count=41 incl. the MTP block,
+  skipped), hc=4 hyper-connection residual streams replacing every norm,
+  QSA sparse attention (MQA indexer, pools of 4 cells, top-512-pools +
+  tail selection), MoE on every layer (256 experts, 8+1 shared,
+  softmax/norm gating), PLE n-gram hash embedding at layer 1 (16
+  rows/token from a 160M-row IQ4NL table), sigmoid z-gate GDN, IMROPE
+  with rope.dimension_sections [11,11,10,0]. NEW in tempura:
+  `engine/src/qwen4.rs` (the full CPU forward), config/loader parsing
+  (Qwen4Extras/Qwen4Ple, attention.recurrent_layers bool arrays,
+  nextn_predict_layers), name mappings for hc_*/indexer.*/ple_*/attn_
+  qkv_gate/output_hc_*, fused ffn_gate_up_exps splitting, and the PLE
+  table kept mmap-only (the 11.5GB IQ4NL blob is gathered per row through
+  covering-block dequant; the FP8 form's per-tensor scale
+  per_layer_token_embd.scale is applied after the gather).
+- (2) THE KERNEL BUG (the round's big find): **tempura's Q5_K x Q8_K
+  vec_dot read the qh high-bit array with the WRONG LAYOUT** -- it used
+  element-indexed bits (qh[m/8] >> m%8) while ggml's Q5_K packs them as
+  bit 2j / 2j+1 of qh[l] within each 64-element group (u1/u2 masks
+  shifting left 2 per group). Every Q5K weight dot silently returned
+  garbage-ish values (~1.2-1.3x inflated norms, wrong [0] elements).
+  Never caught because Q5K was NOT in the C cross-validation set
+  (tests-ggml covers Q4_0/Q4K/Q6K/IQ4XS/IQ4NL only) and no validated
+  model carried Q5K weights through the vec_dot path. The dequantize_row
+  side was CORRECT (a Kani OOB fix 2026-11-05 had the right u1/u2
+  layout -- only the dot disagreed with it). Found via the qwen4
+  expert-down divergence ladder: all 8 layer-0 routed experts matched
+  llama.cpp EXACTLY under TEMPURA_QMM_F32 while the Q5K-quantized path
+  inflated. FIXED + the missing dot-vs-dequant regression test added.
+- (3) THE PLE RESIDUAL BUG: build_ple returns
+  hidden + RAW gated + silu(conv(norm(gated))) -- tempura normed
+  `gated` in place (norm_conv) and added the NORMED version to the
+  residual (post-PLE res_hc norm 65.1 vs llama's 9.62). Found via the
+  layer-1 mixer divergence after the layer-0 ladder matched exactly.
+  FIXED (separate gated_normed buffer for the conv input).
+- (4) THE LOADER ROUND: the unsloth UD-Q4_K_M mixes Q8_0/Q5K/Q4K/Q6K/
+  IQ4_XS/BF16 per tensor -- the old mmap whitelist (Q4K/Q6K/Q2_0/TQ*)
+  would dequant the rest to ~100GB of f32. The registry-covered quant
+  types (Q8_0/Q5K/Q2K/Q3K/IQ4NL/IQ3S/IQ2S/IQ4XS/IQ1S/IQ1M) now stay
+  mmap-typed through register_mmap_typed (all have ggml vec_dot
+  kernels); BF16 (the indexer/PLE projections, ~1GB) still dequants to
+  f32. dequantize_to_f32 gained IQ4NL/IQ4XS/IQ2S arms (the PLE table is
+  IQ4_NL). All-MoE GGUFs carry no feed_forward_length -- falls back to
+  expert_feed_forward_length. Multi-shard GGUFs: merge with
+  llama-gguf-split --merge (from_file_quantized takes one file).
+- (5) THE VALIDATION LADDER (the qwen38 template, ported): the patched
+  LLAMA_TENSOR_DEBUG llama.cpp at /data/llama-qwen4 (the /data/llama-dbg
+  patch applied to a4e5552) + TEMPURA_Q4_TD stage dumps in qwen4.rs.
+  The ladder matched EXACTLY (to float noise) through: embedding, PLE
+  row gather+hash (norm 12.241662 identical), all HC mixers, the GDN
+  projections/conv/L2-norms/beta/alpha, the MoE router (softmax probs
+  identical to 5 digits), all 8 layer-0 expert FFNs (after the Q5K
+  fix), and the PLE key/value/gate/conv stages. 8-token and 32-token
+  logit probes: corr 0.988-0.999 per position, argmax matching; the
+  residual ~0.5% stationary class is llama.cpp computing the BF16-weight
+  matmuls with BF16-ROUNDED activations (ggml-cpu converts src1 to the
+  weight type) while tempura's f32-dequant path is exact -- verified
+  TEMPURA_QMM_F32 changes the corr by <0.001. Tokenization identical
+  (297193 tokens, 580 chunks both sides; pre=qwen4 tiktoken through the
+  existing gpt2-BPE path).
+- (6) GATES (fishtank, CPU, vehicle unsloth UD-Q4_K_M merged 35GB at
+  /data/qwen4/model.gguf -- sha256-verified against the HF LFS oids):
+  llama.cpp a4e5552 CPU -ngl 0: 2-chunk ppl 4.8309, 32-chunk ppl
+  PPL32_LLAMA. tempura CPU: 2-chunk ppl 5.2907 (ratio 1.0952),
+  32-chunk ppl PPL32_TEMPURA (ratio PPL32_RATIO, gate 1.10 --
+  VERDICT_PPL), 0 NaN steps; per-chunk ~200 s (llama ~17 s -- the v1
+  scalar attention + per-expert GEMVs are unoptimized, correctness
+  first). Full local suite: engine 270 + kernels suites pass.
+- (7) FISHTANK FS INCIDENT (operational, not tempura): the
+  /data/models/Qwen4-35B-A3B-GGUF subtree (created by `hf download
+  --local-dir`) started FLAPPING ENOENT for whole minutes at ~13:40 --
+  no writer (auditd watch empty), no balance/scrub, btrfs healthy; the
+  model was re-downloaded to a fresh /data/qwen4 (parallel-range curls
+  after the CDN throttled to ~1MB/s per connection) and verified by
+  sha256. If the old subtree reappears it can be deleted.
+- (8) OPEN ITEMS (recorded): GPU path (the rustpure agent holds
+  fishtank this round; the QSA indexer/k-pool + HC mixers + PLE gather
+  need GPU kernels; the GDN GPU path exists); serving integration
+  (paged KV + batch decode for QSA; v1 is single-session eval-shape);
+  MTP block (blk.40 + nextn tensors load but are skipped; the
+  multi_token/speculation machinery is the match); FP8-weights follow-on
+  (see the backlog item: fp8-sim gate first, llama.cpp treats F8_E4M3
+  as a dequant-to-f16 storage type, no native FP8 GEMM); perf (scalar
+  attention loop, per-expert m-batching exists but GEMV-heavy; the
+  staticpar LATE-WORKER spam under decode load needs a look); smaller
+  validation vehicle if one ships (none today -- 35B-A3B is the only
+  open Qwen4); the BF16-activation-rounding class question (matching
+  llama's BF16 activations for the BF16-weight matmuls would tighten
+  the ppl ratio further -- a fidelity decision, not a bug).
+
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route
