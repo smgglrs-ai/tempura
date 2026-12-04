@@ -1056,6 +1056,17 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
     // router: softmax over all experts, top-k, renormalize
     let mut router = vec![0.0f32; m * n_experts];
     qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && m == 1 {
+        td_dump("ffn_moe_logits-0", &router);
+        let mut mx = f32::NEG_INFINITY;
+        for v in &router {
+            mx = mx.max(*v);
+        }
+        let pr: Vec<f32> = router.iter().map(|l| (l - mx).exp()).collect();
+        let d: f32 = pr.iter().sum();
+        let pr: Vec<f32> = pr.iter().map(|p| p / d).collect();
+        td_dump("ffn_moe_probs-0", &pr);
+    }
 
     // group tokens per expert; per token the experts stay in
     // descending-prob order (argsort_top_k)
@@ -1083,6 +1094,11 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
                 .then(a.cmp(b))
         });
         order.truncate(n_used);
+        if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && m == 1 {
+            eprintln!("[TQ] moe_topk-0 experts={order:?}");
+            let ws: Vec<f32> = order.iter().map(|&e| probs[e]).collect();
+            td_dump("ffn_moe_weights-0", &ws);
+        }
         let mut wsum = 0.0f32;
         for &e in &order {
             wsum += probs[e];
