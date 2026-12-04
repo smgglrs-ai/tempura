@@ -1253,10 +1253,10 @@ fn apply_ple(
             for i in 0..h {
                 dot += key[off + i] * query[off + i];
             }
-            if std::env::var("TEMPURA_Q4_TD").is_ok() && t == 0 && s == 0 {
+            let sv = dot / (h as f32).sqrt();
+            if std::env::var("TEMPURA_Q4_TD").is_ok() && t == 0 {
                 eprintln!("[TQ] ple_s-1 stream{s}={sv:.6}");
             }
-            let sv = dot / (h as f32).sqrt();
             let mag = sv.abs().max(1e-6).sqrt();
             let g = sigmoid(sv.signum() * mag);
             for i in 0..h {
