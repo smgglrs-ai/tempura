@@ -5482,6 +5482,24 @@ within noise of a0a4dc78a).**
       maturity first; else the HF-transformers ladder like the MLA round).
       Vehicle: the 35B-A3B Q4_K_M (fits /data/models); a smaller Qwen4
       variant if one ships.
+      FP8-WEIGHTS FOLLOW-ON (assessed 2026-12-04, NOT this round): the
+      Qwen4-35B-A3B-FP8 variant (NVIDIA DGX Spark/GB10 ship, ~57GB at 1
+      B/weight). llama.cpp @ a4e5552 handles GGML_TYPE_F8_E4M3 as a
+      NON-quantized 1-byte float type (blck_size=1, is_quantized=false)
+      with a to_float dequant (ggml.c type table); CPU runs it through
+      the dup/convert paths and CUDA through
+      convert_unary_cont_cuda<ggml_fp8_e4m3_t> -- i.e. llama.cpp
+      DEQUANTIZES FP8 weights and runs standard F16 GEMMs, no native
+      FP8 tensor-core GEMM. A tempura FP8-weights path requires (a) the
+      fp8-sim harness verdict on the FP8-weights/Q8-activations class
+      FIRST (the standing rule from the 2026-11-18 negative: e4m3
+      ACTIVATIONS failed MMLU at 90.8% agreement -- weights-only may
+      pass, but simulate before building kernels), then (b) an e4m3
+      tensor-core GEMM class. Note: the FP8 checkpoint's PLE n-gram
+      table is e4m3 bytes + a per-tensor F32 scale
+      (per_layer_token_embd.scale) -- the qwen4 PLE gather already
+      applies that scale after the row dequant, so the lookup path is
+      FP8-ready once an e4m3 row dequant exists.
 
 - [ ] **Native paged attention kernel (planned: .lean/plan.yml
       p20-paged-attention-kernel). NEXT UP (decided 2026-11-11, after the
