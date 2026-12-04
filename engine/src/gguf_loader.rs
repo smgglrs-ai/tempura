@@ -2503,6 +2503,19 @@ impl GgufLoader {
                     | GgmlType::F32
                     | GgmlType::F16
                     | GgmlType::BF16
+                    // qwen4 (unsloth UD quants mix these with Q4K/Q6K):
+                    // the ggml vec_dot registry covers them, so they can
+                    // stay mmap-typed instead of ballooning to f32 in RAM
+                    | GgmlType::Q8_0
+                    | GgmlType::Q5K
+                    | GgmlType::Q2K
+                    | GgmlType::Q3K
+                    | GgmlType::IQ4NL
+                    | GgmlType::IQ3S
+                    | GgmlType::IQ2S
+                    | GgmlType::IQ4XS
+                    | GgmlType::IQ1S
+                    | GgmlType::IQ1M
             );
             // I2S/TL1 keep their special dequant routes below.
             let force_dequant = !has_typed_path
@@ -2554,6 +2567,16 @@ impl GgufLoader {
                         | GgmlType::Q4K
                         | GgmlType::Q6K
                         | GgmlType::Q2_0
+                        | GgmlType::Q8_0
+                        | GgmlType::Q5K
+                        | GgmlType::Q2K
+                        | GgmlType::Q3K
+                        | GgmlType::IQ4NL
+                        | GgmlType::IQ3S
+                        | GgmlType::IQ2S
+                        | GgmlType::IQ4XS
+                        | GgmlType::IQ1S
+                        | GgmlType::IQ1M
                 );
             if use_mmap {
                 mmap_ranges.insert(mapped_name.clone(), (abs_offset, byte_size, tv.dtype));
@@ -3007,6 +3030,20 @@ impl GgufLoader {
                     // mmap-only; rows are gathered at lookup time.
                     GgmlType::F32 => {
                         qw.register_mmap_typed(key, off, len, convert_ggml_type(GgmlType::F32));
+                    }
+                    // The registry-covered quant types (qwen4's mixed
+                    // Q8_0/Q5K/IQ* GGUFs)
+                    GgmlType::Q8_0
+                    | GgmlType::Q5K
+                    | GgmlType::Q2K
+                    | GgmlType::Q3K
+                    | GgmlType::IQ4NL
+                    | GgmlType::IQ3S
+                    | GgmlType::IQ2S
+                    | GgmlType::IQ4XS
+                    | GgmlType::IQ1S
+                    | GgmlType::IQ1M => {
+                        qw.register_mmap_typed(key, off, len, convert_ggml_type(dtype));
                     }
                     _ => {}
                 }

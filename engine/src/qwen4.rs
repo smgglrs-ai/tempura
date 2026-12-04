@@ -568,24 +568,48 @@ pub fn forward_qwen4(
         let row_elems = ple.n_heads * ple.head_dim;
         let mut emb = vec![0.0f32; m * row_elems];
         if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
-            // each gathered row is independently quantized at head_dim
-            // width (the 16 rows of one token land at scattered indices)
-            let row_bytes =
-                tempura_kernels::ggml::quantize::quantized_row_size(ple.head_dim, dtype);
+            use tempura_kernels::ggml::GgmlType;
+            let _ = GgmlType::F32;
+            let bs = dtype.block_size();
+            let tsz = dtype.type_size();
             for t in 0..m {
                 let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
                 let rows = ple_row_indices(ple, &ctx);
                 for hh in 0..ple.n_heads {
-                    let off = rows[hh] as usize * row_bytes;
+                    let r = rows[hh] as usize;
                     let dst = (t * ple.n_heads + hh) * ple.head_dim;
-                    if off + row_bytes <= bytes.len() {
-                        let ok = crate::gguf_loader::dequant_table_row(
-                            dtype,
-                            &bytes[off..off + row_bytes],
-                            &mut emb[dst..dst + ple.head_dim],
-                            ple.head_dim,
-                        );
-                        assert!(ok, "qwen4: PLE row dequant failed ({dtype:?})");
+                    let w = ple.head_dim;
+                    if w % bs == 0 {
+                        // rows are block-aligned
+                        let off = r * (w / bs) * tsz;
+                        let nbytes = (w / bs) * tsz;
+                        if off + nbytes <= bytes.len() {
+                            let row = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                                dtype,
+                                &bytes[off..off + nbytes],
+                                w,
+                            );
+                            emb[dst..dst + w].copy_from_slice(&row);
+                        }
+                    } else {
+                        // the table is quantized as ONE flat blob (ggml
+                        // quantizes the flattened tensor): a row may start
+                        // mid-block -- dequant the covering blocks, slice
+                        let (e0, e1) = (r * w, r * w + w);
+                        let b0 = e0 / bs;
+                        let b1 = e1.div_ceil(bs);
+                        let off = b0 * tsz;
+                        let nbytes = (b1 - b0) * tsz;
+                        let nelems = (b1 - b0) * bs;
+                        if off + nbytes <= bytes.len() {
+                            let deq = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                                dtype,
+                                &bytes[off..off + nbytes],
+                                nelems,
+                            );
+                            let skip = e0 - b0 * bs;
+                            emb[dst..dst + w].copy_from_slice(&deq[skip..skip + w]);
+                        }
                     }
                 }
             }
