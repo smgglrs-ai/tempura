@@ -568,25 +568,24 @@ pub fn forward_qwen4(
         let row_elems = ple.n_heads * ple.head_dim;
         let mut emb = vec![0.0f32; m * row_elems];
         if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
-            let row_bytes = tempura_kernels::ggml::quantize::quantized_row_size(row_elems, dtype);
+            // each gathered row is independently quantized at head_dim
+            // width (the 16 rows of one token land at scattered indices)
+            let row_bytes =
+                tempura_kernels::ggml::quantize::quantized_row_size(ple.head_dim, dtype);
             for t in 0..m {
                 let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
                 let rows = ple_row_indices(ple, &ctx);
                 for hh in 0..ple.n_heads {
                     let off = rows[hh] as usize * row_bytes;
                     let dst = (t * ple.n_heads + hh) * ple.head_dim;
-                    let dst = &mut emb[dst..dst + ple.head_dim];
-                    let row_bytes_h =
-                        tempura_kernels::ggml::quantize::quantized_row_size(ple.head_dim, dtype);
-                    let _ = row_bytes_h;
                     if off + row_bytes <= bytes.len() {
-                        // rows are independently quantized: dequant the
-                        // whole [n_heads*head_dim] gather row for this token
-                        let src = &bytes[off..off + row_bytes];
-                        let mut full = vec![0.0f32; row_elems];
-                        let ok = crate::gguf_loader::dequant_table_row(dtype, src, &mut full, row_elems);
+                        let ok = crate::gguf_loader::dequant_table_row(
+                            dtype,
+                            &bytes[off..off + row_bytes],
+                            &mut emb[dst..dst + ple.head_dim],
+                            ple.head_dim,
+                        );
                         assert!(ok, "qwen4: PLE row dequant failed ({dtype:?})");
-                        dst.copy_from_slice(&full[hh * ple.head_dim..(hh + 1) * ple.head_dim]);
                     }
                 }
             }
