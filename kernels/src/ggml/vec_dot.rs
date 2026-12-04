@@ -1307,14 +1307,14 @@ mod tests {
 
         let act: Vec<f32> = (0..256).map(|_| rng.random_range(-1.0..1.0)).collect();
         let mut q8 = [BlockQ8K {
-            d: 0,
+            d: 0.0,
             qs: [0i8; 256],
             bsums: [0i16; 16],
         }];
         quantize_row_q8_k(&act, &mut q8);
         let dot = vec_dot_q5_k_q8_k(256, &[blk], &q8);
 
-        let d = f16_to_f32(q8[0].d);
+        let d = q8[0].d;
         let mut expected = 0.0f32;
         for i in 0..256 {
             expected += deq[i] * (q8[0].qs[i] as f32 * d);
