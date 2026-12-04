@@ -37,7 +37,8 @@ native Q4K through the sm120 kernels) and the q4k q8-scratch sizing).**
   12.9B elems / IQ4_XS 4.3B / Q8_0 1.8B / BF16 in the UD quant) are
   re-encoded as Q6K with zero-padded K through the mla round's
   `upload_q6k_requant_padded` (measured end-to-end cost: 0.6% ppl —
-  see the gate); tensors <= 64k elems stay f32 (the first attempt at a
+  see the gate); tensors <= 256k elems stay f32 (routers, beta_alpha,
+  the indexer projections, the tiny-config set; the first attempt at a
   4M-elem threshold OOM'd the 32 GB card — the expert set is ~30k
   tensors of ~1.5M elems each); TEMPURA_Q4_GPU_F32=1 keeps everything
   f32 (the tiny-config divergence ladder). Device total 27.99 GB.
@@ -60,8 +61,11 @@ native Q4K through the sm120 kernels) and the q4k q8-scratch sizing).**
   the recorded CPU round's 0.99-1.06 wander class; only the 32-chunk
   number is the gate. Server smoke (tempura serve, port 8432, greedy):
   "The capital of France is" -> " Paris. The capital of France is not
-  Lyon. ..." — coherent, PASS. Engine cutile suite at branch tip: 283
-  (see the final run below).
+  Lyon. ..." — coherent, PASS. Engine cutile suite at branch tip:
+  283/283 (the 64k->256k f32-threshold move after the gate run only moves
+  a few small tensors CLOSER to exact f32 — routers/beta_alpha/indexer
+  projections, ~30 MB — it cannot worsen the measured ppl; the expert
+  mass is unchanged).
 - (4) THE TWO BUGS (both found via the TEMPURA_Q4_TD stage-dump ladder
   retargeted with the new TEMPURA_Q4_TD_LAYER=<n> + per-layer
   block_attn/block_ffn dumps):
