@@ -24,6 +24,52 @@ the entry, so the re-trial resurrect path is unchanged.)**
   (Llama-3.1-8B Q4_K_M): decode 233 tok/s fp 203820431232949, prefill
   9995 tok/s pp128 fp 170541132943326 det=OK nan=0/0.
 
+- **STAGE 3 — moe_route_sm120 PORTED TO RUST OXIDE (OUTPUT-IDENTICAL,
+  production route).** New crate `tools/oxide-moe-route`: the hand-written
+  sm_120 PTX router as a Rust-level `#[cuda_module]` kernel — op-for-op
+  the PTX's sequence (same entry name `moe_route_sm120`, same 9-param
+  raw-pointer ABI, so the tempura host launch code is UNCHANGED — only
+  the module bytes differ; `MoeRoutePtx::try_load` prefers the oxide
+  PTX, `TEMPURA_NO_OXIDE_MOE_ROUTE=1` bisects to the in-tree PTX).
+  Ported pieces: sigmoid/softmax scores with `ex2_approx_f32` x log2e,
+  warp butterfly max (u32-bit shuffles), lane-0 sequential ascending
+  softmax sum, iterative biased-key argmax with smallest-tied-index
+  resolution, smem knock-out rounds with bar.sync publication,
+  sequential wsum, weights_norm + routed scale, lane-0 slot store.
+  kernels/build.rs extracts `oxide_moe_route.ptx` (the argmax pattern;
+  non-fatal fallback to the in-tree PTX). NOT Lean-verified — raw-pointer
+  params: the `&mut [T]` form would need a `disjoint_writes` proof and
+  the smem knock-out loop is the moe-twin boundary class (the write
+  index is the thread's own slot via blockIdx, which IS rule-4 clean,
+  but the shared taken[]/scores[] rounds carry the loop-join havoc
+  seams). GATES (fishtank, tip ad2b62a): crate self-test ALL PASS
+  (E {8,33,64,100} x k {1,6} x sigmoid/softmax x bias x norm — ids
+  EXACT, weights <= 2e-6, deterministic x2); the tempura-side
+  `test_moe_route_ptx_matches_host` PASSES with the OXIDE module
+  confirmed loaded (--nocapture: "loaded moe_route_sm120 (cc=1200)
+  (Rust oxide port)"); the MLA gate (DeepSeek-V2-Lite Q4_K_M, 32-chunk
+  ppl) is IDENTICAL to the 12-03b PTX-route baseline: GPU ppl 6.1470 /
+  CPU 6.1666 / llama.cpp 6.1736, GPU/CPU 0.9968, GPU/llama 0.9957,
+  0 NaN — the nll class held exactly.
+
+- **STRETCH — kv_scatter_write grammar assessment (recorded boundary,
+  NO port).** (1) The single-sequence kernels (kv_scatter_write + the
+  f16/e4m3 twins) write at `(device-loaded write_off) * kv_dim + tid`:
+  the write index MULTIPLIES A LOADED VALUE — exactly the moe-negative
+  class (docs/status 2026-12-03b (2), AGENTS rule 11): the no_oob VC
+  needs `off*kv_dim + tid < cache.len` with `off` a havoc'd load the
+  contract cannot bound (the device-scalar indirection that makes the
+  CUDA graph topology-stable is precisely what the #[verify] model
+  cannot see). (2) The batch/rows twins read per-sequence BASE POINTERS
+  from device-resident u64 arrays and dereference them — loaded-pointer
+  dereference is structurally outside the mir-lower grammar. (3) An
+  unverified raw-pointer port (the moe_route pattern) is possible but
+  buys nothing: the PTX kernels are simple, stable, and probe-gated
+  (bit-identity vs the cutile cast twins); the verification win is
+  unreachable by (1)+(2). Verdict: kv_scatter_write stays hand-written
+  PTX; revisit only if upstream teaches the model loaded-value bounds
+  (same levers as the moe boundary).
+
 - **STAGE 2 — the moe twin RE-TRIAL on 32ad24eed (#1917/#1918): FAILS,
   the boundary HOLDS.** The r5 twin (resurrected from b8630dc at eebbda5,
   reverted at 85bf0ee) fails `cargo oxide build` with the SAME signature

@@ -353,6 +353,22 @@ never uniformity-key collisions; boundary current as of lib 32ad24eed
 gated on ptx_str.contains(ENTRY_MOE_VERIFIED) since 2026-12-04 — probing
 for the absent entry made cuModuleGetFunction return CUDA_ERROR_NOT_FOUND,
 which compute-sanitizer counts as a memcheck error.
+`moe_route_sm120` (tools/oxide-moe-route, 2026-12-04 — the rustpure
+stage-3 port): the hand-written PTX MoE router as a Rust-level
+`#[cuda_module]` kernel, op-for-op the PTX's sequence with the SAME
+entry name and 9-param raw-pointer ABI (the tempura host launch code is
+unchanged; MoeRoutePtx::try_load prefers the oxide PTX,
+TEMPURA_NO_OXIDE_MOE_ROUTE=1 bisects to the in-tree PTX). OUTPUT-
+IDENTICAL: ids exact / weights <= 2e-6 vs the host oracle (crate
+self-test + the tempura-side test with the oxide module confirmed
+loaded), and the DeepSeek-V2-Lite 32-chunk ppl gate IDENTICAL to the
+PTX-route baseline (GPU 6.1470, GPU/CPU 0.9968, 0 NaN). NOT
+Lean-verified (raw-pointer params; the smem knock-out rounds are the
+moe-twin boundary class). kv_scatter_write stays hand-written PTX —
+assessed 2026-12-04: the single-seq write index multiplies a
+device-LOADED offset (the moe-negative class) and the batch twins
+dereference device-resident pointer arrays (structurally outside
+mir-lower); see docs/status 2026-12-04.
 
 **mbarrier authoring (2026-12-03, rule 10):** the #[verify] grammar's
 recognized mbarrier form is RAW `cuda_device::barrier::mbarrier_*` calls
