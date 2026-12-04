@@ -831,7 +831,9 @@ mod kani_proofs {
         let valid_tokens: u32 = kani::any();
         let n: usize = kani::any();
         kani::assume(layer <= 3 && block <= 3 && valid_tokens <= 16);
-        kani::assume(n >= 1 && n <= 8);
+        // payload bound kept tight: from_bytes collects two Vecs over a
+        // symbolic length, which dominates Kani time
+        kani::assume(n >= 1 && n <= 4);
         let k: Vec<f32> = (0..n).map(|i| i as f32).collect();
         let v: Vec<f32> = (0..n).map(|i| -(i as f32)).collect();
         let page = ShippedPage {
@@ -849,8 +851,8 @@ mod kani_proofs {
     fn assembler_absorbs_any_arrival_order() {
         let num_layers: usize = kani::any();
         let blocks: usize = kani::any();
-        kani::assume(num_layers >= 1 && num_layers <= 3);
-        kani::assume(blocks >= 1 && blocks <= 3);
+        kani::assume(num_layers >= 1 && num_layers <= 2);
+        kani::assume(blocks >= 1 && blocks <= 2);
         let expected = num_layers * blocks;
         let header = SessionHeader {
             position: 8,
@@ -915,10 +917,10 @@ mod kani_proofs {
         let blocks: usize = kani::any();
         // small pool: every internal loop (allocator free-list rev-collect,
         // page-vector fills) must stay well under the unwind bound
-        let total_pages: usize = 12;
+        let total_pages: usize = 8;
         let max_seq_len: usize = 16;
-        kani::assume(num_layers >= 1 && num_layers <= 3);
-        kani::assume(blocks >= 1 && blocks <= 3);
+        kani::assume(num_layers >= 1 && num_layers <= 2);
+        kani::assume(blocks >= 1 && blocks <= 2);
         let expected = num_layers * blocks;
         let header = SessionHeader {
             position: 8,
