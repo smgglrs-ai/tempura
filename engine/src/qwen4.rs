@@ -1152,6 +1152,10 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
                 out[t * h + j] += w * eout[i * h + j];
             }
         }
+        if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && m == 1 {
+            let n2: f64 = eout.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+            eprintln!("[TQ] moe_e{e}_unweighted_norm={n2:.6} w={}", sel[e][0].1);
+        }
     }
 
     // shared expert with its own sigmoid gate
