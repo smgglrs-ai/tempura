@@ -10350,6 +10350,43 @@ impl CutileGpuModel {
         n: usize,
         k: usize,
     ) -> Option<Vec<f32>> {
+        // TEMPURA_Q4_GEMM_STATS=1: dispatch counters (hit by dtype /
+        // fallback), printed every 10k calls -- the bridge's CPU-fallback
+        // share is the real wall signal (GPU ~1% busy, host-dominated
+        // chunks found via nsys 2026-12-04).
+        if std::env::var("TEMPURA_Q4_GEMM_STATS").is_ok() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static TOTAL: AtomicU64 = AtomicU64::new(0);
+            static F32: AtomicU64 = AtomicU64::new(0);
+            static Q4K: AtomicU64 = AtomicU64::new(0);
+            static Q6K: AtomicU64 = AtomicU64::new(0);
+            static Q2: AtomicU64 = AtomicU64::new(0);
+            let t = TOTAL.fetch_add(1, Ordering::Relaxed);
+            if self.device_weights.contains_key(weight_name) {
+                F32.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q4k.contains_key(weight_name) {
+                Q4K.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q6k.contains_key(weight_name) {
+                Q6K.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q2.contains_key(weight_name) {
+                Q2.fetch_add(1, Ordering::Relaxed);
+            }
+            if t % 10000 == 9999 {
+                eprintln!(
+                    "[q4-gemm-stats] total={} f32={} q4k={} q6k={} q2={} (misses={})",
+                    t + 1,
+                    F32.load(Ordering::Relaxed),
+                    Q4K.load(Ordering::Relaxed),
+                    Q6K.load(Ordering::Relaxed),
+                    Q2.load(Ordering::Relaxed),
+                    t + 1
+                        - F32.load(Ordering::Relaxed)
+                        - Q4K.load(Ordering::Relaxed)
+                        - Q6K.load(Ordering::Relaxed)
+                        - Q2.load(Ordering::Relaxed),
+                );
+            }
+        }
         if let Some(dw) = self.device_weights.get(weight_name) {
             let a = self.to_device_padded(x, m, k, dw.k_pad);
             let out = self
