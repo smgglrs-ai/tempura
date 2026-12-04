@@ -285,7 +285,17 @@ impl OxideQ6kGemv {
                             "oxide-gemv-q6k: loaded Lean-verified kpar8_db_batch twin (entry={ENTRY_DB_BATCH_VERIFIED})"
                         );
                     }
-                    let cu_function_moe_verified = get_entry(ENTRY_MOE_VERIFIED);
+                    // The moe twin is absent from the module since the
+                    // 2026-12-03b removal (the recorded Lean boundary).
+                    // Probing for a missing entry makes cuModuleGetFunction
+                    // return CUDA_ERROR_NOT_FOUND, which compute-sanitizer
+                    // counts as a memcheck error -- only probe when the
+                    // module actually exports the entry.
+                    let cu_function_moe_verified = if ptx_str.contains(ENTRY_MOE_VERIFIED) {
+                        get_entry(ENTRY_MOE_VERIFIED)
+                    } else {
+                        None
+                    };
                     if cu_function_moe_verified.is_some() {
                         eprintln!(
                             "oxide-gemv-q6k: loaded Lean-verified kpar8_moe twin (entry={ENTRY_MOE_VERIFIED})"
