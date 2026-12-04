@@ -10364,9 +10364,45 @@ impl CutileGpuModel {
         } else {
             a
         };
-        // Drain the bridge slot: force the allocating GEMV paths (the
-        // bridge's per-call shapes are not slot-stable).
-        self.scratch.borrow_mut()[SLOT_Q4_BRIDGE] = None;
+        // Slot reuse instead of a drain (stage 2, the decode lever): the
+        // bridge's slot is DEDICATED (no other family path touches
+        // SLOT_Q4_BRIDGE) and each call's result is downloaded before the
+        // next GEMV writes, so stream-ordered reuse of one buffer is safe.
+        // The old unconditional drain forced the kpar self-heal on EVERY
+        // m=1 quant GEMV (a fresh synced device alloc + pool put-back that
+        // the next call drained again -- ~195k [g4-slot-heal] allocs per
+        // 2-chunk ppl run, ~2 tok/s decode). Keep a drain only when the
+        // pooled buffer would be too small for this n (the into-slot GEMV
+        // would OOB) or for the m>1 prefill paths (their pool keying is
+        // (slot, n, m) in the nograph pool, but the shared `scratch` slot
+        // discipline there predates the bridge -- keep it drained).
+        // TEMPURA_Q4_BRIDGE_DRAIN=1 restores the stage-1 behavior (bisect).
+        let forced_drain =
+            m > 1 || std::env::var("TEMPURA_Q4_BRIDGE_DRAIN").as_deref() == Ok("1");
+        if forced_drain {
+            self.scratch.borrow_mut()[SLOT_Q4_BRIDGE] = None;
+        } else {
+            // The into-slot m=1 paths write dw.n elements; the Q6K/Q2
+            // oxide-kpar routes allocate their own output and never touch
+            // the slot (a no-op check for them). Use the DEVICE weight's n
+            // (the buffer must fit what the kernel writes, not the caller's
+            // logical slice).
+            let need = self
+                .device_weights_q4k
+                .get(weight_name)
+                .map(|d| d.n)
+                .or_else(|| self.device_weights_q6k.get(weight_name).map(|d| d.n))
+                .or_else(|| self.device_weights_q2.get(weight_name).map(|d| d.n))
+                .unwrap_or(n);
+            let mut pool = self.scratch.borrow_mut();
+            let fits = pool[SLOT_Q4_BRIDGE]
+                .as_ref()
+                .map(|t| t.size() >= need)
+                .unwrap_or(true);
+            if !fits {
+                pool[SLOT_Q4_BRIDGE] = None;
+            }
+        }
         let out = self.gemm_any_d2d_slot(&a, weight_name, m, SLOT_Q4_BRIDGE);
         let host = self.download_device_tensor(&out);
         // The pooled prefill outputs can be LARGER than m*n (grown by an
