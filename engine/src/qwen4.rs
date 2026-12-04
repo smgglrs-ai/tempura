@@ -1130,12 +1130,23 @@ fn moe_ffn(qw: &QuantizedWeights, cfg: &ModelConfig, layer: usize, input: &[f32]
         let mut up = vec![0.0f32; toks.len() * e_inter];
         let mut mid = vec![0.0f32; toks.len() * e_inter];
         let mut eout = vec![0.0f32; toks.len() * h];
+        let td_this = std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 && e == 164 && m == 1;
         qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
         qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
+        if td_this {
+            td_dump("moe_e164_gate", &gate);
+            td_dump("moe_e164_up", &up);
+        }
         for i in 0..mid.len() {
             mid[i] = silu(gate[i]) * up[i];
         }
+        if td_this {
+            td_dump("moe_e164_swiglu", &mid);
+        }
         qmm(qw, &mid, &format!("{prefix}.mlp.experts.{e}.down_proj.weight"), &mut eout, toks.len(), h, e_inter);
+        if td_this {
+            td_dump("moe_e164_down", &eout);
+        }
         for (i, &(t, w)) in sel[e].iter().enumerate() {
             for j in 0..h {
                 out[t * h + j] += w * eout[i * h + j];
