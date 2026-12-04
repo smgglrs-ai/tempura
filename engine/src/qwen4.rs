@@ -1304,6 +1304,10 @@ fn apply_ple(
     padded[hist * hc_dim..].copy_from_slice(&gated);
 
     let mut conv_out = vec![0.0f32; m * hc_dim];
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        eprintln!("[TQ] ple_conv_w[0..8]={:?}", &conv_w[..8]);
+        eprintln!("[TQ] ple_gated_x[0..4]={:?}", &gated[..4]);
+    }
     for c in 0..hc_dim {
         for t in 0..m {
             let mut s = 0.0;
