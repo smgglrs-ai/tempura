@@ -1881,6 +1881,16 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             .and_then(|v| v.as_u32_array())
             .and_then(|a| a.iter().find(|r| **r > 0).map(|r| *r as usize))
             .unwrap_or(4);
+        let mut rope_sections = [0u32; 4];
+        if let Some(sections) = metadata
+            .get(&format!("{arch}.rope.dimension_sections"))
+            .and_then(|v| v.as_u32_array())
+        {
+            for (i, s) in sections.iter().take(4).enumerate() {
+                rope_sections[i] = *s;
+            }
+        }
+        let mtp_layers = get_usize("nextn_predict_layers").unwrap_or(0);
 
         // PLE n-gram hash embedding: {arch}.ple.layers is 0-BASED (the
         // converter already subtracts 1 from HF's 1-based ple_layer_ids).
@@ -1952,24 +1962,42 @@ pub fn extract_config(metadata: &HashMap<String, GgufValue>) -> Result<ModelConf
             // qwen4exp build_norm_gated: sigmoid output gate, not silu (the
             // one numerical delta from qwen35's GDN).
             gdn_sigmoid_z: true,
+            rope_sections,
+            mtp_layers,
             ple,
         })
     } else {
         None
     };
 
-    // Qwen4 layer kinds: attention.recurrent_layers array (1 = GDN), or
-    // full_attention_interval (default 4, qwen4exp.cpp), 1-based from the
-    // end like qwen35: layer i is attention iff (i+1) % interval == 0.
+    // Qwen4 layer kinds: attention.recurrent_layers array (1/true = GDN),
+    // or full_attention_interval (default 4, qwen4exp.cpp), 1-based from
+    // the end like qwen35: layer i is attention iff (i+1) % interval == 0.
     let qwen4_layer_kinds: Option<Vec<crate::config::LayerKind>> = if qwen4.is_some() {
-        let recr: Option<Vec<u32>> = metadata
+        let recr_bool: Option<Vec<bool>> = metadata
             .get(&format!("{arch}.attention.recurrent_layers"))
-            .and_then(|v| v.as_u32_array());
+            .and_then(|v| match v {
+                GgufValue::Array(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match item {
+                            GgufValue::Bool(b) => out.push(*b),
+                            GgufValue::U32(x) => out.push(*x != 0),
+                            GgufValue::I32(x) => out.push(*x != 0),
+                            GgufValue::U64(x) => out.push(*x != 0),
+                            GgufValue::I64(x) => out.push(*x != 0),
+                            _ => return None,
+                        }
+                    }
+                    Some(out)
+                }
+                _ => None,
+            });
         Some(
             (0..num_layers)
                 .map(|l| {
-                    let is_recr = match &recr {
-                        Some(a) => a.get(l).map(|v| *v != 0).unwrap_or(false),
+                    let is_recr = match &recr_bool {
+                        Some(a) => a.get(l).map(|v| *v).unwrap_or(false),
                         None => (l + 1) % 4 != 0,
                     };
                     if is_recr {

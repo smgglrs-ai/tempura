@@ -117,6 +117,12 @@ pub struct Qwen4Extras {
     pub kpool: usize,
     /// GDN z gate is sigmoid (qwen4) rather than silu (qwen35).
     pub gdn_sigmoid_z: bool,
+    /// rope.dimension_sections (IMROPE sector widths in PAIRS; for text
+    /// tokens the h/w sectors freeze -- see qwen4::imrope_text).
+    pub rope_sections: [u32; 4],
+    /// nextn_predict_layers: trunk layers = block_count - this (the MTP
+    /// block after the trunk is NOT run by the v1 forward).
+    pub mtp_layers: usize,
     pub ple: Option<Qwen4Ple>,
 }
 
@@ -968,6 +974,7 @@ impl ModelConfig {
             rope_attn_factor: 1.0,
             rope_scaling,
             gemma4,
+            qwen4: None,
         })
     }
 

@@ -27,7 +27,7 @@ use crate::model::apply_head_rmsnorm;
 use crate::session::InferenceSession;
 use crate::weights::QuantizedWeights;
 use tempura_kernels::rmsnorm::CpuRMSNorm;
-use tempura_kernels::RoPE;
+use tempura_kernels::{DeltaNet, RMSNorm};
 
 /// Weight GEMM (shared with the GDN host bridge): hadamard prepare (none
 /// for qwen4) + typed ggml registry + mmap Q4K/Q6K + f32 fallback.
@@ -79,41 +79,61 @@ fn rms_norm_row(x: &mut [f32], w: &[f32], eps: f32) {
     CpuRMSNorm.forward(x, w, x.len(), eps).unwrap();
 }
 
-/// Partial split-half (NEOX/IMROPE) rope over the first `rope_dim`
-/// channels of each `head_dim`-wide head, at `positions[t]` -- the
-/// 2026-11-28 IMROPE fix pattern (compacted buffers + CpuRoPE).
-fn rope_partial(
+/// Text-mode IMROPE (llama.cpp ggml_rope_multi with
+/// GGML_ROPE_TYPE_IMROPE, ggml_mrope_cache_init is_imrope=true):
+/// split-half pairs (j, j + rope_dim/2) over the first `rope_dim`
+/// channels of each head; pair j's angle uses the position component
+/// selected by the interleaved sector rule
+/// (j%3==0 -> t, j%3==1 -> h, j%3==2 -> w, else e). For TEXT tokens the
+/// mrope position is (p, 0, 0, p): the h/w pairs see position 0 and are
+/// therefore FROZEN (identity); t/e pairs rotate with p. The theta
+/// progression is over the global pair index (theta_scale = base^(-2/
+/// rope_dim) per pair), NOT per sector.
+fn imrope_text(
     x: &mut [f32],
     m: usize,
     n_heads: usize,
     head_dim: usize,
     rope_dim: usize,
+    sections: &[u32; 4],
     positions: &[u32],
-    theta: f32,
+    base: f32,
     attn_factor: f32,
 ) {
-    if rope_dim >= head_dim {
-        tempura_kernels::rope::CpuRoPE
-            .forward(x, 1, m, n_heads, head_dim, positions, theta, attn_factor)
-            .unwrap();
-        return;
-    }
-    let mut compact = vec![0.0f32; m * n_heads * rope_dim];
+    let pairs = rope_dim / 2;
+    let (s0, s1, s2) = (sections[0] as usize, sections[1] as usize, sections[2] as usize);
+    let uses_p: Vec<bool> = (0..pairs)
+        .map(|j| {
+            if j % 3 == 0 && j < 3 * s0 {
+                true // t -> p
+            } else if j % 3 == 1 && j < 3 * s1 {
+                false // h -> 0 (frozen)
+            } else if j % 3 == 2 && j < 3 * s2 {
+                false // w -> 0 (frozen)
+            } else {
+                true // e -> p
+            }
+        })
+        .collect();
+    let theta_scale = base.powf(-2.0 / rope_dim as f32);
+    // per-pair cos/sin for each distinct position
     for t in 0..m {
+        let p = positions[t] as f32;
         for hh in 0..n_heads {
-            let src = t * n_heads * head_dim + hh * head_dim;
-            let dst = t * n_heads * rope_dim + hh * rope_dim;
-            compact[dst..dst + rope_dim].copy_from_slice(&x[src..src + rope_dim]);
-        }
-    }
-    tempura_kernels::rope::CpuRoPE
-        .forward(&mut compact, 1, m, n_heads, rope_dim, positions, theta, attn_factor)
-        .unwrap();
-    for t in 0..m {
-        for hh in 0..n_heads {
-            let dst = t * n_heads * head_dim + hh * head_dim;
-            let src = t * n_heads * rope_dim + hh * rope_dim;
-            x[dst..dst + rope_dim].copy_from_slice(&compact[src..src + rope_dim]);
+            let base_off = t * n_heads * head_dim + hh * head_dim;
+            for j in 0..pairs {
+                if !uses_p[j] {
+                    continue;
+                }
+                let theta = p * theta_scale.powi(j as i32);
+                let cos = theta.cos() * attn_factor;
+                let sin = theta.sin() * attn_factor;
+                let a = base_off + j;
+                let b = base_off + j + pairs;
+                let (x0, x1) = (x[a], x[b]);
+                x[a] = x0 * cos - x1 * sin;
+                x[b] = x0 * sin + x1 * cos;
+            }
         }
     }
 }
@@ -538,7 +558,8 @@ pub fn forward_qwen4(
         let row = &mut res_hc[t * hc_dim..(t + 1) * hc_dim];
         qw.embed_token(tok, h, &mut row[..h]);
         for s in 1..hc {
-            row[s * h..(s + 1) * h].copy_from_slice(&row[..h]);
+            let (first, rest) = row.split_at_mut(h);
+            rest[(s - 1) * h..s * h].copy_from_slice(first);
         }
     }
 
@@ -601,7 +622,9 @@ pub fn forward_qwen4(
     let mut dn_idx = 0usize;
     let mut attn_idx = 0usize;
 
-    for layer in 0..cfg.num_layers {
+    // the MTP block (layers >= trunk) is not run by the v1 forward
+    let trunk_layers = cfg.num_layers - q4.mtp_layers;
+    for layer in 0..trunk_layers {
         let prefix = format!("model.layers.{layer}");
 
         // -- PLE (before the layer's attn mixer, llama.cpp graph order) ----
@@ -760,8 +783,8 @@ fn qsa_sublayer(
     apply_head_rmsnorm(&mut k, knw, m, n_kv_heads, head_dim, eps);
 
     // -- partial IMROPE over the first rope_dim channels --------------------
-    rope_partial(&mut q, m, n_heads, head_dim, rope_dim, positions, cfg.rope_theta, cfg.rope_attn_factor);
-    rope_partial(&mut k, m, n_kv_heads, head_dim, rope_dim, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    imrope_text(&mut q, m, n_heads, head_dim, rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    imrope_text(&mut k, m, n_kv_heads, head_dim, rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
 
     // -- indexer: raw keys (no norm, no rope) + normed/roped queries --------
     let mut k_raw = vec![0.0f32; m * idx_dim];
@@ -772,7 +795,7 @@ fn qsa_sublayer(
         .get_f32(&format!("{prefix}.self_attn.indexer_q_norm.weight"))
         .unwrap();
     apply_head_rmsnorm(&mut q_idx, iqnw, m, n_idx_h, idx_dim, eps);
-    rope_partial(&mut q_idx, m, n_idx_h, idx_dim, idx_rope_dim, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    imrope_text(&mut q_idx, m, n_idx_h, idx_dim, idx_rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
 
     // store raw keys at their cells
     {
@@ -811,14 +834,14 @@ fn qsa_sublayer(
             }
             rms_norm_row(&mut row, iknw, eps);
             let pos = [(j * kpool) as u32];
-            rope_partial(&mut row, 1, 1, idx_dim, idx_rope_dim, &pos, cfg.rope_theta, cfg.rope_attn_factor);
+            imrope_text(&mut row, 1, 1, idx_dim, idx_rope_dim, &q4.rope_sections, &pos, cfg.rope_theta, cfg.rope_attn_factor);
             let dst = j * idx_dim;
             q4state.idx_pooled[attn_idx][dst..dst + idx_dim].copy_from_slice(&row);
         }
     }
 
     // -- KV append + selection + attention ----------------------------------
-    let cl = cache_layer_map[layer].expect("qwen4: attention layer cache slot");
+    let cl = cfg.cache_layer_map()[layer].expect("qwen4: attention layer cache slot");
     session.cache.append_kv(cl, &k, &v, m);
     let kv_len = session.cache.seq_len + m;
     let k_cache = session.cache.k_data(cl, kv_len).into_owned();
