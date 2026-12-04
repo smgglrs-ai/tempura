@@ -105,6 +105,9 @@ pub enum MdExchange {
     /// Cross-process: files `<dir>/<agent>.md` and `<dir>/<agent>.arena`
     /// (arena file holds "addr len" as two hex words).
     Dir(PathBuf),
+    /// Cross-host: the receiver binds `addr` (publish) and the sender
+    /// connects (resolve). Wire: [u32 md_len][md][u64 addr][u64 len].
+    Tcp(std::net::SocketAddr),
 }
 
 impl MdExchange {
@@ -116,7 +119,40 @@ impl MdExchange {
         Self::Dir(path.into())
     }
 
-    fn publish(&self, name: &str, md: Vec<u8>, addr: usize, len: usize) -> Result<(), TransferError> {
+    pub fn tcp(addr: impl Into<std::net::SocketAddr>) -> Self {
+        Self::Tcp(addr.into())
+    }
+
+    fn encode_tcp(md: &[u8], addr: usize, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 + md.len());
+        out.extend_from_slice(&(md.len() as u32).to_le_bytes());
+        out.extend_from_slice(md);
+        out.extend_from_slice(&(addr as u64).to_le_bytes());
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+        out
+    }
+
+    fn decode_tcp(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+        if bytes.len() < 20 {
+            return None;
+        }
+        let md_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+        if bytes.len() != 4 + md_len + 16 {
+            return None;
+        }
+        let md = bytes[4..4 + md_len].to_vec();
+        let addr = u64::from_le_bytes(bytes[4 + md_len..12 + md_len].try_into().ok()?) as usize;
+        let len = u64::from_le_bytes(bytes[12 + md_len..20 + md_len].try_into().ok()?) as usize;
+        Some((md, addr, len))
+    }
+
+    fn publish(
+        &self,
+        name: &str,
+        md: Vec<u8>,
+        addr: usize,
+        len: usize,
+    ) -> Result<(), TransferError> {
         match self {
             Self::Shared(map) => {
                 map.lock()
@@ -135,7 +171,27 @@ impl MdExchange {
                 .map_err(|e| TransferError::Backend(e.to_string()))?;
                 Ok(())
             }
+            Self::Tcp(bind) => {
+                // receiver side: bind (SO_REUSEADDR so reruns work), serve
+                // the metadata once per connecting sender
+                let listener = std::net::TcpListener::bind(bind)
+                    .map_err(|e| TransferError::Backend(e.to_string()))?;
+                let (stream, _) = listener
+                    .accept()
+                    .map_err(|e| TransferError::Backend(e.to_string()))?;
+                Self::serve_tcp(stream, &Self::encode_tcp(&md, addr, len))
+            }
         }
+    }
+
+    fn serve_tcp(
+        mut stream: std::net::TcpStream,
+        payload: &[u8],
+    ) -> Result<(), TransferError> {
+        use std::io::Write;
+        stream
+            .write_all(payload)
+            .map_err(|e| TransferError::Backend(e.to_string()))
     }
 
     fn resolve(
@@ -146,11 +202,7 @@ impl MdExchange {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let attempt = match self {
-                Self::Shared(map) => map
-                    .lock()
-                    .unwrap()
-                    .get(name)
-                    .cloned(),
+                Self::Shared(map) => map.lock().unwrap().get(name).cloned(),
                 Self::Dir(dir) => {
                     let md = std::fs::read(dir.join(format!("{name}.md"))).ok();
                     let arena = std::fs::read_to_string(dir.join(format!("{name}.arena")))
@@ -162,6 +214,24 @@ impl MdExchange {
                             Some((addr, len))
                         });
                     md.zip(arena).map(|(md, (addr, len))| (md, addr, len))
+                }
+                Self::Tcp(peer) => {
+                    // sender side: one connect + one read; retry while the
+                    // receiver has not bound yet
+                    match std::net::TcpStream::connect_timeout(
+                        peer,
+                        Duration::from_millis(500),
+                    ) {
+                        Ok(mut stream) => {
+                            use std::io::Read;
+                            let mut buf = Vec::new();
+                            stream
+                                .read_to_end(&mut buf)
+                                .map_err(|e| TransferError::Backend(e.to_string()))?;
+                            Self::decode_tcp(&buf)
+                        }
+                        Err(_) => None,
+                    }
                 }
             };
             match attempt {

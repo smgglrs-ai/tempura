@@ -123,9 +123,17 @@ fn main() {
         .get(3)
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
+    // optional 4th arg: host:port switches MdExchange from file-dir to TCP
+    // (cross-host). decode BINDS it; prefill CONNECTS to it.
+    let tcp: Option<std::net::SocketAddr> = args.get(4).and_then(|s| s.parse().ok());
 
-    std::fs::create_dir_all(&dir).unwrap();
-    let exchange = MdExchange::dir(&dir);
+    let exchange = match tcp {
+        Some(addr) => MdExchange::tcp(addr),
+        None => {
+            std::fs::create_dir_all(&dir).unwrap();
+            MdExchange::dir(&dir)
+        }
+    };
 
     match mode {
         "local" => {
