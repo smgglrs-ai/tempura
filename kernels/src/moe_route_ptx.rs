@@ -45,6 +45,16 @@ pub const MIN_CC: i32 = 1200;
 
 pub const ENTRY: &str = "moe_route_sm120";
 
+/// Rust-level oxide PTX for `moe_route_sm120` (tools/oxide-moe-route, the
+/// 2026-12-04 rustpure port): op-for-op the PTX's sequence (same entry name,
+/// same 9-param raw-pointer ABI), so the host launch code is UNCHANGED --
+/// only the module bytes differ. NOT Lean-verified (raw-pointer params; the
+/// `&mut [T]` form would need a disjoint_writes proof and the smem
+/// knock-out loop is the moe-twin boundary class). Empty when the crate
+/// was not built -- then the hand-written PTX above is used.
+/// TEMPURA_NO_OXIDE_MOE_ROUTE=1 bisects back to the hand-written kernel.
+const OXIDE_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oxide_moe_route.ptx"));
+
 pub const PTX: &str = r#"
 .version 8.7
 .target sm_120
@@ -367,6 +377,9 @@ impl MoeRoutePtx {
 
     /// Best-effort load; `None` when the PTX cannot be loaded (non-sm_120
     /// GPU, driver error). Prints the reason like the oxide hosts.
+    /// Prefers the Rust-level oxide module (tools/oxide-moe-route) when its
+    /// PTX is embedded; TEMPURA_NO_OXIDE_MOE_ROUTE=1 bisects to the
+    /// hand-written PTX.
     pub fn try_load(stream: Arc<Stream>) -> Option<Self> {
         let _ = stream.context().bind_to_thread().ok()?;
         let caps = crate::gpu_capabilities::GpuCapabilities::query(
@@ -376,7 +389,14 @@ impl MoeRoutePtx {
             eprintln!("moe-route-ptx: cc {} < sm_120, skipping", caps.cc());
             return None;
         }
-        let ptx_cstr = CString::new(PTX).ok()?;
+        let (ptx_bytes, oxide) = if OXIDE_PTX.is_empty()
+            || std::env::var_os("TEMPURA_NO_OXIDE_MOE_ROUTE").is_some()
+        {
+            (PTX.as_bytes().to_vec(), false)
+        } else {
+            (OXIDE_PTX.to_vec(), true)
+        };
+        let ptx_cstr = CString::new(ptx_bytes).ok()?;
         let mut module = std::mem::MaybeUninit::uninit();
         let rc = unsafe {
             cuda_core::sys::cuModuleLoadData(module.as_mut_ptr(), ptx_cstr.as_ptr() as *const _)
@@ -396,7 +416,11 @@ impl MoeRoutePtx {
             let _ = unsafe { cuda_core::sys::cuModuleUnload(module) };
             return None;
         }
-        eprintln!("moe-route-ptx: loaded {ENTRY} (cc={})", caps.cc());
+        eprintln!(
+            "moe-route-ptx: loaded {ENTRY} (cc={}){}",
+            caps.cc(),
+            if oxide { " (Rust oxide port)" } else { "" }
+        );
         Some(Self {
             cu_module: module,
             cu_fn: unsafe { func.assume_init() },

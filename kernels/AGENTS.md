@@ -15,6 +15,14 @@ tempura oxide kernels (byte-identical PTX under
 CUDA_OXIDE_NO_AUTO_UNROLL=1). See docs/status 2026-12-02d for the round,
 including the #1891/#1892 #[verify]-grammar scoping (greedy_argmax +
 kpar8_db ports are the recorded Lean candidates).
+**Adopted 32ad24eed 2026-12-04** (branch `rustpure`, 4 commits past
+32b93c104: #1917 Lean CFG soundness — exact lossless uniform branch
+keys; #1918 mir-lower pointer-cast/field_addr miscompile fixes):
+backend .so + CudaOxide Lean lib rebuilt on fishtank, all four oxide
+crates re-PTX'd — BOTH fingerprints held EXACTLY (decode
+203820431232949, prefill 170541132943326, det=OK), engine cutile
+276/276, sanitizer-gate FULL PASS (moe-only allowlist). Output-neutral.
+See docs/status 2026-12-04.
 
 **`cargo oxide build` uses a
 cached backend `.so` from `~/.cargo/cuda-oxide/`** — point it at the local
@@ -336,6 +344,31 @@ shape x m; TEMPURA_NO_VERIFIED_Q6K=1 bisects to the PTX db_batch kernel,
 and the wrapper also falls back to PTX when the out slice lacks the 16*n
 tail). The Lean-verified moe twin was REMOVED after five lake-red rounds —
 the recorded boundary is in docs/status 2026-12-03b (2) and rule 11.
+RE-TRIED 2026-12-04 on the adopted 32ad24eed Lean (#1917 exact lossless
+uniform branch keys + #1918 mir-lower fixes): FAILS with the SAME
+signature (validSymFunc, no_data_race on the atomic slice, the four
+omega-unprovable packed-read/clamp assert goals) — the failures were
+never uniformity-key collisions; boundary current as of lib 32ad24eed
+(see docs/status 2026-12-04). The host's moe_verified entry probe is
+gated on ptx_str.contains(ENTRY_MOE_VERIFIED) since 2026-12-04 — probing
+for the absent entry made cuModuleGetFunction return CUDA_ERROR_NOT_FOUND,
+which compute-sanitizer counts as a memcheck error.
+`moe_route_sm120` (tools/oxide-moe-route, 2026-12-04 — the rustpure
+stage-3 port): the hand-written PTX MoE router as a Rust-level
+`#[cuda_module]` kernel, op-for-op the PTX's sequence with the SAME
+entry name and 9-param raw-pointer ABI (the tempura host launch code is
+unchanged; MoeRoutePtx::try_load prefers the oxide PTX,
+TEMPURA_NO_OXIDE_MOE_ROUTE=1 bisects to the in-tree PTX). OUTPUT-
+IDENTICAL: ids exact / weights <= 2e-6 vs the host oracle (crate
+self-test + the tempura-side test with the oxide module confirmed
+loaded), and the DeepSeek-V2-Lite 32-chunk ppl gate IDENTICAL to the
+PTX-route baseline (GPU 6.1470, GPU/CPU 0.9968, 0 NaN). NOT
+Lean-verified (raw-pointer params; the smem knock-out rounds are the
+moe-twin boundary class). kv_scatter_write stays hand-written PTX —
+assessed 2026-12-04: the single-seq write index multiplies a
+device-LOADED offset (the moe-negative class) and the batch twins
+dereference device-resident pointer arrays (structurally outside
+mir-lower); see docs/status 2026-12-04.
 
 **mbarrier authoring (2026-12-03, rule 10):** the #[verify] grammar's
 recognized mbarrier form is RAW `cuda_device::barrier::mbarrier_*` calls

@@ -1,0 +1,18 @@
+[package]
+name = "oxide-moe-route"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# Standalone crate -- not in the main workspace.
+# Build with: cargo oxide build   (from this directory; --manifest-path is rejected)
+[workspace]
+
+[[bin]]
+name = "oxide-moe-route"
+path = "src/main.rs"
+
+[dependencies]
+cuda-device = { path = "../../../../NVLabs/cuda-oxide/cuda-oxide/crates/cuda-device" }
+cuda-host   = { path = "../../../../NVLabs/cuda-oxide/cuda-oxide/crates/cuda-host" }
+cuda-core   = { path = "../../../../NVLabs/cuda-oxide/cuda-core" }

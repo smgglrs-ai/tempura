@@ -1,4 +1,95 @@
-**STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
+**STATUS 2026-12-04 (branch `rustpure` — the Rust-purity round, STAGES 1+2:
+upstream cuda-oxide 32ad24eed ADOPTED, output-neutral (backend .so rebuilt
++ CudaOxide Lean lib cleanly rebuilt on fishtank, all four oxide crates
+re-PTX'd — decode fingerprint 203820431232949 and prefill fingerprint
+170541132943326 both held EXACTLY, det=OK, 0 NaN; #1917 + #1918 changed NO
+tempura output), and the q6k moe twin RE-TRIED on the new Lean — FAILS
+with the same boundary signature, the allowlist's moe entry STAYS. One
+adoption-round fix: the q6k host's moe_verified entry probe is
+now gated on ptx_str.contains(ENTRY_MOE_VERIFIED) — probing for the
+removed twin made cuModuleGetFunction return CUDA_ERROR_NOT_FOUND on
+every load, which compute-sanitizer counts as a memcheck error (1 in
+probe-q6k, 2 in decode-ops); the probe only runs when the module exports
+the entry, so the re-trial resurrect path is unchanged.)**
+
+- **Gates (fishtank, worktree tempura-rustpure, tip e378522):** cargo
+  oxide build inline lean-verifier PASSES on the new lib (db 30 / db_mbar
+  30 / db_batch 186 bounds elided, no_data_race, uniform_barriers);
+  bench-probe-q6k-batch + bench-probe-q4k-batch + bench-decode-ops rc=0
+  (0 mismatches; the moe blob arms bit-identical); engine cutile suite
+  `cargo test -p tempura-engine --features cutile` **276/276**;
+  sanitizer-gate FULL PASS (memcheck 0 x3, racecheck-q4k 0 hazards,
+  racecheck-q6k PASS with ONLY the moe-allowlist entry — 33 hazards all
+  in the documented handoff class, initcheck 0 x2); bench-real-model
+  (Llama-3.1-8B Q4_K_M): decode 233 tok/s fp 203820431232949, prefill
+  9995 tok/s pp128 fp 170541132943326 det=OK nan=0/0.
+
+- **STAGE 3 — moe_route_sm120 PORTED TO RUST OXIDE (OUTPUT-IDENTICAL,
+  production route).** New crate `tools/oxide-moe-route`: the hand-written
+  sm_120 PTX router as a Rust-level `#[cuda_module]` kernel — op-for-op
+  the PTX's sequence (same entry name `moe_route_sm120`, same 9-param
+  raw-pointer ABI, so the tempura host launch code is UNCHANGED — only
+  the module bytes differ; `MoeRoutePtx::try_load` prefers the oxide
+  PTX, `TEMPURA_NO_OXIDE_MOE_ROUTE=1` bisects to the in-tree PTX).
+  Ported pieces: sigmoid/softmax scores with `ex2_approx_f32` x log2e,
+  warp butterfly max (u32-bit shuffles), lane-0 sequential ascending
+  softmax sum, iterative biased-key argmax with smallest-tied-index
+  resolution, smem knock-out rounds with bar.sync publication,
+  sequential wsum, weights_norm + routed scale, lane-0 slot store.
+  kernels/build.rs extracts `oxide_moe_route.ptx` (the argmax pattern;
+  non-fatal fallback to the in-tree PTX). NOT Lean-verified — raw-pointer
+  params: the `&mut [T]` form would need a `disjoint_writes` proof and
+  the smem knock-out loop is the moe-twin boundary class (the write
+  index is the thread's own slot via blockIdx, which IS rule-4 clean,
+  but the shared taken[]/scores[] rounds carry the loop-join havoc
+  seams). GATES (fishtank, tip ad2b62a): crate self-test ALL PASS
+  (E {8,33,64,100} x k {1,6} x sigmoid/softmax x bias x norm — ids
+  EXACT, weights <= 2e-6, deterministic x2); the tempura-side
+  `test_moe_route_ptx_matches_host` PASSES with the OXIDE module
+  confirmed loaded (--nocapture: "loaded moe_route_sm120 (cc=1200)
+  (Rust oxide port)"); the MLA gate (DeepSeek-V2-Lite Q4_K_M, 32-chunk
+  ppl) is IDENTICAL to the 12-03b PTX-route baseline: GPU ppl 6.1470 /
+  CPU 6.1666 / llama.cpp 6.1736, GPU/CPU 0.9968, GPU/llama 0.9957,
+  0 NaN — the nll class held exactly.
+
+- **STRETCH — kv_scatter_write grammar assessment (recorded boundary,
+  NO port).** (1) The single-sequence kernels (kv_scatter_write + the
+  f16/e4m3 twins) write at `(device-loaded write_off) * kv_dim + tid`:
+  the write index MULTIPLIES A LOADED VALUE — exactly the moe-negative
+  class (docs/status 2026-12-03b (2), AGENTS rule 11): the no_oob VC
+  needs `off*kv_dim + tid < cache.len` with `off` a havoc'd load the
+  contract cannot bound (the device-scalar indirection that makes the
+  CUDA graph topology-stable is precisely what the #[verify] model
+  cannot see). (2) The batch/rows twins read per-sequence BASE POINTERS
+  from device-resident u64 arrays and dereference them — loaded-pointer
+  dereference is structurally outside the mir-lower grammar. (3) An
+  unverified raw-pointer port (the moe_route pattern) is possible but
+  buys nothing: the PTX kernels are simple, stable, and probe-gated
+  (bit-identity vs the cutile cast twins); the verification win is
+  unreachable by (1)+(2). Verdict: kv_scatter_write stays hand-written
+  PTX; revisit only if upstream teaches the model loaded-value bounds
+  (same levers as the moe boundary).
+
+- **STAGE 2 — the moe twin RE-TRIAL on 32ad24eed (#1917/#1918): FAILS,
+  the boundary HOLDS.** The r5 twin (resurrected from b8630dc at eebbda5,
+  reverted at 85bf0ee) fails `cargo oxide build` with the SAME signature
+  class as both prior trials: (1) `validSymFunc` — mirFunc_valid
+  declaration type mismatch (the symbolic-tree/inductive-invariant seam;
+  the verifier's own hint: "simplify loop-carried state or hoist complex
+  pointer conditionals"), (2) `no_data_race` on the atomic slice, (3)
+  FOUR omega-unprovable assert goals (the packed-read/clamp bounds —
+  the r5 asserts 12-15 class; omega counterexamples on the
+  e*e_stride + row*row_stride + blk*53 + lane index atoms). #1917's
+  exact lossless uniform branch keys did NOT change the outcome — the
+  moe twin's failures were never uniformity-key collisions. The
+  racecheck allowlist's moe entry STAYS (production moe route stays the
+  hand-written PTX kernel); the twin is removed again (fail-closed
+  build). The boundary is current as of lib 32ad24eed. Recorded upstream
+  levers unchanged: mir_mul_mono numeral-coefficient products,
+  sharedInitDominators/havoc-model sreg identity through loop joins,
+  uniformity-checker mod-of-uniform.
+
+: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route
 (cargo-oxide-build inline verification: 186 bounds elided, no_data_race,
@@ -5462,6 +5553,26 @@ session); the remote's cuda-oxide is at e1f6df0ad, VALIDATED
 within noise of a0a4dc78a).**
 
 ## Open work (verified gaps — do not assume these are done)
+
+- [ ] **Qwen4 support (ADDED 2026-12-04 — released today: Qwen/Qwen4-35B-A3B,
+      Apache-2.0, GGUFs on HF incl. unsloth Q4_K_M that llama-cli loads)**.
+      The architecture (per the HF model card + Qwen3.8-Flash-Next preview):
+      40 layers = 10 cycles of [3x Gated DeltaNet + 1x Qwen Sparse Attention
+      (QSA)], every layer paired with MoE (256 experts, 8 routed + 1 shared,
+      ~3B active of 35B); PLE N-GRAM embedding (+20B params: a 10M
+      bigram/trigram table at layer 2, only 16 rows read per token) with a
+      GATED RESIDUAL over 4 parallel streams; 1M context; vision encoder
+      (out of scope v1, the standing precedent). OVERLAP with existing
+      machinery: GDN (qwen35 hybrid, GPU-validated), deepseek/Qwen MoE
+      routing, gemma-4 PLE (kin, but the N-gram lookup semantics are new).
+      NEW mechanisms to build: QSA (sparse attention with token selection —
+      "up to 512 selected groups, 2,048 selected tokens"; structurally
+      MoE-routing-shaped selection over the KV) and the 4-stream gated
+      residual. Validation: ppl vs llama.cpp if their support is real
+      (community GGUFs load with llama-cli TODAY — verify their numerics
+      maturity first; else the HF-transformers ladder like the MLA round).
+      Vehicle: the 35B-A3B Q4_K_M (fits /data/models); a smaller Qwen4
+      variant if one ships.
 
 - [ ] **Native paged attention kernel (planned: .lean/plan.yml
       p20-paged-attention-kernel). NEXT UP (decided 2026-11-11, after the
