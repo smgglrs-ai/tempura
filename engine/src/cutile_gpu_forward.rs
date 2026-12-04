@@ -4426,6 +4426,8 @@ impl CutileGpuModel {
                 jobs.len()
             );
             let q4_f32 = std::env::var("TEMPURA_Q4_GPU_F32").is_ok();
+            let mut requant_elems: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for (name, n, k) in &jobs {
                 let (name, n, k) = (name.as_str(), *n, *k);
                 if Self::maybe_upload_q4k(matmul.stream(), &mut dw_q4k, qw, name, n, k)? {
@@ -4441,9 +4443,20 @@ impl CutileGpuModel {
                     eprintln!("[q4-gpu] WARNING: {name} not found -- CPU fallback");
                     continue;
                 };
-                if q4_f32 || n * k <= 4 * (1 << 20) {
+                // f32 only for genuinely small tensors (norms-adjacent,
+                // routers): the expert set is ~30k tensors of ~1.5M elems
+                // each -- a per-tensor f32 threshold above ~64k elems
+                // OOMs the device (found on the first 35B upload).
+                if q4_f32 || n * k <= 64 * 1024 {
                     Self::upload(&matmul, &mut dw, name, &data, n, k)?;
                 } else {
+                    *requant_elems
+                        .entry(
+                            qw.get_typed(name)
+                                .map(|(dt, _)| format!("{dt:?}"))
+                                .unwrap_or_else(|| "f32/bf16".into()),
+                        )
+                        .or_insert(0) += n * k;
                     let k_store = k.div_ceil(Q6K_QK) * Q6K_QK;
                     Self::upload_q6k_requant_padded(
                         matmul.stream(),
@@ -4468,6 +4481,15 @@ impl CutileGpuModel {
                 dw_q2.len(),
                 vram as f64 / 1e9
             );
+            let mut req: Vec<_> = requant_elems.into_iter().collect();
+            req.sort_unstable();
+            for (dt, elems) in req {
+                eprintln!(
+                    "[q4-gpu]   requant {dt}: {:.2} B elems ({:.2} GB as Q6K)",
+                    elems as f64 / 1e9,
+                    elems as f64 * 210.0 / 256.0 / 1e9
+                );
+            }
         } else
         // -- standard (Llama-shaped) upload loop -----------------------------
         {
