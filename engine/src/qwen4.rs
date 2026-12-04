@@ -70,6 +70,22 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// TEMPURA_Q4_TD: stage dump matching llama.cpp's LLAMA_TENSOR_DEBUG
+/// format (norm + first 2 values) for the divergence ladder.
+fn td_dump(name: &str, x: &[f32]) {
+    if std::env::var("TEMPURA_Q4_TD").is_err() {
+        return;
+    }
+    let n2: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+    eprintln!(
+        "[TQ] {name:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+        x.len(),
+        n2.sqrt(),
+        x.first().copied().unwrap_or(0.0),
+        x.get(1).copied().unwrap_or(0.0)
+    );
+}
+
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
@@ -201,12 +217,20 @@ fn hc_mix(
         }
         let _ = inject_name;
     }
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && norm_name.contains("layers.0.") {
+        td_dump("hc_norm-0", &xn);
+        td_dump("hc_lo_scaled-0", &lo);
+    }
     for v in lo.iter_mut() {
         *v = silu(*v);
     }
 
     let mut gate = vec![0.0f32; m * hc_dim];
     qmm(qw, &lo, up_name, &mut gate, m, hc_dim, lr);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && norm_name.contains("layers.0.") {
+        td_dump("hc_lo_silu-0", &lo);
+        td_dump("hc_gate-0", &gate);
+    }
 
     // mixed = mean over streams of xn * sigmoid(gate)
     let mut mixed = vec![0.0f32; m * h];
@@ -218,6 +242,10 @@ fn hc_mix(
             }
             mixed[t * h + i] = acc / hc as f32;
         }
+    }
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && norm_name.contains("layers.0.") {
+        td_dump("hc_mixed-0", &mixed);
+        td_dump("hc_inject-0", &inject);
     }
     (mixed, inject)
 }
@@ -302,6 +330,10 @@ fn gdn_sublayer_qwen4(
         panic!("qwen4: layer {layer} has neither qkvz nor qkv GDN projection");
     }
 
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+        td_dump("linear_attn_qkv-0", &qkv);
+        td_dump("z-0", &z_gate);
+    }
     // beta/alpha (merged [beta | alpha] rows or separate)
     let mut beta = vec![0.0f32; m * dn_heads];
     let mut alpha = vec![0.0f32; m * dn_heads];
@@ -373,9 +405,17 @@ fn gdn_sublayer_qwen4(
             conv_out[t * conv_dim + ch] = s;
         }
     }
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+        td_dump("conv_output_raw-0", &conv_out);
+    }
     dn_state.update_conv_state(dn_idx, conv_dim, kernel_size, &conv_input, m);
     for x in conv_out.iter_mut() {
         *x = silu(*x);
+    }
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+        td_dump("conv_output_silu-0", &conv_out);
+        td_dump("beta-0", &beta);
+        td_dump("alpha-0", &alpha);
     }
 
     // split + GQA ROUND-ROBIN repeat (ggml iq1 = iv1 % neq1) + L2 norms
@@ -409,6 +449,11 @@ fn gdn_sublayer_qwen4(
         }
     }
 
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+        td_dump("q_conv_predelta-0", &q_dn);
+        td_dump("k_conv_predelta-0", &k_dn);
+        td_dump("v_conv_predelta-0", &v_dn);
+    }
     let state = dn_state.state_mut(dn_idx);
     let mut dn_out = vec![0.0f32; m * dn_dim];
     let dk = tempura_kernels::deltanet::CpuDeltaNet;
@@ -440,7 +485,13 @@ fn gdn_sublayer_qwen4(
             dn_out[i] *= silu(z_gate[i]);
         }
     }
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+        td_dump("dn_out-0", &dn_out);
+    }
     qmm(qw, &dn_out, &format!("{prefix}.ssm.out_proj.weight"), out, m, h, dn_dim);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+        td_dump("linear_attn_out-0", out);
+    }
 }
 
 /// The QSA indexer selection for one query: the cells of the top pools
@@ -561,6 +612,11 @@ pub fn forward_qwen4(
         }
     }
 
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("model.input_embed", &res_hc[..m * h]);
+        td_dump("hc_init", &res_hc);
+    }
+
     // -- PLE row gather (host-side hash, before the layer loop) ------------
     let mut ple_emb: Option<Vec<f32>> = None;
     if let Some(ple) = &q4.ple {
@@ -635,6 +691,9 @@ pub fn forward_qwen4(
             for v in emb.iter_mut() {
                 *v *= s;
             }
+        }
+        if std::env::var("TEMPURA_Q4_TD").is_ok() {
+            td_dump("ple_embd", &emb);
         }
         ple_emb = Some(emb);
     }
@@ -716,6 +775,9 @@ pub fn forward_qwen4(
             Some(&format!("{prefix}.hc_ffn_inject.weight")),
         );
         moe_ffn(qw, cfg, layer, &fcur, m, &mut block_out);
+        if std::env::var("TEMPURA_Q4_TD").is_ok() && layer == 0 {
+            td_dump("ffn_moe_out-0", &block_out);
+        }
         hc_combine(&mut res_hc, &block_out, &finject, m, h, hc);
     }
 
@@ -731,8 +793,14 @@ pub fn forward_qwen4(
         "model.hc_head_up.weight",
         None,
     );
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("result_norm", &mixed);
+    }
     let mut logits = vec![0.0f32; m * cfg.vocab_size];
     qmm(qw, &mixed, "lm_head.weight", &mut logits, m, cfg.vocab_size, h);
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
+        td_dump("result_output", &logits[..h.min(logits.len())]);
+    }
 
     session.qwen4_state = Some(q4state);
     session.cache.advance(m);
