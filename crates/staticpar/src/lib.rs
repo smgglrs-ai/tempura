@@ -564,8 +564,13 @@ fn worker_loop(worker_idx: usize, inner: Arc<Inner>) {
 
         // Double-execution probe: phase 3 must begin at most once per
         // (worker, generation).  A repeat means the worker re-arrived at an
-        // open generation -- the torn-job crash class.
-        if inner.exec_claims[worker_idx].swap(current_gen, Ordering::AcqRel) == current_gen {
+        // open generation -- the torn-job crash class.  Plain loads/stores:
+        // the slot is worker-private, and an atomic RMW here perturbs the
+        // timing enough to hide the race (measured: 18/18 clean with a
+        // swap-based probe, ~30-50% failure without).
+        let prev_claim = inner.exec_claims[worker_idx].load(Ordering::Relaxed);
+        inner.exec_claims[worker_idx].store(current_gen, Ordering::Relaxed);
+        if prev_claim == current_gen {
             eprintln!(
                 "[staticpar] DOUBLE EXEC: worker {worker_idx} began gen \
                  {current_gen} TWICE (last_gen {last_gen}, closed_gen {}, \
