@@ -135,6 +135,15 @@ struct Inner {
     /// late workers observed at generation 25977 (Qwen2.5 ppl, 2026-11-08).
     acks: Box<[AtomicU64]>,
 
+    /// Re-arrival gate (2026-12-05 fix): exec_claims[i] = the last generation
+    /// worker i began executing in phase 3.  A worker re-arriving at a gen it
+    /// already began is skipped BEFORE reading dispatch state -- the second
+    /// arrival has no dispatcher-side stability guarantee (its own first ack
+    /// already released the dispatcher to close and re-arm), and reading
+    /// then executes a torn/dead frame (the qwen4 ppl torn-job crashes:
+    /// vec_dot n=14 / n=210).  Worker-private, plain accesses.
+    exec_claims: Box<[AtomicU64]>,
+
     /// Spin budget per dispatch.  Workers spin this many `spin_loop()` calls
     /// before parking.  Tunable via `STATICPAR_SPIN_BUDGET`.
     spin_budget: u64,
@@ -172,7 +181,10 @@ struct Inner {
 pub struct StaticPool {
     inner: Arc<Inner>,
     n_workers: usize,
-    _threads: Vec<JoinHandle<()>>,
+    /// Worker handles, kept for dead-worker detection in the dispatch wait
+    /// loops (a panicked worker never acks; without the check the dispatcher
+    /// spins forever -- the 2026-12-05 qwen4 ppl zombie).
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl StaticPool {
@@ -186,6 +198,9 @@ impl StaticPool {
         let acks: Box<[AtomicU64]> = (0..n_workers)
             .map(|_| AtomicU64::new(0))
             .collect();
+        let exec_claims: Box<[AtomicU64]> = (0..n_workers)
+            .map(|_| AtomicU64::new(0))
+            .collect();
         let inner = Arc::new(Inner {
             gen_atomic: AtomicU64::new(0),
             mutex: Mutex::new(0u64),
@@ -193,6 +208,7 @@ impl StaticPool {
             shutdown: AtomicBool::new(false),
             closed_gen: AtomicU64::new(0),
             acks,
+            exec_claims,
             spin_budget,
             ranges,
             fn_ptr: AtomicU64::new(0),
@@ -214,13 +230,25 @@ impl StaticPool {
         Self {
             inner,
             n_workers,
-            _threads: threads,
+            threads,
         }
     }
 
     /// Number of worker threads (excluding the calling thread).
     pub fn n_threads(&self) -> usize {
         self.n_workers
+    }
+
+    /// Fail fast when worker `k` died (a panic inside a pool job) instead of
+    /// spinning forever on its missing ack.  `JoinHandle::is_finished` is
+    /// true only after the thread has terminated.
+    fn check_dead_worker(&self, k: usize, gen: u64) {
+        if self.threads[k].is_finished() {
+            panic!(
+                "staticpar worker {k} died (panic in a pool job) -- generation \
+                 {gen} can never complete; aborting instead of spinning"
+            );
+        }
     }
 
     /// Run `f(start, end)` for each static partition of `0..n`.
@@ -254,6 +282,10 @@ impl StaticPool {
         if nodes.is_empty() {
             return;
         }
+        // Same single-caller contract as run_raw: fn_ptr/ctx/ranges are
+        // shared state.  (This lock was missing -- a concurrent run_raw
+        // caller could tear the graph dispatch state.)
+        let _call_guard = self.inner.call_mutex.lock().unwrap();
         if self.n_workers == 0 {
             // Single-threaded: run sequentially, no barriers needed.
             for node in nodes {
@@ -335,6 +367,7 @@ impl StaticPool {
                         std::hint::spin_loop();
                     } else {
                         std::thread::yield_now();
+                        self.check_dead_worker(k, new_gen);
                     }
                     continue 'gwait;
                 }
@@ -431,6 +464,7 @@ impl StaticPool {
                         std::hint::spin_loop();
                     } else {
                         std::thread::yield_now();
+                        self.check_dead_worker(k, new_gen);
                     }
                     continue 'wait;
                 }
@@ -460,7 +494,7 @@ impl Drop for StaticPool {
             *gen = new_gen;
             self.inner.condvar.notify_all();
         }
-        // _threads drops here, joining all worker threads.
+        // self.threads drops here, joining all worker threads.
     }
 }
 
@@ -494,11 +528,22 @@ fn worker_loop(worker_idx: usize, inner: Arc<Inner>) {
         // -- PHASE 2: condvar sleep if spin didn't find new work ------------
         let current_gen = if current_gen == last_gen {
             // No dispatch arrived within spin budget -- park.
+            // THE PREDICATE IS `<=`, NOT `==` (the 2026-12-05 root cause):
+            // the dispatcher publishes a new generation in two steps
+            // (gen_atomic first, mutex-guarded gen second).  A worker that
+            // saw gen_atomic = G in phase 1 but parks before the mutex catch-
+            // up finds *gen == G-1 < last_gen == G; with `==` the predicate
+            // is false, wait_while returns IMMEDIATELY with the stale G-1,
+            // last_gen goes BACKWARD, and the worker re-arrives at gens it
+            // already processed (every LATE WORKER message) -- including
+            // re-arrivals at still-open generations, where the second pass
+            // can read dispatch state the next dispatch already overwrote
+            // (the qwen4 ppl torn-job crashes: vec_dot n=14 / n=210).
             let guard = inner.mutex.lock().unwrap();
             let guard = inner
                 .condvar
                 .wait_while(guard, |gen| {
-                    !inner.shutdown.load(Ordering::Relaxed) && *gen == last_gen
+                    !inner.shutdown.load(Ordering::Relaxed) && *gen <= last_gen
                 })
                 .unwrap();
             *guard
@@ -530,6 +575,32 @@ fn worker_loop(worker_idx: usize, inner: Arc<Inner>) {
         let packed = unsafe { *inner.ranges.as_ptr().add(worker_idx) };
         let start = (packed >> 32) as usize;
         let end = (packed & 0xFFFF_FFFF) as usize;
+
+        // Re-arrival gate: phase 3 must begin at most once per (worker,
+        // generation).  A worker that re-arrives at a generation it already
+        // began would (a) execute its partition twice and (b) in the
+        // straddle window -- canary passed, then the dispatcher closed the
+        // gen and the NEXT dispatch overwrote fn_ptr/ctx/ranges -- read
+        // torn dispatch state and execute a dead/mixed frame (the qwen4 ppl
+        // torn-job crashes: vec_dot n=14 and n=210, worker 18 both times).
+        // The dispatcher's wait only guarantees the state is stable until
+        // every worker acked; a second arrival after its own first ack has
+        // NO such guarantee.  Skip re-arrivals here, before any state read.
+        // Worker-private slot, plain accesses (an atomic RMW in phase 3
+        // perturbs the hunted interleaving -- measured 18/18 clean with one).
+        let prev_claim = inner.exec_claims[worker_idx].load(Ordering::Relaxed);
+        if prev_claim == current_gen {
+            eprintln!(
+                "[staticpar] RE-ARRIVAL: worker {worker_idx} began gen \
+                 {current_gen} already (last_gen {last_gen}, closed_gen {}, \
+                 ack {}) -- skipping second execution",
+                inner.closed_gen.load(Ordering::Acquire),
+                inner.acks[worker_idx].load(Ordering::Acquire)
+            );
+            inner.acks[worker_idx].store(current_gen, Ordering::Release);
+            continue;
+        }
+        inner.exec_claims[worker_idx].store(current_gen, Ordering::Relaxed);
 
         if start < end {
             let fn_raw = inner.fn_ptr.load(Ordering::Relaxed);
@@ -593,6 +664,95 @@ mod tests {
         pool.run(0, &|_, _| panic!("should not be called"));
     }
 
+    /// Regression gate for the 2026-12-05 qwen4 ppl crash class: rare worker
+    /// double-arrivals at a generation (the LATE WORKER canary fires in
+    /// healthy runs) must never execute an index twice or skip it.  The
+    /// sleep between dispatches forces the phase-2 condvar-parking regime
+    /// that production hits between matmuls.
+    #[test]
+    fn test_dispatch_exactly_once_stress() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).max(2))
+            .unwrap_or(8);
+        let pool = StaticPool::new(workers);
+        let n = 64usize;
+        let rounds = 20_000usize;
+        let counts: Arc<Vec<AtomicI64>> =
+            Arc::new((0..n).map(|_| AtomicI64::new(0)).collect());
+        let c2 = Arc::clone(&counts);
+        for round in 0..rounds {
+            pool.run(n, &|start, end| {
+                for i in start..end {
+                    c2[i].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            // park the workers between dispatches (production gap class),
+            // with jitter so different workers park at different phases
+            std::thread::sleep(std::time::Duration::from_micros(
+                150 + ((round % 7) * 50) as u64,
+            ));
+            if round % 5_000 == 4_999 {
+                // occasionally a longer gap: full park + deep sleep
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let mut bad = 0;
+        for (i, c) in counts.iter().enumerate() {
+            let v = c.load(Ordering::Relaxed);
+            if v != rounds as i64 {
+                eprintln!("item {i} processed {v} times (expected {rounds})");
+                bad += 1;
+            }
+        }
+        assert_eq!(bad, 0, "{bad} items executed != exactly once per dispatch");
+    }
+
+    /// Same exactly-once contract with run_raw and run_graph_raw interleaved
+    /// from the dispatching thread (the CPU forward mixes both paths).
+    #[test]
+    fn test_raw_graph_interleave_stress() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).max(2))
+            .unwrap_or(8);
+        let pool = StaticPool::new(workers);
+        let n = 48usize;
+        let rounds = 5_000usize;
+        let counts: Arc<Vec<AtomicI64>> =
+            Arc::new((0..n).map(|_| AtomicI64::new(0)).collect());
+        let c2 = Arc::clone(&counts);
+
+        unsafe fn par_fn(start: usize, end: usize, ctx: *const ()) {
+            let c = &*(ctx as *const Vec<AtomicI64>);
+            for i in start..end {
+                c[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for round in 0..rounds {
+            pool.run(n, &|start, end| {
+                for i in start..end {
+                    c2[i].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let nodes = [RawGraphNode {
+                n,
+                fn_ptr: par_fn as usize,
+                ctx: Arc::as_ptr(&c2) as usize,
+            }];
+            unsafe { pool.run_graph_raw(&nodes) };
+            std::thread::sleep(std::time::Duration::from_micros(300));
+        }
+        let mut bad = 0;
+        for (i, c) in counts.iter().enumerate() {
+            let v = c.load(Ordering::Relaxed);
+            if v != 2 * rounds as i64 {
+                eprintln!("item {i} processed {v} times (expected {})", 2 * rounds);
+                bad += 1;
+            }
+        }
+        assert_eq!(bad, 0, "{bad} items executed != exactly once per dispatch");
+    }
+
     #[test]
     fn test_n_less_than_threads() {
         let pool = StaticPool::new(8);
@@ -627,6 +787,7 @@ mod tests {
         let spin_budget = 0;
         let ranges: Box<[u64]> = vec![0u64; 4].into_boxed_slice();
         let acks: Box<[AtomicU64]> = (0..4).map(|_| AtomicU64::new(0)).collect();
+        let exec_claims: Box<[AtomicU64]> = (0..4).map(|_| AtomicU64::new(0)).collect();
         let inner = Arc::new(Inner {
             gen_atomic: AtomicU64::new(0),
             mutex: Mutex::new(0u64),
@@ -634,6 +795,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             closed_gen: AtomicU64::new(0),
             acks,
+            exec_claims,
             spin_budget,
             ranges,
             fn_ptr: AtomicU64::new(0),
@@ -643,7 +805,7 @@ mod tests {
         let pool = StaticPool {
             inner,
             n_workers: 4,
-            _threads: {
+            threads: {
                 let mut threads = Vec::with_capacity(4);
                 // We can't easily test the internal pool here; just verify the
                 // default new() path with env override compiles and runs.

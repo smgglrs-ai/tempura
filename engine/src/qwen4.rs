@@ -1239,21 +1239,25 @@ fn moe_ffn(
     }
     let e_inter = e_inter.unwrap();
 
-    // Grouped GPU decode arm (stage-2 round 2): ONE bridge-crossing set
-    // per layer -- router GEMM on device, device-side top-k routing, ONE
-    // grouped GEMV per projection over the selected experts, on-device
-    // SiLU, host combine in the per-expert arm's accumulation order.
-    // TEMPURA_NO_Q4_MOE_GROUPED=1 bisects to the per-expert loop below.
-    // The sigmoid-gated shared expert stays on the common path.
+    // Grouped GPU arms (stage-2 rounds 2+3): ONE bridge-crossing set
+    // per layer instead of 3 x n_used individually-bridged expert GEMMs.
+    // m == 1 (decode): router GEMM on device, device-side top-k routing,
+    // ONE grouped GEMV per projection, on-device SiLU, host combine in
+    // the per-expert arm's accumulation order. m > 1 (prefill): the
+    // router stays on the bridge (identical routing decisions to the
+    // per-expert arm), host routing, expert-major gather + grouped GEMVs
+    // + the token-major combine kernel. TEMPURA_NO_Q4_MOE_GROUPED=1
+    // bisects both to the per-expert loop below. The sigmoid-gated
+    // shared expert stays on the common path.
     let mut grouped = false;
     #[cfg(feature = "cutile")]
-    if m == 1 {
-        if let Some(g) = exec.gpu {
-            let w_scale = cfg
-                .deepseek_moe
-                .as_ref()
-                .and_then(|d| d.routed_scaling_factor)
-                .unwrap_or(1.0);
+    if let Some(g) = exec.gpu {
+        let w_scale = cfg
+            .deepseek_moe
+            .as_ref()
+            .and_then(|d| d.routed_scaling_factor)
+            .unwrap_or(1.0);
+        if m == 1 {
             if let Some(routed) =
                 g.qwen4_moe_grouped(input, layer, h, n_experts, n_used, e_inter, w_scale)
             {
@@ -1263,6 +1267,36 @@ fn moe_ffn(
                 }
                 grouped = true;
             }
+        } else if let Some(routed) = {
+            // the router GEMM through the SAME bridge call the per-expert
+            // arm takes -- identical logits, identical routing decisions
+            let mut router = vec![0.0f32; m * n_experts];
+            exec.qmm(
+                qw,
+                input,
+                &format!("{prefix}.mlp.gate.weight"),
+                &mut router,
+                m,
+                n_experts,
+                h,
+            );
+            g.qwen4_moe_grouped_prefill(
+                input,
+                &router,
+                m,
+                layer,
+                h,
+                n_experts,
+                n_used,
+                e_inter,
+                w_scale,
+            )
+        } {
+            debug_assert_eq!(routed.len(), m * h);
+            for (o, v) in out.iter_mut().zip(routed.iter()) {
+                *o += v;
+            }
+            grouped = true;
         }
     }
 

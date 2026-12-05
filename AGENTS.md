@@ -557,7 +557,31 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
    at m=512); first request pays cutile JIT warm-up.
    TEMPURA_NO_Q4_GPU=1 bisects. 2-chunk GPU ppl 4.9984 EXACTLY the
    qwen4-gpu3 value (zero engine lines changed); engine cutile
-   284/284. See docs/status 2026-12-05c.
+   284/284. See docs/status 2026-12-05c. 2026-12-05d (branch
+   qwen4-gpu4): the grouped MoE PREFILL arm (m>1) — the pp512 server
+   regression FIXED (22.2 -> 99.2 tok/s = 2.2x CPU; pp128 35.2 ->
+   82.6 = 3.8x; one grouped kpar8 GEMV per projection over the
+   expert-major slot list, exact host routing, cutile_moe_token_combine;
+   class-band gate: grouped-vs-per-expert 4.8e-7). A staticpar
+   post-mortem: the first 32-chunk ppl gate launch died to a
+   nondeterministic torn-job panic (vec_dot n=14, CPU reference arm)
+   + an infinite dispatcher spin on the dead worker's ack; ROOT-CAUSED
+   to a staticpar worker double-arrival race (stress-test-proven,
+   LATE WORKER-correlated) reading dispatch state the next dispatch
+   already overwrote; fixed structurally with the phase-3 re-arrival
+   gate (skip a worker's second arrival at a gen it already began)
+   + fail-fast on dead workers + run_graph_raw call_mutex. 32-chunk
+   ppl gate (third launch, with the re-arrival gate): PASS — CPU 6.1209
+   / GPU 6.1553, ratio 1.0056 vs gate 1.10, 0 NaN, 35 s/chunk GPU;
+   the CAUSAL fix landed after: the phase-2 wait predicate was
+   `==` instead of `<=` — a worker parking between the dispatcher's
+   two-step gen publication (gen_atomic, then mutex gen) exited its
+   wait with a STALE gen, sent last_gen BACKWARD, and re-arrived at
+   already-processed generations (every LATE WORKER message, the
+   stress-test double-executions, and the open-gen re-arrivals that
+   read overwritten dispatch state = the torn-n crashes). Stress suite
+   now runs with ZERO canary/re-arrival messages. See docs/status
+   2026-12-05d.
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/
