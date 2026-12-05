@@ -7430,3 +7430,94 @@ coherent greedy server smoke on both arms):**
 
 - [ ] Multimodal input (Bonsai 2 is text+image; no vision encoder path)
 - [ ] TQ1_0 GPU kernel (CPU-only today)
+
+**UPDATE 10 (2026-12-05, branch `network-disagg`, round 10: THE VRAM PATH
+— UCX-CUDA on fishtank + a VRAM-staged sender (GPUDirect-class
+device→host KV transfer), BIT-EXACT. The go/no-go was GO.**
+
+- **(1) PHASE 0 GO — the UCX-CUDA rebuild (fishtank).** UCX **1.23.0**
+  (current upstream, per the round-10 plan — NOT 1.19) built from the
+  release tarball into a NEW prefix `~/.local/ucx-cuda`:
+  `./contrib/configure-release --prefix=~/.local/ucx-cuda --enable-mt
+  --with-cuda=/usr/local/cuda --without-go` (PATH needs
+  /usr/local/cuda/bin for nvcc; `--without-go` because the tarball ships
+  no go-binding sources — the go submodule dir is empty and its build
+  step fails; UCT/UCM/Perf modules all pick up `cuda`). 1.23.0 needed
+  **ZERO GCC-16 flag workarounds** — the 1.19-era
+  -Wno-error=discarded-qualifiers class issues are fixed upstream (the
+  first 1.19 attempt also died in the ZE module on
+  -Wincompatible-pointer-types; 1.23 builds ZE clean). NIXL (same
+  bf36ea0e as the vendored binding) rebuilt against it into
+  `~/.local/nixl-cuda`: `PKG_CONFIG_PATH=~/.local/ucx-cuda/lib/pkgconfig
+  meson setup build-cuda --prefix=~/.local/nixl-cuda
+  -Denable_plugins=UCX,POSIX` (+ PATH/nvcc,
+  CXXFLAGS=-Wno-error=deprecated-declarations) — meson reports
+  "**UCX GPU Device API: YES**"; NOTE the round-1 python-off meson patch
+  is NOT needed at this commit (no python/pybind references in
+  meson.build). The old DRAM-path install `~/.local/{nixl,ucx}` is
+  UNTOUCHED — every pre-existing pd-* gate keeps its defaults.
+  GO/NO-GO EVIDENCE (same engine test binary, only the env differs):
+  old prefixes print "NVIDIA GPU(s) were detected, but UCX CUDA support
+  was not found! GPU memory is not supported." (twice per run) and
+  REJECT a Vram registration outright ("VRAM memory is detected as host
+  by UCX... registration cannot proceed" → createXferReq fails); new
+  prefixes print NO warning, and BOTH DRAM real-NIXL roundtrips pass
+  unchanged on the new install (it is a superset).
+- **(2) THE DESIGN (memory-type plumbing ONLY — TCB discipline held).**
+  Engine feature `nixl-vram = ["nixl", "dep:cuda-core"]` (cuda-core only;
+  does NOT pull cutile). `VramBuffer` in nixl_backend.rs: a cuda-core
+  `DeviceBuffer<u8>` (device-0 primary context + a retained stream;
+  `from_host` H2D-copies the framed stream and SYNCHRONIZES before
+  returning) implementing the binding's `MemoryRegion`/`NixlDescriptor`
+  as `MemType::Vram`/dev 0. `NixlSender::new_with_staging(..,
+  StagingMem::Vram)` parameterizes ONLY the flush staging: a
+  `StagingBuffer` enum {Dram, Vram} picks the local XferDescList's
+  MemType. The receiver arena, the ack word (sender-side ack Reads are
+  ALWAYS Dram), `SeqTracker`, the wire format, `net_transfer` semantics:
+  ALL UNCHANGED — the receiver is byte-identical code. Without the
+  feature, `StagingMem::Vram` fails loudly.
+- **(3) THE GATE.** `nixl_backend::tests::nixl_vram_to_dram_roundtrip`
+  (TEMPURA_NIXL_TESTS=1 + `--ignored`, nixl-vram feature, GPU host):
+  FOUR sessions, four back-to-back flushes with VRAM staging — the
+  double-buffered slots + seq/ack backpressure run with the sender's
+  streams in GPU memory; every hydrated session is byte-equal to the
+  reference (K/V bytes asserted per layer). Committed script
+  `scripts/pd-vram-transfer.sh` (defaults NIXL_PREFIX=~/.local/nixl-cuda
+  + UCX_LIB=~/.local/ucx-cuda/lib — the coherent env story: DRAM gates
+  default to the old prefixes, the VRAM gate to the -cuda ones).
+  NUMBERS: 4 × 2111 B streams (~8.4 KB total: header 65 + payload 1920 +
+  framing 126 per session) moved device→host, test wall 11.6 s dominated
+  by agent/UCX-worker setup — this is a CORRECTNESS gate, not a
+  throughput claim: same-host single-GPU "GPUDirect" is a cudaMemcpy-
+  class device→host path through UCX, not RDMA peer transfer (fishtank
+  has one RTX 5090; the laptop has no NVIDIA GPU — cross-host VRAM is
+  unmeasurable here).
+- **(4) HONEST LIMITS / FOLLOW-UPS.** (a) The staging is still a COPY
+  (session pages → device staging buffer); zero-copy registration of the
+  CutileKvCache pool pages as Vram is the natural next round.
+  (b) The REVERSE direction (DRAM sender → VRAM receiver arena) was
+  deliberately NOT attempted: the receiver's arena IS the arrival point,
+  so VRAM slots mean a device-resident parse path (or a D2H hop before
+  PageAssembler) + a device-visible ack word — a protocol change, now
+  scoped with this round's learnings (registration works, UCX-CUDA moves
+  both directions, exact-size desc pairing holds for Vram).
+  (c) One sender per receiver, one flush in flight per slot — unchanged
+  v2 limits.
+- **(5) GATES (fishtank, netdisagg-vr @ d5f8589).** NEW:
+  `pd-vram-transfer.sh` PASS (bit-exact, no GPU warning); control run
+  against the OLD prefixes FAILS at Vram registration (the causal check
+  that the CUDA path is really exercised). REGRESSION (all with the OLD
+  default prefixes): `pd-network-equivalence.sh` PASS (tokens
+  [178, 244, 27, 27, 93]), `pd-network-multiflush.sh` PASS,
+  `pd-server-equivalence.sh` ALL PASS (single + 3 concurrent + streaming
+  + chat + streaming chat through the server hydrator),
+  `pd-quality.sh` gemma-3-1b 16 chunks: mono nll 14543.710230 (bits
+  40cc67dae8d42ab0, IDENTICAL to round 9) — ALL FOUR arms BIT-EXACT,
+  verdict PASS (`~/pd-quality-r10-gemma.log`); `pd-quality.sh` qwen3-0.6B
+  8 chunks: mono nll 6275.110261 (bits 40b8831c3a145a61, identical to
+  round 9) — ALL FOUR arms BIT-EXACT, verdict PASS
+  (`~/pd-quality-r10-qwen3.log`). Engine battery with `nixl-vram` on
+  the NEW prefixes: 294/294 + ALL THREE ignored real-NIXL tests (posix,
+  multiflush, vram) PASS. Laptop: 293/293 default engine tests, clean
+  build with `nixl`; `nixl-vram` builds only on GPU hosts (cuda-core
+  needs the toolkit — by design).

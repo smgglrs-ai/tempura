@@ -172,7 +172,16 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     64 MiB, capped at TEMPURA_NIXL_ARENA_MAX_MB (default 1 GiB);
     TEMPURA_NIXL_ARENA_MB still pins outright; `KvCache::to_transfer`
     up-converts
-    f16/compressed storage losslessly — the GGUF serving path is f16 KV),
+    f16/compressed storage losslessly — the GGUF serving path is f16 KV.
+    VRAM PATH (round 10, feature `nixl-vram` = nixl + cuda-core):
+    `VramBuffer` (a cuda-core DeviceBuffer registered as MemType::Vram)
+    + `NixlSender::new_with_staging(.., StagingMem::Vram)` — the sender
+    stages each flush's stream in GPU memory and the NIXL Write moves it
+    device→host through UCX-CUDA into the UNCHANGED DRAM arena (receiver,
+    ack word, SeqTracker untouched); needs a UCX built WITH CUDA
+    (fishtank: ~/.local/ucx-cuda 1.23.0 + ~/.local/nixl-cuda; the DRAM
+    prefixes ~/.local/{nixl,ucx} stay the defaults for every other
+    gate); gate `scripts/pd-vram-transfer.sh`, bit-exact),
     `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),
     `tokenizer.rs` (HF tokenizers + GGUF-metadata extraction + chat
