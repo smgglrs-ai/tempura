@@ -1113,6 +1113,38 @@ pub(crate) struct Qwen4MoeLayerGpu {
     down_k_store: usize,
 }
 
+/// Prefill (m>1) grouped-MoE scratch (qwen4, stage-2 round 3): the same
+/// take/put cell discipline as the decode cells above, sized by the
+/// chunk's (m, n_slots) -- a realloc happens only when the chunk length
+/// changes. All sizes are dtype-independent (the Q4K/Q6K layers of a
+/// model share h/e_inter), so single cells suffice.
+#[derive(Default)]
+struct Qwen4PrefillState {
+    /// Padded input [m, w_in] (w_in = the gate/up blob's stored K; the
+    /// tail beyond h in each row stays zero).
+    xin: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Expert-major gathered activation [n_slots, w_in].
+    xg: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Expert id per slot (expert-major).
+    sel_e: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Source token row per slot (the gather index).
+    idx_x: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Per (token, j): the slot position of token t's j-th selected
+    /// expert (ascending-expert order).
+    pos: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Per (token, j): the routed weight.
+    wts: RefCell<Option<Arc<Tensor<f32>>>>,
+    g_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    u_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    silu: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Zero-padded [n_slots, down_k_store] staging (Q6K downs only).
+    down_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Grouped down output [n_slots, h].
+    slots: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Combined routed output [m, h].
+    routed: RefCell<Option<Arc<Tensor<f32>>>>,
+}
+
 /// Grouped-MoE decode scratch (qwen4): persistent cells, take/put-back
 /// per step -- no per-step synced allocs (the round-1 lesson: the wall
 /// is per-crossing host overhead, so every buffer here is allocated
@@ -1137,6 +1169,8 @@ struct Qwen4GpuState {
     /// blob's stored K exceeds e_inter).
     down_stage: RefCell<Option<Arc<Tensor<f32>>>>,
     slots: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Prefill (m>1) grouped-MoE cells.
+    prefill: Qwen4PrefillState,
 }
 
 pub struct CutileGpuModel {
@@ -5742,6 +5776,7 @@ impl CutileGpuModel {
                 silu_scratch: RefCell::new(None),
                 down_stage: RefCell::new(None),
                 slots: RefCell::new(None),
+                prefill: Qwen4PrefillState::default(),
             })
         };
         let model = Self {
@@ -11345,6 +11380,365 @@ impl CutileGpuModel {
         }
         self.qwen4_moe_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(out)
+    }
+
+    /// Grouped MoE for the m>1 PREFILL chunk (stage-2 round 3): the
+    /// per-expert bridge loop (~247 non-empty experts x 3 bridged GEMMs
+    /// per layer, each paying the ~74us crossing) collapses to ONE
+    /// grouped GEMV per projection over the expert-major slot list --
+    /// the mla-fast3 rows-kernel pattern on the SAME blobs the decode
+    /// arm uses. The router GEMM stays on the caller's bridge (identical
+    /// logits -- and therefore identical routing decisions -- to the
+    /// per-expert arm); routing itself is host-side with the EXACT
+    /// moe_ffn semantics; the combine is the new token-major cutile
+    /// kernel (ascending-expert order per token = the per-expert arm's
+    /// accumulation order).
+    ///
+    /// Numerics class: per-slot math is the kpar8 GEMV class (Q8_1
+    /// activations on Q4K, f32 on Q6K) -- the decode/reference class,
+    /// NOT the mma128/mmq prefill-batch class the per-expert arm takes
+    /// at m>1. Returns None (caller falls back to the per-expert loop)
+    /// on any shape the blobs/kernels cannot represent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qwen4_moe_grouped_prefill(
+        &self,
+        input: &[f32],
+        router: &[f32],
+        m: usize,
+        layer: usize,
+        h: usize,
+        n_experts: usize,
+        n_used: usize,
+        e_inter: usize,
+        w_scale: f32,
+    ) -> Option<Vec<f32>> {
+        let info = self.qwen4_moe.get(&layer)?;
+        let n_slots = m.checked_mul(n_used)?;
+        if !self.qwen4_moe_enabled.get()
+            || m <= 1
+            || n_used == 0
+            || n_used > 16
+            || n_slots > 16384
+            || info.e_inter != e_inter
+            || input.len() < m * h
+            || router.len() < m * n_experts
+        {
+            return None;
+        }
+        let has_q4k_moe = self
+            .oxide_q4k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        let has_q6k_moe = self
+            .oxide_q6k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        if (info.gu_q4k && !has_q4k_moe)
+            || (!info.gu_q4k && !has_q6k_moe)
+            || (info.down_q4k && !has_q4k_moe)
+            || (!info.down_q4k && !has_q6k_moe)
+        {
+            return None;
+        }
+        let stream = self.matmul.stream();
+        let p = format!("model.layers.{layer}");
+        let st = self.qwen4s.borrow();
+        let st = st.as_ref()?;
+        // -- blob handles + stored widths --------------------------------
+        let (w_in, kb_down, down_k_store) = if info.gu_q4k {
+            let bg = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.gate"))?;
+            let bd = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.down"))?;
+            let kb_gu = bg.k_blocks;
+            // the q4k moe kernel's quantize treats the activation as ONE
+            // contiguous [n_slots, k] buffer, so the down arm requires
+            // k == e_inter (the decode arm's implicit constraint)
+            if bd.k_blocks * Q4K_BLOCK_SIZE != e_inter {
+                return None;
+            }
+            (
+                kb_gu * Q4K_BLOCK_SIZE,
+                bd.k_blocks,
+                bd.k_blocks * Q4K_BLOCK_SIZE,
+            )
+        } else {
+            let bg = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.gate"))?;
+            let bd = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.down"))?;
+            (
+                bg.k_blocks * Q6K_QK,
+                bd.k_blocks,
+                info.down_k_store,
+            )
+        };
+        // cutile tile granularity for the gather/pad/combine kernels
+        let c = 64usize;
+        if w_in < h || w_in % c != 0 || h % c != 0 || e_inter % c != 0 || down_k_store % c != 0 {
+            return None;
+        }
+        // -- 1. host routing (EXACT moe_ffn semantics) --------------------
+        let mut tok_lists: Vec<Vec<(usize, f32, usize)>> = vec![Vec::new(); m];
+        for t in 0..m {
+            let logits = &router[t * n_experts..(t + 1) * n_experts];
+            let mut max_l = f32::NEG_INFINITY;
+            for l in logits {
+                max_l = max_l.max(*l);
+            }
+            let mut denom = 0.0f32;
+            let mut probs = vec![0.0f32; n_experts];
+            for (pr, l) in probs.iter_mut().zip(logits) {
+                *pr = (l - max_l).exp();
+                denom += *pr;
+            }
+            for pr in probs.iter_mut() {
+                *pr /= denom;
+            }
+            let mut order: Vec<usize> = (0..n_experts).collect();
+            order.sort_by(|a, b| {
+                probs[*b]
+                    .partial_cmp(&probs[*a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            });
+            order.truncate(n_used);
+            let mut wsum = 0.0f32;
+            for &e in &order {
+                wsum += probs[e];
+            }
+            wsum = wsum.max(6.103515625e-5);
+            for e in order {
+                tok_lists[t].push((e, probs[e] / wsum * w_scale, usize::MAX));
+            }
+        }
+        // expert-major slot assignment (consecutive slots share the
+        // expert -> L2-local weight reads in the grid.x-fastest launch)
+        let mut sel_e_v: Vec<i32> = Vec::with_capacity(n_slots);
+        let mut idx_x_v: Vec<i32> = Vec::with_capacity(n_slots);
+        for e in 0..n_experts {
+            for t in 0..m {
+                if let Some(slot) = tok_lists[t].iter_mut().find(|(ee, _, _)| *ee == e) {
+                    slot.2 = sel_e_v.len();
+                    sel_e_v.push(e as i32);
+                    idx_x_v.push(t as i32);
+                }
+            }
+        }
+        debug_assert_eq!(sel_e_v.len(), n_slots);
+        // per-token lists in ascending-expert order (the per-expert arm's
+        // accumulation order)
+        let mut pos_v = vec![0i32; m * n_used];
+        let mut wts_v = vec![0.0f32; m * n_used];
+        for (t, list) in tok_lists.iter_mut().enumerate() {
+            list.sort_by_key(|(e, _, _)| *e);
+            for (j, &(_, w, s)) in list.iter().enumerate() {
+                pos_v[t * n_used + j] = s as i32;
+                wts_v[t * n_used + j] = w;
+            }
+        }
+        // -- 2. uploads ----------------------------------------------------
+        let xin = {
+            let mut host = vec![0.0f32; m * w_in];
+            for t in 0..m {
+                host[t * w_in..t * w_in + h].copy_from_slice(&input[t * h..(t + 1) * h]);
+            }
+            let cell = self.mla_take_buf(&st.prefill.xin, m * w_in);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    host.as_ptr(),
+                    m * w_in,
+                    stream,
+                )
+                .expect("q4 moe prefill: xin H->D failed");
+            }
+            cell
+        };
+        let se = {
+            let cell = self.mla_take_buf_i32(&st.prefill.sel_e, n_slots);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    sel_e_v.as_ptr(),
+                    n_slots,
+                    stream,
+                )
+                .expect("q4 moe prefill: sel_e H->D failed");
+            }
+            cell
+        };
+        let idx_x = {
+            let cell = self.mla_take_buf_i32(&st.prefill.idx_x, n_slots);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    idx_x_v.as_ptr(),
+                    n_slots,
+                    stream,
+                )
+                .expect("q4 moe prefill: idx_x H->D failed");
+            }
+            cell
+        };
+        let pos = {
+            let cell = self.mla_take_buf_i32(&st.prefill.pos, m * n_used);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    pos_v.as_ptr(),
+                    m * n_used,
+                    stream,
+                )
+                .expect("q4 moe prefill: pos H->D failed");
+            }
+            cell
+        };
+        let wts = {
+            let cell = self.mla_take_buf(&st.prefill.wts, m * n_used);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    wts_v.as_ptr(),
+                    m * n_used,
+                    stream,
+                )
+                .expect("q4 moe prefill: wts H->D failed");
+            }
+            cell
+        };
+        // -- 3. expert-major gather [n_slots, w_in] ------------------------
+        let xg = {
+            let cell = self.mla_take_buf(&st.prefill.xg, n_slots * w_in);
+            let out = tempura_kernels::cutile_elementwise::gather_rows_dev(
+                &xin, cell, &idx_x, n_slots, w_in, c, stream,
+            )
+            .ok()?;
+            *st.prefill.xin.borrow_mut() = Some(xin);
+            *st.prefill.idx_x.borrow_mut() = Some(idx_x);
+            out
+        };
+        *st.prefill.sel_e.borrow_mut() = Some(se.clone());
+        *st.prefill.pos.borrow_mut() = Some(pos.clone());
+        *st.prefill.wts.borrow_mut() = Some(wts.clone());
+        // -- 4. grouped gate/up --------------------------------------------
+        let g_out = self.mla_take_buf(&st.prefill.g_out, n_slots * e_inter);
+        let u_out = self.mla_take_buf(&st.prefill.u_out, n_slots * e_inter);
+        if info.gu_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_slots * w_in, stream);
+            let bg = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &xg, 0, &bg.tensor, &se, &g_out, 0, n_slots, e_inter, bg.k_blocks, 1, &qs, &ds,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &xg, 0, &bu.tensor, &se, &u_out, 0, n_slots, e_inter, bu.k_blocks, 1, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bg = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &xg, 0, &bg.tensor, &se, &g_out, 0, n_slots, e_inter, bg.k_blocks, w_in, e_inter,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &xg, 0, &bu.tensor, &se, &u_out, 0, n_slots, e_inter, bu.k_blocks, w_in, e_inter,
+            )
+            .ok()?;
+        }
+        *st.prefill.xg.borrow_mut() = Some(xg);
+        *st.prefill.g_out.borrow_mut() = Some(g_out.clone());
+        *st.prefill.u_out.borrow_mut() = Some(u_out.clone());
+        // -- 5. on-device SiLU ----------------------------------------------
+        let act = {
+            let mut sc = st.prefill.silu.borrow_mut();
+            self.cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_slots, e_inter, &mut sc, stream)
+                .ok()?
+        };
+        *st.prefill.silu.borrow_mut() = Some(act.clone());
+        // -- 6. grouped down -------------------------------------------------
+        let slots_out = self.mla_take_buf(&st.prefill.slots, n_slots * h);
+        if info.down_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            let (qs, ds) =
+                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_slots * e_inter, stream);
+            ox.forward_moe_grouped_rows(
+                &act, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, bd.k_blocks, 1, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            let x_down: Arc<Tensor<f32>> = if down_k_store == e_inter {
+                act
+            } else {
+                let cell = self.mla_take_buf(&st.prefill.down_stage, n_slots * down_k_store);
+                let out = tempura_kernels::cutile_elementwise::pad_rows_dev(
+                    &act, cell, n_slots, e_inter, down_k_store, c, stream,
+                )
+                .ok()?;
+                out
+            };
+            ox.forward_moe_grouped_rows(
+                &x_down, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, kb_down, down_k_store, h,
+            )
+            .ok()?;
+            if down_k_store != e_inter {
+                *st.prefill.down_stage.borrow_mut() = Some(x_down);
+            }
+        }
+        *st.prefill.slots.borrow_mut() = Some(slots_out.clone());
+        // -- 7. token-major combine + download --------------------------------
+        let routed = {
+            let cell = self.mla_take_buf(&st.prefill.routed, m * h);
+            tempura_kernels::cutile_elementwise::moe_token_combine_dev(
+                &slots_out, &pos, &wts, cell, m, n_used, h, c, stream,
+            )
+            .ok()?
+        };
+        *st.prefill.routed.borrow_mut() = Some(routed.clone());
+        let out = self.download_device_tensor(&routed);
+        self.qwen4_moe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var("TEMPURA_Q4_MOE_TD").is_ok() {
+            let n2 = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+            eprintln!(
+                "[Q4MP] layer {layer} m={m} n_slots={n_slots} routed n={:.6} [0..4]={:?}",
+                n2(&out),
+                &out[..4.min(out.len())]
+            );
+        }
         Some(out)
     }
 

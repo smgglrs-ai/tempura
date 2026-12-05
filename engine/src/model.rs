@@ -14681,6 +14681,89 @@ mod tests {
         );
     }
 
+    /// The grouped MoE PREFILL arm (stage-2 round 3): the m>1 chunk must
+    /// take the grouped blob path (asserted via the call counter) and
+    /// match (a) the per-expert bridge route on the SAME weights and
+    /// (b) the CPU registry reference. Tolerances are class bands: the
+    /// grouped arm is the kpar8-GEMV class (Q8_1 activations on the Q4K
+    /// gate/up, f32 on the Q6K downs), the per-expert prefill arm the
+    /// mma128/f32-dequant batch class, the CPU reference the registry
+    /// Q8_1 class.
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_gpu_moe_grouped_prefill_matches_per_expert() {
+        let cfg = qwen4_moe_tiny_config();
+        let prompt: Vec<u32> = (0..12).collect();
+
+        let qw_cpu = qwen4_moe_quantized_weights(&cfg, 19);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
+        assert!(cpu_logits.iter().all(|v| v.is_finite()));
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 19));
+        let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
+        if !gpu.qwen4_moe_available() {
+            eprintln!("[q4-moe-prefill-test] no moe blobs built; skipping");
+            return;
+        }
+
+        // Per-expert bisect arm FIRST (the reference before the grouped
+        // arm touches any persistent state).
+        gpu.set_qwen4_moe_grouped(false);
+        let mut s_p = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let per_logits = wrapper.forward(&mut s_p, &prompt);
+        gpu.set_qwen4_moe_grouped(true);
+        assert!(per_logits.iter().all(|v| v.is_finite()));
+
+        // Grouped arm: the PREFILL itself must take the blobs.
+        let mut s_g = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let before = gpu.qwen4_moe_grouped_calls();
+        let grouped_logits = wrapper.forward(&mut s_g, &prompt);
+        let after = gpu.qwen4_moe_grouped_calls();
+        if std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err() {
+            assert!(
+                after > before,
+                "grouped MoE prefill arm did not run (calls {} -> {})",
+                before,
+                after
+            );
+        }
+        assert!(grouped_logits.iter().all(|v| v.is_finite()));
+
+        // Determinism: a second run must reproduce bit-exact.
+        let mut s_g2 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let grouped_logits2 = wrapper.forward(&mut s_g2, &prompt);
+        assert_eq!(grouped_logits, grouped_logits2, "grouped prefill not deterministic");
+
+        let max_of = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let arm = max_of(&grouped_logits, &per_logits);
+        let cpu = max_of(&grouped_logits, &cpu_logits);
+        eprintln!(
+            "[q4-moe-prefill-test] grouped-vs-per-expert max |diff| = {arm:.3e}, \
+             grouped-vs-cpu = {cpu:.3e}"
+        );
+        assert!(
+            arm <= 5e-2,
+            "grouped prefill diverges from per-expert: {arm:.3e}"
+        );
+        assert!(
+            cpu <= 5e-2,
+            "grouped prefill diverges from CPU reference: {cpu:.3e}"
+        );
+    }
+
     /// The MLA GPU path (forward_mla) must reproduce the CPU-validated
     /// forward_quantized MLA branch on a tiny config -- every mechanism
     /// (lite q, latent norm + YaRN rope, per-head k_b absorb, MQA attention
