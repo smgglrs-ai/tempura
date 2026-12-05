@@ -214,9 +214,13 @@ jobs:
           ARGS=""
           for h in ${{ matrix.shard }}; do ARGS="$ARGS --harness $h"; done
           echo "shard: $ARGS"
-          cargo kani --package tempura-engine -Z unstable-options --ignore-global-asm $ARGS
+          cargo kani --package tempura-engine -Z unstable-options -Z stubbing --ignore-global-asm $ARGS
         # --harness is substring-matched against the fully qualified name;
         # a name that is a prefix of another may pull it into this shard too
         # (duplicated work, never a skip). Coverage is guaranteed by
         # plan-engine: every #[kani::proof] fn in engine/src is in exactly
         # one shard string.
+        # -Z stubbing: enables #[kani::stub] (used by the net_transfer
+        # fixed-dims harnesses to stub std::fmt::write -- Kani models the
+        # panic-print path and every assert failure branch would otherwise
+        # drag fmt/memchr into each explored path).
