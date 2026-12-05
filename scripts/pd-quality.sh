@@ -78,6 +78,6 @@ export TEMPURA_PPL_CHUNKS="$CHUNKS"
 export TEMPURA_PD_NET="$ARMS"
 export TEMPURA_PD_TOLERANCE=0
 
-cargo build -p tempura-engine --features nixl --example pd_eval
+cargo build --release -p tempura-engine --features nixl --example pd_eval
 
-exec target/debug/examples/pd_eval "$MODEL" "$CORPUS"
+exec target/release/examples/pd_eval "$MODEL" "$CORPUS"
