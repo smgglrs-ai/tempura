@@ -221,7 +221,11 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   decode is the recorded follow-up); streaming emits prefix-delta chunks
   so the concatenated stream equals the non-streaming text exactly
   (gate `scripts/pd-server-equivalence.sh`: single + N-concurrent +
-  streaming + chat parity vs the monolithic server). Default (no
+  streaming + chat parity vs the monolithic server; QUALITY gate
+  `scripts/pd-quality.sh` — round 8: teacher-forced wikitext-2 ppl where
+  every chunk's KV crosses the wire between prefill and scoring,
+  gemma-3-1b/qwen3-0.6B, all four arms loopback/paged/nixl/nixlpaged
+  BIT-EXACT vs the monolithic nll, 0 NaN). Default (no
   flags) = monolithic.
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.

@@ -616,6 +616,86 @@ hardening addendum.)**
   chat streaming emits no stream_options.include_usage usage chunk
   (monolithic does).
 
+**UPDATE 8 (2026-12-05, branch `network-disagg`, round 8: THE REAL-MODEL
+QUALITY GATE — teacher-forced perplexity through the wire, all four
+transfer arms BIT-EXACT vs the monolithic path; one latent limit found
+and documented — the fixed NIXL arena vs eval-shape sessions).**
+Everything to round 7 was validated by TOKEN/text identity on short
+generations; this round adds the gate class every other tempura path is
+validated with (ppl on real weights, eval scale).
+- **(1) THE GATE SHAPE (design choice, documented).** `engine/src/
+  eval_pd.rs` (`perplexity_pd`): replicates `eval::perplexity`'s
+  chunking/BOS/scored-position/NLL accumulation EXACTLY, but splits each
+  chunk at the prefill/scoring boundary — prefill `chunk[..first+1]`
+  into a fresh session, ship the WHOLE session (KV pages + the prefill
+  logits riding the header) through the REAL transfer machinery, then
+  continue teacher-forced scoring on the hydrated session. The ppl
+  computation therefore depends on KV that physically crossed the
+  transfer boundary, hundreds of times per run (one handoff per chunk).
+  The wire is a closure: `LoopbackWire` (contiguous pages through the
+  framed codec + PageAssembler, shipped REVERSED + one DUPLICATED page —
+  the assembler's out-of-order/duplicate contract on every chunk),
+  `PagedLoopbackWire` (PagedKvCache staging → `paged_to_pages` →
+  block-table absorption → `PagedSession::into_transfer` — the
+  coordinator's exact v1 shape), and under feature `nixl`
+  `NixlWire`/`NixlPagedWire`: one PERSISTENT sender/receiver pair over
+  REAL NIXL/UCX, one session per flush (multi-flush discipline: each
+  session fully consumed before the next, so the round-6 ack
+  backpressure never stalls), routing through the production
+  `MultiSessionAssembler`.
+- **(2) THE NUMBERS (fishtank, gemma-3-1b-it Q4_K_M, wikitext-2
+  wiki.test.raw, 16 chunks x n_ctx 512 = 4080 scored tokens; log
+  `~/.cache/tempura/gpu-remote/logs/pd-quality-r8.log`).** Monolithic
+  ppl 35.3266, nll 14543.710230 (f64 bits 40cc67dae8d42ab0), 565.0 s.
+  ALL FOUR PD arms: nll BIT-EXACT (identical f64 bits) — loopback
+  776.7 s, paged 906.0 s, nixl (real NIXL/UCX) 666.4 s, nixlpaged
+  (real NIXL/UCX, the production wire shape) 631.2 s; 0 NaN everywhere;
+  verdict PASS via the committed script `scripts/pd-quality.sh` (asserts
+  bit-equality by default, `TEMPURA_PD_TOLERANCE` exists but stays 0 —
+  no tolerance is justified: the f16→f32→f16 wire roundtrip is pinned
+  lossless and the gate confirms it at eval scale). SECOND MODEL
+  (qwen3-0.6B Q8_0, 8 chunks = 2040 tokens; log
+  `pd-quality-r8-qwen3*.log`): mono ppl 21.6723, nll 6275.110261 (bits
+  40b8831c3a145a61); ALL FOUR arms bit-exact — loopback 270.7 s, paged
+  270.1 s, nixl 285.9 s, nixlpaged 259.9 s (the nixl arms after (3)),
+  0 NaN. llama.cpp cross-reference NOT re-run (prior recorded
+  gemma-3-1b-it validation: mono 27.0098 vs llama 26.9085 = 1.0038 at
+  its own chunk subset; the gate here compares PD against the SAME
+  monolithic engine in the SAME process, which is the sharper claim).
+- **(3) REAL FINDING (the round's catch, second model): the fixed NIXL
+  arena is too small for eval-shape sessions.** qwen3-0.6B at n_ctx 512
+  prefills 257 tokens = 59,595,649 B of f32 KV (28 layers x 8 kv heads
+  x 128 head_dim x 2 x 4 B x 257) — the backend's default 64 MiB arena
+  halves to 32 MiB slots and the flush fails cleanly
+  ("stream exceeds receiver arena slot"). NOT a correctness bug (the
+  failure is loud and the semantics are untouched) but a LATENT LIMIT of
+  the production coordinator: a 512-context qwen3-0.6B server session
+  would fail the same way. Fix in the harness: `pd_eval` defaults
+  `TEMPURA_NIXL_ARENA_MB=256` when unset (the backend's existing knob —
+  only the RECEIVER's env matters, the sender learns the arena from the
+  exchange); qwen3 nixl/nixlpaged then pass bit-exact. RECORDED
+  FOLLOW-UP: make the coordinator's decode-role arena size derive from
+  the model's per-token KV footprint (or grow on demand) instead of the
+  fixed 64 MiB default.
+- **(4) A harness bug found and fixed before landing (recorded for the
+  pattern):** the first cut of the PD scoring loop shadowed the decode
+  logits inside the `if j < n_ctx-1` block (`let logits = forward(..)`),
+  so EVERY scored position used the prefill logits — the unit test
+  caught it immediately as an nll mismatch (3.1298e2 vs 3.1503e2 on the
+  tiny model). Exactly why the gate demands exact equality rather than
+  a ratio: a tolerance would have absorbed it.
+- **(5) Gates.** Engine battery on fishtank (netdisagg-qg @ e5c5833):
+  **287/287** (285 + the 2 new eval_pd unit tests: tiny-model
+  monolithic-vs-PD nll bit-equality on both loopback arms); ignored
+  real-NIXL tests **2/2** (posix + multiflush roundtrips);
+  `scripts/pd-quality.sh` **PASS** end-to-end (the committed default:
+  gemma-3-1b, 16 chunks, all four arms bit-exact — log above). Laptop:
+  eval-scale runs impractical (~1 tok/s class on the 0.5B; the round-7
+  token-identity gates already cover it) — fishtank is the gate host.
+  wikitext-2 fetched into the laptop eval cache only for local smoke
+  (the standard smerity zip, 13 MB, into ~/.cache/tempura/eval — never
+  /tmp).
+
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route
 (cargo-oxide-build inline verification: 186 bounds elided, no_data_race,
