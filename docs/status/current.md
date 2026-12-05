@@ -491,9 +491,10 @@ back-to-back, any number of times, one session (or more) per flush.
 
 **UPDATE 7 (2026-12-05, branch `network-disagg`, round 7: COORDINATOR
 HARDENING — multi-session decode role, paged path, streaming SSE +
-chat. Three steps, three commits (66e08e0 / bc00ee9 / aea2421), nixl
-backend UNTOUCHED — the byte-mover and its v2 protocol carry over
-unchanged).**
+chat. Three steps + one hardening commit (66e08e0 / bc00ee9 / aea2421 /
+21393bf); the byte-mover PROTOCOL carries over unchanged, one
+robustness fix landed in nixl_backend.rs's sidecar bind — see the
+hardening addendum.)**
 - **STEP 1 — MULTI-SESSION decode role (the single-in-flight assert is
   GONE).** Session ids now ride the wire: `SessionHeader` gained
   `session_id: u64` (wire format v2: 52-byte fixed prefix, session_id at
@@ -573,16 +574,36 @@ unchanged).**
   propositional reduction); the session-id matching property is covered
   by the randomized cargo-test twin, and header_roundtrip (now with
   session_id, still VERIFICATION SUCCESSFUL in CI) pins the codec.
-  Server: 73/73 (nixl). Gates at the final tip aea2421: laptop —
-  pd-server-equivalence (single + 3 concurrent + streaming + chat +
-  chat streaming), pd-network-equivalence (tokens [178, 244, 27, 27,
-  93] unchanged), pd-network-multiflush ALL PASS; fishtank (fresh
-  netdisagg-ch worktree) — engine battery, ignored real-NIXL tests,
-  server battery, pd-server (gemma-3-1b), pd-network, pd-multiflush,
-  pd-podman [results appended below]. pd-crosshost NOT re-run (round
-  rule: only required when nixl_backend.rs changes — it did not; the
-  wire-format change is exercised end-to-end by every other gate and
-  crosshost uses the same net_transfer codecs).
+  Server: 73/73 (nixl). Gates at the final tip 21393bf: LAPTOP —
+  pd-server-equivalence 5/5 (single + 3 concurrent + streaming +
+  chat + chat streaming), run TWICE back-to-back to exercise the
+  sidecar TIME_WAIT fix, pd-network-equivalence (tokens [178, 244, 27,
+  27, 93] unchanged), pd-network-multiflush, pd-crosshost (laptop
+  prefill → LAN NIXL/UCX → fishtank decode, tokens identical) ALL
+  PASS; FISHTANK (fresh netdisagg-ch worktree, tip 21393bf) — engine
+  battery 285/285, ignored real-NIXL tests 2/2 (posix + multiflush
+  roundtrips through the session_id codec), server 73/73,
+  pd-server-equivalence (gemma-3-1b) 5/5, pd-network, pd-multiflush,
+  pd-podman (containers, separate netns) ALL PASS.
+- **HARDENING ADDENDUM (commit 21393bf, found by the fishtank gate
+  run).** Two real robustness bugs surfaced when gate launches
+  overlapped: (a) `MdExchange::Tcp`'s receiver bind died with
+  EADDRINUSE on an immediate rerun — std's `TcpListener::bind` sets NO
+  SO_REUSEADDR (the code comment claimed it did), and the previous
+  run's accepted md connection sits in TIME_WAIT on the sidecar port
+  for 60 s. Fixed with a bounded bind-retry loop (65 s, the TIME_WAIT
+  horizon) rather than unsafe libc socket setup; (b) a decode-role
+  server whose hydrator failed to start (the (a) failure mode) served
+  every request as a 120-s hang — `PdCoordinator::hydrator_alive`
+  (AtomicBool, set at thread start, cleared on sidecar setup failure)
+  now fails requests fast with a clear 503. LESSON for the flag's
+  semantics: `NixlReceiver::new` BLOCKS in accept until the first
+  sender connects, so "alive" must mean "the thread exists", not "the
+  sidecar accepted" (the first cut placed the store after setup and
+  503'd every request during the normal pre-first-flush window). Also
+  fixed while there: a duplicated hydrator spawn at the first AppState
+  construction site and a MISSING spawn at the safetensors/model-dir
+  site (the GGUF path was the only one starting the hydrator).
 - **v-limits (current, do not paper over):** one sender per receiver
   (single seq space) — the prefill role serializes handoffs; a failed
   flush poisons the prefill sender (restart the role); decode
