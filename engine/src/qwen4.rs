@@ -42,6 +42,8 @@ pub(crate) use crate::deltanet_host::qmm;
 pub(crate) struct Q4Exec<'a> {
     #[cfg(feature = "cutile")]
     pub gpu: Option<&'a crate::cutile_gpu_forward::CutileGpuModel>,
+    #[cfg(not(feature = "cutile"))]
+    _pd: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> Q4Exec<'a> {
@@ -49,6 +51,8 @@ impl<'a> Q4Exec<'a> {
         Q4Exec {
             #[cfg(feature = "cutile")]
             gpu: None,
+            #[cfg(not(feature = "cutile"))]
+            _pd: std::marker::PhantomData,
         }
     }
 }
