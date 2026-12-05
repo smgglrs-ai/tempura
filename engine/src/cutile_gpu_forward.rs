@@ -26018,7 +26018,7 @@ impl CutileGpuModel {
                 Tensor::<f32>::borrow_raw_parts(
                     out.device_pointer().cu_deviceptr(),
                     out.context().clone(),
-                    vec![n_valid],
+                    vec![n_valid as i32],
                     vec![1],
                 )
             }
