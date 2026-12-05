@@ -165,7 +165,13 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     DOUBLE-BUFFERED `[slot0|slot1|ack word]`, flushes are seq-numbered,
     and the sender blocks on the ack word (remote NIXL Read) before
     reusing a slot — back-to-back flushes are safe, one sender per
-    receiver; `KvCache::to_transfer` up-converts
+    receiver; the arena size is ADAPTIVE (round 9): a receiver built
+    with a model config derives its slots from the model's worst-case
+    session (`net_transfer::session_stream_bytes` at max_seq_len, exact
+    header+framing+payload arithmetic, Kani-verified), floored at
+    64 MiB, capped at TEMPURA_NIXL_ARENA_MAX_MB (default 1 GiB);
+    TEMPURA_NIXL_ARENA_MB still pins outright; `KvCache::to_transfer`
+    up-converts
     f16/compressed storage losslessly — the GGUF serving path is f16 KV),
     `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),

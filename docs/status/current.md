@@ -696,6 +696,84 @@ validated with (ppl on real weights, eval scale).
   (the standard smerity zip, 13 MB, into ~/.cache/tempura/eval — never
   /tmp).
 
+**UPDATE 9 (2026-12-05, branch `network-disagg`, round 9: ADAPTIVE ARENA
+SIZING — the round-8 latent limit retired; the qwen3 gate now passes
+with NO arena env overrides).**
+- **(1) THE DESIGN CHOICE (documented trade-offs).** Three shapes were
+  considered. (a) NEGOTIATED at startup from the receiver's model
+  config: the receiver loads the same model the sender prefills, so it
+  can COMPUTE the worst-case session it must serve — but "worst case =
+  max_seq_len" explodes for long-context models (qwen3-0.6B at its
+  40,960-token GGUF context wants an 18.8 GB arena). (b) PER-SESSION
+  growth from the announced header: the arena is registered (and its
+  NIXL md announced through the sidecar, which serves it EXACTLY ONCE —
+  the round-7 invariant) before any session exists; nixl-sys DOES
+  expose deregister/re-register + `invalidate_remote_md`, so growth is
+  mechanically possible, but it is a PROTOCOL CHANGE (re-announce,
+  sender re-resolve, in-flight-transfer invalidation) to fix a case the
+  config-derived path already covers. (c) HYBRID, LANDED: the receiver
+  sizes from ITS OWN model config — the worst-case session it can be
+  asked to hydrate is bounded by the model it loads (kv geometry ×
+  max_seq_len; a session bigger than its capacity cannot be decoded by
+  it anyway) — with a documented cap and loud failure beyond. Chosen
+  because it is the smallest correct mechanism with zero protocol
+  change; (b) is the recorded follow-up if per-session sizing ever
+  becomes load-bearing.
+- **(2) THE MECHANISM.** Pure sizing arithmetic in
+  `net_transfer.rs` (always compiled, Kani-reachable — NOT behind the
+  `nixl` feature): `session_stream_bytes(seq_len, kv_slots, kv_row,
+  vocab, block)` computes the EXACT worst-case stream bytes (framed
+  header 53+4·vocab + one framed page per (kv layer, block) at 21 B +
+  4 B per f32 k/v element — the wire is always f32), all checked ops;
+  `arena_bytes_for_slot` wraps it into the `[slot0|slot1|ack]` layout
+  (2×slot+8, rounded to the 8-multiple `arena_layout` requires).
+  `nixl_backend::model_arena_bytes(config)` derives kv_slots from
+  `kv_cache_slot_count()` (hybrid/Gemma-4 aware) and kv_row from the
+  MLA latent width or `num_kv_heads × head_dim` (Gemma-4 covered:
+  ModelConfig.head_dim is the FULL dim = the max), sizes at max_seq_len,
+  FLOORS at the old 64 MiB default (tiny models keep a workable arena),
+  and CAPS at `TEMPURA_NIXL_ARENA_MAX_MB` (default 1 GiB; the cap
+  eprintln names both knobs). `TEMPURA_NIXL_ARENA_MB` still pins
+  outright. `NixlReceiver::new_sized` carries the explicit size;
+  `new()` keeps the env/default path. Wired into the server hydrator
+  (`server/src/pd.rs`, prints the derived size at startup) and both
+  eval_pd NIXL wires; the round-8 harness hack (pd_eval defaulting
+  TEMPURA_NIXL_ARENA_MB=256) REMOVED — the gate now runs clean.
+- **(3) KANI — the predicted tractable win, confirmed.** Four new
+  harnesses on the pure functions (`cargo kani -p tempura-engine
+  --ignore-global-asm`, 4/4 SUCCESSFUL, **1.2 s total** — the
+  pure-integer class, no CBMC walls): sizes-from-below (valid shapes
+  always Some, total covers header/payload/framing separately),
+  monotonicity in seq_len, the double-buffer layout invariant (total
+  %8==0, both slots ≥ the need, ≤7 B rounding slack), and
+  no-panic-on-arbitrary-usize (checked ops route overflow/zero-dims to
+  None — the harness runs on fully symbolic unconstrained inputs).
+- **(4) THE ROUND-8 FAILURE CASE AS THE REGRESSION TEST.** Unit test
+  pins the EXACT round-8 measured number: a 257-token qwen3-0.6B
+  prefill = 59,595,649 stream bytes (28 layers × 8 kv heads × 128 head
+  dim × vocab 151,936, block 4) — the formula reproduces the measured
+  stream to the byte, and the test asserts it exceeds the old default
+  64 MiB arena's slot. `model_arena_bytes` unit test: tiny model → the
+  64 MiB floor; qwen3 shape → the 1 GiB cap with slots still ~9× the
+  round-8 session; max_seq_len 257 → the exact uncapped 119,191,312 B
+  arena. On the gate host the qwen3 nixl arms run at the capped 1 GiB
+  arena (derived 18.8 GB — max_seq_len is 40,960 in the Q8_0 GGUF) and
+  PASS with no env set.
+- **(5) GATES (fishtank, netdisagg-aa @ ad6734a, NO arena env
+  anywhere).** Engine battery **294/294** (+1 new model_arena test) +
+  7 new net_transfer sizing tests; ignored real-NIXL tests **2/2**;
+  Kani 4/4 new harnesses; `pd-quality.sh` qwen3-0.6B (8 chunks, the
+  round-8 failing case): mono nll 6275.110261 (bits 40b8831c3a145a61,
+  identical to round 8) — ALL FOUR arms BIT-EXACT, verdict PASS (log
+  `pd-quality-r9-qwen3.log`); `pd-quality.sh` default gemma-3-1b (16
+  chunks): mono nll 14543.710230 (bits 40cc67dae8d42ab0, identical to
+  round 8) — ALL FOUR arms BIT-EXACT, verdict PASS
+  (`pd-quality-r9-gemma.log`); `pd-server-equivalence.sh` qwen3
+  (single + 3 concurrent + streaming + chat parity through the server
+  hydrator with the derived arena): ALL PASS;
+  `pd-network-equivalence.sh` PASS; `pd-network-multiflush.sh` PASS.
+  Laptop: 293/293 engine tests, builds clean with the nixl feature.
+
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route
 (cargo-oxide-build inline verification: 186 bounds elided, no_data_race,
