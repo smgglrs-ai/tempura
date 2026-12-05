@@ -1,3 +1,88 @@
+**STATUS 2026-12-05e (branch `qwen4-gpu5`: STAGE 3 ROUND 1 — the
+device-resident decode forward LANDED and VALIDATED on the 35B. Decode
+9.6 -> 17.9 tok/s (1.8x); the bridge crossings on the decode step
+collapsed except the QSA/PLE host bridges, the recorded stage-B
+follow-ups).**
+
+- (1) WHAT LANDED (the hybrid-resident template applied to qwen4):
+  `forward_qwen4_res` (m=1 decode only; prefill keeps the stage-1
+  bridge) — the hc=4 residual stream is DEVICE-RESIDENT through the
+  whole layer loop: one H2D of the embedding row per step, then
+  - **HC kernels** (`kernels/src/cutile_qwen4.rs`, probe-gated vs the
+    CPU reference): `q4_hc_norm` (grouped RMSNorm over the hc streams,
+    the [hc,h] gamma), `q4_hc_lo_silu` (silu(lo*1/hc), m=1 on the
+    merged down_inject rows — the [LR]-block partition cannot express
+    the non-aligned row starts, recorded), `q4_hc_mix`
+    (mean_s(xn*sigmoid(gate))), `q4_hc_combine` (res += block *
+    2*sigmoid(inject*1/hc) in place), `q4_shared_add` (the sigmoid-
+    gated shared expert add);
+  - **the GDN chain fully on device** (the cutile_deltanet kernels +
+    the new `gdn_norm_z_sig` — the qwen4 SIGMOID-z twin of norm_z):
+    qkvz/beta_alpha/out_proj GEMVs, gates, conv1d with the session
+    history ping-pong, post-conv, the recurrence, norm+z, out_proj.
+    The GDN state is PER-SESSION (`Qwen4SessionGdn` in the session;
+    synced from the CPU DeltaNetState when a host-bridged prefill
+    advanced it, flushed back before the next one) — multi-client
+    decode stays CORRECT (unlike the hybrid v1 global state);
+  - **grouped MoE from a device input row** (`qwen4_moe_grouped_d2d`:
+    the qwen4_moe_grouped body minus the input H2D; host combine kept
+    — the exact ascending-expert order) + the shared expert chain on
+    device (gate/up/down GEMVs + silu + shared_add);
+  - head mixer + lm_head on device; logits downloaded once per step.
+    TEMPURA_NO_Q4_RES=1 bisects (upload-time + runtime env).
+- (2) THE THREE 35B BUGS the tiny-config test could not catch (all
+  fixed, each a recorded lesson):
+  (a) the slot paths return CAPACITY-sized GEMV buffers (the pool
+  grows to lm_head's vocab 248320) — consumers partition by exact
+  size;
+  (b) PER-SITE GEMV SLOTS are load-bearing: a shared slot's buffer
+  gets rewritten by the next GEMV while a retained output (lo_inject,
+  x_dev) is still logically live;
+  (c) THE REAL ONE: **the kpar GEMV routes (Q6K/Q4K oxide kpar)
+  reuse an INTERNAL output buffer across calls** — any GEMV output
+  retained past the NEXT GEMV is silently clobbered. The stage-1
+  bridge never saw this (it downloads every output immediately).
+  FIX: `q4_gemm_m1` D2D-copies every quant GEMV output into a
+  path-owned pooled buffer (`CutileQwen4::out_buf`), with ret_arc
+  discipline at the consumption points. Also: the merged
+  down_inject row is scaled 1/hc BEFORE the lo/inject split — the
+  combine scales inject (the L0 divergence root cause, found via the
+  TEMPURA_Q4_RES_CMP ladder vs the CPU TEMPURA_Q4_TD dumps).
+- (3) THE 35B RESULT (server bench, 3 runs, port 8436,
+  /data/qwen4/model.gguf, --device cuda):
+
+  |                | CPU (12-05d) | GPU stage-2 | GPU RESIDENT |        |
+  |----------------|--------------|-------------|--------------|--------|
+  | pp128 tok/s    | 21.9         | 82.6        | 80.0         | ~      |
+  | pp512 tok/s    | 45.6         | 99.2        | 111.5        | ~      |
+  | tg64 tok/s     | 2.1          | 9.6-10.1    | 17.9         | 1.8x   |
+  | tg128 tok/s    | 2.1          | 9.5         | 17.5         | 1.8x   |
+
+  Forward per-tick (TEMPURA_ENGINE_DEBUG_TICKS): 98 -> **52 ms**.
+  Coherent greedy smoke: the EXACT legacy completion ("The user has
+  given an incomplete prompt ... The answer: Paris."), nonstream +
+  streaming. The earlier 100+s/token nonstream stall was a pathology
+  of the clobbered-values build only.
+- (4) GATES: tiny-config GPU-vs-CPU logits (prefill 5.7e-7; decode +
+  multi-step carry + prefill-after-decode flush + decode-after-flush
+  all <= 1e-3, resident-call count asserted), kernels cutile_qwen4
+  probes 3/3, engine qwen4 9/9, full engine cutile + kernels +
+  staticpar suites green on the round's commits. 32-chunk ppl gate:
+  [PENDING — fill in].
+- (5) OPEN (priority order): (a) STAGE B — QSA on device (the
+  remaining decode wall: 10 attention layers x ~6 bridged GEMMs + the
+  FULL k/v cache D2H + CPU attention per step; the design sketched in
+  the session: device k/v/idx pools per session, pool-scores kernel,
+  host top-k v1, gather-attention kernel, table-driven IMROPE);
+  (b) PLE on device (one layer, ~4 crossings); (c) the device MoE
+  combine (moe_weighted_rows — the host combine is 2 small crossings
+  per layer); (d) the m=1 decode graph (the mla-graph template; the
+  per-site GEMV output copies and the pooled buffers are
+  capture-stable by construction); (e) resident prefill (m>1); (f)
+  the nonstream-vs-stream ~30% throughput gap (aggregation overhead,
+  pre-existing class).
+
+
 **STATUS 2026-12-05d (branch `qwen4-gpu4`: the grouped MoE PREFILL arm —
 the pp512 server regression FIXED; plus a staticpar incident post-mortem
 from the crashed 32-chunk gate).**
