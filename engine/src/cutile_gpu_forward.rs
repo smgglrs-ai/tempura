@@ -5591,6 +5591,23 @@ impl CutileGpuModel {
             }
         }
 
+        let qwen4s_state = if qwen4_moe_layers.is_empty() {
+            None
+        } else {
+            Some(Qwen4GpuState {
+                x: RefCell::new(None),
+                sel_expert: RefCell::new(None),
+                sel_weight: RefCell::new(None),
+                route_bias: RefCell::new(None),
+                moe_qs: RefCell::new(HashMap::new()),
+                moe_ds: RefCell::new(HashMap::new()),
+                g_out: RefCell::new(None),
+                u_out: RefCell::new(None),
+                silu_scratch: RefCell::new(None),
+                down_stage: RefCell::new(None),
+                slots: RefCell::new(None),
+            })
+        };
         let model = Self {
             config: config.clone(),
             g4,
@@ -5619,23 +5636,7 @@ impl CutileGpuModel {
             device_weights_q2: dw_q2,
             device_weights_q6k: dw_q6k,
             qwen4_moe: qwen4_moe_layers,
-            qwen4s: RefCell::new(if qwen4_moe_layers.is_empty() {
-                None
-            } else {
-                Some(Qwen4GpuState {
-                    x: RefCell::new(None),
-                    sel_expert: RefCell::new(None),
-                    sel_weight: RefCell::new(None),
-                    route_bias: RefCell::new(None),
-                    moe_qs: RefCell::new(HashMap::new()),
-                    moe_ds: RefCell::new(HashMap::new()),
-                    g_out: RefCell::new(None),
-                    u_out: RefCell::new(None),
-                    silu_scratch: RefCell::new(None),
-                    down_stage: RefCell::new(None),
-                    slots: RefCell::new(None),
-                })
-            }),
+            qwen4s: RefCell::new(qwen4s_state),
             qwen4_moe_enabled: Cell::new(std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err()),
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
             device_weights_mxfp4: HashMap::new(),
@@ -11014,10 +11015,12 @@ impl CutileGpuModel {
                 )
                 .ok()?;
             sel_e = se_cell
+                .clone()
                 .to_host_vec()
                 .sync_on(stream)
                 .expect("q4 moe: sel_expert D->H failed");
             sel_w = sw_cell
+                .clone()
                 .to_host_vec()
                 .sync_on(stream)
                 .expect("q4 moe: sel_weight D->H failed");
