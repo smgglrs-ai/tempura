@@ -1168,6 +1168,11 @@ mod kani_proofs {
         assert!(asm.arrived_pages() == expected);
         assert!(asm.duplicates_seen() == expected);
         assert!(asm.hydrated());
+        // prune the not-hydrated branch of into_session (its format! pulls
+        // the whole fmt/memchr machinery into every explored path; the
+        // assert above already owns the hydration check, so assuming it
+        // downstream hides nothing)
+        kani::assume(asm.hydrated());
         let session = match asm.into_session() {
             Ok(s) => s,
             Err(_) => {
@@ -1254,6 +1259,10 @@ mod kani_proofs {
             assert!(!r);
             assert!(asm.cache.allocator().in_use() == expected);
         }
+        // same pruning as the plain harness: into_paged's not-hydrated
+        // branch format!s (fmt/memchr per explored path); the assert above
+        // owns the hydration check
+        kani::assume(asm.hydrated());
         let session = match asm.into_paged() {
             Ok(s) => s,
             Err(_) => {
