@@ -14266,6 +14266,18 @@ mod tests {
     }
 
     fn qwen4_random_weights(cfg: &ModelConfig, seed: u64) -> crate::weights::QuantizedWeights {
+        crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            qwen4_random_weight_map(cfg, seed),
+        )
+    }
+
+    /// The f32 tensor map behind `qwen4_random_weights` (shared with the
+    /// quantized-experts variant used by the grouped-MoE GPU test).
+    fn qwen4_random_weight_map(
+        cfg: &ModelConfig,
+        seed: u64,
+    ) -> std::collections::HashMap<String, Vec<f32>> {
         use rand::{Rng, SeedableRng};
         let q4 = cfg.qwen4.as_ref().unwrap();
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
@@ -14388,7 +14400,86 @@ mod tests {
         t.insert("model.hc_head_norm.weight".into(), fill(&mut rng, hc * h));
         t.insert("model.hc_head_down.weight".into(), fill(&mut rng, lr * hc_dim));
         t.insert("model.hc_head_up.weight".into(), fill(&mut rng, hc_dim * lr));
-        crate::weights::QuantizedWeights::new_typed(std::collections::HashMap::new(), t)
+        t
+    }
+
+    /// qwen4 weights with the MoE expert projections stored as typed
+    /// GGUF quants (gate/up Q4_K, down Q5_K -- the 35B UD shape class):
+    /// exercises the GPU grouped-MoE decode blobs (raw-Q4K gate/up +
+    /// Q6K-requant down) against the per-expert bridge route and the
+    /// CPU registry reference.
+    fn qwen4_moe_quantized_weights(
+        cfg: &ModelConfig,
+        seed: u64,
+    ) -> crate::weights::QuantizedWeights {
+        use rand::Rng;
+        use tempura_kernels::ggml::GgmlType;
+        let t = qwen4_random_weight_map(cfg, seed);
+        let h = cfg.hidden_size;
+        let e_inter = cfg.intermediate_size;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x5a5a);
+        let mut typed: std::collections::HashMap<String, (GgmlType, Vec<u8>)> =
+            std::collections::HashMap::new();
+        let mut f32_map: std::collections::HashMap<String, Vec<f32>> =
+            std::collections::HashMap::new();
+        // deterministic synthetic Q4K/Q5K blocks (any byte pattern is a
+        // valid packing; scales bounded so values stay ~O(1))
+        let synth_q4k = |rng: &mut rand::rngs::StdRng, rows: usize, k: usize| -> Vec<u8> {
+            let n = rows * (k / 256);
+            let mut out = Vec::with_capacity(n * 144);
+            for _ in 0..n {
+                let blk = tempura_kernels::ggml::blocks::BlockQ4K {
+                    d: tempura_kernels::ggml::helpers::f32_to_f16(0.01),
+                    dmin: tempura_kernels::ggml::helpers::f32_to_f16(0.0),
+                    scales: [rng.random::<u8>() & 63; 12],
+                    qs: [rng.random::<u8>(); 128],
+                };
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(
+                        &blk as *const _ as *const u8,
+                        std::mem::size_of::<tempura_kernels::ggml::blocks::BlockQ4K>(),
+                    )
+                });
+            }
+            out
+        };
+        let synth_q5k = |rng: &mut rand::rngs::StdRng, rows: usize, k: usize| -> Vec<u8> {
+            let n = rows * (k / 256);
+            let mut out = Vec::with_capacity(n * 176);
+            for _ in 0..n {
+                let blk = tempura_kernels::ggml::blocks::BlockQ5K {
+                    d: tempura_kernels::ggml::helpers::f32_to_f16(0.01),
+                    dmin: tempura_kernels::ggml::helpers::f32_to_f16(0.0),
+                    scales: [rng.random::<u8>() & 63; 12],
+                    qh: [rng.random::<u8>(); 32],
+                    qs: [rng.random::<u8>(); 128],
+                };
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(
+                        &blk as *const _ as *const u8,
+                        std::mem::size_of::<tempura_kernels::ggml::blocks::BlockQ5K>(),
+                    )
+                });
+            }
+            out
+        };
+        // sorted names: the synthetic bytes depend on the rng call order,
+        // which must be identical across the CPU/GPU weight builds
+        let mut names: Vec<String> = t.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let w = t.remove(&name).unwrap();
+            if name.contains(".mlp.experts.") {
+                if name.ends_with(".gate_proj.weight") || name.ends_with(".up_proj.weight") {
+                    typed.insert(name, (GgmlType::Q4K, synth_q4k(&mut rng, e_inter, h)));
+                } else if name.ends_with(".down_proj.weight") {
+                    typed.insert(name, (GgmlType::Q5K, synth_q5k(&mut rng, h, e_inter)));
+                }
+            } else {
+                f32_map.insert(name, w);
+            }
+        }
+        crate::weights::QuantizedWeights::new_typed(typed, f32_map)
     }
 
     #[test]
@@ -14481,6 +14572,105 @@ mod tests {
         );
         let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
         cmp(&cpu_next, &gpu_next, "decode");
+    }
+
+    /// qwen4 tiny config with MoE-blob-eligible shapes: h=512 (Q4K
+    /// block multiple), e_inter=768 (NOT Q6K-divisible -- exercises the
+    /// zero-padded down staging), 16 query heads x 32 head_dim = h.
+    fn qwen4_moe_tiny_config() -> ModelConfig {
+        let mut cfg = qwen4_tiny_config();
+        cfg.hidden_size = 512;
+        cfg.num_attention_heads = 16;
+        cfg.num_kv_heads = 8;
+        cfg.head_dim = 32;
+        cfg.intermediate_size = 768;
+        cfg.n_experts = 4;
+        cfg.n_experts_used = 2;
+        cfg
+    }
+
+    /// The grouped MoE decode arm (stage-2 round 2): with the expert
+    /// projections stored as typed GGUF quants (Q4K gate/up, Q5K down --
+    /// the 35B UD shape class), the m=1 decode step must take the
+    /// grouped blob path (asserted via the call counter) and match
+    /// (a) the per-expert bridge route on the SAME weights (the only
+    /// expected divergence is the on-device SiLU's ulp class) and
+    /// (b) the CPU registry reference (the Q8-activation quant class).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_gpu_moe_grouped_matches_per_expert() {
+        let cfg = qwen4_moe_tiny_config();
+        let prompt: Vec<u32> = (0..12).collect();
+
+        // CPU reference (typed experts through the ggml registry).
+        let qw_cpu = qwen4_moe_quantized_weights(&cfg, 17);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
+        assert!(cpu_logits.iter().all(|v| v.is_finite()));
+        let cpu_next =
+            crate::qwen4::forward_qwen4(&qw_cpu, &cfg, cfg.qwen4.as_ref().unwrap(), &mut s_cpu, &[5]);
+        assert!(cpu_next.iter().all(|v| v.is_finite()));
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 17));
+        let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
+
+        // Grouped arm (default): prefill is per-expert (m>1), the decode
+        // continuation takes the blobs.
+        let mut s_g = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_g, &prompt);
+        let calls_after_prefill = gpu.qwen4_moe_grouped_calls();
+        let grouped_next = wrapper.forward(&mut s_g, &[5]);
+        let calls_after_decode = gpu.qwen4_moe_grouped_calls();
+        assert!(
+            calls_after_decode > calls_after_prefill,
+            "grouped MoE arm did not run (calls {} -> {})",
+            calls_after_prefill,
+            calls_after_decode
+        );
+        assert!(grouped_next.iter().all(|v| v.is_finite()));
+
+        // Determinism: a second run must reproduce bit-exact.
+        let mut s_g2 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_g2, &prompt);
+        let grouped_next2 = wrapper.forward(&mut s_g2, &[5]);
+        assert_eq!(grouped_next, grouped_next2, "grouped arm not deterministic");
+
+        // Per-expert bisect arm on the SAME weights (blob views).
+        gpu.set_qwen4_moe_grouped(false);
+        let mut s_p = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_p, &prompt);
+        let per_next = wrapper.forward(&mut s_p, &[5]);
+        gpu.set_qwen4_moe_grouped(true);
+        assert!(per_next.iter().all(|v| v.is_finite()));
+
+        let max_arm = grouped_next
+            .iter()
+            .zip(per_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-moe-test] grouped-vs-per-expert max |diff| = {max_arm:.3e}");
+        assert!(
+            max_arm <= 1e-3,
+            "grouped MoE arm diverges from per-expert: {max_arm:.3e}"
+        );
+
+        let max_cpu = grouped_next
+            .iter()
+            .zip(cpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-moe-test] grouped-vs-cpu max |diff| = {max_cpu:.3e}");
+        assert!(
+            max_cpu <= 5e-2,
+            "grouped MoE arm diverges from CPU reference: {max_cpu:.3e}"
+        );
     }
 
     /// The MLA GPU path (forward_mla) must reproduce the CPU-validated

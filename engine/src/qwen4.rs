@@ -1235,111 +1235,140 @@ fn moe_ffn(
     }
     let e_inter = e_inter.unwrap();
 
-    // router: softmax over all experts, top-k, renormalize
-    let mut router = vec![0.0f32; m * n_experts];
-    exec.qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
-    if td_num(layer) {
-        td_dump("ffn_moe_logits-0", &router);
-        let mut mx = f32::NEG_INFINITY;
-        for v in &router {
-            mx = mx.max(*v);
-        }
-        let pr: Vec<f32> = router.iter().map(|l| (l - mx).exp()).collect();
-        let d: f32 = pr.iter().sum();
-        let pr: Vec<f32> = pr.iter().map(|p| p / d).collect();
-        td_dump("ffn_moe_probs-0", &pr);
-    }
-
-    // group tokens per expert; per token the experts stay in
-    // descending-prob order (argsort_top_k)
-    let mut sel: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
-    for t in 0..m {
-        let logits = &router[t * n_experts..(t + 1) * n_experts];
-        let mut probs = vec![0.0f32; n_experts];
-        let mut max_l = f32::NEG_INFINITY;
-        for l in logits {
-            max_l = max_l.max(*l);
-        }
-        let mut denom = 0.0f32;
-        for (p, l) in probs.iter_mut().zip(logits) {
-            *p = (l - max_l).exp();
-            denom += *p;
-        }
-        for p in probs.iter_mut() {
-            *p /= denom;
-        }
-        let mut order: Vec<usize> = (0..n_experts).collect();
-        order.sort_by(|a, b| {
-            probs[*b]
-                .partial_cmp(&probs[*a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.cmp(b))
-        });
-        order.truncate(n_used);
-        if td_num(layer) {
-            eprintln!("[TQ] moe_topk-0 experts={order:?}");
-            let ws: Vec<f32> = order.iter().map(|&e| probs[e]).collect();
-            td_dump("ffn_moe_weights-0", &ws);
-        }
-        let mut wsum = 0.0f32;
-        for &e in &order {
-            wsum += probs[e];
-        }
-        wsum = wsum.max(6.103515625e-5);
-        // routed_scaling_factor (llama.cpp w_scale; absent/1.0 = skip)
-        let w_scale = cfg
-            .deepseek_moe
-            .as_ref()
-            .and_then(|d| d.routed_scaling_factor)
-            .unwrap_or(1.0);
-        for e in order {
-            sel[e].push((t, probs[e] / wsum * w_scale));
-        }
-    }
-
-    // per-expert batched FFN (expert-major accumulation; llama.cpp sums
-    // per token in expert order -- float sum-order class difference only)
-    let td_e = sel.iter().position(|s| !s.is_empty()).unwrap_or(0);
-    for e in 0..n_experts {
-        if sel[e].is_empty() {
-            continue;
-        }
-        let toks: Vec<usize> = sel[e].iter().map(|(t, _)| *t).collect();
-        let mut xin = vec![0.0f32; toks.len() * h];
-        for (i, &t) in toks.iter().enumerate() {
-            xin[i * h..(i + 1) * h].copy_from_slice(&input[t * h..(t + 1) * h]);
-        }
-        let mut gate = vec![0.0f32; toks.len() * e_inter];
-        let mut up = vec![0.0f32; toks.len() * e_inter];
-        let mut mid = vec![0.0f32; toks.len() * e_inter];
-        let mut eout = vec![0.0f32; toks.len() * h];
-        let td_this = td_num(layer) && e == td_e;
-        exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
-        exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
-        if td_this {
-            td_dump("moe_e164_gate", &gate);
-            td_dump("moe_e164_up", &up);
-        }
-        for i in 0..mid.len() {
-            mid[i] = silu(gate[i]) * up[i];
-        }
-        if td_this {
-            td_dump("moe_e164_swiglu", &mid);
-        }
-        exec.qmm(qw, &mid, &format!("{prefix}.mlp.experts.{e}.down_proj.weight"), &mut eout, toks.len(), h, e_inter);
-        if td_this {
-            td_dump("moe_e164_down", &eout);
-        }
-        for (i, &(t, w)) in sel[e].iter().enumerate() {
-            for j in 0..h {
-                out[t * h + j] += w * eout[i * h + j];
+    // Grouped GPU decode arm (stage-2 round 2): ONE bridge-crossing set
+    // per layer -- router GEMM on device, device-side top-k routing, ONE
+    // grouped GEMV per projection over the selected experts, on-device
+    // SiLU, host combine in the per-expert arm's accumulation order.
+    // TEMPURA_NO_Q4_MOE_GROUPED=1 bisects to the per-expert loop below.
+    // The sigmoid-gated shared expert stays on the common path.
+    let mut grouped = false;
+    #[cfg(feature = "cutile")]
+    if m == 1 {
+        if let Some(g) = exec.gpu {
+            let w_scale = cfg
+                .deepseek_moe
+                .as_ref()
+                .and_then(|d| d.routed_scaling_factor)
+                .unwrap_or(1.0);
+            if let Some(routed) =
+                g.qwen4_moe_grouped(input, layer, h, n_experts, n_used, e_inter, w_scale)
+            {
+                debug_assert_eq!(routed.len(), h);
+                for (o, v) in out[..h].iter_mut().zip(&routed) {
+                    *o += v;
+                }
+                grouped = true;
             }
         }
-        if td_num(layer) {
-            let n2: f64 = eout.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
-            eprintln!("[TQ] moe_e{e}_unweighted_norm={n2:.6} w={}", sel[e][0].1);
-        }
     }
+
+    // router: softmax over all experts, top-k, renormalize
+    if !grouped {
+        let mut router = vec![0.0f32; m * n_experts];
+        exec.qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
+        if td_num(layer) {
+            td_dump("ffn_moe_logits-0", &router);
+            let mut mx = f32::NEG_INFINITY;
+            for v in &router {
+                mx = mx.max(*v);
+            }
+            let pr: Vec<f32> = router.iter().map(|l| (l - mx).exp()).collect();
+            let d: f32 = pr.iter().sum();
+            let pr: Vec<f32> = pr.iter().map(|p| p / d).collect();
+            td_dump("ffn_moe_probs-0", &pr);
+        }
+
+        // group tokens per expert; per token the experts stay in
+        // descending-prob order (argsort_top_k)
+        let mut sel: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+        for t in 0..m {
+            let logits = &router[t * n_experts..(t + 1) * n_experts];
+            let mut probs = vec![0.0f32; n_experts];
+            let mut max_l = f32::NEG_INFINITY;
+            for l in logits {
+                max_l = max_l.max(*l);
+            }
+            let mut denom = 0.0f32;
+            for (p, l) in probs.iter_mut().zip(logits) {
+                *p = (l - max_l).exp();
+                denom += *p;
+            }
+            for p in probs.iter_mut() {
+                *p /= denom;
+            }
+            let mut order: Vec<usize> = (0..n_experts).collect();
+            order.sort_by(|a, b| {
+                probs[*b]
+                    .partial_cmp(&probs[*a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            });
+            order.truncate(n_used);
+            if td_num(layer) {
+                eprintln!("[TQ] moe_topk-0 experts={order:?}");
+                let ws: Vec<f32> = order.iter().map(|&e| probs[e]).collect();
+                td_dump("ffn_moe_weights-0", &ws);
+            }
+            let mut wsum = 0.0f32;
+            for &e in &order {
+                wsum += probs[e];
+            }
+            wsum = wsum.max(6.103515625e-5);
+            // routed_scaling_factor (llama.cpp w_scale; absent/1.0 = skip)
+            let w_scale = cfg
+                .deepseek_moe
+                .as_ref()
+                .and_then(|d| d.routed_scaling_factor)
+                .unwrap_or(1.0);
+            for e in order {
+                sel[e].push((t, probs[e] / wsum * w_scale));
+            }
+        }
+
+        // per-expert batched FFN (expert-major accumulation; llama.cpp sums
+        // per token in expert order -- float sum-order class difference only)
+        let td_e = sel.iter().position(|s| !s.is_empty()).unwrap_or(0);
+        for e in 0..n_experts {
+            if sel[e].is_empty() {
+                continue;
+            }
+            let toks: Vec<usize> = sel[e].iter().map(|(t, _)| *t).collect();
+            let mut xin = vec![0.0f32; toks.len() * h];
+            for (i, &t) in toks.iter().enumerate() {
+                xin[i * h..(i + 1) * h].copy_from_slice(&input[t * h..(t + 1) * h]);
+            }
+            let mut gate = vec![0.0f32; toks.len() * e_inter];
+            let mut up = vec![0.0f32; toks.len() * e_inter];
+            let mut mid = vec![0.0f32; toks.len() * e_inter];
+            let mut eout = vec![0.0f32; toks.len() * h];
+            let td_this = td_num(layer) && e == td_e;
+            exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
+            exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
+            if td_this {
+                td_dump("moe_e164_gate", &gate);
+                td_dump("moe_e164_up", &up);
+            }
+            for i in 0..mid.len() {
+                mid[i] = silu(gate[i]) * up[i];
+            }
+            if td_this {
+                td_dump("moe_e164_swiglu", &mid);
+            }
+            exec.qmm(qw, &mid, &format!("{prefix}.mlp.experts.{e}.down_proj.weight"), &mut eout, toks.len(), h, e_inter);
+            if td_this {
+                td_dump("moe_e164_down", &eout);
+            }
+            for (i, &(t, w)) in sel[e].iter().enumerate() {
+                for j in 0..h {
+                    out[t * h + j] += w * eout[i * h + j];
+                }
+            }
+            if td_num(layer) {
+                let n2: f64 = eout.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+                eprintln!("[TQ] moe_e{e}_unweighted_norm={n2:.6} w={}", sel[e][0].1);
+            }
+        }
+    } // !grouped
 
     // shared expert with its own sigmoid gate
     let sh_gate_name = format!("{prefix}.mlp.gate_inp_shexp.weight");
