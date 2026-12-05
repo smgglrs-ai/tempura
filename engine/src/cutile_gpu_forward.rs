@@ -26097,7 +26097,6 @@ impl CutileGpuModel {
         rs.q.ret_arc(xn);
         rs.q.ret_arc(lo);
         rs.q.ret_arc(gate);
-        rs.q.ret_arc(gate);
         let inj = if merged {
             lo_inject
         } else {
