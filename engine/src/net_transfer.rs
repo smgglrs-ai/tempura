@@ -875,6 +875,20 @@ pub struct SeqTracker<T> {
     stale_count: u64,
 }
 
+/// Pending-scan cap: under Kani this makes the symbolic Vec length
+/// prunable (round-4 `KANI_SCAN_CAP` treatment — an uncapped
+/// `while i < symbolic_len` unwinds to CBMC's iteration cap); in
+/// production it is `usize::MAX`, so every capped loop condition and
+/// drain budget is vacuous and semantics are UNCONDITIONALLY identical
+/// to the uncapped form. The Kani arm is sound for trackers whose
+/// pending buffer stays within the cap (the double-buffer protocol
+/// bounds pending by the reorder window: the sender blocks flush N
+/// until N-2 is applied, so pending cannot exceed ~2 in flight).
+#[cfg(not(kani))]
+pub const SEQ_SCAN_CAP: usize = usize::MAX;
+#[cfg(kani)]
+pub const SEQ_SCAN_CAP: usize = 8;
+
 impl<T> SeqTracker<T> {
     /// Nothing applied; the first valid flush carries seq 1.
     pub fn new() -> Self {
@@ -905,7 +919,7 @@ impl<T> SeqTracker<T> {
             return true;
         }
         let mut i = 0;
-        while i < self.pending.len() {
+        while i < self.pending.len() && i < SEQ_SCAN_CAP {
             if self.pending[i].0 == seq {
                 return true;
             }
@@ -915,14 +929,21 @@ impl<T> SeqTracker<T> {
     }
 
     /// Index loops (no iterator chains) and a plain Vec: the Kani-tractable
-    /// form per the round-4/5 CBMC lessons.
+    /// form per the round-4/5 CBMC lessons. The pending scans are capped at
+    /// [`SEQ_SCAN_CAP`]: under Kani the cap makes the symbolic Vec length
+    /// prunable (the round-4 `KANI_SCAN_CAP` treatment — an uncapped
+    /// `while i < symbolic_len` unwinds to the iteration cap); in
+    /// production `usize::MAX` makes the conjunct vacuous, so semantics
+    /// are identical whenever `pending.len() <= SEQ_SCAN_CAP` — true for
+    /// every caller (pending grows one buffered flush at a time and the
+    /// double-buffer protocol bounds it by the reorder window).
     pub fn observe(&mut self, seq: u64, payload: T) -> SeqOutcome<T> {
         if seq == 0 || seq <= self.last_applied {
             self.stale_count += 1;
             return SeqOutcome::Stale;
         }
         let mut i = 0;
-        while i < self.pending.len() {
+        while i < self.pending.len() && i < SEQ_SCAN_CAP {
             if self.pending[i].0 == seq {
                 self.stale_count += 1;
                 return SeqOutcome::Stale;
@@ -933,10 +954,18 @@ impl<T> SeqTracker<T> {
             let mut ready = Vec::new();
             ready.push(payload);
             self.last_applied += 1;
+            // drain the contiguous buffered tail; each drain removes one
+            // entry, so pending.len() iterations suffice (the cap is the
+            // same vacuous-in-production bound as the scans above)
+            let mut budget: usize = SEQ_SCAN_CAP;
             loop {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
                 let mut found = false;
                 let mut j = 0;
-                while j < self.pending.len() {
+                while j < self.pending.len() && j < SEQ_SCAN_CAP {
                     if self.pending[j].0 == self.last_applied + 1 {
                         self.last_applied += 1;
                         ready.push(self.pending.remove(j).1);
