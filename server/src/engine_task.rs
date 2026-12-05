@@ -622,6 +622,45 @@ impl EngineTask {
             };
             stepped.retain(|id| !swapped.contains(id));
         }
+        // -- Qwen4 (qwen4exp) v1: per-session GPU decode -------------------
+        // The stage-1 GPU forward keeps the QSA k-pools + GDN state in
+        // the SESSION (forward_qwen4_on_gpu ignores the pooled KV run),
+        // so the batched kv-slice API cannot carry it -- hybrid_batch_step
+        // guards qwen4 off and forward_batch_decode asserts on hybrid
+        // configs.  Step each decode-ready session through
+        // forward_with_kv, the SAME route prefill takes (host sampling:
+        // the GPU greedy-argmax kernel rides the standard family's
+        // decode graph only).  TEMPURA_NO_Q4_GPU=1 bisects to the CPU
+        // forward inside forward_with_kv.
+        if self.model.config().qwen4.is_some() {
+            let t_fwd = std::time::Instant::now();
+            let mut completed = Vec::new();
+            for id in stepped {
+                let last = {
+                    let entry = sessions.get(&id).expect("decode session");
+                    *entry.generated.last().expect("decode has a last token")
+                };
+                let kv = self.kv_caches.get_mut(&id).expect("qwen4 decode kv run");
+                let entry = sessions.get_mut(&id).expect("decode session");
+                let logits = match self.model.forward_with_kv(&mut entry.session, &[last], kv) {
+                    Some(l) => l,
+                    None => self.model.forward(&mut entry.session, &[last]),
+                };
+                if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
+                    eprintln!("[tick-timing] qwen4 m=1 forward={:?}", t_fwd.elapsed());
+                }
+                if entry.sample_and_emit(self.model.as_ref(), logits) {
+                    completed.push(id);
+                }
+            }
+            if let Ok(mut sched) = self.scheduler.lock() {
+                for id in &completed {
+                    sched.touch(id, 0);
+                }
+            }
+            return completed;
+        }
+
         // -- Speculative split (greedy) -----------------------------------
         // Decode-ready PURE-GREEDY sessions speculate when a draft model
         // is loaded: ALL of them run one BATCHED spec cycle (K batched

@@ -546,7 +546,18 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
    Q4K experts tiny config): grouped-vs-per-expert 2.98e-7. FOUND: the
    qwen4 SERVER path is CPU-ONLY (no GPU upload; round-1's server
    2.1 tok/s was the CPU forward -- the server wiring is the recorded
-   follow-up). See docs/status 2026-12-05b.
+   follow-up). See docs/status 2026-12-05b. 2026-12-05c (branch
+   qwen4-srv): the qwen4 SERVER path runs the GPU forward —
+   decode_step_gpu routes each decode-ready session through
+   forward_with_kv (the session carries the QSA/GDN state, so the
+   batched kv-slice API cannot carry it; hybrid_batch_step guards
+   qwen4 off and forward_batch_decode asserts on hybrid configs).
+   Server decode 2.1 -> 9.7 tok/s (4.5x, ITL 104 ms), pp128 1.6x;
+   HONEST: pp512 0.5x (bridge-bound per-expert prefill — CPU faster
+   at m=512); first request pays cutile JIT warm-up.
+   TEMPURA_NO_Q4_GPU=1 bisects. 2-chunk GPU ppl 4.9984 EXACTLY the
+   qwen4-gpu3 value (zero engine lines changed); engine cutile
+   284/284. See docs/status 2026-12-05c.
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/
