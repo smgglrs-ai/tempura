@@ -154,7 +154,9 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     point — conservation `allocator.in_use() == arrived_pages`,
     e2e-token-identical to the monolithic path), `nixl_backend.rs` (feature
     `nixl`: the NIXL/UCX byte-mover over `vendor/nixl-sys`; semantics
-    live in net_transfer.rs above it), `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
+    live in net_transfer.rs above it; `KvCache::to_transfer` up-converts
+    f16/compressed storage losslessly — the GGUF serving path is f16 KV),
+    `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),
     `tokenizer.rs` (HF tokenizers + GGUF-metadata extraction + chat
     templates), `trace.rs`/`trace_diff.rs` (first-class traces),
@@ -188,6 +190,15 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   API-key auth (`--api-key` / `TEMPURA_API_KEY`), per-request timeouts,
   graceful shutdown. Inference runs on a dedicated engine thread
   (`engine_task.rs`, mpsc-fed) with 512-token chunked prefill;
+  PD COORDINATOR MODE (2026-12-04, round 5b, feature `nixl`):
+  `--pd-role prefill|decode` + `--pd-peer` (+ `--pd-sidecar` on decode)
+  runs the server as a disaggregated worker — the client talks to the
+  DECODE-role server's /v1/completions (v1: non-streaming, n=1, greedy
+  or seeded sampling, single in-flight session per role, CPU only);
+  decode triggers the prefill worker over the internal
+  /tempura/v1/pd/prefill route and hydrates the session KV over
+  NIXL/UCX (`server/src/pd.rs`; gate
+  `scripts/pd-server-equivalence.sh`). Default (no flags) = monolithic.
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.
 
@@ -438,8 +449,9 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
     `nixl` (network KV transfer via vendored `vendor/nixl-sys` — needs a
     local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04)
-  - server (lib): `cuda`, `cutile`, `otlp`, `openmp`
-  - cli: same four, forwarded to tempura-server (the `tempura` binary lives
+  - server (lib): `cuda`, `cutile`, `otlp`, `openmp`, `nixl` (PD
+    coordinator mode — enables tempura-engine/nixl)
+  - cli: same five, forwarded to tempura-server (the `tempura` binary lives
     here — `cargo build -p tempura --features otlp` etc.)
 - NEVER RUN MULTIPLE INSTANCES AT THE SAME TIME. CHECK AVAILABLE MEMORY.
 - Update this file when adding crates/modules/capabilities — CLAUDE.md is a

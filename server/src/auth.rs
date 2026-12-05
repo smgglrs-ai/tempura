@@ -19,6 +19,13 @@ pub async fn auth_middleware(
         return Ok(next.run(req).await);
     }
 
+    // Internal PD coordinator trigger: trusted cluster-internal channel
+    // (the decode worker calls its prefill peer; the NIXL sidecar it
+    // guards is equally unauthenticated).
+    if req.uri().path().starts_with("/tempura/v1/pd/") {
+        return Ok(next.run(req).await);
+    }
+
     let provided = req
         .headers()
         .get("authorization")

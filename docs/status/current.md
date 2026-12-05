@@ -331,6 +331,65 @@ deleted or weakened; production `net_transfer.rs` code is untouched
   `cargo test`); run-verus.sh 1407/0; TLC safety + liveness clean; the
   pd-*.sh gates not re-run (no production net_transfer.rs change —
   every Kani lever landed under `#[cfg(kani)]`).
+**UPDATE 5b (same day, branch `network-disagg-coord`, round 5B: SERVER
+COORDINATOR MODE — `tempura serve` as a disaggregated prefill/decode
+worker).** Design decision (smallest correct slice: the client talks to
+ONE endpoint, the DECODE-role server): the decode server's
+/v1/completions handler binds its NIXL sidecar, POSTs the internal
+route /tempura/v1/pd/prefill on the prefill server (token ids + seed;
+hand-rolled HTTP/1.1 over std TcpStream, no new dep), the prefill
+server runs the local forward and ships the session KV via NixlSender +
+MdExchange::Tcp to the decode sidecar, decode hydrates (SessionReceiver
+poll loop on a spawn_blocking thread — NixlReceiver::new blocks in
+accept, so it must be off the async runtime) and decodes. No race: the
+sender's md resolve retries the connect for 30 s while the receiver
+binds.
+- **Code:** `server/src/pd.rs` (feature `nixl` — new on tempura-server,
+  forwarded from the cli): `PdCoordinator` (role, peer, sidecar, typed
+  `Arc<CpuModel>`, single-session `busy` mutex), `pd_prefill` (internal
+  trigger), `completions_pd` (decode-role /v1/completions),
+  `decode_from_transfer` — replicates `TransformerModel::generate`'s
+  post-prefill tail (greedy: argmax, engine `argmax` now pub; sampled:
+  the sampler chain over the transfer's seed-rebuilt rng) so pd tokens
+  are the monolithic server's tokens BY CONSTRUCTION; both pinned by
+  unit tests (greedy + sampled, tiny model). ServeArgs:
+  `--pd-role prefill|decode`, `--pd-peer` (prefill: the decode sidecar;
+  decode: the prefill HTTP address), `--pd-sidecar` (decode bind,
+  default 0.0.0.0:9761). The internal /tempura/v1/pd/* routes bypass
+  API-key auth (trusted cluster-internal channel, same tier as the
+  NIXL sidecar). GGUF and safetensors CPU paths keep a typed
+  `Arc<CpuModel>` alongside the dyn one when pd is active.
+- **REAL BUG FOUND AND FIXED (the round's main catch):** the GGUF
+  serving path uses the F16 KvCache (F16C) — `KvCache::to_transfer`
+  was f32-only and PANICKED (`k_slice` on an empty f32 store) the
+  first time a real server session was shipped; rounds 1-4 only ever
+  transferred f32 caches (tiny model + unit fixtures).
+  `to_transfer` now up-converts via `k/v_data_for_len` (f16 → f32 is
+  lossless; `from_transfer` re-encodes into whatever the receiving
+  config selects — f16→f32→f16 roundtrips bit-exact, pinned by
+  `to_transfer_f16_cache_roundtrip_is_lossless`).
+- **Gate:** `scripts/pd-server-equivalence.sh` — monolithic server vs
+  decode-role + prefill-role servers (two processes, MdExchange::Tcp on
+  127.0.0.1:9765), one curl through the DECODE endpoint only, PASS =
+  identical completion text. GREEN on BOTH hosts: laptop
+  (qwen2.5-0.5b-instruct q4_k_m: " Paris. It is the largest city in
+  Europe and the third largest city in the", 16 tokens, identical) and
+  fishtank (gemma-3-1b-it q4_k_m — a second architecture family:
+  identical). Regression: `pd-network-equivalence.sh` PASS (tokens
+  [178, 244, 27, 27, 93] unchanged). fishtank battery
+  (netdisagg-coord worktree): engine 275/275 + the ignored real-NIXL
+  roundtrip PASS, server (nixl) 72/72.
+- **v1 limits (enforced with 409/501 or documented in pd.rs's header):**
+  ONE in-flight session per role (the backend's one-flush single-slot
+  arena — a concurrent request gets HTTP 409); /v1/completions only,
+  non-streaming, n=1, no logprobs (chat completions on a pd server
+  returns 501); CPU models only (--device cpu); BitNet TL2/I2S
+  persistent-thread decode models out of scope (the monolithic
+  generate has a fused greedy path there this coordinator does not
+  replicate); the paged-cache path, batching and speculative decoding
+  stay on the monolithic server. Podman variant of the server gate:
+  not done (cheap follow-up — the container recipe is
+  pd-podman-equivalence.sh).
 
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin

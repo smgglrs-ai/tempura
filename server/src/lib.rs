@@ -3,6 +3,8 @@ pub mod api;
 pub mod auth;
 pub mod batch;
 pub mod engine_task;
+#[cfg(feature = "nixl")]
+pub mod pd;
 pub mod replay;
 pub mod sse;
 pub mod trace_store;
@@ -40,6 +42,8 @@ pub struct AppState {
     pub request_timeout: std::time::Duration,
     pub api_key: Option<String>,
     pub engine_tx: Arc<tokio::sync::mpsc::Sender<engine_task::EngineRequest>>,
+    #[cfg(feature = "nixl")]
+    pub pd: Option<Arc<pd::PdCoordinator>>,
 }
 
 #[derive(Args, Debug)]
@@ -126,6 +130,30 @@ pub struct ServeArgs {
                 (multi-client batches keep plain decode). Unset = off."
     )]
     eagle_head: Option<String>,
+
+    #[arg(
+        long,
+        help = "Prefill/decode disaggregation role: prefill or decode. \
+                Unset (default) = monolithic server, unchanged. Requires \
+                building with --features nixl and --device cpu."
+    )]
+    pd_role: Option<String>,
+
+    #[arg(
+        long,
+        help = "PD peer address. prefill role: the decode worker's NIXL \
+                sidecar (host:port). decode role: the prefill worker's \
+                HTTP API (host:port)."
+    )]
+    pd_peer: Option<String>,
+
+    #[arg(
+        long,
+        default_value = "0.0.0.0:9761",
+        help = "PD decode role only: the NIXL MdExchange::Tcp sidecar bind \
+                address (the prefill worker connects here)."
+    )]
+    pd_sidecar: String,
 }
 
 pub async fn run_server(args: ServeArgs) {
@@ -166,6 +194,46 @@ pub async fn run_server(args: ServeArgs) {
     );
 
     let model_path = args.model.as_deref().map(Path::new);
+
+    let pd_wanted = args.pd_role.is_some();
+    #[cfg(not(feature = "nixl"))]
+    if pd_wanted {
+        eprintln!("Error: --pd-role requires building with --features nixl");
+        std::process::exit(1);
+    }
+    #[cfg(feature = "nixl")]
+    let pd_cfg: Option<(pd::PdRole, std::net::SocketAddr, std::net::SocketAddr)> = if pd_wanted {
+        if use_gpu {
+            eprintln!("Error: --pd-role requires --device cpu (v1)");
+            std::process::exit(1);
+        }
+        let role = pd::PdRole::parse(args.pd_role.as_deref().unwrap()).unwrap_or_else(|| {
+            eprintln!("Error: --pd-role must be prefill or decode");
+            std::process::exit(1);
+        });
+        let peer_str = args.pd_peer.as_deref().unwrap_or_else(|| {
+            eprintln!("Error: --pd-role requires --pd-peer");
+            std::process::exit(1);
+        });
+        let peer = parse_socket_addr(peer_str).unwrap_or_else(|| {
+            eprintln!("Error: invalid --pd-peer {peer_str:?} (expected host:port)");
+            std::process::exit(1);
+        });
+        let sidecar = parse_socket_addr(&args.pd_sidecar).unwrap_or_else(|| {
+            eprintln!("Error: invalid --pd-sidecar {:?}", args.pd_sidecar);
+            std::process::exit(1);
+        });
+        tracing::info!(
+            "PD coordinator mode: role {:?}, peer {peer}, sidecar {sidecar}",
+            role
+        );
+        Some((role, peer, sidecar))
+    } else {
+        None
+    };
+    #[cfg(feature = "nixl")]
+    let mut pd_typed: Option<Arc<CpuModel>> = None;
+
     let is_model_dir = model_path.is_some_and(|p| p.is_dir());
     let is_gguf = model_path.is_some_and(|p| {
         if p.extension()
@@ -248,7 +316,12 @@ pub async fn run_server(args: ServeArgs) {
                 let mut model = TransformerModel::new(config.clone(), pipeline);
                 model.quantized_weights = Some(qweights);
                 tracing::info!("Using CPU quantized weights");
-                Arc::new(model)
+                let typed: Arc<CpuModel> = Arc::new(model);
+                #[cfg(feature = "nixl")]
+                if pd_wanted {
+                    pd_typed = Some(Arc::clone(&typed));
+                }
+                typed
             }
 
             #[cfg(not(feature = "cutile"))]
@@ -257,7 +330,12 @@ pub async fn run_server(args: ServeArgs) {
                 let mut model = TransformerModel::new(config.clone(), pipeline);
                 model.quantized_weights = Some(qweights);
                 tracing::info!("Using CPU quantized weights");
-                Arc::new(model)
+                let typed: Arc<CpuModel> = Arc::new(model);
+                #[cfg(feature = "nixl")]
+                if pd_wanted {
+                    pd_typed = Some(Arc::clone(&typed));
+                }
+                typed
             }
         };
 
@@ -356,6 +434,17 @@ pub async fn run_server(args: ServeArgs) {
             request_timeout: std::time::Duration::from_secs(args.request_timeout_secs),
             api_key: api_key.clone(),
             engine_tx: Arc::new(engine_tx),
+            #[cfg(feature = "nixl")]
+            pd: pd_cfg.map(|(role, peer, sidecar)| {
+                Arc::new(pd::PdCoordinator {
+                    role,
+                    peer,
+                    sidecar,
+                    model: pd_typed.clone().expect("pd requires a loaded model"),
+                    config: config.clone(),
+                    busy: tokio::sync::Mutex::new(()),
+                })
+            }),
         };
 
         let app = api::router()
@@ -409,16 +498,30 @@ pub async fn run_server(args: ServeArgs) {
     };
 
     let model: Arc<dyn tempura_engine::InferenceModel> = if let Some(model_p) = model_path {
-        if is_model_dir {
-            let loader = tempura_engine::loader::SafetensorsLoader::from_dir(model_p).unwrap();
-            tracing::info!("Loaded model weights from {}", model_p.display());
-            build_model(&config, &loader)
+        let loader = if is_model_dir {
+            tempura_engine::loader::SafetensorsLoader::from_dir(model_p).unwrap()
         } else {
-            let loader = tempura_engine::loader::SafetensorsLoader::from_file(model_p).unwrap();
-            tracing::info!("Loaded model weights from {}", model_p.display());
+            tempura_engine::loader::SafetensorsLoader::from_file(model_p).unwrap()
+        };
+        tracing::info!("Loaded model weights from {}", model_p.display());
+        if pd_wanted {
+            let pipeline = KernelPipeline::cpu_native();
+            let mut typed_model = TransformerModel::new(config.clone(), pipeline);
+            typed_model.load_weights(&loader).unwrap();
+            let typed: Arc<CpuModel> = Arc::new(typed_model);
+            #[cfg(feature = "nixl")]
+            {
+                pd_typed = Some(Arc::clone(&typed));
+            }
+            typed
+        } else {
             build_model(&config, &loader)
         }
     } else {
+        if pd_wanted {
+            eprintln!("Error: --pd-role requires --model (a loaded model)");
+            std::process::exit(1);
+        }
         let pipeline = KernelPipeline::cpu_native();
         Arc::new(TransformerModel::new(config.clone(), pipeline))
     };
@@ -474,6 +577,17 @@ pub async fn run_server(args: ServeArgs) {
         request_timeout: std::time::Duration::from_secs(args.request_timeout_secs),
         api_key,
         engine_tx: Arc::new(engine_tx),
+        #[cfg(feature = "nixl")]
+        pd: pd_cfg.map(|(role, peer, sidecar)| {
+            Arc::new(pd::PdCoordinator {
+                role,
+                peer,
+                sidecar,
+                model: pd_typed.clone().expect("pd requires a loaded model"),
+                config: config.clone(),
+                busy: tokio::sync::Mutex::new(()),
+            })
+        }),
     };
 
     let app = api::router()
@@ -505,6 +619,14 @@ pub async fn run_server(args: ServeArgs) {
         __llvm_profile_write_file();
         eprintln!("[PGO] profile flushed");
     }
+}
+
+fn parse_socket_addr(s: &str) -> Option<std::net::SocketAddr> {
+    if let Ok(a) = s.parse() {
+        return Some(a);
+    }
+    use std::net::ToSocketAddrs;
+    s.to_socket_addrs().ok().and_then(|mut it| it.next())
 }
 
 async fn shutdown_signal(timeout: std::time::Duration) {
