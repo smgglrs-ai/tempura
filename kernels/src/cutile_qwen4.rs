@@ -332,7 +332,7 @@ impl CutileQwen4 {
         }
         let blockf: Arc<Tensor<f32>> = block.reshape(&[m * h]).map_err(err)?.into();
         let injf: Arc<Tensor<f32>> = inj.reshape(&[m * n_lo]).map_err(err)?.into();
-        let (res_p, _, _, _, _) = unsafe {
+        let (res_p, _, _, _, _, _) = unsafe {
             kernels::q4_hc_combine(
                 res.partition([h]),
                 blockf.clone(),
