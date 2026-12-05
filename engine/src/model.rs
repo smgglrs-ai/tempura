@@ -14619,12 +14619,14 @@ mod tests {
         let calls_after_prefill = gpu.qwen4_moe_grouped_calls();
         let grouped_next = wrapper.forward(&mut s_g, &[5]);
         let calls_after_decode = gpu.qwen4_moe_grouped_calls();
-        assert!(
-            calls_after_decode > calls_after_prefill,
-            "grouped MoE arm did not run (calls {} -> {})",
-            calls_after_prefill,
-            calls_after_decode
-        );
+        if std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err() {
+            assert!(
+                calls_after_decode > calls_after_prefill,
+                "grouped MoE arm did not run (calls {} -> {})",
+                calls_after_prefill,
+                calls_after_decode
+            );
+        }
         assert!(grouped_next.iter().all(|v| v.is_finite()));
 
         // Determinism: a second run must reproduce bit-exact.
