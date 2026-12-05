@@ -27179,7 +27179,14 @@ impl CutileGpuModel {
             res_arc = Arc::new(res_t);
             if cmp_dbg {
                 let r_ = self.download_device_tensor(&res_arc);
-                eprintln!("[QR] L{layer} post-attn-combine res n={:.6}", norm2(&r_));
+                let i_ = self.download_device_tensor(&inj_a);
+                eprintln!(
+                    "[QR] L{layer} post-attn-combine res n={:.6} [0]={:.6} [128]={:.6} inj0={:?}",
+                    norm2(&r_),
+                    r_[0],
+                    r_[h],
+                    &i_[lr..lr + hc.min(4)]
+                );
             }
             rs.q.ret_arc(cur);
             if let Ok(t) = Arc::try_unwrap(block) {
