@@ -135,6 +135,12 @@ struct Inner {
     /// late workers observed at generation 25977 (Qwen2.5 ppl, 2026-11-08).
     acks: Box<[AtomicU64]>,
 
+    /// Double-execution probe (2026-12-05 hunt): exec_claims[i] = the last
+    /// generation worker i STARTED executing in phase 3.  A swap returning
+    /// the same value = the worker began the same generation twice -- the
+    /// torn-job crash class (vec_dot n=14/210 on the qwen4 ppl gate).
+    exec_claims: Box<[AtomicU64]>,
+
     /// Spin budget per dispatch.  Workers spin this many `spin_loop()` calls
     /// before parking.  Tunable via `STATICPAR_SPIN_BUDGET`.
     spin_budget: u64,
@@ -189,6 +195,9 @@ impl StaticPool {
         let acks: Box<[AtomicU64]> = (0..n_workers)
             .map(|_| AtomicU64::new(0))
             .collect();
+        let exec_claims: Box<[AtomicU64]> = (0..n_workers)
+            .map(|_| AtomicU64::new(0))
+            .collect();
         let inner = Arc::new(Inner {
             gen_atomic: AtomicU64::new(0),
             mutex: Mutex::new(0u64),
@@ -196,6 +205,7 @@ impl StaticPool {
             shutdown: AtomicBool::new(false),
             closed_gen: AtomicU64::new(0),
             acks,
+            exec_claims,
             spin_budget,
             ranges,
             fn_ptr: AtomicU64::new(0),
@@ -551,6 +561,19 @@ fn worker_loop(worker_idx: usize, inner: Arc<Inner>) {
         let packed = unsafe { *inner.ranges.as_ptr().add(worker_idx) };
         let start = (packed >> 32) as usize;
         let end = (packed & 0xFFFF_FFFF) as usize;
+
+        // Double-execution probe: phase 3 must begin at most once per
+        // (worker, generation).  A repeat means the worker re-arrived at an
+        // open generation -- the torn-job crash class.
+        if inner.exec_claims[worker_idx].swap(current_gen, Ordering::AcqRel) == current_gen {
+            eprintln!(
+                "[staticpar] DOUBLE EXEC: worker {worker_idx} began gen \
+                 {current_gen} TWICE (last_gen {last_gen}, closed_gen {}, \
+                 ack {})",
+                inner.closed_gen.load(Ordering::Acquire),
+                inner.acks[worker_idx].load(Ordering::Acquire)
+            );
+        }
 
         if start < end {
             let fn_raw = inner.fn_ptr.load(Ordering::Relaxed);
