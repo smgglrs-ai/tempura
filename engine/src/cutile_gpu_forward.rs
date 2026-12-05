@@ -4627,6 +4627,28 @@ impl CutileGpuModel {
                                     .map_or(false, |b| b.len() == gu_bytes)
                         });
                     if !gu_q4k {
+                        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                            let n_g = (0..n_experts)
+                                .filter(|&e| {
+                                    qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                        .is_some()
+                                })
+                                .count();
+                            let n_u = (0..n_experts)
+                                .filter(|&e| {
+                                    qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                        .is_some()
+                                })
+                                .count();
+                            let l0 = qw
+                                .get_q4k(&format!("{p}.mlp.experts.0.gate_proj.weight"))
+                                .map(|b| b.len());
+                            eprintln!(
+                                "[q4-gpu] moe blob MISS layer {layer}: e_inter={e_inter_l} \
+                                 h={h} gu_bytes={gu_bytes} q4k gate/experts={n_g}/{n_experts} \
+                                 up={n_u} len0={l0:?} raw={upload_raw_q4k}"
+                            );
+                        }
                         continue;
                     }
                     // down: mirror the per-expert map membership (native
