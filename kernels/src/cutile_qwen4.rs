@@ -193,6 +193,14 @@ impl CutileQwen4 {
             .map_err(err)?)
     }
 
+    /// An Arc-wrapped pooled output buffer (the qwen4 resident path's
+    /// GEMV-output copies: the kpar GEMVs reuse an INTERNAL output
+    /// buffer across calls, so any output retained past the next GEMV
+    /// must be copied into a buffer this path owns).
+    pub fn out_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
+        Ok(Arc::new(self.take_buf(stream, n)?))
+    }
+
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
         debug_assert_eq!(t.size(), n);
         self.bufs.borrow_mut().entry(n).or_default().push(t);

@@ -26017,25 +26017,27 @@ impl CutileGpuModel {
         let pad = next_pow2(k_store.div_ceil(BK) * BK);
         let padded = self.q4_pad_operand(rs, a, valid_k, pad);
         let out = self.gemm_any_d2d_slot(&padded, name, 1, slot);
-        // The slot paths return CAPACITY-sized buffers (the pool grows
-        // to the largest n -- lm_head's vocab on qwen4); every consumer
-        // partitions by exact size, so clamp to an exact-width view
-        // (stream-ordered alias; the pool reuses the backing store).
+        // The kpar GEMV routes reuse an INTERNAL output buffer across
+        // calls (and the slot paths return capacity-sized buffers), so
+        // ANY output retained past the next GEMV must live in a buffer
+        // this path owns: D2D-copy the valid prefix into a pooled cell
+        // (stream-ordered; callers return it via ret_arc after their
+        // consumers launch).
         let n_valid = self.q4_weight_n(name).unwrap();
-        let out: Arc<Tensor<f32>> = if out.size() == n_valid {
-            out
-        } else {
-            unsafe {
-                Tensor::<f32>::borrow_raw_parts(
-                    out.device_pointer().cu_deviceptr(),
-                    out.context().clone(),
-                    vec![n_valid as i32],
-                    vec![1],
-                )
-            }
-            .into()
-        };
-        out
+        let owned = rs
+            .q
+            .out_buf(self.matmul.stream(), n_valid)
+            .expect("q4_gemm_m1: out_buf");
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                owned.device_pointer().cu_deviceptr(),
+                out.device_pointer().cu_deviceptr(),
+                n_valid,
+                self.matmul.stream(),
+            )
+            .expect("q4_gemm_m1: output D2D copy failed");
+        }
+        owned
     }
 
     /// One HC mixer on the device (the `hc_mix` CPU reference): grouped
@@ -26094,6 +26096,7 @@ impl CutileGpuModel {
             .expect("q4_hc_mix_gpu: hc_mix failed");
         rs.q.ret_arc(xn);
         rs.q.ret_arc(lo);
+        rs.q.ret_arc(gate);
         rs.q.ret_arc(gate);
         let inj = if merged {
             lo_inject
@@ -26409,7 +26412,7 @@ impl CutileGpuModel {
         let g = &rs.gdn_geom[gi];
 
         // -- projections (z merged in the qkvz tensor) -----------------
-        let (x_dev, z_dev, z_cols, z_off) = if g.has_qkvz {
+        let (x_dev, z_dev_opt, z_cols, z_off) = if g.has_qkvz {
             let d = self.q4_gemm_m1(
                 rs,
                 cur,
@@ -26418,7 +26421,7 @@ impl CutileGpuModel {
                 SLOT_Q4_GDN_QKVZ,
             );
             let full = d.size();
-            (d.clone(), d, full, g.qkv_cols)
+            (d, None, full, g.qkv_cols)
         } else {
             let d = self.q4_gemm_m1(
                 rs,
@@ -26434,7 +26437,7 @@ impl CutileGpuModel {
                 &format!("{prefix}.ssm.gate_proj.weight"),
                 SLOT_Q4_GDN_GATE_Z,
             );
-            (d, zt, dn_dim, 0)
+            (d, Some(zt), dn_dim, 0)
         };
         let full_cols = x_dev.size();
         debug_assert_eq!(
@@ -26461,9 +26464,12 @@ impl CutileGpuModel {
                 &format!("{prefix}.ssm.beta_alpha.weight"),
                 SLOT_Q4_GDN_BA,
             );
-            rs.dn
+            let gates = rs
+                .dn
                 .gates(stream, &ba, &ba, &dtb, &alog, m, heads, 2 * heads, heads, 0)
-                .expect("gdn_sublayer_qwen4_gpu: gates")
+                .expect("gdn_sublayer_qwen4_gpu: gates");
+            rs.q.ret_arc(ba);
+            gates
         } else {
             let a = self.q4_gemm_m1(
                 rs,
@@ -26479,9 +26485,13 @@ impl CutileGpuModel {
                 &format!("{prefix}.ssm.beta.weight"),
                 SLOT_Q4_GDN_BETA,
             );
-            rs.dn
+            let gates = rs
+                .dn
                 .gates(stream, &a, &b, &dtb, &alog, m, heads, heads, 0, 0)
-                .expect("gdn_sublayer_qwen4_gpu: gates")
+                .expect("gdn_sublayer_qwen4_gpu: gates");
+            rs.q.ret_arc(a);
+            rs.q.ret_arc(b);
+            gates
         };
 
         // -- conv1d + the session history ping-pong ----------------------
@@ -26557,12 +26567,13 @@ impl CutileGpuModel {
             .get(&format!("{prefix}.ssm.norm.weight"))
             .unwrap()
             .clone();
+        let z_src: &Arc<Tensor<f32>> = z_dev_opt.as_ref().unwrap_or(&x_dev);
         let nz = rs
             .dn
             .norm_z_sig(
                 stream,
                 out_t,
-                &z_dev,
+                z_src,
                 &norm_w,
                 m,
                 heads,
@@ -26582,9 +26593,13 @@ impl CutileGpuModel {
             &format!("{prefix}.ssm.out_proj.weight"),
             SLOT_Q4_GDN_OUT,
         );
-        // Only reclaim the pooled norm_z buffer once every consumer
-        // launched (the pad copy inside the GEMV is stream-ordered).
+        // x_dev/z_dev and the pooled norm_z buffer are consumed by the
+        // launches above -- return them to the pools.
         rs.q.ret_arc(nz_arc);
+        rs.q.ret_arc(x_dev);
+        if let Some(z) = z_dev_opt {
+            rs.q.ret_arc(z);
+        }
         out
     }
 
@@ -26972,6 +26987,8 @@ impl CutileGpuModel {
                             stream,
                         )
                         .expect("moe_ffn_gpu_m1: shared silu failed");
+                    rs.q.ret_arc(gate);
+                    rs.q.ret_arc(up);
                     let s_out = self.q4_gemm_m1(
                         rs,
                         &silu,
@@ -26980,9 +26997,13 @@ impl CutileGpuModel {
                         SLOT_DOWN,
                     );
                     let shg = self.q4_gemm_m1(rs, fcur, h, &sh_gate_name, SLOT_Q4_GATE_INP);
-                    rs.q
+                    let block_t = rs
+                        .q
                         .shared_add(stream, block_t, &s_out, &shg, m, h)
-                        .expect("moe_ffn_gpu_m1: shared_add failed")
+                        .expect("moe_ffn_gpu_m1: shared_add failed");
+                    rs.q.ret_arc(s_out);
+                    rs.q.ret_arc(shg);
+                    block_t
                 } else {
                     block_t
                 }
@@ -27214,15 +27235,10 @@ impl CutileGpuModel {
             res_arc = Arc::new(res_t);
             if cmp_dbg {
                 let r_ = self.download_device_tensor(&res_arc);
-                let i_ = self.download_device_tensor(&inj_a);
-                eprintln!(
-                    "[QR] L{layer} post-attn-combine res n={:.6} [0]={:.6} [128]={:.6} inj0={:?}",
-                    norm2(&r_),
-                    r_[0],
-                    r_[h],
-                    &i_[lr..lr + hc.min(4)]
-                );
+                eprintln!("[QR] L{layer} post-attn-combine res n={:.6}", norm2(&r_));
             }
+            // the inject source is consumed by the combine launch
+            rs.q.ret_arc(inj_a);
             rs.q.ret_arc(cur);
             if let Ok(t) = Arc::try_unwrap(block) {
                 if t.size() == h {
@@ -27262,6 +27278,7 @@ impl CutileGpuModel {
                 .expect("forward_qwen4_res: hc_combine (ffn) failed");
             res_arc = Arc::new(res_t);
             rs.q.ret_arc(fcur);
+            rs.q.ret_arc(inj_f);
             if let Ok(t) = Arc::try_unwrap(block) {
                 if t.size() == h {
                     *rs.block.borrow_mut() = Some(t);
@@ -27284,6 +27301,8 @@ impl CutileGpuModel {
         );
         let logits_dev = self.q4_gemm_m1(rs, &mixed, h, "lm_head.weight", SLOT_Q4_LM_HEAD);
         let logits = self.download_device_tensor(&logits_dev);
+        rs.q.ret_arc(logits_dev);
+        rs.q.ret_arc(mixed);
 
         // -- bookkeeping ----------------------------------------------------
         if let Ok(t) = Arc::try_unwrap(res_arc) {
