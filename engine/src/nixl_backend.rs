@@ -8,8 +8,15 @@
 //! infrastructure (same tier as libcuda).
 //!
 //! v2 protocol (multi-flush safe, round 6):
-//! - The receiver owns one registered DRAM arena, announced out-of-band
-//!   (NIXL local metadata + arena address/len) through an [`MdExchange`].
+//! - The receiver owns one registered arrival arena, announced out-of-band
+//!   (NIXL local metadata + arena address/len/mem-type + ack-word address)
+//!   through an [`MdExchange`]. The default arena is DRAM; with the
+//!   `nixl-vram` feature the receiver can place the arrival slots in GPU
+//!   memory (`NixlReceiver::new_vram`, round 11) — the ack word then lives
+//!   in a SEPARATE small DRAM registration (both regions announced; the
+//!   sender's ack Reads stay Dram), and the receiver copies each notified
+//!   slot D2H (cuda-core, not NIXL) before the unchanged
+//!   parse/PageAssembler path runs.
 //! - Arena layout (derived identically on both ends from the total len):
 //!   `[ slot 0 | slot 1 | ack word (8 bytes, little-endian u64) ]`.
 //! - The sender accumulates framed messages (same framing as the loopback:
@@ -120,6 +127,44 @@ pub enum StagingMem {
     Vram,
 }
 
+/// Where the RECEIVER's arrival arena lives (round 11). `Dram` is the
+/// default (rounds 1-10); `Vram` places the double-buffered slots in a
+/// cuda-oxide device allocation so a sender's NIXL Write lands
+/// host→device through UCX-CUDA — the decode-on-GPU shape (KV arrives
+/// next to the decoder). MEMORY-TYPE PLUMBING ONLY: the framed bytes,
+/// the slot layout, and the seq/ack protocol are identical.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArenaMem {
+    Dram,
+    Vram,
+}
+
+impl ArenaMem {
+    fn mem_type(self) -> MemType {
+        match self {
+            Self::Dram => MemType::Dram,
+            Self::Vram => MemType::Vram,
+        }
+    }
+}
+
+/// What a receiver announces through the [`MdExchange`] (round 11 shape):
+/// the NIXL agent metadata, the arrival arena's location AND memory type,
+/// and the address of the 8-byte ack word. For a DRAM arena the ack word
+/// is embedded at the arena tail (`ack_addr == arena_addr + len - 8`);
+/// for a VRAM arena it lives in a separate DRAM registration. The sender
+/// consumes `ack_addr` verbatim instead of recomputing the layout, so the
+/// two shapes are indistinguishable from its side except for the arena's
+/// memory type (which selects the remote descriptor list's `MemType`).
+#[derive(Clone)]
+pub struct Announcement {
+    pub md: Vec<u8>,
+    pub arena_addr: usize,
+    pub arena_len: usize,
+    pub arena_mem: ArenaMem,
+    pub ack_addr: usize,
+}
+
 /// Owned VRAM buffer registered with a NIXL agent as `MemType::Vram`
 /// (feature `nixl-vram`). The device allocation is owned by cuda-core's
 /// `DeviceBuffer` (Drop frees it); the CUDA context/stream are retained
@@ -162,11 +207,53 @@ impl VramBuffer {
         Ok(())
     }
 
-    /// Read the device bytes back (verification only).
-    pub fn read_back(&self) -> Result<Vec<u8>, TransferError> {
-        self.buf
-            .to_host_vec(&self.stream)
-            .map_err(|e| TransferError::Backend(format!("cuda D2H: {e}")))
+    /// A zeroed device allocation of `len` bytes (the VRAM arrival arena —
+    /// no host staging copy exists to seed it from).
+    pub fn alloc_zeroed(len: usize) -> Result<Self, TransferError> {
+        let device = cuda_core::Device::new(0)
+            .map_err(|e| TransferError::Backend(format!("cuda device: {e}")))?;
+        let ctx = device
+            .primary_context()
+            .map_err(|e| TransferError::Backend(format!("cuda context: {e}")))?;
+        let stream = ctx
+            .new_stream()
+            .map_err(|e| TransferError::Backend(format!("cuda stream: {e}")))?;
+        let buf = cuda_core::DeviceBuffer::<u8>::zeroed(&stream, len)
+            .map_err(|e| TransferError::Backend(format!("cuda device alloc: {e}")))?;
+        Ok(Self {
+            buf,
+            stream,
+            handle: None,
+        })
+    }
+
+    /// Copy `len` bytes starting at device offset `off` back to the host
+    /// (round 11: the receiver's D2H parse hop — the notified slot slice
+    /// crosses to host memory via cuda-core, never NIXL, then the
+    /// unchanged `parse_framed`/PageAssembler path runs on it). This copy
+    /// is the recorded v1 limit; zero-copy device-side parsing is the
+    /// follow-up.
+    pub fn read_range(&self, off: usize, len: usize) -> Result<Vec<u8>, TransferError> {
+        let mut host = vec![0u8; len];
+        if len == 0 {
+            return Ok(host);
+        }
+        let src = (self.buf.cu_deviceptr() as usize + off) as cuda_core::sys::CUdeviceptr;
+        // safety: off+len <= the allocation (caller is the arena owner
+        // applying arena_layout arithmetic); host outlives the synchronize.
+        unsafe {
+            cuda_core::memory::memcpy_dtoh_async(
+                host.as_mut_ptr(),
+                src,
+                len,
+                self.stream.cu_stream(),
+            )
+        }
+        .map_err(|e| TransferError::Backend(format!("cuda D2H: {e}")))?;
+        self.stream
+            .synchronize()
+            .map_err(|e| TransferError::Backend(format!("cuda D2H sync: {e}")))?;
+        Ok(host)
     }
 
     /// The device pointer as a plain integer (diagnostics/tests).
@@ -427,14 +514,23 @@ fn backend_name() -> String {
 #[derive(Clone)]
 pub enum MdExchange {
     /// Same-process (tests): a shared map keyed by agent name.
-    Shared(Arc<Mutex<std::collections::HashMap<String, (Vec<u8>, usize, usize)>>>),
+    Shared(Arc<Mutex<std::collections::HashMap<String, Announcement>>>),
     /// Cross-process: files `<dir>/<agent>.md` and `<dir>/<agent>.arena`
-    /// (arena file holds "addr len" as two hex words).
+    /// (arena file: "addr len ackaddr mem" as hex words + `dram`/`vram`;
+    /// the legacy 2-word form is read as a DRAM arena with an embedded
+    /// ack word — same-build pairings always write the 4-word form).
     Dir(PathBuf),
     /// Cross-host: the receiver binds `addr` (publish) and the sender
-    /// connects (resolve). Wire: [u32 md_len][md][u64 addr][u64 len].
+    /// connects (resolve). Wire (round 11):
+    /// [u32 md_len][md][u64 arena_addr][u64 arena_len][u64 ack_addr]
+    /// [u8 mem_type]; the legacy 16-byte-tail form decodes as DRAM with
+    /// an embedded ack word.
     Tcp(std::net::SocketAddr),
 }
+
+/// mem_type byte on the TCP wire.
+const WIRE_MEM_DRAM: u8 = 0;
+const WIRE_MEM_VRAM: u8 = 1;
 
 impl MdExchange {
     pub fn shared() -> Self {
@@ -449,50 +545,123 @@ impl MdExchange {
         Self::Tcp(addr.into())
     }
 
-    fn encode_tcp(md: &[u8], addr: usize, len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(20 + md.len());
-        out.extend_from_slice(&(md.len() as u32).to_le_bytes());
-        out.extend_from_slice(md);
-        out.extend_from_slice(&(addr as u64).to_le_bytes());
-        out.extend_from_slice(&(len as u64).to_le_bytes());
+    fn encode_tcp(ann: &Announcement) -> Vec<u8> {
+        let mut out = Vec::with_capacity(21 + ann.md.len());
+        out.extend_from_slice(&(ann.md.len() as u32).to_le_bytes());
+        out.extend_from_slice(&ann.md);
+        out.extend_from_slice(&(ann.arena_addr as u64).to_le_bytes());
+        out.extend_from_slice(&(ann.arena_len as u64).to_le_bytes());
+        out.extend_from_slice(&(ann.ack_addr as u64).to_le_bytes());
+        let mem = match ann.arena_mem {
+            ArenaMem::Dram => WIRE_MEM_DRAM,
+            ArenaMem::Vram => WIRE_MEM_VRAM,
+        };
+        out.push(mem);
         out
     }
 
-    fn decode_tcp(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+    fn decode_tcp(bytes: &[u8]) -> Option<Announcement> {
         if bytes.len() < 20 {
             return None;
         }
         let md_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
-        if bytes.len() != 4 + md_len + 16 {
-            return None;
+        let base = 4 + md_len;
+        // round-11 form: base + 8 (addr) + 8 (len) + 8 (ack) + 1 (mem)
+        if bytes.len() == base + 25 {
+            let md = bytes[4..base].to_vec();
+            let arena_addr =
+                u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?) as usize;
+            let arena_len =
+                u64::from_le_bytes(bytes[base + 8..base + 16].try_into().ok()?) as usize;
+            let ack_addr =
+                u64::from_le_bytes(bytes[base + 16..base + 24].try_into().ok()?) as usize;
+            let arena_mem = match bytes[base + 24] {
+                WIRE_MEM_DRAM => ArenaMem::Dram,
+                WIRE_MEM_VRAM => ArenaMem::Vram,
+                _ => return None,
+            };
+            return Some(Announcement {
+                md,
+                arena_addr,
+                arena_len,
+                arena_mem,
+                ack_addr,
+            });
         }
-        let md = bytes[4..4 + md_len].to_vec();
-        let addr = u64::from_le_bytes(bytes[4 + md_len..12 + md_len].try_into().ok()?) as usize;
-        let len = u64::from_le_bytes(bytes[12 + md_len..20 + md_len].try_into().ok()?) as usize;
-        Some((md, addr, len))
+        // legacy (rounds 1-10): [u32 md_len][md][u64 addr][u64 len] — a
+        // DRAM arena whose ack word is embedded at the tail
+        if bytes.len() == base + 16 {
+            let md = bytes[4..base].to_vec();
+            let arena_addr =
+                u64::from_le_bytes(bytes[base..base + 8].try_into().ok()?) as usize;
+            let arena_len =
+                u64::from_le_bytes(bytes[base + 8..base + 16].try_into().ok()?) as usize;
+            let (_, ack_off) = arena_layout(arena_len);
+            return Some(Announcement {
+                md,
+                arena_addr,
+                arena_len,
+                arena_mem: ArenaMem::Dram,
+                ack_addr: arena_addr + ack_off,
+            });
+        }
+        None
     }
 
-    fn publish(
-        &self,
-        name: &str,
-        md: Vec<u8>,
-        addr: usize,
-        len: usize,
-    ) -> Result<(), TransferError> {
+    fn dir_arena_line(ann: &Announcement) -> String {
+        let mem = match ann.arena_mem {
+            ArenaMem::Dram => "dram",
+            ArenaMem::Vram => "vram",
+        };
+        format!(
+            "{:x} {:x} {:x} {}",
+            ann.arena_addr, ann.arena_len, ann.ack_addr, mem
+        )
+    }
+
+    fn parse_dir_arena(s: &str) -> Option<Announcement> {
+        // the Announcement's md is filled by the caller (the .md file)
+        let mut it = s.split_whitespace();
+        let arena_addr = usize::from_str_radix(it.next()?, 16).ok()?;
+        let arena_len = usize::from_str_radix(it.next()?, 16).ok()?;
+        let (ack_addr, arena_mem) = match (it.next(), it.next()) {
+            (Some(ack), Some(mem)) => {
+                let ack = usize::from_str_radix(ack, 16).ok()?;
+                let mem = match mem {
+                    "dram" => ArenaMem::Dram,
+                    "vram" => ArenaMem::Vram,
+                    _ => return None,
+                };
+                (ack, mem)
+            }
+            // legacy 2-word form: DRAM arena, ack embedded at the tail
+            _ => {
+                let (_, ack_off) = arena_layout(arena_len);
+                (arena_addr + ack_off, ArenaMem::Dram)
+            }
+        };
+        Some(Announcement {
+            md: Vec::new(),
+            arena_addr,
+            arena_len,
+            arena_mem,
+            ack_addr,
+        })
+    }
+
+    fn publish(&self, name: &str, ann: Announcement) -> Result<(), TransferError> {
         match self {
             Self::Shared(map) => {
-                map.lock()
-                    .unwrap()
-                    .insert(name.to_string(), (md, addr, len));
+                map.lock().unwrap().insert(name.to_string(), ann);
                 Ok(())
             }
             Self::Dir(dir) => {
                 std::fs::create_dir_all(dir).map_err(|e| TransferError::Backend(e.to_string()))?;
-                std::fs::write(dir.join(format!("{name}.md")), &md)
+                std::fs::write(dir.join(format!("{name}.md")), &ann.md)
                     .map_err(|e| TransferError::Backend(e.to_string()))?;
                 std::fs::write(
                     dir.join(format!("{name}.arena")),
-                    format!("{addr:x} {len:x}"),
+                    Self::dir_arena_line(&ann),
                 )
                 .map_err(|e| TransferError::Backend(e.to_string()))?;
                 Ok(())
@@ -526,7 +695,7 @@ impl MdExchange {
                 let (stream, _) = listener
                     .accept()
                     .map_err(|e| TransferError::Backend(e.to_string()))?;
-                Self::serve_tcp(stream, &Self::encode_tcp(&md, addr, len))
+                Self::serve_tcp(stream, &Self::encode_tcp(&ann))
             }
         }
     }
@@ -541,26 +710,20 @@ impl MdExchange {
             .map_err(|e| TransferError::Backend(e.to_string()))
     }
 
-    fn resolve(
-        &self,
-        name: &str,
-        timeout: Duration,
-    ) -> Result<(Vec<u8>, usize, usize), TransferError> {
+    fn resolve(&self, name: &str, timeout: Duration) -> Result<Announcement, TransferError> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let attempt = match self {
                 Self::Shared(map) => map.lock().unwrap().get(name).cloned(),
                 Self::Dir(dir) => {
                     let md = std::fs::read(dir.join(format!("{name}.md"))).ok();
-                    let arena = std::fs::read_to_string(dir.join(format!("{name}.arena")))
+                    let ann = std::fs::read_to_string(dir.join(format!("{name}.arena")))
                         .ok()
-                        .and_then(|s| {
-                            let mut it = s.split_whitespace();
-                            let addr = usize::from_str_radix(it.next()?, 16).ok()?;
-                            let len = usize::from_str_radix(it.next()?, 16).ok()?;
-                            Some((addr, len))
-                        });
-                    md.zip(arena).map(|(md, (addr, len))| (md, addr, len))
+                        .and_then(|s| Self::parse_dir_arena(&s));
+                    md.zip(ann).map(|(md, mut ann)| {
+                        ann.md = md;
+                        ann
+                    })
                 }
                 Self::Tcp(peer) => {
                     // sender side: one connect + one read; retry while the
@@ -594,12 +757,44 @@ impl MdExchange {
     }
 }
 
+/// The receiver's arrival arena, in either memory type. Same slot
+/// arithmetic either way (`arena_layout`); only the NIXL descriptor's
+/// memory type (and the parse hop) differ.
+enum ArrivalArena {
+    Dram(DramBuffer),
+    #[cfg(feature = "nixl-vram")]
+    Vram(VramBuffer),
+}
+
+/// Where the receiver's ack word lives: embedded at the DRAM arena's
+/// tail (rounds 1-10, unchanged) or in a separate DRAM registration
+/// (round 11: the arena is VRAM, the ack word must stay host-reachable
+/// so the sender's remote Reads stay Dram).
+enum AckStore {
+    /// Offset of the embedded word inside the DRAM arena.
+    Embedded(usize),
+    #[cfg(feature = "nixl-vram")]
+    Separate(DramBuffer),
+}
+
+impl ArrivalArena {
+    /// Host pointer to the embedded ack word at `off` (the DRAM arena
+    /// only — the embedded ack is never constructed with a VRAM arena).
+    fn embedded_ack_ptr(&self, off: usize) -> *mut u64 {
+        match self {
+            Self::Dram(arena) => unsafe { arena.data.as_ptr().add(off) as *mut u64 },
+            #[cfg(feature = "nixl-vram")]
+            Self::Vram(_) => unreachable!("embedded ack requires the DRAM arena"),
+        }
+    }
+}
+
 pub struct NixlReceiver {
     agent: Agent,
     _backend: Backend,
-    arena: DramBuffer,
+    arena: ArrivalArena,
     slot_bytes: usize,
-    ack_off: usize,
+    ack: AckStore,
     tracker: SeqTracker<Vec<Arrived>>,
     arrived: VecDeque<Arrived>,
 }
@@ -639,16 +834,76 @@ impl NixlReceiver {
         let md = agent
             .get_local_md()
             .map_err(|e| TransferError::Backend(e.to_string()))?;
-        let addr = arena.data.as_ptr() as usize;
-        let len = arena.data.len();
-        exchange.publish(name, md, addr, len)?;
-        let (slot_bytes, ack_off) = arena_layout(len);
+        let (slot_bytes, ack_off) = arena_layout(arena.data.len());
+        let ann = Announcement {
+            md,
+            arena_addr: arena.data.as_ptr() as usize,
+            arena_len: arena.data.len(),
+            arena_mem: ArenaMem::Dram,
+            ack_addr: arena.data.as_ptr() as usize + ack_off,
+        };
+        exchange.publish(name, ann)?;
         Ok(Self {
             agent,
             _backend: backend,
-            arena,
+            arena: ArrivalArena::Dram(arena),
             slot_bytes,
-            ack_off,
+            ack: AckStore::Embedded(ack_off),
+            tracker: SeqTracker::new(),
+            arrived: VecDeque::new(),
+        })
+    }
+
+    /// Round 11: create the receiver with a VRAM arrival arena (feature
+    /// `nixl-vram`, the decode-on-GPU shape: senders Write
+    /// host→device through UCX-CUDA and the KV lands next to the GPU
+    /// decoder). The double-buffered slots live in a cuda-oxide device
+    /// allocation announced as `MemType::Vram`; the ack word moves to a
+    /// SEPARATE small DRAM registration (also announced — the sender's
+    /// ack Reads stay Dram either way). The slot arithmetic
+    /// (`arena_layout`, so the announced len keeps its 8-byte tail) and
+    /// the seq/ack protocol are unchanged; the receiver copies each
+    /// notified slot D2H before parsing (the recorded v1 limit).
+    #[cfg(feature = "nixl-vram")]
+    pub fn new_vram(
+        name: &str,
+        exchange: &MdExchange,
+        total_bytes: usize,
+    ) -> Result<Self, TransferError> {
+        let agent = Agent::new(name).map_err(|e| TransferError::Backend(e.to_string()))?;
+        let (_mems, params) = agent
+            .get_plugin_params(&backend_name())
+            .map_err(|e| TransferError::Backend(e.to_string()))?;
+        let backend = agent
+            .create_backend(&backend_name(), &params)
+            .map_err(|e| TransferError::Backend(e.to_string()))?;
+        let mut arena = VramBuffer::alloc_zeroed(total_bytes)?;
+        arena.register_with(&agent)?;
+        let mut ack = DramBuffer::new(vec![0u8; ACK_BYTES]);
+        if ack.data.as_ptr() as usize % 8 != 0 {
+            return Err(TransferError::Backend(
+                "ack allocation not 8-byte aligned".into(),
+            ));
+        }
+        ack.register_with(&agent)?;
+        let md = agent
+            .get_local_md()
+            .map_err(|e| TransferError::Backend(e.to_string()))?;
+        let (slot_bytes, _) = arena_layout(arena.buf.len());
+        let ann = Announcement {
+            md,
+            arena_addr: arena.device_ptr(),
+            arena_len: arena.buf.len(),
+            arena_mem: ArenaMem::Vram,
+            ack_addr: ack.data.as_ptr() as usize,
+        };
+        exchange.publish(name, ann)?;
+        Ok(Self {
+            agent,
+            _backend: backend,
+            arena: ArrivalArena::Vram(arena),
+            slot_bytes,
+            ack: AckStore::Separate(ack),
             tracker: SeqTracker::new(),
             arrived: VecDeque::new(),
         })
@@ -658,16 +913,26 @@ impl NixlReceiver {
     /// plain aligned volatile store of the highest applied seq. The sender
     /// polls this word with NIXL Reads — no reverse notification, no
     /// second metadata exchange (see the module docs for the trade-off).
+    /// The word is either the DRAM arena's tail (rounds 1-10) or the
+    /// separate DRAM registration (round 11, VRAM arena) — Dram in both
+    /// shapes, so the sender's remote Reads never change.
     fn publish_ack(&mut self) {
         let last = self.tracker.last_applied();
-        // safety: ack_off + 8 <= arena len (arena_layout), and the arena
-        // Vec outlives this call; alignment holds because the total arena
-        // size is a multiple of 8.
+        // safety: both stores target 8 bytes inside a live, 8-aligned
+        // DRAM allocation owned by self (arena tail or ack buffer).
         unsafe {
-            std::ptr::write_volatile(
-                self.arena.data.as_mut_ptr().add(self.ack_off) as *mut u64,
-                last.to_le(),
-            );
+            match &self.ack {
+                AckStore::Embedded(ack_off) => {
+                    std::ptr::write_volatile(
+                        self.arena.embedded_ack_ptr(*ack_off),
+                        last.to_le(),
+                    );
+                }
+                #[cfg(feature = "nixl-vram")]
+                AckStore::Separate(ack) => {
+                    std::ptr::write_volatile(ack.data.as_ptr() as *mut u64, last.to_le());
+                }
+            }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
@@ -722,10 +987,21 @@ impl TransferEndpoint for NixlReceiver {
                 }
                 // parse the slot EAGERLY into owned events: once the ack
                 // advances, the sender may overwrite the slot bytes, and
-                // an out-of-order flush must survive in buffered form
+                // an out-of-order flush must survive in buffered form.
+                // A VRAM arena crosses the notified slice D2H first
+                // (cuda-core, not NIXL — the round-11 v1 parse hop).
                 let slot = ((seq - 1) % 2) as usize;
                 let base = slot * self.slot_bytes;
-                let events = parse_framed(&self.arena.data[base..base + stream_len])?;
+                let events = match &self.arena {
+                    ArrivalArena::Dram(arena) => {
+                        parse_framed(&arena.data[base..base + stream_len])?
+                    }
+                    #[cfg(feature = "nixl-vram")]
+                    ArrivalArena::Vram(arena) => {
+                        let host = arena.read_range(base, stream_len)?;
+                        parse_framed(&host)?
+                    }
+                };
                 match self.tracker.observe(seq, events) {
                     SeqOutcome::Stale => {
                         // replayed/duplicate notification: counted, dropped
@@ -752,6 +1028,14 @@ pub struct NixlSender {
     remote_name: Option<String>,
     remote_addr: usize,
     remote_len: usize,
+    /// Round 11: the receiver arena's memory type (from the
+    /// announcement) — selects the remote descriptor list's `MemType`
+    /// for the data Write. The ack word is ALWAYS Dram.
+    remote_mem: ArenaMem,
+    /// Round 11: the receiver's ack-word address, announced verbatim
+    /// (embedded at the DRAM arena's tail, or the separate DRAM
+    /// registration of a VRAM-arena receiver).
+    remote_ack_addr: usize,
     pending: Vec<u8>,
     exchange: MdExchange,
     receiver_name: String,
@@ -813,6 +1097,8 @@ impl NixlSender {
             remote_name: None,
             remote_addr: 0,
             remote_len: 0,
+            remote_mem: ArenaMem::Dram,
+            remote_ack_addr: 0,
             pending: Vec::new(),
             exchange: exchange.clone(),
             receiver_name: receiver_name.to_string(),
@@ -833,7 +1119,8 @@ impl NixlSender {
             return Ok(());
         }
         let remote_name = self.remote_name.clone().unwrap();
-        let (_, ack_off) = arena_layout(self.remote_len);
+        // the announced ack word is always Dram (embedded in a DRAM arena
+        // or the separate registration of a VRAM-arena receiver)
         let deadline = std::time::Instant::now() + ack_timeout();
         loop {
             let mut local_dlist = XferDescList::new(MemType::Dram)
@@ -844,8 +1131,8 @@ impl NixlSender {
             let mut remote_dlist = XferDescList::new(MemType::Dram)
                 .map_err(|e| TransferError::Backend(e.to_string()))?;
             // exact-size desc pairing (the measured lesson): remote desc
-            // covers exactly the 8 ack bytes at the arena tail
-            remote_dlist.add_desc(self.remote_addr + ack_off, ACK_BYTES, 0);
+            // covers exactly the 8 ack bytes at the announced address
+            remote_dlist.add_desc(self.remote_ack_addr, ACK_BYTES, 0);
             let req = self
                 .agent
                 .create_xfer_req(
@@ -904,19 +1191,29 @@ impl NixlSender {
             return Ok(());
         }
         if self.remote_name.is_none() {
-            let (md, addr, len) = self
+            let ann = self
                 .exchange
                 .resolve(&self.receiver_name, Duration::from_secs(30))?;
+            if ann.arena_mem == ArenaMem::Vram && !cfg!(feature = "nixl-vram") {
+                return Err(TransferError::Backend(
+                    "receiver's arrival arena is VRAM; this build lacks the nixl-vram \
+                     feature (cuda-core) needed to target it"
+                        .into(),
+                ));
+            }
             self.remote_name = Some(
                 self.agent
-                    .load_remote_md(&md)
+                    .load_remote_md(&ann.md)
                     .map_err(|e| TransferError::Backend(e.to_string()))?,
             );
-            self.remote_addr = addr;
-            self.remote_len = len;
+            self.remote_addr = ann.arena_addr;
+            self.remote_len = ann.arena_len;
+            self.remote_mem = ann.arena_mem;
+            self.remote_ack_addr = ann.ack_addr;
             if self.remote_len <= ACK_BYTES {
                 return Err(TransferError::Backend(format!(
-                    "receiver arena too small for the double-buffer layout: {len}B"
+                    "receiver arena too small for the double-buffer layout: {}B",
+                    self.remote_len
                 )));
             }
         }
@@ -950,10 +1247,13 @@ impl NixlSender {
         local_dlist
             .add_storage_desc(&local)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
-        let mut remote_dlist = XferDescList::new(MemType::Dram)
+        // round 11: the remote descriptor list's MemType follows the
+        // announced arena (Dram default; Vram receivers are written
+        // host→device through UCX-CUDA). NIXL pairs local/remote
+        // descriptors by size; the remote desc must cover exactly the
+        // stream bytes at the slot's base.
+        let mut remote_dlist = XferDescList::new(self.remote_mem.mem_type())
             .map_err(|e| TransferError::Backend(e.to_string()))?;
-        // NIXL pairs local/remote descriptors by size: the remote desc must
-        // cover exactly the stream bytes at the slot's base.
         remote_dlist.add_desc(dst, stream_len, 0);
 
         let mut xfer_args = OptArgs::new().map_err(|e| TransferError::Backend(e.to_string()))?;
@@ -1028,6 +1328,156 @@ mod tests {
 
     fn nixl_enabled() -> bool {
         std::env::var("TEMPURA_NIXL_TESTS").map(|v| v == "1").unwrap_or(false)
+    }
+
+    #[test]
+    fn md_exchange_tcp_wire_roundtrip() {
+        let ann = Announcement {
+            md: vec![1, 2, 3, 4, 5],
+            arena_addr: 0x1234_0000,
+            arena_len: 64 << 20,
+            arena_mem: ArenaMem::Vram,
+            ack_addr: 0x5678_0000,
+        };
+        let bytes = MdExchange::encode_tcp(&ann);
+        let back = MdExchange::decode_tcp(&bytes).expect("round 11 wire decodes");
+        assert_eq!(back.arena_addr, ann.arena_addr);
+        assert_eq!(back.arena_len, ann.arena_len);
+        assert_eq!(back.arena_mem, ArenaMem::Vram);
+        assert_eq!(back.ack_addr, ann.ack_addr);
+        assert_eq!(back.md, ann.md);
+        // legacy (rounds 1-10) wire: DRAM arena, ack embedded at the tail
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&5u32.to_le_bytes());
+        legacy.extend_from_slice(&[9, 9, 9, 9, 9]);
+        legacy.extend_from_slice(&(0xaaaa_0000usize as u64).to_le_bytes());
+        legacy.extend_from_slice(&((64 << 20) as u64).to_le_bytes());
+        let back = MdExchange::decode_tcp(&legacy).expect("legacy wire decodes");
+        assert_eq!(back.arena_mem, ArenaMem::Dram);
+        let (_, ack_off) = arena_layout(64 << 20);
+        assert_eq!(back.ack_addr, 0xaaaa_0000 + ack_off);
+        // a malformed mem byte is rejected, not defaulted
+        let mut bad = bytes.clone();
+        let n = bad.len();
+        bad[n - 1] = 7;
+        assert!(MdExchange::decode_tcp(&bad).is_none());
+    }
+
+    #[test]
+    fn md_exchange_dir_arena_line_roundtrip() {
+        let ann = Announcement {
+            md: Vec::new(),
+            arena_addr: 0x1000,
+            arena_len: 0x400_0000,
+            arena_mem: ArenaMem::Vram,
+            ack_addr: 0x9999,
+        };
+        let back = MdExchange::parse_dir_arena(&MdExchange::dir_arena_line(&ann)).unwrap();
+        assert_eq!(back.arena_addr, 0x1000);
+        assert_eq!(back.arena_len, 0x400_0000);
+        assert_eq!(back.arena_mem, ArenaMem::Vram);
+        assert_eq!(back.ack_addr, 0x9999);
+        // legacy 2-word form: DRAM arena, embedded ack
+        let back = MdExchange::parse_dir_arena("aaaa0000 4000000").unwrap();
+        assert_eq!(back.arena_mem, ArenaMem::Dram);
+        let (_, ack_off) = arena_layout(0x400_0000);
+        assert_eq!(back.ack_addr, 0xaaaa_0000 + ack_off);
+        assert!(MdExchange::parse_dir_arena("garbage").is_none());
+    }
+
+    /// Drive a sender/receiver pair through `n` distinct back-to-back
+    /// flushes (no receiver synchronization between flushes — the arena +
+    /// ack protocol owns correctness) and reassemble the sessions in
+    /// arrival order. Shared by the real-NIXL roundtrip gates.
+    fn drive_nixl_roundtrip(
+        receiver: NixlReceiver,
+        mut sender: NixlSender,
+        n_sessions: usize,
+    ) -> Vec<crate::session::SessionTransfer> {
+        let reference: Vec<_> = (0..n_sessions).map(demo_transfer).collect();
+
+        // The receiver polls concurrently: beyond the first two flushes
+        // the sender BLOCKS on the ack word until earlier slots are
+        // consumed, so there must be a consumer while we flush.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<Arrived>>();
+        let rx_thread = std::thread::spawn(move || {
+            let mut receiver = receiver;
+            let mut collected: Vec<Arrived> = Vec::new();
+            let mut headers_seen = 0usize;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while headers_seen < n_sessions && std::time::Instant::now() < deadline {
+                for ev in receiver.poll().unwrap() {
+                    if let Arrived::Header(_) = ev {
+                        headers_seen += 1;
+                    }
+                    collected.push(ev);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // drain straggler pages of the last session
+            let drain_until = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let before = collected.len();
+                for ev in receiver.poll().unwrap() {
+                    collected.push(ev);
+                }
+                if collected.len() == before && std::time::Instant::now() >= drain_until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done_tx.send(collected).unwrap();
+        });
+
+        for t in &reference {
+            sender.send_header(&header_from_session(t, 4, 0)).unwrap();
+            sender.send_pages(session_to_pages(t, 4)).unwrap();
+            sender.flush().unwrap();
+        }
+
+        let collected = done_rx
+            .recv_timeout(Duration::from_secs(90))
+            .expect("receiver thread finished");
+        rx_thread.join().unwrap();
+
+        // Reassemble per-session from the arrival stream. The tracker
+        // applies flushes strictly in seq order, so sessions must appear
+        // in flush order 0..N — asserting that IS the ordering gate.
+        let mut stream: std::collections::VecDeque<Arrived> = collected.into();
+        let mut sessions = Vec::new();
+        while let Some(ev) = stream.pop_front() {
+            if let Arrived::Header(h) = ev {
+                let mut asm = PageAssembler::new(h);
+                loop {
+                    match stream.front() {
+                        Some(Arrived::Page(_)) => {
+                            if let Some(Arrived::Page(p)) = stream.pop_front() {
+                                assert!(asm.insert(p).unwrap());
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                sessions.push(asm.into_session().unwrap());
+            }
+        }
+        assert_eq!(sessions.len(), n_sessions);
+        for (i, (got, want)) in sessions.iter().zip(reference.iter()).enumerate() {
+            assert_eq!(got.position, want.position, "session {i} position");
+            assert_eq!(got.seed, want.seed, "session {i} seed");
+            assert_eq!(got.last_logits, want.last_logits, "session {i} logits");
+            for layer in 0..want.cache.num_layers {
+                assert_eq!(
+                    got.cache.k_data[layer], want.cache.k_data[layer],
+                    "session {i} layer {layer} K bytes must be bit-exact"
+                );
+                assert_eq!(
+                    got.cache.v_data[layer], want.cache.v_data[layer],
+                    "session {i} layer {layer} V bytes must be bit-exact"
+                );
+            }
+        }
+        sessions
     }
 
     #[test]
@@ -1312,5 +1762,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Round 11: DRAM→VRAM — the receiver's arrival arena is a cuda-oxide
+    /// device allocation announced as `MemType::Vram`; the DEFAULT DRAM
+    /// sender Writes host→device through UCX-CUDA into it. The ack word
+    /// lives in the receiver's separate DRAM registration (the sender's
+    /// ack Reads stay Dram), and the receiver parses each notified slot
+    /// after a D2H copy. Multiple back-to-back flushes exercise the
+    /// double-buffered slots + seq/ack backpressure with the SPLIT ack
+    /// region. Every hydrated session must equal the reference
+    /// byte-for-byte.
+    #[cfg(feature = "nixl-vram")]
+    #[test]
+    #[ignore = "needs a CUDA GPU + UCX built with CUDA: TEMPURA_NIXL_TESTS=1 NIXL_PREFIX=... NIXL_PLUGIN_DIR=... LD_LIBRARY_PATH=..."]
+    fn nixl_dram_to_vram_roundtrip() {
+        if !nixl_enabled() {
+            return;
+        }
+        const N_SESSIONS: usize = 4;
+        let exchange = MdExchange::shared();
+        let receiver = NixlReceiver::new_vram("tempura_rx_d2v", &exchange, arena_capacity())
+            .expect("VRAM arrival arena registers");
+        let sender = NixlSender::new("tempura_tx_d2v", "tempura_rx_d2v", &exchange).unwrap();
+        drive_nixl_roundtrip(receiver, sender, N_SESSIONS);
+    }
+
+    /// Round 11 bonus: VRAM→VRAM — the full GPU-to-GPU same-host shape
+    /// (VRAM-staged sender Writing into a VRAM arrival arena; both
+    /// directions of the UCX-CUDA device path in one pairing).
+    #[cfg(feature = "nixl-vram")]
+    #[test]
+    #[ignore = "needs a CUDA GPU + UCX built with CUDA: TEMPURA_NIXL_TESTS=1 NIXL_PREFIX=... NIXL_PLUGIN_DIR=... LD_LIBRARY_PATH=..."]
+    fn nixl_vram_to_vram_roundtrip() {
+        if !nixl_enabled() {
+            return;
+        }
+        const N_SESSIONS: usize = 4;
+        let exchange = MdExchange::shared();
+        let receiver = NixlReceiver::new_vram("tempura_rx_v2v", &exchange, arena_capacity())
+            .expect("VRAM arrival arena registers");
+        let sender = NixlSender::new_with_staging(
+            "tempura_tx_v2v",
+            "tempura_rx_v2v",
+            &exchange,
+            StagingMem::Vram,
+        )
+        .unwrap();
+        drive_nixl_roundtrip(receiver, sender, N_SESSIONS);
     }
 }
