@@ -4613,12 +4613,20 @@ impl CutileGpuModel {
                     let e0g = format!("{p}.mlp.experts.0.gate_proj.weight");
                     let Some(e_inter_l) = out_cols(&e0g, h) else {
                         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
-                            let mlp: Vec<String> = qw
-                                .tensor_names()
+                            let mut mlp: Vec<String> = Vec::new();
+                            for n in qw
+                                .typed_tensor_names()
                                 .into_iter()
-                                .filter(|n| n.starts_with(&format!("{p}.mlp.")))
-                                .take(6)
-                                .collect();
+                                .chain(qw.f32_tensor_names())
+                                .chain(qw.mmap_q4k_names())
+                                .chain(qw.mmap_q6k_names())
+                            {
+                                if n.starts_with(&format!("{p}.mlp.")) {
+                                    mlp.push(n);
+                                }
+                            }
+                            mlp.sort();
+                            mlp.truncate(6);
                             eprintln!("[q4-gpu] moe blob SKIP layer {layer}: mlp={mlp:?}");
                         }
                         continue;
