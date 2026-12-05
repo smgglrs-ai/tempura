@@ -96,6 +96,15 @@ jobs:
                   "the 4096 unwind cap). Verified cover: "
                   "paged_assembler_absorbs_any_arrival_order_fixed_dims. "
                   "docs/status UPDATE 5.",
+              "page_roundtrip_arbitrary":
+                  "NOT VERIFIED both regimes: with #[kani::unwind(12)] symex "
+                  "completes (31 s) but CBMC reproducibly OOMs in "
+                  "propositional reduction; without the attribute CBMC "
+                  "segfaults (139) in unbounded unwinding (from_bytes' "
+                  "symbolic-length collect loops). Symmetric codec "
+                  "coverage: the proptest battery + "
+                  "header_roundtrip_arbitrary (SUCCESSFUL). "
+                  "docs/status UPDATE 4/5.",
           }
 
           names = []
