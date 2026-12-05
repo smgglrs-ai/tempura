@@ -26063,6 +26063,12 @@ impl CutileGpuModel {
         let merged = down_n == lr + hc;
         let n_lo = if merged { lr + hc } else { lr };
         let lo_inject = self.q4_gemm_m1(rs, &xn, hc_dim, down_name, SLOT_Q4_RES);
+        if std::env::var("TEMPURA_Q4_RES_CMP").is_ok() {
+            eprintln!(
+                "[QR] mix {down_name}: down_n={down_n} n_lo={n_lo} lo_inject.size={}",
+                lo_inject.size()
+            );
+        }
         let lo = rs
             .q
             .lo_silu(stream, &lo_inject, m, lr, hc, n_lo)
