@@ -172,7 +172,10 @@ struct Inner {
 pub struct StaticPool {
     inner: Arc<Inner>,
     n_workers: usize,
-    _threads: Vec<JoinHandle<()>>,
+    /// Worker handles, kept for dead-worker detection in the dispatch wait
+    /// loops (a panicked worker never acks; without the check the dispatcher
+    /// spins forever -- the 2026-12-05 qwen4 ppl zombie).
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl StaticPool {
@@ -214,13 +217,25 @@ impl StaticPool {
         Self {
             inner,
             n_workers,
-            _threads: threads,
+            threads,
         }
     }
 
     /// Number of worker threads (excluding the calling thread).
     pub fn n_threads(&self) -> usize {
         self.n_workers
+    }
+
+    /// Fail fast when worker `k` died (a panic inside a pool job) instead of
+    /// spinning forever on its missing ack.  `JoinHandle::is_finished` is
+    /// true only after the thread has terminated.
+    fn check_dead_worker(&self, k: usize, gen: u64) {
+        if self.threads[k].is_finished() {
+            panic!(
+                "staticpar worker {k} died (panic in a pool job) -- generation \
+                 {gen} can never complete; aborting instead of spinning"
+            );
+        }
     }
 
     /// Run `f(start, end)` for each static partition of `0..n`.
@@ -254,6 +269,10 @@ impl StaticPool {
         if nodes.is_empty() {
             return;
         }
+        // Same single-caller contract as run_raw: fn_ptr/ctx/ranges are
+        // shared state.  (This lock was missing -- a concurrent run_raw
+        // caller could tear the graph dispatch state.)
+        let _call_guard = self.inner.call_mutex.lock().unwrap();
         if self.n_workers == 0 {
             // Single-threaded: run sequentially, no barriers needed.
             for node in nodes {
@@ -335,6 +354,7 @@ impl StaticPool {
                         std::hint::spin_loop();
                     } else {
                         std::thread::yield_now();
+                        self.check_dead_worker(k, new_gen);
                     }
                     continue 'gwait;
                 }
@@ -431,6 +451,7 @@ impl StaticPool {
                         std::hint::spin_loop();
                     } else {
                         std::thread::yield_now();
+                        self.check_dead_worker(k, new_gen);
                     }
                     continue 'wait;
                 }
@@ -460,7 +481,7 @@ impl Drop for StaticPool {
             *gen = new_gen;
             self.inner.condvar.notify_all();
         }
-        // _threads drops here, joining all worker threads.
+        // self.threads drops here, joining all worker threads.
     }
 }
 
@@ -643,7 +664,7 @@ mod tests {
         let pool = StaticPool {
             inner,
             n_workers: 4,
-            _threads: {
+            threads: {
                 let mut threads = Vec::with_capacity(4);
                 // We can't easily test the internal pool here; just verify the
                 // default new() path with env override compiles and runs.
