@@ -27061,6 +27061,12 @@ impl CutileGpuModel {
         let mut dn_gi = 0usize;
         let mut attn_idx = 0usize;
         let exec = crate::qwen4::Q4Exec { gpu: Some(self) };
+        // TEMPURA_Q4_RES_CMP=1: per-stage norm ladder (compare against
+        // the CPU reference's TEMPURA_Q4_TD dumps).
+        let cmp_dbg = std::env::var("TEMPURA_Q4_RES_CMP").is_ok();
+        let norm2 = |v: &[f32]| -> f64 {
+            v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt()
+        };
 
         for layer in 0..trunk {
             let prefix = format!("model.layers.{layer}");
@@ -27112,13 +27118,23 @@ impl CutileGpuModel {
             let block: Arc<Tensor<f32>> = match layer_kinds[layer] {
                 crate::config::LayerKind::DeltaNet => {
                     let b = self.gdn_sublayer_qwen4_gpu(rs, session, layer, dn_gi, &cur, m);
+                    if cmp_dbg {
+                        let h_ = self.download_device_tensor(&cur);
+                        let b_ = self.download_device_tensor(&b);
+                        eprintln!(
+                            "[QR] L{layer} gdn cur n={:.6} b={:.6}",
+                            norm2(&h_),
+                            norm2(&b_)
+                        );
+                    }
                     dn_gi += 1;
                     b
                 }
                 crate::config::LayerKind::Attention => {
-                    // host bridge (stage A): the CPU QSA reference with
-                    // bridged projection GEMMs.
                     let cur_host = self.download_device_tensor(&cur);
+                    if cmp_dbg {
+                        eprintln!("[QR] L{layer} qsa cur n={:.6}", norm2(&cur_host));
+                    }
                     let mut block_host = vec![0.0f32; h];
                     crate::qwen4::qsa_sublayer(
                         &exec,
@@ -27161,6 +27177,10 @@ impl CutileGpuModel {
                 .hc_combine(stream, res_t, &block, &inj_a, m, h, hc, n_lo_a, lr)
                 .expect("forward_qwen4_res: hc_combine (attn) failed");
             res_arc = Arc::new(res_t);
+            if cmp_dbg {
+                let r_ = self.download_device_tensor(&res_arc);
+                eprintln!("[QR] L{layer} post-attn-combine res n={:.6}", norm2(&r_));
+            }
             rs.q.ret_arc(cur);
             if let Ok(t) = Arc::try_unwrap(block) {
                 if t.size() == h {
@@ -27183,6 +27203,15 @@ impl CutileGpuModel {
             );
             let block_t = self.moe_ffn_gpu_m1(rs, qw, cfg, &fcur, layer);
             let block = Arc::new(block_t);
+            if cmp_dbg {
+                let f_ = self.download_device_tensor(&fcur);
+                let b_ = self.download_device_tensor(&block);
+                eprintln!(
+                    "[QR] L{layer} ffn fcur n={:.6} block n={:.6}",
+                    norm2(&f_),
+                    norm2(&b_)
+                );
+            }
             let res_t = Arc::try_unwrap(res_arc)
                 .expect("forward_qwen4_res: res Arc uniquely owned (ffn)");
             let res_t = rs
