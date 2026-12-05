@@ -14612,6 +14612,15 @@ mod tests {
         wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 17));
         let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
 
+        // Per-expert bisect arm FIRST (the reference before the grouped
+        // arm touches any persistent state): blob views in the maps.
+        gpu.set_qwen4_moe_grouped(false);
+        let mut s_p = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_p, &prompt);
+        let per_next = wrapper.forward(&mut s_p, &[5]);
+        gpu.set_qwen4_moe_grouped(true);
+        assert!(per_next.iter().all(|v| v.is_finite()));
+
         // Grouped arm (default): prefill is per-expert (m>1), the decode
         // continuation takes the blobs.
         let mut s_g = InferenceSession::new(&cfg, TraceLevel::Off, 1);
@@ -14634,14 +14643,6 @@ mod tests {
         let _ = wrapper.forward(&mut s_g2, &prompt);
         let grouped_next2 = wrapper.forward(&mut s_g2, &[5]);
         assert_eq!(grouped_next, grouped_next2, "grouped arm not deterministic");
-
-        // Per-expert bisect arm on the SAME weights (blob views).
-        gpu.set_qwen4_moe_grouped(false);
-        let mut s_p = InferenceSession::new(&cfg, TraceLevel::Off, 1);
-        let _ = wrapper.forward(&mut s_p, &prompt);
-        let per_next = wrapper.forward(&mut s_p, &[5]);
-        gpu.set_qwen4_moe_grouped(true);
-        assert!(per_next.iter().all(|v| v.is_finite()));
 
         let max_arm = grouped_next
             .iter()
