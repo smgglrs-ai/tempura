@@ -14646,7 +14646,15 @@ mod tests {
             .zip(per_next.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        eprintln!("[q4-moe-test] grouped-vs-per-expert max |diff| = {max_arm:.3e}");
+        let per_cpu = per_next
+            .iter()
+            .zip(cpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[q4-moe-test] grouped-vs-per-expert max |diff| = {max_arm:.3e}, \
+             per-expert-vs-cpu = {per_cpu:.3e}"
+        );
         assert!(
             max_arm <= 1e-3,
             "grouped MoE arm diverges from per-expert: {max_arm:.3e}"
