@@ -57,6 +57,10 @@ pub mod kernels {
     /// Low-rank mixer epilogue: lo = silu(lo_inject[..lr] * inv_hc).
     /// `src` is the merged [m, n_lo] down_inject output (or the plain
     /// [m, lr] head-mixer down with n_lo == lr). Grid: m programs.
+    /// m == 1 ONLY on the merged form (the host wrapper asserts): the
+    /// [LR]-block partition cannot express non-aligned row starts
+    /// (n_lo = lr + hc is not a multiple of lr in general); prefill
+    /// keeps the host-bridged forward (stage-A scope is the decode).
     #[cutile::entry()]
     pub fn q4_hc_lo_silu<const LR: i32>(
         out: &mut Tensor<f32, { [LR] }>,
@@ -74,12 +78,13 @@ pub mod kernels {
 
     /// HC mix epilogue: mixed[t] = (sum_s xn[t,s] * sigmoid(gate[t,s]))
     /// * inv_hc. Stream sum in ascending s (the CPU order). Grid: m.
+    /// NOTE: partition loads are BLOCK indices -- (t, s) rows are
+    /// H-aligned blocks, so stream s of token t is block t*HC + s.
     #[cutile::entry()]
     pub fn q4_hc_mix<const H: i32, const HC: i32>(
         out: &mut Tensor<f32, { [H] }>,
         xn: &Tensor<f32, { [-1] }>,
         gate: &Tensor<f32, { [-1] }>,
-        hc_dim: i32,
         inv_hc: f32,
     ) {
         let pid = program_id(0);
@@ -88,8 +93,8 @@ pub mod kernels {
         let mut acc: Tile<f32, { [H] }> = constant(0.0_f32, shape![H]);
         let mut s: i32 = 0;
         while s < HC {
-            let xn_s: Tile<f32, { [H] }> = xn.partition(shape![H]).load([pid * hc_dim + s * H]);
-            let g_s: Tile<f32, { [H] }> = gate.partition(shape![H]).load([pid * hc_dim + s * H]);
+            let xn_s: Tile<f32, { [H] }> = xn.partition(shape![H]).load([pid * HC + s]);
+            let g_s: Tile<f32, { [H] }> = gate.partition(shape![H]).load([pid * HC + s]);
             let sig: Tile<f32, { [H] }> = one / (one + exp(g_s * neg));
             acc = acc + xn_s * sig;
             s = s + 1;
@@ -231,6 +236,9 @@ impl CutileQwen4 {
         if src.size() < m * n_lo {
             return Err(KernelError::DimensionMismatch { expected: m * n_lo, got: src.size() });
         }
+        if n_lo != lr {
+            assert_eq!(m, 1, "q4_hc_lo_silu: merged down_inject rows are m=1 only (stage A)");
+        }
         let out = self.take_buf(stream, n)?;
         let srcf: Arc<Tensor<f32>> = src.reshape(&[m * n_lo]).map_err(err)?.into();
         let (out_p, _, _, _) = unsafe {
@@ -269,12 +277,11 @@ impl CutileQwen4 {
         let out = self.take_buf(stream, n)?;
         let xnf: Arc<Tensor<f32>> = xn.reshape(&[m * hc_dim]).map_err(err)?.into();
         let gf: Arc<Tensor<f32>> = gate.reshape(&[m * hc_dim]).map_err(err)?.into();
-        let (out_p, _, _, _, _) = unsafe {
+        let (out_p, _, _, _) = unsafe {
             kernels::q4_hc_mix(
                 out.partition([h]),
                 xnf.clone(),
                 gf.clone(),
-                hc_dim as i32,
                 1.0 / hc as f32,
             )
             .generics(vec![h.to_string(), hc.to_string()])
@@ -454,10 +461,12 @@ mod tests {
     #[test]
     fn q4_hc_lo_silu_and_mix_match_cpu() {
         let (_d, stream) = dev_stream();
-        let (m, h, hc, lr) = (3usize, 64usize, 4usize, 16usize);
+        let (h, hc, lr) = (64usize, 4usize, 16usize);
+        // lo_silu, merged down_inject rows (m=1 -- the [LR]-block
+        // partition cannot express non-aligned row starts)
+        let m = 1usize;
         let n_lo = lr + hc;
         let src = rand_vec(m * n_lo, 21);
-        // lo_silu
         let mut lo_exp = vec![0.0f32; m * lr];
         for t in 0..m {
             for i in 0..lr {
@@ -476,7 +485,28 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max <= 1e-6, "lo_silu max diff {max:.3e}");
 
+        // lo_silu, plain head-mixer rows (n_lo == lr, any m)
+        let m = 3usize;
+        let src = rand_vec(m * lr, 21);
+        let mut lo_exp = vec![0.0f32; m * lr];
+        for t in 0..m {
+            for i in 0..lr {
+                lo_exp[t * lr + i] = silu(src[t * lr + i] * (1.0 / hc as f32));
+            }
+        }
+        let lo = q
+            .lo_silu(&stream, &up(&stream, &src), m, lr, hc, lr)
+            .unwrap();
+        let got = down(&stream, &lo);
+        let max = got
+            .iter()
+            .zip(&lo_exp)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-6, "lo_silu (plain) max diff {max:.3e}");
+
         // hc_mix
+        let m = 3usize;
         let xn = rand_vec(m * hc * h, 22);
         let gate = rand_vec(m * hc * h, 23);
         let mut mix_exp = vec![0.0f32; m * h];
