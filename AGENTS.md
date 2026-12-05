@@ -571,7 +571,17 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
    already overwrote; fixed structurally with the phase-3 re-arrival
    gate (skip a worker's second arrival at a gen it already began)
    + fail-fast on dead workers + run_graph_raw call_mutex. 32-chunk
-   ppl gate: see docs/status 2026-12-05d.
+   ppl gate (third launch, with the re-arrival gate): PASS — CPU 6.1209
+   / GPU 6.1553, ratio 1.0056 vs gate 1.10, 0 NaN, 35 s/chunk GPU;
+   the CAUSAL fix landed after: the phase-2 wait predicate was
+   `==` instead of `<=` — a worker parking between the dispatcher's
+   two-step gen publication (gen_atomic, then mutex gen) exited its
+   wait with a STALE gen, sent last_gen BACKWARD, and re-arrived at
+   already-processed generations (every LATE WORKER message, the
+   stress-test double-executions, and the open-gen re-arrivals that
+   read overwritten dispatch state = the torn-n crashes). Stress suite
+   now runs with ZERO canary/re-arrival messages. See docs/status
+   2026-12-05d.
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/

@@ -72,18 +72,43 @@ from the crashed 32-chunk gate).**
   loop re-sees a gen after last_gen was updated — remains underived;
   the fix is structural, not causal). staticpar 13/13 incl. both
   stress tests.
-- (5) OPEN ITEMS (recorded, priority order): (a) the staticpar
-  re-arrival TRIGGER (the gate makes it harmless; a causal derivation
-  or a deterministic reproducer remains open — the stress tests catch
-  it only ~1 run in 3 WITHOUT any phase-3 code present); (b) the ~40
-  ms/step server decode host overhead (104 vs 57-68 ms eval-class) —
+- (5) THE 32-CHUNK PPL GATE (the third launch, ca6a93c = re-arrival
+  gate + fail-fast): **PASS — tempura CPU ppl 6.1209 (0 NaN, 4357 s),
+  tempura GPU ppl 6.1553 (0 NaN, 1119 s = 35 s/chunk), GPU/CPU ratio
+  1.0056 vs gate 1.10, RC=0.** The re-arrival gate absorbed ~29,000
+  oscillation events during the run (~900/chunk — the `==`-predicate
+  bug fired constantly; only rare stragglers hit the torn-read window
+  that crashed the first two launches). HONEST TIMING: the CPU
+  reference arm is the wall (72.6 min vs 18.6 min GPU).
+- (6) THE CAUSAL FIX (883c72a, landed after the gate launched): the
+  phase-2 `wait_while` predicate was `*gen == last_gen` — but the
+  dispatcher publishes a generation in TWO steps (gen_atomic first,
+  mutex-guarded gen second), so a worker that saw gen_atomic = G in
+  phase 1 and parked before the mutex catch-up found *gen = G-1 <
+  last_gen = G: the predicate was FALSE, the wait returned immediately
+  with the STALE G-1, last_gen went BACKWARD, and the worker
+  re-arrived at generations it already processed (every LATE WORKER
+  message, every stress-test +1 double-execution, and the open-gen
+  re-arrivals that read overwritten dispatch state = the torn-n
+  crashes). Live confirmation: the re-arrival gate fired during the
+  gate run with exactly this signature (began gen G already, ack still
+  G-1, repeated). The predicate is now `*gen <= last_gen` — the
+  stress suite runs with ZERO LATE WORKER / RE-ARRIVAL messages
+  (was ~800/chunk). The gate/claims machinery stays as defense-in-
+  depth; staticpar 13/13.
+- (7) OPEN ITEMS (recorded, priority order): (a) the ~40 ms/step
+  server decode host overhead (104 vs 57-68 ms eval-class) —
   attribution experiment queued: one server run with
   TEMPURA_ENGINE_DEBUG_TICKS=1 splits forward-vs-host per tick;
-  (c) the device-resident forward (stage 3, the hybrid-resident
+  (b) the device-resident forward (stage 3, the hybrid-resident
   template: QSA/HC/PLE/GDN kernels on device — the ~crossings/step
-  structural fix); (d) the m=1 decode graph for qwen4; (e)
+  structural fix); (c) the m=1 decode graph for qwen4; (d)
   warmup_gemms for the qwen4 kernel specializations (first-request
-  ~44 s JIT cost).
+  ~44 s JIT cost); (e) the staticpar re-arrival trigger is now
+  CAUSALLY fixed, but the two crash launches' torn reads warrant a
+  compute-sanitizer pass over a CPU-arm ppl chunk once the sanitizer
+  supports the pool pattern (low priority — the predicate fix removes
+  the mechanism).
 
 
 **STATUS 2026-12-05c (branch `qwen4-srv`: the recorded follow-up LANDED —
