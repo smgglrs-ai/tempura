@@ -14412,7 +14412,7 @@ mod tests {
         cfg: &ModelConfig,
         seed: u64,
     ) -> crate::weights::QuantizedWeights {
-        use rand::Rng;
+        use rand::{Rng, SeedableRng};
         use tempura_kernels::ggml::GgmlType;
         let t = qwen4_random_weight_map(cfg, seed);
         let h = cfg.hidden_size;
