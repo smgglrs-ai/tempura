@@ -26330,24 +26330,18 @@ impl CutileGpuModel {
             .as_mut()
             .expect("q4_flush_session_gdn: session missing DeltaNet state");
         for (gi, g) in rs.gdn_geom.iter().enumerate() {
-            let st = sd.state[gi]
-                .as_ref()
-                .expect("q4_flush_session_gdn: state taken");
-            let host = st
-                .clone()
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("q4_flush_session_gdn: state download failed");
+            let st_arc = Arc::new(sd.state[gi].take().expect("q4_flush_session_gdn: state"));
+            let host = self.download_device_tensor(&st_arc);
+            sd.state[gi] = Some(
+                Arc::try_unwrap(st_arc).expect("q4_flush_session_gdn: state reclaim"),
+            );
             dns.state_mut(g.dn_idx).copy_from_slice(&host);
             let cur = sd.hist_cur[gi];
-            let hist = sd.hist[gi][cur]
-                .as_ref()
-                .expect("q4_flush_session_gdn: hist taken");
-            let host = hist
-                .clone()
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("q4_flush_session_gdn: hist download failed");
+            let hist_arc = Arc::new(sd.hist[gi][cur].take().expect("q4_flush_session_gdn: hist"));
+            let host = self.download_device_tensor(&hist_arc);
+            sd.hist[gi][cur] = Some(
+                Arc::try_unwrap(hist_arc).expect("q4_flush_session_gdn: hist reclaim"),
+            );
             dns.conv_state_mut(g.dn_idx).copy_from_slice(&host);
         }
         session.q4_gdn_dev_stale = true;
@@ -27024,8 +27018,11 @@ impl CutileGpuModel {
         // -- embedding: hc copies of the token row -----------------------
         let mut res_host = vec![0.0f32; hc_dim];
         qw.embed_token(token_ids[0], h, &mut res_host[..h]);
-        for s in 1..hc {
-            res_host[s * h..(s + 1) * h].copy_from_slice(&res_host[..h]);
+        {
+            let (first, rest) = res_host.split_at_mut(h);
+            for s in 1..hc {
+                rest[(s - 1) * h..s * h].copy_from_slice(first);
+            }
         }
 
         // -- PLE n-gram gather (host, before the layer loop) --------------
