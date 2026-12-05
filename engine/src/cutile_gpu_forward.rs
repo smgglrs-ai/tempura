@@ -26006,10 +26006,25 @@ impl CutileGpuModel {
         let pad = next_pow2(k_store.div_ceil(BK) * BK);
         let padded = self.q4_pad_operand(rs, a, valid_k, pad);
         let out = self.gemm_any_d2d_slot(&padded, name, 1, slot);
-        let len = out.size();
-        out.reshape(&[len])
-            .expect("q4_gemm_m1: output flatten")
+        // The slot paths return CAPACITY-sized buffers (the pool grows
+        // to the largest n -- lm_head's vocab on qwen4); every consumer
+        // partitions by exact size, so clamp to an exact-width view
+        // (stream-ordered alias; the pool reuses the backing store).
+        let n_valid = self.q4_weight_n(name).unwrap();
+        let out: Arc<Tensor<f32>> = if out.size() == n_valid {
+            out
+        } else {
+            unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out.device_pointer().cu_deviceptr(),
+                    out.context().clone(),
+                    vec![n_valid],
+                    vec![1],
+                )
+            }
             .into()
+        };
+        out
     }
 
     /// One HC mixer on the device (the `hc_mix` CPU reference): grouped
