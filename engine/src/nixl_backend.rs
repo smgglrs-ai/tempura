@@ -106,6 +106,192 @@ impl NixlDescriptor for DramBuffer {
         0
     }
 }
+
+/// Where the sender stages each flush's framed stream before the NIXL
+/// Write (round 10). `Dram` is the default (the round 1-9 path); `Vram`
+/// stages through a cuda-oxide device allocation so the Write exercises
+/// the UCX-CUDA device-to-host path (GPUDirect-class byte movement on a
+/// single GPU). MEMORY-TYPE PLUMBING ONLY: the framed bytes, the slot
+/// layout, and the seq/ack protocol are identical — `net_transfer`
+/// semantics are untouched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StagingMem {
+    Dram,
+    Vram,
+}
+
+/// Owned VRAM buffer registered with a NIXL agent as `MemType::Vram`
+/// (feature `nixl-vram`). The device allocation is owned by cuda-core's
+/// `DeviceBuffer` (Drop frees it); the CUDA context/stream are retained
+/// so registration and the UCX-CUDA copy see a live primary context.
+#[cfg(feature = "nixl-vram")]
+pub struct VramBuffer {
+    buf: cuda_core::DeviceBuffer<u8>,
+    stream: std::sync::Arc<cuda_core::Stream>,
+    handle: Option<nixl_sys::RegistrationHandle>,
+}
+
+#[cfg(feature = "nixl-vram")]
+impl VramBuffer {
+    /// Copy `bytes` into a fresh device allocation on device 0. The H2D
+    /// copy is synchronized before returning (NIXL/UCX reads the staging
+    /// on its own timeline).
+    pub fn from_host(bytes: &[u8]) -> Result<Self, TransferError> {
+        let device = cuda_core::Device::new(0)
+            .map_err(|e| TransferError::Backend(format!("cuda device: {e}")))?;
+        let ctx = device
+            .primary_context()
+            .map_err(|e| TransferError::Backend(format!("cuda context: {e}")))?;
+        let stream = ctx
+            .new_stream()
+            .map_err(|e| TransferError::Backend(format!("cuda stream: {e}")))?;
+        let buf = cuda_core::DeviceBuffer::<u8>::from_host(&stream, bytes)
+            .map_err(|e| TransferError::Backend(format!("cuda H2D: {e}")))?;
+        Ok(Self {
+            buf,
+            stream,
+            handle: None,
+        })
+    }
+
+    fn register_with(&mut self, agent: &Agent) -> Result<(), TransferError> {
+        let handle = agent
+            .register_memory(self, None)
+            .map_err(|e| TransferError::Backend(e.to_string()))?;
+        self.handle = Some(handle);
+        Ok(())
+    }
+
+    /// Read the device bytes back (verification only).
+    pub fn read_back(&self) -> Result<Vec<u8>, TransferError> {
+        self.buf
+            .to_host_vec(&self.stream)
+            .map_err(|e| TransferError::Backend(format!("cuda D2H: {e}")))
+    }
+
+    /// The device pointer as a plain integer (diagnostics/tests).
+    pub fn device_ptr(&self) -> usize {
+        self.buf.cu_deviceptr() as usize
+    }
+}
+
+#[cfg(feature = "nixl-vram")]
+impl std::fmt::Debug for VramBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VramBuffer")
+            .field("ptr", &self.device_ptr())
+            .field("len", &self.buf.len())
+            .finish()
+    }
+}
+
+// safety: the device allocation is alive for as long as `self`; the
+// pointer is a device address handed to the NIXL C API, never
+// dereferenced on the host.
+#[cfg(feature = "nixl-vram")]
+impl nixl_sys::MemoryRegion for VramBuffer {
+    fn size(&self) -> usize {
+        self.buf.len()
+    }
+
+    unsafe fn as_ptr(&self) -> *const u8 {
+        self.buf.cu_deviceptr() as usize as *const u8
+    }
+}
+
+#[cfg(feature = "nixl-vram")]
+impl NixlDescriptor for VramBuffer {
+    fn mem_type(&self) -> MemType {
+        MemType::Vram
+    }
+
+    fn device_id(&self) -> u64 {
+        0
+    }
+}
+
+/// One flush's staging buffer, in either memory type. Same framed bytes
+/// either way; only the NIXL descriptor's memory type (and the UCX
+/// transport that moves it) differs.
+enum StagingBuffer {
+    Dram(DramBuffer),
+    #[cfg(feature = "nixl-vram")]
+    Vram(VramBuffer),
+}
+
+impl std::fmt::Debug for StagingBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dram(b) => f.debug_tuple("Dram").field(b).finish(),
+            #[cfg(feature = "nixl-vram")]
+            Self::Vram(b) => f.debug_tuple("Vram").field(b).finish(),
+        }
+    }
+}
+
+impl StagingBuffer {
+    fn new(kind: StagingMem, stream: Vec<u8>) -> Result<Self, TransferError> {
+        match kind {
+            StagingMem::Dram => Ok(Self::Dram(DramBuffer::new(stream))),
+            #[cfg(feature = "nixl-vram")]
+            StagingMem::Vram => Ok(Self::Vram(VramBuffer::from_host(&stream)?)),
+            #[cfg(not(feature = "nixl-vram"))]
+            StagingMem::Vram => Err(TransferError::Backend(
+                "VRAM staging requires the nixl-vram feature (cuda-core)".into(),
+            )),
+        }
+    }
+
+    fn register_with(&mut self, agent: &Agent) -> Result<(), TransferError> {
+        match self {
+            Self::Dram(b) => b.register_with(agent),
+            #[cfg(feature = "nixl-vram")]
+            Self::Vram(b) => b.register_with(agent),
+        }
+    }
+
+    fn mem_type(&self) -> MemType {
+        match self {
+            Self::Dram(_) => MemType::Dram,
+            #[cfg(feature = "nixl-vram")]
+            Self::Vram(_) => MemType::Vram,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Dram(b) => b.data.len(),
+            #[cfg(feature = "nixl-vram")]
+            Self::Vram(b) => b.buf.len(),
+        }
+    }
+}
+
+impl nixl_sys::MemoryRegion for StagingBuffer {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    // safety: the Dram arm is a plain host pointer; the Vram arm is a
+    // device address consumed by the NIXL C API only
+    unsafe fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Dram(b) => b.data.as_ptr(),
+            #[cfg(feature = "nixl-vram")]
+            Self::Vram(b) => b.buf.cu_deviceptr() as usize as *const u8,
+        }
+    }
+}
+
+impl NixlDescriptor for StagingBuffer {
+    fn mem_type(&self) -> MemType {
+        StagingBuffer::mem_type(self)
+    }
+
+    fn device_id(&self) -> u64 {
+        0
+    }
+}
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -575,6 +761,10 @@ pub struct NixlSender {
     ack_seq: u64,
     /// Registered 8-byte destination for ack-word NIXL Reads.
     ack_buf: DramBuffer,
+    /// Where each flush's stream is staged before the NIXL Write
+    /// (round 10: VRAM staging rides the UCX-CUDA path). The ack read
+    /// is ALWAYS Dram — the receiver's arena and ack word stay in DRAM.
+    staging: StagingMem,
 }
 
 fn ack_timeout() -> Duration {
@@ -587,6 +777,27 @@ fn ack_timeout() -> Duration {
 
 impl NixlSender {
     pub fn new(name: &str, receiver_name: &str, exchange: &MdExchange) -> Result<Self, TransferError> {
+        Self::new_with_staging(name, receiver_name, exchange, StagingMem::Dram)
+    }
+
+    /// Round 10: build the sender with a chosen staging memory type.
+    /// `StagingMem::Vram` stages each flush's stream in a cuda-oxide
+    /// device allocation (requires the `nixl-vram` feature and a CUDA
+    /// device); the receiver side is UNCHANGED (its arena and ack word
+    /// stay in DRAM, the NIXL Write moves device→host through UCX-CUDA).
+    #[allow(unused_variables)]
+    pub fn new_with_staging(
+        name: &str,
+        receiver_name: &str,
+        exchange: &MdExchange,
+        staging: StagingMem,
+    ) -> Result<Self, TransferError> {
+        #[cfg(not(feature = "nixl-vram"))]
+        if staging == StagingMem::Vram {
+            return Err(TransferError::Backend(
+                "VRAM staging requires the nixl-vram feature (cuda-core)".into(),
+            ));
+        }
         let agent = Agent::new(name).map_err(|e| TransferError::Backend(e.to_string()))?;
         let (_mems, params) = agent
             .get_plugin_params(&backend_name())
@@ -608,6 +819,7 @@ impl NixlSender {
             next_seq: 0,
             ack_seq: 0,
             ack_buf,
+            staging,
         })
     }
 
@@ -730,10 +942,10 @@ impl NixlSender {
         let slot = ((seq - 1) % 2) as usize;
         let dst = self.remote_addr + slot * slot_bytes;
 
-        let mut local = DramBuffer::new(stream);
+        let mut local = StagingBuffer::new(self.staging, stream)?;
         local.register_with(&self.agent)?;
 
-        let mut local_dlist = XferDescList::new(MemType::Dram)
+        let mut local_dlist = XferDescList::new(local.mem_type())
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         local_dlist
             .add_storage_desc(&local)
@@ -997,6 +1209,93 @@ mod tests {
                 sessions.push(asm.into_session().unwrap());
             }
         }
+    }
+
+    /// Round 10: VRAM→DRAM — the sender stages each flush's framed stream
+    /// in a cuda-oxide device allocation (MemType::Vram) and the NIXL
+    /// Write moves it device→host through UCX-CUDA into the UNCHANGED
+    /// DRAM receiver arena. Multiple flushes exercise the double-buffered
+    /// slots + seq/ack backpressure with VRAM staging on the sender side.
+    /// Bit-exactness: every hydrated session must equal the reference
+    /// byte-for-byte (the framed stream is identical to the DRAM path's).
+    #[cfg(feature = "nixl-vram")]
+    #[test]
+    #[ignore = "needs a CUDA GPU + UCX built with CUDA: TEMPURA_NIXL_TESTS=1 NIXL_PREFIX=... NIXL_PLUGIN_DIR=... LD_LIBRARY_PATH=..."]
+    fn nixl_vram_to_dram_roundtrip() {
+        if !nixl_enabled() {
+            return;
+        }
+        const N_SESSIONS: usize = 4;
+        let exchange = MdExchange::shared();
+        let receiver = NixlReceiver::new("tempura_rx_vram", &exchange).unwrap();
+        let mut sender = NixlSender::new_with_staging(
+            "tempura_tx_vram",
+            "tempura_rx_vram",
+            &exchange,
+            StagingMem::Vram,
+        )
+        .unwrap();
+
+        let reference: Vec<_> = (0..N_SESSIONS).map(demo_transfer).collect();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<Arrived>>();
+        let rx_thread = std::thread::spawn(move || {
+            let mut receiver = receiver;
+            let mut collected: Vec<Arrived> = Vec::new();
+            let mut headers_seen = 0usize;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while headers_seen < N_SESSIONS && std::time::Instant::now() < deadline {
+                for ev in receiver.poll().unwrap() {
+                    if let Arrived::Header(_) = ev {
+                        headers_seen += 1;
+                    }
+                    collected.push(ev);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let drain_until = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let before = collected.len();
+                for ev in receiver.poll().unwrap() {
+                    collected.push(ev);
+                }
+                if collected.len() == before && std::time::Instant::now() >= drain_until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done_tx.send(collected).unwrap();
+        });
+
+        for t in &reference {
+            sender.send_header(&header_from_session(t, 4, 0)).unwrap();
+            sender.send_pages(session_to_pages(t, 4)).unwrap();
+            sender.flush().unwrap();
+        }
+
+        let collected = done_rx
+            .recv_timeout(Duration::from_secs(90))
+            .expect("receiver thread finished");
+        rx_thread.join().unwrap();
+
+        let mut stream: std::collections::VecDeque<Arrived> = collected.into();
+        let mut sessions = Vec::new();
+        while let Some(ev) = stream.pop_front() {
+            if let Arrived::Header(h) = ev {
+                let mut asm = PageAssembler::new(h);
+                loop {
+                    match stream.front() {
+                        Some(Arrived::Page(_)) => {
+                            if let Some(Arrived::Page(p)) = stream.pop_front() {
+                                assert!(asm.insert(p).unwrap());
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                sessions.push(asm.into_session().unwrap());
+            }
+        }
         assert_eq!(sessions.len(), N_SESSIONS);
         for (i, (got, want)) in sessions.iter().zip(reference.iter()).enumerate() {
             assert_eq!(got.position, want.position, "session {i} position");
@@ -1005,11 +1304,11 @@ mod tests {
             for layer in 0..want.cache.num_layers {
                 assert_eq!(
                     got.cache.k_data[layer], want.cache.k_data[layer],
-                    "session {i} layer {layer} K bytes"
+                    "session {i} layer {layer} K bytes (VRAM staging must be bit-exact)"
                 );
                 assert_eq!(
                     got.cache.v_data[layer], want.cache.v_data[layer],
-                    "session {i} layer {layer} V bytes"
+                    "session {i} layer {layer} V bytes (VRAM staging must be bit-exact)"
                 );
             }
         }

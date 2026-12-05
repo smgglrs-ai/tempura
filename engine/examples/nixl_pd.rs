@@ -15,8 +15,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tempura_engine::config::ModelConfig;
-use tempura_engine::disaggregated::{DecodeWorker, LocalDecodeWorker, LocalPrefillWorker,
-    PrefillWorker};
+use tempura_engine::disaggregated::{
+    DecodeWorker, LocalDecodeWorker, LocalPrefillWorker, PrefillWorker,
+};
 use tempura_engine::loader::WeightLoader;
 use tempura_engine::model::TransformerModel;
 use tempura_engine::net_transfer::{
@@ -44,9 +45,8 @@ impl DeterministicWeightLoader {
         let inter = config.intermediate_size;
 
         let mut tensors = HashMap::new();
-        let mut rand_vec = |size: usize| -> Vec<f32> {
-            (0..size).map(|_| rng.random_range(-0.1..0.1)).collect()
-        };
+        let mut rand_vec =
+            |size: usize| -> Vec<f32> { (0..size).map(|_| rng.random_range(-0.1..0.1)).collect() };
 
         tensors.insert("model.embed_tokens.weight".into(), rand_vec(v * h));
         tensors.insert("model.norm.weight".into(), vec![1.0; h]);
@@ -59,13 +59,31 @@ impl DeterministicWeightLoader {
                 format!("{prefix}.post_attention_layernorm.weight"),
                 vec![1.0; h],
             );
-            tensors.insert(format!("{prefix}.self_attn.q_proj.weight"), rand_vec(q_dim * h));
-            tensors.insert(format!("{prefix}.self_attn.k_proj.weight"), rand_vec(kv_dim * h));
-            tensors.insert(format!("{prefix}.self_attn.v_proj.weight"), rand_vec(kv_dim * h));
-            tensors.insert(format!("{prefix}.self_attn.o_proj.weight"), rand_vec(h * q_dim));
-            tensors.insert(format!("{prefix}.mlp.gate_proj.weight"), rand_vec(inter * h));
+            tensors.insert(
+                format!("{prefix}.self_attn.q_proj.weight"),
+                rand_vec(q_dim * h),
+            );
+            tensors.insert(
+                format!("{prefix}.self_attn.k_proj.weight"),
+                rand_vec(kv_dim * h),
+            );
+            tensors.insert(
+                format!("{prefix}.self_attn.v_proj.weight"),
+                rand_vec(kv_dim * h),
+            );
+            tensors.insert(
+                format!("{prefix}.self_attn.o_proj.weight"),
+                rand_vec(h * q_dim),
+            );
+            tensors.insert(
+                format!("{prefix}.mlp.gate_proj.weight"),
+                rand_vec(inter * h),
+            );
             tensors.insert(format!("{prefix}.mlp.up_proj.weight"), rand_vec(inter * h));
-            tensors.insert(format!("{prefix}.mlp.down_proj.weight"), rand_vec(h * inter));
+            tensors.insert(
+                format!("{prefix}.mlp.down_proj.weight"),
+                rand_vec(h * inter),
+            );
         }
 
         Self { tensors }
@@ -85,13 +103,18 @@ impl WeightLoader for DeterministicWeightLoader {
     }
 }
 
-fn build_model() -> (ModelConfig, std::sync::Arc<TransformerModel<
-    tempura_kernels::attention::CpuAttention,
-    tempura_kernels::rmsnorm::CpuRMSNorm,
-    tempura_kernels::rope::CpuRoPE,
-    tempura_kernels::matmul::CpuMatMul,
-    tempura_kernels::sampling::CpuSampler,
->>) {
+fn build_model() -> (
+    ModelConfig,
+    std::sync::Arc<
+        TransformerModel<
+            tempura_kernels::attention::CpuAttention,
+            tempura_kernels::rmsnorm::CpuRMSNorm,
+            tempura_kernels::rope::CpuRoPE,
+            tempura_kernels::matmul::CpuMatMul,
+            tempura_kernels::sampling::CpuSampler,
+        >,
+    >,
+) {
     let config = ModelConfig::tiny_test();
     let pipeline = KernelPipeline::cpu_verified();
     let mut model = TransformerModel::new(config.clone(), pipeline);
@@ -118,11 +141,11 @@ fn demo_guard(transfer: &SessionTransfer) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("local");
-    let dir = args.get(2).cloned().unwrap_or_else(|| "/tmp/opencode/pd-md".into());
-    let n_tokens: usize = args
-        .get(3)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
+    let dir = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| "/tmp/opencode/pd-md".into());
+    let n_tokens: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
     // optional 4th arg: host:port switches MdExchange from file-dir to TCP
     // (cross-host). decode BINDS it; prefill CONNECTS to it. Hostnames are
     // resolved (SocketAddr::parse rejects them).

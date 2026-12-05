@@ -20,9 +20,7 @@ use std::path::Path;
 
 use tempura_engine::config::ModelConfig;
 use tempura_engine::eval::{perplexity, PplOptions, PplResult};
-use tempura_engine::eval_pd::{
-    perplexity_pd, LoopbackWire, PagedLoopbackWire, PD_BLOCK_SIZE,
-};
+use tempura_engine::eval_pd::{perplexity_pd, LoopbackWire, PagedLoopbackWire, PD_BLOCK_SIZE};
 use tempura_engine::model::InferenceModel;
 use tempura_engine::model::TransformerModel;
 use tempura_engine::pipeline::KernelPipeline;
@@ -85,18 +83,19 @@ fn main() {
     println!("=== tempura PD perplexity gate (round 8) ===");
     println!("  Model:  {}", model_path.display());
     println!("  Corpus: {}", corpus_path.display());
-    println!("  n_ctx: {n_ctx}, max chunks: {:?}, arms: {arms:?}, tolerance: {tolerance}", max_chunks);
+    println!(
+        "  n_ctx: {n_ctx}, max chunks: {:?}, arms: {arms:?}, tolerance: {tolerance}",
+        max_chunks
+    );
 
     let t0 = std::time::Instant::now();
-    let loader =
-        tempura_engine::gguf_loader::GgufLoader::from_file_quantized(model_path)
-            .expect("failed to open GGUF file");
+    let loader = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(model_path)
+        .expect("failed to open GGUF file");
     let config: ModelConfig = loader.config.clone();
     let metadata = loader.metadata.clone();
     println!("  GGUF parsed in {:.1}s", t0.elapsed().as_secs_f32());
 
-    let tokenizer = Tokenizer::from_gguf_metadata(&metadata)
-        .expect("tokenizer extraction failed");
+    let tokenizer = Tokenizer::from_gguf_metadata(&metadata).expect("tokenizer extraction failed");
     let add_bos = metadata
         .get("tokenizer.ggml.add_bos_token")
         .and_then(|v| v.as_bool())
@@ -109,7 +108,9 @@ fn main() {
 
     let corpus = std::fs::read_to_string(corpus_path)
         .unwrap_or_else(|e| panic!("failed to read corpus: {e}"));
-    let tokens = tokenizer.encode(&corpus).expect("corpus tokenization failed");
+    let tokens = tokenizer
+        .encode(&corpus)
+        .expect("corpus tokenization failed");
     println!(
         "  Corpus: {} chars -> {} tokens ({} full chunks of {n_ctx})",
         corpus.len(),
@@ -132,11 +133,13 @@ fn main() {
     };
 
     println!("\n--- monolithic reference ---");
-    let mono = perplexity(&model, &config, &tokens, &opts)
-        .expect("corpus too short for one chunk");
+    let mono = perplexity(&model, &config, &tokens, &opts).expect("corpus too short for one chunk");
     report("monolithic", &mono);
     if mono.nan_steps != 0 {
-        println!("FAIL: monolithic path produced {} NaN steps", mono.nan_steps);
+        println!(
+            "FAIL: monolithic path produced {} NaN steps",
+            mono.nan_steps
+        );
         std::process::exit(1);
     }
 
@@ -146,23 +149,32 @@ fn main() {
         println!("\n--- PD arm: {arm} ---");
         let res = match arm.as_str() {
             "loopback" => {
-                let mut wire = LoopbackWire { block_size: PD_BLOCK_SIZE, adversarial: true };
-                perplexity_pd(&model, &config, &tokens, &opts, &mut |t, sid| wire.ship(t, sid))
+                let mut wire = LoopbackWire {
+                    block_size: PD_BLOCK_SIZE,
+                    adversarial: true,
+                };
+                perplexity_pd(&model, &config, &tokens, &opts, &mut |t, sid| {
+                    wire.ship(t, sid)
+                })
             }
             "paged" => {
                 let mut wire = PagedLoopbackWire::new(&config, PD_BLOCK_SIZE, true);
-                perplexity_pd(&model, &config, &tokens, &opts, &mut |t, sid| wire.ship(t, sid))
+                perplexity_pd(&model, &config, &tokens, &opts, &mut |t, sid| {
+                    wire.ship(t, sid)
+                })
             }
             #[cfg(feature = "nixl")]
             "nixl" => {
                 let mut wire = tempura_engine::eval_pd::NixlWire::new(&config, PD_BLOCK_SIZE)
                     .expect("nixl wire setup");
-                perplexity_pd(&model, &config, &tokens, &opts, &mut |t, sid| wire.ship(t, sid))
+                perplexity_pd(&model, &config, &tokens, &opts, &mut |t, sid| {
+                    wire.ship(t, sid)
+                })
             }
             #[cfg(feature = "nixl")]
             "nixlpaged" => {
-                let total_pages = config.num_attention_layers()
-                    * config.max_seq_len.div_ceil(PD_BLOCK_SIZE);
+                let total_pages =
+                    config.num_attention_layers() * config.max_seq_len.div_ceil(PD_BLOCK_SIZE);
                 let mut wire = tempura_engine::eval_pd::NixlPagedWire::new(
                     &config,
                     total_pages,
@@ -175,7 +187,9 @@ fn main() {
                 })
             }
             other => {
-                println!("  (unknown arm {other:?} — skipped; known: loopback,paged[,nixl,nixlpaged])");
+                println!(
+                    "  (unknown arm {other:?} — skipped; known: loopback,paged[,nixl,nixlpaged])"
+                );
                 continue;
             }
         }
@@ -204,6 +218,9 @@ fn main() {
         }
     }
 
-    println!("\n=== verdict: {} ===", if failures == 0 { "PASS" } else { "FAIL" });
+    println!(
+        "\n=== verdict: {} ===",
+        if failures == 0 { "PASS" } else { "FAIL" }
+    );
     std::process::exit(if failures == 0 { 0 } else { 1 });
 }

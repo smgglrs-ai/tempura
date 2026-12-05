@@ -11,6 +11,7 @@ cuda = ["tempura-kernels/cuda"]
 cutile = ["tempura-kernels/cutile", "dep:cutile", "dep:cuda-core"]
 oxide-gemv = ["tempura-kernels/oxide-gemv", "cutile"]
 nixl = ["dep:nixl-sys"]
+nixl-vram = ["nixl", "dep:cuda-core"]
 edge-metrics = []
 openmp = ["tempura-kernels/openmp"]
 
