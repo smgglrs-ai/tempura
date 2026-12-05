@@ -489,7 +489,112 @@ back-to-back, any number of times, one session (or more) per flush.
   is a single u64, so ack progress is only "applied through seq N"
   (sufficient — the tracker is the only consumer).
 
-**STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
+**UPDATE 7 (2026-12-05, branch `network-disagg`, round 7: COORDINATOR
+HARDENING — multi-session decode role, paged path, streaming SSE +
+chat. Three steps, three commits (66e08e0 / bc00ee9 / aea2421), nixl
+backend UNTOUCHED — the byte-mover and its v2 protocol carry over
+unchanged).**
+- **STEP 1 — MULTI-SESSION decode role (the single-in-flight assert is
+  GONE).** Session ids now ride the wire: `SessionHeader` gained
+  `session_id: u64` (wire format v2: 52-byte fixed prefix, session_id at
+  offset 40, logits length at 48 — `split_one_message` updated in
+  lockstep; every constructor/call-site updated; both ends always
+  rebuilt together in a gate, no cross-version wire compat is claimed).
+  `net_transfer::MultiSessionAssembler<A>` routes ONE shared arrival
+  stream — one sender, sessions flushed back-to-back, each flush exactly
+  one header followed by its pages, flush order guaranteed by the round-6
+  SeqTracker — into per-session assemblers keyed by the header's
+  session id (pages bind to the most recently announced session;
+  duplicate headers and orphan pages are protocol errors
+  `DuplicateSession`/`UnknownSession`; `retain_active` prunes sessions
+  whose waiter is gone so timed-out requests cannot leak half-hydrated
+  assemblers). Server shape (`server/src/pd.rs`): the decode role runs
+  a persistent HYDRATOR THREAD owning the ONE NixlReceiver bound to the
+  sidecar for the server's lifetime — mandatory, because
+  `MdExchange::Tcp`'s publish accepts exactly ONE connection, so a
+  per-request receiver (the round-5b shape) is incompatible with a
+  persistent sender; requests register a bounded waiter
+  (PD_MAX_SESSIONS=8, HTTP 503 past the cap — no more 409/assert), POST
+  the prefill trigger with their session id, and get the hydrated
+  transfer on a oneshot (HYDRATION_TIMEOUT 120 s → 504). The prefill
+  role keeps ONE persistent NixlSender (created lazily; the forward runs
+  per-request, only the ship serializes through the sender mutex).
+  Design consequence recorded: a FAILED flush now poisons the prefill
+  role's sender — MdExchange::Tcp cannot serve the receiver's metadata a
+  second time, so the prefill server must be restarted after a
+  mid-transfer failure (v2 backend limit, documented in pd.rs's header).
+  Gate: pd-server-equivalence.sh extended with CONCURRENCY (default 3)
+  concurrent decode-role clients, per-request text identity vs the
+  monolithic server — PASS (laptop, qwen2.5-0.5b).
+- **STEP 2 — PAGED PATH in the coordinator (the production p24 protocol
+  end to end).** The prefill role stages the prefilled session into a
+  real PagedKvCache (append_kv + advance, block size 4) and ships via
+  `header_from_paged` + `paged_to_pages`; the decode hydrator routes
+  into per-session `PagedPageAssembler`s — each landing block hydrates
+  straight into a fresh PagedKvCache, the block table is the absorption
+  point — and delivers `PagedSession::into_transfer()` to the waiter.
+  V1 SHAPE (recorded, do not paper over): the decode-side forward still
+  consumes the MATERIALIZED contiguous SessionTransfer (the CPU decode
+  worker is `InferenceSession`-shaped); paged-RESIDENT decode is the
+  follow-up. MultiSessionAssembler is now GENERIC over a
+  `SessionPageSink` trait (insert + hydrated), implemented by
+  PageAssembler and PagedPageAssembler — one routing implementation,
+  contiguous and paged twins; the contiguous specialization keeps the
+  plain `apply` convenience. Gate: pd-server-equivalence stays green
+  after the switch (single + concurrent, same models).
+- **STEP 3 — STREAMING SSE through the decode role + chat parity.**
+  `decode_from_transfer` is refactored into `decode_from_transfer_sink`
+  (the generate-replica loop with a per-emitted-token callback; the
+  non-streaming wrapper is unchanged and still pinned by the
+  generate-equivalence unit tests). stream:true runs the sink on a
+  blocking task forwarding tokens to an SSE pump; chunks carry
+  PREFIX-DELTA text (each chunk = the bytes the new token added to the
+  full-sequence decode of the generated prefix), so the concatenated
+  stream equals the non-streaming completion text EXACTLY — immune to
+  the per-token-decode multibyte/merge hazards the monolithic chat
+  streaming accepts. Shape matches the monolithic streaming mechanics
+  (axum Sse + keep-alive + `data: [DONE]`); OpenAI text_completion.chunk
+  objects for completions, ChatCompletionChunk for chat. Chat parity
+  was cheap once hydrate_session + stream_decode_sse factored out:
+  `chat_completions_pd` (non-streaming + streaming; n=1, no
+  tools/logprobs/guided — 501 otherwise) and the chat handler's blanket
+  501 is gone. Gate: pd-server-equivalence extended — streaming
+  completions, chat non-streaming, chat streaming, all text-identical
+  to the monolithic server.
+- **Verification.** Engine: 5 new unit tests (multi-session routing
+  back-to-back flushes, duplicate-header/orphan-page rejection,
+  retain_active pruning, a PAGED multi-session twin with per-session
+  allocator conservation, and the randomized interleave conservation
+  twin `multi_session_random_interleave_is_conservative` — 25 streams ×
+  random flush order × random in-flush page permutations). KANI
+  DECISION (per the UPDATE 5/6 lesson): NO new harness — the
+  multi-session routing sits ON TOP of PageAssembler/PagedPageAssembler
+  (the recorded CBMC grind class: symbolic-length Vec heap state dies in
+  propositional reduction); the session-id matching property is covered
+  by the randomized cargo-test twin, and header_roundtrip (now with
+  session_id, still VERIFICATION SUCCESSFUL in CI) pins the codec.
+  Server: 73/73 (nixl). Gates at the final tip aea2421: laptop —
+  pd-server-equivalence (single + 3 concurrent + streaming + chat +
+  chat streaming), pd-network-equivalence (tokens [178, 244, 27, 27,
+  93] unchanged), pd-network-multiflush ALL PASS; fishtank (fresh
+  netdisagg-ch worktree) — engine battery, ignored real-NIXL tests,
+  server battery, pd-server (gemma-3-1b), pd-network, pd-multiflush,
+  pd-podman [results appended below]. pd-crosshost NOT re-run (round
+  rule: only required when nixl_backend.rs changes — it did not; the
+  wire-format change is exercised end-to-end by every other gate and
+  crosshost uses the same net_transfer codecs).
+- **v-limits (current, do not paper over):** one sender per receiver
+  (single seq space) — the prefill role serializes handoffs; a failed
+  flush poisons the prefill sender (restart the role); decode
+  materializes the hydrated PagedSession to contiguous before decoding
+  (paged-resident decode open); concurrency cap 8 (prefill-side
+  serialization means a higher cap only deepens the queue); the hydrator
+  thread has no per-session error isolation beyond fail-and-clear (a
+  routing error fails ALL in-flight waiters and resets the assembler
+  set); no logprobs/tools/guided/n>1 on the pd path; CPU models only;
+  chat streaming emits no stream_options.include_usage usage chunk
+  (monolithic does).
+
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route
 (cargo-oxide-build inline verification: 186 bounds elided, no_data_race,

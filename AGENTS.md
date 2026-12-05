@@ -152,7 +152,13 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     PagedKvCache session's logical blocks and hydrate them into a fresh
     PagedKvCache with the BLOCK TABLE as the out-of-order absorption
     point — conservation `allocator.in_use() == arrived_pages`,
-    e2e-token-identical to the monolithic path), `nixl_backend.rs` (feature
+    e2e-token-identical to the monolithic path; MULTI-SESSION (2026-12-05,
+    round 7): the SessionHeader carries a `session_id` (52-byte wire
+    prefix) and `MultiSessionAssembler<A>` routes ONE shared arrival
+    stream (one sender, sessions flushed back-to-back, SeqTracker-gated
+    order) into per-session assemblers — generic over a `SessionPageSink`
+    trait so the contiguous and paged twins share the routing),
+    `nixl_backend.rs` (feature
     `nixl`: the NIXL/UCX byte-mover over `vendor/nixl-sys`; semantics
     live in net_transfer.rs above it — incl. `SeqTracker`, the round-6
     multi-flush sequencing/dedup tracker; the byte-mover's arena is
@@ -195,15 +201,28 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   API-key auth (`--api-key` / `TEMPURA_API_KEY`), per-request timeouts,
   graceful shutdown. Inference runs on a dedicated engine thread
   (`engine_task.rs`, mpsc-fed) with 512-token chunked prefill;
-  PD COORDINATOR MODE (2026-12-04, round 5b, feature `nixl`):
+  PD COORDINATOR MODE (2026-12-04 round 5b, hardened 2026-12-05 round 7,
+  feature `nixl`):
   `--pd-role prefill|decode` + `--pd-peer` (+ `--pd-sidecar` on decode)
   runs the server as a disaggregated worker — the client talks to the
-  DECODE-role server's /v1/completions (v1: non-streaming, n=1, greedy
-  or seeded sampling, single in-flight session per role, CPU only);
-  decode triggers the prefill worker over the internal
+  DECODE-role server's /v1/completions AND /v1/chat/completions
+  (non-streaming + SSE streaming, n=1, greedy or seeded sampling, CPU
+  only); decode triggers the prefill worker over the internal
   /tempura/v1/pd/prefill route and hydrates the session KV over
-  NIXL/UCX (`server/src/pd.rs`; gate
-  `scripts/pd-server-equivalence.sh`). Default (no flags) = monolithic.
+  NIXL/UCX (`server/src/pd.rs`). ROUND 7: MULTI-SESSION — up to
+  PD_MAX_SESSIONS=8 concurrent clients (503 past the cap), each request
+  pairing with one prefill handoff keyed by a session id on the wire;
+  the decode role runs a persistent hydrator thread owning the ONE
+  NixlReceiver (its MdExchange::Tcp sidecar serves metadata exactly
+  once), the prefill role serializes handoffs through its single
+  persistent NixlSender; the PAGED transfer path (prefill stages into a
+  PagedKvCache, hydrate via MultiSessionAssembler<PagedPageAssembler>,
+  decode materializes PagedSession::into_transfer — paged-resident
+  decode is the recorded follow-up); streaming emits prefix-delta chunks
+  so the concatenated stream equals the non-streaming text exactly
+  (gate `scripts/pd-server-equivalence.sh`: single + N-concurrent +
+  streaming + chat parity vs the monolithic server). Default (no
+  flags) = monolithic.
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.
 

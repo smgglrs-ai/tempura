@@ -93,6 +93,11 @@ pub struct PdCoordinator {
     /// decode role: per-session hydration waiters, bounded by
     /// PD_MAX_SESSIONS. The hydrator thread resolves or fails each entry.
     pub waiters: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<SessionTransfer, String>>>>,
+    /// decode role: set once the hydrator thread's NIXL receiver is up;
+    /// requests on a decode role whose hydrator failed to start (e.g. the
+    /// sidecar port is taken) fail fast instead of waiting out the
+    /// hydration timeout.
+    pub hydrator_alive: std::sync::atomic::AtomicBool,
     /// prefill role: the single persistent sender (one sender per
     /// receiver, the v2 backend limit). Created lazily on the first
     /// handoff; a failed flush poisons it (see module docs).
@@ -115,6 +120,7 @@ impl PdCoordinator {
             config,
             next_session_id: AtomicU64::new(1),
             waiters: Mutex::new(HashMap::new()),
+            hydrator_alive: std::sync::atomic::AtomicBool::new(false),
             sender: Arc::new(Mutex::new(None)),
         }
     }
@@ -136,10 +142,15 @@ fn paged_total_pages(config: &tempura_engine::ModelConfig) -> usize {
 /// follow-up). Runs on a plain thread (NixlReceiver::new blocks in accept
 /// and poll is synchronous — never on the async runtime).
 pub fn run_hydrator(pd: Arc<PdCoordinator>) {
+    // Set at thread start, cleared only on setup failure: the flag means
+    // "the hydrator exists", NOT "the sidecar accepted a sender yet" --
+    // NixlReceiver::new blocks in accept until the first sender connects.
+    pd.hydrator_alive.store(true, Ordering::Relaxed);
     let receiver = match NixlReceiver::new("pd_srv_rx", &MdExchange::tcp(pd.sidecar)) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[pd] hydrator: NIXL receiver setup failed: {e}");
+            pd.hydrator_alive.store(false, Ordering::Relaxed);
             return;
         }
     };
@@ -301,6 +312,12 @@ async fn hydrate_session(
     token_ids: Vec<u32>,
     seed: u64,
 ) -> Result<SessionTransfer, (StatusCode, String)> {
+    if !pd.hydrator_alive.load(Ordering::Relaxed) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "pd hydrator is not running (sidecar setup failed?)".into(),
+        ));
+    }
     let session_id = pd.next_session_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = tokio::sync::oneshot::channel();
     {

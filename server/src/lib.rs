@@ -456,17 +456,7 @@ pub async fn run_server(args: ServeArgs) {
             }
         }
 
-        #[cfg(feature = "nixl")]
-    if let Some(pdc) = state.pd.clone() {
-        if pdc.role == pd::PdRole::Decode {
-            std::thread::Builder::new()
-                .name("pd-hydrator".to_string())
-                .spawn(move || pd::run_hydrator(pdc))
-                .expect("failed to spawn pd hydrator thread");
-        }
-    }
-
-    let app = api::router()
+        let app = api::router()
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 auth::auth_middleware,
@@ -607,6 +597,16 @@ pub async fn run_server(args: ServeArgs) {
             ))
         }),
     };
+
+    #[cfg(feature = "nixl")]
+    if let Some(pdc) = state.pd.clone() {
+        if pdc.role == pd::PdRole::Decode {
+            std::thread::Builder::new()
+                .name("pd-hydrator".to_string())
+                .spawn(move || pd::run_hydrator(pdc))
+                .expect("failed to spawn pd hydrator thread");
+        }
+    }
 
     let app = api::router()
         .layer(axum::middleware::from_fn_with_state(

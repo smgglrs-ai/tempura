@@ -227,10 +227,31 @@ impl MdExchange {
                 Ok(())
             }
             Self::Tcp(bind) => {
-                // receiver side: bind (SO_REUSEADDR so reruns work), serve
-                // the metadata once per connecting sender
-                let listener = std::net::TcpListener::bind(bind)
-                    .map_err(|e| TransferError::Backend(e.to_string()))?;
+                // receiver side: bind and serve the metadata once per
+                // connecting sender. The accepted md connection sits in
+                // TIME_WAIT after a rerun kills the receiver, and std's
+                // TcpListener::bind sets no SO_REUSEADDR, so an immediate
+                // rerun on the same port fails with EADDRINUSE (seen on
+                // fishtank 2026-12-05) — retry until the TIME_WAIT expires.
+                let deadline = std::time::Instant::now() + Duration::from_secs(65);
+                let listener = loop {
+                    match std::net::TcpListener::bind(bind) {
+                        Ok(l) => break l,
+                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                            if std::time::Instant::now() >= deadline {
+                                return Err(TransferError::Backend(format!(
+                                    "sidecar bind {bind}: {e} (TIME_WAIT did not clear)"
+                                )));
+                            }
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        Err(e) => {
+                            return Err(TransferError::Backend(format!(
+                                "sidecar bind {bind}: {e}"
+                            )))
+                        }
+                    }
+                };
                 let (stream, _) = listener
                     .accept()
                     .map_err(|e| TransferError::Backend(e.to_string()))?;
