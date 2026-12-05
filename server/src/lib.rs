@@ -436,18 +436,37 @@ pub async fn run_server(args: ServeArgs) {
             engine_tx: Arc::new(engine_tx),
             #[cfg(feature = "nixl")]
             pd: pd_cfg.map(|(role, peer, sidecar)| {
-                Arc::new(pd::PdCoordinator {
+                Arc::new(pd::PdCoordinator::new(
                     role,
                     peer,
                     sidecar,
-                    model: pd_typed.clone().expect("pd requires a loaded model"),
-                    config: config.clone(),
-                    busy: tokio::sync::Mutex::new(()),
-                })
+                    pd_typed.clone().expect("pd requires a loaded model"),
+                    config.clone(),
+                ))
             }),
         };
 
-        let app = api::router()
+        #[cfg(feature = "nixl")]
+        if let Some(pdc) = state.pd.clone() {
+            if pdc.role == pd::PdRole::Decode {
+                std::thread::Builder::new()
+                    .name("pd-hydrator".to_string())
+                    .spawn(move || pd::run_hydrator(pdc))
+                    .expect("failed to spawn pd hydrator thread");
+            }
+        }
+
+        #[cfg(feature = "nixl")]
+    if let Some(pdc) = state.pd.clone() {
+        if pdc.role == pd::PdRole::Decode {
+            std::thread::Builder::new()
+                .name("pd-hydrator".to_string())
+                .spawn(move || pd::run_hydrator(pdc))
+                .expect("failed to spawn pd hydrator thread");
+        }
+    }
+
+    let app = api::router()
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 auth::auth_middleware,
@@ -579,14 +598,13 @@ pub async fn run_server(args: ServeArgs) {
         engine_tx: Arc::new(engine_tx),
         #[cfg(feature = "nixl")]
         pd: pd_cfg.map(|(role, peer, sidecar)| {
-            Arc::new(pd::PdCoordinator {
+            Arc::new(pd::PdCoordinator::new(
                 role,
                 peer,
                 sidecar,
-                model: pd_typed.clone().expect("pd requires a loaded model"),
-                config: config.clone(),
-                busy: tokio::sync::Mutex::new(()),
-            })
+                pd_typed.clone().expect("pd requires a loaded model"),
+                config.clone(),
+            ))
         }),
     };
 

@@ -1,36 +1,46 @@
-//! Prefill/decode (p24) server coordinator, v1.
+//! Prefill/decode (p24) server coordinator.
 //!
-//! Design (smallest correct slice: the client talks to ONE endpoint, the
-//! DECODE-role server; the prefill worker is triggered over HTTP):
-//!   client -> decode /v1/completions -> decode binds its NIXL sidecar,
-//!   POSTs /tempura/v1/pd/prefill on the prefill server (token ids + seed),
-//!   prefill runs the local forward and ships the session KV via NIXL/UCX
-//!   to the decode sidecar, decode hydrates and decodes.
+//! Design (the client talks to ONE endpoint, the DECODE-role server; the
+//! prefill worker is triggered over HTTP):
+//!   client -> decode /v1/completions -> decode's persistent NIXL sidecar
+//!   receiver is already bound, the request POSTs /tempura/v1/pd/prefill
+//!   on the prefill server (token ids + seed + session id), prefill runs
+//!   the local forward and ships the session KV via NIXL/UCX through its
+//!   SINGLE persistent NixlSender (one sender per receiver — the v2
+//!   backend limit), decode's hydrator thread routes arrivals by session
+//!   id into per-session assemblers and hands the hydrated transfer to
+//!   the waiting request, which decodes locally.
 //!
-//! v1 limits (enforced or documented, do not paper over):
-//! - ONE in-flight session per role (the backend's one-flush single-slot
-//!   arena; a concurrent request gets HTTP 409).
-//! - /v1/completions only, non-streaming, n=1, no logprobs; chat
-//!   completions on a pd server return 501.
-//! - CPU models only (--device cpu); the paged-cache path, batch and
-//!   speculative decode stay on the monolithic server.
+//! v-limits (enforced or documented, do not paper over):
+//! - Concurrency is capped (PD_MAX_SESSIONS, 503 when full): each decode
+//!   request pairs with one prefill handoff; handoffs SERIALIZE through
+//!   the prefill role's single sender (the SeqTracker discipline gives
+//!   in-order application on the wire).
+//! - /v1/completions only, n=1, no logprobs; chat completions on a pd
+//!   server returns 501.
+//! - CPU models only (--device cpu); batch and speculative decode stay
+//!   on the monolithic server.
 //! - The internal /tempura/v1/pd/* routes bypass API-key auth (trusted
 //!   cluster-internal channel, same tier as the NIXL sidecar itself).
 //! - BitNet persistent-thread decode models (TL2/I2S) are out of scope:
 //!   the monolithic generate() has a fused greedy path there that this
 //!   coordinator does not replicate.
+//! - A failed flush poisons the prefill role's sender (v2 backend limit):
+//!   MdExchange::Tcp serves the receiver's metadata exactly once, so the
+//!   sender cannot be re-created against the same receiver — the prefill
+//!   server must be restarted after a mid-transfer failure.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{State, Json};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tempura_engine::model::argmax;
-use tempura_engine::net_transfer::{
-    header_from_session, session_to_pages, ReceiverState, SessionReceiver, TransferEndpoint,
-};
+use tempura_engine::net_transfer::{header_from_session, session_to_pages, MultiSessionAssembler, TransferEndpoint};
 use tempura_engine::nixl_backend::{MdExchange, NixlReceiver, NixlSender};
 use tempura_engine::session::{InferenceSession, SessionTransfer};
 use tempura_engine::trace::TraceLevel;
@@ -42,6 +52,10 @@ use crate::{AppState, CpuModel};
 
 const PAGE_BLOCK_SIZE: usize = 4;
 const HYDRATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Decode-role concurrency cap: concurrent in-flight hydration requests.
+/// The prefill side serializes handoffs through its single sender, so a
+/// higher cap only deepens the prefill queue.
+pub const PD_MAX_SESSIONS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdRole {
@@ -68,21 +82,124 @@ pub struct PdCoordinator {
     pub sidecar: SocketAddr,
     pub model: Arc<CpuModel>,
     pub config: tempura_engine::ModelConfig,
-    /// v1: single in-flight session per role (one flush in flight).
-    pub busy: tokio::sync::Mutex<()>,
+    /// decode role: monotonic session ids for pairing requests with
+    /// prefill handoffs (rides the SessionHeader).
+    pub next_session_id: AtomicU64,
+    /// decode role: per-session hydration waiters, bounded by
+    /// PD_MAX_SESSIONS. The hydrator thread resolves or fails each entry.
+    pub waiters: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<SessionTransfer, String>>>>,
+    /// prefill role: the single persistent sender (one sender per
+    /// receiver, the v2 backend limit). Created lazily on the first
+    /// handoff; a failed flush poisons it (see module docs).
+    pub sender: Arc<Mutex<Option<NixlSender>>>,
+}
+
+impl PdCoordinator {
+    pub fn new(
+        role: PdRole,
+        peer: SocketAddr,
+        sidecar: SocketAddr,
+        model: Arc<CpuModel>,
+        config: tempura_engine::ModelConfig,
+    ) -> Self {
+        Self {
+            role,
+            peer,
+            sidecar,
+            model,
+            config,
+            next_session_id: AtomicU64::new(1),
+            waiters: Mutex::new(HashMap::new()),
+            sender: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// Decode-role hydrator thread: owns the ONE NixlReceiver bound to the
+/// sidecar for the server's lifetime, routes arrivals by session id into
+/// per-session assemblers, and resolves the waiting request when a
+/// session hydrates. Runs on a plain thread (NixlReceiver::new blocks in
+/// accept and poll is synchronous — never on the async runtime).
+pub fn run_hydrator(pd: Arc<PdCoordinator>) {
+    let receiver = match NixlReceiver::new("pd_srv_rx", &MdExchange::tcp(pd.sidecar)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[pd] hydrator: NIXL receiver setup failed: {e}");
+            return;
+        }
+    };
+    let mut receiver = receiver;
+    let mut multi = MultiSessionAssembler::new();
+    loop {
+        match receiver.poll() {
+            Ok(events) => {
+                for ev in events {
+                    match multi.apply(ev) {
+                        Ok(Some(sid)) => match multi.take_session(sid) {
+                            Some(asm) => {
+                                deliver(&pd, sid, asm.into_session().map_err(|e| e.to_string()))
+                            }
+                            None => {
+                                eprintln!("[pd] hydrator: session {sid} vanished before take")
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!("[pd] hydrator: routing error: {e}");
+                            fail_all(&pd, e.to_string());
+                            multi = MultiSessionAssembler::new();
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[pd] hydrator: backend error: {e}");
+                fail_all(&pd, e.to_string());
+                multi = MultiSessionAssembler::new();
+            }
+        }
+        // drop sessions whose request timed out or failed elsewhere
+        multi.retain_active(|sid| pd.waiters.lock().unwrap().contains_key(&sid));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn deliver(pd: &Arc<PdCoordinator>, sid: u64, assembled: Result<SessionTransfer, String>) {
+    let waiter = pd.waiters.lock().unwrap().remove(&sid);
+    match waiter {
+        Some(tx) => {
+            let _ = tx.send(assembled);
+        }
+        None => {
+            if assembled.is_ok() {
+                eprintln!("[pd] hydrator: session {sid} hydrated but nobody waits")
+            }
+        }
+    }
+}
+
+fn fail_all(pd: &Arc<PdCoordinator>, msg: String) {
+    let waiters: Vec<_> = pd.waiters.lock().unwrap().drain().collect();
+    for (_sid, tx) in waiters {
+        let _ = tx.send(Err(msg.clone()));
+    }
 }
 
 #[derive(Deserialize)]
 pub struct PdPrefillRequest {
     pub prompt_tokens: Vec<u32>,
     pub seed: u64,
+    pub session_id: u64,
 }
 
 #[derive(Serialize)]
 pub struct PdPrefillResponse {}
 
 /// Internal trigger: run the local prefill and ship the session KV to the
-/// decode worker's sidecar. Blocks until the NIXL flush completes.
+/// decode worker's sidecar. The forward runs per-request; the SHIP
+/// serializes through the role's single persistent NixlSender (one sender
+/// per receiver — the v2 backend limit; the SeqTracker discipline gives
+/// in-order application on the decode side).
 pub async fn pd_prefill(
     State(state): State<AppState>,
     Json(req): Json<PdPrefillRequest>,
@@ -97,34 +214,33 @@ pub async fn pd_prefill(
             "pd prefill trigger is only valid on a --pd-role prefill server".into(),
         ));
     }
-    let _guard = pd.busy.try_lock().map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            "another prefill session is in flight (v1: single-session pd)".into(),
-        )
-    })?;
 
     let model = Arc::clone(&pd.model);
     let config = pd.config.clone();
     let peer = pd.peer;
     let prompt_tokens = req.prompt_tokens;
     let seed = req.seed;
+    let session_id = req.session_id;
+    let sender = Arc::clone(&pd.sender);
 
     tokio::task::spawn_blocking(move || {
         let mut session = InferenceSession::new(&config, TraceLevel::Off, seed);
         let logits = model.forward(&mut session, &prompt_tokens);
         let transfer = session.to_transfer_with_logits(logits);
 
-        let mut sender =
-            NixlSender::new("pd_srv_tx", "pd_srv_rx", &MdExchange::tcp(peer))
-                .map_err(|e| format!("nixl sender: {e}"))?;
-        sender
-            .send_header(&header_from_session(&transfer, PAGE_BLOCK_SIZE))
+        let mut guard = sender.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(
+                NixlSender::new("pd_srv_tx", "pd_srv_rx", &MdExchange::tcp(peer))
+                    .map_err(|e| format!("nixl sender: {e}"))?,
+            );
+        }
+        let tx = guard.as_mut().expect("just initialized");
+        tx.send_header(&header_from_session(&transfer, PAGE_BLOCK_SIZE, session_id))
             .map_err(|e| format!("send header: {e}"))?;
-        sender
-            .send_pages(session_to_pages(&transfer, PAGE_BLOCK_SIZE))
+        tx.send_pages(session_to_pages(&transfer, PAGE_BLOCK_SIZE))
             .map_err(|e| format!("send pages: {e}"))?;
-        sender.flush().map_err(|e| format!("flush: {e}"))?;
+        tx.flush().map_err(|e| format!("flush: {e}"))?;
         Ok::<(), String>(())
     })
     .await
@@ -166,13 +282,6 @@ pub async fn completions_pd(
         ));
     }
 
-    let _guard = pd.busy.try_lock().map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            "another pd session is in flight (v1: single-session pd)".into(),
-        )
-    })?;
-
     let tokenizer = state.tokenizer.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "No tokenizer loaded".into(),
@@ -181,39 +290,56 @@ pub async fn completions_pd(
     let seed = req.seed.unwrap_or(42);
     let max_tokens = req.max_tokens as usize;
 
-    let sidecar = pd.sidecar;
-    let hydrate = tokio::task::spawn_blocking(move || -> Result<SessionTransfer, String> {
-        let receiver =
-            NixlReceiver::new("pd_srv_rx", &MdExchange::tcp(sidecar))
-                .map_err(|e| format!("nixl receiver: {e}"))?;
-        let mut rx = SessionReceiver::new(Box::new(receiver));
-        let deadline = Instant::now() + HYDRATION_TIMEOUT;
-        loop {
-            rx.step().map_err(|e| format!("receive: {e}"))?;
-            if rx.state() == ReceiverState::Hydrated {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err("hydration timed out".into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    let session_id = pd.next_session_id.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut waiters = pd.waiters.lock().unwrap();
+        if waiters.len() >= PD_MAX_SESSIONS {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "pd concurrency cap reached ({PD_MAX_SESSIONS} in-flight hydrations)"
+                ),
+            ));
         }
-        rx.into_session().map_err(|e| format!("assemble: {e}"))
-    });
+        waiters.insert(session_id, tx);
+    }
 
-    let trigger_body = serde_json::json!({ "prompt_tokens": token_ids, "seed": seed });
+    let trigger_body =
+        serde_json::json!({ "prompt_tokens": token_ids, "seed": seed, "session_id": session_id });
     let peer = pd.peer;
     let trigger = tokio::task::spawn_blocking(move || {
         http_post_json(peer, "/tempura/v1/pd/prefill", &trigger_body.to_string())
     });
-    trigger
+    if let Err(e) = trigger
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let transfer = hydrate
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    {
+        pd.waiters.lock().unwrap().remove(&session_id);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
+
+    let transfer = match tokio::time::timeout(HYDRATION_TIMEOUT, rx).await {
+        Ok(Ok(Ok(t))) => t,
+        Ok(Ok(Err(e))) => {
+            pd.waiters.lock().unwrap().remove(&session_id);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("hydrate: {e}")));
+        }
+        Ok(Err(_)) => {
+            pd.waiters.lock().unwrap().remove(&session_id);
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "hydrator dropped the session".into(),
+            ));
+        }
+        Err(_) => {
+            pd.waiters.lock().unwrap().remove(&session_id);
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "hydration timed out".into(),
+            ));
+        }
+    };
 
     let model = Arc::clone(&pd.model);
     let config = pd.config.clone();

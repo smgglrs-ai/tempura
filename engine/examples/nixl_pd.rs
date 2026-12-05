@@ -161,7 +161,7 @@ fn main() {
 
             let mut sender = NixlSender::new("pd_tx", "pd_rx", &exchange).unwrap();
             sender
-                .send_header(&header_from_session(&transfer, 4))
+                .send_header(&header_from_session(&transfer, 4, 0))
                 .unwrap();
             sender.send_pages(session_to_pages(&transfer, 4)).unwrap();
             sender.flush().unwrap();

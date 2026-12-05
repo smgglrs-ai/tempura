@@ -428,7 +428,7 @@ mod tests {
         let mut pair = LoopbackPair::new();
         let mut rx = SessionReceiver::new(Box::new(pair.b));
         let mut tx = pair.a;
-        tx.send_header(&header_from_session(&transfer, 4)).unwrap();
+        tx.send_header(&header_from_session(&transfer, 4, 0)).unwrap();
         // ship pages in REVERSE order to prove out-of-order absorption
         let mut pages = session_to_pages(&transfer, 4);
         pages.reverse();
@@ -495,6 +495,7 @@ mod tests {
             transfer.position,
             transfer.seed,
             transfer.last_logits.clone(),
+            0,
         ))
         .unwrap();
         // ship pages in REVERSE order with a duplicate: the block table must

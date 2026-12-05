@@ -737,7 +737,7 @@ mod tests {
             NixlSender::new("tempura_tx", "tempura_rx", &exchange).unwrap();
 
         let transfer = demo_transfer(0);
-        let header = header_from_session(&transfer, 4);
+        let header = header_from_session(&transfer, 4, 0);
         let pages = session_to_pages(&transfer, 4);
         sender.send_header(&header).unwrap();
         sender.send_pages(pages).unwrap();
@@ -817,7 +817,7 @@ mod tests {
         });
 
         for t in &reference {
-            sender.send_header(&header_from_session(t, 4)).unwrap();
+            sender.send_header(&header_from_session(t, 4, 0)).unwrap();
             sender.send_pages(session_to_pages(t, 4)).unwrap();
             // no receiver synchronization between flushes: the arena +
             // ack protocol owns correctness

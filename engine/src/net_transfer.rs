@@ -36,6 +36,7 @@ pub struct PageId {
 /// format is Kani/proptest-checkable without a serializer dependency.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionHeader {
+    pub session_id: u64,
     pub position: u64,
     pub seed: u64,
     pub seq_len: u64,
@@ -56,7 +57,7 @@ impl SessionHeader {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(48 + self.last_logits.len() * 4);
+        let mut out = Vec::with_capacity(56 + self.last_logits.len() * 4);
         out.extend_from_slice(&self.position.to_le_bytes());
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&self.seq_len.to_le_bytes());
@@ -64,6 +65,7 @@ impl SessionHeader {
         out.extend_from_slice(&self.num_kv_heads.to_le_bytes());
         out.extend_from_slice(&self.head_dim.to_le_bytes());
         out.extend_from_slice(&self.block_size.to_le_bytes());
+        out.extend_from_slice(&self.session_id.to_le_bytes());
         out.extend_from_slice(&(self.last_logits.len() as u32).to_le_bytes());
         for f in &self.last_logits {
             out.extend_from_slice(&f.to_le_bytes());
@@ -72,16 +74,16 @@ impl SessionHeader {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 44 {
+        if bytes.len() < 52 {
             return None;
         }
         let rd_u64 = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
         let rd_u32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-        let n_logits = rd_u32(40) as usize;
-        if bytes.len() != 44 + n_logits * 4 {
+        let n_logits = rd_u32(48) as usize;
+        if bytes.len() != 52 + n_logits * 4 {
             return None;
         }
-        let last_logits = bytes[44..]
+        let last_logits = bytes[52..]
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
@@ -93,6 +95,7 @@ impl SessionHeader {
             num_kv_heads: rd_u32(28),
             head_dim: rd_u32(32),
             block_size: rd_u32(36),
+            session_id: rd_u64(40),
             last_logits,
         })
     }
@@ -165,6 +168,10 @@ pub enum TransferError {
     BadPage,
     #[error("page {id:?} does not belong to the announced session shape")]
     UnexpectedPage { id: PageId },
+    #[error("session {id} announced twice on one stream")]
+    DuplicateSession { id: u64 },
+    #[error("unknown session {id}")]
+    UnknownSession { id: u64 },
     #[error("backend failure: {0}")]
     Backend(String),
 }
@@ -434,13 +441,13 @@ pub fn parse_framed(bytes: &[u8]) -> Result<Vec<Arrived>, TransferError> {
     Ok(out)
 }
 
-// header payload layout: 44 + 4*n_logits bytes (see SessionHeader::from_bytes)
+// header payload layout: 52 + 4*n_logits bytes (see SessionHeader::from_bytes)
 fn split_one_message(payload: &[u8]) -> (Option<SessionHeader>, &[u8]) {
-    if payload.len() < 44 {
+    if payload.len() < 52 {
         return (None, payload);
     }
-    let n_logits = u32::from_le_bytes(payload[40..44].try_into().unwrap()) as usize;
-    let end = 44 + n_logits * 4;
+    let n_logits = u32::from_le_bytes(payload[48..52].try_into().unwrap()) as usize;
+    let end = 52 + n_logits * 4;
     if payload.len() < end {
         return (None, payload);
     }
@@ -594,9 +601,118 @@ pub enum ReceiverState {
     Hydrated,
 }
 
-pub fn header_from_session(transfer: &SessionTransfer, block_size: usize) -> SessionHeader {
+/// Multi-session twin of the single-session receiver drivers: routes one
+/// shared arrival stream (ONE sender, sessions flushed back-to-back — each
+/// flush carries exactly one header followed by that session's pages, the
+/// SeqTracker discipline guarantees flush-level ordering) into per-session
+/// [`PageAssembler`]s keyed by the header's `session_id`. Pages bind to the
+/// most recently announced session on the stream.
+pub struct MultiSessionAssembler {
+    sessions: Vec<(u64, PageAssembler)>,
+    current: Option<u64>,
+}
+
+impl Default for MultiSessionAssembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultiSessionAssembler {
+    pub fn new() -> Self {
+        Self {
+            sessions: Vec::new(),
+            current: None,
+        }
+    }
+
+    /// Apply one arrival. Returns `Some(session_id)` when that session
+    /// transitioned to fully hydrated with this event.
+    pub fn apply(&mut self, ev: Arrived) -> Result<Option<u64>, TransferError> {
+        match ev {
+            Arrived::Header(h) => {
+                let sid = h.session_id;
+                if self.find(sid).is_some() {
+                    return Err(TransferError::DuplicateSession { id: sid });
+                }
+                self.sessions.push((sid, PageAssembler::new(h)));
+                self.current = Some(sid);
+                Ok(None)
+            }
+            Arrived::Page(p) => {
+                let sid = self.current.ok_or(TransferError::UnexpectedPage { id: p.id })?;
+                let idx = self
+                    .find(sid)
+                    .ok_or(TransferError::UnknownSession { id: sid })?;
+                let (_, asm) = &mut self.sessions[idx];
+                let was_hydrated = asm.hydrated();
+                asm.insert(p)?;
+                if !was_hydrated && asm.hydrated() {
+                    Ok(Some(sid))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn find(&self, sid: u64) -> Option<usize> {
+        let mut i = 0;
+        while i < self.sessions.len() {
+            if self.sessions[i].0 == sid {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn is_hydrated(&self, sid: u64) -> bool {
+        self.find(sid)
+            .map(|i| self.sessions[i].1.hydrated())
+            .unwrap_or(false)
+    }
+
+    /// Remove and return a hydrated session's assembler. A late page for a
+    /// taken session is a protocol violation (surfaces as
+    /// [`TransferError::UnknownSession`]).
+    pub fn take_session(&mut self, sid: u64) -> Option<PageAssembler> {
+        let idx = self.find(sid)?;
+        Some(self.sessions.swap_remove(idx).1)
+    }
+
+    /// Drop sessions nobody waits for anymore (timed-out or failed
+    /// requests) so half-hydrated assemblers cannot accumulate.
+    pub fn retain_active(&mut self, active: impl Fn(u64) -> bool) {
+        let mut i = 0;
+        while i < self.sessions.len() {
+            if active(self.sessions[i].0) {
+                i += 1;
+            } else {
+                self.sessions.swap_remove(i);
+            }
+        }
+        if let Some(cur) = self.current {
+            if self.find(cur).is_none() {
+                self.current = None;
+            }
+        }
+    }
+}
+
+
+pub fn header_from_session(
+    transfer: &SessionTransfer,
+    block_size: usize,
+    session_id: u64,
+) -> SessionHeader {
     let cache = &transfer.cache;
     SessionHeader {
+        session_id,
         position: transfer.position as u64,
         seed: transfer.seed,
         seq_len: cache.seq_len as u64,
@@ -622,8 +738,10 @@ pub fn header_from_paged(
     position: usize,
     seed: u64,
     last_logits: Vec<f32>,
+    session_id: u64,
 ) -> SessionHeader {
     SessionHeader {
+        session_id,
         position: position as u64,
         seed,
         seq_len: cache.seq_len as u64,
@@ -1047,6 +1165,7 @@ mod kani_proofs {
             num_kv_heads,
             head_dim,
             block_size,
+            session_id: 0,
             last_logits: vec![0.5; 3],
         };
         let bytes = header.to_bytes();
@@ -1111,6 +1230,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: 4,
+            session_id: 0,
             last_logits: vec![0.0; 2],
         };
         let mut asm = PageAssembler::new(header.clone());
@@ -1186,6 +1306,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: block_size as u32,
+            session_id: 0,
             last_logits: vec![0.0; 2],
         };
         let mut asm =
@@ -1281,6 +1402,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: 4,
+            session_id: 0,
             last_logits: vec![0.0; 2],
         };
         let mut asm = PageAssembler::new(header.clone());
@@ -1370,6 +1492,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: block_size as u32,
+            session_id: 0,
             last_logits: vec![0.0; 2],
         };
         let mut asm = match PagedPageAssembler::new(header.clone(), total_pages, max_seq_len) {
@@ -1527,17 +1650,26 @@ mod tests {
     use super::*;
 
     fn demo_transfer() -> SessionTransfer {
+        demo_transfer_offset(0)
+    }
+
+    fn demo_transfer_offset(offset: u64) -> SessionTransfer {
         // 2 layers, 3 kv heads, head_dim 4, seq 10 (block 4 -> 3 blocks, last partial)
         let num_layers = 2;
         let num_kv_heads = 3;
         let head_dim = 4;
         let seq_len = 10;
         let stride = num_kv_heads * head_dim;
+        let off = (offset * 10_000) as usize;
         let mut k_data = Vec::new();
         let mut v_data = Vec::new();
         for layer in 0..num_layers {
-            k_data.push((0..seq_len * stride).map(|i| (i + layer * 100) as f32).collect());
-            v_data.push((0..seq_len * stride).map(|i| -((i + layer * 100) as f32)).collect());
+            k_data.push(
+                (0..seq_len * stride).map(|i| (i + layer * 100 + off) as f32).collect(),
+            );
+            v_data.push(
+                (0..seq_len * stride).map(|i| -((i + layer * 100 + off) as f32)).collect(),
+            );
         }
         SessionTransfer {
             cache: crate::kv_cache::KvCacheTransfer {
@@ -1548,15 +1680,15 @@ mod tests {
                 num_kv_heads,
                 head_dim,
             },
-            position: 10,
-            seed: 7,
+            position: 10 + off,
+            seed: 7 + offset,
             last_logits: vec![0.25, -0.5, 1.5],
         }
     }
 
     #[test]
     fn header_codec_roundtrip() {
-        let h = header_from_session(&demo_transfer(), 4);
+        let h = header_from_session(&demo_transfer(), 4, 0);
         let bytes = h.to_bytes();
         assert_eq!(SessionHeader::from_bytes(&bytes).unwrap(), h);
         assert_eq!(h.blocks_per_layer(), 3);
@@ -1578,7 +1710,7 @@ mod tests {
     #[test]
     fn loopback_out_of_order_and_duplicates() {
         let transfer = demo_transfer();
-        let header = header_from_session(&transfer, 4);
+        let header = header_from_session(&transfer, 4, 0);
         let pages = session_to_pages(&transfer, 4);
         assert_eq!(pages.len(), 6);
         // last block is partial (10 = 4+4+2)
@@ -1618,7 +1750,7 @@ mod tests {
     #[test]
     fn foreign_page_rejected() {
         let transfer = demo_transfer();
-        let header = header_from_session(&transfer, 4);
+        let header = header_from_session(&transfer, 4, 0);
         let mut asm = PageAssembler::new(header);
         let foreign = ShippedPage {
             id: PageId { layer: 9, block: 0 },
@@ -1635,7 +1767,7 @@ mod tests {
     #[test]
     fn malformed_page_size_rejected() {
         let transfer = demo_transfer();
-        let header = header_from_session(&transfer, 4);
+        let header = header_from_session(&transfer, 4, 0);
         let mut asm = PageAssembler::new(header);
         let short = ShippedPage {
             id: PageId { layer: 0, block: 0 },
@@ -1663,7 +1795,7 @@ mod tests {
     #[test]
     fn paged_roundtrip_out_of_order_with_duplicates() {
         let cache = demo_paged_cache();
-        let header = header_from_paged(&cache, 10, 7, vec![0.25, -0.5, 1.5]);
+        let header = header_from_paged(&cache, 10, 7, vec![0.25, -0.5, 1.5], 0);
         assert_eq!(header.blocks_per_layer(), 3);
         let pages = paged_to_pages(&cache);
         assert_eq!(pages.len(), 6);
@@ -1712,7 +1844,7 @@ mod tests {
     #[test]
     fn paged_assembler_rejects_foreign_and_undersized_pool() {
         let cache = demo_paged_cache();
-        let header = header_from_paged(&cache, 10, 7, vec![]);
+        let header = header_from_paged(&cache, 10, 7, vec![], 0);
         // 6 expected pages > 4 total
         assert!(matches!(
             PagedPageAssembler::new(header.clone(), 4, 64),
@@ -1829,6 +1961,126 @@ mod tests {
                 assert_eq!(applied + buffered + stale, i as u64 + 1);
                 assert_eq!(t.pending_len() as u64, buffered);
                 assert_eq!(t.stale_count(), stale);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_session_routes_back_to_back_flushes() {
+        let a = demo_transfer_offset(0);
+        let b = demo_transfer_offset(1);
+        let mut pair = LoopbackPair::new();
+
+        // flush order b then a: each flush is one header + its pages
+        pair.a.send_header(&header_from_session(&b, 4, 1)).unwrap();
+        pair.a.send_pages(session_to_pages(&b, 4)).unwrap();
+        pair.a.send_header(&header_from_session(&a, 4, 2)).unwrap();
+        pair.a.send_pages(session_to_pages(&a, 4)).unwrap();
+
+        let mut multi = MultiSessionAssembler::new();
+        let mut hydrated = Vec::new();
+        for ev in pair.b.poll().unwrap() {
+            if let Some(sid) = multi.apply(ev).unwrap() {
+                hydrated.push(sid);
+            }
+        }
+        assert_eq!(hydrated, vec![1, 2]);
+
+        let got_b = multi.take_session(1).unwrap().into_session().unwrap();
+        let got_a = multi.take_session(2).unwrap().into_session().unwrap();
+        assert_eq!(got_b.seed, b.seed);
+        assert_eq!(got_b.cache.k_data, b.cache.k_data);
+        assert_eq!(got_a.seed, a.seed);
+        assert_eq!(got_a.cache.k_data, a.cache.k_data);
+        assert!(multi.take_session(1).is_none());
+    }
+
+    #[test]
+    fn multi_session_duplicate_header_and_orphan_page_rejected() {
+        let transfer = demo_transfer();
+        let header = header_from_session(&transfer, 4, 5);
+        let mut multi = MultiSessionAssembler::new();
+        multi.apply(Arrived::Header(header.clone())).unwrap();
+        assert!(matches!(
+            multi.apply(Arrived::Header(header)),
+            Err(TransferError::DuplicateSession { id: 5 })
+        ));
+
+        let mut fresh = MultiSessionAssembler::new();
+        let page = session_to_pages(&transfer, 4).remove(0);
+        assert!(matches!(
+            fresh.apply(Arrived::Page(page)),
+            Err(TransferError::UnexpectedPage { .. })
+        ));
+    }
+
+    #[test]
+    fn multi_session_retain_active_drops_abandoned_sessions() {
+        let transfer = demo_transfer();
+        let header = header_from_session(&transfer, 4, 9);
+        let mut multi = MultiSessionAssembler::new();
+        multi.apply(Arrived::Header(header)).unwrap();
+        assert_eq!(multi.session_count(), 1);
+        multi.retain_active(|sid| sid != 9);
+        assert_eq!(multi.session_count(), 0);
+        // a page after its session was dropped is a protocol violation
+        let page = session_to_pages(&transfer, 4).remove(0);
+        assert!(matches!(
+            multi.apply(Arrived::Page(page)),
+            Err(TransferError::UnexpectedPage { .. })
+        ));
+    }
+
+    #[test]
+    fn multi_session_random_interleave_is_conservative() {
+        // randomized twin (the Kani fallback per the round-7 rule): random
+        // session counts x random flush orders x random in-flush page
+        // permutations — every session must hydrate with exactly its own
+        // bytes, and the arrival accounting must conserve.
+        let mut state = 1234u64;
+        let mut rng = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 33
+        };
+        for _ in 0..25 {
+            let n = 1 + (rng() % 4) as usize;
+            let reference: Vec<_> = (0..n as u64).map(demo_transfer_offset).collect();
+            let mut order: Vec<usize> = (0..n).collect();
+            let mut i = 1;
+            while i < n {
+                let j = (rng() as usize) % (i + 1);
+                order.swap(i, j);
+                i += 1;
+            }
+            let mut multi = MultiSessionAssembler::new();
+            let mut hydrated = Vec::new();
+            for (flush, &s) in order.iter().enumerate() {
+                let t = &reference[s];
+                let h = header_from_session(t, 4, s as u64);
+                multi.apply(Arrived::Header(h)).unwrap();
+                let mut pages = session_to_pages(t, 4);
+                let mut i = 1;
+                while i < pages.len() {
+                    let j = (rng() as usize) % (i + 1);
+                    pages.swap(i, j);
+                    i += 1;
+                }
+                for p in pages {
+                    if let Some(sid) = multi.apply(Arrived::Page(p)).unwrap() {
+                        hydrated.push(sid);
+                        let _ = flush;
+                    }
+                }
+            }
+            assert_eq!(hydrated.len(), n, "all {n} sessions must hydrate");
+            let mut seen: Vec<u64> = hydrated.clone();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n as u64).collect::<Vec<_>>());
+            for s in 0..n as u64 {
+                let got = multi.take_session(s).unwrap().into_session().unwrap();
+                assert_eq!(got.seed, reference[s as usize].seed);
+                assert_eq!(got.cache.k_data, reference[s as usize].cache.k_data);
+                assert_eq!(got.cache.v_data, reference[s as usize].cache.v_data);
             }
         }
     }

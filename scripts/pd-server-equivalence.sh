@@ -99,3 +99,67 @@ if [ "$MONO_TEXT" != "$PD_TEXT" ]; then
     exit 1
 fi
 echo "PASS: server PD (decode-role endpoint, NIXL/UCX transfer) is text-identical to the monolithic server"
+
+# ---- round 7: N CONCURRENT clients through the decode role -------------
+# Each client gets its own prompt; every pd response must equal the
+# monolithic server's response for the SAME prompt (per-request text
+# identity under concurrent hydration handoffs).
+CONCURRENCY="${CONCURRENCY:-3}"
+if [ "$CONCURRENCY" -lt 1 ]; then
+    CONCURRENCY=1
+fi
+echo "== $CONCURRENCY concurrent decode-role clients =="
+
+PROMPTS=("The capital of France is" "The capital of Germany is" "The capital of Italy is" "The capital of Spain is" "The capital of Japan is" "The capital of England is" "The capital of Canada is" "The capital of Australia is")
+
+completion_prompt() {
+    local port="$1" prompt="$2"
+    curl -sf "http://127.0.0.1:$port/v1/completions" \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\":\"pd\",\"prompt\":\"$prompt\",\"max_tokens\":$MAX_TOKENS,\"temperature\":0.0,\"seed\":42}"
+}
+
+extract_text() {
+    sed -n 's/.*"text":"\([^"]*\)".*/\1/p'
+}
+
+FAIL=0
+for i in $(seq 0 $((CONCURRENCY - 1))); do
+    P="${PROMPTS[$((i % ${#PROMPTS[@]}))]}"
+    MONO_I=$(completion_prompt "$MONO_PORT" "$P" | extract_text)
+    if [ -z "$MONO_I" ]; then
+        echo "FAIL: no monolithic text for prompt $i ('$P')"
+        exit 1
+    fi
+    echo "$MONO_I" > "$OUT_DIR/conc_mono_$i.txt"
+done
+
+PIDS=()
+for i in $(seq 0 $((CONCURRENCY - 1))); do
+    P="${PROMPTS[$((i % ${#PROMPTS[@]}))]}"
+    completion_prompt "$DECODE_PORT" "$P" > "$OUT_DIR/conc_pd_$i.json" &
+    PIDS+=($!)
+done
+for pid in "${PIDS[@]}"; do
+    wait "$pid" || FAIL=1
+done
+if [ "$FAIL" -ne 0 ]; then
+    echo "FAIL: a concurrent pd request errored"
+    exit 1
+fi
+
+for i in $(seq 0 $((CONCURRENCY - 1))); do
+    PD_I=$(extract_text < "$OUT_DIR/conc_pd_$i.json")
+    MONO_I=$(cat "$OUT_DIR/conc_mono_$i.txt")
+    if [ -z "$PD_I" ]; then
+        echo "FAIL: no pd text for concurrent request $i"
+        exit 1
+    fi
+    if [ "$PD_I" != "$MONO_I" ]; then
+        echo "FAIL: concurrent pd request $i differs from monolithic"
+        echo "  monolithic: $MONO_I"
+        echo "  pd:         $PD_I"
+        exit 1
+    fi
+done
+echo "PASS: $CONCURRENCY concurrent decode-role clients are per-request text-identical to the monolithic server"
