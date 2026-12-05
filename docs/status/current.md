@@ -77,12 +77,41 @@ and the UD file's MIXED expert dtypes (16 layers IQ4_XS->requant-Q6K,
   the arm-actually-ran asserted via a call counter. Suites: 284/284
   at `--features cutile,oxide-gemv` AND at plain `--features cutile`
   (the test skips when the oxide q4k module is absent).
-- (4) GATES: the 32-chunk ppl gate [RUNNING/PENDING -- fill in]. 
-- (5) OPEN ITEMS (recorded): the shared expert still bridges 4
-  crossings/layer (m=1); prefill (m>1) keeps the per-expert path (the
-  MLA prefill metadata machinery -- gather_rows_off + moe_accum_sel --
-  is the template if prefill grouping is ever wanted; prefill's wall
-  is the CPU non-GEMM stages, not the MoE, per the round-1 nsys);
+- (4) GATES (fishtank, /data/qwen4/model.gguf, WikiText-2 512-token
+  chunks, LLAMA_PPL=/data/llama-qwen4/build/bin/llama-perplexity):
+  **32-chunk gate PASS: tempura GPU ppl 6.1237 = 1.0152x llama.cpp
+  CUDA** (round-1: 6.1440 = 1.0186x; gate 1.10), 0 NaN steps,
+  1489.2 s = 46.5 s/chunk (round-1: 1858.7 s = 58.1 s/chunk, **-20%**
+  -- measured WITH the competing kani/cbmc load at nice 19; the
+  clean-box number will be better). GPU/CPU ratio 1.0005 (CPU side
+  6.1209). Coherent greedy server smoke (chat, port 8434): "The
+  capital of France is" -> "The user has said ... Paris. I should
+  just answer simply." -- coherent, PASS. Decode measured BOTH
+  classes: eval-class (the bench-perplexity m=1 scoring steps) 113 ->
+  ~57-68 ms/step (**1.7-2x**, from the 2-chunk and 32-chunk wall
+  deltas over 256 steps/chunk); SERVER generation 48 tok in ~26 s =
+  1.85 tok/s, UNCHANGED between the grouped and per-expert arms --
+  because (see (5)) the qwen4 SERVER path is CPU-ONLY.
+- (5) THE SERVER DIAGNOSIS (corrects round-1's attribution): the
+  tempura server's qwen4 path NEVER UPLOADS TO THE GPU -- zero
+  [q4-gpu]/cutile lines in the server log, zero qwen4_gpu_qmm stats
+  calls during generation. Round-1's "server 2.1 tok/s vs eval-class
+  8.8 tok/s, un-attributed host-side per-token overhead" was actually
+  CPU-vs-GPU: the server engine's forward for qwen4 falls to the CPU
+  reference (the wrapper/forward_qwen4_on_gpu routing is not wired
+  into the server's engine task). Wiring the server's qwen4 decode to
+  the GPU forward is the recorded follow-up (it inherits this round's
+  grouped arm + the shared-expert crossings).
+- (6) OPEN ITEMS (recorded): **wire the qwen4 SERVER decode to the GPU
+  forward** (see (4)/(5) above -- the server is CPU-only today, so
+  serving sees none of the GPU decode work); the shared expert still
+  bridges 4 crossings/layer (m=1); prefill (m>1) keeps the per-expert
+  path (the MLA prefill metadata machinery -- gather_rows_off +
+  moe_accum_sel -- is the template if prefill grouping is ever wanted;
+  prefill's wall is the CPU non-GEMM stages, not the MoE, per the
+  round-1 nsys); the device-resident forward (the structural fix for
+  the remaining ~360 crossings/step: hc 4 + sublayer ~6 + shared 4 per
+  layer) + the m=1 decode graph remain the next rounds' builds;
   ENVIRONMENT: a competing kani/cbmc workload on fishtank starved the
   staticpar pool and triggered a PRE-EXISTING late-worker race -- a
   worker executed vec_dot_iq4_xs_q8_k on torn state and panicked
