@@ -14403,11 +14403,11 @@ mod tests {
         t
     }
 
-    /// qwen4 weights with the MoE expert projections stored as typed
-    /// GGUF quants (gate/up Q4_K, down Q5_K -- the 35B UD shape class):
-    /// exercises the GPU grouped-MoE decode blobs (raw-Q4K gate/up +
-    /// Q6K-requant down) against the per-expert bridge route and the
-    /// CPU registry reference.
+    /// qwen4 weights with the MoE expert gate/up projections stored as
+    /// typed GGUF Q4K quants (the 35B UD shape class); the downs stay
+    /// f32 and exceed the upload's f32 threshold, so they take the
+    /// requant->Q6K path -- exactly the real model's blob mix (raw-Q4K
+    /// gate/up + Q6K down with zero-padded K).
     fn qwen4_moe_quantized_weights(
         cfg: &ModelConfig,
         seed: u64,
@@ -14443,26 +14443,6 @@ mod tests {
             }
             out
         };
-        let synth_q5k = |rng: &mut rand::rngs::StdRng, rows: usize, k: usize| -> Vec<u8> {
-            let n = rows * (k / 256);
-            let mut out = Vec::with_capacity(n * 176);
-            for _ in 0..n {
-                let blk = tempura_kernels::ggml::blocks::BlockQ5K {
-                    d: tempura_kernels::ggml::helpers::f32_to_f16(0.01),
-                    dmin: tempura_kernels::ggml::helpers::f32_to_f16(0.0),
-                    scales: [rng.random::<u8>() & 63; 12],
-                    qh: [rng.random::<u8>(); 32],
-                    qs: [rng.random::<u8>(); 128],
-                };
-                out.extend_from_slice(unsafe {
-                    std::slice::from_raw_parts(
-                        &blk as *const _ as *const u8,
-                        std::mem::size_of::<tempura_kernels::ggml::blocks::BlockQ5K>(),
-                    )
-                });
-            }
-            out
-        };
         // sorted names: the synthetic bytes depend on the rng call order,
         // which must be identical across the CPU/GPU weight builds
         let mut names: Vec<String> = t.keys().cloned().collect();
@@ -14472,8 +14452,10 @@ mod tests {
             if name.contains(".mlp.experts.") {
                 if name.ends_with(".gate_proj.weight") || name.ends_with(".up_proj.weight") {
                     typed.insert(name, (GgmlType::Q4K, synth_q4k(&mut rng, e_inter, h)));
-                } else if name.ends_with(".down_proj.weight") {
-                    typed.insert(name, (GgmlType::Q5K, synth_q5k(&mut rng, h, e_inter)));
+                } else {
+                    // downs stay f32 (they exceed the upload threshold ->
+                    // the requant->Q6K blob path, the real model's arm)
+                    f32_map.insert(name, w);
                 }
             } else {
                 f32_map.insert(name, w);
@@ -14575,15 +14557,18 @@ mod tests {
     }
 
     /// qwen4 tiny config with MoE-blob-eligible shapes: h=512 (Q4K
-    /// block multiple), e_inter=768 (NOT Q6K-divisible -- exercises the
-    /// zero-padded down staging), 16 query heads x 32 head_dim = h.
+    /// block multiple), e_inter=640 (NOT Q6K-divisible -- the down blob
+    /// stores zero-padded K=768 and the decode arm stages the silu
+    /// rows), 16 query heads x 32 head_dim = h. The expert gate/up
+    /// tensors exceed the f32 threshold as Q4K; the f32 downs also
+    /// exceed it, taking the requant->Q6K path (the 35B UD mix).
     fn qwen4_moe_tiny_config() -> ModelConfig {
         let mut cfg = qwen4_tiny_config();
         cfg.hidden_size = 512;
         cfg.num_attention_heads = 16;
         cfg.num_kv_heads = 8;
         cfg.head_dim = 32;
-        cfg.intermediate_size = 768;
+        cfg.intermediate_size = 640;
         cfg.n_experts = 4;
         cfg.n_experts_used = 2;
         cfg
