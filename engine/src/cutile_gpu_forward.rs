@@ -26334,6 +26334,7 @@ impl CutileGpuModel {
                 .as_ref()
                 .expect("q4_flush_session_gdn: state taken");
             let host = st
+                .clone()
                 .to_host_vec()
                 .sync_on(stream)
                 .expect("q4_flush_session_gdn: state download failed");
@@ -26343,6 +26344,7 @@ impl CutileGpuModel {
                 .as_ref()
                 .expect("q4_flush_session_gdn: hist taken");
             let host = hist
+                .clone()
                 .to_host_vec()
                 .sync_on(stream)
                 .expect("q4_flush_session_gdn: hist download failed");
@@ -27030,7 +27032,7 @@ impl CutileGpuModel {
         let ple_emb = q4x
             .ple
             .as_ref()
-            .map(|ple| crate::qwen4::ple_gather(qw, ple, &mut q4state, position, m));
+            .map(|ple| crate::qwen4::ple_gather(qw, ple, &mut q4state, token_ids, position));
 
         // -- residual cell + upload ---------------------------------------
         let mut rs_guard = self.q4_res.borrow_mut();
