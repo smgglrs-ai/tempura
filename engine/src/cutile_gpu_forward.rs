@@ -11448,37 +11448,38 @@ impl CutileGpuModel {
         let st = self.qwen4s.borrow();
         let st = st.as_ref()?;
         // -- blob handles + stored widths --------------------------------
-        let (w_in, kb_down, down_k_store) = if info.gu_q4k {
-            let bg = self
-                .device_weights_q4k
-                .get(&format!("{p}.mlp.moe_blob.gate"))?;
-            let bd = self
-                .device_weights_q4k
-                .get(&format!("{p}.mlp.moe_blob.down"))?;
-            let kb_gu = bg.k_blocks;
-            // the q4k moe kernel's quantize treats the activation as ONE
-            // contiguous [n_slots, k] buffer, so the down arm requires
-            // k == e_inter (the decode arm's implicit constraint)
-            if bd.k_blocks * Q4K_BLOCK_SIZE != e_inter {
-                return None;
+        // gu and down formats are INDEPENDENT (the tiny-config and mixed
+        // UD quants can pair Q4K gate/up with a requant-Q6K down)
+        let (w_in, kb_down, down_k_store) = {
+            let w_in = if info.gu_q4k {
+                let bg = self
+                    .device_weights_q4k
+                    .get(&format!("{p}.mlp.moe_blob.gate"))?;
+                (bg.k_blocks * Q4K_BLOCK_SIZE)
+            } else {
+                let bg = self
+                    .device_weights_q6k
+                    .get(&format!("{p}.mlp.moe_blob.gate"))?;
+                (bg.k_blocks * Q6K_QK)
+            };
+            if info.down_q4k {
+                let bd = self
+                    .device_weights_q4k
+                    .get(&format!("{p}.mlp.moe_blob.down"))?;
+                // the q4k moe kernel's quantize treats the activation as
+                // ONE contiguous [n_slots, k] buffer, so the down arm
+                // requires k == e_inter (the decode arm's implicit
+                // constraint)
+                if bd.k_blocks * Q4K_BLOCK_SIZE != e_inter {
+                    return None;
+                }
+                (w_in, bd.k_blocks, e_inter)
+            } else {
+                let bd = self
+                    .device_weights_q6k
+                    .get(&format!("{p}.mlp.moe_blob.down"))?;
+                (w_in, bd.k_blocks, info.down_k_store)
             }
-            (
-                kb_gu * Q4K_BLOCK_SIZE,
-                bd.k_blocks,
-                bd.k_blocks * Q4K_BLOCK_SIZE,
-            )
-        } else {
-            let bg = self
-                .device_weights_q6k
-                .get(&format!("{p}.mlp.moe_blob.gate"))?;
-            let bd = self
-                .device_weights_q6k
-                .get(&format!("{p}.mlp.moe_blob.down"))?;
-            (
-                bg.k_blocks * Q6K_QK,
-                bd.k_blocks,
-                info.down_k_store,
-            )
         };
         // cutile tile granularity for the gather/pad/combine kernels
         let c = 64usize;
