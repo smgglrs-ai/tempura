@@ -136,10 +136,13 @@ struct Inner {
     acks: Box<[AtomicU64]>,
 
     /// Double-execution probe (2026-12-05 hunt): exec_claims[i] = the last
-    /// generation worker i STARTED executing in phase 3.  A swap returning
-    /// the same value = the worker began the same generation twice -- the
-    /// torn-job crash class (vec_dot n=14/210 on the qwen4 ppl gate).
+    /// generation worker i STARTED executing in phase 3.  A repeat = the
+    /// worker began the same generation twice -- the torn-job crash class
+    /// (vec_dot n=14/210 on the qwen4 ppl gate).  Enabled via
+    /// STATICPAR_PROBE=1 (off by default: even an atomic RMW in phase 3
+    /// perturbs the timing enough to hide the race).
     exec_claims: Box<[AtomicU64]>,
+    probe: AtomicBool,
 
     /// Spin budget per dispatch.  Workers spin this many `spin_loop()` calls
     /// before parking.  Tunable via `STATICPAR_SPIN_BUDGET`.
@@ -206,6 +209,9 @@ impl StaticPool {
             closed_gen: AtomicU64::new(0),
             acks,
             exec_claims,
+            probe: AtomicBool::new(
+                std::env::var("STATICPAR_PROBE").is_ok(),
+            ),
             spin_budget,
             ranges,
             fn_ptr: AtomicU64::new(0),
@@ -562,22 +568,24 @@ fn worker_loop(worker_idx: usize, inner: Arc<Inner>) {
         let start = (packed >> 32) as usize;
         let end = (packed & 0xFFFF_FFFF) as usize;
 
-        // Double-execution probe: phase 3 must begin at most once per
-        // (worker, generation).  A repeat means the worker re-arrived at an
-        // open generation -- the torn-job crash class.  Plain loads/stores:
-        // the slot is worker-private, and an atomic RMW here perturbs the
-        // timing enough to hide the race (measured: 18/18 clean with a
-        // swap-based probe, ~30-50% failure without).
-        let prev_claim = inner.exec_claims[worker_idx].load(Ordering::Relaxed);
-        inner.exec_claims[worker_idx].store(current_gen, Ordering::Relaxed);
-        if prev_claim == current_gen {
-            eprintln!(
-                "[staticpar] DOUBLE EXEC: worker {worker_idx} began gen \
-                 {current_gen} TWICE (last_gen {last_gen}, closed_gen {}, \
-                 ack {})",
-                inner.closed_gen.load(Ordering::Acquire),
-                inner.acks[worker_idx].load(Ordering::Acquire)
-            );
+        // Double-execution probe (STATICPAR_PROBE=1): phase 3 must begin at
+        // most once per (worker, generation).  A repeat means the worker
+        // re-arrived at an open generation -- the torn-job crash class.
+        // Worker-private slot, plain accesses; env-gated OFF by default so
+        // the probe cannot perturb the interleaving it hunts (measured: even
+        // a locked-RMW probe hid the race, 18/18 clean).
+        if inner.probe.load(Ordering::Relaxed) {
+            let prev_claim = inner.exec_claims[worker_idx].load(Ordering::Relaxed);
+            inner.exec_claims[worker_idx].store(current_gen, Ordering::Relaxed);
+            if prev_claim == current_gen {
+                eprintln!(
+                    "[staticpar] DOUBLE EXEC: worker {worker_idx} began gen \
+                     {current_gen} TWICE (last_gen {last_gen}, closed_gen {}, \
+                     ack {})",
+                    inner.closed_gen.load(Ordering::Acquire),
+                    inner.acks[worker_idx].load(Ordering::Acquire)
+                );
+            }
         }
 
         if start < end {
@@ -664,8 +672,11 @@ mod tests {
                     c2[i].fetch_add(1, Ordering::Relaxed);
                 }
             });
-            // park the workers between dispatches (production gap class)
-            std::thread::sleep(std::time::Duration::from_micros(300));
+            // park the workers between dispatches (production gap class),
+            // with jitter so different workers park at different phases
+            std::thread::sleep(std::time::Duration::from_micros(
+                150 + (round % 7) * 50,
+            ));
             if round % 5_000 == 4_999 {
                 // occasionally a longer gap: full park + deep sleep
                 std::thread::sleep(std::time::Duration::from_millis(5));
