@@ -528,11 +528,22 @@ fn worker_loop(worker_idx: usize, inner: Arc<Inner>) {
         // -- PHASE 2: condvar sleep if spin didn't find new work ------------
         let current_gen = if current_gen == last_gen {
             // No dispatch arrived within spin budget -- park.
+            // THE PREDICATE IS `<=`, NOT `==` (the 2026-12-05 root cause):
+            // the dispatcher publishes a new generation in two steps
+            // (gen_atomic first, mutex-guarded gen second).  A worker that
+            // saw gen_atomic = G in phase 1 but parks before the mutex catch-
+            // up finds *gen == G-1 < last_gen == G; with `==` the predicate
+            // is false, wait_while returns IMMEDIATELY with the stale G-1,
+            // last_gen goes BACKWARD, and the worker re-arrives at gens it
+            // already processed (every LATE WORKER message) -- including
+            // re-arrivals at still-open generations, where the second pass
+            // can read dispatch state the next dispatch already overwrote
+            // (the qwen4 ppl torn-job crashes: vec_dot n=14 / n=210).
             let guard = inner.mutex.lock().unwrap();
             let guard = inner
                 .condvar
                 .wait_while(guard, |gen| {
-                    !inner.shutdown.load(Ordering::Relaxed) && *gen == last_gen
+                    !inner.shutdown.load(Ordering::Relaxed) && *gen <= last_gen
                 })
                 .unwrap();
             *guard
