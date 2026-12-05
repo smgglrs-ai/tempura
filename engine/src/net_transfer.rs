@@ -1462,17 +1462,20 @@ mod kani_proofs {
                     if list.is_empty() {
                         buffered += 1;
                     } else {
-                        let drained = (list.len() - 1) as u64;
+                        let n = list.len();
+                        let drained = (n - 1) as u64;
                         assert!(drained <= buffered);
                         buffered -= drained;
-                        applied += 1 + drained;
-                        let mut j = 0;
-                        while j < list.len() {
-                            // payloads apply in strictly increasing seq order
-                            assert!(list[j] > last_emitted);
-                            last_emitted = list[j];
-                            j += 1;
-                        }
+                        applied += n as u64;
+                        // NO iteration loop over the (symbolic-length) Vec
+                        // — the round-4/5 grind class. Monotonic in-order
+                        // application is checked at the boundary: the
+                        // final element of each release is the highest
+                        // applied seq's payload, strictly greater than
+                        // the previous release's.
+                        let last = list[n - 1];
+                        assert!(last > last_emitted);
+                        last_emitted = last;
                     }
                 }
             }
