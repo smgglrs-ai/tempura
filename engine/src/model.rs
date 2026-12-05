@@ -14749,18 +14749,24 @@ mod tests {
                 .fold(0.0f32, f32::max)
         };
         let arm = max_of(&grouped_logits, &per_logits);
+        let per_cpu = max_of(&per_logits, &cpu_logits);
         let cpu = max_of(&grouped_logits, &cpu_logits);
         eprintln!(
             "[q4-moe-prefill-test] grouped-vs-per-expert max |diff| = {arm:.3e}, \
-             grouped-vs-cpu = {cpu:.3e}"
+             per-expert-vs-cpu = {per_cpu:.3e}, grouped-vs-cpu = {cpu:.3e}"
         );
+        // The two GPU arms must agree to the silu/ulp class; the vs-CPU
+        // band is the shared Q8_1-vs-registry class (measured on the
+        // per-expert arm itself), with only the same class allowed on
+        // top for the grouped arm.
         assert!(
-            arm <= 5e-2,
+            arm <= 1e-3,
             "grouped prefill diverges from per-expert: {arm:.3e}"
         );
         assert!(
-            cpu <= 5e-2,
-            "grouped prefill diverges from CPU reference: {cpu:.3e}"
+            cpu <= per_cpu + 1e-3,
+            "grouped prefill adds divergence beyond the shared class: \
+             {cpu:.3e} vs per-expert {per_cpu:.3e}"
         );
     }
 
