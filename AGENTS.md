@@ -198,7 +198,7 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   (`system_fingerprint`, `owned_by`, OTel `service.name`) are `tempura`.
 
 - **verus-verified/** (standalone, own `rust-toolchain.toml`, stable 1.96.0) —
-  deductive proofs for ALL inputs. 83 modules, 622 proof functions. Re-declares
+  deductive proofs for ALL inputs. 84 modules, 640 proof functions. Re-declares
   critical structures in `verus!{}` blocks with specs; proves indexing safety,
   struct invariants, state machines, GQA mapping, causal masking, tensor
   parallel sharding, FP8/f16 encodings, BitNet TQ2/I2S packing roundtrips,
@@ -209,7 +209,9 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   conservation, no double-schedule, no starvation liveness),
   `SpeculativeDecoding.tla`, and `KvTransfer.tla` (the p24 network KV
   transfer state machine: page conservation, no double-count, no early
-  hydration, fail→re-prefill fallback).
+  hydration, fail→re-prefill fallback; liveness arm under
+  `KvTransferLiveness.cfg` — WF on ship-new/deliver-new/re-prefill,
+  TLC-checked clean 2026-12-05).
 
 - **tests-ggml/** — `gen_test_vectors.c` runs against real llama.cpp to
   produce reference binaries (Q4_0/Q4K/Q6K/IQ4XS/IQ4NL quantize/dequant/dot,
@@ -1126,7 +1128,7 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # the system toolchain; the repo's
                          # rust-toolchain.toml nightly-2026-04-03 is for
                          # cargo oxide only)
-./scripts/run-verus.sh   # 622 Verus proof functions, 83 modules
+./scripts/run-verus.sh   # 640 Verus proof functions, 84 modules
 cargo run -p tempura -- --help   # CLI: serve, pull, list, inspect
 cargo run -p tempura -- serve --model /path/to/model.gguf --port 8080
 ```
@@ -1207,7 +1209,7 @@ code:
 ```sh
 cargo test                            # unit + property tests (907 tests)
 cargo kani --package tempura-kernels  # Kani: bounded model checking (254 harnesses)
-./scripts/run-verus.sh               # Verus: deductive unbounded proofs (588 proof fns, 80 modules)
+./scripts/run-verus.sh               # Verus: deductive unbounded proofs (640 proof fns, 84 modules)
 ```
 
 Kani 0.67.0 runs in CI on every PR and push (`.github/workflows/kani.yml`).
@@ -1238,13 +1240,15 @@ math + rope), gemma4 (KV-slot indirection, per-slot head dims), deltanet
 host (round-robin GQA, conv1d history), cutile pool-path mirrors, heap
 sift primitives (topk fused sampler).
 
-**Verus:** 83 modules, 622 proof functions — indexing safety for all Kani
+**Verus:** 84 modules, 640 proof functions — indexing safety for all Kani
 harnesses that generalize (pure integer/bit), plus struct invariants, loop
 proofs, state machines, GPU kernel decomposition, GQA head mapping, tensor
 parallel sharding, causal masking, flash attention tiles, FP8/f16 encoding,
 BitNet TQ2/I2S packing, MXFP4 bounds, NVFP4 UE4M3 encode/decode + split
 layout, end-to-end pipeline composition, and
-weight shape validation.
+weight shape validation; `net_transfer.rs` (2026-12-05): PageAssembler
+conservation for ALL inputs over the linear-scan model (no-double-count
+pigeonhole, hydrated ⟺ complete, duplicates never increment).
 
 **Property tests:** float-specific harnesses (e.g. `head_dim_scale_never_zero_division`,
 `int8_dequant_bounded_error`, `q4k_dequant_value_bounded`) that require IEEE 754

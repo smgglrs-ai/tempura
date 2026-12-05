@@ -204,6 +204,134 @@ changed is the cache shape on both ends.
   source and the receiver's hydration, both gated by the unit + e2e
   tests here).
 
+**UPDATE 5 (2026-12-05, branch `network-disagg`): ROUND 5 — VERIFICATION
+CLOSURE (Kani lever ladder, CI wiring, canonical Verus proofs, TLC
+liveness).** Round 4's recorded levers were measured to exhaustion; the
+honest bottom line first: **the real-code arrival-order harnesses are
+beyond Kani 0.67/CBMC's reach in this crate shape** — seven distinct
+walls were isolated, measured, and each individually removed except the
+last. The CONSERVATION PROPERTY ITSELF is now verified for ALL inputs
+by the new Verus module + the TLC liveness arm (below). No harness was
+deleted or weakened; production `net_transfer.rs` code is untouched
+(every Kani change is `#[cfg(kani)]`-gated).
+
+- **(A) Kani — the measured lever ladder** (fishtank, netdisagg-kani,
+  one `--harness` per run with timeouts; NOTE `--harness` is
+  SUBSTRING-matched — module-qualified names are required or the plain
+  assembler harness silently also runs the paged twin):
+  1. **Drop `#[kani::unwind]`** (mechanism found: the attribute makes
+     Kani pass `--unwind N` to CBMC, whose STATIC goto-unwind pass
+     expands every loop in the whole crate model — the round-4 "~2/3 of
+     cost in unreachable code" profile; without it CBMC unwinds
+     dynamically, paying only executed loops):
+     `assembler_absorbs_any_arrival_order` FAILED — CBMC segfault (139)
+     at 1m47s (the symbolic `num_layers * blocks` loop bounds are a
+     nonlinear product the simplifier cannot prune → the 4096-iteration
+     cap); `paged_…` FAILED — timeout 2400 s / exit 124 (with_dims'
+     symbolic-dim collects grind); `page_roundtrip_arbitrary` FAILED —
+     segfault 139 within a 900 s cap (from_bytes' symbolic-length
+     collects).
+  2. **Round-4 leftovers killed**: two orphaned `cargo kani` trees
+     (multi-`--harness` invocations from round 4) had left CBMCs
+     running 11 h / 10 h at ~23 GB RSS each, still in the unwinding
+     phase — killed by explicit PID (never `pkill -f` patterns that can
+     match a wrapper). Verdict for the no-unwind lever on the
+     symbolic-dims class: **non-terminating within 11 h wall / 23 GB
+     RSS; terminal state is the iteration-cap segfault** (observed at
+     106.8 min on the round-4 assembler run).
+  3. **Fixed dims** (2×2 shape concrete → every production loop trip
+     count concrete; ARRIVAL ORDER still fully symbolic): still timeout
+     — `PageAssembler::find`'s loop over the symbolic Vec length
+     (unwinding past iteration 4300).
+  4. **cfg(kani) bounded scan in `find`** (`KANI_SCAN_CAP = 8`,
+     first-match semantics identical for len ≤ 8; production arm
+     byte-identical): still timeout — the next wall is
+     `drop_in_place<(PageId, ShippedPage)>` iterating the symbolic
+     element count when the assembler is consumed.
+  5. **cfg(kani) drop shim** (`KaniPages`: the SAME Vec storage behind
+     Deref/DerefMut, whose Drop truncates to a constant length before
+     dealloc — leaks payloads under kani, sound there): still timeout —
+     the panic-print machinery: `Result::unwrap`/`assert_eq!` failure
+     branches debug-format their operands, and Kani MODELS the full
+     std panic-print path — `std::fmt::write` → core `memchr_naive`
+     entered once per explored path (~1322 entries × 4 memchr
+     iterations, ~0.3 s each).
+  6. **fmt-free failure paths + assert-then-assume prune** (match
+     Results to literal asserts; `assert!(a == b)` instead of
+     `assert_eq!`; `kani::assume(asm.hydrated())` after the assert that
+     owns the check, pruning into_session/into_paged's not-hydrated
+     `format!` branch): still timeout — the panic sites that remain
+     (every assert, every index bound) each carry the same per-path
+     fmt/memchr cost.
+  7. **`#[kani::stub(std::fmt::write, fmt_write_noop)]` + `-Z
+     stubbing`** — the recorded "stub the unrelated hot loops" lever,
+     finally with a NAMEABLE target (`core::slice::memchr` itself is
+     `doc(hidden)`; panic message text is never a verified property):
+     memchr/fmt GONE from the profile (5286 → 0 unwind messages). The
+     next and final wall surfaced: `drop_in_place<[Vec<f32>]>`
+     unwinding a symbolic length (2780 iterations at the 2400 s kill) —
+     the SessionTransfer materialization's drop glue. NOT attempted
+     per the round-5 stop rule: the ladder above is a complete
+     characterization of the CBMC limits for this harness class.
+     `header_roundtrip_arbitrary` remains **VERIFICATION SUCCESSFUL**
+     (re-confirmed, 5 s user, ZERO memchr unwinds — the contrast
+     harness: no format!/panic-heavy paths).
+  - Kani lessons (round 5, additive to round 4's): (a) `--harness`
+    substring-matches FQNs — qualify or you measure two harnesses at
+    once; (b) `#[kani::unwind]` = tree-wide static expansion, no
+    attribute = dynamic unwinding that cannot prune nonlinear (product)
+    symbolic bounds nor symbolic Vec lengths — both regimes have a
+    grind class; (c) Kani models the panic-print path — stub
+    `std::fmt::write` (`-Z stubbing`) to remove it wholesale from
+    assert-heavy harnesses; (d) `Result::unwrap` debug-formats the Err
+    (expensive failure branch), `Option::unwrap`/`expect` panic with
+    literals (cheap); (e) asserts do NOT prune downstream exploration
+    — assert-then-assume does.
+- **(B) CI wiring** (`.github/workflows/kani.yml`): the
+  self-maintaining `#[kani::proof]` enumeration picks the net_transfer
+  harnesses up automatically (verified by executing the plan python
+  locally: **44 singleton shards + 5 skipped-with-reason**). New
+  SKIP table in plan-engine: harness → recorded reason, printed loudly
+  as "SKIPPED (recorded, not verified)"; fail-closed both ways (a SKIP
+  entry naming a nonexistent harness aborts the plan; an empty run
+  matrix aborts). Skipped: the three symbolic-dims harnesses (verdicts
+  above) + the two fixed-dims twins (lever-ladder verdict). The engine
+  verify step now runs `-Z stubbing` (no-op for harnesses without stub
+  attributes). Runs in CI: `header_roundtrip_arbitrary` (verified).
+- **(C) Verus — canonical conservation proofs for ALL inputs**
+  (`verus-verified/src/net_transfer.rs`, 18 proof fns, wired into
+  `scripts/run-verus.sh`; full run: **1407 verified, 0 errors**): the
+  PageAssembler linear-scan model — arrived ids encode as
+  `layer*bpl+block`, membership is the recursive front-to-back scan
+  (`PageAssembler::find`'s mirror, bridged to existential membership by
+  `scan_agrees`), the arrived SET is built recursively over the Seq
+  (this vstd's `Set::new` is an `Option`, not constructible), and a
+  distinct-sequence's set cardinality equals its length
+  (`seq_set_len_distinct`). Proves: `insert_preserves_inv`,
+  `no_double_count` (pigeonhole over the bounded id domain:
+  `bounded_set_len` by remove-induction on the bound),
+  `hydrated <==> complete` (`full_domain_len` + the missing-page
+  contradiction), `duplicates_never_increment_arrived`,
+  `insert_new_increments_arrived` (exact progress). The round-3 inline
+  `verus!{}` spec in net_transfer.rs (which admitted
+  `arrived+1 <= expected+1`) stays as documentation; the canonical
+  unbounded proofs live here.
+- **(C') TLC liveness arm** (`tla/KvTransferLiveness.cfg`, new; the
+  safety `KvTransfer.cfg` is UNTOUCHED and re-checked clean on the
+  extended module): `FairSpec` = Spec + WF on `ShipNew` (sender
+  eventually ships a not-yet-shipped page), `DeliverNew` (backend
+  eventually delivers a sent-but-unabsorbed page — arbitrary
+  order/batching stay free, only stalling is ruled out), `RePrefill`;
+  `Fail` deliberately unfair (a permanently failing backend must not
+  be forced to occur). `LivenessFair` — an unhydrated unfailed session
+  always eventually hydrates or fails, and a failed session always
+  re-prefills — **PASS** (TLC 2026.11, 2185 distinct states, 1 s).
+- **Gates:** engine battery on fishtank **274/274** (at 6b94967; the
+  later commits are cfg(kani)/CI/docs-only and do not compile under
+  `cargo test`); run-verus.sh 1407/0; TLC safety + liveness clean; the
+  pd-*.sh gates not re-run (no production net_transfer.rs change —
+  every Kani lever landed under `#[cfg(kani)]`).
+
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route

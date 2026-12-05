@@ -105,6 +105,19 @@ jobs:
                   "coverage: the proptest battery + "
                   "header_roundtrip_arbitrary (SUCCESSFUL). "
                   "docs/status UPDATE 4/5.",
+              "assembler_absorbs_any_arrival_order_fixed_dims":
+                  "timeout at 2400 s after SIX measured levers (unwind-drop, "
+                  "fixed dims, cfg(kani) bounded find scan, cfg(kani) drop "
+                  "shim, fmt-free failure paths + assert-then-assume prune, "
+                  "std::fmt::write stub) -- each removed one wall and exposed "
+                  "the next; the final wall is drop_in_place<[Vec<f32>]> "
+                  "unwinding a symbolic length. The conservation property is "
+                  "verified for ALL inputs by verus-verified/src/"
+                  "net_transfer.rs + TLC KvTransfer. docs/status UPDATE 5.",
+              "paged_assembler_absorbs_any_arrival_order_fixed_dims":
+                  "same measured chain as assembler_absorbs_any_arrival_"
+                  "order_fixed_dims (final wall identical). docs/status "
+                  "UPDATE 5.",
           }
 
           names = []
