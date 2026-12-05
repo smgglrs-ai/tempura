@@ -82,6 +82,17 @@ fn main() {
         .filter(|s| !s.is_empty())
         .collect();
 
+    // The NIXL receiver arena must hold one session stream per slot (half
+    // the arena each, double-buffered). The backend default (64 MiB) is
+    // too small for eval-shape sessions — a 257-token qwen3-0.6B prefill
+    // is ~60 MB of f32 KV — so default the harness to a roomier arena
+    // unless the caller pinned one. (The coordinator's fixed default is
+    // the same latent limit; recorded in docs/status round 8.)
+    #[cfg(feature = "nixl")]
+    if std::env::var("TEMPURA_NIXL_ARENA_MB").is_err() {
+        std::env::set_var("TEMPURA_NIXL_ARENA_MB", "256");
+    }
+
     println!("=== tempura PD perplexity gate (round 8) ===");
     println!("  Model:  {}", model_path.display());
     println!("  Corpus: {}", corpus_path.display());
