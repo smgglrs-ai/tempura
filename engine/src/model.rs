@@ -14414,7 +14414,7 @@ mod tests {
     ) -> crate::weights::QuantizedWeights {
         use rand::{Rng, SeedableRng};
         use tempura_kernels::ggml::GgmlType;
-        let t = qwen4_random_weight_map(cfg, seed);
+        let mut t = qwen4_random_weight_map(cfg, seed);
         let h = cfg.hidden_size;
         let e_inter = cfg.intermediate_size;
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x5a5a);
