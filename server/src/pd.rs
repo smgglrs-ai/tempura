@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use axum::extract::{State, Json};
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use tempura_engine::model::argmax;
 use tempura_engine::kv_cache::PagedKvCache;
@@ -294,46 +295,12 @@ pub async fn pd_prefill(
     Ok(Json(PdPrefillResponse {}))
 }
 
-/// Decode-role /v1/completions: hydrate the session the prefill worker
-/// ships, decode, and return a normal completion response.
-pub async fn completions_pd(
-    state: &AppState,
+/// Register a waiter, trigger the prefill handoff, and await hydration.
+async fn hydrate_session(
     pd: &Arc<PdCoordinator>,
-    req: CompletionRequest,
     token_ids: Vec<u32>,
-    params: SamplingParams,
-) -> Result<Json<CompletionResponse>, (StatusCode, String)> {
-    if pd.role != PdRole::Decode {
-        return Err((
-            StatusCode::NOT_IMPLEMENTED,
-            "this is a --pd-role prefill worker: send completion requests to \
-             the decode worker's endpoint".into(),
-        ));
-    }
-    if req.stream {
-        return Err((
-            StatusCode::NOT_IMPLEMENTED,
-            "pd v1 supports non-streaming completions only".into(),
-        ));
-    }
-    if req.n != 1 {
-        return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 supports n=1 only".into()));
-    }
-    if req.logprobs.is_some() {
-        return Err((
-            StatusCode::NOT_IMPLEMENTED,
-            "pd v1 does not support logprobs".into(),
-        ));
-    }
-
-    let tokenizer = state.tokenizer.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "No tokenizer loaded".into(),
-    ))?;
-    let eos_token = tokenizer.eos_token_id();
-    let seed = req.seed.unwrap_or(42);
-    let max_tokens = req.max_tokens as usize;
-
+    seed: u64,
+) -> Result<SessionTransfer, (StatusCode, String)> {
     let session_id = pd.next_session_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
@@ -363,27 +330,88 @@ pub async fn completions_pd(
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
     }
 
-    let transfer = match tokio::time::timeout(HYDRATION_TIMEOUT, rx).await {
-        Ok(Ok(Ok(t))) => t,
+    match tokio::time::timeout(HYDRATION_TIMEOUT, rx).await {
+        Ok(Ok(Ok(t))) => Ok(t),
         Ok(Ok(Err(e))) => {
             pd.waiters.lock().unwrap().remove(&session_id);
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("hydrate: {e}")));
+            Err((StatusCode::INTERNAL_SERVER_ERROR, format!("hydrate: {e}")))
         }
         Ok(Err(_)) => {
             pd.waiters.lock().unwrap().remove(&session_id);
-            return Err((
+            Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "hydrator dropped the session".into(),
-            ));
+            ))
         }
         Err(_) => {
             pd.waiters.lock().unwrap().remove(&session_id);
-            return Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                "hydration timed out".into(),
-            ));
+            Err((StatusCode::GATEWAY_TIMEOUT, "hydration timed out".into()))
         }
-    };
+    }
+}
+
+/// A completion produced by the pd path: the plain JSON body or an SSE
+/// stream (stream:true).
+pub enum PdCompletion {
+    Json(Json<CompletionResponse>),
+    Stream(axum::response::Response),
+}
+
+/// Decode-role /v1/completions: hydrate the session the prefill worker
+/// ships, decode, and return a normal completion response (streaming SSE
+/// for stream:true -- the decode loop is local after hydration, so tokens
+/// stream as they are produced).
+pub async fn completions_pd(
+    state: &AppState,
+    pd: &Arc<PdCoordinator>,
+    req: CompletionRequest,
+    token_ids: Vec<u32>,
+    params: SamplingParams,
+) -> Result<PdCompletion, (StatusCode, String)> {
+    if pd.role != PdRole::Decode {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "this is a --pd-role prefill worker: send completion requests to \
+             the decode worker's endpoint"
+                .into(),
+        ));
+    }
+    if req.n != 1 {
+        return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 supports n=1 only".into()));
+    }
+    if req.logprobs.is_some() {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "pd v1 does not support logprobs".into(),
+        ));
+    }
+
+    let tokenizer = state.tokenizer.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "No tokenizer loaded".into(),
+    ))?;
+    let eos_token = tokenizer.eos_token_id();
+    let seed = req.seed.unwrap_or(42);
+    let max_tokens = req.max_tokens as usize;
+
+    let transfer = hydrate_session(pd, token_ids.clone(), seed).await?;
+
+    if req.stream {
+        let response = stream_decode_sse(
+            Arc::clone(&pd.model),
+            pd.config.clone(),
+            transfer,
+            max_tokens,
+            params,
+            eos_token,
+            tokenizer.clone(),
+            req.model.clone(),
+            format!("cmpl-{}", uuid::Uuid::new_v4()),
+            StreamChunkShape::TextCompletion,
+        )
+        .await;
+        return Ok(PdCompletion::Stream(response));
+    }
 
     let model = Arc::clone(&pd.model);
     let config = pd.config.clone();
@@ -401,7 +429,7 @@ pub async fn completions_pd(
 
     let prompt_tokens = token_ids.len() as u32;
     let completion_tokens = generated.len() as u32;
-    Ok(Json(CompletionResponse {
+    Ok(PdCompletion::Json(Json(CompletionResponse {
         id: format!("cmpl-{}", uuid::Uuid::new_v4()),
         object: "text_completion".to_string(),
         created: 0,
@@ -417,19 +445,241 @@ pub async fn completions_pd(
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
         },
-    }))
+    })))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StreamChunkShape {
+    TextCompletion,
+    Chat,
+}
+
+/// Run the local decode on a blocking thread, forwarding each emitted
+/// token to an SSE pump (prefix-delta text: each chunk carries the bytes
+/// the new token added to the full-sequence decode, so the concatenated
+/// stream equals the non-streaming completion text exactly).
+async fn stream_decode_sse(
+    model: Arc<CpuModel>,
+    config: tempura_engine::ModelConfig,
+    transfer: SessionTransfer,
+    max_tokens: usize,
+    params: SamplingParams,
+    eos_token: Option<u32>,
+    tokenizer: std::sync::Arc<tempura_engine::tokenizer::Tokenizer>,
+    model_name: String,
+    request_id: String,
+    shape: StreamChunkShape,
+) -> axum::response::Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<u32>(16);
+    let (ev_tx, ev_rx) =
+        tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(16);
+
+    tokio::task::spawn_blocking(move || {
+        decode_from_transfer_sink(
+            &model,
+            &config,
+            transfer,
+            max_tokens,
+            &params,
+            eos_token,
+            &mut |t| {
+                let _ = tok_tx.blocking_send(t);
+            },
+        );
+    });
+
+    tokio::spawn(async move {
+        let mut generated: Vec<u32> = Vec::new();
+        let mut prev_text = String::new();
+        while let Some(t) = tok_rx.recv().await {
+            generated.push(t);
+            let text = tokenizer.decode(&generated).unwrap_or_default();
+            if !text.starts_with(&prev_text) {
+                continue;
+            }
+            let delta = text[prev_text.len()..].to_string();
+            prev_text = text;
+            if delta.is_empty() {
+                continue;
+            }
+            let data = match shape {
+                StreamChunkShape::TextCompletion => serde_json::json!({
+                    "id": request_id,
+                    "object": "text_completion.chunk",
+                    "created": 0,
+                    "model": model_name,
+                    "choices": [{ "index": 0, "text": delta, "finish_reason": null }],
+                })
+                .to_string(),
+                StreamChunkShape::Chat => {
+                    let chunk = crate::sse::ChatCompletionChunk {
+                        id: request_id.clone(),
+                        object: "chat.completion.chunk".to_string(),
+                        created: 0,
+                        model: model_name.clone(),
+                        choices: vec![crate::sse::ChunkChoice {
+                            index: 0,
+                            delta: crate::sse::ChunkDelta {
+                                role: None,
+                                content: Some(delta.to_string()),
+                                tool_calls: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    };
+                    serde_json::to_string(&chunk).unwrap()
+                }
+            };
+            if ev_tx.send(Ok(Event::default().data(data))).await.is_err() {
+                break;
+            }
+        }
+        let finish = match shape {
+            StreamChunkShape::TextCompletion => serde_json::json!({
+                "id": request_id,
+                "object": "text_completion.chunk",
+                "created": 0,
+                "model": model_name,
+                "choices": [{ "index": 0, "text": "", "finish_reason": "stop" }],
+            })
+            .to_string(),
+            StreamChunkShape::Chat => {
+                let chunk = crate::sse::ChatCompletionChunk {
+                    id: request_id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created: 0,
+                    model: model_name.clone(),
+                    choices: vec![crate::sse::ChunkChoice {
+                        index: 0,
+                        delta: crate::sse::ChunkDelta {
+                            role: None,
+                            content: None,
+                            tool_calls: None,
+                        },
+                        finish_reason: Some("stop".to_string()),
+                    }],
+                    usage: None,
+                };
+                serde_json::to_string(&chunk).unwrap()
+            }
+        };
+        let _ = ev_tx.send(Ok(Event::default().data(finish))).await;
+        let _ = ev_tx.send(Ok(Event::default().data("[DONE]"))).await;
+    });
+
+    Sse::new(ReceiverStream::new(ev_rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Decode-role /v1/chat/completions: the same hydrate+decode core as
+/// [`completions_pd`] with the chat request/response (and streaming)
+/// shapes. v1: n=1, no tools/logprobs/guided decoding.
+pub async fn chat_completions_pd(
+    state: &AppState,
+    pd: &Arc<PdCoordinator>,
+    req: crate::api::ChatCompletionRequest,
+    token_ids: Vec<u32>,
+    params: SamplingParams,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    if req.n != 1 {
+        return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 supports n=1 only".into()));
+    }
+    if req.logprobs.unwrap_or(false) {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "pd v1 does not support logprobs".into(),
+        ));
+    }
+    if req.tools.is_some() {
+        return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 does not support tools".into()));
+    }
+
+    let tokenizer = state.tokenizer.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "No tokenizer loaded".into(),
+    ))?;
+    let eos_token = tokenizer.eos_token_id();
+    let seed = req.seed.unwrap_or(42);
+    let max_tokens = req.max_tokens as usize;
+
+    let transfer = hydrate_session(pd, token_ids.clone(), seed).await?;
+
+    if req.stream {
+        return Ok(stream_decode_sse(
+            Arc::clone(&pd.model),
+            pd.config.clone(),
+            transfer,
+            max_tokens,
+            params,
+            eos_token,
+            tokenizer.clone(),
+            req.model.clone(),
+            format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+            StreamChunkShape::Chat,
+        )
+        .await);
+    }
+
+    let model = Arc::clone(&pd.model);
+    let config = pd.config.clone();
+    let generated = tokio::task::spawn_blocking(move || {
+        decode_from_transfer(&model, &config, transfer, max_tokens, &params, eos_token)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?;
+
+    let full_text = tokenizer
+        .decode(&generated)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
+    let (text, finish_reason) = crate::api::check_stop_sequences(&full_text, &stop_sequences);
+
+    let prompt_tokens = token_ids.len() as u32;
+    let completion_tokens = generated.len() as u32;
+    Ok(axum::Json(crate::api::ChatCompletionResponse {
+        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+        object: "chat.completion".to_string(),
+        created: 0,
+        model: req.model,
+        system_fingerprint: format!("tempura-{}", env!("CARGO_PKG_VERSION")),
+        choices: vec![crate::api::ChatChoice {
+            index: 0,
+            message: crate::api::ChatMessage {
+                role: "assistant".to_string(),
+                content: Some(text.to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            finish_reason: finish_reason.to_string(),
+            logprobs: None,
+        }],
+        usage: crate::api::Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        },
+    })
+    .into_response())
 }
 
 /// Decode from a hydrated transfer, replicating `TransformerModel::generate`
 /// after the prefill forward (greedy: argmax, matching generate's greedy
-/// tail; sampled: the sampler chain over the transfer's rng).
-pub fn decode_from_transfer(
+/// tail; sampled: the sampler chain over the transfer's rng). `on_token`
+/// fires per EMITTED token (the eos break happens before emission, same
+/// as generate).
+pub fn decode_from_transfer_sink(
     model: &CpuModel,
     config: &tempura_engine::ModelConfig,
     transfer: SessionTransfer,
     max_new_tokens: usize,
     params: &SamplingParams,
     eos_token: Option<u32>,
+    on_token: &mut dyn FnMut(u32),
 ) -> Vec<u32> {
     let last_logits = transfer.last_logits.clone();
     let mut session = InferenceSession::from_transfer(transfer, config, TraceLevel::Off);
@@ -455,6 +705,7 @@ pub fn decode_from_transfer(
         model.pipeline.sampler.sample_token(&probs, rng_ref)
     };
     let mut generated = vec![first_token];
+    on_token(first_token);
 
     for _ in 1..max_new_tokens {
         if eos_token == Some(*generated.last().unwrap()) {
@@ -481,8 +732,29 @@ pub fn decode_from_transfer(
             model.pipeline.sampler.sample_token(&probs, rng_ref)
         };
         generated.push(token);
+        on_token(token);
     }
     generated
+}
+
+/// Non-streaming convenience wrapper over [`decode_from_transfer_sink`].
+pub fn decode_from_transfer(
+    model: &CpuModel,
+    config: &tempura_engine::ModelConfig,
+    transfer: SessionTransfer,
+    max_new_tokens: usize,
+    params: &SamplingParams,
+    eos_token: Option<u32>,
+) -> Vec<u32> {
+    decode_from_transfer_sink(
+        model,
+        config,
+        transfer,
+        max_new_tokens,
+        params,
+        eos_token,
+        &mut |_| {},
+    )
 }
 
 fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> Result<(), String> {
@@ -623,6 +895,29 @@ mod tests {
         let got = decode_from_transfer(&model, &config, transfer, 5, &params, None);
 
         assert_eq!(expected, got);
+    }
+
+    #[test]
+    fn decode_from_transfer_sink_emits_tokens_in_order() {
+        let (config, model) = build_model();
+        let mut session = InferenceSession::new(&config, TraceLevel::Off, 42);
+        let logits = model.forward(&mut session, PROMPT);
+        let transfer = session.to_transfer_with_logits(logits);
+
+        let expected =
+            decode_from_transfer(&model, &config, transfer.clone(), 5, &params(), None);
+        let mut streamed = Vec::new();
+        let got = decode_from_transfer_sink(
+            &model,
+            &config,
+            transfer,
+            5,
+            &params(),
+            None,
+            &mut |t| streamed.push(t),
+        );
+        assert_eq!(expected, got);
+        assert_eq!(expected, streamed, "the sink must see every emitted token in order");
     }
 
     #[test]

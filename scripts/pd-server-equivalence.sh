@@ -163,3 +163,66 @@ for i in $(seq 0 $((CONCURRENCY - 1))); do
     fi
 done
 echo "PASS: $CONCURRENCY concurrent decode-role clients are per-request text-identical to the monolithic server"
+
+# ---- round 7: streaming SSE through the decode role --------------------
+# stream:true on the pd path must emit the same text token-by-token
+# (prefix-delta chunks) and terminate with a finish chunk + [DONE].
+echo "== streaming (stream:true) through the decode role =="
+SSE_BODY=$(curl -sfN "http://127.0.0.1:$DECODE_PORT/v1/completions" \
+    -H 'Content-Type: application/json' \
+    -d "{\"model\":\"pd\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"temperature\":0.0,\"seed\":42,\"stream\":true}")
+if [ -z "$SSE_BODY" ]; then
+    echo "FAIL: empty SSE response from the decode role"
+    exit 1
+fi
+if ! echo "$SSE_BODY" | grep -q '^data: \[DONE\]'; then
+    echo "FAIL: pd stream did not terminate with [DONE]"
+    exit 1
+fi
+STREAM_TEXT=$(echo "$SSE_BODY" | grep '^data: ' | grep -v '\[DONE\]' \
+    | grep -o '"text":"[^"]*"' | sed 's/"text":"//; s/"$//' | tr -d '\n')
+if [ "$STREAM_TEXT" != "$MONO_TEXT" ]; then
+    echo "FAIL: pd stream text differs from monolithic"
+    echo "  monolithic: $MONO_TEXT"
+    echo "  streamed:   $STREAM_TEXT"
+    exit 1
+fi
+echo "PASS: pd streaming completion is text-identical to the monolithic server"
+
+# ---- round 7: chat completions parity (non-streaming + streaming) ------
+echo "== chat completions parity =="
+CHAT_BODY='{"model":"pd","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42}'
+MONO_CHAT=$(curl -sf "http://127.0.0.1:$MONO_PORT/v1/chat/completions" \
+    -H 'Content-Type: application/json' -d "$CHAT_BODY")
+PD_CHAT=$(curl -sf "http://127.0.0.1:$DECODE_PORT/v1/chat/completions" \
+    -H 'Content-Type: application/json' -d "$CHAT_BODY")
+MONO_CHAT_TEXT=$(echo "$MONO_CHAT" | sed -n 's/.*"content":"\([^"]*\)".*/\1/p')
+PD_CHAT_TEXT=$(echo "$PD_CHAT" | sed -n 's/.*"content":"\([^"]*\)".*/\1/p')
+if [ -z "$MONO_CHAT_TEXT" ] || [ -z "$PD_CHAT_TEXT" ]; then
+    echo "FAIL: could not extract chat text (monolithic: '$MONO_CHAT_TEXT', pd: '$PD_CHAT_TEXT')"
+    exit 1
+fi
+if [ "$MONO_CHAT_TEXT" != "$PD_CHAT_TEXT" ]; then
+    echo "FAIL: pd chat differs from monolithic"
+    echo "  monolithic: $MONO_CHAT_TEXT"
+    echo "  pd:         $PD_CHAT_TEXT"
+    exit 1
+fi
+echo "PASS: pd chat completion is text-identical to the monolithic server"
+
+CHAT_STREAM_BODY='{"model":"pd","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42,"stream":true}'
+PD_CHAT_SSE=$(curl -sfN "http://127.0.0.1:$DECODE_PORT/v1/chat/completions" \
+    -H 'Content-Type: application/json' -d "$CHAT_STREAM_BODY")
+if [ -z "$PD_CHAT_SSE" ] || ! echo "$PD_CHAT_SSE" | grep -q '^data: \[DONE\]'; then
+    echo "FAIL: pd chat stream missing or did not terminate with [DONE]"
+    exit 1
+fi
+PD_CHAT_STREAM_TEXT=$(echo "$PD_CHAT_SSE" | grep '^data: ' | grep -v '\[DONE\]' \
+    | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n')
+if [ "$PD_CHAT_STREAM_TEXT" != "$MONO_CHAT_TEXT" ]; then
+    echo "FAIL: pd chat stream text differs from monolithic"
+    echo "  monolithic: $MONO_CHAT_TEXT"
+    echo "  streamed:   $PD_CHAT_STREAM_TEXT"
+    exit 1
+fi
+echo "PASS: pd streaming chat is text-identical to the monolithic server"
