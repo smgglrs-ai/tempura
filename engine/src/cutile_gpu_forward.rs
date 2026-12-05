@@ -4614,8 +4614,10 @@ impl CutileGpuModel {
                     let Some(e_inter_l) = out_cols(&e0g, h) else {
                         continue;
                     };
-                    // gate/up: uniform raw-Q4K across ALL experts (the 35B
-                    // UD shape). Other layouts keep the per-expert path.
+                    // gate/up: uniform raw-Q4K across ALL experts, or the
+                    // uniform Q6K requant set (the 35B UD experts are
+                    // IQ4_XS -> requant Q6K). Other mixes keep the
+                    // per-expert path.
                     let gu_bytes = e_inter_l * (h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
                     let gu_q4k = upload_raw_q4k
                         && h % Q4K_BLOCK_SIZE == 0
@@ -4626,7 +4628,15 @@ impl CutileGpuModel {
                                 && qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
                                     .map_or(false, |b| b.len() == gu_bytes)
                         });
-                    if !gu_q4k {
+                    let gu_q6k = !gu_q4k
+                        && e_inter_l > 0
+                        && h % Q6K_QK == 0
+                        && (0..n_experts).all(|e| {
+                            dw_q6k.contains_key(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                && dw_q6k
+                                    .contains_key(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                        });
+                    if !gu_q4k && !gu_q6k {
                         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
                             let n_g = (0..n_experts)
                                 .filter(|&e| {
@@ -4686,55 +4696,123 @@ impl CutileGpuModel {
                     // Build + upload the blobs, then replace the per-expert
                     // entries with non-owning views (the insert drops the
                     // old owned tensors -- net VRAM unchanged).
-                    let mut blob_gate: Vec<u8> = Vec::new();
-                    let mut blob_up: Vec<u8> = Vec::new();
-                    for e in 0..n_experts {
-                        blob_gate.extend_from_slice(
-                            qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
-                                .unwrap(),
-                        );
-                        blob_up.extend_from_slice(
-                            qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
-                                .unwrap(),
-                        );
-                    }
                     let n_blob_gu = n_experts * e_inter_l;
-                    Self::upload_q4k_bytes(
-                        matmul.stream(),
-                        &mut dw_q4k,
-                        &format!("{p}.mlp.moe_blob.gate"),
-                        &blob_gate,
-                        n_blob_gu,
-                        h,
-                        true,
-                    )?;
-                    Self::upload_q4k_bytes(
-                        matmul.stream(),
-                        &mut dw_q4k,
-                        &format!("{p}.mlp.moe_blob.up"),
-                        &blob_up,
-                        n_blob_gu,
-                        h,
-                        true,
-                    )?;
-                    for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
-                        let (bt, kb) = {
-                            let b = dw_q4k
-                                .get(&format!("{p}.mlp.moe_blob.{blob_name}"))
-                                .unwrap();
-                            (b.tensor.clone(), b.k_blocks)
-                        };
+                    if gu_q4k {
+                        let mut blob_gate: Vec<u8> = Vec::new();
+                        let mut blob_up: Vec<u8> = Vec::new();
                         for e in 0..n_experts {
-                            let view = qwen4_blob_view_q4k(&bt, kb, e, e_inter_l);
-                            dw_q4k.insert(
-                                format!("{p}.mlp.experts.{e}.{kind}.weight"),
-                                DeviceWeightQ4K {
-                                    tensor: view,
-                                    n: e_inter_l,
+                            blob_gate.extend_from_slice(
+                                qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                    .unwrap(),
+                            );
+                            blob_up.extend_from_slice(
+                                qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                    .unwrap(),
+                            );
+                        }
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.gate"),
+                            &blob_gate,
+                            n_blob_gu,
+                            h,
+                            true,
+                        )?;
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.up"),
+                            &blob_up,
+                            n_blob_gu,
+                            h,
+                            true,
+                        )?;
+                        for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
+                            let (bt, kb) = {
+                                let b = dw_q4k
+                                    .get(&format!("{p}.mlp.moe_blob.{blob_name}"))
+                                    .unwrap();
+                                (b.tensor.clone(), b.k_blocks)
+                            };
+                            for e in 0..n_experts {
+                                let view = qwen4_blob_view_q4k(&bt, kb, e, e_inter_l);
+                                dw_q4k.insert(
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight"),
+                                    DeviceWeightQ4K {
+                                        tensor: view,
+                                        n: e_inter_l,
+                                        k_blocks: kb,
+                                        uses_raw_gguf: true,
+                                    },
+                                );
+                            }
+                        }
+                    } else {
+                        // Q6K gate/up blob (the requant class): per-expert
+                        // encoding IDENTICAL to the jobs loop's
+                        // upload_q6k_requant_padded over the dequantized
+                        // data -- the blob bytes are the same, so per-slot
+                        // math is bit-identical either way.
+                        let k_store_gu = h.div_ceil(Q6K_QK) * Q6K_QK;
+                        let kb = k_store_gu / Q6K_QK;
+                        for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
+                            let mut blob: Vec<u32> = Vec::new();
+                            for e in 0..n_experts {
+                                let name =
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight");
+                                let data = Self::dequantize(qw, &name, e_inter_l * h)
+                                    .expect("qwen4 moe gu blob: dequantize failed");
+                                blob.extend(Self::encode_q6k_padded(
+                                    &data,
+                                    e_inter_l,
+                                    h,
+                                    k_store_gu,
+                                )?);
+                            }
+                            let tensor: Arc<Tensor<u32>> =
+                                api::copy_host_vec_to_device(&Arc::new(blob))
+                                    .sync_on(matmul.stream())
+                                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                        e.to_string(),
+                                    ))?
+                                    .reshape(&[n_blob_gu * kb * Q6K_PACKED_U32S])
+                                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                        e.to_string(),
+                                    ))?
+                                    .into();
+                            dw_q6k.insert(
+                                format!("{p}.mlp.moe_blob.{blob_name}"),
+                                DeviceWeightQ6K {
+                                    tensor: tensor.clone(),
+                                    n: n_blob_gu,
                                     k_blocks: kb,
-                                    uses_raw_gguf: true,
                                 },
                             );
+                            for e in 0..n_experts {
+                                let dptr = tensor.device_pointer().cu_deviceptr()
+                                    + ((e * e_inter_l * kb * Q6K_PACKED_U32S) as u64 * 4);
+                                // SAFETY: read-only alias view into the blob
+                                // at a 4-byte aligned offset; the blob entry
+                                // in the same dw_q6k map outlives it.
+                                let view: Arc<Tensor<u32>> = unsafe {
+                                    Tensor::<u32>::borrow_raw_parts(
+                                        dptr,
+                                        tensor.context().clone(),
+                                        vec![(e_inter_l * kb * Q6K_PACKED_U32S) as i32],
+                                        vec![1],
+                                    )
+                                }
+                                .into();
+                                dw_q6k.insert(
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight"),
+                                    DeviceWeightQ6K {
+                                        tensor: view,
+                                        n: e_inter_l,
+                                        k_blocks: kb,
+                                    },
+                                );
+                            }
                         }
                     }
                     // down blob
@@ -4840,7 +4918,7 @@ impl CutileGpuModel {
                         layer,
                         Qwen4MoeLayerGpu {
                             e_inter: e_inter_l,
-                            gu_q4k: true,
+                            gu_q4k,
                             down_q4k,
                             down_k_store,
                         },
@@ -4848,7 +4926,8 @@ impl CutileGpuModel {
                     if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
                         eprintln!(
                             "[q4-gpu] moe blobs layer {layer}: experts={n_experts} \
-                             e_inter={e_inter_l} gu=Q4K down={} k_store={down_k_store}",
+                             e_inter={e_inter_l} gu={} down={} k_store={down_k_store}",
+                            if gu_q4k { "Q4K" } else { "Q6K" },
                             if down_q4k { "Q4K" } else { "Q6K" }
                         );
                     }
