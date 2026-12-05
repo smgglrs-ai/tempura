@@ -407,6 +407,113 @@ struct DeviceWeightQ4K {
     uses_raw_gguf: bool,
 }
 
+/// Non-owning per-expert view into a raw-Q4K MoE blob (qwen4 stage-2
+/// round 2): expert `e`'s [n_e, k_blocks, 36-u32] slice of the
+/// contiguous [n_experts, n_e, k_blocks, 36] blob. The blob entry in
+/// the same `device_weights_q4k` map outlives the views.
+fn qwen4_blob_view_q4k(
+    blob_tensor: &Arc<Tensor<u32>>,
+    k_blocks: usize,
+    e: usize,
+    n_e: usize,
+) -> Arc<Tensor<u32>> {
+    let elems = n_e * k_blocks * 36;
+    let dptr = blob_tensor.device_pointer().cu_deviceptr()
+        + ((e * elems) as u64 * std::mem::size_of::<u32>() as u64);
+    // SAFETY: read-only alias at a 4-byte aligned offset (144 B per raw
+    // Q4K block); the blob tensor is kept alive by the same map.
+    unsafe {
+        Tensor::<u32>::borrow_raw_parts(
+            dptr,
+            blob_tensor.context().clone(),
+            vec![elems as i32],
+            vec![1],
+        )
+    }
+    .into()
+}
+
+/// Pack raw GGUF Q6_K block bytes (210 per block) into the GPU's
+/// 53-u32-per-block layout (the per-block body of `upload_q6k_bytes`,
+/// extracted so the qwen4 MoE down blob can concat the IDENTICAL
+/// per-expert encoding).
+fn pack_q6k_gguf_bytes(bytes: &[u8], n: usize, k: usize) -> Vec<u32> {
+    debug_assert!(k % Q6K_QK == 0);
+    let k_blocks = k / Q6K_QK;
+    let mut packed: Vec<u32> = Vec::with_capacity(n * k_blocks * Q6K_PACKED_U32S);
+    const Q6K_BYTES: usize = 210;
+    for row in 0..n {
+        for blk in 0..k_blocks {
+            let off = (row * k_blocks + blk) * Q6K_BYTES;
+            let block = &bytes[off..off + Q6K_BYTES];
+            let ql = &block[0..128];
+            let qh = &block[128..192];
+            let scales = &block[192..208];
+            let d_bits = u16::from_le_bytes([block[208], block[209]]);
+            let d_f32 = f16_bits_to_f32_inline(d_bits);
+            packed.push(d_f32.to_bits());
+            for w in 0..4usize {
+                let b0 = ((scales[w * 4] as i8) as i32 + 128) as u8;
+                let b1 = ((scales[w * 4 + 1] as i8) as i32 + 128) as u8;
+                let b2 = ((scales[w * 4 + 2] as i8) as i32 + 128) as u8;
+                let b3 = ((scales[w * 4 + 3] as i8) as i32 + 128) as u8;
+                packed.push(
+                    (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24),
+                );
+            }
+            for i in 0..32usize {
+                let w = (ql[i * 4] as u32)
+                    | ((ql[i * 4 + 1] as u32) << 8)
+                    | ((ql[i * 4 + 2] as u32) << 16)
+                    | ((ql[i * 4 + 3] as u32) << 24);
+                packed.push(w);
+            }
+            for i in 0..16usize {
+                let w = (qh[i * 4] as u32)
+                    | ((qh[i * 4 + 1] as u32) << 8)
+                    | ((qh[i * 4 + 2] as u32) << 16)
+                    | ((qh[i * 4 + 3] as u32) << 24);
+                packed.push(w);
+            }
+        }
+    }
+    packed
+}
+
+/// Q8_1 quantize scratch keyed by k_total (the oxide q4k moe host
+/// wrapper's sizing: qs k_total/4 u32s, ds ceil(k_total/32)) --
+/// persistent cells so the decode step never syncs an alloc.
+fn qwen4_take_q8_scratch(
+    qs_map: &RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    ds_map: &RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    k_total: usize,
+    stream: &Arc<cuda_core::Stream>,
+) -> (Arc<Tensor<u32>>, Arc<Tensor<u32>>) {
+    let qs = {
+        let mut m = qs_map.borrow_mut();
+        m.get(&k_total).cloned().unwrap_or_else(|| {
+            let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[k_total / 4])
+                .sync_on(stream)
+                .expect("q4 moe: q8 qs alloc failed")
+                .into();
+            m.insert(k_total, t.clone());
+            t
+        })
+    };
+    let ds = {
+        let mut m = ds_map.borrow_mut();
+        m.get(&k_total).cloned().unwrap_or_else(|| {
+            let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[k_total.div_ceil(32)])
+                .sync_on(stream)
+                .expect("q4 moe: q8 ds alloc failed")
+                .into();
+            m.insert(k_total, t.clone());
+            t
+        })
+    };
+    (qs, ds)
+}
+
 /// MXFP4-quantized projection weight in E2M1 packed nibble + UE8M0 block-scale format.
 ///
 /// Each row has `k_blocks32` blocks of 32 elements:
@@ -988,12 +1095,66 @@ struct MlaSiluPadBufs {
     out: Arc<Tensor<f32>>,
 }
 
+/// Per-layer grouped-MoE decode dispatch info (qwen4 stage-2 round 2,
+/// the mla-fast3/4 blob pattern): which device map holds each
+/// projection's contiguous expert blob and the stored K width of the
+/// down blob. Built by the qwen4 upload branch; `qwen4_moe_grouped`
+/// reads it to run ONE grouped GEMV per projection over the selected
+/// experts instead of 3 x n_used individually-bridged expert GEMMs.
+pub(crate) struct Qwen4MoeLayerGpu {
+    e_inter: usize,
+    /// gate/up blob is raw-Q4K in `device_weights_q4k` under
+    /// `{p}.mlp.moe_blob.{gate,up}` (else Q6K in `device_weights_q6k`).
+    gu_q4k: bool,
+    /// down blob is raw-Q4K under `{p}.mlp.moe_blob.down` (else Q6K).
+    down_q4k: bool,
+    /// stored K width of the down blob (the Q6K zero-padded e_inter;
+    /// == e_inter for the Q4K arm and when e_inter is Q6K-divisible).
+    down_k_store: usize,
+}
+
+/// Grouped-MoE decode scratch (qwen4): persistent cells, take/put-back
+/// per step -- no per-step synced allocs (the round-1 lesson: the wall
+/// is per-crossing host overhead, so every buffer here is allocated
+/// once and reused stream-ordered).
+struct Qwen4GpuState {
+    /// flat [pad] input row (zero tail beyond h, matching
+    /// to_device_padded's content exactly).
+    x: RefCell<Option<Arc<Tensor<f32>>>>,
+    sel_expert: RefCell<Option<Arc<Tensor<i32>>>>,
+    sel_weight: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// zeros [n_experts] (qwen4 has no selection bias; moe_route reads
+    /// it additively -- zeros are a no-op).
+    route_bias: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Q8_1 quantize scratch keyed by k_total (qs k_total/4 u32s,
+    /// ds ceil(k_total/32) -- the oxide host wrapper's sizing).
+    moe_qs: RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    moe_ds: RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    g_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    u_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    silu_scratch: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// zero-padded [n_used, down_k_store] staging (only when the down
+    /// blob's stored K exceeds e_inter).
+    down_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+    slots: RefCell<Option<Arc<Tensor<f32>>>>,
+}
+
 pub struct CutileGpuModel {
     config: ModelConfig,
     /// Gemma-4 per-layer state (None for every other arch).
     g4: Option<G4State>,
     /// MLA (deepseek2) per-layer state (None for every other arch).
     mla: Option<MlaGpuState>,
+    /// Qwen4 grouped-MoE decode (stage-2 round 2): per-layer blob info
+    /// (empty when no layer is eligible -- f32 experts, no oxide moe
+    /// kernels, or a shape the blobs cannot represent).
+    qwen4_moe: HashMap<usize, Qwen4MoeLayerGpu>,
+    qwen4s: RefCell<Option<Qwen4GpuState>>,
+    /// Bisect/test switch for the grouped MoE decode arm
+    /// (TEMPURA_NO_Q4_MOE_GROUPED=1 at construction; the setter is the
+    /// in-process gate used by the engine test).
+    qwen4_moe_enabled: Cell<bool>,
+    qwen4_moe_calls: std::sync::atomic::AtomicU64,
     /// Design capacity (elements) of each decode scratch slot, set by
     /// preallocate_scratch -- the slot-heal path reallocates at this size
     /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
@@ -2020,58 +2181,7 @@ impl CutileGpuModel {
         );
         let k_blocks = k / Q6K_QK;
         let total_u32s = n * k_blocks * Q6K_PACKED_U32S;
-        let mut packed: Vec<u32> = Vec::with_capacity(total_u32s);
-
-        // Q6_K on-disk block bytes (210 per block).
-        const Q6K_BYTES: usize = 210;
-
-        for row in 0..n {
-            for blk in 0..k_blocks {
-                let off = (row * k_blocks + blk) * Q6K_BYTES;
-                let block = &bytes[off..off + Q6K_BYTES];
-
-                let ql = &block[0..128];
-                let qh = &block[128..192];
-                let scales = &block[192..208];
-                let d_bits = u16::from_le_bytes([block[208], block[209]]);
-                let d_f32 = f16_bits_to_f32_inline(d_bits);
-
-                // Slot 0: block super-scale as f32 bit pattern.
-                packed.push(d_f32.to_bits());
-
-                // Slots 1..5: 16 group scales as bias-128 u8, 4 per u32.
-                for w in 0..4usize {
-                    let b0 = ((scales[w * 4] as i8) as i32 + 128) as u8;
-                    let b1 = ((scales[w * 4 + 1] as i8) as i32 + 128) as u8;
-                    let b2 = ((scales[w * 4 + 2] as i8) as i32 + 128) as u8;
-                    let b3 = ((scales[w * 4 + 3] as i8) as i32 + 128) as u8;
-                    packed.push(
-                        (b0 as u32)
-                            | ((b1 as u32) << 8)
-                            | ((b2 as u32) << 16)
-                            | ((b3 as u32) << 24),
-                    );
-                }
-
-                // Slots 5..37: ql[0..128] packed 4 u8 per u32 (native GGUF order).
-                for i in 0..32usize {
-                    let w = (ql[i * 4] as u32)
-                        | ((ql[i * 4 + 1] as u32) << 8)
-                        | ((ql[i * 4 + 2] as u32) << 16)
-                        | ((ql[i * 4 + 3] as u32) << 24);
-                    packed.push(w);
-                }
-
-                // Slots 37..53: qh[0..64] packed 4 u8 per u32 (native GGUF order).
-                for i in 0..16usize {
-                    let w = (qh[i * 4] as u32)
-                        | ((qh[i * 4 + 1] as u32) << 8)
-                        | ((qh[i * 4 + 2] as u32) << 16)
-                        | ((qh[i * 4 + 3] as u32) << 24);
-                    packed.push(w);
-                }
-            }
-        }
+        let packed = pack_q6k_gguf_bytes(bytes, n, k);
 
         debug_assert_eq!(packed.len(), total_u32s);
 
@@ -3576,6 +3686,7 @@ impl CutileGpuModel {
         let mut dw_q4k: HashMap<String, DeviceWeightQ4K> = HashMap::new();
         let mut dw_q2: HashMap<String, DeviceWeightQ2> = HashMap::new();
         let mut dw_q6k: HashMap<String, DeviceWeightQ6K> = HashMap::new();
+        let mut qwen4_moe_layers: HashMap<usize, Qwen4MoeLayerGpu> = HashMap::new();
         let mut dw_mxfp4_tiled: HashMap<String, DeviceWeightMxfp4Tiled> = HashMap::new();
         let mut nw: HashMap<String, Arc<Tensor<f32>>> = HashMap::new();
         let mut qkv_biases: HashMap<String, Arc<Tensor<f32>>> = HashMap::new();
@@ -4482,6 +4593,376 @@ impl CutileGpuModel {
                     )?;
                 }
             }
+            // -- grouped-MoE decode blobs (stage-2 round 2, the mla-fast3
+            //    pattern) -----------------------------------------------
+            //    Contiguous per-layer expert blobs + non-owning per-expert
+            //    views (borrow_raw_parts -- the blob REPLACES the per-expert
+            //    uploads, ~zero net VRAM), so the m=1 decode step runs ONE
+            //    grouped GEMV launch per projection over the selected
+            //    experts. The round-1 diagnosis: ~24 of the ~38 bridge
+            //    crossings per layer were the MoE experts at ~74us host
+            //    overhead each. The format per tensor mirrors the
+            //    per-expert upload choice EXACTLY (raw-GGUF Q4K when the
+            //    sm120 oxide kernels demand it; the same Q6K encoding for
+            //    the requant/native-Q6K tensors) -- the blob bytes are
+            //    IDENTICAL, so per-slot math is bit-identical either way.
+            if config.n_experts > 0 && std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err() {
+                let n_experts = config.n_experts;
+                for layer in 0..trunk {
+                    let p = format!("model.layers.{layer}");
+                    let e0g = format!("{p}.mlp.experts.0.gate_proj.weight");
+                    // out_cols covers typed/f32; the Q4K/Q6K mmap tensors
+                    // need the raw-byte derivation (get_typed does not see
+                    // mmap_q4k/mmap_q6k).
+                    let e_inter_l = out_cols(&e0g, h)
+                        .or_else(|| {
+                            qw.get_q4k(&e0g).map(|b| {
+                                b.len() / ((h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES)
+                            })
+                        })
+                        .or_else(|| {
+                            qw.get_q6k(&e0g)
+                                .map(|b| b.len() / ((h / Q6K_QK) * 210))
+                        });
+                    let Some(e_inter_l) = e_inter_l else {
+                        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                            let mut mlp: Vec<String> = Vec::new();
+                            for n in qw
+                                .typed_tensor_names()
+                                .into_iter()
+                                .chain(qw.f32_tensor_names())
+                                .chain(qw.mmap_q4k_names())
+                                .chain(qw.mmap_q6k_names())
+                            {
+                                if n.starts_with(&format!("{p}.mlp.")) {
+                                    mlp.push(n);
+                                }
+                            }
+                            mlp.sort();
+                            mlp.truncate(6);
+                            eprintln!("[q4-gpu] moe blob SKIP layer {layer}: mlp={mlp:?}");
+                        }
+                        continue;
+                    };
+                    // gate/up: uniform raw-Q4K across ALL experts, or the
+                    // uniform Q6K requant set (the 35B UD experts are
+                    // IQ4_XS -> requant Q6K). Other mixes keep the
+                    // per-expert path.
+                    let gu_bytes = e_inter_l * (h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
+                    let gu_q4k = upload_raw_q4k
+                        && h % Q4K_BLOCK_SIZE == 0
+                        && e_inter_l > 0
+                        && (0..n_experts).all(|e| {
+                            qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                .map_or(false, |b| b.len() == gu_bytes)
+                                && qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                    .map_or(false, |b| b.len() == gu_bytes)
+                        });
+                    let gu_q6k = !gu_q4k
+                        && e_inter_l > 0
+                        && h % Q6K_QK == 0
+                        && (0..n_experts).all(|e| {
+                            dw_q6k.contains_key(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                && dw_q6k
+                                    .contains_key(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                        });
+                    if !gu_q4k && !gu_q6k {
+                        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                            let n_g = (0..n_experts)
+                                .filter(|&e| {
+                                    qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                        .is_some()
+                                })
+                                .count();
+                            let n_u = (0..n_experts)
+                                .filter(|&e| {
+                                    qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                        .is_some()
+                                })
+                                .count();
+                            let l0 = qw
+                                .get_q4k(&format!("{p}.mlp.experts.0.gate_proj.weight"))
+                                .map(|b| b.len());
+                            let dt0 = qw
+                                .get_typed(&format!("{p}.mlp.experts.0.gate_proj.weight"))
+                                .map(|(d, b)| (format!("{d:?}"), b.len()));
+                            eprintln!(
+                                "[q4-gpu] moe blob MISS layer {layer}: e_inter={e_inter_l} \
+                                 h={h} gu_bytes={gu_bytes} q4k gate/experts={n_g}/{n_experts} \
+                                 up={n_u} len0={l0:?} dtype0={dt0:?} raw={upload_raw_q4k}"
+                            );
+                        }
+                        continue;
+                    }
+                    // down: mirror the per-expert map membership (native
+                    // raw-Q4K, or the Q6K requant/native path).
+                    let d0 = format!("{p}.mlp.experts.0.down_proj.weight");
+                    let down_q4k = dw_q4k.contains_key(&d0)
+                        && e_inter_l % Q4K_BLOCK_SIZE == 0
+                        && (0..n_experts).all(|e| {
+                            let dn = format!("{p}.mlp.experts.{e}.down_proj.weight");
+                            dw_q4k.contains_key(&dn)
+                                && qw.get_q4k(&dn).map_or(false, |b| {
+                                    b.len()
+                                        == h * (e_inter_l / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES
+                                })
+                        });
+                    let down_q6k = !down_q4k
+                        && e_inter_l > 0
+                        // native Q6K downs need the divisible K (the
+                        // requant arm pads); the per-expert upload has
+                        // the same constraint.
+                        && (e_inter_l % Q6K_QK == 0
+                            || (0..n_experts).all(|e| {
+                                qw.get_q6k(&format!("{p}.mlp.experts.{e}.down_proj.weight"))
+                                    .is_none()
+                            }))
+                        && (0..n_experts).all(|e| {
+                            dw_q6k.contains_key(&format!("{p}.mlp.experts.{e}.down_proj.weight"))
+                        });
+                    if !down_q4k && !down_q6k {
+                        continue;
+                    }
+                    // Build + upload the blobs, then replace the per-expert
+                    // entries with non-owning views (the insert drops the
+                    // old owned tensors -- net VRAM unchanged).
+                    let n_blob_gu = n_experts * e_inter_l;
+                    if gu_q4k {
+                        let mut blob_gate: Vec<u8> = Vec::new();
+                        let mut blob_up: Vec<u8> = Vec::new();
+                        for e in 0..n_experts {
+                            blob_gate.extend_from_slice(
+                                qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                    .unwrap(),
+                            );
+                            blob_up.extend_from_slice(
+                                qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                    .unwrap(),
+                            );
+                        }
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.gate"),
+                            &blob_gate,
+                            n_blob_gu,
+                            h,
+                            true,
+                        )?;
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.up"),
+                            &blob_up,
+                            n_blob_gu,
+                            h,
+                            true,
+                        )?;
+                        for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
+                            let (bt, kb) = {
+                                let b = dw_q4k
+                                    .get(&format!("{p}.mlp.moe_blob.{blob_name}"))
+                                    .unwrap();
+                                (b.tensor.clone(), b.k_blocks)
+                            };
+                            for e in 0..n_experts {
+                                let view = qwen4_blob_view_q4k(&bt, kb, e, e_inter_l);
+                                dw_q4k.insert(
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight"),
+                                    DeviceWeightQ4K {
+                                        tensor: view,
+                                        n: e_inter_l,
+                                        k_blocks: kb,
+                                        uses_raw_gguf: true,
+                                    },
+                                );
+                            }
+                        }
+                    } else {
+                        // Q6K gate/up blob (the requant class): per-expert
+                        // encoding IDENTICAL to the jobs loop's
+                        // upload_q6k_requant_padded over the dequantized
+                        // data -- the blob bytes are the same, so per-slot
+                        // math is bit-identical either way.
+                        let k_store_gu = h.div_ceil(Q6K_QK) * Q6K_QK;
+                        let kb = k_store_gu / Q6K_QK;
+                        for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
+                            let mut blob: Vec<u32> = Vec::new();
+                            for e in 0..n_experts {
+                                let name =
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight");
+                                let data = Self::dequantize(qw, &name, e_inter_l * h)
+                                    .expect("qwen4 moe gu blob: dequantize failed");
+                                blob.extend(Self::encode_q6k_padded(
+                                    &data,
+                                    e_inter_l,
+                                    h,
+                                    k_store_gu,
+                                )?);
+                            }
+                            let tensor: Arc<Tensor<u32>> =
+                                api::copy_host_vec_to_device(&Arc::new(blob))
+                                    .sync_on(matmul.stream())
+                                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                        e.to_string(),
+                                    ))?
+                                    .reshape(&[n_blob_gu * kb * Q6K_PACKED_U32S])
+                                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                        e.to_string(),
+                                    ))?
+                                    .into();
+                            dw_q6k.insert(
+                                format!("{p}.mlp.moe_blob.{blob_name}"),
+                                DeviceWeightQ6K {
+                                    tensor: tensor.clone(),
+                                    n: n_blob_gu,
+                                    k_blocks: kb,
+                                },
+                            );
+                            for e in 0..n_experts {
+                                let dptr = tensor.device_pointer().cu_deviceptr()
+                                    + ((e * e_inter_l * kb * Q6K_PACKED_U32S) as u64 * 4);
+                                // SAFETY: read-only alias view into the blob
+                                // at a 4-byte aligned offset; the blob entry
+                                // in the same dw_q6k map outlives it.
+                                let view: Arc<Tensor<u32>> = unsafe {
+                                    Tensor::<u32>::borrow_raw_parts(
+                                        dptr,
+                                        tensor.context().clone(),
+                                        vec![(e_inter_l * kb * Q6K_PACKED_U32S) as i32],
+                                        vec![1],
+                                    )
+                                }
+                                .into();
+                                dw_q6k.insert(
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight"),
+                                    DeviceWeightQ6K {
+                                        tensor: view,
+                                        n: e_inter_l,
+                                        k_blocks: kb,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    // down blob
+                    let mut down_k_store = e_inter_l;
+                    if down_q4k {
+                        let mut blob_down: Vec<u8> = Vec::new();
+                        for e in 0..n_experts {
+                            blob_down.extend_from_slice(
+                                qw.get_q4k(&format!("{p}.mlp.experts.{e}.down_proj.weight"))
+                                    .unwrap(),
+                            );
+                        }
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.down"),
+                            &blob_down,
+                            n_experts * h,
+                            e_inter_l,
+                            true,
+                        )?;
+                        let (db_tensor, db_kb) = {
+                            let db = dw_q4k.get(&format!("{p}.mlp.moe_blob.down")).unwrap();
+                            (db.tensor.clone(), db.k_blocks)
+                        };
+                        for e in 0..n_experts {
+                            let view = qwen4_blob_view_q4k(&db_tensor, db_kb, e, h);
+                            dw_q4k.insert(
+                                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                                DeviceWeightQ4K {
+                                    tensor: view,
+                                    n: h,
+                                    k_blocks: db_kb,
+                                    uses_raw_gguf: true,
+                                },
+                            );
+                        }
+                    } else {
+                        // Q6K down blob: per-expert encoding IDENTICAL to
+                        // the upload the per-expert entries already took
+                        // (native GGUF bytes packed, or the requant
+                        // encode_q6k_padded over the dequantized data).
+                        let k_store = e_inter_l.div_ceil(Q6K_QK) * Q6K_QK;
+                        let kb = k_store / Q6K_QK;
+                        let mut blob_down: Vec<u32> = Vec::new();
+                        for e in 0..n_experts {
+                            let dn = format!("{p}.mlp.experts.{e}.down_proj.weight");
+                            if let Some(native) = qw.get_q6k(&dn) {
+                                blob_down.extend(pack_q6k_gguf_bytes(native, h, e_inter_l));
+                            } else {
+                                let data = Self::dequantize(qw, &dn, h * e_inter_l)
+                                    .expect("qwen4 moe down blob: dequantize failed");
+                                blob_down
+                                    .extend(Self::encode_q6k_padded(&data, h, e_inter_l, k_store)?);
+                            }
+                        }
+                        let tensor: Arc<Tensor<u32>> =
+                            api::copy_host_vec_to_device(&Arc::new(blob_down))
+                                .sync_on(matmul.stream())
+                                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                    e.to_string(),
+                                ))?
+                                .reshape(&[n_experts * h * kb * Q6K_PACKED_U32S])
+                                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                    e.to_string(),
+                                ))?
+                                .into();
+                        dw_q6k.insert(
+                            format!("{p}.mlp.moe_blob.down"),
+                            DeviceWeightQ6K {
+                                tensor: tensor.clone(),
+                                n: n_experts * h,
+                                k_blocks: kb,
+                            },
+                        );
+                        for e in 0..n_experts {
+                            let dptr = tensor.device_pointer().cu_deviceptr()
+                                + ((e * h * kb * Q6K_PACKED_U32S) as u64 * 4);
+                            // SAFETY: read-only alias view into the blob at
+                            // a 4-byte aligned offset; the blob entry in the
+                            // same dw_q6k map outlives it.
+                            let view: Arc<Tensor<u32>> = unsafe {
+                                Tensor::<u32>::borrow_raw_parts(
+                                    dptr,
+                                    tensor.context().clone(),
+                                    vec![(h * kb * Q6K_PACKED_U32S) as i32],
+                                    vec![1],
+                                )
+                            }
+                            .into();
+                            dw_q6k.insert(
+                                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                                DeviceWeightQ6K {
+                                    tensor: view,
+                                    n: h,
+                                    k_blocks: kb,
+                                },
+                            );
+                        }
+                        down_k_store = k_store;
+                    }
+                    qwen4_moe_layers.insert(
+                        layer,
+                        Qwen4MoeLayerGpu {
+                            e_inter: e_inter_l,
+                            gu_q4k,
+                            down_q4k,
+                            down_k_store,
+                        },
+                    );
+                    if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                        eprintln!(
+                            "[q4-gpu] moe blobs layer {layer}: experts={n_experts} \
+                             e_inter={e_inter_l} gu={} down={} k_store={down_k_store}",
+                            if gu_q4k { "Q4K" } else { "Q6K" },
+                            if down_q4k { "Q4K" } else { "Q6K" }
+                        );
+                    }
+                }
+            }
             let vram = dw.values().map(|d| d.tensor.size() * 4).sum::<usize>()
                 + dw_q4k.values().map(|d| d.tensor.size() * 4).sum::<usize>()
                 + dw_q6k.values().map(|d| d.tensor.size() * 4).sum::<usize>()
@@ -5246,6 +5727,23 @@ impl CutileGpuModel {
             }
         }
 
+        let qwen4s_state = if qwen4_moe_layers.is_empty() {
+            None
+        } else {
+            Some(Qwen4GpuState {
+                x: RefCell::new(None),
+                sel_expert: RefCell::new(None),
+                sel_weight: RefCell::new(None),
+                route_bias: RefCell::new(None),
+                moe_qs: RefCell::new(HashMap::new()),
+                moe_ds: RefCell::new(HashMap::new()),
+                g_out: RefCell::new(None),
+                u_out: RefCell::new(None),
+                silu_scratch: RefCell::new(None),
+                down_stage: RefCell::new(None),
+                slots: RefCell::new(None),
+            })
+        };
         let model = Self {
             config: config.clone(),
             g4,
@@ -5273,6 +5771,10 @@ impl CutileGpuModel {
             device_weights_q4k: dw_q4k,
             device_weights_q2: dw_q2,
             device_weights_q6k: dw_q6k,
+            qwen4_moe: qwen4_moe_layers,
+            qwen4s: RefCell::new(qwen4s_state),
+            qwen4_moe_enabled: Cell::new(std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err()),
+            qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: dw_mxfp4_tiled,
             mxfp4_gemm,
@@ -5760,6 +6262,10 @@ impl CutileGpuModel {
             device_weights_q4k: HashMap::new(),
             device_weights_q2: HashMap::new(),
             device_weights_q6k: HashMap::new(),
+            qwen4_moe: HashMap::new(),
+            qwen4s: RefCell::new(None),
+            qwen4_moe_enabled: Cell::new(true),
+            qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
             is_hybrid: false,
             layer_kinds: None,
             hadamard: None,
@@ -10489,6 +10995,398 @@ impl CutileGpuModel {
         Some((0..m)
             .flat_map(|r| host[r * n..(r + 1) * n].iter().copied())
             .collect())
+    }
+
+    /// Grouped MoE decode arm (qwen4 stage-2 round 2, the mla-fast3/4
+    /// pattern): replaces the per-expert bridge loop (~24 crossings per
+    /// layer at ~74us host overhead each -- the round-1 diagnosis, GPU
+    /// ~1% busy) with:
+    ///
+    /// - ONE persistent input-row cell (H2D, no alloc);
+    /// - the router GEMM kept ON DEVICE (f32 matmul or the same
+    ///   slot-pooled GEMV the bridge uses -- no logits download);
+    /// - device-side routing via `moe_route` (softmax + top-k +
+    ///   renormalize + routed scale = the exact qwen4 host semantics;
+    ///   `ex2.approx` ulp class on the softmax -- TEMPURA_NO_Q4_MOE_ROUTE=1
+    ///   bisects to the exact host routing with a logits D2H);
+    /// - ONE grouped kpar8 GEMV per projection over the selected
+    ///   experts (per-slot math bit-identical to the per-expert bridge
+    ///   route on the same blob bytes);
+    /// - on-device SiLU (the cutile SASS class -- the only numerics
+    ///   class change vs the per-expert arm's host silu);
+    /// - a host combine in ASCENDING-EXPERT order (the per-expert arm's
+    ///   accumulation order).
+    ///
+    /// Returns the routed output row ([h]); the sigmoid-gated shared
+    /// expert stays on the caller's path. `None` = not eligible (no
+    /// blobs for the layer, oxide moe kernels absent, or the
+    /// TEMPURA_NO_Q4_MOE_GROUPED bisect).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qwen4_moe_grouped(
+        &self,
+        input: &[f32],
+        layer: usize,
+        h: usize,
+        n_experts: usize,
+        n_used: usize,
+        e_inter: usize,
+        w_scale: f32,
+    ) -> Option<Vec<f32>> {
+        let info = self.qwen4_moe.get(&layer)?;
+        if !self.qwen4_moe_enabled.get()
+            || n_used == 0
+            || n_used > 16
+            || e_inter == 0
+            || info.e_inter != e_inter
+            || input.len() < h
+        {
+            return None;
+        }
+        let has_q4k_moe = self
+            .oxide_q4k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        let has_q6k_moe = self
+            .oxide_q6k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        if (info.gu_q4k && !has_q4k_moe)
+            || (!info.gu_q4k && !has_q6k_moe)
+            || (info.down_q4k && !has_q4k_moe)
+            || (!info.down_q4k && !has_q6k_moe)
+        {
+            return None;
+        }
+        let stream = self.matmul.stream();
+        let p = format!("model.layers.{layer}");
+        let st = self.qwen4s.borrow();
+        let st = st.as_ref()?;
+        // -- 1. input row into the persistent flat [pad] cell -------------
+        let router_name = format!("{p}.mlp.gate.weight");
+        let pad = if let Some(dw) = self.device_weights.get(&router_name) {
+            dw.k_pad
+        } else {
+            let k_store = self
+                .device_weights_q4k
+                .get(&router_name)
+                .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+                .or_else(|| {
+                    self.device_weights_q6k
+                        .get(&router_name)
+                        .map(|d| d.k_blocks * Q6K_QK)
+                })
+                .or_else(|| {
+                    self.device_weights_q2
+                        .get(&router_name)
+                        .map(|d| d.k_blocks * Q2_0_QK)
+                })?;
+            next_pow2(k_store.div_ceil(BK) * BK)
+        };
+        let x: Arc<Tensor<f32>> = {
+            let mut cell = st.x.borrow_mut();
+            let t = match cell.take() {
+                Some(arc) if arc.size() == pad => arc,
+                _ => Arc::new(
+                    api::zeros::<f32>(&[pad])
+                        .sync_on(stream)
+                        .expect("q4 moe: x cell alloc failed"),
+                ),
+            };
+            *cell = Some(t.clone());
+            t
+        };
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                x.device_pointer().cu_deviceptr(),
+                input.as_ptr(),
+                h,
+                stream,
+            )
+            .expect("q4 moe: input row H->D failed");
+        }
+        // -- 2. router GEMM, output KEPT ON DEVICE -------------------------
+        let logits_dev: Arc<Tensor<f32>> = if let Some(dw) = self.device_weights.get(&router_name)
+        {
+            let a: Arc<Tensor<f32>> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    x.device_pointer().cu_deviceptr(),
+                    x.context().clone(),
+                    vec![1, dw.k_pad as i32],
+                    vec![dw.k_pad as i32, 1],
+                )
+            }
+            .into();
+            self.matmul
+                .forward_bt_device_to_device(&a, &dw.tensor, 1, dw.n, dw.k_pad)
+                .ok()?
+        } else {
+            self.gemm_any_d2d_slot(&x, &router_name, 1, SLOT_Q4_BRIDGE)
+        };
+        // -- 3. routing -----------------------------------------------------
+        let device_route = self.moe_route_ptx.is_some()
+            && n_experts <= 2048
+            && std::env::var("TEMPURA_NO_Q4_MOE_ROUTE").as_deref() != Ok("1");
+        let se: Arc<Tensor<i32>>;
+        let sel_e: Vec<i32>;
+        let sel_w: Vec<f32>;
+        if device_route {
+            let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
+            let sw_cell = self.mla_take_buf(&st.sel_weight, n_used);
+            let bias = self.mla_take_buf(&st.route_bias, n_experts);
+            self.moe_route_ptx
+                .as_ref()
+                .unwrap()
+                .route(
+                    &logits_dev,
+                    &bias,
+                    &se_cell,
+                    &sw_cell,
+                    n_experts,
+                    n_used,
+                    false, // softmax gating (qwen4)
+                    true,  // weights_norm: w /= wsum (the top-k renormalize)
+                    w_scale,
+                )
+                .ok()?;
+            sel_e = se_cell
+                .clone()
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 moe: sel_expert D->H failed");
+            sel_w = sw_cell
+                .clone()
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 moe: sel_weight D->H failed");
+            se = se_cell.clone();
+            *st.sel_expert.borrow_mut() = Some(se_cell);
+            *st.sel_weight.borrow_mut() = Some(sw_cell);
+            *st.route_bias.borrow_mut() = Some(bias);
+        } else {
+            let logits = self.download_device_tensor(&logits_dev);
+            let logits = &logits[..n_experts];
+            // EXACT host semantics of the CPU moe_ffn loop: softmax,
+            // stable descending sort with ascending-index tiebreak,
+            // truncate, renormalize (wsum clamped at 2^-14), scale.
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let probs: Vec<f32> = logits.iter().map(|l| (l - max_l).exp()).collect();
+            let denom: f32 = probs.iter().sum();
+            let probs: Vec<f32> = probs.iter().map(|p| p / denom).collect();
+            let mut order: Vec<usize> = (0..n_experts).collect();
+            order.sort_by(|a, b| {
+                probs[*b]
+                    .partial_cmp(&probs[*a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            });
+            order.truncate(n_used);
+            let mut wsum = 0.0f32;
+            for &e in &order {
+                wsum += probs[e];
+            }
+            wsum = wsum.max(6.103515625e-5);
+            sel_e = order.iter().map(|&e| e as i32).collect();
+            sel_w = order.iter().map(|&e| probs[e] / wsum * w_scale).collect();
+            let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    se_cell.device_pointer().cu_deviceptr(),
+                    sel_e.as_ptr(),
+                    n_used,
+                    stream,
+                )
+                .expect("q4 moe: sel_expert H->D failed");
+            }
+            se = se_cell.clone();
+            *st.sel_expert.borrow_mut() = Some(se_cell);
+        }
+        // -- 4. grouped gate/up ----------------------------------------------
+        let td = std::env::var("TEMPURA_Q4_MOE_TD").is_ok();
+        if td {
+            eprintln!("[Q4M] layer {layer} sel_e={sel_e:?} sel_w={sel_w:?}");
+        }
+        let g_out = self.mla_take_buf(&st.g_out, n_used * e_inter);
+        let u_out = self.mla_take_buf(&st.u_out, n_used * e_inter);
+        if info.gu_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, h, stream);
+            let bg = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, &qs, &ds,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bg = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, e_inter,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, e_inter,
+            )
+            .ok()?;
+        }
+        *st.g_out.borrow_mut() = Some(g_out.clone());
+        *st.u_out.borrow_mut() = Some(u_out.clone());
+        if td {
+            let g = self.download_device_tensor(&g_out);
+            let u = self.download_device_tensor(&u_out);
+            let n2 = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+            eprintln!(
+                "[Q4M] layer {layer} g_out n={:.6} [0..4]={:?} u_out n={:.6} [0..4]={:?}",
+                n2(&g),
+                &g[..4],
+                n2(&u),
+                &u[..4]
+            );
+        }
+        // -- 5. on-device SiLU ------------------------------------------------
+        let act = {
+            let mut sc = st.silu_scratch.borrow_mut();
+            self.cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream)
+                .ok()?
+        };
+        *st.silu_scratch.borrow_mut() = Some(act.clone());
+        // -- 6. grouped down ----------------------------------------------------
+        let slots = self.mla_take_buf(&st.slots, n_used * h);
+        if info.down_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            // x_row_stride = e_inter: the kernel quantizes the n_used
+            // CONTIGUOUS silu rows ([n_used, e_inter]) in one launch.
+            let (qs, ds) =
+                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
+            ox.forward_moe_grouped_rows(
+                &act, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, e_inter, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            let k_store = info.down_k_store;
+            let x_down: Arc<Tensor<f32>> = if k_store == e_inter {
+                act
+            } else {
+                // stage the silu rows zero-padded to the stored K (the
+                // mla pattern; the pad tail stays zero across steps)
+                let stage = self.mla_take_buf(&st.down_stage, n_used * k_store);
+                let stage_ptr = stage.device_pointer().cu_deviceptr();
+                let act_ptr = act.device_pointer().cu_deviceptr();
+                for slot in 0..n_used {
+                    unsafe {
+                        cuda_core::memcpy_dtod_async::<f32>(
+                            stage_ptr + ((slot * k_store) as u64 * 4),
+                            act_ptr + ((slot * e_inter) as u64 * 4),
+                            e_inter,
+                            stream,
+                        )
+                        .expect("q4 moe: down stage copy failed");
+                    }
+                }
+                *st.down_stage.borrow_mut() = Some(stage.clone());
+                stage
+            };
+            ox.forward_moe_grouped_rows(
+                &x_down, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, k_store, h,
+            )
+            .ok()?;
+        }
+        // -- 7. download + host combine (ascending expert order) ---------------
+        let slots_host = self.download_device_tensor(&slots);
+        if td {
+            let n2 = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+            for s in 0..n_used {
+                eprintln!(
+                    "[Q4M] layer {layer} slot {s} (e={}) n={:.6} [0..4]={:?}",
+                    sel_e[s],
+                    n2(&slots_host[s * h..(s + 1) * h]),
+                    &slots_host[s * h..s * h + 4]
+                );
+            }
+        }
+        *st.slots.borrow_mut() = Some(slots.clone());
+        let mut order: Vec<usize> = (0..n_used).collect();
+        order.sort_by_key(|&s| sel_e[s]);
+        let mut out = vec![0.0f32; h];
+        for s in order {
+            let w = sel_w[s];
+            let row = &slots_host[s * h..(s + 1) * h];
+            for (o, v) in out.iter_mut().zip(row) {
+                *o += w * v;
+            }
+        }
+        self.qwen4_moe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(out)
+    }
+
+    /// Whether any qwen4 MoE layer has grouped blobs (the test skips when
+    /// false -- e.g. the oxide q4k module is absent, so the raw-Q4K blobs
+    /// cannot be built).
+    pub(crate) fn qwen4_moe_available(&self) -> bool {
+        !self.qwen4_moe.is_empty()
+    }
+
+    /// In-process gate for the grouped MoE decode arm (the engine test's
+    /// bisect -- the env switch is read once at construction).
+    pub(crate) fn set_qwen4_moe_grouped(&self, on: bool) {
+        self.qwen4_moe_enabled.set(on);
+    }
+
+    /// Number of decode steps that took the grouped MoE arm (test
+    /// assertion + TEMPURA_Q4_GEMM_STATS-style diagnostics).
+    pub(crate) fn qwen4_moe_grouped_calls(&self) -> u64 {
+        self.qwen4_moe_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `mla_take_buf` for i32 cells (the moe sel_expert tensor).
+    fn mla_take_buf_i32(
+        &self,
+        cell: &RefCell<Option<Arc<Tensor<i32>>>>,
+        n: usize,
+    ) -> Arc<Tensor<i32>> {
+        let stream = self.matmul.stream();
+        cell.borrow_mut()
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .filter(|t| t.size() == n)
+            .map(Arc::new)
+            .unwrap_or_else(|| {
+                Arc::new(
+                    api::zeros::<i32>(&[n])
+                        .sync_on(stream)
+                        .expect("q4 moe: i32 cell alloc failed"),
+                )
+            })
     }
 
     // -- inference -------------------------------------------------------------

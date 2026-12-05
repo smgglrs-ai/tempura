@@ -525,6 +525,28 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   NaN. Next-round priority (docs/status 2026-12-05): grouped MoE
   decode via the mla-fast3 blob machinery first (~2x decode), then
   the device-resident forward.
+ - 2026-12-05b (branch qwen4-gpu3, stage-2 round 2): **GROUPED MoE
+   DECODE LANDED** -- `qwen4_moe_grouped`: per-layer contiguous expert
+   blobs (moe_blob.{gate,up,down}) + borrow_raw_parts views replacing
+   the per-expert uploads, ONE grouped kpar8 GEMV per projection over
+   the selected experts, router GEMM kept on device, moe_route device
+   routing (softmax-topk-renorm = the qwen4 semantics), on-device
+   SiLU, host combine in ascending-expert order. The blob format per
+   layer mirrors the per-expert upload EXACTLY -- on the 35B UD file:
+   16 layers IQ4_XS->requant-Q6K blobs, 24 layers raw-Q4K blobs
+   (get_typed CANNOT see mmap_q4k -- derive shapes from the raw byte
+   maps). Measured: crossings ~390k -> ~130k/chunk (-67%), eval
+   decode 113 -> ~57-68 ms/step (1.7-2x), 2-chunk wall 114.1 -> 85.6 s,
+   32-chunk gate PASS 6.1237 = 1.0152x llama CUDA (0 NaN, 46.5
+   s/chunk under a competing kani load). Numerics class: the per-slot
+   GEMV math is bit-identical; the on-device silu (~3.5e-6 rel) shifts
+   2-chunk nll 5.0210 -> 4.9984 (a few near-tie token flips).
+   Bisects: TEMPURA_NO_Q4_MOE_GROUPED / TEMPURA_NO_Q4_MOE_ROUTE.
+   Engine test test_qwen4_gpu_moe_grouped_matches_per_expert (typed
+   Q4K experts tiny config): grouped-vs-per-expert 2.98e-7. FOUND: the
+   qwen4 SERVER path is CPU-ONLY (no GPU upload; round-1's server
+   2.1 tok/s was the CPU forward -- the server wiring is the recorded
+   follow-up). See docs/status 2026-12-05b.
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/
