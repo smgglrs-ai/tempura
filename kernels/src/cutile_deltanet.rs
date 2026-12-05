@@ -510,6 +510,64 @@ pub mod kernels {
         let z_s: Tile<f32, { [HD] }> = zt * (one / (one + exp(zt * neg1)));
         out.store(nx * z_s);
     }
+
+    /// Qwen4 twin of [`gdn_norm_z`]: the z gate is a plain SIGMOID
+    /// (qwen4's gdn_sigmoid_z; qwen35 multiplies by silu(z)). Same
+    /// geometry/params otherwise.
+    #[cutile::entry()]
+    pub unsafe fn gdn_norm_z_sig<const HD: i32, const M: i32>(
+        out: &mut Tensor<f32, { [HD] }>,
+        dn_out_t: &Tensor<f32, { [-1, 1] }>,
+        z: &Tensor<f32, { [-1] }>,
+        norm_w: &Tensor<f32, { [-1] }>,
+        eps: f32,
+        inv_hd: f32,
+        heads: i32,
+        hd: i32,
+        m_pad: i32,
+        nk: i32,
+        rep: i32,
+        z_cpc: i32,
+        z_off: i32,
+    ) {
+        let pid = program_id(0);
+        let t = pid / heads;
+        let g = pid % heads;
+        let k = g / rep;
+        let r = g % rep;
+        let h = r * nk + k;
+        let base: Tile<i32, { [HD] }> = broadcast_scalar(h * hd, shape![HD]);
+        let idxs: Tile<i32, { [HD] }> = (iota(shape![HD]) + base)
+            * broadcast_scalar(m_pad, shape![HD])
+            + broadcast_scalar(t, shape![HD]);
+        let view: GatherScatterView<f32, { [HD, 1] }, 0> =
+            make_gather_scatter_view(dn_out_t, shape![HD, 1], padding::None);
+        let (tile2, _): (Tile<f32, { [HD, 1] }>, Token) = load_view_raw(
+            &view,
+            (idxs, 0i32),
+            None,
+            ordering::Weak,
+            scope::Device,
+            tma::Disabled,
+            None,
+            [false, false],
+            shape![HD, 1],
+        );
+        let x: Tile<f32, { [HD] }> = tile2.reshape(shape![HD]);
+        let sum0: Tile<f32, { [] }> = reduce_sum(x * x, 0i32);
+        let sum1: Tile<f32, { [1] }> = sum0.reshape(shape![1]);
+        let me: Tile<f32, { [1] }> = sum1 * broadcast_scalar(inv_hd, shape![1])
+            + broadcast_scalar(eps, shape![1]);
+        let sc: Tile<f32, { [1] }> = rsqrt(me, ftz::Disabled);
+        let w: Tile<f32, { [HD] }> = norm_w.partition(shape![HD]).load([0i32]);
+        let nx: Tile<f32, { [HD] }> =
+            x * broadcast_scalar(tile_to_scalar(reduce_sum(sc, 0i32)), shape![HD]) * w;
+        let zt: Tile<f32, { [HD] }> = z.partition(shape![HD]).load([t * z_cpc + z_off + h]);
+        let one: Tile<f32, { [HD] }> = broadcast_scalar(1.0_f32, shape![HD]);
+        let neg1: Tile<f32, { [HD] }> = broadcast_scalar(-1.0_f32, shape![HD]);
+        let z_s: Tile<f32, { [HD] }> = one / (one + exp(zt * neg1));
+        out.store(nx * z_s);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -828,6 +886,55 @@ impl CutileDeltaNet {
         .async_on(stream)
         .map_err(err)? };
         let dn_back = Arc::try_unwrap(dn).expect("gdn_norm_z: dn Arc reclaim");
+        self.bufs.borrow_mut().entry(dn_size).or_default().push(dn_back);
+        Ok(out_part.unpartition())
+    }
+
+    /// Qwen4 twin of [`Self::norm_z`]: SIGMOID z gate
+    /// (gdn_sigmoid_z) instead of silu(z).
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_z_sig(
+        &self,
+        stream: &Arc<Stream>,
+        dn_out_t: Tensor<f32>,
+        z: &Arc<Tensor<f32>>,
+        norm_w: &Arc<Tensor<f32>>,
+        m: usize,
+        heads: usize,
+        hd: usize,
+        eps: f32,
+        v_nk: usize,
+        v_rep: usize,
+        z_cols: usize,
+        z_off_elems: usize,
+    ) -> Result<Tensor<f32>> {
+        let dn_dim = heads * hd;
+        let m_pad = next_pow2(m.max(1));
+        let out = self.take_buf(stream, m * dn_dim)?;
+        let dn_size = dn_out_t.size();
+        let dn_r2: Arc<Tensor<f32>> = dn_out_t
+            .reshape(&[dn_dim * m_pad, 1])
+            .map_err(err)?
+            .into();
+        let (out_part, dn, _z, _w, _, _, _, _, _, _, _, _, _) = unsafe { kernels::gdn_norm_z_sig(
+            out.partition([hd]),
+            dn_r2,
+            flat(z)?,
+            norm_w.clone(),
+            eps,
+            1.0 / hd as f32,
+            heads as i32,
+            hd as i32,
+            m_pad as i32,
+            v_nk as i32,
+            v_rep as i32,
+            (z_cols / hd) as i32,
+            (z_off_elems / hd) as i32,
+        )
+        .generics(vec![hd.to_string(), m_pad.to_string()])
+        .async_on(stream)
+        .map_err(err)? };
+        let dn_back = Arc::try_unwrap(dn).expect("gdn_norm_z_sig: dn Arc reclaim");
         self.bufs.borrow_mut().entry(dn_size).or_default().push(dn_back);
         Ok(out_part.unpartition())
     }
