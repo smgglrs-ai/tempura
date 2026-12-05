@@ -646,12 +646,23 @@ const SLOT_GDN_OUT: usize = 24;
 /// GEMMs have per-call shapes; the pooled decode GEMVs assume a
 /// slot-stable n). Draining forces the allocating paths.
 const SLOT_Q4_BRIDGE: usize = 25;
-/// Qwen4 device-resident forward (stage 3): the shared m=1 GEMV slot
-/// for the hc-mixer / GDN / MoE-gate / lm_head projections (per-site
-/// output widths differ, so the exact-size-keyed pool keeps distinct
-/// buffers; liveness is stream-ordered per the stage-3 discipline).
-const SLOT_Q4_RES: usize = 26;
-const NUM_SLOTS: usize = 27;
+// Qwen4 device-resident forward (stage 3): PER-SITE m=1 GEMV slots --
+// retained outputs (the hc down_inject's inject slice, the qkvz x/z
+// tensor, the out_proj block) live across LATER GEMVs, so a shared
+// slot's capacity buffer would clobber them (found on the 35B: the
+// up GEMV overwrote lo_inject's first columns; the tiny config's f32
+// route allocates fresh outputs and never sees it).
+const SLOT_Q4_HC_DOWN: usize = 26;
+const SLOT_Q4_HC_UP: usize = 27;
+const SLOT_Q4_GDN_QKVZ: usize = 28;
+const SLOT_Q4_GDN_GATE_Z: usize = 29;
+const SLOT_Q4_GDN_ALPHA: usize = 30;
+const SLOT_Q4_GDN_BETA: usize = 31;
+const SLOT_Q4_GDN_BA: usize = 32;
+const SLOT_Q4_GDN_OUT: usize = 33;
+const SLOT_Q4_GATE_INP: usize = 34;
+const SLOT_Q4_LM_HEAD: usize = 35;
+const NUM_SLOTS: usize = 36;
 
 /// Decode-class tap capacity: rows of the largest batch whose taps stay
 /// valid (a plain multi-client batch decode at m larger than this leaves
@@ -26062,7 +26073,7 @@ impl CutileGpuModel {
             .unwrap_or_else(|| panic!("q4_hc_mix_gpu: {down_name} not landed"));
         let merged = down_n == lr + hc;
         let n_lo = if merged { lr + hc } else { lr };
-        let lo_inject = self.q4_gemm_m1(rs, &xn, hc_dim, down_name, SLOT_Q4_RES);
+        let lo_inject = self.q4_gemm_m1(rs, &xn, hc_dim, down_name, SLOT_Q4_HC_DOWN);
         if std::env::var("TEMPURA_Q4_RES_CMP").is_ok() {
             eprintln!(
                 "[QR] mix {down_name}: down_n={down_n} n_lo={n_lo} lo_inject.size={}",
@@ -26073,7 +26084,7 @@ impl CutileGpuModel {
             .q
             .lo_silu(stream, &lo_inject, m, lr, hc, n_lo)
             .expect("q4_hc_mix_gpu: lo_silu failed");
-        let gate = self.q4_gemm_m1(rs, &lo, lr, up_name, SLOT_Q4_RES);
+        let gate = self.q4_gemm_m1(rs, &lo, lr, up_name, SLOT_Q4_HC_UP);
         let cur = rs
             .q
             .hc_mix(stream, &xn, &gate, m, h, hc)
@@ -26401,7 +26412,7 @@ impl CutileGpuModel {
                 cur,
                 h,
                 &format!("{prefix}.ssm.qkvz_proj.weight"),
-                SLOT_Q4_RES,
+                SLOT_Q4_GDN_QKVZ,
             );
             let full = d.size();
             (d.clone(), d, full, g.qkv_cols)
@@ -26411,14 +26422,14 @@ impl CutileGpuModel {
                 cur,
                 h,
                 &format!("{prefix}.ssm.qkv_proj.weight"),
-                SLOT_Q4_RES,
+                SLOT_Q4_GDN_QKVZ,
             );
             let zt = self.q4_gemm_m1(
                 rs,
                 cur,
                 h,
                 &format!("{prefix}.ssm.gate_proj.weight"),
-                SLOT_Q4_RES,
+                SLOT_Q4_GDN_GATE_Z,
             );
             (d, zt, dn_dim, 0)
         };
@@ -26445,7 +26456,7 @@ impl CutileGpuModel {
                 cur,
                 h,
                 &format!("{prefix}.ssm.beta_alpha.weight"),
-                SLOT_Q4_RES,
+                SLOT_Q4_GDN_BA,
             );
             rs.dn
                 .gates(stream, &ba, &ba, &dtb, &alog, m, heads, 2 * heads, heads, 0)
@@ -26456,14 +26467,14 @@ impl CutileGpuModel {
                 cur,
                 h,
                 &format!("{prefix}.ssm.alpha.weight"),
-                SLOT_Q4_RES,
+                SLOT_Q4_GDN_ALPHA,
             );
             let b = self.q4_gemm_m1(
                 rs,
                 cur,
                 h,
                 &format!("{prefix}.ssm.beta.weight"),
-                SLOT_Q4_RES,
+                SLOT_Q4_GDN_BETA,
             );
             rs.dn
                 .gates(stream, &a, &b, &dtb, &alog, m, heads, heads, 0, 0)
@@ -26566,7 +26577,7 @@ impl CutileGpuModel {
             &nz_arc,
             dn_dim,
             &format!("{prefix}.ssm.out_proj.weight"),
-            SLOT_Q4_RES,
+            SLOT_Q4_GDN_OUT,
         );
         // Only reclaim the pooled norm_z buffer once every consumer
         // launched (the pad copy inside the GEMV is stream-ordered).
@@ -26965,7 +26976,7 @@ impl CutileGpuModel {
                         &format!("{prefix}.mlp.shared_experts.down_proj.weight"),
                         SLOT_DOWN,
                     );
-                    let shg = self.q4_gemm_m1(rs, fcur, h, &sh_gate_name, SLOT_Q4_RES);
+                    let shg = self.q4_gemm_m1(rs, fcur, h, &sh_gate_name, SLOT_Q4_GATE_INP);
                     rs.q
                         .shared_add(stream, block_t, &s_out, &shg, m, h)
                         .expect("moe_ffn_gpu_m1: shared_add failed")
@@ -27268,7 +27279,7 @@ impl CutileGpuModel {
             lr,
             eps,
         );
-        let logits_dev = self.q4_gemm_m1(rs, &mixed, h, "lm_head.weight", SLOT_Q4_RES);
+        let logits_dev = self.q4_gemm_m1(rs, &mixed, h, "lm_head.weight", SLOT_Q4_LM_HEAD);
         let logits = self.download_device_tensor(&logits_dev);
 
         // -- bookkeeping ----------------------------------------------------
