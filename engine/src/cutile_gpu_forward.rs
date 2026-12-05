@@ -26075,9 +26075,12 @@ impl CutileGpuModel {
         let n_lo = if merged { lr + hc } else { lr };
         let lo_inject = self.q4_gemm_m1(rs, &xn, hc_dim, down_name, SLOT_Q4_HC_DOWN);
         if std::env::var("TEMPURA_Q4_RES_CMP").is_ok() {
+            let d = self.download_device_tensor(&lo_inject);
             eprintln!(
-                "[QR] mix {down_name}: down_n={down_n} n_lo={n_lo} lo_inject.size={}",
-                lo_inject.size()
+                "[QR] mix {down_name}: down_n={down_n} n_lo={n_lo} size={} head={:?} tail={:?}",
+                d.len(),
+                &d[..4],
+                &d[lr.saturating_sub(2)..]
             );
         }
         let lo = rs
