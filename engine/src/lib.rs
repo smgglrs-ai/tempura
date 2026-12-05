@@ -10,6 +10,7 @@ pub mod deltanet_state;
 pub mod disaggregated;
 pub mod dual_pipeline;
 pub mod eval;
+pub mod eval_pd;
 pub mod gguf_loader;
 pub mod hadamard;
 pub mod gpu_page_pool;
