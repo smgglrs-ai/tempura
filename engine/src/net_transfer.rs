@@ -840,6 +840,129 @@ impl PagedSessionReceiver {
 }
 
 
+/// Outcome of observing a sequenced arrival (see [`SeqTracker`]).
+#[derive(Debug)]
+pub enum SeqOutcome<T> {
+    /// seq <= last_applied or a duplicate of an already-buffered seq:
+    /// counted and dropped (idempotent arrival absorption).
+    Stale,
+    /// Payloads now applicable, in seq order — the observed payload plus
+    /// any buffered tail the observation completed. Empty = buffered only.
+    Ready(Vec<T>),
+}
+
+/// Sequencing/dedup tracker for multi-flush byte-mover streams (round 6:
+/// the receiver side of the double-buffered arena protocol).
+///
+/// The byte-mover reports (seq, payload) observations in ANY arrival
+/// order; the tracker owns ALL ordering semantics in Rust above the FFI:
+/// - seq 0 and seq <= last_applied are stale (counted, never re-applied)
+/// - a duplicate of a buffered-but-not-yet-applicable seq is stale
+/// - payloads are applied in strict seq order: an observation of the
+///   next expected seq releases itself plus any contiguous buffered tail
+///
+/// Storage is a linear-scan Vec (no HashMap), keeps indexing decidable
+/// for Kani/Verus — same discipline as [`PageAssembler`].
+///
+/// Invariants (conservation-style):
+/// - `applied + pending.len() + stale_count == observations so far`
+/// - pending seqs are pairwise distinct and all > last_applied
+/// - `last_applied` is strictly nondecreasing, +1 per applied payload
+#[derive(Debug)]
+pub struct SeqTracker<T> {
+    last_applied: u64,
+    pending: Vec<(u64, T)>,
+    stale_count: u64,
+}
+
+impl<T> SeqTracker<T> {
+    /// Nothing applied; the first valid flush carries seq 1.
+    pub fn new() -> Self {
+        Self {
+            last_applied: 0,
+            pending: Vec::new(),
+            stale_count: 0,
+        }
+    }
+
+    pub fn last_applied(&self) -> u64 {
+        self.last_applied
+    }
+
+    pub fn stale_count(&self) -> u64 {
+        self.stale_count
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Pure staleness query (seq 0, already applied, or duplicate of a
+    /// buffered seq) — lets a receiver skip re-parsing a slot whose bytes
+    /// a newer flush may already have overwritten.
+    pub fn is_stale(&self, seq: u64) -> bool {
+        if seq == 0 || seq <= self.last_applied {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].0 == seq {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Index loops (no iterator chains) and a plain Vec: the Kani-tractable
+    /// form per the round-4/5 CBMC lessons.
+    pub fn observe(&mut self, seq: u64, payload: T) -> SeqOutcome<T> {
+        if seq == 0 || seq <= self.last_applied {
+            self.stale_count += 1;
+            return SeqOutcome::Stale;
+        }
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].0 == seq {
+                self.stale_count += 1;
+                return SeqOutcome::Stale;
+            }
+            i += 1;
+        }
+        if seq == self.last_applied + 1 {
+            let mut ready = Vec::new();
+            ready.push(payload);
+            self.last_applied += 1;
+            loop {
+                let mut found = false;
+                let mut j = 0;
+                while j < self.pending.len() {
+                    if self.pending[j].0 == self.last_applied + 1 {
+                        self.last_applied += 1;
+                        ready.push(self.pending.remove(j).1);
+                        found = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !found {
+                    break;
+                }
+            }
+            SeqOutcome::Ready(ready)
+        } else {
+            self.pending.push((seq, payload));
+            SeqOutcome::Ready(Vec::new())
+        }
+    }
+}
+
+impl<T> Default for SeqTracker<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 use vstd::prelude::*;
 
 verus! {
@@ -1298,6 +1421,73 @@ mod kani_proofs {
             }
         }
     }
+
+    // Round 6: the multi-flush sequencing tracker. Fixed observation
+    // count (4), tight seq domain (1..=4): every pending/drain loop trip
+    // count stays bounded by the concrete pushes, and the payload type is
+    // u64 (no per-element drop glue — the round-5 final wall was symbolic
+    // Vec drop unwinding). Conservation is the verified property: every
+    // observation is exactly one of applied / buffered / stale, drained
+    // pendings move buffered->applied, and the tracker's internal
+    // counters mirror the harness classification throughout.
+    #[kani::proof]
+    fn seq_tracker_conservation_arbitrary_arrivals() {
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        let c: u64 = kani::any();
+        let d: u64 = kani::any();
+        kani::assume(a >= 1 && a <= 4);
+        kani::assume(b >= 1 && b <= 4);
+        kani::assume(c >= 1 && c <= 4);
+        kani::assume(d >= 1 && d <= 4);
+
+        let mut tracker: SeqTracker<u64> = SeqTracker::new();
+        let mut applied: u64 = 0;
+        let mut buffered: u64 = 0;
+        let mut stale: u64 = 0;
+        let mut last_emitted: u64 = 0;
+
+        // fmt-free (round-5 lesson: panic-print formatting is modeled by
+        // Kani — plain assert!, never assert_eq!)
+        let seqs = [a, b, c, d];
+        let mut i = 0;
+        while i < 4 {
+            let payload = seqs[i] * 100;
+            let outcome = tracker.observe(seqs[i], payload);
+            match outcome {
+                SeqOutcome::Stale => {
+                    stale += 1;
+                }
+                SeqOutcome::Ready(list) => {
+                    if list.is_empty() {
+                        buffered += 1;
+                    } else {
+                        let drained = (list.len() - 1) as u64;
+                        assert!(drained <= buffered);
+                        buffered -= drained;
+                        applied += 1 + drained;
+                        let mut j = 0;
+                        while j < list.len() {
+                            // payloads apply in strictly increasing seq order
+                            assert!(list[j] > last_emitted);
+                            last_emitted = list[j];
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            // conservation after every observation: exactly one bucket
+            assert!(applied + buffered + stale == (i as u64) + 1);
+            // the tracker's internal counters mirror the classification
+            assert!(tracker.pending_len() as u64 == buffered);
+            assert!(tracker.stale_count() == stale);
+            assert!(tracker.last_applied() <= 4);
+            i += 1;
+        }
+        assert!(applied + buffered + stale == 4);
+        // last applied seq agrees with the last emitted payload (seq*100)
+        assert!(tracker.last_applied() * 100 == last_emitted);
+    }
 }
 
 #[cfg(test)]
@@ -1508,5 +1698,106 @@ mod tests {
             Err(TransferError::UnexpectedPage { .. })
         ));
         assert_eq!(asm.cache.allocator().in_use(), 0);
+    }
+
+    #[test]
+    fn seq_tracker_in_order() {
+        let mut t: SeqTracker<u32> = SeqTracker::new();
+        for seq in 1..=4u64 {
+            match t.observe(seq, seq as u32) {
+                SeqOutcome::Ready(list) => {
+                    assert_eq!(list, vec![seq as u32]);
+                }
+                _ => panic!("in-order observation must apply immediately"),
+            }
+            assert_eq!(t.last_applied(), seq);
+            assert_eq!(t.pending_len(), 0);
+            assert_eq!(t.stale_count(), 0);
+        }
+    }
+
+    #[test]
+    fn seq_tracker_out_of_order_buffers_then_drains() {
+        let mut t: SeqTracker<u32> = SeqTracker::new();
+        // 3, 4 arrive before 1, 2: buffered, then one in-order arrival
+        // drains the whole contiguous tail
+        assert!(matches!(t.observe(3, 30), SeqOutcome::Ready(ref l) if l.is_empty()));
+        assert!(matches!(t.observe(4, 40), SeqOutcome::Ready(ref l) if l.is_empty()));
+        assert_eq!(t.pending_len(), 2);
+        match t.observe(1, 10) {
+            SeqOutcome::Ready(list) => assert_eq!(list, vec![10]),
+            _ => panic!("seq 1 must apply"),
+        }
+        match t.observe(2, 20) {
+            // 2 applies and drains 3 and 4
+            SeqOutcome::Ready(list) => assert_eq!(list, vec![20, 30, 40]),
+            _ => panic!("seq 2 must apply and drain"),
+        }
+        assert_eq!(t.last_applied(), 4);
+        assert_eq!(t.pending_len(), 0);
+        assert_eq!(t.stale_count(), 0);
+    }
+
+    #[test]
+    fn seq_tracker_gap_never_applies() {
+        let mut t: SeqTracker<u32> = SeqTracker::new();
+        assert!(matches!(t.observe(2, 20), SeqOutcome::Ready(ref l) if l.is_empty()));
+        assert!(matches!(t.observe(3, 30), SeqOutcome::Ready(ref l) if l.is_empty()));
+        assert_eq!(t.last_applied(), 0);
+        assert_eq!(t.pending_len(), 2);
+    }
+
+    #[test]
+    fn seq_tracker_stale_and_duplicates() {
+        let mut t: SeqTracker<u32> = SeqTracker::new();
+        assert!(matches!(t.observe(1, 10), SeqOutcome::Ready(_)));
+        // replayed/older-than-applied arrivals are stale
+        assert!(matches!(t.observe(1, 10), SeqOutcome::Stale));
+        assert!(matches!(t.observe(0, 0), SeqOutcome::Stale));
+        // duplicate of a buffered seq is stale, not double-buffered
+        assert!(matches!(t.observe(3, 30), SeqOutcome::Ready(ref l) if l.is_empty()));
+        assert!(matches!(t.observe(3, 99), SeqOutcome::Stale));
+        assert_eq!(t.pending_len(), 1);
+        assert_eq!(t.stale_count(), 3);
+        // the original buffered 3 still drains intact
+        match t.observe(2, 20) {
+            SeqOutcome::Ready(list) => assert_eq!(list, vec![20, 30]),
+            _ => panic!("seq 2 must apply and drain the original 3"),
+        }
+        assert_eq!(t.last_applied(), 3);
+    }
+
+    #[test]
+    fn seq_tracker_conservation_random() {
+        // property-style: arbitrary observation streams keep every
+        // observation in exactly one bucket
+        let mut state = 42u64;
+        let mut rng = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 33
+        };
+        for _ in 0..20 {
+            let mut t: SeqTracker<u64> = SeqTracker::new();
+            let n = 1 + (rng() % 12) as usize;
+            let (mut applied, mut buffered, mut stale) = (0u64, 0u64, 0u64);
+            for i in 0..n {
+                let seq = 1 + rng() % 6;
+                match t.observe(seq, seq) {
+                    SeqOutcome::Stale => stale += 1,
+                    SeqOutcome::Ready(list) => {
+                        if list.is_empty() {
+                            buffered += 1;
+                        } else {
+                            let drained = list.len() as u64 - 1;
+                            buffered -= drained;
+                            applied += 1 + drained;
+                        }
+                    }
+                }
+                assert_eq!(applied + buffered + stale, i as u64 + 1);
+                assert_eq!(t.pending_len() as u64, buffered);
+                assert_eq!(t.stale_count(), stale);
+            }
+        }
     }
 }

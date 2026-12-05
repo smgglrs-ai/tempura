@@ -1,29 +1,57 @@
 //! NIXL byte-mover backend for [`super::TransferEndpoint`] (feature `nixl`).
 //!
 //! TCB boundary: this module moves opaque framed bytes between two NIXL
-//! agents and reports arrivals via notifications. It does NOT interpret
-//! page semantics — `net_transfer::PageAssembler` above it owns ordering,
-//! dedup and conservation.
+//! agents and reports (seq, len) per flush. It does NOT interpret page
+//! semantics — `net_transfer::PageAssembler` owns page ordering/dedup and
+//! `net_transfer::SeqTracker` (round 6) owns flush sequencing/dedup; both
+//! live in verified Rust above the FFI. The NIXL/UCX layer is trusted
+//! infrastructure (same tier as libcuda).
 //!
-//! v1 protocol (copy-based, correctness first):
+//! v2 protocol (multi-flush safe, round 6):
 //! - The receiver owns one registered DRAM arena, announced out-of-band
 //!   (NIXL local metadata + arena address/len) through an [`MdExchange`].
+//! - Arena layout (derived identically on both ends from the total len):
+//!   `[ slot 0 | slot 1 | ack word (8 bytes, little-endian u64) ]`.
 //! - The sender accumulates framed messages (same framing as the loopback:
-//!   0xFF=header, 0x00=page) and `flush()`es them as ONE Write transfer
-//!   into the receiver's arena at offset 0, carrying the stream length in
-//!   the transfer's notification message.
-//! - The receiver parses the arena after each notification.
+//!   0xFF=header, 0x00=page) and `flush()`es them as ONE Write into slot
+//!   `seq % 2`, carrying "seq:len" in the transfer's notification.
+//! - Sequencing/backpressure: flush `seq` (1-based) BLOCKS until the
+//!   receiver's ack word reports `last_applied >= seq - 2`, i.e. until the
+//!   previous occupant of that slot has been parsed out of the arena. This
+//!   is blocking backpressure by design (the v1 answer, see docs/status
+//!   UPDATE 6): the invariant "a flush only lands in a consumed slot" is
+//!   enforced by the sender waiting, not by the receiver owning buffers.
+//! - ACK MECHANISM (smallest correct choice): the receiver publishes
+//!   progress by a PLAIN volatile store of `last_applied` into its own
+//!   arena's ack word; the sender polls it with NIXL Read transfers (8
+//!   bytes, exact-size desc pairing). No reverse notifications — those
+//!   would need the receiver to load the SENDER's metadata, i.e. a second
+//!   md exchange and a second TCP sidecar in cross-host mode; the remote
+//!   read rides the existing single-direction exchange unchanged.
+//! - The receiver classifies each notification via [`SeqTracker`]: stale
+//!   duplicates are counted and dropped, out-of-order flushes are parsed
+//!   out of the arena EAGERLY (into owned events) and buffered, applied
+//!   strictly in seq order.
 //!
-//! v1 limitations (recorded follow-ups, do not paper over):
-//! - ONE flush in flight: a second flush overwrites the arena before the
-//!   receiver may have read the first (single-slot, no seq/ack).
+//! Remaining v2 limits (recorded follow-ups, do not paper over):
+//! - ONE sender per receiver (a single seq space; multi-sender needs
+//!   per-sender trackers + ack words).
+//! - A flush that fails after posting may leave the sender's seq state
+//!   advanced relative to the wire — treat a failed flush as poisoning
+//!   the sender (v1: sessions are one-shot).
 //! - Each flush copies through a fresh staging buffer (zero-copy transfer
 //!   directly from `PagedKvCache` page memory is the follow-up).
-//! - The arena has a fixed capacity (TEMPURA_NIXL_ARENA_MB, default 64);
-//!   larger streams error rather than silently truncate.
+//! - The arena has a fixed capacity (TEMPURA_NIXL_ARENA_MB, default 64)
+//!   split into two slots; larger streams error rather than silently
+//!   truncate.
+//! - The ack-word read races a concurrent receiver store in principle;
+//!   the word is 8-byte aligned and written with a single aligned store,
+//!   so a read observes either the old or the new value (never a tear).
+
 
 use crate::net_transfer::{
-    parse_framed, Arrived, SessionHeader, ShippedPage, TransferEndpoint, TransferError,
+    parse_framed, Arrived, SeqOutcome, SeqTracker, SessionHeader, ShippedPage, TransferEndpoint,
+    TransferError,
 };
 use nixl_sys::{
     Agent, Backend, MemType, NixlDescriptor, NotificationMap, OptArgs, XferDescList, XferOp,
@@ -80,6 +108,33 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const DEFAULT_ARENA_BYTES: usize = 64 << 20;
+
+/// Size of the ack word at the arena tail (little-endian u64).
+const ACK_BYTES: usize = 8;
+
+/// Arena layout shared by both ends: `[ slot 0 | slot 1 | ack word ]`.
+/// `total` must be a multiple of 8 so the ack word stays aligned (the
+/// default 64 MiB and any MB-derived size are).
+fn arena_layout(total: usize) -> (usize, usize) {
+    debug_assert!(total % 8 == 0 && total > ACK_BYTES);
+    let slot_bytes = (total - ACK_BYTES) / 2;
+    (slot_bytes, total - ACK_BYTES)
+}
+
+/// Flush notification codec: "seq:len" (decimal).
+fn encode_flush_notif(seq: u64, len: usize) -> String {
+    format!("{seq}:{len}")
+}
+
+fn decode_flush_notif(msg: &str) -> Option<(u64, usize)> {
+    let (seq, len) = msg.split_once(':')?;
+    let seq = seq.parse().ok()?;
+    let len = len.parse().ok()?;
+    if seq == 0 {
+        return None;
+    }
+    Some((seq, len))
+}
 
 fn arena_capacity() -> usize {
     std::env::var("TEMPURA_NIXL_ARENA_MB")
@@ -251,6 +306,9 @@ pub struct NixlReceiver {
     agent: Agent,
     _backend: Backend,
     arena: DramBuffer,
+    slot_bytes: usize,
+    ack_off: usize,
+    tracker: SeqTracker<Vec<Arrived>>,
     arrived: VecDeque<Arrived>,
 }
 
@@ -265,6 +323,14 @@ impl NixlReceiver {
             .create_backend(&backend_name(), &params)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         let mut arena = DramBuffer::new(vec![0u8; arena_capacity()]);
+        // the ack word is a u64 at the arena tail: require 8-byte base
+        // alignment (holds for the >=128 KiB mmap-backed allocations the
+        // MB-sized arena always takes on glibc; fail loudly if not)
+        if arena.data.as_ptr() as usize % 8 != 0 {
+            return Err(TransferError::Backend(
+                "arena allocation not 8-byte aligned".into(),
+            ));
+        }
         arena.register_with(&agent)?;
         let md = agent
             .get_local_md()
@@ -272,12 +338,34 @@ impl NixlReceiver {
         let addr = arena.data.as_ptr() as usize;
         let len = arena.data.len();
         exchange.publish(name, md, addr, len)?;
+        let (slot_bytes, ack_off) = arena_layout(len);
         Ok(Self {
             agent,
             _backend: backend,
             arena,
+            slot_bytes,
+            ack_off,
+            tracker: SeqTracker::new(),
             arrived: VecDeque::new(),
         })
+    }
+
+    /// Publish consumption progress for the sender's slot-free wait: a
+    /// plain aligned volatile store of the highest applied seq. The sender
+    /// polls this word with NIXL Reads — no reverse notification, no
+    /// second metadata exchange (see the module docs for the trade-off).
+    fn publish_ack(&mut self) {
+        let last = self.tracker.last_applied();
+        // safety: ack_off + 8 <= arena len (arena_layout), and the arena
+        // Vec outlives this call; alignment holds because the total arena
+        // size is a multiple of 8.
+        unsafe {
+            std::ptr::write_volatile(
+                self.arena.data.as_mut_ptr().add(self.ack_off) as *mut u64,
+                last.to_le(),
+            );
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -304,25 +392,50 @@ impl TransferEndpoint for NixlReceiver {
         let taken = notifs
             .take_notifs()
             .map_err(|e| TransferError::Backend(e.to_string()))?;
+        let mut applied_any = false;
         for (_agent_name, messages) in taken.iter() {
             for msg in messages {
-                let stream_len: usize = msg
-                    .trim()
-                    .parse()
-                    .map_err(|_| {
-                        TransferError::Backend(format!(
-                            "bad notification: {:?} (len {})",
-                            msg,
-                            msg.len()
-                        ))
-                    })?;
-                let arena = &self.arena.data;
-                if stream_len > arena.len() {
-                    return Err(TransferError::Backend("stream longer than arena".into()));
+                let text = msg.trim();
+                let (seq, stream_len) = decode_flush_notif(text).ok_or_else(|| {
+                    TransferError::Backend(format!(
+                        "bad flush notification: {:?} (len {})",
+                        msg,
+                        msg.len()
+                    ))
+                })?;
+                if stream_len > self.slot_bytes {
+                    return Err(TransferError::Backend(
+                        "stream longer than arena slot".into(),
+                    ));
                 }
-                let events = parse_framed(&arena[..stream_len])?;
-                self.arrived.extend(events);
+                if self.tracker.is_stale(seq) {
+                    // replayed/duplicate notification: count and drop
+                    // WITHOUT touching the slot bytes — a newer flush may
+                    // already have overwritten them
+                    let _ = self.tracker.observe(seq, Vec::new());
+                    continue;
+                }
+                // parse the slot EAGERLY into owned events: once the ack
+                // advances, the sender may overwrite the slot bytes, and
+                // an out-of-order flush must survive in buffered form
+                let slot = ((seq - 1) % 2) as usize;
+                let base = slot * self.slot_bytes;
+                let events = parse_framed(&self.arena.data[base..base + stream_len])?;
+                match self.tracker.observe(seq, events) {
+                    SeqOutcome::Stale => {
+                        // replayed/duplicate notification: counted, dropped
+                    }
+                    SeqOutcome::Ready(list) => {
+                        for evs in list {
+                            self.arrived.extend(evs);
+                        }
+                        applied_any = true;
+                    }
+                }
             }
+        }
+        if applied_any {
+            self.publish_ack();
         }
         Ok(self.arrived.drain(..).collect())
     }
@@ -337,6 +450,20 @@ pub struct NixlSender {
     pending: Vec<u8>,
     exchange: MdExchange,
     receiver_name: String,
+    /// Seq of the next flush (1-based; 0 = nothing flushed yet).
+    next_seq: u64,
+    /// Cached receiver ack word (highest applied seq reported so far).
+    ack_seq: u64,
+    /// Registered 8-byte destination for ack-word NIXL Reads.
+    ack_buf: DramBuffer,
+}
+
+fn ack_timeout() -> Duration {
+    let secs = std::env::var("TEMPURA_NIXL_ACK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(120);
+    Duration::from_secs(secs)
 }
 
 impl NixlSender {
@@ -348,6 +475,8 @@ impl NixlSender {
         let backend = agent
             .create_backend(&backend_name(), &params)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
+        let mut ack_buf = DramBuffer::new(vec![0u8; ACK_BYTES]);
+        ack_buf.register_with(&agent)?;
         Ok(Self {
             agent,
             _backend: backend,
@@ -357,13 +486,88 @@ impl NixlSender {
             pending: Vec::new(),
             exchange: exchange.clone(),
             receiver_name: receiver_name.to_string(),
+            next_seq: 0,
+            ack_seq: 0,
+            ack_buf,
         })
     }
 
-    /// Ship everything accumulated so far as one Write into the receiver's
-    /// arena. Blocks until the transfer completes locally.
-    /// v1: only ONE flush may be in flight per session — a second flush
-    /// overwrites the single-slot arena.
+    /// Blocking backpressure: wait until the receiver reports
+    /// `last_applied >= need` by polling the arena's ack word with NIXL
+    /// Reads (the smallest correct ack — see the module docs). A flush
+    /// into slot `seq % 2` needs `seq - 2` consumed, i.e. the previous
+    /// occupant of that slot parsed out of the arena.
+    fn wait_ack_at_least(&mut self, need: u64) -> Result<(), TransferError> {
+        if self.ack_seq >= need {
+            return Ok(());
+        }
+        let remote_name = self.remote_name.clone().unwrap();
+        let (_, ack_off) = arena_layout(self.remote_len);
+        let deadline = std::time::Instant::now() + ack_timeout();
+        loop {
+            let mut local_dlist = XferDescList::new(MemType::Dram)
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            local_dlist
+                .add_storage_desc(&self.ack_buf)
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            let mut remote_dlist = XferDescList::new(MemType::Dram)
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            // exact-size desc pairing (the measured lesson): remote desc
+            // covers exactly the 8 ack bytes at the arena tail
+            remote_dlist.add_desc(self.remote_addr + ack_off, ACK_BYTES, 0);
+            let req = self
+                .agent
+                .create_xfer_req(
+                    XferOp::Read,
+                    &local_dlist,
+                    &remote_dlist,
+                    &remote_name,
+                    None,
+                )
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            self.agent
+                .post_xfer_req(&req, None)
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            let read_done = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let status = self
+                    .agent
+                    .get_xfer_status(&req)
+                    .map_err(|e| TransferError::Backend(e.to_string()))?;
+                if status.is_success() {
+                    break;
+                }
+                if std::time::Instant::now() >= read_done {
+                    return Err(TransferError::Backend("ack read timed out".into()));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let ack = u64::from_le_bytes(
+                self.ack_buf.data[0..ACK_BYTES]
+                    .try_into()
+                    .expect("ack buffer is 8 bytes"),
+            );
+            if ack > self.ack_seq {
+                self.ack_seq = ack;
+            }
+            if self.ack_seq >= need {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(TransferError::Backend(format!(
+                    "receiver did not consume flush {need} within {:?} (ack {})",
+                    ack_timeout(),
+                    self.ack_seq
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Ship everything accumulated so far as one Write into the
+    /// receiver's double-buffered arena slot `seq % 2`. Blocks until the
+    /// transfer completes locally AND the slot's previous occupant has
+    /// been consumed by the receiver (ack-word backpressure).
     pub fn flush(&mut self) -> Result<(), TransferError> {
         if self.pending.is_empty() {
             return Ok(());
@@ -379,17 +583,32 @@ impl NixlSender {
             );
             self.remote_addr = addr;
             self.remote_len = len;
+            if self.remote_len <= ACK_BYTES {
+                return Err(TransferError::Backend(format!(
+                    "receiver arena too small for the double-buffer layout: {len}B"
+                )));
+            }
         }
         let remote_name = self.remote_name.clone().unwrap();
+        let seq = self.next_seq + 1;
+        let (slot_bytes, _) = arena_layout(self.remote_len);
 
         let stream = std::mem::take(&mut self.pending);
         let stream_len = stream.len();
-        if self.remote_len > 0 && stream_len > self.remote_len {
+        if self.remote_len > 0 && stream_len > slot_bytes {
             return Err(TransferError::Backend(format!(
-                "stream {stream_len}B exceeds receiver arena {}B",
-                self.remote_len
+                "stream {stream_len}B exceeds receiver arena slot {slot_bytes}B"
             )));
         }
+        // slot-free invariant: flush seq reuses the slot of flush seq-2,
+        // so wait until the receiver applied seq-2 (no wait for the
+        // first two flushes — both slots start free)
+        if seq >= 3 {
+            self.wait_ack_at_least(seq - 2)?;
+        }
+        let slot = ((seq - 1) % 2) as usize;
+        let dst = self.remote_addr + slot * slot_bytes;
+
         let mut local = DramBuffer::new(stream);
         local.register_with(&self.agent)?;
 
@@ -401,15 +620,15 @@ impl NixlSender {
         let mut remote_dlist = XferDescList::new(MemType::Dram)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         // NIXL pairs local/remote descriptors by size: the remote desc must
-        // cover exactly the stream bytes at the arena's base.
-        remote_dlist.add_desc(self.remote_addr, stream_len, 0);
+        // cover exactly the stream bytes at the slot's base.
+        remote_dlist.add_desc(dst, stream_len, 0);
 
         let mut xfer_args = OptArgs::new().map_err(|e| TransferError::Backend(e.to_string()))?;
         xfer_args
             .set_has_notification(true)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         xfer_args
-            .set_notification_message(stream_len.to_string().as_bytes())
+            .set_notification_message(encode_flush_notif(seq, stream_len).as_bytes())
             .map_err(|e| TransferError::Backend(e.to_string()))?;
 
         let req = self
@@ -440,6 +659,9 @@ impl NixlSender {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        // only advance on full success: a failed flush poisons the sender
+        // (documented v2 limit)
+        self.next_seq = seq;
         Ok(())
     }
 }
@@ -468,24 +690,25 @@ impl TransferEndpoint for NixlSender {
 mod tests {
     use super::*;
     use crate::net_transfer::{
-        header_from_session, session_to_pages, SessionReceiver, ReceiverState,
+        header_from_session, session_to_pages, PageAssembler, ReceiverState, SessionReceiver,
     };
 
     fn nixl_enabled() -> bool {
         std::env::var("TEMPURA_NIXL_TESTS").map(|v| v == "1").unwrap_or(false)
     }
 
-    fn demo_transfer() -> crate::session::SessionTransfer {
+    fn demo_transfer(offset: usize) -> crate::session::SessionTransfer {
         let num_layers = 2;
         let num_kv_heads = 3;
         let head_dim = 4;
         let seq_len = 10;
         let stride = num_kv_heads * head_dim;
+        let off = offset * 1000;
         let mut k_data = Vec::new();
         let mut v_data = Vec::new();
         for layer in 0..num_layers {
-            k_data.push((0..seq_len * stride).map(|i| (i + layer * 100) as f32).collect());
-            v_data.push((0..seq_len * stride).map(|i| -((i + layer * 100) as f32)).collect());
+            k_data.push((0..seq_len * stride).map(|i| (i + layer * 100 + off) as f32).collect());
+            v_data.push((0..seq_len * stride).map(|i| -((i + layer * 100 + off) as f32)).collect());
         }
         crate::session::SessionTransfer {
             cache: crate::kv_cache::KvCacheTransfer {
@@ -496,8 +719,8 @@ mod tests {
                 num_kv_heads,
                 head_dim,
             },
-            position: 10,
-            seed: 7,
+            position: 10 + off,
+            seed: 7 + off as u64,
             last_logits: vec![0.25, -0.5, 1.5],
         }
     }
@@ -513,7 +736,7 @@ mod tests {
         let mut sender =
             NixlSender::new("tempura_tx", "tempura_rx", &exchange).unwrap();
 
-        let transfer = demo_transfer();
+        let transfer = demo_transfer(0);
         let header = header_from_session(&transfer, 4);
         let pages = session_to_pages(&transfer, 4);
         sender.send_header(&header).unwrap();
@@ -537,6 +760,111 @@ mod tests {
         for layer in 0..transfer.cache.num_layers {
             assert_eq!(hydrated.cache.k_data[layer], transfer.cache.k_data[layer]);
             assert_eq!(hydrated.cache.v_data[layer], transfer.cache.v_data[layer]);
+        }
+    }
+
+    /// Round 6: MULTIPLE flushes back-to-back through the real NIXL/UCX
+    /// path — distinct sessions, each its own flush, exercising the
+    /// double-buffered arena (slot reuse), the seq/ack backpressure (the
+    /// sender blocks until the receiver consumed the slot's previous
+    /// occupant) and strict in-order application. Every byte of every
+    /// session must arrive intact and in order.
+    #[test]
+    #[ignore = "needs a local NIXL install: TEMPURA_NIXL_TESTS=1 NIXL_PREFIX=... NIXL_PLUGIN_DIR=... LD_LIBRARY_PATH=..."]
+    fn nixl_multiflush_roundtrip() {
+        if !nixl_enabled() {
+            return;
+        }
+        const N_SESSIONS: usize = 6;
+        let exchange = MdExchange::shared();
+        let receiver = NixlReceiver::new("tempura_rx_mf", &exchange).unwrap();
+        let mut sender =
+            NixlSender::new("tempura_tx_mf", "tempura_rx_mf", &exchange).unwrap();
+
+        let reference: Vec<_> = (0..N_SESSIONS).map(demo_transfer).collect();
+
+        // The receiver polls concurrently: beyond the first two flushes
+        // the sender BLOCKS on the ack word until earlier slots are
+        // consumed, so there must be a consumer while we flush.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<Arrived>>();
+        let rx_thread = std::thread::spawn(move || {
+            let mut receiver = receiver;
+            let mut collected: Vec<Arrived> = Vec::new();
+            let mut headers_seen = 0usize;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while headers_seen < N_SESSIONS && std::time::Instant::now() < deadline {
+                for ev in receiver.poll().unwrap() {
+                    if let Arrived::Header(_) = ev {
+                        headers_seen += 1;
+                    }
+                    collected.push(ev);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // drain straggler pages of the last session
+            let drain_until = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let before = collected.len();
+                for ev in receiver.poll().unwrap() {
+                    collected.push(ev);
+                }
+                if collected.len() == before && std::time::Instant::now() >= drain_until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done_tx.send(collected).unwrap();
+        });
+
+        for t in &reference {
+            sender.send_header(&header_from_session(t, 4)).unwrap();
+            sender.send_pages(session_to_pages(t, 4)).unwrap();
+            // no receiver synchronization between flushes: the arena +
+            // ack protocol owns correctness
+            sender.flush().unwrap();
+        }
+
+        let collected = done_rx
+            .recv_timeout(Duration::from_secs(90))
+            .expect("receiver thread finished");
+        rx_thread.join().unwrap();
+
+        // Reassemble per-session from the arrival stream. The tracker
+        // applies flushes strictly in seq order, so sessions must appear
+        // in flush order 0..N — asserting that IS the ordering gate.
+        let mut stream: std::collections::VecDeque<Arrived> = collected.into();
+        let mut sessions = Vec::new();
+        while let Some(ev) = stream.pop_front() {
+            if let Arrived::Header(h) = ev {
+                let mut asm = PageAssembler::new(h);
+                loop {
+                    match stream.front() {
+                        Some(Arrived::Page(_)) => {
+                            if let Some(Arrived::Page(p)) = stream.pop_front() {
+                                assert!(asm.insert(p).unwrap());
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                sessions.push(asm.into_session().unwrap());
+            }
+        }
+        assert_eq!(sessions.len(), N_SESSIONS);
+        for (i, (got, want)) in sessions.iter().zip(reference.iter()).enumerate() {
+            assert_eq!(got.position, want.position, "session {i} position");
+            assert_eq!(got.seed, want.seed, "session {i} seed");
+            assert_eq!(got.last_logits, want.last_logits, "session {i} logits");
+            for layer in 0..want.cache.num_layers {
+                assert_eq!(
+                    got.cache.k_data[layer], want.cache.k_data[layer],
+                    "session {i} layer {layer} K bytes"
+                );
+                assert_eq!(
+                    got.cache.v_data[layer], want.cache.v_data[layer],
+                    "session {i} layer {layer} V bytes"
+                );
+            }
         }
     }
 }
