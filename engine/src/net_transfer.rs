@@ -468,6 +468,52 @@ fn split_page(payload: &[u8]) -> (Option<ShippedPage>, &[u8]) {
     (ShippedPage::from_bytes(&payload[..end]), &payload[end..])
 }
 
+/// Size of the receiver arena's trailing ack word. Shared with the NIXL
+/// backend's `[slot0|slot1|ack]` layout so the sizing arithmetic below and
+/// the layout stay in one contract.
+pub const ARENA_ACK_BYTES: usize = 8;
+
+/// Exact worst-case stream bytes one session occupies in a transfer slot:
+/// the framed session header (1 tag + 52 fixed + 4 B per logit) plus one
+/// framed page per (kv layer, block) (1 tag + 20 fixed + 4 B per f32 k/v
+/// element — the wire is always f32, `KvCache::to_transfer` up-converts).
+///
+/// Pure checked integer arithmetic (the Kani/Verus-friendly sizing
+/// contract the NIXL receiver's adaptive arena derives from). `None` on
+/// invalid shapes (zero dims) or overflow — callers must treat `None` as
+/// "cannot size" and fail loudly rather than guess.
+pub fn session_stream_bytes(
+    seq_len: usize,
+    kv_slots: usize,
+    kv_row: usize,
+    vocab: usize,
+    block_size: usize,
+) -> Option<usize> {
+    if kv_slots == 0 || kv_row == 0 || block_size == 0 {
+        return None;
+    }
+    let blocks = seq_len.div_ceil(block_size);
+    // k + v payloads: seq_len tokens x kv_slots layers x kv_row elems x 2 x 4 B
+    let payload = seq_len.checked_mul(kv_slots)?.checked_mul(kv_row)?.checked_mul(8)?;
+    // per-page framing: 1 tag + 20 fixed bytes, one page per (layer, block)
+    let framing = kv_slots.checked_mul(blocks)?.checked_mul(21)?;
+    // header framing: 1 tag + 52 fixed + 4 B per logit
+    let header = 53usize.checked_add(vocab.checked_mul(4)?)?;
+    header.checked_add(payload)?.checked_add(framing)
+}
+
+/// Total arena bytes for the double-buffered `[slot0|slot1|ack]` layout
+/// whose slots must each hold `slot_need` stream bytes: `2*slot + ack`,
+/// rounded up to the 8-multiple `arena_layout` requires. `None` on
+/// overflow or a non-positive slot need.
+pub fn arena_bytes_for_slot(slot_need: usize) -> Option<usize> {
+    if slot_need == 0 {
+        return None;
+    }
+    let total = slot_need.checked_mul(2)?.checked_add(ARENA_ACK_BYTES)?;
+    Some(total.checked_add(7)? & !7usize)
+}
+
 /// In-process endpoint pair for tests, CI, and hosts without NIXL.
 /// Delivers in FIFO order per send call (out-of-order behavior is tested at
 /// the assembler; the pair also supports explicit reordering via
@@ -1681,6 +1727,87 @@ mod kani_proofs {
         // last applied seq agrees with the last emitted payload (seq*100)
         assert!(tracker.last_applied() * 100 == last_emitted);
     }
+
+    // Round 9: the adaptive-arena sizing arithmetic. Pure integer math,
+    // no collections — the tractable class. Verified properties:
+    // - valid shapes always size (Some), and the size covers every
+    //   component (header, per-page framing, payload) from below
+    // - monotonicity: a longer session never needs fewer bytes
+    // - the arena layout invariant: multiple of 8, both slots >= the
+    //   stream need, ack word fits, rounding is tight (<= 7 B slack)
+    // - overflow / zero dims return None instead of panicking (checked
+    //   ops; Kani explores the unconstrained usize space for this)
+    #[kani::proof]
+    fn stream_bytes_sizes_valid_shapes_from_below() {
+        let kv_slots: usize = kani::any();
+        let kv_row: usize = kani::any();
+        let vocab: usize = kani::any();
+        let block_size: usize = kani::any();
+        let seq_len: usize = kani::any();
+        kani::assume(kv_slots >= 1 && kv_slots <= 4);
+        kani::assume(kv_row >= 1 && kv_row <= 8);
+        kani::assume(vocab <= 64);
+        kani::assume(block_size >= 1 && block_size <= 8);
+        kani::assume(seq_len <= 64);
+
+        let total = session_stream_bytes(seq_len, kv_slots, kv_row, vocab, block_size);
+        assert!(total.is_some());
+        let total = total.unwrap();
+        // header alone
+        assert!(total >= 53 + 4 * vocab);
+        // payload alone (k+v, f32)
+        assert!(total >= 8 * seq_len * kv_slots * kv_row);
+        // framing alone: ceil(seq/block) pages per layer, 21 B each
+        let blocks = seq_len.div_ceil(block_size);
+        assert!(total >= 21 * kv_slots * blocks);
+    }
+
+    #[kani::proof]
+    fn stream_bytes_monotone_in_seq_len() {
+        let kv_slots: usize = kani::any();
+        let kv_row: usize = kani::any();
+        let vocab: usize = kani::any();
+        let block_size: usize = kani::any();
+        let a: usize = kani::any();
+        let b: usize = kani::any();
+        kani::assume(kv_slots >= 1 && kv_slots <= 4);
+        kani::assume(kv_row >= 1 && kv_row <= 8);
+        kani::assume(vocab <= 64);
+        kani::assume(block_size >= 1 && block_size <= 8);
+        kani::assume(a <= b && b <= 64);
+        let sa = session_stream_bytes(a, kv_slots, kv_row, vocab, block_size).unwrap();
+        let sb = session_stream_bytes(b, kv_slots, kv_row, vocab, block_size).unwrap();
+        assert!(sb >= sa);
+    }
+
+    #[kani::proof]
+    fn arena_bytes_honors_double_buffer_layout() {
+        let slot_need: usize = kani::any();
+        kani::assume(slot_need >= 1 && slot_need <= 1 << 20);
+        let total = arena_bytes_for_slot(slot_need).unwrap();
+        // arena_layout's contract: multiple of 8, room for ack, both
+        // slots hold the need, rounding slack under one alignment step
+        assert!(total % 8 == 0);
+        assert!(total > ARENA_ACK_BYTES);
+        let slot_bytes = (total - ARENA_ACK_BYTES) / 2;
+        assert!(slot_bytes >= slot_need);
+        assert!(total <= 2 * slot_need + ARENA_ACK_BYTES + 7);
+    }
+
+    #[kani::proof]
+    fn sizing_arithmetic_never_panics_on_any_input() {
+        // Fully symbolic usizes (incl. usize::MAX-class values): the
+        // checked ops must route every overflow to None, and zero dims
+        // to None, with no panic anywhere.
+        let seq_len: usize = kani::any();
+        let kv_slots: usize = kani::any();
+        let kv_row: usize = kani::any();
+        let vocab: usize = kani::any();
+        let block_size: usize = kani::any();
+        let slot_need: usize = kani::any();
+        let _ = session_stream_bytes(seq_len, kv_slots, kv_row, vocab, block_size);
+        let _ = arena_bytes_for_slot(slot_need);
+    }
 }
 
 #[cfg(test)]
@@ -2185,5 +2312,65 @@ mod tests {
                 assert_eq!(got.cache.v_data, reference[s as usize].cache.v_data);
             }
         }
+    }
+
+    // -- adaptive arena sizing (round 9) ------------------------------------
+
+    #[test]
+    fn stream_bytes_matches_round8_measured_qwen3_stream() {
+        // The round-8 catch, pinned: a 257-token qwen3-0.6B prefill
+        // (28 layers, 8 kv heads, 128 head dim, vocab 151936, block 4)
+        // measured 59,595,649 stream bytes and blew the 64 MiB default
+        // arena's 32 MiB slot. The formula must reproduce it EXACTLY.
+        let b = session_stream_bytes(257, 28, 8 * 128, 151_936, 4).unwrap();
+        assert_eq!(b, 59_595_649);
+        // ...and the default 64 MiB arena's slot ((64 MiB - ack)/2) is too small
+        let slot = ((64 << 20) - ARENA_ACK_BYTES) / 2;
+        assert!(b > slot);
+    }
+
+    #[test]
+    fn stream_bytes_header_only_for_empty_session() {
+        // zero tokens: header rides alone (still a legal stream shape)
+        let b = session_stream_bytes(0, 4, 64, 32000, 16).unwrap();
+        assert_eq!(b, 53 + 4 * 32000);
+    }
+
+    #[test]
+    fn stream_bytes_rejects_invalid_shapes() {
+        assert!(session_stream_bytes(16, 0, 64, 100, 4).is_none());
+        assert!(session_stream_bytes(16, 4, 0, 100, 4).is_none());
+        assert!(session_stream_bytes(16, 4, 64, 100, 0).is_none());
+    }
+
+    #[test]
+    fn stream_bytes_overflow_returns_none() {
+        assert!(session_stream_bytes(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 1).is_none());
+        // vocab alone overflowing the header
+        assert!(session_stream_bytes(1, 1, 1, usize::MAX, 1).is_none());
+    }
+
+    #[test]
+    fn stream_bytes_partial_block_rounds_pages_up() {
+        // 5 tokens at block 4 -> 2 blocks per layer; both cover the payload
+        let b = session_stream_bytes(5, 1, 1, 0, 4).unwrap();
+        // header 53 + payload 5*1*1*8 + framing 1 layer * 2 blocks * 21
+        assert_eq!(b, 53 + 40 + 42);
+        // the same session at block 5 needs one block fewer
+        let b2 = session_stream_bytes(5, 1, 1, 0, 5).unwrap();
+        assert_eq!(b2, 53 + 40 + 21);
+        assert!(b > b2);
+    }
+
+    #[test]
+    fn arena_bytes_rounds_and_preserves_slots() {
+        let t = arena_bytes_for_slot(1000).unwrap();
+        assert_eq!(t % 8, 0);
+        assert_eq!((t - ARENA_ACK_BYTES) / 2, 1000); // 2008 -> already 8-multiple
+        let t = arena_bytes_for_slot(1001).unwrap();
+        assert_eq!(t, 2016); // 2*1001+8=2010 -> rounded up to 2016
+        assert!((t - ARENA_ACK_BYTES) / 2 >= 1001);
+        assert!(arena_bytes_for_slot(0).is_none());
+        assert!(arena_bytes_for_slot(usize::MAX).is_none());
     }
 }

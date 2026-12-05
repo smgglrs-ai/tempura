@@ -249,7 +249,7 @@ mod nixl_wires {
         header_from_session, paged_to_pages, session_to_pages, MultiSessionAssembler,
         PageAssembler, PagedPageAssembler, TransferEndpoint, TransferError,
     };
-    use crate::nixl_backend::{MdExchange, NixlReceiver, NixlSender};
+    use crate::nixl_backend::{model_arena_bytes, MdExchange, NixlReceiver, NixlSender};
     use crate::session::SessionTransfer;
     use std::time::{Duration, Instant};
 
@@ -282,9 +282,11 @@ mod nixl_wires {
     }
 
     impl NixlWire {
-        pub fn new(block_size: usize) -> Result<Self, String> {
+        pub fn new(config: &ModelConfig, block_size: usize) -> Result<Self, String> {
             let exchange = MdExchange::shared();
-            let receiver = NixlReceiver::new("pd_eval_rx", &exchange).map_err(|e| e.to_string())?;
+            let receiver =
+                NixlReceiver::new_sized("pd_eval_rx", &exchange, model_arena_bytes(config))
+                    .map_err(|e| e.to_string())?;
             let sender =
                 NixlSender::new("pd_eval_tx", "pd_eval_rx", &exchange).map_err(|e| e.to_string())?;
             Ok(Self {
@@ -322,12 +324,15 @@ mod nixl_wires {
 
     impl NixlPagedWire {
         pub fn new(
+            config: &ModelConfig,
             total_pages: usize,
             max_seq_len: usize,
             block_size: usize,
         ) -> Result<Self, String> {
             let exchange = MdExchange::shared();
-            let receiver = NixlReceiver::new("pd_eval_rxp", &exchange).map_err(|e| e.to_string())?;
+            let receiver =
+                NixlReceiver::new_sized("pd_eval_rxp", &exchange, model_arena_bytes(config))
+                    .map_err(|e| e.to_string())?;
             let sender =
                 NixlSender::new("pd_eval_txp", "pd_eval_rxp", &exchange).map_err(|e| e.to_string())?;
             Ok(Self {

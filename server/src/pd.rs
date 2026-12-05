@@ -146,7 +146,12 @@ pub fn run_hydrator(pd: Arc<PdCoordinator>) {
     // "the hydrator exists", NOT "the sidecar accepted a sender yet" --
     // NixlReceiver::new blocks in accept until the first sender connects.
     pd.hydrator_alive.store(true, Ordering::Relaxed);
-    let receiver = match NixlReceiver::new("pd_srv_rx", &MdExchange::tcp(pd.sidecar)) {
+    let arena_bytes = tempura_engine::nixl_backend::model_arena_bytes(&pd.config);
+    eprintln!(
+        "[pd] hydrator: model-derived NIXL arena {arena_bytes} B ({:.1} MiB slots)",
+        arena_bytes as f64 / 2.0 / (1 << 20) as f64
+    );
+    let receiver = match NixlReceiver::new_sized("pd_srv_rx", &MdExchange::tcp(pd.sidecar), arena_bytes) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[pd] hydrator: NIXL receiver setup failed: {e}");

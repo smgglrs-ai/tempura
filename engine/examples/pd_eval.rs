@@ -82,17 +82,6 @@ fn main() {
         .filter(|s| !s.is_empty())
         .collect();
 
-    // The NIXL receiver arena must hold one session stream per slot (half
-    // the arena each, double-buffered). The backend default (64 MiB) is
-    // too small for eval-shape sessions — a 257-token qwen3-0.6B prefill
-    // is ~60 MB of f32 KV — so default the harness to a roomier arena
-    // unless the caller pinned one. (The coordinator's fixed default is
-    // the same latent limit; recorded in docs/status round 8.)
-    #[cfg(feature = "nixl")]
-    if std::env::var("TEMPURA_NIXL_ARENA_MB").is_err() {
-        std::env::set_var("TEMPURA_NIXL_ARENA_MB", "256");
-    }
-
     println!("=== tempura PD perplexity gate (round 8) ===");
     println!("  Model:  {}", model_path.display());
     println!("  Corpus: {}", corpus_path.display());
@@ -166,7 +155,7 @@ fn main() {
             }
             #[cfg(feature = "nixl")]
             "nixl" => {
-                let mut wire = tempura_engine::eval_pd::NixlWire::new(PD_BLOCK_SIZE)
+                let mut wire = tempura_engine::eval_pd::NixlWire::new(&config, PD_BLOCK_SIZE)
                     .expect("nixl wire setup");
                 perplexity_pd(&model, &config, &tokens, &opts, &mut |t, sid| wire.ship(t, sid))
             }
@@ -175,6 +164,7 @@ fn main() {
                 let total_pages = config.num_attention_layers()
                     * config.max_seq_len.div_ceil(PD_BLOCK_SIZE);
                 let mut wire = tempura_engine::eval_pd::NixlPagedWire::new(
+                    &config,
                     total_pages,
                     config.max_seq_len,
                     PD_BLOCK_SIZE,

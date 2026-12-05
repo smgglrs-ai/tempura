@@ -41,17 +41,21 @@
 //!   the sender (v1: sessions are one-shot).
 //! - Each flush copies through a fresh staging buffer (zero-copy transfer
 //!   directly from `PagedKvCache` page memory is the follow-up).
-//! - The arena has a fixed capacity (TEMPURA_NIXL_ARENA_MB, default 64)
-//!   split into two slots; larger streams error rather than silently
-//!   truncate.
+//! - The arena capacity is ADAPTIVE (round 9): a receiver built with a
+//!   model config sizes its slots to the worst-case session that model
+//!   can produce (`session_stream_bytes` at max_seq_len — the exact
+//!   header+framing+payload arithmetic), floored at 64 MiB and capped at
+//!   TEMPURA_NIXL_ARENA_MAX_MB (default 4 GiB; a session beyond the
+//!   capped slot fails loudly, never truncates). TEMPURA_NIXL_ARENA_MB
+//!   still wins outright when set (explicit pin).
 //! - The ack-word read races a concurrent receiver store in principle;
 //!   the word is 8-byte aligned and written with a single aligned store,
 //!   so a read observes either the old or the new value (never a tear).
 
 
 use crate::net_transfer::{
-    parse_framed, Arrived, SeqOutcome, SeqTracker, SessionHeader, ShippedPage, TransferEndpoint,
-    TransferError,
+    arena_bytes_for_slot, parse_framed, session_stream_bytes, Arrived, SeqOutcome, SeqTracker,
+    SessionHeader, ShippedPage, TransferEndpoint, TransferError,
 };
 use nixl_sys::{
     Agent, Backend, MemType, NixlDescriptor, NotificationMap, OptArgs, XferDescList, XferOp,
@@ -109,8 +113,16 @@ use std::time::Duration;
 
 const DEFAULT_ARENA_BYTES: usize = 64 << 20;
 
-/// Size of the ack word at the arena tail (little-endian u64).
-const ACK_BYTES: usize = 8;
+/// Size of the ack word at the arena tail (little-endian u64). Shared
+/// with the sizing arithmetic's layout contract in net_transfer.
+const ACK_BYTES: usize = crate::net_transfer::ARENA_ACK_BYTES;
+
+/// Default ceiling on the model-derived arena (TEMPURA_NIXL_ARENA_MAX_MB
+/// overrides). Slots cover the model's worst-case max_seq_len session;
+/// long-context models can demand multi-GB registration for capacity they
+/// may never serve, so the derived size is capped here and sessions
+/// beyond the capped slot fail loudly with the knob named in the error.
+const DEFAULT_ARENA_MAX_BYTES: usize = 1024 << 20;
 
 /// Arena layout shared by both ends: `[ slot 0 | slot 1 | ack word ]`.
 /// `total` must be a multiple of 8 so the ack word stays aligned (the
@@ -140,8 +152,81 @@ fn arena_capacity() -> usize {
     std::env::var("TEMPURA_NIXL_ARENA_MB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(64)
-        << 20
+        .map(|mb| mb << 20)
+        .unwrap_or(DEFAULT_ARENA_BYTES)
+}
+
+fn arena_max_bytes() -> usize {
+    std::env::var("TEMPURA_NIXL_ARENA_MAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb << 20)
+        .unwrap_or(DEFAULT_ARENA_MAX_BYTES)
+}
+
+/// The KV row width a session stream carries per (token, layer): the
+/// latent row for MLA models, `num_kv_heads * head_dim` otherwise.
+/// Gemma-4's mixed per-slot dims are covered because `ModelConfig::
+/// head_dim` is the FULL-attention dim (the max) — overestimating is
+/// safe, underestimating is not.
+fn model_kv_row(config: &crate::config::ModelConfig) -> usize {
+    match &config.mla {
+        Some(m) => m.cache_dim(),
+        None => config.num_kv_heads * config.head_dim,
+    }
+}
+
+/// ADAPTIVE ARENA SIZING (round 9, the design choice documented in
+/// docs/status UPDATE 9): the receiver computes its slots from ITS OWN
+/// model config — the worst-case session it can be asked to hydrate is
+/// bounded by the model it loads (kv geometry) and its max_seq_len, and
+/// a session bigger than that could not be decoded by this receiver
+/// anyway. Exact stream arithmetic (`session_stream_bytes`), floored at
+/// the 64 MiB default (small models keep a workable arena) and capped at
+/// `TEMPURA_NIXL_ARENA_MAX_MB` (long-context models would otherwise
+/// demand multi-GB registration at startup). An explicit
+/// TEMPURA_NIXL_ARENA_MB always wins. Mid-flight re-registration was
+/// rejected: deregister + re-register + re-announce would invalidate the
+/// sender's remote md (the sidecar serves it exactly once) — a protocol
+/// change for a case config-derived sizing already covers.
+pub fn model_arena_bytes(config: &crate::config::ModelConfig) -> usize {
+    if let Some(total) = std::env::var("TEMPURA_NIXL_ARENA_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb << 20)
+    {
+        return total;
+    }
+    let kv_slots = config.kv_cache_slot_count();
+    let kv_row = model_kv_row(config);
+    // The transfer block size the coordinator and eval harness ship with
+    // (server PAGE_BLOCK_SIZE / eval PD_BLOCK_SIZE, both 4).
+    let block_size = 4usize;
+    let total = session_stream_bytes(
+        config.max_seq_len,
+        kv_slots,
+        kv_row,
+        config.vocab_size,
+        block_size,
+    )
+    .and_then(arena_bytes_for_slot);
+    let total = match total {
+        Some(t) if t >= DEFAULT_ARENA_BYTES => t,
+        // sizing overflowed or the model is tiny: keep the floor
+        _ => DEFAULT_ARENA_BYTES,
+    };
+    let cap = arena_max_bytes();
+    if total > cap {
+        eprintln!(
+            "[nixl] model-derived arena {total} B ({} kv slots x {kv_row}-wide rows, max_seq_len {}) \
+             exceeds the {cap} B cap; capping — sessions beyond the capped slot will fail loudly \
+             (raise TEMPURA_NIXL_ARENA_MAX_MB or pin TEMPURA_NIXL_ARENA_MB)",
+            config.kv_cache_slot_count(),
+            config.max_seq_len,
+        );
+        return cap;
+    }
+    total
 }
 
 /// Remote-capable NIXL backend to use (TEMPURA_NIXL_BACKEND, default UCX —
@@ -334,8 +419,20 @@ pub struct NixlReceiver {
 }
 
 impl NixlReceiver {
-    /// Create the receiver, register its arena, announce metadata.
+    /// Create the receiver with the arena size resolved from env/default
+    /// (TEMPURA_NIXL_ARENA_MB, 64 MiB floor).
     pub fn new(name: &str, exchange: &MdExchange) -> Result<Self, TransferError> {
+        Self::new_sized(name, exchange, arena_capacity())
+    }
+
+    /// Create the receiver with an explicit total arena size (the
+    /// adaptive path: pass [`model_arena_bytes`]). Registers the arena
+    /// and announces its metadata.
+    pub fn new_sized(
+        name: &str,
+        exchange: &MdExchange,
+        total_bytes: usize,
+    ) -> Result<Self, TransferError> {
         let agent = Agent::new(name).map_err(|e| TransferError::Backend(e.to_string()))?;
         let (_mems, params) = agent
             .get_plugin_params(&backend_name())
@@ -343,7 +440,7 @@ impl NixlReceiver {
         let backend = agent
             .create_backend(&backend_name(), &params)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
-        let mut arena = DramBuffer::new(vec![0u8; arena_capacity()]);
+        let mut arena = DramBuffer::new(vec![0u8; total_bytes]);
         // the ack word is a u64 at the arena tail: require 8-byte base
         // alignment (holds for the >=128 KiB mmap-backed allocations the
         // MB-sized arena always takes on glibc; fail loudly if not)
@@ -426,7 +523,8 @@ impl TransferEndpoint for NixlReceiver {
                 })?;
                 if stream_len > self.slot_bytes {
                     return Err(TransferError::Backend(
-                        "stream longer than arena slot".into(),
+                        "stream longer than arena slot (receiver arena too small — \
+                         see TEMPURA_NIXL_ARENA_MAX_MB / TEMPURA_NIXL_ARENA_MB)".into(),
                     ));
                 }
                 if self.tracker.is_stale(seq) {
@@ -618,7 +716,9 @@ impl NixlSender {
         let stream_len = stream.len();
         if self.remote_len > 0 && stream_len > slot_bytes {
             return Err(TransferError::Backend(format!(
-                "stream {stream_len}B exceeds receiver arena slot {slot_bytes}B"
+                "stream {stream_len}B exceeds receiver arena slot {slot_bytes}B — the \
+                 receiver's model-derived/capped arena is too small for this session; \
+                 raise TEMPURA_NIXL_ARENA_MAX_MB or pin TEMPURA_NIXL_ARENA_MB on the RECEIVER"
             )));
         }
         // slot-free invariant: flush seq reuses the slot of flush seq-2,
@@ -716,6 +816,32 @@ mod tests {
 
     fn nixl_enabled() -> bool {
         std::env::var("TEMPURA_NIXL_TESTS").map(|v| v == "1").unwrap_or(false)
+    }
+
+    #[test]
+    fn model_arena_bytes_is_adaptive_and_capped() {
+        std::env::remove_var("TEMPURA_NIXL_ARENA_MB");
+        std::env::remove_var("TEMPURA_NIXL_ARENA_MAX_MB");
+        // tiny model: the derived slot is far below the 64 MiB floor
+        let mut config = crate::config::ModelConfig::tiny_test();
+        assert_eq!(model_arena_bytes(&config), DEFAULT_ARENA_BYTES);
+        // qwen3-0.6B shape (the round-8 catch): the worst case at
+        // max_seq_len 32k would demand a ~15 GB arena; the cap clamps
+        // it, and the capped slots still hold the measured 59,595,649 B
+        // 257-token session with ~9x headroom
+        config.num_layers = 28;
+        config.num_kv_heads = 8;
+        config.head_dim = 128;
+        config.vocab_size = 151_936;
+        config.max_seq_len = 32_768;
+        let total = model_arena_bytes(&config);
+        assert_eq!(total, DEFAULT_ARENA_MAX_BYTES);
+        let slot = (total - ACK_BYTES) / 2;
+        assert!(slot > 59_595_649);
+        // a context that fits under the cap derives the EXACT worst-case
+        // arena (257-token worst case -> round-up-8 of 2*59,595,649+8)
+        config.max_seq_len = 257;
+        assert_eq!(model_arena_bytes(&config), 119_191_312);
     }
 
     fn demo_transfer(offset: usize) -> crate::session::SessionTransfer {
