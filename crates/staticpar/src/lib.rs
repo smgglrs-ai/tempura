@@ -135,14 +135,14 @@ struct Inner {
     /// late workers observed at generation 25977 (Qwen2.5 ppl, 2026-11-08).
     acks: Box<[AtomicU64]>,
 
-    /// Double-execution probe (2026-12-05 hunt): exec_claims[i] = the last
-    /// generation worker i STARTED executing in phase 3.  A repeat = the
-    /// worker began the same generation twice -- the torn-job crash class
-    /// (vec_dot n=14/210 on the qwen4 ppl gate).  Enabled via
-    /// STATICPAR_PROBE=1 (off by default: even an atomic RMW in phase 3
-    /// perturbs the timing enough to hide the race).
+    /// Re-arrival gate (2026-12-05 fix): exec_claims[i] = the last generation
+    /// worker i began executing in phase 3.  A worker re-arriving at a gen it
+    /// already began is skipped BEFORE reading dispatch state -- the second
+    /// arrival has no dispatcher-side stability guarantee (its own first ack
+    /// already released the dispatcher to close and re-arm), and reading
+    /// then executes a torn/dead frame (the qwen4 ppl torn-job crashes:
+    /// vec_dot n=14 / n=210).  Worker-private, plain accesses.
     exec_claims: Box<[AtomicU64]>,
-    probe: AtomicBool,
 
     /// Spin budget per dispatch.  Workers spin this many `spin_loop()` calls
     /// before parking.  Tunable via `STATICPAR_SPIN_BUDGET`.
@@ -209,9 +209,6 @@ impl StaticPool {
             closed_gen: AtomicU64::new(0),
             acks,
             exec_claims,
-            probe: AtomicBool::new(
-                std::env::var("STATICPAR_PROBE").is_ok(),
-            ),
             spin_budget,
             ranges,
             fn_ptr: AtomicU64::new(0),
@@ -568,25 +565,31 @@ fn worker_loop(worker_idx: usize, inner: Arc<Inner>) {
         let start = (packed >> 32) as usize;
         let end = (packed & 0xFFFF_FFFF) as usize;
 
-        // Double-execution probe (STATICPAR_PROBE=1): phase 3 must begin at
-        // most once per (worker, generation).  A repeat means the worker
-        // re-arrived at an open generation -- the torn-job crash class.
-        // Worker-private slot, plain accesses; env-gated OFF by default so
-        // the probe cannot perturb the interleaving it hunts (measured: even
-        // a locked-RMW probe hid the race, 18/18 clean).
-        if inner.probe.load(Ordering::Relaxed) {
-            let prev_claim = inner.exec_claims[worker_idx].load(Ordering::Relaxed);
-            inner.exec_claims[worker_idx].store(current_gen, Ordering::Relaxed);
-            if prev_claim == current_gen {
-                eprintln!(
-                    "[staticpar] DOUBLE EXEC: worker {worker_idx} began gen \
-                     {current_gen} TWICE (last_gen {last_gen}, closed_gen {}, \
-                     ack {})",
-                    inner.closed_gen.load(Ordering::Acquire),
-                    inner.acks[worker_idx].load(Ordering::Acquire)
-                );
-            }
+        // Re-arrival gate: phase 3 must begin at most once per (worker,
+        // generation).  A worker that re-arrives at a generation it already
+        // began would (a) execute its partition twice and (b) in the
+        // straddle window -- canary passed, then the dispatcher closed the
+        // gen and the NEXT dispatch overwrote fn_ptr/ctx/ranges -- read
+        // torn dispatch state and execute a dead/mixed frame (the qwen4 ppl
+        // torn-job crashes: vec_dot n=14 and n=210, worker 18 both times).
+        // The dispatcher's wait only guarantees the state is stable until
+        // every worker acked; a second arrival after its own first ack has
+        // NO such guarantee.  Skip re-arrivals here, before any state read.
+        // Worker-private slot, plain accesses (an atomic RMW in phase 3
+        // perturbs the hunted interleaving -- measured 18/18 clean with one).
+        let prev_claim = inner.exec_claims[worker_idx].load(Ordering::Relaxed);
+        if prev_claim == current_gen {
+            eprintln!(
+                "[staticpar] RE-ARRIVAL: worker {worker_idx} began gen \
+                 {current_gen} already (last_gen {last_gen}, closed_gen {}, \
+                 ack {}) -- skipping second execution",
+                inner.closed_gen.load(Ordering::Acquire),
+                inner.acks[worker_idx].load(Ordering::Acquire)
+            );
+            inner.acks[worker_idx].store(current_gen, Ordering::Release);
+            continue;
         }
+        inner.exec_claims[worker_idx].store(current_gen, Ordering::Relaxed);
 
         if start < end {
             let fn_raw = inner.fn_ptr.load(Ordering::Relaxed);
@@ -675,7 +678,7 @@ mod tests {
             // park the workers between dispatches (production gap class),
             // with jitter so different workers park at different phases
             std::thread::sleep(std::time::Duration::from_micros(
-                150 + (round % 7) * 50,
+                150 + ((round % 7) * 50) as u64,
             ));
             if round % 5_000 == 4_999 {
                 // occasionally a longer gap: full park + deep sleep
@@ -773,6 +776,7 @@ mod tests {
         let spin_budget = 0;
         let ranges: Box<[u64]> = vec![0u64; 4].into_boxed_slice();
         let acks: Box<[AtomicU64]> = (0..4).map(|_| AtomicU64::new(0)).collect();
+        let exec_claims: Box<[AtomicU64]> = (0..4).map(|_| AtomicU64::new(0)).collect();
         let inner = Arc::new(Inner {
             gen_atomic: AtomicU64::new(0),
             mutex: Mutex::new(0u64),
@@ -780,6 +784,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             closed_gen: AtomicU64::new(0),
             acks,
+            exec_claims,
             spin_budget,
             ranges,
             fn_ptr: AtomicU64::new(0),
