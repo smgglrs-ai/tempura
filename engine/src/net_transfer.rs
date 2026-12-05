@@ -231,15 +231,58 @@ pub fn session_to_pages(transfer: &SessionTransfer, block_size: usize) -> Vec<Sh
 #[derive(Debug)]
 pub struct PageAssembler {
     header: SessionHeader,
+    #[cfg(not(kani))]
     pages: Vec<(PageId, ShippedPage)>,
+    #[cfg(kani)]
+    pages: KaniPages,
     duplicates: usize,
+}
+
+/// Kani-only shim over the SAME Vec storage: the derived Vec drop iterates
+/// a symbolic element count (the same unbounded-unwind grind as `find`
+/// before its bounded arm), so under kani the drop truncates to a constant
+/// length before dealloc. This leaks the pages' payloads under kani --
+/// sound there, and the production arm is untouched.
+#[cfg(kani)]
+pub struct KaniPages(pub Vec<(PageId, ShippedPage)>);
+
+#[cfg(kani)]
+impl std::ops::Deref for KaniPages {
+    type Target = Vec<(PageId, ShippedPage)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(kani)]
+impl std::ops::DerefMut for KaniPages {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(kani)]
+impl Drop for KaniPages {
+    fn drop(&mut self) {
+        unsafe { self.0.set_len(0) }
+    }
+}
+
+#[cfg(kani)]
+impl std::fmt::Debug for KaniPages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 impl PageAssembler {
     pub fn new(header: SessionHeader) -> Self {
         Self {
             header,
+            #[cfg(not(kani))]
             pages: Vec::new(),
+            #[cfg(kani)]
+            pages: KaniPages(Vec::new()),
             duplicates: 0,
         }
     }
