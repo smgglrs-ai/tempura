@@ -96,19 +96,25 @@ from the crashed 32-chunk gate).**
   stress suite runs with ZERO LATE WORKER / RE-ARRIVAL messages
   (was ~800/chunk). The gate/claims machinery stays as defense-in-
   depth; staticpar 13/13.
-- (7) OPEN ITEMS (recorded, priority order): (a) the ~40 ms/step
-  server decode host overhead (104 vs 57-68 ms eval-class) —
-  attribution experiment queued: one server run with
-  TEMPURA_ENGINE_DEBUG_TICKS=1 splits forward-vs-host per tick;
-  (b) the device-resident forward (stage 3, the hybrid-resident
-  template: QSA/HC/PLE/GDN kernels on device — the ~crossings/step
-  structural fix); (c) the m=1 decode graph for qwen4; (d)
+- (7) THE 40 ms/step ATTRIBUTION (closed — the hypothesis was WRONG):
+  one server run with TEMPURA_ENGINE_DEBUG_TICKS=1 + tools/bench tg64:
+  10.1 tok/s (ITL ~99 ms), per-tick m=1 forward = 97.4-98.4 ms (256
+  ticks) — host overhead (sampling + response + scheduler) is ~1.1
+  ms/step, NOT ~40 ms. The 2026-12-05c "~40 ms server overhead" was a
+  misattribution: the wall is INSIDE forward_with_kv — the stage-1
+  bridge (~1,300 bridged GEMMs/step x ~74 us crossing = ~96 ms,
+  exactly the recorded round-1/2 nsys finding). The device-resident
+  forward is THE decode lever. Side observation: decode 9.6 -> 10.1
+  tok/s on the causal-fix binary — the re-arrival oscillation
+  (~900/chunk class) was also burning cycles in the decode loop.
+- (8) OPEN ITEMS (recorded, priority order): (a) the device-resident
+  forward (stage 3, the hybrid-resident template: QSA/HC/PLE/GDN
+  kernels on device — now proven THE decode lever: ~96 ms of bridge
+  crossings per step); (b) the m=1 decode graph for qwen4; (c)
   warmup_gemms for the qwen4 kernel specializations (first-request
-  ~44 s JIT cost); (e) the staticpar re-arrival trigger is now
-  CAUSALLY fixed, but the two crash launches' torn reads warrant a
-  compute-sanitizer pass over a CPU-arm ppl chunk once the sanitizer
-  supports the pool pattern (low priority — the predicate fix removes
-  the mechanism).
+  ~44 s JIT cost); (d) a compute-sanitizer pass over a CPU-arm ppl
+  chunk for the two crash launches' torn reads (low priority — the
+  predicate fix removes the mechanism).
 
 
 **STATUS 2026-12-05c (branch `qwen4-srv`: the recorded follow-up LANDED —
