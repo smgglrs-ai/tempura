@@ -65,11 +65,14 @@ pub mod kernels {
     pub fn q4_hc_lo_silu<const LR: i32>(
         out: &mut Tensor<f32, { [LR] }>,
         src: &Tensor<f32, { [-1] }>,
-        n_lo: i32,
+        row_stride: i32,
         inv_hc: f32,
     ) {
         let pid = program_id(0);
-        let lo: Tile<f32, { [LR] }> = src.partition(shape![LR]).load([pid * n_lo]);
+        // partition loads are BLOCK indices: the row's element offset
+        // pid*n_lo maps to block pid*n_lo/LR (the host passes the
+        // pre-computed block stride; m=1 merged rows sit at block 0).
+        let lo: Tile<f32, { [LR] }> = src.partition(shape![LR]).load([pid * row_stride]);
         let scaled: Tile<f32, { [LR] }> = lo * broadcast_scalar(inv_hc, shape![LR]);
         let one: Tile<f32, { [LR] }> = broadcast_scalar(1.0_f32, shape![LR]);
         let neg: Tile<f32, { [LR] }> = broadcast_scalar(-1.0_f32, shape![LR]);
@@ -123,7 +126,10 @@ pub mod kernels {
         let sig: Tile<f32, { [1] }> = one / (one + exp(g * neg));
         let w: Tile<f32, { [1] }> = sig * two;
         let b: Tile<f32, { [H] }> = block.partition(shape![H]).load([t]);
-        let r: Tile<f32, { [H] }> = res.partition(shape![H]).load([pid]);
+        // `res` is the OUTPUT block view (the host partition) -- read it
+        // directly, not through another partition (the gdn_recurrent
+        // state pattern).
+        let r: Tile<f32, { [H] }> = res.load();
         res.store(r + b * w.broadcast(shape![H]));
     }
 
@@ -141,7 +147,8 @@ pub mod kernels {
         let neg: Tile<f32, { [1] }> = broadcast_scalar(-1.0_f32, shape![1]);
         let sig: Tile<f32, { [1] }> = one / (one + exp(g * neg));
         let s_t: Tile<f32, { [H] }> = sh.partition(shape![H]).load([pid]);
-        let r: Tile<f32, { [H] }> = io.partition(shape![H]).load([pid]);
+        // `io` is the OUTPUT block view -- read it directly.
+        let r: Tile<f32, { [H] }> = io.load();
         io.store(r + s_t * sig.broadcast(shape![H]));
     }
 }
@@ -239,13 +246,19 @@ impl CutileQwen4 {
         if n_lo != lr {
             assert_eq!(m, 1, "q4_hc_lo_silu: merged down_inject rows are m=1 only (stage A)");
         }
+        // block stride between consecutive rows' [LR] prefixes
+        let row_stride = if n_lo % lr == 0 {
+            (n_lo / lr) as i32
+        } else {
+            1 // m == 1 (asserted above): every row's prefix is block 0
+        };
         let out = self.take_buf(stream, n)?;
         let srcf: Arc<Tensor<f32>> = src.reshape(&[m * n_lo]).map_err(err)?.into();
         let (out_p, _, _, _) = unsafe {
             kernels::q4_hc_lo_silu(
                 out.partition([lr]),
                 srcf.clone(),
-                n_lo as i32,
+                row_stride,
                 1.0 / hc as f32,
             )
             .generics(vec![lr.to_string()])
