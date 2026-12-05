@@ -1141,10 +1141,19 @@ mod kani_proofs {
             kani::assume(j < perm.len());
             perm.swap(i, j);
         }
+        // Result::unwrap's panic debug-formats the Err (the fmt/memchr
+        // unwind blow-up); match to a literal assert instead
+        let ok = |r: Result<bool, TransferError>| match r {
+            Ok(v) => v,
+            Err(_) => {
+                assert!(false);
+                false
+            }
+        };
         for &idx in &perm {
             let layer = idx / blocks;
             let block = idx % blocks;
-            let r = asm.insert(mk(layer, block)).unwrap();
+            let r = ok(asm.insert(mk(layer, block)));
             assert!(r);
             assert!(asm.arrived_pages() <= expected);
         }
@@ -1153,17 +1162,23 @@ mod kani_proofs {
         for &idx in &perm {
             let layer = idx / blocks;
             let block = idx % blocks;
-            let r = asm.insert(mk(layer, block)).unwrap();
+            let r = ok(asm.insert(mk(layer, block)));
             assert!(!r);
         }
         assert!(asm.arrived_pages() == expected);
         assert!(asm.duplicates_seen() == expected);
         assert!(asm.hydrated());
-        let session = asm.into_session().unwrap();
-        assert_eq!(session.cache.seq_len, blocks * 4);
-        assert_eq!(session.cache.k_data.len(), num_layers);
+        let session = match asm.into_session() {
+            Ok(s) => s,
+            Err(_) => {
+                assert!(false);
+                return;
+            }
+        };
+        assert!(session.cache.seq_len == blocks * 4);
+        assert!(session.cache.k_data.len() == num_layers);
         for layer in 0..num_layers {
-            assert_eq!(session.cache.k_data[layer].len(), blocks * 4 * stride);
+            assert!(session.cache.k_data[layer].len() == blocks * 4 * stride);
         }
     }
 
@@ -1185,8 +1200,13 @@ mod kani_proofs {
             block_size: block_size as u32,
             last_logits: vec![0.0; 2],
         };
-        let mut asm =
-            PagedPageAssembler::new(header.clone(), total_pages, max_seq_len).unwrap();
+        let mut asm = match PagedPageAssembler::new(header.clone(), total_pages, max_seq_len) {
+            Ok(a) => a,
+            Err(_) => {
+                assert!(false);
+                return;
+            }
+        };
         let stride = block_size;
         let mk = |layer: usize, block: usize| ShippedPage {
             id: PageId {
@@ -1209,10 +1229,17 @@ mod kani_proofs {
             kani::assume(j < perm.len());
             perm.swap(i, j);
         }
+        let ok = |r: Result<bool, TransferError>| match r {
+            Ok(v) => v,
+            Err(_) => {
+                assert!(false);
+                false
+            }
+        };
         for &idx in &perm {
             let layer = idx / blocks;
             let block = idx % blocks;
-            let r = asm.insert(mk(layer, block)).unwrap();
+            let r = ok(asm.insert(mk(layer, block)));
             assert!(r);
             // conservation: every landed page owns exactly one physical page
             assert!(asm.cache.allocator().in_use() == asm.arrived_pages());
@@ -1223,15 +1250,21 @@ mod kani_proofs {
         for &idx in &perm {
             let layer = idx / blocks;
             let block = idx % blocks;
-            let r = asm.insert(mk(layer, block)).unwrap();
+            let r = ok(asm.insert(mk(layer, block)));
             assert!(!r);
             assert!(asm.cache.allocator().in_use() == expected);
         }
-        let session = asm.into_paged().unwrap();
-        assert_eq!(session.cache.seq_len, blocks * block_size);
-        assert_eq!(session.position, 8);
+        let session = match asm.into_paged() {
+            Ok(s) => s,
+            Err(_) => {
+                assert!(false);
+                return;
+            }
+        };
+        assert!(session.cache.seq_len == blocks * block_size);
+        assert!(session.position == 8);
         for layer in 0..num_layers {
-            assert_eq!(session.cache.block_table(layer).num_blocks(), blocks);
+            assert!(session.cache.block_table(layer).num_blocks() == blocks);
             let k = session.cache.k_contiguous(layer, blocks * block_size);
             for block in 0..blocks {
                 let want = (layer * 10 + block) as f32;
