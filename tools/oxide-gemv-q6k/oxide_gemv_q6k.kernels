@@ -1,0 +1,8 @@
+cuda-oxide expected-kernels v1
+q6k_gemv_dp4a
+q6k_gemv_kpar8_db_mbar
+q6k_gemv_dp4a_base
+q6k_gemv_dp4a_kpar8
+q6k_gemv_kpar8_moe_verified
+q6k_gemv_kpar8_db_verified
+q6k_gemv_kpar8_db_batch_verified

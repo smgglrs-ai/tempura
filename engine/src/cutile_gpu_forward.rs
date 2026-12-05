@@ -94,6 +94,7 @@ use tempura_kernels::cutile_quantized_gemm::{
     Q4K_PACKED_U32S, Q6K_PACKED_U32S, Q6K_QK,
 };
 use tempura_kernels::cutile_rmsnorm::{CutileRmsNorm, RmsnormScratch};
+use crate::session::InferenceSession;
 use tempura_kernels::cutile_rope::{CutileRoPE, RopeScratch};
 use tempura_kernels::kv_scatter_write::KvScatterWrite;
 use tempura_kernels::mxfp4_dispatch::MxfpGemm;
@@ -645,7 +646,12 @@ const SLOT_GDN_OUT: usize = 24;
 /// GEMMs have per-call shapes; the pooled decode GEMVs assume a
 /// slot-stable n). Draining forces the allocating paths.
 const SLOT_Q4_BRIDGE: usize = 25;
-const NUM_SLOTS: usize = 26;
+/// Qwen4 device-resident forward (stage 3): the shared m=1 GEMV slot
+/// for the hc-mixer / GDN / MoE-gate / lm_head projections (per-site
+/// output widths differ, so the exact-size-keyed pool keeps distinct
+/// buffers; liveness is stream-ordered per the stage-3 discipline).
+const SLOT_Q4_RES: usize = 26;
+const NUM_SLOTS: usize = 27;
 
 /// Decode-class tap capacity: rows of the largest batch whose taps stay
 /// valid (a plain multi-client batch decode at m larger than this leaves
@@ -26148,10 +26154,16 @@ impl CutileGpuModel {
                 return Ok(None);
             }
             let (full_cols, qkv_cols) = if has_qkvz {
-                let full = out_cols(&qkvz)?;
+                let full = match out_cols(&qkvz) {
+                    Some(c) => c,
+                    None => return Ok(None),
+                };
                 (full, full - dn_dim)
             } else {
-                let c = out_cols(&qkv)?;
+                let c = match out_cols(&qkv) {
+                    Some(c) => c,
+                    None => return Ok(None),
+                };
                 (c, c)
             };
             let key_dim = if qkv_cols > dn_dim {
@@ -26303,7 +26315,7 @@ impl CutileGpuModel {
     /// Flush the session's device GDN state back into the CPU
     /// `DeltaNetState` (the device copy ran ahead -- a host-bridged
     /// forward is about to advance the CPU reference).
-    fn q4_flush_session_gdn(&self, session: &mut InferenceSession) {
+    pub(crate) fn q4_flush_session_gdn(&self, session: &mut InferenceSession) {
         if session.q4_gdn_dev_stale || session.q4_gdn_dev.is_none() {
             return;
         }
@@ -26460,9 +26472,9 @@ impl CutileGpuModel {
             .conv(
                 stream,
                 &x_dev,
-                conv_w,
+                &conv_w,
                 &hist_cur,
-                conv_b,
+                &conv_b,
                 m,
                 full_cols,
                 g.conv_dim,
@@ -27200,7 +27212,7 @@ impl CutileGpuModel {
             lr,
             eps,
         );
-        let logits_dev = self.q4_gemm_m1(&mixed, h, "lm_head.weight", SLOT_Q4_RES);
+        let logits_dev = self.q4_gemm_m1(rs, &mixed, h, "lm_head.weight", SLOT_Q4_RES);
         let logits = self.download_device_tensor(&logits_dev);
 
         // -- bookkeeping ----------------------------------------------------
