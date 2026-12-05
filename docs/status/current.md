@@ -391,6 +391,102 @@ binds.
   not done (cheap follow-up — the container recipe is
   pd-podman-equivalence.sh).
 
+**UPDATE 6 (2026-12-05, branch `network-disagg`, round 6: MULTI-FLUSH
+CORRECTNESS — seq + double-buffered arena + ack).** The v1 "ONE flush
+in flight" limit is GONE: `NixlSender::flush` is now safely callable
+back-to-back, any number of times, one session (or more) per flush.
+- **Mechanism (the smallest correct shape).** The receiver's registered
+  arena is split `[ slot 0 | slot 1 | ack word (8B LE u64) ]` (one
+  DramBuffer, layout derived identically on both ends from the total
+  len — no exchange protocol change). Flush `seq` (1-based) Write-lands
+  in slot `seq % 2` with the notification carrying "seq:len". The
+  receiver parses the slot EAGERLY into owned events, classifies via the
+  new `SeqTracker`, applies strictly in seq order, and publishes
+  progress by a plain volatile store of `last_applied` into the ack
+  word. The sender, before reusing a slot (flush seq >= 3), BLOCKS until
+  the ack word reports `>= seq-2` — polled via NIXL Read transfers
+  (8 bytes, exact-size desc pairing). THIS IS BLOCKING BACKPRESSURE, and
+  it is the deliberate v1 answer: the invariant "a flush only lands in a
+  slot the receiver has consumed" is enforced by the sender waiting, not
+  by receiver-side buffer ownership.
+- **ACK choice, investigated and documented.** Reverse notifications
+  (receiver -> sender via `agent.send_notification`) require the
+  receiver to have loaded the SENDER's metadata — a SECOND md exchange,
+  which in `MdExchange::Tcp` cross-host mode means a second TCP sidecar
+  on the sender and changes every gate topology. The remote-read ack
+  word rides the existing single-direction exchange unchanged and is
+  pure polling (no reverse-direction NIXL state). Trade-offs recorded:
+  (a) the sender busy-polls at 2 ms granularity (fine for v1 — the
+  receiver's poll loop is the pacing side); (b) the ack word read races
+  a concurrent receiver store in principle — the word is 8-byte aligned
+  (arena >= 1 MiB is mmap/page-aligned; checked at receiver creation)
+  and written with one aligned store, so a read observes old-or-new,
+  never a tear; (c) a stopped receiver (post-hydration) stalls further
+  flushes after ack timeout (TEMPURA_NIXL_ACK_TIMEOUT_SECS, default
+  120 s) — the coordinator's one-flush-per-session flow is unaffected.
+- **Sequencing semantics live in Rust above the FFI** (the TCB
+  discipline): `net_transfer::SeqTracker<T>` (always compiled, NOT
+  feature-gated — so Kani sees it in CI): stale/duplicate counting (seq
+  0, seq <= last_applied, duplicate of a buffered seq), eager buffering
+  of out-of-order arrivals, strict in-order application with
+  contiguous-tail drain. Linear-scan Vec, no HashMap. A pure
+  `is_stale(seq)` query lets the receiver skip re-parsing a slot a
+  newer flush may already have overwritten. `NixlReceiver::poll`
+  carries ZERO ordering logic of its own.
+- **Tests.** (a) unit: in-order, out-of-order-buffer-then-drain, gap
+  never applies, stale + buffered-duplicate, and a randomized
+  conservation property (applied + buffered + stale == observations,
+  tracker counters mirror the classification) — 5 new, engine battery
+  280/280 on fishtank; (b) `nixl_multiflush_roundtrip` (ignored,
+  TEMPURA_NIXL_TESTS=1): SIX distinct sessions flushed back-to-back
+  through real NIXL/UCX with a concurrent receiver-poll thread — the
+  sender's ack waits, slot reuse x3, every session byte-exact AND in
+  flush order (the tracker guarantees order, the test asserts it);
+  PASS on laptop AND fishtank; (c) gate `scripts/pd-network-multiflush.sh`
+  (runs the integration test with the full NIXL env) — PASS on both
+  hosts.
+- **Gates (fishtank, netdisagg-mf @ af3884c+):** engine battery 280/280
+  (275 + 5 tracker tests), both ignored real-NIXL tests PASS, multiflush
+  gate PASS, pd-network-equivalence PASS (tokens [178, 244, 27, 27, 93]
+  unchanged — the single-flush flow is the seq-1 special case),
+  pd-server-equivalence PASS (gemma-3-1b decode-role text identical).
+  pd-podman not re-run (same loopback UCX path as pd-network, which
+  passed).
+- **Kani (fishtank, one --harness per run) — HONEST VERDICT: NOT
+  VERIFIED, the round-4 `page_roundtrip` wall class.** Two
+  non-weakening restructurings were measured: (1) the harness's own
+  `while j < list.len()` over the symbolic-length release Vec ground
+  (2800+ unwind iterations) — replaced with last-element boundary
+  checks, no list iteration; (2) `observe`'s pending scans then ground
+  the same way — the round-4 `KANI_SCAN_CAP` treatment applied as
+  `SEQ_SCAN_CAP` (8 under kani, `usize::MAX` in production where the
+  capped conditions and drain budget are VACUOUS, semantics
+  unconditionally identical; kani arm sound while pending <= 8, which
+  the double-buffer protocol bounds to ~2). With the caps, symex
+  COMPLETED (103,908 VCCs / 35,683 after simplification, ~2100 s) but
+  CBMC died in PROPOSITIONAL REDUCTION — reproducibly, twice: once
+  under memory contention (89 GB used by an unrelated job) and once
+  with ~108 GB free ("Solver ran out of memory during propositional
+  reduction") — the same SAT-conversion blow-up over the symbolic Vec
+  heap state that round 4 recorded for `page_roundtrip_arbitrary`
+  (29 k VCCs). No further lever was attempted (shrinking the
+  observation count or seq domain would weaken the verified bound).
+  The harness stays in-tree, NOT deleted, NOT weakened; it is in the
+  kani.yml SKIP table with this verdict (the self-maintaining
+  enumeration would otherwise run it and fail CI — plan re-checked
+  locally: 50 engine harnesses, SKIP key verified to match). The
+  conservation property is covered at test level by the randomized
+  cargo-test twin `seq_tracker_conservation_random` (20 streams x up
+  to 12 observations, assert-per-observation).
+- **v2 limits (recorded, do not paper over):** ONE sender per receiver
+  (single seq space — multi-sender needs per-sender trackers + ack
+  words); a flush that fails after posting leaves the sender's seq
+  advanced vs the wire (treat a failed flush as poisoning the sender —
+  sessions are one-shot in the coordinator); copy-based staging and the
+  fixed 64 MiB arena (halved per slot) carry over from v1; the ack word
+  is a single u64, so ack progress is only "applied through seq N"
+  (sufficient — the tracker is the only consumer).
+
 **STATUS 2026-12-03b (branch `q6k-allowlist-retire`: the racecheck-allowlist
 RETIREMENT round — 2 of 3 entries RETIRED. The Lean-verified db_batch twin
 is PROVEN and becomes the production m>=2 no-graph serving batch route

@@ -154,7 +154,12 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     point — conservation `allocator.in_use() == arrived_pages`,
     e2e-token-identical to the monolithic path), `nixl_backend.rs` (feature
     `nixl`: the NIXL/UCX byte-mover over `vendor/nixl-sys`; semantics
-    live in net_transfer.rs above it; `KvCache::to_transfer` up-converts
+    live in net_transfer.rs above it — incl. `SeqTracker`, the round-6
+    multi-flush sequencing/dedup tracker; the byte-mover's arena is
+    DOUBLE-BUFFERED `[slot0|slot1|ack word]`, flushes are seq-numbered,
+    and the sender blocks on the ack word (remote NIXL Read) before
+    reusing a slot — back-to-back flushes are safe, one sender per
+    receiver; `KvCache::to_transfer` up-converts
     f16/compressed storage losslessly — the GGUF serving path is f16 KV),
     `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),

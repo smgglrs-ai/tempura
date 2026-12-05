@@ -118,6 +118,19 @@ jobs:
                   "same measured chain as assembler_absorbs_any_arrival_"
                   "order_fixed_dims (final wall identical). docs/status "
                   "UPDATE 5.",
+              "seq_tracker_conservation_arbitrary_arrivals":
+                  "NOT VERIFIED: two non-weakening restructurings (no "
+                  "symbolic-length list iteration in the harness; "
+                  "SEQ_SCAN_CAP bounded pending scans, vacuous "
+                  "usize::MAX in production) got symex to COMPLETE "
+                  "(103,908 VCCs / 35,683 after simplification, ~2100 s) "
+                  "but CBMC reproducibly OOMs in propositional reduction "
+                  "(twice: under memory contention AND with ~108 GB free) "
+                  "-- the round-4 page_roundtrip wall class over the "
+                  "symbolic Vec heap state. The conservation property is "
+                  "covered by the randomized cargo-test twin "
+                  "seq_tracker_conservation_random (20 seeds x 12 "
+                  "observations). docs/status UPDATE 6.",
           }
 
           names = []
