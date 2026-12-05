@@ -450,8 +450,10 @@ back-to-back, any number of times, one session (or more) per flush.
   gate PASS, pd-network-equivalence PASS (tokens [178, 244, 27, 27, 93]
   unchanged — the single-flush flow is the seq-1 special case),
   pd-server-equivalence PASS (gemma-3-1b decode-role text identical).
-  pd-podman not re-run (same loopback UCX path as pd-network, which
-  passed).
+  All five re-run at the FINAL tip (20c6809, after the kani-motivated
+  SEQ_SCAN_CAP net_transfer.rs change — vacuous in production, gates
+  confirm): battery 280/280, multiflush + pd-network + pd-server +
+  pd-podman (containers, separate netns) ALL PASS.
 - **Kani (fishtank, one --harness per run) — HONEST VERDICT: NOT
   VERIFIED, the round-4 `page_roundtrip` wall class.** Two
   non-weakening restructurings were measured: (1) the harness's own
