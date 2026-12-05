@@ -4611,7 +4611,20 @@ impl CutileGpuModel {
                 for layer in 0..trunk {
                     let p = format!("model.layers.{layer}");
                     let e0g = format!("{p}.mlp.experts.0.gate_proj.weight");
-                    let Some(e_inter_l) = out_cols(&e0g, h) else {
+                    // out_cols covers typed/f32; the Q4K/Q6K mmap tensors
+                    // need the raw-byte derivation (get_typed does not see
+                    // mmap_q4k/mmap_q6k).
+                    let e_inter_l = out_cols(&e0g, h)
+                        .or_else(|| {
+                            qw.get_q4k(&e0g).map(|b| {
+                                b.len() / ((h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES)
+                            })
+                        })
+                        .or_else(|| {
+                            qw.get_q6k(&e0g)
+                                .map(|b| b.len() / ((h / Q6K_QK) * 210))
+                        });
+                    let Some(e_inter_l) = e_inter_l else {
                         if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
                             let mut mlp: Vec<String> = Vec::new();
                             for n in qw
