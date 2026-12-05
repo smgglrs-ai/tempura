@@ -1,3 +1,91 @@
+**STATUS 2026-12-05d (branch `qwen4-gpu4`: the grouped MoE PREFILL arm —
+the pp512 server regression FIXED; plus a staticpar incident post-mortem
+from the crashed 32-chunk gate).**
+
+- (1) WHAT LANDED (933ae65): `qwen4_moe_grouped_prefill` (engine/
+  cutile_gpu_forward.rs) — the m>1 twin of the decode grouped arm. The
+  per-expert bridge loop at prefill (~247 non-empty experts x 3 bridged
+  GEMMs per layer, each paying the ~74us crossing) collapses to ONE
+  grouped kpar8 GEMV per projection over the expert-major slot list
+  (the mla-fast3 rows-kernel pattern on the SAME blobs the decode arm
+  uses). Router GEMM stays on the caller's bridge (identical routing
+  decisions to the per-expert arm); EXACT host routing semantics;
+  expert-major gather (L2-local weight reads); the m>1 combine is the
+  new `cutile_moe_token_combine` (per-token fixed-order weighted sum —
+  the per-expert arm's accumulation order). gu/down blob formats are
+  fetched from their OWN dtype maps (08f39f0 — the tiny-config and
+  mixed UD quants pair Q4K gate/up with requant-Q6K down).
+  `cutile_pad_rows` (row pad at non-integer ratios, the Q6K down
+  staging) and MAX_MOE_SLOTS=16384 in kernels. The class-band gate
+  test (933ae65): grouped-vs-per-expert 4.8e-7 (both arms share the
+  Q8_1 activation class vs CPU; the 5.07e-2 vs CPU is measured on BOTH
+  arms — the class, not the divergence).
+- (2) THE SERVER TABLE (tools/bench pp/tg, 3 runs each, fishtank,
+  /data/qwen4/model.gguf, port 8436, --device cuda vs the same binary
+  cpu-mode = main's behavior; GPU arm = 933ae65):
+
+  |                | CPU (before) | GPU 12-05c | GPU (this) |         |
+  |----------------|--------------|------------|------------|---------|
+  | pp128 tok/s    | 21.9         | 35.2       | 82.6       | 3.8x    |
+  | pp512 tok/s    | 45.6         | 22.2 (0.49x)| 99.2      | 2.2x    |
+  | tg64 tok/s     | 2.1          | 9.7        | 9.6        | 4.6x    |
+  | tg128 tok/s    | 2.1          | 9.5        | 9.5        | 4.5x    |
+
+  THE HEADLINE: the pp512 REGRESSION IS FIXED — 22.2 -> 99.2 tok/s
+  (4.5x on that arm; was 0.49x vs CPU, now 2.2x). pp128 35.2 -> 82.6
+  (2.3x). Decode unchanged (the decode arm was already grouped in
+  qwen4-gpu3). tg ~104 ms/step: the ~40 ms/step host overhead over the
+  57-68 ms eval-class step remains (see (5)).
+- (3) THE 32-CHUNK PPL GATE: the first launch (10:13, pre-reboot
+  session) DIED — a staticpar worker panicked at
+  vec_dot.rs:406 (`vec_dot_q5_k_q8_k` n=14, NOT a multiple of 256)
+  during the tempura-CPU reference arm at chunk 4, and the dispatcher
+  then spun forever on the dead worker's missing ack (zombie at ~750%
+  CPU, zero log progress for 15 min). NOT a one-off: the SECOND launch
+  (11:00, fail-fast build, RUST_BACKTRACE=1) died the same way at CPU
+  chunk ~21 — `vec_dot_iq4_xs_q8_k` n=210 via moe_ffn -> qmm ->
+  mul_mat_q par_run, worker 18 BOTH runs. The varying torn n (14,
+  210) = a closure executed against stale/overwritten dispatch state.
+- (4) THE STATICPAR ROOT CAUSE + FIXES (3fc1ea8..ca6a93c):
+  (a) fail-fast on dead workers (both dispatch wait loops poll
+  JoinHandle::is_finished — the zombie class is now a clean abort
+  with the worker's backtrace); run_graph_raw now takes call_mutex
+  (it bypassed the single-caller serialization).
+  (b) THE RACE, pinned empirically: new stress tests
+  (test_dispatch_exactly_once_stress, test_raw_graph_interleave_stress
+  — per-index execution counts under the phase-2-parking regime)
+  reproduced DOUBLE-EXECUTIONS (+1 partition counts) whose worker+gen
+  correlated 1:1 with LATE WORKER canary events — proof that workers
+  DOUBLE-ARRIVE at generations (the canary only catches the
+  post-close arrivals). A straddling second arrival (canary passed
+  pre-close, resumed after the dispatcher closed the gen and the NEXT
+  dispatch overwrote fn_ptr/ctx/ranges) reads TORN dispatch state —
+  a closure executed with another generation's ranges = the torn-n
+  crashes. The dispatcher's stability guarantee is void for a second
+  arrival: the worker's own FIRST ack already released the dispatcher.
+  (c) THE FIX: a re-arrival gate in phase 3 — exec_claims[i] (worker-
+  private, plain accesses; an atomic RMW in phase 3 measurably hides
+  the race) records the last gen worker i BEGAN; a second arrival at
+  the same gen skips BEFORE reading any dispatch state and re-acks.
+  This kills the double-execution AND the torn-read class regardless
+  of what triggers re-arrivals (the trigger itself — how a worker's
+  loop re-sees a gen after last_gen was updated — remains underived;
+  the fix is structural, not causal). staticpar 13/13 incl. both
+  stress tests.
+- (5) OPEN ITEMS (recorded, priority order): (a) the staticpar
+  re-arrival TRIGGER (the gate makes it harmless; a causal derivation
+  or a deterministic reproducer remains open — the stress tests catch
+  it only ~1 run in 3 WITHOUT any phase-3 code present); (b) the ~40
+  ms/step server decode host overhead (104 vs 57-68 ms eval-class) —
+  attribution experiment queued: one server run with
+  TEMPURA_ENGINE_DEBUG_TICKS=1 splits forward-vs-host per tick;
+  (c) the device-resident forward (stage 3, the hybrid-resident
+  template: QSA/HC/PLE/GDN kernels on device — the ~crossings/step
+  structural fix); (d) the m=1 decode graph for qwen4; (e)
+  warmup_gemms for the qwen4 kernel specializations (first-request
+  ~44 s JIT cost).
+
+
 **STATUS 2026-12-05c (branch `qwen4-srv`: the recorded follow-up LANDED —
 the qwen4 SERVER path now runs the GPU forward. Decode tick routed through
 forward_with_kv (the hybrid_batch_step template adapted: the session, not
