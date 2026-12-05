@@ -614,6 +614,92 @@ mod tests {
         pool.run(0, &|_, _| panic!("should not be called"));
     }
 
+    /// Regression gate for the 2026-12-05 qwen4 ppl crash class: rare worker
+    /// double-arrivals at a generation (the LATE WORKER canary fires in
+    /// healthy runs) must never execute an index twice or skip it.  The
+    /// sleep between dispatches forces the phase-2 condvar-parking regime
+    /// that production hits between matmuls.
+    #[test]
+    fn test_dispatch_exactly_once_stress() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).max(2))
+            .unwrap_or(8);
+        let pool = StaticPool::new(workers);
+        let n = 64usize;
+        let rounds = 20_000usize;
+        let counts: Arc<Vec<AtomicI64>> =
+            Arc::new((0..n).map(|_| AtomicI64::new(0)).collect());
+        let c2 = Arc::clone(&counts);
+        for round in 0..rounds {
+            pool.run(n, &|start, end| {
+                for i in start..end {
+                    c2[i].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            // park the workers between dispatches (production gap class)
+            std::thread::sleep(std::time::Duration::from_micros(300));
+            if round % 5_000 == 4_999 {
+                // occasionally a longer gap: full park + deep sleep
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let mut bad = 0;
+        for (i, c) in counts.iter().enumerate() {
+            let v = c.load(Ordering::Relaxed);
+            if v != rounds as i64 {
+                eprintln!("item {i} processed {v} times (expected {rounds})");
+                bad += 1;
+            }
+        }
+        assert_eq!(bad, 0, "{bad} items executed != exactly once per dispatch");
+    }
+
+    /// Same exactly-once contract with run_raw and run_graph_raw interleaved
+    /// from the dispatching thread (the CPU forward mixes both paths).
+    #[test]
+    fn test_raw_graph_interleave_stress() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).max(2))
+            .unwrap_or(8);
+        let pool = StaticPool::new(workers);
+        let n = 48usize;
+        let rounds = 5_000usize;
+        let counts: Arc<Vec<AtomicI64>> =
+            Arc::new((0..n).map(|_| AtomicI64::new(0)).collect());
+        let c2 = Arc::clone(&counts);
+
+        unsafe fn par_fn(start: usize, end: usize, ctx: *const ()) {
+            let c = &*(ctx as *const Vec<AtomicI64>);
+            for i in start..end {
+                c[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for round in 0..rounds {
+            pool.run(n, &|start, end| {
+                for i in start..end {
+                    c2[i].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let nodes = [RawGraphNode {
+                n,
+                fn_ptr: par_fn as usize,
+                ctx: Arc::as_ptr(&c2) as usize,
+            }];
+            unsafe { pool.run_graph_raw(&nodes) };
+            std::thread::sleep(std::time::Duration::from_micros(300));
+        }
+        let mut bad = 0;
+        for (i, c) in counts.iter().enumerate() {
+            let v = c.load(Ordering::Relaxed);
+            if v != 2 * rounds as i64 {
+                eprintln!("item {i} processed {v} times (expected {})", 2 * rounds);
+                bad += 1;
+            }
+        }
+        assert_eq!(bad, 0, "{bad} items executed != exactly once per dispatch");
+    }
+
     #[test]
     fn test_n_less_than_threads() {
         let pool = StaticPool::new(8);
