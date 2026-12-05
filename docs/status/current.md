@@ -1,3 +1,100 @@
+**STATUS 2026-12-05b (branch `qwen4-gpu3`: Qwen4 GPU STAGE 2, round 2 —
+the GROUPED MoE DECODE LANDED: the mla-fast3/4 blob machinery ported to
+qwen4 (per-layer contiguous expert blobs + non-owning views + ONE
+grouped GEMV per projection over the selected experts + device-side
+routing). Eval wall -25%, bridge crossings -67% per chunk. REAL BUGS
+FOUND AND FIXED on the way: the up_proj views aliasing the gate blob,
+and the UD file's MIXED expert dtypes (16 layers IQ4_XS->requant-Q6K,
+24 layers native Q4K in mmap_q4k where get_typed cannot see them).)**
+
+- (1) WHAT LANDED (the recorded round-2 priority, the ~2x decode lever):
+  `CutileGpuModel::qwen4_moe_grouped` -- the m=1 decode MoE runs as ONE
+  bridge-crossing set per layer instead of 3 x n_used individually
+  bridged expert GEMMs (round 1: ~24 of the ~38 crossings per layer
+  were the experts at ~74us host overhead each, GPU ~1% busy):
+  - BLOBS (upload time, the mla-fast3 pattern): per layer, contiguous
+    expert blobs under `{p}.mlp.moe_blob.{gate,up,down}` + the
+    per-expert device entries REPLACED by non-owning borrow_raw_parts
+    views (~zero net VRAM). THE FORMAT PER TENSOR MIRRORS the
+    per-expert upload EXACTLY -- on the 35B UD file that is: 16 layers
+    IQ4_XS (no GPU kernel) -> the SAME requant Q6K encoding for
+    gate/up/down blobs; 24 layers native Q4K (mmap_q4k) -> raw-GGUF
+    Q4K blobs. The blob bytes are IDENTICAL to what the per-expert
+    entries held, so per-slot math is bit-identical either way (the
+    per-expert arm ON THE VIEWS is the bisect reference).
+  - DECODE ARM (`qwen4.rs` moe_ffn, m==1 only): ONE persistent
+    input-row cell (H2D, no alloc); the router GEMM KEPT ON DEVICE
+    (f32 matmul or the same slot-pooled GEMV the bridge uses); device
+    routing via `moe_route` (softmax + top-k + renormalize + routed
+    scale = the EXACT qwen4 host semantics; the wsum 2^-14 clamp is
+    unreachable at n_used/n_experts = 8/256); ONE grouped kpar8 GEMV
+    per projection (q4k moe kernel for the Q4K layers, q6k moe kernel
+    for the requant layers -- both probe-gated bit-identical to the
+    per-row GEMVs on the same bytes by the MLA rounds); on-device
+    SiLU; host combine in ASCENDING-EXPERT order (the per-expert
+    arm's accumulation order). The sigmoid-gated shared expert stays
+    on the bridge path (4 crossings -- the recorded follow-up; the
+    device-resident forward kills it anyway).
+  - Bisects: TEMPURA_NO_Q4_MOE_GROUPED=1 (per-expert loop, no blobs
+    built), TEMPURA_NO_Q4_MOE_ROUTE=1 (exact host routing + a logits
+    D2H). Persistent cells everywhere (input row, sel tensors, q8
+    scratch keyed by k_total, g/u/silu/stage/slots) -- zero synced
+    allocs per step (the round-1 lesson).
+- (2) THE TWO REAL BUGS (both found via the tiny-config TD ladder +
+  the real-model upload census):
+  (a) the up_proj views aliased the GATE blob (both kinds' views were
+      built from one blob handle -> gate==up outputs; the per-expert
+      arm on the views diverged from CPU while the grouped arm was
+      CORRECT -- the TD dumps printed gate norm == up norm exactly).
+  (b) the 35B UD file has MIXED expert dtypes across layers: 16
+      layers IQ4_XS (requant Q6K) + 24 layers native Q4K living in
+      `mmap_q4k` -- and `get_typed`/`typed_out_cols` CANNOT see
+      mmap_q4k, so the first blob builder silently skipped 24 of 40
+      layers (and the jobs loop's e_inter for those layers comes from
+      the config fallback, which happens to be right). The builder
+      now derives e_inter from the raw Q4K/Q6K byte maps too and
+      takes whichever uniform format each layer's experts actually
+      took (Q4K or Q6K). ANY future family wiring must remember:
+      get_typed sees typed_tensors + mmap_typed ONLY.
+- (3) MEASURED (fishtank, /data/qwen4/model.gguf, the box carrying a
+  competing kani/cbmc load at nice 19 -- the GPU-side numbers match
+  the clean-box class): 1-chunk eval wall 57.2 -> 43.2 s (-24%);
+  2-chunk GPU ppl wall 114.1 -> 85.6 s (-25%, same session class);
+  TEMPURA_Q4_GEMM_STATS bridge crossings ~390k -> ~130k per chunk
+  (-67%); the baseline arm reproduces round-1's 2-chunk ppl 5.0210
+  EXACTLY (deterministic; the earlier-in-round 4.9904 reading was an
+  environmental outlier). Numerics: grouped 2-chunk ppl 4.9984 vs
+  per-expert 5.0210 (0.45% nll class shift -- NOT the routing: the
+  host-route arm gives 4.9982; it is the on-device SiLU's ~3.5e-6 rel
+  class flipping a few near-tie tokens over 512 decode steps; the
+  per-slot GEMV math is bit-identical by construction). Engine test
+  `test_qwen4_gpu_moe_grouped_matches_per_expert` (tiny config with
+  typed Q4K gate/up + over-threshold f32 downs -> the requant-Q6K
+  blob path, e_inter=640 non-Q6K-divisible to exercise the padded
+  down staging): grouped-vs-per-expert max |logit diff| = 2.98e-7
+  (the silu class), per-expert-vs-CPU = 1.6e-2 (the Q8_1-vs-registry
+  class, identical to the no-blob baseline), bit-deterministic, and
+  the arm-actually-ran asserted via a call counter. Suites: 284/284
+  at `--features cutile,oxide-gemv` AND at plain `--features cutile`
+  (the test skips when the oxide q4k module is absent).
+- (4) GATES: the 32-chunk ppl gate [RUNNING/PENDING -- fill in]. 
+- (5) OPEN ITEMS (recorded): the shared expert still bridges 4
+  crossings/layer (m=1); prefill (m>1) keeps the per-expert path (the
+  MLA prefill metadata machinery -- gather_rows_off + moe_accum_sel --
+  is the template if prefill grouping is ever wanted; prefill's wall
+  is the CPU non-GEMM stages, not the MoE, per the round-1 nsys);
+  ENVIRONMENT: a competing kani/cbmc workload on fishtank starved the
+  staticpar pool and triggered a PRE-EXISTING late-worker race -- a
+  worker executed vec_dot_iq4_xs_q8_k on torn state and panicked
+  (assert n%256: 226 vs 0) during a 32-chunk CPU-side ppl run; the
+  CPU-only rerun of the same chunks is CLEAN, the CPU path is
+  bit-identical to main, and round-1's clean-box run passed -- the
+  race needs scheduler starvation to fire (the LATE WORKER spam is
+  the tell). Follow-up: audit staticpar's late-work skip for a
+  check-then-execute window (kernels/src/ggml/vec_dot.rs:1053 is the
+  crash site, not the bug).
+
+
 **STATUS 2026-12-05 (branch `qwen4-gpu2`: Qwen4 GPU STAGE 2, round 1 —
 the bridge slot-drain fix landed + the GROUND-TRUTH DIAGNOSIS of the
 decode/prefill walls; the device-resident forward is correctly scoped
