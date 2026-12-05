@@ -27,5 +27,5 @@ export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"
 export TEMPURA_NIXL_TESTS=1
 
 echo "== VRAM NIXL/UCX transfers: VRAM→DRAM, DRAM→VRAM, VRAM→VRAM (UCX: $UCX_LIB) =="
-cargo test -p tempura-engine --features nixl-vram --lib -- --ignored --test-threads=1 vram_roundtrip
+cargo test -p tempura-engine --features nixl-vram --lib -- --ignored --test-threads=1 vram
 echo "PASS: all VRAM transfer directions arrived byte-exact and in order"
