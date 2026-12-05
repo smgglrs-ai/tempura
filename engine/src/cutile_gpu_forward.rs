@@ -4692,19 +4692,21 @@ impl CutileGpuModel {
                         h,
                         true,
                     )?;
-                    let (gb_tensor, gu_k_blocks) = {
-                        let gb = dw_q4k.get(&format!("{p}.mlp.moe_blob.gate")).unwrap();
-                        (gb.tensor.clone(), gb.k_blocks)
-                    };
-                    for e in 0..n_experts {
-                        for kind in ["gate_proj", "up_proj"] {
-                            let view = qwen4_blob_view_q4k(&gb_tensor, gu_k_blocks, e, e_inter_l);
+                    for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
+                        let (bt, kb) = {
+                            let b = dw_q4k
+                                .get(&format!("{p}.mlp.moe_blob.{blob_name}"))
+                                .unwrap();
+                            (b.tensor.clone(), b.k_blocks)
+                        };
+                        for e in 0..n_experts {
+                            let view = qwen4_blob_view_q4k(&bt, kb, e, e_inter_l);
                             dw_q4k.insert(
                                 format!("{p}.mlp.experts.{e}.{kind}.weight"),
                                 DeviceWeightQ4K {
                                     tensor: view,
                                     n: e_inter_l,
-                                    k_blocks: gu_k_blocks,
+                                    k_blocks: kb,
                                     uses_raw_gguf: true,
                                 },
                             );
