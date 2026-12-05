@@ -1102,7 +1102,21 @@ mod kani_proofs {
     // No #[kani::unwind]: the attribute makes Kani pass --unwind to CBMC,
     // whose static goto-unwind pass expands every loop in the whole crate
     // model to the bound (the round-4 tree-wide blow-up).
+    // Stub target: Kani models the std panic-print path, and every
+    // assert/index-bounds failure branch enters std::fmt::write -> core
+    // memchr, once per explored path (~1300 entries x 4 memchr iterations
+    // -- the dominant cost after every other lever). The stub is
+    // semantically irrelevant to the verified properties (panic message
+    // text is never a property); needs -Z stubbing on the invocation.
+    fn fmt_write_noop(
+        _output: &mut dyn core::fmt::Write,
+        _args: core::fmt::Arguments<'_>,
+    ) -> core::fmt::Result {
+        Ok(())
+    }
+
     #[kani::proof]
+    #[kani::stub(std::fmt::write, fmt_write_noop)]
     fn assembler_absorbs_any_arrival_order_fixed_dims() {
         let num_layers = 2usize;
         let blocks = 2usize;
@@ -1188,6 +1202,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(std::fmt::write, fmt_write_noop)]
     fn paged_assembler_absorbs_any_arrival_order_fixed_dims() {
         let num_layers = 2usize;
         let blocks = 2usize;
