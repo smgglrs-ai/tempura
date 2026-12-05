@@ -40,7 +40,11 @@ use axum::extract::{State, Json};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tempura_engine::model::argmax;
-use tempura_engine::net_transfer::{header_from_session, session_to_pages, MultiSessionAssembler, TransferEndpoint};
+use tempura_engine::kv_cache::PagedKvCache;
+use tempura_engine::net_transfer::{
+    header_from_paged, paged_to_pages, MultiSessionAssembler, PagedPageAssembler,
+    TransferEndpoint,
+};
 use tempura_engine::nixl_backend::{MdExchange, NixlReceiver, NixlSender};
 use tempura_engine::session::{InferenceSession, SessionTransfer};
 use tempura_engine::trace::TraceLevel;
@@ -115,11 +119,21 @@ impl PdCoordinator {
     }
 }
 
+/// Total physical pages for the coordinator's paged caches: one page per
+/// logical block per layer at the largest possible sequence.
+fn paged_total_pages(config: &tempura_engine::ModelConfig) -> usize {
+    config.num_attention_layers() * config.max_seq_len.div_ceil(PAGE_BLOCK_SIZE)
+}
+
 /// Decode-role hydrator thread: owns the ONE NixlReceiver bound to the
 /// sidecar for the server's lifetime, routes arrivals by session id into
-/// per-session assemblers, and resolves the waiting request when a
-/// session hydrates. Runs on a plain thread (NixlReceiver::new blocks in
-/// accept and poll is synchronous — never on the async runtime).
+/// per-session PAGED assemblers (each landing block hydrates straight into
+/// a fresh PagedKvCache — the block table is the absorption point), and
+/// resolves the waiting request when a session hydrates. The hydrated
+/// PagedSession is materialized to the contiguous SessionTransfer the CPU
+/// decode worker consumes (v1 shape; paged-resident decode is the recorded
+/// follow-up). Runs on a plain thread (NixlReceiver::new blocks in accept
+/// and poll is synchronous — never on the async runtime).
 pub fn run_hydrator(pd: Arc<PdCoordinator>) {
     let receiver = match NixlReceiver::new("pd_srv_rx", &MdExchange::tcp(pd.sidecar)) {
         Ok(r) => r,
@@ -129,16 +143,25 @@ pub fn run_hydrator(pd: Arc<PdCoordinator>) {
         }
     };
     let mut receiver = receiver;
-    let mut multi = MultiSessionAssembler::new();
+    let total_pages = paged_total_pages(&pd.config);
+    let max_seq_len = pd.config.max_seq_len;
+    let mut multi: MultiSessionAssembler<PagedPageAssembler> = MultiSessionAssembler::new();
     loop {
         match receiver.poll() {
             Ok(events) => {
                 for ev in events {
-                    match multi.apply(ev) {
+                    let res = multi.apply_with(ev, |h| {
+                        PagedPageAssembler::new(h, total_pages, max_seq_len)
+                    });
+                    match res {
                         Ok(Some(sid)) => match multi.take_session(sid) {
-                            Some(asm) => {
-                                deliver(&pd, sid, asm.into_session().map_err(|e| e.to_string()))
-                            }
+                            Some(asm) => deliver(
+                                &pd,
+                                sid,
+                                asm.into_paged()
+                                    .map(|s| s.into_transfer())
+                                    .map_err(|e| e.to_string()),
+                            ),
                             None => {
                                 eprintln!("[pd] hydrator: session {sid} vanished before take")
                             }
@@ -228,6 +251,21 @@ pub async fn pd_prefill(
         let logits = model.forward(&mut session, &prompt_tokens);
         let transfer = session.to_transfer_with_logits(logits);
 
+        // stage the session into a real PagedKvCache and ship it via the
+        // paged path (the round-4 production p24 protocol): the wire bytes
+        // are ShippedPages of logical blocks, the decode side hydrates into
+        // a fresh PagedKvCache with the block table as the absorption point.
+        let mut paged = PagedKvCache::new(&config, paged_total_pages(&config), PAGE_BLOCK_SIZE);
+        for layer in 0..transfer.cache.num_layers {
+            paged.append_kv(
+                layer,
+                &transfer.cache.k_data[layer],
+                &transfer.cache.v_data[layer],
+                transfer.cache.seq_len,
+            );
+        }
+        paged.advance(transfer.cache.seq_len);
+
         let mut guard = sender.lock().unwrap();
         if guard.is_none() {
             *guard = Some(
@@ -236,9 +274,15 @@ pub async fn pd_prefill(
             );
         }
         let tx = guard.as_mut().expect("just initialized");
-        tx.send_header(&header_from_session(&transfer, PAGE_BLOCK_SIZE, session_id))
-            .map_err(|e| format!("send header: {e}"))?;
-        tx.send_pages(session_to_pages(&transfer, PAGE_BLOCK_SIZE))
+        tx.send_header(&header_from_paged(
+            &paged,
+            transfer.position,
+            transfer.seed,
+            transfer.last_logits.clone(),
+            session_id,
+        ))
+        .map_err(|e| format!("send header: {e}"))?;
+        tx.send_pages(paged_to_pages(&paged))
             .map_err(|e| format!("send pages: {e}"))?;
         tx.flush().map_err(|e| format!("flush: {e}"))?;
         Ok::<(), String>(())

@@ -605,20 +605,45 @@ pub enum ReceiverState {
 /// shared arrival stream (ONE sender, sessions flushed back-to-back — each
 /// flush carries exactly one header followed by that session's pages, the
 /// SeqTracker discipline guarantees flush-level ordering) into per-session
-/// [`PageAssembler`]s keyed by the header's `session_id`. Pages bind to the
-/// most recently announced session on the stream.
-pub struct MultiSessionAssembler {
-    sessions: Vec<(u64, PageAssembler)>,
+/// assemblers keyed by the header's `session_id`. Pages bind to the most
+/// recently announced session on the stream.
+pub struct MultiSessionAssembler<A = PageAssembler> {
+    sessions: Vec<(u64, A)>,
     current: Option<u64>,
 }
 
-impl Default for MultiSessionAssembler {
+/// The per-session absorption half needed by [`MultiSessionAssembler`]
+/// (implemented by the contiguous and paged assemblers).
+pub trait SessionPageSink {
+    fn insert_page(&mut self, page: ShippedPage) -> Result<bool, TransferError>;
+    fn is_hydrated(&self) -> bool;
+}
+
+impl SessionPageSink for PageAssembler {
+    fn insert_page(&mut self, page: ShippedPage) -> Result<bool, TransferError> {
+        self.insert(page)
+    }
+    fn is_hydrated(&self) -> bool {
+        self.hydrated()
+    }
+}
+
+impl SessionPageSink for PagedPageAssembler {
+    fn insert_page(&mut self, page: ShippedPage) -> Result<bool, TransferError> {
+        self.insert(page)
+    }
+    fn is_hydrated(&self) -> bool {
+        self.hydrated()
+    }
+}
+
+impl<A: SessionPageSink> Default for MultiSessionAssembler<A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl MultiSessionAssembler {
+impl<A: SessionPageSink> MultiSessionAssembler<A> {
     pub fn new() -> Self {
         Self {
             sessions: Vec::new(),
@@ -626,16 +651,23 @@ impl MultiSessionAssembler {
         }
     }
 
-    /// Apply one arrival. Returns `Some(session_id)` when that session
-    /// transitioned to fully hydrated with this event.
-    pub fn apply(&mut self, ev: Arrived) -> Result<Option<u64>, TransferError> {
+    /// Apply one arrival; `make` constructs the per-session assembler from
+    /// the header (the paged twin needs extra pool dims). Returns
+    /// `Some(session_id)` when that session transitioned to fully hydrated
+    /// with this event.
+    pub fn apply_with(
+        &mut self,
+        ev: Arrived,
+        make: impl FnOnce(SessionHeader) -> Result<A, TransferError>,
+    ) -> Result<Option<u64>, TransferError> {
         match ev {
             Arrived::Header(h) => {
                 let sid = h.session_id;
                 if self.find(sid).is_some() {
                     return Err(TransferError::DuplicateSession { id: sid });
                 }
-                self.sessions.push((sid, PageAssembler::new(h)));
+                let asm = make(h)?;
+                self.sessions.push((sid, asm));
                 self.current = Some(sid);
                 Ok(None)
             }
@@ -645,9 +677,9 @@ impl MultiSessionAssembler {
                     .find(sid)
                     .ok_or(TransferError::UnknownSession { id: sid })?;
                 let (_, asm) = &mut self.sessions[idx];
-                let was_hydrated = asm.hydrated();
-                asm.insert(p)?;
-                if !was_hydrated && asm.hydrated() {
+                let was_hydrated = asm.is_hydrated();
+                asm.insert_page(p)?;
+                if !was_hydrated && asm.is_hydrated() {
                     Ok(Some(sid))
                 } else {
                     Ok(None)
@@ -673,14 +705,14 @@ impl MultiSessionAssembler {
 
     pub fn is_hydrated(&self, sid: u64) -> bool {
         self.find(sid)
-            .map(|i| self.sessions[i].1.hydrated())
+            .map(|i| self.sessions[i].1.is_hydrated())
             .unwrap_or(false)
     }
 
     /// Remove and return a hydrated session's assembler. A late page for a
     /// taken session is a protocol violation (surfaces as
     /// [`TransferError::UnknownSession`]).
-    pub fn take_session(&mut self, sid: u64) -> Option<PageAssembler> {
+    pub fn take_session(&mut self, sid: u64) -> Option<A> {
         let idx = self.find(sid)?;
         Some(self.sessions.swap_remove(idx).1)
     }
@@ -701,6 +733,12 @@ impl MultiSessionAssembler {
                 self.current = None;
             }
         }
+    }
+}
+
+impl MultiSessionAssembler<PageAssembler> {
+    pub fn apply(&mut self, ev: Arrived) -> Result<Option<u64>, TransferError> {
+        self.apply_with(ev, |h| Ok(PageAssembler::new(h)))
     }
 }
 
@@ -2029,6 +2067,70 @@ mod tests {
             multi.apply(Arrived::Page(page)),
             Err(TransferError::UnexpectedPage { .. })
         ));
+    }
+
+    #[test]
+    fn multi_paged_routes_back_to_back_flushes() {
+        let cache_a = demo_paged_cache();
+        let mut cache_b = demo_paged_cache();
+        // make b's rows distinguishable: re-fill via append into a fresh cache
+        let cache_b = {
+            let seq = cache_b.seq_len;
+            let k: Vec<Vec<f32>> = (0..cache_b.num_layers())
+                .map(|l| cache_b.k_contiguous(l, seq).iter().map(|x| x + 1000.0).collect())
+                .collect();
+            let v: Vec<Vec<f32>> = (0..cache_b.num_layers())
+                .map(|l| cache_b.v_contiguous(l, seq).iter().map(|x| x - 1000.0).collect())
+                .collect();
+            let mut c = PagedKvCache::with_dims(
+                cache_b.num_layers(),
+                cache_b.num_kv_heads(),
+                cache_b.head_dim(),
+                cache_b.block_size(),
+                32,
+                64,
+            );
+            for l in 0..cache_b.num_layers() {
+                c.append_kv(l, &k[l], &v[l], seq);
+            }
+            c.advance(seq);
+            c
+        };
+
+        let mut pair = LoopbackPair::new();
+        pair.a
+            .send_header(&header_from_paged(&cache_b, 10, 8, vec![0.5], 1))
+            .unwrap();
+        pair.a.send_pages(paged_to_pages(&cache_b)).unwrap();
+        pair.a
+            .send_header(&header_from_paged(&cache_a, 10, 7, vec![0.25], 2))
+            .unwrap();
+        pair.a.send_pages(paged_to_pages(&cache_a)).unwrap();
+
+        let mut multi: MultiSessionAssembler<PagedPageAssembler> = MultiSessionAssembler::new();
+        let mut hydrated = Vec::new();
+        for ev in pair.b.poll().unwrap() {
+            let res = multi.apply_with(ev, |h| PagedPageAssembler::new(h, 32, 64));
+            if let Some(sid) = res.unwrap() {
+                hydrated.push(sid);
+            }
+        }
+        assert_eq!(hydrated, vec![1, 2]);
+
+        let got_b = multi.take_session(1).unwrap().into_paged().unwrap();
+        let got_a = multi.take_session(2).unwrap().into_paged().unwrap();
+        assert_eq!(got_b.seed, 8);
+        assert_eq!(got_a.seed, 7);
+        assert_eq!(
+            got_b.cache.k_contiguous(0, got_b.cache.seq_len),
+            cache_b.k_contiguous(0, cache_b.seq_len)
+        );
+        assert_eq!(
+            got_a.cache.k_contiguous(0, got_a.cache.seq_len),
+            cache_a.k_contiguous(0, cache_a.seq_len)
+        );
+        assert_eq!(got_b.cache.allocator().in_use(), 6);
+        assert_eq!(got_a.cache.allocator().in_use(), 6);
     }
 
     #[test]
