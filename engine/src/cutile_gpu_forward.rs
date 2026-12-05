@@ -11214,6 +11214,13 @@ impl CutileGpuModel {
         Some(out)
     }
 
+    /// Whether any qwen4 MoE layer has grouped blobs (the test skips when
+    /// false -- e.g. the oxide q4k module is absent, so the raw-Q4K blobs
+    /// cannot be built).
+    pub(crate) fn qwen4_moe_available(&self) -> bool {
+        !self.qwen4_moe.is_empty()
+    }
+
     /// In-process gate for the grouped MoE decode arm (the engine test's
     /// bisect -- the env switch is read once at construction).
     pub(crate) fn set_qwen4_moe_grouped(&self, on: bool) {

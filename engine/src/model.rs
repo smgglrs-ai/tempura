@@ -14611,6 +14611,12 @@ mod tests {
         let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
         wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 17));
         let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
+        if !gpu.qwen4_moe_available() {
+            // No oxide q4k module (or blobs otherwise ineligible): the
+            // grouped arm cannot run in this build -- nothing to gate.
+            eprintln!("[q4-moe-test] no moe blobs built; skipping");
+            return;
+        }
 
         // Per-expert bisect arm FIRST (the reference before the grouped
         // arm touches any persistent state): blob views in the maps.
