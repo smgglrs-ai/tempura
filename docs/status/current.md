@@ -1,3 +1,75 @@
+**STATUS 2026-12-05c (branch `qwen4-srv`: the recorded follow-up LANDED —
+the qwen4 SERVER path now runs the GPU forward. Decode tick routed through
+forward_with_kv (the hybrid_batch_step template adapted: the session, not
+the KV run, carries the QSA/GDN state); server decode 2.1 -> 9.7 tok/s
+(4.5x), first server run of the qwen4 GPU path at all — on main,
+`--device cuda` + qwen4 decode would have hit the forward_batch_decode
+is_hybrid ASSERT; the earlier smokes silently ran the CPU path because
+`--device` defaults to cpu.)**
+
+- (1) WHAT LANDED (server/src/engine_task.rs, decode_step_gpu): a qwen4
+  branch BEFORE the spec/eagle splits — every decode-ready session steps
+  through `forward_with_kv` (the SAME route prefill takes:
+  forward_qwen4_on_gpu with the grouped-MoE arm), host sampling (the GPU
+  greedy-argmax kernel rides the standard family's decode graph only).
+  WHY a per-session loop instead of the batched kv-slice API: qwen4's
+  stage-1 GPU forward keeps the QSA k-pools + GDN state in the SESSION
+  (forward_qwen4_on_gpu ignores the pooled KV run), so
+  forward_batch_with_kvs cannot carry it — hybrid_batch_step guards
+  qwen4 off and CutileGpuModel::forward_batch_decode asserts on hybrid
+  configs (qwen4 has layer_kinds => is_hybrid). Each session owns its
+  Qwen4State, so multi-client decode is CORRECT here (unlike the qwen35
+  hybrid v1) — just not batched (no weight-read sharing across
+  sessions). TEMPURA_NO_Q4_GPU=1 bisects to the CPU forward inside
+  forward_with_kv. Zero engine/ lines changed.
+- (2) THE SMOKES (fishtank, /data/qwen4/model.gguf, release build,
+  port 8436, --device cuda): coherent greedy nonstream ("The capital of
+  France is" -> the Paris completion, same class as the qwen4-gpu3
+  smoke), coherent greedy STREAMING (80 tokens, 81 SSE events),
+  upload census `[q4-gpu] uploading 31234 projection tensors` +
+  `[cutile] GPU model ready` in the server log — the round-2 diagnosis
+  (zero cutile lines) is confirmed as the missing decode wiring (and
+  the smokes' missing `--device cuda`; the flag defaults to cpu).
+- (3) THE TIMING TABLE (tools/bench, pp/tg llama-bench pattern, 3 runs
+  each, same box; CPU arm = the same binary WITHOUT --device cuda =
+  main's server behavior; GPU arm = the branch):
+
+  |                | CPU (before) | GPU (after) |      |
+  |----------------|--------------|-------------|------|
+  | pp128 tok/s    | 21.9         | 35.2        | 1.6x |
+  | pp512 tok/s    | 45.2         | 22.2        | 0.49x|
+  | tg64 tok/s     | 2.2          | 9.7         | 4.4x |
+  | tg128 tok/s    | 2.1          | 9.7         | 4.6x |
+  | ITL P50        | ~455 ms      | 104 ms      |      |
+  | TTFT P50 (short prompt) | —    | 4.1 s       |      |
+
+  HONEST: pp512 is SLOWER on GPU (22.2 vs 45.2) — stage-1 prefill is
+  the bridge-crossing storm at m=512 plus per-expert bridged GEMMs (the
+  recorded round-1/2 nsys finding; prefill grouping was scoped out).
+  Decode 9.7 tok/s = 104 ms/step vs eval-class 57-68 ms/step: the
+  server adds ~40 ms/step host-side (per-token response building +
+  host sampling over the 150k vocab; the argmax-free greedy-argmax
+  kernel does not ride this path). First-token requests also pay the
+  cutile JIT warm-up (~44 s for the first request on a fresh process —
+  the recorded warmup_gemms gap; steady state after).
+- (4) GATES: engine cutile suite 284/284 at `--features cutile,oxide-
+  gemv` (unchanged code, re-run per-commit); tempura-server tests
+  (cuda feature) PASS; **2-chunk GPU ppl 4.9984 EXACTLY = the recorded
+  qwen4-gpu3 grouped-arm value** (0 NaN, 88.5 s) — the wiring does not
+  touch the forward. [g4-slot-heal] lines during SHORT-prompt server
+  prefill are the m>1 per-expert bridge arm (prefill keeps per-expert;
+  recorded).
+- (5) OPEN ITEMS (recorded): the device-resident forward (the ~360
+  crossings/step structural fix — now also the server decode lever:
+  104 -> ~60 ms/step class) and the m=1 decode graph remain the next
+  rounds' builds, unchanged from the 2026-12-05b list; prefill grouping
+  (the MLA gather_rows_off/moe_accum_sel template) would fix the
+  pp512 regression; host-side per-token overhead (~40 ms) needs
+  attribution (trace recording is OFF in the engine path already);
+  warmup_gemms for the qwen4 kernel specializations (first-request JIT
+  cost).
+
+
 **STATUS 2026-12-05b (branch `qwen4-gpu3`: Qwen4 GPU STAGE 2, round 2 —
 the GROUPED MoE DECODE LANDED: the mla-fast3/4 blob machinery ported to
 qwen4 (per-layer contiguous expert blobs + non-owning views + ONE
