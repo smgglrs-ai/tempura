@@ -11067,6 +11067,10 @@ impl CutileGpuModel {
             *st.sel_expert.borrow_mut() = Some(se_cell);
         }
         // -- 4. grouped gate/up ----------------------------------------------
+        let td = std::env::var("TEMPURA_Q4_MOE_TD").is_ok();
+        if td {
+            eprintln!("[Q4M] layer {layer} sel_e={sel_e:?} sel_w={sel_w:?}");
+        }
         let g_out = self.mla_take_buf(&st.g_out, n_used * e_inter);
         let u_out = self.mla_take_buf(&st.u_out, n_used * e_inter);
         if info.gu_q4k {
@@ -11109,6 +11113,18 @@ impl CutileGpuModel {
         }
         *st.g_out.borrow_mut() = Some(g_out.clone());
         *st.u_out.borrow_mut() = Some(u_out.clone());
+        if td {
+            let g = self.download_device_tensor(&g_out);
+            let u = self.download_device_tensor(&u_out);
+            let n2 = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+            eprintln!(
+                "[Q4M] layer {layer} g_out n={:.6} [0..4]={:?} u_out n={:.6} [0..4]={:?}",
+                n2(&g),
+                &g[..4],
+                n2(&u),
+                &u[..4]
+            );
+        }
         // -- 5. on-device SiLU ------------------------------------------------
         let act = {
             let mut sc = st.silu_scratch.borrow_mut();
@@ -11169,6 +11185,17 @@ impl CutileGpuModel {
         }
         // -- 7. download + host combine (ascending expert order) ---------------
         let slots_host = self.download_device_tensor(&slots);
+        if td {
+            let n2 = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+            for s in 0..n_used {
+                eprintln!(
+                    "[Q4M] layer {layer} slot {s} (e={}) n={:.6} [0..4]={:?}",
+                    sel_e[s],
+                    n2(&slots_host[s * h..(s + 1) * h]),
+                    &slots_host[s * h..s * h + 4]
+                );
+            }
+        }
         *st.slots.borrow_mut() = Some(slots.clone());
         let mut order: Vec<usize> = (0..n_used).collect();
         order.sort_by_key(|&s| sel_e[s]);
