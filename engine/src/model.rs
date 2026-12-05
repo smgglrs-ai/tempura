@@ -14556,21 +14556,27 @@ mod tests {
         cmp(&cpu_next, &gpu_next, "decode");
     }
 
-    /// qwen4 tiny config with MoE-blob-eligible shapes: h=512 (Q4K
-    /// block multiple), e_inter=640 (NOT Q6K-divisible -- the down blob
-    /// stores zero-padded K=768 and the decode arm stages the silu
-    /// rows), 16 query heads x 32 head_dim = h. The expert gate/up
-    /// tensors exceed the f32 threshold as Q4K; the f32 downs also
-    /// exceed it, taking the requant->Q6K path (the 35B UD mix).
+    /// qwen4 tiny config with MoE-blob-eligible shapes: h=256 (Q4K
+    /// block multiple; also == ple.n_heads * ple.head_dim, the PLE
+    /// embedding-width invariant), e_inter=1152 (NOT Q6K-divisible --
+    /// the down blob stores zero-padded K=1280 and the decode arm
+    /// stages the silu rows; the f32 downs exceed the upload threshold
+    /// so they take the requant->Q6K path, the 35B UD mix with the
+    /// Q4K gate/up).
     fn qwen4_moe_tiny_config() -> ModelConfig {
         let mut cfg = qwen4_tiny_config();
-        cfg.hidden_size = 512;
-        cfg.num_attention_heads = 16;
-        cfg.num_kv_heads = 8;
+        cfg.hidden_size = 256;
+        cfg.num_attention_heads = 8;
+        cfg.num_kv_heads = 4;
         cfg.head_dim = 32;
-        cfg.intermediate_size = 640;
+        cfg.intermediate_size = 1152;
         cfg.n_experts = 4;
         cfg.n_experts_used = 2;
+        if let Some(ple) = cfg.qwen4.as_mut().map(|q| q.ple.as_mut()) {
+            if let Some(ple) = ple {
+                ple.head_dim = 64; // n_heads * head_dim == h
+            }
+        }
         cfg
     }
 
