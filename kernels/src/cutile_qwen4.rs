@@ -106,8 +106,10 @@ pub mod kernels {
     }
 
     /// HC combine (IN PLACE on `res`): res[t,s] += block[t] *
-    /// 2*sigmoid(inject[t*n_lo + lr + s]). `res` rows are (t, s) pairs
-    /// of h (the [m*hc, h] view). Grid: m*hc programs.
+    /// 2*sigmoid(inject[t*n_lo + lr + s] * inv_hc) -- the merged
+    /// down_inject row is scaled 1/hc BEFORE the lo/inject split (the
+    /// CPU reference scales the whole GEMM output). `res` rows are
+    /// (t, s) pairs of h (the [m*hc, h] view). Grid: m*hc programs.
     #[cutile::entry()]
     pub fn q4_hc_combine<const H: i32, const HC: i32>(
         res: &mut Tensor<f32, { [H] }>,
@@ -115,11 +117,13 @@ pub mod kernels {
         inj: &Tensor<f32, { [-1] }>,
         n_lo: i32,
         lr: i32,
+        inv_hc: f32,
     ) {
         let pid = program_id(0);
         let t = pid / HC;
         let s = pid % HC;
         let g: Tile<f32, { [1] }> = inj.partition(shape![1]).load([t * n_lo + lr + s]);
+        let g: Tile<f32, { [1] }> = g * broadcast_scalar(inv_hc, shape![1]);
         let one: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
         let neg: Tile<f32, { [1] }> = broadcast_scalar(-1.0_f32, shape![1]);
         let two: Tile<f32, { [1] }> = broadcast_scalar(2.0_f32, shape![1]);
@@ -335,6 +339,7 @@ impl CutileQwen4 {
                 injf.clone(),
                 n_lo as i32,
                 lr as i32,
+                1.0 / hc as f32,
             )
             .generics(vec![h.to_string(), hc.to_string()])
             .async_on(stream)
@@ -555,7 +560,8 @@ mod tests {
         let mut res_exp = res.clone();
         for t in 0..m {
             for s in 0..hc {
-                let w = 2.0 * sigmoid(inj[t * n_lo + lr + s]);
+                // the merged row is scaled 1/hc before the split
+                let w = 2.0 * sigmoid(inj[t * n_lo + lr + s] * (1.0 / hc as f32));
                 for i in 0..h {
                     res_exp[t * hc * h + s * h + i] += block[t * h + i] * w;
                 }
