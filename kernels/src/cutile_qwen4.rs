@@ -279,7 +279,7 @@ impl CutileQwen4 {
         let h_blocks = h / c;
         let out = self.take_buf(stream, h)?;
         let slots_f: Arc<Tensor<f32>> = slots.reshape(&[n_used * h]).map_err(err)?.into();
-        let (out_p, _, _, _, _) = unsafe {
+        let (out_p, _, _, _, _, _) = unsafe {
             kernels::q4_moe_combine(
                 out.partition([c]),
                 slots_f.clone(),
