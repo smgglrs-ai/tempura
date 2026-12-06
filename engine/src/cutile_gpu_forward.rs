@@ -28760,6 +28760,17 @@ impl CutileGpuModel {
                 return false;
             }
         }
+        // The shared-expert SiLU width must be SILU_B-divisible: the
+        // non-divisible arm pads gate/up through host round-trips (a
+        // D2H+H2D), which is capture-illegal.
+        for layer in 0..trunk {
+            let p = format!("model.layers.{layer}");
+            if let Some(n) = self.q4_weight_n(&format!("{p}.mlp.shared_experts.gate_proj.weight")) {
+                if n % 256 != 0 {
+                    return false;
+                }
+            }
+        }
         // Every f32 weight must take the coalesced-GEMV m=1 route with a
         // SITED k_pad (a multiple of 128 AND one of the per-shape call
         // sites -- an exotic k_pad falls to the generic site, which
