@@ -2954,7 +2954,13 @@ mod tests {
                     match stream.front() {
                         Some(Arrived::Page(_)) => {
                             if let Some(Arrived::Page(p)) = stream.pop_front() {
-                                assert!(asm.insert(p).unwrap());
+                                // a garbage page from a torn flush's
+                                // interleaved bytes: the server's router
+                                // fails that session and keeps the rest —
+                                // same tolerance here
+                                if asm.insert(p).is_err() {
+                                    break;
+                                }
                             }
                         }
                         _ => break,
@@ -3167,10 +3173,16 @@ mod tests {
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<Arrived>>();
         let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
+        // the poller signals once A's two GOOD sessions are consumed, so
+        // the torn flush lands in a CONSUMED slot (deterministic: the
+        // tear then reads back exactly the torn bytes, not an
+        // interleaving with the previous occupant)
+        let (two_tx, two_rx) = std::sync::mpsc::channel::<()>();
         let rx_thread = std::thread::spawn(move || {
             let mut receiver = receiver;
             let mut collected: Vec<Arrived> = Vec::new();
             let mut headers_seen = 0usize;
+            let mut signalled = false;
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             while headers_seen < 3 && std::time::Instant::now() < deadline {
                 match receiver.poll() {
@@ -3188,6 +3200,10 @@ mod tests {
                         // polls) and propagated the error — keep polling
                         err_tx.send(e.to_string()).unwrap();
                     }
+                }
+                if !signalled && headers_seen >= 2 {
+                    signalled = true;
+                    two_tx.send(()).unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -3207,15 +3223,20 @@ mod tests {
             done_tx.send(collected).unwrap();
         });
 
-        // sender A: two good sessions, then a TORN flush (a header frame
-        // for session 2 followed by a page tag with a truncated body —
-        // exactly the mid-Write death shape), then A dies
+        // sender A: two good sessions (wait for the receiver to consume
+        // BOTH — the tear must land in a consumed slot), then a TORN
+        // flush (a header frame for session 2 followed by a page tag
+        // with a truncated body — exactly the mid-Write death shape),
+        // then A dies
         let mut a = NixlSender::new("tempura_tx_rctorn", "tempura_rx_rctorn", &exchange).unwrap();
         for t in &reference[0..2] {
             a.send_header(&header_from_session(t, 4, 0)).unwrap();
             a.send_pages(session_to_pages(t, 4)).unwrap();
             a.flush().unwrap();
         }
+        two_rx.recv_timeout(Duration::from_secs(30)).expect(
+            "the receiver consumed sender A's two good sessions before the tear",
+        );
         let mut torn = vec![0xFFu8];
         torn.extend_from_slice(&header_from_session(&reference[2], 4, 0).to_bytes());
         torn.push(0x00);
