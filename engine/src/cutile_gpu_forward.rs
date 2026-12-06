@@ -28954,6 +28954,20 @@ impl CutileGpuModel {
                 failed: false,
             };
             self.quiesce_retirement_before_capture(&stream);
+            // DRAIN the deferred-free retirement thread: the eager
+            // warm-up steps' temporaries are retired on a background
+            // thread whose Allocation::drop binds the context from ITS
+            // thread -- cuCtxSetCurrent during an active capture fails
+            // (DriverError 1) and poisons the context's STICKY error
+            // state, killing every later launch. The 5ms quiesce sleep
+            // does not cover the qwen4 backlog (prefill + 3 resident
+            // steps); a real drain: sync (every retirement event
+            // completes) + a wait long enough for the thread to work
+            // through the queue, then sync again.
+            stream.synchronize().expect("q4 graph: pre-capture sync");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            stream.synchronize().expect("q4 graph: post-drain sync");
+            std::thread::sleep(std::time::Duration::from_millis(20));
             let jit_before = cutile::tile_kernel::jit_compile_count();
             tempura_kernels::set_q4_capture_active(true);
             // the session state is LENT to the capture pass (a panic
