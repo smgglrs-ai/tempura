@@ -249,7 +249,16 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   every chunk's KV crosses the wire between prefill and scoring,
   gemma-3-1b/qwen3-0.6B, all four arms loopback/paged/nixl/nixlpaged
   BIT-EXACT vs the monolithic nll, 0 NaN). Default (no
-  flags) = monolithic.
+  flags) = monolithic. PERFORMANCE benches (round 12, measured story
+  in docs/status UPDATE 12): `scripts/pd-bench.sh
+  local|vram|crosshost` (KV-transfer bandwidth via
+  `engine/examples/nixl_bench.rs`: framing/flush/e2e GB/s per stream
+  size, DRAM + all three VRAM shapes + laptop→fishtank over the LAN),
+  `scripts/pd-bench-serving.sh` (mono-vs-PD TTFT/decode via tools/
+  bench — NOTE its synthetic prompt under-tokenizes on SPM/BPE) and
+  `scripts/pd-bench-ttft.sh` (token-calibrated TTFT A/B + prefill-
+  route decomposition + the 120 s HYDRATION_TIMEOUT probe: PD requests
+  whose prefill exceeds 120 s FAIL where mono succeeds).
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.
 

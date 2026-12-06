@@ -7607,3 +7607,175 @@ round-10 follow-up landed; the design choice is the SPLIT ACK REGION.**
   NEW prefixes: 296/296 + ignored real-NIXL tests PASS. Laptop:
   nixl_backend unit tests PASS (3/3 incl. the two new wire tests),
   clean build with `nixl`.
+
+**UPDATE 12 (2026-12-06, branch `network-disagg`, round 12: THE
+PERFORMANCE STORY — the PD path MEASURED. Harness committed
+(`engine/examples/nixl_bench.rs` + `scripts/pd-bench{,-serving,-ttft}.sh`);
+every number below is a measurement from this round, washes and
+failures included; no performance fixes landed (measurement-only
+round).**
+
+- **(1) THE TRANSFER BANDWIDTH HARNESS.** `nixl_bench` moves synthetic
+  framed page streams (128 KiB payload/page — the wire format's real
+  per-f32 LE codec, real `NixlSender::flush` → arena slot → UCX Write →
+  notification → eager `parse_framed` → ack-word backpressure) at
+  sizes 1/8/32/128/512 MiB, ONE sender/receiver pair for the whole
+  sweep (the deployment shape; the TCP sidecar serves the announcement
+  exactly once). Per size it reports: framing GB/s (`send_pages` =
+  `to_bytes` serialization), flush GB/s (the Write + slot-free ack
+  wait), pipelined e2e GB/s (the rate a coordinator experiences),
+  single-flush ms, and (in-process) receiver observation lag. Setup
+  (agent pair + registration + md exchange) is paid once on the first
+  warmup and excluded from every rate. `local` mode runs the in-process
+  shapes (DRAM + the three VRAM arms, the latter behind `nixl-vram` on
+  the -cuda prefixes); `rx`/`tx` modes are the cross-host pair.
+  Baselines for context: memcpy and the `LoopbackEndpoint` (framing +
+  channel + parse, no UCX). Gates unaffected — engine/server code is
+  UNTOUCHED this round (examples + scripts only).
+- **(2) THE BANDWIDTH TABLE (UCX 1.19 DRAM / UCX-CUDA 1.23 VRAM,
+  NIXL bf36ea0e; fishtank = 32-core + RTX 5090, laptop = 8-core;
+  laptop↔fishtank over the LAN: laptop wifi wlp0s20f3 WiFi-6 160 MHz
+  PHY 1921.5 Mbit/s @ -50 dBm, fishtank wired enp11s0 10 GbE — the
+  wifi hop is the bottleneck, NOT fishtank's NIC).** e2e GB/s
+  (pipelined, 8 iters; full tables incl. framing/flush/latency in the
+  bench output, re-runnable):
+
+  | shape | 1 MiB | 8 | 32 | 128 | 512 |
+  |---|---|---|---|---|---|
+  | fishtank DRAM→DRAM (in-proc) | 0.48 | 1.16 | 1.26 | 1.49 | 0.98 |
+  | laptop DRAM→DRAM (in-proc) | 0.31 | 0.65 | 0.65 | 0.64 | 0.41 |
+  | fishtank VRAM-staged→DRAM | 0.21 | 0.62 | 0.71 | 0.73 | 0.60 |
+  | fishtank DRAM→VRAM arena | 0.27 | 0.66 | 0.79 | 0.83 | FAIL* |
+  | fishtank VRAM→VRAM | 0.20 | 0.37 | 0.54 | 0.55 | 0.55 |
+  | laptop→fishtank (cross-host) | 0.06 | 0.13 | 0.12 | 0.12 | 0.12 |
+
+  Context: memcpy 17-26 GB/s; loopback endpoint (no UCX) 1.7-3.3 GB/s
+  e2e — i.e. the FRAME-LEVEL codec path alone caps at ~3 GB/s, and the
+  full NIXL path lands at 0.4-1.5 GB/s. Single-flush write latency
+  (fishtank DRAM): 2.25 ms @ 1 MiB → 263 ms @ 512 MiB (~0.5 GB/s
+  write-completion class; the pipelined flush column runs 2.3-2.9 GB/s
+  at 32-128 MiB). Cross-host: single-flush ≈ mean-flush at every size
+  (the wire dominates; the ack-word RTT is invisible at 0.11 GB/s) and
+  the fishtank-side receiver clocked 0.11 GB/s average over 6.6 GiB.
+  (*) The 512 MiB DRAM→VRAM arm — and, once the driver got churned,
+  intermittently 128 MiB — fails at the SENDER's host-buffer
+  registration: UCX `cuMemHostRegister(..., 0x01)` returns
+  "illegal memory access was encountered" (cuda_cpy md), the transfer
+  never posts. First run of the day went clean through 128 MiB, later
+  runs failed at 32-128 MiB, while VRAM→VRAM (no large host staging
+  registration) stayed clean through 512 MiB. It is an
+  environmental/driver-level flakiness of PINNING LARGE HOST BUFFERS
+  on this box after registration churn, not a protocol issue (all
+  correctness gates unaffected); recorded here because anyone
+  benchmarking the DRAM→VRAM arm will hit it. One earlier vram-arena
+  bench run also HUNG (blocked inside a UCX/CUDA call, no timeout
+  fired) before the failure mode became the clean registration error
+  — same arm, same flavor.
+- **(3) END-TO-END SERVING COST (gemma-3-1b Q4_K_M, fishtank, CPU
+  serving; the wire format is f32 so the KV handoff is 52 KiB/token
+  for this model: 26 layers x 1 kv head x 256 head dim x 2 x 4 B).**
+  Two harnesses: `pd-bench-serving.sh` (tools/bench, same harness both
+  arms — CAVEAT, measured: its synthetic prompt under-tokenizes on
+  gemma's SPM at ~3.3 chars/token, so its "pp128/512/2048" labels are
+  really ~42/158/628 tokens; the A/B is still valid) and
+  `pd-bench-ttft.sh` (token-calibrated against the server's OWN
+  /tokenize, plus a third wall: the prefill role's internal
+  /tempura/v1/pd/prefill route, which decomposes pd_ttft into
+  ship-side = route − mono and decode-side = pd − route). Numbers
+  (3 reps each, mono / PD TTFT):
+  - 90 real tokens (4 MiB KV): 0.517-0.537 s / 0.520-0.545 s — PD
+    overhead ≈ 0-15 ms. WASH at request scale.
+  - 353 tokens (17 MiB): 3.43-3.50 / 3.45-3.60 — +20-150 ms, all of
+    it ship-side (route − mono) = the prefill role's f32 staging
+    passes + wire + framing; decode-side (hydrate + first token)
+    ≈ 0 (pd − route within noise).
+  - 1399 tokens (71 MiB): 61.9-63.0 / 55.1-64.6 — the CPU forward
+    (~60 s) dwarfs everything; PD-vs-mono is inside the ±5 s run
+    noise. NOT a wash claim at ms resolution — just "unresolvable
+    under 60 s of prefill compute".
+  - 2795 tokens (141 MiB): mono 259 s SUCCEEDS; PD FAILS at the 120 s
+    `HYDRATION_TIMEOUT` (the trigger HTTP read timeout + waiter
+    timeout) — the decode role returns an error at ~121 s while the
+    prefill role is still computing. THE HARD OPERATIONAL LIMIT of
+    the current coordinator: any request whose PREFILL exceeds 120 s
+    cannot be served disaggregated (on this host/model that is
+    ~≥2000-token prompts). Configurable only in code today
+    (`HYDRATION_TIMEOUT` const); a `--pd-hydration-timeout` knob is
+    the obvious follow-up.
+  - Decode AFTER hydration is FREE: tg128 9.9 tok/s on BOTH arms
+    (identical) — the disaggregation tax is per-prefill, never
+    per-token.
+  - The tools/bench chat-path run showed a consistent deficit
+    (mono 390.8/439.6/165.3 vs PD 381.9/428.6/149.4 "tok/s" at
+    42/158/628 real tokens = +2.3/+2.5/+9.6% TTFT) — but the direct
+    token-calibrated A/B at overlapping scale shows deltas within
+    noise, and the isolated transfer+staging costs at 628-token KV
+    (33 MiB) bound the true cost at ~0.15 s (~1.2%), not the
+    +1.3 s the chat-path bench showed. The discrepancy is UNATTRIBUTED
+    (chat-path-specific overhead or scheduling/contention noise
+    between the three model-loaded processes) — recorded as an open
+    question, not smoothed over.
+- **(4) HONEST VERDICT — when does PD pay in tempura's current
+  shape?** The measured cost of moving KV between roles, end to end,
+  is ~1-8 ms per MiB of session (wire ~1 ms/MiB same-host at
+  1-1.5 GB/s; parse ~2 ms/MiB; ship-side staging ~2-5 ms/MiB). At
+  gemma-3-1b's 52 KiB/token that is ~0.1-0.4 ms/token — against CPU
+  prefill at 23-45 ms/token on fishtank. THE TRANSFER IS 1-2% OF THE
+  PREFILL IT OFFLOADS: same-host PD is effectively free at TTFT
+  granularity, cross-host over wifi (0.11 GB/s ≈ 0.5 ms/token wire +
+  ~2-4 ms/token CPU-side codec/staging) still ≪ prefill, though the
+  wifi link caps aggregate handoff throughput at ~2.2k tok/s of KV
+  shared by ALL concurrent sessions through the single sender (8
+  concurrent 2048-token sessions = ~850 MB ≈ 8 s serialized — the v2
+  one-sender limit, now with a number on it; a 10 GbE peer would
+  raise the wire ~10x but NOT the codec floors). What the numbers say
+  PD does NOT buy today: same-host throughput (prefill and decode
+  share one CPU — the round measured TTFT parity, no gain), and the
+  current coordinator actually LOSES availability vs mono at long
+  prompts (the 120 s timeout). What it does buy, measured: the
+  handoff itself is cheap enough that the intended split (prefill on
+  the GPU box, decode elsewhere) is not wire-bound on a LAN at 1B
+  scale — the CPU-side codec/staging floors, not the network, are the
+  ceiling to attack next.
+- **(5) BOTTLENECKS, RANKED BY MEASURED IMPACT (attribution from the
+  harness columns, not speculation).**
+  1. RECEIVER-SIDE EAGER PARSE (`from_bytes`: per-f32 LE decode + two
+     Vec allocations per page): rx-observation lag ≈ 2x the flush wall
+     at every size (fishtank 512 MiB: parse ~464 ms vs write ~263 ms);
+     the ack backpressure makes it the pipeline's binding stage — the
+     in-process e2e (1-1.5 GB/s) sits at roughly half the sender's
+     flush rate because of it. The obvious cheap follow-up: a bulk
+     memcpy-style page codec (the framing is fixed-width LE — chunks
+     of u32 transmute-able on LE hosts), which the loopback baseline
+     says would lift the codec ceiling from ~3 GB/s toward memcpy's
+     17-26 GB/s.
+  2. SHIP-SIDE STAGING PASSES (the prefill role's to_transfer f32
+     upconvert + PagedKvCache::append_kv + paged_to_pages + to_bytes
+     = 3-4 full passes over the KV before the wire): measured
+     +20-150 ms at 4-17 MiB KV via route−mono (≈2-8 ms/MiB). Zero-copy
+     registration of the serving KV pool (the recorded round-10
+     follow-up) removes most of these.
+  3. PER-FLUSH FIXED OVERHEAD ~1.5-2 ms (staging-buffer registration
+     per flush + UCX request setup + notification + the hydrator's
+     5 ms poll cadence): dominates small sessions — a 1 MiB flush
+     costs 1.9-3.5 ms of which ~1.5 ms is fixed. Amortized away at
+     ≥32 MiB.
+  4. VRAM CROSSINGS: the cuda_cpy staging hop costs the VRAM arms
+     ~0.8-0.9 GB/s flush-class (VRAM arms e2e 0.55-0.83 vs DRAM's
+     1.26-1.49 GB/s) — same-host UCX-CUDA is cudaMemcpy-class, not
+     RDMA (round-10's caveat, now with numbers), plus the
+     large-host-registration flakiness in (2).
+  5. THE WIRE cross-host (0.11 GB/s over wifi) — everything above is
+     invisible behind it; single-flush ≈ mean-flush at every size.
+- **(6) REPRO.** `scripts/pd-bench.sh local|vram|crosshost` (transfer
+  table; crosshost runs rx on fishtank via ssh + tx on the laptop,
+  UCX_TLS=tcp,self,sm + UCX_NET_DEVICES pinned both ends per the
+  round-2 lessons), `scripts/pd-bench-serving.sh` (tools/bench A/B),
+  `scripts/pd-bench-ttft.sh` (token-calibrated TTFT decomposition +
+  the timeout probe). All committed; numbers above from fishtank
+  netdisagg-perf @ 6665338 and the laptop worktree, release builds.
+  Follow-ups motivated by numbers (NOT landed): the bulk page codec
+  (1), zero-copy pool registration (2), `--pd-hydration-timeout` (3),
+  a multi-sender/multi-flush arena (the one-sender serialization now
+  has a measured cost), and paged-resident decode (removes the
+  hydrate-side into_transfer materialization pass).
