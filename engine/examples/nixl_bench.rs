@@ -447,7 +447,7 @@ fn main() {
         }
         "rx" => {
             let bind: String = rest.first().cloned().unwrap_or_else(|| "0.0.0.0:9771".into());
-            let o = parse_args(&rest);
+            let o = parse_args(&rest[1..]);
             let addr: std::net::SocketAddr = {
                 use std::net::ToSocketAddrs;
                 bind.to_socket_addrs()
@@ -499,7 +499,7 @@ fn main() {
         }
         "tx" => {
             let connect: String = rest.first().cloned().expect("connect address");
-            let o = parse_args(&rest);
+            let o = parse_args(&rest[1..]);
             let addr: std::net::SocketAddr = {
                 use std::net::ToSocketAddrs;
                 connect
