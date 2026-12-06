@@ -7521,3 +7521,89 @@ device→host KV transfer), BIT-EXACT. The go/no-go was GO.**
   multiflush, vram) PASS. Laptop: 293/293 default engine tests, clean
   build with `nixl`; `nixl-vram` builds only on GPU hosts (cuda-core
   needs the toolkit — by design).
+
+**UPDATE 11 (2026-12-06, branch `network-disagg`, round 11: THE REVERSE
+DIRECTION — DRAM→VRAM (device-resident arrival arena), BIT-EXACT. The
+round-10 follow-up landed; the design choice is the SPLIT ACK REGION.**
+
+- **(1) THE DESCRIPTOR-PAIRING INVESTIGATION (measured, not assumed).**
+  The open question was whether a DRAM sender's remote descriptors can
+  target a VRAM-announced arena. Answer: YES, and it needed NO protocol
+  depth beyond the split-region shape — NIXL pairs local/remote
+  descriptors by size with each list carrying its own MemType (round 10
+  proved Vram-local↔Dram-remote; round 11 measured the mirror
+  Dram-local↔Vram-remote and Vram-local↔Vram-remote, both exact-size
+  descs, both clean on the UCX-CUDA install). The receiver's
+  `get_local_md()` already serializes the Vram registration; the
+  sender just has to build its REMOTE dlist with `MemType::Vram`. One
+  env fact recorded: the SENDER's UCX must also be CUDA-enabled for
+  this (the remote address is a device pointer the sender writes
+  into) — same -cuda prefixes on both ends; the old-prefix sender
+  fails at transfer time, not at announcement parse.
+- **(2) THE DESIGN — the announcement carries the split.** The
+  receiver's arrival arena becomes a `VramBuffer` (feature
+  `nixl-vram`, `NixlReceiver::new_vram(name, exchange, total_bytes)`)
+  holding the SAME double-buffered `[slot0|slot1|ack-tail]` arithmetic
+  (`arena_layout` unchanged; the 8-byte tail is unused in VRAM). The
+  ack word moves to a SEPARATE 8-byte DRAM registration on the
+  receiver — a device-resident ack word would force the sender's
+  backpressure Reads through UCX-CUDA for no benefit and a
+  device-write fence on the receiver; DRAM keeps the round-1 ack
+  semantics bit-identical. The `MdExchange` announcement (all three
+  variants) now carries an `Announcement { md, arena_addr, arena_len,
+  arena_mem: Dram|Vram, ack_addr }`: TCP wire v2
+  `[u32 md_len][md][u64 arena_addr][u64 arena_len][u64 ack_addr][u8
+  mem]`, Dir `.arena` file "addr len ackaddr mem" — both readers also
+  accept the legacy 2-field forms as a DRAM arena with the embedded
+  tail ack (stale files/old peers cannot mis-parse). The SENDER
+  consumes `ack_addr` verbatim (no more recomputing the tail offset)
+  and picks the remote dlist's MemType from `arena_mem`; a build
+  without `nixl-vram` that resolves a Vram receiver fails loudly.
+  DRAM receivers/senders are behavior-identical to round 10 (the
+  embedded-ack announcement resolves to the same addresses the sender
+  used to compute). `SeqTracker`/`PageAssembler`/wire framing:
+  untouched. Round-7 sidecar-serves-once constraint: untouched (one
+  announcement payload, served once).
+- **(3) PARSING FROM VRAM — the D2H hop (the recorded v1 limit).**
+  `poll()` on a VRAM arena copies the notified slot slice
+  `VramBuffer::read_range(base, len)` (cuda-core `memcpy_dtoh_async` +
+  synchronize — never NIXL) into a host buffer, then the UNCHANGED
+  `parse_framed`/tracker/assembler path runs on it. Eager-parse
+  semantics preserved (the copy happens before `tracker.observe`,
+  exactly where the DRAM path borrows the slot). Zero-copy
+  device-resident parsing (PageAssembler reading device memory, or
+  hydrating a CutileKvCache pool directly from the arena) is the
+  follow-up; this round's arena is a correctness milestone, not a
+  throughput claim (~2 KB test streams; same-host UCX-CUDA
+  host→device is cudaMemcpy-class).
+- **(4) THE GATES.** `scripts/pd-vram-transfer.sh` now runs ALL THREE
+  directions (VRAM→DRAM round 10, DRAM→VRAM round 11, VRAM→VRAM the
+  full same-host GPU-to-GPU shape): 4 sessions each, back-to-back
+  flushes through the double-buffered slots + seq/ack backpressure
+  with the SPLIT ack region, every hydrated session byte-equal to the
+  reference (K/V asserted per layer). ALL PASS on fishtank
+  (netdisagg-rv @ ab386eb, -cuda prefixes). New unit tests:
+  TCP-wire v2 + legacy decode, Dir arena-line + legacy parse, bad
+  mem-type byte rejected.
+- **(5) HONEST LIMITS / FOLLOW-UPS.** (a) The D2H parse hop (see (3))
+  — zero-copy arrival into a device KV pool is the real decode-on-GPU
+  endgame. (b) The VRAM arena is not wired into the SERVER hydrator
+  (`server/src/pd.rs` still builds the DRAM `NixlReceiver` — the
+  coordinator wiring is a deliberate follow-up; the byte-mover API is
+  ready). (c) One sender per receiver, one flush in flight per slot —
+  unchanged v2 limits. (d) Cross-host VRAM unmeasurable here (single
+  5090; the laptop has no NVIDIA GPU).
+- **(6) GATES (fishtank, netdisagg-rv @ ab386eb).** NEW:
+  `pd-vram-transfer.sh` ALL THREE directions PASS (bit-exact).
+  REGRESSION (all with the OLD default prefixes):
+  `pd-network-equivalence.sh` PASS, `pd-network-multiflush.sh` PASS,
+  `pd-server-equivalence.sh` ALL PASS (single + 3 concurrent +
+  streaming + chat + streaming chat), `pd-quality.sh` gemma-3-1b 16
+  chunks: mono nll 14543.710230 (bits 40cc67dae8d42ab0, IDENTICAL to
+  rounds 9/10) — ALL FOUR arms BIT-EXACT, verdict PASS; qwen3-0.6B 8
+  chunks: mono nll 6275.110261 (bits 40b8831c3a145a61, identical to
+  rounds 8/9/10) — ALL FOUR arms BIT-EXACT, verdict PASS. Engine
+  battery with `nixl-vram` on the
+  NEW prefixes: 296/296 + ignored real-NIXL tests PASS. Laptop:
+  nixl_backend unit tests PASS (3/3 incl. the two new wire tests),
+  clean build with `nixl`.

@@ -181,7 +181,15 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     ack word, SeqTracker untouched); needs a UCX built WITH CUDA
     (fishtank: ~/.local/ucx-cuda 1.23.0 + ~/.local/nixl-cuda; the DRAM
     prefixes ~/.local/{nixl,ucx} stay the defaults for every other
-    gate); gate `scripts/pd-vram-transfer.sh`, bit-exact),
+    gate); gate `scripts/pd-vram-transfer.sh`, bit-exact); REVERSE
+    DIRECTION (round 11): `NixlReceiver::new_vram(..)` places the
+    arrival arena in GPU memory (announced MemType::Vram) with the ack
+    word in a SEPARATE DRAM registration — the MdExchange announcement
+    carries arena addr/len/mem-type + ack addr (wire v2, legacy decode)
+    and a DRAM sender Writes host→device through UCX-CUDA; the receiver
+    parses each notified slot after a D2H copy (cuda-core — the v1
+    limit; zero-copy device-resident parsing is the follow-up); the
+    same gate runs VRAM→DRAM, DRAM→VRAM, VRAM→VRAM, all bit-exact),
     `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),
     `tokenizer.rs` (HF tokenizers + GGUF-metadata extraction + chat
