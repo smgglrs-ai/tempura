@@ -14,10 +14,9 @@ use tempura_engine::tokenizer::Tokenizer;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = Path::new(&args[1]);
-    let prompt = args
-        .get(2)
-        .cloned()
-        .unwrap_or_else(|| "The quick brown fox jumps over the lazy dog near the river bank.".into());
+    let prompt = args.get(2).cloned().unwrap_or_else(|| {
+        "The quick brown fox jumps over the lazy dog near the river bank.".into()
+    });
 
     let gguf = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(path).unwrap();
     let config: ModelConfig = gguf.config.clone();
@@ -73,8 +72,14 @@ fn main() {
         .unwrap()
         .0;
     println!("logit norms: chunked={norm_c:.3} recurrent={norm_r:.3}");
-    println!("max |delta| = {max_abs:.6} (rel {:.2e})", max_abs / norm_c.max(1e-9));
-    println!("argmax: chunked={argmax_c} recurrent={argmax_r} match={}", argmax_c == argmax_r);
+    println!(
+        "max |delta| = {max_abs:.6} (rel {:.2e})",
+        max_abs / norm_c.max(1e-9)
+    );
+    println!(
+        "argmax: chunked={argmax_c} recurrent={argmax_r} match={}",
+        argmax_c == argmax_r
+    );
     let ok = max_abs / norm_c.max(1e-9) < 1e-3 && argmax_c == argmax_r;
     println!("GATE: {}", if ok { "PASS" } else { "FAIL" });
     std::process::exit(if ok { 0 } else { 1 });

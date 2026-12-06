@@ -34,7 +34,7 @@ impl StringOrArray {
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new()
+    let mut r = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/models", get(list_models))
@@ -57,7 +57,12 @@ pub fn router() -> Router<AppState> {
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
         .route("/v1/embeddings", post(embeddings))
-        .route("/props", get(props))
+        .route("/props", get(props));
+    #[cfg(feature = "nixl")]
+    {
+        r = r.route("/tempura/v1/pd/prefill", post(crate::pd::pd_prefill));
+    }
+    r
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +127,14 @@ pub struct ChatCompletionRequest {
     pub dry_base: Option<f32>,
     #[serde(default)]
     pub dry_allowed_length: Option<usize>,
+    /// Qwen-style thinking toggle, passed through to the chat template
+    /// (templates that do not read it ignore it).
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    /// OpenAI-style reasoning effort ("low"|"high"|"xhigh"|"off" for
+    /// Qwen4), passed through to the chat template.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +167,8 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<tempura_engine::tool_call::ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,11 +403,27 @@ async fn chat_completions(
         .map(|m| tempura_engine::ChatMessageInput {
             role: m.role.clone(),
             content: m.content_str(),
+            tool_calls: m.tool_calls.as_ref().map(|tc| serde_json::to_value(tc).unwrap_or_default()),
+            tool_call_id: m.tool_call_id.clone(),
+            reasoning_content: m.reasoning_content.clone(),
         })
         .collect();
 
+    let tools_json: Vec<serde_json::Value> = req
+        .tools
+        .as_ref()
+        .map(|t| serde_json::to_value(t).unwrap_or_default())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+
     let prompt = tokenizer
-        .apply_chat_template(&chat_messages, true)
+        .apply_chat_template_with_opts(
+            &chat_messages,
+            true,
+            &tools_json,
+            req.enable_thinking,
+            req.reasoning_effort.as_deref(),
+        )
         .unwrap_or_else(|e| {
             eprintln!("[chat] template render error: {e}, using fallback");
             req.messages
@@ -401,6 +432,11 @@ async fn chat_completions(
                 .collect::<Vec<_>>()
                 .join("\n")
         });
+
+    // The rendered prompt's tail tells us whether generation starts inside
+    // an open think block (Qwen4/Qwen3-style templates).
+    const OPEN_THINK: &str = concat!("<", "think", ">");
+    let expect_thinking = prompt.trim_end().ends_with(OPEN_THINK);
 
     if std::env::var("TEMPURA_TRACE_PROMPT").is_ok() {
         eprintln!("[PROMPT] {}", prompt.replace('\n', "\\n"));
@@ -436,6 +472,11 @@ async fn chat_completions(
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
     };
+
+    #[cfg(feature = "nixl")]
+    if let Some(pd) = state.pd.as_ref() {
+        return crate::pd::chat_completions_pd(&state, pd, req, token_ids, params).await;
+    }
 
     let mut sampler_chain = build_sampler_chain(
         &req.mirostat,
@@ -480,6 +521,8 @@ async fn chat_completions(
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
         let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<EngineEvent>(64);
+
+        let mut thinking_filter = crate::thinking::ThinkingStreamFilter::new(expect_thinking);
 
         metrics::counter!("tempura_request_count", "endpoint" => "chat_completions").increment(1);
 
@@ -526,7 +569,25 @@ async fn chat_completions(
                         last_token_time = now2;
                         token_count += 1;
 
-                        let text = tokenizer.decode(&[token]).unwrap_or_default();
+                        // Specials kept: think-boundary tags must be visible
+                        // to the filter (they are single special tokens).
+                        let text = tokenizer.decode_keep_special(&[token]).unwrap_or_default();
+                        let delta = match thinking_filter.feed(&text) {
+                            crate::thinking::Delta::Reasoning(r) if r.is_empty() => continue,
+                            crate::thinking::Delta::Content(c) if c.is_empty() => continue,
+                            crate::thinking::Delta::Reasoning(r) => ChunkDelta {
+                                role: None,
+                                content: None,
+                                reasoning_content: Some(r),
+                                tool_calls: None,
+                            },
+                            crate::thinking::Delta::Content(c) => ChunkDelta {
+                                role: None,
+                                content: Some(c),
+                                reasoning_content: None,
+                                tool_calls: None,
+                            },
+                        };
                         let chunk = ChatCompletionChunk {
                             id: id_clone.clone(),
                             object: "chat.completion.chunk".to_string(),
@@ -534,11 +595,7 @@ async fn chat_completions(
                             model: model_name.clone(),
                             choices: vec![ChunkChoice {
                                 index: 0,
-                                delta: ChunkDelta {
-                                    role: None,
-                                    content: Some(text),
-                                    tool_calls: None,
-                                },
+                                delta,
                                 finish_reason: None,
                             }],
                             usage: None,
@@ -550,6 +607,42 @@ async fn chat_completions(
                     }
                     Ok(Some(EngineEvent::Done)) | Ok(None) | Err(_) => break,
                 }
+            }
+
+            // Flush whatever the thinking filter still holds (boundary
+            // holdback tail or an unclosed think block).
+            let flush = thinking_filter.finish();
+            let flush_delta = match &flush {
+                crate::thinking::Delta::Reasoning(r) if r.is_empty() => None,
+                crate::thinking::Delta::Content(c) if c.is_empty() => None,
+                crate::thinking::Delta::Reasoning(r) => Some(ChunkDelta {
+                    role: None,
+                    content: None,
+                    reasoning_content: Some(r.clone()),
+                    tool_calls: None,
+                }),
+                crate::thinking::Delta::Content(c) => Some(ChunkDelta {
+                    role: None,
+                    content: Some(c.clone()),
+                    reasoning_content: None,
+                    tool_calls: None,
+                }),
+            };
+            if let Some(delta) = flush_delta {
+                let chunk = ChatCompletionChunk {
+                    id: id_clone.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created: 0,
+                    model: model_name.clone(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta,
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                };
+                let data = serde_json::to_string(&chunk).unwrap();
+                let _ = tx.send(Ok(Event::default().data(data))).await;
             }
 
             metrics::counter!("tempura_tokens_generated").increment(token_count);
@@ -648,9 +741,10 @@ async fn chat_completions(
                 .record(start.elapsed().as_secs_f64());
 
             let full_text = tokenizer
-                .decode(&generated)
+                .decode_keep_special(&generated)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let (text, mut finish_reason) = check_stop_sequences(&full_text, &stop_sequences);
+            let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
+            let (text, mut finish_reason) = check_stop_sequences(&body, &stop_sequences);
             if finish_reason == "length"
                 && (generated.len() as u32) < req.max_tokens
                 && eos_token.is_some_and(|e| generated.last() == Some(&e))
@@ -662,12 +756,17 @@ async fn chat_completions(
                 if !tools.is_empty()
                     && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
                 {
-                    let parser = tempura_engine::tool_call::ToolCallParser::new(tools);
+                    let parser =
+                        tempura_engine::tool_call::ToolCallParser::for_template(
+                            tools,
+                            tokenizer.chat_template().source(),
+                        );
                     if let Some(tool_calls) = parser.parse(text) {
                         (
                             ChatMessage {
                                 role: "assistant".to_string(),
                                 content: None,
+                                reasoning_content: reasoning.clone(),
                                 tool_calls: Some(tool_calls),
                                 tool_call_id: None,
                             },
@@ -678,6 +777,7 @@ async fn chat_completions(
                             ChatMessage {
                                 role: "assistant".to_string(),
                                 content: Some(text.to_string()),
+                                reasoning_content: reasoning.clone(),
                                 tool_calls: None,
                                 tool_call_id: None,
                             },
@@ -689,6 +789,7 @@ async fn chat_completions(
                         ChatMessage {
                             role: "assistant".to_string(),
                             content: Some(text.to_string()),
+                            reasoning_content: reasoning.clone(),
                             tool_calls: None,
                             tool_call_id: None,
                         },
@@ -700,6 +801,7 @@ async fn chat_completions(
                     ChatMessage {
                         role: "assistant".to_string(),
                         content: Some(text.to_string()),
+                        reasoning_content: reasoning.clone(),
                         tool_calls: None,
                         tool_call_id: None,
                     },
@@ -787,9 +889,10 @@ async fn chat_completions(
                 };
 
                 let full_text = tokenizer
-                    .decode(&generated)
+                    .decode_keep_special(&generated)
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let (text, mut finish_reason) = check_stop_sequences(&full_text, &stop_sequences);
+                let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
+                let (text, mut finish_reason) = check_stop_sequences(&body, &stop_sequences);
                 if finish_reason == "length"
                     && (generated.len() as u32) < req.max_tokens
                     && eos_token.is_some_and(|e| generated.last() == Some(&e))
@@ -823,12 +926,17 @@ async fn chat_completions(
                 let (msg, fr) = if let Some(ref tools) = req.tools {
                     if !tools.is_empty() && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
                     {
-                        let parser = tempura_engine::tool_call::ToolCallParser::new(tools);
+                        let parser =
+                            tempura_engine::tool_call::ToolCallParser::for_template(
+                                tools,
+                                tokenizer.chat_template().source(),
+                            );
                         if let Some(tool_calls) = parser.parse(text) {
                             (
                                 ChatMessage {
                                     role: "assistant".to_string(),
                                     content: None,
+                                    reasoning_content: reasoning.clone(),
                                     tool_calls: Some(tool_calls),
                                     tool_call_id: None,
                                 },
@@ -839,6 +947,7 @@ async fn chat_completions(
                                 ChatMessage {
                                     role: "assistant".to_string(),
                                     content: Some(text.to_string()),
+                                    reasoning_content: reasoning.clone(),
                                     tool_calls: None,
                                     tool_call_id: None,
                                 },
@@ -850,6 +959,7 @@ async fn chat_completions(
                             ChatMessage {
                                 role: "assistant".to_string(),
                                 content: Some(text.to_string()),
+                                reasoning_content: reasoning.clone(),
                                 tool_calls: None,
                                 tool_call_id: None,
                             },
@@ -861,6 +971,7 @@ async fn chat_completions(
                         ChatMessage {
                             role: "assistant".to_string(),
                             content: Some(text.to_string()),
+                            reasoning_content: reasoning.clone(),
                             tool_calls: None,
                             tool_call_id: None,
                         },
@@ -907,7 +1018,7 @@ async fn chat_completions(
 async fn completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
-) -> Result<Json<CompletionResponse>, (StatusCode, String)> {
+) -> Result<axum::response::Response, (StatusCode, String)> {
     let tokenizer = state.tokenizer.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "No tokenizer loaded".into(),
@@ -923,6 +1034,26 @@ async fn completions(
     let token_ids = tokenizer
         .encode(&req.prompt)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    #[cfg(feature = "nixl")]
+    if let Some(pd) = state.pd.as_ref() {
+        let params = SamplingParams {
+            temperature: req.temperature,
+            top_k: req.top_k.unwrap_or(50),
+            top_p: req.top_p.unwrap_or(1.0),
+            min_p: req.min_p.unwrap_or(0.0),
+            typical_p: req.typical_p.unwrap_or(1.0),
+            repeat_penalty: req.repeat_penalty.unwrap_or(1.0),
+            penalty_last_n: req.penalty_last_n.unwrap_or(64),
+            presence_penalty: req.presence_penalty.unwrap_or(0.0),
+            frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+        };
+        return match crate::pd::completions_pd(&state, pd, req, token_ids, params).await {
+            Ok(crate::pd::PdCompletion::Json(json)) => Ok(json.into_response()),
+            Ok(crate::pd::PdCompletion::Stream(resp)) => Ok(resp),
+            Err(e) => Err(e),
+        };
+    }
 
     let params = SamplingParams {
         temperature: req.temperature,
@@ -1056,7 +1187,8 @@ async fn completions(
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
         },
-    }))
+    })
+    .into_response())
 }
 
 async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
@@ -1394,6 +1526,7 @@ async fn responses(
         messages.push(tempura_engine::ChatMessageInput {
             role: "system".to_string(),
             content: instructions.clone(),
+        ..Default::default()
         });
     }
 
@@ -1402,6 +1535,7 @@ async fn responses(
             messages.push(tempura_engine::ChatMessageInput {
                 role: "user".to_string(),
                 content: text.clone(),
+            ..Default::default()
             });
         }
         ResponsesInput::Messages(msgs) => {
@@ -1409,6 +1543,7 @@ async fn responses(
                 messages.push(tempura_engine::ChatMessageInput {
                     role: m.role.clone(),
                     content: m.content.clone(),
+                ..Default::default()
                 });
             }
         }
@@ -1613,7 +1748,10 @@ fn build_sampler_chain(
     chain
 }
 
-fn check_stop_sequences<'a>(text: &'a str, stop_sequences: &[String]) -> (&'a str, &'static str) {
+pub(crate) fn check_stop_sequences<'a>(
+    text: &'a str,
+    stop_sequences: &[String],
+) -> (&'a str, &'static str) {
     for seq in stop_sequences {
         if let Some(pos) = text.find(seq.as_str()) {
             return (&text[..pos], "stop");
@@ -1804,6 +1942,8 @@ mod tests {
             request_timeout: std::time::Duration::from_secs(300),
             api_key: None,
             engine_tx: std::sync::Arc::new(engine_tx),
+            #[cfg(feature = "nixl")]
+            pd: None,
         }
     }
 
@@ -1903,6 +2043,8 @@ mod tests {
             request_timeout: std::time::Duration::from_secs(300),
             api_key: None,
             engine_tx: std::sync::Arc::new(engine_tx2),
+            #[cfg(feature = "nixl")]
+            pd: None,
         };
 
         // First request acquires the only slot

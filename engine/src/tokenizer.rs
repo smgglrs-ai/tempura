@@ -40,6 +40,18 @@ impl StringOrToken {
     }
 }
 
+/// Qwen4 (GGUF arch `qwen4exp`/`qwen4`) chat template, verbatim from
+/// Qwen/Qwen4-35B-A3B `tokenizer-compat/chat_template.jinja` (commit
+/// 849378c, 2026-12-04). The GGUF conversions ship no
+/// `tokenizer.chat_template` key, so this is the arch-keyed fallback.
+/// Semantics: always emits a `Reasoning effort is set to {effort}.`
+/// system preamble, renders assistant turns as an im_start/assistant block
+/// wrapping a think block (reasoning) followed by content, and the
+/// generation prompt opens the think block (closing it immediately when
+/// effort=off). Rendering is oracle-pinned to transformers'
+/// apply_chat_template by `test_qwen4_template_golden`.
+const QWEN4_TEMPLATE: &str = include_str!("templates/qwen4.jinja");
+
 const CHATML_TEMPLATE: &str = "\
 {%- for message in messages %}\
 <|im_start|>{{ message.role }}\n\
@@ -61,6 +73,7 @@ const CHATML_TEMPLATE_PLAIN: &str = "\
 
 pub struct ChatTemplate {
     inner: hf_chat_template::ChatTemplate,
+    source: String,
 }
 
 impl std::fmt::Debug for ChatTemplate {
@@ -76,20 +89,33 @@ impl ChatTemplate {
             eos_token: Some(hf_chat_template::TokenField::Str(eos_token)),
             ..Default::default()
         };
-        let inner = hf_chat_template::ChatTemplate::builder(&template)
+        let built = hf_chat_template::ChatTemplate::builder(&template)
             .special_tokens_from(&cfg)
-            .build()
-            .unwrap_or_else(|e| {
+            .build();
+        let (inner, source) = match built {
+            Ok(inner) => (inner, template),
+            Err(e) => {
                 eprintln!("[chat-template] GGUF template failed: {e}, falling back to ChatML");
-                hf_chat_template::ChatTemplate::from_str(CHATML_TEMPLATE).unwrap()
-            });
-        Self { inner }
+                (
+                    hf_chat_template::ChatTemplate::from_str(CHATML_TEMPLATE).unwrap(),
+                    CHATML_TEMPLATE.to_string(),
+                )
+            }
+        };
+        Self { inner, source }
     }
 
     pub fn chatml() -> Self {
         Self {
             inner: hf_chat_template::ChatTemplate::from_str(CHATML_TEMPLATE).unwrap(),
+            source: CHATML_TEMPLATE.to_string(),
         }
+    }
+
+    /// The raw Jinja source this template was built from (for downstream
+    /// format detection, e.g. the tool-call parser family).
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     pub fn apply(
@@ -97,28 +123,109 @@ impl ChatTemplate {
         messages: &[ChatMessageInput],
         add_generation_prompt: bool,
     ) -> Result<String, TokenizerError> {
-        let msgs: Vec<hf_chat_template::Message> = messages
-            .iter()
-            .map(|m| hf_chat_template::Message::new(&m.role, &m.content))
-            .collect();
+        self.apply_with_opts(messages, add_generation_prompt, &[], Some(true), None)
+    }
+
+    /// Full-control render: tool definitions, thinking toggles and extra
+    /// kwargs flow into the template context. `enable_thinking` /
+    /// `reasoning_effort` are only inserted into the context when `Some`
+    /// (templates like Qwen4's treat an absent `enable_thinking` as
+    /// "default effort", and reject conflicting combinations).
+    pub fn apply_with_opts(
+        &self,
+        messages: &[ChatMessageInput],
+        add_generation_prompt: bool,
+        tools: &[serde_json::Value],
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<String, TokenizerError> {
+        let msgs: Vec<hf_chat_template::Message> = messages.iter().map(map_message).collect();
         let mut input = hf_chat_template::RenderInput {
             messages: msgs,
             add_generation_prompt,
+            tools: tools.to_vec(),
             ..Default::default()
         };
-        input
-            .extra
-            .insert("enable_thinking".into(), serde_json::Value::Bool(true));
+        if let Some(et) = enable_thinking {
+            input
+                .extra
+                .insert("enable_thinking".into(), serde_json::Value::Bool(et));
+        }
+        if let Some(effort) = reasoning_effort {
+            input.extra.insert(
+                "reasoning_effort".into(),
+                serde_json::Value::String(effort.to_string()),
+            );
+        }
         self.inner
             .render(&input)
             .map_err(|e| TokenizerError::Template(e.to_string()))
     }
 }
 
-#[derive(Debug, Clone)]
+/// Map our message struct onto the crate's open message shape. OpenAI-style
+/// tool_calls carry `function.arguments` as a JSON *string*; Qwen4's template
+/// iterates `arguments | items` and raises on non-dict values, so parse the
+/// string into an object before rendering (round-trips through the parser on
+/// the way out).
+fn map_message(m: &ChatMessageInput) -> hf_chat_template::Message {
+    let mut msg = hf_chat_template::Message::new(&m.role, &m.content);
+    if let Some(tc) = &m.tool_calls {
+        let mapped: Vec<serde_json::Value> = tc
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|call| {
+                        let mut call = call.clone();
+                        if let Some(arguments) = call
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(|a| a.as_str())
+                        {
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(arguments).unwrap_or_default();
+                            if parsed.is_object() {
+                                call["function"]["arguments"] = parsed;
+                            }
+                        }
+                        call
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        msg.tool_calls = mapped;
+    }
+    if let Some(id) = &m.tool_call_id {
+        msg.extra.insert(
+            "tool_call_id".into(),
+            serde_json::Value::String(id.clone()),
+        );
+    }
+    if let Some(reasoning) = &m.reasoning_content {
+        msg.extra.insert(
+            "reasoning_content".into(),
+            serde_json::Value::String(reasoning.clone()),
+        );
+    }
+    msg
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ChatMessageInput {
     pub role: String,
     pub content: String,
+    /// OpenAI-style tool_calls payload (JSON array of
+    /// `{id, type, function: {name, arguments}}`), rendered by templates
+    /// that support them (Qwen4, Hermes).
+    #[serde(default)]
+    pub tool_calls: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    /// Prior-turn assistant reasoning (Qwen reasoning_content), re-rendered
+    /// inside the template's think block for multi-turn fidelity.
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 pub struct Tokenizer {
@@ -345,6 +452,14 @@ impl Tokenizer {
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_u32());
 
+        let arch = metadata
+            .get("general.architecture")
+            .and_then(|v| match v {
+                GgufValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+
         // BOS prepending: honour the explicit GGUF flag; when it is absent,
         // default per architecture the way llama.cpp does (llama.cpp's
         // LLM_ARCH defaults). Llama-3.1 HF GGUFs ship bos_token_id without
@@ -354,13 +469,6 @@ impl Tokenizer {
         let add_bos = match metadata.get("tokenizer.ggml.add_bos_token") {
             Some(GgufValue::Bool(b)) => *b,
             _ => {
-                let arch = metadata
-                    .get("general.architecture")
-                    .and_then(|v| match v {
-                        GgufValue::String(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .unwrap_or("");
                 matches!(
                     arch,
                     "llama" | "mistral" | "gemma" | "gemma2" | "gemma3" | "gemma4"
@@ -383,7 +491,9 @@ impl Tokenizer {
         });
 
         let template_str = gguf_template.unwrap_or_else(|| {
-            if is_thinking {
+            if matches!(arch, "qwen4exp" | "qwen4") {
+                QWEN4_TEMPLATE.to_string()
+            } else if is_thinking {
                 CHATML_TEMPLATE.to_string()
             } else {
                 CHATML_TEMPLATE_PLAIN.to_string()
@@ -456,6 +566,20 @@ impl Tokenizer {
             .map_err(|e| TokenizerError::Decode(e.to_string()))
     }
 
+    /// Decode keeping special tokens as text. The chat path needs this to
+    /// see think-block boundary tags, which are special tokens that the
+    /// skipping decoder erases.
+    pub fn decode_keep_special(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        if let Some(spm) = &self.spm {
+            return Ok(spm.decode(ids));
+        }
+        self.inner
+            .as_ref()
+            .expect("tokenizer has neither HF inner nor SPM model")
+            .decode(ids, false)
+            .map_err(|e| TokenizerError::Decode(e.to_string()))
+    }
+
     pub fn eos_token_id(&self) -> Option<u32> {
         self.eos_token_id
     }
@@ -492,6 +616,24 @@ impl Tokenizer {
     ) -> Result<String, TokenizerError> {
         self.chat_template.apply(messages, add_generation_prompt)
     }
+
+    /// Full-control render (see [`ChatTemplate::apply_with_opts`]).
+    pub fn apply_chat_template_with_opts(
+        &self,
+        messages: &[ChatMessageInput],
+        add_generation_prompt: bool,
+        tools: &[serde_json::Value],
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<String, TokenizerError> {
+        self.chat_template.apply_with_opts(
+            messages,
+            add_generation_prompt,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -504,6 +646,7 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "Hello".to_string(),
+        ..Default::default()
         }];
         let result = tmpl.apply(&messages, true).unwrap();
         assert!(result.contains("<|im_start|>user"));
@@ -518,18 +661,22 @@ mod tests {
             ChatMessageInput {
                 role: "system".to_string(),
                 content: "You are helpful.".to_string(),
+            ..Default::default()
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "Hi".to_string(),
+            ..Default::default()
             },
             ChatMessageInput {
                 role: "assistant".to_string(),
                 content: "Hello!".to_string(),
+            ..Default::default()
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "How are you?".to_string(),
+            ..Default::default()
             },
         ];
         let result = tmpl.apply(&messages, true).unwrap();
@@ -545,6 +692,7 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "Hello".to_string(),
+        ..Default::default()
         }];
         let result = tmpl.apply(&messages, false).unwrap();
         assert!(!result.ends_with("<|im_start|>assistant\n"));
@@ -579,10 +727,12 @@ mod tests {
             ChatMessageInput {
                 role: "system".to_string(),
                 content: "Be concise.".to_string(),
+            ..Default::default()
             },
             ChatMessageInput {
                 role: "user".to_string(),
                 content: "Hello".to_string(),
+            ..Default::default()
             },
         ];
         let result = tmpl.apply(&messages, true).unwrap();
@@ -602,6 +752,7 @@ mod tests {
         let messages = vec![ChatMessageInput {
             role: "user".to_string(),
             content: "test".to_string(),
+        ..Default::default()
         }];
         let result = tmpl.apply(&messages, false).unwrap();
         assert_eq!(result, "<s>test</s>");
@@ -667,5 +818,178 @@ mod tests {
         );
         let result = Tokenizer::from_gguf_metadata(&metadata);
         assert!(result.is_err());
+    }
+
+    fn qwen4_template() -> ChatTemplate {
+        ChatTemplate::new(
+            QWEN4_TEMPLATE.to_string(),
+            String::new(),
+            "<|im_end|>".to_string(),
+        )
+    }
+
+    fn msg(role: &str, content: &str) -> ChatMessageInput {
+        ChatMessageInput {
+            role: role.to_string(),
+            content: content.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Oracle-pinned rendering: every case in the golden fixture was
+    /// produced by transformers' apply_chat_template on fishtank with the
+    /// same template bytes (scripts/gen-qwen4-golden.py).
+    #[test]
+    fn test_qwen4_template_golden() {
+        #[derive(serde::Deserialize)]
+        struct GoldenCase {
+            name: String,
+            messages: Vec<ChatMessageInput>,
+            kwargs: serde_json::Value,
+            expected: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Golden {
+            cases: Vec<GoldenCase>,
+        }
+        let golden: Golden =
+            serde_json::from_str(include_str!("templates/qwen4_golden.json")).unwrap();
+        assert!(!golden.cases.is_empty());
+
+        let tmpl = qwen4_template();
+        for case in &golden.cases {
+            let add_gen = case
+                .kwargs
+                .get("add_generation_prompt")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let tools: Vec<serde_json::Value> = case
+                .kwargs
+                .get("tools")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let enable_thinking = case
+                .kwargs
+                .get("enable_thinking")
+                .and_then(|v| v.as_bool());
+            let reasoning_effort = case
+                .kwargs
+                .get("reasoning_effort")
+                .and_then(|v| v.as_str());
+
+            let rendered = tmpl
+                .apply_with_opts(
+                    &case.messages,
+                    add_gen,
+                    &tools,
+                    enable_thinking,
+                    reasoning_effort,
+                )
+                .unwrap_or_else(|e| panic!("case {}: render failed: {e}", case.name));
+            assert_eq!(
+                rendered, case.expected,
+                "case {} diverged from the transformers oracle",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_qwen4_template_basic_shape() {
+        let tmpl = qwen4_template();
+        let rendered = tmpl
+            .apply_with_opts(&[msg("user", "Hello")], true, &[], None, None)
+            .unwrap();
+        assert!(rendered.contains("Reasoning effort is set to high."));
+        assert!(rendered.contains("<|im_start|>user\nHello<|im_end|>"));
+        // thinking on: the generation prompt leaves the think block OPEN
+        assert!(rendered.ends_with(concat!("assistant\n<", "think", ">")));
+        // no-think: the generation prompt closes the block immediately
+        let off = tmpl
+            .apply_with_opts(&[msg("user", "Hello")], true, &[], Some(false), None)
+            .unwrap();
+        assert!(off.contains("Reasoning effort is set to off."));
+        assert!(off.ends_with(concat!("<", "think", ">", "</", "think", ">")));
+    }
+
+    #[test]
+    fn test_qwen4_template_tool_calls_string_arguments() {
+        // The server path carries OpenAI-style arguments as a JSON string;
+        // map_message must parse it to a dict (the template raises on
+        // strings). The rendered result must equal the dict form.
+        let dict_form = serde_json::json!([{
+            "id": "call_0",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": {"location": "Paris"}}
+        }]);
+        let string_form = serde_json::json!([{
+            "id": "call_0",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": "{\"location\": \"Paris\"}"}
+        }]);
+        let tmpl = qwen4_template();
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get current weather for a location",
+                "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}
+            }
+        })];
+        let with_dict = ChatMessageInput {
+            tool_calls: Some(dict_form),
+            ..msg("assistant", "")
+        };
+        let with_string = ChatMessageInput {
+            tool_calls: Some(string_form),
+            ..msg("assistant", "")
+        };
+        let a = tmpl
+            .apply_with_opts(
+                &[msg("user", "weather?"), with_dict.clone()],
+                true,
+                &tools,
+                None,
+                None,
+            )
+            .unwrap();
+        let b = tmpl
+            .apply_with_opts(
+                &[msg("user", "weather?"), with_string],
+                true,
+                &tools,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(a, b);
+        assert!(a.contains("<function=get_weather>"));
+        assert!(a.contains("<parameter=location>\nParis\n</parameter>"));
+    }
+
+    #[test]
+    fn test_from_gguf_metadata_qwen4_arch_fallback() {
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            GgufValue::Array(vec![
+                GgufValue::String("hello".to_string()),
+                GgufValue::String("<|im_end|>".to_string()),
+            ]),
+        );
+        metadata.insert("tokenizer.ggml.eos_token_id".to_string(), GgufValue::U32(1));
+        metadata.insert(
+            "general.architecture".to_string(),
+            GgufValue::String("qwen4exp".to_string()),
+        );
+        let tok = Tokenizer::from_gguf_metadata(&metadata).unwrap();
+        assert!(tok.chat_template().source().contains("Reasoning effort is set to"));
+        // non-qwen4 archs keep the ChatML fallback
+        metadata.insert(
+            "general.architecture".to_string(),
+            GgufValue::String("llama".to_string()),
+        );
+        let tok = Tokenizer::from_gguf_metadata(&metadata).unwrap();
+        assert!(!tok.chat_template().source().contains("Reasoning effort is set to"));
     }
 }

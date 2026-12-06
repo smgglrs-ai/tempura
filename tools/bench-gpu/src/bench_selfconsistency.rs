@@ -140,6 +140,7 @@ fn run_side(
                     &[ChatMessageInput {
                         role: "user".to_string(),
                         content: p.prompt.clone(),
+                    ..Default::default()
                     }],
                     true,
                 )

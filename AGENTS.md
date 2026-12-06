@@ -145,7 +145,59 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     TQ1_0/TQ2_0/I2S + PrismML Q1_0/Q2_0 custom ternary (see below).
   - `speculative.rs` (target+draft), `multi_token.rs` (Medusa heads),
     `disaggregated.rs` (`PrefillWorker`/`DecodeWorker` traits +
-    `SessionTransfer`), `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
+    `SessionTransfer`), `net_transfer.rs` (p24 network KV transfer:
+    page-granular SessionTransfer protocol, out-of-order `PageAssembler`,
+    loopback endpoint — always compiled; PAGED path (2026-12-04):
+    `paged_to_pages`/`PagedPageAssembler`/`PagedSessionReceiver` ship a
+    PagedKvCache session's logical blocks and hydrate them into a fresh
+    PagedKvCache with the BLOCK TABLE as the out-of-order absorption
+    point — conservation `allocator.in_use() == arrived_pages`,
+    e2e-token-identical to the monolithic path; MULTI-SESSION (2026-12-05,
+    round 7): the SessionHeader carries a `session_id` (52-byte wire
+    prefix) and `MultiSessionAssembler<A>` routes ONE shared arrival
+    stream (one sender, sessions flushed back-to-back, SeqTracker-gated
+    order) into per-session assemblers — generic over a `SessionPageSink`
+    trait so the contiguous and paged twins share the routing),
+    `nixl_backend.rs` (feature
+    `nixl`: the NIXL/UCX byte-mover over `vendor/nixl-sys`; semantics
+    live in net_transfer.rs above it — incl. `SeqTracker`, the round-6
+    multi-flush sequencing/dedup tracker; the byte-mover's arena is
+    DOUBLE-BUFFERED `[slot0|slot1|ack word]`, flushes are seq-numbered,
+    and the sender blocks on the ack word (remote NIXL Read) before
+    reusing a slot — back-to-back flushes are safe, one sender per
+    receiver; the arena size is ADAPTIVE (round 9): a receiver built
+    with a model config derives its slots from the model's worst-case
+    session (`net_transfer::session_stream_bytes` at max_seq_len, exact
+    header+framing+payload arithmetic, Kani-verified), floored at
+    64 MiB, capped at TEMPURA_NIXL_ARENA_MAX_MB (default 1 GiB);
+    TEMPURA_NIXL_ARENA_MB still pins outright; `KvCache::to_transfer`
+    up-converts
+    f16/compressed storage losslessly — the GGUF serving path is f16 KV.
+    FAST PATH (round 14): the wire codec is ONE bulk byte copy on LE
+    hosts (bit-identical to the per-element LE codec by construction;
+    index-loop arms kept for BE + Kani), and the DRAM sender accumulates
+    the framed stream DIRECTLY inside one geometrically-grown registered
+    staging buffer (registration once per growth, not per flush; the
+    sender poll loops back off adaptively from 50 µs) — e2e DRAM
+    transfer 0.5-1.6 → 1.8-2.4 GB/s, 1 MiB flush 2.5 → 0.7 ms.
+    VRAM PATH (round 10, feature `nixl-vram` = nixl + cuda-core):
+    `VramBuffer` (a cuda-core DeviceBuffer registered as MemType::Vram)
+    + `NixlSender::new_with_staging(.., StagingMem::Vram)` — the sender
+    stages each flush's stream in GPU memory and the NIXL Write moves it
+    device→host through UCX-CUDA into the UNCHANGED DRAM arena (receiver,
+    ack word, SeqTracker untouched); needs a UCX built WITH CUDA
+    (fishtank: ~/.local/ucx-cuda 1.23.0 + ~/.local/nixl-cuda; the DRAM
+    prefixes ~/.local/{nixl,ucx} stay the defaults for every other
+    gate); gate `scripts/pd-vram-transfer.sh`, bit-exact); REVERSE
+    DIRECTION (round 11): `NixlReceiver::new_vram(..)` places the
+    arrival arena in GPU memory (announced MemType::Vram) with the ack
+    word in a SEPARATE DRAM registration — the MdExchange announcement
+    carries arena addr/len/mem-type + ack addr (wire v2, legacy decode)
+    and a DRAM sender Writes host→device through UCX-CUDA; the receiver
+    parses each notified slot after a D2H copy (cuda-core — the v1
+    limit; zero-copy device-resident parsing is the follow-up); the
+    same gate runs VRAM→DRAM, DRAM→VRAM, VRAM→VRAM, all bit-exact),
+    `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),
     `tokenizer.rs` (HF tokenizers + GGUF-metadata extraction + chat
     templates), `trace.rs`/`trace_diff.rs` (first-class traces),
@@ -179,6 +231,64 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   API-key auth (`--api-key` / `TEMPURA_API_KEY`), per-request timeouts,
   graceful shutdown. Inference runs on a dedicated engine thread
   (`engine_task.rs`, mpsc-fed) with 512-token chunked prefill;
+  PD COORDINATOR MODE (2026-12-04 round 5b, hardened 2026-12-05 round 7,
+  feature `nixl`):
+  `--pd-role prefill|decode` + `--pd-peer` (+ `--pd-sidecar` on decode)
+  runs the server as a disaggregated worker — the client talks to the
+  DECODE-role server's /v1/completions AND /v1/chat/completions
+  (non-streaming + SSE streaming, n=1, greedy or seeded sampling, CPU
+  only); decode triggers the prefill worker over the internal
+  /tempura/v1/pd/prefill route and hydrates the session KV over
+  NIXL/UCX (`server/src/pd.rs`). ROUND 7: MULTI-SESSION — up to
+  PD_MAX_SESSIONS=8 concurrent clients (503 past the cap), each request
+  pairing with one prefill handoff keyed by a session id on the wire;
+  the decode role runs a persistent hydrator thread owning the ONE
+  NixlReceiver (its MdExchange::Tcp sidecar serves metadata exactly
+  once), the prefill role serializes handoffs through its single
+  persistent NixlSender; the PAGED transfer path (prefill stages into a
+  PagedKvCache, hydrate via MultiSessionAssembler<PagedPageAssembler>,
+  decode materializes PagedSession::into_transfer — paged-resident
+  decode is the recorded follow-up); streaming emits prefix-delta chunks
+  so the concatenated stream equals the non-streaming text exactly
+  (gate `scripts/pd-server-equivalence.sh`: single + N-concurrent +
+  streaming + chat parity vs the monolithic server; QUALITY gate
+  `scripts/pd-quality.sh` — round 8: teacher-forced wikitext-2 ppl where
+  every chunk's KV crosses the wire between prefill and scoring,
+  gemma-3-1b/qwen3-0.6B, all four arms loopback/paged/nixl/nixlpaged
+  BIT-EXACT vs the monolithic nll, 0 NaN). Default (no
+  flags) = monolithic. PERFORMANCE benches (round 12, measured story
+  in docs/status UPDATE 12): `scripts/pd-bench.sh
+  local|vram|crosshost` (KV-transfer bandwidth via
+  `engine/examples/nixl_bench.rs`: framing/flush/e2e GB/s per stream
+  size, DRAM + all three VRAM shapes + laptop→fishtank over the LAN),
+  `scripts/pd-bench-serving.sh` (mono-vs-PD TTFT/decode via tools/
+  bench — NOTE its synthetic prompt under-tokenizes on SPM/BPE) and
+  `scripts/pd-bench-ttft.sh` (token-calibrated TTFT A/B + prefill-
+  route decomposition). ROUND 13 (server polish): the hydration
+  timeout is DERIVED per request (120 s floor + 250 ms/token
+  prefill allowance + the KV wire time at a conservative 8 MiB/s
+  floor; `--pd-hydration-timeout <secs>` pins it) — the round-12
+  hard limit (prefill > 120 s failed where mono succeeded) is
+  GONE, gated by `scripts/pd-timeout-regression.sh` (the
+  ≥2000-token prompt SUCCEEDS and matches mono; a tiny pinned
+  budget fails FAST with the knob named via the transfer-floor
+  check, and a budget a small prompt outlasts times out at the
+  waiter with the knob named); PER-SESSION ERROR ISOLATION in the
+  hydrator (a corrupt flush/rejected page fails only its session —
+  attributable because framing is header-first and the receiver
+  delivers a corrupt flush's pre-corruption events; infra-level
+  backend errors stay global); POISONED-SENDER DETECTION (a failed
+  ship drops the sender and later triggers fail fast with the
+  restart instruction — a real reconnect needs seq-reset
+  coordination, recorded open); `--pd-vram-arena` (feature
+  `nixl-vram`, forwarded through server+cli) puts the decode
+  role's arrival arena in GPU memory, gated by
+  `scripts/pd-server-equivalence-vram.sh` (the CUDA-prefix
+  variant of the equivalence suite). Paged-resident decode is
+  STILL OPEN: the CPU QUANTIZED forward has no paged-cache arm
+  (only the f32 path reads `session.paged_cache`), so
+  `PagedSession::into_transfer`'s contiguous materialization
+  stays.
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.
 
@@ -189,7 +299,7 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   (`system_fingerprint`, `owned_by`, OTel `service.name`) are `tempura`.
 
 - **verus-verified/** (standalone, own `rust-toolchain.toml`, stable 1.96.0) —
-  deductive proofs for ALL inputs. 83 modules, 622 proof functions. Re-declares
+  deductive proofs for ALL inputs. 84 modules, 640 proof functions. Re-declares
   critical structures in `verus!{}` blocks with specs; proves indexing safety,
   struct invariants, state machines, GQA mapping, causal masking, tensor
   parallel sharding, FP8/f16 encodings, BitNet TQ2/I2S packing roundtrips,
@@ -197,8 +307,12 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   `run-verus.sh`.
 
 - **tla/** — TLA+ specs checked with TLC: `BatchScheduler.tla` (KV slot
-  conservation, no double-schedule, no starvation liveness) and
-  `SpeculativeDecoding.tla`.
+  conservation, no double-schedule, no starvation liveness),
+  `SpeculativeDecoding.tla`, and `KvTransfer.tla` (the p24 network KV
+  transfer state machine: page conservation, no double-count, no early
+  hydration, fail→re-prefill fallback; liveness arm under
+  `KvTransferLiveness.cfg` — WF on ship-new/deliver-new/re-prefill,
+  TLC-checked clean 2026-12-05).
 
 - **tests-ggml/** — `gen_test_vectors.c` runs against real llama.cpp to
   produce reference binaries (Q4_0/Q4K/Q6K/IQ4XS/IQ4NL quantize/dequant/dot,
@@ -422,9 +536,14 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - Feature flags:
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
     `oxide-gemv`, `npu-intel`, `npu-qualcomm`, `openmp`
-  - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`
-  - server (lib): `cuda`, `cutile`, `otlp`, `openmp`
-  - cli: same four, forwarded to tempura-server (the `tempura` binary lives
+  - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
+    `nixl` (network KV transfer via vendored `vendor/nixl-sys` — needs a
+    local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04),
+    `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas)
+  - server (lib): `cuda`, `cutile`, `otlp`, `openmp`, `nixl` (PD
+    coordinator mode — enables tempura-engine/nixl), `nixl-vram`
+    (--pd-vram-arena: the decode role's arrival arena in GPU memory)
+  - cli: same six, forwarded to tempura-server (the `tempura` binary lives
     here — `cargo build -p tempura --features otlp` etc.)
 - NEVER RUN MULTIPLE INSTANCES AT THE SAME TIME. CHECK AVAILABLE MEMORY.
 - Update this file when adding crates/modules/capabilities — CLAUDE.md is a
@@ -494,7 +613,17 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       FIXED: the tempura-kernels Q5_K vec_dot qh layout bug (inflated
       every Q5K dot since translation; found by the ladder) and the
       loader now keeps all registry-covered quant types mmap-typed
-      (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32
+      (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32. CHAT
+      INTEGRATION (2026-12-07, branch qwen4-chat2, see docs/status):
+      the GGUF ships no tokenizer.chat_template — the HF
+      tokenizer-compat chat template (engine/src/templates/qwen4.jinja)
+      is the arch-keyed fallback, byte-exact vs the transformers
+      apply_chat_template oracle (golden test); the server streams
+      reasoning as reasoning_content (think-block filter, both SSE and
+      non-stream), renders+parses Qwen4-format tool calls
+      (Qwen4Parser), and accepts enable_thinking / reasoning_effort
+      passthrough; server smokes on the 35B GPU forward coherent and
+      raw-prompt-baseline-identical
   - 2026-12-04e (branch qwen4-gpu): **GPU STAGE 1** — every projection
       GEMM on the device through the `CutileGpuModel::qwen4_gpu_qmm`
       HOST BRIDGE (upload -> gemm_any_d2d_slot -> download; Q4Exec in
@@ -1286,7 +1415,7 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # the system toolchain; the repo's
                          # rust-toolchain.toml nightly-2026-04-03 is for
                          # cargo oxide only)
-./scripts/run-verus.sh   # 622 Verus proof functions, 83 modules
+./scripts/run-verus.sh   # 640 Verus proof functions, 84 modules
 cargo run -p tempura -- --help   # CLI: serve, pull, list, inspect
 cargo run -p tempura -- serve --model /path/to/model.gguf --port 8080
 ```
@@ -1367,7 +1496,7 @@ code:
 ```sh
 cargo test                            # unit + property tests (907 tests)
 cargo kani --package tempura-kernels  # Kani: bounded model checking (254 harnesses)
-./scripts/run-verus.sh               # Verus: deductive unbounded proofs (588 proof fns, 80 modules)
+./scripts/run-verus.sh               # Verus: deductive unbounded proofs (640 proof fns, 84 modules)
 ```
 
 Kani 0.67.0 runs in CI on every PR and push (`.github/workflows/kani.yml`).
@@ -1398,13 +1527,15 @@ math + rope), gemma4 (KV-slot indirection, per-slot head dims), deltanet
 host (round-robin GQA, conv1d history), cutile pool-path mirrors, heap
 sift primitives (topk fused sampler).
 
-**Verus:** 83 modules, 622 proof functions — indexing safety for all Kani
+**Verus:** 84 modules, 640 proof functions — indexing safety for all Kani
 harnesses that generalize (pure integer/bit), plus struct invariants, loop
 proofs, state machines, GPU kernel decomposition, GQA head mapping, tensor
 parallel sharding, causal masking, flash attention tiles, FP8/f16 encoding,
 BitNet TQ2/I2S packing, MXFP4 bounds, NVFP4 UE4M3 encode/decode + split
 layout, end-to-end pipeline composition, and
-weight shape validation.
+weight shape validation; `net_transfer.rs` (2026-12-05): PageAssembler
+conservation for ALL inputs over the linear-scan model (no-double-count
+pigeonhole, hydrated ⟺ complete, duplicates never increment).
 
 **Property tests:** float-specific harnesses (e.g. `head_dim_scale_never_zero_division`,
 `int8_dequant_bounded_error`, `q4k_dequant_value_bounded`) that require IEEE 754

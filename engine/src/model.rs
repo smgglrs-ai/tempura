@@ -663,7 +663,7 @@ pub struct TopLogprob {
     pub logprob: f32,
 }
 
-pub(crate) fn argmax(logits: &[f32]) -> u32 {
+pub fn argmax(logits: &[f32]) -> u32 {
     logits
         .iter()
         .enumerate()
