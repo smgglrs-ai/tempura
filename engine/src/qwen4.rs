@@ -683,6 +683,43 @@ pub(crate) fn qsa_pool_rows(
     out
 }
 
+/// Stage-B timing attribution (TEMPURA_Q4_QSA_TIMING=1): per-phase
+/// nanosecond totals across every QSA layer, printed every 100 layers.
+pub(crate) fn qsa_timing_add(tag: &str, ns: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const TAGS: [&str; 8] = [
+        "proj", "norm", "rope", "append", "idxhost", "select", "gather", "oproj",
+    ];
+    static TOTALS: [AtomicU64; 8] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let idx = TAGS.iter().position(|t| *t == tag).unwrap_or(7);
+    TOTALS[idx].fetch_add(ns, Ordering::Relaxed);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n % 100 == 99 {
+        let parts: Vec<String> = TAGS
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    "{}={:.2}ms",
+                    t,
+                    TOTALS[i].load(Ordering::Relaxed) as f64 / 1e6 / (n as f64 + 1.0)
+                )
+            })
+            .collect();
+        eprintln!("[qsa-timing] per-layer avg: {}", parts.join(" "));
+    }
+}
+
 /// PLE n-gram row indices for one token (llama.cpp
 /// llm_graph_input_qwen4exp_ple::set_input): mixed_n = xor of ctx[j] *
 /// multipliers[j], row = mixed % vocab[h] + offset[h].

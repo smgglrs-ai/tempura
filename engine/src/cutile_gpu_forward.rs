@@ -26703,6 +26703,20 @@ impl CutileGpuModel {
 
         // -- projections (m=1 GEMVs; q4_gemm_m1 D2D-copies every quant
         //    output into a path-owned buffer -- the clobbering rule) --
+        // TEMPURA_Q4_QSA_TIMING=1: per-phase attribution (each phase
+        // boundary syncs -- the numbers are upper bounds, the syncs
+        // distort the pipeline; use only to find the wall).
+        let timing = std::env::var("TEMPURA_Q4_QSA_TIMING").is_ok();
+        let t_start = std::time::Instant::now();
+        let mut t_prev = t_start;
+        let mut tick = |tag: &str| {
+            if timing {
+                let _ = stream.synchronize();
+                let now = std::time::Instant::now();
+                crate::qwen4::qsa_timing_add(tag, (now - t_prev).as_nanos() as u64);
+                t_prev = now;
+            }
+        };
         let qfull = self.q4_gemm_m1(
             rs,
             cur,
@@ -26739,6 +26753,7 @@ impl CutileGpuModel {
             SLOT_Q4_QSA_IQ,
         );
 
+        tick("proj");
         // -- per-head QK-norms (q from the strided fused [q|gate] row) --
         let norm = |nm: &str| -> Arc<Tensor<f32>> {
             rs.small
@@ -26764,6 +26779,7 @@ impl CutileGpuModel {
             .expect("qsa_sublayer_gpu: idx q norm");
         rs.qsa.ret_arc(k);
         rs.qsa.ret_arc(q_idx);
+        tick("norm");
 
         // -- table-driven partial IMROPE (the step table, all layers) --
         let pairs = cfg.rope_dim.unwrap_or(head_dim) / 2;
@@ -26783,6 +26799,7 @@ impl CutileGpuModel {
         rs.qsa.ret_arc(q_n);
         rs.qsa.ret_arc(k_n);
         rs.qsa.ret_arc(qi_n);
+        tick("rope");
 
         // -- k/v pool append (device mirror + the staging row) ---------
         let stage = rs.qsa_stage.borrow().clone().expect("qsa_sublayer_gpu: stage");
@@ -26832,6 +26849,7 @@ impl CutileGpuModel {
         }
         rs.qsa.ret_arc(k_r);
         rs.qsa.ret_arc(v);
+        tick("append");
 
         // -- host idx_raw/pooled maintenance (the exact CPU oracle;
         //    one small D2H -- the pooled row this step completes is
@@ -26887,6 +26905,8 @@ impl CutileGpuModel {
             slot.pooled_len = j + 1;
         }
 
+        tick("idxhost");
+
         // -- indexer pool scores + selection (host top-k, exact) -------
         let (pooled_arc, k_arc, v_arc) = {
             let sd = session.q4_qsa_dev.as_ref().unwrap();
@@ -26930,6 +26950,8 @@ impl CutileGpuModel {
         let cells_view =
             tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, cells.len());
 
+        tick("select");
+
         // -- selected-cells gather attention ---------------------------
         let attn_scale = 1.0 / (head_dim as f32).sqrt();
         let attn_out = rs
@@ -26949,6 +26971,7 @@ impl CutileGpuModel {
             )
             .expect("qsa_sublayer_gpu: gather attention");
         rs.qsa.ret_arc(q_r);
+        tick("gather");
 
         // -- sigmoid output gate + o_proj ------------------------------
         let attn_t = Arc::try_unwrap(attn_out).expect("qsa_sublayer_gpu: attn out reclaim");
@@ -26989,6 +27012,8 @@ impl CutileGpuModel {
             .expect("qsa_sublayer_gpu: block D2D failed");
         }
         rs.qsa.ret_arc(block_out);
+        tick("oproj");
+        let _ = t_start;
         self.q4_qsa_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(block_t)
