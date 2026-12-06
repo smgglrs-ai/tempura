@@ -596,8 +596,7 @@ fn qsa_select_cells(
     kpool: usize,
     top_pools: usize,
     rank: usize, // 0-based cell rank of the query (inclusive)
-) -> Vec<usize> {
-    let n_top = top_pools.min(n_visible);
+) -> Vec<usize> {    let n_top = top_pools.min(n_visible);
     // top-k over the visible pools (descending score; ties -> lower index,
     // matching partial_sort with data[a] > data[b])
     let mut order: Vec<usize> = (0..n_visible).collect();
@@ -670,6 +669,92 @@ fn ple_ctx(ple: &Qwen4Ple, tokens: &[u32], pos: usize) -> Vec<i64> {
     ctx
 }
 
+/// PLE n-gram row gather (host): extends the token history, hashes the
+/// ctx windows, and dequantizes the `n_heads` rows/token from the
+/// shared (mmap-only) table. Shared by the CPU forward and the
+/// device-resident GPU forward's host bridge.
+pub(crate) fn ple_gather(
+    qw: &QuantizedWeights,
+    ple: &Qwen4Ple,
+    q4state: &mut Qwen4State,
+    token_ids: &[u32],
+    p0: usize,
+) -> Vec<f32> {
+    let m = token_ids.len();
+    q4state.tokens.extend_from_slice(token_ids);
+    let row_elems = ple.n_heads * ple.head_dim;
+    let mut emb = vec![0.0f32; m * row_elems];
+    if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
+        use tempura_kernels::ggml::GgmlType;
+        let _ = GgmlType::F32;
+        let bs = dtype.block_size();
+        let tsz = dtype.type_size();
+        for t in 0..m {
+            let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
+            let rows = ple_row_indices(ple, &ctx);
+            for hh in 0..ple.n_heads {
+                let r = rows[hh] as usize;
+                let dst = (t * ple.n_heads + hh) * ple.head_dim;
+                let w = ple.head_dim;
+                if w % bs == 0 {
+                    // rows are block-aligned
+                    let off = r * (w / bs) * tsz;
+                    let nbytes = (w / bs) * tsz;
+                    if off + nbytes <= bytes.len() {
+                        let row = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                            dtype,
+                            &bytes[off..off + nbytes],
+                            w,
+                        );
+                        emb[dst..dst + w].copy_from_slice(&row);
+                    }
+                } else {
+                    // the table is quantized as ONE flat blob (ggml
+                    // quantizes the flattened tensor): a row may start
+                    // mid-block -- dequant the covering blocks, slice
+                    let (e0, e1) = (r * w, r * w + w);
+                    let b0 = e0 / bs;
+                    let b1 = e1.div_ceil(bs);
+                    let off = b0 * tsz;
+                    let nbytes = (b1 - b0) * tsz;
+                    let nelems = (b1 - b0) * bs;
+                    if off + nbytes <= bytes.len() {
+                        let deq = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                            dtype,
+                            &bytes[off..off + nbytes],
+                            nelems,
+                        );
+                        let skip = e0 - b0 * bs;
+                        emb[dst..dst + w].copy_from_slice(&deq[skip..skip + w]);
+                    }
+                }
+            }
+        }
+    } else if let Some(table) = qw.get_f32("model.per_layer_token_embd.weight") {
+        for t in 0..m {
+            let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
+            let rows = ple_row_indices(ple, &ctx);
+            for hh in 0..ple.n_heads {
+                let src = rows[hh] as usize * ple.head_dim;
+                let dst = (t * ple.n_heads + hh) * ple.head_dim;
+                if src + ple.head_dim <= table.len() {
+                    emb[dst..dst + ple.head_dim].copy_from_slice(&table[src..src + ple.head_dim]);
+                }
+            }
+        }
+    } else {
+        panic!("qwen4: PLE table missing");
+    }
+    // optional FP8 per-tensor scale
+    if let Some(scale) = qw.get_f32("model.per_layer_token_embd.scale") {
+        let s = scale[0];
+        for v in emb.iter_mut() {
+            *v *= s;
+        }
+    }
+    emb
+}
+
 /// The full Qwen4 CPU forward. Returns logits [m * vocab].
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 pub fn forward_qwen4(
@@ -696,6 +781,16 @@ pub fn forward_qwen4_on_gpu(
     session: &mut InferenceSession,
     token_ids: &[u32],
 ) -> Vec<f32> {
+    // Stage-3 device-resident decode: the layer loop stays on the
+    // device (HC kernels, GDN, grouped MoE); the QSA attention and PLE
+    // sublayers remain host-bridged inside it.
+    if token_ids.len() == 1 && gpu.q4_res_available() {
+        return gpu.forward_qwen4_res(qw, cfg, q4, session, token_ids);
+    }
+    // A host-bridged forward (prefill chunk, bisect arm) advances the
+    // CPU DeltaNet state -- flush the device copy first when it ran
+    // ahead (the decode steps owned it).
+    gpu.q4_flush_session_gdn(session);
     forward_qwen4_exec(
         &Q4Exec {
             gpu: Some(gpu),
@@ -751,78 +846,7 @@ fn forward_qwen4_exec(
     // -- PLE row gather (host-side hash, before the layer loop) ------------
     let mut ple_emb: Option<Vec<f32>> = None;
     if let Some(ple) = &q4.ple {
-        q4state.tokens.extend_from_slice(token_ids);
-        let row_elems = ple.n_heads * ple.head_dim;
-        let mut emb = vec![0.0f32; m * row_elems];
-        if let Some((dtype, bytes)) = qw.get_typed("model.per_layer_token_embd.weight") {
-            use tempura_kernels::ggml::GgmlType;
-            let _ = GgmlType::F32;
-            let bs = dtype.block_size();
-            let tsz = dtype.type_size();
-            for t in 0..m {
-                let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
-                let rows = ple_row_indices(ple, &ctx);
-                for hh in 0..ple.n_heads {
-                    let r = rows[hh] as usize;
-                    let dst = (t * ple.n_heads + hh) * ple.head_dim;
-                    let w = ple.head_dim;
-                    if w % bs == 0 {
-                        // rows are block-aligned
-                        let off = r * (w / bs) * tsz;
-                        let nbytes = (w / bs) * tsz;
-                        if off + nbytes <= bytes.len() {
-                            let row = tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                                dtype,
-                                &bytes[off..off + nbytes],
-                                w,
-                            );
-                            emb[dst..dst + w].copy_from_slice(&row);
-                        }
-                    } else {
-                        // the table is quantized as ONE flat blob (ggml
-                        // quantizes the flattened tensor): a row may start
-                        // mid-block -- dequant the covering blocks, slice
-                        let (e0, e1) = (r * w, r * w + w);
-                        let b0 = e0 / bs;
-                        let b1 = e1.div_ceil(bs);
-                        let off = b0 * tsz;
-                        let nbytes = (b1 - b0) * tsz;
-                        let nelems = (b1 - b0) * bs;
-                        if off + nbytes <= bytes.len() {
-                            let deq = tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                                dtype,
-                                &bytes[off..off + nbytes],
-                                nelems,
-                            );
-                            let skip = e0 - b0 * bs;
-                            emb[dst..dst + w].copy_from_slice(&deq[skip..skip + w]);
-                        }
-                    }
-                }
-            }
-        } else if let Some(table) = qw.get_f32("model.per_layer_token_embd.weight") {
-            for t in 0..m {
-                let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
-                let rows = ple_row_indices(ple, &ctx);
-                for hh in 0..ple.n_heads {
-                    let src = rows[hh] as usize * ple.head_dim;
-                    let dst = (t * ple.n_heads + hh) * ple.head_dim;
-                    if src + ple.head_dim <= table.len() {
-                        emb[dst..dst + ple.head_dim]
-                            .copy_from_slice(&table[src..src + ple.head_dim]);
-                    }
-                }
-            }
-        } else {
-            panic!("qwen4: PLE table missing");
-        }
-        // optional FP8 per-tensor scale
-        if let Some(scale) = qw.get_f32("model.per_layer_token_embd.scale") {
-            let s = scale[0];
-            for v in emb.iter_mut() {
-                *v *= s;
-            }
-        }
+        let emb = ple_gather(qw, ple, &mut q4state, token_ids, p0);
         if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump("ple_embd", &emb);
         }
@@ -967,6 +991,9 @@ fn forward_qwen4_exec(
     }
 
     session.qwen4_state = Some(q4state);
+    // The CPU DeltaNet state advanced: the per-session DEVICE GDN copy
+    // (if any) is now behind -- the next resident decode re-syncs.
+    session.q4_gdn_dev_stale = true;
     session.cache.advance(m);
     session.position += m;
     logits
@@ -975,7 +1002,7 @@ fn forward_qwen4_exec(
 /// QSA sparse-attention sublayer (build_layer_attn + build_qsa_sel +
 /// build_attn_qsa, single sequence, cache-order cells).
 #[allow(clippy::too_many_arguments)]
-fn qsa_sublayer(
+pub(crate) fn qsa_sublayer(
     exec: &Q4Exec,
     qw: &QuantizedWeights,
     cfg: &ModelConfig,
@@ -1193,7 +1220,7 @@ fn qsa_sublayer(
 
 /// MoE FFN with sigmoid-gated shared expert (build_layer_ffn: softmax
 /// gating, norm weights, llama.cpp clamps the weight sum to F16_MIN).
-fn moe_ffn(
+pub(crate) fn moe_ffn(
     exec: &Q4Exec,
     qw: &QuantizedWeights,
     cfg: &ModelConfig,
@@ -1201,8 +1228,7 @@ fn moe_ffn(
     input: &[f32],
     m: usize,
     out: &mut [f32],
-) {
-    let h = cfg.hidden_size;
+) {    let h = cfg.hidden_size;
     let prefix = format!("model.layers.{layer}");
     let n_experts = cfg.n_experts;
     let n_used = cfg.n_experts_used.max(1);
@@ -1443,7 +1469,7 @@ fn moe_ffn(
 /// broadcast-gated value, group norm + dilated depthwise conv, residual
 /// add over the hc streams.
 #[allow(clippy::too_many_arguments)]
-fn apply_ple(
+pub(crate) fn apply_ple(
     exec: &Q4Exec,
     qw: &QuantizedWeights,
     cfg: &ModelConfig,

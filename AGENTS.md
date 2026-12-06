@@ -582,6 +582,26 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
    read overwritten dispatch state = the torn-n crashes). Stress suite
    now runs with ZERO canary/re-arrival messages. See docs/status
    2026-12-05d.
+- 2026-12-05e (branch qwen4-gpu5): **STAGE 3, ROUND 1 — THE
+  DEVICE-RESIDENT DECODE** (forward_qwen4_res, m=1; the
+  hybrid-resident template): the hc residual stream stays on the
+  device through the layer loop (cutile_qwen4.rs HC kernels +
+  gdn_norm_z_sig, the GDN chain on cutile_deltanet, grouped MoE from
+  a device row, shared expert + head mixer + lm_head on device; the
+  GDN state is PER-SESSION — Qwen4SessionGdn in the session,
+  synced/flushed around host-bridged prefills so multi-client decode
+  stays correct). QSA + PLE stay host-bridged (the recorded stage-B
+  follow-ups = the remaining decode wall). TEMPURA_NO_Q4_RES=1
+  bisects. LOAD-BEARING LESSON: the kpar GEMV routes reuse an
+  internal output buffer across calls — any GEMV output retained
+  past the next GEMV must be D2D-copied into a path-owned buffer
+  (q4_gemm_m1 does this; per-site GEMV slots + exact-n handling for
+  the capacity-sized slot buffers). VALIDATED on the 35B: server
+  tg64 9.6 -> 17.9 tok/s (1.8x), forward 98 -> 52 ms/tick, coherent
+  greedy smoke byte-identical to the legacy arm; tiny-config ladder
+  (multi-step decode carry + prefill-after-decode flush) <= 1e-3;
+  32-chunk ppl gate see docs/status 2026-12-05e. Prefill unchanged
+  (the stage-1 bridge).
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/

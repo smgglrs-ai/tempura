@@ -14544,7 +14544,17 @@ mod tests {
         };
         cmp(&cpu_logits, &gpu_logits, "prefill");
 
-        // Decode continuation (m=1 GEMVs through the same bridge).
+        // Decode continuation (m=1): routes through the stage-3
+        // DEVICE-RESIDENT forward when eligible (every projection GEMM
+        // device-side, HC kernels, the GDN chain + session device
+        // state, grouped MoE or the bridged fallback).
+        let gpu_used_resident = wrapper
+            .gpu_model
+            .as_ref()
+            .map(|g| g.q4_res_call_count() > 0)
+            .unwrap_or(false);
+        eprintln!("[q4-gpu-test] resident decode path used: {gpu_used_resident}");
+
         let cpu_next = crate::qwen4::forward_qwen4(
             &qw_cpu,
             &cfg,
@@ -14554,6 +14564,60 @@ mod tests {
         );
         let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
         cmp(&cpu_next, &gpu_next, "decode");
+
+        // Multi-step decode: the session's device GDN state must carry
+        // across steps exactly like the CPU reference's DeltaNetState.
+        for tok in [7u32, 3, 9, 1] {
+            let cpu_step = crate::qwen4::forward_qwen4(
+                &qw_cpu,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                &mut s_cpu,
+                &[tok],
+            );
+            let gpu_step = wrapper.forward(&mut s_gpu, &[tok]);
+            let max_diff = cpu_step
+                .iter()
+                .zip(gpu_step.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= 1e-3,
+                "qwen4 GPU resident multi-step decode diverges: max diff {max_diff:.3e}"
+            );
+        }
+
+        // Prefill after decode (the flush path): a host-bridged m>1
+        // forward advances the CPU state -- the device GDN copy must be
+        // flushed in first and re-synced for the next decode.
+        let cpu_chunk = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[4, 4, 4, 4],
+        );
+        let gpu_chunk = wrapper.forward(&mut s_gpu, &[4, 4, 4, 4]);
+        cmp(&cpu_chunk, &gpu_chunk, "prefill-after-decode");
+        let cpu_next2 = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[5],
+        );
+        let gpu_next2 = wrapper.forward(&mut s_gpu, &[5]);
+        cmp(&cpu_next2, &gpu_next2, "decode-after-flush");
+        let resident_calls = wrapper
+            .gpu_model
+            .as_ref()
+            .map(|g| g.q4_res_call_count())
+            .unwrap_or(0);
+        eprintln!("[q4-gpu-test] resident decode steps: {resident_calls}");
+        assert!(
+            resident_calls >= 6,
+            "qwen4 resident path never ran (eligible tiny config)"
+        );
     }
 
     /// qwen4 tiny config with MoE-blob-eligible shapes: h=256 (Q4K
