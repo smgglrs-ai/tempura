@@ -26890,11 +26890,13 @@ impl CutileGpuModel {
             let slot = &sd.slots[gi];
             (slot.pooled.clone(), slot.k.clone(), slot.v.clone())
         };
-        let (scores_parent, scores_view) = rs
+        let scores_parent = rs
             .qsa
             .pool_scores(stream, &qi_r, &pooled_arc, n_visible, n_idx_h, idx_dim)
             .expect("qsa_sublayer_gpu: pool scores");
         rs.qsa.ret_arc(qi_r);
+        let scores_view =
+            tempura_kernels::cutile_qsa::CutileQsa::prefix_view(&scores_parent, n_visible);
         let scores = self.download_device_tensor(&scores_view);
         rs.qsa.ret_arc(scores_parent);
         let cells: Vec<i32> = crate::qwen4::qsa_select_cells(&scores, n_visible, kpool, top_pools, p0)
