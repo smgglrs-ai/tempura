@@ -122,15 +122,7 @@ impl ShippedPage {
     /// sender's staging path writes straight into the registered buffer,
     /// no per-page temporary).
     pub fn write_bytes_into(&self, out: &mut [u8]) {
-        debug_assert_eq!(out.len(), self.wire_len());
-        out[0..4].copy_from_slice(&self.id.layer.to_le_bytes());
-        out[4..8].copy_from_slice(&self.id.block.to_le_bytes());
-        out[8..12].copy_from_slice(&self.valid_tokens.to_le_bytes());
-        out[12..16].copy_from_slice(&(self.k.len() as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(self.v.len() as u32).to_le_bytes());
-        let kn = self.k.len() * 4;
-        copy_f32_le(&mut out[20..20 + kn], &self.k);
-        copy_f32_le(&mut out[20 + kn..], &self.v);
+        write_page_body(out, self.id, self.valid_tokens, &self.k, &self.v);
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -158,6 +150,68 @@ impl ShippedPage {
             v,
         })
     }
+}
+
+/// Serialize one page's 20-byte header + payloads into `out` (exactly
+/// `20 + (k.len() + v.len()) * 4` bytes). Shared by [`ShippedPage::
+/// write_bytes_into`] and [`write_page_frame`] so the owned and
+/// slice-based ship paths are byte-identical by construction.
+fn write_page_body(out: &mut [u8], id: PageId, valid_tokens: u32, k: &[f32], v: &[f32]) {
+    debug_assert_eq!(out.len(), 20 + (k.len() + v.len()) * 4);
+    write_page_head_words(&mut out[..20], id, valid_tokens, k.len(), v.len());
+    let kn = k.len() * 4;
+    copy_f32_le(&mut out[20..20 + kn], k);
+    copy_f32_le(&mut out[20 + kn..], v);
+}
+
+/// Stream bytes of one full page frame: 1 tag byte + the page body.
+pub fn page_frame_len(k_len: usize, v_len: usize) -> usize {
+    21 + (k_len + v_len) * 4
+}
+
+/// The tag + 20-byte page-header prefix of a page frame (the zero-copy
+/// flush stages ONLY this; the payloads ship as separate descriptors).
+pub const PAGE_HEAD_BYTES: usize = 21;
+
+/// Serialize just the tag + page header (exactly [`PAGE_HEAD_BYTES`]
+/// bytes) — the header words are the shared body writer's, so the wire
+/// layout is identical.
+pub fn write_page_frame_head(
+    dst: &mut [u8],
+    id: PageId,
+    valid_tokens: u32,
+    k_len: usize,
+    v_len: usize,
+) {
+    debug_assert_eq!(dst.len(), PAGE_HEAD_BYTES);
+    dst[0] = 0x00;
+    write_page_head_words(&mut dst[1..], id, valid_tokens, k_len, v_len);
+}
+
+/// The 20-byte page body header words (everything but the payloads).
+fn write_page_head_words(
+    out: &mut [u8],
+    id: PageId,
+    valid_tokens: u32,
+    k_len: usize,
+    v_len: usize,
+) {
+    debug_assert_eq!(out.len(), 20);
+    out[0..4].copy_from_slice(&id.layer.to_le_bytes());
+    out[4..8].copy_from_slice(&id.block.to_le_bytes());
+    out[8..12].copy_from_slice(&valid_tokens.to_le_bytes());
+    out[12..16].copy_from_slice(&(k_len as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&(v_len as u32).to_le_bytes());
+}
+
+/// Serialize one page frame (tag + body) into `dst` (exactly
+/// [`page_frame_len`] bytes) straight from borrowed payload slices —
+/// the zero-extra-pass ship path. Byte-identical to serializing the
+/// equivalent [`ShippedPage`] (the body writer is shared).
+pub fn write_page_frame(dst: &mut [u8], id: PageId, valid_tokens: u32, k: &[f32], v: &[f32]) {
+    debug_assert_eq!(dst.len(), page_frame_len(k.len(), v.len()));
+    dst[0] = 0x00;
+    write_page_body(&mut dst[1..], id, valid_tokens, k, v);
 }
 
 // -- bulk LE f32 codec ---------------------------------------------------
@@ -269,11 +323,66 @@ pub trait TransferEndpoint: Send {
     /// them (completion may still be in flight; see backend docs).
     fn send_pages(&mut self, pages: Vec<ShippedPage>) -> Result<(), TransferError>;
 
+    /// Ship ONE page from borrowed payload slices. Semantically identical
+    /// to `send_pages(vec![the equivalent page])` — the wire bytes are
+    /// byte-identical — but implementations that build a contiguous
+    /// framed stream (the NIXL DRAM sender) serialize straight from the
+    /// caller's memory with no intermediate owned page. The default
+    /// builds the owned page; efficient endpoints override this.
+    fn send_page(
+        &mut self,
+        id: PageId,
+        valid_tokens: u32,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), TransferError> {
+        self.send_pages(vec![ShippedPage {
+            id,
+            valid_tokens,
+            k: k.to_vec(),
+            v: v.to_vec(),
+        }])
+    }
+
     /// Announce the session header (exactly once, before its pages).
     fn send_header(&mut self, header: &SessionHeader) -> Result<(), TransferError>;
 
     /// Drain arrivals (non-blocking best effort; may return empty).
     fn poll(&mut self) -> Result<Vec<Arrived>, TransferError>;
+}
+
+/// Ship a contiguous session's KV as logical-block pages, slicing the
+/// transfer's arrays IN PLACE (no `Vec<ShippedPage>` intermediate — the
+/// round-15 zero-extra-pass ship path). Page boundaries, page order and
+/// frame bytes are IDENTICAL to `session_to_pages(..)` + `send_pages`:
+/// the same layer-major/block-minor iteration and the same
+/// last-block trimming, serialized by the shared [`write_page_frame`].
+pub fn send_transfer_pages<E: TransferEndpoint + ?Sized>(
+    tx: &mut E,
+    transfer: &crate::session::SessionTransfer,
+    block_size: usize,
+) -> Result<(), TransferError> {
+    let cache = &transfer.cache;
+    let stride = cache.num_kv_heads * cache.head_dim;
+    for layer in 0..cache.num_layers {
+        let k = &cache.k_data[layer];
+        let v = &cache.v_data[layer];
+        let blocks = cache.seq_len.div_ceil(block_size);
+        for b in 0..blocks {
+            let start = b * block_size * stride;
+            let end = ((b + 1) * block_size).min(cache.seq_len) * stride;
+            tx.send_page(
+                PageId {
+                    layer: layer as u32,
+                    block: b as u32,
+                },
+                ((end - start) / stride) as u32,
+                &k[start..end],
+                &v[start..end],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Split a session's cache into pages (block size from the header).
@@ -385,6 +494,14 @@ impl PageAssembler {
         self.duplicates
     }
 
+    /// Whether `id` is already stored (a read-only peek — the paged twin
+    /// uses it to hydrate from a page BEFORE handing ownership to
+    /// `insert`, killing the per-page payload clone; `insert` stays the
+    /// only mutator so the conservation proofs are untouched).
+    pub fn contains(&self, id: PageId) -> bool {
+        self.find(id).is_some()
+    }
+
     pub fn arrived_pages(&self) -> usize {
         self.pages.len()
     }
@@ -424,6 +541,22 @@ impl PageAssembler {
     /// Insert one arrived page. Rejects pages outside the announced shape
     /// (conservation: a foreign page can never complete a session).
     pub fn insert(&mut self, page: ShippedPage) -> Result<bool, TransferError> {
+        if !self.validate(&page)? {
+            self.duplicates += 1;
+            return Ok(false);
+        }
+        self.pages.push((page.id, page));
+        Ok(true)
+    }
+
+    /// Validate one page against the announced shape and dedup state
+    /// WITHOUT storing it: `Ok(true)` = new and well-formed (a following
+    /// `insert` will store it), `Ok(false)` = duplicate, `Err` =
+    /// foreign/malformed. The checks are exactly `insert`'s, factored out
+    /// so the paged twin can hydrate from a page BEFORE handing ownership
+    /// to `insert` (killing the per-page payload clone) while `insert`
+    /// stays the only mutator for the conservation proofs.
+    pub fn validate(&self, page: &ShippedPage) -> Result<bool, TransferError> {
         let bpl = self.header.blocks_per_layer();
         if page.id.layer >= self.header.num_layers || page.id.block >= bpl {
             return Err(TransferError::UnexpectedPage { id: page.id });
@@ -435,16 +568,7 @@ impl PageAssembler {
         if !last && (page.k.len() != expected_len || page.v.len() != expected_len) {
             return Err(TransferError::BadPage);
         }
-        match self.find(page.id) {
-            Some(_) => {
-                self.duplicates += 1;
-                Ok(false)
-            }
-            None => {
-                self.pages.push((page.id, page));
-                Ok(true)
-            }
-        }
+        Ok(self.find(page.id).is_none())
     }
 
     /// Materialize the hydrated session. Only valid when `hydrated()`.
@@ -662,6 +786,20 @@ impl TransferEndpoint for LoopbackEndpoint {
                 .map_err(|e| TransferError::Backend(e.to_string()))?;
         }
         Ok(())
+    }
+
+    fn send_page(
+        &mut self,
+        id: PageId,
+        valid_tokens: u32,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), TransferError> {
+        let mut buf = vec![0u8; page_frame_len(k.len(), v.len())];
+        write_page_frame(&mut buf, id, valid_tokens, k, v);
+        self.outbox
+            .send(buf)
+            .map_err(|e| TransferError::Backend(e.to_string()))
     }
 
     fn send_header(&mut self, header: &SessionHeader) -> Result<(), TransferError> {
@@ -968,6 +1106,37 @@ pub fn paged_to_pages(cache: &PagedKvCache) -> Vec<ShippedPage> {
     pages
 }
 
+/// Ship a `PagedKvCache`'s logical blocks straight from POOL PAGE MEMORY
+/// (no `Vec<ShippedPage>` intermediate). Iteration order, page
+/// boundaries and frame bytes are IDENTICAL to `paged_to_pages(..)` +
+/// `send_pages` — only the intermediate owned copies are gone.
+pub fn send_paged_cache_pages<E: TransferEndpoint + ?Sized>(
+    tx: &mut E,
+    cache: &PagedKvCache,
+) -> Result<(), TransferError> {
+    let stride = cache.num_kv_heads() * cache.head_dim();
+    for layer in 0..cache.num_layers() {
+        let bt = cache.block_table(layer);
+        let k = cache.k_pages(layer);
+        let v = cache.v_pages(layer);
+        for block in 0..bt.num_blocks() {
+            let phys = bt.get_block(block).expect("num_blocks bounds set blocks");
+            let base = phys * cache.page_stride();
+            let valid = (cache.seq_len - block * cache.block_size()).min(cache.block_size());
+            tx.send_page(
+                PageId {
+                    layer: layer as u32,
+                    block: block as u32,
+                },
+                valid as u32,
+                &k[base..base + valid * stride],
+                &v[base..base + valid * stride],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// A hydrated paged session: the paged cache plus the control-plane state.
 pub struct PagedSession {
     pub cache: PagedKvCache,
@@ -1038,7 +1207,12 @@ impl PagedPageAssembler {
     }
 
     pub fn insert(&mut self, page: ShippedPage) -> Result<bool, TransferError> {
-        let is_new = self.assembler.insert(page.clone())?;
+        // Validate + dedup-check through the assembler's own logic first
+        // (a duplicate or foreign page must behave EXACTLY like the
+        // contiguous path and never touch the pool), then hydrate from
+        // the page and hand ownership to the assembler — no payload
+        // clone (the round-15 change; `insert` was `page.clone()`-based).
+        let is_new = self.assembler.validate(&page)?;
         if is_new {
             let stride = self.cache.num_kv_heads() * self.cache.head_dim();
             self.cache
@@ -1051,7 +1225,9 @@ impl PagedPageAssembler {
                 .map_err(|e| TransferError::Backend(e.to_string()))?;
             debug_assert_eq!(page.valid_tokens as usize * stride, page.k.len());
         }
-        Ok(is_new)
+        let stored = self.assembler.insert(page)?;
+        debug_assert_eq!(is_new, stored);
+        Ok(stored)
     }
 
     pub fn arrived_pages(&self) -> usize {
@@ -1929,6 +2105,105 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A byte-collecting endpoint: captures the raw framed stream each
+    /// send path produces so the owned-page and slice-based paths can be
+    /// diffed byte-for-byte.
+    struct StreamTap {
+        frames: Vec<Vec<u8>>,
+    }
+
+    impl TransferEndpoint for StreamTap {
+        fn send_pages(&mut self, pages: Vec<ShippedPage>) -> Result<(), TransferError> {
+            for p in pages {
+                let mut buf = vec![0x00u8];
+                buf.extend_from_slice(&p.to_bytes());
+                self.frames.push(buf);
+            }
+            Ok(())
+        }
+        fn send_header(&mut self, _header: &SessionHeader) -> Result<(), TransferError> {
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Vec<Arrived>, TransferError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn send_page_slice_path_is_byte_identical_to_owned_pages() {
+        let t = demo_transfer();
+        let pages = session_to_pages(&t, 4);
+        let mut owned = StreamTap { frames: Vec::new() };
+        owned.send_pages(pages.clone()).unwrap();
+        let mut sliced = StreamTap { frames: Vec::new() };
+        for p in &pages {
+            sliced.send_page(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
+        }
+        assert_eq!(owned.frames.len(), sliced.frames.len());
+        for (a, b) in owned.frames.iter().zip(sliced.frames.iter()) {
+            assert_eq!(a, b, "slice-based frame must be byte-identical");
+        }
+        // and the free-function ship helpers produce the same stream
+        let mut helper = StreamTap { frames: Vec::new() };
+        send_transfer_pages(&mut helper, &t, 4).unwrap();
+        assert_eq!(helper.frames, owned.frames);
+    }
+
+    #[test]
+    fn send_paged_cache_pages_is_byte_identical_to_paged_to_pages() {
+        let t = demo_transfer();
+        let mut paged = crate::kv_cache::PagedKvCache::with_dims(
+            t.cache.num_layers,
+            t.cache.num_kv_heads,
+            t.cache.head_dim,
+            4,
+            64,
+            64,
+        );
+        for layer in 0..t.cache.num_layers {
+            paged.append_kv(
+                layer,
+                &t.cache.k_data[layer],
+                &t.cache.v_data[layer],
+                t.cache.seq_len,
+            );
+        }
+        paged.advance(t.cache.seq_len);
+        let pages = paged_to_pages(&paged);
+        let mut owned = StreamTap { frames: Vec::new() };
+        owned.send_pages(pages).unwrap();
+        let mut sliced = StreamTap { frames: Vec::new() };
+        send_paged_cache_pages(&mut sliced, &paged).unwrap();
+        assert_eq!(owned.frames, sliced.frames);
+    }
+
+    #[test]
+    fn loopback_slice_path_roundtrips_a_session() {
+        // e2e: the loopback endpoint's send_page override parses back to
+        // the identical session on the receiver side.
+        let t = demo_transfer_offset(3);
+        let pair = LoopbackPair::new();
+        let (mut tx, rx) = (pair.a, pair.b);
+        tx.send_header(&header_from_session(&t, 4, 9)).unwrap();
+        send_transfer_pages(&mut tx, &t, 4).unwrap();
+        let mut rx = SessionReceiver::new(Box::new(rx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if rx.step().unwrap() == ReceiverState::Hydrated {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "hydration timed out");
+        }
+        let got = rx.into_session().unwrap();
+        assert_eq!(got.position, t.position);
+        assert_eq!(got.seed, t.seed);
+        assert_eq!(got.last_logits, t.last_logits);
+        for layer in 0..t.cache.num_layers {
+            assert_eq!(got.cache.k_data[layer], t.cache.k_data[layer]);
+            assert_eq!(got.cache.v_data[layer], t.cache.v_data[layer]);
+        }
+    }
 
     fn demo_transfer() -> SessionTransfer {
         demo_transfer_offset(0)

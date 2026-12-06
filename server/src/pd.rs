@@ -56,9 +56,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use tempura_engine::model::argmax;
-use tempura_engine::kv_cache::PagedKvCache;
 use tempura_engine::net_transfer::{
-    header_from_paged, paged_to_pages, Arrived, MultiSessionAssembler, PagedPageAssembler,
+    header_from_session, send_transfer_pages, Arrived, MultiSessionAssembler, PagedPageAssembler,
     TransferEndpoint, TransferError,
 };
 use tempura_engine::nixl_backend::{MdExchange, NixlReceiver, NixlSender};
@@ -553,21 +552,17 @@ pub async fn pd_prefill(
         let logits = model.forward(&mut session, &prompt_tokens);
         let transfer = session.to_transfer_with_logits(logits);
 
-        // stage the session into a real PagedKvCache and ship it via the
-        // paged path (the round-4 production p24 protocol): the wire bytes
-        // are ShippedPages of logical blocks, the decode side hydrates into
-        // a fresh PagedKvCache with the block table as the absorption point.
-        let mut paged = PagedKvCache::new(&config, paged_total_pages(&config), PAGE_BLOCK_SIZE);
-        for layer in 0..transfer.cache.num_layers {
-            paged.append_kv(
-                layer,
-                &transfer.cache.k_data[layer],
-                &transfer.cache.v_data[layer],
-                transfer.cache.seq_len,
-            );
-        }
-        paged.advance(transfer.cache.seq_len);
-
+        // Ship the session's KV DIRECTLY from the transfer's arrays
+        // (round 15, the zero-extra-pass path): logical-block pages are
+        // sliced in place and the sender serializes them straight into
+        // its registered staging buffer. The wire bytes are IDENTICAL to
+        // the round-4..14 shape (stage into a PagedKvCache, split into
+        // owned ShippedPages, then serialize) — same page boundaries,
+        // same order, same frames — but the per-request PagedKvCache
+        // allocation, the append pass and the page-split clone pass are
+        // GONE. The decode side still hydrates into a fresh
+        // PagedKvCache with the block table as the absorption point
+        // (the receiver is unchanged).
         let mut guard = sender.lock().unwrap();
         let ship = (|| -> Result<(), String> {
             if guard.is_none() {
@@ -577,15 +572,13 @@ pub async fn pd_prefill(
                 );
             }
             let tx = guard.as_mut().expect("just initialized");
-            tx.send_header(&header_from_paged(
-                &paged,
-                transfer.position,
-                transfer.seed,
-                transfer.last_logits.clone(),
+            tx.send_header(&header_from_session(
+                &transfer,
+                PAGE_BLOCK_SIZE,
                 session_id,
             ))
             .map_err(|e| format!("send header: {e}"))?;
-            tx.send_pages(paged_to_pages(&paged))
+            send_transfer_pages(tx, &transfer, PAGE_BLOCK_SIZE)
                 .map_err(|e| format!("send pages: {e}"))?;
             tx.flush().map_err(|e| format!("flush: {e}"))?;
             Ok(())
@@ -945,6 +938,7 @@ async fn stream_decode_sse(
                             role: None,
                             content: None,
                             tool_calls: None,
+                            reasoning_content: None,
                         },
                         finish_reason: Some("stop".to_string()),
                     }],

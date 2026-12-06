@@ -78,6 +78,45 @@ struct DramBuffer {
     _handle: Option<nixl_sys::RegistrationHandle>,
 }
 
+/// A raw DRAM region registered for zero-copy shipping (round 15). The
+/// caller owns the memory and guarantees it stays alive (and is not
+/// reallocated) for as long as the registration handle lives — see
+/// [`NixlSender::zc_register`].
+struct RawDram {
+    addr: usize,
+    len: usize,
+}
+
+impl std::fmt::Debug for RawDram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawDram")
+            .field("addr", &self.addr)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl nixl_sys::MemoryRegion for RawDram {
+    fn size(&self) -> usize {
+        self.len
+    }
+    // safety: the caller contract of zc_register keeps [addr, addr+len)
+    // alive for the registration's lifetime; NIXL never dereferences it
+    // on the host beyond the registration call itself.
+    unsafe fn as_ptr(&self) -> *const u8 {
+        self.addr as *const u8
+    }
+}
+
+impl NixlDescriptor for RawDram {
+    fn mem_type(&self) -> MemType {
+        MemType::Dram
+    }
+    fn device_id(&self) -> u64 {
+        0
+    }
+}
+
 impl DramBuffer {
     fn new(data: Vec<u8>) -> Self {
         Self {
@@ -767,6 +806,18 @@ pub struct NixlReceiver {
 }
 
 impl NixlReceiver {
+    /// Test-only: the raw delivered bytes of slot `slot` (the ZC
+    /// diagnostic diff — the delivered stream vs the expected one).
+    #[cfg(test)]
+    fn diag_slot_bytes(&self, slot: usize, len: usize) -> &[u8] {
+        let base = slot * self.slot_bytes;
+        match &self.arena {
+            ArrivalArena::Dram(a) => &a.data[base..base + len],
+            #[cfg(feature = "nixl-vram")]
+            ArrivalArena::Vram(_) => unreachable!("diag needs the DRAM arena"),
+        }
+    }
+
     /// Create the receiver with the arena size resolved from env/default
     /// (TEMPURA_NIXL_ARENA_MB, 64 MiB floor).
     pub fn new(name: &str, exchange: &MdExchange) -> Result<Self, TransferError> {
@@ -1073,6 +1124,85 @@ impl DramStaging {
         self.used = need;
         Ok(())
     }
+
+    /// Append one page's framed bytes straight from BORROWED payload
+    /// slices (round 15: the ship path serializes pool/transfer memory
+    /// in place — no intermediate owned `ShippedPage`). Byte-identical
+    /// to `append_page` with the equivalent page (the frame writer is
+    /// shared in net_transfer).
+    fn append_page_slices(
+        &mut self,
+        agent: &Agent,
+        id: crate::net_transfer::PageId,
+        valid_tokens: u32,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), TransferError> {
+        let need = self.used + crate::net_transfer::page_frame_len(k.len(), v.len());
+        self.reserve(agent, need)?;
+        crate::net_transfer::write_page_frame(
+            &mut self.buf.data[self.used..need],
+            id,
+            valid_tokens,
+            k,
+            v,
+        );
+        self.used = need;
+        Ok(())
+    }
+}
+
+/// Zero-copy flush accumulator (round 15). One framed stream is
+/// described as an ordered part list instead of contiguous staging
+/// bytes; page PAYLOADS stay in caller-registered memory and only the
+/// tiny tag+header frames (21 B per page) are staged at flush time.
+///
+/// NIXL pairing contract (verified against nixl 1.3.0
+/// `nixlAgent::createXferReq`): local/remote descriptor lists must have
+/// EQUAL desc counts and are paired BY INDEX, with lengths validated
+/// pairwise — no size-based matching, no reordering. The flush
+/// therefore emits ONE multi-desc Write whose remote descs reconstruct
+/// the byte-identical framed stream at consecutive offsets inside the
+/// receiver's arena slot: the RECEIVER IS UNCHANGED.
+enum ZcPart {
+    /// The next `len` bytes of the concatenated header stream (staged
+    /// into a registered buffer at flush time, after the final reserve
+    /// so recorded offsets stay valid).
+    Hdr { len: usize },
+    /// `len` bytes at a caller-registered address (the zero-copy
+    /// payload path — the bytes are never copied).
+    Payload { addr: usize, len: usize },
+    /// `len` bytes at offset `off` of the sender's Dram staging
+    /// accumulator (the fallback for owned/unregistered pages; the
+    /// address is resolved at flush time, after the last growth).
+    Staged { off: usize, len: usize },
+}
+
+struct ZcOut {
+    /// All tag+header frame bytes, concatenated in stream order.
+    hdr: Vec<u8>,
+    parts: Vec<ZcPart>,
+    /// Total stream bytes the flush will write.
+    total: usize,
+    /// Registered buffer the header bytes land in at flush (grown
+    /// geometrically; one reserve per flush).
+    staging: DramStaging,
+}
+
+impl ZcOut {
+    fn new() -> Self {
+        Self {
+            hdr: Vec::new(),
+            parts: Vec::new(),
+            total: 0,
+            staging: DramStaging::new(),
+        }
+    }
+    fn reset(&mut self) {
+        self.hdr.clear();
+        self.parts.clear();
+        self.total = 0;
+    }
 }
 
 pub struct NixlSender {
@@ -1090,6 +1220,11 @@ pub struct NixlSender {
     /// registration of a VRAM-arena receiver).
     remote_ack_addr: usize,
     out: SenderOut,
+    /// Zero-copy flush accumulator (armed by [`NixlSender::enable_zc`]).
+    zc: Option<ZcOut>,
+    /// Registration handles for caller-owned zero-copy regions (dropped
+    /// by `zc_deregister_all` or sender drop, which deregisters them).
+    zc_regs: Vec<nixl_sys::RegistrationHandle>,
     exchange: MdExchange,
     receiver_name: String,
     /// Seq of the next flush (1-based; 0 = nothing flushed yet).
@@ -1148,7 +1283,7 @@ impl NixlSender {
             #[cfg(not(feature = "nixl-vram"))]
             StagingMem::Vram => unreachable!(),
         };
-        Ok(Self {
+        let mut sender = Self {
             agent,
             _backend: backend,
             remote_name: None,
@@ -1157,12 +1292,118 @@ impl NixlSender {
             remote_mem: ArenaMem::Dram,
             remote_ack_addr: 0,
             out,
+            zc: None,
+            zc_regs: Vec::new(),
             exchange: exchange.clone(),
             receiver_name: receiver_name.to_string(),
             next_seq: 0,
             ack_seq: 0,
             ack_buf,
-        })
+        };
+        if std::env::var("TEMPURA_NIXL_ZC").map(|v| v == "1").unwrap_or(false) {
+            sender.enable_zc()?;
+        }
+        Ok(sender)
+    }
+
+    /// Arm the zero-copy flush path (round 15; also armed by
+    /// TEMPURA_NIXL_ZC=1 at construction). While armed, page payloads
+    /// shipped via [`Self::send_page_zc`] are written DIRECTLY from
+    /// caller-registered memory by a multi-desc NIXL Write — no staging
+    /// copy. Requires Dram staging (the VRAM staging arm cannot be
+    /// desc'd this way).
+    pub fn enable_zc(&mut self) -> Result<(), TransferError> {
+        #[cfg(feature = "nixl-vram")]
+        if matches!(self.out, SenderOut::Host(_)) {
+            return Err(TransferError::Backend(
+                "zero-copy flush requires Dram staging".into(),
+            ));
+        }
+        if self.zc.is_none() {
+            self.zc = Some(ZcOut::new());
+        }
+        Ok(())
+    }
+
+    fn zc_enabled(&self) -> bool {
+        self.zc.is_some()
+    }
+
+    /// Register caller-owned DRAM memory for zero-copy shipping.
+    ///
+    /// SAFETY CONTRACT: the region `[addr, addr+len)` must stay alive
+    /// and unmodified (no reallocation) until the registration is
+    /// dropped (`zc_deregister_all` or sender drop). Payloads shipped
+    /// via [`Self::send_page_zc`] must lie inside registered regions.
+    /// The bytes must be the LE f32 wire encoding (the wire format is
+    /// unchanged — the caller ships `&[f32]` slices, whose in-memory
+    /// bytes ARE the wire bytes on little-endian hosts).
+    pub fn zc_register(&mut self, addr: usize, len: usize) -> Result<(), TransferError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let region = RawDram { addr, len };
+        let handle = self
+            .agent
+            .register_memory(&region, None)
+            .map_err(|e| TransferError::Backend(e.to_string()))?;
+        self.zc_regs.push(handle);
+        Ok(())
+    }
+
+    /// Drop all zero-copy registrations (call once the caller's source
+    /// buffers are about to be freed).
+    pub fn zc_deregister_all(&mut self) {
+        self.zc_regs.clear();
+    }
+
+    /// Ship one page whose payloads live in caller-REGISTERED memory
+    /// (see [`Self::zc_register`]) — the zero-copy path: only the 21-B
+    /// tag+header frame is staged; `k`/`v` are written straight from
+    /// the caller's memory by the flush's multi-desc Write. The wire
+    /// stream is byte-identical to the staging path.
+    pub fn send_page_zc(
+        &mut self,
+        id: crate::net_transfer::PageId,
+        valid_tokens: u32,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), TransferError> {
+        let zc = self
+            .zc
+            .as_mut()
+            .ok_or_else(|| TransferError::Backend("zero-copy path not armed".into()))?;
+        // ONLY the 21-byte tag+header frame is staged; the payloads
+        // ship as separate descriptors straight from the caller's
+        // registered memory.
+        let kb = k.len() * 4;
+        let vb = v.len() * 4;
+        let o = zc.hdr.len();
+        zc.hdr.resize(o + crate::net_transfer::PAGE_HEAD_BYTES, 0);
+        crate::net_transfer::write_page_frame_head(
+            &mut zc.hdr[o..],
+            id,
+            valid_tokens,
+            k.len(),
+            v.len(),
+        );
+        zc.parts.push(ZcPart::Hdr {
+            len: crate::net_transfer::PAGE_HEAD_BYTES,
+        });
+        if kb > 0 {
+            zc.parts.push(ZcPart::Payload {
+                addr: k.as_ptr() as usize,
+                len: kb,
+            });
+        }
+        if vb > 0 {
+            zc.parts.push(ZcPart::Payload {
+                addr: v.as_ptr() as usize,
+                len: vb,
+            });
+        }
+        zc.total += crate::net_transfer::PAGE_HEAD_BYTES + kb + vb;
+        Ok(())
     }
 
     /// Blocking backpressure: wait until the receiver reports
@@ -1170,8 +1411,7 @@ impl NixlSender {
     /// Reads (the smallest correct ack — see the module docs). A flush
     /// into slot `seq % 2` needs `seq - 2` consumed, i.e. the previous
     /// occupant of that slot parsed out of the arena.
-    fn wait_ack_at_least(&mut self, need: u64) -> Result<(), TransferError> {
-        if self.ack_seq >= need {
+    fn wait_ack_at_least(&mut self, need: u64) -> Result<(), TransferError> {        if self.ack_seq >= need {
             return Ok(());
         }
         let remote_name = self.remote_name.clone().unwrap();
@@ -1251,10 +1491,15 @@ impl NixlSender {
     /// transfer completes locally AND the slot's previous occupant has
     /// been consumed by the receiver (ack-word backpressure).
     pub fn flush(&mut self) -> Result<(), TransferError> {
-        let stream_len = match &self.out {
-            SenderOut::Dram(s) => s.used,
-            #[cfg(feature = "nixl-vram")]
-            SenderOut::Host(v) => v.len(),
+        let zc_active = self.zc.as_ref().is_some_and(|z| z.total > 0);
+        let stream_len = if zc_active {
+            self.zc.as_ref().unwrap().total
+        } else {
+            match &self.out {
+                SenderOut::Dram(s) => s.used,
+                #[cfg(feature = "nixl-vram")]
+                SenderOut::Host(v) => v.len(),
+            }
         };
         if stream_len == 0 {
             return Ok(());
@@ -1312,31 +1557,85 @@ impl NixlSender {
         // round-10 shape — a fresh device buffer per flush, H2D-staged.
         #[cfg(feature = "nixl-vram")]
         let mut vram_local: Option<StagingBuffer> = None;
-        let (local_mem, local_addr): (MemType, usize) = match &mut self.out {
-            SenderOut::Dram(s) => (MemType::Dram, s.buf.data.as_ptr() as usize),
-            #[cfg(feature = "nixl-vram")]
-            SenderOut::Host(v) => {
-                let stream = std::mem::take(v);
-                let mut local = StagingBuffer::new(stream)?;
-                local.register_with(&self.agent)?;
-                let addr = match &local {
-                    StagingBuffer::Vram(b) => b.device_ptr(),
-                };
-                vram_local = Some(local);
-                (MemType::Vram, addr)
+        let local_mem = if zc_active {
+            MemType::Dram
+        } else {
+            match &self.out {
+                SenderOut::Dram(_) => MemType::Dram,
+                #[cfg(feature = "nixl-vram")]
+                SenderOut::Host(_) => MemType::Vram,
             }
         };
-
-        let mut local_dlist = XferDescList::new(local_mem)
-            .map_err(|e| TransferError::Backend(e.to_string()))?;
-        local_dlist.add_desc(local_addr, stream_len, 0);
-        // round 11: the remote descriptor list's MemType follows the
-        // announced arena (Dram default; Vram receivers are written
-        // host→device through UCX-CUDA). NIXL pairs local/remote
-        // descriptors by size; both descs cover exactly the stream bytes.
-        let mut remote_dlist = XferDescList::new(self.remote_mem.mem_type())
-            .map_err(|e| TransferError::Backend(e.to_string()))?;
-        remote_dlist.add_desc(dst, stream_len, 0);
+        let (mut local_dlist, mut remote_dlist) = if zc_active {
+            // ZERO-COPY FLUSH (round 15): one multi-desc Write. Local
+            // descs walk the part list (header bytes staged once after
+            // the final reserve; payloads straight from caller-registered
+            // memory; owned-page fallback bytes from the staging
+            // accumulator); remote descs place each part at its
+            // consecutive slot offset, reconstructing the byte-identical
+            // framed stream — the receiver is unchanged. NIXL pairs the
+            // lists BY INDEX with pairwise-equal lengths (verified
+            // against nixl 1.3.0 createXferReq).
+            let zc = self.zc.as_mut().expect("zc_active checked");
+            let hdr_len = zc.hdr.len();
+            zc.staging.reserve(&self.agent, hdr_len)?;
+            zc.staging.buf.data[..hdr_len].copy_from_slice(&zc.hdr);
+            let hdr_base = zc.staging.buf.data.as_ptr() as usize;
+            let staged_base = match &self.out {
+                SenderOut::Dram(s) => s.buf.data.as_ptr() as usize,
+                // enable_zc rejects the Host arm; unreachable
+                #[cfg(feature = "nixl-vram")]
+                SenderOut::Host(_) => unreachable!("zc requires Dram staging"),
+            };
+            let mut local = XferDescList::new(MemType::Dram)
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            let mut remote = XferDescList::new(self.remote_mem.mem_type())
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            let mut hoff = 0usize;
+            let mut roff = 0usize;
+            for part in &zc.parts {
+                let (laddr, len) = match part {
+                    ZcPart::Hdr { len } => {
+                        let a = (hdr_base + hoff, *len);
+                        hoff += len;
+                        a
+                    }
+                    ZcPart::Payload { addr, len } => (*addr, *len),
+                    ZcPart::Staged { off, len } => (staged_base + off, *len),
+                };
+                local.add_desc(laddr, len, 0);
+                remote.add_desc(dst + roff, len, 0);
+                roff += len;
+            }
+            debug_assert_eq!(roff, stream_len);
+            (local, remote)
+        } else {
+            let local_addr: usize = match &mut self.out {
+                SenderOut::Dram(s) => s.buf.data.as_ptr() as usize,
+                #[cfg(feature = "nixl-vram")]
+                SenderOut::Host(v) => {
+                    let stream = std::mem::take(v);
+                    let mut local = StagingBuffer::new(stream)?;
+                    local.register_with(&self.agent)?;
+                    let addr = match &local {
+                        StagingBuffer::Vram(b) => b.device_ptr(),
+                    };
+                    vram_local = Some(local);
+                    addr
+                }
+            };
+            let mut local = XferDescList::new(local_mem)
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            local.add_desc(local_addr, stream_len, 0);
+            // round 11: the remote descriptor list's MemType follows the
+            // announced arena (Dram default; Vram receivers are written
+            // host→device through UCX-CUDA). NIXL pairs local/remote
+            // descriptors by size; both descs cover exactly the stream bytes.
+            let mut remote = XferDescList::new(self.remote_mem.mem_type())
+                .map_err(|e| TransferError::Backend(e.to_string()))?;
+            remote.add_desc(dst, stream_len, 0);
+            (local, remote)
+        };
 
         let mut xfer_args = OptArgs::new().map_err(|e| TransferError::Backend(e.to_string()))?;
         xfer_args
@@ -1382,6 +1681,9 @@ impl NixlSender {
         if let SenderOut::Dram(s) = &mut self.out {
             s.used = 0;
         }
+        if let Some(zc) = &mut self.zc {
+            zc.reset();
+        }
         #[cfg(feature = "nixl-vram")]
         drop(vram_local);
         // only advance on full success: a failed flush poisons the sender
@@ -1391,8 +1693,66 @@ impl NixlSender {
     }
 }
 
+/// Zero-copy variant of `net_transfer::send_transfer_pages` (round 15):
+/// ships a contiguous session's logical-block pages straight from the
+/// transfer's arrays, which the caller must have REGISTERED with
+/// [`NixlSender::zc_register`] beforehand. Identical page boundaries,
+/// order and frames to the staging path — byte-identical wire stream.
+pub fn send_transfer_pages_zc(
+    tx: &mut NixlSender,
+    transfer: &crate::session::SessionTransfer,
+    block_size: usize,
+) -> Result<(), TransferError> {
+    let cache = &transfer.cache;
+    let stride = cache.num_kv_heads * cache.head_dim;
+    for layer in 0..cache.num_layers {
+        let k = &cache.k_data[layer];
+        let v = &cache.v_data[layer];
+        let blocks = cache.seq_len.div_ceil(block_size);
+        for b in 0..blocks {
+            let start = b * block_size * stride;
+            let end = ((b + 1) * block_size).min(cache.seq_len) * stride;
+            tx.send_page_zc(
+                crate::net_transfer::PageId {
+                    layer: layer as u32,
+                    block: b as u32,
+                },
+                ((end - start) / stride) as u32,
+                &k[start..end],
+                &v[start..end],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl TransferEndpoint for NixlSender {
     fn send_pages(&mut self, pages: Vec<ShippedPage>) -> Result<(), TransferError> {
+        if self.zc_enabled() {
+            // ZC mode: the owned pages still take the staging copy (their
+            // memory is not registered), recorded as staging-relative
+            // parts so the multi-desc flush writes them in stream order.
+            for p in &pages {
+                let off = match &self.out {
+                    SenderOut::Dram(s) => s.used,
+                    #[cfg(feature = "nixl-vram")]
+                    SenderOut::Host(_) => unreachable!("zc requires Dram staging"),
+                };
+                let frame_len = 1 + p.wire_len();
+                match &mut self.out {
+                    SenderOut::Dram(s) => s.append_page(&self.agent, p)?,
+                    #[cfg(feature = "nixl-vram")]
+                    SenderOut::Host(_) => unreachable!("zc requires Dram staging"),
+                }
+                let zc = self.zc.as_mut().expect("zc_enabled checked");
+                zc.parts.push(ZcPart::Staged {
+                    off,
+                    len: frame_len,
+                });
+                zc.total += frame_len;
+            }
+            return Ok(());
+        }
         match &mut self.out {
             SenderOut::Dram(s) => {
                 for p in &pages {
@@ -1400,24 +1760,77 @@ impl TransferEndpoint for NixlSender {
                 }
             }
             #[cfg(feature = "nixl-vram")]
-            SenderOut::Host(v) => {
+            SenderOut::Host(out) => {
                 for p in pages {
-                    v.push(0x00);
-                    v.extend_from_slice(&p.to_bytes());
+                    out.push(0x00);
+                    out.extend_from_slice(&p.to_bytes());
                 }
             }
         }
         Ok(())
     }
 
+    fn send_page(
+        &mut self,
+        id: crate::net_transfer::PageId,
+        valid_tokens: u32,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), TransferError> {
+        if self.zc_enabled() {
+            // ZC mode, unregistered slices: staging copy + part record
+            let off = match &self.out {
+                SenderOut::Dram(s) => s.used,
+                #[cfg(feature = "nixl-vram")]
+                SenderOut::Host(_) => unreachable!("zc requires Dram staging"),
+            };
+            let frame_len = crate::net_transfer::page_frame_len(k.len(), v.len());
+            match &mut self.out {
+                SenderOut::Dram(s) => s.append_page_slices(&self.agent, id, valid_tokens, k, v)?,
+                #[cfg(feature = "nixl-vram")]
+                SenderOut::Host(_) => unreachable!("zc requires Dram staging"),
+            }
+            let zc = self.zc.as_mut().expect("zc_enabled checked");
+            zc.parts.push(ZcPart::Staged {
+                off,
+                len: frame_len,
+            });
+            zc.total += frame_len;
+            return Ok(());
+        }
+        match &mut self.out {
+            // the zero-extra-pass arm: the frame is written straight
+            // from the caller's payload memory into the registered
+            // staging accumulator
+            SenderOut::Dram(s) => s.append_page_slices(&self.agent, id, valid_tokens, k, v),
+            #[cfg(feature = "nixl-vram")]
+            SenderOut::Host(out) => {
+                let frame_len = crate::net_transfer::page_frame_len(k.len(), v.len());
+                let o = out.len();
+                out.resize(o + frame_len, 0);
+                crate::net_transfer::write_page_frame(&mut out[o..], id, valid_tokens, k, v);
+                Ok(())
+            }
+        }
+    }
+
     fn send_header(&mut self, header: &SessionHeader) -> Result<(), TransferError> {
         let mut frame = vec![0xFFu8];
         frame.extend_from_slice(&header.to_bytes());
+        if self.zc_enabled() {
+            let zc = self.zc.as_mut().expect("zc_enabled checked");
+            let o = zc.hdr.len();
+            zc.hdr.resize(o + frame.len(), 0);
+            zc.hdr[o..].copy_from_slice(&frame);
+            zc.parts.push(ZcPart::Hdr { len: frame.len() });
+            zc.total += frame.len();
+            return Ok(());
+        }
         match &mut self.out {
             SenderOut::Dram(s) => s.append(&self.agent, &frame),
             #[cfg(feature = "nixl-vram")]
-            SenderOut::Host(v) => {
-                v.extend_from_slice(&frame);
+            SenderOut::Host(out) => {
+                out.extend_from_slice(&frame);
                 Ok(())
             }
         }
@@ -1640,6 +2053,147 @@ mod tests {
             position: 10 + off,
             seed: 7 + off as u64,
             last_logits: vec![0.25, -0.5, 1.5],
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a local NIXL install: TEMPURA_NIXL_TESTS=1 NIXL_PREFIX=... NIXL_PLUGIN_DIR=... LD_LIBRARY_PATH=..."]
+    fn nixl_zc_roundtrip_bit_exact() {
+        if !nixl_enabled() {
+            return;
+        }
+        // the zero-copy multi-desc flush must deliver the BYTE-IDENTICAL
+        // stream: same session, shipped from registered transfer memory
+        // via send_page_zc, reassembled bit-exact on the other side.
+        let exchange = MdExchange::shared();
+        let receiver = NixlReceiver::new("tempura_rx_zc", &exchange).unwrap();
+        let mut sender = NixlSender::new("tempura_tx_zc", "tempura_rx_zc", &exchange).unwrap();
+        sender.enable_zc().unwrap();
+
+        let transfer = demo_transfer(0);
+        // register the transfer's payload Vecs (the source memory the
+        // flush writes straight from)
+        for layer in 0..transfer.cache.num_layers {
+            sender
+                .zc_register(
+                    transfer.cache.k_data[layer].as_ptr() as usize,
+                    transfer.cache.k_data[layer].len() * 4,
+                )
+                .unwrap();
+            sender
+                .zc_register(
+                    transfer.cache.v_data[layer].as_ptr() as usize,
+                    transfer.cache.v_data[layer].len() * 4,
+                )
+                .unwrap();
+        }
+        sender
+            .send_header(&header_from_session(&transfer, 4, 0))
+            .unwrap();
+        // TEMPURA_ZC_DIAG: also build the EXPECTED raw stream (the
+        // staging-path serialization of the same header+pages) so the
+        // delivered slot bytes can be diffed directly.
+        let expected_stream: Vec<u8> = std::env::var("TEMPURA_ZC_DIAG").map_or_else(
+            |_| Vec::new(),
+            |_| {
+                let mut v = vec![0xFFu8];
+                v.extend_from_slice(&header_from_session(&transfer, 4, 0).to_bytes());
+                for p in crate::net_transfer::session_to_pages(&transfer, 4) {
+                    v.push(0x00);
+                    v.extend_from_slice(&p.to_bytes());
+                }
+                v
+            },
+        );
+        send_transfer_pages_zc(&mut sender, &transfer, 4).unwrap();
+        sender.flush().unwrap();
+        sender.zc_deregister_all();
+
+        // TEMPURA_ZC_DIAG: diff the raw delivered slot bytes against the
+        // expected stream before the receiver consumes them
+        if std::env::var("TEMPURA_ZC_DIAG").is_ok() {
+            let got = receiver.diag_slot_bytes(0, expected_stream.len());
+            let mut first_bad = None;
+            let mut bad_n = 0usize;
+            for (i, (a, b)) in got.iter().zip(expected_stream.iter()).enumerate() {
+                if a != b {
+                    if first_bad.is_none() {
+                        first_bad = Some(i);
+                    }
+                    bad_n += 1;
+                }
+            }
+            eprintln!(
+                "DIAG stream len {} (expected {}), mismatching bytes {} first at {:?}",
+                got.len(),
+                expected_stream.len(),
+                bad_n,
+                first_bad
+            );
+            // mismatch RUNS: where does alignment break/recover?
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for (i, (a, b)) in got.iter().zip(expected_stream.iter()).enumerate() {
+                if a != b {
+                    match runs.last_mut() {
+                        Some((s, l)) if *s + *l == i => *l += 1,
+                        _ => runs.push((i, 1)),
+                    }
+                }
+            }
+            eprintln!(
+                "DIAG mismatch runs (first 40): {:?}",
+                &runs.iter().take(40).collect::<Vec<_>>()
+            );
+            if let Some(i) = first_bad {
+                let lo = i.saturating_sub(16);
+                eprintln!("DIAG got  [{:02x?}]", &got[lo..(i + 16).min(got.len())]);
+                eprintln!(
+                    "DIAG want [{:02x?}]",
+                    &expected_stream[lo..(i + 16).min(expected_stream.len())]
+                );
+            }
+        }
+
+        let mut rx = SessionReceiver::new(Box::new(receiver));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if std::env::var("TEMPURA_ZC_DIAG").is_ok() {
+                match rx.endpoint.poll() {
+                    Ok(events) => {
+                        for ev in events {
+                            match ev {
+                                Arrived::Header(h) => eprintln!(
+                                    "DIAG header sid={} seq={}",
+                                    h.session_id, h.seq_len
+                                ),
+                                Arrived::Page(p) => eprintln!(
+                                    "DIAG page {:?} valid={} k={} v={}",
+                                    p.id, p.valid_tokens, p.k.len(), p.v.len()
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("DIAG poll error: {e}"),
+                }
+            }
+            if rx.step().unwrap() == ReceiverState::Hydrated {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "hydration timed out");
+        }
+        let got = rx.into_session().unwrap();
+        assert_eq!(got.position, transfer.position);
+        assert_eq!(got.seed, transfer.seed);
+        assert_eq!(got.last_logits, transfer.last_logits);
+        for layer in 0..transfer.cache.num_layers {
+            assert_eq!(
+                got.cache.k_data[layer], transfer.cache.k_data[layer],
+                "layer {layer} K must be bit-exact through the ZC multi-desc Write"
+            );
+            assert_eq!(
+                got.cache.v_data[layer], transfer.cache.v_data[layer],
+                "layer {layer} V must be bit-exact through the ZC multi-desc Write"
+            );
         }
     }
 
