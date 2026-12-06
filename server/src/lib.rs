@@ -154,6 +154,26 @@ pub struct ServeArgs {
                 address (the prefill worker connects here)."
     )]
     pd_sidecar: String,
+
+    #[arg(
+        long,
+        help = "PD decode role only: hydration timeout in seconds (the wait \
+                for the prefill worker to compute and ship the session KV). \
+                Default: DERIVED per request — 120s floor + 250ms/token \
+                prefill allowance + the KV wire time at a conservative \
+                8 MiB/s floor — so long prefills no longer fail where the \
+                monolithic server succeeds. Pin a value to override."
+    )]
+    pd_hydration_timeout: Option<f64>,
+
+    #[arg(
+        long,
+        help = "PD decode role only: place the NIXL arrival arena in GPU \
+                memory (requires --features nixl-vram; senders Write \
+                host->device through UCX-CUDA, the KV lands next to a GPU \
+                decoder)."
+    )]
+    pd_vram_arena: bool,
 }
 
 pub async fn run_server(args: ServeArgs) {
@@ -202,7 +222,13 @@ pub async fn run_server(args: ServeArgs) {
         std::process::exit(1);
     }
     #[cfg(feature = "nixl")]
-    let pd_cfg: Option<(pd::PdRole, std::net::SocketAddr, std::net::SocketAddr)> = if pd_wanted {
+    let pd_cfg: Option<(
+        pd::PdRole,
+        std::net::SocketAddr,
+        std::net::SocketAddr,
+        Option<std::time::Duration>,
+        bool,
+    )> = if pd_wanted {
         if use_gpu {
             eprintln!("Error: --pd-role requires --device cpu (v1)");
             std::process::exit(1);
@@ -223,11 +249,31 @@ pub async fn run_server(args: ServeArgs) {
             eprintln!("Error: invalid --pd-sidecar {:?}", args.pd_sidecar);
             std::process::exit(1);
         });
+        let hydration_timeout = args.pd_hydration_timeout.map(|secs| {
+            if !(secs.is_finite() && secs > 0.0) {
+                eprintln!("Error: --pd-hydration-timeout must be a positive number of seconds");
+                std::process::exit(1);
+            }
+            std::time::Duration::from_secs_f64(secs)
+        });
+        if args.pd_vram_arena && role == pd::PdRole::Prefill {
+            eprintln!("Error: --pd-vram-arena applies to the decode role (the arrival arena)");
+            std::process::exit(1);
+        }
+        if args.pd_vram_arena && !cfg!(feature = "nixl-vram") {
+            eprintln!("Error: --pd-vram-arena requires building with --features nixl-vram (cuda-core)");
+            std::process::exit(1);
+        }
         tracing::info!(
-            "PD coordinator mode: role {:?}, peer {peer}, sidecar {sidecar}",
-            role
+            "PD coordinator mode: role {:?}, peer {peer}, sidecar {sidecar}, \
+             hydration timeout {}, vram arena {}",
+            role,
+            hydration_timeout
+                .map(|t| format!("pinned {t:?}"))
+                .unwrap_or_else(|| "derived per request".into()),
+            args.pd_vram_arena,
         );
-        Some((role, peer, sidecar))
+        Some((role, peer, sidecar, hydration_timeout, args.pd_vram_arena))
     } else {
         None
     };
@@ -435,13 +481,15 @@ pub async fn run_server(args: ServeArgs) {
             api_key: api_key.clone(),
             engine_tx: Arc::new(engine_tx),
             #[cfg(feature = "nixl")]
-            pd: pd_cfg.map(|(role, peer, sidecar)| {
+            pd: pd_cfg.map(|(role, peer, sidecar, hydration_timeout, vram_arena)| {
                 Arc::new(pd::PdCoordinator::new(
                     role,
                     peer,
                     sidecar,
                     pd_typed.clone().expect("pd requires a loaded model"),
                     config.clone(),
+                    hydration_timeout,
+                    vram_arena,
                 ))
             }),
         };
@@ -587,13 +635,15 @@ pub async fn run_server(args: ServeArgs) {
         api_key,
         engine_tx: Arc::new(engine_tx),
         #[cfg(feature = "nixl")]
-        pd: pd_cfg.map(|(role, peer, sidecar)| {
+        pd: pd_cfg.map(|(role, peer, sidecar, hydration_timeout, vram_arena)| {
             Arc::new(pd::PdCoordinator::new(
                 role,
                 peer,
                 sidecar,
                 pd_typed.clone().expect("pd requires a loaded model"),
                 config.clone(),
+                hydration_timeout,
+                vram_arena,
             ))
         }),
     };

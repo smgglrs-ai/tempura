@@ -19,6 +19,17 @@ export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"
 
 cd "$(dirname "$0")/.."
 
+# round 13: PD_VRAM_ARENA=1 runs the decode role with --pd-vram-arena
+# (the NIXL arrival arena in GPU memory; needs the nixl-vram feature and
+# a UCX built WITH CUDA — see pd-server-equivalence-vram.sh which sets
+# the -cuda prefixes and execs this script)
+PD_FEATURES="nixl"
+DECODE_EXTRA=()
+if [ "${PD_VRAM_ARENA:-0}" = "1" ]; then
+    PD_FEATURES="nixl-vram"
+    DECODE_EXTRA+=(--pd-vram-arena)
+fi
+
 MODEL="${MODEL:-}"
 if [ -z "$MODEL" ]; then
     for cand in \
@@ -44,7 +55,7 @@ PROMPT="${PROMPT:-The capital of France is}"
 MAX_TOKENS="${MAX_TOKENS:-16}"
 
 BIN=target/debug/tempura
-cargo build -p tempura --features nixl
+cargo build -p tempura --features "$PD_FEATURES"
 
 OUT_DIR=$(mktemp -d /tmp/opencode/pd-srv.XXXXXX)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$OUT_DIR"' EXIT
@@ -76,6 +87,7 @@ echo "$MONO"
 echo "== decode-role + prefill-role over NIXL/UCX =="
 "$BIN" serve --model "$MODEL" --port "$DECODE_PORT" \
     --pd-role decode --pd-peer 127.0.0.1:"$PREFILL_PORT" --pd-sidecar "$SIDECAR" \
+    "${DECODE_EXTRA[@]+"${DECODE_EXTRA[@]}"}" \
     > "$OUT_DIR/decode.log" 2>&1 &
 wait_ready "$DECODE_PORT"
 "$BIN" serve --model "$MODEL" --port "$PREFILL_PORT" \

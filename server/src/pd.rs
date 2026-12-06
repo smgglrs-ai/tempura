@@ -27,10 +27,25 @@
 //!   coordinator does not replicate.
 //! - A failed flush poisons the prefill role's sender (v2 backend limit):
 //!   MdExchange::Tcp serves the receiver's metadata exactly once, so the
-//!   sender cannot be re-created against the same receiver — the prefill
-//!   server must be restarted after a mid-transfer failure.
+//!   sender cannot be re-created against the same receiver — the poisoning
+//!   is DETECTED (round 13): the sender is dropped, the reason recorded,
+//!   and every later handoff fails fast with the restart instruction
+//!   instead of re-attempting against a dead channel. Recovery is a
+//!   prefill-server restart (a real reconnect needs seq-reset
+//!   coordination — the receiver's SeqTracker cannot distinguish a new
+//!   sender's flush 1 from a replayed old flush; recorded open).
+//! - Hydration errors are ISOLATED per session (round 13): a corrupt
+//!   flush or rejected page fails only the session it belongs to (its
+//!   header frames first, so the corruption is attributable); the
+//!   hydrator keeps serving every other session. Infra-level backend
+//!   failures (NIXL agent errors, arena sizing) remain global.
+//! - The hydration timeout is DERIVED from the request (round 13): a
+//!   floor plus a conservative per-token prefill allowance and transfer
+//!   estimate, so a request whose prefill merely outlasts a fixed 120 s
+//!   no longer fails where the monolithic server succeeds.
+//!   `--pd-hydration-timeout <secs>` pins it outright.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,8 +58,8 @@ use serde::{Deserialize, Serialize};
 use tempura_engine::model::argmax;
 use tempura_engine::kv_cache::PagedKvCache;
 use tempura_engine::net_transfer::{
-    header_from_paged, paged_to_pages, MultiSessionAssembler, PagedPageAssembler,
-    TransferEndpoint,
+    header_from_paged, paged_to_pages, Arrived, MultiSessionAssembler, PagedPageAssembler,
+    TransferEndpoint, TransferError,
 };
 use tempura_engine::nixl_backend::{MdExchange, NixlReceiver, NixlSender};
 use tempura_engine::session::{InferenceSession, SessionTransfer};
@@ -56,7 +71,18 @@ use crate::api::{CompletionRequest, CompletionResponse};
 use crate::{AppState, CpuModel};
 
 const PAGE_BLOCK_SIZE: usize = 4;
-const HYDRATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Floor of the DERIVED hydration timeout: unchanged from the round-5b
+/// constant, now the minimum instead of the whole budget.
+const HYDRATION_TIMEOUT_FLOOR: Duration = Duration::from_secs(120);
+/// Conservative per-token prefill-compute allowance for the derived
+/// timeout. Measured (UPDATE 12): 23-93 ms/token on the reference host —
+/// 250 ms/token is ~3x the slowest measured class, deliberately generous
+/// because a too-small derived budget reintroduces the hard limit this
+/// rounds away.
+const DERIVED_PREFILL_PER_TOKEN: Duration = Duration::from_millis(250);
+/// Conservative transfer-rate floor for the derived timeout: 8 MiB/s,
+/// below the slowest measured e2e shape (cross-host wifi at ~0.11 GB/s).
+const DERIVED_TRANSFER_BYTES_PER_SEC: f64 = 8.0 * (1 << 20) as f64;
 /// Decode-role concurrency cap: concurrent in-flight hydration requests.
 /// The prefill side serializes handoffs through its single sender, so a
 /// higher cap only deepens the prefill queue.
@@ -102,6 +128,19 @@ pub struct PdCoordinator {
     /// receiver, the v2 backend limit). Created lazily on the first
     /// handoff; a failed flush poisons it (see module docs).
     pub sender: Arc<Mutex<Option<NixlSender>>>,
+    /// prefill role: set when a ship failed mid-transfer. The sender is
+    /// dropped at that point and cannot be re-created against the same
+    /// receiver, so later handoffs fail fast with the restart
+    /// instruction instead of retrying a dead channel.
+    pub sender_poisoned: Arc<Mutex<Option<String>>>,
+    /// decode role: pinned hydration timeout (--pd-hydration-timeout);
+    /// None = derive per request from the prompt size (floor + per-token
+    /// prefill allowance + transfer estimate).
+    pub hydration_timeout_override: Option<Duration>,
+    /// decode role: place the NIXL arrival arena in GPU memory
+    /// (--pd-vram-arena; requires the nixl-vram feature — senders Write
+    /// host→device through UCX-CUDA, the KV lands next to a GPU decoder).
+    pub vram_arena: bool,
 }
 
 impl PdCoordinator {
@@ -111,6 +150,8 @@ impl PdCoordinator {
         sidecar: SocketAddr,
         model: Arc<CpuModel>,
         config: tempura_engine::ModelConfig,
+        hydration_timeout_override: Option<Duration>,
+        vram_arena: bool,
     ) -> Self {
         Self {
             role,
@@ -122,7 +163,43 @@ impl PdCoordinator {
             waiters: Mutex::new(HashMap::new()),
             hydrator_alive: std::sync::atomic::AtomicBool::new(false),
             sender: Arc::new(Mutex::new(None)),
+            sender_poisoned: Arc::new(Mutex::new(None)),
+            hydration_timeout_override,
+            vram_arena,
         }
+    }
+
+    /// f32-wire KV bytes the prefill role ships per prompt token
+    /// (k+v over every attention layer's kv heads).
+    fn kv_wire_bytes_per_token(&self) -> usize {
+        self.config.num_attention_layers() * self.config.num_kv_heads * self.config.head_dim * 8
+    }
+
+    /// The hydration budget for a request with this many prompt tokens.
+    /// Derived (no flag): the 120 s floor + a conservative per-token
+    /// prefill allowance + the wire time for the session's KV at the
+    /// conservative floor rate — every measured serving shape from
+    /// UPDATE 12 fits under it with margin, and a request whose prefill
+    /// merely outlasts 120 s no longer fails where mono succeeds.
+    /// `--pd-hydration-timeout` pins the budget outright.
+    pub fn hydration_timeout(&self, prompt_tokens: usize) -> Duration {
+        if let Some(t) = self.hydration_timeout_override {
+            return t;
+        }
+        let wire = prompt_tokens as f64 * self.kv_wire_bytes_per_token() as f64;
+        let transfer = Duration::from_secs_f64(wire / DERIVED_TRANSFER_BYTES_PER_SEC);
+        HYDRATION_TIMEOUT_FLOOR
+            + DERIVED_PREFILL_PER_TOKEN * prompt_tokens as u32
+            + transfer
+    }
+
+    /// Lower bound on how long this request's hydration can take: the KV
+    /// transfer alone at the conservative floor rate. A budget below it
+    /// can never succeed — the request fails fast with the knob named
+    /// instead of hanging until the timeout fires.
+    pub fn transfer_floor(&self, prompt_tokens: usize) -> Duration {
+        let wire = prompt_tokens as f64 * self.kv_wire_bytes_per_token() as f64;
+        Duration::from_secs_f64(wire / DERIVED_TRANSFER_BYTES_PER_SEC)
     }
 }
 
@@ -141,6 +218,10 @@ fn paged_total_pages(config: &tempura_engine::ModelConfig) -> usize {
 /// decode worker consumes (v1 shape; paged-resident decode is the recorded
 /// follow-up). Runs on a plain thread (NixlReceiver::new blocks in accept
 /// and poll is synchronous — never on the async runtime).
+///
+/// Round 13: transfer errors are ISOLATED per session — a corrupt flush
+/// or a rejected page fails only the session it belongs to while the
+/// hydrator keeps serving every other session (see [`HydratorRouter`]).
 pub fn run_hydrator(pd: Arc<PdCoordinator>) {
     // Set at thread start, cleared only on setup failure: the flag means
     // "the hydrator exists", NOT "the sidecar accepted a sender yet" --
@@ -148,10 +229,12 @@ pub fn run_hydrator(pd: Arc<PdCoordinator>) {
     pd.hydrator_alive.store(true, Ordering::Relaxed);
     let arena_bytes = tempura_engine::nixl_backend::model_arena_bytes(&pd.config);
     eprintln!(
-        "[pd] hydrator: model-derived NIXL arena {arena_bytes} B ({:.1} MiB slots)",
-        arena_bytes as f64 / 2.0 / (1 << 20) as f64
+        "[pd] hydrator: model-derived NIXL arena {arena_bytes} B ({:.1} MiB slots){}",
+        arena_bytes as f64 / 2.0 / (1 << 20) as f64,
+        if pd.vram_arena { " [VRAM]" } else { "" }
     );
-    let receiver = match NixlReceiver::new_sized("pd_srv_rx", &MdExchange::tcp(pd.sidecar), arena_bytes) {
+    let receiver = build_receiver(&pd, arena_bytes);
+    let mut receiver = match receiver {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[pd] hydrator: NIXL receiver setup failed: {e}");
@@ -159,48 +242,236 @@ pub fn run_hydrator(pd: Arc<PdCoordinator>) {
             return;
         }
     };
-    let mut receiver = receiver;
     let total_pages = paged_total_pages(&pd.config);
     let max_seq_len = pd.config.max_seq_len;
     let mut multi: MultiSessionAssembler<PagedPageAssembler> = MultiSessionAssembler::new();
+    let mut router = HydratorRouter::new(total_pages, max_seq_len);
     loop {
         match receiver.poll() {
-            Ok(events) => {
-                for ev in events {
-                    let res = multi.apply_with(ev, |h| {
-                        PagedPageAssembler::new(h, total_pages, max_seq_len)
-                    });
-                    match res {
-                        Ok(Some(sid)) => match multi.take_session(sid) {
-                            Some(asm) => deliver(
-                                &pd,
-                                sid,
-                                asm.into_paged()
-                                    .map(|s| s.into_transfer())
-                                    .map_err(|e| e.to_string()),
-                            ),
-                            None => {
-                                eprintln!("[pd] hydrator: session {sid} vanished before take")
-                            }
-                        },
-                        Ok(None) => {}
-                        Err(e) => {
-                            eprintln!("[pd] hydrator: routing error: {e}");
-                            fail_all(&pd, e.to_string());
-                            multi = MultiSessionAssembler::new();
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("[pd] hydrator: backend error: {e}");
-                fail_all(&pd, e.to_string());
-                multi = MultiSessionAssembler::new();
-            }
+            Ok(events) => router.on_events(&pd, &mut multi, events),
+            Err(e) => router.on_error(&pd, &mut multi, e),
         }
         // drop sessions whose request timed out or failed elsewhere
         multi.retain_active(|sid| pd.waiters.lock().unwrap().contains_key(&sid));
+        router.prune_failed(&pd);
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Build the hydrator's receiver: the DRAM arena (default) or the VRAM
+/// arrival arena (`--pd-vram-arena`, feature `nixl-vram` — senders Write
+/// host→device through UCX-CUDA; the slot arithmetic and seq/ack protocol
+/// are unchanged).
+fn build_receiver(pd: &PdCoordinator, arena_bytes: usize) -> Result<NixlReceiver, String> {
+    if pd.vram_arena {
+        #[cfg(feature = "nixl-vram")]
+        {
+            return NixlReceiver::new_vram(
+                "pd_srv_rx",
+                &MdExchange::tcp(pd.sidecar),
+                arena_bytes,
+            )
+            .map_err(|e| e.to_string());
+        }
+        #[cfg(not(feature = "nixl-vram"))]
+        {
+            let _ = arena_bytes;
+            return Err(
+                "--pd-vram-arena requires building with --features nixl-vram (cuda-core)".into(),
+            );
+        }
+    }
+    NixlReceiver::new_sized("pd_srv_rx", &MdExchange::tcp(pd.sidecar), arena_bytes)
+        .map_err(|e| e.to_string())
+}
+
+/// Per-session error isolation for the hydrator (round 13). A transfer
+/// error is attributed to the session it belongs to — page-level
+/// assembler errors carry the session id (or bind to the most recently
+/// announced session), and a corrupt FLUSH is attributable because the
+/// framing is header-first: the receiver buffers the events parsed before
+/// the bad frame, so the flush's header identifies the victim. Only that
+/// session's waiter is failed; the hydrator keeps routing every other
+/// session. The failed session's id is remembered so the poisoned flush's
+/// remaining pages (which would otherwise error as `UnexpectedPage`
+/// forever) are swallowed silently.
+///
+/// Genuinely global failures — NIXL agent errors, arena-sizing errors,
+/// undecodable notifications — still fail every waiter (the receiver
+/// itself is unhealthy); the routing state resets but the receiver stays
+/// up.
+struct HydratorRouter {
+    total_pages: usize,
+    max_seq_len: usize,
+    /// Sessions this router has failed: their late pages are swallowed.
+    failed: HashSet<u64>,
+    /// A poll returned a parse error (BadPage/BadHeader): the flush's
+    /// pre-corruption events (its header included) arrive on the NEXT
+    /// poll — the session the last new header announces is the victim.
+    corrupt_pending: bool,
+}
+
+impl HydratorRouter {
+    fn new(total_pages: usize, max_seq_len: usize) -> Self {
+        Self {
+            total_pages,
+            max_seq_len,
+            failed: HashSet::new(),
+            corrupt_pending: false,
+        }
+    }
+
+    fn on_events(
+        &mut self,
+        pd: &Arc<PdCoordinator>,
+        multi: &mut MultiSessionAssembler<PagedPageAssembler>,
+        events: Vec<Arrived>,
+    ) {
+        let mut last_new_header = None;
+        for ev in events {
+            if let Arrived::Header(h) = &ev {
+                last_new_header = Some(h.session_id);
+            }
+            self.route_one(pd, multi, ev);
+        }
+        if self.corrupt_pending {
+            self.corrupt_pending = false;
+            // the flush that failed to parse: its header (if the header
+            // itself parsed) is the last new header among the delivered
+            // prefix events. Its tail never arrives — the session can
+            // never hydrate, so fail it now instead of leaving its
+            // waiter to the full timeout.
+            match last_new_header {
+                Some(sid) if pd.waiters.lock().unwrap().contains_key(&sid) => {
+                    self.fail_session(pd, multi, sid, format!(
+                        "corrupt transfer stream: session {sid}'s flush was truncated at a malformed frame"
+                    ));
+                }
+                Some(sid) => {
+                    eprintln!(
+                        "[pd] hydrator: corrupt flush for session {sid} (nobody waits)"
+                    );
+                    self.failed.insert(sid);
+                }
+                None => {
+                    eprintln!(
+                        "[pd] hydrator: corrupt flush with an unattributable header \
+                         (the header frame itself was malformed) — the orphaned waiter \
+                         will time out"
+                    );
+                }
+            }
+        }
+    }
+
+    fn route_one(
+        &mut self,
+        pd: &Arc<PdCoordinator>,
+        multi: &mut MultiSessionAssembler<PagedPageAssembler>,
+        ev: Arrived,
+    ) {
+        // swallow the tail of a failed session's flush: pages after the
+        // bad frame still bind to it and would error forever
+        if let Arrived::Page(_) = &ev {
+            if let Some(cur) = multi.current_session() {
+                if self.failed.contains(&cur) {
+                    return;
+                }
+            }
+        }
+        let res = multi.apply_with(ev, |h| {
+            PagedPageAssembler::new(h, self.total_pages, self.max_seq_len)
+        });
+        match res {
+            Ok(Some(sid)) => match multi.take_session(sid) {
+                Some(asm) => deliver(
+                    pd,
+                    sid,
+                    asm.into_paged()
+                        .map(|s| s.into_transfer())
+                        .map_err(|e| e.to_string()),
+                ),
+                None => {
+                    eprintln!("[pd] hydrator: session {sid} vanished before take")
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                // attribute: the error's own id when it carries one,
+                // else the session the stream is currently inside
+                let sid = match &e {
+                    TransferError::DuplicateSession { id }
+                    | TransferError::UnknownSession { id } => Some(*id),
+                    _ => multi.current_session(),
+                };
+                match sid {
+                    Some(sid) if pd.waiters.lock().unwrap().contains_key(&sid) => {
+                        self.fail_session(pd, multi, sid, format!(
+                            "malformed transfer for session {sid}: {e}"
+                        ));
+                    }
+                    _ => eprintln!(
+                        "[pd] hydrator: unattributable routing error: {e} \
+                         (affected waiters will time out)"
+                    ),
+                }
+            }
+        }
+    }
+
+    fn fail_session(
+        &mut self,
+        pd: &Arc<PdCoordinator>,
+        multi: &mut MultiSessionAssembler<PagedPageAssembler>,
+        sid: u64,
+        msg: String,
+    ) {
+        self.failed.insert(sid);
+        let _ = multi.take_session(sid);
+        let waiter = pd.waiters.lock().unwrap().remove(&sid);
+        match waiter {
+            Some(tx) => {
+                let _ = tx.send(Err(msg));
+            }
+            None => {
+                eprintln!("[pd] hydrator: session {sid} failed but nobody waits: {msg}");
+            }
+        }
+    }
+
+    /// Drop failed-session bookkeeping for sessions nobody waits for
+    /// anymore (their requests ended one way or another).
+    fn prune_failed(&mut self, pd: &Arc<PdCoordinator>) {
+        let waiters = pd.waiters.lock().unwrap();
+        self.failed.retain(|sid| waiters.contains_key(sid));
+    }
+
+    fn on_error(
+        &mut self,
+        pd: &Arc<PdCoordinator>,
+        multi: &mut MultiSessionAssembler<PagedPageAssembler>,
+        e: TransferError,
+    ) {
+        match &e {
+            TransferError::BadPage | TransferError::BadHeader => {
+                // one flush's stream is corrupt: its pre-corruption
+                // events are buffered in the receiver and arrive on the
+                // next poll; on_events attributes and fails the session.
+                eprintln!("[pd] hydrator: corrupt flush on the arrival stream: {e}");
+                self.corrupt_pending = true;
+            }
+            _ => {
+                // infra-level (NIXL agent, arena sizing, notification
+                // decode): the receiver itself is unhealthy — genuinely
+                // global, fail every waiter. The receiver stays up: a
+                // transient agent error must not kill the server.
+                eprintln!("[pd] hydrator: backend error: {e}");
+                fail_all(pd, e.to_string());
+                *multi = MultiSessionAssembler::new();
+                self.failed.clear();
+                self.corrupt_pending = false;
+            }
+        }
     }
 }
 
@@ -254,6 +525,19 @@ pub async fn pd_prefill(
             "pd prefill trigger is only valid on a --pd-role prefill server".into(),
         ));
     }
+    // fail FAST if the role's sender is already poisoned: do not run a
+    // full prefill forward just to fail at the ship
+    if let Some(reason) = pd.sender_poisoned.lock().unwrap().clone() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "pd sender poisoned by a failed transfer ({reason}): the NIXL sender \
+                 cannot be re-created against the same receiver (the metadata sidecar \
+                 serves it exactly once) — restart the prefill server (--pd-role \
+                 prefill) to recover"
+            ),
+        ));
+    }
 
     let model = Arc::clone(&pd.model);
     let config = pd.config.clone();
@@ -262,6 +546,7 @@ pub async fn pd_prefill(
     let seed = req.seed;
     let session_id = req.session_id;
     let sender = Arc::clone(&pd.sender);
+    let poison = Arc::clone(&pd.sender_poisoned);
 
     tokio::task::spawn_blocking(move || {
         let mut session = InferenceSession::new(&config, TraceLevel::Off, seed);
@@ -284,25 +569,44 @@ pub async fn pd_prefill(
         paged.advance(transfer.cache.seq_len);
 
         let mut guard = sender.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(
-                NixlSender::new("pd_srv_tx", "pd_srv_rx", &MdExchange::tcp(peer))
-                    .map_err(|e| format!("nixl sender: {e}"))?,
+        let ship = (|| -> Result<(), String> {
+            if guard.is_none() {
+                *guard = Some(
+                    NixlSender::new("pd_srv_tx", "pd_srv_rx", &MdExchange::tcp(peer))
+                        .map_err(|e| format!("nixl sender: {e}"))?,
+                );
+            }
+            let tx = guard.as_mut().expect("just initialized");
+            tx.send_header(&header_from_paged(
+                &paged,
+                transfer.position,
+                transfer.seed,
+                transfer.last_logits.clone(),
+                session_id,
+            ))
+            .map_err(|e| format!("send header: {e}"))?;
+            tx.send_pages(paged_to_pages(&paged))
+                .map_err(|e| format!("send pages: {e}"))?;
+            tx.flush().map_err(|e| format!("flush: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = &ship {
+            // POISONED (round 13): a failed flush leaves the sender
+            // unusable and it cannot be re-created against the same
+            // receiver. Drop it and record the reason so later handoffs
+            // fail FAST with the restart instruction instead of retrying
+            // a dead channel. (A real reconnect needs seq-reset
+            // coordination — the receiver's SeqTracker cannot
+            // distinguish a new sender's flush 1 from a replayed old
+            // flush; recorded open.)
+            eprintln!(
+                "[pd] sender poisoned by failed transfer: {e} — restart the prefill \
+                 server (--pd-role prefill) to recover"
             );
+            *guard = None;
+            *poison.lock().unwrap() = Some(e.clone());
         }
-        let tx = guard.as_mut().expect("just initialized");
-        tx.send_header(&header_from_paged(
-            &paged,
-            transfer.position,
-            transfer.seed,
-            transfer.last_logits.clone(),
-            session_id,
-        ))
-        .map_err(|e| format!("send header: {e}"))?;
-        tx.send_pages(paged_to_pages(&paged))
-            .map_err(|e| format!("send pages: {e}"))?;
-        tx.flush().map_err(|e| format!("flush: {e}"))?;
-        Ok::<(), String>(())
+        ship
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
@@ -323,6 +627,23 @@ async fn hydrate_session(
             "pd hydrator is not running (sidecar setup failed?)".into(),
         ));
     }
+    let budget = pd.hydration_timeout(token_ids.len());
+    // fail FAST and LOUD when the budget cannot possibly cover the
+    // request: the KV transfer alone (at the conservative floor rate)
+    // already exceeds it. Better a clean immediate error naming the knob
+    // than a hang that dies at the timeout.
+    if budget < pd.transfer_floor(token_ids.len()) {
+        let mib = pd.transfer_floor(token_ids.len()).as_secs_f64();
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "pd hydration budget {budget:?} cannot cover the KV transfer for a \
+                 {}-token prompt (~{mib:.0}s at the conservative floor rate): raise \
+                 --pd-hydration-timeout",
+                token_ids.len()
+            ),
+        ));
+    }
     let session_id = pd.next_session_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
@@ -341,8 +662,17 @@ async fn hydrate_session(
     let trigger_body =
         serde_json::json!({ "prompt_tokens": token_ids, "seed": seed, "session_id": session_id });
     let peer = pd.peer;
+    // the trigger's HTTP read spans the whole prefill forward + ship on
+    // the worker — it gets the same derived budget as the waiter, plus a
+    // small grace so the WAITER's clean timeout error (naming the knob)
+    // always wins the race instead of a raw socket read error
     let trigger = tokio::task::spawn_blocking(move || {
-        http_post_json(peer, "/tempura/v1/pd/prefill", &trigger_body.to_string())
+        http_post_json(
+            peer,
+            "/tempura/v1/pd/prefill",
+            &trigger_body.to_string(),
+            budget + Duration::from_secs(5),
+        )
     });
     if let Err(e) = trigger
         .await
@@ -352,7 +682,8 @@ async fn hydrate_session(
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
     }
 
-    match tokio::time::timeout(HYDRATION_TIMEOUT, rx).await {
+    let n_tokens = token_ids.len();
+    match tokio::time::timeout(budget, rx).await {
         Ok(Ok(Ok(t))) => Ok(t),
         Ok(Ok(Err(e))) => {
             pd.waiters.lock().unwrap().remove(&session_id);
@@ -367,7 +698,15 @@ async fn hydrate_session(
         }
         Err(_) => {
             pd.waiters.lock().unwrap().remove(&session_id);
-            Err((StatusCode::GATEWAY_TIMEOUT, "hydration timed out".into()))
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "hydration timed out after {budget:?} (the prefill worker did not \
+                     finish shipping KV for a {n_tokens}-token prompt): raise \
+                     --pd-hydration-timeout if the prefill worker is slower than the \
+                     derived budget assumes"
+                ),
+            ))
         }
     }
 }
@@ -779,12 +1118,17 @@ pub fn decode_from_transfer(
     )
 }
 
-fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> Result<(), String> {
+fn http_post_json(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    read_timeout: Duration,
+) -> Result<(), String> {
     use std::io::{Read, Write};
     let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10))
         .map_err(|e| format!("connect prefill worker {addr}: {e}"))?;
     stream
-        .set_read_timeout(Some(HYDRATION_TIMEOUT))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|e| e.to_string())?;
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
@@ -800,7 +1144,15 @@ fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> Result<(), String
         .map_err(|e| format!("read: {e}"))?;
     let status = resp.lines().next().unwrap_or_default().to_string();
     if !status.contains(" 200 ") && !status.ends_with(" 200") {
-        return Err(format!("prefill trigger failed: {status}"));
+        // surface the worker's error body (its clean failure messages —
+        // e.g. the poisoned-sender restart instruction — must reach the
+        // decode role's client, not die at the status line)
+        let body = resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or_default();
+        let snippet: String = body.chars().take(300).collect();
+        return Err(format!("prefill trigger failed: {status} {snippet}"));
     }
     Ok(())
 }
@@ -947,5 +1299,227 @@ mod tests {
         assert_eq!(PdRole::parse("prefill"), Some(PdRole::Prefill));
         assert_eq!(PdRole::parse("decode"), Some(PdRole::Decode));
         assert_eq!(PdRole::parse("monolith"), None);
+    }
+
+    fn demo_pd(override_timeout: Option<Duration>) -> Arc<PdCoordinator> {
+        let (config, model) = build_model();
+        Arc::new(PdCoordinator::new(
+            PdRole::Decode,
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+            Arc::new(model),
+            config,
+            override_timeout,
+            false,
+        ))
+    }
+
+    #[test]
+    fn hydration_timeout_derives_from_prompt_size() {
+        let pd = demo_pd(None);
+        // the floor always applies
+        assert!(pd.hydration_timeout(1) >= HYDRATION_TIMEOUT_FLOOR);
+        // grows with the prompt (compute allowance + wire estimate)
+        let big = pd.hydration_timeout(4096);
+        assert!(big > pd.hydration_timeout(16));
+        // the UPDATE 12 hard limit: a 2795-token prompt whose mono
+        // prefill took ~259 s must derive a budget well above it (250
+        // ms/token alone gives ~699 s)
+        assert!(pd.hydration_timeout(2795).as_secs() >= 800);
+        // a pinned override wins outright
+        let pd = demo_pd(Some(Duration::from_secs(7)));
+        assert_eq!(pd.hydration_timeout(100_000), Duration::from_secs(7));
+    }
+
+    #[test]
+    fn hydration_fail_fast_when_budget_below_transfer_floor() {
+        // a pinned tiny budget vs a prompt whose KV transfer ALONE (at
+        // the conservative floor rate) exceeds it: the request can never
+        // succeed and must fail fast rather than hang
+        let pd = demo_pd(Some(Duration::from_secs(1)));
+        let tokens = 1_000_000;
+        assert!(pd.transfer_floor(tokens) > Duration::from_secs(1));
+        assert!(pd.hydration_timeout(tokens) < pd.transfer_floor(tokens));
+        // with the derived default the budget always covers the floor
+        let pd = demo_pd(None);
+        assert!(pd.hydration_timeout(tokens) >= pd.transfer_floor(tokens));
+    }
+
+    /// The wire shape the router tests ship: 2 layers, 3 kv heads,
+    /// head_dim 4, seq 10, block 4 (3 blocks per layer, last partial).
+    fn demo_transfer(seed: u64) -> tempura_engine::session::SessionTransfer {
+        let num_layers = 2;
+        let num_kv_heads = 3;
+        let head_dim = 4;
+        let seq_len = 10;
+        let stride = num_kv_heads * head_dim;
+        let off = (seed * 10_000) as usize;
+        let mut k_data = Vec::new();
+        let mut v_data = Vec::new();
+        for layer in 0..num_layers {
+            k_data.push(
+                (0..seq_len * stride).map(|i| (i + layer * 100 + off) as f32).collect(),
+            );
+            v_data.push(
+                (0..seq_len * stride).map(|i| -((i + layer * 100 + off) as f32)).collect(),
+            );
+        }
+        tempura_engine::session::SessionTransfer {
+            cache: tempura_engine::kv_cache::KvCacheTransfer {
+                k_data,
+                v_data,
+                seq_len,
+                num_layers,
+                num_kv_heads,
+                head_dim,
+            },
+            position: 10,
+            seed,
+            last_logits: vec![0.25, -0.5, 1.5],
+        }
+    }
+
+    /// Drive the hydrator's routing state directly (no endpoint): session
+    /// B completes, session A's flush is CORRUPT mid-stream (parse error
+    /// + partial events), session C completes after — only A's waiter
+    /// fails, B and C hydrate normally, and A's poisoned tail is
+    /// swallowed.
+    #[test]
+    fn hydrator_router_isolates_corrupt_session() {
+        use tempura_engine::net_transfer::{
+            header_from_session, session_to_pages, Arrived, MultiSessionAssembler,
+            PagedPageAssembler, TransferError,
+        };
+
+        let pd = demo_pd(None);
+        let mut router = HydratorRouter::new(64, 64);
+        let mut multi: MultiSessionAssembler<PagedPageAssembler> = MultiSessionAssembler::new();
+
+        let mut rxs = Vec::new();
+        for sid in 1..=3u64 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pd.waiters.lock().unwrap().insert(sid, tx);
+            rxs.push(rx);
+        }
+
+        let events_for = |sid: u64, seed: u64| -> Vec<Arrived> {
+            let t = demo_transfer(seed);
+            let mut evs = vec![Arrived::Header(header_from_session(&t, 4, sid))];
+            evs.extend(
+                session_to_pages(&t, 4)
+                    .into_iter()
+                    .map(Arrived::Page),
+            );
+            evs
+        };
+
+        // session B (sid 1) completes normally
+        router.on_events(&pd, &mut multi, events_for(1, 11));
+        assert!(multi.session_count() == 0, "B was taken on hydration");
+
+        // session A (sid 2): the flush hits a malformed frame — poll
+        // errors, then delivers the pre-corruption prefix (header + one
+        // page). Only A's waiter must fail.
+        router.on_error(&pd, &mut multi, TransferError::BadPage);
+        let t_a = demo_transfer(22);
+        let a_pages = session_to_pages(&t_a, 4);
+        let mut prefix = vec![Arrived::Header(header_from_session(&t_a, 4, 2))];
+        prefix.push(Arrived::Page(a_pages[0].clone()));
+        router.on_events(&pd, &mut multi, prefix);
+        assert!(router.failed.contains(&2));
+
+        // A's poisoned tail (pages after the bad frame) is swallowed —
+        // no error, no effect on the router state
+        router.on_events(&pd, &mut multi, vec![Arrived::Page(a_pages[1].clone())]);
+
+        // session C (sid 3) completes normally AFTER the corruption
+        router.on_events(&pd, &mut multi, events_for(3, 33));
+
+        let b = rxs.remove(0).blocking_recv().unwrap().unwrap();
+        assert_eq!(b.cache.seq_len, 10);
+        let a = rxs.remove(0).blocking_recv().unwrap();
+        assert!(
+            a.unwrap_err().contains("corrupt"),
+            "A's waiter must fail with the corrupt-stream message"
+        );
+        let c = rxs.remove(0).blocking_recv().unwrap().unwrap();
+        assert_eq!(c.cache.seq_len, 10);
+    }
+
+    /// A page-level assembler error (a foreign page inside session A's
+    /// flush) is attributed to A and fails only A's waiter; the hydrator
+    /// keeps routing.
+    #[test]
+    fn hydrator_router_isolates_rejected_page() {
+        use tempura_engine::net_transfer::{
+            header_from_session, session_to_pages, Arrived, MultiSessionAssembler,
+            PagedPageAssembler, PageId, ShippedPage,
+        };
+
+        let pd = demo_pd(None);
+        let mut router = HydratorRouter::new(64, 64);
+        let mut multi: MultiSessionAssembler<PagedPageAssembler> = MultiSessionAssembler::new();
+
+        let mut rxs = Vec::new();
+        for sid in 1..=2u64 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pd.waiters.lock().unwrap().insert(sid, tx);
+            rxs.push(rx);
+        }
+
+        // session A (sid 1): header + a FOREIGN page (layer out of the
+        // announced shape) — UnexpectedPage, attributed to A
+        let t = demo_transfer(5);
+        router.on_events(
+            &pd,
+            &mut multi,
+            vec![
+                Arrived::Header(header_from_session(&t, 4, 1)),
+                Arrived::Page(ShippedPage {
+                    id: PageId { layer: 9, block: 0 },
+                    valid_tokens: 4,
+                    k: vec![0.0; 48],
+                    v: vec![0.0; 48],
+                }),
+            ],
+        );
+        assert!(router.failed.contains(&1));
+
+        // session B (sid 2) still completes
+        let t_b = demo_transfer(6);
+        let mut evs = vec![Arrived::Header(header_from_session(&t_b, 4, 2))];
+        evs.extend(session_to_pages(&t_b, 4).into_iter().map(Arrived::Page));
+        router.on_events(&pd, &mut multi, evs);
+
+        let a = rxs.remove(0).blocking_recv().unwrap();
+        assert!(
+            a.unwrap_err().contains("malformed transfer"),
+            "A's waiter must fail with the per-session message"
+        );
+        let b = rxs.remove(0).blocking_recv().unwrap().unwrap();
+        assert_eq!(b.cache.seq_len, 10);
+    }
+
+    /// Infra-level backend errors remain global (fail every waiter) —
+    /// the receiver itself is unhealthy.
+    #[test]
+    fn hydrator_router_backend_error_fails_all() {
+        use tempura_engine::net_transfer::{MultiSessionAssembler, PagedPageAssembler};
+
+        let pd = demo_pd(None);
+        let mut router = HydratorRouter::new(64, 64);
+        let mut multi: MultiSessionAssembler<PagedPageAssembler> = MultiSessionAssembler::new();
+
+        let mut rxs = Vec::new();
+        for sid in 1..=2u64 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pd.waiters.lock().unwrap().insert(sid, tx);
+            rxs.push(rx);
+        }
+        router.on_error(&pd, &mut multi, TransferError::Backend("agent died".into()));
+        for rx in rxs {
+            assert!(rx.blocking_recv().unwrap().is_err());
+        }
+        assert!(pd.waiters.lock().unwrap().is_empty());
     }
 }

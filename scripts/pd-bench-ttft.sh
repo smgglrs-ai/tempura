@@ -136,5 +136,7 @@ PY
     done
 done
 echo
-echo "NOTE: pd_ttft hitting ~121s = the 120s HYDRATION_TIMEOUT (prefill took"
-echo "too long; the PD path fails where the monolithic server succeeds)."
+echo "NOTE: since round 13 the hydration timeout is DERIVED per request (120s"
+echo "floor + 250ms/token prefill allowance + KV wire time at 8 MiB/s), so the"
+echo "old 120s hard limit is gone; --pd-hydration-timeout pins it. The timeout"
+echo "paths are gated by scripts/pd-timeout-regression.sh."

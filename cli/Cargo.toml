@@ -19,6 +19,7 @@ cutile = ["tempura-server/cutile"]
 otlp = ["tempura-server/otlp"]
 openmp = ["tempura-server/openmp"]
 nixl = ["tempura-server/nixl"]
+nixl-vram = ["tempura-server/nixl-vram"]
 
 [lints]
 workspace = true
