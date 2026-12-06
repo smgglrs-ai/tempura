@@ -613,7 +613,23 @@ impl CutileDeltaNet {
             return t.reshape(&[n]).map_err(err);
         }
         if crate::q4_capture_active() {
-            panic!("[q4-graph] CutileDeltaNet pool miss n={n} during capture (an unwarmed buffer)");
+            // capture-legal raw alloc: plain cuMemAlloc (no stream op,
+            // no DeviceOp execution lock). The pooled scratch is
+            // write-before-read within every step, so the uninitialized
+            // memory is fine; the view is non-owning and the pool
+            // retains it (a bounded permanent scratch buffer).
+            let ctx = stream.context();
+            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }
+                .map_err(err)?;
+            let t: Tensor<f32> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    ptr,
+                    ctx.clone(),
+                    vec![n as i32],
+                    vec![1],
+                )
+            };
+            return Ok(t);
         }
         if std::env::var("TEMPURA_GDN_BUF_DEBUG").is_ok() {
             eprintln!("[gdn-buf] MISS n={n} (stack empty)");
