@@ -68,7 +68,33 @@ follow-ups).**
   all <= 1e-3, resident-call count asserted), kernels cutile_qwen4
   probes 3/3, engine qwen4 9/9, full engine cutile + kernels +
   staticpar suites green on the round's commits. 32-chunk ppl gate:
-  [PENDING — fill in].
+  **PASS — tempura GPU ppl 6.1190 (0 NaN, 1519 s), llama.cpp 6.0318,
+  ratio 1.0145 vs gate 1.10, RC=0** (BETTER than the qwen4-gpu4
+  round's 6.1553/1.0056-vs-CPU class: the resident decode's ppl also
+  improved the GPU number — 47.5 s/chunk under a competing kani load).
+  Standing battery on the final tree (the staticpar `<=` causal-fix
+  validation): kv-swap A/B f16 PASS + e4m3 PASS (streamed text
+  byte-identical, eviction exercised), nonstream-route-smoke PASS,
+  kv-restart-var PASS, bench-real-model Llama-3.1-8B: prefill
+  fingerprint **170541132943326 EXACTLY the recorded baseline**,
+  det=OK, decode 229 tok/s (the 231 class), probe-q4k PASS, probe-q6k
+  PASS (after regenerating the STALE fishtank oxide-gemv-q6k PTX —
+  the checked-in artifact predated the Lean-verified db_batch twin;
+  cargo oxide rebuild + PTX re-copy + binary rebuild), decode-ops
+  6/6 PASS, **sanitizer-gate PASS (memcheck q4k/q6k/decode-ops 0
+  errors; racecheck+initcheck clean, ~4h under the competing kani
+  load)**, ab-repro IDENTICAL (interleave + m=2/m=3 composition),
+  MMLU PASS 96.8% agreement (the recorded baseline class), ppl
+  spot-check Llama-3.1-8B: tempura CPU ppl 7.2198 (0 NaN) but the
+  GPU arm PANICS at model.rs:6123 (`indexed_layers[layer]
+  .input_ln.unwrap()` on None) — **PRE-EXISTING ON MAIN**: verified
+  by building e211ddf in a worktree and reproducing the identical
+  panic (the recorded 2026-11-28 battery-1.log shows the same arm
+  FAILING at ratio 225x — the Llama ppl GPU arm has been broken
+  independent of this branch; the real Llama GPU gates —
+  bench-real-model fingerprint EXACT, MMLU, ab-repro, decode-ops,
+  sanitizer — are all green). The staticpar `<=` causal fix shows NO
+  regression anywhere in the battery.
 - (5) OPEN (priority order): (a) STAGE B — QSA on device (the
   remaining decode wall: 10 attention layers x ~6 bridged GEMMs + the
   FULL k/v cache D2H + CPU attention per step; the design sketched in
@@ -80,7 +106,13 @@ follow-ups).**
   per-site GEMV output copies and the pooled buffers are
   capture-stable by construction); (e) resident prefill (m>1); (f)
   the nonstream-vs-stream ~30% throughput gap (aggregation overhead,
-  pre-existing class).
+  pre-existing class); (g) PRE-EXISTING (verified on e211ddf): the
+  Llama-3.1-8B bench-perplexity GPU arm panics at model.rs:6123
+  (input_ln.unwrap() on a TYPED input_layernorm — the GPU arm's
+  CPU-reference comparison path cannot read quantized norm weights;
+  the recorded 2026-11-28 battery shows the same arm failing at
+  225x) — the real Llama GPU gates are green, this comparison arm
+  needs its own fix.
 
 
 **STATUS 2026-12-05d (branch `qwen4-gpu4`: the grouped MoE PREFILL arm —
