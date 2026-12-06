@@ -26568,28 +26568,31 @@ impl CutileGpuModel {
         let mut sd = match session.q4_qsa_dev.take() {
             Some(sd) => sd,
             None => Qwen4SessionQsa {
-                slots: (0..rs.qsa_geom.len()).map(|_| Qwen4SessionQsaSlot {
-                    k: Arc::new(
-                        api::zeros::<f32>(&[0])
-                            .sync_on(stream)
-                            .expect("q4_sync_session_qsa: k alloc"),
-                    ),
-                    v: Arc::new(
-                        api::zeros::<f32>(&[0])
-                            .sync_on(stream)
-                            .expect("q4_sync_session_qsa: v alloc"),
-                    ),
-                    pooled: Arc::new(
-                        api::zeros::<f32>(&[0])
-                            .sync_on(stream)
-                            .expect("q4_sync_session_qsa: pooled alloc"),
-                    ),
-                    len: 0,
-                    cap: 0,
-                    pooled_len: 0,
-                    pooled_cap: 0,
-                })
-                .collect(),
+                // 1-element stand-ins (a [0] alloc is rejected); the
+                // first grow replaces them before any valid row exists.
+                slots: (0..rs.qsa_geom.len())
+                    .map(|_| Qwen4SessionQsaSlot {
+                        k: Arc::new(
+                            api::zeros::<f32>(&[1])
+                                .sync_on(stream)
+                                .expect("q4_sync_session_qsa: k alloc"),
+                        ),
+                        v: Arc::new(
+                            api::zeros::<f32>(&[1])
+                                .sync_on(stream)
+                                .expect("q4_sync_session_qsa: v alloc"),
+                        ),
+                        pooled: Arc::new(
+                            api::zeros::<f32>(&[1])
+                                .sync_on(stream)
+                                .expect("q4_sync_session_qsa: pooled alloc"),
+                        ),
+                        len: 0,
+                        cap: 0,
+                        pooled_len: 0,
+                        pooled_cap: 0,
+                    })
+                    .collect(),
             },
         };
         for (gi, g) in rs.qsa_geom.iter().enumerate() {
