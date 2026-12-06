@@ -1,0 +1,1003 @@
+//! Qwen4 QSA (sparse attention) device kernels: the device twin of the
+//! CPU reference's `qsa_sublayer` post-GEMV chain (`engine/src/qwen4.rs`)
+//! -- per-head QK-norm with a strided source (the fused [q|gate]
+//! projection), table-driven partial IMROPE, the MQA indexer pool
+//! scores, and the selected-cells gather attention (cell-index
+//! indirection into the per-session k/v pools, the gemma-4
+//! KV-indirection pattern on the `cutile_flash_attn_head` skeleton).
+//! Op-for-op with the CPU reference per element; the gather attention
+//! uses online softmax (the CPU two-pass order differs -- the usual
+//! class band, probe-gated).
+//!
+//! Layouts: `src` tensors are FLAT row-major; a "block" is one
+//! partition tile. The fused q|gate GEMV output `qfull` is [2*q_dim]
+//! (head h's q at block 2h, gate at block 2h+1, blocks of head_dim).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use cuda_core::Stream;
+use cutile::api;
+use cutile::prelude::{DeviceOp, TileKernel};
+use cutile::tensor::{IntoPartition, Reshape, Tensor};
+
+use crate::{KernelError, Result};
+
+#[cutile::module]
+pub mod kernels {
+    use cutile::core::*;
+
+    /// Per-head RMSNorm over a STRIDED source (the fused [q|gate]
+    /// projection form): head `pid` reads src blocks
+    /// `[src_off + pid*src_stride, +HD)`; the gamma is [HD] shared
+    /// across heads (the CPU `apply_head_rmsnorm`).
+    /// out = x * rsqrt(sum(x*x)*inv_hd + eps) * w. Grid: n_heads.
+    #[cutile::entry()]
+    pub fn qsa_head_rmsnorm<const HD: i32>(
+        out: &mut Tensor<f32, { [HD] }>,
+        src: &Tensor<f32, { [-1] }>,
+        w: &Tensor<f32, { [-1] }>,
+        src_stride: i32,
+        src_off: i32,
+        inv_hd: f32,
+        eps: f32,
+    ) {
+        let pid = program_id(0);
+        let x: Tile<f32, { [HD] }> = src.partition(shape![HD]).load([src_off + pid * src_stride]);
+        let w_t: Tile<f32, { [HD] }> = w.partition(shape![HD]).load([0]);
+        let sq: Tile<f32, { [HD] }> = x * x;
+        let sum: Tile<f32, { [] }> = reduce_sum(sq, 0i32);
+        let sum_tile: Tile<f32, { [1] }> = sum.reshape(shape![1]);
+        let mean_eps =
+            sum_tile * broadcast_scalar(inv_hd, shape![1]) + broadcast_scalar(eps, shape![1]);
+        let scale_tile: Tile<f32, { [1] }> = rsqrt(mean_eps, ftz::Disabled);
+        let s_broad: Tile<f32, { [HD] }> =
+            broadcast_scalar(tile_to_scalar(reduce_sum(scale_tile, 0i32)), shape![HD]);
+        out.store(x * s_broad * w_t);
+    }
+
+    /// Table-driven partial IMROPE (split-half pairs (j, j+pairs) over
+    /// the first rope_dim = 2*PAIRS channels of each head). The table
+    /// is [2*pairs]: block 0 = cos, block 1 = sin, with (1, 0) on the
+    /// FROZEN pairs (the h/w sectors see position 0 -- identity, which
+    /// a (1,0) rotation reproduces bit-exactly). Grid: n_heads *
+    /// (HD/PAIRS) -- one program per [PAIRS] block; blocks 0/1 of each
+    /// head rotate against their partner, the tail copies through.
+    #[cutile::entry()]
+    pub fn qsa_imrope<const HD: i32, const PAIRS: i32>(
+        out: &mut Tensor<f32, { [PAIRS] }>,
+        src: &Tensor<f32, { [-1] }>,
+        table: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid = program_id(0);
+        let bph = HD / PAIRS;
+        let sub = pid % bph;
+        let cos_t: Tile<f32, { [PAIRS] }> = table.partition(shape![PAIRS]).load([0]);
+        let sin_t: Tile<f32, { [PAIRS] }> = table.partition(shape![PAIRS]).load([1]);
+        let own: Tile<f32, { [PAIRS] }> = src.partition(shape![PAIRS]).load([pid]);
+        let rot = if sub == 0 {
+            // low half: a' = a*cos - b*sin (b = the block above)
+            let b: Tile<f32, { [PAIRS] }> = src.partition(shape![PAIRS]).load([pid + 1]);
+            own * cos_t - b * sin_t
+        } else if sub == 1 {
+            // high half: b' = a*sin + b*cos (a = the block below)
+            let a: Tile<f32, { [PAIRS] }> = src.partition(shape![PAIRS]).load([pid - 1]);
+            a * sin_t + own * cos_t
+        } else {
+            own
+        };
+        out.store(rot);
+    }
+
+    /// MQA indexer pool scores: score[j] = inv_sqrt_idx *
+    /// sum_hh max(dot(q_idx[hh], pooled[j]), 0) over the idx query
+    /// heads (the CPU reference's positive-part sum, head order
+    /// ascending). Grid: n_visible.
+    #[cutile::entry()]
+    pub fn qsa_pool_scores<const IDX: i32>(
+        out: &mut Tensor<f32, { [1] }>,
+        q_idx: &Tensor<f32, { [-1] }>,
+        pooled: &Tensor<f32, { [-1] }>,
+        n_idx_h: i32,
+        inv_sqrt_idx: f32,
+    ) {
+        let pid = program_id(0);
+        let zero: Tile<f32, { [1] }> = constant(0.0_f32, shape![1]);
+        let mut acc: Tile<f32, { [1] }> = constant(0.0_f32, shape![1]);
+        let mut hh: i32 = 0;
+        while hh < n_idx_h {
+            let qt: Tile<f32, { [IDX] }> = q_idx.partition(shape![IDX]).load([hh]);
+            let pt: Tile<f32, { [IDX] }> = pooled.partition(shape![IDX]).load([pid]);
+            let dot: Tile<f32, { [] }> = reduce_sum(qt * pt, 0i32);
+            let dot1: Tile<f32, { [1] }> = dot.reshape(shape![1]);
+            acc = acc + select(gt_tile(dot1, zero), dot1, zero);
+            hh = hh + 1;
+        }
+        out.store(acc * broadcast_scalar(inv_sqrt_idx, shape![1]));
+    }
+
+    /// Selected-cells gather attention, SPLIT over cells (flash-decoding,
+    /// the cutile_flash_attn_heads_paged_mla_split pattern): grid
+    /// n_heads*splits, program (h, s) covers cells
+    /// [s*chunk, (s+1)*chunk) with chunk = ceil(n_cells/splits); writes
+    /// partial (acc, m, l) into `pacc` [n_heads*splits*HD] and the
+    /// per-program scalars `pm`/`pl` [n_heads*splits] (empty ranges
+    /// store m=-inf, l=0, acc=0 -- the combine treats them as no-ops).
+    /// Online softmax per split.
+    #[cutile::entry()]
+    pub fn qsa_gather_attn_split<const HD: i32>(
+        pacc: &mut Tensor<f32, { [HD] }>,
+        pm: &mut Tensor<f32, { [1] }>,
+        pl: &mut Tensor<f32, { [1] }>,
+        q: &Tensor<f32, { [-1] }>,
+        k_pool: &Tensor<f32, { [-1] }>,
+        v_pool: &Tensor<f32, { [-1] }>,
+        cells: &Tensor<i32, { [-1] }>,
+        n_cells: i32,
+        splits: i32,
+        kv_blocks: i32,
+        rep: i32,
+        scale: f32,
+    ) {
+        let pid = program_id(0);
+        let h = pid / splits;
+        let s = pid % splits;
+        let kv_h = h / rep;
+        let chunk = (n_cells + splits - 1) / splits;
+        let c0 = s * chunk;
+        let c1 = if c0 + chunk < n_cells { c0 + chunk } else { n_cells };
+        let q_tile: Tile<f32, { [HD] }> = q.partition(shape![HD]).load([h]);
+        let part_k = k_pool.partition(shape![HD]);
+        let part_v = v_pool.partition(shape![HD]);
+        let cs = cells.partition(shape![1]);
+        let mut m: Tile<f32, { [1] }> = constant(f32::NEG_INFINITY, shape![1]);
+        let mut l: Tile<f32, { [1] }> = constant(0.0_f32, shape![1]);
+        let mut acc: Tile<f32, { [HD] }> = constant(0.0_f32, shape![HD]);
+        let two: Tile<f32, { [] }> = constant(2.0_f32, shape![]);
+        let log2_val: f32 = tile_to_scalar(log(two));
+        let scale_log2: Tile<f32, { [1] }> = broadcast_scalar(scale / log2_val, shape![1]);
+        let mut c: i32 = c0;
+        while c < c1 {
+            let cell_t: Tile<i32, { [1] }> = cs.load([c]);
+            let cell: i32 = tile_to_scalar(cell_t.reshape(shape![]));
+            let blk = cell * kv_blocks + kv_h;
+            let k_tile: Tile<f32, { [HD] }> = part_k.load([blk]);
+            let qk_sum: Tile<f32, { [] }> = reduce_sum(q_tile * k_tile, 0i32);
+            let score: Tile<f32, { [1] }> = qk_sum.reshape(shape![1]) * scale_log2;
+            let m_new: Tile<f32, { [1] }> = max_tile(m, score);
+            let alpha: Tile<f32, { [1] }> = exp2(m - m_new, ftz::Disabled);
+            let p: Tile<f32, { [1] }> = exp2(score - m_new, ftz::Disabled);
+            let v_tile: Tile<f32, { [HD] }> = part_v.load([blk]);
+            l = l * alpha + p;
+            acc = acc * alpha.broadcast(shape![HD]) + v_tile * p.broadcast(shape![HD]);
+            m = m_new;
+            c = c + 1;
+        }
+        pacc.store(acc);
+        pm.store(m);
+        pl.store(l);
+    }
+
+    /// Combine the split gather partials in ASCENDING split order
+    /// (fixed, deterministic): out = (sum_s acc_s * exp2(m_s - m_g)) /
+    /// (sum_s l_s * exp2(m_s - m_g)). Grid: n_heads.
+    #[cutile::entry()]
+    pub fn qsa_attn_combine<const HD: i32>(
+        out: &mut Tensor<f32, { [HD] }>,
+        pacc: &Tensor<f32, { [-1] }>,
+        pm: &Tensor<f32, { [-1] }>,
+        pl: &Tensor<f32, { [-1] }>,
+        splits: i32,
+    ) {
+        let h = program_id(0);
+        let m_part = pm.partition(shape![1]);
+        let l_part = pl.partition(shape![1]);
+        let acc_part = pacc.partition(shape![HD]);
+        // global max over the splits (ascending order)
+        let mut m_g: Tile<f32, { [1] }> = constant(f32::NEG_INFINITY, shape![1]);
+        let mut s: i32 = 0;
+        while s < splits {
+            let m_s: Tile<f32, { [1] }> = m_part.load([h * splits + s]);
+            m_g = max_tile(m_g, m_s);
+            s = s + 1;
+        }
+        let mut l_g: Tile<f32, { [1] }> = constant(0.0_f32, shape![1]);
+        let mut acc: Tile<f32, { [HD] }> = constant(0.0_f32, shape![HD]);
+        s = 0;
+        while s < splits {
+            let m_s: Tile<f32, { [1] }> = m_part.load([h * splits + s]);
+            let l_s: Tile<f32, { [1] }> = l_part.load([h * splits + s]);
+            let w: Tile<f32, { [1] }> = exp2(m_s - m_g, ftz::Disabled);
+            l_g = l_g + l_s * w;
+            let a_s: Tile<f32, { [HD] }> = acc_part.load([h * splits + s]);
+            acc = acc + a_s * w.broadcast(shape![HD]);
+            s = s + 1;
+        }
+        out.store(true_div(acc, l_g.broadcast(shape![HD])));
+    }
+
+    /// Sigmoid output gate, in place on the attention output:
+    /// io[h] *= sigmoid(gate[h]) where the gate is the fused q|gate
+    /// projection's high half (block 2*pid+1 of `gate_src`).
+    /// Grid: n_heads.
+    #[cutile::entry()]
+    pub fn qsa_sigmoid_mul<const HD: i32>(
+        io: &mut Tensor<f32, { [HD] }>,
+        gate_src: &Tensor<f32, { [-1] }>,
+    ) {
+        let pid = program_id(0);
+        let g: Tile<f32, { [HD] }> = gate_src.partition(shape![HD]).load([pid * 2 + 1]);
+        let one: Tile<f32, { [HD] }> = broadcast_scalar(1.0_f32, shape![HD]);
+        let neg: Tile<f32, { [HD] }> = broadcast_scalar(-1.0_f32, shape![HD]);
+        let sig: Tile<f32, { [HD] }> = one / (one + exp(g * neg));
+        let r: Tile<f32, { [HD] }> = io.load();
+        io.store(r * sig);
+    }
+}
+
+fn err(e: impl std::fmt::Display) -> KernelError {
+    KernelError::InvalidConfig(e.to_string())
+}
+
+/// Host launcher with a size-keyed LIFO buffer pool (the
+/// CutileQwen4 discipline: single-stream ordering makes pooled reuse
+/// safe; the pool keeps addresses stable across steps).
+pub struct CutileQsa {
+    bufs: RefCell<HashMap<usize, Vec<Tensor<f32>>>>,
+}
+
+unsafe impl Send for CutileQsa {}
+unsafe impl Sync for CutileQsa {}
+
+impl Default for CutileQsa {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CutileQsa {
+    pub fn new() -> Self {
+        Self {
+            bufs: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
+        if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
+            return t.reshape(&[n]).map_err(err);
+        }
+        if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
+            eprintln!("[qsa-buf] MISS n={n} (stack empty)");
+        }
+        Ok(api::zeros::<f32>(&[n])
+            .sync_on(stream)
+            .map_err(err)?)
+    }
+
+    fn put_buf(&self, n: usize, t: Tensor<f32>) {
+        debug_assert_eq!(t.size(), n);
+        self.bufs.borrow_mut().entry(n).or_default().push(t);
+    }
+
+    /// Return a pooled buffer once every consumer launch has been
+    /// issued (stream-ordered).
+    pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
+        if let Ok(t) = Arc::try_unwrap(t) {
+            self.put_buf(t.size(), t);
+        }
+    }
+
+    /// Per-head RMSNorm from a strided source. `src` is flat;
+    /// `src_stride` is in [hd] blocks between consecutive heads (2 for
+    /// the fused q|gate form, 1 otherwise); `src_off` is the first
+    /// head's block (0 for q, `hd` blocks in for the gate half when
+    /// used standalone). `w` is [hd]. Returns [n_heads*hd] (pooled).
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_rmsnorm(
+        &self,
+        stream: &Arc<Stream>,
+        src: &Arc<Tensor<f32>>,
+        w: &Arc<Tensor<f32>>,
+        n_heads: usize,
+        hd: usize,
+        eps: f32,
+        src_stride: usize,
+        src_off: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let n = n_heads * hd;
+        let need = src_off + (n_heads - 1) * src_stride * hd + hd;
+        if src.size() < need || w.size() < hd {
+            return Err(KernelError::DimensionMismatch { expected: need, got: src.size() });
+        }
+        let out = self.take_buf(stream, n)?;
+        let srcf: Arc<Tensor<f32>> = src.reshape(&[src.size()]).map_err(err)?.into();
+        let (out_p, _, _, _, _, _, _) = unsafe {
+            kernels::qsa_head_rmsnorm(
+                out.partition([hd]),
+                srcf.clone(),
+                w.clone(),
+                src_stride as i32,
+                src_off as i32,
+                1.0 / hd as f32,
+                eps,
+            )
+            .generics(vec![hd.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        Ok(Arc::new(out_p.unpartition()))
+    }
+
+    /// Table-driven partial IMROPE over the first `2*pairs` channels
+    /// of each head. `src` [n_heads*head_dim], `table` [2*pairs]
+    /// (cos block, sin block; (1,0) on frozen pairs). Returns
+    /// [n_heads*head_dim] (pooled).
+    pub fn imrope(
+        &self,
+        stream: &Arc<Stream>,
+        src: &Arc<Tensor<f32>>,
+        table: &Arc<Tensor<f32>>,
+        n_heads: usize,
+        head_dim: usize,
+        pairs: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let n = n_heads * head_dim;
+        if src.size() < n || table.size() < 2 * pairs {
+            return Err(KernelError::DimensionMismatch { expected: n, got: src.size() });
+        }
+        assert!(
+            head_dim % pairs == 0 && (head_dim / pairs) >= 2,
+            "qsa_imrope: head_dim {head_dim} not divisible by pairs {pairs}"
+        );
+        let out = self.take_buf(stream, n)?;
+        let srcf: Arc<Tensor<f32>> = src.reshape(&[n]).map_err(err)?.into();
+        let (out_p, _, _) = unsafe {
+            kernels::qsa_imrope(
+                out.partition([pairs]),
+                srcf.clone(),
+                table.clone(),
+            )
+            .generics(vec![head_dim.to_string(), pairs.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        Ok(Arc::new(out_p.unpartition()))
+    }
+
+    /// MQA indexer pool scores over the visible pools. `q_idx`
+    /// [n_idx_h*idx_dim] (normed + roped), `pooled` the device pool
+    /// (>= n_visible*idx_dim; only the first n_visible rows are read).
+    /// Returns the pow2-capacity parent buffer -- read the result
+    /// through [`Self::prefix_view`](&parent, n_visible) and ret_arc
+    /// the parent after the download (the view is a non-owning alias).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pool_scores(
+        &self,
+        stream: &Arc<Stream>,
+        q_idx: &Arc<Tensor<f32>>,
+        pooled: &Arc<Tensor<f32>>,
+        n_visible: usize,
+        n_idx_h: usize,
+        idx_dim: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        if q_idx.size() < n_idx_h * idx_dim || pooled.size() < n_visible * idx_dim || n_visible == 0
+        {
+            return Err(KernelError::DimensionMismatch {
+                expected: n_visible * idx_dim,
+                got: pooled.size(),
+            });
+        }
+        let cap = n_visible.max(64).next_power_of_two();
+        let buf = self.take_buf(stream, cap)?;
+        let parent = Arc::new(buf);
+        // the OUT partition defines the grid -- it must be the exact
+        // [n_visible] prefix view (a cap-sized partition would launch
+        // past the pooled input's valid rows).
+        let view: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                parent.device_pointer().cu_deviceptr(),
+                parent.context().clone(),
+                vec![n_visible as i32],
+                vec![1],
+            )
+        };
+        let (out_p, _, _, _, _) = unsafe {
+            kernels::qsa_pool_scores(
+                view.partition([1]),
+                q_idx.clone(),
+                pooled.clone(),
+                n_idx_h as i32,
+                1.0 / (idx_dim as f32).sqrt(),
+            )
+            .generics(vec![idx_dim.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        let _ = out_p.unpartition();
+        Ok(parent)
+    }
+
+    /// An owned exact-length alias view of the first `n` elements (the
+    /// partition grid must equal the valid region; the pooled buffer's
+    /// tail stays untouched).
+    pub fn prefix_view(t: &Arc<Tensor<f32>>, n: usize) -> Arc<Tensor<f32>> {
+        let view: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                t.device_pointer().cu_deviceptr(),
+                t.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        };
+        Arc::new(view)
+    }
+
+    /// An exact-length i32 alias view (the cells buffer prefix).
+    pub fn prefix_view_i32(t: &Arc<Tensor<i32>>, n: usize) -> Arc<Tensor<i32>> {
+        let view: Tensor<i32> = unsafe {
+            Tensor::<i32>::borrow_raw_parts(
+                t.device_pointer().cu_deviceptr(),
+                t.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        };
+        Arc::new(view)
+    }
+
+    /// Selected-cells gather attention (flash-decoding: split over
+    /// cells + fixed-order combine). `q` [n_heads*hd] (normed + roped);
+    /// `k_pool`/`v_pool` flat [len*kv_dim] rows; `cells` [n_cells] i32
+    /// cell indices. Returns [n_heads*hd] (pooled). The split count is
+    /// n_cells-only (deterministic, composition-stable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_attn(
+        &self,
+        stream: &Arc<Stream>,
+        q: &Arc<Tensor<f32>>,
+        k_pool: &Arc<Tensor<f32>>,
+        v_pool: &Arc<Tensor<f32>>,
+        cells: &Arc<Tensor<i32>>,
+        n_cells: usize,
+        n_heads: usize,
+        hd: usize,
+        kv_dim: usize,
+        n_kv_heads: usize,
+        scale: f32,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let n = n_heads * hd;
+        if q.size() < n || kv_dim % hd != 0 || n_heads % n_kv_heads != 0 || cells.size() < n_cells {
+            return Err(KernelError::DimensionMismatch { expected: n, got: q.size() });
+        }
+        // FIXED split count: the partials sizes (and therefore the
+        // pooled buffers) must be step-invariant -- an n_cells-derived
+        // count grows a NEW buffer size every step (a synced alloc +
+        // full pipeline drain per layer, the measured 4ms regression).
+        // 64 splits: ~24 cells/program at the 2051-cell selection max.
+        let splits = 64usize;
+        let out = self.take_buf(stream, n)?;
+        let pacc = self.take_buf(stream, n_heads * splits * hd)?;
+        let pm = self.take_buf(stream, n_heads * splits)?;
+        let pl = self.take_buf(stream, n_heads * splits)?;
+        let (pacc_p, pm_p, pl_p, _, _, _, _, _, _, _, _, _) = unsafe {
+            kernels::qsa_gather_attn_split(
+                pacc.partition([hd]),
+                pm.partition([1]),
+                pl.partition([1]),
+                q.clone(),
+                k_pool.clone(),
+                v_pool.clone(),
+                cells.clone(),
+                n_cells as i32,
+                splits as i32,
+                (kv_dim / hd) as i32,
+                (n_heads / n_kv_heads) as i32,
+                scale,
+            )
+            .generics(vec![hd.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        let pacc_t = Arc::new(pacc_p.unpartition());
+        let pm_t = Arc::new(pm_p.unpartition());
+        let pl_t = Arc::new(pl_p.unpartition());
+        let (out_p, _, _, _, _) = unsafe {
+            kernels::qsa_attn_combine(
+                out.partition([hd]),
+                pacc_t.clone(),
+                pm_t.clone(),
+                pl_t.clone(),
+                splits as i32,
+            )
+            .generics(vec![hd.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        // the partials are consumed by the combine launch -- return
+        // them to the pool (stream-ordered; the next take reuses)
+        self.ret_arc(pacc_t);
+        self.ret_arc(pm_t);
+        self.ret_arc(pl_t);
+        Ok(Arc::new(out_p.unpartition()))
+    }
+
+    /// Sigmoid output gate IN PLACE on `io` [n_heads*hd] (an owned
+    /// pooled tensor): io[h] *= sigmoid(gate_src block 2h+1). Returns
+    /// `io`.
+    pub fn sigmoid_mul(
+        &self,
+        stream: &Arc<Stream>,
+        io: Tensor<f32>,
+        gate_src: &Arc<Tensor<f32>>,
+        n_heads: usize,
+        hd: usize,
+    ) -> Result<Tensor<f32>> {
+        debug_assert_eq!(io.size(), n_heads * hd);
+        if gate_src.size() < 2 * n_heads * hd {
+            return Err(KernelError::DimensionMismatch {
+                expected: 2 * n_heads * hd,
+                got: gate_src.size(),
+            });
+        }
+        let gf: Arc<Tensor<f32>> = gate_src.reshape(&[2 * n_heads * hd]).map_err(err)?.into();
+        let (io_p, _) = unsafe {
+            kernels::qsa_sigmoid_mul(io.partition([hd]), gf.clone())
+                .generics(vec![hd.to_string()])
+                .async_on(stream)
+                .map_err(err)?
+        };
+        Ok(io_p.unpartition())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probes (the standing rule: random data vs the CPU reference in
+// engine/src/qwen4.rs, same op order)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cutile::prelude::ToHostVec;
+
+    fn dev_stream() -> (Arc<cuda_core::Device>, Arc<Stream>) {
+        let device = Arc::new(cuda_core::Device::new(0).expect("cuda device"));
+        let stream = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream");
+        (device, stream)
+    }
+
+    fn up(stream: &Arc<Stream>, v: &[f32]) -> Arc<Tensor<f32>> {
+        api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+            .into()
+    }
+
+    fn up_i32(stream: &Arc<Stream>, v: &[i32]) -> Arc<Tensor<i32>> {
+        api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+            .into()
+    }
+
+    fn down(stream: &Arc<Stream>, t: &Arc<Tensor<f32>>) -> Vec<f32> {
+        t.to_host_vec()
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+    }
+
+    fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let h = (seed.wrapping_mul(i as u64 + 1)).wrapping_mul(6364136223846793005);
+                ((h >> 33) as i32 % 2001) as f32 / 1000.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn sigmoid(x: f32) -> f32 {
+        1.0 / (1.0 + (-x).exp())
+    }
+
+    #[test]
+    fn qsa_head_rmsnorm_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        // fused q|gate form: 6 heads of 32, qfull [2*q_dim]
+        let (n_heads, hd) = (6usize, 32usize);
+        let qfull = rand_vec(2 * n_heads * hd, 11);
+        let w = rand_vec(hd, 12);
+        let eps = 1e-5f32;
+        let mut expect = vec![0.0f32; n_heads * hd];
+        for h in 0..n_heads {
+            let off = 2 * h * hd;
+            let mut sum_sq = 0.0f32;
+            for i in 0..hd {
+                sum_sq += qfull[off + i] * qfull[off + i];
+            }
+            let inv = 1.0 / ((sum_sq / hd as f32 + eps).sqrt());
+            for i in 0..hd {
+                expect[h * hd + i] = qfull[off + i] * inv * w[i];
+            }
+        }
+        let q = CutileQsa::new();
+        let out = q
+            .head_rmsnorm(&stream, &up(&stream, &qfull), &up(&stream, &w), n_heads, hd, eps, 2, 0)
+            .unwrap();
+        let got = down(&stream, &out);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-5, "head_rmsnorm max diff {max:.3e}");
+
+        // plain stride-1 form (k / q_idx)
+        let src = rand_vec(n_heads * hd, 13);
+        let mut expect = vec![0.0f32; n_heads * hd];
+        for h in 0..n_heads {
+            let off = h * hd;
+            let mut sum_sq = 0.0f32;
+            for i in 0..hd {
+                sum_sq += src[off + i] * src[off + i];
+            }
+            let inv = 1.0 / ((sum_sq / hd as f32 + eps).sqrt());
+            for i in 0..hd {
+                expect[off + i] = src[off + i] * inv * w[i];
+            }
+        }
+        let out = q
+            .head_rmsnorm(&stream, &up(&stream, &src), &up(&stream, &w), n_heads, hd, eps, 1, 0)
+            .unwrap();
+        let got = down(&stream, &out);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-5, "head_rmsnorm (plain) max diff {max:.3e}");
+    }
+
+    /// The CPU reference's uses_p derivation (imrope_text) for the
+    /// probe tables.
+    fn uses_p(sections: &[u32; 4], pairs: usize) -> Vec<bool> {
+        let (s0, s1, s2) = (sections[0] as usize, sections[1] as usize, sections[2] as usize);
+        (0..pairs)
+            .map(|j| {
+                if j % 3 == 0 && j < 3 * s0 {
+                    true
+                } else if j % 3 == 1 && j < 3 * s1 {
+                    false
+                } else if j % 3 == 2 && j < 3 * s2 {
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn qsa_imrope_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        // 35B class: head_dim 256, rope_dim 64 (pairs 32), sections
+        // [11, 11, 10, 0] -- 2 rotating + 6 tail blocks per head
+        let (n_heads, hd, rope_dim) = (4usize, 256usize, 64usize);
+        let pairs = rope_dim / 2;
+        let sections = [11u32, 11, 10, 0];
+        let base = 1e7f32;
+        let attn_factor = 1.0f32;
+        let pos = 37u32;
+        let theta_scale = base.powf(-2.0 / rope_dim as f32);
+        let mut table = vec![0.0f32; 2 * pairs];
+        let rot = uses_p(&sections, pairs);
+        for j in 0..pairs {
+            if rot[j] {
+                let theta = pos as f32 * theta_scale.powi(j as i32);
+                table[j] = theta.cos() * attn_factor;
+                table[pairs + j] = theta.sin() * attn_factor;
+            } else {
+                table[j] = 1.0;
+                table[pairs + j] = 0.0;
+            }
+        }
+        let src = rand_vec(n_heads * hd, 21);
+        // CPU reference (imrope_text, m=1)
+        let mut expect = src.clone();
+        for hh in 0..n_heads {
+            let base_off = hh * hd;
+            for j in 0..pairs {
+                if !rot[j] {
+                    continue;
+                }
+                let cos = table[j];
+                let sin = table[pairs + j];
+                let (a, b) = (base_off + j, base_off + j + pairs);
+                let (x0, x1) = (expect[a], expect[b]);
+                expect[a] = x0 * cos - x1 * sin;
+                expect[b] = x0 * sin + x1 * cos;
+            }
+        }
+        let q = CutileQsa::new();
+        let out = q
+            .imrope(
+                &stream,
+                &up(&stream, &src),
+                &up(&stream, &table),
+                n_heads,
+                hd,
+                pairs,
+            )
+            .unwrap();
+        let got = down(&stream, &out);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-5, "imrope max diff {max:.3e}");
+
+        // tiny-config class: head_dim 32 == rope_dim (bph = 2)
+        let (n_heads, hd, rope_dim) = (3usize, 32usize, 32usize);
+        let pairs = rope_dim / 2;
+        let sections = [2u32, 2, 1, 0];
+        let mut table = vec![0.0f32; 2 * pairs];
+        let rot = uses_p(&sections, pairs);
+        for j in 0..pairs {
+            if rot[j] {
+                let theta = pos as f32 * 10000f32.powf(-2.0 / rope_dim as f32).powi(j as i32);
+                table[j] = theta.cos();
+                table[pairs + j] = theta.sin();
+            } else {
+                table[j] = 1.0;
+                table[pairs + j] = 0.0;
+            }
+        }
+        let src = rand_vec(n_heads * hd, 22);
+        let mut expect = src.clone();
+        for hh in 0..n_heads {
+            let base_off = hh * hd;
+            for j in 0..pairs {
+                if !rot[j] {
+                    continue;
+                }
+                let (cos, sin) = (table[j], table[pairs + j]);
+                let (a, b) = (base_off + j, base_off + j + pairs);
+                let (x0, x1) = (expect[a], expect[b]);
+                expect[a] = x0 * cos - x1 * sin;
+                expect[b] = x0 * sin + x1 * cos;
+            }
+        }
+        let out = q
+            .imrope(
+                &stream,
+                &up(&stream, &src),
+                &up(&stream, &table),
+                n_heads,
+                hd,
+                pairs,
+            )
+            .unwrap();
+        let got = down(&stream, &out);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-5, "imrope (tiny) max diff {max:.3e}");
+    }
+
+    #[test]
+    fn qsa_pool_scores_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (n_idx_h, idx_dim, n_visible) = (4usize, 128usize, 37usize);
+        let q_idx = rand_vec(n_idx_h * idx_dim, 31);
+        let pooled = rand_vec((n_visible + 5) * idx_dim, 32); // pool tail beyond n_visible
+        let inv_sqrt_idx = 1.0 / (idx_dim as f32).sqrt();
+        let mut expect = vec![0.0f32; n_visible];
+        for j in 0..n_visible {
+            let mut s = 0.0f32;
+            for hh in 0..n_idx_h {
+                let mut dot = 0.0f32;
+                for i in 0..idx_dim {
+                    dot += q_idx[hh * idx_dim + i] * pooled[j * idx_dim + i];
+                }
+                if dot > 0.0 {
+                    s += dot;
+                }
+            }
+            expect[j] = s * inv_sqrt_idx;
+        }
+        let q = CutileQsa::new();
+        let parent = q
+            .pool_scores(
+                &stream,
+                &up(&stream, &q_idx),
+                &up(&stream, &pooled),
+                n_visible,
+                n_idx_h,
+                idx_dim,
+            )
+            .unwrap();
+        let out = CutileQsa::prefix_view(&parent, n_visible);
+        let got = down(&stream, &out);
+        q.ret_arc(parent);
+        assert_eq!(got.len(), n_visible);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-4, "pool_scores max diff {max:.3e}");
+    }
+
+    #[test]
+    fn qsa_gather_attn_and_sigmoid_mul_match_cpu() {
+        let (_d, stream) = dev_stream();
+        // 35B class: 16 heads, 2 kv heads, hd 256; a pool of 40 cells,
+        // 13 selected (sorted, with dups impossible by construction)
+        let (n_heads, n_kv, hd, n_cells_total) = (16usize, 2usize, 256usize, 40usize);
+        let kv_dim = n_kv * hd;
+        let q = rand_vec(n_heads * hd, 41);
+        let k_pool = rand_vec(n_cells_total * kv_dim, 42);
+        let v_pool = rand_vec(n_cells_total * kv_dim, 43);
+        let mut cells: Vec<i32> = (0..n_cells_total as i32).collect();
+        // deterministic "selection": drop every 3rd cell
+        cells.retain(|&c| c % 3 != 0);
+        let n_cells = cells.len();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let rep = n_heads / n_kv;
+        // CPU reference (the qsa_sublayer two-pass order)
+        let mut expect = vec![0.0f32; n_heads * hd];
+        for hh in 0..n_heads {
+            let kh = hh / rep;
+            let mut cell_scores = vec![0.0f32; n_cells];
+            let mut max_s = f32::NEG_INFINITY;
+            for (ci, &c) in cells.iter().enumerate() {
+                let mut dot = 0.0f32;
+                for i in 0..hd {
+                    dot += q[hh * hd + i] * k_pool[c as usize * kv_dim + kh * hd + i];
+                }
+                let sc = dot * scale;
+                cell_scores[ci] = sc;
+                if sc > max_s {
+                    max_s = sc;
+                }
+            }
+            let mut denom = 0.0f32;
+            for cs in cell_scores.iter_mut() {
+                *cs = (*cs - max_s).exp();
+                denom += *cs;
+            }
+            for i in 0..hd {
+                expect[hh * hd + i] = 0.0;
+            }
+            for (ci, &c) in cells.iter().enumerate() {
+                let p = cell_scores[ci] / denom;
+                for i in 0..hd {
+                    expect[hh * hd + i] += p * v_pool[c as usize * kv_dim + kh * hd + i];
+                }
+            }
+        }
+        let qa = CutileQsa::new();
+        let cells_t = up_i32(&stream, &cells);
+        let out = qa
+            .gather_attn(
+                &stream,
+                &up(&stream, &q),
+                &up(&stream, &k_pool),
+                &up(&stream, &v_pool),
+                &cells_t,
+                n_cells,
+                n_heads,
+                hd,
+                kv_dim,
+                n_kv,
+                scale,
+            )
+            .unwrap();
+        let got = down(&stream, &out);
+        // online softmax vs two-pass: sum-order class band
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-4, "gather_attn max diff {max:.3e}");
+
+        // sigmoid_mul (fused q|gate source)
+        let qfull = rand_vec(2 * n_heads * hd, 44);
+        let mut expect2 = got.clone();
+        for h in 0..n_heads {
+            for i in 0..hd {
+                let g = qfull[2 * h * hd + hd + i];
+                expect2[h * hd + i] *= sigmoid(g);
+            }
+        }
+        let io = Arc::try_unwrap(out).unwrap();
+        let io = qa
+            .sigmoid_mul(&stream, io, &up(&stream, &qfull), n_heads, hd)
+            .unwrap();
+        let got2 = down(&stream, &Arc::new(io));
+        let max = got2
+            .iter()
+            .zip(&expect2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-5, "sigmoid_mul max diff {max:.3e}");
+    }
+
+    #[test]
+    fn qsa_launch_overhead_probe() {
+        let (_d, stream) = dev_stream();
+        // 35B shapes: isolate the HOST cost of repeated wrapper calls
+        // (the decode-step launch storm attribution).
+        let (n_heads, n_kv, hd, idx_dim, n_idx_h) =
+            (16usize, 2usize, 256usize, 128usize, 4usize);
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let src = rand_vec(2 * q_dim, 51);
+        let w = rand_vec(hd, 52);
+        let src_t = up(&stream, &src);
+        let w_t = up(&stream, &w);
+        let q = CutileQsa::new();
+        // warm-up (site cache + buffer pool)
+        for _ in 0..20 {
+            let o = q.head_rmsnorm(&stream, &src_t, &w_t, n_heads, hd, 1e-5, 2, 0).unwrap();
+            q.ret_arc(o);
+        }
+        let _ = stream.synchronize();
+        let n = 300usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            let o = q.head_rmsnorm(&stream, &src_t, &w_t, n_heads, hd, 1e-5, 2, 0).unwrap();
+            q.ret_arc(o);
+        }
+        let host_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let _ = stream.synchronize();
+        eprintln!("[qsa-probe] head_rmsnorm host {:.1}us/call", host_us);
+
+        // gather_attn with a 700-cell selection (decode-class)
+        let n_cells_total = 700usize;
+        let k_pool = rand_vec(n_cells_total * kv_dim, 53);
+        let v_pool = rand_vec(n_cells_total * kv_dim, 54);
+        let qv = rand_vec(q_dim, 55);
+        let cells: Vec<i32> = (0..n_cells_total as i32).collect();
+        let cells_t = up_i32(&stream, &cells);
+        let k_t = up(&stream, &k_pool);
+        let v_t = up(&stream, &v_pool);
+        let q_t = up(&stream, &qv);
+        let scale = 1.0 / (hd as f32).sqrt();
+        for _ in 0..20 {
+            let o = q
+                .gather_attn(
+                    &stream, &q_t, &k_t, &v_t, &cells_t, n_cells_total, n_heads, hd, kv_dim,
+                    n_kv, scale,
+                )
+                .unwrap();
+            q.ret_arc(o);
+        }
+        let _ = stream.synchronize();
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            let o = q
+                .gather_attn(
+                    &stream, &q_t, &k_t, &v_t, &cells_t, n_cells_total, n_heads, hd, kv_dim,
+                    n_kv, scale,
+                )
+                .unwrap();
+            q.ret_arc(o);
+        }
+        let host_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let _ = stream.synchronize();
+        let wall_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        eprintln!("[qsa-probe] gather_attn(700 cells) host {:.1}us wall {:.1}us/call", host_us, wall_us);
+    }
+}

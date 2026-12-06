@@ -14638,6 +14638,20 @@ mod tests {
             resident_calls >= 6,
             "qwen4 resident path never ran (eligible tiny config)"
         );
+        // Stage B: the QSA attention sublayers must have run on the
+        // device through the same ladder (multi-step decode carry +
+        // prefill-after-decode flush exercise the device pools, the
+        // stale re-sync, and the host-cache mirror).
+        let qsa_calls = wrapper
+            .gpu_model
+            .as_ref()
+            .map(|g| g.q4_qsa_call_count())
+            .unwrap_or(0);
+        eprintln!("[q4-gpu-test] qsa device decode steps: {qsa_calls}");
+        assert!(
+            qsa_calls >= 6,
+            "qwen4 QSA device path never ran (eligible tiny config)"
+        );
     }
 
     /// qwen4 tiny config with MoE-blob-eligible shapes: h=256 (Q4K

@@ -186,6 +186,27 @@ fn rms_norm_row(x: &mut [f32], w: &[f32], eps: f32) {
     CpuRMSNorm.forward(x, w, x.len(), eps).unwrap();
 }
 
+/// The IMROPE sector rule: which pairs rotate with the position (the
+/// t/e sectors) vs stay frozen at identity (the h/w sectors -- text
+/// tokens see position 0 there). Shared by `imrope_text` and the GPU
+/// path's rope-table builder.
+pub(crate) fn imrope_uses_p(sections: &[u32; 4], pairs: usize) -> Vec<bool> {
+    let (s0, s1, s2) = (sections[0] as usize, sections[1] as usize, sections[2] as usize);
+    (0..pairs)
+        .map(|j| {
+            if j % 3 == 0 && j < 3 * s0 {
+                true // t -> p
+            } else if j % 3 == 1 && j < 3 * s1 {
+                false // h -> 0 (frozen)
+            } else if j % 3 == 2 && j < 3 * s2 {
+                false // w -> 0 (frozen)
+            } else {
+                true // e -> p
+            }
+        })
+        .collect()
+}
+
 /// Text-mode IMROPE (llama.cpp ggml_rope_multi with
 /// GGML_ROPE_TYPE_IMROPE, ggml_mrope_cache_init is_imrope=true):
 /// split-half pairs (j, j + rope_dim/2) over the first `rope_dim`
@@ -208,20 +229,7 @@ fn imrope_text(
     attn_factor: f32,
 ) {
     let pairs = rope_dim / 2;
-    let (s0, s1, s2) = (sections[0] as usize, sections[1] as usize, sections[2] as usize);
-    let uses_p: Vec<bool> = (0..pairs)
-        .map(|j| {
-            if j % 3 == 0 && j < 3 * s0 {
-                true // t -> p
-            } else if j % 3 == 1 && j < 3 * s1 {
-                false // h -> 0 (frozen)
-            } else if j % 3 == 2 && j < 3 * s2 {
-                false // w -> 0 (frozen)
-            } else {
-                true // e -> p
-            }
-        })
-        .collect();
+    let uses_p = imrope_uses_p(sections, pairs);
     let theta_scale = base.powf(-2.0 / rope_dim as f32);
     // per-pair cos/sin for each distinct position
     for t in 0..m {
@@ -590,7 +598,7 @@ fn gdn_sublayer_qwen4(
 /// The QSA indexer selection for one query: the cells of the top pools
 /// plus the incomplete tail (llama.cpp build_qsa_sel +
 /// llama_memory_hybrid_idx set_input_kpool, single-sequence cache order).
-fn qsa_select_cells(
+pub(crate) fn qsa_select_cells(
     pooled_scores: &[f32], // visible-pool scores for THIS query
     n_visible: usize,
     kpool: usize,
@@ -625,6 +633,93 @@ fn qsa_select_cells(
     cells.sort_unstable();
     cells.dedup();
     cells
+}
+
+/// Compute + store the pooled indexer keys for pools `prev..n_complete`
+/// (the mean of the `kpool` member raw keys, RMSNorm, rope at the FIRST
+/// member's position). `q4state.idx_raw` must already hold the member
+/// rows. Returns the computed rows (pool order) -- shared by the CPU
+/// reference and the device-resident GPU path's host mirror.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qsa_pool_rows(
+    q4state: &mut Qwen4State,
+    attn_idx: usize,
+    prev: usize,
+    n_complete: usize,
+    kpool: usize,
+    idx_dim: usize,
+    iknw: &[f32],
+    eps: f32,
+    idx_rope_dim: usize,
+    sections: &[u32; 4],
+    theta: f32,
+    attn_factor: f32,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity((n_complete - prev) * idx_dim);
+    {
+        let pooled = &mut q4state.idx_pooled[attn_idx];
+        if pooled.len() < n_complete * idx_dim {
+            pooled.resize(n_complete * idx_dim, 0.0);
+        }
+    }
+    for j in prev..n_complete {
+        let raw = &q4state.idx_raw[attn_idx];
+        let mut row = vec![0.0f32; idx_dim];
+        for kk in 0..kpool {
+            let src = (j * kpool + kk) * idx_dim;
+            for i in 0..idx_dim {
+                row[i] += raw[src + i];
+            }
+        }
+        for v in row.iter_mut() {
+            *v /= kpool as f32;
+        }
+        rms_norm_row(&mut row, iknw, eps);
+        let pos = [(j * kpool) as u32];
+        imrope_text(&mut row, 1, 1, idx_dim, idx_rope_dim, sections, &pos, theta, attn_factor);
+        q4state.idx_pooled[attn_idx][j * idx_dim..(j + 1) * idx_dim].copy_from_slice(&row);
+        out.extend_from_slice(&row);
+    }
+    out
+}
+
+/// Stage-B timing attribution (TEMPURA_Q4_QSA_TIMING=1): per-phase
+/// nanosecond totals across every QSA layer, printed every 100 layers.
+pub(crate) fn qsa_timing_add(tag: &str, ns: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const TAGS: [&str; 8] = [
+        "proj", "norm", "rope", "append", "idxhost", "select", "gather", "oproj",
+    ];
+    static TOTALS: [AtomicU64; 8] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let idx = TAGS.iter().position(|t| *t == tag).unwrap_or(7);
+    TOTALS[idx].fetch_add(ns, Ordering::Relaxed);
+    // COUNT ticks LAYERS (the "oproj" tag fires exactly once per layer)
+    let n = if tag == "oproj" { COUNT.fetch_add(1, Ordering::Relaxed) } else { COUNT.load(Ordering::Relaxed) };
+    if tag == "oproj" && n % 20 == 19 {
+        let layers = n as f64 + 1.0;
+        let parts: Vec<String> = TAGS
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    "{}={:.3}ms",
+                    t,
+                    TOTALS[i].load(Ordering::Relaxed) as f64 / 1e6 / layers
+                )
+            })
+            .collect();
+        eprintln!("[qsa-timing] per-layer avg: {}", parts.join(" "));
+    }
 }
 
 /// PLE n-gram row indices for one token (llama.cpp
@@ -994,6 +1089,8 @@ fn forward_qwen4_exec(
     // The CPU DeltaNet state advanced: the per-session DEVICE GDN copy
     // (if any) is now behind -- the next resident decode re-syncs.
     session.q4_gdn_dev_stale = true;
+    // Same for the device QSA pools (k/v mirror + idx_pooled mirror).
+    session.q4_qsa_dev_stale = true;
     session.cache.advance(m);
     session.position += m;
     logits
@@ -1103,29 +1200,20 @@ pub(crate) fn qsa_sublayer(
             .unwrap();
         let n_complete = (p0 + m) / kpool;
         let prev = (q4state.idx_pooled[attn_idx].len() / idx_dim).min(n_complete);
-        {
-            let pooled = &mut q4state.idx_pooled[attn_idx];
-            if pooled.len() < n_complete * idx_dim {
-                pooled.resize(n_complete * idx_dim, 0.0);
-            }
-        }
-        for j in prev..n_complete {
-            let mut row = vec![0.0f32; idx_dim];
-            for kk in 0..kpool {
-                let src = (j * kpool + kk) * idx_dim;
-                for i in 0..idx_dim {
-                    row[i] += raw[src + i];
-                }
-            }
-            for v in row.iter_mut() {
-                *v /= kpool as f32;
-            }
-            rms_norm_row(&mut row, iknw, eps);
-            let pos = [(j * kpool) as u32];
-            imrope_text(&mut row, 1, 1, idx_dim, idx_rope_dim, &q4.rope_sections, &pos, cfg.rope_theta, cfg.rope_attn_factor);
-            let dst = j * idx_dim;
-            q4state.idx_pooled[attn_idx][dst..dst + idx_dim].copy_from_slice(&row);
-        }
+        let _ = qsa_pool_rows(
+            q4state,
+            attn_idx,
+            prev,
+            n_complete,
+            kpool,
+            idx_dim,
+            iknw,
+            eps,
+            idx_rope_dim,
+            &q4.rope_sections,
+            cfg.rope_theta,
+            cfg.rope_attn_factor,
+        );
     }
 
     // -- KV append + selection + attention ----------------------------------
