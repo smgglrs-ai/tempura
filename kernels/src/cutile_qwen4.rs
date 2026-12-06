@@ -584,28 +584,69 @@ mod tests {
         q.ret_arc(lo);
         q.ret_arc(mixed);
 
-        // capture the same chain on the SAME pooled buffers
+        // isolated single-launch captures: which site rejects capture?
         let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
-        unsafe { stream.begin_capture(relaxed) }.expect("begin_capture");
-        let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            eprintln!("[cap-probe] lo_silu FIRST (divisible)");
-            let lo2 = q.lo_silu(&stream, &src_div, m, lr, hc, lr).unwrap();
-            q.ret_arc(lo2);
-            eprintln!("[cap-probe] hc_norm second");
-            let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
-            eprintln!("[cap-probe] lo_silu n_lo={n_lo} (row_stride fallback)");
-            let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
-            eprintln!("[cap-probe] hc_mix");
-            let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
-            eprintln!("[cap-probe] all launched");
-            q.ret_arc(xn);
-            q.ret_arc(lo);
-            q.ret_arc(mixed);
-        }));
-        if cap.is_err() {
-            let _ = unsafe { stream.end_capture() };
-            panic!("capture of the qwen4 elementwise chain panicked");
+        let mut failed_sites: Vec<&str> = Vec::new();
+        for (tag, op) in [
+            ("hc_norm", 0usize),
+            ("lo_silu", 1usize),
+            ("hc_mix", 2usize),
+            ("hc_combine", 3usize),
+        ] {
+            let r = (|| -> Result<(), tempura_kernels::KernelError> {
+                unsafe { stream.begin_capture(relaxed) }
+                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?;
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match op {
+                        0 => {
+                            q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+                        }
+                        1 => {
+                            q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
+                        }
+                        2 => {
+                            q.hc_mix(&stream, &x, &gate, m, h, hc).unwrap();
+                        }
+                        _ => {
+                            let t = api::copy_host_vec_to_device(&Arc::new(rand_vec(
+                                m * hc * h, 96,
+                            )))
+                            .sync_on(&stream)
+                            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?;
+                            let r = q
+                                .hc_combine(&stream, t, &block, &inj, m, h, hc, n_lo, lr)
+                                .unwrap();
+                            let _ = down(&stream, &Arc::new(r));
+                        }
+                    }
+                }));
+                let g = unsafe { stream.end_capture() };
+                if r.is_err() {
+                    return Err(tempura_kernels::KernelError::InvalidConfig(
+                        "launch panicked under capture".into(),
+                    ));
+                }
+                match g {
+                    Ok(cu_graph) => unsafe {
+                        cuda_core::sys::cuGraphDestroy(cu_graph);
+                    },
+                    Err(e) => {
+                        return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                            "end_capture: {e:?}"
+                        )))
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = r {
+                eprintln!("[cap-probe] {tag} FAILED under capture: {e}");
+                failed_sites.push(tag);
+            } else {
+                eprintln!("[cap-probe] {tag} captures OK");
+            }
+            stream.synchronize().ok();
         }
+        assert!(failed_sites.is_empty(), "capture-illegal sites: {failed_sites:?}");
         let cu_graph = match unsafe { stream.end_capture() } {
             Ok(g) => g,
             Err(e) => panic!("end_capture failed: {e:?}"),
