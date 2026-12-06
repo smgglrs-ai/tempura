@@ -559,7 +559,8 @@ mod tests {
         let x = up(&stream, &rand_vec(m * hc * h, 91));
         let w = up(&stream, &rand_vec(hc * h, 92));
         let src = up(&stream, &rand_vec(m * n_lo, 93));
-        let inj = up(&stream, &rand_vec(m * n_lo, 94));
+        // the combine's inject source is the mixer's lo output [m*lr]
+        let inj = up(&stream, &rand_vec(m * lr, 94));
         let block = up(&stream, &rand_vec(m * h, 95));
         let eps = 1e-5f32;
 
