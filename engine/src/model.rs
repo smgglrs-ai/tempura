@@ -14779,6 +14779,73 @@ mod tests {
         );
     }
 
+    /// The qwen4 m=1 decode CUDA graph (the mla-graph template,
+    /// segmented around the in-step host work): graph ON vs graph OFF
+    /// must be BIT-IDENTICAL at every decode step (the nll-exactness
+    /// bar; the tiny config arms QSA + PLE + the grouped MoE blobs +
+    /// device routing, so the full segment set is exercised).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_decode_graph_matches_eager() {
+        let cfg = qwen4_moe_tiny_config();
+        let prompt: Vec<u32> = (0..12).collect();
+        let toks = [5u32, 7, 3, 9, 1, 4, 6, 2, 8, 0, 5, 7, 3, 9];
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 23));
+        let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
+        if !gpu.qwen4_moe_available() {
+            // No oxide q4k module (or blobs otherwise ineligible): the
+            // graph cannot run in this build -- nothing to gate.
+            eprintln!("[q4-graph-test] no moe blobs built; skipping");
+            return;
+        }
+
+        // Arm A: graph OFF (the eager resident forward).
+        gpu.set_q4_graph_enabled(false);
+        let mut s_a = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_a, &prompt);
+        let mut logits_a: Vec<f32> = Vec::new();
+        for &tok in &toks {
+            logits_a = wrapper.forward(&mut s_a, &[tok]);
+            assert!(logits_a.iter().all(|v| v.is_finite()));
+        }
+
+        // Arm B: graph ON (fresh session on the same model: 3 eager
+        // warm-up steps, capture, then replays).
+        gpu.set_q4_graph_enabled(true);
+        let mut s_b = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_b, &prompt);
+        let replays_before = gpu.q4_graph_replay_count();
+        for (i, &tok) in toks.iter().enumerate() {
+            let l_b = wrapper.forward(&mut s_b, &[tok]);
+            assert!(
+                l_b.iter().all(|v| v.is_finite()),
+                "graph decode step {i} produced NaN/Inf"
+            );
+            assert_eq!(
+                logits_a.len(),
+                l_b.len(),
+                "graph/eager vocab mismatch at step {i}"
+            );
+            let max_diff = logits_a
+                .iter()
+                .zip(l_b.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff == 0.0,
+                "qwen4 decode graph diverges from eager at step {i}: max |diff| {max_diff:.3e}"
+            );
+        }
+        let replays = gpu.q4_graph_replay_count() - replays_before;
+        eprintln!("[q4-graph-test] graph replays: {replays}");
+        assert!(
+            replays >= 1,
+            "qwen4 decode graph never replayed (eligible tiny config)"
+        );
+    }
+
     /// The grouped MoE PREFILL arm (stage-2 round 3): the m>1 chunk must
     /// take the grouped blob path (asserted via the call counter) and
     /// match (a) the per-expert bridge route on the SAME weights and
