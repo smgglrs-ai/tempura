@@ -786,6 +786,7 @@ pub async fn completions_pd(
             req.model.clone(),
             format!("cmpl-{}", uuid::Uuid::new_v4()),
             StreamChunkShape::TextCompletion,
+            false,
         )
         .await;
         return Ok(PdCompletion::Stream(response));
@@ -847,6 +848,7 @@ async fn stream_decode_sse(
     model_name: String,
     request_id: String,
     shape: StreamChunkShape,
+    expect_thinking: bool,
 ) -> axum::response::Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use tokio_stream::wrappers::ReceiverStream;
@@ -872,6 +874,8 @@ async fn stream_decode_sse(
     tokio::spawn(async move {
         let mut generated: Vec<u32> = Vec::new();
         let mut prev_text = String::new();
+        let mut thinking_filter =
+            crate::thinking::ThinkingStreamFilter::new(expect_thinking);
         while let Some(t) = tok_rx.recv().await {
             generated.push(t);
             let text = tokenizer.decode(&generated).unwrap_or_default();
@@ -893,6 +897,15 @@ async fn stream_decode_sse(
                 })
                 .to_string(),
                 StreamChunkShape::Chat => {
+                    let (reasoning_delta, content_delta) = match thinking_filter.feed(&delta) {
+                        crate::thinking::Delta::Reasoning(r) => (Some(r), None),
+                        crate::thinking::Delta::Content(c) => (None, Some(c)),
+                    };
+                    if reasoning_delta.as_ref().is_some_and(|r| r.is_empty())
+                        || content_delta.as_ref().is_some_and(|c| c.is_empty())
+                    {
+                        continue;
+                    }
                     let chunk = crate::sse::ChatCompletionChunk {
                         id: request_id.clone(),
                         object: "chat.completion.chunk".to_string(),
@@ -902,8 +915,8 @@ async fn stream_decode_sse(
                             index: 0,
                             delta: crate::sse::ChunkDelta {
                                 role: None,
-                                content: Some(delta.to_string()),
-                                reasoning_content: None,
+                                content: content_delta,
+                                reasoning_content: reasoning_delta,
                                 tool_calls: None,
                             },
                             finish_reason: None,
@@ -915,6 +928,30 @@ async fn stream_decode_sse(
             };
             if ev_tx.send(Ok(Event::default().data(data))).await.is_err() {
                 break;
+            }
+        }
+        if let crate::thinking::Delta::Content(c) = thinking_filter.finish() {
+            if !c.is_empty() && matches!(shape, StreamChunkShape::Chat) {
+                let chunk = crate::sse::ChatCompletionChunk {
+                    id: request_id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created: 0,
+                    model: model_name.clone(),
+                    choices: vec![crate::sse::ChunkChoice {
+                        index: 0,
+                        delta: crate::sse::ChunkDelta {
+                            role: None,
+                            content: Some(c),
+                            reasoning_content: None,
+                            tool_calls: None,
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                };
+                let _ = ev_tx
+                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .await;
             }
         }
         let finish = match shape {
@@ -965,6 +1002,7 @@ pub async fn chat_completions_pd(
     req: crate::api::ChatCompletionRequest,
     token_ids: Vec<u32>,
     params: SamplingParams,
+    expect_thinking: bool,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     if req.n != 1 {
         return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 supports n=1 only".into()));
@@ -1001,6 +1039,7 @@ pub async fn chat_completions_pd(
             req.model.clone(),
             format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             StreamChunkShape::Chat,
+            expect_thinking,
         )
         .await);
     }
@@ -1017,7 +1056,8 @@ pub async fn chat_completions_pd(
         .decode(&generated)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
-    let (text, finish_reason) = crate::api::check_stop_sequences(&full_text, &stop_sequences);
+    let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
+    let (content, finish_reason) = crate::api::check_stop_sequences(&body, &stop_sequences);
 
     let prompt_tokens = token_ids.len() as u32;
     let completion_tokens = generated.len() as u32;
@@ -1031,8 +1071,8 @@ pub async fn chat_completions_pd(
             index: 0,
             message: crate::api::ChatMessage {
                 role: "assistant".to_string(),
-                content: Some(text.to_string()),
-                reasoning_content: None,
+                content: Some(content.to_string()),
+                reasoning_content: reasoning,
                 tool_calls: None,
                 tool_call_id: None,
             },
