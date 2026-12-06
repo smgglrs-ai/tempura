@@ -309,6 +309,7 @@ fn main() {
                 &[tempura_engine::tokenizer::ChatMessageInput {
                     role: "user".to_string(),
                     content: prompt_text.clone(),
+                ..Default::default()
                 }],
                 true,
             )

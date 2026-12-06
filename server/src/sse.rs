@@ -33,6 +33,10 @@ pub struct ChunkDelta {
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Reasoning-block text (Qwen reasoning_content convention): emitted
+    /// before content when the template opens a think block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ChunkToolCall>>,
 }
@@ -84,6 +88,7 @@ mod tests {
                 delta: ChunkDelta {
                     role: None,
                     content: content.map(|s| s.to_string()),
+                    reasoning_content: None,
                     tool_calls: None,
                 },
                 finish_reason: finish_reason.map(|s| s.to_string()),
@@ -117,6 +122,7 @@ mod tests {
                 delta: ChunkDelta {
                     role: Some("assistant".to_string()),
                     content: None,
+                    reasoning_content: None,
                     tool_calls: None,
                 },
                 finish_reason: None,

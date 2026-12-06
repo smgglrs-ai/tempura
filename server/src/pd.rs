@@ -903,6 +903,7 @@ async fn stream_decode_sse(
                             delta: crate::sse::ChunkDelta {
                                 role: None,
                                 content: Some(delta.to_string()),
+                                reasoning_content: None,
                                 tool_calls: None,
                             },
                             finish_reason: None,
@@ -1030,6 +1031,7 @@ pub async fn chat_completions_pd(
             message: crate::api::ChatMessage {
                 role: "assistant".to_string(),
                 content: Some(text.to_string()),
+                reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
             },
