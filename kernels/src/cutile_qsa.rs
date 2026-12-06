@@ -267,6 +267,9 @@ impl CutileQsa {
         if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
             return t.reshape(&[n]).map_err(err);
         }
+        if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
+            eprintln!("[qsa-buf] MISS n={n} (stack empty)");
+        }
         Ok(api::zeros::<f32>(&[n])
             .sync_on(stream)
             .map_err(err)?)
