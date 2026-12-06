@@ -18,6 +18,13 @@
 //                           (default "act+weight")
 //   TEMPURA_FP8_SIM_BAND_N  prompts with full-logit band reporting
 //                           (default 16)
+//   TEMPURA_FP8_SIM_PPL     optional corpus file (WikiText-2 raw): adds a
+//                           perplexity leg (CPU path, llama.cpp scoring
+//                           convention) to BOTH passes and reports the
+//                           sim/reference ppl ratio (the standing 8-chunk
+//                           pooled-gate class)
+//   TEMPURA_FP8_SIM_PPL_CHUNKS  max ppl chunks (default 8)
+//   TEMPURA_FP8_SIM_PPL_CTX    ppl chunk size (default 512)
 //
 // KV-compression sweep mode (TurboQuant go/no-go, 2026-11-23):
 //   TEMPURA_KV_SIM_SWEEP    comma list of bits:group configs, e.g.
@@ -225,19 +232,21 @@ fn logit_band(ref_l: &[Vec<f32>], sim_l: &[Vec<f32>]) -> (f64, f64, f64) {
     (max_abs, sum_abs / count.max(1) as f64, max_rel)
 }
 
-fn parse_mode(spec: &str) -> u8 {
-    let mut mode = 0u8;
+fn parse_mode(spec: &str) -> u16 {
+    let mut mode = 0u16;
     for part in spec.split('+') {
         match part.trim() {
             "off" | "" => {}
             "act" => mode |= fp8_sim::FP8_SIM_ACT,
             "weight" => mode |= fp8_sim::FP8_SIM_WEIGHT,
             "wscale" => mode |= fp8_sim::FP8_SIM_WSCALE,
+            "wrowscale" => mode |= fp8_sim::FP8_SIM_WROWSCALE,
             "arowscale" => mode |= fp8_sim::FP8_SIM_AROWSCALE,
             "ftz" => mode |= fp8_sim::FP8_SIM_FTZ,
             "noop" => mode |= fp8_sim::FP8_SIM_NOOP,
             "q8act" => mode |= fp8_sim::FP8_SIM_Q8ACT,
             "mmq" => mode |= fp8_sim::FP8_SIM_Q8ACT | fp8_sim::FP8_SIM_MMQF16,
+            "aq8rt" => mode |= fp8_sim::FP8_SIM_AQ8RT,
             other => panic!("unknown mode part {other:?}"),
         }
     }
@@ -296,6 +305,30 @@ fn main() {
 
     let answers: Vec<usize> = questions.iter().map(|q| q.answer).collect();
 
+    // Optional ppl leg (the standing 8-chunk pooled-gate class).
+    let ppl_path = std::env::var("TEMPURA_FP8_SIM_PPL").ok();
+    let ppl_chunks = env_usize("TEMPURA_FP8_SIM_PPL_CHUNKS", 8);
+    let ppl_ctx = env_usize("TEMPURA_FP8_SIM_PPL_CTX", 512);
+    let corpus_tokens = ppl_path.as_ref().map(|p| {
+        let text = std::fs::read_to_string(p)
+            .unwrap_or_else(|e| panic!("failed to read {p}: {e}"));
+        tokenizer.encode(&text).expect("corpus tokenization failed")
+    });
+    let run_ppl = |label: &str| {
+        use tempura_engine::eval::{perplexity, PplOptions};
+        let toks = corpus_tokens.as_ref().expect("ppl corpus");
+        let opts = PplOptions {
+            n_ctx: ppl_ctx,
+            max_chunks: Some(ppl_chunks),
+            bos,
+            progress: true,
+            collect_logprobs: false,
+        };
+        let r = perplexity(&model, &config, toks, &opts).expect("corpus too short for one chunk");
+        println!("  [{label}] ppl {:.4} ({} chunks, {} positions, {} NaN steps)", r.ppl, r.chunks, r.count, r.nan_steps);
+        r
+    };
+
     // Phase 1: unmodified reference (mode OFF -- bit-identical to the
     // stock CPU quantized path; the dispatch is a pass-through).
     fp8_sim::fp8_sim_set_mode(0);
@@ -305,12 +338,14 @@ fn main() {
         "  accuracy {:.1}%",
         accuracy(&reference.picks, &answers) * 100.0
     );
+    let ref_ppl = corpus_tokens.is_some().then(|| run_ppl("ref"));
 
     // Phase 2: simulation.
     fp8_sim::fp8_sim_set_mode(sim_mode);
     println!("\n--- simulation ({mode_spec}) ---");
     let sim = evaluate(&model, &config, &prompts, &letters, band_n, "sim");
     println!("  accuracy {:.1}%", accuracy(&sim.picks, &answers) * 100.0);
+    let sim_ppl = corpus_tokens.is_some().then(|| run_ppl("sim"));
 
     fp8_sim::fp8_sim_set_mode(0);
 
@@ -339,6 +374,15 @@ fn main() {
     println!(
         "    max rel to peak |logit|: {max_rel:.4}  (MXFP4 GPU band ~0.10-0.13; exact ~0)"
     );
+    if let (Some(r), Some(s)) = (&ref_ppl, &sim_ppl) {
+        println!(
+            "  ppl: ref {:.4} / sim {:.4} / ratio {:.4}  ({} chunks; standing ratio class ~1.01)",
+            r.ppl,
+            s.ppl,
+            s.ppl / r.ppl,
+            r.chunks
+        );
+    }
     let flips: Vec<usize> = (0..reference.picks.len())
         .filter(|&i| reference.picks[i] != sim.picks[i])
         .collect();

@@ -25,6 +25,28 @@ pub struct InferenceSession {
     pub cache: KvCache,
     pub paged_cache: Option<PagedKvCache>,
     pub deltanet_state: Option<DeltaNetState>,
+    /// Qwen4 (qwen4exp): QSA indexer caches + PLE n-gram history.
+    pub qwen4_state: Option<crate::qwen4::Qwen4State>,
+    /// Qwen4 device-resident GDN state (stage 3): per-session GPU
+    /// recurrence states + conv histories so multi-client decode stays
+    /// correct. Synced from `deltanet_state` whenever a host-bridged
+    /// forward advanced the CPU copy.
+    #[cfg(feature = "cutile")]
+    pub q4_gdn_dev: Option<crate::cutile_gpu_forward::Qwen4SessionGdn>,
+    /// True = the CPU DeltaNet state is authoritative (the device copy
+    /// is behind and must be re-uploaded before the next resident
+    /// decode step).
+    pub q4_gdn_dev_stale: bool,
+    /// Qwen4 stage B: per-session device QSA pools (k/v cell mirrors +
+    /// the pooled indexer keys), indexed by attention-layer ordinal.
+    /// The host cache stays authoritative (the decode steps mirror
+    /// their appends back through the end-of-step staging download).
+    #[cfg(feature = "cutile")]
+    pub q4_qsa_dev: Option<crate::cutile_gpu_forward::Qwen4SessionQsa>,
+    /// True = the host k/v cache + idx_pooled advanced past the device
+    /// pools (a host-bridged prefill ran) -- the next resident decode
+    /// re-uploads the delta.
+    pub q4_qsa_dev_stale: bool,
     pub trace: InferenceTrace,
     pub trace_level: TraceLevel,
     pub position: usize,
@@ -44,6 +66,17 @@ impl InferenceSession {
             cache: KvCache::new(config),
             paged_cache: None,
             deltanet_state,
+            qwen4_state: if config.qwen4.is_some() {
+                Some(crate::qwen4::Qwen4State::new(config))
+            } else {
+                None
+            },
+            #[cfg(feature = "cutile")]
+            q4_gdn_dev: None,
+            q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -69,6 +102,17 @@ impl InferenceSession {
             cache: KvCache::new(config),
             paged_cache: Some(PagedKvCache::new(config, total_pages, block_size)),
             deltanet_state,
+            qwen4_state: if config.qwen4.is_some() {
+                Some(crate::qwen4::Qwen4State::new(config))
+            } else {
+                None
+            },
+            #[cfg(feature = "cutile")]
+            q4_gdn_dev: None,
+            q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -83,6 +127,13 @@ impl InferenceSession {
             cache,
             paged_cache: None,
             deltanet_state: None,
+            qwen4_state: None,
+            #[cfg(feature = "cutile")]
+            q4_gdn_dev: None,
+            q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -107,6 +158,11 @@ impl InferenceSession {
         }
         if let Some(ref mut dn) = self.deltanet_state {
             dn.reset();
+        }
+        #[cfg(feature = "cutile")]
+        {
+            self.q4_qsa_dev = None;
+            self.q4_qsa_dev_stale = true;
         }
         self.position = 0;
         self.rng = StdRng::seed_from_u64(self.seed);
@@ -146,6 +202,13 @@ impl InferenceSession {
             cache,
             paged_cache: None,
             deltanet_state: None,
+            qwen4_state: None,
+            #[cfg(feature = "cutile")]
+            q4_gdn_dev: None,
+            q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), transfer.seed),
             trace_level,
             position: transfer.position,

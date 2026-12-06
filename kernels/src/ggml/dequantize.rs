@@ -1025,6 +1025,20 @@ pub fn dequantize_to_f32(dtype: super::GgmlType, bytes: &[u8], n_elements: usize
             let blocks = cast_blocks_aligned::<BlockNvfp4>(bytes, n_elements, 64);
             dequantize_row_nvfp4(blocks, &mut out);
         }
+        GgmlType::IQ4NL => {
+            // qwen4's PLE n-gram table (unsloth UD quants): rows are
+            // gathered through the covering-block dequant
+            let blocks = cast_blocks_aligned::<BlockIQ4NL>(bytes, n_elements, 32);
+            dequantize_row_iq4_nl(blocks, &mut out);
+        }
+        GgmlType::IQ4XS => {
+            let blocks = cast_blocks_aligned::<BlockIQ4XS>(bytes, n_elements, 256);
+            dequantize_row_iq4_xs(blocks, &mut out);
+        }
+        GgmlType::IQ2S => {
+            let blocks = cast_blocks_aligned::<BlockIQ2S>(bytes, n_elements, 256);
+            dequantize_row_iq2_s(blocks, &mut out);
+        }
         other => panic!("dequantize_to_f32: unsupported dtype {:?}", other),
     }
     out

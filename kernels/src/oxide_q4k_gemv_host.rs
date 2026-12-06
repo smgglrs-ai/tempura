@@ -30,8 +30,7 @@
 /// ```
 
 use crate::{KernelError, Result};
-use crate::gpu_capabilities::{GpuCapabilities, KernelVariant};
-use crate::q4k_gemv_v4_ptx;
+use crate::gpu_capabilities::{GpuCapabilities, KernelVariant};use crate::q4k_gemv_v4_ptx;
 use crate::q4k_fused_silu_v4_ptx;
 use crate::q4k_batch_sm120_ptx;
 use crate::q4k_mma128_batch_sm120_ptx;
@@ -48,6 +47,13 @@ use std::sync::Arc;
 /// The PTX source compiled by `cargo oxide build tools/oxide-gemv-q4k`.
 #[cfg(feature = "oxide-gemv")]
 static OXIDE_Q4K_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oxide_q4k_gemv.ptx"));
+
+/// Slot-count cap for the grouped kpar8_moe kernels: the kernels are
+/// grid (n_slots, n) with per-CTA-uniform slot reads and no per-slot
+/// shared state, so any count launches correctly; the cap is a host-side
+/// sanity bound (decode n_used <= 16; the qwen4 prefill arm reaches
+/// m * n_used = 512 * 8 = 4096).
+pub const MAX_MOE_SLOTS: usize = 16384;
 
 const KERNEL_ENTRY: &str = "q4k_gemv_dp4a_base";
 const KERNEL_BATCH: &str = "q4k_gemv_dp4a_base_batch";
@@ -3625,9 +3631,9 @@ impl OxideQ4kGemv {
         x_qs: &Arc<Tensor<u32>>,
         x_ds: &Arc<Tensor<u32>>,
     ) -> Result<()> {
-        if n_slots == 0 || n_slots > 16 {
+        if n_slots == 0 || n_slots > MAX_MOE_SLOTS {
             return Err(KernelError::InvalidConfig(format!(
-                "forward_moe_grouped_rows: n_slots must be in 1..=16; got {n_slots}"
+                "forward_moe_grouped_rows: n_slots must be in 1..={MAX_MOE_SLOTS}; got {n_slots}"
             )));
         }
         let moe_fn = match self.cu_kpar_moe {

@@ -18,3 +18,8 @@ target-check/
 .claude/worktrees/
 verus-verified/target/
 opencode.jsonc
+tools/oxide-argmax/.oxide_argmax.oxide-pipeline.lock
+tools/oxide-gemv-q6k/.oxide_gemv_q6k.oxide-pipeline.lock
+tools/oxide-gemv-q6k/oxide_gemv_q6k.kernels
+tools/oxide-gemv-q6k/oxide_gemv_q6k.options
+tools/oxide-gemv-q6k/oxide_gemv_q6k.target

@@ -569,6 +569,64 @@ pub mod kernels {
         dst.store(out);
     }
 
+    /// Row pad (qwen4 MoE prefill staging): dst [rows, dst_blocks*C] =
+    /// src [rows, valid_blocks*C] with zero tail blocks. Generalizes
+    /// [`cutile_pad_blocks`] to non-integer pad ratios (e_inter 1152 ->
+    /// Q6K k_store 1280).
+    #[cutile::entry()]
+    pub fn cutile_pad_rows<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        valid_blocks: i32,
+        dst_blocks: i32,
+    ) {
+        let pid = program_id(0);
+        let r = pid / dst_blocks;
+        let j = pid % dst_blocks;
+        if j < valid_blocks {
+            let t = src.partition(shape![C]).load([r * valid_blocks + j]);
+            dst.store(t);
+        } else {
+            let z: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+            dst.store(z);
+        }
+    }
+
+    /// Token-major MoE combine (qwen4 prefill): for token t,
+    /// dst[t, :] = sum_j wts[t*n_used + j] * src[pos[t*n_used + j], :]
+    /// over the [n_slots, width] grouped down-projection output -- fixed
+    /// ascending j order (deterministic; the host builds each token's
+    /// (pos, w) list in ascending-expert order to mirror the per-expert
+    /// arm's accumulation order). The m>1 twin of
+    /// [`cutile_moe_weighted_rows`].
+    #[cutile::entry()]
+    pub fn cutile_moe_token_combine<const C: i32>(
+        dst: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        pos: &Tensor<i32, { [-1] }>,
+        wts: &Tensor<f32, { [-1] }>,
+        n_used: i32,
+        width_c: i32,
+    ) {
+        let pid = program_id(0);
+        let t = pid / width_c;
+        let c = pid % width_c;
+        let mut out: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+        let mut j: i32 = 0;
+        while j < n_used {
+            let p: i32 = tile_to_scalar(
+                pos.partition(shape![1]).load([t * n_used + j]).reshape(shape![]),
+            );
+            let wt: f32 = tile_to_scalar(
+                wts.partition(shape![1]).load([t * n_used + j]).reshape(shape![]),
+            );
+            let add = src.partition(shape![C]).load([p * width_c + c]);
+            out = out + add * broadcast_scalar(wt, shape![C]);
+            j = j + 1;
+        }
+        dst.store(out);
+    }
+
     /// Element-wise scale: out[i] = x[i] * s (Gemma-4 layer_output_scale).
     #[cutile::entry()]
     pub fn cutile_scale<const B: i32>(
@@ -1426,6 +1484,135 @@ pub fn moe_weighted_rows_dev(
             src,
             sel_weight.clone(),
             n_slots as i32,
+            (width / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Row pad (see [`kernels::cutile_pad_rows`]): dst [rows, pad_cols] =
+/// src [rows, valid_cols] with zero tail. `valid_cols`/`pad_cols` must be
+/// multiples of `c`. `dst` follows the reclaim contract (exactly
+/// rows * pad_cols elements).
+#[allow(clippy::too_many_arguments)]
+pub fn pad_rows_dev(
+    src: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    rows: usize,
+    valid_cols: usize,
+    pad_cols: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if valid_cols % c != 0 || pad_cols % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "pad_rows_dev: valid {valid_cols} / pad {pad_cols} must be multiples of C={c}"
+        )));
+    }
+    if src.size() < rows * valid_cols {
+        return Err(KernelError::InvalidConfig(format!(
+            "pad_rows_dev: src holds {} elements, need {}",
+            src.size(),
+            rows * valid_cols
+        )));
+    }
+    let n_dst = rows * pad_cols;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => {
+            return Err(KernelError::InvalidConfig(format!(
+                "pad_rows_dev: dst holds {} elements, need {n_dst}",
+                t.size()
+            )))
+        }
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "pad_rows_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_pad_rows(
+            dst_part,
+            src,
+            (valid_cols / c) as i32,
+            (pad_cols / c) as i32,
+        )
+        .generics(vec![c.to_string()])
+        .async_on(stream)
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+    };
+    let dst_out = launched.0;
+    Ok(Arc::new(dst_out.unpartition()))
+}
+
+/// Token-major MoE combine (see [`kernels::cutile_moe_token_combine`]):
+/// dst [n_tokens * width] = sum_j wts[t*n_used + j] * src[pos[t*n_used + j], :]
+/// over the [n_slots, width] grouped down output. `dst` follows the
+/// reclaim contract (exactly n_tokens * width elements).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_token_combine_dev(
+    src: &Arc<Tensor<f32>>,
+    pos: &Arc<Tensor<i32>>,
+    wts: &Arc<Tensor<f32>>,
+    dst: Arc<Tensor<f32>>,
+    n_tokens: usize,
+    n_used: usize,
+    width: usize,
+    c: usize,
+    stream: &Arc<Stream>,
+) -> Result<Arc<Tensor<f32>>> {
+    if width % c != 0 {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_token_combine_dev: width {width} must be a multiple of C={c}"
+        )));
+    }
+    if pos.size() < n_tokens * n_used || wts.size() < n_tokens * n_used {
+        return Err(KernelError::InvalidConfig(format!(
+            "moe_token_combine_dev: pos/wts hold {}/{} entries, need {}",
+            pos.size(),
+            wts.size(),
+            n_tokens * n_used
+        )));
+    }
+    let n_dst = n_tokens * width;
+    let dst_tensor = match Arc::try_unwrap(dst) {
+        Ok(t) if t.size() == n_dst => t,
+        Ok(t) => {
+            return Err(KernelError::InvalidConfig(format!(
+                "moe_token_combine_dev: dst holds {} elements, need {n_dst}",
+                t.size()
+            )))
+        }
+        Err(_) => {
+            return Err(KernelError::InvalidConfig(
+                "moe_token_combine_dev: dst Arc has live clones".into(),
+            ))
+        }
+    };
+    let src = src
+        .clone()
+        .reshape(&[src.size()])
+        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+    let dst_part = dst_tensor.partition([c]);
+    // SAFETY: see pad_blocks_dev.
+    let launched = unsafe {
+        kernels::cutile_moe_token_combine(
+            dst_part,
+            src,
+            pos.clone(),
+            wts.clone(),
+            n_used as i32,
             (width / c) as i32,
         )
         .generics(vec![c.to_string()])

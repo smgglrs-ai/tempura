@@ -20,6 +20,7 @@ pub mod lora;
 pub mod eagle;
 pub mod model;pub mod mla;
 pub mod moe;
+pub mod qwen4;
 pub mod multi_token;
 pub mod net_transfer;
 #[cfg(feature = "nixl")]

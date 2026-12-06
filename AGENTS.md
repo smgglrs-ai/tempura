@@ -598,6 +598,152 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - [x] Hybrid Attention/DeltaNet layers (gated delta rule, recurrent +
       chunked; VALIDATED on real qwen35-family weights: Qwen3.5-0.8B ppl
       1.0017x llama.cpp, Bonsai 2 4B 0.925x, chunked≡recurrent ≤1.4e-4)
+- [x] Qwen4 (qwen4exp arch: Qwen4-35B-A3B, Qwen3.8-Flash-Next) CPU
+      forward -- engine/src/qwen4.rs: hc=4 hyper-connection residual
+      streams (two low-rank mixers/layer + head mixer replace every
+      norm), QSA sparse attention (MQA indexer over pools of 4 cells,
+      top-512-pools+tail selection, dense GQA over the selected cells),
+      sigmoid-z GDN, softmax-topk MoE with sigmoid-gated shared expert
+      on every layer, PLE n-gram hash embedding (16 rows/token from the
+      mmap-only IQ4NL table, EOS-cut windows, gated residual + dilated
+      depthwise conv), IMROPE with rope.dimension_sections. MTP block
+      and vision NOT loaded (v1). VALIDATED vs llama.cpp a4e5552 on
+      unsloth UD-Q4_K_M (2026-12-04, see docs/status): stage ladder
+      exact, 32-token logit corr 0.99+, ppl gate see docs/status. Also
+      FIXED: the tempura-kernels Q5_K vec_dot qh layout bug (inflated
+      every Q5K dot since translation; found by the ladder) and the
+      loader now keeps all registry-covered quant types mmap-typed
+      (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32
+  - 2026-12-04e (branch qwen4-gpu): **GPU STAGE 1** — every projection
+      GEMM on the device through the `CutileGpuModel::qwen4_gpu_qmm`
+      HOST BRIDGE (upload -> gemm_any_d2d_slot -> download; Q4Exec in
+      qwen4.rs threads it through the whole CPU forward with per-weight
+      fallback), everything non-GEMM on the CPU reference. Weight
+      upload branch in from_quantized: 31234 projection tensors, Q4K
+      RAW when the sm120 oxide kernels demand it (uses_raw_gguf — the
+      42-u32 packed layout was misparsed garbage, found via the TD
+      ladder), Q6K requant with zero-padded K for the no-kernel dtypes
+      (Q5K/IQ4XS/Q8_0/BF16 — 0.6% ppl cost at 32 chunks), f32 for
+      <=64k-elem tensors; the IQ4_NL PLE table stays host-mmap.
+      TEMPURA_NO_Q4_GPU=1 bisects. VALIDATED: tiny-config GPU-vs-CPU
+      logits 5.7e-7/7.9e-7; 35B 32-chunk GPU ppl 6.1607 = 1.0182x
+      llama.cpp CUDA (gate 1.10), 0 NaN, 58.6 s/chunk = 3.8x CPU;
+      coherent greedy server smoke. v1 single-session eager (no batch/
+      graphs); stage-2 device-residual + QSA/HC/PLE kernels + decode
+      perf (~2 tok/s) recorded as follow-ups (docs/status 2026-12-04e)
+- 2026-12-05 (branch qwen4-gpu2, stage-2 round 1): the bridge
+  slot-drain fix (capacity-aware reuse + dtype-filtered drain + the
+  preallocated SLOT_Q4_BRIDGE; 98.7k -> 941 synced allocs per 2-chunk
+  run, TEMPURA_Q4_BRIDGE_DRAIN=1 bisects) + the GROUND-TRUTH
+  diagnosis: TEMPURA_Q4_GEMM_STATS counters prove ZERO device-map
+  misses with ~390k bridged GEMMs per chunk (~1523 per decode step,
+  MoE experts bridged individually); nsys shows GPU ~1% busy -- the
+  walls are per-crossing host overhead (~74us/GEMM), NOT kernels.
+  Decode: 2.1 tok/s server / 8.8 tok/s eval-class; prefill 58.1
+  s/chunk. 32-chunk gate HELD: ppl 6.1440 = 1.0186x llama CUDA, 0
+  NaN. Next-round priority (docs/status 2026-12-05): grouped MoE
+  decode via the mla-fast3 blob machinery first (~2x decode), then
+  the device-resident forward.
+ - 2026-12-05b (branch qwen4-gpu3, stage-2 round 2): **GROUPED MoE
+   DECODE LANDED** -- `qwen4_moe_grouped`: per-layer contiguous expert
+   blobs (moe_blob.{gate,up,down}) + borrow_raw_parts views replacing
+   the per-expert uploads, ONE grouped kpar8 GEMV per projection over
+   the selected experts, router GEMM kept on device, moe_route device
+   routing (softmax-topk-renorm = the qwen4 semantics), on-device
+   SiLU, host combine in ascending-expert order. The blob format per
+   layer mirrors the per-expert upload EXACTLY -- on the 35B UD file:
+   16 layers IQ4_XS->requant-Q6K blobs, 24 layers raw-Q4K blobs
+   (get_typed CANNOT see mmap_q4k -- derive shapes from the raw byte
+   maps). Measured: crossings ~390k -> ~130k/chunk (-67%), eval
+   decode 113 -> ~57-68 ms/step (1.7-2x), 2-chunk wall 114.1 -> 85.6 s,
+   32-chunk gate PASS 6.1237 = 1.0152x llama CUDA (0 NaN, 46.5
+   s/chunk under a competing kani load). Numerics class: the per-slot
+   GEMV math is bit-identical; the on-device silu (~3.5e-6 rel) shifts
+   2-chunk nll 5.0210 -> 4.9984 (a few near-tie token flips).
+   Bisects: TEMPURA_NO_Q4_MOE_GROUPED / TEMPURA_NO_Q4_MOE_ROUTE.
+   Engine test test_qwen4_gpu_moe_grouped_matches_per_expert (typed
+   Q4K experts tiny config): grouped-vs-per-expert 2.98e-7. FOUND: the
+   qwen4 SERVER path is CPU-ONLY (no GPU upload; round-1's server
+   2.1 tok/s was the CPU forward -- the server wiring is the recorded
+   follow-up). See docs/status 2026-12-05b. 2026-12-05c (branch
+   qwen4-srv): the qwen4 SERVER path runs the GPU forward —
+   decode_step_gpu routes each decode-ready session through
+   forward_with_kv (the session carries the QSA/GDN state, so the
+   batched kv-slice API cannot carry it; hybrid_batch_step guards
+   qwen4 off and forward_batch_decode asserts on hybrid configs).
+   Server decode 2.1 -> 9.7 tok/s (4.5x, ITL 104 ms), pp128 1.6x;
+   HONEST: pp512 0.5x (bridge-bound per-expert prefill — CPU faster
+   at m=512); first request pays cutile JIT warm-up.
+   TEMPURA_NO_Q4_GPU=1 bisects. 2-chunk GPU ppl 4.9984 EXACTLY the
+   qwen4-gpu3 value (zero engine lines changed); engine cutile
+   284/284. See docs/status 2026-12-05c. 2026-12-05d (branch
+   qwen4-gpu4): the grouped MoE PREFILL arm (m>1) — the pp512 server
+   regression FIXED (22.2 -> 99.2 tok/s = 2.2x CPU; pp128 35.2 ->
+   82.6 = 3.8x; one grouped kpar8 GEMV per projection over the
+   expert-major slot list, exact host routing, cutile_moe_token_combine;
+   class-band gate: grouped-vs-per-expert 4.8e-7). A staticpar
+   post-mortem: the first 32-chunk ppl gate launch died to a
+   nondeterministic torn-job panic (vec_dot n=14, CPU reference arm)
+   + an infinite dispatcher spin on the dead worker's ack; ROOT-CAUSED
+   to a staticpar worker double-arrival race (stress-test-proven,
+   LATE WORKER-correlated) reading dispatch state the next dispatch
+   already overwrote; fixed structurally with the phase-3 re-arrival
+   gate (skip a worker's second arrival at a gen it already began)
+   + fail-fast on dead workers + run_graph_raw call_mutex. 32-chunk
+   ppl gate (third launch, with the re-arrival gate): PASS — CPU 6.1209
+   / GPU 6.1553, ratio 1.0056 vs gate 1.10, 0 NaN, 35 s/chunk GPU;
+   the CAUSAL fix landed after: the phase-2 wait predicate was
+   `==` instead of `<=` — a worker parking between the dispatcher's
+   two-step gen publication (gen_atomic, then mutex gen) exited its
+   wait with a STALE gen, sent last_gen BACKWARD, and re-arrived at
+   already-processed generations (every LATE WORKER message, the
+   stress-test double-executions, and the open-gen re-arrivals that
+   read overwritten dispatch state = the torn-n crashes). Stress suite
+   now runs with ZERO canary/re-arrival messages. See docs/status
+   2026-12-05d.
+- 2026-12-05e (branch qwen4-gpu5): **STAGE 3, ROUND 1 — THE
+  DEVICE-RESIDENT DECODE** (forward_qwen4_res, m=1; the
+  hybrid-resident template): the hc residual stream stays on the
+  device through the layer loop (cutile_qwen4.rs HC kernels +
+  gdn_norm_z_sig, the GDN chain on cutile_deltanet, grouped MoE from
+  a device row, shared expert + head mixer + lm_head on device; the
+  GDN state is PER-SESSION — Qwen4SessionGdn in the session,
+  synced/flushed around host-bridged prefills so multi-client decode
+  stays correct). QSA + PLE stay host-bridged (the recorded stage-B
+  follow-ups = the remaining decode wall). TEMPURA_NO_Q4_RES=1
+  bisects. LOAD-BEARING LESSON: the kpar GEMV routes reuse an
+  internal output buffer across calls — any GEMV output retained
+  past the next GEMV must be D2D-copied into a path-owned buffer
+  (q4_gemm_m1 does this; per-site GEMV slots + exact-n handling for
+  the capacity-sized slot buffers). VALIDATED on the 35B: server
+  tg64 9.6 -> 17.9 tok/s (1.8x), forward 98 -> 52 ms/tick, coherent
+  greedy smoke byte-identical to the legacy arm; tiny-config ladder
+  (multi-step decode carry + prefill-after-decode flush) <= 1e-3;
+  32-chunk ppl gate see docs/status 2026-12-05e. Prefill unchanged
+  (the stage-1 bridge).
+- 2026-12-06 (branch qwen4-gpu6): **GPU STAGE B — the QSA attention
+  on device** (kernels/src/cutile_qsa.rs NEW: strided per-head
+  QK-norm, table-driven IMROPE (frozen pairs = (1,0) identity), the
+  MQA pool-score kernel, the selected-cells gather attention SPLIT
+  over cells (flash-decoding + fixed-order combine — the single
+  CTA-per-head form measured 3.8ms/layer, the whole decode wall), the
+  sigmoid output gate; per-session Qwen4SessionQsa pools mirroring the
+  host cache via ONE end-of-step staged download — host stays
+  authoritative, prefills need no flush; the pooled indexer keys
+  host-computed on the exact oracle; host top-k cell selection;
+  TEMPURA_NO_Q4_QSA bisects). Server tg64 17.9 -> 19.2 / tg128 17.5 ->
+  19.0 / pp128 80 -> 88 tok/s; forward 51 -> 49.5 ms. THREE
+  pool-discipline bugs fixed on the way (the split partials never
+  pooled; the QSA GEMV outputs ret'd to the WRONG pool = a ~800MB/
+  chunk VRAM leak, OOM at ppl chunk 12; the GDN nz buffer the same
+  class). 32-chunk ppl gate PASS as 4x8-chunk processes via the new
+  TEMPURA_PPL_OFFSET (GPU 6.131 = 1.0164x llama 6.0318, 0 NaN) — the
+  per-process VRAM retention issue (resident+QSA-only, pools clean,
+  sessions drop) is the recorded follow-up. THE DECODE WALL IS NOW
+  ATTRIBUTED: ~613 stream syncs + ~1600 launches per step (nsys; a
+  cutile launch is 2us) — the m=1 decode CUDA graph (mla-graph
+  template) is the recorded structural fix. See docs/status
+  2026-12-06.
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/

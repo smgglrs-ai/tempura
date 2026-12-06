@@ -105,6 +105,7 @@ fn main() {
         build_oxide_q4k_gemv(&out_dir);
         build_oxide_q6k_gemv(&out_dir);
         build_oxide_argmax(&out_dir);
+        build_oxide_moe_route(&out_dir);
     } else {
         // oxide_argmax.ptx must exist for include_bytes! in greedy_argmax.rs
         // even when the feature is off: an empty file makes the runtime
@@ -116,6 +117,15 @@ fn main() {
                 .parent()
                 .unwrap()
                 .join("tools/oxide-argmax/oxide_argmax.ptx"),
+        );
+        // Same for oxide_moe_route.ptx (moe_route_ptx.rs is cutile-gated,
+        // independent of the oxide-gemv feature).
+        ensure_ptx_file(
+            &std::path::Path::new(&out_dir).join("oxide_moe_route.ptx"),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("tools/oxide-moe-route/oxide_moe_route.ptx"),
         );
     }
 }
@@ -675,6 +685,129 @@ sys.exit(1)
         }
     }
     ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_argmax.ptx"));
+}
+
+// Rust-level oxide MoE router (tools/oxide-moe-route, the port of the
+// hand-written moe_route_sm120 PTX kernel). Same build/extract pattern as
+// the other oxide crates; failure is non-fatal and the runtime loader
+// falls back to the in-tree PTX string (moe_route_ptx.rs).
+fn build_oxide_moe_route(out_dir: &str) {
+    use std::process::Command;
+    use std::path::Path;
+
+    let oxide_crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tools/oxide-moe-route");
+
+    let ptx_path = Path::new(out_dir).join("oxide_moe_route.ptx");
+
+    println!(
+        "cargo:rerun-if-changed={}",
+        oxide_crate_dir.join("src/main.rs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        oxide_crate_dir.join("Cargo.toml").display()
+    );
+
+    let oxide_binary = oxide_crate_dir.join("target/release/oxide-moe-route");
+
+    if !oxide_binary.exists() || oxide_binary_stale(&oxide_crate_dir, &oxide_binary) {
+        eprintln!("build.rs: running `cargo oxide build` for oxide_moe_route kernel...");
+        let status = Command::new("cargo")
+            .current_dir(&oxide_crate_dir)
+            .args(["oxide", "build"])
+            .status();
+
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                eprintln!(
+                    "build.rs: `cargo oxide build` for moe_route failed (exit {:?}); \
+                     oxide moe_route kernel disabled",
+                    s.code()
+                );
+                ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_moe_route.ptx"));
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "build.rs: failed to invoke `cargo oxide build` for moe_route ({e}); \
+                     oxide moe_route kernel disabled"
+                );
+                ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_moe_route.ptx"));
+                return;
+            }
+        }
+    }
+
+    if !oxide_binary.exists() {
+        eprintln!("build.rs: oxide-moe-route binary not found after build; oxide moe_route disabled");
+        ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_moe_route.ptx"));
+        return;
+    }
+
+    let extract_script = r#"
+import sys, struct
+
+with open(sys.argv[1], 'rb') as f:
+    data = f.read()
+
+want = b'oxide_moe_route.ptx'
+pos = data.find(b'OXIDEART')
+while pos != -1:
+    if pos + 32 > len(data):
+        break
+    version, hlen = struct.unpack_from('<HH', data, pos + 8)
+    if hlen != 32 or version not in (1, 2):
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    (total,) = struct.unpack_from('<I', data, pos + 12)
+    blob = data[pos:pos + total]
+    if len(blob) < total:
+        pos = data.find(b'OXIDEART', pos + 1)
+        continue
+    name_len, target_len, payload_count, _entries = struct.unpack_from('<HHHH', blob, 16)
+    cur = 32 + name_len + target_len
+    for idx in range(payload_count):
+        rec = cur + idx * 24
+        doff, dlen, noff = struct.unpack_from('<III', blob, rec + 4)
+        (nlen,) = struct.unpack_from('<H', blob, rec + 16)
+        if blob[noff:noff + nlen] == want:
+            sys.stdout.buffer.write(blob[doff:doff + dlen])
+            sys.exit(0)
+    pos = data.find(b'OXIDEART', pos + 1)
+print('payload %s not found in .oxart section' % want.decode(), file=sys.stderr)
+sys.exit(1)
+"#;
+
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(extract_script)
+        .arg(oxide_binary.to_str().unwrap())
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+            std::fs::write(&ptx_path, &out.stdout).unwrap();
+            eprintln!(
+                "build.rs: oxide moe_route PTX extracted -> {} ({} bytes)",
+                ptx_path.display(),
+                out.stdout.len()
+            );
+        }
+        Ok(out) => {
+            eprintln!(
+                "build.rs: moe_route PTX extraction failed; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Err(e) => {
+            eprintln!("build.rs: python3 not available ({e}); oxide moe_route disabled");
+        }
+    }
+    ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_moe_route.ptx"));
 }
 
 fn e8m0_to_f32_half_build(x: u8) -> f32 {

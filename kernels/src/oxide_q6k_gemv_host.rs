@@ -41,6 +41,10 @@ use std::sync::Arc;
 #[cfg(feature = "oxide-gemv")]
 static OXIDE_Q6K_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oxide_q6k_gemv.ptx"));
 
+/// Slot-count cap for the grouped kpar8_moe kernel (see the q4k twin's
+/// comment): no per-slot shared state, host-side sanity bound only.
+pub const MAX_MOE_SLOTS: usize = 16384;
+
 const KERNEL_ENTRY: &str = "q6k_gemv_dp4a";
 const KERNEL_ENTRY_KPAR: &str = "q6k_gemv_dp4a_kpar8";
 /// Lean-verified twins in the same oxide module (2026-12-03).
@@ -285,7 +289,17 @@ impl OxideQ6kGemv {
                             "oxide-gemv-q6k: loaded Lean-verified kpar8_db_batch twin (entry={ENTRY_DB_BATCH_VERIFIED})"
                         );
                     }
-                    let cu_function_moe_verified = get_entry(ENTRY_MOE_VERIFIED);
+                    // The moe twin is absent from the module since the
+                    // 2026-12-03b removal (the recorded Lean boundary).
+                    // Probing for a missing entry makes cuModuleGetFunction
+                    // return CUDA_ERROR_NOT_FOUND, which compute-sanitizer
+                    // counts as a memcheck error -- only probe when the
+                    // module actually exports the entry.
+                    let cu_function_moe_verified = if ptx_str.contains(ENTRY_MOE_VERIFIED) {
+                        get_entry(ENTRY_MOE_VERIFIED)
+                    } else {
+                        None
+                    };
                     if cu_function_moe_verified.is_some() {
                         eprintln!(
                             "oxide-gemv-q6k: loaded Lean-verified kpar8_moe twin (entry={ENTRY_MOE_VERIFIED})"
@@ -871,9 +885,9 @@ impl OxideQ6kGemv {
         x_row_stride: usize,
         out_row_stride: usize,
     ) -> Result<()> {
-        if n_slots == 0 || n_slots > 16 {
+        if n_slots == 0 || n_slots > MAX_MOE_SLOTS {
             return Err(KernelError::InvalidConfig(format!(
-                "forward_moe_grouped_rows: n_slots must be in 1..=16; got {n_slots}"
+                "forward_moe_grouped_rows: n_slots must be in 1..={MAX_MOE_SLOTS}; got {n_slots}"
             )));
         }
         let moe_fn = match self.cu_kpar_moe {

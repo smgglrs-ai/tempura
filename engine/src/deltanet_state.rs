@@ -58,6 +58,10 @@ impl DeltaNetState {
         &self.conv_states[deltanet_layer_idx]
     }
 
+    pub fn conv_state_mut(&mut self, deltanet_layer_idx: usize) -> &mut [f32] {
+        &mut self.conv_states[deltanet_layer_idx]
+    }
+
     pub fn update_conv_state(
         &mut self,
         deltanet_layer_idx: usize,

@@ -84,6 +84,67 @@ pub struct ModelConfig {
     /// Gemma-4 architecture extras (all five sizes, text stack). Present
     /// iff the model is a gemma4; see Gemma4Extras for the mechanism list.
     pub gemma4: Option<Gemma4Extras>,
+    /// Qwen4 architecture extras (GGUF arch `qwen4exp`: Qwen3.8-Flash-Next,
+    /// Qwen4-35B-A3B). Present iff the model is a qwen4; see Qwen4Extras.
+    pub qwen4: Option<Qwen4Extras>,
+}
+
+/// Qwen4 per-layer architecture (llama.cpp src/models/qwen4exp.cpp):
+/// - hyper-connections (hc parallel residual streams) replace EVERY layer
+///   norm: two low-rank mixers per layer (attn + FFN) plus a final head
+///   mixer; combine scatters the block output with 2*sigmoid(inject);
+/// - GDN sublayers as qwen35 EXCEPT the z gate is a SIGMOID, not silu;
+/// - QSA sparse attention on the full-attention layers (1 of 4): fused
+///   [q|gate] per head, per-head QK-norm, partial split-half rope over
+///   the first `rope_dim` of each head, plus an MQA indexer that scores
+///   pools of `kpool` cells and keeps the top `top_k/kpool` pools + the
+///   incomplete tail (dense GQA attention over the selected cells);
+/// - MoE every layer (softmax gating, norm weights, sigmoid-gated shared
+///   expert);
+/// - optional PLE n-gram hash embedding on ONE GDN layer: 16 rows per
+///   token gathered from a shared table, gated residual over the hc
+///   streams + a dilated depthwise conv.
+#[derive(Debug, Clone)]
+pub struct Qwen4Extras {
+    pub hc: usize,
+    pub hc_low_rank: usize,
+    /// QSA indexer shape (MQA: n_heads query heads, 1 shared key head).
+    pub indexer_n_heads: usize,
+    pub indexer_head_dim: usize,
+    /// Budget in CELLS (llama.cpp indexer_top_k = 2048).
+    pub indexer_top_k: usize,
+    /// Cells per indexer pool (llama.cpp compress ratio, 4).
+    pub kpool: usize,
+    /// GDN z gate is sigmoid (qwen4) rather than silu (qwen35).
+    pub gdn_sigmoid_z: bool,
+    /// rope.dimension_sections (IMROPE sector widths in PAIRS; for text
+    /// tokens the h/w sectors freeze -- see qwen4::imrope_text).
+    pub rope_sections: [u32; 4],
+    /// nextn_predict_layers: trunk layers = block_count - this (the MTP
+    /// block after the trunk is NOT run by the v1 forward).
+    pub mtp_layers: usize,
+    pub ple: Option<Qwen4Ple>,
+}
+
+/// PLE n-gram hash embedding (llama.cpp qwen4exp PLE keys).
+#[derive(Debug, Clone)]
+pub struct Qwen4Ple {
+    /// 0-based layer index hosting the PLE module.
+    pub layer: usize,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub conv_kernel: usize,
+    pub eos_token: u32,
+    pub image_token: Option<u32>,
+    /// Row width of the shared table (GGUF embedding_length_per_layer).
+    pub head_dim: usize,
+    /// ple_n_heads = (ngram_size - 1) * heads_per_ngram (16 for the 35B).
+    pub n_heads: usize,
+    /// Hash multipliers, one per n-gram position (u64 wrap-mul + xor).
+    pub multipliers: Vec<u64>,
+    /// Per-head [offset, offset + vocab) row ranges into the table.
+    pub head_offsets: Vec<u64>,
+    pub head_vocab_sizes: Vec<u64>,
 }
 
 /// Gemma-4 per-layer architecture (llama.cpp src/models/gemma4.cpp):
@@ -343,6 +404,7 @@ impl ModelConfig {
             mla: None,
             deepseek_moe: None,
             gemma4: None,
+            qwen4: None,
         }
     }
 
@@ -391,6 +453,7 @@ impl ModelConfig {
             mla: None,
             deepseek_moe: None,
             gemma4: None,
+            qwen4: None,
         }
     }
 
@@ -439,6 +502,7 @@ impl ModelConfig {
             mla: None,
             deepseek_moe: None,
             gemma4: None,
+            qwen4: None,
         }
     }
 
@@ -487,6 +551,7 @@ impl ModelConfig {
             mla: None,
             deepseek_moe: None,
             gemma4: None,
+            qwen4: None,
         }
     }
 
@@ -535,6 +600,7 @@ impl ModelConfig {
             mla: None,
             deepseek_moe: None,
             gemma4: None,
+            qwen4: None,
         }
     }
 
@@ -908,6 +974,7 @@ impl ModelConfig {
             rope_attn_factor: 1.0,
             rope_scaling,
             gemma4,
+            qwen4: None,
         })
     }
 

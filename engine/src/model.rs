@@ -820,6 +820,15 @@ where
 
     pub fn forward(&self, session: &mut InferenceSession, token_ids: &[u32]) -> Vec<f32> {
         if let Some(qw) = &self.quantized_weights {
+            if self.config.qwen4.is_some() {
+                return crate::qwen4::forward_qwen4(
+                    qw,
+                    &self.config,
+                    self.config.qwen4.as_ref().unwrap(),
+                    session,
+                    token_ids,
+                );
+            }
             if self.config.gemma4.is_some() {
                 return self.forward_gemma4_quantized(session, token_ids, qw);
             }
@@ -12347,16 +12356,21 @@ impl CutileInferenceWrapper {
                             crate::cutile_kv_cache::GPU_KV_MAX_SEQ_LEN.min(cfg.max_seq_len),
                         ))
                         .min(cfg.max_seq_len);
+                    // new_pooled allocates the initial run with
+                    // +GROWTH_HEADROOM_PAGES pages -- size the pool for it,
+                    // or the initial allocation fails with "KV pool
+                    // exhausted" whenever the pool is token-exact (e.g.
+                    // max_seq_len clamped to the eval n_ctx).
+                    let pool_pages = tokens
+                        .div_ceil(tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE)
+                        + crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
                     match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
                         kv_slots,
                         kv_dim,
-                        tokens
-                            .div_ceil(tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE),
+                        pool_pages,
                         stream.clone(),
                     ) {
                         Ok(pool) => {
-                            let pool_pages =
-                                tokens.div_ceil(tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE);
                             eprintln!(
                                 "[cutile] KV page pool: {tokens} tokens ({pool_pages} pages, \
                                  {:.2} GiB; free was {:.1} GiB) -- GPU context cap lifted",
@@ -12404,33 +12418,45 @@ impl CutileInferenceWrapper {
                 // (Q/K/V/O/gate/up/down, layernorms, lm_head) are now GPU-
                 // resident.  Only embed_tokens.weight is still accessed from
                 // CPU during GPU inference (token embedding lookup).
-                if let Some(ref mut qw) = self.model.quantized_weights {
-                    let rss_before = crate::model::current_rss_mb();
-                    if self.model.config.layer_kinds.is_some() {
-                        // Hybrid: only the FFN + lm_head tensors were
-                        // uploaded -- free exactly those; the host-bridged
-                        // attention (self_attn) and GDN (ssm) weights, every
-                        // norm/bias, and the embedding stay CPU/mmap-resident
-                        // for forward_hybrid's host sublayers.
-                        qw.free_gpu_uploaded_with_pred(|name| {
-                            !name.contains(".mlp.") && name != "lm_head.weight"
-                        });
-                    } else {
-                        // Gemma-4 also keeps the PLE table host-side (per-chunk
-                        // row dequant in forward_gemma4).
-                        let mut keep = vec!["model.embed_tokens.weight"];
-                        if self.model.config.gemma4.is_some() {
-                            keep.push("model.per_layer_token_embd.weight");
+                // ONLY when the GPU KV cache is live: if it failed, every
+                // forward falls back to the CPU path, which reads these
+                // weights -- a pruned map turns the fallback into
+                // input_ln.unwrap() panics (the 2026-12-06 Llama ppl
+                // breakage: "KV pool exhausted" + pruned norms).
+                if self.gpu_kv_cache.is_some() {
+                    if let Some(ref mut qw) = self.model.quantized_weights {
+                        let rss_before = crate::model::current_rss_mb();
+                        if self.model.config.qwen4.is_some() {
+                            // Qwen4 stage 1: host-bridged -- every tensor stays
+                            // CPU/mmap-resident (the norms/small tensors, the
+                            // PLE table gather and the CPU qmm fallback all
+                            // read qw directly).
+                        } else if self.model.config.layer_kinds.is_some() {
+                            // Hybrid: only the FFN + lm_head tensors were
+                            // uploaded -- free exactly those; the host-bridged
+                            // attention (self_attn) and GDN (ssm) weights, every
+                            // norm/bias, and the embedding stay CPU/mmap-resident
+                            // for forward_hybrid's host sublayers.
+                            qw.free_gpu_uploaded_with_pred(|name| {
+                                !name.contains(".mlp.") && name != "lm_head.weight"
+                            });
+                        } else {
+                            // Gemma-4 also keeps the PLE table host-side (per-chunk
+                            // row dequant in forward_gemma4).
+                            let mut keep = vec!["model.embed_tokens.weight"];
+                            if self.model.config.gemma4.is_some() {
+                                keep.push("model.per_layer_token_embd.weight");
+                            }
+                            qw.free_gpu_uploaded(&keep);
                         }
-                        qw.free_gpu_uploaded(&keep);
+                        let rss_after = crate::model::current_rss_mb();
+                        eprintln!(
+                            "[cutile] freed CPU projection weights: {} MB -> {} MB (saved {} MB)",
+                            rss_before,
+                            rss_after,
+                            rss_before.saturating_sub(rss_after)
+                        );
                     }
-                    let rss_after = crate::model::current_rss_mb();
-                    eprintln!(
-                        "[cutile] freed CPU projection weights: {} MB -> {} MB (saved {} MB)",
-                        rss_before,
-                        rss_after,
-                        rss_before.saturating_sub(rss_after)
-                    );
                 }
             }
             Err(e) => {
@@ -12482,7 +12508,11 @@ impl CutileInferenceWrapper {
             .max(n * 256)
             .min(cfg.max_seq_len.max(n * 256));
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
-        let pool_pages = pool_tokens.div_ceil(block_size);
+        // +GROWTH_HEADROOM_PAGES per run: new_pooled allocates each run
+        // with growth headroom, so a token-exact pool would exhaust on
+        // the initial burst.
+        let pool_pages =
+            pool_tokens.div_ceil(block_size) + n * crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
         match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
             kv_slots,
             kv_dim,
@@ -12546,7 +12576,10 @@ impl CutileInferenceWrapper {
             .unwrap_or(default_tokens)
             .min(cfg.max_seq_len.max(256));
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
-        let pool_pages = tokens.div_ceil(block_size);
+        // +GROWTH_HEADROOM_PAGES: new_pooled demands headroom pages on top
+        // of the run size -- a token-exact pool exhausts on the first run.
+        let pool_pages = tokens.div_ceil(block_size)
+            + crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
         // KV pool dtype: f16 by default (128 KiB/token for Llama-8B GQA --
         // 131k context fits a 32GB card; llama.cpp's default density).
         // Quality-gated 2026-11-15: pooled serving-path ppl on WikiText-2,
@@ -12818,7 +12851,8 @@ impl CutileInferenceWrapper {
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
         let tokens = 4096usize.min(cfg.max_seq_len.max(4096));
-        let pool_pages = tokens.div_ceil(block_size);
+        let pool_pages = tokens.div_ceil(block_size)
+            + crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
         let pool = crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
             1,
             kv_dim,
@@ -12929,6 +12963,23 @@ impl InferenceModel for CutileInferenceWrapper {
         // FFN + lm_head on the GPU; the GPU KV pool carries the attention
         // layers, the DeltaNet state lives in the model's GDN state.
         if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
+            // Qwen4 (qwen4exp): stage-1 GPU path -- every projection GEMM
+            // on the device (host-bridged), the layer loop/state on the
+            // CPU reference. TEMPURA_NO_Q4_GPU=1 bisects to the CPU
+            // forward (the ppl-cross-check vehicle).
+            if self.model.config.qwen4.is_some() {
+                if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1") {
+                    return self.model.forward(session, token_ids);
+                }
+                return crate::qwen4::forward_qwen4_on_gpu(
+                    gm,
+                    qw,
+                    &self.model.config,
+                    self.model.config.qwen4.as_ref().unwrap(),
+                    session,
+                    token_ids,
+                );
+            }
             if gm.is_hybrid() {
                 let mut kv = self
                     .gpu_kv_cache
@@ -12988,6 +13039,22 @@ impl InferenceModel for CutileInferenceWrapper {
     ) -> Option<Vec<f32>> {
         let gm = self.gpu_model.as_ref()?;
         let qw = self.model.quantized_weights.as_ref()?;
+        // Qwen4 (qwen4exp): stage-1 GPU path (host-bridged GEMMs, the
+        // CPU layer loop/state; the passed `kv` run is unused -- the QSA
+        // K/V live in the session cache). TEMPURA_NO_Q4_GPU=1 bisects.
+        if self.model.config.qwen4.is_some() {
+            if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1") {
+                return Some(self.model.forward(session, token_ids));
+            }
+            return Some(crate::qwen4::forward_qwen4_on_gpu(
+                gm,
+                qw,
+                &self.model.config,
+                self.model.config.qwen4.as_ref().unwrap(),
+                session,
+                token_ids,
+            ));
+        }
         if gm.is_hybrid() {
             // Hybrid: the GPU KV pool (self.gpu_kv_cache) carries the
             // attention layers; the passed `kv` run is unused.
@@ -13168,6 +13235,37 @@ impl InferenceModel for CutileInferenceWrapper {
         // Hybrid (v1): route through forward_hybrid and argmax on the host
         // (the GPU greedy-argmax kernel is part of the graph-era decode path).
         if let (Some(gm), Some(qw)) = (&self.gpu_model, &self.model.quantized_weights) {
+            // Qwen4 (qwen4exp): stage-1 GPU path (host-bridged GEMMs);
+            // greedy argmax on the host logits row.
+            if self.model.config.qwen4.is_some() {
+                if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1") {
+                    return Some(
+                        self.model
+                            .forward(session, token_ids)
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                            .unwrap()
+                            .0 as u32,
+                    );
+                }
+                let logits = crate::qwen4::forward_qwen4_on_gpu(
+                    gm,
+                    qw,
+                    &self.model.config,
+                    self.model.config.qwen4.as_ref().unwrap(),
+                    session,
+                    token_ids,
+                );
+                return Some(
+                    logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                        .unwrap()
+                        .0 as u32,
+                );
+            }
             if gm.is_hybrid() {
                 let mut kv = self
                     .gpu_kv_cache
@@ -13383,6 +13481,11 @@ impl CutileInferenceWrapper {
         let gm = self.gpu_model.as_ref()?;
         let qw = self.model.quantized_weights.as_ref()?;
         if !gm.is_hybrid() || token_ids.len() != 1 {
+            return None;
+        }
+        // Qwen4 v1: single-session eager only (the qwen35-shaped hybrid
+        // batch machinery does not carry the qwen4 layer loop).
+        if self.model.config.qwen4.is_some() {
             return None;
         }
         let mut kv = self
@@ -14128,6 +14231,640 @@ mod tests {
         assert!(
             max_diff_d <= 1e-3,
             "gemma-4 GPU decode diverges from CPU: max diff {max_diff_d:.3e}"
+        );
+    }
+
+    fn qwen4_tiny_config() -> ModelConfig {
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.hidden_size = 128;
+        cfg.num_attention_heads = 8; // QSA query heads
+        cfg.num_kv_heads = 4; // QSA kv heads (also the GDN head fallback)
+        cfg.head_dim = 32;
+        cfg.num_layers = 5;
+        cfg.vocab_size = 256;
+        cfg.max_seq_len = 256;
+        cfg.intermediate_size = 128; // MoE expert width (dense fallback)
+        cfg.layer_norm_eps = 1e-5;
+        cfg.rope_theta = 10000.0;
+        cfg.rope_dim = Some(32);
+        cfg.n_experts = 4;
+        cfg.n_experts_used = 2;
+        cfg.layer_kinds = Some(vec![
+            crate::config::LayerKind::DeltaNet,
+            crate::config::LayerKind::DeltaNet,
+            crate::config::LayerKind::Attention,
+            crate::config::LayerKind::DeltaNet,
+            crate::config::LayerKind::DeltaNet,
+        ]);
+        cfg.deltanet_num_heads = Some(8);
+        cfg.deltanet_head_dim = Some(32);
+        cfg.qwen4 = Some(crate::config::Qwen4Extras {
+            hc: 4,
+            hc_low_rank: 64,
+            indexer_n_heads: 2,
+            indexer_head_dim: 32,
+            indexer_top_k: 8,
+            kpool: 2,
+            gdn_sigmoid_z: true,
+            rope_sections: [2, 2, 1, 0],
+            mtp_layers: 0,
+            ple: Some(crate::config::Qwen4Ple {
+                layer: 1,
+                ngram_size: 3,
+                heads_per_ngram: 2,
+                conv_kernel: 3,
+                eos_token: 5,
+                image_token: None,
+                head_dim: 32,
+                n_heads: 4,
+                multipliers: vec![1_000_003, 1_000_033, 1_000_037],
+                head_offsets: vec![0, 32, 64, 128],
+                head_vocab_sizes: vec![32, 32, 64, 64],
+            }),
+        });
+        cfg
+    }
+
+    fn qwen4_random_weights(cfg: &ModelConfig, seed: u64) -> crate::weights::QuantizedWeights {
+        crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            qwen4_random_weight_map(cfg, seed),
+        )
+    }
+
+    /// The f32 tensor map behind `qwen4_random_weights` (shared with the
+    /// quantized-experts variant used by the grouped-MoE GPU test).
+    fn qwen4_random_weight_map(
+        cfg: &ModelConfig,
+        seed: u64,
+    ) -> std::collections::HashMap<String, Vec<f32>> {
+        use rand::{Rng, SeedableRng};
+        let q4 = cfg.qwen4.as_ref().unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut t: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
+        let h = cfg.hidden_size;
+        let hc = q4.hc;
+        let hc_dim = h * hc;
+        let lr = q4.hc_low_rank;
+        let dn_heads = cfg.deltanet_num_heads.unwrap();
+        let dn_hd = cfg.deltanet_head_dim.unwrap();
+        let dn_dim = dn_heads * dn_hd;
+        let key_dim = dn_dim; // qkvz: 2*key_dim + dn_dim rows + dn_dim z rows
+        let conv_dim = 2 * key_dim + dn_dim;
+        let kern = 4usize;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let idx_dim = q4.indexer_head_dim;
+        let e_inter = cfg.intermediate_size;
+        let n_experts = cfg.n_experts;
+        let fill = |rng: &mut rand::rngs::StdRng, n: usize| -> Vec<f32> {
+            (0..n).map(|_| rng.random::<f32>() - 0.5).collect()
+        };
+        let embed = fill(&mut rng, cfg.vocab_size * h);
+        t.insert("model.embed_tokens.weight".into(), embed.clone());
+        t.insert("lm_head.weight".into(), embed);
+        // PLE shared table (f32 arm of the row gather)
+        if let Some(ple) = &q4.ple {
+            let rows: u64 = ple
+                .head_offsets
+                .iter()
+                .zip(&ple.head_vocab_sizes)
+                .map(|(o, s)| o + s)
+                .max()
+                .unwrap_or(0);
+            t.insert(
+                "model.per_layer_token_embd.weight".into(),
+                fill(&mut rng, rows as usize * ple.head_dim),
+            );
+        }
+        for l in 0..cfg.num_layers {
+            let p = format!("model.layers.{l}");
+            for side in ["hc_attn", "hc_ffn"] {
+                t.insert(format!("{p}.{side}_norm.weight"), fill(&mut rng, hc * h));
+                t.insert(
+                    format!("{p}.{side}_down_inject.weight"),
+                    fill(&mut rng, (lr + hc) * hc_dim),
+                );
+                t.insert(format!("{p}.{side}_up.weight"), fill(&mut rng, hc_dim * lr));
+            }
+            match cfg.layer_kinds.as_ref().unwrap()[l] {
+                crate::config::LayerKind::DeltaNet => {
+                    t.insert(
+                        format!("{p}.ssm.qkvz_proj.weight"),
+                        fill(&mut rng, (3 * dn_dim + dn_dim) * h),
+                    );
+                    t.insert(
+                        format!("{p}.ssm.beta_alpha.weight"),
+                        fill(&mut rng, 2 * dn_heads * h),
+                    );
+                    t.insert(format!("{p}.ssm.A_log"), fill(&mut rng, dn_heads));
+                    t.insert(format!("{p}.ssm.dt_proj.bias"), fill(&mut rng, dn_heads));
+                    t.insert(
+                        format!("{p}.ssm.conv1d.weight"),
+                        fill(&mut rng, conv_dim * kern),
+                    );
+                    t.insert(format!("{p}.ssm.conv1d.bias"), fill(&mut rng, conv_dim));
+                    t.insert(format!("{p}.ssm.norm.weight"), fill(&mut rng, dn_hd));
+                    t.insert(format!("{p}.ssm.out_proj.weight"), fill(&mut rng, h * dn_dim));
+                }
+                crate::config::LayerKind::Attention => {
+                    t.insert(format!("{p}.self_attn.q_proj.weight"), fill(&mut rng, 2 * q_dim * h));
+                    t.insert(format!("{p}.self_attn.k_proj.weight"), fill(&mut rng, kv_dim * h));
+                    t.insert(format!("{p}.self_attn.v_proj.weight"), fill(&mut rng, kv_dim * h));
+                    t.insert(format!("{p}.self_attn.o_proj.weight"), fill(&mut rng, h * q_dim));
+                    t.insert(format!("{p}.self_attn.q_norm.weight"), fill(&mut rng, cfg.head_dim));
+                    t.insert(format!("{p}.self_attn.k_norm.weight"), fill(&mut rng, cfg.head_dim));
+                    t.insert(
+                        format!("{p}.self_attn.indexer_k_proj.weight"),
+                        fill(&mut rng, idx_dim * h),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.indexer_q_proj.weight"),
+                        fill(&mut rng, q4.indexer_n_heads * idx_dim * h),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.indexer_q_norm.weight"),
+                        fill(&mut rng, idx_dim),
+                    );
+                    t.insert(
+                        format!("{p}.self_attn.indexer_k_norm.weight"),
+                        fill(&mut rng, idx_dim),
+                    );
+                }
+            }
+            // MoE on every layer (the qwen4exp shape) + shared expert
+            t.insert(format!("{p}.mlp.gate.weight"), fill(&mut rng, n_experts * h));
+            for e in 0..n_experts {
+                t.insert(format!("{p}.mlp.experts.{e}.gate_proj.weight"), fill(&mut rng, e_inter * h));
+                t.insert(format!("{p}.mlp.experts.{e}.up_proj.weight"), fill(&mut rng, e_inter * h));
+                t.insert(format!("{p}.mlp.experts.{e}.down_proj.weight"), fill(&mut rng, h * e_inter));
+            }
+            t.insert(format!("{p}.mlp.shared_experts.gate_proj.weight"), fill(&mut rng, e_inter * h));
+            t.insert(format!("{p}.mlp.shared_experts.up_proj.weight"), fill(&mut rng, e_inter * h));
+            t.insert(format!("{p}.mlp.shared_experts.down_proj.weight"), fill(&mut rng, h * e_inter));
+            t.insert(format!("{p}.mlp.gate_inp_shexp.weight"), fill(&mut rng, h));
+            if let Some(ple) = &q4.ple {
+                if ple.layer == l {
+                    t.insert(format!("{p}.ple.key.weight"), fill(&mut rng, hc_dim * h));
+                    t.insert(format!("{p}.ple.value.weight"), fill(&mut rng, h * h));
+                    t.insert(format!("{p}.ple.norm_key.weight"), fill(&mut rng, hc * h));
+                    t.insert(format!("{p}.ple.norm_query.weight"), fill(&mut rng, hc * h));
+                    t.insert(format!("{p}.ple.norm_conv.weight"), fill(&mut rng, hc * h));
+                    t.insert(
+                        format!("{p}.ple.conv1d.weight"),
+                        fill(&mut rng, hc_dim * ple.conv_kernel),
+                    );
+                }
+            }
+        }
+        t.insert("model.hc_head_norm.weight".into(), fill(&mut rng, hc * h));
+        t.insert("model.hc_head_down.weight".into(), fill(&mut rng, lr * hc_dim));
+        t.insert("model.hc_head_up.weight".into(), fill(&mut rng, hc_dim * lr));
+        t
+    }
+
+    /// qwen4 weights with the MoE expert gate/up projections stored as
+    /// typed GGUF Q4K quants (the 35B UD shape class); the downs stay
+    /// f32 and exceed the upload's f32 threshold, so they take the
+    /// requant->Q6K path -- exactly the real model's blob mix (raw-Q4K
+    /// gate/up + Q6K down with zero-padded K).
+    fn qwen4_moe_quantized_weights(
+        cfg: &ModelConfig,
+        seed: u64,
+    ) -> crate::weights::QuantizedWeights {
+        use rand::{Rng, SeedableRng};
+        use tempura_kernels::ggml::GgmlType;
+        let mut t = qwen4_random_weight_map(cfg, seed);
+        let h = cfg.hidden_size;
+        let e_inter = cfg.intermediate_size;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x5a5a);
+        let mut typed: std::collections::HashMap<String, (GgmlType, Vec<u8>)> =
+            std::collections::HashMap::new();
+        let mut f32_map: std::collections::HashMap<String, Vec<f32>> =
+            std::collections::HashMap::new();
+        // deterministic synthetic Q4K/Q5K blocks (any byte pattern is a
+        // valid packing; scales bounded so values stay ~O(1))
+        let synth_q4k = |rng: &mut rand::rngs::StdRng, rows: usize, k: usize| -> Vec<u8> {
+            let n = rows * (k / 256);
+            let mut out = Vec::with_capacity(n * 144);
+            for _ in 0..n {
+                let blk = tempura_kernels::ggml::blocks::BlockQ4K {
+                    d: tempura_kernels::ggml::helpers::f32_to_f16(0.01),
+                    dmin: tempura_kernels::ggml::helpers::f32_to_f16(0.0),
+                    scales: [rng.random::<u8>() & 63; 12],
+                    qs: [rng.random::<u8>(); 128],
+                };
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(
+                        &blk as *const _ as *const u8,
+                        std::mem::size_of::<tempura_kernels::ggml::blocks::BlockQ4K>(),
+                    )
+                });
+            }
+            out
+        };
+        // sorted names: the synthetic bytes depend on the rng call order,
+        // which must be identical across the CPU/GPU weight builds
+        let mut names: Vec<String> = t.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let w = t.remove(&name).unwrap();
+            if name.contains(".mlp.experts.") {
+                if name.ends_with(".gate_proj.weight") || name.ends_with(".up_proj.weight") {
+                    typed.insert(name, (GgmlType::Q4K, synth_q4k(&mut rng, e_inter, h)));
+                } else {
+                    // downs stay f32 (they exceed the upload threshold ->
+                    // the requant->Q6K blob path, the real model's arm)
+                    f32_map.insert(name, w);
+                }
+            } else {
+                f32_map.insert(name, w);
+            }
+        }
+        crate::weights::QuantizedWeights::new_typed(typed, f32_map)
+    }
+
+    #[test]
+    fn test_qwen4_forward_deterministic_and_shaped() {
+        let cfg = qwen4_tiny_config();
+        let qw = qwen4_random_weights(&cfg, 7);
+        let prompt: Vec<u32> = (0..12).collect();
+        let mut s1 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 2);
+        let fwd = |s: &mut InferenceSession| {
+            crate::qwen4::forward_qwen4(
+                &qw,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                s,
+                &prompt,
+            )
+        };
+        let l1 = fwd(&mut s1);
+        let l2 = fwd(&mut s2);
+        assert_eq!(l1.len(), cfg.vocab_size);
+        assert!(l1.iter().all(|v| v.is_finite()), "no NaN/Inf logits");
+        assert_eq!(l1, l2, "bit-deterministic across sessions");
+        assert_eq!(s1.position, 12);
+        // decode continuation (state threading: conv history, PLE n-gram,
+        // QSA indexer caches)
+        let l3 = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut s1, &[5]);
+        assert_eq!(l3.len(), cfg.vocab_size);
+        assert!(l3.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_gpu_forward_matches_cpu() {
+        // Stage-1 GPU path (every projection GEMM through
+        // qwen4_gpu_qmm, f32 weights): must reproduce the CPU reference
+        // on the tiny config -- the divergence ladder for the real-model
+        // gate. Exercised mechanisms: HC mixers, sigmoid-z GDN, QSA
+        // (indexer + selection + gated attention), softmax-topk MoE +
+        // sigmoid shared expert, PLE (hash gather + gated residual +
+        // dilated conv), IMROPE, the head mixer + lm_head.
+        let cfg = qwen4_tiny_config();
+        let prompt: Vec<u32> = (0..12).collect();
+
+        let qw_cpu = qwen4_random_weights(&cfg, 11);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_random_weights(&cfg, 11));
+        assert!(
+            wrapper.gpu_model.is_some(),
+            "GPU model upload failed (see stderr)"
+        );
+        let mut s_gpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let gpu_logits = wrapper.forward(&mut s_gpu, &prompt);
+
+        assert_eq!(gpu_logits.len(), cfg.vocab_size);
+        assert!(
+            gpu_logits.iter().all(|v| v.is_finite()),
+            "GPU logits contain NaN/Inf"
+        );
+        let cmp = |cpu: &[f32], gpu: &[f32], tag: &str| {
+            let max_diff = cpu
+                .iter()
+                .zip(gpu.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("[q4-gpu-test] {tag} logits max |cpu-gpu| = {max_diff:.3e}");
+            assert!(
+                max_diff <= 1e-3,
+                "qwen4 GPU {tag} diverges from CPU: max diff {max_diff:.3e}"
+            );
+        };
+        cmp(&cpu_logits, &gpu_logits, "prefill");
+
+        // Decode continuation (m=1): routes through the stage-3
+        // DEVICE-RESIDENT forward when eligible (every projection GEMM
+        // device-side, HC kernels, the GDN chain + session device
+        // state, grouped MoE or the bridged fallback).
+        let gpu_used_resident = wrapper
+            .gpu_model
+            .as_ref()
+            .map(|g| g.q4_res_call_count() > 0)
+            .unwrap_or(false);
+        eprintln!("[q4-gpu-test] resident decode path used: {gpu_used_resident}");
+
+        let cpu_next = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[5],
+        );
+        let gpu_next = wrapper.forward(&mut s_gpu, &[5]);
+        cmp(&cpu_next, &gpu_next, "decode");
+
+        // Multi-step decode: the session's device GDN state must carry
+        // across steps exactly like the CPU reference's DeltaNetState.
+        for tok in [7u32, 3, 9, 1] {
+            let cpu_step = crate::qwen4::forward_qwen4(
+                &qw_cpu,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                &mut s_cpu,
+                &[tok],
+            );
+            let gpu_step = wrapper.forward(&mut s_gpu, &[tok]);
+            let max_diff = cpu_step
+                .iter()
+                .zip(gpu_step.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= 1e-3,
+                "qwen4 GPU resident multi-step decode diverges: max diff {max_diff:.3e}"
+            );
+        }
+
+        // Prefill after decode (the flush path): a host-bridged m>1
+        // forward advances the CPU state -- the device GDN copy must be
+        // flushed in first and re-synced for the next decode.
+        let cpu_chunk = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[4, 4, 4, 4],
+        );
+        let gpu_chunk = wrapper.forward(&mut s_gpu, &[4, 4, 4, 4]);
+        cmp(&cpu_chunk, &gpu_chunk, "prefill-after-decode");
+        let cpu_next2 = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[5],
+        );
+        let gpu_next2 = wrapper.forward(&mut s_gpu, &[5]);
+        cmp(&cpu_next2, &gpu_next2, "decode-after-flush");
+        let resident_calls = wrapper
+            .gpu_model
+            .as_ref()
+            .map(|g| g.q4_res_call_count())
+            .unwrap_or(0);
+        eprintln!("[q4-gpu-test] resident decode steps: {resident_calls}");
+        assert!(
+            resident_calls >= 6,
+            "qwen4 resident path never ran (eligible tiny config)"
+        );
+        // Stage B: the QSA attention sublayers must have run on the
+        // device through the same ladder (multi-step decode carry +
+        // prefill-after-decode flush exercise the device pools, the
+        // stale re-sync, and the host-cache mirror).
+        let qsa_calls = wrapper
+            .gpu_model
+            .as_ref()
+            .map(|g| g.q4_qsa_call_count())
+            .unwrap_or(0);
+        eprintln!("[q4-gpu-test] qsa device decode steps: {qsa_calls}");
+        assert!(
+            qsa_calls >= 6,
+            "qwen4 QSA device path never ran (eligible tiny config)"
+        );
+    }
+
+    /// qwen4 tiny config with MoE-blob-eligible shapes: h=256 (Q4K
+    /// block multiple; also == ple.n_heads * ple.head_dim, the PLE
+    /// embedding-width invariant), e_inter=1152 (NOT Q6K-divisible --
+    /// the down blob stores zero-padded K=1280 and the decode arm
+    /// stages the silu rows; the f32 downs exceed the upload threshold
+    /// so they take the requant->Q6K path, the 35B UD mix with the
+    /// Q4K gate/up).
+    fn qwen4_moe_tiny_config() -> ModelConfig {
+        let mut cfg = qwen4_tiny_config();
+        cfg.hidden_size = 256;
+        cfg.num_attention_heads = 8;
+        cfg.num_kv_heads = 4;
+        cfg.head_dim = 32;
+        cfg.intermediate_size = 1152;
+        cfg.n_experts = 4;
+        cfg.n_experts_used = 2;
+        if let Some(ple) = cfg.qwen4.as_mut().map(|q| q.ple.as_mut()) {
+            if let Some(ple) = ple {
+                ple.head_dim = 64; // n_heads * head_dim == h
+            }
+        }
+        cfg
+    }
+
+    /// The grouped MoE decode arm (stage-2 round 2): with the expert
+    /// projections stored as typed GGUF quants (Q4K gate/up, Q5K down --
+    /// the 35B UD shape class), the m=1 decode step must take the
+    /// grouped blob path (asserted via the call counter) and match
+    /// (a) the per-expert bridge route on the SAME weights (the only
+    /// expected divergence is the on-device SiLU's ulp class) and
+    /// (b) the CPU registry reference (the Q8-activation quant class).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_gpu_moe_grouped_matches_per_expert() {
+        let cfg = qwen4_moe_tiny_config();
+        let prompt: Vec<u32> = (0..12).collect();
+
+        // CPU reference (typed experts through the ggml registry).
+        let qw_cpu = qwen4_moe_quantized_weights(&cfg, 17);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
+        assert!(cpu_logits.iter().all(|v| v.is_finite()));
+        let cpu_next =
+            crate::qwen4::forward_qwen4(&qw_cpu, &cfg, cfg.qwen4.as_ref().unwrap(), &mut s_cpu, &[5]);
+        assert!(cpu_next.iter().all(|v| v.is_finite()));
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 17));
+        let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
+        if !gpu.qwen4_moe_available() {
+            // No oxide q4k module (or blobs otherwise ineligible): the
+            // grouped arm cannot run in this build -- nothing to gate.
+            eprintln!("[q4-moe-test] no moe blobs built; skipping");
+            return;
+        }
+
+        // Per-expert bisect arm FIRST (the reference before the grouped
+        // arm touches any persistent state): blob views in the maps.
+        gpu.set_qwen4_moe_grouped(false);
+        let mut s_p = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_p, &prompt);
+        let per_next = wrapper.forward(&mut s_p, &[5]);
+        gpu.set_qwen4_moe_grouped(true);
+        assert!(per_next.iter().all(|v| v.is_finite()));
+
+        // Grouped arm (default): prefill is per-expert (m>1), the decode
+        // continuation takes the blobs.
+        let mut s_g = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_g, &prompt);
+        let calls_after_prefill = gpu.qwen4_moe_grouped_calls();
+        let grouped_next = wrapper.forward(&mut s_g, &[5]);
+        let calls_after_decode = gpu.qwen4_moe_grouped_calls();
+        if std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err() {
+            assert!(
+                calls_after_decode > calls_after_prefill,
+                "grouped MoE arm did not run (calls {} -> {})",
+                calls_after_prefill,
+                calls_after_decode
+            );
+        }
+        assert!(grouped_next.iter().all(|v| v.is_finite()));
+
+        // Determinism: a second run must reproduce bit-exact.
+        let mut s_g2 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_g2, &prompt);
+        let grouped_next2 = wrapper.forward(&mut s_g2, &[5]);
+        assert_eq!(grouped_next, grouped_next2, "grouped arm not deterministic");
+
+        let max_arm = grouped_next
+            .iter()
+            .zip(per_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let per_cpu = per_next
+            .iter()
+            .zip(cpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[q4-moe-test] grouped-vs-per-expert max |diff| = {max_arm:.3e}, \
+             per-expert-vs-cpu = {per_cpu:.3e}"
+        );
+        assert!(
+            max_arm <= 1e-3,
+            "grouped MoE arm diverges from per-expert: {max_arm:.3e}"
+        );
+
+        let max_cpu = grouped_next
+            .iter()
+            .zip(cpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-moe-test] grouped-vs-cpu max |diff| = {max_cpu:.3e}");
+        assert!(
+            max_cpu <= 5e-2,
+            "grouped MoE arm diverges from CPU reference: {max_cpu:.3e}"
+        );
+    }
+
+    /// The grouped MoE PREFILL arm (stage-2 round 3): the m>1 chunk must
+    /// take the grouped blob path (asserted via the call counter) and
+    /// match (a) the per-expert bridge route on the SAME weights and
+    /// (b) the CPU registry reference. Tolerances are class bands: the
+    /// grouped arm is the kpar8-GEMV class (Q8_1 activations on the Q4K
+    /// gate/up, f32 on the Q6K downs), the per-expert prefill arm the
+    /// mma128/f32-dequant batch class, the CPU reference the registry
+    /// Q8_1 class.
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_gpu_moe_grouped_prefill_matches_per_expert() {
+        let cfg = qwen4_moe_tiny_config();
+        let prompt: Vec<u32> = (0..12).collect();
+
+        let qw_cpu = qwen4_moe_quantized_weights(&cfg, 19);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let cpu_logits = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
+        assert!(cpu_logits.iter().all(|v| v.is_finite()));
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 19));
+        let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
+        if !gpu.qwen4_moe_available() {
+            eprintln!("[q4-moe-prefill-test] no moe blobs built; skipping");
+            return;
+        }
+
+        // Per-expert bisect arm FIRST (the reference before the grouped
+        // arm touches any persistent state).
+        gpu.set_qwen4_moe_grouped(false);
+        let mut s_p = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let per_logits = wrapper.forward(&mut s_p, &prompt);
+        gpu.set_qwen4_moe_grouped(true);
+        assert!(per_logits.iter().all(|v| v.is_finite()));
+
+        // Grouped arm: the PREFILL itself must take the blobs.
+        let mut s_g = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let before = gpu.qwen4_moe_grouped_calls();
+        let grouped_logits = wrapper.forward(&mut s_g, &prompt);
+        let after = gpu.qwen4_moe_grouped_calls();
+        if std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err() {
+            assert!(
+                after > before,
+                "grouped MoE prefill arm did not run (calls {} -> {})",
+                before,
+                after
+            );
+        }
+        assert!(grouped_logits.iter().all(|v| v.is_finite()));
+
+        // Determinism: a second run must reproduce bit-exact.
+        let mut s_g2 = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let grouped_logits2 = wrapper.forward(&mut s_g2, &prompt);
+        assert_eq!(grouped_logits, grouped_logits2, "grouped prefill not deterministic");
+
+        let max_of = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let arm = max_of(&grouped_logits, &per_logits);
+        let per_cpu = max_of(&per_logits, &cpu_logits);
+        let cpu = max_of(&grouped_logits, &cpu_logits);
+        eprintln!(
+            "[q4-moe-prefill-test] grouped-vs-per-expert max |diff| = {arm:.3e}, \
+             per-expert-vs-cpu = {per_cpu:.3e}, grouped-vs-cpu = {cpu:.3e}"
+        );
+        // The two GPU arms must agree to the silu/ulp class; the vs-CPU
+        // band is the shared Q8_1-vs-registry class (measured on the
+        // per-expert arm itself), with only the same class allowed on
+        // top for the grouped arm.
+        assert!(
+            arm <= 1e-3,
+            "grouped prefill diverges from per-expert: {arm:.3e}"
+        );
+        assert!(
+            cpu <= per_cpu + 1e-3,
+            "grouped prefill adds divergence beyond the shared class: \
+             {cpu:.3e} vs per-expert {per_cpu:.3e}"
         );
     }
 
@@ -15385,6 +16122,7 @@ mod tests {
             embedding_scale: false,
             rope_scaling: None,
             gemma4: None,
+            qwen4: None,
         };
 
         let q_dim = heads * head_dim;
@@ -15542,6 +16280,7 @@ mod tests {
             embedding_scale: false,
             rope_scaling: None,
             gemma4: None,
+            qwen4: None,
         };
 
         let q_dim = heads * head_dim;

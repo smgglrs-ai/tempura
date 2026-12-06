@@ -94,6 +94,7 @@ use tempura_kernels::cutile_quantized_gemm::{
     Q4K_PACKED_U32S, Q6K_PACKED_U32S, Q6K_QK,
 };
 use tempura_kernels::cutile_rmsnorm::{CutileRmsNorm, RmsnormScratch};
+use crate::session::InferenceSession;
 use tempura_kernels::cutile_rope::{CutileRoPE, RopeScratch};
 use tempura_kernels::kv_scatter_write::KvScatterWrite;
 use tempura_kernels::mxfp4_dispatch::MxfpGemm;
@@ -407,6 +408,113 @@ struct DeviceWeightQ4K {
     uses_raw_gguf: bool,
 }
 
+/// Non-owning per-expert view into a raw-Q4K MoE blob (qwen4 stage-2
+/// round 2): expert `e`'s [n_e, k_blocks, 36-u32] slice of the
+/// contiguous [n_experts, n_e, k_blocks, 36] blob. The blob entry in
+/// the same `device_weights_q4k` map outlives the views.
+fn qwen4_blob_view_q4k(
+    blob_tensor: &Arc<Tensor<u32>>,
+    k_blocks: usize,
+    e: usize,
+    n_e: usize,
+) -> Arc<Tensor<u32>> {
+    let elems = n_e * k_blocks * 36;
+    let dptr = blob_tensor.device_pointer().cu_deviceptr()
+        + ((e * elems) as u64 * std::mem::size_of::<u32>() as u64);
+    // SAFETY: read-only alias at a 4-byte aligned offset (144 B per raw
+    // Q4K block); the blob tensor is kept alive by the same map.
+    unsafe {
+        Tensor::<u32>::borrow_raw_parts(
+            dptr,
+            blob_tensor.context().clone(),
+            vec![elems as i32],
+            vec![1],
+        )
+    }
+    .into()
+}
+
+/// Pack raw GGUF Q6_K block bytes (210 per block) into the GPU's
+/// 53-u32-per-block layout (the per-block body of `upload_q6k_bytes`,
+/// extracted so the qwen4 MoE down blob can concat the IDENTICAL
+/// per-expert encoding).
+fn pack_q6k_gguf_bytes(bytes: &[u8], n: usize, k: usize) -> Vec<u32> {
+    debug_assert!(k % Q6K_QK == 0);
+    let k_blocks = k / Q6K_QK;
+    let mut packed: Vec<u32> = Vec::with_capacity(n * k_blocks * Q6K_PACKED_U32S);
+    const Q6K_BYTES: usize = 210;
+    for row in 0..n {
+        for blk in 0..k_blocks {
+            let off = (row * k_blocks + blk) * Q6K_BYTES;
+            let block = &bytes[off..off + Q6K_BYTES];
+            let ql = &block[0..128];
+            let qh = &block[128..192];
+            let scales = &block[192..208];
+            let d_bits = u16::from_le_bytes([block[208], block[209]]);
+            let d_f32 = f16_bits_to_f32_inline(d_bits);
+            packed.push(d_f32.to_bits());
+            for w in 0..4usize {
+                let b0 = ((scales[w * 4] as i8) as i32 + 128) as u8;
+                let b1 = ((scales[w * 4 + 1] as i8) as i32 + 128) as u8;
+                let b2 = ((scales[w * 4 + 2] as i8) as i32 + 128) as u8;
+                let b3 = ((scales[w * 4 + 3] as i8) as i32 + 128) as u8;
+                packed.push(
+                    (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24),
+                );
+            }
+            for i in 0..32usize {
+                let w = (ql[i * 4] as u32)
+                    | ((ql[i * 4 + 1] as u32) << 8)
+                    | ((ql[i * 4 + 2] as u32) << 16)
+                    | ((ql[i * 4 + 3] as u32) << 24);
+                packed.push(w);
+            }
+            for i in 0..16usize {
+                let w = (qh[i * 4] as u32)
+                    | ((qh[i * 4 + 1] as u32) << 8)
+                    | ((qh[i * 4 + 2] as u32) << 16)
+                    | ((qh[i * 4 + 3] as u32) << 24);
+                packed.push(w);
+            }
+        }
+    }
+    packed
+}
+
+/// Q8_1 quantize scratch keyed by k_total (the oxide q4k moe host
+/// wrapper's sizing: qs k_total/4 u32s, ds ceil(k_total/32)) --
+/// persistent cells so the decode step never syncs an alloc.
+fn qwen4_take_q8_scratch(
+    qs_map: &RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    ds_map: &RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    k_total: usize,
+    stream: &Arc<cuda_core::Stream>,
+) -> (Arc<Tensor<u32>>, Arc<Tensor<u32>>) {
+    let qs = {
+        let mut m = qs_map.borrow_mut();
+        m.get(&k_total).cloned().unwrap_or_else(|| {
+            let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[k_total / 4])
+                .sync_on(stream)
+                .expect("q4 moe: q8 qs alloc failed")
+                .into();
+            m.insert(k_total, t.clone());
+            t
+        })
+    };
+    let ds = {
+        let mut m = ds_map.borrow_mut();
+        m.get(&k_total).cloned().unwrap_or_else(|| {
+            let t: Arc<Tensor<u32>> = api::zeros::<u32>(&[k_total.div_ceil(32)])
+                .sync_on(stream)
+                .expect("q4 moe: q8 ds alloc failed")
+                .into();
+            m.insert(k_total, t.clone());
+            t
+        })
+    };
+    (qs, ds)
+}
+
 /// MXFP4-quantized projection weight in E2M1 packed nibble + UE8M0 block-scale format.
 ///
 /// Each row has `k_blocks32` blocks of 32 elements:
@@ -534,7 +642,33 @@ const SLOT_GDN_ALPHA: usize = 21;
 const SLOT_GDN_BA: usize = 22;
 const SLOT_GDN_BETA: usize = 23;
 const SLOT_GDN_OUT: usize = 24;
-const NUM_SLOTS: usize = 25;
+/// Stage-1 qwen4 host-bridge GEMMs: ALWAYS drained before use (the bridge
+/// GEMMs have per-call shapes; the pooled decode GEMVs assume a
+/// slot-stable n). Draining forces the allocating paths.
+const SLOT_Q4_BRIDGE: usize = 25;
+// Qwen4 device-resident forward (stage 3): PER-SITE m=1 GEMV slots --
+// retained outputs (the hc down_inject's inject slice, the qkvz x/z
+// tensor, the out_proj block) live across LATER GEMVs, so a shared
+// slot's capacity buffer would clobber them (found on the 35B: the
+// up GEMV overwrote lo_inject's first columns; the tiny config's f32
+// route allocates fresh outputs and never sees it).
+const SLOT_Q4_HC_DOWN: usize = 26;
+const SLOT_Q4_HC_UP: usize = 27;
+const SLOT_Q4_GDN_QKVZ: usize = 28;
+const SLOT_Q4_GDN_GATE_Z: usize = 29;
+const SLOT_Q4_GDN_ALPHA: usize = 30;
+const SLOT_Q4_GDN_BETA: usize = 31;
+const SLOT_Q4_GDN_BA: usize = 32;
+const SLOT_Q4_GDN_OUT: usize = 33;
+const SLOT_Q4_GATE_INP: usize = 34;
+const SLOT_Q4_LM_HEAD: usize = 35;
+const SLOT_Q4_QSA_QFULL: usize = 36;
+const SLOT_Q4_QSA_K: usize = 37;
+const SLOT_Q4_QSA_V: usize = 38;
+const SLOT_Q4_QSA_IK: usize = 39;
+const SLOT_Q4_QSA_IQ: usize = 40;
+const SLOT_Q4_QSA_O: usize = 41;
+const NUM_SLOTS: usize = 42;
 
 /// Decode-class tap capacity: rows of the largest batch whose taps stay
 /// valid (a plain multi-client batch decode at m larger than this leaves
@@ -984,12 +1118,216 @@ struct MlaSiluPadBufs {
     out: Arc<Tensor<f32>>,
 }
 
+/// Per-layer grouped-MoE decode dispatch info (qwen4 stage-2 round 2,
+/// the mla-fast3/4 blob pattern): which device map holds each
+/// projection's contiguous expert blob and the stored K width of the
+/// down blob. Built by the qwen4 upload branch; `qwen4_moe_grouped`
+/// reads it to run ONE grouped GEMV per projection over the selected
+/// experts instead of 3 x n_used individually-bridged expert GEMMs.
+pub(crate) struct Qwen4MoeLayerGpu {
+    e_inter: usize,
+    /// gate/up blob is raw-Q4K in `device_weights_q4k` under
+    /// `{p}.mlp.moe_blob.{gate,up}` (else Q6K in `device_weights_q6k`).
+    gu_q4k: bool,
+    /// down blob is raw-Q4K under `{p}.mlp.moe_blob.down` (else Q6K).
+    down_q4k: bool,
+    /// stored K width of the down blob (the Q6K zero-padded e_inter;
+    /// == e_inter for the Q4K arm and when e_inter is Q6K-divisible).
+    down_k_store: usize,
+}
+
+/// Prefill (m>1) grouped-MoE scratch (qwen4, stage-2 round 3): the same
+/// take/put cell discipline as the decode cells above, sized by the
+/// chunk's (m, n_slots) -- a realloc happens only when the chunk length
+/// changes. All sizes are dtype-independent (the Q4K/Q6K layers of a
+/// model share h/e_inter), so single cells suffice.
+#[derive(Default)]
+struct Qwen4PrefillState {
+    /// Padded input [m, w_in] (w_in = the gate/up blob's stored K; the
+    /// tail beyond h in each row stays zero).
+    xin: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Expert-major gathered activation [n_slots, w_in].
+    xg: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Expert id per slot (expert-major).
+    sel_e: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Source token row per slot (the gather index).
+    idx_x: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Per (token, j): the slot position of token t's j-th selected
+    /// expert (ascending-expert order).
+    pos: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// Per (token, j): the routed weight.
+    wts: RefCell<Option<Arc<Tensor<f32>>>>,
+    g_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    u_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    silu: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Zero-padded [n_slots, down_k_store] staging (Q6K downs only).
+    down_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Grouped down output [n_slots, h].
+    slots: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Combined routed output [m, h].
+    routed: RefCell<Option<Arc<Tensor<f32>>>>,
+}
+
+/// Grouped-MoE decode scratch (qwen4): persistent cells, take/put-back
+/// per step -- no per-step synced allocs (the round-1 lesson: the wall
+/// is per-crossing host overhead, so every buffer here is allocated
+/// once and reused stream-ordered).
+struct Qwen4GpuState {
+    /// flat [pad] input row (zero tail beyond h, matching
+    /// to_device_padded's content exactly).
+    x: RefCell<Option<Arc<Tensor<f32>>>>,
+    sel_expert: RefCell<Option<Arc<Tensor<i32>>>>,
+    sel_weight: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// zeros [n_experts] (qwen4 has no selection bias; moe_route reads
+    /// it additively -- zeros are a no-op).
+    route_bias: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Q8_1 quantize scratch keyed by k_total (qs k_total/4 u32s,
+    /// ds ceil(k_total/32) -- the oxide host wrapper's sizing).
+    moe_qs: RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    moe_ds: RefCell<HashMap<usize, Arc<Tensor<u32>>>>,
+    g_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    u_out: RefCell<Option<Arc<Tensor<f32>>>>,
+    silu_scratch: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// zero-padded [n_used, down_k_store] staging (only when the down
+    /// blob's stored K exceeds e_inter).
+    down_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+    slots: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Prefill (m>1) grouped-MoE cells.
+    prefill: Qwen4PrefillState,
+}
+
+/// Per-session Qwen4 device GDN state (stage 3): the recurrence states
+/// and conv histories live on the GPU so the device-resident decode
+/// never crosses for them -- but each SESSION owns its own copy
+/// (multi-client serving stays correct, unlike the hybrid v1 global
+/// state). Synced from the session's CPU `DeltaNetState` whenever a
+/// host-bridged forward (prefill, bisect arm) advanced the CPU copy.
+pub struct Qwen4SessionGdn {
+    pub state: Vec<Option<Tensor<f32>>>,
+    pub hist: Vec<[Option<Tensor<f32>>; 2]>,
+    pub hist_cur: Vec<usize>,
+}
+
+unsafe impl Send for Qwen4SessionGdn {}
+
+/// One attention layer's device QSA pools (stage B): flat f32 mirrors
+/// of the host cache's k/v rows ([cap, kv_dim]) and the pooled indexer
+/// keys ([pooled_cap, idx_dim]). Grown in place (D2D-preserving). The
+/// HOST cache stays authoritative -- decode steps mirror their appends
+/// back through the end-of-step staging download, so a host-bridged
+/// prefill never needs a flush, only a delta re-upload (stale flag).
+pub struct Qwen4SessionQsaSlot {
+    pub k: Arc<Tensor<f32>>,
+    pub v: Arc<Tensor<f32>>,
+    pub pooled: Arc<Tensor<f32>>,
+    /// Valid k/v rows (cells).
+    pub len: usize,
+    pub cap: usize,
+    /// Valid pooled rows (complete pools).
+    pub pooled_len: usize,
+    pub pooled_cap: usize,
+}
+
+/// Per-session device QSA state (stage B), indexed by ATTENTION-layer
+/// ordinal (0..n_attention), not by trunk layer.
+pub struct Qwen4SessionQsa {
+    pub slots: Vec<Qwen4SessionQsaSlot>,
+}
+
+unsafe impl Send for Qwen4SessionQsa {}
+
+/// Per-GDN-layer geometry for the qwen4 device-resident path (mirrors
+/// the derivation in `qwen4.rs::gdn_sublayer_qwen4`).
+struct Qwen4GdnGeom {
+    layer: usize,
+    /// Trunk DeltaNet-layer ordinal (the dn_state index).
+    dn_idx: usize,
+    /// The qkvz GEMM output width (qkv part + z rows) or the plain qkv
+    /// width -- the conv kernel's `proj_cols`.
+    full_cols: usize,
+    /// Width of the [q|k|v] prefix inside the projection output.
+    qkv_cols: usize,
+    key_dim: usize,
+    conv_dim: usize,
+    kernel_size: usize,
+    has_qkvz: bool,
+    has_ba: bool,
+    state_n: usize,
+    hist_n: usize,
+}
+
+/// Per-attention-layer geometry for the qwen4 device QSA path (stage
+/// B) -- mirrors the derivation in `qwen4.rs::qsa_sublayer`.
+struct Qwen4QsaGeom {
+    layer: usize,
+    /// Attention-layer ordinal (the idx_raw/idx_pooled index).
+    attn_idx: usize,
+    /// Host cache slot (`cfg.cache_layer_map()[layer]`).
+    cl: usize,
+    /// The fused [q|gate] projection (q_proj output width > q_dim).
+    has_q_gate: bool,
+}
+
+/// Qwen4 device-resident forward state (stage 3, the hybrid-resident
+/// template): small weights (hc norms, ssm norm/conv/gates), per-layer
+/// GDN geometry, and the LIFO cells for the compact activation
+/// buffers. Eligibility is computed at upload; None keeps the stage-1
+/// host-bridge forward.
+struct Qwen4ResGpu {
+    q: tempura_kernels::cutile_qwen4::CutileQwen4,
+    dn: tempura_kernels::cutile_deltanet::CutileDeltaNet,
+    /// Stage B: the QSA kernels + pooled scratch (empty qsa_geom = the
+    /// attention layers stay host-bridged).
+    qsa: tempura_kernels::cutile_qsa::CutileQsa,
+    qsa_geom: Vec<Qwen4QsaGeom>,
+    gdn_geom: Vec<Qwen4GdnGeom>,
+    small: HashMap<String, Arc<Tensor<f32>>>,
+    hc: usize,
+    lr: usize,
+    /// Owned residual cell [hc_dim] (the combine updates in place).
+    res: RefCell<Option<Tensor<f32>>>,
+    /// Block-output cell [h] (the QSA upload / MoE shared-add target).
+    block: RefCell<Option<Tensor<f32>>>,
+    /// Zeros [hc] inject stand-in for plain (head-style) trunk mixers.
+    zeros_inj: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// Keyed flat [pad] operand cells for the m=1 GEMVs.
+    pad_bufs: RefCell<HashMap<usize, Arc<Tensor<f32>>>>,
+    /// Shared-expert SiLU scratch.
+    shared_silu: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// QSA selected-cells buffer (i32, capacity = top_pools*kpool +
+    /// kpool - 1, the selection maximum).
+    qsa_cells: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// QSA rope table [2*pairs] (cos block, sin block).
+    qsa_table: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// QSA end-of-step staging [n_attn * 2 * kv_dim] (k/v rows, one
+    /// download per step mirrors the host cache).
+    qsa_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+}
+
 pub struct CutileGpuModel {
     config: ModelConfig,
     /// Gemma-4 per-layer state (None for every other arch).
     g4: Option<G4State>,
     /// MLA (deepseek2) per-layer state (None for every other arch).
     mla: Option<MlaGpuState>,
+    /// Qwen4 grouped-MoE decode (stage-2 round 2): per-layer blob info
+    /// (empty when no layer is eligible -- f32 experts, no oxide moe
+    /// kernels, or a shape the blobs cannot represent).
+    qwen4_moe: HashMap<usize, Qwen4MoeLayerGpu>,
+    qwen4s: RefCell<Option<Qwen4GpuState>>,
+    /// Qwen4 device-resident forward (stage 3): None = ineligible, the
+    /// stage-1 host bridge covers. TEMPURA_NO_Q4_RES=1 at upload keeps
+    /// it off (bisect); the runtime check re-reads the env.
+    q4_res: RefCell<Option<Qwen4ResGpu>>,
+    q4_res_calls: std::sync::atomic::AtomicU64,
+    /// Stage-B QSA device-path call counter (the engine test's
+    /// eligibility assertion).
+    q4_qsa_calls: std::sync::atomic::AtomicU64,
+    /// Bisect/test switch for the grouped MoE decode arm
+    /// (TEMPURA_NO_Q4_MOE_GROUPED=1 at construction; the setter is the
+    /// in-process gate used by the engine test).
+    qwen4_moe_enabled: Cell<bool>,
+    qwen4_moe_calls: std::sync::atomic::AtomicU64,
     /// Design capacity (elements) of each decode scratch slot, set by
     /// preallocate_scratch -- the slot-heal path reallocates at this size
     /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
@@ -2016,58 +2354,7 @@ impl CutileGpuModel {
         );
         let k_blocks = k / Q6K_QK;
         let total_u32s = n * k_blocks * Q6K_PACKED_U32S;
-        let mut packed: Vec<u32> = Vec::with_capacity(total_u32s);
-
-        // Q6_K on-disk block bytes (210 per block).
-        const Q6K_BYTES: usize = 210;
-
-        for row in 0..n {
-            for blk in 0..k_blocks {
-                let off = (row * k_blocks + blk) * Q6K_BYTES;
-                let block = &bytes[off..off + Q6K_BYTES];
-
-                let ql = &block[0..128];
-                let qh = &block[128..192];
-                let scales = &block[192..208];
-                let d_bits = u16::from_le_bytes([block[208], block[209]]);
-                let d_f32 = f16_bits_to_f32_inline(d_bits);
-
-                // Slot 0: block super-scale as f32 bit pattern.
-                packed.push(d_f32.to_bits());
-
-                // Slots 1..5: 16 group scales as bias-128 u8, 4 per u32.
-                for w in 0..4usize {
-                    let b0 = ((scales[w * 4] as i8) as i32 + 128) as u8;
-                    let b1 = ((scales[w * 4 + 1] as i8) as i32 + 128) as u8;
-                    let b2 = ((scales[w * 4 + 2] as i8) as i32 + 128) as u8;
-                    let b3 = ((scales[w * 4 + 3] as i8) as i32 + 128) as u8;
-                    packed.push(
-                        (b0 as u32)
-                            | ((b1 as u32) << 8)
-                            | ((b2 as u32) << 16)
-                            | ((b3 as u32) << 24),
-                    );
-                }
-
-                // Slots 5..37: ql[0..128] packed 4 u8 per u32 (native GGUF order).
-                for i in 0..32usize {
-                    let w = (ql[i * 4] as u32)
-                        | ((ql[i * 4 + 1] as u32) << 8)
-                        | ((ql[i * 4 + 2] as u32) << 16)
-                        | ((ql[i * 4 + 3] as u32) << 24);
-                    packed.push(w);
-                }
-
-                // Slots 37..53: qh[0..64] packed 4 u8 per u32 (native GGUF order).
-                for i in 0..16usize {
-                    let w = (qh[i * 4] as u32)
-                        | ((qh[i * 4 + 1] as u32) << 8)
-                        | ((qh[i * 4 + 2] as u32) << 16)
-                        | ((qh[i * 4 + 3] as u32) << 24);
-                    packed.push(w);
-                }
-            }
-        }
+        let packed = pack_q6k_gguf_bytes(bytes, n, k);
 
         debug_assert_eq!(packed.len(), total_u32s);
 
@@ -3572,6 +3859,7 @@ impl CutileGpuModel {
         let mut dw_q4k: HashMap<String, DeviceWeightQ4K> = HashMap::new();
         let mut dw_q2: HashMap<String, DeviceWeightQ2> = HashMap::new();
         let mut dw_q6k: HashMap<String, DeviceWeightQ6K> = HashMap::new();
+        let mut qwen4_moe_layers: HashMap<usize, Qwen4MoeLayerGpu> = HashMap::new();
         let mut dw_mxfp4_tiled: HashMap<String, DeviceWeightMxfp4Tiled> = HashMap::new();
         let mut nw: HashMap<String, Arc<Tensor<f32>>> = HashMap::new();
         let mut qkv_biases: HashMap<String, Arc<Tensor<f32>>> = HashMap::new();
@@ -4291,6 +4579,583 @@ impl CutileGpuModel {
                         h,
                     )?;
                 }
+            }
+        } else if let Some(q4x) = config.qwen4.clone() {
+            // -- Qwen4 (qwen4exp) upload: the PROJECTION set only (HC
+            //    mixers, GDN projections, QSA + indexer projections, MoE
+            //    experts + shared expert + router, PLE key/value; lm_head
+            //    went through the shared try_proj above). Norms and the
+            //    small tensors (A_log, dt bias, conv1d, PLE norms) stay on
+            //    the host -- stage 1 runs every non-GEMM stage on the CPU
+            //    reference (qwen4_gpu_qmm host bridge). The 160M-row
+            //    IQ4_NL PLE table stays mmap-only on the host (16 rows
+            //    gathered per token; 11.5 GB would not fit the GPU).
+            //    Dtypes with no GPU kernel (Q8_0/Q5K/IQ4_XS/BF16 in the UD
+            //    quants) are re-encoded as Q6K with zero-padded K (the mla
+            //    round's Q8_0-down precedent); TEMPURA_Q4_GPU_F32=1 keeps
+            //    them f32 (the tiny-config divergence ladder; small
+            //    tensors always stay f32).
+            let dn_heads = config.deltanet_num_heads.unwrap_or(config.num_kv_heads);
+            let dn_hd = config.deltanet_head_dim.unwrap_or(config.head_dim);
+            let dn_dim = dn_heads * dn_hd;
+            let idx_dim = q4x.indexer_head_dim;
+            let n_idx_h = q4x.indexer_n_heads;
+            let hc_dim = h * q4x.hc;
+            let lr = q4x.hc_low_rank;
+            let layer_kinds = config.layer_kinds.as_ref().unwrap();
+            let trunk = config.num_layers - q4x.mtp_layers;
+            let out_cols = |name: &str, k: usize| -> Option<usize> {
+                qw.typed_out_cols(name, k)
+                    .or_else(|| qw.get_f32(name).map(|w| w.len() / k))
+            };
+            let has = |name: &str| qw.get_f32(name).is_some() || qw.get_typed(name).is_some();
+            let mut jobs: Vec<(String, usize, usize)> = Vec::new();
+            for layer in 0..trunk {
+                let p = format!("model.layers.{layer}");
+                for side in ["hc_attn", "hc_ffn"] {
+                    let down = format!("{p}.{side}_down_inject.weight");
+                    if let Some(n) = out_cols(&down, hc_dim) {
+                        jobs.push((down, n, hc_dim));
+                    }
+                    jobs.push((format!("{p}.{side}_up.weight"), hc_dim, lr));
+                }
+                match layer_kinds[layer] {
+                    crate::config::LayerKind::DeltaNet => {
+                        let qkvz = format!("{p}.ssm.qkvz_proj.weight");
+                        let qkv = format!("{p}.ssm.qkv_proj.weight");
+                        if has(&qkvz) {
+                            if let Some(n) = out_cols(&qkvz, h) {
+                                jobs.push((qkvz, n, h));
+                            }
+                        } else if has(&qkv) {
+                            if let Some(n) = out_cols(&qkv, h) {
+                                jobs.push((qkv, n, h));
+                            }
+                            jobs.push((format!("{p}.ssm.gate_proj.weight"), dn_dim, h));
+                        }
+                        let ba = format!("{p}.ssm.beta_alpha.weight");
+                        if has(&ba) {
+                            jobs.push((ba, 2 * dn_heads, h));
+                        } else {
+                            jobs.push((format!("{p}.ssm.beta.weight"), dn_heads, h));
+                            jobs.push((format!("{p}.ssm.alpha.weight"), dn_heads, h));
+                        }
+                        jobs.push((format!("{p}.ssm.out_proj.weight"), h, dn_dim));
+                    }
+                    crate::config::LayerKind::Attention => {
+                        let qn = format!("{p}.self_attn.q_proj.weight");
+                        let q_cols = out_cols(&qn, h).unwrap_or(2 * q_dim);
+                        jobs.push((qn, q_cols, h));
+                        jobs.push((format!("{p}.self_attn.k_proj.weight"), kv_dim, h));
+                        jobs.push((format!("{p}.self_attn.v_proj.weight"), kv_dim, h));
+                        jobs.push((format!("{p}.self_attn.o_proj.weight"), h, q_dim));
+                        jobs.push((format!("{p}.self_attn.indexer_k_proj.weight"), idx_dim, h));
+                        jobs.push((
+                            format!("{p}.self_attn.indexer_q_proj.weight"),
+                            n_idx_h * idx_dim,
+                            h,
+                        ));
+                    }
+                }
+                // MoE (or the dense FFN on dense variants)
+                let n_experts = config.n_experts;
+                if n_experts == 0 {
+                    jobs.push((format!("{p}.mlp.gate_proj.weight"), inter, h));
+                    jobs.push((format!("{p}.mlp.up_proj.weight"), inter, h));
+                    jobs.push((format!("{p}.mlp.down_proj.weight"), h, inter));
+                } else {
+                    jobs.push((format!("{p}.mlp.gate.weight"), n_experts, h));
+                    let e0 = format!("{p}.mlp.experts.0.gate_proj.weight");
+                    let e_inter = out_cols(&e0, h)
+                        .or_else(|| {
+                            config
+                                .deepseek_moe
+                                .as_ref()
+                                .map(|d| d.expert_intermediate_size)
+                        })
+                        .unwrap_or(inter);
+                    for e in 0..n_experts {
+                        jobs.push((format!("{p}.mlp.experts.{e}.gate_proj.weight"), e_inter, h));
+                        jobs.push((format!("{p}.mlp.experts.{e}.up_proj.weight"), e_inter, h));
+                        jobs.push((format!("{p}.mlp.experts.{e}.down_proj.weight"), h, e_inter));
+                    }
+                    let sh_up = format!("{p}.mlp.shared_experts.up_proj.weight");
+                    if has(&sh_up) {
+                        let s_inter = out_cols(&sh_up, h).unwrap_or(e_inter);
+                        jobs.push((
+                            format!("{p}.mlp.shared_experts.gate_proj.weight"),
+                            s_inter,
+                            h,
+                        ));
+                        jobs.push((sh_up, s_inter, h));
+                        jobs.push((format!("{p}.mlp.shared_experts.down_proj.weight"), h, s_inter));
+                        jobs.push((format!("{p}.mlp.gate_inp_shexp.weight"), 1, h));
+                    }
+                }
+                if let Some(ple) = &q4x.ple {
+                    if ple.layer == layer {
+                        jobs.push((format!("{p}.ple.key.weight"), hc_dim, h));
+                        jobs.push((format!("{p}.ple.value.weight"), h, h));
+                    }
+                }
+            }
+            let head_down = "model.hc_head_down.weight";
+            if let Some(n) = out_cols(head_down, hc_dim) {
+                jobs.push((head_down.to_string(), n, hc_dim));
+            }
+            jobs.push(("model.hc_head_up.weight".to_string(), hc_dim, lr));
+            eprintln!(
+                "[q4-gpu] uploading {} projection tensors (Qwen4 stage 1, \
+                 Q4K/Q6K native + Q6K requant for the rest)...",
+                jobs.len()
+            );
+            let q4_f32 = std::env::var("TEMPURA_Q4_GPU_F32").is_ok();
+            let mut requant_elems: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for (name, n, k) in &jobs {
+                let (name, n, k) = (name.as_str(), *n, *k);
+                // Same raw/packed choice as try_proj: the sm120 oxide
+                // kernels parse the NATIVE 36-u32 GGUF Q4K bytes
+                // (uses_raw_gguf) -- uploading the 42-u32 packed layout
+                // fed every batch GEMV misparsed garbage (found via the
+                // layer-8 MoE NaN ladder on the 35B).
+                let uploaded_q4k = if upload_raw_q4k {
+                    Self::maybe_upload_q4k_raw(matmul.stream(), &mut dw_q4k, qw, name, n, k)?
+                } else {
+                    Self::maybe_upload_q4k(matmul.stream(), &mut dw_q4k, qw, name, n, k)?
+                };
+                if uploaded_q4k {
+                    continue;
+                }
+                if Self::maybe_upload_q6k(matmul.stream(), &mut dw_q6k, qw, name, n, k)? {
+                    continue;
+                }
+                if Self::maybe_upload_q2(matmul.stream(), &mut dw_q2, qw, name, n, k)? {
+                    continue;
+                }
+                let Some(data) = Self::dequantize(qw, name, n * k) else {
+                    eprintln!("[q4-gpu] WARNING: {name} not found -- CPU fallback");
+                    continue;
+                };
+                // f32 only for genuinely small tensors (norms-adjacent,
+                // routers, the tiny-config set): the expert mass is ~30k
+                // tensors of ~1.5M elems each -- a per-tensor f32
+                // threshold above ~256k elems OOMs the device (found on
+                // the first 35B upload; the tiny-config qkvz at 131k
+                // elems must stay under it to keep the divergence ladder
+                // f32-exact).
+                if q4_f32 || n * k <= (1 << 18) {
+                    Self::upload(&matmul, &mut dw, name, &data, n, k)?;
+                } else {
+                    *requant_elems
+                        .entry(
+                            qw.get_typed(name)
+                                .map(|(dt, _)| format!("{dt:?}"))
+                                .unwrap_or_else(|| "f32/bf16".into()),
+                        )
+                        .or_insert(0) += n * k;
+                    let k_store = k.div_ceil(Q6K_QK) * Q6K_QK;
+                    Self::upload_q6k_requant_padded(
+                        matmul.stream(),
+                        &mut dw_q6k,
+                        name,
+                        &data,
+                        n,
+                        k,
+                        k_store,
+                    )?;
+                }
+            }
+            // -- grouped-MoE decode blobs (stage-2 round 2, the mla-fast3
+            //    pattern) -----------------------------------------------
+            //    Contiguous per-layer expert blobs + non-owning per-expert
+            //    views (borrow_raw_parts -- the blob REPLACES the per-expert
+            //    uploads, ~zero net VRAM), so the m=1 decode step runs ONE
+            //    grouped GEMV launch per projection over the selected
+            //    experts. The round-1 diagnosis: ~24 of the ~38 bridge
+            //    crossings per layer were the MoE experts at ~74us host
+            //    overhead each. The format per tensor mirrors the
+            //    per-expert upload choice EXACTLY (raw-GGUF Q4K when the
+            //    sm120 oxide kernels demand it; the same Q6K encoding for
+            //    the requant/native-Q6K tensors) -- the blob bytes are
+            //    IDENTICAL, so per-slot math is bit-identical either way.
+            if config.n_experts > 0 && std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err() {
+                let n_experts = config.n_experts;
+                for layer in 0..trunk {
+                    let p = format!("model.layers.{layer}");
+                    let e0g = format!("{p}.mlp.experts.0.gate_proj.weight");
+                    // out_cols covers typed/f32; the Q4K/Q6K mmap tensors
+                    // need the raw-byte derivation (get_typed does not see
+                    // mmap_q4k/mmap_q6k).
+                    let e_inter_l = out_cols(&e0g, h)
+                        .or_else(|| {
+                            qw.get_q4k(&e0g).map(|b| {
+                                b.len() / ((h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES)
+                            })
+                        })
+                        .or_else(|| {
+                            qw.get_q6k(&e0g)
+                                .map(|b| b.len() / ((h / Q6K_QK) * 210))
+                        });
+                    let Some(e_inter_l) = e_inter_l else {
+                        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                            let mut mlp: Vec<String> = Vec::new();
+                            for n in qw
+                                .typed_tensor_names()
+                                .into_iter()
+                                .chain(qw.f32_tensor_names())
+                                .chain(qw.mmap_q4k_names())
+                                .chain(qw.mmap_q6k_names())
+                            {
+                                if n.starts_with(&format!("{p}.mlp.")) {
+                                    mlp.push(n);
+                                }
+                            }
+                            mlp.sort();
+                            mlp.truncate(6);
+                            eprintln!("[q4-gpu] moe blob SKIP layer {layer}: mlp={mlp:?}");
+                        }
+                        continue;
+                    };
+                    // gate/up: uniform raw-Q4K across ALL experts, or the
+                    // uniform Q6K requant set (the 35B UD experts are
+                    // IQ4_XS -> requant Q6K). Other mixes keep the
+                    // per-expert path.
+                    let gu_bytes = e_inter_l * (h / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES;
+                    let gu_q4k = upload_raw_q4k
+                        && h % Q4K_BLOCK_SIZE == 0
+                        && e_inter_l > 0
+                        && (0..n_experts).all(|e| {
+                            qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                .map_or(false, |b| b.len() == gu_bytes)
+                                && qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                    .map_or(false, |b| b.len() == gu_bytes)
+                        });
+                    let gu_q6k = !gu_q4k
+                        && e_inter_l > 0
+                        && h % Q6K_QK == 0
+                        && (0..n_experts).all(|e| {
+                            dw_q6k.contains_key(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                && dw_q6k
+                                    .contains_key(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                        });
+                    if !gu_q4k && !gu_q6k {
+                        if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                            let n_g = (0..n_experts)
+                                .filter(|&e| {
+                                    qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                        .is_some()
+                                })
+                                .count();
+                            let n_u = (0..n_experts)
+                                .filter(|&e| {
+                                    qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                        .is_some()
+                                })
+                                .count();
+                            let l0 = qw
+                                .get_q4k(&format!("{p}.mlp.experts.0.gate_proj.weight"))
+                                .map(|b| b.len());
+                            let dt0 = qw
+                                .get_typed(&format!("{p}.mlp.experts.0.gate_proj.weight"))
+                                .map(|(d, b)| (format!("{d:?}"), b.len()));
+                            eprintln!(
+                                "[q4-gpu] moe blob MISS layer {layer}: e_inter={e_inter_l} \
+                                 h={h} gu_bytes={gu_bytes} q4k gate/experts={n_g}/{n_experts} \
+                                 up={n_u} len0={l0:?} dtype0={dt0:?} raw={upload_raw_q4k}"
+                            );
+                        }
+                        continue;
+                    }
+                    // down: mirror the per-expert map membership (native
+                    // raw-Q4K, or the Q6K requant/native path).
+                    let d0 = format!("{p}.mlp.experts.0.down_proj.weight");
+                    let down_q4k = dw_q4k.contains_key(&d0)
+                        && e_inter_l % Q4K_BLOCK_SIZE == 0
+                        && (0..n_experts).all(|e| {
+                            let dn = format!("{p}.mlp.experts.{e}.down_proj.weight");
+                            dw_q4k.contains_key(&dn)
+                                && qw.get_q4k(&dn).map_or(false, |b| {
+                                    b.len()
+                                        == h * (e_inter_l / Q4K_BLOCK_SIZE) * Q4K_BLOCK_BYTES
+                                })
+                        });
+                    let down_q6k = !down_q4k
+                        && e_inter_l > 0
+                        // native Q6K downs need the divisible K (the
+                        // requant arm pads); the per-expert upload has
+                        // the same constraint.
+                        && (e_inter_l % Q6K_QK == 0
+                            || (0..n_experts).all(|e| {
+                                qw.get_q6k(&format!("{p}.mlp.experts.{e}.down_proj.weight"))
+                                    .is_none()
+                            }))
+                        && (0..n_experts).all(|e| {
+                            dw_q6k.contains_key(&format!("{p}.mlp.experts.{e}.down_proj.weight"))
+                        });
+                    if !down_q4k && !down_q6k {
+                        continue;
+                    }
+                    // Build + upload the blobs, then replace the per-expert
+                    // entries with non-owning views (the insert drops the
+                    // old owned tensors -- net VRAM unchanged).
+                    let n_blob_gu = n_experts * e_inter_l;
+                    if gu_q4k {
+                        let mut blob_gate: Vec<u8> = Vec::new();
+                        let mut blob_up: Vec<u8> = Vec::new();
+                        for e in 0..n_experts {
+                            blob_gate.extend_from_slice(
+                                qw.get_q4k(&format!("{p}.mlp.experts.{e}.gate_proj.weight"))
+                                    .unwrap(),
+                            );
+                            blob_up.extend_from_slice(
+                                qw.get_q4k(&format!("{p}.mlp.experts.{e}.up_proj.weight"))
+                                    .unwrap(),
+                            );
+                        }
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.gate"),
+                            &blob_gate,
+                            n_blob_gu,
+                            h,
+                            true,
+                        )?;
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.up"),
+                            &blob_up,
+                            n_blob_gu,
+                            h,
+                            true,
+                        )?;
+                        for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
+                            let (bt, kb) = {
+                                let b = dw_q4k
+                                    .get(&format!("{p}.mlp.moe_blob.{blob_name}"))
+                                    .unwrap();
+                                (b.tensor.clone(), b.k_blocks)
+                            };
+                            for e in 0..n_experts {
+                                let view = qwen4_blob_view_q4k(&bt, kb, e, e_inter_l);
+                                dw_q4k.insert(
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight"),
+                                    DeviceWeightQ4K {
+                                        tensor: view,
+                                        n: e_inter_l,
+                                        k_blocks: kb,
+                                        uses_raw_gguf: true,
+                                    },
+                                );
+                            }
+                        }
+                    } else {
+                        // Q6K gate/up blob (the requant class): per-expert
+                        // encoding IDENTICAL to the jobs loop's
+                        // upload_q6k_requant_padded over the dequantized
+                        // data -- the blob bytes are the same, so per-slot
+                        // math is bit-identical either way.
+                        let k_store_gu = h.div_ceil(Q6K_QK) * Q6K_QK;
+                        let kb = k_store_gu / Q6K_QK;
+                        for (kind, blob_name) in [("gate_proj", "gate"), ("up_proj", "up")] {
+                            let mut blob: Vec<u32> = Vec::new();
+                            for e in 0..n_experts {
+                                let name =
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight");
+                                let data = Self::dequantize(qw, &name, e_inter_l * h)
+                                    .expect("qwen4 moe gu blob: dequantize failed");
+                                blob.extend(Self::encode_q6k_padded(
+                                    &data,
+                                    e_inter_l,
+                                    h,
+                                    k_store_gu,
+                                )?);
+                            }
+                            let tensor: Arc<Tensor<u32>> =
+                                api::copy_host_vec_to_device(&Arc::new(blob))
+                                    .sync_on(matmul.stream())
+                                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                        e.to_string(),
+                                    ))?
+                                    .reshape(&[n_blob_gu * kb * Q6K_PACKED_U32S])
+                                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                        e.to_string(),
+                                    ))?
+                                    .into();
+                            dw_q6k.insert(
+                                format!("{p}.mlp.moe_blob.{blob_name}"),
+                                DeviceWeightQ6K {
+                                    tensor: tensor.clone(),
+                                    n: n_blob_gu,
+                                    k_blocks: kb,
+                                },
+                            );
+                            for e in 0..n_experts {
+                                let dptr = tensor.device_pointer().cu_deviceptr()
+                                    + ((e * e_inter_l * kb * Q6K_PACKED_U32S) as u64 * 4);
+                                // SAFETY: read-only alias view into the blob
+                                // at a 4-byte aligned offset; the blob entry
+                                // in the same dw_q6k map outlives it.
+                                let view: Arc<Tensor<u32>> = unsafe {
+                                    Tensor::<u32>::borrow_raw_parts(
+                                        dptr,
+                                        tensor.context().clone(),
+                                        vec![(e_inter_l * kb * Q6K_PACKED_U32S) as i32],
+                                        vec![1],
+                                    )
+                                }
+                                .into();
+                                dw_q6k.insert(
+                                    format!("{p}.mlp.experts.{e}.{kind}.weight"),
+                                    DeviceWeightQ6K {
+                                        tensor: view,
+                                        n: e_inter_l,
+                                        k_blocks: kb,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    // down blob
+                    let mut down_k_store = e_inter_l;
+                    if down_q4k {
+                        let mut blob_down: Vec<u8> = Vec::new();
+                        for e in 0..n_experts {
+                            blob_down.extend_from_slice(
+                                qw.get_q4k(&format!("{p}.mlp.experts.{e}.down_proj.weight"))
+                                    .unwrap(),
+                            );
+                        }
+                        Self::upload_q4k_bytes(
+                            matmul.stream(),
+                            &mut dw_q4k,
+                            &format!("{p}.mlp.moe_blob.down"),
+                            &blob_down,
+                            n_experts * h,
+                            e_inter_l,
+                            true,
+                        )?;
+                        let (db_tensor, db_kb) = {
+                            let db = dw_q4k.get(&format!("{p}.mlp.moe_blob.down")).unwrap();
+                            (db.tensor.clone(), db.k_blocks)
+                        };
+                        for e in 0..n_experts {
+                            let view = qwen4_blob_view_q4k(&db_tensor, db_kb, e, h);
+                            dw_q4k.insert(
+                                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                                DeviceWeightQ4K {
+                                    tensor: view,
+                                    n: h,
+                                    k_blocks: db_kb,
+                                    uses_raw_gguf: true,
+                                },
+                            );
+                        }
+                    } else {
+                        // Q6K down blob: per-expert encoding IDENTICAL to
+                        // the upload the per-expert entries already took
+                        // (native GGUF bytes packed, or the requant
+                        // encode_q6k_padded over the dequantized data).
+                        let k_store = e_inter_l.div_ceil(Q6K_QK) * Q6K_QK;
+                        let kb = k_store / Q6K_QK;
+                        let mut blob_down: Vec<u32> = Vec::new();
+                        for e in 0..n_experts {
+                            let dn = format!("{p}.mlp.experts.{e}.down_proj.weight");
+                            if let Some(native) = qw.get_q6k(&dn) {
+                                blob_down.extend(pack_q6k_gguf_bytes(native, h, e_inter_l));
+                            } else {
+                                let data = Self::dequantize(qw, &dn, h * e_inter_l)
+                                    .expect("qwen4 moe down blob: dequantize failed");
+                                blob_down
+                                    .extend(Self::encode_q6k_padded(&data, h, e_inter_l, k_store)?);
+                            }
+                        }
+                        let tensor: Arc<Tensor<u32>> =
+                            api::copy_host_vec_to_device(&Arc::new(blob_down))
+                                .sync_on(matmul.stream())
+                                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                    e.to_string(),
+                                ))?
+                                .reshape(&[n_experts * h * kb * Q6K_PACKED_U32S])
+                                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(
+                                    e.to_string(),
+                                ))?
+                                .into();
+                        dw_q6k.insert(
+                            format!("{p}.mlp.moe_blob.down"),
+                            DeviceWeightQ6K {
+                                tensor: tensor.clone(),
+                                n: n_experts * h,
+                                k_blocks: kb,
+                            },
+                        );
+                        for e in 0..n_experts {
+                            let dptr = tensor.device_pointer().cu_deviceptr()
+                                + ((e * h * kb * Q6K_PACKED_U32S) as u64 * 4);
+                            // SAFETY: read-only alias view into the blob at
+                            // a 4-byte aligned offset; the blob entry in the
+                            // same dw_q6k map outlives it.
+                            let view: Arc<Tensor<u32>> = unsafe {
+                                Tensor::<u32>::borrow_raw_parts(
+                                    dptr,
+                                    tensor.context().clone(),
+                                    vec![(h * kb * Q6K_PACKED_U32S) as i32],
+                                    vec![1],
+                                )
+                            }
+                            .into();
+                            dw_q6k.insert(
+                                format!("{p}.mlp.experts.{e}.down_proj.weight"),
+                                DeviceWeightQ6K {
+                                    tensor: view,
+                                    n: h,
+                                    k_blocks: kb,
+                                },
+                            );
+                        }
+                        down_k_store = k_store;
+                    }
+                    qwen4_moe_layers.insert(
+                        layer,
+                        Qwen4MoeLayerGpu {
+                            e_inter: e_inter_l,
+                            gu_q4k,
+                            down_q4k,
+                            down_k_store,
+                        },
+                    );
+                    if std::env::var("TEMPURA_DEBUG_UPLOAD").is_ok() {
+                        eprintln!(
+                            "[q4-gpu] moe blobs layer {layer}: experts={n_experts} \
+                             e_inter={e_inter_l} gu={} down={} k_store={down_k_store}",
+                            if gu_q4k { "Q4K" } else { "Q6K" },
+                            if down_q4k { "Q4K" } else { "Q6K" }
+                        );
+                    }
+                }
+            }
+            let vram = dw.values().map(|d| d.tensor.size() * 4).sum::<usize>()
+                + dw_q4k.values().map(|d| d.tensor.size() * 4).sum::<usize>()
+                + dw_q6k.values().map(|d| d.tensor.size() * 4).sum::<usize>()
+                + dw_q2.values().map(|d| d.tensor.size() * 4).sum::<usize>();
+            eprintln!(
+                "[q4-gpu] upload done: f32={} q4k={} q6k={} q2={} ({:.2} GB device)",
+                dw.len(),
+                dw_q4k.len(),
+                dw_q6k.len(),
+                dw_q2.len(),
+                vram as f64 / 1e9
+            );
+            let mut req: Vec<_> = requant_elems.into_iter().collect();
+            req.sort_unstable();
+            for (dt, elems) in req {
+                eprintln!(
+                    "[q4-gpu]   requant {dt}: {:.2} B elems ({:.2} GB as Q6K)",
+                    elems as f64 / 1e9,
+                    elems as f64 * 210.0 / 256.0 / 1e9
+                );
             }
         } else
         // -- standard (Llama-shaped) upload loop -----------------------------
@@ -5035,6 +5900,45 @@ impl CutileGpuModel {
             }
         }
 
+        let qwen4s_state = if qwen4_moe_layers.is_empty() {
+            None
+        } else {
+            Some(Qwen4GpuState {
+                x: RefCell::new(None),
+                sel_expert: RefCell::new(None),
+                sel_weight: RefCell::new(None),
+                route_bias: RefCell::new(None),
+                moe_qs: RefCell::new(HashMap::new()),
+                moe_ds: RefCell::new(HashMap::new()),
+                g_out: RefCell::new(None),
+                u_out: RefCell::new(None),
+                silu_scratch: RefCell::new(None),
+                down_stage: RefCell::new(None),
+                slots: RefCell::new(None),
+                prefill: Qwen4PrefillState::default(),
+            })
+        };
+        // Stage-3 resident-path state (small tensors + GDN geometry);
+        // TEMPURA_NO_Q4_RES=1 keeps it off (the stage-1 bridge covers).
+        let q4_res_state = if config.qwen4.is_some()
+            && std::env::var("TEMPURA_NO_Q4_RES").is_err()
+        {
+            Self::upload_qwen4_res(
+                matmul.stream(),
+                qw,
+                config,
+                &dw,
+                &dw_q4k,
+                &dw_q6k,
+                &dw_q2,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("[q4-res] upload failed ({e}) -- stage-1 bridge covers");
+                None
+            })
+        } else {
+            None
+        };
         let model = Self {
             config: config.clone(),
             g4,
@@ -5062,6 +5966,13 @@ impl CutileGpuModel {
             device_weights_q4k: dw_q4k,
             device_weights_q2: dw_q2,
             device_weights_q6k: dw_q6k,
+            qwen4_moe: qwen4_moe_layers,
+            qwen4s: RefCell::new(qwen4s_state),
+            q4_res: RefCell::new(q4_res_state),
+            q4_res_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_qsa_calls: std::sync::atomic::AtomicU64::new(0),
+            qwen4_moe_enabled: Cell::new(std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err()),
+            qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: dw_mxfp4_tiled,
             mxfp4_gemm,
@@ -5549,6 +6460,13 @@ impl CutileGpuModel {
             device_weights_q4k: HashMap::new(),
             device_weights_q2: HashMap::new(),
             device_weights_q6k: HashMap::new(),
+            qwen4_moe: HashMap::new(),
+            qwen4s: RefCell::new(None),
+            q4_res: RefCell::new(None),
+            q4_res_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_qsa_calls: std::sync::atomic::AtomicU64::new(0),
+            qwen4_moe_enabled: Cell::new(true),
+            qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
             is_hybrid: false,
             layer_kinds: None,
             hadamard: None,
@@ -6872,19 +7790,53 @@ impl CutileGpuModel {
         if let Some(ref oxide) = self.oxide_q4k_gemv {
             // Gemma-4: the per-layer MAX FFN width (double-wide MLPs on
             // KV-shared layers exceed cfg.intermediate_size).
-            let max_k = if self.config.gemma4.is_some() {
-                (0..cfg.num_layers)
+            // Qwen4: the standard-family scratch sizes do not cover the
+            // hc/moe projection shapes -- size from the ACTUAL uploaded
+            // Q4K weights (the kpar GEMV's q8 scratch is checked at
+            // launch; found on the first 35B expert GEMV).
+            let (max_k, max_n) = if self.config.qwen4.is_some() {
+                let mut mk = 0usize;
+                let mut mn = 0usize;
+                for d in self.device_weights_q4k.values() {
+                    mk = mk.max(d.k_blocks * Q4K_BLOCK_SIZE);
+                    mn = mn.max(d.n);
+                }
+                if mk == 0 || mn == 0 {
+                    (self.inter_pad, inter_s)
+                } else {
+                    (next_pow2(mk.div_ceil(BK) * BK), mn)
+                }
+            } else if self.config.gemma4.is_some() {
+                let k = (0..cfg.num_layers)
                     .map(|l| next_pow2(cfg.layer_ffn_size(l).div_ceil(BK) * BK))
                     .max()
-                    .unwrap_or(self.inter_pad)
+                    .unwrap_or(self.inter_pad);
+                (k, inter_s)
             } else {
-                self.inter_pad
+                (self.inter_pad, inter_s)
             };
-            let max_n = inter_s;
             if oxide.has_q8_path() {
                 oxide
                     .pre_allocate_q8_scratch(max_k, max_n)
                     .expect("pre_allocate_q8_scratch failed");
+            }
+            // The qwen4 bridge slot: pre-allocate at the max Q4K n so the
+            // m=1 kpar borrow path never self-heals (each heal is a synced
+            // device alloc; the expert gate/up GEMVs at n=512 fired it
+            // ~96x per decode step before this).
+            if self.config.qwen4.is_some() && max_n > 0 {
+                let mut pool = self.scratch.borrow_mut();
+                if pool[SLOT_Q4_BRIDGE].is_none() {
+                    pool[SLOT_Q4_BRIDGE] = Some(
+                        Arc::new(
+                            api::zeros::<f32>(&[max_n])
+                                .sync_on(stream)
+                                .expect("preallocate_scratch: q4 bridge slot"),
+                        ),
+                    );
+                }
+                let mut cap = self.slot_capacity.borrow_mut();
+                cap[SLOT_Q4_BRIDGE] = cap[SLOT_Q4_BRIDGE].max(max_n);
             }
         }
 
@@ -10082,6 +11034,920 @@ impl CutileGpuModel {
             a
         };
         self.gemm_d2d_slot(a, weight_name, m, slot)
+    }
+
+    /// Stage-1 Qwen4 host-bridge GEMM: upload the activation, run the
+    /// projection through the standard device dispatch (f32 / Q4K / Q6K /
+    /// Q2_0 maps -- same kernels as every other family), download the
+    /// result. Everything else in the qwen4 forward stays on the CPU
+    /// reference; the projections are the bulk FLOPs of the 3.7-min/chunk
+    /// CPU path. Returns None when the weight is not on the device (the
+    /// caller falls back to the exact CPU `qmm`).
+    ///
+    /// The f32 route bypasses the slot-pooled decode GEMV (the pool slots
+    /// are sized for the standard families; a mismatched reuse would
+    /// write OOB) and the bridge always drains its own slot so the
+    /// quant m=1 GEMVs take their allocating paths -- eager, one GEMM per
+    /// call, no CUDA graphs.
+    pub(crate) fn qwen4_gpu_qmm(
+        &self,
+        x: &[f32],
+        weight_name: &str,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<Vec<f32>> {
+        // TEMPURA_Q4_GEMM_STATS=1: dispatch counters (hit by dtype /
+        // fallback), printed every 10k calls -- the bridge's CPU-fallback
+        // share is the real wall signal (GPU ~1% busy, host-dominated
+        // chunks found via nsys 2026-12-04).
+        if std::env::var("TEMPURA_Q4_GEMM_STATS").is_ok() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static TOTAL: AtomicU64 = AtomicU64::new(0);
+            static F32: AtomicU64 = AtomicU64::new(0);
+            static Q4K: AtomicU64 = AtomicU64::new(0);
+            static Q6K: AtomicU64 = AtomicU64::new(0);
+            static Q2: AtomicU64 = AtomicU64::new(0);
+            let t = TOTAL.fetch_add(1, Ordering::Relaxed);
+            if self.device_weights.contains_key(weight_name) {
+                F32.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q4k.contains_key(weight_name) {
+                Q4K.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q6k.contains_key(weight_name) {
+                Q6K.fetch_add(1, Ordering::Relaxed);
+            } else if self.device_weights_q2.contains_key(weight_name) {
+                Q2.fetch_add(1, Ordering::Relaxed);
+            }
+            if t % 10000 == 9999 {
+                eprintln!(
+                    "[q4-gemm-stats] total={} f32={} q4k={} q6k={} q2={} (misses={})",
+                    t + 1,
+                    F32.load(Ordering::Relaxed),
+                    Q4K.load(Ordering::Relaxed),
+                    Q6K.load(Ordering::Relaxed),
+                    Q2.load(Ordering::Relaxed),
+                    t + 1
+                        - F32.load(Ordering::Relaxed)
+                        - Q4K.load(Ordering::Relaxed)
+                        - Q6K.load(Ordering::Relaxed)
+                        - Q2.load(Ordering::Relaxed),
+                );
+            }
+        }
+        if let Some(dw) = self.device_weights.get(weight_name) {
+            let a = self.to_device_padded(x, m, k, dw.k_pad);
+            let out = self
+                .matmul
+                .forward_bt_device_to_device(&a, &dw.tensor, m, dw.n, dw.k_pad)
+                .expect("qwen4_gpu_qmm: f32 GEMM failed");
+            return Some(self.download_rows_compact(&out, m, dw.n));
+        }
+        let k_store = self
+            .device_weights_q4k
+            .get(weight_name)
+            .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+            .or_else(|| {
+                self.device_weights_q6k
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .or_else(|| {
+                self.device_weights_q2
+                    .get(weight_name)
+                    .map(|d| d.k_blocks * Q2_0_QK)
+            })?;
+        let pad = next_pow2(k_store.div_ceil(BK) * BK);
+        let a = self.to_device_padded(x, m, k, pad);
+        let a: Arc<Tensor<f32>> = if m == 1 {
+            Arc::clone(&a)
+                .reshape(&[pad])
+                .expect("qwen4_gpu_qmm: flat reshape")
+                .into()
+        } else {
+            a
+        };
+        // Slot reuse instead of a drain (stage 2, the decode lever): the
+        // bridge's slot is DEDICATED (no other family path touches
+        // SLOT_Q4_BRIDGE) and each call's result is downloaded before the
+        // next GEMV writes, so stream-ordered reuse of one buffer is safe.
+        // The old unconditional drain forced the kpar self-heal on EVERY
+        // m=1 quant GEMV (a fresh synced device alloc + pool put-back that
+        // the next call drained again -- ~195k [g4-slot-heal] allocs per
+        // 2-chunk ppl run, ~2 tok/s decode). Drain ONLY for the dtypes
+        // that actually write into the slot: Q4K always (the kpar
+        // borrow-write), Q6K/Q2 only on their into-slot fallbacks (the
+        // Q6K oxide-kpar route allocates its own output and never touches
+        // the slot -- draining for it left the pool empty and the next
+        // Q4K GEMV self-healed again, the residual ~96 heals/step found on
+        // the 2-chunk probe). TEMPURA_Q4_BRIDGE_DRAIN=1 restores the
+        // stage-1 behavior (bisect).
+        let forced_drain =
+            m > 1 || std::env::var("TEMPURA_Q4_BRIDGE_DRAIN").as_deref() == Ok("1");
+        if forced_drain {
+            self.scratch.borrow_mut()[SLOT_Q4_BRIDGE] = None;
+        } else {
+            let q6k_uses_slot = self
+                .oxide_q6k_gemv
+                .as_ref()
+                .map(|o| !o.has_kpar())
+                .unwrap_or(true);
+            let slot_user_n = self
+                .device_weights_q4k
+                .get(weight_name)
+                .map(|d| d.n)
+                .or_else(|| {
+                    if q6k_uses_slot {
+                        self.device_weights_q6k.get(weight_name).map(|d| d.n)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    // Q2 always takes the into-slot path.
+                    self.device_weights_q2.get(weight_name).map(|d| d.n)
+                });
+            if let Some(need) = slot_user_n {
+                let mut pool = self.scratch.borrow_mut();
+                let fits = pool[SLOT_Q4_BRIDGE]
+                    .as_ref()
+                    .map(|t| t.size() >= need)
+                    .unwrap_or(true);
+                if !fits {
+                    pool[SLOT_Q4_BRIDGE] = None;
+                }
+            }
+        }
+        let out = self.gemm_any_d2d_slot(&a, weight_name, m, SLOT_Q4_BRIDGE);
+        let host = self.download_device_tensor(&out);
+        // The pooled prefill outputs can be LARGER than m*n (grown by an
+        // earlier bigger call); the GEMM writes the m rows PACKED at the
+        // start -- extract [r*n, (r+1)*n) slices, not stride rows.
+        if host.len() < m * n {
+            panic!(
+                "qwen4_gpu_qmm: {weight_name} output too small: got {} elems, \
+                 expected m*n = {m}*{n} (out shape {:?})",
+                host.len(),
+                out.shape()
+            );
+        }
+        if host.len() == m * n {
+            return Some(host);
+        }
+        Some((0..m)
+            .flat_map(|r| host[r * n..(r + 1) * n].iter().copied())
+            .collect())
+    }
+
+    /// Grouped MoE decode arm (qwen4 stage-2 round 2, the mla-fast3/4
+    /// pattern): replaces the per-expert bridge loop (~24 crossings per
+    /// layer at ~74us host overhead each -- the round-1 diagnosis, GPU
+    /// ~1% busy) with:
+    ///
+    /// - ONE persistent input-row cell (H2D, no alloc);
+    /// - the router GEMM kept ON DEVICE (f32 matmul or the same
+    ///   slot-pooled GEMV the bridge uses -- no logits download);
+    /// - device-side routing via `moe_route` (softmax + top-k +
+    ///   renormalize + routed scale = the exact qwen4 host semantics;
+    ///   `ex2.approx` ulp class on the softmax -- TEMPURA_NO_Q4_MOE_ROUTE=1
+    ///   bisects to the exact host routing with a logits D2H);
+    /// - ONE grouped kpar8 GEMV per projection over the selected
+    ///   experts (per-slot math bit-identical to the per-expert bridge
+    ///   route on the same blob bytes);
+    /// - on-device SiLU (the cutile SASS class -- the only numerics
+    ///   class change vs the per-expert arm's host silu);
+    /// - a host combine in ASCENDING-EXPERT order (the per-expert arm's
+    ///   accumulation order).
+    ///
+    /// Returns the routed output row ([h]); the sigmoid-gated shared
+    /// expert stays on the caller's path. `None` = not eligible (no
+    /// blobs for the layer, oxide moe kernels absent, or the
+    /// TEMPURA_NO_Q4_MOE_GROUPED bisect).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qwen4_moe_grouped(
+        &self,
+        input: &[f32],
+        layer: usize,
+        h: usize,
+        n_experts: usize,
+        n_used: usize,
+        e_inter: usize,
+        w_scale: f32,
+    ) -> Option<Vec<f32>> {
+        let info = self.qwen4_moe.get(&layer)?;
+        if !self.qwen4_moe_enabled.get()
+            || n_used == 0
+            || n_used > 16
+            || e_inter == 0
+            || info.e_inter != e_inter
+            || input.len() < h
+        {
+            return None;
+        }
+        let has_q4k_moe = self
+            .oxide_q4k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        let has_q6k_moe = self
+            .oxide_q6k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        if (info.gu_q4k && !has_q4k_moe)
+            || (!info.gu_q4k && !has_q6k_moe)
+            || (info.down_q4k && !has_q4k_moe)
+            || (!info.down_q4k && !has_q6k_moe)
+        {
+            return None;
+        }
+        let stream = self.matmul.stream();
+        let p = format!("model.layers.{layer}");
+        let st = self.qwen4s.borrow();
+        let st = st.as_ref()?;
+        // -- 1. input row into the persistent flat [pad] cell -------------
+        let router_name = format!("{p}.mlp.gate.weight");
+        let pad = if let Some(dw) = self.device_weights.get(&router_name) {
+            dw.k_pad
+        } else {
+            let k_store = self
+                .device_weights_q4k
+                .get(&router_name)
+                .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+                .or_else(|| {
+                    self.device_weights_q6k
+                        .get(&router_name)
+                        .map(|d| d.k_blocks * Q6K_QK)
+                })
+                .or_else(|| {
+                    self.device_weights_q2
+                        .get(&router_name)
+                        .map(|d| d.k_blocks * Q2_0_QK)
+                })?;
+            next_pow2(k_store.div_ceil(BK) * BK)
+        };
+        let x: Arc<Tensor<f32>> = {
+            let mut cell = st.x.borrow_mut();
+            let t = match cell.take() {
+                Some(arc) if arc.size() == pad => arc,
+                _ => Arc::new(
+                    api::zeros::<f32>(&[pad])
+                        .sync_on(stream)
+                        .expect("q4 moe: x cell alloc failed"),
+                ),
+            };
+            *cell = Some(t.clone());
+            t
+        };
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                x.device_pointer().cu_deviceptr(),
+                input.as_ptr(),
+                h,
+                stream,
+            )
+            .expect("q4 moe: input row H->D failed");
+        }
+        // -- 2. router GEMM, output KEPT ON DEVICE -------------------------
+        let logits_dev: Arc<Tensor<f32>> = if let Some(dw) = self.device_weights.get(&router_name)
+        {
+            let a: Arc<Tensor<f32>> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    x.device_pointer().cu_deviceptr(),
+                    x.context().clone(),
+                    vec![1, dw.k_pad as i32],
+                    vec![dw.k_pad as i32, 1],
+                )
+            }
+            .into();
+            self.matmul
+                .forward_bt_device_to_device(&a, &dw.tensor, 1, dw.n, dw.k_pad)
+                .ok()?
+        } else {
+            self.gemm_any_d2d_slot(&x, &router_name, 1, SLOT_Q4_BRIDGE)
+        };
+        // -- 3. routing -----------------------------------------------------
+        let device_route = self.moe_route_ptx.is_some()
+            && n_experts <= 2048
+            && std::env::var("TEMPURA_NO_Q4_MOE_ROUTE").as_deref() != Ok("1");
+        let se: Arc<Tensor<i32>>;
+        let sel_e: Vec<i32>;
+        let sel_w: Vec<f32>;
+        if device_route {
+            let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
+            let sw_cell = self.mla_take_buf(&st.sel_weight, n_used);
+            let bias = self.mla_take_buf(&st.route_bias, n_experts);
+            self.moe_route_ptx
+                .as_ref()
+                .unwrap()
+                .route(
+                    &logits_dev,
+                    &bias,
+                    &se_cell,
+                    &sw_cell,
+                    n_experts,
+                    n_used,
+                    false, // softmax gating (qwen4)
+                    true,  // weights_norm: w /= wsum (the top-k renormalize)
+                    w_scale,
+                )
+                .ok()?;
+            sel_e = se_cell
+                .clone()
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 moe: sel_expert D->H failed");
+            sel_w = sw_cell
+                .clone()
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 moe: sel_weight D->H failed");
+            se = se_cell.clone();
+            *st.sel_expert.borrow_mut() = Some(se_cell);
+            *st.sel_weight.borrow_mut() = Some(sw_cell);
+            *st.route_bias.borrow_mut() = Some(bias);
+        } else {
+            let logits = self.download_device_tensor(&logits_dev);
+            let logits = &logits[..n_experts];
+            // EXACT host semantics of the CPU moe_ffn loop: softmax,
+            // stable descending sort with ascending-index tiebreak,
+            // truncate, renormalize (wsum clamped at 2^-14), scale.
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let probs: Vec<f32> = logits.iter().map(|l| (l - max_l).exp()).collect();
+            let denom: f32 = probs.iter().sum();
+            let probs: Vec<f32> = probs.iter().map(|p| p / denom).collect();
+            let mut order: Vec<usize> = (0..n_experts).collect();
+            order.sort_by(|a, b| {
+                probs[*b]
+                    .partial_cmp(&probs[*a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            });
+            order.truncate(n_used);
+            let mut wsum = 0.0f32;
+            for &e in &order {
+                wsum += probs[e];
+            }
+            wsum = wsum.max(6.103515625e-5);
+            sel_e = order.iter().map(|&e| e as i32).collect();
+            sel_w = order.iter().map(|&e| probs[e] / wsum * w_scale).collect();
+            let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    se_cell.device_pointer().cu_deviceptr(),
+                    sel_e.as_ptr(),
+                    n_used,
+                    stream,
+                )
+                .expect("q4 moe: sel_expert H->D failed");
+            }
+            se = se_cell.clone();
+            *st.sel_expert.borrow_mut() = Some(se_cell);
+        }
+        // -- 4. grouped gate/up ----------------------------------------------
+        let td = std::env::var("TEMPURA_Q4_MOE_TD").is_ok();
+        if td {
+            eprintln!("[Q4M] layer {layer} sel_e={sel_e:?} sel_w={sel_w:?}");
+        }
+        let g_out = self.mla_take_buf(&st.g_out, n_used * e_inter);
+        let u_out = self.mla_take_buf(&st.u_out, n_used * e_inter);
+        if info.gu_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, h, stream);
+            let bg = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, &qs, &ds,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bg = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, e_inter,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, e_inter,
+            )
+            .ok()?;
+        }
+        *st.g_out.borrow_mut() = Some(g_out.clone());
+        *st.u_out.borrow_mut() = Some(u_out.clone());
+        if td {
+            let g = self.download_device_tensor(&g_out);
+            let u = self.download_device_tensor(&u_out);
+            let n2 = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+            eprintln!(
+                "[Q4M] layer {layer} g_out n={:.6} [0..4]={:?} u_out n={:.6} [0..4]={:?}",
+                n2(&g),
+                &g[..4],
+                n2(&u),
+                &u[..4]
+            );
+        }
+        // -- 5. on-device SiLU ------------------------------------------------
+        let act = {
+            let mut sc = st.silu_scratch.borrow_mut();
+            self.cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream)
+                .ok()?
+        };
+        *st.silu_scratch.borrow_mut() = Some(act.clone());
+        // -- 6. grouped down ----------------------------------------------------
+        let slots = self.mla_take_buf(&st.slots, n_used * h);
+        if info.down_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            // x_row_stride = e_inter: the kernel quantizes the n_used
+            // CONTIGUOUS silu rows ([n_used, e_inter]) in one launch.
+            let (qs, ds) =
+                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
+            ox.forward_moe_grouped_rows(
+                &act, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, e_inter, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            let k_store = info.down_k_store;
+            let x_down: Arc<Tensor<f32>> = if k_store == e_inter {
+                act
+            } else {
+                // stage the silu rows zero-padded to the stored K (the
+                // mla pattern; the pad tail stays zero across steps)
+                let stage = self.mla_take_buf(&st.down_stage, n_used * k_store);
+                let stage_ptr = stage.device_pointer().cu_deviceptr();
+                let act_ptr = act.device_pointer().cu_deviceptr();
+                for slot in 0..n_used {
+                    unsafe {
+                        cuda_core::memcpy_dtod_async::<f32>(
+                            stage_ptr + ((slot * k_store) as u64 * 4),
+                            act_ptr + ((slot * e_inter) as u64 * 4),
+                            e_inter,
+                            stream,
+                        )
+                        .expect("q4 moe: down stage copy failed");
+                    }
+                }
+                *st.down_stage.borrow_mut() = Some(stage.clone());
+                stage
+            };
+            ox.forward_moe_grouped_rows(
+                &x_down, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, k_store, h,
+            )
+            .ok()?;
+        }
+        // -- 7. download + host combine (ascending expert order) ---------------
+        let slots_host = self.download_device_tensor(&slots);
+        if td {
+            let n2 = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+            for s in 0..n_used {
+                eprintln!(
+                    "[Q4M] layer {layer} slot {s} (e={}) n={:.6} [0..4]={:?}",
+                    sel_e[s],
+                    n2(&slots_host[s * h..(s + 1) * h]),
+                    &slots_host[s * h..s * h + 4]
+                );
+            }
+        }
+        *st.slots.borrow_mut() = Some(slots.clone());
+        let mut order: Vec<usize> = (0..n_used).collect();
+        order.sort_by_key(|&s| sel_e[s]);
+        let mut out = vec![0.0f32; h];
+        for s in order {
+            let w = sel_w[s];
+            let row = &slots_host[s * h..(s + 1) * h];
+            for (o, v) in out.iter_mut().zip(row) {
+                *o += w * v;
+            }
+        }
+        self.qwen4_moe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(out)
+    }
+
+    /// Grouped MoE for the m>1 PREFILL chunk (stage-2 round 3): the
+    /// per-expert bridge loop (~247 non-empty experts x 3 bridged GEMMs
+    /// per layer, each paying the ~74us crossing) collapses to ONE
+    /// grouped GEMV per projection over the expert-major slot list --
+    /// the mla-fast3 rows-kernel pattern on the SAME blobs the decode
+    /// arm uses. The router GEMM stays on the caller's bridge (identical
+    /// logits -- and therefore identical routing decisions -- to the
+    /// per-expert arm); routing itself is host-side with the EXACT
+    /// moe_ffn semantics; the combine is the new token-major cutile
+    /// kernel (ascending-expert order per token = the per-expert arm's
+    /// accumulation order).
+    ///
+    /// Numerics class: per-slot math is the kpar8 GEMV class (Q8_1
+    /// activations on Q4K, f32 on Q6K) -- the decode/reference class,
+    /// NOT the mma128/mmq prefill-batch class the per-expert arm takes
+    /// at m>1. Returns None (caller falls back to the per-expert loop)
+    /// on any shape the blobs/kernels cannot represent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qwen4_moe_grouped_prefill(
+        &self,
+        input: &[f32],
+        router: &[f32],
+        m: usize,
+        layer: usize,
+        h: usize,
+        n_experts: usize,
+        n_used: usize,
+        e_inter: usize,
+        w_scale: f32,
+    ) -> Option<Vec<f32>> {
+        let info = self.qwen4_moe.get(&layer)?;
+        let n_slots = m.checked_mul(n_used)?;
+        if !self.qwen4_moe_enabled.get()
+            || m <= 1
+            || n_used == 0
+            || n_used > 16
+            || n_slots > 16384
+            || info.e_inter != e_inter
+            || input.len() < m * h
+            || router.len() < m * n_experts
+        {
+            return None;
+        }
+        let has_q4k_moe = self
+            .oxide_q4k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        let has_q6k_moe = self
+            .oxide_q6k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        if (info.gu_q4k && !has_q4k_moe)
+            || (!info.gu_q4k && !has_q6k_moe)
+            || (info.down_q4k && !has_q4k_moe)
+            || (!info.down_q4k && !has_q6k_moe)
+        {
+            return None;
+        }
+        let stream = self.matmul.stream();
+        let p = format!("model.layers.{layer}");
+        let st = self.qwen4s.borrow();
+        let st = st.as_ref()?;
+        // -- blob handles + stored widths --------------------------------
+        // gu and down formats are INDEPENDENT (the tiny-config and mixed
+        // UD quants can pair Q4K gate/up with a requant-Q6K down)
+        let (w_in, kb_down, down_k_store) = {
+            let w_in = if info.gu_q4k {
+                let bg = self
+                    .device_weights_q4k
+                    .get(&format!("{p}.mlp.moe_blob.gate"))?;
+                (bg.k_blocks * Q4K_BLOCK_SIZE)
+            } else {
+                let bg = self
+                    .device_weights_q6k
+                    .get(&format!("{p}.mlp.moe_blob.gate"))?;
+                (bg.k_blocks * Q6K_QK)
+            };
+            if info.down_q4k {
+                let bd = self
+                    .device_weights_q4k
+                    .get(&format!("{p}.mlp.moe_blob.down"))?;
+                // the q4k moe kernel's quantize treats the activation as
+                // ONE contiguous [n_slots, k] buffer, so the down arm
+                // requires k == e_inter (the decode arm's implicit
+                // constraint)
+                if bd.k_blocks * Q4K_BLOCK_SIZE != e_inter {
+                    return None;
+                }
+                (w_in, bd.k_blocks, e_inter)
+            } else {
+                let bd = self
+                    .device_weights_q6k
+                    .get(&format!("{p}.mlp.moe_blob.down"))?;
+                (w_in, bd.k_blocks, info.down_k_store)
+            }
+        };
+        // cutile tile granularity for the gather/pad/combine kernels
+        let c = 64usize;
+        if w_in < h || w_in % c != 0 || h % c != 0 || e_inter % c != 0 || down_k_store % c != 0 {
+            return None;
+        }
+        // -- 1. host routing (EXACT moe_ffn semantics) --------------------
+        let mut tok_lists: Vec<Vec<(usize, f32, usize)>> = vec![Vec::new(); m];
+        for t in 0..m {
+            let logits = &router[t * n_experts..(t + 1) * n_experts];
+            let mut max_l = f32::NEG_INFINITY;
+            for l in logits {
+                max_l = max_l.max(*l);
+            }
+            let mut denom = 0.0f32;
+            let mut probs = vec![0.0f32; n_experts];
+            for (pr, l) in probs.iter_mut().zip(logits) {
+                *pr = (l - max_l).exp();
+                denom += *pr;
+            }
+            for pr in probs.iter_mut() {
+                *pr /= denom;
+            }
+            let mut order: Vec<usize> = (0..n_experts).collect();
+            order.sort_by(|a, b| {
+                probs[*b]
+                    .partial_cmp(&probs[*a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            });
+            order.truncate(n_used);
+            let mut wsum = 0.0f32;
+            for &e in &order {
+                wsum += probs[e];
+            }
+            wsum = wsum.max(6.103515625e-5);
+            for e in order {
+                tok_lists[t].push((e, probs[e] / wsum * w_scale, usize::MAX));
+            }
+        }
+        // expert-major slot assignment (consecutive slots share the
+        // expert -> L2-local weight reads in the grid.x-fastest launch)
+        let mut sel_e_v: Vec<i32> = Vec::with_capacity(n_slots);
+        let mut idx_x_v: Vec<i32> = Vec::with_capacity(n_slots);
+        for e in 0..n_experts {
+            for t in 0..m {
+                if let Some(slot) = tok_lists[t].iter_mut().find(|(ee, _, _)| *ee == e) {
+                    slot.2 = sel_e_v.len();
+                    sel_e_v.push(e as i32);
+                    idx_x_v.push(t as i32);
+                }
+            }
+        }
+        debug_assert_eq!(sel_e_v.len(), n_slots);
+        // per-token lists in ascending-expert order (the per-expert arm's
+        // accumulation order)
+        let mut pos_v = vec![0i32; m * n_used];
+        let mut wts_v = vec![0.0f32; m * n_used];
+        for (t, list) in tok_lists.iter_mut().enumerate() {
+            list.sort_by_key(|(e, _, _)| *e);
+            for (j, &(_, w, s)) in list.iter().enumerate() {
+                pos_v[t * n_used + j] = s as i32;
+                wts_v[t * n_used + j] = w;
+            }
+        }
+        // -- 2. uploads ----------------------------------------------------
+        let xin = {
+            let mut host = vec![0.0f32; m * w_in];
+            for t in 0..m {
+                host[t * w_in..t * w_in + h].copy_from_slice(&input[t * h..(t + 1) * h]);
+            }
+            let cell = self.mla_take_buf(&st.prefill.xin, m * w_in);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    host.as_ptr(),
+                    m * w_in,
+                    stream,
+                )
+                .expect("q4 moe prefill: xin H->D failed");
+            }
+            cell
+        };
+        let se = {
+            let cell = self.mla_take_buf_i32(&st.prefill.sel_e, n_slots);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    sel_e_v.as_ptr(),
+                    n_slots,
+                    stream,
+                )
+                .expect("q4 moe prefill: sel_e H->D failed");
+            }
+            cell
+        };
+        let idx_x = {
+            let cell = self.mla_take_buf_i32(&st.prefill.idx_x, n_slots);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    idx_x_v.as_ptr(),
+                    n_slots,
+                    stream,
+                )
+                .expect("q4 moe prefill: idx_x H->D failed");
+            }
+            cell
+        };
+        let pos = {
+            let cell = self.mla_take_buf_i32(&st.prefill.pos, m * n_used);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    pos_v.as_ptr(),
+                    m * n_used,
+                    stream,
+                )
+                .expect("q4 moe prefill: pos H->D failed");
+            }
+            cell
+        };
+        let wts = {
+            let cell = self.mla_take_buf(&st.prefill.wts, m * n_used);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    cell.device_pointer().cu_deviceptr(),
+                    wts_v.as_ptr(),
+                    m * n_used,
+                    stream,
+                )
+                .expect("q4 moe prefill: wts H->D failed");
+            }
+            cell
+        };
+        // -- 3. expert-major gather [n_slots, w_in] ------------------------
+        let xg = {
+            let cell = self.mla_take_buf(&st.prefill.xg, n_slots * w_in);
+            let out = tempura_kernels::cutile_elementwise::gather_rows_dev(
+                &xin, cell, &idx_x, n_slots, w_in, c, stream,
+            )
+            .ok()?;
+            *st.prefill.xin.borrow_mut() = Some(xin);
+            *st.prefill.idx_x.borrow_mut() = Some(idx_x);
+            out
+        };
+        *st.prefill.sel_e.borrow_mut() = Some(se.clone());
+        *st.prefill.pos.borrow_mut() = Some(pos.clone());
+        *st.prefill.wts.borrow_mut() = Some(wts.clone());
+        // -- 4. grouped gate/up --------------------------------------------
+        let g_out = self.mla_take_buf(&st.prefill.g_out, n_slots * e_inter);
+        let u_out = self.mla_take_buf(&st.prefill.u_out, n_slots * e_inter);
+        if info.gu_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_slots * w_in, stream);
+            let bg = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &xg, 0, &bg.tensor, &se, &g_out, 0, n_slots, e_inter, bg.k_blocks, 1, &qs, &ds,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &xg, 0, &bu.tensor, &se, &u_out, 0, n_slots, e_inter, bu.k_blocks, 1, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bg = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &xg, 0, &bg.tensor, &se, &g_out, 0, n_slots, e_inter, bg.k_blocks, w_in, e_inter,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &xg, 0, &bu.tensor, &se, &u_out, 0, n_slots, e_inter, bu.k_blocks, w_in, e_inter,
+            )
+            .ok()?;
+        }
+        *st.prefill.xg.borrow_mut() = Some(xg);
+        *st.prefill.g_out.borrow_mut() = Some(g_out.clone());
+        *st.prefill.u_out.borrow_mut() = Some(u_out.clone());
+        // -- 5. on-device SiLU ----------------------------------------------
+        let act = {
+            let mut sc = st.prefill.silu.borrow_mut();
+            self.cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_slots, e_inter, &mut sc, stream)
+                .ok()?
+        };
+        *st.prefill.silu.borrow_mut() = Some(act.clone());
+        // -- 6. grouped down -------------------------------------------------
+        let slots_out = self.mla_take_buf(&st.prefill.slots, n_slots * h);
+        if info.down_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            let (qs, ds) =
+                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_slots * e_inter, stream);
+            ox.forward_moe_grouped_rows(
+                &act, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, bd.k_blocks, 1, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            let x_down: Arc<Tensor<f32>> = if down_k_store == e_inter {
+                act
+            } else {
+                let cell = self.mla_take_buf(&st.prefill.down_stage, n_slots * down_k_store);
+                let out = tempura_kernels::cutile_elementwise::pad_rows_dev(
+                    &act, cell, n_slots, e_inter, down_k_store, c, stream,
+                )
+                .ok()?;
+                out
+            };
+            ox.forward_moe_grouped_rows(
+                &x_down, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, kb_down, down_k_store, h,
+            )
+            .ok()?;
+            if down_k_store != e_inter {
+                *st.prefill.down_stage.borrow_mut() = Some(x_down);
+            }
+        }
+        *st.prefill.slots.borrow_mut() = Some(slots_out.clone());
+        // -- 7. token-major combine + download --------------------------------
+        let routed = {
+            let cell = self.mla_take_buf(&st.prefill.routed, m * h);
+            tempura_kernels::cutile_elementwise::moe_token_combine_dev(
+                &slots_out, &pos, &wts, cell, m, n_used, h, c, stream,
+            )
+            .ok()?
+        };
+        *st.prefill.routed.borrow_mut() = Some(routed.clone());
+        let out = self.download_device_tensor(&routed);
+        self.qwen4_moe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var("TEMPURA_Q4_MOE_TD").is_ok() {
+            let n2 = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+            eprintln!(
+                "[Q4MP] layer {layer} m={m} n_slots={n_slots} routed n={:.6} [0..4]={:?}",
+                n2(&out),
+                &out[..4.min(out.len())]
+            );
+        }
+        Some(out)
+    }
+
+    /// Whether any qwen4 MoE layer has grouped blobs (the test skips when
+    /// false -- e.g. the oxide q4k module is absent, so the raw-Q4K blobs
+    /// cannot be built).
+    pub(crate) fn qwen4_moe_available(&self) -> bool {
+        !self.qwen4_moe.is_empty()
+    }
+
+    /// In-process gate for the grouped MoE decode arm (the engine test's
+    /// bisect -- the env switch is read once at construction).
+    pub(crate) fn set_qwen4_moe_grouped(&self, on: bool) {
+        self.qwen4_moe_enabled.set(on);
+    }
+
+    /// Number of decode steps that took the grouped MoE arm (test
+    /// assertion + TEMPURA_Q4_GEMM_STATS-style diagnostics).
+    pub(crate) fn qwen4_moe_grouped_calls(&self) -> u64 {
+        self.qwen4_moe_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `mla_take_buf` for i32 cells (the moe sel_expert tensor).
+    fn mla_take_buf_i32(
+        &self,
+        cell: &RefCell<Option<Arc<Tensor<i32>>>>,
+        n: usize,
+    ) -> Arc<Tensor<i32>> {
+        let stream = self.matmul.stream();
+        cell.borrow_mut()
+            .take()
+            .and_then(|arc| Arc::try_unwrap(arc).ok())
+            .filter(|t| t.size() == n)
+            .map(Arc::new)
+            .unwrap_or_else(|| {
+                Arc::new(
+                    api::zeros::<i32>(&[n])
+                        .sync_on(stream)
+                        .expect("q4 moe: i32 cell alloc failed"),
+                )
+            })
     }
 
     // -- inference -------------------------------------------------------------
@@ -24087,6 +25953,2117 @@ impl CutileGpuModel {
         )?;
         self.matmul.stream().synchronize().ok()?;
         Some(())
+    }
+
+    // =================================================================
+    // Qwen4 device-resident forward (stage 3, branch qwen4-gpu5)
+    // =================================================================
+
+    /// Runtime residency switch (the upload built the state; the env
+    /// re-read keeps the bisect usable on a running configuration).
+    pub(crate) fn q4_res_available(&self) -> bool {
+        self.q4_res.borrow().is_some()
+            && std::env::var("TEMPURA_NO_Q4_RES").as_deref() != Ok("1")
+    }
+
+    /// Resident-path call counter (the engine test's eligibility
+    /// assertion).
+    pub fn q4_res_call_count(&self) -> u64 {
+        self.q4_res_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Runtime stage-B switch: the QSA layers armed at upload AND the
+    /// env re-read (TEMPURA_NO_Q4_QSA=1 bisects the attention layers
+    /// back to the host bridge inside the resident forward).
+    pub(crate) fn q4_qsa_available(&self) -> bool {
+        self.q4_res.borrow().as_ref().map(|r| !r.qsa_geom.is_empty()).unwrap_or(false)
+            && std::env::var("TEMPURA_NO_Q4_QSA").as_deref() != Ok("1")
+    }
+
+    /// Stage-B QSA device-path call counter (the engine test's
+    /// eligibility assertion).
+    pub fn q4_qsa_call_count(&self) -> u64 {
+        self.q4_qsa_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Stored-K width of a weight in whichever map holds it.
+    fn q4_weight_k_store(&self, name: &str) -> Option<usize> {
+        self.device_weights.get(name).map(|d| d.k_pad).or_else(|| {
+            self.device_weights_q4k
+                .get(name)
+                .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+        })
+        .or_else(|| {
+            self.device_weights_q6k
+                .get(name)
+                .map(|d| d.k_blocks * Q6K_QK)
+        })
+        .or_else(|| {
+            self.device_weights_q2
+                .get(name)
+                .map(|d| d.k_blocks * Q2_0_QK)
+        })
+    }
+
+    /// Output width (n) of a landed weight, whichever map holds it.
+    fn q4_weight_n(&self, name: &str) -> Option<usize> {
+        self.device_weights.get(name).map(|d| d.n)
+            .or_else(|| self.device_weights_q4k.get(name).map(|d| d.n))
+            .or_else(|| self.device_weights_q6k.get(name).map(|d| d.n))
+            .or_else(|| self.device_weights_q2.get(name).map(|d| d.n))
+    }
+
+    /// Flat [pad] operand cell for the m=1 GEMVs: a keyed pre-zeroed
+    /// buffer + one D2D row copy of the valid prefix (the tail stays
+    /// zero across steps). Zero-copy clone when no padding is needed.
+    fn q4_pad_operand(
+        &self,
+        rs: &Qwen4ResGpu,
+        src: &Arc<Tensor<f32>>,
+        valid: usize,
+        pad: usize,
+    ) -> Arc<Tensor<f32>> {
+        if pad == valid {
+            return src.clone();
+        }
+        let stream = self.matmul.stream();
+        let cell: Arc<Tensor<f32>> = {
+            let mut bufs = rs.pad_bufs.borrow_mut();
+            if bufs.len() > 16 {
+                bufs.clear();
+            }
+            match bufs.get(&pad) {
+                Some(buf) => buf.clone(),
+                None => {
+                    let buf = Arc::new(
+                        api::zeros::<f32>(&[pad])
+                            .sync_on(stream)
+                            .expect("q4_pad_operand: zeros alloc failed"),
+                    );
+                    bufs.insert(pad, buf.clone());
+                    buf
+                }
+            }
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                cell.device_pointer().cu_deviceptr(),
+                src.device_pointer().cu_deviceptr(),
+                valid,
+                stream,
+            )
+            .expect("q4_pad_operand: D2D row copy failed");
+        }
+        cell
+    }
+
+    /// m=1 GEMM from a COMPACT device operand [valid_k] to a device
+    /// output -- the `qwen4_gpu_qmm` dispatch minus the host crossings
+    /// (the f32 matmul route and the quant GEMV slot route keep the
+    /// stage-1 numerics class exactly).
+    fn q4_gemm_m1(
+        &self,
+        rs: &Qwen4ResGpu,
+        a: &Arc<Tensor<f32>>,
+        valid_k: usize,
+        name: &str,
+        slot: usize,
+    ) -> Arc<Tensor<f32>> {
+        if let Some(dw) = self.device_weights.get(name) {
+            let padded = self.q4_pad_operand(rs, a, valid_k, dw.k_pad);
+            let a2: Arc<Tensor<f32>> = padded
+                .reshape(&[1, dw.k_pad])
+                .expect("q4_gemm_m1: f32 operand reshape")
+                .into();
+            let out = self
+                .matmul
+                .forward_bt_device_to_device(&a2, &dw.tensor, 1, dw.n, dw.k_pad)
+                .unwrap_or_else(|e| panic!("q4_gemm_m1: f32 GEMM {name} failed: {e}"));
+            let len = out.size();
+            return out
+                .reshape(&[len])
+                .expect("q4_gemm_m1: f32 output flatten")
+                .into();
+        }
+        let k_store = self.q4_weight_k_store(name).unwrap_or_else(|| {
+            panic!("q4_gemm_m1: weight {name} not on the device (upload eligibility bug)")
+        });
+        let pad = next_pow2(k_store.div_ceil(BK) * BK);
+        let padded = self.q4_pad_operand(rs, a, valid_k, pad);
+        let out = self.gemm_any_d2d_slot(&padded, name, 1, slot);
+        // The kpar GEMV routes reuse an INTERNAL output buffer across
+        // calls (and the slot paths return capacity-sized buffers), so
+        // ANY output retained past the next GEMV must live in a buffer
+        // this path owns: D2D-copy the valid prefix into a pooled cell
+        // (stream-ordered; callers return it via ret_arc after their
+        // consumers launch).
+        let n_valid = self.q4_weight_n(name).unwrap();
+        let owned = rs
+            .q
+            .out_buf(self.matmul.stream(), n_valid)
+            .expect("q4_gemm_m1: out_buf");
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                owned.device_pointer().cu_deviceptr(),
+                out.device_pointer().cu_deviceptr(),
+                n_valid,
+                self.matmul.stream(),
+            )
+            .expect("q4_gemm_m1: output D2D copy failed");
+        }
+        owned
+    }
+
+    /// One HC mixer on the device (the `hc_mix` CPU reference): grouped
+    /// RMSNorm -> down_inject GEMM -> silu(*1/hc) -> up GEMM -> the
+    /// stream-mean mix. Returns (cur [h], inject source, n_lo). The
+    /// head mixer's plain down returns the zeros inject stand-in.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_hc_mix_gpu(
+        &self,
+        rs: &mut Qwen4ResGpu,
+        res: &Arc<Tensor<f32>>,
+        m: usize,
+        norm_name: &str,
+        down_name: &str,
+        up_name: &str,
+        h: usize,
+        hc: usize,
+        lr: usize,
+        eps: f32,
+    ) -> (Arc<Tensor<f32>>, Arc<Tensor<f32>>, usize) {
+        let stream = self.matmul.stream();
+        let hc_dim = hc * h;
+        let w = rs
+            .small
+            .get(norm_name)
+            .unwrap_or_else(|| panic!("q4_hc_mix_gpu: {norm_name} not uploaded"))
+            .clone();
+        let xn = rs
+            .q
+            .hc_norm(stream, res, &w, m, h, hc, eps)
+            .expect("q4_hc_mix_gpu: hc_norm failed");
+        // merged [down | inject] (width lr+hc) vs plain head down (lr)
+        let down_n = self
+            .q4_weight_n(down_name)
+            .unwrap_or_else(|| panic!("q4_hc_mix_gpu: {down_name} not landed"));
+        let merged = down_n == lr + hc;
+        let n_lo = if merged { lr + hc } else { lr };
+        let lo_inject = self.q4_gemm_m1(rs, &xn, hc_dim, down_name, SLOT_Q4_HC_DOWN);
+        if std::env::var("TEMPURA_Q4_RES_CMP").is_ok() {
+            let d = self.download_device_tensor(&lo_inject);
+            eprintln!(
+                "[QR] mix {down_name}: down_n={down_n} n_lo={n_lo} size={} head={:?} tail={:?}",
+                d.len(),
+                &d[..4],
+                &d[lr.saturating_sub(2)..]
+            );
+        }
+        let lo = rs
+            .q
+            .lo_silu(stream, &lo_inject, m, lr, hc, n_lo)
+            .expect("q4_hc_mix_gpu: lo_silu failed");
+        let gate = self.q4_gemm_m1(rs, &lo, lr, up_name, SLOT_Q4_HC_UP);
+        let cur = rs
+            .q
+            .hc_mix(stream, &xn, &gate, m, h, hc)
+            .expect("q4_hc_mix_gpu: hc_mix failed");
+        rs.q.ret_arc(xn);
+        rs.q.ret_arc(lo);
+        rs.q.ret_arc(gate);
+        let inj = if merged {
+            lo_inject
+        } else {
+            let z = rs
+                .zeros_inj
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| {
+                    Arc::new(
+                        api::zeros::<f32>(&[hc])
+                            .sync_on(stream)
+                            .expect("q4_hc_mix_gpu: zeros inj alloc failed"),
+                    )
+                });
+            *rs.zeros_inj.borrow_mut() = Some(z.clone());
+            z
+        };
+        (cur, inj, n_lo)
+    }
+
+    /// Upload the qwen4 stage-3 resident-path state: the small tensors
+    /// (hc norms, ssm norm/conv1d/biases) and the per-GDN-layer
+    /// geometry. Returns None on any missing piece -- the stage-1 host
+    /// bridge covers (also the TEMPURA_NO_Q4_RES bisect).
+    fn upload_qwen4_res(
+        stream: &Arc<Stream>,
+        qw: &QuantizedWeights,
+        config: &ModelConfig,
+        dw: &HashMap<String, DeviceWeight>,
+        dw_q4k: &HashMap<String, DeviceWeightQ4K>,
+        dw_q6k: &HashMap<String, DeviceWeightQ6K>,
+        dw_q2: &HashMap<String, DeviceWeightQ2>,
+    ) -> Result<Option<Qwen4ResGpu>, tempura_kernels::KernelError> {
+        let q4x = config.qwen4.as_ref().unwrap();
+        let h = config.hidden_size;
+        let hc = q4x.hc;
+        let lr = q4x.hc_low_rank;
+        let heads = config.deltanet_num_heads.unwrap_or(config.num_kv_heads);
+        let hd = config.deltanet_head_dim.unwrap_or(config.head_dim);
+        let dn_dim = heads * hd;
+        let kinds = config.layer_kinds.as_ref().unwrap();
+        let trunk = config.num_layers - q4x.mtp_layers;
+        // cutile tile widths must be powers of two ([H] / [LR] / [HD]).
+        if !h.is_power_of_two() || !lr.is_power_of_two() || lr == 0 || !hd.is_power_of_two() {
+            return Ok(None);
+        }
+        let upl = |v: Vec<f32>| -> Result<Arc<Tensor<f32>>, tempura_kernels::KernelError> {
+            Ok(api::copy_host_vec_to_device(&Arc::new(v))
+                .sync_on(stream)
+                .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?
+                .into())
+        };
+        let landed = |name: &str| -> bool {
+            dw.contains_key(name)
+                || dw_q4k.contains_key(name)
+                || dw_q6k.contains_key(name)
+                || dw_q2.contains_key(name)
+        };
+
+        let mut small: HashMap<String, Arc<Tensor<f32>>> = HashMap::new();
+        let mut gdn_geom: Vec<Qwen4GdnGeom> = Vec::new();
+        let mut qsa_geom: Vec<Qwen4QsaGeom> = Vec::new();
+        let mut dn_idx = 0usize;
+        let mut attn_idx = 0usize;
+        let cache_map = config.cache_layer_map();
+        for layer in 0..trunk {
+            let p = format!("model.layers.{layer}");
+            for side in ["hc_attn", "hc_ffn"] {
+                let norm = format!("{p}.{side}_norm.weight");
+                let Some(nw) = qw.get_f32(&norm) else {
+                    return Ok(None);
+                };
+                if nw.len() != hc * h {
+                    return Ok(None);
+                }
+                small.insert(norm, upl(nw.to_vec())?);
+                if !landed(&format!("{p}.{side}_down_inject.weight"))
+                    || !landed(&format!("{p}.{side}_up.weight"))
+                {
+                    return Ok(None);
+                }
+            }
+            if kinds[layer] == crate::config::LayerKind::Attention {
+                // Stage B eligibility: every QSA projection landed +
+                // the per-head norms (shared [head_dim] gammas) on the
+                // device. Geometry checks (pow2 tiles, divisibility)
+                // guard the kernels.
+                let q_name = format!("{p}.self_attn.q_proj.weight");
+                let n_heads = config.num_attention_heads;
+                let head_dim = config.head_dim;
+                let q_dim = n_heads * head_dim;
+                let kv_dim = config.num_kv_heads * head_dim;
+                let idx_dim = q4x.indexer_head_dim;
+                let rope_dim = config.rope_dim.unwrap_or(head_dim);
+                let pairs = rope_dim / 2;
+                let q_cols = qw
+                    .typed_out_cols(&q_name, h)
+                    .or_else(|| qw.get_f32(&q_name).map(|w| w.len() / h));
+                let geom_ok = q_cols.is_some()
+                    && landed(&format!("{p}.self_attn.k_proj.weight"))
+                    && landed(&format!("{p}.self_attn.v_proj.weight"))
+                    && landed(&format!("{p}.self_attn.o_proj.weight"))
+                    && landed(&format!("{p}.self_attn.indexer_k_proj.weight"))
+                    && landed(&format!("{p}.self_attn.indexer_q_proj.weight"))
+                    && head_dim.is_power_of_two()
+                    && idx_dim.is_power_of_two()
+                    && kv_dim % head_dim == 0
+                    && n_heads % config.num_kv_heads == 0
+                    && rope_dim % 2 == 0
+                    && rope_dim <= idx_dim
+                    && pairs.is_power_of_two()
+                    && head_dim % pairs == 0
+                    && idx_dim % pairs == 0
+                    && head_dim / pairs >= 2;
+                if geom_ok {
+                    for (nm, want) in [
+                        (format!("{p}.self_attn.q_norm.weight"), head_dim),
+                        (format!("{p}.self_attn.k_norm.weight"), head_dim),
+                        (format!("{p}.self_attn.indexer_q_norm.weight"), idx_dim),
+                        (format!("{p}.self_attn.indexer_k_norm.weight"), idx_dim),
+                    ] {
+                        match qw.get_f32(&nm) {
+                            Some(w) if w.len() == want => {
+                                small.insert(nm, upl(w.to_vec())?);
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
+                    qsa_geom.push(Qwen4QsaGeom {
+                        layer,
+                        attn_idx,
+                        cl: cache_map[layer].expect("qwen4: attention layer cache slot"),
+                        has_q_gate: q_cols.unwrap() > q_dim,
+                    });
+                }
+                attn_idx += 1;
+                continue;
+            }
+            let qkvz = format!("{p}.ssm.qkvz_proj.weight");
+            let qkv = format!("{p}.ssm.qkv_proj.weight");
+            let out_cols = |name: &str| -> Option<usize> {
+                qw.typed_out_cols(name, h)
+                    .or_else(|| qw.get_f32(name).map(|w| w.len() / h))
+            };
+            let has_qkvz = landed(&qkvz);
+            let has_qkv = landed(&qkv);
+            if !has_qkvz && !has_qkv {
+                return Ok(None);
+            }
+            let (full_cols, qkv_cols) = if has_qkvz {
+                let full = match out_cols(&qkvz) {
+                    Some(c) => c,
+                    None => return Ok(None),
+                };
+                (full, full - dn_dim)
+            } else {
+                let c = match out_cols(&qkv) {
+                    Some(c) => c,
+                    None => return Ok(None),
+                };
+                (c, c)
+            };
+            let key_dim = if qkv_cols > dn_dim {
+                (qkv_cols - dn_dim) / 2
+            } else {
+                dn_dim
+            };
+            let conv_dim = 2 * key_dim + dn_dim;
+            let conv_w = match qw.get_f32(&format!("{p}.ssm.conv1d.weight")) {
+                Some(w) => w.to_vec(),
+                None => return Ok(None),
+            };
+            if conv_w.is_empty() || conv_w.len() % conv_dim != 0 {
+                return Ok(None);
+            }
+            let ks = conv_w.len() / conv_dim;
+            if ks < 2 {
+                return Ok(None);
+            }
+            // transposed [K, conv_dim] upload (the gdn_conv layout)
+            let mut w_t = vec![0.0f32; conv_w.len()];
+            for ch in 0..conv_dim {
+                for ki in 0..ks {
+                    w_t[ki * conv_dim + ch] = conv_w[ch * ks + ki];
+                }
+            }
+            let c = tempura_kernels::cutile_deltanet::CutileDeltaNet::conv_tile(full_cols, conv_dim);
+            if full_cols % c != 0 || conv_dim % c != 0 {
+                return Ok(None);
+            }
+            small.insert(format!("{p}.ssm.conv1d.weight"), upl(w_t)?);
+            let conv_b = Self::dequantize(qw, &format!("{p}.ssm.conv1d.bias"), conv_dim)
+                .unwrap_or_else(|| vec![0.0f32; conv_dim]);
+            small.insert(format!("{p}.ssm.conv1d.bias"), upl(conv_b)?);
+            let norm_w = Self::dequantize(qw, &format!("{p}.ssm.norm.weight"), hd)
+                .unwrap_or_else(|| vec![1.0f32; hd]);
+            small.insert(format!("{p}.ssm.norm.weight"), upl(norm_w)?);
+            let a_log = qw
+                .get_f32(&format!("{p}.ssm.A_log"))
+                .map(|w| w.to_vec())
+                .unwrap_or_else(|| vec![-1.0f32; heads]);
+            small.insert(format!("{p}.ssm.A_log"), upl(a_log)?);
+            let dtb = qw
+                .get_f32(&format!("{p}.ssm.dt_proj.bias"))
+                .map(|w| w.to_vec())
+                .unwrap_or_else(|| vec![0.0f32; heads]);
+            small.insert(format!("{p}.ssm.dt_proj.bias"), upl(dtb)?);
+            let ba = format!("{p}.ssm.beta_alpha.weight");
+            let has_ba = landed(&ba);
+            if has_ba {
+                if !landed(&ba) {
+                    return Ok(None);
+                }
+            } else if !landed(&format!("{p}.ssm.alpha.weight"))
+                || !landed(&format!("{p}.ssm.beta.weight"))
+            {
+                return Ok(None);
+            }
+            if has_qkvz && !landed(&qkvz) {
+                return Ok(None);
+            }
+            if !has_qkvz && (!landed(&qkv) || !landed(&format!("{p}.ssm.gate_proj.weight"))) {
+                return Ok(None);
+            }
+            if !landed(&format!("{p}.ssm.out_proj.weight")) {
+                return Ok(None);
+            }
+            gdn_geom.push(Qwen4GdnGeom {
+                layer,
+                dn_idx,
+                full_cols,
+                qkv_cols,
+                key_dim,
+                conv_dim,
+                kernel_size: ks,
+                has_qkvz,
+                has_ba,
+                state_n: heads * hd * hd,
+                hist_n: (ks - 1) * conv_dim,
+            });
+            dn_idx += 1;
+        }
+        if !landed("model.hc_head_down.weight") || !landed("model.hc_head_up.weight") {
+            return Ok(None);
+        }
+        let head_norm = qw.get_f32("model.hc_head_norm.weight");
+        match head_norm {
+            Some(nw) if nw.len() == hc * h => {
+                small.insert("model.hc_head_norm.weight".into(), upl(nw.to_vec())?);
+            }
+            _ => return Ok(None),
+        }
+        if !landed("lm_head.weight") {
+            return Ok(None);
+        }
+        eprintln!(
+            "[q4-res] device-resident decode armed: {} GDN layers, {} QSA layers (stage B), h={h} hc={hc} lr={lr}",
+            gdn_geom.len(),
+            qsa_geom.len(),
+        );
+        Ok(Some(Qwen4ResGpu {
+            q: tempura_kernels::cutile_qwen4::CutileQwen4::new(),
+            dn: tempura_kernels::cutile_deltanet::CutileDeltaNet::new(),
+            qsa: tempura_kernels::cutile_qsa::CutileQsa::new(),
+            qsa_geom,
+            gdn_geom,
+            small,
+            hc,
+            lr,
+            res: RefCell::new(None),
+            block: RefCell::new(None),
+            zeros_inj: RefCell::new(None),
+            pad_bufs: RefCell::new(HashMap::new()),
+            shared_silu: RefCell::new(None),
+            qsa_cells: RefCell::new(None),
+            qsa_table: RefCell::new(None),
+            qsa_stage: RefCell::new(None),
+        }))
+    }
+
+    /// (Re)build the session's device GDN state from the CPU
+    /// `DeltaNetState` (first resident step, or after a host-bridged
+    /// forward advanced the CPU copy).
+    fn q4_sync_session_gdn(&self, rs: &Qwen4ResGpu, session: &mut InferenceSession) {
+        let stream = self.matmul.stream();
+        let dns = session
+            .deltanet_state
+            .as_ref()
+            .expect("q4_sync_session_gdn: session missing DeltaNet state");
+        let mut sd = Qwen4SessionGdn {
+            state: Vec::with_capacity(rs.gdn_geom.len()),
+            hist: Vec::with_capacity(rs.gdn_geom.len()),
+            hist_cur: Vec::new(),
+        };
+        let upl = |v: &[f32]| -> Tensor<f32> {
+            api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+                .sync_on(stream)
+                .expect("q4_sync_session_gdn: state upload failed")
+        };
+        for g in &rs.gdn_geom {
+            let st = dns.state(g.dn_idx);
+            assert_eq!(st.len(), g.state_n, "q4 GDN state layout mismatch");
+            sd.state.push(Some(upl(st)));
+            let cs = dns.conv_state(g.dn_idx);
+            assert_eq!(cs.len(), g.hist_n, "q4 GDN conv history layout mismatch");
+            let h0 = upl(cs);
+            let h1 = upl(cs);
+            sd.hist.push([Some(h0), Some(h1)]);
+            sd.hist_cur.push(0);
+        }
+        session.q4_gdn_dev = Some(sd);
+        session.q4_gdn_dev_stale = false;
+    }
+
+    /// Flush the session's device GDN state back into the CPU
+    /// `DeltaNetState` (the device copy ran ahead -- a host-bridged
+    /// forward is about to advance the CPU reference).
+    pub(crate) fn q4_flush_session_gdn(&self, session: &mut InferenceSession) {
+        if session.q4_gdn_dev_stale || session.q4_gdn_dev.is_none() {
+            return;
+        }
+        let stream = self.matmul.stream();
+        let rs_guard = self.q4_res.borrow();
+        let Some(rs) = rs_guard.as_ref() else {
+            return;
+        };
+        let sd = session.q4_gdn_dev.as_mut().unwrap();
+        let dns = session
+            .deltanet_state
+            .as_mut()
+            .expect("q4_flush_session_gdn: session missing DeltaNet state");
+        for (gi, g) in rs.gdn_geom.iter().enumerate() {
+            let st_arc = Arc::new(sd.state[gi].take().expect("q4_flush_session_gdn: state"));
+            let host = self.download_device_tensor(&st_arc);
+            sd.state[gi] = Some(
+                Arc::try_unwrap(st_arc).expect("q4_flush_session_gdn: state reclaim"),
+            );
+            dns.state_mut(g.dn_idx).copy_from_slice(&host);
+            let cur = sd.hist_cur[gi];
+            let hist_arc = Arc::new(sd.hist[gi][cur].take().expect("q4_flush_session_gdn: hist"));
+            let host = self.download_device_tensor(&hist_arc);
+            sd.hist[gi][cur] = Some(
+                Arc::try_unwrap(hist_arc).expect("q4_flush_session_gdn: hist reclaim"),
+            );
+            dns.conv_state_mut(g.dn_idx).copy_from_slice(&host);
+        }
+        session.q4_gdn_dev_stale = true;
+    }
+
+    // -- QSA (stage B): per-session device pools ----------------------
+
+    /// Grow a device pool in place (D2D-preserving): returns a new
+    /// [new_cap*row] tensor holding the old [old_len*row] prefix.
+    fn qsa_grow_pool(
+        stream: &Arc<Stream>,
+        old: &Arc<Tensor<f32>>,
+        old_len: usize,
+        new_cap: usize,
+        row: usize,
+    ) -> Arc<Tensor<f32>> {
+        let t = api::zeros::<f32>(&[new_cap * row])
+            .sync_on(stream)
+            .expect("qsa_grow_pool: alloc failed");
+        if old_len > 0 {
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    t.device_pointer().cu_deviceptr(),
+                    old.device_pointer().cu_deviceptr(),
+                    old_len * row,
+                    stream,
+                )
+                .expect("qsa_grow_pool: D2D copy failed");
+            }
+        }
+        Arc::new(t)
+    }
+
+    /// (Re)build the session's device QSA pools from the HOST k/v
+    /// cache + idx_pooled (first resident step, or after a
+    /// host-bridged forward advanced them -- the host copy is always
+    /// authoritative). Delta upload: rows [len, seq_len).
+    fn q4_sync_session_qsa(
+        &self,
+        rs: &Qwen4ResGpu,
+        session: &mut InferenceSession,
+        q4state: &crate::qwen4::Qwen4State,
+    ) {
+        let stream = self.matmul.stream();
+        let cfg = &self.config;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let idx_dim = cfg.qwen4.as_ref().unwrap().indexer_head_dim;
+        let host_len = session.cache.seq_len;
+        let mut sd = match session.q4_qsa_dev.take() {
+            Some(sd) => sd,
+            None => Qwen4SessionQsa {
+                // 1-element stand-ins (a [0] alloc is rejected); the
+                // first grow replaces them before any valid row exists.
+                slots: (0..rs.qsa_geom.len())
+                    .map(|_| Qwen4SessionQsaSlot {
+                        k: Arc::new(
+                            api::zeros::<f32>(&[1])
+                                .sync_on(stream)
+                                .expect("q4_sync_session_qsa: k alloc"),
+                        ),
+                        v: Arc::new(
+                            api::zeros::<f32>(&[1])
+                                .sync_on(stream)
+                                .expect("q4_sync_session_qsa: v alloc"),
+                        ),
+                        pooled: Arc::new(
+                            api::zeros::<f32>(&[1])
+                                .sync_on(stream)
+                                .expect("q4_sync_session_qsa: pooled alloc"),
+                        ),
+                        len: 0,
+                        cap: 0,
+                        pooled_len: 0,
+                        pooled_cap: 0,
+                    })
+                    .collect(),
+            },
+        };
+        for (gi, g) in rs.qsa_geom.iter().enumerate() {
+            let slot = &mut sd.slots[gi];
+            if slot.len > host_len {
+                // The device copy ran ahead of the host (cannot happen
+                // with the staging mirror; a torn state is a bug).
+                panic!("q4_sync_session_qsa: device pool ahead of host cache");
+            }
+            if slot.cap < host_len {
+                let new_cap = host_len.max(1024).next_power_of_two();
+                slot.k = Self::qsa_grow_pool(stream, &slot.k, slot.len, new_cap, kv_dim);
+                slot.v = Self::qsa_grow_pool(stream, &slot.v, slot.len, new_cap, kv_dim);
+                slot.cap = new_cap;
+            }
+            if slot.len < host_len {
+                let n = host_len - slot.len;
+                let k_rows = session.cache.k_data(g.cl, host_len);
+                let v_rows = session.cache.v_data(g.cl, host_len);
+                let off = slot.len * kv_dim;
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        slot.k.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                        k_rows[off..].as_ptr(),
+                        n * kv_dim,
+                        stream,
+                    )
+                    .expect("q4_sync_session_qsa: k H2D failed");
+                    cuda_core::memcpy_htod_async::<f32>(
+                        slot.v.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                        v_rows[off..].as_ptr(),
+                        n * kv_dim,
+                        stream,
+                    )
+                    .expect("q4_sync_session_qsa: v H2D failed");
+                }
+                slot.len = host_len;
+            }
+            // pooled indexer keys (host q4state is the mirror)
+            let host_pooled = &q4state.idx_pooled[g.attn_idx];
+            let host_pooled_len = host_pooled.len() / idx_dim;
+            if slot.pooled_cap < host_pooled_len {
+                let new_cap = host_pooled_len.max(64).next_power_of_two();
+                slot.pooled = Self::qsa_grow_pool(
+                    stream,
+                    &slot.pooled,
+                    slot.pooled_len,
+                    new_cap,
+                    idx_dim,
+                );
+                slot.pooled_cap = new_cap;
+            }
+            if slot.pooled_len < host_pooled_len {
+                let n = (host_pooled_len - slot.pooled_len) * idx_dim;
+                let off = slot.pooled_len * idx_dim;
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        slot.pooled.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                        host_pooled[off..].as_ptr(),
+                        n,
+                        stream,
+                    )
+                    .expect("q4_sync_session_qsa: pooled H2D failed");
+                }
+                slot.pooled_len = host_pooled_len;
+            }
+        }
+        session.q4_qsa_dev = Some(sd);
+        session.q4_qsa_dev_stale = false;
+    }
+
+    /// One qwen4 QSA attention sublayer fully on the device (stage B,
+    /// the device twin of `qwen4.rs::qsa_sublayer`'s post-GEMV chain):
+    /// fused [q|gate]/k/v/indexer GEMVs -> per-head QK-norms ->
+    /// table-driven partial IMROPE -> the k/v pool append (device
+    /// mirror + the end-of-step staging row) -> the host idx_raw/pooled
+    /// maintenance (the exact CPU oracle, one small D2H) -> pool scores
+    /// -> host top-k cell selection (exact) -> the selected-cells
+    /// gather attention -> the sigmoid output gate -> o_proj. Returns
+    /// the block output [h] in the persistent block cell.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_sublayer_gpu(
+        &self,
+        rs: &mut Qwen4ResGpu,
+        session: &mut InferenceSession,
+        q4state: &mut crate::qwen4::Qwen4State,
+        qw: &QuantizedWeights,
+        gi: usize,
+        cur: &Arc<Tensor<f32>>,
+        p0: usize,
+    ) -> Arc<Tensor<f32>> {
+        let cfg = &self.config;
+        let q4x = cfg.qwen4.as_ref().unwrap();
+        let h = cfg.hidden_size;
+        let n_heads = cfg.num_attention_heads;
+        let n_kv_heads = cfg.num_kv_heads;
+        let head_dim = cfg.head_dim;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let idx_dim = q4x.indexer_head_dim;
+        let n_idx_h = q4x.indexer_n_heads;
+        let kpool = q4x.kpool;
+        let top_pools = q4x.indexer_top_k / kpool;
+        let eps = cfg.layer_norm_eps;
+        let stream = self.matmul.stream();
+        let g = &rs.qsa_geom[gi];
+        let prefix = format!("model.layers.{}", g.layer);
+
+        // -- projections (m=1 GEMVs; q4_gemm_m1 D2D-copies every quant
+        //    output into a path-owned buffer -- the clobbering rule) --
+        // TEMPURA_Q4_QSA_TIMING=1: per-phase attribution (each phase
+        // boundary syncs -- the numbers are upper bounds, the syncs
+        // distort the pipeline; use only to find the wall).
+        // TEMPURA_Q4_QSA_TIMING=1: HOST-side phase attribution (launch +
+        // download overhead, no syncs -- GPU work drains asynchronously).
+        // =sync adds a stream sync per boundary (upper bounds, distorted).
+        let timing = std::env::var("TEMPURA_Q4_QSA_TIMING").is_ok();
+        let timing_sync = std::env::var("TEMPURA_Q4_QSA_TIMING").as_deref() == Ok("sync");
+        let t_start = std::time::Instant::now();
+        let mut t_prev = t_start;
+        let mut tick = |tag: &str| {
+            if timing {
+                if timing_sync {
+                    let _ = stream.synchronize();
+                }
+                let now = std::time::Instant::now();
+                crate::qwen4::qsa_timing_add(tag, (now - t_prev).as_nanos() as u64);
+                t_prev = now;
+            }
+        };
+        let qfull = self.q4_gemm_m1(
+            rs,
+            cur,
+            h,
+            &format!("{prefix}.self_attn.q_proj.weight"),
+            SLOT_Q4_QSA_QFULL,
+        );
+        let k = self.q4_gemm_m1(
+            rs,
+            cur,
+            h,
+            &format!("{prefix}.self_attn.k_proj.weight"),
+            SLOT_Q4_QSA_K,
+        );
+        let v = self.q4_gemm_m1(
+            rs,
+            cur,
+            h,
+            &format!("{prefix}.self_attn.v_proj.weight"),
+            SLOT_Q4_QSA_V,
+        );
+        let k_raw = self.q4_gemm_m1(
+            rs,
+            cur,
+            h,
+            &format!("{prefix}.self_attn.indexer_k_proj.weight"),
+            SLOT_Q4_QSA_IK,
+        );
+        let q_idx = self.q4_gemm_m1(
+            rs,
+            cur,
+            h,
+            &format!("{prefix}.self_attn.indexer_q_proj.weight"),
+            SLOT_Q4_QSA_IQ,
+        );
+
+        tick("proj");
+        // -- per-head QK-norms (q from the strided fused [q|gate] row) --
+        let norm = |nm: &str| -> Arc<Tensor<f32>> {
+            rs.small
+                .get(nm)
+                .unwrap_or_else(|| panic!("qsa_sublayer_gpu: {nm} not uploaded"))
+                .clone()
+        };
+        let qnw = norm(&format!("{prefix}.self_attn.q_norm.weight"));
+        let knw = norm(&format!("{prefix}.self_attn.k_norm.weight"));
+        let iqnw = norm(&format!("{prefix}.self_attn.indexer_q_norm.weight"));
+        let q_stride = if g.has_q_gate { 2 } else { 1 };
+        let q_n = rs
+            .qsa
+            .head_rmsnorm(stream, &qfull, &qnw, n_heads, head_dim, eps, q_stride, 0)
+            .expect("qsa_sublayer_gpu: q norm");
+        let k_n = rs
+            .qsa
+            .head_rmsnorm(stream, &k, &knw, n_kv_heads, head_dim, eps, 1, 0)
+            .expect("qsa_sublayer_gpu: k norm");
+        let qi_n = rs
+            .qsa
+            .head_rmsnorm(stream, &q_idx, &iqnw, n_idx_h, idx_dim, eps, 1, 0)
+            .expect("qsa_sublayer_gpu: idx q norm");
+        rs.qsa.ret_arc(k);
+        rs.qsa.ret_arc(q_idx);
+        tick("norm");
+
+        // -- table-driven partial IMROPE (the step table, all layers) --
+        let pairs = cfg.rope_dim.unwrap_or(head_dim) / 2;
+        let table = rs.qsa_table.borrow().clone().expect("qsa_sublayer_gpu: table");
+        let q_r = rs
+            .qsa
+            .imrope(stream, &q_n, &table, n_heads, head_dim, pairs)
+            .expect("qsa_sublayer_gpu: q rope");
+        let k_r = rs
+            .qsa
+            .imrope(stream, &k_n, &table, n_kv_heads, head_dim, pairs)
+            .expect("qsa_sublayer_gpu: k rope");
+        let qi_r = rs
+            .qsa
+            .imrope(stream, &qi_n, &table, n_idx_h, idx_dim, pairs)
+            .expect("qsa_sublayer_gpu: idx q rope");
+        rs.qsa.ret_arc(q_n);
+        rs.qsa.ret_arc(k_n);
+        rs.qsa.ret_arc(qi_n);
+        tick("rope");
+
+        // -- k/v pool append (device mirror + the staging row) ---------
+        let stage = rs.qsa_stage.borrow().clone().expect("qsa_sublayer_gpu: stage");
+        {
+            let sd = session.q4_qsa_dev.as_mut().unwrap();
+            let slot = &mut sd.slots[gi];
+            if slot.cap < slot.len + 1 {
+                let new_cap = (slot.len + 1).max(1024).next_power_of_two();
+                slot.k = Self::qsa_grow_pool(stream, &slot.k, slot.len, new_cap, kv_dim);
+                slot.v = Self::qsa_grow_pool(stream, &slot.v, slot.len, new_cap, kv_dim);
+                slot.cap = new_cap;
+            }
+            let off = slot.len * kv_dim;
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    slot.k.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                    k_r.device_pointer().cu_deviceptr(),
+                    kv_dim,
+                    stream,
+                )
+                .expect("qsa_sublayer_gpu: k append failed");
+                cuda_core::memcpy_dtod_async::<f32>(
+                    slot.v.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                    v.device_pointer().cu_deviceptr(),
+                    kv_dim,
+                    stream,
+                )
+                .expect("qsa_sublayer_gpu: v append failed");
+                // the end-of-step staging row (ONE download per step
+                // mirrors the host cache)
+                cuda_core::memcpy_dtod_async::<f32>(
+                    stage.device_pointer().cu_deviceptr() + (gi * 2 * kv_dim * 4) as u64,
+                    k_r.device_pointer().cu_deviceptr(),
+                    kv_dim,
+                    stream,
+                )
+                .expect("qsa_sublayer_gpu: k stage failed");
+                cuda_core::memcpy_dtod_async::<f32>(
+                    stage.device_pointer().cu_deviceptr() + ((gi * 2 + 1) * kv_dim * 4) as u64,
+                    v.device_pointer().cu_deviceptr(),
+                    kv_dim,
+                    stream,
+                )
+                .expect("qsa_sublayer_gpu: v stage failed");
+            }
+            slot.len += 1;
+        }
+        rs.qsa.ret_arc(k_r);
+        rs.qsa.ret_arc(v);
+        tick("append");
+
+        // -- host idx_raw/pooled maintenance (the exact CPU oracle;
+        //    one small D2H -- the pooled row this step completes is
+        //    needed by the score kernel IN-STEP) ----------------------
+        let k_raw_host = self.download_device_tensor(&k_raw);
+        rs.q.ret_arc(k_raw);
+        {
+            let raw = &mut q4state.idx_raw[g.attn_idx];
+            if raw.len() < (p0 + 1) * idx_dim {
+                raw.resize((p0 + 1) * idx_dim, 0.0);
+            }
+            raw[p0 * idx_dim..(p0 + 1) * idx_dim].copy_from_slice(&k_raw_host);
+        }
+        let n_visible = (p0 + 1) / kpool;
+        if (p0 + 1) % kpool == 0 {
+            // this step completes pool j = n_visible - 1
+            let j = n_visible - 1;
+            let iknw = qw
+                .get_f32(&format!("{prefix}.self_attn.indexer_k_norm.weight"))
+                .unwrap();
+            let idx_rope_dim = cfg.rope_dim.unwrap_or(head_dim).min(idx_dim);
+            let rows = crate::qwen4::qsa_pool_rows(
+                q4state,
+                g.attn_idx,
+                j,
+                j + 1,
+                kpool,
+                idx_dim,
+                iknw,
+                eps,
+                idx_rope_dim,
+                &q4x.rope_sections,
+                cfg.rope_theta,
+                cfg.rope_attn_factor,
+            );
+            let sd = session.q4_qsa_dev.as_mut().unwrap();
+            let slot = &mut sd.slots[gi];
+            if slot.pooled_cap < j + 1 {
+                let new_cap = (j + 1).max(64).next_power_of_two();
+                slot.pooled =
+                    Self::qsa_grow_pool(stream, &slot.pooled, slot.pooled_len, new_cap, idx_dim);
+                slot.pooled_cap = new_cap;
+            }
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    slot.pooled.device_pointer().cu_deviceptr() + (j * idx_dim * 4) as u64,
+                    rows.as_ptr(),
+                    idx_dim,
+                    stream,
+                )
+                .expect("qsa_sublayer_gpu: pooled H2D failed");
+            }
+            slot.pooled_len = j + 1;
+        }
+
+        tick("idxhost");
+
+        // -- indexer pool scores + selection (host top-k, exact) -------
+        let (pooled_arc, k_arc, v_arc) = {
+            let sd = session.q4_qsa_dev.as_ref().unwrap();
+            let slot = &sd.slots[gi];
+            (slot.pooled.clone(), slot.k.clone(), slot.v.clone())
+        };
+        let scores_parent = rs
+            .qsa
+            .pool_scores(stream, &qi_r, &pooled_arc, n_visible, n_idx_h, idx_dim)
+            .expect("qsa_sublayer_gpu: pool scores");
+        rs.qsa.ret_arc(qi_r);
+        let scores_view =
+            tempura_kernels::cutile_qsa::CutileQsa::prefix_view(&scores_parent, n_visible);
+        let scores = self.download_device_tensor(&scores_view);
+        rs.qsa.ret_arc(scores_parent);
+        let cells: Vec<i32> = crate::qwen4::qsa_select_cells(&scores, n_visible, kpool, top_pools, p0)
+            .into_iter()
+            .map(|c| c as i32)
+            .collect();
+        let cells_buf = {
+            let mut cb = rs.qsa_cells.borrow_mut();
+            cb.get_or_insert_with(|| {
+                Arc::new(
+                    api::zeros::<i32>(&[top_pools * kpool + kpool])
+                        .sync_on(stream)
+                        .expect("qsa_sublayer_gpu: cells alloc failed"),
+                )
+                .clone()
+            })
+            .clone()
+        };
+        unsafe {
+            cuda_core::memcpy_htod_async::<i32>(
+                cells_buf.device_pointer().cu_deviceptr(),
+                cells.as_ptr(),
+                cells.len(),
+                stream,
+            )
+            .expect("qsa_sublayer_gpu: cells H2D failed");
+        }
+        let cells_view =
+            tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, cells.len());
+
+        tick("select");
+
+        // -- selected-cells gather attention ---------------------------
+        let attn_scale = 1.0 / (head_dim as f32).sqrt();
+        let attn_out = rs
+            .qsa
+            .gather_attn(
+                stream,
+                &q_r,
+                &k_arc,
+                &v_arc,
+                &cells_view,
+                cells.len(),
+                n_heads,
+                head_dim,
+                kv_dim,
+                n_kv_heads,
+                attn_scale,
+            )
+            .expect("qsa_sublayer_gpu: gather attention");
+        rs.qsa.ret_arc(q_r);
+        tick("gather");
+
+        // -- sigmoid output gate + o_proj ------------------------------
+        let attn_t = Arc::try_unwrap(attn_out).expect("qsa_sublayer_gpu: attn out reclaim");
+        let attn_t = if g.has_q_gate {
+            rs.qsa
+                .sigmoid_mul(stream, attn_t, &qfull, n_heads, head_dim)
+                .expect("qsa_sublayer_gpu: sigmoid gate")
+        } else {
+            attn_t
+        };
+        rs.q.ret_arc(qfull);
+        let attn_arc = Arc::new(attn_t);
+        let block_out = self.q4_gemm_m1(
+            rs,
+            &attn_arc,
+            q_dim,
+            &format!("{prefix}.self_attn.o_proj.weight"),
+            SLOT_Q4_QSA_O,
+        );
+        rs.qsa.ret_arc(attn_arc);
+
+        // -- the persistent block cell (the existing attention-arm
+        //    pattern: D2D into the cell, ret the GEMV output) ----------
+        let mut block_cell = rs.block.borrow_mut().take();
+        let block_t = match block_cell.take() {
+            Some(t) if t.size() == h => t,
+            _ => api::zeros::<f32>(&[h])
+                .sync_on(stream)
+                .expect("qsa_sublayer_gpu: block cell alloc failed"),
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                block_t.device_pointer().cu_deviceptr(),
+                block_out.device_pointer().cu_deviceptr(),
+                h,
+                stream,
+            )
+            .expect("qsa_sublayer_gpu: block D2D failed");
+        }
+        rs.q.ret_arc(block_out);
+        tick("oproj");
+        let _ = t_start;
+        self.q4_qsa_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Arc::new(block_t)
+    }
+
+    /// One qwen4 GDN sublayer fully on the device (the device twin of
+    /// `qwen4.rs::gdn_sublayer_qwen4`): qkvz/qkv+gate projections ->
+    /// merged beta_alpha gates (sigmoid beta, softplus*A_log alpha) ->
+    /// conv1d with the session history ping-pong -> post-conv (silu,
+    /// round-robin split, L2) -> the recurrence -> per-head norm +
+    /// SIGMOID z gate -> out_proj. No host crossings.
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_sublayer_qwen4_gpu(
+        &self,
+        rs: &mut Qwen4ResGpu,
+        session: &mut InferenceSession,
+        layer: usize,
+        gi: usize,
+        cur: &Arc<Tensor<f32>>,
+        m: usize,
+    ) -> Arc<Tensor<f32>> {
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let heads = cfg.deltanet_num_heads.unwrap_or(cfg.num_kv_heads);
+        let hd = cfg.deltanet_head_dim.unwrap_or(cfg.head_dim);
+        let dn_dim = heads * hd;
+        let eps = cfg.layer_norm_eps;
+        let prefix = format!("model.layers.{layer}");
+        let stream = self.matmul.stream();
+        let g = &rs.gdn_geom[gi];
+
+        // -- projections (z merged in the qkvz tensor) -----------------
+        let (x_dev, z_dev_opt, z_cols, z_off) = if g.has_qkvz {
+            let d = self.q4_gemm_m1(
+                rs,
+                cur,
+                h,
+                &format!("{prefix}.ssm.qkvz_proj.weight"),
+                SLOT_Q4_GDN_QKVZ,
+            );
+            let full = d.size();
+            (d, None, full, g.qkv_cols)
+        } else {
+            let d = self.q4_gemm_m1(
+                rs,
+                cur,
+                h,
+                &format!("{prefix}.ssm.qkv_proj.weight"),
+                SLOT_Q4_GDN_QKVZ,
+            );
+            let zt = self.q4_gemm_m1(
+                rs,
+                cur,
+                h,
+                &format!("{prefix}.ssm.gate_proj.weight"),
+                SLOT_Q4_GDN_GATE_Z,
+            );
+            (d, Some(zt), dn_dim, 0)
+        };
+        let full_cols = x_dev.size();
+        debug_assert_eq!(
+            full_cols, g.full_cols,
+            "gdn_sublayer_qwen4_gpu: projection width mismatch"
+        );
+
+        // -- gates ------------------------------------------------------
+        let dtb = rs
+            .small
+            .get(&format!("{prefix}.ssm.dt_proj.bias"))
+            .unwrap()
+            .clone();
+        let alog = rs
+            .small
+            .get(&format!("{prefix}.ssm.A_log"))
+            .unwrap()
+            .clone();
+        let (alpha_g, beta_g) = if g.has_ba {
+            let ba = self.q4_gemm_m1(
+                rs,
+                cur,
+                h,
+                &format!("{prefix}.ssm.beta_alpha.weight"),
+                SLOT_Q4_GDN_BA,
+            );
+            let gates = rs
+                .dn
+                .gates(stream, &ba, &ba, &dtb, &alog, m, heads, 2 * heads, heads, 0)
+                .expect("gdn_sublayer_qwen4_gpu: gates");
+            rs.q.ret_arc(ba);
+            gates
+        } else {
+            let a = self.q4_gemm_m1(
+                rs,
+                cur,
+                h,
+                &format!("{prefix}.ssm.alpha.weight"),
+                SLOT_Q4_GDN_ALPHA,
+            );
+            let b = self.q4_gemm_m1(
+                rs,
+                cur,
+                h,
+                &format!("{prefix}.ssm.beta.weight"),
+                SLOT_Q4_GDN_BETA,
+            );
+            let gates = rs
+                .dn
+                .gates(stream, &a, &b, &dtb, &alog, m, heads, heads, 0, 0)
+                .expect("gdn_sublayer_qwen4_gpu: gates");
+            rs.q.ret_arc(a);
+            rs.q.ret_arc(b);
+            gates
+        };
+
+        // -- conv1d + the session history ping-pong ----------------------
+        let conv_w = rs
+            .small
+            .get(&format!("{prefix}.ssm.conv1d.weight"))
+            .unwrap()
+            .clone();
+        let conv_b = rs
+            .small
+            .get(&format!("{prefix}.ssm.conv1d.bias"))
+            .unwrap()
+            .clone();
+        let sd = session.q4_gdn_dev.as_mut().unwrap();
+        let cur_i = sd.hist_cur[gi];
+        let hist_cur = Arc::new(sd.hist[gi][cur_i].take().unwrap());
+        let conv_out = rs
+            .dn
+            .conv(
+                stream,
+                &x_dev,
+                &conv_w,
+                &hist_cur,
+                &conv_b,
+                m,
+                full_cols,
+                g.conv_dim,
+                g.kernel_size,
+            )
+            .expect("gdn_sublayer_qwen4_gpu: conv");
+        let hist_next_buf = sd.hist[gi][1 - cur_i].take().unwrap();
+        let hist_next = rs
+            .dn
+            .hist_update(
+                stream,
+                hist_next_buf,
+                &x_dev,
+                &hist_cur,
+                m,
+                full_cols,
+                g.conv_dim,
+                g.kernel_size,
+            )
+            .expect("gdn_sublayer_qwen4_gpu: hist_update");
+        sd.hist[gi][cur_i] = Arc::try_unwrap(hist_cur).ok();
+        sd.hist[gi][1 - cur_i] = Some(hist_next);
+        sd.hist_cur[gi] = 1 - cur_i;
+
+        // -- post-conv + recurrence --------------------------------------
+        let (q, k, v) = rs
+            .dn
+            .post_conv(
+                stream,
+                conv_out,
+                m,
+                heads,
+                g.key_dim / hd,
+                hd,
+                g.conv_dim,
+                eps,
+            )
+            .expect("gdn_sublayer_qwen4_gpu: post_conv");
+        let state_t = sd.state[gi].take().unwrap();
+        let (state_t, out_t) = rs
+            .dn
+            .recurrent(stream, state_t, q, k, v, alpha_g, beta_g, m, heads, hd)
+            .expect("gdn_sublayer_qwen4_gpu: recurrent");
+        sd.state[gi] = Some(state_t);
+
+        // -- per-head norm + SIGMOID z gate + out_proj --------------------
+        let norm_w = rs
+            .small
+            .get(&format!("{prefix}.ssm.norm.weight"))
+            .unwrap()
+            .clone();
+        let z_src: &Arc<Tensor<f32>> = z_dev_opt.as_ref().unwrap_or(&x_dev);
+        let nz = rs
+            .dn
+            .norm_z_sig(
+                stream,
+                out_t,
+                z_src,
+                &norm_w,
+                m,
+                heads,
+                hd,
+                eps,
+                heads,
+                1,
+                z_cols,
+                z_off,
+            )
+            .expect("gdn_sublayer_qwen4_gpu: norm_z_sig");
+        let nz_arc = Arc::new(nz);
+        let out = self.q4_gemm_m1(
+            rs,
+            &nz_arc,
+            dn_dim,
+            &format!("{prefix}.ssm.out_proj.weight"),
+            SLOT_Q4_GDN_OUT,
+        );
+        // x_dev/z_dev and the pooled norm_z buffer are consumed by the
+        // launches above -- return them to the pools. NOTE: nz came from
+        // the DELTANET pool (norm_z_sig) -- returning it to rs.q slowly
+        // DRAINED the dn pool's 4096 stack (one synced alloc + pipeline
+        // drain per GDN layer per step, found via TEMPURA_GDN_BUF_DEBUG
+        // under nsys: 613 syncs/step).
+        rs.dn.ret_arc(nz_arc);
+        rs.q.ret_arc(x_dev);
+        if let Some(z) = z_dev_opt {
+            rs.q.ret_arc(z);
+        }
+        out
+    }
+
+    /// Grouped MoE decode from a DEVICE input row (the
+    /// `qwen4_moe_grouped` body minus the input H2D): fcur is copied
+    /// D2D into the persistent x cell, everything else identical (the
+    /// host combine keeps the exact ascending-expert accumulation
+    /// order of the CPU reference).
+    fn qwen4_moe_grouped_d2d(
+        &self,
+        fcur: &Arc<Tensor<f32>>,
+        layer: usize,
+        h: usize,
+        n_experts: usize,
+        n_used: usize,
+        e_inter: usize,
+        w_scale: f32,
+    ) -> Option<Vec<f32>> {
+        let info = self.qwen4_moe.get(&layer)?;
+        if !self.qwen4_moe_enabled.get()
+            || n_used == 0
+            || n_used > 16
+            || e_inter == 0
+            || info.e_inter != e_inter
+            || fcur.size() < h
+        {
+            return None;
+        }
+        let has_q4k_moe = self
+            .oxide_q4k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        let has_q6k_moe = self
+            .oxide_q6k_gemv
+            .as_ref()
+            .map(|o| o.has_kpar_moe())
+            .unwrap_or(false);
+        if (info.gu_q4k && !has_q4k_moe)
+            || (!info.gu_q4k && !has_q6k_moe)
+            || (info.down_q4k && !has_q4k_moe)
+            || (!info.down_q4k && !has_q6k_moe)
+        {
+            return None;
+        }
+        let stream = self.matmul.stream();
+        let p = format!("model.layers.{layer}");
+        let st = self.qwen4s.borrow();
+        let st = st.as_ref()?;
+        // -- 1. fcur row into the persistent flat [pad] cell (D2D) -------
+        let router_name = format!("{p}.mlp.gate.weight");
+        let pad = if let Some(dw) = self.device_weights.get(&router_name) {
+            dw.k_pad
+        } else {
+            let k_store = self
+                .device_weights_q4k
+                .get(&router_name)
+                .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+                .or_else(|| {
+                    self.device_weights_q6k
+                        .get(&router_name)
+                        .map(|d| d.k_blocks * Q6K_QK)
+                })
+                .or_else(|| {
+                    self.device_weights_q2
+                        .get(&router_name)
+                        .map(|d| d.k_blocks * Q2_0_QK)
+                })?;
+            next_pow2(k_store.div_ceil(BK) * BK)
+        };
+        let x: Arc<Tensor<f32>> = {
+            let mut cell = st.x.borrow_mut();
+            let t = match cell.take() {
+                Some(arc) if arc.size() == pad => arc,
+                _ => Arc::new(
+                    api::zeros::<f32>(&[pad])
+                        .sync_on(stream)
+                        .expect("q4 moe d2d: x cell alloc failed"),
+                ),
+            };
+            *cell = Some(t.clone());
+            t
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                x.device_pointer().cu_deviceptr(),
+                fcur.device_pointer().cu_deviceptr(),
+                h,
+                stream,
+            )
+            .expect("q4 moe d2d: input row D2D failed");
+        }
+        // -- 2..7: the shared grouped body -------------------------------
+        let logits_dev: Arc<Tensor<f32>> = if let Some(dw) = self.device_weights.get(&router_name)
+        {
+            let a: Arc<Tensor<f32>> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    x.device_pointer().cu_deviceptr(),
+                    x.context().clone(),
+                    vec![1, dw.k_pad as i32],
+                    vec![dw.k_pad as i32, 1],
+                )
+            }
+            .into();
+            self.matmul
+                .forward_bt_device_to_device(&a, &dw.tensor, 1, dw.n, dw.k_pad)
+                .ok()?
+        } else {
+            self.gemm_any_d2d_slot(&x, &router_name, 1, SLOT_Q4_BRIDGE)
+        };
+        let device_route = self.moe_route_ptx.is_some()
+            && n_experts <= 2048
+            && std::env::var("TEMPURA_NO_Q4_MOE_ROUTE").as_deref() != Ok("1");
+        let se: Arc<Tensor<i32>>;
+        let sel_e: Vec<i32>;
+        let sel_w: Vec<f32>;
+        if device_route {
+            let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
+            let sw_cell = self.mla_take_buf(&st.sel_weight, n_used);
+            let bias = self.mla_take_buf(&st.route_bias, n_experts);
+            self.moe_route_ptx
+                .as_ref()
+                .unwrap()
+                .route(
+                    &logits_dev,
+                    &bias,
+                    &se_cell,
+                    &sw_cell,
+                    n_experts,
+                    n_used,
+                    false,
+                    true,
+                    w_scale,
+                )
+                .ok()?;
+            sel_e = se_cell
+                .clone()
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 moe d2d: sel_expert D->H failed");
+            sel_w = sw_cell
+                .clone()
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 moe d2d: sel_weight D->H failed");
+            se = se_cell.clone();
+            *st.sel_expert.borrow_mut() = Some(se_cell);
+            *st.sel_weight.borrow_mut() = Some(sw_cell);
+            *st.route_bias.borrow_mut() = Some(bias);
+        } else {
+            let logits = self.download_device_tensor(&logits_dev);
+            let logits = &logits[..n_experts];
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let probs: Vec<f32> = logits.iter().map(|l| (l - max_l).exp()).collect();
+            let denom: f32 = probs.iter().sum();
+            let probs: Vec<f32> = probs.iter().map(|p| p / denom).collect();
+            let mut order: Vec<usize> = (0..n_experts).collect();
+            order.sort_by(|a, b| {
+                probs[*b]
+                    .partial_cmp(&probs[*a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            });
+            order.truncate(n_used);
+            let mut wsum = 0.0f32;
+            for &e in &order {
+                wsum += probs[e];
+            }
+            wsum = wsum.max(6.103515625e-5);
+            sel_e = order.iter().map(|&e| e as i32).collect();
+            sel_w = order.iter().map(|&e| probs[e] / wsum * w_scale).collect();
+            let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    se_cell.device_pointer().cu_deviceptr(),
+                    sel_e.as_ptr(),
+                    n_used,
+                    stream,
+                )
+                .expect("q4 moe d2d: sel_expert H->D failed");
+            }
+            se = se_cell.clone();
+            *st.sel_expert.borrow_mut() = Some(se_cell);
+        }
+        let g_out = self.mla_take_buf(&st.g_out, n_used * e_inter);
+        let u_out = self.mla_take_buf(&st.u_out, n_used * e_inter);
+        if info.gu_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let (qs, ds) = qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, h, stream);
+            let bg = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, &qs, &ds,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bg = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.gate"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, e_inter,
+            )
+            .ok()?;
+            let bu = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.up"))
+                .unwrap();
+            ox.forward_moe_grouped_rows(
+                &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, e_inter,
+            )
+            .ok()?;
+        }
+        *st.g_out.borrow_mut() = Some(g_out.clone());
+        *st.u_out.borrow_mut() = Some(u_out.clone());
+        let act = {
+            let mut sc = st.silu_scratch.borrow_mut();
+            self.cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream)
+                .ok()?
+        };
+        *st.silu_scratch.borrow_mut() = Some(act.clone());
+        let slots = self.mla_take_buf(&st.slots, n_used * h);
+        if info.down_q4k {
+            let ox = self.oxide_q4k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q4k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            let (qs, ds) =
+                qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
+            ox.forward_moe_grouped_rows(
+                &act, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, e_inter, &qs, &ds,
+            )
+            .ok()?;
+        } else {
+            let ox = self.oxide_q6k_gemv.as_ref().unwrap();
+            let bd = self
+                .device_weights_q6k
+                .get(&format!("{p}.mlp.moe_blob.down"))
+                .unwrap();
+            let k_store = info.down_k_store;
+            let x_down: Arc<Tensor<f32>> = if k_store == e_inter {
+                act
+            } else {
+                let stage = self.mla_take_buf(&st.down_stage, n_used * k_store);
+                let stage_ptr = stage.device_pointer().cu_deviceptr();
+                let act_ptr = act.device_pointer().cu_deviceptr();
+                for slot in 0..n_used {
+                    unsafe {
+                        cuda_core::memcpy_dtod_async::<f32>(
+                            stage_ptr + ((slot * k_store) as u64 * 4),
+                            act_ptr + ((slot * e_inter) as u64 * 4),
+                            e_inter,
+                            stream,
+                        )
+                        .expect("q4 moe d2d: down stage copy failed");
+                    }
+                }
+                *st.down_stage.borrow_mut() = Some(stage.clone());
+                stage
+            };
+            ox.forward_moe_grouped_rows(
+                &x_down, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, k_store, h,
+            )
+            .ok()?;
+        }
+        let slots_host = self.download_device_tensor(&slots);
+        *st.slots.borrow_mut() = Some(slots.clone());
+        let mut order: Vec<usize> = (0..n_used).collect();
+        order.sort_by_key(|&s| sel_e[s]);
+        let mut out = vec![0.0f32; h];
+        for s in order {
+            let w = sel_w[s];
+            let row = &slots_host[s * h..(s + 1) * h];
+            for (o, v) in out.iter_mut().zip(row) {
+                *o += w * v;
+            }
+        }
+        self.qwen4_moe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(out)
+    }
+
+    /// The qwen4 MoE FFN on the device at m=1: the grouped routed arm
+    /// (device input, host combine) + the sigmoid-gated shared expert
+    /// (all GEMMs device-side). Falls back to the legacy bridged
+    /// `moe_ffn` when the grouped arm is ineligible (f32 experts, the
+    /// tiny-config class). Returns the OWNED block cell.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_ffn_gpu_m1(
+        &self,
+        rs: &mut Qwen4ResGpu,
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        fcur: &Arc<Tensor<f32>>,
+        layer: usize,
+    ) -> Tensor<f32> {
+        let h = cfg.hidden_size;
+        let m = 1usize;
+        let stream = self.matmul.stream();
+        let prefix = format!("model.layers.{layer}");
+        let n_experts = cfg.n_experts;
+        let n_used = cfg.n_experts_used.max(1);
+        let e_inter = qw
+            .typed_out_cols(&format!("{prefix}.mlp.experts.0.gate_proj.weight"), h)
+            .or_else(|| {
+                qw.get_f32(&format!("{prefix}.mlp.experts.0.gate_proj.weight"))
+                    .map(|w| w.len() / h)
+            })
+            .or_else(|| {
+                cfg.deepseek_moe
+                    .as_ref()
+                    .map(|d| d.expert_intermediate_size)
+            })
+            .unwrap_or(cfg.intermediate_size);
+        let w_scale = cfg
+            .deepseek_moe
+            .as_ref()
+            .and_then(|d| d.routed_scaling_factor)
+            .unwrap_or(1.0);
+        // block cell
+        let block_t = match rs.block.borrow_mut().take() {
+            Some(t) if t.size() == h => t,
+            _ => api::zeros::<f32>(&[h])
+                .sync_on(stream)
+                .expect("moe_ffn_gpu_m1: block cell alloc failed"),
+        };
+        let sh_gate_name = format!("{prefix}.mlp.gate_inp_shexp.weight");
+        let has_shared = self.q4_weight_n(&sh_gate_name).is_some();
+
+        let routed = if n_experts > 0 {
+            self.qwen4_moe_grouped_d2d(fcur, layer, h, n_experts, n_used, e_inter, w_scale)
+        } else {
+            None
+        };
+        match routed {
+            Some(routed) => {
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        block_t.device_pointer().cu_deviceptr(),
+                        routed.as_ptr(),
+                        h,
+                        stream,
+                    )
+                    .expect("moe_ffn_gpu_m1: routed H->D failed");
+                }
+                if has_shared {
+                    let s_inter = self
+                        .q4_weight_n(&format!("{prefix}.mlp.shared_experts.up_proj.weight"))
+                        .unwrap_or(e_inter);
+                    let gate = self.q4_gemm_m1(
+                        rs,
+                        fcur,
+                        h,
+                        &format!("{prefix}.mlp.shared_experts.gate_proj.weight"),
+                        SLOT_GATE,
+                    );
+                    let up = self.q4_gemm_m1(
+                        rs,
+                        fcur,
+                        h,
+                        &format!("{prefix}.mlp.shared_experts.up_proj.weight"),
+                        SLOT_UP,
+                    );
+                    let silu = self
+                        .cutile_elementwise
+                        .silu_mul_device_scratch(
+                            &gate,
+                            &up,
+                            m,
+                            s_inter,
+                            &mut rs.shared_silu.borrow_mut(),
+                            stream,
+                        )
+                        .expect("moe_ffn_gpu_m1: shared silu failed");
+                    rs.q.ret_arc(gate);
+                    rs.q.ret_arc(up);
+                    let s_out = self.q4_gemm_m1(
+                        rs,
+                        &silu,
+                        s_inter,
+                        &format!("{prefix}.mlp.shared_experts.down_proj.weight"),
+                        SLOT_DOWN,
+                    );
+                    let shg = self.q4_gemm_m1(rs, fcur, h, &sh_gate_name, SLOT_Q4_GATE_INP);
+                    let block_t = rs
+                        .q
+                        .shared_add(stream, block_t, &s_out, &shg, m, h)
+                        .expect("moe_ffn_gpu_m1: shared_add failed");
+                    rs.q.ret_arc(s_out);
+                    rs.q.ret_arc(shg);
+                    block_t
+                } else {
+                    block_t
+                }
+            }
+            None => {
+                // legacy bridge (tiny-config f32 experts / ineligible
+                // blobs): the stage-1 moe_ffn over the host row.
+                let fcur_host = self.download_device_tensor(fcur);
+                let mut block_host = vec![0.0f32; h];
+                let exec = crate::qwen4::Q4Exec { gpu: Some(self) };
+                crate::qwen4::moe_ffn(
+                    &exec,
+                    qw,
+                    cfg,
+                    layer,
+                    &fcur_host[..h],
+                    m,
+                    &mut block_host,
+                );
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        block_t.device_pointer().cu_deviceptr(),
+                        block_host.as_ptr(),
+                        h,
+                        stream,
+                    )
+                    .expect("moe_ffn_gpu_m1: block H->D failed");
+                }
+                block_t
+            }
+        }
+    }
+
+    /// The Qwen4 device-resident m=1 decode step (stage 3): the hc
+    /// residual streams, HC mixers, GDN sublayers, grouped MoE and the
+    /// head mixer + lm_head all run device-side; the QSA attention and
+    /// PLE sublayers stay host-bridged (the recorded stage-B follow-up).
+    /// The GDN state is per-session (`session.q4_gdn_dev`), so
+    /// multi-client decode stays correct.
+    pub fn forward_qwen4_res(
+        &self,
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        q4x: &crate::config::Qwen4Extras,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+    ) -> Vec<f32> {
+        let m = token_ids.len();
+        assert_eq!(m, 1, "forward_qwen4_res: decode (m=1) only");
+        let h = cfg.hidden_size;
+        let hc = q4x.hc;
+        let hc_dim = h * hc;
+        let lr = q4x.hc_low_rank;
+        let eps = cfg.layer_norm_eps;
+        let position = session.position;
+        let layer_kinds = cfg.layer_kinds.as_ref().unwrap();
+        let trunk = cfg.num_layers - q4x.mtp_layers;
+        let stream = self.matmul.stream();
+
+        let mut q4state = match session.qwen4_state.take() {
+            Some(st) => st,
+            None => {
+                assert_eq!(position, 0, "qwen4: session state lost mid-sequence");
+                crate::qwen4::Qwen4State::new(cfg)
+            }
+        };
+
+        // -- embedding: hc copies of the token row -----------------------
+        let mut res_host = vec![0.0f32; hc_dim];
+        qw.embed_token(token_ids[0], h, &mut res_host[..h]);
+        {
+            let (first, rest) = res_host.split_at_mut(h);
+            for s in 1..hc {
+                rest[(s - 1) * h..s * h].copy_from_slice(first);
+            }
+        }
+
+        // -- PLE n-gram gather (host, before the layer loop) --------------
+        let ple_emb = q4x
+            .ple
+            .as_ref()
+            .map(|ple| crate::qwen4::ple_gather(qw, ple, &mut q4state, token_ids, position));
+
+        // -- residual cell + upload ---------------------------------------
+        // (computed BEFORE the rs_guard borrow: q4_qsa_available reads
+        // the same RefCell)
+        let qsa_on = self.q4_qsa_available();
+        let mut rs_guard = self.q4_res.borrow_mut();
+        let rs = rs_guard.as_mut().expect("forward_qwen4_res: state");
+        let mut res_cell = rs.res.borrow_mut().take();
+        let res_t = match res_cell.take() {
+            Some(t) if t.size() == hc_dim => t,
+            _ => api::zeros::<f32>(&[hc_dim])
+                .sync_on(stream)
+                .expect("forward_qwen4_res: res cell alloc failed"),
+        };
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                res_t.device_pointer().cu_deviceptr(),
+                res_host.as_ptr(),
+                hc_dim,
+                stream,
+            )
+            .expect("forward_qwen4_res: res H->D failed");
+        }
+        let mut res_arc = Arc::new(res_t);
+
+        // -- GDN device state (per session) --------------------------------
+        if session.q4_gdn_dev.is_none() || session.q4_gdn_dev_stale {
+            self.q4_sync_session_gdn(rs, session);
+        }
+
+        // -- QSA device pools + rope table (stage B) ----------------------
+        // TEMPURA_NO_Q4_QSA=1 bisects the attention layers back to the
+        // host bridge inside this forward.
+        let mut qsa_ran = false;
+        if qsa_on {
+            if session.q4_qsa_dev.is_none() || session.q4_qsa_dev_stale {
+                self.q4_sync_session_qsa(rs, session, &q4state);
+            }
+            // the step's IMROPE table (position p; frozen pairs = (1,0)
+            // -- a (1,0) split-half rotation is the identity, so the
+            // table form reproduces the CPU skip bit-exactly)
+            let rope_dim = cfg.rope_dim.unwrap_or(cfg.head_dim);
+            let pairs = rope_dim / 2;
+            let uses_p = crate::qwen4::imrope_uses_p(&q4x.rope_sections, pairs);
+            let theta_scale = cfg.rope_theta.powf(-2.0 / rope_dim as f32);
+            let mut table = vec![0.0f32; 2 * pairs];
+            for j in 0..pairs {
+                if uses_p[j] {
+                    let theta = position as f32 * theta_scale.powi(j as i32);
+                    table[j] = theta.cos() * cfg.rope_attn_factor;
+                    table[pairs + j] = theta.sin() * cfg.rope_attn_factor;
+                } else {
+                    table[j] = 1.0;
+                    table[pairs + j] = 0.0;
+                }
+            }
+            {
+                let mut tb = rs.qsa_table.borrow_mut();
+                let need = 2 * pairs;
+                let t = match tb.take() {
+                    Some(t) if t.size() >= need => t,
+                    _ => Arc::new(
+                        api::zeros::<f32>(&[need])
+                            .sync_on(stream)
+                            .expect("forward_qwen4_res: rope table alloc failed"),
+                    ),
+                };
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        t.device_pointer().cu_deviceptr(),
+                        table.as_ptr(),
+                        need,
+                        stream,
+                    )
+                    .expect("forward_qwen4_res: rope table H2D failed");
+                }
+                *tb = Some(t);
+            }
+            // the end-of-step k/v staging buffer (one download per step
+            // mirrors the host cache)
+            if rs.qsa_stage.borrow().is_none() {
+                let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+                let n = rs.qsa_geom.len() * 2 * kv_dim;
+                *rs.qsa_stage.borrow_mut() = Some(Arc::new(
+                    api::zeros::<f32>(&[n])
+                        .sync_on(stream)
+                        .expect("forward_qwen4_res: qsa stage alloc failed"),
+                ));
+            }
+        }
+
+        let positions = [position as u32];
+        let mut dn_gi = 0usize;
+        let mut attn_idx = 0usize;
+        let exec = crate::qwen4::Q4Exec { gpu: Some(self) };
+        // TEMPURA_Q4_RES_CMP=1: per-stage norm ladder (compare against
+        // the CPU reference's TEMPURA_Q4_TD dumps).
+        let cmp_dbg = std::env::var("TEMPURA_Q4_RES_CMP").is_ok();
+        let norm2 = |v: &[f32]| -> f64 {
+            v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt()
+        };
+
+        for layer in 0..trunk {
+            let prefix = format!("model.layers.{layer}");
+            // -- PLE (host bridge: one D2H/H2D round-trip on its layer) ---
+            if let Some(ple) = &q4x.ple {
+                if ple.layer == layer {
+                    let emb = ple_emb.as_ref().unwrap();
+                    let mut rh = {
+                        let tmp = res_arc.clone();
+                        self.download_device_tensor(&tmp)
+                    };
+                    crate::qwen4::apply_ple(
+                        &exec,
+                        qw,
+                        cfg,
+                        q4x,
+                        ple,
+                        layer,
+                        emb,
+                        &mut rh,
+                        m,
+                        &mut q4state,
+                    );
+                    unsafe {
+                        cuda_core::memcpy_htod_async::<f32>(
+                            res_arc.device_pointer().cu_deviceptr(),
+                            rh.as_ptr(),
+                            hc_dim,
+                            stream,
+                        )
+                        .expect("forward_qwen4_res: ple res H->D failed");
+                    }
+                }
+            }
+
+            // -- attention-side HC mixer ------------------------------------
+            let (cur, inj_a, n_lo_a) = self.q4_hc_mix_gpu(
+                rs,
+                &res_arc,
+                m,
+                &format!("{prefix}.hc_attn_norm.weight"),
+                &format!("{prefix}.hc_attn_down_inject.weight"),
+                &format!("{prefix}.hc_attn_up.weight"),
+                h,
+                hc,
+                lr,
+                eps,
+            );
+            let block: Arc<Tensor<f32>> = match layer_kinds[layer] {
+                crate::config::LayerKind::DeltaNet => {
+                    let b = self.gdn_sublayer_qwen4_gpu(rs, session, layer, dn_gi, &cur, m);
+                    if cmp_dbg {
+                        let h_ = self.download_device_tensor(&cur);
+                        let b_ = self.download_device_tensor(&b);
+                        eprintln!(
+                            "[QR] L{layer} gdn cur n={:.6} b={:.6}",
+                            norm2(&h_),
+                            norm2(&b_)
+                        );
+                    }
+                    dn_gi += 1;
+                    b
+                }
+                crate::config::LayerKind::Attention => {
+                    if qsa_on {
+                        let gi = rs
+                            .qsa_geom
+                            .iter()
+                            .position(|g| g.attn_idx == attn_idx)
+                            .expect("forward_qwen4_res: qsa geom missing for attention layer");
+                        let b = self.qsa_sublayer_gpu(
+                            rs, session, &mut q4state, qw, gi, &cur, position,
+                        );
+                        qsa_ran = true;
+                        attn_idx += 1;
+                        if cmp_dbg {
+                            let b_ = self.download_device_tensor(&b);
+                            eprintln!("[QR] L{layer} qsa block n={:.6}", norm2(&b_));
+                        }
+                        b
+                    } else {
+                        // the stage-3 host bridge (TEMPURA_NO_Q4_QSA or an
+                        // ineligible geometry): it advances the HOST cache
+                        // + q4state -- the device pools are behind, the
+                        // stale flag re-syncs them on the next device step.
+                        session.q4_qsa_dev_stale = true;
+                        let cur_host = self.download_device_tensor(&cur);
+                        if cmp_dbg {
+                            eprintln!("[QR] L{layer} qsa cur n={:.6}", norm2(&cur_host));
+                        }
+                        let mut block_host = vec![0.0f32; h];
+                        crate::qwen4::qsa_sublayer(
+                            &exec,
+                            qw,
+                            cfg,
+                            q4x,
+                            layer,
+                            attn_idx,
+                            &cur_host[..h],
+                            m,
+                            &positions,
+                            session,
+                            &mut q4state,
+                            &mut block_host,
+                        );
+                        attn_idx += 1;
+                        let mut block_cell = rs.block.borrow_mut().take();
+                        let block_t = match block_cell.take() {
+                            Some(t) if t.size() == h => t,
+                            _ => api::zeros::<f32>(&[h])
+                                .sync_on(stream)
+                                .expect("forward_qwen4_res: block cell alloc failed"),
+                        };
+                        unsafe {
+                            cuda_core::memcpy_htod_async::<f32>(
+                                block_t.device_pointer().cu_deviceptr(),
+                                block_host.as_ptr(),
+                                h,
+                                stream,
+                            )
+                            .expect("forward_qwen4_res: block H->D failed");
+                        }
+                        Arc::new(block_t)
+                    }
+                }
+            };
+            let res_t = Arc::try_unwrap(res_arc)
+                .expect("forward_qwen4_res: res Arc uniquely owned (attn)");
+            let res_t = rs
+                .q
+                .hc_combine(stream, res_t, &block, &inj_a, m, h, hc, n_lo_a, lr)
+                .expect("forward_qwen4_res: hc_combine (attn) failed");
+            res_arc = Arc::new(res_t);
+            if cmp_dbg {
+                let r_ = self.download_device_tensor(&res_arc);
+                eprintln!("[QR] L{layer} post-attn-combine res n={:.6}", norm2(&r_));
+            }
+            // the inject source is consumed by the combine launch
+            rs.q.ret_arc(inj_a);
+            rs.q.ret_arc(cur);
+            if let Ok(t) = Arc::try_unwrap(block) {
+                if t.size() == h {
+                    *rs.block.borrow_mut() = Some(t);
+                }
+            }
+
+            // -- FFN-side HC mixer + MoE -------------------------------------
+            let (fcur, inj_f, n_lo_f) = self.q4_hc_mix_gpu(
+                rs,
+                &res_arc,
+                m,
+                &format!("{prefix}.hc_ffn_norm.weight"),
+                &format!("{prefix}.hc_ffn_down_inject.weight"),
+                &format!("{prefix}.hc_ffn_up.weight"),
+                h,
+                hc,
+                lr,
+                eps,
+            );
+            let block_t = self.moe_ffn_gpu_m1(rs, qw, cfg, &fcur, layer);
+            let block = Arc::new(block_t);
+            if cmp_dbg {
+                let f_ = self.download_device_tensor(&fcur);
+                let b_ = self.download_device_tensor(&block);
+                eprintln!(
+                    "[QR] L{layer} ffn fcur n={:.6} block n={:.6}",
+                    norm2(&f_),
+                    norm2(&b_)
+                );
+            }
+            let res_t = Arc::try_unwrap(res_arc)
+                .expect("forward_qwen4_res: res Arc uniquely owned (ffn)");
+            let res_t = rs
+                .q
+                .hc_combine(stream, res_t, &block, &inj_f, m, h, hc, n_lo_f, lr)
+                .expect("forward_qwen4_res: hc_combine (ffn) failed");
+            res_arc = Arc::new(res_t);
+            rs.q.ret_arc(fcur);
+            rs.q.ret_arc(inj_f);
+            if let Ok(t) = Arc::try_unwrap(block) {
+                if t.size() == h {
+                    *rs.block.borrow_mut() = Some(t);
+                }
+            }
+        }
+
+        // -- final head mixer + lm_head ------------------------------------
+        let (mixed, _inj, _n_lo) = self.q4_hc_mix_gpu(
+            rs,
+            &res_arc,
+            m,
+            "model.hc_head_norm.weight",
+            "model.hc_head_down.weight",
+            "model.hc_head_up.weight",
+            h,
+            hc,
+            lr,
+            eps,
+        );
+        let logits_dev = self.q4_gemm_m1(rs, &mixed, h, "lm_head.weight", SLOT_Q4_LM_HEAD);
+        let logits = self.download_device_tensor(&logits_dev);
+        rs.q.ret_arc(logits_dev);
+        rs.q.ret_arc(mixed);
+
+        // -- bookkeeping ----------------------------------------------------
+        if let Ok(t) = Arc::try_unwrap(res_arc) {
+            *rs.res.borrow_mut() = Some(t);
+        }
+        // the stage-B mirror: ONE staged download per step writes the
+        // decode appends back into the HOST cache (it stays
+        // authoritative -- host-bridged prefills and the CPU arms read
+        // it directly, no flush needed).
+        if qsa_ran {
+            let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+            let stage = rs.qsa_stage.borrow().clone().expect("forward_qwen4_res: stage");
+            let rows = self.download_device_tensor(&stage);
+            for (gi, g) in rs.qsa_geom.iter().enumerate() {
+                let k = &rows[gi * 2 * kv_dim..(gi * 2 + 1) * kv_dim];
+                let v = &rows[(gi * 2 + 1) * kv_dim..(gi + 1) * 2 * kv_dim];
+                session.cache.append_kv(g.cl, k, v, 1);
+            }
+        }
+        drop(rs_guard);
+        session.qwen4_state = Some(q4state);
+        session.q4_gdn_dev_stale = false;
+        if qsa_ran {
+            session.q4_qsa_dev_stale = false;
+        }
+        session.cache.advance(m);
+        session.position += m;
+        self.q4_res_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        logits[..cfg.vocab_size].to_vec()
     }
 }
 
