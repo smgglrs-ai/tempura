@@ -616,11 +616,12 @@ mod tests {
                     Err(e) => panic!("end_capture: {e:?}"),
                 }
             }));
-            if panicked {
-                failed.push(tag);
-                eprintln!("[cap-probe] {tag} FAILED");
-            } else {
-                eprintln!("[cap-probe] {tag} captures OK");
+            match panicked {
+                Ok(()) => eprintln!("[cap-probe] {tag} captures OK"),
+                Err(_) => {
+                    failed.push(tag);
+                    eprintln!("[cap-probe] {tag} FAILED");
+                }
             }
             stream.synchronize().ok();
         }
