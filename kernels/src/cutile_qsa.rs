@@ -259,7 +259,7 @@ impl CutileQsa {
         }
         let out = self.take_buf(stream, n)?;
         let srcf: Arc<Tensor<f32>> = src.reshape(&[src.size()]).map_err(err)?.into();
-        let (out_p, _, _, _) = unsafe {
+        let (out_p, _, _, _, _, _) = unsafe {
             kernels::qsa_head_rmsnorm(
                 out.partition([hd]),
                 srcf.clone(),
@@ -298,7 +298,7 @@ impl CutileQsa {
         );
         let out = self.take_buf(stream, n)?;
         let srcf: Arc<Tensor<f32>> = src.reshape(&[n]).map_err(err)?.into();
-        let (out_p, _, _, _) = unsafe {
+        let (out_p, _, _) = unsafe {
             kernels::qsa_imrope(
                 out.partition([pairs]),
                 srcf.clone(),
@@ -443,7 +443,7 @@ impl CutileQsa {
             });
         }
         let gf: Arc<Tensor<f32>> = gate_src.reshape(&[2 * n_heads * hd]).map_err(err)?.into();
-        let (io_p, _, _) = unsafe {
+        let (io_p, _) = unsafe {
             kernels::qsa_sigmoid_mul(io.partition([hd]), gf.clone())
                 .generics(vec![hd.to_string()])
                 .async_on(stream)
