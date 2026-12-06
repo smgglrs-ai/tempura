@@ -1282,6 +1282,12 @@ where
                         tempura_kernels::kv_quant_sim::kv_sim_roundtrip(&mut k, head_dim);
                         tempura_kernels::kv_quant_sim::kv_sim_roundtrip(&mut v, head_dim);
                     }
+                    // same f16 storage-class discipline as the quantized
+                    // paged arm (see forward_quantized)
+                    if session.cache.use_f16 {
+                        crate::kv_cache::f16_storage_roundtrip(&mut k);
+                        crate::kv_cache::f16_storage_roundtrip(&mut v);
+                    }
                     paged.append_kv(cl, &k, &v, seq_len);
                     let kv_len = paged.seq_len + seq_len;
                     // Paged attention (p20): read the pool through the
@@ -6927,6 +6933,19 @@ where
                         std::borrow::Cow<'_, [f32]>,
                         std::borrow::Cow<'_, [f32]>,
                     ) = if let Some(ref mut paged) = session.paged_cache {
+                        // f16-storage models (use_f16_kv) round every
+                        // appended row through f16 in the contiguous
+                        // cache — the paged pool must hold the SAME
+                        // values or decode diverges from step 1 (found
+                        // via pd-server-equivalence on gemma-3-1b).
+                        if session.cache.use_f16 {
+                            crate::kv_cache::f16_storage_roundtrip(
+                                &mut k[..seq_len * kv_dim],
+                            );
+                            crate::kv_cache::f16_storage_roundtrip(
+                                &mut v[..seq_len * kv_dim],
+                            );
+                        }
                         paged.append_kv(
                             cl_q,
                             &k[..seq_len * kv_dim],
@@ -14057,20 +14076,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_forward_quantized_paged_resident_bitexact() {
+    fn paged_resident_bitexact_with(use_f16_kv: bool) {
         // Paged-resident decode (branch pd-paged-decode): a session whose
         // KV lives in a PagedKvCache must produce BITWISE-identical logits
         // to the contiguous session — both the m=1 paged attention twin
-        // and the m>1 gather fallback. The staging shape mirrors
-        // eval_pd's PagedLoopbackWire (the production p24 protocol).
+        // and the m>1 gather fallback, in BOTH KV storage classes (f32 and
+        // use_f16_kv: the f16 cache rounds every appended row, so the
+        // paged arm must roundtrip through the same class — the bug found
+        // by pd-server-equivalence on gemma-3-1b). The staging shape
+        // mirrors eval_pd's PagedLoopbackWire (the p24 protocol).
         use crate::kv_cache::PagedKvCache;
         use crate::net_transfer::PagedSession;
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
         use std::collections::HashMap;
 
-        let cfg = ModelConfig::tiny_test();
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.use_f16_kv = use_f16_kv;
         let h = cfg.hidden_size;
         let v = cfg.vocab_size;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
@@ -14161,6 +14183,16 @@ mod tests {
             l_contig.iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
             "m>1 gather fallback must be bit-identical to contiguous"
         );
+    }
+
+    #[test]
+    fn test_forward_quantized_paged_resident_bitexact_f32() {
+        paged_resident_bitexact_with(false);
+    }
+
+    #[test]
+    fn test_forward_quantized_paged_resident_bitexact_f16() {
+        paged_resident_bitexact_with(true);
     }
 
     #[test]
