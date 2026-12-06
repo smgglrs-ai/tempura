@@ -492,6 +492,11 @@ impl CutileQwen4 {
     pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
         if let Ok(t) = Arc::try_unwrap(t) {
             self.ret(t);
+        } else if crate::q4_capture_active() {
+            eprintln!(
+                "[q4-graph] ret_arc DROP-LOSS: a buffer with live clones (size {}) freed instead of pooled",
+                t.size()
+            );
         }
     }
 
