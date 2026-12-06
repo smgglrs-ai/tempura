@@ -564,10 +564,11 @@ mod tests {
         let block = up(&stream, &rand_vec(m * h, 95));
         let eps = 1e-5f32;
 
+        let gate = up(&stream, &rand_vec(m * hc * h, 97));
         // eager warm-up (JIT + pool)
         let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
         let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
-        let mixed = q.hc_mix(&stream, &xn, &lo, m, h, hc).unwrap();
+        let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
         let res_eager = {
             let t = api::copy_host_vec_to_device(&Arc::new(rand_vec(m * hc * h, 96)))
                 .sync_on(&stream)
@@ -588,7 +589,7 @@ mod tests {
         let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
             let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
-            let mixed = q.hc_mix(&stream, &xn, &lo, m, h, hc).unwrap();
+            let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
             q.ret_arc(xn);
             q.ret_arc(lo);
             q.ret_arc(mixed);
