@@ -14477,6 +14477,10 @@ impl CutileGpuModel {
             .filter(|t| t.size() == n)
             .map(Arc::new)
             .unwrap_or_else(|| {
+                assert!(
+                    !tempura_kernels::q4_capture_active(),
+                    "[q4-graph] mla cell miss n={n} during capture (an unwarmed buffer)"
+                );
                 Arc::new(
                     api::zeros::<f32>(&[n])
                         .sync_on(stream)
@@ -26219,6 +26223,10 @@ impl CutileGpuModel {
             match bufs.get(&pad) {
                 Some(buf) => buf.clone(),
                 None => {
+                    assert!(
+                        !tempura_kernels::q4_capture_active(),
+                        "[q4-graph] pad buffer miss pad={pad} during capture (an unwarmed buffer)"
+                    );
                     let buf = Arc::new(
                         api::zeros::<f32>(&[pad])
                             .sync_on(stream)
@@ -28926,6 +28934,7 @@ impl CutileGpuModel {
                 failed: false,
             };
             self.quiesce_retirement_before_capture(&stream);
+            tempura_kernels::set_q4_capture_active(true);
             // the session state is LENT to the capture pass (a panic
             // mid-body must not lose it -- the eager fallback re-runs
             // the step)
@@ -28945,6 +28954,7 @@ impl CutileGpuModel {
                 );
                 r
             }));
+            tempura_kernels::set_q4_capture_active(false);
             session.qwen4_state = Some(q4state_cap);
             let ok = body.is_ok()
                 && !cap.failed

@@ -612,6 +612,9 @@ impl CutileDeltaNet {
             // Normalize rank: pooled buffers may come back as reshape views.
             return t.reshape(&[n]).map_err(err);
         }
+        if crate::q4_capture_active() {
+            panic!("[q4-graph] CutileDeltaNet pool miss n={n} during capture (an unwarmed buffer)");
+        }
         if std::env::var("TEMPURA_GDN_BUF_DEBUG").is_ok() {
             eprintln!("[gdn-buf] MISS n={n} (stack empty)");
         }
