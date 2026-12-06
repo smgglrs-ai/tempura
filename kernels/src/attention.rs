@@ -2639,45 +2639,40 @@ mod kani_proofs {
         assert!(q_base + d < q_len);
     }
 
-    /// Paged decode (branch pd-paged-decode): for EVERY kv_s < kv_len and
-    /// kv_h < num_kv_heads, the block-table-resolved row offset stays in
-    /// the pool when the table entries are valid page ids. This is the
-    /// classic OOB risk of a gather read — bounded proof here, the runtime
-    /// slices panic loudly if the engine ever passes a stale table.
+    /// Paged decode (branch pd-paged-decode): the decode twin's gather loop
+    /// resolves one row per kv_s < kv_len through the block table — for
+    /// EVERY kv_s and kv_h with valid table entries, the row offset stays
+    /// in the pool. Concrete dims (per the symbolic-length lesson; the
+    /// companion `paged_row_offset_in_bounds` covers other dim tuples),
+    /// symbolic token/head/table entries exercise the full loop range.
     #[kani::proof]
     fn paged_decode_row_offset_in_bounds() {
-        let kv_len: usize = kani::any();
-        let num_kv_heads: usize = kani::any();
-        let head_dim: usize = kani::any();
-        let block_size: usize = kani::any();
-        let total_pages: usize = kani::any();
+        const KV_LEN: usize = 10;
+        const NUM_BLOCKS: usize = 3;
+        const NUM_KV_HEADS: usize = 2;
+        const HEAD_DIM: usize = 4;
+        const BLOCK_SIZE: usize = 4;
+        const TOTAL_PAGES: usize = 5;
 
-        kani::assume(kv_len >= 1 && kv_len <= 8);
-        kani::assume(num_kv_heads >= 1 && num_kv_heads <= 4);
-        kani::assume(head_dim >= 1 && head_dim <= 4);
-        kani::assume(block_size >= 1 && block_size <= 4);
-        kani::assume(total_pages >= 1 && total_pages <= 4);
+        let stride = NUM_KV_HEADS * HEAD_DIM;
+        let pool_len = TOTAL_PAGES * BLOCK_SIZE * stride;
 
-        let stride = num_kv_heads * head_dim;
-        let num_blocks = kv_len.div_ceil(block_size);
-        let pool_len = total_pages * block_size * stride;
-
-        // a valid block table: num_blocks entries, each a page id in range
-        // (fixed-size array, per the symbolic-length lesson)
-        let mut table = [0u32; 8];
-        for i in 0..num_blocks {
+        let mut table = [0u32; NUM_BLOCKS];
+        for i in 0..NUM_BLOCKS {
             let p: u32 = kani::any();
-            kani::assume((p as usize) < total_pages);
+            kani::assume((p as usize) < TOTAL_PAGES);
             table[i] = p;
         }
 
+        // the twin's loop: every kv_s in 0..KV_LEN, every kv_h
         let kv_s: usize = kani::any();
         let kv_h: usize = kani::any();
-        kani::assume(kv_s < kv_len);
-        kani::assume(kv_h < num_kv_heads);
+        kani::assume(kv_s < KV_LEN);
+        kani::assume(kv_h < NUM_KV_HEADS);
 
-        let off = super::paged_row_offset(&table[..num_blocks], block_size, stride, kv_s, kv_h, head_dim);
-        assert!(off + head_dim <= pool_len);
+        let off = super::paged_row_offset(&table, BLOCK_SIZE, stride, kv_s, kv_h, HEAD_DIM);
+        assert!(off + HEAD_DIM <= pool_len);
+    }
     }
 }
 
