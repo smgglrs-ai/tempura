@@ -9093,6 +9093,22 @@ sender reconnect/seq-reset, paged-resident decode needing a
 forward_quantized paged arm, per-session re-registration protocol,
 VRAM retention/environmental items).**
 
+**NLL ATTRIBUTION NOTE (same day, post-merge adjudication): the nll
+values cited above are the PRE-SYNC branch baseline. The merged tip's
+monolithic baseline itself SHIFTED with main's qwen4 round (the
+mmap-typed loader replacing f32-dequant + the Q5_K vec_dot fix,
+absorbed via the sync merge f721f18): gemma-3-1b mono nll at 43b1a1c =
+14548.260667 (bits 40cc6a215d8c1ec1) vs the 91668f5 control =
+14543.710230 (bits 40cc67dae8d42ab0) — the control reproduces the
+recorded value EXACTLY, so the shift is 100% main-side and the
+TRANSFER stays lossless at BOTH tips (the r15 gate proved all four PD
+arms bit-exact, delta 0e0, vs each tip's own monolithic run). The
+merge-message numbers are the pre-sync baseline references; the
+correct merged-tip references are 14548.260667 (gemma-3-1b) and
+6270.444003 (qwen3-0.6B, bits 40b87e71aa2b214d — also shifted from
+the pre-sync 6275.110261 by the same main-side loader/vec_dot
+changes).**
+
 **UPDATE 14 (2026-12-06, branch `network-disagg`, round 14: TRANSFER-PATH
 OPTIMIZATION, measurement-gated — UPDATE 12's ranked CPU-side bottlenecks
 1-3 attacked; every landed change is bit-exact-gated and re-measured on
