@@ -7,6 +7,12 @@
 # sizes. The interesting curve: at what prompt size does the KV
 # transfer cost become significant vs the prefill compute it offloads?
 #
+# CAVEAT (measured, round 12): tools/bench's synthetic prompt
+# under-tokenizes on SPM/BPE tokenizers (gemma-3: "pp2048" is ~630
+# real tokens) — the A/B is valid (same prompt both arms) but the
+# labels overstate the token count. For token-calibrated numbers use
+# scripts/pd-bench-ttft.sh.
+#
 # Usage (GPU host or laptop, from repo root):
 #   scripts/pd-bench-serving.sh
 # Env: MODEL (default: first known small GGUF), PP (default 128,512,2048),
