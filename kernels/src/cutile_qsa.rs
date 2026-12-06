@@ -291,13 +291,16 @@ impl CutileQsa {
     /// Return a pooled buffer once every consumer launch has been
     /// issued (stream-ordered).
     pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
-        if let Ok(t) = Arc::try_unwrap(t) {
-            self.put_buf(t.size(), t);
-        } else if crate::q4_capture_active() {
-            let n = t.size();
-            eprintln!(
-                "[q4-graph] ret_arc DROP-LOSS: a buffer with live clones (size {n}) freed instead of pooled"
-            );
+        match Arc::try_unwrap(t) {
+            Ok(t) => self.put_buf(t.size(), t),
+            Err(t) => {
+                if crate::q4_capture_active() {
+                    let n = t.size();
+                    eprintln!(
+                        "[q4-graph] ret_arc DROP-LOSS: a buffer with live clones (size {n}) freed instead of pooled"
+                    );
+                }
+            }
         }
     }
     
