@@ -59,8 +59,11 @@ TINY_DECODE_PORT=9844
 TINY_PREFILL_PORT=9845
 TINY_SIDECAR=127.0.0.1:9771
 
-cargo build -p tempura --features nixl
-BIN=target/debug/tempura
+cargo build --release -p tempura --features nixl
+BIN=target/release/tempura
+# part 1's prefills run minutes-long on purpose (that is the regression):
+# the per-request HTTP timeout must not become a second, accidental gate
+SERVER_TIMEOUT_ARGS=(--request-timeout-secs 3600)
 
 OUT_DIR=$(mktemp -d /tmp/opencode/pd-timeout.XXXXXX)
 PIDS=()
@@ -75,7 +78,7 @@ trap cleanup EXIT
 start_server() { # port, extra args..., logfile
     local port="$1"; shift
     local log="$1"; shift
-    "$BIN" serve --model "$MODEL" --port "$port" "$@" \
+    "$BIN" serve --model "$MODEL" --port "$port" "${SERVER_TIMEOUT_ARGS[@]}" "$@" \
         > "$OUT_DIR/$log" 2>&1 &
     PIDS+=($!)
     for _ in $(seq 1 240); do
