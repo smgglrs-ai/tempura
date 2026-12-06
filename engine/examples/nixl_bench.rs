@@ -51,9 +51,13 @@ use tempura_engine::nixl_backend::{MdExchange, NixlReceiver, NixlSender, Staging
 
 /// Payload floats per page side (k and v): 2 * 16384 f32 = 128 KiB of
 /// KV payload; each page is 1 stream tag + 20 B header + payload on the
-/// wire (PAGE_WIRE_BYTES stream bytes per page).
+/// wire (page_wire_bytes stream bytes per page). `--page-floats`
+/// resizes pages (the serving shape is ~1024 floats/side — 4-token
+/// blocks of a 1024-wide KV row).
+fn page_wire_bytes(page_floats: usize) -> usize {
+    21 + page_floats * 2 * 4
+}
 const PAGE_FLOATS: usize = 16384;
-const PAGE_WIRE_BYTES: usize = 21 + PAGE_FLOATS * 2 * 4;
 
 fn mib(n: usize) -> usize {
     n << 20
@@ -64,6 +68,10 @@ struct Opts {
     iters: usize,
     mode: String,
     arena_mb: Option<usize>,
+    /// Zero-copy multi-desc flush arm (round 15): page payloads are
+    /// registered once and written directly from source memory.
+    zc: bool,
+    page_floats: usize,
 }
 
 fn parse_args(args: &[String]) -> Opts {
@@ -72,6 +80,8 @@ fn parse_args(args: &[String]) -> Opts {
         iters: 8,
         mode: "dram".into(),
         arena_mb: None,
+        zc: false,
+        page_floats: PAGE_FLOATS,
     };
     let mut i = 0;
     while i < args.len() {
@@ -92,6 +102,14 @@ fn parse_args(args: &[String]) -> Opts {
                 o.arena_mb = args[i + 1].parse().ok();
                 i += 2;
             }
+            "--zc" => {
+                o.zc = true;
+                i += 1;
+            }
+            "--page-floats" => {
+                o.page_floats = args[i + 1].parse().unwrap();
+                i += 2;
+            }
             other => panic!("unknown arg {other:?}"),
         }
     }
@@ -100,8 +118,8 @@ fn parse_args(args: &[String]) -> Opts {
 
 /// Deterministic synthetic pages totalling ~`target_bytes` of stream.
 /// Page identity is irrelevant to the byte-mover; only size matters.
-fn build_pages(target_bytes: usize) -> Vec<ShippedPage> {
-    let n_pages = target_bytes.div_ceil(PAGE_WIRE_BYTES);
+fn build_pages(target_bytes: usize, page_floats: usize) -> Vec<ShippedPage> {
+    let n_pages = target_bytes.div_ceil(page_wire_bytes(page_floats));
     let mut state = 0x243f_6a88u32;
     let mut next_f32 = || {
         state ^= state << 13;
@@ -111,14 +129,14 @@ fn build_pages(target_bytes: usize) -> Vec<ShippedPage> {
     };
     (0..n_pages)
         .map(|p| {
-            let k: Vec<f32> = (0..PAGE_FLOATS).map(|_| next_f32()).collect();
-            let v: Vec<f32> = (0..PAGE_FLOATS).map(|_| next_f32()).collect();
+            let k: Vec<f32> = (0..page_floats).map(|_| next_f32()).collect();
+            let v: Vec<f32> = (0..page_floats).map(|_| next_f32()).collect();
             ShippedPage {
                 id: tempura_engine::net_transfer::PageId {
                     layer: 0,
                     block: p as u32,
                 },
-                valid_tokens: PAGE_FLOATS as u32 / 2,
+                valid_tokens: page_floats as u32 / 2,
                 k,
                 v,
             }
@@ -231,10 +249,10 @@ fn memcpy_baseline(max_bytes: usize) -> f64 {
 }
 
 /// Loopback-endpoint baseline: framing + channel + parse, no UCX.
-fn loopback_baseline(sizes: &[usize], iters: usize) -> Vec<SizeResult> {
+fn loopback_baseline(sizes: &[usize], iters: usize, page_floats: usize) -> Vec<SizeResult> {
     let mut out = Vec::new();
     for &size in sizes {
-        let template = build_pages(mib(size));
+        let template = build_pages(mib(size), page_floats);
         let stream = stream_len(&template);
         let pair = LoopbackPair::new();
         let stats = Arc::new(Mutex::new(RxStats::default()));
@@ -280,18 +298,43 @@ fn run_sweep(
     stats: Option<Arc<Mutex<RxStats>>>,
     expected: Option<Arc<AtomicU64>>,
     poller: Option<std::thread::JoinHandle<()>>,
+    zc: bool,
+    page_floats: usize,
 ) {
     println!("\n=== {label} ===");
     let mut results = Vec::new();
     let mut cum: u64 = 0; // wire bytes flushed before the current size
     for &size in sizes {
-        let template = build_pages(mib(size));
+        let template = build_pages(mib(size), page_floats);
         let stream = stream_len(&template);
+
+        // zero-copy arm: register the pages' payload memory ONCE per
+        // size (the template outlives the size's flushes) and ship
+        // straight from it; deregister before the template drops.
+        if zc {
+            for p in &template {
+                tx.zc_register(p.k.as_ptr() as usize, p.k.len() * 4).unwrap();
+                tx.zc_register(p.v.as_ptr() as usize, p.v.len() * 4).unwrap();
+            }
+        }
+        // the per-size send closure: slice-serialized staging (the
+        // round-15 production path) or zero-copy descs
+        let send_all = |tx: &mut NixlSender, pages: &[ShippedPage]| {
+            if zc {
+                for p in pages {
+                    tx.send_page_zc(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
+                }
+            } else {
+                for p in pages {
+                    tx.send_page(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
+                }
+            }
+        };
 
         // warmup flush (the FIRST one of the sweep pays setup: md
         // exchange + remote-md load + first registration — reported)
         let t_setup = Instant::now();
-        tx.send_pages(template.clone()).unwrap();
+        send_all(&mut tx, &template);
         tx.flush().unwrap();
         let setup_ms = ms(t_setup.elapsed());
         cum += stream as u64;
@@ -299,7 +342,7 @@ fn run_sweep(
         // single-flush latency: the second flush of this size. Its own
         // slot is free; the ack gate only bites from the third flush
         // (seq>=3 waits for seq-2), so this is write completion alone.
-        tx.send_pages(template.clone()).unwrap();
+        send_all(&mut tx, &template);
         let t_single = Instant::now();
         tx.flush().unwrap();
         let single_flush_ms = ms(t_single.elapsed());
@@ -313,10 +356,9 @@ fn run_sweep(
         let mut flush = Duration::ZERO;
         let t_all = Instant::now();
         for _ in 0..iters {
-            let p = template.clone();
             send_starts.push(Instant::now());
             let t0 = Instant::now();
-            tx.send_pages(p).unwrap();
+            send_all(&mut tx, &template);
             let t1 = Instant::now();
             tx.flush().unwrap();
             let t2 = Instant::now();
@@ -324,6 +366,9 @@ fn run_sweep(
             flush += t2 - t1;
         }
         let total = t_all.elapsed();
+        if zc {
+            tx.zc_deregister_all();
+        }
 
         // receiver observation lag (in-process only — the cross-host
         // receiver has no shared clock with the sender): send-start ->
@@ -382,10 +427,10 @@ fn main() {
             // actual stream bytes of the largest size (page count rounds
             // up past the MiB target — the arena must cover the real
             // stream, not the nominal size)
-            let max_stream = stream_len(&build_pages(mib(*o.sizes.last().unwrap_or(&1))));
+            let max_stream = stream_len(&build_pages(mib(*o.sizes.last().unwrap_or(&1)), o.page_floats));
             println!(
-                "tempura nixl_bench local: mode={} sizes={:?} MiB iters={}",
-                o.mode, o.sizes, o.iters
+                "tempura nixl_bench local: mode={} sizes={:?} MiB iters={} zc={} page_floats={}",
+                o.mode, o.sizes, o.iters, o.zc, o.page_floats
             );
             println!(
                 "memcpy baseline: {:.2} GB/s ({} MiB buffers)",
@@ -393,7 +438,7 @@ fn main() {
                 max_stream >> 20
             );
             println!("\n--- loopback endpoint baseline (no UCX) ---");
-            print_table(&loopback_baseline(&o.sizes, o.iters));
+            print_table(&loopback_baseline(&o.sizes, o.iters, o.page_floats));
 
             let arena = arena_bytes_for_slot(max_stream).unwrap();
             // one Shared exchange for BOTH agents (same-process map)
@@ -429,8 +474,11 @@ fn main() {
                 other => panic!("unknown mode {other:?}"),
             };
             let rx = rx.expect("receiver setup");
-            let tx = NixlSender::new_with_staging("bench_tx", "bench_rx", &ex, staging)
+            let mut tx = NixlSender::new_with_staging("bench_tx", "bench_rx", &ex, staging)
                 .expect("sender setup");
+            if o.zc {
+                tx.enable_zc().expect("zero-copy arm");
+            }
 
             let stats = Arc::new(Mutex::new(RxStats::default()));
             let expected = Arc::new(AtomicU64::new(0));
@@ -443,6 +491,8 @@ fn main() {
                 Some(stats),
                 Some(expected),
                 Some(poller),
+                o.zc,
+                o.page_floats,
             );
         }
         "rx" => {
@@ -522,6 +572,8 @@ fn main() {
                 None,
                 None,
                 None,
+                o.zc,
+                o.page_floats,
             );
         }
         other => panic!("unknown mode {other:?}: local|rx|tx"),
