@@ -806,6 +806,18 @@ pub struct NixlReceiver {
 }
 
 impl NixlReceiver {
+    /// Test-only: the raw delivered bytes of slot `slot` (the ZC
+    /// diagnostic diff — the delivered stream vs the expected one).
+    #[cfg(test)]
+    fn diag_slot_bytes(&self, slot: usize, len: usize) -> &[u8] {
+        let base = slot * self.slot_bytes;
+        match &self.arena {
+            ArrivalArena::Dram(a) => &a.data[base..base + len],
+            #[cfg(feature = "nixl-vram")]
+            ArrivalArena::Vram(_) => unreachable!("diag needs the DRAM arena"),
+        }
+    }
+
     /// Create the receiver with the arena size resolved from env/default
     /// (TEMPURA_NIXL_ARENA_MB, 64 MiB floor).
     pub fn new(name: &str, exchange: &MdExchange) -> Result<Self, TransferError> {
@@ -1361,13 +1373,23 @@ impl NixlSender {
             .zc
             .as_mut()
             .ok_or_else(|| TransferError::Backend("zero-copy path not armed".into()))?;
-        let frame_len = crate::net_transfer::page_frame_len(k.len(), v.len());
-        let o = zc.hdr.len();
-        zc.hdr.resize(o + frame_len, 0);
-        crate::net_transfer::write_page_frame(&mut zc.hdr[o..], id, valid_tokens, k, v);
-        zc.parts.push(ZcPart::Hdr { len: frame_len });
+        // ONLY the 21-byte tag+header frame is staged; the payloads
+        // ship as separate descriptors straight from the caller's
+        // registered memory.
         let kb = k.len() * 4;
         let vb = v.len() * 4;
+        let o = zc.hdr.len();
+        zc.hdr.resize(o + crate::net_transfer::PAGE_HEAD_BYTES, 0);
+        crate::net_transfer::write_page_frame_head(
+            &mut zc.hdr[o..],
+            id,
+            valid_tokens,
+            k.len(),
+            v.len(),
+        );
+        zc.parts.push(ZcPart::Hdr {
+            len: crate::net_transfer::PAGE_HEAD_BYTES,
+        });
         if kb > 0 {
             zc.parts.push(ZcPart::Payload {
                 addr: k.as_ptr() as usize,
@@ -1380,7 +1402,7 @@ impl NixlSender {
                 len: vb,
             });
         }
-        zc.total += frame_len + kb + vb;
+        zc.total += crate::net_transfer::PAGE_HEAD_BYTES + kb + vb;
         Ok(())
     }
 
@@ -2068,13 +2090,92 @@ mod tests {
         sender
             .send_header(&header_from_session(&transfer, 4, 0))
             .unwrap();
+        // TEMPURA_ZC_DIAG: also build the EXPECTED raw stream (the
+        // staging-path serialization of the same header+pages) so the
+        // delivered slot bytes can be diffed directly.
+        let expected_stream: Vec<u8> = std::env::var("TEMPURA_ZC_DIAG").map_or_else(
+            |_| Vec::new(),
+            |_| {
+                let mut v = vec![0xFFu8];
+                v.extend_from_slice(&header_from_session(&transfer, 4, 0).to_bytes());
+                for p in crate::net_transfer::session_to_pages(&transfer, 4) {
+                    v.push(0x00);
+                    v.extend_from_slice(&p.to_bytes());
+                }
+                v
+            },
+        );
         send_transfer_pages_zc(&mut sender, &transfer, 4).unwrap();
         sender.flush().unwrap();
         sender.zc_deregister_all();
 
+        // TEMPURA_ZC_DIAG: diff the raw delivered slot bytes against the
+        // expected stream before the receiver consumes them
+        if std::env::var("TEMPURA_ZC_DIAG").is_ok() {
+            let got = receiver.diag_slot_bytes(0, expected_stream.len());
+            let mut first_bad = None;
+            let mut bad_n = 0usize;
+            for (i, (a, b)) in got.iter().zip(expected_stream.iter()).enumerate() {
+                if a != b {
+                    if first_bad.is_none() {
+                        first_bad = Some(i);
+                    }
+                    bad_n += 1;
+                }
+            }
+            eprintln!(
+                "DIAG stream len {} (expected {}), mismatching bytes {} first at {:?}",
+                got.len(),
+                expected_stream.len(),
+                bad_n,
+                first_bad
+            );
+            // mismatch RUNS: where does alignment break/recover?
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for (i, (a, b)) in got.iter().zip(expected_stream.iter()).enumerate() {
+                if a != b {
+                    match runs.last_mut() {
+                        Some((s, l)) if *s + *l == i => *l += 1,
+                        _ => runs.push((i, 1)),
+                    }
+                }
+            }
+            eprintln!(
+                "DIAG mismatch runs (first 40): {:?}",
+                &runs.iter().take(40).collect::<Vec<_>>()
+            );
+            if let Some(i) = first_bad {
+                let lo = i.saturating_sub(16);
+                eprintln!("DIAG got  [{:02x?}]", &got[lo..(i + 16).min(got.len())]);
+                eprintln!(
+                    "DIAG want [{:02x?}]",
+                    &expected_stream[lo..(i + 16).min(expected_stream.len())]
+                );
+            }
+        }
+
         let mut rx = SessionReceiver::new(Box::new(receiver));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
+            if std::env::var("TEMPURA_ZC_DIAG").is_ok() {
+                match rx.endpoint.poll() {
+                    Ok(events) => {
+                        for ev in events {
+                            match ev {
+                                Arrived::Header(h) => eprintln!(
+                                    "DIAG header sid={} seq={}",
+                                    h.session_id, h.seq_len
+                                ),
+                                Arrived::Page(p) => eprintln!(
+                                    "DIAG page {:?} valid={} k={} v={}",
+                                    p.id, p.valid_tokens, p.k.len(), p.v.len()
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("DIAG poll error: {e}"),
+                }
+            }
             if rx.step().unwrap() == ReceiverState::Hydrated {
                 break;
             }

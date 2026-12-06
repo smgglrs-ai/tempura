@@ -158,11 +158,7 @@ impl ShippedPage {
 /// slice-based ship paths are byte-identical by construction.
 fn write_page_body(out: &mut [u8], id: PageId, valid_tokens: u32, k: &[f32], v: &[f32]) {
     debug_assert_eq!(out.len(), 20 + (k.len() + v.len()) * 4);
-    out[0..4].copy_from_slice(&id.layer.to_le_bytes());
-    out[4..8].copy_from_slice(&id.block.to_le_bytes());
-    out[8..12].copy_from_slice(&valid_tokens.to_le_bytes());
-    out[12..16].copy_from_slice(&(k.len() as u32).to_le_bytes());
-    out[16..20].copy_from_slice(&(v.len() as u32).to_le_bytes());
+    write_page_head_words(&mut out[..20], id, valid_tokens, k.len(), v.len());
     let kn = k.len() * 4;
     copy_f32_le(&mut out[20..20 + kn], k);
     copy_f32_le(&mut out[20 + kn..], v);
@@ -171,6 +167,41 @@ fn write_page_body(out: &mut [u8], id: PageId, valid_tokens: u32, k: &[f32], v: 
 /// Stream bytes of one full page frame: 1 tag byte + the page body.
 pub fn page_frame_len(k_len: usize, v_len: usize) -> usize {
     21 + (k_len + v_len) * 4
+}
+
+/// The tag + 20-byte page-header prefix of a page frame (the zero-copy
+/// flush stages ONLY this; the payloads ship as separate descriptors).
+pub const PAGE_HEAD_BYTES: usize = 21;
+
+/// Serialize just the tag + page header (exactly [`PAGE_HEAD_BYTES`]
+/// bytes) — the header words are the shared body writer's, so the wire
+/// layout is identical.
+pub fn write_page_frame_head(
+    dst: &mut [u8],
+    id: PageId,
+    valid_tokens: u32,
+    k_len: usize,
+    v_len: usize,
+) {
+    debug_assert_eq!(dst.len(), PAGE_HEAD_BYTES);
+    dst[0] = 0x00;
+    write_page_head_words(&mut dst[1..], id, valid_tokens, k_len, v_len);
+}
+
+/// The 20-byte page body header words (everything but the payloads).
+fn write_page_head_words(
+    out: &mut [u8],
+    id: PageId,
+    valid_tokens: u32,
+    k_len: usize,
+    v_len: usize,
+) {
+    debug_assert_eq!(out.len(), 20);
+    out[0..4].copy_from_slice(&id.layer.to_le_bytes());
+    out[4..8].copy_from_slice(&id.block.to_le_bytes());
+    out[8..12].copy_from_slice(&valid_tokens.to_le_bytes());
+    out[12..16].copy_from_slice(&(k_len as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&(v_len as u32).to_le_bytes());
 }
 
 /// Serialize one page frame (tag + body) into `dst` (exactly
