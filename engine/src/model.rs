@@ -1287,24 +1287,49 @@ where
                     // Paged attention (p20): read the pool through the
                     // block table directly -- no k_contiguous/v_contiguous
                     // materialization (two full gathers per layer removed).
-                    // Flash-order online softmax + Gemma-2 softcapping.
-                    tempura_kernels::attention::CpuPagedAttention
-                        .forward_paged(
+                    // m=1 with no softcap/window (the plain contiguous arm
+                    // below) runs the bit-exact decode twin
+                    // (par_attention_decode_paged — same values, same op
+                    // order); everything else keeps the flash-order online
+                    // softmax + Gemma-2 softcapping of forward_paged
+                    // (tolerance-class vs the contiguous arm, pinned by
+                    // test_paged_forward_matches_contiguous).
+                    if seq_len == 1
+                        && cfg.attn_logit_softcapping.is_none()
+                        && cfg.layer_sliding_window(layer).is_none()
+                    {
+                        tempura_kernels::attention::par_attention_decode_paged(
                             &q,
                             paged.k_pages(cl),
                             paged.v_pages(cl),
                             paged.block_table(cl).as_slice(),
                             paged.block_size(),
                             &mut attn_out,
-                            seq_len,
                             kv_len,
                             n_heads,
                             n_kv_heads,
                             head_dim,
                             attn_scale,
-                            cfg.attn_logit_softcapping.unwrap_or(0.0),
-                        )
-                        .unwrap();
+                        );
+                    } else {
+                        tempura_kernels::attention::CpuPagedAttention
+                            .forward_paged(
+                                &q,
+                                paged.k_pages(cl),
+                                paged.v_pages(cl),
+                                paged.block_table(cl).as_slice(),
+                                paged.block_size(),
+                                &mut attn_out,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                attn_scale,
+                                cfg.attn_logit_softcapping.unwrap_or(0.0),
+                            )
+                            .unwrap();
+                    }
                 } else {
                     if tempura_kernels::kv_quant_sim::kv_sim_enabled() {
                         tempura_kernels::kv_quant_sim::kv_sim_roundtrip(&mut k, head_dim);

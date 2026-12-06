@@ -976,6 +976,59 @@ pub struct PagedSession {
     pub last_logits: Vec<f32>,
 }
 
+impl std::fmt::Debug for PagedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PagedSession")
+            .field("seq_len", &self.cache.seq_len)
+            .field("position", &self.position)
+            .field("seed", &self.seed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a transfer wire hands the receiving side: the contiguous
+/// [`SessionTransfer`] (PageAssembler arms) or the paged [`PagedSession`]
+/// (PagedPageAssembler arms — paged-resident decode consumes it directly,
+/// no `into_transfer` materialization; branch pd-paged-decode).
+pub enum HydratedSession {
+    Contiguous(SessionTransfer),
+    Paged(PagedSession),
+}
+
+impl HydratedSession {
+    pub fn last_logits(&self) -> &[f32] {
+        match self {
+            Self::Contiguous(t) => &t.last_logits,
+            Self::Paged(p) => &p.last_logits,
+        }
+    }
+
+    pub fn position(&self) -> usize {
+        match self {
+            Self::Contiguous(t) => t.position,
+            Self::Paged(p) => p.position,
+        }
+    }
+
+    /// Build the receiving side's inference session: contiguous transfer
+    /// → the contiguous cache; paged → the paged-resident session (the
+    /// quantized forward's paged arm reads the pool directly).
+    pub fn into_inference_session(
+        self,
+        config: &crate::config::ModelConfig,
+        trace_level: crate::trace::TraceLevel,
+    ) -> crate::session::InferenceSession {
+        match self {
+            Self::Contiguous(t) => {
+                crate::session::InferenceSession::from_transfer(t, config, trace_level)
+            }
+            Self::Paged(p) => {
+                crate::session::InferenceSession::from_paged_session(p, config, trace_level)
+            }
+        }
+    }
+}
+
 impl PagedSession {
     /// Materialize the paged cache into the contiguous transfer shape (the
     /// CPU decode worker consumes `SessionTransfer`).
