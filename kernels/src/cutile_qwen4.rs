@@ -559,6 +559,7 @@ mod tests {
         let x = up(&stream, &rand_vec(m * hc * h, 91));
         let w = up(&stream, &rand_vec(hc * h, 92));
         let src = up(&stream, &rand_vec(m * n_lo, 93));
+        let src_div = up(&stream, &rand_vec(m * lr, 98));
         // the combine's inject source is the merged down_inject row [m*n_lo]
         let inj = up(&stream, &rand_vec(m * n_lo, 94));
         let block = up(&stream, &rand_vec(m * h, 95));
@@ -589,11 +590,11 @@ mod tests {
         let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             eprintln!("[cap-probe] hc_norm (2nd launch of the site)");
             let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+            eprintln!("[cap-probe] lo_silu n_lo=lr (divisible stride)");
+            let lo2 = q.lo_silu(&stream, &src_div, m, lr, hc, lr).unwrap();
+            q.ret_arc(lo2);
             eprintln!("[cap-probe] lo_silu n_lo={n_lo} (row_stride fallback)");
             let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
-            eprintln!("[cap-probe] lo_silu n_lo=lr (divisible stride)");
-            let lo2 = q.lo_silu(&stream, &src, m, lr, hc, lr).unwrap();
-            q.ret_arc(lo2);
             eprintln!("[cap-probe] hc_mix");
             let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
             eprintln!("[cap-probe] all launched");
