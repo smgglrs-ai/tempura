@@ -583,7 +583,7 @@ mod tests {
 
         // capture the same chain on the SAME pooled buffers
         let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
-        stream.begin_capture(relaxed).expect("begin_capture");
+        unsafe { stream.begin_capture(relaxed) }.expect("begin_capture");
         let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
             let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
