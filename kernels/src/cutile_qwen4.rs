@@ -614,10 +614,9 @@ mod tests {
                             .sync_on(&stream)
                             .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))
                             .unwrap();
-                            let r = q
+                            let _ = q
                                 .hc_combine(&stream, t, &block, &inj, m, h, hc, n_lo, lr)
                                 .unwrap();
-                            let _ = down(&stream, &Arc::new(r));
                         }
                     }
                 }));
