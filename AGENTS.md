@@ -147,6 +147,19 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     `disaggregated.rs` (`PrefillWorker`/`DecodeWorker` traits +
     `SessionTransfer`), `net_transfer.rs` (p24 network KV transfer:
     page-granular SessionTransfer protocol, out-of-order `PageAssembler`,
+    ROUND 15 (2026-12-07, branch pd-zerocopy): the ship path serializes
+    pages straight from source memory — `TransferEndpoint::send_page`
+    takes borrowed payload slices (`send_transfer_pages`/
+    `send_paged_cache_pages` iterate a SessionTransfer / pool pages in
+    place, byte-identical to the owned-page path by the shared frame
+    writer; the server's prefill role ships directly from the transfer,
+    killing the per-request PagedKvCache staging + page-split clone
+    passes; `PagedPageAssembler::insert` no longer clones), and an
+    OPT-IN zero-copy multi-desc flush (`TEMPURA_NIXL_ZC=1`,
+    `NixlSender::zc_register`/`send_page_zc` — nixl pairs descs BY
+    INDEX, receiver unchanged, bit-exact-gated) is a measured NET LOSS
+    on nixl 1.3 (per-desc UCX puts; revisit with nixl ≥1.4
+    `NIXL_UCX_SGL_ENABLE` + stride descs),
     loopback endpoint — always compiled; PAGED path (2026-12-04):
     `paged_to_pages`/`PagedPageAssembler`/`PagedSessionReceiver` ship a
     PagedKvCache session's logical blocks and hydrate them into a fresh
