@@ -7920,3 +7920,156 @@ server).**
   a multi-sender/multi-flush arena; paged-resident decode (see (4));
   sender reconnect with seq-reset coordination (see (3)); the
   unattributable-corrupt-header edge (see (2)).
+
+**UPDATE 14 (2026-12-06, branch `network-disagg`, round 14: TRANSFER-PATH
+OPTIMIZATION, measurement-gated — UPDATE 12's ranked CPU-side bottlenecks
+1-3 attacked; every landed change is bit-exact-gated and re-measured on
+the round-12 bench harness. Worktree fishtank
+`~/.cache/tempura/gpu-remote/netdisagg-opt`; baseline re-run at the round
+tip 6c085f6 on the SAME day/host so the before/after is same-conditions
+(fishtank DRAM was faster this day than UPDATE 12's run: baseline e2e
+0.46-1.64 vs 0.48-1.49 GB/s — the deltas below are vs the same-day
+baseline, not vs UPDATE 12's table).**
+
+- **(1) LANDED — the bulk LE f32 codec (bottleneck 1, the receiver
+  parse).** `ShippedPage`/`SessionHeader` serialization and decode are
+  now ONE bulk byte copy on little-endian hosts
+  (`copy_f32_le`/`append_f32_le`/`decode_f32_le` in net_transfer):
+  `to_le_bytes`/`from_le_bytes` are the identity mapping of the
+  in-memory bytes on LE, so the copy is bit-identical to the
+  per-element codec BY CONSTRUCTION. Big-endian hosts AND Kani keep the
+  per-element index-loop arms (cfg-gated — the Kani-verifiable shape,
+  per the round-5 CBMC lessons); the round-14 note in the codec
+  documents this. `ShippedPage::write_bytes_into`/`wire_len` serialize
+  straight into a caller-provided buffer (no per-page temporary).
+  MEASURED (fishtank DRAM in-proc, before → after): framing
+  5.3-6.3 GB/s → 13.3-67.7 GB/s (memcpy class at small sizes; memcpy
+  baseline 19-20 GB/s); loopback-endpoint e2e (framing+channel+parse,
+  the codec ceiling) 2.8-4.0 → 3.4-6.4 GB/s; receiver observation lag
+  (the parse wall) 384.6 → 249.5 ms at 512 MiB, 83.4 → 64.2 ms at
+  128 MiB.
+- **(2) LANDED — persistent registered sender staging (bottleneck 2,
+  the ship-side passes + the per-flush registration).** The sender's
+  DRAM accumulation buffer IS the staging buffer: pages serialize
+  directly into one geometrically-grown registered buffer
+  (`SenderOut::Dram`/`DramStaging` in nixl_backend), NIXL registration
+  happens once per GROWTH (re-registered only after dropping the old
+  handle and resizing — a registered region must describe a live
+  allocation), and `flush` Writes straight out of it via an exact-size
+  `add_desc`. The round 1-13 shape allocated a fresh staging Vec and
+  REGISTERED it on every flush; the ship path is now ONE pass over the
+  KV bytes with zero per-flush allocation/registration. The buffer is
+  sender-LOCAL (only the REMOTE arena is double-buffered by the seq/ack
+  protocol — untouched); reuse is safe because `flush` waits for local
+  Write completion before returning. VRAM staging keeps the round-10
+  per-flush device-buffer shape (`SenderOut::Host` — the bytes must
+  cross H2D before the Write anyway). MEASURED: single-flush 1 MiB
+  2.51 → 0.73 ms; mean flush 512 MiB 190.5 → 164.9 ms; pipelined e2e
+  512 MiB 1.20 → 1.81 GB/s, 1 MiB 0.46 → 2.16 GB/s (4.7x).
+- **(3) LANDED — adaptive poll backoff (bottleneck 3, the fixed
+  per-flush overhead).** The sender's write-status and ack-word poll
+  loops used a fixed 2 ms sleep — the dominant fixed cost at small
+  flush sizes. Both now start at 50 µs and double up to the 2 ms
+  cadence. MEASURED with (2): 1 MiB flush 2.51 → 0.73 ms total
+  (write ~0.5 ms at 0.51-2.3 GB/s + overhead was ~1.5-2 ms, now
+  <0.3 ms).
+- **(4) THE BEFORE/AFTER TABLE (fishtank DRAM in-proc, ITERS=8, same
+  day; full logs in netdisagg-opt `r14-baseline-local.log` /
+  `r14-after1-local.log`).**
+
+  | MiB | e2e GB/s (before → after) | framing GB/s | mean flush ms | single-flush ms | rx lag ms |
+  |---|---|---|---|---|---|
+  | 1 | 0.46 → **2.16** | 5.32 → 67.74 | 2.07 → 0.45 | 2.51 → 0.73 | 0.97 → 0.48 |
+  | 8 | 1.47 → **2.44** | 6.02 → 37.99 | 3.93 → 2.71 | 5.43 → 4.74 | 6.86 → 4.05 |
+  | 32 | 1.58 → **2.03** | 6.28 → 17.66 | 12.37 → 11.00 | 14.44 → 15.66 | 22.03 → 16.65 |
+  | 128 | 1.64 → **2.07** | 6.25 → 17.53 | 46.19 → 42.65 | 54.07 → 57.92 | 83.44 → 64.17 |
+  | 512 | 1.20 → **1.81** | 3.37 → 13.34 | 190.48 → 164.88 | 224.92 → 205.59 | 384.64 → 249.52 |
+
+  Honest notes: the flush column (the UCX Write itself) barely moved
+  (2.7-2.9 → 3.0-3.3 GB/s) — the Write was never the CPU-side problem;
+  every landed win is in framing/staging/parse/fixed-overhead, exactly
+  where UPDATE 12 pointed. Cross-host (laptop→fishtank over wifi):
+  e2e 0.06/0.13/0.12/0.12/0.12 → 0.06/0.13/0.13/0.13/0.14 GB/s and the
+  fishtank rx clocked 0.11-0.12 GB/s average — WIRE-bound, the CPU-side
+  wins invisible behind the wifi hop, as UPDATE 12 predicted (the
+  laptop's framing column did jump to 8-15 GB/s). Serving-level (gemma,
+  pd-bench-ttft, 3 reps): the 353-real-token prompt's SHIP-SIDE PD
+  overhead (prefill_route − mono) dropped from UPDATE 12's +20-150 ms
+  to +18-32 ms ≈ 1.2-1.9 ms/MiB (was 2-8); 90-token arm stays a WASH
+  (±20 ms); the 1399-token arm remains unresolvable under 60 s of
+  prefill compute; tg after hydration identical (unchanged). VRAM arms
+  (pd-bench.sh vram, CUDA prefixes; CROSS-DAY comparison vs UPDATE 12's
+  table — no same-day vram baseline was taken, and the 512 MiB
+  DRAM→VRAM arm that failed in UPDATE 12 ran clean this time, so treat
+  these as direction, not same-conditions deltas): VRAM-staged→DRAM e2e
+  0.21/0.62/0.71/0.73/0.60 → 0.74/0.88/0.85/0.85/0.74; DRAM→VRAM (D2H
+  parse hop) 0.27/0.66/0.79/0.83/FAIL → 0.81/0.87/0.97/0.89/0.89;
+  VRAM→VRAM 0.20/0.37/0.54/0.55/0.55 → 0.66/0.69/0.71/0.71/0.61 — the
+  codec fix lifts every arm (the vram-arena receiver's D2H parse hop
+  and the loopback codec ceiling are the same decode).
+- **(5) VERIFICATION + AN INCIDENT, RECORDED HONESTLY.**
+  - RULE VIOLATION first: this session ran `cargo kani` on the LAPTOP
+    (twice concurrently — both CBMC runs were OOM-killed; then solo —
+    CBMC OOM'd at ~2.5k unwind iterations). The memory rule (all
+    Kani/CBMC on fishtank) was violated; the local logs/worktree were
+    deleted and EVERY verification run in this round's record since is
+    fishtank-only (netdisagg-opt).
+  - The laptop run surfaced `page_roundtrip_arbitrary` "failing" —
+    ROOT-CAUSED as PRE-EXISTING, not a round-14 regression: the harness
+    has been in kani.yml's SKIP table since UPDATE 4/5 ("NOT VERIFIED
+    both regimes … without the attribute CBMC segfaults (139) in
+    unbounded unwinding (from_bytes' symbolic-length collect loops)").
+    Reproduced on FISHTANK, same invocation, on BOTH the parent commit
+    6c085f6 and the round-14 tip: identical failure (CBMC status 139
+    at the 4096 unwind cap, both grind the same to_bytes unwinding).
+    The harness was never in the verified set; the codec-relevant
+    harnesses that ARE green stayed green on fishtank with the new
+    codec: `header_roundtrip_arbitrary` plus all four sizing harnesses
+    (`stream_bytes_sizes_valid_shapes_from_below`,
+    `stream_bytes_monotone_in_seq_len`,
+    `arena_bytes_honors_double_buffer_layout`,
+    `sizing_arithmetic_never_panics_on_any_input`) — 5/5 SUCCESSFUL.
+    The codec roundtrip property itself is pinned by the proptest/unit
+    battery (roundtrip tests over random payloads) + the bit-exact
+    gates below.
+  - GATES (fishtank netdisagg-opt): engine nixl tests 303/303
+    (incl. real UCX posix + multiflush roundtrips), server nixl 80/80;
+    pd-network-equivalence PASS; pd-network-multiflush PASS;
+    pd-quality gemma-3-1b 16 chunks — mono nll 14543.710230 (bits
+    40cc67dae8d42ab0, IDENTICAL to the recorded value), ALL FOUR arms
+    BIT-EXACT, 0 NaN; pd-quality qwen3-0.6B (16 chunks, the script
+    default this run) — mono nll 13164.684137 (bits 40c9b65791d082cf),
+    ALL FOUR arms BIT-EXACT, 0 NaN; pd-server-equivalence PASS (all
+    five parity checks); pd-timeout-regression PASS; pd-vram-transfer
+    PASS (all directions byte-exact) and pd-server-equivalence-vram
+    PASS — after fixing a round-14 compile break these two gates hit
+    (the StagingBuffer rewrite dropped its `Debug` impl, required by
+    nixl-sys' `MemoryRegion` supertrait; commit 7aabc55).
+- **(6) POST-ROUND BOTTLENECK RANKING (re-measured).**
+  1. DRAM-pass STRUCTURE, not the codec: e2e now 1.8-2.4 GB/s against
+     a 19-20 GB/s memcpy — the pipeline still makes ~5 full passes over
+     the bytes per flush end-to-end (sender staging write, UCX Write
+     read+write, receiver parse read+write, plus the coordinator's
+     to_transfer up-convert + paged_to_pages intermediate Vec on the
+     serving path). The codec is no longer the floor. Levers, in
+     measured-cost order: serialize directly from `PagedKvCache` into
+     the staging buffer (kills paged_to_pages' intermediate
+     Vec<ShippedPage>), zero-copy registration of the serving KV pool
+     (the round-10 follow-up), lazy/deferred byte→f32 decode fused
+     into the assembler's final buffers (decode-then-copy → one pass;
+     the PagedPageAssembler also CLONES each accepted page today).
+  2. VRAM crossings (cuda_cpy ~0.9 GB/s flush-class) — untouched this
+     round; the VRAM-staged sender arm still pays per-flush H2D +
+     device-buffer allocation (kept deliberately: the bytes must cross
+     anyway).
+  3. The wire cross-host (wifi 0.11 GB/s) — everything above stays
+     invisible behind it.
+- **(7) OPEN after this round:** the pass-structure levers in (6);
+  a multi-sender/multi-flush arena; paged-resident decode; sender
+  reconnect with seq-reset coordination; the unattributable-
+  corrupt-header edge. NOT attempted (recorded washes/deferrals): the
+  receiver lazy-materialization refactor (the bench's rx-lag column —
+  its measurable target — is already halved by the codec fix; the
+  assembler-side copies live on the serving path where UPDATE 12
+  measured decode-side ≈ 0), and the server hydrator's 5 ms poll
+  cadence (same reason).

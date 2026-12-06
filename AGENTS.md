@@ -173,6 +173,13 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     TEMPURA_NIXL_ARENA_MB still pins outright; `KvCache::to_transfer`
     up-converts
     f16/compressed storage losslessly — the GGUF serving path is f16 KV.
+    FAST PATH (round 14): the wire codec is ONE bulk byte copy on LE
+    hosts (bit-identical to the per-element LE codec by construction;
+    index-loop arms kept for BE + Kani), and the DRAM sender accumulates
+    the framed stream DIRECTLY inside one geometrically-grown registered
+    staging buffer (registration once per growth, not per flush; the
+    sender poll loops back off adaptively from 50 µs) — e2e DRAM
+    transfer 0.5-1.6 → 1.8-2.4 GB/s, 1 MiB flush 2.5 → 0.7 ms.
     VRAM PATH (round 10, feature `nixl-vram` = nixl + cuda-core):
     `VramBuffer` (a cuda-core DeviceBuffer registered as MemType::Vram)
     + `NixlSender::new_with_staging(.., StagingMem::Vram)` — the sender
