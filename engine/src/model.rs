@@ -14670,6 +14670,11 @@ mod tests {
         cfg.intermediate_size = 1152;
         cfg.n_experts = 4;
         cfg.n_experts_used = 2;
+        // hc_attn_up's k = the low rank: the graph's f32 route needs
+        // k_pad % 128 (the coalesced GEMV's block size)
+        if let Some(q) = cfg.qwen4.as_mut() {
+            q.hc_low_rank = 128;
+        }
         if let Some(ple) = cfg.qwen4.as_mut().map(|q| q.ple.as_mut()) {
             if let Some(ple) = ple {
                 ple.head_dim = 64; // n_heads * head_dim == h

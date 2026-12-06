@@ -28653,6 +28653,14 @@ impl CutileGpuModel {
                 return false;
             }
         }
+        // Every f32 weight must take the coalesced-GEMV m=1 route
+        // (k_pad a multiple of 128): the tiled GEMM's zeros+sync_on
+        // execution lock is capture-illegal.
+        for dw in self.device_weights.values() {
+            if dw.k_pad % 128 != 0 {
+                return false;
+            }
+        }
         true
     }
 
