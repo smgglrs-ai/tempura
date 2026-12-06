@@ -72,6 +72,13 @@ pub struct PplOptions {
     /// all. The corpus prefix is used first, so a chunk subset compares
     /// clean against `llama-perplexity --chunks N` on the same file.
     pub max_chunks: Option<usize>,
+    /// Skip this many corpus chunks first (bench knob
+    /// TEMPURA_PPL_OFFSET): the chunk set becomes
+    /// [offset, offset+max_chunks) -- the SAME estimator as one long
+    /// run (chunks are independent sessions), used to split a gate
+    /// across processes when a device-side retention issue caps the
+    /// per-process chunk count.
+    pub chunk_offset: usize,
     /// BOS token id substituted at position 0 of EVERY chunk (llama.cpp
     /// replaces the chunk-start token with BOS when the vocab has add_bos).
     pub bos: Option<u32>,
@@ -88,6 +95,7 @@ impl Default for PplOptions {
         PplOptions {
             n_ctx: 512,
             max_chunks: None,
+            chunk_offset: 0,
             bos: None,
             progress: false,
             collect_logprobs: false,
@@ -132,12 +140,13 @@ pub fn perplexity(
         .ok()
         .and_then(|s| s.parse::<usize>().ok());
 
-    for i in 0..n_chunk {
+    let i0 = opts.chunk_offset;
+    for i in i0..i0 + n_chunk {
         if opts.progress {
             eprintln!(
                 "  [ppl] chunk {}/{} (nll/count so far: {:.4}/{})",
                 i + 1,
-                n_chunk,
+                i0 + n_chunk,
                 nll,
                 count
             );
@@ -307,12 +316,13 @@ fn perplexity_pooled_inner(
     let m2 = std::env::var("TEMPURA_PPL_M2").as_deref() == Ok("1");
     let mut logprobs = Vec::new();
 
-    for i in 0..n_chunk {
+    let i0 = opts.chunk_offset;
+    for i in i0..i0 + n_chunk {
         if opts.progress {
             eprintln!(
                 "  [ppl] chunk {}/{} (nll/count so far: {:.4}/{})",
                 i + 1,
-                n_chunk,
+                i0 + n_chunk,
                 nll,
                 count
             );

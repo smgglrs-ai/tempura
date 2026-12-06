@@ -243,6 +243,7 @@ fn main() {
     let opts = PplOptions {
         n_ctx,
         max_chunks,
+        chunk_offset: env_i64("TEMPURA_PPL_OFFSET", 0).max(0) as usize,
         bos,
         progress: true,
         collect_logprobs: std::env::var("TEMPURA_PPL_DUMP_LOGPROBS").is_ok(),
