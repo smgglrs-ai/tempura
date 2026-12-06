@@ -467,9 +467,12 @@ impl CutileQsa {
         if q.size() < n || kv_dim % hd != 0 || n_heads % n_kv_heads != 0 || cells.size() < n_cells {
             return Err(KernelError::DimensionMismatch { expected: n, got: q.size() });
         }
-        // ~24 cells per program: enough CTAs to fill the SMs without
-        // exploding the combine's partials traffic.
-        let splits = n_cells.div_ceil(24).clamp(1, 128);
+        // FIXED split count: the partials sizes (and therefore the
+        // pooled buffers) must be step-invariant -- an n_cells-derived
+        // count grows a NEW buffer size every step (a synced alloc +
+        // full pipeline drain per layer, the measured 4ms regression).
+        // 64 splits: ~24 cells/program at the 2051-cell selection max.
+        let splits = 64usize;
         let out = self.take_buf(stream, n)?;
         let pacc = self.take_buf(stream, n_heads * splits * hd)?;
         let pm = self.take_buf(stream, n_heads * splits)?;
