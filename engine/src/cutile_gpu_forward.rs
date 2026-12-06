@@ -11499,7 +11499,7 @@ impl CutileGpuModel {
                     vec![1],
                 )
             };
-            let r = tempura_kernels::cutile_matmul::CutileMatmul::gemv_coalesced_into_sited(
+            let r = tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
                 stream,
                 &a,
                 &dw.tensor,
@@ -26292,7 +26292,7 @@ impl CutileGpuModel {
                         vec![1],
                     )
                 };
-                tempura_kernels::cutile_matmul::CutileMatmul::gemv_coalesced_into_sited(
+                tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
                     stream,
                     &a2,
                     &dw.tensor,
