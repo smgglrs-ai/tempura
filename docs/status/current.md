@@ -9107,7 +9107,13 @@ merge-message numbers are the pre-sync baseline references; the
 correct merged-tip references are 14548.260667 (gemma-3-1b) and
 6270.444003 (qwen3-0.6B, bits 40b87e71aa2b214d — also shifted from
 the pre-sync 6275.110261 by the same main-side loader/vec_dot
-changes).**
+changes). Direction split: gemma ppl +0.11% (its Q4_K_M mix contains
+Q5_K tensors, both loader routing and the vec_dot fix apply), qwen3
+-0.23% (pure Q8_0, whole model re-routed through the typed kernels —
+the fix IMPROVES it). Note: main's own gates for these rounds were
+qwen4/Llama-focused; the gemma/qwen3 baseline movement is inherited
+from main, not re-gated there — a main-side question independent of
+this merge.**
 
 **UPDATE 14 (2026-12-06, branch `network-disagg`, round 14: TRANSFER-PATH
 OPTIMIZATION, measurement-gated — UPDATE 12's ranked CPU-side bottlenecks
