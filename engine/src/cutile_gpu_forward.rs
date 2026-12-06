@@ -28007,6 +28007,9 @@ impl CutileGpuModel {
         } else {
             None
         };
+        if tempura_kernels::q4_capture_active() {
+            eprintln!("[q4-graph] moe_ffn layer {layer}: routed={}", routed.is_some());
+        }
         match routed {
             Some(slots_dev) => {
                 // On-device combine in ASCENDING-EXPERT order (the host
