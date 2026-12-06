@@ -440,7 +440,7 @@ fn sim_gemm(
 
     let weights = converted_weights(b_quantized, n, k, q6k, mode);
 
-    let mut act_scratch: Vec<f32> = Vec::new();
+    let mut act_scratch: Vec<f32>;
     let a_used: &[f32] = if mode & FP8_SIM_ACT != 0 {
         let ftz = mode & FP8_SIM_FTZ != 0;
         act_scratch = a.to_vec();
