@@ -9081,7 +9081,7 @@ server).**
 
 **MERGE CLOSE-OUT (2026-12-06): network-disagg MERGED TO MAIN at
 a115da8 (--no-ff), gated by the r15 full battery at tip 43b1a1c —
-15/15 PASS (workspace, engine nixl + nixl-vram, server nixl batteries;
+13/13 PASS (workspace, engine nixl + nixl-vram, server nixl batteries;
 pd-network/multiflush/server/server-vram/timeout-regression/
 vram-transfer; pd-quality gemma-3-1b nll 14543.710230 + qwen3-0.6B nll
 6275.110261, bit-exact all arms; run-verus 1407/0). The pre-merge sync
