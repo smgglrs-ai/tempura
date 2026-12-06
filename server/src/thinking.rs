@@ -45,13 +45,11 @@ impl ThinkingStreamFilter {
                 let content = std::mem::take(&mut self.buffer);
                 Delta::Content(strip_specials(&content))
             } else {
-                // Hold back a tail that could be the start of the boundary
-                // tag split across chunks, clamped to a char boundary.
-                let holdback = THINK_END_LEN.saturating_sub(1).min(self.buffer.len());
-                let mut emit_to = self.buffer.len() - holdback;
-                while emit_to > 0 && !self.buffer.is_char_boundary(emit_to) {
-                    emit_to -= 1;
-                }
+                // Hold back only a tail that could still grow into the
+                // boundary tag (its proper prefix), clamped to a char
+                // boundary.
+                let holdback = boundary_prefix_len(&self.buffer);
+                let emit_to = self.buffer.len() - holdback;
                 let reasoning = self.buffer[..emit_to].to_string();
                 self.buffer.drain(..emit_to);
                 Delta::Reasoning(reasoning)
@@ -79,6 +77,20 @@ impl ThinkingStreamFilter {
 /// dropped (the EOS token reaches the chat layer when specials are kept).
 fn strip_specials(text: &str) -> String {
     text.replace(IM_END, "")
+}
+
+/// Length of the longest suffix of `tail` that is a proper prefix of the
+/// think-end tag (the bytes that must be held back because a later chunk
+/// could complete them into the boundary).
+fn boundary_prefix_len(tail: &str) -> usize {
+    let n = tail.len();
+    let max = THINK_END_LEN - 1;
+    for l in (1..=max.min(n)).rev() {
+        if tail.is_char_boundary(n - l) && THINK_END.starts_with(&tail[n - l..]) {
+            return l;
+        }
+    }
+    0
 }
 
 /// Non-streaming split of a full completion (decoded with specials kept)
@@ -133,16 +145,21 @@ mod tests {
     #[test]
     fn filter_never_closes() {
         let mut f = ThinkingStreamFilter::new(true);
-        f.feed("only reasoning");
-        assert_eq!(f.finish(), Delta::Reasoning("only reasoning".into()));
+        assert_eq!(
+            f.feed("only reasoning"),
+            Delta::Reasoning("only reasoning".into())
+        );
+        assert_eq!(f.finish(), Delta::Reasoning(String::new()));
     }
 
     #[test]
     fn filter_holdback_never_splits_char() {
         let mut f = ThinkingStreamFilter::new(true);
-        // 'é' is 2 bytes; the holdback must not cut it mid-char
-        assert_eq!(f.feed("café"), Delta::Reasoning("caf".into()));
-        assert_eq!(f.feed("é"), Delta::Reasoning("é".into()));
+        // 'é' is 2 bytes and no prefix of the boundary tag: emitted whole
+        assert_eq!(f.feed("café"), Delta::Reasoning("café".into()));
+        // a lone '<' could grow into the tag: held back, not emitted
+        assert_eq!(f.feed("abc<"), Delta::Reasoning("abc".into()));
+        assert_eq!(f.finish(), Delta::Reasoning("<".into()));
     }
 
     #[test]
