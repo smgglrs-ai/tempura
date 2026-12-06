@@ -568,12 +568,14 @@ mod tests {
         let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
         let mixed = q.hc_mix(&stream, &xn, &lo, m, h, hc).unwrap();
         let res_eager = {
-            let mut v = rand_vec(m * hc * h, 96);
-            let t = up(&stream, &v);
+            let t = api::copy_host_vec_to_device(&Arc::new(rand_vec(m * hc * h, 96)))
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
             let r = q
                 .hc_combine(&stream, t, &block, &inj, m, h, hc, n_lo, lr)
                 .unwrap();
-            down(&stream, &r)
+            down(&stream, &Arc::new(r))
         };
         q.ret_arc(xn);
         q.ret_arc(lo);
