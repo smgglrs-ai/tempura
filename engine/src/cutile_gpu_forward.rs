@@ -27234,8 +27234,12 @@ impl CutileGpuModel {
             SLOT_Q4_GDN_OUT,
         );
         // x_dev/z_dev and the pooled norm_z buffer are consumed by the
-        // launches above -- return them to the pools.
-        rs.q.ret_arc(nz_arc);
+        // launches above -- return them to the pools. NOTE: nz came from
+        // the DELTANET pool (norm_z_sig) -- returning it to rs.q slowly
+        // DRAINED the dn pool's 4096 stack (one synced alloc + pipeline
+        // drain per GDN layer per step, found via TEMPURA_GDN_BUF_DEBUG
+        // under nsys: 613 syncs/step).
+        rs.dn.ret_arc(nz_arc);
         rs.q.ret_arc(x_dev);
         if let Some(z) = z_dev_opt {
             rs.q.ret_arc(z);
