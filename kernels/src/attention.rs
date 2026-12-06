@@ -1191,6 +1191,139 @@ pub fn par_attention_decode(
     });
 }
 
+/// Paged twin of [`decode_one_head`]: the SAME arithmetic in the SAME order
+/// (vec_dot_f32 per row, fold max, vec_soft_max_f32_inplace, inv_sum scale,
+/// axpy per row), with each K/V row resolved through the block table via
+/// [`paged_row_offset`] instead of the contiguous
+/// `(kv_s * num_kv_heads + kv_h) * head_dim`. Bit-exact vs the contiguous
+/// kernel by construction: the addressed values and the op sequence are
+/// identical, only the address computation differs.
+#[cfg(feature = "cpu")]
+#[inline(always)]
+fn decode_one_head_paged(
+    q_head: &[f32],
+    k_pages: &[f32],
+    v_pages: &[f32],
+    block_table: &[u32],
+    block_size: usize,
+    out_head: &mut [f32],
+    scores: &mut [f32],
+    kv_len: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    kv_h: usize,
+) {
+    let stride = num_kv_heads * head_dim;
+    for kv_s in 0..kv_len {
+        let k_offset =
+            paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
+        scores[kv_s] =
+            crate::ggml::vec_llama::vec_dot_f32(q_head, &k_pages[k_offset..k_offset + head_dim])
+                * scale;
+    }
+
+    let max_score = scores[..kv_len].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let sum =
+        crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
+    let inv_sum = (1.0 / sum) as f32;
+    for s in &mut scores[..kv_len] {
+        *s *= inv_sum;
+    }
+
+    for d in out_head.iter_mut() {
+        *d = 0.0;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    for (kv_s, &score) in scores[..kv_len].iter().enumerate() {
+        let v_offset =
+            paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
+        let v_row = &v_pages[v_offset..v_offset + head_dim];
+        if use_avx2 {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                axpy_avx2(out_head, v_row, score);
+            }
+        } else {
+            for d in 0..head_dim {
+                out_head[d] += score * v_row[d];
+            }
+        }
+    }
+}
+
+/// Paged twin of [`par_attention_decode`] (kv_start is always 0 here: the
+/// engine's paged arm is the full-context decode shape). Reads the K/V pool
+/// through the block table directly — no k_contiguous/v_contiguous
+/// materialization — and is bit-exact vs the contiguous kernel by
+/// construction (see [`decode_one_head_paged`]).
+#[cfg(feature = "cpu")]
+#[allow(clippy::too_many_arguments)]
+pub fn par_attention_decode_paged(
+    q: &[f32],
+    k_pages: &[f32],
+    v_pages: &[f32],
+    block_table: &[u32],
+    block_size: usize,
+    output: &mut [f32],
+    kv_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) {
+    let heads_per_group = num_heads / num_kv_heads;
+    if kv_len < 64 || num_heads <= 1 {
+        let mut scores = vec![0.0f32; kv_len];
+        for h in 0..num_heads {
+            let kv_h = h / heads_per_group;
+            let q_head = &q[h * head_dim..(h + 1) * head_dim];
+            let out_head = &mut output[h * head_dim..(h + 1) * head_dim];
+            decode_one_head_paged(
+                q_head, k_pages, v_pages, block_table, block_size, out_head, &mut scores,
+                kv_len, num_kv_heads, head_dim, scale, kv_h,
+            );
+        }
+        return;
+    }
+
+    let mut scores_buf = vec![0.0f32; num_heads * kv_len];
+    let q_ptr = q.as_ptr();
+    let k_ptr = k_pages.as_ptr();
+    let v_ptr = v_pages.as_ptr();
+    let bt_ptr = block_table.as_ptr();
+    let bt_len = block_table.len();
+    let k_len = k_pages.len();
+    let v_len = v_pages.len();
+    let out_ptr = output.as_mut_ptr();
+    let scores_ptr = scores_buf.as_mut_ptr();
+    crate::inference_pool::par_run(num_heads, move |start, end| {
+        for h in start..end {
+            let kv_h = h / heads_per_group;
+            let q_head =
+                unsafe { std::slice::from_raw_parts(q_ptr.add(h * head_dim), head_dim) };
+            let k_sl = unsafe { std::slice::from_raw_parts(k_ptr, k_len) };
+            let v_sl = unsafe { std::slice::from_raw_parts(v_ptr, v_len) };
+            let bt = unsafe { std::slice::from_raw_parts(bt_ptr, bt_len) };
+            let out_head = unsafe {
+                std::slice::from_raw_parts_mut(out_ptr.add(h * head_dim), head_dim)
+            };
+            let sc = unsafe {
+                std::slice::from_raw_parts_mut(scores_ptr.add(h * kv_len), kv_len)
+            };
+            decode_one_head_paged(
+                q_head, k_sl, v_sl, bt, block_size, out_head, sc, kv_len, num_kv_heads,
+                head_dim, scale, kv_h,
+            );
+        }
+    });
+}
+
 /// Process a range of (head, position) work items for prefill attention.
 /// `item_start..item_end` indexes into `num_heads * seq_len` items where
 /// item = head * seq_len + position. Uses pre-allocated `scores` buffer.
@@ -2505,11 +2638,113 @@ mod kani_proofs {
         let q_base = ((b * sl + s) * nh + h) * hd;
         assert!(q_base + d < q_len);
     }
+
+    /// Paged decode (branch pd-paged-decode): for EVERY kv_s < kv_len and
+    /// kv_h < num_kv_heads, the block-table-resolved row offset stays in
+    /// the pool when the table entries are valid page ids. This is the
+    /// classic OOB risk of a gather read — bounded proof here, the runtime
+    /// slices panic loudly if the engine ever passes a stale table.
+    #[kani::proof]
+    fn paged_decode_row_offset_in_bounds() {
+        let kv_len: usize = kani::any();
+        let num_kv_heads: usize = kani::any();
+        let head_dim: usize = kani::any();
+        let block_size: usize = kani::any();
+        let total_pages: usize = kani::any();
+
+        kani::assume(kv_len >= 1 && kv_len <= 8);
+        kani::assume(num_kv_heads >= 1 && num_kv_heads <= 4);
+        kani::assume(head_dim >= 1 && head_dim <= 4);
+        kani::assume(block_size >= 1 && block_size <= 4);
+        kani::assume(total_pages >= 1 && total_pages <= 4);
+
+        let stride = num_kv_heads * head_dim;
+        let num_blocks = kv_len.div_ceil(block_size);
+        let pool_len = total_pages * block_size * stride;
+
+        // a valid block table: num_blocks entries, each a page id in range
+        let table: Vec<u32> = (0..num_blocks)
+            .map(|i| {
+                let p: u32 = kani::any();
+                kani::assume((p as usize) < total_pages);
+                let _ = i;
+                p
+            })
+            .collect();
+
+        let kv_s: usize = kani::any();
+        let kv_h: usize = kani::any();
+        kani::assume(kv_s < kv_len);
+        kani::assume(kv_h < num_kv_heads);
+
+        let off = paged_row_offset(&table, block_size, stride, kv_s, kv_h, head_dim);
+        assert!(off + head_dim <= pool_len);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_par_attention_decode_paged_bitexact_vs_contiguous() {
+        // The paged decode twin must be BITWISE-identical to the contiguous
+        // decode kernel on the same values — identity AND shuffled page
+        // maps (identity tables cannot catch index-mapping bugs). This is
+        // the bit-exactness contract the paged-resident PD decode path
+        // relies on (branch pd-paged-decode).
+        let (num_heads, num_kv_heads, head_dim) = (4usize, 2usize, 8usize);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        for &(kv_len, block_size) in
+            &[(37usize, 8usize), (64usize, 16usize), (33usize, 4usize), (5usize, 4usize)]
+        {
+            let stride = num_kv_heads * head_dim;
+            let mut s = 0x9E37_79B9u32;
+            let mut nxt = || {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 8) & 0xFFFF) as f32 / 65535.0 - 0.5
+            };
+            let q: Vec<f32> = (0..num_heads * head_dim).map(|_| nxt()).collect();
+            let k: Vec<f32> = (0..kv_len * stride).map(|_| nxt()).collect();
+            let v: Vec<f32> = (0..kv_len * stride).map(|_| nxt()).collect();
+
+            let mut contig = vec![0.0f32; num_heads * head_dim];
+            par_attention_decode(
+                &q, &k, &v, &mut contig, 0, kv_len, num_heads, num_kv_heads, head_dim,
+                scale,
+            );
+
+            let num_blocks = kv_len.div_ceil(block_size);
+            let pool_rows = num_blocks * block_size;
+            let scatter = |contig: &[f32], table: &[u32]| -> Vec<f32> {
+                let mut pool = vec![0.0f32; pool_rows * stride];
+                for tok in 0..kv_len {
+                    let page = table[tok / block_size] as usize;
+                    let dst = (page * block_size + tok % block_size) * stride;
+                    pool[dst..dst + stride].copy_from_slice(
+                        &contig[tok * stride..(tok + 1) * stride],
+                    );
+                }
+                pool
+            };
+
+            for table in [
+                (0..num_blocks as u32).collect::<Vec<u32>>(),
+                (0..num_blocks).map(|i| ((i + 1) % num_blocks) as u32).collect::<Vec<u32>>(),
+            ] {
+                let mut paged = vec![0.0f32; num_heads * head_dim];
+                par_attention_decode_paged(
+                    &q, &scatter(&k, &table), &scatter(&v, &table), &table, block_size,
+                    &mut paged, kv_len, num_heads, num_kv_heads, head_dim, scale,
+                );
+                for (i, (a, b)) in paged.iter().zip(&contig).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(),
+                        "kv={kv_len} bs={block_size} table={table:?} elem {i}: {a} vs {b}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_paged_attention_identity_and_shuffled_match_flash() {
