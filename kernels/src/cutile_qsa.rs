@@ -295,6 +295,22 @@ impl CutileQsa {
             self.put_buf(t.size(), t);
         }
     }
+    
+    /// Push `extra` fresh buffers for EVERY size class currently in the
+    /// pool (the CUDA-graph capture pass holds some buffers the eager
+    /// ret discipline returns -- a mid-capture take miss is a synced
+    /// alloc, which is capture-illegal). Called before begin_capture.
+    pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
+        let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
+        for n in keys {
+            for _ in 0..extra {
+                let t = api::zeros::<f32>(&[n])
+                    .sync_on(stream)
+                    .expect("CutileQsa::deepen_pool: alloc failed");
+                self.put_buf(n, t);
+            }
+        }
+    }
 
     /// Per-head RMSNorm from a strided source. `src` is flat;
     /// `src_stride` is in [hd] blocks between consecutive heads (2 for

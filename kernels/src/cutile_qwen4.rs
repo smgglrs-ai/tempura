@@ -494,7 +494,23 @@ impl CutileQwen4 {
             self.ret(t);
         }
     }
-}
+
+    
+    /// Push `extra` fresh buffers for EVERY size class currently in the
+    /// pool (the CUDA-graph capture pass holds some buffers the eager
+    /// ret discipline returns -- a mid-capture take miss is a synced
+    /// alloc, which is capture-illegal). Called before begin_capture.
+    pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
+        let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
+        for n in keys {
+            for _ in 0..extra {
+                let t = api::zeros::<f32>(&[n])
+                    .sync_on(stream)
+                    .expect("CutileQwen4::deepen_pool: alloc failed");
+                self.put_buf(n, t);
+            }
+        }
+    }}
 
 // ---------------------------------------------------------------------------
 // Probes (the standing rule: random data vs the CPU reference in
