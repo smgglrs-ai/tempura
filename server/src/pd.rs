@@ -666,7 +666,7 @@ async fn hydrate_session(
     // the worker — it gets the same derived budget as the waiter, plus a
     // small grace so the WAITER's clean timeout error (naming the knob)
     // always wins the race instead of a raw socket read error
-    let trigger = tokio::task::spawn_blocking(move || {
+    let mut trigger = tokio::task::spawn_blocking(move || {
         http_post_json(
             peer,
             "/tempura/v1/pd/prefill",
@@ -674,16 +674,40 @@ async fn hydrate_session(
             budget + Duration::from_secs(5),
         )
     });
-    if let Err(e) = trigger
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
-    {
-        pd.waiters.lock().unwrap().remove(&session_id);
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
-    }
 
     let n_tokens = token_ids.len();
-    match tokio::time::timeout(budget, rx).await {
+    // The budget bounds the WHOLE handoff (trigger + hydration): race the
+    // trigger against the deadline — a hung worker must surface the
+    // clean waiter-timeout error at the budget, not a raw read error at
+    // budget+grace. A trigger that finishes in time still leaves the
+    // REMAINING budget for the hydrator to deliver.
+    let deadline = tokio::time::Instant::now() + budget;
+    tokio::pin!(rx);
+    let trigger_done = tokio::select! {
+        res = &mut trigger => Some(res),
+        _ = tokio::time::sleep_until(deadline) => None,
+    };
+    if let Some(res) = trigger_done {
+        if let Err(e) = res
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?
+        {
+            pd.waiters.lock().unwrap().remove(&session_id);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+        }
+    } else {
+        pd.waiters.lock().unwrap().remove(&session_id);
+        return Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            format!(
+                "hydration timed out after {budget:?} (the prefill worker did not \
+                 finish shipping KV for a {n_tokens}-token prompt): raise \
+                 --pd-hydration-timeout if the prefill worker is slower than the \
+                 derived budget assumes"
+            ),
+        ));
+    }
+
+    match tokio::time::timeout_at(deadline, &mut rx).await {
         Ok(Ok(Ok(t))) => Ok(t),
         Ok(Ok(Err(e))) => {
             pd.waiters.lock().unwrap().remove(&session_id);
@@ -1520,6 +1544,71 @@ mod tests {
         for rx in rxs {
             assert!(rx.blocking_recv().unwrap().is_err());
         }
+        assert!(pd.waiters.lock().unwrap().is_empty());
+    }
+
+    /// The waiter-timeout path (a prefill worker that never finishes):
+    /// a BLACKHOLE worker accepts the trigger and never answers — the
+    /// request passes the transfer-floor fast check (small prompt), then
+    /// the waiter fires at the pinned budget with the clean message
+    /// naming --pd-hydration-timeout.
+    #[tokio::test]
+    async fn hydration_waiter_timeout_names_the_knob() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // hold every accepted connection open (never respond)
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((_c, _)) = listener.accept() {
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+            }
+        });
+
+        let pd = demo_pd(Some(Duration::from_millis(300)));
+        pd.hydrator_alive.store(true, Ordering::Relaxed);
+        // rebuild with the blackhole as the prefill peer
+        let (config, model) = build_model();
+        let pd = Arc::new(PdCoordinator::new(
+            PdRole::Decode,
+            addr,
+            "127.0.0.1:2".parse().unwrap(),
+            Arc::new(model),
+            config,
+            Some(Duration::from_millis(300)),
+            false,
+        ));
+        pd.hydrator_alive.store(true, Ordering::Relaxed);
+
+        let (code, msg) = tokio::time::timeout(
+            Duration::from_secs(10),
+            hydrate_session(&pd, vec![1, 2, 3], 42),
+        )
+        .await
+        .expect("hydrate_session must return at the budget, not hang")
+        .expect_err("the blackhole worker can never hydrate");
+        assert_eq!(code, StatusCode::GATEWAY_TIMEOUT);
+        assert!(msg.contains("--pd-hydration-timeout"), "got: {msg}");
+        assert!(msg.contains("timed out"), "got: {msg}");
+        assert!(pd.waiters.lock().unwrap().is_empty(), "the timed-out waiter must be removed");
+    }
+
+    /// The fail-fast path fires BEFORE any trigger is sent: a budget
+    /// below the prompt's transfer floor errors immediately, naming the
+    /// knob, without contacting the (unreachable) peer.
+    #[tokio::test]
+    async fn hydration_fail_fast_before_any_trigger() {
+        let pd = demo_pd(Some(Duration::from_millis(1)));
+        pd.hydrator_alive.store(true, Ordering::Relaxed);
+        let tokens: Vec<u32> = vec![7; 1_000_000];
+        let t0 = std::time::Instant::now();
+        let (code, msg) = hydrate_session(&pd, tokens, 42)
+            .await
+            .expect_err("the budget cannot cover the transfer floor");
+        assert!(t0.elapsed() < Duration::from_secs(5), "must fail fast");
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(msg.contains("--pd-hydration-timeout"), "got: {msg}");
+        assert!(msg.contains("cannot cover the KV transfer"), "got: {msg}");
         assert!(pd.waiters.lock().unwrap().is_empty());
     }
 }

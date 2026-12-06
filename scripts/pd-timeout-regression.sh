@@ -200,11 +200,11 @@ for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
 PIDS=()
 
 # ---- part 2: tiny pinned timeout, transfer floor exceeds it -> 503 fast -
+# (fails BEFORE any trigger is sent — no prefill worker involved)
 echo "== part 2: --pd-hydration-timeout $TINY_TIMEOUT_SECS + transfer floor > budget =="
 start_server "$TINY_DECODE_PORT" tiny-decode.log --pd-role decode \
     --pd-peer "127.0.0.1:$TINY_PREFILL_PORT" --pd-sidecar "$TINY_SIDECAR" \
     --pd-hydration-timeout "$TINY_TIMEOUT_SECS"
-start_server "$TINY_PREFILL_PORT" tiny-prefill.log --pd-role prefill --pd-peer "$TINY_SIDECAR"
 
 T0=$SECONDS
 FAST=$(post "$TINY_DECODE_PORT" "$OUT_DIR/mid.txt" 8)
@@ -232,7 +232,38 @@ fi
 echo "PASS: oversized-vs-budget request fails fast with the knob named (${ELAPSED}s)"
 
 # ---- part 3: tiny pinned timeout, fast check passes, waiter times out --
-echo "== part 3: tiny timeout + small prompt -> waiter timeout names the knob =="
+# The prefill worker is a BLACKHOLE: it accepts the trigger and never
+# answers, so the handoff provably cannot finish inside the budget while
+# the fast check still passes (the small prompt's transfer floor is below
+# it). The waiter must fire at the budget with the clean message naming
+# the knob — deterministic on any host speed.
+echo "== part 3: tiny timeout + blackhole prefill worker -> waiter timeout names the knob =="
+# hand the port + sidecar over cleanly (the part-2 decode still holds them)
+for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+PIDS=()
+BLACKHOLE_PORT=9846
+python3 - "$BLACKHOLE_PORT" <<'PY' &
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(1)
+c, _ = s.accept()
+time.sleep(120)
+PY
+BLACKHOLE_PID=$!
+PIDS+=("$BLACKHOLE_PID")
+TINY_SIDECAR=127.0.0.1:9772
+"$BIN" serve --model "$MODEL" --port "$TINY_DECODE_PORT" \
+    --pd-role decode --pd-peer "127.0.0.1:$BLACKHOLE_PORT" --pd-sidecar "$TINY_SIDECAR" \
+    --pd-hydration-timeout "$TINY_TIMEOUT_SECS" \
+    > "$OUT_DIR/blackhole-decode.log" 2>&1 &
+PIDS+=($!)
+for _ in $(seq 1 240); do
+    curl -sf "http://127.0.0.1:$TINY_DECODE_PORT/health" >/dev/null 2>&1 && break
+    sleep 1
+done
+
 T0=$SECONDS
 TO=$(post "$TINY_DECODE_PORT" "$OUT_DIR/small.txt" 8)
 TO_CODE=$(echo "$TO" | head -1)
@@ -248,9 +279,12 @@ if ! echo "$TO_BODY" | grep -q -- '--pd-hydration-timeout'; then
     echo "FAIL: timeout error must name --pd-hydration-timeout"
     exit 1
 fi
-# the waiter fires at the pinned budget (plus prefill-route grace): it
-# must NOT have hung until the trigger's read timeout or the prefill's
-# own completion
+if ! echo "$TO_BODY" | grep -q 'timed out'; then
+    echo "FAIL: timeout error must say it timed out"
+    exit 1
+fi
+# the waiter fires at the pinned budget — not at the trigger's
+# budget+5s read timeout, not at the blackhole's 120s hold
 if [ "$ELAPSED" -ge $((TINY_TIMEOUT_SECS + 30)) ]; then
     echo "FAIL: waiter timeout took ${ELAPSED}s — expected ~${TINY_TIMEOUT_SECS}s"
     exit 1
