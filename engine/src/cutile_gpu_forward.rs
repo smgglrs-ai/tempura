@@ -1228,20 +1228,6 @@ pub struct Qwen4SessionQsaSlot {
     pub pooled_cap: usize,
 }
 
-impl Qwen4SessionQsaSlot {
-    fn new() -> Self {
-        Self {
-            k: None,
-            v: None,
-            pooled: None,
-            len: 0,
-            cap: 0,
-            pooled_len: 0,
-            pooled_cap: 0,
-        }
-    }
-}
-
 /// Per-session device QSA state (stage B), indexed by ATTENTION-layer
 /// ordinal (0..n_attention), not by trunk layer.
 pub struct Qwen4SessionQsa {
@@ -26911,8 +26897,10 @@ impl CutileGpuModel {
         rs.qsa.ret_arc(qi_r);
         let scores = self.download_device_tensor(&scores_view);
         rs.qsa.ret_arc(scores_parent);
-        let cells =
-            crate::qwen4::qsa_select_cells(&scores, n_visible, kpool, top_pools, p0);
+        let cells: Vec<i32> = crate::qwen4::qsa_select_cells(&scores, n_visible, kpool, top_pools, p0)
+            .into_iter()
+            .map(|c| c as i32)
+            .collect();
         let cells_buf = {
             let mut cb = rs.qsa_cells.borrow_mut();
             cb.get_or_insert_with(|| {
