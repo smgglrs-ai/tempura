@@ -29069,7 +29069,6 @@ impl Q4GraphCapture {
         }
     }
 }
-}
 
 /// The speculators training code runs the head with `1 + arange`
 /// positions (a uniform +1 vs the official cnets `arange`); the RedHat
