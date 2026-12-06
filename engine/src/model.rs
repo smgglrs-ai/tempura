@@ -2438,6 +2438,22 @@ where
         let head_dim = cfg.head_dim;
         let seq_len = token_ids.len();
 
+        // Paged-resident decode (branch pd-paged-decode): the paged arm
+        // covers the GENERIC attention path only. Configs whose attention
+        // runs through other arms inside this function (MLA's latent
+        // cache; bitnet's persistent-thread decode) must materialize via
+        // PagedSession::into_transfer instead — fail loudly, not silently.
+        if session.paged_cache.is_some() {
+            assert!(
+                cfg.mla.is_none(),
+                "paged-resident decode does not support MLA configs (v1): hydrate via into_transfer"
+            );
+            assert!(
+                cfg.hidden_act != crate::config::HiddenAct::SquaredRelu,
+                "paged-resident decode does not support the bitnet persistent-thread path (v1)"
+            );
+        }
+
         let q4k = tempura_kernels::fp8_sim::matmulq_dispatch();
         use tempura_kernels::quantized::{
             MatMulQ, PreQuantizedActivations, Q2_0_BLOCK_BYTES, Q2_0_BLOCK_SIZE,
@@ -6865,15 +6881,63 @@ where
                         wr("q", &q[..q_dim]); wr("k", &k[..kv_dim]); wr("v", &v[..kv_dim]);
                         if has_q_gate { wr("qgate", &q_gate_buf[..actual_q_cols]); }
                     }
-                    session.cache.append_kv(
-                        cl_q,
-                        &k[..seq_len * kv_dim],
-                        &v[..seq_len * kv_dim],
-                        seq_len,
-                    );
-                    let kv_len = session.cache.seq_len + seq_len;
-                    let k_cache = session.cache.k_data(cl_q, kv_len);
-                    let v_cache = session.cache.v_data(cl_q, kv_len);
+                    // Paged-resident arm (branch pd-paged-decode): the
+                    // hydrated PagedKvCache is consumed DIRECTLY — no
+                    // into_transfer materialization. m=1 (the PD decode
+                    // serving shape AND the pd-quality teacher-forced
+                    // scoring shape) runs the bit-exact paged twin of the
+                    // decode attention (par_attention_decode_paged: same
+                    // values, same op order, block-table addressing); any
+                    // other shape (m>1 prefill-class forwards, alibi/
+                    // softcap/ggml/flash variants) gathers the contiguous
+                    // rows once per call and runs the UNCHANGED dispatch
+                    // below — same values in the same order, so bit-exact.
+                    let mut paged_fast = false;
+                    let kv_len = (if let Some(ref paged) = session.paged_cache {
+                        paged.seq_len
+                    } else {
+                        session.cache.seq_len
+                    }) + seq_len;
+                    let (k_cache, v_cache): (
+                        std::borrow::Cow<'_, [f32]>,
+                        std::borrow::Cow<'_, [f32]>,
+                    ) = if let Some(ref mut paged) = session.paged_cache {
+                        paged.append_kv(
+                            cl_q,
+                            &k[..seq_len * kv_dim],
+                            &v[..seq_len * kv_dim],
+                            seq_len,
+                        );
+                        if seq_len == 1
+                            && alibi_attn.is_none()
+                            && softcap_attn.is_none()
+                            && self.config.hidden_act
+                                != crate::config::HiddenAct::SquaredRelu
+                            && std::env::var("TEMPURA_USE_FLASH_ATTN").is_err()
+                        {
+                            paged_fast = true;
+                            (
+                                std::borrow::Cow::Owned(Vec::new()),
+                                std::borrow::Cow::Owned(Vec::new()),
+                            )
+                        } else {
+                            (
+                                std::borrow::Cow::Owned(paged.k_contiguous(cl_q, kv_len)),
+                                std::borrow::Cow::Owned(paged.v_contiguous(cl_q, kv_len)),
+                            )
+                        }
+                    } else {
+                        session.cache.append_kv(
+                            cl_q,
+                            &k[..seq_len * kv_dim],
+                            &v[..seq_len * kv_dim],
+                            seq_len,
+                        );
+                        (
+                            session.cache.k_data(cl_q, kv_len),
+                            session.cache.v_data(cl_q, kv_len),
+                        )
+                    };
                     if std::env::var("TEMPURA_DN_DUMP").is_ok() && seq_len == 1 {
                         use std::io::Write;
                         let kc: &[f32] = &k_cache;
@@ -6894,7 +6958,25 @@ where
                     );
                     }
                     attn_out.fill(0.0);
-                    if let Some(ref alibi) = alibi_attn {
+                    if paged_fast {
+                        // The paged decode twin (bit-exact vs the contiguous
+                        // m=1 arm below: same values, same op order, only
+                        // the row addressing goes through the block table).
+                        let paged = session.paged_cache.as_ref().unwrap();
+                        tempura_kernels::attention::par_attention_decode_paged(
+                            &q,
+                            paged.k_pages(cl_q),
+                            paged.v_pages(cl_q),
+                            paged.block_table(cl_q).as_slice(),
+                            paged.block_size(),
+                            &mut attn_out[..seq_len * q_dim],
+                            kv_len,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            1.0 / (head_dim as f32).sqrt(),
+                        );
+                    } else if let Some(ref alibi) = alibi_attn {
                         alibi
                             .forward(
                                 &q,
@@ -6943,6 +7025,7 @@ where
                             .unwrap();
                     } else if std::env::var("TEMPURA_USE_FLASH_ATTN").is_ok()
                         && session.cache.use_f16
+                        && session.paged_cache.is_none()
                         && alibi_attn.is_none()
                         && softcap_attn.is_none()
                     {
@@ -8098,7 +8181,11 @@ where
                 }
             }
 
-            session.cache.advance(seq_len);
+            if let Some(ref mut paged) = session.paged_cache {
+                paged.advance(seq_len);
+            } else {
+                session.cache.advance(seq_len);
+            }
         } // 'skip_layer_loop
 
         session.position += seq_len;
@@ -13943,6 +14030,112 @@ mod tests {
         fn tensor_names(&self) -> Vec<String> {
             self.tensors.keys().cloned().collect()
         }
+    }
+
+    #[test]
+    fn test_forward_quantized_paged_resident_bitexact() {
+        // Paged-resident decode (branch pd-paged-decode): a session whose
+        // KV lives in a PagedKvCache must produce BITWISE-identical logits
+        // to the contiguous session — both the m=1 paged attention twin
+        // and the m>1 gather fallback. The staging shape mirrors
+        // eval_pd's PagedLoopbackWire (the production p24 protocol).
+        use crate::kv_cache::PagedKvCache;
+        use crate::net_transfer::PagedSession;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        use std::collections::HashMap;
+
+        let cfg = ModelConfig::tiny_test();
+        let h = cfg.hidden_size;
+        let v = cfg.vocab_size;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut t: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut fill = |n: usize| -> Vec<f32> {
+            (0..n).map(|_| rng.random_range(-0.1..0.1)).collect()
+        };
+        t.insert("model.embed_tokens.weight".into(), fill(v * h));
+        t.insert("model.norm.weight".into(), vec![1.0; h]);
+        t.insert("lm_head.weight".into(), fill(v * h));
+        for i in 0..cfg.num_layers {
+            let p = format!("model.layers.{i}");
+            t.insert(format!("{p}.input_layernorm.weight"), vec![1.0; h]);
+            t.insert(format!("{p}.post_attention_layernorm.weight"), vec![1.0; h]);
+            t.insert(format!("{p}.self_attn.q_proj.weight"), fill(q_dim * h));
+            t.insert(format!("{p}.self_attn.k_proj.weight"), fill(kv_dim * h));
+            t.insert(format!("{p}.self_attn.v_proj.weight"), fill(kv_dim * h));
+            t.insert(format!("{p}.self_attn.o_proj.weight"), fill(h * q_dim));
+            t.insert(format!("{p}.mlp.gate_proj.weight"), fill(inter * h));
+            t.insert(format!("{p}.mlp.up_proj.weight"), fill(inter * h));
+            t.insert(format!("{p}.mlp.down_proj.weight"), fill(h * inter));
+        }
+        let qw = crate::weights::QuantizedWeights::new_typed(HashMap::new(), t);
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+
+        // Contiguous baseline: prefill + a decode tail.
+        let prompt: Vec<u32> = (0..9).collect();
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let base_prefill = model.forward(&mut s, &prompt);
+        let mut base_decode = Vec::new();
+        for tok in [5u32, 9, 2] {
+            base_decode.push(model.forward(&mut s, &[tok]));
+        }
+
+        // Paged-resident: same prefill, stage the session into a
+        // PagedKvCache (the wire shape), decode through the paged arm.
+        let mut s2 = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let prefill_logits = model.forward(&mut s2, &prompt);
+        assert_eq!(base_prefill, prefill_logits, "prefill sanity (both contiguous)");
+
+        let transfer = s2.to_transfer_with_logits(prefill_logits.clone());
+        let block_size = 4;
+        let total_pages =
+            cfg.num_attention_layers() * cfg.max_seq_len.div_ceil(block_size);
+        let mut paged = PagedKvCache::new(&cfg, total_pages, block_size);
+        for layer in 0..transfer.cache.num_layers {
+            paged.append_kv(
+                layer,
+                &transfer.cache.k_data[layer],
+                &transfer.cache.v_data[layer],
+                transfer.cache.seq_len,
+            );
+        }
+        paged.advance(transfer.cache.seq_len);
+        let ps = PagedSession {
+            cache: paged,
+            position: transfer.position,
+            seed: 3,
+            last_logits: transfer.last_logits.clone(),
+        };
+        let mut sp = InferenceSession::from_paged_session(ps, &cfg, TraceLevel::Off);
+        assert_eq!(tempura_kernel_api::VerifiedSession::cache_seq_len(&sp), transfer.cache.seq_len);
+
+        // m=1 decode steps: the paged attention twin (no gather).
+        let mut paged_steps = Vec::new();
+        for tok in [5u32, 9, 2] {
+            paged_steps.push(model.forward(&mut sp, &[tok]));
+        }
+        for (i, l) in paged_steps.iter().enumerate() {
+            assert_eq!(
+                l.iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
+                base_decode[i].iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
+                "m=1 paged decode step {i} must be bit-identical to contiguous"
+            );
+        }
+
+        // m>1 forward on the paged session: the gather fallback through
+        // the UNCHANGED contiguous dispatch — also bit-identical.
+        let l_paged = model.forward(&mut sp, &[7u32, 3]);
+        let l_contig = model.forward(&mut s, &[7u32, 3]);
+        assert_eq!(
+            l_paged.iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
+            l_contig.iter().map(|x: &f32| x.to_bits()).collect::<Vec<_>>(),
+            "m>1 gather fallback must be bit-identical to contiguous"
+        );
     }
 
     #[test]

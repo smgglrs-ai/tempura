@@ -217,6 +217,39 @@ impl InferenceSession {
             scratch: ForwardScratch::default(),
         }
     }
+
+    /// Paged-resident twin of [`Self::from_transfer`] (branch
+    /// pd-paged-decode): the hydrated [`PagedKvCache`] stays the session's
+    /// KV store — the quantized forward's paged arm consumes it directly
+    /// and NO contiguous materialization ever runs. The (empty) contiguous
+    /// `cache` stays as the fallback store for arms the paged path does
+    /// not cover; its seq_len is NOT authoritative while paged_cache is
+    /// set (see [`Self::cache_seq_len`]).
+    pub fn from_paged_session(
+        paged: crate::net_transfer::PagedSession,
+        config: &ModelConfig,
+        trace_level: TraceLevel,
+    ) -> Self {
+        let seed = paged.seed;
+        Self {
+            cache: KvCache::new(config),
+            paged_cache: Some(paged.cache),
+            deltanet_state: None,
+            qwen4_state: None,
+            #[cfg(feature = "cutile")]
+            q4_gdn_dev: None,
+            q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
+            trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
+            trace_level,
+            position: paged.position,
+            rng: StdRng::seed_from_u64(seed),
+            seed,
+            scratch: ForwardScratch::default(),
+        }
+    }
 }
 
 impl tempura_kernel_api::VerifiedSession for InferenceSession {
@@ -224,7 +257,10 @@ impl tempura_kernel_api::VerifiedSession for InferenceSession {
         self.position
     }
     fn cache_seq_len(&self) -> usize {
-        self.cache.seq_len
+        // while paged-resident, the paged pool's seq_len is authoritative
+        self.paged_cache
+            .as_ref()
+            .map_or(self.cache.seq_len, |p| p.seq_len)
     }
     fn max_seq_len(&self) -> usize {
         self.cache.max_seq_len()
