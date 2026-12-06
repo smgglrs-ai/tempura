@@ -309,6 +309,15 @@ enum StagingBuffer {
 }
 
 #[cfg(feature = "nixl-vram")]
+impl std::fmt::Debug for StagingBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Vram(b) => b.fmt(f),
+        }
+    }
+}
+
+#[cfg(feature = "nixl-vram")]
 impl StagingBuffer {
     fn new(stream: Vec<u8>) -> Result<Self, TransferError> {
         Ok(Self::Vram(VramBuffer::from_host(&stream)?))
