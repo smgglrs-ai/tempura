@@ -587,9 +587,16 @@ mod tests {
         let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
         unsafe { stream.begin_capture(relaxed) }.expect("begin_capture");
         let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eprintln!("[cap-probe] hc_norm (2nd launch of the site)");
             let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+            eprintln!("[cap-probe] lo_silu n_lo={n_lo} (row_stride fallback)");
             let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
+            eprintln!("[cap-probe] lo_silu n_lo=lr (divisible stride)");
+            let lo2 = q.lo_silu(&stream, &src, m, lr, hc, lr).unwrap();
+            q.ret_arc(lo2);
+            eprintln!("[cap-probe] hc_mix");
             let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
+            eprintln!("[cap-probe] all launched");
             q.ret_arc(xn);
             q.ret_arc(lo);
             q.ret_arc(mixed);
