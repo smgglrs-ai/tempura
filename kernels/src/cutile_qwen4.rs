@@ -593,9 +593,9 @@ mod tests {
             ("hc_mix", 2usize),
             ("hc_combine", 3usize),
         ] {
-            let r = (|| -> Result<(), tempura_kernels::KernelError> {
+            let r = (|| -> Result<(), crate::KernelError> {
                 unsafe { stream.begin_capture(relaxed) }
-                    .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?;
+                    .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     match op {
                         0 => {
@@ -612,7 +612,7 @@ mod tests {
                                 m * hc * h, 96,
                             )))
                             .sync_on(&stream)
-                            .map_err(|e| tempura_kernels::KernelError::InvalidConfig(e.to_string()))?;
+                            .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
                             let r = q
                                 .hc_combine(&stream, t, &block, &inj, m, h, hc, n_lo, lr)
                                 .unwrap();
@@ -622,7 +622,7 @@ mod tests {
                 }));
                 let g = unsafe { stream.end_capture() };
                 if r.is_err() {
-                    return Err(tempura_kernels::KernelError::InvalidConfig(
+                    return Err(crate::KernelError::InvalidConfig(
                         "launch panicked under capture".into(),
                     ));
                 }
@@ -631,7 +631,7 @@ mod tests {
                         cuda_core::sys::cuGraphDestroy(cu_graph);
                     },
                     Err(e) => {
-                        return Err(tempura_kernels::KernelError::InvalidConfig(format!(
+                        return Err(crate::KernelError::InvalidConfig(format!(
                             "end_capture: {e:?}"
                         )))
                     }
