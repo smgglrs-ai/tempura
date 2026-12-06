@@ -27025,8 +27025,11 @@ impl CutileGpuModel {
             .qsa
             .head_rmsnorm(stream, &q_idx, &iqnw, n_idx_h, idx_dim, eps, 1, 0)
             .expect("qsa_sublayer_gpu: idx q norm");
-        rs.qsa.ret_arc(k);
-        rs.qsa.ret_arc(q_idx);
+        // (k/q_idx are q4_gemm_m1 out_bufs -- the rs.q pool; the stage-B
+        // wrong-pool rets silently drained rs.q, one synced alloc per
+        // step -- capture-fatal)
+        rs.q.ret_arc(k);
+        rs.q.ret_arc(q_idx);
         tick("norm");
 
         // -- table-driven partial IMROPE (the step table, all layers) --
@@ -27120,7 +27123,7 @@ impl CutileGpuModel {
             }
         }
         rs.qsa.ret_arc(k_r);
-        rs.qsa.ret_arc(v);
+        rs.q.ret_arc(v);
         tick("append");
 
         // -- the in-step host break --------------------------------------
