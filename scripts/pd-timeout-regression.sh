@@ -86,30 +86,53 @@ start_server() { # port, extra args..., logfile
     exit 1
 }
 
-# token-calibrated prompt (the word list packs at ~3.3 chars/token on
-# gemma's SPM; calibrated against the server's own /tokenize below)
-python3 - "$OUT_DIR" "$TARGET_TOKENS" <<'PY'
-import sys
-out, n = sys.argv[1], int(sys.argv[2])
+# ---- token calibration + prompts ----------------------------------------
+# The word list packs at ~3.3 chars/token on gemma's SPM but ~4.7 on
+# qwen's BPE — calibrate the ratio against the server's OWN /tokenize,
+# then size each prompt (loop until the real count clears the target).
+start_server "$MONO_PORT" mono.log
+
+python3 - "$OUT_DIR" "$MONO_PORT" "$TARGET_TOKENS" <<'PY'
+import json, sys, urllib.request
+out, port = sys.argv[1], sys.argv[2]
 words = ["hello","world","foo","bar","baz","qux","the","quick","brown","fox",
          "time","of","year","when","all","good","people","go","home","and",
          "rest","their","weary","heads","upon","soft","pillows","in","quiet","rooms"]
-chars = int(n * 3.4)
-s = ""
-i = 0
-while len(s) < chars:
-    s += words[i % len(words)] + " "
-    i += 1
-open(f"{out}/long.txt", "w").write(s)
-# the fail-fast / waiter-timeout prompts
-for name, n2 in (("mid", 600), ("small", 128)):
-    chars = int(n2 * 3.4)
+
+def make(chars):
     s = ""
     i = 0
     while len(s) < chars:
         s += words[i % len(words)] + " "
         i += 1
-    open(f"{out}/{name}.txt", "w").write(s)
+    return s
+
+def ntok(text):
+    req = urllib.request.Request(f'http://127.0.0.1:{port}/tokenize',
+        data=json.dumps({'content': text}).encode(),
+        headers={'Content-Type': 'application/json'})
+    d = json.load(urllib.request.urlopen(req, timeout=120))
+    return len(d.get('tokens') or d.get('token_ids'))
+
+# calibrate chars/token on a sample
+sample = make(20000)
+ratio = len(sample) / ntok(sample)
+
+def write_target(path, target):
+    chars = int(target * ratio * 1.15)
+    for _ in range(6):
+        text = make(chars)
+        n = ntok(text)
+        if n >= target:
+            open(path, "w").write(text)
+            return n
+        chars = int(chars * (target / n) * 1.15)
+    raise SystemExit(f"could not reach {target} tokens for {path}")
+
+n_long = write_target(f"{out}/long.txt", int(sys.argv[3]))
+write_target(f"{out}/mid.txt", 800)    # KV transfer floor must exceed the tiny budget
+write_target(f"{out}/small.txt", 128)  # passes the fast check; prefill outlasts it
+print(f"calibrated {ratio:.2f} chars/token; long={n_long} tokens")
 PY
 
 count_tokens() { # file -> real token count via the mono server's /tokenize
@@ -119,7 +142,7 @@ content = open(sys.argv[1]).read()
 req = urllib.request.Request(f'http://127.0.0.1:{sys.argv[2]}/tokenize',
     data=json.dumps({'content': content}).encode(),
     headers={'Content-Type': 'application/json'})
-d = json.load(urllib.request.urlopen(req, timeout=60))
+d = json.load(urllib.request.urlopen(req, timeout=120))
 toks = d.get('tokens') or d.get('token_ids')
 print(len(toks))
 PY
@@ -137,7 +160,6 @@ post() { # port, prompt-file, max_tokens -> "http_code<TAB>body"
 
 # ---- part 1: the >=2000-token prompt SUCCEEDS with the derived budget --
 echo "== part 1: ${TARGET_TOKENS}-token prompt, derived hydration timeout =="
-start_server "$MONO_PORT" mono.log
 start_server "$DECODE_PORT" decode.log --pd-role decode \
     --pd-peer "127.0.0.1:$PREFILL_PORT" --pd-sidecar "$SIDECAR"
 start_server "$PREFILL_PORT" prefill.log --pd-role prefill --pd-peer "$SIDECAR"
