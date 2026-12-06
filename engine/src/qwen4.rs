@@ -703,16 +703,18 @@ pub(crate) fn qsa_timing_add(tag: &str, ns: u64) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let idx = TAGS.iter().position(|t| *t == tag).unwrap_or(7);
     TOTALS[idx].fetch_add(ns, Ordering::Relaxed);
-    let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    if n % 100 == 99 {
+    // COUNT ticks LAYERS (the "oproj" tag fires exactly once per layer)
+    let n = if tag == "oproj" { COUNT.fetch_add(1, Ordering::Relaxed) } else { COUNT.load(Ordering::Relaxed) };
+    if tag == "oproj" && n % 20 == 19 {
+        let layers = n as f64 + 1.0;
         let parts: Vec<String> = TAGS
             .iter()
             .enumerate()
             .map(|(i, t)| {
                 format!(
-                    "{}={:.2}ms",
+                    "{}={:.3}ms",
                     t,
-                    TOTALS[i].load(Ordering::Relaxed) as f64 / 1e6 / (n as f64 + 1.0)
+                    TOTALS[i].load(Ordering::Relaxed) as f64 / 1e6 / layers
                 )
             })
             .collect();

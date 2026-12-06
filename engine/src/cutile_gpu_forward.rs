@@ -26706,12 +26706,18 @@ impl CutileGpuModel {
         // TEMPURA_Q4_QSA_TIMING=1: per-phase attribution (each phase
         // boundary syncs -- the numbers are upper bounds, the syncs
         // distort the pipeline; use only to find the wall).
+        // TEMPURA_Q4_QSA_TIMING=1: HOST-side phase attribution (launch +
+        // download overhead, no syncs -- GPU work drains asynchronously).
+        // =sync adds a stream sync per boundary (upper bounds, distorted).
         let timing = std::env::var("TEMPURA_Q4_QSA_TIMING").is_ok();
+        let timing_sync = std::env::var("TEMPURA_Q4_QSA_TIMING").as_deref() == Ok("sync");
         let t_start = std::time::Instant::now();
         let mut t_prev = t_start;
         let mut tick = |tag: &str| {
             if timing {
-                let _ = stream.synchronize();
+                if timing_sync {
+                    let _ = stream.synchronize();
+                }
                 let now = std::time::Instant::now();
                 crate::qwen4::qsa_timing_add(tag, (now - t_prev).as_nanos() as u64);
                 t_prev = now;
