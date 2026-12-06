@@ -613,7 +613,17 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       FIXED: the tempura-kernels Q5_K vec_dot qh layout bug (inflated
       every Q5K dot since translation; found by the ladder) and the
       loader now keeps all registry-covered quant types mmap-typed
-      (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32
+      (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32. CHAT
+      INTEGRATION (2026-12-07, branch qwen4-chat2, see docs/status):
+      the GGUF ships no tokenizer.chat_template — the HF
+      tokenizer-compat chat template (engine/src/templates/qwen4.jinja)
+      is the arch-keyed fallback, byte-exact vs the transformers
+      apply_chat_template oracle (golden test); the server streams
+      reasoning as reasoning_content (think-block filter, both SSE and
+      non-stream), renders+parses Qwen4-format tool calls
+      (Qwen4Parser), and accepts enable_thinking / reasoning_effort
+      passthrough; server smokes on the 35B GPU forward coherent and
+      raw-prompt-baseline-identical
   - 2026-12-04e (branch qwen4-gpu): **GPU STAGE 1** — every projection
       GEMM on the device through the `CutileGpuModel::qwen4_gpu_qmm`
       HOST BRIDGE (upload -> gemm_any_d2d_slot -> download; Q4Exec in

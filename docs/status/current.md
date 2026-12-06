@@ -1,3 +1,88 @@
+**STATUS 2026-12-07 (branch `qwen4-chat2`: Qwen4 CHAT INTEGRATION —
+the GGUF-ships-no-template gap CLOSED. The HF tokenizer-compat chat
+template is the arch-keyed fallback, oracle-pinned to transformers;
+thinking/reasoning streams as reasoning_content; tool calls render AND
+parse in the Qwen4 format. All gates green; server smokes coherent and
+baseline-identical on the real 35B.)**
+
+- **(1) WHAT LANDED (engine/src/tokenizer.rs)**: the Qwen4 chat
+  template, verbatim from Qwen/Qwen4-35B-A3B
+  `tokenizer-compat/chat_template.jinja` (commit 849378c), embedded at
+  `engine/src/templates/qwen4.jinja` and wired as the arch-keyed
+  fallback in `from_gguf_metadata` when the GGUF carries no
+  `tokenizer.chat_template` (arch `qwen4exp`/`qwen4`; other archs keep
+  the ChatML fallback). Semantics: always emits a `Reasoning effort is
+  set to {effort}.` system preamble, assistant turns wrap
+  reasoning in the think block, generation prompt OPENS the think block
+  (closes it when effort=off), tools render as `# Tools` system
+  preamble + `<function=...>` blocks. `ChatMessageInput` grew
+  tool_calls / tool_call_id / reasoning_content (Default-derived,
+  serde); `ChatTemplate::apply_with_opts` threads tools,
+  enable_thinking and reasoning_effort into the render context —
+  OpenAI-style string arguments are parsed to dicts before rendering
+  (the template raises on strings). `decode_keep_special` sees
+  think-boundary tokens (the skipping decoder erases them);
+  `ChatTemplate` keeps its Jinja source for parser detection.
+- **(2) ORACLE (the unit-test gate)**: `test_qwen4_template_golden`
+  renders a 10-case battery (multi-turn, thinking on/off, efforts,
+  tools, tool roundtrip, assistant reasoning passthrough) and compares
+  BYTE-EXACT against `engine/src/templates/qwen4_golden.json`,
+  generated on fishtank by transformers 5.26.0 apply_chat_template
+  (`scripts/gen-qwen4-golden.py`; the hub's tokenizer_config.json
+  carries no chat_template key — the template ships separately in
+  tokenizer-compat/). Cross-check: forcing the tokenizer's template to
+  the repo's pinned copy re-renders all 10 cases identically, so the
+  fixture is a faithful oracle of OUR bytes. hf-chat-template 0.2.1's
+  minijinja matches transformers byte-for-byte on every case including
+  the tool-result reordering namespace/sort logic.
+- **(3) SERVER (server/src/thinking.rs NEW + api.rs/sse.rs/pd.rs)**:
+  `ThinkingStreamFilter` routes pre-boundary text to
+  `reasoning_content` (Qwen convention) in BOTH the SSE stream and the
+  non-stream paths; boundary detection holds back only a genuine
+  tag-prefix tail (char-boundary safe); `<|im_end|>` stripped when
+  specials are kept; `expect_thinking` derived from the rendered
+  prompt's tail (works for the ChatML fallback too). Requests accept
+  `enable_thinking` / `reasoning_effort` pass-through. Tool-call
+  parsing selects the family from the template source:
+  `Qwen4Parser` (engine/src/tool_call.rs) parses the
+  `<function=NAME><parameter=K>V</parameter></function>` blocks with
+  unknown-function fallback to the generic JSON parser.
+- **(4) SERVER SMOKES (fishtank RTX 5090, /data/qwen4/model.gguf =
+  unsloth UD-Q4_K_M merged 35B, GPU forward, greedy)**: multi-turn
+  system+user+assistant(+reasoning_content)+user renders the prior
+  reasoning inside the think block exactly per the oracle and the
+  model tracks context ("Your name is Alice, and my last answer was
+  96." — PASS); non-stream splits reasoning/content ("Paris." /
+  reasoning separate, finish stop); STREAMING emits reasoning_content
+  deltas then content deltas across the boundary (PASS); tool call
+  smoke: the model emits the Qwen4 format, parsed to OpenAI
+  tool_calls `{"location":"Paris"}` with finish_reason tool_calls
+  (PASS); tool ROUNDTRIP (assistant tool_calls + tool result message)
+  renders the tool history and answers from the result (PASS);
+  enable_thinking=false → no reasoning, immediate answer (PASS);
+  reasoning_effort=low → "Reasoning effort is set to low." preamble
+  (PASS); RAW-PROMPT BASELINE: /v1/completions with the identical
+  rendered prompt produces the byte-identical answer ("The capital of
+  France is **Paris**." — chat and raw paths agree).
+- **(5) GATES**: engine 312/312 (incl. the new golden + qwen4 parser +
+  arch-fallback tests), server 77/77 (incl. the thinking-filter
+  battery: split-across-chunks boundary, char-boundary holdback,
+  never-closes, whole-tag), bench-gpu builds (the two ChatMessageInput
+  call sites updated). Kani/Verus: this round is string/template
+  processing — no new indexing arithmetic beyond the filter (unit
+  tested; heap-heavy String code is outside Kani's practical reach,
+  same class as the existing tool_call parsers).
+- **(6) RECORDED FOLLOW-UPS**: (a) the SSE stream never emits a
+  terminal finish_reason chunk (pre-existing behavior, all models —
+  OpenAI clients tolerate it; fixing it changes chunk counts other
+  tests may pin); (b) /v1/completions reported finish_reason "length"
+  at 11/60 tokens on the raw baseline (pre-existing completions-endpoint
+  finish logic, untouched here); (c) the nixl-feature pd.rs chat path
+  got the struct-field update only — no thinking handling there;
+  (d) speculative/EAGLE paths unchanged (greedy spec decode emits the
+  full text including think tags through the plain path — needs the
+  same split if used with qwen4).
+
 **STATUS 2026-12-04 (branch `network-disagg`: p24 network KV transfer —
 ROUND 1. The PD-disaggregation byte-mover EXISTS and WORKS over real
 NIXL/UCX: page-granular SessionTransfer shipping with out-of-order +
