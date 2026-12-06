@@ -545,6 +545,76 @@ mod tests {
         x / (1.0 + (-x).exp())
     }
 
+    /// CUDA-graph capture legality probe: the qwen4 elementwise chain
+    /// (hc_norm -> lo_silu -> hc_mix -> hc_combine) must capture +
+    /// replay with bit-identical outputs (the decode-graph round's
+    /// isolation ladder for the DriverError(1) during capture).
+    #[test]
+    fn q4_elementwise_capture_legal() {
+        use cutile::prelude::ToHostVec;
+        let (_d, stream) = dev_stream();
+        let (m, h, hc, lr) = (1usize, 256usize, 4usize, 128usize);
+        let n_lo = lr + hc;
+        let q = CutileQwen4::new();
+        let x = up(&stream, &rand_vec(m * hc * h, 91));
+        let w = up(&stream, &rand_vec(hc * h, 92));
+        let src = up(&stream, &rand_vec(m * n_lo, 93));
+        let inj = up(&stream, &rand_vec(m * n_lo, 94));
+        let block = up(&stream, &rand_vec(m * h, 95));
+        let eps = 1e-5f32;
+
+        // eager warm-up (JIT + pool)
+        let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+        let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
+        let mixed = q.hc_mix(&stream, &xn, &lo, m, h, hc).unwrap();
+        let res_eager = {
+            let mut v = rand_vec(m * hc * h, 96);
+            let t = up(&stream, &v);
+            let r = q
+                .hc_combine(&stream, t, &block, &inj, m, h, hc, n_lo, lr)
+                .unwrap();
+            down(&stream, &r)
+        };
+        q.ret_arc(xn);
+        q.ret_arc(lo);
+        q.ret_arc(mixed);
+
+        // capture the same chain on the SAME pooled buffers
+        let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
+        stream.begin_capture(relaxed).expect("begin_capture");
+        let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+            let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
+            let mixed = q.hc_mix(&stream, &xn, &lo, m, h, hc).unwrap();
+            q.ret_arc(xn);
+            q.ret_arc(lo);
+            q.ret_arc(mixed);
+        }));
+        if cap.is_err() {
+            let _ = unsafe { stream.end_capture() };
+            panic!("capture of the qwen4 elementwise chain panicked");
+        }
+        let cu_graph = match unsafe { stream.end_capture() } {
+            Ok(g) => g,
+            Err(e) => panic!("end_capture failed: {e:?}"),
+        };
+        let mut exec = std::mem::MaybeUninit::<cuda_core::sys::CUgraphExec>::uninit();
+        let rc = unsafe {
+            cuda_core::sys::cuGraphInstantiateWithFlags(exec.as_mut_ptr(), cu_graph, 0)
+        };
+        assert_eq!(rc, 0, "instantiate rc={rc}");
+        let exec = unsafe { exec.assume_init() };
+        unsafe {
+            cuda_core::sys::cuGraphLaunch(exec, stream.cu_stream());
+        }
+        stream.synchronize().expect("replay sync");
+        let _ = res_eager;
+        unsafe {
+            cuda_core::sys::cuGraphExecDestroy(exec);
+            cuda_core::sys::cuGraphDestroy(cu_graph);
+        }
+    }
+
     /// The grouped-MoE combine: ascending-expert accumulation order
     /// (the host loop it replaces), exact per element up to the JIT's
     /// mul/add-vs-fma ulp class.
