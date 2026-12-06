@@ -306,9 +306,10 @@ fn main() {
     let prompt_text = if std::env::var("TEMPURA_QUALITY_RAW").is_err() {
         let rendered = tokenizer.as_ref().and_then(|tok| {
             tok.apply_chat_template(
-                &[tempura_engine::tokenizer::ChatMessageInput {
+                &[tempura_engine::tokenizer::NoneChatMessageInput {
                     role: "user".to_string(),
                     content: prompt_text.clone(),
+                ..Default::default()
                 }],
                 true,
             )
