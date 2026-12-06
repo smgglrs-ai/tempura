@@ -29070,16 +29070,18 @@ impl CutileGpuModel {
             std::thread::sleep(std::time::Duration::from_millis(300));
             stream.synchronize().expect("q4 graph: post-drain sync");
             std::thread::sleep(std::time::Duration::from_millis(20));
-            // deepen the LIFO pools: the capture pass holds some
-            // buffers the eager ret discipline returns (the break-meta
-            // Arcs, the logits buffer); a mid-capture take miss is a
-            // synced alloc, which is capture-illegal
+            // deepen the LIFO pools at EVERY attempt (a failed
+            // attempt's unwind drops taken-but-unretted buffers): the
+            // capture pass holds some buffers the eager ret discipline
+            // returns (the break-meta Arcs, the logits buffer); a
+            // mid-capture take miss is a synced alloc, which is
+            // capture-illegal
             {
                 let rs_guard = self.q4_res.borrow();
                 let rs = rs_guard.as_ref().expect("q4 graph: rs (deepen)");
-                rs.q.deepen_pool(&stream, 2);
-                rs.qsa.deepen_pool(&stream, 2);
-                rs.dn.deepen_pool(&stream, 2);
+                rs.q.deepen_pool(&stream, 3);
+                rs.qsa.deepen_pool(&stream, 3);
+                rs.dn.deepen_pool(&stream, 3);
             }
             let jit_before = cutile::tile_kernel::jit_compile_count();
             tempura_kernels::set_q4_capture_active(true);
