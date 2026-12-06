@@ -72,6 +72,8 @@ pub mod cutile_rmsnorm;
 pub mod cutile_rope;
 #[cfg(feature = "cutile")]
 pub mod cutile_qwen4;
+#[cfg(feature = "cutile")]
+pub mod cutile_qsa;
 pub mod deltanet;
 pub mod dispatch;
 pub mod e4m3;

@@ -37,6 +37,16 @@ pub struct InferenceSession {
     /// is behind and must be re-uploaded before the next resident
     /// decode step).
     pub q4_gdn_dev_stale: bool,
+    /// Qwen4 stage B: per-session device QSA pools (k/v cell mirrors +
+    /// the pooled indexer keys), indexed by attention-layer ordinal.
+    /// The host cache stays authoritative (the decode steps mirror
+    /// their appends back through the end-of-step staging download).
+    #[cfg(feature = "cutile")]
+    pub q4_qsa_dev: Option<crate::cutile_gpu_forward::Qwen4SessionQsa>,
+    /// True = the host k/v cache + idx_pooled advanced past the device
+    /// pools (a host-bridged prefill ran) -- the next resident decode
+    /// re-uploads the delta.
+    pub q4_qsa_dev_stale: bool,
     pub trace: InferenceTrace,
     pub trace_level: TraceLevel,
     pub position: usize,
@@ -64,6 +74,9 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -97,6 +110,9 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -115,6 +131,9 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -139,6 +158,11 @@ impl InferenceSession {
         }
         if let Some(ref mut dn) = self.deltanet_state {
             dn.reset();
+        }
+        #[cfg(feature = "cutile")]
+        {
+            self.q4_qsa_dev = None;
+            self.q4_qsa_dev_stale = true;
         }
         self.position = 0;
         self.rng = StdRng::seed_from_u64(self.seed);
@@ -182,6 +206,9 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_gdn_dev: None,
             q4_gdn_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_qsa_dev: None,
+            q4_qsa_dev_stale: false,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), transfer.seed),
             trace_level,
             position: transfer.position,
