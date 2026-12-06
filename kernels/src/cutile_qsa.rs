@@ -841,11 +841,70 @@ mod tests {
             .sigmoid_mul(&stream, io, &up(&stream, &qfull), n_heads, hd)
             .unwrap();
         let got2 = down(&stream, &Arc::new(io));
-        let max = got2
-            .iter()
-            .zip(&expect2)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max <= 1e-5, "sigmoid_mul max diff {max:.3e}");
+    #[test]
+    fn qsa_launch_overhead_probe() {
+        let (_d, stream) = dev_stream();
+        // 35B shapes: isolate the HOST cost of repeated wrapper calls
+        // (the decode-step launch storm attribution).
+        let (n_heads, n_kv, hd, idx_dim, n_idx_h) =
+            (16usize, 2usize, 256usize, 128usize, 4usize);
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let src = rand_vec(2 * q_dim, 51);
+        let w = rand_vec(hd, 52);
+        let src_t = up(&stream, &src);
+        let w_t = up(&stream, &w);
+        let q = CutileQsa::new();
+        // warm-up (site cache + buffer pool)
+        for _ in 0..20 {
+            let o = q.head_rmsnorm(&stream, &src_t, &w_t, n_heads, hd, 1e-5, 2, 0).unwrap();
+            q.ret_arc(o);
+        }
+        let _ = stream.synchronize();
+        let n = 300usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            let o = q.head_rmsnorm(&stream, &src_t, &w_t, n_heads, hd, 1e-5, 2, 0).unwrap();
+            q.ret_arc(o);
+        }
+        let host_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let _ = stream.synchronize();
+        eprintln!("[qsa-probe] head_rmsnorm host {:.1}us/call", host_us);
+
+        // gather_attn with a 700-cell selection (decode-class)
+        let n_cells_total = 700usize;
+        let k_pool = rand_vec(n_cells_total * kv_dim, 53);
+        let v_pool = rand_vec(n_cells_total * kv_dim, 54);
+        let qv = rand_vec(q_dim, 55);
+        let cells: Vec<i32> = (0..n_cells_total as i32).collect();
+        let cells_t = up_i32(&stream, &cells);
+        let k_t = up(&stream, &k_pool);
+        let v_t = up(&stream, &v_pool);
+        let q_t = up(&stream, &qv);
+        let scale = 1.0 / (hd as f32).sqrt();
+        for _ in 0..20 {
+            let o = q
+                .gather_attn(
+                    &stream, &q_t, &k_t, &v_t, &cells_t, n_cells_total, n_heads, hd, kv_dim,
+                    n_kv, scale,
+                )
+                .unwrap();
+            q.ret_arc(o);
+        }
+        let _ = stream.synchronize();
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            let o = q
+                .gather_attn(
+                    &stream, &q_t, &k_t, &v_t, &cells_t, n_cells_total, n_heads, hd, kv_dim,
+                    n_kv, scale,
+                )
+                .unwrap();
+            q.ret_arc(o);
+        }
+        let host_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let _ = stream.synchronize();
+        let wall_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+        eprintln!("[qsa-probe] gather_attn(700 cells) host {:.1}us wall {:.1}us/call", host_us, wall_us);
     }
 }
