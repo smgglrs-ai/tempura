@@ -1837,6 +1837,14 @@ mod kani_proofs {
         let _ = session_stream_bytes(seq_len, kv_slots, kv_row, vocab, block_size);
         let _ = arena_bytes_for_slot(slot_need);
     }
+
+    // round 13: the partial-parse twin. A Kani harness over a
+    // hand-framed minimal stream was attempted and ABANDONED: the
+    // codec's Vec/alloc machinery dominates solver time (25+ min
+    // without a verdict locally, the same class as
+    // page_roundtrip_arbitrary) — the equivalence and corrupt-frame
+    // properties are pinned instead by the exhaustive unit tests in
+    // mod tests (all 256 tag values + the strict-twin comparison).
 }
 
 #[cfg(test)]
@@ -1970,6 +1978,65 @@ mod tests {
             v: vec![0.0; 48],
         };
         assert!(matches!(asm.insert(short), Err(TransferError::BadPage)));
+    }
+
+    #[test]
+    fn parse_framed_partial_hand_framed_stream_parses() {
+        // the codec's exact LE layout, hand-framed (see
+        // SessionHeader::to_bytes / ShippedPage::to_bytes)
+        let stream = small_framed_stream_for_test();
+        let (events, err) = parse_framed_partial(&stream);
+        assert!(err.is_none(), "hand-framed stream must parse: {err:?}");
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], Arrived::Header(h) if h.session_id == 9));
+        assert!(matches!(&events[1], Arrived::Page(p) if p.valid_tokens == 1));
+    }
+
+    #[test]
+    fn parse_framed_partial_corrupt_tag_stops_at_header() {
+        // THE round-13 property: a corrupt frame must not abort the
+        // events parsed before it — the flush's header (which is what
+        // makes the corruption attributable to a session) survives.
+        // Exhaustive over every tag byte value (Kani is intractable
+        // here: the Vec machinery in the codec dominates solver time).
+        let mut stream = small_framed_stream_for_test();
+        let page_tag_idx = 1 + 52 + 4; // [0xFF][header 52+4*n_logits][tag]
+        assert_eq!(stream[page_tag_idx], 0x00);
+        for tag in 0..=255u8 {
+            stream[page_tag_idx] = tag;
+            let (events, err) = parse_framed_partial(&stream);
+            if tag == 0x00 {
+                assert!(err.is_none());
+                assert_eq!(events.len(), 2);
+            } else {
+                assert!(err.is_some(), "tag {tag:#x} must be rejected");
+                assert_eq!(
+                    events.len(),
+                    1,
+                    "the header event must survive a corrupt page frame (tag {tag:#x})"
+                );
+            }
+        }
+    }
+
+    fn small_framed_stream_for_test() -> Vec<u8> {
+        let mut stream = vec![0xFFu8];
+        stream.extend_from_slice(&1u64.to_le_bytes());
+        stream.extend_from_slice(&7u64.to_le_bytes());
+        stream.extend_from_slice(&1u64.to_le_bytes());
+        for v in [1u32, 1, 1, 1] {
+            stream.extend_from_slice(&v.to_le_bytes());
+        }
+        stream.extend_from_slice(&9u64.to_le_bytes());
+        stream.extend_from_slice(&1u32.to_le_bytes());
+        stream.extend_from_slice(&0.5f32.to_le_bytes());
+        stream.push(0x00);
+        for v in [0u32, 0, 1, 1, 1] {
+            stream.extend_from_slice(&v.to_le_bytes());
+        }
+        stream.extend_from_slice(&1.0f32.to_le_bytes());
+        stream.extend_from_slice(&(-1.0f32).to_le_bytes());
+        stream
     }
 
     #[test]

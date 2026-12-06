@@ -7779,3 +7779,144 @@ round).**
   a multi-sender/multi-flush arena (the one-sender serialization now
   has a measured cost), and paged-resident decode (removes the
   hydrate-side into_transfer materialization pass).
+
+**UPDATE 13 (2026-12-06, branch `network-disagg`, round 13: SERVER
+POLISH — the hydration-timeout hard limit FIXED, per-session error
+isolation, poisoned-sender detection, the VRAM arena wired into the
+server).**
+
+- **(1) THE HYDRATION TIMEOUT (UPDATE 12's measured hard limit — PD
+  requests whose prefill exceeded the fixed 120 s FAILED where mono
+  succeeds).** The budget is now DERIVED per request:
+  `120 s floor + 250 ms/token prefill allowance + the session's KV wire
+  time at a conservative 8 MiB/s floor` (the 250 ms/token allowance is
+  ~3x the slowest measured prefill class, 23-93 ms/token; the 8 MiB/s
+  rate is below the slowest measured e2e shape, cross-host wifi at
+  ~0.11 GB/s). `--pd-hydration-timeout <secs>` pins it outright (flag
+  only, per the smallest-correct-mechanism call; the decode role knows
+  the prompt token count and the model's KV geometry at
+  waiter-registration time, which is exactly what the derivation
+  consumes). For the UPDATE 12 trigger case (2795 tokens, mono prefill
+  259 s) the derived budget is ~820 s. A REAL BUG found by the new
+  blackhole-worker unit test while building the gate: the prefill
+  trigger was awaited to completion BEFORE the waiter timeout was
+  armed, so a hung worker surfaced a raw 500 read error at budget+5 s
+  instead of the clean 504 at the budget — the trigger now races the
+  deadline (`tokio::select`), and a trigger that finishes in time
+  leaves the REMAINING budget for hydration. FAIL FAST + LOUD: a
+  pinned budget below the prompt's TRANSFER FLOOR (KV bytes alone at
+  the floor rate — pure derivable math, no speculation about prefill
+  speed) errors immediately (503) naming the knob; the waiter timeout
+  (504) and per-session hydrator errors name it too, and the trigger
+  HTTP client now surfaces the worker's error BODY (the
+  poisoned-sender restart instruction reaches the client instead of
+  dying at the status line). GATE `scripts/pd-timeout-regression.sh`
+  (fishtank, release): part 1 — a 2416-real-token prompt (token-
+  calibrated against the server's own /tokenize; a fixed 3.4
+  chars/token ratio undershot on BPE models) SUCCEEDS on the PD path
+  with the derived budget and is text-identical to mono; part 2 — a
+  pinned 1 s budget vs a 923-token prompt fails FAST (0 s) with
+  "cannot cover the KV transfer ... raise --pd-hydration-timeout";
+  part 3 — a pinned 1 s budget vs a small prompt against a BLACKHOLE
+  prefill worker (accepts the trigger, never answers — deterministic
+  on any host speed; the naive small-prompt construction legitimately
+  completed inside 1 s on the release build) returns 504 at the budget
+  with the knob named. Unit tests cover both error paths at the
+  library level (the waiter-timeout test drives a real blackhole
+  TCP listener through hydrate_session).
+- **(2) PER-SESSION ERROR ISOLATION in the hydrator (recorded
+  follow-up).** One session's malformed pages no longer poison the
+  hydrator thread for everyone. Engine side: `parse_framed_partial`
+  (net_transfer) parses a framed stream up to the first malformed
+  frame and returns the prefix events alongside the error, and
+  `NixlReceiver::poll` now BUFFERS those prefix events before
+  propagating the error — a corrupt flush is attributable because the
+  framing is header-first (the flush's own header identifies the
+  victim) and its pre-corruption events still land. Server side:
+  `HydratorRouter` (pd.rs) attributes every transfer error to a
+  session (page-level assembler errors carry the id or bind to the
+  current session; a corrupt flush is attributed via the last new
+  header among the delivered prefix events), fails ONLY that
+  session's waiter with a clean per-request error, remembers the
+  failed id so the poisoned flush's tail pages are swallowed (they
+  would otherwise error as UnexpectedPage forever), and keeps routing
+  every other session. Infra-level backend errors (NIXL agent
+  failures, arena sizing, undecodable notifications) remain GLOBAL
+  (fail-all, routing state reset, receiver stays up) — the receiver
+  itself is unhealthy, documented as such. Unit tests drive the router
+  directly: corrupt-A-while-B-and-C-complete, foreign-page-A-while-B-
+  completes, backend-error-fails-all. An honest edge recorded: a
+  corrupt flush whose HEADER frame itself is malformed is
+  unattributable (no id ever parsed) — the orphaned waiter times out
+  with the clean timeout message instead of failing fast.
+  Verification: the equivalence of the strict and partial twins on a
+  hand-framed stream and the corrupt-frame property (the header event
+  survives a malformed page frame) are pinned by exhaustive unit tests
+  (the strict-twin comparison + ALL 256 tag-byte values); a Kani
+  harness over the same ground was attempted and abandoned — the
+  codec's Vec/alloc machinery dominates solver time (25+ min with no
+  verdict locally, the same class as page_roundtrip_arbitrary) —
+  recorded, not papered over.
+- **(3) POISONED-SENDER RESTART (round-6 v2 limit, now DETECTED —
+  honestly scoped).** A failed ship (send_header/send_pages/flush)
+  now DROPS the sender and records the reason; every later trigger
+  fails FAST (503, before running any prefill compute) with "restart
+  the prefill server (--pd-role prefill) to recover". A real
+  reconnect was investigated and NOT built: `MdExchange::Tcp` serves
+  the receiver's announcement exactly once (single accept), and even
+  with a re-serving sidecar a new sender's flush sequence restarts at
+  1, which the receiver's SeqTracker cannot distinguish from a
+  replayed old flush (it would drop every new flush as stale) —
+  reconnect requires seq-reset coordination, i.e. protocol work, not
+  a small fix. Recovery remains a prefill-server restart, now with a
+  clean error telling the operator so.
+- **(4) PAGED-RESIDENT DECODE — investigated, recorded STILL OPEN
+  with the consumption shape.** Skipping
+  `PagedSession::into_transfer`'s contiguous materialization requires
+  the CPU decode forward to read from a `PagedKvCache`: the f32
+  forward path DOES have a paged arm (`session.paged_cache` +
+  `CpuPagedAttention::forward_paged`, model.rs), but the QUANTIZED
+  forward (forward_quantized — what every GGUF PD deployment runs,
+  incl. both gate models) has NO paged arm: it reads the contiguous
+  `session.cache` only. Wiring it means a paged attention arm inside
+  the quantized layer loop (the f32 path's mechanism set, plus the
+  GQA/layer-map plumbing) — a real change, not attempted. The
+  materialization pass stays (measured cost class: one contiguous
+  gather per layer, ~2 ms/MiB).
+- **(5) THE VRAM ARENA WIRED INTO THE SERVER (round-11 follow-up:
+  pd.rs was DRAM-only).** `--pd-vram-arena` (decode role; feature
+  `nixl-vram`, now forwarded through tempura-server AND the cli)
+  builds the hydrator's receiver with `NixlReceiver::new_vram` — the
+  arrival arena is a cuda-core device allocation announced as
+  MemType::Vram with the ack word in a separate DRAM registration;
+  senders Write host→device through UCX-CUDA and the receiver parses
+  each notified slot after a D2H copy (the round-11 v1 parse hop).
+  The flag errors cleanly at startup when built without the feature
+  or given to the prefill role. GATE
+  `scripts/pd-server-equivalence-vram.sh`: the full equivalence
+  suite (single + N-concurrent + streaming + chat parity) on the
+  CUDA prefixes (~/.local/nixl-cuda + ucx-cuda) with the arena
+  enabled, via PD_VRAM_ARENA=1 through pd-server-equivalence.sh;
+  the DRAM suite is unchanged and remains the default.
+- **(6) GATES (fishtank netdisagg-sp, fresh clone; DRAM prefixes
+  unless noted).** Workspace battery `cargo test --workspace
+  --exclude tempura-bench-gpu` GREEN (this caught a pre-existing
+  round-12 gap: engine/examples/nixl_bench.rs had no
+  required-features entry, so the no-feature workspace build failed
+  to compile it — fixed); engine nixl tests 299/299, server nixl
+  tests 80/80 (new: timeout derivation, fail-fast floor,
+  corrupt-session isolation, rejected-page isolation,
+  backend-fails-all, blackhole waiter-timeout,
+  fail-fast-before-trigger); pd-server-equivalence.sh PASS (re-run
+  after the trigger/select fix); pd-network-equivalence.sh and
+  pd-network-multiflush.sh PASS; pd-quality.sh PASS (all four arms
+  loopback/paged/nixl/nixlpaged BIT-EXACT vs mono, 0 NaN);
+  pd-timeout-regression.sh PASS (all three parts);
+  pd-vram-transfer.sh and pd-server-equivalence-vram.sh PASS on the
+  CUDA prefixes. Also green locally (laptop): pd-server-equivalence
+  DRAM.
+- **(7) OPEN after this round:** the bulk page codec and zero-copy
+  pool registration (UPDATE 12's ranked bottlenecks 1-2, untouched);
+  a multi-sender/multi-flush arena; paged-resident decode (see (4));
+  sender reconnect with seq-reset coordination (see (3)); the
+  unattributable-corrupt-header edge (see (2)).
