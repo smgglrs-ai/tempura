@@ -2673,7 +2673,6 @@ mod kani_proofs {
         let off = super::paged_row_offset(&table, BLOCK_SIZE, stride, kv_s, kv_h, HEAD_DIM);
         assert!(off + HEAD_DIM <= pool_len);
     }
-    }
 }
 
 #[cfg(test)]
