@@ -46,8 +46,9 @@
 //! - A flush that fails after posting may leave the sender's seq state
 //!   advanced relative to the wire — treat a failed flush as poisoning
 //!   the sender (v1: sessions are one-shot).
-//! - Each flush copies through a fresh staging buffer (zero-copy transfer
-//!   directly from `PagedKvCache` page memory is the follow-up).
+//! - Each flush's bytes are staged through a sender-LOCAL registered
+//!   buffer reused across flushes (round 14); zero-copy transfer
+//!   directly from `PagedKvCache` page memory remains the follow-up.
 //! - The arena capacity is ADAPTIVE (round 9): a receiver built with a
 //!   model config sizes its slots to the worst-case session that model
 //!   can produce (`session_stream_bytes` at max_seq_len — the exact
@@ -297,86 +298,43 @@ impl NixlDescriptor for VramBuffer {
     }
 }
 
-/// One flush's staging buffer, in either memory type. Same framed bytes
-/// either way; only the NIXL descriptor's memory type (and the UCX
-/// transport that moves it) differs.
+/// One flush's VRAM staging buffer (feature `nixl-vram`, round 10):
+/// the framed stream is H2D-copied into a fresh cuda-oxide device
+/// allocation so the NIXL Write exercises the UCX-CUDA device-to-host
+/// path. DRAM staging no longer goes through a per-flush buffer at all
+/// (round 14: the persistent registered [`DramStaging`] accumulator).
+#[cfg(feature = "nixl-vram")]
 enum StagingBuffer {
-    Dram(DramBuffer),
-    #[cfg(feature = "nixl-vram")]
     Vram(VramBuffer),
 }
 
-impl std::fmt::Debug for StagingBuffer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Dram(b) => f.debug_tuple("Dram").field(b).finish(),
-            #[cfg(feature = "nixl-vram")]
-            Self::Vram(b) => f.debug_tuple("Vram").field(b).finish(),
-        }
-    }
-}
-
+#[cfg(feature = "nixl-vram")]
 impl StagingBuffer {
-    fn new(kind: StagingMem, stream: Vec<u8>) -> Result<Self, TransferError> {
-        match kind {
-            StagingMem::Dram => Ok(Self::Dram(DramBuffer::new(stream))),
-            #[cfg(feature = "nixl-vram")]
-            StagingMem::Vram => Ok(Self::Vram(VramBuffer::from_host(&stream)?)),
-            #[cfg(not(feature = "nixl-vram"))]
-            StagingMem::Vram => Err(TransferError::Backend(
-                "VRAM staging requires the nixl-vram feature (cuda-core)".into(),
-            )),
-        }
+    fn new(stream: Vec<u8>) -> Result<Self, TransferError> {
+        Ok(Self::Vram(VramBuffer::from_host(&stream)?))
     }
 
     fn register_with(&mut self, agent: &Agent) -> Result<(), TransferError> {
         match self {
-            Self::Dram(b) => b.register_with(agent),
-            #[cfg(feature = "nixl-vram")]
             Self::Vram(b) => b.register_with(agent),
         }
     }
+}
 
-    fn mem_type(&self) -> MemType {
+#[cfg(feature = "nixl-vram")]
+impl nixl_sys::MemoryRegion for StagingBuffer {
+    fn size(&self) -> usize {
         match self {
-            Self::Dram(_) => MemType::Dram,
-            #[cfg(feature = "nixl-vram")]
-            Self::Vram(_) => MemType::Vram,
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Dram(b) => b.data.len(),
-            #[cfg(feature = "nixl-vram")]
             Self::Vram(b) => b.buf.len(),
         }
     }
-}
 
-impl nixl_sys::MemoryRegion for StagingBuffer {
-    fn size(&self) -> usize {
-        self.len()
-    }
-
-    // safety: the Dram arm is a plain host pointer; the Vram arm is a
-    // device address consumed by the NIXL C API only
+    // safety: the Vram arm is a device address consumed by the NIXL C
+    // API only
     unsafe fn as_ptr(&self) -> *const u8 {
         match self {
-            Self::Dram(b) => b.data.as_ptr(),
-            #[cfg(feature = "nixl-vram")]
             Self::Vram(b) => b.buf.cu_deviceptr() as usize as *const u8,
         }
-    }
-}
-
-impl NixlDescriptor for StagingBuffer {
-    fn mem_type(&self) -> MemType {
-        StagingBuffer::mem_type(self)
-    }
-
-    fn device_id(&self) -> u64 {
-        0
     }
 }
 use std::collections::VecDeque;
@@ -1038,6 +996,76 @@ impl TransferEndpoint for NixlReceiver {
     }
 }
 
+/// Sender-side accumulation + staging for outgoing flushes (round 14).
+///
+/// `Dram` (the default): the framed stream is built DIRECTLY inside one
+/// registered buffer — appends never leave it, so the ship path is ONE
+/// pass over the KV bytes and NIXL registration happens once per
+/// geometric growth, not once per flush (the round 1-13 shape allocated
+/// a fresh staging buffer and registered it on EVERY flush — the
+/// dominant fixed per-flush cost measured in UPDATE 12's ranked list).
+/// The buffer is sender-LOCAL and freely reusable: only the REMOTE
+/// arena is double-buffered by the seq/ack protocol, which is untouched
+/// (a flush only reuses its own staging after the Write completed
+/// locally, which `flush` waits for).
+///
+/// `Vram` (feature `nixl-vram`): host-side accumulation, per-flush H2D
+/// into a fresh device staging buffer (the round-10 shape — the bytes
+/// must cross to the device before the Write anyway).
+enum SenderOut {
+    Dram(DramStaging),
+    #[cfg(feature = "nixl-vram")]
+    Host(Vec<u8>),
+}
+
+/// Registered, geometrically-grown staging buffer; the stream occupies
+/// `data[..used]` and `data.len()` is the registered capacity.
+struct DramStaging {
+    buf: DramBuffer,
+    used: usize,
+}
+
+impl DramStaging {
+    fn new() -> Self {
+        Self {
+            buf: DramBuffer::new(Vec::new()),
+            used: 0,
+        }
+    }
+
+    /// Ensure capacity for `need` stream bytes, re-registering only on
+    /// growth (the old registration is dropped BEFORE the resize — a
+    /// registered region must describe a live allocation).
+    fn reserve(&mut self, agent: &Agent, need: usize) -> Result<(), TransferError> {
+        if need <= self.buf.data.len() {
+            return Ok(());
+        }
+        self.buf._handle = None;
+        let new_cap = need.max(self.buf.data.len().saturating_mul(2));
+        self.buf.data.resize(new_cap, 0);
+        self.buf.register_with(agent)
+    }
+
+    fn append(&mut self, agent: &Agent, bytes: &[u8]) -> Result<(), TransferError> {
+        let need = self.used + bytes.len();
+        self.reserve(agent, need)?;
+        self.buf.data[self.used..need].copy_from_slice(bytes);
+        self.used = need;
+        Ok(())
+    }
+
+    /// Append one page's framed bytes (tag + wire body) straight into
+    /// the staging buffer — no per-page temporary, one pass.
+    fn append_page(&mut self, agent: &Agent, page: &ShippedPage) -> Result<(), TransferError> {
+        let need = self.used + 1 + page.wire_len();
+        self.reserve(agent, need)?;
+        self.buf.data[self.used] = 0x00;
+        page.write_bytes_into(&mut self.buf.data[self.used + 1..need]);
+        self.used = need;
+        Ok(())
+    }
+}
+
 pub struct NixlSender {
     agent: Agent,
     _backend: Backend,
@@ -1052,7 +1080,7 @@ pub struct NixlSender {
     /// (embedded at the DRAM arena's tail, or the separate DRAM
     /// registration of a VRAM-arena receiver).
     remote_ack_addr: usize,
-    pending: Vec<u8>,
+    out: SenderOut,
     exchange: MdExchange,
     receiver_name: String,
     /// Seq of the next flush (1-based; 0 = nothing flushed yet).
@@ -1061,10 +1089,6 @@ pub struct NixlSender {
     ack_seq: u64,
     /// Registered 8-byte destination for ack-word NIXL Reads.
     ack_buf: DramBuffer,
-    /// Where each flush's stream is staged before the NIXL Write
-    /// (round 10: VRAM staging rides the UCX-CUDA path). The ack read
-    /// is ALWAYS Dram — the receiver's arena and ack word stay in DRAM.
-    staging: StagingMem,
 }
 
 fn ack_timeout() -> Duration {
@@ -1107,6 +1131,14 @@ impl NixlSender {
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         let mut ack_buf = DramBuffer::new(vec![0u8; ACK_BYTES]);
         ack_buf.register_with(&agent)?;
+        let out = match staging {
+            StagingMem::Dram => SenderOut::Dram(DramStaging::new()),
+            #[cfg(feature = "nixl-vram")]
+            StagingMem::Vram => SenderOut::Host(Vec::new()),
+            // rejected above when the feature is off
+            #[cfg(not(feature = "nixl-vram"))]
+            StagingMem::Vram => unreachable!(),
+        };
         Ok(Self {
             agent,
             _backend: backend,
@@ -1115,13 +1147,12 @@ impl NixlSender {
             remote_len: 0,
             remote_mem: ArenaMem::Dram,
             remote_ack_addr: 0,
-            pending: Vec::new(),
+            out,
             exchange: exchange.clone(),
             receiver_name: receiver_name.to_string(),
             next_seq: 0,
             ack_seq: 0,
             ack_buf,
-            staging,
         })
     }
 
@@ -1138,6 +1169,11 @@ impl NixlSender {
         // the announced ack word is always Dram (embedded in a DRAM arena
         // or the separate registration of a VRAM-arena receiver)
         let deadline = std::time::Instant::now() + ack_timeout();
+        // adaptive cadence (round 14): poll fast first (the receiver
+        // usually applies within µs-ms of the notification), back off to
+        // the old 2 ms cadence — the fixed 2 ms sleeps dominated
+        // small-flush latency (UPDATE 12 bottleneck 3)
+        let mut poll = Duration::from_micros(50);
         loop {
             let mut local_dlist = XferDescList::new(MemType::Dram)
                 .map_err(|e| TransferError::Backend(e.to_string()))?;
@@ -1163,6 +1199,7 @@ impl NixlSender {
                 .post_xfer_req(&req, None)
                 .map_err(|e| TransferError::Backend(e.to_string()))?;
             let read_done = std::time::Instant::now() + Duration::from_secs(10);
+            let mut backoff = Duration::from_micros(50);
             loop {
                 let status = self
                     .agent
@@ -1174,7 +1211,8 @@ impl NixlSender {
                 if std::time::Instant::now() >= read_done {
                     return Err(TransferError::Backend("ack read timed out".into()));
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(2));
             }
             let ack = u64::from_le_bytes(
                 self.ack_buf.data[0..ACK_BYTES]
@@ -1194,7 +1232,8 @@ impl NixlSender {
                     self.ack_seq
                 )));
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(poll);
+            poll = (poll * 2).min(Duration::from_millis(2));
         }
     }
 
@@ -1203,7 +1242,12 @@ impl NixlSender {
     /// transfer completes locally AND the slot's previous occupant has
     /// been consumed by the receiver (ack-word backpressure).
     pub fn flush(&mut self) -> Result<(), TransferError> {
-        if self.pending.is_empty() {
+        let stream_len = match &self.out {
+            SenderOut::Dram(s) => s.used,
+            #[cfg(feature = "nixl-vram")]
+            SenderOut::Host(v) => v.len(),
+        };
+        if stream_len == 0 {
             return Ok(());
         }
         if self.remote_name.is_none() {
@@ -1237,8 +1281,6 @@ impl NixlSender {
         let seq = self.next_seq + 1;
         let (slot_bytes, _) = arena_layout(self.remote_len);
 
-        let stream = std::mem::take(&mut self.pending);
-        let stream_len = stream.len();
         if self.remote_len > 0 && stream_len > slot_bytes {
             return Err(TransferError::Backend(format!(
                 "stream {stream_len}B exceeds receiver arena slot {slot_bytes}B — the \
@@ -1255,19 +1297,34 @@ impl NixlSender {
         let slot = ((seq - 1) % 2) as usize;
         let dst = self.remote_addr + slot * slot_bytes;
 
-        let mut local = StagingBuffer::new(self.staging, stream)?;
-        local.register_with(&self.agent)?;
+        // Staging for this flush. The DRAM arm Writes straight out of
+        // the persistent registered accumulator (round 14: one pass, no
+        // per-flush allocation/registration); the VRAM arm keeps the
+        // round-10 shape — a fresh device buffer per flush, H2D-staged.
+        #[cfg(feature = "nixl-vram")]
+        let mut vram_local: Option<StagingBuffer> = None;
+        let (local_mem, local_addr): (MemType, usize) = match &mut self.out {
+            SenderOut::Dram(s) => (MemType::Dram, s.buf.data.as_ptr() as usize),
+            #[cfg(feature = "nixl-vram")]
+            SenderOut::Host(v) => {
+                let stream = std::mem::take(v);
+                let mut local = StagingBuffer::new(stream)?;
+                local.register_with(&self.agent)?;
+                let addr = match &local {
+                    StagingBuffer::Vram(b) => b.device_ptr(),
+                };
+                vram_local = Some(local);
+                (MemType::Vram, addr)
+            }
+        };
 
-        let mut local_dlist = XferDescList::new(local.mem_type())
+        let mut local_dlist = XferDescList::new(local_mem)
             .map_err(|e| TransferError::Backend(e.to_string()))?;
-        local_dlist
-            .add_storage_desc(&local)
-            .map_err(|e| TransferError::Backend(e.to_string()))?;
+        local_dlist.add_desc(local_addr, stream_len, 0);
         // round 11: the remote descriptor list's MemType follows the
         // announced arena (Dram default; Vram receivers are written
         // host→device through UCX-CUDA). NIXL pairs local/remote
-        // descriptors by size; the remote desc must cover exactly the
-        // stream bytes at the slot's base.
+        // descriptors by size; both descs cover exactly the stream bytes.
         let mut remote_dlist = XferDescList::new(self.remote_mem.mem_type())
             .map_err(|e| TransferError::Backend(e.to_string()))?;
         remote_dlist.add_desc(dst, stream_len, 0);
@@ -1295,6 +1352,8 @@ impl NixlSender {
             .map_err(|e| TransferError::Backend(e.to_string()))?;
 
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        // adaptive cadence: same round-14 treatment as the ack poll
+        let mut backoff = Duration::from_micros(50);
         loop {
             let status = self
                 .agent
@@ -1306,8 +1365,16 @@ impl NixlSender {
             if std::time::Instant::now() >= deadline {
                 return Err(TransferError::Backend("transfer timed out".into()));
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_millis(2));
         }
+        // the transfer completed locally: the staging bytes are consumed
+        // and the accumulator is free for the next flush
+        if let SenderOut::Dram(s) = &mut self.out {
+            s.used = 0;
+        }
+        #[cfg(feature = "nixl-vram")]
+        drop(vram_local);
         // only advance on full success: a failed flush poisons the sender
         // (documented v2 limit)
         self.next_seq = seq;
@@ -1317,17 +1384,34 @@ impl NixlSender {
 
 impl TransferEndpoint for NixlSender {
     fn send_pages(&mut self, pages: Vec<ShippedPage>) -> Result<(), TransferError> {
-        for p in pages {
-            self.pending.push(0x00);
-            self.pending.extend_from_slice(&p.to_bytes());
+        match &mut self.out {
+            SenderOut::Dram(s) => {
+                for p in &pages {
+                    s.append_page(&self.agent, p)?;
+                }
+            }
+            #[cfg(feature = "nixl-vram")]
+            SenderOut::Host(v) => {
+                for p in pages {
+                    v.push(0x00);
+                    v.extend_from_slice(&p.to_bytes());
+                }
+            }
         }
         Ok(())
     }
 
     fn send_header(&mut self, header: &SessionHeader) -> Result<(), TransferError> {
-        self.pending.push(0xFF);
-        self.pending.extend_from_slice(&header.to_bytes());
-        Ok(())
+        let mut frame = vec![0xFFu8];
+        frame.extend_from_slice(&header.to_bytes());
+        match &mut self.out {
+            SenderOut::Dram(s) => s.append(&self.agent, &frame),
+            #[cfg(feature = "nixl-vram")]
+            SenderOut::Host(v) => {
+                v.extend_from_slice(&frame);
+                Ok(())
+            }
+        }
     }
 
     fn poll(&mut self) -> Result<Vec<Arrived>, TransferError> {

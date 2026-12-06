@@ -67,9 +67,7 @@ impl SessionHeader {
         out.extend_from_slice(&self.block_size.to_le_bytes());
         out.extend_from_slice(&self.session_id.to_le_bytes());
         out.extend_from_slice(&(self.last_logits.len() as u32).to_le_bytes());
-        for f in &self.last_logits {
-            out.extend_from_slice(&f.to_le_bytes());
-        }
+        append_f32_le(&mut out, &self.last_logits);
         out
     }
 
@@ -83,10 +81,7 @@ impl SessionHeader {
         if bytes.len() != 52 + n_logits * 4 {
             return None;
         }
-        let last_logits = bytes[52..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let last_logits = decode_f32_le(&bytes[52..]);
         Some(Self {
             position: rd_u64(0),
             seed: rd_u64(8),
@@ -111,17 +106,31 @@ pub struct ShippedPage {
 }
 
 impl ShippedPage {
+    /// Exact wire size of this page: 1 stream tag + 20 header bytes +
+    /// 4 B per f32 k/v element (see [`session_stream_bytes`]).
+    pub fn wire_len(&self) -> usize {
+        20 + (self.k.len() + self.v.len()) * 4
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + (self.k.len() + self.v.len()) * 4);
-        out.extend_from_slice(&self.id.layer.to_le_bytes());
-        out.extend_from_slice(&self.id.block.to_le_bytes());
-        out.extend_from_slice(&self.valid_tokens.to_le_bytes());
-        out.extend_from_slice(&(self.k.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.v.len() as u32).to_le_bytes());
-        for f in self.k.iter().chain(self.v.iter()) {
-            out.extend_from_slice(&f.to_le_bytes());
-        }
+        let mut out = vec![0u8; self.wire_len()];
+        self.write_bytes_into(&mut out);
         out
+    }
+
+    /// Serialize into `out` (exactly [`Self::wire_len`] bytes — the
+    /// sender's staging path writes straight into the registered buffer,
+    /// no per-page temporary).
+    pub fn write_bytes_into(&self, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), self.wire_len());
+        out[0..4].copy_from_slice(&self.id.layer.to_le_bytes());
+        out[4..8].copy_from_slice(&self.id.block.to_le_bytes());
+        out[8..12].copy_from_slice(&self.valid_tokens.to_le_bytes());
+        out[12..16].copy_from_slice(&(self.k.len() as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.v.len() as u32).to_le_bytes());
+        let kn = self.k.len() * 4;
+        copy_f32_le(&mut out[20..20 + kn], &self.k);
+        copy_f32_le(&mut out[20 + kn..], &self.v);
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -139,18 +148,9 @@ impl ShippedPage {
         if bytes.len() != 20 + (k_len + v_len) * 4 {
             return None;
         }
-        let mut k = Vec::with_capacity(k_len);
-        let mut v = Vec::with_capacity(v_len);
-        // index loops (not chunks_exact + map/collect): symbolic-length
-        // iterator chains grind CBMC's unwinding phase
-        for i in 0..k_len {
-            let o = 20 + i * 4;
-            k.push(f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()));
-        }
-        for i in 0..v_len {
-            let o = 20 + (k_len + i) * 4;
-            v.push(f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()));
-        }
+        let kn = k_len * 4;
+        let k = decode_f32_le(&bytes[20..20 + kn]);
+        let v = decode_f32_le(&bytes[20 + kn..]);
         Some(Self {
             id,
             valid_tokens,
@@ -158,6 +158,85 @@ impl ShippedPage {
             v,
         })
     }
+}
+
+// -- bulk LE f32 codec ---------------------------------------------------
+//
+// The wire format is fixed-width little-endian f32. On a little-endian
+// host `f32::to_le_bytes`/`from_le_bytes` are the identity mapping of
+// the in-memory bytes, so the production codec is ONE bulk byte copy —
+// bit-identical to the per-element loop by construction (the round-14
+// change; the loop form remains for big-endian hosts and, crucially,
+// for Kani, where the memcpy intrinsic is opaque to CBMC and the
+// per-element index loop is the verified shape — see
+// page_roundtrip_arbitrary).
+
+/// Copy `vals` as LE f32 words into `dst` (`dst.len() == vals.len()*4`).
+#[cfg(all(target_endian = "little", not(kani)))]
+#[inline]
+fn copy_f32_le(dst: &mut [u8], vals: &[f32]) {
+    // safety: reading any initialized f32 memory as raw bytes is sound
+    // (u8 has no invalid bit patterns and alignment 1); the LE host
+    // makes the byte order the wire's LE by definition.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            vals.as_ptr() as *const u8,
+            dst.as_mut_ptr(),
+            vals.len() * 4,
+        );
+    }
+}
+
+#[cfg(any(not(target_endian = "little"), kani))]
+#[inline]
+fn copy_f32_le(dst: &mut [u8], vals: &[f32]) {
+    for (i, f) in vals.iter().enumerate() {
+        dst[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+}
+
+/// Append `vals` as LE f32 words to `out`.
+#[inline]
+fn append_f32_le(out: &mut Vec<u8>, vals: &[f32]) {
+    let n = vals.len() * 4;
+    out.reserve(n);
+    let o = out.len();
+    // safety: the reserved region is inside the allocation; u8 has no
+    // invalid values, so a panic between set_len and the copy cannot
+    // expose invalid memory through Drop.
+    unsafe {
+        out.set_len(o + n);
+    }
+    copy_f32_le(&mut out[o..], vals);
+}
+
+/// Decode `bytes` (a whole number of LE f32 words) into a Vec.
+#[cfg(all(target_endian = "little", not(kani)))]
+#[inline]
+fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
+    let n = bytes.len() / 4;
+    let mut out = Vec::<f32>::with_capacity(n);
+    // safety: the destination is n slots inside the Vec's f32-aligned
+    // allocation; every bit pattern is a valid f32, and on an LE host
+    // the byte copy is exactly per-element from_le_bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, n * 4);
+        out.set_len(n);
+    }
+    out
+}
+
+#[cfg(any(not(target_endian = "little"), kani))]
+fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
+    // index loops (not chunks_exact + map/collect): symbolic-length
+    // iterator chains grind CBMC's unwinding phase
+    let n = bytes.len() / 4;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = i * 4;
+        out.push(f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()));
+    }
+    out
 }
 
 #[derive(Debug, thiserror::Error)]
