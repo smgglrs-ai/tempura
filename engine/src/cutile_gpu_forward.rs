@@ -27726,21 +27726,21 @@ impl CutileGpuModel {
             let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
             let sw_cell = self.mla_take_buf(&st.sel_weight, n_used);
             let bias = self.mla_take_buf(&st.route_bias, n_experts);
-            self.moe_route_ptx
-                .as_ref()
-                .unwrap()
-                .route(
-                    &logits_dev,
-                    &bias,
-                    &se_cell,
-                    &sw_cell,
-                    n_experts,
-                    n_used,
-                    false,
-                    true,
-                    w_scale,
-                )
-                .ok()?;
+            let route_r = self.moe_route_ptx.as_ref().unwrap().route(
+                &logits_dev,
+                &bias,
+                &se_cell,
+                &sw_cell,
+                n_experts,
+                n_used,
+                false,
+                true,
+                w_scale,
+            );
+            if let Err(e) = &route_r {
+                eprintln!("[q4-graph] moe route failed under capture? err={e:?}");
+            }
+            route_r.ok()?;
             se = se_cell.clone();
             *st.sel_expert.borrow_mut() = Some(se_cell);
             *st.sel_weight.borrow_mut() = Some(sw_cell);
