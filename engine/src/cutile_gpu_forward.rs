@@ -27881,9 +27881,15 @@ impl CutileGpuModel {
         *st.u_out.borrow_mut() = Some(u_out.clone());
         let act = {
             let mut sc = st.silu_scratch.borrow_mut();
-            self.cutile_elementwise
-                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream)
-                .ok()?
+            let r = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream);
+            if let Err(e) = &r {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: moe silu (d2d) failed: {e:?}");
+                }
+            }
+            r.ok()?
         };
         *st.silu_scratch.borrow_mut() = Some(act.clone());
         let slots = self.mla_take_buf(&st.slots, n_used * h);
