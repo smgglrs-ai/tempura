@@ -572,7 +572,7 @@ mod tests {
                 &stream,
                 &up(&stream, &slots),
                 &api::copy_host_vec_to_device(&Arc::new(sel_e.clone()))
-                    .sync_on(stream)
+                    .sync_on(&stream)
                     .map_err(|e| e.to_string())
                     .unwrap()
                     .into(),
@@ -610,7 +610,7 @@ mod tests {
                 &stream,
                 &up(&stream, &slots),
                 &api::copy_host_vec_to_device(&Arc::new(sel_e.clone()))
-                    .sync_on(stream)
+                    .sync_on(&stream)
                     .map_err(|e| e.to_string())
                     .unwrap()
                     .into(),
