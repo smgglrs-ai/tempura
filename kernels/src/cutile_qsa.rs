@@ -117,27 +117,36 @@ pub mod kernels {
         out.store(acc * broadcast_scalar(inv_sqrt_idx, shape![1]));
     }
 
-    /// Selected-cells gather attention: dense GQA over the cells the
-    /// indexer selected, with CELL-INDEX INDIRECTION into the
-    /// per-session k/v pools (k_pool rows are [kv_dim] = kv_blocks
-    /// blocks of HD; head h reads block cell*kv_blocks + h/rep).
-    /// Online softmax (exp2 trick, the cutile_flash_attn_head algebra)
-    /// -- the CPU two-pass order differs by the usual sum-order class.
-    /// Grid: n_heads.
+    /// Selected-cells gather attention, SPLIT over cells (flash-decoding,
+    /// the cutile_flash_attn_heads_paged_mla_split pattern): grid
+    /// n_heads*splits, program (h, s) covers cells
+    /// [s*chunk, (s+1)*chunk) with chunk = ceil(n_cells/splits); writes
+    /// partial (acc, m, l) into `pacc` [n_heads*splits*HD] and the
+    /// per-program scalars `pm`/`pl` [n_heads*splits] (empty ranges
+    /// store m=-inf, l=0, acc=0 -- the combine treats them as no-ops).
+    /// Online softmax per split.
     #[cutile::entry()]
-    pub fn qsa_gather_attn<const HD: i32>(
-        out: &mut Tensor<f32, { [HD] }>,
+    pub fn qsa_gather_attn_split<const HD: i32>(
+        pacc: &mut Tensor<f32, { [HD] }>,
+        pm: &mut Tensor<f32, { [1] }>,
+        pl: &mut Tensor<f32, { [1] }>,
         q: &Tensor<f32, { [-1] }>,
         k_pool: &Tensor<f32, { [-1] }>,
         v_pool: &Tensor<f32, { [-1] }>,
         cells: &Tensor<i32, { [-1] }>,
         n_cells: i32,
+        splits: i32,
         kv_blocks: i32,
         rep: i32,
         scale: f32,
     ) {
-        let h = program_id(0);
+        let pid = program_id(0);
+        let h = pid / splits;
+        let s = pid % splits;
         let kv_h = h / rep;
+        let chunk = (n_cells + splits - 1) / splits;
+        let c0 = s * chunk;
+        let c1 = if c0 + chunk < n_cells { c0 + chunk } else { n_cells };
         let q_tile: Tile<f32, { [HD] }> = q.partition(shape![HD]).load([h]);
         let part_k = k_pool.partition(shape![HD]);
         let part_v = v_pool.partition(shape![HD]);
@@ -148,8 +157,8 @@ pub mod kernels {
         let two: Tile<f32, { [] }> = constant(2.0_f32, shape![]);
         let log2_val: f32 = tile_to_scalar(log(two));
         let scale_log2: Tile<f32, { [1] }> = broadcast_scalar(scale / log2_val, shape![1]);
-        let mut c: i32 = 0;
-        while c < n_cells {
+        let mut c: i32 = c0;
+        while c < c1 {
             let cell_t: Tile<i32, { [1] }> = cs.load([c]);
             let cell: i32 = tile_to_scalar(cell_t.reshape(shape![]));
             let blk = cell * kv_blocks + kv_h;
@@ -165,7 +174,47 @@ pub mod kernels {
             m = m_new;
             c = c + 1;
         }
-        out.store(true_div(acc, l.broadcast(shape![HD])));
+        pacc.store(acc);
+        pm.store(m);
+        pl.store(l);
+    }
+
+    /// Combine the split gather partials in ASCENDING split order
+    /// (fixed, deterministic): out = (sum_s acc_s * exp2(m_s - m_g)) /
+    /// (sum_s l_s * exp2(m_s - m_g)). Grid: n_heads.
+    #[cutile::entry()]
+    pub fn qsa_attn_combine<const HD: i32>(
+        out: &mut Tensor<f32, { [HD] }>,
+        pacc: &Tensor<f32, { [-1] }>,
+        pm: &Tensor<f32, { [-1] }>,
+        pl: &Tensor<f32, { [-1] }>,
+        splits: i32,
+    ) {
+        let h = program_id(0);
+        let m_part = pm.partition(shape![1]);
+        let l_part = pl.partition(shape![1]);
+        let acc_part = pacc.partition(shape![HD]);
+        // global max over the splits (ascending order)
+        let mut m_g: Tile<f32, { [1] }> = constant(f32::NEG_INFINITY, shape![1]);
+        let mut s: i32 = 0;
+        while s < splits {
+            let m_s: Tile<f32, { [1] }> = m_part.load([h * splits + s]);
+            m_g = max_tile(m_g, m_s);
+            s = s + 1;
+        }
+        let mut l_g: Tile<f32, { [1] }> = constant(0.0_f32, shape![1]);
+        let mut acc: Tile<f32, { [HD] }> = constant(0.0_f32, shape![HD]);
+        s = 0;
+        while s < splits {
+            let m_s: Tile<f32, { [1] }> = m_part.load([h * splits + s]);
+            let l_s: Tile<f32, { [1] }> = l_part.load([h * splits + s]);
+            let w: Tile<f32, { [1] }> = exp2(m_s - m_g, ftz::Disabled);
+            l_g = l_g + l_s * w;
+            let a_s: Tile<f32, { [HD] }> = acc_part.load([h * splits + s]);
+            acc = acc + a_s * w.broadcast(shape![HD]);
+            s = s + 1;
+        }
+        out.store(true_div(acc, l_g.broadcast(shape![HD])));
     }
 
     /// Sigmoid output gate, in place on the attention output:
@@ -394,10 +443,11 @@ impl CutileQsa {
         Arc::new(view)
     }
 
-    /// Selected-cells gather attention (online softmax). `q`
-    /// [n_heads*hd] (normed + roped); `k_pool`/`v_pool` flat
-    /// [len*kv_dim] rows; `cells` [n_cells] i32 cell indices. Returns
-    /// [n_heads*hd] (pooled).
+    /// Selected-cells gather attention (flash-decoding: split over
+    /// cells + fixed-order combine). `q` [n_heads*hd] (normed + roped);
+    /// `k_pool`/`v_pool` flat [len*kv_dim] rows; `cells` [n_cells] i32
+    /// cell indices. Returns [n_heads*hd] (pooled). The split count is
+    /// n_cells-only (deterministic, composition-stable).
     #[allow(clippy::too_many_arguments)]
     pub fn gather_attn(
         &self,
@@ -417,15 +467,24 @@ impl CutileQsa {
         if q.size() < n || kv_dim % hd != 0 || n_heads % n_kv_heads != 0 || cells.size() < n_cells {
             return Err(KernelError::DimensionMismatch { expected: n, got: q.size() });
         }
+        // ~24 cells per program: enough CTAs to fill the SMs without
+        // exploding the combine's partials traffic.
+        let splits = n_cells.div_ceil(24).clamp(1, 128);
         let out = self.take_buf(stream, n)?;
-        let (out_p, _, _, _, _, _, _, _, _) = unsafe {
-            kernels::qsa_gather_attn(
-                out.partition([hd]),
+        let pacc = self.take_buf(stream, n_heads * splits * hd)?;
+        let pm = self.take_buf(stream, n_heads * splits)?;
+        let pl = self.take_buf(stream, n_heads * splits)?;
+        let (pacc_p, pm_p, pl_p, _, _, _, _, _, _, _, _, _) = unsafe {
+            kernels::qsa_gather_attn_split(
+                pacc.partition([hd]),
+                pm.partition([1]),
+                pl.partition([1]),
                 q.clone(),
                 k_pool.clone(),
                 v_pool.clone(),
                 cells.clone(),
                 n_cells as i32,
+                splits as i32,
                 (kv_dim / hd) as i32,
                 (n_heads / n_kv_heads) as i32,
                 scale,
@@ -434,6 +493,22 @@ impl CutileQsa {
             .async_on(stream)
             .map_err(err)?
         };
+        let pacc_t = pacc_p.unpartition();
+        let pm_t = pm_p.unpartition();
+        let pl_t = pl_p.unpartition();
+        let (out_p, _, _, _, _) = unsafe {
+            kernels::qsa_attn_combine(
+                out.partition([hd]),
+                pacc_t.clone().into(),
+                pm_t.clone().into(),
+                pl_t.clone().into(),
+                splits as i32,
+            )
+            .generics(vec![hd.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        let _ = (pacc_t, pm_t, pl_t);
         Ok(Arc::new(out_p.unpartition()))
     }
 
