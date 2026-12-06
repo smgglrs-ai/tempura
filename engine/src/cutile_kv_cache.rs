@@ -336,6 +336,13 @@ impl CutileKvCache {
         })
     }
 
+    /// Pages `new_pooled`/`ensure_capacity` add on top of the requested
+    /// run size so a fresh sequence does not realloc on its second chunk.
+    /// Pool creators MUST size the pool for this headroom or the initial
+    /// allocation fails with "KV pool exhausted" even though the pool
+    /// holds the requested token count.
+    pub const GROWTH_HEADROOM_PAGES: usize = 16;
+
     /// Pooled mode: hold a run of `initial_tokens` (rounded up to pages,
     /// with growth headroom) from a shared [`GpuKvPagePool`].
     ///
@@ -363,7 +370,7 @@ impl CutileKvCache {
         let need_pages = initial_tokens.div_ceil(block_size);
         // Growth headroom: at least +256 tokens so a fresh sequence does
         // not realloc on its second chunk.
-        let alloc_pages = need_pages.max(initial_tokens.div_ceil(block_size) + 16);
+        let alloc_pages = need_pages.max(initial_tokens.div_ceil(block_size) + Self::GROWTH_HEADROOM_PAGES);
         let (base_page, run_pages, k_device, v_device, gpu_max_seq_len) = {
             let mut p = pool
                 .lock()
@@ -1746,7 +1753,9 @@ mod tests {
         // new_pooled rounds `initial_tokens` up with growth headroom
         // (+16 pages min) -- the pool must hold that or allocation
         // fails with "KV pool exhausted" (the pool itself is fine).
-        let total_pages = CutileKvCache::pages_for_tokens(4) + 16 + 8;
+        let total_pages = CutileKvCache::pages_for_tokens(4)
+            + CutileKvCache::GROWTH_HEADROOM_PAGES
+            + 8;
         let pool = GpuKvPagePool::new_with_dims(
             config.num_layers,
             kv_dim,

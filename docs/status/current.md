@@ -1,3 +1,63 @@
+**STATUS 2026-12-06b (branch `kv-pool-headroom-fix`: FIX — the Llama ppl
+GPU arm's model.rs:6123 panic, pre-existing on main since 039fd64
+(2026-12-04, the qwen4 round's eval-context clamp). Root cause is NOT
+the mmap-typed loader (Llama Q4_K_M's norms are F32 in the file; both
+loader paths serve get_f32 fine — the CPU arm was green throughout):
+039fd64 clamped the eval config's max_seq_len to n_ctx (512), which
+collapsed the wrapper's dedicated KV page pool to a TOKEN-EXACT 512
+tokens / 32 pages — while CutileKvCache::new_pooled allocates its
+initial run with +16 growth-headroom pages. The initial allocation
+failed with "KV pool exhausted", leaving gpu_kv_cache=None, so every
+forward fell back to the CPU path — but free_gpu_uploaded had ALREADY
+pruned the norm weights from qw, and forward_quantized's
+input_ln.unwrap() panicked at model.rs:6123. Before 039fd64 the pool
+was sized from the native 131k max_seq_len, so the headroom always
+fit. The recorded 2026-11-28 "225x" battery failure is a DIFFERENT,
+already-fixed bug (the shared-quantize cache corruption, same-day
+fix); the plain GPU ppl arm was green between the two. The same
+latent pool/headroom mismatch existed in new_batch_kv_caches (the
+n-run burst), the serving pool, and the eagle pool whenever they are
+token-exact.):**
+
+- (1) THE FIX (87abdc7, two layers): (a) new_pooled's +16 headroom is
+  now the exposed `CutileKvCache::GROWTH_HEADROOM_PAGES` and EVERY
+  pool creator sizes for it — the wrapper's dedicated pool, the
+  batch pool (n runs x headroom), the serving pool, the eagle pool;
+  (b) `free_gpu_uploaded` is gated on `gpu_kv_cache.is_some()` — a
+  failed KV cache means the CPU fallback path is live and needs the
+  host weights (a pruned map turns the fallback into norm-weight
+  unwrap panics; this is the load-bearing safety net independent of
+  the sizing fix).
+- (2) GATES (fishtank, Llama-3.1-8B-Instruct Q4_K_M): the Llama ppl
+  GPU arm GREEN AGAIN — 8 chunks, GPU ppl 8.0161 (0 NaN, 11.9 s), CPU
+  arm 8.0345 (0 NaN, unchanged), GPU/CPU **0.9977x**, GPU/llama.cpp
+  **0.9996x** (the standing ~1.000 class); the pool now logs 48 pages
+  and the cache allocates ("GPU KV cache allocated (32 layers x 768
+  tokens cap x 1024 kv_dim)"). bench-real-model fingerprints held
+  EXACTLY on both the pre- and post-rebase builds: prefill
+  **170541132943326** det=OK, decode **203820431232949**, 0 NaN,
+  prefill 9867-10222 tok/s (the 9860 class), decode 231-233 tok/s.
+  engine cutile_kv_cache tests 5/5 (incl. the spec_row_views pool
+  test now using the constant).
+- (3) OTHER-FAMILY SPOT-CHECKS (2 chunks, same-corpus CPU-vs-GPU —
+  these arms were exposed to the same pool bug since 039fd64 since
+  they share the wrapper's dedicated pool): gemma-4-E2B-it Q4_K_M CPU
+  115.7561 / GPU 116.3330 = **1.0050x**; DeepSeek-V2-Lite Q4_K_M (MLA)
+  CPU 5.4006 / GPU 5.3861 = **0.9973x**; Ternary-Bonsai-2-4B Q2_0
+  (hybrid — uses the dedicated non-pooled cache, unaffected by
+  construction) CPU 16.6965 / GPU 16.6974 = **1.0001x**. All green,
+  0 NaN. (2-chunk numbers vs 32-chunk recorded refs are NOT
+  comparable — chunk-subset variance; the same-corpus CPU arm is the
+  reference.)
+- (4) NOTE (contention incident, no code impact): one gate attempt
+  died to a plain CUDA OOM (gemm_q6k_prefill_mma128 partials alloc)
+  because a concurrent 32-chunk qwen4 ppl run from the qwen4gpu6
+  session grabbed 22.7 GB mid-window; rerun clean once the GPU freed.
+  Merge base: origin/main @ 1c68d25 (the fp8-weights merge); the
+  qwen4gpu6 branch's unmerged q4-qsa/q4-res commits are NOT dragged
+  in (the original branch was accidentally cut from that tip —
+  rebuilt by cherry-pick onto main).
+
 **STATUS 2026-12-06 (branch `fp8-weights`: the FP8-WEIGHTS verdict round —
 NEGATIVE RESULT, the standing fp8-sim rule applied to the
 e4m3-weights/Q8-activations class BEFORE any kernel work: the class

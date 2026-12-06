@@ -12356,16 +12356,21 @@ impl CutileInferenceWrapper {
                             crate::cutile_kv_cache::GPU_KV_MAX_SEQ_LEN.min(cfg.max_seq_len),
                         ))
                         .min(cfg.max_seq_len);
+                    // new_pooled allocates the initial run with
+                    // +GROWTH_HEADROOM_PAGES pages -- size the pool for it,
+                    // or the initial allocation fails with "KV pool
+                    // exhausted" whenever the pool is token-exact (e.g.
+                    // max_seq_len clamped to the eval n_ctx).
+                    let pool_pages = tokens
+                        .div_ceil(tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE)
+                        + crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
                     match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
                         kv_slots,
                         kv_dim,
-                        tokens
-                            .div_ceil(tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE),
+                        pool_pages,
                         stream.clone(),
                     ) {
                         Ok(pool) => {
-                            let pool_pages =
-                                tokens.div_ceil(tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE);
                             eprintln!(
                                 "[cutile] KV page pool: {tokens} tokens ({pool_pages} pages, \
                                  {:.2} GiB; free was {:.1} GiB) -- GPU context cap lifted",
@@ -12413,38 +12418,45 @@ impl CutileInferenceWrapper {
                 // (Q/K/V/O/gate/up/down, layernorms, lm_head) are now GPU-
                 // resident.  Only embed_tokens.weight is still accessed from
                 // CPU during GPU inference (token embedding lookup).
-                if let Some(ref mut qw) = self.model.quantized_weights {
-                    let rss_before = crate::model::current_rss_mb();
-                    if self.model.config.qwen4.is_some() {
-                        // Qwen4 stage 1: host-bridged -- every tensor stays
-                        // CPU/mmap-resident (the norms/small tensors, the
-                        // PLE table gather and the CPU qmm fallback all
-                        // read qw directly).
-                    } else if self.model.config.layer_kinds.is_some() {
-                        // Hybrid: only the FFN + lm_head tensors were
-                        // uploaded -- free exactly those; the host-bridged
-                        // attention (self_attn) and GDN (ssm) weights, every
-                        // norm/bias, and the embedding stay CPU/mmap-resident
-                        // for forward_hybrid's host sublayers.
-                        qw.free_gpu_uploaded_with_pred(|name| {
-                            !name.contains(".mlp.") && name != "lm_head.weight"
-                        });
-                    } else {
-                        // Gemma-4 also keeps the PLE table host-side (per-chunk
-                        // row dequant in forward_gemma4).
-                        let mut keep = vec!["model.embed_tokens.weight"];
-                        if self.model.config.gemma4.is_some() {
-                            keep.push("model.per_layer_token_embd.weight");
+                // ONLY when the GPU KV cache is live: if it failed, every
+                // forward falls back to the CPU path, which reads these
+                // weights -- a pruned map turns the fallback into
+                // input_ln.unwrap() panics (the 2026-12-06 Llama ppl
+                // breakage: "KV pool exhausted" + pruned norms).
+                if self.gpu_kv_cache.is_some() {
+                    if let Some(ref mut qw) = self.model.quantized_weights {
+                        let rss_before = crate::model::current_rss_mb();
+                        if self.model.config.qwen4.is_some() {
+                            // Qwen4 stage 1: host-bridged -- every tensor stays
+                            // CPU/mmap-resident (the norms/small tensors, the
+                            // PLE table gather and the CPU qmm fallback all
+                            // read qw directly).
+                        } else if self.model.config.layer_kinds.is_some() {
+                            // Hybrid: only the FFN + lm_head tensors were
+                            // uploaded -- free exactly those; the host-bridged
+                            // attention (self_attn) and GDN (ssm) weights, every
+                            // norm/bias, and the embedding stay CPU/mmap-resident
+                            // for forward_hybrid's host sublayers.
+                            qw.free_gpu_uploaded_with_pred(|name| {
+                                !name.contains(".mlp.") && name != "lm_head.weight"
+                            });
+                        } else {
+                            // Gemma-4 also keeps the PLE table host-side (per-chunk
+                            // row dequant in forward_gemma4).
+                            let mut keep = vec!["model.embed_tokens.weight"];
+                            if self.model.config.gemma4.is_some() {
+                                keep.push("model.per_layer_token_embd.weight");
+                            }
+                            qw.free_gpu_uploaded(&keep);
                         }
-                        qw.free_gpu_uploaded(&keep);
+                        let rss_after = crate::model::current_rss_mb();
+                        eprintln!(
+                            "[cutile] freed CPU projection weights: {} MB -> {} MB (saved {} MB)",
+                            rss_before,
+                            rss_after,
+                            rss_before.saturating_sub(rss_after)
+                        );
                     }
-                    let rss_after = crate::model::current_rss_mb();
-                    eprintln!(
-                        "[cutile] freed CPU projection weights: {} MB -> {} MB (saved {} MB)",
-                        rss_before,
-                        rss_after,
-                        rss_before.saturating_sub(rss_after)
-                    );
                 }
             }
             Err(e) => {
@@ -12496,7 +12508,11 @@ impl CutileInferenceWrapper {
             .max(n * 256)
             .min(cfg.max_seq_len.max(n * 256));
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
-        let pool_pages = pool_tokens.div_ceil(block_size);
+        // +GROWTH_HEADROOM_PAGES per run: new_pooled allocates each run
+        // with growth headroom, so a token-exact pool would exhaust on
+        // the initial burst.
+        let pool_pages =
+            pool_tokens.div_ceil(block_size) + n * crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
         match crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
             kv_slots,
             kv_dim,
@@ -12560,7 +12576,10 @@ impl CutileInferenceWrapper {
             .unwrap_or(default_tokens)
             .min(cfg.max_seq_len.max(256));
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
-        let pool_pages = tokens.div_ceil(block_size);
+        // +GROWTH_HEADROOM_PAGES: new_pooled demands headroom pages on top
+        // of the run size -- a token-exact pool exhausts on the first run.
+        let pool_pages = tokens.div_ceil(block_size)
+            + crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
         // KV pool dtype: f16 by default (128 KiB/token for Llama-8B GQA --
         // 131k context fits a 32GB card; llama.cpp's default density).
         // Quality-gated 2026-11-15: pooled serving-path ppl on WikiText-2,
@@ -12832,7 +12851,8 @@ impl CutileInferenceWrapper {
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
         let tokens = 4096usize.min(cfg.max_seq_len.max(4096));
-        let pool_pages = tokens.div_ceil(block_size);
+        let pool_pages = tokens.div_ceil(block_size)
+            + crate::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES;
         let pool = crate::cutile_kv_cache::GpuKvPagePool::new_with_dims(
             1,
             kv_dim,
