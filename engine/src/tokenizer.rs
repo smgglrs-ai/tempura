@@ -902,7 +902,8 @@ mod tests {
             .unwrap();
         assert!(rendered.contains("Reasoning effort is set to high."));
         assert!(rendered.contains("<|im_start|>user\nHello<|im_end|>"));
-        assert!(rendered.ends_with("<|im_start|>assistant\n"));
+        // thinking on: the generation prompt leaves the think block OPEN
+        assert!(rendered.ends_with(concat!("assistant\n<", "think", ">")));
         // no-think: the generation prompt closes the block immediately
         let off = tmpl
             .apply_with_opts(&[msg("user", "Hello")], true, &[], Some(false), None)
