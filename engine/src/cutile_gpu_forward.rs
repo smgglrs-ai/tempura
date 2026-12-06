@@ -26828,7 +26828,7 @@ impl CutileGpuModel {
         gi: usize,
         cur: &Arc<Tensor<f32>>,
         p0: usize,
-        gctl: Option<&mut Q4GraphCapture>,
+        mut gctl: Option<&mut Q4GraphCapture>,
     ) -> Arc<Tensor<f32>> {
         let cfg = &self.config;
         let q4x = cfg.qwen4.as_ref().unwrap();
@@ -26844,8 +26844,11 @@ impl CutileGpuModel {
         let top_pools = q4x.indexer_top_k / kpool;
         let eps = cfg.layer_norm_eps;
         let stream = self.matmul.stream();
-        let g = &rs.qsa_geom[gi];
-        let prefix = format!("model.layers.{}", g.layer);
+        let (g_layer, g_attn_idx, g_has_q_gate) = {
+            let g = &rs.qsa_geom[gi];
+            (g.layer, g.attn_idx, g.has_q_gate)
+        };
+        let prefix = format!("model.layers.{g_layer}");
         let capturing = gctl.is_some();
         // the FIXED padded cells count (the real selection length is
         // data-dependent; the captured gather kernel bakes n_cells)
@@ -26920,7 +26923,7 @@ impl CutileGpuModel {
         let qnw = norm(&format!("{prefix}.self_attn.q_norm.weight"));
         let knw = norm(&format!("{prefix}.self_attn.k_norm.weight"));
         let iqnw = norm(&format!("{prefix}.self_attn.indexer_q_norm.weight"));
-        let q_stride = if g.has_q_gate { 2 } else { 1 };
+        let q_stride = if g_has_q_gate { 2 } else { 1 };
         let q_n = rs
             .qsa
             .head_rmsnorm(stream, &qfull, &qnw, n_heads, head_dim, eps, q_stride, 0)
@@ -27049,10 +27052,10 @@ impl CutileGpuModel {
         tick("select");
 
         // -- selected-cells gather attention ---------------------------
-        let (pooled_arc, k_arc, v_arc) = {
+        let (k_arc, v_arc) = {
             let sd = session.q4_qsa_dev.as_ref().unwrap();
             let slot = &sd.slots[gi];
-            (slot.pooled.clone(), slot.k.clone(), slot.v.clone())
+            (slot.k.clone(), slot.v.clone())
         };
         let attn_scale = 1.0 / (head_dim as f32).sqrt();
         let attn_out = rs
@@ -27076,7 +27079,7 @@ impl CutileGpuModel {
 
         // -- sigmoid output gate + o_proj ------------------------------
         let attn_t = Arc::try_unwrap(attn_out).expect("qsa_sublayer_gpu: attn out reclaim");
-        let attn_t = if g.has_q_gate {
+        let attn_t = if g_has_q_gate {
             rs.qsa
                 .sigmoid_mul(stream, attn_t, &qfull, n_heads, head_dim)
                 .expect("qsa_sublayer_gpu: sigmoid gate")
@@ -27852,14 +27855,24 @@ impl CutileGpuModel {
                 // On-device combine in ASCENDING-EXPERT order (the host
                 // loop's exact accumulation order, now a kernel so the
                 // decode step has no per-layer host crossing).
-                let (se, sw) = {
-                    let st = self.qwen4s.borrow();
-                    let st = st.as_ref().unwrap();
-                    (
-                        st.sel_expert.borrow().clone().expect("moe combine: sel_expert"),
-                        st.sel_weight.borrow().clone().expect("moe combine: sel_weight"),
-                    )
-                };
+                let se = self.qwen4s
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .sel_expert
+                    .borrow()
+                    .as_ref()
+                    .cloned()
+                    .expect("moe combine: sel_expert");
+                let sw = self.qwen4s
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .sel_weight
+                    .borrow()
+                    .as_ref()
+                    .cloned()
+                    .expect("moe combine: sel_weight");
                 let combined = rs
                     .q
                     .moe_combine(stream, &slots_dev, &se, &sw, n_used, h)
@@ -28466,7 +28479,7 @@ impl CutileGpuModel {
     fn q4_ple_break(
         &self,
         rs: &Qwen4ResGpu,
-        res_arc: &Arc<Tensor<f32>>,
+        res_arc: &Tensor<f32>,
         ple_emb: &[f32],
         qw: &QuantizedWeights,
         cfg: &ModelConfig,
@@ -28484,7 +28497,7 @@ impl CutileGpuModel {
         let stream = self.matmul.stream();
         let ple = q4x.ple.as_ref().unwrap();
         let mut rh = {
-            let tmp = res_arc.clone();
+            let tmp: Arc<Tensor<f32>> = Arc::new(res_arc.clone());
             self.download_device_tensor(&tmp)
         };
         let exec = crate::qwen4::Q4Exec { gpu: Some(self) };
@@ -28571,44 +28584,50 @@ impl CutileGpuModel {
     /// mismatch on replay = re-capture.
     fn q4_graph_fingerprint(&self, rs: &Qwen4ResGpu, session: &InferenceSession) -> Vec<u64> {
         let mut fp = Vec::new();
-        let mut push_f = |fp: &mut Vec<u64>, t: Option<&Arc<Tensor<f32>>>| match t {
-            Some(t) => fp.push(t.device_pointer().cu_deviceptr()),
-            None => fp.push(0),
+        let mut push = |p: Option<u64>| fp.push(p.unwrap_or(0));
+        let cell_f = |c: &RefCell<Option<Tensor<f32>>>| {
+            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
         };
-        push_f(&mut fp, rs.res.borrow().as_ref());
-        push_f(&mut fp, rs.block.borrow().as_ref());
-        push_f(&mut fp, rs.zeros_inj.borrow().as_ref());
-        push_f(&mut fp, rs.qsa_cells.borrow().as_ref());
-        push_f(&mut fp, rs.qsa_table.borrow().as_ref());
-        push_f(&mut fp, rs.qsa_stage.borrow().as_ref());
-        push_f(&mut fp, rs.qsa_kraw_stage.borrow().as_ref());
-        push_f(&mut fp, rs.qsa_off.borrow().as_ref());
-        push_f(&mut fp, rs.shared_silu.borrow().as_ref());
+        let cell_af = |c: &RefCell<Option<Arc<Tensor<f32>>>>| {
+            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
+        };
+        let cell_ai = |c: &RefCell<Option<Arc<Tensor<i32>>>>| {
+            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
+        };
+        push(cell_f(&rs.res));
+        push(cell_f(&rs.block));
+        push(cell_af(&rs.zeros_inj));
+        push(cell_ai(&rs.qsa_cells));
+        push(cell_af(&rs.qsa_table));
+        push(cell_af(&rs.qsa_stage));
+        push(cell_af(&rs.qsa_kraw_stage));
+        push(cell_ai(&rs.qsa_off));
+        push(cell_af(&rs.shared_silu));
         if let Some(sd) = session.q4_gdn_dev.as_ref() {
             for gi in 0..rs.gdn_geom.len() {
-                push_f(&mut fp, sd.state[gi].as_ref());
-                push_f(&mut fp, sd.hist[gi][0].as_ref());
-                push_f(&mut fp, sd.hist[gi][1].as_ref());
+                push(sd.state[gi].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+                push(sd.hist[gi][0].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+                push(sd.hist[gi][1].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
             }
         }
         if let Some(sd) = session.q4_qsa_dev.as_ref() {
             for slot in &sd.slots {
                 // (pooled is read only by the PLAIN pool_scores launch --
                 // not baked in any segment; its growth must not re-capture)
-                push_f(&mut fp, Some(&slot.k));
-                push_f(&mut fp, Some(&slot.v));
+                push(Some(slot.k.device_pointer().cu_deviceptr()));
+                push(Some(slot.v.device_pointer().cu_deviceptr()));
             }
         }
         if let Some(st) = self.qwen4s.borrow().as_ref() {
-            push_f(&mut fp, st.x.borrow().as_ref());
-            push_f(&mut fp, st.sel_expert.borrow().as_ref());
-            push_f(&mut fp, st.sel_weight.borrow().as_ref());
-            push_f(&mut fp, st.route_bias.borrow().as_ref());
-            push_f(&mut fp, st.g_out.borrow().as_ref());
-            push_f(&mut fp, st.u_out.borrow().as_ref());
-            push_f(&mut fp, st.silu_scratch.borrow().as_ref());
-            push_f(&mut fp, st.down_stage.borrow().as_ref());
-            push_f(&mut fp, st.slots.borrow().as_ref());
+            push(cell_af(&st.x));
+            push(cell_ai(&st.sel_expert));
+            push(cell_af(&st.sel_weight));
+            push(cell_af(&st.route_bias));
+            push(cell_af(&st.g_out));
+            push(cell_af(&st.u_out));
+            push(cell_af(&st.silu_scratch));
+            push(cell_af(&st.down_stage));
+            push(cell_af(&st.slots));
         }
         fp
     }
@@ -28646,15 +28665,18 @@ impl CutileGpuModel {
                 rest[(s - 1) * h..s * h].copy_from_slice(first);
             }
         }
-        let res_cell = rs.res.borrow().clone().expect("q4 pre_step: res cell");
-        unsafe {
-            cuda_core::memcpy_htod_async::<f32>(
-                res_cell.device_pointer().cu_deviceptr(),
-                res_host.as_ptr(),
-                hc_dim,
-                stream,
-            )
-            .expect("q4 pre_step: res H->D failed");
+        {
+            let res_cell = rs.res.borrow_mut().take().expect("q4 pre_step: res cell");
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    res_cell.device_pointer().cu_deviceptr(),
+                    res_host.as_ptr(),
+                    hc_dim,
+                    stream,
+                )
+                .expect("q4 pre_step: res H->D failed");
+            }
+            *rs.res.borrow_mut() = Some(res_cell);
         }
         // -- PLE at layer 0 (the pre-first-segment host work) ------------
         if let Some(ple) = &q4x.ple {
@@ -28916,7 +28938,7 @@ impl CutileGpuModel {
         // placement)
         if let Some(ple) = &q4x.ple {
             if ple.layer == 0 {
-                let res_cell = rs.res.borrow().clone().expect("q4 replay: res cell");
+                let res_cell = rs.res.borrow_mut().take().expect("q4 replay: res cell");
                 self.q4_ple_break(
                     rs,
                     &res_cell,
@@ -28929,6 +28951,7 @@ impl CutileGpuModel {
                     1,
                     false,
                 );
+                *rs.res.borrow_mut() = Some(res_cell);
             }
         }
         let q4x_ref = cfg.qwen4.as_ref().unwrap();
@@ -28942,7 +28965,7 @@ impl CutileGpuModel {
                 None => {}
                 Some(Q4Break::Ple) => {
                     let ple_layer = q4x.ple.as_ref().unwrap().layer;
-                    let res_cell = rs.res.borrow().clone().expect("q4 replay: res cell");
+                    let res_cell = rs.res.borrow_mut().take().expect("q4 replay: res cell");
                     self.q4_ple_break(
                         rs,
                         &res_cell,
@@ -28955,6 +28978,7 @@ impl CutileGpuModel {
                         1,
                         false,
                     );
+                    *rs.res.borrow_mut() = Some(res_cell);
                 }
                 Some(Q4Break::Qsa { gi, qi_r }) => {
                     self.q4_qsa_break_work(
