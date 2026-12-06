@@ -234,6 +234,9 @@ impl CutileQwen4 {
         if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
             return t.reshape(&[n]).map_err(err);
         }
+        if crate::q4_capture_active() {
+            panic!("[q4-graph] CutileQwen4 pool miss n={n} during capture (an unwarmed buffer)");
+        }
         Ok(api::zeros::<f32>(&[n])
             .sync_on(stream)
             .map_err(err)?)

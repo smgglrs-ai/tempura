@@ -74,6 +74,19 @@ pub mod cutile_rope;
 pub mod cutile_qwen4;
 #[cfg(feature = "cutile")]
 pub mod cutile_qsa;
+
+/// Set while the qwen4 m=1 decode CUDA graph capture pass records:
+/// pool misses (synced allocs) are capture-illegal -- the take_buf
+/// paths panic with the missing size instead of a cryptic driver error.
+static Q4_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_q4_capture_active(on: bool) {
+    Q4_CAPTURE_ACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn q4_capture_active() -> bool {
+    Q4_CAPTURE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub mod deltanet;
 pub mod dispatch;
 pub mod e4m3;

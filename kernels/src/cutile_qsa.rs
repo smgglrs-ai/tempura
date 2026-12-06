@@ -272,6 +272,9 @@ impl CutileQsa {
         if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
             return t.reshape(&[n]).map_err(err);
         }
+        if crate::q4_capture_active() {
+            panic!("[q4-graph] CutileQsa pool miss n={n} during capture (an unwarmed buffer)");
+        }
         if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
             eprintln!("[qsa-buf] MISS n={n} (stack empty)");
         }
