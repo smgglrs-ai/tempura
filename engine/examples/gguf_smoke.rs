@@ -15,7 +15,12 @@ fn main() {
         .get(2)
         .cloned()
         .unwrap_or_else(|| "The capital of France is".into());
-    let n_gen: usize = args.get(3).cloned().unwrap_or(64.to_string()).parse().unwrap();
+    let n_gen: usize = args
+        .get(3)
+        .cloned()
+        .unwrap_or(64.to_string())
+        .parse()
+        .unwrap();
 
     let t0 = std::time::Instant::now();
     let gguf = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(path).unwrap();
@@ -73,7 +78,13 @@ fn main() {
             println!("first decode step {:.1}s", t2.elapsed().as_secs_f32());
         }
     }
-    println!("decode {:.1}s for {} tokens", t2.elapsed().as_secs_f32(), n_gen);
-    let text = tokenizer.decode(&out).unwrap_or_else(|e| format!("<decode err {e}>"));
+    println!(
+        "decode {:.1}s for {} tokens",
+        t2.elapsed().as_secs_f32(),
+        n_gen
+    );
+    let text = tokenizer
+        .decode(&out)
+        .unwrap_or_else(|e| format!("<decode err {e}>"));
     println!("OUTPUT: {text}");
 }

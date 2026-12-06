@@ -34,7 +34,7 @@ impl StringOrArray {
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new()
+    let mut r = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/models", get(list_models))
@@ -57,7 +57,12 @@ pub fn router() -> Router<AppState> {
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
         .route("/v1/embeddings", post(embeddings))
-        .route("/props", get(props))
+        .route("/props", get(props));
+    #[cfg(feature = "nixl")]
+    {
+        r = r.route("/tempura/v1/pd/prefill", post(crate::pd::pd_prefill));
+    }
+    r
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,6 +441,11 @@ async fn chat_completions(
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
     };
+
+    #[cfg(feature = "nixl")]
+    if let Some(pd) = state.pd.as_ref() {
+        return crate::pd::chat_completions_pd(&state, pd, req, token_ids, params).await;
+    }
 
     let mut sampler_chain = build_sampler_chain(
         &req.mirostat,
@@ -907,7 +917,7 @@ async fn chat_completions(
 async fn completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
-) -> Result<Json<CompletionResponse>, (StatusCode, String)> {
+) -> Result<axum::response::Response, (StatusCode, String)> {
     let tokenizer = state.tokenizer.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "No tokenizer loaded".into(),
@@ -923,6 +933,26 @@ async fn completions(
     let token_ids = tokenizer
         .encode(&req.prompt)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    #[cfg(feature = "nixl")]
+    if let Some(pd) = state.pd.as_ref() {
+        let params = SamplingParams {
+            temperature: req.temperature,
+            top_k: req.top_k.unwrap_or(50),
+            top_p: req.top_p.unwrap_or(1.0),
+            min_p: req.min_p.unwrap_or(0.0),
+            typical_p: req.typical_p.unwrap_or(1.0),
+            repeat_penalty: req.repeat_penalty.unwrap_or(1.0),
+            penalty_last_n: req.penalty_last_n.unwrap_or(64),
+            presence_penalty: req.presence_penalty.unwrap_or(0.0),
+            frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+        };
+        return match crate::pd::completions_pd(&state, pd, req, token_ids, params).await {
+            Ok(crate::pd::PdCompletion::Json(json)) => Ok(json.into_response()),
+            Ok(crate::pd::PdCompletion::Stream(resp)) => Ok(resp),
+            Err(e) => Err(e),
+        };
+    }
 
     let params = SamplingParams {
         temperature: req.temperature,
@@ -1056,7 +1086,8 @@ async fn completions(
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
         },
-    }))
+    })
+    .into_response())
 }
 
 async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
@@ -1613,7 +1644,10 @@ fn build_sampler_chain(
     chain
 }
 
-fn check_stop_sequences<'a>(text: &'a str, stop_sequences: &[String]) -> (&'a str, &'static str) {
+pub(crate) fn check_stop_sequences<'a>(
+    text: &'a str,
+    stop_sequences: &[String],
+) -> (&'a str, &'static str) {
     for seq in stop_sequences {
         if let Some(pos) = text.find(seq.as_str()) {
             return (&text[..pos], "stop");
@@ -1804,6 +1838,8 @@ mod tests {
             request_timeout: std::time::Duration::from_secs(300),
             api_key: None,
             engine_tx: std::sync::Arc::new(engine_tx),
+            #[cfg(feature = "nixl")]
+            pd: None,
         }
     }
 
@@ -1903,6 +1939,8 @@ mod tests {
             request_timeout: std::time::Duration::from_secs(300),
             api_key: None,
             engine_tx: std::sync::Arc::new(engine_tx2),
+            #[cfg(feature = "nixl")]
+            pd: None,
         };
 
         // First request acquires the only slot

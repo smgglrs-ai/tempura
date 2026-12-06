@@ -365,8 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn test_disaggregated_matches_single_worker() {
-        let config = ModelConfig::tiny_test();
+    fn test_disaggregated_matches_single_worker() {        let config = ModelConfig::tiny_test();
         let loader = RandomWeightLoader::from_config(&config, 42);
 
         let params = SamplingParams {
@@ -400,6 +399,143 @@ mod tests {
         assert_eq!(
             single_tokens, disagg_tokens,
             "disaggregated must produce identical output to single-worker"
+        );
+    }
+
+    #[test]
+    fn test_network_transfer_matches_local_pipeline() {
+        use crate::net_transfer::{
+            header_from_session, session_to_pages, LoopbackPair, ReceiverState, SessionReceiver,
+            TransferEndpoint,
+        };
+
+        let (config, model) = setup();
+        let params = SamplingParams {
+            temperature: 0.0,
+            top_k: 50,
+            top_p: 1.0,
+            ..SamplingParams::default()
+        };
+
+        // single-process reference
+        let mut session = InferenceSession::new(&config, TraceLevel::Off, 42);
+        let single_tokens = model.generate(&mut session, &[1, 2, 3], 5, &params, None);
+
+        // prefill on "worker A", ship pages, decode on "worker B"
+        let prefill = LocalPrefillWorker::new(model.clone(), config.clone());
+        let transfer = prefill.prefill(&[1, 2, 3], 42);
+
+        let mut pair = LoopbackPair::new();
+        let mut rx = SessionReceiver::new(Box::new(pair.b));
+        let mut tx = pair.a;
+        tx.send_header(&header_from_session(&transfer, 4, 0)).unwrap();
+        // ship pages in REVERSE order to prove out-of-order absorption
+        let mut pages = session_to_pages(&transfer, 4);
+        pages.reverse();
+        tx.send_pages(pages).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            rx.step().unwrap();
+            if rx.state() == ReceiverState::Hydrated {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "hydration timed out");
+        }
+        let hydrated = rx.into_session().unwrap();
+
+        let decode = LocalDecodeWorker::new(model.clone(), config.clone());
+        let net_tokens = decode.decode(hydrated, 5, &params, None);
+
+        assert_eq!(
+            single_tokens, net_tokens,
+            "network-transferred session must decode identically to single-process"
+        );
+    }
+
+    #[test]
+    fn test_network_paged_transfer_matches_local_pipeline() {
+        use crate::kv_cache::PagedKvCache;
+        use crate::net_transfer::{
+            header_from_paged, paged_to_pages, LoopbackPair, PagedSessionReceiver, ReceiverState,
+            TransferEndpoint,
+        };
+
+        let (config, model) = setup();
+        let params = SamplingParams {
+            temperature: 0.0,
+            top_k: 50,
+            top_p: 1.0,
+            ..SamplingParams::default()
+        };
+
+        // single-process reference
+        let mut session = InferenceSession::new(&config, TraceLevel::Off, 42);
+        let single_tokens = model.generate(&mut session, &[1, 2, 3], 5, &params, None);
+
+        // prefill on "worker A" into a real paged cache
+        let prefill = LocalPrefillWorker::new(model.clone(), config.clone());
+        let transfer = prefill.prefill(&[1, 2, 3], 42);
+        let mut paged = PagedKvCache::new(&config, 32, 4);
+        for layer in 0..transfer.cache.num_layers {
+            paged.append_kv(
+                layer,
+                &transfer.cache.k_data[layer],
+                &transfer.cache.v_data[layer],
+                transfer.cache.seq_len,
+            );
+        }
+        paged.advance(transfer.cache.seq_len);
+
+        let mut pair = LoopbackPair::new();
+        let mut rx = PagedSessionReceiver::new(Box::new(pair.b), 32, config.max_seq_len);
+        let mut tx = pair.a;
+        tx.send_header(&header_from_paged(
+            &paged,
+            transfer.position,
+            transfer.seed,
+            transfer.last_logits.clone(),
+            0,
+        ))
+        .unwrap();
+        // ship pages in REVERSE order with a duplicate: the block table must
+        // absorb the out-of-order arrivals
+        let mut pages = paged_to_pages(&paged);
+        pages.reverse();
+        tx.send_pages(pages.clone()).unwrap();
+        tx.send_pages(vec![pages[0].clone()]).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            rx.step().unwrap();
+            if rx.state() == ReceiverState::Hydrated {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "hydration timed out");
+        }
+        let hydrated = rx.into_paged().unwrap();
+        assert_eq!(hydrated.cache.seq_len, transfer.cache.seq_len);
+        assert_eq!(
+            hydrated.cache.allocator().in_use(),
+            transfer.cache.num_layers * transfer.cache.seq_len.div_ceil(4)
+        );
+        for layer in 0..transfer.cache.num_layers {
+            assert_eq!(
+                hydrated.cache.k_contiguous(layer, transfer.cache.seq_len),
+                transfer.cache.k_data[layer]
+            );
+            assert_eq!(
+                hydrated.cache.v_contiguous(layer, transfer.cache.seq_len),
+                transfer.cache.v_data[layer]
+            );
+        }
+
+        let decode = LocalDecodeWorker::new(model.clone(), config.clone());
+        let net_tokens = decode.decode(hydrated.into_transfer(), 5, &params, None);
+
+        assert_eq!(
+            single_tokens, net_tokens,
+            "paged-network-transferred session must decode identically to single-process"
         );
     }
 }

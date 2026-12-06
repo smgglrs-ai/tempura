@@ -3,8 +3,8 @@ use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let gguf = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(Path::new(&args[1]))
-        .unwrap();
+    let gguf =
+        tempura_engine::gguf_loader::GgufLoader::from_file_quantized(Path::new(&args[1])).unwrap();
     // replicate the loader's name mapping via public API: use raw_tensor_dims_count?
     // simpler: use metadata-independent path -- iterate QuantizedWeights via typed names + q2 shapes
     let qw = gguf.to_quantized_weights();

@@ -23,10 +23,15 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let model_path = &args[1];
     let tokens_file = &args[2];
-    let n_tokens: usize = args.get(3).cloned().unwrap_or(512.to_string()).parse().unwrap();
+    let n_tokens: usize = args
+        .get(3)
+        .cloned()
+        .unwrap_or(512.to_string())
+        .parse()
+        .unwrap();
 
-    let gguf =
-        tempura_engine::gguf_loader::GgufLoader::from_file_quantized(Path::new(model_path)).unwrap();
+    let gguf = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(Path::new(model_path))
+        .unwrap();
     let config: ModelConfig = gguf.config.clone();
     let qweights = gguf.to_quantized_weights();
 

@@ -320,6 +320,7 @@ fn main() {
         let opts = PplOptions {
             n_ctx: ppl_ctx,
             max_chunks: Some(ppl_chunks),
+            chunk_offset: 0,
             bos,
             progress: true,
             collect_logprobs: false,
@@ -499,6 +500,7 @@ fn kv_sim_sweep_main(sweep_spec: &str) {
         let opts = PplOptions {
             n_ctx: ppl_ctx,
             max_chunks: Some(ppl_chunks),
+            chunk_offset: 0,
             bos,
             progress: true,
             collect_logprobs: false,
@@ -527,6 +529,7 @@ fn kv_sim_sweep_main(sweep_spec: &str) {
             let opts = PplOptions {
                 n_ctx: ppl_ctx,
                 max_chunks: Some(ppl_chunks),
+                chunk_offset: 0,
                 bos,
                 progress: false,
                 collect_logprobs: false,

@@ -10,6 +10,7 @@ pub mod deltanet_state;
 pub mod disaggregated;
 pub mod dual_pipeline;
 pub mod eval;
+pub mod eval_pd;
 pub mod gguf_loader;
 pub mod hadamard;
 pub mod gpu_page_pool;
@@ -21,6 +22,9 @@ pub mod model;pub mod mla;
 pub mod moe;
 pub mod qwen4;
 pub mod multi_token;
+pub mod net_transfer;
+#[cfg(feature = "nixl")]
+pub mod nixl_backend;
 pub mod pipeline;
 pub mod prefix_cache;
 pub mod schema;
@@ -37,8 +41,8 @@ pub use config::{ConfigError, ModelConfig, QuantConfig, QuantFormat};
 #[cfg(feature = "cutile")]
 pub use cutile_gpu_forward::CutileGpuModel;
 pub use kv_cache::{
-    BlockTable, Fp8PagedKvCache, KvCache, KvCachePool, PageAllocator, PagedKvCache, PoolError,
-    PrefixCacheTable, PrefixMatch, SharedPrefixCache, DEFAULT_BLOCK_SIZE,
+    BlockTable, Fp8PagedKvCache, HydrateError, KvCache, KvCachePool, PageAllocator, PagedKvCache,
+    PoolError, PrefixCacheTable, PrefixMatch, SharedPrefixCache, DEFAULT_BLOCK_SIZE,
 };
 #[cfg(feature = "cutile")]
 pub use model::CutileInferenceWrapper;

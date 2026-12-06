@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Vendored from ai-dynamo/nixl @ bf36ea0e9af82b44ff03bd955e4d040f06afeea6
+# (src/bindings/rust). De-workspaced for tempura; source files are unmodified.
+# Real linking: set NIXL_PREFIX to an install prefix containing lib64/libnixl.so
+# (headers under include/). stub-api: compiles without NIXL present and resolves
+# the C API via dlopen at runtime (LD_LIBRARY_PATH must expose libnixl_capi.so).
+
+[workspace]
+
+[package]
+name = "nixl-sys"
+description = "Low-level bindings to the nixl library"
+links = "nixl"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+readme = "README.md"
+
+[features]
+stub-api = []
+
+[dependencies]
+thiserror = { version = "2" }
+tracing = { version = "0.1" }
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+libc = "0.2"
+
+[build-dependencies]
+bindgen = "0.71"
+cc = { version = "1.2.23", features = ["parallel"] }
+pkg-config = "0.3"
+os_info = "3.11"
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3.20.0"
