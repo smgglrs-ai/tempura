@@ -43,6 +43,10 @@ verify = true
 name = "nixl_pd"
 required-features = ["nixl"]
 
+[[example]]
+name = "nixl_bench"
+required-features = ["nixl"]
+
 [[bench]]
 name = "inference_bench"
 harness = false
