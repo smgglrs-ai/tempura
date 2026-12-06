@@ -28954,6 +28954,7 @@ impl CutileGpuModel {
                 failed: false,
             };
             self.quiesce_retirement_before_capture(&stream);
+            let jit_before = cutile::tile_kernel::jit_compile_count();
             tempura_kernels::set_q4_capture_active(true);
             // the session state is LENT to the capture pass (a panic
             // mid-body must not lose it -- the eager fallback re-runs
@@ -28975,6 +28976,13 @@ impl CutileGpuModel {
                 r
             }));
             tempura_kernels::set_q4_capture_active(false);
+            let jit_compiles_during_capture =
+                cutile::tile_kernel::jit_compile_count() - jit_before;
+            if jit_compiles_during_capture > 0 {
+                eprintln!(
+                    "[q4-graph] WARNING: {jit_compiles_during_capture} JIT compiles fired during the capture pass (site thrash -- capture will likely fail)"
+                );
+            }
             session.qwen4_state = Some(q4state_cap);
             let ok = body.is_ok()
                 && !cap.failed
