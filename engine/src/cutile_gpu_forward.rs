@@ -27822,36 +27822,60 @@ impl CutileGpuModel {
                 .device_weights_q4k
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
-            ox.forward_moe_grouped_rows(
+            let __gg1 = ox.forward_moe_grouped_rows(
                 &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, &qs, &ds,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg1 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #1 failed: {e:?}");
+                }
+            }
+            __gg1.ok()?;
             let bu = self
                 .device_weights_q4k
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
-            ox.forward_moe_grouped_rows(
+            let __gg2 = ox.forward_moe_grouped_rows(
                 &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, &qs, &ds,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg2 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #2 failed: {e:?}");
+                }
+            }
+            __gg2.ok()?;
         } else {
             let ox = self.oxide_q6k_gemv.as_ref().unwrap();
             let bg = self
                 .device_weights_q6k
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
-            ox.forward_moe_grouped_rows(
+            let __gg3 = ox.forward_moe_grouped_rows(
                 &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, e_inter,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg3 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #3 failed: {e:?}");
+                }
+            }
+            __gg3.ok()?;
             let bu = self
                 .device_weights_q6k
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
-            ox.forward_moe_grouped_rows(
+            let __gg4 = ox.forward_moe_grouped_rows(
                 &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, e_inter,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg4 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #4 failed: {e:?}");
+                }
+            }
+            __gg4.ok()?;
         }
         *st.g_out.borrow_mut() = Some(g_out.clone());
         *st.u_out.borrow_mut() = Some(u_out.clone());
@@ -27871,10 +27895,16 @@ impl CutileGpuModel {
                 .unwrap();
             let (qs, ds) =
                 qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
-            ox.forward_moe_grouped_rows(
+            let __gg5 = ox.forward_moe_grouped_rows(
                 &act, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, e_inter, &qs, &ds,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg5 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #5 failed: {e:?}");
+                }
+            }
+            __gg5.ok()?;
         } else {
             let ox = self.oxide_q6k_gemv.as_ref().unwrap();
             let bd = self
@@ -27902,10 +27932,16 @@ impl CutileGpuModel {
                 *st.down_stage.borrow_mut() = Some(stage.clone());
                 stage
             };
-            ox.forward_moe_grouped_rows(
+            let __gg6 = ox.forward_moe_grouped_rows(
                 &x_down, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, k_store, h,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg6 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #6 failed: {e:?}");
+                }
+            }
+            __gg6.ok()?;
         }
         *st.slots.borrow_mut() = Some(slots.clone());
         self.qwen4_moe_calls
