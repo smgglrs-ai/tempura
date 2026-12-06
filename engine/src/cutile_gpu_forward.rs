@@ -26869,7 +26869,7 @@ impl CutileGpuModel {
         //    one small D2H -- the pooled row this step completes is
         //    needed by the score kernel IN-STEP) ----------------------
         let k_raw_host = self.download_device_tensor(&k_raw);
-        rs.qsa.ret_arc(k_raw);
+        rs.q.ret_arc(k_raw);
         {
             let raw = &mut q4state.idx_raw[g.attn_idx];
             if raw.len() < (p0 + 1) * idx_dim {
@@ -26996,7 +26996,7 @@ impl CutileGpuModel {
         } else {
             attn_t
         };
-        rs.qsa.ret_arc(qfull);
+        rs.q.ret_arc(qfull);
         let attn_arc = Arc::new(attn_t);
         let block_out = self.q4_gemm_m1(
             rs,
@@ -27025,7 +27025,7 @@ impl CutileGpuModel {
             )
             .expect("qsa_sublayer_gpu: block D2D failed");
         }
-        rs.qsa.ret_arc(block_out);
+        rs.q.ret_arc(block_out);
         tick("oproj");
         let _ = t_start;
         self.q4_qsa_calls
