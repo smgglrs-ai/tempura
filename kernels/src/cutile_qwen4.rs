@@ -584,88 +584,47 @@ mod tests {
         q.ret_arc(lo);
         q.ret_arc(mixed);
 
-        // isolated single-launch captures: which site rejects capture?
+        // two-launch captures in ONE graph: same site twice vs two
+        // different sites (the chain failure's discriminator)
         let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
-        let mut failed_sites: Vec<&str> = Vec::new();
-        for (tag, op) in [
-            ("hc_norm", 0usize),
-            ("lo_silu", 1usize),
-            ("hc_mix", 2usize),
-            ("hc_combine", 3usize),
-        ] {
-            let r = (|| -> crate::Result<()> {
-                unsafe { stream.begin_capture(relaxed) }
-                    .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
+        let mut failed: Vec<&str> = Vec::new();
+        for (tag, mode) in [("hc_norm x2", 0usize), ("hc_norm+lo_silu", 1usize)] {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                unsafe { stream.begin_capture(relaxed) }.expect("begin_capture");
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match op {
+                    match mode {
                         0 => {
-                            q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
-                        }
-                        1 => {
-                            q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
-                        }
-                        2 => {
-                            q.hc_mix(&stream, &x, &gate, m, h, hc).unwrap();
+                            let a = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+                            let b = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+                            q.ret_arc(a);
+                            q.ret_arc(b);
                         }
                         _ => {
-                            let t = api::copy_host_vec_to_device(&Arc::new(rand_vec(
-                                m * hc * h, 96,
-                            )))
-                            .sync_on(&stream)
-                            .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))
-                            .unwrap();
-                            let _ = q
-                                .hc_combine(&stream, t, &block, &inj, m, h, hc, n_lo, lr)
-                                .unwrap();
+                            let a = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+                            q.ret_arc(a);
+                            let b = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
+                            q.ret_arc(b);
                         }
                     }
                 }));
                 let g = unsafe { stream.end_capture() };
-                if r.is_err() {
-                    return Err(crate::KernelError::InvalidConfig(
-                        "launch panicked under capture".into(),
-                    ));
-                }
+                assert!(r.is_ok(), "launch panicked under capture");
                 match g {
                     Ok(cu_graph) => unsafe {
                         cuda_core::sys::cuGraphDestroy(cu_graph);
                     },
-                    Err(e) => {
-                        return Err(crate::KernelError::InvalidConfig(format!(
-                            "end_capture: {e:?}"
-                        )))
-                    }
+                    Err(e) => panic!("end_capture: {e:?}"),
                 }
-                Ok(())
-            })();
-            if let Err(e) = r {
-                eprintln!("[cap-probe] {tag} FAILED under capture: {e}");
-                failed_sites.push(tag);
+            }));
+            if panicked {
+                failed.push(tag);
+                eprintln!("[cap-probe] {tag} FAILED");
             } else {
                 eprintln!("[cap-probe] {tag} captures OK");
             }
             stream.synchronize().ok();
         }
-        assert!(failed_sites.is_empty(), "capture-illegal sites: {failed_sites:?}");
-        let cu_graph = match unsafe { stream.end_capture() } {
-            Ok(g) => g,
-            Err(e) => panic!("end_capture failed: {e:?}"),
-        };
-        let mut exec = std::mem::MaybeUninit::<cuda_core::sys::CUgraphExec>::uninit();
-        let rc = unsafe {
-            cuda_core::sys::cuGraphInstantiateWithFlags(exec.as_mut_ptr(), cu_graph, 0)
-        };
-        assert_eq!(rc, 0, "instantiate rc={rc}");
-        let exec = unsafe { exec.assume_init() };
-        unsafe {
-            cuda_core::sys::cuGraphLaunch(exec, stream.cu_stream());
-        }
-        stream.synchronize().expect("replay sync");
-        let _ = res_eager;
-        unsafe {
-            cuda_core::sys::cuGraphExecDestroy(exec);
-            cuda_core::sys::cuGraphDestroy(cu_graph);
-        }
+        assert!(failed.is_empty(), "two-launch capture failures: {failed:?}");
     }
 
     /// The grouped-MoE combine: ascending-expert accumulation order
