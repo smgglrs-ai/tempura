@@ -499,16 +499,15 @@ impl CutileQsa {
         let (out_p, _, _, _, _) = unsafe {
             kernels::qsa_attn_combine(
                 out.partition([hd]),
-                pacc_t.clone().into(),
-                pm_t.clone().into(),
-                pl_t.clone().into(),
+                Arc::new(pacc_t),
+                Arc::new(pm_t),
+                Arc::new(pl_t),
                 splits as i32,
             )
             .generics(vec![hd.to_string()])
             .async_on(stream)
             .map_err(err)?
         };
-        let _ = (pacc_t, pm_t, pl_t);
         Ok(Arc::new(out_p.unpartition()))
     }
 
