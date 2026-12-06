@@ -599,9 +599,9 @@ mod tests {
         let pos = 37u32;
         let theta_scale = base.powf(-2.0 / rope_dim as f32);
         let mut table = vec![0.0f32; 2 * pairs];
-        let up = uses_p(&sections, pairs);
+        let rot = uses_p(&sections, pairs);
         for j in 0..pairs {
-            if up[j] {
+            if rot[j] {
                 let theta = pos as f32 * theta_scale.powi(j as i32);
                 table[j] = theta.cos() * attn_factor;
                 table[pairs + j] = theta.sin() * attn_factor;
@@ -616,7 +616,7 @@ mod tests {
         for hh in 0..n_heads {
             let base_off = hh * hd;
             for j in 0..pairs {
-                if !up[j] {
+                if !rot[j] {
                     continue;
                 }
                 let cos = table[j];
@@ -651,9 +651,9 @@ mod tests {
         let pairs = rope_dim / 2;
         let sections = [2u32, 2, 1, 0];
         let mut table = vec![0.0f32; 2 * pairs];
-        let up = uses_p(&sections, pairs);
+        let rot = uses_p(&sections, pairs);
         for j in 0..pairs {
-            if up[j] {
+            if rot[j] {
                 let theta = pos as f32 * 10000f32.powf(-2.0 / rope_dim as f32).powi(j as i32);
                 table[j] = theta.cos();
                 table[pairs + j] = theta.sin();
@@ -667,7 +667,7 @@ mod tests {
         for hh in 0..n_heads {
             let base_off = hh * hd;
             for j in 0..pairs {
-                if !up[j] {
+                if !rot[j] {
                     continue;
                 }
                 let (cos, sin) = (table[j], table[pairs + j]);
