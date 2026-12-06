@@ -29,6 +29,14 @@
 //! exact-GPU prefill class (f32 scale chain, exact int rowsum), "mmq" adds
 //! llama.cpp's mmq f16 scale arithmetic ((d*sc)/(dmin*mv) half2 products +
 //! the Q8_1 f16 `sum` field). Go/no-go for the mmq-class kernel restructure.
+//!
+//! 2026-12-05 extension (e4m3-WEIGHTS verdict round): "wrowscale" scales
+//! each weight row (output channel) independently -- the weight_scale_inv
+//! granularity many HF FP8 checkpoints ship, vs GGUF F8_E4M3's scale-free
+//! 1-byte blocks (type 43, block size 1; scales are producer-side metadata).
+//! "aq8rt" round-trips activations through Q8_1 quant-dequant (per-32-group)
+//! while keeping the f32 GEMM -- paired with e4m3 weights it simulates the
+//! "e4m3-weights x Q8-activations" storage class exactly.
 
 use crate::e4m3::f32_to_e4m3_bits;
 use crate::quantized::{f16_to_f32, q4k_dequant_block, CpuMatMulQ4KOpt};
@@ -36,7 +44,7 @@ use crate::{
     KernelError, MatMulQ, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, Result,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Hardware-faithful e4m3 decode: subnormals preserved (man * 2^-9),
@@ -110,25 +118,30 @@ pub fn e4m3_roundtrip_ftz(x: f32) -> f32 {
 
 // -- mode bits ----------------------------------------------------------------
 
-pub const FP8_SIM_ACT: u8 = 1; // round activations through e4m3
-pub const FP8_SIM_WEIGHT: u8 = 2; // round dequantized weights through e4m3
-pub const FP8_SIM_WSCALE: u8 = 4; // per-tensor scale on the weight side
-pub const FP8_SIM_AROWSCALE: u8 = 8; // per-row scale on the activation side
-pub const FP8_SIM_FTZ: u8 = 16; // KV-style subnormal flush instead of hw semantics
-pub const FP8_SIM_NOOP: u8 = 32; // activate the Sim dispatch WITHOUT any quantization
+pub const FP8_SIM_ACT: u16 = 1; // round activations through e4m3
+pub const FP8_SIM_WEIGHT: u16 = 2; // round dequantized weights through e4m3
+pub const FP8_SIM_WSCALE: u16 = 4; // per-tensor scale on the weight side
+pub const FP8_SIM_AROWSCALE: u16 = 8; // per-row scale on the activation side
+pub const FP8_SIM_FTZ: u16 = 16; // KV-style subnormal flush instead of hw semantics
+pub const FP8_SIM_NOOP: u16 = 32; // activate the Sim dispatch WITHOUT any quantization
 // (path-switch control: measures the generic-route vs x8-route divergence)
-pub const FP8_SIM_Q8ACT: u8 = 64; // Q8_1 activations + f32 scale chain (the exact-GPU
+pub const FP8_SIM_Q8ACT: u16 = 64; // Q8_1 activations + f32 scale chain (the exact-GPU
 // prefill class; control for the mmq simulation)
-pub const FP8_SIM_MMQF16: u8 = 128; // + llama.cpp-mmq f16 scale class: (d*sc)/(dmin*mv)
+pub const FP8_SIM_MMQF16: u16 = 128; // + llama.cpp-mmq f16 scale class: (d*sc)/(dmin*mv)
 // weight products and the per-group activation f32 sum rounded through f16
+pub const FP8_SIM_WROWSCALE: u16 = 0x100; // per-output-channel (per weight row) scale on
+// the weight side -- the vLLM weight_scale_inv granularity many FP8 checkpoints ship
+pub const FP8_SIM_AQ8RT: u16 = 0x200; // Q8_1 activation round-trip (quant-dequant per
+// 32-group) with the f32 GEMM -- pairs with e4m3 weights for the
+// "e4m3-weights x Q8-activations" class (2026-12-05 verdict round)
 
-static FP8_SIM_MODE: AtomicU8 = AtomicU8::new(u8::MAX); // MAX = not yet parsed
+static FP8_SIM_MODE: AtomicU16 = AtomicU16::new(u16::MAX); // MAX = not yet parsed
 
-fn parse_env_mode() -> u8 {
+fn parse_env_mode() -> u16 {
     let Ok(spec) = std::env::var("TEMPURA_FP8_SIM") else {
         return 0;
     };
-    let mut mode = 0u8;
+    let mut mode = 0u16;
     for part in spec.split('+') {
         match part.trim() {
             "off" | "" => {}
@@ -140,6 +153,8 @@ fn parse_env_mode() -> u8 {
             "noop" => mode |= FP8_SIM_NOOP,
             "q8act" => mode |= FP8_SIM_Q8ACT,
             "mmq" => mode |= FP8_SIM_Q8ACT | FP8_SIM_MMQF16,
+            "wrowscale" => mode |= FP8_SIM_WROWSCALE,
+            "aq8rt" => mode |= FP8_SIM_AQ8RT,
             other => {
                 eprintln!("[fp8_sim] ignoring unknown TEMPURA_FP8_SIM part {other:?}");
             }
@@ -150,9 +165,9 @@ fn parse_env_mode() -> u8 {
 
 /// Current simulation mode (env TEMPURA_FP8_SIM, cached; overridable
 /// in-process for harnesses).
-pub fn fp8_sim_mode() -> u8 {
+pub fn fp8_sim_mode() -> u16 {
     let m = FP8_SIM_MODE.load(Ordering::Relaxed);
-    if m != u8::MAX {
+    if m != u16::MAX {
         return m;
     }
     let parsed = parse_env_mode();
@@ -162,7 +177,7 @@ pub fn fp8_sim_mode() -> u8 {
 
 /// In-process override (tools/fp8-sim): avoids env mutation in a
 /// multithreaded process.
-pub fn fp8_sim_set_mode(mode: u8) {
+pub fn fp8_sim_set_mode(mode: u16) {
     FP8_SIM_MODE.store(mode, Ordering::Relaxed);
 }
 
@@ -286,8 +301,9 @@ fn apply_e4m3(buf: &mut [f32], per_tensor_scale: bool, ftz: bool) {
     }
 }
 
-/// Per-row (per-token) activation scale variant: each row's absmax lands at
-/// 224 before quantization. Only meaningful for activations.
+/// Per-row scale variant: each row's absmax lands at 224 before
+/// quantization. Used for activations (row = token, FP8_SIM_AROWSCALE) and
+/// for weights (row = output neuron, FP8_SIM_WROWSCALE).
 fn apply_e4m3_rows(buf: &mut [f32], k: usize, ftz: bool) {
     for row in buf.chunks_mut(k) {
         let mut amax = 0.0f32;
@@ -310,14 +326,16 @@ fn apply_e4m3_rows(buf: &mut [f32], k: usize, ftz: bool) {
     }
 }
 
-fn converted_weights(b: &[u8], n: usize, k: usize, q6k: bool, mode: u8) -> Arc<Vec<f32>> {
+fn converted_weights(b: &[u8], n: usize, k: usize, q6k: bool, mode: u16) -> Arc<Vec<f32>> {
     let quant = mode & FP8_SIM_WEIGHT != 0;
     let wscale = mode & FP8_SIM_WSCALE != 0;
+    let wrowscale = mode & FP8_SIM_WROWSCALE != 0;
     let ftz = mode & FP8_SIM_FTZ != 0;
     let cfg = (quant as u8)
         | ((wscale as u8) << 1)
         | ((q6k as u8) << 2)
-        | ((ftz as u8) << 3);
+        | ((ftz as u8) << 3)
+        | ((wrowscale as u8) << 4);
     let key = (b.as_ptr() as usize, b.len(), cfg);
     let cache = WeightCache::get();
     if let Ok(map) = cache.lock() {
@@ -327,7 +345,14 @@ fn converted_weights(b: &[u8], n: usize, k: usize, q6k: bool, mode: u8) -> Arc<V
     }
     let mut w = dequant_rows(b, n, k, q6k);
     if quant {
-        apply_e4m3(&mut w, wscale, ftz);
+        if wrowscale {
+            // per-output-channel scale: each weight row (neuron, length k)
+            // absmax lands at 224 -- the weight_scale_inv granularity many
+            // FP8 checkpoints ship (per-tensor when one scale covers all rows)
+            apply_e4m3_rows(&mut w, k, ftz);
+        } else {
+            apply_e4m3(&mut w, wscale, ftz);
+        }
     }
     let arc = Arc::new(w);
     if let Ok(mut map) = cache.lock() {
@@ -374,7 +399,7 @@ fn sim_gemm(
     n: usize,
     k: usize,
     q6k: bool,
-    mode: u8,
+    mode: u16,
 ) -> Result<()> {
     if a.len() != m * k {
         return Err(KernelError::DimensionMismatch {
@@ -415,7 +440,7 @@ fn sim_gemm(
 
     let weights = converted_weights(b_quantized, n, k, q6k, mode);
 
-    let mut act_scratch: Vec<f32> = Vec::new();
+    let mut act_scratch: Vec<f32>;
     let a_used: &[f32] = if mode & FP8_SIM_ACT != 0 {
         let ftz = mode & FP8_SIM_FTZ != 0;
         act_scratch = a.to_vec();
@@ -424,6 +449,21 @@ fn sim_gemm(
         } else {
             for v in act_scratch.iter_mut() {
                 *v = rt(*v, ftz);
+            }
+        }
+        &act_scratch
+    } else if mode & FP8_SIM_AQ8RT != 0 {
+        // Q8_1 activation round-trip (quant-dequant per 32-group): the
+        // activation storage/traffic class of the exact-GPU route, paired
+        // here with e4m3 weights and an f32-accumulated GEMM.
+        act_scratch = a.to_vec();
+        let mut q8 = [0i8; 32];
+        for row in act_scratch.chunks_mut(k) {
+            for g in row.chunks_mut(32) {
+                let (d, _sum) = q8_quant_group(g, &mut q8);
+                for (t, qi) in g.iter_mut().zip(q8.iter()) {
+                    *t = d * *qi as f32;
+                }
             }
         }
         &act_scratch
@@ -1013,41 +1053,51 @@ mod tests {
             .unwrap();
 
         let saved = fp8_sim_mode();
-        fp8_sim_set_mode(FP8_SIM_ACT | FP8_SIM_WEIGHT | FP8_SIM_WSCALE);
-        let mut sim_out = vec![0.0f32; m * n];
-        Fp8SimMatMulQ
-            .forward_b_transposed_q4k(&a, &b, &mut sim_out, m, n, k)
-            .unwrap();
-        fp8_sim_set_mode(saved);
+        // every weight-side arm of the 2026-12-05 verdict round must stay
+        // inside the e4m3 operand band (aq8rt adds the ~1% Q8_1 class)
+        for mode in [
+            FP8_SIM_ACT | FP8_SIM_WEIGHT | FP8_SIM_WSCALE,
+            FP8_SIM_WEIGHT | FP8_SIM_WSCALE,
+            FP8_SIM_WEIGHT | FP8_SIM_WROWSCALE,
+            FP8_SIM_WEIGHT | FP8_SIM_WSCALE | FP8_SIM_AQ8RT,
+            FP8_SIM_WEIGHT | FP8_SIM_WROWSCALE | FP8_SIM_AQ8RT,
+        ] {
+            fp8_sim_set_mode(mode);
+            let mut sim_out = vec![0.0f32; m * n];
+            Fp8SimMatMulQ
+                .forward_b_transposed_q4k(&a, &b, &mut sim_out, m, n, k)
+                .unwrap();
+            fp8_sim_set_mode(saved);
 
-        let mut worst = 0.0f64;
-        for i in 0..m {
-            for j in 0..n {
-                // cancellation-aware reference: sum of |a * w| per output
-                let mut abssum = 0.0f64;
-                for blk in 0..bpr {
-                    let block = &b[(j * bpr + blk) * Q4K_BLOCK_BYTES..][..Q4K_BLOCK_BYTES];
-                    let a_slice = &a[i * k + blk * Q4K_BLOCK_SIZE..][..Q4K_BLOCK_SIZE];
-                    // |terms| via the same dot on sign-flipped activations is
-                    // awkward; approximate with |dot| terms using dequant
-                    let mut deq = [0.0f32; Q4K_BLOCK_SIZE];
-                    q4k_dequant_block(block, &mut deq);
-                    for t in 0..Q4K_BLOCK_SIZE {
-                        abssum += (a_slice[t].abs() * deq[t].abs()) as f64;
+            let mut worst = 0.0f64;
+            for i in 0..m {
+                for j in 0..n {
+                    // cancellation-aware reference: sum of |a * w| per output
+                    let mut abssum = 0.0f64;
+                    for blk in 0..bpr {
+                        let block = &b[(j * bpr + blk) * Q4K_BLOCK_BYTES..][..Q4K_BLOCK_BYTES];
+                        let a_slice = &a[i * k + blk * Q4K_BLOCK_SIZE..][..Q4K_BLOCK_SIZE];
+                        // |terms| via the same dot on sign-flipped activations is
+                        // awkward; approximate with |dot| terms using dequant
+                        let mut deq = [0.0f32; Q4K_BLOCK_SIZE];
+                        q4k_dequant_block(block, &mut deq);
+                        for t in 0..Q4K_BLOCK_SIZE {
+                            abssum += (a_slice[t].abs() * deq[t].abs()) as f64;
+                        }
+                    }
+                    let diff = (sim_out[i * n + j] - ref_out[i * n + j]).abs() as f64;
+                    let gate = 0.07 * abssum + 1e-6;
+                    let ratio = diff / gate;
+                    if ratio > worst {
+                        worst = ratio;
                     }
                 }
-                let diff = (sim_out[i * n + j] - ref_out[i * n + j]).abs() as f64;
-                let gate = 0.07 * abssum + 1e-6;
-                let ratio = diff / gate;
-                if ratio > worst {
-                    worst = ratio;
-                }
             }
+            assert!(
+                worst <= 1.0,
+                "mode {mode:#06x}: sim vs real max err/gate = {worst} (layout bug if >> 1)"
+            );
         }
-        assert!(
-            worst <= 1.0,
-            "sim vs real max err/gate = {worst} (layout bug if >> 1)"
-        );
     }
 
     #[test]

@@ -1,3 +1,101 @@
+**STATUS 2026-12-06 (branch `fp8-weights`: the FP8-WEIGHTS verdict round —
+NEGATIVE RESULT, the standing fp8-sim rule applied to the
+e4m3-weights/Q8-activations class BEFORE any kernel work: the class
+FAILS the 95% MMLU agreement gate at 250q on ALL FOUR scale/activation
+arms (94.4 / 93.6 / 93.6 / 93.2%), so NO e4m3-weight GEMM kernel class
+is green-lit; the ppl leg PASSES (ratio 1.0010) — the MXFP4 pattern
+again: log-prob averaging is robust, discrete choice flips are not. The
+harness gained the weight-side arms + a ppl leg; default-off,
+numerics-identical on the default path.):**
+
+- (1) THE QUESTION (the 2026-12-04 backlog item, Qwen4-35B-A3B-FP8
+  follow-on): does an FP8-WEIGHTS (e4m3) + Q8-activations class pass
+  the quality gates? The 2026-11-18 negative was e4m3 ACTIVATIONS
+  (90.8% agreement); its 48q weight-only attribution arm measured
+  95.8% — borderline and too small to call. This round: the full
+  battery (250q MMLU + 16-prompt logit band + 8-chunk ppl) on the
+  standing vehicle (Llama-3.1-8B-Instruct Q4_K_M, fishtank).
+- (2) FORMAT FACTS (recorded before simulating): GGUF F8_E4M3 (type
+  43) is a scale-free 1-byte float type (blck_size 1 — llama.cpp
+  treats it as a NON-quantized storage type, dequant-to-f16 at
+  compute); scale granularity is producer-side metadata (HF FP8
+  checkpoints ship `weight_scale_inv`, per-tensor or per-channel).
+  Both sub-classes simulated: per-TENSOR (wscale, absmax -> 224) and
+  per-CHANNEL (wrowscale, per output-neuron row).
+- (3) THE METHOD: tools/fp8-sim's weight-side injection (round-trip
+  the dequanted Q4K/Q6K weights through hardware-faithful e4m3 —
+  subnormals preserved — cached at load, leaving activations at the
+  existing class) + two new arms: `FP8_SIM_WROWSCALE` (per-channel
+  weight scale) and `FP8_SIM_AQ8RT` (Q8_1 quant-dequant activation
+  round-trip with the f32 GEMM — the asked "Q8-activations" pairing;
+  note f32-acts is the UPPER BOUND for the weight side: Q8/f16 acts
+  add strictly more error on top). Mode word widened u8 -> u16. New
+  ppl leg: TEMPURA_FP8_SIM_PPL/_PPL_CHUNKS/_PPL_CTX (8 chunks x 512
+  ctx, the standing pooled class).
+- (4) THE NUMBERS (ref accuracy 61.6% EXACTLY the standing baseline,
+  deterministic across all five runs; agreement gate 95%; band =
+  max |delta| rel to peak |logit| over 16 prompts; ppl = 8-chunk
+  WikiText-2):
+
+  | arm | agreement | flips | band | ppl |
+  |-----|-----------|-------|------|-----|
+  | weight+wscale (per-tensor, f32 acts) | 94.4% | 14 | 0.053 | — |
+  | weight+wrowscale (per-channel, f32 acts) | 93.6% | 16 | 0.078 | — |
+  | weight+wscale+aq8rt (per-tensor + Q8 acts, THE ASKED CLASS) | 93.6% | 16 | 0.057 | 8.1048 -> 8.1127, ratio 1.0010, 0 NaN |
+  | weight+wrowscale+aq8rt (per-channel + Q8 acts) | 93.2% | 17 | 0.066 | — |
+
+  The 48q 95.8% was small-sample optimism; at 250q every arm sits
+  BELOW the gate and the band (0.05-0.08) is ~halfway to the MXFP4
+  failure band (0.10-0.13): e4m3's 3-mantissa-bit weight error is the
+  whole story — the Q8_1 activation round-trip adds only ~2 flips on
+  top (94.4 -> 93.6). Small surprise recorded: per-channel scales
+  measured WEAKER than per-tensor (93.6 vs 94.4, band 0.078 vs 0.053)
+  — counterintuitive (finer scales lift low-amax rows further out of
+  the subnormals) but within the arm-to-arm noise of a 14-17-flip
+  regime; both fail, not worth more compute. The ppl leg PASSING
+  (1.0010) while MMLU fails is the MXFP4 split again — ppl CANNOT be
+  the gate for weight-precision classes.
+- (5) THE VERDICT + BOUNDARY (do-not-revisit without a new scheme):
+  - The e4m3-WEIGHTS GEMM kernel class — re-encoding Q4K/Q6K weights
+    to e4m3 for a unified fast kernel, ANY activation format — is
+    DEAD as a quality-passing default: f32 acts are the best case and
+    fail at 94.4%. Replacing Q4K (4-bit codes + per-32 scales + min
+    terms) with e4m3 (3 mantissa bits, per-tensor/channel scale)
+    flips ~6% of MMLU choices.
+  - What the negative does NOT kill: loading NATIVE F8_E4M3 GGUF
+    files (the Qwen4-35B-A3B-FP8 variant) the llama.cpp way — dequant
+    e4m3 -> f16 at load (or in-kernel convert) + the standard
+    f16/Q8 GEMM kernels. A native file's e4m3 band is the
+    checkpoint's OWN quantization (from BF16, calibrated scales); our
+    sim measures the DOUBLE-quant band (Q4K -> e4m3), strictly worse.
+    The dequant route adds ZERO error beyond the file itself. The
+    Qwen4 FP8 follow-on should therefore build the e4m3 row-dequant +
+    per-tensor scale plumbing (the PLE gather path is already
+    FP8-ready per the 2026-12-04 note), NOT an e4m3 tensor-core GEMM.
+  - Native-e4m3-mma on native FP8 files remains UNTESTED (needs the
+    FP8 checkpoint + a BF16 reference; and an fp8 mma requires e4m3
+    ACTIVATIONS too, which failed independently on 2026-11-18) —
+    dequant is both sufficient and strictly safer.
+- (6) WHAT LANDED: kernels/src/fp8_sim.rs (mode u16;
+  FP8_SIM_WROWSCALE = per-row weight scale via apply_e4m3_rows on the
+  [n,k] dequant buffer; FP8_SIM_AQ8RT = Q8_1 act round-trip via
+  q8_quant_group; the weight-cache cfg key extended), tools/fp8-sim
+  (wrowscale/aq8rt mode parts + the ppl leg mirroring the KV-sweep
+  mode's), the kernel-level test now gates ALL FIVE weight-side arms
+  (0.07*abssum cancellation-aware band, measured <= 1 on every arm).
+- (7) GATES + OPS: kernels lib suite 593/593 on fishtank (release)
+  incl. every fp8_sim test; default path unchanged (mode 0 delegates
+  verbatim; the u8 -> u16 widen is behavior-identical for all
+  pre-existing modes). The Qwen4 35B spot-check was NOT RUN — it was
+  conditional on Llama passing, and Llama failed; for a future round,
+  the sim hook covers the 35B's Q4K/Q6K mass via deltanet_host's qmm
+  dispatch (the typed Q8_0/IQ* tensors and the PLE table bypass it —
+  recorded). Runs executed on fishtank in tmux `fp8sim` (own clone at
+  ~/Code/github.com/smgglrs-ai/tempura-fp8sim, nice + half-core
+  taskset alongside the qwen4gpu5 gate battery — no GPU used; ~70
+  min/arm under contention, ~35 min/arm clean; one fp8-sim instance
+  at a time per the standing ~30 GB weight-cache rule).
+
 **STATUS 2026-12-05e (branch `qwen4-gpu5`: STAGE 3 ROUND 1 — the
 device-resident decode forward LANDED and VALIDATED on the 35B. Decode
 9.6 -> 17.9 tok/s (1.8x); the bridge crossings on the decode step
@@ -6323,7 +6421,13 @@ within noise of a0a4dc78a).**
       maturity first; else the HF-transformers ladder like the MLA round).
       Vehicle: the 35B-A3B Q4_K_M (fits /data/models); a smaller Qwen4
       variant if one ships.
-      FP8-WEIGHTS FOLLOW-ON (assessed 2026-12-04, NOT this round): the
+      FP8-WEIGHTS FOLLOW-ON (assessed 2026-12-04; VERDICT DELIVERED
+      2026-12-06, branch fp8-weights — see the status entry): the
+      fp8-sim gate RAN and the e4m3-weights/Q8-acts class FAILS MMLU
+      (94.4% best case at 250q vs gate 95%), so the "native e4m3 GEMM"
+      half is DEAD; the follow-on that SURVIVES is the llama.cpp-shaped
+      one — dequant e4m3->f16 at load + the standard GEMM kernels
+      (zero error beyond the checkpoint's own e4m3). The
       Qwen4-35B-A3B-FP8 variant (NVIDIA DGX Spark/GB10 ship, ~57GB at 1
       B/weight). llama.cpp @ a4e5552 handles GGML_TYPE_F8_E4M3 as a
       NON-quantized 1-byte float type (blck_size=1, is_quantized=false)
@@ -6331,12 +6435,11 @@ within noise of a0a4dc78a).**
       the dup/convert paths and CUDA through
       convert_unary_cont_cuda<ggml_fp8_e4m3_t> -- i.e. llama.cpp
       DEQUANTIZES FP8 weights and runs standard F16 GEMMs, no native
-      FP8 tensor-core GEMM. A tempura FP8-weights path requires (a) the
-      fp8-sim harness verdict on the FP8-weights/Q8-activations class
-      FIRST (the standing rule from the 2026-11-18 negative: e4m3
-      ACTIVATIONS failed MMLU at 90.8% agreement -- weights-only may
-      pass, but simulate before building kernels), then (b) an e4m3
-      tensor-core GEMM class. Note: the FP8 checkpoint's PLE n-gram
+      FP8 tensor-core GEMM. The tempura FP8-weights path therefore
+      needs only (a) DONE: the fp8-sim verdict (negative for any
+      e4m3 re-encode/GEMM class; dequant-only is quality-free), and
+      (b) an e4m3 row dequant + per-tensor scale plumbing in the
+      loader/GEMV frontends. Note: the FP8 checkpoint's PLE n-gram
       table is e4m3 bytes + a per-tensor F32 scale
       (per_layer_token_embd.scale) -- the qwen4 PLE gather already
       applies that scale after the row dequant, so the lookup path is
