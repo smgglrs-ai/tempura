@@ -127,6 +127,7 @@ fn main() {
     let opts = PplOptions {
         n_ctx,
         max_chunks,
+        chunk_offset: 0,
         bos,
         progress: true,
         collect_logprobs: false,
