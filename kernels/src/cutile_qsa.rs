@@ -516,14 +516,6 @@ impl CutileQsa {
         };
         // the partials are consumed by the combine launch -- return
         // them to the pool (stream-ordered; the next take reuses)
-        if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
-            eprintln!(
-                "[qsa-buf] partials refcounts pacc={} pm={} pl={}",
-                Arc::strong_count(&pacc_t),
-                Arc::strong_count(&pm_t),
-                Arc::strong_count(&pl_t)
-            );
-        }
         self.ret_arc(pacc_t);
         self.ret_arc(pm_t);
         self.ret_arc(pl_t);

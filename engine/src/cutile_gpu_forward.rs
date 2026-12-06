@@ -1234,14 +1234,6 @@ pub struct Qwen4SessionQsa {
     pub slots: Vec<Qwen4SessionQsaSlot>,
 }
 
-impl Drop for Qwen4SessionQsa {
-    fn drop(&mut self) {
-        if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
-            eprintln!("[qsa-buf] SESSION QSA DROPPED ({} slots)", self.slots.len());
-        }
-    }
-}
-
 unsafe impl Send for Qwen4SessionQsa {}
 
 /// Per-GDN-layer geometry for the qwen4 device-resident path (mirrors
