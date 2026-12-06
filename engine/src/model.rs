@@ -14805,10 +14805,11 @@ mod tests {
         gpu.set_q4_graph_enabled(false);
         let mut s_a = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let _ = wrapper.forward(&mut s_a, &prompt);
-        let mut logits_a: Vec<f32> = Vec::new();
+        let mut logits_a: Vec<Vec<f32>> = Vec::new();
         for &tok in &toks {
-            logits_a = wrapper.forward(&mut s_a, &[tok]);
-            assert!(logits_a.iter().all(|v| v.is_finite()));
+            let l = wrapper.forward(&mut s_a, &[tok]);
+            assert!(l.iter().all(|v| v.is_finite()));
+            logits_a.push(l);
         }
 
         // Arm B: graph ON (fresh session on the same model: 3 eager
@@ -14823,12 +14824,13 @@ mod tests {
                 l_b.iter().all(|v| v.is_finite()),
                 "graph decode step {i} produced NaN/Inf"
             );
+            let l_a = &logits_a[i];
             assert_eq!(
-                logits_a.len(),
+                l_a.len(),
                 l_b.len(),
                 "graph/eager vocab mismatch at step {i}"
             );
-            let max_diff = logits_a
+            let max_diff = l_a
                 .iter()
                 .zip(l_b.iter())
                 .map(|(a, b)| (a - b).abs())
