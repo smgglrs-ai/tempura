@@ -593,7 +593,7 @@ mod tests {
             ("hc_mix", 2usize),
             ("hc_combine", 3usize),
         ] {
-            let r = (|| -> Result<(), crate::KernelError> {
+            let r = (|| -> crate::Result<()> {
                 unsafe { stream.begin_capture(relaxed) }
                     .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -612,7 +612,8 @@ mod tests {
                                 m * hc * h, 96,
                             )))
                             .sync_on(&stream)
-                            .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
+                            .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))
+                            .unwrap();
                             let r = q
                                 .hc_combine(&stream, t, &block, &inj, m, h, hc, n_lo, lr)
                                 .unwrap();
