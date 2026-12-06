@@ -28936,6 +28936,7 @@ impl CutileGpuModel {
                 }
             }
         }
+        let mut capture_attempts = 0usize;
         if session.q4_graph.as_ref().unwrap().graph.is_none() {
             {
                 let sg = session.q4_graph.as_mut().unwrap();
@@ -28944,7 +28945,10 @@ impl CutileGpuModel {
                     return None;
                 }
             }
-            // -- the capture pass ----------------------------------------
+            'capture: loop {
+            // -- the capture pass (retried: a deferred-free retirement
+            //    landing mid-capture poisons the context's sticky error
+            //    state for exactly one op -- a transient failure) ------
             let stream = self.matmul.stream();
             let mut cap = Q4GraphCapture {
                 segs: Vec::new(),
@@ -29006,10 +29010,30 @@ impl CutileGpuModel {
                 // discard any partial capture (the stream may still be
                 // in capture mode after a mid-body failure)
                 let _ = unsafe { stream.end_capture() };
-                let sg = session.q4_graph.as_mut().unwrap();
-                sg.unsupported = true;
-                eprintln!("[q4-graph] capture failed -- graph disabled, eager fallback");
-                return None;
+                // The capture pass's GDN section toggled hist_cur
+                // without executing the convs: undo it so the eager
+                // re-run reads the real latest history.
+                {
+                    let sd = session.q4_gdn_dev.as_mut().unwrap();
+                    for gi in 0..sd.hist_cur.len() {
+                        sd.hist_cur[gi] = 1 - sd.hist_cur[gi];
+                    }
+                }
+                // drain the transient sticky error (check_err clears on
+                // read) and retry a bounded number of times before
+                // disabling the graph for the session
+                let _ = stream.context().check_err();
+                stream.synchronize().ok();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                capture_attempts += 1;
+                if capture_attempts >= 4 {
+                    let sg = session.q4_graph.as_mut().unwrap();
+                    sg.unsupported = true;
+                    eprintln!("[q4-graph] capture failed x{capture_attempts} -- graph disabled, eager fallback");
+                    return None;
+                }
+                eprintln!("[q4-graph] capture failed (attempt {capture_attempts}) -- retrying");
+                continue 'capture;
             }
             // The capture pass's GDN section toggled hist_cur after the
             // convs read their buffers: the captured READ index is the
@@ -29036,10 +29060,13 @@ impl CutileGpuModel {
             };
             session.q4_graph.as_mut().unwrap().graph = Some(graph);
             eprintln!(
-                "[q4-graph] decode graph captured ({} segments)",
-                session.q4_graph.as_ref().unwrap().graph.as_ref().unwrap().segs.len()
+                "[q4-graph] decode graph captured ({} segments, {} attempts)",
+                session.q4_graph.as_ref().unwrap().graph.as_ref().unwrap().segs.len(),
+                capture_attempts + 1
             );
             // fall through: the first replay below executes THIS step
+            break 'capture;
+            }
         }
         // -- replay -------------------------------------------------------
         let mut graph = session.q4_graph.as_mut().unwrap().graph.take().unwrap();
