@@ -177,7 +177,7 @@ pub enum TransferError {
 }
 
 /// Events produced by [`TransferEndpoint::poll`].
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Arrived {
     Header(SessionHeader),
     Page(ShippedPage),
@@ -418,6 +418,20 @@ impl PageAssembler {
 /// Parse a framed message stream (0xFF=header, 0x00=page). Shared by every
 /// backend so the wire interpretation lives in exactly one place.
 pub fn parse_framed(bytes: &[u8]) -> Result<Vec<Arrived>, TransferError> {
+    let (events, err) = parse_framed_partial(bytes);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(events),
+    }
+}
+
+/// Partial-parse twin of [`parse_framed`]: returns the events parsed before
+/// the first malformed frame alongside the error that stopped the parse.
+/// Receivers that isolate a corrupt session (instead of dropping the whole
+/// arrival stream) use this: the flush's earlier events — crucially its
+/// session header, which frames come first — stay usable, and the error can
+/// be attributed to the session that header announced.
+pub fn parse_framed_partial(bytes: &[u8]) -> (Vec<Arrived>, Option<TransferError>) {
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -425,20 +439,28 @@ pub fn parse_framed(bytes: &[u8]) -> Result<Vec<Arrived>, TransferError> {
         match tag {
             0xFF => {
                 let (header, remaining) = split_one_message(payload);
-                let header = header.ok_or(TransferError::BadHeader)?;
-                out.push(Arrived::Header(header));
-                rest = remaining;
+                match header {
+                    Some(h) => {
+                        out.push(Arrived::Header(h));
+                        rest = remaining;
+                    }
+                    None => return (out, Some(TransferError::BadHeader)),
+                }
             }
             0x00 => {
                 let (page, remaining) = split_page(payload);
-                let page = page.ok_or(TransferError::BadPage)?;
-                out.push(Arrived::Page(page));
-                rest = remaining;
+                match page {
+                    Some(p) => {
+                        out.push(Arrived::Page(p));
+                        rest = remaining;
+                    }
+                    None => return (out, Some(TransferError::BadPage)),
+                }
             }
-            _ => return Err(TransferError::BadPage),
+            _ => return (out, Some(TransferError::BadPage)),
         }
     }
-    Ok(out)
+    (out, None)
 }
 
 // header payload layout: 52 + 4*n_logits bytes (see SessionHeader::from_bytes)
@@ -732,6 +754,13 @@ impl<A: SessionPageSink> MultiSessionAssembler<A> {
                 }
             }
         }
+    }
+
+    /// The session the most recent header on the stream announced (pages
+    /// bind to it). Receivers use this to attribute a corrupt flush or a
+    /// rejected page to the session it belongs to.
+    pub fn current_session(&self) -> Option<u64> {
+        self.current
     }
 
     fn find(&self, sid: u64) -> Option<usize> {
@@ -1941,6 +1970,56 @@ mod tests {
             v: vec![0.0; 48],
         };
         assert!(matches!(asm.insert(short), Err(TransferError::BadPage)));
+    }
+
+    #[test]
+    fn parse_framed_partial_keeps_prefix_events_on_corrupt_frame() {
+        // one session's flush with a corrupt frame after its header and
+        // first page: the prefix events must survive (the header first —
+        // that is what makes the corruption attributable to a session).
+        let transfer = demo_transfer();
+        let header = header_from_session(&transfer, 4, 7);
+        let pages = session_to_pages(&transfer, 4);
+        let mut stream = vec![0xFFu8];
+        stream.extend(header.to_bytes());
+        stream.push(0x00);
+        stream.extend(pages[0].to_bytes());
+        stream.push(0x42); // bogus tag: BadPage, everything before it stands
+        let (events, err) = parse_framed_partial(&stream);
+        assert!(matches!(err, Some(TransferError::BadPage)));
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], Arrived::Header(h) if *h == header));
+        assert!(matches!(&events[1], Arrived::Page(p) if *p == pages[0]));
+        // the strict twin rejects the same stream outright
+        assert!(matches!(
+            parse_framed(&stream),
+            Err(TransferError::BadPage)
+        ));
+        // a clean stream parses identically through both twins
+        let mut clean = vec![0xFFu8];
+        clean.extend(header.to_bytes());
+        for p in &pages {
+            clean.push(0x00);
+            clean.extend(p.to_bytes());
+        }
+        assert_eq!(parse_framed(&clean).unwrap(), parse_framed_partial(&clean).0);
+    }
+
+    #[test]
+    fn parse_framed_partial_truncated_header_yields_no_events() {
+        let (events, err) = parse_framed_partial(&[0xFFu8, 0, 0, 0]);
+        assert!(matches!(err, Some(TransferError::BadHeader)));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn multi_assembler_current_session_tracks_last_header() {
+        let mut multi = MultiSessionAssembler::<PageAssembler>::new();
+        assert_eq!(multi.current_session(), None);
+        let header = header_from_session(&demo_transfer(), 4, 3);
+        let sid = header.session_id;
+        multi.apply(Arrived::Header(header)).unwrap();
+        assert_eq!(multi.current_session(), Some(sid));
     }
 
     fn demo_paged_cache() -> crate::kv_cache::PagedKvCache {

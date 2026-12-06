@@ -61,7 +61,7 @@
 
 
 use crate::net_transfer::{
-    arena_bytes_for_slot, parse_framed, session_stream_bytes, Arrived, SeqOutcome, SeqTracker,
+    arena_bytes_for_slot, parse_framed_partial, session_stream_bytes, Arrived, SeqOutcome, SeqTracker,
     SessionHeader, ShippedPage, TransferEndpoint, TransferError,
 };
 use nixl_sys::{
@@ -992,16 +992,32 @@ impl TransferEndpoint for NixlReceiver {
                 // (cuda-core, not NIXL — the round-11 v1 parse hop).
                 let slot = ((seq - 1) % 2) as usize;
                 let base = slot * self.slot_bytes;
-                let events = match &self.arena {
-                    ArrivalArena::Dram(arena) => {
-                        parse_framed(&arena.data[base..base + stream_len])?
-                    }
+                // parse the slot EAGERLY into owned events: once the ack
+                // advances, the sender may overwrite the slot bytes, and
+                // an out-of-order flush must survive in buffered form.
+                // A VRAM arena crosses the notified slice D2H first
+                // (cuda-core, not NIXL — the round-11 v1 parse hop).
+                // A malformed frame does NOT abort the whole flush: the
+                // events parsed before it (its header included — headers
+                // frame first) are buffered and delivered by a later
+                // poll, and only the error propagates, so a corrupt
+                // session can be isolated instead of poisoning the
+                // stream for every other session.
+                let slot_bytes = match &self.arena {
+                    ArrivalArena::Dram(arena) => parse_framed_partial(
+                        &arena.data[base..base + stream_len],
+                    ),
                     #[cfg(feature = "nixl-vram")]
-                    ArrivalArena::Vram(arena) => {
-                        let host = arena.read_range(base, stream_len)?;
-                        parse_framed(&host)?
-                    }
+                    ArrivalArena::Vram(arena) => match arena.read_range(base, stream_len) {
+                        Ok(host) => parse_framed_partial(&host),
+                        Err(e) => (Vec::new(), Some(e)),
+                    },
                 };
+                let (events, parse_err) = slot_bytes;
+                if let Some(e) = parse_err {
+                    self.arrived.extend(events);
+                    return Err(e);
+                }
                 match self.tracker.observe(seq, events) {
                     SeqOutcome::Stale => {
                         // replayed/duplicate notification: counted, dropped
