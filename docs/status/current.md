@@ -9079,6 +9079,20 @@ server).**
   sender reconnect with seq-reset coordination (see (3)); the
   unattributable-corrupt-header edge (see (2)).
 
+**MERGE CLOSE-OUT (2026-12-06): network-disagg MERGED TO MAIN at
+a115da8 (--no-ff), gated by the r15 full battery at tip 43b1a1c —
+15/15 PASS (workspace, engine nixl + nixl-vram, server nixl batteries;
+pd-network/multiflush/server/server-vram/timeout-regression/
+vram-transfer; pd-quality gemma-3-1b nll 14543.710230 + qwen3-0.6B nll
+6275.110261, bit-exact all arms; run-verus 1407/0). The pre-merge sync
+(f721f18) absorbed main's qwen4/fp8/kv-pool rounds; two cross-session
+seams fixed on the way (eval_pd + fp8-sim PplOptions chunk_offset —
+the latter a pre-existing origin/main workspace-test breakage).
+Recorded follow-ups live in UPDATEs 6-14 (zero-copy pool registration,
+sender reconnect/seq-reset, paged-resident decode needing a
+forward_quantized paged arm, per-session re-registration protocol,
+VRAM retention/environmental items).**
+
 **UPDATE 14 (2026-12-06, branch `network-disagg`, round 14: TRANSFER-PATH
 OPTIMIZATION, measurement-gated — UPDATE 12's ranked CPU-side bottlenecks
 1-3 attacked; every landed change is bit-exact-gated and re-measured on
