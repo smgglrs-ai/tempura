@@ -602,6 +602,33 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   (multi-step decode carry + prefill-after-decode flush) <= 1e-3;
   32-chunk ppl gate see docs/status 2026-12-05e. Prefill unchanged
   (the stage-1 bridge).
+- 2026-12-07 (branch qwen4-graph): **THE m=1 DECODE CUDA GRAPH**
+  (forward_qwen4_res_graph, the mla-graph template SEGMENTED around
+  the in-step host work: the PLE bridge + every QSA layer's top-k
+  oracle break the captured region — ~12 segments; everything else
+  captured; per-session graphs on InferenceSession.q4_graph, 3-step
+  warm-up, pointer-fingerprint validation, bounded capture retries;
+  kv appends through kv_scatter_write at DEVICE-READ offsets;
+  sentinel-padded FIXED cells counts for the gather; the grouped-MoE
+  m=1 combine ON DEVICE (kernels q4_moe_combine, ascending-expert
+  order); TEMPURA_NO_Q4_GRAPH bisects). Server tg64 19.2 -> 47.9 /
+  tg128 19.0 -> 54.3 tok/s (2.5-2.9x); BIT-IDENTICAL to eager (the
+  tiny per-step test + the 35B 2-chunk nll EXACT); 32-chunk ppl gate
+  PASS 6.138 = 1.0145x fresh llama 6.0506 (0 NaN, ~11 s/chunk).
+  FOUR capture blockers fixed: (a) the cutile LaunchSite holds ONE
+  resolution per call site — per-k_pad SITED GEMVs
+  (CutileMatMul::gemv_coalesced_into_sited) kill the recompile-per-
+  shape thrash (a LATENT hazard for the MLA decode graph too);
+  (b) cuda-oxide's retirement thread poisons the context's sticky
+  error state when its deferred frees land mid-capture — a LOCAL
+  cuda-oxide patch (scripts/cuda-oxide-capture-tolerance.patch,
+  pending upstream) makes bind/free retry through the capture
+  window; (c) the f32 m=1 route is the coalesced GEMV into a pooled
+  out_buf (the tiled GEMM's zeros+sync_on lock is capture-illegal);
+  (d) the stage-B wrong-pool ret class round two (k/q_idx/v drained
+  rs.q) + capture-legal raw-cuMemAlloc pool misses + SILU_B-
+  divisible shared widths (eligibility). See docs/status
+  2026-12-07.
 - 2026-12-06 (branch qwen4-gpu6): **GPU STAGE B — the QSA attention
   on device** (kernels/src/cutile_qsa.rs NEW: strided per-head
   QK-norm, table-driven IMROPE (frozen pairs = (1,0) identity), the

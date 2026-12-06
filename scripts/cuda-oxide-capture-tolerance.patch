@@ -1,0 +1,106 @@
+diff --git a/cuda-core/src/allocation.rs b/cuda-core/src/allocation.rs
+index 11358744f..ab7e2b8a5 100644
+--- a/cuda-core/src/allocation.rs
++++ b/cuda-core/src/allocation.rs
+@@ -105,22 +105,40 @@ impl Drop for Allocation {
+         // All safe users hold an independent access lease until completion.
+         // Driver teardown is retired on a worker, never on the dropping thread.
+         crate::completion::defer(move || {
+-            if let Err(error) = context.bind_to_thread() {
+-                context.record_err(Err::<(), _>(error));
+-                std::mem::forget((context, allocation_stream));
+-                return;
+-            }
+-            let result = if let Some(stream) = &allocation_stream {
+-                // SAFETY: the allocation is no longer accessed and the retained
+-                // stream is the one on which its allocation became valid.
+-                unsafe { crate::memory::free_async(ptr, stream.cu_stream()) }
+-            } else {
+-                // SAFETY: ownership of this synchronous allocation is unique.
+-                unsafe { crate::memory::free_sync(ptr) }
+-            };
+-            if let Err(error) = result {
+-                context.record_err(Err::<(), _>(error));
+-                std::mem::forget((context, allocation_stream));
++            // tempura local patch (2026-12-06, pending upstream): a CUDA
++            // graph capture active on another thread makes cuCtxSetCurrent
++            // AND stream-ordered frees fail transiently with
++            // CUDA_ERROR_INVALID_VALUE. Propagating either from this
++            // background retire poisons the context's sticky error state
++            // and kills every later launch. Retry through the capture
++            // window instead (captures are short).
++            let mut tries = 0u32;
++            loop {
++                let r = (|| -> Result<(), DriverError> {
++                    context.bind_to_thread()?;
++                    if let Some(stream) = &allocation_stream {
++                        // SAFETY: the allocation is no longer accessed and the
++                        // retained stream is the one on which its allocation
++                        // became valid.
++                        unsafe { crate::memory::free_async(ptr, stream.cu_stream()) }
++                    } else {
++                        // SAFETY: ownership of this synchronous allocation is
++                        // unique.
++                        unsafe { crate::memory::free_sync(ptr) }
++                    }
++                })();
++                match r {
++                    Ok(()) => return,
++                    Err(error) => {
++                        tries += 1;
++                        if tries >= 2_500 {
++                            context.record_err(Err::<(), _>(error));
++                            std::mem::forget((context, allocation_stream));
++                            return;
++                        }
++                        std::thread::sleep(std::time::Duration::from_millis(2));
++                    }
++                }
+             }
+         });
+     }
+diff --git a/cuda-core/src/runtime.rs b/cuda-core/src/runtime.rs
+index 07200048c..2981b2f8e 100644
+--- a/cuda-core/src/runtime.rs
++++ b/cuda-core/src/runtime.rs
+@@ -289,13 +289,34 @@ impl Context {
+     /// Binds this context to the calling thread if not already current.
+     pub fn bind_to_thread(&self) -> Result<(), DriverError> {
+         self.check_err()?;
+-        if match ctx::get_current()? {
+-            Some(curr_ctx) => curr_ctx != self.cu_ctx,
+-            None => true,
+-        } {
+-            unsafe { ctx::set_current(self.cu_ctx) }?;
++        // tempura local patch (2026-12-06, pending upstream): a CUDA
++        // graph capture active on another thread makes cuCtxSetCurrent
++        // fail transiently with CUDA_ERROR_INVALID_VALUE. Propagating
++        // that from a Drop path (Event/Allocation retirement on the
++        // background thread) poisons the context's sticky error state
++        // and kills every later launch. Retry through the capture
++        // window instead (captures are short; the bound main thread
++        // never enters this loop -- its binds are no-ops).
++        let mut tries = 0u32;
++        loop {
++            let need = match ctx::get_current()? {
++                Some(curr_ctx) => curr_ctx != self.cu_ctx,
++                None => true,
++            };
++            if !need {
++                return Ok(());
++            }
++            match unsafe { ctx::set_current(self.cu_ctx) } {
++                Ok(()) => return Ok(()),
++                Err(e) => {
++                    tries += 1;
++                    if tries >= 2_500 {
++                        return Err(e);
++                    }
++                    std::thread::sleep(std::time::Duration::from_millis(2));
++                }
++            }
+         }
+-        Ok(())
+     }
+ 
+     /// Blocks until all work on this device's context is complete.
