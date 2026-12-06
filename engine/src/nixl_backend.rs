@@ -1073,6 +1073,32 @@ impl DramStaging {
         self.used = need;
         Ok(())
     }
+
+    /// Append one page's framed bytes straight from BORROWED payload
+    /// slices (round 15: the ship path serializes pool/transfer memory
+    /// in place — no intermediate owned `ShippedPage`). Byte-identical
+    /// to `append_page` with the equivalent page (the frame writer is
+    /// shared in net_transfer).
+    fn append_page_slices(
+        &mut self,
+        agent: &Agent,
+        id: crate::net_transfer::PageId,
+        valid_tokens: u32,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), TransferError> {
+        let need = self.used + crate::net_transfer::page_frame_len(k.len(), v.len());
+        self.reserve(agent, need)?;
+        crate::net_transfer::write_page_frame(
+            &mut self.buf.data[self.used..need],
+            id,
+            valid_tokens,
+            k,
+            v,
+        );
+        self.used = need;
+        Ok(())
+    }
 }
 
 pub struct NixlSender {
@@ -1408,6 +1434,29 @@ impl TransferEndpoint for NixlSender {
             }
         }
         Ok(())
+    }
+
+    fn send_page(
+        &mut self,
+        id: crate::net_transfer::PageId,
+        valid_tokens: u32,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), TransferError> {
+        match &mut self.out {
+            // the zero-extra-pass arm: the frame is written straight
+            // from the caller's payload memory into the registered
+            // staging accumulator
+            SenderOut::Dram(s) => s.append_page_slices(&self.agent, id, valid_tokens, k, v),
+            #[cfg(feature = "nixl-vram")]
+            SenderOut::Host(out) => {
+                let frame_len = crate::net_transfer::page_frame_len(k.len(), v.len());
+                let o = out.len();
+                out.resize(o + frame_len, 0);
+                crate::net_transfer::write_page_frame(&mut out[o..], id, valid_tokens, k, v);
+                Ok(())
+            }
+        }
     }
 
     fn send_header(&mut self, header: &SessionHeader) -> Result<(), TransferError> {
