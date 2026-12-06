@@ -526,6 +526,7 @@ mod tests {
         PplOptions {
             n_ctx: 16,
             max_chunks: Some(8),
+            chunk_offset: 0,
             bos: None,
             progress: false,
             collect_logprobs: false,
