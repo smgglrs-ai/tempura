@@ -7126,6 +7126,27 @@ impl CutileGpuModel {
         out
     }
 
+    /// Download a bare (non-Arc) device tensor reference (one D2H +
+    /// sync).
+    fn download_tensor_ref(&self, t: &Tensor<f32>) -> Vec<f32> {
+        let n = t.size();
+        let mut out = vec![0.0f32; n];
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<f32>(
+                out.as_mut_ptr(),
+                t.device_pointer().cu_deviceptr(),
+                n,
+                self.matmul.stream(),
+            )
+        }
+        .expect("download_tensor_ref: D->H copy failed");
+        self.matmul
+            .stream()
+            .synchronize()
+            .expect("download_tensor_ref: sync failed");
+        out
+    }
+
     /// Download `n` elements at byte offset `off*4` of a flat device
     /// tensor (a row slice of a staging buffer; one D2H + sync).
     fn download_range(&self, t: &Arc<Tensor<f32>>, off: usize, n: usize) -> Vec<f32> {
@@ -28496,10 +28517,7 @@ impl CutileGpuModel {
         let hc_dim = cfg.hidden_size * q4x.hc;
         let stream = self.matmul.stream();
         let ple = q4x.ple.as_ref().unwrap();
-        let mut rh = {
-            let tmp: Arc<Tensor<f32>> = Arc::new(res_arc.clone());
-            self.download_device_tensor(&tmp)
-        };
+        let mut rh = self.download_tensor_ref(res_arc);
         let exec = crate::qwen4::Q4Exec { gpu: Some(self) };
         crate::qwen4::apply_ple(&exec, qw, cfg, q4x, ple, layer, ple_emb, &mut rh, m, q4state);
         unsafe {
@@ -29018,16 +29036,16 @@ impl CutileGpuModel {
                 sd.hist_cur[gi] = 1 - read;
             }
         }
-        drop(rs_guard);
-        session.qwen4_state = Some(q4state);
-        session.cache.advance(1);
-        session.position += 1;
         self.q4_res_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.q4_qsa_calls
             .fetch_add(rs.qsa_geom.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.q4_graph_replays
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(rs_guard);
+        session.qwen4_state = Some(q4state);
+        session.cache.advance(1);
+        session.position += 1;
         Some(logits_full[..cfg.vocab_size].to_vec())
     }
 }
