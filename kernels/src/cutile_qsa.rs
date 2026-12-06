@@ -841,6 +841,14 @@ mod tests {
             .sigmoid_mul(&stream, io, &up(&stream, &qfull), n_heads, hd)
             .unwrap();
         let got2 = down(&stream, &Arc::new(io));
+        let max = got2
+            .iter()
+            .zip(&expect2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-5, "sigmoid_mul max diff {max:.3e}");
+    }
+
     #[test]
     fn qsa_launch_overhead_probe() {
         let (_d, stream) = dev_stream();
