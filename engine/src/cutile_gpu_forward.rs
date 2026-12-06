@@ -11653,9 +11653,15 @@ impl CutileGpuModel {
         // -- 5. on-device SiLU ------------------------------------------------
         let act = {
             let mut sc = st.silu_scratch.borrow_mut();
-            self.cutile_elementwise
-                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream)
-                .ok()?
+            let r = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream);
+            if let Err(e) = &r {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: moe silu failed: {e:?}");
+                }
+            }
+            r.ok()?
         };
         *st.silu_scratch.borrow_mut() = Some(act.clone());
         // -- 6. grouped down ----------------------------------------------------
@@ -27626,7 +27632,15 @@ impl CutileGpuModel {
         e_inter: usize,
         w_scale: f32,
     ) -> Option<Arc<Tensor<f32>>> {
-        let info = self.qwen4_moe.get(&layer)?;
+        let info = match self.qwen4_moe.get(&layer) {
+            Some(i) => i,
+            None => {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: no moe info for layer {layer}");
+                }
+                return None;
+            }
+        };
         if !self.qwen4_moe_enabled.get()
             || n_used == 0
             || n_used > 16
@@ -27634,6 +27648,14 @@ impl CutileGpuModel {
             || info.e_inter != e_inter
             || fcur.size() < h
         {
+            if tempura_kernels::q4_capture_active() {
+                eprintln!(
+                    "[q4-graph] d2d None: conditions enabled={} n_used={n_used} e_inter={e_inter} info_e_inter={} fcur={}",
+                    self.qwen4_moe_enabled.get(),
+                    info.e_inter,
+                    fcur.size()
+                );
+            }
             return None;
         }
         let has_q4k_moe = self
