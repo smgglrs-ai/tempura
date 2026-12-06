@@ -496,21 +496,26 @@ impl CutileQsa {
             .async_on(stream)
             .map_err(err)?
         };
-        let pacc_t = pacc_p.unpartition();
-        let pm_t = pm_p.unpartition();
-        let pl_t = pl_p.unpartition();
+        let pacc_t = Arc::new(pacc_p.unpartition());
+        let pm_t = Arc::new(pm_p.unpartition());
+        let pl_t = Arc::new(pl_p.unpartition());
         let (out_p, _, _, _, _) = unsafe {
             kernels::qsa_attn_combine(
                 out.partition([hd]),
-                Arc::new(pacc_t),
-                Arc::new(pm_t),
-                Arc::new(pl_t),
+                pacc_t.clone(),
+                pm_t.clone(),
+                pl_t.clone(),
                 splits as i32,
             )
             .generics(vec![hd.to_string()])
             .async_on(stream)
             .map_err(err)?
         };
+        // the partials are consumed by the combine launch -- return
+        // them to the pool (stream-ordered; the next take reuses)
+        self.ret_arc(pacc_t);
+        self.ret_arc(pm_t);
+        self.ret_arc(pl_t);
         Ok(Arc::new(out_p.unpartition()))
     }
 
