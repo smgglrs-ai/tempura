@@ -1,3 +1,117 @@
+**STATUS 2026-12-06 (branch `qwen4-gpu6`: QWEN4 GPU STAGE B — the QSA
+attention on device. The last bridged sublayer of the resident decode
+is gone; +7-10% serving throughput; the ppl gate PASSES (split-run);
+the decode's REAL wall is now attributed: ~613 stream syncs/step, the
+launch/sync storm — the CUDA graph is the recorded structural
+fix).**
+
+- (1) WHAT LANDED (`kernels/src/cutile_qsa.rs` NEW + the engine
+  wiring): the device twin of `qsa_sublayer`'s post-GEMV chain —
+  - `qsa_head_rmsnorm` (per-head RMSNorm with a STRIDED source: the
+    fused [q|gate] projection's q half sits at block 2h of qfull),
+  - `qsa_imrope` (table-driven split-half IMROPE; the table carries
+    (1,0) on the frozen h/w pairs — a (1,0) rotation is the identity,
+    so the table form reproduces the CPU skip bit-exactly; one table
+    per step, shared by q/k/q_idx and all 10 layers),
+  - `qsa_pool_scores` (the MQA positive-part indexer scores over the
+    visible pools; the OUT partition is an exact-size prefix view — a
+    cap-sized partition launches past the pooled input's valid rows),
+  - `qsa_gather_attn_split` + `qsa_attn_combine` (the selected-cells
+    attention with CELL-INDEX INDIRECTION into the per-session k/v
+    pools — the gemma-4 KV-indirection pattern on the
+    cutile_flash_attn_head skeleton, SPLIT over cells
+    flash-decoding-style with a fixed-order combine; FIXED split
+    count 64 — an n_cells-derived count grows a new buffer size every
+    step),
+  - `qsa_sigmoid_mul` (the output gate in place).
+  Engine: `qsa_sublayer_gpu` (all five QSA projections through
+  q4_gemm_m1 with per-site slots, the kpar-clobbering-rule copies, the
+  device k/v pool append + the ONE end-of-step staged download that
+  keeps the HOST cache authoritative — host-bridged prefills need no
+  flush, only the stale-flag delta re-upload; the pooled indexer keys
+  computed host-side on completion (the exact CPU oracle) and H2D'd
+  in-step; host top-k cell selection (the exact `qsa_select_cells`);
+  TEMPURA_NO_Q4_QSA=1 bisects to the stage-3 host bridge).
+  Per-session `Qwen4SessionQsa` pools (k/v cell mirrors + pooled idx
+  keys, delta-synced on the stale flag set by host-bridged forwards).
+  qwen4.rs: `qsa_pool_rows`/`imrope_uses_p` extracted (shared by the
+  CPU reference and the GPU mirror).
+- (2) THREE POOL-DISCIPLINE BUGS found on the way (each measured, each
+  a recorded lesson — the LIFO take/put pools require rets to target
+  the pool a buffer came FROM):
+  (a) the single-CTA-per-head gather loop was **3.8ms/layer** — the
+  whole decode wall (the same reason the MLA round built
+  split flash-decoding); the split+combine form is ~0.2ms (9.2x, probe
+  1e-4 band held);
+  (b) the split PARTIALS were never returned to the pool (a synced 1MB
+  alloc + pipeline drain per gather);
+  (c) **the stage-B VRAM leak**: the QSA sublayer ret'd the q4_gemm_m1
+  outputs (allocated from CutileQwen4's `out_buf` pool) into the
+  CUTILE_QSA pool — rs.q drained (a synced alloc per GEMV) while the
+  qsa pool accumulated ~70 buffers/step (~800MB/chunk, deterministic
+  OOM at ppl GPU-arm chunk 12). Same class as the GDN `nz` fix in the
+  same round (norm_z_sig's buffer ret'd to rs.q instead of the
+  DELTANET pool — one synced alloc per GDN layer-step,
+  TEMPURA_GDN_BUF_DEBUG found it).
+- (3) THE 35B RESULT (server bench, 3 runs, port 8436,
+  /data/qwen4/model.gguf, --device cuda, final binary):
+
+  |                | CPU (12-05d) | GPU RESIDENT (12-05e) | GPU +QSA (this) |        |
+  |----------------|--------------|----------------------|-----------------|--------|
+  | pp128 tok/s    | 21.9         | 80.0                 | 88.2            | +10%   |
+  | pp512 tok/s    | 45.6         | 111.5                | 121.6           | +9%    |
+  | tg64 tok/s     | 2.1          | 17.9                 | 19.2            | +7%    |
+  | tg128 tok/s    | 2.1          | 17.5                 | 19.0            | +8.5%  |
+
+  Forward per-tick 51 -> 49.5 ms. HONEST ATTRIBUTION (nsys API sums +
+  TEMPURA_Q4_QSA_TIMING): the step is NOT kernel-bound — **~613
+  cuStreamSynchronize calls/step at ~63us avg (~39ms of sync wait) +
+  ~1639 kernel launches/step**; the cutile launch itself is 2us
+  (upstream host_overhead bench), so the storm is per-call driver +
+  sync latency across the WHOLE resident path (QSA + GDN + MoE), not
+  QSA-specific. The recorded structural fix: **the m=1 decode CUDA
+  graph (the mla-graph template)** — with it the ~1600 launches
+  replay as one graph launch; the QSA path's per-step values are
+  already device-read-friendly except the score grid (n_visible) and
+  the in-step host top-k (see (5)).
+- (4) GATES: tiny-config GPU-vs-CPU logits (prefill 5.7e-7; decode +
+  multi-step carry + prefill-after-decode flush + decode-after-flush
+  all <= 9.6e-7 — the QSA device path asserted via the call counter,
+  6 steps); kernels cutile_qsa probes 5/5 (incl. the launch-overhead
+  isolation probe that pinned the 3.8ms gather); engine 285/285,
+  kernels 646/646 on the final tree; coherent greedy smoke (the exact
+  legacy completion). **32-chunk ppl gate PASS (SPLIT RUN)**: the GPU
+  arm hits a device-side VRAM retention issue that OOMs a single
+  process at ~chunk 12 (see (5)), so the gate ran as 4x8-chunk
+  processes via the new TEMPURA_PPL_OFFSET knob (chunks are
+  independent sessions — the estimator is additive):
+  **GPU ppl 6.131 = 1.0164x llama.cpp 6.0318 (fresh run, matches the
+  recorded value exactly), GPU/CPU 1.0017x (CPU 6.1209), 0 NaN on all
+  32 chunks** — the 1.0145-1.0164 class of the prior rounds, gate
+  1.10.
+- (5) OPEN (priority order): (a) **the VRAM retention diagnosis** —
+  resident-path-only (TEMPURA_NO_Q4_RES=1 runs 14 chunks clean),
+  QSA-sublayer-specific (TEMPURA_NO_Q4_QSA=1 clean), but the QSA pools
+  show ZERO take-misses, the sessions DROP (verified), the partial
+  refcounts are 1 at ret — CUPTI --cuda-memory-usage shows balanced
+  alloc/free per size with mempool SEGMENT churn (144/212MiB release
+  events at chunk teardowns); net unfreed ~117x32KB per 4 chunks does
+  NOT explain the ~800MB/chunk nvidia-smi growth — the suspicion is
+  mempool fragmentation against the per-session device-state churn +
+  the transient lm_head f32 GEMM; needs an interposer/CUPTI
+  allocation-site round; (b) the m=1 decode CUDA GRAPH (the wall, see
+  (3)); (c) device-side top-k selection (the moe_route machinery
+  shape) + the device pooling kernel — removes the 20 in-step
+  score/k_raw D2H syncs; (d) the device MoE combine (moe_weighted_rows
+  — the host combine is ~2 crossings/layer); (e) PLE on device (one
+  layer, ~4 crossings); (f) PRE-EXISTING (verified on c291af4):
+  bench-real-model on qwen4 panics at the GDN conv-history assert when
+  the FIRST forward is m=1 (fresh session, empty conv state — the
+  server's prefill-first path never hits it); the Llama ppl GPU-arm
+  panic was fixed by the main session (a7fb346, carried on this
+  branch).
+
+
 **STATUS 2026-12-05e (branch `qwen4-gpu5`: STAGE 3 ROUND 1 — the
 device-resident decode forward LANDED and VALIDATED on the 35B. Decode
 9.6 -> 17.9 tok/s (1.8x); the bridge crossings on the decode step

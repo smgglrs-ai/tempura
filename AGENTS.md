@@ -602,6 +602,29 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   (multi-step decode carry + prefill-after-decode flush) <= 1e-3;
   32-chunk ppl gate see docs/status 2026-12-05e. Prefill unchanged
   (the stage-1 bridge).
+- 2026-12-06 (branch qwen4-gpu6): **GPU STAGE B — the QSA attention
+  on device** (kernels/src/cutile_qsa.rs NEW: strided per-head
+  QK-norm, table-driven IMROPE (frozen pairs = (1,0) identity), the
+  MQA pool-score kernel, the selected-cells gather attention SPLIT
+  over cells (flash-decoding + fixed-order combine — the single
+  CTA-per-head form measured 3.8ms/layer, the whole decode wall), the
+  sigmoid output gate; per-session Qwen4SessionQsa pools mirroring the
+  host cache via ONE end-of-step staged download — host stays
+  authoritative, prefills need no flush; the pooled indexer keys
+  host-computed on the exact oracle; host top-k cell selection;
+  TEMPURA_NO_Q4_QSA bisects). Server tg64 17.9 -> 19.2 / tg128 17.5 ->
+  19.0 / pp128 80 -> 88 tok/s; forward 51 -> 49.5 ms. THREE
+  pool-discipline bugs fixed on the way (the split partials never
+  pooled; the QSA GEMV outputs ret'd to the WRONG pool = a ~800MB/
+  chunk VRAM leak, OOM at ppl chunk 12; the GDN nz buffer the same
+  class). 32-chunk ppl gate PASS as 4x8-chunk processes via the new
+  TEMPURA_PPL_OFFSET (GPU 6.131 = 1.0164x llama 6.0318, 0 NaN) — the
+  per-process VRAM retention issue (resident+QSA-only, pools clean,
+  sessions drop) is the recorded follow-up. THE DECODE WALL IS NOW
+  ATTRIBUTED: ~613 stream syncs + ~1600 launches per step (nsys; a
+  cutile launch is 2us) — the m=1 decode CUDA graph (mla-graph
+  template) is the recorded structural fix. See docs/status
+  2026-12-06.
 - [x] MLA — Multi-head Latent Attention (DeepSeek-V2-Lite/V2/V3/R1,
       Kimi K2): absorbed CPU path, latent KV cache (1 kv head x
       kv_lora+qk_rope, V = the K-row prefix), deepseek MoE (softmax/
