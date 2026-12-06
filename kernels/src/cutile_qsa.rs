@@ -32,7 +32,7 @@ pub mod kernels {
     /// projection form): head `pid` reads src blocks
     /// `[src_off + pid*src_stride, +HD)`; the gamma is [HD] shared
     /// across heads (the CPU `apply_head_rmsnorm`).
-    /// out = x * rsqrt(sum(x*x)/HD + eps) * w. Grid: n_heads.
+    /// out = x * rsqrt(sum(x*x)*inv_hd + eps) * w. Grid: n_heads.
     #[cutile::entry()]
     pub fn qsa_head_rmsnorm<const HD: i32>(
         out: &mut Tensor<f32, { [HD] }>,
@@ -40,6 +40,7 @@ pub mod kernels {
         w: &Tensor<f32, { [-1] }>,
         src_stride: i32,
         src_off: i32,
+        inv_hd: f32,
         eps: f32,
     ) {
         let pid = program_id(0);
@@ -48,8 +49,8 @@ pub mod kernels {
         let sq: Tile<f32, { [HD] }> = x * x;
         let sum: Tile<f32, { [] }> = reduce_sum(sq, 0i32);
         let sum_tile: Tile<f32, { [1] }> = sum.reshape(shape![1]);
-        let mean_eps = sum_tile * broadcast_scalar(1.0_f32 / HD as f32, shape![1])
-            + broadcast_scalar(eps, shape![1]);
+        let mean_eps =
+            sum_tile * broadcast_scalar(inv_hd, shape![1]) + broadcast_scalar(eps, shape![1]);
         let scale_tile: Tile<f32, { [1] }> = rsqrt(mean_eps, ftz::Disabled);
         let s_broad: Tile<f32, { [HD] }> =
             broadcast_scalar(tile_to_scalar(reduce_sum(scale_tile, 0i32)), shape![HD]);
@@ -259,13 +260,14 @@ impl CutileQsa {
         }
         let out = self.take_buf(stream, n)?;
         let srcf: Arc<Tensor<f32>> = src.reshape(&[src.size()]).map_err(err)?.into();
-        let (out_p, _, _, _, _, _) = unsafe {
+        let (out_p, _, _, _, _, _, _) = unsafe {
             kernels::qsa_head_rmsnorm(
                 out.partition([hd]),
                 srcf.clone(),
                 w.clone(),
                 src_stride as i32,
                 src_off as i32,
+                1.0 / hd as f32,
                 eps,
             )
             .generics(vec![hd.to_string()])
@@ -314,9 +316,9 @@ impl CutileQsa {
     /// MQA indexer pool scores over the visible pools. `q_idx`
     /// [n_idx_h*idx_dim] (normed + roped), `pooled` the device pool
     /// (>= n_visible*idx_dim; only the first n_visible rows are read).
-    /// Returns (pooled pow2 buffer, [n_visible] prefix view) -- the
-    /// view is a non-owning alias, so the PARENT must be kept alive
-    /// until every consumer of the view has run (ret_arc it after).
+    /// Returns the pow2-capacity parent buffer -- read the result
+    /// through [`Self::prefix_view`](&parent, n_visible) and ret_arc
+    /// the parent after the download (the view is a non-owning alias).
     #[allow(clippy::too_many_arguments)]
     pub fn pool_scores(
         &self,
@@ -326,7 +328,7 @@ impl CutileQsa {
         n_visible: usize,
         n_idx_h: usize,
         idx_dim: usize,
-    ) -> Result<(Arc<Tensor<f32>>, Arc<Tensor<f32>>)> {
+    ) -> Result<Arc<Tensor<f32>>> {
         if q_idx.size() < n_idx_h * idx_dim || pooled.size() < n_visible * idx_dim || n_visible == 0
         {
             return Err(KernelError::DimensionMismatch {
@@ -336,9 +338,21 @@ impl CutileQsa {
         }
         let cap = n_visible.max(64).next_power_of_two();
         let buf = self.take_buf(stream, cap)?;
+        let parent = Arc::new(buf);
+        // the OUT partition defines the grid -- it must be the exact
+        // [n_visible] prefix view (a cap-sized partition would launch
+        // past the pooled input's valid rows).
+        let view: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                parent.device_pointer().cu_deviceptr(),
+                parent.context().clone(),
+                vec![n_visible as i32],
+                vec![1],
+            )
+        };
         let (out_p, _, _, _, _) = unsafe {
             kernels::qsa_pool_scores(
-                buf.partition([1]),
+                view.partition([1]),
                 q_idx.clone(),
                 pooled.clone(),
                 n_idx_h as i32,
@@ -348,9 +362,8 @@ impl CutileQsa {
             .async_on(stream)
             .map_err(err)?
         };
-        let full = Arc::new(out_p.unpartition());
-        let view = Self::prefix_view(&full, n_visible);
-        Ok((full, view))
+        let _ = out_p.unpartition();
+        Ok(parent)
     }
 
     /// An owned exact-length alias view of the first `n` elements (the
@@ -718,7 +731,7 @@ mod tests {
             expect[j] = s * inv_sqrt_idx;
         }
         let q = CutileQsa::new();
-        let (parent, out) = q
+        let parent = q
             .pool_scores(
                 &stream,
                 &up(&stream, &q_idx),
@@ -728,6 +741,7 @@ mod tests {
                 idx_dim,
             )
             .unwrap();
+        let out = CutileQsa::prefix_view(&parent, n_visible);
         let got = down(&stream, &out);
         q.ret_arc(parent);
         assert_eq!(got.len(), n_visible);
