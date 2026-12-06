@@ -549,12 +549,11 @@ mod tests {
     }
 
     /// CUDA-graph capture legality probe: the qwen4 elementwise chain
-    /// (hc_norm -> lo_silu -> hc_mix -> hc_combine) must capture +
-    /// replay with bit-identical outputs (the decode-graph round's
-    /// isolation ladder for the DriverError(1) during capture).
+    /// (hc_norm -> lo_silu -> hc_mix -> hc_combine, with the pool rets
+    /// between launches) must capture and end cleanly (the pool-depth
+    /// discipline: a take miss is a synced alloc, capture-illegal).
     #[test]
     fn q4_elementwise_capture_legal() {
-        use cutile::prelude::ToHostVec;
         let (_d, stream) = dev_stream();
         let (m, h, hc, lr) = (1usize, 256usize, 4usize, 128usize);
         let n_lo = lr + hc;
@@ -562,73 +561,42 @@ mod tests {
         let x = up(&stream, &rand_vec(m * hc * h, 91));
         let w = up(&stream, &rand_vec(hc * h, 92));
         let src = up(&stream, &rand_vec(m * n_lo, 93));
-        let src_div = up(&stream, &rand_vec(m * lr, 98));
-        // the combine's inject source is the merged down_inject row [m*n_lo]
         let inj = up(&stream, &rand_vec(m * n_lo, 94));
         let block = up(&stream, &rand_vec(m * h, 95));
+        let gate = up(&stream, &rand_vec(m * hc * h, 97));
         let eps = 1e-5f32;
 
-        let gate = up(&stream, &rand_vec(m * hc * h, 97));
-        // eager warm-up (JIT + pool)
+        // eager reference (JIT + pool warm-up)
         let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
         let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
         let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
-        let res_eager = {
-            let t = api::copy_host_vec_to_device(&Arc::new(rand_vec(m * hc * h, 96)))
-                .sync_on(&stream)
-                .map_err(|e| e.to_string())
-                .unwrap();
-            let r = q
-                .hc_combine(&stream, t, &block, &inj, m, h, hc, n_lo, lr)
-                .unwrap();
-            down(&stream, &Arc::new(r))
-        };
         q.ret_arc(xn);
         q.ret_arc(lo);
         q.ret_arc(mixed);
 
-        // two-launch captures in ONE graph: same site twice vs two
-        // different sites (the chain failure's discriminator)
+        // the combine's residual buffer is allocated OUTSIDE the capture
+        let res_buf = api::copy_host_vec_to_device(&Arc::new(rand_vec(m * hc * h, 99)))
+            .sync_on(&stream)
+            .map_err(|e| e.to_string())
+            .unwrap();
+
         let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
-        let mut failed: Vec<&str> = Vec::new();
-        for (tag, mode) in [("hc_norm x2", 0usize), ("hc_norm+lo_silu", 1usize)] {
-            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                unsafe { stream.begin_capture(relaxed) }.expect("begin_capture");
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match mode {
-                        0 => {
-                            let a = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
-                            let b = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
-                            q.ret_arc(a);
-                            q.ret_arc(b);
-                        }
-                        _ => {
-                            let a = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
-                            q.ret_arc(a);
-                            let b = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
-                            q.ret_arc(b);
-                        }
-                    }
-                }));
-                let g = unsafe { stream.end_capture() };
-                assert!(r.is_ok(), "launch panicked under capture");
-                match g {
-                    Ok(cu_graph) => unsafe {
-                        cuda_core::sys::cuGraphDestroy(cu_graph);
-                    },
-                    Err(e) => panic!("end_capture: {e:?}"),
-                }
-            }));
-            match panicked {
-                Ok(()) => eprintln!("[cap-probe] {tag} captures OK"),
-                Err(_) => {
-                    failed.push(tag);
-                    eprintln!("[cap-probe] {tag} FAILED");
-                }
-            }
-            stream.synchronize().ok();
-        }
-        assert!(failed.is_empty(), "two-launch capture failures: {failed:?}");
+        unsafe { stream.begin_capture(relaxed) }.expect("begin_capture");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+            let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
+            let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
+            q.ret_arc(xn);
+            q.ret_arc(lo);
+            q.ret_arc(mixed);
+            let _ = q
+                .hc_combine(&stream, res_buf, &block, &inj, m, h, hc, n_lo, lr)
+                .unwrap();
+        }));
+        let ended = matches!(unsafe { stream.end_capture() }, Ok(_));
+        assert!(panicked.is_ok(), "a launch panicked under capture");
+        assert!(ended, "end_capture failed");
+        stream.synchronize().ok();
     }
 
     /// The grouped-MoE combine: ascending-expert accumulation order
