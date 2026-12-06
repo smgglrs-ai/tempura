@@ -137,7 +137,7 @@ fn run_side(
         .map(|(i, p)| {
             let prompt = tokenizer
                 .apply_chat_template(
-                    &[NoneChatMessageInput {
+                    &[ChatMessageInput {
                         role: "user".to_string(),
                         content: p.prompt.clone(),
                     ..Default::default()
