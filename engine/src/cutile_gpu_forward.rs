@@ -11488,7 +11488,8 @@ impl CutileGpuModel {
             }
             .into();
             // m=1 coalesced GEMV (capture-legal, no per-call output
-            // alloc): the pooled [n_experts] cell
+            // alloc): the pooled [n_experts] cell, the per-k_pad SITED
+            // route (no mid-capture recompiles)
             let out_cell = self.mla_take_buf(&st.router_out, dw.n);
             let view: Tensor<f32> = unsafe {
                 Tensor::<f32>::borrow_raw_parts(
@@ -11498,12 +11499,17 @@ impl CutileGpuModel {
                     vec![1],
                 )
             };
-            let r = self
-                .matmul
-                .forward_gemv_coalesced_d2d_into(&a, &dw.tensor, view, dw.n, dw.k_pad)
-                .ok()?;
+            let r = tempura_kernels::cutile_matmul::CutileMatmul::gemv_coalesced_into_sited(
+                stream,
+                &a,
+                &dw.tensor,
+                view,
+                dw.n,
+                dw.k_pad,
+            )
+            .ok()?;
             *st.router_out.borrow_mut() = Some(out_cell.clone());
-            r
+            Arc::new(r)
         } else {
             self.gemm_any_d2d_slot(&x, &router_name, 1, SLOT_Q4_BRIDGE)
         };
@@ -26286,9 +26292,15 @@ impl CutileGpuModel {
                         vec![1],
                     )
                 };
-                self.matmul
-                    .forward_gemv_coalesced_d2d_into(&a2, &dw.tensor, view, dw.n, dw.k_pad)
-                    .unwrap_or_else(|e| panic!("q4_gemm_m1: f32 GEMV {name} failed: {e}"));
+                tempura_kernels::cutile_matmul::CutileMatmul::gemv_coalesced_into_sited(
+                    stream,
+                    &a2,
+                    &dw.tensor,
+                    view,
+                    dw.n,
+                    dw.k_pad,
+                )
+                .unwrap_or_else(|e| panic!("q4_gemm_m1: f32 GEMV {name} failed: {e}"));
                 return owned;
             }
             let out = self
@@ -28661,11 +28673,19 @@ impl CutileGpuModel {
                 return false;
             }
         }
-        // Every f32 weight must take the coalesced-GEMV m=1 route
-        // (k_pad a multiple of 128): the tiled GEMM's zeros+sync_on
-        // execution lock is capture-illegal.
+        // Every f32 weight must take the coalesced-GEMV m=1 route with a
+        // SITED k_pad (a multiple of 128 AND one of the per-shape call
+        // sites -- an exotic k_pad falls to the generic site, which
+        // recompiles per shape change and is capture-illegal): the
+        // tiled GEMM's zeros+sync_on execution lock is also illegal.
         for dw in self.device_weights.values() {
             if dw.k_pad % 128 != 0 {
+                return false;
+            }
+            if !matches!(
+                dw.k_pad,
+                128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768
+            ) {
                 return false;
             }
         }
