@@ -27734,9 +27734,29 @@ impl CutileGpuModel {
                 )
             }
             .into();
-            self.matmul
-                .forward_bt_device_to_device(&a, &dw.tensor, 1, dw.n, dw.k_pad)
-                .ok()?
+            // m=1 coalesced GEMV (capture-legal, no per-call output
+            // alloc): the pooled [n_experts] cell, the per-k_pad SITED
+            // route (no mid-capture recompiles)
+            let out_cell = self.mla_take_buf(&st.router_out, dw.n);
+            let view: Tensor<f32> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_cell.device_pointer().cu_deviceptr(),
+                    out_cell.context().clone(),
+                    vec![dw.n as i32],
+                    vec![1],
+                )
+            };
+            let r = tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
+                stream,
+                &a,
+                &dw.tensor,
+                view,
+                dw.n,
+                dw.k_pad,
+            )
+            .ok()?;
+            *st.router_out.borrow_mut() = Some(out_cell.clone());
+            Arc::new(r)
         } else {
             self.gemm_any_d2d_slot(&x, &router_name, 1, SLOT_Q4_BRIDGE)
         };
