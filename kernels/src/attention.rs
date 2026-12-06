@@ -2663,21 +2663,20 @@ mod kani_proofs {
         let pool_len = total_pages * block_size * stride;
 
         // a valid block table: num_blocks entries, each a page id in range
-        let table: Vec<u32> = (0..num_blocks)
-            .map(|i| {
-                let p: u32 = kani::any();
-                kani::assume((p as usize) < total_pages);
-                let _ = i;
-                p
-            })
-            .collect();
+        // (fixed-size array, per the symbolic-length lesson)
+        let mut table = [0u32; 8];
+        for i in 0..num_blocks {
+            let p: u32 = kani::any();
+            kani::assume((p as usize) < total_pages);
+            table[i] = p;
+        }
 
         let kv_s: usize = kani::any();
         let kv_h: usize = kani::any();
         kani::assume(kv_s < kv_len);
         kani::assume(kv_h < num_kv_heads);
 
-        let off = paged_row_offset(&table, block_size, stride, kv_s, kv_h, head_dim);
+        let off = super::paged_row_offset(&table[..num_blocks], block_size, stride, kv_s, kv_h, head_dim);
         assert!(off + head_dim <= pool_len);
     }
 }
