@@ -257,8 +257,31 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   `scripts/pd-bench-serving.sh` (mono-vs-PD TTFT/decode via tools/
   bench — NOTE its synthetic prompt under-tokenizes on SPM/BPE) and
   `scripts/pd-bench-ttft.sh` (token-calibrated TTFT A/B + prefill-
-  route decomposition + the 120 s HYDRATION_TIMEOUT probe: PD requests
-  whose prefill exceeds 120 s FAIL where mono succeeds).
+  route decomposition). ROUND 13 (server polish): the hydration
+  timeout is DERIVED per request (120 s floor + 250 ms/token
+  prefill allowance + the KV wire time at a conservative 8 MiB/s
+  floor; `--pd-hydration-timeout <secs>` pins it) — the round-12
+  hard limit (prefill > 120 s failed where mono succeeded) is
+  GONE, gated by `scripts/pd-timeout-regression.sh` (the
+  ≥2000-token prompt SUCCEEDS and matches mono; a tiny pinned
+  budget fails FAST with the knob named via the transfer-floor
+  check, and a budget a small prompt outlasts times out at the
+  waiter with the knob named); PER-SESSION ERROR ISOLATION in the
+  hydrator (a corrupt flush/rejected page fails only its session —
+  attributable because framing is header-first and the receiver
+  delivers a corrupt flush's pre-corruption events; infra-level
+  backend errors stay global); POISONED-SENDER DETECTION (a failed
+  ship drops the sender and later triggers fail fast with the
+  restart instruction — a real reconnect needs seq-reset
+  coordination, recorded open); `--pd-vram-arena` (feature
+  `nixl-vram`, forwarded through server+cli) puts the decode
+  role's arrival arena in GPU memory, gated by
+  `scripts/pd-server-equivalence-vram.sh` (the CUDA-prefix
+  variant of the equivalence suite). Paged-resident decode is
+  STILL OPEN: the CPU QUANTIZED forward has no paged-cache arm
+  (only the f32 path reads `session.paged_cache`), so
+  `PagedSession::into_transfer`'s contiguous materialization
+  stays.
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.
 
@@ -508,10 +531,12 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
     `oxide-gemv`, `npu-intel`, `npu-qualcomm`, `openmp`
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
     `nixl` (network KV transfer via vendored `vendor/nixl-sys` — needs a
-    local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04)
+    local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04),
+    `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas)
   - server (lib): `cuda`, `cutile`, `otlp`, `openmp`, `nixl` (PD
-    coordinator mode — enables tempura-engine/nixl)
-  - cli: same five, forwarded to tempura-server (the `tempura` binary lives
+    coordinator mode — enables tempura-engine/nixl), `nixl-vram`
+    (--pd-vram-arena: the decode role's arrival arena in GPU memory)
+  - cli: same six, forwarded to tempura-server (the `tempura` binary lives
     here — `cargo build -p tempura --features otlp` etc.)
 - NEVER RUN MULTIPLE INSTANCES AT THE SAME TIME. CHECK AVAILABLE MEMORY.
 - Update this file when adding crates/modules/capabilities — CLAUDE.md is a
