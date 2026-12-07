@@ -14,13 +14,14 @@
 # and in order.
 #
 # Requires: a CUDA GPU + NIXL rebuilt against a CUDA-enabled UCX (no-root
-# recipe in docs/status UPDATE 10). Defaults point at the -cuda prefixes;
-# the DRAM-path prefixes (~/.local/{nixl,ucx}) stay the defaults for every
-# other pd-* gate.
+# recipe in docs/status UPDATE 10). Defaults point at the 1.5.2 CUDA stack
+# (nixl152-sgl, built against ucx-cuda 1.23); the DRAM-path prefixes
+# (~/.local/nixl152 + ~/.local/ucx) stay the defaults for every other
+# pd-* gate.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl-cuda}"
+NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152-sgl}"
 UCX_LIB="${UCX_LIB:-$HOME/.local/ucx-cuda/lib}"
 export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$UCX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"

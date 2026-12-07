@@ -3782,7 +3782,9 @@ dependencies = [
  "cuda-core",
  "cutile",
  "half",
+ "serde",
  "serde_json",
+ "sha2",
  "tempura-engine",
  "tempura-kernels",
 ]

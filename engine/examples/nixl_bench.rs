@@ -71,6 +71,19 @@ struct Opts {
     /// Zero-copy multi-desc flush arm (round 15): page payloads are
     /// registered once and written directly from source memory.
     zc: bool,
+    /// Round 18 zero-copy descriptor-shape selector (implies --zc):
+    ///   multi   3 descs/page — the round-15 production shape
+    ///   fused   2 descs/page — k|v contiguous in ONE registered region
+    ///           (the shape a k/v-interleaved coalesced pool produces;
+    ///           also the stride-desc outcome: nixl 1.5.2 expands
+    ///           non-dense stride runs to one backend desc per block,
+    ///           so a stride desc over the same layout is the same put
+    ///           count)
+    ///   single  1 desc/flush — the whole pre-framed stream in ONE
+    ///           registered region (the ABSOLUTE ceiling of any
+    ///           zero-copy restructuring; not a real serving path —
+    ///           building the stream costs the staging serialize)
+    zc_mode: Option<String>,
     page_floats: usize,
 }
 
@@ -81,6 +94,7 @@ fn parse_args(args: &[String]) -> Opts {
         mode: "dram".into(),
         arena_mb: None,
         zc: false,
+        zc_mode: None,
         page_floats: PAGE_FLOATS,
     };
     let mut i = 0;
@@ -105,6 +119,12 @@ fn parse_args(args: &[String]) -> Opts {
             "--zc" => {
                 o.zc = true;
                 i += 1;
+            }
+            "--zc-mode" => {
+                let m = args[i + 1].clone();
+                assert!(matches!(m.as_str(), "multi" | "fused" | "single"), "unknown zc-mode {m:?}");
+                o.zc_mode = Some(m);
+                i += 2;
             }
             "--page-floats" => {
                 o.page_floats = args[i + 1].parse().unwrap();
@@ -298,7 +318,7 @@ fn run_sweep(
     stats: Option<Arc<Mutex<RxStats>>>,
     expected: Option<Arc<AtomicU64>>,
     poller: Option<std::thread::JoinHandle<()>>,
-    zc: bool,
+    zc_mode: Option<&str>,
     page_floats: usize,
 ) {
     println!("\n=== {label} ===");
@@ -308,25 +328,88 @@ fn run_sweep(
         let template = build_pages(mib(size), page_floats);
         let stream = stream_len(&template);
 
-        // zero-copy arm: register the pages' payload memory ONCE per
-        // size (the template outlives the size's flushes) and ship
-        // straight from it; deregister before the template drops.
-        if zc {
-            for p in &template {
-                tx.zc_register(p.k.as_ptr() as usize, p.k.len() * 4).unwrap();
-                tx.zc_register(p.v.as_ptr() as usize, p.v.len() * 4).unwrap();
+        // zero-copy arms: register the source memory ONCE per size (the
+        // source outlives the size's flushes) and ship straight from
+        // it; deregister before the source drops.
+        //
+        // Round 18 descriptor-shape arms:
+        //   multi   the round-15 production shape — 3 descs/page
+        //           (staged head + k + v), per-page registered
+        //   fused   the coalesced-pool best case — 2 descs/page
+        //           (staged head + ONE [k|v] payload) from a single
+        //           contiguous registered region
+        //   single  the transport ceiling — the whole pre-framed
+        //           stream as ONE desc from one registered region
+        //           (framing is amortized to zero: NOT a serving path,
+        //           it bounds what any zero-copy layout could reach)
+        let mut fused_pool: Vec<f32> = Vec::new();
+        let mut prebuilt: Vec<u8> = Vec::new();
+        if let Some(zm) = zc_mode {
+            match zm {
+                "multi" => {
+                    for p in &template {
+                        tx.zc_register(p.k.as_ptr() as usize, p.k.len() * 4).unwrap();
+                        tx.zc_register(p.v.as_ptr() as usize, p.v.len() * 4).unwrap();
+                    }
+                }
+                "fused" => {
+                    fused_pool.reserve(template.len() * page_floats * 2);
+                    for p in &template {
+                        fused_pool.extend_from_slice(&p.k);
+                        fused_pool.extend_from_slice(&p.v);
+                    }
+                    tx.zc_register(fused_pool.as_ptr() as usize, fused_pool.len() * 4)
+                        .unwrap();
+                }
+                "single" => {
+                    prebuilt.reserve(stream);
+                    for p in &template {
+                        let o = prebuilt.len();
+                        prebuilt.resize(
+                            o + tempura_engine::net_transfer::page_frame_len(p.k.len(), p.v.len()),
+                            0,
+                        );
+                        tempura_engine::net_transfer::write_page_frame(
+                            &mut prebuilt[o..],
+                            p.id,
+                            p.valid_tokens,
+                            &p.k,
+                            &p.v,
+                        );
+                    }
+                    debug_assert_eq!(prebuilt.len(), stream);
+                    tx.zc_register(prebuilt.as_ptr() as usize, prebuilt.len()).unwrap();
+                }
+                other => panic!("unknown zc-mode {other:?}"),
             }
         }
         // the per-size send closure: slice-serialized staging (the
         // round-15 production path) or zero-copy descs
         let send_all = |tx: &mut NixlSender, pages: &[ShippedPage]| {
-            if zc {
-                for p in pages {
-                    tx.send_page_zc(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
+            match zc_mode {
+                Some("multi") => {
+                    for p in pages {
+                        tx.send_page_zc(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
+                    }
                 }
-            } else {
-                for p in pages {
-                    tx.send_page(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
+                Some("fused") => {
+                    let pf2 = page_floats * 2;
+                    for (i, p) in pages.iter().enumerate() {
+                        tx.send_page_zc_fused(
+                            p.id,
+                            p.valid_tokens,
+                            &fused_pool[i * pf2..(i + 1) * pf2],
+                        )
+                        .unwrap();
+                    }
+                }
+                Some("single") => {
+                    tx.send_prebuilt_stream_zc(&prebuilt).unwrap();
+                }
+                _ => {
+                    for p in pages {
+                        tx.send_page(p.id, p.valid_tokens, &p.k, &p.v).unwrap();
+                    }
                 }
             }
         };
@@ -366,7 +449,7 @@ fn run_sweep(
             flush += t2 - t1;
         }
         let total = t_all.elapsed();
-        if zc {
+        if zc_mode.is_some() {
             tx.zc_deregister_all();
         }
 
@@ -428,9 +511,10 @@ fn main() {
             // up past the MiB target — the arena must cover the real
             // stream, not the nominal size)
             let max_stream = stream_len(&build_pages(mib(*o.sizes.last().unwrap_or(&1)), o.page_floats));
+            let zc_mode = o.zc_mode.as_deref().or(if o.zc { Some("multi") } else { None });
             println!(
-                "tempura nixl_bench local: mode={} sizes={:?} MiB iters={} zc={} page_floats={}",
-                o.mode, o.sizes, o.iters, o.zc, o.page_floats
+                "tempura nixl_bench local: mode={} sizes={:?} MiB iters={} zc={:?} page_floats={}",
+                o.mode, o.sizes, o.iters, zc_mode, o.page_floats
             );
             println!(
                 "memcpy baseline: {:.2} GB/s ({} MiB buffers)",
@@ -476,7 +560,7 @@ fn main() {
             let rx = rx.expect("receiver setup");
             let mut tx = NixlSender::new_with_staging("bench_tx", "bench_rx", &ex, staging)
                 .expect("sender setup");
-            if o.zc {
+            if zc_mode.is_some() {
                 tx.enable_zc().expect("zero-copy arm");
             }
 
@@ -491,7 +575,7 @@ fn main() {
                 Some(stats),
                 Some(expected),
                 Some(poller),
-                o.zc,
+                zc_mode,
                 o.page_floats,
             );
         }
@@ -572,7 +656,7 @@ fn main() {
                 None,
                 None,
                 None,
-                o.zc,
+                o.zc_mode.as_deref().or(if o.zc { Some("multi") } else { None }),
                 o.page_floats,
             );
         }
