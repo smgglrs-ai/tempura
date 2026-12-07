@@ -231,10 +231,25 @@ if [ -z "$PD_CHAT_SSE" ] || ! echo "$PD_CHAT_SSE" | grep -q '^data: \[DONE\]'; t
 fi
 PD_CHAT_STREAM_TEXT=$(echo "$PD_CHAT_SSE" | grep '^data: ' | grep -v '\[DONE\]' \
     | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n')
-if [ "$PD_CHAT_STREAM_TEXT" != "$MONO_CHAT_TEXT" ]; then
-    echo "FAIL: pd chat stream text differs from monolithic"
-    echo "  monolithic: $MONO_CHAT_TEXT"
+# round 16 gate fix: compare STREAM against STREAM. The old comparison
+# (pd stream vs monolithic NON-stream) is a cross-shape comparison that
+# diverges on the trailing newline before <end_of_turn> — the
+# monolithic stream emits it too (both servers stream the raw token
+# deltas; the non-stream path's full-decode + stop processing yields
+# the trimmed text). Found as a pre-existing failure at the 1eaff53
+# base while gating the reconnect round.
+MONO_CHAT_SSE=$(curl -sfN "http://127.0.0.1:$MONO_PORT/v1/chat/completions" \
+    -H 'Content-Type: application/json' -d "$CHAT_STREAM_BODY")
+if [ -z "$MONO_CHAT_SSE" ] || ! echo "$MONO_CHAT_SSE" | grep -q '^data: \[DONE\]'; then
+    echo "FAIL: monolithic chat stream missing or did not terminate with [DONE]"
+    exit 1
+fi
+MONO_CHAT_STREAM_TEXT=$(echo "$MONO_CHAT_SSE" | grep '^data: ' | grep -v '\[DONE\]' \
+    | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n')
+if [ "$PD_CHAT_STREAM_TEXT" != "$MONO_CHAT_STREAM_TEXT" ]; then
+    echo "FAIL: pd chat stream text differs from monolithic chat stream"
+    echo "  monolithic: $MONO_CHAT_STREAM_TEXT"
     echo "  streamed:   $PD_CHAT_STREAM_TEXT"
     exit 1
 fi
-echo "PASS: pd streaming chat is text-identical to the monolithic server"
+echo "PASS: pd streaming chat is text-identical to the monolithic server's streaming chat"
