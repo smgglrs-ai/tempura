@@ -40,11 +40,11 @@ load_snap() {
 
 env_for() {
     case "$1" in
-        dram)        echo "NIXL_PREFIX=$HOME/.local/nixl152 UCX=$HOME/.local/ucx/lib EXTRA=" ;;
-        dram-ucx123) echo "NIXL_PREFIX=$HOME/.local/nixl152 UCX=$HOME/.local/ucx123/lib EXTRA=" ;;
-        dram-nixl123)echo "NIXL_PREFIX=$HOME/.local/nixl152-ucx123 UCX=$HOME/.local/ucx123/lib EXTRA=" ;;
-        sgl)         echo "NIXL_PREFIX=$HOME/.local/nixl152-sgl UCX=$HOME/.local/ucx-cuda/lib EXTRA=" ;;
-        sgl-egl)     echo "NIXL_PREFIX=$HOME/.local/nixl152-sgl UCX=$HOME/.local/ucx-cuda/lib EXTRA=NIXL_UCX_SGL_ENABLE=1" ;;
+        dram)        echo "$HOME/.local/nixl152 $HOME/.local/ucx/lib ''" ;;
+        dram-ucx123) echo "$HOME/.local/nixl152 $HOME/.local/ucx123/lib ''" ;;
+        dram-nixl123)echo "$HOME/.local/nixl152-ucx123 $HOME/.local/ucx123/lib ''" ;;
+        sgl)         echo "$HOME/.local/nixl152-sgl $HOME/.local/ucx-cuda/lib ''" ;;
+        sgl-egl)     echo "$HOME/.local/nixl152-sgl $HOME/.local/ucx-cuda/lib NIXL_UCX_SGL_ENABLE=1" ;;
         *) echo "unknown arm $1" >&2; exit 2 ;;
     esac
 }
@@ -53,13 +53,18 @@ load_snap
 for R in $(seq 1 "$ROUNDS"); do
     for ARM in $ARMS; do
         read -r NP UCX EXTRA <<< "$(env_for "$ARM")"
+        # EXTRA is '' or VAR=VAL; expand deliberately:
+        if [ -n "$EXTRA" ]; then
+            export "$EXTRA"
+        fi
         echo "===== ROUND $R ARM $ARM ====="
         load_snap
         # shellcheck disable=SC2086
         env NIXL_PREFIX="$NP" \
             LD_LIBRARY_PATH="$NP/lib64:$UCX${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-            NIXL_PLUGIN_DIR="$NP/lib64/plugins" $EXTRA \
+            NIXL_PLUGIN_DIR="$NP/lib64/plugins" \
             "$BIN" local --sizes "$SIZES" --iters "$ITERS" --mode dram
+        [ -n "$EXTRA" ] && unset "${EXTRA%%=*}"
     done
 done
 load_snap
