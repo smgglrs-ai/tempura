@@ -29996,15 +29996,17 @@ impl CutileGpuModel {
             // thread whose Allocation::drop binds the context from ITS
             // thread -- cuCtxSetCurrent during an active capture fails
             // (DriverError 1) and poisons the context's STICKY error
-            // state, killing every later launch. The 5ms quiesce sleep
-            // does not cover the qwen4 backlog (prefill + 3 resident
-            // steps); a real drain: sync (every retirement event
-            // completes) + a wait long enough for the thread to work
-            // through the queue, then sync again.
+            // state, killing every later launch. A PRECISE drain: sync
+            // (every retirement event completes) + quiesce the worker
+            // until every deferred cleanup has run (the local
+            // cuda-oxide patch's completion::quiesce -- typically a few
+            // ms post-sync). The old fixed 300ms+20ms sleeps were most
+            // of the first-tokens capture stall (~320 of ~345 ms).
             stream.synchronize().expect("q4 graph: pre-capture sync");
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            if !cuda_core::completion::quiesce(std::time::Duration::from_millis(300)) {
+                eprintln!("[q4-graph] retirement drain timed out after 300ms (continuing)");
+            }
             stream.synchronize().expect("q4 graph: post-drain sync");
-            std::thread::sleep(std::time::Duration::from_millis(20));
             // deepen the LIFO pools at EVERY attempt (a failed
             // attempt's unwind drops taken-but-unretted buffers): the
             // capture pass holds some buffers the eager ret discipline
