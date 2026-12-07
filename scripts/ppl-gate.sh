@@ -18,8 +18,15 @@
 #                    (default: tempura/cuda vs llama/cuda and tempura/cpu
 #                     vs llama/cpu at 1.10, plus tempura/cuda vs tempura/cpu
 #                     at 1.10)
-#   PPL_GATE_SERIAL=1  run all arms sequentially (A/B validation of the
-#                     parallel scheduler; numbers must be identical)
+#   PPL_GATE_SCHED   auto (default) | parallel | serial.  auto runs the
+#                    arms in parallel UNLESS a tempura/cpu arm is in the
+#                    set -- that arm saturates every core, and the 2026-12-07
+#                    A/B on Llama-3.1-8B (32 chunks) measured parallel as a
+#                    net LOSS (6796s vs 5501s: contention inflated the CPU
+#                    arm 5243->6789s, more than the ~573s of overlap it
+#                    hid).  GPU-only pairings still parallelize.
+#   PPL_GATE_SERIAL=1  alias for PPL_GATE_SCHED=serial (A/B validation;
+#                    numbers are identical -- the arms are deterministic)
 #   TEMPURA_PPL_CHUNKS / _CTX / _OFFSET   eval shape (passthrough; join key)
 #   every other TEMPURA_* knob is recorded in the arm's bisect_env and a
 #   PASS computed with any of them set is printed as BISECTED
@@ -30,7 +37,8 @@ cd "$(dirname "$0")/.."
 MODEL="${1:?usage: ppl-gate.sh <model.gguf> [corpus.raw] [usage: see header]}"
 CORPUS="${2:-}"
 PAIRS="${PPL_GATE_PAIRS:-tempura/cuda:llama/cuda:1.10;tempura/cpu:llama/cpu:1.10;tempura/cuda:tempura/cpu:1.10}"
-SERIAL="${PPL_GATE_SERIAL:-0}"
+SCHED="${PPL_GATE_SCHED:-auto}"
+[ "${PPL_GATE_SERIAL:-0}" = "1" ] && SCHED="serial"
 
 RUNDIR="ppl-gate-runs/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$RUNDIR"
@@ -89,8 +97,12 @@ run_arm() {
 
 START=$(date +%s)
 declare -A PIDS=() FAILED=()
-if [ "$SERIAL" = "1" ]; then
-    log "SERIAL mode (PPL_GATE_SERIAL=1): arms run one at a time"
+if [ "$SCHED" = "auto" ] && printf '%s\n' "${!ARMS[@]}" | grep -q "^tempura/cpu$"; then
+    log "SCHED auto: tempura/cpu arm present (saturates all cores) -> SERIAL (set PPL_GATE_SCHED=parallel to override)"
+    SCHED="serial"
+fi
+if [ "$SCHED" = "serial" ]; then
+    log "SERIAL mode: arms run one at a time"
     for arm in "${!ARMS[@]}"; do
         IFS='/' read -r engine device <<< "$arm"
         run_arm "$engine" "$device" || FAILED["$arm"]=1
