@@ -114,6 +114,43 @@ impl Qwen4State {
     }
 }
 
+/// Plain-data twin of [`Qwen4State`] for the transfer boundary (the
+/// `DeltaNetStateTransfer` precedent: a serde-able, structure-preserving
+/// snapshot with no borrows into the session). The PD prefill role ships
+/// it alongside the KV pages; the decode role rebuilds the live state
+/// from it so qwen4 decode resumes bit-exactly (the QSA pools, the PLE
+/// conv history and the n-gram token window are NOT derivable from the
+/// KV cache).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Qwen4StateTransfer {
+    pub idx_raw: Vec<Vec<f32>>,
+    pub idx_pooled: Vec<Vec<f32>>,
+    pub ple_hist: Vec<f32>,
+    pub tokens: Vec<u32>,
+}
+
+impl Qwen4State {
+    pub fn to_transfer(&self) -> Qwen4StateTransfer {
+        Qwen4StateTransfer {
+            idx_raw: self.idx_raw.clone(),
+            idx_pooled: self.idx_pooled.clone(),
+            ple_hist: self.ple_hist.clone(),
+            tokens: self.tokens.clone(),
+        }
+    }
+}
+
+impl Qwen4StateTransfer {
+    pub fn into_state(self) -> Qwen4State {
+        Qwen4State {
+            idx_raw: self.idx_raw,
+            idx_pooled: self.idx_pooled,
+            ple_hist: self.ple_hist,
+            tokens: self.tokens,
+        }
+    }
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }

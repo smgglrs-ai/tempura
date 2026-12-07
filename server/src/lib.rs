@@ -177,6 +177,21 @@ pub struct ServeArgs {
     pd_vram_arena: bool,
 }
 
+/// Round 20: the PD coordinator drives the CPU `CpuModel` forward
+/// (decode_with_session); a GPU (--device cuda) model never wires
+/// pd_typed. Fail CLEANLY at startup instead of the old expect-panic,
+/// naming the scope (GPU/qwen4-resident PD decode is the recorded
+/// follow-up).
+#[cfg(feature = "nixl")]
+fn pd_requires_cpu_model() -> ! {
+    eprintln!(
+        "ERROR: --pd-role requires the CPU model path (the PD decode loop runs \
+         the CPU forward). Restart with --device cpu; GPU-resident PD decode is \
+         a recorded follow-up."
+    );
+    std::process::exit(1);
+}
+
 pub async fn run_server(args: ServeArgs) {
     #[cfg(feature = "openmp")]
     {
@@ -487,7 +502,7 @@ pub async fn run_server(args: ServeArgs) {
                     role,
                     peer,
                     sidecar,
-                    pd_typed.clone().expect("pd requires a loaded model"),
+                    pd_typed.clone().unwrap_or_else(|| pd_requires_cpu_model()),
                     config.clone(),
                     hydration_timeout,
                     vram_arena,
@@ -641,7 +656,7 @@ pub async fn run_server(args: ServeArgs) {
                 role,
                 peer,
                 sidecar,
-                pd_typed.clone().expect("pd requires a loaded model"),
+                pd_typed.clone().unwrap_or_else(|| pd_requires_cpu_model()),
                 config.clone(),
                 hydration_timeout,
                 vram_arena,

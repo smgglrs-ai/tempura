@@ -21,8 +21,8 @@ use crate::eval::{token_logprob, PplOptions, PplResult};
 use crate::kv_cache::PagedKvCache;
 use crate::model::InferenceModel;
 use crate::net_transfer::{
-    header_from_paged, header_from_session, paged_to_pages, session_to_pages, HydratedSession,
-    LoopbackPair, ReceiverState, SessionReceiver, TransferEndpoint, TransferError,
+    header_from_paged_with_state, header_from_session, paged_to_pages, session_to_pages,
+    HydratedSession, LoopbackPair, ReceiverState, SessionReceiver, TransferEndpoint, TransferError,
 };
 use crate::session::{InferenceSession, SessionTransfer};
 use crate::trace::TraceLevel;
@@ -195,12 +195,14 @@ impl PagedLoopbackWire {
             );
         }
         paged.advance(t.cache.seq_len);
-        let header = header_from_paged(
+        let n_state = t.extra.is_some() as u32;
+        let header = header_from_paged_with_state(
             &paged,
             t.position,
             t.seed,
             t.last_logits.clone(),
             sid,
+            n_state,
         );
         let pair = LoopbackPair::new();
         let (mut tx, rx) = (pair.a, pair.b);
@@ -209,6 +211,9 @@ impl PagedLoopbackWire {
             // the adversarial arm keeps the owned-page Vec (it must
             // reorder + duplicate pages — assembler robustness, not perf)
             let mut pages = paged_to_pages(&paged);
+            if let Some(sp) = crate::net_transfer::state_page_for(&t) {
+                pages.push(sp);
+            }
             pages.reverse();
             let dup = pages[pages.len() - 1].clone();
             pages.push(dup);
@@ -216,6 +221,8 @@ impl PagedLoopbackWire {
         } else {
             // ship straight from pool page memory (round 15)
             crate::net_transfer::send_paged_cache_pages(&mut tx, &paged)
+                .map_err(|e| e.to_string())?;
+            crate::net_transfer::send_extra_state_page(&mut tx, &t)
                 .map_err(|e| e.to_string())?;
         }
         let mut rx = crate::net_transfer::PagedSessionReceiver::new(
@@ -375,17 +382,21 @@ mod nixl_wires {
                 );
             }
             paged.advance(t.cache.seq_len);
-            let header = crate::net_transfer::header_from_paged(
+            let n_state = t.extra.is_some() as u32;
+            let header = crate::net_transfer::header_from_paged_with_state(
                 &paged,
                 t.position,
                 t.seed,
                 t.last_logits.clone(),
                 sid,
+                n_state,
             );
             self.sender.send_header(&header).map_err(|e| e.to_string())?;
             // ship straight from pool page memory (round 15): identical
             // frames to paged_to_pages + send_pages, no owned-page pass
             send_paged_cache_pages(&mut self.sender, &paged).map_err(|e| e.to_string())?;
+            crate::net_transfer::send_extra_state_page(&mut self.sender, &t)
+                .map_err(|e| e.to_string())?;
             self.sender.flush().map_err(|e| e.to_string())?;
 
             let (total_pages, max_seq_len) = (self.total_pages, self.max_seq_len);
