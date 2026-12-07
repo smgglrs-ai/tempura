@@ -9,6 +9,9 @@ docs/public/
 # Debug/benchmark logs
 tempura-*.log
 tempura-debug-out.txt
+ppl-gate-runs/
+ppl-gate.json
+ppl-record-*.json
 
 # Build artifacts (non-default target dirs)
 target-nofma/

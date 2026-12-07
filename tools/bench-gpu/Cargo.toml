@@ -81,6 +81,14 @@ path = "src/bench_ab_repro.rs"
 name = "bench-nograph"
 path = "src/bench_nograph.rs"
 
+[[bin]]
+name = "ppl-gate-join"
+path = "src/ppl_gate_join.rs"
+
+[lib]
+name = "tempura_bench_gpu"
+path = "src/lib.rs"
+
 [features]
 # GPU-side bins need the CUDA toolkit at build time; default-on keeps the
 # remote workflow (`scripts/gpu-remote.sh bench`) unchanged. CPU-only hosts
@@ -101,7 +109,9 @@ tempura-engine = { path = "../../engine" }
 cutile = { path = "../../../../NVLabs/cuda-oxide/cutile-rs/cutile", optional = true }
 cuda-core = { path = "../../../../NVLabs/cuda-oxide/cuda-core", optional = true }
 half = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [lints]
 workspace = true
