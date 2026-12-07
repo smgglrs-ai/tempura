@@ -448,6 +448,21 @@ pub trait InferenceModel: Send + Sync {
     ) -> Option<Vec<f32>> {
         None
     }
+    /// Greedy twin of [`Self::forward_with_kv`] for PURE-GREEDY sessions
+    /// (see `SamplingParams::is_greedy`): the token may be computed ON
+    /// THE GPU (a 4-byte download instead of a full logits row) when the
+    /// model supports it; the returned token is EXACTLY the argmax of
+    /// the logits `forward_with_kv` would return.  None = fall back to
+    /// `forward_with_kv` + host sampling (same token).
+    #[cfg(feature = "cutile")]
+    fn forward_with_kv_greedy(
+        &self,
+        _session: &mut InferenceSession,
+        _token_ids: &[u32],
+        _kv: &mut crate::cutile_kv_cache::CutileKvCache,
+    ) -> Option<u32> {
+        None
+    }
     /// Batched decode over per-session caches (stateful: advances every
     /// cache).  None = fall back to per-session forward().
     #[cfg(feature = "cutile")]
@@ -13206,6 +13221,29 @@ impl InferenceModel for CutileInferenceWrapper {
         session.position += token_ids.len();
         Some(logits)
     }
+    fn forward_with_kv_greedy(
+        &self,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        _kv: &mut crate::cutile_kv_cache::CutileKvCache,
+    ) -> Option<u32> {
+        let gm = self.gpu_model.as_ref()?;
+        let qw = self.model.quantized_weights.as_ref()?;
+        // Qwen4 (qwen4exp): the on-device greedy-argmax route over the
+        // m=1 decode graph (TEMPURA_NO_Q4_GREEDY_GPU=1 bisects; the
+        // wrapper falls back to the logits path, same token).
+        if self.model.config.qwen4.is_some() {
+            return crate::qwen4::forward_qwen4_on_gpu_greedy(
+                gm,
+                qw,
+                &self.model.config,
+                self.model.config.qwen4.as_ref().unwrap(),
+                session,
+                token_ids,
+            );
+        }
+        None
+    }
     fn forward_batch_with_kvs(
         &self,
         token_ids: &[u32],
@@ -15104,6 +15142,40 @@ mod tests {
             replays >= 1,
             "qwen4 decode graph never replayed (eligible tiny config)"
         );
+
+        // Arm C: the GREEDY route (on-device argmax, no logits download)
+        // must produce EXACTLY the argmax of the eager logits at every
+        // step -- argmax is exact, so any divergence is a routing bug.
+        let qw = wrapper
+            .model
+            .quantized_weights
+            .as_ref()
+            .expect("quantized weights");
+        let q4x = cfg.qwen4.as_ref().unwrap();
+        let mut s_c = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_c, &prompt);
+        for (i, &tok) in toks.iter().enumerate() {
+            let g = gpu.forward_qwen4_res_graph(qw, &cfg, q4x, &mut s_c, &[tok], true)
+                .expect("greedy graph step refused");
+            let want = crate::model::argmax(&logits_a[i]);
+            match g {
+                crate::cutile_gpu_forward::Q4StepOut::Token(t) => {
+                    assert_eq!(
+                        t, want,
+                        "greedy-argmax token diverges from eager argmax at step {i}"
+                    );
+                }
+                crate::cutile_gpu_forward::Q4StepOut::Logits(l) => {
+                    // argmax kernel unavailable in this build: the host
+                    // reduction must still match
+                    assert_eq!(
+                        crate::model::argmax(&l),
+                        want,
+                        "greedy host-reduce diverges at step {i}"
+                    );
+                }
+            }
+        }
     }
 
     /// The grouped MoE PREFILL arm (stage-2 round 3): the m>1 chunk must

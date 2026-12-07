@@ -377,6 +377,15 @@ impl Drop for Qwen4DecodeGraph {
 unsafe impl Send for Qwen4DecodeGraph {}
 unsafe impl Sync for Qwen4DecodeGraph {}
 
+/// Output of one qwen4 m=1 step: the full logits row (sampled sessions,
+/// host sampling) or the on-device greedy-argmax token (pure-greedy
+/// sessions -- a 4-byte download instead of the full logits row; the
+/// argmax kernel's tie-breaking matches Rust `max_by` exactly).
+pub enum Q4StepOut {
+    Logits(Vec<f32>),
+    Token(u32),
+}
+
 /// Per-session qwen4 graph state (stored on the InferenceSession so
 /// multi-client serving keeps one graph per session and drops it with
 /// the session).
@@ -29902,7 +29911,8 @@ impl CutileGpuModel {
         q4x: &crate::config::Qwen4Extras,
         session: &mut InferenceSession,
         token_ids: &[u32],
-    ) -> Option<Vec<f32>> {
+        greedy: bool,
+    ) -> Option<Q4StepOut> {
         if token_ids.len() != 1 || !self.q4_graph_eligible() {
             return None;
         }
@@ -30111,10 +30121,10 @@ impl CutileGpuModel {
         }
         // -- replay -------------------------------------------------------
         let mut graph = session.q4_graph.as_mut().unwrap().graph.take().unwrap();
-        match self.q4_graph_replay(&graph, qw, cfg, q4x, session, token_ids[0]) {
-            Some(logits) => {
+        match self.q4_graph_replay(&graph, qw, cfg, q4x, session, token_ids[0], greedy) {
+            Some(out) => {
                 session.q4_graph.as_mut().unwrap().graph = Some(graph);
-                Some(logits)
+                Some(out)
             }
             None => {
                 // a baked pointer moved (pool growth) or the replay was
@@ -30138,7 +30148,8 @@ impl CutileGpuModel {
         q4x: &crate::config::Qwen4Extras,
         session: &mut InferenceSession,
         token: u32,
-    ) -> Option<Vec<f32>> {
+        greedy: bool,
+    ) -> Option<Q4StepOut> {
         let stream = self.matmul.stream();
         let cu_stream = stream.cu_stream();
         let position = session.position;
@@ -30260,7 +30271,40 @@ impl CutileGpuModel {
             }
         }
         stream.synchronize().expect("q4 replay: stream sync failed");
-        let logits_full = self.download_device_tensor(&g.logits_buf);
+        // Pure-greedy steps: the argmax runs ON DEVICE (the same
+        // greedy-argmax kernel the standard family's decode graph uses)
+        // -- 4 bytes downloaded, no logits row, no host sampler. The
+        // kernel's tie-breaking matches Rust `max_by` (last max wins),
+        // so the token equals argmax(logits) exactly.
+        let out = if greedy
+            && self.greedy_argmax.is_some()
+            && self.greedy_out.is_some()
+        {
+            let ga = self.greedy_argmax.as_ref().unwrap();
+            let out_buf = self.greedy_out.as_ref().unwrap();
+            unsafe {
+                cuda_core::sys::cuMemsetD32Async(
+                    out_buf.device_pointer().cu_deviceptr(),
+                    0,
+                    2,
+                    cu_stream,
+                );
+            }
+            ga.launch(&g.logits_buf, out_buf, cfg.vocab_size)
+                .expect("q4 greedy argmax launch failed");
+            let packed = out_buf
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 greedy argmax download failed");
+            if packed.len() < 2 {
+                return None;
+            }
+            Q4StepOut::Token(packed[0])
+        } else {
+            Q4StepOut::Logits(
+                self.download_device_tensor(&g.logits_buf)[..cfg.vocab_size].to_vec(),
+            )
+        };
         // -- the stage-B mirror + bookkeeping (the eager epilogue) -----
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let stage = rs.qsa_stage.borrow().clone().expect("q4 replay: stage");
@@ -30307,7 +30351,7 @@ impl CutileGpuModel {
         session.qwen4_state = Some(q4state);
         session.cache.advance(1);
         session.position += 1;
-        Some(logits_full[..cfg.vocab_size].to_vec())
+        Some(out)
     }
 }
 
