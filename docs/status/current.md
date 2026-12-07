@@ -10140,3 +10140,145 @@ as the default — the ZC flush stays opt-in.)**
   sender per epoch; the round-13 unattributable-corrupt-header edge;
   paged-resident decode for the quantized forward (unchanged from
   prior rounds).
+
+**UPDATE 18 (2026-12-07, branch `pd-stride`, round 18: THE
+STRIDE-DESC/COALESCED-POOL LEVER, INVESTIGATED AND MEASURED — honestly
+NEGATIVE, and the lever is now CLOSED with the source evidence. Worktree
+laptop `~/Code/github.com/smgglrs-ai/tempura-pd-stride`, fishtank
+`~/.cache/tempura/gpu-remote/pd-stride`; logs `r18/` there. The
+recommendation is unchanged: the round-14 staging accumulator stays the
+ship path; `TEMPURA_NIXL_ZC=1` stays opt-in with its verdict now
+three-rounds-deep.)**
+
+- **(1) INVESTIGATION — the pool-layout premise was FALSE.** UPDATE
+  15/17's recorded lever assumed the PagedKvCache's pages were
+  "scattered heap allocations" needing a coalescing enabler. They are
+  not: `PagedKvCache::with_dims` (kv_cache.rs) allocates ONE flat
+  `Vec<f32>` of `total_pages * page_stride` PER LAYER for k and per
+  layer for v — every page already lives contiguously at
+  `phys_page * page_stride` inside its layer's region
+  (`Fp8PagedKvCache` identical in u8). The only layout variant NOT
+  present is k/v-interleaving (k and v of a page adjacent, which would
+  let one desc carry both) — that is exactly what the round's `fused`
+  bench arm simulates, so it was measured before building anything.
+- **(2) INVESTIGATION — nixl 1.5.2's stride-desc API cannot collapse
+  the desc storm (source-proven, ai-dynamo/nixl e72c52c7).** (a) The
+  C-API shim the vendored Rust binding wraps (`src/bindings/rust/
+  wrapper.{h,cpp}`) exposes NO stride entry points — only
+  addr/len/dev_id/metadata basic descs (`nixl_capi_{reg,xfer}_dlist_
+  add_desc`); the stride API exists only in the C++ layer
+  (`nixlStrideDesc`/`nixl_stride_dlist_t`/`prepXferDlist`,
+  nixl_descriptors.h:141-195, nixl.h:201-235). Extending the vendored
+  wrapper would be possible but pointless, because (b) the agent
+  EXPANDS non-dense stride runs to ONE CONTIGUOUS BACKEND DESC PER
+  BLOCK before the backend sees them: `nixlMemSection::populate`
+  (nixl_memory_section.cpp:107-183) folds basic descs into stride
+  runs, and `nixlAgent::createXferReq` (nixl_agent.cpp:812-880) calls
+  `getMetaDesc(idx, seq_count)` (backend_aux.h:159-163) which returns
+  a single contiguous desc of `len * seq_count` — and `seq_count`
+  only grows past 1 for DENSE runs (`stride == len`) with consecutive
+  local AND remote indices inside one run. The UCX plugin has no
+  stride handling at all (zero mentions in ucx_backend.cpp): it
+  receives plain contiguous descs and posts per-desc puts. So a
+  stride-desc over a coalesced pool = the same put count as the fused
+  arm below; the only thing that collapses puts is a dense contiguous
+  run — which the wire format structurally forbids (see (3)).
+- **(3) THE STRUCTURAL WALL, stated precisely.** The wire stream is
+  `[21-B head][k][v]` per page; a zero-copy flush must interleave a
+  staged 21-B head desc with payload descs from source memory. Desc
+  merging requires equal lengths + regular spacing within a run, so
+  the alternation can never merge: 3 descs/page today (k and v in
+  separate per-layer regions), 2 descs/page in the best conceivable
+  k/v-interleaved layout. The per-desc UCX cost (~30-60 µs, rounds
+  15/17) therefore bounds ANY zero-copy layout from below.
+- **(4) MEASURED — the four-arm descriptor-shape sweep
+  (`scripts/pd-bench-zc-shapes.sh`, committed; fishtank, 3 interleaved
+  rounds per arm, same-window so the arm comparison is contention-
+  fair; a sanitizer racecheck job from another agent was running —
+  absolute numbers may be depressed, arm RATIOS are valid; memcpy
+  baseline 16.07 GB/s). Arms: `staging` (round-14 production), `multi`
+  (round-15 ZC, 3 descs/page), `fused` (2 descs/page from ONE
+  contiguous registered [k|v] region — the coalesced-pool best case
+  AND the stride-desc outcome), `single` (the whole pre-framed stream
+  as ONE desc — the ABSOLUTE zero-copy ceiling, not a serving path:
+  building the stream costs the staging serialize). Best e2e GB/s per
+  arm (sizes 1/8/32/128/512 MiB):
+  - DRAM stack (`~/.local/nixl152`, ucx 1.19), 8-KiB serving pages:
+    staging 2.15/1.85/2.26/2.26/2.42 | multi 1.05/1.05/0.84/0.53/0.21
+    | fused 1.15/1.24/1.19/1.22/1.61 | single 2.51/3.04/2.71/2.92/3.12
+  - SGL stack (`~/.local/nixl152-sgl`, ucx-cuda 1.23,
+    `NIXL_UCX_SGL_ENABLE=1`), 8-KiB pages: staging
+    6.34/6.25/4.41/4.35/4.51 | multi 3.71/3.55/2.10/0.82/0.23 | fused
+    4.31/5.66/4.78/4.25/4.32 | single 6.43/8.60/6.17/6.02/6.10
+  - 128-KiB pages: the same ordering on both stacks (dram: staging
+    1.75-2.56, fused 2.05-2.77, single 2.06-3.13; sgl: staging
+    4.69-7.04, fused 6.47-7.56, single 6.20-7.20).
+  **VERDICT: `fused` — the best realizable coalesced-pool/stride-desc
+  shape — LOSES to staging at EVERY size on BOTH stacks** (0.5-0.66x
+  on the DRAM stack at serving shapes, 0.68-0.96x on SGL). The win
+  condition (ZC-stride beats staging at the 8-KiB serving shape) is
+  not met, decisively. And the `single` ceiling shows there was never
+  much to win: even a framing-free one-desc Write of prebuilt
+  wire-form data is only ~1.1-1.6x staging — the staging accumulator
+  already sits within ~1.3x of the transport ceiling, because its
+  serialize runs at memcpy class (6.9-9.7 GB/s measured in-window)
+  while every ZC variant pays the per-desc UCX cost. The 3→2 desc
+  reduction (multi→fused) does lift the serving shape ~2x (0.21→1.61
+  GB/s at 512 MiB DRAM) — the per-desc cost is confirmed as the wall —
+  but it cannot reach staging.
+- **(5) WHAT LANDED (small, additive, all gated):**
+  `NixlSender::send_page_zc_fused` (one [k|v] payload desc per page,
+  wire-identical) and `NixlSender::send_prebuilt_stream_zc` (one desc
+  for a whole pre-framed registered stream — the ceiling arm); both
+  are bench/measurement shapes, NOT wired into any default path (the
+  ZC serving wiring stays rejected from round 15).
+  `nixl_bench --zc-mode multi|fused|single` selects the arms;
+  `scripts/pd-bench-zc-shapes.sh` is the committed re-runnable sweep;
+  `nixl_zc_shapes_roundtrip_bit_exact` gates BOTH new arms bit-exact
+  through real UCX (PASS on nixl 1.5.2/ucx 1.19 laptop, and in the
+  fishtank ignored battery). NO pool refactor was landed: the pool is
+  already contiguous per layer ((1) above), and the fused measurement
+  proves the only missing variant (k/v-interleaving) cannot pay.
+  `pd-vram-transfer.sh`'s default prefix was fixed to the 1.5.2 CUDA
+  stack (`nixl152-sgl` + `ucx-cuda`) — the old `~/.local/nixl-cuda`
+  default no longer exists on the host.
+- **(6) NEW OBSERVATION (follow-up, not acted on): the SGL stack's
+  DEFAULT staging arm measured ~2x the DRAM stack this day** (4.4-7.0
+  vs 2.2-2.4 GB/s e2e; flush-only 7.3-8.5 vs 2.9-3.3 GB/s — the Write
+  itself is faster through the ucx-cuda 1.23 build). This CONTRADICTS
+  UPDATE 17's staging+SGL 1.86-2.40: day/host-contention variance is
+  the likely explanation (UPDATE 17's runs and this round's ran under
+  different loads; both same-window-interleaved internally). If a
+  quiet-window re-measure holds, flipping the DRAM serving default
+  prefix to a ucx-1.23-linked build is a ~2x ship-path win for free —
+  orchestrator's call, needs the battery re-run at that stack first.
+- **(7) OPEN after this round:** the zero-copy lever is CLOSED
+  (negative on 1.3, 1.5.2+SGL, and now layout-bounded by the single-
+  desc ceiling); remaining p24 opens are unchanged from UPDATE 17
+  (multi-sender per epoch, the round-13 corrupt-header edge,
+  paged-resident decode for the quantized forward) plus the (6)
+  quiet-window SGL-stack staging re-measure.
+- **(8) GATES (fishtank pd-stride, the r18 battery — logs in
+  `~/.cache/tempura/gpu-remote/pd-stride/r18/`, SUMMARY.txt):**
+  workspace (excl. bench-gpu) PASS; engine nixl 331/331 + the ignored
+  real-UCX set PASS (incl. the NEW `nixl_zc_shapes_roundtrip_bit_exact`
+  — both round-18 arms bit-exact through fishtank's 1.5.2 stack); server
+  nixl PASS; pd-network-equivalence PASS; pd-network-multiflush PASS;
+  pd-reconnect PASS (kill -9 both phases); pd-server-equivalence PASS;
+  pd-vram-transfer PASS at the 1.5.2 CUDA stack (3/3 directions
+  byte-exact — the battery script's own invocation FAILED on a
+  battery-harness env bug: the runner's exported UCX_LIB/NIXL_PREFIX
+  overrode the script's CUDA-stack defaults and picked the CUDA-less
+  DRAM UCX; re-run with the correct env passes, noted in SUMMARY.txt;
+  the committed script default is right and was also fixed this round
+  to the existing `nixl152-sgl` stack); pd-quality gemma-3-1b 16
+  chunks — mono nll 14548.260667 (bits 40cc6a215d8c1ec1), ALL FOUR
+  arms BIT-EXACT, 0 NaN; pd-quality qwen3-0.6B 8 chunks — mono nll
+  6270.444003 (bits 40b87e71aa2b214d), ALL FOUR arms BIT-EXACT, 0 NaN
+  — both EXACTLY the merged-tip anchors. run-verus at the branch tip:
+  **1410 verified / 0 errors** (no Verus-covered source changed, as
+  expected). Kani on fishtank (the rule): the seven net_transfer
+  harnesses re-run — **7/7 VERIFICATION SUCCESSFUL** (no new
+  harnesses: the round's engine additions are NIXL-feature-gated
+  byte-mover shapes whose correctness is pinned by the bit-exact
+  real-UCX test; the net_transfer codec/sizing proofs are untouched).
