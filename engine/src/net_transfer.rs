@@ -2203,11 +2203,11 @@ mod kani_proofs {
         let word = pack_ack_word(gen as u64, applied as u64);
         assert!(unpack_ack_word(word) == (gen as u64, applied as u64));
         // a newer epoch's zero point dominates EVERY word of this epoch
-        if gen < u32::MAX as u64 {
+        if gen < u32::MAX {
             assert!(word < pack_ack_word(gen as u64 + 1, 0));
         }
         // within the epoch, applied is strictly monotone
-        if applied < u32::MAX as u64 {
+        if applied < u32::MAX {
             assert!(word < pack_ack_word(gen as u64, applied as u64 + 1));
         }
         // the legacy shape: gen 0 IS the plain applied seq
