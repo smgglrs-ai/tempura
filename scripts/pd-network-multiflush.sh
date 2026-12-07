@@ -10,7 +10,7 @@
 # 2026-12-04). Point NIXL_PREFIX at it; UCX_LIB if nonstandard.
 set -euo pipefail
 
-NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl}"
+NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152}"
 UCX_LIB="${UCX_LIB:-$HOME/.local/ucx/lib}"
 export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$UCX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"

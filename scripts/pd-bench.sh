@@ -16,7 +16,7 @@
 #   GPU_HOST (crosshost), RX_PORT (crosshost sidecar).
 set -euo pipefail
 
-NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl}"
+NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152}"
 UCX_LIB="${UCX_LIB:-$HOME/.local/ucx/lib}"
 export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$UCX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"
@@ -37,7 +37,7 @@ local)
 vram)
     # GPU host only: needs the CUDA-enabled NIXL/UCX install and the
     # nixl-vram feature (cuda-core). Defaults to the -cuda prefixes.
-    NIXL_PREFIX="${NIXL_PREFIX_CUDA:-$HOME/.local/nixl-cuda}"
+    NIXL_PREFIX="${NIXL_PREFIX_CUDA:-$HOME/.local/nixl152-sgl}"
     UCX_LIB="${UCX_LIB_CUDA:-$HOME/.local/ucx-cuda/lib}"
     export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$UCX_LIB"
     export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"

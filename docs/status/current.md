@@ -10010,6 +10010,15 @@ PagedPageAssembler::insert AND the paged round's f16 storage roundtrip.
 NOTE: pd-quality.sh takes MODEL/CHUNKS as ENV vars, not positional args —
 a positional invocation silently re-runs the gemma default.
 
+**DEFAULT PREFIX FLIP (2026-12-07, post-round-17 merge): all pd-*.sh
+gate defaults now point at the 1.5.2 stacks** — `NIXL_PREFIX` defaults
+to `~/.local/nixl152` (was `~/.local/nixl`, the 1.3 build) and the
+CUDA arm defaults to `~/.local/nixl152-sgl` + `~/.local/ucx-cuda`
+(was `~/.local/nixl-cuda`). `~/.local/ucx` (UCX 1.19) STAYS — the
+1.5.2 DRAM builds link it. The 1.3-era prefixes (`~/.local/nixl`,
+`~/.local/nixl-cuda`) are REMOVED from both hosts after the
+default-env battery below passed with no overrides set.**
+
 **UPDATE 17 (2026-12-07, branch `pd-nixl152`, round 17: NIXL 1.5.2
 UPGRADE + the SGL zero-copy REVISIT — UPDATE 15's recorded lever,
 measured, honestly NEGATIVE. Worktree laptop
