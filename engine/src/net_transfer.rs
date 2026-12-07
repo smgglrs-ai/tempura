@@ -2191,9 +2191,9 @@ mod kani_proofs {
             + (d == EpochDecision::Process) as u8;
         assert!(n == 1);
         // the decision agrees with the raw ordering
-        assert!(d == EpochDecision::Reset == (notif > cur));
-        assert!(d == EpochDecision::Drop == (notif < cur));
-        assert!(d == EpochDecision::Process == (notif == cur));
+        assert!((d == EpochDecision::Reset) == (notif > cur));
+        assert!((d == EpochDecision::Drop) == (notif < cur));
+        assert!((d == EpochDecision::Process) == (notif == cur));
     }
 
     #[kani::proof]
