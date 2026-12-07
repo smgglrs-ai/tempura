@@ -148,6 +148,24 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     `disaggregated.rs` (`PrefillWorker`/`DecodeWorker` traits +
     `SessionTransfer`), `net_transfer.rs` (p24 network KV transfer:
     page-granular SessionTransfer protocol, out-of-order `PageAssembler`,
+    ROUND 15 (2026-12-07, branch pd-zerocopy): the ship path serializes
+    pages straight from source memory — `TransferEndpoint::send_page`
+    takes borrowed payload slices (`send_transfer_pages`/
+    `send_paged_cache_pages` iterate a SessionTransfer / pool pages in
+    place, byte-identical to the owned-page path by the shared frame
+    writer; the server's prefill role ships directly from the transfer,
+    killing the per-request PagedKvCache staging + page-split clone
+    passes; `PagedPageAssembler::insert` no longer clones), and an
+    OPT-IN zero-copy multi-desc flush (`TEMPURA_NIXL_ZC=1`,
+    `NixlSender::zc_register`/`send_page_zc` — nixl pairs descs BY
+    INDEX, receiver unchanged, bit-exact-gated) is a measured NET LOSS
+    on BOTH nixl 1.3 (per-desc UCX puts) AND nixl 1.5.2 with
+    `NIXL_UCX_SGL_ENABLE=1` (SGL verified engaged via the plugin's
+    debug log; the desc storm does NOT collapse on loopback tcp/sm —
+    2026-12-07, round 17: 8-KiB serving pages 0.14-0.66 GB/s vs
+    2.1-3.0 staging; only the 512-MiB/128-KiB-page shape edges ahead,
+    3.77 vs 3.40 GB/s; next lever = the nixl stride-desc API over
+    contiguous pool memory, recorded in UPDATE 17),
     loopback endpoint — always compiled; PAGED path (2026-12-04):
     `paged_to_pages`/`PagedPageAssembler`/`PagedSessionReceiver` ship a
     PagedKvCache session's logical blocks and hydrate them into a fresh
@@ -166,7 +184,19 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     DOUBLE-BUFFERED `[slot0|slot1|ack word]`, flushes are seq-numbered,
     and the sender blocks on the ack word (remote NIXL Read) before
     reusing a slot — back-to-back flushes are safe, one sender per
-    receiver; the arena size is ADAPTIVE (round 9): a receiver built
+    receiver; SENDER RECONNECT (round 16, v3 protocol): the metadata
+    exchange grants an EPOCH GENERATION per sender lifetime (the Tcp
+    sidecar accepts and serves the announcement to EVERY connecting
+    sender — serve-once is gone; announcement wire v3 appends u64 gen,
+    v2/legacy decode as 0), flush notifications carry "gen:seq:len",
+    a newer generation at the receiver RESETS its SeqTracker (a dead
+    sender's late in-flight flushes are dropped, never re-applied),
+    and the ack word packs `(gen<<32)|applied` — strictly monotone
+    lexicographically (Verus-proven), so a reconnecting sender (gen
+    >= 2) waits for `(gen,0)` before its first flush and a stale
+    pre-epoch word can never license a write; recovery semantics:
+    unarrived/unconsumed pages of the dead sender are LOST, the
+    client retry re-ships; the arena size is ADAPTIVE (round 9): a receiver built
     with a model config derives its slots from the model's worst-case
     session (`net_transfer::session_stream_bytes` at max_seq_len, exact
     header+framing+payload arithmetic, Kani-verified), floored at
@@ -278,18 +308,45 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   hydrator (a corrupt flush/rejected page fails only its session —
   attributable because framing is header-first and the receiver
   delivers a corrupt flush's pre-corruption events; infra-level
-  backend errors stay global); POISONED-SENDER DETECTION (a failed
-  ship drops the sender and later triggers fail fast with the
-  restart instruction — a real reconnect needs seq-reset
-  coordination, recorded open); `--pd-vram-arena` (feature
+  backend errors stay global); SENDER RECONNECT (round 16,
+  replaces round-13's permanent poison: a failed ship drops the
+  sender; the NEXT handoff eagerly reconnects a fresh NixlSender
+  BEFORE the prefill forward — the decode role NEVER restarts, its
+  sidecar serves the announcement to every connecting sender, and
+  the new sender's EPOCH GENERATION resets the receiver's
+  SeqTracker; the ack word packs (gen<<32)|applied so a stale
+  pre-epoch word can never license a write — recovery = client
+  retry, gate `scripts/pd-reconnect.sh` (real kill -9 of the
+  prefill role, between requests AND mid-request));
+  `--pd-vram-arena` (feature
   `nixl-vram`, forwarded through server+cli) puts the decode
   role's arrival arena in GPU memory, gated by
   `scripts/pd-server-equivalence-vram.sh` (the CUDA-prefix
-  variant of the equivalence suite). Paged-resident decode is
-  STILL OPEN: the CPU QUANTIZED forward has no paged-cache arm
-  (only the f32 path reads `session.paged_cache`), so
-  `PagedSession::into_transfer`'s contiguous materialization
-  stays.
+  variant of the equivalence suite). ROUND 16 (2026-12-07, branch
+  pd-paged-decode): **PAGED-RESIDENT DECODE LANDED** — the decode role
+  consumes the hydrated PagedKvCache DIRECTLY (no
+  `PagedSession::into_transfer` materialization):
+  `par_attention_decode_paged` (kernels) is the bit-exact paged twin of
+  the m=1 decode attention (same values, same op order, block-table row
+  addressing; Kani-gather bounds harness); `forward_quantized`'s generic
+  attention arm runs it at m=1 and a per-call gather at m>1 (bit-exact
+  through the unchanged dispatch); f16-storage models (use_f16_kv —
+  gemma-3-1b!) round every locally-appended K/V row through the cache's
+  exact f16 conversion before the paged append (`f16_storage_roundtrip`)
+  — without it the paged pool held raw f32 and near-tie tokens flipped
+  ~14 steps in (found by pd-server-equivalence); the server decodes via
+  `decode_from_paged_sink`/`InferenceSession::from_paged_session`, and
+  pd-quality's paged/nixlpaged arms SCORE paged-resident (HydratedSession
+  enum in net_transfer). Gates: pd-server-equivalence PASS,
+  pd-quality gemma 14548.260667 / qwen3 bit-exact all arms, engine
+  f32+f16-class bit-exact tests, Kani green. Measured: the
+  materialization (28 ms @ 353 tokens / 71.7 MiB, 145 ms @ 2048 /
+  416 MiB, ~0.35-0.42 ms/MiB) leaves the hydration critical path and the
+  contiguous copy's MEMORY (one full KV duplicate per session) is gone;
+  the decode twin measured 0.67-0.75x the contiguous kernel's time at
+  gemma decode shapes (no regression). v1 scope: the generic attention
+  arm only (MLA/bitnet configs assert; the fused graph-decode path is
+  contiguous-only — untouched).
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.
 
@@ -538,7 +595,8 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
     `oxide-gemv`, `npu-intel`, `npu-qualcomm`, `openmp`
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
-    `nixl` (network KV transfer via vendored `vendor/nixl-sys` — needs a
+    `nixl` (network KV transfer via vendored `vendor/nixl-sys`, pinned to
+    ai-dynamo/nixl v1.5.2 (e72c52c7) since 2026-12-07, round 17 — needs a
     local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04),
     `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas)
   - server (lib): `cuda`, `cutile`, `otlp`, `openmp`, `nixl` (PD

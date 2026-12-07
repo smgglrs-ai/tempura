@@ -69,6 +69,26 @@ unsafe fn f16_slice_to_f32(src: &[u16], dst: &mut [f32]) {
     }
 }
 
+/// Round f32 K/V rows through the cache's f16 storage class IN PLACE —
+/// the value-identical twin of appending into an f16 `KvCache` and
+/// reading it back. The paged-resident decode arm (branch
+/// pd-paged-decode) applies this before `PagedKvCache::append_kv` so its
+/// f32 pages hold EXACTLY the values the contiguous f16 cache would have
+/// held — bit-exactness vs the monolithic serving path (found via
+/// pd-server-equivalence on gemma-3-1b: use_f16_kv models round every
+/// appended row to f16; the paged pool kept raw f32 and diverged from the
+/// first decode step).
+pub fn f16_storage_roundtrip(buf: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("f16c") {
+        let mut tmp = vec![0u16; buf.len()];
+        unsafe {
+            f32_slice_to_f16(buf, &mut tmp);
+            f16_slice_to_f32(&tmp, buf);
+        }
+    }
+}
+
 pub fn append_f32_as_f16(dst: &mut [u16], src: &[f32]) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("f16c") {

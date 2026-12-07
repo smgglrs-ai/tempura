@@ -21,8 +21,8 @@ use crate::eval::{token_logprob, PplOptions, PplResult};
 use crate::kv_cache::PagedKvCache;
 use crate::model::InferenceModel;
 use crate::net_transfer::{
-    header_from_paged, header_from_session, paged_to_pages, session_to_pages, LoopbackPair,
-    ReceiverState, SessionReceiver, TransferEndpoint, TransferError,
+    header_from_paged, header_from_session, paged_to_pages, session_to_pages, HydratedSession,
+    LoopbackPair, ReceiverState, SessionReceiver, TransferEndpoint, TransferError,
 };
 use crate::session::{InferenceSession, SessionTransfer};
 use crate::trace::TraceLevel;
@@ -49,7 +49,7 @@ pub fn perplexity_pd(
     config: &ModelConfig,
     tokens: &[u32],
     opts: &PplOptions,
-    wire: &mut dyn FnMut(SessionTransfer, u64) -> Result<SessionTransfer, String>,
+    wire: &mut dyn FnMut(SessionTransfer, u64) -> Result<HydratedSession, String>,
 ) -> Option<PplResult> {
     let n_ctx = opts.n_ctx;
     if tokens.len() < n_ctx || n_ctx < 4 {
@@ -93,8 +93,8 @@ pub fn perplexity_pd(
         let hydrated = wire(transfer, i as u64).unwrap_or_else(|e| {
             panic!("pd wire failed on chunk {i}: {e}");
         });
-        let mut logits = hydrated.last_logits.clone();
-        let mut session = InferenceSession::from_transfer(hydrated, config, TraceLevel::Off);
+        let mut logits = hydrated.last_logits().to_vec();
+        let mut session = hydrated.into_inference_session(config, TraceLevel::Off);
 
         let mut j = first;
         while j < n_ctx - 1 {
@@ -138,7 +138,7 @@ pub struct LoopbackWire {
 }
 
 impl LoopbackWire {
-    pub fn ship(&mut self, t: SessionTransfer, sid: u64) -> Result<SessionTransfer, String> {
+    pub fn ship(&mut self, t: SessionTransfer, sid: u64) -> Result<HydratedSession, String> {
         let header = header_from_session(&t, self.block_size, sid);
         let mut pages = session_to_pages(&t, self.block_size);
         if self.adversarial {
@@ -152,7 +152,9 @@ impl LoopbackWire {
         tx.send_pages(pages).map_err(|e| e.to_string())?;
         let mut rx = SessionReceiver::new(Box::new(rx));
         wait_hydrated(|| rx.step())?;
-        rx.into_session().map_err(|e| e.to_string())
+        Ok(HydratedSession::Contiguous(
+            rx.into_session().map_err(|e| e.to_string())?,
+        ))
     }
 }
 
@@ -160,8 +162,9 @@ impl LoopbackWire {
 /// staged into a real `PagedKvCache` (append + block table), shipped as
 /// logical-block pages, and hydrated block-by-block into a FRESH
 /// `PagedKvCache` — the block table is the out-of-order absorption point —
-/// then materialized to the contiguous transfer the CPU decode worker
-/// consumes (the coordinator's v1 shape).
+/// and handed to the receiver as a paged-resident session (the quantized
+/// forward's paged arm consumes it directly — no contiguous
+/// materialization; branch pd-paged-decode).
 pub struct PagedLoopbackWire {
     block_size: usize,
     adversarial: bool,
@@ -181,7 +184,7 @@ impl PagedLoopbackWire {
         }
     }
 
-    pub fn ship(&mut self, t: SessionTransfer, sid: u64) -> Result<SessionTransfer, String> {
+    pub fn ship(&mut self, t: SessionTransfer, sid: u64) -> Result<HydratedSession, String> {
         let mut paged = PagedKvCache::new(&self.config, self.total_pages, self.block_size);
         for layer in 0..t.cache.num_layers {
             paged.append_kv(
@@ -199,16 +202,22 @@ impl PagedLoopbackWire {
             t.last_logits.clone(),
             sid,
         );
-        let mut pages = paged_to_pages(&paged);
-        if self.adversarial {
-            pages.reverse();
-            let dup = pages[pages.len() - 1].clone();
-            pages.push(dup);
-        }
         let pair = LoopbackPair::new();
         let (mut tx, rx) = (pair.a, pair.b);
         tx.send_header(&header).map_err(|e| e.to_string())?;
-        tx.send_pages(pages).map_err(|e| e.to_string())?;
+        if self.adversarial {
+            // the adversarial arm keeps the owned-page Vec (it must
+            // reorder + duplicate pages — assembler robustness, not perf)
+            let mut pages = paged_to_pages(&paged);
+            pages.reverse();
+            let dup = pages[pages.len() - 1].clone();
+            pages.push(dup);
+            tx.send_pages(pages).map_err(|e| e.to_string())?;
+        } else {
+            // ship straight from pool page memory (round 15)
+            crate::net_transfer::send_paged_cache_pages(&mut tx, &paged)
+                .map_err(|e| e.to_string())?;
+        }
         let mut rx = crate::net_transfer::PagedSessionReceiver::new(
             Box::new(rx),
             self.total_pages,
@@ -216,7 +225,7 @@ impl PagedLoopbackWire {
         );
         wait_hydrated(|| rx.step())?;
         let session = rx.into_paged().map_err(|e| e.to_string())?;
-        Ok(session.into_transfer())
+        Ok(HydratedSession::Paged(session))
     }
 }
 
@@ -246,10 +255,11 @@ fn wait_hydrated<F: FnMut() -> Result<ReceiverState, TransferError>>(
 mod nixl_wires {
     use crate::config::ModelConfig;
     use crate::net_transfer::{
-        header_from_session, paged_to_pages, session_to_pages, MultiSessionAssembler,
+        header_from_session, send_paged_cache_pages, send_transfer_pages, MultiSessionAssembler,
         PageAssembler, PagedPageAssembler, TransferEndpoint, TransferError,
     };
     use crate::nixl_backend::{model_arena_bytes, MdExchange, NixlReceiver, NixlSender};
+    use crate::net_transfer::HydratedSession;
     use crate::session::SessionTransfer;
     use std::time::{Duration, Instant};
 
@@ -297,17 +307,18 @@ mod nixl_wires {
             })
         }
 
-        pub fn ship(&mut self, t: SessionTransfer, sid: u64) -> Result<SessionTransfer, String> {
+        pub fn ship(&mut self, t: SessionTransfer, sid: u64) -> Result<HydratedSession, String> {
             self.sender
                 .send_header(&header_from_session(&t, self.block_size, sid))
                 .map_err(|e| e.to_string())?;
-            self.sender
-                .send_pages(session_to_pages(&t, self.block_size))
+            send_transfer_pages(&mut self.sender, &t, self.block_size)
                 .map_err(|e| e.to_string())?;
             self.sender.flush().map_err(|e| e.to_string())?;
             drain_until_hydrated(&mut self.receiver, &mut self.multi, sid)?;
             let asm = self.multi.take_session(sid).ok_or("session vanished")?;
-            asm.into_session().map_err(|e: TransferError| e.to_string())
+            Ok(HydratedSession::Contiguous(
+                asm.into_session().map_err(|e: TransferError| e.to_string())?,
+            ))
         }
     }
 
@@ -350,7 +361,7 @@ mod nixl_wires {
             t: SessionTransfer,
             sid: u64,
             config: &ModelConfig,
-        ) -> Result<SessionTransfer, String> {
+        ) -> Result<HydratedSession, String> {
             // stage into a real PagedKvCache exactly like the coordinator's
             // prefill role
             let mut paged =
@@ -372,9 +383,9 @@ mod nixl_wires {
                 sid,
             );
             self.sender.send_header(&header).map_err(|e| e.to_string())?;
-            self.sender
-                .send_pages(paged_to_pages(&paged))
-                .map_err(|e| e.to_string())?;
+            // ship straight from pool page memory (round 15): identical
+            // frames to paged_to_pages + send_pages, no owned-page pass
+            send_paged_cache_pages(&mut self.sender, &paged).map_err(|e| e.to_string())?;
             self.sender.flush().map_err(|e| e.to_string())?;
 
             let (total_pages, max_seq_len) = (self.total_pages, self.max_seq_len);
@@ -397,7 +408,7 @@ mod nixl_wires {
             }
             let asm = self.multi.take_session(sid).ok_or("session vanished")?;
             let session = asm.into_paged().map_err(|e| e.to_string())?;
-            Ok(session.into_transfer())
+            Ok(HydratedSession::Paged(session))
         }
     }
 }
