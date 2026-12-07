@@ -375,6 +375,41 @@ proof fn hydrated_iff_complete(asm: PageAssemblerState)
     }
 }
 
+// round 16 (sender reconnect): the receiver's ack word is packed as
+// (epoch_gen << 32) | last_applied_in_epoch. The strict lexicographic
+// monotonicity is what makes the reconnect protocol sound:
+// - a reconnecting sender (new epoch gen G) waits for pack(G, 0)
+//   before its first flush, which NO word of the dead epoch G-1 can
+//   ever satisfy (so a stale ack word cannot license writing into a
+//   slot the receiver has not consumed for the new epoch);
+// - flush >= 3 backpressure keeps its exact per-epoch meaning, since
+//   within an epoch the applied seq is strictly monotone.
+// Mirrored inline next to the packing code in
+// engine/src/net_transfer.rs (pack_ack_word).
+pub open spec fn ack_word(gen: nat, applied: nat) -> nat
+    recommends gen <= 0xFFFF_FFFF, applied <= 0xFFFF_FFFF
+{
+    gen * 0x1_0000_0000 + applied
+}
+
+proof fn ack_word_newer_epoch_dominates(g: nat, a: nat)
+    requires g < 0xFFFF_FFFF, a <= 0xFFFF_FFFF,
+    ensures ack_word(g, a) < ack_word(g + 1, 0),
+{
+}
+
+proof fn ack_word_applied_strictly_monotone(g: nat, a: nat, b: nat)
+    requires a < b,
+    ensures ack_word(g, a) < ack_word(g, b),
+{
+}
+
+proof fn ack_word_epoch_zero_is_legacy_seq(applied: nat)
+    requires applied <= 0xFFFF_FFFF,
+    ensures ack_word(0, applied) == applied,
+{
+}
+
 fn main() {}
 
 } // verus!

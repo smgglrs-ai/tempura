@@ -25,15 +25,17 @@
 //! - BitNet persistent-thread decode models (TL2/I2S) are out of scope:
 //!   the monolithic generate() has a fused greedy path there that this
 //!   coordinator does not replicate.
-//! - A failed flush poisons the prefill role's sender (v2 backend limit):
-//!   MdExchange::Tcp serves the receiver's metadata exactly once, so the
-//!   sender cannot be re-created against the same receiver — the poisoning
-//!   is DETECTED (round 13): the sender is dropped, the reason recorded,
-//!   and every later handoff fails fast with the restart instruction
-//!   instead of re-attempting against a dead channel. Recovery is a
-//!   prefill-server restart (a real reconnect needs seq-reset
-//!   coordination — the receiver's SeqTracker cannot distinguish a new
-//!   sender's flush 1 from a replayed old flush; recorded open).
+//! - A failed ship no longer dead-ends the prefill role (round 16,
+//!   sender reconnect): the sender is DROPPED and the reason recorded;
+//!   the NEXT handoff lazily builds a fresh NixlSender and reconnects —
+//!   the decode role's receiver stays up, its metadata sidecar serves
+//!   the announcement to every connecting sender (round 16), and the
+//!   new sender's EPOCH GENERATION resets the receiver's sequencing
+//!   state (the recorded round-13 seq-reset coordination, solved in the
+//!   engine's v3 protocol). Pages from the dead sender that never
+//!   arrived are LOST — the failed handoff already errored end-to-end,
+//!   so the client retry re-ships. A handoff whose (re)connect fails
+//!   (the decode role is down) fails fast BEFORE any prefill compute.
 //! - Hydration errors are ISOLATED per session (round 13): a corrupt
 //!   flush or rejected page fails only the session it belongs to (its
 //!   header frames first, so the corruption is attributable); the
@@ -123,14 +125,15 @@ pub struct PdCoordinator {
     /// sidecar port is taken) fail fast instead of waiting out the
     /// hydration timeout.
     pub hydrator_alive: std::sync::atomic::AtomicBool,
-    /// prefill role: the single persistent sender (one sender per
-    /// receiver, the v2 backend limit). Created lazily on the first
-    /// handoff; a failed flush poisons it (see module docs).
+    /// prefill role: the single persistent sender (one LIVE sender per
+    /// receiver — the backend's per-epoch protocol limit). Created and
+    /// CONNECTED eagerly at handoff start; a failed ship drops it and
+    /// the next handoff reconnects through a fresh epoch generation
+    /// (round 16 lazy reconnect — see module docs).
     pub sender: Arc<Mutex<Option<NixlSender>>>,
-    /// prefill role: set when a ship failed mid-transfer. The sender is
-    /// dropped at that point and cannot be re-created against the same
-    /// receiver, so later handoffs fail fast with the restart
-    /// instruction instead of retrying a dead channel.
+    /// prefill role: the LAST sender failure (diagnostics for
+    /// connect-failure error messages; no longer a dead-end — round 16
+    /// replaced the round-13 permanent poison with lazy reconnect).
     pub sender_poisoned: Arc<Mutex<Option<String>>>,
     /// decode role: pinned hydration timeout (--pd-hydration-timeout);
     /// None = derive per request from the prompt size (floor + per-token
@@ -215,16 +218,21 @@ fn paged_total_pages(config: &tempura_engine::ModelConfig) -> usize {
 /// resolves the waiting request when a session hydrates. The hydrated
 /// PagedSession is materialized to the contiguous SessionTransfer the CPU
 /// decode worker consumes (v1 shape; paged-resident decode is the recorded
-/// follow-up). Runs on a plain thread (NixlReceiver::new blocks in accept
-/// and poll is synchronous — never on the async runtime).
+/// follow-up). Runs on a plain thread (poll is synchronous — never on the
+/// async runtime).
 ///
 /// Round 13: transfer errors are ISOLATED per session — a corrupt flush
 /// or a rejected page fails only the session it belongs to while the
 /// hydrator keeps serving every other session (see [`HydratorRouter`]).
+///
+/// Round 16: the sidecar serves the announcement to EVERY connecting
+/// sender (the accept loop lives in the exchange's background thread),
+/// and each grant carries a fresh EPOCH GENERATION — a restarted
+/// prefill server reconnects without restarting this decode role.
 pub fn run_hydrator(pd: Arc<PdCoordinator>) {
     // Set at thread start, cleared only on setup failure: the flag means
-    // "the hydrator exists", NOT "the sidecar accepted a sender yet" --
-    // NixlReceiver::new blocks in accept until the first sender connects.
+    // "the hydrator and its sidecar listener are up" (round 16: the
+    // sidecar no longer blocks waiting for the first sender to connect).
     pd.hydrator_alive.store(true, Ordering::Relaxed);
     let arena_bytes = tempura_engine::nixl_backend::model_arena_bytes(&pd.config);
     eprintln!(
@@ -524,20 +532,10 @@ pub async fn pd_prefill(
             "pd prefill trigger is only valid on a --pd-role prefill server".into(),
         ));
     }
-    // fail FAST if the role's sender is already poisoned: do not run a
-    // full prefill forward just to fail at the ship
-    if let Some(reason) = pd.sender_poisoned.lock().unwrap().clone() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "pd sender poisoned by a failed transfer ({reason}): the NIXL sender \
-                 cannot be re-created against the same receiver (the metadata sidecar \
-                 serves it exactly once) — restart the prefill server (--pd-role \
-                 prefill) to recover"
-            ),
-        ));
-    }
-
+    // (round 16: no permanent-poison early return — a failed ship
+    // drops the sender and the NEXT handoff reconnects. The eager
+    // (re)connect below preserves the round-13 fail-fast property: a
+    // dead receiver errors BEFORE any prefill compute runs.)
     let model = Arc::clone(&pd.model);
     let config = pd.config.clone();
     let peer = pd.peer;
@@ -548,6 +546,43 @@ pub async fn pd_prefill(
     let poison = Arc::clone(&pd.sender_poisoned);
 
     tokio::task::spawn_blocking(move || {
+        // EAGER (re)connect, BEFORE the forward: resolve the decode
+        // role's announcement + load its remote md now, so a receiver
+        // that is down fails this handoff in seconds instead of after a
+        // full prefill forward. A reconnecting sender (a previous ship
+        // failed and dropped the sender) is granted a fresh EPOCH
+        // GENERATION here — the receiver resets its sequencing state
+        // when it sees it (engine v3 protocol).
+        {
+            let mut guard = sender.lock().unwrap();
+            let connect = (|| -> Result<(), String> {
+                if guard.is_none() {
+                    *guard = Some(
+                        NixlSender::new("pd_srv_tx", "pd_srv_rx", &MdExchange::tcp(peer))
+                            .map_err(|e| format!("nixl sender: {e}"))?,
+                    );
+                }
+                guard
+                    .as_mut()
+                    .expect("just initialized")
+                    .connect()
+                    .map_err(|e| format!("nixl sender connect: {e}"))
+            })();
+            if let Err(e) = connect {
+                let prev = poison.lock().unwrap().take();
+                *guard = None;
+                let ctx = match prev {
+                    Some(p) => format!(" (previous ship failure: {p})"),
+                    None => String::new(),
+                };
+                return Err(format!(
+                    "pd sender cannot reach the decode role's receiver: {e}{ctx} — \
+                     verify the decode-role server (--pd-role decode) is up"
+                ));
+            }
+            poison.lock().unwrap().take();
+        }
+
         let mut session = InferenceSession::new(&config, TraceLevel::Off, seed);
         let logits = model.forward(&mut session, &prompt_tokens);
         let transfer = session.to_transfer_with_logits(logits);
@@ -584,17 +619,14 @@ pub async fn pd_prefill(
             Ok(())
         })();
         if let Err(e) = &ship {
-            // POISONED (round 13): a failed flush leaves the sender
-            // unusable and it cannot be re-created against the same
-            // receiver. Drop it and record the reason so later handoffs
-            // fail FAST with the restart instruction instead of retrying
-            // a dead channel. (A real reconnect needs seq-reset
-            // coordination — the receiver's SeqTracker cannot
-            // distinguish a new sender's flush 1 from a replayed old
-            // flush; recorded open.)
+            // round 16: a failed ship drops THIS sender (its sequencing
+            // state is unreliable) — the NEXT handoff lazily reconnects
+            // through a fresh epoch generation, which resets the decode
+            // role's receiver. The failed handoff has already errored
+            // end-to-end; the client retry re-ships.
             eprintln!(
-                "[pd] sender poisoned by failed transfer: {e} — restart the prefill \
-                 server (--pd-role prefill) to recover"
+                "[pd] sender failed mid-transfer: {e} — dropping it; the next handoff \
+                 reconnects (fresh epoch generation resets the receiver)"
             );
             *guard = None;
             *poison.lock().unwrap() = Some(e.clone());

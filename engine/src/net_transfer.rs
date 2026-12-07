@@ -1478,6 +1478,60 @@ impl<T> Default for SeqTracker<T> {
     }
 }
 
+/// Decision for a flush notification arriving at a receiver that is
+/// currently applying epoch `cur_gen` (round 16, sender reconnect).
+///
+/// The epoch generation is granted by the receiver's metadata exchange
+/// per SENDER LIFETIME (per resolved sender): a notification from a
+/// NEWER epoch means a reconnecting sender's first flushes — the
+/// sequencing state resets (the new sender restarts at seq 1, which the
+/// old tracker would otherwise drop as stale); a notification from an
+/// OLDER epoch is a dead sender's late in-flight flush — dropped, never
+/// re-applied (re-applying old pages would corrupt the stream); the
+/// same epoch processes through the [`SeqTracker`] as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochDecision {
+    /// A new sender lifetime: reset the tracker, adopt `notif_gen`.
+    Reset,
+    /// A dead sender's late flush: drop the notification.
+    Drop,
+    /// Same epoch: normal seq tracking.
+    Process,
+}
+
+/// Pure epoch trichotomy (index-free, Kani/Verus-tractable).
+pub fn epoch_decision(cur_gen: u64, notif_gen: u64) -> EpochDecision {
+    if notif_gen > cur_gen {
+        EpochDecision::Reset
+    } else if notif_gen < cur_gen {
+        EpochDecision::Drop
+    } else {
+        EpochDecision::Process
+    }
+}
+
+/// The receiver's ack word: `(epoch_gen << 32) | last_applied_in_epoch`.
+///
+/// Contract: `gen < 2^32` (one per metadata resolution — never
+/// approachable) and `applied < 2^32` (flushes per sender lifetime).
+/// For `gen == 0` the word IS the plain applied seq (the rounds 1-15
+/// wire), so a legacy receiver's ack word reads identically.
+///
+/// The packing is strictly monotone lexicographically: a newer epoch's
+/// zero point (`(g+1, 0)`) dominates EVERY word of epoch g, so a
+/// reconnecting sender can distrust the stale pre-epoch ack word by
+/// waiting for `pack(gen, 0)` while flush >= 3 backpressure keeps its
+/// exact per-epoch meaning (pinned by proof in verus-verified and by
+/// the Kani harnesses below).
+pub fn pack_ack_word(gen: u64, applied: u64) -> u64 {
+    debug_assert!(gen <= u32::MAX as u64 && applied <= u32::MAX as u64);
+    (gen << 32) | applied
+}
+
+pub fn unpack_ack_word(word: u64) -> (u64, u64) {
+    (word >> 32, word & 0xffff_ffff)
+}
+
 use vstd::prelude::*;
 
 verus! {
@@ -1502,6 +1556,28 @@ proof fn page_insert_preserves_well_formed(
     if is_new {
         assert(arrived + 1 <= expected + 1);
     }
+}
+
+// round 16 (sender reconnect): the ack word packing
+// (epoch_gen << 32 | applied) is STRICTLY monotone lexicographically —
+// the canonical proofs live in verus-verified/src/net_transfer.rs; this
+// inline mirror states the same property next to the packing code.
+pub open spec fn ack_word_spec(gen: nat, applied: nat) -> nat
+    recommends gen <= 0xFFFF_FFFF, applied <= 0xFFFF_FFFF
+{
+    gen * 0x1_0000_0000 + applied
+}
+
+proof fn ack_word_newer_epoch_dominates(g: nat, a: nat)
+    requires g < 0xFFFF_FFFF, a <= 0xFFFF_FFFF,
+    ensures ack_word_spec(g, a) < ack_word_spec(g + 1, 0),
+{
+}
+
+proof fn ack_word_applied_strictly_monotone(g: nat, a: nat, b: nat)
+    requires a < b,
+    ensures ack_word_spec(g, a) < ack_word_spec(g, b),
+{
 }
 
 } // verus!
@@ -2100,6 +2176,43 @@ mod kani_proofs {
     // page_roundtrip_arbitrary) — the equivalence and corrupt-frame
     // properties are pinned instead by the exhaustive unit tests in
     // mod tests (all 256 tag values + the strict-twin comparison).
+
+    // round 16 (sender reconnect): the pure epoch logic. Trichotomy is
+    // total and mutually exclusive for ANY u64 pair, and the ack-word
+    // packing roundtrips with the strict lexicographic monotonicity a
+    // reconnecting sender's fresh-ack wait depends on.
+    #[kani::proof]
+    fn epoch_decision_total_and_exclusive() {
+        let cur: u64 = kani::any();
+        let notif: u64 = kani::any();
+        let d = epoch_decision(cur, notif);
+        let n = (d == EpochDecision::Reset) as u8
+            + (d == EpochDecision::Drop) as u8
+            + (d == EpochDecision::Process) as u8;
+        assert!(n == 1);
+        // the decision agrees with the raw ordering
+        assert!((d == EpochDecision::Reset) == (notif > cur));
+        assert!((d == EpochDecision::Drop) == (notif < cur));
+        assert!((d == EpochDecision::Process) == (notif == cur));
+    }
+
+    #[kani::proof]
+    fn ack_word_packing_roundtrip_and_monotone() {
+        let gen: u32 = kani::any();
+        let applied: u32 = kani::any();
+        let word = pack_ack_word(gen as u64, applied as u64);
+        assert!(unpack_ack_word(word) == (gen as u64, applied as u64));
+        // a newer epoch's zero point dominates EVERY word of this epoch
+        if gen < u32::MAX {
+            assert!(word < pack_ack_word(gen as u64 + 1, 0));
+        }
+        // within the epoch, applied is strictly monotone
+        if applied < u32::MAX {
+            assert!(word < pack_ack_word(gen as u64, applied as u64 + 1));
+        }
+        // the legacy shape: gen 0 IS the plain applied seq
+        assert!(pack_ack_word(0, applied as u64) == applied as u64);
+    }
 }
 
 #[cfg(test)]
@@ -2527,6 +2640,27 @@ mod tests {
             Err(TransferError::UnexpectedPage { .. })
         ));
         assert_eq!(asm.cache.allocator().in_use(), 0);
+    }
+
+    #[test]
+    fn epoch_decision_partitions_all_orderings() {
+        assert_eq!(epoch_decision(0, 0), EpochDecision::Process);
+        assert_eq!(epoch_decision(5, 5), EpochDecision::Process);
+        assert_eq!(epoch_decision(3, 5), EpochDecision::Reset);
+        assert_eq!(epoch_decision(5, 3), EpochDecision::Drop);
+        assert_eq!(epoch_decision(0, 1), EpochDecision::Reset);
+        assert_eq!(epoch_decision(1, 0), EpochDecision::Drop);
+    }
+
+    #[test]
+    fn ack_word_packing_legacy_compatibility() {
+        // gen 0 IS the rounds-1..15 plain applied seq
+        assert_eq!(pack_ack_word(0, 7), 7);
+        assert_eq!(unpack_ack_word(pack_ack_word(1, 2)), (1, 2));
+        // strict lexicographic monotonicity: a newer epoch's zero
+        // point dominates every word of the old epoch
+        assert!(pack_ack_word(1, u32::MAX as u64) < pack_ack_word(2, 0));
+        assert!(pack_ack_word(7, 3) < pack_ack_word(7, 4));
     }
 
     #[test]

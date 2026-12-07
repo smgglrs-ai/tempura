@@ -9611,3 +9611,177 @@ change is byte-identity-gated and the full r15zc battery is green.)**
   (recorded): wiring the ZC path into the serving pd.rs (measured
   loss), and a VRAM-staged ZC arm (the Host staging path cannot be
   desc'd without registering the H2D destination).
+
+**UPDATE 16 (2026-12-07, branch `pd-reconnect`, round 16: SENDER
+RECONNECT — the recorded round-13 open SOLVED. Worktree laptop
+`~/Code/github.com/smgglrs-ai/tempura-pd-reconnect`, fishtank
+`~/.cache/tempura/gpu-remote/pd-reconnect`; branched off origin/
+pd-zerocopy (rebased onto 1eaff53, the orchestrator's thinking-filter
+fix, when it landed mid-round — the base 378901f alone does not
+compile the server nixl feature). Every landed change is
+bit-exact-gated; the full r16 battery is green.)**
+
+- **(1) THE DESIGN (design-space item 1, option (a) — receiver-assigned
+  EPOCH GENERATIONS; (b) sender-persisted seq REJECTED: a file-backed
+  counter cannot know which sessions were acked, so it resumes at N+1
+  against a receiver that may have applied through M<N or M>N — the
+  same ambiguity, now on disk; (c) receiver dedup by (epoch,seq) with a
+  bounded window is (a) plus a redundant window).** The core problem:
+  after sender death+restart, the new sender's flush 1 must not be
+  mistaken for a replay of the old sender's flush 1. Solution: the
+  metadata EXCHANGE grants an epoch generation per sender LIFETIME
+  (per metadata resolution) — receiver-assigned, monotonically
+  increasing, no sender-side state:
+  - `MdExchange::Tcp` now serves the announcement to EVERY accepted
+    connection (a persistent accept thread; the bind stays synchronous
+    with the rounds-1..15 TIME_WAIT retry so startup failures still
+    surface to the receiver's constructor). The round-7 "sidecar
+    serves metadata EXACTLY ONCE" constraint is GONE — that was the
+    first hard blocker, and it turned out to be a one-thread change,
+    not a protocol redesign: the receiver's arena/ack registrations
+    and the announcement content are identical for every grant, only
+    the gen word differs.
+  - `Shared` grants at resolve time into a cell the receiver's poll
+    observes; `Dir` grants via a `<name>.gen` file (read-modify-write
+    by the single resolving sender — cross-process, no shared cell,
+    its receivers adopt the new generation from the first notification
+    carrying it).
+  - Announcement wire v3 appends `u64 gen` (v2/legacy decode as gen 0;
+    same-build pairings always write v3; a NEW sender against an OLD
+    receiver also works — it decodes the v2 announcement as gen 0 and
+    degrades to the legacy protocol; an OLD sender against a NEW
+    receiver fails at v3 decode, documented — same-build deployment is
+    the standing assumption for the pair).
+  - Flush notifications carry `gen:seq:len` (the legacy 2-part form
+    decodes as gen 0). At the receiver: `epoch_decision(cur, notif)`
+  (pure, in net_transfer) — a NEWER generation RESETS the SeqTracker
+  (the new sender restarts at seq 1, which the old tracker would
+  otherwise drop as stale — this is the seq-reset coordination); an
+  OLDER generation is a dead sender's late in-flight UCX flush
+  completion — DROPPED, never re-applied (re-applying old pages would
+  corrupt the stream); the same epoch processes through the tracker
+  unchanged. Poll-side adoption (Shared/Tcp) fires on the granted cell
+  BEFORE the notification drain, so old-epoch notifications still
+  queued are dropped by the per-notif check.
+- **(2) THE ACK WORD (design-space item 2).** The word is now packed
+  `(gen << 32) | last_applied_in_epoch` — STRICTLY monotone
+  lexicographically (a newer epoch's zero point dominates EVERY word
+  of the old epoch; proven in verus-verified/src/net_transfer.rs
+  `ack_word_*`, mirrored inline + 2 new Kani harnesses
+  `epoch_decision_total_and_exclusive` /
+  `ack_word_packing_roundtrip_and_monotone`). Consequences:
+  - gen 0 IS the plain rounds-1..15 seq, so a legacy receiver's word
+    reads identically (the receiver side stays wire-compatible).
+  - A reconnecting sender (gen >= 2 — not the receiver's first grant)
+    WAITS for `(gen, 0)` before its FIRST flush: the receiver
+    publishes it the moment it adopts the new generation (one poll
+    cycle), and no word of the dead epoch can satisfy the packed
+    target — a stale pre-epoch ack can never license writing into a
+    slot the receiver has not consumed for the new epoch. Bounded by
+    TEMPURA_NIXL_RECONNECT_ACK_SECS (default 15, 0 disables — the
+    adversarial no-poller test shape).
+  - Flush >= 3 backpressure keeps its exact per-epoch meaning (the
+    packed target is per-generation).
+  - The receiver's `publish_ack` writes MONOTONE (read-compare-write
+    on its own DRAM word, LE-correct on both endiannesses) — the
+    reset's `(gen,0)` publication is what the reconnect wait reads.
+  - TORN SLOTS (a Write that died mid-transfer): a torn write does
+    not complete at UCX, so it never notifies — invisible until the
+    new epoch's flush 1/2 overwrite the slot; if it DID complete and
+    notify, the receiver's round-13 partial parse delivers the
+    pre-corruption events (the header frames first) and per-session
+    isolation fails only that session's waiter. The first two
+    flushes of a new epoch still write slots 0/1 without a
+    consumption wait (the fresh-epoch wait covers epoch adoption, not
+    old-slot consumption): an old-epoch flush that was notified but
+    not yet consumed when the reconnect races past can be
+    overwritten — the documented loss class, bounded by the
+    receiver's 5 ms poll cadence vs the reconnect latency (a full
+    prefill forward in the serving stack; per-session isolation
+    converts any tear into a clean per-request error).
+- **(3) RECOVERY SEMANTICS (deliberate, documented in the module
+  docs):** pages from the dead sender that never arrived — or that
+  were notified but not consumed when the new generation was granted
+  — are LOST. In the serving stack the failed handoff's HTTP trigger
+  has already errored end-to-end, so the CLIENT RETRY re-ships; the
+  decode role's receiver, assemblers and every OTHER waiter are
+  untouched. This is the honest recovery contract: reconnect restores
+  the CHANNEL, not the in-flight data.
+- **(4) THE SERVER SIDE (design-space item 3):** `pd_prefill` no
+  longer permanently poisons. A failed ship drops the sender and
+  records the reason; the NEXT handoff EAGERLY (re)connects a fresh
+  NixlSender BEFORE running the prefill forward (`NixlSender::
+  connect` extracted — resolve + gen learning, idempotent), which
+  preserves the round-13 fail-fast-before-compute property against a
+  down decode role (the resolve timeout errors the handoff in
+  seconds) while making recovery automatic. The decode role NEVER
+  restarts across prefill deaths. Round-13's restart instruction is
+  replaced by "verify the decode-role server is up" (the previous
+  failure is context in the error, not a dead-end).
+- **(5) GATES (fishtank pd-reconnect, the r16 battery — logs in
+  `r16/`):** workspace test GREEN; engine nixl 322/322 + the real-UCX
+  ignored battery 6/6 — including the THREE NEW reconnect tests
+  (each re-run 3× consecutively, stable): `nixl_reconnect_roundtrip`
+  (A ships 2 sessions, dies; B reconnects, ships 3 — all FIVE hydrate
+  in order, bit-exact, exercising the grant, the poll-side reset, B's
+  fresh-ack wait and the packed-ack backpressure across the epoch),
+  `nixl_reconnect_inflight_pages_dropped` (the adversarial epoch
+  change: the receiver is silent while A's flushes are notified;
+  after B resolves, A's unconsumed flushes are dropped and only B's
+  sessions hydrate — pinning that the reset never re-applies old
+  pages as new-epoch seqs), `nixl_reconnect_torn_slot` (A's last
+  flush is a torn stream posted with a real notification via a
+  test-only `diag_flush_raw` hook — deterministic after
+  channel-orchestrating that the tear lands in a consumed slot; the
+  receiver's poll errors, keeps A's earlier sessions, and B's re-ship
+  completes; a first-cut race found by this test: a tear landing in
+  an UNCONSUMED slot interleaves with the previous occupant's bytes
+  at the parse — realistic mid-Write death for a lagging consumer,
+  now tolerated by the test's router-equivalent reassembly);
+  server nixl 88/88; engine nixl-vram GREEN (CUDA prefixes, unit +
+  real ignored); run-verus GREEN **1410 verified / 0 errors** (1407 +
+  the three ack-word proofs; the first run caught the
+  epoch-dominance proof needing `applied <= 2^32` as a REQUIRES, not
+  a recommends — fixed); Kani ON FISHTANK ONLY (the rule): the two
+  new epoch/ack-word harnesses + the five r15zc codec/sizing
+  harnesses ALL VERIFICATION SUCCESSFUL (7/7; two cfg(kani)-only
+  compile fixes on the way — a u32/u64 compare and chained
+  comparison asserts, invisible to normal builds); 
+  `pd-network-equivalence.sh` and `pd-network-multiflush.sh` PASS;
+  `pd-server-equivalence.sh` PASS after a GATE FIX (see (6));
+  the NEW `scripts/pd-reconnect.sh` PASS — real kill -9 of the
+  prefill-role server between requests AND mid-request (the kill
+  landed mid-handoff: the request failed cleanly with the decode
+  role's error body, then recovery), decode role up throughout,
+  recovery completions text-identical to the monolithic server,
+  outage requests fail cleanly, 3 concurrent clients after recovery;
+  pd-quality gemma-3-1b 16 chunks — mono nll 14548.260667 (bits
+  40cc6a215d8c1ec1), ALL FOUR arms BIT-EXACT, 0 NaN; pd-quality
+  qwen3-0.6B 8 chunks — mono nll 6270.444003 (bits 40b87e71aa2b214d),
+  all four arms BIT-EXACT, 0 NaN — both EXACTLY the merged-tip
+  anchors.
+- **(6) FOUND ON THE WAY — a pre-existing gate failure at the base
+  (not this round's code): the pd-server-equivalence CHAT-STREAM arm
+  compared the PD stream's concatenated content against the
+  MONOLITHIC NON-STREAM content — a cross-shape comparison that
+  diverges on the trailing newline before `<end_of_turn>` (verified
+  side by side: BOTH servers' streams emit "Paris" then "\n"; both
+  non-streams yield "Paris"). It began failing with the 378901f sync
+  of main's qwen4-chat round and reproduces IDENTICALLY on the
+  orchestrator's pristine 1eaff53 gate logs (pd-zc-merge3/4) — the
+  reconnect battery caught it because the r15zc battery predated the
+  sync. The gate now fetches the monolithic chat STREAM and compares
+  like for like; all arms PASS at this round's tip. (Also noted: the
+  378901f merge base alone does not compile the server `nixl`
+  feature — a `ChunkDelta` initializer missed the
+  `reasoning_content` field; fixed by the orchestrator's 1eaff53,
+  which this branch is rebased onto.)
+- **(6) OPEN after this round:** multi-SENDER (still one LIVE sender
+  per receiver per epoch — the grant is per-resolution, so a second
+  concurrent sender would invalidate the first's epoch; per-sender
+  trackers + ack words if ever needed); the Dir exchange's gen grant
+  is a file RMW under the one-sender discipline (no cross-process
+  cell); mixed-version pairing is sender-side same-build only (an old
+  sender cannot decode the v3 announcement — documented, never
+  deployed mixed); the round-13 unattributable-corrupt-header edge
+  and paged-resident decode stand as before.
