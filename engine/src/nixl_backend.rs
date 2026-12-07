@@ -1680,6 +1680,77 @@ impl NixlSender {
         Ok(())
     }
 
+    /// Round 18 (bench-only shape): ship one page whose k and v halves
+    /// live CONTIGUOUSLY in one registered region (`kv` = [k | v], each
+    /// half `kv.len()/2` floats) — the flush records ONE payload
+    /// descriptor per page instead of two. Wire-identical to
+    /// [`Self::send_page_zc`] (the header words and payload byte order
+    /// are unchanged); this is the descriptor-count shape a k/v-
+    /// interleaved coalesced pool would produce, measured by
+    /// `nixl_bench --zc-mode fused` BEFORE any pool-layout change.
+    pub fn send_page_zc_fused(
+        &mut self,
+        id: crate::net_transfer::PageId,
+        valid_tokens: u32,
+        kv: &[f32],
+    ) -> Result<(), TransferError> {
+        let half = kv.len() / 2;
+        if kv.len() % 2 != 0 {
+            return Err(TransferError::Backend(
+                "fused page payload must be [k | v] with equal halves".into(),
+            ));
+        }
+        let zc = self
+            .zc
+            .as_mut()
+            .ok_or_else(|| TransferError::Backend("zero-copy path not armed".into()))?;
+        let o = zc.hdr.len();
+        zc.hdr.resize(o + crate::net_transfer::PAGE_HEAD_BYTES, 0);
+        crate::net_transfer::write_page_frame_head(
+            &mut zc.hdr[o..],
+            id,
+            valid_tokens,
+            half,
+            half,
+        );
+        zc.parts.push(ZcPart::Hdr {
+            len: crate::net_transfer::PAGE_HEAD_BYTES,
+        });
+        let kb = kv.len() * 4;
+        if kb > 0 {
+            zc.parts.push(ZcPart::Payload {
+                addr: kv.as_ptr() as usize,
+                len: kb,
+            });
+        }
+        zc.total += crate::net_transfer::PAGE_HEAD_BYTES + kb;
+        Ok(())
+    }
+
+    /// Round 18 (bench-only shape): ship an ENTIRE pre-framed stream
+    /// (already serialized page frames, exactly the bytes the staging
+    /// path would accumulate) from caller-REGISTERED memory as ONE
+    /// descriptor — the absolute transport ceiling of any zero-copy
+    /// restructuring, measured by `nixl_bench --zc-mode single`. The
+    /// delivered bytes are whatever `stream` holds; byte-identity to
+    /// the staging path is the caller's (the bench builds it with the
+    /// shared [`crate::net_transfer::write_page_frame`]).
+    pub fn send_prebuilt_stream_zc(&mut self, stream: &[u8]) -> Result<(), TransferError> {
+        if stream.is_empty() {
+            return Ok(());
+        }
+        let zc = self
+            .zc
+            .as_mut()
+            .ok_or_else(|| TransferError::Backend("zero-copy path not armed".into()))?;
+        zc.parts.push(ZcPart::Payload {
+            addr: stream.as_ptr() as usize,
+            len: stream.len(),
+        });
+        zc.total += stream.len();
+        Ok(())
+    }
+
     /// Resolve the receiver's announcement, load its remote metadata
     /// and learn the EPOCH GENERATION granted to this sender lifetime
     /// (round 16). Idempotent — the first [`Self::flush`] calls it
@@ -2658,6 +2729,131 @@ mod tests {
                 got.cache.v_data[layer], transfer.cache.v_data[layer],
                 "layer {layer} V must be bit-exact through the ZC multi-desc Write"
             );
+        }
+    }
+
+    /// Round 18: the new zero-copy descriptor-shape arms must deliver
+    /// the BYTE-IDENTICAL stream — `send_page_zc_fused` (one [k|v]
+    /// payload desc per page, the coalesced-pool shape) and
+    /// `send_prebuilt_stream_zc` (one desc for a whole pre-framed
+    /// stream, the ceiling arm). Same session, three arms, bit-exact
+    /// against the source transfer on the other side.
+    #[test]
+    #[ignore = "needs a local NIXL install: TEMPURA_NIXL_TESTS=1 NIXL_PREFIX=... NIXL_PLUGIN_DIR=... LD_LIBRARY_PATH=..."]
+    fn nixl_zc_shapes_roundtrip_bit_exact() {
+        if !nixl_enabled() {
+            return;
+        }
+        for (arm, ship) in [("fused", 0u8), ("single", 1u8)] {
+            let exchange = MdExchange::shared();
+            let receiver = NixlReceiver::new(format!("tempura_rx_zc{arm}").as_str(), &exchange)
+                .unwrap();
+            let mut sender = NixlSender::new(
+                format!("tempura_tx_zc{arm}").as_str(),
+                format!("tempura_rx_zc{arm}").as_str(),
+                &exchange,
+            )
+            .unwrap();
+            sender.enable_zc().unwrap();
+
+            let transfer = demo_transfer(usize::from(ship) + 3);
+            let block_size = 4;
+            sender
+                .send_header(&header_from_session(&transfer, block_size, 0))
+                .unwrap();
+            match ship {
+                // fused: one contiguous [k|v] pool per layer — the
+                // shape a k/v-interleaved coalesced pool produces
+                0 => {
+                    let stride = transfer.cache.num_kv_heads * transfer.cache.head_dim;
+                    let blocks = transfer.cache.seq_len.div_ceil(block_size);
+                    // per-layer [k_blk | v_blk] pools, flushed ONCE
+                    let mut pools: Vec<Vec<f32>> = Vec::new();
+                    for layer in 0..transfer.cache.num_layers {
+                        let k = &transfer.cache.k_data[layer];
+                        let v = &transfer.cache.v_data[layer];
+                        let mut pool: Vec<f32> = Vec::with_capacity(k.len() + v.len());
+                        let mut spans: Vec<(usize, usize, usize)> = Vec::new(); // (start, len_fl, valid_tokens)
+                        for b in 0..blocks {
+                            let s = b * block_size * stride;
+                            let e =
+                                ((b + 1) * block_size).min(transfer.cache.seq_len) * stride;
+                            let start = pool.len();
+                            pool.extend_from_slice(&k[s..e]);
+                            pool.extend_from_slice(&v[s..e]);
+                            spans.push((start, (e - s) * 2, (e - s) / stride));
+                        }
+                        sender
+                            .zc_register(pool.as_ptr() as usize, pool.len() * 4)
+                            .unwrap();
+                        for (b, &(start, len_fl, vt)) in spans.iter().enumerate() {
+                            sender
+                                .send_page_zc_fused(
+                                    crate::net_transfer::PageId {
+                                        layer: layer as u32,
+                                        block: b as u32,
+                                    },
+                                    vt as u32,
+                                    &pool[start..start + len_fl],
+                                )
+                                .unwrap();
+                        }
+                        pools.push(pool);
+                    }
+                    sender.flush().unwrap();
+                    sender.zc_deregister_all();
+                    drop(pools);
+                }
+                // single: the whole framed page stream prebuilt and
+                // registered, ONE desc
+                _ => {
+                    let mut stream: Vec<u8> = Vec::new();
+                    for p in crate::net_transfer::session_to_pages(&transfer, block_size) {
+                        let o = stream.len();
+                        stream.resize(
+                            o + crate::net_transfer::page_frame_len(p.k.len(), p.v.len()),
+                            0,
+                        );
+                        crate::net_transfer::write_page_frame(
+                            &mut stream[o..],
+                            p.id,
+                            p.valid_tokens,
+                            &p.k,
+                            &p.v,
+                        );
+                    }
+                    sender
+                        .zc_register(stream.as_ptr() as usize, stream.len())
+                        .unwrap();
+                    sender.send_prebuilt_stream_zc(&stream).unwrap();
+                    sender.flush().unwrap();
+                    sender.zc_deregister_all();
+                    drop(stream);
+                }
+            }
+
+            let mut rx = SessionReceiver::new(Box::new(receiver));
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                rx.step().unwrap();
+                if rx.state() == ReceiverState::Hydrated {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "hydration timed out");
+            }
+            let got = rx.into_session().unwrap();
+            assert_eq!(got.position, transfer.position);
+            assert_eq!(got.seed, transfer.seed);
+            for layer in 0..transfer.cache.num_layers {
+                assert_eq!(
+                    got.cache.k_data[layer], transfer.cache.k_data[layer],
+                    "arm {arm}: layer {layer} K must be bit-exact"
+                );
+                assert_eq!(
+                    got.cache.v_data[layer], transfer.cache.v_data[layer],
+                    "arm {arm}: layer {layer} V must be bit-exact"
+                );
+            }
         }
     }
 

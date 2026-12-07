@@ -164,8 +164,17 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     debug log; the desc storm does NOT collapse on loopback tcp/sm —
     2026-12-07, round 17: 8-KiB serving pages 0.14-0.66 GB/s vs
     2.1-3.0 staging; only the 512-MiB/128-KiB-page shape edges ahead,
-    3.77 vs 3.40 GB/s; next lever = the nixl stride-desc API over
-    contiguous pool memory, recorded in UPDATE 17),
+    3.77 vs 3.40 GB/s; ROUND 18 (2026-12-07, branch pd-stride) CLOSED
+    the stride-desc/coalesced-pool lever with source + measurement:
+    the pool is ALREADY one contiguous allocation per layer, nixl
+    1.5.2 expands non-dense stride runs to one backend desc per block
+    (the UCX plugin never sees stride geometry), the wire format's
+    interleaved 21-B heads bound any zero-copy layout at >=2
+    descs/page, and the measured best-case fused layout (2 descs/page,
+    `--zc-mode fused`) loses to staging at every shape on both stacks
+    while the one-desc ceiling (`--zc-mode single`) is only ~1.3x
+    staging — the staging accumulator stays the ship path, verdict in
+    UPDATE 18),
     loopback endpoint — always compiled; PAGED path (2026-12-04):
     `paged_to_pages`/`PagedPageAssembler`/`PagedSessionReceiver` ship a
     PagedKvCache session's logical blocks and hydrate them into a fresh
