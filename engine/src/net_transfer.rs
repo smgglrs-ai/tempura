@@ -2362,6 +2362,45 @@ mod kani_proofs {
         assert!(sb >= sa);
     }
 
+    /// Round 20: the state section's sizing arithmetic — valid shapes
+    /// always size, the state words are accounted from below (4 B/word +
+    /// the 4-B header word + the 21-B page frame), and adding state never
+    /// shrinks the stream. Pure integer math, the tractable class.
+    #[kani::proof]
+    fn stream_bytes_state_section_accounted_from_below() {
+        let kv_slots: usize = kani::any();
+        let kv_row: usize = kani::any();
+        let vocab: usize = kani::any();
+        let block_size: usize = kani::any();
+        let seq_len: usize = kani::any();
+        let state_words: usize = kani::any();
+        kani::assume(kv_slots >= 1 && kv_slots <= 4);
+        kani::assume(kv_row >= 1 && kv_row <= 8);
+        kani::assume(vocab <= 64);
+        kani::assume(block_size >= 1 && block_size <= 8);
+        kani::assume(seq_len <= 64);
+        kani::assume(state_words >= 1 && state_words <= 256);
+
+        let base = session_stream_bytes(seq_len, kv_slots, kv_row, vocab, block_size)
+            .expect("valid shape sizes");
+        let with_state = session_stream_bytes_with_state(
+            seq_len,
+            kv_slots,
+            kv_row,
+            vocab,
+            block_size,
+            state_words,
+        )
+        .expect("valid shape sizes with state");
+        // monotone in the state section
+        assert!(with_state >= base);
+        // the state words are fully accounted: 4 B per word + the
+        // header's trailing state word + the state page frame (21 B)
+        assert!(with_state >= base + 4 * state_words + 4 + 21);
+        // and the accounting is EXACT (no slack beyond the components)
+        assert!(with_state == base + 4 * state_words + 4 + 21);
+    }
+
     #[kani::proof]
     fn arena_bytes_honors_double_buffer_layout() {
         let slot_need: usize = kani::any();

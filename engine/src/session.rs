@@ -650,10 +650,15 @@ impl<'a> Cursor<'a> {
 /// overestimate only costs arena bytes, so every bound here is generous).
 /// `None` on overflow (callers fail loudly).
 pub fn extra_state_wire_words(config: &ModelConfig) -> Option<usize> {
+    let has_qwen4 = config.qwen4.is_some();
+    let n_dn = config.num_deltanet_layers();
+    if !has_qwen4 && n_dn == 0 {
+        // no session of this model ever ships a state page
+        return Some(0);
+    }
     let mut words = 2usize; // version + flags
     if let Some(q) = &config.qwen4 {
-        let n_attn = config
-            .layer_kinds
+        let n_attn = config            .layer_kinds
             .as_ref()
             .map(|k| {
                 k.iter()
@@ -853,7 +858,7 @@ mod tests {
         // config can actually hold at max_seq_len (generous bounds — an
         // overestimate only costs arena bytes)
         let cfg = ModelConfig::tiny_test();
-        assert_eq!(extra_state_wire_words(&cfg), Some(2), "plain model: header words only");
+        assert_eq!(extra_state_wire_words(&cfg), Some(0), "plain model: no state page");
         // qwen4 tiny config: derive from model.rs's shape
         let mut cfg = ModelConfig::tiny_test();
         cfg.layer_kinds = Some(vec![
