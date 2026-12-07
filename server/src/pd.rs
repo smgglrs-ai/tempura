@@ -59,8 +59,8 @@ use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use tempura_engine::model::argmax;
 use tempura_engine::net_transfer::{
-    header_from_session, send_transfer_pages, Arrived, MultiSessionAssembler, PagedPageAssembler,
-    TransferEndpoint, TransferError,
+    header_from_paged, header_from_session, paged_to_pages, send_transfer_pages, Arrived,
+    MultiSessionAssembler, PagedPageAssembler, PagedSession, TransferEndpoint, TransferError,
 };
 use tempura_engine::nixl_backend::{MdExchange, NixlReceiver, NixlSender};
 use tempura_engine::session::{InferenceSession, SessionTransfer};
@@ -119,7 +119,7 @@ pub struct PdCoordinator {
     pub next_session_id: AtomicU64,
     /// decode role: per-session hydration waiters, bounded by
     /// PD_MAX_SESSIONS. The hydrator thread resolves or fails each entry.
-    pub waiters: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<SessionTransfer, String>>>>,
+    pub waiters: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<PagedSession, String>>>>,
     /// decode role: set once the hydrator thread's NIXL receiver is up;
     /// requests on a decode role whose hydrator failed to start (e.g. the
     /// sidecar port is taken) fail fast instead of waiting out the
@@ -216,10 +216,10 @@ fn paged_total_pages(config: &tempura_engine::ModelConfig) -> usize {
 /// per-session PAGED assemblers (each landing block hydrates straight into
 /// a fresh PagedKvCache — the block table is the absorption point), and
 /// resolves the waiting request when a session hydrates. The hydrated
-/// PagedSession is materialized to the contiguous SessionTransfer the CPU
-/// decode worker consumes (v1 shape; paged-resident decode is the recorded
-/// follow-up). Runs on a plain thread (poll is synchronous — never on the
-/// async runtime).
+/// PagedSession is delivered AS-IS: decode consumes the paged pool
+/// directly (round 16, branch pd-paged-decode — no contiguous
+/// materialization). Runs on a plain thread (NixlReceiver::new blocks in
+/// accept and poll is synchronous — never on the async runtime).
 ///
 /// Round 13: transfer errors are ISOLATED per session — a corrupt flush
 /// or a rejected page fails only the session it belongs to while the
@@ -391,13 +391,7 @@ impl HydratorRouter {
         });
         match res {
             Ok(Some(sid)) => match multi.take_session(sid) {
-                Some(asm) => deliver(
-                    pd,
-                    sid,
-                    asm.into_paged()
-                        .map(|s| s.into_transfer())
-                        .map_err(|e| e.to_string()),
-                ),
+                Some(asm) => deliver(pd, sid, asm.into_paged().map_err(|e| e.to_string())),
                 None => {
                     eprintln!("[pd] hydrator: session {sid} vanished before take")
                 }
@@ -482,7 +476,7 @@ impl HydratorRouter {
     }
 }
 
-fn deliver(pd: &Arc<PdCoordinator>, sid: u64, assembled: Result<SessionTransfer, String>) {
+fn deliver(pd: &Arc<PdCoordinator>, sid: u64, assembled: Result<PagedSession, String>) {
     let waiter = pd.waiters.lock().unwrap().remove(&sid);
     match waiter {
         Some(tx) => {
@@ -645,7 +639,7 @@ async fn hydrate_session(
     pd: &Arc<PdCoordinator>,
     token_ids: Vec<u32>,
     seed: u64,
-) -> Result<SessionTransfer, (StatusCode, String)> {
+) -> Result<PagedSession, (StatusCode, String)> {
     if !pd.hydrator_alive.load(Ordering::Relaxed) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -804,13 +798,13 @@ pub async fn completions_pd(
     let seed = req.seed.unwrap_or(42);
     let max_tokens = req.max_tokens as usize;
 
-    let transfer = hydrate_session(pd, token_ids.clone(), seed).await?;
+    let paged = hydrate_session(pd, token_ids.clone(), seed).await?;
 
     if req.stream {
         let response = stream_decode_sse(
             Arc::clone(&pd.model),
             pd.config.clone(),
-            transfer,
+            paged,
             max_tokens,
             params,
             eos_token,
@@ -827,7 +821,7 @@ pub async fn completions_pd(
     let model = Arc::clone(&pd.model);
     let config = pd.config.clone();
     let generated = tokio::task::spawn_blocking(move || {
-        decode_from_transfer(&model, &config, transfer, max_tokens, &params, eos_token)
+        decode_from_paged(&model, &config, paged, max_tokens, &params, eos_token)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?;
@@ -872,7 +866,7 @@ enum StreamChunkShape {
 async fn stream_decode_sse(
     model: Arc<CpuModel>,
     config: tempura_engine::ModelConfig,
-    transfer: SessionTransfer,
+    paged: PagedSession,
     max_tokens: usize,
     params: SamplingParams,
     eos_token: Option<u32>,
@@ -890,10 +884,10 @@ async fn stream_decode_sse(
         tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(16);
 
     tokio::task::spawn_blocking(move || {
-        decode_from_transfer_sink(
+        decode_from_paged_sink(
             &model,
             &config,
-            transfer,
+            paged,
             max_tokens,
             &params,
             eos_token,
@@ -1072,13 +1066,13 @@ pub async fn chat_completions_pd(
     let seed = req.seed.unwrap_or(42);
     let max_tokens = req.max_tokens as usize;
 
-    let transfer = hydrate_session(pd, token_ids.clone(), seed).await?;
+    let paged = hydrate_session(pd, token_ids.clone(), seed).await?;
 
     if req.stream {
         return Ok(stream_decode_sse(
             Arc::clone(&pd.model),
             pd.config.clone(),
-            transfer,
+            paged,
             max_tokens,
             params,
             eos_token,
@@ -1094,7 +1088,7 @@ pub async fn chat_completions_pd(
     let model = Arc::clone(&pd.model);
     let config = pd.config.clone();
     let generated = tokio::task::spawn_blocking(move || {
-        decode_from_transfer(&model, &config, transfer, max_tokens, &params, eos_token)
+        decode_from_paged(&model, &config, paged, max_tokens, &params, eos_token)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")))?;
@@ -1135,23 +1129,20 @@ pub async fn chat_completions_pd(
     .into_response())
 }
 
-/// Decode from a hydrated transfer, replicating `TransformerModel::generate`
+/// Decode from a hydrated session, replicating `TransformerModel::generate`
 /// after the prefill forward (greedy: argmax, matching generate's greedy
 /// tail; sampled: the sampler chain over the transfer's rng). `on_token`
 /// fires per EMITTED token (the eos break happens before emission, same
 /// as generate).
-pub fn decode_from_transfer_sink(
+pub fn decode_with_session(
     model: &CpuModel,
-    config: &tempura_engine::ModelConfig,
-    transfer: SessionTransfer,
+    mut session: InferenceSession,
+    last_logits: Vec<f32>,
     max_new_tokens: usize,
     params: &SamplingParams,
     eos_token: Option<u32>,
     on_token: &mut dyn FnMut(u32),
 ) -> Vec<u32> {
-    let last_logits = transfer.last_logits.clone();
-    let mut session = InferenceSession::from_transfer(transfer, config, TraceLevel::Off);
-
     let greedy = params.temperature == 0.0
         && params.presence_penalty == 0.0
         && params.frequency_penalty == 0.0;
@@ -1203,6 +1194,77 @@ pub fn decode_from_transfer_sink(
         on_token(token);
     }
     generated
+}
+
+/// Paged-resident decode (branch pd-paged-decode): the hydrated
+/// PagedSession becomes the session's KV store DIRECTLY — the quantized
+/// forward's paged arm consumes the pool and NO contiguous
+/// materialization (into_transfer) ever runs.
+pub fn decode_from_paged_sink(
+    model: &CpuModel,
+    config: &tempura_engine::ModelConfig,
+    paged: PagedSession,
+    max_new_tokens: usize,
+    params: &SamplingParams,
+    eos_token: Option<u32>,
+    on_token: &mut dyn FnMut(u32),
+) -> Vec<u32> {
+    let last_logits = paged.last_logits.clone();
+    let session = InferenceSession::from_paged_session(paged, config, TraceLevel::Off);
+    decode_with_session(
+        model,
+        session,
+        last_logits,
+        max_new_tokens,
+        params,
+        eos_token,
+        on_token,
+    )
+}
+
+/// Contiguous decode from a hydrated transfer (the loopback/assembler
+/// arms and the unit tests; the production paged arms use
+/// [`decode_from_paged_sink`]).
+pub fn decode_from_transfer_sink(
+    model: &CpuModel,
+    config: &tempura_engine::ModelConfig,
+    transfer: SessionTransfer,
+    max_new_tokens: usize,
+    params: &SamplingParams,
+    eos_token: Option<u32>,
+    on_token: &mut dyn FnMut(u32),
+) -> Vec<u32> {
+    let last_logits = transfer.last_logits.clone();
+    let session = InferenceSession::from_transfer(transfer, config, TraceLevel::Off);
+    decode_with_session(
+        model,
+        session,
+        last_logits,
+        max_new_tokens,
+        params,
+        eos_token,
+        on_token,
+    )
+}
+
+/// Non-streaming convenience wrapper over [`decode_from_paged_sink`].
+pub fn decode_from_paged(
+    model: &CpuModel,
+    config: &tempura_engine::ModelConfig,
+    paged: PagedSession,
+    max_new_tokens: usize,
+    params: &SamplingParams,
+    eos_token: Option<u32>,
+) -> Vec<u32> {
+    decode_from_paged_sink(
+        model,
+        config,
+        paged,
+        max_new_tokens,
+        params,
+        eos_token,
+        &mut |_| {},
+    )
 }
 
 /// Non-streaming convenience wrapper over [`decode_from_transfer_sink`].
