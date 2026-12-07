@@ -1,3 +1,115 @@
+**STATUS 2026-12-07e (branch `qwen4fin`: THE SERVER-SIDE DECODE WALL
+CLOSED — tg64 52 -> 90-93 / tg128 57 -> 90-94 tok/s (1.75x) on a quiet
+box. Two levers, both landed: (1) the GREEDY-ARGMAX ON-DEVICE route for
+qwen4 pure-greedy sessions (the recorded lever — the graph replay's
+lm_head output through the Lean-verified greedy-argmax kernel, 4 bytes
+downloaded, the 3.3 ms host sample+emit and the 152k-float logits row
+GONE); (2) the "~5 ms tick/SSE/HTTP overhead" DECOMPOSED AND REFUTED —
+it was never per-token: the client's inter-arrival p50 is 10.54 ms
+(engine-faithful; relay recv+decode ~10 µs, engine tick ~0 between
+steps); the mean was inflated by a deterministic ~345 ms stall at token
+~4 = the decode-graph CAPTURE, of which ~320 ms was the fixed
+pre-capture drain sleeps — replaced by a PRECISE drain (the local
+cuda-oxide patch's completion::quiesce), capture now ~25 ms. ppl gate
+PASS 6.1428 = 1.0152x llama, 0 NaN; engine 334/334; the greedy route
+bit-pinned by the tiny-config engine test (token == argmax(eager
+logits) EXACTLY, every step).)**
+
+- (1) WHAT LANDED (engine + server, commits 7c93ca4 + a54cb66):
+  - **The greedy route** (`Q4StepOut { Logits, Token }` threading a
+    `greedy` flag through `forward_qwen4_res_graph`/`q4_graph_replay`):
+    the replay launches `greedy_argmax` (the oxide-argmax /
+    hand-written-PTX kernel the standard family's decode graph uses)
+    on the device `logits_buf` and downloads 8 bytes — the same
+    memset+launch+read shape as `forward_greedy`. The kernel's
+    tie-breaking matches Rust `max_by` (last max wins), so the token
+    is EXACTLY argmax(logits). `forward_qwen4_on_gpu_greedy`
+    (qwen4.rs) is the entry: graph-greedy, with the eager resident
+    forward + host argmax fallback for warm-up/capture-refusal steps
+    (the same fallback shape `forward_qwen4_on_gpu` takes — every arm
+    produces the identical token). New `InferenceModel::
+    forward_with_kv_greedy` (default None = the logits path) +
+    CutileInferenceWrapper qwen4 impl. The engine tick: pure-greedy
+    sessions (`SamplingParams::is_greedy` — temp 0, no penalties, the
+    argmax-invariant class documented on the trait) call
+    `emit_token` directly; sampled sessions keep the fused top-k-heap
+    CPU sampler + the logits download. Bisects:
+    TEMPURA_NO_Q4_GREEDY_GPU=1 (the greedy route),
+    TEMPURA_NO_Q4_GPU=1 (the whole GPU forward) — unchanged.
+  - **The precise retirement drain** (cuda-oxide local patch v3 +
+    the engine capture path): the qwen4 capture's fixed
+    `sleep(300ms) + sleep(20ms)` (belts-and-suspenders from the
+    crashhunt round — "a wait long enough for the thread to work
+    through the queue") replaced by `cuda_core::completion::quiesce(
+    300ms cap)`: an IN_FLIGHT atomic counter over the deferred
+    cleanups (increment at enqueue, decrement by the worker after
+    each item settles), waited to zero AFTER a stream sync (post-sync
+    every event-gated item is ready; typically drains in ~1-3 ms).
+    Order-INDEPENDENT by construction — the worker's swap_remove
+    reorders the pending Vec, so a FIFO sentinel would NOT be sound.
+    `scripts/cuda-oxide-capture-tolerance.patch` regenerated as the
+    full v2+v3 diff (applied to both hosts' checkouts). The capture
+    stall: ~345 ms -> ~25 ms (1 segment, 1 attempt, every session —
+    14/14 captures clean in the concurrency smoke).
+- (2) THE MEASUREMENTS (fishtank, QUIET box — load avg ~0.5, one
+  server at a time; the 12-07d numbers were under load-33, so the
+  A/B is same-box same-binary env-only):
+  - **tg (chat arm, thinking off, greedy, 3 runs)**:
+    | arm | tg64 | tg128 |
+    |----|------|-------|
+    | greedy OFF (TEMPURA_NO_Q4_GREEDY_GPU=1) | 51.3-52.5 | 56.0-59.1 |
+    | greedy ON + quiesce (this round) | **89.6-92.9** | **89.8-93.7** |
+    Per-token: forward+argmax 11.05 ms (was forward 11.1 + sample 3.3);
+    the engine emits at a steady 10.62 ms/token — the client's p50
+    inter-arrival MATCHES it (10.54 ms); ~92 tok/s is the forward
+    wall, the server-side overhead is now ~0.4 ms/token. The round's
+    65+ target is exceeded (90+).
+  - **The "overhead" refutation (the attribution data)**: client
+    inter-arrival p50 10.54 / mean 13.57 ms — the mean was the
+    amortized capture stall (345 ms / 128 tokens = 2.7 ms/token
+    alone), NOT per-token tick/SSE cost. Instrumented
+    (TEMPURA_ENGINE_DEBUG_TICKS, kept): engine emit_at micros show a
+    constant 10.62 ms period; the relay's recv-to-decode is ~10 µs;
+    emit->relay-recv 32-40 µs. Remaining gaps: 19-25 ms at tokens 0/4
+    (3 eager warm-up steps + the ~25 ms capture) — structural
+    (per-session, amortizes over long generations).
+  - **ppl gate (4x8-chunk, offsets 0/8/16/24)**: per-arm nll
+    1.9770 / 2.1889 / 1.5163 / 1.5789 (arms 1/2/4 EXACTLY the
+    12-07d recorded values; arm 3 off 1.5e-3 = the near-tie class) ->
+    pooled ppl **6.1428 = 1.0152x llama 6.0506** (recorded 1.0154x),
+    0 NaN all arms.
+  - **Bit-identity**: the tiny-config engine test's arm C — the
+    greedy route's token == argmax(eager logits) at EVERY step
+    (argmax is exact; any divergence is a routing bug) + the graph
+    replays. On the REAL 35B: cross-server text diffing CANNOT pin
+    greedy-vs-host — the server generation is nondeterministic across
+    requests on ANY tree (verified: the pre-change binary e62f3d9
+    self-diverges the same way — "modus tollens"/"modus ponens"
+    near-tie flips; the recorded "pool state at capture differs with
+    free timing" class). The engine-level exactness is the pin.
+  - **Smokes**: chat nonstream ("Here are three colors: 1. Red 2.
+    Blue 3. Green", finish stop), chat STREAMING (content deltas,
+    coherent), completions raw (" Paris. The capital of France is
+    not London. ..." — the recorded output), 4 CONCURRENT greedy
+    chat sessions all coherent (14 graph captures, all 1-segment).
+  - **Suites**: engine 334/334 (--features cutile,oxide-gemv
+    --release) at commit 1 AND at the final tip. kernels unchanged
+    (no kernels/ code touched).
+- (3) HONEST NOTES: (a) the tg numbers are QUIET-BOX — the 12-07d
+  table's 48-58 was under a load-33 box; the same-binary A/B (greedy
+  OFF 51-59 on the quiet box) is the honest before; (b) the pp arms
+  are untouched this round (prefill path unchanged); (c) the near-tie
+  server nondeterminism (pre-existing, both trees) is now RECORDED
+  with evidence — the ppl arms' 6-7e-4 class and the server's
+  same-prompt flips are the same phenomenon; a determinism round
+  (pool-state seeding at capture) is the recorded follow-up;
+  (d) the greedy route is qwen4-only — the standard family already
+  had it; hybrid/MLA/gemma4 configs return None (unchanged paths);
+  (e) the relay instrumentation ([relay-timing] with micros
+  timestamps) is env-gated and stays (the next attribution round
+  starts from it).
+
+
 **STATUS 2026-12-07d (branch `qwen4fin`: THE QWEN4 DECODE GRAPH
 UNSEGMENTED — the device QSA selection (the exact top-k oracle as one
 warp of hand-written PTX + the pooled-key builder) and the device PLE

@@ -828,6 +828,37 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   0 NaN, AND the SINGLE-PROCESS 32-chunk run is clean (the recorded
   per-process VRAM OOM at chunk 12 does not reproduce on this tree —
   attribution unproven). See docs/status 2026-12-07d.
+- 2026-12-07 (branch qwen4fin, round 2): **THE SERVER-SIDE DECODE
+  WALL CLOSED — tg64 52 -> 90-93 / tg128 57 -> 90-94 tok/s (1.75x,
+  quiet box)**. Two levers: (a) the GREEDY-ARGMAX ON-DEVICE ROUTE for
+  qwen4 pure-greedy sessions — the graph replay's lm_head output
+  through the Lean-verified greedy-argmax kernel (4-byte download,
+  the 3.3 ms host sample+emit + the 152k-float logits row GONE;
+  `Q4StepOut{Logits,Token}` threads a greedy flag through
+  forward_qwen4_res_graph/q4_graph_replay;
+  `forward_qwen4_on_gpu_greedy` with the eager+host-argmax fallback;
+  `InferenceModel::forward_with_kv_greedy`; sampled sessions keep
+  the logits+top-k-heap path; TEMPURA_NO_Q4_GREEDY_GPU=1 bisects;
+  bit-pinned: the tiny-config engine test's greedy token ==
+  argmax(eager logits) EXACTLY every step); (b) the "~5 ms
+  tick/SSE/HTTP overhead" REFUTED by attribution — client
+  inter-arrival p50 is 10.54 ms (engine-faithful; relay ~10 µs,
+  engine tick ~0); the mean was a deterministic ~345 ms CAPTURE
+  stall at token ~4, ~320 ms of it the fixed pre-capture drain
+  sleeps — replaced by cuda-oxide local patch v3's
+  `completion::quiesce` (an IN_FLIGHT counter waited to zero
+  post-sync; order-independent — the worker's swap_remove breaks
+  FIFO), capture now ~25 ms; scripts/cuda-oxide-capture-tolerance.patch
+  regenerated as the full v2+v3 diff (RE-APPLY to any fresh
+  cuda-oxide checkout). ppl gate PASS 6.1428 = 1.0152x llama 0 NaN
+  (arms 1/2/4 exactly the recorded values); engine 334/334; smokes
+  (chat stream+nonstream, completions, 4 concurrent greedy sessions)
+  green. Recorded: the server's near-tie nondeterminism (same-prompt
+  flips across requests) is PRE-EXISTING (the pre-change binary
+  self-diverges identically — the ppl arms' free-timing class);
+  ~92 tok/s is now the 10.6 ms forward wall itself (the next lever
+  is graph-side again: the replay's stage-download/host-mirror tail).
+  See docs/status 2026-12-07e.
 - 2026-12-07 (branch qwen4-graph): **THE m=1 DECODE CUDA GRAPH**
   (forward_qwen4_res_graph, the mla-graph template SEGMENTED around
   the in-step host work: the PLE bridge + every QSA layer's top-k
