@@ -117,6 +117,48 @@ pub mod kernels {
         out.store(acc * broadcast_scalar(inv_sqrt_idx, shape![1]));
     }
 
+    /// The pooled-indexer-key builder for ONE pool (the device twin of
+    /// `qwen4.rs::qsa_pool_rows` for a single row): mean of the kpool
+    /// member RAW indexer-k rows (the row0 base is DEVICE-READ from
+    /// `meta[2]` -- a non-completing step points it at row 0 and the
+    /// output goes to the throwaway pooled row), then RMSNorm with the
+    /// indexer_k_norm gamma. Grid: 1.
+    #[cutile::entry()]
+    pub fn qsa_pool_mean_norm<const IDX: i32>(
+        out: &mut Tensor<f32, { [IDX] }>,
+        idx_raw: &Tensor<f32, { [-1] }>,
+        w: &Tensor<f32, { [-1] }>,
+        meta: &Tensor<i32, { [-1] }>,
+        kpool: i32,
+        inv_idx: f32,
+        eps: f32,
+    ) {
+        let row0_t: Tile<i32, { [1] }> = meta.partition(shape![1]).load([2]);
+        let row0: i32 = tile_to_scalar(row0_t.reshape(shape![]));
+        let part = idx_raw.partition(shape![IDX]);
+        let mut acc: Tile<f32, { [IDX] }> = constant(0.0_f32, shape![IDX]);
+        let mut kk: i32 = 0;
+        while kk < kpool {
+            let row: Tile<f32, { [IDX] }> = part.load([row0 + kk]);
+            acc = acc + row;
+            kk = kk + 1;
+        }
+        // the CPU reference's /= kpool (true division)
+        let kpool_t: Tile<f32, { [IDX] }> = broadcast_scalar(kpool as f32, shape![IDX]);
+        let mean: Tile<f32, { [IDX] }> = true_div(acc, kpool_t);
+        // RMSNorm (the hc_norm formula)
+        let sq: Tile<f32, { [IDX] }> = mean * mean;
+        let sum: Tile<f32, { [] }> = reduce_sum(sq, 0i32);
+        let sum_tile: Tile<f32, { [1] }> = sum.reshape(shape![1]);
+        let mean_eps =
+            sum_tile * broadcast_scalar(inv_idx, shape![1]) + broadcast_scalar(eps, shape![1]);
+        let scale_tile: Tile<f32, { [1] }> = rsqrt(mean_eps, ftz::Disabled);
+        let s_broad: Tile<f32, { [IDX] }> =
+            broadcast_scalar(tile_to_scalar(reduce_sum(scale_tile, 0i32)), shape![IDX]);
+        let w_t: Tile<f32, { [IDX] }> = w.partition(shape![IDX]).load([0]);
+        out.store(mean * s_broad * w_t);
+    }
+
     /// Selected-cells gather attention, SPLIT over cells (flash-decoding,
     /// the cutile_flash_attn_heads_paged_mla_split pattern): grid
     /// n_heads*splits, program (h, s) covers cells
@@ -413,6 +455,42 @@ impl CutileQsa {
         Ok(Arc::new(out_p.unpartition()))
     }
 
+    /// [`Self::imrope`] writing into a caller-owned persistent cell
+    /// (no pool take/ret -- the CUDA-graph path's pooled-key builder
+    /// scratch). `out` must hold n_heads*head_dim elements.
+    pub fn imrope_into(
+        &self,
+        stream: &Arc<Stream>,
+        src: &Arc<Tensor<f32>>,
+        table: &Arc<Tensor<f32>>,
+        out: &Arc<Tensor<f32>>,
+        n_heads: usize,
+        head_dim: usize,
+        pairs: usize,
+    ) -> Result<()> {
+        let n = n_heads * head_dim;
+        if src.size() < n || table.size() < 2 * pairs || out.size() < n {
+            return Err(KernelError::DimensionMismatch { expected: n, got: src.size() });
+        }
+        assert!(
+            head_dim % pairs == 0 && (head_dim / pairs) >= 2,
+            "qsa_imrope_into: head_dim {head_dim} not divisible by pairs {pairs}"
+        );
+        let srcf: Arc<Tensor<f32>> = src.reshape(&[n]).map_err(err)?.into();
+        let outf: Arc<Tensor<f32>> = out.reshape(&[n]).map_err(err)?.into();
+        unsafe {
+            kernels::qsa_imrope(
+                outf.partition([pairs]),
+                srcf.clone(),
+                table.clone(),
+            )
+            .generics(vec![head_dim.to_string(), pairs.to_string()])
+            .async_on(stream)
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+
     /// MQA indexer pool scores over the visible pools. `q_idx`
     /// [n_idx_h*idx_dim] (normed + roped), `pooled` the device pool
     /// (>= n_visible*idx_dim; only the first n_visible rows are read).
@@ -464,6 +542,93 @@ impl CutileQsa {
         };
         let parent: Arc<Tensor<f32>> = Arc::new(out_p.unpartition());
         Ok(parent)
+    }
+
+    /// [`Self::pool_scores`] with an EXPLICIT grid capacity (the
+    /// session pool's pooled_cap): the CUDA-graph-captured launch bakes
+    /// the grid, so it must be the buffer capacity, not the growing
+    /// n_visible prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pool_scores_cap(
+        &self,
+        stream: &Arc<Stream>,
+        q_idx: &Arc<Tensor<f32>>,
+        pooled: &Arc<Tensor<f32>>,
+        cap: usize,
+        n_idx_h: usize,
+        idx_dim: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        if cap == 0
+            || cap > crate::qsa_topk_ptx::MAX_POOLS
+            || q_idx.size() < n_idx_h * idx_dim
+            || pooled.size() < cap * idx_dim
+        {
+            return Err(KernelError::DimensionMismatch {
+                expected: cap * idx_dim,
+                got: pooled.size(),
+            });
+        }
+        let buf = self.take_buf(stream, cap)?;
+        let (out_p, _, _, _, _) = unsafe {
+            kernels::qsa_pool_scores(
+                buf.partition([1]),
+                q_idx.clone(),
+                pooled.clone(),
+                n_idx_h as i32,
+                1.0 / (idx_dim as f32).sqrt(),
+            )
+            .generics(vec![idx_dim.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        let parent: Arc<Tensor<f32>> = Arc::new(out_p.unpartition());
+        Ok(parent)
+    }
+
+    /// The pooled-key builder for one pool (see `qsa_pool_mean_norm`):
+    /// mean + RMSNorm of the kpool raw rows starting at the DEVICE-READ
+    /// meta[2] row, into `out` [idx_dim] (a persistent cell). Async,
+    /// no allocs -- CUDA-graph capture-legal.
+    pub fn pool_mean_norm(
+        &self,
+        stream: &Arc<Stream>,
+        idx_raw: &Arc<Tensor<f32>>,
+        w: &Arc<Tensor<f32>>,
+        meta: &Arc<Tensor<i32>>,
+        out: &Arc<Tensor<f32>>,
+        kpool: usize,
+        idx_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if idx_raw.size() < kpool * idx_dim
+            || w.size() < idx_dim
+            || meta.size() < 3
+            || out.size() < idx_dim
+        {
+            return Err(KernelError::DimensionMismatch {
+                expected: idx_dim,
+                got: out.size(),
+            });
+        }
+        let outf: Arc<Tensor<f32>> = out.reshape(&[idx_dim]).map_err(err)?.into();
+        let idxr: Arc<Tensor<f32>> = idx_raw.reshape(&[idx_raw.size()]).map_err(err)?.into();
+        let wf: Arc<Tensor<f32>> = w.reshape(&[idx_dim]).map_err(err)?.into();
+        let metaf: Arc<Tensor<i32>> = meta.reshape(&[meta.size()]).map_err(err)?.into();
+        unsafe {
+            kernels::qsa_pool_mean_norm(
+                outf.partition([idx_dim]),
+                idxr,
+                wf,
+                metaf,
+                kpool as i32,
+                1.0 / idx_dim as f32,
+                eps,
+            )
+            .generics(vec![idx_dim.to_string()])
+            .async_on(stream)
+            .map_err(err)?;
+        }
+        Ok(())
     }
 
     /// An owned exact-length alias view of the first `n` elements (the
@@ -1130,5 +1295,104 @@ mod tests {
         let _ = stream.synchronize();
         let wall_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
         eprintln!("[qsa-probe] gather_attn(700 cells) host {:.1}us wall {:.1}us/call", host_us, wall_us);
+    }
+}
+
+#[cfg(test)]
+mod ple_pool_tests {
+    use super::*;
+    use cutile::prelude::ToHostVec;
+
+    fn dev_stream() -> (Arc<cuda_core::Device>, Arc<Stream>) {
+        let device = Arc::new(cuda_core::Device::new(0).expect("cuda device"));
+        let stream = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream");
+        (device, stream)
+    }
+
+    fn up(stream: &Arc<Stream>, v: &[f32]) -> Arc<Tensor<f32>> {
+        api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+            .into()
+    }
+
+    fn up_i32(stream: &Arc<Stream>, v: &[i32]) -> Arc<Tensor<i32>> {
+        api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+            .sync_on(stream)
+            .map_err(|e| e.to_string())
+            .unwrap()
+            .into()
+    }
+
+    fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let x = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(seed);
+                ((x >> 33) % 2001) as i32 as f32 / 91.0 - 10.0
+            })
+            .collect()
+    }
+
+    /// The pooled-key builder vs the CPU reference (qwen4.rs
+    /// qsa_pool_rows for one pool): the mean of the kpool raw rows,
+    /// /= kpool, RMSNorm with the indexer_k_norm gamma.
+    #[test]
+    fn qsa_pool_mean_norm_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (idx_dim, kpool, n_rows) = (128usize, 4usize, 16usize);
+        let raw = rand_vec(n_rows * idx_dim, 41);
+        let w = rand_vec(idx_dim, 42);
+        let eps = 1e-5f32;
+        let q = CutileQsa::new();
+        for row0 in [0usize, 3, 12] {
+            // CPU reference
+            let mut row = vec![0.0f32; idx_dim];
+            for kk in 0..kpool {
+                let src = (row0 + kk) * idx_dim;
+                for i in 0..idx_dim {
+                    row[i] += raw[src + i];
+                }
+            }
+            for v in row.iter_mut() {
+                *v /= kpool as f32;
+            }
+            let mut sum_sq = 0.0f32;
+            for i in 0..idx_dim {
+                sum_sq += row[i] * row[i];
+            }
+            let inv = 1.0 / ((sum_sq / idx_dim as f32 + eps).sqrt());
+            for i in 0..idx_dim {
+                row[i] = row[i] * inv * w[i];
+            }
+            let out = up(&stream, &vec![0.0f32; idx_dim]);
+            let meta = up_i32(&stream, &[0, 0, row0 as i32, 0]);
+            q.pool_mean_norm(
+                &stream,
+                &up(&stream, &raw),
+                &up(&stream, &w),
+                &meta,
+                &out,
+                kpool,
+                idx_dim,
+                eps,
+            )
+            .unwrap();
+            let got = out
+                .to_host_vec()
+                .sync_on(&stream)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            let max = got
+                .iter()
+                .zip(&row)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max <= 1e-5, "pool_mean_norm (row0={row0}) max diff {max:.3e}");
+        }
     }
 }

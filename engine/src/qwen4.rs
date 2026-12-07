@@ -893,6 +893,7 @@ pub fn forward_qwen4_on_gpu(
     // CPU DeltaNet state -- flush the device copy first when it ran
     // ahead (the decode steps owned it).
     gpu.q4_flush_session_gdn(session);
+    gpu.q4_flush_session_ple(session);
     forward_qwen4_exec(
         &Q4Exec {
             gpu: Some(gpu),

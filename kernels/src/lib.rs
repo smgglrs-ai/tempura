@@ -74,6 +74,8 @@ pub mod cutile_rope;
 pub mod cutile_qwen4;
 #[cfg(feature = "cutile")]
 pub mod cutile_qsa;
+#[cfg(feature = "cutile")]
+pub mod qsa_topk_ptx;
 
 /// Set while the qwen4 m=1 decode CUDA graph capture pass records:
 /// pool misses (synced allocs) are capture-illegal -- the take_buf

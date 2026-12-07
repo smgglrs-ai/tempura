@@ -47,6 +47,12 @@ pub struct InferenceSession {
     /// pools (a host-bridged prefill ran) -- the next resident decode
     /// re-uploads the delta.
     pub q4_qsa_dev_stale: bool,
+    /// Qwen4: per-session device PLE conv history (the ping-pong pair).
+    #[cfg(feature = "cutile")]
+    pub q4_ple_dev: Option<crate::cutile_gpu_forward::Qwen4SessionPle>,
+    /// True = the CPU ple_hist is authoritative (a host-bridged forward
+    /// advanced it) -- the next resident decode re-uploads.
+    pub q4_ple_dev_stale: bool,
     /// Qwen4 m=1 decode CUDA graph (the mla-graph template, segmented
     /// around the in-step host work): per-session captured segments +
     /// warm-up/unsupported state. Dropped on prefill/state re-sync.
@@ -82,6 +88,9 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_ple_dev: None,
+            q4_ple_dev_stale: false,
             #[cfg(feature = "cutile")]
             q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
@@ -121,6 +130,9 @@ impl InferenceSession {
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
             #[cfg(feature = "cutile")]
+            q4_ple_dev: None,
+            q4_ple_dev_stale: false,
+            #[cfg(feature = "cutile")]
             q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
@@ -143,6 +155,9 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_ple_dev: None,
+            q4_ple_dev_stale: false,
             #[cfg(feature = "cutile")]
             q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
@@ -221,6 +236,9 @@ impl InferenceSession {
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
             #[cfg(feature = "cutile")]
+            q4_ple_dev: None,
+            q4_ple_dev_stale: false,
+            #[cfg(feature = "cutile")]
             q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), transfer.seed),
             trace_level,
@@ -255,6 +273,9 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_ple_dev: None,
+            q4_ple_dev_stale: false,
             // pre-existing main gap exposed by the benchsplit merge build
             // (bench-gpu defaults cutile): round 16's from_paged_session
             // initialiser missed the round's-earlier qwen4-graph field
