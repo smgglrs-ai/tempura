@@ -255,6 +255,11 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
+            // pre-existing main gap exposed by the benchsplit merge build
+            // (bench-gpu defaults cutile): round 16's from_paged_session
+            // initialiser missed the round's-earlier qwen4-graph field
+            #[cfg(feature = "cutile")]
+            q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: paged.position,
