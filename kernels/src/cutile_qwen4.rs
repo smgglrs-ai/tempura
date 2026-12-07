@@ -249,30 +249,32 @@ pub mod kernels {
     /// two plain D2D copies issued by the host (hist is a ping-pong
     /// pair -- no read/write overlap). `conv_w` is the TRANSPOSED
     /// [KERN, hc_dim] layout. Grid: hc.
-    pub fn q4_ple_conv_res<const H: i32, const KERN: i32, const DIL: i32>(
+    pub fn q4_ple_conv_res<const H: i32>(
         res: &mut Tensor<f32, { [H] }>,
         gated: &Tensor<f32, { [-1] }>,
         gated_n: &Tensor<f32, { [-1] }>,
         conv_w: &Tensor<f32, { [-1] }>,
         hist_in: &Tensor<f32, { [-1] }>,
         blocks: i32,
+        kern: i32,
+        dil: i32,
     ) {
         let pid = program_id(0);
-        let hist: i32 = (KERN - 1) * DIL;
+        let hist: i32 = (kern - 1) * dil;
         let blocks = blocks;
         let w_part = conv_w.partition(shape![H]);
         let in_part = hist_in.partition(shape![H]);
         let mut acc: Tile<f32, { [H] }> = constant(0.0_f32, shape![H]);
         let mut k: i32 = 0;
-        while k < KERN - 1 {
-            let row: i32 = hist - (KERN - 1 - k) * DIL;
+        while k < kern - 1 {
+            let row: i32 = hist - (kern - 1 - k) * dil;
             let w_t: Tile<f32, { [H] }> = w_part.load([k * blocks + pid]);
             let x_t: Tile<f32, { [H] }> = in_part.load([row * blocks + pid]);
             acc = acc + w_t * x_t;
             k = k + 1;
         }
         // the k == KERN-1 tap reads the current (normed) row
-        let w_last: Tile<f32, { [H] }> = w_part.load([(KERN - 1) * blocks + pid]);
+        let w_last: Tile<f32, { [H] }> = w_part.load([(kern - 1) * blocks + pid]);
         let cur: Tile<f32, { [H] }> = gated_n.partition(shape![H]).load([pid]);
         acc = acc + w_last * cur;
         // silu(acc) = acc / (1 + exp(-acc))
@@ -468,7 +470,7 @@ impl CutileQwen4 {
         let gated_n_f: Arc<Tensor<f32>> = gated_n.reshape(&[hc_dim]).map_err(err)?.into();
         let conv_w_f: Arc<Tensor<f32>> = conv_w.reshape(&[conv_w.size()]).map_err(err)?.into();
         let hist_f: Arc<Tensor<f32>> = hist_in.reshape(&[hist_in.size()]).map_err(err)?.into();
-        let (res_p, _, _, _, _, _) = unsafe {
+        let (res_p, _, _, _, _, _, _, _) = unsafe {
             kernels::q4_ple_conv_res(
                 res.partition([h]),
                 gated_f.clone(),
@@ -476,8 +478,10 @@ impl CutileQwen4 {
                 conv_w_f.clone(),
                 hist_f.clone(),
                 hc as i32,
+                kern as i32,
+                dil as i32,
             )
-            .generics(vec![h.to_string(), kern.to_string(), dil.to_string()])
+            .generics(vec![h.to_string()])
             .async_on(stream)
             .map_err(err)?
         };

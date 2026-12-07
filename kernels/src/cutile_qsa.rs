@@ -477,10 +477,19 @@ impl CutileQsa {
             "qsa_imrope_into: head_dim {head_dim} not divisible by pairs {pairs}"
         );
         let srcf: Arc<Tensor<f32>> = src.reshape(&[n]).map_err(err)?.into();
-        let outf: Arc<Tensor<f32>> = out.reshape(&[n]).map_err(err)?.into();
+        // a non-owning mut view of the persistent cell (the pool keeps
+        // the real allocation alive; the view is a temporary handle)
+        let out_view: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                out.device_pointer().cu_deviceptr(),
+                out.context().clone(),
+                vec![n as i32],
+                vec![1],
+            )
+        };
         unsafe {
             kernels::qsa_imrope(
-                outf.partition([pairs]),
+                out_view.partition([pairs]),
                 srcf.clone(),
                 table.clone(),
             )
@@ -610,13 +619,20 @@ impl CutileQsa {
                 got: out.size(),
             });
         }
-        let outf: Arc<Tensor<f32>> = out.reshape(&[idx_dim]).map_err(err)?.into();
         let idxr: Arc<Tensor<f32>> = idx_raw.reshape(&[idx_raw.size()]).map_err(err)?.into();
         let wf: Arc<Tensor<f32>> = w.reshape(&[idx_dim]).map_err(err)?.into();
         let metaf: Arc<Tensor<i32>> = meta.reshape(&[meta.size()]).map_err(err)?.into();
+        let out_view: Tensor<f32> = unsafe {
+            Tensor::<f32>::borrow_raw_parts(
+                out.device_pointer().cu_deviceptr(),
+                out.context().clone(),
+                vec![idx_dim as i32],
+                vec![1],
+            )
+        };
         unsafe {
             kernels::qsa_pool_mean_norm(
-                outf.partition([idx_dim]),
+                out_view.partition([idx_dim]),
                 idxr,
                 wf,
                 metaf,
