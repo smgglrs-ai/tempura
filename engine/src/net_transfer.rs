@@ -1831,6 +1831,7 @@ mod kani_proofs {
             num_kv_heads,
             head_dim,
             block_size,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.5; 3],
         };
@@ -1896,6 +1897,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: 4,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
@@ -1972,6 +1974,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: block_size as u32,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
@@ -2068,6 +2071,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: 4,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
@@ -2158,6 +2162,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: block_size as u32,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
