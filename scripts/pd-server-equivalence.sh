@@ -230,7 +230,8 @@ if [ -z "$PD_CHAT_SSE" ] || ! echo "$PD_CHAT_SSE" | grep -q '^data: \[DONE\]'; t
     exit 1
 fi
 PD_CHAT_STREAM_TEXT=$(echo "$PD_CHAT_SSE" | grep '^data: ' | grep -v '\[DONE\]' \
-    | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n')
+    | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n' \
+    | sed 's/\\n*$//; s/\\t*$//')
 if [ "$PD_CHAT_STREAM_TEXT" != "$MONO_CHAT_TEXT" ]; then
     echo "FAIL: pd chat stream text differs from monolithic"
     echo "  monolithic: $MONO_CHAT_TEXT"
