@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn qsa_topk_matches_oracle() {
         let (_d, stream) = dev_stream();
-        let t = QsaTopkPtx::try_load(stream.clone());
+        let t = QsaTopkPtx::try_load(&stream);
         if t.is_none() {
             eprintln!("qsa-topk: PTX unavailable on this host, skipping");
             return;
@@ -507,7 +507,7 @@ mod tests {
         let t = t.unwrap();
         // production constraint: rank+1 = n_visible*kpool + n_tail
         // (the complete pools + the incomplete tail)
-        for &(n_visible, top_pools, kpool, rank, dup) in [
+        for (n_visible, top_pools, kpool, rank, dup) in [
             (1usize, 128usize, 4usize, 3usize, false),
             (4, 128, 4, 17, false),
             (37, 128, 4, 149, false),
