@@ -53,7 +53,7 @@ pub const PTX: &str = r#"
     .param .u32 param_n_cells
 )
 {
-    .reg .u32  %r<40>;
+    .reg .u32  %r<56>;
     .reg .u64  %rd<16>;
     .reg .f32  %f<4>;
     .reg .pred %p<12>;
@@ -101,11 +101,17 @@ LD_DONE:
     bar.sync 0;
 
     // ---- selection: n_top warp argmax rounds ------------------------
+    // Each lane scans its strided elements (ascending j -- strict >
+    // keeps the LOWEST index within a lane); the butterfly then reduces
+    // (score bits desc, ties -> lower index) across the warp. Score
+    // bits compare as UNSIGNED (the positive-part sums are >= +0.0, so
+    // the bit patterns are monotonic).
     mov.u32 %r9, 0;
 SEL_LOOP:
     setp.ge.u32 %p2, %r9, %r7;
     @%p2 bra SEL_DONE;
-    mov.b64 %rd4, 0;
+    mov.u32 %r18, 0;          // lane best: score bits
+    mov.u32 %r19, 65535;      // lane best: idx (sentinel, never wins)
     mov.u32 %r8, %r1;
 SCAN_LOOP:
     setp.ge.u32 %p1, %r8, %r2;
@@ -121,72 +127,65 @@ SCAN_LOOP:
     add.u32 %r11, %r11, %r10;
     ld.shared.f32 %f1, [%r11];
     mov.b32 %r13, %f1;
-    cvt.u64.u32 %rd6, %r13;
-    shl.b64 %rd6, %rd6, 32;
-    mov.u32 %r13, 65535;
-    sub.u32 %r13, %r13, %r8;
-    cvt.u64.u32 %rd7, %r13;
-    or.b64 %rd6, %rd6, %rd7;
-    max.u64 %rd4, %rd4, %rd6;
+    setp.gt.u32 %p7, %r13, %r18;
+    @%p7 mov.u32 %r18, %r13;
+    @%p7 mov.u32 %r19, %r8;
+    setp.eq.u32 %p8, %r13, %r18;
+    setp.lt.and.u32 %p9, %r8, %r19, %p8;
+    @%p9 mov.u32 %r19, %r8;
 SCAN_NEXT:
     add.u32 %r8, %r8, 32;
     bra SCAN_LOOP;
 SCAN_DONE:
-    // butterfly max.u64 over the warp (hi/lo b32 shuffles), 5 rounds
-    mov.b32 %r13, %rd4;
-    shr.u64 %rd8, %rd4, 32;
-    mov.b32 %r14, %rd8;
-    shfl.sync.bfly.b32 %r15, %r13, 16, 0x1F, 0xFFFFFFFF;
-    shfl.sync.bfly.b32 %r16, %r14, 16, 0x1F, 0xFFFFFFFF;
-    cvt.u64.u32 %rd9, %r16;
-    shl.b64 %rd9, %rd9, 32;
-    cvt.u64.u32 %rd8, %r15;
-    or.b64 %rd9, %rd9, %rd8;
-    max.u64 %rd4, %rd4, %rd9;
-    mov.b32 %r13, %rd4;
-    shr.u64 %rd8, %rd4, 32;
-    mov.b32 %r14, %rd8;
-    shfl.sync.bfly.b32 %r15, %r13, 8, 0x1F, 0xFFFFFFFF;
-    shfl.sync.bfly.b32 %r16, %r14, 8, 0x1F, 0xFFFFFFFF;
-    cvt.u64.u32 %rd9, %r16;
-    shl.b64 %rd9, %rd9, 32;
-    cvt.u64.u32 %rd8, %r15;
-    or.b64 %rd9, %rd9, %rd8;
-    max.u64 %rd4, %rd4, %rd9;
-    mov.b32 %r13, %rd4;
-    shr.u64 %rd8, %rd4, 32;
-    mov.b32 %r14, %rd8;
-    shfl.sync.bfly.b32 %r15, %r13, 4, 0x1F, 0xFFFFFFFF;
-    shfl.sync.bfly.b32 %r16, %r14, 4, 0x1F, 0xFFFFFFFF;
-    cvt.u64.u32 %rd9, %r16;
-    shl.b64 %rd9, %rd9, 32;
-    cvt.u64.u32 %rd8, %r15;
-    or.b64 %rd9, %rd9, %rd8;
-    max.u64 %rd4, %rd4, %rd9;
-    mov.b32 %r13, %rd4;
-    shr.u64 %rd8, %rd4, 32;
-    mov.b32 %r14, %rd8;
-    shfl.sync.bfly.b32 %r15, %r13, 2, 0x1F, 0xFFFFFFFF;
-    shfl.sync.bfly.b32 %r16, %r14, 2, 0x1F, 0xFFFFFFFF;
-    cvt.u64.u32 %rd9, %r16;
-    shl.b64 %rd9, %rd9, 32;
-    cvt.u64.u32 %rd8, %r15;
-    or.b64 %rd9, %rd9, %rd8;
-    max.u64 %rd4, %rd4, %rd9;
-    mov.b32 %r13, %rd4;
-    shr.u64 %rd8, %rd4, 32;
-    mov.b32 %r14, %rd8;
-    shfl.sync.bfly.b32 %r15, %r13, 1, 0x1F, 0xFFFFFFFF;
-    shfl.sync.bfly.b32 %r16, %r14, 1, 0x1F, 0xFFFFFFFF;
-    cvt.u64.u32 %rd9, %r16;
-    shl.b64 %rd9, %rd9, 32;
-    cvt.u64.u32 %rd8, %r15;
-    or.b64 %rd9, %rd9, %rd8;
-    max.u64 %rd4, %rd4, %rd9;
-    // j_best = 65535 - lo32(pack)
-    mov.b32 %r13, %rd4;
-    mov.u32 %r14, 65535;
-    sub.u32 %r14, %r14, %r13;
+    // butterfly over (score bits, idx), 5 rounds: prefer the higher
+    // score; on equal bits prefer the LOWER index
+RED16:
+    shfl.sync.bfly.b32 %r20, %r18, 16, 0x1F, 0xFFFFFFFF;
+    shfl.sync.bfly.b32 %r21, %r19, 16, 0x1F, 0xFFFFFFFF;
+    setp.gt.u32 %p7, %r20, %r18;
+    @%p7 mov.u32 %r18, %r20;
+    @%p7 mov.u32 %r19, %r21;
+    setp.eq.u32 %p8, %r20, %r18;
+    setp.lt.and.u32 %p9, %r21, %r19, %p8;
+    @%p9 mov.u32 %r19, %r21;
+RED8:
+    shfl.sync.bfly.b32 %r20, %r18, 8, 0x1F, 0xFFFFFFFF;
+    shfl.sync.bfly.b32 %r21, %r19, 8, 0x1F, 0xFFFFFFFF;
+    setp.gt.u32 %p7, %r20, %r18;
+    @%p7 mov.u32 %r18, %r20;
+    @%p7 mov.u32 %r19, %r21;
+    setp.eq.u32 %p8, %r20, %r18;
+    setp.lt.and.u32 %p9, %r21, %r19, %p8;
+    @%p9 mov.u32 %r19, %r21;
+RED4:
+    shfl.sync.bfly.b32 %r20, %r18, 4, 0x1F, 0xFFFFFFFF;
+    shfl.sync.bfly.b32 %r21, %r19, 4, 0x1F, 0xFFFFFFFF;
+    setp.gt.u32 %p7, %r20, %r18;
+    @%p7 mov.u32 %r18, %r20;
+    @%p7 mov.u32 %r19, %r21;
+    setp.eq.u32 %p8, %r20, %r18;
+    setp.lt.and.u32 %p9, %r21, %r19, %p8;
+    @%p9 mov.u32 %r19, %r21;
+RED2:
+    shfl.sync.bfly.b32 %r20, %r18, 2, 0x1F, 0xFFFFFFFF;
+    shfl.sync.bfly.b32 %r21, %r19, 2, 0x1F, 0xFFFFFFFF;
+    setp.gt.u32 %p7, %r20, %r18;
+    @%p7 mov.u32 %r18, %r20;
+    @%p7 mov.u32 %r19, %r21;
+    setp.eq.u32 %p8, %r20, %r18;
+    setp.lt.and.u32 %p9, %r21, %r19, %p8;
+    @%p9 mov.u32 %r19, %r21;
+RED1:
+    shfl.sync.bfly.b32 %r20, %r18, 1, 0x1F, 0xFFFFFFFF;
+    shfl.sync.bfly.b32 %r21, %r19, 1, 0x1F, 0xFFFFFFFF;
+    setp.gt.u32 %p7, %r20, %r18;
+    @%p7 mov.u32 %r18, %r20;
+    @%p7 mov.u32 %r19, %r21;
+    setp.eq.u32 %p8, %r20, %r18;
+    setp.lt.and.u32 %p9, %r21, %r19, %p8;
+    @%p9 mov.u32 %r19, %r21;
+    // %r19 = j_best (uniform)
+    mov.u32 %r14, %r19;
     // taken[j_best] = 1 by the OWNING lane (j_best % 32 scans it next
     // round in program order -- no cross-lane smem hazard in the loop)
     and.b32 %r15, %r14, 31;
