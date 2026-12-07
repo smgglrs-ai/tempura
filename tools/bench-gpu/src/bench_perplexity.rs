@@ -433,7 +433,7 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
                 let mut cpu_model = TransformerModel::new(config.clone(), KernelPipeline::cpu_native());
                 cpu_model.quantized_weights = Some(qw);
                 let r = perplexity(&cpu_model, &config, &corpus_tokens, &opts)
-                    .unwrap_or_else(|_| die("corpus too short for one chunk"));
+                    .unwrap_or_else(|| die("corpus too short for one chunk"));
                 report_line("tempura CPU", &r);
                 (r.ppl, r.nll, r.count, r.chunks, r.nan_steps, r.elapsed_s, None)
             }
@@ -450,10 +450,10 @@ fn run_arm(engine: &str, device: &str, positional: &[String], out_path: Option<S
                 let pooled = std::env::var("TEMPURA_PPL_POOLED").as_deref() == Ok("1");
                 let r = if pooled {
                     tempura_engine::eval::perplexity_pooled(&w, &config, &corpus_tokens, &opts)
-                        .unwrap_or_else(|_| die("corpus too short for one chunk"))
+                        .unwrap_or_else(|| die("corpus too short for one chunk"))
                 } else {
                     perplexity(&w, &config, &corpus_tokens, &opts)
-                        .unwrap_or_else(|_| die("corpus too short for one chunk"))
+                        .unwrap_or_else(|| die("corpus too short for one chunk"))
                 };
                 report_line("tempura CUDA", &r);
                 (r.ppl, r.nll, r.count, r.chunks, r.nan_steps, r.elapsed_s, None)
