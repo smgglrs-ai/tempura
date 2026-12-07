@@ -9497,3 +9497,117 @@ baseline, not vs UPDATE 12's table).**
   assembler-side copies live on the serving path where UPDATE 12
   measured decode-side ≈ 0), and the server hydrator's 5 ms poll
   cadence (same reason).
+
+**UPDATE 15 (2026-12-06/07, branch `pd-zerocopy`, round 15: ZERO-COPY
+POOL TRANSFER — UPDATE 14's bottleneck 1, the DRAM-pass structure.
+Worktree fishtank `~/.cache/tempura/gpu-remote/pd-zc`; every landed
+change is byte-identity-gated and the full r15zc battery is green.)**
+
+- **(1) LANDED — the slice-based ship path (the pass-structure kill).**
+  `TransferEndpoint::send_page(id, valid_tokens, &[f32], &[f32])`
+  (default: forwards to `send_pages` with the owned page): the NIXL DRAM
+  sender overrides it to serialize the page frame STRAIGHT from the
+  caller's payload slices into the persistent registered staging
+  accumulator (`write_page_frame` in net_transfer — the body writer is
+  SHARED with `ShippedPage::write_bytes_into`, so the owned and slice
+  paths are byte-identical by construction; unit-gated both for the
+  contiguous and the paged source). Free ship helpers
+  `send_transfer_pages` (logical blocks sliced in place from a
+  SessionTransfer) and `send_paged_cache_pages` (logical blocks read
+  straight from a PagedKvCache's pool pages via the block table) —
+  identical boundaries/order/frames to `session_to_pages`/
+  `paged_to_pages` + `send_pages`. The SERVER's prefill role now ships
+  DIRECTLY from the transfer (`header_from_session` produces the
+  identical SessionHeader): the per-request PagedKvCache staging (a
+  `paged_total_pages(config)`-sized allocation per handoff!), its
+  append pass, and the `paged_to_pages` owned-page clone pass are GONE
+  — the ship side is up-convert (f16→f32, unavoidable — the wire is
+  f32) + ONE staging serialize + the Write. The eval_pd loopback/nixl
+  paged arms ship from pool memory (adversarial arms keep the owned
+  Vec — they must reorder/duplicate). `PagedPageAssembler::insert` no
+  longer CLONES every accepted page: `PageAssembler::validate` factors
+  the shape/dedup checks out of `insert` (insert stays the only
+  mutator — conservation proofs untouched; run-verus 1407/0 PASS), the
+  paged twin hydrates from the page then hands ownership over. Net:
+  ~3 full KV passes removed from the ship path (staging append +
+  page-split clone + receive-side assembler clone).
+- **(2) LANDED (opt-in, `TEMPURA_NIXL_ZC=1`) — the zero-copy multi-desc
+  flush, with the NIXL boundary MEASURED and documented.** The pairing
+  question was settled against nixl 1.3.0 SOURCE
+  (`nixlAgent::createXferReq`): local/remote descriptor lists pair BY
+  INDEX (equal counts, pairwise length VALIDATION, no size matching,
+  no reordering) — so one multi-desc Write CAN reconstruct the
+  byte-identical framed stream inside the receiver's arena slot from
+  SCATTERED registered source regions, receiver unchanged.
+  `NixlSender::enable_zc`/`zc_register`/`zc_deregister_all`/
+  `send_page_zc`/`send_transfer_pages_zc`: while armed, a flush is one
+  multi-desc Write over a part list — only the 21-B tag+header frames
+  are staged (`write_page_frame_head`); payloads ship straight from
+  caller-registered memory; owned/unregistered pages fall back to
+  staging-relative descs. One real bug found and fixed on the way (the
+  first cut staged the FULL page frame AND recorded payload descs —
+  every payload double-placed, stream scrambled; localized with a
+  byte-diff diag harness in the unit test, after the fix the delivered
+  slot bytes are 0/2111 mismatching vs the staging path).
+  MEASURED (fishtank, nixl_bench `--zc`): framing becomes effectively
+  FREE (desc recording only — reported 6.8-12 TB/s class) but the
+  multi-desc Write itself drops to 1.0-1.5 GB/s e2e (vs 1.9-2.4 for
+  the single-desc + staging path): nixl 1.3.0's UCX plugin posts EACH
+  desc pair as its own put (`sendXferRangeBatch` loops
+  `ep.write` per desc; no scatter-gather) — ~29 µs/desc at 512 MiB
+  (12k descs), and the serving shape (8-KiB pages, 3 descs/page) is a
+  desc storm at 0.38-0.47 GB/s. HONEST VERDICT: a NET LOSS at every
+  shape on this install — the staging copy it eliminates runs at
+  memcpy class (13-20 GB/s) while the per-desc posting overhead it
+  adds costs far more. Kept opt-in + bit-exact-gated
+  (`nixl_zc_roundtrip_bit_exact`, PASS); the recorded lever to revisit
+  is nixl ≥1.4's `NIXL_UCX_SGL_ENABLE` scatter-gather PUT path + the
+  stride-descriptor API (upstream added both specifically for huge KV
+  desc sets). The send-side staging (round 14) remains the
+  zero-copy boundary today.
+- **(3) THE BEFORE/AFTER STORY, HONEST.** The day's fishtank was
+  heavily contended by other agents' work (the bench's own memcpy
+  baseline slid 19.8 → 13.9 GB/s across the day), and the bench's
+  framing column measures only the staging serialize — which the bench
+  arms perform identically (both serialize owned pages), so the
+  SERVING-path pass elimination is invisible at the bench level by
+  construction. Interleaved same-window A/B (tip→main→tip) shows
+  framing/e2e within noise between arms. The serving-level
+  pd-bench-ttft A/B in a quiet window (512 real tokens, gemma-3-1b,
+  5 reps, back-to-back binaries) reads ship overhead (prefill_route −
+  mono) ≈ 0 WITHIN ±50 ms NOISE on BOTH arms — the r14-recorded
+  +18-32 ms at 353 tokens was already near the floor, and the ~3
+  passes this round eliminates over a ~14-MiB session (~5-10 ms) sit
+  below it. The change is therefore justified by structure (fewer
+  passes, no per-request pool allocation, byte-identity pinned) not
+  by a resolvable wall-clock delta at 1B-model prompt sizes; the
+  honest expectation is that it matters at multi-10-MiB sessions and
+  on contended hosts, where the eliminated passes are 10-100 ms class.
+- **(4) GATES (fishtank pd-zc, the r15zc battery — 16/16 PASS, logs in
+  `~/.cache/tempura/gpu-remote/pd-zc/r15zc/`):** workspace test; engine
+  nixl (incl. real UCX posix + multiflush roundtrips) 310/310 + the
+  zc gate; server nixl 80/80; engine nixl-vram; `nixl_zc_roundtrip_bit_exact` PASS
+  (bit-exact through the multi-desc Write); pd-network-equivalence;
+  pd-network-multiflush; pd-server-equivalence; pd-timeout-regression;
+  pd-vram-transfer; pd-server-equivalence-vram; pd-quality gemma-3-1b
+  16 chunks — mono nll 14548.260667 (bits 40cc6a215d8c1ec1), IDENTICAL
+  to the merged-tip reference, ALL FOUR arms BIT-EXACT, 0 NaN;
+  pd-quality qwen3-0.6B 8 chunks — mono nll 6270.444003 (bits
+  40b87e71aa2b214d), all four arms BIT-EXACT, 0 NaN; run-verus PASS.
+  KANI ON FISHTANK ONLY (the rule; the laptop was not used): the five
+  codec/sizing harnesses 5/5 VERIFICATION SUCCESSFUL
+  (`header_roundtrip_arbitrary`, `stream_bytes_sizes_valid_shapes_
+  from_below`, `stream_bytes_monotone_in_seq_len`,
+  `arena_bytes_honors_double_buffer_layout`,
+  `sizing_arithmetic_never_panics_on_any_input`; 0 of 815 checks
+  failed) — `page_roundtrip_arbitrary` remains in kani.yml's SKIP
+  table (pre-existing, UPDATE 14).
+- **(5) OPEN after this round:** the receiver lazy-decode fusion
+  (r14's recorded deferral stands — decode-side cost measured ≈ 0 on
+  the serving path; the assembler clone WAS the cheap half and is now
+  killed); the ZC flush behind nixl ≥1.4 SGL/stride descs; paged-
+  resident decode (the f32 forward still lacks a paged-cache arm);
+  sender reconnect with seq-reset coordination. NOT attempted
+  (recorded): wiring the ZC path into the serving pd.rs (measured
+  loss), and a VRAM-staged ZC arm (the Host staging path cannot be
+  desc'd without registering the H2D destination).

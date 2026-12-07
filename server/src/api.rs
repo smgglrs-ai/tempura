@@ -475,7 +475,8 @@ async fn chat_completions(
 
     #[cfg(feature = "nixl")]
     if let Some(pd) = state.pd.as_ref() {
-        return crate::pd::chat_completions_pd(&state, pd, req, token_ids, params).await;
+        return crate::pd::chat_completions_pd(&state, pd, req, token_ids, params, expect_thinking)
+            .await;
     }
 
     let mut sampler_chain = build_sampler_chain(

@@ -56,9 +56,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use tempura_engine::model::argmax;
-use tempura_engine::kv_cache::PagedKvCache;
 use tempura_engine::net_transfer::{
-    header_from_paged, paged_to_pages, Arrived, MultiSessionAssembler, PagedPageAssembler,
+    header_from_session, send_transfer_pages, Arrived, MultiSessionAssembler, PagedPageAssembler,
     TransferEndpoint, TransferError,
 };
 use tempura_engine::nixl_backend::{MdExchange, NixlReceiver, NixlSender};
@@ -553,21 +552,17 @@ pub async fn pd_prefill(
         let logits = model.forward(&mut session, &prompt_tokens);
         let transfer = session.to_transfer_with_logits(logits);
 
-        // stage the session into a real PagedKvCache and ship it via the
-        // paged path (the round-4 production p24 protocol): the wire bytes
-        // are ShippedPages of logical blocks, the decode side hydrates into
-        // a fresh PagedKvCache with the block table as the absorption point.
-        let mut paged = PagedKvCache::new(&config, paged_total_pages(&config), PAGE_BLOCK_SIZE);
-        for layer in 0..transfer.cache.num_layers {
-            paged.append_kv(
-                layer,
-                &transfer.cache.k_data[layer],
-                &transfer.cache.v_data[layer],
-                transfer.cache.seq_len,
-            );
-        }
-        paged.advance(transfer.cache.seq_len);
-
+        // Ship the session's KV DIRECTLY from the transfer's arrays
+        // (round 15, the zero-extra-pass path): logical-block pages are
+        // sliced in place and the sender serializes them straight into
+        // its registered staging buffer. The wire bytes are IDENTICAL to
+        // the round-4..14 shape (stage into a PagedKvCache, split into
+        // owned ShippedPages, then serialize) — same page boundaries,
+        // same order, same frames — but the per-request PagedKvCache
+        // allocation, the append pass and the page-split clone pass are
+        // GONE. The decode side still hydrates into a fresh
+        // PagedKvCache with the block table as the absorption point
+        // (the receiver is unchanged).
         let mut guard = sender.lock().unwrap();
         let ship = (|| -> Result<(), String> {
             if guard.is_none() {
@@ -577,15 +572,13 @@ pub async fn pd_prefill(
                 );
             }
             let tx = guard.as_mut().expect("just initialized");
-            tx.send_header(&header_from_paged(
-                &paged,
-                transfer.position,
-                transfer.seed,
-                transfer.last_logits.clone(),
+            tx.send_header(&header_from_session(
+                &transfer,
+                PAGE_BLOCK_SIZE,
                 session_id,
             ))
             .map_err(|e| format!("send header: {e}"))?;
-            tx.send_pages(paged_to_pages(&paged))
+            send_transfer_pages(tx, &transfer, PAGE_BLOCK_SIZE)
                 .map_err(|e| format!("send pages: {e}"))?;
             tx.flush().map_err(|e| format!("flush: {e}"))?;
             Ok(())
@@ -793,6 +786,7 @@ pub async fn completions_pd(
             req.model.clone(),
             format!("cmpl-{}", uuid::Uuid::new_v4()),
             StreamChunkShape::TextCompletion,
+            false,
         )
         .await;
         return Ok(PdCompletion::Stream(response));
@@ -854,6 +848,7 @@ async fn stream_decode_sse(
     model_name: String,
     request_id: String,
     shape: StreamChunkShape,
+    expect_thinking: bool,
 ) -> axum::response::Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use tokio_stream::wrappers::ReceiverStream;
@@ -879,6 +874,8 @@ async fn stream_decode_sse(
     tokio::spawn(async move {
         let mut generated: Vec<u32> = Vec::new();
         let mut prev_text = String::new();
+        let mut thinking_filter =
+            crate::thinking::ThinkingStreamFilter::new(expect_thinking);
         while let Some(t) = tok_rx.recv().await {
             generated.push(t);
             let text = tokenizer.decode(&generated).unwrap_or_default();
@@ -887,7 +884,48 @@ async fn stream_decode_sse(
             }
             let delta = text[prev_text.len()..].to_string();
             prev_text = text;
-            if delta.is_empty() {
+            if delta.is_empty() && !matches!(shape, StreamChunkShape::Chat) {
+                continue;
+            }
+            // Chat mirrors the monolithic path: the think-boundary tags are
+            // single SPECIAL tokens, so the filter must be fed per-token
+            // keep-specials text — accumulated decode() strips them and the
+            // boundary would never be seen.
+            if matches!(shape, StreamChunkShape::Chat) {
+                let token_text = tokenizer.decode_keep_special(&[t]).unwrap_or_default();
+                let (reasoning_delta, content_delta) = match thinking_filter.feed(&token_text) {
+                    crate::thinking::Delta::Reasoning(r) => (Some(r), None),
+                    crate::thinking::Delta::Content(c) => (None, Some(c)),
+                };
+                let reasoning_delta = reasoning_delta.filter(|r| !r.is_empty());
+                let content_delta = content_delta.filter(|c| !c.is_empty());
+                if reasoning_delta.is_none() && content_delta.is_none() {
+                    continue;
+                }
+                let chunk = crate::sse::ChatCompletionChunk {
+                    id: request_id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created: 0,
+                    model: model_name.clone(),
+                    choices: vec![crate::sse::ChunkChoice {
+                        index: 0,
+                        delta: crate::sse::ChunkDelta {
+                            role: None,
+                            content: content_delta,
+                            reasoning_content: reasoning_delta,
+                            tool_calls: None,
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                };
+                if ev_tx
+                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
             let data = match shape {
@@ -899,29 +937,36 @@ async fn stream_decode_sse(
                     "choices": [{ "index": 0, "text": delta, "finish_reason": null }],
                 })
                 .to_string(),
-                StreamChunkShape::Chat => {
-                    let chunk = crate::sse::ChatCompletionChunk {
-                        id: request_id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created: 0,
-                        model: model_name.clone(),
-                        choices: vec![crate::sse::ChunkChoice {
-                            index: 0,
-                            delta: crate::sse::ChunkDelta {
-                                role: None,
-                                content: Some(delta.to_string()),
-                                reasoning_content: None,
-                                tool_calls: None,
-                            },
-                            finish_reason: None,
-                        }],
-                        usage: None,
-                    };
-                    serde_json::to_string(&chunk).unwrap()
-                }
+                // Chat is handled per-token above (keep-specials decode for
+                // the thinking filter); only text completions reach here.
+                StreamChunkShape::Chat => unreachable!("chat streamed above"),
             };
             if ev_tx.send(Ok(Event::default().data(data))).await.is_err() {
                 break;
+            }
+        }
+        if let crate::thinking::Delta::Content(c) = thinking_filter.finish() {
+            if !c.is_empty() && matches!(shape, StreamChunkShape::Chat) {
+                let chunk = crate::sse::ChatCompletionChunk {
+                    id: request_id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created: 0,
+                    model: model_name.clone(),
+                    choices: vec![crate::sse::ChunkChoice {
+                        index: 0,
+                        delta: crate::sse::ChunkDelta {
+                            role: None,
+                            content: Some(c),
+                            reasoning_content: None,
+                            tool_calls: None,
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                };
+                let _ = ev_tx
+                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .await;
             }
         }
         let finish = match shape {
@@ -945,6 +990,7 @@ async fn stream_decode_sse(
                             role: None,
                             content: None,
                             tool_calls: None,
+                            reasoning_content: None,
                         },
                         finish_reason: Some("stop".to_string()),
                     }],
@@ -971,6 +1017,7 @@ pub async fn chat_completions_pd(
     req: crate::api::ChatCompletionRequest,
     token_ids: Vec<u32>,
     params: SamplingParams,
+    expect_thinking: bool,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     if req.n != 1 {
         return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 supports n=1 only".into()));
@@ -1007,6 +1054,7 @@ pub async fn chat_completions_pd(
             req.model.clone(),
             format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             StreamChunkShape::Chat,
+            expect_thinking,
         )
         .await);
     }
@@ -1023,7 +1071,8 @@ pub async fn chat_completions_pd(
         .decode(&generated)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
-    let (text, finish_reason) = crate::api::check_stop_sequences(&full_text, &stop_sequences);
+    let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
+    let (content, finish_reason) = crate::api::check_stop_sequences(&body, &stop_sequences);
 
     let prompt_tokens = token_ids.len() as u32;
     let completion_tokens = generated.len() as u32;
@@ -1037,8 +1086,8 @@ pub async fn chat_completions_pd(
             index: 0,
             message: crate::api::ChatMessage {
                 role: "assistant".to_string(),
-                content: Some(text.to_string()),
-                reasoning_content: None,
+                content: Some(content.to_string()),
+                reasoning_content: reasoning,
                 tool_calls: None,
                 tool_call_id: None,
             },
