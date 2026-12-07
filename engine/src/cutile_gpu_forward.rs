@@ -3948,6 +3948,121 @@ impl CutileGpuModel {
         }
     }
 
+    /// Pre-compile every FAMILY-SPECIFIC cutile specialization by running
+    /// real dummy forwards on a throwaway session at weight-load time.
+    /// [`Self::warmup_gemms`] covers only the standard family's fixed
+    /// layer-0 shapes; qwen4 / hybrid / MLA / gemma-4 JIT-compile on first
+    /// use, which put ~44 s of cutile compilation on the FIRST REQUEST
+    /// (the recorded warmup_gemms gap). The dummy tokens are real token
+    /// ids (real embedding rows), so every kernel runs on sane values;
+    /// outputs are discarded. The forwards run through the SAME public
+    /// entry points the server uses, so the specialization set warmed is
+    /// exactly the set the first request needs:
+    /// - qwen4: one m>1 bridge prefill (tiled GEMMs are m-independent in
+    ///   their generics) + 5 m=1 steps (device-resident decode: the sited
+    ///   per-k_pad GEMVs, HC/QSA/GDN kernels, and the m=1 CUDA graph's
+    ///   3-step warm-up + capture).
+    /// - hybrid (Bonsai/qwen35): the GDN kernels key on
+    ///   m_pad = next_pow2(m), so every pow2 prefill bucket up to the
+    ///   512-token serving chunk compiles its own variants -- warm the
+    ///   whole ladder, then prefill + 5 decode steps (the hybrid decode
+    ///   graph's warm-up + capture).
+    /// - MLA / gemma-4: prefill + m=1 steps through [`Self::forward`]
+    ///   (the production dispatch, incl. the MLA decode graph).
+    /// TEMPURA_NO_JIT_WARMUP=1 (checked by the caller) bisects off.
+    pub fn warmup_family_forwards(
+        &self,
+        qw: &QuantizedWeights,
+        gpu_kv_cache: &mut CutileKvCache,
+    ) {
+        let t0 = std::time::Instant::now();
+        let cfg = &self.config;
+        let vocab_floor = (cfg.vocab_size.max(1024) - 2) as u32;
+        let tokens = |m: usize| -> Vec<u32> {
+            (0..m).map(|i| ((i as u32 * 7 + 1) % vocab_floor) + 1).collect()
+        };
+        let mk_session = || InferenceSession::new(cfg, crate::TraceLevel::Off, 99);
+        let mut warmed_any = false;
+
+        if let Some(q4) = cfg.qwen4.as_ref() {
+            let mut sess = mk_session();
+            let m = 128.min(cfg.max_seq_len);
+            let _ = crate::qwen4::forward_qwen4_on_gpu(self, qw, cfg, q4, &mut sess, &tokens(m));
+            for i in 0..5u32 {
+                let _ = crate::qwen4::forward_qwen4_on_gpu(
+                    self,
+                    qw,
+                    cfg,
+                    q4,
+                    &mut sess,
+                    &[((i * 11 + 3) % vocab_floor) + 1],
+                );
+            }
+            warmed_any = true;
+        } else if cfg.layer_kinds.is_some()
+            && cfg.n_experts == 0
+            && cfg.hidden_act == crate::config::HiddenAct::SiluGate
+        {
+            // Hybrid: the GDN m_pad ladder (one specialization bucket per
+            // pow2 m) + the decode-graph warm-up/capture. The eligibility
+            // conditions mirror forward_hybrid's asserts so an unsupported
+            // hybrid keeps its first-request behavior instead of failing
+            // at load.
+            let mut m = 2usize;
+            while m <= 512.min(cfg.max_seq_len) {
+                let mut sess = mk_session();
+                let _ = self.forward_hybrid(0, &tokens(m), qw, &mut sess, gpu_kv_cache);
+                m *= 2;
+            }
+            let mut sess = mk_session();
+            let m = 4.min(cfg.max_seq_len);
+            let _ = self.forward_hybrid(0, &tokens(m), qw, &mut sess, gpu_kv_cache);
+            gpu_kv_cache.advance(m);
+            sess.position += m;
+            for i in 0..5u32 {
+                let _ = self.forward_hybrid(
+                    sess.position,
+                    &[((i * 11 + 3) % vocab_floor) + 1],
+                    qw,
+                    &mut sess,
+                    gpu_kv_cache,
+                );
+                gpu_kv_cache.advance(1);
+                sess.position += 1;
+            }
+            warmed_any = true;
+        } else if cfg.mla.is_some()
+            || (cfg.gemma4.is_some() && gpu_kv_cache.kv_f32() && self.h_pad == cfg.hidden_size)
+        {
+            // Self::forward is the production dispatch (gemma-4 / MLA arms,
+            // incl. the MLA m=1 decode graph's warm-up + capture).
+            let mut sess = mk_session();
+            let m = 128.min(cfg.max_seq_len);
+            let _ = self.forward(sess.position, &tokens(m), qw, gpu_kv_cache);
+            gpu_kv_cache.advance(m);
+            sess.position += m;
+            let steps = if cfg.mla.is_some() { 5 } else { 2 };
+            for i in 0..steps as u32 {
+                let _ = self.forward(
+                    sess.position,
+                    &[((i * 11 + 3) % vocab_floor) + 1],
+                    qw,
+                    gpu_kv_cache,
+                );
+                gpu_kv_cache.advance(1);
+                sess.position += 1;
+            }
+            warmed_any = true;
+        }
+
+        if warmed_any {
+            eprintln!(
+                "[cutile] family forward warm-up complete in {:.1}s",
+                t0.elapsed().as_secs_f32()
+            );
+        }
+    }
+
     // -- constructors ----------------------------------------------------------
 
     /// Dequantize all projection weights from `qw` and upload them to the GPU.
