@@ -9267,3 +9267,112 @@ baseline, not vs UPDATE 12's table).**
   assembler-side copies live on the serving path where UPDATE 12
   measured decode-side ≈ 0), and the server hydrator's 5 ms poll
   cadence (same reason).
+
+**UPDATE 16 (2026-12-07, branch `pd-paged-decode`): PAGED-RESIDENT
+DECODE — the recorded UPDATE-13/(4) blocker killed. The quantized
+decode forward consumes the hydrated PagedKvCache directly;
+`PagedSession::into_transfer`'s contiguous materialization is GONE from
+the PD decode path.**
+
+- **(1) THE KERNEL TWIN.** `par_attention_decode_paged` +
+  `decode_one_head_paged` (kernels/src/attention.rs): the paged twin of
+  the m=1 decode attention. The addressed VALUES and the op sequence are
+  IDENTICAL to `decode_one_head` (vec_dot_f32 per row, fold max,
+  vec_soft_max_f32_inplace, inv_sum, axpy) — only the row addressing
+  goes through `paged_row_offset`/the block table. Bit-exact vs
+  `par_attention_decode` BY CONSTRUCTION, gated bitwise on identity AND
+  shuffled page maps (kv 5/33/37/64, block 4/8/16 + the exact gemma
+  decode shape). Kani: `paged_decode_row_offset_in_bounds` (concrete
+  dims, symbolic token/head/table entries — SUCCESSFUL, 54 checks; a
+  first symbolic-DIMS version blew up CBMC at 68+ min and was killed —
+  the repo's symbolic-length lesson re-learned). The twin measured
+  0.67-0.75x the contiguous kernel's per-step time at gemma-3-1b decode
+  shapes (kv 353/2048, 8q/4kv heads, hd 256) — no regression, measured
+  faster (page-locality).
+- **(2) THE ENGINE ARM.** forward_quantized's generic attention arm
+  grows a paged branch: m=1 (the PD decode serving shape AND the
+  pd-quality teacher-forced scoring shape) runs the twin directly over
+  the pool; every other shape (m>1 prefill-class forwards, alibi/
+  softcap/ggml/flash variants) gathers the contiguous rows once per
+  call and runs the UNCHANGED dispatch — same values in the same order,
+  bit-exact by construction. `InferenceSession::from_paged_session`
+  builds the session around a hydrated PagedSession (the contiguous
+  cache stays as an empty fallback; `VerifiedSession::cache_seq_len`
+  reports the paged pool's authoritative seq_len). Scope guards fail
+  loudly on MLA/bitnet configs (v1: generic arm only; the fused
+  graph-decode path is contiguous-only, untouched — it does not apply to
+  the gate models: gemma-3's rmsnorm_offset opts it out). The f32
+  forward's paged arm m=1 plain case also routes through the twin now
+  (bit-exact vs its contiguous arm; forward_paged's flash-order online
+  softmax stays for m>1/softcap/window — the pre-existing
+  tolerance-class, pinned by test_paged_forward_matches_contiguous).
+  Bring-up bug found and fixed: the twin originally ran inside the
+  cache-view initializer, BEFORE `attn_out.fill(0.0)` — the fill wiped
+  the twin's output every step (all-zero attention, coherent-looking
+  garbage). The twin now runs in the paged_fast arm after the fill.
+- **(3) THE f16 STORAGE-CLASS BUG (the real gemma divergence).** First
+  gate run FAILED: PD text diverged from mono at token ~14 on
+  gemma-3-1b (near-tie flip). Root cause: use_f16_kv models round EVERY
+  appended K/V row through f16 in the contiguous cache
+  (KvCache::append_kv's f16c path); the paged pool kept raw f32, so the
+  two caches held different values from the FIRST decode step. The
+  hydrated pages from the wire are already f16-exact (to_transfer
+  up-converts losslessly) — only LOCALLY appended rows needed the fix:
+  `kv_cache::f16_storage_roundtrip` (the same f32→f16→f32 conversion
+  instructions the contiguous cache uses) applied before
+  PagedKvCache::append_kv when `session.cache.use_f16`. The engine
+  equivalence test now runs BOTH storage classes — the f16 variant is
+  the regression gate for this bug class.
+- **(4) THE WIRING.** server/pd.rs: the hydrator delivers the
+  PagedSession as-is (`waiters`/`deliver`/`hydrate_session` carry it);
+  `decode_from_paged_sink` (+ `decode_with_session` shared core; the
+  contiguous `decode_from_transfer_sink` stays for the assembler arms
+  and unit tests). eval_pd: the wire closures return `HydratedSession`
+  (net_transfer — Contiguous(SessionTransfer) | Paged(PagedSession)) so
+  the paged/nixlpaged PD-quality arms SCORE paged-resident: the gate is
+  now paged-resident decode vs monolithic contiguous decode, exact-nll.
+  Minimal surface in net_transfer.rs (HydratedSession + a Debug impl on
+  PagedSession) — deliberately clear of the pd-zerocopy round-15
+  transfer-path changes.
+- **(5) GATES (fishtank, own worktree
+  ~/.cache/tempura/gpu-remote/pd-paged, tip 0d99bac; DRAM prefixes).**
+  Workspace battery GREEN (engine 306, kernels 594, server 80 + the
+  rest); engine nixl 308/308; server nixl 80/80; Kani targeted harness
+  SUCCESSFUL; pd-server-equivalence.sh PASS (single + 3-concurrent +
+  streaming + chat parity, text-identical to mono); pd-quality.sh PASS
+  BOTH models — gemma-3-1b nll 14548.260667 (bits 40cc6a215d8c1ec1,
+  EXACTLY the merged-tip re-baseline) and qwen3-0.6B all four arms
+  BIT-EXACT vs mono, 0 NaN (16-chunk run: nll 13156.103714; the
+  8-chunk prefix reproduces the recorded 6270.444003 baseline exactly —
+  the recorded value was an 8-chunk run). Targeted equivalence tests:
+  test_forward_quantized_paged_resident_bitexact_{f32,f16} (multi-step
+  m=1 twin + m>1 gather fallback vs the contiguous session, bitwise).
+- **(6) MEASURED WIN.** The removed materialization (one-off micro-bench
+  on the gemma-3-1b serving shape, 26 layers × 4 kv heads × hd 256,
+  block 16): into_transfer = 28-30 ms at 353 tokens (71.7 MiB KV) and
+  132-145 ms at 2048 tokens (416 MiB) — 0.32-0.42 ms/MiB off the
+  hydration critical path per request — AND the contiguous copy's
+  MEMORY (one full KV duplicate per session: 71.7 MiB at 353 tokens,
+  416 MiB at 2048) no longer exists on the decode role. Decode
+  throughput: unchanged-or-better (the twin is the same op count, see
+  (1)). pd-bench-ttft (gemma, 128/512 targets, 3 reps, same-day
+  baseline = the branch point 6750546): the decode-side overhead
+  (pd_ttft − prefill_route) is a WASH at the 90-token arm and ~10-30 ms
+  at the 353-token arm on BOTH arms — the ~28 ms materialization saving
+  is inside the prefill-compute noise (±300 ms) at these sizes; the
+  micro-bench above is the honest attribution. NOTE: the same-day
+  baseline could NOT use origin/main tip — main is currently BROKEN
+  (tempura-server does not build: the qwen4-chat2 round added
+  `reasoning_content` to sse::ChunkDelta but missed the initializer in
+  server/src/pd.rs' stream_decode_sse — one-line fix needed, and the
+  pd-paged-decode merge will hit exactly that conflict site; the
+  resolution must add `reasoning_content: None`).
+- **(7) OPEN after this round:** paged-resident decode is v1
+  generic-arm only — MLA and bitnet configs still need into_transfer
+  (loud asserts); the fused graph-decode path has no paged arm (moot
+  for gemma-3 via rmsnorm_offset, live for plain llama Q4K serving —
+  a paged session on such a model silently takes the generic loop,
+  which is bit-DIFFERENT from graph decode: acceptable today because PD
+  gate models are gemma/qwen3, recorded for llama-class models); the
+  m>1 gather fallback materializes per call (teacher-forced eval only,
+  never serving decode); Fp8PagedKvCache has no resident arm.

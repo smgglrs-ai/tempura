@@ -284,11 +284,31 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   `nixl-vram`, forwarded through server+cli) puts the decode
   role's arrival arena in GPU memory, gated by
   `scripts/pd-server-equivalence-vram.sh` (the CUDA-prefix
-  variant of the equivalence suite). Paged-resident decode is
-  STILL OPEN: the CPU QUANTIZED forward has no paged-cache arm
-  (only the f32 path reads `session.paged_cache`), so
-  `PagedSession::into_transfer`'s contiguous materialization
-  stays.
+  variant of the equivalence suite). ROUND 16 (2026-12-07, branch
+  pd-paged-decode): **PAGED-RESIDENT DECODE LANDED** — the decode role
+  consumes the hydrated PagedKvCache DIRECTLY (no
+  `PagedSession::into_transfer` materialization):
+  `par_attention_decode_paged` (kernels) is the bit-exact paged twin of
+  the m=1 decode attention (same values, same op order, block-table row
+  addressing; Kani-gather bounds harness); `forward_quantized`'s generic
+  attention arm runs it at m=1 and a per-call gather at m>1 (bit-exact
+  through the unchanged dispatch); f16-storage models (use_f16_kv —
+  gemma-3-1b!) round every locally-appended K/V row through the cache's
+  exact f16 conversion before the paged append (`f16_storage_roundtrip`)
+  — without it the paged pool held raw f32 and near-tie tokens flipped
+  ~14 steps in (found by pd-server-equivalence); the server decodes via
+  `decode_from_paged_sink`/`InferenceSession::from_paged_session`, and
+  pd-quality's paged/nixlpaged arms SCORE paged-resident (HydratedSession
+  enum in net_transfer). Gates: pd-server-equivalence PASS,
+  pd-quality gemma 14548.260667 / qwen3 bit-exact all arms, engine
+  f32+f16-class bit-exact tests, Kani green. Measured: the
+  materialization (28 ms @ 353 tokens / 71.7 MiB, 145 ms @ 2048 /
+  416 MiB, ~0.35-0.42 ms/MiB) leaves the hydration critical path and the
+  contiguous copy's MEMORY (one full KV duplicate per session) is gone;
+  the decode twin measured 0.67-0.75x the contiguous kernel's time at
+  gemma decode shapes (no regression). v1 scope: the generic attention
+  arm only (MLA/bitnet configs assert; the fused graph-decode path is
+  contiguous-only — untouched).
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.
 

@@ -214,10 +214,10 @@ fn paged_total_pages(config: &tempura_engine::ModelConfig) -> usize {
 /// per-session PAGED assemblers (each landing block hydrates straight into
 /// a fresh PagedKvCache — the block table is the absorption point), and
 /// resolves the waiting request when a session hydrates. The hydrated
-/// PagedSession is materialized to the contiguous SessionTransfer the CPU
-/// decode worker consumes (v1 shape; paged-resident decode is the recorded
-/// follow-up). Runs on a plain thread (NixlReceiver::new blocks in accept
-/// and poll is synchronous — never on the async runtime).
+/// PagedSession is delivered AS-IS: decode consumes the paged pool
+/// directly (round 16, branch pd-paged-decode — no contiguous
+/// materialization). Runs on a plain thread (NixlReceiver::new blocks in
+/// accept and poll is synchronous — never on the async runtime).
 ///
 /// Round 13: transfer errors are ISOLATED per session — a corrupt flush
 /// or a rejected page fails only the session it belongs to while the
