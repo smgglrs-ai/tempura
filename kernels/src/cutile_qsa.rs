@@ -130,6 +130,7 @@ pub mod kernels {
         w: &Tensor<f32, { [-1] }>,
         meta: &Tensor<i32, { [-1] }>,
         kpool: i32,
+        inv_kpool: f32,
         inv_idx: f32,
         eps: f32,
     ) {
@@ -143,9 +144,9 @@ pub mod kernels {
             acc = acc + row;
             kk = kk + 1;
         }
-        // the CPU reference's /= kpool (true division)
-        let kpool_t: Tile<f32, { [IDX] }> = broadcast_scalar(kpool as f32, shape![IDX]);
-        let mean: Tile<f32, { [IDX] }> = true_div(acc, kpool_t);
+        // the CPU reference's /= kpool (the host passes the exact
+        // reciprocal; kpool is a power of two in every shipped model)
+        let mean: Tile<f32, { [IDX] }> = acc * broadcast_scalar(inv_kpool, shape![IDX]);
         // RMSNorm (the hc_norm formula)
         let sq: Tile<f32, { [IDX] }> = mean * mean;
         let sum: Tile<f32, { [] }> = reduce_sum(sq, 0i32);
@@ -609,6 +610,7 @@ impl CutileQsa {
         idx_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        debug_assert_eq!(kpool, kpool.next_power_of_two(), "qsa_pool_mean_norm: kpool pow2 (exact /= kpool)");
         if idx_raw.size() < kpool * idx_dim
             || w.size() < idx_dim
             || meta.size() < 3
@@ -637,6 +639,7 @@ impl CutileQsa {
                 wf,
                 metaf,
                 kpool as i32,
+                1.0 / kpool as f32,
                 1.0 / idx_dim as f32,
                 eps,
             )
