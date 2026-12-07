@@ -249,6 +249,7 @@ pub mod kernels {
     /// two plain D2D copies issued by the host (hist is a ping-pong
     /// pair -- no read/write overlap). `conv_w` is the TRANSPOSED
     /// [KERN, hc_dim] layout. Grid: hc.
+    #[cutile::entry()]
     pub fn q4_ple_conv_res<const H: i32>(
         res: &mut Tensor<f32, { [H] }>,
         gated: &Tensor<f32, { [-1] }>,
