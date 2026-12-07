@@ -649,7 +649,12 @@ impl EngineTask {
                 if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
                     eprintln!("[tick-timing] qwen4 m=1 forward={:?}", t_fwd.elapsed());
                 }
-                if entry.sample_and_emit(self.model.as_ref(), logits) {
+                let t_smp = std::time::Instant::now();
+                let done = entry.sample_and_emit(self.model.as_ref(), logits);
+                if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
+                    eprintln!("[tick-timing] qwen4 m=1 sample+emit={:?}", t_smp.elapsed());
+                }
+                if done {
                     completed.push(id);
                 }
             }
