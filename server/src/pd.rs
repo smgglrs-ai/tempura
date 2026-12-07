@@ -884,7 +884,48 @@ async fn stream_decode_sse(
             }
             let delta = text[prev_text.len()..].to_string();
             prev_text = text;
-            if delta.is_empty() {
+            if delta.is_empty() && !matches!(shape, StreamChunkShape::Chat) {
+                continue;
+            }
+            // Chat mirrors the monolithic path: the think-boundary tags are
+            // single SPECIAL tokens, so the filter must be fed per-token
+            // keep-specials text — accumulated decode() strips them and the
+            // boundary would never be seen.
+            if matches!(shape, StreamChunkShape::Chat) {
+                let token_text = tokenizer.decode_keep_special(&[t]).unwrap_or_default();
+                let (reasoning_delta, content_delta) = match thinking_filter.feed(&token_text) {
+                    crate::thinking::Delta::Reasoning(r) => (Some(r), None),
+                    crate::thinking::Delta::Content(c) => (None, Some(c)),
+                };
+                let reasoning_delta = reasoning_delta.filter(|r| !r.is_empty());
+                let content_delta = content_delta.filter(|c| !c.is_empty());
+                if reasoning_delta.is_none() && content_delta.is_none() {
+                    continue;
+                }
+                let chunk = crate::sse::ChatCompletionChunk {
+                    id: request_id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created: 0,
+                    model: model_name.clone(),
+                    choices: vec![crate::sse::ChunkChoice {
+                        index: 0,
+                        delta: crate::sse::ChunkDelta {
+                            role: None,
+                            content: content_delta,
+                            reasoning_content: reasoning_delta,
+                            tool_calls: None,
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                };
+                if ev_tx
+                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
             let data = match shape {
@@ -896,35 +937,9 @@ async fn stream_decode_sse(
                     "choices": [{ "index": 0, "text": delta, "finish_reason": null }],
                 })
                 .to_string(),
-                StreamChunkShape::Chat => {
-                    let (reasoning_delta, content_delta) = match thinking_filter.feed(&delta) {
-                        crate::thinking::Delta::Reasoning(r) => (Some(r), None),
-                        crate::thinking::Delta::Content(c) => (None, Some(c)),
-                    };
-                    if reasoning_delta.as_ref().is_some_and(|r| r.is_empty())
-                        || content_delta.as_ref().is_some_and(|c| c.is_empty())
-                    {
-                        continue;
-                    }
-                    let chunk = crate::sse::ChatCompletionChunk {
-                        id: request_id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created: 0,
-                        model: model_name.clone(),
-                        choices: vec![crate::sse::ChunkChoice {
-                            index: 0,
-                            delta: crate::sse::ChunkDelta {
-                                role: None,
-                                content: content_delta,
-                                reasoning_content: reasoning_delta,
-                                tool_calls: None,
-                            },
-                            finish_reason: None,
-                        }],
-                        usage: None,
-                    };
-                    serde_json::to_string(&chunk).unwrap()
-                }
+                // Chat is handled per-token above (keep-specials decode for
+                // the thinking filter); only text completions reach here.
+                StreamChunkShape::Chat => unreachable!("chat streamed above"),
             };
             if ev_tx.send(Ok(Event::default().data(data))).await.is_err() {
                 break;
