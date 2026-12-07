@@ -1055,6 +1055,68 @@ impl CutileMatMul {
     ///
     /// The returned tensor is written asynchronously. Do not read it on the CPU
     /// until `sync_stream()` has been called.
+    /// The coalesced m=1 GEMV with PER-K_PAD CALL SITES. The cutile
+    /// JIT's `LaunchSite` probe holds ONE resolution per source-level
+    /// call site: a single site serving many k_pads (every f32 weight
+    /// through one wrapper) THRASHES -- a recompile on every shape
+    /// change, and a recompile mid-CUDA-graph-capture switches the
+    /// thread's current context, which `cuCtxSetCurrent` rejects during
+    /// stream capture (DriverError 1). One match arm per common k_pad
+    /// gives each shape its own site: steady-state probe hits, no
+    /// recompiles, capture-legal. `a` [1, k_pad], `b` [n, k_pad],
+    /// `out` [n]; returns the written [n] tensor.
+    pub fn gemv_coalesced_into_sited(
+        stream: &Arc<Stream>,
+        a: &Arc<Tensor<f32>>,
+        b: &Arc<Tensor<f32>>,
+        out: Tensor<f32>,
+        n: usize,
+        k_pad: usize,
+    ) -> Result<Tensor<f32>> {
+        let z = out
+            .reshape(&[n])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+            .partition([1]);
+        macro_rules! gemv_site {
+            ($kp:literal, $bk:literal) => {
+                unsafe {
+                    kernels::cutile_gemv_coalesced(z, Arc::clone(a), Arc::clone(b))
+                        .generics(vec![$bk.to_string(), $kp.to_string()])
+                        .async_on(stream)
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                }
+            };
+        }
+        let (z, _a, _b) = match k_pad {
+            128 => gemv_site!(128, 128),
+            256 => gemv_site!(256, 128),
+            512 => gemv_site!(512, 512),
+            1024 => gemv_site!(1024, 512),
+            2048 => gemv_site!(2048, 512),
+            4096 => gemv_site!(4096, 512),
+            8192 => gemv_site!(8192, 512),
+            16384 => gemv_site!(16384, 512),
+            32768 => gemv_site!(32768, 512),
+            _ => {
+                // generic fallback (a distinct site per exotic shape is
+                // not worth the arms; a capture over these thrashes and
+                // fails -- the engine's graph eligibility excludes them)
+                let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128usize };
+                unsafe {
+                    kernels::cutile_gemv_coalesced(z, Arc::clone(a), Arc::clone(b))
+                        .generics(vec![bk.to_string(), k_pad.to_string()])
+                        .async_on(stream)
+                        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                }
+            }
+        };
+        let flat = z
+            .unpartition()
+            .reshape(&[n])
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(flat)
+    }
+
     pub unsafe fn submit_gemv_coalesced_d2d_into(
         &self,
         a: &Arc<Tensor<f32>>,

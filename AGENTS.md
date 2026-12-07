@@ -147,6 +147,19 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     `disaggregated.rs` (`PrefillWorker`/`DecodeWorker` traits +
     `SessionTransfer`), `net_transfer.rs` (p24 network KV transfer:
     page-granular SessionTransfer protocol, out-of-order `PageAssembler`,
+    ROUND 15 (2026-12-07, branch pd-zerocopy): the ship path serializes
+    pages straight from source memory — `TransferEndpoint::send_page`
+    takes borrowed payload slices (`send_transfer_pages`/
+    `send_paged_cache_pages` iterate a SessionTransfer / pool pages in
+    place, byte-identical to the owned-page path by the shared frame
+    writer; the server's prefill role ships directly from the transfer,
+    killing the per-request PagedKvCache staging + page-split clone
+    passes; `PagedPageAssembler::insert` no longer clones), and an
+    OPT-IN zero-copy multi-desc flush (`TEMPURA_NIXL_ZC=1`,
+    `NixlSender::zc_register`/`send_page_zc` — nixl pairs descs BY
+    INDEX, receiver unchanged, bit-exact-gated) is a measured NET LOSS
+    on nixl 1.3 (per-desc UCX puts; revisit with nixl ≥1.4
+    `NIXL_UCX_SGL_ENABLE` + stride descs),
     loopback endpoint — always compiled; PAGED path (2026-12-04):
     `paged_to_pages`/`PagedPageAssembler`/`PagedSessionReceiver` ship a
     PagedKvCache session's logical blocks and hydrate them into a fresh
@@ -165,7 +178,19 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     DOUBLE-BUFFERED `[slot0|slot1|ack word]`, flushes are seq-numbered,
     and the sender blocks on the ack word (remote NIXL Read) before
     reusing a slot — back-to-back flushes are safe, one sender per
-    receiver; the arena size is ADAPTIVE (round 9): a receiver built
+    receiver; SENDER RECONNECT (round 16, v3 protocol): the metadata
+    exchange grants an EPOCH GENERATION per sender lifetime (the Tcp
+    sidecar accepts and serves the announcement to EVERY connecting
+    sender — serve-once is gone; announcement wire v3 appends u64 gen,
+    v2/legacy decode as 0), flush notifications carry "gen:seq:len",
+    a newer generation at the receiver RESETS its SeqTracker (a dead
+    sender's late in-flight flushes are dropped, never re-applied),
+    and the ack word packs `(gen<<32)|applied` — strictly monotone
+    lexicographically (Verus-proven), so a reconnecting sender (gen
+    >= 2) waits for `(gen,0)` before its first flush and a stale
+    pre-epoch word can never license a write; recovery semantics:
+    unarrived/unconsumed pages of the dead sender are LOST, the
+    client retry re-ships; the arena size is ADAPTIVE (round 9): a receiver built
     with a model config derives its slots from the model's worst-case
     session (`net_transfer::session_stream_bytes` at max_seq_len, exact
     header+framing+payload arithmetic, Kani-verified), floored at
@@ -277,10 +302,17 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   hydrator (a corrupt flush/rejected page fails only its session —
   attributable because framing is header-first and the receiver
   delivers a corrupt flush's pre-corruption events; infra-level
-  backend errors stay global); POISONED-SENDER DETECTION (a failed
-  ship drops the sender and later triggers fail fast with the
-  restart instruction — a real reconnect needs seq-reset
-  coordination, recorded open); `--pd-vram-arena` (feature
+  backend errors stay global); SENDER RECONNECT (round 16,
+  replaces round-13's permanent poison: a failed ship drops the
+  sender; the NEXT handoff eagerly reconnects a fresh NixlSender
+  BEFORE the prefill forward — the decode role NEVER restarts, its
+  sidecar serves the announcement to every connecting sender, and
+  the new sender's EPOCH GENERATION resets the receiver's
+  SeqTracker; the ack word packs (gen<<32)|applied so a stale
+  pre-epoch word can never license a write — recovery = client
+  retry, gate `scripts/pd-reconnect.sh` (real kill -9 of the
+  prefill role, between requests AND mid-request));
+  `--pd-vram-arena` (feature
   `nixl-vram`, forwarded through server+cli) puts the decode
   role's arrival arena in GPU memory, gated by
   `scripts/pd-server-equivalence-vram.sh` (the CUDA-prefix
@@ -633,7 +665,17 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       FIXED: the tempura-kernels Q5_K vec_dot qh layout bug (inflated
       every Q5K dot since translation; found by the ladder) and the
       loader now keeps all registry-covered quant types mmap-typed
-      (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32
+      (Q8_0/Q5K/Q2K/Q3K/IQ*) instead of dequanting to f32. CHAT
+      INTEGRATION (2026-12-07, branch qwen4-chat2, see docs/status):
+      the GGUF ships no tokenizer.chat_template — the HF
+      tokenizer-compat chat template (engine/src/templates/qwen4.jinja)
+      is the arch-keyed fallback, byte-exact vs the transformers
+      apply_chat_template oracle (golden test); the server streams
+      reasoning as reasoning_content (think-block filter, both SSE and
+      non-stream), renders+parses Qwen4-format tool calls
+      (Qwen4Parser), and accepts enable_thinking / reasoning_effort
+      passthrough; server smokes on the 35B GPU forward coherent and
+      raw-prompt-baseline-identical
   - 2026-12-04e (branch qwen4-gpu): **GPU STAGE 1** — every projection
       GEMM on the device through the `CutileGpuModel::qwen4_gpu_qmm`
       HOST BRIDGE (upload -> gemm_any_d2d_slot -> download; Q4Exec in
@@ -741,6 +783,33 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   (multi-step decode carry + prefill-after-decode flush) <= 1e-3;
   32-chunk ppl gate see docs/status 2026-12-05e. Prefill unchanged
   (the stage-1 bridge).
+- 2026-12-07 (branch qwen4-graph): **THE m=1 DECODE CUDA GRAPH**
+  (forward_qwen4_res_graph, the mla-graph template SEGMENTED around
+  the in-step host work: the PLE bridge + every QSA layer's top-k
+  oracle break the captured region — ~12 segments; everything else
+  captured; per-session graphs on InferenceSession.q4_graph, 3-step
+  warm-up, pointer-fingerprint validation, bounded capture retries;
+  kv appends through kv_scatter_write at DEVICE-READ offsets;
+  sentinel-padded FIXED cells counts for the gather; the grouped-MoE
+  m=1 combine ON DEVICE (kernels q4_moe_combine, ascending-expert
+  order); TEMPURA_NO_Q4_GRAPH bisects). Server tg64 19.2 -> 47.9 /
+  tg128 19.0 -> 54.3 tok/s (2.5-2.9x); BIT-IDENTICAL to eager (the
+  tiny per-step test + the 35B 2-chunk nll EXACT); 32-chunk ppl gate
+  PASS 6.138 = 1.0145x fresh llama 6.0506 (0 NaN, ~11 s/chunk).
+  FOUR capture blockers fixed: (a) the cutile LaunchSite holds ONE
+  resolution per call site — per-k_pad SITED GEMVs
+  (CutileMatMul::gemv_coalesced_into_sited) kill the recompile-per-
+  shape thrash (a LATENT hazard for the MLA decode graph too);
+  (b) cuda-oxide's retirement thread poisons the context's sticky
+  error state when its deferred frees land mid-capture — a LOCAL
+  cuda-oxide patch (scripts/cuda-oxide-capture-tolerance.patch,
+  pending upstream) makes bind/free retry through the capture
+  window; (c) the f32 m=1 route is the coalesced GEMV into a pooled
+  out_buf (the tiled GEMM's zeros+sync_on lock is capture-illegal);
+  (d) the stage-B wrong-pool ret class round two (k/q_idx/v drained
+  rs.q) + capture-legal raw-cuMemAlloc pool misses + SILU_B-
+  divisible shared widths (eligibility). See docs/status
+  2026-12-07.
 - 2026-12-06 (branch qwen4-gpu6): **GPU STAGE B — the QSA attention
   on device** (kernels/src/cutile_qsa.rs NEW: strided per-head
   QK-norm, table-driven IMROPE (frozen pairs = (1,0) identity), the

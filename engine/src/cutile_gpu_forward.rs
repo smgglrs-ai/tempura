@@ -301,6 +301,108 @@ impl Drop for HybridDecodeGraph {
 unsafe impl Send for HybridDecodeGraph {}
 unsafe impl Sync for HybridDecodeGraph {}
 
+/// Host work executed between two captured segments of the qwen4 m=1
+/// decode graph (the in-step values that cannot be captured: the QSA
+/// top-k oracle and the PLE bridge). Runs as PLAIN stream ops + host
+/// compute at replay, exactly as the eager path does inline.
+enum Q4Break {
+    /// PLE at its layer: res D2H -> apply_ple (host) -> res H2D.
+    Ple,
+    /// QSA attention layer `gi`: k_raw mirror + pooled maintenance +
+    /// pool_scores (plain launch) + host top-k + cells H2D. `qi_r` is
+    /// the layer's roped indexer query -- the replay's plain
+    /// pool_scores launch reads it, so the graph set keeps it alive.
+    Qsa {
+        gi: usize,
+        qi_r: Arc<Tensor<f32>>,
+    },
+}
+
+/// One captured segment of the qwen4 m=1 decode step + the host break
+/// (if any) that follows its replay.
+struct Q4GraphSeg {
+    cu_exec: cuda_core::sys::CUgraphExec,
+    cu_graph: cuda_core::sys::CUgraph, // kept alive; node handles reference it
+    brk: Option<Q4Break>,
+}
+
+/// The qwen4 m=1 decode CUDA graph (the mla-graph template applied to
+/// forward_qwen4_res, SEGMENTED around the in-step host work: the PLE
+/// bridge and every QSA layer's top-k selection break the captured
+/// region, so the step replays as ~12 segment launches + the same host
+/// helpers the eager path runs inline). BIT-IDENTICAL to the eager
+/// default arm: the segments contain only the kernels and D2D copies
+/// the eager path issues in the same order; every per-step value is
+/// either device-read (kv append offsets via kv_scatter_write) or
+/// refreshed pre-step (embedding row, rope table content).
+struct Qwen4DecodeGraph {
+    segs: Vec<Q4GraphSeg>,
+    device: Arc<cuda_core::Device>,
+    /// Pointer fingerprint of every persistent buffer the segments
+    /// bake (validated per replay; a mismatch re-captures).
+    fp: Vec<u64>,
+    /// The GDN conv-history buffer each layer's captured conv READS
+    /// (the eager path ping-pongs hist_cur; replays always read this
+    /// index, so the pre-step realigns by copying when hist_cur
+    /// differs).
+    gdn_hist_read: Vec<usize>,
+    /// The lm_head output buffer (pooled out_buf, kept alive by this
+    /// Arc; the driver downloads the logits from it).
+    logits_buf: Arc<Tensor<f32>>,
+}
+
+impl Drop for Qwen4DecodeGraph {
+    fn drop(&mut self) {
+        let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
+        for seg in &self.segs {
+            if !seg.cu_exec.is_null() {
+                let _ = unsafe { cuda_core::sys::cuGraphExecDestroy(seg.cu_exec) };
+            }
+            if !seg.cu_graph.is_null() {
+                let _ = unsafe { cuda_core::sys::cuGraphDestroy(seg.cu_graph) };
+            }
+        }
+    }
+}
+
+// SAFETY: the exec handles are only ever used from a single inference
+// thread; the Arc<Tensor> handles are cuda-core Send types.
+unsafe impl Send for Qwen4DecodeGraph {}
+unsafe impl Sync for Qwen4DecodeGraph {}
+
+/// Per-session qwen4 graph state (stored on the InferenceSession so
+/// multi-client serving keeps one graph per session and drops it with
+/// the session).
+pub struct Qwen4SessionGraph {
+    pub graph: Option<Qwen4DecodeGraph>,
+    /// Eager steps run after the last invalidation (3 = capture).
+    pub warmups: usize,
+    /// A capture failure disables the graph for this session's lifetime.
+    pub unsupported: bool,
+}
+
+impl Default for Qwen4SessionGraph {
+    fn default() -> Self {
+        Self {
+            graph: None,
+            warmups: 0,
+            unsupported: false,
+        }
+    }
+}
+
+/// Capture-pass controller threaded through forward_qwen4_res_body:
+/// `Some` = the body's stream ops are being RECORDED (not executed);
+/// the break helpers skip their work (plain ops + state mutations) but
+/// keep the pool rets so every baked buffer stays pool-owned.
+struct Q4GraphCapture {
+    segs: Vec<Q4GraphSeg>,
+    open: bool,
+    logits_buf: Option<Arc<Tensor<f32>>>,
+    gdn_hist_read: Vec<usize>,
+    failed: bool,
+}
+
 /// Which numerics contract `forward_decode_inner` must honor.
 ///
 /// `Wrapper` is the single-seq CUDA-graph path used by the wrapper's own
@@ -1192,6 +1294,9 @@ struct Qwen4GpuState {
     /// blob's stored K exceeds e_inter).
     down_stage: RefCell<Option<Arc<Tensor<f32>>>>,
     slots: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// The f32 router GEMV output row [n_experts] (the coalesced-GEMV
+    /// route into a pooled cell).
+    router_out: RefCell<Option<Arc<Tensor<f32>>>>,
     /// Prefill (m>1) grouped-MoE cells.
     prefill: Qwen4PrefillState,
 }
@@ -1302,6 +1407,16 @@ struct Qwen4ResGpu {
     /// QSA end-of-step staging [n_attn * 2 * kv_dim] (k/v rows, one
     /// download per step mirrors the host cache).
     qsa_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// QSA in-step k_raw staging [n_attn * idx_dim]: the captured
+    /// segment D2D-copies each layer's indexer-k GEMV output here (the
+    /// pooled out_buf would be clobbered by later GEMVs before the
+    /// break's download); the break work downloads row gi.
+    qsa_kraw_stage: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// QSA per-layer k/v append row offsets [n_attn] i32 -- DEVICE-READ
+    /// by the kv_scatter_write appends (the offsets advance every step,
+    /// so a captured launch must read them from memory). Refreshed
+    /// pre-step (host H2D) from the session's slot lengths.
+    qsa_off: RefCell<Option<Arc<Tensor<i32>>>>,
 }
 
 pub struct CutileGpuModel {
@@ -1320,6 +1435,12 @@ pub struct CutileGpuModel {
     /// it off (bisect); the runtime check re-reads the env.
     q4_res: RefCell<Option<Qwen4ResGpu>>,
     q4_res_calls: std::sync::atomic::AtomicU64,
+    /// Test override that force-disables the qwen4 decode graph (the
+    /// env bisect is process-wide; the Cell flips arms in-process).
+    q4_graph_test_off: Cell<bool>,
+    /// qwen4 decode-graph replay counter (the engine test's
+    /// actually-ran assertion).
+    q4_graph_replays: std::sync::atomic::AtomicU64,
     /// Stage-B QSA device-path call counter (the engine test's
     /// eligibility assertion).
     q4_qsa_calls: std::sync::atomic::AtomicU64,
@@ -5915,6 +6036,7 @@ impl CutileGpuModel {
                 silu_scratch: RefCell::new(None),
                 down_stage: RefCell::new(None),
                 slots: RefCell::new(None),
+                router_out: RefCell::new(None),
                 prefill: Qwen4PrefillState::default(),
             })
         };
@@ -5970,6 +6092,8 @@ impl CutileGpuModel {
             qwen4s: RefCell::new(qwen4s_state),
             q4_res: RefCell::new(q4_res_state),
             q4_res_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_graph_test_off: Cell::new(false),
+            q4_graph_replays: std::sync::atomic::AtomicU64::new(0),
             q4_qsa_calls: std::sync::atomic::AtomicU64::new(0),
             qwen4_moe_enabled: Cell::new(std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err()),
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
@@ -6464,6 +6588,8 @@ impl CutileGpuModel {
             qwen4s: RefCell::new(None),
             q4_res: RefCell::new(None),
             q4_res_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_graph_test_off: Cell::new(false),
+            q4_graph_replays: std::sync::atomic::AtomicU64::new(0),
             q4_qsa_calls: std::sync::atomic::AtomicU64::new(0),
             qwen4_moe_enabled: Cell::new(true),
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
@@ -7001,6 +7127,48 @@ impl CutileGpuModel {
             .stream()
             .synchronize()
             .expect("download_last_row_compact: sync failed");
+        out
+    }
+
+    /// Download a bare (non-Arc) device tensor reference (one D2H +
+    /// sync).
+    fn download_tensor_ref(&self, t: &Tensor<f32>) -> Vec<f32> {
+        let n = t.size();
+        let mut out = vec![0.0f32; n];
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<f32>(
+                out.as_mut_ptr(),
+                t.device_pointer().cu_deviceptr(),
+                n,
+                self.matmul.stream(),
+            )
+        }
+        .expect("download_tensor_ref: D->H copy failed");
+        self.matmul
+            .stream()
+            .synchronize()
+            .expect("download_tensor_ref: sync failed");
+        out
+    }
+
+    /// Download `n` elements at byte offset `off*4` of a flat device
+    /// tensor (a row slice of a staging buffer; one D2H + sync).
+    fn download_range(&self, t: &Arc<Tensor<f32>>, off: usize, n: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        let src = t.device_pointer().cu_deviceptr() + (off * std::mem::size_of::<f32>()) as u64;
+        unsafe {
+            cuda_core::memcpy_dtoh_async::<f32>(
+                out.as_mut_ptr(),
+                src,
+                n,
+                self.matmul.stream(),
+            )
+        }
+        .expect("download_range: D->H copy failed");
+        self.matmul
+            .stream()
+            .synchronize()
+            .expect("download_range: sync failed");
         out
     }
 
@@ -11319,9 +11487,29 @@ impl CutileGpuModel {
                 )
             }
             .into();
-            self.matmul
-                .forward_bt_device_to_device(&a, &dw.tensor, 1, dw.n, dw.k_pad)
-                .ok()?
+            // m=1 coalesced GEMV (capture-legal, no per-call output
+            // alloc): the pooled [n_experts] cell, the per-k_pad SITED
+            // route (no mid-capture recompiles)
+            let out_cell = self.mla_take_buf(&st.router_out, dw.n);
+            let view: Tensor<f32> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_cell.device_pointer().cu_deviceptr(),
+                    out_cell.context().clone(),
+                    vec![dw.n as i32],
+                    vec![1],
+                )
+            };
+            let r = tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
+                stream,
+                &a,
+                &dw.tensor,
+                view,
+                dw.n,
+                dw.k_pad,
+            )
+            .ok()?;
+            *st.router_out.borrow_mut() = Some(out_cell.clone());
+            Arc::new(r)
         } else {
             self.gemm_any_d2d_slot(&x, &router_name, 1, SLOT_Q4_BRIDGE)
         };
@@ -11465,9 +11653,15 @@ impl CutileGpuModel {
         // -- 5. on-device SiLU ------------------------------------------------
         let act = {
             let mut sc = st.silu_scratch.borrow_mut();
-            self.cutile_elementwise
-                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream)
-                .ok()?
+            let r = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream);
+            if let Err(e) = &r {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: moe silu failed: {e:?}");
+                }
+            }
+            r.ok()?
         };
         *st.silu_scratch.borrow_mut() = Some(act.clone());
         // -- 6. grouped down ----------------------------------------------------
@@ -14295,6 +14489,10 @@ impl CutileGpuModel {
             .filter(|t| t.size() == n)
             .map(Arc::new)
             .unwrap_or_else(|| {
+                assert!(
+                    !tempura_kernels::q4_capture_active(),
+                    "[q4-graph] mla cell miss n={n} during capture (an unwarmed buffer)"
+                );
                 Arc::new(
                     api::zeros::<f32>(&[n])
                         .sync_on(stream)
@@ -26037,6 +26235,10 @@ impl CutileGpuModel {
             match bufs.get(&pad) {
                 Some(buf) => buf.clone(),
                 None => {
+                    assert!(
+                        !tempura_kernels::q4_capture_active(),
+                        "[q4-graph] pad buffer miss pad={pad} during capture (an unwarmed buffer)"
+                    );
                     let buf = Arc::new(
                         api::zeros::<f32>(&[pad])
                             .sync_on(stream)
@@ -26071,12 +26273,42 @@ impl CutileGpuModel {
         name: &str,
         slot: usize,
     ) -> Arc<Tensor<f32>> {
+        let stream = self.matmul.stream();
         if let Some(dw) = self.device_weights.get(name) {
             let padded = self.q4_pad_operand(rs, a, valid_k, dw.k_pad);
             let a2: Arc<Tensor<f32>> = padded
                 .reshape(&[1, dw.k_pad])
                 .expect("q4_gemm_m1: f32 operand reshape")
                 .into();
+            if dw.k_pad.is_multiple_of(128) {
+                // m=1 coalesced GEMV into a pooled out_buf: async_on
+                // (CUDA-graph capture-legal -- the tiled GEMM's
+                // zeros+sync_on execution lock is not), and no fresh
+                // output alloc per call. Both arms share this route
+                // (the bit-identity bar).
+                let owned = rs
+                    .q
+                    .out_buf(stream, dw.n)
+                    .expect("q4_gemm_m1: f32 out_buf");
+                let view: Tensor<f32> = unsafe {
+                    Tensor::<f32>::borrow_raw_parts(
+                        owned.device_pointer().cu_deviceptr(),
+                        owned.context().clone(),
+                        vec![dw.n as i32],
+                        vec![1],
+                    )
+                };
+                tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
+                    stream,
+                    &a2,
+                    &dw.tensor,
+                    view,
+                    dw.n,
+                    dw.k_pad,
+                )
+                .unwrap_or_else(|e| panic!("q4_gemm_m1: f32 GEMV {name} failed: {e}"));
+                return owned;
+            }
             let out = self
                 .matmul
                 .forward_bt_device_to_device(&a2, &dw.tensor, 1, dw.n, dw.k_pad)
@@ -26450,6 +26682,8 @@ impl CutileGpuModel {
             qsa_cells: RefCell::new(None),
             qsa_table: RefCell::new(None),
             qsa_stage: RefCell::new(None),
+            qsa_kraw_stage: RefCell::new(None),
+            qsa_off: RefCell::new(None),
         }))
     }
 
@@ -26683,6 +26917,7 @@ impl CutileGpuModel {
         gi: usize,
         cur: &Arc<Tensor<f32>>,
         p0: usize,
+        mut gctl: Option<&mut Q4GraphCapture>,
     ) -> Arc<Tensor<f32>> {
         let cfg = &self.config;
         let q4x = cfg.qwen4.as_ref().unwrap();
@@ -26698,8 +26933,15 @@ impl CutileGpuModel {
         let top_pools = q4x.indexer_top_k / kpool;
         let eps = cfg.layer_norm_eps;
         let stream = self.matmul.stream();
-        let g = &rs.qsa_geom[gi];
-        let prefix = format!("model.layers.{}", g.layer);
+        let (g_layer, g_attn_idx, g_has_q_gate) = {
+            let g = &rs.qsa_geom[gi];
+            (g.layer, g.attn_idx, g.has_q_gate)
+        };
+        let prefix = format!("model.layers.{g_layer}");
+        let capturing = gctl.is_some();
+        // the FIXED padded cells count (the real selection length is
+        // data-dependent; the captured gather kernel bakes n_cells)
+        let n_cells_fixed = top_pools * kpool + kpool - 1;
 
         // -- projections (m=1 GEMVs; q4_gemm_m1 D2D-copies every quant
         //    output into a path-owned buffer -- the clobbering rule) --
@@ -26770,7 +27012,7 @@ impl CutileGpuModel {
         let qnw = norm(&format!("{prefix}.self_attn.q_norm.weight"));
         let knw = norm(&format!("{prefix}.self_attn.k_norm.weight"));
         let iqnw = norm(&format!("{prefix}.self_attn.indexer_q_norm.weight"));
-        let q_stride = if g.has_q_gate { 2 } else { 1 };
+        let q_stride = if g_has_q_gate { 2 } else { 1 };
         let q_n = rs
             .qsa
             .head_rmsnorm(stream, &qfull, &qnw, n_heads, head_dim, eps, q_stride, 0)
@@ -26783,8 +27025,11 @@ impl CutileGpuModel {
             .qsa
             .head_rmsnorm(stream, &q_idx, &iqnw, n_idx_h, idx_dim, eps, 1, 0)
             .expect("qsa_sublayer_gpu: idx q norm");
-        rs.qsa.ret_arc(k);
-        rs.qsa.ret_arc(q_idx);
+        // (k/q_idx are q4_gemm_m1 out_bufs -- the rs.q pool; the stage-B
+        // wrong-pool rets silently drained rs.q, one synced alloc per
+        // step -- capture-fatal)
+        rs.q.ret_arc(k);
+        rs.q.ret_arc(q_idx);
         tick("norm");
 
         // -- table-driven partial IMROPE (the step table, all layers) --
@@ -26808,32 +27053,45 @@ impl CutileGpuModel {
         tick("rope");
 
         // -- k/v pool append (device mirror + the staging row) ---------
+        // The write offset is DEVICE-READ (kv_scatter_write): the offset
+        // advances every step, so a captured launch must read it from
+        // memory -- the prelude refreshes rs.qsa_off from the session's
+        // slot lengths. Capacity is ensured pre-step (a growth inside a
+        // captured segment would be a synced alloc).
         let stage = rs.qsa_stage.borrow().clone().expect("qsa_sublayer_gpu: stage");
+        let kraw_stage = rs
+            .qsa_kraw_stage
+            .borrow()
+            .clone()
+            .expect("qsa_sublayer_gpu: kraw stage");
+        let off_cell = rs.qsa_off.borrow().clone().expect("qsa_sublayer_gpu: offsets cell");
         {
             let sd = session.q4_qsa_dev.as_mut().unwrap();
             let slot = &mut sd.slots[gi];
-            if slot.cap < slot.len + 1 {
-                let new_cap = (slot.len + 1).max(1024).next_power_of_two();
-                slot.k = Self::qsa_grow_pool(stream, &slot.k, slot.len, new_cap, kv_dim);
-                slot.v = Self::qsa_grow_pool(stream, &slot.v, slot.len, new_cap, kv_dim);
-                slot.cap = new_cap;
-            }
-            let off = slot.len * kv_dim;
-            unsafe {
-                cuda_core::memcpy_dtod_async::<f32>(
-                    slot.k.device_pointer().cu_deviceptr() + (off * 4) as u64,
+            debug_assert!(
+                slot.cap >= slot.len + 1,
+                "qsa_sublayer_gpu: pool capacity (the prelude ensure missed)"
+            );
+            let off_ptr = off_cell.device_pointer().cu_deviceptr() + (gi * 4) as u64;
+            self.kv_scatter_write
+                .copy_with_device_offset(
                     k_r.device_pointer().cu_deviceptr(),
-                    kv_dim,
-                    stream,
+                    slot.k.device_pointer().cu_deviceptr(),
+                    off_ptr,
+                    kv_dim as u32,
+                    stream.cu_stream(),
                 )
                 .expect("qsa_sublayer_gpu: k append failed");
-                cuda_core::memcpy_dtod_async::<f32>(
-                    slot.v.device_pointer().cu_deviceptr() + (off * 4) as u64,
+            self.kv_scatter_write
+                .copy_with_device_offset(
                     v.device_pointer().cu_deviceptr(),
-                    kv_dim,
-                    stream,
+                    slot.v.device_pointer().cu_deviceptr(),
+                    off_ptr,
+                    kv_dim as u32,
+                    stream.cu_stream(),
                 )
                 .expect("qsa_sublayer_gpu: v append failed");
+            unsafe {
                 // the end-of-step staging row (ONE download per step
                 // mirrors the host cache)
                 cuda_core::memcpy_dtod_async::<f32>(
@@ -26850,18 +27108,203 @@ impl CutileGpuModel {
                     stream,
                 )
                 .expect("qsa_sublayer_gpu: v stage failed");
+                // the k_raw staging row (the pooled out_buf would be
+                // clobbered by later GEMVs before the break download)
+                cuda_core::memcpy_dtod_async::<f32>(
+                    kraw_stage.device_pointer().cu_deviceptr() + (gi * idx_dim * 4) as u64,
+                    k_raw.device_pointer().cu_deviceptr(),
+                    idx_dim,
+                    stream,
+                )
+                .expect("qsa_sublayer_gpu: kraw stage failed");
             }
-            slot.len += 1;
+            if !capturing {
+                slot.len += 1;
+            }
         }
         rs.qsa.ret_arc(k_r);
-        rs.qsa.ret_arc(v);
+        rs.q.ret_arc(v);
         tick("append");
+
+        // -- the in-step host break --------------------------------------
+        // Eager: the idx mirror + pooled maintenance + the PLAIN
+        // pool_scores launch + host top-k + cells upload run inline
+        // (the exact eager order). Capture pass: the segment ENDS here,
+        // the work is skipped (its ops are plain, its state mutations
+        // are re-done by the replay driver) and the next segment opens
+        // after it.
+        if let Some(ctl) = gctl.as_deref_mut() {
+            ctl.seg_end(&stream);
+        }
+        let (cells_view, brk) = self.q4_qsa_break(
+            rs,
+            session,
+            q4state,
+            qw,
+            gi,
+            qi_r,
+            k_raw,
+            p0,
+            n_cells_fixed,
+            capturing,
+        );
+        if let Some(ctl) = gctl.as_deref_mut() {
+            ctl.seg_begin(&stream, brk);
+        }
+        tick("select");
+
+        // -- selected-cells gather attention ---------------------------
+        let (k_arc, v_arc) = {
+            let sd = session.q4_qsa_dev.as_ref().unwrap();
+            let slot = &sd.slots[gi];
+            (slot.k.clone(), slot.v.clone())
+        };
+        let attn_scale = 1.0 / (head_dim as f32).sqrt();
+        let attn_out = rs
+            .qsa
+            .gather_attn(
+                stream,
+                &q_r,
+                &k_arc,
+                &v_arc,
+                &cells_view,
+                n_cells_fixed,
+                n_heads,
+                head_dim,
+                kv_dim,
+                n_kv_heads,
+                attn_scale,
+            )
+            .expect("qsa_sublayer_gpu: gather attention");
+        rs.qsa.ret_arc(q_r);
+        tick("gather");
+
+        // -- sigmoid output gate + o_proj ------------------------------
+        let attn_t = Arc::try_unwrap(attn_out).expect("qsa_sublayer_gpu: attn out reclaim");
+        let attn_t = if g_has_q_gate {
+            rs.qsa
+                .sigmoid_mul(stream, attn_t, &qfull, n_heads, head_dim)
+                .expect("qsa_sublayer_gpu: sigmoid gate")
+        } else {
+            attn_t
+        };
+        rs.q.ret_arc(qfull);
+        let attn_arc = Arc::new(attn_t);
+        let block_out = self.q4_gemm_m1(
+            rs,
+            &attn_arc,
+            q_dim,
+            &format!("{prefix}.self_attn.o_proj.weight"),
+            SLOT_Q4_QSA_O,
+        );
+        rs.qsa.ret_arc(attn_arc);
+
+        // -- the persistent block cell (the existing attention-arm
+        //    pattern: D2D into the cell, ret the GEMV output) ----------
+        let mut block_cell = rs.block.borrow_mut().take();
+        let block_t = match block_cell.take() {
+            Some(t) if t.size() == h => t,
+            _ => api::zeros::<f32>(&[h])
+                .sync_on(stream)
+                .expect("qsa_sublayer_gpu: block cell alloc failed"),
+        };
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                block_t.device_pointer().cu_deviceptr(),
+                block_out.device_pointer().cu_deviceptr(),
+                h,
+                stream,
+            )
+            .expect("qsa_sublayer_gpu: block D2D failed");
+        }
+        rs.q.ret_arc(block_out);
+        tick("oproj");
+        let _ = t_start;
+        self.q4_qsa_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Arc::new(block_t)
+    }
+
+    /// The QSA in-step host break (see qsa_sublayer_gpu). Eager: runs
+    /// the full work then returns the pool rets (k_raw/qi_r by value)
+    /// and a dummy cells view. Capture pass: SKIPS the work (the plain
+    /// ops re-run at replay; the state mutations are the replay
+    /// driver's), rets k_raw to the pool (its baked buffer stays
+    /// pool-owned) and returns the break meta holding qi_r (the
+    /// replay's plain pool_scores launch reads it).
+    #[allow(clippy::too_many_arguments)]
+    fn q4_qsa_break(
+        &self,
+        rs: &mut Qwen4ResGpu,
+        session: &mut InferenceSession,
+        q4state: &mut crate::qwen4::Qwen4State,
+        qw: &QuantizedWeights,
+        gi: usize,
+        qi_r: Arc<Tensor<f32>>,
+        k_raw: Arc<Tensor<f32>>,
+        p0: usize,
+        n_cells_fixed: usize,
+        capturing: bool,
+    ) -> (Arc<Tensor<i32>>, Option<Q4Break>) {
+        if capturing {
+            rs.q.ret_arc(k_raw);
+            let cells_buf = rs
+                .qsa_cells
+                .borrow()
+                .clone()
+                .expect("q4_qsa_break: cells buf (the prelude ensures it)");
+            let view =
+                tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+            (view, Some(Q4Break::Qsa { gi, qi_r }))
+        } else {
+            let view = self.q4_qsa_break_work(rs, session, q4state, qw, gi, &qi_r, p0, n_cells_fixed);
+            rs.q.ret_arc(k_raw);
+            rs.qsa.ret_arc(qi_r);
+            (view, None)
+        }
+    }
+
+    /// The QSA break's host work, shared by the eager path and the
+    /// replay driver: the k_raw mirror download (from the staging row),
+    /// the idx_raw update, the pooled-row maintenance (the exact CPU
+    /// oracle; one small H2D when this step completes a pool), the
+    /// PLAIN pool_scores launch (not captured -- its grid grows with
+    /// n_visible), the scores download, the host top-k selection, and
+    /// the padded-cells upload. No pool rets here (mode-dependent).
+    #[allow(clippy::too_many_arguments)]
+    fn q4_qsa_break_work(
+        &self,
+        rs: &Qwen4ResGpu,
+        session: &mut InferenceSession,
+        q4state: &mut crate::qwen4::Qwen4State,
+        qw: &QuantizedWeights,
+        gi: usize,
+        qi_r: &Arc<Tensor<f32>>,
+        p0: usize,
+        n_cells_fixed: usize,
+    ) -> Arc<Tensor<i32>> {
+        let cfg = &self.config;
+        let q4x = cfg.qwen4.as_ref().unwrap();
+        let head_dim = cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * head_dim;
+        let idx_dim = q4x.indexer_head_dim;
+        let n_idx_h = q4x.indexer_n_heads;
+        let kpool = q4x.kpool;
+        let top_pools = q4x.indexer_top_k / kpool;
+        let eps = cfg.layer_norm_eps;
+        let stream = self.matmul.stream();
+        let g = &rs.qsa_geom[gi];
+        let prefix = format!("model.layers.{}", g.layer);
 
         // -- host idx_raw/pooled maintenance (the exact CPU oracle;
         //    one small D2H -- the pooled row this step completes is
         //    needed by the score kernel IN-STEP) ----------------------
-        let k_raw_host = self.download_device_tensor(&k_raw);
-        rs.q.ret_arc(k_raw);
+        let kraw_stage = rs
+            .qsa_kraw_stage
+            .borrow()
+            .clone()
+            .expect("q4_qsa_break_work: kraw stage");
+        let k_raw_host = self.download_range(&kraw_stage, gi * idx_dim, idx_dim);
         {
             let raw = &mut q4state.idx_raw[g.attn_idx];
             if raw.len() < (p0 + 1) * idx_dim {
@@ -26906,24 +27349,20 @@ impl CutileGpuModel {
                     idx_dim,
                     stream,
                 )
-                .expect("qsa_sublayer_gpu: pooled H2D failed");
+                .expect("q4_qsa_break_work: pooled H2D failed");
             }
             slot.pooled_len = j + 1;
         }
 
-        tick("idxhost");
-
         // -- indexer pool scores + selection (host top-k, exact) -------
-        let (pooled_arc, k_arc, v_arc) = {
+        let pooled_arc = {
             let sd = session.q4_qsa_dev.as_ref().unwrap();
-            let slot = &sd.slots[gi];
-            (slot.pooled.clone(), slot.k.clone(), slot.v.clone())
+            sd.slots[gi].pooled.clone()
         };
         let scores_parent = rs
             .qsa
-            .pool_scores(stream, &qi_r, &pooled_arc, n_visible, n_idx_h, idx_dim)
-            .expect("qsa_sublayer_gpu: pool scores");
-        rs.qsa.ret_arc(qi_r);
+            .pool_scores(stream, qi_r, &pooled_arc, n_visible, n_idx_h, idx_dim)
+            .expect("q4_qsa_break_work: pool scores");
         let scores_view =
             tempura_kernels::cutile_qsa::CutileQsa::prefix_view(&scores_parent, n_visible);
         let scores = self.download_device_tensor(&scores_view);
@@ -26932,97 +27371,30 @@ impl CutileGpuModel {
             .into_iter()
             .map(|c| c as i32)
             .collect();
-        let cells_buf = {
-            let mut cb = rs.qsa_cells.borrow_mut();
-            cb.get_or_insert_with(|| {
-                Arc::new(
-                    api::zeros::<i32>(&[top_pools * kpool + kpool])
-                        .sync_on(stream)
-                        .expect("qsa_sublayer_gpu: cells alloc failed"),
-                )
-                .clone()
-            })
+        assert!(
+            cells.len() <= n_cells_fixed,
+            "q4_qsa_break_work: selection {} exceeds the fixed cells count {n_cells_fixed}",
+            cells.len()
+        );
+        // pad to the FIXED count with -1 sentinels (the captured gather
+        // bakes n_cells; the kernel skips sentinels)
+        let mut padded = cells;
+        padded.resize(n_cells_fixed, -1);
+        let cells_buf = rs
+            .qsa_cells
+            .borrow()
             .clone()
-        };
+            .expect("q4_qsa_break_work: cells buf (the prelude ensures it)");
         unsafe {
             cuda_core::memcpy_htod_async::<i32>(
                 cells_buf.device_pointer().cu_deviceptr(),
-                cells.as_ptr(),
-                cells.len(),
+                padded.as_ptr(),
+                n_cells_fixed,
                 stream,
             )
-            .expect("qsa_sublayer_gpu: cells H2D failed");
+            .expect("q4_qsa_break_work: cells H2D failed");
         }
-        let cells_view =
-            tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, cells.len());
-
-        tick("select");
-
-        // -- selected-cells gather attention ---------------------------
-        let attn_scale = 1.0 / (head_dim as f32).sqrt();
-        let attn_out = rs
-            .qsa
-            .gather_attn(
-                stream,
-                &q_r,
-                &k_arc,
-                &v_arc,
-                &cells_view,
-                cells.len(),
-                n_heads,
-                head_dim,
-                kv_dim,
-                n_kv_heads,
-                attn_scale,
-            )
-            .expect("qsa_sublayer_gpu: gather attention");
-        rs.qsa.ret_arc(q_r);
-        tick("gather");
-
-        // -- sigmoid output gate + o_proj ------------------------------
-        let attn_t = Arc::try_unwrap(attn_out).expect("qsa_sublayer_gpu: attn out reclaim");
-        let attn_t = if g.has_q_gate {
-            rs.qsa
-                .sigmoid_mul(stream, attn_t, &qfull, n_heads, head_dim)
-                .expect("qsa_sublayer_gpu: sigmoid gate")
-        } else {
-            attn_t
-        };
-        rs.q.ret_arc(qfull);
-        let attn_arc = Arc::new(attn_t);
-        let block_out = self.q4_gemm_m1(
-            rs,
-            &attn_arc,
-            q_dim,
-            &format!("{prefix}.self_attn.o_proj.weight"),
-            SLOT_Q4_QSA_O,
-        );
-        rs.qsa.ret_arc(attn_arc);
-
-        // -- the persistent block cell (the existing attention-arm
-        //    pattern: D2D into the cell, ret the GEMV output) ----------
-        let mut block_cell = rs.block.borrow_mut().take();
-        let block_t = match block_cell.take() {
-            Some(t) if t.size() == h => t,
-            _ => api::zeros::<f32>(&[h])
-                .sync_on(stream)
-                .expect("qsa_sublayer_gpu: block cell alloc failed"),
-        };
-        unsafe {
-            cuda_core::memcpy_dtod_async::<f32>(
-                block_t.device_pointer().cu_deviceptr(),
-                block_out.device_pointer().cu_deviceptr(),
-                h,
-                stream,
-            )
-            .expect("qsa_sublayer_gpu: block D2D failed");
-        }
-        rs.q.ret_arc(block_out);
-        tick("oproj");
-        let _ = t_start;
-        self.q4_qsa_calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Arc::new(block_t)
+        tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed)
     }
 
     /// One qwen4 GDN sublayer fully on the device (the device twin of
@@ -27249,9 +27621,10 @@ impl CutileGpuModel {
 
     /// Grouped MoE decode from a DEVICE input row (the
     /// `qwen4_moe_grouped` body minus the input H2D): fcur is copied
-    /// D2D into the persistent x cell, everything else identical (the
-    /// host combine keeps the exact ascending-expert accumulation
-    /// order of the CPU reference).
+    /// D2D into the persistent x cell, everything else identical
+    /// through the down-projection grouped GEMV; returns the DEVICE
+    /// slots row set [n_used*h] (the caller runs the on-device
+    /// ascending-expert combine -- no host crossing per layer).
     fn qwen4_moe_grouped_d2d(
         &self,
         fcur: &Arc<Tensor<f32>>,
@@ -27261,8 +27634,16 @@ impl CutileGpuModel {
         n_used: usize,
         e_inter: usize,
         w_scale: f32,
-    ) -> Option<Vec<f32>> {
-        let info = self.qwen4_moe.get(&layer)?;
+    ) -> Option<Arc<Tensor<f32>>> {
+        let info = match self.qwen4_moe.get(&layer) {
+            Some(i) => i,
+            None => {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: no moe info for layer {layer}");
+                }
+                return None;
+            }
+        };
         if !self.qwen4_moe_enabled.get()
             || n_used == 0
             || n_used > 16
@@ -27270,6 +27651,14 @@ impl CutileGpuModel {
             || info.e_inter != e_inter
             || fcur.size() < h
         {
+            if tempura_kernels::q4_capture_active() {
+                eprintln!(
+                    "[q4-graph] d2d None: conditions enabled={} n_used={n_used} e_inter={e_inter} info_e_inter={} fcur={}",
+                    self.qwen4_moe_enabled.get(),
+                    info.e_inter,
+                    fcur.size()
+                );
+            }
             return None;
         }
         let has_q4k_moe = self
@@ -27348,9 +27737,29 @@ impl CutileGpuModel {
                 )
             }
             .into();
-            self.matmul
-                .forward_bt_device_to_device(&a, &dw.tensor, 1, dw.n, dw.k_pad)
-                .ok()?
+            // m=1 coalesced GEMV (capture-legal, no per-call output
+            // alloc): the pooled [n_experts] cell, the per-k_pad SITED
+            // route (no mid-capture recompiles)
+            let out_cell = self.mla_take_buf(&st.router_out, dw.n);
+            let view: Tensor<f32> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    out_cell.device_pointer().cu_deviceptr(),
+                    out_cell.context().clone(),
+                    vec![dw.n as i32],
+                    vec![1],
+                )
+            };
+            let r = tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
+                stream,
+                &a,
+                &dw.tensor,
+                view,
+                dw.n,
+                dw.k_pad,
+            )
+            .ok()?;
+            *st.router_out.borrow_mut() = Some(out_cell.clone());
+            Arc::new(r)
         } else {
             self.gemm_any_d2d_slot(&x, &router_name, 1, SLOT_Q4_BRIDGE)
         };
@@ -27358,37 +27767,25 @@ impl CutileGpuModel {
             && n_experts <= 2048
             && std::env::var("TEMPURA_NO_Q4_MOE_ROUTE").as_deref() != Ok("1");
         let se: Arc<Tensor<i32>>;
-        let sel_e: Vec<i32>;
-        let sel_w: Vec<f32>;
         if device_route {
             let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
             let sw_cell = self.mla_take_buf(&st.sel_weight, n_used);
             let bias = self.mla_take_buf(&st.route_bias, n_experts);
-            self.moe_route_ptx
-                .as_ref()
-                .unwrap()
-                .route(
-                    &logits_dev,
-                    &bias,
-                    &se_cell,
-                    &sw_cell,
-                    n_experts,
-                    n_used,
-                    false,
-                    true,
-                    w_scale,
-                )
-                .ok()?;
-            sel_e = se_cell
-                .clone()
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("q4 moe d2d: sel_expert D->H failed");
-            sel_w = sw_cell
-                .clone()
-                .to_host_vec()
-                .sync_on(stream)
-                .expect("q4 moe d2d: sel_weight D->H failed");
+            let route_r = self.moe_route_ptx.as_ref().unwrap().route(
+                &logits_dev,
+                &bias,
+                &se_cell,
+                &sw_cell,
+                n_experts,
+                n_used,
+                false,
+                true,
+                w_scale,
+            );
+            if let Err(e) = &route_r {
+                eprintln!("[q4-graph] moe route failed under capture? err={e:?}");
+            }
+            route_r.ok()?;
             se = se_cell.clone();
             *st.sel_expert.borrow_mut() = Some(se_cell);
             *st.sel_weight.borrow_mut() = Some(sw_cell);
@@ -27413,8 +27810,8 @@ impl CutileGpuModel {
                 wsum += probs[e];
             }
             wsum = wsum.max(6.103515625e-5);
-            sel_e = order.iter().map(|&e| e as i32).collect();
-            sel_w = order.iter().map(|&e| probs[e] / wsum * w_scale).collect();
+            let sel_e: Vec<i32> = order.iter().map(|&e| e as i32).collect();
+            let sel_w: Vec<f32> = order.iter().map(|&e| probs[e] / wsum * w_scale).collect();
             let se_cell = self.mla_take_buf_i32(&st.sel_expert, n_used);
             unsafe {
                 cuda_core::memcpy_htod_async::<i32>(
@@ -27425,8 +27822,19 @@ impl CutileGpuModel {
                 )
                 .expect("q4 moe d2d: sel_expert H->D failed");
             }
+            let sw_cell = self.mla_take_buf(&st.sel_weight, n_used);
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    sw_cell.device_pointer().cu_deviceptr(),
+                    sel_w.as_ptr(),
+                    n_used,
+                    stream,
+                )
+                .expect("q4 moe d2d: sel_weight H->D failed");
+            }
             se = se_cell.clone();
             *st.sel_expert.borrow_mut() = Some(se_cell);
+            *st.sel_weight.borrow_mut() = Some(sw_cell);
         }
         let g_out = self.mla_take_buf(&st.g_out, n_used * e_inter);
         let u_out = self.mla_take_buf(&st.u_out, n_used * e_inter);
@@ -27437,44 +27845,74 @@ impl CutileGpuModel {
                 .device_weights_q4k
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
-            ox.forward_moe_grouped_rows(
+            let __gg1 = ox.forward_moe_grouped_rows(
                 &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, &qs, &ds,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg1 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #1 failed: {e:?}");
+                }
+            }
+            __gg1.ok()?;
             let bu = self
                 .device_weights_q4k
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
-            ox.forward_moe_grouped_rows(
+            let __gg2 = ox.forward_moe_grouped_rows(
                 &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, &qs, &ds,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg2 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #2 failed: {e:?}");
+                }
+            }
+            __gg2.ok()?;
         } else {
             let ox = self.oxide_q6k_gemv.as_ref().unwrap();
             let bg = self
                 .device_weights_q6k
                 .get(&format!("{p}.mlp.moe_blob.gate"))
                 .unwrap();
-            ox.forward_moe_grouped_rows(
+            let __gg3 = ox.forward_moe_grouped_rows(
                 &x, 0, &bg.tensor, &se, &g_out, 0, n_used, e_inter, bg.k_blocks, 0, e_inter,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg3 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #3 failed: {e:?}");
+                }
+            }
+            __gg3.ok()?;
             let bu = self
                 .device_weights_q6k
                 .get(&format!("{p}.mlp.moe_blob.up"))
                 .unwrap();
-            ox.forward_moe_grouped_rows(
+            let __gg4 = ox.forward_moe_grouped_rows(
                 &x, 0, &bu.tensor, &se, &u_out, 0, n_used, e_inter, bu.k_blocks, 0, e_inter,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg4 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #4 failed: {e:?}");
+                }
+            }
+            __gg4.ok()?;
         }
         *st.g_out.borrow_mut() = Some(g_out.clone());
         *st.u_out.borrow_mut() = Some(u_out.clone());
         let act = {
             let mut sc = st.silu_scratch.borrow_mut();
-            self.cutile_elementwise
-                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream)
-                .ok()?
+            let r = self
+                .cutile_elementwise
+                .silu_mul_device_scratch(&g_out, &u_out, n_used, e_inter, &mut sc, stream);
+            if let Err(e) = &r {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: moe silu (d2d) failed: {e:?}");
+                }
+            }
+            r.ok()?
         };
         *st.silu_scratch.borrow_mut() = Some(act.clone());
         let slots = self.mla_take_buf(&st.slots, n_used * h);
@@ -27486,10 +27924,16 @@ impl CutileGpuModel {
                 .unwrap();
             let (qs, ds) =
                 qwen4_take_q8_scratch(&st.moe_qs, &st.moe_ds, n_used * e_inter, stream);
-            ox.forward_moe_grouped_rows(
+            let __gg5 = ox.forward_moe_grouped_rows(
                 &act, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, e_inter, &qs, &ds,
             )
-            .ok()?;
+            ;
+            if let Err(e) = &__gg5 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #5 failed: {e:?}");
+                }
+            }
+            __gg5.ok()?;
         } else {
             let ox = self.oxide_q6k_gemv.as_ref().unwrap();
             let bd = self
@@ -27517,26 +27961,21 @@ impl CutileGpuModel {
                 *st.down_stage.borrow_mut() = Some(stage.clone());
                 stage
             };
-            ox.forward_moe_grouped_rows(
+            let __gg6 = ox.forward_moe_grouped_rows(
                 &x_down, 0, &bd.tensor, &se, &slots, 0, n_used, h, bd.k_blocks, k_store, h,
             )
-            .ok()?;
-        }
-        let slots_host = self.download_device_tensor(&slots);
-        *st.slots.borrow_mut() = Some(slots.clone());
-        let mut order: Vec<usize> = (0..n_used).collect();
-        order.sort_by_key(|&s| sel_e[s]);
-        let mut out = vec![0.0f32; h];
-        for s in order {
-            let w = sel_w[s];
-            let row = &slots_host[s * h..(s + 1) * h];
-            for (o, v) in out.iter_mut().zip(row) {
-                *o += w * v;
+            ;
+            if let Err(e) = &__gg6 {
+                if tempura_kernels::q4_capture_active() {
+                    eprintln!("[q4-graph] d2d None: grouped gemv #6 failed: {e:?}");
+                }
             }
+            __gg6.ok()?;
         }
+        *st.slots.borrow_mut() = Some(slots.clone());
         self.qwen4_moe_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(out)
+        Some(slots)
     }
 
     /// The qwen4 MoE FFN on the device at m=1: the grouped routed arm
@@ -27592,16 +28031,42 @@ impl CutileGpuModel {
             None
         };
         match routed {
-            Some(routed) => {
+            Some(slots_dev) => {
+                // On-device combine in ASCENDING-EXPERT order (the host
+                // loop's exact accumulation order, now a kernel so the
+                // decode step has no per-layer host crossing).
+                let se = self.qwen4s
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .sel_expert
+                    .borrow()
+                    .as_ref()
+                    .cloned()
+                    .expect("moe combine: sel_expert");
+                let sw = self.qwen4s
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .sel_weight
+                    .borrow()
+                    .as_ref()
+                    .cloned()
+                    .expect("moe combine: sel_weight");
+                let combined = rs
+                    .q
+                    .moe_combine(stream, &slots_dev, &se, &sw, n_used, h)
+                    .expect("moe_ffn_gpu_m1: device combine failed");
                 unsafe {
-                    cuda_core::memcpy_htod_async::<f32>(
+                    cuda_core::memcpy_dtod_async::<f32>(
                         block_t.device_pointer().cu_deviceptr(),
-                        routed.as_ptr(),
+                        combined.device_pointer().cu_deviceptr(),
                         h,
                         stream,
                     )
-                    .expect("moe_ffn_gpu_m1: routed H->D failed");
+                    .expect("moe_ffn_gpu_m1: routed D->D failed");
                 }
+                rs.q.ret_arc(combined);
                 if has_shared {
                     let s_inter = self
                         .q4_weight_n(&format!("{prefix}.mlp.shared_experts.up_proj.weight"))
@@ -27687,6 +28152,14 @@ impl CutileGpuModel {
     /// PLE sublayers stay host-bridged (the recorded stage-B follow-up).
     /// The GDN state is per-session (`session.q4_gdn_dev`), so
     /// multi-client decode stays correct.
+    /// The Qwen4 device-resident m=1 decode step (stage 3): the hc
+    /// residual streams, HC mixers, GDN sublayers, grouped MoE and the
+    /// head mixer + lm_head all run device-side; the QSA attention
+    /// sublayers run the stage-B device path with their in-step host
+    /// work (top-k oracle, pooled maintenance) at segment breaks. The
+    /// GDN state is per-session (`session.q4_gdn_dev`), so multi-client
+    /// decode stays correct. Eager entry point (also the CUDA graph's
+    /// warm-up + capture vehicle through `_body`).
     pub fn forward_qwen4_res(
         &self,
         qw: &QuantizedWeights,
@@ -27694,6 +28167,39 @@ impl CutileGpuModel {
         q4x: &crate::config::Qwen4Extras,
         session: &mut InferenceSession,
         token_ids: &[u32],
+    ) -> Vec<f32> {
+        let position = session.position;
+        let mut q4state = match session.qwen4_state.take() {
+            Some(st) => st,
+            None => {
+                assert_eq!(position, 0, "qwen4: session state lost mid-sequence");
+                crate::qwen4::Qwen4State::new(cfg)
+            }
+        };
+        let logits =
+            self.forward_qwen4_res_body(qw, cfg, q4x, session, token_ids, &mut q4state, None);
+        session.qwen4_state = Some(q4state);
+        logits
+    }
+
+    /// The body of the m=1 resident step. `gctl == None` = eager
+    /// (every op executes, the bookkeeping commits); `Some` = the
+    /// CUDA-graph CAPTURE PASS: the stream ops between breaks are
+    /// RECORDED into segments (not executed), the break helpers skip
+    /// their work, and the bookkeeping is left to the replay driver.
+    /// The replay driver re-runs the break helpers + bookkeeping
+    /// between segment launches, so the eager and replayed steps issue
+    /// the same ops in the same order (bit-identity).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_qwen4_res_body(
+        &self,
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        q4x: &crate::config::Qwen4Extras,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+        q4state: &mut crate::qwen4::Qwen4State,
+        mut gctl: Option<&mut Q4GraphCapture>,
     ) -> Vec<f32> {
         let m = token_ids.len();
         assert_eq!(m, 1, "forward_qwen4_res: decode (m=1) only");
@@ -27706,14 +28212,7 @@ impl CutileGpuModel {
         let layer_kinds = cfg.layer_kinds.as_ref().unwrap();
         let trunk = cfg.num_layers - q4x.mtp_layers;
         let stream = self.matmul.stream();
-
-        let mut q4state = match session.qwen4_state.take() {
-            Some(st) => st,
-            None => {
-                assert_eq!(position, 0, "qwen4: session state lost mid-sequence");
-                crate::qwen4::Qwen4State::new(cfg)
-            }
-        };
+        let capturing = gctl.is_some();
 
         // -- embedding: hc copies of the token row -----------------------
         let mut res_host = vec![0.0f32; hc_dim];
@@ -27726,10 +28225,15 @@ impl CutileGpuModel {
         }
 
         // -- PLE n-gram gather (host, before the layer loop) --------------
-        let ple_emb = q4x
-            .ple
-            .as_ref()
-            .map(|ple| crate::qwen4::ple_gather(qw, ple, &mut q4state, token_ids, position));
+        // (capture pass: SKIPPED -- it mutates the n-gram history; the
+        // replay driver runs it for real)
+        let ple_emb = if capturing {
+            None
+        } else {
+            q4x.ple
+                .as_ref()
+                .map(|ple| crate::qwen4::ple_gather(qw, ple, q4state, token_ids, position))
+        };
 
         // -- residual cell + upload ---------------------------------------
         // (computed BEFORE the rs_guard borrow: q4_qsa_available reads
@@ -27809,15 +28313,68 @@ impl CutileGpuModel {
                 *tb = Some(t);
             }
             // the end-of-step k/v staging buffer (one download per step
-            // mirrors the host cache)
+            // mirrors the host cache) + the k_raw staging + the cells
+            // buffer + the append-offset cell
+            let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+            let idx_dim = q4x.indexer_head_dim;
+            let kpool = q4x.kpool;
+            let top_pools = q4x.indexer_top_k / kpool;
+            let n_geom = rs.qsa_geom.len();
             if rs.qsa_stage.borrow().is_none() {
-                let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-                let n = rs.qsa_geom.len() * 2 * kv_dim;
+                let n = n_geom * 2 * kv_dim;
                 *rs.qsa_stage.borrow_mut() = Some(Arc::new(
                     api::zeros::<f32>(&[n])
                         .sync_on(stream)
                         .expect("forward_qwen4_res: qsa stage alloc failed"),
                 ));
+            }
+            if rs.qsa_kraw_stage.borrow().is_none() {
+                *rs.qsa_kraw_stage.borrow_mut() = Some(Arc::new(
+                    api::zeros::<f32>(&[n_geom * idx_dim])
+                        .sync_on(stream)
+                        .expect("forward_qwen4_res: kraw stage alloc failed"),
+                ));
+            }
+            if rs.qsa_off.borrow().is_none() {
+                *rs.qsa_off.borrow_mut() = Some(Arc::new(
+                    api::zeros::<i32>(&[n_geom.max(1)])
+                        .sync_on(stream)
+                        .expect("forward_qwen4_res: offsets alloc failed"),
+                ));
+            }
+            if rs.qsa_cells.borrow().is_none() {
+                *rs.qsa_cells.borrow_mut() = Some(Arc::new(
+                    api::zeros::<i32>(&[top_pools * kpool + kpool])
+                        .sync_on(stream)
+                        .expect("forward_qwen4_res: cells alloc failed"),
+                ));
+            }
+            // the k/v pool capacity for THIS step's append (the growth is
+            // a synced alloc -- it must not happen inside a captured
+            // segment) + the per-layer append offsets (device-read by
+            // kv_scatter_write; refreshed from the slot lengths).
+            let mut offs = vec![0i32; n_geom];
+            {
+                let sd = session.q4_qsa_dev.as_mut().unwrap();
+                for (gi, slot) in sd.slots.iter_mut().enumerate() {
+                    if slot.cap < slot.len + 1 {
+                        let new_cap = (slot.len + 1).max(1024).next_power_of_two();
+                        slot.k = Self::qsa_grow_pool(stream, &slot.k, slot.len, new_cap, kv_dim);
+                        slot.v = Self::qsa_grow_pool(stream, &slot.v, slot.len, new_cap, kv_dim);
+                        slot.cap = new_cap;
+                    }
+                    offs[gi] = slot.len as i32;
+                }
+            }
+            let off_cell = rs.qsa_off.borrow().clone().unwrap();
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    off_cell.device_pointer().cu_deviceptr(),
+                    offs.as_ptr(),
+                    n_geom,
+                    stream,
+                )
+                .expect("forward_qwen4_res: offsets H2D failed");
             }
         }
 
@@ -27826,42 +28383,55 @@ impl CutileGpuModel {
         let mut attn_idx = 0usize;
         let exec = crate::qwen4::Q4Exec { gpu: Some(self) };
         // TEMPURA_Q4_RES_CMP=1: per-stage norm ladder (compare against
-        // the CPU reference's TEMPURA_Q4_TD dumps).
-        let cmp_dbg = std::env::var("TEMPURA_Q4_RES_CMP").is_ok();
+        // the CPU reference's TEMPURA_Q4_TD dumps). Eager only.
+        let cmp_dbg = gctl.is_none() && std::env::var("TEMPURA_Q4_RES_CMP").is_ok();
         let norm2 = |v: &[f32]| -> f64 {
             v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt()
         };
 
+        // PLE at layer 0 applies to the fresh embedding -- host work
+        // BEFORE any segment opens (no empty first segment).
+        if let Some(ple) = &q4x.ple {
+            if ple.layer == 0 {
+                self.q4_ple_break(
+                    rs,
+                    &res_arc,
+                    ple_emb.as_deref().unwrap_or(&[]),
+                    qw,
+                    cfg,
+                    q4x,
+                    q4state,
+                    0,
+                    m,
+                    capturing,
+                );
+            }
+        }
+        if let Some(ctl) = gctl.as_deref_mut() {
+            ctl.seg_begin(&stream, None);
+        }
         for layer in 0..trunk {
             let prefix = format!("model.layers.{layer}");
             // -- PLE (host bridge: one D2H/H2D round-trip on its layer) ---
             if let Some(ple) = &q4x.ple {
-                if ple.layer == layer {
-                    let emb = ple_emb.as_ref().unwrap();
-                    let mut rh = {
-                        let tmp = res_arc.clone();
-                        self.download_device_tensor(&tmp)
-                    };
-                    crate::qwen4::apply_ple(
-                        &exec,
+                if ple.layer == layer && layer > 0 {
+                    if let Some(ctl) = gctl.as_deref_mut() {
+                        ctl.seg_end(&stream);
+                    }
+                    self.q4_ple_break(
+                        rs,
+                        &res_arc,
+                        ple_emb.as_deref().unwrap_or(&[]),
                         qw,
                         cfg,
                         q4x,
-                        ple,
+                        q4state,
                         layer,
-                        emb,
-                        &mut rh,
                         m,
-                        &mut q4state,
+                        capturing,
                     );
-                    unsafe {
-                        cuda_core::memcpy_htod_async::<f32>(
-                            res_arc.device_pointer().cu_deviceptr(),
-                            rh.as_ptr(),
-                            hc_dim,
-                            stream,
-                        )
-                        .expect("forward_qwen4_res: ple res H->D failed");
+                    if let Some(ctl) = gctl.as_deref_mut() {
+                        ctl.seg_begin(&stream, Some(Q4Break::Ple));
                     }
                 }
             }
@@ -27902,7 +28472,14 @@ impl CutileGpuModel {
                             .position(|g| g.attn_idx == attn_idx)
                             .expect("forward_qwen4_res: qsa geom missing for attention layer");
                         let b = self.qsa_sublayer_gpu(
-                            rs, session, &mut q4state, qw, gi, &cur, position,
+                            rs,
+                            session,
+                            q4state,
+                            qw,
+                            gi,
+                            &cur,
+                            position,
+                            gctl.as_deref_mut(),
                         );
                         qsa_ran = true;
                         attn_idx += 1;
@@ -27933,7 +28510,7 @@ impl CutileGpuModel {
                             m,
                             &positions,
                             session,
-                            &mut q4state,
+                            q4state,
                             &mut block_host,
                         );
                         attn_idx += 1;
@@ -28031,6 +28608,23 @@ impl CutileGpuModel {
             eps,
         );
         let logits_dev = self.q4_gemm_m1(rs, &mixed, h, "lm_head.weight", SLOT_Q4_LM_HEAD);
+
+        if capturing {
+            // close the final segment + record the logits buffer (the
+            // driver downloads from it; the graph's Arc keeps it alive
+            // and out of the pool).
+            if let Some(ctl) = gctl.as_deref_mut() {
+                ctl.logits_buf = Some(logits_dev.clone());
+                ctl.seg_end(&stream);
+            }
+            rs.q.ret_arc(mixed);
+            if let Ok(t) = Arc::try_unwrap(res_arc) {
+                *rs.res.borrow_mut() = Some(t);
+            }
+            drop(rs_guard);
+            return Vec::new();
+        }
+
         let logits = self.download_device_tensor(&logits_dev);
         rs.q.ret_arc(logits_dev);
         rs.q.ret_arc(mixed);
@@ -28054,7 +28648,6 @@ impl CutileGpuModel {
             }
         }
         drop(rs_guard);
-        session.qwen4_state = Some(q4state);
         session.q4_gdn_dev_stale = false;
         if qsa_ran {
             session.q4_qsa_dev_stale = false;
@@ -28064,6 +28657,734 @@ impl CutileGpuModel {
         self.q4_res_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         logits[..cfg.vocab_size].to_vec()
+    }
+
+    /// The PLE in-step host break: res D2H -> apply_ple (host) ->
+    /// res H2D. Shared by the eager path and the replay driver; the
+    /// capture pass skips it (the H2D/D2H are plain ops and the host
+    /// compute re-runs at replay).
+    #[allow(clippy::too_many_arguments)]
+    fn q4_ple_break(
+        &self,
+        rs: &Qwen4ResGpu,
+        res_arc: &Tensor<f32>,
+        ple_emb: &[f32],
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        q4x: &crate::config::Qwen4Extras,
+        q4state: &mut crate::qwen4::Qwen4State,
+        layer: usize,
+        m: usize,
+        capturing: bool,
+    ) {
+        let _ = rs;
+        if capturing {
+            return;
+        }
+        let hc_dim = cfg.hidden_size * q4x.hc;
+        let stream = self.matmul.stream();
+        let ple = q4x.ple.as_ref().unwrap();
+        let mut rh = self.download_tensor_ref(res_arc);
+        let exec = crate::qwen4::Q4Exec { gpu: Some(self) };
+        crate::qwen4::apply_ple(&exec, qw, cfg, q4x, ple, layer, ple_emb, &mut rh, m, q4state);
+        unsafe {
+            cuda_core::memcpy_htod_async::<f32>(
+                res_arc.device_pointer().cu_deviceptr(),
+                rh.as_ptr(),
+                hc_dim,
+                stream,
+            )
+            .expect("q4_ple_break: ple res H->D failed");
+        }
+    }
+
+    // -- the qwen4 m=1 decode CUDA graph (the mla-graph template,
+    //    segmented around the in-step host work) -------------------------
+
+    const Q4_GRAPH_WARMUP_STEPS: usize = 3;
+
+    /// Test override for the graph arm (the env bisect is process-wide;
+    /// the Cell lets the bit-identity test flip arms in-process).
+    pub fn set_q4_graph_enabled(&self, on: bool) {
+        self.q4_graph_test_off.set(!on);
+    }
+
+    /// qwen4 decode-graph replay count (the engine test's eligibility
+    /// assertion).
+    pub fn q4_graph_replay_count(&self) -> u64 {
+        self.q4_graph_replays
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The m=1 decode graph's eligibility: the resident + QSA device
+    /// paths armed, every trunk layer's MoE on the grouped device arm
+    /// with DEVICE routing (the host-route bisect downloads logits),
+    /// and no debug/bisect env that syncs or diverges inside the step.
+    fn q4_graph_eligible(&self) -> bool {
+        if self.q4_graph_test_off.get() {
+            return false;
+        }
+        if std::env::var("TEMPURA_NO_Q4_GRAPH").as_deref() == Ok("1") {
+            return false;
+        }
+        if self.debug_nan_trace {
+            return false;
+        }
+        for key in [
+            "TEMPURA_NO_Q4_RES",
+            "TEMPURA_NO_Q4_QSA",
+            "TEMPURA_NO_Q4_MOE_GROUPED",
+            "TEMPURA_NO_Q4_MOE_ROUTE",
+            "TEMPURA_Q4_RES_CMP",
+            "TEMPURA_Q4_QSA_TIMING",
+            "TEMPURA_Q4_TD",
+        ] {
+            if std::env::var(key).is_ok() {
+                return false;
+            }
+        }
+        if !self.q4_res_available() || !self.q4_qsa_available() {
+            return false;
+        }
+        let cfg = &self.config;
+        let q4x = cfg.qwen4.as_ref().unwrap();
+        let trunk = cfg.num_layers - q4x.mtp_layers;
+        if cfg.n_experts == 0 || cfg.n_experts_used.max(1) > 16 {
+            return false;
+        }
+        if self.moe_route_ptx.is_none() {
+            return false;
+        }
+        for layer in 0..trunk {
+            if !self.qwen4_moe.contains_key(&layer) {
+                return false;
+            }
+        }
+        // The shared-expert SiLU width must be SILU_B-divisible: the
+        // non-divisible arm pads gate/up through host round-trips (a
+        // D2H+H2D), which is capture-illegal.
+        for layer in 0..trunk {
+            let p = format!("model.layers.{layer}");
+            if let Some(n) = self.q4_weight_n(&format!("{p}.mlp.shared_experts.gate_proj.weight")) {
+                if n % 256 != 0 {
+                    return false;
+                }
+            }
+        }
+        // Every f32 weight must take the coalesced-GEMV m=1 route with a
+        // SITED k_pad (a multiple of 128 AND one of the per-shape call
+        // sites -- an exotic k_pad falls to the generic site, which
+        // recompiles per shape change and is capture-illegal): the
+        // tiled GEMM's zeros+sync_on execution lock is also illegal.
+        for dw in self.device_weights.values() {
+            if dw.k_pad % 128 != 0 {
+                return false;
+            }
+            if !matches!(
+                dw.k_pad,
+                128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Pointer fingerprint of every persistent buffer the captured
+    /// segments bake: the model-level cells, the per-session GDN
+    /// state/history and QSA pools, and the MoE staging cells. A
+    /// mismatch on replay = re-capture.
+    fn q4_graph_fingerprint(&self, rs: &Qwen4ResGpu, session: &InferenceSession) -> Vec<u64> {
+        let mut fp = Vec::new();
+        let mut push = |p: Option<u64>| fp.push(p.unwrap_or(0));
+        let cell_f = |c: &RefCell<Option<Tensor<f32>>>| {
+            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
+        };
+        let cell_af = |c: &RefCell<Option<Arc<Tensor<f32>>>>| {
+            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
+        };
+        let cell_ai = |c: &RefCell<Option<Arc<Tensor<i32>>>>| {
+            c.borrow().as_ref().map(|t| t.device_pointer().cu_deviceptr())
+        };
+        push(cell_f(&rs.res));
+        push(cell_f(&rs.block));
+        push(cell_af(&rs.zeros_inj));
+        push(cell_ai(&rs.qsa_cells));
+        push(cell_af(&rs.qsa_table));
+        push(cell_af(&rs.qsa_stage));
+        push(cell_af(&rs.qsa_kraw_stage));
+        push(cell_ai(&rs.qsa_off));
+        push(cell_af(&rs.shared_silu));
+        if let Some(sd) = session.q4_gdn_dev.as_ref() {
+            for gi in 0..rs.gdn_geom.len() {
+                push(sd.state[gi].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+                push(sd.hist[gi][0].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+                push(sd.hist[gi][1].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+            }
+        }
+        if let Some(sd) = session.q4_qsa_dev.as_ref() {
+            for slot in &sd.slots {
+                // (pooled is read only by the PLAIN pool_scores launch --
+                // not baked in any segment; its growth must not re-capture)
+                push(Some(slot.k.device_pointer().cu_deviceptr()));
+                push(Some(slot.v.device_pointer().cu_deviceptr()));
+            }
+        }
+        if let Some(st) = self.qwen4s.borrow().as_ref() {
+            push(cell_af(&st.x));
+            push(cell_ai(&st.sel_expert));
+            push(cell_af(&st.sel_weight));
+            push(cell_af(&st.route_bias));
+            push(cell_af(&st.g_out));
+            push(cell_af(&st.u_out));
+            push(cell_af(&st.silu_scratch));
+            push(cell_af(&st.down_stage));
+            push(cell_af(&st.slots));
+            push(cell_af(&st.router_out));
+        }
+        fp
+    }
+
+    /// Refresh every per-step device input the captured segments read,
+    /// BEFORE the replay: the embedding row (into the res cell), the
+    /// IMROPE table content, the QSA pool capacity + append offsets,
+    /// and the GDN conv-history realignment (the captured convs always
+    /// read the buffer they were captured against; the eager path's
+    /// ping-pong is folded back by a copy when hist_cur differs).
+    /// Mirrors the eager body's prelude -- the same values into the
+    /// same buffers, all plain ops before any segment launch.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_graph_pre_step(
+        &self,
+        rs: &Qwen4ResGpu,
+        session: &mut InferenceSession,
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        q4x: &crate::config::Qwen4Extras,
+        token: u32,
+        position: usize,
+        g: &Qwen4DecodeGraph,
+    ) {
+        let stream = self.matmul.stream();
+        let h = cfg.hidden_size;
+        let hc = q4x.hc;
+        let hc_dim = h * hc;
+        // -- embedding (hc copies of the token row) into the res cell --
+        let mut res_host = vec![0.0f32; hc_dim];
+        qw.embed_token(token, h, &mut res_host[..h]);
+        {
+            let (first, rest) = res_host.split_at_mut(h);
+            for s in 1..hc {
+                rest[(s - 1) * h..s * h].copy_from_slice(first);
+            }
+        }
+        {
+            let res_cell = rs.res.borrow_mut().take().expect("q4 pre_step: res cell");
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    res_cell.device_pointer().cu_deviceptr(),
+                    res_host.as_ptr(),
+                    hc_dim,
+                    stream,
+                )
+                .expect("q4 pre_step: res H->D failed");
+            }
+            *rs.res.borrow_mut() = Some(res_cell);
+        }
+        // -- PLE at layer 0 (the pre-first-segment host work) ------------
+        if let Some(ple) = &q4x.ple {
+            if ple.layer == 0 {
+                // (ple_emb is not computed here -- the caller passes it
+                // through q4_graph_replay; layer-0 PLE runs there)
+            }
+        }
+        // -- the IMROPE table content ------------------------------------
+        let rope_dim = cfg.rope_dim.unwrap_or(cfg.head_dim);
+        let pairs = rope_dim / 2;
+        let uses_p = crate::qwen4::imrope_uses_p(&q4x.rope_sections, pairs);
+        let theta_scale = cfg.rope_theta.powf(-2.0 / rope_dim as f32);
+        let mut table = vec![0.0f32; 2 * pairs];
+        for j in 0..pairs {
+            if uses_p[j] {
+                let theta = position as f32 * theta_scale.powi(j as i32);
+                table[j] = theta.cos() * cfg.rope_attn_factor;
+                table[pairs + j] = theta.sin() * cfg.rope_attn_factor;
+            } else {
+                table[j] = 1.0;
+                table[pairs + j] = 0.0;
+            }
+        }
+        {
+            let t = rs.qsa_table.borrow().clone().expect("q4 pre_step: rope table");
+            unsafe {
+                cuda_core::memcpy_htod_async::<f32>(
+                    t.device_pointer().cu_deviceptr(),
+                    table.as_ptr(),
+                    2 * pairs,
+                    stream,
+                )
+                .expect("q4 pre_step: rope table H2D failed");
+            }
+        }
+        // -- QSA pool capacity + append offsets ---------------------------
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let n_geom = rs.qsa_geom.len();
+        let mut offs = vec![0i32; n_geom];
+        {
+            let sd = session.q4_qsa_dev.as_mut().unwrap();
+            for (gi, slot) in sd.slots.iter_mut().enumerate() {
+                if slot.cap < slot.len + 1 {
+                    let new_cap = (slot.len + 1).max(1024).next_power_of_two();
+                    slot.k = Self::qsa_grow_pool(stream, &slot.k, slot.len, new_cap, kv_dim);
+                    slot.v = Self::qsa_grow_pool(stream, &slot.v, slot.len, new_cap, kv_dim);
+                    slot.cap = new_cap;
+                }
+                offs[gi] = slot.len as i32;
+            }
+        }
+        let off_cell = rs.qsa_off.borrow().clone().expect("q4 pre_step: offsets cell");
+        unsafe {
+            cuda_core::memcpy_htod_async::<i32>(
+                off_cell.device_pointer().cu_deviceptr(),
+                offs.as_ptr(),
+                n_geom,
+                stream,
+            )
+            .expect("q4 pre_step: offsets H2D failed");
+        }
+        // -- GDN conv-history realignment ---------------------------------
+        let sd = session.q4_gdn_dev.as_mut().unwrap();
+        for (gi, &read_idx) in g.gdn_hist_read.iter().enumerate() {
+            let cur = sd.hist_cur[gi];
+            if cur != read_idx {
+                let n = rs.gdn_geom[gi].hist_n;
+                let src = sd.hist[gi][cur].as_ref().unwrap();
+                let dst = sd.hist[gi][read_idx].as_ref().unwrap();
+                unsafe {
+                    cuda_core::memcpy_dtod_async::<f32>(
+                        dst.device_pointer().cu_deviceptr(),
+                        src.device_pointer().cu_deviceptr(),
+                        n,
+                        stream,
+                    )
+                    .expect("q4 pre_step: hist realign D2D failed");
+                }
+            }
+            sd.hist_cur[gi] = read_idx;
+        }
+    }
+
+    /// The m=1 qwen4 decode step through the segmented CUDA graph:
+    /// warm-up (3 eager steps) -> capture (the body recorded with the
+    /// break helpers skipped) -> replay (segment launches + the same
+    /// host helpers, in the same order as eager). Returns None when
+    /// the step must run eager (ineligible, warm-up, invalidation, or
+    /// a capture failure). BIT-IDENTICAL to the eager arm: same
+    /// kernels, same op order, same values.
+    pub fn forward_qwen4_res_graph(
+        &self,
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        q4x: &crate::config::Qwen4Extras,
+        session: &mut InferenceSession,
+        token_ids: &[u32],
+    ) -> Option<Vec<f32>> {
+        if token_ids.len() != 1 || !self.q4_graph_eligible() {
+            return None;
+        }
+        let position = session.position;
+        // State must be live + non-stale: a re-sync may replace the
+        // session's device buffers (the eager step that follows
+        // rebuilds them; the graph re-captures after).
+        if position == 0
+            || session.q4_gdn_dev.is_none()
+            || session.q4_gdn_dev_stale
+            || session.q4_qsa_dev.is_none()
+            || session.q4_qsa_dev_stale
+        {
+            if let Some(sg) = session.q4_graph.as_mut() {
+                sg.graph = None;
+                sg.warmups = 0;
+            }
+            return None;
+        }
+        if session.q4_graph.is_none() {
+            session.q4_graph = Some(Qwen4SessionGraph::default());
+        }
+        {
+            let mut stale = false;
+            {
+                let sg = session.q4_graph.as_mut().unwrap();
+                if sg.unsupported {
+                    return None;
+                }
+                stale = sg.graph.is_some();
+            }
+            if stale {
+                let fp_now = {
+                    let rs_guard = self.q4_res.borrow();
+                    let rs = rs_guard.as_ref().expect("q4 graph: rs");
+                    self.q4_graph_fingerprint(rs, session)
+                };
+                let sg = session.q4_graph.as_mut().unwrap();
+                if sg.graph.as_ref().unwrap().fp != fp_now {
+                    eprintln!("[q4-graph] cached graph stale -- re-capturing");
+                    sg.graph = None;
+                    sg.warmups = 0;
+                }
+            }
+        }
+        let mut capture_attempts = 0usize;
+        if session.q4_graph.as_ref().unwrap().graph.is_none() {
+            {
+                let sg = session.q4_graph.as_mut().unwrap();
+                if sg.warmups < Self::Q4_GRAPH_WARMUP_STEPS {
+                    sg.warmups += 1;
+                    return None;
+                }
+            }
+            'capture: loop {
+            // -- the capture pass (retried: a deferred-free retirement
+            //    landing mid-capture poisons the context's sticky error
+            //    state for exactly one op -- a transient failure) ------
+            let stream = self.matmul.stream();
+            let mut cap = Q4GraphCapture {
+                segs: Vec::new(),
+                open: false,
+                logits_buf: None,
+                gdn_hist_read: Vec::new(),
+                failed: false,
+            };
+            self.quiesce_retirement_before_capture(&stream);
+            // DRAIN the deferred-free retirement thread: the eager
+            // warm-up steps' temporaries are retired on a background
+            // thread whose Allocation::drop binds the context from ITS
+            // thread -- cuCtxSetCurrent during an active capture fails
+            // (DriverError 1) and poisons the context's STICKY error
+            // state, killing every later launch. The 5ms quiesce sleep
+            // does not cover the qwen4 backlog (prefill + 3 resident
+            // steps); a real drain: sync (every retirement event
+            // completes) + a wait long enough for the thread to work
+            // through the queue, then sync again.
+            stream.synchronize().expect("q4 graph: pre-capture sync");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            stream.synchronize().expect("q4 graph: post-drain sync");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // deepen the LIFO pools at EVERY attempt (a failed
+            // attempt's unwind drops taken-but-unretted buffers): the
+            // capture pass holds some buffers the eager ret discipline
+            // returns (the break-meta Arcs, the logits buffer); a
+            // mid-capture take miss is a synced alloc, which is
+            // capture-illegal
+            {
+                let rs_guard = self.q4_res.borrow();
+                let rs = rs_guard.as_ref().expect("q4 graph: rs (deepen)");
+                rs.q.deepen_pool(&stream, 3);
+                rs.qsa.deepen_pool(&stream, 3);
+                rs.dn.deepen_pool(&stream, 3);
+            }
+            let jit_before = cutile::tile_kernel::jit_compile_count();
+            tempura_kernels::set_q4_capture_active(true);
+            // the session state is LENT to the capture pass (a panic
+            // mid-body must not lose it -- the eager fallback re-runs
+            // the step)
+            let mut q4state_cap = session
+                .qwen4_state
+                .take()
+                .expect("q4 graph capture: session state lost");
+            let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = self.forward_qwen4_res_body(
+                    qw,
+                    cfg,
+                    q4x,
+                    session,
+                    token_ids,
+                    &mut q4state_cap,
+                    Some(&mut cap),
+                );
+                r
+            }));
+            tempura_kernels::set_q4_capture_active(false);
+            let jit_compiles_during_capture =
+                cutile::tile_kernel::jit_compile_count() - jit_before;
+            if jit_compiles_during_capture > 0 {
+                eprintln!(
+                    "[q4-graph] WARNING: {jit_compiles_during_capture} JIT compiles fired during the capture pass (site thrash -- capture will likely fail)"
+                );
+            }
+            session.qwen4_state = Some(q4state_cap);
+            let ok = body.is_ok()
+                && !cap.failed
+                && !cap.segs.is_empty()
+                && cap.logits_buf.is_some();
+            if !ok {
+                // discard any partial capture (the stream may still be
+                // in capture mode after a mid-body failure)
+                let _ = unsafe { stream.end_capture() };
+                // The capture pass's GDN section toggled hist_cur
+                // without executing the convs: undo it so the eager
+                // re-run reads the real latest history.
+                {
+                    let sd = session.q4_gdn_dev.as_mut().unwrap();
+                    for gi in 0..sd.hist_cur.len() {
+                        sd.hist_cur[gi] = 1 - sd.hist_cur[gi];
+                    }
+                }
+                // drain the transient sticky error (check_err clears on
+                // read) and retry a bounded number of times before
+                // disabling the graph for the session
+                let _ = stream.context().check_err();
+                stream.synchronize().ok();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                capture_attempts += 1;
+                if capture_attempts >= 4 {
+                    let sg = session.q4_graph.as_mut().unwrap();
+                    sg.unsupported = true;
+                    eprintln!("[q4-graph] capture failed x{capture_attempts} -- graph disabled, eager fallback");
+                    return None;
+                }
+                eprintln!("[q4-graph] capture failed (attempt {capture_attempts}) -- retrying");
+                continue 'capture;
+            }
+            // The capture pass's GDN section toggled hist_cur after the
+            // convs read their buffers: the captured READ index is the
+            // toggled-back value, and the latest history lives there.
+            {
+                let sd = session.q4_gdn_dev.as_mut().unwrap();
+                for gi in 0..sd.hist_cur.len() {
+                    let read = 1 - sd.hist_cur[gi];
+                    cap.gdn_hist_read.push(read);
+                    sd.hist_cur[gi] = read;
+                }
+            }
+            let fp = {
+                let rs_guard = self.q4_res.borrow();
+                let rs = rs_guard.as_ref().expect("q4 graph: rs");
+                self.q4_graph_fingerprint(rs, session)
+            };
+            let graph = Qwen4DecodeGraph {
+                segs: cap.segs,
+                device: Arc::new(stream.context().device()),
+                fp,
+                gdn_hist_read: cap.gdn_hist_read,
+                logits_buf: cap.logits_buf.unwrap(),
+            };
+            session.q4_graph.as_mut().unwrap().graph = Some(graph);
+            eprintln!(
+                "[q4-graph] decode graph captured ({} segments, {} attempts)",
+                session.q4_graph.as_ref().unwrap().graph.as_ref().unwrap().segs.len(),
+                capture_attempts + 1
+            );
+            // fall through: the first replay below executes THIS step
+            break 'capture;
+            }
+        }
+        // -- replay -------------------------------------------------------
+        let mut graph = session.q4_graph.as_mut().unwrap().graph.take().unwrap();
+        match self.q4_graph_replay(&graph, qw, cfg, q4x, session, token_ids[0]) {
+            Some(logits) => {
+                session.q4_graph.as_mut().unwrap().graph = Some(graph);
+                Some(logits)
+            }
+            None => {
+                // a baked pointer moved (pool growth) or the replay was
+                // otherwise refused: drop the graph, re-warm, run eager
+                let sg = session.q4_graph.as_mut().unwrap();
+                sg.warmups = 0;
+                None
+            }
+        }
+    }
+
+    /// One graph replay: pre-step, segment launches with the host break
+    /// helpers between them, then the logits/stage downloads and the
+    /// bookkeeping the eager body's epilogue owns.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_graph_replay(
+        &self,
+        g: &Qwen4DecodeGraph,
+        qw: &QuantizedWeights,
+        cfg: &ModelConfig,
+        q4x: &crate::config::Qwen4Extras,
+        session: &mut InferenceSession,
+        token: u32,
+    ) -> Option<Vec<f32>> {
+        let stream = self.matmul.stream();
+        let cu_stream = stream.cu_stream();
+        let position = session.position;
+        let rs_guard = self.q4_res.borrow();
+        let rs = rs_guard.as_ref().expect("q4 replay: rs");
+        self.q4_graph_pre_step(rs, session, qw, cfg, q4x, token, position, g);
+        // the pre-step may have grown a pool (a baked pointer moved)
+        if self.q4_graph_fingerprint(rs, session) != g.fp {
+            eprintln!("[q4-graph] pool growth moved a baked pointer -- re-capturing");
+            return None;
+        }
+        let mut q4state = session
+            .qwen4_state
+            .take()
+            .expect("q4 replay: session state lost");
+        let ple_emb = q4x
+            .ple
+            .as_ref()
+            .map(|ple| crate::qwen4::ple_gather(qw, ple, &mut q4state, &[token], position));
+        // PLE at layer 0 runs pre-segment (the eager body's pre-loop
+        // placement)
+        if let Some(ple) = &q4x.ple {
+            if ple.layer == 0 {
+                let res_cell = rs.res.borrow_mut().take().expect("q4 replay: res cell");
+                self.q4_ple_break(
+                    rs,
+                    &res_cell,
+                    ple_emb.as_ref().unwrap(),
+                    qw,
+                    cfg,
+                    q4x,
+                    &mut q4state,
+                    0,
+                    1,
+                    false,
+                );
+                *rs.res.borrow_mut() = Some(res_cell);
+            }
+        }
+        let q4x_ref = cfg.qwen4.as_ref().unwrap();
+        let n_cells_fixed =
+            q4x_ref.indexer_top_k / q4x_ref.kpool * q4x_ref.kpool + q4x_ref.kpool - 1;
+        for seg in &g.segs {
+            unsafe {
+                cuda_core::sys::cuGraphLaunch(seg.cu_exec, cu_stream);
+            }
+            match &seg.brk {
+                None => {}
+                Some(Q4Break::Ple) => {
+                    let ple_layer = q4x.ple.as_ref().unwrap().layer;
+                    let res_cell = rs.res.borrow_mut().take().expect("q4 replay: res cell");
+                    self.q4_ple_break(
+                        rs,
+                        &res_cell,
+                        ple_emb.as_ref().unwrap(),
+                        qw,
+                        cfg,
+                        q4x,
+                        &mut q4state,
+                        ple_layer,
+                        1,
+                        false,
+                    );
+                    *rs.res.borrow_mut() = Some(res_cell);
+                }
+                Some(Q4Break::Qsa { gi, qi_r }) => {
+                    self.q4_qsa_break_work(
+                        rs,
+                        session,
+                        &mut q4state,
+                        qw,
+                        *gi,
+                        qi_r,
+                        position,
+                        n_cells_fixed,
+                    );
+                }
+            }
+        }
+        stream.synchronize().expect("q4 replay: stream sync failed");
+        let logits_full = self.download_device_tensor(&g.logits_buf);
+        // -- the stage-B mirror + bookkeeping (the eager epilogue) -----
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let stage = rs.qsa_stage.borrow().clone().expect("q4 replay: stage");
+        let rows = self.download_device_tensor(&stage);
+        for (gi, gslot) in rs.qsa_geom.iter().enumerate() {
+            let k = &rows[gi * 2 * kv_dim..(gi * 2 + 1) * kv_dim];
+            let v = &rows[(gi * 2 + 1) * kv_dim..(gi + 1) * 2 * kv_dim];
+            session.cache.append_kv(gslot.cl, k, v, 1);
+        }
+        {
+            let sd = session.q4_qsa_dev.as_mut().unwrap();
+            for slot in sd.slots.iter_mut() {
+                slot.len += 1;
+            }
+        }
+        // the GDN conv history: the replays wrote the non-read buffers
+        {
+            let sd = session.q4_gdn_dev.as_mut().unwrap();
+            for (gi, &read) in g.gdn_hist_read.iter().enumerate() {
+                sd.hist_cur[gi] = 1 - read;
+            }
+        }
+        self.q4_res_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.q4_qsa_calls
+            .fetch_add(rs.qsa_geom.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.q4_graph_replays
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(rs_guard);
+        session.qwen4_state = Some(q4state);
+        session.cache.advance(1);
+        session.position += 1;
+        Some(logits_full[..cfg.vocab_size].to_vec())
+    }
+}
+
+impl Q4GraphCapture {
+    /// Open the next captured segment; `brk` (the host work that runs
+    /// between the last closed segment and this one) attaches to the
+    /// last closed segment.
+    fn seg_begin(&mut self, stream: &Arc<cuda_core::Stream>, brk: Option<Q4Break>) {
+        if self.failed {
+            return;
+        }
+        if let Some(last) = self.segs.last_mut() {
+            last.brk = brk;
+        }
+        let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
+        if unsafe { stream.begin_capture(relaxed) }.is_err() {
+            self.failed = true;
+            return;
+        }
+        self.open = true;
+    }
+
+    /// Close the current segment (instantiate + upload). No-op when
+    /// nothing is open (the layer-0 PLE break runs before the first
+    /// segment).
+    fn seg_end(&mut self, stream: &Arc<cuda_core::Stream>) {
+        let was_open = self.open;
+        self.open = false;
+        if !was_open || self.failed {
+            return;
+        }
+        match unsafe { stream.end_capture() } {
+            Ok(cu_graph) => {
+                let mut cu_exec_uninit =
+                    std::mem::MaybeUninit::<cuda_core::sys::CUgraphExec>::uninit();
+                let rc = unsafe {
+                    cuda_core::sys::cuGraphInstantiateWithFlags(
+                        cu_exec_uninit.as_mut_ptr(),
+                        cu_graph,
+                        0,
+                    )
+                };
+                if rc != 0 {
+                    self.failed = true;
+                    return;
+                }
+                let cu_exec = unsafe { cu_exec_uninit.assume_init() };
+                let rc_up =
+                    unsafe { cuda_core::sys::cuGraphUpload(cu_exec, stream.cu_stream()) };
+                if rc_up != 0 {
+                    eprintln!("[q4-graph] cuGraphUpload rc={rc_up} (continuing; first launch uploads)");
+                }
+                self.segs.push(Q4GraphSeg {
+                    cu_exec,
+                    cu_graph,
+                    brk: None,
+                });
+            }
+            Err(_) => {
+                self.failed = true;
+            }
+        }
     }
 }
 

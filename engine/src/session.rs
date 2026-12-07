@@ -47,6 +47,11 @@ pub struct InferenceSession {
     /// pools (a host-bridged prefill ran) -- the next resident decode
     /// re-uploads the delta.
     pub q4_qsa_dev_stale: bool,
+    /// Qwen4 m=1 decode CUDA graph (the mla-graph template, segmented
+    /// around the in-step host work): per-session captured segments +
+    /// warm-up/unsupported state. Dropped on prefill/state re-sync.
+    #[cfg(feature = "cutile")]
+    pub q4_graph: Option<crate::cutile_gpu_forward::Qwen4SessionGraph>,
     pub trace: InferenceTrace,
     pub trace_level: TraceLevel,
     pub position: usize,
@@ -77,6 +82,8 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -113,6 +120,8 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -134,6 +143,8 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), seed),
             trace_level,
             position: 0,
@@ -209,6 +220,8 @@ impl InferenceSession {
             #[cfg(feature = "cutile")]
             q4_qsa_dev: None,
             q4_qsa_dev_stale: false,
+            #[cfg(feature = "cutile")]
+            q4_graph: None,
             trace: InferenceTrace::new(String::new(), trace_level, String::new(), transfer.seed),
             trace_level,
             position: transfer.position,

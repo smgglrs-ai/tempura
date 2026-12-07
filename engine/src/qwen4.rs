@@ -880,6 +880,13 @@ pub fn forward_qwen4_on_gpu(
     // device (HC kernels, GDN, grouped MoE); the QSA attention and PLE
     // sublayers remain host-bridged inside it.
     if token_ids.len() == 1 && gpu.q4_res_available() {
+        // The m=1 decode CUDA graph (segmented around the in-step host
+        // work): warm-up, capture, then replay. TEMPURA_NO_Q4_GRAPH=1
+        // bisects to the eager resident forward (the bit-identity bar:
+        // graph ON vs OFF must reproduce the nll EXACTLY).
+        if let Some(logits) = gpu.forward_qwen4_res_graph(qw, cfg, q4, session, token_ids) {
+            return logits;
+        }
         return gpu.forward_qwen4_res(qw, cfg, q4, session, token_ids);
     }
     // A host-bridged forward (prefill chunk, bisect arm) advances the

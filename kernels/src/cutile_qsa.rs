@@ -161,17 +161,22 @@ pub mod kernels {
         while c < c1 {
             let cell_t: Tile<i32, { [1] }> = cs.load([c]);
             let cell: i32 = tile_to_scalar(cell_t.reshape(shape![]));
-            let blk = cell * kv_blocks + kv_h;
-            let k_tile: Tile<f32, { [HD] }> = part_k.load([blk]);
-            let qk_sum: Tile<f32, { [] }> = reduce_sum(q_tile * k_tile, 0i32);
-            let score: Tile<f32, { [1] }> = qk_sum.reshape(shape![1]) * scale_log2;
-            let m_new: Tile<f32, { [1] }> = max_tile(m, score);
-            let alpha: Tile<f32, { [1] }> = exp2(m - m_new, ftz::Disabled);
-            let p: Tile<f32, { [1] }> = exp2(score - m_new, ftz::Disabled);
-            let v_tile: Tile<f32, { [HD] }> = part_v.load([blk]);
-            l = l * alpha + p;
-            acc = acc * alpha.broadcast(shape![HD]) + v_tile * p.broadcast(shape![HD]);
-            m = m_new;
+            // sentinel padding (-1): the cells buffer is FIXED-SIZE for
+            // CUDA-graph capture (the real selection length is
+            // data-dependent); padded slots contribute nothing.
+            if cell >= 0 {
+                let blk = cell * kv_blocks + kv_h;
+                let k_tile: Tile<f32, { [HD] }> = part_k.load([blk]);
+                let qk_sum: Tile<f32, { [] }> = reduce_sum(q_tile * k_tile, 0i32);
+                let score: Tile<f32, { [1] }> = qk_sum.reshape(shape![1]) * scale_log2;
+                let m_new: Tile<f32, { [1] }> = max_tile(m, score);
+                let alpha: Tile<f32, { [1] }> = exp2(m - m_new, ftz::Disabled);
+                let p: Tile<f32, { [1] }> = exp2(score - m_new, ftz::Disabled);
+                let v_tile: Tile<f32, { [HD] }> = part_v.load([blk]);
+                l = l * alpha + p;
+                acc = acc * alpha.broadcast(shape![HD]) + v_tile * p.broadcast(shape![HD]);
+                m = m_new;
+            }
             c = c + 1;
         }
         pacc.store(acc);
@@ -267,6 +272,25 @@ impl CutileQsa {
         if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
             return t.reshape(&[n]).map_err(err);
         }
+        if crate::q4_capture_active() {
+            // capture-legal raw alloc: plain cuMemAlloc (no stream op,
+            // no DeviceOp execution lock). The pooled scratch is
+            // write-before-read within every step, so the uninitialized
+            // memory is fine; the view is non-owning and the pool
+            // retains it (a bounded permanent scratch buffer).
+            let ctx = stream.context();
+            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }
+                .map_err(err)?;
+            let t: Tensor<f32> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    ptr,
+                    ctx.clone(),
+                    vec![n as i32],
+                    vec![1],
+                )
+            };
+            return Ok(t);
+        }
         if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
             eprintln!("[qsa-buf] MISS n={n} (stack empty)");
         }
@@ -283,8 +307,32 @@ impl CutileQsa {
     /// Return a pooled buffer once every consumer launch has been
     /// issued (stream-ordered).
     pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
-        if let Ok(t) = Arc::try_unwrap(t) {
-            self.put_buf(t.size(), t);
+        match Arc::try_unwrap(t) {
+            Ok(t) => self.put_buf(t.size(), t),
+            Err(t) => {
+                if crate::q4_capture_active() {
+                    let n = t.size();
+                    eprintln!(
+                        "[q4-graph] ret_arc DROP-LOSS: a buffer with live clones (size {n}) freed instead of pooled"
+                    );
+                }
+            }
+        }
+    }
+    
+    /// Push `extra` fresh buffers for EVERY size class currently in the
+    /// pool (the CUDA-graph capture pass holds some buffers the eager
+    /// ret discipline returns -- a mid-capture take miss is a synced
+    /// alloc, which is capture-illegal). Called before begin_capture.
+    pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
+        let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
+        for n in keys {
+            for _ in 0..extra {
+                let t = api::zeros::<f32>(&[n])
+                    .sync_on(stream)
+                    .expect("CutileQsa::deepen_pool: alloc failed");
+                self.put_buf(n, t);
+            }
         }
     }
 
@@ -368,9 +416,15 @@ impl CutileQsa {
     /// MQA indexer pool scores over the visible pools. `q_idx`
     /// [n_idx_h*idx_dim] (normed + roped), `pooled` the device pool
     /// (>= n_visible*idx_dim; only the first n_visible rows are read).
-    /// Returns the pow2-capacity parent buffer -- read the result
-    /// through [`Self::prefix_view`](&parent, n_visible) and ret_arc
-    /// the parent after the download (the view is a non-owning alias).
+    /// Launches the FULL cap-sized grid (the parent buffer's capacity,
+    /// not the n_visible prefix): the grid must be STEP-STABLE for
+    /// CUDA-graph capture, and n_visible grows every kpool steps. The
+    /// blocks past n_visible read the pooled buffer's (in-allocation,
+    /// uninitialized) tail rows and write score rows the host never
+    /// reads -- `pooled` must hold >= cap*idx_dim elements. Returns the
+    /// pow2-capacity parent buffer -- read the result through
+    /// [`Self::prefix_view`](&parent, n_visible) and ret_arc the parent
+    /// after the download (the view is a non-owning alias).
     #[allow(clippy::too_many_arguments)]
     pub fn pool_scores(
         &self,
@@ -381,30 +435,24 @@ impl CutileQsa {
         n_idx_h: usize,
         idx_dim: usize,
     ) -> Result<Arc<Tensor<f32>>> {
-        if q_idx.size() < n_idx_h * idx_dim || pooled.size() < n_visible * idx_dim || n_visible == 0
+        let cap = n_visible.max(64).next_power_of_two();
+        if q_idx.size() < n_idx_h * idx_dim
+            || pooled.size() < n_visible * idx_dim
+            || pooled.size() < cap * idx_dim
+            || n_visible == 0
         {
             return Err(KernelError::DimensionMismatch {
-                expected: n_visible * idx_dim,
+                expected: cap * idx_dim,
                 got: pooled.size(),
             });
         }
-        let cap = n_visible.max(64).next_power_of_two();
         let buf = self.take_buf(stream, cap)?;
-        let parent = Arc::new(buf);
-        // the OUT partition defines the grid -- it must be the exact
-        // [n_visible] prefix view (a cap-sized partition would launch
-        // past the pooled input's valid rows).
-        let view: Tensor<f32> = unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                parent.device_pointer().cu_deviceptr(),
-                parent.context().clone(),
-                vec![n_visible as i32],
-                vec![1],
-            )
-        };
+        // the OUT partition defines the grid: the FULL cap-sized parent
+        // (grid = cap blocks, step-stable while n_visible grows within
+        // the cap; re-launched only when the cap doubles).
         let (out_p, _, _, _, _) = unsafe {
             kernels::qsa_pool_scores(
-                view.partition([1]),
+                buf.partition([1]),
                 q_idx.clone(),
                 pooled.clone(),
                 n_idx_h as i32,
@@ -414,7 +462,7 @@ impl CutileQsa {
             .async_on(stream)
             .map_err(err)?
         };
-        let _ = out_p.unpartition();
+        let parent: Arc<Tensor<f32>> = Arc::new(out_p.unpartition());
         Ok(parent)
     }
 
@@ -449,7 +497,9 @@ impl CutileQsa {
     /// Selected-cells gather attention (flash-decoding: split over
     /// cells + fixed-order combine). `q` [n_heads*hd] (normed + roped);
     /// `k_pool`/`v_pool` flat [len*kv_dim] rows; `cells` [n_cells] i32
-    /// cell indices. Returns [n_heads*hd] (pooled). The split count is
+    /// cell indices (a -1 sentinel = padded slot, skipped -- the
+    /// CUDA-graph path pads the selection to a FIXED n_cells). Returns
+    /// [n_heads*hd] (pooled). The split count is
     /// n_cells-only (deterministic, composition-stable).
     #[allow(clippy::too_many_arguments)]
     pub fn gather_attn(
@@ -799,7 +849,10 @@ mod tests {
         let (_d, stream) = dev_stream();
         let (n_idx_h, idx_dim, n_visible) = (4usize, 128usize, 37usize);
         let q_idx = rand_vec(n_idx_h * idx_dim, 31);
-        let pooled = rand_vec((n_visible + 5) * idx_dim, 32); // pool tail beyond n_visible
+        // the launcher now runs the FULL cap-sized grid (capture
+        // stability): the pooled buffer must cover the cap rows.
+        let cap = n_visible.max(64).next_power_of_two();
+        let pooled = rand_vec(cap * idx_dim, 32); // tail rows unread
         let inv_sqrt_idx = 1.0 / (idx_dim as f32).sqrt();
         let mut expect = vec![0.0f32; n_visible];
         for j in 0..n_visible {
@@ -836,6 +889,84 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max <= 1e-4, "pool_scores max diff {max:.3e}");
+    }
+
+    /// The CUDA-graph capture form: the cells selection padded to a
+    /// FIXED count with -1 sentinels must match the CPU reference on
+    /// the real cells (the sentinel slots contribute nothing; the
+    /// split boundaries differ from the exact-length form -- the class
+    /// band, not bit-identity, is the gate).
+    #[test]
+    fn qsa_gather_attn_sentinel_padded_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (n_heads, n_kv, hd, n_cells_total) = (16usize, 2usize, 256usize, 40usize);
+        let kv_dim = n_kv * hd;
+        let q = rand_vec(n_heads * hd, 61);
+        let k_pool = rand_vec(n_cells_total * kv_dim, 62);
+        let v_pool = rand_vec(n_cells_total * kv_dim, 63);
+        let mut cells: Vec<i32> = (0..n_cells_total as i32).collect();
+        cells.retain(|&c| c % 3 != 0);
+        let n_real = cells.len();
+        let n_fixed = n_cells_total; // padded to the buffer capacity
+        let scale = 1.0 / (hd as f32).sqrt();
+        let rep = n_heads / n_kv;
+        let mut expect = vec![0.0f32; n_heads * hd];
+        for hh in 0..n_heads {
+            let kh = hh / rep;
+            let mut cell_scores = vec![0.0f32; n_real];
+            let mut max_s = f32::NEG_INFINITY;
+            for (ci, &c) in cells.iter().enumerate() {
+                let mut dot = 0.0f32;
+                for i in 0..hd {
+                    dot += q[hh * hd + i] * k_pool[c as usize * kv_dim + kh * hd + i];
+                }
+                let sc = dot * scale;
+                cell_scores[ci] = sc;
+                if sc > max_s {
+                    max_s = sc;
+                }
+            }
+            let mut denom = 0.0f32;
+            for cs in cell_scores.iter_mut() {
+                *cs = (*cs - max_s).exp();
+                denom += *cs;
+            }
+            for i in 0..hd {
+                expect[hh * hd + i] = 0.0;
+            }
+            for (ci, &c) in cells.iter().enumerate() {
+                let p = cell_scores[ci] / denom;
+                for i in 0..hd {
+                    expect[hh * hd + i] += p * v_pool[c as usize * kv_dim + kh * hd + i];
+                }
+            }
+        }
+        let mut padded = cells.clone();
+        padded.resize(n_fixed, -1);
+        let qa = CutileQsa::new();
+        let cells_t = up_i32(&stream, &padded);
+        let out = qa
+            .gather_attn(
+                &stream,
+                &up(&stream, &q),
+                &up(&stream, &k_pool),
+                &up(&stream, &v_pool),
+                &cells_t,
+                n_fixed,
+                n_heads,
+                hd,
+                kv_dim,
+                n_kv,
+                scale,
+            )
+            .unwrap();
+        let got = down(&stream, &out);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-4, "gather_attn (padded) max diff {max:.3e}");
     }
 
     #[test]

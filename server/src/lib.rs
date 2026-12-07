@@ -7,6 +7,7 @@ pub mod engine_task;
 pub mod pd;
 pub mod replay;
 pub mod sse;
+pub mod thinking;
 pub mod trace_store;
 
 use clap::Args;

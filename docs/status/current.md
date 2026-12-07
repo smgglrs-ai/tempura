@@ -1,3 +1,88 @@
+**STATUS 2026-12-07 (branch `qwen4-chat2`: Qwen4 CHAT INTEGRATION —
+the GGUF-ships-no-template gap CLOSED. The HF tokenizer-compat chat
+template is the arch-keyed fallback, oracle-pinned to transformers;
+thinking/reasoning streams as reasoning_content; tool calls render AND
+parse in the Qwen4 format. All gates green; server smokes coherent and
+baseline-identical on the real 35B.)**
+
+- **(1) WHAT LANDED (engine/src/tokenizer.rs)**: the Qwen4 chat
+  template, verbatim from Qwen/Qwen4-35B-A3B
+  `tokenizer-compat/chat_template.jinja` (commit 849378c), embedded at
+  `engine/src/templates/qwen4.jinja` and wired as the arch-keyed
+  fallback in `from_gguf_metadata` when the GGUF carries no
+  `tokenizer.chat_template` (arch `qwen4exp`/`qwen4`; other archs keep
+  the ChatML fallback). Semantics: always emits a `Reasoning effort is
+  set to {effort}.` system preamble, assistant turns wrap
+  reasoning in the think block, generation prompt OPENS the think block
+  (closes it when effort=off), tools render as `# Tools` system
+  preamble + `<function=...>` blocks. `ChatMessageInput` grew
+  tool_calls / tool_call_id / reasoning_content (Default-derived,
+  serde); `ChatTemplate::apply_with_opts` threads tools,
+  enable_thinking and reasoning_effort into the render context —
+  OpenAI-style string arguments are parsed to dicts before rendering
+  (the template raises on strings). `decode_keep_special` sees
+  think-boundary tokens (the skipping decoder erases them);
+  `ChatTemplate` keeps its Jinja source for parser detection.
+- **(2) ORACLE (the unit-test gate)**: `test_qwen4_template_golden`
+  renders a 10-case battery (multi-turn, thinking on/off, efforts,
+  tools, tool roundtrip, assistant reasoning passthrough) and compares
+  BYTE-EXACT against `engine/src/templates/qwen4_golden.json`,
+  generated on fishtank by transformers 5.26.0 apply_chat_template
+  (`scripts/gen-qwen4-golden.py`; the hub's tokenizer_config.json
+  carries no chat_template key — the template ships separately in
+  tokenizer-compat/). Cross-check: forcing the tokenizer's template to
+  the repo's pinned copy re-renders all 10 cases identically, so the
+  fixture is a faithful oracle of OUR bytes. hf-chat-template 0.2.1's
+  minijinja matches transformers byte-for-byte on every case including
+  the tool-result reordering namespace/sort logic.
+- **(3) SERVER (server/src/thinking.rs NEW + api.rs/sse.rs/pd.rs)**:
+  `ThinkingStreamFilter` routes pre-boundary text to
+  `reasoning_content` (Qwen convention) in BOTH the SSE stream and the
+  non-stream paths; boundary detection holds back only a genuine
+  tag-prefix tail (char-boundary safe); `<|im_end|>` stripped when
+  specials are kept; `expect_thinking` derived from the rendered
+  prompt's tail (works for the ChatML fallback too). Requests accept
+  `enable_thinking` / `reasoning_effort` pass-through. Tool-call
+  parsing selects the family from the template source:
+  `Qwen4Parser` (engine/src/tool_call.rs) parses the
+  `<function=NAME><parameter=K>V</parameter></function>` blocks with
+  unknown-function fallback to the generic JSON parser.
+- **(4) SERVER SMOKES (fishtank RTX 5090, /data/qwen4/model.gguf =
+  unsloth UD-Q4_K_M merged 35B, GPU forward, greedy)**: multi-turn
+  system+user+assistant(+reasoning_content)+user renders the prior
+  reasoning inside the think block exactly per the oracle and the
+  model tracks context ("Your name is Alice, and my last answer was
+  96." — PASS); non-stream splits reasoning/content ("Paris." /
+  reasoning separate, finish stop); STREAMING emits reasoning_content
+  deltas then content deltas across the boundary (PASS); tool call
+  smoke: the model emits the Qwen4 format, parsed to OpenAI
+  tool_calls `{"location":"Paris"}` with finish_reason tool_calls
+  (PASS); tool ROUNDTRIP (assistant tool_calls + tool result message)
+  renders the tool history and answers from the result (PASS);
+  enable_thinking=false → no reasoning, immediate answer (PASS);
+  reasoning_effort=low → "Reasoning effort is set to low." preamble
+  (PASS); RAW-PROMPT BASELINE: /v1/completions with the identical
+  rendered prompt produces the byte-identical answer ("The capital of
+  France is **Paris**." — chat and raw paths agree).
+- **(5) GATES**: engine 312/312 (incl. the new golden + qwen4 parser +
+  arch-fallback tests), server 77/77 (incl. the thinking-filter
+  battery: split-across-chunks boundary, char-boundary holdback,
+  never-closes, whole-tag), bench-gpu builds (the two ChatMessageInput
+  call sites updated). Kani/Verus: this round is string/template
+  processing — no new indexing arithmetic beyond the filter (unit
+  tested; heap-heavy String code is outside Kani's practical reach,
+  same class as the existing tool_call parsers).
+- **(6) RECORDED FOLLOW-UPS**: (a) the SSE stream never emits a
+  terminal finish_reason chunk (pre-existing behavior, all models —
+  OpenAI clients tolerate it; fixing it changes chunk counts other
+  tests may pin); (b) /v1/completions reported finish_reason "length"
+  at 11/60 tokens on the raw baseline (pre-existing completions-endpoint
+  finish logic, untouched here); (c) the nixl-feature pd.rs chat path
+  got the struct-field update only — no thinking handling there;
+  (d) speculative/EAGLE paths unchanged (greedy spec decode emits the
+  full text including think tags through the plain path — needs the
+  same split if used with qwen4).
+
 **STATUS 2026-12-04 (branch `network-disagg`: p24 network KV transfer —
 ROUND 1. The PD-disaggregation byte-mover EXISTS and WORKS over real
 NIXL/UCX: page-granular SessionTransfer shipping with out-of-order +
@@ -931,6 +1016,151 @@ numerics-identical on the default path.):**
   taskset alongside the qwen4gpu5 gate battery — no GPU used; ~70
   min/arm under contention, ~35 min/arm clean; one fp8-sim instance
   at a time per the standing ~30 GB weight-cache rule).
+
+
+**STATUS 2026-12-07 (branch `qwen4-graph`: THE m=1 DECODE CUDA GRAPH
+LANDED — the recorded structural fix for the attributed sync/launch
+storm. Qwen4-35B server decode 19.2 -> 47.9 tok/s tg64 (2.5x) /
+19.0 -> 54.3 tg128 (2.9x); the graph is BIT-IDENTICAL to the eager
+arm (the nll-exactness bar, tiny test + 35B 2-chunk); the 32-chunk
+ppl gate PASSES (GPU 6.138 = 1.0145x fresh llama 6.0506, 0 NaN,
+~11 s/chunk GPU). FOUR capture-blocking root causes found and fixed
+on the way, one of them a latent regression hazard for EVERY CUDA
+graph on the current cuda-oxide stack.)**
+
+- (1) WHAT LANDED (engine/src/cutile_gpu_forward.rs + kernels):
+  `forward_qwen4_res_graph` — the mla-graph template SEGMENTED around
+  the in-step host work (the design the round was scoped around):
+  the step captures as ~12 segments (the PLE bridge and every QSA
+  layer's top-k oracle break the captured region; everything else —
+  40 layers of HC mixers, GDN chains, grouped MoE + shared experts,
+  the QSA gather attention, head mixer, lm_head — is captured), then
+  replays with the SAME host helpers between segment launches, in
+  the same op order as eager (bit-identity by construction). The
+  graph is PER-SESSION (stored on `InferenceSession.q4_graph` —
+  multi-client serving keeps one graph per session, dropped with
+  it); 3 eager warm-up steps, then a 3-step warm-up + capture with
+  bounded retries; pointer-fingerprint validation per replay (the
+  persistent cells, the per-session GDN state/history and QSA k/v
+  pools, the MoE staging cells — pooled buffers stay alive through
+  pool ownership); re-capture on pool growth; per-session disable
+  on repeated capture failure. Every per-step value is device-read
+  or pre-step-refreshed: the QSA k/v appends go through
+  kv_scatter_write at DEVICE-READ row offsets (the mla-graph
+  device-scalar pattern, host H2D pre-step), the IMROPE table
+  content refreshes pre-step, the embedding row uploads pre-step.
+  The GDN conv-history ping-pong folds back with a pre-step copy
+  when hist_cur differs from the captured read buffer. The QSA
+  cells are padded to a FIXED count with -1 sentinels (the real
+  selection length is data-dependent — the captured gather bakes
+  n_cells; the kernel skips sentinels, both arms share the form).
+  k_raw stages into a persistent per-layer cell (the pooled out_buf
+  is clobbered by later GEMVs before the break's download).
+  pool_scores launches the FULL cap-sized grid (step-stable;
+  the tail rows are read-but-never-consumed). The grouped-MoE m=1
+  combine moved ON DEVICE (kernels `q4_moe_combine`, ascending-
+  expert order = the host loop's exact accumulation order) — the
+  sel_e/sel_w D2H syncs and the host combine loop are GONE (~120
+  of the ~613 per-step syncs die in the EAGER arm too).
+  TEMPURA_NO_Q4_GRAPH=1 bisects; `set_q4_graph_enabled` flips arms
+  in-process (the bit-identity test); a replay counter asserts the
+  graph actually ran.
+- (2) THE FOUR ROOT CAUSES (each found by an instrumented ladder,
+  each a recorded lesson):
+  (a) **the cutile JIT LaunchSite holds ONE resolution per
+  source-level call site** — a single site serving many k_pads
+  (every f32 weight through one wrapper) THRASHES: a recompile per
+  shape change, and a recompile mid-capture switches the thread's
+  current context, which cuCtxSetCurrent rejects during stream
+  capture (DriverError 1, then the sticky state kills every later
+  launch). FIX: per-k_pad SITED GEMVs (`CutileMatMul::
+  gemv_coalesced_into_sited`, one match arm per common k_pad = one
+  site per shape) — no recompiles in steady state, capture-legal,
+  and the EAGER arm stops recompiling too. This hazard is LATENT
+  for the MLA decode graph on the current stack (its f32 GEMV site
+  serves many k_pads) — re-validate before relying on it.
+  (b) **cuda-oxide's deferred-free retirement thread poisons the
+  context**: every Allocation/Event drop retires on a background
+  thread whose cleanup binds the context; during an active capture
+  cuCtxSetCurrent (and stream-ordered frees) fail with
+  CUDA_ERROR_INVALID_VALUE, and the Drop paths record it into the
+  context's STICKY error state — one landed retirement mid-capture
+  kills the next launch anywhere. The standing 5ms quiesce sleep
+  does not cover the qwen4 backlog (prefill + 3 resident steps).
+  FIX (a LOCAL cuda-oxide patch, `scripts/cuda-oxide-capture-
+  tolerance.patch`, pending upstream): bind_to_thread and the
+  deferred free RETRY through the capture window instead of
+  poisoning (2.5k x 2ms cap). Apply it to the cuda-oxide checkout
+  before building the graph path. ALSO fixed engine-side: the
+  capture retries (the poison is transient — cleared by one read),
+  and the GDN hist toggle is UNDONE on a failed attempt (the eager
+  re-run read a stale history — the step-4 divergence).
+  (c) **the f32 m=1 route**: the tiled GEMM's zeros+sync_on
+  execution lock is capture-illegal — the coalesced GEMV into a
+  pooled out_buf is the capture-legal route (both arms share it).
+  (d) **the stage-B wrong-pool ret class, round two**: k/q_idx/v
+  (q4_gemm_m1 out_bufs) were retted to the QSA pool — silently
+  draining rs.q (one synced alloc per step in eager, capture-fatal).
+  Plus: the shared-expert SiLU width must be SILU_B-divisible (the
+  pad arm host-round-trips — capture-illegal; an eligibility
+  check), and mid-capture pool misses now take a CAPTURE-LEGAL raw
+  cuMemAlloc path (no stream op, no execution lock; the scratch is
+  write-before-read so uninitialized memory is fine; the pool
+  deepens before every capture attempt because a failed attempt's
+  unwind drops taken buffers).
+- (3) THE 35B RESULT (server bench, 3 runs, port 8437-8439,
+  /data/qwen4/model.gguf, --device cuda):
+
+  |                | CPU (12-05d) | GPU stage B (12-06) | GPU GRAPH (this) |      |
+  |----------------|--------------|---------------------|------------------|------|
+  | tg64 tok/s     | 2.1          | 19.2                | 47.9             | 2.5x |
+  | tg128 tok/s    | 2.1          | 19.0                | 54.3             | 2.9x |
+  | pp128 tok/s    | 21.9         | 88.2                | 77.3             | ~    |
+  | pp512 tok/s    | 45.6         | 121.6               | 104.9            | ~    |
+
+  The decode step is no longer the wall (the remaining ITL ~20ms:
+  the 12 segment launches + the in-step host top-k/PLE + the
+  per-request scheduler overhead). HONEST: the pp arms measured
+  ~12% below stage B on a box carrying ANOTHER session's tmux
+  workload (pdpaged) plus two stray debug servers — the prefill
+  path itself is untouched by the graph (the bridge); re-measure
+  clean before reading anything into the pp delta. ONE crash
+  observed in the first bench run's 3rd tg64 session (silent
+  process death, no panic in the log); NOT reproduced in the
+  second run (6 clean sessions incl. 3x tg128) nor in the 32-chunk
+  ppl battery — recorded as an open follow-up (needs a core dump).
+- (4) GATES: **bit-identity** — the tiny-config engine test
+  (`test_qwen4_decode_graph_matches_eager`) asserts graph-vs-eager
+  logits EXACTLY EQUAL at every one of 14 decode steps (3 warm-up
+  + capture + 10 replays, 12 segments, replays asserted); on the
+  35B, a 2-chunk GPU ppl run graph-ON vs TEMPURA_NO_Q4_GRAPH=1
+  gives nll 1.5992 / ppl 4.9491 EXACTLY on both arms (0 capture
+  lines in the off-arm's log). **32-chunk ppl gate (the 4x8-chunk
+  TEMPURA_PPL_OFFSET pattern)**: GPU avg nll (1.9781+2.1868+
+  1.5121+1.5811)/4 = 1.8145 -> ppl 6.138 = **1.0145x the fresh
+  llama.cpp 6.0506** (the /data/llama-qwen4 build is CPU-only —
+  no usable GPU in its build; vs the standing recorded CUDA 6.0318
+  the ratio is 1.0176 — the 1.0145-1.018 class of the prior
+  rounds), 0 NaN on all 32 chunks, 83-102 s per 8-chunk GPU arm
+  (~11 s/chunk, was 47.5 s/chunk under load in 12-05e). Coherent
+  greedy server smoke: the EXACT legacy completion ("The user has
+  given an incomplete prompt ... The answer: Paris."). Suites:
+  kernels 644/644, engine 286/286 (both --features
+  cutile,oxide-gemv --release, the FINAL tree incl. the 1280
+  shared-width test-config change).
+- (5) OPEN (priority order): (a) the first-bench-run server crash
+  (one silent death in the 3rd graph session; unreproduced —
+  needs a core dump; suspect the retirement thread's retry path
+  or a session-teardown race); (b) DEVICE-SIDE top-k + the device
+  pooling kernel (removes the remaining ~10 in-step score/k_raw
+  D2H syncs + the host top-k — the step could become ONE graph);
+  (c) the PLE on device (~4 crossings, one break fewer); (d) the
+  device MoE PREFILL combine (the m>1 arm keeps the host combine);
+  (e) the VRAM retention issue (stage-B follow-up, unchanged);
+  (f) the MLA decode graph LATENT HAZARD from (2a) — re-validate
+  on the current stack (its f32 GEMV site thrashes the same way);
+  (g) the cuda-oxide capture-tolerance patch upstream PR (the
+  local patch file + this entry are the evidence).
 
 
 **STATUS 2026-12-06 (branch `qwen4-gpu6`: QWEN4 GPU STAGE B — the QSA
@@ -9376,3 +9606,302 @@ the PD decode path.**
   gate models are gemma/qwen3, recorded for llama-class models); the
   m>1 gather fallback materializes per call (teacher-forced eval only,
   never serving decode); Fp8PagedKvCache has no resident arm.
+**UPDATE 15 (2026-12-06/07, branch `pd-zerocopy`, round 15: ZERO-COPY
+POOL TRANSFER — UPDATE 14's bottleneck 1, the DRAM-pass structure.
+Worktree fishtank `~/.cache/tempura/gpu-remote/pd-zc`; every landed
+change is byte-identity-gated and the full r15zc battery is green.)**
+
+- **(1) LANDED — the slice-based ship path (the pass-structure kill).**
+  `TransferEndpoint::send_page(id, valid_tokens, &[f32], &[f32])`
+  (default: forwards to `send_pages` with the owned page): the NIXL DRAM
+  sender overrides it to serialize the page frame STRAIGHT from the
+  caller's payload slices into the persistent registered staging
+  accumulator (`write_page_frame` in net_transfer — the body writer is
+  SHARED with `ShippedPage::write_bytes_into`, so the owned and slice
+  paths are byte-identical by construction; unit-gated both for the
+  contiguous and the paged source). Free ship helpers
+  `send_transfer_pages` (logical blocks sliced in place from a
+  SessionTransfer) and `send_paged_cache_pages` (logical blocks read
+  straight from a PagedKvCache's pool pages via the block table) —
+  identical boundaries/order/frames to `session_to_pages`/
+  `paged_to_pages` + `send_pages`. The SERVER's prefill role now ships
+  DIRECTLY from the transfer (`header_from_session` produces the
+  identical SessionHeader): the per-request PagedKvCache staging (a
+  `paged_total_pages(config)`-sized allocation per handoff!), its
+  append pass, and the `paged_to_pages` owned-page clone pass are GONE
+  — the ship side is up-convert (f16→f32, unavoidable — the wire is
+  f32) + ONE staging serialize + the Write. The eval_pd loopback/nixl
+  paged arms ship from pool memory (adversarial arms keep the owned
+  Vec — they must reorder/duplicate). `PagedPageAssembler::insert` no
+  longer CLONES every accepted page: `PageAssembler::validate` factors
+  the shape/dedup checks out of `insert` (insert stays the only
+  mutator — conservation proofs untouched; run-verus 1407/0 PASS), the
+  paged twin hydrates from the page then hands ownership over. Net:
+  ~3 full KV passes removed from the ship path (staging append +
+  page-split clone + receive-side assembler clone).
+- **(2) LANDED (opt-in, `TEMPURA_NIXL_ZC=1`) — the zero-copy multi-desc
+  flush, with the NIXL boundary MEASURED and documented.** The pairing
+  question was settled against nixl 1.3.0 SOURCE
+  (`nixlAgent::createXferReq`): local/remote descriptor lists pair BY
+  INDEX (equal counts, pairwise length VALIDATION, no size matching,
+  no reordering) — so one multi-desc Write CAN reconstruct the
+  byte-identical framed stream inside the receiver's arena slot from
+  SCATTERED registered source regions, receiver unchanged.
+  `NixlSender::enable_zc`/`zc_register`/`zc_deregister_all`/
+  `send_page_zc`/`send_transfer_pages_zc`: while armed, a flush is one
+  multi-desc Write over a part list — only the 21-B tag+header frames
+  are staged (`write_page_frame_head`); payloads ship straight from
+  caller-registered memory; owned/unregistered pages fall back to
+  staging-relative descs. One real bug found and fixed on the way (the
+  first cut staged the FULL page frame AND recorded payload descs —
+  every payload double-placed, stream scrambled; localized with a
+  byte-diff diag harness in the unit test, after the fix the delivered
+  slot bytes are 0/2111 mismatching vs the staging path).
+  MEASURED (fishtank, nixl_bench `--zc`): framing becomes effectively
+  FREE (desc recording only — reported 6.8-12 TB/s class) but the
+  multi-desc Write itself drops to 1.0-1.5 GB/s e2e (vs 1.9-2.4 for
+  the single-desc + staging path): nixl 1.3.0's UCX plugin posts EACH
+  desc pair as its own put (`sendXferRangeBatch` loops
+  `ep.write` per desc; no scatter-gather) — ~29 µs/desc at 512 MiB
+  (12k descs), and the serving shape (8-KiB pages, 3 descs/page) is a
+  desc storm at 0.38-0.47 GB/s. HONEST VERDICT: a NET LOSS at every
+  shape on this install — the staging copy it eliminates runs at
+  memcpy class (13-20 GB/s) while the per-desc posting overhead it
+  adds costs far more. Kept opt-in + bit-exact-gated
+  (`nixl_zc_roundtrip_bit_exact`, PASS); the recorded lever to revisit
+  is nixl ≥1.4's `NIXL_UCX_SGL_ENABLE` scatter-gather PUT path + the
+  stride-descriptor API (upstream added both specifically for huge KV
+  desc sets). The send-side staging (round 14) remains the
+  zero-copy boundary today.
+- **(3) THE BEFORE/AFTER STORY, HONEST.** The day's fishtank was
+  heavily contended by other agents' work (the bench's own memcpy
+  baseline slid 19.8 → 13.9 GB/s across the day), and the bench's
+  framing column measures only the staging serialize — which the bench
+  arms perform identically (both serialize owned pages), so the
+  SERVING-path pass elimination is invisible at the bench level by
+  construction. Interleaved same-window A/B (tip→main→tip) shows
+  framing/e2e within noise between arms. The serving-level
+  pd-bench-ttft A/B in a quiet window (512 real tokens, gemma-3-1b,
+  5 reps, back-to-back binaries) reads ship overhead (prefill_route −
+  mono) ≈ 0 WITHIN ±50 ms NOISE on BOTH arms — the r14-recorded
+  +18-32 ms at 353 tokens was already near the floor, and the ~3
+  passes this round eliminates over a ~14-MiB session (~5-10 ms) sit
+  below it. The change is therefore justified by structure (fewer
+  passes, no per-request pool allocation, byte-identity pinned) not
+  by a resolvable wall-clock delta at 1B-model prompt sizes; the
+  honest expectation is that it matters at multi-10-MiB sessions and
+  on contended hosts, where the eliminated passes are 10-100 ms class.
+- **(4) GATES (fishtank pd-zc, the r15zc battery — 16/16 PASS, logs in
+  `~/.cache/tempura/gpu-remote/pd-zc/r15zc/`):** workspace test; engine
+  nixl (incl. real UCX posix + multiflush roundtrips) 310/310 + the
+  zc gate; server nixl 80/80; engine nixl-vram; `nixl_zc_roundtrip_bit_exact` PASS
+  (bit-exact through the multi-desc Write); pd-network-equivalence;
+  pd-network-multiflush; pd-server-equivalence; pd-timeout-regression;
+  pd-vram-transfer; pd-server-equivalence-vram; pd-quality gemma-3-1b
+  16 chunks — mono nll 14548.260667 (bits 40cc6a215d8c1ec1), IDENTICAL
+  to the merged-tip reference, ALL FOUR arms BIT-EXACT, 0 NaN;
+  pd-quality qwen3-0.6B 8 chunks — mono nll 6270.444003 (bits
+  40b87e71aa2b214d), all four arms BIT-EXACT, 0 NaN; run-verus PASS.
+  KANI ON FISHTANK ONLY (the rule; the laptop was not used): the five
+  codec/sizing harnesses 5/5 VERIFICATION SUCCESSFUL
+  (`header_roundtrip_arbitrary`, `stream_bytes_sizes_valid_shapes_
+  from_below`, `stream_bytes_monotone_in_seq_len`,
+  `arena_bytes_honors_double_buffer_layout`,
+  `sizing_arithmetic_never_panics_on_any_input`; 0 of 815 checks
+  failed) — `page_roundtrip_arbitrary` remains in kani.yml's SKIP
+  table (pre-existing, UPDATE 14).
+- **(5) OPEN after this round:** the receiver lazy-decode fusion
+  (r14's recorded deferral stands — decode-side cost measured ≈ 0 on
+  the serving path; the assembler clone WAS the cheap half and is now
+  killed); the ZC flush behind nixl ≥1.4 SGL/stride descs; paged-
+  resident decode (the f32 forward still lacks a paged-cache arm);
+  sender reconnect with seq-reset coordination. NOT attempted
+  (recorded): wiring the ZC path into the serving pd.rs (measured
+  loss), and a VRAM-staged ZC arm (the Host staging path cannot be
+  desc'd without registering the H2D destination).
+
+**UPDATE 16 (2026-12-07, branch `pd-reconnect`, round 16: SENDER
+RECONNECT — the recorded round-13 open SOLVED. Worktree laptop
+`~/Code/github.com/smgglrs-ai/tempura-pd-reconnect`, fishtank
+`~/.cache/tempura/gpu-remote/pd-reconnect`; branched off origin/
+pd-zerocopy (rebased onto 1eaff53, the orchestrator's thinking-filter
+fix, when it landed mid-round — the base 378901f alone does not
+compile the server nixl feature). Every landed change is
+bit-exact-gated; the full r16 battery is green.)**
+
+- **(1) THE DESIGN (design-space item 1, option (a) — receiver-assigned
+  EPOCH GENERATIONS; (b) sender-persisted seq REJECTED: a file-backed
+  counter cannot know which sessions were acked, so it resumes at N+1
+  against a receiver that may have applied through M<N or M>N — the
+  same ambiguity, now on disk; (c) receiver dedup by (epoch,seq) with a
+  bounded window is (a) plus a redundant window).** The core problem:
+  after sender death+restart, the new sender's flush 1 must not be
+  mistaken for a replay of the old sender's flush 1. Solution: the
+  metadata EXCHANGE grants an epoch generation per sender LIFETIME
+  (per metadata resolution) — receiver-assigned, monotonically
+  increasing, no sender-side state:
+  - `MdExchange::Tcp` now serves the announcement to EVERY accepted
+    connection (a persistent accept thread; the bind stays synchronous
+    with the rounds-1..15 TIME_WAIT retry so startup failures still
+    surface to the receiver's constructor). The round-7 "sidecar
+    serves metadata EXACTLY ONCE" constraint is GONE — that was the
+    first hard blocker, and it turned out to be a one-thread change,
+    not a protocol redesign: the receiver's arena/ack registrations
+    and the announcement content are identical for every grant, only
+    the gen word differs.
+  - `Shared` grants at resolve time into a cell the receiver's poll
+    observes; `Dir` grants via a `<name>.gen` file (read-modify-write
+    by the single resolving sender — cross-process, no shared cell,
+    its receivers adopt the new generation from the first notification
+    carrying it).
+  - Announcement wire v3 appends `u64 gen` (v2/legacy decode as gen 0;
+    same-build pairings always write v3; a NEW sender against an OLD
+    receiver also works — it decodes the v2 announcement as gen 0 and
+    degrades to the legacy protocol; an OLD sender against a NEW
+    receiver fails at v3 decode, documented — same-build deployment is
+    the standing assumption for the pair).
+  - Flush notifications carry `gen:seq:len` (the legacy 2-part form
+    decodes as gen 0). At the receiver: `epoch_decision(cur, notif)`
+  (pure, in net_transfer) — a NEWER generation RESETS the SeqTracker
+  (the new sender restarts at seq 1, which the old tracker would
+  otherwise drop as stale — this is the seq-reset coordination); an
+  OLDER generation is a dead sender's late in-flight UCX flush
+  completion — DROPPED, never re-applied (re-applying old pages would
+  corrupt the stream); the same epoch processes through the tracker
+  unchanged. Poll-side adoption (Shared/Tcp) fires on the granted cell
+  BEFORE the notification drain, so old-epoch notifications still
+  queued are dropped by the per-notif check.
+- **(2) THE ACK WORD (design-space item 2).** The word is now packed
+  `(gen << 32) | last_applied_in_epoch` — STRICTLY monotone
+  lexicographically (a newer epoch's zero point dominates EVERY word
+  of the old epoch; proven in verus-verified/src/net_transfer.rs
+  `ack_word_*`, mirrored inline + 2 new Kani harnesses
+  `epoch_decision_total_and_exclusive` /
+  `ack_word_packing_roundtrip_and_monotone`). Consequences:
+  - gen 0 IS the plain rounds-1..15 seq, so a legacy receiver's word
+    reads identically (the receiver side stays wire-compatible).
+  - A reconnecting sender (gen >= 2 — not the receiver's first grant)
+    WAITS for `(gen, 0)` before its FIRST flush: the receiver
+    publishes it the moment it adopts the new generation (one poll
+    cycle), and no word of the dead epoch can satisfy the packed
+    target — a stale pre-epoch ack can never license writing into a
+    slot the receiver has not consumed for the new epoch. Bounded by
+    TEMPURA_NIXL_RECONNECT_ACK_SECS (default 15, 0 disables — the
+    adversarial no-poller test shape).
+  - Flush >= 3 backpressure keeps its exact per-epoch meaning (the
+    packed target is per-generation).
+  - The receiver's `publish_ack` writes MONOTONE (read-compare-write
+    on its own DRAM word, LE-correct on both endiannesses) — the
+    reset's `(gen,0)` publication is what the reconnect wait reads.
+  - TORN SLOTS (a Write that died mid-transfer): a torn write does
+    not complete at UCX, so it never notifies — invisible until the
+    new epoch's flush 1/2 overwrite the slot; if it DID complete and
+    notify, the receiver's round-13 partial parse delivers the
+    pre-corruption events (the header frames first) and per-session
+    isolation fails only that session's waiter. The first two
+    flushes of a new epoch still write slots 0/1 without a
+    consumption wait (the fresh-epoch wait covers epoch adoption, not
+    old-slot consumption): an old-epoch flush that was notified but
+    not yet consumed when the reconnect races past can be
+    overwritten — the documented loss class, bounded by the
+    receiver's 5 ms poll cadence vs the reconnect latency (a full
+    prefill forward in the serving stack; per-session isolation
+    converts any tear into a clean per-request error).
+- **(3) RECOVERY SEMANTICS (deliberate, documented in the module
+  docs):** pages from the dead sender that never arrived — or that
+  were notified but not consumed when the new generation was granted
+  — are LOST. In the serving stack the failed handoff's HTTP trigger
+  has already errored end-to-end, so the CLIENT RETRY re-ships; the
+  decode role's receiver, assemblers and every OTHER waiter are
+  untouched. This is the honest recovery contract: reconnect restores
+  the CHANNEL, not the in-flight data.
+- **(4) THE SERVER SIDE (design-space item 3):** `pd_prefill` no
+  longer permanently poisons. A failed ship drops the sender and
+  records the reason; the NEXT handoff EAGERLY (re)connects a fresh
+  NixlSender BEFORE running the prefill forward (`NixlSender::
+  connect` extracted — resolve + gen learning, idempotent), which
+  preserves the round-13 fail-fast-before-compute property against a
+  down decode role (the resolve timeout errors the handoff in
+  seconds) while making recovery automatic. The decode role NEVER
+  restarts across prefill deaths. Round-13's restart instruction is
+  replaced by "verify the decode-role server is up" (the previous
+  failure is context in the error, not a dead-end).
+- **(5) GATES (fishtank pd-reconnect, the r16 battery — logs in
+  `r16/`):** workspace test GREEN; engine nixl 322/322 + the real-UCX
+  ignored battery 6/6 — including the THREE NEW reconnect tests
+  (each re-run 3× consecutively, stable): `nixl_reconnect_roundtrip`
+  (A ships 2 sessions, dies; B reconnects, ships 3 — all FIVE hydrate
+  in order, bit-exact, exercising the grant, the poll-side reset, B's
+  fresh-ack wait and the packed-ack backpressure across the epoch),
+  `nixl_reconnect_inflight_pages_dropped` (the adversarial epoch
+  change: the receiver is silent while A's flushes are notified;
+  after B resolves, A's unconsumed flushes are dropped and only B's
+  sessions hydrate — pinning that the reset never re-applies old
+  pages as new-epoch seqs), `nixl_reconnect_torn_slot` (A's last
+  flush is a torn stream posted with a real notification via a
+  test-only `diag_flush_raw` hook — deterministic after
+  channel-orchestrating that the tear lands in a consumed slot; the
+  receiver's poll errors, keeps A's earlier sessions, and B's re-ship
+  completes; a first-cut race found by this test: a tear landing in
+  an UNCONSUMED slot interleaves with the previous occupant's bytes
+  at the parse — realistic mid-Write death for a lagging consumer,
+  now tolerated by the test's router-equivalent reassembly);
+  server nixl 88/88; engine nixl-vram GREEN (CUDA prefixes, unit +
+  real ignored); run-verus GREEN **1410 verified / 0 errors** (1407 +
+  the three ack-word proofs; the first run caught the
+  epoch-dominance proof needing `applied <= 2^32` as a REQUIRES, not
+  a recommends — fixed); Kani ON FISHTANK ONLY (the rule): the two
+  new epoch/ack-word harnesses + the five r15zc codec/sizing
+  harnesses ALL VERIFICATION SUCCESSFUL (7/7; two cfg(kani)-only
+  compile fixes on the way — a u32/u64 compare and chained
+  comparison asserts, invisible to normal builds); 
+  `pd-network-equivalence.sh` and `pd-network-multiflush.sh` PASS;
+  `pd-server-equivalence.sh` PASS after a GATE FIX (see (6));
+  the NEW `scripts/pd-reconnect.sh` PASS — real kill -9 of the
+  prefill-role server between requests AND mid-request (the kill
+  landed mid-handoff: the request failed cleanly with the decode
+  role's error body, then recovery), decode role up throughout,
+  recovery completions text-identical to the monolithic server,
+  outage requests fail cleanly, 3 concurrent clients after recovery;
+  pd-quality gemma-3-1b 16 chunks — mono nll 14548.260667 (bits
+  40cc6a215d8c1ec1), ALL FOUR arms BIT-EXACT, 0 NaN; pd-quality
+  qwen3-0.6B 8 chunks — mono nll 6270.444003 (bits 40b87e71aa2b214d),
+  all four arms BIT-EXACT, 0 NaN — both EXACTLY the merged-tip
+  anchors.
+- **(6) FOUND ON THE WAY — a pre-existing gate failure at the base
+  (not this round's code): the pd-server-equivalence CHAT-STREAM arm
+  compared the PD stream's concatenated content against the
+  MONOLITHIC NON-STREAM content — a cross-shape comparison that
+  diverges on the trailing newline before `<end_of_turn>` (verified
+  side by side: BOTH servers' streams emit "Paris" then "\n"; both
+  non-streams yield "Paris"). It began failing with the 378901f sync
+  of main's qwen4-chat round and reproduces IDENTICALLY on the
+  orchestrator's pristine 1eaff53 gate logs (pd-zc-merge3/4) — the
+  reconnect battery caught it because the r15zc battery predated the
+  sync. The gate now fetches the monolithic chat STREAM and compares
+  like for like; all arms PASS at this round's tip. (Also noted: the
+  378901f merge base alone does not compile the server `nixl`
+  feature — a `ChunkDelta` initializer missed the
+  `reasoning_content` field; fixed by the orchestrator's 1eaff53,
+  which this branch is rebased onto.)
+- **MERGED at 93db87e (2026-12-07):** sync-merged with origin/main
+  a18082d (the pd-zerocopy + qwen4-chat stack; 52e6a03's per-token
+  keep-specials chat-stream loop kept — reconnect never touched
+  stream_decode_sse; the gate keeps the stream-vs-stream comparison,
+  subsuming 0c5a4d4's normalization), gates re-run at the synced tip
+  0dcee8f on fishtank: workspace, engine nixl, server nixl,
+  pd-reconnect (kill -9 between requests AND mid-request),
+  pd-network-equivalence, pd-network-multiflush, pd-server-equivalence
+  (stream-vs-stream gate), pd-quality gemma 14548.260667 (bits
+  40cc6a215d8c1ec1) + qwen3 6270.444003 (bits 40b87e71aa2b214d) —
+  all arms BIT-EXACT, 0 NaN; the a18082d base battery was green
+  first (same gate set, logs pd-main-gate.log).
+- **(6) OPEN after this round:** multi-SENDER (still one LIVE sender
+  per receiver per epoch — the grant is per-resolution, so a second
+  concurrent sender would invalidate the first's epoch; per-sender
+  trackers + ack words if ever needed); the Dir exchange's gen grant
+  is a file RMW under the one-sender discipline (no cross-process
+  cell); mixed-version pairing is sender-side same-build only (an old
+  sender cannot decode the v3 announcement — documented, never
+  deployed mixed); the round-13 unattributable-corrupt-header edge
+  and paged-resident decode stand as before.

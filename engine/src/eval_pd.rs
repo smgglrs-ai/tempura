@@ -202,16 +202,22 @@ impl PagedLoopbackWire {
             t.last_logits.clone(),
             sid,
         );
-        let mut pages = paged_to_pages(&paged);
-        if self.adversarial {
-            pages.reverse();
-            let dup = pages[pages.len() - 1].clone();
-            pages.push(dup);
-        }
         let pair = LoopbackPair::new();
         let (mut tx, rx) = (pair.a, pair.b);
         tx.send_header(&header).map_err(|e| e.to_string())?;
-        tx.send_pages(pages).map_err(|e| e.to_string())?;
+        if self.adversarial {
+            // the adversarial arm keeps the owned-page Vec (it must
+            // reorder + duplicate pages — assembler robustness, not perf)
+            let mut pages = paged_to_pages(&paged);
+            pages.reverse();
+            let dup = pages[pages.len() - 1].clone();
+            pages.push(dup);
+            tx.send_pages(pages).map_err(|e| e.to_string())?;
+        } else {
+            // ship straight from pool page memory (round 15)
+            crate::net_transfer::send_paged_cache_pages(&mut tx, &paged)
+                .map_err(|e| e.to_string())?;
+        }
         let mut rx = crate::net_transfer::PagedSessionReceiver::new(
             Box::new(rx),
             self.total_pages,
@@ -249,7 +255,7 @@ fn wait_hydrated<F: FnMut() -> Result<ReceiverState, TransferError>>(
 mod nixl_wires {
     use crate::config::ModelConfig;
     use crate::net_transfer::{
-        header_from_session, paged_to_pages, session_to_pages, MultiSessionAssembler,
+        header_from_session, send_paged_cache_pages, send_transfer_pages, MultiSessionAssembler,
         PageAssembler, PagedPageAssembler, TransferEndpoint, TransferError,
     };
     use crate::nixl_backend::{model_arena_bytes, MdExchange, NixlReceiver, NixlSender};
@@ -305,8 +311,7 @@ mod nixl_wires {
             self.sender
                 .send_header(&header_from_session(&t, self.block_size, sid))
                 .map_err(|e| e.to_string())?;
-            self.sender
-                .send_pages(session_to_pages(&t, self.block_size))
+            send_transfer_pages(&mut self.sender, &t, self.block_size)
                 .map_err(|e| e.to_string())?;
             self.sender.flush().map_err(|e| e.to_string())?;
             drain_until_hydrated(&mut self.receiver, &mut self.multi, sid)?;
@@ -378,9 +383,9 @@ mod nixl_wires {
                 sid,
             );
             self.sender.send_header(&header).map_err(|e| e.to_string())?;
-            self.sender
-                .send_pages(paged_to_pages(&paged))
-                .map_err(|e| e.to_string())?;
+            // ship straight from pool page memory (round 15): identical
+            // frames to paged_to_pages + send_pages, no owned-page pass
+            send_paged_cache_pages(&mut self.sender, &paged).map_err(|e| e.to_string())?;
             self.sender.flush().map_err(|e| e.to_string())?;
 
             let (total_pages, max_seq_len) = (self.total_pages, self.max_seq_len);

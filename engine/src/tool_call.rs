@@ -85,9 +85,28 @@ impl<'a> ToolCallParser<'a> {
             "hermes" => Box::new(HermesParser),
             "mistral" => Box::new(MistralParser),
             "llama3" | "llama-3" => Box::new(Llama3Parser),
+            "qwen4" => Box::new(Qwen4Parser),
             _ => Box::new(GenericParser),
         };
         Self { tools, parser }
+    }
+
+    /// Select the parser family from the chat-template source: Qwen4's
+    /// template renders tool calls as `<function=...>` blocks rather than
+    /// the Hermes JSON payload.
+    pub fn for_template(tools: &'a [ToolDefinition], template: &str) -> Self {
+        let family = if template.contains("<function=") {
+            "qwen4"
+        } else if template.contains("<tool_call") || template.contains("hermes") {
+            "hermes"
+        } else if template.contains("[TOOL_CALLS]") || template.contains("[AVAILABLE_TOOLS]") {
+            "mistral"
+        } else if template.contains("<|python_tag|>") || template.contains("ipython") {
+            "llama3"
+        } else {
+            "generic"
+        };
+        Self::for_model(tools, family)
     }
 
     pub fn parse(&self, text: &str) -> Option<Vec<ToolCall>> {
@@ -185,6 +204,60 @@ impl ToolCallParserTrait for Llama3Parser {
             return Some(vec![call]);
         }
         try_extract_json_from_text(content, tools)
+    }
+}
+
+// --- Qwen4 Parser (<function=...> blocks inside <tool_call tags>) ---
+
+struct Qwen4Parser;
+
+impl ToolCallParserTrait for Qwen4Parser {
+    fn parse(&self, text: &str, tools: &[ToolDefinition]) -> Option<Vec<ToolCall>> {
+        let mut calls = Vec::new();
+        let mut search = text;
+        let mut idx = 0;
+
+        while let Some(start) = search.find("<function=") {
+            let after = &search[start + "<function=".len()..];
+            let Some(name_end) = after.find('>') else { break };
+            let name = after[..name_end].trim();
+            let body_start = name_end + 1;
+            let body = &after[body_start..];
+            let Some(func_end) = body.find("</function>") else { break };
+            let body = &body[..func_end];
+
+            if tools.iter().any(|t| t.function.name == name) {
+                let mut args = serde_json::Map::new();
+                let mut param_search = body;
+                while let Some(pstart) = param_search.find("<parameter=") {
+                    let pafter = &param_search[pstart + "<parameter=".len()..];
+                    let Some(pname_end) = pafter.find('>') else { break };
+                    let pname = pafter[..pname_end].trim().to_string();
+                    let pbody = &pafter[pname_end + 1..];
+                    let Some(pend) = pbody.find("</parameter>") else { break };
+                    let pvalue = pbody[..pend].trim().to_string();
+                    args.insert(pname, serde_json::Value::String(pvalue));
+                    param_search = &pbody[pend + "</parameter>".len()..];
+                }
+                calls.push(ToolCall {
+                    id: format!("call_{idx}"),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: name.to_string(),
+                        arguments: serde_json::to_string(&serde_json::Value::Object(args))
+                            .unwrap_or_default(),
+                    },
+                });
+                idx += 1;
+            }
+            search = &after[body_start + func_end + "</function>".len()..];
+        }
+
+        if calls.is_empty() {
+            GenericParser.parse(text, tools)
+        } else {
+            Some(calls)
+        }
     }
 }
 
@@ -426,6 +499,49 @@ mod tests {
         let calls = parser.parse(text).unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "search");
+    }
+
+    #[test]
+    fn test_qwen4_parser() {
+        let tools = sample_tools();
+        let parser = ToolCallParser::for_model(&tools, "qwen4");
+        let text = "I will check the weather.\n<|tool_call|>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n<|/tool_call|>";
+        let calls = parser.parse(text).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
+            serde_json::json!({"location": "Paris"})
+        );
+    }
+
+    #[test]
+    fn test_qwen4_parser_multiple_calls() {
+        let tools = sample_tools();
+        let parser = ToolCallParser::for_model(&tools, "qwen4");
+        let text = "<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n<function=search>\n<parameter=query>\nnews\n</parameter>\n</function>";
+        let calls = parser.parse(text).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[1].function.name, "search");
+    }
+
+    #[test]
+    fn test_qwen4_parser_unknown_function_falls_back() {
+        let tools = sample_tools();
+        let parser = ToolCallParser::for_model(&tools, "qwen4");
+        let text = "<function=unknown>\n<parameter=x>\n1\n</parameter>\n</function>";
+        assert!(parser.parse(text).is_none());
+    }
+
+    #[test]
+    fn test_for_template_detection() {
+        let tools = sample_tools();
+        let qwen4 = ToolCallParser::for_template(&tools, "render <function=name> blocks");
+        let parsed = qwen4.parse("<function=get_weather>\n</function>");
+        assert!(parsed.is_some());
+        let hermes = ToolCallParser::for_template(&tools, "uses <tool_call| json");
+        assert!(hermes.parse("<tool_call|>{\"name\":\"get_weather\",\"arguments\":{}}").is_some());
     }
 
     #[test]

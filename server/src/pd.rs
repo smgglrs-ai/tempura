@@ -25,15 +25,17 @@
 //! - BitNet persistent-thread decode models (TL2/I2S) are out of scope:
 //!   the monolithic generate() has a fused greedy path there that this
 //!   coordinator does not replicate.
-//! - A failed flush poisons the prefill role's sender (v2 backend limit):
-//!   MdExchange::Tcp serves the receiver's metadata exactly once, so the
-//!   sender cannot be re-created against the same receiver — the poisoning
-//!   is DETECTED (round 13): the sender is dropped, the reason recorded,
-//!   and every later handoff fails fast with the restart instruction
-//!   instead of re-attempting against a dead channel. Recovery is a
-//!   prefill-server restart (a real reconnect needs seq-reset
-//!   coordination — the receiver's SeqTracker cannot distinguish a new
-//!   sender's flush 1 from a replayed old flush; recorded open).
+//! - A failed ship no longer dead-ends the prefill role (round 16,
+//!   sender reconnect): the sender is DROPPED and the reason recorded;
+//!   the NEXT handoff lazily builds a fresh NixlSender and reconnects —
+//!   the decode role's receiver stays up, its metadata sidecar serves
+//!   the announcement to every connecting sender (round 16), and the
+//!   new sender's EPOCH GENERATION resets the receiver's sequencing
+//!   state (the recorded round-13 seq-reset coordination, solved in the
+//!   engine's v3 protocol). Pages from the dead sender that never
+//!   arrived are LOST — the failed handoff already errored end-to-end,
+//!   so the client retry re-ships. A handoff whose (re)connect fails
+//!   (the decode role is down) fails fast BEFORE any prefill compute.
 //! - Hydration errors are ISOLATED per session (round 13): a corrupt
 //!   flush or rejected page fails only the session it belongs to (its
 //!   header frames first, so the corruption is attributable); the
@@ -56,10 +58,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use tempura_engine::model::argmax;
-use tempura_engine::kv_cache::PagedKvCache;
 use tempura_engine::net_transfer::{
-    header_from_paged, paged_to_pages, Arrived, MultiSessionAssembler, PagedPageAssembler,
-    PagedSession, TransferEndpoint, TransferError,
+    header_from_paged, header_from_session, paged_to_pages, send_transfer_pages, Arrived,
+    MultiSessionAssembler, PagedPageAssembler, PagedSession, TransferEndpoint, TransferError,
 };
 use tempura_engine::nixl_backend::{MdExchange, NixlReceiver, NixlSender};
 use tempura_engine::session::{InferenceSession, SessionTransfer};
@@ -124,14 +125,15 @@ pub struct PdCoordinator {
     /// sidecar port is taken) fail fast instead of waiting out the
     /// hydration timeout.
     pub hydrator_alive: std::sync::atomic::AtomicBool,
-    /// prefill role: the single persistent sender (one sender per
-    /// receiver, the v2 backend limit). Created lazily on the first
-    /// handoff; a failed flush poisons it (see module docs).
+    /// prefill role: the single persistent sender (one LIVE sender per
+    /// receiver — the backend's per-epoch protocol limit). Created and
+    /// CONNECTED eagerly at handoff start; a failed ship drops it and
+    /// the next handoff reconnects through a fresh epoch generation
+    /// (round 16 lazy reconnect — see module docs).
     pub sender: Arc<Mutex<Option<NixlSender>>>,
-    /// prefill role: set when a ship failed mid-transfer. The sender is
-    /// dropped at that point and cannot be re-created against the same
-    /// receiver, so later handoffs fail fast with the restart
-    /// instruction instead of retrying a dead channel.
+    /// prefill role: the LAST sender failure (diagnostics for
+    /// connect-failure error messages; no longer a dead-end — round 16
+    /// replaced the round-13 permanent poison with lazy reconnect).
     pub sender_poisoned: Arc<Mutex<Option<String>>>,
     /// decode role: pinned hydration timeout (--pd-hydration-timeout);
     /// None = derive per request from the prompt size (floor + per-token
@@ -222,10 +224,15 @@ fn paged_total_pages(config: &tempura_engine::ModelConfig) -> usize {
 /// Round 13: transfer errors are ISOLATED per session — a corrupt flush
 /// or a rejected page fails only the session it belongs to while the
 /// hydrator keeps serving every other session (see [`HydratorRouter`]).
+///
+/// Round 16: the sidecar serves the announcement to EVERY connecting
+/// sender (the accept loop lives in the exchange's background thread),
+/// and each grant carries a fresh EPOCH GENERATION — a restarted
+/// prefill server reconnects without restarting this decode role.
 pub fn run_hydrator(pd: Arc<PdCoordinator>) {
     // Set at thread start, cleared only on setup failure: the flag means
-    // "the hydrator exists", NOT "the sidecar accepted a sender yet" --
-    // NixlReceiver::new blocks in accept until the first sender connects.
+    // "the hydrator and its sidecar listener are up" (round 16: the
+    // sidecar no longer blocks waiting for the first sender to connect).
     pd.hydrator_alive.store(true, Ordering::Relaxed);
     let arena_bytes = tempura_engine::nixl_backend::model_arena_bytes(&pd.config);
     eprintln!(
@@ -519,20 +526,10 @@ pub async fn pd_prefill(
             "pd prefill trigger is only valid on a --pd-role prefill server".into(),
         ));
     }
-    // fail FAST if the role's sender is already poisoned: do not run a
-    // full prefill forward just to fail at the ship
-    if let Some(reason) = pd.sender_poisoned.lock().unwrap().clone() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "pd sender poisoned by a failed transfer ({reason}): the NIXL sender \
-                 cannot be re-created against the same receiver (the metadata sidecar \
-                 serves it exactly once) — restart the prefill server (--pd-role \
-                 prefill) to recover"
-            ),
-        ));
-    }
-
+    // (round 16: no permanent-poison early return — a failed ship
+    // drops the sender and the NEXT handoff reconnects. The eager
+    // (re)connect below preserves the round-13 fail-fast property: a
+    // dead receiver errors BEFORE any prefill compute runs.)
     let model = Arc::clone(&pd.model);
     let config = pd.config.clone();
     let peer = pd.peer;
@@ -543,25 +540,58 @@ pub async fn pd_prefill(
     let poison = Arc::clone(&pd.sender_poisoned);
 
     tokio::task::spawn_blocking(move || {
+        // EAGER (re)connect, BEFORE the forward: resolve the decode
+        // role's announcement + load its remote md now, so a receiver
+        // that is down fails this handoff in seconds instead of after a
+        // full prefill forward. A reconnecting sender (a previous ship
+        // failed and dropped the sender) is granted a fresh EPOCH
+        // GENERATION here — the receiver resets its sequencing state
+        // when it sees it (engine v3 protocol).
+        {
+            let mut guard = sender.lock().unwrap();
+            let connect = (|| -> Result<(), String> {
+                if guard.is_none() {
+                    *guard = Some(
+                        NixlSender::new("pd_srv_tx", "pd_srv_rx", &MdExchange::tcp(peer))
+                            .map_err(|e| format!("nixl sender: {e}"))?,
+                    );
+                }
+                guard
+                    .as_mut()
+                    .expect("just initialized")
+                    .connect()
+                    .map_err(|e| format!("nixl sender connect: {e}"))
+            })();
+            if let Err(e) = connect {
+                let prev = poison.lock().unwrap().take();
+                *guard = None;
+                let ctx = match prev {
+                    Some(p) => format!(" (previous ship failure: {p})"),
+                    None => String::new(),
+                };
+                return Err(format!(
+                    "pd sender cannot reach the decode role's receiver: {e}{ctx} — \
+                     verify the decode-role server (--pd-role decode) is up"
+                ));
+            }
+            poison.lock().unwrap().take();
+        }
+
         let mut session = InferenceSession::new(&config, TraceLevel::Off, seed);
         let logits = model.forward(&mut session, &prompt_tokens);
         let transfer = session.to_transfer_with_logits(logits);
 
-        // stage the session into a real PagedKvCache and ship it via the
-        // paged path (the round-4 production p24 protocol): the wire bytes
-        // are ShippedPages of logical blocks, the decode side hydrates into
-        // a fresh PagedKvCache with the block table as the absorption point.
-        let mut paged = PagedKvCache::new(&config, paged_total_pages(&config), PAGE_BLOCK_SIZE);
-        for layer in 0..transfer.cache.num_layers {
-            paged.append_kv(
-                layer,
-                &transfer.cache.k_data[layer],
-                &transfer.cache.v_data[layer],
-                transfer.cache.seq_len,
-            );
-        }
-        paged.advance(transfer.cache.seq_len);
-
+        // Ship the session's KV DIRECTLY from the transfer's arrays
+        // (round 15, the zero-extra-pass path): logical-block pages are
+        // sliced in place and the sender serializes them straight into
+        // its registered staging buffer. The wire bytes are IDENTICAL to
+        // the round-4..14 shape (stage into a PagedKvCache, split into
+        // owned ShippedPages, then serialize) — same page boundaries,
+        // same order, same frames — but the per-request PagedKvCache
+        // allocation, the append pass and the page-split clone pass are
+        // GONE. The decode side still hydrates into a fresh
+        // PagedKvCache with the block table as the absorption point
+        // (the receiver is unchanged).
         let mut guard = sender.lock().unwrap();
         let ship = (|| -> Result<(), String> {
             if guard.is_none() {
@@ -571,31 +601,26 @@ pub async fn pd_prefill(
                 );
             }
             let tx = guard.as_mut().expect("just initialized");
-            tx.send_header(&header_from_paged(
-                &paged,
-                transfer.position,
-                transfer.seed,
-                transfer.last_logits.clone(),
+            tx.send_header(&header_from_session(
+                &transfer,
+                PAGE_BLOCK_SIZE,
                 session_id,
             ))
             .map_err(|e| format!("send header: {e}"))?;
-            tx.send_pages(paged_to_pages(&paged))
+            send_transfer_pages(tx, &transfer, PAGE_BLOCK_SIZE)
                 .map_err(|e| format!("send pages: {e}"))?;
             tx.flush().map_err(|e| format!("flush: {e}"))?;
             Ok(())
         })();
         if let Err(e) = &ship {
-            // POISONED (round 13): a failed flush leaves the sender
-            // unusable and it cannot be re-created against the same
-            // receiver. Drop it and record the reason so later handoffs
-            // fail FAST with the restart instruction instead of retrying
-            // a dead channel. (A real reconnect needs seq-reset
-            // coordination — the receiver's SeqTracker cannot
-            // distinguish a new sender's flush 1 from a replayed old
-            // flush; recorded open.)
+            // round 16: a failed ship drops THIS sender (its sequencing
+            // state is unreliable) — the NEXT handoff lazily reconnects
+            // through a fresh epoch generation, which resets the decode
+            // role's receiver. The failed handoff has already errored
+            // end-to-end; the client retry re-ships.
             eprintln!(
-                "[pd] sender poisoned by failed transfer: {e} — restart the prefill \
-                 server (--pd-role prefill) to recover"
+                "[pd] sender failed mid-transfer: {e} — dropping it; the next handoff \
+                 reconnects (fresh epoch generation resets the receiver)"
             );
             *guard = None;
             *poison.lock().unwrap() = Some(e.clone());
@@ -787,6 +812,7 @@ pub async fn completions_pd(
             req.model.clone(),
             format!("cmpl-{}", uuid::Uuid::new_v4()),
             StreamChunkShape::TextCompletion,
+            false,
         )
         .await;
         return Ok(PdCompletion::Stream(response));
@@ -848,6 +874,7 @@ async fn stream_decode_sse(
     model_name: String,
     request_id: String,
     shape: StreamChunkShape,
+    expect_thinking: bool,
 ) -> axum::response::Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use tokio_stream::wrappers::ReceiverStream;
@@ -873,6 +900,8 @@ async fn stream_decode_sse(
     tokio::spawn(async move {
         let mut generated: Vec<u32> = Vec::new();
         let mut prev_text = String::new();
+        let mut thinking_filter =
+            crate::thinking::ThinkingStreamFilter::new(expect_thinking);
         while let Some(t) = tok_rx.recv().await {
             generated.push(t);
             let text = tokenizer.decode(&generated).unwrap_or_default();
@@ -881,7 +910,48 @@ async fn stream_decode_sse(
             }
             let delta = text[prev_text.len()..].to_string();
             prev_text = text;
-            if delta.is_empty() {
+            if delta.is_empty() && !matches!(shape, StreamChunkShape::Chat) {
+                continue;
+            }
+            // Chat mirrors the monolithic path: the think-boundary tags are
+            // single SPECIAL tokens, so the filter must be fed per-token
+            // keep-specials text — accumulated decode() strips them and the
+            // boundary would never be seen.
+            if matches!(shape, StreamChunkShape::Chat) {
+                let token_text = tokenizer.decode_keep_special(&[t]).unwrap_or_default();
+                let (reasoning_delta, content_delta) = match thinking_filter.feed(&token_text) {
+                    crate::thinking::Delta::Reasoning(r) => (Some(r), None),
+                    crate::thinking::Delta::Content(c) => (None, Some(c)),
+                };
+                let reasoning_delta = reasoning_delta.filter(|r| !r.is_empty());
+                let content_delta = content_delta.filter(|c| !c.is_empty());
+                if reasoning_delta.is_none() && content_delta.is_none() {
+                    continue;
+                }
+                let chunk = crate::sse::ChatCompletionChunk {
+                    id: request_id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created: 0,
+                    model: model_name.clone(),
+                    choices: vec![crate::sse::ChunkChoice {
+                        index: 0,
+                        delta: crate::sse::ChunkDelta {
+                            role: None,
+                            content: content_delta,
+                            reasoning_content: reasoning_delta,
+                            tool_calls: None,
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                };
+                if ev_tx
+                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
             let data = match shape {
@@ -893,28 +963,36 @@ async fn stream_decode_sse(
                     "choices": [{ "index": 0, "text": delta, "finish_reason": null }],
                 })
                 .to_string(),
-                StreamChunkShape::Chat => {
-                    let chunk = crate::sse::ChatCompletionChunk {
-                        id: request_id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created: 0,
-                        model: model_name.clone(),
-                        choices: vec![crate::sse::ChunkChoice {
-                            index: 0,
-                            delta: crate::sse::ChunkDelta {
-                                role: None,
-                                content: Some(delta.to_string()),
-                                tool_calls: None,
-                            },
-                            finish_reason: None,
-                        }],
-                        usage: None,
-                    };
-                    serde_json::to_string(&chunk).unwrap()
-                }
+                // Chat is handled per-token above (keep-specials decode for
+                // the thinking filter); only text completions reach here.
+                StreamChunkShape::Chat => unreachable!("chat streamed above"),
             };
             if ev_tx.send(Ok(Event::default().data(data))).await.is_err() {
                 break;
+            }
+        }
+        if let crate::thinking::Delta::Content(c) = thinking_filter.finish() {
+            if !c.is_empty() && matches!(shape, StreamChunkShape::Chat) {
+                let chunk = crate::sse::ChatCompletionChunk {
+                    id: request_id.clone(),
+                    object: "chat.completion.chunk".to_string(),
+                    created: 0,
+                    model: model_name.clone(),
+                    choices: vec![crate::sse::ChunkChoice {
+                        index: 0,
+                        delta: crate::sse::ChunkDelta {
+                            role: None,
+                            content: Some(c),
+                            reasoning_content: None,
+                            tool_calls: None,
+                        },
+                        finish_reason: None,
+                    }],
+                    usage: None,
+                };
+                let _ = ev_tx
+                    .send(Ok(Event::default().data(serde_json::to_string(&chunk).unwrap())))
+                    .await;
             }
         }
         let finish = match shape {
@@ -938,6 +1016,7 @@ async fn stream_decode_sse(
                             role: None,
                             content: None,
                             tool_calls: None,
+                            reasoning_content: None,
                         },
                         finish_reason: Some("stop".to_string()),
                     }],
@@ -964,6 +1043,7 @@ pub async fn chat_completions_pd(
     req: crate::api::ChatCompletionRequest,
     token_ids: Vec<u32>,
     params: SamplingParams,
+    expect_thinking: bool,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     if req.n != 1 {
         return Err((StatusCode::NOT_IMPLEMENTED, "pd v1 supports n=1 only".into()));
@@ -1000,6 +1080,7 @@ pub async fn chat_completions_pd(
             req.model.clone(),
             format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             StreamChunkShape::Chat,
+            expect_thinking,
         )
         .await);
     }
@@ -1016,7 +1097,8 @@ pub async fn chat_completions_pd(
         .decode(&generated)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
-    let (text, finish_reason) = crate::api::check_stop_sequences(&full_text, &stop_sequences);
+    let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
+    let (content, finish_reason) = crate::api::check_stop_sequences(&body, &stop_sequences);
 
     let prompt_tokens = token_ids.len() as u32;
     let completion_tokens = generated.len() as u32;
@@ -1030,7 +1112,8 @@ pub async fn chat_completions_pd(
             index: 0,
             message: crate::api::ChatMessage {
                 role: "assistant".to_string(),
-                content: Some(text.to_string()),
+                content: Some(content.to_string()),
+                reasoning_content: reasoning,
                 tool_calls: None,
                 tool_call_id: None,
             },
