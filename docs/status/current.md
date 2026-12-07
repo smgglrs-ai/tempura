@@ -1,3 +1,96 @@
+**STATUS 2026-12-07b (branch `benchsplit`: THE BENCHMARK SPLIT — the
+engine x device matrix redesign for bench-perplexity. Arms write
+structured records, a gate runner joins them FAILING CLOSED; the
+parallel-scheduling assumption honestly measured and corrected.
+Validated end-to-end on Llama-3.1-8B Q4_K_M, 32 chunks.)**
+
+- **(1) WHAT LANDED**:
+  - `bench-perplexity --engine tempura|llama --device cpu|cuda|npu`
+    (npu reserved — parse-level future-proofing, refuses at run). Each
+    arm invocation runs ONLY its arm and writes a STRUCTURED RESULT
+    RECORD (`tools/bench-gpu/src/ppl_record.rs`, new lib target
+    `tempura_bench_gpu`): git_sha, model path + sha256 (streaming),
+    corpus path + sha256, eval shape (n_ctx/max_chunks/chunk_offset),
+    nll/ppl, scored count, chunks, nan_steps, elapsed, the ACTIVE
+    BISECT ENV (every TEMPURA_* var set, except the three join-key
+    shape knobs — a PASS computed on a bisected arm prints as
+    BISECTED with the full knob list), engine_version (llama.cpp
+    checkout sha for llama arms), timestamp. NO verdict printing from
+    a single arm. llama arms wrap the reference binary with the right
+    flags (cpu: -ngl 0, cuda: -ngl 99; the old monolithic llama
+    integration IS the llama/cpu arm).
+  - `ppl-gate-join` (new bin): loads records, refuses to join any set
+    that disagrees on git_sha / model hash / corpus hash / eval shape,
+    evaluates `PPL_GATE_PAIRS` pairings in a symmetric ratio band
+    (default 1.10), FAILS CLOSED on a missing member of any pairing
+    (never skips — the 2026-12-01 GLU vacuous-PASS lesson) and on
+    NaN steps; duplicates are ambiguous = FAIL. Writes ppl-gate.json.
+  - `scripts/ppl-gate.sh`: the gate runner — builds, seeds the oxide
+    PTX (same loop as gpu-remote), runs the arms, joins, propagates
+    failures (an arm that exited nonzero fails the gate even if a
+    stale record file exists).
+  - 14 unit tests on the join (mismatched sha/model/shape = refuse;
+    missing arm = fail-closed; NaN fails its pair; the band is
+    symmetric — a much-better ppl also fails; bisected flagged not
+    failed; duplicates rejected).
+  - Backcompat: the monolithic invocation (no --engine/--device)
+    still works and prints its own verdict, now labeled DEPRECATED;
+    its side-skip knobs (TEMPURA_PPL_NO_CPU/NO_GPU/NO_LLAMA,
+    TEMPURA_PPL_CPU_REF) apply only there and are REFUSED in arm
+    mode (as are the PROBE/DUMP debug knobs — one-shot debugging
+    stays on the monolithic path).
+- **(2) VALIDATION (fishtank, Llama-3.1-8B Q4_K_M, wikitext-2, 32
+  chunks, default paths — zero bisect knobs, records say clean)**:
+  - **Numerics identical across schedulers**: tempura/cpu nll
+    16130.9442 / ppl **7.2198** and tempura/cuda nll 16109.7085 /
+    ppl 7.2011 EXACTLY equal in the parallel and the serial run
+    (per-chunk nll checkpoints byte-equal mid-flight). 7.2198 is the
+    STANDING recorded tempura CPU value for this model; GPU/CPU
+    0.9974x = the standing 0.9977x class. NOTE: a recent session
+    recorded the Llama ppl GPU arm PANICKING at model.rs:6123 on a
+    sibling branch — it runs clean on this tree (79010e9 lineage),
+    0 NaN.
+  - **llama reference (current checkout)**: 7.0937 on BOTH cpu and
+    cuda arms (llama/cuda == llama/cpu exactly). tempura/llama
+    ratios: cuda 1.0151x, cpu 1.0178x — within the 1.10 gate; the
+    gap vs the standing ~1.001x pooled class is llama-checkout drift
+    + non-pooled arm (the standing 0.9996x/1.0010x numbers were
+    POOLED 8-chunk runs against the llama of that era).
+  - **Fail-closed evidence**: a join with the llama/cuda record
+    removed prints "missing arm (FAIL-CLOSED: never skipped)" and
+    exits 1; a tampered model_sha256 is REFUSED
+    ("model_sha256 tampered != ...") and exits 1; a 1-chunk gate
+    (noisy ratios 1.12x) correctly FAILs — the gate does not
+    rubber-stamp.
+  - **Wall clock, the honest negative**: naive parallel (CPU arms +
+    one GPU arm overlapped) 6796s vs serial 5501s — parallel LOST:
+    the all-core tempura/cpu arm inflated 5243 -> 6789s under
+    contention, more than the ~573s of overlap it hid (llama/cuda
+    solo 73s -> 263s alongside CPU arms). LANDED FIX:
+    `PPL_GATE_SCHED=auto` (default) runs SERIAL when a tempura/cpu
+    arm is in the set, PARALLEL otherwise (GPU-only pairings);
+    `PPL_GATE_SERIAL=1` aliases serial. All three policies verified
+    (auto->serial log + GPU-only parallel PASS + forced-parallel
+    override). The parallel win condition is CPU-light arm sets —
+    the original motivation (serial waste) is real but only when
+    no arm saturates the host.
+  - **Legacy mode**: monolithic invocation with the old knobs
+    verified working (DEPRECATED notice, GPU side, verdict, report).
+- **(3) MIGRATION STATE**: no standing shell script invokes
+  bench-perplexity (grep-verified — the standing ppl gates were
+  ad-hoc `gpu-remote.sh bench perplexity` invocations recorded here;
+  pd-quality.sh uses pd_eval.rs directly, kv-swap/qwen4/sanitizer
+  gates have no ppl legs). The canonical ppl gate is now
+  `scripts/ppl-gate.sh`; ad-hoc monolithic runs remain for debugging.
+- **(4) OPEN (follow-ups, recorded)**: port bench-real-model and
+  bench-batch to the same arm-record shape (the record + join
+  machinery is reusable as-is); a llama-side nll/count parse when
+  llama-perplexity grows one (llama records carry ln(ppl) as nll and
+  count 0 — documented in PplRecord); per-arm thread pinning could
+  make CPU+GPU overlap a win (taskset the CPU arm to a core subset)
+  — measured, not attempted this round.
+
+
 **STATUS 2026-12-07 (branch `qwen4-chat2`: Qwen4 CHAT INTEGRATION —
 the GGUF-ships-no-template gap CLOSED. The HF tokenizer-compat chat
 template is the arch-keyed fallback, oracle-pinned to transformers;

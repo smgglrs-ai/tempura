@@ -50,9 +50,10 @@ engine ──────── models, KV caches, loaders, traces, decoding str
     └─ cli ───── the `tempura` binary: serve, pull, list, inspect
 
 tools/ (workspace): trace-cli (TUI trace viewer), bench (HTTP throughput),
-  bench-gpu (11 GPU benchmarks: bench-real-model, bench-batch, bench-mxfp4,
+  bench-gpu (12 GPU benchmarks: bench-real-model, bench-batch, bench-mxfp4,
   bench-e2e, bench-attn, bench-kernels, bench-speculative, bench-quality,
-  bench-decode-ops, bench-perplexity, bench-mmlu), compare (server-vs-server),
+  bench-decode-ops, bench-perplexity, bench-mmlu, ppl-gate-join), compare
+  (server-vs-server),
   integration, fp8-sim (CPU-side precision-class simulation harness: runs the
   MMLU/logit-band comparison with e4m3 round-trips injected into the real
   quantized forward — 2026-11-18 negative result recorded in docs/status:
@@ -1431,6 +1432,32 @@ Benchmarks: `tools/bench` (HTTP throughput, llama.cpp-bench-style pp/tg),
 bench-attn, bench-kernels, bench-speculative), `tools/compare` (A/B two
 servers), `engine/benches` (custom `harness = false` timing benches, not
 criterion). Results in `bench-*.json` at root.
+PPL QUALITY GATE (2026-12-07 benchsplit): `scripts/ppl-gate.sh <model.gguf>
+[corpus]` — the engine x device matrix redesign. Arms =
+`bench-perplexity --engine tempura|llama --device cpu|cuda` (npu reserved);
+each arm runs ONLY its arm and writes a structured PplRecord JSON
+(tools/bench-gpu/src/ppl_record.rs: git_sha, model/corpus sha256, eval
+shape, nll/ppl, nan_steps, the active bisect env — a PASS computed on a
+bisected arm is printed as such). The runner launches CPU arms + ONE GPU
+arm in parallel and `ppl-gate-join` computes the ratios FAILING CLOSED: a
+missing member of any pairing = FAIL (the 2026-12-01 GLU vacuous-PASS
+lesson), records disagreeing on git_sha/model hash/corpus/shape are
+refused. Pairings via `PPL_GATE_PAIRS` (default tempura/cuda vs llama/cuda
+and tempura/cpu vs llama/cpu and tempura/cuda vs tempura/cpu, all 1.10);
+`PPL_GATE_SCHED=auto|parallel|serial` (default auto: SERIAL when a
+tempura/cpu arm is in the set — the 2026-12-07 A/B on Llama-3.1-8B, 32
+chunks, measured naive parallel as a net LOSS, 6796s vs 5501s: the
+all-core CPU arm inflated 5243->6789s under contention, more than the
+~573s of overlap it hid; GPU-only pairings still parallelize);
+`PPL_GATE_SERIAL=1` aliases serial. Validated 2026-12-07 on
+Llama-3.1-8B Q4_K_M, 32 chunks: parallel-vs-serial nll EXACTLY equal
+(tempura/cpu 7.2198 = the standing recorded value, GPU/CPU 0.9974x =
+the standing 0.9977 class), missing-arm and model-hash-tamper runs FAIL
+closed. The legacy monolithic bench-perplexity invocation (no
+--engine/--device) still works (deprecated) for one-shot debugging incl.
+the TEMPURA_PPL_PROBE bisect modes; its side-skip knobs
+(TEMPURA_PPL_NO_CPU etc.) only apply there. Follow-up (recorded): port
+bench-real-model/bench-batch to the same arm-record shape.
 Sanitizer gate (GPU host): `bash scripts/sanitizer-gate.sh` (on fishtank,
 repo root) runs compute-sanitizer memcheck over bench-probe-q4k-batch,
 bench-probe-q6k-batch and bench-decode-ops, plus racecheck/initcheck on
