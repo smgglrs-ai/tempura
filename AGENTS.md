@@ -158,8 +158,13 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     OPT-IN zero-copy multi-desc flush (`TEMPURA_NIXL_ZC=1`,
     `NixlSender::zc_register`/`send_page_zc` — nixl pairs descs BY
     INDEX, receiver unchanged, bit-exact-gated) is a measured NET LOSS
-    on nixl 1.3 (per-desc UCX puts; revisit with nixl ≥1.4
-    `NIXL_UCX_SGL_ENABLE` + stride descs),
+    on BOTH nixl 1.3 (per-desc UCX puts) AND nixl 1.5.2 with
+    `NIXL_UCX_SGL_ENABLE=1` (SGL verified engaged via the plugin's
+    debug log; the desc storm does NOT collapse on loopback tcp/sm —
+    2026-12-07, round 17: 8-KiB serving pages 0.14-0.66 GB/s vs
+    2.1-3.0 staging; only the 512-MiB/128-KiB-page shape edges ahead,
+    3.77 vs 3.40 GB/s; next lever = the nixl stride-desc API over
+    contiguous pool memory, recorded in UPDATE 17),
     loopback endpoint — always compiled; PAGED path (2026-12-04):
     `paged_to_pages`/`PagedPageAssembler`/`PagedSessionReceiver` ship a
     PagedKvCache session's logical blocks and hydrate them into a fresh
@@ -589,7 +594,8 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   - kernels: `cpu` (default), `cuda` (alias of `cutile`), `cutile`,
     `oxide-gemv`, `npu-intel`, `npu-qualcomm`, `openmp`
   - engine: `cuda`, `cutile`, `oxide-gemv`, `edge-metrics`, `openmp`,
-    `nixl` (network KV transfer via vendored `vendor/nixl-sys` — needs a
+    `nixl` (network KV transfer via vendored `vendor/nixl-sys`, pinned to
+    ai-dynamo/nixl v1.5.2 (e72c52c7) since 2026-12-07, round 17 — needs a
     local NIXL+UCX install; no-root build recipe in docs/status 2026-12-04),
     `nixl-vram` (= nixl + cuda-core: VRAM staging/arrival arenas)
   - server (lib): `cuda`, `cutile`, `otlp`, `openmp`, `nixl` (PD

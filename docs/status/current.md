@@ -9916,3 +9916,125 @@ bit-exact vs mono, 0 NaN. Union verified to keep the zc round's no-clone
 PagedPageAssembler::insert AND the paged round's f16 storage roundtrip.
 NOTE: pd-quality.sh takes MODEL/CHUNKS as ENV vars, not positional args —
 a positional invocation silently re-runs the gemma default.
+
+**UPDATE 17 (2026-12-07, branch `pd-nixl152`, round 17: NIXL 1.5.2
+UPGRADE + the SGL zero-copy REVISIT — UPDATE 15's recorded lever,
+measured, honestly NEGATIVE. Worktree laptop
+`~/Code/github.com/smgglrs-ai/tempura-pd-nixl152`, fishtank
+`~/.cache/tempura/gpu-remote/pd-nixl152`; the r17 battery is green and
+the recommendation is: LAND the upgrade, KEEP the staging ship path
+as the default — the ZC flush stays opt-in.)**
+
+- **(1) RUNTIMES (both hosts, no-root; the 1.3 stacks at
+  `~/.local/{nixl,ucx}` and `~/.local/{nixl-cuda,ucx-cuda}` are
+  UNTOUCHED — every existing gate keeps its stack).** ai-dynamo/nixl
+  v1.5.2 (tag e72c52c7) built with meson
+  `-Denable_plugins=UCX,POSIX -Dbuild_tests=false -Dbuild_examples=false
+  -Dwith_trace=false`:
+  - laptop: clone at `~/Code/github.com/ai-dynamo/nixl152`, DRAM build
+    against `~/.local/ucx` (UCX 1.19) → `~/.local/nixl152`.
+  - fishtank: clone at `/tmp/opencode/nixl152-src` (build dirs under
+    /tmp/opencode per the tmpfs rule — build artifacts only, never
+    models), TWO installs: `~/.local/nixl152` (ucx 1.19 — the Phase-1
+    battery baseline, matching the old stack's UCX) and
+    `~/.local/nixl152-sgl` (built against `~/.local/ucx-cuda` —
+    UCX **1.23.0**, which HAS `ucp_dt_local_sgl_t`; meson confirmed
+    `Checking for type "ucp_dt_local_sgl_t" : YES`, i.e.
+    HAVE_UCX_SGL_API compiled in. That build also has GPU-side compile
+    + UCX GPU Device API: YES, so it doubles as the 1.5.2 CUDA stack —
+    the optional `~/.local/nixl152-cuda` rebuild is thereby covered).
+  - The 1.3-era python-off meson patch is STILL needed in reduced
+    form: 1.5.2 moved python out of the root meson but
+    `src/bindings/meson.build` still unconditionally `subdir('python')`
+    → guarded with `if build_tests or build_examples` (pybind11 absent
+    on both hosts; upstreamable).
+- **(2) RE-VENDORED BINDING.** `vendor/nixl-sys` re-pinned from
+  bf36ea0e (1.3-era) to v1.5.2 e72c52c7 — same de-workspace treatment
+  (source files copied UNMODIFIED; only Cargo.toml differs — deps are
+  IDENTICAL between the pins; meson.build/rust-toolchain dropped).
+  The 1.3→1.5.2 safe-API drift is ADDITIVE only (MemView,
+  opt-args custom_param, RemoteDescList, a NOT_FOUND error-mapping
+  refactor in agent.rs) — ZERO engine changes were required; the TCB
+  boundary (memory-type/transport plumbing in nixl_backend.rs) is
+  untouched. build.rs moved clang -std=c++17→c++20 (upstream's own
+  change; both hosts' compilers take it).
+- **(3) API-BEHAVIOR DRIFT, re-verified against 1.5.2 SOURCE (the
+  round-15/16 assumptions):** (a) desc INDEX-pairing —
+  `nixlAgent::createXferReq` still requires equal local/remote counts,
+  validates lengths PAIRWISE BY INDEX, no size matching, no reordering
+  (nixl_agent.cpp:933-946); (b) the notification wire is the same
+  serdes {name, msg} blob (ucx_backend.cpp buildNotif) — and our
+  "gen:seq:len" strings round-trip through the real plugin in the
+  ignored battery; (c) the serve-every-sender sidecar is OUR code —
+  nixl never sees it. EMPIRICAL: all six real-UCX ignored engine tests
+  pass against 1.5.2 on the LAPTOP too (roundtrip, multiflush,
+  zc bit-exact, all three reconnect/epoch tests).
+- **(4) PHASE 1 — the r17 battery at `~/.local/nixl152` (fishtank,
+  11/11 PASS, logs `r17/`):** workspace 1041 tests; engine nixl
+  325/325 + the 6 real-UCX ignored; server nixl; pd-network-equivalence;
+  pd-network-multiflush; pd-reconnect (kill -9 both phases);
+  pd-server-equivalence; **pd-quality gemma-3-1b 16 chunks — mono nll
+  14548.260667 (bits 40cc6a215d8c1ec1), ALL FOUR arms BIT-EXACT, 0 NaN;
+  pd-quality qwen3-0.6B 8 chunks — mono nll 6270.444003 (bits
+  40b87e71aa2b214d), ALL FOUR arms BIT-EXACT, 0 NaN — both EXACTLY the
+  merged-tip anchors: a new nixl changes NOTHING about our bytes, as
+  it should.** Optional VRAM arm at the 1.5.2 CUDA stack
+  (`nixl152-sgl` + ucx-cuda): pd-vram-transfer PASS (VRAM→DRAM,
+  DRAM→VRAM, VRAM→VRAM all byte-exact).
+- **(5) PHASE 2 — the ZC+SGL verdict (fishtank, `nixl152-sgl` +
+  ucx-cuda 1.23, `NIXL_UCX_SGL_ENABLE=1` — engagement CONFIRMED via
+  the plugin's own debug line "UCX SGL offload enabled"; the ZC
+  bit-exact gate passes through the SGL put path).** 1.5.2's UCX
+  backend routes EVERY Write through `prepXferSgl`/`sendXferSgl`
+  (ucp_dt_local_sgl_t with per-entry buffer/length/memh/rkey) when
+  the env is set — ONE transport op per backend request. MEASURED
+  (nixl_bench local, pipelined e2e GB/s, iters=6, same-window
+  four-arm interleave, logs `r17/zc-bench/`):
+  - 8-KiB serving pages (`--page-floats 1024`): staging 0.48-2.98
+    (cold small sizes; 2.1-3.0 at ≥8 MiB) | staging+SGL 1.86-2.40 |
+    ZC 0.14-0.66 | **ZC+SGL 0.14-0.66 — THE DESC STORM DOES NOT
+    COLLAPSE.** SGL changes nothing for the multi-desc ZC flush at
+    this shape (and slightly HURTS the staging arm at small sizes).
+  - 128-KiB pages (default `--page-floats 16384`): staging 2.32-3.40
+    | ZC 2.40-3.13 | ZC+SGL 0.59-3.77 — ZC+SGL only edges ahead at the
+    single largest shape (512 MiB: 3.77 vs 3.40, +11%) and LOSES at
+    8-128 MiB (2.0-2.7 vs 2.3-3.1).
+  - HONEST VERDICT: **SGL is NOT the fix for our ZC flush.** The
+    per-desc cost is not (only) transport-op posting: UCX 1.23's SGL
+    datatype on loopback tcp/sm evidently still walks the entries
+    (per-entry memh/rkey resolution class), so ~30-60 µs/desc stands.
+    ZC remains a NET LOSS at every serving-relevant shape on BOTH
+    nixl 1.3 (round 15) and 1.5.2+SGL. The remaining recorded lever
+    is nixl's stride-descriptor API over CONTIGUOUS registered memory
+    (one desc for a whole strided region) — that requires the ship
+    path to source from one contiguous registered region (a
+    PagedKvCache pool page run is contiguous per page but scattered
+    across the pool; a pool-resident re-layout or a
+    registration-coalescing pass would be the enabler). Not attempted
+    this round — the measured wall is structural, not a flag.
+- **(6) RECOMMENDATION (the deliverable):** LAND the 1.5.2 runtime +
+  re-vendored binding (Phase 1 fully green, anchors bit-exact,
+  additive-only API drift, SGL/CUDA-capable build available for future
+  work). DO NOT change the default ship path — the round-14 staging
+  accumulator stays the zero-copy boundary; `TEMPURA_NIXL_ZC=1` stays
+  opt-in with its verdict updated (net loss on 1.3 AND on 1.5.2+SGL).
+  Wiring ZC into pd.rs was already rejected in round 15 and stays
+  rejected. The old 1.3 prefixes remain the DEFAULTS for every
+  existing gate this round; flipping the default prefixes to 1.5.2 is
+  a docs+env-only change left for the orchestrator (the battery
+  proves 1.5.2 is drop-in for every gate).
+- **(7) FORMALITIES (both GREEN):** run-verus at the branch tip —
+  **1410 verified / 0 errors** (no Rust source changed — vendor binding
+  swap only, as expected); the seven r15zc/r16 Kani harnesses re-run on
+  fishtank (KANI ON FISHTANK ONLY, the rule) — **7/7 VERIFICATION
+  SUCCESSFUL** (results in `r17/kani-SUMMARY.txt`, verus log on the
+  laptop). NOT run this round (recorded): crosshost ZC bench (the
+  round-15 crosshost numbers were DRAM staging; the loopback verdict
+  is unambiguous and SGL engagement was the open question), and
+  pd-server-equivalence-vram (pd-vram-transfer's three byte-exact
+  shapes cover the 1.5.2 CUDA stack's transfer semantics).
+- **(8) OPEN after this round:** the stride-desc/contiguous-source
+  lever above (the only remaining path to a zero-copy win); multi-
+  sender per epoch; the round-13 unattributable-corrupt-header edge;
+  paged-resident decode for the quantized forward (unchanged from
+  prior rounds).
