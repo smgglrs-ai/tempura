@@ -917,6 +917,7 @@ pub fn forward_qwen4_on_gpu(
 /// matches Rust `max_by`). Returns None when the greedy route is
 /// unavailable -- the caller falls back to `forward_with_kv` + host
 /// sampling, which produces the same token.
+#[cfg(feature = "cutile")]
 pub fn forward_qwen4_on_gpu_greedy(
     gpu: &crate::cutile_gpu_forward::CutileGpuModel,
     qw: &QuantizedWeights,
