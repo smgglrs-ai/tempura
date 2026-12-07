@@ -9905,3 +9905,14 @@ bit-exact-gated; the full r16 battery is green.)**
   sender cannot decode the v3 announcement — documented, never
   deployed mixed); the round-13 unattributable-corrupt-header edge
   and paged-resident decode stand as before.
+
+**pd-paged-decode MERGED at 655f69c (sync-merge fa87ba6 vs 580db04).**
+Gates as run (fishtank, ~/.cache/tempura/gpu-remote/pd-pd-merge): workspace
+build+tests, engine nixl 324/324, server nixl 88/88, pd-server-equivalence
+5/5, pd-network-equivalence, pd-network-multiflush, pd-reconnect,
+pd-quality gemma-3-1b 16 chunks nll 14548.260667 (bits 40cc6a215d8c1ec1)
++ qwen3-0.6B 8 chunks nll 6270.444003 (bits 40b87e71aa2b214d) — all arms
+bit-exact vs mono, 0 NaN. Union verified to keep the zc round's no-clone
+PagedPageAssembler::insert AND the paged round's f16 storage roundtrip.
+NOTE: pd-quality.sh takes MODEL/CHUNKS as ENV vars, not positional args —
+a positional invocation silently re-runs the gemma default.
