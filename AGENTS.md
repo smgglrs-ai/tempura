@@ -812,10 +812,10 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   dilated conv + residual + a GDN-style ping-pong history with
   pre-step fold-back; TEMPURA_NO_Q4_PLE_GPU=1 bisects). MEASURED
   (35B, A/B vs base under box load): tg64 48.4 -> ~50.5 / tg128
-  54.8 -> 57.7 tok/s, the m=1 forward 10.6 ms — the remaining ~9
-  ms/token is SERVER-side per-token overhead OUTSIDE the forward
-  (tick loop + sampling + SSE — the recorded engine_task follow-up,
-  not a graph fix). 32-chunk ppl gate PASS 6.144 = 1.0154x llama,
+  54.8 -> 57.7 tok/s; per-token decomposition: forward 11.1 ms +
+  sample+emit 3.3 ms + ~5 ms tick/SSE/HTTP — the remaining wall is
+  SERVER-side (the greedy-argmax on-device route for qwen4 + the
+  tick fixed costs are the recorded levers), not graph-side. 32-chunk ppl gate PASS 6.144 = 1.0154x llama,
   0 NaN, AND the SINGLE-PROCESS 32-chunk run is clean (the recorded
   per-process VRAM OOM at chunk 12 does not reproduce on this tree —
   attribution unproven). See docs/status 2026-12-07d.

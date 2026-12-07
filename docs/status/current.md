@@ -101,16 +101,20 @@ a different wall, recorded below.)**
   | pp512 tok/s    | 39.7 (contended)     | 40.5         | ~par   |
 
   HONEST: the tg gain is ~5%, NOT the 60-80 tok/s class the round
-  targeted. The m=1 forward is now 10.6 ms
-  (TEMPURA_ENGINE_DEBUG_TICKS) but a served token costs ~19.4 ms:
-  **the residual ~9 ms/token is server-side per-token overhead
-  OUTSIDE the forward** (the engine-task tick loop, host sampling,
-  SSE emit, HTTP -- the recorded "per-request scheduler overhead").
-  The 12 segment launches + the in-step host top-k/PLE were worth
-  ~1.3 ms/step, not the dominant wall. The pp arms are CPU-contented
-  (the host-bound stage-1 bridge prefill): base A/B parity measured;
-  the recorded 72-88 tok/s pp class needs a quiet box (re-measure
-  before comparing).
+  targeted. The per-token decomposition (TEMPURA_ENGINE_DEBUG_TICKS,
+  instrumented this round: a sample+emit timer on the qwen4 tick):
+  **forward 11.1 ms (incl. the logits download) + sample+emit
+  3.3 ms (host sampling over the 152k-vocab logits + detok) + ~5 ms
+  of engine-task tick fixed costs + the tokio SSE/HTTP relay =
+  ~19.4 ms/token**. The 12 segment launches + the in-step host
+  top-k/PLE were worth ~1.3 ms/step, not the dominant wall. The next
+  levers are SERVER-side, not graph-side: (a) the greedy-argmax
+  on-device route for qwen4 greedy sessions (kills the logits
+  download + the 3.3 ms sampling -- the standard family already does
+  this), (b) the tick-loop fixed costs + the SSE relay. The pp arms
+  are CPU-contented (the host-bound stage-1 bridge prefill): base A/B
+  parity measured; the recorded 72-88 tok/s pp class needs a quiet
+  box (re-measure before comparing).
 - (4) **THE VRAM-RETENTION FOLLOW-UP IS RESOLVED ON THIS TREE**: the
   12-06 recorded single-process OOM at ppl chunk 12 does NOT
   reproduce -- the 32-chunk single-process GPU arm runs CLEAN (ppl
@@ -121,10 +125,10 @@ a different wall, recorded below.)**
   today's box). The 4x8 TEMPURA_PPL_OFFSET split-run pattern stays
   valid (the arms agree to 6.143 vs 6.144).
 - (5) OPEN (the completion round's honest residuals):
-  (a) the ~9 ms/token SERVER overhead (tick loop + sampling + SSE)
-    is the remaining tg wall -- an engine_task-level fix (batched
-    emits, the greedy-argmax kernel riding the qwen4 path, tick
-    cadence), NOT a graph fix; (b) RESIDENT PREFILL (stage 4) NOT
+  (a) the ~8 ms/token SERVER overhead (now DECOMPOSED: sample+emit
+    3.3 ms -- the greedy-argmax on-device route for qwen4 greedy
+    sessions kills it; ~5 ms tick fixed costs + the SSE relay) is
+    the remaining tg wall -- engine_task-level, NOT a graph fix; (b) RESIDENT PREFILL (stage 4) NOT
     REACHED -- the stage-1 host-bridge prefill stands (pp is
     CPU-bound under contention; the hybrid-resident/mmq patterns
     are the recorded levers); (c) the qsa_topk PTX is outside the
