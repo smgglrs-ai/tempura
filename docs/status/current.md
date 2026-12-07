@@ -10495,7 +10495,8 @@ three-rounds-deep.)**
   desc ceiling); remaining p24 opens are unchanged from UPDATE 17
   (multi-sender per epoch, the round-13 corrupt-header edge,
   paged-resident decode for the quantized forward) plus the (6)
-  quiet-window SGL-stack staging re-measure.
+  quiet-window SGL-stack staging re-measure (RESOLVED by UPDATE 19:
+  the 2x is real, mechanism = UCX 1.23, default DRAM stack flipped).
 - **(8) GATES (fishtank pd-stride, the r18 battery — logs in
   `~/.cache/tempura/gpu-remote/pd-stride/r18/`, SUMMARY.txt):**
   workspace (excl. bench-gpu) PASS; engine nixl 331/331 + the ignored
@@ -10520,3 +10521,101 @@ three-rounds-deep.)**
   harnesses: the round's engine additions are NIXL-feature-gated
   byte-mover shapes whose correctness is pinned by the bit-exact
   real-UCX test; the net_transfer codec/sizing proofs are untouched).
+
+**UPDATE 19 (2026-12-08, branch `pd-ucx123`, round 19: UPDATE 18 (6)
+ADJUDICATED — the SGL stack's staging ~2x is REAL, the mechanism is
+UCX 1.23 ITSELF, and the DEFAULT DRAM STACK IS FLIPPED to a
+no-root no-CUDA UCX 1.23 (~2.1x ship-path e2e, free). Worktree laptop
+`~/Code/github.com/smgglrs-ai/tempura-pd-ucx123`, fishtank
+`~/.cache/tempura/gpu-remote/pd-ucx123`; logs `r19/` there.**
+
+- **(1) QUIET-WINDOW ADJUDICATION — the claim HOLDS.** Measured in a
+  verified-quiet window (fishtank 21:17-21:19, load ~1.0, GPU 0%,
+  top CPU consumer btop 0.9%; load snapped per round into the logs),
+  `scripts/pd-bench-stack-sweep.sh` (committed this round): 3
+  interleaved rounds, arms = stack x env, sizes 1/8/32/128/512 MiB,
+  8-KiB serving pages, memcpy baseline 19.2 GB/s. Mean e2e GB/s
+  (sizes 1/8/32/128/512) and flush-only GB/s class:
+  - `dram` (nixl152 + ucx **1.19**): e2e 2.2/2.0/2.2/2.3/2.4, flush
+    2.2-3.4 — the standing default.
+  - `sgl` (nixl152-sgl + ucx-cuda **1.23**, default env): e2e
+    5.8/6.2/4.8/4.8/4.8, flush 7-10.6.
+  - `sgl-egl` (sgl + `NIXL_UCX_SGL_ENABLE=1`): same class as sgl
+    (e2e 6.3/6.0/4.8/4.8/4.8) — the env is NOT the mechanism on the
+    staging arm.
+  So the UPDATE 18 (6) observation is CONFIRMED (~2.1-2.4x at every
+  size), NOT day/contention noise; UPDATE 17's contrary 1.86-2.40 was
+  the depressed window.
+- **(2) MECHANISM — UCX 1.23 vs 1.19, not the CUDA build config, not
+  the nixl build, not the env.** Cheap bisect chain, same window:
+  (a) `NIXL_UCX_SGL_ENABLE` unset vs set on the 1.23 stack: no
+  difference (above). (b) ABI lib-swap: the plain `nixl152` build
+  (linked against 1.19 headers) run with the ucx-cuda 1.23 libs via
+  LD_LIBRARY_PATH (sonames match, loads clean) carries the FULL win
+  — e2e 5.8/6.3/5.0/4.9/5.0 — so the nixl152-sgl nixl build is not
+  the mechanism either. (c) A NO-ROOT NO-CUDA UCX **1.23.0** built
+  from the same release tarball with the 1.19 recipe class
+  (`./contrib/configure-release --prefix=~/.local/ucx123 --enable-mt
+  --without-go --without-cuda`, ~8 min, zero GCC-16 workarounds —
+  the 1.23 fixes from UPDATE 10 hold without cuda) carries the win
+  IDENTICALLY under the same nixl152: e2e 6.0/6.2/4.8/4.6/4.7.
+  Conclusion: the Write path itself got ~3x faster flush-only
+  (2.9-3.3 -> 8.7-10.6 GB/s) between UCX 1.19 and 1.23 on this host
+  (loopback tcp/sm); the CUDA-enabled build config contributes
+  nothing to the DRAM path. (The reverse arm — nixl152-sgl under
+  1.19 libs — fails to load, ABI mismatch; unmeasurable, not needed.)
+- **(3) THE FLIP (landed).** New default DRAM stack =
+  `~/.local/nixl152-ucx123` (nixl v1.5.2 tag e72c52c7, the SAME
+  source/config as nixl152 — meson `-Denable_plugins=UCX,POSIX
+  -Dbuild_tests=false -Dbuild_examples=false -Dwith_trace=false`,
+  `PKG_CONFIG_PATH=~/.local/ucx123/lib/pkgconfig`,
+  `CXXFLAGS=-Wno-error=deprecated-declarations`, PATH+nvcc — rebuilt
+  HEADER-MATCHED against ucx123 rather than relying on the ABI swap;
+  it does compile HAVE_UCX_SGL_API in, gated by the env as measured)
+  + `~/.local/ucx123` (no-CUDA UCX 1.23). All eleven DRAM-stack
+  pd-*.sh gates/benches flipped (NIXL_PREFIX + UCX_LIB defaults;
+  env overrides unchanged): pd-bench{,-serving,-ttft,-zc-shapes},
+  pd-network-equivalence, pd-network-multiflush, pd-reconnect,
+  pd-server-equivalence, pd-quality, pd-timeout-regression,
+  pd-crosshost-equivalence. NOT flipped: the CUDA arm
+  (pd-vram-transfer, pd-server-equivalence-vram stay on nixl152-sgl
+  + ucx-cuda — correct, that stack needs CUDA UCX), the legacy
+  pd-podman-equivalence container mount (still ~/.local/ucx), and
+  pd-bench.sh's crosshost REMOTE-side hardcoded ~/.local/nixl (1.3,
+  protocol-compatible; local tx side did flip). The sweep script's
+  `dram` arm deliberately stays the 1.19 stack as the baseline.
+  NOTE for the laptop: it still has only ~/.local/{nixl152,ucx}
+  (1.19); the vendored engine-nixl tests there keep working via their
+  explicit env — replicating the flip needs the same no-root recipes
+  (ucx123 tarball + nixl meson, both in this entry and UPDATE 17's).
+- **(4) GATES at the tip (fishtank pd-ucx123, r19/ logs, SUMMARY.txt)
+  — ALL GREEN at the flipped default stack:** workspace (excl.
+  bench-gpu) PASS; engine nixl 331/331 + the ignored real-UCX set
+  PASS at nixl152-ucx123/ucx123; server nixl PASS; pd-network PASS;
+  pd-network-multiflush PASS; pd-reconnect PASS (kill -9 both
+  phases); pd-server-equivalence PASS (all five arms); pd-vram-
+  transfer PASS on the CUDA arm (3/3 directions byte-exact, run with
+  explicit CUDA-stack env — the r18 env-override lesson applied);
+  pd-quality gemma-3-1b 16 chunks — mono nll **14548.260667** (bits
+  **40cc6a215d8c1ec1**), ALL FOUR arms BIT-EXACT, 0 NaN; pd-quality
+  qwen3-0.6B 8 chunks — mono nll **6270.444003** (bits
+  **40b87e71aa2b214d**), ALL FOUR arms BIT-EXACT, 0 NaN — both
+  EXACTLY the anchors. HONEST CAVEAT on the battery run itself: the
+  first in-battery pd-reconnect and pd-server-equivalence executions
+  FAILED with servers vanishing mid-gate (rc=7 / kill "No such
+  process") while a heavy concurrent bench-perplexity from another
+  session ran on the host; BOTH gates were then re-run 2x each,
+  serially, in a clean window — PASS every time (logs
+  pd-*-rerun{1,2}.log), and a 10-min idle mono-server watch showed
+  no spontaneous death. Attributed to host contention (external),
+  not the stack flip — the gates are green at the tip by re-run, and
+  the bit-exact anchors never wavered. No Rust source changed this
+  round (scripts + docs only), so the round-18 Kani (7/7 net_transfer
+  harnesses) and Verus (1410/0) results at the identical engine
+  source carry over; nothing new to prove.
+- **(5) NUMBERS THAT MATTER (ship path, staging arm, mean of 3
+  interleaved rounds):** e2e 2.2-2.4 -> 4.7-6.3 GB/s across sizes
+  (~2.1-2.4x); 512-MiB flush 168 -> 51 ms; the round-14 staging
+  accumulator remains the ship path everywhere (ZC verdict unchanged,
+  three-rounds-deep) — it just rides a transport that is now ~3x
+  faster on the Write itself.
