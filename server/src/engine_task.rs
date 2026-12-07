@@ -659,8 +659,12 @@ impl EngineTask {
                 let done = match greedy_tok {
                     Some(tok) => {
                         if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
+                            let us = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_micros();
                             eprintln!(
-                                "[tick-timing] qwen4 m=1 forward+argmax={:?}",
+                                "[tick-timing] qwen4 m=1 forward+argmax={:?} emit_at={us}",
                                 t_smp.elapsed()
                             );
                         }
