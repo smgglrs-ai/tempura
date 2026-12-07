@@ -9776,6 +9776,18 @@ bit-exact-gated; the full r16 battery is green.)**
   feature — a `ChunkDelta` initializer missed the
   `reasoning_content` field; fixed by the orchestrator's 1eaff53,
   which this branch is rebased onto.)
+- **MERGED at 93db87e (2026-12-07):** sync-merged with origin/main
+  a18082d (the pd-zerocopy + qwen4-chat stack; 52e6a03's per-token
+  keep-specials chat-stream loop kept — reconnect never touched
+  stream_decode_sse; the gate keeps the stream-vs-stream comparison,
+  subsuming 0c5a4d4's normalization), gates re-run at the synced tip
+  0dcee8f on fishtank: workspace, engine nixl, server nixl,
+  pd-reconnect (kill -9 between requests AND mid-request),
+  pd-network-equivalence, pd-network-multiflush, pd-server-equivalence
+  (stream-vs-stream gate), pd-quality gemma 14548.260667 (bits
+  40cc6a215d8c1ec1) + qwen3 6270.444003 (bits 40b87e71aa2b214d) —
+  all arms BIT-EXACT, 0 NaN; the a18082d base battery was green
+  first (same gate set, logs pd-main-gate.log).
 - **(6) OPEN after this round:** multi-SENDER (still one LIVE sender
   per receiver per epoch — the grant is per-resolution, so a second
   concurrent sender would invalidate the first's epoch; per-sender
