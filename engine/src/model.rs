@@ -15146,6 +15146,9 @@ mod tests {
         // Arm C: the GREEDY route (on-device argmax, no logits download)
         // must produce EXACTLY the argmax of the eager logits at every
         // step -- argmax is exact, so any divergence is a routing bug.
+        // The real entry point (forward_qwen4_on_gpu_greedy) handles the
+        // warm-up/capture cycle internally: eager + host argmax during
+        // warm-up, graph + device argmax after.
         let qw = wrapper
             .model
             .quantized_weights
@@ -15154,28 +15157,27 @@ mod tests {
         let q4x = cfg.qwen4.as_ref().unwrap();
         let mut s_c = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let _ = wrapper.forward(&mut s_c, &prompt);
+        let replays_c_before = gpu.q4_graph_replay_count();
         for (i, &tok) in toks.iter().enumerate() {
-            let g = gpu.forward_qwen4_res_graph(qw, &cfg, q4x, &mut s_c, &[tok], true)
-                .expect("greedy graph step refused");
+            let t = crate::qwen4::forward_qwen4_on_gpu_greedy(
+                gpu,
+                qw,
+                &cfg,
+                q4x,
+                &mut s_c,
+                &[tok],
+            )
+            .expect("greedy route refused");
             let want = crate::model::argmax(&logits_a[i]);
-            match g {
-                crate::cutile_gpu_forward::Q4StepOut::Token(t) => {
-                    assert_eq!(
-                        t, want,
-                        "greedy-argmax token diverges from eager argmax at step {i}"
-                    );
-                }
-                crate::cutile_gpu_forward::Q4StepOut::Logits(l) => {
-                    // argmax kernel unavailable in this build: the host
-                    // reduction must still match
-                    assert_eq!(
-                        crate::model::argmax(&l),
-                        want,
-                        "greedy host-reduce diverges at step {i}"
-                    );
-                }
-            }
+            assert_eq!(
+                t, want,
+                "greedy-argmax token diverges from eager argmax at step {i}"
+            );
         }
+        assert!(
+            gpu.q4_graph_replay_count() > replays_c_before,
+            "greedy route never replayed the graph"
+        );
     }
 
     /// The grouped MoE PREFILL arm (stage-2 round 3): the m>1 chunk must
