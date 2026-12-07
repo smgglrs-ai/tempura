@@ -26791,7 +26791,7 @@ impl CutileGpuModel {
         let qsa_topk = if std::env::var("TEMPURA_NO_Q4_SEL_DEV").as_deref() == Ok("1") {
             None
         } else {
-            tempura_kernels::qsa_topk_ptx::QsaTopkPtx::try_load(stream.clone())
+            tempura_kernels::qsa_topk_ptx::QsaTopkPtx::try_load(stream)
         };
         let head_norm = qw.get_f32("model.hc_head_norm.weight");
         match head_norm {
@@ -27708,7 +27708,7 @@ impl CutileGpuModel {
     #[allow(clippy::too_many_arguments)]
     fn q4_ple_gpu(
         &self,
-        rs: &mut Qwen4ResGpu,
+        rs: &Qwen4ResGpu,
         session: &mut InferenceSession,
         res_arc: Arc<Tensor<f32>>,
         cfg: &ModelConfig,
