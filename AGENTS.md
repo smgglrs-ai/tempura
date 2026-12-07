@@ -790,6 +790,35 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   (multi-step decode carry + prefill-after-decode flush) <= 1e-3;
   32-chunk ppl gate see docs/status 2026-12-05e. Prefill unchanged
   (the stage-1 bridge).
+- 2026-12-07d (branch qwen4fin): **THE GRAPH UNSEGMENTED — 1 segment**
+  (both recorded in-step host breaks replaced by device work, bit-
+  identity + ppl gates held; the 12-segment machinery stays as the
+  TEMPURA_NO_Q4_SEL_DEV / TEMPURA_NO_Q4_PLE_GPU bisect arms, which
+  reproduce the recorded 12-segment nll 1.5992 EXACTLY):
+  `qsa_topk_sm120` (kernels/src/qsa_topk_ptx.rs, hand-written sm_120
+  PTX, one warp — the EXACT qsa_select_cells oracle: bit-pattern
+  score ordering with lower-index tie-break, ascending cell write
+  order, -1 padding, device-read n_visible/rank; smem bounds 8192
+  pools / 1024 top_pools / kpool<=32, host fallback beyond) +
+  `qsa_pool_mean_norm`/`imrope_into`/`pool_scores_cap` (the device
+  pooled-key builder: kpool-row mean from a per-session device
+  idx_raw pool + RMSNorm + rope at the pool's first-member position
+  via a second pre-step-refreshed table; the kernels ALWAYS launch
+  with throwaway row bases on non-completing steps — step-stable
+  grids; host idx_raw/idx_pooled mirrors move to the end-of-step
+  download) + the device PLE sublayer (`q4_ple_gate` +
+  `q4_ple_conv_res`: the n-gram hash stays host (pre-step H2D into a
+  ple_emb cell), key/value GEMVs + hc_norms + the stream gate +
+  dilated conv + residual + a GDN-style ping-pong history with
+  pre-step fold-back; TEMPURA_NO_Q4_PLE_GPU=1 bisects). MEASURED
+  (35B, A/B vs base under box load): tg64 48.4 -> ~50.5 / tg128
+  54.8 -> 57.7 tok/s, the m=1 forward 10.6 ms — the remaining ~9
+  ms/token is SERVER-side per-token overhead OUTSIDE the forward
+  (tick loop + sampling + SSE — the recorded engine_task follow-up,
+  not a graph fix). 32-chunk ppl gate PASS 6.144 = 1.0154x llama,
+  0 NaN, AND the SINGLE-PROCESS 32-chunk run is clean (the recorded
+  per-process VRAM OOM at chunk 12 does not reproduce on this tree —
+  attribution unproven). See docs/status 2026-12-07d.
 - 2026-12-07 (branch qwen4-graph): **THE m=1 DECODE CUDA GRAPH**
   (forward_qwen4_res_graph, the mla-graph template SEGMENTED around
   the in-step host work: the PLE bridge + every QSA layer's top-k

@@ -1,3 +1,144 @@
+**STATUS 2026-12-07d (branch `qwen4fin`: THE QWEN4 DECODE GRAPH
+UNSEGMENTED — the device QSA selection (the exact top-k oracle as one
+warp of hand-written PTX + the pooled-key builder) and the device PLE
+sublayer replace the last two in-step host breaks; the m=1 step
+captures as ONE segment (was 12) and the m=1 forward measures
+10.6 ms. The bit-identity bar holds (graph == eager EXACTLY on the
+35B, nll 819.306 both arms), the 32-chunk ppl gate PASSES (GPU ppl
+6.144 = 1.0154x llama 6.0506, 0 NaN, AND runs as a SINGLE process —
+the recorded per-process VRAM-retention OOM at chunk 12 is GONE on
+this tree), and the bisect arms reproduce the recorded 12-segment
+baseline EXACTLY (nll 1.5992). tg64 48.4 -> ~50.5 / tg128 54.8 ->
+57.7 tok/s under load (the A/B'd base on the same box); the remaining
+~9 ms/token is server-side per-token overhead OUTSIDE the forward —
+a different wall, recorded below.)**
+
+- (1) WHAT LANDED (kernels + engine/src/cutile_gpu_forward.rs):
+  - **Device-side top-k** (`kernels/src/qsa_topk_ptx.rs` NEW):
+    `qsa_topk_sm120` — one warp, hand-written sm_120 PTX (the
+    moe_route machinery; the cutile JIT cannot express the selection
+    shape). The EXACT `qsa_select_cells` oracle: score-bit-pattern
+    ordering (the positive-part sums are >= +0.0, so bits are
+    monotonic as unsigned) with a lower-index tie-break via
+    `setp.lt.and`, an iterative warp argmax over a smem taken[] map
+    (the OWNING lane writes the flag -- no cross-lane hazard inside
+    the loop), pool cells written in ASCENDING pool order (the
+    count-of-selected-below gives each block; the gather's
+    online-softmax accumulation order is therefore unchanged), the
+    incomplete tail cells, and the -1-sentinel padding to the fixed
+    capacity. `n_visible`/`rank` are DEVICE-READ from a meta cell.
+    GATED EXACT: `qsa_topk_matches_oracle` (10 shape x tie-heavy
+    configs, cells EXACTLY equal to the host oracle incl. padding).
+    smem bound: 8192 visible pools / 1024 top_pools / kpool <= 32
+    (beyond = the host-break fallback arms).
+  - **Device pooled-key builder** (`qsa_pool_mean_norm` cutile entry
+    + `imrope_into`/`pool_scores_cap` launcher variants): the mean of
+    the kpool RAW indexer-k rows (scattered into a per-session
+    device idx_raw pool at device-read row offsets, the kv_scatter
+    pattern) + RMSNorm + rope at the pool's first-member position
+    (a SECOND rope table refreshed pre-step; the position is known
+    pre-step) -> scatter into the pooled pool at a device-read row.
+    The kernels ALWAYS launch (step-stable grids for capture): on
+    non-completing steps the row bases point at row 0 / the
+    throwaway SPARE pooled row (the pools keep one spare row), so
+    the garbage outputs are discarded by construction. Host mirrors
+    (q4state.idx_raw/idx_pooled) move to the END-OF-STEP download --
+    the host state stays authoritative for host-bridged prefills.
+  - **Device PLE sublayer** (the m=1 twin of apply_ple;
+    `q4_ple_gate` + `q4_ple_conv_res` cutile entries): the n-gram
+    hash + mmap dequant stay HOST (16 rows/token, a pre-step H2D
+    into a persistent ple_emb cell), then key/value GEMVs ->
+    grouped hc_norms (the hc_norm kernel) -> the stream gate
+    (dot/sqrt(h)/signum/sigmoid, bit-matching the CPU formula incl.
+    true division and NearestEven sqrt) -> the dilated depthwise
+    conv + residual add (in place on the res cell) with a PING-PONG
+    history pair (the GDN conv pattern: the shift is two plain D2D
+    copies; the pre-step realigns by folding back when hist_cur
+    differs from the captured read buffer). Bisect
+    TEMPURA_NO_Q4_PLE_GPU=1 -> the host break.
+  - The graph's Q4Break machinery is unchanged (the host arms still
+    produce the segmented form); with both device arms on, the body
+    simply never opens a mid-step segment: **1 segment, 1 attempt**
+    (35B + tiny test). Fingerprint extended (meta/pool cells, the
+    ple_emb cell, per-slot idx_raw + pooled, the PLE ping-pong
+    pair); the graph-entry staleness check covers the PLE state.
+- (2) GATES (fishtank, the qwen4fin tree):
+  - **bit-identity**: the tiny-config engine test (14 decode steps,
+    logits EXACTLY equal both arms) AND the 35B 2-chunk ppl
+    graph-ON vs OFF: nll 819.306 / ppl 4.9852 EXACTLY equal on both
+    arms, 0 NaN. **Bisect arms** (TEMPURA_NO_Q4_SEL_DEV=1 +
+    TEMPURA_NO_Q4_PLE_GPU=1): the graph captures 12 segments and the
+    2-chunk nll 1.5992 / ppl 4.9491 -- EXACTLY the 2026-12-07
+    round's recorded value (the old path is intact).
+  - **32-chunk ppl gate**: 4x8-chunk arms avg nll 1.8157 ->
+    **GPU ppl 6.144 = 1.0154x llama 6.0506** (the standing
+    1.0145-1.018 class; the device arms shift nll +0.06% net --
+    per-arm nll 1.9770/2.1889/1.5178/1.5789 vs the recorded
+    1.9781/2.1868/1.5121/1.5811, the near-tie token class both
+    directions), 0 NaN on all 32 chunks, ~10.5 s/chunk. AND the
+    SINGLE-PROCESS 32-chunk run: ppl 6.1430, 0 NaN, 313.8 s -- see
+    (4).
+  - **Suites**: kernels 650/650 (the 4 new tests: topk-oracle EXACT,
+    pool_mean_norm, ple_gate, ple_conv_res -- 1e-5 bands vs the CPU
+    references), engine 334/334 (--features cutile,oxide-gemv
+    --release).
+  - **Coherent greedy smoke**: "The capital of France is" -> "
+    Paris. The capital of France is not London. Therefore, the
+    capital of England is not London. ..." (coherent).
+- (3) THE 35B SERVER RESULT (tools/bench-equivalent chat-arm gen
+  rate + the raw-prompt arm, 3 runs each, port 8456-8458,
+  --device cuda; the box carried the pd session's pd_eval gemma
+  battery at ~8.3 cores + 3 stray gemma servers -- load avg 33 on 32
+  cores, so BOTH arms were A/B'd against the BASE (551b5b5) server
+  on the same box, serialized):
+
+  |                | base 551b5b5 (12-seg) | this (1-seg) |        |
+  |----------------|----------------------|--------------|--------|
+  | tg64 tok/s     | 47.3-51.0 (~48.4)    | 49.1-51.5    | +4-5%  |
+  | tg128 tok/s    | 54.7-55.0            | 56.0-57.9    | +5%    |
+  | m=1 forward    | (implied ~11.9 ms)   | 10.6 ms      |        |
+  | pp128 tok/s    | 18.5 (contended)     | 19.3         | ~par   |
+  | pp512 tok/s    | 39.7 (contended)     | 40.5         | ~par   |
+
+  HONEST: the tg gain is ~5%, NOT the 60-80 tok/s class the round
+  targeted. The m=1 forward is now 10.6 ms
+  (TEMPURA_ENGINE_DEBUG_TICKS) but a served token costs ~19.4 ms:
+  **the residual ~9 ms/token is server-side per-token overhead
+  OUTSIDE the forward** (the engine-task tick loop, host sampling,
+  SSE emit, HTTP -- the recorded "per-request scheduler overhead").
+  The 12 segment launches + the in-step host top-k/PLE were worth
+  ~1.3 ms/step, not the dominant wall. The pp arms are CPU-contented
+  (the host-bound stage-1 bridge prefill): base A/B parity measured;
+  the recorded 72-88 tok/s pp class needs a quiet box (re-measure
+  before comparing).
+- (4) **THE VRAM-RETENTION FOLLOW-UP IS RESOLVED ON THIS TREE**: the
+  12-06 recorded single-process OOM at ppl chunk 12 does NOT
+  reproduce -- the 32-chunk single-process GPU arm runs CLEAN (ppl
+  6.1430, 0 NaN, VRAM back to 544 MiB at exit). Attribution is
+  UNPROVEN (candidates: the device-selection arm removed the
+  per-step pooled H2D + scores D2H + host-alloc churn that fed the
+  mempool segment churn; or a driver/mempool state difference on
+  today's box). The 4x8 TEMPURA_PPL_OFFSET split-run pattern stays
+  valid (the arms agree to 6.143 vs 6.144).
+- (5) OPEN (the completion round's honest residuals):
+  (a) the ~9 ms/token SERVER overhead (tick loop + sampling + SSE)
+    is the remaining tg wall -- an engine_task-level fix (batched
+    emits, the greedy-argmax kernel riding the qwen4 path, tick
+    cadence), NOT a graph fix; (b) RESIDENT PREFILL (stage 4) NOT
+    REACHED -- the stage-1 host-bridge prefill stands (pp is
+    CPU-bound under contention; the hybrid-resident/mmq patterns
+    are the recorded levers); (c) the qsa_topk PTX is outside the
+    Lean #[verify] grammar (raw-pointer PTX kernel, the moe_route
+    class) -- trusted-infrastructure, gated by the EXACT-oracle
+    kernels test; a Kani harness for the engine-side host-mirror
+    indexing is a reasonable follow-up; (d) the first-bench-run
+  silent server crash (the 12-07 open item) did NOT reproduce in
+  this round's benches (6+ server sessions incl. 3 tg batteries);
+  (e) warmup_gemms still does not cover the qwen4 specializations
+  (unchanged); (f) kpool must be a power of two for the exact
+  /= kpool (debug_assert; every shipped model is 4).
+
+
 **STATUS 2026-12-07c (branch `crashhunt-capture-race`: THE SILENT
 SERVER CRASH ROOT-CAUSED AND FIXED — cuda-oxide's deferred
 cuMemFreeAsync racing stream-capture teardown segfaults inside
