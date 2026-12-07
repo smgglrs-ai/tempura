@@ -1569,7 +1569,7 @@ pub open spec fn ack_word_spec(gen: nat, applied: nat) -> nat
 }
 
 proof fn ack_word_newer_epoch_dominates(g: nat, a: nat)
-    requires g < 0xFFFF_FFFF,
+    requires g < 0xFFFF_FFFF, a <= 0xFFFF_FFFF,
     ensures ack_word_spec(g, a) < ack_word_spec(g + 1, 0),
 {
 }
