@@ -14670,6 +14670,14 @@ mod tests {
         cfg.intermediate_size = 1152;
         cfg.n_experts = 4;
         cfg.n_experts_used = 2;
+        // hc_attn_up's k = the low rank: the graph's f32 route needs
+        // k_pad % 128 (the coalesced GEMV's block size); the shared
+        // expert width must be SILU_B(256)-divisible (the pad arm
+        // round-trips through the host -- capture-illegal)
+        if let Some(q) = cfg.qwen4.as_mut() {
+            q.hc_low_rank = 128;
+        }
+        cfg.intermediate_size = 1280;
         if let Some(ple) = cfg.qwen4.as_mut().map(|q| q.ple.as_mut()) {
             if let Some(ple) = ple {
                 ple.head_dim = 64; // n_heads * head_dim == h
@@ -14776,6 +14784,75 @@ mod tests {
         assert!(
             max_cpu <= 5e-2,
             "grouped MoE arm diverges from CPU reference: {max_cpu:.3e}"
+        );
+    }
+
+    /// The qwen4 m=1 decode CUDA graph (the mla-graph template,
+    /// segmented around the in-step host work): graph ON vs graph OFF
+    /// must be BIT-IDENTICAL at every decode step (the nll-exactness
+    /// bar; the tiny config arms QSA + PLE + the grouped MoE blobs +
+    /// device routing, so the full segment set is exercised).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_decode_graph_matches_eager() {
+        let cfg = qwen4_moe_tiny_config();
+        let prompt: Vec<u32> = (0..12).collect();
+        let toks = [5u32, 7, 3, 9, 1, 4, 6, 2, 8, 0, 5, 7, 3, 9];
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 23));
+        let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
+        if !gpu.qwen4_moe_available() {
+            // No oxide q4k module (or blobs otherwise ineligible): the
+            // graph cannot run in this build -- nothing to gate.
+            eprintln!("[q4-graph-test] no moe blobs built; skipping");
+            return;
+        }
+
+        // Arm A: graph OFF (the eager resident forward).
+        gpu.set_q4_graph_enabled(false);
+        let mut s_a = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_a, &prompt);
+        let mut logits_a: Vec<Vec<f32>> = Vec::new();
+        for &tok in &toks {
+            let l = wrapper.forward(&mut s_a, &[tok]);
+            assert!(l.iter().all(|v| v.is_finite()));
+            logits_a.push(l);
+        }
+
+        // Arm B: graph ON (fresh session on the same model: 3 eager
+        // warm-up steps, capture, then replays).
+        gpu.set_q4_graph_enabled(true);
+        let mut s_b = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = wrapper.forward(&mut s_b, &prompt);
+        let replays_before = gpu.q4_graph_replay_count();
+        for (i, &tok) in toks.iter().enumerate() {
+            let l_b = wrapper.forward(&mut s_b, &[tok]);
+            assert!(
+                l_b.iter().all(|v| v.is_finite()),
+                "graph decode step {i} produced NaN/Inf"
+            );
+            let l_a = &logits_a[i];
+            assert_eq!(
+                l_a.len(),
+                l_b.len(),
+                "graph/eager vocab mismatch at step {i}"
+            );
+            let max_diff = l_a
+                .iter()
+                .zip(l_b.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff == 0.0,
+                "qwen4 decode graph diverges from eager at step {i}: max |diff| {max_diff:.3e}"
+            );
+        }
+        let replays = gpu.q4_graph_replay_count() - replays_before;
+        eprintln!("[q4-graph-test] graph replays: {replays}");
+        assert!(
+            replays >= 1,
+            "qwen4 decode graph never replayed (eligible tiny config)"
         );
     }
 

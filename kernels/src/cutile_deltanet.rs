@@ -612,6 +612,25 @@ impl CutileDeltaNet {
             // Normalize rank: pooled buffers may come back as reshape views.
             return t.reshape(&[n]).map_err(err);
         }
+        if crate::q4_capture_active() {
+            // capture-legal raw alloc: plain cuMemAlloc (no stream op,
+            // no DeviceOp execution lock). The pooled scratch is
+            // write-before-read within every step, so the uninitialized
+            // memory is fine; the view is non-owning and the pool
+            // retains it (a bounded permanent scratch buffer).
+            let ctx = stream.context();
+            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }
+                .map_err(err)?;
+            let t: Tensor<f32> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    ptr,
+                    ctx.clone(),
+                    vec![n as i32],
+                    vec![1],
+                )
+            };
+            return Ok(t);
+        }
         if std::env::var("TEMPURA_GDN_BUF_DEBUG").is_ok() {
             eprintln!("[gdn-buf] MISS n={n} (stack empty)");
         }
@@ -841,6 +860,22 @@ impl CutileDeltaNet {
         }
     }
 
+    
+    /// Push `extra` fresh buffers for EVERY size class currently in the
+    /// pool (the CUDA-graph capture pass holds some buffers the eager
+    /// ret discipline returns -- a mid-capture take miss is a synced
+    /// alloc, which is capture-illegal). Called before begin_capture.
+    pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
+        let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
+        for n in keys {
+            for _ in 0..extra {
+                let t = api::zeros::<f32>(&[n])
+                    .sync_on(stream)
+                    .expect("CutileDeltaNet::deepen_pool: alloc failed");
+                self.put_buf(n, t);
+            }
+        }
+    }
     /// Per-head RMSNorm + z-gating; returns [m*dn_dim] (pooled -- return
     /// it via [`Self::ret`] once the out_proj GEMM launched).
     #[allow(clippy::too_many_arguments)]

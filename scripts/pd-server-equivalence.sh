@@ -237,7 +237,9 @@ PD_CHAT_STREAM_TEXT=$(echo "$PD_CHAT_SSE" | grep '^data: ' | grep -v '\[DONE\]' 
 # monolithic stream emits it too (both servers stream the raw token
 # deltas; the non-stream path's full-decode + stop processing yields
 # the trimmed text). Found as a pre-existing failure at the 1eaff53
-# base while gating the reconnect round.
+# base while gating the reconnect round. This subsumes the trailing-
+# whitespace normalization approach (0c5a4d4) from the pd-zerocopy
+# stack: both sides stream, so the asymmetry never arises.
 MONO_CHAT_SSE=$(curl -sfN "http://127.0.0.1:$MONO_PORT/v1/chat/completions" \
     -H 'Content-Type: application/json' -d "$CHAT_STREAM_BODY")
 if [ -z "$MONO_CHAT_SSE" ] || ! echo "$MONO_CHAT_SSE" | grep -q '^data: \[DONE\]'; then

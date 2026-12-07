@@ -1018,6 +1018,151 @@ numerics-identical on the default path.):**
   at a time per the standing ~30 GB weight-cache rule).
 
 
+**STATUS 2026-12-07 (branch `qwen4-graph`: THE m=1 DECODE CUDA GRAPH
+LANDED — the recorded structural fix for the attributed sync/launch
+storm. Qwen4-35B server decode 19.2 -> 47.9 tok/s tg64 (2.5x) /
+19.0 -> 54.3 tg128 (2.9x); the graph is BIT-IDENTICAL to the eager
+arm (the nll-exactness bar, tiny test + 35B 2-chunk); the 32-chunk
+ppl gate PASSES (GPU 6.138 = 1.0145x fresh llama 6.0506, 0 NaN,
+~11 s/chunk GPU). FOUR capture-blocking root causes found and fixed
+on the way, one of them a latent regression hazard for EVERY CUDA
+graph on the current cuda-oxide stack.)**
+
+- (1) WHAT LANDED (engine/src/cutile_gpu_forward.rs + kernels):
+  `forward_qwen4_res_graph` — the mla-graph template SEGMENTED around
+  the in-step host work (the design the round was scoped around):
+  the step captures as ~12 segments (the PLE bridge and every QSA
+  layer's top-k oracle break the captured region; everything else —
+  40 layers of HC mixers, GDN chains, grouped MoE + shared experts,
+  the QSA gather attention, head mixer, lm_head — is captured), then
+  replays with the SAME host helpers between segment launches, in
+  the same op order as eager (bit-identity by construction). The
+  graph is PER-SESSION (stored on `InferenceSession.q4_graph` —
+  multi-client serving keeps one graph per session, dropped with
+  it); 3 eager warm-up steps, then a 3-step warm-up + capture with
+  bounded retries; pointer-fingerprint validation per replay (the
+  persistent cells, the per-session GDN state/history and QSA k/v
+  pools, the MoE staging cells — pooled buffers stay alive through
+  pool ownership); re-capture on pool growth; per-session disable
+  on repeated capture failure. Every per-step value is device-read
+  or pre-step-refreshed: the QSA k/v appends go through
+  kv_scatter_write at DEVICE-READ row offsets (the mla-graph
+  device-scalar pattern, host H2D pre-step), the IMROPE table
+  content refreshes pre-step, the embedding row uploads pre-step.
+  The GDN conv-history ping-pong folds back with a pre-step copy
+  when hist_cur differs from the captured read buffer. The QSA
+  cells are padded to a FIXED count with -1 sentinels (the real
+  selection length is data-dependent — the captured gather bakes
+  n_cells; the kernel skips sentinels, both arms share the form).
+  k_raw stages into a persistent per-layer cell (the pooled out_buf
+  is clobbered by later GEMVs before the break's download).
+  pool_scores launches the FULL cap-sized grid (step-stable;
+  the tail rows are read-but-never-consumed). The grouped-MoE m=1
+  combine moved ON DEVICE (kernels `q4_moe_combine`, ascending-
+  expert order = the host loop's exact accumulation order) — the
+  sel_e/sel_w D2H syncs and the host combine loop are GONE (~120
+  of the ~613 per-step syncs die in the EAGER arm too).
+  TEMPURA_NO_Q4_GRAPH=1 bisects; `set_q4_graph_enabled` flips arms
+  in-process (the bit-identity test); a replay counter asserts the
+  graph actually ran.
+- (2) THE FOUR ROOT CAUSES (each found by an instrumented ladder,
+  each a recorded lesson):
+  (a) **the cutile JIT LaunchSite holds ONE resolution per
+  source-level call site** — a single site serving many k_pads
+  (every f32 weight through one wrapper) THRASHES: a recompile per
+  shape change, and a recompile mid-capture switches the thread's
+  current context, which cuCtxSetCurrent rejects during stream
+  capture (DriverError 1, then the sticky state kills every later
+  launch). FIX: per-k_pad SITED GEMVs (`CutileMatMul::
+  gemv_coalesced_into_sited`, one match arm per common k_pad = one
+  site per shape) — no recompiles in steady state, capture-legal,
+  and the EAGER arm stops recompiling too. This hazard is LATENT
+  for the MLA decode graph on the current stack (its f32 GEMV site
+  serves many k_pads) — re-validate before relying on it.
+  (b) **cuda-oxide's deferred-free retirement thread poisons the
+  context**: every Allocation/Event drop retires on a background
+  thread whose cleanup binds the context; during an active capture
+  cuCtxSetCurrent (and stream-ordered frees) fail with
+  CUDA_ERROR_INVALID_VALUE, and the Drop paths record it into the
+  context's STICKY error state — one landed retirement mid-capture
+  kills the next launch anywhere. The standing 5ms quiesce sleep
+  does not cover the qwen4 backlog (prefill + 3 resident steps).
+  FIX (a LOCAL cuda-oxide patch, `scripts/cuda-oxide-capture-
+  tolerance.patch`, pending upstream): bind_to_thread and the
+  deferred free RETRY through the capture window instead of
+  poisoning (2.5k x 2ms cap). Apply it to the cuda-oxide checkout
+  before building the graph path. ALSO fixed engine-side: the
+  capture retries (the poison is transient — cleared by one read),
+  and the GDN hist toggle is UNDONE on a failed attempt (the eager
+  re-run read a stale history — the step-4 divergence).
+  (c) **the f32 m=1 route**: the tiled GEMM's zeros+sync_on
+  execution lock is capture-illegal — the coalesced GEMV into a
+  pooled out_buf is the capture-legal route (both arms share it).
+  (d) **the stage-B wrong-pool ret class, round two**: k/q_idx/v
+  (q4_gemm_m1 out_bufs) were retted to the QSA pool — silently
+  draining rs.q (one synced alloc per step in eager, capture-fatal).
+  Plus: the shared-expert SiLU width must be SILU_B-divisible (the
+  pad arm host-round-trips — capture-illegal; an eligibility
+  check), and mid-capture pool misses now take a CAPTURE-LEGAL raw
+  cuMemAlloc path (no stream op, no execution lock; the scratch is
+  write-before-read so uninitialized memory is fine; the pool
+  deepens before every capture attempt because a failed attempt's
+  unwind drops taken buffers).
+- (3) THE 35B RESULT (server bench, 3 runs, port 8437-8439,
+  /data/qwen4/model.gguf, --device cuda):
+
+  |                | CPU (12-05d) | GPU stage B (12-06) | GPU GRAPH (this) |      |
+  |----------------|--------------|---------------------|------------------|------|
+  | tg64 tok/s     | 2.1          | 19.2                | 47.9             | 2.5x |
+  | tg128 tok/s    | 2.1          | 19.0                | 54.3             | 2.9x |
+  | pp128 tok/s    | 21.9         | 88.2                | 77.3             | ~    |
+  | pp512 tok/s    | 45.6         | 121.6               | 104.9            | ~    |
+
+  The decode step is no longer the wall (the remaining ITL ~20ms:
+  the 12 segment launches + the in-step host top-k/PLE + the
+  per-request scheduler overhead). HONEST: the pp arms measured
+  ~12% below stage B on a box carrying ANOTHER session's tmux
+  workload (pdpaged) plus two stray debug servers — the prefill
+  path itself is untouched by the graph (the bridge); re-measure
+  clean before reading anything into the pp delta. ONE crash
+  observed in the first bench run's 3rd tg64 session (silent
+  process death, no panic in the log); NOT reproduced in the
+  second run (6 clean sessions incl. 3x tg128) nor in the 32-chunk
+  ppl battery — recorded as an open follow-up (needs a core dump).
+- (4) GATES: **bit-identity** — the tiny-config engine test
+  (`test_qwen4_decode_graph_matches_eager`) asserts graph-vs-eager
+  logits EXACTLY EQUAL at every one of 14 decode steps (3 warm-up
+  + capture + 10 replays, 12 segments, replays asserted); on the
+  35B, a 2-chunk GPU ppl run graph-ON vs TEMPURA_NO_Q4_GRAPH=1
+  gives nll 1.5992 / ppl 4.9491 EXACTLY on both arms (0 capture
+  lines in the off-arm's log). **32-chunk ppl gate (the 4x8-chunk
+  TEMPURA_PPL_OFFSET pattern)**: GPU avg nll (1.9781+2.1868+
+  1.5121+1.5811)/4 = 1.8145 -> ppl 6.138 = **1.0145x the fresh
+  llama.cpp 6.0506** (the /data/llama-qwen4 build is CPU-only —
+  no usable GPU in its build; vs the standing recorded CUDA 6.0318
+  the ratio is 1.0176 — the 1.0145-1.018 class of the prior
+  rounds), 0 NaN on all 32 chunks, 83-102 s per 8-chunk GPU arm
+  (~11 s/chunk, was 47.5 s/chunk under load in 12-05e). Coherent
+  greedy server smoke: the EXACT legacy completion ("The user has
+  given an incomplete prompt ... The answer: Paris."). Suites:
+  kernels 644/644, engine 286/286 (both --features
+  cutile,oxide-gemv --release, the FINAL tree incl. the 1280
+  shared-width test-config change).
+- (5) OPEN (priority order): (a) the first-bench-run server crash
+  (one silent death in the 3rd graph session; unreproduced —
+  needs a core dump; suspect the retirement thread's retry path
+  or a session-teardown race); (b) DEVICE-SIDE top-k + the device
+  pooling kernel (removes the remaining ~10 in-step score/k_raw
+  D2H syncs + the host top-k — the step could become ONE graph);
+  (c) the PLE on device (~4 crossings, one break fewer); (d) the
+  device MoE PREFILL combine (the m>1 arm keeps the host combine);
+  (e) the VRAM retention issue (stage-B follow-up, unchanged);
+  (f) the MLA decode graph LATENT HAZARD from (2a) — re-validate
+  on the current stack (its f32 GEMV site thrashes the same way);
+  (g) the cuda-oxide capture-tolerance patch upstream PR (the
+  local patch file + this entry are the evidence).
+
+
 **STATUS 2026-12-06 (branch `qwen4-gpu6`: QWEN4 GPU STAGE B — the QSA
 attention on device. The last bridged sublayer of the resident decode
 is gone; +7-10% serving throughput; the ppl gate PASSES (split-run);

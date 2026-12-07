@@ -155,6 +155,52 @@ pub mod kernels {
         let r: Tile<f32, { [H] }> = io.load();
         io.store(r + s_t * sig.broadcast(shape![H]));
     }
+
+    /// Grouped-MoE m=1 combine in ASCENDING-EXPERT order (the host
+    /// combine's exact accumulation order, replacing the D2H + host
+    /// loop + H2D so the decode step has no per-layer host crossing):
+    /// out[j] = sum over the selected slots ordered by sel_e of
+    /// sel_w[s] * slots[s*h + j]. Expert ids are distinct (top-k
+    /// without replacement), so the r-th smallest is well defined by
+    /// strict-threshold scanning. Grid: h/C programs.
+    #[cutile::entry()]
+    pub fn q4_moe_combine<const C: i32>(
+        out: &mut Tensor<f32, { [C] }>,
+        slots: &Tensor<f32, { [-1] }>,
+        sel_e: &Tensor<i32, { [-1] }>,
+        sel_w: &Tensor<f32, { [-1] }>,
+        n_used: i32,
+        h_blocks: i32,
+    ) {
+        let pid = program_id(0);
+        let ep = sel_e.partition(shape![1]);
+        let wp = sel_w.partition(shape![1]);
+        let sp = slots.partition(shape![C]);
+        let mut acc: Tile<f32, { [C] }> = constant(0.0_f32, shape![C]);
+        let mut prev: i32 = -2147483647; // i32::MIN + 1 (below every id)
+        let mut r: i32 = 0;
+        while r < n_used {
+            let mut best: i32 = 2147483647;
+            let mut best_s: i32 = -1;
+            let mut s: i32 = 0;
+            while s < n_used {
+                let e_t: Tile<i32, { [1] }> = ep.load([s]);
+                let e: i32 = tile_to_scalar(e_t.reshape(shape![]));
+                if e > prev && e < best {
+                    best = e;
+                    best_s = s;
+                }
+                s = s + 1;
+            }
+            let w_t: Tile<f32, { [1] }> = wp.load([best_s]);
+            let w: f32 = tile_to_scalar(w_t.reshape(shape![]));
+            let row: Tile<f32, { [C] }> = sp.load([best_s * h_blocks + pid]);
+            acc = acc + row * broadcast_scalar(w, shape![C]);
+            prev = best;
+            r = r + 1;
+        }
+        out.store(acc);
+    }
 }
 
 fn err(e: impl std::fmt::Display) -> KernelError {
@@ -188,6 +234,25 @@ impl CutileQwen4 {
         if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
             return t.reshape(&[n]).map_err(err);
         }
+        if crate::q4_capture_active() {
+            // capture-legal raw alloc: plain cuMemAlloc (no stream op,
+            // no DeviceOp execution lock). The pooled scratch is
+            // write-before-read within every step, so the uninitialized
+            // memory is fine; the view is non-owning and the pool
+            // retains it (a bounded permanent scratch buffer).
+            let ctx = stream.context();
+            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }
+                .map_err(err)?;
+            let t: Tensor<f32> = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    ptr,
+                    ctx.clone(),
+                    vec![n as i32],
+                    vec![1],
+                )
+            };
+            return Ok(t);
+        }
         Ok(api::zeros::<f32>(&[n])
             .sync_on(stream)
             .map_err(err)?)
@@ -199,6 +264,54 @@ impl CutileQwen4 {
     /// must be copied into a buffer this path owns).
     pub fn out_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Arc<Tensor<f32>>> {
         Ok(Arc::new(self.take_buf(stream, n)?))
+    }
+
+    /// Grouped-MoE m=1 combine on device (ascending-expert order, the
+    /// host combine's exact accumulation order): out [h] =
+    /// sum_{s ordered by sel_e} sel_w[s] * slots[s*h ..]. `slots`
+    /// [n_used*h]; `sel_e`/`sel_w` [n_used]. Returns out (pooled).
+    pub fn moe_combine(
+        &self,
+        stream: &Arc<Stream>,
+        slots: &Arc<Tensor<f32>>,
+        sel_e: &Arc<Tensor<i32>>,
+        sel_w: &Arc<Tensor<f32>>,
+        n_used: usize,
+        h: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        if slots.size() < n_used * h || sel_e.size() < n_used || sel_w.size() < n_used {
+            return Err(KernelError::DimensionMismatch {
+                expected: n_used * h,
+                got: slots.size(),
+            });
+        }
+        // C must divide h (partition blocks are C-wide).
+        let c = if h % 256 == 0 {
+            256
+        } else if h % 128 == 0 {
+            128
+        } else if h % 64 == 0 {
+            64
+        } else {
+            32
+        };
+        let h_blocks = h / c;
+        let out = self.take_buf(stream, h)?;
+        let slots_f: Arc<Tensor<f32>> = slots.reshape(&[n_used * h]).map_err(err)?.into();
+        let (out_p, _, _, _, _, _) = unsafe {
+            kernels::q4_moe_combine(
+                out.partition([c]),
+                slots_f.clone(),
+                sel_e.clone(),
+                sel_w.clone(),
+                n_used as i32,
+                h_blocks as i32,
+            )
+            .generics(vec![c.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        Ok(Arc::new(out_p.unpartition()))
     }
 
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
@@ -393,11 +506,35 @@ impl CutileQwen4 {
     /// Reclaim an Arc-wrapped pooled buffer (no-op when other Arc
     /// holders keep it alive).
     pub fn ret_arc(&self, t: Arc<Tensor<f32>>) {
-        if let Ok(t) = Arc::try_unwrap(t) {
-            self.ret(t);
+        match Arc::try_unwrap(t) {
+            Ok(t) => self.ret(t),
+            Err(t) => {
+                if crate::q4_capture_active() {
+                    let n = t.size();
+                    eprintln!(
+                        "[q4-graph] ret_arc DROP-LOSS: a buffer with live clones (size {n}) freed instead of pooled"
+                    );
+                }
+            }
         }
     }
-}
+
+    
+    /// Push `extra` fresh buffers for EVERY size class currently in the
+    /// pool (the CUDA-graph capture pass holds some buffers the eager
+    /// ret discipline returns -- a mid-capture take miss is a synced
+    /// alloc, which is capture-illegal). Called before begin_capture.
+    pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
+        let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
+        for n in keys {
+            for _ in 0..extra {
+                let t = api::zeros::<f32>(&[n])
+                    .sync_on(stream)
+                    .expect("CutileQwen4::deepen_pool: alloc failed");
+                self.put_buf(n, t);
+            }
+        }
+    }}
 
 // ---------------------------------------------------------------------------
 // Probes (the standing rule: random data vs the CPU reference in
@@ -449,6 +586,143 @@ mod tests {
 
     fn silu(x: f32) -> f32 {
         x / (1.0 + (-x).exp())
+    }
+
+    /// CUDA-graph capture legality probe: the qwen4 elementwise chain
+    /// (hc_norm -> lo_silu -> hc_mix -> hc_combine, with the pool rets
+    /// between launches) must capture and end cleanly (the pool-depth
+    /// discipline: a take miss is a synced alloc, capture-illegal).
+    #[test]
+    fn q4_elementwise_capture_legal() {
+        let (_d, stream) = dev_stream();
+        let (m, h, hc, lr) = (1usize, 256usize, 4usize, 128usize);
+        let n_lo = lr + hc;
+        let q = CutileQwen4::new();
+        let x = up(&stream, &rand_vec(m * hc * h, 91));
+        let w = up(&stream, &rand_vec(hc * h, 92));
+        let src = up(&stream, &rand_vec(m * n_lo, 93));
+        let inj = up(&stream, &rand_vec(m * n_lo, 94));
+        let block = up(&stream, &rand_vec(m * h, 95));
+        let gate = up(&stream, &rand_vec(m * hc * h, 97));
+        let eps = 1e-5f32;
+
+        // eager reference (JIT + pool warm-up)
+        let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+        let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
+        let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
+        q.ret_arc(xn);
+        q.ret_arc(lo);
+        q.ret_arc(mixed);
+
+        // the combine's residual buffer is allocated OUTSIDE the capture
+        let res_buf = api::copy_host_vec_to_device(&Arc::new(rand_vec(m * hc * h, 99)))
+            .sync_on(&stream)
+            .map_err(|e| e.to_string())
+            .unwrap();
+
+        let relaxed = cuda_core::sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
+        unsafe { stream.begin_capture(relaxed) }.expect("begin_capture");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let xn = q.hc_norm(&stream, &x, &w, m, h, hc, eps).unwrap();
+            let lo = q.lo_silu(&stream, &src, m, lr, hc, n_lo).unwrap();
+            let mixed = q.hc_mix(&stream, &xn, &gate, m, h, hc).unwrap();
+            q.ret_arc(xn);
+            q.ret_arc(lo);
+            q.ret_arc(mixed);
+            let _ = q
+                .hc_combine(&stream, res_buf, &block, &inj, m, h, hc, n_lo, lr)
+                .unwrap();
+        }));
+        let ended = matches!(unsafe { stream.end_capture() }, Ok(_));
+        assert!(panicked.is_ok(), "a launch panicked under capture");
+        assert!(ended, "end_capture failed");
+        stream.synchronize().ok();
+    }
+
+    /// The grouped-MoE combine: ascending-expert accumulation order
+    /// (the host loop it replaces), exact per element up to the JIT's
+    /// mul/add-vs-fma ulp class.
+    #[test]
+    fn q4_moe_combine_matches_host_ascending_order() {
+        let (_d, stream) = dev_stream();
+        let (n_used, h) = (8usize, 256usize);
+        let slots = rand_vec(n_used * h, 71);
+        // sel_e: a shuffled distinct-id selection (NOT slot order --
+        // the kernel must sort by id, not accumulate in slot order).
+        let sel_e: Vec<i32> = [5, 0, 7, 2, 6, 1, 4, 3].to_vec();
+        let sel_w = rand_vec(n_used, 72);
+        let mut order: Vec<usize> = (0..n_used).collect();
+        order.sort_by_key(|&s| sel_e[s]);
+        let mut expect = vec![0.0f32; h];
+        for s in order {
+            let w = sel_w[s];
+            for (o, v) in expect.iter_mut().zip(&slots[s * h..(s + 1) * h]) {
+                *o += w * v;
+            }
+        }
+        let q = CutileQwen4::new();
+        let out = q
+            .moe_combine(
+                &stream,
+                &up(&stream, &slots),
+                &api::copy_host_vec_to_device(&Arc::new(sel_e.clone()))
+                    .sync_on(&stream)
+                    .map_err(|e| e.to_string())
+                    .unwrap()
+                    .into(),
+                &up(&stream, &sel_w),
+                n_used,
+                h,
+            )
+            .unwrap();
+        let got = down(&stream, &out);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max <= 1e-5 * h as f32,
+            "moe_combine max diff {max:.3e} (h={h})"
+        );
+        // and a non-multiple-of-256 h (the C fallback)
+        let (n_used, h) = (4usize, 192usize);
+        let slots = rand_vec(n_used * h, 73);
+        let sel_e: Vec<i32> = [3, 1, 0, 2].to_vec();
+        let sel_w = rand_vec(n_used, 74);
+        let mut order: Vec<usize> = (0..n_used).collect();
+        order.sort_by_key(|&s| sel_e[s]);
+        let mut expect = vec![0.0f32; h];
+        for s in order {
+            let w = sel_w[s];
+            for (o, v) in expect.iter_mut().zip(&slots[s * h..(s + 1) * h]) {
+                *o += w * v;
+            }
+        }
+        let out = q
+            .moe_combine(
+                &stream,
+                &up(&stream, &slots),
+                &api::copy_host_vec_to_device(&Arc::new(sel_e.clone()))
+                    .sync_on(&stream)
+                    .map_err(|e| e.to_string())
+                    .unwrap()
+                    .into(),
+                &up(&stream, &sel_w),
+                n_used,
+                h,
+            )
+            .unwrap();
+        let got = down(&stream, &out);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max <= 1e-5 * h as f32,
+            "moe_combine (h=192) max diff {max:.3e}"
+        );
     }
 
     #[test]
