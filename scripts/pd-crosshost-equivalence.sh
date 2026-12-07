@@ -22,8 +22,8 @@ REMOTE_WORKTREE="$HOME/.cache/tempura/gpu-remote/netdisagg-xhost"
 
 cd "$(dirname "$0")/.."
 
-NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152}"
-UCX_LIB="${UCX_LIB:-$HOME/.local/ucx/lib}"
+NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152-ucx123}"
+UCX_LIB="${UCX_LIB:-$HOME/.local/ucx123/lib}"
 export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$UCX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"
 export UCX_TLS="${UCX_TLS:-tcp,self,sm}"
