@@ -261,7 +261,6 @@ pub mod kernels {
     ) {
         let pid = program_id(0);
         let hist: i32 = (kern - 1) * dil;
-        let blocks = blocks;
         let w_part = conv_w.partition(shape![H]);
         let in_part = hist_in.partition(shape![H]);
         let mut acc: Tile<f32, { [H] }> = constant(0.0_f32, shape![H]);
