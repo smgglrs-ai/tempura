@@ -9593,18 +9593,44 @@ bit-exact-gated; the full r16 battery is green.)**
   an UNCONSUMED slot interleaves with the previous occupant's bytes
   at the parse — realistic mid-Write death for a lagging consumer,
   now tolerated by the test's router-equivalent reassembly);
-  server nixl 88/88; engine nixl-vram (CUDA prefixes); run-verus
-  GREEN; `pd-network-equivalence.sh`, `pd-network-multiflush.sh`,
-  `pd-server-equivalence.sh` PASS; the NEW `scripts/pd-reconnect.sh`
-  PASS — real kill -9 of the prefill-role server between requests
-  AND mid-request (a 2 s offset into a long-prompt handoff; the
-  script notes when the ship out-ran the offset), decode role up
-  throughout, recovery completions text-identical to the monolithic
-  server, outage requests fail cleanly, 3 concurrent clients after
-  recovery; pd-quality both models (see the run summary in the
-  commit); Kani on fishtank only (the rule): the two new epoch/
-  ack-word harnesses VERIFICATION SUCCESSFUL alongside the five
-  r15zc codec/sizing harnesses.
+  server nixl 88/88; engine nixl-vram GREEN (CUDA prefixes, unit +
+  real ignored); run-verus GREEN **1410 verified / 0 errors** (1407 +
+  the three ack-word proofs; the first run caught the
+  epoch-dominance proof needing `applied <= 2^32` as a REQUIRES, not
+  a recommends — fixed); Kani ON FISHTANK ONLY (the rule): the two
+  new epoch/ack-word harnesses + the five r15zc codec/sizing
+  harnesses ALL VERIFICATION SUCCESSFUL (7/7; two cfg(kani)-only
+  compile fixes on the way — a u32/u64 compare and chained
+  comparison asserts, invisible to normal builds); 
+  `pd-network-equivalence.sh` and `pd-network-multiflush.sh` PASS;
+  `pd-server-equivalence.sh` PASS after a GATE FIX (see (6));
+  the NEW `scripts/pd-reconnect.sh` PASS — real kill -9 of the
+  prefill-role server between requests AND mid-request (the kill
+  landed mid-handoff: the request failed cleanly with the decode
+  role's error body, then recovery), decode role up throughout,
+  recovery completions text-identical to the monolithic server,
+  outage requests fail cleanly, 3 concurrent clients after recovery;
+  pd-quality gemma-3-1b 16 chunks — mono nll 14548.260667 (bits
+  40cc6a215d8c1ec1), ALL FOUR arms BIT-EXACT, 0 NaN; pd-quality
+  qwen3-0.6B 8 chunks — mono nll 6270.444003 (bits 40b87e71aa2b214d),
+  all four arms BIT-EXACT, 0 NaN — both EXACTLY the merged-tip
+  anchors.
+- **(6) FOUND ON THE WAY — a pre-existing gate failure at the base
+  (not this round's code): the pd-server-equivalence CHAT-STREAM arm
+  compared the PD stream's concatenated content against the
+  MONOLITHIC NON-STREAM content — a cross-shape comparison that
+  diverges on the trailing newline before `<end_of_turn>` (verified
+  side by side: BOTH servers' streams emit "Paris" then "\n"; both
+  non-streams yield "Paris"). It began failing with the 378901f sync
+  of main's qwen4-chat round and reproduces IDENTICALLY on the
+  orchestrator's pristine 1eaff53 gate logs (pd-zc-merge3/4) — the
+  reconnect battery caught it because the r15zc battery predated the
+  sync. The gate now fetches the monolithic chat STREAM and compares
+  like for like; all arms PASS at this round's tip. (Also noted: the
+  378901f merge base alone does not compile the server `nixl`
+  feature — a `ChunkDelta` initializer missed the
+  `reasoning_content` field; fixed by the orchestrator's 1eaff53,
+  which this branch is rebased onto.)
 - **(6) OPEN after this round:** multi-SENDER (still one LIVE sender
   per receiver per epoch — the grant is per-resolution, so a second
   concurrent sender would invalidate the first's epoch; per-sender
