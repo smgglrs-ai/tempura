@@ -1,8 +1,8 @@
 diff --git a/cuda-core/src/allocation.rs b/cuda-core/src/allocation.rs
-index 11358744f..ab7e2b8a5 100644
+index 11358744f..08142b897 100644
 --- a/cuda-core/src/allocation.rs
 +++ b/cuda-core/src/allocation.rs
-@@ -105,22 +105,40 @@ impl Drop for Allocation {
+@@ -105,22 +105,52 @@ impl Drop for Allocation {
          // All safe users hold an independent access lease until completion.
          // Driver teardown is retired on a worker, never on the dropping thread.
          crate::completion::defer(move || {
@@ -29,10 +29,22 @@ index 11358744f..ab7e2b8a5 100644
 +            // background retire poisons the context's sticky error state
 +            // and kills every later launch. Retry through the capture
 +            // window instead (captures are short).
++            //
++            // tempura local patch (2026-12-07, pending upstream): the retry
++            // alone is NOT sufficient -- a free entering the driver while
++            // cuStreamEndCapture is tearing down the per-stream capture
++            // state on another thread crashes inside libcuda (NULL/garbage
++            // internal deref on this thread; RELAXED capture mode skips the
++            // driver's cross-thread checks). Hold the capture gate across
++            // each free attempt so no free can be in the driver
++            // concurrently with a capture begin/end. Frees landing while a
++            // capture is ACTIVE still fail cleanly with
++            // CUDA_ERROR_INVALID_VALUE and retry below.
 +            let mut tries = 0u32;
 +            loop {
 +                let r = (|| -> Result<(), DriverError> {
 +                    context.bind_to_thread()?;
++                    let _gate = crate::runtime::capture_gate();
 +                    if let Some(stream) = &allocation_stream {
 +                        // SAFETY: the allocation is no longer accessed and the
 +                        // retained stream is the one on which its allocation
@@ -60,7 +72,7 @@ index 11358744f..ab7e2b8a5 100644
          });
      }
 diff --git a/cuda-core/src/runtime.rs b/cuda-core/src/runtime.rs
-index 07200048c..2981b2f8e 100644
+index 07200048c..f4ee9a704 100644
 --- a/cuda-core/src/runtime.rs
 +++ b/cuda-core/src/runtime.rs
 @@ -289,13 +289,34 @@ impl Context {
@@ -104,3 +116,73 @@ index 07200048c..2981b2f8e 100644
      }
  
      /// Blocks until all work on this device's context is complete.
+@@ -599,6 +620,23 @@ fn stream_pool() -> &'static std::sync::Mutex<std::collections::HashMap<usize, V
+     POOL.get_or_init(Default::default)
+ }
+ 
++/// Serializes stream-capture begin/end against completion-bound retirement
++/// (deferred `cuMemFreeAsync`/`cuMemFree`/handle destroys on the background
++/// thread). A stream-ordered free entering the driver while
++/// `cuStreamEndCapture` is tearing down the per-stream capture state crashes
++/// inside libcuda (NULL/garbage internal deref, SEGV at libcuda+0x4ab6b8 et
++/// al.); RELAXED capture mode skips the driver's own cross-thread safety
++/// checks, so the host must provide the exclusion. Held only across single
++/// driver calls, never across a whole capture: frees that land while a
++/// capture is ACTIVE still fail cleanly with CUDA_ERROR_INVALID_VALUE and
++/// are retried by the capture-tolerance paths.
++pub(crate) fn capture_gate() -> std::sync::MutexGuard<'static, ()> {
++    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
++    LOCK.get_or_init(|| std::sync::Mutex::new(()))
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
+ /// Serializes destructive driver teardown (stream destroy, module unload,
+ /// context release). Concurrent teardown racing other threads' driver calls
+ /// segfaults inside libcuda (observed: cuStreamDestroy_v2 during parallel
+@@ -690,6 +728,10 @@ impl Drop for Event {
+     fn drop(&mut self) {
+         self.context.record_err(self.context.bind_to_thread());
+         // Safety: owned handle; the driver defers destruction while in use.
++        // tempura local patch (2026-12-07): gate the destroy -- this Drop
++        // runs on the retirement thread and must not enter the driver while
++        // a capture teardown is mutating per-stream state (see capture_gate).
++        let _gate = capture_gate();
+         let _ = unsafe { crate::cudarc_shim::event::destroy(self.cu_event) };
+     }
+ }
+@@ -752,6 +794,11 @@ impl Drop for RetiredStream {
+                 std::mem::forget(self.context.clone());
+                 return;
+             }
++            // tempura local patch (2026-12-07): also take the capture gate --
++            // this destroy runs on the retirement thread and must not enter
++            // the driver mid-capture-teardown (same class as the deferred
++            // frees; see capture_gate).
++            let _gate = capture_gate();
+             self.context
+                 .record_err(unsafe { stream::destroy(self.handle as cuda_bindings::CUstream) });
+         }
+@@ -973,6 +1020,10 @@ impl Stream {
+         &self,
+         mode: cuda_bindings::CUstreamCaptureMode,
+     ) -> Result<(), DriverError> {
++        // tempura local patch (2026-12-07): hold the capture gate across the
++        // driver call so a retirement-thread free cannot enter the driver
++        // while the capture state is being installed (see capture_gate).
++        let _gate = capture_gate();
+         stream::begin_capture(self.cu_stream, mode)
+     }
+ 
+@@ -981,6 +1032,11 @@ impl Stream {
+     /// # Safety
+     /// The caller must ensure `begin_capture` was previously called on this stream.
+     pub unsafe fn end_capture(&self) -> Result<cuda_bindings::CUgraph, DriverError> {
++        // tempura local patch (2026-12-07): the end-of-capture teardown is
++        // the crash window -- a cuMemFreeAsync from the retirement thread
++        // landing mid-teardown dereferences half-dismantled per-stream
++        // capture state (SEGV inside libcuda, reproduced standalone).
++        let _gate = capture_gate();
+         stream::end_capture(self.cu_stream)
+     }
+ }

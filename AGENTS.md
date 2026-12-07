@@ -811,7 +811,16 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   error state when its deferred frees land mid-capture — a LOCAL
   cuda-oxide patch (scripts/cuda-oxide-capture-tolerance.patch,
   pending upstream) makes bind/free retry through the capture
-  window; (c) the f32 m=1 route is the coalesced GEMV into a pooled
+  window. 2026-12-07 (branch crashhunt-capture-race): the SAME
+  subsystem held a worse bug — the deferred cuMemFreeAsync racing
+  end_capture's teardown SEGFAULTS inside libcuda (the silent
+  server crash, root-caused + reproduced standalone; the v1 retry
+  made it MORE likely). The patch is now v2: a process-wide capture
+  gate serializes begin/end_capture against the retirement frees.
+  Reproducer scripts/free-capture-race-repro.rs, upstream writeup
+  scripts/cuda-oxide-capture-race-upstream.md — APPLY v2 to the
+  cuda-oxide checkout before building ANY graph path;
+  (c) the f32 m=1 route is the coalesced GEMV into a pooled
   out_buf (the tiled GEMM's zeros+sync_on lock is capture-illegal);
   (d) the stage-B wrong-pool ret class round two (k/q_idx/v drained
   rs.q) + capture-legal raw-cuMemAlloc pool misses + SILU_B-

@@ -1,4 +1,97 @@
-**STATUS 2026-12-07b (branch `benchsplit`: THE BENCHMARK SPLIT — the
+**STATUS 2026-12-07c (branch `crashhunt-capture-race`: THE SILENT
+SERVER CRASH ROOT-CAUSED AND FIXED — cuda-oxide's deferred
+cuMemFreeAsync racing stream-capture teardown segfaults inside
+libcuda; local patch v2 adds the capture gate. Standalone reproducer
+(dies in seconds pre-fix), 10/10 clean loops post-fix, the crashing
+test batteries loop clean, full suites green.)**
+
+- **(1) THE CRASH**: the 2026-12-06 23:04:34 silent server death
+  (tempura-engine faulting at 0x100000558 the same second as
+  cuda-resource-r at 0x10000052c) plus the 17:22-18:34 + 00:12
+  retirement-thread segfault series. All cores show the retirement
+  thread inside cuMemFreeAsync called from cuda-core
+  Allocation::drop's deferred cleanup; the application thread sits
+  in cuStreamSynchronize after end_capture (forward_qwen4_res_graph
+  or the kernels test q4_elementwise_capture_legal).
+- **(2) ROOT CAUSE (proven)**: every Allocation drop retires on the
+  background thread with cuMemFreeAsync(ptr, stream) on the
+  allocation's ORIGINAL stream — the same stream used for CUDA graph
+  capture. A free entering the driver while cuStreamEndCapture tears
+  down the per-stream capture state walks HALF-DISMANTLED driver
+  internals → SIGSEGV. RELAXED capture mode skips the driver's
+  cross-thread checks, so nothing rejects the call. Faulting
+  instructions vary by timing (state read mid-mutation):
+  libcuda+0x4ab6b8 `mov 0x120(%rax),%rdi` rax=0 (the journal's
+  "segfault at 120"); libcuda+0x18a7a56 `mov 0x520(%r15),%rax; mov
+  (%rax,%rdx,4),%r12d` rax=1 (garbage table base). The 0x10000052c/
+  0x100000558 pair = two field-offset reads of the same freed
+  libcuda-internal structure by the two threads in the same second.
+  The crashing frees were verified legitimate (valid device ptr,
+  valid stream, live Arc<Context>) — the freed object is
+  driver-internal capture state. The v1 capture-tolerance RETRY
+  made the crash MORE likely: the retirement thread hammers
+  free_async every 2ms through the whole capture, guaranteeing it is
+  inside the driver the moment end_capture lands (why the post-patch
+  crash was 1-in-3-sessions).
+- **(3) REPRODUCER** (scripts/free-capture-race-repro.rs, a 45-line
+  cuda-core example, NO tempura code): allocate 128 stream-ordered
+  buffers, drop them (retirement backlog), then loop
+  begin_capture(RELAXED)/end_capture 64x without syncing. Pre-fix:
+  SIGSEGV within seconds-to-minutes, identical signature (retirement
+  thread, cuMemFreeAsync, libcuda+0x4ab6b8). The tempura-side
+  repro: `tempura_kernels ... cutile_qwen4` filter — crashed on the
+  FIRST run pre-fix.
+- **(4) THE FIX (cuda-oxide local patch v2 —
+  scripts/cuda-oxide-capture-tolerance.patch, apply to the checkout
+  before building ANY graph path)**: a process-wide capture_gate()
+  mutex — begin_capture/end_capture hold it across their driver
+  calls; the deferred free holds it across each free_async/free_sync
+  attempt; Event::drop's and RetiredStream's retirement-thread
+  destroys hold it too. Held only across SINGLE driver calls (never
+  a whole capture), so frees landing while a capture is ACTIVE still
+  fail cleanly with CUDA_ERROR_INVALID_VALUE and retry (v1 behavior
+  retained). No nesting (no gated call takes the gate again);
+  deadlock-free by construction. Upstream-issue writeup:
+  scripts/cuda-oxide-capture-race-upstream.md (reproducer, stack
+  traces, the race explanation — for filing at NVlabs/cuda-oxide).
+- **(5) GATES (fishtank, the qwen4-graph tree 79010e9 + patched
+  cuda-core)**: reproducer pre-fix SIGSEGV in seconds (both the
+  standalone example AND the tempura cutile_qwen4 filter on run 1);
+  post-fix 10/10 x 120s standalone runs clean (~15-30k rounds each
+  of 128 frees + 64 captures) + 10/10 cutile_qwen4 filter runs rc=0;
+  full suites kernels 644/644 x2 + engine 327/327 x2 rc=0 (the
+  engine suite is the 17:22-18:34 crash series' battery); qwen4
+  35B ppl gate 4x8-chunk: nll 1.9781/2.1868/1.5115/1.5818 ->
+  ppl 6.138 = **1.0145x llama 6.0506** (the round's recorded
+  result exactly; arms 1+2 bit-identical to the recorded values,
+  arms 3+4 off by 6-7e-4 nll — the near-tie token class, pool
+  state at capture differs with free timing), 0 NaN all arms;
+  the round's PINNING gate: 2-chunk graph-ON vs
+  TEMPURA_NO_Q4_GRAPH=1 nll 1.5992 / ppl 4.9491 EXACTLY EQUAL;
+  graph-path server bench: pp128 72.8 / pp512 104.3 tok/s (round:
+  77.3/104.9 — the load-variance class the round itself
+  recorded), the decode graph captures (12 segments, 1 attempt)
+  and replays with coherent generation, tg via the raw-prompt arm
+  37.7-38.2 tok/s INCLUDING prefill+HTTP in the denominator (the
+  bench tool's chat-arm tg prints "no tokens generated" — it
+  counts only delta.content, which the qwen4 chat round's
+  think-block filter routes to reasoning_content; a TOOL
+  interaction on this tree, not a regression — the ITL class
+  matches the round's 47.9); sanitizer-gate memcheck 3/3 PASS
+  (q4k/q6k/decode-ops, 0 errors — the racecheck/initcheck arms
+  timed out at 1h; no PTX/kernel code changed, the standing
+  2026-12-04 FULL PASS covers them). NOTE: the bare reproducer
+  OOMs after ~20-30k rounds WITHOUT the 10ms per-round drain
+  sleep — the retirement backlog grows when frees retry through
+  back-to-back capture windows (the v1 retry's honest cost,
+  allocation-rate dependent, NOT a leak: the queue drains when
+  captures pause).
+- **(6) OPEN**: (a) file the upstream issue (the writeup is ready);
+  (b) the v1+v2 patch is UNPUSHED upstream work — every host builds
+  cuda-oxide from the local checkout, re-apply after any checkout
+  reset; (c) the engine's quiesce_retirement_before_capture (5ms
+  sleep) is now belt-and-suspenders — harmless, left alone.
+
 engine x device matrix redesign for bench-perplexity. Arms write
 structured records, a gate runner joins them FAILING CLOSED; the
 parallel-scheduling assumption honestly measured and corrected.
