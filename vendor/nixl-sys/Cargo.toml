@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Vendored from ai-dynamo/nixl @ bf36ea0e9af82b44ff03bd955e4d040f06afeea6
+# Vendored from ai-dynamo/nixl @ e72c52c7 (tag v1.5.2)
 # (src/bindings/rust). De-workspaced for tempura; source files are unmodified.
+# Prior pin: bf36ea0e (nixl 1.3-era).
 # Real linking: set NIXL_PREFIX to an install prefix containing lib64/libnixl.so
 # (headers under include/). stub-api: compiles without NIXL present and resolves
 # the C API via dlopen at runtime (LD_LIBRARY_PATH must expose libnixl_capi.so).
