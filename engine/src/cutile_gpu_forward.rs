@@ -27043,9 +27043,21 @@ impl CutileGpuModel {
             assert_eq!(st.len(), g.state_n, "q4 GDN state layout mismatch");
             sd.state.push(Some(upl(st)));
             let cs = dns.conv_state(g.dn_idx);
-            assert_eq!(cs.len(), g.hist_n, "q4 GDN conv history layout mismatch");
-            let h0 = upl(cs);
-            let h1 = upl(cs);
+            // an EMPTY conv history = a fresh session (the host path
+            // grows it lazily on its first GDN sublayer; the host conv
+            // treats missing history as zero contribution). The device
+            // prefill arm can run before any host GDN sublayer ever did.
+            let (h0, h1) = if cs.is_empty() {
+                let z = || {
+                    api::zeros::<f32>(&[g.hist_n])
+                        .sync_on(stream)
+                        .expect("q4_sync_session_gdn: zero hist alloc failed")
+                };
+                (z(), z())
+            } else {
+                assert_eq!(cs.len(), g.hist_n, "q4 GDN conv history layout mismatch");
+                (upl(cs), upl(cs))
+            };
             sd.hist.push([Some(h0), Some(h1)]);
             sd.hist_cur.push(0);
         }
@@ -27083,7 +27095,16 @@ impl CutileGpuModel {
             sd.hist[gi][cur] = Some(
                 Arc::try_unwrap(hist_arc).expect("q4_flush_session_gdn: hist reclaim"),
             );
-            dns.conv_state_mut(g.dn_idx).copy_from_slice(&host);
+            // a fresh session's conv state is EMPTY (grown lazily by the
+            // host path): grow it to the device layout before the copy
+            // (the device prefill arm can be the first ever to touch it)
+            {
+                let cs = dns.conv_state_mut(g.dn_idx);
+                if cs.len() != host.len() {
+                    cs.resize(host.len(), 0.0);
+                }
+                cs.copy_from_slice(&host);
+            }
         }
         session.q4_gdn_dev_stale = true;
     }
