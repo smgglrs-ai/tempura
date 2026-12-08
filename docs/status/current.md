@@ -1,3 +1,95 @@
+**STATUS 2026-12-08b (branch `mlasite`: THE MLA DECODE-GRAPH
+LaunchSite HAZARD — DIAGNOSED LATENT, SITED GEMVs PORTED, tok/s
+UNCHANGED (the honest outcome). The qwen4-graph round flagged the
+cutile `LaunchSite` single-resolution hazard as "LATENT for the MLA
+decode graph — re-validate before relying on it". This round
+instrumented it on DeepSeek-V2-Lite, ported the per-k_pad sited GEMVs
+to the three remaining shared f32 m=1 sites, and measured.)**
+
+- **(1) THE VERDICT — LATENT, NOT LIVE (MLA); NOT LIVE (hybrid)**.
+  `TEMPURA_GEMV_SITE_TRACE=1` (new, kernels/src/cutile_matmul.rs: one
+  line per coalesced-GEMV launch — site, n, k_pad, cumulative
+  `cutile::tile_kernel::jit_compile_count()`) on a V2-Lite
+  bench-real-model session, shared-route arm (`TEMPURA_NO_SITED_GEMV=1`):
+  - The eager MLA decode step runs 54 f32 GEMVs (2/layer: router
+    n=64 k_pad=2048, one n=2048 k_pad=16384) that ALTERNATE k_pad per
+    layer — a 100% probe-miss rate at `forward_gemv_coalesced_d2d`'s
+    single shared call site (every call is a shape change). Per
+    session: 162 eager launches (the graph's 3-step warm-up × 54) + 54
+    through the CAPTURE site (`mla_gemm_graph` →
+    `forward_gemv_coalesced_into_sited`'s predecessor, one shared
+    slot). Steady-state decode produces ZERO probe traffic — the
+    replayed graph never re-enters the Rust launch path.
+  - RECOMPILES: 6 total (jit 39→45), all during the first warm-up
+    pass; FROZEN at 45 thereafter. Every steady-state miss is an L1
+    global-cache HIT (the cache is keyed by kernel+generics and is
+    shared across sites, so the eager warm-up pre-warms the capture
+    site's shapes). The qwen4-class capture failure (a COLD miss
+    recompiling mid-capture → cuCtxSetCurrent DriverError 1 → sticky
+    context death) therefore CANNOT fire today — but only because the
+    3-step eager warm-up structurally guarantees warmth; nothing
+    enforces it (a capture attempted before an eager step compiled a
+    shape, or after an L1 epoch invalidation, would hit it).
+  - HYBRID (Bonsai 4B, traced): NOT LIVE and structurally benign —
+    every f32 GEMV (GDN smalls n=32, the tied f32 lm_head n=248320,
+    GDN projections) runs at the UNIFORM k_pad=4096, so no generics
+    ever alternate at a shared site. KEY MECHANISM LEARNED: tensor
+    EXTENTS (n) never reach the LaunchSite probe — `DivHint` clamps
+    divisibility at 16 and `TileFunctionKey` deliberately omits
+    extents — so n=32 vs n=248320 at one shared site (`gemm_d2d_slot`)
+    are probe HITS. Only k_pad (a GENERIC) alternation causes misses.
+    jit frozen at 71 after warm-up. (A future f32-attention hybrid —
+    qwen35-family f16/f32 weights, q/k/v at h_pad vs o at q_pad —
+    WOULD alternate k_pads; the `gemm_f32_m1_named` port below covers
+    it prophylactically.)
+- **(2) WHAT LANDED** (the qwen4-graph sited-GEMV template ported to
+  the three remaining shared f32 m=1 sites; same kernel, same
+  generics → bit-identical launches; single bisect
+  `TEMPURA_NO_SITED_GEMV=1` reverts all three):
+  - `mla_gemm_graph` f32 arm → `CutileMatMul::gemv_coalesced_into_sited`
+    (the MLA decode graph's CAPTURE site — kills the mid-capture
+    recompile exposure).
+  - `gemm_f32_m1_named` (the hybrid graph's capture site) → sited.
+  - `g4_gemm_ple` eager f32 arm → new
+    `CutileMatMul::gemv_coalesced_sited_alloc` (the allocating twin of
+    the sited route: fresh out + stream sync, the
+    `forward_gemv_coalesced_d2d` contract; the eager warm-up steps
+    stop paying 54 L1-lookups each).
+  - Untouched deliberately: `gemm_d2d_slot`/`submit_gemm_d2d_slot`
+    (the standard-family m=1/m≥2 graph sites — traced benign:
+    uniform k_pad per model, extents invisible to the probe).
+- **(3) MEASURED (fishtank, RTX 5090, /data/models)**:
+  - tok/s: decode 159 → 159 (ITL 6.27 → 6.34 ms), prefill 615 → 611 —
+    UNCHANGED, the honest latent verdict (steady-state decode is pure
+    graph replays; the fix buys capture ROBUSTNESS + warm-up/eager
+    efficiency, not tok/s). Eager arm (`TEMPURA_NO_MLA_GRAPH=1`)
+    108 tok/s, unchanged class.
+  - BIT-IDENTITY: logits fingerprints EXACT on every arm (probe
+    329517464537448, prefill 323385572487977, det=OK) — sited ==
+    shared == eager.
+  - PPL GATE (V2-Lite 8-chunk wikitext-2, n_ctx 512): GPU nll
+    4053.361632, ppl 7.293197 = **1.0002x llama.cpp (7.2916) — the
+    standing recorded value EXACTLY**; GPU/CPU 0.9982; 0 NaN; all
+    three arms (sited / NO_SITED / NO_MLA_GRAPH) identical.
+  - Engine cutile tests: **334/334**. Bonsai 4B 2-chunk GPU ppl
+    16.6974, 0 NaN, bit-identical sited vs shared (the hybrid path is
+    untouched by the diff — the trace proves the changed sites never
+    fire on Bonsai).
+  - Compile counts (the fix's effect): all 216 f32-GEMV launches per
+    session now route through per-k_pad sites; jit count IDENTICAL
+    (45) — the fix changes probe traffic, not compilations (there
+    were none left to save on this model; the qwen4 35B case was the
+    live-thrash one).
+- **(4) FOLLOW-UPS RECORDED**: (a) the eager-arm
+  `TEMPURA_NO_MLA_GRAPH=1` bench-perplexity process HUNG AT EXIT
+  after writing its report (held 12.6 GB VRAM until killed; the graph
+  arms exit cleanly) — pre-existing on main, worth a look next time
+  the eager MLA path is touched; (b) the m≥2 MLA/prefill GEMM path
+  and `gemm_d2d_slot`'s f32 arm stay shared-site (benign today,
+  uniform k_pad); (c) an L1-epoch invalidation between warm-up and
+  capture remains the one theoretical cold-miss path — the sited
+  ports close it for the f32 GEMV sites.
+
 **STATUS 2026-12-08 (branch `warmup`: FIRST-REQUEST JIT WARM-UP CLOSED —
 the family forward warm-up + the cutile disk cache. HEADLINE FINDING:
 the recorded "~44 s first-request JIT" NO LONGER REPRODUCES on current

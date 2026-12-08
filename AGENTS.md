@@ -1021,7 +1021,17 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       rotate two fixed cells (the eager reclaim cannot reuse a buffer
       that is still an input to the recorded add); non-SILU_B-divisible
       SiLU widths stage through pre-zeroed pad buffers (the eager path
-      host-pads via D2H/H2D).  Eligibility = the DEFAULT arm only
+      host-pads via D2H/H2D).  2026-12-08b (branch mlasite): the f32
+      m=1 GEMV sites are PER-K_PAD SITED (`gemv_coalesced_into_sited`
+      — mla_gemm_graph's capture arm, gemm_f32_m1_named (hybrid), and
+      the eager g4_gemm_ple route via gemv_coalesced_sited_alloc;
+      TEMPURA_NO_SITED_GEMV=1 bisects): the shared sites alternated
+      k_pad 2048/16384 per layer on V2-Lite (54 probe misses per eager
+      step; diagnosed LATENT — steady-state decode replays the graph,
+      and every capture-time miss was an L1-warm hit, jit frozen at 45;
+      extents like n NEVER reach the LaunchSite probe — DivHint clamps
+      at 16 — so only k_pad (a generic) alternation matters).  tok/s
+      unchanged 159, ppl gate held 1.0002x.  Eligibility = the DEFAULT arm only
       (every bisect env opts the graph off); TEMPURA_NO_MLA_GRAPH=1
       bisects the whole graph; any eager forward_mla (prefill)
       invalidates the cache (re-capture once per prefill chunk).
