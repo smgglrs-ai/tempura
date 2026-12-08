@@ -15724,7 +15724,11 @@ mod tests {
         }
 
         // Per-expert bisect arm FIRST (the reference before the grouped
-        // arm touches any persistent state).
+        // arm touches any persistent state). The FULL m>1 device arm
+        // (stage-4 round 4) is OFF for this test -- it would otherwise
+        // take the layers before the grouped-bridge arm (its own gate
+        // is test_qwen4_moe_prefill_full_gpu_matches_grouped).
+        gpu.set_qwen4_moe_prefill_off(true);
         gpu.set_qwen4_moe_grouped(false);
         let mut s_p = InferenceSession::new(&cfg, TraceLevel::Off, 1);
         let per_logits = wrapper.forward(&mut s_p, &prompt);
