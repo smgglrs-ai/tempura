@@ -131,7 +131,9 @@ fn main() {
     let mut ctx = RingCtx::default();
 
     if mode == "putbw" {
-        if args.rank == 0 {
+        if args.rest.iter().any(|s| s == "--bidi") {
+            wire.putbw_bidi(args.iters).expect("putbw bidi");
+        } else if args.rank == 0 {
             wire.putbw_sender(args.iters).expect("putbw sender");
         } else {
             wire.putbw_receiver().expect("putbw receiver");

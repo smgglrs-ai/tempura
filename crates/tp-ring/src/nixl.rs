@@ -585,6 +585,8 @@ impl RingWire for NixlWire {
 /// measures the raw nixl/UCX put path the ring rides on — single-stream
 /// vs pipelined is controlled by `iters` in flight (all posted before any
 /// completion wait, so `iters` > 1 IS concurrency).
+/// The `--bidi` rest-arg makes BOTH ranks send simultaneously (the ring's
+/// traffic shape: every rank sends and receives over the same ep pair).
 impl NixlWire {
     pub fn putbw_sender(&mut self, iters: usize) -> Result<(), RingError> {
         let bytes = self.data.v.len() * 4;
@@ -638,6 +640,80 @@ impl NixlWire {
             dt,
             total / dt / 1e9,
             total / posted.as_secs_f64() / 1e9,
+        );
+        Ok(())
+    }
+
+    /// Bidirectional variant: BOTH ranks send `iters` whole-buffer writes to
+    /// their successor while also receiving — the ring's exact traffic
+    /// shape (every ep carries both directions). Bandwidth only: the
+    /// buffers are simultaneously source and destination, so no pattern
+    /// verification.
+    pub fn putbw_bidi(&mut self, iters: usize) -> Result<(), RingError> {
+        let bytes = self.data.v.len() * 4;
+        for i in 0..self.data.v.len() {
+            self.data.v[i] = crate::schedule::prng_f32(0xBEEF, self.rank, i);
+        }
+        let mut reqs = VecDeque::new();
+        let t0 = std::time::Instant::now();
+        for k in 0..iters {
+            let local = Self::dlist(self.data.addr(), bytes)?;
+            let remote = Self::dlist(self.succ.data_addr, bytes)?;
+            let mut args = OptArgs::new().map_err(|e| RingError(format!("optargs: {e:?}")))?;
+            if k + 1 == iters {
+                args.set_has_notification(true)
+                    .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
+                args.set_notification_message(&b"R#PUTBW_DONE"[..])
+                    .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
+            }
+            let req = self
+                .agent
+                .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
+                .map_err(|e| RingError(format!("putbw create: {e:?}")))?;
+            self.agent
+                .post_xfer_req(&req, None)
+                .map_err(|e| RingError(format!("putbw post: {e:?}")))?;
+            reqs.push_back(req);
+        }
+        let mut notif_done = false;
+        while !reqs.is_empty() || !notif_done {
+            let mut i = 0;
+            while i < reqs.len() {
+                let st = self
+                    .agent
+                    .get_xfer_status(&reqs[i])
+                    .map_err(|e| RingError(format!("putbw status: {e:?}")))?;
+                if st == XferStatus::Success {
+                    reqs.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if !notif_done {
+                self.agent
+                    .get_notifications(&mut self.notifs, None)
+                    .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+                let drained = self
+                    .notifs
+                    .take_notifs()
+                    .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+                for (_a, msgs) in drained {
+                    for m in msgs {
+                        if m.contains("PUTBW_DONE") {
+                            notif_done = true;
+                        }
+                    }
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let total = (bytes as u64 * iters as u64) as f64;
+        println!(
+            "PUTBW_BIDI rank={} bytes={bytes} iters={iters} total_s={:.6} gb_s={:.3}",
+            self.rank,
+            dt,
+            total / dt / 1e9,
         );
         Ok(())
     }
