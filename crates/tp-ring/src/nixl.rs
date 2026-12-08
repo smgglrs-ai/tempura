@@ -87,6 +87,13 @@ pub struct NixlWire {
     arrivals: VecDeque<u64>,
 }
 
+/// SAFETY: the wire is owned by ONE thread at a time (the RingAllReduce
+/// bridge serializes every collective behind its Mutex; the multi-process
+/// gate/bench binaries are single-threaded). The NotificationMap's raw
+/// NonNull is never touched concurrently. This mirrors the p24 NIXL
+/// backend's Send discipline for the same vendored bindings.
+unsafe impl Send for NixlWire {}
+
 impl NixlWire {
     /// Build the agent + UCX backend, allocate + register the buffers, run
     /// the bootstrap against `coord` (`host:port`), load the successor's and
