@@ -115,7 +115,10 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   - `ggml/` (~50k lines): direct Rust translation of llama.cpp's CPU backend,
     file-by-file with C source line references (`ops_llama*.rs` ↔ ops.cpp,
     `repack_llama*.rs` ↔ repack.cpp, `sgemm_llama*.rs` ↔ llamafile tinyBLAS,
-    `cpu_llama*.rs` ↔ ggml threadpool, `flash_attn_llama.rs`, `iq_tables.rs`).
+    `cpu_llama*.rs` ↔ ggml threadpool, `flash_attn_llama.rs`, `iq_tables.rs`;
+    `quants_llama.rs` ↔ arch/x86/quants.c (AVX2), `quants_llama_neon.rs` ↔
+    arch/arm/quants.c (aarch64 NEON+dotprod, runtime-detected; replaces the
+    generic-scalar aliases one kernel at a time — q4_K/q6_K/q4_0/q8_0 done)).
     All ggml quant formats incl. IQ* importance-matrix quants.
   - `tl2.rs` (~3.2k lines): bitnet.cpp TL2 LUT-GEMM translation (ternary
     triplets, AVX2 shuffle lookup, i16 accumulation); I2S packing in

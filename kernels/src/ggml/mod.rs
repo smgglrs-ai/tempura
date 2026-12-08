@@ -25,6 +25,8 @@ pub mod ops_llama_simd;
 pub mod quantize;
 pub mod cpu_impl_llama;
 pub mod quants_llama;
+#[cfg(target_arch = "aarch64")]
+pub mod quants_llama_neon;
 pub mod quants_llama_avx;
 pub mod quants_llama_avx512;
 pub mod quants_llama_generic;
