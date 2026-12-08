@@ -126,6 +126,14 @@ pub trait RingWire {
         ehi: usize,
         slot: usize,
     ) -> Result<(), RingError>;
+    /// COPY stage `slot` into `data[elo..ehi)` (allgather arrival — the
+    /// copy-fold twin of `reduce_stage_into_data`).
+    fn copy_stage_into_data(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        slot: usize,
+    ) -> Result<(), RingError>;
     /// Fill my data buffer with `f(rank, idx)`.
     fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError>;
     /// Write `src` into my data buffer at element offset `lo` WITHOUT
@@ -441,14 +449,29 @@ pub fn run_allreduce(
 
 /// Run one ALLGATHER on the wire's data buffer (round 25): each rank's
 /// contribution is its OWN chunk (`chunk_range(elems, rank, world)`,
-/// pre-placed by the caller via `fill_input`/`copy_in`-at-chunk); on return
-/// every rank's buffer holds ALL ranks' contributions in chunk order.
-/// Pure movement — no reduction, no stage slots, no acks (each (chunk,
-/// step) range is written exactly once per link, so there is no hazard and
-/// nothing to backpressure). Tags continue monotonically from `ctx`, and
-/// the persistent reorder buffer handles future tags exactly as in
-/// [`run_allreduce`], so one wire can serve any interleaving of allreduce
-/// and allgather collectives (the TP forward's shape mix).
+/// pre-placed by the caller via `write_data_at`); on return every rank's
+/// buffer holds ALL ranks' contributions in chunk order. Pure movement —
+/// no reduction — so the result is a bit-exact COPY-GATHER.
+///
+/// ## WHY STAGE SLOTS (the round-25 race, found by the concurrent-test
+/// suite)
+///
+/// The allreduce's protocol invariant is: a collective NEVER writes the
+/// peer's DATA buffer unless the peer has joined the same collective
+/// (step-0 reduce-scatter writes go to the peer's STAGE slots; the
+/// allgather-phase data writes are dependency-gated on the peer's
+/// arrivals). A naive allgather breaks that invariant — its step-0 send
+/// is its OWN chunk, sendable immediately, landing directly in the
+/// peer's data — so a rank that enters a SMALL allgather (e.g. the
+/// 4-element argmax collective, chunk `[2..4)`) while the peer still
+/// holds an unconsumed LARGER collective in its buffer (a `seq*hidden`
+/// allreduce, chunk `[0..32)`) silently corrupts it. The fix routes
+/// every allgather segment through the STAGE SLOTS with a COPY-fold on
+/// arrival: the only writer of a rank's data buffer is the rank itself
+/// (in its own driver loop, after it entered the collective), and the
+/// existing slot/ack backpressure bounds the sender. Deadlock-free by
+/// the same argument as the allreduce: a sender blocked on slots is
+/// unblocked once the peer drains its prior collective and joins.
 pub fn run_allgather(
     w: &mut impl RingWire,
     cfg: &RingConfig,
@@ -473,6 +496,7 @@ pub fn run_allgather(
     let mut pending = std::mem::take(&mut ctx.pending);
     let mut next_send = 0usize;
     let mut next_recv = 0usize;
+    let mut rs_consumed = ctx.ack_base;
     let mut spins = 0u64;
     let mut last_progress = std::time::Instant::now();
     let mut last_state = (next_send, next_recv);
@@ -487,20 +511,27 @@ pub fn run_allgather(
             last_progress = std::time::Instant::now();
         } else if last_progress.elapsed().as_secs() >= 10 {
             eprintln!(
-                "RING_AG_STALL rank={} world={} next_send={}/{} next_recv={}/{} expected_tag={} outstanding={} pending={:?}",
+                "RING_AG_STALL rank={} world={} next_send={}/{} next_recv={}/{} expected_tag={} outstanding={} ack={} rs_consumed={} pending={:?}",
                 cfg.rank, cfg.world, next_send, send_total, next_recv, recv_total,
-                ctx.in_base + next_recv as u64, w.outstanding(), pending
+                ctx.in_base + next_recv as u64, w.outstanding(), w.ack_value(),
+                rs_consumed, pending
             );
             last_progress = std::time::Instant::now();
         }
 
         // Arrivals first (sends are gated on receive progress): the
-        // predecessor wrote the range directly into our data buffer —
-        // nothing to fold.
+        // predecessor's segment sits in one of MY stage slots — copy it
+        // into my data range (the copy-fold). The slot index mirrors the
+        // sender's RS-space numbering (every AG segment counts, so the
+        // prefix is just the segment index).
         while next_recv < recv_total {
             let expected = ctx.in_base + next_recv as u64;
             if pending.remove(&expected) {
                 let seg = recv[next_recv];
+                let rs_idx = ctx.ack_base + next_recv as u64;
+                let slot = (rs_idx % cfg.slots as u64) as usize;
+                w.copy_stage_into_data(seg.elo, seg.ehi, slot)?;
+                rs_consumed += 1;
                 recv_seg_done[seg.step as usize] += 1;
                 crate::prof::tag_consumed(expected);
                 next_recv += 1;
@@ -520,9 +551,10 @@ pub fn run_allgather(
             }
         }
 
-        // Sends, gated per RUN of coalescible segments (same coalescing
-        // rules as run_allreduce; AG runs are always contiguous at the
-        // receiver — dest DataAt(seg.elo)).
+        // Sends, gated per RUN of coalescible segments (the RS rules:
+        // same step, deps satisfied, no slot-ring wrap so the run stays
+        // one contiguous remote range, slot backpressure on the run's
+        // last segment, MAX_OUTSTANDING cap).
         while next_send < send_total {
             let first = my[next_send];
             let dep_ok = |i: usize| -> bool {
@@ -548,9 +580,27 @@ pub fn run_allgather(
                 if !dep_ok(run_end) {
                     break;
                 }
+                // Consecutive segments land in consecutive stage slots;
+                // stop before the slot-ring wrap.
+                let rs_idx = ctx.rs_base + run_end as u64;
+                if run_end > next_send && (rs_idx % cfg.slots as u64) == 0 {
+                    break;
+                }
                 run_end += 1;
             }
+            // Slot backpressure: the run's last segment decides (the gate
+            // is monotone in rs_idx); truncate to the longest prefix
+            // whose last segment passes.
+            while run_end > next_send {
+                let rs_idx = ctx.rs_base + (run_end - 1) as u64;
+                if rs_idx >= cfg.slots as u64 && w.ack_value() < rs_idx + 1 - cfg.slots as u64 {
+                    run_end -= 1;
+                } else {
+                    break;
+                }
+            }
             if run_end == next_send {
+                // The run's first segment is itself ack-blocked.
                 break;
             }
             if w.outstanding() >= MAX_OUTSTANDING {
@@ -558,14 +608,22 @@ pub fn run_allgather(
             }
             let batch: Vec<(crate::schedule::Seg, SegmentDest)> = my[next_send..run_end]
                 .iter()
-                .map(|&seg| (seg, SegmentDest::DataAt(seg.elo)))
+                .enumerate()
+                .map(|(k, &seg)| {
+                    let rs_idx = ctx.rs_base + (next_send + k) as u64;
+                    (
+                        seg,
+                        SegmentDest::StageSlot((rs_idx % cfg.slots as u64) as usize),
+                    )
+                })
                 .collect();
             w.post_batch(&batch, ctx.out_base + next_send as u64)?;
             next_send = run_end;
         }
 
-        // Completions. NO ack posts: acks count RS segments only
-        // (allreduce backpressure) and this collective has none.
+        // Completions + the ack flush (the allgather consumes slots, so
+        // the ack chain advances exactly like the allreduce's).
+        w.post_ack(rs_consumed)?;
         let mut drained = true;
         while drained {
             drained = w.poll_completion()?;
@@ -581,6 +639,8 @@ pub fn run_allgather(
 
     ctx.out_base += send_total as u64;
     ctx.in_base += recv_total as u64;
+    ctx.rs_base += send_total as u64;
+    ctx.ack_base = rs_consumed;
     ctx.pending = pending;
     Ok(RingStats {
         segments_sent: send_total,
@@ -798,6 +858,48 @@ mod tests {
                 let mut out = vec![0f32; elems];
                 wires[r].copy_out(&mut out).unwrap();
                 assert_eq!(out, ar_expected[r], "AR leg iter {iter} rank {r}");
+            }
+            // A TINY allgather immediately after the allreduce (the
+            // round-25 race shape: the argmax collective, 4 elems, whose
+            // chunk [2..4) overlaps the larger collective's unconsumed
+            // [0..32) — a fast rank must not corrupt the peer's buffer
+            // before it copied out; gated by the engine suite failing
+            // ~50% pre-fix, this pins it at the driver level too).
+            {
+                let tiny = 4usize;
+                let tc: Vec<Vec<f32>> = (0..2)
+                    .map(|r| {
+                        (0..2)
+                            .map(|i| crate::schedule::prng_f32(iter as u64 + 404, r as u32, i))
+                            .collect()
+                    })
+                    .collect();
+                for r in 0..2 {
+                    let (lo, hi) = crate::schedule::chunk_range(tiny, r as u32, world);
+                    wires[r].write_data_at(lo, &tc[r]).unwrap();
+                }
+                let wire_refs: Vec<&mut crate::mem::MemWire> = wires.iter_mut().collect();
+                let ctx_refs: Vec<&mut RingCtx> = ctxs.iter_mut().collect();
+                std::thread::scope(|s| {
+                    for (r, (w, c)) in wire_refs.into_iter().zip(ctx_refs).enumerate() {
+                        let cfg = RingConfig {
+                            rank: r as u32,
+                            world,
+                            elems: tiny,
+                            seg_elems: 8,
+                            slots: 4,
+                        };
+                        s.spawn(move || run_allgather(w, &cfg, c).unwrap());
+                    }
+                });
+                for r in 0..2 {
+                    let mut out = vec![0f32; tiny];
+                    wires[r].copy_out(&mut out).unwrap();
+                    let mut exp = vec![0f32; tiny];
+                    exp[..2].copy_from_slice(&tc[0]);
+                    exp[2..].copy_from_slice(&tc[1]);
+                    assert_eq!(out, exp, "tiny-AG-after-AR iter {iter} rank {r}");
+                }
             }
             // a second allgather after the allreduce (tags continue)
             let contribs2: Vec<Vec<f32>> = (0..2)

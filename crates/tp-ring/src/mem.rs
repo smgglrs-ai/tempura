@@ -148,6 +148,22 @@ impl RingWire for MemWire {
         Ok(())
     }
 
+    fn copy_stage_into_data(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        slot: usize,
+    ) -> Result<(), RingError> {
+        let len = ehi - elo;
+        let src = {
+            let st = self.me.stage.lock().unwrap();
+            st[slot * self.slot_elems..slot * self.slot_elems + len].to_vec()
+        };
+        let mut d = self.me.data.lock().unwrap();
+        d[elo..ehi].copy_from_slice(&src);
+        Ok(())
+    }
+
     fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError> {
         let mut d = self.me.data.lock().unwrap();
         for (i, x) in d.iter_mut().enumerate() {
