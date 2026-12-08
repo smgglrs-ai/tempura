@@ -130,14 +130,15 @@ TURN1="[{\"role\":\"system\",\"content\":\"$SYSTEM\"},{\"role\":\"user\",\"conte
 start_server warm
 run_chat "$PORT" "$TURN1" "$RUN/turn1.txt"
 # capture turn 1's assistant reply to build the turn-2 history exactly
-TURN2=$(python3 - "$RUN/turn1.txt" <<'PYEOF'
-import json, sys
+# (env vars, NOT shell expansion inside the quoted heredoc)
+TURN2=$(SYSTEM="$SYSTEM" USER1="$USER1" USER2="$USER2" python3 - "$RUN/turn1.txt" <<'PYEOF'
+import json, os, sys
 reply = open(sys.argv[1]).read()
 msgs = [
-    {"role": "system", "content": """$SYSTEM"""},
-    {"role": "user", "content": """$USER1"""},
+    {"role": "system", "content": os.environ["SYSTEM"]},
+    {"role": "user", "content": os.environ["USER1"]},
     {"role": "assistant", "content": reply},
-    {"role": "user", "content": """$USER2"""},
+    {"role": "user", "content": os.environ["USER2"]},
 ]
 print(json.dumps(msgs))
 PYEOF
