@@ -33,6 +33,68 @@ use tempura_kernels::{DeltaNet, RMSNorm};
 /// for qwen4) + typed ggml registry + mmap Q4K/Q6K + f32 fallback.
 pub(crate) use crate::deltanet_host::qmm;
 
+/// TEMPURA_Q4_PP_PROF=1: per-forward stage attribution for the prefill
+/// path (micros, one stderr line per forward call). Statics are fine --
+/// the engine forward runs on ONE thread.
+pub(crate) mod q4prof {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub const EMBED: usize = 0;
+    pub const PLE: usize = 1;
+    pub const HC_MIX: usize = 2;
+    pub const HC_COMBINE: usize = 3;
+    pub const QSA_HOST: usize = 4; // non-attn host work in the QSA sublayer
+    pub const QSA_ATTN: usize = 5; // the per-token selection+attention loop
+    pub const QSA_KVHOST: usize = 6; // k/v cache host copies
+    pub const GDN_HOST: usize = 7; // non-recurrence host work in GDN
+    pub const GDN_REC: usize = 8; // the sequential recurrence
+    pub const MOE_HOST: usize = 9; // routing + shared expert + host tails
+    pub const HEAD: usize = 10;
+    pub const BRIDGE: usize = 11; // exec.qmm bridge total
+    pub const N: usize = 12;
+
+    static MICROS: [AtomicU64; N] = {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const Z: AtomicU64 = AtomicU64::new(0);
+        [Z; N]
+    };
+    static COUNT: [AtomicU64; N] = {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const Z: AtomicU64 = AtomicU64::new(0);
+        [Z; N]
+    };
+
+    pub fn enabled() -> bool {
+        std::env::var("TEMPURA_Q4_PP_PROF").is_ok()
+    }
+
+    pub fn add(stage: usize, start: Instant) {
+        MICROS[stage].fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        COUNT[stage].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One line per forward: the stage micros for THIS call (delta of the
+    /// accumulators), so a pp512 chunk attributes itself.
+    pub fn report(m: usize) {
+        let mut line = format!("[q4pp] m={m}");
+        for (i, name) in [
+            "embed", "ple", "hc_mix", "hc_comb", "qsa_host", "qsa_attn", "qsa_kvh",
+            "gdn_host", "gdn_rec", "moe_host", "head", "bridge",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let us = MICROS[i].swap(0, Ordering::Relaxed);
+            let _n = COUNT[i].swap(0, Ordering::Relaxed);
+            if us > 0 {
+                line.push_str(&format!(" {name}={us}us"));
+            }
+        }
+        eprintln!("{line}");
+    }
+}
+
 /// Stage-1 GPU executor: when a `CutileGpuModel` holds the projection,
 /// `qmm` runs as upload -> device GEMM -> download (see
 /// `CutileGpuModel::qwen4_gpu_qmm`); anything missing from the device
@@ -71,7 +133,12 @@ impl Q4Exec<'_> {
     ) {
         #[cfg(feature = "cutile")]
         if let Some(g) = self.gpu {
-            if let Some(res) = g.qwen4_gpu_qmm(a, name, m, n, k) {
+            let t0 = std::time::Instant::now();
+            let hit = g.qwen4_gpu_qmm(a, name, m, n, k);
+            if q4prof::enabled() {
+                q4prof::add(q4prof::BRIDGE, t0);
+            }
+            if let Some(res) = hit {
                 debug_assert_eq!(res.len(), out.len());
                 out.copy_from_slice(&res);
                 return;
@@ -595,12 +662,16 @@ fn gdn_sublayer_qwen4(
     let state = dn_state.state_mut(dn_idx);
     let mut dn_out = vec![0.0f32; m * dn_dim];
     let dk = tempura_kernels::deltanet::CpuDeltaNet;
+    let trec = std::time::Instant::now();
     if m == 1 {
         dk.forward_recurrent(&q_dn, &k_dn, &v_dn, &alpha, &beta, state, &mut dn_out, dn_heads, dn_head_dim, 1.0)
             .unwrap();
     } else {
         dk.forward_chunk(&q_dn, &k_dn, &v_dn, &alpha, &beta, state, &mut dn_out, m, dn_heads, dn_head_dim, 1.0)
             .unwrap();
+    }
+    if q4prof::enabled() {
+        q4prof::add(q4prof::GDN_REC, trec);
     }
 
     // ssm norm per head + z gate (SIGMOID for qwen4) + out_proj
@@ -1015,6 +1086,7 @@ fn forward_qwen4_exec(
     };
 
     // -- embedding: hc copies of the token embedding ----------------------
+    let t0 = std::time::Instant::now();
     let mut res_hc = vec![0.0f32; m * hc_dim];
     for (t, &tok) in token_ids.iter().enumerate() {
         let row = &mut res_hc[t * hc_dim..(t + 1) * hc_dim];
@@ -1024,6 +1096,9 @@ fn forward_qwen4_exec(
             rest[(s - 1) * h..s * h].copy_from_slice(first);
         }
     }
+    if q4prof::enabled() {
+        q4prof::add(q4prof::EMBED, t0);
+    }
 
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("model.input_embed", &res_hc[..m * h]);
@@ -1032,12 +1107,16 @@ fn forward_qwen4_exec(
 
     // -- PLE row gather (host-side hash, before the layer loop) ------------
     let mut ple_emb: Option<Vec<f32>> = None;
+    let t0 = std::time::Instant::now();
     if let Some(ple) = &q4.ple {
         let emb = ple_gather(qw, ple, &mut q4state, token_ids, p0);
         if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump("ple_embd", &emb);
         }
         ple_emb = Some(emb);
+    }
+    if q4prof::enabled() {
+        q4prof::add(q4prof::PLE, t0);
     }
 
     let mut block_out = vec![0.0f32; m * h];
@@ -1053,7 +1132,11 @@ fn forward_qwen4_exec(
         if let Some(ple) = &q4.ple {
             if ple.layer == layer {
                 let emb = ple_emb.as_ref().unwrap();
+                let t0 = std::time::Instant::now();
                 apply_ple(exec, qw, cfg, q4, ple, layer, emb, &mut res_hc, m, &mut q4state);
+                if q4prof::enabled() {
+                    q4prof::add(q4prof::PLE, t0);
+                }
             }
         }
 
@@ -1061,6 +1144,7 @@ fn forward_qwen4_exec(
             td_dump(&format!("res_hc_post_ple_or_layer-{layer}"), &res_hc);
         }
         // -- attention-side HC mixer ---------------------------------------
+        let t0 = std::time::Instant::now();
         let (cur, inject) = hc_mix(
             exec,
             qw,
@@ -1073,12 +1157,16 @@ fn forward_qwen4_exec(
             &format!("{prefix}.hc_attn_up.weight"),
             Some(&format!("{prefix}.hc_attn_inject.weight")),
         );
+        if q4prof::enabled() {
+            q4prof::add(q4prof::HC_MIX, t0);
+        }
 
         if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump(&format!("hc_mixed_attn-{layer}"), &cur);
         }
         match layer_kinds[layer] {
             LayerKind::DeltaNet => {
+                let t0 = std::time::Instant::now();
                 gdn_sublayer_qwen4(
                     exec,
                     qw,
@@ -1091,9 +1179,13 @@ fn forward_qwen4_exec(
                     session.deltanet_state.as_mut().unwrap(),
                     &mut block_out,
                 );
+                if q4prof::enabled() {
+                    q4prof::add(q4prof::GDN_HOST, t0);
+                }
                 dn_idx += 1;
             }
             LayerKind::Attention => {
+                let t0 = std::time::Instant::now();
                 qsa_sublayer(
                     exec,
                     qw,
@@ -1108,15 +1200,23 @@ fn forward_qwen4_exec(
                     &mut q4state,
                     &mut block_out,
                 );
+                if q4prof::enabled() {
+                    q4prof::add(q4prof::QSA_HOST, t0);
+                }
                 attn_idx += 1;
             }
         }
         if td_enabled() {
             td_dump(&format!("block_attn-{layer}"), &block_out);
         }
+        let t0 = std::time::Instant::now();
         hc_combine(&mut res_hc, &block_out, &inject, m, h, hc);
+        if q4prof::enabled() {
+            q4prof::add(q4prof::HC_COMBINE, t0);
+        }
 
         // -- FFN-side HC mixer + MoE ---------------------------------------
+        let t0 = std::time::Instant::now();
         let (fcur, finject) = hc_mix(
             exec,
             qw,
@@ -1129,17 +1229,29 @@ fn forward_qwen4_exec(
             &format!("{prefix}.hc_ffn_up.weight"),
             Some(&format!("{prefix}.hc_ffn_inject.weight")),
         );
+        if q4prof::enabled() {
+            q4prof::add(q4prof::HC_MIX, t0);
+        }
+        let t0 = std::time::Instant::now();
         moe_ffn(exec, qw, cfg, layer, &fcur, m, &mut block_out);
+        if q4prof::enabled() {
+            q4prof::add(q4prof::MOE_HOST, t0);
+        }
         if td_enabled() {
             td_dump(&format!("block_ffn-{layer}"), &block_out);
         }
         if td_num(layer) {
             td_dump("ffn_moe_out-0", &block_out);
         }
+        let t0 = std::time::Instant::now();
         hc_combine(&mut res_hc, &block_out, &finject, m, h, hc);
+        if q4prof::enabled() {
+            q4prof::add(q4prof::HC_COMBINE, t0);
+        }
     }
 
     // -- final head mixer + lm_head ----------------------------------------
+    let t0 = std::time::Instant::now();
     let (mixed, _) = hc_mix(
         exec,
         qw,
@@ -1175,6 +1287,10 @@ fn forward_qwen4_exec(
     }
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("result_output", &logits[..h.min(logits.len())]);
+    }
+    if q4prof::enabled() {
+        q4prof::add(q4prof::HEAD, t0);
+        q4prof::report(m);
     }
 
     session.qwen4_state = Some(q4state);
@@ -1312,8 +1428,12 @@ pub(crate) fn qsa_sublayer(
     let cl = cfg.cache_layer_map()[layer].expect("qwen4: attention layer cache slot");
     session.cache.append_kv(cl, &k, &v, m);
     let kv_len = session.cache.seq_len + m;
+    let tkvh = std::time::Instant::now();
     let k_cache = session.cache.k_data(cl, kv_len).into_owned();
     let v_cache = session.cache.v_data(cl, kv_len).into_owned();
+    if q4prof::enabled() {
+        q4prof::add(q4prof::QSA_KVHOST, tkvh);
+    }
 
     let scale = 1.0 / (head_dim as f32).sqrt();
     let inv_sqrt_idx = 1.0 / (idx_dim as f32).sqrt();
@@ -1321,6 +1441,7 @@ pub(crate) fn qsa_sublayer(
     let pooled = &q4state.idx_pooled[attn_idx];
     let rep = n_heads / n_kv_heads;
 
+    let tattn = std::time::Instant::now();
     for t in 0..m {
         let rank = p0 + t; // this query's cell rank
         let n_visible = (rank + 1) / kpool; // complete pools visible
@@ -1376,6 +1497,9 @@ pub(crate) fn qsa_sublayer(
                 }
             }
         }
+    }
+    if q4prof::enabled() {
+        q4prof::add(q4prof::QSA_ATTN, tattn);
     }
 
     if td_num3(layer) {
