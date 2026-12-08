@@ -1503,9 +1503,15 @@ mod tests {
 
     #[test]
     fn to_transfer_f16_cache_roundtrip_is_lossless() {
+        // f16 KV storage requires F16C today (KvCache::new keeps use_f16
+        // off without it), so the roundtrip is only testable on x86 hosts
+        // that have the feature.
+        #[cfg(target_arch = "x86_64")]
         if !is_x86_feature_detected!("f16c") {
             return;
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        return;
         let mut config = ModelConfig::tiny_test();
         config.use_f16_kv = true;
         let mut cache = KvCache::new(&config);
