@@ -1021,12 +1021,22 @@ impl QuantizedWeights {
                 .par_iter()
                 .filter_map(|name| {
                     let &(n, k) = tensor_shapes.get(name)?;
-                    let q2_data = self.get_q2(name)?;
-                    let (i2s_data, _avg_scale, corrections) =
-                        tempura_kernels::quantized::q2_to_i2s_approx(q2_data, n, k);
-                    let (tl2_data, scale) =
-                        tempura_kernels::tl2::repack_i2s_to_tl2(&i2s_data, n, k)?;
-                    Some((name.clone(), tl2_data, scale, n, k, corrections))
+                    // TL2 repack is x86_64-only (AVX2 LUT kernels); on other
+                    // arches the original Q2/I2S formats are used directly.
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let _ = (n, k);
+                        return None::<(String, Vec<u8>, f32, usize, usize, Vec<f32>)>;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let q2_data = self.get_q2(name)?;
+                        let (i2s_data, _avg_scale, corrections) =
+                            tempura_kernels::quantized::q2_to_i2s_approx(q2_data, n, k);
+                        let (tl2_data, scale) =
+                            tempura_kernels::tl2::repack_i2s_to_tl2(&i2s_data, n, k)?;
+                        Some((name.clone(), tl2_data, scale, n, k, corrections))
+                    }
                 })
                 .collect();
             for (name, tl2_data, scale, n, k, corrections) in results {
@@ -1097,6 +1107,9 @@ impl QuantizedWeights {
             .collect();
         for name in names {
             if let Some(&(n, k)) = tensor_shapes.get(&name) {
+                // TL2 repack is x86_64-only (AVX2 LUT kernels); on other
+                // arches the raw I2S format is consumed directly.
+                #[cfg(target_arch = "x86_64")]
                 if let Some(data) = self.get_i2s(&name) {
                     if let Some((tl2_data, scale)) =
                         tempura_kernels::tl2::repack_i2s_to_tl2(data, n, k)

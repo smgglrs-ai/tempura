@@ -4,6 +4,15 @@
 //!   coord             --world N --port P            run the bootstrap coordinator
 //!   rank gate         --rank R --world N --coord H:P [shape opts] [--seed S]
 //!   rank bench        --rank R --world N --coord H:P [shape opts] [--iters I]
+//!   putbw             --rank R --world 2 --coord H:P [shape opts] [--iters I]
+//!                                                   raw put-bandwidth probe:
+//!                                                   rank0 posts `iters`
+//!                                                   back-to-back writes of
+//!                                                   `elems` f32 (no ring, one
+//!                                                   notification on the last),
+//!                                                   reports the transport
+//!                                                   ceiling for the ring's
+//!                                                   exact nixl/UCX stack.
 //!
 //! gate: fills the buffer deterministically from the seed, runs the
 //! collective, and verifies BIT-EXACT against the order-faithful reference
@@ -99,8 +108,8 @@ fn main() {
     let mode = args
         .rest
         .iter()
-        .find(|s| s.as_str() == "gate" || s.as_str() == "bench")
-        .unwrap_or_else(|| panic!("usage: tp-ring coord | tp-ring rank gate|bench --rank R --world N --coord host:port [opts]"))
+        .find(|s| s.as_str() == "gate" || s.as_str() == "bench" || s.as_str() == "putbw")
+        .unwrap_or_else(|| panic!("usage: tp-ring coord | tp-ring rank gate|bench|putbw --rank R --world N --coord host:port [opts]"))
         .clone();
     let coord = args
         .rest
@@ -121,8 +130,22 @@ fn main() {
     let mut wire = NixlWire::bind(&cfg, &coord).expect("bind");
     let mut ctx = RingCtx::default();
 
+    if mode == "putbw" {
+        if args.rest.iter().any(|s| s == "--bidi") {
+            wire.putbw_bidi(args.iters).expect("putbw bidi");
+        } else if args.rank == 0 {
+            wire.putbw_sender(args.iters).expect("putbw sender");
+        } else {
+            wire.putbw_receiver().expect("putbw receiver");
+        }
+        wire.flush_grace(2000);
+        tp_ring::prof::dump(&format!("rank{}", args.rank));
+        return;
+    }
+
     if mode == "gate" {
-        wire.fill_input(&|r, i| prng_f32(args.seed, r, i)).expect("fill");
+        wire.fill_input(&|r, i| prng_f32(args.seed, r, i))
+            .expect("fill");
         let inputs: Vec<Vec<f32>> = (0..args.world)
             .map(|r| (0..args.elems).map(|i| prng_f32(args.seed, r, i)).collect())
             .collect();
@@ -147,20 +170,30 @@ fn main() {
                 stats.segments_sent, stats.spins, fnv1a_f32_bits(&got)
             );
             // The peer may still be waiting on our final notifications —
-            // flush before exit (see NixlWire::flush_grace).
+            // flush before exit (see NixlWire::flush_grace_inner).
             wire.flush_grace(2000);
         } else {
             eprintln!(
                 "RING_RANK_FAIL rank={} world={} mismatches={}/{} first={:?}",
-                args.rank, args.world, mismatches, exp.len(), first
+                args.rank,
+                args.world,
+                mismatches,
+                exp.len(),
+                first
             );
             std::process::exit(1);
         }
     } else {
         // bench
+        // Round-24 correction: the fill is OUTSIDE the timed region on THIS
+        // rank, but the PEER's timed collective absorbs this rank's fill
+        // (no barrier between iterations) — a per-element splitmix fill
+        // (42 ms at 16 MiB) dominated every measured "collective" wall.
+        // Values do not matter for timing: fill with a cheap deterministic
+        // pattern. (The gate mode keeps the prng fill — bit-exactness.)
         let mut times = Vec::with_capacity(args.iters);
         for it in 0..args.warmup + args.iters {
-            wire.fill_input(&|r, i| prng_f32(args.seed ^ (it as u64) << 32, r, i))
+            wire.fill_input(&|r, i| (i % 4096) as f32 + r as f32 + it as f32)
                 .expect("fill");
             let t0 = Instant::now();
             run_allreduce(&mut wire, &cfg, &mut ctx).expect("collective");
@@ -181,7 +214,8 @@ fn main() {
             2.0 * (args.world - 1) as f64 / args.world as f64 * bytes
         );
         // The peer may still be waiting on our final notifications —
-        // flush before exit (see NixlWire::flush_grace).
+        // flush before exit (see NixlWire::flush_grace_inner).
         wire.flush_grace(2000);
+        tp_ring::prof::dump(&format!("rank{}", args.rank));
     }
 }

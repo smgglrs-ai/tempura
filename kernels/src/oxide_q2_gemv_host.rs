@@ -316,7 +316,13 @@ impl OxideQ2Gemv {
             &x_stride_u32 as *const _ as *mut c_void,
         ];
 
-        let grid_x = n.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+        // Grid contract (tools/oxide-gemv kernel doc): each warp owns TWO output
+        // neurons (two-output-per-warp), so 4 warps/block cover 8 neurons --
+        // ceil(n / (2 * WARPS_PER_BLOCK)). The pre-2026-12-01 wrapper used
+        // ceil(n / WARPS_PER_BLOCK): 2x the blocks, whose tail half exited
+        // idle AFTER staging x through shared memory (2x smem x-traffic on
+        // decode; found in the GB10 q2-gpu perf round).
+        let grid_x = n.div_ceil(2 * WARPS_PER_BLOCK as usize) as u32;
         let cu_stream = self.stream.cu_stream();
         unsafe {
             launch_kernel(
@@ -393,7 +399,13 @@ impl OxideQ2Gemv {
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
-        let grid_x = n.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+        // Grid contract (tools/oxide-gemv kernel doc): each warp owns TWO output
+        // neurons (two-output-per-warp), so 4 warps/block cover 8 neurons --
+        // ceil(n / (2 * WARPS_PER_BLOCK)). The pre-2026-12-01 wrapper used
+        // ceil(n / WARPS_PER_BLOCK): 2x the blocks, whose tail half exited
+        // idle AFTER staging x through shared memory (2x smem x-traffic on
+        // decode; found in the GB10 q2-gpu perf round).
+        let grid_x = n.div_ceil(2 * WARPS_PER_BLOCK as usize) as u32;
         let shared_mem_bytes = (k_blocks * 64 * std::mem::size_of::<f32>()) as u32;
         self.ensure_smem(shared_mem_bytes)?;
         unsafe {
@@ -444,7 +456,13 @@ impl OxideQ2Gemv {
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
-        let grid_x = n.div_ceil(WARPS_PER_BLOCK as usize) as u32;
+        // Grid contract (tools/oxide-gemv kernel doc): each warp owns TWO output
+        // neurons (two-output-per-warp), so 4 warps/block cover 8 neurons --
+        // ceil(n / (2 * WARPS_PER_BLOCK)). The pre-2026-12-01 wrapper used
+        // ceil(n / WARPS_PER_BLOCK): 2x the blocks, whose tail half exited
+        // idle AFTER staging x through shared memory (2x smem x-traffic on
+        // decode; found in the GB10 q2-gpu perf round).
+        let grid_x = n.div_ceil(2 * WARPS_PER_BLOCK as usize) as u32;
         let cu_stream = self.stream.cu_stream();
 
         // Dynamic shared memory: k * sizeof(f32) bytes to stage the activation

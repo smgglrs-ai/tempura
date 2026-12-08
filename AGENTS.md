@@ -38,7 +38,17 @@ node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);
 single-stream ~45 Gb/s. NIXL 1.5.2 + UCX 1.23.0 at ~/.local/{nixl152,ucx123}
 on 9b99+a772 (DRAM stack; a nixl UCX plugin refuses any explicit UCX_TLS
 without cuda_copy when GPUs are visible — pin UCX_NET_DEVICES only, leave
-UCX_TLS unset). The GB10s have NO github ssh access — sync via git bundles
+UCX_TLS unset). **VERBS UCX (2026-12-08, TP round 24): the round-21 stack
+was built --without-verbs — every cross-node RMA rode emulated TCP puts at
+~0.5-0.8 GB/s. A verbs build lives at ~/.local/ucx123ib on 9b99+a772
+(UCX 1.23.0 --with-verbs --enable-mt --without-cuda, no-root; nixl loads
+it via LD_LIBRARY_PATH ordering, same ABI). RDMA devices mlx5_0..3 map
+symmetrically on both nodes to enp1s0f0np0..enP2p1s0f1np1 (PCI-verified);
+the 9b99↔a772 fabric link pins UCX_NET_DEVICES=mlx5_0:1 (9b99) /
+mlx5_1:1 (a772) — UNPINNED selection picks the d33b-facing mlx5_2/3 and
+the ep dies "Destination is unreachable". Raw put ceiling on that stack:
+11.6 GB/s (single 16 MiB put; putbw probe in the tp-ring binary).**
+The GB10s have NO github ssh access — sync via git bundles
 (~/git-bundles) over ssh; gate: scripts/tp-fabric-smoke/run.sh. RING
   ALLREDUCE (2026-12-08, TP round 22, branch tp-ring): the crate
   `crates/tp-ring` — chunked ring reduce-scatter + allgather over NIXL
@@ -47,9 +57,38 @@ UCX_TLS unset). The GB10s have NO github ssh access — sync via git bundles
   BIT-EXACT on the real fabric (N=2 cross-node ×3, N=3 with two ranks
   on one node; scripts/tp-ring/run-gb10-pipeline.sh on 9b99, drives
   a772 over ssh; loopback N=2..4 + unit gates need no NIXL install).
-  Measured 0.19-0.25 GB/s at 256 KiB-4 MiB (release) — notification/ack
-  round-trip bound, not the wire; engine wiring (kernel-api AllReduce)
-  is round 23+, after the aarch64-port merge.
+  ROUND 24 (2026-12-08, branch tp-batch): the per-segment notification
+  chain is gone — the driver COALESCES runs of consecutive segments
+  into ONE merged NIXL Write with ONE range notification ("R#lo-hi",
+  airtight: the single write's completion places all the run's bytes)
+  and ONE ack per spin (TEMPURA_RING_NO_BATCH=1 restores the v1
+  per-segment protocol for A/B; TEMPURA_RING_BATCH_SEGS caps run
+  length); the bench's splitmag fill bug (peer fill leaked into every
+  timed collective) was found via the TP_RING_PROF tag timeline and
+  fixed; a putbw subcommand measures the raw transport ceiling.
+  Measured: 512 KiB collective a772-loopback 2971 → 237-674 µs
+  (4.4-12x); cross-node decode collective 317 → 47 µs (6.8x, verbs);
+  cross-node large shapes 0.19-0.25 → ~1.2 GB/s (still 8-9x under the
+  11.6 GB/s verbs single-put — the residual is the dependency-gated
+  lockstep + nixl's per-post ep-flush machinery; the bidi putbw
+  discriminator + the GB10 fabric/engine re-measures are queued — the
+  GB10s were occupied by a foreign vLLM fleet at round close). ENGINE
+  WIRING (2026-12-08, TP round 23, branch tp-wire): `RingAllReduce<S:
+  RingWire>`
+  (kernels/src/allreduce.rs) implements kernel-api's AllReduce —
+  copy-in/collective/copy-out behind a Mutex, per-call elems re-chunk
+  under a max-shape wire, tier Tested; engine/src/tp.rs runs the
+  Megatron-pattern LLAMA-CLASS sharded forward (column-parallel q/k/v/
+  gate/up, row-parallel o/down, one ring allreduce per sublayer at the
+  residual add, per-rank kv-sharded caches, sharded loader over any
+  WeightLoader), gated BIT-EXACT vs the order-faithful reference
+  (forward_tp_reference: same per-rank calls, ring_reference combine)
+  on Qwen3-0.6B over real NIXL/UCX — two processes on a772,
+  scripts/tp-wire/run.sh (TP-WIRE-PIPELINE PASS); TP=2 measured 1.30x
+  mono prefill / 2.0x decode on one node. v1: llama-class dense
+  attention + f32 weights only (validate_llama_class_tp asserts the
+  boundaries); vocab tables replicated; server wiring + more families
+  + notification batching are rounds 24+.
 
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
@@ -115,7 +154,10 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   - `ggml/` (~50k lines): direct Rust translation of llama.cpp's CPU backend,
     file-by-file with C source line references (`ops_llama*.rs` ↔ ops.cpp,
     `repack_llama*.rs` ↔ repack.cpp, `sgemm_llama*.rs` ↔ llamafile tinyBLAS,
-    `cpu_llama*.rs` ↔ ggml threadpool, `flash_attn_llama.rs`, `iq_tables.rs`).
+    `cpu_llama*.rs` ↔ ggml threadpool, `flash_attn_llama.rs`, `iq_tables.rs`;
+    `quants_llama.rs` ↔ arch/x86/quants.c (AVX2), `quants_llama_neon.rs` ↔
+    arch/arm/quants.c (aarch64 NEON+dotprod, runtime-detected; replaces the
+    generic-scalar aliases one kernel at a time — q4_K/q6_K/q4_0/q8_0 done)).
     All ggml quant formats incl. IQ* importance-matrix quants.
   - `tl2.rs` (~3.2k lines): bitnet.cpp TL2 LUT-GEMM translation (ternary
     triplets, AVX2 shuffle lookup, i16 accumulation); I2S packing in
@@ -476,7 +518,13 @@ locally.
      `cargo oxide build`: Q2_0/Q4K/Q6K decode GEMV (warp-shuffle reductions,
      dp4a), decode attention. Feature flag: `oxide-gemv`.
      **Upstream backend** (`cuda-oxide/crates/rustc-codegen-cuda`,
-     toolchain 1.99.1, has dp4a + libm-to-libdevice). The old fork
+     toolchain 1.99.1, has dp4a + libm-to-libdevice). Building any crate
+     with `#[verify]` Lean obligations (currently oxide-gemv-q4k) also
+     requires Lean 4 on PATH: install elan (`curl -sSfL
+     https://elan.lean-lang.org/elan-init.sh | sh`) and `elan default
+     stable` so `lake` resolves -- otherwise the build fails with
+     "lean verifier: could not locate `lake`" (hit on the GB10 host,
+     2026-12-01). The old fork
      (mma.sync, invariant.load) was dropped 2026-10-29: no tempura
      kernel used the fork-only features. DIVERGENCE-FREE POLICY
      (2026-11-10): tempura builds exclusively against upstream main --
@@ -1717,6 +1765,28 @@ Benchmarks: `tools/bench` (HTTP throughput, llama.cpp-bench-style pp/tg),
 bench-attn, bench-kernels, bench-speculative), `tools/compare` (A/B two
 servers), `engine/benches` (custom `harness = false` timing benches, not
 criterion). Results in `bench-*.json` at root.
+THE TWO-LAYER BENCHMARK CONTRACT (2026-12-08, branch guidellm):
+`tools/bench` is the DETERMINISTIC SYNTHETIC REGRESSION GATE — fixed
+prompts, comparable across commits, catches perf regressions; its
+absolute tok/s are "bench units" (the prompt under-tokenizes ~4x on
+BPE/SPM, 2026-12-08c). `scripts/guidellm-bench.sh` is the
+REALISTIC-PROFILE LAYER: GuideLLM (vllm-project/guidellm, venv at
+/data/guidellm-datasets/venv on fishtank) drives the production
+/v1/chat/completions path (SSE + engine thread + batch scheduler —
+NEVER /v1/completions, which is non-streaming and bypasses the
+scheduler) with REAL datasets at concurrency sweeps and reports
+TTFT/ITL/TPOT/throughput distributions. Datasets (sources hash-pinned,
+derived per-model via the serving tokenizer through /tokenize):
+wikitext-single (completion-shaped spans of the eval train split,
+p50 ~610-token prompts) and sharegpt-multi
+(ShareGPT_V3_unfiltered_cleaned_split.json, turn-suffixed rows ->
+GuideLLM conversation DAGs: turn N's prompt carries the model's own
+prior replies = real multi-turn prefix pressure).
+scripts/guidellm-summarize.py prints the per-concurrency distribution
+tables from the JSON reports. Env: MAX_REQUESTS/MAX_DURATION/
+MAX_SEQ_LEN/SHAREGPT_BUDGET/ALLOW_CPU_SERVERS (coexist with CPU-mode
+servers when the GPU is free); single-instance + VRAM checks enforce
+the standing rule.
 PPL QUALITY GATE (2026-12-07 benchsplit): `scripts/ppl-gate.sh <model.gguf>
 [corpus]` — the engine x device matrix redesign. Arms =
 `bench-perplexity --engine tempura|llama --device cpu|cuda` (npu reserved);

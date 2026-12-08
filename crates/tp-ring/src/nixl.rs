@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 
 use nixl_sys::{
-    Agent, MemoryRegion, MemType, NixlDescriptor, NotificationMap, OptArgs, RegistrationHandle,
+    Agent, MemType, MemoryRegion, NixlDescriptor, NotificationMap, OptArgs, RegistrationHandle,
     XferDescList, XferOp, XferRequest, XferStatus,
 };
 
@@ -83,9 +83,23 @@ pub struct NixlWire {
     succ: Remote,
     pred: Remote,
     data_reqs: VecDeque<XferRequest>,
+    /// Parallel to `data_reqs`: the tag of each in-flight data write (the
+    /// prof timeline keys completion events to tags).
+    data_tags: VecDeque<u64>,
+    /// Parallel to `data_reqs`: byte size, for the in-flight high-water
+    /// marks (the round-24 concurrency measurement).
+    data_sizes: VecDeque<usize>,
+    inflight_bytes: usize,
     notifs: NotificationMap,
     arrivals: VecDeque<u64>,
 }
+
+/// SAFETY: the wire is owned by ONE thread at a time (the RingAllReduce
+/// bridge serializes every collective behind its Mutex; the multi-process
+/// gate/bench binaries are single-threaded). The NotificationMap's raw
+/// NonNull is never touched concurrently. This mirrors the p24 NIXL
+/// backend's Send discipline for the same vendored bindings.
+unsafe impl Send for NixlWire {}
 
 impl NixlWire {
     /// Build the agent + UCX backend, allocate + register the buffers, run
@@ -139,10 +153,14 @@ impl NixlWire {
             stage_addr: stage.addr(),
             ack_addr: ack_word.addr(),
         };
-        let entries = bootstrap::client(coord, &mine)
-            .map_err(|e| RingError(format!("bootstrap: {e}")))?;
+        let entries =
+            bootstrap::client(coord, &mine).map_err(|e| RingError(format!("bootstrap: {e}")))?;
         if entries.len() != cfg.world as usize {
-            return Err(RingError(format!("bootstrap returned {} entries for world {}", entries.len(), cfg.world)));
+            return Err(RingError(format!(
+                "bootstrap returned {} entries for world {}",
+                entries.len(),
+                cfg.world
+            )));
         }
 
         let load = |e: &RankEntry| -> Result<Remote, RingError> {
@@ -166,7 +184,11 @@ impl NixlWire {
         let succ_e = find(successor(cfg.rank, cfg.world))?;
         let pred_e = find(predecessor(cfg.rank, cfg.world))?;
         let succ = load(succ_e)?;
-        let pred = if pred_e.rank == succ_e.rank { succ.clone() } else { load(pred_e)? };
+        let pred = if pred_e.rank == succ_e.rank {
+            succ.clone()
+        } else {
+            load(pred_e)?
+        };
 
         Ok(NixlWire {
             agent,
@@ -183,13 +205,28 @@ impl NixlWire {
             succ,
             pred,
             data_reqs: VecDeque::new(),
+            data_tags: VecDeque::new(),
+            data_sizes: VecDeque::new(),
+            inflight_bytes: 0,
             notifs: NotificationMap::new().map_err(|e| RingError(format!("notif map: {e:?}")))?,
             arrivals: VecDeque::new(),
         })
     }
 
+    /// Track an in-flight data write + the concurrency high-water marks
+    /// (round 24's single-stream-hypothesis measurement).
+    fn push_data_req(&mut self, req: XferRequest, tag: u64, bytes: usize) {
+        self.data_reqs.push_back(req);
+        self.data_tags.push_back(tag);
+        self.data_sizes.push_back(bytes);
+        self.inflight_bytes += bytes;
+        crate::prof::max(crate::prof::MAX_INFLIGHT_POSTS, self.data_reqs.len() as u64);
+        crate::prof::max(crate::prof::MAX_INFLIGHT_BYTES, self.inflight_bytes as u64);
+    }
+
     fn dlist(addr: u64, len: usize) -> Result<XferDescList<'static>, RingError> {
-        let mut l = XferDescList::new(MemType::Dram).map_err(|e| RingError(format!("dlist: {e:?}")))?;
+        let mut l =
+            XferDescList::new(MemType::Dram).map_err(|e| RingError(format!("dlist: {e:?}")))?;
         l.add_desc(addr as usize, len, 0);
         Ok(l)
     }
@@ -199,7 +236,7 @@ impl NixlWire {
     /// worker — exiting immediately after the last collective can drop one
     /// and deadlock the peer (found on the fabric, 2026-12-08: rank 1
     /// waited forever for tag 19 of the final iteration).
-    pub fn flush_grace(&mut self, ms: u64) {
+    fn flush_grace_inner(&mut self, ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         while std::time::Instant::now() < deadline {
             if let Err(e) = self.agent.get_notifications(&mut self.notifs, None) {
@@ -213,11 +250,21 @@ impl NixlWire {
 }
 
 impl RingWire for NixlWire {
-    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
+    fn post_segment(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        dest: SegmentDest,
+        tag: u64,
+    ) -> Result<(), RingError> {
+        use crate::prof;
+        let _g_create = prof::time(prof::XFER_CREATE);
         let len_bytes = (ehi - elo) * 4;
         let local = Self::dlist(self.data.addr() + (elo * 4) as u64, len_bytes)?;
         let (remote_base, remote_off) = match dest {
-            SegmentDest::StageSlot(slot) => (self.succ.stage_addr, (slot * self.slot_elems * 4) as u64),
+            SegmentDest::StageSlot(slot) => {
+                (self.succ.stage_addr, (slot * self.slot_elems * 4) as u64)
+            }
             SegmentDest::DataAt(e) => (self.succ.data_addr, (e * 4) as u64),
         };
         let remote = Self::dlist(remote_base + remote_off, len_bytes)?;
@@ -234,10 +281,96 @@ impl RingWire for NixlWire {
             .agent
             .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
             .map_err(|e| RingError(format!("rank {}: create xfer: {e:?}", self.rank)))?;
+        drop(_g_create);
+        let _g_post = prof::time(prof::XFER_POST);
         self.agent
             .post_xfer_req(&req, None)
             .map_err(|e| RingError(format!("rank {}: post xfer: {e:?}", self.rank)))?;
-        self.data_reqs.push_back(req);
+        drop(_g_post);
+        prof::tag_posted(tag);
+        self.push_data_req(req, tag, len_bytes);
+        Ok(())
+    }
+
+    /// Round 24 merged write: a driver run (consecutive segments of one
+    /// step, contiguous locally and at the receiver — RS runs stay within
+    /// one slot-ring revolution, AG runs within one chunk) becomes ONE
+    /// NIXL Write with ONE notification covering the whole tag range.
+    /// Byte-identical to per-segment posts by the driver's contiguity
+    /// rules; only WHEN bytes move changes, never the reduction order.
+    fn post_batch(
+        &mut self,
+        segs: &[(crate::schedule::Seg, SegmentDest)],
+        first_tag: u64,
+    ) -> Result<(), RingError> {
+        if segs.is_empty() {
+            return Ok(());
+        }
+        use crate::prof;
+        let _g_create = prof::time(prof::XFER_CREATE);
+        let elo = segs[0].0.elo;
+        let ehi = segs[segs.len() - 1].0.ehi;
+        // Contiguity contract (driver-guaranteed; verified here because a
+        // violation would silently corrupt the peer's stage buffer):
+        // consecutive segs share local range endpoints + step, and RS dests
+        // are consecutive slots (AG dests are implied by elo).
+        for w in segs.windows(2) {
+            if w[0].0.ehi != w[1].0.elo || w[0].0.step != w[1].0.step {
+                return Err(RingError(format!(
+                    "rank {}: non-contiguous run ({}..{} then {}..{}, steps {} {})",
+                    self.rank,
+                    w[0].0.elo,
+                    w[0].0.ehi,
+                    w[1].0.elo,
+                    w[1].0.ehi,
+                    w[0].0.step,
+                    w[1].0.step
+                )));
+            }
+            match (w[0].1, w[1].1) {
+                (SegmentDest::StageSlot(a), SegmentDest::StageSlot(b)) => {
+                    if b != a + 1 {
+                        return Err(RingError(format!(
+                            "rank {}: RS run slot jump {} -> {}",
+                            self.rank, a, b
+                        )));
+                    }
+                }
+                (SegmentDest::DataAt(_), SegmentDest::DataAt(_)) => {}
+                _ => return Err(RingError(format!("rank {}: mixed run dests", self.rank))),
+            }
+        }
+        let len_bytes = (ehi - elo) * 4;
+        let (remote_base, remote_off) = match segs[0].1 {
+            SegmentDest::StageSlot(slot) => {
+                (self.succ.stage_addr, (slot * self.slot_elems * 4) as u64)
+            }
+            SegmentDest::DataAt(e) => (self.succ.data_addr, (e * 4) as u64),
+        };
+        let local = Self::dlist(self.data.addr() + (elo * 4) as u64, len_bytes)?;
+        let remote = Self::dlist(remote_base + remote_off, len_bytes)?;
+        let mut args = OptArgs::new().map_err(|e| RingError(format!("optargs: {e:?}")))?;
+        args.set_has_notification(true)
+            .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
+        // Range notification "R#<lo>-<hi>": the single write's completion
+        // places ALL the run's bytes, so every covered tag is deliverable —
+        // one notification AM instead of one per segment (round 24).
+        args.set_notification_message(
+            format!("R#{first_tag}-{}", first_tag + segs.len() as u64 - 1).as_bytes(),
+        )
+        .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
+        let req = self
+            .agent
+            .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
+            .map_err(|e| RingError(format!("rank {}: create xfer: {e:?}", self.rank)))?;
+        drop(_g_create);
+        let _g_post = prof::time(prof::XFER_POST);
+        self.agent
+            .post_xfer_req(&req, None)
+            .map_err(|e| RingError(format!("rank {}: post xfer: {e:?}", self.rank)))?;
+        drop(_g_post);
+        prof::tag_posted(first_tag);
+        self.push_data_req(req, first_tag, len_bytes);
         Ok(())
     }
 
@@ -267,6 +400,7 @@ impl RingWire for NixlWire {
                 continue;
             }
             self.ack_pool.v[slot] = value;
+            let _g = crate::prof::time(crate::prof::ACK_POST);
             let local = Self::dlist(self.ack_pool.addr() + (slot * 8) as u64, 8)?;
             let remote = Self::dlist(self.pred.ack_addr, 8)?;
             let req = self
@@ -290,15 +424,22 @@ impl RingWire for NixlWire {
     }
 
     fn poll_completion(&mut self) -> Result<bool, RingError> {
+        use crate::prof;
         let mut drained = false;
         let mut i = 0;
         while i < self.data_reqs.len() {
+            let _g = prof::time(prof::XFER_STATUS);
             let st = self
                 .agent
                 .get_xfer_status(&self.data_reqs[i])
                 .map_err(|e| RingError(format!("xfer status: {e:?}")))?;
+            drop(_g);
             if st == XferStatus::Success {
                 self.data_reqs.remove(i);
+                prof::tag_completed(self.data_tags.remove(i).unwrap_or(u64::MAX));
+                if let Some(b) = self.data_sizes.remove(i) {
+                    self.inflight_bytes = self.inflight_bytes.saturating_sub(b);
+                }
                 drained = true;
             } else {
                 i += 1;
@@ -312,27 +453,56 @@ impl RingWire for NixlWire {
     }
 
     fn poll_arrival(&mut self) -> Result<Option<u64>, RingError> {
+        use crate::prof;
         if self.arrivals.is_empty() {
             // Fill the C map, then DRAIN+clear it — re-reading without
             // draining would re-deliver old notifications forever.
-            self.agent
-                .get_notifications(&mut self.notifs, None)
-                .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            {
+                let _g = prof::time(prof::GET_NOTIFS);
+                self.agent
+                    .get_notifications(&mut self.notifs, None)
+                    .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            }
+            let _g = prof::time(prof::TAKE_NOTIFS);
             let drained = self
                 .notifs
                 .take_notifs()
                 .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+            drop(_g);
             for (_agent, msgs) in drained {
                 for m in msgs {
                     if let Some(t) = m.strip_prefix("R#") {
-                        match t.parse::<u64>() {
-                            Ok(t) => self.arrivals.push_back(t),
-                            Err(_) => {
-                                return Err(RingError(format!(
-                                    "rank {}: malformed tag notification {:?}",
-                                    self.rank, m
-                                )))
+                        // Round 24: a merged run's notification covers a tag
+                        // RANGE "lo-hi" (one write placed all of them); the
+                        // single-segment form "n" is the v1 protocol.
+                        let (lo, hi) = match t.split_once('-') {
+                            Some((a, b)) => (
+                                a.parse::<u64>().map_err(|_| {
+                                    RingError(format!(
+                                        "rank {}: malformed tag notification {:?}",
+                                        self.rank, m
+                                    ))
+                                })?,
+                                b.parse::<u64>().map_err(|_| {
+                                    RingError(format!(
+                                        "rank {}: malformed tag notification {:?}",
+                                        self.rank, m
+                                    ))
+                                })?,
+                            ),
+                            None => {
+                                let n = t.parse::<u64>().map_err(|_| {
+                                    RingError(format!(
+                                        "rank {}: malformed tag notification {:?}",
+                                        self.rank, m
+                                    ))
+                                })?;
+                                (n, n)
                             }
+                        };
+                        prof::tag_notif_seen(hi);
+                        for tag in lo..=hi {
+                            self.arrivals.push_back(tag);
                         }
                     }
                     // everything else is a nixl/UCX internal notification
@@ -343,11 +513,21 @@ impl RingWire for NixlWire {
         Ok(self.arrivals.pop_front())
     }
 
-    fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError> {
+    fn reduce_stage_into_data(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        slot: usize,
+    ) -> Result<(), RingError> {
+        let _g = crate::prof::time(crate::prof::REDUCE_FOLD);
         let len = ehi - elo;
         let base = slot * self.slot_elems;
-        for k in 0..len {
-            self.data.v[elo + k] += self.stage.v[base + k];
+        // Zip form: auto-vectorizes. The indexed form ran at ~0.4 GB/s
+        // (scalar + bounds checks) and, at 16 MiB collectives, the fold sat
+        // on the serialized ack chain as the dominant stage — round 24.
+        let (d, s) = (&mut self.data.v, &self.stage.v);
+        for (dst, src) in d[elo..ehi].iter_mut().zip(s[base..base + len].iter()) {
+            *dst += *src;
         }
         Ok(())
     }
@@ -361,5 +541,226 @@ impl RingWire for NixlWire {
 
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
         Ok(self.data.v.clone())
+    }
+
+    fn copy_in(&mut self, src: &[f32]) -> Result<(), RingError> {
+        let _g = crate::prof::time(crate::prof::COPY_IN);
+        // Prefix semantics: the wire is registered at the MAX shape; a
+        // given collective may run at a smaller per-call elems.
+        if src.len() > self.data.v.len() {
+            return Err(RingError(format!(
+                "copy_in: {} elems into a {}-elem wire",
+                src.len(),
+                self.data.v.len()
+            )));
+        }
+        self.data.v[..src.len()].copy_from_slice(src);
+        Ok(())
+    }
+
+    fn copy_out(&self, dst: &mut [f32]) -> Result<(), RingError> {
+        let _g = crate::prof::time(crate::prof::COPY_OUT);
+        if self.data.v.len() < dst.len() {
+            return Err(RingError(format!(
+                "copy_out: {} elems out of a {}-elem wire",
+                dst.len(),
+                self.data.v.len()
+            )));
+        }
+        dst.copy_from_slice(&self.data.v[..dst.len()]);
+        Ok(())
+    }
+
+    fn flush_grace(&mut self, ms: u64) -> Result<(), RingError> {
+        // Delegate to the inherent method (UCX notification flush).
+        NixlWire::flush_grace_inner(self, ms);
+        Ok(())
+    }
+}
+
+/// Round-24 transport-ceiling probe (the `putbw` subcommand): rank 0 posts
+/// `iters` back-to-back whole-buffer Writes into the successor's data
+/// buffer (notification ONLY on the last), then waits for completions;
+/// rank 1 waits for the final notification and verifies the pattern. This
+/// measures the raw nixl/UCX put path the ring rides on — single-stream
+/// vs pipelined is controlled by `iters` in flight (all posted before any
+/// completion wait, so `iters` > 1 IS concurrency).
+/// The `--bidi` rest-arg makes BOTH ranks send simultaneously (the ring's
+/// traffic shape: every rank sends and receives over the same ep pair).
+impl NixlWire {
+    pub fn putbw_sender(&mut self, iters: usize) -> Result<(), RingError> {
+        let bytes = self.data.v.len() * 4;
+        // deterministic pattern in my buffer
+        for i in 0..self.data.v.len() {
+            self.data.v[i] = crate::schedule::prng_f32(0xBEEF, 0, i);
+        }
+        let mut reqs = VecDeque::new();
+        let t0 = std::time::Instant::now();
+        for k in 0..iters {
+            let local = Self::dlist(self.data.addr(), bytes)?;
+            let remote = Self::dlist(self.succ.data_addr, bytes)?;
+            let mut args = OptArgs::new().map_err(|e| RingError(format!("optargs: {e:?}")))?;
+            if k + 1 == iters {
+                args.set_has_notification(true)
+                    .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
+                args.set_notification_message(&b"R#PUTBW_DONE"[..])
+                    .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
+            }
+            let req = self
+                .agent
+                .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
+                .map_err(|e| RingError(format!("putbw create: {e:?}")))?;
+            self.agent
+                .post_xfer_req(&req, None)
+                .map_err(|e| RingError(format!("putbw post: {e:?}")))?;
+            reqs.push_back(req);
+        }
+        let posted = t0.elapsed();
+        // wait for ALL completions
+        while !reqs.is_empty() {
+            let mut i = 0;
+            while i < reqs.len() {
+                let st = self
+                    .agent
+                    .get_xfer_status(&reqs[i])
+                    .map_err(|e| RingError(format!("putbw status: {e:?}")))?;
+                if st == XferStatus::Success {
+                    reqs.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let total = (bytes as u64 * iters as u64) as f64;
+        println!(
+            "PUTBW_SEND bytes={bytes} iters={iters} post_ms={:.3} total_s={:.6} gb_s={:.3} post_gb_s={:.3}",
+            posted.as_secs_f64() * 1e3,
+            dt,
+            total / dt / 1e9,
+            total / posted.as_secs_f64() / 1e9,
+        );
+        Ok(())
+    }
+
+    /// Bidirectional variant: BOTH ranks send `iters` whole-buffer writes to
+    /// their successor while also receiving — the ring's exact traffic
+    /// shape (every ep carries both directions). Bandwidth only: the
+    /// buffers are simultaneously source and destination, so no pattern
+    /// verification.
+    pub fn putbw_bidi(&mut self, iters: usize) -> Result<(), RingError> {
+        let bytes = self.data.v.len() * 4;
+        for i in 0..self.data.v.len() {
+            self.data.v[i] = crate::schedule::prng_f32(0xBEEF, self.rank, i);
+        }
+        let mut reqs = VecDeque::new();
+        let t0 = std::time::Instant::now();
+        for k in 0..iters {
+            let local = Self::dlist(self.data.addr(), bytes)?;
+            let remote = Self::dlist(self.succ.data_addr, bytes)?;
+            let mut args = OptArgs::new().map_err(|e| RingError(format!("optargs: {e:?}")))?;
+            if k + 1 == iters {
+                args.set_has_notification(true)
+                    .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
+                args.set_notification_message(&b"R#PUTBW_DONE"[..])
+                    .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
+            }
+            let req = self
+                .agent
+                .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
+                .map_err(|e| RingError(format!("putbw create: {e:?}")))?;
+            self.agent
+                .post_xfer_req(&req, None)
+                .map_err(|e| RingError(format!("putbw post: {e:?}")))?;
+            reqs.push_back(req);
+        }
+        let mut notif_done = false;
+        while !reqs.is_empty() || !notif_done {
+            let mut i = 0;
+            while i < reqs.len() {
+                let st = self
+                    .agent
+                    .get_xfer_status(&reqs[i])
+                    .map_err(|e| RingError(format!("putbw status: {e:?}")))?;
+                if st == XferStatus::Success {
+                    reqs.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if !notif_done {
+                self.agent
+                    .get_notifications(&mut self.notifs, None)
+                    .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+                let drained = self
+                    .notifs
+                    .take_notifs()
+                    .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+                for (_a, msgs) in drained {
+                    for m in msgs {
+                        if m.contains("PUTBW_DONE") {
+                            notif_done = true;
+                        }
+                    }
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let total = (bytes as u64 * iters as u64) as f64;
+        println!(
+            "PUTBW_BIDI rank={} bytes={bytes} iters={iters} total_s={:.6} gb_s={:.3}",
+            self.rank,
+            dt,
+            total / dt / 1e9,
+        );
+        Ok(())
+    }
+
+    pub fn putbw_receiver(&mut self) -> Result<(), RingError> {
+        let t0 = std::time::Instant::now();
+        loop {
+            self.agent
+                .get_notifications(&mut self.notifs, None)
+                .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            let drained = self
+                .notifs
+                .take_notifs()
+                .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+            let mut done = false;
+            for (_a, msgs) in drained {
+                for m in msgs {
+                    if m.contains("PUTBW_DONE") {
+                        done = true;
+                    }
+                }
+            }
+            if done {
+                break;
+            }
+            if t0.elapsed().as_secs() > 120 {
+                return Err(RingError("putbw receiver timeout".into()));
+            }
+            std::hint::spin_loop();
+        }
+        // verify the pattern landed
+        let mut bad = 0usize;
+        for i in 0..self.data.v.len() {
+            let want = crate::schedule::prng_f32(0xBEEF, 0, i);
+            if self.data.v[i].to_bits() != want.to_bits() {
+                bad += 1;
+            }
+        }
+        println!(
+            "PUTBW_RECV ok={} elems={} first_notif_s={:.6}",
+            bad == 0,
+            self.data.v.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        if bad > 0 {
+            return Err(RingError(format!("putbw pattern mismatch: {bad} elems")));
+        }
+        Ok(())
     }
 }

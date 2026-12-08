@@ -787,8 +787,36 @@ fn dequant_tq1(data: &[u8], num_elements: usize) -> Vec<f32> {
     output
 }
 
-fn tensor_data_size(dtype: GgmlType, num_elements: u64, _dims: &[u64]) -> u64 {
-    match dtype {
+/// Upstream Q2_0 is QK=64, 18 B/block. A byte_size below that floor
+/// panics deep in dequant_q2_0/vec_dot (slice out of range); the dropped
+/// gen-1 PrismML layout (QK=128, 34 B/block) always matches it -- fail
+/// loudly at the loader boundary instead.
+fn check_q2_0_layout(
+    dtype: GgmlType,
+    name: &str,
+    byte_size: usize,
+    ne: usize,
+) -> Result<(), String> {
+    if dtype != GgmlType::Q2_0 || byte_size >= (ne / 64) * 18 {
+        return Ok(());
+    }
+    Err(if byte_size == (ne / 128) * 34 {
+        format!(
+            "tensor '{name}' uses the dropped gen-1 PrismML Q2_0 layout \
+             (QK=128, {byte_size} bytes for {ne} elements). Re-convert the model \
+             with a current PrismML/llama.cpp toolchain (the upstream Q2_0 it \
+             produces, QK=64/18 B, is what tempura reads)"
+        )
+    } else {
+        format!(
+            "tensor '{name}' declares Q2_0 but holds {byte_size} bytes for \
+             {ne} elements (expected {}): corrupt or unknown layout",
+            (ne / 64) * 18
+        )
+    })
+}
+
+fn tensor_data_size(dtype: GgmlType, num_elements: u64, _dims: &[u64]) -> u64 {    match dtype {
         GgmlType::F32 => num_elements * 4,
         GgmlType::F16 | GgmlType::BF16 => num_elements * 2,
         GgmlType::Q4_0 => (num_elements / 32) * 18,
@@ -810,7 +838,8 @@ fn tensor_data_size(dtype: GgmlType, num_elements: u64, _dims: &[u64]) -> u64 {
             num_elements / 4 + 4
         }
         GgmlType::TQ2_0 => (num_elements / 256) * 66,
-        GgmlType::Q2_0 => (num_elements / 128) * 34, // QK=128: 2-byte f16 scale + 32 bytes packed
+        // Upstream ggml Q2_0 (Bonsai 2): QK=64, 2-byte f16 scale + 16 packed
+        GgmlType::Q2_0 => (num_elements / 64) * 18,
         GgmlType::TL1 => {
             // ARM TL1 LUT format: 2-bit packed + 32-byte alignment
             num_elements / 4 + 32
@@ -2504,6 +2533,8 @@ impl GgufLoader {
 
             let tensor_data = &data[abs_offset..abs_offset + byte_size];
             let ne = num_elements as usize;
+            check_q2_0_layout(tv.dtype, &tv.name, byte_size, ne)
+                .map_err(LoadError::GgufParse)?;
             let mapped_name =
                 map_gguf_name(&tv.name, arch).unwrap_or_else(|| tv.name.clone());
 
@@ -3331,6 +3362,23 @@ mod tests {
     use super::*;
 
     const GGUF_ALIGNMENT: usize = 32;
+
+    #[test]
+    fn test_q2_0_gen1_layout_rejected_cleanly() {
+        // 256 elements: upstream Q2_0 = 4 blocks x 18 B = 72 B; the
+        // dropped gen-1 PrismML layout = 2 blocks x 34 B = 68 B.
+        let gen1 = check_q2_0_layout(GgmlType::Q2_0, "t", 68, 256).unwrap_err();
+        assert!(gen1.contains("gen-1 PrismML Q2_0"), "got: {gen1}");
+        // Upstream size passes.
+        assert!(check_q2_0_layout(GgmlType::Q2_0, "t", 72, 256).is_ok());
+        // A larger-than-expected buffer is not this check's problem.
+        assert!(check_q2_0_layout(GgmlType::Q2_0, "t", 80, 256).is_ok());
+        // A short buffer that is NOT the gen-1 shape: corrupt-layout error.
+        let corrupt = check_q2_0_layout(GgmlType::Q2_0, "t", 60, 256).unwrap_err();
+        assert!(corrupt.contains("corrupt or unknown layout"), "got: {corrupt}");
+        // Other dtypes pass through untouched.
+        assert!(check_q2_0_layout(GgmlType::Q8_0, "t", 60, 256).is_ok());
+    }
 
     /// The loader's private legacy-quant dequants must match the
     /// kernels crate's ggml reference EXACTLY (the split-half nibble

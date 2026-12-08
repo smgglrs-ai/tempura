@@ -1,3 +1,12 @@
+//! NOTE: aarch64 needs nightly feature gates for NEON f16 / dotprod intrinsics
+//! (stdarch_neon_f16, f16, stdarch_neon_dotprod) and the ARM yield hint
+//! (stdarch_arm_hints). The toolchain is already pinned to nightly via
+//! rust-toolchain.toml. x86_64 builds are unaffected.
+#![cfg_attr(target_arch = "aarch64", feature(stdarch_neon_f16))]
+#![cfg_attr(target_arch = "aarch64", feature(stdarch_neon_dotprod))]
+#![cfg_attr(target_arch = "aarch64", feature(stdarch_arm_hints))]
+#![cfg_attr(target_arch = "aarch64", feature(f16))]
+
 pub use tempura_kernel_api::{
     AllReduce, Attention, AttentionMode, CompressedKV, DeltaNet, Dequantize, GuidedDecoder,
     KernelError, KvCacheCompressor, LayerNorm, MatMul, MatMulQ, QuantDtype, QuantizedTensor,

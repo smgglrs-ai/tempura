@@ -1,6 +1,6 @@
 // Run: cargo test --package tempura-kernels --release -- ggml_bench --nocapture --ignored
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod bench_tests {
     use super::super::blocks::*;
     use super::super::helpers::f32_to_f16;

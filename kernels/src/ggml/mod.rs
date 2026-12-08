@@ -25,6 +25,8 @@ pub mod ops_llama_simd;
 pub mod quantize;
 pub mod cpu_impl_llama;
 pub mod quants_llama;
+#[cfg(target_arch = "aarch64")]
+pub mod quants_llama_neon;
 pub mod quants_llama_avx;
 pub mod quants_llama_avx512;
 pub mod quants_llama_generic;
@@ -46,6 +48,8 @@ pub mod types;
 pub mod unary_ops_llama;
 pub mod vec_dot;
 pub mod vec_dot_avx2;
+#[cfg(target_arch = "aarch64")]
+pub mod vec_dot_neon;
 pub mod vec_llama;
 pub use blocks::*;
 pub use types::*;

@@ -40,7 +40,11 @@ impl MemWorld {
                 })
             })
             .collect();
-        MemWorld { peers, slot_elems, slots }
+        MemWorld {
+            peers,
+            slot_elems,
+            slots,
+        }
     }
 
     pub fn wire(&self, rank: u32) -> MemWire {
@@ -73,7 +77,13 @@ pub struct MemWire {
 }
 
 impl RingWire for MemWire {
-    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
+    fn post_segment(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        dest: SegmentDest,
+        tag: u64,
+    ) -> Result<(), RingError> {
         let len = ehi - elo;
         let payload = {
             let d = self.me.data.lock().unwrap();
@@ -120,7 +130,12 @@ impl RingWire for MemWire {
         Ok(self.me.rx.lock().unwrap().try_recv().ok())
     }
 
-    fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError> {
+    fn reduce_stage_into_data(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        slot: usize,
+    ) -> Result<(), RingError> {
         let len = ehi - elo;
         let add = {
             let st = self.me.stage.lock().unwrap();
@@ -143,5 +158,34 @@ impl RingWire for MemWire {
 
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
         Ok(self.me.data.lock().unwrap().clone())
+    }
+
+    fn copy_in(&mut self, src: &[f32]) -> Result<(), RingError> {
+        // Prefix semantics: the wire may be sized for a MAX shape while a
+        // given collective runs at a smaller per-call elems (the AllReduce
+        // bridge re-chunks per call).
+        let mut d = self.me.data.lock().unwrap();
+        if src.len() > d.len() {
+            return Err(RingError(format!(
+                "copy_in: {} elems into a {}-elem wire",
+                src.len(),
+                d.len()
+            )));
+        }
+        d[..src.len()].copy_from_slice(src);
+        Ok(())
+    }
+
+    fn copy_out(&self, dst: &mut [f32]) -> Result<(), RingError> {
+        let d = self.me.data.lock().unwrap();
+        if d.len() < dst.len() {
+            return Err(RingError(format!(
+                "copy_out: {} elems out of a {}-elem wire",
+                dst.len(),
+                d.len()
+            )));
+        }
+        dst.copy_from_slice(&d[..dst.len()]);
+        Ok(())
     }
 }

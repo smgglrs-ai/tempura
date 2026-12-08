@@ -118,6 +118,527 @@ TTFT p50 -16% / p95 -33% at c=1, bit-exact by gate)**
   (hybrid/qwen4/MLA/gemma4 — needs their state on the wire class);
   async/deferred store (the D2H sync + copy are engine-tick-blocking
   after the first token).
+**STATUS 2026-12-08g (TENSOR PARALLELISM PHASE — ROUND 24: THE
+NOTIFICATION CHAIN COLLAPSED + THE TRANSPORT LAYER FIXED, branch
+`tp-batch` off origin/main @ b79b7cd. THE HEADLINE IS TWO-DISCOVERY:
+(1) the ring's per-segment overhead chain (one NIXL post + notification
++ ack per 16 KiB segment) is GONE — the driver now coalesces runs of
+consecutive segments into ONE merged write with ONE range notification
+and ONE ack per spin (5-8x at prefill shapes, decode collective
+317 → 47 µs cross-node); (2) the GB10 UCX stack was built --without-
+verbs in round 21 — ALL cross-node RMA rode emulated TCP puts at
+~0.5-0.8 GB/s. Rebuilt with verbs (mlx5 RC, 13.4 GB/s/device) the raw
+put ceiling is 11.6 GB/s and the ring's cross-node large-shape
+throughput went 0.19-0.25 → ~1.2 GB/s. ENGINE TP=2 on fishtank x86:
+176.6 tok/s prefill vs mono 78-79 = 2.26x, BIT-EXACT gate PASS. The
+remaining 1.2-vs-11.6 gap is attributed and the discriminating
+experiment is coded but QUEUED: all three GB10s are occupied by a
+foreign 3-node vLLM deployment (93-97 GB each) — NO fabric gates, no
+GB10 engine re-measure this round; they are the explicit pending
+items.)**
+
+- **(0) PROFILE FIRST — the decomposition that drove everything
+  (TP_RING_PROF instrumentation: per-phase ns aggregates + a per-tag
+  post/complete/notif/consume timeline, joinable across processes via
+  system-wide CLOCK_MONOTONIC).** Loopback N=2, v1 protocol, per
+  segment: post 17-30 µs, xfer_status scan 4-15 µs, ack post 12-28 µs,
+  true notification latency ~40-70 µs (TCP stack) — 50-100x the wire
+  time of a 16 KiB segment at the ~12 GB/s fabric. Per collective:
+  4 KiB (decode shape) 201 µs; 512 KiB 2.5 ms; 4 MiB ~28 ms (loopback
+  UCX) / 0.18-0.25 GB/s cross-node. THE ROUND-23 ATTRIBUTION ERROR,
+  CORRECTED: the "~3.5 ms per collective" decode cost was
+  total-step ÷ 56, not the ring — the ring is ~11 ms of the 210 ms GB10
+  TP=2 decode step (56 × 201 µs); the decode wall is the CPU forward
+  itself. AND THE BENCH-MEASUREMENT BUG, CORRECTED: tp-ring bench's
+  per-element splitmix fill (42 ms at 16 MiB) ran between iterations
+  with no barrier, so every rank's timed collective absorbed the PEER's
+  fill time — all earlier multi-process bench numbers at large shapes
+  were fill-inflated (the tag timeline proved it: rank 0's sends span
+  3 ms while the "collective" measured 26-57 ms). Bench now fills with
+  a cheap deterministic pattern (gate keeps prng — bit-exactness).
+- **(1) WHAT LANDED IN THE CRATE (bit-exactness invariant throughout —
+  batching changes WHEN bytes move, never the reduction order; the
+  order-faithful reference contract untouched).**
+  - RUN COALESCING (designs a+b+d combined): `run_allreduce`'s send
+    loop builds maximal runs of consecutive schedule segments (same
+    step, dependencies satisfied, RS slot-ring non-wrapping) and the
+    wire posts each run as ONE NIXL Write with ONE notification whose
+    message covers the tag RANGE "R#lo-hi" (a single write's completion
+    places all the run's bytes — no cross-segment ordering assumptions;
+    the wire verifies the driver's contiguity contract and fails loudly
+    on violation). ACK BATCHING: the per-arrival `post_ack` is gone —
+    the loop-level once-per-spin `post_ack(rs_consumed)` batches the
+    reverse write (deadlock-safe: the outer loop always reaches it
+    before blocking). Bisect switch `TEMPURA_RING_NO_BATCH=1` restores
+    the v1 per-segment protocol for same-binary A/B; run cap
+    `TEMPURA_RING_BATCH_SEGS=K` bounds coalescing for concurrency
+    sweeps. Measured (a772 loopback, 512 KiB collective): v1 2971 µs →
+    coalesced 674 µs (4.4x); with 256 KiB segments 237-254 µs
+    (2.0-2.2 GB/s, ~10x). Cross-node decode collective (4 KiB):
+    317 → 47 µs (6.8x — the RDMA notif chain, see (2)).
+  - putbw PROBE (new `tp-ring rank putbw` subcommand): raw
+    back-to-back whole-buffer writes over the exact nixl/UCX stack —
+    THE transport-ceiling measurement (the ring's ceiling, not iperf's).
+    A `--bidi` variant (both ranks sending concurrently — the ring's
+    traffic shape) is coded but UNMEASURED (queued, see (5)).
+  - WASHES, RECORDED HONESTLY: (i) the fold-vectorization commit — the
+    reduce loop's zip form is strictly better code but the "0.4 GB/s
+    scalar fold" motivation was an ARITHMETIC ERROR on my part (the
+    measured fold was already 5-7 GB/s; 154 µs was per 1 MiB segment,
+    not per 256 KiB); kept, motivation corrected in the commit trail.
+    (ii) slots 16→64/128 and BATCH_SEGS {1,2,4} sweeps at 16 MiB: all
+    within noise (1.09-1.19 GB/s) — the ack gate is NOT the residual
+    bottleneck (refuted). (iii) `max_inflight` high-water prof marks
+    PROVED the single-stream-concurrency hypothesis WRONG at protocol
+    level: the ring already had 12 MiB in flight (≥ the ~3.4 MB BDP at
+    12 GB/s × 0.27 ms RTT) while doing 0.6 GB/s.
+- **(2) THE TRANSPORT LAYER (the bigger discovery).** Round 21 built
+  UCX 1.23.0 `--without-verbs` (headers not found then), so nixl's UCX
+  plugin had NO RDMA: every cross-node put rode emulated TCP — the
+  round-21 "single 16 MiB put = 0.45-0.81 GB/s" and every cross-node
+  ring number to date measured THAT. The system HAS rdma-core +
+  libibverbs + devel headers (9b99; a772 got the built prefix copied —
+  only the devel headers were missing there). Rebuilt UCX 1.23.0
+  `--with-verbs --enable-mt --without-cuda` into `~/.local/ucx123ib`
+  on both nodes (no-root; nixl 1.5.2 loads it purely via
+  LD_LIBRARY_PATH ordering — same 1.23.0 ABI). mlx5_0/1 RC domains at
+  13.4 GB/s/device appear; the nixl GPU/TLS gotcha is unchanged (never
+  set UCX_TLS on GB10; pin `UCX_NET_DEVICES=mlx5_0:1` on 9b99 /
+  `mlx5_1:1` on a772 — the PCI map is symmetric: enp1s0f0np0=mlx5_0,
+  enp1s0f1np1=mlx5_1, enP2p1s0f0np0=mlx5_2, enP2p1s0f1np1=mlx5_3;
+  UNPINNED device selection picks the d33b-facing mlx5_2/3 and the ep
+  dies "Destination is unreachable"). MEASURED on the verbs stack
+  (putbw, 9b99↔a772): 1 × 16 MiB put = **11.6 GB/s** (1.45 ms); 8 ×
+  2 MiB = 9.3; 16 × 1 MiB = 7.7; 64 × 256 KiB = 5.0 GB/s. Ring
+  cross-node after (1)+(2): 512 KiB collective ~490 µs (1.06 GB/s),
+  4 MiB 3.45 ms (1.21), 16 MiB 49 ms (1.37 GB/s) — 5-6x over the TCP
+  plateau, ABOVE the old single-put TCP class (0.5-0.8), still 8-9x
+  below the verbs single-put ceiling. The residual gap is the
+  dependency-gated lockstep chain (each 16 MiB run's notif+fold+ack
+  serializes ~4 stages; timeline-attributed) PLUS nixl's per-post
+  machinery (every postXfer appends an EP FLUSH to the request and
+  queues the notif AM behind it — completion semantics that interact
+  with the chain); the bidi putbw discriminator (does concurrent
+  bidirectional traffic alone collapse the ep to ~1.2 GB/s?) is the
+  FIRST queued experiment.
+- **(3) PRIOR ART (vLLM/Dynamo, read as directed).** vLLM's
+  nixl_connector was NOT locally present (no venv checkout on this
+  laptop — recorded); the nixl 1.5.2 source (~/Code/github.com/
+  ai-dynamo/nixl152) IS, and answers the same questions from the
+  engine side: (a) the UCX plugin ALREADY runs the event-driven
+  pattern internally — `nixlUcxSharedThread` polls `poll()` on
+  `ucp_worker_get_efd()` and arms after progress (the round's
+  "event-driven vs polled" question: nixl is event-driven at the
+  worker level; our USER-level get_notifs spin sits above it and is
+  not the floor — 4.15 M no-op lock-swap calls cost 0.24 µs each);
+  (b) the production transfer shape is GROUPED descriptor lists — one
+  xfer per request, descs paired by index (the p24 round-15 lesson's
+  pattern; our merged runs are the ring-shaped approximation: one
+  write per run instead of one per request); (c) postXfer's per-request
+  ep-flush + notif-queueing is the machinery our chain pays per run.
+  VERDICT: grouped-puts-through-NIXL (what we now do) is the prior-art
+  shape; a raw-UCX nbx+callback hot path bypassing nixl remains the
+  recorded STRUCTURAL follow-up if the bidi discriminator pins the
+  residual gap on the nixl ep machinery.
+- **(4) GATES (x86 fishtank — the GB10s were taken mid-round, see (5);
+  fishtank has its own nixl152-ucx123 stack + the model).** tp-ring
+  unit 12/12 (driver run-coalescing gated in-process over MemWire:
+  bit-exact vs the reference N=2..4, varying-elems sequences); loopback
+  multi-process NIXL N=2/3/4 PASS ×3 (merged-write + range-notif
+  protocol on real UCX); **TP-WIRE-PIPELINE PASS** (Qwen3-0.6B-Q8_0,
+  128 tokens, TP=2 loopback over real NIXL/UCX, fingerprint
+  5fbf433ef1a48679 IDENTICAL across ranks AND the order-faithful
+  reference; greedy argmax matches mono) — run three times: default
+  coalesced, TEMPURA_RING_NO_BATCH=1 (v1 arm, same fingerprint), and
+  the new 65536 seg default. ENGINE NUMBERS (fishtank, release):
+  prefill 128 tokens TP=2 median 0.725 s = **176.6 tok/s** vs mono
+  78-79 tok/s (**2.26x**); the ring is ~5% of the step (56 × ~700 µs);
+  v1-vs-coalesced on loopback is a WASH at engine shapes (both
+  176.6-176.9 — the coalescing win is a FABRIC-CLASS lever; the
+  GB10/fabric engine re-measure is queued). tp_gate's default
+  seg_elems is now 65536 (the cross-node sweep optimum; bit-exactness
+  is seg-size-invariant, unit-gated).
+- **(5) QUEUED — the GB10 fleet is occupied (foreign 3-node vLLM
+  deployment, 93-97 GB/node, started together mid-round; nothing was
+  touched). When free (check `free -g` + ps first):** (a) the fabric
+  gate battery on 9b99↔a772 over the VERBS stack with the merged
+  protocol (run-gb10-pipeline + the verbs env: LD_LIBRARY_PATH
+  ucx123ib-first, UCX_NET_DEVICES mlx5_0:1/mlx5_1:1 — the scripts need
+  the verbs env plumbed); (b) the ENGINE TP=2 re-measure on a772
+  (round-23 baselines: 37.8 tok/s prefill / 0.21 s decode) with the
+  coalesced+verbs ring — the cross-node engine gate (tp-wire run.sh
+  variant with the rank on the peer node) does not exist yet, it is
+  the natural extension; (c) the bidi putbw discriminator; (d) the
+  dual-rail follow-up (the second 200G link, mlx5_1↔mlx5_0 on
+  10.12.2.x, is idle — two wires striped would double the ceiling);
+  (e) the raw-UCX nbx hot path if (c) pins the gap on nixl.
+- **(6) BRANCH STATE.** origin/tp-batch, 12 commits, every step
+  committed -s and gated. The verbs UCX prefixes (~/.local/ucx123ib on
+  9b99+a772) are ENVIRONMENT, not repo — recorded here and in the
+  scripts' comments. Next round: (5a)-(5b) when the fleet frees; the
+  tp-wire cross-node gate script; then the dual-rail design.
+
+
+Branch origin/tp-wire (19 commits, tip e017edd) was a clean descendant
+of main @ 8b71f7a; by merge time main had advanced to ddd34cf (the
+guidellm + mainfix landings) — re-merged --no-ff onto ddd34cf, the ONLY
+conflict the duplicate 2026-12-08e status letter (this entry relabeled
+08f; content untouched). Tree-diff vs origin/tp-wire verified: the
+tp-wire deltas are exactly the branch's (allreduce.rs, engine/src/tp.rs,
+tp-ring copy_in/copy_out + reorder-buffer growth, scripts/tp-wire/,
+AGENTS.md, status 08f) on top of main's ddd34cf content. THE MERGE'S
+OWN BATTERY on fishtank x86, run on the MERGED tree (2b80653): workspace
+test --exclude tempura-bench-gpu ALL GREEN 0 failures (engine 337/0 —
+includes mainfix's new qwen4 test; kernels 597/0 + 2 ignored; tp-ring
+12/0); kernels also green under --features oxide-gemv (652/0 + 5) and
+cuda,oxide-gemv (same) — the branch's recorded "601/0" is a
+feature-selection count difference, not a failure; engine nixl battery
+(nixl152+ucx123): engine-nixl 342/0 + all 7 --ignored passed,
+server-nixl 89/0; pd-quality gemma all-5-arms bit-exact nll 14548.260667
+bits 40cc6a215d8c1ec1 AND qwen3 8-chunk all-5-arms nll 6270.444003 bits
+40b87e71aa2b214d — both EXACTLY the standing anchors, zero regression.
+NOT re-run: the TP=2 pipeline gate itself (aarch64, ran on a772 at the
+branch tip — PASS, fingerprint bb6019c0b34ceae2); its x86 class is
+covered by the branch's in-process transport unit tests (in the green
+engine suite). Battery also run pre-rebase on the tp-wire tree itself
+with identical results (16-chunk qwen3 additionally bit-exact across
+arms, nll 13156.103714).)**
+
+**STATUS 2026-12-08e (branch `mainfix`: THE guidellm MERGE BLOCKER FIXED
++ the merge landed. Root cause of `test_qwen4_decode_graph_matches_eager`
+failing on main since the qwen4-prefill merge (2403e43): commit 8c31081's
+n_visible==0 tail-cells arm in `q4_qsa_prefill_gpu` wrote the ascending
+cell ids as `rank - n_tail + 1 + i` — on that arm `n_tail == rank+1`
+ALWAYS (n_visible==0 means rank+1 < kpool), so the intermediate
+`rank - n_tail` is -1 in usize: a debug-build 'attempt to subtract with
+overflow' panic on the FIRST prefill token of any fresh kpool>=2 session
+routed through the device QSA prefill arm (the tiny-config decode-graph
+test; release builds wrap, so only cargo test saw it). Fixed as
+`rank + 1 - n_tail + i` (identical value, no intermediate underflow).
+The four prefill-residency arms were audited for the same class — the
+other subtractions are guarded (`host_len - slot.len`,
+`n_complete - slot.pooled_len`, the `completing`-gated
+`(position+1)/kpool - 1`). ALSO: gen-1 PrismML Q2_0 GGUF files now fail
+CLEANLY at the loader boundary (check_q2_0_layout names the dropped
+layout instead of panicking in dequant — the 2026-12-08d (5)/(e) item),
+and tensor_data_size's stale gen-1 Q2_0 formula is fixed. Gates: the
+failing test green on fishtank, full engine cutile serial suite green,
+the full local suite green; `guidellm` (b91120f) merged into main.**
+
+**STATUS 2026-12-08f (TENSOR PARALLELISM PHASE — ROUND 23: THE ENGINE
+WIRING, branch `tp-wire` off origin/main @ 8b71f7a. THE RING IS NOW AN
+`AllReduce` AND A TP=2 LLAMA-CLASS SHARDED FORWARD RUNS ON IT — GATED
+BIT-EXACT vs the order-faithful reference ON THE REAL MODEL (Qwen3-0.6B
+Q8_0, two processes over NIXL/UCX on gx10-a772), AND MEASURED FASTER
+THAN TP=1 on the same node: prefill 1.30x, decode 2.0x.)**
+
+- **(1) THE TRAIT BRIDGE (kernels + tp-ring).** `RingAllReduce<S:
+  RingWire>` in `kernels/src/allreduce.rs` implements `kernel-api`'s
+  `AllReduce` exactly per the round-22 design note §5: the wire + RingCtx
+  behind `&self` Mutexes, copy-in / `run_allreduce` / copy-out,
+  `verification_tier() = Tested` (bit-exact gated vs
+  `ring_reference`; the driver loop is still not Kani/Verus-covered —
+  the schedule math is). kernels gains a `tp-ring` dep (default features,
+  pure std — no NIXL in kernels; the NIXL transport enters at the ENGINE
+  layer through its `nixl` feature, which now also turns on
+  `tp-ring/nixl`). SHAPE POLICY: the wire is allocated at a MAX element
+  count and each `sum_in_place` call RE-CHUNKS at `data.len()` — a TP
+  forward allreduces `seq_len * hidden` and seq_len varies between
+  prefill chunks and decode steps; per-call segments stay within the
+  stage-slot bound (slot sizing derives from the max shape), and the
+  cross-collective monotone tag/ack discipline carries the shape changes
+  (new tp-ring gate: sequential varying-elems collectives on one wire).
+  `RingWire` grew `copy_in`/`copy_out` (prefix semantics) +
+  `flush_grace`; `NixlWire` is now `unsafe impl Send` (single-owner
+  behind the bridge Mutex — the p24 backend's discipline).
+- **(2) A FABRIC-GATE PROTOCOL FIX (found by the round, not by the
+  unit gates — recorded honestly).** The first GB10 gate run's DECODE leg
+  (1-token steps after a 128-token prefill) failed with `arrival tag
+  2691 outside [2687, 2690)`: the driver's arrival window allowed ONE
+  iteration of tag slack, which assumes UNIFORM collective shapes. With
+  mixed shapes a peer's step-0 sends for its NEXT collective (gated only
+  by slot backpressure, not by our progress) can sit beyond `2 *
+  recv_total` in tag space. FIXED: any FUTURE tag is accepted into the
+  persistent reorder buffer (stale tags `< expected` still fail loudly);
+  the buffer stays bounded by the peer's in-flight window (slots +
+  MAX_OUTSTANDING + the data-dependency gate). The in-process
+  varying-elems test passed pre-fix because the threads-lockstep MemWire
+  never built the cross-collective skew the real transport does — the
+  loopback/fabric gates are not optional.
+- **(3) THE SHARDED FORWARD (engine/src/tp.rs, llama-class only this
+  round — the Megatron pattern).** Column-parallel `q/k/v_proj` (per-head
+  CONTIGUOUS ranges) + `gate/up_proj` (contiguous intermediate ranges) =
+  exact output slices, no reduction; row-parallel `o_proj` (over the
+  rank's q heads) + `down_proj` (over the rank's intermediate range) =
+  partial `[seq, hidden]` outputs, ONE ring allreduce per sublayer at the
+  residual add (the two-chunk-per-layer classic). Replicated:
+  embeddings, `lm_head`, all norms, qk-norms (v1 memory story: the vocab
+  tables are NOT sharded — row-parallel lm_head + embedding allgather is
+  a recorded follow-up). Each rank keeps its OWN kv-head-sharded KV cache
+  (`local_config` halves the head counts; the blockwise GQA mapping
+  `kv_head = q_head / (n_heads/n_kv)` makes contiguous q ranges attend
+  exactly to contiguous kv ranges). The sharded loader
+  (`ShardedWeights::load` over any `WeightLoader` — GGUF f32-dequant
+  path included) slices per tensor at load: row slices for
+  column-parallel, strided column gathers for row-parallel; the SLICING
+  FUNCTIONS are shared with the reference so shard bytes are identical
+  by construction. Validation (`validate_llama_class_tp`) enforces the
+  Verus `tensor_parallel.rs` shard invariants (`shard * world == dim`,
+  head-group alignment) and the v1 scope: Llama-arch dense attention,
+  SiluGate, full-dim rope, no hybrid/MoE/MLA/gemma4/qwen4/softcap/SWA/
+  parallel-attn/alibi/rope-scaling/f16-KV — every rejection asserts
+  loudly. `use_f16_kv` is cleared by the gate harness on ALL arms (the
+  f32 path's f16 KV append is x86-only today).
+- **(4) THE GATE — TP=2 ≡ order-faithful reference, BIT-EXACT (gate
+  shape (a), as hoped).** The reference (`forward_tp_reference`) runs
+  each rank's EXACT computation in-process (same shard bytes, same
+  kernel calls, per-rank sessions) and combines the row-parallel
+  partials with `tp_ring::reference::ring_reference` — the ring's
+  numerical spec — instead of the wire. Because f32 add is commutative,
+  the N=2 ring partial combine equals the reference combine bitwise, and
+  every upstream op is an identical call, so TP=2 is bit-exact vs the
+  reference BY CONSTRUCTION — and measured so. Plain TP=1 (single full
+  matmuls) sums the row-parallel dot products in a different order: the
+  TP=2-vs-plain-TP=1 comparison is tolerance-class by construction
+  (unit-pinned < 1e-3 on random tiny configs; on the real model the
+  greedy token MATCHED and the logits fingerprint differs — the recorded
+  order class). GATES: engine unit tests (TP=2 + TP=3 bit-exact over the
+  in-process ring incl. prefill→decode→decode→prefill shape mixes and
+  position carry; TP=1 identity; validation rejections) green on
+  fishtank x86 AND the full engine suite 336/0; the REAL gate
+  `scripts/tp-wire/run.sh` on gx10-a772: Qwen3-0.6B-Q8_0 (f32 dequant),
+  128 pseudo-tokens, coord + rank0 + rank1 as separate processes over
+  real NIXL/UCX (loopback on a772): **TP-WIRE-PIPELINE PASS** — both
+  ranks and the reference print the IDENTICAL fingerprint
+  `bb6019c0b34ceae2`, greedy argmax matches mono (11), 8 decode steps
+  clean. 9b99 was NOT used: the foreign 93 GB vLLM leaves ~8 GB free
+  (checked first); cross-node TP=2 over the fabric is the recorded
+  perf follow-up (the round-22 fabric gate already proves the ring
+  cross-node bit-exact at N=2/N=3; only the engine-level run is
+  missing).
+- **(5) MEASURED (a772, release, 20-core GB10, Qwen3-0.6B Q8_0 → f32
+  dequant — the honest CPU-path comparison; both ranks on ONE node, the
+  ring still exercises the full NIXL/UCX transport):**
+  - prefill 128 tokens: TP=2 median 3.387s = **37.8 tok/s** vs plain
+    TP=1 4.393s = 29.1 tok/s (**1.30x** — each rank does half the
+    memory-bound matmul work; the ring's transport cost is small at
+    512 KiB collectives).
+  - decode 1 token: TP=2 ~**0.21s/step** vs mono ~0.41s (**2.0x** —
+    compute halves and the 56 per-step ring collectives of 1024 elems
+    (4 KiB) cost ~3.5 ms each: the ~65 µs/segment notification+ack
+    round-trip chain, i.e. the ring's recorded v1 ceiling, is the
+    binding cost at small shapes).
+  - The ring's 0.19-0.25 GB/s cross-node plateau (round 22) bounds
+    cross-node TP throughput: notification batching (one notification
+    per K segments) remains THE round-24 perf lever.
+- **(6) SCOPE + NEXT.** One family this round (llama-class dense
+  attention, f32 weights, CPU kernels directly — not the generic
+  pipeline). Rounds 24+: (a) notification batching in tp-ring (the
+  65 µs/segment chain); (b) more families (gemma/GPT-2/Phi quirks) +
+  the generic-pipeline + quantized-weight paths; (c) sharded lm_head +
+  embedding (the vocab tables are replicated today); (d) the server
+  wiring (rank/world config, `--tp-role`); (e) TP=3 real-model gate +
+  cross-node engine run on the fabric when 9b99 frees; (f) a
+  fixed-dims pure-integer schedule harness under the memory cap (the
+  round-22 NOT-VERIFIED verdict stands; the bridge adds no new proof
+  obligations beyond it).**
+
+**STATUS 2026-12-08d (aarch64-port MERGED at 33875ca — MAIN NOW BUILDS
+AND TESTS GREEN ON BOTH ARCHITECTURES; the round-21 blocker is CLOSED.
+Merge agent session, branch `port-merge`: the two LOCAL divergent port
+branches merged into current main — `aarch64-gpu-perf` 38797bd (contains
+`aarch64-port` c604474: workspace-compiles chain, kernel-verify/tl2 x86
+gates, build.rs PTX fallback fix; plus the NEON dotprod Q2_0 host-bridge
+vec_dot, the oxide GEMV grid fix for GB10 SM121a, bench_host_sublayers,
+the Bonsai GB10 three-cause diagnosis) AND its sibling `aarch64-neon`
+355f54d (quants_llama_neon.rs: NEON+dotprod vec_dots q4_K/q6_K/q8_0/q4_0,
+direct llama.cpp arch/arm/quants.c translation, runtime dotprod detect +
+generic fallback). The siblings diverged at fe2682a with DISJOINT kernel
+content (gpu-perf kept only its own Q2_0 vec_dot_neon.rs) — both merged,
+complementary. FRESH GATING for post-port main code (the expected new
+x86-only code from the qwen4/TP rounds): (1) ggml/mod.rs gates the
+vec_dot_neon module to aarch64 — the port branch compiled it UNGATED
+(GB10-only dev; the raw #[target_feature(neon,dotprod)] kernel + stdarch
+aarch64 imports are hard errors on x86_64), same pattern as
+quants_llama_neon; (2) engine kv_cache's to_transfer_f16 roundtrip test
+called is_x86_feature_detected! ungated — gated off non-x86 hosts (f16 KV
+storage is F16C-gated by KvCache::new on aarch64 anyway). GATES (both
+arches = the merge's acceptance): X86 fishtank — workspace build PASS,
+workspace test 1064/0, engine nixl battery (nixl152+ucx123: engine-nixl,
+--ignored 7 passed, server-nixl) ALL PASS, pd-quality gemma all-5-arms
+bit-exact nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 all-5-arms
+nll 6270.444003 bits 40b87e71aa2b214d — both EXACTLY the standing
+anchors, zero x86 regression. AARCH64 gx10-a772 — workspace build
+--exclude bench-gpu PASS (0 errors), kernels 536/0 (every NEON vec_dot
+test green on real dotprod hardware incl. the Q2_0 bit-identity test),
+engine 331/0, tp-ring 11/0. SKIPPED (recorded): the bonus 9b99 GPU smoke
+— a foreign 93 GB vLLM engine leaves ~8 GB free on that node; a
+CUDA-feature aarch64 build would risk the box (hygiene rule). RECORDED
+follow-ups: quants_llama.rs unused-import warnings on aarch64 (cosmetic,
+from the neon branch's dispatch move), the engine's f16 KV store stays
+off aarch64 until the NEON f16 attention path lands, q5_K/q3_K/q2_K NEON
+vec_dots + I2S/TL2 LUT paths off x86 remain open (the neon branch's
+recorded list).**
+
+**STATUS 2026-12-08d (branch `guidellm`: GuideLLM REAL-DATASET
+BENCHMARKING — the realistic-profile measurement layer. GuideLLM
+(vllm-project/guidellm 0.8.1) now drives the production serving path
+with wikitext/ShareGPT workloads at concurrency sweeps; the baselines
+are recorded and the real workloads immediately found one crash (fixed:
+m2p capture on f32 batch weights), two engine livelocks, and the
+qwen4-35B VRAM retention as a hard in-server OOM. The synthetic
+tools/bench numbers are now calibrated against real-profile numbers:
+the recorded short-context decode rates overstate real-workload decode
+~4x on Llama-8B.)**
+
+- **(0) THE LAYER + THE CONTRACT** (AGENTS.md updated): `tools/bench`
+  stays the deterministic synthetic regression gate (bench units);
+  `scripts/guidellm-bench.sh <model.gguf> [wikitext|sharegpt|both]
+  [conc-set]` is the realistic layer — starts the server (VRAM +
+  single-instance checks, `ALLOW_CPU_SERVERS=1` coexists with CPU-mode
+  servers when the GPU is free), derives the datasets once per model
+  tokenizer via /tokenize (sources hash-pinned: wikitext-2 train
+  6707892f..., ShareGPT_V3_unfiltered_cleaned_split.json 35f0e213...),
+  runs GuideLLM `concurrent` profile (greedy temp=0, SSE) and collects
+  JSON reports; `scripts/guidellm-summarize.py` prints the
+  distributions. Datasets live under /data/guidellm-datasets/data/
+  <model-tag>/. CRITICAL ROUTING FACT (why the driver uses
+  /v1/chat/completions): /v1/completions is NON-STREAMING and runs
+  generate() directly on the HTTP thread with a fresh session — it
+  bypasses the engine thread + batch scheduler entirely and hits the
+  shared-wrapper-session hazard the chat handler documents; it must
+  never be a concurrency-benchmark path.
+- **(1) THE TOOL CROSS-CHECK (qwen4 35B @ c=1, the requested
+  corroboration)**: GuideLLM's wikitext run measured TTFT p50 2871ms
+  at p50-552-token prompts ≈ **192 tok/s real prefill** (recorded
+  calibrated number: 201 tok/s — corroborated) and ITL p50 12.7ms ≈
+  **79 tok/s decode** (recorded: ~92 tok/s at short ctx; the delta is
+  the real-context penalty, see (3)). The tool agrees with our known
+  numbers within the context-length class.
+- **(2) THE BASELINE TABLES** (fishtank, greedy, streaming, ctx as
+  noted; full distributions in the JSON reports under
+  /data/guidellm-datasets/data/):
+
+  Llama-3.1-8B Q4_K_M (ctx 32768 → 19788-token pool), wikitext-single
+  (prompt p50 705 tok incl. template, output p50 258):
+  | c | TTFT p50 | ITL p50 | out tok/s (mean) |
+  |---|----------|---------|------------------|
+  | 1 | 148 ms   | 18.0 ms | 52.5 |
+  | 2 | 160 ms   | 25.9 ms | 73.3 |
+  | 4 | 185 ms   | 34.8 ms | 108.6 |
+  | 8 | 218 ms   | 51.7 ms | 144.9 |
+
+  Llama-3.1-8B, sharegpt-multi (prompt p50 924, output p50 190):
+  | 1 | 203 ms | 19.1 ms | 45.6 |
+  | 2 | 217 ms | 32.1 ms | 60.2 |
+  | 4 | 246 ms | 42.9 ms | 84.0 |
+  | 8 | 275 ms | 58.1 ms | 105.0 (mean concurrency reached: 6.2) |
+
+  Bonsai-4B Q2_0_g64 (hybrid family; ctx 8192 → 8192-token pool —
+  the 27B has NO current-format file on the host, see (5)):
+  | c | TTFT p50 | ITL p50 | out tok/s | (wikitext) |
+  | 1 | 2990 ms  | 22.7 ms | 29.0 |
+  | 2 | 3030 ms  | 41.4 ms | 34.7 |
+  (sharegpt c=1: TTFT 6932 ms @ 1507-tok prompts ≈ 217 tok/s prefill,
+  ITL 30.7 ms, 16.7 tok/s; c=2 reached only 1.4 mean concurrency.)
+
+  qwen4-35B (ctx 4096 — the 35B leaves only ~3.1 GiB free after
+  weights+pools): c=1 partial (6 requests, then the OOM in (4)):
+  TTFT p50 2871 ms, ITL p50 12.7 ms. c≥2: NOT MEASURABLE — see (4).
+- **(3) WHAT REAL WORKLOADS EXPOSED (the synthetic bench's blind
+  spots, quantified)**:
+  - **Real-context decode is ~4x slower than the recorded short-ctx
+    numbers**: Llama-8B 52.5 tok/s at ~770-token contexts vs the
+    recorded 216 tok/s tg (the standing numbers come from tools/bench
+    prompts that under-tokenize to near-empty contexts). TTFT p50
+    148 ms at p50-705-token prompts ≈ 5.4k tok/s effective prefill
+    (vs 8.8-9.9k pp128) — prefill holds up far better than decode.
+  - **Concurrency scaling is strongly sublinear with fast ITL
+    degradation**: 8x concurrency → 2.8x aggregate throughput
+    (52.5→144.9) while ITL degrades 2.9x (18→51.7 ms). Per-stream
+    tok/s at c=8 is 18 tok/s. The batch machinery amortizes weights
+    but real contexts add per-row attention + host tick cost.
+  - **NO PREFIX REUSE on multi-turn**: sharegpt TTFT p50 grows with
+    turn history (203→275 ms across concurrency; turn-2 prompts are
+    strictly longer than turn-1 yet TTFT scales with FULL prompt
+    length). Verified in source: the p24 engine path never consults
+    the prefix cache — `BatchScheduler::Sequence::prefix_matched_len`
+    is scaffolding (set 0 at admission, never updated) and
+    SharedPrefixCache is not referenced by the engine loop. The
+    multi-turn prefix-cache hit-rate story on the GPU serving path is
+    unwired (recorded gap; the biggest single lever for multi-turn
+    TTFT).
+  - **KV-pool LIVELOCK under pressure (Llama, ctx-8192 pool, c=8)**:
+    with aggregate KV demand ≈ the pool, the engine enters a
+    swap-in/swap-out + "KV pool exhausted (need 320 pages, 368 free)
+    and no eviction candidate -- deferring" loop with ZERO progress —
+    3943 deferrals + 3671 swaps in ~15 min, requests hang WITHOUT
+    erroring (no liveness anywhere: neither the deferring loop nor
+    the engine-panic path returns errors to clients; GuideLLM just
+    stalls). Workaround for the baselines: bigger pool (ctx 32768 →
+    19788 tokens). Root cause + admission control = recorded open
+    item.
+  - **A second livelock shape (Bonsai-4B hybrid, c=4)**: "KV pool
+    full at admission; requeued" — 3.1M requeue lines, zero progress,
+    pool 8192 tokens vs ~4x1.1k demand (should fit; hybrid sessions
+    apparently hold more or pages leak). Hybrid multi-session serving
+    is effectively c≤2 today.
+- **(4) THE CRASH FIXED + THE qwen4-35B VERDICT**: GuideLLM's FIRST
+  concurrency-2 request on any model with an f32 GEMM weight on the
+  batch path (gemma-3-1b, and any tied-lm_head model) panicked the
+  engine thread: `gemm_any_d2d_batch`'s f32 pooled tiled-GEMM arm
+  calls forward_bt_d2d_into whose cutile chain ends in sync_on —
+  ILLEGAL inside the m2p ragged-graph capture; the failed call
+  consumes the pooled buffer and the fallback's replacement alloc
+  hits DriverError 900 (killing the engine; every subsequent request
+  hangs — no panic isolation). FIXED: the arm now skips while the
+  stream is capturing (cuStreamIsCapturing) and memoizes eager
+  rejections per (slot,n,m) so the pool stays warm across a graph's
+  warm-up/capture passes; the per-row fallback is bit-identical and
+  capture-legal. Unit test added (server chat-content deserializer).
+  ALSO FIXED (same round): the server rejected OpenAI array-form chat
+  content (GuideLLM sends typed-parts arrays for plain prompts) —
+  ChatMessage.content now accepts string or parts. qwen4-35B: the
+  recorded "per-process VRAM retention" open item is now a hard
+  in-server repro — ~6-8 sessions (fewer at concurrency ≥2, when
+  concurrent QSA deepening accelerates it) and
+  `CutileQwen4::deepen_pool` OOM-panics the engine (wrapper
+  grow-only scratch pool; sessions drop but the pool's size classes
+  never shrink). While alive at c≥2 the multi-session decode is
+  pathological: ITL 0.4-1.1 s (vs 13 ms at c=1) with graph
+  re-captures on pool growth. qwen4-35B GPU serving at real context
+  sizes is effectively single-session on 32 GB.
+- **(5) BONSAI 27B NOT RUNNABLE**: every 27B Q2_0 file on the host
+  (both copies byte-identical, md5 01493c0a...) is the DROPPED gen-1
+  PrismML layout (QK=128, 34 B/block — the tensor regions prove it:
+  output.weight's region is exactly 34·ne/128 bytes). The loader
+  fails loudly (correct) but as a PANIC (index overread) rather than
+  a format error — worth a clean error message. The 4B g64 variant
+  is current-format and was benched as the hybrid representative.
+  [FIXED 2026-12-08e: check_q2_0_layout at the loader boundary.]
+- **(6) OPEN (recorded)**: (a) engine-thread panic isolation — a
+  dead engine must fail requests, not hang them; (b) the KV-pool
+  admission/eviction livelocks (both shapes above) need admission
+  control + backpressure, and the deferred request should eventually
+  error; (c) wire prefix matching into the p24 engine path (the
+  field exists); (d) qwen4 wrapper scratch-pool eviction; (e) a
+  clean loader error for gen-1 Bonsai files; (f) ignore_eos is not
+  implemented on the chat path — GuideLLM's fixed-length requests
+  stop at EOS (realistic, but output-length distributions are
+  model-EOS-dependent rather than the requested lengths).
+- **(7) MERGE BLOCKER (pre-existing at origin/main 2403e43, NOT this
+  branch)**: `model::tests::test_qwen4_decode_graph_matches_eager`
+  fails in a clean SERIAL debug run on fishtank with `attempt to
+  subtract with overflow` at engine/src/cutile_gpu_forward.rs:28485
+  (the QSA cells tail staging, `rank - n_tail` class — merged in with
+  qwen4-prefill; release builds wrap so only cargo test sees it).
+  Passes at 0e21f029. Reproduced WITH and WITHOUT this branch's
+  engine change (the change is in the standard-family batch path;
+  the failure is qwen4-specific). This branch is pushed but NOT
+  merged until main is green again — the qwen4-prefill session owns
+  that code. [FIXED 2026-12-08e, branch mainfix — merged.]
+
+
 
 **STATUS 2026-12-08c (branch `qwen4-prefill`: QWEN4 PREFILL RESIDENT —
 the two recorded un-reached items CLOSED. Four staged device arms
@@ -4783,6 +5304,118 @@ cutile tests 272/272 on fishtank, det=OK at every measured (J,S) point.)**
   state; the dead agent's 7691 -> 8681-8728 sweep was the slow state —
   the +13% same-session delta is the honest number). Engine cutile
   tests 272/272 post-fix, local workspace 975/0 post-fix. MERGED.
+**STATUS 2026-12-01c (GB10 Bonsai q2-gpu perf round — branch `aarch64-gpu-perf`,
+dev hosts GB10 d33b/9b99: the 20-30x Ternary-Bonsai-2-4B-Q2_0 regression
+diagnosed to THREE stacked causes; one fixed in-tree (NEON host-bridge dot,
+prefill 8-10 -> 12 tok/s), two recorded as open. DIAGNOSIS (nsys/ncu on
+d33b, decode 176 ms/token): (1) CPU: the hybrid host-bridged attention (8
+layers, Q2_0 q/k/v/o qmm through the mmap weights) ran the SCALAR
+vec_dot fallback at ~0.85 GB/s = 91-109 ms/token — `vec_dot_best` only had
+x86_64/AVX2 dispatch. Fixed: `ggml/vec_dot_neon.rs` adds an aarch64
+dotprod (SDOT) Q2_0 x Q8_0 kernel, BIT-IDENTICAL to the scalar reference
+(exact i32 SDOT sums + the same per-half f32 scaling order; unit test
+asserts bit equality; end-to-end logits fingerprint 766749948761979
+UNCHANGED). Bridge: 55 -> 26.5 ms/token decode, 8.2 -> 4.7 s prefill
+(TODO-quality: none needed, bit-identical). PITFALL FIXED EN ROUTE: a
+per-dot `std::env::var` in the dispatch (TEMPURA_NO_NEON_DOT knob) takes
+the global environ lock and collapses the 20-thread staticpar pool to
+~1x throughput — env reads in per-row hot paths must be OnceLock-cached
+(the knob now is). (2) GPU: the SM clock is PINNED AT 604 MHz of a 3003
+MHz max on these GB10s under full load (9-11 W, no throttle reasons
+active; `nvidia-smi -lgc` is a silent no-op on this platform). Confirmed
+three ways: nvidia-smi during decode (604 MHz @ 95% util), ncu (SM
+Frequency 601 MHz), and instruction-count arithmetic (q2_0_gemv_decode
+n=9216,k=2560: 14.7M instructions in 234 us matches 48 SM x 4 schedulers
+x 604 MHz x 0.65 issue — the kernel is ISSUE-BOUND, i.e. the kernels are
+instruction-efficient but the clock caps them ~5x below the advertised
+max; the 273 GB/s memory-bound floor is unreachable). This explains why
+the oxide q2 kernels (decode GEMV ~27 GB/s effective, rows kernel ~20 ms
+per launch independent of m) look 10-30x off: they were tuned on a 5090
+whose clocks actually boost. Decode budget @ 604 MHz: 43 ms
+q2_0_gemv_decode (168 launches) + 33 ms cutile_gemv_coalesced + 15 ms
+hd_butterfly + 12 ms gdn_recurrent + 26.5 ms CPU bridge + ~45 ms
+sync/launch gaps = ~176 ms. (3) Prefill additionally pays the rows
+kernel ~20 ms x 336 launches = 6.7 s GPU per 128-token forward (same
+issue-bound 604 MHz limit; the sm_121 PTX rebuild + the wrapper grid fix
+(ceil(n/4) -> ceil(n/8), the tail half of the 2x over-launch staged x
+through smem for nothing) moved prefill 8 -> 12 tok/s together with the
+NEON bridge but the kernel itself needs a dp4a/tensor-core class rewrite
+to go further at this clock). Also fixed: oxide_q2_gemv_host grid
+over-launch (3 sites); tools/oxide-gemv PTX rebuilt with
+`cargo oxide build --arch sm_121` (was generic sm_80 JIT; correctness
+suite PASS incl. rows-vs-decode bit identity; crate-root sidecar updated
+on the dev hosts — UNTRACKED artifact, copy via the gpu-remote.sh PTX
+pattern). New CPU-only bench `bench-host-sublayers` (no CUDA init) +
+TEMPURA_QMM_TIMING opt-in sub-timers in the deltanet_host qmm bridge.
+OPEN: (a) GPU attention to remove the host bridge (the recorded
+follow-up; the bridge is still 26.5 ms/token), (b) the 604 MHz clock cap
+is platform-level — worth a driver/firmware check with NVIDIA; identical
+kernel timings on 9b99 and d33b say it is not host-specific, (c) Q2 GEMM
+kernel work (dp4a activation quantization or the q6k-style MMQ batch
+path ported to Q2_0) is the only way to buy back the 5x at this clock,
+(d) cutile_gemv_coalesced (33 ms/token at decode — f32 GEMV users) and
+hd_butterfly (15 ms/token, ~94 launches/token) decode-path slimming.**
+
+**STATUS 2026-12-01c (aarch64 NEON round 1 — branch `aarch64-neon` (off
+`aarch64-port`), bench/test host gx10-a772 / Cortex-X925: first NEON+dotprod
+kernels landed. New `kernels/src/ggml/quants_llama_neon.rs` = direct
+translation of llama.cpp ggml-cpu/arch/arm/quants.c (`__ARM_NEON` +
+`__ARM_FEATURE_DOTPROD` branches); it REPLACES four of the generic-scalar
+aliases at the end of quants_llama.rs: ggml_vec_dot_q4_K_q8_K (the ~62%-of-
+decode-cycles kernel), q6_K_q8_K, q4_0_q8_0, q8_0_q8_0. Entry points
+runtime-detect `dotprod` (X925/A725 have it) and fall back to
+quants_llama_generic otherwise; the 4 `#[target_feature(neon,dotprod)]`
+inner kernels use vdotq_s32/SDOT accumulators, the q6_K `isum -
+32*isum_mins` bias trick, and a folded `-8*sum(q8)` bias for q4_0.
+Correctness: 4 new aarch64-gated tests vs the scalar generic reference on
+random blocks (k=256..11008) — q8_0/q4_0 integer-exact (==), q4_K/q6_K
+within 1e-5 relative (f32 reassociation only); full suite on X925:
+529 passed + 1 ignored (bench) = baseline 525 + 4. Bench
+(`neon_bench_vec_dots --ignored --nocapture`, single core): q4_K 3.0x /
+12.8 GB/s weight streaming, q6_K 1.7x / 10.8 GB/s, q4_0 1.8x / 7.6 GB/s,
+q8_0 ~1.0x (the scalar generic is already LLVM-auto-vectorized there —
+explicit NEON kept for guaranteed codegen). Remaining, ranked for next
+slice: (1) quantized.rs prefill paths q4k_dot_q8_scalar + q6k_dot_block
+(plain-block, BlockQ8K-free shapes — need their own NEON ports, they are
+the pp512 bottleneck), (2) q5_K/q3_K/q2_K vec_dots in quants_llama_neon
+(same alias-replacement pattern), (3) q8_0 via FP16 arithmetic variant
+(llama.cpp uses fp16 vector arith on cores with it — ~2x the SDOT version
+on some parts), (4) I2S/TL2 LUT paths off x86 are stubbed (bigger job),
+(5) SVE2/MMLA variants of q4_K/q6_K for the 2-row nrc=2 GEMM shape.**
+
+**STATUS 2026-12-01b (aarch64 GPU path UP — same branch `aarch64-port`, dev
+host GB10: the full Rust→CUDA toolchain runs natively on aarch64. cuda-oxide
+`rustc-codegen-cuda` backend built with rust 1.99.1 (the SAME toolchain
+combo `scripts/gpu-remote.sh` uses on x86 — the pinned nightly-2026-04-03
+does NOT compile current cuda-oxide: rustc_public API drift in
+mir-importer), `cargo-oxide` installed, and all four oxide kernels compile
+natively: Q2_0, Q4K (incl. its Lean #[verify] obligations — elan/Lean 4.36
+installed, disjoint_writes PROVED, 3 mir.assert bounds elided), Q6K, and
+e4m3 decode-attn. All four kernel test suites PASS on the GB10 GPU (SM
+121a, PTX JIT) with CPU-reference agreement (Q2 rows kernel bit-identical
+to decode kernel; q4k/q6k max_err 0.0; attn max_diff 1e-7).
+`bench-kernels` (cuTile microbench) runs end-to-end: m>=128 matmuls
+3.2-3.7x vs the scalar-aarch64 CPU path, decode-sized GEMV still cuTile-
+slow as on x86 pre-oxide (the oxide GEMV kernels are the fix — wire them
+into bench-real-model next, needs GGUF weights on the node). CPU side:
+kernels test suite 525/525 GREEN (see previous entry).**
+
+**STATUS 2026-12-01 (aarch64 port round 1 — branch `aarch64-port`, dev host
+GB10 / Cortex-X925+A725 / RHEL 10 / nightly-2026-04-03): the FULL WORKSPACE
+now `cargo check`-compiles on aarch64. Method: non-x86 targets alias the
+arch entry points (quants_llama -> quants_llama_generic), scalar fallbacks
+where the math is cheap (q4k_dot_q8, i2s_gemv_cols, i2s_quantize_into,
+attention NEON f16 helpers), and LOUD gating for the AVX2-only fast paths
+(repacked 8x8 GEMM, tiled Q2 LUT, TL2 ternary LUT kernels — the loader
+skips TL2 repacking off x86 so the stubs are unreachable by construction).
+One REAL all-arch bug fixed as a drive-by: kernels/build.rs early-returned
+on `cargo oxide build` failure WITHOUT running ensure_ptx_file, so the
+documented crate-root-PTX fallback never fired and include_bytes!
+hard-failed fresh builds on hosts without oxide binaries. NEON/SVE
+optimization of the hot kernels is INTENTIONALLY DEFERRED (CPU runs the
+generic scalar paths); next: cuda-oxide rustc codegen backend on the GB10
+(aarch64 host, GPU is SM 121a) to bring up the NVIDIA path before the
+SIMD work.**
 
 **STATUS 2026-11-30d (prefill mma FA — the dominant remaining llama.cpp delta
 CLOSED, branch `prefill-fa`: the paged prefill attention now runs on the

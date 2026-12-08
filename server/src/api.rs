@@ -165,15 +165,10 @@ fn default_n() -> u32 {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub role: String,
-    /// OpenAI-compatible content: a plain string OR the content-parts
-    /// array (clients like GuideLLM send multimodal-shaped requests
-    /// even for text-only turns -- `[{"type":"text","text":...}]`).
-    /// Text parts concatenate; non-text parts are dropped (v1: the
-    /// server is text-only).
     #[serde(
         default,
-        deserialize_with = "deserialize_message_content",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_content"
     )]
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,35 +179,27 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
 }
 
-fn deserialize_message_content<'de, D>(d: D) -> Result<Option<String>, D::Error>
+// The OpenAI spec allows message content as a plain string OR an array of
+// typed parts; benchmarking clients (GuideLLM) send the array form for
+// plain-text prompts. Non-text parts are dropped (text-only models).
+fn deserialize_content<'de, D>(d: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum ContentShape {
-        Str(String),
-        Parts(Vec<ContentPart>),
-    }
-    #[derive(Deserialize)]
-    struct ContentPart {
-        #[serde(rename = "type")]
-        ty: String,
-        #[serde(default)]
-        text: Option<String>,
-    }
-    match Option::<ContentShape>::deserialize(d)? {
-        None => Ok(None),
-        Some(ContentShape::Str(s)) => Ok(Some(s)),
-        Some(ContentShape::Parts(parts)) => Ok(Some(
-            parts
-                .into_iter()
-                .filter(|p| p.ty == "text")
-                .filter_map(|p| p.text)
-                .collect::<Vec<_>>()
-                .join(""),
-        )),
-    }
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.map(|v| match v {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Array(parts) => parts
+            .into_iter()
+            .filter_map(|p| {
+                p.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }))
 }
 
 #[derive(Debug, Serialize)]
@@ -443,10 +430,7 @@ async fn chat_completions(
         .map(|m| tempura_engine::ChatMessageInput {
             role: m.role.clone(),
             content: m.content_str(),
-            tool_calls: m
-                .tool_calls
-                .as_ref()
-                .map(|tc| serde_json::to_value(tc).unwrap_or_default()),
+            tool_calls: m.tool_calls.as_ref().map(|tc| serde_json::to_value(tc).unwrap_or_default()),
             tool_call_id: m.tool_call_id.clone(),
             reasoning_content: m.reasoning_content.clone(),
         })
@@ -811,11 +795,14 @@ async fn chat_completions(
             }
 
             let (msg, fr) = if let Some(ref tools) = req.tools {
-                if !tools.is_empty() && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none()) {
-                    let parser = tempura_engine::tool_call::ToolCallParser::for_template(
-                        tools,
-                        tokenizer.chat_template().source(),
-                    );
+                if !tools.is_empty()
+                    && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
+                {
+                    let parser =
+                        tempura_engine::tool_call::ToolCallParser::for_template(
+                            tools,
+                            tokenizer.chat_template().source(),
+                        );
                     if let Some(tool_calls) = parser.parse(text) {
                         (
                             ChatMessage {
@@ -946,8 +933,7 @@ async fn chat_completions(
                 let full_text = tokenizer
                     .decode_keep_special(&generated)
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let (reasoning, body) =
-                    crate::thinking::split_thinking(&full_text, expect_thinking);
+                let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
                 let (text, mut finish_reason) = check_stop_sequences(&body, &stop_sequences);
                 if finish_reason == "length"
                     && (generated.len() as u32) < req.max_tokens
@@ -982,10 +968,11 @@ async fn chat_completions(
                 let (msg, fr) = if let Some(ref tools) = req.tools {
                     if !tools.is_empty() && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
                     {
-                        let parser = tempura_engine::tool_call::ToolCallParser::for_template(
-                            tools,
-                            tokenizer.chat_template().source(),
-                        );
+                        let parser =
+                            tempura_engine::tool_call::ToolCallParser::for_template(
+                                tools,
+                                tokenizer.chat_template().source(),
+                            );
                         if let Some(tool_calls) = parser.parse(text) {
                             (
                                 ChatMessage {
@@ -1581,7 +1568,7 @@ async fn responses(
         messages.push(tempura_engine::ChatMessageInput {
             role: "system".to_string(),
             content: instructions.clone(),
-            ..Default::default()
+        ..Default::default()
         });
     }
 
@@ -1590,7 +1577,7 @@ async fn responses(
             messages.push(tempura_engine::ChatMessageInput {
                 role: "user".to_string(),
                 content: text.clone(),
-                ..Default::default()
+            ..Default::default()
             });
         }
         ResponsesInput::Messages(msgs) => {
@@ -1598,7 +1585,7 @@ async fn responses(
                 messages.push(tempura_engine::ChatMessageInput {
                     role: m.role.clone(),
                     content: m.content.clone(),
-                    ..Default::default()
+                ..Default::default()
                 });
             }
         }
@@ -1970,21 +1957,19 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
-    fn test_chat_message_content_parts() {
-        // GuideLLM sends multimodal-shaped content even for text-only
-        // turns; the deserializer must accept both forms.
-        let m: ChatMessage =
-            serde_json::from_str(r#"{"role":"user","content":"plain"}"#).unwrap();
-        assert_eq!(m.content.as_deref(), Some("plain"));
+    fn chat_message_content_accepts_string_and_typed_parts() {
+        let plain: ChatMessage =
+            serde_json::from_str(r#"{"role":"user","content":"hello"}"#).unwrap();
+        assert_eq!(plain.content.as_deref(), Some("hello"));
 
-        let m: ChatMessage = serde_json::from_str(
-            r#"{"role":"user","content":[{"type":"text","text":"hello "},{"type":"image_url","image_url":{"url":"x"}},{"type":"text","text":"world"}]}"#,
+        let parts: ChatMessage = serde_json::from_str(
+            r#"{"role":"user","content":[{"type":"text","text":"hello "},{"type":"text","text":"world"},{"type":"image_url","image_url":{"url":"x"}}]}"#,
         )
         .unwrap();
-        assert_eq!(m.content.as_deref(), Some("hello world"));
+        assert_eq!(parts.content.as_deref(), Some("hello world"));
 
-        let m: ChatMessage = serde_json::from_str(r#"{"role":"user"}"#).unwrap();
-        assert_eq!(m.content, None);
+        let none: ChatMessage = serde_json::from_str(r#"{"role":"user"}"#).unwrap();
+        assert_eq!(none.content, None);
     }
 
     fn test_state(_with_tokenizer: bool) -> AppState {

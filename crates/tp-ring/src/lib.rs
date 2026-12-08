@@ -100,6 +100,7 @@
 pub mod bootstrap;
 pub mod driver;
 pub mod mem;
+pub mod prof;
 pub mod reference;
 pub mod schedule;
 
