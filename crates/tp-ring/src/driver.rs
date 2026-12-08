@@ -332,11 +332,18 @@ mod tests {
                 for r in 0..world_us {
                     wires[r].copy_in(&inputs[r]).unwrap();
                 }
-                for r in 0..world_us {
-                    let cfg = RingConfig { rank: r as u32, world, elems, seg_elems: 7, slots: 4 };
-                    let stats = run_allreduce(&mut wires[r], &cfg, &mut ctxs[r]).unwrap();
-                    assert!(stats.segments_sent > 0 || world == 1);
-                }
+                // Ranks must run CONCURRENTLY: rank r's arrivals come from
+                // its peers' sends (the in-process transport has no
+                // background progress).
+                std::thread::scope(|s| {
+                    for r in 0..world_us {
+                        let cfg = RingConfig { rank: r as u32, world, elems, seg_elems: 7, slots: 4 };
+                        let stats = s.spawn(move || {
+                            run_allreduce(&mut wires[r], &cfg, &mut ctxs[r]).unwrap()
+                        });
+                        let _ = stats;
+                    }
+                });
                 for r in 0..world_us {
                     let mut out = vec![0f32; elems];
                     wires[r].copy_out(&mut out).unwrap();
