@@ -21,7 +21,7 @@
 #            zero-copy layout).
 #
 # Stacks:
-#   dram  ~/.local/nixl152 (ucx 1.19) — the DRAM default
+#   dram  ~/.local/nixl152-ucx123 (ucx 1.23) — the DRAM default (round 19)
 #   sgl   ~/.local/nixl152-sgl (ucx-cuda 1.23) + NIXL_UCX_SGL_ENABLE=1
 #
 # Shapes: serving = 8-KiB pages (--page-floats 1024), big = 128-KiB
@@ -48,7 +48,7 @@ run_arm() { # stack shape arm round
     if [ "$stack" = sgl ]; then
         local prefix="$HOME/.local/nixl152-sgl" ucx="$HOME/.local/ucx-cuda/lib"
     else
-        local prefix="$HOME/.local/nixl152" ucx="$HOME/.local/ucx/lib"
+        local prefix="$HOME/.local/nixl152-ucx123" ucx="$HOME/.local/ucx123/lib"
     fi
     local args=(local --sizes "$SIZES" --iters "$ITERS" --mode dram)
     case "$shape" in

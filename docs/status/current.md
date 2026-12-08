@@ -108,6 +108,262 @@ moves ALL of it to load time and cuts restarts to disk-cache hits.)**
   specialization count) was NOT needed for the target and is not
   pursued; the stride-keying finding above is the recorded boundary.
 
+**STATUS 2026-12-07e (branch `qwen4fin`: THE SERVER-SIDE DECODE WALL
+CLOSED — tg64 52 -> 90-93 / tg128 57 -> 90-94 tok/s (1.75x) on a quiet
+box. Two levers, both landed: (1) the GREEDY-ARGMAX ON-DEVICE route for
+qwen4 pure-greedy sessions (the recorded lever — the graph replay's
+lm_head output through the Lean-verified greedy-argmax kernel, 4 bytes
+downloaded, the 3.3 ms host sample+emit and the 152k-float logits row
+GONE); (2) the "~5 ms tick/SSE/HTTP overhead" DECOMPOSED AND REFUTED —
+it was never per-token: the client's inter-arrival p50 is 10.54 ms
+(engine-faithful; relay recv+decode ~10 µs, engine tick ~0 between
+steps); the mean was inflated by a deterministic ~345 ms stall at token
+~4 = the decode-graph CAPTURE, of which ~320 ms was the fixed
+pre-capture drain sleeps — replaced by a PRECISE drain (the local
+cuda-oxide patch's completion::quiesce), capture now ~25 ms. ppl gate
+PASS 6.1428 = 1.0152x llama, 0 NaN; engine 334/334; the greedy route
+bit-pinned by the tiny-config engine test (token == argmax(eager
+logits) EXACTLY, every step).)**
+
+- (1) WHAT LANDED (engine + server, commits 7c93ca4 + a54cb66):
+  - **The greedy route** (`Q4StepOut { Logits, Token }` threading a
+    `greedy` flag through `forward_qwen4_res_graph`/`q4_graph_replay`):
+    the replay launches `greedy_argmax` (the oxide-argmax /
+    hand-written-PTX kernel the standard family's decode graph uses)
+    on the device `logits_buf` and downloads 8 bytes — the same
+    memset+launch+read shape as `forward_greedy`. The kernel's
+    tie-breaking matches Rust `max_by` (last max wins), so the token
+    is EXACTLY argmax(logits). `forward_qwen4_on_gpu_greedy`
+    (qwen4.rs) is the entry: graph-greedy, with the eager resident
+    forward + host argmax fallback for warm-up/capture-refusal steps
+    (the same fallback shape `forward_qwen4_on_gpu` takes — every arm
+    produces the identical token). New `InferenceModel::
+    forward_with_kv_greedy` (default None = the logits path) +
+    CutileInferenceWrapper qwen4 impl. The engine tick: pure-greedy
+    sessions (`SamplingParams::is_greedy` — temp 0, no penalties, the
+    argmax-invariant class documented on the trait) call
+    `emit_token` directly; sampled sessions keep the fused top-k-heap
+    CPU sampler + the logits download. Bisects:
+    TEMPURA_NO_Q4_GREEDY_GPU=1 (the greedy route),
+    TEMPURA_NO_Q4_GPU=1 (the whole GPU forward) — unchanged.
+  - **The precise retirement drain** (cuda-oxide local patch v3 +
+    the engine capture path): the qwen4 capture's fixed
+    `sleep(300ms) + sleep(20ms)` (belts-and-suspenders from the
+    crashhunt round — "a wait long enough for the thread to work
+    through the queue") replaced by `cuda_core::completion::quiesce(
+    300ms cap)`: an IN_FLIGHT atomic counter over the deferred
+    cleanups (increment at enqueue, decrement by the worker after
+    each item settles), waited to zero AFTER a stream sync (post-sync
+    every event-gated item is ready; typically drains in ~1-3 ms).
+    Order-INDEPENDENT by construction — the worker's swap_remove
+    reorders the pending Vec, so a FIFO sentinel would NOT be sound.
+    `scripts/cuda-oxide-capture-tolerance.patch` regenerated as the
+    full v2+v3 diff (applied to both hosts' checkouts). The capture
+    stall: ~345 ms -> ~25 ms (1 segment, 1 attempt, every session —
+    14/14 captures clean in the concurrency smoke).
+- (2) THE MEASUREMENTS (fishtank, QUIET box — load avg ~0.5, one
+  server at a time; the 12-07d numbers were under load-33, so the
+  A/B is same-box same-binary env-only):
+  - **tg (chat arm, thinking off, greedy, 3 runs)**:
+    | arm | tg64 | tg128 |
+    |----|------|-------|
+    | greedy OFF (TEMPURA_NO_Q4_GREEDY_GPU=1) | 51.3-52.5 | 56.0-59.1 |
+    | greedy ON + quiesce (this round) | **89.6-92.9** | **89.8-93.7** |
+    Per-token: forward+argmax 11.05 ms (was forward 11.1 + sample 3.3);
+    the engine emits at a steady 10.62 ms/token — the client's p50
+    inter-arrival MATCHES it (10.54 ms); ~92 tok/s is the forward
+    wall, the server-side overhead is now ~0.4 ms/token. The round's
+    65+ target is exceeded (90+).
+  - **The "overhead" refutation (the attribution data)**: client
+    inter-arrival p50 10.54 / mean 13.57 ms — the mean was the
+    amortized capture stall (345 ms / 128 tokens = 2.7 ms/token
+    alone), NOT per-token tick/SSE cost. Instrumented
+    (TEMPURA_ENGINE_DEBUG_TICKS, kept): engine emit_at micros show a
+    constant 10.62 ms period; the relay's recv-to-decode is ~10 µs;
+    emit->relay-recv 32-40 µs. Remaining gaps: 19-25 ms at tokens 0/4
+    (3 eager warm-up steps + the ~25 ms capture) — structural
+    (per-session, amortizes over long generations).
+  - **ppl gate (4x8-chunk, offsets 0/8/16/24)**: per-arm nll
+    1.9770 / 2.1889 / 1.5163 / 1.5789 (arms 1/2/4 EXACTLY the
+    12-07d recorded values; arm 3 off 1.5e-3 = the near-tie class) ->
+    pooled ppl **6.1428 = 1.0152x llama 6.0506** (recorded 1.0154x),
+    0 NaN all arms.
+  - **Bit-identity**: the tiny-config engine test's arm C — the
+    greedy route's token == argmax(eager logits) at EVERY step
+    (argmax is exact; any divergence is a routing bug) + the graph
+    replays. On the REAL 35B: cross-server text diffing CANNOT pin
+    greedy-vs-host — the server generation is nondeterministic across
+    requests on ANY tree (verified: the pre-change binary e62f3d9
+    self-diverges the same way — "modus tollens"/"modus ponens"
+    near-tie flips; the recorded "pool state at capture differs with
+    free timing" class). The engine-level exactness is the pin.
+  - **Smokes**: chat nonstream ("Here are three colors: 1. Red 2.
+    Blue 3. Green", finish stop), chat STREAMING (content deltas,
+    coherent), completions raw (" Paris. The capital of France is
+    not London. ..." — the recorded output), 4 CONCURRENT greedy
+    chat sessions all coherent (14 graph captures, all 1-segment).
+  - **Suites**: engine 334/334 (--features cutile,oxide-gemv
+    --release) at commit 1 AND at the final tip. kernels unchanged
+    (no kernels/ code touched).
+- (3) HONEST NOTES: (a) the tg numbers are QUIET-BOX — the 12-07d
+  table's 48-58 was under a load-33 box; the same-binary A/B (greedy
+  OFF 51-59 on the quiet box) is the honest before; (b) the pp arms
+  are untouched this round (prefill path unchanged); (c) the near-tie
+  server nondeterminism (pre-existing, both trees) is now RECORDED
+  with evidence — the ppl arms' 6-7e-4 class and the server's
+  same-prompt flips are the same phenomenon; a determinism round
+  (pool-state seeding at capture) is the recorded follow-up;
+  (d) the greedy route is qwen4-only — the standard family already
+  had it; hybrid/MLA/gemma4 configs return None (unchanged paths);
+  (e) the relay instrumentation ([relay-timing] with micros
+  timestamps) is env-gated and stays (the next attribution round
+  starts from it).
+
+
+**STATUS 2026-12-07d (branch `qwen4fin`: THE QWEN4 DECODE GRAPH
+UNSEGMENTED — the device QSA selection (the exact top-k oracle as one
+warp of hand-written PTX + the pooled-key builder) and the device PLE
+sublayer replace the last two in-step host breaks; the m=1 step
+captures as ONE segment (was 12) and the m=1 forward measures
+10.6 ms. The bit-identity bar holds (graph == eager EXACTLY on the
+35B, nll 819.306 both arms), the 32-chunk ppl gate PASSES (GPU ppl
+6.144 = 1.0154x llama 6.0506, 0 NaN, AND runs as a SINGLE process —
+the recorded per-process VRAM-retention OOM at chunk 12 is GONE on
+this tree), and the bisect arms reproduce the recorded 12-segment
+baseline EXACTLY (nll 1.5992). tg64 48.4 -> ~50.5 / tg128 54.8 ->
+57.7 tok/s under load (the A/B'd base on the same box); the remaining
+~9 ms/token is server-side per-token overhead OUTSIDE the forward —
+a different wall, recorded below.)**
+
+- (1) WHAT LANDED (kernels + engine/src/cutile_gpu_forward.rs):
+  - **Device-side top-k** (`kernels/src/qsa_topk_ptx.rs` NEW):
+    `qsa_topk_sm120` — one warp, hand-written sm_120 PTX (the
+    moe_route machinery; the cutile JIT cannot express the selection
+    shape). The EXACT `qsa_select_cells` oracle: score-bit-pattern
+    ordering (the positive-part sums are >= +0.0, so bits are
+    monotonic as unsigned) with a lower-index tie-break via
+    `setp.lt.and`, an iterative warp argmax over a smem taken[] map
+    (the OWNING lane writes the flag -- no cross-lane hazard inside
+    the loop), pool cells written in ASCENDING pool order (the
+    count-of-selected-below gives each block; the gather's
+    online-softmax accumulation order is therefore unchanged), the
+    incomplete tail cells, and the -1-sentinel padding to the fixed
+    capacity. `n_visible`/`rank` are DEVICE-READ from a meta cell.
+    GATED EXACT: `qsa_topk_matches_oracle` (10 shape x tie-heavy
+    configs, cells EXACTLY equal to the host oracle incl. padding).
+    smem bound: 8192 visible pools / 1024 top_pools / kpool <= 32
+    (beyond = the host-break fallback arms).
+  - **Device pooled-key builder** (`qsa_pool_mean_norm` cutile entry
+    + `imrope_into`/`pool_scores_cap` launcher variants): the mean of
+    the kpool RAW indexer-k rows (scattered into a per-session
+    device idx_raw pool at device-read row offsets, the kv_scatter
+    pattern) + RMSNorm + rope at the pool's first-member position
+    (a SECOND rope table refreshed pre-step; the position is known
+    pre-step) -> scatter into the pooled pool at a device-read row.
+    The kernels ALWAYS launch (step-stable grids for capture): on
+    non-completing steps the row bases point at row 0 / the
+    throwaway SPARE pooled row (the pools keep one spare row), so
+    the garbage outputs are discarded by construction. Host mirrors
+    (q4state.idx_raw/idx_pooled) move to the END-OF-STEP download --
+    the host state stays authoritative for host-bridged prefills.
+  - **Device PLE sublayer** (the m=1 twin of apply_ple;
+    `q4_ple_gate` + `q4_ple_conv_res` cutile entries): the n-gram
+    hash + mmap dequant stay HOST (16 rows/token, a pre-step H2D
+    into a persistent ple_emb cell), then key/value GEMVs ->
+    grouped hc_norms (the hc_norm kernel) -> the stream gate
+    (dot/sqrt(h)/signum/sigmoid, bit-matching the CPU formula incl.
+    true division and NearestEven sqrt) -> the dilated depthwise
+    conv + residual add (in place on the res cell) with a PING-PONG
+    history pair (the GDN conv pattern: the shift is two plain D2D
+    copies; the pre-step realigns by folding back when hist_cur
+    differs from the captured read buffer). Bisect
+    TEMPURA_NO_Q4_PLE_GPU=1 -> the host break.
+  - The graph's Q4Break machinery is unchanged (the host arms still
+    produce the segmented form); with both device arms on, the body
+    simply never opens a mid-step segment: **1 segment, 1 attempt**
+    (35B + tiny test). Fingerprint extended (meta/pool cells, the
+    ple_emb cell, per-slot idx_raw + pooled, the PLE ping-pong
+    pair); the graph-entry staleness check covers the PLE state.
+- (2) GATES (fishtank, the qwen4fin tree):
+  - **bit-identity**: the tiny-config engine test (14 decode steps,
+    logits EXACTLY equal both arms) AND the 35B 2-chunk ppl
+    graph-ON vs OFF: nll 819.306 / ppl 4.9852 EXACTLY equal on both
+    arms, 0 NaN. **Bisect arms** (TEMPURA_NO_Q4_SEL_DEV=1 +
+    TEMPURA_NO_Q4_PLE_GPU=1): the graph captures 12 segments and the
+    2-chunk nll 1.5992 / ppl 4.9491 -- EXACTLY the 2026-12-07
+    round's recorded value (the old path is intact).
+  - **32-chunk ppl gate**: 4x8-chunk arms avg nll 1.8157 ->
+    **GPU ppl 6.144 = 1.0154x llama 6.0506** (the standing
+    1.0145-1.018 class; the device arms shift nll +0.06% net --
+    per-arm nll 1.9770/2.1889/1.5178/1.5789 vs the recorded
+    1.9781/2.1868/1.5121/1.5811, the near-tie token class both
+    directions), 0 NaN on all 32 chunks, ~10.5 s/chunk. AND the
+    SINGLE-PROCESS 32-chunk run: ppl 6.1430, 0 NaN, 313.8 s -- see
+    (4).
+  - **Suites**: kernels 650/650 (the 4 new tests: topk-oracle EXACT,
+    pool_mean_norm, ple_gate, ple_conv_res -- 1e-5 bands vs the CPU
+    references), engine 334/334 (--features cutile,oxide-gemv
+    --release).
+  - **Coherent greedy smoke**: "The capital of France is" -> "
+    Paris. The capital of France is not London. Therefore, the
+    capital of England is not London. ..." (coherent).
+- (3) THE 35B SERVER RESULT (tools/bench-equivalent chat-arm gen
+  rate + the raw-prompt arm, 3 runs each, port 8456-8458,
+  --device cuda; the box carried the pd session's pd_eval gemma
+  battery at ~8.3 cores + 3 stray gemma servers -- load avg 33 on 32
+  cores, so BOTH arms were A/B'd against the BASE (551b5b5) server
+  on the same box, serialized):
+
+  |                | base 551b5b5 (12-seg) | this (1-seg) |        |
+  |----------------|----------------------|--------------|--------|
+  | tg64 tok/s     | 47.3-51.0 (~48.4)    | 49.1-51.5    | +4-5%  |
+  | tg128 tok/s    | 54.7-55.0            | 56.0-57.9    | +5%    |
+  | m=1 forward    | (implied ~11.9 ms)   | 10.6 ms      |        |
+  | pp128 tok/s    | 18.5 (contended)     | 19.3         | ~par   |
+  | pp512 tok/s    | 39.7 (contended)     | 40.5         | ~par   |
+
+  HONEST: the tg gain is ~5%, NOT the 60-80 tok/s class the round
+  targeted. The per-token decomposition (TEMPURA_ENGINE_DEBUG_TICKS,
+  instrumented this round: a sample+emit timer on the qwen4 tick):
+  **forward 11.1 ms (incl. the logits download) + sample+emit
+  3.3 ms (host sampling over the 152k-vocab logits + detok) + ~5 ms
+  of engine-task tick fixed costs + the tokio SSE/HTTP relay =
+  ~19.4 ms/token**. The 12 segment launches + the in-step host
+  top-k/PLE were worth ~1.3 ms/step, not the dominant wall. The next
+  levers are SERVER-side, not graph-side: (a) the greedy-argmax
+  on-device route for qwen4 greedy sessions (kills the logits
+  download + the 3.3 ms sampling -- the standard family already does
+  this), (b) the tick-loop fixed costs + the SSE relay. The pp arms
+  are CPU-contented (the host-bound stage-1 bridge prefill): base A/B
+  parity measured; the recorded 72-88 tok/s pp class needs a quiet
+  box (re-measure before comparing).
+- (4) **THE VRAM-RETENTION FOLLOW-UP IS RESOLVED ON THIS TREE**: the
+  12-06 recorded single-process OOM at ppl chunk 12 does NOT
+  reproduce -- the 32-chunk single-process GPU arm runs CLEAN (ppl
+  6.1430, 0 NaN, VRAM back to 544 MiB at exit). Attribution is
+  UNPROVEN (candidates: the device-selection arm removed the
+  per-step pooled H2D + scores D2H + host-alloc churn that fed the
+  mempool segment churn; or a driver/mempool state difference on
+  today's box). The 4x8 TEMPURA_PPL_OFFSET split-run pattern stays
+  valid (the arms agree to 6.143 vs 6.144).
+- (5) OPEN (the completion round's honest residuals):
+  (a) the ~8 ms/token SERVER overhead (now DECOMPOSED: sample+emit
+    3.3 ms -- the greedy-argmax on-device route for qwen4 greedy
+    sessions kills it; ~5 ms tick fixed costs + the SSE relay) is
+    the remaining tg wall -- engine_task-level, NOT a graph fix; (b) RESIDENT PREFILL (stage 4) NOT
+    REACHED -- the stage-1 host-bridge prefill stands (pp is
+    CPU-bound under contention; the hybrid-resident/mmq patterns
+    are the recorded levers); (c) the qsa_topk PTX is outside the
+    Lean #[verify] grammar (raw-pointer PTX kernel, the moe_route
+    class) -- trusted-infrastructure, gated by the EXACT-oracle
+    kernels test; a Kani harness for the engine-side host-mirror
+    indexing is a reasonable follow-up; (d) the first-bench-run
+  silent server crash (the 12-07 open item) did NOT reproduce in
+  this round's benches (6+ server sessions incl. 3 tg batteries);
+  (e) warmup_gemms still does not cover the qwen4 specializations
+  (unchanged); (f) kpool must be a power of two for the exact
+  /= kpool (debug_assert; every shipped model is 4).
+
 **STATUS 2026-12-07c (branch `crashhunt-capture-race`: THE SILENT
 SERVER CRASH ROOT-CAUSED AND FIXED — cuda-oxide's deferred
 cuMemFreeAsync racing stream-capture teardown segfaults inside
@@ -10460,7 +10716,8 @@ three-rounds-deep.)**
   desc ceiling); remaining p24 opens are unchanged from UPDATE 17
   (multi-sender per epoch, the round-13 corrupt-header edge,
   paged-resident decode for the quantized forward) plus the (6)
-  quiet-window SGL-stack staging re-measure.
+  quiet-window SGL-stack staging re-measure (RESOLVED by UPDATE 19:
+  the 2x is real, mechanism = UCX 1.23, default DRAM stack flipped).
 - **(8) GATES (fishtank pd-stride, the r18 battery — logs in
   `~/.cache/tempura/gpu-remote/pd-stride/r18/`, SUMMARY.txt):**
   workspace (excl. bench-gpu) PASS; engine nixl 331/331 + the ignored
@@ -10485,3 +10742,101 @@ three-rounds-deep.)**
   harnesses: the round's engine additions are NIXL-feature-gated
   byte-mover shapes whose correctness is pinned by the bit-exact
   real-UCX test; the net_transfer codec/sizing proofs are untouched).
+
+**UPDATE 19 (2026-12-08, branch `pd-ucx123`, round 19: UPDATE 18 (6)
+ADJUDICATED — the SGL stack's staging ~2x is REAL, the mechanism is
+UCX 1.23 ITSELF, and the DEFAULT DRAM STACK IS FLIPPED to a
+no-root no-CUDA UCX 1.23 (~2.1x ship-path e2e, free). Worktree laptop
+`~/Code/github.com/smgglrs-ai/tempura-pd-ucx123`, fishtank
+`~/.cache/tempura/gpu-remote/pd-ucx123`; logs `r19/` there.**
+
+- **(1) QUIET-WINDOW ADJUDICATION — the claim HOLDS.** Measured in a
+  verified-quiet window (fishtank 21:17-21:19, load ~1.0, GPU 0%,
+  top CPU consumer btop 0.9%; load snapped per round into the logs),
+  `scripts/pd-bench-stack-sweep.sh` (committed this round): 3
+  interleaved rounds, arms = stack x env, sizes 1/8/32/128/512 MiB,
+  8-KiB serving pages, memcpy baseline 19.2 GB/s. Mean e2e GB/s
+  (sizes 1/8/32/128/512) and flush-only GB/s class:
+  - `dram` (nixl152 + ucx **1.19**): e2e 2.2/2.0/2.2/2.3/2.4, flush
+    2.2-3.4 — the standing default.
+  - `sgl` (nixl152-sgl + ucx-cuda **1.23**, default env): e2e
+    5.8/6.2/4.8/4.8/4.8, flush 7-10.6.
+  - `sgl-egl` (sgl + `NIXL_UCX_SGL_ENABLE=1`): same class as sgl
+    (e2e 6.3/6.0/4.8/4.8/4.8) — the env is NOT the mechanism on the
+    staging arm.
+  So the UPDATE 18 (6) observation is CONFIRMED (~2.1-2.4x at every
+  size), NOT day/contention noise; UPDATE 17's contrary 1.86-2.40 was
+  the depressed window.
+- **(2) MECHANISM — UCX 1.23 vs 1.19, not the CUDA build config, not
+  the nixl build, not the env.** Cheap bisect chain, same window:
+  (a) `NIXL_UCX_SGL_ENABLE` unset vs set on the 1.23 stack: no
+  difference (above). (b) ABI lib-swap: the plain `nixl152` build
+  (linked against 1.19 headers) run with the ucx-cuda 1.23 libs via
+  LD_LIBRARY_PATH (sonames match, loads clean) carries the FULL win
+  — e2e 5.8/6.3/5.0/4.9/5.0 — so the nixl152-sgl nixl build is not
+  the mechanism either. (c) A NO-ROOT NO-CUDA UCX **1.23.0** built
+  from the same release tarball with the 1.19 recipe class
+  (`./contrib/configure-release --prefix=~/.local/ucx123 --enable-mt
+  --without-go --without-cuda`, ~8 min, zero GCC-16 workarounds —
+  the 1.23 fixes from UPDATE 10 hold without cuda) carries the win
+  IDENTICALLY under the same nixl152: e2e 6.0/6.2/4.8/4.6/4.7.
+  Conclusion: the Write path itself got ~3x faster flush-only
+  (2.9-3.3 -> 8.7-10.6 GB/s) between UCX 1.19 and 1.23 on this host
+  (loopback tcp/sm); the CUDA-enabled build config contributes
+  nothing to the DRAM path. (The reverse arm — nixl152-sgl under
+  1.19 libs — fails to load, ABI mismatch; unmeasurable, not needed.)
+- **(3) THE FLIP (landed).** New default DRAM stack =
+  `~/.local/nixl152-ucx123` (nixl v1.5.2 tag e72c52c7, the SAME
+  source/config as nixl152 — meson `-Denable_plugins=UCX,POSIX
+  -Dbuild_tests=false -Dbuild_examples=false -Dwith_trace=false`,
+  `PKG_CONFIG_PATH=~/.local/ucx123/lib/pkgconfig`,
+  `CXXFLAGS=-Wno-error=deprecated-declarations`, PATH+nvcc — rebuilt
+  HEADER-MATCHED against ucx123 rather than relying on the ABI swap;
+  it does compile HAVE_UCX_SGL_API in, gated by the env as measured)
+  + `~/.local/ucx123` (no-CUDA UCX 1.23). All eleven DRAM-stack
+  pd-*.sh gates/benches flipped (NIXL_PREFIX + UCX_LIB defaults;
+  env overrides unchanged): pd-bench{,-serving,-ttft,-zc-shapes},
+  pd-network-equivalence, pd-network-multiflush, pd-reconnect,
+  pd-server-equivalence, pd-quality, pd-timeout-regression,
+  pd-crosshost-equivalence. NOT flipped: the CUDA arm
+  (pd-vram-transfer, pd-server-equivalence-vram stay on nixl152-sgl
+  + ucx-cuda — correct, that stack needs CUDA UCX), the legacy
+  pd-podman-equivalence container mount (still ~/.local/ucx), and
+  pd-bench.sh's crosshost REMOTE-side hardcoded ~/.local/nixl (1.3,
+  protocol-compatible; local tx side did flip). The sweep script's
+  `dram` arm deliberately stays the 1.19 stack as the baseline.
+  NOTE for the laptop: it still has only ~/.local/{nixl152,ucx}
+  (1.19); the vendored engine-nixl tests there keep working via their
+  explicit env — replicating the flip needs the same no-root recipes
+  (ucx123 tarball + nixl meson, both in this entry and UPDATE 17's).
+- **(4) GATES at the tip (fishtank pd-ucx123, r19/ logs, SUMMARY.txt)
+  — ALL GREEN at the flipped default stack:** workspace (excl.
+  bench-gpu) PASS; engine nixl 331/331 + the ignored real-UCX set
+  PASS at nixl152-ucx123/ucx123; server nixl PASS; pd-network PASS;
+  pd-network-multiflush PASS; pd-reconnect PASS (kill -9 both
+  phases); pd-server-equivalence PASS (all five arms); pd-vram-
+  transfer PASS on the CUDA arm (3/3 directions byte-exact, run with
+  explicit CUDA-stack env — the r18 env-override lesson applied);
+  pd-quality gemma-3-1b 16 chunks — mono nll **14548.260667** (bits
+  **40cc6a215d8c1ec1**), ALL FOUR arms BIT-EXACT, 0 NaN; pd-quality
+  qwen3-0.6B 8 chunks — mono nll **6270.444003** (bits
+  **40b87e71aa2b214d**), ALL FOUR arms BIT-EXACT, 0 NaN — both
+  EXACTLY the anchors. HONEST CAVEAT on the battery run itself: the
+  first in-battery pd-reconnect and pd-server-equivalence executions
+  FAILED with servers vanishing mid-gate (rc=7 / kill "No such
+  process") while a heavy concurrent bench-perplexity from another
+  session ran on the host; BOTH gates were then re-run 2x each,
+  serially, in a clean window — PASS every time (logs
+  pd-*-rerun{1,2}.log), and a 10-min idle mono-server watch showed
+  no spontaneous death. Attributed to host contention (external),
+  not the stack flip — the gates are green at the tip by re-run, and
+  the bit-exact anchors never wavered. No Rust source changed this
+  round (scripts + docs only), so the round-18 Kani (7/7 net_transfer
+  harnesses) and Verus (1410/0) results at the identical engine
+  source carry over; nothing new to prove.
+- **(5) NUMBERS THAT MATTER (ship path, staging arm, mean of 3
+  interleaved rounds):** e2e 2.2-2.4 -> 4.7-6.3 GB/s across sizes
+  (~2.1-2.4x); 512-MiB flush 168 -> 51 ms; the round-14 staging
+  accumulator remains the ship path everywhere (ZC verdict unchanged,
+  three-rounds-deep) — it just rides a transport that is now ~3x
+  faster on the Write itself.

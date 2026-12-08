@@ -628,12 +628,13 @@ impl EngineTask {
         // so the batched kv-slice API cannot carry it -- hybrid_batch_step
         // guards qwen4 off and forward_batch_decode asserts on hybrid
         // configs.  Step each decode-ready session through
-        // forward_with_kv, the SAME route prefill takes (host sampling:
-        // the GPU greedy-argmax kernel rides the standard family's
-        // decode graph only).  TEMPURA_NO_Q4_GPU=1 bisects to the CPU
-        // forward inside forward_with_kv.
+        // forward_with_kv, the SAME route prefill takes.  Pure-greedy
+        // sessions take the on-device greedy-argmax route
+        // (forward_with_kv_greedy -- no logits download); sampled ones
+        // keep host sampling.  TEMPURA_NO_Q4_GPU=1 bisects to the CPU
+        // forward inside forward_with_kv; TEMPURA_NO_Q4_GREEDY_GPU=1
+        // bisects greedy sessions back to the logits path.
         if self.model.config().qwen4.is_some() {
-            let t_fwd = std::time::Instant::now();
             let mut completed = Vec::new();
             for id in stepped {
                 let last = {
@@ -642,14 +643,57 @@ impl EngineTask {
                 };
                 let kv = self.kv_caches.get_mut(&id).expect("qwen4 decode kv run");
                 let entry = sessions.get_mut(&id).expect("decode session");
-                let logits = match self.model.forward_with_kv(&mut entry.session, &[last], kv) {
-                    Some(l) => l,
-                    None => self.model.forward(&mut entry.session, &[last]),
+                // Pure-greedy sessions (temperature 0, no penalties):
+                // the token comes from the GPU greedy-argmax kernel (4
+                // bytes downloaded, no logits row, no host sampler --
+                // the same route the standard family's decode graph
+                // uses). Sampled sessions keep the full logits +
+                // sample_and_emit.
+                let t_smp = std::time::Instant::now();
+                let greedy_tok = if entry.params.is_greedy() {
+                    self.model
+                        .forward_with_kv_greedy(&mut entry.session, &[last], kv)
+                } else {
+                    None
                 };
-                if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
-                    eprintln!("[tick-timing] qwen4 m=1 forward={:?}", t_fwd.elapsed());
-                }
-                if entry.sample_and_emit(self.model.as_ref(), logits) {
+                let done = match greedy_tok {
+                    Some(tok) => {
+                        if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
+                            let us = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_micros();
+                            eprintln!(
+                                "[tick-timing] qwen4 m=1 forward+argmax={:?} emit_at={us}",
+                                t_smp.elapsed()
+                            );
+                        }
+                        entry.emit_token(tok)
+                    }
+                    None => {
+                        let logits =
+                            match self.model.forward_with_kv(&mut entry.session, &[last], kv) {
+                                Some(l) => l,
+                                None => self.model.forward(&mut entry.session, &[last]),
+                            };
+                        if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
+                            eprintln!(
+                                "[tick-timing] qwen4 m=1 forward={:?}",
+                                t_smp.elapsed()
+                            );
+                        }
+                        let t_emit = std::time::Instant::now();
+                        let d = entry.sample_and_emit(self.model.as_ref(), logits);
+                        if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
+                            eprintln!(
+                                "[tick-timing] qwen4 m=1 sample+emit={:?}",
+                                t_emit.elapsed()
+                            );
+                        }
+                        d
+                    }
+                };
+                if done {
                     completed.push(id);
                 }
             }

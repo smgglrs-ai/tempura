@@ -884,7 +884,9 @@ pub fn forward_qwen4_on_gpu(
         // work): warm-up, capture, then replay. TEMPURA_NO_Q4_GRAPH=1
         // bisects to the eager resident forward (the bit-identity bar:
         // graph ON vs OFF must reproduce the nll EXACTLY).
-        if let Some(logits) = gpu.forward_qwen4_res_graph(qw, cfg, q4, session, token_ids) {
+        if let Some(crate::cutile_gpu_forward::Q4StepOut::Logits(logits)) =
+            gpu.forward_qwen4_res_graph(qw, cfg, q4, session, token_ids, false)
+        {
             return logits;
         }
         return gpu.forward_qwen4_res(qw, cfg, q4, session, token_ids);
@@ -893,6 +895,7 @@ pub fn forward_qwen4_on_gpu(
     // CPU DeltaNet state -- flush the device copy first when it ran
     // ahead (the decode steps owned it).
     gpu.q4_flush_session_gdn(session);
+    gpu.q4_flush_session_ple(session);
     forward_qwen4_exec(
         &Q4Exec {
             gpu: Some(gpu),
@@ -903,6 +906,51 @@ pub fn forward_qwen4_on_gpu(
         session,
         token_ids,
     )
+}
+
+/// Greedy twin of [`forward_qwen4_on_gpu`] for PURE-GREEDY sessions
+/// (see `SamplingParams::is_greedy`): the token is computed ON DEVICE
+/// (the graph's lm_head output through the greedy-argmax kernel -- a
+/// 4-byte download) instead of downloading the full logits row and
+/// running the host sampler. The token is EXACTLY the argmax of the
+/// logits the non-greedy path would download (the kernel's tie-break
+/// matches Rust `max_by`). Returns None when the greedy route is
+/// unavailable -- the caller falls back to `forward_with_kv` + host
+/// sampling, which produces the same token.
+#[cfg(feature = "cutile")]
+pub fn forward_qwen4_on_gpu_greedy(
+    gpu: &crate::cutile_gpu_forward::CutileGpuModel,
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    q4: &Qwen4Extras,
+    session: &mut InferenceSession,
+    token_ids: &[u32],
+) -> Option<u32> {
+    if token_ids.len() != 1 || !gpu.q4_res_available() {
+        return None;
+    }
+    // TEMPURA_NO_Q4_GPU / TEMPURA_NO_Q4_GREEDY_GPU bisect to the
+    // logits+host-sampling path (the caller's fallback), which honors
+    // NO_Q4_GPU itself.
+    if std::env::var("TEMPURA_NO_Q4_GPU").as_deref() == Ok("1")
+        || std::env::var("TEMPURA_NO_Q4_GREEDY_GPU").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    match gpu.forward_qwen4_res_graph(qw, cfg, q4, session, token_ids, true) {
+        Some(crate::cutile_gpu_forward::Q4StepOut::Token(tok)) => Some(tok),
+        // Argmax kernel unavailable: the graph still ran -- reduce the
+        // row on the host (identical token).
+        Some(crate::cutile_gpu_forward::Q4StepOut::Logits(logits)) => {
+            Some(crate::model::argmax(&logits))
+        }
+        // Warm-up / capture refused: the eager resident forward (the
+        // same fallback forward_qwen4_on_gpu takes).
+        None => {
+            let logits = gpu.forward_qwen4_res(qw, cfg, q4, session, token_ids);
+            Some(crate::model::argmax(&logits))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]

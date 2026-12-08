@@ -16,7 +16,7 @@
 # Requires: a CUDA GPU + NIXL rebuilt against a CUDA-enabled UCX (no-root
 # recipe in docs/status UPDATE 10). Defaults point at the 1.5.2 CUDA stack
 # (nixl152-sgl, built against ucx-cuda 1.23); the DRAM-path prefixes
-# (~/.local/nixl152 + ~/.local/ucx) stay the defaults for every other
+# (round 19: ~/.local/nixl152-ucx123 + ~/.local/ucx123) are the defaults for every other
 # pd-* gate.
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -71,6 +71,100 @@ index 11358744f..08142b897 100644
              }
          });
      }
+diff --git a/cuda-core/src/completion.rs b/cuda-core/src/completion.rs
+index c6acd9b98..36a4aa819 100644
+--- a/cuda-core/src/completion.rs
++++ b/cuda-core/src/completion.rs
+@@ -15,9 +15,11 @@ struct Pending {
+     cleanup: Cleanup,
+ }
+ 
+-fn enqueue(pending: Pending) {
++/// tempura local patch (2026-12-07): the retirement channel + worker,
++/// hoisted out of `enqueue` so [`quiesce`] can share it.
++fn retirement_queue() -> &'static Option<mpsc::Sender<Pending>> {
+     static QUEUE: OnceLock<Option<mpsc::Sender<Pending>>> = OnceLock::new();
+-    let queue = QUEUE.get_or_init(|| {
++    QUEUE.get_or_init(|| {
+         let (sender, receiver) = mpsc::channel::<Pending>();
+         std::thread::Builder::new()
+             .name("cuda-resource-retirement".into())
+@@ -40,6 +42,10 @@ fn enqueue(pending: Pending) {
+                             Ok(false) => i += 1,
+                             Ok(true) => {
+                                 let item = pending.swap_remove(i);
++                                // tempura local patch: track the drain
++                                // (see quiesce) -- the item is settled
++                                // whether its cleanup runs or leaks.
++                                IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                                 // Preserve the event's context until cleanup has finished.
+                                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                     item.cleanup,
+@@ -48,25 +54,61 @@ fn enqueue(pending: Pending) {
+                             Err(_) => {
+                                 // Completion is unknown: leaking the owner and its access
+                                 // lease is safer than freeing memory or allowing conflicting work.
+-                                std::mem::forget(pending.swap_remove(i));
++                                let item = pending.swap_remove(i);
++                                IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
++                                std::mem::forget(item);
+                             }
+                         }
+                     }
+                 }
+                 for item in pending {
++                    IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                     std::mem::forget(item);
+                 }
+             })
+             .ok()
+             .map(|_| sender)
+-    });
+-    if let Some(queue) = queue {
++    })
++}
++
++/// tempura local patch (2026-12-07): in-flight deferred cleanups
++/// (incremented at enqueue, decremented by the worker after each item
++/// is run or deliberately leaked).  [`quiesce`] waits for this to hit
++/// zero -- order-independent (the worker's swap_remove reorders the
++/// pending Vec, so a FIFO sentinel would not be sound).
++static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++fn enqueue(pending: Pending) {
++    IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
++    if let Some(queue) = retirement_queue() {
+         if let Err(error) = queue.send(pending) {
+             std::mem::forget(error.0);
++            IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+         }
+     } else {
+         std::mem::forget(pending);
++        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
++    }
++}
++
++/// tempura local patch (2026-12-07): block until every deferred cleanup
++/// enqueued so far has run (or been deliberately leaked) by the
++/// retirement worker, or `timeout` elapses.  The caller must first
++/// synchronize the streams whose events gate pending items (post-sync
++/// every event-gated item is ready and the worker drains promptly).
++/// Returns true when the queue drained within the timeout.  Replaces
++/// the caller's fixed sleep-before-capture (the qwen4 decode-graph
++/// capture stalled ~320 ms of its ~345 ms first-tokens cost on exactly
++/// that sleep).
++pub fn quiesce(timeout: Duration) -> bool {
++    let deadline = std::time::Instant::now() + timeout;
++    while IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) != 0 {
++        if std::time::Instant::now() >= deadline {
++            return false;
++        }
++        std::thread::sleep(Duration::from_micros(200));
+     }
++    true
+ }
+ 
+ pub(crate) fn defer(cleanup: impl FnOnce() + Send + 'static) {
 diff --git a/cuda-core/src/runtime.rs b/cuda-core/src/runtime.rs
 index 07200048c..f4ee9a704 100644
 --- a/cuda-core/src/runtime.rs

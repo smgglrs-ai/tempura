@@ -572,7 +572,19 @@ async fn chat_completions(
 
                         // Specials kept: think-boundary tags must be visible
                         // to the filter (they are single special tokens).
+                        let t_dec = std::time::Instant::now();
                         let text = tokenizer.decode_keep_special(&[token]).unwrap_or_default();
+                        if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
+                            let us = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_micros();
+                            eprintln!(
+                                "[relay-timing] chat tok={token} at={us} since_recv={:?} decode={:?}",
+                                now2.elapsed(),
+                                t_dec.elapsed()
+                            );
+                        }
                         let delta = match thinking_filter.feed(&text) {
                             crate::thinking::Delta::Reasoning(r) if r.is_empty() => continue,
                             crate::thinking::Delta::Content(c) if c.is_empty() => continue,

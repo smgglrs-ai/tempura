@@ -346,6 +346,13 @@ struct Qwen4DecodeGraph {
     /// index, so the pre-step realigns by copying when hist_cur
     /// differs).
     gdn_hist_read: Vec<usize>,
+    /// The PLE conv-history buffer the captured conv READS (None = the
+    /// PLE break stayed host-bridged in this capture). Same fold-back
+    /// realignment as the GDN pair.
+    ple_hist_read: Option<usize>,
+    /// True when this capture's QSA layers run the device selection
+    /// chain (no Qsa breaks; the meta/pool cells are baked).
+    qsa_sel_dev: bool,
     /// The lm_head output buffer (pooled out_buf, kept alive by this
     /// Arc; the driver downloads the logits from it).
     logits_buf: Arc<Tensor<f32>>,
@@ -369,6 +376,15 @@ impl Drop for Qwen4DecodeGraph {
 // thread; the Arc<Tensor> handles are cuda-core Send types.
 unsafe impl Send for Qwen4DecodeGraph {}
 unsafe impl Sync for Qwen4DecodeGraph {}
+
+/// Output of one qwen4 m=1 step: the full logits row (sampled sessions,
+/// host sampling) or the on-device greedy-argmax token (pure-greedy
+/// sessions -- a 4-byte download instead of the full logits row; the
+/// argmax kernel's tie-breaking matches Rust `max_by` exactly).
+pub enum Q4StepOut {
+    Logits(Vec<f32>),
+    Token(u32),
+}
 
 /// Per-session qwen4 graph state (stored on the InferenceSession so
 /// multi-client serving keeps one graph per session and drops it with
@@ -400,6 +416,13 @@ struct Q4GraphCapture {
     open: bool,
     logits_buf: Option<Arc<Tensor<f32>>>,
     gdn_hist_read: Vec<usize>,
+    /// The capture used the device QSA selection chain (no Qsa breaks).
+    sel_dev: bool,
+    /// The capture used the device PLE sublayer (no Ple break).
+    ple_dev: bool,
+    /// The PLE conv-history buffer the captured conv reads (the device
+    /// PLE arm only).
+    ple_hist_read: Option<usize>,
     failed: bool,
 }
 
@@ -770,6 +793,8 @@ const SLOT_Q4_QSA_V: usize = 38;
 const SLOT_Q4_QSA_IK: usize = 39;
 const SLOT_Q4_QSA_IQ: usize = 40;
 const SLOT_Q4_QSA_O: usize = 41;
+const SLOT_Q4_PLE_KEY: usize = 42;
+const SLOT_Q4_PLE_VALUE: usize = 43;
 const NUM_SLOTS: usize = 42;
 
 /// Decode-class tap capacity: rows of the largest batch whose taps stay
@@ -1325,12 +1350,22 @@ pub struct Qwen4SessionQsaSlot {
     pub k: Arc<Tensor<f32>>,
     pub v: Arc<Tensor<f32>>,
     pub pooled: Arc<Tensor<f32>>,
+    /// RAW indexer-k rows [cap, idx_dim] (the device mirror of
+    /// `q4state.idx_raw`) -- the device-side pooling reads its kpool
+    /// member rows from here (the 2026-12-07 graph round's follow-up:
+    /// the pooled-key builder + selection run in-step on the device).
+    pub idx_raw: Arc<Tensor<f32>>,
     /// Valid k/v rows (cells).
     pub len: usize,
     pub cap: usize,
     /// Valid pooled rows (complete pools).
     pub pooled_len: usize,
+    /// Pooled capacity. ALWAYS at least one spare row beyond
+    /// pooled_len: the non-completing steps' throwaway scatter target.
     pub pooled_cap: usize,
+    /// Valid idx_raw rows (== len).
+    pub idx_len: usize,
+    pub idx_cap: usize,
 }
 
 /// Per-session device QSA state (stage B), indexed by ATTENTION-layer
@@ -1340,6 +1375,16 @@ pub struct Qwen4SessionQsa {
 }
 
 unsafe impl Send for Qwen4SessionQsa {}
+
+/// Per-session device PLE conv history (the ping-pong pair, the GDN
+/// conv pattern): [(kern-1)*dil, hc_dim] f32 each. The device PLE
+/// sublayer reads hist[cur] and shifts into hist[1-cur].
+pub struct Qwen4SessionPle {
+    pub hist: [Option<Arc<Tensor<f32>>>; 2],
+    pub hist_cur: usize,
+}
+
+unsafe impl Send for Qwen4SessionPle {}
 
 /// Per-GDN-layer geometry for the qwen4 device-resident path (mirrors
 /// the derivation in `qwen4.rs::gdn_sublayer_qwen4`).
@@ -1417,6 +1462,38 @@ struct Qwen4ResGpu {
     /// so a captured launch must read them from memory). Refreshed
     /// pre-step (host H2D) from the session's slot lengths.
     qsa_off: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// QSA selection meta [4] i32, DEVICE-READ by the in-step device
+    /// selection chain: [n_visible, rank, pool_src_row0, pool_dst_row].
+    /// The last two point at row 0 / the throwaway pooled row on
+    /// non-completing steps (the pool-build kernels always launch --
+    /// step-stable grids for capture; their outputs are discarded).
+    qsa_meta: RefCell<Option<Arc<Tensor<i32>>>>,
+    /// QSA pooled-key builder scratch [idx_dim] (mean+norm output).
+    qsa_pool_a: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// QSA pooled-key builder scratch [idx_dim] (roped output).
+    qsa_pool_b: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// QSA rope table for the POOLED rows' position (the pool's first
+    /// member position, p+1-kpool -- known pre-step) [2*pairs].
+    qsa_table_pool: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// The device-side top-k kernel (the exact qsa_select_cells oracle
+    /// as one warp; None = PTX unavailable / TEMPURA_NO_Q4_SEL_DEV=1 --
+    /// the in-step host break covers).
+    qsa_topk: Option<tempura_kernels::qsa_topk_ptx::QsaTopkPtx>,
+    /// PLE gathered embedding cell [h] (the pre-step H2D of the host
+    /// n-gram gather -- 16 rows/token from the mmap IQ4_NL table).
+    ple_emb: RefCell<Option<Arc<Tensor<f32>>>>,
+    /// PLE device geometry (None = the host break covers: weights not
+    /// landed / TEMPURA_NO_Q4_PLE_GPU=1 / no PLE in the model).
+    ple_gpu: Option<Qwen4PleGeom>,
+}
+
+/// PLE device-sublayer geometry (the device twin of apply_ple's m=1
+/// chain: key/value GEMVs + grouped norms + stream gate + dilated conv).
+struct Qwen4PleGeom {
+    layer: usize,
+    kern: usize,
+    dil: usize,
+    hist_rows: usize,
 }
 
 pub struct CutileGpuModel {
@@ -26765,6 +26842,81 @@ impl CutileGpuModel {
         if !landed("model.hc_head_down.weight") || !landed("model.hc_head_up.weight") {
             return Ok(None);
         }
+        // -- PLE device geometry (the m=1 device twin of apply_ple;
+        //    None = the host break covers) -----------------------------
+        let mut ple_gpu = None;
+        if std::env::var("TEMPURA_NO_Q4_PLE_GPU").as_deref() != Ok("1") {
+            if let Some(ple) = q4x.ple.as_ref() {
+                let p = format!("model.layers.{}", ple.layer);
+                let kern = ple.conv_kernel;
+                let dil = ple.ngram_size;
+                let ok = landed(&format!("{p}.ple.key.weight"))
+                    && landed(&format!("{p}.ple.value.weight"))
+                    && hc * h % h == 0
+                    && kern >= 2
+                    && dil >= 1;
+                if ok {
+                    let mut ok = ok;
+                    for nm in ["norm_key", "norm_query", "norm_conv"] {
+                        match qw.get_f32(&format!("{p}.ple.{nm}.weight")) {
+                            Some(w) if w.len() == hc * h => {
+                                small.insert(format!("{p}.ple.{nm}.weight"), upl(w.to_vec())?);
+                            }
+                            _ => ok = false,
+                        }
+                    }
+                    // conv1d weight: F32 in the official GGUFs, F16 in
+                    // the unsloth quants -- TRANSPOSED to [kern, hc_dim]
+                    // (the gdn conv1d upload layout)
+                    let conv_w: Option<Vec<f32>> = match qw
+                        .get_f32(&format!("{p}.ple.conv1d.weight"))
+                    {
+                        Some(w) => Some(w.to_vec()),
+                        None => qw.get_f16(&format!("{p}.ple.conv1d.weight")).map(|b| {
+                            (0..b.len() / 2)
+                                .map(|i| {
+                                    crate::gguf_loader::f16_to_f32(u16::from_le_bytes([
+                                        b[i * 2],
+                                        b[i * 2 + 1],
+                                    ]))
+                                })
+                                .collect()
+                        }),
+                    };
+                    match conv_w {
+                        Some(w) if w.len() == hc * h * kern => {
+                            let mut w_t = vec![0.0f32; w.len()];
+                            for k in 0..kern {
+                                for c in 0..(hc * h) {
+                                    w_t[k * hc * h + c] = w[c * kern + k];
+                                }
+                            }
+                            small.insert(format!("{p}.ple.conv1d.weight"), upl(w_t)?);
+                        }
+                        _ => ok = false,
+                    }
+                    if ok {
+                        eprintln!(
+                            "[q4-res] PLE sublayer on device (layer {}, kern {kern}, dil {dil})",
+                            ple.layer
+                        );
+                        ple_gpu = Some(Qwen4PleGeom {
+                            layer: ple.layer,
+                            kern,
+                            dil,
+                            hist_rows: (kern - 1) * dil,
+                        });
+                    }
+                }
+            }
+        }
+        // -- the device-side QSA selection (the exact host oracle as one
+        //    warp; the PTX load is best-effort) -------------------------
+        let qsa_topk = if std::env::var("TEMPURA_NO_Q4_SEL_DEV").as_deref() == Ok("1") {
+            None
+        } else {
+            tempura_kernels::qsa_topk_ptx::QsaTopkPtx::try_load(stream)
+        };
         let head_norm = qw.get_f32("model.hc_head_norm.weight");
         match head_norm {
             Some(nw) if nw.len() == hc * h => {
@@ -26799,6 +26951,13 @@ impl CutileGpuModel {
             qsa_stage: RefCell::new(None),
             qsa_kraw_stage: RefCell::new(None),
             qsa_off: RefCell::new(None),
+            qsa_meta: RefCell::new(None),
+            qsa_pool_a: RefCell::new(None),
+            qsa_pool_b: RefCell::new(None),
+            qsa_table_pool: RefCell::new(None),
+            qsa_topk,
+            ple_emb: RefCell::new(None),
+            ple_gpu,
         }))
     }
 
@@ -26936,10 +27095,17 @@ impl CutileGpuModel {
                                 .sync_on(stream)
                                 .expect("q4_sync_session_qsa: pooled alloc"),
                         ),
+                        idx_raw: Arc::new(
+                            api::zeros::<f32>(&[1])
+                                .sync_on(stream)
+                                .expect("q4_sync_session_qsa: idx_raw alloc"),
+                        ),
                         len: 0,
                         cap: 0,
                         pooled_len: 0,
                         pooled_cap: 0,
+                        idx_len: 0,
+                        idx_cap: 0,
                     })
                     .collect(),
             },
@@ -26980,11 +27146,46 @@ impl CutileGpuModel {
                 }
                 slot.len = host_len;
             }
-            // pooled indexer keys (host q4state is the mirror)
+            // raw indexer-k rows (the device pooling's source; the host
+            // q4state.idx_raw is the mirror -- the decode steps append
+            // through the scatter + end-of-step download)
+            {
+                let host_raw = &q4state.idx_raw[g.attn_idx];
+                let host_rows = host_raw.len() / idx_dim;
+                if slot.idx_cap < host_rows.max(host_len) {
+                    let new_cap = host_rows.max(host_len).max(1024).next_power_of_two();
+                    slot.idx_raw = Self::qsa_grow_pool(
+                        stream,
+                        &slot.idx_raw,
+                        slot.idx_len.min(host_rows),
+                        new_cap,
+                        idx_dim,
+                    );
+                    slot.idx_cap = new_cap;
+                }
+                let want = host_rows.min(slot.idx_cap);
+                if slot.idx_len < want {
+                    let n = (want - slot.idx_len) * idx_dim;
+                    let off = slot.idx_len * idx_dim;
+                    unsafe {
+                        cuda_core::memcpy_htod_async::<f32>(
+                            slot.idx_raw.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                            host_raw[off..].as_ptr(),
+                            n,
+                            stream,
+                        )
+                        .expect("q4_sync_session_qsa: idx_raw H2D failed");
+                    }
+                    slot.idx_len = want;
+                }
+            }
+            // pooled indexer keys (host q4state is the mirror); one
+            // SPARE row beyond pooled_len is always kept (the
+            // non-completing steps' throwaway scatter target)
             let host_pooled = &q4state.idx_pooled[g.attn_idx];
             let host_pooled_len = host_pooled.len() / idx_dim;
-            if slot.pooled_cap < host_pooled_len {
-                let new_cap = host_pooled_len.max(64).next_power_of_two();
+            if slot.pooled_cap < host_pooled_len + 1 {
+                let new_cap = (host_pooled_len + 1).max(64).next_power_of_two();
                 slot.pooled = Self::qsa_grow_pool(
                     stream,
                     &slot.pooled,
@@ -27033,6 +27234,7 @@ impl CutileGpuModel {
         cur: &Arc<Tensor<f32>>,
         p0: usize,
         mut gctl: Option<&mut Q4GraphCapture>,
+        sel_dev_ran: &mut bool,
     ) -> Arc<Tensor<f32>> {
         let cfg = &self.config;
         let q4x = cfg.qwen4.as_ref().unwrap();
@@ -27241,31 +27443,46 @@ impl CutileGpuModel {
         rs.q.ret_arc(v);
         tick("append");
 
-        // -- the in-step host break --------------------------------------
-        // Eager: the idx mirror + pooled maintenance + the PLAIN
-        // pool_scores launch + host top-k + cells upload run inline
-        // (the exact eager order). Capture pass: the segment ENDS here,
-        // the work is skipped (its ops are plain, its state mutations
-        // are re-done by the replay driver) and the next segment opens
-        // after it.
-        if let Some(ctl) = gctl.as_deref_mut() {
-            ctl.seg_end(&stream);
+        // -- the in-step selection ---------------------------------------
+        // Device arm (the 2026-12-07 graph round's follow-up): the
+        // pooled-key build + pool scores + the EXACT top-k oracle all
+        // run on the device, in-stream -- the QSA layers become
+        // CUDA-graph capture-continuous (no segment break, no D2H).
+        // Host arm: the segment ends here, the host work runs between
+        // segments (the exact eager order).
+        let sel_dev = self.q4_sel_dev_ready(rs, session);
+        if sel_dev {
+            *sel_dev_ran = true;
         }
-        let (cells_view, brk) = self.q4_qsa_break(
-            rs,
-            session,
-            q4state,
-            qw,
-            gi,
-            qi_r,
-            k_raw,
-            p0,
-            n_cells_fixed,
-            capturing,
-        );
-        if let Some(ctl) = gctl.as_deref_mut() {
-            ctl.seg_begin(&stream, brk);
-        }
+        let cells_view = if sel_dev {
+            if let Some(ctl) = gctl.as_deref_mut() {
+                ctl.sel_dev = true;
+            }
+            let view = self.q4_qsa_select_dev(rs, session, gi, &qi_r, &k_raw, p0, n_cells_fixed, capturing);
+            rs.qsa.ret_arc(qi_r);
+            rs.q.ret_arc(k_raw);
+            view
+        } else {
+            if let Some(ctl) = gctl.as_deref_mut() {
+                ctl.seg_end(&stream);
+            }
+            let (view, brk) = self.q4_qsa_break(
+                rs,
+                session,
+                q4state,
+                qw,
+                gi,
+                qi_r,
+                k_raw,
+                p0,
+                n_cells_fixed,
+                capturing,
+            );
+            if let Some(ctl) = gctl.as_deref_mut() {
+                ctl.seg_begin(&stream, brk);
+            }
+            view
+        };
         tick("select");
 
         // -- selected-cells gather attention ---------------------------
@@ -27338,6 +27555,409 @@ impl CutileGpuModel {
         self.q4_qsa_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(block_t)
+    }
+
+    /// The device-selection readiness: the top-k PTX loaded, every
+    /// slot's pooled capacity within its smem bound, and the idx_raw
+    /// pools ensured (the prelude grows them alongside k/v).
+    fn q4_sel_dev_ready(&self, rs: &Qwen4ResGpu, session: &InferenceSession) -> bool {
+        if rs.qsa_topk.is_none() {
+            return false;
+        }
+        let Some(sd) = session.q4_qsa_dev.as_ref() else {
+            return false;
+        };
+        for slot in &sd.slots {
+            if slot.pooled_cap == 0
+                || slot.pooled_cap > tempura_kernels::qsa_topk_ptx::MAX_POOLS
+                || slot.idx_cap < slot.idx_len + 1
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The QSA in-step selection, fully on the device (the exact
+    /// `qsa_select_cells` oracle as one warp + the pooled-key builder):
+    /// scatter k_raw into the session idx_raw pool (device-read row
+    /// offset) -> mean+norm+rope of the completing pool's kpool rows
+    /// into the pooled pool (device-read dst row; a non-completing
+    /// step's offsets point at row 0 / the throwaway spare row -- the
+    /// kernels always launch, step-stable grids for capture) -> pool
+    /// scores over the FULL pooled-cap grid -> the top-k kernel writes
+    /// the padded cells buffer. No host crossings -- capture-legal.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_qsa_select_dev(
+        &self,
+        rs: &mut Qwen4ResGpu,
+        session: &mut InferenceSession,
+        gi: usize,
+        qi_r: &Arc<Tensor<f32>>,
+        k_raw: &Arc<Tensor<f32>>,
+        p0: usize,
+        n_cells_fixed: usize,
+        capturing: bool,
+    ) -> Arc<Tensor<i32>> {
+        let cfg = &self.config;
+        let q4x = cfg.qwen4.as_ref().unwrap();
+        let idx_dim = q4x.indexer_head_dim;
+        let kpool = q4x.kpool;
+        let top_pools = q4x.indexer_top_k / kpool;
+        let n_idx_h = q4x.indexer_n_heads;
+        let eps = cfg.layer_norm_eps;
+        let rope_dim = cfg.rope_dim.unwrap_or(cfg.head_dim);
+        let pairs = rope_dim / 2;
+        let stream = self.matmul.stream();
+        let g_layer = rs.qsa_geom[gi].layer;
+        let prefix = format!("model.layers.{g_layer}");
+        let n_visible = (p0 + 1) / kpool;
+        debug_assert!(n_visible >= 1, "q4_qsa_select_dev: n_visible >= 1 (decode)");
+        let meta = rs.qsa_meta.borrow().clone().expect("q4_qsa_select_dev: meta cell");
+        let cells_buf = rs
+            .qsa_cells
+            .borrow()
+            .clone()
+            .expect("q4_qsa_select_dev: cells buf (the prelude ensures it)");
+        let pool_a = rs.qsa_pool_a.borrow().clone().expect("q4_qsa_select_dev: pool_a");
+        let pool_b = rs.qsa_pool_b.borrow().clone().expect("q4_qsa_select_dev: pool_b");
+        let table_pool = rs
+            .qsa_table_pool
+            .borrow()
+            .clone()
+            .expect("q4_qsa_select_dev: pooled table");
+        // 1. idx_raw append (device-read row offset -- the SAME offsets
+        //    cell the k/v appends read: cells and idx rows are 1:1)
+        let off_cell = rs.qsa_off.borrow().clone().expect("q4_qsa_select_dev: offsets cell");
+        {
+            let sd = session.q4_qsa_dev.as_mut().unwrap();
+            let slot = &mut sd.slots[gi];
+            debug_assert!(
+                slot.idx_cap >= slot.idx_len + 1,
+                "q4_qsa_select_dev: idx_raw capacity (the prelude ensure missed)"
+            );
+            let off_ptr = off_cell.device_pointer().cu_deviceptr() + (gi * 4) as u64;
+            self.kv_scatter_write
+                .copy_with_device_offset(
+                    k_raw.device_pointer().cu_deviceptr(),
+                    slot.idx_raw.device_pointer().cu_deviceptr(),
+                    off_ptr,
+                    idx_dim as u32,
+                    stream.cu_stream(),
+                )
+                .expect("q4_qsa_select_dev: idx_raw append failed");
+            if !capturing {
+                slot.idx_len += 1;
+            }
+        }
+        // 2. pooled-key build: mean+norm -> rope -> scatter into the
+        //    pooled pool at the device-read dst row
+        let iknw = rs
+            .small
+            .get(&format!("{prefix}.self_attn.indexer_k_norm.weight"))
+            .expect("q4_qsa_select_dev: indexer_k_norm not uploaded")
+            .clone();
+        let (pooled_arc, idx_raw_arc) = {
+            let sd = session.q4_qsa_dev.as_ref().unwrap();
+            (sd.slots[gi].pooled.clone(), sd.slots[gi].idx_raw.clone())
+        };
+        rs.qsa
+            .pool_mean_norm(stream, &idx_raw_arc, &iknw, &meta, &pool_a, kpool, idx_dim, eps)
+            .expect("q4_qsa_select_dev: pool mean+norm failed");
+        rs.qsa
+            .imrope_into(stream, &pool_a, &table_pool, &pool_b, 1, idx_dim, pairs)
+            .expect("q4_qsa_select_dev: pooled rope failed");
+        let meta_ptr = meta.device_pointer().cu_deviceptr();
+        self.kv_scatter_write
+            .copy_with_device_offset(
+                pool_b.device_pointer().cu_deviceptr(),
+                pooled_arc.device_pointer().cu_deviceptr(),
+                meta_ptr + 12, // meta[3]: the pooled dst row
+                idx_dim as u32,
+                stream.cu_stream(),
+            )
+            .expect("q4_qsa_select_dev: pooled scatter failed");
+        // 3. pool scores over the FULL pooled-cap grid (step-stable)
+        let pooled_cap = {
+            let sd = session.q4_qsa_dev.as_ref().unwrap();
+            sd.slots[gi].pooled_cap
+        };
+        let scores = rs
+            .qsa
+            .pool_scores_cap(stream, qi_r, &pooled_arc, pooled_cap, n_idx_h, idx_dim)
+            .expect("q4_qsa_select_dev: pool scores failed");
+        // 4. the exact top-k oracle on the device
+        rs.qsa_topk
+            .as_ref()
+            .unwrap()
+            .topk(
+                stream,
+                &cells_buf,
+                &scores,
+                &meta,
+                n_visible,
+                top_pools,
+                kpool,
+                n_cells_fixed,
+            )
+            .expect("q4_qsa_select_dev: topk failed");
+        rs.qsa.ret_arc(scores);
+        tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed)
+    }
+
+    /// The end-of-step host mirror for the device-selection arm (the
+    /// eager epilogue + the graph replay driver share it): the raw
+    /// indexer-k rows download into `q4state.idx_raw`, and on a
+    /// completing step the device-built pooled row downloads into
+    /// `q4state.idx_pooled` (the host state stays authoritative for
+    /// host-bridged prefills + the CPU arms).
+    fn q4_qsa_host_mirror(
+        &self,
+        rs: &Qwen4ResGpu,
+        session: &mut InferenceSession,
+        q4state: &mut crate::qwen4::Qwen4State,
+        position: usize,
+    ) {
+        let cfg = &self.config;
+        let q4x = cfg.qwen4.as_ref().unwrap();
+        let idx_dim = q4x.indexer_head_dim;
+        let kpool = q4x.kpool;
+        let completing = (position + 1) % kpool == 0;
+        let kraw_stage = rs
+            .qsa_kraw_stage
+            .borrow()
+            .clone()
+            .expect("q4_qsa_host_mirror: kraw stage");
+        let rows = self.download_device_tensor(&kraw_stage);
+        for (gi, g) in rs.qsa_geom.iter().enumerate() {
+            {
+                let raw = &mut q4state.idx_raw[g.attn_idx];
+                let want = (position + 1) * idx_dim;
+                if raw.len() < want {
+                    raw.resize(want, 0.0);
+                }
+                debug_assert_eq!(raw.len(), want, "q4_qsa_host_mirror: idx_raw length");
+                raw[position * idx_dim..want]
+                    .copy_from_slice(&rows[gi * idx_dim..(gi + 1) * idx_dim]);
+            }
+            if completing {
+                let j = (position + 1) / kpool - 1;
+                let row = {
+                    let sd = session.q4_qsa_dev.as_ref().unwrap();
+                    self.download_range(&sd.slots[gi].pooled, j * idx_dim, idx_dim)
+                };
+                {
+                    let pooled = &mut q4state.idx_pooled[g.attn_idx];
+                    debug_assert_eq!(
+                        pooled.len(),
+                        j * idx_dim,
+                        "q4_qsa_host_mirror: idx_pooled length"
+                    );
+                    pooled.extend_from_slice(&row);
+                }
+                session.q4_qsa_dev.as_mut().unwrap().slots[gi].pooled_len = j + 1;
+            }
+        }
+    }
+
+    /// (Re)build the session's device PLE conv history from the host
+    /// `q4state.ple_hist` (first device step, or after a host-bridged
+    /// forward advanced the CPU copy).
+    fn q4_sync_session_ple(
+        &self,
+        rs: &Qwen4ResGpu,
+        session: &mut InferenceSession,
+        q4state: &crate::qwen4::Qwen4State,
+    ) {
+        let stream = self.matmul.stream();
+        let geom = rs.ple_gpu.as_ref().expect("q4_sync_session_ple: geom");
+        let hc_dim = self.config.hidden_size * rs.hc;
+        let n = geom.hist_rows * hc_dim;
+        let host = &q4state.ple_hist;
+        let mut v = vec![0.0f32; n];
+        let copy_n = host.len().min(n);
+        v[..copy_n].copy_from_slice(&host[..copy_n]);
+        let upl = || -> Arc<Tensor<f32>> {
+            Arc::new(
+                api::copy_host_vec_to_device(&Arc::new(v.clone()))
+                    .sync_on(stream)
+                    .expect("q4_sync_session_ple: upload failed"),
+            )
+        };
+        session.q4_ple_dev = Some(Qwen4SessionPle {
+            hist: [Some(upl()), Some(upl())],
+            hist_cur: 0,
+        });
+        session.q4_ple_dev_stale = false;
+    }
+
+    /// Flush the session's device PLE history back into the CPU
+    /// `q4state.ple_hist` (the device copy ran ahead -- a host-bridged
+    /// forward is about to advance the CPU reference).
+    pub(crate) fn q4_flush_session_ple(&self, session: &mut InferenceSession) {
+        if session.q4_ple_dev_stale || session.q4_ple_dev.is_none() {
+            return;
+        }
+        let rs_guard = self.q4_res.borrow();
+        let Some(rs) = rs_guard.as_ref() else {
+            return;
+        };
+        let Some(geom) = rs.ple_gpu.as_ref() else {
+            return;
+        };
+        let stream = self.matmul.stream();
+        let cur = session.q4_ple_dev.as_ref().unwrap().hist_cur;
+        let hist = session.q4_ple_dev.as_ref().unwrap().hist[cur]
+            .as_ref()
+            .expect("q4_flush_session_ple: hist");
+        let host = self.download_device_tensor(hist);
+        let q4state = session
+            .qwen4_state
+            .as_mut()
+            .expect("q4_flush_session_ple: session missing qwen4 state");
+        let want = geom.hist_rows * self.config.hidden_size * rs.hc;
+        q4state.ple_hist.clear();
+        q4state.ple_hist.extend_from_slice(&host[..want]);
+        session.q4_ple_dev_stale = true;
+        let _ = stream;
+    }
+
+    /// The PLE sublayer fully on the device (the m=1 twin of
+    /// `qwen4.rs::apply_ple`): key/value GEMVs from the pre-step
+    /// gathered-embedding cell -> grouped norms -> the stream gate ->
+    /// the normed conv input -> the dilated depthwise conv + residual
+    /// add (in place on the res cell) + the history shift into the
+    /// ping-pong buffer. No host crossings -- capture-legal. Consumes
+    /// and returns `res_arc`.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_ple_gpu(
+        &self,
+        rs: &Qwen4ResGpu,
+        session: &mut InferenceSession,
+        res_arc: Arc<Tensor<f32>>,
+        cfg: &ModelConfig,
+        q4x: &crate::config::Qwen4Extras,
+        q4state: &mut crate::qwen4::Qwen4State,
+        capturing: bool,
+    ) -> Arc<Tensor<f32>> {
+        let geom = rs.ple_gpu.as_ref().expect("q4_ple_gpu: geom");
+        let (ple_layer, ple_kern, ple_dil, ple_hist_rows) =
+            (geom.layer, geom.kern, geom.dil, geom.hist_rows);
+        let h = cfg.hidden_size;
+        let hc = q4x.hc;
+        let hc_dim = h * hc;
+        let eps = cfg.layer_norm_eps;
+        let stream = self.matmul.stream();
+        let p = format!("model.layers.{ple_layer}");
+        if session.q4_ple_dev.is_none() || session.q4_ple_dev_stale {
+            self.q4_sync_session_ple(rs, session, q4state);
+        }
+        let ple_emb = rs
+            .ple_emb
+            .borrow()
+            .clone()
+            .expect("q4_ple_gpu: ple_emb cell (the prelude ensures it)");
+        // -- key/value GEMVs (m=1, per-site slots) ----------------------
+        let key = self.q4_gemm_m1(
+            rs,
+            &ple_emb,
+            h,
+            &format!("{p}.ple.key.weight"),
+            SLOT_Q4_PLE_KEY,
+        );
+        let value = self.q4_gemm_m1(
+            rs,
+            &ple_emb,
+            h,
+            &format!("{p}.ple.value.weight"),
+            SLOT_Q4_PLE_VALUE,
+        );
+        // -- grouped norms (the hc_norm kernel: rows are (t,s) pairs) --
+        let small = |nm: &str| -> Arc<Tensor<f32>> {
+            rs.small
+                .get(nm)
+                .unwrap_or_else(|| panic!("q4_ple_gpu: {nm} not uploaded"))
+                .clone()
+        };
+        let nk = small(&format!("{p}.ple.norm_key.weight"));
+        let nq = small(&format!("{p}.ple.norm_query.weight"));
+        let nc = small(&format!("{p}.ple.norm_conv.weight"));
+        let cw = small(&format!("{p}.ple.conv1d.weight"));
+        let key_n = rs
+            .q
+            .hc_norm(stream, &key, &nk, 1, h, hc, eps)
+            .expect("q4_ple_gpu: key norm failed");
+        let query_n = rs
+            .q
+            .hc_norm(stream, &res_arc, &nq, 1, h, hc, eps)
+            .expect("q4_ple_gpu: query norm failed");
+        rs.q.ret_arc(key);
+        // -- the stream gate + the conv input norm ----------------------
+        let gated = rs
+            .q
+            .ple_gate(stream, &key_n, &query_n, &value, h, hc)
+            .expect("q4_ple_gpu: gate failed");
+        rs.q.ret_arc(key_n);
+        rs.q.ret_arc(query_n);
+        rs.q.ret_arc(value);
+        let gated_n = rs
+            .q
+            .hc_norm(stream, &gated, &nc, 1, h, hc, eps)
+            .expect("q4_ple_gpu: conv-input norm failed");
+        // -- conv + residual add (in place on the res cell) -------------
+        // (gated is the residual term, gated_n the conv input -- both
+        // stay live through the conv launch, then ret)
+        let cur = session.q4_ple_dev.as_ref().unwrap().hist_cur;
+        let hist_in = session.q4_ple_dev.as_ref().unwrap().hist[cur]
+            .as_ref()
+            .expect("q4_ple_gpu: hist in")
+            .clone();
+        let res_t = Arc::try_unwrap(res_arc).expect("q4_ple_gpu: res uniquely owned");
+        let res_t = rs
+            .q
+            .ple_conv_res(
+                stream,
+                res_t,
+                &gated,
+                &gated_n,
+                &cw,
+                &hist_in,
+                h,
+                hc,
+                ple_kern,
+                ple_dil,
+            )
+            .expect("q4_ple_gpu: conv+res failed");
+        // -- the history shift into the ping-pong buffer (plain D2D) ---
+        let hist_rows = ple_hist_rows;
+        let hist_n = hist_rows * hc_dim;
+        let next = 1 - cur;
+        let hist_out = session.q4_ple_dev.as_ref().unwrap().hist[next]
+            .as_ref()
+            .expect("q4_ple_gpu: hist out")
+            .clone();
+        unsafe {
+            cuda_core::memcpy_dtod_async::<f32>(
+                hist_out.device_pointer().cu_deviceptr(),
+                hist_in.device_pointer().cu_deviceptr() + (hc_dim * 4) as u64,
+                (hist_rows - 1) * hc_dim,
+                stream,
+            )
+            .expect("q4_ple_gpu: hist shift D2D failed");
+            cuda_core::memcpy_dtod_async::<f32>(
+                hist_out.device_pointer().cu_deviceptr() + ((hist_rows - 1) * hc_dim * 4) as u64,
+                gated_n.device_pointer().cu_deviceptr(),
+                hc_dim,
+                stream,
+            )
+            .expect("q4_ple_gpu: hist current D2D failed");
+        }
+        rs.q.ret_arc(gated);
+        rs.q.ret_arc(gated_n);
+        if !capturing {
+            session.q4_ple_dev.as_mut().unwrap().hist_cur = next;
+        }
+        Arc::new(res_t)
     }
 
     /// The QSA in-step host break (see qsa_sublayer_gpu). Eager: runs
@@ -28341,7 +28961,13 @@ impl CutileGpuModel {
 
         // -- PLE n-gram gather (host, before the layer loop) --------------
         // (capture pass: SKIPPED -- it mutates the n-gram history; the
-        // replay driver runs it for real)
+        // replay driver runs it for real). The DEVICE PLE sublayer
+        // consumes the gather through the pre-step H2D'd ple_emb cell
+        // (the hash + mmap dequant stay host-side -- 16 rows/token).
+        let ple_dev = {
+            let rg = self.q4_res.borrow();
+            rg.as_ref().map(|r| r.ple_gpu.is_some()).unwrap_or(false)
+        };
         let ple_emb = if capturing {
             None
         } else {
@@ -28374,6 +29000,31 @@ impl CutileGpuModel {
         }
         let mut res_arc = Arc::new(res_t);
 
+        // -- the PLE gathered embedding into the device cell (the device
+        //    sublayer's input; a plain pre-loop H2D, like the embedding)
+        if ple_dev {
+            if let Some(emb) = ple_emb.as_ref() {
+                let cell = match rs.ple_emb.borrow_mut().take() {
+                    Some(c) if c.size() >= h => c,
+                    _ => Arc::new(
+                        api::zeros::<f32>(&[h])
+                            .sync_on(stream)
+                            .expect("forward_qwen4_res: ple_emb alloc failed"),
+                    ),
+                };
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        cell.device_pointer().cu_deviceptr(),
+                        emb.as_ptr(),
+                        h,
+                        stream,
+                    )
+                    .expect("forward_qwen4_res: ple_emb H2D failed");
+                }
+                *rs.ple_emb.borrow_mut() = Some(cell);
+            }
+        }
+
         // -- GDN device state (per session) --------------------------------
         if session.q4_gdn_dev.is_none() || session.q4_gdn_dev_stale {
             self.q4_sync_session_gdn(rs, session);
@@ -28383,6 +29034,7 @@ impl CutileGpuModel {
         // TEMPURA_NO_Q4_QSA=1 bisects the attention layers back to the
         // host bridge inside this forward.
         let mut qsa_ran = false;
+        let mut sel_dev_ran = false;
         if qsa_on {
             if session.q4_qsa_dev.is_none() || session.q4_qsa_dev_stale {
                 self.q4_sync_session_qsa(rs, session, &q4state);
@@ -28464,11 +29116,49 @@ impl CutileGpuModel {
                         .expect("forward_qwen4_res: cells alloc failed"),
                 ));
             }
+            // the device-selection cells (meta / pool scratch / the
+            // pooled-position rope table)
+            if rs.qsa_meta.borrow().is_none() {
+                *rs.qsa_meta.borrow_mut() = Some(Arc::new(
+                    api::zeros::<i32>(&[4])
+                        .sync_on(stream)
+                        .expect("forward_qwen4_res: meta alloc failed"),
+                ));
+            }
+            if rs.qsa_pool_a.borrow().is_none() {
+                *rs.qsa_pool_a.borrow_mut() = Some(Arc::new(
+                    api::zeros::<f32>(&[idx_dim])
+                        .sync_on(stream)
+                        .expect("forward_qwen4_res: pool_a alloc failed"),
+                ));
+            }
+            if rs.qsa_pool_b.borrow().is_none() {
+                *rs.qsa_pool_b.borrow_mut() = Some(Arc::new(
+                    api::zeros::<f32>(&[idx_dim])
+                        .sync_on(stream)
+                        .expect("forward_qwen4_res: pool_b alloc failed"),
+                ));
+            }
+            if rs.qsa_table_pool.borrow().is_none() {
+                let rope_dim2 = cfg.rope_dim.unwrap_or(cfg.head_dim);
+                let pairs2 = rope_dim2 / 2;
+                *rs.qsa_table_pool.borrow_mut() = Some(Arc::new(
+                    api::zeros::<f32>(&[2 * pairs2])
+                        .sync_on(stream)
+                        .expect("forward_qwen4_res: pooled table alloc failed"),
+                ));
+            }
             // the k/v pool capacity for THIS step's append (the growth is
             // a synced alloc -- it must not happen inside a captured
             // segment) + the per-layer append offsets (device-read by
-            // kv_scatter_write; refreshed from the slot lengths).
+            // kv_scatter_write; refreshed from the slot lengths). The
+            // idx_raw pools grow alongside k/v (same cadence, same row
+            // count) and the pooled pools keep ONE SPARE row (the
+            // non-completing steps' throwaway scatter target).
             let mut offs = vec![0i32; n_geom];
+            let completing = (position + 1) % kpool == 0;
+            let n_visible_now = (position + 1) / kpool;
+            let pooled_need = if completing { n_visible_now } else { n_visible_now.saturating_sub(1) };
             {
                 let sd = session.q4_qsa_dev.as_mut().unwrap();
                 for (gi, slot) in sd.slots.iter_mut().enumerate() {
@@ -28478,7 +29168,88 @@ impl CutileGpuModel {
                         slot.v = Self::qsa_grow_pool(stream, &slot.v, slot.len, new_cap, kv_dim);
                         slot.cap = new_cap;
                     }
+                    if slot.idx_cap < slot.len + 1 {
+                        let new_cap = (slot.len + 1).max(1024).next_power_of_two();
+                        slot.idx_raw = Self::qsa_grow_pool(
+                            stream,
+                            &slot.idx_raw,
+                            slot.idx_len,
+                            new_cap,
+                            idx_dim,
+                        );
+                        slot.idx_cap = new_cap;
+                    }
+                    if slot.pooled_cap < pooled_need + 1 {
+                        let new_cap = (pooled_need + 1).max(64).next_power_of_two();
+                        slot.pooled = Self::qsa_grow_pool(
+                            stream,
+                            &slot.pooled,
+                            slot.pooled_len,
+                            new_cap,
+                            idx_dim,
+                        );
+                        slot.pooled_cap = new_cap;
+                    }
                     offs[gi] = slot.len as i32;
+                }
+            }
+            // the selection meta (n_visible, rank, the pool-build row
+            // bases) + the pooled-position rope table, both DEVICE-READ
+            // in-step (refreshed pre-step for the graph)
+            {
+                let pooled_cap0 = session.q4_qsa_dev.as_ref().unwrap().slots[0].pooled_cap;
+                let (src_row0, dst_row) = if completing {
+                    let j = n_visible_now - 1;
+                    (j * kpool, j)
+                } else {
+                    (0, pooled_cap0 - 1) // the throwaway spare row
+                };
+                let meta = [n_visible_now as i32, position as i32, src_row0 as i32, dst_row as i32];
+                let meta_cell = rs.qsa_meta.borrow().clone().unwrap();
+                unsafe {
+                    cuda_core::memcpy_htod_async::<i32>(
+                        meta_cell.device_pointer().cu_deviceptr(),
+                        meta.as_ptr(),
+                        4,
+                        stream,
+                    )
+                    .expect("forward_qwen4_res: meta H2D failed");
+                }
+            }
+            {
+                // the pooled rows rope at the COMPLETING pool's first
+                // member position (p+1-kpool); on non-completing steps
+                // the table content is unused (the scatter goes to the
+                // throwaway row)
+                let rope_dim2 = cfg.rope_dim.unwrap_or(cfg.head_dim);
+                let pairs2 = rope_dim2 / 2;
+                let uses_p2 = crate::qwen4::imrope_uses_p(&q4x.rope_sections, pairs2);
+                let theta_scale2 = cfg.rope_theta.powf(-2.0 / rope_dim2 as f32);
+                let pos_pool = if completing {
+                    (position + 1 - kpool) as u32
+                } else {
+                    position as u32
+                };
+                let mut table2 = vec![0.0f32; 2 * pairs2];
+                for j in 0..pairs2 {
+                    if uses_p2[j] {
+                        let theta = pos_pool as f32 * theta_scale2.powi(j as i32);
+                        table2[j] = theta.cos() * cfg.rope_attn_factor;
+                        table2[pairs2 + j] = theta.sin() * cfg.rope_attn_factor;
+                    } else {
+                        table2[j] = 1.0;
+                        table2[pairs2 + j] = 0.0;
+                    }
+                }
+                let t2 = rs.qsa_table_pool.borrow().clone().unwrap();
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        t2.device_pointer().cu_deviceptr(),
+                        table2.as_ptr(),
+                        2 * pairs2,
+                        stream,
+                    )
+                    .expect("forward_qwen4_res: pooled table H2D failed");
                 }
             }
             let off_cell = rs.qsa_off.borrow().clone().unwrap();
@@ -28504,22 +29275,32 @@ impl CutileGpuModel {
             v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt()
         };
 
-        // PLE at layer 0 applies to the fresh embedding -- host work
-        // BEFORE any segment opens (no empty first segment).
+        // PLE at layer 0 applies to the fresh embedding -- BEFORE any
+        // segment opens (no empty first segment). Device arm: fully
+        // in-stream (capture-continuous); host arm: the break.
         if let Some(ple) = &q4x.ple {
             if ple.layer == 0 {
-                self.q4_ple_break(
-                    rs,
-                    &res_arc,
-                    ple_emb.as_deref().unwrap_or(&[]),
-                    qw,
-                    cfg,
-                    q4x,
-                    q4state,
-                    0,
-                    m,
-                    capturing,
-                );
+                if ple_dev {
+                    res_arc = self.q4_ple_gpu(rs, session, res_arc, cfg, q4x, q4state, capturing);
+                    if let Some(ctl) = gctl.as_deref_mut() {
+                        ctl.ple_dev = true;
+                        ctl.ple_hist_read =
+                            Some(session.q4_ple_dev.as_ref().unwrap().hist_cur);
+                    }
+                } else {
+                    self.q4_ple_break(
+                        rs,
+                        &res_arc,
+                        ple_emb.as_deref().unwrap_or(&[]),
+                        qw,
+                        cfg,
+                        q4x,
+                        q4state,
+                        0,
+                        m,
+                        capturing,
+                    );
+                }
             }
         }
         if let Some(ctl) = gctl.as_deref_mut() {
@@ -28530,23 +29311,35 @@ impl CutileGpuModel {
             // -- PLE (host bridge: one D2H/H2D round-trip on its layer) ---
             if let Some(ple) = &q4x.ple {
                 if ple.layer == layer && layer > 0 {
-                    if let Some(ctl) = gctl.as_deref_mut() {
-                        ctl.seg_end(&stream);
-                    }
-                    self.q4_ple_break(
-                        rs,
-                        &res_arc,
-                        ple_emb.as_deref().unwrap_or(&[]),
-                        qw,
-                        cfg,
-                        q4x,
-                        q4state,
-                        layer,
-                        m,
-                        capturing,
-                    );
-                    if let Some(ctl) = gctl.as_deref_mut() {
-                        ctl.seg_begin(&stream, Some(Q4Break::Ple));
+                    if ple_dev {
+                        // the device sublayer is capture-continuous (no
+                        // segment break around it)
+                        res_arc =
+                            self.q4_ple_gpu(rs, session, res_arc, cfg, q4x, q4state, capturing);
+                        if let Some(ctl) = gctl.as_deref_mut() {
+                            ctl.ple_dev = true;
+                            ctl.ple_hist_read =
+                                Some(session.q4_ple_dev.as_ref().unwrap().hist_cur);
+                        }
+                    } else {
+                        if let Some(ctl) = gctl.as_deref_mut() {
+                            ctl.seg_end(&stream);
+                        }
+                        self.q4_ple_break(
+                            rs,
+                            &res_arc,
+                            ple_emb.as_deref().unwrap_or(&[]),
+                            qw,
+                            cfg,
+                            q4x,
+                            q4state,
+                            layer,
+                            m,
+                            capturing,
+                        );
+                        if let Some(ctl) = gctl.as_deref_mut() {
+                            ctl.seg_begin(&stream, Some(Q4Break::Ple));
+                        }
                     }
                 }
             }
@@ -28595,6 +29388,7 @@ impl CutileGpuModel {
                             &cur,
                             position,
                             gctl.as_deref_mut(),
+                            &mut sel_dev_ran,
                         );
                         qsa_ran = true;
                         attn_idx += 1;
@@ -28761,11 +29555,19 @@ impl CutileGpuModel {
                 let v = &rows[(gi * 2 + 1) * kv_dim..(gi + 1) * 2 * kv_dim];
                 session.cache.append_kv(g.cl, k, v, 1);
             }
+            if sel_dev_ran {
+                // the device-selection arm's host mirrors (the raw
+                // indexer rows + the device-built pooled rows)
+                self.q4_qsa_host_mirror(rs, session, q4state, position);
+            }
         }
         drop(rs_guard);
         session.q4_gdn_dev_stale = false;
         if qsa_ran {
             session.q4_qsa_dev_stale = false;
+        }
+        if ple_dev {
+            session.q4_ple_dev_stale = false;
         }
         session.cache.advance(m);
         session.position += m;
@@ -28930,6 +29732,11 @@ impl CutileGpuModel {
         push(cell_af(&rs.qsa_kraw_stage));
         push(cell_ai(&rs.qsa_off));
         push(cell_af(&rs.shared_silu));
+        push(cell_ai(&rs.qsa_meta));
+        push(cell_af(&rs.qsa_pool_a));
+        push(cell_af(&rs.qsa_pool_b));
+        push(cell_af(&rs.qsa_table_pool));
+        push(cell_af(&rs.ple_emb));
         if let Some(sd) = session.q4_gdn_dev.as_ref() {
             for gi in 0..rs.gdn_geom.len() {
                 push(sd.state[gi].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
@@ -28937,12 +29744,19 @@ impl CutileGpuModel {
                 push(sd.hist[gi][1].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
             }
         }
+        if let Some(sd) = session.q4_ple_dev.as_ref() {
+            push(sd.hist[0].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+            push(sd.hist[1].as_ref().map(|t| t.device_pointer().cu_deviceptr()));
+        }
         if let Some(sd) = session.q4_qsa_dev.as_ref() {
             for slot in &sd.slots {
-                // (pooled is read only by the PLAIN pool_scores launch --
-                // not baked in any segment; its growth must not re-capture)
                 push(Some(slot.k.device_pointer().cu_deviceptr()));
                 push(Some(slot.v.device_pointer().cu_deviceptr()));
+                // pooled + idx_raw are BAKED by the device-selection
+                // segments (the scatter targets + the scores grid) --
+                // their growth re-captures
+                push(Some(slot.pooled.device_pointer().cu_deviceptr()));
+                push(Some(slot.idx_raw.device_pointer().cu_deviceptr()));
             }
         }
         if let Some(st) = self.qwen4s.borrow().as_ref() {
@@ -29067,6 +29881,115 @@ impl CutileGpuModel {
             )
             .expect("q4 pre_step: offsets H2D failed");
         }
+        // -- the device-selection meta + pooled-position rope table -----
+        // (mirrors the eager prelude: the meta row bases point at row 0
+        // / the throwaway spare row on non-completing steps)
+        {
+            let q4x2 = cfg.qwen4.as_ref().unwrap();
+            let kpool = q4x2.kpool;
+            let idx_dim = q4x2.indexer_head_dim;
+            let completing = (position + 1) % kpool == 0;
+            let n_visible_now = (position + 1) / kpool;
+            let pooled_need = if completing { n_visible_now } else { n_visible_now.saturating_sub(1) };
+            {
+                let sd = session.q4_qsa_dev.as_mut().unwrap();
+                for slot in sd.slots.iter_mut() {
+                    if slot.idx_cap < slot.len + 1 {
+                        let new_cap = (slot.len + 1).max(1024).next_power_of_two();
+                        slot.idx_raw = Self::qsa_grow_pool(
+                            stream,
+                            &slot.idx_raw,
+                            slot.idx_len,
+                            new_cap,
+                            idx_dim,
+                        );
+                        slot.idx_cap = new_cap;
+                    }
+                    if slot.pooled_cap < pooled_need + 1 {
+                        let new_cap = (pooled_need + 1).max(64).next_power_of_two();
+                        slot.pooled = Self::qsa_grow_pool(
+                            stream,
+                            &slot.pooled,
+                            slot.pooled_len,
+                            new_cap,
+                            idx_dim,
+                        );
+                        slot.pooled_cap = new_cap;
+                    }
+                }
+            }
+            let pooled_cap0 = session.q4_qsa_dev.as_ref().unwrap().slots[0].pooled_cap;
+            let (src_row0, dst_row) = if completing {
+                let j = n_visible_now - 1;
+                (j * kpool, j)
+            } else {
+                (0, pooled_cap0 - 1)
+            };
+            let meta = [n_visible_now as i32, position as i32, src_row0 as i32, dst_row as i32];
+            let meta_cell = rs.qsa_meta.borrow().clone().expect("q4 pre_step: meta cell");
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    meta_cell.device_pointer().cu_deviceptr(),
+                    meta.as_ptr(),
+                    4,
+                    stream,
+                )
+                .expect("q4 pre_step: meta H2D failed");
+            }
+            if g.qsa_sel_dev {
+                let rope_dim2 = cfg.rope_dim.unwrap_or(cfg.head_dim);
+                let pairs2 = rope_dim2 / 2;
+                let uses_p2 = crate::qwen4::imrope_uses_p(&q4x2.rope_sections, pairs2);
+                let theta_scale2 = cfg.rope_theta.powf(-2.0 / rope_dim2 as f32);
+                let pos_pool = if completing {
+                    (position + 1 - kpool) as u32
+                } else {
+                    position as u32
+                };
+                let mut table2 = vec![0.0f32; 2 * pairs2];
+                for j in 0..pairs2 {
+                    if uses_p2[j] {
+                        let theta = pos_pool as f32 * theta_scale2.powi(j as i32);
+                        table2[j] = theta.cos() * cfg.rope_attn_factor;
+                        table2[pairs2 + j] = theta.sin() * cfg.rope_attn_factor;
+                    } else {
+                        table2[j] = 1.0;
+                        table2[pairs2 + j] = 0.0;
+                    }
+                }
+                let t2 = rs.qsa_table_pool.borrow().clone().expect("q4 pre_step: pooled table");
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        t2.device_pointer().cu_deviceptr(),
+                        table2.as_ptr(),
+                        2 * pairs2,
+                        stream,
+                    )
+                    .expect("q4 pre_step: pooled table H2D failed");
+                }
+            }
+        }
+        // -- PLE conv-history realignment (the device arm) ----------------
+        if let Some(read) = g.ple_hist_read {
+            let sd = session.q4_ple_dev.as_mut().unwrap();
+            let cur = sd.hist_cur;
+            if cur != read {
+                let geom = rs.ple_gpu.as_ref().unwrap();
+                let n = geom.hist_rows * cfg.hidden_size * rs.hc;
+                let src = sd.hist[cur].as_ref().unwrap();
+                let dst = sd.hist[read].as_ref().unwrap();
+                unsafe {
+                    cuda_core::memcpy_dtod_async::<f32>(
+                        dst.device_pointer().cu_deviceptr(),
+                        src.device_pointer().cu_deviceptr(),
+                        n,
+                        stream,
+                    )
+                    .expect("q4 pre_step: ple hist realign D2D failed");
+                }
+            }
+            sd.hist_cur = read;
+        }
         // -- GDN conv-history realignment ---------------------------------
         let sd = session.q4_gdn_dev.as_mut().unwrap();
         for (gi, &read_idx) in g.gdn_hist_read.iter().enumerate() {
@@ -29103,7 +30026,8 @@ impl CutileGpuModel {
         q4x: &crate::config::Qwen4Extras,
         session: &mut InferenceSession,
         token_ids: &[u32],
-    ) -> Option<Vec<f32>> {
+        greedy: bool,
+    ) -> Option<Q4StepOut> {
         if token_ids.len() != 1 || !self.q4_graph_eligible() {
             return None;
         }
@@ -29111,11 +30035,19 @@ impl CutileGpuModel {
         // State must be live + non-stale: a re-sync may replace the
         // session's device buffers (the eager step that follows
         // rebuilds them; the graph re-captures after).
+        let ple_dev_armed = self
+            .q4_res
+            .borrow()
+            .as_ref()
+            .and_then(|r| r.ple_gpu.as_ref())
+            .is_some();
         if position == 0
             || session.q4_gdn_dev.is_none()
             || session.q4_gdn_dev_stale
             || session.q4_qsa_dev.is_none()
             || session.q4_qsa_dev_stale
+            || (ple_dev_armed
+                && (session.q4_ple_dev.is_none() || session.q4_ple_dev_stale))
         {
             if let Some(sg) = session.q4_graph.as_mut() {
                 sg.graph = None;
@@ -29168,6 +30100,9 @@ impl CutileGpuModel {
                 open: false,
                 logits_buf: None,
                 gdn_hist_read: Vec::new(),
+                sel_dev: false,
+                ple_dev: false,
+                ple_hist_read: None,
                 failed: false,
             };
             self.quiesce_retirement_before_capture(&stream);
@@ -29176,15 +30111,17 @@ impl CutileGpuModel {
             // thread whose Allocation::drop binds the context from ITS
             // thread -- cuCtxSetCurrent during an active capture fails
             // (DriverError 1) and poisons the context's STICKY error
-            // state, killing every later launch. The 5ms quiesce sleep
-            // does not cover the qwen4 backlog (prefill + 3 resident
-            // steps); a real drain: sync (every retirement event
-            // completes) + a wait long enough for the thread to work
-            // through the queue, then sync again.
+            // state, killing every later launch. A PRECISE drain: sync
+            // (every retirement event completes) + quiesce the worker
+            // until every deferred cleanup has run (the local
+            // cuda-oxide patch's completion::quiesce -- typically a few
+            // ms post-sync). The old fixed 300ms+20ms sleeps were most
+            // of the first-tokens capture stall (~320 of ~345 ms).
             stream.synchronize().expect("q4 graph: pre-capture sync");
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            if !cuda_core::completion::quiesce(std::time::Duration::from_millis(300)) {
+                eprintln!("[q4-graph] retirement drain timed out after 300ms (continuing)");
+            }
             stream.synchronize().expect("q4 graph: post-drain sync");
-            std::thread::sleep(std::time::Duration::from_millis(20));
             // deepen the LIFO pools at EVERY attempt (a failed
             // attempt's unwind drops taken-but-unretted buffers): the
             // capture pass holds some buffers the eager ret discipline
@@ -29194,8 +30131,11 @@ impl CutileGpuModel {
             {
                 let rs_guard = self.q4_res.borrow();
                 let rs = rs_guard.as_ref().expect("q4 graph: rs (deepen)");
-                rs.q.deepen_pool(&stream, 3);
-                rs.qsa.deepen_pool(&stream, 3);
+                // 6 on rs.q: the device PLE sublayer holds up to 4
+                // concurrent hc_dim bufs (key_n/query_n/gated/gated_n)
+                // plus the GEMV out_bufs
+                rs.q.deepen_pool(&stream, 6);
+                rs.qsa.deepen_pool(&stream, 4);
                 rs.dn.deepen_pool(&stream, 3);
             }
             let jit_before = cutile::tile_kernel::jit_compile_count();
@@ -29282,6 +30222,8 @@ impl CutileGpuModel {
                 device: Arc::new(stream.context().device()),
                 fp,
                 gdn_hist_read: cap.gdn_hist_read,
+                ple_hist_read: cap.ple_hist_read,
+                qsa_sel_dev: cap.sel_dev,
                 logits_buf: cap.logits_buf.unwrap(),
             };
             session.q4_graph.as_mut().unwrap().graph = Some(graph);
@@ -29296,10 +30238,10 @@ impl CutileGpuModel {
         }
         // -- replay -------------------------------------------------------
         let mut graph = session.q4_graph.as_mut().unwrap().graph.take().unwrap();
-        match self.q4_graph_replay(&graph, qw, cfg, q4x, session, token_ids[0]) {
-            Some(logits) => {
+        match self.q4_graph_replay(&graph, qw, cfg, q4x, session, token_ids[0], greedy) {
+            Some(out) => {
                 session.q4_graph.as_mut().unwrap().graph = Some(graph);
-                Some(logits)
+                Some(out)
             }
             None => {
                 // a baked pointer moved (pool growth) or the replay was
@@ -29323,7 +30265,8 @@ impl CutileGpuModel {
         q4x: &crate::config::Qwen4Extras,
         session: &mut InferenceSession,
         token: u32,
-    ) -> Option<Vec<f32>> {
+        greedy: bool,
+    ) -> Option<Q4StepOut> {
         let stream = self.matmul.stream();
         let cu_stream = stream.cu_stream();
         let position = session.position;
@@ -29344,23 +30287,62 @@ impl CutileGpuModel {
             .as_ref()
             .map(|ple| crate::qwen4::ple_gather(qw, ple, &mut q4state, &[token], position));
         // PLE at layer 0 runs pre-segment (the eager body's pre-loop
-        // placement)
+        // placement). Device arm: the gathered embedding H2D + the
+        // in-stream sublayer (no break). Host arm: the break.
+        let ple_dev = rs.ple_gpu.is_some();
+        // the device arm's gathered-embedding H2D (any PLE layer -- the
+        // captured segments read the cell)
+        if ple_dev {
+            if let Some(emb) = ple_emb.as_ref() {
+                let cell = rs
+                    .ple_emb
+                    .borrow_mut()
+                    .take()
+                    .expect("q4 replay: ple_emb cell");
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        cell.device_pointer().cu_deviceptr(),
+                        emb.as_ptr(),
+                        cfg.hidden_size,
+                        stream,
+                    )
+                    .expect("q4 replay: ple_emb H2D failed");
+                }
+                *rs.ple_emb.borrow_mut() = Some(cell);
+            }
+        }
         if let Some(ple) = &q4x.ple {
             if ple.layer == 0 {
-                let res_cell = rs.res.borrow_mut().take().expect("q4 replay: res cell");
-                self.q4_ple_break(
-                    rs,
-                    &res_cell,
-                    ple_emb.as_ref().unwrap(),
-                    qw,
-                    cfg,
-                    q4x,
-                    &mut q4state,
-                    0,
-                    1,
-                    false,
-                );
-                *rs.res.borrow_mut() = Some(res_cell);
+                if ple_dev {
+                    let res_cell = rs.res.borrow_mut().take().expect("q4 replay: res cell");
+                    let res_arc = self.q4_ple_gpu(
+                        rs,
+                        session,
+                        Arc::new(res_cell),
+                        cfg,
+                        q4x,
+                        &mut q4state,
+                        false,
+                    );
+                    *rs.res.borrow_mut() = Some(
+                        Arc::try_unwrap(res_arc).expect("q4 replay: res reclaim (ple)"),
+                    );
+                } else {
+                    let res_cell = rs.res.borrow_mut().take().expect("q4 replay: res cell");
+                    self.q4_ple_break(
+                        rs,
+                        &res_cell,
+                        ple_emb.as_ref().unwrap(),
+                        qw,
+                        cfg,
+                        q4x,
+                        &mut q4state,
+                        0,
+                        1,
+                        false,
+                    );
+                    *rs.res.borrow_mut() = Some(res_cell);
+                }
             }
         }
         let q4x_ref = cfg.qwen4.as_ref().unwrap();
@@ -29389,6 +30371,8 @@ impl CutileGpuModel {
                     );
                     *rs.res.borrow_mut() = Some(res_cell);
                 }
+                // (the device PLE arm never emits a Ple break -- the
+                // sublayer is capture-continuous)
                 Some(Q4Break::Qsa { gi, qi_r }) => {
                     self.q4_qsa_break_work(
                         rs,
@@ -29404,7 +30388,40 @@ impl CutileGpuModel {
             }
         }
         stream.synchronize().expect("q4 replay: stream sync failed");
-        let logits_full = self.download_device_tensor(&g.logits_buf);
+        // Pure-greedy steps: the argmax runs ON DEVICE (the same
+        // greedy-argmax kernel the standard family's decode graph uses)
+        // -- 4 bytes downloaded, no logits row, no host sampler. The
+        // kernel's tie-breaking matches Rust `max_by` (last max wins),
+        // so the token equals argmax(logits) exactly.
+        let out = if greedy
+            && self.greedy_argmax.is_some()
+            && self.greedy_out.is_some()
+        {
+            let ga = self.greedy_argmax.as_ref().unwrap();
+            let out_buf = self.greedy_out.as_ref().unwrap();
+            unsafe {
+                cuda_core::sys::cuMemsetD32Async(
+                    out_buf.device_pointer().cu_deviceptr(),
+                    0,
+                    2,
+                    cu_stream,
+                );
+            }
+            ga.launch(&g.logits_buf, out_buf, cfg.vocab_size)
+                .expect("q4 greedy argmax launch failed");
+            let packed = out_buf
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 greedy argmax download failed");
+            if packed.len() < 2 {
+                return None;
+            }
+            Q4StepOut::Token(packed[0])
+        } else {
+            Q4StepOut::Logits(
+                self.download_device_tensor(&g.logits_buf)[..cfg.vocab_size].to_vec(),
+            )
+        };
         // -- the stage-B mirror + bookkeeping (the eager epilogue) -----
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let stage = rs.qsa_stage.borrow().clone().expect("q4 replay: stage");
@@ -29418,7 +30435,15 @@ impl CutileGpuModel {
             let sd = session.q4_qsa_dev.as_mut().unwrap();
             for slot in sd.slots.iter_mut() {
                 slot.len += 1;
+                if g.qsa_sel_dev {
+                    slot.idx_len += 1;
+                }
             }
+        }
+        if g.qsa_sel_dev {
+            // the device-selection arm's host mirrors (the raw indexer
+            // rows + the device-built pooled rows)
+            self.q4_qsa_host_mirror(rs, session, &mut q4state, position);
         }
         // the GDN conv history: the replays wrote the non-read buffers
         {
@@ -29426,6 +30451,12 @@ impl CutileGpuModel {
             for (gi, &read) in g.gdn_hist_read.iter().enumerate() {
                 sd.hist_cur[gi] = 1 - read;
             }
+        }
+        // the PLE conv history: the captured shift wrote the non-read
+        // buffer (the device arm only)
+        if let Some(read) = g.ple_hist_read {
+            let sd = session.q4_ple_dev.as_mut().unwrap();
+            sd.hist_cur = 1 - read;
         }
         self.q4_res_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -29437,7 +30468,7 @@ impl CutileGpuModel {
         session.qwen4_state = Some(q4state);
         session.cache.advance(1);
         session.position += 1;
-        Some(logits_full[..cfg.vocab_size].to_vec())
+        Some(out)
     }
 }
 

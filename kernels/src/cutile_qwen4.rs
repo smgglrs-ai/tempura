@@ -201,6 +201,91 @@ pub mod kernels {
         }
         out.store(acc);
     }
+
+    /// PLE stream gate (the device twin of apply_ple's gate loop,
+    /// m=1): program s computes sv = <key_n[s], query_n[s]> / sqrt(h),
+    /// mag = max(|sv|, 1e-6).sqrt(), g = sigmoid(signum(sv) * mag), and
+    /// writes gated[s*h..] = value[..h] * g. Grid: hc programs.
+    #[cutile::entry()]
+    pub fn q4_ple_gate<const H: i32>(
+        out: &mut Tensor<f32, { [H] }>,
+        key: &Tensor<f32, { [-1] }>,
+        query: &Tensor<f32, { [-1] }>,
+        value: &Tensor<f32, { [-1] }>,
+        sqrt_h: f32,
+    ) {
+        let pid = program_id(0);
+        let k: Tile<f32, { [H] }> = key.partition(shape![H]).load([pid]);
+        let q: Tile<f32, { [H] }> = query.partition(shape![H]).load([pid]);
+        let dot: Tile<f32, { [] }> = reduce_sum(k * q, 0i32);
+        let dot1: Tile<f32, { [1] }> = dot.reshape(shape![1]);
+        // sv = dot / sqrt(h) (the CPU reference's true division)
+        let sqrt_t: Tile<f32, { [1] }> = broadcast_scalar(sqrt_h, shape![1]);
+        let sv: Tile<f32, { [1] }> = true_div(dot1, sqrt_t);
+        // mag = max(|sv|, 1e-6).sqrt()
+        let neg_sv: Tile<f32, { [1] }> = sv * broadcast_scalar(-1.0_f32, shape![1]);
+        let abs_sv: Tile<f32, { [1] }> = max_tile(sv, neg_sv);
+        let floor_t: Tile<f32, { [1] }> = broadcast_scalar(1e-6_f32, shape![1]);
+        let clamped: Tile<f32, { [1] }> = max_tile(abs_sv, floor_t);
+        let mag: Tile<f32, { [1] }> = sqrt(clamped, rounding::NearestEven, ftz::Disabled);
+        // signum(sv)
+        let zero: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
+        let one: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, shape![1]);
+        let neg: Tile<f32, { [1] }> = broadcast_scalar(-1.0_f32, shape![1]);
+        let pos_sel: Tile<f32, { [1] }> = select(gt_tile(sv, zero), one, zero);
+        let sgn: Tile<f32, { [1] }> = select(lt_tile(sv, zero), neg, pos_sel);
+        // g = sigmoid(sgn * mag)
+        let sig: Tile<f32, { [1] }> = one / (one + exp(sgn * mag * neg));
+        let v: Tile<f32, { [H] }> = value.partition(shape![H]).load([0]);
+        out.store(v * sig.broadcast(shape![H]));
+    }
+
+    /// PLE dilated causal depthwise conv + residual add, m=1 (the
+    /// device twin of apply_ple's tail): program owns an [H] channel
+    /// block of the hc_dim channels. conv:
+    /// out[c] = silu(sum_k w[k,c] * x[c, -(KERN-1-k)*DIL]) where the
+    /// k=KERN-1 tap reads the CURRENT normed row (one past the hist
+    /// buffer); res[c] += gated[c] + silu(conv). The history SHIFT is
+    /// two plain D2D copies issued by the host (hist is a ping-pong
+    /// pair -- no read/write overlap). `conv_w` is the TRANSPOSED
+    /// [KERN, hc_dim] layout. Grid: hc.
+    #[cutile::entry()]
+    pub fn q4_ple_conv_res<const H: i32>(
+        res: &mut Tensor<f32, { [H] }>,
+        gated: &Tensor<f32, { [-1] }>,
+        gated_n: &Tensor<f32, { [-1] }>,
+        conv_w: &Tensor<f32, { [-1] }>,
+        hist_in: &Tensor<f32, { [-1] }>,
+        blocks: i32,
+        kern: i32,
+        dil: i32,
+    ) {
+        let pid = program_id(0);
+        let hist: i32 = (kern - 1) * dil;
+        let w_part = conv_w.partition(shape![H]);
+        let in_part = hist_in.partition(shape![H]);
+        let mut acc: Tile<f32, { [H] }> = constant(0.0_f32, shape![H]);
+        let mut k: i32 = 0;
+        while k < kern - 1 {
+            let row: i32 = hist - (kern - 1 - k) * dil;
+            let w_t: Tile<f32, { [H] }> = w_part.load([k * blocks + pid]);
+            let x_t: Tile<f32, { [H] }> = in_part.load([row * blocks + pid]);
+            acc = acc + w_t * x_t;
+            k = k + 1;
+        }
+        // the k == KERN-1 tap reads the current (normed) row
+        let w_last: Tile<f32, { [H] }> = w_part.load([(kern - 1) * blocks + pid]);
+        let cur: Tile<f32, { [H] }> = gated_n.partition(shape![H]).load([pid]);
+        acc = acc + w_last * cur;
+        // silu(acc) = acc / (1 + exp(-acc))
+        let one: Tile<f32, { [H] }> = broadcast_scalar(1.0_f32, shape![H]);
+        let neg: Tile<f32, { [H] }> = broadcast_scalar(-1.0_f32, shape![H]);
+        let silu_t: Tile<f32, { [H] }> = true_div(acc, one + exp(acc * neg));
+        // res += gated + silu(conv)
+        let g_t: Tile<f32, { [H] }> = gated.partition(shape![H]).load([pid]);
+        let r: Tile<f32, { [H] }> = res.load();
+        res.store(r + g_t + silu_t);
+    }
 }
 
 fn err(e: impl std::fmt::Display) -> KernelError {
@@ -312,6 +397,95 @@ impl CutileQwen4 {
             .map_err(err)?
         };
         Ok(Arc::new(out_p.unpartition()))
+    }
+
+    /// PLE stream gate (see `q4_ple_gate`): `key`/`query` [hc*h]
+    /// (normed), `value` [h]; returns gated [hc*h] (pooled). m=1.
+    pub fn ple_gate(
+        &self,
+        stream: &Arc<Stream>,
+        key: &Arc<Tensor<f32>>,
+        query: &Arc<Tensor<f32>>,
+        value: &Arc<Tensor<f32>>,
+        h: usize,
+        hc: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let n = hc * h;
+        if key.size() < n || query.size() < n || value.size() < h {
+            return Err(KernelError::DimensionMismatch { expected: n, got: key.size() });
+        }
+        let out = self.take_buf(stream, n)?;
+        let key_f: Arc<Tensor<f32>> = key.reshape(&[n]).map_err(err)?.into();
+        let query_f: Arc<Tensor<f32>> = query.reshape(&[n]).map_err(err)?.into();
+        let value_f: Arc<Tensor<f32>> = value.reshape(&[h]).map_err(err)?.into();
+        let (out_p, _, _, _, _) = unsafe {
+            kernels::q4_ple_gate(
+                out.partition([h]),
+                key_f.clone(),
+                query_f.clone(),
+                value_f.clone(),
+                (h as f32).sqrt(),
+            )
+            .generics(vec![h.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        Ok(Arc::new(out_p.unpartition()))
+    }
+
+    /// PLE conv + residual add (see `q4_ple_conv_res`), IN PLACE on
+    /// `res` [hc*h] (a persistent cell): gated [hc*h], gated_n [hc*h]
+    /// (the conv input), conv_w the TRANSPOSED [KERN, hc_dim] weights,
+    /// hist_in [hist*hc_dim] the ping-pong READ buffer. m=1. The
+    /// history SHIFT (into the other ping-pong buffer) is the caller's
+    /// two D2D copies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv_res(
+        &self,
+        stream: &Arc<Stream>,
+        res: Tensor<f32>,
+        gated: &Arc<Tensor<f32>>,
+        gated_n: &Arc<Tensor<f32>>,
+        conv_w: &Arc<Tensor<f32>>,
+        hist_in: &Arc<Tensor<f32>>,
+        h: usize,
+        hc: usize,
+        kern: usize,
+        dil: usize,
+    ) -> Result<Tensor<f32>> {
+        let hc_dim = hc * h;
+        let hist = (kern - 1) * dil;
+        debug_assert_eq!(res.size(), hc_dim);
+        if gated.size() < hc_dim
+            || gated_n.size() < hc_dim
+            || conv_w.size() < kern * hc_dim
+            || hist_in.size() < hist * hc_dim
+        {
+            return Err(KernelError::DimensionMismatch {
+                expected: hc_dim,
+                got: res.size(),
+            });
+        }
+        let gated_f: Arc<Tensor<f32>> = gated.reshape(&[hc_dim]).map_err(err)?.into();
+        let gated_n_f: Arc<Tensor<f32>> = gated_n.reshape(&[hc_dim]).map_err(err)?.into();
+        let conv_w_f: Arc<Tensor<f32>> = conv_w.reshape(&[conv_w.size()]).map_err(err)?.into();
+        let hist_f: Arc<Tensor<f32>> = hist_in.reshape(&[hist_in.size()]).map_err(err)?.into();
+        let (res_p, _, _, _, _, _, _, _) = unsafe {
+            kernels::q4_ple_conv_res(
+                res.partition([h]),
+                gated_f.clone(),
+                gated_n_f.clone(),
+                conv_w_f.clone(),
+                hist_f.clone(),
+                hc as i32,
+                kern as i32,
+                dil as i32,
+            )
+            .generics(vec![h.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        Ok(res_p.unpartition())
     }
 
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
@@ -894,5 +1068,112 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max <= 1e-5, "shared_add max diff {max:.3e}");
+    }
+
+    /// The device PLE stream gate vs the CPU reference (apply_ple's
+    /// gate loop, m=1): sv = <key_s, query_s>/sqrt(h) (sequential sum),
+    /// mag = max(|sv|,1e-6).sqrt(), g = sigmoid(signum(sv)*mag),
+    /// gated_s = value * g.
+    #[test]
+    fn q4_ple_gate_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (h, hc) = (64usize, 4usize);
+        let key = rand_vec(hc * h, 21);
+        let query = rand_vec(hc * h, 22);
+        let value = rand_vec(h, 23);
+        let mut expect = vec![0.0f32; hc * h];
+        for s in 0..hc {
+            let mut dot = 0.0f32;
+            for i in 0..h {
+                dot += key[s * h + i] * query[s * h + i];
+            }
+            let sv = dot / (h as f32).sqrt();
+            let mag = sv.abs().max(1e-6).sqrt();
+            let g = 1.0 / (1.0 + (-(sv.signum() * mag)).exp());
+            for i in 0..h {
+                expect[s * h + i] = value[i] * g;
+            }
+        }
+        let q = CutileQwen4::new();
+        let got_t = q
+            .ple_gate(
+                &stream,
+                &up(&stream, &key),
+                &up(&stream, &query),
+                &up(&stream, &value),
+                h,
+                hc,
+            )
+            .unwrap();
+        let got = down(&stream, &got_t);
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-5, "ple_gate max diff {max:.3e}");
+    }
+
+    /// The device PLE conv + residual vs the CPU reference (apply_ple's
+    /// tail, m=1): the dilated causal depthwise conv over the history +
+    /// the current row, silu, res += gated + conv.
+    #[test]
+    fn q4_ple_conv_res_matches_cpu() {
+        let (_d, stream) = dev_stream();
+        let (h, hc, kern, dil) = (64usize, 4usize, 3usize, 3usize);
+        let hist_rows = (kern - 1) * dil;
+        let hc_dim = hc * h;
+        let gated = rand_vec(hc_dim, 31);
+        let gated_n = rand_vec(hc_dim, 32);
+        let res = rand_vec(hc_dim, 33);
+        let hist = rand_vec(hist_rows * hc_dim, 34);
+        // conv_w [c*kern + k] -> transposed [k*hc_dim + c]
+        let conv_w_raw = rand_vec(hc_dim * kern, 35);
+        let mut conv_w_t = vec![0.0f32; conv_w_raw.len()];
+        for k in 0..kern {
+            for c in 0..hc_dim {
+                conv_w_t[k * hc_dim + c] = conv_w_raw[c * kern + k];
+            }
+        }
+        // CPU reference (apply_ple's conv, m=1)
+        let mut expect = res.clone();
+        for c in 0..hc_dim {
+            let mut acc = 0.0f32;
+            for k in 0..kern {
+                // out[c] = sum_k w[k,c] * x[c, -(KERN-1-k)*DIL]; the
+                // k=KERN-1 tap is the current row (gated_n)
+                let row = (hist_rows as isize) - ((kern - 1 - k) as isize * dil as isize);
+                let x = if row == hist_rows as isize {
+                    gated_n[c]
+                } else {
+                    hist[(row as usize) * hc_dim + c]
+                };
+                acc += conv_w_raw[c * kern + k] * x;
+            }
+            expect[c] = res[c] + gated[c] + acc / (1.0 + (-acc).exp());
+        }
+        let q = CutileQwen4::new();
+        let res_t = Arc::try_unwrap(up(&stream, &res)).unwrap();
+        let res_t = q
+            .ple_conv_res(
+                &stream,
+                res_t,
+                &up(&stream, &gated),
+                &up(&stream, &gated_n),
+                &up(&stream, &conv_w_t),
+                &up(&stream, &hist),
+                h,
+                hc,
+                kern,
+                dil,
+            )
+            .unwrap();
+        let got = down(&stream, &Arc::new(res_t));
+        let max = got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max <= 1e-5, "ple_conv_res max diff {max:.3e}");
     }
 }
