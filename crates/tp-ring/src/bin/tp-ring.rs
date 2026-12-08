@@ -149,7 +149,7 @@ fn main() {
             );
             // The peer may still be waiting on our final notifications —
             // flush before exit (see NixlWire::flush_grace_inner).
-            wire.flush_grace_inner(2000);
+            wire.flush_grace(2000);
         } else {
             eprintln!(
                 "RING_RANK_FAIL rank={} world={} mismatches={}/{} first={:?}",
@@ -187,7 +187,7 @@ fn main() {
         );
         // The peer may still be waiting on our final notifications —
         // flush before exit (see NixlWire::flush_grace_inner).
-        wire.flush_grace_inner(2000);
+        wire.flush_grace(2000);
         tp_ring::prof::dump(&format!("rank{}", args.rank));
     }
 }
