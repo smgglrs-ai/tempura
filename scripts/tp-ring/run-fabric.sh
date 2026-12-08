@@ -55,7 +55,7 @@ wait_pids() {
         (( alive == 0 )) && return 0
         sleep 2
     done
-    echo "ROUND TIMEOUT after ${timeout}s — killing ranks + coord (rank logs follow)"
+    echo "ROUND TIMEOUT after ${timeout_s}s — killing ranks + coord (rank logs follow)"
     for p in "${rpids[@]:-}"; do kill "$p" 2>/dev/null || true; done
     for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done
     return 1
