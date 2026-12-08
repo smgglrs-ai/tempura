@@ -85,11 +85,17 @@ for i in 1 2; do
     P="Prompt number $i: the largest planet in the solar system is"
     MONO_MAP[$i]=$(completion "$MONO_PORT" "$P" | extract_text)
 done
+# NOTE: wait on the CURL pids only — a bare `wait` would block on the
+# backgrounded SERVERS forever.
+declare -a CURL_PIDS
 for i in 1 2; do
     P="Prompt number $i: the largest planet in the solar system is"
     completion "$DECODE_PORT" "$P" > "$OUT_DIR/conc_pd_$i.json" &
+    CURL_PIDS+=($!)
 done
-wait
+for pid in "${CURL_PIDS[@]}"; do
+    wait "$pid"
+done
 for i in 1 2; do
     T=$(extract_text < "$OUT_DIR/conc_pd_$i.json")
     if [ "$T" != "${MONO_MAP[$i]}" ]; then
