@@ -98,11 +98,11 @@ def build_wikitext(out_dir: str, corpus: str, n_rows: int) -> str:
     rows = []
     i = 0
     while len(rows) < n_rows and i < len(paras) - 2:
-        # prompt span: 4-40 lines (wikitext lines are sentence-sized,
-        # ~25 tokens -- realistic completion-request lengths of ~100-1000
-        # tokens); reply span: the next 1-10 lines
-        span = rng.randint(4, 40)
-        reply_span = rng.randint(1, 10)
+        # prompt span: 1-12 lines (wikitext-2-raw lines are paragraph-sized,
+        # ~65 tokens -- completion-request lengths of ~60-800 tokens); reply
+        # span: the next 1-6 lines
+        span = rng.randint(1, 12)
+        reply_span = rng.randint(1, 6)
         prompt = "\n".join(paras[i : i + span])
         reply = "\n".join(paras[i + span : i + span + reply_span])
         i += span + reply_span
@@ -203,11 +203,15 @@ def main() -> None:
     os.makedirs(out_dir, exist_ok=True)
     if not args.wikitext_corpus:
         base = os.path.expanduser("~/.cache/tempura/eval/wikitext-2-raw")
-        args.wikitext_corpus = f"{base}/{WIKITEXT}"
+        # train split: ~8x the test split, enough unique rows that prompts
+        # do not repeat inside one benchmark run (repeats would skew TTFT
+        # via the prefix cache)
+        args.wikitext_corpus = f"{base}/wiki.train.raw"
     if not os.path.exists(args.wikitext_corpus):
         for cand in (
-            "/data/models/wiki.test.raw",
+            os.path.expanduser("~/.cache/tempura/eval/wikitext-2-raw/wiki.test.raw"),
             "/data/models/wiki.train.raw",
+            "/data/models/wiki.test.raw",
         ):
             if os.path.exists(cand):
                 args.wikitext_corpus = cand
