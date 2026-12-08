@@ -27098,13 +27098,8 @@ impl CutileGpuModel {
             // a fresh session's conv state is EMPTY (grown lazily by the
             // host path): grow it to the device layout before the copy
             // (the device prefill arm can be the first ever to touch it)
-            {
-                let cs = dns.conv_state_mut(g.dn_idx);
-                if cs.len() != host.len() {
-                    cs.resize(host.len(), 0.0);
-                }
-                cs.copy_from_slice(&host);
-            }
+            dns.ensure_conv_state_len(g.dn_idx, host.len());
+            dns.conv_state_mut(g.dn_idx).copy_from_slice(&host);
         }
         session.q4_gdn_dev_stale = true;
     }

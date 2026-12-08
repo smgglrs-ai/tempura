@@ -62,6 +62,19 @@ impl DeltaNetState {
         &mut self.conv_states[deltanet_layer_idx]
     }
 
+    /// Grow (only) a lazily-empty conv-state slot to `needed` elements
+    /// (the device GDN prefill arm can be the first to touch a fresh
+    /// session's history; zero fill = "no history", the host path's
+    /// `has_cs == false` semantics).
+    pub fn ensure_conv_state_len(&mut self, deltanet_layer_idx: usize, needed: usize) {
+        let buf = &mut self.conv_states[deltanet_layer_idx];
+        if buf.len() < needed {
+            debug_assert_eq!(buf.len(), 0, "conv state partially grown?");
+            buf.resize(needed, 0.0);
+            self.conv_len = self.conv_len.max(1);
+        }
+    }
+
     pub fn update_conv_state(
         &mut self,
         deltanet_layer_idx: usize,
