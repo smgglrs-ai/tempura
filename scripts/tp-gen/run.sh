@@ -88,10 +88,10 @@ done
 
 R0_FP=$(grep 'TP-GATE RANK' "$WORK/rank-0.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')
 R1_FP=$(grep 'TP-GATE RANK' "$WORK/rank-1.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')
-R0_MEM=$(grep 'TP-GATE VmHWM rank0' "$WORK/rank-0.log" | sed 's/.*rank0 \([0-9]*\) KiB.*/\1/')
-MONO_MEM=$(grep 'TP-GATE VmHWM mono' "$WORK/mono.log" | sed 's/TP-GATE VmHWM mono[-a-z]* \([0-9]*\) KiB.*/\1/')
-R0_WBYTES=$(grep 'TP-GATE WEIGHTS rank0' "$WORK/rank-0.log" | sed 's/.*rank0 \([0-9]*\) bytes.*/\1/')
-MONO_WBYTES=$(grep 'TP-GATE WEIGHTS mono-typed' "$WORK/mono.log" | sed 's/.*mono-typed \([0-9]*\) bytes.*/\1/')
+R0_MEM=$(grep 'TP-GATE VmHWM rank0' "$WORK/rank-0.log" | sed 's/.*rank0 \([0-9]*\) KiB.*/\1/' || true)
+MONO_MEM=$(grep 'TP-GATE VmHWM mono' "$WORK/mono.log" | sed 's/TP-GATE VmHWM mono[-a-z]* \([0-9]*\) KiB.*/\1/' || true)
+R0_WBYTES=$(grep 'TP-GATE WEIGHTS rank0' "$WORK/rank-0.log" | sed 's/.*rank0 \([0-9]*\) bytes.*/\1/' || true)
+MONO_WBYTES=$(grep 'TP-GATE WEIGHTS mono-typed' "$WORK/mono.log" | sed 's/.*mono-typed \([0-9]*\) bytes.*/\1/' || true)
 
 echo "=== verdicts"
 if [ "$R0_FP" != "$R1_FP" ]; then
