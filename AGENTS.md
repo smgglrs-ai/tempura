@@ -1666,6 +1666,28 @@ Benchmarks: `tools/bench` (HTTP throughput, llama.cpp-bench-style pp/tg),
 bench-attn, bench-kernels, bench-speculative), `tools/compare` (A/B two
 servers), `engine/benches` (custom `harness = false` timing benches, not
 criterion). Results in `bench-*.json` at root.
+THE TWO-LAYER BENCHMARK CONTRACT (2026-12-08, branch guidellm):
+`tools/bench` is the DETERMINISTIC SYNTHETIC REGRESSION GATE — fixed
+prompts, comparable across commits, catches perf regressions; its
+absolute tok/s are "bench units" (the prompt under-tokenizes ~4x on
+BPE/SPM, 2026-12-08c). `scripts/guidellm-bench.sh` is the
+REALISTIC-PROFILE LAYER: GuideLLM (vllm-project/guidellm, venv at
+/data/guidellm-datasets/venv on fishtank) drives the production
+/v1/chat/completions path (SSE + engine thread + batch scheduler —
+NEVER /v1/completions, which is non-streaming and bypasses the
+scheduler) with REAL datasets at concurrency sweeps and reports
+TTFT/ITL/TPOT/throughput distributions. Datasets (sources hash-pinned,
+derived per-model via the serving tokenizer through /tokenize):
+wikitext-single (completion-shaped spans of the eval train split,
+p50 ~610-token prompts) and sharegpt-multi
+(ShareGPT_V3_unfiltered_cleaned_split.json, turn-suffixed rows ->
+GuideLLM conversation DAGs: turn N's prompt carries the model's own
+prior replies = real multi-turn prefix pressure).
+scripts/guidellm-summarize.py prints the per-concurrency distribution
+tables from the JSON reports. Env: MAX_REQUESTS/MAX_DURATION/
+MAX_SEQ_LEN/SHAREGPT_BUDGET/ALLOW_CPU_SERVERS (coexist with CPU-mode
+servers when the GPU is free); single-instance + VRAM checks enforce
+the standing rule.
 PPL QUALITY GATE (2026-12-07 benchsplit): `scripts/ppl-gate.sh <model.gguf>
 [corpus]` — the engine x device matrix redesign. Arms =
 `bench-perplexity --engine tempura|llama --device cpu|cuda` (npu reserved);

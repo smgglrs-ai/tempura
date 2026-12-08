@@ -61,8 +61,11 @@ if [ "$VRAM_USED" -gt 2000 ]; then
     exit 1
 fi
 if pgrep -af "tempura.*serve" | grep -v grep; then
-    echo "FAIL: a tempura server is already running"
-    exit 1
+    if [ "${ALLOW_CPU_SERVERS:-0}" != "1" ]; then
+        echo "FAIL: a tempura server is already running (set ALLOW_CPU_SERVERS=1 if it is a CPU-mode server and the GPU is free)"
+        exit 1
+    fi
+    echo "note: coexisting with a running (CPU-mode) tempura server -- ALLOW_CPU_SERVERS=1"
 fi
 echo "GPU free: ${VRAM_USED}/${VRAM_TOTAL} MiB"
 
