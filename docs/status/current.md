@@ -11011,3 +11011,23 @@ e62f3d9 (the qwen4fin merge — both feature sets present).
   GiB arena (the model-derived worst case at max_seq_len 1M is
   154 GB) — long-context qwen4 PD serving wants an explicit
   TEMPURA_NIXL_ARENA_MB or a smarter cap policy.
+- **(7) MERGED to main at c52339a (2026-12-08, merge round)**: the
+  branch was rebased-in via a sync merge of origin/main @ 4eb6555
+  (the warmup round — surfaces disjoint as expected: warmup is
+  CutileGpuModel/load-time, state-transfer is session/wire; the only
+  conflict was this file's UPDATE append point, both entries kept).
+  Tree-diff verified both sides' content at the merged tip
+  (warmup_family_forwards + cutile disk cache AND the state-page/
+  Qwen4StateTransfer sections; the qwen4 cfg-gate fix intact).
+  Battery at the synced tip (fishtank pd-q4-merge worktree):
+  compile server nixl / nixl+cutile / workspace-excl-bench-gpu
+  green (the cutile build needed the oxide PTX copied into the
+  fresh worktree — env artifact); engine nixl 336/336 + real-UCX
+  ignored 7/7 (nixl152-ucx123 stack); server nixl 88/88;
+  pd-network PASS; pd-server-equivalence PASS (all five arms);
+  pd-server-equivalence-qwen4 35B CPU PASS (single + 2 concurrent);
+  pd-quality gemma 16 chunks 14548.260667 / bits 40cc6a215d8c1ec1
+  and Qwen3-0.6B-Q8_0 8 chunks 6270.444003 / bits 40b87e71aa2b214d,
+  both ALL FOUR arms BIT-EXACT, 0 NaN — exactly the anchors. The
+  branch-tip Kani/Verus results carry over (no Verus-covered source
+  changed in the merge).
