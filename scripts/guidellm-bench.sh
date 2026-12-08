@@ -55,7 +55,7 @@ if [ ! -f "$MODEL" ]; then
 fi
 
 # --- the standing single-instance rule: check VRAM + running servers ---
-read -r VRAM_USED VRAM_TOTAL < <(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits | head -1 | awk '{print $1, $2}')
+read -r VRAM_USED VRAM_TOTAL < <(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits | head -1 | tr -d ' ,' | awk '{print $1, $2}')
 if [ "$VRAM_USED" -gt 2000 ]; then
     echo "FAIL: GPU already in use (${VRAM_USED} MiB of ${VRAM_TOTAL} MiB) — the single-instance rule"
     exit 1
@@ -135,7 +135,7 @@ if [ "${SKIP_PREP:-0}" != "1" ]; then
                 echo "== downloading ShareGPT (Vicuna unfiltered snapshot)"
                 mkdir -p "$DATA_ROOT"
                 curl -fL --retry 3 -o "$SHAREGPT_SRC" \
-                    "https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/sharegpt.json"
+                    "https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json"
             fi
             "$GUIDELLM_VENV/bin/python" scripts/guidellm-prep-datasets.py \
                 --server "http://127.0.0.1:$PORT" --out "$OUT_DIR" \
