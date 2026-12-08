@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# tp-ring fabric gate + bench: the REAL cross-node gates over the GB10
+# point-to-point link (9b99 <-> a772). Runs ON 9b99; drives a772 over ssh.
+#
+# Usage: scripts/tp-ring/run-fabric.sh <mode>
+#   mode = gate2 : N=2, rank0 on 9b99 + rank1 on a772, bit-exact, run 3x
+#          gate3 : N=3, ranks 0+1 on 9b99, rank2 on a772 (topology generality
+#                  without touching d33b)
+#          bench : N=2 perf sweep at TP message shapes
+#
+# GB10 facts (round 21): fabric link 10.12.0.0/31 (9b99 enp1s0f0np0 =
+# 10.12.0.0, a772 enp1s0f1np1 = 10.12.0.1); UCX_NET_DEVICES pinned to the
+# fabric interface ONLY, UCX_TLS UNSET; NIXL 1.5.2 + UCX 1.23 at
+# ~/.local/{nixl152,ucx123}; a772's home is ~100% full — build only the
+# tp-ring crate there and clean up if needed; d33b OFF-LIMITS.
+set -euo pipefail
+
+MODE=${1:?mode: gate2|gate3|bench}
+PEER=${PEER:-gx10-a772.local}
+MY_IF=${MY_IF:-enp1s0f0np0}
+PEER_IF=${PEER_IF:-enp1s0f1np1}
+MY_FAB_IP=${MY_FAB_IP:-10.12.0.0}
+PORT=${PORT:-7334}
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WORK=/tmp/opencode/tp-ring
+mkdir -p "$WORK"
+
+ENVV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/nixl152/lib64:$HOME/.local/ucx123/lib NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins"
+BUILD_ENV="$ENVV LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
+
+# Build on BOTH nodes (the aarch64 build is a tp-ring-only workspace member
+# selection — origin/main's kernels crate does not build on aarch64 yet).
+test -x "$ROOT/target/debug/tp-ring" || (cd "$ROOT" && export $BUILD_ENV && cargo build -q -p tp-ring --features nixl)
+ssh "$PEER" "test -x $ROOT/target/debug/tp-ring" 2>/dev/null || \
+    ssh "$PEER" "cd $ROOT && export $BUILD_ENV && cargo build -q -p tp-ring --features nixl"
+
+BIN="$ROOT/target/debug/tp-ring"
+pids=()
+cleanup() { for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
+trap cleanup EXIT
+
+# one collective round: world N, rank descriptions "rank:where"
+#   where = local | peer
+run_round() {
+    local world=$1; shift
+    local elems=$1; shift
+    local mode=$1; shift
+    local -a descs=("$@")
+    rm -f "$WORK"/rank-*.log
+    "$BIN" coord --world "$world" --port "$PORT" > "$WORK/coord.log" 2>&1 &
+    pids+=($!)
+    sleep 1
+    local i=0
+    for d in "${descs[@]}"; do
+        local rank=${d%%:*}; local where=${d##*:}
+        local common="--rank $rank --world $world --coord $MY_FAB_IP:$PORT --elems $elems --seg-elems ${SEG:-4096} --slots ${SLOTS:-16}"
+        if [ "$where" = local ]; then
+            (export $ENVV UCX_NET_DEVICES=$MY_IF; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
+            pids+=($!)
+        else
+            ssh "$PEER" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PEER_IF && exec $BIN/target/debug/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
+            pids+=($!)
+        fi
+        i=$((i + 1))
+    done
+    # wait for the rank processes (coord exits by itself after the broadcast)
+    local n_ok=0
+    for d in "${descs[@]}"; do
+        local rank=${d%%:*}
+        if grep -q "RING_RANK_OK\|RING_BENCH" "$WORK/rank-$rank.log"; then
+            n_ok=$((n_ok + 1))
+        else
+            echo "rank $rank did not succeed:"; cat "$WORK/rank-$rank.log"
+        fi
+    done
+    [ "$n_ok" -eq "$world" ]
+}
+
+case "$MODE" in
+gate2)
+    for run in 1 2 3; do
+        if run_round 2 65536 gate "0:local" "1:peer"; then
+            cat "$WORK"/rank-*.log
+            echo "TP-RING-FABRIC gate2 run $run PASS (N=2 cross-node, 256 KiB)"
+        else
+            echo "TP-RING-FABRIC gate2 run $run FAIL"; exit 1
+        fi
+    done
+    ;;
+gate3)
+    if run_round 3 65536 gate "0:local" "1:local" "2:peer"; then
+        cat "$WORK"/rank-*.log
+        echo "TP-RING-FABRIC gate3 PASS (N=3: two ranks on 9b99, one on a772)"
+    else
+        echo "TP-RING-FABRIC gate3 FAIL"; exit 1
+    fi
+    ;;
+bench)
+    # TP message shapes: bytes -> elems (f32)
+    for kb in 1 4 16 64 256 1024 4096; do
+        elems=$((kb * 1024 / 4))
+        if run_round 2 "$elems" bench "0:local" "1:peer"; then
+            cat "$WORK"/rank-*.log
+        else
+            echo "TP-RING-FABRIC bench FAIL at ${kb} KiB"; exit 1
+        fi
+    done
+    echo "TP-RING-FABRIC bench sweep done"
+    ;;
+*)
+    echo "unknown mode $MODE"; exit 1;;
+esac
