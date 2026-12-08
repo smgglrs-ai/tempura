@@ -113,12 +113,25 @@ pub fn max_seg_elems(cfg: &RingConfig) -> usize {
 /// The ordered send schedule of `cfg.rank`: every segment it posts to its
 /// successor, in posting order. The schedule of `predecessor(r)` is exactly
 /// what `r` receives, in arrival order.
+///
+/// Counts first, then fills by index — no reallocation paths (Kani-friendly;
+/// the push-grow variants exploded CBMC).
 pub fn send_schedule(cfg: &RingConfig) -> Vec<Seg> {
     let mut out = Vec::new();
     if cfg.world <= 1 {
         return out;
     }
-    for step in 0..total_steps(cfg.world) {
+    let steps = total_steps(cfg.world);
+    let zero = Seg { step: 0, phase: Phase::ReduceScatter, chunk: 0, seg_idx: 0, elo: 0, ehi: 0 };
+    let mut total = 0usize;
+    for step in 0..steps {
+        let chunk = send_chunk(cfg.rank, step, cfg.world);
+        let (lo, hi) = chunk_range(cfg.elems, chunk, cfg.world);
+        total += (hi - lo).div_ceil(cfg.seg_elems);
+    }
+    let mut out = vec![zero; total];
+    let mut i = 0usize;
+    for step in 0..steps {
         let chunk = send_chunk(cfg.rank, step, cfg.world);
         let (lo, hi) = chunk_range(cfg.elems, chunk, cfg.world);
         let phase = phase_at(step, cfg.world);
@@ -126,11 +139,13 @@ pub fn send_schedule(cfg: &RingConfig) -> Vec<Seg> {
         let mut slo = lo;
         while slo < hi {
             let shi = (slo + cfg.seg_elems).min(hi);
-            out.push(Seg { step, phase, chunk, seg_idx, elo: slo, ehi: shi });
+            out[i] = Seg { step, phase, chunk, seg_idx, elo: slo, ehi: shi };
+            i += 1;
             seg_idx += 1;
             slo = shi;
         }
     }
+    assert_eq!(i, total);
     out
 }
 
@@ -163,7 +178,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(16)]
     fn send_schedule_in_bounds() {
         let world: u32 = kani::any_where(|w| *w >= 2 && *w <= 3);
         let elems: usize = kani::any_where(|e| *e >= world as usize && *e <= 8);
