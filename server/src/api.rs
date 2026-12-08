@@ -165,7 +165,16 @@ fn default_n() -> u32 {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// OpenAI-compatible content: a plain string OR the content-parts
+    /// array (clients like GuideLLM send multimodal-shaped requests
+    /// even for text-only turns -- `[{"type":"text","text":...}]`).
+    /// Text parts concatenate; non-text parts are dropped (v1: the
+    /// server is text-only).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_message_content",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
@@ -173,6 +182,37 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<tempura_engine::tool_call::ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+fn deserialize_message_content<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ContentShape {
+        Str(String),
+        Parts(Vec<ContentPart>),
+    }
+    #[derive(Deserialize)]
+    struct ContentPart {
+        #[serde(rename = "type")]
+        ty: String,
+        #[serde(default)]
+        text: Option<String>,
+    }
+    match Option::<ContentShape>::deserialize(d)? {
+        None => Ok(None),
+        Some(ContentShape::Str(s)) => Ok(Some(s)),
+        Some(ContentShape::Parts(parts)) => Ok(Some(
+            parts
+                .into_iter()
+                .filter(|p| p.ty == "text")
+                .filter_map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join(""),
+        )),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1928,6 +1968,24 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn test_chat_message_content_parts() {
+        // GuideLLM sends multimodal-shaped content even for text-only
+        // turns; the deserializer must accept both forms.
+        let m: ChatMessage =
+            serde_json::from_str(r#"{"role":"user","content":"plain"}"#).unwrap();
+        assert_eq!(m.content.as_deref(), Some("plain"));
+
+        let m: ChatMessage = serde_json::from_str(
+            r#"{"role":"user","content":[{"type":"text","text":"hello "},{"type":"image_url","image_url":{"url":"x"}},{"type":"text","text":"world"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.content.as_deref(), Some("hello world"));
+
+        let m: ChatMessage = serde_json::from_str(r#"{"role":"user"}"#).unwrap();
+        assert_eq!(m.content, None);
+    }
 
     fn test_state(_with_tokenizer: bool) -> AppState {
         let config = tempura_engine::ModelConfig::tiny_test();
