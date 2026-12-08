@@ -15151,10 +15151,32 @@ impl CutileGpuModel {
             .filter(|t| t.size() == n)
             .map(Arc::new)
             .unwrap_or_else(|| {
-                assert!(
-                    !tempura_kernels::q4_capture_active(),
-                    "[q4-graph] mla cell miss n={n} during capture (an unwarmed buffer)"
-                );
+                // CAPTURE-LEGAL raw alloc (the CutileQwen4::take_buf
+                // pattern: plain cuMemAlloc, no stream op, no execution
+                // lock). NOTE: q4_capture_active() is PROCESS-GLOBAL --
+                // under the parallel test suite another MODEL's capture
+                // can be active while this model runs an eager forward
+                // (the assert that was here false-positived on that
+                // race; the buffer is write-before-read either way).
+                if tempura_kernels::q4_capture_active() {
+                    let ctx = stream.context();
+                    match unsafe { cuda_core::memory::malloc_sync(n * 4) } {
+                        Ok(ptr) => {
+                            let t: Tensor<f32> = unsafe {
+                                Tensor::<f32>::borrow_raw_parts(
+                                    ptr,
+                                    ctx.clone(),
+                                    vec![n as i32],
+                                    vec![1],
+                                )
+                            };
+                            return Arc::new(t);
+                        }
+                        Err(e) => {
+                            panic!("mla_take_buf: capture-legal alloc of {n} failed: {e}")
+                        }
+                    }
+                }
                 Arc::new(
                     api::zeros::<f32>(&[n])
                         .sync_on(stream)
@@ -26918,15 +26940,34 @@ impl CutileGpuModel {
             match bufs.get(&pad) {
                 Some(buf) => buf.clone(),
                 None => {
-                    assert!(
-                        !tempura_kernels::q4_capture_active(),
-                        "[q4-graph] pad buffer miss pad={pad} during capture (an unwarmed buffer)"
-                    );
-                    let buf = Arc::new(
-                        api::zeros::<f32>(&[pad])
-                            .sync_on(stream)
-                            .expect("q4_pad_operand: zeros alloc failed"),
-                    );
+                    // capture-legal raw alloc (the mla_take_buf note:
+                    // q4_capture_active() is process-global -- another
+                    // model's parallel capture must not fatal an eager
+                    // forward's pad miss)
+                    let buf = if tempura_kernels::q4_capture_active() {
+                        match unsafe { cuda_core::memory::malloc_sync(pad * 4) } {
+                            Ok(ptr) => {
+                                let t: Tensor<f32> = unsafe {
+                                    Tensor::<f32>::borrow_raw_parts(
+                                        ptr,
+                                        stream.context().clone(),
+                                        vec![pad as i32],
+                                        vec![1],
+                                    )
+                                };
+                                Arc::new(t)
+                            }
+                            Err(e) => {
+                                panic!("q4_pad_operand: capture-legal alloc of {pad} failed: {e}")
+                            }
+                        }
+                    } else {
+                        Arc::new(
+                            api::zeros::<f32>(&[pad])
+                                .sync_on(stream)
+                                .expect("q4_pad_operand: zeros alloc failed"),
+                        )
+                    };
                     bufs.insert(pad, buf.clone());
                     buf
                 }
