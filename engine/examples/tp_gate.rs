@@ -270,6 +270,23 @@ fn main() {
             let t0 = Instant::now();
             let logits = model.forward(&mut session, &tokens);
             report("MONO", &logits, t0.elapsed(), "world=1");
+            let mut last = logits
+                .iter()
+                .enumerate()
+                .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                .unwrap()
+                .0 as u32;
+            for _ in 0..a.decode {
+                let t1 = Instant::now();
+                let logits = model.forward(&mut session, &[last]);
+                last = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                    .unwrap()
+                    .0 as u32;
+                println!("TP-GATE DECODE-MONO t={:.4}s", t1.elapsed().as_secs_f32());
+            }
             if a.bench > 0 {
                 let mut times = Vec::with_capacity(a.bench);
                 for _ in 0..a.bench {
