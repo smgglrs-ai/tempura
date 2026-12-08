@@ -1,4 +1,164 @@
-**STATUS 2026-12-08f-close (MERGE AGENT: tp-wire MERGED at 2b80653.
+**STATUS 2026-12-08g (TENSOR PARALLELISM PHASE — ROUND 24: THE
+NOTIFICATION CHAIN COLLAPSED + THE TRANSPORT LAYER FIXED, branch
+`tp-batch` off origin/main @ b79b7cd. THE HEADLINE IS TWO-DISCOVERY:
+(1) the ring's per-segment overhead chain (one NIXL post + notification
++ ack per 16 KiB segment) is GONE — the driver now coalesces runs of
+consecutive segments into ONE merged write with ONE range notification
+and ONE ack per spin (5-8x at prefill shapes, decode collective
+317 → 47 µs cross-node); (2) the GB10 UCX stack was built --without-
+verbs in round 21 — ALL cross-node RMA rode emulated TCP puts at
+~0.5-0.8 GB/s. Rebuilt with verbs (mlx5 RC, 13.4 GB/s/device) the raw
+put ceiling is 11.6 GB/s and the ring's cross-node large-shape
+throughput went 0.19-0.25 → ~1.2 GB/s. ENGINE TP=2 on fishtank x86:
+176.6 tok/s prefill vs mono 78-79 = 2.26x, BIT-EXACT gate PASS. The
+remaining 1.2-vs-11.6 gap is attributed and the discriminating
+experiment is coded but QUEUED: all three GB10s are occupied by a
+foreign 3-node vLLM deployment (93-97 GB each) — NO fabric gates, no
+GB10 engine re-measure this round; they are the explicit pending
+items.)**
+
+- **(0) PROFILE FIRST — the decomposition that drove everything
+  (TP_RING_PROF instrumentation: per-phase ns aggregates + a per-tag
+  post/complete/notif/consume timeline, joinable across processes via
+  system-wide CLOCK_MONOTONIC).** Loopback N=2, v1 protocol, per
+  segment: post 17-30 µs, xfer_status scan 4-15 µs, ack post 12-28 µs,
+  true notification latency ~40-70 µs (TCP stack) — 50-100x the wire
+  time of a 16 KiB segment at the ~12 GB/s fabric. Per collective:
+  4 KiB (decode shape) 201 µs; 512 KiB 2.5 ms; 4 MiB ~28 ms (loopback
+  UCX) / 0.18-0.25 GB/s cross-node. THE ROUND-23 ATTRIBUTION ERROR,
+  CORRECTED: the "~3.5 ms per collective" decode cost was
+  total-step ÷ 56, not the ring — the ring is ~11 ms of the 210 ms GB10
+  TP=2 decode step (56 × 201 µs); the decode wall is the CPU forward
+  itself. AND THE BENCH-MEASUREMENT BUG, CORRECTED: tp-ring bench's
+  per-element splitmix fill (42 ms at 16 MiB) ran between iterations
+  with no barrier, so every rank's timed collective absorbed the PEER's
+  fill time — all earlier multi-process bench numbers at large shapes
+  were fill-inflated (the tag timeline proved it: rank 0's sends span
+  3 ms while the "collective" measured 26-57 ms). Bench now fills with
+  a cheap deterministic pattern (gate keeps prng — bit-exactness).
+- **(1) WHAT LANDED IN THE CRATE (bit-exactness invariant throughout —
+  batching changes WHEN bytes move, never the reduction order; the
+  order-faithful reference contract untouched).**
+  - RUN COALESCING (designs a+b+d combined): `run_allreduce`'s send
+    loop builds maximal runs of consecutive schedule segments (same
+    step, dependencies satisfied, RS slot-ring non-wrapping) and the
+    wire posts each run as ONE NIXL Write with ONE notification whose
+    message covers the tag RANGE "R#lo-hi" (a single write's completion
+    places all the run's bytes — no cross-segment ordering assumptions;
+    the wire verifies the driver's contiguity contract and fails loudly
+    on violation). ACK BATCHING: the per-arrival `post_ack` is gone —
+    the loop-level once-per-spin `post_ack(rs_consumed)` batches the
+    reverse write (deadlock-safe: the outer loop always reaches it
+    before blocking). Bisect switch `TEMPURA_RING_NO_BATCH=1` restores
+    the v1 per-segment protocol for same-binary A/B; run cap
+    `TEMPURA_RING_BATCH_SEGS=K` bounds coalescing for concurrency
+    sweeps. Measured (a772 loopback, 512 KiB collective): v1 2971 µs →
+    coalesced 674 µs (4.4x); with 256 KiB segments 237-254 µs
+    (2.0-2.2 GB/s, ~10x). Cross-node decode collective (4 KiB):
+    317 → 47 µs (6.8x — the RDMA notif chain, see (2)).
+  - putbw PROBE (new `tp-ring rank putbw` subcommand): raw
+    back-to-back whole-buffer writes over the exact nixl/UCX stack —
+    THE transport-ceiling measurement (the ring's ceiling, not iperf's).
+    A `--bidi` variant (both ranks sending concurrently — the ring's
+    traffic shape) is coded but UNMEASURED (queued, see (5)).
+  - WASHES, RECORDED HONESTLY: (i) the fold-vectorization commit — the
+    reduce loop's zip form is strictly better code but the "0.4 GB/s
+    scalar fold" motivation was an ARITHMETIC ERROR on my part (the
+    measured fold was already 5-7 GB/s; 154 µs was per 1 MiB segment,
+    not per 256 KiB); kept, motivation corrected in the commit trail.
+    (ii) slots 16→64/128 and BATCH_SEGS {1,2,4} sweeps at 16 MiB: all
+    within noise (1.09-1.19 GB/s) — the ack gate is NOT the residual
+    bottleneck (refuted). (iii) `max_inflight` high-water prof marks
+    PROVED the single-stream-concurrency hypothesis WRONG at protocol
+    level: the ring already had 12 MiB in flight (≥ the ~3.4 MB BDP at
+    12 GB/s × 0.27 ms RTT) while doing 0.6 GB/s.
+- **(2) THE TRANSPORT LAYER (the bigger discovery).** Round 21 built
+  UCX 1.23.0 `--without-verbs` (headers not found then), so nixl's UCX
+  plugin had NO RDMA: every cross-node put rode emulated TCP — the
+  round-21 "single 16 MiB put = 0.45-0.81 GB/s" and every cross-node
+  ring number to date measured THAT. The system HAS rdma-core +
+  libibverbs + devel headers (9b99; a772 got the built prefix copied —
+  only the devel headers were missing there). Rebuilt UCX 1.23.0
+  `--with-verbs --enable-mt --without-cuda` into `~/.local/ucx123ib`
+  on both nodes (no-root; nixl 1.5.2 loads it purely via
+  LD_LIBRARY_PATH ordering — same 1.23.0 ABI). mlx5_0/1 RC domains at
+  13.4 GB/s/device appear; the nixl GPU/TLS gotcha is unchanged (never
+  set UCX_TLS on GB10; pin `UCX_NET_DEVICES=mlx5_0:1` on 9b99 /
+  `mlx5_1:1` on a772 — the PCI map is symmetric: enp1s0f0np0=mlx5_0,
+  enp1s0f1np1=mlx5_1, enP2p1s0f0np0=mlx5_2, enP2p1s0f1np1=mlx5_3;
+  UNPINNED device selection picks the d33b-facing mlx5_2/3 and the ep
+  dies "Destination is unreachable"). MEASURED on the verbs stack
+  (putbw, 9b99↔a772): 1 × 16 MiB put = **11.6 GB/s** (1.45 ms); 8 ×
+  2 MiB = 9.3; 16 × 1 MiB = 7.7; 64 × 256 KiB = 5.0 GB/s. Ring
+  cross-node after (1)+(2): 512 KiB collective ~490 µs (1.06 GB/s),
+  4 MiB 3.45 ms (1.21), 16 MiB 49 ms (1.37 GB/s) — 5-6x over the TCP
+  plateau, ABOVE the old single-put TCP class (0.5-0.8), still 8-9x
+  below the verbs single-put ceiling. The residual gap is the
+  dependency-gated lockstep chain (each 16 MiB run's notif+fold+ack
+  serializes ~4 stages; timeline-attributed) PLUS nixl's per-post
+  machinery (every postXfer appends an EP FLUSH to the request and
+  queues the notif AM behind it — completion semantics that interact
+  with the chain); the bidi putbw discriminator (does concurrent
+  bidirectional traffic alone collapse the ep to ~1.2 GB/s?) is the
+  FIRST queued experiment.
+- **(3) PRIOR ART (vLLM/Dynamo, read as directed).** vLLM's
+  nixl_connector was NOT locally present (no venv checkout on this
+  laptop — recorded); the nixl 1.5.2 source (~/Code/github.com/
+  ai-dynamo/nixl152) IS, and answers the same questions from the
+  engine side: (a) the UCX plugin ALREADY runs the event-driven
+  pattern internally — `nixlUcxSharedThread` polls `poll()` on
+  `ucp_worker_get_efd()` and arms after progress (the round's
+  "event-driven vs polled" question: nixl is event-driven at the
+  worker level; our USER-level get_notifs spin sits above it and is
+  not the floor — 4.15 M no-op lock-swap calls cost 0.24 µs each);
+  (b) the production transfer shape is GROUPED descriptor lists — one
+  xfer per request, descs paired by index (the p24 round-15 lesson's
+  pattern; our merged runs are the ring-shaped approximation: one
+  write per run instead of one per request); (c) postXfer's per-request
+  ep-flush + notif-queueing is the machinery our chain pays per run.
+  VERDICT: grouped-puts-through-NIXL (what we now do) is the prior-art
+  shape; a raw-UCX nbx+callback hot path bypassing nixl remains the
+  recorded STRUCTURAL follow-up if the bidi discriminator pins the
+  residual gap on the nixl ep machinery.
+- **(4) GATES (x86 fishtank — the GB10s were taken mid-round, see (5);
+  fishtank has its own nixl152-ucx123 stack + the model).** tp-ring
+  unit 12/12 (driver run-coalescing gated in-process over MemWire:
+  bit-exact vs the reference N=2..4, varying-elems sequences); loopback
+  multi-process NIXL N=2/3/4 PASS ×3 (merged-write + range-notif
+  protocol on real UCX); **TP-WIRE-PIPELINE PASS** (Qwen3-0.6B-Q8_0,
+  128 tokens, TP=2 loopback over real NIXL/UCX, fingerprint
+  5fbf433ef1a48679 IDENTICAL across ranks AND the order-faithful
+  reference; greedy argmax matches mono) — run three times: default
+  coalesced, TEMPURA_RING_NO_BATCH=1 (v1 arm, same fingerprint), and
+  the new 65536 seg default. ENGINE NUMBERS (fishtank, release):
+  prefill 128 tokens TP=2 median 0.725 s = **176.6 tok/s** vs mono
+  78-79 tok/s (**2.26x**); the ring is ~5% of the step (56 × ~700 µs);
+  v1-vs-coalesced on loopback is a WASH at engine shapes (both
+  176.6-176.9 — the coalescing win is a FABRIC-CLASS lever; the
+  GB10/fabric engine re-measure is queued). tp_gate's default
+  seg_elems is now 65536 (the cross-node sweep optimum; bit-exactness
+  is seg-size-invariant, unit-gated).
+- **(5) QUEUED — the GB10 fleet is occupied (foreign 3-node vLLM
+  deployment, 93-97 GB/node, started together mid-round; nothing was
+  touched). When free (check `free -g` + ps first):** (a) the fabric
+  gate battery on 9b99↔a772 over the VERBS stack with the merged
+  protocol (run-gb10-pipeline + the verbs env: LD_LIBRARY_PATH
+  ucx123ib-first, UCX_NET_DEVICES mlx5_0:1/mlx5_1:1 — the scripts need
+  the verbs env plumbed); (b) the ENGINE TP=2 re-measure on a772
+  (round-23 baselines: 37.8 tok/s prefill / 0.21 s decode) with the
+  coalesced+verbs ring — the cross-node engine gate (tp-wire run.sh
+  variant with the rank on the peer node) does not exist yet, it is
+  the natural extension; (c) the bidi putbw discriminator; (d) the
+  dual-rail follow-up (the second 200G link, mlx5_1↔mlx5_0 on
+  10.12.2.x, is idle — two wires striped would double the ceiling);
+  (e) the raw-UCX nbx hot path if (c) pins the gap on nixl.
+- **(6) BRANCH STATE.** origin/tp-batch, 12 commits, every step
+  committed -s and gated. The verbs UCX prefixes (~/.local/ucx123ib on
+  9b99+a772) are ENVIRONMENT, not repo — recorded here and in the
+  scripts' comments. Next round: (5a)-(5b) when the fleet frees; the
+  tp-wire cross-node gate script; then the dual-rail design.
+
+
 Branch origin/tp-wire (19 commits, tip e017edd) was a clean descendant
 of main @ 8b71f7a; by merge time main had advanced to ddd34cf (the
 guidellm + mainfix landings) — re-merged --no-ff onto ddd34cf, the ONLY

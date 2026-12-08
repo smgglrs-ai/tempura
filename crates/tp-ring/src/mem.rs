@@ -40,7 +40,11 @@ impl MemWorld {
                 })
             })
             .collect();
-        MemWorld { peers, slot_elems, slots }
+        MemWorld {
+            peers,
+            slot_elems,
+            slots,
+        }
     }
 
     pub fn wire(&self, rank: u32) -> MemWire {
@@ -73,7 +77,13 @@ pub struct MemWire {
 }
 
 impl RingWire for MemWire {
-    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
+    fn post_segment(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        dest: SegmentDest,
+        tag: u64,
+    ) -> Result<(), RingError> {
         let len = ehi - elo;
         let payload = {
             let d = self.me.data.lock().unwrap();
@@ -120,7 +130,12 @@ impl RingWire for MemWire {
         Ok(self.me.rx.lock().unwrap().try_recv().ok())
     }
 
-    fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError> {
+    fn reduce_stage_into_data(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        slot: usize,
+    ) -> Result<(), RingError> {
         let len = ehi - elo;
         let add = {
             let st = self.me.stage.lock().unwrap();

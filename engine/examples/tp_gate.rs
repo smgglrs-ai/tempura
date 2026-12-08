@@ -89,7 +89,11 @@ fn parse_args() -> Args {
         tokens: 128,
         decode: 0,
         bench: 3,
-        seg_elems: 4096,
+        // Round-24 sweep: 256 KiB segments are the cross-node optimum at
+        // prefill shapes (512 KiB collectives: ~1.07 GB/s vs 0.75 at 16 KiB
+        // segs over verbs UCX); loopback is insensitive. Bit-exactness is
+        // seg-size-invariant (unit-gated across seg {1,3,1000}).
+        seg_elems: 65536,
         slots: 16,
     };
     let mut i = 1;
@@ -260,6 +264,7 @@ fn main() {
             // Flush the sender worker so the peer's final notifications
             // are delivered (the round-22 lesson).
             ar.flush_grace(2000);
+            tp_ring::prof::dump(&format!("rank{}", a.rank));
         }
         "mono" => {
             let mut model =
