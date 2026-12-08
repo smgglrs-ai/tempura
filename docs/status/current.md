@@ -1,3 +1,24 @@
+**STATUS 2026-12-08e (branch `mainfix`: THE guidellm MERGE BLOCKER FIXED
++ the merge landed. Root cause of `test_qwen4_decode_graph_matches_eager`
+failing on main since the qwen4-prefill merge (2403e43): commit 8c31081's
+n_visible==0 tail-cells arm in `q4_qsa_prefill_gpu` wrote the ascending
+cell ids as `rank - n_tail + 1 + i` — on that arm `n_tail == rank+1`
+ALWAYS (n_visible==0 means rank+1 < kpool), so the intermediate
+`rank - n_tail` is -1 in usize: a debug-build 'attempt to subtract with
+overflow' panic on the FIRST prefill token of any fresh kpool>=2 session
+routed through the device QSA prefill arm (the tiny-config decode-graph
+test; release builds wrap, so only cargo test saw it). Fixed as
+`rank + 1 - n_tail + i` (identical value, no intermediate underflow).
+The four prefill-residency arms were audited for the same class — the
+other subtractions are guarded (`host_len - slot.len`,
+`n_complete - slot.pooled_len`, the `completing`-gated
+`(position+1)/kpool - 1`). ALSO: gen-1 PrismML Q2_0 GGUF files now fail
+CLEANLY at the loader boundary (check_q2_0_layout names the dropped
+layout instead of panicking in dequant — the 2026-12-08d (5)/(e) item),
+and tensor_data_size's stale gen-1 Q2_0 formula is fixed. Gates: the
+failing test green on fishtank, full engine cutile serial suite green,
+the full local suite green; `guidellm` (b91120f) merged into main.**
+
 **STATUS 2026-12-08d (aarch64-port MERGED at 33875ca — MAIN NOW BUILDS
 AND TESTS GREEN ON BOTH ARCHITECTURES; the round-21 blocker is CLOSED.
 Merge agent session, branch `port-merge`: the two LOCAL divergent port
@@ -34,6 +55,166 @@ from the neon branch's dispatch move), the engine's f16 KV store stays
 off aarch64 until the NEON f16 attention path lands, q5_K/q3_K/q2_K NEON
 vec_dots + I2S/TL2 LUT paths off x86 remain open (the neon branch's
 recorded list).**
+
+**STATUS 2026-12-08d (branch `guidellm`: GuideLLM REAL-DATASET
+BENCHMARKING — the realistic-profile measurement layer. GuideLLM
+(vllm-project/guidellm 0.8.1) now drives the production serving path
+with wikitext/ShareGPT workloads at concurrency sweeps; the baselines
+are recorded and the real workloads immediately found one crash (fixed:
+m2p capture on f32 batch weights), two engine livelocks, and the
+qwen4-35B VRAM retention as a hard in-server OOM. The synthetic
+tools/bench numbers are now calibrated against real-profile numbers:
+the recorded short-context decode rates overstate real-workload decode
+~4x on Llama-8B.)**
+
+- **(0) THE LAYER + THE CONTRACT** (AGENTS.md updated): `tools/bench`
+  stays the deterministic synthetic regression gate (bench units);
+  `scripts/guidellm-bench.sh <model.gguf> [wikitext|sharegpt|both]
+  [conc-set]` is the realistic layer — starts the server (VRAM +
+  single-instance checks, `ALLOW_CPU_SERVERS=1` coexists with CPU-mode
+  servers when the GPU is free), derives the datasets once per model
+  tokenizer via /tokenize (sources hash-pinned: wikitext-2 train
+  6707892f..., ShareGPT_V3_unfiltered_cleaned_split.json 35f0e213...),
+  runs GuideLLM `concurrent` profile (greedy temp=0, SSE) and collects
+  JSON reports; `scripts/guidellm-summarize.py` prints the
+  distributions. Datasets live under /data/guidellm-datasets/data/
+  <model-tag>/. CRITICAL ROUTING FACT (why the driver uses
+  /v1/chat/completions): /v1/completions is NON-STREAMING and runs
+  generate() directly on the HTTP thread with a fresh session — it
+  bypasses the engine thread + batch scheduler entirely and hits the
+  shared-wrapper-session hazard the chat handler documents; it must
+  never be a concurrency-benchmark path.
+- **(1) THE TOOL CROSS-CHECK (qwen4 35B @ c=1, the requested
+  corroboration)**: GuideLLM's wikitext run measured TTFT p50 2871ms
+  at p50-552-token prompts ≈ **192 tok/s real prefill** (recorded
+  calibrated number: 201 tok/s — corroborated) and ITL p50 12.7ms ≈
+  **79 tok/s decode** (recorded: ~92 tok/s at short ctx; the delta is
+  the real-context penalty, see (3)). The tool agrees with our known
+  numbers within the context-length class.
+- **(2) THE BASELINE TABLES** (fishtank, greedy, streaming, ctx as
+  noted; full distributions in the JSON reports under
+  /data/guidellm-datasets/data/):
+
+  Llama-3.1-8B Q4_K_M (ctx 32768 → 19788-token pool), wikitext-single
+  (prompt p50 705 tok incl. template, output p50 258):
+  | c | TTFT p50 | ITL p50 | out tok/s (mean) |
+  |---|----------|---------|------------------|
+  | 1 | 148 ms   | 18.0 ms | 52.5 |
+  | 2 | 160 ms   | 25.9 ms | 73.3 |
+  | 4 | 185 ms   | 34.8 ms | 108.6 |
+  | 8 | 218 ms   | 51.7 ms | 144.9 |
+
+  Llama-3.1-8B, sharegpt-multi (prompt p50 924, output p50 190):
+  | 1 | 203 ms | 19.1 ms | 45.6 |
+  | 2 | 217 ms | 32.1 ms | 60.2 |
+  | 4 | 246 ms | 42.9 ms | 84.0 |
+  | 8 | 275 ms | 58.1 ms | 105.0 (mean concurrency reached: 6.2) |
+
+  Bonsai-4B Q2_0_g64 (hybrid family; ctx 8192 → 8192-token pool —
+  the 27B has NO current-format file on the host, see (5)):
+  | c | TTFT p50 | ITL p50 | out tok/s | (wikitext) |
+  | 1 | 2990 ms  | 22.7 ms | 29.0 |
+  | 2 | 3030 ms  | 41.4 ms | 34.7 |
+  (sharegpt c=1: TTFT 6932 ms @ 1507-tok prompts ≈ 217 tok/s prefill,
+  ITL 30.7 ms, 16.7 tok/s; c=2 reached only 1.4 mean concurrency.)
+
+  qwen4-35B (ctx 4096 — the 35B leaves only ~3.1 GiB free after
+  weights+pools): c=1 partial (6 requests, then the OOM in (4)):
+  TTFT p50 2871 ms, ITL p50 12.7 ms. c≥2: NOT MEASURABLE — see (4).
+- **(3) WHAT REAL WORKLOADS EXPOSED (the synthetic bench's blind
+  spots, quantified)**:
+  - **Real-context decode is ~4x slower than the recorded short-ctx
+    numbers**: Llama-8B 52.5 tok/s at ~770-token contexts vs the
+    recorded 216 tok/s tg (the standing numbers come from tools/bench
+    prompts that under-tokenize to near-empty contexts). TTFT p50
+    148 ms at p50-705-token prompts ≈ 5.4k tok/s effective prefill
+    (vs 8.8-9.9k pp128) — prefill holds up far better than decode.
+  - **Concurrency scaling is strongly sublinear with fast ITL
+    degradation**: 8x concurrency → 2.8x aggregate throughput
+    (52.5→144.9) while ITL degrades 2.9x (18→51.7 ms). Per-stream
+    tok/s at c=8 is 18 tok/s. The batch machinery amortizes weights
+    but real contexts add per-row attention + host tick cost.
+  - **NO PREFIX REUSE on multi-turn**: sharegpt TTFT p50 grows with
+    turn history (203→275 ms across concurrency; turn-2 prompts are
+    strictly longer than turn-1 yet TTFT scales with FULL prompt
+    length). Verified in source: the p24 engine path never consults
+    the prefix cache — `BatchScheduler::Sequence::prefix_matched_len`
+    is scaffolding (set 0 at admission, never updated) and
+    SharedPrefixCache is not referenced by the engine loop. The
+    multi-turn prefix-cache hit-rate story on the GPU serving path is
+    unwired (recorded gap; the biggest single lever for multi-turn
+    TTFT).
+  - **KV-pool LIVELOCK under pressure (Llama, ctx-8192 pool, c=8)**:
+    with aggregate KV demand ≈ the pool, the engine enters a
+    swap-in/swap-out + "KV pool exhausted (need 320 pages, 368 free)
+    and no eviction candidate -- deferring" loop with ZERO progress —
+    3943 deferrals + 3671 swaps in ~15 min, requests hang WITHOUT
+    erroring (no liveness anywhere: neither the deferring loop nor
+    the engine-panic path returns errors to clients; GuideLLM just
+    stalls). Workaround for the baselines: bigger pool (ctx 32768 →
+    19788 tokens). Root cause + admission control = recorded open
+    item.
+  - **A second livelock shape (Bonsai-4B hybrid, c=4)**: "KV pool
+    full at admission; requeued" — 3.1M requeue lines, zero progress,
+    pool 8192 tokens vs ~4x1.1k demand (should fit; hybrid sessions
+    apparently hold more or pages leak). Hybrid multi-session serving
+    is effectively c≤2 today.
+- **(4) THE CRASH FIXED + THE qwen4-35B VERDICT**: GuideLLM's FIRST
+  concurrency-2 request on any model with an f32 GEMM weight on the
+  batch path (gemma-3-1b, and any tied-lm_head model) panicked the
+  engine thread: `gemm_any_d2d_batch`'s f32 pooled tiled-GEMM arm
+  calls forward_bt_d2d_into whose cutile chain ends in sync_on —
+  ILLEGAL inside the m2p ragged-graph capture; the failed call
+  consumes the pooled buffer and the fallback's replacement alloc
+  hits DriverError 900 (killing the engine; every subsequent request
+  hangs — no panic isolation). FIXED: the arm now skips while the
+  stream is capturing (cuStreamIsCapturing) and memoizes eager
+  rejections per (slot,n,m) so the pool stays warm across a graph's
+  warm-up/capture passes; the per-row fallback is bit-identical and
+  capture-legal. Unit test added (server chat-content deserializer).
+  ALSO FIXED (same round): the server rejected OpenAI array-form chat
+  content (GuideLLM sends typed-parts arrays for plain prompts) —
+  ChatMessage.content now accepts string or parts. qwen4-35B: the
+  recorded "per-process VRAM retention" open item is now a hard
+  in-server repro — ~6-8 sessions (fewer at concurrency ≥2, when
+  concurrent QSA deepening accelerates it) and
+  `CutileQwen4::deepen_pool` OOM-panics the engine (wrapper
+  grow-only scratch pool; sessions drop but the pool's size classes
+  never shrink). While alive at c≥2 the multi-session decode is
+  pathological: ITL 0.4-1.1 s (vs 13 ms at c=1) with graph
+  re-captures on pool growth. qwen4-35B GPU serving at real context
+  sizes is effectively single-session on 32 GB.
+- **(5) BONSAI 27B NOT RUNNABLE**: every 27B Q2_0 file on the host
+  (both copies byte-identical, md5 01493c0a...) is the DROPPED gen-1
+  PrismML layout (QK=128, 34 B/block — the tensor regions prove it:
+  output.weight's region is exactly 34·ne/128 bytes). The loader
+  fails loudly (correct) but as a PANIC (index overread) rather than
+  a format error — worth a clean error message. The 4B g64 variant
+  is current-format and was benched as the hybrid representative.
+  [FIXED 2026-12-08e: check_q2_0_layout at the loader boundary.]
+- **(6) OPEN (recorded)**: (a) engine-thread panic isolation — a
+  dead engine must fail requests, not hang them; (b) the KV-pool
+  admission/eviction livelocks (both shapes above) need admission
+  control + backpressure, and the deferred request should eventually
+  error; (c) wire prefix matching into the p24 engine path (the
+  field exists); (d) qwen4 wrapper scratch-pool eviction; (e) a
+  clean loader error for gen-1 Bonsai files; (f) ignore_eos is not
+  implemented on the chat path — GuideLLM's fixed-length requests
+  stop at EOS (realistic, but output-length distributions are
+  model-EOS-dependent rather than the requested lengths).
+- **(7) MERGE BLOCKER (pre-existing at origin/main 2403e43, NOT this
+  branch)**: `model::tests::test_qwen4_decode_graph_matches_eager`
+  fails in a clean SERIAL debug run on fishtank with `attempt to
+  subtract with overflow` at engine/src/cutile_gpu_forward.rs:28485
+  (the QSA cells tail staging, `rank - n_tail` class — merged in with
+  qwen4-prefill; release builds wrap so only cargo test sees it).
+  Passes at 0e21f029. Reproduced WITH and WITHOUT this branch's
+  engine change (the change is in the standard-family batch path;
+  the failure is qwen4-specific). This branch is pushed but NOT
+  merged until main is green again — the qwen4-prefill session owns
+  that code. [FIXED 2026-12-08e, branch mainfix — merged.]
+
+
 
 **STATUS 2026-12-08c (branch `qwen4-prefill`: QWEN4 PREFILL RESIDENT —
 the two recorded un-reached items CLOSED. Four staged device arms

@@ -936,6 +936,15 @@ struct NoGraphBatchScratch {
     /// output outlives its layer (lm_head logits are downloaded before the
     /// next step's SLOT_LOGITS write).
     gemm_out: std::collections::HashMap<(usize, usize, usize), Arc<Tensor<f32>>>,
+    /// (slot, n, m) keys where the f32 pooled tiled GEMM was rejected (its
+    /// internal sync_on is capture-illegal, or it rejected the shape):
+    /// later calls go straight to the per-row fallback, whose pooled buffer
+    /// the rejection handler keeps warm -- without this memo the capture
+    /// pass of a graph would re-attempt the GEMM, consume the pooled buffer
+    /// on failure, and force the fallback's alloc INSIDE the capture
+    /// (DriverError 900; found by GuideLLM concurrency 2 on gemma-3-1b,
+    /// whose f32 lm_head rides the batch path).
+    gemm_f32_rejected: std::collections::HashSet<(usize, usize, usize)>,
     /// Per-slot activation row [row_stride], keyed (slot, row_stride).  Fully
     /// overwritten by the D->D row slice before the row's GEMV reads it.
     a_row: std::collections::HashMap<(usize, usize), Arc<Tensor<f32>>>,
@@ -9503,10 +9512,40 @@ impl CutileGpuModel {
         // class than the m=1 slot GEMV; that is acceptable HERE because
         // the only current m > 1 f32 batch consumer is the SPEC DRAFT
         // (draft numerics influence acceptance length, never the emitted
-        // tokens) -- no current target model has an f32 weight on the
-        // batch path.  Falls back to the per-row loop when the pooled
+        // tokens).  Falls back to the per-row loop when the pooled
         // buffer cannot be reclaimed or the GEMM rejects it.
-        if !is_q4k && !is_q6k && !is_q2 && m > 1 {
+        //
+        // CAPTURE: the tiled GEMM's cutile call chain ends in
+        // sync_on(stream) (a cuStreamSynchronize), which is ILLEGAL while
+        // the stream is capturing -- the call fails, CONSUMES the pooled
+        // buffer, and the fallback's replacement alloc would panic inside
+        // the capture (DriverError 900; found by GuideLLM concurrency 2 on
+        // gemma-3-1b, whose f32 lm_head rides the serving batch path --
+        // the "no current target model has an f32 weight on the batch
+        // path" assumption above was wrong).  So: never attempt the GEMM
+        // while capturing, and memoize eager failures per key so the pool
+        // stays warm across a graph's warm-up/capture passes.
+        let stream_capturing = {
+            let mut status = std::mem::MaybeUninit::<
+                cuda_core::sys::CUstreamCaptureStatus,
+            >::uninit();
+            let rc = unsafe {
+                cuda_core::sys::cuStreamIsCapturing(
+                    stream.cu_stream(),
+                    status.as_mut_ptr(),
+                )
+            };
+            rc == cuda_core::sys::cudaError_enum_CUDA_SUCCESS
+                && unsafe { status.assume_init() }
+                    == cuda_core::sys::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_ACTIVE
+        };
+        let f32_key = (slot, n, m);
+        let f32_rejected = self
+            .nograph
+            .borrow()
+            .gemm_f32_rejected
+            .contains(&f32_key);
+        if !is_q4k && !is_q6k && !is_q2 && m > 1 && !stream_capturing && !f32_rejected {
             let dw = self.device_weights.get(weight_name).unwrap();
             let pooled: Option<Tensor<f32>> = {
                 let mut pool = self.nograph.borrow_mut();
@@ -9532,9 +9571,19 @@ impl CutileGpuModel {
                         return result;
                     }
                     Err(_) => {
-                        // out_t was consumed by the failed call; the next
-                        // call re-allocates the pooled buffer.  This step
-                        // falls through to the per-row loop.
+                        // out_t was consumed by the failed call: re-create
+                        // the pooled buffer (eager path only -- the capture
+                        // path never enters this arm) and memoize the
+                        // rejection so later calls skip straight to the
+                        // per-row loop with the warm buffer.
+                        let buf = Arc::new(
+                            api::zeros::<f32>(&[m * n])
+                                .sync_on(stream)
+                                .expect("gemm_any_d2d_batch: f32 reject re-alloc"),
+                        );
+                        let mut pool = self.nograph.borrow_mut();
+                        pool.gemm_out.insert((slot, n, m), buf);
+                        pool.gemm_f32_rejected.insert(f32_key);
                     }
                 }
             }
