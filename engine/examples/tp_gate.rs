@@ -34,7 +34,7 @@ use tempura_engine::gguf_loader::GgufLoader;
 use tempura_engine::session::InferenceSession;
 use tempura_engine::tp::{
     forward_tp, forward_tp_greedy, forward_tp_reference, local_config, validate_llama_class_tp,
-    ShardedWeights, TpShard,
+    ShardedQuantWeights, ShardedWeights, TpShard, TpWeights,
 };
 use tempura_engine::trace::TraceLevel;
 use tempura_kernels::allreduce::RingAllReduce;
@@ -75,6 +75,9 @@ struct Args {
     bench: usize,
     seg_elems: usize,
     slots: usize,
+    /// Round 25: run the QUANTIZED sharded path (ggml-typed blobs stay
+    /// quantized per rank) instead of the f32-dequant path.
+    quant: bool,
 }
 
 fn parse_args() -> Args {
@@ -95,6 +98,7 @@ fn parse_args() -> Args {
         // seg-size-invariant (unit-gated across seg {1,3,1000}).
         seg_elems: 65536,
         slots: 16,
+        quant: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -114,6 +118,7 @@ fn parse_args() -> Args {
             "--bench" => a.bench = take(&mut i).parse().unwrap(),
             "--seg-elems" => a.seg_elems = take(&mut i).parse().unwrap(),
             "--slots" => a.slots = take(&mut i).parse().unwrap(),
+            "--quant" => a.quant = true,
             other => panic!("unknown arg {other}"),
         }
         i += 1;
@@ -145,6 +150,13 @@ fn vm_hwm_kib() -> u64 {
         }
     }
     0
+}
+
+/// QuantizedWeights consumes its loader (mmap ownership); open a fresh
+/// one per arm.
+fn quant_weights(model: &str) -> tempura_engine::weights::QuantizedWeights {
+    let g = GgufLoader::from_file(Path::new(model)).expect("load gguf (quant)");
+    g.to_quantized_weights()
 }
 
 fn report_mem(tag: &str) {
@@ -197,9 +209,26 @@ fn main() {
 
     match a.mode.as_str() {
         "ref" => {
-            let shards: Vec<ShardedWeights> = (0..a.world)
-                .map(|r| ShardedWeights::load(&gguf, &config, TpShard::new(r, a.world)).unwrap())
-                .collect();
+            let shards: Vec<Box<dyn TpWeights>> = if a.quant {
+                let qw = quant_weights(&a.model);
+                (0..a.world)
+                    .map(|r| {
+                        Box::new(
+                            ShardedQuantWeights::load(&qw, &config, TpShard::new(r, a.world))
+                                .unwrap(),
+                        ) as Box<dyn TpWeights>
+                    })
+                    .collect()
+            } else {
+                (0..a.world)
+                    .map(|r| {
+                        Box::new(
+                            ShardedWeights::load(&gguf, &config, TpShard::new(r, a.world))
+                                .unwrap(),
+                        ) as Box<dyn TpWeights>
+                    })
+                    .collect()
+            };
             let lcfg = local_config(&config, &dims, a.world);
             let mut sessions: Vec<InferenceSession> = (0..a.world)
                 .map(|_| InferenceSession::new(&lcfg, TraceLevel::Off, 1))
@@ -210,7 +239,15 @@ fn main() {
             report_mem("ref");
         }
         "rank" => {
-            let shard = ShardedWeights::load(&gguf, &config, TpShard::new(a.rank, a.world)).unwrap();
+            let shard: Box<dyn TpWeights> = if a.quant {
+                let qw = quant_weights(&a.model);
+                Box::new(
+                    ShardedQuantWeights::load(&qw, &config, TpShard::new(a.rank, a.world))
+                        .unwrap(),
+                )
+            } else {
+                Box::new(ShardedWeights::load(&gguf, &config, TpShard::new(a.rank, a.world)).unwrap())
+            };
             let lcfg = local_config(&config, &dims, a.world);
             let mut session = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
 
@@ -310,6 +347,16 @@ fn main() {
             let mut model =
                 tempura_engine::model::TransformerModel::new(config.clone(),
                     tempura_engine::pipeline::KernelPipeline::cpu_verified());
+            if a.quant {
+                // the real mono serving path for quantized GGUFs
+                let qw = quant_weights(&a.model);
+                let mut session = InferenceSession::new(&config, TraceLevel::Off, 3);
+                let t0 = Instant::now();
+                let logits = model.forward_quantized(&mut session, &tokens, &qw);
+                report("MONO", &logits, t0.elapsed(), "world=1 quantized");
+                report_mem("mono-quant");
+                return;
+            }
             model.load_weights(&gguf).expect("load full weights");
             let mut session = InferenceSession::new(&config, TraceLevel::Off, 3);
             let t0 = Instant::now();

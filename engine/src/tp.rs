@@ -298,6 +298,21 @@ pub trait TpWeights: Sync {
     fn proj(&self, name: &str) -> Option<&ProjWeight>;
 }
 
+impl TpWeights for Box<dyn TpWeights> {
+    fn dims(&self) -> &TpDims {
+        (**self).dims()
+    }
+    fn shard(&self) -> TpShard {
+        (**self).shard()
+    }
+    fn norm(&self, name: &str) -> Option<&[f32]> {
+        (**self).norm(name)
+    }
+    fn proj(&self, name: &str) -> Option<&ProjWeight> {
+        (**self).proj(name)
+    }
+}
+
 fn need_norm<'a>(w: &'a dyn TpWeights, name: &str) -> TpResult<&'a [f32]> {
     w.norm(name)
         .ok_or_else(|| TpError(format!("missing norm tensor {name}")))
