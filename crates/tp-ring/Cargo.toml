@@ -1,0 +1,24 @@
+[package]
+name = "tp-ring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Chunked ring reduce-scatter + allgather over NIXL/UCX (TP phase, round 22)"
+
+[features]
+# The pure-logic core (schedule, reference, in-process driver gates) builds
+# everywhere with no NIXL install. The NIXL/UCX transport + multi-process
+# binary need a local NIXL prefix (same pattern as tempura-engine's `nixl`).
+nixl = ["dep:nixl-sys"]
+
+[dependencies]
+nixl-sys = { path = "../../vendor/nixl-sys", optional = true }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tp-ring"
+path = "src/bin/tp-ring.rs"
+required-features = ["nixl"]

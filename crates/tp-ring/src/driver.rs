@@ -1,0 +1,260 @@
+//! The collective engine: reduce-scatter + allgather, generic over
+//! [`RingWire`]. Single-threaded poll loop per rank; all correctness gates
+//! (data-dependency gating, slot backpressure, arrival reordering) live
+//! here so every transport inherits them.
+
+use std::collections::BTreeSet;
+
+use crate::schedule::{send_schedule, RingConfig};
+
+/// Cap on in-flight DATA posts (req-object hygiene, not correctness — the
+/// ack word owns reduce-scatter correctness, allgather writes are unique).
+pub const MAX_OUTSTANDING: usize = 64;
+
+#[derive(Debug, Clone, Default)]
+pub struct RingError(pub String);
+
+impl std::fmt::Display for RingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tp-ring: {}", self.0)
+    }
+}
+impl std::error::Error for RingError {}
+
+impl From<String> for RingError {
+    fn from(s: String) -> Self {
+        RingError(s)
+    }
+}
+
+/// Where a posted segment lands at the successor.
+#[derive(Clone, Copy, Debug)]
+pub enum SegmentDest {
+    /// Reduce-scatter: stage slot `seq % slots`.
+    StageSlot(usize),
+    /// Allgather: directly into the successor's data buffer at this element
+    /// offset (each range is written exactly once — no hazard, no ack).
+    DataAt(usize),
+}
+
+/// The transport contract. One implementation per substrate
+/// ([`crate::mem::MemWire`] for in-process gates, [`crate::nixl::NixlWire`]
+/// for the fabric). All methods are non-blocking polls or async posts.
+pub trait RingWire {
+    /// Post a write of local `data[elo..ehi)` to the successor, tagged with
+    /// the global segment sequence number `tag` (notification at the
+    /// receiver).
+    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError>;
+    /// Post (or refresh) the reverse ack write carrying the latest consumed
+    /// count to the predecessor. Called every loop iteration; transports
+    /// should no-op when the value is unchanged or the ack pool is briefly
+    /// full (the loop retries).
+    fn post_ack(&mut self, value: u64) -> Result<(), RingError>;
+    /// Current value of MY ack word (written by the successor).
+    fn ack_value(&self) -> u64;
+    /// Drain one completed post. Returns false when nothing drained.
+    fn poll_completion(&mut self) -> Result<bool, RingError>;
+    /// Number of not-yet-completed posts (data + ack).
+    fn outstanding(&self) -> usize;
+    /// Next raw arrival tag, if one is immediately available. Transports
+    /// deliver these as they come; the driver reorders.
+    fn poll_arrival(&mut self) -> Result<Option<u64>, RingError>;
+    /// Fold stage `slot` into `data[elo..ehi)` (reduce-scatter arrival).
+    /// Same element count as the segment that landed there.
+    fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError>;
+    /// Fill my data buffer with `f(rank, idx)`.
+    fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError>;
+    /// Copy of my data buffer.
+    fn snapshot_data(&self) -> Result<Vec<f32>, RingError>;
+}
+
+/// Cross-collective monotone counters. Reusing a wire for several
+/// collectives (bench) must NOT reset the ack word — a late in-flight ack
+/// write from iteration k could then deadlock iteration k+1's gate — so
+/// every counter continues monotonically. Fresh wires start at 0.
+///
+/// `out_base` numbers ALL segments this rank sends (notification tags);
+/// `in_base` numbers all segments it receives — the PREDECESSOR's send
+/// counter, which advances by this rank's recv count and therefore must be
+/// tracked separately (schedule lengths differ across ranks when chunk
+/// sizes are unequal); `rs_base` numbers only this rank's reduce-scatter
+/// sends (the slot/ack discipline — the successor's ack counts RS segments
+/// only, so slots must be indexed by the RS sequence, never by the global
+/// tag); `ack_base` counts the RS segments consumed from the predecessor —
+/// and, because the predecessor's per-round RS send count equals this
+/// rank's per-round RS recv count, it is also exactly the predecessor's
+/// current `rs_base`, which the receiver needs to mirror slot indices.
+#[derive(Debug, Clone, Default)]
+pub struct RingCtx {
+    pub out_base: u64,
+    pub in_base: u64,
+    pub rs_base: u64,
+    pub ack_base: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RingStats {
+    pub segments_sent: usize,
+    pub segments_recv: usize,
+    pub spins: u64,
+}
+
+/// Run one allreduce on the wire's data buffer. Returns when every segment
+/// is sent and every arrival consumed; `ctx` is advanced past this
+/// collective.
+pub fn run_allreduce(
+    w: &mut impl RingWire,
+    cfg: &RingConfig,
+    ctx: &mut RingCtx,
+) -> Result<RingStats, RingError> {
+    cfg.validate();
+    if cfg.world == 1 {
+        return Ok(RingStats { segments_sent: 0, segments_recv: 0, spins: 0 });
+    }
+    let my = send_schedule(cfg);
+    let mut rcfg = cfg.clone();
+    rcfg.rank = crate::schedule::predecessor(cfg.rank, cfg.world);
+    let recv = send_schedule(&rcfg);
+    // Schedule LENGTHS differ across ranks when chunk sizes are unequal
+    // (remainder chunks): each rank's tag space is per-link — mine for
+    // sends, my predecessor's for receives — and the two are only
+    // consistent pairwise, never globally.
+    let send_total = my.len();
+    let recv_total = recv.len();
+    let steps = crate::schedule::total_steps(cfg.world) as usize;
+    // RS-prefix counts: rs_prefix[i] = RS segments among schedule[0..i] —
+    // O(1) per-link RS sequence numbers for the slot/ack discipline.
+    let rs_prefix = |sched: &[crate::schedule::Seg]| -> Vec<u64> {
+        let mut p = Vec::with_capacity(sched.len() + 1);
+        let mut c = 0u64;
+        p.push(0);
+        for s in sched {
+            if s.phase == crate::schedule::Phase::ReduceScatter {
+                c += 1;
+            }
+            p.push(c);
+        }
+        p
+    };
+    let my_rs = rs_prefix(&my);
+    let recv_rs = rs_prefix(&recv);
+    let mut recv_seg_done = vec![0u32; steps];
+    let mut pending: BTreeSet<u64> = BTreeSet::new();
+    let mut next_send = 0usize;
+    let mut next_recv = 0usize;
+    let mut rs_consumed = ctx.ack_base;
+    let mut spins = 0u64;
+
+    loop {
+        if next_send >= send_total && next_recv >= recv_total {
+            break;
+        }
+
+        // Arrivals first: sends are gated on receive progress.
+        while next_recv < recv_total {
+            let expected = ctx.in_base + next_recv as u64;
+            if pending.remove(&expected) {
+                let seg = recv[next_recv];
+                match seg.phase {
+                    crate::schedule::Phase::ReduceScatter => {
+                        // ack_base mirrors the predecessor's rs_base (they
+                        // advance by the same per-round amount), so the
+                        // sender's slot index is computable here.
+                        let rs_idx = ctx.ack_base + recv_rs[next_recv];
+                        let slot = (rs_idx % cfg.slots as u64) as usize;
+                        w.reduce_stage_into_data(seg.elo, seg.ehi, slot)?;
+                        rs_consumed += 1;
+                        w.post_ack(rs_consumed)?;
+                    }
+                    crate::schedule::Phase::AllGather => {
+                        // The predecessor wrote the range directly into our
+                        // data buffer; nothing to fold.
+                    }
+                }
+                recv_seg_done[seg.step as usize] += 1;
+                next_recv += 1;
+                continue;
+            }
+            match w.poll_arrival()? {
+                Some(t) => {
+                    if t < expected || t >= ctx.in_base + recv_total as u64 {
+                        return Err(RingError(format!("rank {}: arrival tag {} outside [{}, {})", cfg.rank, t, expected, ctx.in_base + recv_total as u64)));
+                    }
+                    pending.insert(t);
+                }
+                None => break,
+            }
+        }
+
+        // Sends, gated per segment: data dependency first, slot backpressure
+        // second, req-object cap last.
+        while next_send < send_total {
+            let seg = my[next_send];
+            let dep_ok = seg.step == 0
+                || recv_seg_done[(seg.step - 1) as usize] > seg.seg_idx;
+            if !dep_ok {
+                break;
+            }
+            let tag = ctx.out_base + next_send as u64;
+            if seg.phase == crate::schedule::Phase::ReduceScatter {
+                let rs_idx = ctx.rs_base + my_rs[next_send];
+                if rs_idx >= cfg.slots as u64
+                    && w.ack_value() < rs_idx + 1 - cfg.slots as u64
+                {
+                    // ack < rs_idx - slots + 1: the slot this post would
+                    // reuse (rs_idx % slots, last written at rs_idx -
+                    // slots) is not yet reported consumed.
+                    break;
+                }
+            }
+            if w.outstanding() >= MAX_OUTSTANDING {
+                break;
+            }
+            let dest = match seg.phase {
+                crate::schedule::Phase::ReduceScatter => {
+                    let rs_idx = ctx.rs_base + my_rs[next_send];
+                    SegmentDest::StageSlot((rs_idx % cfg.slots as u64) as usize)
+                }
+                crate::schedule::Phase::AllGather => SegmentDest::DataAt(seg.elo),
+            };
+            w.post_segment(seg.elo, seg.ehi, dest, tag)?;
+            next_send += 1;
+        }
+
+        // Completions + the deferred ack flush (post_ack no-ops when the
+        // value is unchanged; retries when the ack pool frees up).
+        w.post_ack(rs_consumed)?;
+        let mut drained = true;
+        while drained {
+            drained = w.poll_completion()?;
+        }
+
+        spins += 1;
+        if spins & 0xFFF == 0 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+
+    ctx.out_base += send_total as u64;
+    ctx.in_base += recv_total as u64;
+    ctx.rs_base += my_rs[send_total];
+    ctx.ack_base = rs_consumed;
+    Ok(RingStats { segments_sent: send_total, segments_recv: recv_total, spins })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_one_is_identity_no_wire_calls() {
+        // Exercises the early return without a wire: 0 steps, no posts.
+        let cfg = RingConfig { rank: 0, world: 1, elems: 4, seg_elems: 2, slots: 2 };
+        let mut ctx = RingCtx::default();
+        let mut w = crate::mem::MemWorld::new(1, 4, 2, 2).wire(0);
+        let stats = run_allreduce(&mut w, &cfg, &mut ctx).unwrap();
+        assert_eq!(stats.segments_sent, 0);
+    }
+}
