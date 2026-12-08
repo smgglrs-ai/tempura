@@ -1,3 +1,123 @@
+**STATUS 2026-12-08c (TENSOR PARALLELISM PHASE — ROUND 21: GB10
+CLUSTER BRING-UP, branch `tp-cluster` off origin/main @ 0e21f02.
+THE HEADLINE IS A BLOCKER: origin/main does NOT build on aarch64 —
+the TP phase's Rust work waits on the aarch64-port merge. Everything
+NOT requiring the tempura engine on the GB10s landed: the fabric is
+mapped+measured, NIXL/UCX live on two nodes, and a binding-level
+two-node transfer gate over the fabric is GREEN.)**
+
+- **(0) THE BLOCKER (verify-first, per the coordination rule).** The
+  port session's branches (`aarch64-port` @ c604474,
+  `aarch64-gpu-perf` @ 38797bd) are NOT merged to origin/main.
+  `cargo build --workspace --exclude tempura-bench-gpu` on
+  gx10-9b99 (aarch64, RHEL 10.3, rustc 1.100.1 stable AND the repo's
+  pinned nightly-2026-04-03 — BOTH toolchains tried) fails in
+  tempura-kernels with **44-47 errors**, two classes:
+  (a) `f16` + `stdarch_neon_f16`/`stdarch_neon_dotprod`/
+  `stdarch_arm_hints` unstable (nightly too old; still unstable on
+  1.100.1) — ~21 errors in ggml/simd_llama_remaining.rs;
+  (b) real cfg-gating bugs — x86-only symbols
+  (`ggml_vec_dot_q{4,5,6}_k_q8_k`, `q4k_dot_q8_{avx2,vnni}`,
+  `q6k_dot_block_avx2`, `q2_lut_gemv_tiled_avx{2,512}`,
+  `weighted_add_f16`, `dot_f32_f16`, `ggml_gemm_q4_k_8x8_q8_k`)
+  referenced outside their `cfg(target_arch)` gates, plus
+  `is_x86_feature_detected!` used on aarch64 and a private
+  `as_array` — ~23 errors. This is exactly the port session's
+  territory; per the round-21 hard constraint the Rust battery,
+  the engine TEMPURA_NIXL_TESTS gates, and the engine-level
+  cross-node gate are DEFERRED until their merge. The CPU ARM
+  NEON/SVE state is therefore UNVERIFIED on main — nothing runs
+  until the port lands.
+- **(1) THE FABRIC (mapped + measured).** Full triangle: every node
+  pair directly connected by TWO 200 Gb/s mlx5_core ports
+  (ethtool Speed: 200000Mb/s, link up on all eight fabric ports).
+  9b99↔a772: **10.12.0.0/31** (enp1s0f0np0 ↔ enp1s0f1np1) and
+  **10.12.2.0/31** (enP2p1s0f0np0 ↔ enP2p1s0f1np1); 9b99↔d33b:
+  10.13.0.0/31 + 10.13.2.0/31; a772↔d33b: 10.23.0.0/31 +
+  10.23.2.0/31. Direct reachability ping-verified over the fabric
+  IPs (rtt 0.34-0.75 ms). iperf3 9b99→a772 over 10.12.0.x:
+  **98.5 Gb/s** 4-stream / **44.8 Gb/s** single-stream TCP; link 2
+  (10.12.2.x) 97.0 Gb/s 4-stream — the TP ring's per-hop budget.
+  Note: RHEL firewalld is active but the fabric ports pass TCP;
+  `rp_filter` strict-mode DIAGs appear in UCX logs but do not
+  block directly-connected p2p traffic.
+- **(2) NIXL 1.5.2 + UCX 1.23.0 ON AARCH64 (both 9b99 and a772,
+  no-root, prefixes ~/.local/{ucx123,nixl152}).** UCX 1.23.0 from
+  the release tarball: `./configure --prefix=... --enable-mt
+  --without-cuda --without-verbs` (GB10 UNIFIED MEMORY means
+  device memory IS host memory — no UCX-CUDA needed for the DRAM
+  stack; the aarch64 assembly built clean). NIXL v1.5.2 (e72c52c7)
+  via meson (pip --user meson 1.12.1 + ninja): the python-off patch
+  needed its aarch64-era form — `if get_option('build_tests') or
+  get_option('build_examples')` around `subdir('python')` in
+  src/bindings/meson.build (the bare `build_tests` variable does
+  NOT exist in that scope; pybind11 absent on both boxes). To skip
+  the CUDA/nvcc machinery (meson hardcodes a /usr/local/cuda
+  fallback): `CUDA_HOME=/nonexistent` — builds the pure-DRAM stack
+  with a warning. meson confirmed ucx 1.23.0 +
+  `ucp_dt_local_sgl_t` YES (the SGL API present, same as the
+  fishtank sgl stack). Plugins installed: UCX + POSIX.
+  **GB10-SPECIFIC GOTCHA (load-bearing):** nixl 1.5.2's UCX plugin
+  REJECTS any explicit `UCX_TLS` that lacks `cuda_copy` when GPUs
+  are visible ("NVIDIA GPU(s) are present, but this setting does
+  not enable CUDA memory support") — on GB10 the GPU is ALWAYS
+  visible, so the fishtank recipe's `UCX_TLS=tcp,self,sm` FAILS
+  backend creation. The working recipe: pin `UCX_NET_DEVICES=
+  <fabric-if>` ONLY and leave `UCX_TLS` unset (UCX's default
+  selection = tcp + cma + self, verified in the worker cfg).
+- **(3) THE VENDORED BINDING ON AARCH64.** `vendor/nixl-sys`
+  builds standalone on 9b99/a772 (bindgen + clang 22,
+  LIBCLANG_PATH=/usr/lib64/llvm22/lib64, NIXL_PREFIX=~/.local/
+  nixl152) — 15 s clean builds on both. A minimal agent
+  smoke (Agent::new → get_plugin_params("UCX") → create_backend →
+  get_local_md) runs 3/3 deterministic: plugins [POSIX, UCX],
+  backend OK, local md 459 bytes (302 with UCX_NET_DEVICES pinned).
+- **(4) THE TWO-NODE FABRIC GATE (GREEN, binding-level —
+  scripts/tp-fabric-smoke/).** The engine gate is blocked by (0),
+  so the round's cross-node gate runs against the vendored binding
+  directly: `scripts/tp-fabric-smoke/run.sh <peer> <my-if>
+  <peer-if>` — receiver on a772 (UCX pinned to enp1s0f1np1 =
+  10.12.0.1), sender on 9b99 (pinned to enp1s0f0np0 = 10.12.0.0),
+  ONE 16 MiB patterned WRITE over the fabric + the transfer
+  notification + byte-exact verification at the receiver.
+  **TP-FABRIC-SMOKE PASS** (run three times, twice via the
+  committed script): notification "FAB_DONE" delivered, receiver
+  pattern-verified every byte (`RECV_VERIFY_OK
+  checksum=11912985070286571447`, identical across runs). Single
+  16 MiB put: 0.45-0.81 GB/s — the number includes per-run UCX
+  connection setup and is NOT the pipelined ceiling (iperf says
+  ~12 GB/s TCP; the engine's pipelined stream path is the real
+  throughput gate — round 22, after the port merge).
+- **(5) ENVIRONMENT FACTS (for future rounds).** GB10s: 20 cores,
+  122 GB unified, sm_121 (compute_cap 12.1), driver 620.70.10,
+  CUDA 13.5 WITH nvcc (off PATH — the cutile/oxide GPU arm is
+  buildable in principle once the port lands; NOT attempted this
+  round), clang 22 + libclang, gcc 14.4, iperf3 + ethtool present,
+  meson/ninja via pip --user. NO github ssh from the boxes —
+  sync via git bundles (~/git-bundles, scp over the mgmt LAN;
+  workflow: laptop commits → push origin/tp-cluster → bundle →
+  `git fetch bundle && reset --hard FETCH_HEAD` on the nodes).
+  HOME on 9b99 is 99% full (488 GB huggingface cache, not ours —
+  do not touch; 15 GB free is enough for CPU-feature builds).
+  Models already on 9b99: ~/.cache/tempura/models/ has
+  Llama-3.2-1B-Instruct-Q4_K_M (the tiny-model gate candidate),
+  Llama-3.1-8B, Qwen3-32B, Bonsai-27B and more — NO downloads
+  needed. d33b untouched (vLLM engine resident, read-only checks
+  only). The old ~/Code/github.com/smgglrs-ai/tempura clone on
+  9b99 (main @ 8cff5b6, DIRTY) belongs to other work — the TP
+  round uses the separate tempura-tp clone.
+- **(6) NEXT (round 22 preconditions).** (a) The aarch64-port
+  merge to main — then re-run this round's step 1 (engine battery
+  on 9b99) and the REAL gates: TEMPURA_NIXL_TESTS engine tests
+  (same-process), then the engine-level cross-node gate (the
+  pd-crosshost-equivalence generalization over the fabric IPs with
+  UCX_NET_DEVICES pinning, tiny-model tokens [178, 244, 27, 27,
+  93]). (b) The ring collective design (round 22 proper) rides
+  the 10.12.0.x + 10.12.2.x pair as two links — bonding/UCX
+  multi-rail is open work. (c) The GPU arm (cutile/oxide on
+  sm_121) needs the port session's aarch64-gpu-perf branch —
+  coordinate before any GB10 GPU build.
+
 **STATUS 2026-12-08b (branch `mlasite`: THE MLA DECODE-GRAPH
 LaunchSite HAZARD — DIAGNOSED LATENT, SITED GEMVs PORTED, tok/s
 UNCHANGED (the honest outcome). The qwen4-graph round flagged the
