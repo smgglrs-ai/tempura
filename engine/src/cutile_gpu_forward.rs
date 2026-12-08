@@ -28482,7 +28482,10 @@ impl CutileGpuModel {
                 cells_host_stage.clear();
                 cells_host_stage.resize(n_cells_fixed, -1);
                 for i in 0..n_tail {
-                    cells_host_stage[i] = (rank - n_tail + 1 + i) as i32;
+                    // rank+1-n_tail >= 0 always (n_tail = (rank+1) % kpool);
+                    // written this way because `rank - n_tail` underflows
+                    // usize in debug builds on this arm (n_tail == rank+1)
+                    cells_host_stage[i] = (rank + 1 - n_tail + i) as i32;
                 }
                 unsafe {
                     cuda_core::memcpy_htod_async::<i32>(
