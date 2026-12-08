@@ -52,6 +52,7 @@ impl<T: Copy + Send + Sync + std::fmt::Debug> NixlDescriptor for Dram<T> {
     }
 }
 
+#[derive(Clone)]
 struct Remote {
     name: String,
     data_addr: u64,
@@ -104,7 +105,11 @@ impl NixlWire {
             .create_backend("UCX", &params)
             .map_err(|e| RingError(format!("ucx backend: {e:?}")))?;
 
-        fn reg<T: Copy>(agent: &Agent, name: &str, d: &mut Dram<T>) -> Result<(), RingError> {
+        fn reg<T: Copy + Send + Sync + std::fmt::Debug>(
+            agent: &Agent,
+            name: &str,
+            d: &mut Dram<T>,
+        ) -> Result<(), RingError> {
             let h = agent
                 .register_memory(&*d, None)
                 .map_err(|e| RingError(format!("register {name}: {e:?}")))?;
@@ -153,7 +158,7 @@ impl NixlWire {
         let succ_e = &entries[successor(cfg.rank, cfg.world) as usize];
         let pred_e = &entries[predecessor(cfg.rank, cfg.world) as usize];
         let succ = load(succ_e)?;
-        let pred = if pred_e.rank == succ_e.rank { succ } else { load(pred_e)? };
+        let pred = if pred_e.rank == succ_e.rank { succ.clone() } else { load(pred_e)? };
 
         Ok(NixlWire {
             agent,
