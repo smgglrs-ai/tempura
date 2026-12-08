@@ -108,7 +108,8 @@ green; the ppl class honestly shifts to 1.0213x (from 1.0145-1.018)
   carry/flush continuity ladders); the full qwen4 battery 24/24
   (engine --features cutile,oxide-gemv --release; the
   grouped-prefill arm test now force-disables the full arm — it takes
-  eligible layers first). PPL: the 32-chunk single-process GPU arm
+  eligible layers first); the FULL engine cutile suite 350/350 SERIAL
+  (see (3b)); kernels cutile_ suites 58/58. PPL: the 32-chunk single-process GPU arm
   OOMs at chunk ~21 (deepen_pool, the KNOWN per-process VRAM
   retention issue — this round's extra buffers tip it; the standing
   4x8-chunk TEMPURA_PPL_OFFSET pattern is the workaround): 4x8-chunk
@@ -119,6 +120,19 @@ green; the ppl class honestly shifts to 1.0213x (from 1.0145-1.018)
   class; single-process 32-chunk runs of the stage-1+2 and final
   trees measured 6.1584 / 6.1600 — the class is reproducible, not
   noise).
+- **(3b) THE TEST-SUITE FINDING (pre-existing, measured)**: the
+  PARALLEL engine GPU suite is FLAKY AT MAIN — 0e21f02 measured 2/3
+  green, 1/3 FAILED (one test, the same capture/alloc race class) in
+  a clean control worktree; this round's arms widen the window (more
+  warm-up GPU work per test). The race: `q4_capture_active()` is
+  PROCESS-GLOBAL, so any eager forward's cell/pad miss during another
+  test's capture hit the fail-fast asserts (or worse, error 700 from
+  the underlying concurrency). FIXED HERE: `mla_take_buf` and
+  `q4_pad_operand` take the CAPTURE-LEGAL raw-alloc path (the
+  CutileQwen4::take_buf pattern: plain cuMemAlloc + zero-fill) instead
+  of asserting. SERIAL (`--test-threads=1`) is the reliable GPU-suite
+  invocation: 350/350 x3 green on the final tree. Recorded open: the
+  per-model capture flag (the global is the root design flaw).
 - **(4) OPEN (recorded)**: (a) stage-5 FULL residency — res_hc
   device-resident through the layer loop (kills the remaining
   ~0.5s/523-tok of mixer crossings + the QSA/GDN upload traffic; the
