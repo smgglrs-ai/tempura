@@ -1,3 +1,29 @@
+**STATUS 2026-12-08f-close (MERGE AGENT: tp-wire MERGED at 2b80653.
+Branch origin/tp-wire (19 commits, tip e017edd) was a clean descendant
+of main @ 8b71f7a; by merge time main had advanced to ddd34cf (the
+guidellm + mainfix landings) — re-merged --no-ff onto ddd34cf, the ONLY
+conflict the duplicate 2026-12-08e status letter (this entry relabeled
+08f; content untouched). Tree-diff vs origin/tp-wire verified: the
+tp-wire deltas are exactly the branch's (allreduce.rs, engine/src/tp.rs,
+tp-ring copy_in/copy_out + reorder-buffer growth, scripts/tp-wire/,
+AGENTS.md, status 08f) on top of main's ddd34cf content. THE MERGE'S
+OWN BATTERY on fishtank x86, run on the MERGED tree (2b80653): workspace
+test --exclude tempura-bench-gpu ALL GREEN 0 failures (engine 337/0 —
+includes mainfix's new qwen4 test; kernels 597/0 + 2 ignored; tp-ring
+12/0); kernels also green under --features oxide-gemv (652/0 + 5) and
+cuda,oxide-gemv (same) — the branch's recorded "601/0" is a
+feature-selection count difference, not a failure; engine nixl battery
+(nixl152+ucx123): engine-nixl 342/0 + all 7 --ignored passed,
+server-nixl 89/0; pd-quality gemma all-5-arms bit-exact nll 14548.260667
+bits 40cc6a215d8c1ec1 AND qwen3 8-chunk all-5-arms nll 6270.444003 bits
+40b87e71aa2b214d — both EXACTLY the standing anchors, zero regression.
+NOT re-run: the TP=2 pipeline gate itself (aarch64, ran on a772 at the
+branch tip — PASS, fingerprint bb6019c0b34ceae2); its x86 class is
+covered by the branch's in-process transport unit tests (in the green
+engine suite). Battery also run pre-rebase on the tp-wire tree itself
+with identical results (16-chunk qwen3 additionally bit-exact across
+arms, nll 13156.103714).)**
+
 **STATUS 2026-12-08e (branch `mainfix`: THE guidellm MERGE BLOCKER FIXED
 + the merge landed. Root cause of `test_qwen4_decode_graph_matches_eager`
 failing on main since the qwen4-prefill merge (2403e43): commit 8c31081's
