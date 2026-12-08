@@ -2289,10 +2289,6 @@ impl GpuKvPagePool {
         self.v_pools_e4m3.clone()
     }
 
-    pub fn total_pages(&self) -> usize {
-        self.alloc.total_pages()
-    }
-
     /// Allocate a contiguous run of `pages` pages and build its attention
     /// inputs.  `head_dim` must divide `kv_dim` (the rank-2 view rows are
     /// `token * n_kv_heads + kv_head`).
