@@ -1,3 +1,137 @@
+**STATUS 2026-12-08c (branch `qwen4-prefill`: QWEN4 PREFILL RESIDENT —
+the two recorded un-reached items CLOSED. Four staged device arms
+(GDN sublayer, QSA attention, HC mixers, the complete MoE sublayer)
+take the m>1 forward from host-bridge-bound to device-bound: real
+523-token prefill 14.0s -> 2.6s (5.4x), bench pp128 88.9 -> 317 /
+pp512 129.4 -> 601 tok/s. Decode untouched (the m=1 graph). All gates
+green; the ppl class honestly shifts to 1.0213x (from 1.0145-1.018)
+— the GPU-recurrent-vs-CPU-chunked prefill recurrence class.**
+
+- **(0) THE MEASUREMENT BASELINE IS NOW CALIBRATED (a tool finding that
+  reframes every recorded qwen4 pp number)**: `tools/bench`'s synthetic
+  prompt (`chars = tokens/0.75`) under-tokenizes ~4x on the qwen4 BPE
+  — a "pp512" request is a ~130-token prefill, a "pp128" ~30 tokens.
+  The recorded tables (pp128 88.2 / pp512 121.6 in the graph round)
+  are internally consistent but the ABSOLUTE tok/s are ~2-4x inflated
+  vs real prompts. This round reports BOTH: bench units (comparable
+  with history) and calibrated real tok/s (a 523-token prompt timed
+  directly, /tokenize-verified). TEMPURA_Q4_PP_PROF=1 (new, this
+  round) is the stage-attribution ladder that found it: one stderr
+  line per forward (embed/ple/hc_mix/hc_comb/qsa_attn/gdn_rec/moe/
+  bridge micros).
+- **(1) WHAT LANDED (four bisected arms, all in
+  `forward_qwen4_exec`'s m>1 path; each has a tiny-config
+  engine test asserting the arm RAN + on-vs-off logits <= 1e-3)**:
+  - **stage r1 — the GDN sublayer on device** (`q4_gdn_prefill_gpu`):
+    the m=1 decode chain's kernels are m-generic by construction
+    (every grid scales with m — gates/conv/hist ping-pong/post-conv/
+    recurrent/norm_z_sig), so the whole sublayer runs on device at
+    m>1 with the projections through the bridge's EXACT m>1 GEMM
+    dispatch (`q4_gemm_rows_d2d`: same kernels, activations never
+    crossing). The per-session device GDN state (`Qwen4SessionGdn`)
+    owns the recurrence — the stale-flag DIRECTION flips for device
+    prefill (`q4_gdn_dev_stale = !ran`: the next host-bridged forward
+    flushes device->CPU first, the resident decode uses it directly);
+    fresh-session conv history (lazily empty on CPU) zero-fills on
+    sync and grows on flush (`ensure_conv_state_len`). All-or-nothing
+    per forward (`q4_gdn_prefill_ok` pre-validates EVERY layer's
+    weights — a mid-forward host fallback would read a CPU state
+    earlier device layers left behind). NUMERICS: the recurrence is
+    the RECURRENT form where the CPU prefill used forward_chunk —
+    measured 4.8e-7 logits on the tiny config (the delta rule is
+    contractive; the recorded chunked-vs-recurrent 1.4e-4 per-element
+    class does not accumulate). TEMPURA_NO_Q4_GDN_PREFILL=1 bisects.
+  - **stage r2 — the QSA attention loop on device**
+    (`q4_qsa_prefill_gpu`): the per-token chain (batched pool scores
+    -> the exact top-k oracle PTX -> split gather attention -> sigmoid
+    gate) reusing the decode kernels PER TOKEN over offset views of
+    one [m, ...] upload set — no new kernels. The session k/v/pooled
+    pools delta-upload from the host-authoritative state (the decode
+    sync discipline). The n_visible==0 tokens (the session's first
+    kpool-1) take the tail-only host-built selection (the topk kernel
+    requires n_visible >= 1). Per-LAYER fallback is safe (mirrors
+    only). NUMERICS: the scores kernel is the f32-sum-order class —
+    a near-tie pool swap is possible (the same class the device
+    decode selection ships); measured 3.0e-7 on-vs-off.
+    TEMPURA_NO_Q4_QSA_PREFILL=1 bisects.
+  - **stage r3 — the HC mixers on device** (`q4_hc_mix_prefill_gpu`):
+    hc_norm/q4_hc_mix (m-generic) + the NEW `q4_hc_split_silu` kernel
+    (the m>1 merged down_inject split the m=1 `q4_hc_lo_silu` could
+    not express: C=4 column-slice tiles, one launch per slice,
+    branchless silu select — C must divide n_lo/lr/hc) + both mixer
+    GEMMs d2d (`q4_gemm_dev_d2d`, the device-input twin of the rows
+    helper; device-pads non-pow2 k via `pad_rows_dev` — the
+    shared-expert down at s_inter 1280 needs it). The hc wrappers no
+    longer reshape their inputs (capacity-larger pooled GEMM outputs
+    are read by flat block index — the packed-rows rule).
+    TEMPURA_NO_Q4_HC_PREFILL=1 bisects; measured 6.9e-7.
+  - **stage r4 — the COMPLETE MoE sublayer on device (the recorded
+    item (d), closed)**: the audit found the m>1 token combine was
+    ALREADY device-side (`cutile_moe_token_combine`, the 12-05d
+    round) — what remained host was the input crossing (17MB
+    zero-padded xin staging per layer), the router bridge and the
+    sigmoid-gated shared expert. `q4_moe_prefill_full_gpu` lands all
+    of it: ONE input upload + a device row-pad staging, the grouped
+    routed path unchanged, the shared expert chain d2d (gate/up GEMMs
+    + cutile SiLU + down GEMM + `q4_shared_add` folding shared into
+    routed — one [m,h] download per layer). The router GEMM + the
+    EXACT host routing stay on the caller (identical routing
+    decisions). Falls back to the grouped-bridge arm
+    (TEMPURA_NO_Q4_MOE_PF_FULL=1). Measured 3.0e-7 vs the grouped arm.
+    HONEST PERF: ~neutral end-to-end (moe_host 1154 -> 1019ms at
+    m=523) — the remaining MoE time is GPU COMPUTE in the grouped
+    GEMVs, not crossings; the item was about structure/correctness
+    and is now complete. NUM_SLOTS bumped to cover the PLE-round slot
+    constants (42/43 already exceeded the old bound — latent).
+- **(2) THE 35B TABLE** (fishtank, /data/qwen4/model.gguf, --device
+  cuda, tools/bench 3-run means; "real" = a /tokenize-calibrated
+  523-token prompt timed end-to-end):
+
+  |                     | main 0e21f02 | +GDN (r1) | +QSA (r2) | +HC (r3) | +MoE (r4) |       |
+  |---------------------|--------------|-----------|-----------|----------|-----------|-------|
+  | pp128 (bench)       | 88.9         | 222.8     | 223.2     | 318.7    | 317.1     | 3.6x  |
+  | pp512 (bench)       | 129.4        | 354.7     | 369.4     | 621.9    | 600.9     | 4.6x  |
+  | real 523-tok prompt | 14.0s (37/s) | 6.8s (77/s)| 4.1s (129/s)| 2.6s (201/s)| 2.7s (195/s)| 5.3x |
+  | tg64 raw (incl pp)  | —            | —         | —         | —        | ~68 tok/s | unchanged |
+
+  The stage attribution at m=523 (TEMPURA_Q4_PP_PROF, final tree):
+  gdn 7449 -> 427ms, qsa 3131 -> 751ms (attn loop 2958 -> 0 host),
+  hc_mix 1590 -> 264ms, moe 1154 -> 1019ms, bridge 1393 -> 182ms
+  (overlapped). Remaining walls: the MoE grouped-GEMV compute, the
+  QSA per-token launch storm (~6 launches x m x 10 layers), the
+  per-mixer upload/download of res_hc/mixed (the stage-5 full
+  residency follow-up). Decode untouched: the m=1 graph captures 1
+  segment, coherent greedy smoke byte-stable ("The capital of France
+  is" -> the Paris completion).
+- **(3) GATES**: 4 new tiny-config engine tests
+  (gdn/qsa/hc/moe-prefill arms: ran-assertions + on-vs-off <= 1e-3 +
+  carry/flush continuity ladders); the full qwen4 battery 24/24
+  (engine --features cutile,oxide-gemv --release; the
+  grouped-prefill arm test now force-disables the full arm — it takes
+  eligible layers first). PPL: the 32-chunk single-process GPU arm
+  OOMs at chunk ~21 (deepen_pool, the KNOWN per-process VRAM
+  retention issue — this round's extra buffers tip it; the standing
+  4x8-chunk TEMPURA_PPL_OFFSET pattern is the workaround): 4x8-chunk
+  total nll 14830.99/8160 = ppl **6.1566** (0 NaN all arms,
+  bisect-env clean) vs the same-build llama/cpu 6.0318 = **1.0207x,
+  PASS at the 1.10 gate** — honestly ABOVE the standing 1.0145-1.018
+  class (the r1 recurrence-form prefill + the r2 scores sum-order
+  class; single-process 32-chunk runs of the stage-1+2 and final
+  trees measured 6.1584 / 6.1600 — the class is reproducible, not
+  noise).
+- **(4) OPEN (recorded)**: (a) stage-5 FULL residency — res_hc
+  device-resident through the layer loop (kills the remaining
+  ~0.5s/523-tok of mixer crossings + the QSA/GDN upload traffic; the
+  forward_qwen4_res template at m>1); (b) the ppl-gate VRAM
+  retention (the 4x8 pattern should be folded into ppl-gate.sh as a
+  mode); (c) the bench tool's prompt calibration (report real token
+  counts — every recorded qwen4 pp number is in inflated "bench
+  units"); (d) the QSA per-token launch storm -> batched kernels (the
+  m-batched topk/scores/gather); (e) the ppl class shift deserves a
+  llama-side re-baseline (the reference llama checkout a4e5552 vs the
+  current tree).
+
+
 **STATUS 2026-12-08b (branch `mlasite`: THE MLA DECODE-GRAPH
 LaunchSite HAZARD — DIAGNOSED LATENT, SITED GEMVs PORTED, tok/s
 UNCHANGED (the honest outcome). The qwen4-graph round flagged the

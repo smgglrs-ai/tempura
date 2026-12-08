@@ -736,6 +736,32 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       coherent greedy server smoke. v1 single-session eager (no batch/
       graphs); stage-2 device-residual + QSA/HC/PLE kernels + decode
       perf (~2 tok/s) recorded as follow-ups (docs/status 2026-12-04e)
+- 2026-12-08c (branch qwen4-prefill): **PREFILL RESIDENT — the two
+    recorded un-reached items CLOSED** (the m>1 MoE device story +
+    resident prefill): four bisected m>1 device arms in
+    forward_qwen4_exec — the GDN sublayer (q4_gdn_prefill_gpu: the
+    m-generic decode kernels at m>1, per-session device state, the
+    stale-flag direction flip), the QSA attention loop
+    (q4_qsa_prefill_gpu: per-token scores/topk/gather over one upload
+    set, session-pool delta uploads), the HC mixers
+    (q4_hc_mix_prefill_gpu + the q4_hc_split_silu m>1 split kernel +
+    q4_gemm_dev_d2d), and the COMPLETE MoE sublayer
+    (q4_moe_prefill_full_gpu: one input crossing, device row-pad
+    staging, shared expert d2d + shared_add fold — item (d); the m>1
+    token combine itself was already device-side since 12-05d).
+    TEMPURA_NO_Q4_{GDN,QSA,HC,MOE_PF_FULL}_PREFILL=1 bisect each;
+    TEMPURA_Q4_PP_PROF=1 is the stage ladder. MEASURED on the 35B:
+    bench pp128 88.9 -> 317 / pp512 129.4 -> 601 tok/s; REAL
+    (/tokenize-calibrated — the bench prompt under-tokenizes ~4x,
+    every recorded qwen4 pp number is in inflated "bench units")
+    523-token prefill 14.0 -> 2.6s. Decode (the m=1 graph) untouched.
+    Gates: 4 new arm tests + the qwen4 battery 24/24; ppl 4x8-chunk
+    6.1566 = 1.0207x llama (PASS 1.10; honestly above the 1.0145-1.018
+    class — the recurrence-form prefill class; the 32-chunk
+    single-process arm OOMs at chunk ~21, the known VRAM retention
+    issue). Open: stage-5 full residency (res_hc on device), the
+    batched QSA kernels, ppl-gate VRAM mode. See docs/status
+    2026-12-08c.
 - 2026-12-05 (branch qwen4-gpu2, stage-2 round 1): the bridge
   slot-drain fix (capacity-aware reuse + dtype-filtered drain + the
   preallocated SLOT_Q4_BRIDGE; 98.7k -> 941 synced allocs per 2-chunk
