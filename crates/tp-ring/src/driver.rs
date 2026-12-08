@@ -23,6 +23,28 @@ fn no_batch() -> bool {
     NO_BATCH.load(Ordering::Relaxed)
 }
 
+/// Round 24: cap on segments per coalesced run. 0/absent = unlimited (the
+/// whole eligible run in ONE write — maximum per-post overhead
+/// amortization, minimum concurrency: ONE write in flight per direction,
+/// the measured single-stream class). A cap of K keeps multiple runs of a
+/// chunk in flight simultaneously — the bandwidth-delay-product lever
+/// (measured fabric RTT ~0.27 ms; the BDP at ~12 GB/s is ~3.4 MB, so runs
+/// should total about that much before the first ack round-trip).
+fn batch_segs() -> usize {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    static CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static INIT: AtomicBool = AtomicBool::new(false);
+    if !INIT.load(Ordering::Relaxed) {
+        let v = std::env::var("TEMPURA_RING_BATCH_SEGS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        CAP.store(if v == 0 { usize::MAX } else { v }, Ordering::Relaxed);
+        INIT.store(true, Ordering::Relaxed);
+    }
+    CAP.load(Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RingError(pub String);
 
@@ -315,6 +337,15 @@ pub fn run_allreduce(
                 let seg = my[run_end];
                 if run_end > next_send && (no_batch || seg.step != first.step) {
                     break;
+                }
+                {
+                    // Concurrency cap: keep multiple runs of one chunk in
+                    // flight instead of one giant write (the single-stream
+                    // fix — see batch_segs()). usize::MAX = unlimited.
+                    let cap = batch_segs();
+                    if cap != usize::MAX && run_end >= next_send + cap {
+                        break;
+                    }
                 }
                 if !dep_ok(run_end) {
                     break;

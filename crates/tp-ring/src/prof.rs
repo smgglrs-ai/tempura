@@ -24,7 +24,11 @@ pub const COLLECTIVE_WALL: usize = 6;
 pub const COPY_IN: usize = 7;
 pub const COPY_OUT: usize = 8;
 pub const REDUCE_FOLD: usize = 9;
-pub const N_KINDS: usize = 10;
+/// High-water mark of concurrent in-flight DATA posts (max, not sum).
+pub const MAX_INFLIGHT_POSTS: usize = 10;
+/// High-water mark of in-flight DATA bytes.
+pub const MAX_INFLIGHT_BYTES: usize = 11;
+pub const N_KINDS: usize = 12;
 
 const NAMES: [&str; N_KINDS] = [
     "xfer_create",
@@ -37,6 +41,8 @@ const NAMES: [&str; N_KINDS] = [
     "copy_in",
     "copy_out",
     "reduce_fold",
+    "max_inflight_posts",
+    "max_inflight_bytes",
 ];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -57,6 +63,14 @@ pub fn enabled() -> bool {
 
 pub fn add(kind: usize, ns: u64) {
     NS[kind].fetch_add(ns, Ordering::Relaxed);
+    COUNT[kind].fetch_add(1, Ordering::Relaxed);
+}
+
+/// High-water mark: keep the maximum (reported as total_ms = the max value
+/// in MILLISECONDS-scale-free units — read total_ms/1e3 as the raw count
+/// for these kinds; the dump labels them via NAMES).
+pub fn max(kind: usize, val: u64) {
+    NS[kind].fetch_max(val, Ordering::Relaxed);
     COUNT[kind].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -124,12 +138,19 @@ pub fn dump(tag: &str) {
             continue;
         }
         let ns = NS[k].load(Ordering::Relaxed);
-        eprintln!(
-            "TP_RING_PROF {tag} kind={} calls={} total_ms={:.3} mean_us={:.2}",
-            NAMES[k],
-            c,
-            ns as f64 / 1e6,
-            ns as f64 / c as f64 / 1e3,
-        );
+        if k == MAX_INFLIGHT_POSTS || k == MAX_INFLIGHT_BYTES {
+            eprintln!(
+                "TP_RING_PROF {tag} kind={} samples={} max={}",
+                NAMES[k], c, ns
+            );
+        } else {
+            eprintln!(
+                "TP_RING_PROF {tag} kind={} calls={} total_ms={:.3} mean_us={:.2}",
+                NAMES[k],
+                c,
+                ns as f64 / 1e6,
+                ns as f64 / c as f64 / 1e3,
+            );
+        }
     }
 }

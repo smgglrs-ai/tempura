@@ -86,6 +86,10 @@ pub struct NixlWire {
     /// Parallel to `data_reqs`: the tag of each in-flight data write (the
     /// prof timeline keys completion events to tags).
     data_tags: VecDeque<u64>,
+    /// Parallel to `data_reqs`: byte size, for the in-flight high-water
+    /// marks (the round-24 concurrency measurement).
+    data_sizes: VecDeque<usize>,
+    inflight_bytes: usize,
     notifs: NotificationMap,
     arrivals: VecDeque<u64>,
 }
@@ -202,9 +206,22 @@ impl NixlWire {
             pred,
             data_reqs: VecDeque::new(),
             data_tags: VecDeque::new(),
+            data_sizes: VecDeque::new(),
+            inflight_bytes: 0,
             notifs: NotificationMap::new().map_err(|e| RingError(format!("notif map: {e:?}")))?,
             arrivals: VecDeque::new(),
         })
+    }
+
+    /// Track an in-flight data write + the concurrency high-water marks
+    /// (round 24's single-stream-hypothesis measurement).
+    fn push_data_req(&mut self, req: XferRequest, tag: u64, bytes: usize) {
+        self.data_reqs.push_back(req);
+        self.data_tags.push_back(tag);
+        self.data_sizes.push_back(bytes);
+        self.inflight_bytes += bytes;
+        crate::prof::max(crate::prof::MAX_INFLIGHT_POSTS, self.data_reqs.len() as u64);
+        crate::prof::max(crate::prof::MAX_INFLIGHT_BYTES, self.inflight_bytes as u64);
     }
 
     fn dlist(addr: u64, len: usize) -> Result<XferDescList<'static>, RingError> {
@@ -271,8 +288,7 @@ impl RingWire for NixlWire {
             .map_err(|e| RingError(format!("rank {}: post xfer: {e:?}", self.rank)))?;
         drop(_g_post);
         prof::tag_posted(tag);
-        self.data_reqs.push_back(req);
-        self.data_tags.push_back(tag);
+        self.push_data_req(req, tag, len_bytes);
         Ok(())
     }
 
@@ -354,8 +370,7 @@ impl RingWire for NixlWire {
             .map_err(|e| RingError(format!("rank {}: post xfer: {e:?}", self.rank)))?;
         drop(_g_post);
         prof::tag_posted(first_tag);
-        self.data_reqs.push_back(req);
-        self.data_tags.push_back(first_tag);
+        self.push_data_req(req, first_tag, len_bytes);
         Ok(())
     }
 
@@ -422,6 +437,9 @@ impl RingWire for NixlWire {
             if st == XferStatus::Success {
                 self.data_reqs.remove(i);
                 prof::tag_completed(self.data_tags.remove(i).unwrap_or(u64::MAX));
+                if let Some(b) = self.data_sizes.remove(i) {
+                    self.inflight_bytes = self.inflight_bytes.saturating_sub(b);
+                }
                 drained = true;
             } else {
                 i += 1;
