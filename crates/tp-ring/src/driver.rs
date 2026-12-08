@@ -3,8 +3,6 @@
 //! (data-dependency gating, slot backpressure, arrival reordering) live
 //! here so every transport inherits them.
 
-use std::collections::BTreeSet;
-
 use crate::schedule::{send_schedule, RingConfig};
 
 /// Cap on in-flight DATA posts (req-object hygiene, not correctness — the
@@ -90,6 +88,12 @@ pub struct RingCtx {
     pub in_base: u64,
     pub rs_base: u64,
     pub ack_base: u64,
+    /// Arrival reorder buffer, PERSISTENT across collectives: UCX may
+    /// deliver a future iteration's notification before the current one
+    /// (bench iterations have no barrier), so a tag beyond this
+    /// collective's range must be buffered for the next call, not
+    /// rejected.
+    pub pending: std::collections::BTreeSet<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,7 +143,7 @@ pub fn run_allreduce(
     let my_rs = rs_prefix(&my);
     let recv_rs = rs_prefix(&recv);
     let mut recv_seg_done = vec![0u32; steps];
-    let mut pending: BTreeSet<u64> = BTreeSet::new();
+    let mut pending = std::mem::take(&mut ctx.pending);
     let mut next_send = 0usize;
     let mut next_recv = 0usize;
     let mut rs_consumed = ctx.ack_base;
@@ -192,8 +196,17 @@ pub fn run_allreduce(
             }
             match w.poll_arrival()? {
                 Some(t) => {
-                    if t < expected || t >= ctx.in_base + recv_total as u64 {
-                        return Err(RingError(format!("rank {}: arrival tag {} outside [{}, {})", cfg.rank, t, expected, ctx.in_base + recv_total as u64)));
+                    // A peer can run at most ~one step ahead (its sends
+                    // beyond step 0 gate on OUR next iteration's data), so
+                    // a future tag beyond this collective's window is a
+                    // protocol violation — but one full iteration of slack
+                    // is legal and must be buffered for the next call.
+                    let slack = ctx.in_base + 2 * recv_total as u64;
+                    if t < expected || t >= slack {
+                        return Err(RingError(format!(
+                            "rank {}: arrival tag {} outside [{}, {})",
+                            cfg.rank, t, expected, slack
+                        )));
                     }
                     pending.insert(t);
                 }
@@ -256,6 +269,7 @@ pub fn run_allreduce(
     ctx.in_base += recv_total as u64;
     ctx.rs_base += my_rs[send_total];
     ctx.ack_base = rs_consumed;
+    ctx.pending = pending;
     Ok(RingStats { segments_sent: send_total, segments_recv: recv_total, spins })
 }
 

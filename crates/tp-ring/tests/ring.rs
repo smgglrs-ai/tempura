@@ -232,6 +232,89 @@ fn mem_ring_bit_exact_n2_to_n4() {
 }
 
 #[test]
+fn mem_ring_survives_out_of_order_and_future_arrivals() {
+    // The fabric taught us (2026-12-08): UCX can deliver a FUTURE
+    // iteration's notification before the current one — the reorder
+    // buffer must persist across collectives and accept one iteration of
+    // slack. The plain MemWire is FIFO, so this wrapper swaps every
+    // adjacent arrival pair to force the class.
+    use tp_ring::driver::{RingError, SegmentDest};
+
+    struct ReorderWire {
+        inner: MemWire,
+        hold: Option<u64>,
+    }
+    impl tp_ring::driver::RingWire for ReorderWire {
+        fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
+            self.inner.post_segment(elo, ehi, dest, tag)
+        }
+        fn post_ack(&mut self, value: u64) -> Result<(), RingError> {
+            self.inner.post_ack(value)
+        }
+        fn ack_value(&self) -> u64 {
+            self.inner.ack_value()
+        }
+        fn poll_completion(&mut self) -> Result<bool, RingError> {
+            self.inner.poll_completion()
+        }
+        fn outstanding(&self) -> usize {
+            self.inner.outstanding()
+        }
+        fn poll_arrival(&mut self) -> Result<Option<u64>, RingError> {
+            if let Some(h) = self.hold.take() {
+                return Ok(Some(h));
+            }
+            match self.inner.poll_arrival()? {
+                Some(t1) => match self.inner.poll_arrival()? {
+                    Some(t2) => {
+                        self.hold = Some(t1);
+                        Ok(Some(t2))
+                    }
+                    None => Ok(Some(t1)),
+                },
+                None => Ok(None),
+            }
+        }
+        fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError> {
+            self.inner.reduce_stage_into_data(elo, ehi, slot)
+        }
+        fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError> {
+            self.inner.fill_input(f)
+        }
+        fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
+            self.inner.snapshot_data()
+        }
+    }
+
+    let (world, elems, seg, slots) = (2u32, 64usize, 8usize, 4usize);
+    let slot_elems = max_seg_elems(&cfg_for(world, elems, seg, slots));
+    let world_obj = MemWorld::new(world as usize, elems, slot_elems, slots);
+    let mut handles = Vec::new();
+    for r in 0..world {
+        let mut wire = ReorderWire { inner: world_obj.wire(r), hold: None };
+        let cfg = RingConfig { rank: r, world, elems, seg_elems: seg, slots };
+        handles.push(thread::spawn(move || {
+            let mut ctx = RingCtx::default();
+            for it in 0..3u64 {
+                wire.fill_input(&|rr, i| prng_f32(0x0D0D00 + it, rr, i)).unwrap();
+                run_allreduce(&mut wire, &cfg, &mut ctx).unwrap();
+            }
+            let inputs: Vec<Vec<f32>> = (0..world)
+                .map(|rr| (0..elems).map(|i| prng_f32(0x0D0D02, rr, i)).collect())
+                .collect();
+            let exp = ring_reference(&inputs)[r as usize].clone();
+            let got = wire.snapshot_data().unwrap();
+            for k in 0..exp.len() {
+                assert_eq!(got[k].to_bits(), exp[k].to_bits(), "reordered rank {} elem {}", r, k);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("rank thread panicked");
+    }
+}
+
+#[test]
 fn mem_ring_survives_sequential_collectives_on_one_wire() {
     // The bench shape: same wire + ctx across collectives; seq/ack continue
     // monotonically (a stale in-flight ack write must never deadlock or
