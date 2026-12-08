@@ -1573,6 +1573,38 @@ mod kani_proofs {
     // that computed offsets stay within the allocated buffer size.
 
     #[kani::proof]
+    fn reseed_prefix_elems_in_bounds() {
+        // Pure-integer model of KvCache::reseed_prefix: the shape guard
+        // (snapshot covers tokens*stride per layer) plus the capacity
+        // invariant (advance keeps seq_len <= max_seq_len) make every
+        // subsequent slice in-bounds.
+        let num_kv_heads: usize = kani::any();
+        let head_dim: usize = kani::any();
+        let max_seq_len: usize = kani::any();
+        let seq_len: usize = kani::any();
+        let tokens: usize = kani::any();
+        let snapshot_len: usize = kani::any();
+
+        kani::assume(num_kv_heads >= 1 && num_kv_heads <= 4);
+        kani::assume(head_dim >= 1 && head_dim <= 8);
+        kani::assume(max_seq_len >= 1 && max_seq_len <= 8);
+        kani::assume(tokens >= 1);
+        // The reseed only runs when the run has room to advance.
+        kani::assume(seq_len + tokens <= max_seq_len);
+        // The shape guard: every layer's snapshot covers the span.
+        kani::assume(snapshot_len >= tokens * num_kv_heads * head_dim);
+
+        let stride = num_kv_heads * head_dim;
+        let elems = tokens * stride;
+        // Guard implies the [..elems] slice is in-bounds...
+        assert!(elems <= snapshot_len);
+        // ...and append_kv's destination [seq_len*stride .. +elems]
+        // stays within the cache's layer size.
+        let layer_size = max_seq_len * stride;
+        assert!(seq_len * stride + elems <= layer_size);
+    }
+
+    #[kani::proof]
     fn append_kv_offsets_in_bounds() {
         let num_kv_heads: usize = kani::any();
         let head_dim: usize = kani::any();
