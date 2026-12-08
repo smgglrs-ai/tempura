@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use tp_ring::bootstrap;
-use tp_ring::driver::{run_allreduce, RingCtx};
+use tp_ring::driver::{run_allreduce, RingCtx, RingWire};
 use tp_ring::nixl::NixlWire;
 use tp_ring::reference::ring_reference;
 use tp_ring::schedule::{prng_f32, RingConfig};
@@ -99,7 +99,7 @@ fn main() {
     let mode = args
         .rest
         .iter()
-        .find(|s| s == "gate" || s == "bench")
+        .find(|s| s.as_str() == "gate" || s.as_str() == "bench")
         .unwrap_or_else(|| panic!("usage: tp-ring coord | tp-ring rank gate|bench --rank R --world N --coord host:port [opts]"))
         .clone();
     let coord = args
