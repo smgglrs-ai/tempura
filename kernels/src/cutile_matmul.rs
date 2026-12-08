@@ -161,6 +161,7 @@ impl CutileMatMul {
 
     /// Initialize with a specific CUDA device ordinal.
     pub fn with_device(ordinal: usize) -> Result<Self> {
+        enable_jit_disk_cache_once();
         let device = Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
         let stream = device
             .primary_context()
@@ -182,6 +183,29 @@ impl CutileMatMul {
 const BM: usize = 64;
 const BN: usize = 64;
 const BK: usize = 16;
+
+/// Enable cutile's persistent on-disk cubin cache (~/.cache/cutile/kernels,
+/// content-addressed over the serialized Tile IR + toolchain fingerprint)
+/// once per process, at the first cutile context creation. Off by default
+/// upstream; every store I/O failure is soft (counted, logged, compile
+/// proceeds), so this can never turn a working launch into a failing one.
+/// Makes RESTARTS skip the JIT compile storm entirely (the same cubins are
+/// served from disk). TEMPURA_NO_CUTILE_DISK_CACHE=1 bisects off.
+fn enable_jit_disk_cache_once() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        if std::env::var_os("TEMPURA_NO_CUTILE_DISK_CACHE").is_some() {
+            return;
+        }
+        match cutile::jit_cache::enable_default() {
+            Ok(()) => eprintln!("[cutile] JIT disk cache enabled (~/.cache/cutile/kernels)"),
+            Err(e) => eprintln!(
+                "[cutile] JIT disk cache unavailable ({e}); compiles stay in-process only"
+            ),
+        }
+    });
+}
+
 
 /// Round up to the next power-of-2 >= x. Required: cuTile JIT on sm_120
 /// rejects non-power-of-2 K const generics in MMA-accumulation loops.

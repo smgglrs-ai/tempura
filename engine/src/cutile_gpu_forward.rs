@@ -377,6 +377,15 @@ impl Drop for Qwen4DecodeGraph {
 unsafe impl Send for Qwen4DecodeGraph {}
 unsafe impl Sync for Qwen4DecodeGraph {}
 
+/// Output of one qwen4 m=1 step: the full logits row (sampled sessions,
+/// host sampling) or the on-device greedy-argmax token (pure-greedy
+/// sessions -- a 4-byte download instead of the full logits row; the
+/// argmax kernel's tie-breaking matches Rust `max_by` exactly).
+pub enum Q4StepOut {
+    Logits(Vec<f32>),
+    Token(u32),
+}
+
 /// Per-session qwen4 graph state (stored on the InferenceSession so
 /// multi-client serving keeps one graph per session and drops it with
 /// the session).
@@ -4013,6 +4022,121 @@ impl CutileGpuModel {
                 }
             }
             let _ = stream.synchronize();
+        }
+    }
+
+    /// Pre-compile every FAMILY-SPECIFIC cutile specialization by running
+    /// real dummy forwards on a throwaway session at weight-load time.
+    /// [`Self::warmup_gemms`] covers only the standard family's fixed
+    /// layer-0 shapes; qwen4 / hybrid / MLA / gemma-4 JIT-compile on first
+    /// use, which put ~44 s of cutile compilation on the FIRST REQUEST
+    /// (the recorded warmup_gemms gap). The dummy tokens are real token
+    /// ids (real embedding rows), so every kernel runs on sane values;
+    /// outputs are discarded. The forwards run through the SAME public
+    /// entry points the server uses, so the specialization set warmed is
+    /// exactly the set the first request needs:
+    /// - qwen4: one m>1 bridge prefill (tiled GEMMs are m-independent in
+    ///   their generics) + 5 m=1 steps (device-resident decode: the sited
+    ///   per-k_pad GEMVs, HC/QSA/GDN kernels, and the m=1 CUDA graph's
+    ///   3-step warm-up + capture).
+    /// - hybrid (Bonsai/qwen35): the GDN kernels key on
+    ///   m_pad = next_pow2(m), so every pow2 prefill bucket up to the
+    ///   512-token serving chunk compiles its own variants -- warm the
+    ///   whole ladder, then prefill + 5 decode steps (the hybrid decode
+    ///   graph's warm-up + capture).
+    /// - MLA / gemma-4: prefill + m=1 steps through [`Self::forward`]
+    ///   (the production dispatch, incl. the MLA decode graph).
+    /// TEMPURA_NO_JIT_WARMUP=1 (checked by the caller) bisects off.
+    pub fn warmup_family_forwards(
+        &self,
+        qw: &QuantizedWeights,
+        gpu_kv_cache: &mut CutileKvCache,
+    ) {
+        let t0 = std::time::Instant::now();
+        let cfg = &self.config;
+        let vocab_floor = (cfg.vocab_size.saturating_sub(2)).max(1) as u32;
+        let tokens = |m: usize| -> Vec<u32> {
+            (0..m).map(|i| ((i as u32 * 7 + 1) % vocab_floor) + 1).collect()
+        };
+        let mk_session = || InferenceSession::new(cfg, crate::TraceLevel::Off, 99);
+        let mut warmed_any = false;
+
+        if let Some(q4) = cfg.qwen4.as_ref() {
+            let mut sess = mk_session();
+            let m = 128.min(cfg.max_seq_len);
+            let _ = crate::qwen4::forward_qwen4_on_gpu(self, qw, cfg, q4, &mut sess, &tokens(m));
+            for i in 0..5u32 {
+                let _ = crate::qwen4::forward_qwen4_on_gpu(
+                    self,
+                    qw,
+                    cfg,
+                    q4,
+                    &mut sess,
+                    &[((i * 11 + 3) % vocab_floor) + 1],
+                );
+            }
+            warmed_any = true;
+        } else if cfg.layer_kinds.is_some()
+            && cfg.n_experts == 0
+            && cfg.hidden_act == crate::config::HiddenAct::SiluGate
+        {
+            // Hybrid: the GDN m_pad ladder (one specialization bucket per
+            // pow2 m) + the decode-graph warm-up/capture. The eligibility
+            // conditions mirror forward_hybrid's asserts so an unsupported
+            // hybrid keeps its first-request behavior instead of failing
+            // at load.
+            let mut m = 2usize;
+            while m <= 512.min(cfg.max_seq_len) {
+                let mut sess = mk_session();
+                let _ = self.forward_hybrid(0, &tokens(m), qw, &mut sess, gpu_kv_cache);
+                m *= 2;
+            }
+            let mut sess = mk_session();
+            let m = 4.min(cfg.max_seq_len);
+            let _ = self.forward_hybrid(0, &tokens(m), qw, &mut sess, gpu_kv_cache);
+            gpu_kv_cache.advance(m);
+            sess.position += m;
+            for i in 0..5u32 {
+                let _ = self.forward_hybrid(
+                    sess.position,
+                    &[((i * 11 + 3) % vocab_floor) + 1],
+                    qw,
+                    &mut sess,
+                    gpu_kv_cache,
+                );
+                gpu_kv_cache.advance(1);
+                sess.position += 1;
+            }
+            warmed_any = true;
+        } else if cfg.mla.is_some()
+            || (cfg.gemma4.is_some() && gpu_kv_cache.kv_f32() && self.h_pad == cfg.hidden_size)
+        {
+            // Self::forward is the production dispatch (gemma-4 / MLA arms,
+            // incl. the MLA m=1 decode graph's warm-up + capture).
+            let mut sess = mk_session();
+            let m = 128.min(cfg.max_seq_len);
+            let _ = self.forward(sess.position, &tokens(m), qw, gpu_kv_cache);
+            gpu_kv_cache.advance(m);
+            sess.position += m;
+            let steps = if cfg.mla.is_some() { 5 } else { 2 };
+            for i in 0..steps as u32 {
+                let _ = self.forward(
+                    sess.position,
+                    &[((i * 11 + 3) % vocab_floor) + 1],
+                    qw,
+                    gpu_kv_cache,
+                );
+                gpu_kv_cache.advance(1);
+                sess.position += 1;
+            }
+            warmed_any = true;
+        }
+
+        if warmed_any {
+            eprintln!(
+                "[cutile] family forward warm-up complete in {:.1}s",
+                t0.elapsed().as_secs_f32()
+            );
         }
     }
 
@@ -29902,7 +30026,8 @@ impl CutileGpuModel {
         q4x: &crate::config::Qwen4Extras,
         session: &mut InferenceSession,
         token_ids: &[u32],
-    ) -> Option<Vec<f32>> {
+        greedy: bool,
+    ) -> Option<Q4StepOut> {
         if token_ids.len() != 1 || !self.q4_graph_eligible() {
             return None;
         }
@@ -29986,15 +30111,17 @@ impl CutileGpuModel {
             // thread whose Allocation::drop binds the context from ITS
             // thread -- cuCtxSetCurrent during an active capture fails
             // (DriverError 1) and poisons the context's STICKY error
-            // state, killing every later launch. The 5ms quiesce sleep
-            // does not cover the qwen4 backlog (prefill + 3 resident
-            // steps); a real drain: sync (every retirement event
-            // completes) + a wait long enough for the thread to work
-            // through the queue, then sync again.
+            // state, killing every later launch. A PRECISE drain: sync
+            // (every retirement event completes) + quiesce the worker
+            // until every deferred cleanup has run (the local
+            // cuda-oxide patch's completion::quiesce -- typically a few
+            // ms post-sync). The old fixed 300ms+20ms sleeps were most
+            // of the first-tokens capture stall (~320 of ~345 ms).
             stream.synchronize().expect("q4 graph: pre-capture sync");
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            if !cuda_core::completion::quiesce(std::time::Duration::from_millis(300)) {
+                eprintln!("[q4-graph] retirement drain timed out after 300ms (continuing)");
+            }
             stream.synchronize().expect("q4 graph: post-drain sync");
-            std::thread::sleep(std::time::Duration::from_millis(20));
             // deepen the LIFO pools at EVERY attempt (a failed
             // attempt's unwind drops taken-but-unretted buffers): the
             // capture pass holds some buffers the eager ret discipline
@@ -30111,10 +30238,10 @@ impl CutileGpuModel {
         }
         // -- replay -------------------------------------------------------
         let mut graph = session.q4_graph.as_mut().unwrap().graph.take().unwrap();
-        match self.q4_graph_replay(&graph, qw, cfg, q4x, session, token_ids[0]) {
-            Some(logits) => {
+        match self.q4_graph_replay(&graph, qw, cfg, q4x, session, token_ids[0], greedy) {
+            Some(out) => {
                 session.q4_graph.as_mut().unwrap().graph = Some(graph);
-                Some(logits)
+                Some(out)
             }
             None => {
                 // a baked pointer moved (pool growth) or the replay was
@@ -30138,7 +30265,8 @@ impl CutileGpuModel {
         q4x: &crate::config::Qwen4Extras,
         session: &mut InferenceSession,
         token: u32,
-    ) -> Option<Vec<f32>> {
+        greedy: bool,
+    ) -> Option<Q4StepOut> {
         let stream = self.matmul.stream();
         let cu_stream = stream.cu_stream();
         let position = session.position;
@@ -30260,7 +30388,40 @@ impl CutileGpuModel {
             }
         }
         stream.synchronize().expect("q4 replay: stream sync failed");
-        let logits_full = self.download_device_tensor(&g.logits_buf);
+        // Pure-greedy steps: the argmax runs ON DEVICE (the same
+        // greedy-argmax kernel the standard family's decode graph uses)
+        // -- 4 bytes downloaded, no logits row, no host sampler. The
+        // kernel's tie-breaking matches Rust `max_by` (last max wins),
+        // so the token equals argmax(logits) exactly.
+        let out = if greedy
+            && self.greedy_argmax.is_some()
+            && self.greedy_out.is_some()
+        {
+            let ga = self.greedy_argmax.as_ref().unwrap();
+            let out_buf = self.greedy_out.as_ref().unwrap();
+            unsafe {
+                cuda_core::sys::cuMemsetD32Async(
+                    out_buf.device_pointer().cu_deviceptr(),
+                    0,
+                    2,
+                    cu_stream,
+                );
+            }
+            ga.launch(&g.logits_buf, out_buf, cfg.vocab_size)
+                .expect("q4 greedy argmax launch failed");
+            let packed = out_buf
+                .to_host_vec()
+                .sync_on(stream)
+                .expect("q4 greedy argmax download failed");
+            if packed.len() < 2 {
+                return None;
+            }
+            Q4StepOut::Token(packed[0])
+        } else {
+            Q4StepOut::Logits(
+                self.download_device_tensor(&g.logits_buf)[..cfg.vocab_size].to_vec(),
+            )
+        };
         // -- the stage-B mirror + bookkeeping (the eager epilogue) -----
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let stage = rs.qsa_stage.borrow().clone().expect("q4 replay: stage");
@@ -30307,7 +30468,7 @@ impl CutileGpuModel {
         session.qwen4_state = Some(q4state);
         session.cache.advance(1);
         session.position += 1;
-        Some(logits_full[..cfg.vocab_size].to_vec())
+        Some(out)
     }
 }
 

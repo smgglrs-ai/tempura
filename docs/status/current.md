@@ -1,3 +1,237 @@
+**STATUS 2026-12-08 (branch `warmup`: FIRST-REQUEST JIT WARM-UP CLOSED —
+the family forward warm-up + the cutile disk cache. HEADLINE FINDING:
+the recorded "~44 s first-request JIT" NO LONGER REPRODUCES on current
+main — the qwen4-graph round's per-k_pad SITED GEMVs already killed the
+LaunchSite recompile thrash; the measured first-request JIT cost on
+main @ cc0e5c0 is ~1.2 s (qwen4 35B) / ~2.7 s (Bonsai 4B). This round
+moves ALL of it to load time and cuts restarts to disk-cache hits.)**
+
+- **(1) WHAT LANDED**:
+  - `CutileGpuModel::warmup_family_forwards` (engine/src/
+    cutile_gpu_forward.rs): real dummy forwards on a THROWAWAY session
+    through the production entry points, at weight-load time (wired
+    into `try_upload_gpu` + `load_quantized`; the standard family
+    returns early — warmup_gemms already covers it). qwen4: one m=128
+    bridge prefill + 5 m=1 steps (device-resident decode, the sited
+    GEMVs, HC/QSA/GDN kernels, and the m=1 CUDA graph's 3-step warm-up
+    + capture). Hybrid (Bonsai/qwen35): the GDN `m_pad =
+    next_pow2(m)` LADDER — one specialization bucket per pow2 prefill
+    size — every rung 2..512 (the 512-token serving chunk) + prefill
+    and 5 decode steps for the hybrid decode graph. MLA / gemma-4:
+    prefill + m=1 steps through `forward()` (the production dispatch).
+    Dummy tokens are real token ids (real embedding rows; no NaN
+    storms); eligibility mirrors the forwards' asserts so unsupported
+    configs keep first-request behavior. Bisect:
+    `TEMPURA_NO_JIT_WARMUP=1`. Quantized-weights path only (the f32
+    path stays first-request-JIT — recorded follow-up).
+  - `CutileMatMul::with_device` enables cutile's PERSISTENT ON-DISK
+    CUBIN CACHE (`~/.cache/cutile/kernels`, content-addressed over the
+    serialized Tile IR + toolchain fingerprint, soft-fail by design —
+    upstream ships it OFF with no env switch; `enable_default()`).
+    Verified end-to-end: 75/75 specializations `stage2_source=disk` on
+    restart, byte-identical numerics (the Llama-3.1-8B fingerprints
+    held EXACTLY with the cache on: prefill 170541132943326, decode
+    203820431232949, det=OK). Bisect: `TEMPURA_NO_CUTILE_DISK_CACHE=1`.
+  - `scripts/warmup-measure.sh` + `scripts/ttft_probe.py` +
+    `scripts/concurrent_smoke.py` (the measurement harness: fresh
+    process, startup→ready, TTFT of requests 1..3 via first SSE delta
+    chunk; 4-concurrent smoke).
+- **(2) THE SPECIALIZATION INVENTORY (CUTILE_JIT_TIMING on a cold
+  first request)**: qwen4 35B baseline = 49 compiles / ~6.2 s of JIT
+  stages (qsa_* 6 kernels, gdn_* 6, q4_hc_* 5, cutile GEMM/GEMV/Q6K
+  fallback, moe combine/gather); Bonsai 4B = 40 compiles / ~3.5 s
+  (FA 1.28 s, hd_butterfly 9, GDN ladder buckets). The warm-up
+  compiles the FULL deterministic set (55 qwen4 / 75 Bonsai incl.
+  every GDN bucket). The 44 s recorded in 2026-12-05c was the
+  pre-sited-GEMV LaunchSite thrash (one recompile per shape change at
+  every site) — fixed by the qwen4-graph round; the recorded gap was
+  stale.
+- **(3) MEASURED (fishtank, /data/qwen4/model.gguf 35B +
+  /data/models/Ternary-Bonsai-2-4B-Q2_0.gguf, short prompt, TTFT =
+  first SSE delta; steady = req3)**:
+
+  | qwen4 35B            | startup | req1 TTFT | steady | ratio |
+  |----------------------|---------|-----------|--------|-------|
+  | baseline (both off)  | 156 s   | 2.06 s    | 0.87 s | 2.4x  |
+  | warm-up              | 168 s   | 1.79 s    | 0.90 s | 2.0x  |
+  | warm-up + warm disk  | 166 s   | 1.35 s    | 0.93 s | 1.4x  |
+
+  | Bonsai 4B (hybrid)   | startup | req1 TTFT | steady | ratio |
+  |----------------------|---------|-----------|--------|-------|
+  | baseline (both off)  | 7.0 s   | 2.88 s    | 0.17 s | ~14x  |
+  | warm-up              | 32 s    | 1.89 s    | 0.20 s | ~9x   |
+  | warm-up + warm disk  | 21 s    | 0.74 s    | 0.32 s | 2.3x  |
+
+  qwen4 600-token prompt: TTFT is prefill-dominated and req1 == reqN
+  (21.0/20.0/20.2 s — NO first-request JIT at the 512-chunk shape).
+  Disk-cache restart economics: Bonsai warm-up 23.1 -> 13.5 s (the
+  compile half gone; the rest is real ladder compute), startup 32 ->
+  21 s. The qwen4 startup delta is invisible under the ~150 s weight
+  upload.
+- **(4) THE RESIDUAL first-request cost is NOT JIT**: 4
+  specializations (Bonsai: cutile_flash_attn_heads_paged 0.82 s,
+  gdn_recurrent, gemm_b_transposed, creation::full ~1.1 s total) still
+  compile at req1 even after the warm-up — their KEYS are
+  stride/geometry-derived (the FA generics are constants; the miss is
+  the TileFunctionKey's stride args = the KV pool state at call time),
+  so a deterministic dummy forward cannot pre-hit them. The DISK CACHE
+  catches exactly these on the second process (they were written
+  during the first process's real requests): req1 1.89 -> 0.74 s
+  (Bonsai). Remaining req1-over-steady after both: per-session graph
+  capture + session/tokenizer setup (~0.4 s class). Recorded
+  follow-up if it ever matters: warm the FA/gdn/gemm keys at the
+  post-pool-growth stride shapes.
+- **(5) GATES (fishtank, branch tip 774971d)**: engine cutile suite
+  334/334 PASS (after fixing the warm-up's dummy-token range for
+  tiny-vocab test configs — a max(1024) vocab floor indexed past
+  256/512-vocab embedding tables, 9 tests); kernels cutile 645+5
+  PASS; **qwen4 2-chunk ppl nll 815.5979 EXACTLY equal warm-up ON vs
+  OFF** (0 NaN both arms); **Bonsai 2-chunk nll 1435.7800 EXACTLY
+  equal ON vs OFF** (0 NaN); qwen4 32-chunk ppl 6.1382-6.1413 =
+  the standing 6.138 class (1.0145-1.0150x llama 6.0506, 0 NaN — the
+  ±0.003 spread is the known host-contention environmental class,
+  NOT warm-up: two ON runs straddle the OFF run); Llama-3.1-8B
+  fingerprints EXACT with the disk cache on (det=OK); the q4 decode
+  graph captures CLEAN after warm-up (12 segments, 1 attempt, every
+  ppl chunk + the smoke); first-request outputs coherent (Paris-class
+  completions all arms); 4-concurrent-sessions smoke PASS (4 distinct
+  coherent streams, 11.1 s wall, server alive).
+- **(6) MERGED-TIP VERIFICATION (after main's pd-ucx123-r19 + qwen4fin
+  landed mid-round; branch tip 352d9dd = main + warmup)**: engine
+  cutile 334/334, kernels 650, server smoke req1 TTFT 0.96 s vs 0.74
+  steady (1.3x — the qwen4fin greedy-argmax route speeds every
+  request; warm disk), 4-concurrent smoke 4.4 s wall all coherent,
+  q4 graph captures clean. NUMERICS at the merged tip: the 2-chunk
+  nll is no longer bit-stable RUN-TO-RUN (OFF arm self-diverged
+  819.9426 vs 819.3061 on identical env — the free-timing class
+  qwen4fin RECORDED as pre-existing; the warm-up-ON run = 819.3061
+  EXACTLY one of the OFF draws); 32-chunk ppl 6.1430 = 1.0153x llama
+  (the 1.0152x class held, 0 NaN). The pre-merge bit-exact ON==OFF
+  (815.5979 both arms) stands as the warm-up neutrality proof.
+- **(7) HONEST VERDICT**: the deliverable (eager warm-up at load)
+  lands and is numerics-neutral, but the headline gap it was recorded
+  against was already 97% closed by the sited-GEMV fix — the remaining
+  win is 0.3-1.0 s on the first request (plus the whole GDN ladder
+  for hybrid prompts of unseen lengths). The DISK CACHE (option b) is
+  the bigger systemic win: it makes RESTARTS skip compilation
+  entirely (75/75 disk hits), catches the stride-keyed residual
+  specializations no deterministic warm-up can, and costs nothing
+  (soft-fail, content-addressed). Option (c) (reducing the
+  specialization count) was NOT needed for the target and is not
+  pursued; the stride-keying finding above is the recorded boundary.
+
+**STATUS 2026-12-07e (branch `qwen4fin`: THE SERVER-SIDE DECODE WALL
+CLOSED — tg64 52 -> 90-93 / tg128 57 -> 90-94 tok/s (1.75x) on a quiet
+box. Two levers, both landed: (1) the GREEDY-ARGMAX ON-DEVICE route for
+qwen4 pure-greedy sessions (the recorded lever — the graph replay's
+lm_head output through the Lean-verified greedy-argmax kernel, 4 bytes
+downloaded, the 3.3 ms host sample+emit and the 152k-float logits row
+GONE); (2) the "~5 ms tick/SSE/HTTP overhead" DECOMPOSED AND REFUTED —
+it was never per-token: the client's inter-arrival p50 is 10.54 ms
+(engine-faithful; relay recv+decode ~10 µs, engine tick ~0 between
+steps); the mean was inflated by a deterministic ~345 ms stall at token
+~4 = the decode-graph CAPTURE, of which ~320 ms was the fixed
+pre-capture drain sleeps — replaced by a PRECISE drain (the local
+cuda-oxide patch's completion::quiesce), capture now ~25 ms. ppl gate
+PASS 6.1428 = 1.0152x llama, 0 NaN; engine 334/334; the greedy route
+bit-pinned by the tiny-config engine test (token == argmax(eager
+logits) EXACTLY, every step).)**
+
+- (1) WHAT LANDED (engine + server, commits 7c93ca4 + a54cb66):
+  - **The greedy route** (`Q4StepOut { Logits, Token }` threading a
+    `greedy` flag through `forward_qwen4_res_graph`/`q4_graph_replay`):
+    the replay launches `greedy_argmax` (the oxide-argmax /
+    hand-written-PTX kernel the standard family's decode graph uses)
+    on the device `logits_buf` and downloads 8 bytes — the same
+    memset+launch+read shape as `forward_greedy`. The kernel's
+    tie-breaking matches Rust `max_by` (last max wins), so the token
+    is EXACTLY argmax(logits). `forward_qwen4_on_gpu_greedy`
+    (qwen4.rs) is the entry: graph-greedy, with the eager resident
+    forward + host argmax fallback for warm-up/capture-refusal steps
+    (the same fallback shape `forward_qwen4_on_gpu` takes — every arm
+    produces the identical token). New `InferenceModel::
+    forward_with_kv_greedy` (default None = the logits path) +
+    CutileInferenceWrapper qwen4 impl. The engine tick: pure-greedy
+    sessions (`SamplingParams::is_greedy` — temp 0, no penalties, the
+    argmax-invariant class documented on the trait) call
+    `emit_token` directly; sampled sessions keep the fused top-k-heap
+    CPU sampler + the logits download. Bisects:
+    TEMPURA_NO_Q4_GREEDY_GPU=1 (the greedy route),
+    TEMPURA_NO_Q4_GPU=1 (the whole GPU forward) — unchanged.
+  - **The precise retirement drain** (cuda-oxide local patch v3 +
+    the engine capture path): the qwen4 capture's fixed
+    `sleep(300ms) + sleep(20ms)` (belts-and-suspenders from the
+    crashhunt round — "a wait long enough for the thread to work
+    through the queue") replaced by `cuda_core::completion::quiesce(
+    300ms cap)`: an IN_FLIGHT atomic counter over the deferred
+    cleanups (increment at enqueue, decrement by the worker after
+    each item settles), waited to zero AFTER a stream sync (post-sync
+    every event-gated item is ready; typically drains in ~1-3 ms).
+    Order-INDEPENDENT by construction — the worker's swap_remove
+    reorders the pending Vec, so a FIFO sentinel would NOT be sound.
+    `scripts/cuda-oxide-capture-tolerance.patch` regenerated as the
+    full v2+v3 diff (applied to both hosts' checkouts). The capture
+    stall: ~345 ms -> ~25 ms (1 segment, 1 attempt, every session —
+    14/14 captures clean in the concurrency smoke).
+- (2) THE MEASUREMENTS (fishtank, QUIET box — load avg ~0.5, one
+  server at a time; the 12-07d numbers were under load-33, so the
+  A/B is same-box same-binary env-only):
+  - **tg (chat arm, thinking off, greedy, 3 runs)**:
+    | arm | tg64 | tg128 |
+    |----|------|-------|
+    | greedy OFF (TEMPURA_NO_Q4_GREEDY_GPU=1) | 51.3-52.5 | 56.0-59.1 |
+    | greedy ON + quiesce (this round) | **89.6-92.9** | **89.8-93.7** |
+    Per-token: forward+argmax 11.05 ms (was forward 11.1 + sample 3.3);
+    the engine emits at a steady 10.62 ms/token — the client's p50
+    inter-arrival MATCHES it (10.54 ms); ~92 tok/s is the forward
+    wall, the server-side overhead is now ~0.4 ms/token. The round's
+    65+ target is exceeded (90+).
+  - **The "overhead" refutation (the attribution data)**: client
+    inter-arrival p50 10.54 / mean 13.57 ms — the mean was the
+    amortized capture stall (345 ms / 128 tokens = 2.7 ms/token
+    alone), NOT per-token tick/SSE cost. Instrumented
+    (TEMPURA_ENGINE_DEBUG_TICKS, kept): engine emit_at micros show a
+    constant 10.62 ms period; the relay's recv-to-decode is ~10 µs;
+    emit->relay-recv 32-40 µs. Remaining gaps: 19-25 ms at tokens 0/4
+    (3 eager warm-up steps + the ~25 ms capture) — structural
+    (per-session, amortizes over long generations).
+  - **ppl gate (4x8-chunk, offsets 0/8/16/24)**: per-arm nll
+    1.9770 / 2.1889 / 1.5163 / 1.5789 (arms 1/2/4 EXACTLY the
+    12-07d recorded values; arm 3 off 1.5e-3 = the near-tie class) ->
+    pooled ppl **6.1428 = 1.0152x llama 6.0506** (recorded 1.0154x),
+    0 NaN all arms.
+  - **Bit-identity**: the tiny-config engine test's arm C — the
+    greedy route's token == argmax(eager logits) at EVERY step
+    (argmax is exact; any divergence is a routing bug) + the graph
+    replays. On the REAL 35B: cross-server text diffing CANNOT pin
+    greedy-vs-host — the server generation is nondeterministic across
+    requests on ANY tree (verified: the pre-change binary e62f3d9
+    self-diverges the same way — "modus tollens"/"modus ponens"
+    near-tie flips; the recorded "pool state at capture differs with
+    free timing" class). The engine-level exactness is the pin.
+  - **Smokes**: chat nonstream ("Here are three colors: 1. Red 2.
+    Blue 3. Green", finish stop), chat STREAMING (content deltas,
+    coherent), completions raw (" Paris. The capital of France is
+    not London. ..." — the recorded output), 4 CONCURRENT greedy
+    chat sessions all coherent (14 graph captures, all 1-segment).
+  - **Suites**: engine 334/334 (--features cutile,oxide-gemv
+    --release) at commit 1 AND at the final tip. kernels unchanged
+    (no kernels/ code touched).
+- (3) HONEST NOTES: (a) the tg numbers are QUIET-BOX — the 12-07d
+  table's 48-58 was under a load-33 box; the same-binary A/B (greedy
+  OFF 51-59 on the quiet box) is the honest before; (b) the pp arms
+  are untouched this round (prefill path unchanged); (c) the near-tie
+  server nondeterminism (pre-existing, both trees) is now RECORDED
+  with evidence — the ppl arms' 6-7e-4 class and the server's
+  same-prompt flips are the same phenomenon; a determinism round
+  (pool-state seeding at capture) is the recorded follow-up;
+  (d) the greedy route is qwen4-only — the standard family already
+  had it; hybrid/MLA/gemma4 configs return None (unchanged paths);
+  (e) the relay instrumentation ([relay-timing] with micros
+  timestamps) is env-gated and stays (the next attribution round
+  starts from it).
+
+
 **STATUS 2026-12-07d (branch `qwen4fin`: THE QWEN4 DECODE GRAPH
 UNSEGMENTED — the device QSA selection (the exact top-k oracle as one
 warp of hand-written PTX + the pooled-key builder) and the device PLE
@@ -141,7 +375,6 @@ a different wall, recorded below.)**
   (e) warmup_gemms still does not cover the qwen4 specializations
   (unchanged); (f) kpool must be a power of two for the exact
   /= kpool (debug_assert; every shipped model is 4).
-
 
 **STATUS 2026-12-07c (branch `crashhunt-capture-race`: THE SILENT
 SERVER CRASH ROOT-CAUSED AND FIXED — cuda-oxide's deferred
@@ -10495,7 +10728,8 @@ three-rounds-deep.)**
   desc ceiling); remaining p24 opens are unchanged from UPDATE 17
   (multi-sender per epoch, the round-13 corrupt-header edge,
   paged-resident decode for the quantized forward) plus the (6)
-  quiet-window SGL-stack staging re-measure.
+  quiet-window SGL-stack staging re-measure (RESOLVED by UPDATE 19:
+  the 2x is real, mechanism = UCX 1.23, default DRAM stack flipped).
 - **(8) GATES (fishtank pd-stride, the r18 battery — logs in
   `~/.cache/tempura/gpu-remote/pd-stride/r18/`, SUMMARY.txt):**
   workspace (excl. bench-gpu) PASS; engine nixl 331/331 + the ignored
@@ -10520,6 +10754,104 @@ three-rounds-deep.)**
   harnesses: the round's engine additions are NIXL-feature-gated
   byte-mover shapes whose correctness is pinned by the bit-exact
   real-UCX test; the net_transfer codec/sizing proofs are untouched).
+
+**UPDATE 19 (2026-12-08, branch `pd-ucx123`, round 19: UPDATE 18 (6)
+ADJUDICATED — the SGL stack's staging ~2x is REAL, the mechanism is
+UCX 1.23 ITSELF, and the DEFAULT DRAM STACK IS FLIPPED to a
+no-root no-CUDA UCX 1.23 (~2.1x ship-path e2e, free). Worktree laptop
+`~/Code/github.com/smgglrs-ai/tempura-pd-ucx123`, fishtank
+`~/.cache/tempura/gpu-remote/pd-ucx123`; logs `r19/` there.**
+
+- **(1) QUIET-WINDOW ADJUDICATION — the claim HOLDS.** Measured in a
+  verified-quiet window (fishtank 21:17-21:19, load ~1.0, GPU 0%,
+  top CPU consumer btop 0.9%; load snapped per round into the logs),
+  `scripts/pd-bench-stack-sweep.sh` (committed this round): 3
+  interleaved rounds, arms = stack x env, sizes 1/8/32/128/512 MiB,
+  8-KiB serving pages, memcpy baseline 19.2 GB/s. Mean e2e GB/s
+  (sizes 1/8/32/128/512) and flush-only GB/s class:
+  - `dram` (nixl152 + ucx **1.19**): e2e 2.2/2.0/2.2/2.3/2.4, flush
+    2.2-3.4 — the standing default.
+  - `sgl` (nixl152-sgl + ucx-cuda **1.23**, default env): e2e
+    5.8/6.2/4.8/4.8/4.8, flush 7-10.6.
+  - `sgl-egl` (sgl + `NIXL_UCX_SGL_ENABLE=1`): same class as sgl
+    (e2e 6.3/6.0/4.8/4.8/4.8) — the env is NOT the mechanism on the
+    staging arm.
+  So the UPDATE 18 (6) observation is CONFIRMED (~2.1-2.4x at every
+  size), NOT day/contention noise; UPDATE 17's contrary 1.86-2.40 was
+  the depressed window.
+- **(2) MECHANISM — UCX 1.23 vs 1.19, not the CUDA build config, not
+  the nixl build, not the env.** Cheap bisect chain, same window:
+  (a) `NIXL_UCX_SGL_ENABLE` unset vs set on the 1.23 stack: no
+  difference (above). (b) ABI lib-swap: the plain `nixl152` build
+  (linked against 1.19 headers) run with the ucx-cuda 1.23 libs via
+  LD_LIBRARY_PATH (sonames match, loads clean) carries the FULL win
+  — e2e 5.8/6.3/5.0/4.9/5.0 — so the nixl152-sgl nixl build is not
+  the mechanism either. (c) A NO-ROOT NO-CUDA UCX **1.23.0** built
+  from the same release tarball with the 1.19 recipe class
+  (`./contrib/configure-release --prefix=~/.local/ucx123 --enable-mt
+  --without-go --without-cuda`, ~8 min, zero GCC-16 workarounds —
+  the 1.23 fixes from UPDATE 10 hold without cuda) carries the win
+  IDENTICALLY under the same nixl152: e2e 6.0/6.2/4.8/4.6/4.7.
+  Conclusion: the Write path itself got ~3x faster flush-only
+  (2.9-3.3 -> 8.7-10.6 GB/s) between UCX 1.19 and 1.23 on this host
+  (loopback tcp/sm); the CUDA-enabled build config contributes
+  nothing to the DRAM path. (The reverse arm — nixl152-sgl under
+  1.19 libs — fails to load, ABI mismatch; unmeasurable, not needed.)
+- **(3) THE FLIP (landed).** New default DRAM stack =
+  `~/.local/nixl152-ucx123` (nixl v1.5.2 tag e72c52c7, the SAME
+  source/config as nixl152 — meson `-Denable_plugins=UCX,POSIX
+  -Dbuild_tests=false -Dbuild_examples=false -Dwith_trace=false`,
+  `PKG_CONFIG_PATH=~/.local/ucx123/lib/pkgconfig`,
+  `CXXFLAGS=-Wno-error=deprecated-declarations`, PATH+nvcc — rebuilt
+  HEADER-MATCHED against ucx123 rather than relying on the ABI swap;
+  it does compile HAVE_UCX_SGL_API in, gated by the env as measured)
+  + `~/.local/ucx123` (no-CUDA UCX 1.23). All eleven DRAM-stack
+  pd-*.sh gates/benches flipped (NIXL_PREFIX + UCX_LIB defaults;
+  env overrides unchanged): pd-bench{,-serving,-ttft,-zc-shapes},
+  pd-network-equivalence, pd-network-multiflush, pd-reconnect,
+  pd-server-equivalence, pd-quality, pd-timeout-regression,
+  pd-crosshost-equivalence. NOT flipped: the CUDA arm
+  (pd-vram-transfer, pd-server-equivalence-vram stay on nixl152-sgl
+  + ucx-cuda — correct, that stack needs CUDA UCX), the legacy
+  pd-podman-equivalence container mount (still ~/.local/ucx), and
+  pd-bench.sh's crosshost REMOTE-side hardcoded ~/.local/nixl (1.3,
+  protocol-compatible; local tx side did flip). The sweep script's
+  `dram` arm deliberately stays the 1.19 stack as the baseline.
+  NOTE for the laptop: it still has only ~/.local/{nixl152,ucx}
+  (1.19); the vendored engine-nixl tests there keep working via their
+  explicit env — replicating the flip needs the same no-root recipes
+  (ucx123 tarball + nixl meson, both in this entry and UPDATE 17's).
+- **(4) GATES at the tip (fishtank pd-ucx123, r19/ logs, SUMMARY.txt)
+  — ALL GREEN at the flipped default stack:** workspace (excl.
+  bench-gpu) PASS; engine nixl 331/331 + the ignored real-UCX set
+  PASS at nixl152-ucx123/ucx123; server nixl PASS; pd-network PASS;
+  pd-network-multiflush PASS; pd-reconnect PASS (kill -9 both
+  phases); pd-server-equivalence PASS (all five arms); pd-vram-
+  transfer PASS on the CUDA arm (3/3 directions byte-exact, run with
+  explicit CUDA-stack env — the r18 env-override lesson applied);
+  pd-quality gemma-3-1b 16 chunks — mono nll **14548.260667** (bits
+  **40cc6a215d8c1ec1**), ALL FOUR arms BIT-EXACT, 0 NaN; pd-quality
+  qwen3-0.6B 8 chunks — mono nll **6270.444003** (bits
+  **40b87e71aa2b214d**), ALL FOUR arms BIT-EXACT, 0 NaN — both
+  EXACTLY the anchors. HONEST CAVEAT on the battery run itself: the
+  first in-battery pd-reconnect and pd-server-equivalence executions
+  FAILED with servers vanishing mid-gate (rc=7 / kill "No such
+  process") while a heavy concurrent bench-perplexity from another
+  session ran on the host; BOTH gates were then re-run 2x each,
+  serially, in a clean window — PASS every time (logs
+  pd-*-rerun{1,2}.log), and a 10-min idle mono-server watch showed
+  no spontaneous death. Attributed to host contention (external),
+  not the stack flip — the gates are green at the tip by re-run, and
+  the bit-exact anchors never wavered. No Rust source changed this
+  round (scripts + docs only), so the round-18 Kani (7/7 net_transfer
+  harnesses) and Verus (1410/0) results at the identical engine
+  source carry over; nothing new to prove.
+- **(5) NUMBERS THAT MATTER (ship path, staging arm, mean of 3
+  interleaved rounds):** e2e 2.2-2.4 -> 4.7-6.3 GB/s across sizes
+  (~2.1-2.4x); 512-MiB flush 168 -> 51 ms; the round-14 staging
+  accumulator remains the ship path everywhere (ZC verdict unchanged,
+  three-rounds-deep) — it just rides a transport that is now ~3x
+  faster on the Write itself.
 
 **UPDATE 20 (2026-12-08, branch `pd-qwen4`): QWEN4 ON THE PD PATH —
 the non-KV session state (QSA pools + GDN recurrence/conv + PLE
