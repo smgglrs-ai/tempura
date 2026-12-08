@@ -127,7 +127,7 @@ def build_wikitext(out_dir: str, corpus: str, n_rows: int) -> str:
     return path
 
 
-def build_sharegpt(out_dir: str, src: str, n_rows: int) -> str:
+def build_sharegpt(out_dir: str, src: str, n_rows: int, total_budget: int) -> str:
     convs = json.load(open(src, encoding="utf-8", errors="replace"))
     rng = random.Random(20261208)
     rng.shuffle(convs)
@@ -136,7 +136,7 @@ def build_sharegpt(out_dir: str, src: str, n_rows: int) -> str:
     # model replies (each exactly output_tokens_count_j tokens: GuideLLM
     # requests fixed lengths with ignore_eos, so the generated part of the
     # history is token-exact by construction)
-    total_budget = 6000  # server runs at --max-seq-len 8192
+    total_budget = total_budget
     for conv in convs:
         if len(rows) >= n_rows:
             break
@@ -196,6 +196,12 @@ def main() -> None:
     ap.add_argument("--sharegpt-src", default=None, help="path to sharegpt.json")
     ap.add_argument("--wikitext-rows", type=int, default=600)
     ap.add_argument("--sharegpt-rows", type=int, default=400)
+    ap.add_argument(
+        "--sharegpt-budget",
+        type=int,
+        default=6000,
+        help="max total conversation tokens (prompt+outputs) per row",
+    )
     args = ap.parse_args()
     SERVER = args.server
 
@@ -226,7 +232,7 @@ def main() -> None:
 
     if args.sharegpt_src:
         print(f"== sharegpt-multi -> {out_dir}")
-        sg = build_sharegpt(out_dir, args.sharegpt_src, args.sharegpt_rows)
+        sg = build_sharegpt(out_dir, args.sharegpt_src, args.sharegpt_rows, args.sharegpt_budget)
         print(f"   wrote {sg}")
         hashes.append(f"{sha256_file(args.sharegpt_src)}  {args.sharegpt_src}")
 

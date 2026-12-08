@@ -139,7 +139,8 @@ if [ "${SKIP_PREP:-0}" != "1" ]; then
             fi
             "$GUIDELLM_VENV/bin/python" scripts/guidellm-prep-datasets.py \
                 --server "http://127.0.0.1:$PORT" --out "$OUT_DIR" \
-                --sharegpt-src "$SHAREGPT_SRC" --sharegpt-rows 400
+                --sharegpt-src "$SHAREGPT_SRC" --sharegpt-rows 400 \
+                --sharegpt-budget "${SHAREGPT_BUDGET:-6000}"
         fi
     fi
 fi
