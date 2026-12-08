@@ -143,17 +143,19 @@ pub fn client(coord: &str, mine: &RankEntry) -> std::io::Result<Vec<RankEntry>> 
     let count = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
-        let lh = read_exact_or(&mut stream, 4)?;
-        let len = u32::from_le_bytes(lh.try_into().unwrap()) as usize;
-        let body = read_exact_or(&mut stream, len)?;
+        // Matches the coordinator's broadcast: [rank u32][md_len u32][md]
+        // [data_addr u64][stage_addr u64][ack_addr u64] — no per-entry
+        // length prefix.
+        let head = read_exact_or(&mut stream, 8)?;
         let mut o = 0;
-        let rank = get_u32(&body, &mut o);
-        let md_len = get_u32(&body, &mut o) as usize;
-        let md = body[o..o + md_len].to_vec();
-        o += md_len;
-        let data_addr = get_u64(&body, &mut o);
-        let stage_addr = get_u64(&body, &mut o);
-        let ack_addr = get_u64(&body, &mut o);
+        let rank = get_u32(&head, &mut o);
+        let md_len = get_u32(&head, &mut o) as usize;
+        let md = read_exact_or(&mut stream, md_len)?;
+        let addrs = read_exact_or(&mut stream, 24)?;
+        let mut o = 0;
+        let data_addr = get_u64(&addrs, &mut o);
+        let stage_addr = get_u64(&addrs, &mut o);
+        let ack_addr = get_u64(&addrs, &mut o);
         entries.push(RankEntry {
             rank,
             world: mine.world,
