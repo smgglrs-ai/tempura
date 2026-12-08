@@ -1656,6 +1656,22 @@ pub(crate) fn moe_ffn(
     // bisects both to the per-expert loop below. The sigmoid-gated
     // shared expert stays on the common path.
     let mut grouped = false;
+    let mut shared_done = false;
+    // the shared expert's width (needed by the full device arm)
+    let sh_gate_name = format!("{prefix}.mlp.gate_inp_shexp.weight");
+    let has_shared = qw.get_f32(&sh_gate_name).is_some() || qw.get_typed(&sh_gate_name).is_some();
+    let s_inter_opt = if has_shared {
+        Some(
+            qw.typed_out_cols(&format!("{prefix}.mlp.shared_experts.up_proj.weight"), h)
+                .or_else(|| {
+                    qw.get_f32(&format!("{prefix}.mlp.shared_experts.up_proj.weight"))
+                        .map(|w| w.len() / h)
+                })
+                .unwrap_or(e_inter),
+        )
+    } else {
+        None
+    };
     #[cfg(feature = "cutile")]
     if let Some(g) = exec.gpu {
         let w_scale = cfg
@@ -1673,7 +1689,7 @@ pub(crate) fn moe_ffn(
                 }
                 grouped = true;
             }
-        } else if let Some(routed) = {
+        } else {
             // the router GEMM through the SAME bridge call the per-expert
             // arm takes -- identical logits, identical routing decisions
             let mut router = vec![0.0f32; m * n_experts];
@@ -1686,23 +1702,45 @@ pub(crate) fn moe_ffn(
                 n_experts,
                 h,
             );
-            g.qwen4_moe_grouped_prefill(
-                input,
-                &router,
-                m,
-                layer,
-                h,
-                n_experts,
-                n_used,
-                e_inter,
-                w_scale,
-            )
-        } {
-            debug_assert_eq!(routed.len(), m * h);
-            for (o, v) in out.iter_mut().zip(routed.iter()) {
-                *o += v;
+            // the FULL device arm first (stage 4, round 4 -- item (d)):
+            // routed + shared expert + combine all on device, the input
+            // crossing once. Falls back to the grouped-bridge arm (the
+            // shared-expert block below still runs for THAT arm).
+            let calls_before = g.q4_moe_prefill_calls();
+            let res = g
+                .q4_moe_prefill_full_gpu(
+                    input,
+                    &router,
+                    m,
+                    layer,
+                    h,
+                    n_experts,
+                    n_used,
+                    e_inter,
+                    w_scale,
+                    s_inter_opt,
+                )
+                .or_else(|| {
+                    g.qwen4_moe_grouped_prefill(
+                        input,
+                        &router,
+                        m,
+                        layer,
+                        h,
+                        n_experts,
+                        n_used,
+                        e_inter,
+                        w_scale,
+                    )
+                });
+            if let Some(routed) = res {
+                debug_assert_eq!(routed.len(), m * h);
+                for (o, v) in out.iter_mut().zip(routed.iter()) {
+                    *o += v;
+                }
+                grouped = true;
+                shared_done = g.q4_moe_prefill_calls() > calls_before;
             }
-            grouped = true;
         }
     }
 
@@ -1816,7 +1854,9 @@ pub(crate) fn moe_ffn(
 
     // shared expert with its own sigmoid gate
     let sh_gate_name = format!("{prefix}.mlp.gate_inp_shexp.weight");
-    if qw.get_f32(&sh_gate_name).is_some() || qw.get_typed(&sh_gate_name).is_some() {
+    if !shared_done
+        && (qw.get_f32(&sh_gate_name).is_some() || qw.get_typed(&sh_gate_name).is_some())
+    {
         let s_inter = qw
             .typed_out_cols(&format!("{prefix}.mlp.shared_experts.up_proj.weight"), h)
             .or_else(|| {

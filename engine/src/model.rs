@@ -15537,6 +15537,54 @@ mod tests {
         );
     }
 
+    /// The FULL m>1 MoE device arm (stage 4 round 4, the recorded item
+    /// (d) completion): routed experts + shared expert + combine all on
+    /// device (one input crossing per layer) against the grouped-bridge
+    /// arm (host shared expert + host out-fold) on the SAME weights.
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_moe_prefill_full_gpu_matches_grouped() {
+        let cfg = qwen4_moe_tiny_config();
+        let prompt: Vec<u32> = (0..16).collect();
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_moe_quantized_weights(&cfg, 23));
+        let gpu = wrapper.gpu_model.as_ref().expect("GPU upload failed");
+        if !gpu.qwen4_moe_available() {
+            eprintln!("[q4-moe-pf-test] no moe blobs built; skipping");
+            return;
+        }
+
+        let mut s_on = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits_on = wrapper.forward(&mut s_on, &prompt);
+        let calls = gpu.q4_moe_prefill_calls();
+        eprintln!("[q4-moe-pf-test] full arm layers: {calls}");
+        assert!(calls >= 5, "full MoE prefill arm never ran (eligible tiny config)");
+        assert!(logits_on.iter().all(|v| v.is_finite()));
+
+        gpu.set_q4_moe_prefill_off(true);
+        let mut s_off = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits_off = wrapper.forward(&mut s_off, &prompt);
+        let calls_off = gpu.q4_moe_prefill_calls();
+        assert_eq!(calls_off, calls, "the bisected arm still ran");
+
+        let max_diff = logits_on
+            .iter()
+            .zip(logits_off.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-moe-pf-test] arm on-vs-off logits max diff = {max_diff:.3e}");
+        assert!(
+            max_diff <= 1e-3,
+            "full MoE prefill arm diverges from the grouped-bridge arm: {max_diff:.3e}"
+        );
+
+        // decode continuity after the device prefill
+        gpu.set_q4_moe_prefill_off(false);
+        let gpu_next = wrapper.forward(&mut s_on, &[5]);
+        assert!(gpu_next.iter().all(|v| v.is_finite()));
+    }
+
     /// The qwen4 m=1 decode CUDA graph (the mla-graph template,
     /// segmented around the in-step host work): graph ON vs graph OFF
     /// must be BIT-IDENTICAL at every decode step (the nll-exactness
