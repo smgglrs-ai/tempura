@@ -35,7 +35,17 @@ pub(crate) fn qmm(
     k: usize,
 ) {
     // prism.hadamard: transform into the folded basis before the matmul.
-    let hd: Option<Vec<f32>> = qw.hadamard.as_ref().and_then(|rt| rt.prepare(a, name, m, k));
+    let hd: Option<Vec<f32>> = if std::env::var("TEMPURA_QMM_TIMING").is_ok() {
+        let t0 = std::time::Instant::now();
+        let hd = qw.hadamard.as_ref().and_then(|rt| rt.prepare(a, name, m, k));
+        eprintln!(
+            "[hd-t]  {name} m={m} k={k} {:.3} ms",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        hd
+    } else {
+        qw.hadamard.as_ref().and_then(|rt| rt.prepare(a, name, m, k))
+    };
     let a = hd.as_deref().unwrap_or(a);
 
     if let Some((dtype, w)) = qw.get_typed(name) {
@@ -46,6 +56,15 @@ pub(crate) fn qmm(
             tempura_kernels::matmul::CpuMatMul
                 .forward_b_transposed(a, &w_f32, out, m, n, k)
                 .unwrap();
+            return;
+        }
+        if std::env::var("TEMPURA_QMM_TIMING").is_ok() {
+            let t0 = std::time::Instant::now();
+            tempura_kernels::ggml::mul_mat::mul_mat_q(dtype, w, a, out, m, n, k);
+            eprintln!(
+                "[qmm-t] {name} m={m} n={n} k={k} {:.3} ms",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
             return;
         }
         tempura_kernels::ggml::mul_mat::mul_mat_q(dtype, w, a, out, m, n, k);

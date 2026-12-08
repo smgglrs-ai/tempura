@@ -1109,3 +1109,27 @@ mod tests {
         assert!(result.is_finite(), "Q5K result must be finite, got {result}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Non-x86_64 targets: alias the arch entry points to the generic (scalar)
+// implementations from quants_llama_generic.rs. This keeps every arch-neutral
+// call site (quantized.rs, mul_mat dispatch, engine) working unchanged while
+// NEON/SVE ports are pending. Per-arch optimized versions should replace
+// these aliases one kernel at a time (same pattern llama.cpp uses with
+// ggml-cpu/arch/<arch>/quants.c).
+// ---------------------------------------------------------------------------
+#[cfg(not(target_arch = "x86_64"))]
+pub use super::quants_llama_generic::{
+    ggml_vec_dot_q1_0_q8_0_generic as ggml_vec_dot_q1_0_q8_0,
+    ggml_vec_dot_q2_0_q8_0_generic as ggml_vec_dot_q2_0_q8_0,
+    ggml_vec_dot_q4_0_q8_0_generic as ggml_vec_dot_q4_0_q8_0,
+    ggml_vec_dot_q4_1_q8_1_generic as ggml_vec_dot_q4_1_q8_1,
+    ggml_vec_dot_q5_0_q8_0_generic as ggml_vec_dot_q5_0_q8_0,
+    ggml_vec_dot_q5_1_q8_1_generic as ggml_vec_dot_q5_1_q8_1,
+    ggml_vec_dot_q8_0_q8_0_generic as ggml_vec_dot_q8_0_q8_0,
+    ggml_vec_dot_q2_k_q8_k_generic as ggml_vec_dot_q2_k_q8_k,
+    ggml_vec_dot_q3_k_q8_k_generic as ggml_vec_dot_q3_k_q8_k,
+    ggml_vec_dot_q4_k_q8_k_generic as ggml_vec_dot_q4_k_q8_k,
+    ggml_vec_dot_q5_k_q8_k_generic as ggml_vec_dot_q5_k_q8_k,
+    ggml_vec_dot_q6_k_q8_k_generic as ggml_vec_dot_q6_k_q8_k,
+};

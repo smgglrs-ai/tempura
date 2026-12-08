@@ -476,7 +476,13 @@ locally.
      `cargo oxide build`: Q2_0/Q4K/Q6K decode GEMV (warp-shuffle reductions,
      dp4a), decode attention. Feature flag: `oxide-gemv`.
      **Upstream backend** (`cuda-oxide/crates/rustc-codegen-cuda`,
-     toolchain 1.99.1, has dp4a + libm-to-libdevice). The old fork
+     toolchain 1.99.1, has dp4a + libm-to-libdevice). Building any crate
+     with `#[verify]` Lean obligations (currently oxide-gemv-q4k) also
+     requires Lean 4 on PATH: install elan (`curl -sSfL
+     https://elan.lean-lang.org/elan-init.sh | sh`) and `elan default
+     stable` so `lake` resolves -- otherwise the build fails with
+     "lean verifier: could not locate `lake`" (hit on the GB10 host,
+     2026-12-01). The old fork
      (mma.sync, invariant.load) was dropped 2026-10-29: no tempura
      kernel used the fork-only features. DIVERGENCE-FREE POLICY
      (2026-11-10): tempura builds exclusively against upstream main --

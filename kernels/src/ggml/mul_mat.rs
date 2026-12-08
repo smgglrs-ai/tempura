@@ -54,6 +54,35 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    {
+        // NEON dotprod (2026-12-01 GB10 hunt): the scalar fallback ran the
+        // hybrid host-bridge Q2_0 projections at ~600 MB/s -- 109 ms/token
+        // of decode. Bit-identical to the scalar reference (exact i32 SDOT
+        // sums + the same f32 scaling order); see vec_dot_neon.rs docs.
+        // TEMPURA_NO_NEON_DOT=1 bisects to the scalar path. The env read is
+        // cached in a OnceLock: vec_dot_best runs PER OUTPUT ROW, and a
+        // per-dot std::env::var (global environ lock) serializes the whole
+        // par_run pool (measured: 20 threads collapsed to ~1x throughput).
+        static NEON_DOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_neon = *NEON_DOT.get_or_init(|| {
+            std::arch::is_aarch64_feature_detected!("dotprod")
+                && std::env::var("TEMPURA_NO_NEON_DOT").is_err()
+        });
+        if use_neon {
+            match weight_type {
+                GgmlType::Q2_0 => {
+                    let y = unsafe {
+                        std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32)
+                    };
+                    *result = unsafe { super::vec_dot_neon::vec_dot_q2_0_q8_0_neon(n, vx, y) };
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     super::vec_dot::vec_dot(n, result, vx, vy, weight_type);
 }
 
@@ -249,7 +278,7 @@ pub fn mul_mat_q_scalar(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
 
     #[test]

@@ -37,18 +37,14 @@ pub fn neon_fp16_to_fp32(h: u16) -> f32 {
     unsafe {
         use std::arch::aarch64::*;
         let v = vdup_n_f16(f16::from_bits(h));
-        vcvt_f32_f16(v).as_array()[0]
+        vgetq_lane_f32(vcvt_f32_f16(v), 0)
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn neon_fp32_to_fp16(f: f32) -> u16 {
-    unsafe {
-        use std::arch::aarch64::*;
-        let v = vdup_n_f32(f);
-        vcvt_f16_f32(v).as_array()[0].to_bits()
-    }
+    half::f16::from_f32(f).to_bits()
 }
 
 // PowerPC POWER9 FP16 conversion -- uses inline asm mtfprd / xscvhpdp / frsp.
@@ -196,8 +192,9 @@ pub mod neon {
     }
 
     // GGML_F16x8_FMA(a, b, c) = vfmaq_f16(a, b, c)
+    // NOTE: #[inline(always)] is rejected on #[target_feature] fns.
     #[target_feature(enable = "fp16")]
-    #[inline(always)]
+    #[inline]
     pub unsafe fn f16x8_fma(a: float16x8_t, b: float16x8_t, c: float16x8_t) -> float16x8_t {
         vfmaq_f16(a, b, c)
     }

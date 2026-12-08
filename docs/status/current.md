@@ -4662,6 +4662,92 @@ cutile tests 272/272 on fishtank, det=OK at every measured (J,S) point.)**
   state; the dead agent's 7691 -> 8681-8728 sweep was the slow state —
   the +13% same-session delta is the honest number). Engine cutile
   tests 272/272 post-fix, local workspace 975/0 post-fix. MERGED.
+**STATUS 2026-12-01c (GB10 Bonsai q2-gpu perf round — branch `aarch64-gpu-perf`,
+dev hosts GB10 d33b/9b99: the 20-30x Ternary-Bonsai-2-4B-Q2_0 regression
+diagnosed to THREE stacked causes; one fixed in-tree (NEON host-bridge dot,
+prefill 8-10 -> 12 tok/s), two recorded as open. DIAGNOSIS (nsys/ncu on
+d33b, decode 176 ms/token): (1) CPU: the hybrid host-bridged attention (8
+layers, Q2_0 q/k/v/o qmm through the mmap weights) ran the SCALAR
+vec_dot fallback at ~0.85 GB/s = 91-109 ms/token — `vec_dot_best` only had
+x86_64/AVX2 dispatch. Fixed: `ggml/vec_dot_neon.rs` adds an aarch64
+dotprod (SDOT) Q2_0 x Q8_0 kernel, BIT-IDENTICAL to the scalar reference
+(exact i32 SDOT sums + the same per-half f32 scaling order; unit test
+asserts bit equality; end-to-end logits fingerprint 766749948761979
+UNCHANGED). Bridge: 55 -> 26.5 ms/token decode, 8.2 -> 4.7 s prefill
+(TODO-quality: none needed, bit-identical). PITFALL FIXED EN ROUTE: a
+per-dot `std::env::var` in the dispatch (TEMPURA_NO_NEON_DOT knob) takes
+the global environ lock and collapses the 20-thread staticpar pool to
+~1x throughput — env reads in per-row hot paths must be OnceLock-cached
+(the knob now is). (2) GPU: the SM clock is PINNED AT 604 MHz of a 3003
+MHz max on these GB10s under full load (9-11 W, no throttle reasons
+active; `nvidia-smi -lgc` is a silent no-op on this platform). Confirmed
+three ways: nvidia-smi during decode (604 MHz @ 95% util), ncu (SM
+Frequency 601 MHz), and instruction-count arithmetic (q2_0_gemv_decode
+n=9216,k=2560: 14.7M instructions in 234 us matches 48 SM x 4 schedulers
+x 604 MHz x 0.65 issue — the kernel is ISSUE-BOUND, i.e. the kernels are
+instruction-efficient but the clock caps them ~5x below the advertised
+max; the 273 GB/s memory-bound floor is unreachable). This explains why
+the oxide q2 kernels (decode GEMV ~27 GB/s effective, rows kernel ~20 ms
+per launch independent of m) look 10-30x off: they were tuned on a 5090
+whose clocks actually boost. Decode budget @ 604 MHz: 43 ms
+q2_0_gemv_decode (168 launches) + 33 ms cutile_gemv_coalesced + 15 ms
+hd_butterfly + 12 ms gdn_recurrent + 26.5 ms CPU bridge + ~45 ms
+sync/launch gaps = ~176 ms. (3) Prefill additionally pays the rows
+kernel ~20 ms x 336 launches = 6.7 s GPU per 128-token forward (same
+issue-bound 604 MHz limit; the sm_121 PTX rebuild + the wrapper grid fix
+(ceil(n/4) -> ceil(n/8), the tail half of the 2x over-launch staged x
+through smem for nothing) moved prefill 8 -> 12 tok/s together with the
+NEON bridge but the kernel itself needs a dp4a/tensor-core class rewrite
+to go further at this clock). Also fixed: oxide_q2_gemv_host grid
+over-launch (3 sites); tools/oxide-gemv PTX rebuilt with
+`cargo oxide build --arch sm_121` (was generic sm_80 JIT; correctness
+suite PASS incl. rows-vs-decode bit identity; crate-root sidecar updated
+on the dev hosts — UNTRACKED artifact, copy via the gpu-remote.sh PTX
+pattern). New CPU-only bench `bench-host-sublayers` (no CUDA init) +
+TEMPURA_QMM_TIMING opt-in sub-timers in the deltanet_host qmm bridge.
+OPEN: (a) GPU attention to remove the host bridge (the recorded
+follow-up; the bridge is still 26.5 ms/token), (b) the 604 MHz clock cap
+is platform-level — worth a driver/firmware check with NVIDIA; identical
+kernel timings on 9b99 and d33b say it is not host-specific, (c) Q2 GEMM
+kernel work (dp4a activation quantization or the q6k-style MMQ batch
+path ported to Q2_0) is the only way to buy back the 5x at this clock,
+(d) cutile_gemv_coalesced (33 ms/token at decode — f32 GEMV users) and
+hd_butterfly (15 ms/token, ~94 launches/token) decode-path slimming.**
+
+
+**STATUS 2026-12-01b (aarch64 GPU path UP — same branch `aarch64-port`, dev
+host GB10: the full Rust→CUDA toolchain runs natively on aarch64. cuda-oxide
+`rustc-codegen-cuda` backend built with rust 1.99.1 (the SAME toolchain
+combo `scripts/gpu-remote.sh` uses on x86 — the pinned nightly-2026-04-03
+does NOT compile current cuda-oxide: rustc_public API drift in
+mir-importer), `cargo-oxide` installed, and all four oxide kernels compile
+natively: Q2_0, Q4K (incl. its Lean #[verify] obligations — elan/Lean 4.36
+installed, disjoint_writes PROVED, 3 mir.assert bounds elided), Q6K, and
+e4m3 decode-attn. All four kernel test suites PASS on the GB10 GPU (SM
+121a, PTX JIT) with CPU-reference agreement (Q2 rows kernel bit-identical
+to decode kernel; q4k/q6k max_err 0.0; attn max_diff 1e-7).
+`bench-kernels` (cuTile microbench) runs end-to-end: m>=128 matmuls
+3.2-3.7x vs the scalar-aarch64 CPU path, decode-sized GEMV still cuTile-
+slow as on x86 pre-oxide (the oxide GEMV kernels are the fix — wire them
+into bench-real-model next, needs GGUF weights on the node). CPU side:
+kernels test suite 525/525 GREEN (see previous entry).**
+
+**STATUS 2026-12-01 (aarch64 port round 1 — branch `aarch64-port`, dev host
+GB10 / Cortex-X925+A725 / RHEL 10 / nightly-2026-04-03): the FULL WORKSPACE
+now `cargo check`-compiles on aarch64. Method: non-x86 targets alias the
+arch entry points (quants_llama -> quants_llama_generic), scalar fallbacks
+where the math is cheap (q4k_dot_q8, i2s_gemv_cols, i2s_quantize_into,
+attention NEON f16 helpers), and LOUD gating for the AVX2-only fast paths
+(repacked 8x8 GEMM, tiled Q2 LUT, TL2 ternary LUT kernels — the loader
+skips TL2 repacking off x86 so the stubs are unreachable by construction).
+One REAL all-arch bug fixed as a drive-by: kernels/build.rs early-returned
+on `cargo oxide build` failure WITHOUT running ensure_ptx_file, so the
+documented crate-root-PTX fallback never fired and include_bytes!
+hard-failed fresh builds on hosts without oxide binaries. NEON/SVE
+optimization of the hot kernels is INTENTIONALLY DEFERRED (CPU runs the
+generic scalar paths); next: cuda-oxide rustc codegen backend on the GB10
+(aarch64 host, GPU is SM 121a) to bring up the NVIDIA path before the
+SIMD work.**
 
 **STATUS 2026-11-30d (prefill mma FA — the dominant remaining llama.cpp delta
 CLOSED, branch `prefill-fa`: the paged prefill attention now runs on the
