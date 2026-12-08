@@ -79,6 +79,42 @@ pub mod kernels {
         out.store(scaled / (one + exp(scaled * neg)));
     }
 
+    /// Merged down_inject column-slice extraction at ANY m (the m>1
+    /// twin of `q4_hc_lo_silu`): one [C]-tile per program over the
+    /// `cols`-wide slice starting at column `col0` of each [n_lo] row.
+    /// C must divide n_lo, col0 and cols (the wrapper pins C=4: hc=4,
+    /// lr is 4-aligned in every shipped config) so every tile lies in
+    /// one row and one slice. `apply_silu` selects the lo slice's
+    /// silu(x * inv_hc) vs the inject slice's plain x * inv_hc (the
+    /// CPU reference scales the WHOLE merged GEMM output by 1/hc
+    /// before the split). Grid: m * cols/C.
+    #[cutile::entry()]
+    pub fn q4_hc_split_silu<const C: i32>(
+        out: &mut Tensor<f32, { [C] }>,
+        src: &Tensor<f32, { [-1] }>,
+        n_lo: i32,
+        col0: i32,
+        cols: i32,
+        inv_hc: f32,
+        apply_silu: i32,
+    ) {
+        let pid = program_id(0);
+        let blocks_per_row = cols / C;
+        let t = pid / blocks_per_row;
+        let cb = pid % blocks_per_row;
+        let src_block = (t * n_lo + col0) / C + cb;
+        let x: Tile<f32, { [C] }> = src.partition(shape![C]).load([src_block]);
+        let scaled: Tile<f32, { [C] }> = x * broadcast_scalar(inv_hc, shape![C]);
+        let one: Tile<f32, { [C] }> = broadcast_scalar(1.0_f32, shape![C]);
+        let neg: Tile<f32, { [C] }> = broadcast_scalar(-1.0_f32, shape![C]);
+        let silu_v: Tile<f32, { [C] }> = scaled / (one + exp(scaled * neg));
+        let flag: Tile<i32, { [C] }> = broadcast_scalar(apply_silu, shape![C]);
+        let one_i: Tile<i32, { [C] }> = broadcast_scalar(1, shape![C]);
+        let cond: Tile<bool, { [C] }> = eq_tile(flag, one_i);
+        let v: Tile<f32, { [C] }> = select(cond, silu_v, scaled);
+        out.store(v);
+    }
+
     /// HC mix epilogue: mixed[t] = (sum_s xn[t,s] * sigmoid(gate[t,s]))
     /// * inv_hc. Stream sum in ascending s (the CPU order). Grid: m.
     /// NOTE: partition loads are BLOCK indices -- (t, s) rows are
@@ -565,6 +601,68 @@ impl CutileQwen4 {
             .map_err(err)?
         };
         Ok(Arc::new(out_p.unpartition()))
+    }
+
+    /// The m>1 merged down_inject split: lo = silu(src[..lr] * inv_hc),
+    /// inject = src[lr..lr+hc] * inv_hc, from the [m, n_lo] GEMM output
+    /// (packed rows). Returns (lo [m*lr], inject [m*hc]) (pooled).
+    pub fn split_silu(
+        &self,
+        stream: &Arc<Stream>,
+        src: &Arc<Tensor<f32>>,
+        m: usize,
+        lr: usize,
+        hc: usize,
+        n_lo: usize,
+    ) -> Result<(Arc<Tensor<f32>>, Arc<Tensor<f32>>)> {
+        const C: usize = 4;
+        if src.size() < m * n_lo || n_lo != lr + hc {
+            return Err(KernelError::DimensionMismatch {
+                expected: m * n_lo,
+                got: src.size(),
+            });
+        }
+        if n_lo % C != 0 || lr % C != 0 || hc % C != 0 {
+            return Err(KernelError::InvalidConfig(format!(
+                "split_silu: n_lo {n_lo}, lr {lr}, hc {hc} must be {C}-aligned"
+            )));
+        }
+        let lo = self.take_buf(stream, m * lr)?;
+        let inj = self.take_buf(stream, m * hc)?;
+        let srcf: Arc<Tensor<f32>> = src.reshape(&[m * n_lo]).map_err(err)?.into();
+        let inv_hc = 1.0 / hc as f32;
+        let (lo_p, _, _, _) = unsafe {
+            kernels::q4_hc_split_silu(
+                lo.partition([C]),
+                srcf.clone(),
+                n_lo as i32,
+                0,
+                lr as i32,
+                inv_hc,
+                1,
+            )
+            .generics(vec![C.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        let (inj_p, _, _, _) = unsafe {
+            kernels::q4_hc_split_silu(
+                inj.partition([C]),
+                srcf,
+                n_lo as i32,
+                lr as i32,
+                hc as i32,
+                inv_hc,
+                0,
+            )
+            .generics(vec![C.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
+        Ok((
+            Arc::new(lo_p.unpartition().reshape(&[m * lr]).map_err(err)?),
+            Arc::new(inj_p.unpartition().reshape(&[m * hc]).map_err(err)?),
+        ))
     }
 
     /// HC mix epilogue: mixed = mean_s(xn * sigmoid(gate)) [m*h]

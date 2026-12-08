@@ -1537,6 +1537,10 @@ pub struct CutileGpuModel {
     /// QSA prefill device-arm call counter (layers, the engine test's
     /// actually-ran assertion).
     q4_qsa_pf_calls: std::sync::atomic::AtomicU64,
+    /// Test override that force-disables the HC prefill device arm.
+    q4_hc_pf_test_off: Cell<bool>,
+    /// HC prefill device-arm call counter (mixers).
+    q4_hc_pf_calls: std::sync::atomic::AtomicU64,
     /// Design capacity (elements) of each decode scratch slot, set by
     /// preallocate_scratch -- the slot-heal path reallocates at this size
     /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
@@ -6304,6 +6308,8 @@ impl CutileGpuModel {
             q4_gdn_pf_calls: std::sync::atomic::AtomicU64::new(0),
             q4_qsa_pf_test_off: Cell::new(false),
             q4_qsa_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_hc_pf_test_off: Cell::new(false),
+            q4_hc_pf_calls: std::sync::atomic::AtomicU64::new(0),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: dw_mxfp4_tiled,
             mxfp4_gemm,
@@ -6804,6 +6810,8 @@ impl CutileGpuModel {
             q4_gdn_pf_calls: std::sync::atomic::AtomicU64::new(0),
             q4_qsa_pf_test_off: Cell::new(false),
             q4_qsa_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_hc_pf_test_off: Cell::new(false),
+            q4_hc_pf_calls: std::sync::atomic::AtomicU64::new(0),
             is_hybrid: false,
             layer_kinds: None,
             hadamard: None,
@@ -29103,6 +29111,163 @@ impl CutileGpuModel {
     pub(crate) fn q4_qsa_prefill_calls(&self) -> u64 {
         self.q4_qsa_pf_calls
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// In-process gate for the HC prefill device arm (the engine
+    /// test's bisect).
+    pub(crate) fn set_q4_hc_prefill_off(&self, off: bool) {
+        self.q4_hc_pf_test_off.set(off);
+    }
+
+    /// Number of HC mixers that took the prefill device arm.
+    pub(crate) fn q4_hc_prefill_calls(&self) -> u64 {
+        self.q4_hc_pf_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// m>1 GEMM from a DEVICE-resident activation (the HC mixer arm's
+    /// twin of `q4_gemm_rows_d2d`): the exact bridge dispatch with the
+    /// activation never crossing to the host. The quant fast paths
+    /// require the activation EXACTLY [m, k] (k_pad == k -- the pow2
+    /// dims of every shipped qwen4 config); otherwise None (the host
+    /// mixer covers).
+    fn q4_gemm_dev_d2d(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        name: &str,
+        m: usize,
+        k: usize,
+        slot: usize,
+    ) -> Option<Arc<Tensor<f32>>> {
+        if let Some(dw) = self.device_weights.get(name) {
+            let a2 = self.pad_prefill_activation_for_f32_gemm(a, m, k, dw.k_pad);
+            return Some(
+                self.matmul
+                    .forward_bt_device_to_device(&a2, &dw.tensor, m, dw.n, dw.k_pad)
+                    .expect("q4_gemm_dev_d2d: f32 GEMM failed"),
+            );
+        }
+        let k_store = self
+            .device_weights_q4k
+            .get(name)
+            .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+            .or_else(|| {
+                self.device_weights_q6k
+                    .get(name)
+                    .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .or_else(|| {
+                self.device_weights_q2
+                    .get(name)
+                    .map(|d| d.k_blocks * Q2_0_QK)
+            })?;
+        let pad = next_pow2(k_store.div_ceil(BK) * BK);
+        if pad != k || a.size() != m * k {
+            return None;
+        }
+        Some(self.gemm_any_d2d_slot(a, name, m, slot))
+    }
+
+    /// HC mixer for PREFILL chunks (stage 4, round 3): the elementwise
+    /// chain on the device (grouped RMSNorm, the 1/hc-scaled lo/inject
+    /// split + silu, the stream-mean mix) with both mixer GEMMs d2d --
+    /// the activations stay on the device between them. Returns
+    /// (mixed [m*h], inject [m*hc]); the head mixer (plain down, no
+    /// inject) returns zero inject (the caller ignores it). A per-
+    /// mixer fallback to the host path is safe (no state).
+    /// TEMPURA_NO_Q4_HC_PREFILL=1 bisects.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn q4_hc_mix_prefill_gpu(
+        &self,
+        m: usize,
+        h: usize,
+        hc: usize,
+        lr: usize,
+        norm_name: &str,
+        down_name: &str,
+        up_name: &str,
+        res_hc: &[f32],
+        head: bool,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        if self.q4_hc_pf_test_off.get()
+            || std::env::var("TEMPURA_NO_Q4_HC_PREFILL").as_deref() == Ok("1")
+            || m == 0
+            || res_hc.len() < m * h * hc
+        {
+            return None;
+        }
+        let hc_dim = h * hc;
+        let n_lo = if head { lr } else { lr + hc };
+        let stream = self.matmul.stream();
+        let eps = self.config.layer_norm_eps;
+        let mut rs_guard = self.q4_res.borrow_mut();
+        let rs = rs_guard.as_mut()?;
+        let norm_w = rs.small.get(norm_name)?.clone();
+        let on_device = |name: &str| {
+            self.device_weights.contains_key(name)
+                || self.device_weights_q4k.contains_key(name)
+                || self.device_weights_q6k.contains_key(name)
+                || self.device_weights_q2.contains_key(name)
+        };
+        if !on_device(down_name) || !on_device(up_name) {
+            return None;
+        }
+        // 1. upload the residual + grouped RMSNorm
+        let xn_src: Arc<Tensor<f32>> = Arc::new(
+            api::copy_host_vec_to_device(&Arc::new(res_hc[..m * hc_dim].to_vec()))
+                .sync_on(stream)
+                .expect("q4_hc_mix_prefill_gpu: res upload failed"),
+        );
+        let xn = rs
+            .q
+            .hc_norm(stream, &xn_src, m, h, hc, eps)
+            .expect("q4_hc_mix_prefill_gpu: hc_norm");
+        let xn2: Arc<Tensor<f32>> = xn
+            .reshape(&[m, hc_dim])
+            .expect("q4_hc_mix_prefill_gpu: xn reshape")
+            .into();
+        // 2. the down (or merged down_inject) GEMM, d2d
+        let d = self.q4_gemm_dev_d2d(&xn2, down_name, m, hc_dim, SLOT_Q4_HC_DOWN)?;
+        // 3. the lo/inject split (or the plain head-mixer lo)
+        let (lo, inj) = if head {
+            let lo = rs
+                .q
+                .lo_silu(stream, &d, m, lr, hc, n_lo)
+                .expect("q4_hc_mix_prefill_gpu: head lo_silu");
+            (lo, None)
+        } else {
+            let (lo, inj) = rs
+                .q
+                .split_silu(stream, &d, m, lr, hc, n_lo)
+                .expect("q4_hc_mix_prefill_gpu: split_silu");
+            (lo, Some(inj))
+        };
+        // 4. the up GEMM, d2d
+        let lo2: Arc<Tensor<f32>> = lo
+            .reshape(&[m, lr])
+            .expect("q4_hc_mix_prefill_gpu: lo reshape")
+            .into();
+        let gate = self.q4_gemm_dev_d2d(&lo2, up_name, m, lr, SLOT_Q4_HC_UP)?;
+        // 5. the stream-mean mix
+        let mixed = rs
+            .q
+            .hc_mix(stream, &xn, &gate, m, h, hc)
+            .expect("q4_hc_mix_prefill_gpu: hc_mix");
+        rs.q.ret_arc(xn);
+        rs.q.ret_arc(lo);
+        let mixed_host = self.download_device_tensor(&mixed);
+        rs.q.ret_arc(mixed);
+        let inj_host = match inj {
+            Some(inj) => {
+                let v = self.download_device_tensor(&inj);
+                rs.q.ret_arc(inj);
+                v
+            }
+            None => vec![0.0f32; m * hc],
+        };
+        self.q4_hc_pf_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some((mixed_host, inj_host))
     }
 
     /// Grouped MoE decode from a DEVICE input row (the

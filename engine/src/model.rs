@@ -15355,6 +15355,55 @@ mod tests {
         );
     }
 
+    /// The HC mixer device arm (stage 4 round 3): the whole mixer chain
+    /// (grouped RMSNorm -> down GEMM -> lo/inject split + silu -> up
+    /// GEMM -> stream-mean mix) on the device against the host mixer on
+    /// the same weights, including the head-mixer (plain down) form.
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_hc_prefill_gpu_matches_host() {
+        let cfg = qwen4_tiny_config();
+        let prompt: Vec<u32> = (0..16).collect();
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_random_weights(&cfg, 11));
+        assert!(wrapper.gpu_model.is_some(), "GPU model upload failed");
+        let mut s_on = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits_on = wrapper.forward(&mut s_on, &prompt);
+        let calls = wrapper.gpu_model.as_ref().unwrap().q4_hc_prefill_calls();
+        eprintln!("[q4-hc-pf-test] device arm mixers: {calls}");
+        assert!(
+            calls >= 9,
+            "HC prefill device arm never ran (eligible tiny config)"
+        );
+
+        wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .set_q4_hc_prefill_off(true);
+        let mut s_off = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits_off = wrapper.forward(&mut s_off, &prompt);
+        let calls_off = wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .q4_hc_prefill_calls();
+        assert_eq!(calls_off, calls, "the bisected arm still ran");
+
+        let max_diff = logits_on
+            .iter()
+            .zip(logits_off.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-hc-pf-test] arm on-vs-off logits max diff = {max_diff:.3e}");
+        assert!(
+            max_diff <= 1e-3,
+            "HC prefill device arm diverges from host: max diff {max_diff:.3e}"
+        );
+        assert!(logits_on.iter().all(|v| v.is_finite()));
+    }
+
     /// qwen4 tiny config with MoE-blob-eligible shapes: h=256 (Q4K
     /// block multiple; also == ple.n_heads * ple.head_dim, the PLE
     /// embedding-width invariant), e_inter=1152 (NOT Q6K-divisible --

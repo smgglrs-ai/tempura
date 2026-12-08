@@ -378,6 +378,26 @@ fn hc_mix(
     let lr = q4.hc_low_rank;
     let eps = cfg.layer_norm_eps;
 
+    // the converter writes the MERGED [down | inject] tensor for the trunk
+    // mixers; the final head mixer has a plain down [hc_dim, lr] and no
+    // inject. Detect by the weight's output width.
+    let down_cols = qw
+        .typed_out_cols(down_name, hc_dim)
+        .or_else(|| qw.get_f32(down_name).map(|w| w.len() / hc_dim));
+    let head = down_cols == Some(lr);
+
+    // -- device mixer arm (stage 4, round 3): the whole elementwise
+    // chain + both GEMMs d2d on the device. Per-mixer fallback is safe
+    // (no state). TEMPURA_NO_Q4_HC_PREFILL=1 bisects.
+    #[cfg(feature = "cutile")]
+    if let Some(g) = exec.gpu {
+        if let Some((mixed_d, inject_d)) = g.q4_hc_mix_prefill_gpu(
+            m, h, hc, lr, norm_name, down_name, up_name, res_hc, head,
+        ) {
+            return (mixed_d, inject_d);
+        }
+    }
+
     // grouped RMSNorm: reduce over one stream, scale with the [h, hc] gamma
     let mut xn = vec![0.0f32; m * hc_dim];
     xn.copy_from_slice(res_hc);
@@ -393,13 +413,7 @@ fn hc_mix(
 
     let mut lo = vec![0.0f32; m * lr];
     let mut inject = vec![0.0f32; m * hc];
-    // the converter writes the MERGED [down | inject] tensor for the trunk
-    // mixers; the final head mixer has a plain down [hc_dim, lr] and no
-    // inject. Detect by the weight's output width.
-    let down_cols = qw
-        .typed_out_cols(down_name, hc_dim)
-        .or_else(|| qw.get_f32(down_name).map(|w| w.len() / hc_dim));
-    if down_cols == Some(lr) {
+    if head {
         // head mixer: plain down, no inject
         exec.qmm(qw, &xn, down_name, &mut lo, m, lr, hc_dim);
         for v in lo.iter_mut() {
