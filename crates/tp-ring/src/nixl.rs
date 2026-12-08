@@ -276,6 +276,89 @@ impl RingWire for NixlWire {
         Ok(())
     }
 
+    /// Round 24 merged write: a driver run (consecutive segments of one
+    /// step, contiguous locally and at the receiver — RS runs stay within
+    /// one slot-ring revolution, AG runs within one chunk) becomes ONE
+    /// NIXL Write with ONE notification covering the whole tag range.
+    /// Byte-identical to per-segment posts by the driver's contiguity
+    /// rules; only WHEN bytes move changes, never the reduction order.
+    fn post_batch(
+        &mut self,
+        segs: &[(crate::schedule::Seg, SegmentDest)],
+        first_tag: u64,
+    ) -> Result<(), RingError> {
+        if segs.is_empty() {
+            return Ok(());
+        }
+        use crate::prof;
+        let _g_create = prof::time(prof::XFER_CREATE);
+        let elo = segs[0].0.elo;
+        let ehi = segs[segs.len() - 1].0.ehi;
+        // Contiguity contract (driver-guaranteed; verified here because a
+        // violation would silently corrupt the peer's stage buffer):
+        // consecutive segs share local range endpoints + step, and RS dests
+        // are consecutive slots (AG dests are implied by elo).
+        for w in segs.windows(2) {
+            if w[0].0.ehi != w[1].0.elo || w[0].0.step != w[1].0.step {
+                return Err(RingError(format!(
+                    "rank {}: non-contiguous run ({}..{} then {}..{}, steps {} {})",
+                    self.rank,
+                    w[0].0.elo,
+                    w[0].0.ehi,
+                    w[1].0.elo,
+                    w[1].0.ehi,
+                    w[0].0.step,
+                    w[1].0.step
+                )));
+            }
+            match (w[0].1, w[1].1) {
+                (SegmentDest::StageSlot(a), SegmentDest::StageSlot(b)) => {
+                    if b != a + 1 {
+                        return Err(RingError(format!(
+                            "rank {}: RS run slot jump {} -> {}",
+                            self.rank, a, b
+                        )));
+                    }
+                }
+                (SegmentDest::DataAt(_), SegmentDest::DataAt(_)) => {}
+                _ => return Err(RingError(format!("rank {}: mixed run dests", self.rank))),
+            }
+        }
+        let len_bytes = (ehi - elo) * 4;
+        let (remote_base, remote_off) = match segs[0].1 {
+            SegmentDest::StageSlot(slot) => {
+                (self.succ.stage_addr, (slot * self.slot_elems * 4) as u64)
+            }
+            SegmentDest::DataAt(e) => (self.succ.data_addr, (e * 4) as u64),
+        };
+        let local = Self::dlist(self.data.addr() + (elo * 4) as u64, len_bytes)?;
+        let remote = Self::dlist(remote_base + remote_off, len_bytes)?;
+        let mut args = OptArgs::new().map_err(|e| RingError(format!("optargs: {e:?}")))?;
+        args.set_has_notification(true)
+            .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
+        // Range notification "R#<lo>-<hi>": the single write's completion
+        // places ALL the run's bytes, so every covered tag is deliverable —
+        // one notification AM instead of one per segment (round 24).
+        args.set_notification_message(
+            format!("R#{first_tag}-{}", first_tag + segs.len() as u64 - 1).as_bytes(),
+        )
+        .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
+        let req = self
+            .agent
+            .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
+            .map_err(|e| RingError(format!("rank {}: create xfer: {e:?}", self.rank)))?;
+        drop(_g_create);
+        let _g_post = prof::time(prof::XFER_POST);
+        self.agent
+            .post_xfer_req(&req, None)
+            .map_err(|e| RingError(format!("rank {}: post xfer: {e:?}", self.rank)))?;
+        drop(_g_post);
+        prof::tag_posted(first_tag);
+        self.data_reqs.push_back(req);
+        self.data_tags.push_back(first_tag);
+        Ok(())
+    }
+
     fn post_ack(&mut self, value: u64) -> Result<(), RingError> {
         if value == self.ack_last_posted {
             return Ok(());
@@ -371,17 +454,37 @@ impl RingWire for NixlWire {
             for (_agent, msgs) in drained {
                 for m in msgs {
                     if let Some(t) = m.strip_prefix("R#") {
-                        match t.parse::<u64>() {
-                            Ok(t) => {
-                                prof::tag_notif_seen(t);
-                                self.arrivals.push_back(t);
+                        // Round 24: a merged run's notification covers a tag
+                        // RANGE "lo-hi" (one write placed all of them); the
+                        // single-segment form "n" is the v1 protocol.
+                        let (lo, hi) = match t.split_once('-') {
+                            Some((a, b)) => (
+                                a.parse::<u64>().map_err(|_| {
+                                    RingError(format!(
+                                        "rank {}: malformed tag notification {:?}",
+                                        self.rank, m
+                                    ))
+                                })?,
+                                b.parse::<u64>().map_err(|_| {
+                                    RingError(format!(
+                                        "rank {}: malformed tag notification {:?}",
+                                        self.rank, m
+                                    ))
+                                })?,
+                            ),
+                            None => {
+                                let n = t.parse::<u64>().map_err(|_| {
+                                    RingError(format!(
+                                        "rank {}: malformed tag notification {:?}",
+                                        self.rank, m
+                                    ))
+                                })?;
+                                (n, n)
                             }
-                            Err(_) => {
-                                return Err(RingError(format!(
-                                    "rank {}: malformed tag notification {:?}",
-                                    self.rank, m
-                                )))
-                            }
+                        };
+                        prof::tag_notif_seen(hi);
+                        for tag in lo..=hi {
+                            self.arrivals.push_back(tag);
                         }
                     }
                     // everything else is a nixl/UCX internal notification

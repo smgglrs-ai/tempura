@@ -49,6 +49,25 @@ pub trait RingWire {
         dest: SegmentDest,
         tag: u64,
     ) -> Result<(), RingError>;
+    /// Post a RUN of consecutive, contiguous segments as one logical
+    /// transfer covering tags `[first_tag, first_tag + segs.len())` —
+    /// round 24's notification/post coalescing. The default posts per
+    /// segment (the v1 protocol); transports that can merge the run into
+    /// ONE write with ONE notification (NIXL/UCX) override this. The
+    /// driver only builds runs that are contiguous in the sender's data
+    /// buffer AND at the receiver's destination (RS: consecutive stage
+    /// slots without wrap; AG: consecutive data offsets), so the merge is
+    /// byte-identical to the per-segment posts.
+    fn post_batch(
+        &mut self,
+        segs: &[(crate::schedule::Seg, SegmentDest)],
+        first_tag: u64,
+    ) -> Result<(), RingError> {
+        for (i, (s, d)) in segs.iter().enumerate() {
+            self.post_segment(s.elo, s.ehi, *d, first_tag + i as u64)?;
+        }
+        Ok(())
+    }
     /// Post (or refresh) the reverse ack write carrying the latest consumed
     /// count to the predecessor. Called every loop iteration; transports
     /// should no-op when the value is unchanged or the ack pool is briefly
@@ -210,7 +229,13 @@ pub fn run_allreduce(
                         let slot = (rs_idx % cfg.slots as u64) as usize;
                         w.reduce_stage_into_data(seg.elo, seg.ehi, slot)?;
                         rs_consumed += 1;
-                        w.post_ack(rs_consumed)?;
+                        // NOTE (round 24): no per-arrival ack post — the
+                        // loop-level `post_ack(rs_consumed)` below batches
+                        // the reverse write once per spin (a merged
+                        // notification can deliver many arrivals in one
+                        // pass; one ack per pass is the ack-batching lever).
+                        // Deadlock-safe: the outer loop always reaches the
+                        // loop-level post_ack before blocking again.
                     }
                     crate::schedule::Phase::AllGather => {
                         // The predecessor wrote the range directly into our
@@ -248,36 +273,86 @@ pub fn run_allreduce(
             }
         }
 
-        // Sends, gated per segment: data dependency first, slot backpressure
-        // second, req-object cap last.
+        // Sends, gated per RUN of coalescible segments (round 24): a run is
+        // a maximal sequence of consecutive schedule segments of the SAME
+        // step whose data dependencies are all satisfied and whose RS
+        // segment sequence does not wrap the stage slots — contiguous in
+        // the sender's buffer and at the receiver's destination, so the
+        // transport can merge it into ONE write + ONE notification.
+        // Gates: data dependency per segment, slot backpressure on the
+        // run's LAST RS segment (monotone in rs_idx), req-object cap per
+        // post (a run is one post).
         while next_send < send_total {
-            let seg = my[next_send];
-            let dep_ok = seg.step == 0 || recv_seg_done[(seg.step - 1) as usize] > seg.seg_idx;
-            if !dep_ok {
+            let first = my[next_send];
+            let dep_ok = |i: usize| -> bool {
+                let seg = my[i];
+                seg.step == 0 || recv_seg_done[(seg.step - 1) as usize] > seg.seg_idx
+            };
+            if !dep_ok(next_send) {
                 break;
             }
-            let tag = ctx.out_base + next_send as u64;
-            if seg.phase == crate::schedule::Phase::ReduceScatter {
-                let rs_idx = ctx.rs_base + my_rs[next_send];
+            // Maximal coalescible run starting at next_send.
+            let mut run_end = next_send;
+            while run_end < send_total {
+                let seg = my[run_end];
+                if run_end > next_send && seg.step != first.step {
+                    break;
+                }
+                if !dep_ok(run_end) {
+                    break;
+                }
+                if seg.phase == crate::schedule::Phase::ReduceScatter {
+                    let rs_idx = ctx.rs_base + my_rs[run_end];
+                    // Consecutive RS segments land in consecutive stage
+                    // slots; stop before the slot-ring wrap so the run
+                    // stays one contiguous remote range.
+                    if run_end > next_send && (rs_idx % cfg.slots as u64) == 0 {
+                        break;
+                    }
+                }
+                run_end += 1;
+            }
+            // Slot backpressure: the run's last RS segment decides (the
+            // gate is monotone in rs_idx); truncate to the longest prefix
+            // whose last RS segment passes.
+            while run_end > next_send {
+                let last = my[run_end - 1];
+                if last.phase != crate::schedule::Phase::ReduceScatter {
+                    break;
+                }
+                let rs_idx = ctx.rs_base + my_rs[run_end - 1];
                 if rs_idx >= cfg.slots as u64 && w.ack_value() < rs_idx + 1 - cfg.slots as u64 {
                     // ack < rs_idx - slots + 1: the slot this post would
                     // reuse (rs_idx % slots, last written at rs_idx -
                     // slots) is not yet reported consumed.
+                    run_end -= 1;
+                } else {
                     break;
                 }
+            }
+            if run_end == next_send {
+                // The run's first segment is itself ack-blocked.
+                break;
             }
             if w.outstanding() >= MAX_OUTSTANDING {
                 break;
             }
-            let dest = match seg.phase {
-                crate::schedule::Phase::ReduceScatter => {
-                    let rs_idx = ctx.rs_base + my_rs[next_send];
-                    SegmentDest::StageSlot((rs_idx % cfg.slots as u64) as usize)
-                }
-                crate::schedule::Phase::AllGather => SegmentDest::DataAt(seg.elo),
-            };
-            w.post_segment(seg.elo, seg.ehi, dest, tag)?;
-            next_send += 1;
+            let batch: Vec<(crate::schedule::Seg, SegmentDest)> = my[next_send..run_end]
+                .iter()
+                .enumerate()
+                .map(|(k, &seg)| {
+                    let dest = match seg.phase {
+                        crate::schedule::Phase::ReduceScatter => {
+                            let rs_idx = ctx.rs_base + my_rs[next_send] + k as u64;
+                            SegmentDest::StageSlot((rs_idx % cfg.slots as u64) as usize)
+                        }
+                        crate::schedule::Phase::AllGather => SegmentDest::DataAt(seg.elo),
+                    };
+                    (seg, dest)
+                })
+                .collect();
+            w.post_batch(&batch, ctx.out_base + next_send as u64)?;
+            next_send = run_end;
         }
 
         // Completions + the deferred ack flush (post_ack no-ops when the
