@@ -20,6 +20,27 @@ Hardware-agnostic core, Rust-native acceleration:
   - NPU libraries (stubs today: `npu-intel`, `npu-qualcomm` features),
   - NVIDIA via cuda-oxide (https://github.com/NVlabs/cuda-oxide).
 
+**GB10 CLUSTER (TP phase substrate, 2026-12-08):** three DGX Spark-class
+nodes — gx10-9b99.local (192.168.1.91), gx10-a772.local (192.168.1.92),
+gx10-d33b.local (192.168.1.93); aarch64 Grace-Blackwell (sm_121), 20 cores,
+122 GB UNIFIED memory (device memory IS host memory — no cuda_copy needed in
+UCX for device-adjacent transfers), driver 620.70.10, CUDA 13.5 (nvcc at
+/usr/local/cuda-13.5/bin, OFF PATH), RHEL 10.3, rustc 1.100.1 + the pinned
+nightly-2026-04-03 aarch64. **d33b IS OFF-LIMITS** (a 59 GB vLLM engine runs
+there — read-only checks only; never build/bench/load it). **origin/main does
+NOT build on aarch64** until the aarch64-port branch merges (44+ errors in
+tempura-kernels: unstable f16/NEON stdarch on the pinned nightly, x86-only
+vec_dot/gemm symbols referenced outside their cfg gates, is_x86_feature_
+detected used on aarch64) — the port session owns that fix. Fabric: every
+node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);
+9b99↔a772 rides 10.12.0.0/31 (enp1s0f0np0↔enp1s0f1np1) and 10.12.2.0/31
+(enP2p1s0f0np0↔enP2p1s0f1np1); measured TCP ~97-99 Gb/s (4-stream iperf3),
+single-stream ~45 Gb/s. NIXL 1.5.2 + UCX 1.23.0 at ~/.local/{nixl152,ucx123}
+on 9b99+a772 (DRAM stack; a nixl UCX plugin refuses any explicit UCX_TLS
+without cuda_copy when GPUs are visible — pin UCX_NET_DEVICES only, leave
+UCX_TLS unset). The GB10s have NO github ssh access — sync via git bundles
+(~/git-bundles) over ssh; gate: scripts/tp-fabric-smoke/run.sh.
+
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
 inference the flagship verification showcase.
