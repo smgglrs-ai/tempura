@@ -631,7 +631,7 @@ impl CutileQwen4 {
         let inj = self.take_buf(stream, m * hc)?;
         let srcf: Arc<Tensor<f32>> = src.reshape(&[m * n_lo]).map_err(err)?.into();
         let inv_hc = 1.0 / hc as f32;
-        let (lo_p, _, _, _) = unsafe {
+        let (lo_p, _, _, _, _, _, _) = unsafe {
             kernels::q4_hc_split_silu(
                 lo.partition([C]),
                 srcf.clone(),
@@ -645,7 +645,7 @@ impl CutileQwen4 {
             .async_on(stream)
             .map_err(err)?
         };
-        let (inj_p, _, _, _) = unsafe {
+        let (inj_p, _, _, _, _, _, _) = unsafe {
             kernels::q4_hc_split_silu(
                 inj.partition([C]),
                 srcf,
