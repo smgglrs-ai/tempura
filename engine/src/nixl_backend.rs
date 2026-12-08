@@ -95,7 +95,7 @@
 
 
 use crate::net_transfer::{
-    arena_bytes_for_slot, parse_framed_partial, session_stream_bytes, Arrived, SeqOutcome, SeqTracker,
+    arena_bytes_for_slot, parse_framed_partial, session_stream_bytes, session_stream_bytes_with_state, Arrived, SeqOutcome, SeqTracker,
     SessionHeader, ShippedPage, TransferEndpoint, TransferError,
 };
 use nixl_sys::{
@@ -537,12 +537,17 @@ pub fn model_arena_bytes(config: &crate::config::ModelConfig) -> usize {
     // The transfer block size the coordinator and eval harness ship with
     // (server PAGE_BLOCK_SIZE / eval PD_BLOCK_SIZE, both 4).
     let block_size = 4usize;
-    let total = session_stream_bytes(
+    // Round 20: the qwen4/GDN extra state rides one additional page —
+    // the worst-case word count is config-derived (generous bounds; an
+    // overestimate only costs arena bytes, see extra_state_wire_words).
+    let state_words = crate::session::extra_state_wire_words(config).unwrap_or(0);
+    let total = session_stream_bytes_with_state(
         config.max_seq_len,
         kv_slots,
         kv_row,
         config.vocab_size,
         block_size,
+        state_words,
     )
     .and_then(arena_bytes_for_slot);
     let total = match total {
@@ -2588,6 +2593,7 @@ mod tests {
             position: 10 + off,
             seed: 7 + off as u64,
             last_logits: vec![0.25, -0.5, 1.5],
+            extra: None,
         }
     }
 

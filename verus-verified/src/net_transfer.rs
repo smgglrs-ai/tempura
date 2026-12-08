@@ -27,12 +27,16 @@ pub struct PageId {
 pub struct PageAssemblerState {
     pub num_layers: nat,
     pub blocks_per_layer: nat,
+    /// Round 20: extra state pages (qwen4 QSA/GDN) counted toward
+    /// hydration exactly like KV pages — the same insert/dedup path,
+    /// an additive term in `expected`.
+    pub state_pages: nat,
     pub pages: Seq<nat>,
     pub duplicates: nat,
 }
 
 pub open spec fn expected(asm: &PageAssemblerState) -> nat {
-    asm.num_layers * asm.blocks_per_layer
+    asm.num_layers * asm.blocks_per_layer + asm.state_pages
 }
 
 pub open spec fn enc(id: PageId, blocks_per_layer: nat) -> nat {

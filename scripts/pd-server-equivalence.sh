@@ -54,7 +54,7 @@ SIDECAR=127.0.0.1:9765
 PROMPT="${PROMPT:-The capital of France is}"
 MAX_TOKENS="${MAX_TOKENS:-16}"
 
-BIN=target/debug/tempura
+BIN="${BIN:-target/debug/tempura}"
 cargo build -p tempura --features "$PD_FEATURES"
 
 OUT_DIR=$(mktemp -d /tmp/opencode/pd-srv.XXXXXX)

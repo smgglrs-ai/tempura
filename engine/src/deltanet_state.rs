@@ -103,6 +103,12 @@ impl DeltaNetState {
     pub fn to_transfer(&self) -> DeltaNetStateTransfer {
         DeltaNetStateTransfer {
             states: self.states.clone(),
+            // the conv histories are part of the resumable state: the
+            // GDN conv1d reads them for the first (kernel-1) tokens of
+            // any continued sequence (qwen4 decode resume, PD handoff).
+            // They are NOT derivable from the recurrence states or the
+            // KV cache, so the transfer must carry them.
+            conv_states: self.conv_states.clone(),
             num_heads: self.num_heads,
             head_dim: self.head_dim,
         }
@@ -110,7 +116,13 @@ impl DeltaNetState {
 
     pub fn from_transfer(transfer: DeltaNetStateTransfer) -> Self {
         let num_deltanet_layers = transfer.states.len();
-        let conv_states = (0..num_deltanet_layers).map(|_| Vec::new()).collect();
+        let conv_states = if transfer.conv_states.len() == num_deltanet_layers {
+            transfer.conv_states
+        } else {
+            // legacy shape (pre-conv-state transfers): empty histories —
+            // the GDN conv re-warms from zeros
+            (0..num_deltanet_layers).map(|_| Vec::new()).collect()
+        };
         Self {
             states: transfer.states,
             conv_states,
@@ -149,6 +161,11 @@ impl tempura_kernel_api::VerifiedDeltaNetState for DeltaNetState {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DeltaNetStateTransfer {
     pub states: Vec<Vec<f32>>,
+    /// Per-layer GDN conv1d histories (added for the PD transfer: the
+    /// decode-side resume needs them; `#[serde(default)]` keeps the
+    /// legacy JSON/serde shape decodable).
+    #[serde(default)]
+    pub conv_states: Vec<Vec<f32>>,
     pub num_heads: usize,
     pub head_dim: usize,
 }
@@ -196,11 +213,16 @@ mod tests {
         #[allow(clippy::approx_constant)]
         let sentinel = 3.14f32;
         state.state_mut(1)[0] = sentinel;
+        // conv history must survive the transfer too (the GDN conv1d
+        // reads it on resumed sequences — the PD decode-side resume)
+        state.update_conv_state(2, 6, 4, &[0.5; 6 * 4], 4);
 
         let transfer = state.to_transfer();
         let restored = DeltaNetState::from_transfer(transfer);
         assert_eq!(restored.state(1)[0], sentinel);
         assert_eq!(restored.num_deltanet_layers(), 3);
+        assert_eq!(restored.conv_state(2).len(), 3 * 6);
+        assert_eq!(restored.conv_state(2)[0], 0.5);
         assert!(tempura_kernel_api::VerifiedDeltaNetState::well_formed(
             &restored
         ));

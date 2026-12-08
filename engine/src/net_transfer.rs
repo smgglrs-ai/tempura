@@ -34,6 +34,15 @@ pub struct PageId {
 ///
 /// Hand-rolled fixed-width LE codec (see [`SessionHeader::to_bytes`]) so the
 /// format is Kani/proptest-checkable without a serializer dependency.
+///
+/// STATE PAGES (round 20): a session may carry extra non-KV state (qwen4
+/// QSA/GDN) as `state_pages` additional pages after the KV pages (PageId
+/// `layer = STATE_PAGE_LAYER`, payload = the [`crate::session::
+/// ExtraSessionState`] wire words in `k`, `v` empty). The discriminator is
+/// the HIGH BIT of `block_size` — old wire pairs (bit clear) decode
+/// unchanged with `state_pages = 0`; a new receiver rejects an old
+/// header carrying state pages by length. Same-build pairing stays the
+/// deployment assumption (as with the v3 announcement).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionHeader {
     pub session_id: u64,
@@ -44,8 +53,18 @@ pub struct SessionHeader {
     pub num_kv_heads: u32,
     pub head_dim: u32,
     pub block_size: u32,
+    /// Extra state pages riding after the KV pages (0 = none).
+    pub state_pages: u32,
     pub last_logits: Vec<f32>,
 }
+
+/// PageId layer reserved for extra-state pages (KV layers are 0-based,
+/// so `u32::MAX` can never collide with a real layer).
+pub const STATE_PAGE_LAYER: u32 = u32::MAX;
+
+/// High bit of `SessionHeader::block_size`: set iff the header carries
+/// the trailing `state_pages` word (the round-20 shape discriminator).
+const BLOCK_SIZE_STATE_FLAG: u32 = 1 << 31;
 
 impl SessionHeader {
     pub fn blocks_per_layer(&self) -> u32 {
@@ -54,6 +73,7 @@ impl SessionHeader {
 
     pub fn expected_pages(&self) -> usize {
         self.blocks_per_layer() as usize * self.num_layers as usize
+            + self.state_pages as usize
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -64,10 +84,18 @@ impl SessionHeader {
         out.extend_from_slice(&self.num_layers.to_le_bytes());
         out.extend_from_slice(&self.num_kv_heads.to_le_bytes());
         out.extend_from_slice(&self.head_dim.to_le_bytes());
-        out.extend_from_slice(&self.block_size.to_le_bytes());
+        let flagged = if self.state_pages > 0 {
+            self.block_size | BLOCK_SIZE_STATE_FLAG
+        } else {
+            self.block_size
+        };
+        out.extend_from_slice(&flagged.to_le_bytes());
         out.extend_from_slice(&self.session_id.to_le_bytes());
         out.extend_from_slice(&(self.last_logits.len() as u32).to_le_bytes());
         append_f32_le(&mut out, &self.last_logits);
+        if self.state_pages > 0 {
+            out.extend_from_slice(&self.state_pages.to_le_bytes());
+        }
         out
     }
 
@@ -78,10 +106,22 @@ impl SessionHeader {
         let rd_u64 = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
         let rd_u32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         let n_logits = rd_u32(48) as usize;
-        if bytes.len() != 52 + n_logits * 4 {
-            return None;
-        }
-        let last_logits = decode_f32_le(&bytes[52..]);
+        let flagged = rd_u32(36);
+        let has_state = flagged & BLOCK_SIZE_STATE_FLAG != 0;
+        let block_size = flagged & !BLOCK_SIZE_STATE_FLAG;
+        let (state_pages, total_len) = if has_state {
+            // round-20 shape: 52 fixed + logits + one trailing u32
+            if block_size == 0 || bytes.len() != 56 + n_logits * 4 {
+                return None;
+            }
+            (rd_u32(52 + n_logits * 4), 56 + n_logits * 4)
+        } else {
+            if bytes.len() != 52 + n_logits * 4 {
+                return None;
+            }
+            (0, 52 + n_logits * 4)
+        };
+        let last_logits = decode_f32_le(&bytes[52..52 + n_logits * 4]);
         Some(Self {
             position: rd_u64(0),
             seed: rd_u64(8),
@@ -89,7 +129,8 @@ impl SessionHeader {
             num_layers: rd_u32(24),
             num_kv_heads: rd_u32(28),
             head_dim: rd_u32(32),
-            block_size: rd_u32(36),
+            block_size,
+            state_pages,
             session_id: rd_u64(40),
             last_logits,
         })
@@ -351,12 +392,46 @@ pub trait TransferEndpoint: Send {
     fn poll(&mut self) -> Result<Vec<Arrived>, TransferError>;
 }
 
+/// The session's extra-state wire page (round 20): ONE page carrying the
+/// [`crate::session::ExtraSessionState`] words in `k` (`v` empty,
+/// `valid_tokens` 0). `None` when the transfer carries no extra state.
+pub fn state_page_for(
+    transfer: &crate::session::SessionTransfer,
+) -> Option<ShippedPage> {
+    let extra = transfer.extra.as_ref()?;
+    Some(ShippedPage {
+        id: PageId {
+            layer: STATE_PAGE_LAYER,
+            block: 0,
+        },
+        valid_tokens: 0,
+        k: extra.to_wire_words(),
+        v: Vec::new(),
+    })
+}
+
+/// Ship the extra-state page for a transfer whose KV pages went out
+/// through the PAGED ship path ([`send_paged_cache_pages`] /
+/// `paged_to_pages`): the same state page the contiguous path appends,
+/// emitted after the pool's pages. Callers must announce it via
+/// [`header_from_paged_with_state`] with `state_pages = 1`.
+pub fn send_extra_state_page<E: TransferEndpoint + ?Sized>(
+    tx: &mut E,
+    transfer: &crate::session::SessionTransfer,
+) -> Result<(), TransferError> {
+    if let Some(page) = state_page_for(transfer) {
+        tx.send_page(page.id, page.valid_tokens, &page.k, &page.v)?;
+    }
+    Ok(())
+}
+
 /// Ship a contiguous session's KV as logical-block pages, slicing the
 /// transfer's arrays IN PLACE (no `Vec<ShippedPage>` intermediate — the
 /// round-15 zero-extra-pass ship path). Page boundaries, page order and
 /// frame bytes are IDENTICAL to `session_to_pages(..)` + `send_pages`:
 /// the same layer-major/block-minor iteration and the same
 /// last-block trimming, serialized by the shared [`write_page_frame`].
+/// The extra-state page (if any) rides AFTER the KV pages.
 pub fn send_transfer_pages<E: TransferEndpoint + ?Sized>(
     tx: &mut E,
     transfer: &crate::session::SessionTransfer,
@@ -382,10 +457,14 @@ pub fn send_transfer_pages<E: TransferEndpoint + ?Sized>(
             )?;
         }
     }
+    if let Some(page) = state_page_for(transfer) {
+        tx.send_page(page.id, page.valid_tokens, &page.k, &page.v)?;
+    }
     Ok(())
 }
 
 /// Split a session's cache into pages (block size from the header).
+/// The extra-state page (if any) rides AFTER the KV pages.
 pub fn session_to_pages(transfer: &SessionTransfer, block_size: usize) -> Vec<ShippedPage> {
     let cache = &transfer.cache;
     let stride = cache.num_kv_heads * cache.head_dim;
@@ -408,6 +487,9 @@ pub fn session_to_pages(transfer: &SessionTransfer, block_size: usize) -> Vec<Sh
                 v: v[start..end].to_vec(),
             });
         }
+    }
+    if let Some(page) = state_page_for(transfer) {
+        pages.push(page);
     }
     pages
 }
@@ -557,6 +639,16 @@ impl PageAssembler {
     /// to `insert` (killing the per-page payload clone) while `insert`
     /// stays the only mutator for the conservation proofs.
     pub fn validate(&self, page: &ShippedPage) -> Result<bool, TransferError> {
+        // extra-state pages (round 20): counted toward hydration, no KV
+        // shape check (the payload is the ExtraSessionState wire blob —
+        // structure is validated at decode, in
+        // PageAssembler::into_session / PagedPageAssembler::into_paged)
+        if page.id.layer == STATE_PAGE_LAYER {
+            if self.header.state_pages == 0 || page.id.block >= self.header.state_pages {
+                return Err(TransferError::UnexpectedPage { id: page.id });
+            }
+            return Ok(self.find(page.id).is_none());
+        }
         let bpl = self.header.blocks_per_layer();
         if page.id.layer >= self.header.num_layers || page.id.block >= bpl {
             return Err(TransferError::UnexpectedPage { id: page.id });
@@ -614,8 +706,36 @@ impl PageAssembler {
             position: h.position as usize,
             seed: h.seed,
             last_logits: h.last_logits.clone(),
+            extra: state_pages_to_extra(&self, h.state_pages)?,
         })
     }
+}
+
+/// Gather a hydrated assembler's extra-state pages (block order) and
+/// decode them into the [`SessionTransfer`] payload. Shared by the
+/// contiguous and paged materializers. `Err` = malformed state blob —
+/// the session fails loudly.
+fn state_pages_to_extra(
+    assembler: &PageAssembler,
+    n_state_pages: u32,
+) -> Result<Option<crate::session::ExtraSessionState>, TransferError> {
+    if n_state_pages == 0 {
+        return Ok(None);
+    }
+    let mut words: Vec<f32> = Vec::new();
+    for block in 0..n_state_pages {
+        let idx = assembler
+            .find(PageId {
+                layer: STATE_PAGE_LAYER,
+                block,
+            })
+            .expect("hydrated guarantees every page");
+        let page = &assembler.pages[idx].1;
+        words.extend_from_slice(&page.k);
+    }
+    crate::session::ExtraSessionState::from_wire_words(&words)
+        .ok_or(TransferError::BadPage)
+        .map(Some)
 }
 
 /// Parse a framed message stream (0xFF=header, 0x00=page). Shared by every
@@ -666,13 +786,17 @@ pub fn parse_framed_partial(bytes: &[u8]) -> (Vec<Arrived>, Option<TransferError
     (out, None)
 }
 
-// header payload layout: 52 + 4*n_logits bytes (see SessionHeader::from_bytes)
+// header payload layout: 52 fixed + 4*n_logits bytes, plus one trailing
+// u32 state_pages word when the block_size state flag is set (round 20 —
+// see SessionHeader::from_bytes)
 fn split_one_message(payload: &[u8]) -> (Option<SessionHeader>, &[u8]) {
     if payload.len() < 52 {
         return (None, payload);
     }
     let n_logits = u32::from_le_bytes(payload[48..52].try_into().unwrap()) as usize;
-    let end = 52 + n_logits * 4;
+    let flagged = u32::from_le_bytes(payload[36..40].try_into().unwrap());
+    let has_state = flagged & (1 << 31) != 0;
+    let end = if has_state { 56 } else { 52 } + n_logits * 4;
     if payload.len() < end {
         return (None, payload);
     }
@@ -714,6 +838,21 @@ pub fn session_stream_bytes(
     vocab: usize,
     block_size: usize,
 ) -> Option<usize> {
+    session_stream_bytes_with_state(seq_len, kv_slots, kv_row, vocab, block_size, 0)
+}
+
+/// [`session_stream_bytes`] plus the extra-state section (round 20):
+/// `state_words` f32-carried words in ONE state page (1 tag + 20 fixed
+/// frame bytes + 4 B per word) and the header's trailing `state_pages`
+/// word. Pure checked arithmetic, same contract.
+pub fn session_stream_bytes_with_state(
+    seq_len: usize,
+    kv_slots: usize,
+    kv_row: usize,
+    vocab: usize,
+    block_size: usize,
+    state_words: usize,
+) -> Option<usize> {
     if kv_slots == 0 || kv_row == 0 || block_size == 0 {
         return None;
     }
@@ -722,8 +861,14 @@ pub fn session_stream_bytes(
     let payload = seq_len.checked_mul(kv_slots)?.checked_mul(kv_row)?.checked_mul(8)?;
     // per-page framing: 1 tag + 20 fixed bytes, one page per (layer, block)
     let framing = kv_slots.checked_mul(blocks)?.checked_mul(21)?;
-    // header framing: 1 tag + 52 fixed + 4 B per logit
-    let header = 53usize.checked_add(vocab.checked_mul(4)?)?;
+    // header framing: 1 tag + 52 fixed + 4 B per logit (+ 4 B state word
+    // + the state page frame when state rides)
+    let mut header = 53usize.checked_add(vocab.checked_mul(4)?)?;
+    if state_words > 0 {
+        header = header.checked_add(4)?;
+        header = header.checked_add(21)?;
+        header = header.checked_add(state_words.checked_mul(4)?)?;
+    }
     header.checked_add(payload)?.checked_add(framing)
 }
 
@@ -1050,6 +1195,7 @@ pub fn header_from_session(
         num_kv_heads: cache.num_kv_heads as u32,
         head_dim: cache.head_dim as u32,
         block_size: block_size as u32,
+        state_pages: transfer.extra.is_some().then_some(1).unwrap_or(0),
         last_logits: transfer.last_logits.clone(),
     }
 }
@@ -1070,6 +1216,20 @@ pub fn header_from_paged(
     last_logits: Vec<f32>,
     session_id: u64,
 ) -> SessionHeader {
+    header_from_paged_with_state(cache, position, seed, last_logits, session_id, 0)
+}
+
+/// [`header_from_paged`] with extra state pages declared (round 20: the
+/// paged ship path emits the state page after the pool's KV pages, so
+/// the assembler's conservation count includes it).
+pub fn header_from_paged_with_state(
+    cache: &PagedKvCache,
+    position: usize,
+    seed: u64,
+    last_logits: Vec<f32>,
+    session_id: u64,
+    state_pages: u32,
+) -> SessionHeader {
     SessionHeader {
         session_id,
         position: position as u64,
@@ -1079,6 +1239,7 @@ pub fn header_from_paged(
         num_kv_heads: cache.num_kv_heads() as u32,
         head_dim: cache.head_dim() as u32,
         block_size: cache.block_size() as u32,
+        state_pages,
         last_logits,
     }
 }
@@ -1143,6 +1304,10 @@ pub struct PagedSession {
     pub position: usize,
     pub seed: u64,
     pub last_logits: Vec<f32>,
+    /// Non-KV session state (qwen4 QSA/GDN; round 20) — decoded from the
+    /// stream's state pages by the assembler, rebuilt into the live
+    /// session by [`crate::session::InferenceSession::from_paged_session`].
+    pub extra: Option<crate::session::ExtraSessionState>,
 }
 
 impl std::fmt::Debug for PagedSession {
@@ -1218,6 +1383,7 @@ impl PagedSession {
             position: self.position,
             seed: self.seed,
             last_logits: self.last_logits,
+            extra: self.extra,
         }
     }
 }
@@ -1266,7 +1432,7 @@ impl PagedPageAssembler {
         // the page and hand ownership to the assembler — no payload
         // clone (the round-15 change; `insert` was `page.clone()`-based).
         let is_new = self.assembler.validate(&page)?;
-        if is_new {
+        if is_new && page.id.layer != STATE_PAGE_LAYER {
             let stride = self.cache.num_kv_heads() * self.cache.head_dim();
             self.cache
                 .hydrate_block(
@@ -1299,6 +1465,8 @@ impl PagedPageAssembler {
                 self.assembler.header().expected_pages()
             )));
         }
+        let h = self.assembler.header().clone();
+        let extra = state_pages_to_extra(&self.assembler, h.state_pages)?;
         let h = self.assembler.into_header();
         let mut cache = self.cache;
         cache.advance(h.seq_len as usize);
@@ -1307,6 +1475,7 @@ impl PagedPageAssembler {
             position: h.position as usize,
             seed: h.seed,
             last_logits: h.last_logits,
+            extra,
         })
     }
 }
@@ -1652,6 +1821,11 @@ mod kani_proofs {
         kani::assume(num_kv_heads >= 1 && num_kv_heads <= 4);
         kani::assume(head_dim >= 1 && head_dim <= 8);
         kani::assume(block_size >= 1 && block_size <= 8);
+        // round 20: prune the state-flag branch early — the legacy
+        // shape never sets the high bit, and without this the CBMC
+        // simplifier keeps BOTH from_bytes arms live through the Vec
+        // heap round-trip (the measured 60+ min grind)
+        kani::assume(block_size & (1 << 31) == 0);
         kani::assume(seq_len >= 1 && seq_len <= 8);
 
         let header = SessionHeader {
@@ -1662,10 +1836,52 @@ mod kani_proofs {
             num_kv_heads,
             head_dim,
             block_size,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.5; 3],
         };
         let bytes = header.to_bytes();
+        let decoded = SessionHeader::from_bytes(&bytes);
+        assert!(decoded.is_some());
+        assert!(decoded.unwrap() == header);
+    }
+
+    /// Round 20: the STATE-carrying header shape (flag bit set, the
+    /// trailing state_pages word) roundtrips; the legacy dual-decode of
+    /// the same bytes picks the new shape exactly.
+    #[kani::proof]
+    fn header_roundtrip_state_shape() {
+        let position: u64 = kani::any();
+        let seed: u64 = kani::any();
+        let seq_len: u64 = kani::any();
+        let num_layers: u32 = kani::any();
+        let num_kv_heads: u32 = kani::any();
+        let head_dim: u32 = kani::any();
+        let block_size: u32 = kani::any();
+        let state_pages: u32 = kani::any();
+        kani::assume(num_layers >= 1 && num_layers <= 4);
+        kani::assume(num_kv_heads >= 1 && num_kv_heads <= 4);
+        kani::assume(head_dim >= 1 && head_dim <= 8);
+        kani::assume(block_size >= 1 && block_size <= 8);
+        kani::assume(state_pages >= 1 && state_pages <= 4);
+        kani::assume(seq_len >= 1 && seq_len <= 8);
+
+        let header = SessionHeader {
+            position,
+            seed,
+            seq_len,
+            num_layers,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            state_pages,
+            session_id: 0,
+            last_logits: vec![0.5; 3],
+        };
+        let bytes = header.to_bytes();
+        // the new shape is 4 bytes longer than the legacy shape of the
+        // same logits — the discriminator's length signature
+        assert_eq!(bytes.len(), 56 + 3 * 4);
         let decoded = SessionHeader::from_bytes(&bytes);
         assert!(decoded.is_some());
         assert!(decoded.unwrap() == header);
@@ -1727,6 +1943,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: 4,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
@@ -1803,6 +2020,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: block_size as u32,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
@@ -1899,6 +2117,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: 4,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
@@ -1989,6 +2208,7 @@ mod kani_proofs {
             num_kv_heads: 1,
             head_dim: 1,
             block_size: block_size as u32,
+            state_pages: 0,
             session_id: 0,
             last_logits: vec![0.0; 2],
         };
@@ -2191,6 +2411,45 @@ mod kani_proofs {
         let sa = session_stream_bytes(a, kv_slots, kv_row, vocab, block_size).unwrap();
         let sb = session_stream_bytes(b, kv_slots, kv_row, vocab, block_size).unwrap();
         assert!(sb >= sa);
+    }
+
+    /// Round 20: the state section's sizing arithmetic — valid shapes
+    /// always size, the state words are accounted from below (4 B/word +
+    /// the 4-B header word + the 21-B page frame), and adding state never
+    /// shrinks the stream. Pure integer math, the tractable class.
+    #[kani::proof]
+    fn stream_bytes_state_section_accounted_from_below() {
+        let kv_slots: usize = kani::any();
+        let kv_row: usize = kani::any();
+        let vocab: usize = kani::any();
+        let block_size: usize = kani::any();
+        let seq_len: usize = kani::any();
+        let state_words: usize = kani::any();
+        kani::assume(kv_slots >= 1 && kv_slots <= 4);
+        kani::assume(kv_row >= 1 && kv_row <= 8);
+        kani::assume(vocab <= 64);
+        kani::assume(block_size >= 1 && block_size <= 8);
+        kani::assume(seq_len <= 64);
+        kani::assume(state_words >= 1 && state_words <= 256);
+
+        let base = session_stream_bytes(seq_len, kv_slots, kv_row, vocab, block_size)
+            .expect("valid shape sizes");
+        let with_state = session_stream_bytes_with_state(
+            seq_len,
+            kv_slots,
+            kv_row,
+            vocab,
+            block_size,
+            state_words,
+        )
+        .expect("valid shape sizes with state");
+        // monotone in the state section
+        assert!(with_state >= base);
+        // the state words are fully accounted: 4 B per word + the
+        // header's trailing state word + the state page frame (21 B)
+        assert!(with_state >= base + 4 * state_words + 4 + 21);
+        // and the accounting is EXACT (no slack beyond the components)
+        assert!(with_state == base + 4 * state_words + 4 + 21);
     }
 
     #[kani::proof]
@@ -2405,6 +2664,7 @@ mod tests {
             position: 10 + off,
             seed: 7 + offset,
             last_logits: vec![0.25, -0.5, 1.5],
+            extra: None,
         }
     }
 
@@ -2415,6 +2675,158 @@ mod tests {
         assert_eq!(SessionHeader::from_bytes(&bytes).unwrap(), h);
         assert_eq!(h.blocks_per_layer(), 3);
         assert_eq!(h.expected_pages(), 6);
+    }
+
+    #[test]
+    fn header_codec_state_pages_roundtrip() {
+        let mut t = demo_transfer();
+        t.extra = Some(crate::session::ExtraSessionState {
+            qwen4: Some(crate::qwen4::Qwen4StateTransfer {
+                idx_raw: vec![vec![0.25, -1.5]],
+                idx_pooled: vec![vec![9.0]],
+                ple_hist: vec![1e-10],
+                tokens: vec![7, 8],
+            }),
+            deltanet: None,
+        });
+        let h = header_from_session(&t, 4, 42);
+        assert_eq!(h.state_pages, 1);
+        assert_eq!(h.expected_pages(), 6 + 1, "state pages count toward hydration");
+        let bytes = h.to_bytes();
+        assert_eq!(SessionHeader::from_bytes(&bytes).unwrap(), h);
+        // the dual-shape split must land the same frame boundary
+        let (_hdr, rest) = split_one_message(&bytes);
+        assert!(rest.is_empty());
+        // a legacy receiver rejects the new shape loudly (length mismatch)
+        let legacy_len = 52 + h.last_logits.len() * 4;
+        assert_ne!(bytes.len(), legacy_len);
+    }
+
+    #[test]
+    fn header_codec_legacy_shape_decodes_state_free() {
+        // a pre-round-20 header (flag bit clear, no trailing word) still
+        // decodes — with state_pages == 0
+        let h = header_from_session(&demo_transfer(), 4, 3);
+        assert_eq!(h.state_pages, 0);
+        let bytes = h.to_bytes();
+        assert_eq!(bytes.len(), 52 + h.last_logits.len() * 4);
+        assert_eq!(SessionHeader::from_bytes(&bytes).unwrap(), h);
+    }
+
+    #[test]
+    fn state_page_assembler_absorption() {
+        // one qwen4-flavored transfer: KV pages + the state page, shipped
+        // REVERSED with a duplicate — the assembler's full contract
+        let mut t = demo_transfer();
+        t.extra = Some(crate::session::ExtraSessionState {
+            qwen4: Some(crate::qwen4::Qwen4StateTransfer {
+                idx_raw: vec![vec![0.5; 8], vec![]],
+                idx_pooled: vec![vec![-2.0; 4]],
+                ple_hist: vec![1.0, 2.0, 3.0],
+                tokens: vec![1, 2, 3, 250],
+            }),
+            deltanet: Some(crate::deltanet_state::DeltaNetStateTransfer {
+                states: vec![vec![0.125; 16]],
+                conv_states: vec![vec![-0.5; 6]],
+                num_heads: 4,
+                head_dim: 2,
+            }),
+        });
+        let header = header_from_session(&t, 4, 9);
+        let mut pages = session_to_pages(&t, 4);
+        assert_eq!(pages.len(), header.expected_pages());
+        assert_eq!(pages.last().unwrap().id.layer, STATE_PAGE_LAYER);
+        pages.reverse();
+        let dup = pages[0].clone();
+        pages.push(dup);
+        let mut asm = PageAssembler::new(header.clone());
+        for p in pages {
+            assert!(asm.insert(p).is_ok());
+        }
+        assert!(asm.hydrated());
+        let hydrated = asm.into_session().unwrap();
+        let extra = hydrated.extra.expect("state must ride the wire");
+        assert_eq!(
+            extra.qwen4.unwrap(),
+            t.extra.as_ref().unwrap().qwen4.clone().unwrap()
+        );
+        let dn = extra.deltanet.unwrap();
+        let want = t.extra.as_ref().unwrap().deltanet.as_ref().unwrap();
+        assert_eq!(dn.states, want.states);
+        assert_eq!(dn.conv_states, want.conv_states);
+        // KV unchanged by the state page
+        assert_eq!(hydrated.cache, t.cache);
+    }
+
+    #[test]
+    fn state_page_foreign_rejected() {
+        let mut t = demo_transfer();
+        t.extra = Some(crate::session::ExtraSessionState {
+            qwen4: Some(crate::qwen4::Qwen4StateTransfer {
+                idx_raw: vec![],
+                idx_pooled: vec![],
+                ple_hist: vec![1.0],
+                tokens: vec![],
+            }),
+            deltanet: None,
+        });
+        let header = header_from_session(&t, 4, 9);
+        let mut asm = PageAssembler::new(header);
+        // state page with an out-of-range block index
+        let foreign = ShippedPage {
+            id: PageId {
+                layer: STATE_PAGE_LAYER,
+                block: 1,
+            },
+            valid_tokens: 0,
+            k: vec![0.0],
+            v: vec![],
+        };
+        assert!(matches!(
+            asm.insert(foreign),
+            Err(TransferError::UnexpectedPage { .. })
+        ));
+        // state page against a state-free header
+        let h2 = header_from_session(&demo_transfer(), 4, 9);
+        let mut asm2 = PageAssembler::new(h2);
+        let foreign2 = ShippedPage {
+            id: PageId {
+                layer: STATE_PAGE_LAYER,
+                block: 0,
+            },
+            valid_tokens: 0,
+            k: vec![0.0],
+            v: vec![],
+        };
+        assert!(matches!(
+            asm2.insert(foreign2),
+            Err(TransferError::UnexpectedPage { .. })
+        ));
+    }
+
+    #[test]
+    fn state_blob_malformed_fails_loudly() {
+        let mut t = demo_transfer();
+        t.extra = Some(crate::session::ExtraSessionState {
+            qwen4: Some(crate::qwen4::Qwen4StateTransfer {
+                idx_raw: vec![],
+                idx_pooled: vec![],
+                ple_hist: vec![],
+                tokens: vec![],
+            }),
+            deltanet: None,
+        });
+        let mut header = header_from_session(&t, 4, 9);
+        let mut pages = session_to_pages(&t, 4);
+        // corrupt the state page payload (truncate the wire words)
+        let last = pages.last_mut().unwrap();
+        last.k.truncate(1);
+        let mut asm = PageAssembler::new(header.clone());
+        for p in pages {
+            assert!(asm.insert(p).is_ok());
+        }
+        assert!(asm.hydrated());
+        assert!(matches!(asm.into_session(), Err(TransferError::BadPage)));
     }
 
     #[test]

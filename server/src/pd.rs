@@ -1545,6 +1545,7 @@ mod tests {
             position: 10,
             seed,
             last_logits: vec![0.25, -0.5, 1.5],
+            extra: None,
         }
     }
 

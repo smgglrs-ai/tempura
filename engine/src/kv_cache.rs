@@ -546,7 +546,7 @@ proof fn kv_append_offsets_safe(
 
 } // verus!
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KvCacheTransfer {
     pub k_data: Vec<Vec<f32>>,
     pub v_data: Vec<Vec<f32>>,
