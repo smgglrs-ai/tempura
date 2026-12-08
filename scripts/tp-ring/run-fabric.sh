@@ -32,9 +32,12 @@ BUILD_ENV="$ENVV LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 # Build on BOTH nodes (the aarch64 build is a tp-ring-only workspace member
 # selection — origin/main's kernels crate does not build on aarch64 yet).
 # ALWAYS rebuild: a present-but-stale binary after a git reset is exactly
-# the failure mode that cost a debugging round.
-test -x "$ROOT/target/$PROFILE/tp-ring" || (cd "$ROOT" && export $BUILD_ENV && cargo build -q -p tp-ring --features nixl $([ "$PROFILE" = release ] && echo --release))
-ssh "$PEER" "cd $ROOT && export $BUILD_ENV && cargo build -q -p tp-ring --features nixl $([ \"$PROFILE\" = release ] && echo --release)"
+# the failure mode that cost a debugging round. The profile flag is
+# computed LOCALLY — the peer's env does not carry $PROFILE.
+BUILD_FLAGS="-p tp-ring --features nixl"
+[ "$PROFILE" = release ] && BUILD_FLAGS="$BUILD_FLAGS --release"
+test -x "$ROOT/target/$PROFILE/tp-ring" || (cd "$ROOT" && export $BUILD_ENV && cargo build -q $BUILD_FLAGS)
+ssh "$PEER" "cd $ROOT && export $BUILD_ENV && cargo build -q $BUILD_FLAGS"
 
 BIN="$ROOT/target/$PROFILE/tp-ring"
 pids=()
