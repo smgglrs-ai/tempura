@@ -573,3 +573,114 @@ impl RingWire for NixlWire {
         Ok(())
     }
 }
+
+/// Round-24 transport-ceiling probe (the `putbw` subcommand): rank 0 posts
+/// `iters` back-to-back whole-buffer Writes into the successor's data
+/// buffer (notification ONLY on the last), then waits for completions;
+/// rank 1 waits for the final notification and verifies the pattern. This
+/// measures the raw nixl/UCX put path the ring rides on — single-stream
+/// vs pipelined is controlled by `iters` in flight (all posted before any
+/// completion wait, so `iters` > 1 IS concurrency).
+impl NixlWire {
+    pub fn putbw_sender(&mut self, iters: usize) -> Result<(), RingError> {
+        let bytes = self.data.v.len() * 4;
+        // deterministic pattern in my buffer
+        for i in 0..self.data.v.len() {
+            self.data.v[i] = crate::schedule::prng_f32(0xBEEF, 0, i);
+        }
+        let mut reqs = VecDeque::new();
+        let t0 = std::time::Instant::now();
+        for k in 0..iters {
+            let local = Self::dlist(self.data.addr(), bytes)?;
+            let remote = Self::dlist(self.succ.data_addr, bytes)?;
+            let mut args = OptArgs::new().map_err(|e| RingError(format!("optargs: {e:?}")))?;
+            if k + 1 == iters {
+                args.set_has_notification(true)
+                    .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
+                args.set_notification_message(&b"R#PUTBW_DONE"[..])
+                    .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
+            }
+            let req = self
+                .agent
+                .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
+                .map_err(|e| RingError(format!("putbw create: {e:?}")))?;
+            self.agent
+                .post_xfer_req(&req, None)
+                .map_err(|e| RingError(format!("putbw post: {e:?}")))?;
+            reqs.push_back(req);
+        }
+        let posted = t0.elapsed();
+        // wait for ALL completions
+        while !reqs.is_empty() {
+            let mut i = 0;
+            while i < reqs.len() {
+                let st = self
+                    .agent
+                    .get_xfer_status(&reqs[i])
+                    .map_err(|e| RingError(format!("putbw status: {e:?}")))?;
+                if st == XferStatus::Success {
+                    reqs.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let total = (bytes as u64 * iters as u64) as f64;
+        println!(
+            "PUTBW_SEND bytes={bytes} iters={iters} post_ms={:.3} total_s={:.6} gb_s={:.3} post_gb_s={:.3}",
+            posted.as_secs_f64() * 1e3,
+            dt,
+            total / dt / 1e9,
+            total / posted.as_secs_f64() / 1e9,
+        );
+        Ok(())
+    }
+
+    pub fn putbw_receiver(&mut self) -> Result<(), RingError> {
+        let t0 = std::time::Instant::now();
+        loop {
+            self.agent
+                .get_notifications(&mut self.notifs, None)
+                .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            let drained = self
+                .notifs
+                .take_notifs()
+                .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+            let mut done = false;
+            for (_a, msgs) in drained {
+                for m in msgs {
+                    if m.contains("PUTBW_DONE") {
+                        done = true;
+                    }
+                }
+            }
+            if done {
+                break;
+            }
+            if t0.elapsed().as_secs() > 120 {
+                return Err(RingError("putbw receiver timeout".into()));
+            }
+            std::hint::spin_loop();
+        }
+        // verify the pattern landed
+        let mut bad = 0usize;
+        for i in 0..self.data.v.len() {
+            let want = crate::schedule::prng_f32(0xBEEF, 0, i);
+            if self.data.v[i].to_bits() != want.to_bits() {
+                bad += 1;
+            }
+        }
+        println!(
+            "PUTBW_RECV ok={} elems={} first_notif_s={:.6}",
+            bad == 0,
+            self.data.v.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        if bad > 0 {
+            return Err(RingError(format!("putbw pattern mismatch: {bad} elems")));
+        }
+        Ok(())
+    }
+}

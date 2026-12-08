@@ -4,6 +4,15 @@
 //!   coord             --world N --port P            run the bootstrap coordinator
 //!   rank gate         --rank R --world N --coord H:P [shape opts] [--seed S]
 //!   rank bench        --rank R --world N --coord H:P [shape opts] [--iters I]
+//!   putbw             --rank R --world 2 --coord H:P [shape opts] [--iters I]
+//!                                                   raw put-bandwidth probe:
+//!                                                   rank0 posts `iters`
+//!                                                   back-to-back writes of
+//!                                                   `elems` f32 (no ring, one
+//!                                                   notification on the last),
+//!                                                   reports the transport
+//!                                                   ceiling for the ring's
+//!                                                   exact nixl/UCX stack.
 //!
 //! gate: fills the buffer deterministically from the seed, runs the
 //! collective, and verifies BIT-EXACT against the order-faithful reference
@@ -99,8 +108,8 @@ fn main() {
     let mode = args
         .rest
         .iter()
-        .find(|s| s.as_str() == "gate" || s.as_str() == "bench")
-        .unwrap_or_else(|| panic!("usage: tp-ring coord | tp-ring rank gate|bench --rank R --world N --coord host:port [opts]"))
+        .find(|s| s.as_str() == "gate" || s.as_str() == "bench" || s.as_str() == "putbw")
+        .unwrap_or_else(|| panic!("usage: tp-ring coord | tp-ring rank gate|bench|putbw --rank R --world N --coord host:port [opts]"))
         .clone();
     let coord = args
         .rest
@@ -120,6 +129,17 @@ fn main() {
 
     let mut wire = NixlWire::bind(&cfg, &coord).expect("bind");
     let mut ctx = RingCtx::default();
+
+    if mode == "putbw" {
+        if args.rank == 0 {
+            wire.putbw_sender(args.iters).expect("putbw sender");
+        } else {
+            wire.putbw_receiver().expect("putbw receiver");
+        }
+        wire.flush_grace(2000);
+        tp_ring::prof::dump(&format!("rank{}", args.rank));
+        return;
+    }
 
     if mode == "gate" {
         wire.fill_input(&|r, i| prng_f32(args.seed, r, i))
