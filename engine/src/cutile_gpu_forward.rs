@@ -12420,40 +12420,34 @@ impl CutileGpuModel {
         }
         let prefix = format!("model.layers.{layer}");
         let st = self.qwen4s.borrow();
-        let st = st.as_ref()?;
+        let st = match st.as_ref() { Some(st) => st, None => { eprintln!("[moe-pf-dbg] no qwen4s"); return None; } };
         let (w_in, kb_down, down_k_store) = {
             let w_in = if info.gu_q4k {
-                let bg = self
-                    .device_weights_q4k
-                    .get(&format!("{prefix}.mlp.moe_blob.gate"))?;
+                let bg = match self.device_weights_q4k.get(&format!("{prefix}.mlp.moe_blob.gate")) { Some(b) => b, None => { eprintln!("[moe-pf-dbg] no q4k gate blob"); return None; } };
                 (bg.k_blocks * Q4K_BLOCK_SIZE)
             } else {
-                let bg = self
-                    .device_weights_q6k
-                    .get(&format!("{prefix}.mlp.moe_blob.gate"))?;
+                let bg = match self.device_weights_q6k.get(&format!("{prefix}.mlp.moe_blob.gate")) { Some(b) => b, None => { eprintln!("[moe-pf-dbg] no q6k gate blob"); return None; } };
                 (bg.k_blocks * Q6K_QK)
             };
             if info.down_q4k {
-                let bd = self
-                    .device_weights_q4k
-                    .get(&format!("{prefix}.mlp.moe_blob.down"))?;
+                let bd = match self.device_weights_q4k.get(&format!("{prefix}.mlp.moe_blob.down")) { Some(b) => b, None => { eprintln!("[moe-pf-dbg] no q4k down blob"); return None; } };
                 if bd.k_blocks * Q4K_BLOCK_SIZE != e_inter {
+                    eprintln!("[moe-pf-dbg] q4k down k != e_inter");
                     return None;
                 }
                 (w_in, bd.k_blocks, e_inter)
             } else {
-                let bd = self
-                    .device_weights_q6k
-                    .get(&format!("{prefix}.mlp.moe_blob.down"))?;
+                let bd = match self.device_weights_q6k.get(&format!("{prefix}.mlp.moe_blob.down")) { Some(b) => b, None => { eprintln!("[moe-pf-dbg] no q6k down blob"); return None; } };
                 (w_in, bd.k_blocks, info.down_k_store)
             }
         };
         let c = 64usize;
         if w_in < h || w_in % c != 0 || h % c != 0 || e_inter % c != 0 || down_k_store % c != 0 {
+            eprintln!("[moe-pf-dbg] width check: w_in={w_in} h={h} e_inter={e_inter} dks={down_k_store}");
             return None;
         }
         // shared-expert weights must be on device (all-or-nothing arm)
-        let s_inter = s_inter?;
+        let s_inter = match s_inter { Some(v) => v, None => { eprintln!("[moe-pf-dbg] no s_inter"); return None; } };
         if s_inter == 0 {
             return None;
         }
@@ -12470,6 +12464,7 @@ impl CutileGpuModel {
             "mlp.gate_inp_shexp.weight",
         ] {
             if !on_device(&format!("{prefix}.{w}")) {
+                eprintln!("[moe-pf-dbg] shared weight not on device: {w}");
                 return None;
             }
         }
@@ -12539,10 +12534,9 @@ impl CutileGpuModel {
         );
         let xin = {
             let cell = self.mla_take_buf(&st.prefill.xin, m * w_in);
-            tempura_kernels::cutile_elementwise::pad_rows_dev(
+            match tempura_kernels::cutile_elementwise::pad_rows_dev(
                 &input_dev, cell, m, h, w_in, c, stream,
-            )
-            .ok()?
+            ) { Ok(v) => v, Err(e) => { eprintln!("[moe-pf-dbg] pad_rows: {e}"); return None; } }
         };
         let upl_i32 = |v: &[i32], n: usize| -> Arc<Tensor<i32>> {
             Arc::new(
@@ -12563,10 +12557,9 @@ impl CutileGpuModel {
         // -- 3. expert-major gather [n_slots, w_in] ------------------------
         let xg = {
             let cell = self.mla_take_buf(&st.prefill.xg, n_slots * w_in);
-            tempura_kernels::cutile_elementwise::gather_rows_dev(
+            match tempura_kernels::cutile_elementwise::gather_rows_dev(
                 &xin, cell, &idx_x, n_slots, w_in, c, stream,
-            )
-            .ok()?
+            ) { Ok(v) => v, Err(e) => { eprintln!("[moe-pf-dbg] gather: {e}"); return None; } }
         };
 
         // -- 4. grouped gate/up + on-device SiLU ---------------------------
