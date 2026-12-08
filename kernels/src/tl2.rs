@@ -954,7 +954,6 @@ pub struct Tl2Lut {
 
 impl Tl2Lut {
     /// Pre-allocate LUT buffers for a given reduction dimension. Reuse across layers.
-    #[cfg(target_arch = "x86_64")]
     pub fn new_for_k(k: usize) -> Option<Self> {
         let cfg = Tl2Config::for_dims(128, k)?;
         let three_lut_bytes = cfg.three_k / 3 * 32;
@@ -1546,7 +1545,6 @@ pub struct BatchedTl2Lut {
 }
 
 impl BatchedTl2Lut {
-    #[cfg(target_arch = "x86_64")]
     pub fn new_for(k: usize, batch_size: usize) -> Option<Self> {
         let cfg = Tl2Config::for_dims(128, k)?;
         let three_lut_bytes = cfg.three_k / 3 * 32;
@@ -2522,7 +2520,7 @@ pub fn tl2_gemv_direct_scalar(
 // x quantized activations) from the I2S format directly. DualPipeline tests
 // compare this oracle against the AVX2 TL2 path.
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 
@@ -3248,4 +3246,105 @@ mod kani_proofs {
         assert!(scale_a == scale_b);
         assert!(scale_a.to_bits() == scale_b.to_bits());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Non-x86_64 targets: the TL2 LUT kernels are AVX2/VNNI-only today. The
+// weight loader (engine/src/weights.rs) skips repacking I2S/Q2 tensors into
+// TL2 on non-x86_64, so no TL2 tensor can exist and none of these stubs are
+// reachable -- they exist to keep the engine's import surface compiling and
+// to fail LOUDLY (not silently) if that invariant is ever broken.
+// A NEON/SVE port replaces these together with the loader gating.
+// ---------------------------------------------------------------------------
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tl2_preprocess_into(_activations: &[f32], _k: usize, _lut: &mut Tl2Lut) -> bool {
+    false
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tl2_forward(
+    _activations: &[f32],
+    _weight_data: &[u8],
+    _w_scale: f32,
+    _output: &mut [f32],
+    _m: usize,
+    _k: usize,
+) -> bool {
+    panic!("tl2_forward: TL2 kernels are x86_64-only until the NEON port (loader must not create TL2 tensors)");
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tl2_forward_batched(
+    _activations: &[f32],
+    _weight_data: &[u8],
+    _w_scale: f32,
+    _output: &mut [f32],
+    _m: usize,
+    _k: usize,
+    _batch_size: usize,
+) -> bool {
+    panic!("tl2_forward_batched: TL2 kernels are x86_64-only until the NEON port");
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tl2_gemm_with_lut(
+    _lut: &BatchedTl2Lut,
+    _weight_data: &[u8],
+    _w_scale: f32,
+    _output: &mut [f32],
+    _m: usize,
+    _k: usize,
+) -> bool {
+    panic!("tl2_gemm_with_lut: TL2 kernels are x86_64-only until the NEON port");
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tl2_gemv_tiles(
+    _lut: &Tl2Lut,
+    _weight_data: &[u8],
+    _w_scale: f32,
+    _output_addr: usize,
+    _m: usize,
+    _k: usize,
+    _tile_start: usize,
+    _tile_end: usize,
+) -> bool {
+    panic!("tl2_gemv_tiles: TL2 kernels are x86_64-only until the NEON port");
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tl2_preprocess_batched(
+    _activations: &[f32],
+    _k: usize,
+    _batch_size: usize,
+) -> Option<BatchedTl2Lut> {
+    panic!("tl2_preprocess_batched: TL2 kernels are x86_64-only until the NEON port (loader must not create TL2 tensors)");
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tl2_preprocess_token_range(
+    _activations_addr: usize,
+    _k: usize,
+    _lut_addr: usize,
+    _t_start: usize,
+    _t_end: usize,
+) -> bool {
+    panic!("tl2_preprocess_token_range: TL2 kernels are x86_64-only until the NEON port");
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn tl2_gemm_tiles_batched(
+    _lut: &BatchedTl2Lut,
+    _weight_data: &[u8],
+    _w_scale: f32,
+    _output_addr: usize,
+    _m: usize,
+    _k: usize,
+    _batch_size: usize,
+    _tile_start: usize,
+    _tile_end: usize,
+    _cbits: &mut [i32],
+    _two_cbits: &mut [i32],
+) -> bool {
+    panic!("tl2_gemm_tiles_batched: TL2 kernels are x86_64-only until the NEON port");
 }

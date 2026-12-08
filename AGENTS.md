@@ -115,7 +115,10 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   - `ggml/` (~50k lines): direct Rust translation of llama.cpp's CPU backend,
     file-by-file with C source line references (`ops_llama*.rs` ↔ ops.cpp,
     `repack_llama*.rs` ↔ repack.cpp, `sgemm_llama*.rs` ↔ llamafile tinyBLAS,
-    `cpu_llama*.rs` ↔ ggml threadpool, `flash_attn_llama.rs`, `iq_tables.rs`).
+    `cpu_llama*.rs` ↔ ggml threadpool, `flash_attn_llama.rs`, `iq_tables.rs`;
+    `quants_llama.rs` ↔ arch/x86/quants.c (AVX2), `quants_llama_neon.rs` ↔
+    arch/arm/quants.c (aarch64 NEON+dotprod, runtime-detected; replaces the
+    generic-scalar aliases one kernel at a time — q4_K/q6_K/q4_0/q8_0 done)).
     All ggml quant formats incl. IQ* importance-matrix quants.
   - `tl2.rs` (~3.2k lines): bitnet.cpp TL2 LUT-GEMM translation (ternary
     triplets, AVX2 shuffle lookup, i16 accumulation); I2S packing in
@@ -476,7 +479,13 @@ locally.
      `cargo oxide build`: Q2_0/Q4K/Q6K decode GEMV (warp-shuffle reductions,
      dp4a), decode attention. Feature flag: `oxide-gemv`.
      **Upstream backend** (`cuda-oxide/crates/rustc-codegen-cuda`,
-     toolchain 1.99.1, has dp4a + libm-to-libdevice). The old fork
+     toolchain 1.99.1, has dp4a + libm-to-libdevice). Building any crate
+     with `#[verify]` Lean obligations (currently oxide-gemv-q4k) also
+     requires Lean 4 on PATH: install elan (`curl -sSfL
+     https://elan.lean-lang.org/elan-init.sh | sh`) and `elan default
+     stable` so `lake` resolves -- otherwise the build fails with
+     "lean verifier: could not locate `lake`" (hit on the GB10 host,
+     2026-12-01). The old fork
      (mma.sync, invariant.load) was dropped 2026-10-29: no tempura
      kernel used the fork-only features. DIVERGENCE-FREE POLICY
      (2026-11-10): tempura builds exclusively against upstream main --

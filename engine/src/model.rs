@@ -6530,9 +6530,20 @@ where
                             );
                         }
                     } else {
-                        // Pre-build batched LUT once for QKV (all share the same normed input with k=h)
+                        // Pre-build batched LUT once for QKV (all share the same normed input with k=h).
+                        // On non-x86_64 the TL2 kernels don't exist and no TL2
+                        // tensors are created (loader skips the repack), so the
+                        // LUT is never consumed -- the Some(tl2q)/Some(tl2k)
+                        // guards below handle None.
                         let qkv_lut = if seq_len > 1 {
-                            tempura_kernels::tl2::tl2_preprocess_batched(&normed, h, seq_len)
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                tempura_kernels::tl2::tl2_preprocess_batched(&normed, h, seq_len)
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -11032,7 +11043,9 @@ where
                     let a = fs!(hp, h);
                     for row in rs..re {
                         let b_row = &w[row * row_bytes..(row + 1) * row_bytes];
-                        let val = unsafe { tempura_kernels::f16_gemv::f16_dot_avx2(a, b_row, h) };
+                        // f16_dot_dispatch selects AVX2/AVX-512 on x86 and the
+                        // scalar path elsewhere (NEON port pending).
+                        let val = unsafe { tempura_kernels::f16_gemv::f16_dot_dispatch(a, b_row, h) };
                         unsafe { *(logits_ptr as *mut f32).add(row) = val; }
                     }
                 } else if let Some((tiled,_,_)) = qweights.get_q2_tiled("lm_head.weight") {

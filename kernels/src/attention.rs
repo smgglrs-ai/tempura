@@ -930,6 +930,28 @@ unsafe fn dot_f32_f16(q: &[f32], k_f16: *const u16, head_dim: usize) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
 }
 
+/// NEON version: 4-wide f16->f32 convert + FMA accumulate.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_f32_f16(q: &[f32], k_f16: *const u16, head_dim: usize) -> f32 {
+    use std::arch::aarch64::*;
+    let mut acc = vdupq_n_f32(0.0);
+    let mut d = 0;
+    while d + 4 <= head_dim {
+        let kv = vcvt_f32_f16(vld1_f16(k_f16.add(d) as *const f16));
+        let qv = vld1q_f32(q.as_ptr().add(d));
+        acc = vfmaq_f32(acc, qv, kv);
+        d += 4;
+    }
+    let mut sum = vaddvq_f32(acc);
+    while d < head_dim {
+        let kf = half::f16::from_bits(*k_f16.add(d)).to_f32();
+        sum += q[d] * kf;
+        d += 1;
+    }
+    sum
+}
+
 /// SIMD weighted sum: output[d] += score * v_f16[offset+d] for head_dim elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,f16c,fma")]
@@ -943,6 +965,26 @@ unsafe fn weighted_add_f16(output: &mut [f32], v_f16: *const u16, score: f32, he
         let ov = _mm256_loadu_ps(output.as_ptr().add(d));
         _mm256_storeu_ps(output.as_mut_ptr().add(d), _mm256_fmadd_ps(sv, vv, ov));
         d += 8;
+    }
+}
+
+/// NEON version: 4-wide f16->f32 convert + FMA accumulate.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn weighted_add_f16(output: &mut [f32], v_f16: *const u16, score: f32, head_dim: usize) {
+    use std::arch::aarch64::*;
+    let sv = vdupq_n_f32(score);
+    let mut d = 0;
+    while d + 4 <= head_dim {
+        let vv = vcvt_f32_f16(vld1_f16(v_f16.add(d) as *const f16));
+        let ov = vld1q_f32(output.as_ptr().add(d));
+        vst1q_f32(output.as_mut_ptr().add(d), vfmaq_f32(ov, sv, vv));
+        d += 4;
+    }
+    while d < head_dim {
+        let vf = half::f16::from_bits(*v_f16.add(d)).to_f32();
+        output[d] += score * vf;
+        d += 1;
     }
 }
 
