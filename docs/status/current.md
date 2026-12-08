@@ -1,3 +1,147 @@
+**STATUS 2026-12-09 (TENSOR PARALLELISM PHASE — ROUND 25: FAMILY
+GENERALIZATION + SHARDED lm_head, branch `tp-gen` off origin/main @
+4c148a0 (contains the round-24 tip 5dc72c6). THE ROUND'S THREE
+DELIVERABLES ALL LANDED AND GATED BIT-EXACT ON REAL MODELS: (1)
+VOCAB-PARALLEL lm_head + embedding (each rank holds only its vocab row
+range — the v1 replication was the memory-scaling blocker), re-assembled
+per forward by a NEW ring ALLGATHER as a COPY-GATHER (no summation
+anywhere: bit-exact by construction, and the f32 arm REPRODUCES the
+round-24 fingerprint 5fbf433ef1a48679 exactly — vocab-parallel is
+logits-preserving, gated by EXPECT_FP in scripts/tp-gen/run.sh); greedy
+decode reduces to the ARGMAX COLLECTIVE (per-rank (max, idx) + a
+2*world-element gather — decode never materializes the vocab row; idx
+rides the f32 buffer as raw bits, exact because the gather is pure
+movement); (2) THE QUANTIZED FAMILY (ShardedQuantWeights: ggml-typed
+blobs sliced at BLOCK granularity — column-parallel = contiguous byte
+ranges, row-parallel = per-row block gathers, vocab tables = row ranges
+— so per-rank weight memory genuinely scales with 1/world; the f32 and
+quantized stores share the sharded forward through the new
+ProjWeight/TpWeights abstraction, only the GEMM dispatch differs);
+(3) THE GEMMA-3 FAMILY (offset-RMSNorm stored as the same 1+w, embedding
+scale, 5:1 SWA interleave via windowed attention, GeGLU dispatch, and
+MQA KV REPLICATION for gemma-3-1b's n_kv_heads==1).**
+
+- **(1) THE RING ALLGATHER — and the race that taught the invariant.**
+  `tp_ring::driver::run_allgather` (AG-only schedule: world-1 steps,
+  chunk = (r-t) mod N; pure movement, so the result is a bit-exact
+  copy-gather — the numerical spec is trivial concatenation). Behind
+  kernel-api's `AllReduce::allgather_in_place` (prefix contribution in,
+  rank-ordered assembly out; world=1 identity; CpuAllReduce identity,
+  RingAllReduce via a TARGETED `write_data_at` own-chunk placement —
+  `fill_input` rewrites the whole wire buffer and races a fast peer's
+  delivered chunks). **THE BUG THE ROUND WILL BE REMEMBERED FOR**: the
+  naive allgather sent its OWN chunk straight into the peer's DATA
+  buffer at step 0 — breaking the allreduce's core protocol invariant
+  (a collective never writes the peer's data unless the peer JOINED the
+  same collective: RS step-0 writes go to stage slots, AG-phase data
+  writes are dependency-gated on the peer's arrivals). Symptom: the
+  engine tp suite failed ~50% UNDER CONCURRENT TEST LOAD ONLY (25/25
+  clean isolated — timing, not logic); a fast rank entering the
+  TINY 4-element argmax gather (chunk [2..4)) corrupted a slow peer's
+  still-unconsumed seq*hidden ALLREDUCE (chunk [0..32)). Bisected via
+  TEMPURA_TP_DEBUG wire snapshots (the corrupted values were exactly
+  the peer's stale wire bytes). FIX: every AG segment routes through
+  the STAGE SLOTS with a COPY-fold on arrival (`copy_stage_into_data`)
+  — the only writer of a rank's data is the rank itself, post-entry;
+  slot/ack backpressure bounds the sender; deadlock-free by the
+  allreduce's argument. Gated: driver-level concatenation sweeps
+  (world {2,3,4} × ragged shapes), interleaved AG/AR sequences on one
+  wire, the tiny-AG-after-AR race shape as a dedicated test, engine tp
+  suite 25/25 under full concurrency.
+- **(2) VOCAB-PARALLEL TABLES.** `TpDims` carries `vocab_lo/vocab_loc`
+  (validate requires `vocab % world == 0` — Megatron's constraint;
+  ragged-vocab padding is a recorded follow-up). The embedding gather
+  moves world*seq*hidden elems (each rank contributes its owned rows;
+  every rank picks the owning rank's row per token — copy, so even a
+  -0.0 embedding weight survives; the zero-padded-allreduce alternative
+  would flip it). The lm_head gather moves vocab elems (rank-ordered
+  row assembly == the full matmul's rows: per-row dots are n-independent).
+  The reference assembles the same copies in-process (rank-order concat;
+  quant shards concatenate at the BYTE level — a row range of a quant
+  blob is a contiguous byte range). WIRE SIZING: max_elems must cover
+  world*max_seq*hidden (the embedding gather) — tp_gate sizes
+  world * max(seq*hidden, vocab).
+- **(3) THE QUANTIZED FAMILY — and the gate bug worth recording.**
+  ShardedQuantWeights keeps ggml-typed shards QUANTIZED (Q8_0/Q4_K_M/
+  Q5K/IQ*... anything the mul_mat_q registry covers); block-aligned
+  splits validated at load (`in_loc % block_size == 0` — hidden 1024
+  and inter 3072 both split cleanly at world 2; gemma's 1152 does NOT,
+  see (4)). The per-rank Q8 activation quantization tiles the k range
+  in the same blocks as the full tensor, so row-parallel partials are
+  EXACT slices of the mono per-block dots — the only order difference
+  is the f32 partial-sum combine (the ring's spec, as in round 23).
+  UNIT GATE: synthetic Q8_0 TP=2 bit-exact vs the reference across
+  prefill+decode + the TP=2-vs-TP=1 sum-order class ON THE SAME PATH
+  (`forward_quantized` runs different norm/attention kernel families —
+  it is NOT a sharding gate; the honest mono comparison for the class
+  is same-path TP=1). REAL GATE (Qwen3-0.6B-Q8_0, fishtank loopback
+  NIXL, TP=2 two processes): BIT-EXACT PASS, fp=3c82927a23eb6af3 (a
+  genuinely different fingerprint from the f32 arm — the int8 vec_dot
+  class), argmax collective gated per rank. **THE GATE BUG**: the first
+  run silently computed F32 shards — `GgufLoader::from_file` DEQUANTIZES
+  everything; the quant arm needs `from_file_quantized` (mmap-typed).
+  Caught by the new `TP-GATE WEIGHTS` byte report (1.40 GiB/rank f32 vs
+  the expected ~0.3): the gate now measures what it claims.
+- **(4) THE MEMORY SPLIT — the round's capstone evidence (small model,
+  real split).** Qwen3-0.6B-Q8_0, TP=2: per-rank weight store 856,555,520
+  bytes vs mono 1,712,848,896 bytes = **0.500x** — exactly half, as
+  designed (quantized layer shards + the tied vocab tables split; only
+  the norms replicate). HONEST CAVEAT: process-level VmHWM is ~1.00x —
+  the rank process builds the FULL QuantizedWeights first (mmap +
+  the f32-resident embedding the GGUF loader dequantizes for the f32
+  lookup path) and then slices; a rank-direct mmap-slicing loader (no
+  full-qw materialization) is the recorded follow-up that would make
+  RSS track the store split.
+- **(5) THE GEMMA-3 FAMILY.** The quirks mirror the mono f32 path
+  exactly: offset norms stored as the same `1+w` f32 op, embedding
+  scale (sqrt(h)) applied after the gather, `layer_sliding_window` ->
+  `CpuAttention::forward_windowed` per layer, `layer_rope_theta` (SWA
+  10k / global 1e6), GeGLU (`gelu_f32 * up`, the mono elementwise form).
+  **MQA KV REPLICATION**: gemma-3-1b has n_kv_heads == 1 < world — the
+  single KV head cannot be split, so every rank keeps the FULL k/v
+  projections and kv cache (the smallest tensors; q/o/FFN/vocab still
+  shard). Correct because with ONE kv head every local GQA mapping
+  lands on it; non-MQA sub-world replication (n_kv 2, world 4) rejects
+  loudly at validation. REAL GATE (gemma-3-1b-it Q4_K_M, f32 path over
+  the dequantized weights): BIT-EXACT PASS fp=308bad249af466d1, greedy
+  collective gated, mono argmax matches (2787) at the recorded
+  order-class fp difference. **Quantized gemma-3 is BLOCKED BY BLOCK
+  ALIGNMENT**: h=1152 is not QK_K-divisible (4.5 blocks/row) and
+  o_proj's in_loc=576 % 256 != 0 — the quant loader fails cleanly at
+  load (block_check); supporting it needs padded/requantized shards
+  (recorded follow-up, llama.cpp pads at convert time).
+- **(6) GATES (final tip, fishtank x86; GB10s still hosting the foreign
+  vLLM fleet — untouched; the GB10 fabric battery + engine TP=2
+  re-measure on the verbs stack stay QUEUED from round 24).**
+  scripts/tp-gen/run.sh (fail-closed, prints TP-GEN-<arm> PASS):
+  f32 arm PASS with round-24 fingerprint preservation (5fbf433ef1a48679);
+  quant arm PASS (3c82927a23eb6af3, weight-store split 0.500x); gemma
+  arm PASS (308bad249af466d1). Class: tp-ring, kernels lib, engine lib
+  (default + nixl), the tp-ring loopback NIXL gate, pd-quality both
+  anchors (see the gate log lines below — all green at the final tip).
+  Unit: engine tp suite 9 tests (tp2/tp3 f32, greedy collective,
+  assembly-is-copy, quantized Q8_0, gemma quirks/MQA, validation
+  rejects) — 25/25 consecutive clean runs under full concurrency (the
+  race-fix regression evidence); tp-ring 12 unit + the new AG tests;
+  kernels allreduce 7; fixed-dims Kani harness for the AG schedule
+  (round-9 pattern; the symbolic-size CBMC wall respected).
+- **(7) DECISION RECORDED (per the round's brief)**: the raw-UCX bypass
+  is DEFERRED BY DECISION — keep UCX and NIXL; do not build it (the
+  round-24 ledger entry stands as the design note, not a work item).
+- **(8) HONEST SCOPE — what remains (recorded follow-ups, in value
+  order)**: (a) SERVER WIRING — the TP forward is engine-level
+  (tp_gate-class launchers); `--tp-world`/`--tp-coord` server flags +
+  the batch scheduler over sharded sessions is the next round; (b) the
+  rank-direct mmap-slicing loader (make RSS track the 0.500x store
+  split); (c) TP=3+ real-model gates (the unit tp3 test covers the
+  uneven-GQA math; vocab/head divisibility constrains real models);
+  (d) ragged-vocab padding; (e) gemma-3 QUANTIZED (padded/requantized
+  shards); (f) MoE / qwen4 sharding (their session-state machinery —
+  QSA pools, GDN states, PLE — needs transfer-aware sharding; likely a
+  dedicated round); (g) the GB10 re-measures queued from round 24
+  (fabric battery, engine TP=2 on the verbs stack, cross-node tp-wire,
+  bidi putbw, dual-rail).
+
 **STATUS 2026-12-08e (branch `prefix-cache`: THE SHARED PREFIX CACHE
 IS WIRED — multi-turn KV reuse lands in the serving path, ShareGPT
 TTFT p50 -16% / p95 -33% at c=1, bit-exact by gate)**
