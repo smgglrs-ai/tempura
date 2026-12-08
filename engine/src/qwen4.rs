@@ -1122,6 +1122,16 @@ fn forward_qwen4_exec(
     let mut block_out = vec![0.0f32; m * h];
     let mut dn_idx = 0usize;
     let mut attn_idx = 0usize;
+    // GDN device-prefill eligibility (all-or-nothing, see the layer loop)
+    // + the ran-flag for the end-of-forward staleness direction.
+    #[cfg(feature = "cutile")]
+    let gdn_pf = exec
+        .gpu
+        .map(|g| g.q4_gdn_prefill_ok(m))
+        .unwrap_or(false);
+    #[cfg(not(feature = "cutile"))]
+    let gdn_pf = false;
+    let mut gdn_dev_ran = false;
 
     // the MTP block (layers >= trunk) is not run by the v1 forward
     let trunk_layers = cfg.num_layers - q4.mtp_layers;
@@ -1167,18 +1177,39 @@ fn forward_qwen4_exec(
         match layer_kinds[layer] {
             LayerKind::DeltaNet => {
                 let t0 = std::time::Instant::now();
-                gdn_sublayer_qwen4(
-                    exec,
-                    qw,
-                    cfg,
-                    q4,
-                    layer,
-                    dn_idx,
-                    &cur,
-                    m,
-                    session.deltanet_state.as_mut().unwrap(),
-                    &mut block_out,
-                );
+                // -- device prefill arm (stage 4): the whole GDN chain on
+                // the device, the per-session device state advanced. The
+                // eligibility was pre-validated for the WHOLE forward
+                // (all-or-nothing: a mid-forward host fallback would read
+                // a CPU DeltaNet state earlier device layers left
+                // behind). TEMPURA_NO_Q4_GDN_PREFILL=1 bisects.
+                let mut ran_dev = false;
+                #[cfg(feature = "cutile")]
+                if gdn_pf {
+                    if let Some(res) = exec
+                        .gpu
+                        .and_then(|g| g.q4_gdn_prefill_gpu(session, layer, dn_idx, &cur, m, h))
+                    {
+                        debug_assert_eq!(res.len(), m * h);
+                        block_out[..m * h].copy_from_slice(&res);
+                        ran_dev = true;
+                        gdn_dev_ran = true;
+                    }
+                }
+                if !ran_dev {
+                    gdn_sublayer_qwen4(
+                        exec,
+                        qw,
+                        cfg,
+                        q4,
+                        layer,
+                        dn_idx,
+                        &cur,
+                        m,
+                        session.deltanet_state.as_mut().unwrap(),
+                        &mut block_out,
+                    );
+                }
                 if q4prof::enabled() {
                     q4prof::add(q4prof::GDN_HOST, t0);
                 }
@@ -1296,7 +1327,10 @@ fn forward_qwen4_exec(
     session.qwen4_state = Some(q4state);
     // The CPU DeltaNet state advanced: the per-session DEVICE GDN copy
     // (if any) is now behind -- the next resident decode re-syncs.
-    session.q4_gdn_dev_stale = true;
+    // EXCEPT when the device prefill arm ran: then the DEVICE copy is
+    // ahead (stale=false -- the next host-bridged forward flushes
+    // device -> CPU first, the resident decode uses it directly).
+    session.q4_gdn_dev_stale = !gdn_dev_ran;
     // Same for the device QSA pools (k/v mirror + idx_pooled mirror).
     session.q4_qsa_dev_stale = true;
     session.cache.advance(m);

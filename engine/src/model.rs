@@ -15145,6 +15145,128 @@ mod tests {
         );
     }
 
+    /// The GDN prefill device arm (stage 4 round 1): at m>1 the whole
+    /// GDN sublayer runs on the device (gates/conv/hist/post-conv/
+    /// recurrent/norm_z_sig; the projections ride the bridge's m>1 GEMM
+    /// dispatch with the activations device-resident). Must match the
+    /// host arm's CPU CHUNKED recurrence within the validated
+    /// chunked-vs-recurrent class, and the advanced device state must
+    /// feed the following resident decode like the CPU state feeds the
+    /// reference (the carry-continuity ladder).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_gdn_prefill_gpu_matches_host() {
+        let cfg = qwen4_tiny_config();
+        let prompt: Vec<u32> = (0..16).collect();
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_random_weights(&cfg, 11));
+        assert!(wrapper.gpu_model.is_some(), "GPU model upload failed");
+        let mut s_on = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits_on = wrapper.forward(&mut s_on, &prompt);
+        let calls = wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .q4_gdn_prefill_calls();
+        eprintln!("[q4-gdn-pf-test] device arm calls: {calls}");
+        assert!(
+            calls >= 4,
+            "GDN prefill device arm never ran (eligible tiny config)"
+        );
+
+        // Same weights, arm OFF (in-process bisect): the host chunked path
+        wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .set_q4_gdn_prefill_off(true);
+        let mut s_off = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits_off = wrapper.forward(&mut s_off, &prompt);
+        let calls_off = wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .q4_gdn_prefill_calls();
+        assert_eq!(calls_off, calls, "the bisected arm still ran");
+
+        let max_diff = logits_on
+            .iter()
+            .zip(logits_off.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-gdn-pf-test] arm on-vs-off logits max diff = {max_diff:.3e}");
+        assert!(
+            max_diff <= 1e-3,
+            "GDN prefill device arm diverges from host: max diff {max_diff:.3e}"
+        );
+        assert!(logits_on.iter().all(|v| v.is_finite()));
+
+        // Carry continuity: decode after the device prefill, compared
+        // against the full CPU reference (chunked prefill + recurrent
+        // decode). The device state advanced by the recurrent-form
+        // prefeed must drive the resident decode within the same class.
+        let qw_cpu = qwen4_random_weights(&cfg, 11);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
+        let cpu_next = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[5],
+        );
+        wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .set_q4_gdn_prefill_off(false);
+        let gpu_next = wrapper.forward(&mut s_on, &[5]);
+        let max_diff = cpu_next
+            .iter()
+            .zip(gpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-gdn-pf-test] decode-after-prefill max diff = {max_diff:.3e}");
+        assert!(
+            max_diff <= 1e-3,
+            "decode after device GDN prefill diverges: max diff {max_diff:.3e}"
+        );
+
+        // A host-bridged forward AFTER the device prefill must flush the
+        // device state first (the stale=false direction): m>1 with the
+        // arm force-off exercises the flush, then decode again.
+        wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .set_q4_gdn_prefill_off(true);
+        let gpu_chunk = wrapper.forward(&mut s_on, &[4, 4, 4, 4]);
+        let cpu_chunk = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[4, 4, 4, 4],
+        );
+        let max_diff = cpu_chunk
+            .iter()
+            .zip(gpu_chunk.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-gdn-pf-test] host-prefill-after-device max diff = {max_diff:.3e}");
+        assert!(
+            max_diff <= 1e-3,
+            "host prefill after device GDN prefill diverges (flush broken?): {max_diff:.3e}"
+        );
+    }
+
     /// qwen4 tiny config with MoE-blob-eligible shapes: h=256 (Q4K
     /// block multiple; also == ple.n_heads * ple.head_dim, the PLE
     /// embedding-width invariant), e_inter=1152 (NOT Q6K-divisible --

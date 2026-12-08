@@ -1526,6 +1526,12 @@ pub struct CutileGpuModel {
     /// in-process gate used by the engine test).
     qwen4_moe_enabled: Cell<bool>,
     qwen4_moe_calls: std::sync::atomic::AtomicU64,
+    /// Test override that force-disables the GDN prefill device arm
+    /// (the env bisect is process-wide; the Cell flips arms in-process).
+    q4_gdn_pf_test_off: Cell<bool>,
+    /// GDN prefill device-arm call counter (the engine test's
+    /// actually-ran assertion).
+    q4_gdn_pf_calls: std::sync::atomic::AtomicU64,
     /// Design capacity (elements) of each decode scratch slot, set by
     /// preallocate_scratch -- the slot-heal path reallocates at this size
     /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
@@ -6289,6 +6295,8 @@ impl CutileGpuModel {
             q4_qsa_calls: std::sync::atomic::AtomicU64::new(0),
             qwen4_moe_enabled: Cell::new(std::env::var("TEMPURA_NO_Q4_MOE_GROUPED").is_err()),
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_gdn_pf_test_off: Cell::new(false),
+            q4_gdn_pf_calls: std::sync::atomic::AtomicU64::new(0),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: dw_mxfp4_tiled,
             mxfp4_gemm,
@@ -6785,6 +6793,8 @@ impl CutileGpuModel {
             q4_qsa_calls: std::sync::atomic::AtomicU64::new(0),
             qwen4_moe_enabled: Cell::new(true),
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_gdn_pf_test_off: Cell::new(false),
+            q4_gdn_pf_calls: std::sync::atomic::AtomicU64::new(0),
             is_hybrid: false,
             layer_kinds: None,
             hadamard: None,
@@ -28400,6 +28410,375 @@ impl CutileGpuModel {
             rs.q.ret_arc(z);
         }
         out
+    }
+
+    /// Whether EVERY trunk GDN layer can run the prefill device arm
+    /// (all-or-nothing per forward: a mid-forward fallback would read a
+    /// CPU DeltaNet state that earlier device layers already left
+    /// behind). Checked once in `forward_qwen4_exec`.
+    pub(crate) fn q4_gdn_prefill_ok(&self, m: usize) -> bool {
+        if m <= 1
+            || self.q4_gdn_pf_test_off.get()
+            || std::env::var("TEMPURA_NO_Q4_GDN_PREFILL").as_deref() == Ok("1")
+            || std::env::var("TEMPURA_NO_Q4_RES").as_deref() == Ok("1")
+        {
+            return false;
+        }
+        let rs = self.q4_res.borrow();
+        let Some(rs) = rs.as_ref() else {
+            return false;
+        };
+        if rs.gdn_geom.is_empty() {
+            return false;
+        }
+        let on_device = |name: &str| {
+            self.device_weights.contains_key(name)
+                || self.device_weights_q4k.contains_key(name)
+                || self.device_weights_q6k.contains_key(name)
+                || self.device_weights_q2.contains_key(name)
+        };
+        for g in &rs.gdn_geom {
+            let p = format!("model.layers.{}", g.layer);
+            let ok = if g.has_qkvz {
+                on_device(&format!("{p}.ssm.qkvz_proj.weight"))
+            } else {
+                on_device(&format!("{p}.ssm.qkv_proj.weight"))
+                    && on_device(&format!("{p}.ssm.gate_proj.weight"))
+            };
+            let ok = ok
+                && if g.has_ba {
+                    on_device(&format!("{p}.ssm.beta_alpha.weight"))
+                } else {
+                    on_device(&format!("{p}.ssm.alpha.weight"))
+                        && on_device(&format!("{p}.ssm.beta.weight"))
+                };
+            let ok = ok && on_device(&format!("{p}.ssm.out_proj.weight"));
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// m>1 GEMM through the bridge's EXACT dispatch (same kernels, same
+    /// numerics as `qwen4_gpu_qmm`) but returning the DEVICE output --
+    /// the activation never crosses to the host. Packed-row semantics:
+    /// when the pooled slot buffer is larger than m*n the rows sit
+    /// packed at stride n (the qwen4_gpu_qmm extraction rule).
+    fn q4_gemm_rows_d2d(
+        &self,
+        x: &[f32],
+        name: &str,
+        m: usize,
+        k: usize,
+        slot: usize,
+    ) -> Option<Arc<Tensor<f32>>> {
+        if let Some(dw) = self.device_weights.get(name) {
+            let a = self.to_device_padded(x, m, k, dw.k_pad);
+            let out = self
+                .matmul
+                .forward_bt_device_to_device(&a, &dw.tensor, m, dw.n, dw.k_pad)
+                .expect("q4_gemm_rows_d2d: f32 GEMM failed");
+            return Some(out);
+        }
+        let k_store = self
+            .device_weights_q4k
+            .get(name)
+            .map(|d| d.k_blocks * Q4K_BLOCK_SIZE)
+            .or_else(|| {
+                self.device_weights_q6k
+                    .get(name)
+                    .map(|d| d.k_blocks * Q6K_QK)
+            })
+            .or_else(|| {
+                self.device_weights_q2
+                    .get(name)
+                    .map(|d| d.k_blocks * Q2_0_QK)
+            })?;
+        let pad = next_pow2(k_store.div_ceil(BK) * BK);
+        let a = self.to_device_padded(x, m, k, pad);
+        Some(self.gemm_any_d2d_slot(&a, name, m, slot))
+    }
+
+    /// GDN sublayer for PREFILL chunks (stage 4, round 1): the whole
+    /// chain on device at m>1 -- the m=1 decode chain's kernels are
+    /// m-generic by construction (every grid scales with m), the
+    /// projections ride the bridge's m>1 GEMM dispatch with the
+    /// activations staying on the device. The per-session device GDN
+    /// state (`Qwen4SessionGdn`) owns the recurrence + conv history:
+    /// on return the DEVICE copy is ahead and the caller must leave
+    /// `q4_gdn_dev_stale = false` (the next host-bridged forward
+    /// flushes device -> CPU first). Numerics class: gates/conv/
+    /// post_conv/norm_z_sig are the probe-gated decode kernels; the
+    /// recurrence is the RECURRENT form where the CPU prefill path
+    /// uses forward_chunk (the validated chunked-vs-recurrent class,
+    /// <= ~1.4e-4 per element). Returns the out_proj rows [m, h] or
+    /// None when the layer is not eligible (the pre-check makes this
+    /// a should-not-happen; falling back is safe because the session
+    /// state is only mutated after every check passes).
+    pub(crate) fn q4_gdn_prefill_gpu(
+        &self,
+        session: &mut InferenceSession,
+        layer: usize,
+        dn_idx: usize,
+        input: &[f32],
+        m: usize,
+        h: usize,
+    ) -> Option<Vec<f32>> {
+        let cfg = &self.config;
+        let heads = cfg.deltanet_num_heads.unwrap_or(cfg.num_kv_heads);
+        let hd = cfg.deltanet_head_dim.unwrap_or(cfg.head_dim);
+        let dn_dim = heads * hd;
+        let eps = cfg.layer_norm_eps;
+        let prefix = format!("model.layers.{layer}");
+        let stream = self.matmul.stream();
+        if input.len() < m * h {
+            return None;
+        }
+        let mut rs_guard = self.q4_res.borrow_mut();
+        let rs = rs_guard.as_mut()?;
+        let gi = rs
+            .gdn_geom
+            .iter()
+            .position(|g| g.dn_idx == dn_idx && g.layer == layer)?;
+        // geometry copied to locals: `g` must not borrow across the sync
+        // call (which reborrowrs all of `rs`)
+        let (full_cols, qkv_cols, key_dim, conv_dim, kernel_size, has_qkvz, has_ba) = {
+            let g = &rs.gdn_geom[gi];
+            (
+                full_cols,
+                g.qkv_cols,
+                key_dim,
+                conv_dim,
+                kernel_size,
+                g.has_qkvz,
+                has_ba,
+            )
+        };
+        if conv_dim % hd != 0 || key_dim % hd != 0 || full_cols % hd != 0 {
+            return None;
+        }
+        // sync the per-session device GDN state (first device use after
+        // a host-bridged forward advanced the CPU copy). Harmless on a
+        // later fallback: device == CPU afterwards.
+        if session.q4_gdn_dev.is_none() || session.q4_gdn_dev_stale {
+            self.q4_sync_session_gdn(rs, session);
+        }
+        let sd = session.q4_gdn_dev.as_mut().unwrap();
+
+        // -- projections (z merged in the qkvz tensor) -----------------
+        let (x_dev, z_dev_opt, z_cols, z_off) = if has_qkvz {
+            let d = self.q4_gemm_rows_d2d(
+                input,
+                &format!("{prefix}.ssm.qkvz_proj.weight"),
+                m,
+                h,
+                SLOT_Q4_GDN_QKVZ,
+            )?;
+            (d, None, full_cols, qkv_cols)
+        } else {
+            let d = self.q4_gemm_rows_d2d(
+                input,
+                &format!("{prefix}.ssm.qkv_proj.weight"),
+                m,
+                h,
+                SLOT_Q4_GDN_QKVZ,
+            )?;
+            let zt = self.q4_gemm_rows_d2d(
+                input,
+                &format!("{prefix}.ssm.gate_proj.weight"),
+                m,
+                h,
+                SLOT_Q4_GDN_GATE_Z,
+            )?;
+            (d, Some(zt), dn_dim, 0)
+        };
+
+        // -- gates ------------------------------------------------------
+        let dtb = rs
+            .small
+            .get(&format!("{prefix}.ssm.dt_proj.bias"))
+            .unwrap()
+            .clone();
+        let alog = rs
+            .small
+            .get(&format!("{prefix}.ssm.A_log"))
+            .unwrap()
+            .clone();
+        let (alpha_g, beta_g) = if has_ba {
+            let ba = self.q4_gemm_rows_d2d(
+                input,
+                &format!("{prefix}.ssm.beta_alpha.weight"),
+                m,
+                h,
+                SLOT_Q4_GDN_BA,
+            )?;
+            let gates = rs
+                .dn
+                .gates(stream, &ba, &ba, &dtb, &alog, m, heads, 2 * heads, heads, 0)
+                .expect("q4_gdn_prefill_gpu: gates");
+            gates
+        } else {
+            let a = self.q4_gemm_rows_d2d(
+                input,
+                &format!("{prefix}.ssm.alpha.weight"),
+                m,
+                h,
+                SLOT_Q4_GDN_ALPHA,
+            )?;
+            let b = self.q4_gemm_rows_d2d(
+                input,
+                &format!("{prefix}.ssm.beta.weight"),
+                m,
+                h,
+                SLOT_Q4_GDN_BETA,
+            )?;
+            let gates = rs
+                .dn
+                .gates(stream, &a, &b, &dtb, &alog, m, heads, heads, 0, 0)
+                .expect("q4_gdn_prefill_gpu: gates");
+            gates
+        };
+
+        // -- conv1d + the session history ping-pong ----------------------
+        let conv_w = rs
+            .small
+            .get(&format!("{prefix}.ssm.conv1d.weight"))
+            .unwrap()
+            .clone();
+        let conv_b = rs
+            .small
+            .get(&format!("{prefix}.ssm.conv1d.bias"))
+            .unwrap()
+            .clone();
+        let cur_i = sd.hist_cur[gi];
+        let hist_cur = Arc::new(sd.hist[gi][cur_i].take().unwrap());
+        let conv_out = rs
+            .dn
+            .conv(
+                stream,
+                &x_dev,
+                &conv_w,
+                &hist_cur,
+                &conv_b,
+                m,
+                full_cols,
+                conv_dim,
+                kernel_size,
+            )
+            .expect("q4_gdn_prefill_gpu: conv");
+        let hist_next_buf = sd.hist[gi][1 - cur_i].take().unwrap();
+        let hist_next = rs
+            .dn
+            .hist_update(
+                stream,
+                hist_next_buf,
+                &x_dev,
+                &hist_cur,
+                m,
+                full_cols,
+                conv_dim,
+                kernel_size,
+            )
+            .expect("q4_gdn_prefill_gpu: hist_update");
+        sd.hist[gi][cur_i] = Arc::try_unwrap(hist_cur).ok();
+        sd.hist[gi][1 - cur_i] = Some(hist_next);
+        sd.hist_cur[gi] = 1 - cur_i;
+
+        // -- post-conv + recurrence --------------------------------------
+        let (q, k, v) = rs
+            .dn
+            .post_conv(
+                stream,
+                conv_out,
+                m,
+                heads,
+                key_dim / hd,
+                hd,
+                conv_dim,
+                eps,
+            )
+            .expect("q4_gdn_prefill_gpu: post_conv");
+        let state_t = sd.state[gi].take().unwrap();
+        let (state_t, out_t) = rs
+            .dn
+            .recurrent(stream, state_t, q, k, v, alpha_g, beta_g, m, heads, hd)
+            .expect("q4_gdn_prefill_gpu: recurrent");
+        sd.state[gi] = Some(state_t);
+
+        // -- per-head norm + SIGMOID z gate + out_proj --------------------
+        let norm_w = rs
+            .small
+            .get(&format!("{prefix}.ssm.norm.weight"))
+            .unwrap()
+            .clone();
+        let z_src: &Arc<Tensor<f32>> = z_dev_opt.as_ref().unwrap_or(&x_dev);
+        let nz = rs
+            .dn
+            .norm_z_sig(
+                stream,
+                out_t,
+                z_src,
+                &norm_w,
+                m,
+                heads,
+                hd,
+                eps,
+                heads,
+                1,
+                z_cols,
+                z_off,
+            )
+            .expect("q4_gdn_prefill_gpu: norm_z_sig");
+        let nz_arc = Arc::new(nz);
+        let nz2: Arc<Tensor<f32>> = nz_arc
+            .reshape(&[m, dn_dim])
+            .expect("q4_gdn_prefill_gpu: nz reshape")
+            .into();
+        let out_name = format!("{prefix}.ssm.out_proj.weight");
+        let out = if let Some(dw) = self.device_weights.get(&out_name) {
+            let a_gemm = self.pad_prefill_activation_for_f32_gemm(&nz2, m, dn_dim, dw.k_pad);
+            self.matmul
+                .forward_bt_device_to_device(&a_gemm, &dw.tensor, m, dw.n, dw.k_pad)
+                .expect("q4_gdn_prefill_gpu: out_proj f32 GEMM failed")
+        } else {
+            self.gemm_any_d2d_slot(&nz2, &out_name, m, SLOT_Q4_GDN_OUT)
+        };
+        // NOTE: the GEMM outputs (x_dev/z/ba/...) are gemm_out-pool
+        // owned (keyed (slot, n, m) reuse) -- no rs.q ret (returning
+        // them there would drain the wrong pool). The dn-pool tensors
+        // (gates/conv/post_conv/norm_z_sig) are recovered inside their
+        // launchers.
+        rs.dn.ret_arc(nz_arc);
+        // packed-row download (the bridge's extraction rule)
+        let host = self.download_device_tensor(&out);
+        if host.len() < m * h {
+            panic!(
+                "q4_gdn_prefill_gpu: out_proj output too small: {} < {m}*{h}",
+                host.len()
+            );
+        }
+        if host.len() == m * h {
+            self.q4_gdn_pf_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(host);
+        }
+        self.q4_gdn_pf_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some((0..m).flat_map(|r| host[r * h..(r + 1) * h].iter().copied()).collect())
+    }
+
+    /// In-process gate for the GDN prefill device arm (the engine
+    /// test's bisect -- the env switch is process-wide).
+    pub(crate) fn set_q4_gdn_prefill_off(&self, off: bool) {
+        self.q4_gdn_pf_test_off.set(off);
+    }
+
+    /// Number of GDN sublayers that took the prefill device arm (test
+    /// assertion + diagnostics).
+    pub(crate) fn q4_gdn_prefill_calls(&self) -> u64 {
+        self.q4_gdn_pf_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Grouped MoE decode from a DEVICE input row (the
