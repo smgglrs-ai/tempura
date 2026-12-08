@@ -1,3 +1,125 @@
+**STATUS 2026-12-08 (branch `warmup`: FIRST-REQUEST JIT WARM-UP CLOSED —
+the family forward warm-up + the cutile disk cache. HEADLINE FINDING:
+the recorded "~44 s first-request JIT" NO LONGER REPRODUCES on current
+main — the qwen4-graph round's per-k_pad SITED GEMVs already killed the
+LaunchSite recompile thrash; the measured first-request JIT cost on
+main @ cc0e5c0 is ~1.2 s (qwen4 35B) / ~2.7 s (Bonsai 4B). This round
+moves ALL of it to load time and cuts restarts to disk-cache hits.)**
+
+- **(1) WHAT LANDED**:
+  - `CutileGpuModel::warmup_family_forwards` (engine/src/
+    cutile_gpu_forward.rs): real dummy forwards on a THROWAWAY session
+    through the production entry points, at weight-load time (wired
+    into `try_upload_gpu` + `load_quantized`; the standard family
+    returns early — warmup_gemms already covers it). qwen4: one m=128
+    bridge prefill + 5 m=1 steps (device-resident decode, the sited
+    GEMVs, HC/QSA/GDN kernels, and the m=1 CUDA graph's 3-step warm-up
+    + capture). Hybrid (Bonsai/qwen35): the GDN `m_pad =
+    next_pow2(m)` LADDER — one specialization bucket per pow2 prefill
+    size — every rung 2..512 (the 512-token serving chunk) + prefill
+    and 5 decode steps for the hybrid decode graph. MLA / gemma-4:
+    prefill + m=1 steps through `forward()` (the production dispatch).
+    Dummy tokens are real token ids (real embedding rows; no NaN
+    storms); eligibility mirrors the forwards' asserts so unsupported
+    configs keep first-request behavior. Bisect:
+    `TEMPURA_NO_JIT_WARMUP=1`. Quantized-weights path only (the f32
+    path stays first-request-JIT — recorded follow-up).
+  - `CutileMatMul::with_device` enables cutile's PERSISTENT ON-DISK
+    CUBIN CACHE (`~/.cache/cutile/kernels`, content-addressed over the
+    serialized Tile IR + toolchain fingerprint, soft-fail by design —
+    upstream ships it OFF with no env switch; `enable_default()`).
+    Verified end-to-end: 75/75 specializations `stage2_source=disk` on
+    restart, byte-identical numerics (the Llama-3.1-8B fingerprints
+    held EXACTLY with the cache on: prefill 170541132943326, decode
+    203820431232949, det=OK). Bisect: `TEMPURA_NO_CUTILE_DISK_CACHE=1`.
+  - `scripts/warmup-measure.sh` + `scripts/ttft_probe.py` +
+    `scripts/concurrent_smoke.py` (the measurement harness: fresh
+    process, startup→ready, TTFT of requests 1..3 via first SSE delta
+    chunk; 4-concurrent smoke).
+- **(2) THE SPECIALIZATION INVENTORY (CUTILE_JIT_TIMING on a cold
+  first request)**: qwen4 35B baseline = 49 compiles / ~6.2 s of JIT
+  stages (qsa_* 6 kernels, gdn_* 6, q4_hc_* 5, cutile GEMM/GEMV/Q6K
+  fallback, moe combine/gather); Bonsai 4B = 40 compiles / ~3.5 s
+  (FA 1.28 s, hd_butterfly 9, GDN ladder buckets). The warm-up
+  compiles the FULL deterministic set (55 qwen4 / 75 Bonsai incl.
+  every GDN bucket). The 44 s recorded in 2026-12-05c was the
+  pre-sited-GEMV LaunchSite thrash (one recompile per shape change at
+  every site) — fixed by the qwen4-graph round; the recorded gap was
+  stale.
+- **(3) MEASURED (fishtank, /data/qwen4/model.gguf 35B +
+  /data/models/Ternary-Bonsai-2-4B-Q2_0.gguf, short prompt, TTFT =
+  first SSE delta; steady = req3)**:
+
+  | qwen4 35B            | startup | req1 TTFT | steady | ratio |
+  |----------------------|---------|-----------|--------|-------|
+  | baseline (both off)  | 156 s   | 2.06 s    | 0.87 s | 2.4x  |
+  | warm-up              | 168 s   | 1.79 s    | 0.90 s | 2.0x  |
+  | warm-up + warm disk  | 166 s   | 1.35 s    | 0.93 s | 1.4x  |
+
+  | Bonsai 4B (hybrid)   | startup | req1 TTFT | steady | ratio |
+  |----------------------|---------|-----------|--------|-------|
+  | baseline (both off)  | 7.0 s   | 2.88 s    | 0.17 s | ~14x  |
+  | warm-up              | 32 s    | 1.89 s    | 0.20 s | ~9x   |
+  | warm-up + warm disk  | 21 s    | 0.74 s    | 0.32 s | 2.3x  |
+
+  qwen4 600-token prompt: TTFT is prefill-dominated and req1 == reqN
+  (21.0/20.0/20.2 s — NO first-request JIT at the 512-chunk shape).
+  Disk-cache restart economics: Bonsai warm-up 23.1 -> 13.5 s (the
+  compile half gone; the rest is real ladder compute), startup 32 ->
+  21 s. The qwen4 startup delta is invisible under the ~150 s weight
+  upload.
+- **(4) THE RESIDUAL first-request cost is NOT JIT**: 4
+  specializations (Bonsai: cutile_flash_attn_heads_paged 0.82 s,
+  gdn_recurrent, gemm_b_transposed, creation::full ~1.1 s total) still
+  compile at req1 even after the warm-up — their KEYS are
+  stride/geometry-derived (the FA generics are constants; the miss is
+  the TileFunctionKey's stride args = the KV pool state at call time),
+  so a deterministic dummy forward cannot pre-hit them. The DISK CACHE
+  catches exactly these on the second process (they were written
+  during the first process's real requests): req1 1.89 -> 0.74 s
+  (Bonsai). Remaining req1-over-steady after both: per-session graph
+  capture + session/tokenizer setup (~0.4 s class). Recorded
+  follow-up if it ever matters: warm the FA/gdn/gemm keys at the
+  post-pool-growth stride shapes.
+- **(5) GATES (fishtank, branch tip 774971d)**: engine cutile suite
+  334/334 PASS (after fixing the warm-up's dummy-token range for
+  tiny-vocab test configs — a max(1024) vocab floor indexed past
+  256/512-vocab embedding tables, 9 tests); kernels cutile 645+5
+  PASS; **qwen4 2-chunk ppl nll 815.5979 EXACTLY equal warm-up ON vs
+  OFF** (0 NaN both arms); **Bonsai 2-chunk nll 1435.7800 EXACTLY
+  equal ON vs OFF** (0 NaN); qwen4 32-chunk ppl 6.1382-6.1413 =
+  the standing 6.138 class (1.0145-1.0150x llama 6.0506, 0 NaN — the
+  ±0.003 spread is the known host-contention environmental class,
+  NOT warm-up: two ON runs straddle the OFF run); Llama-3.1-8B
+  fingerprints EXACT with the disk cache on (det=OK); the q4 decode
+  graph captures CLEAN after warm-up (12 segments, 1 attempt, every
+  ppl chunk + the smoke); first-request outputs coherent (Paris-class
+  completions all arms); 4-concurrent-sessions smoke PASS (4 distinct
+  coherent streams, 11.1 s wall, server alive).
+- **(6) MERGED-TIP VERIFICATION (after main's pd-ucx123-r19 + qwen4fin
+  landed mid-round; branch tip 352d9dd = main + warmup)**: engine
+  cutile 334/334, kernels 650, server smoke req1 TTFT 0.96 s vs 0.74
+  steady (1.3x — the qwen4fin greedy-argmax route speeds every
+  request; warm disk), 4-concurrent smoke 4.4 s wall all coherent,
+  q4 graph captures clean. NUMERICS at the merged tip: the 2-chunk
+  nll is no longer bit-stable RUN-TO-RUN (OFF arm self-diverged
+  819.9426 vs 819.3061 on identical env — the free-timing class
+  qwen4fin RECORDED as pre-existing; the warm-up-ON run = 819.3061
+  EXACTLY one of the OFF draws); 32-chunk ppl 6.1430 = 1.0153x llama
+  (the 1.0152x class held, 0 NaN). The pre-merge bit-exact ON==OFF
+  (815.5979 both arms) stands as the warm-up neutrality proof.
+- **(7) HONEST VERDICT**: the deliverable (eager warm-up at load)
+  lands and is numerics-neutral, but the headline gap it was recorded
+  against was already 97% closed by the sited-GEMV fix — the remaining
+  win is 0.3-1.0 s on the first request (plus the whole GDN ladder
+  for hybrid prompts of unseen lengths). The DISK CACHE (option b) is
+  the bigger systemic win: it makes RESTARTS skip compilation
+  entirely (75/75 disk hits), catches the stride-keyed residual
+  specializations no deterministic warm-up can, and costs nothing
+  (soft-fail, content-addressed). Option (c) (reducing the
+  specialization count) was NOT needed for the target and is not
+  pursued; the stride-keying finding above is the recorded boundary.
+
 **STATUS 2026-12-07e (branch `qwen4fin`: THE SERVER-SIDE DECODE WALL
 CLOSED — tg64 52 -> 90-93 / tg128 57 -> 90-94 tok/s (1.75x) on a quiet
 box. Two levers, both landed: (1) the GREEDY-ARGMAX ON-DEVICE route for
@@ -253,7 +375,6 @@ a different wall, recorded below.)**
   (e) warmup_gemms still does not cover the qwen4 specializations
   (unchanged); (f) kpool must be a power of two for the exact
   /= kpool (debug_assert; every shipped model is 4).
-
 
 **STATUS 2026-12-07c (branch `crashhunt-capture-race`: THE SILENT
 SERVER CRASH ROOT-CAUSED AND FIXED — cuda-oxide's deferred

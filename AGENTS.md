@@ -582,9 +582,14 @@ TEMPURA_NO_HYBRID_GRAPH=1 bisects; the engine's m=1 batch decode tick
 routes through forward_hybrid (hybrid_batch_step) so GPU hybrid serving
 works again (the p24 multi-session engine hit the v1 batch assert on
 main); m>1 hybrid ticks still assert (concurrent hybrid clients
-unsupported); warmup_gemms does not cover the hybrid kernel
-specializations (JIT warm-up dominates short runs — recorded follow-up
-in docs/status 2026-12-01e); the 4B's lm_head is TIED (f32) while the
+unsupported); CLOSED 2026-12-08 (branch warmup):
+`CutileGpuModel::warmup_family_forwards` pre-compiles the
+hybrid/qwen4/MLA/gemma-4 kernel specializations at load time (real
+dummy forwards on a throwaway session; hybrid warms the GDN
+next_pow2(m) ladder 2..512 + the decode graph) and
+`CutileMatMul::with_device` enables cutile's persistent on-disk cubin
+cache (~/.cache/cutile/kernels) — bisects TEMPURA_NO_JIT_WARMUP /
+TEMPURA_NO_CUTILE_DISK_CACHE; the 4B's lm_head is TIED (f32) while the
 27B's is a real Q2_0 output.weight — both route gemm_any_d2d_slot (a
 gemm_d2d call there silently zeroes packed weights; fixed twice, see
 the status entry). NOTE: forward_hybrid advances the session KV counter
@@ -1138,6 +1143,20 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       with a zero-padded f32 staging D2D (CutileKvCache::padded_cast_src);
       the pad tail is cast but never copied into the pool)
 - [x] Dedicated engine thread (async HTTP ↔ sync SIMD isolation)
+- [x] First-request JIT warm-up (2026-12-08, branch warmup):
+      `warmup_family_forwards` runs real dummy forwards through the
+      production entry points at weight-load (qwen4 bridge+res+graph,
+      hybrid GDN m_pad ladder 2..512 + decode graph, MLA, gemma-4) —
+      the standard family keeps warmup_gemms; the cutile JIT DISK
+      CACHE (~/.cache/cutile/kernels, content-addressed, soft-fail,
+      default-on) makes restarts skip compilation entirely and
+      catches the stride-keyed residual specializations no
+      deterministic warm-up can (75/75 disk hits measured, numerics
+      bit-exact). Bisects: TEMPURA_NO_JIT_WARMUP / TEMPURA_NO_CUTILE_
+      DISK_CACHE. The recorded "~44 s first request" was the
+      pre-sited-GEMV LaunchSite thrash (stale); current first-request
+      JIT is ~1.2 s (qwen4 35B) / ~2.7 s (Bonsai 4B), all moved to
+      load time — see docs/status 2026-12-08.
 - [x] Prometheus metrics, OpenTelemetry export (`otlp` feature), readiness,
       black-box /health/inference, API-key auth, timeouts, graceful shutdown
 - [x] Deterministic replay via traces

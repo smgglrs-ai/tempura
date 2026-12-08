@@ -12609,6 +12609,7 @@ impl CutileInferenceWrapper {
                 eprintln!("[cutile] GPU weight upload failed ({e}), falling back to CPU forward");
             }
         }
+        self.jit_warmup_forwards();
     }
 
     /// Roll back the GPU KV cache to `target_seq_len` and update the session
@@ -13670,6 +13671,29 @@ impl CutileInferenceWrapper {
         kv.advance(1);
         Some(vec![logits])
     }
+    /// Run the family-specific JIT warm-up (see
+    /// [`crate::cutile_gpu_forward::CutileGpuModel::warmup_family_forwards`])
+    /// once the GPU model + KV cache are live. Only the quantized-weights
+    /// path is covered (every family forward needs `QuantizedWeights`; the
+    /// f32 path stays first-request-JIT -- recorded). The standard family
+    /// is a no-op inside the warm-up (warmup_gemms already covered it).
+    /// TEMPURA_NO_JIT_WARMUP=1 bisects off.
+    fn jit_warmup_forwards(&self) {
+        if std::env::var_os("TEMPURA_NO_JIT_WARMUP").is_some() {
+            return;
+        }
+        let (gm, kvm, qw) = match (
+            self.gpu_model.as_ref(),
+            self.gpu_kv_cache.as_ref(),
+            self.model.quantized_weights.as_ref(),
+        ) {
+            (Some(gm), Some(kvm), Some(qw)) => (gm, kvm, qw),
+            _ => return,
+        };
+        let mut kv = kvm.lock().expect("GPU KV cache mutex poisoned");
+        gm.warmup_family_forwards(qw, &mut kv);
+    }
+
     /// Build the GPU model (weight upload + kernel compile) from the
     /// already-populated quantized/f32 weights.  Called by load_weights,
     /// and directly by callers that inject weights without a loader
@@ -13719,6 +13743,7 @@ impl CutileInferenceWrapper {
                         "[cutile] GPU model ready (weights uploaded, kernels compiled): {} layers",
                         self.model.config.num_layers
                     );
+                    self.jit_warmup_forwards();
                 }
                 Err(e) => {
                     eprintln!(
