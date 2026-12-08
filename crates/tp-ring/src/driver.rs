@@ -144,10 +144,25 @@ pub fn run_allreduce(
     let mut next_recv = 0usize;
     let mut rs_consumed = ctx.ack_base;
     let mut spins = 0u64;
+    let mut last_progress = std::time::Instant::now();
+    let mut last_state = (next_send, next_recv);
 
     loop {
         if next_send >= send_total && next_recv >= recv_total {
             break;
+        }
+        if (next_send, next_recv) != last_state {
+            last_state = (next_send, next_recv);
+            last_progress = std::time::Instant::now();
+        } else if last_progress.elapsed().as_secs() >= 10 {
+            // Stall watchdog: a hang must be attributable, not just visible.
+            eprintln!(
+                "RING_STALL rank={} world={} next_send={}/{} next_recv={}/{} expected_tag={} outstanding={} ack={} rs_consumed={} pending={:?} recv_seg_done={:?}",
+                cfg.rank, cfg.world, next_send, send_total, next_recv, recv_total,
+                ctx.in_base + next_recv as u64, w.outstanding(), w.ack_value(),
+                rs_consumed, pending, recv_seg_done
+            );
+            last_progress = std::time::Instant::now();
         }
 
         // Arrivals first: sends are gated on receive progress.
