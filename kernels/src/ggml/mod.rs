@@ -48,6 +48,7 @@ pub mod types;
 pub mod unary_ops_llama;
 pub mod vec_dot;
 pub mod vec_dot_avx2;
+#[cfg(target_arch = "aarch64")]
 pub mod vec_dot_neon;
 pub mod vec_llama;
 pub use blocks::*;
