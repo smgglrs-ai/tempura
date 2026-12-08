@@ -1,3 +1,124 @@
+**STATUS 2026-12-08e (branch `prefix-cache`: THE SHARED PREFIX CACHE
+IS WIRED — multi-turn KV reuse lands in the serving path, ShareGPT
+TTFT p50 -16% / p95 -33% at c=1, bit-exact by gate)**
+
+- **(0) THE DIAGNOSIS — never worked, not a regression**: commit
+  752ede0 (2026-06-16) landed `PrefixCacheTable` + `SharedPrefixCache`
+  + `prefix_matched_len` as data structures only; `probe*`/
+  `populate_cache` were NEVER referenced from `server/` in any commit
+  (git -S across all history).  The AGENTS.md serving claim ("prefix
+  caching with cache_salt tenant isolation") was aspirational until
+  now — updated in place.  The GuideLLM round's finding (multi-turn
+  TTFT scaling with the FULL prompt length; 203→275 ms class) was the
+  cost of the unwired scaffolding.
+- **(1) THE WIRING** (both engine arms; `TEMPURA_NO_PREFIX_CACHE=1`
+  bisects): at admission the engine probes the cache (hashed
+  FULL-prompt entries keyed with the request's `cache_salt`; DRAM-side
+  per-layer f32 KV snapshots, Arc'd, synced from the device at prefill
+  completion — the p24-kv-swap mirror machinery) for the longest
+  token-id prefix match, reseeds the session's KV run with the matched
+  span and prefills only the remainder (matched capped at
+  prompt_len-1: the last token must forward for logits).  GPU:
+  `CutileKvCache::reseed_prefix` (mirror write + the swap_in
+  dtype-cast H2D upload refactored into `upload_mirror_into_run`;
+  f16/e4m3 snapshots round-trip bit-exactly — dequantized values
+  requantize to the same bits).  CPU: `KvCache::reseed_prefix` (the
+  same RNE f16 helper the append uses).  LRU eviction under BOTH an
+  entry cap (128) and a DRAM token budget
+  (`TEMPURA_PREFIX_CACHE_MAX_TOKENS`, default 8192); probes are
+  advisory (no ref_count pinning).  GUARDS: plain-attention families
+  only (hybrid DeltaNet / qwen4 / MLA / gemma4 carry state beyond KV);
+  EAGLE-head servers disable reuse (the head conditions on per-chunk
+  taps; via the `eagle_active()` trait method — NOT
+  `eagle_new_kv_pool().is_some()`, which allocates a pool for EVERY
+  GPU model and disabled reuse on all GPU servers in the first cut).
+- **(2) TWO REAL BUGS THE GATES CAUGHT** (the GuideLLM A/B was the
+  finder both times):
+  - **the m=1-remainder wrapper-mode panic**: a 1-token FINAL prefill
+    chunk routes the pooled run through `forward_decode_nogpu`'s
+    Wrapper mode (f32-only attention twins) — panics on the f16
+    serving pool, killing the engine thread (8× 503 in the first A/B).
+    Pre-existing landmine at `prompt_len % 512 == 1`, made REACHABLE
+    by reuse (a repeated prompt caps the match at prompt_len-1).
+    Fix: `prefill_step_gpu` never finishes on a 1-token chunk — it
+    rolls the KV back one and re-forwards a 2-token chunk (same token,
+    same position, same prefix → the append overwrites with identical
+    values; bit-identical, gated by the repeat-prompt arm).
+  - **the p95 reseed costs**: the probe's deep Vec clone of the whole
+    cached KV + a scalar per-element f32→f16 loop in the upload were
+    ON the admission/TTFT path (hundreds of ms on long prompts; first
+    A/B p95 712→1154 ms).  Fix: Arc'd per-layer snapshots (cheap
+    probe clones) + F16C SIMD conversion wrappers
+    (`f32_slice_to_f16_bits`/`f16_bits_to_f32_slice`, shared with the
+    CPU f16 storage; RNE both ways).
+  - Also fixed en route: the chat API now accepts OpenAI content-parts
+    arrays (`"content":[{"type":"text",...}]`) — GuideLLM sends
+    multimodal-shaped requests even for text-only turns; the
+    string-only deserializer 422'd EVERY request (silently — both A/B
+    arms "completed" with zero successful requests before the proxy
+    diagnosis).
+- **(3) THE MEASUREMENT** (GuideLLM ShareGPT multi-turn, c=1, 98
+  requests, Llama-3.1-8B Q4_K_M, 8192 ctx, greedy streaming through
+  /v1/chat/completions; MAX_REQUESTS=150/MAX_DURATION=420; OFF arm =
+  `TEMPURA_NO_PREFIX_CACHE=1`):
+
+  | arm | ok/err | TTFT mean | p50 | p95 | ITL p50 | out tok/s |
+  |-----|--------|-----------|-----|-----|---------|-----------|
+  | OFF | 98/0 | 344.7 ms | 344.1 ms | 711.8 ms | 20.89 ms | 43.0 |
+  | ON  | 98/0 | 285.5 ms | 288.7 ms | **479.1 ms** | 21.04 ms | 43.5 |
+
+  86/98 requests reused a prefix.  Decode throughput and ITL are
+  UNCHANGED; TTFT p95 -33%, p50 -16%.  NEGATIVE CONTROL (wikitext
+  single-turn, c=1, distinct spans — 0 hits in both arms): OFF mean
+  240.3 / p50 236.1 / p95 556.7 ms vs ON mean 255.5 / p50 247.2 /
+  p95 577.4 ms — a ~6% TTFT cost with ZERO reuse engaged: the store's
+  post-prefill D2H sync + copies are engine-tick-blocking (the
+  deferred/async store follow-up).  SYNTHETIC BENCH (tools/bench,
+  repeated identical 193-token prompts — the degenerate case where
+  re-prefill is already near-optimal): pp512 steady-state 6714 -> 6340
+  tok/s (-5%), tg128 unchanged 166.5 — on this shape the store
+  (~20 ms) + reseed (~10 ms) roughly cancel the saved 193-token
+  prefill (~29 ms); long-prompt multi-turn profiles (the realistic
+  layer, and the GuideLLM win above) dominate the same costs.  The
+  honest residual: turn-N TTFT is NOT yet constant-in-new-tokens — the
+  reuse covers the token-exact prefix (all prior turns incl. their
+  replies once stored) but the reseed itself (mirror memcpy + cast +
+  H2D) plus the new-token prefill scales with the matched span's
+  replacement cost; block-granular (16-token) storage instead of
+  full-prompt entries is the recorded follow-up for both the
+  BPE-boundary robustness and the reseed cost.
+- **(4) GATES**: `scripts/prefix-equivalence.sh` (8B on GPU): warm
+  turn-2 byte-identical to cold full prefill + an observed hit + the
+  repeat-prompt (rewind) arm identical — PASS.  Engine tests:
+  multi-turn warm-vs-cold equivalence (greedy completions identical +
+  observed reuse; the test model now loads random weights — a
+  weights-less model returns zero logits WITHOUT touching the KV
+  cache, which made the first test vacuous), salt isolation (same-salt
+  hits, cross-salt never), budget/oversized/unpinned-probe units, the
+  KvCache reseed round-trip (bit-exact).  Verus: token-budget proofs
+  (11 verified in prefix_cache.rs).  ppl gates untouched by
+  construction (bench-perplexity never routes through the engine task
+  / prefix cache).  Engine 335 + server 80 green on the laptop; the
+  cutile-arm suites on fishtank: server 79 green, engine 346 passed /
+  8 qwen4 FAILED — pre-existing debug-build overflow
+  (`rank - n_tail + 1` in the qsa tail selection, commit 8c310819;
+  files untouched by this branch; the recorded green battery ran
+  release).
+- **(5) RECORDED FOLLOW-UPS**: an ASYNC/deferred store (the
+  post-prefill D2H + copies are tick-blocking: the wikitext control's
+  +6% TTFT and the synthetic bench's -5% pp are both this cost; raw
+  f16-bits entries would halve it, a side-stream D2H would hide it —
+  needs a page-lifetime pin against run frees); block-granular prefix
+  entries (16-token blocks — BPE boundary merges at the prompt/reply
+  junction can de-optimize the full-prompt match to 0; today's
+  margin-free design relies on the exact-prefix property of append-only
+  chat templates);
+  prefix reuse for the DRAFT model (the spec path re-prefills the
+  draft with the full prompt); prefix reuse for stateful families
+  (hybrid/qwen4/MLA/gemma4 — needs their state on the wire class);
+  async/deferred store (the D2H sync + copy are engine-tick-blocking
+  after the first token).
+
 **STATUS 2026-12-08c (branch `qwen4-prefill`: QWEN4 PREFILL RESIDENT —
 the two recorded un-reached items CLOSED. Four staged device arms
 (GDN sublayer, QSA attention, HC mixers, the complete MoE sublayer)

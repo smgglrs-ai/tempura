@@ -1226,12 +1226,17 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       families only (hybrid DeltaNet / qwen4 / MLA / gemma4 sessions
       carry state beyond KV — full re-prefill), EAGLE-head servers
       disable reuse (the head conditions on per-chunk taps).  Bisect:
-      TEMPURA_NO_PREFIX_CACHE=1.  GATES: multi-turn warm-vs-cold
+      TEMPURA_NO_PREFIX_CACHE=1.  MEASURED (GuideLLM ShareGPT multi-turn, c=1, 8B Q4_K_M): TTFT
+      p50 344->289 ms (-16%), p95 712->479 ms (-33%), 0 errors, decode
+      unchanged; the store's post-prefill D2H is a ~5% tax on
+      short-prompt/no-reuse shapes (wikitext control, synthetic bench)
+      — the async-store follow-up.  GATES: multi-turn warm-vs-cold
       equivalence (engine test + scripts/prefix-equivalence.sh on the
-      8B: byte-identical completions + an observed hit), salt
-      isolation, Verus token-budget proofs.  The draft-model spec path
-      composes (the draft prefills its own cache); prefix reuse for the
-      DRAFT and for non-plain families are recorded follow-ups)
+      8B: byte-identical completions + an observed hit + the
+      repeat-prompt rewind arm), salt isolation, Verus token-budget
+      proofs.  The draft-model spec path composes (the draft prefills
+      its own cache); prefix reuse for the DRAFT and for non-plain
+      families are recorded follow-ups)
 - [x] Serving KV pool stores f16 by default (128 KiB/token GQA; ppl-gated
       2026-11-15: f16/f32 ratio 1.0003 on WikiText-2; TEMPURA_KV_F32=1
       restores f32).  e4m3 (FP8, 64 KiB/token, vLLM's production density)

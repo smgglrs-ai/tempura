@@ -960,6 +960,15 @@ impl CutileKvCache {
     /// sequence of `append_device_gpu_only` calls.  Performs one D->H copy per K
     /// and V per layer (blocking, on the shared CUDA stream).
     pub fn sync_host_from_device(&mut self, kv_len: usize) -> Result<(), KernelError> {
+        // Fresh mirror = already device-truth for [0..seq_len): the
+        // append paths maintain it (append_device's built-in D2H); only
+        // the scatter-write (graph decode) paths mark it stale.  The
+        // serving prefix-cache store calls this after every prefill --
+        // skipping the redundant D2H (+ stream sync) kept the synthetic
+        // repeated-prompt bench from paying a per-request tax.
+        if !self.host_stale && kv_len <= self.seq_len {
+            return Ok(());
+        }
         let len = kv_len * self.kv_dim;
         if kv_len == 0 || kv_len > self.gpu_max_seq_len {
             return Ok(());
