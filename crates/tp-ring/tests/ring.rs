@@ -5,7 +5,7 @@
 use std::thread;
 
 use tp_ring::driver::{run_allreduce, RingCtx, RingWire};
-use tp_ring::mem::MemWorld;
+use tp_ring::mem::{MemWire, MemWorld};
 use tp_ring::reference::{naive_sum, ring_reference};
 use tp_ring::schedule::{
     chunk_range, max_chunk_elems, max_seg_elems, phase_at, prng_f32, send_chunk, send_schedule,
