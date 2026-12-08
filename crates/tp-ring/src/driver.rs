@@ -64,6 +64,17 @@ pub trait RingWire {
     fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError>;
     /// Copy of my data buffer.
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError>;
+    /// Overwrite the data buffer from `src` (the AllReduce bridge's
+    /// copy-in; `src.len()` must equal the wire's element count).
+    fn copy_in(&mut self, src: &[f32]) -> Result<(), RingError>;
+    /// Copy the data buffer into `dst` (the AllReduce bridge's copy-out).
+    fn copy_out(&self, dst: &mut [f32]) -> Result<(), RingError>;
+    /// Drive transport progress for a grace period before process exit
+    /// (UCX flushes the sender's notification AMs; the round-22 fabric
+    /// lesson). In-process transports no-op.
+    fn flush_grace(&mut self, _ms: u64) -> Result<(), RingError> {
+        Ok(())
+    }
 }
 
 /// Cross-collective monotone counters. Reusing a wire for several
@@ -285,5 +296,56 @@ mod tests {
         let mut w = crate::mem::MemWorld::new(1, 4, 2, 2).wire(0);
         let stats = run_allreduce(&mut w, &cfg, &mut ctx).unwrap();
         assert_eq!(stats.segments_sent, 0);
+    }
+
+    /// Sequential collectives at VARYING elems on one wire pair — the
+    /// round-23 AllReduce bridge's shape (a TP forward allreduces
+    /// `seq_len * hidden` elements, and seq_len varies between prefill
+    /// chunks and decode steps). The wire is allocated at the MAX shape;
+    /// each call re-chunks at its own elems. Bit-exact vs the reference
+    /// per call, tags/acks monotone across calls.
+    #[test]
+    fn sequential_collectives_varying_elems_on_one_wire() {
+        let max = 64;
+        for world in [2u32, 3] {
+            let shapes = [64usize, 9, 33, 5, 64, 17];
+            let world_us = world as usize;
+            let mem = crate::mem::MemWorld::new(world_us, max, 7, 4);
+            let mut wires: Vec<_> = (0..world).map(|r| mem.wire(r)).collect();
+            let mut ctxs: Vec<_> = (0..world).map(|_| RingCtx::default()).collect();
+            for (iter, &elems) in shapes.iter().enumerate() {
+                assert!(elems >= world_us, "shape must leave nonempty chunks");
+                let inputs: Vec<Vec<f32>> = (0..world_us)
+                    .map(|r| {
+                        (0..elems)
+                            .map(|i| {
+                                crate::schedule::prng_f32(
+                                    iter as u64 * 1000 + 1,
+                                    r as u32,
+                                    i,
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let expected = crate::reference::ring_reference(&inputs);
+                for r in 0..world_us {
+                    wires[r].copy_in(&inputs[r]).unwrap();
+                }
+                for r in 0..world_us {
+                    let cfg = RingConfig { rank: r as u32, world, elems, seg_elems: 7, slots: 4 };
+                    let stats = run_allreduce(&mut wires[r], &cfg, &mut ctxs[r]).unwrap();
+                    assert!(stats.segments_sent > 0 || world == 1);
+                }
+                for r in 0..world_us {
+                    let mut out = vec![0f32; elems];
+                    wires[r].copy_out(&mut out).unwrap();
+                    assert_eq!(
+                        out, expected[r],
+                        "world {world} iter {iter} elems {elems} rank {r}"
+                    );
+                }
+            }
+        }
     }
 }

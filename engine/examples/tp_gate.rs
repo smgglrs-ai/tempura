@@ -1,0 +1,287 @@
+//! TP round 23 gate + bench: the llama-class sharded forward over the
+//! real NIXL/UCX ring, two (or N) processes.
+//!
+//! Modes (all take `--model <path>` unless noted):
+//!   coord  --world N --port P              run the bootstrap coordinator
+//!                                         (no --model needed)
+//!   ref    [--world N]                     order-faithful reference in
+//!                                         this process (per-rank shards +
+//!                                         ring_reference combine); prints
+//!                                         the logits fingerprint
+//!   rank   --rank R --world N --coord H:P  distributed sharded forward
+//!                                         over NixlWire; prints the
+//!                                         fingerprint + timings
+//!   mono                                    plain TP=1 f32 forward (the
+//!                                         tolerance-class comparison +
+//!                                         the perf baseline)
+//!
+//! Common: `--tokens K` (prompt length, deterministic pseudo-tokens),
+//! `--decode K` (decode steps after prefill), `--bench K` (repeat the
+//! prefill K times, fresh session each, report median).
+//!
+//! Gate: the script (scripts/tp-wire/) runs `ref` + N `rank` processes and
+//! asserts the fingerprints are EQUAL (bit-exact vs the order-faithful
+//! reference); `mono` is compared with a tolerance and timed.
+//!
+//! Env (GB10 recipe): NIXL_PREFIX / LD_LIBRARY_PATH / NIXL_PLUGIN_DIR,
+//! UCX_NET_DEVICES pinned to the fabric interface, UCX_TLS unset.
+
+use std::path::Path;
+use std::time::Instant;
+
+use tempura_engine::config::ModelConfig;
+use tempura_engine::gguf_loader::GgufLoader;
+use tempura_engine::session::InferenceSession;
+use tempura_engine::tp::{
+    forward_tp, forward_tp_reference, local_config, validate_llama_class_tp, ShardedWeights,
+    TpShard,
+};
+use tempura_engine::trace::TraceLevel;
+use tempura_kernels::allreduce::RingAllReduce;
+
+fn fnv1a_f32_bits(v: &[f32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for x in v {
+        for b in x.to_bits().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn pseudo_tokens(n: usize, vocab: u32) -> Vec<u32> {
+    // Deterministic, tokenizer-independent (the gate is TP=2 vs TP=1 on
+    // the SAME tokens; realism of the text does not matter).
+    (0..n)
+        .map(|i| {
+            let mut s = (i as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ 0x5EED_2026;
+            s ^= s >> 30;
+            s = s.wrapping_mul(0xBF58476D1CE4E5B9);
+            (s as u32) % vocab.max(1)
+        })
+        .collect()
+}
+
+struct Args {
+    mode: String,
+    model: String,
+    world: u32,
+    rank: u32,
+    coord: String,
+    port: u16,
+    tokens: usize,
+    decode: usize,
+    bench: usize,
+    seg_elems: usize,
+    slots: usize,
+}
+
+fn parse_args() -> Args {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut a = Args {
+        mode: argv.first().cloned().unwrap_or_else(|| "usage".into()),
+        model: String::new(),
+        world: 2,
+        rank: 0,
+        coord: String::new(),
+        port: 29531,
+        tokens: 128,
+        decode: 0,
+        bench: 3,
+        seg_elems: 4096,
+        slots: 16,
+    };
+    let mut i = 1;
+    while i < argv.len() {
+        let arg = &argv[i];
+        let mut take = |i: &mut usize| -> String {
+            *i += 1;
+            argv[*i].clone()
+        };
+        match arg.as_str() {
+            "--model" => a.model = take(&mut i),
+            "--world" | "-n" => a.world = take(&mut i).parse().unwrap(),
+            "--rank" | "-r" => a.rank = take(&mut i).parse().unwrap(),
+            "--coord" => a.coord = take(&mut i),
+            "--port" => a.port = take(&mut i).parse().unwrap(),
+            "--tokens" => a.tokens = take(&mut i).parse().unwrap(),
+            "--decode" => a.decode = take(&mut i).parse().unwrap(),
+            "--bench" => a.bench = take(&mut i).parse().unwrap(),
+            "--seg-elems" => a.seg_elems = take(&mut i).parse().unwrap(),
+            "--slots" => a.slots = take(&mut i).parse().unwrap(),
+            other => panic!("unknown arg {other}"),
+        }
+        i += 1;
+    }
+    a
+}
+
+fn report(tag: &str, logits: &[f32], t: std::time::Duration, extra: &str) {
+    let argmax = logits
+        .iter()
+        .enumerate()
+        .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+        .unwrap()
+        .0 as u32;
+    println!(
+        "TP-GATE {tag} fp={:016x} argmax={argmax} t={:.3}s {extra}",
+        fnv1a_f32_bits(logits),
+        t.as_secs_f32()
+    );
+}
+
+fn main() {
+    let a = parse_args();
+    match a.mode.as_str() {
+        "coord" => {
+            tp_ring::bootstrap::coordinator(a.world as usize, a.port).unwrap();
+            return;
+        }
+        "ref" | "rank" | "mono" => {}
+        other => {
+            eprintln!("usage: tp_gate <coord|ref|rank|mono> [--model M] [--world N] ...");
+            panic!("unknown mode {other}");
+        }
+    }
+
+    let gguf = GgufLoader::from_file(Path::new(&a.model)).expect("load gguf");
+    let config: ModelConfig = gguf.config.clone();
+    let dims = validate_llama_class_tp(&config, a.world).expect("validate llama-class TP");
+    println!(
+        "model: layers={} h={} heads={}/{} inter={} vocab={} | tp world {} (heads_loc={} kv_loc={} inter_loc={})",
+        config.num_layers,
+        config.hidden_size,
+        config.num_attention_heads,
+        config.num_kv_heads,
+        config.intermediate_size,
+        config.vocab_size,
+        a.world,
+        dims.heads_loc,
+        dims.kv_heads_loc,
+        dims.inter_loc
+    );
+    let tokens = pseudo_tokens(a.tokens, config.vocab_size as u32);
+
+    match a.mode.as_str() {
+        "ref" => {
+            let shards: Vec<ShardedWeights> = (0..a.world)
+                .map(|r| ShardedWeights::load(&gguf, &config, TpShard::new(r, a.world)).unwrap())
+                .collect();
+            let lcfg = local_config(&config, &dims, a.world);
+            let mut sessions: Vec<InferenceSession> = (0..a.world)
+                .map(|_| InferenceSession::new(&lcfg, TraceLevel::Off, 1))
+                .collect();
+            let t0 = Instant::now();
+            let logits = forward_tp_reference(&config, &shards, &mut sessions, &tokens).unwrap();
+            report("REF", &logits, t0.elapsed(), &format!("world={}", a.world));
+        }
+        "rank" => {
+            let shard = ShardedWeights::load(&gguf, &config, TpShard::new(a.rank, a.world)).unwrap();
+            let lcfg = local_config(&config, &dims, a.world);
+            let mut session = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
+
+            // The wire is sized at the MAX collective (tokens * hidden);
+            // per-call shapes re-chunk below it.
+            let max_elems = a.tokens.max(1) * config.hidden_size;
+            let cfg = tp_ring::schedule::RingConfig {
+                rank: a.rank,
+                world: a.world,
+                elems: max_elems,
+                seg_elems: a.seg_elems,
+                slots: a.slots,
+            };
+            let coord = if a.coord.is_empty() {
+                format!("127.0.0.1:{}", a.port)
+            } else {
+                a.coord.clone()
+            };
+            let t_wire = Instant::now();
+            let wire = tp_ring::nixl::NixlWire::bind(&cfg, &coord).expect("bind ring wire");
+            let ar = RingAllReduce::new(wire, cfg);
+            println!("wire bound in {:.2}s", t_wire.elapsed().as_secs_f32());
+
+            // gate leg: one prefill (+ optional decode steps)
+            let t0 = Instant::now();
+            let logits = forward_tp(&config, &shard, &mut session, &ar, &tokens).unwrap();
+            report(
+                "RANK",
+                &logits,
+                t0.elapsed(),
+                &format!("rank={} world={}", a.rank, a.world),
+            );
+            let mut last = logits
+                .iter()
+                .enumerate()
+                .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                .unwrap()
+                .0 as u32;
+            for _ in 0..a.decode {
+                let t1 = Instant::now();
+                let logits = forward_tp(&config, &shard, &mut session, &ar, &[last]).unwrap();
+                last = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                    .unwrap()
+                    .0 as u32;
+                println!("TP-GATE DECODE t={:.4}s", t1.elapsed().as_secs_f32());
+            }
+
+            // bench leg: repeated prefills, fresh session each
+            if a.bench > 0 {
+                let mut times = Vec::with_capacity(a.bench);
+                for _ in 0..a.bench {
+                    let mut s = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
+                    let t = Instant::now();
+                    forward_tp(&config, &shard, &mut s, &ar, &tokens).unwrap();
+                    times.push(t.elapsed().as_secs_f32());
+                }
+                times.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let med = times[times.len() / 2];
+                println!(
+                    "TP-GATE BENCH rank={} prefill {} tokens: median {:.3}s = {:.1} tok/s ({} runs: {:?})",
+                    a.rank,
+                    a.tokens,
+                    med,
+                    a.tokens as f32 / med,
+                    times.len(),
+                    times
+                );
+            }
+            // Flush the sender worker so the peer's final notifications
+            // are delivered (the round-22 lesson).
+            ar.flush_grace(2000);
+        }
+        "mono" => {
+            let mut model =
+                tempura_engine::model::TransformerModel::new(config.clone(),
+                    tempura_engine::pipeline::KernelPipeline::cpu_verified());
+            model.load_weights(&gguf).expect("load full weights");
+            let mut session = InferenceSession::new(&config, TraceLevel::Off, 3);
+            let t0 = Instant::now();
+            let logits = model.forward(&mut session, &tokens);
+            report("MONO", &logits, t0.elapsed(), "world=1");
+            if a.bench > 0 {
+                let mut times = Vec::with_capacity(a.bench);
+                for _ in 0..a.bench {
+                    let mut s = InferenceSession::new(&config, TraceLevel::Off, 3);
+                    let t = Instant::now();
+                    model.forward(&mut s, &tokens);
+                    times.push(t.elapsed().as_secs_f32());
+                }
+                times.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let med = times[times.len() / 2];
+                println!(
+                    "TP-GATE BENCH mono prefill {} tokens: median {:.3}s = {:.1} tok/s ({} runs: {:?})",
+                    a.tokens,
+                    med,
+                    a.tokens as f32 / med,
+                    times.len(),
+                    times
+                );
+            }
+        }
+        _ => unreachable!(),
+    }
+}
