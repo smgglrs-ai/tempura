@@ -5,6 +5,22 @@ use cutile::prelude::{DeviceOp, TileKernel, ToHostVec};
 use cutile::tensor::{IntoPartition, Reshape, Tensor};
 use std::sync::Arc;
 
+/// TEMPURA_GEMV_SITE_TRACE=1: log every coalesced-GEMV launch site with its
+/// (n, k_pad) and the cumulative cutile JIT-compile count. One line per
+/// launch; the offline analysis counts distinct k_pads per site and shape
+/// changes (each shape change at a SHARED site is a LaunchSite probe miss --
+/// the L1 cache path, or a real recompile when cold).
+fn gemv_site_trace(site: &str, n: usize, k_pad: usize) {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("TEMPURA_GEMV_SITE_TRACE").is_ok()) {
+        eprintln!(
+            "[gemv-site] {site} n={n} k_pad={k_pad} jit={}",
+            cutile::tile_kernel::jit_compile_count()
+        );
+    }
+}
+
 #[cutile::module]
 pub mod kernels {
     use cutile::core::*;
@@ -992,6 +1008,7 @@ impl CutileMatMul {
             "k_pad={k_pad} must be divisible by bk={bk}"
         );
         let stream = &self.stream;
+        gemv_site_trace("shared_alloc", n, k_pad);
 
         // Partition into 1-element tiles so each program writes one output float.
         let z = api::zeros::<f32>(&[n])
@@ -1041,6 +1058,7 @@ impl CutileMatMul {
             "k_pad={k_pad} must be divisible by bk={bk}"
         );
         let stream = &self.stream;
+        gemv_site_trace("shared_into", n, k_pad);
 
         let z = out
             .reshape(&[n])
@@ -1101,6 +1119,7 @@ impl CutileMatMul {
             .reshape(&[n])
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             .partition([1]);
+        gemv_site_trace("sited", n, k_pad);
         macro_rules! gemv_site {
             ($kp:literal, $bk:literal) => {
                 unsafe {
@@ -1141,6 +1160,31 @@ impl CutileMatMul {
         Ok(flat)
     }
 
+    /// The allocating twin of [`Self::gemv_coalesced_into_sited`]: eager-only
+    /// (a fresh output allocation + a stream sync, mirroring
+    /// `forward_gemv_coalesced_d2d`'s contract), but the launch goes through
+    /// the PER-K_PAD SITED route so an eager step with alternating shapes
+    /// stops paying the shared-site LaunchSite probe miss (L1 cache path)
+    /// per call. Same kernel, same generics: bit-identical to
+    /// `forward_gemv_coalesced_d2d`.
+    pub fn gemv_coalesced_sited_alloc(
+        &self,
+        a: &Arc<Tensor<f32>>,
+        b: &Arc<Tensor<f32>>,
+        n: usize,
+        k_pad: usize,
+    ) -> Result<Arc<Tensor<f32>>> {
+        let stream = &self.stream;
+        let out = api::zeros::<f32>(&[n])
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let flat = Self::gemv_coalesced_into_sited(stream, a, b, out, n, k_pad)?;
+        stream
+            .synchronize()
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        Ok(Arc::new(flat))
+    }
+
     pub unsafe fn submit_gemv_coalesced_d2d_into(
         &self,
         a: &Arc<Tensor<f32>>,
@@ -1154,6 +1198,7 @@ impl CutileMatMul {
             "k_pad={k_pad} must be divisible by BK_GEMV_COALESCED={BK_GEMV_COALESCED}"
         );
         let stream = &self.stream;
+        gemv_site_trace("shared_submit", n, k_pad);
 
         let z = out
             .reshape(&[n])

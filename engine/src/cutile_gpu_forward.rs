@@ -7596,10 +7596,29 @@ impl CutileGpuModel {
                 }
             }
         };
-        match self
-            .matmul
-            .forward_gemv_coalesced_d2d_into(a, &dw.tensor, out_tensor, dw.n, dw.k_pad)
-        {
+        // Per-k_pad SITED GEMV (the qwen4-graph capture-blocker (a) fix
+        // ported to the hybrid decode graph's capture site): this ONE
+        // shared call site serves every f32 m=1 hybrid projection (q/k/v/o
+        // at multiple distinct k_pads) -- an alternating-shape step misses
+        // the LaunchSite probe per call, and a cold miss mid-capture
+        // recompiles under stream capture (DriverError 1). One site per
+        // k_pad. TEMPURA_NO_SITED_GEMV=1 bisects to the shared-site route.
+        let launched = if std::env::var("TEMPURA_NO_SITED_GEMV").is_ok() {
+            self.matmul
+                .forward_gemv_coalesced_d2d_into(a, &dw.tensor, out_tensor, dw.n, dw.k_pad)
+                .map(Arc::new)
+        } else {
+            tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
+                stream,
+                a,
+                &dw.tensor,
+                out_tensor,
+                dw.n,
+                dw.k_pad,
+            )
+            .map(Arc::new)
+        };
+        match launched {
             Ok(result) => {
                 if std::env::var("TEMPURA_HYBRID_GEMV_DEBUG").is_ok() {
                     let ref_out = self.gemm_d2d(a, weight_name, 1);
@@ -14429,10 +14448,19 @@ impl CutileGpuModel {
         if let Some(dw) = self.device_weights.get(name) {
             if a.size() == dw.k_pad {
                 if dw.k_pad % 128 == 0 {
-                    return self
-                        .matmul
-                        .forward_gemv_coalesced_d2d(a, &dw.tensor, dw.n, dw.k_pad)
-                        .expect("g4_gemm_ple: f32 m=1 coalesced GEMV failed");
+                    // Sited allocating route (same kernel/generics, bit-
+                    // identical): the eager MLA/gemma-4 m=1 f32 GEMVs
+                    // alternate k_pads through this ONE call site -- every
+                    // shape change is a LaunchSite probe miss down the L1
+                    // cache path. TEMPURA_NO_SITED_GEMV=1 bisects.
+                    let r = if std::env::var("TEMPURA_NO_SITED_GEMV").is_ok() {
+                        self.matmul
+                            .forward_gemv_coalesced_d2d(a, &dw.tensor, dw.n, dw.k_pad)
+                    } else {
+                        self.matmul
+                            .gemv_coalesced_sited_alloc(a, &dw.tensor, dw.n, dw.k_pad)
+                    };
+                    return r.expect("g4_gemm_ple: f32 m=1 coalesced GEMV failed");
                 }
                 return self
                     .matmul
@@ -14911,10 +14939,32 @@ impl CutileGpuModel {
                     vec![1],
                 )
             };
-            return self
-                .matmul
-                .forward_gemv_coalesced_d2d_into(a, &dw.tensor, view, dw.n, dw.k_pad)
-                .expect("MLA graph: f32 coalesced GEMV failed");
+            // Per-k_pad SITED GEMV (the qwen4-graph capture-blocker (a) fix
+            // ported to the MLA decode graph): the shared call site holds
+            // ONE LaunchSite resolution -- a capture whose f32 GEMVs
+            // alternate k_pad misses the probe per call and falls to the
+            // L1 cache path, and a COLD miss recompiles MID-CAPTURE
+            // (cuCtxSetCurrent rejects the compile thread's context switch
+            // under stream capture, DriverError 1, then the sticky state
+            // kills every later launch). One site per k_pad: steady-state
+            // probe hits, capture-legal. TEMPURA_NO_SITED_GEMV=1 bisects
+            // to the shared-site route.
+            let r = if std::env::var("TEMPURA_NO_SITED_GEMV").is_ok() {
+                self.matmul
+                    .forward_gemv_coalesced_d2d_into(a, &dw.tensor, view, dw.n, dw.k_pad)
+                    .map(Arc::new)
+            } else {
+                tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
+                    stream,
+                    a,
+                    &dw.tensor,
+                    view,
+                    dw.n,
+                    dw.k_pad,
+                )
+                .map(Arc::new)
+            };
+            return r.expect("MLA graph: f32 coalesced GEMV failed");
         }
         if self.device_weights_q4k.contains_key(name) {
             let dw = self.device_weights_q4k.get(name).unwrap();
