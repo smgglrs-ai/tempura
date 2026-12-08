@@ -15162,6 +15162,13 @@ impl CutileGpuModel {
                     let ctx = stream.context();
                     match unsafe { cuda_core::memory::malloc_sync(n * 4) } {
                         Ok(ptr) => {
+                            // zero-fill (stream-ordered -- captured if the
+                            // capture is ours, matching the once-at-creation
+                            // semantics of the pooled zeros path)
+                            unsafe {
+                                cuda_core::memset_d8_async(ptr, 0, n * 4, stream)
+                                    .expect("mla_take_buf: zero fill failed");
+                            }
                             let t: Tensor<f32> = unsafe {
                                 Tensor::<f32>::borrow_raw_parts(
                                     ptr,
@@ -26947,6 +26954,10 @@ impl CutileGpuModel {
                     let buf = if tempura_kernels::q4_capture_active() {
                         match unsafe { cuda_core::memory::malloc_sync(pad * 4) } {
                             Ok(ptr) => {
+                                unsafe {
+                                    cuda_core::memset_d8_async(ptr, 0, pad * 4, stream)
+                                        .expect("q4_pad_operand: zero fill failed");
+                                }
                                 let t: Tensor<f32> = unsafe {
                                     Tensor::<f32>::borrow_raw_parts(
                                         ptr,
