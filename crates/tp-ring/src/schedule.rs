@@ -176,6 +176,58 @@ pub fn send_schedule(cfg: &RingConfig) -> Vec<Seg> {
     out
 }
 
+/// The allgather-only send schedule (round 25): `world - 1` steps, every
+/// segment `AllGather` — at step `s` rank `r` sends chunk
+/// `send_chunk(r, s) = (r - s) mod N` (its OWN chunk at `s = 0`, then the
+/// chunk received at the previous step). After `world - 1` steps every rank
+/// holds every rank's contribution — pure movement, no reduction, so the
+/// result is BIT-EXACT COPY-GATHER (the vocab-parallel lm_head/embedding
+/// primitive; see `driver::run_allgather`).
+pub fn allgather_schedule(cfg: &RingConfig) -> Vec<Seg> {
+    if cfg.world <= 1 {
+        return Vec::new();
+    }
+    let steps = cfg.world - 1;
+    let zero = Seg {
+        step: 0,
+        phase: Phase::AllGather,
+        chunk: 0,
+        seg_idx: 0,
+        elo: 0,
+        ehi: 0,
+    };
+    let mut total = 0usize;
+    for step in 0..steps {
+        let chunk = send_chunk(cfg.rank, step, cfg.world);
+        let (lo, hi) = chunk_range(cfg.elems, chunk, cfg.world);
+        total += (hi - lo).div_ceil(cfg.seg_elems);
+    }
+    let mut out = vec![zero; total];
+    let mut i = 0usize;
+    for step in 0..steps {
+        let chunk = send_chunk(cfg.rank, step, cfg.world);
+        let (lo, hi) = chunk_range(cfg.elems, chunk, cfg.world);
+        let mut seg_idx = 0u32;
+        let mut slo = lo;
+        while slo < hi {
+            let shi = (slo + cfg.seg_elems).min(hi);
+            out[i] = Seg {
+                step,
+                phase: Phase::AllGather,
+                chunk,
+                seg_idx,
+                elo: slo,
+                ehi: shi,
+            };
+            i += 1;
+            seg_idx += 1;
+            slo = shi;
+        }
+    }
+    assert_eq!(i, total);
+    out
+}
+
 /// A cheap deterministic f32 in [1, 2) from a u64 stream — mantissa-random,
 /// so summation-order rounding differences are actually observable.
 pub fn splitmix64(state: &mut u64) -> u64 {
@@ -203,6 +255,25 @@ mod kani_proofs {
         let chunk: u32 = kani::any_where(|c| *c < world);
         let (lo, hi) = chunk_range(elems, chunk, world);
         assert!(lo <= hi && hi <= elems);
+    }
+
+    #[kani::proof]
+    fn allgather_schedule_fixed_dims_partition() {
+        // Fixed dims + pure integer arithmetic ONLY (the round-9 pattern —
+        // symbolic-sized Vec allocation is the documented CBMC wall).
+        // world=3, elems=12, seg=5: chunk sizes 4/4/4; segments per chunk
+        // ceil(4/5)=1. Schedule length must be 2 steps x 1 seg = 2.
+        let cfg = RingConfig { rank: 1, world: 3, elems: 12, seg_elems: 5, slots: 2 };
+        let sched = allgather_schedule(&cfg);
+        assert_eq!(sched.len(), 2);
+        for seg in &sched {
+            assert!(seg.elo <= seg.ehi && seg.ehi <= 12);
+            assert_eq!(seg.phase, Phase::AllGather);
+            assert!(seg.step < 2);
+        }
+        // step 0 sends the rank's own chunk, step 1 the received one.
+        assert_eq!(sched[0].chunk, 1);
+        assert_eq!(sched[1].chunk, 0);
     }
 
     // send_schedule_in_bounds was REMOVED 2026-12-08 after it drove CBMC to
