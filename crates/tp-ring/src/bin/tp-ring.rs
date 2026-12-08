@@ -147,8 +147,8 @@ fn main() {
                 stats.segments_sent, stats.spins, fnv1a_f32_bits(&got)
             );
             // The peer may still be waiting on our final notifications —
-            // flush before exit (see NixlWire::flush_grace).
-            wire.flush_grace(2000);
+            // flush before exit (see NixlWire::flush_grace_inner).
+            wire.flush_grace_inner(2000);
         } else {
             eprintln!(
                 "RING_RANK_FAIL rank={} world={} mismatches={}/{} first={:?}",
@@ -181,7 +181,7 @@ fn main() {
             2.0 * (args.world - 1) as f64 / args.world as f64 * bytes
         );
         // The peer may still be waiting on our final notifications —
-        // flush before exit (see NixlWire::flush_grace).
-        wire.flush_grace(2000);
+        // flush before exit (see NixlWire::flush_grace_inner).
+        wire.flush_grace_inner(2000);
     }
 }

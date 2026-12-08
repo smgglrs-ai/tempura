@@ -87,6 +87,13 @@ pub struct NixlWire {
     arrivals: VecDeque<u64>,
 }
 
+/// SAFETY: the wire is owned by ONE thread at a time (the RingAllReduce
+/// bridge serializes every collective behind its Mutex; the multi-process
+/// gate/bench binaries are single-threaded). The NotificationMap's raw
+/// NonNull is never touched concurrently. This mirrors the p24 NIXL
+/// backend's Send discipline for the same vendored bindings.
+unsafe impl Send for NixlWire {}
+
 impl NixlWire {
     /// Build the agent + UCX backend, allocate + register the buffers, run
     /// the bootstrap against `coord` (`host:port`), load the successor's and
@@ -199,7 +206,7 @@ impl NixlWire {
     /// worker — exiting immediately after the last collective can drop one
     /// and deadlock the peer (found on the fabric, 2026-12-08: rank 1
     /// waited forever for tag 19 of the final iteration).
-    pub fn flush_grace(&mut self, ms: u64) {
+    fn flush_grace_inner(&mut self, ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         while std::time::Instant::now() < deadline {
             if let Err(e) = self.agent.get_notifications(&mut self.notifs, None) {
@@ -212,8 +219,7 @@ impl NixlWire {
     }
 }
 
-impl RingWire for NixlWire {
-    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
+impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
         let len_bytes = (ehi - elo) * 4;
         let local = Self::dlist(self.data.addr() + (elo * 4) as u64, len_bytes)?;
         let (remote_base, remote_off) = match dest {
@@ -361,5 +367,37 @@ impl RingWire for NixlWire {
 
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
         Ok(self.data.v.clone())
+    }
+
+    fn copy_in(&mut self, src: &[f32]) -> Result<(), RingError> {
+        // Prefix semantics: the wire is registered at the MAX shape; a
+        // given collective may run at a smaller per-call elems.
+        if src.len() > self.data.v.len() {
+            return Err(RingError(format!(
+                "copy_in: {} elems into a {}-elem wire",
+                src.len(),
+                self.data.v.len()
+            )));
+        }
+        self.data.v[..src.len()].copy_from_slice(src);
+        Ok(())
+    }
+
+    fn copy_out(&self, dst: &mut [f32]) -> Result<(), RingError> {
+        if self.data.v.len() < dst.len() {
+            return Err(RingError(format!(
+                "copy_out: {} elems out of a {}-elem wire",
+                dst.len(),
+                self.data.v.len()
+            )));
+        }
+        dst.copy_from_slice(&self.data.v[..dst.len()]);
+        Ok(())
+    }
+
+    fn flush_grace(&mut self, ms: u64) -> Result<(), RingError> {
+        // Delegate to the inherent method (UCX notification flush).
+        NixlWire::flush_grace_inner(self, ms);
+        Ok(())
     }
 }

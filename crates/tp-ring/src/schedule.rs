@@ -7,7 +7,7 @@
 
 /// Buffer-chunking + pipelining parameters. Must be identical across all
 /// ranks of a ring (the bootstrap coordinator enforces this).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingConfig {
     pub rank: u32,
     pub world: u32,

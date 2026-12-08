@@ -64,6 +64,17 @@ pub trait RingWire {
     fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError>;
     /// Copy of my data buffer.
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError>;
+    /// Overwrite the data buffer from `src` (the AllReduce bridge's
+    /// copy-in; `src.len()` must equal the wire's element count).
+    fn copy_in(&mut self, src: &[f32]) -> Result<(), RingError>;
+    /// Copy the data buffer into `dst` (the AllReduce bridge's copy-out).
+    fn copy_out(&self, dst: &mut [f32]) -> Result<(), RingError>;
+    /// Drive transport progress for a grace period before process exit
+    /// (UCX flushes the sender's notification AMs; the round-22 fabric
+    /// lesson). In-process transports no-op.
+    fn flush_grace(&mut self, _ms: u64) -> Result<(), RingError> {
+        Ok(())
+    }
 }
 
 /// Cross-collective monotone counters. Reusing a wire for several
@@ -196,16 +207,22 @@ pub fn run_allreduce(
             }
             match w.poll_arrival()? {
                 Some(t) => {
-                    // A peer can run at most ~one step ahead (its sends
-                    // beyond step 0 gate on OUR next iteration's data), so
-                    // a future tag beyond this collective's window is a
-                    // protocol violation — but one full iteration of slack
-                    // is legal and must be buffered for the next call.
-                    let slack = ctx.in_base + 2 * recv_total as u64;
-                    if t < expected || t >= slack {
+                    // Stale/duplicate tags are protocol violations — fail
+                    // loudly. FUTURE tags are legal and must be buffered
+                    // for a later collective: consecutive collectives have
+                    // no barrier, and a peer's step-0 sends for its NEXT
+                    // collective are gated only by slot backpressure, so
+                    // with MIXED shapes (prefill chunks then 1-token
+                    // decode steps) the peer can sit more than one
+                    // "iteration" ahead in tag space — an upper-bound
+                    // window here deadlocked the decode leg (found on the
+                    // GB10 gate, 2026-12-08). The reorder buffer is
+                    // bounded by the peer's in-flight window (slots +
+                    // MAX_OUTSTANDING + the data-dependency gate).
+                    if t < expected {
                         return Err(RingError(format!(
-                            "rank {}: arrival tag {} outside [{}, {})",
-                            cfg.rank, t, expected, slack
+                            "rank {}: stale arrival tag {} < {}",
+                            cfg.rank, t, expected
                         )));
                     }
                     pending.insert(t);
@@ -285,5 +302,65 @@ mod tests {
         let mut w = crate::mem::MemWorld::new(1, 4, 2, 2).wire(0);
         let stats = run_allreduce(&mut w, &cfg, &mut ctx).unwrap();
         assert_eq!(stats.segments_sent, 0);
+    }
+
+    /// Sequential collectives at VARYING elems on one wire pair — the
+    /// round-23 AllReduce bridge's shape (a TP forward allreduces
+    /// `seq_len * hidden` elements, and seq_len varies between prefill
+    /// chunks and decode steps). The wire is allocated at the MAX shape;
+    /// each call re-chunks at its own elems. Bit-exact vs the reference
+    /// per call, tags/acks monotone across calls.
+    #[test]
+    fn sequential_collectives_varying_elems_on_one_wire() {
+        let max = 64;
+        for world in [2u32, 3] {
+            let shapes = [64usize, 9, 33, 5, 64, 17];
+            let world_us = world as usize;
+            let mem = crate::mem::MemWorld::new(world_us, max, 7, 4);
+            let mut wires: Vec<_> = (0..world).map(|r| mem.wire(r)).collect();
+            let mut ctxs: Vec<_> = (0..world).map(|_| RingCtx::default()).collect();
+            for (iter, &elems) in shapes.iter().enumerate() {
+                assert!(elems >= world_us, "shape must leave nonempty chunks");
+                let inputs: Vec<Vec<f32>> = (0..world_us)
+                    .map(|r| {
+                        (0..elems)
+                            .map(|i| {
+                                crate::schedule::prng_f32(
+                                    iter as u64 * 1000 + 1,
+                                    r as u32,
+                                    i,
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let expected = crate::reference::ring_reference(&inputs);
+                for r in 0..world_us {
+                    wires[r].copy_in(&inputs[r]).unwrap();
+                }
+                // Ranks must run CONCURRENTLY: rank r's arrivals come from
+                // its peers' sends (the in-process transport has no
+                // background progress).
+                let wire_refs: Vec<&mut crate::mem::MemWire> =
+                    wires.iter_mut().collect();
+                let ctx_refs: Vec<&mut RingCtx> = ctxs.iter_mut().collect();
+                std::thread::scope(|s| {
+                    for (r, (w, c)) in wire_refs.into_iter().zip(ctx_refs).enumerate() {
+                        let cfg = RingConfig { rank: r as u32, world, elems, seg_elems: 7, slots: 4 };
+                        s.spawn(move || {
+                            run_allreduce(w, &cfg, c).unwrap()
+                        });
+                    }
+                });
+                for r in 0..world_us {
+                    let mut out = vec![0f32; elems];
+                    wires[r].copy_out(&mut out).unwrap();
+                    assert_eq!(
+                        out, expected[r],
+                        "world {world} iter {iter} elems {elems} rank {r}"
+                    );
+                }
+            }
+        }
     }
 }

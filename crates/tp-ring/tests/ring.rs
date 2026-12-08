@@ -284,6 +284,12 @@ fn mem_ring_survives_out_of_order_and_future_arrivals() {
         fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
             self.inner.snapshot_data()
         }
+        fn copy_in(&mut self, src: &[f32]) -> Result<(), RingError> {
+            self.inner.copy_in(src)
+        }
+        fn copy_out(&self, dst: &mut [f32]) -> Result<(), RingError> {
+            self.inner.copy_out(dst)
+        }
     }
 
     let (world, elems, seg, slots) = (2u32, 64usize, 8usize, 4usize);
