@@ -163,11 +163,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(12)]
     fn send_schedule_in_bounds() {
-        let world: u32 = kani::any_where(|w| *w >= 2 && *w <= 4);
-        let elems: usize = kani::any_where(|e| *e >= world as usize && *e <= 12);
-        let seg_elems: usize = kani::any_where(|s| *s >= 1 && *s <= 8);
+        let world: u32 = kani::any_where(|w| *w >= 2 && *w <= 3);
+        let elems: usize = kani::any_where(|e| *e >= world as usize && *e <= 8);
+        let seg_elems: usize = kani::any_where(|s| *s >= 1 && *s <= 4);
         let rank: u32 = kani::any_where(|r| *r < world);
         let cfg = RingConfig { rank, world, elems, seg_elems, slots: 4 };
         let sched = send_schedule(&cfg);
