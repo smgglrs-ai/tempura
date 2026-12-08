@@ -96,7 +96,19 @@ moves ALL of it to load time and cuts restarts to disk-cache hits.)**
   ppl chunk + the smoke); first-request outputs coherent (Paris-class
   completions all arms); 4-concurrent-sessions smoke PASS (4 distinct
   coherent streams, 11.1 s wall, server alive).
-- **(6) HONEST VERDICT**: the deliverable (eager warm-up at load)
+- **(6) MERGED-TIP VERIFICATION (after main's pd-ucx123-r19 + qwen4fin
+  landed mid-round; branch tip 352d9dd = main + warmup)**: engine
+  cutile 334/334, kernels 650, server smoke req1 TTFT 0.96 s vs 0.74
+  steady (1.3x — the qwen4fin greedy-argmax route speeds every
+  request; warm disk), 4-concurrent smoke 4.4 s wall all coherent,
+  q4 graph captures clean. NUMERICS at the merged tip: the 2-chunk
+  nll is no longer bit-stable RUN-TO-RUN (OFF arm self-diverged
+  819.9426 vs 819.3061 on identical env — the free-timing class
+  qwen4fin RECORDED as pre-existing; the warm-up-ON run = 819.3061
+  EXACTLY one of the OFF draws); 32-chunk ppl 6.1430 = 1.0153x llama
+  (the 1.0152x class held, 0 NaN). The pre-merge bit-exact ON==OFF
+  (815.5979 both arms) stands as the warm-up neutrality proof.
+- **(7) HONEST VERDICT**: the deliverable (eager warm-up at load)
   lands and is numerics-neutral, but the headline gap it was recorded
   against was already 97% closed by the sited-GEMV fix — the remaining
   win is 0.3-1.0 s on the first request (plus the whole GDN ladder
