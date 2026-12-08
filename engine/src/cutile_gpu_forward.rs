@@ -12398,17 +12398,10 @@ impl CutileGpuModel {
         {
             return None;
         }
-        let info = self.qwen4_moe.get(&layer)?;
-        let n_slots = m.checked_mul(n_used)?;
-        if !self.qwen4_moe_enabled.get()
-            || m <= 1
-            || n_used == 0
-            || n_used > 16
-            || n_slots > 16384
-            || info.e_inter != e_inter
-            || input.len() < m * h
-            || router.len() < m * n_experts
-        {
+        let info = match self.qwen4_moe.get(&layer) { Some(i) => i, None => { eprintln!("[moe-pf-dbg] no info"); return None; } };
+        let n_slots = match m.checked_mul(n_used) { Some(n) => n, None => { eprintln!("[moe-pf-dbg] n_slots overflow"); return None; } };
+        if !self.qwen4_moe_enabled.get() || m <= 1 || n_used == 0 || n_used > 16 || n_slots > 16384 || info.e_inter != e_inter || input.len() < m * h || router.len() < m * n_experts {
+            eprintln!("[moe-pf-dbg] front checks: enabled={} m={m} n_used={n_used} n_slots={n_slots} e_inter {} vs {} input {} router {}", self.qwen4_moe_enabled.get(), info.e_inter, e_inter, input.len(), router.len());
             return None;
         }
         let has_q4k_moe = self
@@ -12421,11 +12414,8 @@ impl CutileGpuModel {
             .as_ref()
             .map(|o| o.has_kpar_moe())
             .unwrap_or(false);
-        if (info.gu_q4k && !has_q4k_moe)
-            || (!info.gu_q4k && !has_q6k_moe)
-            || (info.down_q4k && !has_q4k_moe)
-            || (!info.down_q4k && !has_q6k_moe)
-        {
+        if (info.gu_q4k && !has_q4k_moe) || (!info.gu_q4k && !has_q6k_moe) || (info.down_q4k && !has_q4k_moe) || (!info.down_q4k && !has_q6k_moe) {
+            eprintln!("[moe-pf-dbg] moe kernels: gu_q4k={} q4k={} q6k={}", info.gu_q4k, has_q4k_moe, has_q6k_moe);
             return None;
         }
         let prefix = format!("model.layers.{layer}");
