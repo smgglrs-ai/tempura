@@ -9,6 +9,20 @@ use crate::schedule::{send_schedule, RingConfig};
 /// ack word owns reduce-scatter correctness, allgather writes are unique).
 pub const MAX_OUTSTANDING: usize = 64;
 
+fn no_batch() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NO_BATCH: AtomicBool = AtomicBool::new(false);
+    static INIT: AtomicBool = AtomicBool::new(false);
+    if !INIT.load(Ordering::Relaxed) {
+        let v = std::env::var("TEMPURA_RING_NO_BATCH")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        NO_BATCH.store(v, Ordering::Relaxed);
+        INIT.store(true, Ordering::Relaxed);
+    }
+    NO_BATCH.load(Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RingError(pub String);
 
@@ -147,6 +161,9 @@ pub struct RingStats {
 /// Run one allreduce on the wire's data buffer. Returns when every segment
 /// is sent and every arrival consumed; `ctx` is advanced past this
 /// collective.
+///
+/// `TEMPURA_RING_NO_BATCH=1` disables run coalescing (one segment per
+/// post, the v1 protocol) — the round-24 bisect/A-B switch.
 pub fn run_allreduce(
     w: &mut impl RingWire,
     cfg: &RingConfig,
@@ -293,9 +310,10 @@ pub fn run_allreduce(
             }
             // Maximal coalescible run starting at next_send.
             let mut run_end = next_send;
+            let no_batch = no_batch();
             while run_end < send_total {
                 let seg = my[run_end];
-                if run_end > next_send && seg.step != first.step {
+                if run_end > next_send && (no_batch || seg.step != first.step) {
                     break;
                 }
                 if !dep_ok(run_end) {
