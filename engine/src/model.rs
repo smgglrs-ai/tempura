@@ -14220,6 +14220,7 @@ mod tests {
             position: transfer.position,
             seed: 3,
             last_logits: transfer.last_logits.clone(),
+            extra: None,
         };
         let mut sp = InferenceSession::from_paged_session(ps, &cfg, TraceLevel::Off);
         assert_eq!(tempura_kernel_api::VerifiedSession::cache_seq_len(&sp), transfer.cache.seq_len);
@@ -14824,6 +14825,183 @@ mod tests {
         let l3 = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut s1, &[5]);
         assert_eq!(l3.len(), cfg.vocab_size);
         assert!(l3.iter().all(|v| v.is_finite()));
+    }
+
+    /// ROUND 20 — qwen4 on the PD path: a tiny-config qwen4 session's KV
+    /// + QSA pools + GDN state cross the transfer boundary (loopback
+    /// wire, pages REVERSED + one duplicate — the assembler contract)
+    /// and decode continues BIT-EXACTLY vs the monolithic session. This
+    /// is the gate for the state serialization: without the QSA/GDN
+    /// state riding the wire the decode either asserts ("session state
+    /// lost mid-sequence") or silently diverges.
+    #[test]
+    fn test_qwen4_pd_transfer_bitexact() {
+        use crate::net_transfer::{
+            header_from_session, session_to_pages, PageAssembler, ShippedPage, TransferError,
+        };
+        let cfg = qwen4_tiny_config();
+        let qw = qwen4_random_weights(&cfg, 7);
+        let prompt: Vec<u32> = (0..12).collect();
+        let decode_tokens: Vec<u32> = vec![5, 9, 2, 200, 7, 5, 9, 2, 200, 7];
+
+        // monolithic reference: prefill + decode continuation
+        let mut mono = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let prefill_logits =
+            crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut mono, &prompt);
+        let mut mono_logits = Vec::new();
+        for tok in &decode_tokens {
+            mono_logits.push(crate::qwen4::forward_qwen4(
+                &qw,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                &mut mono,
+                &[*tok],
+            ));
+        }
+
+        // PD: prefill side (a fresh session), ship, hydrate, decode
+        let mut prefill_session = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let shipped_logits = crate::qwen4::forward_qwen4(
+            &qw,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut prefill_session,
+            &prompt,
+        );
+        assert_eq!(shipped_logits, prefill_logits, "prefill deterministic");
+        let transfer = prefill_session.to_transfer_with_logits(shipped_logits);
+        assert!(
+            transfer.extra.is_some(),
+            "the qwen4 session must carry its QSA/GDN state"
+        );
+
+        // the wire: header + pages (KV + state), REVERSED + duplicated
+        let header = header_from_session(&transfer, 4, 0);
+        let mut pages = session_to_pages(&transfer, 4);
+        pages.reverse();
+        let dup = pages[pages.len() - 1].clone();
+        pages.push(dup);
+        let mut asm = PageAssembler::new(header);
+        for p in pages {
+            asm.insert(p).unwrap();
+        }
+        assert!(asm.hydrated());
+        let hydrated = asm.into_session().unwrap();
+        let mut pd = InferenceSession::from_transfer(hydrated, &cfg, TraceLevel::Off);
+        assert!(pd.qwen4_state.is_some(), "qwen4 state rebuilt");
+        assert!(pd.deltanet_state.is_some(), "GDN state rebuilt");
+        assert_eq!(pd.position, prompt.len());
+        for (i, tok) in decode_tokens.iter().enumerate() {
+            let l = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut pd, &[*tok]);
+            assert_eq!(
+                l,
+                mono_logits[i],
+                "PD decode step {i} must be bit-exact vs monolithic"
+            );
+        }
+    }
+
+    /// The paged arm of the qwen4 PD path: the hydrated PagedSession
+    /// carries the state; from_paged_session materializes the contiguous
+    /// cache (the qwen4 forward is contiguous-only — the documented v1
+    /// scope) and rebuilds the QSA/GDN state. Decode stays bit-exact.
+    #[test]
+    fn test_qwen4_pd_paged_transfer_bitexact() {
+        use crate::kv_cache::PagedKvCache;
+        use crate::net_transfer::{
+            header_from_paged_with_state, paged_to_pages, state_page_for, PagedPageAssembler,
+        };
+        let cfg = qwen4_tiny_config();
+        let qw = qwen4_random_weights(&cfg, 7);
+        let prompt: Vec<u32> = (0..12).collect();
+        let decode_tokens: Vec<u32> = vec![5, 9, 2, 200, 7, 5, 9, 2, 200, 7];
+
+        let mut mono = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut mono, &prompt);
+        let mut mono_logits = Vec::new();
+        for tok in &decode_tokens {
+            mono_logits.push(crate::qwen4::forward_qwen4(
+                &qw,
+                &cfg,
+                cfg.qwen4.as_ref().unwrap(),
+                &mut mono,
+                &[*tok],
+            ));
+        }
+
+        // prefill + stage into a real PagedKvCache (the coordinator's shape)
+        let mut prefill_session = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits = crate::qwen4::forward_qwen4(
+            &qw,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut prefill_session,
+            &prompt,
+        );
+        let transfer = prefill_session.to_transfer_with_logits(logits);
+        let total_pages = cfg.num_attention_layers() * cfg.max_seq_len.div_ceil(4);
+        let mut paged = PagedKvCache::new(&cfg, total_pages, 4);
+        for layer in 0..transfer.cache.num_layers {
+            paged.append_kv(
+                layer,
+                &transfer.cache.k_data[layer],
+                &transfer.cache.v_data[layer],
+                transfer.cache.seq_len,
+            );
+        }
+        paged.advance(transfer.cache.seq_len);
+        let header = header_from_paged_with_state(
+            &paged,
+            transfer.position,
+            transfer.seed,
+            transfer.last_logits.clone(),
+            0,
+            1,
+        );
+        let mut pages = paged_to_pages(&paged);
+        pages.push(state_page_for(&transfer).unwrap());
+        pages.reverse(); // out-of-order absorption through the block table
+        let mut asm = PagedPageAssembler::new(header, total_pages, cfg.max_seq_len).unwrap();
+        for p in pages {
+            asm.insert(p).unwrap();
+        }
+        assert!(asm.hydrated());
+        let paged_session = asm.into_paged().unwrap();
+        assert!(paged_session.extra.is_some(), "state rode the paged wire");
+        let mut pd = InferenceSession::from_paged_session(paged_session, &cfg, TraceLevel::Off);
+        assert!(pd.qwen4_state.is_some());
+        assert!(pd.deltanet_state.is_some());
+        assert_eq!(pd.position, prompt.len());
+        for (i, tok) in decode_tokens.iter().enumerate() {
+            let l = crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut pd, &[*tok]);
+            assert_eq!(l, mono_logits[i], "paged PD decode step {i} bit-exact");
+        }
+    }
+
+    /// Pins the failure the state transfer fixes: a state-free hydration
+    /// (the pre-round-20 shape) cannot resume qwen4 decode — hydration
+    /// fails loudly (naming the missing state) rather than silently
+    /// corrupting.
+    #[test]
+    #[should_panic(expected = "state missing on the wire at position 12")]
+    fn test_qwen4_pd_without_state_fails_loudly() {
+        use crate::net_transfer::{header_from_session, session_to_pages, PageAssembler};
+        let cfg = qwen4_tiny_config();
+        let qw = qwen4_random_weights(&cfg, 7);
+        let prompt: Vec<u32> = (0..12).collect();
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits =
+            crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut s, &prompt);
+        let mut transfer = s.to_transfer_with_logits(logits);
+        transfer.extra = None; // the pre-round-20 wire shape
+        let header = header_from_session(&transfer, 4, 0);
+        let pages = session_to_pages(&transfer, 4);
+        let mut asm = PageAssembler::new(header);
+        for p in pages {
+            asm.insert(p).unwrap();
+        }
+        let mut pd = InferenceSession::from_transfer(asm.into_session().unwrap(), &cfg, TraceLevel::Off);
+        crate::qwen4::forward_qwen4(&qw, &cfg, cfg.qwen4.as_ref().unwrap(), &mut pd, &[5]);
     }
 
     #[test]

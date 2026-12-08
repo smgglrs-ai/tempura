@@ -10852,3 +10852,162 @@ no-root no-CUDA UCX 1.23 (~2.1x ship-path e2e, free). Worktree laptop
   accumulator remains the ship path everywhere (ZC verdict unchanged,
   three-rounds-deep) — it just rides a transport that is now ~3x
   faster on the Write itself.
+
+**UPDATE 20 (2026-12-08, branch `pd-qwen4`): QWEN4 ON THE PD PATH —
+the non-KV session state (QSA pools + GDN recurrence/conv + PLE
+history) rides the transfer wire; tiny-config AND real-35B gates
+BIT-EXACT on all four arms.** Worktree laptop
+`~/Code/github.com/smgglrs-ai/tempura-pd-qwen4`, fishtank
+`~/.cache/tempura/gpu-remote/pd-qwen4`; branched off origin/main
+e62f3d9 (the qwen4fin merge — both feature sets present).
+
+- **(1) THE GAP (investigated first, as instructed).** The PD
+  coordinator ships `SessionTransfer` = {KV, position, seed, logits}.
+  A qwen4 session carries MORE: `Qwen4State` (per-QSA-layer idx_raw /
+  idx_pooled indexer pools, the PLE conv history `ple_hist`, the
+  n-gram token window) + `DeltaNetState` (per-GDN-layer recurrence
+  states AND conv1d histories). `from_transfer` /
+  `from_paged_session` set BOTH to None — so a hydrated qwen4 session
+  at position>0 hit `forward_qwen4_exec`'s
+  `assert_eq!(p0, 0, "qwen4: session state lost mid-sequence")` —
+  a PANIC in the decode-role's hydrator/decode thread (per-session
+  isolation converts it to a 500, but qwen4 on PD was broken, not
+  silently corrupt). Worse, the PAGED path would have been SILENT
+  corruption had the assert not fired first: `forward_qwen4` reads
+  the CONTIGUOUS `session.cache` only (the QSA sublayer gathers K/V
+  rows from the plain KvCache), so a paged-resident qwen4 session
+  (round 16's `from_paged_session`) would attend over an EMPTY cache.
+  The GDN conv histories were ALSO missing from the pre-existing
+  `DeltaNetStateTransfer` (it shipped only the recurrence states —
+  a resumed decode would zero-warm the conv1d; this silently broke
+  any future hybrid-model PD path too).
+- **(2) THE DESIGN (the DeltaNetStateTransfer precedent, extended to
+  the wire).** `SessionTransfer` gains `extra: Option<
+  ExtraSessionState>` (serde-defaulted): the plain-data snapshot of
+  Qwen4State (`Qwen4StateTransfer`, qwen4.rs) + DeltaNetStateTransfer
+  (now WITH conv_states). On the WIRE it rides as ONE extra STATE
+  PAGE after the KV pages: `PageId { layer: u32::MAX, block: 0 }`,
+  payload = the ExtraSessionState words in `k` (f32-bit-carried u32
+  length/dim words + raw f32 payloads — a pure bit relocation,
+  bit-exact by construction; u32 token ids ride `f32::from_bits`).
+  The header discriminates via the HIGH BIT of `block_size`
+  (`state_pages` count appended after the logits tail): legacy
+  headers (bit clear) decode UNCHANGED with state_pages=0 — no
+  length ambiguity, the flag determines the shape; an old receiver
+  rejects a state-carrying header loudly (length mismatch).
+  Assembler conservation counts the state page (`expected_pages() +=
+  state_pages`), `validate()` gains the state-page arm (count-bounds
+  + dedup; no KV shape check — structure is validated at decode,
+  `BadPage` on malformed), and BOTH ship paths emit it
+  (`send_transfer_pages` / `session_to_pages` contiguous;
+  `send_extra_state_page` + `header_from_paged_with_state` paged —
+  the eval_pd arms and the nixl wires updated). Arena sizing:
+  `session_stream_bytes_with_state` (pure checked arithmetic; +4 B
+  header word + 21 B page frame + 4 B/word) +
+  `extra_state_wire_words(config)` — a GENEROUS config-derived
+  worst-case (idx pools at max_seq_len, GDN states + a 3x-state
+  conv bound; plain models = 0, no state page ever ships).
+- **(3) THE REBUILD + honest failures.** `from_transfer` /
+  `from_paged_session` rebuild the live state from `extra`; REQUIRED
+  state absent at position>0 fails LOUDLY at hydration ("state
+  missing on the wire at position N — the sending side predates the
+  state transfer") instead of the old mid-forward assert or silent
+  corruption. `from_paged_session` for qwen4 configs MATERIALIZES
+  the contiguous cache from the hydrated pool (k/v_contiguous, the
+  one-off ~0.35-0.42 ms/MiB pass — the qwen4 CPU forward is
+  contiguous-only; paged-resident qwen4 forward is the recorded
+  follow-up). The q4_graph is NOT transferred (process-local CUDA
+  capture — the decode side re-captures per session on first use;
+  documented). Server: `--pd-role` with a GPU (`--device cuda`)
+  model now fails CLEANLY at startup (was an expect-panic) — the PD
+  decode loop runs the CPU `CpuModel` forward; GPU-resident PD
+  decode is the recorded follow-up.
+- **(4) GATES.**
+  - **Unit**: the state wire-codec roundtrip is BIT-EXACT incl.
+    signalling-NaN/-0.0/subnormal payloads (bits compared — f32 ==
+    can't express NaN equality); malformed/truncated/trailing
+    payloads → None; the sizing helper is exact
+    (`wire_words_len == to_wire_words().len()`); header dual-shape
+    codec roundtrip + legacy-shape decode; state-page assembler
+    absorption (REVERSED + duplicate, foreign state page rejected,
+    malformed blob → BadPage); DeltaNetStateTransfer roundtrip now
+    covers conv_states.
+  - **Tiny-config e2e** (the qwen4 sessions' ladder model,
+    qwen4_tiny_config + random weights): mono vs PD decode
+    BIT-EXACT at every step — CONTIGUOUS arm
+    (`test_qwen4_pd_transfer_bitexact`) and PAGED arm
+    (`test_qwen4_pd_paged_transfer_bitexact`, block-table
+    absorption, state page riding the paged wire); plus
+    `test_qwen4_pd_without_state_fails_loudly` pinning the
+    pre-round-20 failure mode.
+  - **REAL MODEL (fishtank, /data/qwen4/model.gguf = Qwen4-35B-A3B
+    UD-Q4_K_M, CPU, pd_eval 4x512-token chunks)**: mono nll
+    1741.468157 (bits 409b35df64838b2a) and ALL FOUR ARMS — loopback
+    (adversarial reversed+duplicate), paged, nixl, nixlpaged (real
+    NIXL/UCX, 1.5.2 DRAM stack) — **BIT-EXACT vs mono, 0 NaN**
+    (verdict: PASS). The qwen4 state physically crossed UCX at the
+    35B scale. NOTE: the nixl arms ran with the CAPPED 1 GiB arena
+    (the model-derived worst case at max_seq_len 1M is 154 GB —
+    expected, the round-9 cap behavior; 512-token chunks fit).
+  - **SERVER-LEVEL (fishtank, scripts/
+    pd-server-equivalence-qwen4.sh — NEW, committed)**: mono vs
+    prefill-role + decode-role three-server 35B CPU shape, own
+    ports: single-request text IDENTICAL (" Paris. The capital of
+    France is not") and 2-concurrent clients text-identical per
+    prompt — **verdict PASS**. (Two script bugs found + fixed on
+    the way: axum's Json extractor needs the Content-Type header on
+    curl -d; a bare `wait` after the backgrounded curls blocks on
+    the backgrounded SERVERS forever.)
+  - **Regression**: engine 331/331 (default) + 336/336 nixl +
+    the 7-test real-UCX ignored set GREEN; server nixl 88/88;
+    run-verus **1410 verified / 0 errors** (the PageAssemblerState
+    model's `expected()` gained the additive state_pages term —
+    every existing conservation proof carries over unchanged, the
+    state page participates in the same insert/dedup path);
+    pd-quality anchors at the branch tip: gemma-3-1b 16 chunks
+    nll 14548.260667 (bits 40cc6a215d8c1ec1) and qwen3-0.6B 8
+    chunks nll 6270.444003 (bits 40b87e71aa2b214d) — all four arms
+    BIT-EXACT vs mono, 0 NaN, EXACTLY the standing anchors;
+    the full network battery re-run at the branch tip:
+    pd-network-equivalence PASS (two-process PD token-identical),
+    pd-network-multiflush PASS (six back-to-back flushes byte-exact
+    in order), pd-server-equivalence PASS (chat + streaming arms
+    text-identical), pd-reconnect PASS (kill -9 both phases, 3
+    concurrent clients after recovery).
+  - **Kani**: the NEW state-section sizing harness
+    (`stream_bytes_state_section_accounted_from_below`: valid
+    shapes size, the state words accounted EXACTLY — 4 B/word +
+    the 4-B header word + the 21-B page frame — and monotone in
+    the state section) **VERIFICATION SUCCESSFUL** (fishtank,
+    237 s). HONEST NEGATIVE: `header_roundtrip_arbitrary` (5 s
+    pre-round) and the NEW `header_roundtrip_state_shape` both hit
+    the 1800 s timeout — the dual-shape from_bytes keeps BOTH
+    decode arms live through the Vec heap round-trip and CBMC
+    grinds in symex (the round-4/5 assembler-harness class; a
+    `kani::assume` pruning the flag bit did NOT rescue it). Both
+    harnesses stay in-tree; the codec is pinned by the exhaustive
+    unit tests (both shapes roundtrip, legacy decode, length
+    signatures, split_one_message boundary) instead.
+- **(5) SCOPE (honest)**: qwen4 PD decode runs the CPU forward (the
+  coordinator's decode loop is CPU `CpuModel` — GPU qwen4 +
+  `--pd-role` errors cleanly at startup naming the follow-up). The
+  paged arm materializes contiguous for qwen4 (one-off cost,
+  documented above). The state rides at PAGE granularity (one state
+  page per session — not incremental; fine for the handoff shape
+  where the whole session crosses at prefill/decode boundary).
+  Hybrid DeltaNet models (qwen35/Bonsai) now get their GDN state +
+  conv histories transferred too (the same ExtraSessionState
+  section), but no hybrid real-model PD gate ran this round — the
+  qwen4 35B + tiny-config gates are the round's evidence.
+- **(6) OPEN after this round**: (a) the two header-codec Kani
+  harnesses are in the timeout class (see (4) — the unit tests pin
+  the codec; a kani-friendly from_bytes restructure is the recorded
+  lever if ever needed); (b) paged-resident qwen4 forward (kill the
+  materialization); (c) GPU-resident PD decode (seed the device
+  QSA/GDN pools from the transferred CPU state via the existing
+  staleness flags — the machinery exists, untested); (d) incremental
+  state ship for long-running decode handoffs; (e) hybrid-model
+  real-model PD gate; (f) the 35B nixl arms ran with the CAPPED 1
+  GiB arena (the model-derived worst case at max_seq_len 1M is
+  154 GB) — long-context qwen4 PD serving wants an explicit
+  TEMPURA_NIXL_ARENA_MB or a smarter cap policy.
