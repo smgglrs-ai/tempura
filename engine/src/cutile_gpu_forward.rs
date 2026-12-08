@@ -29220,7 +29220,7 @@ impl CutileGpuModel {
         );
         let xn = rs
             .q
-            .hc_norm(stream, &xn_src, m, h, hc, eps)
+            .hc_norm(stream, &xn_src, &norm_w, m, h, hc, eps)
             .expect("q4_hc_mix_prefill_gpu: hc_norm");
         let xn2: Arc<Tensor<f32>> = xn
             .reshape(&[m, hc_dim])
