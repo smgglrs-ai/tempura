@@ -146,7 +146,15 @@ fn main() {
     }
 
     let gguf = GgufLoader::from_file(Path::new(&a.model)).expect("load gguf");
-    let config: ModelConfig = gguf.config.clone();
+    let mut config: ModelConfig = gguf.config.clone();
+    // TP v1 runs the f32 contiguous KV path; the f16 KV pool's append is
+    // x86-only today. Clear the GGUF's flag so ALL arms (ref/rank/mono)
+    // share the same storage class — the gate compares arms, and the
+    // dtype is pinned identically on every side.
+    if config.use_f16_kv {
+        println!("note: clearing use_f16_kv (TP v1 = f32 KV on all arms)");
+        config.use_f16_kv = false;
+    }
     let dims = validate_llama_class_tp(&config, a.world).expect("validate llama-class TP");
     println!(
         "model: layers={} h={} heads={}/{} inter={} vocab={} | tp world {} (heads_loc={} kv_loc={} inter_loc={})",
