@@ -80,11 +80,12 @@ def sha256_file(path: str) -> str:
 
 
 def paragraphs(raw: str) -> list[str]:
+    # wikitext-2-raw is LINE-based (one sentence/paragraph per line, no
+    # blank-line separation); headings are " = = ... = =" lines and stay in
+    # -- they are part of the real corpus distribution
     paras = []
-    for block in raw.split("\n\n"):
+    for block in raw.split("\n"):
         block = block.strip()
-        # drop wikitext markup lines; headings ("= = ... = =") stay, they
-        # are part of the real corpus distribution
         if block and not block.startswith("<"):
             paras.append(block)
     return paras
@@ -97,14 +98,15 @@ def build_wikitext(out_dir: str, corpus: str, n_rows: int) -> str:
     rows = []
     i = 0
     while len(rows) < n_rows and i < len(paras) - 2:
-        # prompt span: 1-5 paragraphs (realistic completion-request shape,
-        # ~50-1500 tokens); reply span: the next 1-3 paragraphs
-        span = rng.randint(1, 5)
-        reply_span = rng.randint(1, 3)
-        prompt = "\n\n".join(paras[i : i + span])
-        reply = "\n\n".join(paras[i + span : i + span + reply_span])
+        # prompt span: 4-40 lines (wikitext lines are sentence-sized,
+        # ~25 tokens -- realistic completion-request lengths of ~100-1000
+        # tokens); reply span: the next 1-10 lines
+        span = rng.randint(4, 40)
+        reply_span = rng.randint(1, 10)
+        prompt = "\n".join(paras[i : i + span])
+        reply = "\n".join(paras[i + span : i + span + reply_span])
         i += span + reply_span
-        if len(prompt) < 120:  # skip tiny headings-only spans
+        if len(prompt) < 200:  # skip tiny heading-only spans
             continue
         p_tok = tokenize(SERVER, prompt)
         r_tok = tokenize(SERVER, reply)
