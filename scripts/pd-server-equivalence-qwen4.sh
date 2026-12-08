@@ -54,6 +54,7 @@ wait_ready() {
 
 completion() {
     curl -sf "http://127.0.0.1:$1/v1/completions" \
+        -H "Content-Type: application/json" \
         -d "{\"model\":\"pd\",\"prompt\":\"$2\",\"max_tokens\":$MAX_TOKENS,\"temperature\":0.0,\"seed\":42}"
 }
 extract_text() { python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["text"], end="")'; }
