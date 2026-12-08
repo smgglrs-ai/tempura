@@ -285,6 +285,12 @@ fn main() {
                 &format!("rank={} world={}", a.rank, a.world),
             );
             report_mem(&format!("rank{}", a.rank));
+            println!(
+                "TP-GATE WEIGHTS rank{} {} bytes ({:.2} GiB)",
+                a.rank,
+                shard.weight_bytes(),
+                shard.weight_bytes() as f64 / (1 << 30) as f64
+            );
             // First-max argmax (the greedy collective's reference rule).
             let first_max = |l: &[f32]| -> u32 {
                 let mut best = f32::NEG_INFINITY;
@@ -350,6 +356,16 @@ fn main() {
             if a.quant {
                 // the real mono serving path for quantized GGUFs
                 let qw = quant_weights(&a.model);
+                let mono_bytes: usize = qw
+                    .typed_tensor_names()
+                    .iter()
+                    .filter_map(|n| qw.get_typed(n).map(|(_, d)| d.len()))
+                    .sum();
+                println!(
+                    "TP-GATE WEIGHTS mono-typed {} bytes ({:.2} GiB)",
+                    mono_bytes,
+                    mono_bytes as f64 / (1 << 30) as f64
+                );
                 let mut session = InferenceSession::new(&config, TraceLevel::Off, 3);
                 let t0 = Instant::now();
                 let logits = model.forward_quantized(&mut session, &tokens, &qw);

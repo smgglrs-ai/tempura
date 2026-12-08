@@ -89,7 +89,9 @@ done
 R0_FP=$(grep 'TP-GATE RANK' "$WORK/rank-0.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')
 R1_FP=$(grep 'TP-GATE RANK' "$WORK/rank-1.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')
 R0_MEM=$(grep 'TP-GATE VmHWM rank0' "$WORK/rank-0.log" | sed 's/.*rank0 \([0-9]*\) KiB.*/\1/')
-MONO_MEM=$(grep 'TP-GATE VmHWM mono' "$WORK/mono.log" | sed 's/.*mono \([0-9]*\) KiB.*/\1/')
+MONO_MEM=$(grep 'TP-GATE VmHWM mono' "$WORK/mono.log" | sed 's/TP-GATE VmHWM mono[-a-z]* \([0-9]*\) KiB.*/\1/')
+R0_WBYTES=$(grep 'TP-GATE WEIGHTS rank0' "$WORK/rank-0.log" | sed 's/.*rank0 \([0-9]*\) bytes.*/\1/')
+MONO_WBYTES=$(grep 'TP-GATE WEIGHTS mono-typed' "$WORK/mono.log" | sed 's/.*mono-typed \([0-9]*\) bytes.*/\1/')
 
 echo "=== verdicts"
 if [ "$R0_FP" != "$R1_FP" ]; then
@@ -102,7 +104,10 @@ else
     echo "FAIL: TP=2 ($R0_FP) != reference ($REF_FP)"; exit 1
 fi
 if [ -n "$R0_MEM" ] && [ -n "$MONO_MEM" ]; then
-    echo "memory split: per-rank ${R0_MEM} KiB vs mono ${MONO_MEM} KiB ($(python3 -c "print(f'{$R0_MEM/$MONO_MEM:.2f}')")x)"
+    echo "VmHWM split (loader/transport included): per-rank ${R0_MEM} KiB vs mono ${MONO_MEM} KiB ($(python3 -c "print(f'{$R0_MEM/$MONO_MEM:.2f}')")x)"
+fi
+if [ -n "$R0_WBYTES" ] && [ -n "$MONO_WBYTES" ]; then
+    echo "WEIGHT-STORE split (the claim): per-rank ${R0_WBYTES} bytes vs mono typed ${MONO_WBYTES} bytes ($(python3 -c "print(f'{$R0_WBYTES/$MONO_WBYTES:.3f}')")x)"
 fi
 
 # The f32 vocab-parallel arm must preserve the round-24 fingerprint

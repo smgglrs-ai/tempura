@@ -330,6 +330,10 @@ pub trait TpWeights: Sync {
     fn norm(&self, name: &str) -> Option<&[f32]>;
     /// A projection / embedding / lm_head table.
     fn proj(&self, name: &str) -> Option<&ProjWeight>;
+    /// Total bytes of THIS rank's weight store — the per-rank memory
+    /// split evidence (quantized shards stay quantized, so this scales
+    /// with 1/world up to the replicated norms).
+    fn weight_bytes(&self) -> usize;
 }
 
 impl TpWeights for Box<dyn TpWeights> {
@@ -345,6 +349,18 @@ impl TpWeights for Box<dyn TpWeights> {
     fn proj(&self, name: &str) -> Option<&ProjWeight> {
         (**self).proj(name)
     }
+    fn weight_bytes(&self) -> usize {
+        (**self).weight_bytes()
+    }
+}
+
+fn map_weight_bytes(map: &HashMap<String, ProjWeight>) -> usize {
+    map.values()
+        .map(|w| match w {
+            ProjWeight::F32(v) => v.len() * 4,
+            ProjWeight::Quant { data, .. } => data.len(),
+        })
+        .sum()
 }
 
 fn need_norm<'a>(w: &'a dyn TpWeights, name: &str) -> TpResult<&'a [f32]> {
@@ -715,6 +731,9 @@ impl TpWeights for ShardedQuantWeights {
     fn proj(&self, name: &str) -> Option<&ProjWeight> {
         self.map.get(name)
     }
+    fn weight_bytes(&self) -> usize {
+        map_weight_bytes(&self.map)
+    }
 }
 
 impl ShardedWeights {
@@ -916,6 +935,9 @@ impl TpWeights for ShardedWeights {
     }
     fn proj(&self, name: &str) -> Option<&ProjWeight> {
         self.map.get(name)
+    }
+    fn weight_bytes(&self) -> usize {
+        map_weight_bytes(&self.map)
     }
 }
 
