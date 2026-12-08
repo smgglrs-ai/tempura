@@ -736,7 +736,10 @@ impl EngineTask {
             }
             if let Some(entry) = sessions.get_mut(id) {
                 entry.session.position -= 1;
-                entry.session.cache.rollback(entry.session.cache.seq_len - 1);
+                // NOTE: session.cache.seq_len is NOT touched -- on the
+                // GPU path it is decoupled bookkeeping (a reseeded
+                // session's cache counter is 0; forward_with_kv advances
+                // it per chunk but nothing reads it there).
             }
         }
         let (chunk, done_prefill) = {
