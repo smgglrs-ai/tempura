@@ -1105,7 +1105,7 @@ mod tests {
         let tokens: Vec<u32> = vec![1, 5, 9];
         let ar = tempura_kernels::allreduce::CpuAllReduce;
         let a = forward_tp(&config, &shard, &mut s1, &ar, &tokens).unwrap();
-        let b = forward_tp_reference(&config, &mut [s2], &tokens).unwrap();
+        let b = forward_tp_reference(&config, &[shard], &mut [s2], &tokens).unwrap();
         assert_eq!(a, b);
     }
 }
