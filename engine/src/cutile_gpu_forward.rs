@@ -27993,29 +27993,55 @@ impl CutileGpuModel {
         };
 
         // -- the per-token device chain -------------------------------------
+        let mut cells_host_stage: Vec<i32> = Vec::new();
         for t in 0..m {
             let n_visible = (p0 + t + 1) / kpool;
-            let qi_view = view_f32(&qi_dev, t * n_idx_h * idx_dim, n_idx_h * idx_dim);
-            let scores = rs
-                .qsa
-                .pool_scores_cap(stream, &qi_view, &pooled_arc, pooled_cap, n_idx_h, idx_dim)
-                .ok()?;
-            let meta_view = view_i32(&meta_dev, t * 2, 2);
-            topk
-                .topk(
-                    stream,
-                    &cells_buf,
-                    &scores,
-                    &meta_view,
-                    n_visible,
-                    top_pools,
-                    kpool,
-                    n_cells_fixed,
-                )
-                .ok()?;
-            rs.qsa.ret_arc(scores);
-            let cells_view =
-                tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+            let cells_view;
+            if n_visible == 0 {
+                // the session's first kpool-1 tokens: no complete pool,
+                // the selection is the incomplete TAIL only (the host
+                // oracle's n_visible == 0 arm). Host-built, uploaded.
+                let rank = p0 + t;
+                let n_tail = (rank + 1) % kpool;
+                cells_host_stage.clear();
+                cells_host_stage.resize(n_cells_fixed, -1);
+                for i in 0..n_tail {
+                    cells_host_stage[i] = (rank - n_tail + 1 + i) as i32;
+                }
+                unsafe {
+                    cuda_core::memcpy_htod_async::<i32>(
+                        cells_buf.device_pointer().cu_deviceptr(),
+                        cells_host_stage.as_ptr(),
+                        n_cells_fixed,
+                        stream,
+                    )
+                    .expect("q4_qsa_prefill_gpu: tail cells H2D failed");
+                }
+                cells_view =
+                    tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+            } else {
+                let qi_view = view_f32(&qi_dev, t * n_idx_h * idx_dim, n_idx_h * idx_dim);
+                let scores = rs
+                    .qsa
+                    .pool_scores_cap(stream, &qi_view, &pooled_arc, pooled_cap, n_idx_h, idx_dim)
+                    .ok()?;
+                let meta_view = view_i32(&meta_dev, t * 2, 2);
+                topk
+                    .topk(
+                        stream,
+                        &cells_buf,
+                        &scores,
+                        &meta_view,
+                        n_visible,
+                        top_pools,
+                        kpool,
+                        n_cells_fixed,
+                    )
+                    .ok()?;
+                rs.qsa.ret_arc(scores);
+                cells_view =
+                    tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+            }
             let q_view = view_f32(&q_dev, t * q_dim, q_dim);
             let out_t = rs
                 .qsa
