@@ -126,6 +126,45 @@ impl PageRunAllocator {
         Some(run)
     }
 
+    /// Allocate a contiguous run of `pages` pages from the LARGEST free
+    /// run (ties: earliest scanned).  Worst-fit placement for the
+    /// serving pool: it keeps small holes available for small runs and
+    /// leaves large remainders contiguous, where best-fit shards the
+    /// big tail run into unusable slivers (the 2026-12-08d thrash:
+    /// 82 pages free, largest contiguous run 48).
+    pub fn alloc_from_largest(&mut self, pages: usize) -> Option<Run> {
+        if pages == 0 {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        let mut i = 0;
+        while i < self.free_len {
+            if self.free[i].pages >= pages
+                && best.is_none_or(|b| self.free[i].pages > self.free[b].pages)
+            {
+                best = Some(i);
+            }
+            i += 1;
+        }
+        let idx = best?;
+        let run = Run {
+            start: self.free[idx].start,
+            pages,
+        };
+        let remainder = self.free[idx].pages - pages;
+        if remainder == 0 {
+            self.free[idx] = self.free[self.free_len - 1];
+            self.free_len -= 1;
+        } else {
+            self.free[idx] = Run {
+                start: self.free[idx].start + pages,
+                pages: remainder,
+            };
+        }
+        self.allocated += pages;
+        Some(run)
+    }
+
     /// Free a previously allocated run, coalescing with adjacent free
     /// runs until none remain adjacent (maximal coalescing).
     pub fn free(&mut self, mut run: Run) {
@@ -330,6 +369,33 @@ mod tests {
         assert_eq!(a.free_pages(), 0);
         a.free(r);
         assert_eq!(a.largest_free_run(), 8);
+    }
+
+    #[test]
+    fn alloc_from_largest_preserves_small_holes() {
+        // Worst-fit serving placement: a small run is carved from the
+        // LARGEST free run, leaving the small holes intact for small
+        // allocations -- best-fit would shard the big tail run.
+        let mut a = PageRunAllocator::new(64);
+        let r0 = a.alloc(16).unwrap(); // [0,16)
+        let r1 = a.alloc(16).unwrap(); // [16,32)
+        let r2 = a.alloc(16).unwrap(); // [32,48)
+        a.free(r0); // hole [0,16)
+        a.free(r2); // hole [32,48); tail [48,64) free
+        // 8 pages from the largest run: the tail (16) ties with the
+        // holes; from_largest picks a 16-page run (any tie) -- carve 8.
+        let r3 = a.alloc_from_largest(8).unwrap();
+        assert_eq!(r3.pages, 8);
+        // The other 16-page runs remain whole: a 16-page allocation
+        // still succeeds (best-fit would also, but from_largest must
+        // not have consumed a hole without leaving 16 contiguous).
+        let r4 = a.alloc(16).unwrap();
+        assert_eq!(r4.pages, 16);
+        a.free(r1);
+        a.free(r3);
+        a.free(r4);
+        assert_eq!(a.largest_free_run(), 64);
+        assert_eq!(a.free_pages(), 64);
     }
 
     #[test]

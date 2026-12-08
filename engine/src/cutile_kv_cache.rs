@@ -384,7 +384,7 @@ impl CutileKvCache {
                 .lock()
                 .map_err(|_| KernelError::InvalidConfig("pool mutex poisoned".into()))?;
             let run = p
-                .alloc_pages(alloc_pages)
+                .alloc_pages_from_largest(alloc_pages)
                 .ok_or_else(|| KernelError::InvalidConfig("KV pool exhausted".into()))?;
             let (k_device, v_device) = match p.dtype() {
                 KvDtype::F16 => (
@@ -535,11 +535,13 @@ impl CutileKvCache {
         // Reallocate: alloc a bigger run, copy the live prefix, free old.
         // Target first (amortized growth), then the EXACT need -- the
         // headroom is best-effort, only the raw page count is required.
+        // Worst-fit placement (from the largest free run): anti-
+        // fragmentation for the serving pool.
         let new_run = pool
-            .alloc_pages(target_pages)
+            .alloc_pages_from_largest(target_pages)
             .or_else(|| {
                 if target_pages > need_pages {
-                    pool.alloc_pages(need_pages)
+                    pool.alloc_pages_from_largest(need_pages)
                 } else {
                     None
                 }
@@ -1670,7 +1672,7 @@ impl CutileKvCache {
             .lock()
             .map_err(|_| KernelError::InvalidConfig("pool mutex poisoned".into()))?;
         let run = pool
-            .alloc_pages(need_pages)
+            .alloc_pages_from_largest(need_pages)
             .ok_or_else(|| KernelError::InvalidConfig("KV pool exhausted on swap-in".into()))?;
         drop(pool);
         self.upload_mirror_into_run(run.start)?;
@@ -2248,6 +2250,14 @@ impl GpuKvPagePool {
     /// Allocate `pages` contiguous pages (raw allocator access).
     pub fn alloc_pages(&mut self, pages: usize) -> Option<crate::gpu_page_pool::Run> {
         self.alloc.alloc(pages)
+    }
+
+    /// [`Self::alloc_pages`] with worst-fit placement (from the largest
+    /// free run) -- the serving paths' allocator: keeps large
+    /// contiguous space large (anti-fragmentation; see
+    /// [`crate::gpu_page_pool::PageRunAllocator::alloc_from_largest`]).
+    pub fn alloc_pages_from_largest(&mut self, pages: usize) -> Option<crate::gpu_page_pool::Run> {
+        self.alloc.alloc_from_largest(pages)
     }
 
     /// Free a raw run (coalescing).

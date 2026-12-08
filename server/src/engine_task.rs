@@ -638,6 +638,16 @@ impl EngineTask {
     /// Resume swapped sequences while the pool has headroom (priority
     /// order).  The +256-token margin matches the fresh-run headroom so
     /// a resumed sequence does not immediately re-exhaust the pool.
+    ///
+    /// OVERSUBSCRIPTION GUARD (the 2026-12-08d thrash cure): a swapped
+    /// sequence is resumed only when the PROJECTED resident demand
+    /// (current residents + the candidate + growth headroom) fits the
+    /// pool.  Resuming everything that fits by page count put the
+    /// engine in a swap-out-all / swap-in-all cycle per prefill chunk
+    /// (aggregate demand > pool): nobody finished, clients hung at
+    /// 0.3 tok/s.  Under the guard the excess waits queued (bounded by
+    /// the stall timeout) while the residents FINISH and free their
+    /// runs -- queueing instead of thrashing.
     #[cfg(feature = "cutile")]
     fn try_swap_ins(&mut self, sessions: &HashMap<String, ActiveSession>) {
         let candidates = {
@@ -661,6 +671,19 @@ impl EngineTask {
             // relevant quantity (fragmentation signature).
             if self.pool_largest_free_run() < Self::pages_for(want) {
                 break; // pool still tight; higher-priority candidates first
+            }
+            // Aggregate oversubscription guard: projected resident
+            // demand must leave growth headroom inside the pool.
+            let resident_pages = {
+                match self.scheduler.lock() {
+                    Ok(sched) => Self::pages_for(sched.resident_kv_tokens()),
+                    Err(_) => break,
+                }
+            };
+            if resident_pages + Self::pages_for(want) + Self::pages_for(ADMISSION_HEADROOM_TOKENS)
+                > self.pool_total_pages()
+            {
+                break; // let the current residents finish first
             }
             let Some(kv) = self.kv_caches.get_mut(&id) else {
                 continue;
@@ -2042,6 +2065,20 @@ impl EngineTask {
                                 .unwrap_or(true)
                                 && (self.pool_largest_free_run()
                                     >= Self::pages_for(ADMISSION_HEADROOM_TOKENS)
+                                    // Aggregate oversubscription guard (the
+                                    // thrash cure, same as try_swap_ins):
+                                    // projected resident demand must leave
+                                    // growth headroom inside the pool.
+                                    && {
+                                        let resident = self
+                                            .scheduler
+                                            .lock()
+                                            .map(|s| Self::pages_for(s.resident_kv_tokens()))
+                                            .unwrap_or(0);
+                                        resident
+                                            + Self::pages_for(ADMISSION_HEADROOM_TOKENS)
+                                            <= self.pool_total_pages()
+                                    }
                                     // Idle-pool floor: a pool SMALLER than the
                                     // headroom constant (e.g. 700 tokens) would
                                     // otherwise never admit anything.  With no
