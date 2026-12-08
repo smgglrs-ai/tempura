@@ -539,6 +539,20 @@ impl RingWire for NixlWire {
         Ok(())
     }
 
+    fn write_data_at(&mut self, lo: usize, src: &[f32]) -> Result<(), RingError> {
+        let hi = lo + src.len();
+        if hi > self.data.v.len() {
+            return Err(RingError(format!(
+                "write_data_at: {} elems at {} exceed the {}-elem buffer",
+                src.len(),
+                lo,
+                self.data.v.len()
+            )));
+        }
+        self.data.v[lo..hi].copy_from_slice(src);
+        Ok(())
+    }
+
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
         Ok(self.data.v.clone())
     }

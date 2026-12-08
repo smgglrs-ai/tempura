@@ -128,6 +128,13 @@ pub trait RingWire {
     ) -> Result<(), RingError>;
     /// Fill my data buffer with `f(rank, idx)`.
     fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError>;
+    /// Write `src` into my data buffer at element offset `lo` WITHOUT
+    /// touching the rest (round 25: the allgather contribution placement).
+    /// `fill_input` rewrites the WHOLE buffer and therefore RACES a fast
+    /// peer's already-delivered foreign chunks — the own-chunk placement
+    /// must be a targeted write (the ring never writes the receiver's own
+    /// chunk, so this range is exclusively mine between collectives).
+    fn write_data_at(&mut self, lo: usize, src: &[f32]) -> Result<(), RingError>;
     /// Copy of my data buffer.
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError>;
     /// Overwrite the data buffer from `src` (the AllReduce bridge's

@@ -156,6 +156,20 @@ impl RingWire for MemWire {
         Ok(())
     }
 
+    fn write_data_at(&mut self, lo: usize, src: &[f32]) -> Result<(), RingError> {
+        let mut d = self.me.data.lock().unwrap();
+        if lo + src.len() > d.len() {
+            return Err(RingError(format!(
+                "write_data_at: {} elems at {} exceed the {}-elem buffer",
+                src.len(),
+                lo,
+                d.len()
+            )));
+        }
+        d[lo..lo + src.len()].copy_from_slice(src);
+        Ok(())
+    }
+
     fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
         Ok(self.me.data.lock().unwrap().clone())
     }
