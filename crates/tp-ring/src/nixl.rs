@@ -193,6 +193,23 @@ impl NixlWire {
         l.add_desc(addr as usize, len, 0);
         Ok(l)
     }
+
+    /// Drive UCX worker progress for a grace period before process exit:
+    /// notification AMs for completed writes are flushed by the SENDER's
+    /// worker — exiting immediately after the last collective can drop one
+    /// and deadlock the peer (found on the fabric, 2026-12-08: rank 1
+    /// waited forever for tag 19 of the final iteration).
+    pub fn flush_grace(&mut self, ms: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < deadline {
+            if let Err(e) = self.agent.get_notifications(&mut self.notifs, None) {
+                eprintln!("flush_grace: get_notifications: {e:?}");
+                return;
+            }
+            let _ = self.notifs.take_notifs();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 }
 
 impl RingWire for NixlWire {
