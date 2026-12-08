@@ -12563,9 +12563,11 @@ impl CutileGpuModel {
         // -- 3. expert-major gather [n_slots, w_in] ------------------------
         let xg = {
             let cell = self.mla_take_buf(&st.prefill.xg, n_slots * w_in);
-            match tempura_kernels::cutile_elementwise::gather_rows_dev(
+            let out = match tempura_kernels::cutile_elementwise::gather_rows_dev(
                 &xin, cell, &idx_x, n_slots, w_in, c, stream,
-            ) { Ok(v) => v, Err(e) => { Self::q4_moe_pf_dbg("gather: {e}"); return None; } }
+            ) { Ok(v) => v, Err(e) => { Self::q4_moe_pf_dbg("gather: {e}"); return None; } };
+            *st.prefill.xin.borrow_mut() = Some(xin);
+            out
         };
 
         // -- 4. grouped gate/up + on-device SiLU ---------------------------
@@ -12611,10 +12613,15 @@ impl CutileGpuModel {
         }
         let act = {
             let mut sc = st.prefill.silu.borrow_mut();
-            self.cutile_elementwise
+            let out = self
+                .cutile_elementwise
                 .silu_mul_device_scratch(&g_out, &u_out, n_slots, e_inter, &mut sc, stream)
-                .ok()?
+                .ok()?;
+            out
         };
+        *st.prefill.xg.borrow_mut() = Some(xg);
+        *st.prefill.g_out.borrow_mut() = Some(g_out);
+        *st.prefill.u_out.borrow_mut() = Some(u_out);
 
         // -- 5. grouped down -------------------------------------------------
         let slots_out = self.mla_take_buf(&st.prefill.slots, n_slots * h);
@@ -12649,15 +12656,20 @@ impl CutileGpuModel {
                 &x_down, 0, &bd.tensor, &se, &slots_out, 0, n_slots, h, kb_down, down_k_store, h,
             )
             .ok()?;
+            if down_k_store != e_inter {
+                *st.prefill.down_stage.borrow_mut() = Some(x_down);
+            }
         }
 
         // -- 6. token-major combine (device-resident result) ----------------
         let routed = {
             let cell = self.mla_take_buf(&st.prefill.routed, m * h);
-            tempura_kernels::cutile_elementwise::moe_token_combine_dev(
+            let out = tempura_kernels::cutile_elementwise::moe_token_combine_dev(
                 &slots_out, &pos, &wts, cell, m, n_used, h, c, stream,
             )
-            .ok()?
+            .ok()?;
+            *st.prefill.slots.borrow_mut() = Some(slots_out);
+            out
         };
 
         // -- 7. the sigmoid-gated shared expert, all d2d --------------------
@@ -12724,9 +12736,15 @@ impl CutileGpuModel {
         let routed_owned = Arc::try_unwrap(routed).ok()?;
         let combined = self.rs_q_shared_add(routed_owned, &s_out_exact, &gate_col, m, h)?;
         let combined_arc = Arc::new(combined);
+        let out = self.download_device_tensor(&combined_arc);
+        // return the cells (the mla_take_buf contract: a cell left taken
+        // forces the NEXT consumer into a synced alloc -- capture-fatal
+        // for the decode graph; found via the parallel-suite race)
+        *st.prefill.routed.borrow_mut() = Some(combined_arc);
+        *st.prefill.slots.borrow_mut() = Some(s_out_exact);
         self.q4_moe_pf_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(self.download_device_tensor(&combined_arc))
+        Some(out)
     }
 
     /// `CutileQwen4::shared_add` through the resident state's kernel
