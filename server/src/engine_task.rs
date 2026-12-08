@@ -327,10 +327,7 @@ impl EngineTask {
         // (correctness holds either way -- verify is output-equivalent
         // -- but the head's own position bookkeeping assumes it saw
         // every prompt token).
-        #[cfg(feature = "cutile")]
-        let eagle_active = model.eagle_new_kv_pool().is_some();
-        #[cfg(not(feature = "cutile"))]
-        let eagle_active = false;
+        let eagle_active = model.eagle_active();
         let prefix_eligible = prefix_eligible && !eagle_active;
         Self {
             model,
