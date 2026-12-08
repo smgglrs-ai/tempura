@@ -118,6 +118,13 @@ pub struct TpDims {
     /// `vocab % world == 0` — Megatron's vocab-parallel constraint).
     pub vocab_lo: usize,
     pub vocab_loc: usize,
+    /// MQA replication (round 25, gemma-3 class): when
+    /// `n_kv_heads == 1 < world`, the single KV head cannot be split —
+    /// every rank holds the FULL k/v projections and caches all kv heads
+    /// (memory duplication on the smallest tensors; the q-head split and
+    /// o_proj row-parallelism still shard). Only correct because with one
+    /// kv head every local GQA mapping lands on it.
+    pub kv_replicated: bool,
 }
 
 /// Validate a llama-class config for `world`-way TP and derive the shard
@@ -135,11 +142,13 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             inter_loc: config.intermediate_size,
             vocab_lo: 0,
             vocab_loc: config.vocab_size,
+            kv_replicated: false,
         });
     }
-    if config.architecture != Architecture::Llama {
+    let gemma = config.architecture == Architecture::Gemma;
+    if !gemma && config.architecture != Architecture::Llama {
         return err(format!(
-            "TP v1 is llama-class only (Llama arch); got {:?}",
+            "TP v1 is llama-class only (Llama/Gemma arch); got {:?}",
             config.architecture
         ));
     }
@@ -154,17 +163,30 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
     for (flag, name) in [
         (config.parallel_attn_ffn, "parallel_attn_ffn"),
         (config.use_layernorm, "use_layernorm"),
-        (config.rmsnorm_offset, "rmsnorm_offset"),
         (config.use_alibi, "use_alibi"),
-        (config.embedding_scale, "embedding_scale"),
         (config.use_f16_kv, "use_f16_kv"),
     ] {
         if flag {
             return err(format!("TP v1 does not cover {name}"));
         }
     }
-    if config.attn_logit_softcapping.is_some() || config.sliding_window.is_some() {
-        return err("TP v1 does not cover softcapped / sliding-window attention");
+    // Gemma-3 quirks (round 25): offset-RMSNorm, embedding scale, and the
+    // 5:1 sliding/global interleave are wired (mirroring the mono f32
+    // path: offset applied to the stored norm weights, scale after the
+    // embedding gather, windowed attention per layer).
+    for (flag, name) in [
+        (config.rmsnorm_offset, "rmsnorm_offset"),
+        (config.embedding_scale, "embedding_scale"),
+    ] {
+        if flag && !gemma {
+            return err(format!("TP v1 covers {name} on the Gemma arch only"));
+        }
+    }
+    if config.attn_logit_softcapping.is_some() {
+        return err("TP v1 does not cover softcapped attention");
+    }
+    if config.sliding_window.is_some() && !gemma {
+        return err("TP v1 covers sliding-window attention on the Gemma arch only");
     }
     if config.n_experts != 0 || config.mla.is_some() || config.gemma4.is_some() || config.qwen4.is_some() {
         return err("TP v1 is dense-attention only");
@@ -189,9 +211,16 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             config.num_attention_heads
         ));
     }
-    if config.num_kv_heads % world as usize != 0 {
+    let kv_replicated = config.num_kv_heads < world as usize;
+    if !kv_replicated && config.num_kv_heads % world as usize != 0 {
         return err(format!(
             "n_kv_heads {} not divisible by world {world}",
+            config.num_kv_heads
+        ));
+    }
+    if kv_replicated && config.num_kv_heads != 1 {
+        return err(format!(
+            "n_kv_heads {} < world {world}: only MQA (n_kv_heads == 1) can replicate KV",
             config.num_kv_heads
         ));
     }
@@ -202,7 +231,11 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
         ));
     }
     let heads_loc = config.num_attention_heads / world as usize;
-    let kv_heads_loc = config.num_kv_heads / world as usize;
+    let kv_heads_loc = if kv_replicated {
+        config.num_kv_heads
+    } else {
+        config.num_kv_heads / world as usize
+    };
     if heads_loc % kv_heads_loc != 0 {
         return err(format!(
             "local heads {heads_loc} not a multiple of local kv heads {kv_heads_loc} \
@@ -222,6 +255,7 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
         // its rank's row range into the per-rank copy.
         vocab_lo: 0,
         vocab_loc: config.vocab_size / world as usize,
+        kv_replicated,
     })
 }
 
@@ -438,15 +472,24 @@ impl ShardedQuantWeights {
             Ok(())
         };
 
-        // norms: f32 (dequantize a typed norm if the file quantized it)
+        // norms: f32 (dequantize a typed norm if the file quantized it);
+        // gemma offset applied at store (the same 1+w op the mono path
+        // computes at runtime).
+        let offset_norm = |w: Vec<f32>| -> Vec<f32> {
+            if config.rmsnorm_offset {
+                w.iter().map(|x| 1.0 + x).collect()
+            } else {
+                w
+            }
+        };
         for name in ["model.norm.weight"] {
             if let Some(w) = qw.get_f32(name) {
-                map.insert(name.to_string(), ProjWeight::F32(w.to_vec()));
+                map.insert(name.to_string(), ProjWeight::F32(offset_norm(w.to_vec())));
             } else if let Some((dtype, bytes)) = typed(name) {
                 map.insert(
                     name.to_string(),
-                    ProjWeight::F32(tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                        dtype, bytes, h,
+                    ProjWeight::F32(offset_norm(
+                        tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, h),
                     )),
                 );
             } else {
@@ -511,12 +554,12 @@ impl ShardedQuantWeights {
             for suffix in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
                 let name = format!("{p}.{suffix}");
                 if let Some(w) = qw.get_f32(&name) {
-                    map.insert(name, ProjWeight::F32(w.to_vec()));
+                    map.insert(name, ProjWeight::F32(offset_norm(w.to_vec())));
                 } else if let Some((dtype, bytes)) = typed(&name) {
                     map.insert(
                         name,
-                        ProjWeight::F32(tempura_kernels::ggml::dequantize::dequantize_to_f32(
-                            dtype, bytes, h,
+                        ProjWeight::F32(offset_norm(
+                            tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, h),
                         )),
                     );
                 } else {
@@ -549,7 +592,9 @@ impl ShardedQuantWeights {
                 ("mlp.up_proj.weight", config.intermediate_size),
             ] {
                 let name = format!("{p}.{suffix}");
-                let out_loc = out_dim / world;
+                let replicated_kv = dims.kv_replicated
+                    && (suffix == "self_attn.k_proj.weight" || suffix == "self_attn.v_proj.weight");
+                let out_loc = if replicated_kv { out_dim } else { out_dim / world };
                 match typed(&name) {
                     Some((dtype, bytes)) => {
                         if bytes.len() != out_dim * quant_row_bytes(h, dtype) {
@@ -560,17 +605,19 @@ impl ShardedQuantWeights {
                             ));
                         }
                         block_check(&name, dtype, h)?;
+                        let (lo, hi) = if replicated_kv {
+                            (0, out_dim)
+                        } else {
+                            (
+                                shard.rank as usize * out_loc,
+                                (shard.rank as usize + 1) * out_loc,
+                            )
+                        };
                         map.insert(
                             name,
                             ProjWeight::Quant {
                                 dtype,
-                                data: quant_slice_rows(
-                                    bytes,
-                                    dtype,
-                                    h,
-                                    shard.rank as usize * out_loc,
-                                    (shard.rank as usize + 1) * out_loc,
-                                ),
+                                data: quant_slice_rows(bytes, dtype, h, lo, hi),
                             },
                         );
                     }
@@ -587,7 +634,11 @@ impl ShardedQuantWeights {
                         }
                         map.insert(
                             name,
-                            ProjWeight::F32(shard_rows(w, h, shard.rank, shard.world)),
+                            ProjWeight::F32(if replicated_kv {
+                                w.to_vec()
+                            } else {
+                                shard_rows(w, h, shard.rank, shard.world)
+                            }),
                         );
                     }
                 }
@@ -686,13 +737,23 @@ impl ShardedWeights {
         // largest single tensors of most models). The tables are
         // re-assembled at runtime by the allgather (copy, not sum — see
         // embed_hidden/final_logits).
-        let replicated: &[&str] = &["model.norm.weight"];
-        for name in replicated {
-            let w = loader
-                .load_tensor(name)
-                .map_err(|e| TpError(format!("load {name}: {e:?}")))?;
-            map.insert((*name).to_string(), ProjWeight::F32(w));
-        }
+        // Gemma-3 offset-RMSNorm: the mono path computes (1 + w) at
+        // runtime; storing the offset weights here is the same f32 op,
+        // applied once.
+        let offset_norm = |w: Vec<f32>| -> Vec<f32> {
+            if config.rmsnorm_offset {
+                w.iter().map(|x| 1.0 + x).collect()
+            } else {
+                w
+            }
+        };
+        let w = loader
+            .load_tensor("model.norm.weight")
+            .map_err(|e| TpError(format!("load model.norm.weight: {e:?}")))?;
+        map.insert(
+            "model.norm.weight".to_string(),
+            ProjWeight::F32(offset_norm(w)),
+        );
         let embed_full = loader
             .load_tensor("model.embed_tokens.weight")
             .map_err(|e| TpError("load model.embed_tokens.weight".to_string() + &format!(": {e:?}")))?;
@@ -739,7 +800,7 @@ impl ShardedWeights {
                 let w = loader
                     .load_tensor(&name)
                     .map_err(|e| TpError(format!("load {name}: {e:?}")))?;
-                map.insert(name, ProjWeight::F32(w));
+                map.insert(name, ProjWeight::F32(offset_norm(w)));
             }
             if config.use_qk_norm {
                 for suffix in ["self_attn.q_norm.weight", "self_attn.k_norm.weight"] {
@@ -751,7 +812,9 @@ impl ShardedWeights {
                 }
             }
             let h = config.hidden_size;
-            // column-parallel: q/k/v (per-head ranges) + gate/up
+            // column-parallel: q/k/v (per-head ranges) + gate/up. Under
+            // MQA replication the k/v projections stay FULL (every rank
+            // computes the one kv head).
             for (suffix, out_dim) in [
                 ("self_attn.q_proj.weight", dims.n_heads * dims.head_dim),
                 ("self_attn.k_proj.weight", dims.n_kv_heads * dims.head_dim),
@@ -770,9 +833,15 @@ impl ShardedWeights {
                         full.len()
                     ));
                 }
+                let replicated_kv = dims.kv_replicated
+                    && (suffix == "self_attn.k_proj.weight" || suffix == "self_attn.v_proj.weight");
                 map.insert(
                     name,
-                    ProjWeight::F32(shard_rows(&full, h, shard.rank, shard.world)),
+                    ProjWeight::F32(if replicated_kv {
+                        full
+                    } else {
+                        shard_rows(&full, h, shard.rank, shard.world)
+                    }),
                 );
             }
             // row-parallel: o (over q heads) + down (over intermediate)
@@ -947,21 +1016,41 @@ fn attention_partial(
 
     let mut attn_out = vec![0.0f32; seq_len * dims.q_loc];
     let scale = config.layer_attn_scale(hd);
-    CpuAttention
-        .forward(
-            &q,
-            &k_cache,
-            &v_cache,
-            &mut attn_out,
-            1,
-            seq_len,
-            kv_len,
-            dims.heads_loc,
-            dims.kv_heads_loc,
-            hd,
-            scale,
-        )
-        .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?;
+    // Gemma-3 5:1 sliding/global interleave: SWA layers run the windowed
+    // kernel (mirroring the mono f32 path).
+    match config.layer_sliding_window(layer) {
+        Some(win) => CpuAttention
+            .forward_windowed(
+                &q,
+                &k_cache,
+                &v_cache,
+                &mut attn_out,
+                1,
+                seq_len,
+                kv_len,
+                dims.heads_loc,
+                dims.kv_heads_loc,
+                hd,
+                scale,
+                win,
+            )
+            .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+        None => CpuAttention
+            .forward(
+                &q,
+                &k_cache,
+                &v_cache,
+                &mut attn_out,
+                1,
+                seq_len,
+                kv_len,
+                dims.heads_loc,
+                dims.kv_heads_loc,
+                hd,
+                scale,
+            )
+            .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+    }
 
     let mut partial = vec![0.0f32; seq_len * h];
     need_proj(w, &format!("{p}.self_attn.o_proj.weight"))?
@@ -1039,6 +1128,14 @@ fn embed_hidden(
         let owner = tok as usize / dims.vocab_loc;
         let base = owner * seq_len * h + t * h;
         hidden[t * h..(t + 1) * h].copy_from_slice(&gather_buf[base..base + h]);
+    }
+    // Gemma embedding scale (mono applies sqrt(hidden) right after the
+    // lookup — same op, same place).
+    if config.embedding_scale {
+        let scale = (h as f32).sqrt();
+        for v in &mut hidden {
+            *v *= scale;
+        }
     }
     Ok(hidden)
 }
@@ -1264,6 +1361,12 @@ pub fn forward_tp_reference<W: TpWeights>(
     for (t, &tok) in token_ids.iter().enumerate() {
         let src = full_embed.row_f32(tok as usize, h);
         hidden[t * h..(t + 1) * h].copy_from_slice(&src);
+    }
+    if config.embedding_scale {
+        let scale = (h as f32).sqrt();
+        for v in &mut hidden {
+            *v *= scale;
+        }
     }
     let positions: Vec<u32> = (sessions[0].position..sessions[0].position + seq_len)
         .map(|p| p as u32)
@@ -2006,5 +2109,91 @@ mod tests {
             max_abs < 1e-3,
             "quantized TP=2 vs TP=1 (same path) exceeded the sum-order class: {max_abs}"
         );
+    }
+
+    /// The GEMMA-3 family (round 25): offset-RMSNorm (stored as 1+w),
+    /// embedding scale, 5:1 sliding/global interleave (windowed attention
+    /// per layer, per-layer rope theta), and MQA KV REPLICATION
+    /// (n_kv_heads == 1 < world: full k/v on every rank, q/o still
+    /// sharded). TP=2 bit-exact vs the order-faithful reference, with a
+    /// decode chain long enough to cross the sliding window.
+    #[test]
+    fn tp2_gemma3_quirks_mqa_replication_bit_exact() {
+        let mut config = llama_test_config(64, 4, 1, 128, 3, false);
+        config.architecture = Architecture::Gemma;
+        config.rmsnorm_offset = true;
+        config.embedding_scale = true;
+        config.sliding_window = Some(4);
+        config.sliding_window_pattern = Some(3); // 5:1-ish interleave
+        config.rope_theta_swa = Some(10000.0);
+        let full = random_full_weights(&config, 37);
+
+        let world = 2u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        assert!(dims.kv_replicated);
+        assert_eq!(dims.kv_heads_loc, 1);
+        assert_eq!(dims.kv_loc, config.num_kv_heads * config.head_dim);
+        let lcfg = local_config(&config, &dims, world);
+        assert_eq!(lcfg.num_kv_heads, 1);
+        let shards: Vec<ShardedWeights> = (0..world)
+            .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut dist_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
+            .collect();
+        let max_elems = world as usize * 12 * config.hidden_size;
+        let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
+
+        let token_steps: Vec<Vec<u32>> = vec![
+            (0..5).map(|i| 3 + i * 11 % 30).collect(),
+            vec![9],
+            vec![17],
+            vec![4],
+            vec![28],
+            vec![11],
+        ];
+        for (step, tokens) in token_steps.iter().enumerate() {
+            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
+                .unwrap();
+            let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
+            std::thread::scope(|s| {
+                for (((w, sess), ar), out) in shards
+                    .iter()
+                    .zip(dist_sessions.iter_mut())
+                    .zip(bridges.iter())
+                    .zip(dist.iter_mut())
+                {
+                    let tokens = tokens.clone();
+                    let config = &config;
+                    s.spawn(move || {
+                        *out = forward_tp(config, w, sess, ar, &tokens).unwrap();
+                    });
+                }
+            });
+            for r in 0..world as usize {
+                assert_eq!(
+                    dist[r], reference,
+                    "step {step} rank {r}: gemma TP=2 must be bit-exact vs the reference"
+                );
+            }
+        }
+
+        // validation: non-MQA sub-world replication is rejected
+        let mut mqa2 = llama_test_config(64, 4, 2, 128, 2, false);
+        mqa2.architecture = Architecture::Gemma;
+        mqa2.rmsnorm_offset = true;
+        mqa2.embedding_scale = true;
+        assert!(validate_llama_class_tp(&mqa2, 4).is_err(), "n_kv=2 < world=4 must reject");
+        // llama-class quirks stay rejected on the Llama arch
+        let mut bad = llama_test_config(64, 4, 2, 128, 2, false);
+        bad.rmsnorm_offset = true;
+        assert!(validate_llama_class_tp(&bad, 2).is_err());
+        bad.rmsnorm_offset = false;
+        bad.sliding_window = Some(64);
+        assert!(validate_llama_class_tp(&bad, 2).is_err());
     }
 }
