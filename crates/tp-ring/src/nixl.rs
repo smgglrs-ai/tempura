@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 
 use nixl_sys::{
-    Agent, MemoryRegion, MemType, NixlDescriptor, NotificationMap, OptArgs, RegistrationHandle,
+    Agent, MemType, MemoryRegion, NixlDescriptor, NotificationMap, OptArgs, RegistrationHandle,
     XferDescList, XferOp, XferRequest, XferStatus,
 };
 
@@ -83,6 +83,9 @@ pub struct NixlWire {
     succ: Remote,
     pred: Remote,
     data_reqs: VecDeque<XferRequest>,
+    /// Parallel to `data_reqs`: the tag of each in-flight data write (the
+    /// prof timeline keys completion events to tags).
+    data_tags: VecDeque<u64>,
     notifs: NotificationMap,
     arrivals: VecDeque<u64>,
 }
@@ -146,10 +149,14 @@ impl NixlWire {
             stage_addr: stage.addr(),
             ack_addr: ack_word.addr(),
         };
-        let entries = bootstrap::client(coord, &mine)
-            .map_err(|e| RingError(format!("bootstrap: {e}")))?;
+        let entries =
+            bootstrap::client(coord, &mine).map_err(|e| RingError(format!("bootstrap: {e}")))?;
         if entries.len() != cfg.world as usize {
-            return Err(RingError(format!("bootstrap returned {} entries for world {}", entries.len(), cfg.world)));
+            return Err(RingError(format!(
+                "bootstrap returned {} entries for world {}",
+                entries.len(),
+                cfg.world
+            )));
         }
 
         let load = |e: &RankEntry| -> Result<Remote, RingError> {
@@ -173,7 +180,11 @@ impl NixlWire {
         let succ_e = find(successor(cfg.rank, cfg.world))?;
         let pred_e = find(predecessor(cfg.rank, cfg.world))?;
         let succ = load(succ_e)?;
-        let pred = if pred_e.rank == succ_e.rank { succ.clone() } else { load(pred_e)? };
+        let pred = if pred_e.rank == succ_e.rank {
+            succ.clone()
+        } else {
+            load(pred_e)?
+        };
 
         Ok(NixlWire {
             agent,
@@ -190,13 +201,15 @@ impl NixlWire {
             succ,
             pred,
             data_reqs: VecDeque::new(),
+            data_tags: VecDeque::new(),
             notifs: NotificationMap::new().map_err(|e| RingError(format!("notif map: {e:?}")))?,
             arrivals: VecDeque::new(),
         })
     }
 
     fn dlist(addr: u64, len: usize) -> Result<XferDescList<'static>, RingError> {
-        let mut l = XferDescList::new(MemType::Dram).map_err(|e| RingError(format!("dlist: {e:?}")))?;
+        let mut l =
+            XferDescList::new(MemType::Dram).map_err(|e| RingError(format!("dlist: {e:?}")))?;
         l.add_desc(addr as usize, len, 0);
         Ok(l)
     }
@@ -219,11 +232,22 @@ impl NixlWire {
     }
 }
 
-impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
+impl RingWire for NixlWire {
+    fn post_segment(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        dest: SegmentDest,
+        tag: u64,
+    ) -> Result<(), RingError> {
+        use crate::prof;
+        let _g_create = prof::time(prof::XFER_CREATE);
         let len_bytes = (ehi - elo) * 4;
         let local = Self::dlist(self.data.addr() + (elo * 4) as u64, len_bytes)?;
         let (remote_base, remote_off) = match dest {
-            SegmentDest::StageSlot(slot) => (self.succ.stage_addr, (slot * self.slot_elems * 4) as u64),
+            SegmentDest::StageSlot(slot) => {
+                (self.succ.stage_addr, (slot * self.slot_elems * 4) as u64)
+            }
             SegmentDest::DataAt(e) => (self.succ.data_addr, (e * 4) as u64),
         };
         let remote = Self::dlist(remote_base + remote_off, len_bytes)?;
@@ -240,10 +264,15 @@ impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usiz
             .agent
             .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
             .map_err(|e| RingError(format!("rank {}: create xfer: {e:?}", self.rank)))?;
+        drop(_g_create);
+        let _g_post = prof::time(prof::XFER_POST);
         self.agent
             .post_xfer_req(&req, None)
             .map_err(|e| RingError(format!("rank {}: post xfer: {e:?}", self.rank)))?;
+        drop(_g_post);
+        prof::tag_posted(tag);
         self.data_reqs.push_back(req);
+        self.data_tags.push_back(tag);
         Ok(())
     }
 
@@ -273,6 +302,7 @@ impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usiz
                 continue;
             }
             self.ack_pool.v[slot] = value;
+            let _g = crate::prof::time(crate::prof::ACK_POST);
             let local = Self::dlist(self.ack_pool.addr() + (slot * 8) as u64, 8)?;
             let remote = Self::dlist(self.pred.ack_addr, 8)?;
             let req = self
@@ -296,15 +326,19 @@ impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usiz
     }
 
     fn poll_completion(&mut self) -> Result<bool, RingError> {
+        use crate::prof;
         let mut drained = false;
         let mut i = 0;
         while i < self.data_reqs.len() {
+            let _g = prof::time(prof::XFER_STATUS);
             let st = self
                 .agent
                 .get_xfer_status(&self.data_reqs[i])
                 .map_err(|e| RingError(format!("xfer status: {e:?}")))?;
+            drop(_g);
             if st == XferStatus::Success {
                 self.data_reqs.remove(i);
+                prof::tag_completed(self.data_tags.remove(i).unwrap_or(u64::MAX));
                 drained = true;
             } else {
                 i += 1;
@@ -318,21 +352,30 @@ impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usiz
     }
 
     fn poll_arrival(&mut self) -> Result<Option<u64>, RingError> {
+        use crate::prof;
         if self.arrivals.is_empty() {
             // Fill the C map, then DRAIN+clear it — re-reading without
             // draining would re-deliver old notifications forever.
-            self.agent
-                .get_notifications(&mut self.notifs, None)
-                .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            {
+                let _g = prof::time(prof::GET_NOTIFS);
+                self.agent
+                    .get_notifications(&mut self.notifs, None)
+                    .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            }
+            let _g = prof::time(prof::TAKE_NOTIFS);
             let drained = self
                 .notifs
                 .take_notifs()
                 .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+            drop(_g);
             for (_agent, msgs) in drained {
                 for m in msgs {
                     if let Some(t) = m.strip_prefix("R#") {
                         match t.parse::<u64>() {
-                            Ok(t) => self.arrivals.push_back(t),
+                            Ok(t) => {
+                                prof::tag_notif_seen(t);
+                                self.arrivals.push_back(t);
+                            }
                             Err(_) => {
                                 return Err(RingError(format!(
                                     "rank {}: malformed tag notification {:?}",
@@ -349,7 +392,13 @@ impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usiz
         Ok(self.arrivals.pop_front())
     }
 
-    fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError> {
+    fn reduce_stage_into_data(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        slot: usize,
+    ) -> Result<(), RingError> {
+        let _g = crate::prof::time(crate::prof::REDUCE_FOLD);
         let len = ehi - elo;
         let base = slot * self.slot_elems;
         for k in 0..len {
@@ -370,6 +419,7 @@ impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usiz
     }
 
     fn copy_in(&mut self, src: &[f32]) -> Result<(), RingError> {
+        let _g = crate::prof::time(crate::prof::COPY_IN);
         // Prefix semantics: the wire is registered at the MAX shape; a
         // given collective may run at a smaller per-call elems.
         if src.len() > self.data.v.len() {
@@ -384,6 +434,7 @@ impl RingWire for NixlWire {    fn post_segment(&mut self, elo: usize, ehi: usiz
     }
 
     fn copy_out(&self, dst: &mut [f32]) -> Result<(), RingError> {
+        let _g = crate::prof::time(crate::prof::COPY_OUT);
         if self.data.v.len() < dst.len() {
             return Err(RingError(format!(
                 "copy_out: {} elems out of a {}-elem wire",

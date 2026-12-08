@@ -42,7 +42,13 @@ pub trait RingWire {
     /// Post a write of local `data[elo..ehi)` to the successor, tagged with
     /// the global segment sequence number `tag` (notification at the
     /// receiver).
-    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError>;
+    fn post_segment(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        dest: SegmentDest,
+        tag: u64,
+    ) -> Result<(), RingError>;
     /// Post (or refresh) the reverse ack write carrying the latest consumed
     /// count to the predecessor. Called every loop iteration; transports
     /// should no-op when the value is unchanged or the ack pool is briefly
@@ -59,7 +65,12 @@ pub trait RingWire {
     fn poll_arrival(&mut self) -> Result<Option<u64>, RingError>;
     /// Fold stage `slot` into `data[elo..ehi)` (reduce-scatter arrival).
     /// Same element count as the segment that landed there.
-    fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError>;
+    fn reduce_stage_into_data(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        slot: usize,
+    ) -> Result<(), RingError>;
     /// Fill my data buffer with `f(rank, idx)`.
     fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError>;
     /// Copy of my data buffer.
@@ -124,7 +135,11 @@ pub fn run_allreduce(
 ) -> Result<RingStats, RingError> {
     cfg.validate();
     if cfg.world == 1 {
-        return Ok(RingStats { segments_sent: 0, segments_recv: 0, spins: 0 });
+        return Ok(RingStats {
+            segments_sent: 0,
+            segments_recv: 0,
+            spins: 0,
+        });
     }
     let my = send_schedule(cfg);
     let mut rcfg = cfg.clone();
@@ -161,6 +176,7 @@ pub fn run_allreduce(
     let mut spins = 0u64;
     let mut last_progress = std::time::Instant::now();
     let mut last_state = (next_send, next_recv);
+    let _g_wall = crate::prof::time(crate::prof::COLLECTIVE_WALL);
 
     loop {
         if next_send >= send_total && next_recv >= recv_total {
@@ -202,6 +218,7 @@ pub fn run_allreduce(
                     }
                 }
                 recv_seg_done[seg.step as usize] += 1;
+                crate::prof::tag_consumed(expected);
                 next_recv += 1;
                 continue;
             }
@@ -235,17 +252,14 @@ pub fn run_allreduce(
         // second, req-object cap last.
         while next_send < send_total {
             let seg = my[next_send];
-            let dep_ok = seg.step == 0
-                || recv_seg_done[(seg.step - 1) as usize] > seg.seg_idx;
+            let dep_ok = seg.step == 0 || recv_seg_done[(seg.step - 1) as usize] > seg.seg_idx;
             if !dep_ok {
                 break;
             }
             let tag = ctx.out_base + next_send as u64;
             if seg.phase == crate::schedule::Phase::ReduceScatter {
                 let rs_idx = ctx.rs_base + my_rs[next_send];
-                if rs_idx >= cfg.slots as u64
-                    && w.ack_value() < rs_idx + 1 - cfg.slots as u64
-                {
+                if rs_idx >= cfg.slots as u64 && w.ack_value() < rs_idx + 1 - cfg.slots as u64 {
                     // ack < rs_idx - slots + 1: the slot this post would
                     // reuse (rs_idx % slots, last written at rs_idx -
                     // slots) is not yet reported consumed.
@@ -287,7 +301,11 @@ pub fn run_allreduce(
     ctx.rs_base += my_rs[send_total];
     ctx.ack_base = rs_consumed;
     ctx.pending = pending;
-    Ok(RingStats { segments_sent: send_total, segments_recv: recv_total, spins })
+    Ok(RingStats {
+        segments_sent: send_total,
+        segments_recv: recv_total,
+        spins,
+    })
 }
 
 #[cfg(test)]
@@ -297,7 +315,13 @@ mod tests {
     #[test]
     fn world_one_is_identity_no_wire_calls() {
         // Exercises the early return without a wire: 0 steps, no posts.
-        let cfg = RingConfig { rank: 0, world: 1, elems: 4, seg_elems: 2, slots: 2 };
+        let cfg = RingConfig {
+            rank: 0,
+            world: 1,
+            elems: 4,
+            seg_elems: 2,
+            slots: 2,
+        };
         let mut ctx = RingCtx::default();
         let mut w = crate::mem::MemWorld::new(1, 4, 2, 2).wire(0);
         let stats = run_allreduce(&mut w, &cfg, &mut ctx).unwrap();
@@ -324,13 +348,7 @@ mod tests {
                 let inputs: Vec<Vec<f32>> = (0..world_us)
                     .map(|r| {
                         (0..elems)
-                            .map(|i| {
-                                crate::schedule::prng_f32(
-                                    iter as u64 * 1000 + 1,
-                                    r as u32,
-                                    i,
-                                )
-                            })
+                            .map(|i| crate::schedule::prng_f32(iter as u64 * 1000 + 1, r as u32, i))
                             .collect()
                     })
                     .collect();
@@ -341,15 +359,18 @@ mod tests {
                 // Ranks must run CONCURRENTLY: rank r's arrivals come from
                 // its peers' sends (the in-process transport has no
                 // background progress).
-                let wire_refs: Vec<&mut crate::mem::MemWire> =
-                    wires.iter_mut().collect();
+                let wire_refs: Vec<&mut crate::mem::MemWire> = wires.iter_mut().collect();
                 let ctx_refs: Vec<&mut RingCtx> = ctxs.iter_mut().collect();
                 std::thread::scope(|s| {
                     for (r, (w, c)) in wire_refs.into_iter().zip(ctx_refs).enumerate() {
-                        let cfg = RingConfig { rank: r as u32, world, elems, seg_elems: 7, slots: 4 };
-                        s.spawn(move || {
-                            run_allreduce(w, &cfg, c).unwrap()
-                        });
+                        let cfg = RingConfig {
+                            rank: r as u32,
+                            world,
+                            elems,
+                            seg_elems: 7,
+                            slots: 4,
+                        };
+                        s.spawn(move || run_allreduce(w, &cfg, c).unwrap());
                     }
                 });
                 for r in 0..world_us {

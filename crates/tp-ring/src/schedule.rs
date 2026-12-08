@@ -22,11 +22,24 @@ pub struct RingConfig {
 impl RingConfig {
     pub fn validate(&self) {
         assert!(self.world >= 1, "world must be >= 1");
-        assert!(self.rank < self.world, "rank {} out of world {}", self.rank, self.world);
+        assert!(
+            self.rank < self.world,
+            "rank {} out of world {}",
+            self.rank,
+            self.world
+        );
         assert!(self.seg_elems >= 1, "seg_elems must be >= 1");
-        assert!(self.slots >= 2, "slots must be >= 2 (slot-reuse safety window)");
+        assert!(
+            self.slots >= 2,
+            "slots must be >= 2 (slot-reuse safety window)"
+        );
         if self.world > 1 {
-            assert!(self.elems >= self.world as usize, "elems {} < world {} leaves empty chunks", self.elems, self.world);
+            assert!(
+                self.elems >= self.world as usize,
+                "elems {} < world {} leaves empty chunks",
+                self.elems,
+                self.world
+            );
         }
     }
 }
@@ -122,7 +135,14 @@ pub fn send_schedule(cfg: &RingConfig) -> Vec<Seg> {
         return out;
     }
     let steps = total_steps(cfg.world);
-    let zero = Seg { step: 0, phase: Phase::ReduceScatter, chunk: 0, seg_idx: 0, elo: 0, ehi: 0 };
+    let zero = Seg {
+        step: 0,
+        phase: Phase::ReduceScatter,
+        chunk: 0,
+        seg_idx: 0,
+        elo: 0,
+        ehi: 0,
+    };
     let mut total = 0usize;
     for step in 0..steps {
         let chunk = send_chunk(cfg.rank, step, cfg.world);
@@ -139,7 +159,14 @@ pub fn send_schedule(cfg: &RingConfig) -> Vec<Seg> {
         let mut slo = lo;
         while slo < hi {
             let shi = (slo + cfg.seg_elems).min(hi);
-            out[i] = Seg { step, phase, chunk, seg_idx, elo: slo, ehi: shi };
+            out[i] = Seg {
+                step,
+                phase,
+                chunk,
+                seg_idx,
+                elo: slo,
+                ehi: shi,
+            };
             i += 1;
             seg_idx += 1;
             slo = shi;
@@ -160,7 +187,8 @@ pub fn splitmix64(state: &mut u64) -> u64 {
 }
 
 pub fn prng_f32(seed: u64, rank: u32, idx: usize) -> f32 {
-    let mut s = seed ^ (rank as u64).wrapping_mul(0x100000001B3) ^ (idx as u64).wrapping_mul(0xDEADBEEF);
+    let mut s =
+        seed ^ (rank as u64).wrapping_mul(0x100000001B3) ^ (idx as u64).wrapping_mul(0xDEADBEEF);
     f32::from_bits((127u32 << 23) | (splitmix64(&mut s) & 0x7F_FFFF) as u32)
 }
 

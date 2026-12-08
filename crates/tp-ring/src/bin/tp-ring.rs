@@ -122,7 +122,8 @@ fn main() {
     let mut ctx = RingCtx::default();
 
     if mode == "gate" {
-        wire.fill_input(&|r, i| prng_f32(args.seed, r, i)).expect("fill");
+        wire.fill_input(&|r, i| prng_f32(args.seed, r, i))
+            .expect("fill");
         let inputs: Vec<Vec<f32>> = (0..args.world)
             .map(|r| (0..args.elems).map(|i| prng_f32(args.seed, r, i)).collect())
             .collect();
@@ -152,7 +153,11 @@ fn main() {
         } else {
             eprintln!(
                 "RING_RANK_FAIL rank={} world={} mismatches={}/{} first={:?}",
-                args.rank, args.world, mismatches, exp.len(), first
+                args.rank,
+                args.world,
+                mismatches,
+                exp.len(),
+                first
             );
             std::process::exit(1);
         }
@@ -183,5 +188,6 @@ fn main() {
         // The peer may still be waiting on our final notifications —
         // flush before exit (see NixlWire::flush_grace_inner).
         wire.flush_grace_inner(2000);
+        tp_ring::prof::dump(&format!("rank{}", args.rank));
     }
 }

@@ -82,7 +82,17 @@ fn decode_client(buf: &[u8]) -> RankEntry {
     let data_addr = get_u64(buf, &mut o);
     let stage_addr = get_u64(buf, &mut o);
     let ack_addr = get_u64(buf, &mut o);
-    RankEntry { rank, world, elems, seg_elems, slots, md, data_addr, stage_addr, ack_addr }
+    RankEntry {
+        rank,
+        world,
+        elems,
+        seg_elems,
+        slots,
+        md,
+        data_addr,
+        stage_addr,
+        ack_addr,
+    }
 }
 
 /// Run the coordinator (blocking). Accepts `n` client connections, then
@@ -99,17 +109,46 @@ pub fn coordinator(n: usize, port: u16) -> std::io::Result<()> {
         let body = read_exact_or(&mut stream, len)?;
         let e = decode_client(&body);
         if let Some(first) = entries.first() {
-            if e.world != first.world || e.elems != first.elems || e.seg_elems != first.seg_elems || e.slots != first.slots {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("rank {} shape mismatch: ({},{},{},{}) vs ({},{},{},{})", e.rank, e.world, e.elems, e.seg_elems, e.slots, first.world, first.elems, first.seg_elems, first.slots)));
+            if e.world != first.world
+                || e.elems != first.elems
+                || e.seg_elems != first.seg_elems
+                || e.slots != first.slots
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "rank {} shape mismatch: ({},{},{},{}) vs ({},{},{},{})",
+                        e.rank,
+                        e.world,
+                        e.elems,
+                        e.seg_elems,
+                        e.slots,
+                        first.world,
+                        first.elems,
+                        first.seg_elems,
+                        first.slots
+                    ),
+                ));
             }
         }
         if entries.iter().any(|x| x.rank == e.rank) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("duplicate rank {}", e.rank)));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("duplicate rank {}", e.rank),
+            ));
         }
         if e.rank >= e.world {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("rank {} out of world {}", e.rank, e.world)));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("rank {} out of world {}", e.rank, e.world),
+            ));
         }
-        eprintln!("coord: rank {}/{} joined (md {} bytes)", e.rank + 1, e.world, e.md.len());
+        eprintln!(
+            "coord: rank {}/{} joined (md {} bytes)",
+            e.rank + 1,
+            e.world,
+            e.md.len()
+        );
         entries.push(e);
         streams.push(stream);
     }

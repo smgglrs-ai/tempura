@@ -260,6 +260,7 @@ fn main() {
             // Flush the sender worker so the peer's final notifications
             // are delivered (the round-22 lesson).
             ar.flush_grace(2000);
+            tp_ring::prof::dump(&format!("rank{}", a.rank));
         }
         "mono" => {
             let mut model =

@@ -13,7 +13,13 @@ use tp_ring::schedule::{
 };
 
 fn cfg_for(world: u32, elems: usize, seg_elems: usize, slots: usize) -> RingConfig {
-    RingConfig { rank: 0, world, elems, seg_elems, slots }
+    RingConfig {
+        rank: 0,
+        world,
+        elems,
+        seg_elems,
+        slots,
+    }
 }
 
 // -- schedule ----------------------------------------------------------------
@@ -25,14 +31,26 @@ fn chunks_partition_the_buffer() {
             let mut covered = vec![false; elems];
             for c in 0..world {
                 let (lo, hi) = chunk_range(elems, c, world);
-                assert!(lo < hi || (world as usize > elems), "empty chunk {} world {} elems {}", c, world, elems);
+                assert!(
+                    lo < hi || (world as usize > elems),
+                    "empty chunk {} world {} elems {}",
+                    c,
+                    world,
+                    elems
+                );
                 for x in covered.iter_mut().take(hi).skip(lo) {
                     assert!(!*x, "overlapping chunk");
                     *x = true;
                 }
             }
             assert!(covered.iter().all(|&x| x), "gap in chunk cover");
-            assert_eq!(max_chunk_elems(elems, world), (0..world).map(|c| chunk_range(elems, c, world).1 - chunk_range(elems, c, world).0).max().unwrap());
+            assert_eq!(
+                max_chunk_elems(elems, world),
+                (0..world)
+                    .map(|c| chunk_range(elems, c, world).1 - chunk_range(elems, c, world).0)
+                    .max()
+                    .unwrap()
+            );
         }
     }
 }
@@ -49,7 +67,9 @@ fn send_chunk_identity_holds() {
                     send_chunk(r, t + 1, world),
                     send_chunk(p, t, world),
                     "world {} r {} t {}",
-                    world, r, t
+                    world,
+                    r,
+                    t
                 );
             }
         }
@@ -62,7 +82,13 @@ fn schedule_partitions_and_covers() {
         for &elems in &[16usize, 35, 128] {
             for &seg in &[1usize, 3, 100] {
                 for r in 0..world {
-                    let cfg = RingConfig { rank: r, world, elems, seg_elems: seg, slots: 4 };
+                    let cfg = RingConfig {
+                        rank: r,
+                        world,
+                        elems,
+                        seg_elems: seg,
+                        slots: 4,
+                    };
                     let sched = send_schedule(&cfg);
                     // every step's segments partition that step's chunk
                     let mut t = u32::MAX;
@@ -78,7 +104,13 @@ fn schedule_partitions_and_covers() {
                             assert_eq!(a, hi, "gap inside step {} chunk {}", step, chunk);
                             hi = b;
                         }
-                        assert_eq!((lo, hi), chunk_range(elems, chunk, world), "step {} chunk {} span", step, chunk);
+                        assert_eq!(
+                            (lo, hi),
+                            chunk_range(elems, chunk, world),
+                            "step {} chunk {} span",
+                            step,
+                            chunk
+                        );
                         acc.clear();
                     };
                     for s in &sched {
@@ -106,7 +138,10 @@ fn max_seg_matches_schedule() {
     let cfg = cfg_for(3, 35, 8, 4);
     let m = max_seg_elems(&cfg);
     for r in 0..3 {
-        let c = RingConfig { rank: r, ..cfg.clone() };
+        let c = RingConfig {
+            rank: r,
+            ..cfg.clone()
+        };
         assert!(send_schedule(&c).iter().all(|s| s.ehi - s.elo <= m));
     }
     assert!(m <= 8);
@@ -149,7 +184,10 @@ fn reference_is_order_faithful_rotation_sum() {
                         out[r as usize][k].to_bits(),
                         acc.to_bits(),
                         "world {} rank {} chunk {} elem {}: reference is not the rotation sum",
-                        world, r, c, k
+                        world,
+                        r,
+                        c,
+                        k
                     );
                 }
             }
@@ -179,8 +217,14 @@ fn reference_vs_naive_is_tolerance_class_not_bit_exact() {
         }
     }
     eprintln!("reference-vs-naive max |diff| = {max_abs:e}");
-    assert!(max_abs < 1e-4, "reference drifted from naive beyond tolerance class");
-    assert!(any_bit_diff, "inputs too coarse to distinguish summation orders — widen the prng");
+    assert!(
+        max_abs < 1e-4,
+        "reference drifted from naive beyond tolerance class"
+    );
+    assert!(
+        any_bit_diff,
+        "inputs too coarse to distinguish summation orders — widen the prng"
+    );
 }
 
 // -- driver over the in-process transport ---------------------------------------
@@ -196,7 +240,13 @@ fn run_mem_case(world: u32, elems: usize, seg_elems: usize, slots: usize, seed: 
     let mut handles = Vec::new();
     for r in 0..world {
         let mut wire = world_obj.wire(r);
-        let cfg = RingConfig { rank: r, world, elems, seg_elems, slots };
+        let cfg = RingConfig {
+            rank: r,
+            world,
+            elems,
+            seg_elems,
+            slots,
+        };
         let exp = expected[r as usize].clone();
         handles.push(thread::spawn(move || {
             let mut ctx = RingCtx::default();
@@ -208,7 +258,11 @@ fn run_mem_case(world: u32, elems: usize, seg_elems: usize, slots: usize, seed: 
                     got[k].to_bits(),
                     exp[k].to_bits(),
                     "world {} rank {} elem {} (cfg seg {} slots {})",
-                    world, r, k, seg_elems, slots
+                    world,
+                    r,
+                    k,
+                    seg_elems,
+                    slots
                 );
             }
         }));
@@ -245,7 +299,13 @@ fn mem_ring_survives_out_of_order_and_future_arrivals() {
         hold: Option<u64>,
     }
     impl tp_ring::driver::RingWire for ReorderWire {
-        fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
+        fn post_segment(
+            &mut self,
+            elo: usize,
+            ehi: usize,
+            dest: SegmentDest,
+            tag: u64,
+        ) -> Result<(), RingError> {
             self.inner.post_segment(elo, ehi, dest, tag)
         }
         fn post_ack(&mut self, value: u64) -> Result<(), RingError> {
@@ -275,7 +335,12 @@ fn mem_ring_survives_out_of_order_and_future_arrivals() {
                 None => Ok(None),
             }
         }
-        fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError> {
+        fn reduce_stage_into_data(
+            &mut self,
+            elo: usize,
+            ehi: usize,
+            slot: usize,
+        ) -> Result<(), RingError> {
             self.inner.reduce_stage_into_data(elo, ehi, slot)
         }
         fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError> {
@@ -297,12 +362,22 @@ fn mem_ring_survives_out_of_order_and_future_arrivals() {
     let world_obj = MemWorld::new(world as usize, elems, slot_elems, slots);
     let mut handles = Vec::new();
     for r in 0..world {
-        let mut wire = ReorderWire { inner: world_obj.wire(r), hold: None };
-        let cfg = RingConfig { rank: r, world, elems, seg_elems: seg, slots };
+        let mut wire = ReorderWire {
+            inner: world_obj.wire(r),
+            hold: None,
+        };
+        let cfg = RingConfig {
+            rank: r,
+            world,
+            elems,
+            seg_elems: seg,
+            slots,
+        };
         handles.push(thread::spawn(move || {
             let mut ctx = RingCtx::default();
             for it in 0..3u64 {
-                wire.fill_input(&|rr, i| prng_f32(0x0D0D00 + it, rr, i)).unwrap();
+                wire.fill_input(&|rr, i| prng_f32(0x0D0D00 + it, rr, i))
+                    .unwrap();
                 run_allreduce(&mut wire, &cfg, &mut ctx).unwrap();
             }
             let inputs: Vec<Vec<f32>> = (0..world)
@@ -311,7 +386,13 @@ fn mem_ring_survives_out_of_order_and_future_arrivals() {
             let exp = ring_reference(&inputs)[r as usize].clone();
             let got = wire.snapshot_data().unwrap();
             for k in 0..exp.len() {
-                assert_eq!(got[k].to_bits(), exp[k].to_bits(), "reordered rank {} elem {}", r, k);
+                assert_eq!(
+                    got[k].to_bits(),
+                    exp[k].to_bits(),
+                    "reordered rank {} elem {}",
+                    r,
+                    k
+                );
             }
         }));
     }
@@ -331,11 +412,18 @@ fn mem_ring_survives_sequential_collectives_on_one_wire() {
     let mut handles = Vec::new();
     for r in 0..world {
         let mut wire = world_obj.wire(r);
-        let cfg = RingConfig { rank: r, world, elems, seg_elems: seg, slots };
+        let cfg = RingConfig {
+            rank: r,
+            world,
+            elems,
+            seg_elems: seg,
+            slots,
+        };
         handles.push(thread::spawn(move || {
             let mut ctx = RingCtx::default();
             for it in 0..5u64 {
-                wire.fill_input(&|rr, i| prng_f32(0xEE00 + it, rr, i)).unwrap();
+                wire.fill_input(&|rr, i| prng_f32(0xEE00 + it, rr, i))
+                    .unwrap();
                 run_allreduce(&mut wire, &cfg, &mut ctx).unwrap();
             }
             // verify the LAST collective against a fresh reference
@@ -345,7 +433,14 @@ fn mem_ring_survives_sequential_collectives_on_one_wire() {
             let exp = ring_reference(&inputs)[r as usize].clone();
             let got = wire.snapshot_data().unwrap();
             for k in 0..exp.len() {
-                assert_eq!(got[k].to_bits(), exp[k].to_bits(), "sequential collective {} rank {} elem {}", 5, r, k);
+                assert_eq!(
+                    got[k].to_bits(),
+                    exp[k].to_bits(),
+                    "sequential collective {} rank {} elem {}",
+                    5,
+                    r,
+                    k
+                );
             }
         }));
     }

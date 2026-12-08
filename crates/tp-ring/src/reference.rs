@@ -35,7 +35,11 @@ pub fn ring_reference(inputs: &[Vec<f32>]) -> Vec<Vec<f32>> {
             let recv_chunk = send_chunk(p as u32, step, n as u32) as usize;
             let (lo, hi) = chunk_range(m, recv_chunk as u32, n as u32);
             let incoming = &sends[p];
-            assert_eq!((incoming.0, incoming.1), (lo, hi), "send/recv chunk misalignment");
+            assert_eq!(
+                (incoming.0, incoming.1),
+                (lo, hi),
+                "send/recv chunk misalignment"
+            );
             match phase_at(step, n as u32) {
                 crate::schedule::Phase::ReduceScatter => {
                     for k in lo..hi {
