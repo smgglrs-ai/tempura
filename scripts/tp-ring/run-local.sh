@@ -46,6 +46,21 @@ for ((r = 0; r < N; r++)); do
     pids+=($!)
 done
 
+# Fail-closed wait: a rank that died at birth must FAIL the gate, not hang
+# it (the coord would wait for its connection forever).
+deadline=$((SECONDS + ${ROUND_TIMEOUT:-180}))
+while (( SECONDS < deadline )); do
+    alive=0
+    for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive=$((alive + 1)); done
+    (( alive == 0 )) && break
+    sleep 2
+done
+if (( alive > 0 )); then
+    echo "TP-RING-LOCAL TIMEOUT after $((SECONDS))s — rank logs follow"
+    for ((r = 0; r < N; r++)); do echo "--- rank $r:"; cat "$WORK/rank-$r.log"; done
+    exit 1
+fi
+
 fail=0
 for ((r = 0; r < N; r++)); do
     if ! wait "${pids[$((r + 1))]}"; then

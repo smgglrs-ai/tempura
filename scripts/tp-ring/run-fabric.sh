@@ -39,6 +39,27 @@ pids=()
 cleanup() { for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
 
+# Wait for background pids with a deadline; kills them (and the coord) and
+# returns nonzero on timeout — a rank that died at birth must FAIL the
+# round, not hang it.
+wait_pids() {
+    local timeout_s=$1; shift
+    local -a rpids=("$@")
+    local deadline=$((SECONDS + timeout_s))
+    while (( SECONDS < deadline )); do
+        local alive=0
+        for p in "${rpids[@]}"; do
+            kill -0 "$p" 2>/dev/null && alive=$((alive + 1))
+        done
+        (( alive == 0 )) && return 0
+        sleep 2
+    done
+    echo "ROUND TIMEOUT after ${timeout}s — killing ranks + coord (rank logs follow)"
+    for p in "${rpids[@]:-}"; do kill "$p" 2>/dev/null || true; done
+    for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done
+    return 1
+}
+
 # one collective round: world N, rank descriptions "rank:where"
 #   where = local | peer
 run_round() {
@@ -58,15 +79,19 @@ run_round() {
             (export $ENVV UCX_NET_DEVICES=$MY_IF; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!)
         else
-            ssh "$PEER" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PEER_IF && exec $BIN/target/debug/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
+            ssh "$PEER" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PEER_IF && exec $ROOT/target/debug/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!)
         fi
     done
-    # WAIT for the rank processes (coord exits by itself after the
-    # broadcast; the ranks carry the verdicts).
-    for p in "${rpids[@]}"; do
-        wait "$p" || true
-    done
+    # WAIT for the rank processes with a deadline (coord exits by itself
+    # after the broadcast; the ranks carry the verdicts).
+    if ! wait_pids "${ROUND_TIMEOUT:-180}" "${rpids[@]}"; then
+        for d in "${descs[@]}"; do
+            local rank=${d%%:*}
+            echo "--- rank $rank log:"; cat "$WORK/rank-$rank.log"
+        done
+        return 1
+    fi
     local n_ok=0
     for d in "${descs[@]}"; do
         local rank=${d%%:*}
