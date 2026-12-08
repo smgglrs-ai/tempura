@@ -335,14 +335,14 @@ mod tests {
                 // Ranks must run CONCURRENTLY: rank r's arrivals come from
                 // its peers' sends (the in-process transport has no
                 // background progress).
-                let mut wire_refs: Vec<&mut crate::mem::MemWire> =
+                let wire_refs: Vec<&mut crate::mem::MemWire> =
                     wires.iter_mut().collect();
-                let mut ctx_refs: Vec<&mut RingCtx> = ctxs.iter_mut().collect();
+                let ctx_refs: Vec<&mut RingCtx> = ctxs.iter_mut().collect();
                 std::thread::scope(|s| {
                     for r in 0..world_us {
                         let cfg = RingConfig { rank: r as u32, world, elems, seg_elems: 7, slots: 4 };
-                        let w = wire_refs[r];
-                        let c = ctx_refs[r];
+                        let w = &mut *wire_refs[r];
+                        let c = &mut *ctx_refs[r];
                         s.spawn(move || {
                             run_allreduce(w, &cfg, c).unwrap()
                         });
