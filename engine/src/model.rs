@@ -15267,6 +15267,94 @@ mod tests {
         );
     }
 
+    /// The QSA prefill device arm (stage 4 round 2): the m>1 attention
+    /// loop (pool scores -> exact top-k -> split gather attention ->
+    /// sigmoid gate) on the device against the host loop on the same
+    /// weights, plus the session-pool carry (a decode after the device
+    /// prefill must match the reference).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_qsa_prefill_gpu_matches_host() {
+        let cfg = qwen4_tiny_config();
+        let prompt: Vec<u32> = (0..16).collect();
+
+        let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+        wrapper.load_quantized(qwen4_random_weights(&cfg, 11));
+        assert!(wrapper.gpu_model.is_some(), "GPU model upload failed");
+        let mut s_on = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits_on = wrapper.forward(&mut s_on, &prompt);
+        let calls = wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .q4_qsa_prefill_calls();
+        eprintln!("[q4-qsa-pf-test] device arm layers: {calls}");
+        assert!(
+            calls >= 1,
+            "QSA prefill device arm never ran (eligible tiny config)"
+        );
+
+        wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .set_q4_qsa_prefill_off(true);
+        let mut s_off = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let logits_off = wrapper.forward(&mut s_off, &prompt);
+        let calls_off = wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .q4_qsa_prefill_calls();
+        assert_eq!(calls_off, calls, "the bisected arm still ran");
+
+        let max_diff = logits_on
+            .iter()
+            .zip(logits_off.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-qsa-pf-test] arm on-vs-off logits max diff = {max_diff:.3e}");
+        assert!(
+            max_diff <= 1e-3,
+            "QSA prefill device arm diverges from host: max diff {max_diff:.3e}"
+        );
+        assert!(logits_on.iter().all(|v| v.is_finite()));
+
+        // decode continuity after the device prefill
+        let qw_cpu = qwen4_random_weights(&cfg, 11);
+        let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+        let _ = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &prompt,
+        );
+        let cpu_next = crate::qwen4::forward_qwen4(
+            &qw_cpu,
+            &cfg,
+            cfg.qwen4.as_ref().unwrap(),
+            &mut s_cpu,
+            &[5],
+        );
+        wrapper
+            .gpu_model
+            .as_ref()
+            .unwrap()
+            .set_q4_qsa_prefill_off(false);
+        let gpu_next = wrapper.forward(&mut s_on, &[5]);
+        let max_diff = cpu_next
+            .iter()
+            .zip(gpu_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("[q4-qsa-pf-test] decode-after-prefill max diff = {max_diff:.3e}");
+        assert!(
+            max_diff <= 1e-3,
+            "decode after device QSA prefill diverges: max diff {max_diff:.3e}"
+        );
+    }
+
     /// qwen4 tiny config with MoE-blob-eligible shapes: h=256 (Q4K
     /// block multiple; also == ple.n_heads * ple.head_dim, the PLE
     /// embedding-width invariant), e_inter=1152 (NOT Q6K-divisible --

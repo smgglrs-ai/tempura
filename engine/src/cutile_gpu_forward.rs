@@ -1532,6 +1532,11 @@ pub struct CutileGpuModel {
     /// GDN prefill device-arm call counter (the engine test's
     /// actually-ran assertion).
     q4_gdn_pf_calls: std::sync::atomic::AtomicU64,
+    /// Test override that force-disables the QSA prefill device arm.
+    q4_qsa_pf_test_off: Cell<bool>,
+    /// QSA prefill device-arm call counter (layers, the engine test's
+    /// actually-ran assertion).
+    q4_qsa_pf_calls: std::sync::atomic::AtomicU64,
     /// Design capacity (elements) of each decode scratch slot, set by
     /// preallocate_scratch -- the slot-heal path reallocates at this size
     /// (a per-weight n would shrink shared slots: Gemma-4's per-layer FFN
@@ -6297,6 +6302,8 @@ impl CutileGpuModel {
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
             q4_gdn_pf_test_off: Cell::new(false),
             q4_gdn_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_qsa_pf_test_off: Cell::new(false),
+            q4_qsa_pf_calls: std::sync::atomic::AtomicU64::new(0),
             device_weights_mxfp4: HashMap::new(),
             device_weights_mxfp4_tiled: dw_mxfp4_tiled,
             mxfp4_gemm,
@@ -6795,6 +6802,8 @@ impl CutileGpuModel {
             qwen4_moe_calls: std::sync::atomic::AtomicU64::new(0),
             q4_gdn_pf_test_off: Cell::new(false),
             q4_gdn_pf_calls: std::sync::atomic::AtomicU64::new(0),
+            q4_qsa_pf_test_off: Cell::new(false),
+            q4_qsa_pf_calls: std::sync::atomic::AtomicU64::new(0),
             is_hybrid: false,
             layer_kinds: None,
             hadamard: None,
@@ -27779,6 +27788,267 @@ impl CutileGpuModel {
         tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed)
     }
 
+    /// QSA attention for PREFILL chunks (stage 4, round 2): the m>1
+    /// per-token loop (pool scores -> exact top-k selection -> split
+    /// gather attention -> sigmoid gate) on the device, reusing the
+    /// decode path's kernels per token -- every grid/launch is
+    /// m-independent, so a per-token loop over views of one [m, ...]
+    /// upload set is the whole arm. The k/v/pooled session pools are
+    /// DELTA-UPLOADED from the authoritative host state first (the
+    /// decode arm's sync discipline). Numerics class: the scores kernel
+    /// is the f32-sum-order class (a near-tie pool swap is possible,
+    /// the same class the device decode selection ships); the gather
+    /// softmax is the online-softmax class. Returns the GATED attention
+    /// output rows [m, q_dim] or None (per-layer fallback to the host
+    /// loop is safe -- the arm only writes pool mirrors, no forward
+    /// state). TEMPURA_NO_Q4_QSA_PREFILL=1 bisects.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn q4_qsa_prefill_gpu(
+        &self,
+        session: &mut InferenceSession,
+        q4state: &crate::qwen4::Qwen4State,
+        layer: usize,
+        attn_idx: usize,
+        q: &[f32],
+        q_idx: &[f32],
+        qfull: &[f32],
+        m: usize,
+        p0: usize,
+        has_q_gate: bool,
+    ) -> Option<Vec<f32>> {
+        if self.q4_qsa_pf_test_off.get()
+            || std::env::var("TEMPURA_NO_Q4_QSA_PREFILL").as_deref() == Ok("1")
+            || m == 0
+        {
+            return None;
+        }
+        let cfg = &self.config;
+        let q4x = cfg.qwen4.as_ref().unwrap();
+        let idx_dim = q4x.indexer_head_dim;
+        let kpool = q4x.kpool;
+        let top_pools = q4x.indexer_top_k / kpool;
+        let n_idx_h = q4x.indexer_n_heads;
+        let n_heads = cfg.num_attention_heads;
+        let n_kv_heads = cfg.num_kv_heads;
+        let hd = cfg.head_dim;
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv_heads * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let stream = self.matmul.stream();
+        if q.len() < m * q_dim
+            || q_idx.len() < m * n_idx_h * idx_dim
+            || (has_q_gate && qfull.len() < m * 2 * q_dim)
+        {
+            return None;
+        }
+        let mut rs_guard = self.q4_res.borrow_mut();
+        let rs = rs_guard.as_mut()?;
+        let topk = rs.qsa_topk.as_ref()?;
+        let gi = rs
+            .qsa_geom
+            .iter()
+            .position(|g| g.attn_idx == attn_idx && g.layer == layer)?;
+        let cl = rs.qsa_geom[gi].cl;
+        let n_cells_fixed = top_pools * kpool + kpool - 1;
+
+        // -- session pool delta-upload (host authoritative) ----------------
+        let host_len = p0 + m;
+        let n_complete = host_len / kpool;
+        {
+            if session.q4_qsa_dev.is_none() || session.q4_qsa_dev_stale {
+                // full sync to the PRE-chunk host state first (creates the
+                // pools), then the per-layer delta below adds this chunk
+                self.q4_sync_session_qsa(rs, session, q4state);
+            }
+            let sd = session.q4_qsa_dev.as_mut().unwrap();
+            let slot = &mut sd.slots[gi];
+            if slot.len > host_len {
+                panic!("q4_qsa_prefill_gpu: device pool ahead of host cache");
+            }
+            if slot.cap < host_len {
+                let new_cap = host_len.max(1024).next_power_of_two();
+                slot.k = Self::qsa_grow_pool(stream, &slot.k, slot.len, new_cap, kv_dim);
+                slot.v = Self::qsa_grow_pool(stream, &slot.v, slot.len, new_cap, kv_dim);
+                slot.cap = new_cap;
+            }
+            if slot.len < host_len {
+                let n = host_len - slot.len;
+                let k_rows = session.cache.k_data(cl, host_len);
+                let v_rows = session.cache.v_data(cl, host_len);
+                let off = slot.len * kv_dim;
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        slot.k.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                        k_rows[off..].as_ptr(),
+                        n * kv_dim,
+                        stream,
+                    )
+                    .expect("q4_qsa_prefill_gpu: k H2D failed");
+                    cuda_core::memcpy_htod_async::<f32>(
+                        slot.v.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                        v_rows[off..].as_ptr(),
+                        n * kv_dim,
+                        stream,
+                    )
+                    .expect("q4_qsa_prefill_gpu: v H2D failed");
+                }
+                slot.len = host_len;
+            }
+            // pooled rows (host-computed this chunk)
+            let pooled_host = &q4state.idx_pooled[attn_idx];
+            if slot.pooled_cap < n_complete || slot.pooled_cap == 0 {
+                let new_cap = n_complete.max(64).next_power_of_two();
+                slot.pooled = Self::qsa_grow_pool(
+                    stream,
+                    &slot.pooled,
+                    slot.pooled_len.min(n_complete),
+                    new_cap,
+                    idx_dim,
+                );
+                slot.pooled_cap = new_cap;
+            }
+            if slot.pooled_len < n_complete {
+                let n = n_complete - slot.pooled_len;
+                let off = slot.pooled_len * idx_dim;
+                unsafe {
+                    cuda_core::memcpy_htod_async::<f32>(
+                        slot.pooled.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                        pooled_host[off..].as_ptr(),
+                        n * idx_dim,
+                        stream,
+                    )
+                    .expect("q4_qsa_prefill_gpu: pooled H2D failed");
+                }
+                slot.pooled_len = n_complete;
+            }
+        }
+        if {
+            let sd = session.q4_qsa_dev.as_ref().unwrap();
+            sd.slots[gi].pooled_cap > tempura_kernels::qsa_topk_ptx::MAX_POOLS
+        } {
+            return None;
+        }
+
+        // -- uploads -------------------------------------------------------
+        let upl = |v: &[f32]| -> Arc<Tensor<f32>> {
+            Arc::new(
+                api::copy_host_vec_to_device(&Arc::new(v.to_vec()))
+                    .sync_on(stream)
+                    .expect("q4_qsa_prefill_gpu: upload failed"),
+            )
+        };
+        let q_dev = upl(q);
+        let qi_dev = upl(q_idx);
+        let qf_dev = if has_q_gate { Some(upl(qfull)) } else { None };
+        let mut meta_v = vec![0i32; m * 2];
+        for t in 0..m {
+            meta_v[t * 2] = ((p0 + t + 1) / kpool) as i32; // n_visible
+            meta_v[t * 2 + 1] = (p0 + t) as i32; // rank
+        }
+        let meta_dev = Arc::new(
+            api::copy_host_vec_to_device(&Arc::new(meta_v))
+                .sync_on(stream)
+                .expect("q4_qsa_prefill_gpu: meta upload failed"),
+        );
+        let view_f32 = |t: &Arc<Tensor<f32>>, off: usize, n: usize| -> Arc<Tensor<f32>> {
+            unsafe {
+                Arc::new(Tensor::<f32>::borrow_raw_parts(
+                    t.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                    t.context().clone(),
+                    vec![n as i32],
+                    vec![1],
+                ))
+            }
+        };
+        let view_i32 = |t: &Arc<Tensor<i32>>, off: usize, n: usize| -> Arc<Tensor<i32>> {
+            unsafe {
+                Arc::new(Tensor::<i32>::borrow_raw_parts(
+                    t.device_pointer().cu_deviceptr() + (off * 4) as u64,
+                    t.context().clone(),
+                    vec![n as i32],
+                    vec![1],
+                ))
+            }
+        };
+        let attn_dev = Arc::new(
+            api::zeros::<f32>(&[m * q_dim])
+                .sync_on(stream)
+                .expect("q4_qsa_prefill_gpu: attn out alloc failed"),
+        );
+        let cells_buf = {
+            let mut c = rs.qsa_cells.borrow_mut();
+            if c.as_ref().map(|t| t.size()).unwrap_or(0) < n_cells_fixed {
+                *c = Some(Arc::new(
+                    api::zeros::<i32>(&[n_cells_fixed])
+                        .sync_on(stream)
+                        .expect("q4_qsa_prefill_gpu: cells alloc failed"),
+                ));
+            }
+            c.clone().unwrap()
+        };
+        let (k_pool, v_pool, pooled_arc, pooled_cap) = {
+            let sd = session.q4_qsa_dev.as_ref().unwrap();
+            let s = &sd.slots[gi];
+            (s.k.clone(), s.v.clone(), s.pooled.clone(), s.pooled_cap)
+        };
+
+        // -- the per-token device chain -------------------------------------
+        for t in 0..m {
+            let n_visible = (p0 + t + 1) / kpool;
+            let qi_view = view_f32(&qi_dev, t * n_idx_h * idx_dim, n_idx_h * idx_dim);
+            let scores = rs
+                .qsa
+                .pool_scores_cap(stream, &qi_view, &pooled_arc, pooled_cap, n_idx_h, idx_dim)
+                .ok()?;
+            let meta_view = view_i32(&meta_dev, t * 2, 2);
+            topk
+                .topk(
+                    stream,
+                    &cells_buf,
+                    &scores,
+                    &meta_view,
+                    n_visible,
+                    top_pools,
+                    kpool,
+                    n_cells_fixed,
+                )
+                .ok()?;
+            rs.qsa.ret_arc(scores);
+            let cells_view =
+                tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+            let q_view = view_f32(&q_dev, t * q_dim, q_dim);
+            let out_t = rs
+                .qsa
+                .gather_attn(
+                    stream, &q_view, &k_pool, &v_pool, &cells_view, n_cells_fixed, n_heads, hd,
+                    kv_dim, n_kv_heads, scale,
+                )
+                .ok()?;
+            let out_t = if has_q_gate {
+                let qf_view = view_f32(qf_dev.as_ref().unwrap(), t * 2 * q_dim, 2 * q_dim);
+                let io = Arc::try_unwrap(out_t).ok()?;
+                let gated = rs.qsa.sigmoid_mul(stream, io, &qf_view, n_heads, hd).ok()?;
+                Arc::new(gated)
+            } else {
+                out_t
+            };
+            unsafe {
+                cuda_core::memcpy_dtod_async::<f32>(
+                    attn_dev.device_pointer().cu_deviceptr() + ((t * q_dim) * 4) as u64,
+                    out_t.device_pointer().cu_deviceptr(),
+                    q_dim,
+                    stream,
+                )
+                .expect("q4_qsa_prefill_gpu: attn row copy failed");
+            }
+            rs.qsa.ret_arc(out_t);
+        }
+        let out = self.download_device_tensor(&attn_dev);
+        self.q4_qsa_pf_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(out)
+    }
+
     /// The end-of-step host mirror for the device-selection arm (the
     /// eager epilogue + the graph replay driver share it): the raw
     /// indexer-k rows download into `q4state.idx_raw`, and on a
@@ -28794,6 +29064,18 @@ impl CutileGpuModel {
     /// assertion + diagnostics).
     pub(crate) fn q4_gdn_prefill_calls(&self) -> u64 {
         self.q4_gdn_pf_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// In-process gate for the QSA prefill device arm (the engine
+    /// test's bisect).
+    pub(crate) fn set_q4_qsa_prefill_off(&self, off: bool) {
+        self.q4_qsa_pf_test_off.set(off);
+    }
+
+    /// Number of QSA sublayers that took the prefill device arm.
+    pub(crate) fn q4_qsa_prefill_calls(&self) -> u64 {
+        self.q4_qsa_pf_calls
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 

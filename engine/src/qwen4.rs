@@ -1462,13 +1462,41 @@ pub(crate) fn qsa_sublayer(
     let cl = cfg.cache_layer_map()[layer].expect("qwen4: attention layer cache slot");
     session.cache.append_kv(cl, &k, &v, m);
     let kv_len = session.cache.seq_len + m;
+
+    // -- device attention arm (stage 4, round 2): the per-token chain on
+    // the device (pool scores -> exact top-k -> split gather attention
+    // -> sigmoid gate), the session pools delta-uploaded from this
+    // host-authoritative state. Per-layer fallback is safe (the arm
+    // writes mirrors only). TEMPURA_NO_Q4_QSA_PREFILL=1 bisects.
+    #[cfg(feature = "cutile")]
+    if let Some(attn) = exec.gpu.and_then(|g| {
+        g.q4_qsa_prefill_gpu(
+            session,
+            q4state,
+            layer,
+            attn_idx,
+            &q,
+            &q_idx,
+            &qfull,
+            m,
+            p0,
+            has_q_gate,
+        )
+    }) {
+        debug_assert_eq!(attn.len(), m * q_dim);
+        exec.qmm(qw, &attn, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
+        if td_num3(layer) {
+            td_dump("attn_output-3", out);
+        }
+        return;
+    }
+
     let tkvh = std::time::Instant::now();
     let k_cache = session.cache.k_data(cl, kv_len).into_owned();
     let v_cache = session.cache.v_data(cl, kv_len).into_owned();
     if q4prof::enabled() {
         q4prof::add(q4prof::QSA_KVHOST, tkvh);
     }
-
     let scale = 1.0 / (head_dim as f32).sqrt();
     let inv_sqrt_idx = 1.0 / (idx_dim as f32).sqrt();
     let mut attn_out = vec![0.0f32; m * q_dim];
