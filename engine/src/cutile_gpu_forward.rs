@@ -7606,7 +7606,6 @@ impl CutileGpuModel {
         let launched = if std::env::var("TEMPURA_NO_SITED_GEMV").is_ok() {
             self.matmul
                 .forward_gemv_coalesced_d2d_into(a, &dw.tensor, out_tensor, dw.n, dw.k_pad)
-                .map(Arc::new)
         } else {
             tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
                 stream,
@@ -14952,7 +14951,6 @@ impl CutileGpuModel {
             let r = if std::env::var("TEMPURA_NO_SITED_GEMV").is_ok() {
                 self.matmul
                     .forward_gemv_coalesced_d2d_into(a, &dw.tensor, view, dw.n, dw.k_pad)
-                    .map(Arc::new)
             } else {
                 tempura_kernels::cutile_matmul::CutileMatMul::gemv_coalesced_into_sited(
                     stream,
