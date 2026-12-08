@@ -38,7 +38,17 @@ node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);
 single-stream ~45 Gb/s. NIXL 1.5.2 + UCX 1.23.0 at ~/.local/{nixl152,ucx123}
 on 9b99+a772 (DRAM stack; a nixl UCX plugin refuses any explicit UCX_TLS
 without cuda_copy when GPUs are visible — pin UCX_NET_DEVICES only, leave
-UCX_TLS unset). The GB10s have NO github ssh access — sync via git bundles
+UCX_TLS unset). **VERBS UCX (2026-12-08, TP round 24): the round-21 stack
+was built --without-verbs — every cross-node RMA rode emulated TCP puts at
+~0.5-0.8 GB/s. A verbs build lives at ~/.local/ucx123ib on 9b99+a772
+(UCX 1.23.0 --with-verbs --enable-mt --without-cuda, no-root; nixl loads
+it via LD_LIBRARY_PATH ordering, same ABI). RDMA devices mlx5_0..3 map
+symmetrically on both nodes to enp1s0f0np0..enP2p1s0f1np1 (PCI-verified);
+the 9b99↔a772 fabric link pins UCX_NET_DEVICES=mlx5_0:1 (9b99) /
+mlx5_1:1 (a772) — UNPINNED selection picks the d33b-facing mlx5_2/3 and
+the ep dies "Destination is unreachable". Raw put ceiling on that stack:
+11.6 GB/s (single 16 MiB put; putbw probe in the tp-ring binary).**
+The GB10s have NO github ssh access — sync via git bundles
 (~/git-bundles) over ssh; gate: scripts/tp-fabric-smoke/run.sh. RING
   ALLREDUCE (2026-12-08, TP round 22, branch tp-ring): the crate
   `crates/tp-ring` — chunked ring reduce-scatter + allgather over NIXL
@@ -47,9 +57,24 @@ UCX_TLS unset). The GB10s have NO github ssh access — sync via git bundles
   BIT-EXACT on the real fabric (N=2 cross-node ×3, N=3 with two ranks
   on one node; scripts/tp-ring/run-gb10-pipeline.sh on 9b99, drives
   a772 over ssh; loopback N=2..4 + unit gates need no NIXL install).
-  Measured 0.19-0.25 GB/s at 256 KiB-4 MiB (release) — notification/ack
-  round-trip bound, not the wire. ENGINE WIRING LANDED (2026-12-08,
-  TP round 23, branch tp-wire): `RingAllReduce<S: RingWire>`
+  ROUND 24 (2026-12-08, branch tp-batch): the per-segment notification
+  chain is gone — the driver COALESCES runs of consecutive segments
+  into ONE merged NIXL Write with ONE range notification ("R#lo-hi",
+  airtight: the single write's completion places all the run's bytes)
+  and ONE ack per spin (TEMPURA_RING_NO_BATCH=1 restores the v1
+  per-segment protocol for A/B; TEMPURA_RING_BATCH_SEGS caps run
+  length); the bench's splitmag fill bug (peer fill leaked into every
+  timed collective) was found via the TP_RING_PROF tag timeline and
+  fixed; a putbw subcommand measures the raw transport ceiling.
+  Measured: 512 KiB collective a772-loopback 2971 → 237-674 µs
+  (4.4-12x); cross-node decode collective 317 → 47 µs (6.8x, verbs);
+  cross-node large shapes 0.19-0.25 → ~1.2 GB/s (still 8-9x under the
+  11.6 GB/s verbs single-put — the residual is the dependency-gated
+  lockstep + nixl's per-post ep-flush machinery; the bidi putbw
+  discriminator + the GB10 fabric/engine re-measures are queued — the
+  GB10s were occupied by a foreign vLLM fleet at round close). ENGINE
+  WIRING (2026-12-08, TP round 23, branch tp-wire): `RingAllReduce<S:
+  RingWire>`
   (kernels/src/allreduce.rs) implements kernel-api's AllReduce —
   copy-in/collective/copy-out behind a Mutex, per-call elems re-chunk
   under a max-shape wire, tier Tested; engine/src/tp.rs runs the
