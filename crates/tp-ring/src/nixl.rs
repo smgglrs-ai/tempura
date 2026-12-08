@@ -522,8 +522,12 @@ impl RingWire for NixlWire {
         let _g = crate::prof::time(crate::prof::REDUCE_FOLD);
         let len = ehi - elo;
         let base = slot * self.slot_elems;
-        for k in 0..len {
-            self.data.v[elo + k] += self.stage.v[base + k];
+        // Zip form: auto-vectorizes. The indexed form ran at ~0.4 GB/s
+        // (scalar + bounds checks) and, at 16 MiB collectives, the fold sat
+        // on the serialized ack chain as the dominant stage — round 24.
+        let (d, s) = (&mut self.data.v, &self.stage.v);
+        for (dst, src) in d[elo..ehi].iter_mut().zip(s[base..base + len].iter()) {
+            *dst += *src;
         }
         Ok(())
     }
