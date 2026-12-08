@@ -183,9 +183,15 @@ fn main() {
         }
     } else {
         // bench
+        // Round-24 correction: the fill is OUTSIDE the timed region on THIS
+        // rank, but the PEER's timed collective absorbs this rank's fill
+        // (no barrier between iterations) — a per-element splitmix fill
+        // (42 ms at 16 MiB) dominated every measured "collective" wall.
+        // Values do not matter for timing: fill with a cheap deterministic
+        // pattern. (The gate mode keeps the prng fill — bit-exactness.)
         let mut times = Vec::with_capacity(args.iters);
         for it in 0..args.warmup + args.iters {
-            wire.fill_input(&|r, i| prng_f32(args.seed ^ (it as u64) << 32, r, i))
+            wire.fill_input(&|r, i| (i % 4096) as f32 + r as f32 + it as f32)
                 .expect("fill");
             let t0 = Instant::now();
             run_allreduce(&mut wire, &cfg, &mut ctx).expect("collective");
