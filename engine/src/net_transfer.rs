@@ -1821,6 +1821,11 @@ mod kani_proofs {
         kani::assume(num_kv_heads >= 1 && num_kv_heads <= 4);
         kani::assume(head_dim >= 1 && head_dim <= 8);
         kani::assume(block_size >= 1 && block_size <= 8);
+        // round 20: prune the state-flag branch early — the legacy
+        // shape never sets the high bit, and without this the CBMC
+        // simplifier keeps BOTH from_bytes arms live through the Vec
+        // heap round-trip (the measured 60+ min grind)
+        kani::assume(block_size & (1 << 31) == 0);
         kani::assume(seq_len >= 1 && seq_len <= 8);
 
         let header = SessionHeader {
@@ -1836,6 +1841,47 @@ mod kani_proofs {
             last_logits: vec![0.5; 3],
         };
         let bytes = header.to_bytes();
+        let decoded = SessionHeader::from_bytes(&bytes);
+        assert!(decoded.is_some());
+        assert!(decoded.unwrap() == header);
+    }
+
+    /// Round 20: the STATE-carrying header shape (flag bit set, the
+    /// trailing state_pages word) roundtrips; the legacy dual-decode of
+    /// the same bytes picks the new shape exactly.
+    #[kani::proof]
+    fn header_roundtrip_state_shape() {
+        let position: u64 = kani::any();
+        let seed: u64 = kani::any();
+        let seq_len: u64 = kani::any();
+        let num_layers: u32 = kani::any();
+        let num_kv_heads: u32 = kani::any();
+        let head_dim: u32 = kani::any();
+        let block_size: u32 = kani::any();
+        let state_pages: u32 = kani::any();
+        kani::assume(num_layers >= 1 && num_layers <= 4);
+        kani::assume(num_kv_heads >= 1 && num_kv_heads <= 4);
+        kani::assume(head_dim >= 1 && head_dim <= 8);
+        kani::assume(block_size >= 1 && block_size <= 8);
+        kani::assume(state_pages >= 1 && state_pages <= 4);
+        kani::assume(seq_len >= 1 && seq_len <= 8);
+
+        let header = SessionHeader {
+            position,
+            seed,
+            seq_len,
+            num_layers,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            state_pages,
+            session_id: 0,
+            last_logits: vec![0.5; 3],
+        };
+        let bytes = header.to_bytes();
+        // the new shape is 4 bytes longer than the legacy shape of the
+        // same logits — the discriminator's length signature
+        assert_eq!(bytes.len(), 56 + 3 * 4);
         let decoded = SessionHeader::from_bytes(&bytes);
         assert!(decoded.is_some());
         assert!(decoded.unwrap() == header);

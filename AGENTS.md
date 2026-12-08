@@ -288,7 +288,25 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   persistent NixlSender; the PAGED transfer path (prefill stages into a
   PagedKvCache, hydrate via MultiSessionAssembler<PagedPageAssembler>,
   decode materializes PagedSession::into_transfer — paged-resident
-  decode is the recorded follow-up); streaming emits prefix-delta chunks
+  decode is the recorded follow-up); QWEN4 + HYBRID STATE TRANSFER
+  (2026-12-08, branch pd-qwen4, round 20): sessions carrying non-KV
+  state (qwen4 QSA idx_raw/idx_pooled pools, PLE conv history + token
+  window, GDN recurrence states + conv1d histories) ship it as ONE
+  extra STATE PAGE after the KV pages (PageId layer u32::MAX, f32-bit-
+  carried word codec, bit-exact by construction; header discriminates
+  via the block_size high bit — legacy headers decode unchanged); the
+  decode side rebuilds the live session state and fails LOUDLY when
+  required state is absent at position>0; qwen4's paged arm
+  materializes the contiguous cache (its CPU forward is
+  contiguous-only); q4_graph is process-local (re-captured decode-side,
+  never transferred); `--pd-role` with --device cuda fails cleanly at
+  startup (the PD decode loop is the CPU CpuModel forward —
+  GPU-resident PD decode is the recorded follow-up); GATED
+  bit-exact vs mono on tiny-config (contiguous+paged engine tests) AND
+  the real Qwen4-35B-A3B UD-Q4_K_M (pd_eval 4 chunks, all four arms
+  nll 1741.468157 bits 409b35df64838b2a, 0 NaN) + the server-level
+  scripts/pd-server-equivalence-qwen4.sh; DeltaNetStateTransfer now
+  carries conv_states (hybrid models' GDN conv history); streaming emits prefix-delta chunks
   so the concatenated stream equals the non-streaming text exactly
   (gate `scripts/pd-server-equivalence.sh`: single + N-concurrent +
   streaming + chat parity vs the monolithic server; QUALITY gate
@@ -677,7 +695,11 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       depthwise conv), IMROPE with rope.dimension_sections. MTP block
       and vision NOT loaded (v1). VALIDATED vs llama.cpp a4e5552 on
       unsloth UD-Q4_K_M (2026-12-04, see docs/status): stage ladder
-      exact, 32-token logit corr 0.99+, ppl gate see docs/status. Also
+      exact, 32-token logit corr 0.99+, ppl gate see docs/status.
+      PD-TRANSFERRED (2026-12-08, branch pd-qwen4): qwen4 sessions
+      cross the PD coordinator's wire with their QSA/GDN/PLE state
+      (see the PD COORDINATOR note above) — bit-exact vs monolithic
+      on tiny-config AND the 35B (all four pd_eval arms). Also
       FIXED: the tempura-kernels Q5_K vec_dot qh layout bug (inflated
       every Q5K dot since translation; found by the ladder) and the
       loader now keeps all registry-covered quant types mmap-typed
