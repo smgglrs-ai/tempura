@@ -33,8 +33,8 @@ use tempura_engine::config::ModelConfig;
 use tempura_engine::gguf_loader::GgufLoader;
 use tempura_engine::session::InferenceSession;
 use tempura_engine::tp::{
-    forward_tp, forward_tp_reference, local_config, validate_llama_class_tp, ShardedWeights,
-    TpShard,
+    forward_tp, forward_tp_greedy, forward_tp_reference, local_config, validate_llama_class_tp,
+    ShardedWeights, TpShard,
 };
 use tempura_engine::trace::TraceLevel;
 use tempura_kernels::allreduce::RingAllReduce;
@@ -135,6 +135,26 @@ fn report(tag: &str, logits: &[f32], t: std::time::Duration, extra: &str) {
     );
 }
 
+/// Peak resident set size (KiB) from /proc/self/status — the round-25
+/// per-rank memory-split evidence.
+fn vm_hwm_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn report_mem(tag: &str) {
+    println!(
+        "TP-GATE VmHWM {tag} {} KiB ({:.2} GiB)",
+        vm_hwm_kib(),
+        vm_hwm_kib() as f64 / (1 << 20) as f64
+    );
+}
+
 fn main() {
     let a = parse_args();
     match a.mode.as_str() {
@@ -187,15 +207,20 @@ fn main() {
             let t0 = Instant::now();
             let logits = forward_tp_reference(&config, &shards, &mut sessions, &tokens).unwrap();
             report("REF", &logits, t0.elapsed(), &format!("world={}", a.world));
+            report_mem("ref");
         }
         "rank" => {
             let shard = ShardedWeights::load(&gguf, &config, TpShard::new(a.rank, a.world)).unwrap();
             let lcfg = local_config(&config, &dims, a.world);
             let mut session = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
 
-            // The wire is sized at the MAX collective (tokens * hidden);
-            // per-call shapes re-chunk below it.
-            let max_elems = a.tokens.max(1) * config.hidden_size;
+            // The wire is sized at the MAX collective: round 25's
+            // vocab-parallel gathers need world * max(seq*hidden
+            // [embedding gather], vocab [lm_head gather]); the layer
+            // allreduces (seq*hidden) and the argmax collective
+            // (2*world) sit below it.
+            let max_elems = a.world as usize
+                * (a.tokens.max(1) * config.hidden_size).max(config.vocab_size);
             let cfg = tp_ring::schedule::RingConfig {
                 rank: a.rank,
                 world: a.world,
@@ -222,21 +247,36 @@ fn main() {
                 t0.elapsed(),
                 &format!("rank={} world={}", a.rank, a.world),
             );
-            let mut last = logits
-                .iter()
-                .enumerate()
-                .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
-                .unwrap()
-                .0 as u32;
+            report_mem(&format!("rank{}", a.rank));
+            // First-max argmax (the greedy collective's reference rule).
+            let first_max = |l: &[f32]| -> u32 {
+                let mut best = f32::NEG_INFINITY;
+                let mut idx = 0u32;
+                for (i, &v) in l.iter().enumerate() {
+                    if v > best {
+                        best = v;
+                        idx = i as u32;
+                    }
+                }
+                idx
+            };
+            // Gate the argmax collective end-to-end: greedy over the SAME
+            // prompt on a throwaway session must equal the logits path's
+            // first-max (the unit test pins the multi-step chain).
+            if a.decode > 0 {
+                let mut s_gate = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
+                let g = forward_tp_greedy(&config, &shard, &mut s_gate, &ar, &tokens).unwrap();
+                assert_eq!(
+                    g,
+                    first_max(&logits),
+                    "greedy collective must equal the logits path's first-max"
+                );
+                println!("TP-GATE GREEDY ok=1 (argmax collective == first-max)");
+            }
+            let mut last = first_max(&logits);
             for _ in 0..a.decode {
                 let t1 = Instant::now();
-                let logits = forward_tp(&config, &shard, &mut session, &ar, &[last]).unwrap();
-                last = logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
-                    .unwrap()
-                    .0 as u32;
+                last = forward_tp_greedy(&config, &shard, &mut session, &ar, &[last]).unwrap();
                 println!("TP-GATE DECODE t={:.4}s", t1.elapsed().as_secs_f32());
             }
 
@@ -275,6 +315,7 @@ fn main() {
             let t0 = Instant::now();
             let logits = model.forward(&mut session, &tokens);
             report("MONO", &logits, t0.elapsed(), "world=1");
+            report_mem("mono");
             let mut last = logits
                 .iter()
                 .enumerate()

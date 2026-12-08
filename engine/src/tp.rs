@@ -15,9 +15,15 @@
 //!   rank computes a PARTIAL `[seq, hidden]` output; the partials are
 //!   summed by ONE ring allreduce per sublayer boundary, at the residual
 //!   add (the two-chunk-per-layer classic).
-//! - **replicated**: embeddings, `lm_head`, all norms, qk-norms. v1
-//!   memory story: the vocab tables are NOT sharded (row-parallel
-//!   `lm_head` + embedding allgather is a recorded follow-up).
+//! - **vocab-parallel** (round 25): the embedding and `lm_head` tables
+//!   are sharded along the vocab dim (contiguous row ranges; requires
+//!   `vocab % world == 0`). The tables are re-assembled per forward by
+//!   the ring ALLGATHER — a COPY-GATHER, not a sum, so the assembled
+//!   logits row is bit-exact vs the replicated-lm_head computation
+//!   (gated). Greedy decode skips the full-vocab gather entirely: each
+//!   rank's local argmax + a `2 * world`-element (max, idx) gather —
+//!   the argmax collective.
+//! - **replicated**: all norms, qk-norms.
 //!
 //! ## Sharding invariants (reference: `verus-verified/src/tensor_parallel.rs`)
 //!
@@ -106,6 +112,12 @@ pub struct TpDims {
     pub q_loc: usize,
     pub kv_loc: usize,
     pub inter_loc: usize,
+    /// Vocab-parallel range (round 25): this rank's rows of the
+    /// `[vocab, hidden]` embedding/lm_head tables (contiguous row range,
+    /// `vocab_lo + vocab_loc == vocab_size`; requires
+    /// `vocab % world == 0` — Megatron's vocab-parallel constraint).
+    pub vocab_lo: usize,
+    pub vocab_loc: usize,
 }
 
 /// Validate a llama-class config for `world`-way TP and derive the shard
@@ -121,6 +133,8 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             q_loc: config.num_attention_heads * config.head_dim,
             kv_loc: config.num_kv_heads * config.head_dim,
             inter_loc: config.intermediate_size,
+            vocab_lo: 0,
+            vocab_loc: config.vocab_size,
         });
     }
     if config.architecture != Architecture::Llama {
@@ -163,6 +177,12 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             return err("TP v1 requires full-dim rope (rope_dim == head_dim)");
         }
     }
+    if config.vocab_size % world as usize != 0 {
+        return err(format!(
+            "vocab_size {} not divisible by world {world} (vocab-parallel lm_head/embedding)",
+            config.vocab_size
+        ));
+    }
     if config.num_attention_heads % world as usize != 0 {
         return err(format!(
             "n_heads {} not divisible by world {world}",
@@ -198,6 +218,10 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
         q_loc: heads_loc * config.head_dim,
         kv_loc: kv_heads_loc * config.head_dim,
         inter_loc: config.intermediate_size / world as usize,
+        // Rank-independent here (validate has no rank); the loader stamps
+        // its rank's row range into the per-rank copy.
+        vocab_lo: 0,
+        vocab_loc: config.vocab_size / world as usize,
     })
 }
 
@@ -250,19 +274,55 @@ impl ShardedWeights {
         config: &ModelConfig,
         shard: TpShard,
     ) -> TpResult<Self> {
-        let dims = validate_llama_class_tp(config, shard.world)?;
+        let mut dims = validate_llama_class_tp(config, shard.world)?;
+        dims.vocab_lo = shard.rank as usize * dims.vocab_loc;
         let mut map = HashMap::new();
 
-        let replicated: &[&str] = &["model.embed_tokens.weight", "model.norm.weight"];
+        // Vocab-parallel (round 25): each rank holds ONLY its vocab row
+        // range of the embedding and lm_head tables — the memory-scaling
+        // fix for "model bigger than one box" (the vocab tables are the
+        // largest single tensors of most models). The tables are
+        // re-assembled at runtime by the allgather (copy, not sum — see
+        // embed_hidden/final_logits).
+        let replicated: &[&str] = &["model.norm.weight"];
         for name in replicated {
             let w = loader
                 .load_tensor(name)
                 .map_err(|e| TpError(format!("load {name}: {e:?}")))?;
             map.insert((*name).to_string(), w);
         }
-        // lm_head: tied fallback mirrors ModelWeights::load.
+        let embed_full = loader
+            .load_tensor("model.embed_tokens.weight")
+            .map_err(|e| TpError("load model.embed_tokens.weight".to_string() + &format!(": {e:?}")))?;
+        if embed_full.len() != config.vocab_size * config.hidden_size {
+            return err(format!(
+                "model.embed_tokens.weight: expected {} elems, got {}",
+                config.vocab_size * config.hidden_size,
+                embed_full.len()
+            ));
+        }
+        map.insert(
+            "model.embed_tokens.weight".to_string(),
+            shard_rows(
+                &embed_full,
+                config.hidden_size,
+                shard.rank,
+                shard.world,
+            ),
+        );
+        // lm_head: tied fallback mirrors ModelWeights::load (tied = the
+        // same vocab-parallel rows as the embedding).
         let lm_head = match loader.load_tensor("lm_head.weight") {
-            Ok(w) => w,
+            Ok(w) => {
+                if w.len() != config.vocab_size * config.hidden_size {
+                    return err(format!(
+                        "lm_head.weight: expected {} elems, got {}",
+                        config.vocab_size * config.hidden_size,
+                        w.len()
+                    ));
+                }
+                shard_rows(&w, config.hidden_size, shard.rank, shard.world)
+            }
             Err(_) => map
                 .get("model.embed_tokens.weight")
                 .cloned()
@@ -586,24 +646,51 @@ fn rmsnorm_into(x: &[f32], weight: &[f32], out: &mut [f32], h: usize, eps: f32) 
 
 // -- the forwards -------------------------------------------------------------
 
-/// Shared layer-loop prologue/epilogue for both the distributed forward
-/// and the reference: embedding + final norm/lm_head.
+/// Vocab-parallel embedding (round 25): each rank contributes a
+/// `[seq, hidden]` block whose row `t` is its embedding row for token `t`
+/// when the token falls in this rank's vocab range (zeros otherwise); the
+/// ring allgather assembles every rank's block and each rank picks, per
+/// token, the owning rank's row. COPY-GATHER — bit-exact by construction:
+/// the assembly never sums (the zero-padded-allreduce alternative would
+/// flip a `-0.0` embedding weight to `+0.0`).
 fn embed_hidden(
     config: &ModelConfig,
     w: &dyn WeightGet,
+    dims: &TpDims,
+    ar: &dyn AllReduce,
     token_ids: &[u32],
 ) -> TpResult<Vec<f32>> {
     let h = config.hidden_size;
-    let embed = need(w, "model.embed_tokens.weight")?;
-    let mut hidden = vec![0.0f32; token_ids.len() * h];
+    let seq_len = token_ids.len();
+    let embed = need(w, "model.embed_tokens.weight")?; // [vocab_loc, h]
+    let world = token_world(dims);
+    let mut gather_buf = vec![0.0f32; world * seq_len * h];
+    let contrib = &mut gather_buf[..seq_len * h];
     for (t, &tok) in token_ids.iter().enumerate() {
-        let src = &embed[tok as usize * h..(tok as usize + 1) * h];
-        hidden[t * h..(t + 1) * h].copy_from_slice(src);
+        let tok = tok as usize;
+        if tok >= dims.vocab_lo && tok < dims.vocab_lo + dims.vocab_loc {
+            let local = tok - dims.vocab_lo;
+            contrib[t * h..(t + 1) * h].copy_from_slice(&embed[local * h..(local + 1) * h]);
+        }
+    }
+    ar.allgather_in_place(&mut gather_buf)
+        .map_err(|e| TpError(format!("allgather (embedding): {e:?}")))?;
+    let mut hidden = vec![0.0f32; seq_len * h];
+    for (t, &tok) in token_ids.iter().enumerate() {
+        let owner = tok as usize / dims.vocab_loc;
+        let base = owner * seq_len * h + t * h;
+        hidden[t * h..(t + 1) * h].copy_from_slice(&gather_buf[base..base + h]);
     }
     Ok(hidden)
 }
 
-fn final_logits(
+/// The world size implied by the dims (the head split is even; world=1
+/// dims have `heads_loc == n_heads`).
+fn token_world(dims: &TpDims) -> usize {
+    dims.n_heads / dims.heads_loc.max(1)
+}
+
+fn final_normed_row(
     config: &ModelConfig,
     w: &dyn WeightGet,
     hidden: &[f32],
@@ -612,20 +699,102 @@ fn final_logits(
     let h = config.hidden_size;
     let final_norm_w = need(w, "model.norm.weight")?;
     let mut normed = vec![0.0f32; h];
-    rmsnorm_into(&hidden[(seq_len - 1) * h..seq_len * h], final_norm_w, &mut normed, h, config.layer_norm_eps)?;
-    let mut logits = vec![0.0f32; config.vocab_size];
+    rmsnorm_into(
+        &hidden[(seq_len - 1) * h..seq_len * h],
+        final_norm_w,
+        &mut normed,
+        h,
+        config.layer_norm_eps,
+    )?;
+    Ok(normed)
+}
+
+/// Vocab-parallel lm_head (round 25): each rank computes ITS `vocab_loc`
+/// logits rows (row-local dot products — identical to the full matmul's
+/// rows), the allgather assembles the full row in rank order (copy, so
+/// bit-exact vs the replicated lm_head), then the softcap applies to the
+/// assembled row exactly as the mono forward does.
+fn final_logits(
+    config: &ModelConfig,
+    w: &dyn WeightGet,
+    dims: &TpDims,
+    ar: &dyn AllReduce,
+    hidden: &[f32],
+    seq_len: usize,
+) -> TpResult<Vec<f32>> {
+    let h = config.hidden_size;
+    let normed = final_normed_row(config, w, hidden, seq_len)?;
+    let mut logits = vec![0.0f32; dims.vocab_loc];
     CpuMatMul
         .forward_b_transposed(
             &normed,
             need(w, "lm_head.weight")?,
             &mut logits,
             1,
-            config.vocab_size,
+            dims.vocab_loc,
             h,
         )
         .map_err(|e| TpError(format!("lm_head: {e}")))?;
+    logits.resize(config.vocab_size, 0.0);
+    ar.allgather_in_place(&mut logits)
+        .map_err(|e| TpError(format!("allgather (lm_head): {e:?}")))?;
     crate::model::apply_final_logit_softcap(&mut logits, config.final_logit_softcapping);
     Ok(logits)
+}
+
+/// The greedy-decode collective (round 25): each rank reduces its local
+/// logits rows to ONE `(max, global idx)` pair — the argmax collective, a
+/// tiny `2 * world`-element allgather (the idx rides the f32 buffer as raw
+/// bits; the allgather is pure movement, so the round-trip is exact).
+/// FIRST-MAX tie-break (lowest vocab index), matching the reference
+/// argmax rule this module gates against. Saves the full-vocab gather of
+/// [`final_logits`] — decode never materializes the assembled row.
+fn greedy_argmax(
+    config: &ModelConfig,
+    w: &dyn WeightGet,
+    dims: &TpDims,
+    ar: &dyn AllReduce,
+    hidden: &[f32],
+    seq_len: usize,
+) -> TpResult<u32> {
+    let h = config.hidden_size;
+    let normed = final_normed_row(config, w, hidden, seq_len)?;
+    let mut local = vec![0.0f32; dims.vocab_loc];
+    CpuMatMul
+        .forward_b_transposed(
+            &normed,
+            need(w, "lm_head.weight")?,
+            &mut local,
+            1,
+            dims.vocab_loc,
+            h,
+        )
+        .map_err(|e| TpError(format!("lm_head (greedy): {e}")))?;
+    let mut best = f32::NEG_INFINITY;
+    let mut best_idx = dims.vocab_lo;
+    for (i, &v) in local.iter().enumerate() {
+        if v > best {
+            best = v;
+            best_idx = dims.vocab_lo + i;
+        }
+    }
+    let world = token_world(dims);
+    let mut pairs = vec![0.0f32; 2 * world];
+    pairs[0] = best;
+    pairs[1] = f32::from_bits(best_idx as u32);
+    ar.allgather_in_place(&mut pairs)
+        .map_err(|e| TpError(format!("allgather (argmax): {e:?}")))?;
+    let mut gmax = f32::NEG_INFINITY;
+    let mut gidx = 0u32;
+    for r in 0..world {
+        let m = pairs[r * 2];
+        let idx = pairs[r * 2 + 1].to_bits();
+        if m > gmax || (m == gmax && idx < gidx) {
+            gmax = m;
+            gidx = idx;
+        }
+    }
+    Ok(gidx)
 }
 
 /// The DISTRIBUTED sharded forward (one rank). `ar` is the ring bridge
@@ -640,11 +809,41 @@ pub fn forward_tp(
     ar: &dyn AllReduce,
     token_ids: &[u32],
 ) -> TpResult<Vec<f32>> {
-    let dims = w.dims();
+    let dims = *w.dims();
+    let hidden = forward_hidden_tp(config, w, &dims, session, ar, token_ids)?;
+    final_logits(config, w, &dims, ar, &hidden, token_ids.len())
+}
+
+/// Greedy decode through the argmax collective (round 25): the layer loop
+/// is identical; the head reduces to the token WITHOUT materializing the
+/// assembled logits row (a `2 * world`-element gather instead of
+/// `vocab`). First-max tie-break — gate against the reference's.
+pub fn forward_tp_greedy(
+    config: &ModelConfig,
+    w: &ShardedWeights,
+    session: &mut InferenceSession,
+    ar: &dyn AllReduce,
+    token_ids: &[u32],
+) -> TpResult<u32> {
+    let dims = *w.dims();
+    let hidden = forward_hidden_tp(config, w, &dims, session, ar, token_ids)?;
+    greedy_argmax(config, w, &dims, ar, &hidden, token_ids.len())
+}
+
+/// The shared layer loop (embedding gather + sharded layers + session
+/// advance) — the body under both the logits and greedy heads.
+fn forward_hidden_tp(
+    config: &ModelConfig,
+    w: &ShardedWeights,
+    dims: &TpDims,
+    session: &mut InferenceSession,
+    ar: &dyn AllReduce,
+    token_ids: &[u32],
+) -> TpResult<Vec<f32>> {
     let rank = w.shard().rank;
     let h = config.hidden_size;
     let seq_len = token_ids.len();
-    let mut hidden = embed_hidden(config, w, token_ids)?;
+    let mut hidden = embed_hidden(config, w, dims, ar, token_ids)?;
     let positions: Vec<u32> = (session.position..session.position + seq_len)
         .map(|p| p as u32)
         .collect();
@@ -687,7 +886,7 @@ pub fn forward_tp(
 
     session.cache.advance(seq_len);
     session.position += seq_len;
-    final_logits(config, w, &hidden, seq_len)
+    Ok(hidden)
 }
 
 /// The order-faithful REFERENCE forward (in-process oracle): runs each
@@ -712,7 +911,19 @@ pub fn forward_tp_reference(
     let dims = validate_llama_class_tp(config, world)?;
     let h = config.hidden_size;
     let seq_len = token_ids.len();
-    let mut hidden = embed_hidden(config, &shards[0], token_ids)?;
+    // Vocab-parallel tables: the reference ASSEMBLES the full tables from
+    // the shards (rank-order concatenation of the row ranges — the same
+    // copy the distributed allgather performs), then embeds and projects
+    // against the assembled tables. The embedding lookup and the
+    // per-row lm_head dot products are identical to the distributed
+    // path's per-rank computations, so this stays the bit-exact oracle.
+    let full_embed = concat_shard_rows(shards, "model.embed_tokens.weight", dims.vocab_loc, h)?;
+    let full_lm_head = concat_shard_rows(shards, "lm_head.weight", dims.vocab_loc, h)?;
+    let mut hidden = vec![0.0f32; seq_len * h];
+    for (t, &tok) in token_ids.iter().enumerate() {
+        let src = &full_embed[tok as usize * h..(tok as usize + 1) * h];
+        hidden[t * h..(t + 1) * h].copy_from_slice(src);
+    }
     let positions: Vec<u32> = (sessions[0].position..sessions[0].position + seq_len)
         .map(|p| p as u32)
         .collect();
@@ -770,7 +981,36 @@ pub fn forward_tp_reference(
         s.cache.advance(seq_len);
         s.position += seq_len;
     }
-    final_logits(config, &shards[0], &hidden, seq_len)
+    let normed = final_normed_row(config, &shards[0], &hidden, seq_len)?;
+    let mut logits = vec![0.0f32; config.vocab_size];
+    CpuMatMul
+        .forward_b_transposed(&normed, &full_lm_head, &mut logits, 1, config.vocab_size, h)
+        .map_err(|e| TpError(format!("lm_head (reference): {e}")))?;
+    crate::model::apply_final_logit_softcap(&mut logits, config.final_logit_softcapping);
+    Ok(logits)
+}
+
+/// Rank-order concatenation of the shards' vocab-parallel row ranges —
+/// the reference-side assembly of a sharded `[vocab, h]` table (the copy
+/// the distributed allgather performs).
+fn concat_shard_rows(
+    shards: &[ShardedWeights],
+    name: &str,
+    vocab_loc: usize,
+    h: usize,
+) -> TpResult<Vec<f32>> {
+    let mut v = Vec::with_capacity(shards.len() * vocab_loc * h);
+    for s in shards {
+        let rows = need(s, name)?;
+        assert_eq!(
+            rows.len(),
+            vocab_loc * h,
+            "shard table {name}: expected {vocab_loc}x{h} elems, got {}",
+            rows.len()
+        );
+        v.extend_from_slice(rows);
+    }
+    Ok(v)
 }
 
 // -- shard plumbing for tests / launchers -------------------------------------
@@ -826,7 +1066,7 @@ mod tests {
             head_dim,
             intermediate_size: inter,
             num_layers: layers,
-            vocab_size: 33,
+            vocab_size: 32,
             max_seq_len: 64,
             rope_theta: 10000.0,
             rope_attn_factor: 1.0,
@@ -942,7 +1182,10 @@ mod tests {
         let mut dist_sessions: Vec<InferenceSession> = (0..world)
             .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
             .collect();
-        let max_elems = 8 * config.hidden_size;
+        // max_elems covers the largest collective: the embedding gather
+        // (world * max_seq * hidden) — bigger than the layer allreduce
+        // (max_seq * hidden) and the lm_head/argmax gathers (vocab / 2).
+        let max_elems = world as usize * 8 * config.hidden_size;
         let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
 
         let token_steps: Vec<Vec<u32>> = vec![
@@ -985,7 +1228,8 @@ mod tests {
     /// TP=3 generality (uneven GQA splits still contiguous) — same gate.
     #[test]
     fn tp3_matches_ring_order_reference_bit_exact() {
-        let config = llama_test_config(48, 6, 3, 96, 2, false);
+        let mut config = llama_test_config(48, 6, 3, 96, 2, false);
+        config.vocab_size = 48; // divisible by world 3 (vocab-parallel)
         let full = random_full_weights(&config, 11);
         let world = 3u32;
         let dims = validate_llama_class_tp(&config, world).unwrap();
@@ -999,7 +1243,8 @@ mod tests {
         let mut dist_sessions: Vec<InferenceSession> = (0..world)
             .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
             .collect();
-        let bridges = in_process_ring_bridges(world, 8 * config.hidden_size, 16, 4);
+        let bridges =
+            in_process_ring_bridges(world, world as usize * 8 * config.hidden_size, 16, 4);
         let tokens: Vec<u32> = (0..7).map(|i| 2 + i * 5 % 31).collect();
         let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, &tokens).unwrap();
         let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
@@ -1107,5 +1352,156 @@ mod tests {
         let a = forward_tp(&config, &shard, &mut s1, &ar, &tokens).unwrap();
         let b = forward_tp_reference(&config, &[shard], &mut [s2], &tokens).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// The greedy ARGMAX COLLECTIVE (round 25): TP=2 through the
+    /// in-process ring must return the FIRST-MAX token of the reference
+    /// logits, across a prefill + decode chain (the tiny 2*world gather
+    /// interleaved with the layer allreduces on one wire).
+    #[test]
+    fn tp2_greedy_argmax_collective_matches_reference() {
+        let config = llama_test_config(64, 4, 2, 128, 3, true);
+        let full = random_full_weights(&config, 23);
+        let world = 2u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        let lcfg = local_config(&config, &dims, world);
+        let shards: Vec<ShardedWeights> = (0..world)
+            .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut dist_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
+            .collect();
+        let max_elems = world as usize * 8 * config.hidden_size;
+        let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
+
+        let first_max = |logits: &[f32]| -> u32 {
+            let mut best = f32::NEG_INFINITY;
+            let mut idx = 0u32;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best {
+                    best = v;
+                    idx = i as u32;
+                }
+            }
+            idx
+        };
+
+        let token_steps: Vec<Vec<u32>> = vec![
+            (0..5).map(|i| 3 + i * 11 % 30).collect(),
+            vec![9],
+            vec![17],
+        ];
+        for (step, tokens) in token_steps.iter().enumerate() {
+            let ref_logits = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
+                .unwrap();
+            let expect = first_max(&ref_logits);
+            let mut got = vec![0u32; world as usize];
+            std::thread::scope(|s| {
+                for (((w, sess), ar), out) in shards
+                    .iter()
+                    .zip(dist_sessions.iter_mut())
+                    .zip(bridges.iter())
+                    .zip(got.iter_mut())
+                {
+                    let tokens = tokens.clone();
+                    let config = &config;
+                    s.spawn(move || {
+                        *out = forward_tp_greedy(config, w, sess, ar, &tokens).unwrap();
+                    });
+                }
+            });
+            for r in 0..world as usize {
+                assert_eq!(
+                    got[r], expect,
+                    "step {step} rank {r}: greedy collective must be the reference first-max"
+                );
+            }
+        }
+    }
+
+    /// VOCAB-PARALLEL ASSEMBLY IS COPY (round 25): the gathered embedding
+    /// equals the full-table lookup, and the gathered lm_head row equals
+    /// the full-table matmul row — BIT-EXACT (no summation anywhere in
+    /// the assembly; this is the property that keeps the real-model TP
+    /// gate fingerprint identical to the replicated-lm_head rounds).
+    #[test]
+    fn vocab_parallel_assembly_is_copy_exact() {
+        let config = llama_test_config(64, 4, 2, 128, 2, false);
+        let full = random_full_weights(&config, 29);
+        let world = 2u32;
+        let shards: Vec<ShardedWeights> = (0..world)
+            .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+        let dims = *shards[1].dims(); // rank 1's stamped vocab range
+        let max_elems = world as usize * 8 * config.hidden_size;
+        let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
+
+        // embedding: rank 1's gather vs the full-table lookup
+        let tokens: Vec<u32> = (0..6).map(|i| 1 + i * 5).collect();
+        let h = config.hidden_size;
+        let mut expect = vec![0f32; tokens.len() * h];
+        for (t, &tok) in tokens.iter().enumerate() {
+            expect[t * h..(t + 1) * h]
+                .copy_from_slice(&full["model.embed_tokens.weight"][tok as usize * h..(tok as usize + 1) * h]);
+        }
+        // BOTH ranks must run the collective (a one-rank allgather
+        // deadlocks by definition).
+        let mut got = vec![Vec::new(), Vec::new()];
+        std::thread::scope(|s| {
+            for (((w, ar), out), r) in shards
+                .iter()
+                .zip(bridges.iter())
+                .zip(got.iter_mut())
+                .zip(0..world as usize)
+            {
+                let tokens = tokens.clone();
+                let config = &config;
+                let dims = *shards[r].dims();
+                s.spawn(move || {
+                    *out = embed_hidden(config, w, &dims, ar, &tokens).unwrap();
+                });
+            }
+        });
+        assert_eq!(got[1], expect, "embedding gather must be the full-table lookup");
+        assert_eq!(got[0], expect, "ranks agree (allgather property)");
+
+        // lm_head: rank 1's gathered row vs the full-table matmul (through
+        // the same final RMSNorm final_logits applies).
+        let hidden: Vec<f32> = (0..h).map(|i| 0.01 * i as f32).collect();
+        let mut normed = vec![0f32; h];
+        rmsnorm_into(&hidden, &full["model.norm.weight"], &mut normed, h, config.layer_norm_eps)
+            .unwrap();
+        let mut expect = vec![0f32; config.vocab_size];
+        CpuMatMul
+            .forward_b_transposed(
+                &normed,
+                &full["lm_head.weight"],
+                &mut expect,
+                1,
+                config.vocab_size,
+                h,
+            )
+            .unwrap();
+        let mut got = vec![Vec::new(), Vec::new()];
+        std::thread::scope(|s| {
+            for (((w, ar), out), r) in shards
+                .iter()
+                .zip(bridges.iter())
+                .zip(got.iter_mut())
+                .zip(0..world as usize)
+            {
+                let config = &config;
+                let dims = *shards[r].dims();
+                let hidden = hidden.clone();
+                s.spawn(move || {
+                    *out = final_logits(config, w, &dims, ar, &hidden, 1).unwrap();
+                });
+            }
+        });
+        assert_eq!(got[1], expect, "lm_head gather must be the full-table matmul");
+        assert_eq!(got[0], expect, "ranks agree (allgather property)");
     }
 }
