@@ -646,6 +646,25 @@ async fn chat_completions(
                             break;
                         }
                     }
+                    Ok(Some(EngineEvent::Error(e))) => {
+                        // The engine failed the request (pool pressure /
+                        // un-fittable context).  The HTTP stream already
+                        // started, so the status cannot change mid-flight:
+                        // emit an OpenAI-style error payload and end the
+                        // stream (the client sees a clean error, not a
+                        // hang and not a silent truncation).
+                        metrics::counter!("tempura_request_failed", "endpoint" => "chat_completions")
+                            .increment(1);
+                        let err = serde_json::json!({
+                            "error": {
+                                "message": e,
+                                "type": "server_error",
+                                "code": "kv_pool_pressure"
+                            }
+                        });
+                        let _ = tx.send(Ok(Event::default().data(err.to_string()))).await;
+                        break;
+                    }
                     Ok(Some(EngineEvent::Done)) | Ok(None) | Err(_) => break,
                 }
             }
@@ -760,6 +779,7 @@ async fn chat_completions(
                 .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
 
             let mut generated: Vec<u32> = Vec::with_capacity(req.max_tokens as usize);
+            let mut engine_error: Option<String> = None;
             let timed_out = loop {
                 let now = std::time::Instant::now();
                 if now >= deadline {
@@ -767,12 +787,22 @@ async fn chat_completions(
                 }
                 match tokio::time::timeout(deadline - now, resp_rx.recv()).await {
                     Ok(Some(EngineEvent::Token(t))) => generated.push(t),
+                    Ok(Some(EngineEvent::Error(e))) => {
+                        engine_error = Some(e);
+                        break false;
+                    }
                     Ok(Some(EngineEvent::Done)) | Ok(None) => break false,
                     Err(_) => break true,
                 }
             };
 
             release_slot(&state, &request_id).await;
+
+            if let Some(e) = engine_error {
+                metrics::counter!("tempura_request_failed", "endpoint" => "chat_completions")
+                    .increment(1);
+                return Err((StatusCode::SERVICE_UNAVAILABLE, e));
+            }
 
             if timed_out {
                 metrics::counter!("tempura_request_timeout", "endpoint" => "chat_completions")
