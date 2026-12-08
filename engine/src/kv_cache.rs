@@ -1589,8 +1589,10 @@ mod kani_proofs {
         kani::assume(head_dim >= 1 && head_dim <= 8);
         kani::assume(max_seq_len >= 1 && max_seq_len <= 8);
         kani::assume(tokens >= 1);
-        // The reseed only runs when the run has room to advance.
-        kani::assume(seq_len + tokens <= max_seq_len);
+        // The reseed only runs when the run has room to advance
+        // (bounded before the sum: symbolic usize addition overflows).
+        kani::assume(tokens <= max_seq_len);
+        kani::assume(seq_len <= max_seq_len - tokens);
         // The shape guard: every layer's snapshot covers the span.
         kani::assume(snapshot_len >= tokens * num_kv_heads * head_dim);
 
