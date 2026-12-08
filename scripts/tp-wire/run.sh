@@ -13,7 +13,7 @@ set -euo pipefail
 MODEL=${1:?model.gguf path}
 TOKENS=${2:-128}
 PROFILE=${PROFILE:-release}
-SEG=${SEG:-4096}
+SEG=${SEG:-65536}
 SLOTS=${SLOTS:-16}
 DECODE=${DECODE:-8}
 PORT=${PORT:-7341}
