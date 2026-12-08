@@ -199,7 +199,9 @@ impl RingWire for NixlWire {
         let mut args = OptArgs::new().map_err(|e| RingError(format!("optargs: {e:?}")))?;
         args.set_has_notification(true)
             .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
-        args.set_notification_message(&tag.to_le_bytes())
+        // The vendored map's drain API (`take_notifs`) is UTF-8-only, so the
+        // tag rides as a decimal string.
+        args.set_notification_message(tag.to_string().as_bytes())
             .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
         let req = self
             .agent
@@ -284,29 +286,22 @@ impl RingWire for NixlWire {
 
     fn poll_arrival(&mut self) -> Result<Option<u64>, RingError> {
         if self.arrivals.is_empty() {
-            self.agent
-                .get_notifications(&mut self.notifs, None)
-                .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
-            let agent_names: Vec<String> = self
+            // take_notifs DRAINS + clears the C map — re-reading without
+            // draining would re-deliver old notifications forever.
+            let drained = self
                 .notifs
-                .agents()
-                .filter_map(|a| a.ok())
-                .map(String::from)
-                .collect();
-            for agent_name in agent_names {
-                let n = self
-                    .notifs
-                    .get_notifications_size(&agent_name)
-                    .map_err(|e| RingError(format!("notif size: {e:?}")))?;
-                for i in 0..n {
-                    let msg = self
-                        .notifs
-                        .get_notification_bytes(&agent_name, i)
-                        .map_err(|e| RingError(format!("notif bytes: {e:?}")))?;
-                    if msg.len() == 8 {
-                        self.arrivals.push_back(u64::from_le_bytes(msg.try_into().unwrap()));
-                    } else {
-                        return Err(RingError(format!("rank {}: unexpected notification {:?} from {}", self.rank, msg, agent_name)));
+                .take_notifs()
+                .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+            for (_agent, msgs) in drained {
+                for m in msgs {
+                    match m.parse::<u64>() {
+                        Ok(t) => self.arrivals.push_back(t),
+                        Err(_) => {
+                            return Err(RingError(format!(
+                                "rank {}: unexpected notification {:?}",
+                                self.rank, m
+                            )))
+                        }
                     }
                 }
             }
