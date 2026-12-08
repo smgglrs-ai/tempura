@@ -1,0 +1,365 @@
+//! The NIXL/UCX transport (feature `nixl`): registered DRAM buffers, one
+//! agent per rank process, writes to the successor + reverse ack writes to
+//! the predecessor, notifications as arrival signals.
+//!
+//! Environment (GB10 recipe, round 21): `NIXL_PREFIX`, `LD_LIBRARY_PATH`,
+//! `NIXL_PLUGIN_DIR` for the build/runtime, `UCX_NET_DEVICES` pinned to the
+//! fabric interface, `UCX_TLS` UNSET (the nixl UCX plugin rejects explicit
+//! TLS without cuda_copy when GPUs are visible).
+
+use std::collections::VecDeque;
+
+use nixl_sys::{
+    Agent, MemoryRegion, MemType, NixlDescriptor, NotificationMap, OptArgs, RegistrationHandle,
+    XferDescList, XferOp, XferRequest, XferStatus,
+};
+
+use crate::bootstrap::{self, RankEntry};
+use crate::driver::{RingError, RingWire, SegmentDest};
+use crate::schedule::{max_seg_elems, predecessor, successor, RingConfig};
+
+/// Registered DRAM buffer of `T` (round-21 `DramBuf` pattern, generic).
+#[derive(Debug)]
+pub struct Dram<T: Copy> {
+    pub v: Vec<T>,
+    pub handle: Option<RegistrationHandle>,
+}
+
+impl<T: Copy> Dram<T> {
+    fn new(v: Vec<T>) -> Self {
+        Dram { v, handle: None }
+    }
+    pub fn addr(&self) -> u64 {
+        self.v.as_ptr() as u64
+    }
+}
+
+impl<T: Copy + Send + Sync + std::fmt::Debug> MemoryRegion for Dram<T> {
+    unsafe fn as_ptr(&self) -> *const u8 {
+        self.v.as_ptr() as *const u8
+    }
+    fn size(&self) -> usize {
+        self.v.len() * std::mem::size_of::<T>()
+    }
+}
+
+impl<T: Copy + Send + Sync + std::fmt::Debug> NixlDescriptor for Dram<T> {
+    fn mem_type(&self) -> MemType {
+        MemType::Dram
+    }
+    fn device_id(&self) -> u64 {
+        0
+    }
+}
+
+#[derive(Clone)]
+struct Remote {
+    name: String,
+    data_addr: u64,
+    stage_addr: u64,
+    ack_addr: u64,
+}
+
+/// Ack-write pool: a completed ack write's slot cannot be reused for a new
+/// value (the in-flight write would read the overwritten word and could
+/// publish a LARGER consumed count than reality — that would license a slot
+/// overwrite at the sender). Round-robin, completion-gated.
+const ACK_SLOTS: usize = 16;
+
+pub struct NixlWire {
+    pub agent: Agent,
+    rank: u32,
+    slots: usize,
+    slot_elems: usize,
+    pub data: Dram<f32>,
+    stage: Dram<f32>,
+    /// Written by the successor; read with a volatile load (RDMA landing).
+    ack_word: Dram<u64>,
+    /// Source words for my reverse ack writes.
+    ack_pool: Dram<u64>,
+    ack_reqs: Vec<Option<XferRequest>>,
+    ack_cursor: usize,
+    ack_last_posted: u64,
+    succ: Remote,
+    pred: Remote,
+    data_reqs: VecDeque<XferRequest>,
+    notifs: NotificationMap,
+    arrivals: VecDeque<u64>,
+}
+
+impl NixlWire {
+    /// Build the agent + UCX backend, allocate + register the buffers, run
+    /// the bootstrap against `coord` (`host:port`), load the successor's and
+    /// predecessor's metadata.
+    pub fn bind(cfg: &RingConfig, coord: &str) -> Result<Self, RingError> {
+        cfg.validate();
+        let slot_elems = max_seg_elems(cfg);
+        assert!(slot_elems >= 1, "empty stage slots");
+
+        let agent = Agent::new(&format!("tp-ring-r{}-{}", cfg.rank, std::process::id()))
+            .map_err(|e| RingError(format!("agent create: {e:?}")))?;
+        let (_mems, params) = agent
+            .get_plugin_params("UCX")
+            .map_err(|e| RingError(format!("ucx params: {e:?}")))?;
+        agent
+            .create_backend("UCX", &params)
+            .map_err(|e| RingError(format!("ucx backend: {e:?}")))?;
+
+        fn reg<T: Copy + Send + Sync + std::fmt::Debug>(
+            agent: &Agent,
+            name: &str,
+            d: &mut Dram<T>,
+        ) -> Result<(), RingError> {
+            let h = agent
+                .register_memory(&*d, None)
+                .map_err(|e| RingError(format!("register {name}: {e:?}")))?;
+            d.handle = Some(h);
+            Ok(())
+        }
+        let mut data = Dram::new(vec![0f32; cfg.elems]);
+        let mut stage = Dram::new(vec![0f32; cfg.slots * slot_elems]);
+        let mut ack_word = Dram::new(vec![0u64; 1]);
+        let mut ack_pool = Dram::new(vec![0u64; ACK_SLOTS]);
+        reg(&agent, "data", &mut data)?;
+        reg(&agent, "stage", &mut stage)?;
+        reg(&agent, "ack", &mut ack_word)?;
+        reg(&agent, "ack_pool", &mut ack_pool)?;
+
+        let md = agent
+            .get_local_md()
+            .map_err(|e| RingError(format!("local md: {e:?}")))?;
+        let mine = RankEntry {
+            rank: cfg.rank,
+            world: cfg.world,
+            elems: cfg.elems as u64,
+            seg_elems: cfg.seg_elems as u32,
+            slots: cfg.slots as u32,
+            md,
+            data_addr: data.addr(),
+            stage_addr: stage.addr(),
+            ack_addr: ack_word.addr(),
+        };
+        let entries = bootstrap::client(coord, &mine)
+            .map_err(|e| RingError(format!("bootstrap: {e}")))?;
+        if entries.len() != cfg.world as usize {
+            return Err(RingError(format!("bootstrap returned {} entries for world {}", entries.len(), cfg.world)));
+        }
+
+        let load = |e: &RankEntry| -> Result<Remote, RingError> {
+            Ok(Remote {
+                name: agent
+                    .load_remote_md(&e.md)
+                    .map_err(|err| RingError(format!("load remote md rank {}: {err:?}", e.rank)))?,
+                data_addr: e.data_addr,
+                stage_addr: e.stage_addr,
+                ack_addr: e.ack_addr,
+            })
+        };
+        // The coordinator broadcasts entries in ARRIVAL order — look up by
+        // rank field, never by index.
+        let find = |r: u32| -> Result<&RankEntry, RingError> {
+            entries
+                .iter()
+                .find(|e| e.rank == r)
+                .ok_or_else(|| RingError(format!("bootstrap missing rank {}", r)))
+        };
+        let succ_e = find(successor(cfg.rank, cfg.world))?;
+        let pred_e = find(predecessor(cfg.rank, cfg.world))?;
+        let succ = load(succ_e)?;
+        let pred = if pred_e.rank == succ_e.rank { succ.clone() } else { load(pred_e)? };
+
+        Ok(NixlWire {
+            agent,
+            rank: cfg.rank,
+            slots: cfg.slots,
+            slot_elems,
+            data,
+            stage,
+            ack_word,
+            ack_pool,
+            ack_reqs: (0..ACK_SLOTS).map(|_| None).collect(),
+            ack_cursor: 0,
+            ack_last_posted: 0,
+            succ,
+            pred,
+            data_reqs: VecDeque::new(),
+            notifs: NotificationMap::new().map_err(|e| RingError(format!("notif map: {e:?}")))?,
+            arrivals: VecDeque::new(),
+        })
+    }
+
+    fn dlist(addr: u64, len: usize) -> Result<XferDescList<'static>, RingError> {
+        let mut l = XferDescList::new(MemType::Dram).map_err(|e| RingError(format!("dlist: {e:?}")))?;
+        l.add_desc(addr as usize, len, 0);
+        Ok(l)
+    }
+
+    /// Drive UCX worker progress for a grace period before process exit:
+    /// notification AMs for completed writes are flushed by the SENDER's
+    /// worker — exiting immediately after the last collective can drop one
+    /// and deadlock the peer (found on the fabric, 2026-12-08: rank 1
+    /// waited forever for tag 19 of the final iteration).
+    pub fn flush_grace(&mut self, ms: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < deadline {
+            if let Err(e) = self.agent.get_notifications(&mut self.notifs, None) {
+                eprintln!("flush_grace: get_notifications: {e:?}");
+                return;
+            }
+            let _ = self.notifs.take_notifs();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+impl RingWire for NixlWire {
+    fn post_segment(&mut self, elo: usize, ehi: usize, dest: SegmentDest, tag: u64) -> Result<(), RingError> {
+        let len_bytes = (ehi - elo) * 4;
+        let local = Self::dlist(self.data.addr() + (elo * 4) as u64, len_bytes)?;
+        let (remote_base, remote_off) = match dest {
+            SegmentDest::StageSlot(slot) => (self.succ.stage_addr, (slot * self.slot_elems * 4) as u64),
+            SegmentDest::DataAt(e) => (self.succ.data_addr, (e * 4) as u64),
+        };
+        let remote = Self::dlist(remote_base + remote_off, len_bytes)?;
+        let mut args = OptArgs::new().map_err(|e| RingError(format!("optargs: {e:?}")))?;
+        args.set_has_notification(true)
+            .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
+        // The vendored map's drain API (`take_notifs`) is UTF-8-only, so the
+        // tag rides as a prefixed decimal string; nixl/UCX also delivers
+        // its own internal (binary/handshake) notifications, which the
+        // "R#" prefix lets us skip.
+        args.set_notification_message(format!("R#{tag}").as_bytes())
+            .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
+        let req = self
+            .agent
+            .create_xfer_req(XferOp::Write, &local, &remote, &self.succ.name, Some(&args))
+            .map_err(|e| RingError(format!("rank {}: create xfer: {e:?}", self.rank)))?;
+        self.agent
+            .post_xfer_req(&req, None)
+            .map_err(|e| RingError(format!("rank {}: post xfer: {e:?}", self.rank)))?;
+        self.data_reqs.push_back(req);
+        Ok(())
+    }
+
+    fn post_ack(&mut self, value: u64) -> Result<(), RingError> {
+        if value == self.ack_last_posted {
+            return Ok(());
+        }
+        for _ in 0..ACK_SLOTS {
+            let slot = self.ack_cursor % ACK_SLOTS;
+            self.ack_cursor += 1;
+            let free = match &self.ack_reqs[slot] {
+                None => true,
+                Some(r) => {
+                    let st = self
+                        .agent
+                        .get_xfer_status(r)
+                        .map_err(|e| RingError(format!("ack status: {e:?}")))?;
+                    if st == XferStatus::Success {
+                        self.ack_reqs[slot] = None;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !free {
+                continue;
+            }
+            self.ack_pool.v[slot] = value;
+            let local = Self::dlist(self.ack_pool.addr() + (slot * 8) as u64, 8)?;
+            let remote = Self::dlist(self.pred.ack_addr, 8)?;
+            let req = self
+                .agent
+                .create_xfer_req(XferOp::Write, &local, &remote, &self.pred.name, None)
+                .map_err(|e| RingError(format!("rank {}: ack create: {e:?}", self.rank)))?;
+            self.agent
+                .post_xfer_req(&req, None)
+                .map_err(|e| RingError(format!("rank {}: ack post: {e:?}", self.rank)))?;
+            self.ack_reqs[slot] = Some(req);
+            self.ack_last_posted = value;
+            return Ok(());
+        }
+        // All ack slots busy: defer; the driver loop retries every iteration.
+        Ok(())
+    }
+
+    fn ack_value(&self) -> u64 {
+        // Volatile: the successor's reverse write lands here via UCX.
+        unsafe { std::ptr::read_volatile(&self.ack_word.v[0]) }
+    }
+
+    fn poll_completion(&mut self) -> Result<bool, RingError> {
+        let mut drained = false;
+        let mut i = 0;
+        while i < self.data_reqs.len() {
+            let st = self
+                .agent
+                .get_xfer_status(&self.data_reqs[i])
+                .map_err(|e| RingError(format!("xfer status: {e:?}")))?;
+            if st == XferStatus::Success {
+                self.data_reqs.remove(i);
+                drained = true;
+            } else {
+                i += 1;
+            }
+        }
+        Ok(drained)
+    }
+
+    fn outstanding(&self) -> usize {
+        self.data_reqs.len()
+    }
+
+    fn poll_arrival(&mut self) -> Result<Option<u64>, RingError> {
+        if self.arrivals.is_empty() {
+            // Fill the C map, then DRAIN+clear it — re-reading without
+            // draining would re-deliver old notifications forever.
+            self.agent
+                .get_notifications(&mut self.notifs, None)
+                .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            let drained = self
+                .notifs
+                .take_notifs()
+                .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+            for (_agent, msgs) in drained {
+                for m in msgs {
+                    if let Some(t) = m.strip_prefix("R#") {
+                        match t.parse::<u64>() {
+                            Ok(t) => self.arrivals.push_back(t),
+                            Err(_) => {
+                                return Err(RingError(format!(
+                                    "rank {}: malformed tag notification {:?}",
+                                    self.rank, m
+                                )))
+                            }
+                        }
+                    }
+                    // everything else is a nixl/UCX internal notification
+                    // (handshakes etc.) — not ours, skip it
+                }
+            }
+        }
+        Ok(self.arrivals.pop_front())
+    }
+
+    fn reduce_stage_into_data(&mut self, elo: usize, ehi: usize, slot: usize) -> Result<(), RingError> {
+        let len = ehi - elo;
+        let base = slot * self.slot_elems;
+        for k in 0..len {
+            self.data.v[elo + k] += self.stage.v[base + k];
+        }
+        Ok(())
+    }
+
+    fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError> {
+        for (i, x) in self.data.v.iter_mut().enumerate() {
+            *x = f(self.rank, i);
+        }
+        Ok(())
+    }
+
+    fn snapshot_data(&self) -> Result<Vec<f32>, RingError> {
+        Ok(self.data.v.clone())
+    }
+}
