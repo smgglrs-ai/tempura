@@ -153,6 +153,17 @@ if ! grep -q "prefix cache hit" "$RUN/serve-warm.log"; then
 fi
 log "warm server reused: $(grep -c 'prefix cache hit' "$RUN/serve-warm.log") hit(s)"
 
+# ---- repeated prompt: the match caps at prompt_len-1, leaving a
+# 1-token final prefill chunk (the wrapper-mode m=1 landmine -- fixed
+# by the rewind path).  Must complete and stay byte-identical. --------
+run_chat "$PORT" "$TURN2" "$RUN/repeat.txt"
+if cmp -s "$RUN/warm.txt" "$RUN/repeat.txt"; then
+    log "repeat-prompt arm: identical (rewind path exercised)"
+else
+    log "FAIL: repeated identical prompt diverged"
+    exit 1
+fi
+
 # ---- arm COLD: turn 2 only, cache disabled ----------------------------
 start_server cold
 run_chat "$PORT" "$TURN2" "$RUN/cold.txt"

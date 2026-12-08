@@ -1005,9 +1005,7 @@ impl CutileKvCache {
                         .synchronize()
                         .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
                     let dst = &mut mirror[layer][..len];
-                    for (d, &h) in dst.iter_mut().zip(f16_tmp.iter()) {
-                        *d = half::f16::from_bits(h).to_f32();
-                    }
+                    crate::kv_cache::f16_bits_to_f32_slice(&f16_tmp, dst);
                 }
                 continue;
             }
@@ -1469,9 +1467,10 @@ impl CutileKvCache {
             if live_elems > 0 {
                 if dtype == KvDtype::F16 {
                     for (dst, mirror) in [(k_dst, &self.k_host), (v_dst, &self.v_host)] {
-                        for (d, &s) in f16_tmp.iter_mut().zip(mirror[layer][..live_elems].iter()) {
-                            *d = half::f16::from_f32(s).to_bits();
-                        }
+                        crate::kv_cache::f32_slice_to_f16_bits(
+                            &mirror[layer][..live_elems],
+                            &mut f16_tmp,
+                        );
                         unsafe {
                             cuda_core::sys::cuMemcpyHtoDAsync_v2(
                                 dst,
@@ -1524,8 +1523,8 @@ impl CutileKvCache {
     /// prefill -- on any shape mismatch or capacity/upload failure.
     pub fn reseed_prefix(
         &mut self,
-        k_data: &[Vec<f32>],
-        v_data: &[Vec<f32>],
+        k_data: &[std::sync::Arc<Vec<f32>>],
+        v_data: &[std::sync::Arc<Vec<f32>>],
         tokens: usize,
     ) -> bool {
         if tokens == 0 || k_data.len() != self.n_layers || v_data.len() != self.n_layers {

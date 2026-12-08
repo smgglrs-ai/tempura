@@ -29,6 +29,46 @@ pub struct KvCache {
     compressed: bool,
 }
 
+/// F32 -> f16 BITS, round-to-nearest-even (F16C SIMD when available).
+/// Shared by the CPU f16 KV storage and the serving prefix-cache upload
+/// (the swap_in reseed path was a scalar per-element loop -- hundreds of
+/// ms on long prompts, on the TTFT critical path).
+pub(crate) fn f32_slice_to_f16_bits(src: &[f32], dst: &mut [u16]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("f16c") {
+            // SAFETY: feature detected; the helper handles the tail
+            // element-wise and both slices have equal length.
+            unsafe {
+                f32_slice_to_f16(src, dst);
+            }
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = half::f16::from_f32(s).to_bits();
+    }
+}
+
+/// F16 bits -> f32 (F16C SIMD when available).  The D2H mirror-sync
+/// companion of [`f32_slice_to_f16_bits`].
+pub(crate) fn f16_bits_to_f32_slice(src: &[u16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("f16c") {
+            unsafe {
+                f16_slice_to_f32(src, dst);
+            }
+            return;
+        }
+    }
+    for (d, &h) in dst.iter_mut().zip(src.iter()) {
+        *d = half::f16::from_bits(h).to_f32();
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "f16c")]
 unsafe fn f32_slice_to_f16(src: &[f32], dst: &mut [u16]) {
@@ -403,8 +443,8 @@ impl KvCache {
     /// snapshot is not guaranteed lossless).
     pub fn reseed_prefix(
         &mut self,
-        k_data: &[Vec<f32>],
-        v_data: &[Vec<f32>],
+        k_data: &[std::sync::Arc<Vec<f32>>],
+        v_data: &[std::sync::Arc<Vec<f32>>],
         tokens: usize,
     ) -> bool {
         if tokens == 0
@@ -658,8 +698,11 @@ impl KvCachePool {
 
 struct PrefixEntry {
     token_ids: Vec<u32>,
-    k_data: Vec<Vec<f32>>,
-    v_data: Vec<Vec<f32>>,
+    /// Arc'd per-layer KV snapshots: a probe hands out cheap Arc clones
+    /// -- a deep copy of a long prompt's KV (tens to hundreds of MB) on
+    /// the admission/TTFT path was a measured p95 regression.
+    k_data: Vec<std::sync::Arc<Vec<f32>>>,
+    v_data: Vec<std::sync::Arc<Vec<f32>>>,
     seq_len: usize,
     ref_count: usize,
     last_used: u64,
@@ -772,11 +815,11 @@ impl PrefixCacheTable {
         if token_ids.is_empty() || cache.seq_len == 0 {
             return;
         }
-        let k_data: Vec<Vec<f32>> = (0..cache.num_layers)
-            .map(|layer| cache.k_data(layer, cache.seq_len).into_owned())
+        let k_data: Vec<std::sync::Arc<Vec<f32>>> = (0..cache.num_layers)
+            .map(|layer| std::sync::Arc::new(cache.k_data(layer, cache.seq_len).into_owned()))
             .collect();
-        let v_data: Vec<Vec<f32>> = (0..cache.num_layers)
-            .map(|layer| cache.v_data(layer, cache.seq_len).into_owned())
+        let v_data: Vec<std::sync::Arc<Vec<f32>>> = (0..cache.num_layers)
+            .map(|layer| std::sync::Arc::new(cache.v_data(layer, cache.seq_len).into_owned()))
             .collect();
         self.store_kv_with_salt(token_ids, salt, k_data, v_data, cache.seq_len);
     }
@@ -788,8 +831,8 @@ impl PrefixCacheTable {
         &mut self,
         token_ids: &[u32],
         salt: Option<&str>,
-        k_data: Vec<Vec<f32>>,
-        v_data: Vec<Vec<f32>>,
+        k_data: Vec<std::sync::Arc<Vec<f32>>>,
+        v_data: Vec<std::sync::Arc<Vec<f32>>>,
         seq_len: usize,
     ) {
         if token_ids.is_empty() || seq_len == 0 || token_ids.len() != seq_len {
@@ -898,8 +941,8 @@ impl tempura_kernel_api::VerifiedPrefixCache for PrefixCacheTable {
 
 pub struct PrefixMatch {
     pub matched_len: usize,
-    pub k_data: Vec<Vec<f32>>,
-    pub v_data: Vec<Vec<f32>>,
+    pub k_data: Vec<std::sync::Arc<Vec<f32>>>,
+    pub v_data: Vec<std::sync::Arc<Vec<f32>>>,
 }
 
 impl PrefixMatch {

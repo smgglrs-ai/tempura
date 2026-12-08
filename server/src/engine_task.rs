@@ -327,7 +327,10 @@ impl EngineTask {
         // (correctness holds either way -- verify is output-equivalent
         // -- but the head's own position bookkeeping assumes it saw
         // every prompt token).
+        #[cfg(feature = "cutile")]
         let eagle_active = model.eagle_active();
+        #[cfg(not(feature = "cutile"))]
+        let eagle_active = false;
         let prefix_eligible = prefix_eligible && !eagle_active;
         Self {
             model,
@@ -664,10 +667,10 @@ impl EngineTask {
             }
             let n_layers = kv.n_layers();
             let k_data = (0..n_layers)
-                .map(|l| kv.get_kv_host_slices(l, len).0.to_vec())
+                .map(|l| std::sync::Arc::new(kv.get_kv_host_slices(l, len).0.to_vec()))
                 .collect();
             let v_data = (0..n_layers)
-                .map(|l| kv.get_kv_host_slices(l, len).1.to_vec())
+                .map(|l| std::sync::Arc::new(kv.get_kv_host_slices(l, len).1.to_vec()))
                 .collect();
             let salt = self.prefix_salt(id);
             if let Ok(mut table) = self.prefix_cache.as_ref().unwrap().lock() {
@@ -694,11 +697,25 @@ impl EngineTask {
         sessions: &mut HashMap<String, ActiveSession>,
         id: &str,
     ) -> bool {
-        let (start, end) = {
+        let (start, end, rewound) = {
             let entry = sessions.get(id).expect("prefill session");
-            let start = entry.prefill_offset;
+            let mut start = entry.prefill_offset;
             let end = (start + PREFILL_CHUNK_SIZE).min(entry.prefill_tokens.len());
-            (start, end)
+            // A 1-token final chunk would route the pooled run through
+            // the wrapper-mode m=1 decode path (f32-only attention
+            // twins -- panics on the f16 serving pool).  Pre-existing
+            // landmine at prompt_len % 512 == 1, made REACHABLE by
+            // prefix reuse (a repeated prompt caps the match at
+            // prompt_len-1).  Re-forward the previous token instead:
+            // roll the KV back one and run a 2-token chunk -- the
+            // append overwrites the rolled-back position with the same
+            // values (same token, same position, same prefix), so the
+            // result is bit-identical.
+            let rewound = end - start == 1 && start > 0;
+            if rewound {
+                start -= 1;
+            }
+            (start, end, rewound)
         };
         let chunk_len = end - start;
         if chunk_len == 0 {
@@ -709,6 +726,18 @@ impl EngineTask {
         let seq_len = self.kv_caches.get(id).map(|kv| kv.seq_len()).unwrap_or(0);
         if !self.ensure_capacity_with_eviction(id, seq_len + chunk_len, &[id.to_string()]) {
             return false; // deferred to a later tick
+        }
+        if rewound {
+            // Roll back one token so the re-forwarded chunk overwrites
+            // its KV (the device row is stale-but-ignored; the scatter
+            // write lands at the same offset).
+            if let Some(kv) = self.kv_caches.get_mut(id) {
+                kv.rollback(kv.seq_len() - 1);
+            }
+            if let Some(entry) = sessions.get_mut(id) {
+                entry.session.position -= 1;
+                entry.session.cache.rollback(entry.session.cache.seq_len - 1);
+            }
         }
         let (chunk, done_prefill) = {
             let entry = sessions.get_mut(id).expect("prefill session");
