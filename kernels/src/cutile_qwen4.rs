@@ -588,7 +588,10 @@ impl CutileQwen4 {
             1 // m == 1 (asserted above): every row's prefix is block 0
         };
         let out = self.take_buf(stream, n)?;
-        let srcf: Arc<Tensor<f32>> = src.reshape(&[m * n_lo]).map_err(err)?.into();
+        // NO reshape: the pooled GEMM output may be capacity-larger than
+        // m*n_lo (packed rows at stride n_lo) -- the kernels read the
+        // valid prefix by flat block index.
+        let srcf: Arc<Tensor<f32>> = src.clone();
         let (out_p, _, _, _) = unsafe {
             kernels::q4_hc_lo_silu(
                 out.partition([lr]),
@@ -629,7 +632,8 @@ impl CutileQwen4 {
         }
         let lo = self.take_buf(stream, m * lr)?;
         let inj = self.take_buf(stream, m * hc)?;
-        let srcf: Arc<Tensor<f32>> = src.reshape(&[m * n_lo]).map_err(err)?.into();
+        // NO reshape (capacity-sized pooled GEMM outputs -- see lo_silu)
+        let srcf: Arc<Tensor<f32>> = src.clone();
         let inv_hc = 1.0 / hc as f32;
         let (lo_p, _, _, _, _, _, _) = unsafe {
             kernels::q4_hc_split_silu(
@@ -685,8 +689,9 @@ impl CutileQwen4 {
             });
         }
         let out = self.take_buf(stream, n)?;
-        let xnf: Arc<Tensor<f32>> = xn.reshape(&[m * hc_dim]).map_err(err)?.into();
-        let gf: Arc<Tensor<f32>> = gate.reshape(&[m * hc_dim]).map_err(err)?.into();
+        // NO reshapes (capacity-sized pooled GEMM outputs)
+        let xnf: Arc<Tensor<f32>> = xn.clone();
+        let gf: Arc<Tensor<f32>> = gate.clone();
         let (out_p, _, _, _) = unsafe {
             kernels::q4_hc_mix(
                 out.partition([h]),
