@@ -1707,6 +1707,7 @@ pub(crate) fn moe_ffn(
             // crossing once. Falls back to the grouped-bridge arm (the
             // shared-expert block below still runs for THAT arm).
             let calls_before = g.q4_moe_prefill_calls();
+            eprintln!("[moe-pf-dbg] caller: layer={layer} m={m} s_inter={s_inter_opt:?}");
             let res = g
                 .q4_moe_prefill_full_gpu(
                     input,
