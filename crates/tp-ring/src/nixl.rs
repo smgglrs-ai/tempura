@@ -155,8 +155,16 @@ impl NixlWire {
                 ack_addr: e.ack_addr,
             })
         };
-        let succ_e = &entries[successor(cfg.rank, cfg.world) as usize];
-        let pred_e = &entries[predecessor(cfg.rank, cfg.world) as usize];
+        // The coordinator broadcasts entries in ARRIVAL order — look up by
+        // rank field, never by index.
+        let find = |r: u32| -> Result<&RankEntry, RingError> {
+            entries
+                .iter()
+                .find(|e| e.rank == r)
+                .ok_or_else(|| RingError(format!("bootstrap missing rank {}", r)))
+        };
+        let succ_e = find(successor(cfg.rank, cfg.world))?;
+        let pred_e = find(predecessor(cfg.rank, cfg.world))?;
         let succ = load(succ_e)?;
         let pred = if pred_e.rank == succ_e.rank { succ.clone() } else { load(pred_e)? };
 
