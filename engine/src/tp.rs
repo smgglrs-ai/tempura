@@ -216,7 +216,7 @@ fn shard_rows(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32> {
     let out = w.len() / in_dim;
     let loc = out / world as usize;
     let lo = rank as usize * loc;
-    w[lo * in_dim..(lo + 1) * in_dim].to_vec()
+    w[lo * in_dim..(lo + loc) * in_dim].to_vec()
 }
 
 /// Row-parallel shard: `w` is `[out, in]` row-major; rank `r` owns INPUT
@@ -1071,12 +1071,12 @@ mod tests {
     fn validation_rejects_out_of_scope_and_bad_splits() {
         let ok = llama_test_config(64, 4, 2, 128, 2, false);
         assert!(validate_llama_class_tp(&ok, 2).is_ok());
-        assert!(validate_llama_class_tp(&ok, 4).is_ok());
         // n_heads 4 not divisible by 3
         assert!(validate_llama_class_tp(&ok, 3).is_err());
+        // kv_heads 2 not divisible by 4
+        assert!(validate_llama_class_tp(&ok, 4).is_err());
 
         let mut mqa = llama_test_config(64, 4, 4, 128, 2, false);
-        // n_kv_heads 4, world 4 -> kv_heads_loc 1 fine
         assert!(validate_llama_class_tp(&mqa, 4).is_ok());
         mqa.num_kv_heads = 2;
         mqa.head_dim = 32; // 4*32=128 == h
