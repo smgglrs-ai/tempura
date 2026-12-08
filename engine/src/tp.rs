@@ -157,8 +157,11 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             return err("TP v1 does not cover hybrid (DeltaNet) layers");
         }
     }
-    if config.hidden_act != HiddenAct::SiluGate {
-        return err("TP v1 covers SiluGate FFNs only");
+    if !matches!(config.hidden_act, HiddenAct::SiluGate | HiddenAct::GeGLU) {
+        return err("TP v1 covers SiluGate/GeGLU FFNs only");
+    }
+    if config.hidden_act == HiddenAct::GeGLU && !gemma {
+        return err("TP v1 covers GeGLU on the Gemma arch only");
     }
     for (flag, name) in [
         (config.parallel_attn_ffn, "parallel_attn_ffn"),
@@ -1100,7 +1103,19 @@ fn ffn_partial(
         .gemm(normed2, &mut gate, seq_len, inter_loc, h)?;
     need_proj(w, &format!("{p}.mlp.up_proj.weight"))?
         .gemm(normed2, &mut up, seq_len, inter_loc, h)?;
-    tempura_kernels::ggml::vec_llama::vec_silu_gate_inplace(&mut gate, &up);
+    // Activation dispatch (gemma's GeGLU mirrors the mono path's
+    // elementwise gelu_f32 * up).
+    match config.hidden_act {
+        HiddenAct::SiluGate => {
+            tempura_kernels::ggml::vec_llama::vec_silu_gate_inplace(&mut gate, &up)
+        }
+        HiddenAct::GeGLU => {
+            for i in 0..gate.len() {
+                gate[i] = tempura_kernels::ggml::ops_llama::gelu_f32(gate[i]) * up[i];
+            }
+        }
+        _ => unreachable!("validated"),
+    }
 
     let mut partial = vec![0.0f32; seq_len * h];
     need_proj(w, &format!("{p}.mlp.down_proj.weight"))?
@@ -2143,6 +2158,7 @@ mod tests {
     fn tp2_gemma3_quirks_mqa_replication_bit_exact() {
         let mut config = llama_test_config(64, 4, 1, 128, 3, false);
         config.architecture = Architecture::Gemma;
+        config.hidden_act = HiddenAct::GeGLU;
         config.rmsnorm_offset = true;
         config.embedding_scale = true;
         config.sliding_window = Some(4);
