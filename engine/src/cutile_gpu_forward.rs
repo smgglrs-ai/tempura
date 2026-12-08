@@ -12380,6 +12380,12 @@ impl CutileGpuModel {
     /// `qwen4_moe_grouped_prefill`). TEMPURA_NO_Q4_MOE_PF_FULL=1
     /// bisects.
     #[allow(clippy::too_many_arguments)]
+    fn q4_moe_pf_dbg(msg: &str) {
+        if std::env::var("TEMPURA_Q4_MOE_PF_DBG").is_ok() {
+            eprintln!("[moe-pf-dbg] {msg}");
+        }
+    }
+
     pub(crate) fn q4_moe_prefill_full_gpu(
         &self,
         input: &[f32],
@@ -12398,10 +12404,10 @@ impl CutileGpuModel {
         {
             return None;
         }
-        let info = match self.qwen4_moe.get(&layer) { Some(i) => i, None => { eprintln!("[moe-pf-dbg] no info"); return None; } };
-        let n_slots = match m.checked_mul(n_used) { Some(n) => n, None => { eprintln!("[moe-pf-dbg] n_slots overflow"); return None; } };
+        let info = match self.qwen4_moe.get(&layer) { Some(i) => i, None => { Self::q4_moe_pf_dbg("no info"); return None; } };
+        let n_slots = match m.checked_mul(n_used) { Some(n) => n, None => { Self::q4_moe_pf_dbg("n_slots overflow"); return None; } };
         if !self.qwen4_moe_enabled.get() || m <= 1 || n_used == 0 || n_used > 16 || n_slots > 16384 || info.e_inter != e_inter || input.len() < m * h || router.len() < m * n_experts {
-            eprintln!("[moe-pf-dbg] front checks: enabled={} m={m} n_used={n_used} n_slots={n_slots} e_inter {} vs {} input {} router {}", self.qwen4_moe_enabled.get(), info.e_inter, e_inter, input.len(), router.len());
+            Self::q4_moe_pf_dbg(&format!("front checks: enabled={} m={m} n_used={n_used} n_slots={n_slots} e_inter {} vs {} input {} router {}", self.qwen4_moe_enabled.get(), info.e_inter, e_inter, input.len(), router.len()));
             return None;
         }
         let has_q4k_moe = self
@@ -12415,39 +12421,39 @@ impl CutileGpuModel {
             .map(|o| o.has_kpar_moe())
             .unwrap_or(false);
         if (info.gu_q4k && !has_q4k_moe) || (!info.gu_q4k && !has_q6k_moe) || (info.down_q4k && !has_q4k_moe) || (!info.down_q4k && !has_q6k_moe) {
-            eprintln!("[moe-pf-dbg] moe kernels: gu_q4k={} q4k={} q6k={}", info.gu_q4k, has_q4k_moe, has_q6k_moe);
+            Self::q4_moe_pf_dbg(&format!("moe kernels: gu_q4k={} q4k={} q6k={}", info.gu_q4k, has_q4k_moe, has_q6k_moe));
             return None;
         }
         let prefix = format!("model.layers.{layer}");
         let st = self.qwen4s.borrow();
-        let st = match st.as_ref() { Some(st) => st, None => { eprintln!("[moe-pf-dbg] no qwen4s"); return None; } };
+        let st = match st.as_ref() { Some(st) => st, None => { Self::q4_moe_pf_dbg("no qwen4s"); return None; } };
         let (w_in, kb_down, down_k_store) = {
             let w_in = if info.gu_q4k {
-                let bg = match self.device_weights_q4k.get(&format!("{prefix}.mlp.moe_blob.gate")) { Some(b) => b, None => { eprintln!("[moe-pf-dbg] no q4k gate blob"); return None; } };
+                let bg = match self.device_weights_q4k.get(&format!("{prefix}.mlp.moe_blob.gate")) { Some(b) => b, None => { Self::q4_moe_pf_dbg("no q4k gate blob"); return None; } };
                 (bg.k_blocks * Q4K_BLOCK_SIZE)
             } else {
-                let bg = match self.device_weights_q6k.get(&format!("{prefix}.mlp.moe_blob.gate")) { Some(b) => b, None => { eprintln!("[moe-pf-dbg] no q6k gate blob"); return None; } };
+                let bg = match self.device_weights_q6k.get(&format!("{prefix}.mlp.moe_blob.gate")) { Some(b) => b, None => { Self::q4_moe_pf_dbg("no q6k gate blob"); return None; } };
                 (bg.k_blocks * Q6K_QK)
             };
             if info.down_q4k {
-                let bd = match self.device_weights_q4k.get(&format!("{prefix}.mlp.moe_blob.down")) { Some(b) => b, None => { eprintln!("[moe-pf-dbg] no q4k down blob"); return None; } };
+                let bd = match self.device_weights_q4k.get(&format!("{prefix}.mlp.moe_blob.down")) { Some(b) => b, None => { Self::q4_moe_pf_dbg("no q4k down blob"); return None; } };
                 if bd.k_blocks * Q4K_BLOCK_SIZE != e_inter {
-                    eprintln!("[moe-pf-dbg] q4k down k != e_inter");
+                    Self::q4_moe_pf_dbg("q4k down k != e_inter");
                     return None;
                 }
                 (w_in, bd.k_blocks, e_inter)
             } else {
-                let bd = match self.device_weights_q6k.get(&format!("{prefix}.mlp.moe_blob.down")) { Some(b) => b, None => { eprintln!("[moe-pf-dbg] no q6k down blob"); return None; } };
+                let bd = match self.device_weights_q6k.get(&format!("{prefix}.mlp.moe_blob.down")) { Some(b) => b, None => { Self::q4_moe_pf_dbg("no q6k down blob"); return None; } };
                 (w_in, bd.k_blocks, info.down_k_store)
             }
         };
         let c = 64usize;
         if w_in < h || w_in % c != 0 || h % c != 0 || e_inter % c != 0 || down_k_store % c != 0 {
-            eprintln!("[moe-pf-dbg] width check: w_in={w_in} h={h} e_inter={e_inter} dks={down_k_store}");
+            Self::q4_moe_pf_dbg("width check: w_in={w_in} h={h} e_inter={e_inter} dks={down_k_store}");
             return None;
         }
         // shared-expert weights must be on device (all-or-nothing arm)
-        let s_inter = match s_inter { Some(v) => v, None => { eprintln!("[moe-pf-dbg] no s_inter"); return None; } };
+        let s_inter = match s_inter { Some(v) => v, None => { Self::q4_moe_pf_dbg("no s_inter"); return None; } };
         if s_inter == 0 {
             return None;
         }
@@ -12464,7 +12470,7 @@ impl CutileGpuModel {
             "mlp.gate_inp_shexp.weight",
         ] {
             if !on_device(&format!("{prefix}.{w}")) {
-                eprintln!("[moe-pf-dbg] shared weight not on device: {w}");
+                Self::q4_moe_pf_dbg("shared weight not on device: {w}");
                 return None;
             }
         }
@@ -12536,7 +12542,7 @@ impl CutileGpuModel {
             let cell = self.mla_take_buf(&st.prefill.xin, m * w_in);
             match tempura_kernels::cutile_elementwise::pad_rows_dev(
                 &input_dev, cell, m, h, w_in, c, stream,
-            ) { Ok(v) => v, Err(e) => { eprintln!("[moe-pf-dbg] pad_rows: {e}"); return None; } }
+            ) { Ok(v) => v, Err(e) => { Self::q4_moe_pf_dbg("pad_rows: {e}"); return None; } }
         };
         let upl_i32 = |v: &[i32], n: usize| -> Arc<Tensor<i32>> {
             Arc::new(
@@ -12559,7 +12565,7 @@ impl CutileGpuModel {
             let cell = self.mla_take_buf(&st.prefill.xg, n_slots * w_in);
             match tempura_kernels::cutile_elementwise::gather_rows_dev(
                 &xin, cell, &idx_x, n_slots, w_in, c, stream,
-            ) { Ok(v) => v, Err(e) => { eprintln!("[moe-pf-dbg] gather: {e}"); return None; } }
+            ) { Ok(v) => v, Err(e) => { Self::q4_moe_pf_dbg("gather: {e}"); return None; } }
         };
 
         // -- 4. grouped gate/up + on-device SiLU ---------------------------
@@ -29565,10 +29571,31 @@ impl CutileGpuModel {
                     .map(|d| d.k_blocks * Q2_0_QK)
             })?;
         let pad = next_pow2(k_store.div_ceil(BK) * BK);
-        if pad != k || a.size() != m * k {
+        if a.size() != m * k {
             return None;
         }
-        Some(self.gemm_any_d2d_slot(a, name, m, slot))
+        // non-pow2 k (e.g. the shared-expert down at s_inter 1280): the
+        // bridge pads the activation on the host; the device twin pads
+        // with a row-pad kernel into a fresh staging buffer (the quant
+        // fast paths + the f32-dequant fallback both consume [m, pad])
+        let a_use: Arc<Tensor<f32>> = if pad != k {
+            const PC: usize = 64;
+            if pad % PC != 0 || k % PC != 0 {
+                return None;
+            }
+            let cell: Arc<Tensor<f32>> = Arc::new(
+                api::zeros::<f32>(&[m * pad])
+                    .sync_on(self.matmul.stream())
+                    .expect("q4_gemm_dev_d2d: pad staging alloc failed"),
+            );
+            tempura_kernels::cutile_elementwise::pad_rows_dev(
+                a, cell, m, k, pad, PC, self.matmul.stream(),
+            )
+            .ok()?
+        } else {
+            a.clone()
+        };
+        Some(self.gemm_any_d2d_slot(&a_use, name, m, slot))
     }
 
     /// HC mixer for PREFILL chunks (stage 4, round 3): the elementwise
