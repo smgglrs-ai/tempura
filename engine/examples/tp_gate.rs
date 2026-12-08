@@ -155,7 +155,9 @@ fn vm_hwm_kib() -> u64 {
 /// QuantizedWeights consumes its loader (mmap ownership); open a fresh
 /// one per arm.
 fn quant_weights(model: &str) -> tempura_engine::weights::QuantizedWeights {
-    let g = GgufLoader::from_file(Path::new(model)).expect("load gguf (quant)");
+    // from_file_quantized: the mmap-typed loader (from_file DEQUANTIZES to
+    // f32 — the quant arm would silently run f32 shards).
+    let g = GgufLoader::from_file_quantized(Path::new(model)).expect("load gguf (quant)");
     g.to_quantized_weights()
 }
 
