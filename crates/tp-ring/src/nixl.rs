@@ -208,8 +208,10 @@ impl RingWire for NixlWire {
         args.set_has_notification(true)
             .map_err(|e| RingError(format!("set notif flag: {e:?}")))?;
         // The vendored map's drain API (`take_notifs`) is UTF-8-only, so the
-        // tag rides as a decimal string.
-        args.set_notification_message(tag.to_string().as_bytes())
+        // tag rides as a prefixed decimal string; nixl/UCX also delivers
+        // its own internal (binary/handshake) notifications, which the
+        // "R#" prefix lets us skip.
+        args.set_notification_message(format!("R#{tag}").as_bytes())
             .map_err(|e| RingError(format!("set notif msg: {e:?}")))?;
         let req = self
             .agent
@@ -305,15 +307,19 @@ impl RingWire for NixlWire {
                 .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
             for (_agent, msgs) in drained {
                 for m in msgs {
-                    match m.parse::<u64>() {
-                        Ok(t) => self.arrivals.push_back(t),
-                        Err(_) => {
-                            return Err(RingError(format!(
-                                "rank {}: unexpected notification {:?}",
-                                self.rank, m
-                            )))
+                    if let Some(t) = m.strip_prefix("R#") {
+                        match t.parse::<u64>() {
+                            Ok(t) => self.arrivals.push_back(t),
+                            Err(_) => {
+                                return Err(RingError(format!(
+                                    "rank {}: malformed tag notification {:?}",
+                                    self.rank, m
+                                )))
+                            }
                         }
                     }
+                    // everything else is a nixl/UCX internal notification
+                    // (handshakes etc.) — not ours, skip it
                 }
             }
         }
