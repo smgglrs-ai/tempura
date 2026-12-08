@@ -48,8 +48,22 @@ UCX_TLS unset). The GB10s have NO github ssh access — sync via git bundles
   on one node; scripts/tp-ring/run-gb10-pipeline.sh on 9b99, drives
   a772 over ssh; loopback N=2..4 + unit gates need no NIXL install).
   Measured 0.19-0.25 GB/s at 256 KiB-4 MiB (release) — notification/ack
-  round-trip bound, not the wire; engine wiring (kernel-api AllReduce)
-  is round 23+, after the aarch64-port merge.
+  round-trip bound, not the wire. ENGINE WIRING LANDED (2026-12-08,
+  TP round 23, branch tp-wire): `RingAllReduce<S: RingWire>`
+  (kernels/src/allreduce.rs) implements kernel-api's AllReduce —
+  copy-in/collective/copy-out behind a Mutex, per-call elems re-chunk
+  under a max-shape wire, tier Tested; engine/src/tp.rs runs the
+  Megatron-pattern LLAMA-CLASS sharded forward (column-parallel q/k/v/
+  gate/up, row-parallel o/down, one ring allreduce per sublayer at the
+  residual add, per-rank kv-sharded caches, sharded loader over any
+  WeightLoader), gated BIT-EXACT vs the order-faithful reference
+  (forward_tp_reference: same per-rank calls, ring_reference combine)
+  on Qwen3-0.6B over real NIXL/UCX — two processes on a772,
+  scripts/tp-wire/run.sh (TP-WIRE-PIPELINE PASS); TP=2 measured 1.30x
+  mono prefill / 2.0x decode on one node. v1: llama-class dense
+  attention + f32 weights only (validate_llama_class_tp asserts the
+  boundaries); vocab tables replicated; server wiring + more families
+  + notification batching are rounds 24+.
 
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary

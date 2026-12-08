@@ -1,3 +1,121 @@
+**STATUS 2026-12-08e (TENSOR PARALLELISM PHASE — ROUND 23: THE ENGINE
+WIRING, branch `tp-wire` off origin/main @ 8b71f7a. THE RING IS NOW AN
+`AllReduce` AND A TP=2 LLAMA-CLASS SHARDED FORWARD RUNS ON IT — GATED
+BIT-EXACT vs the order-faithful reference ON THE REAL MODEL (Qwen3-0.6B
+Q8_0, two processes over NIXL/UCX on gx10-a772), AND MEASURED FASTER
+THAN TP=1 on the same node: prefill 1.30x, decode 2.0x.)**
+
+- **(1) THE TRAIT BRIDGE (kernels + tp-ring).** `RingAllReduce<S:
+  RingWire>` in `kernels/src/allreduce.rs` implements `kernel-api`'s
+  `AllReduce` exactly per the round-22 design note §5: the wire + RingCtx
+  behind `&self` Mutexes, copy-in / `run_allreduce` / copy-out,
+  `verification_tier() = Tested` (bit-exact gated vs
+  `ring_reference`; the driver loop is still not Kani/Verus-covered —
+  the schedule math is). kernels gains a `tp-ring` dep (default features,
+  pure std — no NIXL in kernels; the NIXL transport enters at the ENGINE
+  layer through its `nixl` feature, which now also turns on
+  `tp-ring/nixl`). SHAPE POLICY: the wire is allocated at a MAX element
+  count and each `sum_in_place` call RE-CHUNKS at `data.len()` — a TP
+  forward allreduces `seq_len * hidden` and seq_len varies between
+  prefill chunks and decode steps; per-call segments stay within the
+  stage-slot bound (slot sizing derives from the max shape), and the
+  cross-collective monotone tag/ack discipline carries the shape changes
+  (new tp-ring gate: sequential varying-elems collectives on one wire).
+  `RingWire` grew `copy_in`/`copy_out` (prefix semantics) +
+  `flush_grace`; `NixlWire` is now `unsafe impl Send` (single-owner
+  behind the bridge Mutex — the p24 backend's discipline).
+- **(2) A FABRIC-GATE PROTOCOL FIX (found by the round, not by the
+  unit gates — recorded honestly).** The first GB10 gate run's DECODE leg
+  (1-token steps after a 128-token prefill) failed with `arrival tag
+  2691 outside [2687, 2690)`: the driver's arrival window allowed ONE
+  iteration of tag slack, which assumes UNIFORM collective shapes. With
+  mixed shapes a peer's step-0 sends for its NEXT collective (gated only
+  by slot backpressure, not by our progress) can sit beyond `2 *
+  recv_total` in tag space. FIXED: any FUTURE tag is accepted into the
+  persistent reorder buffer (stale tags `< expected` still fail loudly);
+  the buffer stays bounded by the peer's in-flight window (slots +
+  MAX_OUTSTANDING + the data-dependency gate). The in-process
+  varying-elems test passed pre-fix because the threads-lockstep MemWire
+  never built the cross-collective skew the real transport does — the
+  loopback/fabric gates are not optional.
+- **(3) THE SHARDED FORWARD (engine/src/tp.rs, llama-class only this
+  round — the Megatron pattern).** Column-parallel `q/k/v_proj` (per-head
+  CONTIGUOUS ranges) + `gate/up_proj` (contiguous intermediate ranges) =
+  exact output slices, no reduction; row-parallel `o_proj` (over the
+  rank's q heads) + `down_proj` (over the rank's intermediate range) =
+  partial `[seq, hidden]` outputs, ONE ring allreduce per sublayer at the
+  residual add (the two-chunk-per-layer classic). Replicated:
+  embeddings, `lm_head`, all norms, qk-norms (v1 memory story: the vocab
+  tables are NOT sharded — row-parallel lm_head + embedding allgather is
+  a recorded follow-up). Each rank keeps its OWN kv-head-sharded KV cache
+  (`local_config` halves the head counts; the blockwise GQA mapping
+  `kv_head = q_head / (n_heads/n_kv)` makes contiguous q ranges attend
+  exactly to contiguous kv ranges). The sharded loader
+  (`ShardedWeights::load` over any `WeightLoader` — GGUF f32-dequant
+  path included) slices per tensor at load: row slices for
+  column-parallel, strided column gathers for row-parallel; the SLICING
+  FUNCTIONS are shared with the reference so shard bytes are identical
+  by construction. Validation (`validate_llama_class_tp`) enforces the
+  Verus `tensor_parallel.rs` shard invariants (`shard * world == dim`,
+  head-group alignment) and the v1 scope: Llama-arch dense attention,
+  SiluGate, full-dim rope, no hybrid/MoE/MLA/gemma4/qwen4/softcap/SWA/
+  parallel-attn/alibi/rope-scaling/f16-KV — every rejection asserts
+  loudly. `use_f16_kv` is cleared by the gate harness on ALL arms (the
+  f32 path's f16 KV append is x86-only today).
+- **(4) THE GATE — TP=2 ≡ order-faithful reference, BIT-EXACT (gate
+  shape (a), as hoped).** The reference (`forward_tp_reference`) runs
+  each rank's EXACT computation in-process (same shard bytes, same
+  kernel calls, per-rank sessions) and combines the row-parallel
+  partials with `tp_ring::reference::ring_reference` — the ring's
+  numerical spec — instead of the wire. Because f32 add is commutative,
+  the N=2 ring partial combine equals the reference combine bitwise, and
+  every upstream op is an identical call, so TP=2 is bit-exact vs the
+  reference BY CONSTRUCTION — and measured so. Plain TP=1 (single full
+  matmuls) sums the row-parallel dot products in a different order: the
+  TP=2-vs-plain-TP=1 comparison is tolerance-class by construction
+  (unit-pinned < 1e-3 on random tiny configs; on the real model the
+  greedy token MATCHED and the logits fingerprint differs — the recorded
+  order class). GATES: engine unit tests (TP=2 + TP=3 bit-exact over the
+  in-process ring incl. prefill→decode→decode→prefill shape mixes and
+  position carry; TP=1 identity; validation rejections) green on
+  fishtank x86 AND the full engine suite 336/0; the REAL gate
+  `scripts/tp-wire/run.sh` on gx10-a772: Qwen3-0.6B-Q8_0 (f32 dequant),
+  128 pseudo-tokens, coord + rank0 + rank1 as separate processes over
+  real NIXL/UCX (loopback on a772): **TP-WIRE-PIPELINE PASS** — both
+  ranks and the reference print the IDENTICAL fingerprint
+  `bb6019c0b34ceae2`, greedy argmax matches mono (11), 8 decode steps
+  clean. 9b99 was NOT used: the foreign 93 GB vLLM leaves ~8 GB free
+  (checked first); cross-node TP=2 over the fabric is the recorded
+  perf follow-up (the round-22 fabric gate already proves the ring
+  cross-node bit-exact at N=2/N=3; only the engine-level run is
+  missing).
+- **(5) MEASURED (a772, release, 20-core GB10, Qwen3-0.6B Q8_0 → f32
+  dequant — the honest CPU-path comparison; both ranks on ONE node, the
+  ring still exercises the full NIXL/UCX transport):**
+  - prefill 128 tokens: TP=2 median 3.387s = **37.8 tok/s** vs plain
+    TP=1 4.393s = 29.1 tok/s (**1.30x** — each rank does half the
+    memory-bound matmul work; the ring's transport cost is small at
+    512 KiB collectives).
+  - decode 1 token: TP=2 ~**0.21s/step** vs mono ~0.41s (**2.0x** —
+    compute halves and the 56 per-step ring collectives of 1024 elems
+    (4 KiB) cost ~3.5 ms each: the ~65 µs/segment notification+ack
+    round-trip chain, i.e. the ring's recorded v1 ceiling, is the
+    binding cost at small shapes).
+  - The ring's 0.19-0.25 GB/s cross-node plateau (round 22) bounds
+    cross-node TP throughput: notification batching (one notification
+    per K segments) remains THE round-24 perf lever.
+- **(6) SCOPE + NEXT.** One family this round (llama-class dense
+  attention, f32 weights, CPU kernels directly — not the generic
+  pipeline). Rounds 24+: (a) notification batching in tp-ring (the
+  65 µs/segment chain); (b) more families (gemma/GPT-2/Phi quirks) +
+  the generic-pipeline + quantized-weight paths; (c) sharded lm_head +
+  embedding (the vocab tables are replicated today); (d) the server
+  wiring (rank/world config, `--tp-role`); (e) TP=3 real-model gate +
+  cross-node engine run on the fabric when 9b99 frees; (f) a
+  fixed-dims pure-integer schedule harness under the memory cap (the
+  round-22 NOT-VERIFIED verdict stands; the bridge adds no new proof
+  obligations beyond it).
+
 **STATUS 2026-12-08d (aarch64-port MERGED at 33875ca — MAIN NOW BUILDS
 AND TESTS GREEN ON BOTH ARCHITECTURES; the round-21 blocker is CLOSED.
 Merge agent session, branch `port-merge`: the two LOCAL divergent port
