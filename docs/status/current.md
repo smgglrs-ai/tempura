@@ -1,3 +1,40 @@
+**STATUS 2026-12-08d (aarch64-port MERGED at 33875ca — MAIN NOW BUILDS
+AND TESTS GREEN ON BOTH ARCHITECTURES; the round-21 blocker is CLOSED.
+Merge agent session, branch `port-merge`: the two LOCAL divergent port
+branches merged into current main — `aarch64-gpu-perf` 38797bd (contains
+`aarch64-port` c604474: workspace-compiles chain, kernel-verify/tl2 x86
+gates, build.rs PTX fallback fix; plus the NEON dotprod Q2_0 host-bridge
+vec_dot, the oxide GEMV grid fix for GB10 SM121a, bench_host_sublayers,
+the Bonsai GB10 three-cause diagnosis) AND its sibling `aarch64-neon`
+355f54d (quants_llama_neon.rs: NEON+dotprod vec_dots q4_K/q6_K/q8_0/q4_0,
+direct llama.cpp arch/arm/quants.c translation, runtime dotprod detect +
+generic fallback). The siblings diverged at fe2682a with DISJOINT kernel
+content (gpu-perf kept only its own Q2_0 vec_dot_neon.rs) — both merged,
+complementary. FRESH GATING for post-port main code (the expected new
+x86-only code from the qwen4/TP rounds): (1) ggml/mod.rs gates the
+vec_dot_neon module to aarch64 — the port branch compiled it UNGATED
+(GB10-only dev; the raw #[target_feature(neon,dotprod)] kernel + stdarch
+aarch64 imports are hard errors on x86_64), same pattern as
+quants_llama_neon; (2) engine kv_cache's to_transfer_f16 roundtrip test
+called is_x86_feature_detected! ungated — gated off non-x86 hosts (f16 KV
+storage is F16C-gated by KvCache::new on aarch64 anyway). GATES (both
+arches = the merge's acceptance): X86 fishtank — workspace build PASS,
+workspace test 1064/0, engine nixl battery (nixl152+ucx123: engine-nixl,
+--ignored 7 passed, server-nixl) ALL PASS, pd-quality gemma all-5-arms
+bit-exact nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 all-5-arms
+nll 6270.444003 bits 40b87e71aa2b214d — both EXACTLY the standing
+anchors, zero x86 regression. AARCH64 gx10-a772 — workspace build
+--exclude bench-gpu PASS (0 errors), kernels 536/0 (every NEON vec_dot
+test green on real dotprod hardware incl. the Q2_0 bit-identity test),
+engine 331/0, tp-ring 11/0. SKIPPED (recorded): the bonus 9b99 GPU smoke
+— a foreign 93 GB vLLM engine leaves ~8 GB free on that node; a
+CUDA-feature aarch64 build would risk the box (hygiene rule). RECORDED
+follow-ups: quants_llama.rs unused-import warnings on aarch64 (cosmetic,
+from the neon branch's dispatch move), the engine's f16 KV store stays
+off aarch64 until the NEON f16 attention path lands, q5_K/q3_K/q2_K NEON
+vec_dots + I2S/TL2 LUT paths off x86 remain open (the neon branch's
+recorded list).**
+
 **STATUS 2026-12-08c (branch `qwen4-prefill`: QWEN4 PREFILL RESIDENT —
 the two recorded un-reached items CLOSED. Four staged device arms
 (GDN sublayer, QSA attention, HC mixers, the complete MoE sublayer)
