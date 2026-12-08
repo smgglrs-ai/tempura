@@ -359,10 +359,15 @@ fn main() {
                 // the real mono serving path for quantized GGUFs
                 let qw = quant_weights(&a.model);
                 let mono_bytes: usize = qw
-                    .typed_tensor_names()
+                    .all_typed_names()
                     .iter()
                     .filter_map(|n| qw.get_typed(n).map(|(_, d)| d.len()))
-                    .sum();
+                    .sum::<usize>()
+                    + qw
+                        .f32_tensor_names()
+                        .iter()
+                        .filter_map(|n| qw.get_f32(n).map(|d| d.len() * 4))
+                        .sum::<usize>();
                 println!(
                     "TP-GATE WEIGHTS mono-typed {} bytes ({:.2} GiB)",
                     mono_bytes,

@@ -837,6 +837,19 @@ impl QuantizedWeights {
         self.typed_tensors.keys().cloned().collect()
     }
 
+    /// All names reachable through `get_typed` (owned typed tensors AND
+    /// mmap-registered typed ranges).
+    pub fn all_typed_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.typed_tensors.keys().cloned().collect();
+        v.extend(self.mmap_typed.keys().cloned());
+        v
+    }
+
+    /// Names of the f32-resident tensors (`get_f32`).
+    pub fn f32_tensor_names(&self) -> Vec<String> {
+        self.f32_tensors.keys().cloned().collect()
+    }
+
     pub fn mmap_q4k_names(&self) -> Vec<String> {
         self.mmap_q4k.keys().cloned().collect()
     }
