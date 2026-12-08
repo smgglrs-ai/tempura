@@ -704,7 +704,7 @@ pub fn forward_tp_reference(
     token_ids: &[u32],
 ) -> TpResult<Vec<f32>> {
     let world = shards.len() as u32;
-    assert_eq!(sessions.len(), world);
+    assert_eq!(sessions.len(), world as usize);
     if world == 1 {
         let ar = tempura_kernels::allreduce::CpuAllReduce;
         return forward_tp(config, &shards[0], &mut sessions[0], &ar, token_ids);
