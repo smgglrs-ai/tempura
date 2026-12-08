@@ -12733,9 +12733,7 @@ impl CutileGpuModel {
             cell
         };
         let routed_owned = Arc::try_unwrap(routed).ok()?;
-        let combined = self
-            .rs_q_shared_add(routed_owned, &s_out_exact, &gate_col, m, h)
-            .ok()?;
+        let combined = self.rs_q_shared_add(routed_owned, &s_out_exact, &gate_col, m, h)?;
         self.q4_moe_pf_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(self.download_device_tensor(&combined))
