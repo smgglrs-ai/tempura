@@ -286,8 +286,11 @@ impl RingWire for NixlWire {
 
     fn poll_arrival(&mut self) -> Result<Option<u64>, RingError> {
         if self.arrivals.is_empty() {
-            // take_notifs DRAINS + clears the C map — re-reading without
+            // Fill the C map, then DRAIN+clear it — re-reading without
             // draining would re-deliver old notifications forever.
+            self.agent
+                .get_notifications(&mut self.notifs, None)
+                .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
             let drained = self
                 .notifs
                 .take_notifs()
