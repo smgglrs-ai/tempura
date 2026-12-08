@@ -55,7 +55,7 @@ if [ ! -f "$MODEL" ]; then
 fi
 
 # --- the standing single-instance rule: check VRAM + running servers ---
-read -r VRAM_USED VRAM_TOTAL < <(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits | head -1 | tr -d ' ,' | awk '{print $1, $2}')
+read -r VRAM_USED VRAM_TOTAL < <(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits | head -1 | tr -d ',' | awk '{print $1, $2}')
 if [ "$VRAM_USED" -gt 2000 ]; then
     echo "FAIL: GPU already in use (${VRAM_USED} MiB of ${VRAM_TOTAL} MiB) — the single-instance rule"
     exit 1
