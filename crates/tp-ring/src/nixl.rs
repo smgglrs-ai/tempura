@@ -19,6 +19,7 @@ use crate::driver::{RingError, RingWire, SegmentDest};
 use crate::schedule::{max_seg_elems, predecessor, successor, RingConfig};
 
 /// Registered DRAM buffer of `T` (round-21 `DramBuf` pattern, generic).
+#[derive(Debug)]
 pub struct Dram<T: Copy> {
     pub v: Vec<T>,
     pub handle: Option<RegistrationHandle>,
@@ -33,7 +34,7 @@ impl<T: Copy> Dram<T> {
     }
 }
 
-impl<T: Copy> MemoryRegion for Dram<T> {
+impl<T: Copy + Send + Sync + std::fmt::Debug> MemoryRegion for Dram<T> {
     unsafe fn as_ptr(&self) -> *const u8 {
         self.v.as_ptr() as *const u8
     }
@@ -42,7 +43,7 @@ impl<T: Copy> MemoryRegion for Dram<T> {
     }
 }
 
-impl<T: Copy> NixlDescriptor for Dram<T> {
+impl<T: Copy + Send + Sync + std::fmt::Debug> NixlDescriptor for Dram<T> {
     fn mem_type(&self) -> MemType {
         MemType::Dram
     }
@@ -163,7 +164,7 @@ impl NixlWire {
             stage,
             ack_word,
             ack_pool,
-            ack_reqs: vec![None; ACK_SLOTS],
+            ack_reqs: (0..ACK_SLOTS).map(|_| None).collect(),
             ack_cursor: 0,
             ack_last_posted: 0,
             succ,
@@ -174,10 +175,9 @@ impl NixlWire {
         })
     }
 
-    fn dlist(addr: u64, len: usize) -> Result<XferDescList, RingError> {
+    fn dlist(addr: u64, len: usize) -> Result<XferDescList<'static>, RingError> {
         let mut l = XferDescList::new(MemType::Dram).map_err(|e| RingError(format!("dlist: {e:?}")))?;
-        l.add_desc(addr as usize, len, 0)
-            .map_err(|e| RingError(format!("add_desc: {e:?}")))?;
+        l.add_desc(addr as usize, len, 0);
         Ok(l)
     }
 }
@@ -286,6 +286,7 @@ impl RingWire for NixlWire {
                 .notifs
                 .agents()
                 .filter_map(|a| a.ok())
+                .map(String::from)
                 .collect();
             for agent_name in agent_names {
                 let n = self
