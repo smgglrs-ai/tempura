@@ -177,20 +177,18 @@ mod kani_proofs {
         assert!(lo <= hi && hi <= elems);
     }
 
-    #[kani::proof]
-    #[kani::unwind(16)]
-    fn send_schedule_in_bounds() {
-        let world: u32 = kani::any_where(|w| *w >= 2 && *w <= 3);
-        let elems: usize = kani::any_where(|e| *e >= world as usize && *e <= 8);
-        let seg_elems: usize = kani::any_where(|s| *s >= 1 && *s <= 4);
-        let rank: u32 = kani::any_where(|r| *r < world);
-        let cfg = RingConfig { rank, world, elems, seg_elems, slots: 4 };
-        let sched = send_schedule(&cfg);
-        assert!(!sched.is_empty());
-        for s in &sched {
-            assert!(s.elo < s.ehi && s.ehi <= elems);
-            assert!(s.step < total_steps(world));
-            assert!(s.chunk < world);
-        }
-    }
+    // send_schedule_in_bounds was REMOVED 2026-12-08 after it drove CBMC to
+    // 111 GB on the shared fishtank box (killed by the user; a restart was
+    // killed by the orchestrator). Root cause: four symbolic dims feeding a
+    // SYMBOLIC-SIZED Vec allocation (`vec![zero; total]`) plus nested loops
+    // with symbolic trip counts — 2.4M-step SSA, 72k VCCs, propositional
+    // reduction explosion. The count-then-fill restructure removed the
+    // push-grow paths but NOT the symbolic-size allocation, which is the
+    // blow-up class (the documented UPDATE 4-18 walls, re-learned). The
+    // schedule composition is NOT Kani-verified: it is covered by the
+    // exhaustive unit gates (partition/coverage/alignment properties +
+    // driver bit-exactness vs the order-faithful reference, N=2..4 across
+    // shapes) and the fabric bit-exact gates. Any future schedule harness
+    // must be fixed-dims pure-integer (round-9 pattern) and run under the
+    // memory cap.
 }

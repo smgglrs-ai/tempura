@@ -39,7 +39,17 @@ single-stream ~45 Gb/s. NIXL 1.5.2 + UCX 1.23.0 at ~/.local/{nixl152,ucx123}
 on 9b99+a772 (DRAM stack; a nixl UCX plugin refuses any explicit UCX_TLS
 without cuda_copy when GPUs are visible — pin UCX_NET_DEVICES only, leave
 UCX_TLS unset). The GB10s have NO github ssh access — sync via git bundles
-(~/git-bundles) over ssh; gate: scripts/tp-fabric-smoke/run.sh.
+(~/git-bundles) over ssh; gate: scripts/tp-fabric-smoke/run.sh. RING
+  ALLREDUCE (2026-12-08, TP round 22, branch tp-ring): the crate
+  `crates/tp-ring` — chunked ring reduce-scatter + allgather over NIXL
+  Writes (send_chunk(r,t) = (r-t) mod N over 2N-2 steps; stage slots +
+  reverse-write ack word; order-faithful reference = the spec), gated
+  BIT-EXACT on the real fabric (N=2 cross-node ×3, N=3 with two ranks
+  on one node; scripts/tp-ring/run-gb10-pipeline.sh on 9b99, drives
+  a772 over ssh; loopback N=2..4 + unit gates need no NIXL install).
+  Measured 0.19-0.25 GB/s at 256 KiB-4 MiB (release) — notification/ack
+  round-trip bound, not the wire; engine wiring (kernel-api AllReduce)
+  is round 23+, after the aarch64-port merge.
 
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
@@ -1623,7 +1633,19 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # setup needs one (rustup default = 1.99.1 to match
                          # the system toolchain; the repo's
                          # rust-toolchain.toml nightly-2026-04-03 is for
-                         # cargo oxide only)
+                         # cargo oxide only). Run Kani on FISHTANK only,
+                         # ALWAYS under a memory cap + timeout:
+                         #   systemd-run --user -p MemoryMax=32G \
+                         #     -p MemorySwapMax=0 cargo kani ...
+                         # (ulimit -v fallback if systemd-run is unavailable).
+                         # A runaway harness must die at the cap, never
+                         # threaten the box (2026-12-08: a tp-ring harness
+                         # hit 111 GB on the 125 GB shared fishtank). Before
+                         # writing a harness, check the documented CBMC wall
+                         # classes (docs/status UPDATEs 4-18): symbolic-sized
+                         # heap objects + symbolic trip counts are OUT of
+                         # class -- fixed dims + pure integer arithmetic
+                         # (the round-9 pattern) or the unit-test fallback.
 ./scripts/run-verus.sh   # 640 Verus proof functions, 84 modules
 cargo run -p tempura -- --help   # CLI: serve, pull, list, inspect
 cargo run -p tempura -- serve --model /path/to/model.gguf --port 8080
