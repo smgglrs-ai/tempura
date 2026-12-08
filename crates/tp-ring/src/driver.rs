@@ -339,10 +339,8 @@ mod tests {
                     wires.iter_mut().collect();
                 let ctx_refs: Vec<&mut RingCtx> = ctxs.iter_mut().collect();
                 std::thread::scope(|s| {
-                    for r in 0..world_us {
+                    for (r, (w, c)) in wire_refs.into_iter().zip(ctx_refs).enumerate() {
                         let cfg = RingConfig { rank: r as u32, world, elems, seg_elems: 7, slots: 4 };
-                        let w = &mut *wire_refs[r];
-                        let c = &mut *ctx_refs[r];
                         s.spawn(move || {
                             run_allreduce(w, &cfg, c).unwrap()
                         });
