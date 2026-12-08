@@ -343,9 +343,10 @@ impl KvCache {
                     let compressor = self.compressor.as_ref().unwrap();
                     Cow::Owned(compressor.decompress(c).unwrap())
                 }
-                None => {
-                    Cow::Owned(vec![0.0f32; num_tokens * self.num_kv_heads * self.head_dims[layer]])
-                }
+                None => Cow::Owned(vec![
+                    0.0f32;
+                    num_tokens * self.num_kv_heads * self.head_dims[layer]
+                ]),
             }
         } else if self.use_f16 {
             let len = num_tokens * self.num_kv_heads * self.head_dims[layer];
@@ -368,9 +369,10 @@ impl KvCache {
                     let compressor = self.compressor.as_ref().unwrap();
                     Cow::Owned(compressor.decompress(c).unwrap())
                 }
-                None => {
-                    Cow::Owned(vec![0.0f32; num_tokens * self.num_kv_heads * self.head_dims[layer]])
-                }
+                None => Cow::Owned(vec![
+                    0.0f32;
+                    num_tokens * self.num_kv_heads * self.head_dims[layer]
+                ]),
             }
         } else if self.use_f16 {
             let len = num_tokens * self.num_kv_heads * self.head_dims[layer];
@@ -388,6 +390,47 @@ impl KvCache {
 
     pub fn max_seq_len(&self) -> usize {
         self.max_seq_len
+    }
+
+    /// Serving prefix-cache reseed (CPU twin of
+    /// `CutileKvCache::reseed_prefix`): write a cached per-layer f32 KV
+    /// snapshot (`tokens` tokens) into this cache, leaving exactly the
+    /// state a full prefill of those tokens would have.  f16 storage
+    /// converts through the same RNE helper the prefill append uses, so
+    /// a snapshot read back via `k_data`/`v_data` round-trips
+    /// bit-identically.  Returns false (cache untouched) on shape
+    /// mismatch or compressed storage (recompressing a decompressed
+    /// snapshot is not guaranteed lossless).
+    pub fn reseed_prefix(
+        &mut self,
+        k_data: &[Vec<f32>],
+        v_data: &[Vec<f32>],
+        tokens: usize,
+    ) -> bool {
+        if tokens == 0
+            || self.compressed
+            || k_data.len() != self.num_layers
+            || v_data.len() != self.num_layers
+        {
+            return false;
+        }
+        for layer in 0..self.num_layers {
+            let elems = tokens * self.num_kv_heads * self.head_dims[layer];
+            if k_data[layer].len() < elems || v_data[layer].len() < elems {
+                return false;
+            }
+        }
+        for layer in 0..self.num_layers {
+            let elems = tokens * self.num_kv_heads * self.head_dims[layer];
+            self.append_kv(
+                layer,
+                &k_data[layer][..elems],
+                &v_data[layer][..elems],
+                tokens,
+            );
+        }
+        self.advance(tokens);
+        true
     }
 
     pub fn remaining_capacity(&self) -> usize {
@@ -625,16 +668,33 @@ struct PrefixEntry {
 pub struct PrefixCacheTable {
     entries: HashMap<u64, PrefixEntry>,
     max_entries: usize,
+    /// DRAM budget for cached KV tokens (sum of entry seq_lens).  The
+    /// serving prefix cache holds full f32 KV copies in host memory;
+    /// without a byte-class budget the entry-count cap alone lets a
+    /// handful of long prompts hold unbounded DRAM.
+    max_total_tokens: usize,
+    cached_tokens: usize,
     tick: u64,
     hits: u64,
     tokens_saved: u64,
 }
 
+/// Default serving budget: 8192 cached tokens (~2 GiB f32 KV for an
+/// 8B GQA model at 256 KiB/token).  TEMPURA_PREFIX_CACHE_MAX_TOKENS
+/// overrides.
+pub const DEFAULT_PREFIX_CACHE_MAX_TOKENS: usize = 8192;
+
 impl PrefixCacheTable {
     pub fn new(max_entries: usize) -> Self {
+        Self::with_budget(max_entries, DEFAULT_PREFIX_CACHE_MAX_TOKENS)
+    }
+
+    pub fn with_budget(max_entries: usize, max_total_tokens: usize) -> Self {
         Self {
             entries: HashMap::new(),
             max_entries,
+            max_total_tokens,
+            cached_tokens: 0,
             tick: 0,
             hits: 0,
             tokens_saved: 0,
@@ -659,6 +719,27 @@ impl PrefixCacheTable {
         token_ids: &[u32],
         salt: Option<&str>,
     ) -> Option<PrefixMatch> {
+        self.probe_impl(token_ids, salt, true)
+    }
+
+    /// Advisory probe for the serving reuse path: identical matching to
+    /// [`Self::probe_with_salt`] but WITHOUT the ref_count pin -- a hit
+    /// here must never make an entry un-evictable (serving reuse is
+    /// best-effort; a subsequent miss simply re-prefills).
+    pub fn probe_for_reuse(
+        &mut self,
+        token_ids: &[u32],
+        salt: Option<&str>,
+    ) -> Option<PrefixMatch> {
+        self.probe_impl(token_ids, salt, false)
+    }
+
+    fn probe_impl(
+        &mut self,
+        token_ids: &[u32],
+        salt: Option<&str>,
+        pin: bool,
+    ) -> Option<PrefixMatch> {
         self.tick += 1;
 
         for len in (1..=token_ids.len()).rev() {
@@ -667,7 +748,9 @@ impl PrefixCacheTable {
             if let Some(entry) = self.entries.get_mut(&hash) {
                 if entry.token_ids == prefix {
                     entry.last_used = self.tick;
-                    entry.ref_count += 1;
+                    if pin {
+                        entry.ref_count += 1;
+                    }
                     self.hits += 1;
                     self.tokens_saved += len as u64;
                     return Some(PrefixMatch {
@@ -689,27 +772,57 @@ impl PrefixCacheTable {
         if token_ids.is_empty() || cache.seq_len == 0 {
             return;
         }
-        self.tick += 1;
-
-        if self.entries.len() >= self.max_entries {
-            self.evict_lru();
-        }
-
-        let hash = Self::hash_tokens(token_ids, salt);
         let k_data: Vec<Vec<f32>> = (0..cache.num_layers)
-            .map(|layer| cache.k_slice(layer).to_vec())
+            .map(|layer| cache.k_data(layer, cache.seq_len).into_owned())
             .collect();
         let v_data: Vec<Vec<f32>> = (0..cache.num_layers)
-            .map(|layer| cache.v_slice(layer).to_vec())
+            .map(|layer| cache.v_data(layer, cache.seq_len).into_owned())
             .collect();
+        self.store_kv_with_salt(token_ids, salt, k_data, v_data, cache.seq_len);
+    }
 
+    /// Store an already-extracted per-layer KV snapshot (the serving GPU
+    /// path: the pooled run's host mirror slices).  `seq_len` must equal
+    /// `token_ids.len()` (the prompt's own KV, before any decode).
+    pub fn store_kv_with_salt(
+        &mut self,
+        token_ids: &[u32],
+        salt: Option<&str>,
+        k_data: Vec<Vec<f32>>,
+        v_data: Vec<Vec<f32>>,
+        seq_len: usize,
+    ) {
+        if token_ids.is_empty() || seq_len == 0 || token_ids.len() != seq_len {
+            return;
+        }
+        self.tick += 1;
+
+        // Budget-aware LRU eviction: the entry-count cap AND the DRAM
+        // token budget must both hold before the insert.  Replacing an
+        // existing identical-prefix entry refunds its tokens first.
+        let hash = Self::hash_tokens(token_ids, salt);
+        if let Some(old) = self.entries.remove(&hash) {
+            self.cached_tokens -= old.seq_len;
+        }
+        while self.entries.len() >= self.max_entries
+            || self.cached_tokens + seq_len > self.max_total_tokens
+        {
+            if !self.evict_lru() {
+                // Nothing evictable (everything pinned) or the entry
+                // alone busts the budget -- refuse the store rather than
+                // exceed the cap.
+                return;
+            }
+        }
+
+        self.cached_tokens += seq_len;
         self.entries.insert(
             hash,
             PrefixEntry {
                 token_ids: token_ids.to_vec(),
                 k_data,
                 v_data,
-                seq_len: cache.seq_len,
+                seq_len,
                 ref_count: 0,
                 last_used: self.tick,
             },
@@ -727,7 +840,7 @@ impl PrefixCacheTable {
         }
     }
 
-    fn evict_lru(&mut self) {
+    fn evict_lru(&mut self) -> bool {
         let evict_key = self
             .entries
             .iter()
@@ -736,7 +849,12 @@ impl PrefixCacheTable {
             .map(|(&k, _)| k);
 
         if let Some(key) = evict_key {
-            self.entries.remove(&key);
+            if let Some(entry) = self.entries.remove(&key) {
+                self.cached_tokens -= entry.seq_len;
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -746,6 +864,15 @@ impl PrefixCacheTable {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Total KV tokens currently held (the DRAM budget's live figure).
+    pub fn cached_tokens(&self) -> usize {
+        self.cached_tokens
+    }
+
+    pub fn max_total_tokens(&self) -> usize {
+        self.max_total_tokens
     }
 
     pub fn hit_count(&self) -> u64 {
@@ -788,6 +915,16 @@ pub type SharedPrefixCache = Arc<Mutex<PrefixCacheTable>>;
 
 pub fn new_shared_prefix_cache(max_entries: usize) -> SharedPrefixCache {
     Arc::new(Mutex::new(PrefixCacheTable::new(max_entries)))
+}
+
+pub fn new_shared_prefix_cache_with_budget(
+    max_entries: usize,
+    max_total_tokens: usize,
+) -> SharedPrefixCache {
+    Arc::new(Mutex::new(PrefixCacheTable::with_budget(
+        max_entries,
+        max_total_tokens,
+    )))
 }
 
 // -- Paged KV Cache ---------------------------------------------------------
@@ -1007,7 +1144,9 @@ impl PagedKvCache {
             .map(|_| vec![0.0f32; total_pages * page_stride])
             .collect();
         let max_blocks = max_seq_len.div_ceil(block_size);
-        let block_tables = (0..num_layers).map(|_| BlockTable::new(max_blocks)).collect();
+        let block_tables = (0..num_layers)
+            .map(|_| BlockTable::new(max_blocks))
+            .collect();
 
         Self {
             k_pages,
@@ -2233,10 +2372,10 @@ mod tests {
         let stride = config.num_kv_heads * config.head_dim;
 
         let mut cache = KvCache::new(&config);
-        let k: Vec<f32> = (0..stride).map(|i| i as f32).collect();
+        let k: Vec<f32> = (0..stride * 3).map(|i| i as f32).collect();
         let v = k.clone();
-        cache.append_kv(0, &k, &v, 1);
-        cache.advance(1);
+        cache.append_kv(0, &k, &v, 3);
+        cache.advance(3);
 
         let mut table = PrefixCacheTable::new(10);
 
@@ -2255,6 +2394,119 @@ mod tests {
             .probe_with_salt(&[1, 2, 3], Some("tenant-c"))
             .is_none());
         assert!(table.probe_with_salt(&[1, 2, 3], None).is_none());
+    }
+
+    #[test]
+    fn test_prefix_cache_token_budget_eviction() {
+        // The DRAM budget: entries are evicted LRU until a new store
+        // fits; an entry larger than the whole budget is refused.
+        let config = ModelConfig::tiny_test();
+        let stride = config.num_kv_heads * config.head_dim;
+        let mut cache = KvCache::new(&config);
+        let k: Vec<f32> = vec![0.5; stride * 4];
+        let v = k.clone();
+        cache.append_kv(0, &k, &v, 4);
+        cache.advance(4);
+
+        let mut table = PrefixCacheTable::with_budget(16, 10);
+        table.store(&[1, 2, 3, 4], &cache);
+        table.store(&[5, 6, 7, 8], &cache);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.cached_tokens(), 8);
+
+        // A 4-token entry over a 10-token budget with 8 live: evicts the
+        // LRU entry to fit.
+        table.store(&[9, 10, 11, 12], &cache);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.cached_tokens(), 8);
+        assert!(table.probe(&[1, 2, 3, 4]).is_none(), "LRU entry evicted");
+        assert!(table.probe(&[9, 10, 11, 12]).is_some());
+    }
+
+    #[test]
+    fn test_prefix_cache_oversized_entry_refused() {
+        let config = ModelConfig::tiny_test();
+        let stride = config.num_kv_heads * config.head_dim;
+        let mut cache = KvCache::new(&config);
+        let k: Vec<f32> = vec![0.25; stride * 8];
+        let v = k.clone();
+        cache.append_kv(0, &k, &v, 8);
+        cache.advance(8);
+
+        let mut table = PrefixCacheTable::with_budget(16, 4);
+        table.store(&[1, 2, 3, 4, 5, 6, 7, 8], &cache);
+        assert_eq!(table.len(), 0, "entry larger than the budget is refused");
+        assert_eq!(table.cached_tokens(), 0);
+    }
+
+    #[test]
+    fn test_prefix_cache_probe_for_reuse_does_not_pin() {
+        // Advisory probes must not make entries un-evictable.
+        let config = ModelConfig::tiny_test();
+        let stride = config.num_kv_heads * config.head_dim;
+        let mut cache = KvCache::new(&config);
+        let k: Vec<f32> = vec![0.75; stride * 2];
+        let v = k.clone();
+        cache.append_kv(0, &k, &v, 2);
+        cache.advance(2);
+
+        let mut table = PrefixCacheTable::new(1);
+        table.store(&[1, 2], &cache);
+        assert!(table.probe_for_reuse(&[1, 2], None).is_some());
+        assert_eq!(table.tokens_saved(), 2);
+
+        // max_entries=1: the next store must be able to evict the
+        // probed entry (a pinned entry would block eviction and the
+        // store would be refused).
+        table.store(&[3, 4], &cache);
+        assert_eq!(table.len(), 1);
+        assert!(table.probe(&[3, 4]).is_some());
+        assert!(table.probe(&[1, 2]).is_none());
+    }
+
+    #[test]
+    fn test_kv_cache_reseed_prefix_roundtrip() {
+        // The serving-reuse core: a snapshot taken from a cache that
+        // prefilled N tokens, written into a FRESH cache, reproduces the
+        // original's KV bit-for-bit.
+        let config = ModelConfig::tiny_test();
+        let stride = config.num_kv_heads * config.head_dim;
+
+        let mut orig = KvCache::new(&config);
+        let layers = orig.num_layers;
+        let n = 5;
+        let k: Vec<f32> = (0..stride * n * layers)
+            .map(|i| (i % 97) as f32 * 0.03)
+            .collect();
+        let v: Vec<f32> = (0..stride * n * layers)
+            .map(|i| (i % 89) as f32 * -0.02)
+            .collect();
+        for l in 0..layers {
+            let ks = &k[l * stride * n..(l + 1) * stride * n];
+            let vs = &v[l * stride * n..(l + 1) * stride * n];
+            orig.append_kv(l, ks, vs, n);
+        }
+        orig.advance(n);
+
+        let mut table = PrefixCacheTable::new(4);
+        let tokens: Vec<u32> = (0..n as u32).map(|i| i + 7).collect();
+        table.store(&tokens, &orig);
+
+        let m = table.probe_for_reuse(&tokens, None).unwrap();
+        assert_eq!(m.matched_len, n);
+
+        let mut fresh = KvCache::new(&config);
+        assert!(fresh.reseed_prefix(&m.k_data, &m.v_data, m.matched_len));
+        assert_eq!(fresh.seq_len, n);
+        for l in 0..layers {
+            assert_eq!(fresh.k_data(l, n).as_ref(), orig.k_data(l, n).as_ref());
+            assert_eq!(fresh.v_data(l, n).as_ref(), orig.v_data(l, n).as_ref());
+        }
+
+        // Shape mismatch refuses instead of panicking.
+        let mut small = KvCache::new(&config);
+        assert!(!small.reseed_prefix(&m.k_data[..1], &m.v_data, m.matched_len));
+        assert_eq!(small.seq_len, 0);
     }
 
     #[test]
@@ -2287,84 +2539,84 @@ mod tests {
 
 #[cfg(kani)]
 mod cutile_pool_proofs {
-// ------------------------------------------------------------------
-// Mirrors of CutileKvCache pool-path index math (engine/src/
-// cutile_kv_cache.rs is `cutile`-gated, so its harnesses would never
-// run in the default-feature CI kani job; the arithmetic is restated
-// here 1:1 with the source function named in each harness).
-// ------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Mirrors of CutileKvCache pool-path index math (engine/src/
+    // cutile_kv_cache.rs is `cutile`-gated, so its harnesses would never
+    // run in the default-feature CI kani job; the arithmetic is restated
+    // here 1:1 with the source function named in each harness).
+    // ------------------------------------------------------------------
 
-/// Mirrors CutileKvCache::effective_dims (MLA arm): the latent row is
-/// padded up to the next power of two -- the pool width is pow2,
-/// >= cache_dim, and < 2x cache_dim (no over-allocation).
-#[kani::proof]
-#[kani::unwind(7)]
-fn cutile_mla_pool_width_pow2_pad() {
-    let kv_lora: usize = kani::any();
-    let rope: usize = kani::any();
-    kani::assume(kv_lora >= 1 && kv_lora <= 24);
-    kani::assume(rope >= 1 && rope <= 16);
-    let cache_dim = kv_lora + rope;
-    let mut hd = 1usize;
-    while hd < cache_dim {
-        hd *= 2;
+    /// Mirrors CutileKvCache::effective_dims (MLA arm): the latent row is
+    /// padded up to the next power of two -- the pool width is pow2,
+    /// >= cache_dim, and < 2x cache_dim (no over-allocation).
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn cutile_mla_pool_width_pow2_pad() {
+        let kv_lora: usize = kani::any();
+        let rope: usize = kani::any();
+        kani::assume(kv_lora >= 1 && kv_lora <= 24);
+        kani::assume(rope >= 1 && rope <= 16);
+        let cache_dim = kv_lora + rope;
+        let mut hd = 1usize;
+        while hd < cache_dim {
+            hd *= 2;
+        }
+        assert!(hd >= cache_dim);
+        assert!(hd < 2 * cache_dim);
+        assert!(hd.is_power_of_two());
     }
-    assert!(hd >= cache_dim);
-    assert!(hd < 2 * cache_dim);
-    assert!(hd.is_power_of_two());
-}
 
-/// Mirrors CutileKvCache::pages_for_tokens: page coverage is exact at
-/// page granularity.
-#[kani::proof]
-fn cutile_pages_for_tokens_covers() {
-    let tokens: usize = kani::any();
-    kani::assume(tokens <= 1024);
-    // PAGED_BLOCK_SIZE (cutile-gated const; value pinned here from
-    // kernels/src/cutile_flash_attention.rs)
-    let block = 16usize;
-    let pages = tokens.div_ceil(block);
-    assert!(pages * block >= tokens);
-    if tokens > 0 {
-        assert!(pages >= 1);
-        assert!((pages - 1) * block < tokens);
+    /// Mirrors CutileKvCache::pages_for_tokens: page coverage is exact at
+    /// page granularity.
+    #[kani::proof]
+    fn cutile_pages_for_tokens_covers() {
+        let tokens: usize = kani::any();
+        kani::assume(tokens <= 1024);
+        // PAGED_BLOCK_SIZE (cutile-gated const; value pinned here from
+        // kernels/src/cutile_flash_attention.rs)
+        let block = 16usize;
+        let pages = tokens.div_ceil(block);
+        assert!(pages * block >= tokens);
+        if tokens > 0 {
+            assert!(pages >= 1);
+            assert!((pages - 1) * block < tokens);
+        }
     }
-}
 
-/// Mirrors CutileKvCache::append_host: dst = seq_len * stride and
-/// src_len = num_new_tokens * stride stay inside the per-layer mirror
-/// whenever seq_len + num_new_tokens <= capacity (tokens).
-#[kani::proof]
-fn cutile_append_host_offset_in_bounds() {
-    let seq_len: usize = kani::any();
-    let num_new: usize = kani::any();
-    let stride: usize = kani::any();
-    let capacity: usize = kani::any();
-    kani::assume(stride >= 1 && stride <= 64);
-    kani::assume(capacity >= 1 && capacity <= 32);
-    // modeled as num_new <= capacity - seq_len (a direct
-    // seq_len + num_new <= capacity assume overflows on symbolic
-    // usize near usize::MAX before the property is even stated)
-    kani::assume(seq_len <= capacity);
-    kani::assume(num_new >= 1 && num_new <= capacity - seq_len);
-    let dst = seq_len * stride;
-    let src_len = num_new * stride;
-    assert!(dst + src_len <= capacity * stride);
-}
+    /// Mirrors CutileKvCache::append_host: dst = seq_len * stride and
+    /// src_len = num_new_tokens * stride stay inside the per-layer mirror
+    /// whenever seq_len + num_new_tokens <= capacity (tokens).
+    #[kani::proof]
+    fn cutile_append_host_offset_in_bounds() {
+        let seq_len: usize = kani::any();
+        let num_new: usize = kani::any();
+        let stride: usize = kani::any();
+        let capacity: usize = kani::any();
+        kani::assume(stride >= 1 && stride <= 64);
+        kani::assume(capacity >= 1 && capacity <= 32);
+        // modeled as num_new <= capacity - seq_len (a direct
+        // seq_len + num_new <= capacity assume overflows on symbolic
+        // usize near usize::MAX before the property is even stated)
+        kani::assume(seq_len <= capacity);
+        kani::assume(num_new >= 1 && num_new <= capacity - seq_len);
+        let dst = seq_len * stride;
+        let src_len = num_new * stride;
+        assert!(dst + src_len <= capacity * stride);
+    }
 
-/// Mirrors CutileKvCache::kv_base_byte_offset: the run's element
-/// offset stays within a pool sized for total_pages.
-#[kani::proof]
-fn cutile_kv_base_offset_in_bounds() {
-    let base_page: usize = kani::any();
-    let total_pages: usize = kani::any();
-    let kv_dim: usize = kani::any();
-    kani::assume(kv_dim >= 1 && kv_dim <= 128);
-    kani::assume(total_pages >= 1 && total_pages <= 16);
-    kani::assume(base_page < total_pages);
-    // PAGED_BLOCK_SIZE (cutile-gated const; value pinned here from
-    // kernels/src/cutile_flash_attention.rs)
-    let block = 16usize;
-    assert!(base_page * block * kv_dim < total_pages * block * kv_dim);
-}
+    /// Mirrors CutileKvCache::kv_base_byte_offset: the run's element
+    /// offset stays within a pool sized for total_pages.
+    #[kani::proof]
+    fn cutile_kv_base_offset_in_bounds() {
+        let base_page: usize = kani::any();
+        let total_pages: usize = kani::any();
+        let kv_dim: usize = kani::any();
+        kani::assume(kv_dim >= 1 && kv_dim <= 128);
+        kani::assume(total_pages >= 1 && total_pages <= 16);
+        kani::assume(base_page < total_pages);
+        // PAGED_BLOCK_SIZE (cutile-gated const; value pinned here from
+        // kernels/src/cutile_flash_attention.rs)
+        let block = 16usize;
+        assert!(base_page * block * kv_dim < total_pages * block * kv_dim);
+    }
 }

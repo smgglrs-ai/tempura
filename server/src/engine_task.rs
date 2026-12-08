@@ -28,6 +28,9 @@ pub struct EngineRequest {
     pub params: SamplingParams,
     pub eos_token: Option<u32>,
     pub seed: u64,
+    /// Tenant isolation for the serving prefix cache (OpenAI-compatible
+    /// extension): requests with different salts never share cached KV.
+    pub cache_salt: Option<String>,
     pub response_tx: mpsc::Sender<EngineEvent>,
 }
 
@@ -40,6 +43,9 @@ struct ActiveSession {
     prefill_tokens: Vec<u32>,
     prefill_offset: usize,
     prefill_done: bool,
+    /// The prompt's KV has been offered to the serving prefix cache
+    /// (stores happen once, at prefill completion).
+    prefix_stored: bool,
     response_tx: mpsc::Sender<EngineEvent>,
 }
 
@@ -135,9 +141,7 @@ impl ActiveSession {
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => false,
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => true,
         };
-        self.generated.len() >= self.max_new_tokens
-            || self.eos_token == Some(token)
-            || client_gone
+        self.generated.len() >= self.max_new_tokens || self.eos_token == Some(token) || client_gone
     }
 
     /// Sample the next token from `logits` (with penalties), emit it, and
@@ -171,6 +175,28 @@ impl ActiveSession {
         let logits = model.forward(&mut self.session, &[last_token]);
         self.sample_and_emit(model, logits)
     }
+}
+
+/// CPU-model reseed arm of [`EngineTask::try_prefix_reuse`]: the
+/// session's own (non-paged, non-compressed) KvCache takes the cached
+/// span.  Free-standing so both cfg arms share it without borrowing
+/// `self` against `sessions`.
+fn reseed_cpu_session(
+    sessions: &mut HashMap<String, ActiveSession>,
+    id: &str,
+    m: &tempura_engine::PrefixMatch,
+    matched: usize,
+) -> bool {
+    let Some(entry) = sessions.get_mut(id) else {
+        return false;
+    };
+    if entry.session.paged_cache.is_some() {
+        return false;
+    }
+    entry
+        .session
+        .cache
+        .reseed_prefix(&m.k_data, &m.v_data, matched)
 }
 
 /// Parse TEMPURA_CCD_CORES env var.
@@ -208,6 +234,17 @@ pub struct EngineTask {
     /// Full request payloads; the scheduler queues carry only the
     /// lightweight InferenceRequest projection.
     payloads: HashMap<String, EngineRequest>,
+    /// Serving prefix cache (multi-turn KV reuse): hashed full-prompt
+    /// entries holding the prompt's per-layer f32 KV, keyed with the
+    /// request's cache_salt (tenant isolation).  On admission a hit
+    /// reseeds the session's KV with the matched span; at prefill
+    /// completion the prompt's KV is stored.  None =
+    /// TEMPURA_NO_PREFIX_CACHE=1 or a model family whose session state
+    /// goes beyond KV (hybrid DeltaNet / qwen4 / MLA / gemma4) -- reuse
+    /// would be unsound there.
+    prefix_cache: Option<tempura_engine::SharedPrefixCache>,
+    /// Cached eligibility verdict for `prefix_cache` (family check).
+    prefix_eligible: bool,
     /// Process-shared GPU KV page pool (p24-kv-swap).  None = CPU model,
     /// pool creation failed, or TEMPURA_NO_KV_POOL=1 -- the engine runs
     /// the per-session CPU path.
@@ -262,6 +299,39 @@ impl EngineTask {
         // which is kept for future use but no longer wires a Rayon pool here.
         let _ = parse_ccd_cores_env();
         let _ = &draft_model;
+        // Prefix-cache eligibility: reuse is sound only when the session
+        // state at position N is fully captured by the KV cache (plain
+        // attention families).  Hybrid DeltaNet / qwen4 / MLA / gemma4
+        // carry recurrence, indexer, latent or PLE state the cache does
+        // not hold -- a hit there must degrade to a full re-prefill.
+        let cfg = model.config();
+        let prefix_eligible = cfg.num_deltanet_layers() == 0
+            && cfg.qwen4.is_none()
+            && cfg.mla.is_none()
+            && cfg.gemma4.is_none();
+        let prefix_cache = if std::env::var("TEMPURA_NO_PREFIX_CACHE").as_deref() == Ok("1") {
+            None
+        } else {
+            let max_tokens = std::env::var("TEMPURA_PREFIX_CACHE_MAX_TOKENS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&t| t > 0)
+                .unwrap_or(tempura_engine::DEFAULT_PREFIX_CACHE_MAX_TOKENS);
+            Some(tempura_engine::new_shared_prefix_cache_with_budget(
+                128, max_tokens,
+            ))
+        };
+        // EAGLE-3 head speculation conditions the head on the target's
+        // per-chunk hidden-state taps; a reused prefix never produces
+        // taps for its span, so reuse is disabled when a head is loaded
+        // (correctness holds either way -- verify is output-equivalent
+        // -- but the head's own position bookkeeping assumes it saw
+        // every prompt token).
+        #[cfg(feature = "cutile")]
+        let eagle_active = model.eagle_new_kv_pool().is_some();
+        #[cfg(not(feature = "cutile"))]
+        let eagle_active = false;
+        let prefix_eligible = prefix_eligible && !eagle_active;
         Self {
             model,
             #[cfg(feature = "cutile")]
@@ -269,6 +339,8 @@ impl EngineTask {
             rx,
             scheduler,
             payloads: HashMap::new(),
+            prefix_cache,
+            prefix_eligible,
             #[cfg(feature = "cutile")]
             kv_pool: None,
             #[cfg(feature = "cutile")]
@@ -290,6 +362,14 @@ impl EngineTask {
             #[cfg(feature = "cutile")]
             spec_stats: SpecStats::default(),
         }
+    }
+
+    /// Override the serving prefix cache (tests share the Arc to read
+    /// counters; a future extension can share it with AppState for
+    /// /metrics).
+    pub fn with_prefix_cache(mut self, cache: tempura_engine::SharedPrefixCache) -> Self {
+        self.prefix_cache = Some(cache);
+        self
     }
 
     /// Create the shared KV pool on first use (lazily: the model may not
@@ -334,10 +414,7 @@ impl EngineTask {
         if std::env::var("TEMPURA_NO_KV_POOL").as_deref() == Ok("1") {
             return;
         }
-        self.draft_kv_pool = self
-            .draft_model
-            .as_ref()
-            .and_then(|m| m.new_kv_pool());
+        self.draft_kv_pool = self.draft_model.as_ref().and_then(|m| m.new_kv_pool());
         if self.draft_kv_pool.is_some() {
             eprintln!(
                 "[engine] speculative decoding enabled (draft pool up, K={})",
@@ -483,6 +560,135 @@ impl EngineTask {
         }
     }
 
+    /// Minimum matched span (tokens) worth reseeding: below this the
+    /// mirror write + upload costs more than the saved prefill.
+    const MIN_PREFIX_REUSE_TOKENS: usize = 32;
+
+    fn prefix_salt(&self, id: &str) -> Option<String> {
+        self.payloads.get(id).and_then(|p| p.cache_salt.clone())
+    }
+
+    /// Prefix-cache counters (hits, tokens_saved, entries, cached
+    /// tokens) for tests and observability; None when disabled.
+    pub fn prefix_cache_stats(&self) -> Option<(u64, u64, usize, usize)> {
+        let table = self.prefix_cache.as_ref()?.lock().ok()?;
+        Some((
+            table.hit_count(),
+            table.tokens_saved(),
+            table.len(),
+            table.cached_tokens(),
+        ))
+    }
+
+    /// Probe the serving prefix cache for `id`'s prompt and reseed the
+    /// session's KV with the matched span (GPU: the pooled run via
+    /// `reseed_prefix`; CPU: the session's own cache).  On any mismatch
+    /// or failure the session is left at offset 0 -- a full prefill,
+    /// exactly the pre-cache behavior.  The match is capped at
+    /// prompt_len-1: the last prompt token must still run through the
+    /// forward to produce the first token's logits.
+    fn try_prefix_reuse(&mut self, sessions: &mut HashMap<String, ActiveSession>, id: &str) {
+        if !self.prefix_eligible || self.prefix_cache.is_none() {
+            return;
+        }
+        let (prompt_len, prompt) = match sessions.get(id) {
+            Some(e) => (e.prefill_tokens.len(), e.prefill_tokens.clone()),
+            None => return,
+        };
+        if prompt_len < Self::MIN_PREFIX_REUSE_TOKENS + 1 {
+            return;
+        }
+        let salt = self.prefix_salt(id);
+        let m = {
+            let Ok(mut table) = self.prefix_cache.as_ref().unwrap().lock() else {
+                return;
+            };
+            table
+                .probe_for_reuse(&prompt, salt.as_deref())
+                .filter(|m| m.matched_len >= Self::MIN_PREFIX_REUSE_TOKENS)
+                .map(|m| tempura_engine::PrefixMatch {
+                    matched_len: m.matched_len.min(prompt_len - 1),
+                    k_data: m.k_data,
+                    v_data: m.v_data,
+                })
+        };
+        let Some(m) = m else {
+            return;
+        };
+        let matched = m.matched_len;
+
+        #[cfg(feature = "cutile")]
+        let reseeded = match self.kv_caches.get_mut(id) {
+            Some(kv) => kv.reseed_prefix(&m.k_data, &m.v_data, matched),
+            None => reseed_cpu_session(sessions, id, &m, matched),
+        };
+        #[cfg(not(feature = "cutile"))]
+        let reseeded = reseed_cpu_session(sessions, id, &m, matched);
+        if !reseeded {
+            return; // full prefill, the pre-cache behavior
+        }
+        let entry = sessions.get_mut(id).expect("prompt session");
+        entry.prefill_offset = matched;
+        entry.session.position = matched;
+        if let Ok(mut sched) = self.scheduler.lock() {
+            sched.note_prefix_matched(id, matched);
+        }
+        eprintln!(
+            "[engine] prefix cache hit for {id}: {matched}/{} prompt tokens reused",
+            prompt_len
+        );
+    }
+
+    /// Offer the completed prompt's KV to the prefix cache.  GPU path:
+    /// sync the pooled run's host mirror and store the per-layer
+    /// slices; CPU path: store straight from the session's cache.
+    fn store_prompt_prefix(&mut self, sessions: &mut HashMap<String, ActiveSession>, id: &str) {
+        if !self.prefix_eligible || self.prefix_cache.is_none() {
+            return;
+        }
+        let Some(entry) = sessions.get_mut(id) else {
+            return;
+        };
+        if entry.prefix_stored {
+            return;
+        }
+        entry.prefix_stored = true;
+        let prompt = entry.prefill_tokens.clone();
+
+        #[cfg(feature = "cutile")]
+        if let Some(kv) = self.kv_caches.get_mut(id) {
+            let len = prompt.len();
+            if len == 0 || kv.seq_len() != len {
+                return; // decode already advanced past the prompt
+            }
+            if let Err(e) = kv.sync_host_from_device(len) {
+                eprintln!("[engine] prefix-cache store skipped for {id}: sync failed: {e}");
+                return;
+            }
+            let n_layers = kv.n_layers();
+            let k_data = (0..n_layers)
+                .map(|l| kv.get_kv_host_slices(l, len).0.to_vec())
+                .collect();
+            let v_data = (0..n_layers)
+                .map(|l| kv.get_kv_host_slices(l, len).1.to_vec())
+                .collect();
+            let salt = self.prefix_salt(id);
+            if let Ok(mut table) = self.prefix_cache.as_ref().unwrap().lock() {
+                table.store_kv_with_salt(&prompt, salt.as_deref(), k_data, v_data, len);
+            }
+            return;
+        }
+
+        let entry = sessions.get_mut(id).expect("prompt session");
+        if entry.session.paged_cache.is_some() || entry.prefill_tokens.is_empty() {
+            return;
+        }
+        let salt = self.prefix_salt(id);
+        if let Ok(mut table) = self.prefix_cache.as_ref().unwrap().lock() {
+            table.store_with_salt(&prompt, &entry.session.cache, salt.as_deref());
+        }
+    }
+
     /// One chunk of prefill for `id` on its pooled run (GPU mode).
     /// Returns true when the request finished.
     #[cfg(feature = "cutile")]
@@ -550,6 +756,12 @@ impl EngineTask {
         #[cfg(feature = "cutile")]
         {
             self.eagle_prefill_hook(sessions, id, start, chunk_len, done_prefill);
+        }
+        if done_prefill {
+            // Multi-turn KV reuse: the prompt's KV is now complete (no
+            // decode step has advanced the run yet) -- offer it to the
+            // prefix cache.
+            self.store_prompt_prefix(sessions, id);
         }
         finished
     }
@@ -677,18 +889,12 @@ impl EngineTask {
                                 None => self.model.forward(&mut entry.session, &[last]),
                             };
                         if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
-                            eprintln!(
-                                "[tick-timing] qwen4 m=1 forward={:?}",
-                                t_smp.elapsed()
-                            );
+                            eprintln!("[tick-timing] qwen4 m=1 forward={:?}", t_smp.elapsed());
                         }
                         let t_emit = std::time::Instant::now();
                         let d = entry.sample_and_emit(self.model.as_ref(), logits);
                         if std::env::var("TEMPURA_ENGINE_DEBUG_TICKS").is_ok() {
-                            eprintln!(
-                                "[tick-timing] qwen4 m=1 sample+emit={:?}",
-                                t_emit.elapsed()
-                            );
+                            eprintln!("[tick-timing] qwen4 m=1 sample+emit={:?}", t_emit.elapsed());
                         }
                         d
                     }
@@ -834,7 +1040,11 @@ impl EngineTask {
             .map(|id| self.kv_caches.remove(id).expect("kv"))
             .collect();
         if dbg_timing {
-            eprintln!("[tick-timing] m={} prep={:?}", stepped.len(), t_prep.elapsed());
+            eprintln!(
+                "[tick-timing] m={} prep={:?}",
+                stepped.len(),
+                t_prep.elapsed()
+            );
         }
         let t_fwd = std::time::Instant::now();
         // Pure-greedy sessions (temperature 0, no penalties -- the A/B and
@@ -1066,7 +1276,10 @@ impl EngineTask {
                 .collect();
             for id in spec_ids {
                 if decode_ids.contains(id.as_str())
-                    && sessions.get(&id).map(|e| e.params.is_greedy()).unwrap_or(false)
+                    && sessions
+                        .get(&id)
+                        .map(|e| e.params.is_greedy())
+                        .unwrap_or(false)
                     && self.kv_caches.contains_key(&id)
                 {
                     act.push(id);
@@ -1105,11 +1318,7 @@ impl EngineTask {
         for (i, id) in ready.iter().enumerate() {
             let entry = sessions.get(id).expect("spec decode session");
             feeds[i] = *entry.generated.last().expect("decode has a last token");
-            let base = self
-                .kv_caches
-                .get(id)
-                .map(|kv| kv.seq_len())
-                .unwrap_or(0);
+            let base = self.kv_caches.get(id).map(|kv| kv.seq_len()).unwrap_or(0);
             debug_assert_eq!(base, sessions.get(id).unwrap().session.position);
             let dc = self.draft_caches.get_mut(id).expect("draft cache");
             let dkv = dc.kv.as_mut().expect("draft kv");
@@ -1123,8 +1332,7 @@ impl EngineTask {
         // in `dkvs[..m]` (owner[s] maps slot -> session); a session that
         // stops drafting (pool tight, non-token row) is swap-removed to
         // the tail and keeps whatever proposals it already collected.
-        let mut dkvs: Vec<tempura_engine::cutile_kv_cache::CutileKvCache> =
-            Vec::with_capacity(n);
+        let mut dkvs: Vec<tempura_engine::cutile_kv_cache::CutileKvCache> = Vec::with_capacity(n);
         for id in &ready {
             dkvs.push(
                 self.draft_caches
@@ -1161,12 +1369,8 @@ impl EngineTask {
             let toks: Vec<u32> = (0..m).map(|s| feeds[owner[s]]).collect();
             let pos: Vec<u32> = dkvs[..m].iter().map(|kv| kv.seq_len() as u32).collect();
             let greedy = vec![true; m];
-            let out = draft_model.forward_batch_with_kvs_greedy(
-                &toks,
-                &pos,
-                &mut dkvs[..m],
-                &greedy,
-            );
+            let out =
+                draft_model.forward_batch_with_kvs_greedy(&toks, &pos, &mut dkvs[..m], &greedy);
             match out {
                 Some(rows) => {
                     for (s, row) in rows.into_iter().enumerate() {
@@ -1374,9 +1578,12 @@ impl EngineTask {
             *entry.generated.last().expect("decode has a last token")
         };
         let kv = self.kv_caches.get_mut(id).expect("target kv");
-        let out = self
-            .model
-            .forward_batch_with_kvs_greedy(&[last], &[base as u32], std::slice::from_mut(kv), &[true]);
+        let out = self.model.forward_batch_with_kvs_greedy(
+            &[last],
+            &[base as u32],
+            std::slice::from_mut(kv),
+            &[true],
+        );
         let Some(rows) = out else {
             return false;
         };
@@ -1456,9 +1663,7 @@ impl EngineTask {
         chunk_len: usize,
         done: bool,
     ) {
-        if !self.model.eagle_active()
-            || std::env::var("TEMPURA_NO_EAGLE").as_deref() == Ok("1")
-        {
+        if !self.model.eagle_active() || std::env::var("TEMPURA_NO_EAGLE").as_deref() == Ok("1") {
             return;
         }
         let prompt: Vec<u32> = {
@@ -1600,14 +1805,10 @@ impl EngineTask {
         // conditioning) + carry refresh (verify tap row n_em-1).
         {
             let es = self.eagle_states.get_mut(id).expect("eagle state");
-            if !self.model.eagle_post_verify(
-                &mut es.kv,
-                &es.anchor,
-                last,
-                &emitted,
-                base,
-                j,
-            ) {
+            if !self
+                .model
+                .eagle_post_verify(&mut es.kv, &es.anchor, last, &emitted, base, j)
+            {
                 es.failed = true;
             }
         }
@@ -1741,6 +1942,7 @@ impl EngineTask {
                         prefill_tokens: req.token_ids.clone(),
                         prefill_offset: 0,
                         prefill_done: false,
+                        prefix_stored: false,
                         response_tx: req.response_tx.clone(),
                     },
                 );
@@ -1778,9 +1980,13 @@ impl EngineTask {
                             if let Ok(mut sched) = self.scheduler.lock() {
                                 sched.requeue_active(&id);
                             }
+                            continue;
                         }
                     }
                 }
+                // Multi-turn KV reuse: seed the session with the longest
+                // cached prompt prefix (no-op without a hit).
+                self.try_prefix_reuse(&mut sessions, &id);
             }
 
             let gpu_mode = {
@@ -1833,6 +2039,11 @@ impl EngineTask {
                 for id in &ids {
                     let entry = sessions.get_mut(id).unwrap();
                     let done = entry.step(self.model.as_ref());
+                    if entry.prefill_done && !entry.prefix_stored {
+                        // Prompt prefill just completed -- offer its KV
+                        // to the prefix cache (multi-turn reuse).
+                        self.store_prompt_prefix(&mut sessions, id);
+                    }
                     if done {
                         completed.push(id.clone());
                     }
@@ -1869,9 +2080,18 @@ impl EngineTask {
                     .iter()
                     .map(|(id, e)| {
                         #[cfg(feature = "cutile")]
-                        let kv = self.kv_caches.get(id).map(|k| {
-                            format!("kv_seq={} base={} pages={}", k.seq_len(), k.base_page(), k.run_pages())
-                        }).unwrap_or_else(|| "kv=-".into());
+                        let kv = self
+                            .kv_caches
+                            .get(id)
+                            .map(|k| {
+                                format!(
+                                    "kv_seq={} base={} pages={}",
+                                    k.seq_len(),
+                                    k.base_page(),
+                                    k.run_pages()
+                                )
+                            })
+                            .unwrap_or_else(|| "kv=-".into());
                         #[cfg(not(feature = "cutile"))]
                         let kv = String::new();
                         format!(
@@ -1914,9 +2134,7 @@ impl EngineTask {
                     .scheduler
                     .lock()
                     .map(|s| {
-                        s.pending_count() == 0
-                            && s.preempted_count() == 0
-                            && s.active_count() == 0
+                        s.pending_count() == 0 && s.preempted_count() == 0 && s.active_count() == 0
                     })
                     .unwrap_or(true)
                 && self.payloads.is_empty();
@@ -1966,13 +2184,81 @@ mod tests {
     fn make_model() -> Arc<dyn InferenceModel> {
         let config = ModelConfig::tiny_test();
         let pipeline = KernelPipeline::cpu_verified();
-        Arc::new(TestModel::new(config, pipeline))
+        let mut model = TestModel::new(config, pipeline);
+        // Random weights: a weights-less TransformerModel returns zero
+        // logits WITHOUT touching the session KV cache -- the prefix
+        // cache tests need real forwards.
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_f32(&mut self) -> f32 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((self.0 >> 33) as f32 / u32::MAX as f32 - 0.5) * 0.2
+            }
+            fn vec(&mut self, n: usize) -> Vec<f32> {
+                (0..n).map(|_| self.next_f32()).collect()
+            }
+        }
+        struct RandomLoader(std::collections::HashMap<String, Vec<f32>>);
+        impl tempura_engine::loader::WeightLoader for RandomLoader {
+            fn load_tensor(
+                &self,
+                name: &str,
+            ) -> Result<Vec<f32>, tempura_engine::loader::LoadError> {
+                self.0
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| tempura_engine::loader::LoadError::MissingTensor(name.into()))
+            }
+            fn tensor_names(&self) -> Vec<String> {
+                self.0.keys().cloned().collect()
+            }
+        }
+        let cfg = model.config().clone();
+        let h = cfg.hidden_size;
+        let v = cfg.vocab_size;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        let mut rng = Lcg(0x5EED_1234);
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert("model.embed_tokens.weight".to_string(), rng.vec(v * h));
+        tensors.insert("model.norm.weight".to_string(), vec![1.0; h]);
+        tensors.insert("lm_head.weight".to_string(), rng.vec(v * h));
+        for i in 0..cfg.num_layers {
+            let p = format!("model.layers.{i}");
+            tensors.insert(format!("{p}.input_layernorm.weight"), vec![1.0; h]);
+            tensors.insert(format!("{p}.post_attention_layernorm.weight"), vec![1.0; h]);
+            tensors.insert(format!("{p}.self_attn.q_proj.weight"), rng.vec(q_dim * h));
+            tensors.insert(format!("{p}.self_attn.k_proj.weight"), rng.vec(kv_dim * h));
+            tensors.insert(format!("{p}.self_attn.v_proj.weight"), rng.vec(kv_dim * h));
+            tensors.insert(format!("{p}.self_attn.o_proj.weight"), rng.vec(h * q_dim));
+            tensors.insert(format!("{p}.mlp.gate_proj.weight"), rng.vec(inter * h));
+            tensors.insert(format!("{p}.mlp.up_proj.weight"), rng.vec(inter * h));
+            tensors.insert(format!("{p}.mlp.down_proj.weight"), rng.vec(h * inter));
+        }
+        model
+            .load_weights(&RandomLoader(tensors))
+            .expect("random weights load");
+        Arc::new(model)
     }
 
     fn make_task(model: Arc<dyn InferenceModel>) -> (mpsc::Sender<EngineRequest>, EngineTask) {
         let (engine_tx, engine_rx) = mpsc::channel::<EngineRequest>(16);
         let scheduler = Arc::new(Mutex::new(BatchScheduler::new(4, 4096, 4)));
         let task = EngineTask::new(model, None, engine_rx, scheduler);
+        (engine_tx, task)
+    }
+
+    fn make_task_with_cache(
+        model: Arc<dyn InferenceModel>,
+        cache: tempura_engine::SharedPrefixCache,
+    ) -> (mpsc::Sender<EngineRequest>, EngineTask) {
+        let (engine_tx, engine_rx) = mpsc::channel::<EngineRequest>(16);
+        let scheduler = Arc::new(Mutex::new(BatchScheduler::new(4, 4096, 4)));
+        let task = EngineTask::new(model, None, engine_rx, scheduler).with_prefix_cache(cache);
         (engine_tx, task)
     }
 
@@ -1998,6 +2284,7 @@ mod tests {
                     },
                     eos_token: None,
                     seed: i,
+                    cache_salt: None,
                     response_tx: resp_tx,
                 })
                 .await
@@ -2042,6 +2329,7 @@ mod tests {
                 },
                 eos_token: None,
                 seed: 42,
+                cache_salt: None,
                 response_tx: resp_tx,
             })
             .await
@@ -2090,6 +2378,7 @@ mod tests {
                     },
                     eos_token: None,
                     seed: i,
+                    cache_salt: None,
                     response_tx: resp_tx,
                 })
                 .await
@@ -2110,6 +2399,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prefix_cache_multiturn_warm_equals_cold() {
+        // The multi-turn reuse gate: turn 2's prompt extends turn 1's.
+        // COLD: a fresh engine serves turn 2 directly (full prefill).
+        // WARM: another engine serves turn 1, then turn 2 -- turn 2
+        // reseeds its KV from the cached turn-1 prefix.  Greedy decode
+        // must produce IDENTICAL tokens either way (the reused KV is
+        // bit-identical to re-prefilling it).
+        let model = make_model();
+        let n = 40; // >= MIN_PREFIX_REUSE_TOKENS + 1
+        let turn1: Vec<u32> = (0..n).map(|i| (i % 7 + 1) as u32).collect();
+        let mut turn2 = turn1.clone();
+        turn2.extend((0..17).map(|i| (i % 5 + 20) as u32));
+
+        // Cold: turn 2 on a fresh engine.
+        let (tx, task) = make_task(model.clone());
+        tokio::task::spawn_blocking(move || task.run());
+        let cold = run_request(&tx, "cold", turn2.clone()).await;
+        assert_eq!(cold.len(), 6);
+
+        // Warm: turn 1, then turn 2 on the SAME engine (shared cache).
+        // The shared cache Arc lets the test assert reuse actually
+        // happened (a silent fallback to full prefill would otherwise
+        // pass vacuously).
+        let cache = tempura_engine::new_shared_prefix_cache_with_budget(16, 4096);
+        let (tx, task) = make_task_with_cache(model, cache.clone());
+        tokio::task::spawn_blocking(move || task.run());
+        let _ = run_request(&tx, "w1", turn1.clone()).await;
+        let warm = run_request(&tx, "w2", turn2.clone()).await;
+        let (_, saved, _, _) = task_stats(&cache).await;
+        assert!(
+            saved >= n as u64,
+            "turn 2 must have reused the cached turn-1 prefix (saved={saved})"
+        );
+
+        assert_eq!(
+            cold, warm,
+            "warm-cache turn-2 completion diverged from cold full prefill"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prefix_cache_salt_isolation() {
+        // Same prompt under two different cache_salt values: the second
+        // must NOT reuse the first's KV (tenant isolation).  Observable
+        // through the cache counters -- a cross-salt hit would bump
+        // tokens_saved.
+        let model = make_model();
+        let n = 40;
+        let prompt: Vec<u32> = (0..n).map(|i| (i % 9 + 1) as u32).collect();
+
+        let cache = tempura_engine::new_shared_prefix_cache_with_budget(16, 4096);
+        let (tx, task) = make_task_with_cache(model, cache.clone());
+        tokio::task::spawn_blocking(move || task.run());
+        let _ = run_request_salt(&tx, "a1", prompt.clone(), Some("tenant-a")).await;
+        let (hits1, saved1, _, _) = task_stats(&cache).await;
+
+        // Same salt, same prompt: the probe must HIT (this is what the
+        // isolation check is contrasted against).
+        let _ = run_request_salt(&tx, "a2", prompt.clone(), Some("tenant-a")).await;
+        let (hits2, saved2, _, _) = task_stats(&cache).await;
+        assert!(hits2 > hits1, "same-salt probe must hit");
+        assert!(
+            saved2 >= n as u64,
+            "same-salt reuse must save the prompt span"
+        );
+
+        // Different salt, same prompt: no hit, no savings.
+        let _ = run_request_salt(&tx, "b1", prompt.clone(), Some("tenant-b")).await;
+        let (hits3, saved3, _, _) = task_stats(&cache).await;
+        assert_eq!(
+            (hits2, saved2),
+            (hits3, saved3),
+            "cross-salt probe must not match"
+        );
+    }
+
+    async fn run_request(tx: &mpsc::Sender<EngineRequest>, id: &str, prompt: Vec<u32>) -> Vec<u32> {
+        run_request_salt(tx, id, prompt, None).await
+    }
+
+    async fn run_request_salt(
+        tx: &mpsc::Sender<EngineRequest>,
+        id: &str,
+        prompt: Vec<u32>,
+        salt: Option<&str>,
+    ) -> Vec<u32> {
+        let (resp_tx, mut resp_rx) = mpsc::channel::<EngineEvent>(64);
+        tx.send(EngineRequest {
+            id: id.into(),
+            token_ids: prompt,
+            max_new_tokens: 6,
+            params: SamplingParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            eos_token: None,
+            seed: 42,
+            cache_salt: salt.map(str::to_string),
+            response_tx: resp_tx,
+        })
+        .await
+        .unwrap();
+        let mut tokens = Vec::new();
+        while let Some(ev) = resp_rx.recv().await {
+            match ev {
+                EngineEvent::Token(t) => tokens.push(t),
+                EngineEvent::Done => break,
+            }
+        }
+        tokens
+    }
+
+    // The EngineTask moves into spawn_blocking; tests that need the
+    // counters share the cache Arc via `make_task_with_cache`.
+    async fn task_stats(cache: &tempura_engine::SharedPrefixCache) -> (u64, u64, usize, usize) {
+        let t = cache.lock().unwrap();
+        (t.hit_count(), t.tokens_saved(), t.len(), t.cached_tokens())
+    }
+
+    #[tokio::test]
     async fn test_disconnect_drains_remaining_sessions() {
         // After the last sender drops, in-flight sessions still finish.
         let model = make_model();
@@ -2127,6 +2536,7 @@ mod tests {
                 },
                 eos_token: None,
                 seed: 7,
+                cache_salt: None,
                 response_tx: resp_tx,
             })
             .await

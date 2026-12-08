@@ -134,6 +134,75 @@ proof fn store_increments_tick(cache: PrefixCacheState)
 {
 }
 
+// ============================================================================
+// Token-budget invariant (serving prefix cache, 2026-12-08): the DRAM
+// budget bounds the total cached KV tokens.  store_kv_with_salt accepts
+// an entry only when both the entry-count cap AND the token budget hold
+// after LRU eviction; evict_lru refunds the evicted entry's seq_len.
+// ============================================================================
+
+pub struct PrefixCacheBudgetState {
+    pub num_entries: nat,
+    pub max_entries: nat,
+    pub cached_tokens: nat,
+    pub max_total_tokens: nat,
+    pub evicted_tokens: nat, // tokens refunded by the eviction loop
+}
+
+pub open spec fn budget_well_formed(s: &PrefixCacheBudgetState) -> bool {
+    &&& s.num_entries <= s.max_entries
+    &&& s.cached_tokens <= s.max_total_tokens
+    &&& s.max_entries >= 1
+}
+
+/// A store of `new_tokens` succeeds only if, after evicting
+/// `evicted_tokens` worth of LRU entries, the budget holds -- and when
+/// it does, the post-state is still well-formed.
+proof fn store_respects_token_budget(
+    s: PrefixCacheBudgetState,
+    new_tokens: nat,
+    evicted_entries: nat,
+)
+    requires
+        budget_well_formed(&s),
+        evicted_entries <= s.num_entries,
+        // Evicted tokens were part of the cached total (each evicted
+        // entry's seq_len was counted in cached_tokens).
+        s.evicted_tokens <= s.cached_tokens,
+        // The eviction loop terminated with room for one more entry
+        // (this is the loop's exit condition for the count cap).
+        (s.num_entries - evicted_entries) + 1 <= s.max_entries,
+        // ... and with room for the incoming tokens (token budget).
+        s.cached_tokens + new_tokens <= s.max_total_tokens + s.evicted_tokens,
+        new_tokens <= s.max_total_tokens,
+    ensures ({
+        let after = PrefixCacheBudgetState {
+            num_entries: (s.num_entries - evicted_entries + 1) as nat,
+            max_entries: s.max_entries,
+            cached_tokens: (s.cached_tokens + new_tokens - s.evicted_tokens) as nat,
+            max_total_tokens: s.max_total_tokens,
+            evicted_tokens: 0,
+        };
+        &&& budget_well_formed(&after)
+        &&& after.cached_tokens == (s.cached_tokens + new_tokens - s.evicted_tokens) as nat
+    }),
+{
+    assert(s.cached_tokens + new_tokens - s.evicted_tokens <= s.max_total_tokens);
+    assert((s.num_entries - evicted_entries) as nat + 1 <= s.max_entries);
+}
+
+/// An entry whose size alone exceeds the whole budget is refused: the
+/// store leaves the cache untouched (refusal preserves well-formedness
+/// trivially -- the state is unchanged).
+proof fn oversized_entry_refused_preserves_budget(s: PrefixCacheBudgetState, big: nat)
+    requires
+        budget_well_formed(&s),
+        big > s.max_total_tokens,
+    ensures
+        budget_well_formed(&s),
+{
+}
+
 fn main() {}
 
 } // verus!

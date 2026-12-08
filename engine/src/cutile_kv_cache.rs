@@ -370,7 +370,8 @@ impl CutileKvCache {
         let need_pages = initial_tokens.div_ceil(block_size);
         // Growth headroom: at least +256 tokens so a fresh sequence does
         // not realloc on its second chunk.
-        let alloc_pages = need_pages.max(initial_tokens.div_ceil(block_size) + Self::GROWTH_HEADROOM_PAGES);
+        let alloc_pages =
+            need_pages.max(initial_tokens.div_ceil(block_size) + Self::GROWTH_HEADROOM_PAGES);
         let (base_page, run_pages, k_device, v_device, gpu_max_seq_len) = {
             let mut p = pool
                 .lock()
@@ -392,7 +393,13 @@ impl CutileKvCache {
                     LayerTensors::F32(p.v_pool_tensors()),
                 ),
             };
-            (run.start, run.pages, k_device, v_device, run.pages * block_size)
+            (
+                run.start,
+                run.pages,
+                k_device,
+                v_device,
+                run.pages * block_size,
+            )
         };
 
         Ok(Self {
@@ -479,9 +486,12 @@ impl CutileKvCache {
         if need_pages <= self.run_pages {
             return Ok(());
         }
-        let mut pool = pool_arc
-            .lock()
-            .map_err(|_| EnsureCapacityError::Exhausted(PoolExhausted { need_pages, free_pages: 0 }))?;
+        let mut pool = pool_arc.lock().map_err(|_| {
+            EnsureCapacityError::Exhausted(PoolExhausted {
+                need_pages,
+                free_pages: 0,
+            })
+        })?;
         // Headroom: 2x the current run, at least +256 tokens.
         let target_pages = need_pages
             .max(self.run_pages * 2)
@@ -499,29 +509,34 @@ impl CutileKvCache {
             return Ok(());
         }
         // Reallocate: alloc a bigger run, copy the live prefix, free old.
-        let new_run = pool.alloc_pages(target_pages).ok_or(
-            EnsureCapacityError::Exhausted(PoolExhausted {
+        let new_run = pool
+            .alloc_pages(target_pages)
+            .ok_or(EnsureCapacityError::Exhausted(PoolExhausted {
                 need_pages: target_pages,
                 free_pages: pool.free_pages(),
-            }),
-        )?;
+            }))?;
         let old_base = self.base_page;
         let elem = self.k_device.elem_size() as u64;
         let live_elems = self.seq_len * self.kv_dim;
         for layer in 0..self.n_layers {
-            let k_src = self.k_device.ptr(layer)
-                + (old_base * block_size * self.kv_dim) as u64 * elem;
-            let v_src = self.v_device.ptr(layer)
-                + (old_base * block_size * self.kv_dim) as u64 * elem;
-            let k_dst = self.k_device.ptr(layer)
-                + (new_run.start * block_size * self.kv_dim) as u64 * elem;
-            let v_dst = self.v_device.ptr(layer)
-                + (new_run.start * block_size * self.kv_dim) as u64 * elem;
+            let k_src =
+                self.k_device.ptr(layer) + (old_base * block_size * self.kv_dim) as u64 * elem;
+            let v_src =
+                self.v_device.ptr(layer) + (old_base * block_size * self.kv_dim) as u64 * elem;
+            let k_dst =
+                self.k_device.ptr(layer) + (new_run.start * block_size * self.kv_dim) as u64 * elem;
+            let v_dst =
+                self.v_device.ptr(layer) + (new_run.start * block_size * self.kv_dim) as u64 * elem;
             if live_elems > 0 {
                 let copy = |dst: u64, src: u64| -> Result<(), EnsureCapacityError> {
                     let r = match self.k_device.kv_dtype() {
                         KvDtype::F16 => unsafe {
-                            cuda_core::memcpy_dtod_async::<half::f16>(dst, src, live_elems, &self.stream)
+                            cuda_core::memcpy_dtod_async::<half::f16>(
+                                dst,
+                                src,
+                                live_elems,
+                                &self.stream,
+                            )
                         },
                         KvDtype::E4M3 => unsafe {
                             cuda_core::memcpy_dtod_async::<u8>(dst, src, live_elems, &self.stream)
@@ -624,8 +639,7 @@ impl CutileKvCache {
             // pages for the post-append length.
             Some(pool) => match pool.lock() {
                 Ok(p) => {
-                    let block_size =
-                        tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+                    let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
                     let need_pages = (self.seq_len + n).div_ceil(block_size);
                     need_pages <= self.run_pages + p.free_pages()
                 }
@@ -738,7 +752,8 @@ impl CutileKvCache {
         Ok(st)
     }
 
-    fn d2d_into_pool(        &mut self,
+    fn d2d_into_pool(
+        &mut self,
         layer: usize,
         k_new: &Arc<Tensor<f32>>,
         v_new: &Arc<Tensor<f32>>,
@@ -753,8 +768,10 @@ impl CutileKvCache {
         if self.k_device.kv_dtype() == KvDtype::F32 {
             let k_src: CUdeviceptr = k_new.device_pointer().cu_deviceptr();
             let v_src: CUdeviceptr = v_new.device_pointer().cu_deviceptr();
-            let k_dst: CUdeviceptr = self.k_device.ptr(layer) + base_off + offset_elems as u64 * elem;
-            let v_dst: CUdeviceptr = self.v_device.ptr(layer) + base_off + offset_elems as u64 * elem;
+            let k_dst: CUdeviceptr =
+                self.k_device.ptr(layer) + base_off + offset_elems as u64 * elem;
+            let v_dst: CUdeviceptr =
+                self.v_device.ptr(layer) + base_off + offset_elems as u64 * elem;
             unsafe {
                 cuda_core::memcpy_dtod_async::<f32>(k_dst, k_src, num_elems, &self.stream)
                     .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
@@ -807,7 +824,10 @@ impl CutileKvCache {
                     Arc::clone(src)
                 };
                 stage = tempura_kernels::cutile_elementwise::cast_f32_to_e4m3_dev(
-                    &cast_src, stage, num_elems, &self.stream,
+                    &cast_src,
+                    stage,
+                    num_elems,
+                    &self.stream,
                 )
                 .map_err(|e| {
                     KernelError::InvalidConfig(format!(
@@ -859,7 +879,10 @@ impl CutileKvCache {
                     Arc::clone(src)
                 };
                 stage = tempura_kernels::cutile_elementwise::cast_f32_to_f16_dev(
-                    &cast_src, stage, num_elems, &self.stream,
+                    &cast_src,
+                    stage,
+                    num_elems,
+                    &self.stream,
                 )
                 .map_err(|e| {
                     KernelError::InvalidConfig(format!(
@@ -947,8 +970,16 @@ impl CutileKvCache {
         // f16/e4m3 pools download into a raw-bits staging and convert on
         // the host via the SHARED e4m3/f16 helpers (the DRAM-tier mirror
         // stays f32 for now).
-        let mut f16_tmp: Vec<u16> = if dtype == KvDtype::F16 { vec![0u16; len] } else { Vec::new() };
-        let mut e4m3_tmp: Vec<u8> = if dtype == KvDtype::E4M3 { vec![0u8; len] } else { Vec::new() };
+        let mut f16_tmp: Vec<u16> = if dtype == KvDtype::F16 {
+            vec![0u16; len]
+        } else {
+            Vec::new()
+        };
+        let mut e4m3_tmp: Vec<u8> = if dtype == KvDtype::E4M3 {
+            vec![0u8; len]
+        } else {
+            Vec::new()
+        };
         for layer in 0..self.n_layers {
             // Offset D2H (raw memcpy): pooled mode must NOT download the
             // whole pool tensor (to_host_vec) -- the pool can be tens of
@@ -1122,7 +1153,7 @@ impl CutileKvCache {
                 kv_len_dev: None,
                 f16_stage: None,
                 e4m3_stage: None,
-            f32_stage: None,
+                f32_stage: None,
             })
             .collect()
     }
@@ -1193,7 +1224,10 @@ impl CutileKvCache {
     /// f16 pools address f16 elements.
     pub fn kv_device_base_ptrs(&self, layer: usize) -> (u64, u64) {
         let off = self.kv_base_byte_offset();
-        (self.k_device.ptr(layer) + off, self.v_device.ptr(layer) + off)
+        (
+            self.k_device.ptr(layer) + off,
+            self.v_device.ptr(layer) + off,
+        )
     }
 
     /// Inputs for the paged prefill attention kernel (p20): zero-copy
@@ -1211,14 +1245,7 @@ impl CutileKvCache {
         layer: usize,
         head_dim: usize,
         kv_len: usize,
-    ) -> Result<
-        (
-            PagedAttnViews,
-            Arc<Tensor<i32>>,
-            Arc<Tensor<i32>>,
-        ),
-        KernelError,
-    > {
+    ) -> Result<(PagedAttnViews, Arc<Tensor<i32>>, Arc<Tensor<i32>>), KernelError> {
         self.paged_attn_inputs_opt(layer, head_dim, kv_len, true)
     }
 
@@ -1233,14 +1260,7 @@ impl CutileKvCache {
         layer: usize,
         head_dim: usize,
         kv_len: usize,
-    ) -> Result<
-        (
-            PagedAttnViews,
-            Arc<Tensor<i32>>,
-            Arc<Tensor<i32>>,
-        ),
-        KernelError,
-    > {
+    ) -> Result<(PagedAttnViews, Arc<Tensor<i32>>, Arc<Tensor<i32>>), KernelError> {
         self.paged_attn_inputs_opt(layer, head_dim, kv_len, false)
     }
 
@@ -1250,14 +1270,7 @@ impl CutileKvCache {
         head_dim: usize,
         kv_len: usize,
         write_kv_len: bool,
-    ) -> Result<
-        (
-            PagedAttnViews,
-            Arc<Tensor<i32>>,
-            Arc<Tensor<i32>>,
-        ),
-        KernelError,
-    > {
+    ) -> Result<(PagedAttnViews, Arc<Tensor<i32>>, Arc<Tensor<i32>>), KernelError> {
         use cutile::tensor::Reshape;
 
         if head_dim == 0 || self.kv_dim % head_dim != 0 {
@@ -1388,7 +1401,9 @@ impl CutileKvCache {
                     &self.stream,
                 )
             }
-            .map_err(|e| KernelError::InvalidConfig(format!("paged_attn_inputs kv_len H2D: {e}")))?;
+            .map_err(|e| {
+                KernelError::InvalidConfig(format!("paged_attn_inputs kv_len H2D: {e}"))
+            })?;
         }
 
         Ok((
@@ -1417,6 +1432,144 @@ impl CutileKvCache {
     // ========================================================================
     // Tiering: DRAM fallback (p20 phase 4 / the p24-kv-swap mechanism)
     // ========================================================================
+
+    /// Upload the host mirror's live prefix (`seq_len` tokens) into the
+    /// pool at `base_page` (dtype-aware H2D: f32 straight, f16/e4m3
+    /// quantized on the host via the SHARED helpers, matching the append
+    /// path's cast semantics).  Shared by `swap_in` (fresh run) and the
+    /// serving prefix-cache reseed (existing run).  The mirror's f32
+    /// values that came from a device sync are exactly the dequantized
+    /// pool bits, so requantization is a no-op -- the uploaded run is
+    /// bit-identical to the one the mirror was synced from.
+    fn upload_mirror_into_run(&mut self, base_page: usize) -> Result<(), KernelError> {
+        let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+        let f32_bytes = std::mem::size_of::<f32>() as u64;
+        let live_elems = self.seq_len * self.kv_dim;
+        let dtype = self.k_device.kv_dtype();
+        // f16/e4m3 pools: the f32 mirror is quantized to the pool's bits
+        // on the host via the SHARED helpers (matching the append path's
+        // cast semantics -- e4m3 RNE + saturation + subnormal flush),
+        // then uploaded.
+        let mut f16_tmp: Vec<u16> = if dtype == KvDtype::F16 && live_elems > 0 {
+            vec![0u16; live_elems]
+        } else {
+            Vec::new()
+        };
+        let mut e4m3_tmp: Vec<u8> = if dtype == KvDtype::E4M3 && live_elems > 0 {
+            vec![0u8; live_elems]
+        } else {
+            Vec::new()
+        };
+        for layer in 0..self.n_layers {
+            let elem = self.k_device.elem_size() as u64;
+            let k_dst =
+                self.k_device.ptr(layer) + (base_page * block_size * self.kv_dim) as u64 * elem;
+            let v_dst =
+                self.v_device.ptr(layer) + (base_page * block_size * self.kv_dim) as u64 * elem;
+            if live_elems > 0 {
+                if dtype == KvDtype::F16 {
+                    for (dst, mirror) in [(k_dst, &self.k_host), (v_dst, &self.v_host)] {
+                        for (d, &s) in f16_tmp.iter_mut().zip(mirror[layer][..live_elems].iter()) {
+                            *d = half::f16::from_f32(s).to_bits();
+                        }
+                        unsafe {
+                            cuda_core::sys::cuMemcpyHtoDAsync_v2(
+                                dst,
+                                f16_tmp.as_ptr() as *const _,
+                                live_elems * elem as usize,
+                                self.stream.cu_stream(),
+                            );
+                        }
+                    }
+                } else if dtype == KvDtype::E4M3 {
+                    for (dst, mirror) in [(k_dst, &self.k_host), (v_dst, &self.v_host)] {
+                        for (d, &s) in e4m3_tmp.iter_mut().zip(mirror[layer][..live_elems].iter()) {
+                            *d = tempura_kernels::e4m3::f32_to_e4m3_bits(s);
+                        }
+                        unsafe {
+                            cuda_core::sys::cuMemcpyHtoDAsync_v2(
+                                dst,
+                                e4m3_tmp.as_ptr() as *const _,
+                                live_elems * elem as usize,
+                                self.stream.cu_stream(),
+                            );
+                        }
+                    }
+                } else {
+                    unsafe {
+                        cuda_core::sys::cuMemcpyHtoDAsync_v2(
+                            k_dst,
+                            self.k_host[layer].as_ptr() as *const _,
+                            live_elems * f32_bytes as usize,
+                            self.stream.cu_stream(),
+                        );
+                        cuda_core::sys::cuMemcpyHtoDAsync_v2(
+                            v_dst,
+                            self.v_host[layer].as_ptr() as *const _,
+                            live_elems * f32_bytes as usize,
+                            self.stream.cu_stream(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Serving prefix-cache reseed: write a cached per-layer f32 KV
+    /// snapshot (`tokens` tokens) into this run's host mirror and upload
+    /// it, making the run's live prefix exactly the cached span (the
+    /// state a full prefill of those tokens would have left behind).
+    /// Returns false -- run untouched, caller falls back to a full
+    /// prefill -- on any shape mismatch or capacity/upload failure.
+    pub fn reseed_prefix(
+        &mut self,
+        k_data: &[Vec<f32>],
+        v_data: &[Vec<f32>],
+        tokens: usize,
+    ) -> bool {
+        if tokens == 0 || k_data.len() != self.n_layers || v_data.len() != self.n_layers {
+            return false;
+        }
+        let elems = tokens * self.kv_dim;
+        if k_data.iter().any(|k| k.len() < elems) || v_data.iter().any(|v| v.len() < elems) {
+            return false;
+        }
+        if self.try_ensure_capacity(tokens).is_err() {
+            return false;
+        }
+        for layer in 0..self.n_layers {
+            self.append_host(
+                layer,
+                &k_data[layer][..elems],
+                &v_data[layer][..elems],
+                tokens,
+            );
+        }
+        self.advance(tokens);
+        if self.upload_host_prefix().is_err() {
+            self.reset();
+            return false;
+        }
+        true
+    }
+
+    /// Reseed THIS run from the host mirror (the serving prefix-cache
+    /// reuse path): the caller has written the cached K/V into the
+    /// mirror via `append_host` and advanced `seq_len`.  Uploads the
+    /// live prefix at the CURRENT base page, drops the stale block
+    /// table, and marks the mirror fresh.  The run's page capacity must
+    /// already cover `seq_len` (`try_ensure_capacity`).
+    pub fn upload_host_prefix(&mut self) -> Result<(), KernelError> {
+        if self.pool.is_none() {
+            return Ok(()); // dedicated caches have no run to reseed
+        }
+        let base = self.base_page;
+        self.upload_mirror_into_run(base)?;
+        self.block_table_dev = None;
+        self.host_stale = false;
+        Ok(())
+    }
 
     /// Swap OUT to the DRAM tier: sync the host mirror (the DRAM copy)
     /// with the live prefix, then free the GPU run back to the pool.
@@ -1477,78 +1630,8 @@ impl CutileKvCache {
         let run = pool
             .alloc_pages(need_pages)
             .ok_or_else(|| KernelError::InvalidConfig("KV pool exhausted on swap-in".into()))?;
-        let f32_bytes = std::mem::size_of::<f32>() as u64;
-        let live_elems = self.seq_len * self.kv_dim;
-        let dtype = self.k_device.kv_dtype();
-        // f16/e4m3 pools: the f32 mirror is quantized to the pool's bits
-        // on the host via the SHARED helpers (matching the append path's
-        // cast semantics -- e4m3 RNE + saturation + subnormal flush),
-        // then uploaded.
-        let mut f16_tmp: Vec<u16> = if dtype == KvDtype::F16 && live_elems > 0 {
-            vec![0u16; live_elems]
-        } else {
-            Vec::new()
-        };
-        let mut e4m3_tmp: Vec<u8> = if dtype == KvDtype::E4M3 && live_elems > 0 {
-            vec![0u8; live_elems]
-        } else {
-            Vec::new()
-        };
-        for layer in 0..self.n_layers {
-            let elem = self.k_device.elem_size() as u64;
-            let k_dst = self.k_device.ptr(layer)
-                + (run.start * block_size * self.kv_dim) as u64 * elem;
-            let v_dst = self.v_device.ptr(layer)
-                + (run.start * block_size * self.kv_dim) as u64 * elem;
-            if live_elems > 0 {
-                if dtype == KvDtype::F16 {
-                    for (dst, mirror) in [(k_dst, &self.k_host), (v_dst, &self.v_host)] {
-                        for (d, &s) in f16_tmp.iter_mut().zip(mirror[layer][..live_elems].iter())
-                        {
-                            *d = half::f16::from_f32(s).to_bits();
-                        }
-                        unsafe {
-                            cuda_core::sys::cuMemcpyHtoDAsync_v2(
-                                dst,
-                                f16_tmp.as_ptr() as *const _,
-                                live_elems * elem as usize,
-                                self.stream.cu_stream(),
-                            );
-                        }
-                    }
-                } else if dtype == KvDtype::E4M3 {
-                    for (dst, mirror) in [(k_dst, &self.k_host), (v_dst, &self.v_host)] {
-                        for (d, &s) in e4m3_tmp.iter_mut().zip(mirror[layer][..live_elems].iter())
-                        {
-                            *d = tempura_kernels::e4m3::f32_to_e4m3_bits(s);
-                        }
-                        unsafe {
-                            cuda_core::sys::cuMemcpyHtoDAsync_v2(
-                                dst,
-                                e4m3_tmp.as_ptr() as *const _,
-                                live_elems * elem as usize,
-                                self.stream.cu_stream(),
-                            );
-                        }
-                    }
-                } else {
-                    unsafe {
-                        cuda_core::sys::cuMemcpyHtoDAsync_v2(
-                            k_dst,
-                            self.k_host[layer].as_ptr() as *const _,
-                            live_elems * f32_bytes as usize,
-                            self.stream.cu_stream(),
-                        );
-                        cuda_core::sys::cuMemcpyHtoDAsync_v2(
-                            v_dst,
-                            self.v_host[layer].as_ptr() as *const _,
-                            live_elems * f32_bytes as usize,
-                            self.stream.cu_stream(),
-                        );
-                    }
-                }
-            }
-        }
+        drop(pool);
+        self.upload_mirror_into_run(run.start)?;
         self.base_page = run.start;
         self.run_pages = run.pages;
         self.gpu_max_seq_len = run.pages * block_size;
@@ -1599,11 +1682,18 @@ impl CutileKvCache {
         let live = tokens * self.kv_dim;
         let dtype = self.k_device.kv_dtype();
         let mut buf32 = vec![0.0f32; live];
-        let mut buf16 = if dtype == KvDtype::F16 { vec![0u16; live] } else { Vec::new() };
-        let mut buf8 = if dtype == KvDtype::E4M3 { vec![0u8; live] } else { Vec::new() };
+        let mut buf16 = if dtype == KvDtype::F16 {
+            vec![0u16; live]
+        } else {
+            Vec::new()
+        };
+        let mut buf8 = if dtype == KvDtype::E4M3 {
+            vec![0u8; live]
+        } else {
+            Vec::new()
+        };
         let mut cs: u64 = 0;
-        let base_off =
-            (base_page * block_size * self.kv_dim) as u64 * elem as u64;
+        let base_off = (base_page * block_size * self.kv_dim) as u64 * elem as u64;
         for layer in 0..self.n_layers {
             for is_k in [true, false] {
                 let src = if is_k {
@@ -1644,7 +1734,7 @@ impl CutileKvCache {
                     self.stream.synchronize().ok();
                     for &b in &buf8 {
                         cs = cs.wrapping_add(
-                            tempura_kernels::e4m3::e4m3_bits_to_f32(b).to_bits() as u64,
+                            tempura_kernels::e4m3::e4m3_bits_to_f32(b).to_bits() as u64
                         );
                     }
                     continue;
@@ -1672,7 +1762,6 @@ impl CutileKvCache {
     pub fn kv_dim(&self) -> usize {
         self.kv_dim
     }
-
 
     /// Upload the live K/V prefix (first `kv_len` tokens) for `layer` to
     /// device and return the resulting device tensors.
@@ -1753,16 +1842,11 @@ mod tests {
         // new_pooled rounds `initial_tokens` up with growth headroom
         // (+16 pages min) -- the pool must hold that or allocation
         // fails with "KV pool exhausted" (the pool itself is fine).
-        let total_pages = CutileKvCache::pages_for_tokens(4)
-            + CutileKvCache::GROWTH_HEADROOM_PAGES
-            + 8;
-        let pool = GpuKvPagePool::new_with_dims(
-            config.num_layers,
-            kv_dim,
-            total_pages,
-            stream.clone(),
-        )
-        .unwrap();
+        let total_pages =
+            CutileKvCache::pages_for_tokens(4) + CutileKvCache::GROWTH_HEADROOM_PAGES + 8;
+        let pool =
+            GpuKvPagePool::new_with_dims(config.num_layers, kv_dim, total_pages, stream.clone())
+                .unwrap();
         let pool = Arc::new(std::sync::Mutex::new(pool));
         let mut cache = CutileKvCache::new_pooled(&config, pool.clone(), 4, stream).unwrap();
         cache.advance(3);
@@ -2105,10 +2189,7 @@ impl GpuKvPagePool {
     }
 
     /// Allocate `pages` contiguous pages (raw allocator access).
-    pub fn alloc_pages(
-        &mut self,
-        pages: usize,
-    ) -> Option<crate::gpu_page_pool::Run> {
+    pub fn alloc_pages(&mut self, pages: usize) -> Option<crate::gpu_page_pool::Run> {
         self.alloc.alloc(pages)
     }
 
@@ -2158,11 +2239,7 @@ impl GpuKvPagePool {
     /// Allocate a contiguous run of `pages` pages and build its attention
     /// inputs.  `head_dim` must divide `kv_dim` (the rank-2 view rows are
     /// `token * n_kv_heads + kv_head`).
-    pub fn alloc_run(
-        &mut self,
-        pages: usize,
-        head_dim: usize,
-    ) -> Option<GpuKvRun> {
+    pub fn alloc_run(&mut self, pages: usize, head_dim: usize) -> Option<GpuKvRun> {
         use cutile::tensor::Reshape;
 
         if head_dim == 0 || self.kv_dim % head_dim != 0 {
@@ -2193,11 +2270,10 @@ impl GpuKvPagePool {
             .reshape(&[pages, 1])
             .ok()?
             .into();
-        let kv_len_dev: Arc<Tensor<i32>> =
-            api::copy_host_vec_to_device(&Arc::new(vec![0i32]))
-                .sync_on(&self.stream)
-                .ok()?
-                .into();
+        let kv_len_dev: Arc<Tensor<i32>> = api::copy_host_vec_to_device(&Arc::new(vec![0i32]))
+            .sync_on(&self.stream)
+            .ok()?
+            .into();
         Some(GpuKvRun {
             base_page: run.start,
             pages,

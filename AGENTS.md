@@ -1207,7 +1207,31 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       tool_choice
 - [x] Continuous batching with priority preemption + preemption-requeue,
       chunked prefill (512-token), prefix caching with cache_salt tenant
-      isolation
+      isolation (WIRED 2026-12-08, branch prefix-cache — the 2026-06-16
+      scaffolding was never referenced from the engine path until now;
+      the GuideLLM round found multi-turn TTFT scaling with the FULL
+      prompt length because of it).  Design: at admission the engine
+      probes the SharedPrefixCache (hashed FULL-prompt entries keyed
+      with cache_salt; DRAM-side f32 KV snapshots synced from the
+      device at prefill completion — the p24-kv-swap mirror machinery)
+      for the longest token-id prefix match, reseeds the session's KV
+      run with the matched span (CutileKvCache::reseed_prefix — the
+      same dtype-cast upload swap_in uses, so f16/e4m3 pools round-trip
+      bit-exactly), and prefills only the remainder (matched capped at
+      prompt_len-1: the last token must forward for logits); the
+      completed prompt's KV is stored after prefill.  LRU eviction
+      under BOTH an entry cap (128) and a DRAM token budget
+      (TEMPURA_PREFIX_CACHE_MAX_TOKENS, default 8192); probes are
+      advisory (no ref_count pinning).  GUARDS: plain-attention
+      families only (hybrid DeltaNet / qwen4 / MLA / gemma4 sessions
+      carry state beyond KV — full re-prefill), EAGLE-head servers
+      disable reuse (the head conditions on per-chunk taps).  Bisect:
+      TEMPURA_NO_PREFIX_CACHE=1.  GATES: multi-turn warm-vs-cold
+      equivalence (engine test + scripts/prefix-equivalence.sh on the
+      8B: byte-identical completions + an observed hit), salt
+      isolation, Verus token-budget proofs.  The draft-model spec path
+      composes (the draft prefills its own cache); prefix reuse for the
+      DRAFT and for non-plain families are recorded follow-ups)
 - [x] Serving KV pool stores f16 by default (128 KiB/token GQA; ppl-gated
       2026-11-15: f16/f32 ratio 1.0003 on WikiText-2; TEMPURA_KV_F32=1
       restores f32).  e4m3 (FP8, 64 KiB/token, vLLM's production density)

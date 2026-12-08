@@ -228,6 +228,14 @@ impl BatchScheduler {
         true
     }
 
+    /// Record how many prompt tokens the serving prefix cache supplied
+    /// (observability for the multi-turn reuse path; 0 = full prefill).
+    pub fn note_prefix_matched(&mut self, request_id: &str, matched: usize) {
+        if let Some(s) = self.active.iter_mut().find(|s| s.request_id == request_id) {
+            s.prefix_matched_len = matched;
+        }
+    }
+
     /// Prefill finished: the sequence is ready for decode steps.
     pub fn mark_decoding(&mut self, request_id: &str) -> bool {
         match self
@@ -765,7 +773,14 @@ mod tests {
         }
 
         let order = scheduler.swapped_ids();
-        assert_eq!(order, vec!["high".to_string(), "low-old".to_string(), "low-new".to_string()]);
+        assert_eq!(
+            order,
+            vec![
+                "high".to_string(),
+                "low-old".to_string(),
+                "low-new".to_string()
+            ]
+        );
         assert_eq!(scheduler.next_swap_in_candidate().as_deref(), Some("high"));
     }
 

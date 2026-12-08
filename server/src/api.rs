@@ -403,7 +403,10 @@ async fn chat_completions(
         .map(|m| tempura_engine::ChatMessageInput {
             role: m.role.clone(),
             content: m.content_str(),
-            tool_calls: m.tool_calls.as_ref().map(|tc| serde_json::to_value(tc).unwrap_or_default()),
+            tool_calls: m
+                .tool_calls
+                .as_ref()
+                .map(|tc| serde_json::to_value(tc).unwrap_or_default()),
             tool_call_id: m.tool_call_id.clone(),
             reasoning_content: m.reasoning_content.clone(),
         })
@@ -535,6 +538,7 @@ async fn chat_completions(
                 params,
                 eos_token,
                 seed: base_seed,
+                cache_salt: req.cache_salt.clone(),
                 response_tx: resp_tx,
             })
             .await
@@ -725,6 +729,7 @@ async fn chat_completions(
                     params,
                     eos_token,
                     seed: req.seed.unwrap_or(42),
+                    cache_salt: req.cache_salt.clone(),
                     response_tx: resp_tx,
                 })
                 .await
@@ -766,14 +771,11 @@ async fn chat_completions(
             }
 
             let (msg, fr) = if let Some(ref tools) = req.tools {
-                if !tools.is_empty()
-                    && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
-                {
-                    let parser =
-                        tempura_engine::tool_call::ToolCallParser::for_template(
-                            tools,
-                            tokenizer.chat_template().source(),
-                        );
+                if !tools.is_empty() && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none()) {
+                    let parser = tempura_engine::tool_call::ToolCallParser::for_template(
+                        tools,
+                        tokenizer.chat_template().source(),
+                    );
                     if let Some(tool_calls) = parser.parse(text) {
                         (
                             ChatMessage {
@@ -904,7 +906,8 @@ async fn chat_completions(
                 let full_text = tokenizer
                     .decode_keep_special(&generated)
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
+                let (reasoning, body) =
+                    crate::thinking::split_thinking(&full_text, expect_thinking);
                 let (text, mut finish_reason) = check_stop_sequences(&body, &stop_sequences);
                 if finish_reason == "length"
                     && (generated.len() as u32) < req.max_tokens
@@ -939,11 +942,10 @@ async fn chat_completions(
                 let (msg, fr) = if let Some(ref tools) = req.tools {
                     if !tools.is_empty() && !req.tool_choice.as_ref().is_some_and(|tc| tc.is_none())
                     {
-                        let parser =
-                            tempura_engine::tool_call::ToolCallParser::for_template(
-                                tools,
-                                tokenizer.chat_template().source(),
-                            );
+                        let parser = tempura_engine::tool_call::ToolCallParser::for_template(
+                            tools,
+                            tokenizer.chat_template().source(),
+                        );
                         if let Some(tool_calls) = parser.parse(text) {
                             (
                                 ChatMessage {
@@ -1539,7 +1541,7 @@ async fn responses(
         messages.push(tempura_engine::ChatMessageInput {
             role: "system".to_string(),
             content: instructions.clone(),
-        ..Default::default()
+            ..Default::default()
         });
     }
 
@@ -1548,7 +1550,7 @@ async fn responses(
             messages.push(tempura_engine::ChatMessageInput {
                 role: "user".to_string(),
                 content: text.clone(),
-            ..Default::default()
+                ..Default::default()
             });
         }
         ResponsesInput::Messages(msgs) => {
@@ -1556,7 +1558,7 @@ async fn responses(
                 messages.push(tempura_engine::ChatMessageInput {
                     role: m.role.clone(),
                     content: m.content.clone(),
-                ..Default::default()
+                    ..Default::default()
                 });
             }
         }
