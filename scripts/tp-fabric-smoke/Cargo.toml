@@ -1,0 +1,9 @@
+[package]
+name = "nixl-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nixl-sys = { path = "../../vendor/nixl-sys" }
+
+[workspace]
