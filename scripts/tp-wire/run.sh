@@ -58,7 +58,8 @@ for rank in 0 1; do
         --seg-elems "$SEG" --slots "$SLOTS" > "$WORK/rank-$rank.log" 2>&1 &
     pids+=($!)
 done
-# Wait with a deadline; a rank that died at birth must FAIL, not hang.
+# Wait for BOTH ranks with a deadline; a rank that died at birth (or
+# crashed mid-run — the decode leg) must FAIL, not hang and not pass.
 DEADLINE=$((SECONDS + 900))
 while (( SECONDS < DEADLINE )); do
     n_alive=0
@@ -71,7 +72,8 @@ if (( SECONDS >= DEADLINE )); then
 fi
 for rank in 0 1; do
     echo "--- rank $rank:"; cat "$WORK/rank-$rank.log"
-    grep -q 'TP-GATE RANK' "$WORK/rank-$rank.log" || { echo "rank $rank FAILED"; exit 1; }
+    grep -q 'TP-GATE RANK' "$WORK/rank-$rank.log" || { echo "rank $rank FAILED (no RANK line)"; exit 1; }
+    grep -q 'panicked\|RUST_BACKTRACE' "$WORK/rank-$rank.log" && { echo "rank $rank FAILED (panic in log)"; exit 1; } || true
 done
 
 R0_FP=$(grep 'TP-GATE RANK' "$WORK/rank-0.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')

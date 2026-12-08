@@ -207,16 +207,22 @@ pub fn run_allreduce(
             }
             match w.poll_arrival()? {
                 Some(t) => {
-                    // A peer can run at most ~one step ahead (its sends
-                    // beyond step 0 gate on OUR next iteration's data), so
-                    // a future tag beyond this collective's window is a
-                    // protocol violation — but one full iteration of slack
-                    // is legal and must be buffered for the next call.
-                    let slack = ctx.in_base + 2 * recv_total as u64;
-                    if t < expected || t >= slack {
+                    // Stale/duplicate tags are protocol violations — fail
+                    // loudly. FUTURE tags are legal and must be buffered
+                    // for a later collective: consecutive collectives have
+                    // no barrier, and a peer's step-0 sends for its NEXT
+                    // collective are gated only by slot backpressure, so
+                    // with MIXED shapes (prefill chunks then 1-token
+                    // decode steps) the peer can sit more than one
+                    // "iteration" ahead in tag space — an upper-bound
+                    // window here deadlocked the decode leg (found on the
+                    // GB10 gate, 2026-12-08). The reorder buffer is
+                    // bounded by the peer's in-flight window (slots +
+                    // MAX_OUTSTANDING + the data-dependency gate).
+                    if t < expected {
                         return Err(RingError(format!(
-                            "rank {}: arrival tag {} outside [{}, {})",
-                            cfg.rank, t, expected, slack
+                            "rank {}: stale arrival tag {} < {}",
+                            cfg.rank, t, expected
                         )));
                     }
                     pending.insert(t);
