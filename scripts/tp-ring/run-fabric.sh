@@ -47,23 +47,26 @@ run_round() {
     local mode=$1; shift
     local -a descs=("$@")
     rm -f "$WORK"/rank-*.log
-    "$BIN" coord --world "$world" --port "$PORT" > "$WORK/coord.log" 2>&1 &
+    (export $ENVV; exec "$BIN" coord --world "$world" --port "$PORT") > "$WORK/coord.log" 2>&1 &
     pids+=($!)
     sleep 1
-    local i=0
+    local -a rpids=()
     for d in "${descs[@]}"; do
         local rank=${d%%:*}; local where=${d##*:}
         local common="--rank $rank --world $world --coord $MY_FAB_IP:$PORT --elems $elems --seg-elems ${SEG:-4096} --slots ${SLOTS:-16}"
         if [ "$where" = local ]; then
             (export $ENVV UCX_NET_DEVICES=$MY_IF; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
-            pids+=($!)
+            rpids+=($!)
         else
             ssh "$PEER" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PEER_IF && exec $BIN/target/debug/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
-            pids+=($!)
+            rpids+=($!)
         fi
-        i=$((i + 1))
     done
-    # wait for the rank processes (coord exits by itself after the broadcast)
+    # WAIT for the rank processes (coord exits by itself after the
+    # broadcast; the ranks carry the verdicts).
+    for p in "${rpids[@]}"; do
+        wait "$p" || true
+    done
     local n_ok=0
     for d in "${descs[@]}"; do
         local rank=${d%%:*}
