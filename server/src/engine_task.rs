@@ -529,6 +529,78 @@ impl EngineTask {
         }
     }
 
+    /// TEMPURA_SCHED_DEBUG=1: a 5 s-rate-limited scheduler-state dump
+    /// (the livelock hunts' instrument -- pool pages accounted per
+    /// session: where the pool's pages actually are).
+    fn sched_debug_dump(&mut self, sessions: &HashMap<String, ActiveSession>) {
+        if std::env::var("TEMPURA_SCHED_DEBUG").as_deref() != Ok("1") {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_stall_log
+            .get("__sched_debug__")
+            .is_some_and(|t| now.duration_since(*t).as_secs() < 5)
+        {
+            return;
+        }
+        self.last_stall_log
+            .insert("__sched_debug__".to_string(), now);
+        #[cfg(feature = "cutile")]
+        {
+            let (free, largest, total) = match self.kv_pool.as_ref().and_then(|p| p.lock().ok()) {
+                Some(p) => (p.free_pages(), p.largest_free_run(), p.total_pages()),
+                None => (0, 0, 0),
+            };
+            let mut sched_state = String::new();
+            if let Ok(sched) = self.scheduler.lock() {
+                sched_state = format!(
+                    "active={} swapped={} pending={} preempted={}",
+                    sched.active_count(),
+                    sched.swapped_count(),
+                    sched.pending_count(),
+                    sched.preempted_count()
+                );
+                for s in sched.active_sequences() {
+                    let run = self
+                        .kv_caches
+                        .get(&s.request_id)
+                        .map(|kv| format!("run={}base={}", kv.run_pages(), kv.base_page()))
+                        .unwrap_or_else(|| "run=-".into());
+                    sched_state.push_str(&format!(
+                        " | {}[{:?} kvt={} {} sess={}]",
+                        &s.request_id[s.request_id.len().saturating_sub(6)..],
+                        s.state,
+                        s.kv_tokens,
+                        run,
+                        sessions.contains_key(&s.request_id)
+                    ));
+                }
+            }
+            // Orphaned engine-side runs: kv_caches entries whose id is
+            // nowhere in the scheduler (leak signature).
+            let orphaned: Vec<String> = self
+                .kv_caches
+                .keys()
+                .filter(|id| match self.scheduler.lock() {
+                    Ok(s) => !s.in_system(id),
+                    Err(_) => false,
+                })
+                .cloned()
+                .collect();
+            let orphan_pages: usize = orphaned
+                .iter()
+                .filter_map(|id| self.kv_caches.get(id).map(|kv| kv.run_pages()))
+                .sum();
+            eprintln!(
+                "[sched-debug] pool free={free} largest={largest} total={total} {sched_state} \
+                 | orphans={} ({} pages)",
+                orphaned.len(),
+                orphan_pages
+            );
+        }
+    }
+
     #[cfg(feature = "cutile")]
     fn pages_for(tokens: usize) -> usize {
         tempura_engine::cutile_kv_cache::CutileKvCache::pages_for_tokens(tokens)
@@ -2232,6 +2304,7 @@ impl EngineTask {
                 // -- 3a. GPU multi-session path (p24-kv-swap). -------------
                 #[cfg(feature = "cutile")]
                 {
+                    self.sched_debug_dump(&sessions);
                     self.try_swap_ins(&sessions);
 
                     // Prefill chunks (per session; the batch API is
