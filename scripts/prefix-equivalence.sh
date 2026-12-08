@@ -144,7 +144,6 @@ print(json.dumps(msgs))
 PYEOF
 )
 run_chat "$PORT" "$TURN2" "$RUN/warm.txt"
-stop_server
 
 if ! grep -q "prefix cache hit" "$RUN/serve-warm.log"; then
     log "ERROR: no 'prefix cache hit' in the warm server log -- the comparison would be vacuous"
@@ -163,6 +162,8 @@ else
     log "FAIL: repeated identical prompt diverged"
     exit 1
 fi
+
+stop_server
 
 # ---- arm COLD: turn 2 only, cache disabled ----------------------------
 start_server cold
