@@ -152,11 +152,12 @@ run_dataset() {
     fi
     local report="$OUT_DIR/reports/${name}-c${CONCURRENCY//,/-}-$RUN_STAMP.json"
     echo "== guidellm: $name, concurrency {$CONCURRENCY}, greedy, streaming"
-    # request_format=/v1/completions: raw-text prompts (no chat template
-    # interference); temperature 0 = greedy; token counts come from the
-    # dataset columns (exact, computed with this server's tokenizer)
+    # request_format=/v1/chat/completions: the production serving path (SSE
+    # streaming through the engine thread + batch scheduler; /v1/completions
+    # is non-streaming and bypasses the scheduler); temperature 0 = greedy;
+    # token counts come from the dataset columns plus server-reported usage
     "$GUIDELLM" run \
-        --backend "kind=openai_http,target=http://127.0.0.1:$PORT,request_format=/v1/completions,extras.body.temperature=0" \
+        --backend "kind=openai_http,target=http://127.0.0.1:$PORT,request_format=/v1/chat/completions,extras.body.temperature=0" \
         --data "kind=json_file,path=$file" \
         --profile "{\"kind\":\"concurrent\",\"streams\":[$CONCURRENCY]}" \
         --constraint "kind=max_requests,count=$MAX_REQUESTS" \

@@ -21,7 +21,10 @@ Token counts are computed with the EXACT serving tokenizer via the
 target server's /tokenize endpoint (the server must be running) -- no
 HF tokenizer download, no word-count approximation. Counts are exact
 for the generated part by construction: GuideLLM asks for exactly
-output_tokens_count tokens with ignore_eos.
+output_tokens_count tokens with ignore_eos. Prompt counts are raw-text
+token counts; requests ride /v1/chat/completions (the production
+path), so the served prompt adds the chat-template wrapper and the
+server-reported usage is the authoritative input count.
 
 Usage (inside the guidellm venv, server already up):
   guidellm-prep-datasets.py --server http://127.0.0.1:9840 \

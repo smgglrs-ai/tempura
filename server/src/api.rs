@@ -165,7 +165,11 @@ fn default_n() -> u32 {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_content"
+    )]
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
@@ -173,6 +177,29 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<tempura_engine::tool_call::ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+// The OpenAI spec allows message content as a plain string OR an array of
+// typed parts; benchmarking clients (GuideLLM) send the array form for
+// plain-text prompts. Non-text parts are dropped (text-only models).
+fn deserialize_content<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.map(|v| match v {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Array(parts) => parts
+            .into_iter()
+            .filter_map(|p| {
+                p.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }))
 }
 
 #[derive(Debug, Serialize)]
@@ -1926,6 +1953,22 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn chat_message_content_accepts_string_and_typed_parts() {
+        let plain: ChatMessage =
+            serde_json::from_str(r#"{"role":"user","content":"hello"}"#).unwrap();
+        assert_eq!(plain.content.as_deref(), Some("hello"));
+
+        let parts: ChatMessage = serde_json::from_str(
+            r#"{"role":"user","content":[{"type":"text","text":"hello "},{"type":"text","text":"world"},{"type":"image_url","image_url":{"url":"x"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parts.content.as_deref(), Some("hello world"));
+
+        let none: ChatMessage = serde_json::from_str(r#"{"role":"user"}"#).unwrap();
+        assert_eq!(none.content, None);
+    }
 
     fn test_state(_with_tokenizer: bool) -> AppState {
         let config = tempura_engine::ModelConfig::tiny_test();
