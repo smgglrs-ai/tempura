@@ -10,7 +10,7 @@ cd "$ROOT"
 echo "=== stage 0: build (tp-ring only — main's kernels crate does not build on aarch64 yet)"
 export NIXL_PREFIX="$HOME/.local/nixl152"
 export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
-cargo build -q -p tp-ring --features nixl
+cargo build -q -p tp-ring --features nixl $([ "$PROFILE" = release ] && echo --release)
 
 echo "=== stage 1: local loopback gates (multi-process on this node)"
 bash scripts/tp-ring/run-local.sh 2

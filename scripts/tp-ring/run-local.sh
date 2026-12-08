@@ -16,6 +16,7 @@ ELEMS=${2:-4096}
 SEG=${3:-4096}
 SLOTS=${4:-16}
 PORT=${PORT:-7333}
+PROFILE=${PROFILE:-debug}
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK=/tmp/opencode/tp-ring
 mkdir -p "$WORK"
@@ -25,11 +26,11 @@ export NIXL_PREFIX
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib}"
 export NIXL_PLUGIN_DIR="${NIXL_PLUGIN_DIR:-$NIXL_PREFIX/lib64/plugins}"
 
-if [ ! -x "$ROOT/target/debug/tp-ring" ]; then
+if [ ! -x "$ROOT/target/$PROFILE/tp-ring" ]; then
     export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
     (cd "$ROOT" && cargo build -q -p tp-ring --features nixl)
 fi
-BIN="$ROOT/target/debug/tp-ring"
+BIN="$ROOT/target/$PROFILE/tp-ring"
 
 pids=()
 cleanup() { for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; }

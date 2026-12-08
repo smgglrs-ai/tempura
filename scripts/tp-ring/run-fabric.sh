@@ -21,6 +21,7 @@ MY_IF=${MY_IF:-enp1s0f0np0}
 PEER_IF=${PEER_IF:-enp1s0f1np1}
 MY_FAB_IP=${MY_FAB_IP:-10.12.0.0}
 PORT=${PORT:-7334}
+PROFILE=${PROFILE:-release}
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK=/tmp/opencode/tp-ring
 mkdir -p "$WORK"
@@ -32,10 +33,10 @@ BUILD_ENV="$ENVV LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 # selection — origin/main's kernels crate does not build on aarch64 yet).
 # ALWAYS rebuild: a present-but-stale binary after a git reset is exactly
 # the failure mode that cost a debugging round.
-test -x "$ROOT/target/debug/tp-ring" || (cd "$ROOT" && export $BUILD_ENV && cargo build -q -p tp-ring --features nixl)
-ssh "$PEER" "cd $ROOT && export $BUILD_ENV && cargo build -q -p tp-ring --features nixl"
+test -x "$ROOT/target/$PROFILE/tp-ring" || (cd "$ROOT" && export $BUILD_ENV && cargo build -q -p tp-ring --features nixl $([ "$PROFILE" = release ] && echo --release))
+ssh "$PEER" "cd $ROOT && export $BUILD_ENV && cargo build -q -p tp-ring --features nixl $([ \"$PROFILE\" = release ] && echo --release)"
 
-BIN="$ROOT/target/debug/tp-ring"
+BIN="$ROOT/target/$PROFILE/tp-ring"
 pids=()
 cleanup() { for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
@@ -80,7 +81,7 @@ run_round() {
             (export $ENVV UCX_NET_DEVICES=$MY_IF; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!)
         else
-            ssh "$PEER" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PEER_IF && exec $ROOT/target/debug/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
+            ssh "$PEER" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PEER_IF && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!)
         fi
     done
