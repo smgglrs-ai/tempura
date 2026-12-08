@@ -28546,13 +28546,13 @@ impl CutileGpuModel {
         let (full_cols, qkv_cols, key_dim, conv_dim, kernel_size, has_qkvz, has_ba) = {
             let g = &rs.gdn_geom[gi];
             (
-                full_cols,
+                g.full_cols,
                 g.qkv_cols,
-                key_dim,
-                conv_dim,
-                kernel_size,
+                g.key_dim,
+                g.conv_dim,
+                g.kernel_size,
                 g.has_qkvz,
-                has_ba,
+                g.has_ba,
             )
         };
         if conv_dim % hd != 0 || key_dim % hd != 0 || full_cols % hd != 0 {
