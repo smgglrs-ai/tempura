@@ -3977,7 +3977,7 @@ impl CutileGpuModel {
     ) {
         let t0 = std::time::Instant::now();
         let cfg = &self.config;
-        let vocab_floor = (cfg.vocab_size.max(1024) - 2) as u32;
+        let vocab_floor = (cfg.vocab_size.saturating_sub(2)).max(1) as u32;
         let tokens = |m: usize| -> Vec<u32> {
             (0..m).map(|i| ((i as u32 * 7 + 1) % vocab_floor) + 1).collect()
         };
