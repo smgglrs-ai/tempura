@@ -1286,12 +1286,15 @@ impl UvQp {
         fence(Ordering::Release);
         self.dbrec.wr32be(SND_DBR * 4, self.cur_post & 0xffff);
         fence(Ordering::SeqCst);
-        // The doorbell = the WQE's first 8 bytes; write the SAME raw bytes.
+        // The doorbell = the WQE's first 8 bytes; write the SAME raw bytes as
+        // ONE 64-bit store — the BF/UAR doorbell is consumed as a single
+        // transaction (two 32-bit stores can combine/reorder in WC memory).
         let db_hi = self.wq.rd32(wqe);
         let db_lo = self.wq.rd32(wqe + 4);
         unsafe {
-            (self.bf_reg.add(self.bf_offset) as *mut u32).write_unaligned(db_hi);
-            (self.bf_reg.add(self.bf_offset + 4) as *mut u32).write_unaligned(db_lo);
+            // rd32/LE-store roundtrip reproduces the WQE bytes verbatim.
+            (self.bf_reg.add(self.bf_offset) as *mut u64)
+                .write_unaligned(db_hi as u64 | (db_lo as u64) << 32);
         }
         fence(Ordering::SeqCst);
         self.bf_offset ^= self.bf_buf_size; // provider toggle
