@@ -5,7 +5,10 @@
 # Runs ON 9b99. Logs to /tmp/opencode/tp3-gate-retry.log.
 set -uo pipefail
 LOG=/tmp/opencode/tp3-gate-retry.log
-MODEL=$HOME/.cache/tempura/models/Qwen3-32B-Q4_K_M.gguf
+# The TP=3 model must have head counts divisible by 3 (the Megatron
+# constraint — Qwen3-32B's 64/8 heads cannot split by 3; SmolLM2-135M's
+# 9/3 heads split exactly, see the round-27 status entry).
+MODEL=${MODEL:-$HOME/.cache/tempura/models/SmolLM2-135M-Instruct-Q8_0.gguf}
 
 up() { ssh -o ConnectTimeout=8 "$1" 'true' 2>/dev/null; }
 
