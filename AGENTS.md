@@ -1761,8 +1761,14 @@ cargo kani --package tempura-kernels -Z unstable-options --ignore-global-asm
                          # setup needs one (rustup default = 1.99.1 to match
                          # the system toolchain; the repo's
                          # rust-toolchain.toml nightly-2026-04-03 is for
-                         # cargo oxide only). Run Kani on FISHTANK only,
-                         # ALWAYS under a memory cap + timeout:
+                         # cargo oxide only). **ABSOLUTE BAN (USER DIRECTIVE,
+                         # 2026-12-09): cargo kani / cbmc NEVER runs on the
+                         # LAPTOP — not under a cap, not "just one harness",
+                         # not ever. A local cargo kani OOM-killed the user's
+                         # terminals twice on 2026-12-09; the user's words:
+                         # "NO FUCKING CBMC LOCALLY". Local verification =
+                         # cargo test + proptest ONLY. Kani/cbmc runs on
+                         # FISHTANK only, ALWAYS under a memory cap + timeout:
                          #   systemd-run --user -p MemoryMax=32G \
                          #     -p MemorySwapMax=0 cargo kani ...
                          # (ulimit -v fallback if systemd-run is unavailable).
