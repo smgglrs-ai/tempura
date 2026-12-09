@@ -89,6 +89,10 @@ path = "src/bench_nograph.rs"
 name = "ppl-gate-join"
 path = "src/ppl_gate_join.rs"
 
+[[bin]]
+name = "bench-gate-join"
+path = "src/bench_gate_join.rs"
+
 [lib]
 name = "tempura_bench_gpu"
 path = "src/lib.rs"

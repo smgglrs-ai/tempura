@@ -16,9 +16,10 @@
 /// Usage:
 ///   cargo run -p tempura-bench-gpu --release --bin bench-batch -- /path/to/model.gguf
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use tempura_bench_gpu::bench_record::{self, BenchRecord, BatchRow};
 use tempura_engine::config::ModelConfig;
 use tempura_engine::gguf_loader::GgufLoader;
 use tempura_engine::model::CutileInferenceWrapper;
@@ -229,11 +230,26 @@ fn bench_batch(wrapper: &CutileInferenceWrapper, batch: usize) -> BatchResult {
 }
 
 fn main() {
-    let model_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| {
-            "/home/fdupont/.cache/tempura/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf".to_string()
-        });
+    // Args: [model.gguf|safetensors-dir] [--out record.json] -- the record is
+    // ADDITIVE: the text table below is byte-identical either way.
+    let mut model_path = "/home/fdupont/.cache/tempura/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf".to_string();
+    let mut out_path: Option<PathBuf> = None;
+    {
+        let mut args = std::env::args().skip(1);
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--out" => out_path = Some(PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("--out needs a path");
+                    std::process::exit(2);
+                }))),
+                p if p.starts_with('-') => {
+                    eprintln!("unknown flag {p} (usage: bench-batch [model.gguf] [--out record.json])");
+                    std::process::exit(2);
+                }
+                p => model_path = p.to_string(),
+            }
+        }
+    }
 
     println!("================================================================================");
     println!("  tempura Batched Decode Benchmark                      ");
@@ -292,6 +308,7 @@ fn main() {
     // M>=2 uses the MXFP4 CUDA graph path which is fully supported.
     let mxfp4_only = wrapper.mxfp4_tiled_count() > 0 && !model_p.is_file();
     let mut all_verified = true;
+    let mut rows: Vec<BatchRow> = Vec::new();
     // TEMPURA_BENCH_ONLY_M=N: bench a single batch size (divergence hunting).
     let only_m: Option<usize> = std::env::var("TEMPURA_BENCH_ONLY_M")
         .ok()
@@ -320,6 +337,18 @@ fn main() {
             r.final_fp.bits_sum, r.final_fp.argmax, r.final_fp.n_logits,
             r.nan_run1, r.nan_run2,
             if r.final_fp == r.verify_fp { "OK" } else { "MISMATCH" });
+        rows.push(BatchRow {
+            m: batch,
+            tok_s: r.tok_s,
+            per_req_tok_s: per_req,
+            bits_sum: r.final_fp.bits_sum,
+            argmax: r.final_fp.argmax,
+            n_logits: r.final_fp.n_logits,
+            nan_run1: r.nan_run1,
+            nan_run2: r.nan_run2,
+            det_ok: r.final_fp == r.verify_fp,
+            verified: r.verified(),
+        });
     }
 
     println!("\n  Persistent KV caches: CUDA graph captures once, all bench steps replay.");
@@ -334,4 +363,54 @@ fn main() {
     println!();
     println!("  Reference (single request, CUDA graph): 134 tok/s (verified NaN-free 2026-10-27 post-fix)");
     println!("  llama.cpp single request:                209 tok/s");
+
+    // --- structured record (ADDITIVE: only with --out; text output above is
+    // byte-identical either way) ---
+    if let Some(out) = out_path {
+        let model_p = Path::new(&model_path);
+        if !model_p.is_file() {
+            eprintln!("--out requires a GGUF FILE for the model sha256 (got '{}')", model_path);
+            std::process::exit(2);
+        }
+        println!("\n  Hashing model (sha256) for the record...");
+        let model_sha256 = bench_record::sha256_file(model_p)
+            .expect("failed to hash model for the record");
+        let record = BenchRecord {
+            schema: bench_record::SCHEMA_VERSION,
+            git_sha: bench_record::git_sha(),
+            model_path: model_path.clone(),
+            model_sha256,
+            bench: "batch".to_string(),
+            device: "cuda".to_string(),
+            prefill_len: None,
+            prefill_warmup: None,
+            prefill_iters: None,
+            warmup_decode: Some(WARMUP_STEPS),
+            bench_decode: Some(BENCH_STEPS),
+            batch_sizes: Some(batch_sizes.clone()),
+            only_m,
+            probe_fp: None,
+            prefill_fp: None,
+            prefill_det_ok: None,
+            batch_rows: rows,
+            prefill_tok_s: None,
+            decode_tok_s: None,
+            ttft_p50_ms: None,
+            ttft_p95_ms: None,
+            itl_p50_ms: None,
+            itl_p95_ms: None,
+            bisect_env: bench_record::collect_bisect_env(&[
+                "TEMPURA_BENCH_ONLY_M",
+                "TEMPURA_BENCH_MAX_SEQ_LEN",
+            ]),
+            timestamp: bench_record::timestamp_utc(),
+        };
+        bench_record::write_record(&record, &out).expect("failed to write the bench record");
+        println!(
+            "  Record written to {} (bench batch, {} rows, bisect-env {})",
+            out.display(),
+            record.batch_rows.len(),
+            if record.bisected() { "SET" } else { "clean" },
+        );
+    }
 }

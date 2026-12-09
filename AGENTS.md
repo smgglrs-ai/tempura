@@ -222,7 +222,8 @@ engine ──────── models, KV caches, loaders, traces, decoding str
 tools/ (workspace): trace-cli (TUI trace viewer), bench (HTTP throughput),
   bench-gpu (12 GPU benchmarks: bench-real-model, bench-batch, bench-mxfp4,
   bench-e2e, bench-attn, bench-kernels, bench-speculative, bench-quality,
-  bench-decode-ops, bench-perplexity, bench-mmlu, ppl-gate-join), compare
+  bench-decode-ops, bench-perplexity, bench-mmlu, ppl-gate-join,
+  bench-gate-join), compare
   (server-vs-server),
   integration, fp8-sim (CPU-side precision-class simulation harness: runs the
   MMLU/logit-band comparison with e4m3 round-trips injected into the real
@@ -1961,8 +1962,36 @@ the standing 0.9977 class), missing-arm and model-hash-tamper runs FAIL
 closed. The legacy monolithic bench-perplexity invocation (no
 --engine/--device) still works (deprecated) for one-shot debugging incl.
 the TEMPURA_PPL_PROBE bisect modes; its side-skip knobs
-(TEMPURA_PPL_NO_CPU etc.) only apply there. Follow-up (recorded): port
-bench-real-model/bench-batch to the same arm-record shape.
+(TEMPURA_PPL_NO_CPU etc.) only apply there.
+BENCH FINGERPRINT GATE (2026-12-09, branch benchport — the follow-up
+CLOSED): bench-real-model and bench-batch ALSO write structured
+BenchRecords (`--out <record.json>` — ADDITIVE; the monolithic text
+output the standing batteries grep is byte-identical either way;
+tools/bench-gpu/src/bench_record.rs: git sha, model sha256 required
+everywhere, device, shape, the active bisect env — a BISECTED pass is
+visible — probe/decode + prefill fingerprints, det, NaN counts, per-M
+batch rows incl. verified/det flags). Join runner `bench-gate-join` +
+`scripts/bench-gate.sh <model.gguf>` compare records against baselines
+in tools/bench-gpu/baselines/<model-stem>.{real-model,batch}.json:
+fingerprints/argmax/NaN/det EXACT-OR-FAIL (deterministic by design);
+tok/s INFORMATIONAL-WITH-THRESHOLD-WARN (outside BENCH_GATE_WARN_RATIO,
+default 1.40, they WARN and never fail — box load; fingerprints carry
+correctness); a baseline pinning NO fingerprint, a record without a
+baseline for its bench, a passed baseline with no record (uncovered),
+or a missing record/oxide-PTX file = FAIL-CLOSED (the q4k/q6k/gemv
+oxide PTX are UNTRACKED build artifacts — a fresh checkout that lacks
+them plus cp||true silently fell back to cuTile and produced argmax-
+intact but bits_sum-wrong fingerprints; the script now refuses to run).
+BENCH_GATE_SEED=1 registries a newly validated run's records as
+baselines (verify the fingerprints by eye against the standing values).
+Validated 2026-12-09 on Llama-3.1-8B Q4_K_M: decode 203820431232949 /
+prefill 170541132943326 det=OK 0 NaN EXACT (the standing oxadopt3
+verdict), both bench-batch runs all-M bit-identical; tamper tests (+1
+on a single bits_sum), uncovered-baseline and missing-PTX runs all
+FAIL, clean dual join rc=0. The standing batteries (kv-swap, ab-repro,
+sanitizer-gate, qwen4 gates) keep their current invocations unchanged
+this round; migrating them to the record path remains recorded
+follow-up.
 Sanitizer gate (GPU host): `bash scripts/sanitizer-gate.sh` (on fishtank,
 repo root) runs compute-sanitizer memcheck over bench-probe-q4k-batch,
 bench-probe-q6k-batch and bench-decode-ops, plus racecheck/initcheck on

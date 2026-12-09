@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "git_sha": null,
+  "model_path": "/home/fdupont/.cache/tempura/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+  "model_sha256": "7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c",
+  "bench": "real-model",
+  "device": "cuda",
+  "prefill_len": 128,
+  "prefill_warmup": 5,
+  "prefill_iters": 20,
+  "warmup_decode": 20,
+  "bench_decode": 50,
+  "batch_sizes": null,
+  "only_m": null,
+  "probe_fp": {
+    "bits_sum": 203820431232949,
+    "argmax": 128006,
+    "n": 128256,
+    "nan": 0
+  },
+  "prefill_fp": {
+    "bits_sum": 170541132943326,
+    "argmax": 99,
+    "n": 128256,
+    "nan": 0
+  },
+  "prefill_det_ok": true,
+  "batch_rows": [],
+  "prefill_tok_s": 9860.0,
+  "decode_tok_s": 216.0,
+  "ttft_p50_ms": null,
+  "ttft_p95_ms": null,
+  "itl_p50_ms": null,
+  "itl_p95_ms": null,
+  "bisect_env": {},
+  "timestamp": "2026-12-09T00:00:00Z"
+}
