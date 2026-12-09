@@ -110,22 +110,36 @@ pub fn dequantize_row_q2_k(blocks: &[BlockQ2K], output: &mut [f32]) {
     assert_eq!(output.len(), blocks.len() * QK);
     for (i, blk) in blocks.iter().enumerate() {
         let d = f16_to_f32(blk.d);
-        let dmin = f16_to_f32(blk.dmin);
+        let min = f16_to_f32(blk.dmin);
         let y = &mut output[i * QK..][..QK];
-        let mut q_idx = 0usize;
-        for j in 0..QK / 16 {
-            let sc_byte = blk.scales[j];
-            let sc = (sc_byte & 0xF) as f32;
-            let m = (sc_byte >> 4) as f32;
-            let dl = d * sc;
-            let ml = dmin * m;
-            for l in 0..16 {
-                let elem_idx = j * 16 + l;
-                let byte_idx = q_idx / 4;
-                let shift = (q_idx % 4) * 2;
-                let q = ((blk.qs[byte_idx] >> shift) & 3) as f32;
-                y[elem_idx] = dl * q - ml;
-                q_idx += 1;
+        // ggml layout (ggml-quants.c dequantize_row_q2_K): per 128-element
+        // half, four shift passes over the same 32 qs bytes; scales are
+        // consumed 2 per pass (8 per half). The OLD sequential j/4 extraction
+        // was a silent per-element permutation (found by the ggml-dot
+        // crossval, 2026-12-09e).
+        let mut yi = 0usize;
+        let mut is = 0usize;
+        for half in 0..2 {
+            let q = &blk.qs[half * 32..half * 32 + 32];
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let sc = blk.scales[is];
+                is += 1;
+                let dl = d * (sc & 0xF) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for l in 0..16 {
+                    y[yi] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                    yi += 1;
+                }
+                let sc = blk.scales[is];
+                is += 1;
+                let dl = d * (sc & 0xF) as f32;
+                let ml = min * (sc >> 4) as f32;
+                for l in 0..16 {
+                    y[yi] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
+                    yi += 1;
+                }
+                shift += 2;
             }
         }
     }
@@ -134,46 +148,68 @@ pub fn dequantize_row_q2_k(blocks: &[BlockQ2K], output: &mut [f32]) {
 pub fn dequantize_row_q3_k(blocks: &[BlockQ3K], output: &mut [f32]) {
     const QK: usize = 256;
     assert_eq!(output.len(), blocks.len() * QK);
+    // ggml layout (ggml-quants.c dequantize_row_q3_K): 16 six-bit scales
+    // unpacked via the aux u32 shuffle, qs read as four shift passes per
+    // 128-element half with the hmask bit advancing per pass (m <<= 1 across
+    // the WHOLE block — hmask bytes are shared by both halves, bits 0-3 for
+    // the first, 4-7 for the second). The old sequential j/4 extraction +
+    // invented nibble/correction scale unpack was a silent permutation
+    // (found by the ggml-dot crossval, 2026-12-09e).
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
     for (i, blk) in blocks.iter().enumerate() {
         let d = f16_to_f32(blk.d);
         let y = &mut output[i * QK..][..QK];
 
-        // unpack 6-bit scales from 12 bytes
-        let mut scales = [0i8; 16];
-        let aux = &blk.scales;
-        for j in 0..4 {
-            scales[j] = (aux[j] & 0xF) as i8 - 8;
-            scales[j + 4] = (aux[j] >> 4) as i8 - 8;
-        }
-        for j in 0..4 {
-            scales[j + 8] = (aux[j + 4] & 0xF) as i8 - 8;
-            scales[j + 12] = (aux[j + 4] >> 4) as i8 - 8;
-        }
-        // apply 2-bit corrections from aux[8..12]
-        for j in 0..4 {
-            let a = aux[j + 8];
-            scales[j] = (scales[j] as i32 + ((a & 3) as i32) * 16
-                - if (a & 3) >= 2 { 32 } else { 0 }) as i8;
-            scales[j + 4] = (scales[j + 4] as i32 + (((a >> 2) & 3) as i32) * 16
-                - if ((a >> 2) & 3) >= 2 { 32 } else { 0 }) as i8;
-            scales[j + 8] = (scales[j + 8] as i32 + (((a >> 4) & 3) as i32) * 16
-                - if ((a >> 4) & 3) >= 2 { 32 } else { 0 }) as i8;
-            scales[j + 12] = (scales[j + 12] as i32 + (((a >> 6) & 3) as i32) * 16
-                - if ((a >> 6) & 3) >= 2 { 32 } else { 0 }) as i8;
-        }
+        let mut aux = [0u32; 4];
+        aux[0] = u32::from_le_bytes(blk.scales[0..4].try_into().unwrap());
+        aux[1] = u32::from_le_bytes(blk.scales[4..8].try_into().unwrap());
+        aux[2] = u32::from_le_bytes(blk.scales[8..12].try_into().unwrap());
+        let tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+        aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+        aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+        aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+        let scales: [i8; 16] = bytemuck_aux_to_scales(&aux);
 
-        for j in 0..QK {
-            let byte_idx = j / 4;
-            let shift = (j % 4) * 2;
-            let low2 = ((blk.qs[byte_idx] >> shift) & 3) as i32;
-            let hm_byte = j / 8;
-            let hm_bit = j % 8;
-            let high = ((blk.hmask[hm_byte] >> hm_bit) & 1) as i32;
-            let q = low2 | (high << 2);
-            let sc = scales[j / 16] as f32;
-            y[j] = d * sc * (q as f32 - 4.0);
+        let mut yi = 0usize;
+        let mut is = 0usize;
+        let mut m = 1u8;
+        for half in 0..2 {
+            let q = &blk.qs[half * 32..half * 32 + 32];
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let dl = d * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[l] >> shift) & 3) as i32 - if blk.hmask[l] & m != 0 { 0 } else { 4 };
+                    y[yi] = dl * qv as f32;
+                    yi += 1;
+                }
+                let dl = d * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv =
+                        ((q[l + 16] >> shift) & 3) as i32 - if blk.hmask[l + 16] & m != 0 { 0 } else { 4 };
+                    y[yi] = dl * qv as f32;
+                    yi += 1;
+                }
+                shift += 2;
+                m <<= 1;
+            }
         }
     }
+}
+
+fn bytemuck_aux_to_scales(aux: &[u32; 4]) -> [i8; 16] {
+    let mut out = [0i8; 16];
+    for w in 0..4 {
+        let bytes = aux[w].to_le_bytes();
+        for b in 0..4 {
+            out[w * 4 + b] = bytes[b] as i8;
+        }
+    }
+    out
 }
 
 pub fn dequantize_row_q4_k(blocks: &[BlockQ4K], output: &mut [f32]) {
@@ -1148,12 +1184,28 @@ mod tests {
         Some(out)
     }
 
+    /// Displacement-admission gate: under TEMPURA_CROSSVAL_STRICT=1 a missing
+    /// vector FAILS the test instead of skipping it — a vacuous pass must
+    /// never gate a kernel swap.
+    fn require_vector(name: &str) -> Option<Vec<u8>> {
+        match load_test_vector(name) {
+            Some(v) => Some(v),
+            None if std::env::var("TEMPURA_CROSSVAL_STRICT")
+                .map(|v| v != "0")
+                .unwrap_or(false) =>
+            {
+                panic!("TEMPURA_CROSSVAL_STRICT: missing tests-ggml/{name} (run tests-ggml/run_crossval.sh)")
+            }
+            None => {
+                eprintln!("SKIP: {name} not generated (run tests-ggml/run_crossval.sh)");
+                None
+            }
+        }
+    }
+
     #[test]
     fn ggml_crossval_q4_0_dequantize() {
-        let Some(q4_data) = load_test_vector("q4_0_quantized.bin") else {
-            eprintln!("SKIP: test vectors not generated (run tests-ggml/run_crossval.sh)");
-            return;
-        };
+        let Some(q4_data) = require_vector("q4_0_quantized.bin") else { return; };
         let ggml_deq = load_f32_vector("q4_0_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1173,10 +1225,7 @@ mod tests {
 
     #[test]
     fn ggml_crossval_q4k_dequantize() {
-        let Some(q4k_data) = load_test_vector("q4k_quantized.bin") else {
-            eprintln!("SKIP: test vectors not generated");
-            return;
-        };
+        let Some(q4k_data) = require_vector("q4k_quantized.bin") else { return; };
         let ggml_deq = load_f32_vector("q4k_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1196,10 +1245,7 @@ mod tests {
 
     #[test]
     fn ggml_crossval_q6k_dequantize() {
-        let Some(q6k_data) = load_test_vector("q6k_quantized.bin") else {
-            eprintln!("SKIP: test vectors not generated");
-            return;
-        };
+        let Some(q6k_data) = require_vector("q6k_quantized.bin") else { return; };
         let ggml_deq = load_f32_vector("q6k_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1219,8 +1265,7 @@ mod tests {
 
     #[test]
     fn ggml_crossval_q4_0_quantize_q8_0() {
-        let Some(src_data) = load_f32_vector("q4_0_src.bin") else {
-            eprintln!("SKIP: test vectors not generated");
+        let Some(src_data) = require_vector_f32("q4_0_src.bin") else {
             return;
         };
         let ggml_q8 = load_test_vector("q4_0_q8_0_activations.bin").unwrap();
@@ -1268,12 +1313,25 @@ mod tests {
         assert!(max_diff <= 1, "Q8_0 quantize mismatch: max_diff={max_diff}");
     }
 
+    fn require_vector_f32(name: &str) -> Option<Vec<f32>> {
+        match load_f32_vector(name) {
+            Some(v) => Some(v),
+            None if std::env::var("TEMPURA_CROSSVAL_STRICT")
+                .map(|v| v != "0")
+                .unwrap_or(false) =>
+            {
+                panic!("TEMPURA_CROSSVAL_STRICT: missing tests-ggml/{name} (run tests-ggml/run_crossval.sh)")
+            }
+            None => {
+                eprintln!("SKIP: {name} not generated (run tests-ggml/run_crossval.sh)");
+                None
+            }
+        }
+    }
+
     #[test]
     fn ggml_crossval_q4k_quantize_q8k() {
-        let Some(src_data) = load_f32_vector("q4k_src.bin") else {
-            eprintln!("SKIP: test vectors not generated");
-            return;
-        };
+        let Some(src_data) = require_vector_f32("q4k_src.bin") else { return; };
         let ggml_q8k = load_test_vector("q4k_q8k_activations.bin").unwrap();
         let k = src_data.len();
         let nb = k / 256;
@@ -1303,10 +1361,7 @@ mod tests {
 
     #[test]
     fn ggml_crossval_iq4nl_dequantize() {
-        let Some(iq4nl_data) = load_test_vector("iq4nl_quantized.bin") else {
-            eprintln!("SKIP: test vectors not generated (run tests-ggml/run_crossval.sh)");
-            return;
-        };
+        let Some(iq4nl_data) = require_vector("iq4nl_quantized.bin") else { return; };
         let ggml_deq = load_f32_vector("iq4nl_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1326,10 +1381,7 @@ mod tests {
 
     #[test]
     fn ggml_crossval_iq4xs_dequantize() {
-        let Some(iq4xs_data) = load_test_vector("iq4xs_quantized.bin") else {
-            eprintln!("SKIP: test vectors not generated (run tests-ggml/run_crossval.sh)");
-            return;
-        };
+        let Some(iq4xs_data) = require_vector("iq4xs_quantized.bin") else { return; };
         let ggml_deq = load_f32_vector("iq4xs_dequantized.bin").unwrap();
         let k = ggml_deq.len();
         let mut our_deq = vec![0.0f32; k];
@@ -1345,6 +1397,122 @@ mod tests {
             max_diff < 1e-4,
             "IQ4_XS dequant mismatch: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    fn ggml_crossval_q5k_dequantize() {
+        let Some(q5k_data) = require_vector("q5k_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("q5k_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&q5k_data, &mut our_deq, super::super::GgmlType::Q5K, k);
+
+        let mut max_diff = 0.0f32;
+        let mut exact = 0usize;
+        for i in 0..k {
+            let diff = (our_deq[i] - ggml_deq[i]).abs();
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+            max_diff = max_diff.max(diff);
+        }
+        eprintln!(
+            "Q5_K dequant cross-val: max_abs_diff={max_diff:.6e}, {exact}/{k} bit-exact"
+        );
+        assert!(
+            max_diff < 1e-5,
+            "Q5_K dequant mismatch: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_q2k_dequantize() {
+        let Some(q2k_data) = require_vector("q2k_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("q2k_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&q2k_data, &mut our_deq, super::super::GgmlType::Q2K, k);
+
+        let mut max_diff = 0.0f32;
+        let mut exact = 0usize;
+        for i in 0..k {
+            let diff = (our_deq[i] - ggml_deq[i]).abs();
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+            max_diff = max_diff.max(diff);
+        }
+        eprintln!(
+            "Q2_K dequant cross-val: max_abs_diff={max_diff:.6e}, {exact}/{k} bit-exact"
+        );
+        assert!(
+            max_diff < 1e-5,
+            "Q2_K dequant mismatch: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_q3k_dequantize() {
+        let Some(q3k_data) = require_vector("q3k_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("q3k_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&q3k_data, &mut our_deq, super::super::GgmlType::Q3K, k);
+
+        let mut max_diff = 0.0f32;
+        let mut exact = 0usize;
+        for i in 0..k {
+            let diff = (our_deq[i] - ggml_deq[i]).abs();
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+            max_diff = max_diff.max(diff);
+        }
+        eprintln!(
+            "Q3_K dequant cross-val: max_abs_diff={max_diff:.6e}, {exact}/{k} bit-exact"
+        );
+        assert!(
+            max_diff < 1e-5,
+            "Q3_K dequant mismatch: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_quantize_q8_1() {
+        let Some(src_data) = require_vector_f32("q8_1_src.bin") else {
+            return;
+        };
+        let ggml_q8 = load_test_vector("q8_1_quantized.bin").unwrap();
+        let k = src_data.len();
+        let nb = k / 32;
+        assert_eq!(ggml_q8.len(), nb * 36);
+        let mut our_q8 = vec![0u8; nb * 36];
+        super::super::quantize::quantize_activations(
+            &src_data,
+            &mut our_q8,
+            super::super::GgmlType::Q8_1,
+        );
+
+        let mut max_diff = 0u8;
+        let mut diff_count = 0usize;
+        for i in 0..our_q8.len() {
+            let diff = (our_q8[i] as i16 - ggml_q8[i] as i16).unsigned_abs() as u8;
+            if diff > 0 {
+                diff_count += 1;
+            }
+            max_diff = max_diff.max(diff);
+        }
+        eprintln!(
+            "Q8_1 quantize cross-val: max_byte_diff={max_diff}, {diff_count} diffs across {} bytes",
+            our_q8.len()
+        );
+        assert!(max_diff <= 1, "Q8_1 quantize mismatch: max_diff={max_diff}");
     }
 
     #[test]

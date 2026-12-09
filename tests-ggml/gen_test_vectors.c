@@ -8,18 +8,40 @@
 
 // Direct function declarations from ggml-quants.h
 void quantize_row_q8_0_ref(const float *x, void *y, int64_t k);
+void quantize_row_q8_1_ref(const float *x, void *y, int64_t k);
 void quantize_row_q8_K_ref(const float *x, void *y, int64_t k);
 void quantize_row_q4_0_ref(const float *x, void *y, int64_t k);
 void quantize_row_q4_K_ref(const float *x, void *y, int64_t k);
+void quantize_row_q5_K_ref(const float *x, void *y, int64_t k);
 void quantize_row_q6_K_ref(const float *x, void *y, int64_t k);
+void quantize_row_q2_K_ref(const float *x, void *y, int64_t k);
+void quantize_row_q3_K_ref(const float *x, void *y, int64_t k);
 void dequantize_row_q4_0(const void *x, float *y, int64_t k);
 void dequantize_row_q4_K(const void *x, float *y, int64_t k);
+void dequantize_row_q5_K(const void *x, float *y, int64_t k);
 void dequantize_row_q6_K(const void *x, float *y, int64_t k);
+void dequantize_row_q2_K(const void *x, float *y, int64_t k);
+void dequantize_row_q3_K(const void *x, float *y, int64_t k);
 void dequantize_row_q8_0(const void *x, float *y, int64_t k);
 void quantize_row_iq4_nl_ref(const float *x, void *y, int64_t k);
 void quantize_row_iq4_xs_ref(const float *x, void *y, int64_t k);
 void dequantize_row_iq4_nl(const void *x, float *y, int64_t k);
 void dequantize_row_iq4_xs(const void *x, float *y, int64_t k);
+
+// ggml's CPU backend requires one-time init before its vec_dot kernels
+// produce values (without it they silently return 0 — found 2026-12-09).
+void ggml_cpu_init(void);
+
+// ggml's own vec_dot kernels (the SCALAR generic forms, from
+// ggml-cpu/quants.c -- the numerics oracle for the Rust translation).
+// Strides are unused by the generic kernels at nrc==1; pass block sizes.
+void ggml_vec_dot_q4_0_q8_0_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q8_0_q8_0_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q4_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q5_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q6_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q2_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q3_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 
 static void write_file(const char *name, const void *data, size_t len) {
     FILE *f = fopen(name, "wb");
@@ -37,6 +59,7 @@ static void gen_activations(float *buf, int n, int seed) {
 }
 
 int main() {
+    ggml_cpu_init();
     printf("Generating ggml test vectors...\n");
 
     // -- Q4_0 -----------------------------------------------------------
@@ -64,14 +87,43 @@ int main() {
         float ref_dot = 0.0f;
         for (int i = 0; i < k; i++) ref_dot += deq[i] * deq_q8[i];
 
+        // ggml's own kernel dot (the oracle)
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_q4_0_q8_0_generic(k, &ggml_dot, sizeof(float), q4_data, 18, q8_data, 34, 1);
+        // Q8_0 x Q8_0 (same activation set against a Q8_0 weight row)
+        void *q8_w = calloc(1, q8_bytes);
+        quantize_row_q8_0_ref(src, q8_w, k);
+        float ggml_dot_q8 = 0.0f;
+        ggml_vec_dot_q8_0_q8_0_generic(k, &ggml_dot_q8, sizeof(float), q8_w, 34, q8_data, 34, 1);
+
         write_file("q4_0_src.bin", src, k * sizeof(float));
         write_file("q4_0_quantized.bin", q4_data, q4_bytes);
         write_file("q4_0_dequantized.bin", deq, k * sizeof(float));
         write_file("q4_0_q8_0_activations.bin", q8_data, q8_bytes);
-        write_file("q4_0_ref_dot.bin", &ref_dot, sizeof(float));
-        printf("  Q4_0 ref_dot = %.6f\n", ref_dot);
+        write_file("q4_0_ggml_dot.bin", &ggml_dot, sizeof(float));
+        write_file("q8_0_quantized.bin", q8_w, q8_bytes);
+        write_file("q8_0_ggml_dot.bin", &ggml_dot_q8, sizeof(float));
+        printf("  Q4_0 ggml_dot = %.6f (ref_dot %.6f); Q8_0 ggml_dot = %.6f\n", ggml_dot, ref_dot, ggml_dot_q8);
 
-        free(q4_data); free(q8_data);
+        free(q4_data); free(q8_data); free(q8_w);
+    }
+
+    // -- Q8_1 (activation format for Q4_1/Q5_1) -------------------------
+    {
+        const int k = 256;
+        float src[256];
+        gen_activations(src, k, 7);
+
+        int nb = k / 32;
+        size_t q8_1_bytes = nb * 36;
+        void *q8_1_data = calloc(1, q8_1_bytes);
+        quantize_row_q8_1_ref(src, q8_1_data, k);
+
+        write_file("q8_1_src.bin", src, k * sizeof(float));
+        write_file("q8_1_quantized.bin", q8_1_data, q8_1_bytes);
+        printf("  Q8_1 written\n");
+
+        free(q8_1_data);
     }
 
     // -- Q4_K -----------------------------------------------------------
@@ -91,11 +143,15 @@ int main() {
         void *q8k_data = calloc(1, q8k_bytes);
         quantize_row_q8_K_ref(src, q8k_data, k);
 
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_q4_K_q8_K_generic(k, &ggml_dot, sizeof(float), q4k_data, 144, q8k_data, 292, 1);
+
         write_file("q4k_src.bin", src, k * sizeof(float));
         write_file("q4k_quantized.bin", q4k_data, q4k_bytes);
         write_file("q4k_dequantized.bin", deq, k * sizeof(float));
         write_file("q4k_q8k_activations.bin", q8k_data, q8k_bytes);
-        printf("  Q4_K written\n");
+        write_file("q4k_ggml_dot.bin", &ggml_dot, sizeof(float));
+        printf("  Q4_K ggml_dot = %.6f\n", ggml_dot);
 
         free(q4k_data); free(q8k_data);
     }
@@ -117,13 +173,175 @@ int main() {
         void *q8k_data = calloc(1, q8k_bytes);
         quantize_row_q8_K_ref(src, q8k_data, k);
 
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_q6_K_q8_K_generic(k, &ggml_dot, sizeof(float), q6k_data, 210, q8k_data, 292, 1);
+
         write_file("q6k_src.bin", src, k * sizeof(float));
         write_file("q6k_quantized.bin", q6k_data, q6k_bytes);
         write_file("q6k_dequantized.bin", deq, k * sizeof(float));
         write_file("q6k_q8k_activations.bin", q8k_data, q8k_bytes);
-        printf("  Q6_K written\n");
+        write_file("q6k_ggml_dot.bin", &ggml_dot, sizeof(float));
+        printf("  Q6_K ggml_dot = %.6f\n", ggml_dot);
 
         free(q6k_data); free(q8k_data);
+    }
+
+    // -- Q5_K -----------------------------------------------------------
+    // 5-bit K-quant: 8 sub-blocks of 32; block = 176 bytes (QK_K = 256).
+    {
+        const int k = 256;
+        float src[256];
+        gen_activations(src, k, 23);
+
+        size_t q5k_bytes = 176;
+        void *q5k_data = calloc(1, q5k_bytes);
+        quantize_row_q5_K_ref(src, q5k_data, k);
+
+        float deq[256];
+        dequantize_row_q5_K(q5k_data, deq, k);
+
+        size_t q8k_bytes = 292;
+        void *q8k_data = calloc(1, q8k_bytes);
+        quantize_row_q8_K_ref(src, q8k_data, k);
+
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_q5_K_q8_K_generic(k, &ggml_dot, sizeof(float), q5k_data, 176, q8k_data, 292, 1);
+
+        write_file("q5k_src.bin", src, k * sizeof(float));
+        write_file("q5k_quantized.bin", q5k_data, q5k_bytes);
+        write_file("q5k_dequantized.bin", deq, k * sizeof(float));
+        write_file("q5k_q8k_activations.bin", q8k_data, q8k_bytes);
+        write_file("q5k_ggml_dot.bin", &ggml_dot, sizeof(float));
+        printf("  Q5_K ggml_dot = %.6f\n", ggml_dot);
+
+        free(q5k_data); free(q8k_data);
+    }
+
+    // -- Q2_K -----------------------------------------------------------
+    // 2-bit K-quant: 16 sub-blocks of 16; block = 84 bytes (QK_K = 256).
+    {
+        const int k = 256;
+        float src[256];
+        gen_activations(src, k, 31);
+
+        size_t q2k_bytes = 84;
+        void *q2k_data = calloc(1, q2k_bytes);
+        quantize_row_q2_K_ref(src, q2k_data, k);
+
+        float deq[256];
+        dequantize_row_q2_K(q2k_data, deq, k);
+
+        size_t q8k_bytes = 292;
+        void *q8k_data = calloc(1, q8k_bytes);
+        quantize_row_q8_K_ref(src, q8k_data, k);
+
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_q2_K_q8_K_generic(k, &ggml_dot, sizeof(float), q2k_data, 84, q8k_data, 292, 1);
+
+        write_file("q2k_src.bin", src, k * sizeof(float));
+        write_file("q2k_quantized.bin", q2k_data, q2k_bytes);
+        write_file("q2k_dequantized.bin", deq, k * sizeof(float));
+        write_file("q2k_q8k_activations.bin", q8k_data, q8k_bytes);
+        write_file("q2k_ggml_dot.bin", &ggml_dot, sizeof(float));
+        printf("  Q2_K ggml_dot = %.6f\n", ggml_dot);
+
+        free(q2k_data); free(q8k_data);
+    }
+
+    // -- Q3_K -----------------------------------------------------------
+    // 3-bit K-quant: 16 sub-blocks of 16; block = 110 bytes (QK_K = 256).
+    {
+        const int k = 256;
+        float src[256];
+        gen_activations(src, k, 47);
+
+        size_t q3k_bytes = 110;
+        void *q3k_data = calloc(1, q3k_bytes);
+        quantize_row_q3_K_ref(src, q3k_data, k);
+
+        float deq[256];
+        dequantize_row_q3_K(q3k_data, deq, k);
+
+        size_t q8k_bytes = 292;
+        void *q8k_data = calloc(1, q8k_bytes);
+        quantize_row_q8_K_ref(src, q8k_data, k);
+
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_q3_K_q8_K_generic(k, &ggml_dot, sizeof(float), q3k_data, 110, q8k_data, 292, 1);
+
+        write_file("q3k_src.bin", src, k * sizeof(float));
+        write_file("q3k_quantized.bin", q3k_data, q3k_bytes);
+        write_file("q3k_dequantized.bin", deq, k * sizeof(float));
+        write_file("q3k_q8k_activations.bin", q8k_data, q8k_bytes);
+        write_file("q3k_ggml_dot.bin", &ggml_dot, sizeof(float));
+        printf("  Q3_K ggml_dot = %.6f\n", ggml_dot);
+
+        free(q3k_data); free(q8k_data);
+    }
+
+    // -- Multi-block arms (k = 1024; catches block-stride bugs) ---------
+    {
+        const int k = 1024;
+        float src[1024], act[1024];
+        gen_activations(src, k, 101);
+        gen_activations(act, k, 202);
+
+        // Q4_K x Q8_K, 4 blocks
+        {
+            size_t w_bytes = 4 * 144, a_bytes = 4 * 292;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_q4_K_ref(src, w, k);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_q4_K_q8_K_generic(k, &dot, sizeof(float), w, 144, a, 292, 1);
+            write_file("q4k_mb_weights.bin", w, w_bytes);
+            write_file("q4k_mb_activations.bin", a, a_bytes);
+            write_file("q4k_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  Q4_K mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
+        // Q6_K x Q8_K, 4 blocks
+        {
+            size_t w_bytes = 4 * 210, a_bytes = 4 * 292;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_q6_K_ref(src, w, k);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_q6_K_q8_K_generic(k, &dot, sizeof(float), w, 210, a, 292, 1);
+            write_file("q6k_mb_weights.bin", w, w_bytes);
+            write_file("q6k_mb_activations.bin", a, a_bytes);
+            write_file("q6k_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  Q6_K mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
+        // Q5_K x Q8_K, 4 blocks
+        {
+            size_t w_bytes = 4 * 176, a_bytes = 4 * 292;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_q5_K_ref(src, w, k);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_q5_K_q8_K_generic(k, &dot, sizeof(float), w, 176, a, 292, 1);
+            write_file("q5k_mb_weights.bin", w, w_bytes);
+            write_file("q5k_mb_activations.bin", a, a_bytes);
+            write_file("q5k_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  Q5_K mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
+        // Q4_0 x Q8_0, 32 blocks
+        {
+            size_t w_bytes = 32 * 18, a_bytes = 32 * 34;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_q4_0_ref(src, w, k);
+            quantize_row_q8_0_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_q4_0_q8_0_generic(k, &dot, sizeof(float), w, 18, a, 34, 1);
+            write_file("q4_0_mb_weights.bin", w, w_bytes);
+            write_file("q4_0_mb_activations.bin", a, a_bytes);
+            write_file("q4_0_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  Q4_0 mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
     }
 
     // -- IQ4_NL ---------------------------------------------------------

@@ -326,28 +326,43 @@ pub fn vec_dot_q2_k_q8_k(n: usize, x: &[BlockQ2K], y: &[BlockQ8K]) -> f32 {
     let mut sumf = 0.0f32;
 
     for i in 0..nb {
-        let d = f16_to_f32(x[i].d) * y[i].d;
-        let dmin = f16_to_f32(x[i].dmin) * y[i].d;
-
+        let sc = &x[i].scales;
         let mut summs = 0i32;
         for j in 0..QK / 16 {
-            summs += y[i].bsums[j] as i32 * (x[i].scales[j] >> 4) as i32;
+            summs += y[i].bsums[j] as i32 * (sc[j] >> 4) as i32;
         }
-        sumf -= dmin * summs as f32;
+        let dall = y[i].d * f16_to_f32(x[i].d);
+        let dmin = y[i].d * f16_to_f32(x[i].dmin);
 
+        // ggml generic (ggml-cpu/quants.c): per 128-element half, four shift
+        // passes; q8 advances 32 per pass, q2 re-read with shifts 0/2/4/6.
         let mut isum = 0i32;
-        let mut q_idx = 0usize;
-        for j in 0..QK / 16 {
-            let sc = (x[i].scales[j] & 0xF) as i32;
-            for _l in 0..16 {
-                let byte_idx = q_idx / 4;
-                let shift = (q_idx % 4) * 2;
-                let q = ((x[i].qs[byte_idx] >> shift) & 3) as i32;
-                isum += sc * q * y[i].qs[q_idx] as i32;
-                q_idx += 1;
+        let mut is = 0usize;
+        let mut q8base = 0usize;
+        let mut q2base = 0usize;
+        for _half in 0..2 {
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let d = (sc[is] & 0xF) as i32;
+                is += 1;
+                let mut isuml = 0i32;
+                for l in 0..16 {
+                    isuml += y[i].qs[q8base + l] as i32 * ((x[i].qs[q2base + l] >> shift) & 3) as i32;
+                }
+                isum += d * isuml;
+                let d = (sc[is] & 0xF) as i32;
+                is += 1;
+                let mut isuml = 0i32;
+                for l in 16..32 {
+                    isuml += y[i].qs[q8base + l] as i32 * ((x[i].qs[q2base + l] >> shift) & 3) as i32;
+                }
+                isum += d * isuml;
+                shift += 2;
+                q8base += 32;
             }
+            q2base += 32;
         }
-        sumf += d * isum as f32;
+        sumf += dall * isum as f32 - dmin * summs as f32;
     }
     sumf
 }
@@ -356,46 +371,74 @@ pub fn vec_dot_q3_k_q8_k(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -> f32 {
     const QK: usize = 256;
     let nb = n / QK;
     assert_eq!(n % QK, 0);
-    let mut sumf = 0.0f32;
+    // ggml generic (ggml-cpu/quants.c, the scalar form): codes unpacked into
+    // aux8 (four shift passes per half, hmask bit m advancing per pass), 8
+    // i32 accumulators fed per 8-element group, 8 f32 lane sums combined
+    // ONCE at the end. Replicated exactly — the reduction order is the spec.
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+
+    let mut sums = [0f32; 8];
+    let mut aux8 = [0i8; QK];
 
     for i in 0..nb {
+        let mut m = 1u8;
+        let mut q3base = 0usize;
+        let mut abase = 0usize;
+        for _half in 0..2 {
+            for shift in [0u32, 2, 4, 6] {
+                for l in 0..32 {
+                    aux8[abase + l] = ((x[i].qs[q3base + l] >> shift) & 3) as i8;
+                }
+                for l in 0..32 {
+                    if x[i].hmask[l] & m == 0 {
+                        aux8[abase + l] -= 4;
+                    }
+                }
+                abase += 32;
+                m <<= 1;
+            }
+            q3base += 32;
+        }
+
+        let mut aux = [0u32; 4];
+        aux[0] = u32::from_le_bytes(x[i].scales[0..4].try_into().unwrap());
+        aux[1] = u32::from_le_bytes(x[i].scales[4..8].try_into().unwrap());
+        aux[2] = u32::from_le_bytes(x[i].scales[8..12].try_into().unwrap());
+        let tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+        aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+        aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+        aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+        let mut scales = [0i8; 16];
+        for w in 0..4 {
+            let bytes = aux[w].to_le_bytes();
+            for b in 0..4 {
+                scales[w * 4 + b] = bytes[b] as i8;
+            }
+        }
+
+        let mut aux32 = [0i32; 8];
+        let mut q8base = 0usize;
+        for j in 0..QK / 16 {
+            let s = (scales[j] as i32 - 32) as i32;
+            for l in 0..8 {
+                aux32[l] += s * (y[i].qs[q8base + l] as i32 * aux8[j * 16 + l] as i32);
+            }
+            q8base += 8;
+            for l in 0..8 {
+                aux32[l] += s * (y[i].qs[q8base + l] as i32 * aux8[j * 16 + 8 + l] as i32);
+            }
+            q8base += 8;
+        }
         let d = f16_to_f32(x[i].d) * y[i].d;
-
-        // unpack scales (same logic as dequantize)
-        let mut scales = [0i32; 16];
-        let aux = &x[i].scales;
-        for j in 0..4 {
-            scales[j] = (aux[j] & 0xF) as i32 - 8;
-            scales[j + 4] = (aux[j] >> 4) as i32 - 8;
+        for l in 0..8 {
+            sums[l] += d * aux32[l] as f32;
         }
-        for j in 0..4 {
-            scales[j + 8] = (aux[j + 4] & 0xF) as i32 - 8;
-            scales[j + 12] = (aux[j + 4] >> 4) as i32 - 8;
-        }
-        for j in 0..4 {
-            let a = aux[j + 8];
-            let c0 = (a & 3) as i32;
-            let c1 = ((a >> 2) & 3) as i32;
-            let c2 = ((a >> 4) & 3) as i32;
-            let c3 = ((a >> 6) & 3) as i32;
-            scales[j] += c0 * 16 - if c0 >= 2 { 32 } else { 0 };
-            scales[j + 4] += c1 * 16 - if c1 >= 2 { 32 } else { 0 };
-            scales[j + 8] += c2 * 16 - if c2 >= 2 { 32 } else { 0 };
-            scales[j + 12] += c3 * 16 - if c3 >= 2 { 32 } else { 0 };
-        }
-
-        let mut isum = 0i32;
-        for j in 0..QK {
-            let byte_idx = j / 4;
-            let shift = (j % 4) * 2;
-            let low2 = ((x[i].qs[byte_idx] >> shift) & 3) as i32;
-            let hm_byte = j / 8;
-            let hm_bit = j % 8;
-            let high = ((x[i].hmask[hm_byte] >> hm_bit) & 1) as i32;
-            let q = (low2 | (high << 2)) - 4;
-            isum += scales[j / 16] * q * y[i].qs[j] as i32;
-        }
-        sumf += d * isum as f32;
+    }
+    let mut sumf = 0.0f32;
+    for l in 0..8 {
+        sumf += sums[l];
     }
     sumf
 }
@@ -1663,6 +1706,204 @@ mod q2_0_tests {
         assert!(
             (got - ref_dot).abs() < 1e-3 * ref_dot.abs().max(1.0),
             "got {got} vs ref {ref_dot}"
+        );
+    }
+}
+
+// -- C-vector cross-validation (tests-ggml/, generated by run_crossval.sh) --
+//
+// The oracle is ggml's own SCALAR generic vec_dot (libggml-cpu), called on
+// the same quantized bytes our registry consumes. TEMPURA_CROSSVAL_STRICT=1
+// makes a missing vector FAIL instead of SKIP — the displacement admission
+// mode (a vacuous pass must never gate a kernel swap).
+#[cfg(test)]
+mod crossval {
+    use super::super::GgmlType;
+
+    fn strict() -> bool {
+        std::env::var("TEMPURA_CROSSVAL_STRICT").map(|v| v != "0").unwrap_or(false)
+    }
+
+    fn load_bin(name: &str) -> Option<Vec<u8>> {
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+        let workspace = std::path::Path::new(&manifest)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::read(workspace.join("tests-ggml").join(name)).ok()
+    }
+
+    fn load_f32(name: &str) -> Option<f32> {
+        let b = load_bin(name)?;
+        Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn skip_or_fail(what: &str) {
+        if strict() {
+            panic!("STRICT: missing test vector {what} (run tests-ggml/run_crossval.sh)");
+        }
+        eprintln!("SKIP: {what} not generated (run tests-ggml/run_crossval.sh)");
+    }
+
+    /// Runs the registry vec_dot on `{tag}`-named vectors and compares
+    /// against ggml's own generic-kernel result. `weights_file`/
+    /// `acts_file`/`dot_file` are the tests-ggml basenames.
+    fn check_dot(case: &str, ty: GgmlType, n: usize, weights_file: &str, acts_file: &str, dot_file: &str) {
+        let (Some(w), Some(a)) = (load_bin(weights_file), load_bin(acts_file)) else {
+            skip_or_fail(case);
+            return;
+        };
+        let Some(expected) = load_f32(dot_file) else {
+            skip_or_fail(case);
+            return;
+        };
+        let mut got = 0.0f32;
+        super::vec_dot(n, &mut got, &w, &a, ty);
+        let bit_exact = got.to_bits() == expected.to_bits();
+        let abs = (got - expected).abs();
+        let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
+        eprintln!(
+            "{case}: got={got:.8} expected={expected:.8} bit_exact={bit_exact} ulps={ulps} abs={abs:.3e}"
+        );
+        assert!(
+            bit_exact || abs <= 1e-5 * expected.abs().max(1.0),
+            "{case}: got {got:.8} ({:#x}) vs ggml {expected:.8} ({:#x}), ulps={ulps}",
+            got.to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q4_0() {
+        check_dot(
+            "Q4_0 x Q8_0 dot",
+            GgmlType::Q4_0,
+            256,
+            "q4_0_quantized.bin",
+            "q4_0_q8_0_activations.bin",
+            "q4_0_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q8_0() {
+        // The C side quantized the same src twice (weights + activations are
+        // byte-identical Q8_0 rows).
+        check_dot(
+            "Q8_0 x Q8_0 dot",
+            GgmlType::Q8_0,
+            256,
+            "q8_0_quantized.bin",
+            "q4_0_q8_0_activations.bin",
+            "q8_0_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q4k() {
+        check_dot(
+            "Q4_K x Q8_K dot",
+            GgmlType::Q4K,
+            256,
+            "q4k_quantized.bin",
+            "q4k_q8k_activations.bin",
+            "q4k_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q6k() {
+        check_dot(
+            "Q6_K x Q8_K dot",
+            GgmlType::Q6K,
+            256,
+            "q6k_quantized.bin",
+            "q6k_q8k_activations.bin",
+            "q6k_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q5k() {
+        check_dot(
+            "Q5_K x Q8_K dot",
+            GgmlType::Q5K,
+            256,
+            "q5k_quantized.bin",
+            "q5k_q8k_activations.bin",
+            "q5k_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q2k() {
+        check_dot(
+            "Q2_K x Q8_K dot",
+            GgmlType::Q2K,
+            256,
+            "q2k_quantized.bin",
+            "q2k_q8k_activations.bin",
+            "q2k_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q3k() {
+        check_dot(
+            "Q3_K x Q8_K dot",
+            GgmlType::Q3K,
+            256,
+            "q3k_quantized.bin",
+            "q3k_q8k_activations.bin",
+            "q3k_ggml_dot.bin",
+        );
+    }
+
+    // Multi-block arms (k = 1024) — the block-stride regression class.
+    #[test]
+    fn ggml_crossval_dot_q4k_mb() {
+        check_dot(
+            "Q4_K x Q8_K mb dot",
+            GgmlType::Q4K,
+            1024,
+            "q4k_mb_weights.bin",
+            "q4k_mb_activations.bin",
+            "q4k_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q6k_mb() {
+        check_dot(
+            "Q6_K x Q8_K mb dot",
+            GgmlType::Q6K,
+            1024,
+            "q6k_mb_weights.bin",
+            "q6k_mb_activations.bin",
+            "q6k_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q5k_mb() {
+        check_dot(
+            "Q5_K x Q8_K mb dot",
+            GgmlType::Q5K,
+            1024,
+            "q5k_mb_weights.bin",
+            "q5k_mb_activations.bin",
+            "q5k_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q4_0_mb() {
+        check_dot(
+            "Q4_0 x Q8_0 mb dot",
+            GgmlType::Q4_0,
+            1024,
+            "q4_0_mb_weights.bin",
+            "q4_0_mb_activations.bin",
+            "q4_0_mb_ggml_dot.bin",
         );
     }
 }
