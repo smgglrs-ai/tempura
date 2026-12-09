@@ -86,9 +86,9 @@ pub const DYNAMIC_SMEM: usize = 39424;
 /// strides w_raw 192 -> 196 B (49 words, bank = 17*neuron + c mod 32 --
 /// distinct for the 8 neurons a warp's fragment load touches), w_dsc
 /// 32 -> 36 B, a_qs 256 -> 272 B (bank = 4*token + lane offset).
-pub const BUF_W_RAW: u32 = 0;          // 128 * 196 = 25088
-pub const BUF_W_DSC: u32 = 25088;      // 128 * 36  = 4608
-pub const BUF_A_QS: u32 = 29696;       // J * 272
+pub const BUF_W_RAW: u32 = 0; // 128 * 196 = 25088
+pub const BUF_W_DSC: u32 = 25088; // 128 * 36  = 4608
+pub const BUF_A_QS: u32 = 29696; // J * 272
 
 /// Per-J geometry: (smem bytes, a_qs offset, a_ds offset).
 pub fn geometry(j: usize) -> (usize, u32, u32) {
@@ -242,7 +242,8 @@ fn stage_ds(j: usize) -> String {
     let iters = j / 32;
     let gstride = j * 4;
     let mut out = String::new();
-    out.push_str(&format!(r#"        mov.u32 %r95, 0;
+    out.push_str(&format!(
+        r#"        mov.u32 %r95, 0;
 STAGE_DS_LOOP:
         setp.ge.u32 %p17, %r95, {iters};
         @%p17 bra STAGE_DS_DONE;
@@ -276,7 +277,11 @@ STAGE_DS_NEXT:
         bra STAGE_DS_LOOP;
 STAGE_DS_DONE:
 "#,
-        iters=iters, gstride=gstride, j=j, log2g=(gstride as f64).log2() as usize));
+        iters = iters,
+        gstride = gstride,
+        j = j,
+        log2g = (gstride as f64).log2() as usize
+    ));
     out
 }
 
@@ -718,7 +723,7 @@ mod tests {
         // jt bodies per entry (2 mmas each): 4 + 8 + 16
         assert_eq!(p.matches("mma.sync.aligned.m16n8k32").count(), 56);
         assert_eq!(p.matches("st.global.f32").count(), 113); // wb 16+32+64 + reduce
-        // single-buffered staging: 3 textual cp.async sites per entry
+                                                             // single-buffered staging: 3 textual cp.async sites per entry
         assert_eq!(p.matches("cp.async.ca.shared.global").count(), 9);
         assert_eq!(p.matches("cp.async.commit_group").count(), 3);
         assert!(p.contains(".extern .shared .align 16 .b8 dyn_smem[]"));

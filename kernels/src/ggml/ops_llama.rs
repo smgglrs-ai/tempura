@@ -225,13 +225,7 @@ pub fn rms_norm_mul_rows_f32(x: &[f32], w: &[f32], out: &mut [f32], n: usize, ep
 ///
 /// Direct translation of `ggml_compute_forward_soft_max_f32` (ops.cpp line 5584),
 /// simplified: no ALiBi bias, no sinks, no f16 mask.
-pub fn soft_max_rows_f32(
-    x: &[f32],
-    out: &mut [f32],
-    mask: Option<&[f32]>,
-    n: usize,
-    scale: f32,
-) {
+pub fn soft_max_rows_f32(x: &[f32], out: &mut [f32], mask: Option<&[f32]>, n: usize, scale: f32) {
     assert_eq!(x.len(), out.len());
     assert_eq!(x.len() % n, 0);
     if let Some(m) = mask {
@@ -311,7 +305,8 @@ pub fn rope_yarn_corr_dims(
     let denom = 2.0 * freq_base.ln();
     let low = (n_dims as f32 * (n_ctx_orig as f32 / (beta_fast * 2.0 * std::f32::consts::PI)).ln())
         / denom;
-    let high = (n_dims as f32 * (n_ctx_orig as f32 / (beta_slow * 2.0 * std::f32::consts::PI)).ln())
+    let high = (n_dims as f32
+        * (n_ctx_orig as f32 / (beta_slow * 2.0 * std::f32::consts::PI)).ln())
         / denom;
     [low, high]
 }
@@ -414,7 +409,14 @@ pub fn mrope_cache_init(
             theta_t
         };
 
-        let (cos_t, sin_t) = rope_yarn(theta / ff, freq_scale, corr_dims, i0 as i64, ext_factor, mscale);
+        let (cos_t, sin_t) = rope_yarn(
+            theta / ff,
+            freq_scale,
+            corr_dims,
+            i0 as i64,
+            ext_factor,
+            mscale,
+        );
         cache[i0] = cos_t;
         cache[i0 + 1] = sin_t * sin_sign;
 
@@ -636,7 +638,11 @@ pub fn flash_attn_f32(
             let k_row = &k[ic * d_k..(ic + 1) * d_k];
 
             // KQ dot product
-            let mut s: f32 = q_row.iter().zip(k_row.iter()).map(|(&qi, &ki)| qi * ki).sum();
+            let mut s: f32 = q_row
+                .iter()
+                .zip(k_row.iter())
+                .map(|(&qi, &ki)| qi * ki)
+                .sum();
             s *= scale;
 
             // additive mask
@@ -809,7 +815,18 @@ mod tests {
     fn test_rope_cache_identity_at_zero() {
         // position 0 -> all ?? = 0 -> cos=1, sin=0 -> rotation is identity
         let mut cache = vec![0.0f32; 4];
-        rope_cache_init(0.0, 1.0, None, [0.0, 0.0], 4, 0.0, 1.0, &mut cache, 1.0, 0.5);
+        rope_cache_init(
+            0.0,
+            1.0,
+            None,
+            [0.0, 0.0],
+            4,
+            0.0,
+            1.0,
+            &mut cache,
+            1.0,
+            0.5,
+        );
         // cache[0] = cos(0) = 1, cache[1] = sin(0) = 0
         assert!(approx_eq(cache[0], 1.0, 1e-6));
         assert!(approx_eq(cache[1], 0.0, 1e-6));
@@ -826,20 +843,8 @@ mod tests {
         let norm_before: f32 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
         let positions = vec![1i32];
         rope_neox_f32(
-            &mut x,
-            &positions,
-            n_tokens,
-            n_heads,
-            head_dim,
-            n_dims,
-            10000.0,
-            1.0,
-            0.0,
-            1.0,
-            32.0,
-            1.0,
-            8192,
-            None,
+            &mut x, &positions, n_tokens, n_heads, head_dim, n_dims, 10000.0, 1.0, 0.0, 1.0, 32.0,
+            1.0, 8192, None,
         );
         let norm_after: f32 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!(approx_eq(norm_before, norm_after, 1e-5));
@@ -856,20 +861,8 @@ mod tests {
         let mut x = original.clone();
         let positions = vec![0i32];
         rope_neox_f32(
-            &mut x,
-            &positions,
-            n_tokens,
-            n_heads,
-            head_dim,
-            n_dims,
-            10000.0,
-            1.0,
-            0.0,
-            1.0,
-            32.0,
-            1.0,
-            8192,
-            None,
+            &mut x, &positions, n_tokens, n_heads, head_dim, n_dims, 10000.0, 1.0, 0.0, 1.0, 32.0,
+            1.0, 8192, None,
         );
         for i in 0..x.len() {
             assert!(approx_eq(x[i], original[i], 1e-5), "element {i} changed");

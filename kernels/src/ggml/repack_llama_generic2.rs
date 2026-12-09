@@ -23,7 +23,7 @@
 //! - get_optimal_repack_type                 (lines 4925-5141)
 
 use super::blocks::{
-    BlockIQ4NL, BlockMxfp4, BlockQ1_0, BlockQ2K, BlockQ4K, BlockQ4_0, BlockQ8_0, BlockQ8Kx4,
+    BlockIQ4NL, BlockMxfp4, BlockQ1_0, BlockQ2K, BlockQ4K, BlockQ4_0, BlockQ8Kx4, BlockQ8_0,
 };
 use super::repack_llama2::{make_block_q8_0x4, BlockQ8_0x4};
 
@@ -51,7 +51,7 @@ fn f16_to_f32(v: u16) -> f32 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ1_0x4 {
-    pub d:  [u16; 4],
+    pub d: [u16; 4],
     pub qs: [u8; 64],
 }
 
@@ -61,7 +61,7 @@ pub struct BlockQ1_0x4 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ4_0x4 {
-    pub d:  [u16; 4],
+    pub d: [u16; 4],
     pub qs: [u8; 64],
 }
 
@@ -71,7 +71,7 @@ pub struct BlockQ4_0x4 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ4_0x16 {
-    pub d:  [u16; 16],
+    pub d: [u16; 16],
     pub qs: [u8; 256],
 }
 
@@ -80,10 +80,10 @@ pub struct BlockQ4_0x16 {
 /// Total: 32 + 32 + 192 + 2048 = 2304 bytes.
 #[repr(C)]
 pub struct BlockQ4Kx16 {
-    pub d:      [u16; 16],
-    pub dmin:   [u16; 16],
+    pub d: [u16; 16],
+    pub dmin: [u16; 16],
     pub scales: [u8; 192],
-    pub qs:     [u8; 2048],
+    pub qs: [u8; 2048],
 }
 
 /// 16 Q2K blocks interleaved (RISC-V 16x1, block_q2_Kx16).
@@ -91,10 +91,10 @@ pub struct BlockQ4Kx16 {
 /// Total: 32 + 32 + 256 + 1024 = 1344 bytes.
 #[repr(C)]
 pub struct BlockQ2Kx16 {
-    pub d:      [u16; 16],
-    pub dmin:   [u16; 16],
+    pub d: [u16; 16],
+    pub dmin: [u16; 16],
     pub scales: [u8; 256],
-    pub qs:     [u8; 1024],
+    pub qs: [u8; 1024],
 }
 
 /// 16 Q8_0 blocks interleaved (RISC-V 16x1, block_q8_0x16).
@@ -103,7 +103,7 @@ pub struct BlockQ2Kx16 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ8_0x16 {
-    pub d:  [u16; 16],
+    pub d: [u16; 16],
     pub qs: [i8; 512],
 }
 
@@ -112,7 +112,7 @@ pub struct BlockQ8_0x16 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockIQ4NLx4 {
-    pub d:  [u16; 4],
+    pub d: [u16; 4],
     pub qs: [u8; 64],
 }
 
@@ -121,7 +121,7 @@ pub struct BlockIQ4NLx4 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockIQ4NLx8 {
-    pub d:  [u16; 8],
+    pub d: [u16; 8],
     pub qs: [u8; 128],
 }
 
@@ -130,7 +130,7 @@ pub struct BlockIQ4NLx8 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockIQ4NLx16 {
-    pub d:  [u16; 16],
+    pub d: [u16; 16],
     pub qs: [u8; 256],
 }
 
@@ -139,7 +139,7 @@ pub struct BlockIQ4NLx16 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockMxfp4x4 {
-    pub e:  [u8; 4],
+    pub e: [u8; 4],
     pub qs: [u8; 64],
 }
 
@@ -148,7 +148,7 @@ pub struct BlockMxfp4x4 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockMxfp4x8 {
-    pub e:  [u8; 8],
+    pub e: [u8; 8],
     pub qs: [u8; 128],
 }
 
@@ -185,13 +185,13 @@ const KVALUES_IQ4NL: [i8; 16] = [
 /// # Safety
 /// `vx` and `vy` must point to valid packed blocks; `s` must have room for nr*bs floats.
 pub unsafe fn ggml_gemm_q1_0_4x8_q8_0_generic(
-    n:   i32,
-    s:   *mut f32,
-    bs:  usize,
-    vx:  *const core::ffi::c_void,
-    vy:  *const core::ffi::c_void,
-    nr:  i32,
-    nc:  i32,
+    n: i32,
+    s: *mut f32,
+    bs: usize,
+    vx: *const core::ffi::c_void,
+    vy: *const core::ffi::c_void,
+    nr: i32,
+    nc: i32,
 ) {
     let qk: usize = QK1_0;
     let nb: usize = n as usize / qk;
@@ -245,10 +245,26 @@ pub unsafe fn ggml_gemm_q1_0_4x8_q8_0_generic(
                             a_blk.qs[q_offset + 3 * blocklen + p],
                         ];
                         let sign = [
-                            if (bits0 & (1u8 << p)) != 0 { 1i32 } else { -1i32 },
-                            if (bits1 & (1u8 << p)) != 0 { 1i32 } else { -1i32 },
-                            if (bits2 & (1u8 << p)) != 0 { 1i32 } else { -1i32 },
-                            if (bits3 & (1u8 << p)) != 0 { 1i32 } else { -1i32 },
+                            if (bits0 & (1u8 << p)) != 0 {
+                                1i32
+                            } else {
+                                -1i32
+                            },
+                            if (bits1 & (1u8 << p)) != 0 {
+                                1i32
+                            } else {
+                                -1i32
+                            },
+                            if (bits2 & (1u8 << p)) != 0 {
+                                1i32
+                            } else {
+                                -1i32
+                            },
+                            if (bits3 & (1u8 << p)) != 0 {
+                                1i32
+                            } else {
+                                -1i32
+                            },
                         ];
                         for m in 0..4 {
                             let row_scale = a_d[m];
@@ -277,13 +293,13 @@ pub unsafe fn ggml_gemm_q1_0_4x8_q8_0_generic(
 /// 16-column outer-product GEMM for Q4_0 x Q8_0. Only meaningful on RISC-V zvfh.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn ggml_gemm_q4_0_16x1_q8_0_generic(
-    n:   i32,
-    s:   *mut f32,
-    bs:  usize,
-    vx:  *const core::ffi::c_void,
-    vy:  *const core::ffi::c_void,
-    nr:  i32,
-    nc:  i32,
+    n: i32,
+    s: *mut f32,
+    bs: usize,
+    vx: *const core::ffi::c_void,
+    vy: *const core::ffi::c_void,
+    nr: i32,
+    nc: i32,
 ) {
     let qk: usize = QK8_0;
     let nb: usize = n as usize / qk;
@@ -311,15 +327,19 @@ pub unsafe fn ggml_gemm_q4_0_16x1_q8_0_generic(
                         for j in 0..ncols_interleaved {
                             let mut sumi = 0i32;
                             for i in 0..blocklen {
-                                let v0 = ((b.qs[k * ncols_interleaved * blocklen + j * blocklen + i] as i8) << 4) as i32;
-                                let v1 = (b.qs[k * ncols_interleaved * blocklen + j * blocklen + i] as i8 & -16i8) as i32;
+                                let v0 = ((b.qs[k * ncols_interleaved * blocklen + j * blocklen + i]
+                                    as i8)
+                                    << 4) as i32;
+                                let v1 = (b.qs[k * ncols_interleaved * blocklen + j * blocklen + i]
+                                    as i8
+                                    & -16i8) as i32;
                                 sumi += ((v0 * a.qs[k * 4 * blocklen + m * blocklen + i] as i32)
-                                    + (v1 * a.qs[k * 4 * blocklen + m * blocklen + i + qk / 2 * 4] as i32))
+                                    + (v1
+                                        * a.qs[k * 4 * blocklen + m * blocklen + i + qk / 2 * 4]
+                                            as i32))
                                     >> 4;
                             }
-                            sumf[m][j] += sumi as f32
-                                * f16_to_f32(b.d[j])
-                                * f16_to_f32(a.d[m]);
+                            sumf[m][j] += sumi as f32 * f16_to_f32(b.d[j]) * f16_to_f32(a.d[m]);
                         }
                     }
                 }
@@ -337,13 +357,13 @@ pub unsafe fn ggml_gemm_q4_0_16x1_q8_0_generic(
 /// Direct translation of ggml_gemm_q4_K_16x1_q8_K_generic (repack.cpp lines 2739-2831).
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn ggml_gemm_q4_k_16x1_q8_k_generic(
-    n:   i32,
-    s:   *mut f32,
-    bs:  usize,
-    vx:  *const core::ffi::c_void,
-    vy:  *const core::ffi::c_void,
-    nr:  i32,
-    nc:  i32,
+    n: i32,
+    s: *mut f32,
+    bs: usize,
+    vx: *const core::ffi::c_void,
+    vy: *const core::ffi::c_void,
+    nr: i32,
+    nc: i32,
 ) {
     let nb: usize = n as usize / QK_K;
     let ncols_interleaved: usize = 16;
@@ -368,16 +388,16 @@ pub unsafe fn ggml_gemm_q4_k_16x1_q8_k_generic(
 
                 // Unpack scales and mins from 192-byte packed format.
                 let mut scales = [0u8; 128];
-                let mut mins   = [0u8; 128];
+                let mut mins = [0u8; 128];
                 for i in 0..128usize {
                     scales[i] = b.scales[i] & 0x0F;
-                    mins[i]   = b.scales[i] >> 4;
+                    mins[i] = b.scales[i] >> 4;
                 }
                 for i in 0..64usize {
-                    scales[i]      |= (b.scales[128 + i] & 0x03) << 4;
-                    mins[i]        |= (b.scales[128 + i] & 0x0C) << 2;
+                    scales[i] |= (b.scales[128 + i] & 0x03) << 4;
+                    mins[i] |= (b.scales[128 + i] & 0x0C) << 2;
                     scales[i + 64] |= b.scales[128 + i] & 0x30;
-                    mins[i + 64]   |= (b.scales[128 + i] & 0xC0) >> 2;
+                    mins[i + 64] |= (b.scales[128 + i] & 0xC0) >> 2;
                 }
 
                 // Correction terms using bsums
@@ -404,13 +424,13 @@ pub unsafe fn ggml_gemm_q4_k_16x1_q8_k_generic(
                             for j in 0..ncols_interleaved {
                                 let v0 = (b.qs[sb * 256 + i * 16 + j] & 0xF) as i32;
                                 let v1 = (b.qs[sb * 256 + i * 16 + j] >> 4) as i32;
-                                let sumi1 = v0 * a.qs[sb * 4 * 32 + i * 4 + m] as i32
+                                let sumi1 = v0
+                                    * a.qs[sb * 4 * 32 + i * 4 + m] as i32
                                     * scales[scales_0_base + j] as i32;
-                                let sumi2 = v1 * a.qs[sb * 4 * 32 + 32 * 4 + i * 4 + m] as i32
+                                let sumi2 = v1
+                                    * a.qs[sb * 4 * 32 + 32 * 4 + i * 4 + m] as i32
                                     * scales[scales_1_base + j] as i32;
-                                sumf[m][j] += (sumi1 + sumi2) as f32
-                                    * f16_to_f32(b.d[j])
-                                    * a.d[m];
+                                sumf[m][j] += (sumi1 + sumi2) as f32 * f16_to_f32(b.d[j]) * a.d[m];
                             }
                         }
                     }
@@ -430,13 +450,13 @@ pub unsafe fn ggml_gemm_q4_k_16x1_q8_k_generic(
 /// Direct translation of ggml_gemm_iq4_nl_16x1_q8_0_generic (repack.cpp lines 2833-2875).
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn ggml_gemm_iq4_nl_16x1_q8_0_generic(
-    n:   i32,
-    s:   *mut f32,
-    bs:  usize,
-    vx:  *const core::ffi::c_void,
-    vy:  *const core::ffi::c_void,
-    nr:  i32,
-    nc:  i32,
+    n: i32,
+    s: *mut f32,
+    bs: usize,
+    vx: *const core::ffi::c_void,
+    vy: *const core::ffi::c_void,
+    nr: i32,
+    nc: i32,
 ) {
     let qk: usize = QK8_0;
     let nb: usize = n as usize / qk;
@@ -464,15 +484,15 @@ pub unsafe fn ggml_gemm_iq4_nl_16x1_q8_0_generic(
                         for j in 0..ncols_interleaved {
                             let mut sumi = 0i32;
                             for i in 0..blocklen {
-                                let byte = b.qs[k * ncols_interleaved * blocklen + j * blocklen + i];
+                                let byte =
+                                    b.qs[k * ncols_interleaved * blocklen + j * blocklen + i];
                                 let v0 = KVALUES_IQ4NL[(byte & 0x0F) as usize] as i32;
                                 let v1 = KVALUES_IQ4NL[(byte >> 4) as usize] as i32;
                                 sumi += v0 * a.qs[k * 4 * blocklen + m * blocklen + i] as i32
-                                    + v1 * a.qs[k * 4 * blocklen + m * blocklen + i + (qk / 2) * 4] as i32;
+                                    + v1 * a.qs[k * 4 * blocklen + m * blocklen + i + (qk / 2) * 4]
+                                        as i32;
                             }
-                            sumf[m][j] += sumi as f32
-                                * f16_to_f32(b.d[j])
-                                * f16_to_f32(a.d[m]);
+                            sumf[m][j] += sumi as f32 * f16_to_f32(b.d[j]) * f16_to_f32(a.d[m]);
                         }
                     }
                 }
@@ -490,13 +510,13 @@ pub unsafe fn ggml_gemm_iq4_nl_16x1_q8_0_generic(
 /// Direct translation of ggml_gemm_q8_0_16x1_q8_0_generic (repack.cpp lines 2877-2921).
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn ggml_gemm_q8_0_16x1_q8_0_generic(
-    n:   i32,
-    s:   *mut f32,
-    bs:  usize,
-    vx:  *const core::ffi::c_void,
-    vy:  *const core::ffi::c_void,
-    nr:  i32,
-    nc:  i32,
+    n: i32,
+    s: *mut f32,
+    bs: usize,
+    vx: *const core::ffi::c_void,
+    vy: *const core::ffi::c_void,
+    nr: i32,
+    nc: i32,
 ) {
     let qk: usize = QK8_0;
     let nb: usize = n as usize / qk;
@@ -524,12 +544,11 @@ pub unsafe fn ggml_gemm_q8_0_16x1_q8_0_generic(
                         for j in 0..ncols_interleaved {
                             let mut sumi = 0i32;
                             for i in 0..blocklen {
-                                let v0 = b.qs[k * ncols_interleaved * blocklen + j * blocklen + i] as i32;
+                                let v0 = b.qs[k * ncols_interleaved * blocklen + j * blocklen + i]
+                                    as i32;
                                 sumi += v0 * a.qs[k * 4 * blocklen + m * blocklen + i] as i32;
                             }
-                            sumf[m][j] += sumi as f32
-                                * f16_to_f32(b.d[j])
-                                * f16_to_f32(a.d[m]);
+                            sumf[m][j] += sumi as f32 * f16_to_f32(b.d[j]) * f16_to_f32(a.d[m]);
                         }
                     }
                 }
@@ -547,13 +566,13 @@ pub unsafe fn ggml_gemm_q8_0_16x1_q8_0_generic(
 /// Direct translation of ggml_gemm_q2_K_16x1_q8_K_generic (repack.cpp lines 2924-3017).
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn ggml_gemm_q2_k_16x1_q8_k_generic(
-    n:   i32,
-    s:   *mut f32,
-    bs:  usize,
-    vx:  *const core::ffi::c_void,
-    vy:  *const core::ffi::c_void,
-    nr:  i32,
-    nc:  i32,
+    n: i32,
+    s: *mut f32,
+    bs: usize,
+    vx: *const core::ffi::c_void,
+    vy: *const core::ffi::c_void,
+    nr: i32,
+    nc: i32,
 ) {
     debug_assert_eq!(n as usize % QK_K, 0);
     debug_assert_eq!(nr as usize % 4, 0);
@@ -576,15 +595,23 @@ pub unsafe fn ggml_gemm_q2_k_16x1_q8_k_generic(
                 let xb = &*x_ptr.add(k_block);
                 let yb = &*y_ptr.add(k_block);
 
-                let mut isum  = [[0i32; 16]; 4];
+                let mut isum = [[0i32; 16]; 4];
                 let mut summs = [[0i32; 16]; 4];
 
                 for sb in 0..16usize {
                     let scale_offset = sb_perm[sb] * 16;
                     let byte_base = if sb < 8 {
-                        if sb % 2 == 0 { 0usize } else { 16usize }
+                        if sb % 2 == 0 {
+                            0usize
+                        } else {
+                            16usize
+                        }
                     } else {
-                        if sb % 2 == 0 { 32usize } else { 48usize }
+                        if sb % 2 == 0 {
+                            32usize
+                        } else {
+                            48usize
+                        }
                     };
                     let shift = ((sb / 2) % 4) * 2;
 
@@ -612,7 +639,7 @@ pub unsafe fn ggml_gemm_q2_k_16x1_q8_k_generic(
                 }
 
                 for col in 0..16usize {
-                    let d_rhs  = f16_to_f32(xb.d[col]);
+                    let d_rhs = f16_to_f32(xb.d[col]);
                     let dm_rhs = f16_to_f32(xb.dmin[col]);
                     for r in 0..4usize {
                         let d_lhs = yb.d[r];
@@ -643,7 +670,7 @@ pub fn make_block_q1_0x4(in_blocks: &[BlockQ1_0; 4], blck_size_interleave: usize
     );
 
     let mut out = BlockQ1_0x4 {
-        d:  [0u16; 4],
+        d: [0u16; 4],
         qs: [0u8; 64],
     };
     for i in 0..4 {
@@ -658,8 +685,8 @@ pub fn make_block_q1_0x4(in_blocks: &[BlockQ1_0; 4], blck_size_interleave: usize
                 let weight_base = k * QK8_0 + tile * 4;
                 for pos in 0..4usize {
                     let weight_idx = weight_base + pos;
-                    let byte_idx  = weight_idx / 8;
-                    let bit_idx   = weight_idx % 8;
+                    let byte_idx = weight_idx / 8;
+                    let bit_idx = weight_idx % 8;
                     packed_lo |= ((in_blocks[0].qs[byte_idx] >> bit_idx) & 1u8) << pos;
                     packed_lo |= ((in_blocks[1].qs[byte_idx] >> bit_idx) & 1u8) << (4 + pos);
                     packed_hi |= ((in_blocks[2].qs[byte_idx] >> bit_idx) & 1u8) << pos;
@@ -686,7 +713,7 @@ pub fn make_block_q1_0x4(in_blocks: &[BlockQ1_0; 4], blck_size_interleave: usize
 /// Interleaves 4 Q4_0 blocks. blck_size_interleave must be 4 or 8.
 pub fn make_block_q4_0x4(in_blocks: &[BlockQ4_0; 4], blck_size_interleave: usize) -> BlockQ4_0x4 {
     let mut out = BlockQ4_0x4 {
-        d:  [0u16; 4],
+        d: [0u16; 4],
         qs: [0u8; 64],
     };
     for i in 0..4 {
@@ -698,7 +725,7 @@ pub fn make_block_q4_0x4(in_blocks: &[BlockQ4_0; 4], blck_size_interleave: usize
     if blck_size_interleave == 8 {
         let xor_mask: u64 = 0x8888888888888888;
         for i in 0..end {
-            let src_id     = i % 4;
+            let src_id = i % 4;
             let src_offset = (i / 4) * blck_size_interleave;
             let dst_offset = i * blck_size_interleave;
             let mut elems: u64 = 0;
@@ -721,7 +748,7 @@ pub fn make_block_q4_0x4(in_blocks: &[BlockQ4_0; 4], blck_size_interleave: usize
     } else if blck_size_interleave == 4 {
         let xor_mask: u32 = 0x88888888;
         for i in 0..end {
-            let src_id     = i % 4;
+            let src_id = i % 4;
             let src_offset = (i / 4) * blck_size_interleave;
             let dst_offset = i * blck_size_interleave;
             let mut elems: u32 = 0;
@@ -754,10 +781,13 @@ pub fn make_block_q4_0x16(
     in_blocks: &[BlockQ4_0; 16],
     blck_size_interleave: usize,
 ) -> BlockQ4_0x16 {
-    assert_eq!(blck_size_interleave, 1, "make_block_q4_0x16 requires blck_size_interleave==1");
+    assert_eq!(
+        blck_size_interleave, 1,
+        "make_block_q4_0x16 requires blck_size_interleave==1"
+    );
 
     let mut out = BlockQ4_0x16 {
-        d:  [0u16; 16],
+        d: [0u16; 16],
         qs: [0u8; 256],
     };
     for i in 0..16 {
@@ -767,7 +797,7 @@ pub fn make_block_q4_0x16(
     let xor_mask: u8 = 0x88;
     let end = QK4_0 * 8; // QK4_0*8/1 = 256
     for i in 0..end {
-        let src_id     = i % 16;
+        let src_id = i % 16;
         let src_offset = i / 16;
         out.qs[i] = in_blocks[src_id].qs[src_offset] ^ xor_mask;
     }
@@ -778,23 +808,26 @@ pub fn make_block_q4_0x16(
 ///
 /// Interleaves 16 Q4K blocks (RISC-V outer-product layout). blck_size_interleave must be 1.
 pub fn make_block_q4_kx16(in_blocks: &[BlockQ4K; 16], blck_size_interleave: usize) -> BlockQ4Kx16 {
-    assert_eq!(blck_size_interleave, 1, "make_block_q4_kx16 requires blck_size_interleave==1");
+    assert_eq!(
+        blck_size_interleave, 1,
+        "make_block_q4_kx16 requires blck_size_interleave==1"
+    );
 
     let mut out = BlockQ4Kx16 {
-        d:      [0u16; 16],
-        dmin:   [0u16; 16],
+        d: [0u16; 16],
+        dmin: [0u16; 16],
         scales: [0u8; 192],
-        qs:     [0u8; 2048],
+        qs: [0u8; 2048],
     };
     for i in 0..16 {
-        out.d[i]    = in_blocks[i].d;
+        out.d[i] = in_blocks[i].d;
         out.dmin[i] = in_blocks[i].dmin;
     }
 
     // Interleave qs: 1 byte at a time, 16-way interleave
     let end = QK_K * 8; // QK_K/2 * 16 / 1
     for i in 0..end {
-        let src_id     = i % 16;
+        let src_id = i % 16;
         let src_offset = i / 16;
         out.qs[i] = in_blocks[src_id].qs[src_offset];
     }
@@ -813,8 +846,7 @@ pub fn make_block_q4_kx16(in_blocks: &[BlockQ4K; 16], blck_size_interleave: usiz
         for j in 0..16usize {
             s[64 + i * 16 + j] =
                 ((in_blocks[j].scales[i] & 192) >> 2) | (in_blocks[j].scales[i + 8] & 15);
-            m[64 + i * 16 + j] =
-                ((in_blocks[j].scales[i + 4] & 192) >> 2)
+            m[64 + i * 16 + j] = ((in_blocks[j].scales[i + 4] & 192) >> 2)
                 | ((in_blocks[j].scales[i + 8] & 240) >> 4);
         }
     }
@@ -826,10 +858,7 @@ pub fn make_block_q4_kx16(in_blocks: &[BlockQ4K; 16], blck_size_interleave: usiz
     // Pack high bits into out.scales[128..192]
     for i in 0..64usize {
         out.scales[128 + i] =
-            ((s[i] & 48) >> 4)
-            | ((m[i] & 48) >> 2)
-            | (s[64 + i] & 48)
-            | ((m[64 + i] & 48) << 2);
+            ((s[i] & 48) >> 4) | ((m[i] & 48) >> 2) | (s[64 + i] & 48) | ((m[64 + i] & 48) << 2);
     }
     out
 }
@@ -841,20 +870,20 @@ pub fn make_block_q2_kx16(in_blocks: &[BlockQ2K; 16], blck_size_interleave: usiz
     let n_cols: usize = 16;
 
     let mut out = BlockQ2Kx16 {
-        d:      [0u16; 16],
-        dmin:   [0u16; 16],
+        d: [0u16; 16],
+        dmin: [0u16; 16],
         scales: [0u8; 256],
-        qs:     [0u8; 1024],
+        qs: [0u8; 1024],
     };
     for i in 0..n_cols {
-        out.d[i]    = in_blocks[i].d;
+        out.d[i] = in_blocks[i].d;
         out.dmin[i] = in_blocks[i].dmin;
     }
 
     // Interleave qs
     let bytes_per_col = 64usize;
-    let total_bytes   = n_cols * bytes_per_col;
-    let end           = total_bytes / blck_size_interleave;
+    let total_bytes = n_cols * bytes_per_col;
+    let end = total_bytes / blck_size_interleave;
     for i in 0..end {
         let src_col_id = i % n_cols;
         let src_offset = (i / n_cols) * blck_size_interleave;
@@ -894,10 +923,13 @@ pub fn make_block_q8_0x16(
     in_blocks: &[BlockQ8_0; 16],
     blck_size_interleave: usize,
 ) -> BlockQ8_0x16 {
-    assert_eq!(blck_size_interleave, 1, "make_block_q8_0x16 requires blck_size_interleave==1");
+    assert_eq!(
+        blck_size_interleave, 1,
+        "make_block_q8_0x16 requires blck_size_interleave==1"
+    );
 
     let mut out = BlockQ8_0x16 {
-        d:  [0u16; 16],
+        d: [0u16; 16],
         qs: [0i8; 512],
     };
     for i in 0..16 {
@@ -906,7 +938,7 @@ pub fn make_block_q8_0x16(
 
     let end = QK8_0 * 16;
     for i in 0..end {
-        let src_id     = i % 16;
+        let src_id = i % 16;
         let src_offset = i / 16;
         out.qs[i] = in_blocks[src_id].qs[src_offset];
     }
@@ -916,11 +948,17 @@ pub fn make_block_q8_0x16(
 /// Direct translation of make_block_iq4_nlx4 (repack.cpp lines 3939-3972).
 ///
 /// Interleaves 4 IQ4_NL blocks. blck_size_interleave must be 4.
-pub fn make_block_iq4_nlx4(in_blocks: &[BlockIQ4NL; 4], blck_size_interleave: usize) -> BlockIQ4NLx4 {
-    assert_eq!(blck_size_interleave, 4, "make_block_iq4_nlx4 requires blck_size_interleave==4");
+pub fn make_block_iq4_nlx4(
+    in_blocks: &[BlockIQ4NL; 4],
+    blck_size_interleave: usize,
+) -> BlockIQ4NLx4 {
+    assert_eq!(
+        blck_size_interleave, 4,
+        "make_block_iq4_nlx4 requires blck_size_interleave==4"
+    );
 
     let mut out = BlockIQ4NLx4 {
-        d:  [0u16; 4],
+        d: [0u16; 4],
         qs: [0u8; 64],
     };
     for i in 0..4 {
@@ -929,7 +967,7 @@ pub fn make_block_iq4_nlx4(in_blocks: &[BlockIQ4NL; 4], blck_size_interleave: us
 
     let end = QK4_NL * 2 / blck_size_interleave;
     for i in 0..end {
-        let src_id     = i % 4;
+        let src_id = i % 4;
         let src_offset = (i / 4) * blck_size_interleave;
         let dst_offset = i * blck_size_interleave;
         unsafe {
@@ -946,11 +984,17 @@ pub fn make_block_iq4_nlx4(in_blocks: &[BlockIQ4NL; 4], blck_size_interleave: us
 /// Direct translation of make_block_iq4_nlx8 (repack.cpp lines 4007-4029).
 ///
 /// Interleaves 8 IQ4_NL blocks. blck_size_interleave must be 8.
-pub fn make_block_iq4_nlx8(in_blocks: &[BlockIQ4NL; 8], blck_size_interleave: usize) -> BlockIQ4NLx8 {
-    assert_eq!(blck_size_interleave, 8, "make_block_iq4_nlx8 requires blck_size_interleave==8");
+pub fn make_block_iq4_nlx8(
+    in_blocks: &[BlockIQ4NL; 8],
+    blck_size_interleave: usize,
+) -> BlockIQ4NLx8 {
+    assert_eq!(
+        blck_size_interleave, 8,
+        "make_block_iq4_nlx8 requires blck_size_interleave==8"
+    );
 
     let mut out = BlockIQ4NLx8 {
-        d:  [0u16; 8],
+        d: [0u16; 8],
         qs: [0u8; 128],
     };
     for i in 0..8 {
@@ -959,7 +1003,7 @@ pub fn make_block_iq4_nlx8(in_blocks: &[BlockIQ4NL; 8], blck_size_interleave: us
 
     let end = QK4_NL * 4 / blck_size_interleave;
     for i in 0..end {
-        let src_id     = i % 8;
+        let src_id = i % 8;
         let src_offset = (i / 8) * blck_size_interleave;
         let dst_offset = i * blck_size_interleave;
         unsafe {
@@ -980,10 +1024,13 @@ pub fn make_block_iq4_nlx16(
     in_blocks: &[BlockIQ4NL; 16],
     blck_size_interleave: usize,
 ) -> BlockIQ4NLx16 {
-    assert_eq!(blck_size_interleave, 1, "make_block_iq4_nlx16 requires blck_size_interleave==1");
+    assert_eq!(
+        blck_size_interleave, 1,
+        "make_block_iq4_nlx16 requires blck_size_interleave==1"
+    );
 
     let mut out = BlockIQ4NLx16 {
-        d:  [0u16; 16],
+        d: [0u16; 16],
         qs: [0u8; 256],
     };
     for i in 0..16 {
@@ -992,7 +1039,7 @@ pub fn make_block_iq4_nlx16(
 
     let end = QK4_NL * 8;
     for i in 0..end {
-        let src_id     = i % 16;
+        let src_id = i % 16;
         let src_offset = i / 16;
         out.qs[i] = in_blocks[src_id].qs[src_offset];
     }
@@ -1002,11 +1049,17 @@ pub fn make_block_iq4_nlx16(
 /// Direct translation of make_block_mxfp4x4 (repack.cpp lines 4121-4143).
 ///
 /// Interleaves 4 MXFP4 blocks. blck_size_interleave must be 4.
-pub fn make_block_mxfp4x4(in_blocks: &[BlockMxfp4; 4], blck_size_interleave: usize) -> BlockMxfp4x4 {
-    assert_eq!(blck_size_interleave, 4, "make_block_mxfp4x4 requires blck_size_interleave==4");
+pub fn make_block_mxfp4x4(
+    in_blocks: &[BlockMxfp4; 4],
+    blck_size_interleave: usize,
+) -> BlockMxfp4x4 {
+    assert_eq!(
+        blck_size_interleave, 4,
+        "make_block_mxfp4x4 requires blck_size_interleave==4"
+    );
 
     let mut out = BlockMxfp4x4 {
-        e:  [0u8; 4],
+        e: [0u8; 4],
         qs: [0u8; 64],
     };
     for i in 0..4 {
@@ -1015,7 +1068,7 @@ pub fn make_block_mxfp4x4(in_blocks: &[BlockMxfp4; 4], blck_size_interleave: usi
 
     let end = QK_MXFP4 * 2 / blck_size_interleave;
     for i in 0..end {
-        let src_id     = i % 4;
+        let src_id = i % 4;
         let src_offset = (i / 4) * blck_size_interleave;
         let dst_offset = i * blck_size_interleave;
         unsafe {
@@ -1032,11 +1085,17 @@ pub fn make_block_mxfp4x4(in_blocks: &[BlockMxfp4; 4], blck_size_interleave: usi
 /// Direct translation of make_block_mxfp4x8 (repack.cpp lines 4178-4200).
 ///
 /// Interleaves 8 MXFP4 blocks. blck_size_interleave must be 8.
-pub fn make_block_mxfp4x8(in_blocks: &[BlockMxfp4; 8], blck_size_interleave: usize) -> BlockMxfp4x8 {
-    assert_eq!(blck_size_interleave, 8, "make_block_mxfp4x8 requires blck_size_interleave==8");
+pub fn make_block_mxfp4x8(
+    in_blocks: &[BlockMxfp4; 8],
+    blck_size_interleave: usize,
+) -> BlockMxfp4x8 {
+    assert_eq!(
+        blck_size_interleave, 8,
+        "make_block_mxfp4x8 requires blck_size_interleave==8"
+    );
 
     let mut out = BlockMxfp4x8 {
-        e:  [0u8; 8],
+        e: [0u8; 8],
         qs: [0u8; 128],
     };
     for i in 0..8 {
@@ -1045,7 +1104,7 @@ pub fn make_block_mxfp4x8(in_blocks: &[BlockMxfp4; 8], blck_size_interleave: usi
 
     let end = QK_MXFP4 * 4 / blck_size_interleave;
     for i in 0..end {
-        let src_id     = i % 8;
+        let src_id = i % 8;
         let src_offset = (i / 8) * blck_size_interleave;
         let dst_offset = i * blck_size_interleave;
         unsafe {
@@ -1082,7 +1141,7 @@ pub fn repack_q4_0_to_q4_0_4_bl(
     debug_assert!(interleave_block == 4 || interleave_block == 8);
     const NROWS: usize = 4;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK4_0;
 
     if nrow % NROWS != 0 || shape.ne0 % 8 != 0 {
@@ -1118,7 +1177,7 @@ pub fn repack_q4_k_to_q4_k_16_bl(
 ) -> i32 {
     const NROWS: usize = 16;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK_K;
 
     if nrow % NROWS != 0 || shape.ne0 % 8 != 0 {
@@ -1152,7 +1211,7 @@ pub fn repack_q2_k_to_q2_k_16_bl(
 ) -> i32 {
     const NROWS: usize = 16;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK_K;
 
     if nrow % NROWS != 0 || shape.ne0 % 8 != 0 {
@@ -1186,7 +1245,7 @@ pub fn repack_q4_0_to_q4_0_16_bl(
 ) -> i32 {
     const NROWS: usize = 16;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK4_0;
 
     if nrow % NROWS != 0 || shape.ne0 % 8 != 0 {
@@ -1221,7 +1280,7 @@ pub fn repack_q8_0_to_q8_0_4_bl(
     debug_assert!(interleave_block == 4 || interleave_block == 8);
     const NROWS: usize = 4;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK8_0;
 
     if nrow % NROWS != 0 || shape.ne0 % 8 != 0 {
@@ -1258,7 +1317,7 @@ pub fn repack_q1_0_to_q1_0_4_bl(
     debug_assert!(interleave_block == 4 || interleave_block == 8);
     const NROWS: usize = 4;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK1_0;
 
     if nrow % NROWS != 0 {
@@ -1294,7 +1353,7 @@ pub fn repack_q8_0_to_q8_0_16_bl(
 ) -> i32 {
     const NROWS: usize = 16;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK8_0;
 
     if nrow % NROWS != 0 || shape.ne0 % 8 != 0 {
@@ -1329,7 +1388,7 @@ pub fn repack_iq4_nl_to_iq4_nl_4_bl(
     debug_assert_eq!(interleave_block, 4);
     const NROWS: usize = 4;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK4_NL;
 
     if nrow % NROWS != 0 || shape.ne0 % 8 != 0 {
@@ -1366,7 +1425,7 @@ pub fn repack_iq4_nl_to_iq4_nl_8_bl(
     debug_assert_eq!(interleave_block, 8);
     const NROWS: usize = 8;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK4_NL;
 
     if nrow % NROWS != 0 {
@@ -1401,7 +1460,7 @@ pub fn repack_iq4_nl_to_iq4_nl_16_bl(
     debug_assert_eq!(interleave_block, 1);
     const NROWS: usize = 16;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK4_NL;
 
     if nrow % NROWS != 0 {
@@ -1436,7 +1495,7 @@ pub fn repack_mxfp4_to_mxfp4_4_bl(
     debug_assert_eq!(interleave_block, 4);
     const NROWS: usize = 4;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK_MXFP4;
 
     if nrow % NROWS != 0 || shape.ne0 % 8 != 0 {
@@ -1473,7 +1532,7 @@ pub fn repack_mxfp4_to_mxfp4_8_bl(
     debug_assert_eq!(interleave_block, 8);
     const NROWS: usize = 8;
 
-    let nrow    = shape.ne1 as usize;
+    let nrow = shape.ne1 as usize;
     let nblocks = shape.ne0 as usize / QK_MXFP4;
 
     if nrow % NROWS != 0 {
@@ -1582,20 +1641,28 @@ pub fn get_optimal_repack_type(quant: QuantType, _ne0: i64, ne1: i64) -> Option<
     #[allow(unused_variables)]
     let has_avx2: bool = {
         #[cfg(target_arch = "x86_64")]
-        { is_x86_feature_detected!("avx2") }
+        {
+            is_x86_feature_detected!("avx2")
+        }
         #[cfg(not(target_arch = "x86_64"))]
-        { false }
+        {
+            false
+        }
     };
     #[allow(unused_variables)]
     let has_avx512: bool = {
         #[cfg(target_arch = "x86_64")]
-        { is_x86_feature_detected!("avx512f") }
+        {
+            is_x86_feature_detected!("avx512f")
+        }
         #[cfg(not(target_arch = "x86_64"))]
-        { false }
+        {
+            false
+        }
     };
     // NEON + dotprod / matmul_int8 -- ARM only; always false on x86
     let has_neon_dotprod: bool = false;
-    let has_neon_i8mm: bool    = false;
+    let has_neon_i8mm: bool = false;
 
     match quant {
         QuantType::Q4_0 => {
@@ -1702,10 +1769,10 @@ impl Default for BlockQ8_0 {
 impl Default for BlockQ4K {
     fn default() -> Self {
         Self {
-            d:      0,
-            dmin:   0,
+            d: 0,
+            dmin: 0,
             scales: [0; 12],
-            qs:     [0; 128],
+            qs: [0; 128],
         }
     }
 }
@@ -1714,9 +1781,9 @@ impl Default for BlockQ2K {
     fn default() -> Self {
         Self {
             scales: [0; 16],
-            qs:     [0; 64],
-            d:      0,
-            dmin:   0,
+            qs: [0; 64],
+            d: 0,
+            dmin: 0,
         }
     }
 }
@@ -1867,8 +1934,14 @@ mod tests {
     fn test_repack_q1_0_bad_alignment() {
         // ne1 = 3 is not a multiple of 4 -> should return -1
         let shape = TensorShape { ne0: 128, ne1: 3 };
-        let src  = vec![zero_q1_0(); 3 * 1];
-        let mut dst = vec![BlockQ1_0x4 { d: [0; 4], qs: [0; 64] }; 10];
+        let src = vec![zero_q1_0(); 3 * 1];
+        let mut dst = vec![
+            BlockQ1_0x4 {
+                d: [0; 4],
+                qs: [0; 64]
+            };
+            10
+        ];
         let rc = repack_q1_0_to_q1_0_4_bl(&shape, 4, &src, &mut dst);
         assert_eq!(rc, -1);
     }
@@ -1876,8 +1949,14 @@ mod tests {
     #[test]
     fn test_repack_q8_0_bad_alignment() {
         let shape = TensorShape { ne0: 32, ne1: 3 };
-        let src  = vec![BlockQ8_0::default(); 3];
-        let mut dst = vec![BlockQ8_0x4 { d: [0; 4], qs: [0; 128] }; 10];
+        let src = vec![BlockQ8_0::default(); 3];
+        let mut dst = vec![
+            BlockQ8_0x4 {
+                d: [0; 4],
+                qs: [0; 128]
+            };
+            10
+        ];
         let rc = repack_q8_0_to_q8_0_4_bl(&shape, 4, &src, &mut dst);
         assert_eq!(rc, -1);
     }

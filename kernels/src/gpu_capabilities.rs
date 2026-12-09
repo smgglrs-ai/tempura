@@ -12,7 +12,6 @@
 /// if feats.contains(GpuFeature::DP4A) { /* use dp4a path */ }
 /// let best = KernelVariant::select_best(&variants, &caps)?;
 /// ```
-
 use bitflags::bitflags;
 
 bitflags! {
@@ -104,15 +103,15 @@ impl GpuCapabilities {
                 cuDeviceGetAttribute,
                 CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR as CC_MAJOR,
                 CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR as CC_MINOR,
-                CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT     as SM_COUNT,
+                CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK as MAX_REGS,
                 CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK as MAX_SMEM,
-                CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK  as MAX_REGS,
+                CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT as SM_COUNT,
             };
             let _ = cuDeviceGetAttribute(&mut cc_major, CC_MAJOR, cu_device);
             let _ = cuDeviceGetAttribute(&mut cc_minor, CC_MINOR, cu_device);
             let _ = cuDeviceGetAttribute(&mut sm_count, SM_COUNT, cu_device);
-            let _ = cuDeviceGetAttribute(&mut max_smem,  MAX_SMEM, cu_device);
-            let _ = cuDeviceGetAttribute(&mut max_regs,  MAX_REGS, cu_device);
+            let _ = cuDeviceGetAttribute(&mut max_smem, MAX_SMEM, cu_device);
+            let _ = cuDeviceGetAttribute(&mut max_regs, MAX_REGS, cu_device);
         }
 
         Self {
@@ -127,7 +126,13 @@ impl GpuCapabilities {
     /// Build capabilities from known (major, minor) without a live CUDA context.
     /// Useful in tests and offline tooling.
     pub fn from_cc(cc_major: u32, cc_minor: u32) -> Self {
-        Self { cc_major, cc_minor, sm_count: 0, max_shared_mem_per_block: 0, max_registers_per_block: 0 }
+        Self {
+            cc_major,
+            cc_minor,
+            sm_count: 0,
+            max_shared_mem_per_block: 0,
+            max_registers_per_block: 0,
+        }
     }
 
     /// Compute capability as a single comparable integer.
@@ -148,23 +153,43 @@ impl GpuCapabilities {
         let cc = self.cc();
 
         // dp4a: Pascal GP102+ (sm_61). GP100 (sm_60) lacks it -- threshold is 610.
-        if cc >= 610  { f |= GpuFeature::DP4A  | GpuFeature::DP2A; }
-        if cc >= 750  { f |= GpuFeature::TURING_MMA; }
-        if cc >= 800  { f |= GpuFeature::CP_ASYNC | GpuFeature::LDMATRIX
-                            | GpuFeature::REDUX_SYNC | GpuFeature::BF16_MMA
-                            | GpuFeature::AMPERE_MMA; }
-        if cc >= 900  { f |= GpuFeature::ELECT_SYNC | GpuFeature::WGMMA
-                            | GpuFeature::TMA | GpuFeature::SETMAXNREG
-                            | GpuFeature::MULTIMEM; }
-        if cc >= 1000 { f |= GpuFeature::CLUSTER; }
-        if cc >= 1200 { f |= GpuFeature::SM120_ISA | GpuFeature::BLACKWELL_MMA; }
+        if cc >= 610 {
+            f |= GpuFeature::DP4A | GpuFeature::DP2A;
+        }
+        if cc >= 750 {
+            f |= GpuFeature::TURING_MMA;
+        }
+        if cc >= 800 {
+            f |= GpuFeature::CP_ASYNC
+                | GpuFeature::LDMATRIX
+                | GpuFeature::REDUX_SYNC
+                | GpuFeature::BF16_MMA
+                | GpuFeature::AMPERE_MMA;
+        }
+        if cc >= 900 {
+            f |= GpuFeature::ELECT_SYNC
+                | GpuFeature::WGMMA
+                | GpuFeature::TMA
+                | GpuFeature::SETMAXNREG
+                | GpuFeature::MULTIMEM;
+        }
+        if cc >= 1000 {
+            f |= GpuFeature::CLUSTER;
+        }
+        if cc >= 1200 {
+            f |= GpuFeature::SM120_ISA | GpuFeature::BLACKWELL_MMA;
+        }
 
         // Datacenter Blackwell (sm_100 / sm_103) -- cc_major == 10.
         // NOT RTX 5090 (sm_120, cc_major == 12).
-        if self.cc_major == 10 { f |= GpuFeature::TCGEN05; }
+        if self.cc_major == 10 {
+            f |= GpuFeature::TCGEN05;
+        }
 
         // DGX Spark (sm_121 -> cc() == 1210).
-        if cc == 1210 { f |= GpuFeature::L2_PREFETCH; }
+        if cc == 1210 {
+            f |= GpuFeature::L2_PREFETCH;
+        }
 
         f
     }

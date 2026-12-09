@@ -175,18 +175,22 @@ fn ensure_ptx_file(ptx_path: &std::path::Path, crate_root_ptx: &std::path::Path)
 // binary -> smem overflow / DriverError 700 at module load).
 fn oxide_binary_stale(oxide_crate_dir: &std::path::Path, oxide_binary: &std::path::Path) -> bool {
     let src_newer = |p: &std::path::Path| match (p.metadata(), oxide_binary.metadata()) {
-        (Ok(s), Ok(b)) => s.modified().map_or(true, |sm| b.modified().map_or(true, |bm| sm > bm)),
+        (Ok(s), Ok(b)) => s
+            .modified()
+            .map_or(true, |sm| b.modified().map_or(true, |bm| sm > bm)),
         _ => true,
     };
-    src_newer(&oxide_crate_dir.join("src/main.rs")) || src_newer(&oxide_crate_dir.join("Cargo.toml"))
+    src_newer(&oxide_crate_dir.join("src/main.rs"))
+        || src_newer(&oxide_crate_dir.join("Cargo.toml"))
 }
 
 fn build_oxide_q2_gemv(out_dir: &str) {
-    use std::process::Command;    use std::path::Path;
+    use std::path::Path;
+    use std::process::Command;
 
     // Path to the oxide-gemv standalone crate (relative to workspace root).
     let oxide_crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()  // kernels/ -> workspace root
+        .parent() // kernels/ -> workspace root
         .unwrap()
         .join("tools/oxide-gemv");
 
@@ -312,15 +316,12 @@ sys.exit(1)
             eprintln!("build.rs: python3 not available ({e}); oxide kernel disabled");
         }
     }
-    ensure_ptx_file(
-        &ptx_path,
-        &oxide_crate_dir.join("oxide_gemv.ptx"),
-    );
+    ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv.ptx"));
 }
 
 fn build_oxide_q4k_gemv(out_dir: &str) {
-    use std::process::Command;
     use std::path::Path;
+    use std::process::Command;
 
     let oxide_crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -434,15 +435,12 @@ sys.exit(1)
             eprintln!("build.rs: python3 not available ({e}); Q4K oxide kernel disabled");
         }
     }
-    ensure_ptx_file(
-        &ptx_path,
-        &oxide_crate_dir.join("oxide_gemv_q4k.ptx"),
-    );
+    ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv_q4k.ptx"));
 }
 
 fn build_oxide_q6k_gemv(out_dir: &str) {
-    use std::process::Command;
     use std::path::Path;
+    use std::process::Command;
 
     let oxide_crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -556,10 +554,7 @@ sys.exit(1)
             eprintln!("build.rs: python3 not available ({e}); Q6K oxide kernel disabled");
         }
     }
-    ensure_ptx_file(
-        &ptx_path,
-        &oxide_crate_dir.join("oxide_gemv_q6k.ptx"),
-    );
+    ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_gemv_q6k.ptx"));
 }
 
 // Lean-verified greedy argmax (tools/oxide-argmax, the #1891/#1892 port of
@@ -567,8 +562,8 @@ sys.exit(1)
 // crates; failure is non-fatal and the runtime loader falls back to the
 // in-tree PTX string (greedy_argmax.rs).
 fn build_oxide_argmax(out_dir: &str) {
-    use std::process::Command;
     use std::path::Path;
+    use std::process::Command;
 
     let oxide_crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -692,8 +687,8 @@ sys.exit(1)
 // the other oxide crates; failure is non-fatal and the runtime loader
 // falls back to the in-tree PTX string (moe_route_ptx.rs).
 fn build_oxide_moe_route(out_dir: &str) {
-    use std::process::Command;
     use std::path::Path;
+    use std::process::Command;
 
     let oxide_crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -743,7 +738,9 @@ fn build_oxide_moe_route(out_dir: &str) {
     }
 
     if !oxide_binary.exists() {
-        eprintln!("build.rs: oxide-moe-route binary not found after build; oxide moe_route disabled");
+        eprintln!(
+            "build.rs: oxide-moe-route binary not found after build; oxide moe_route disabled"
+        );
         ensure_ptx_file(&ptx_path, &oxide_crate_dir.join("oxide_moe_route.ptx"));
         return;
     }
@@ -889,11 +886,19 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     let exp = ((bits >> 10) & 0x1f) as u32;
     let mant = (bits & 0x3ff) as u32;
     if exp == 0 {
-        if mant == 0 { return f32::from_bits(sign << 31); }
-        let mut e = 0u32; let mut m = mant;
-        while (m & 0x400) == 0 { m <<= 1; e += 1; }
+        if mant == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        let mut e = 0u32;
+        let mut m = mant;
+        while (m & 0x400) == 0 {
+            m <<= 1;
+            e += 1;
+        }
         return f32::from_bits((sign << 31) | ((127 - 15 + 1 - e) << 23) | ((m & 0x3ff) << 13));
     }
-    if exp == 31 { return f32::from_bits((sign << 31) | (0xff << 23) | (mant << 13)); }
+    if exp == 31 {
+        return f32::from_bits((sign << 31) | (0xff << 23) | (mant << 13));
+    }
     f32::from_bits((sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13))
 }

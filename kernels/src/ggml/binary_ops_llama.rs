@@ -105,10 +105,8 @@ pub unsafe fn apply_binary_op_f32(
         let dst_row =
             dst.add(i03 as usize * nb3 + i02 as usize * nb2 + i01 as usize * nb1) as *mut f32;
         let src0_row =
-            src0.add(i03 as usize * nb03 + i02 as usize * nb02 + i01 as usize * nb01)
-                as *const f32;
-        let src1_row =
-            src1.add(i13 as usize * nb13 + i12 as usize * nb12 + i11 as usize * nb11);
+            src0.add(i03 as usize * nb03 + i02 as usize * nb02 + i01 as usize * nb01) as *const f32;
+        let src1_row = src1.add(i13 as usize * nb13 + i12 as usize * nb12 + i11 as usize * nb11);
 
         if is_src1_contiguous_rows {
             // src1 is broadcastable: tile src1 row across src0 row

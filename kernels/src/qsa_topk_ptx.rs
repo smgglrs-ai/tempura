@@ -19,8 +19,8 @@
 //!   accumulation order is therefore unchanged.
 
 use crate::{KernelError, Result};
-use cuda_core::{launch_kernel, Stream};
 use cuda_core::sys::{CUfunction, CUmodule};
+use cuda_core::{launch_kernel, Stream};
 use cutile::tensor::Tensor;
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
@@ -303,9 +303,8 @@ impl QsaTopkPtx {
     /// GPU, driver error).
     pub fn try_load(stream: &Arc<Stream>) -> Option<Self> {
         let _ = stream.context().bind_to_thread().ok()?;
-        let caps = crate::gpu_capabilities::GpuCapabilities::query(
-            stream.context().device().cu_device(),
-        );
+        let caps =
+            crate::gpu_capabilities::GpuCapabilities::query(stream.context().device().cu_device());
         if (caps.cc() as i32) < MIN_CC {
             eprintln!("qsa-topk-ptx: cc {} < sm_120, skipping", caps.cc());
             return None;
@@ -447,7 +446,9 @@ mod tests {
                 if dup {
                     ((i as u64 ^ seed) % 4) as i32 as f32
                 } else {
-                    let x = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(seed);
+                    let x = (i as u64)
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(seed);
                     ((x >> 33) % 1000) as i32 as f32 / 97.0
                 }
             })

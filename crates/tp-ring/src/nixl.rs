@@ -1,11 +1,17 @@
 //! The NIXL/UCX transport (feature `nixl`): registered DRAM buffers, one
-//! agent per rank process, writes to the successor + reverse ack writes to
-//! the predecessor, notifications as arrival signals.
+//! agent per rank process (two when the successor and predecessor ride
+//! DIFFERENT fabric devices — see [`NixlWire::bind`]), writes to the
+//! successor + reverse ack writes to the predecessor, notifications as
+//! arrival signals.
 //!
 //! Environment (GB10 recipe, round 21): `NIXL_PREFIX`, `LD_LIBRARY_PATH`,
-//! `NIXL_PLUGIN_DIR` for the build/runtime, `UCX_NET_DEVICES` pinned to the
-//! fabric interface, `UCX_TLS` UNSET (the nixl UCX plugin rejects explicit
-//! TLS without cuda_copy when GPUs are visible).
+//! `NIXL_PLUGIN_DIR` for the build/runtime. Device pinning (round 27):
+//! `TEMPURA_RING_SUCC_DEV` / `TEMPURA_RING_PRED_DEV` name the mlx5
+//! devices facing the two peers (per-agent `ucx_devices` backend param —
+//! UCX multi-device NET_DEVICES lists do NOT resolve per-ep on the
+//! point-to-point triangle; verified with raw ucx_perftest). `UCX_TLS`
+//! stays UNSET (the nixl UCX plugin rejects explicit TLS without
+//! cuda_copy when GPUs are visible).
 
 use std::collections::VecDeque;
 
@@ -19,15 +25,17 @@ use crate::driver::{RingError, RingWire, SegmentDest};
 use crate::schedule::{max_seg_elems, predecessor, successor, RingConfig};
 
 /// Registered DRAM buffer of `T` (round-21 `DramBuf` pattern, generic).
+/// One handle PER AGENT the buffer is reachable through (round 27: the
+/// data buffer is registered on both link agents when the wire runs two).
 #[derive(Debug)]
 pub struct Dram<T: Copy> {
     pub v: Vec<T>,
-    pub handle: Option<RegistrationHandle>,
+    pub handles: Vec<RegistrationHandle>,
 }
 
 impl<T: Copy> Dram<T> {
     fn new(v: Vec<T>) -> Self {
-        Dram { v, handle: None }
+        Dram { v, handles: Vec::new() }
     }
     pub fn addr(&self) -> u64 {
         self.v.as_ptr() as u64
@@ -67,7 +75,15 @@ struct Remote {
 const ACK_SLOTS: usize = 16;
 
 pub struct NixlWire {
+    /// The link-SUCCESSOR agent (all data writes; the current process-wide
+    /// agent on single-agent wires). Pinned via `ucx_devices` when
+    /// TEMPURA_RING_SUCC_DEV names a device.
     pub agent: Agent,
+    /// The link-PREDECESSOR agent (ack writes, arrivals; Some only when the
+    /// succ/pred pins DIFFER — the N=3 triangle, where the two peers ride
+    /// different mlx5 devices and UCX multi-device ep resolution cannot be
+    /// trusted to pick the reachable one per ep).
+    pred_agent: Option<Agent>,
     rank: u32,
     slots: usize,
     slot_elems: usize,
@@ -102,22 +118,78 @@ pub struct NixlWire {
 unsafe impl Send for NixlWire {}
 
 impl NixlWire {
-    /// Build the agent + UCX backend, allocate + register the buffers, run
-    /// the bootstrap against `coord` (`host:port`), load the successor's and
-    /// predecessor's metadata.
+    /// Build the agent(s) + UCX backend(s), allocate + register the
+    /// buffers, run the bootstrap against `coord` (`host:port`), load the
+    /// successor's and predecessor's metadata.
+    ///
+    /// PER-PEER DEVICE PINNING (round 27): `TEMPURA_RING_SUCC_DEV` /
+    /// `TEMPURA_RING_PRED_DEV` name the mlx5 devices facing the successor
+    /// and predecessor (e.g. both `mlx5_0` / `mlx5_1` on the N=3 GB10
+    /// triangle for the ring order 9b99->a772->d33b). Each agent's UCX
+    /// context is then restricted to ONE device via nixl's `ucx_devices`
+    /// backend param — ep resolution is deterministic (the round-24
+    /// "Destination is unreachable" trap: UCX multi-device selection
+    /// picks a device that has no physical link to the peer and the ep
+    /// hangs; verified with raw ucx_perftest on the triangle, both
+    /// list orders). Equal/unset pins keep the single-agent wire.
     pub fn bind(cfg: &RingConfig, coord: &str) -> Result<Self, RingError> {
         cfg.validate();
         let slot_elems = max_seg_elems(cfg);
         assert!(slot_elems >= 1, "empty stage slots");
 
-        let agent = Agent::new(&format!("tp-ring-r{}-{}", cfg.rank, std::process::id()))
-            .map_err(|e| RingError(format!("agent create: {e:?}")))?;
-        let (_mems, params) = agent
-            .get_plugin_params("UCX")
-            .map_err(|e| RingError(format!("ucx params: {e:?}")))?;
-        agent
-            .create_backend("UCX", &params)
-            .map_err(|e| RingError(format!("ucx backend: {e:?}")))?;
+        let succ_dev = std::env::var("TEMPURA_RING_SUCC_DEV").ok().filter(|s| !s.is_empty());
+        let pred_dev = std::env::var("TEMPURA_RING_PRED_DEV").ok().filter(|s| !s.is_empty());
+        let two_agents = succ_dev.is_some() && succ_dev != pred_dev;
+
+        // The pin mechanism: UCX_NET_DEVICES per agent creation. Each
+        // Agent's create_backend runs its own ucp_init, which re-reads the
+        // env — so setenv immediately before each backend creation pins
+        // that context (the VERIFIED mechanism: a pinned context's md is
+        // ~400 bytes vs ~970 unpinned; nixl's `device_list` backend param
+        // (-> ucp_config_modify NET_DEVICES) does NOT restrict — mdsize
+        // diagnostic, round 27). The nixl GPU/TLS gotcha does not apply
+        // (UCX_TLS stays unset).
+        let make_agent = |name: &str, dev: Option<&str>| -> Result<Agent, RingError> {
+            match dev {
+                Some(d) => std::env::set_var("UCX_NET_DEVICES", format!("{d}:1")),
+                None => std::env::remove_var("UCX_NET_DEVICES"),
+            }
+            let agent = Agent::new(name).map_err(|e| RingError(format!("agent create: {e:?}")))?;
+            let (_mems, mut params) = agent
+                .get_plugin_params("UCX")
+                .map_err(|e| RingError(format!("ucx params: {e:?}")))?;
+            if let Some(d) = dev {
+                // Belt and braces: the plugin's device_list param (a
+                // no-op on nixl 1.5.2, kept for forward compatibility).
+                params
+                    .set("device_list", d)
+                    .map_err(|e| RingError(format!("set device_list: {e:?}")))?;
+            }
+            agent
+                .create_backend("UCX", &params)
+                .map_err(|e| RingError(format!("ucx backend: {e:?}")))?;
+            Ok(agent)
+        };
+
+        let pid = std::process::id();
+        // Save/restore the ambient UCX_NET_DEVICES around agent creation.
+        let saved_und = std::env::var("UCX_NET_DEVICES").ok();
+        let agent = make_agent(&format!("tp-ring-s{}-{}", cfg.rank, pid), succ_dev.as_deref())?;
+        let pred_agent = if two_agents {
+            Some(make_agent(
+                &format!("tp-ring-p{}-{}", cfg.rank, pid),
+                pred_dev.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        match saved_und {
+            Some(v) => std::env::set_var("UCX_NET_DEVICES", v),
+            None => std::env::remove_var("UCX_NET_DEVICES"),
+        }
+        // The agent that owns the predecessor-facing link (ack writes,
+        // stage/data receives). On single-agent wires this is `agent`.
+        let pagent = pred_agent.as_ref().unwrap_or(&agent);
 
         fn reg<T: Copy + Send + Sync + std::fmt::Debug>(
             agent: &Agent,
@@ -127,21 +199,37 @@ impl NixlWire {
             let h = agent
                 .register_memory(&*d, None)
                 .map_err(|e| RingError(format!("register {name}: {e:?}")))?;
-            d.handle = Some(h);
+            d.handles.push(h);
             Ok(())
         }
         let mut data = Dram::new(vec![0f32; cfg.elems]);
         let mut stage = Dram::new(vec![0f32; cfg.slots * slot_elems]);
         let mut ack_word = Dram::new(vec![0u64; 1]);
         let mut ack_pool = Dram::new(vec![0u64; ACK_SLOTS]);
-        reg(&agent, "data", &mut data)?;
-        reg(&agent, "stage", &mut stage)?;
-        reg(&agent, "ack", &mut ack_word)?;
-        reg(&agent, "ack_pool", &mut ack_pool)?;
+        // Buffer ownership per link: data is the SOURCE of my writes to
+        // the successor (link-S registration) AND the TARGET of the
+        // predecessor's allgather writes (link-P registration). stage
+        // receives the predecessor's reduce-scatter (link-P). ack_word is
+        // written by the successor's reverse acks (link-S). ack_pool is
+        // the source of MY ack writes to the predecessor (link-P).
+        reg(&agent, "data:succ", &mut data)?;
+        if two_agents {
+            reg(pagent, "data:pred", &mut data)?;
+        }
+        reg(pagent, "stage", &mut stage)?;
+        reg(&agent, "ack_word", &mut ack_word)?;
+        reg(pagent, "ack_pool", &mut ack_pool)?;
 
         let md = agent
             .get_local_md()
             .map_err(|e| RingError(format!("local md: {e:?}")))?;
+        let md_p = if two_agents {
+            pagent
+                .get_local_md()
+                .map_err(|e| RingError(format!("local md p: {e:?}")))?
+        } else {
+            md.clone()
+        };
         let mine = RankEntry {
             rank: cfg.rank,
             world: cfg.world,
@@ -149,6 +237,7 @@ impl NixlWire {
             seg_elems: cfg.seg_elems as u32,
             slots: cfg.slots as u32,
             md,
+            md_p,
             data_addr: data.addr(),
             stage_addr: stage.addr(),
             ack_addr: ack_word.addr(),
@@ -163,10 +252,15 @@ impl NixlWire {
             )));
         }
 
-        let load = |e: &RankEntry| -> Result<Remote, RingError> {
+        // Remote md pairing: my link-S agent writes the SUCCESSOR's
+        // stage/data, which live on the successor's link-P agent — so it
+        // loads `succ.md_p`. My link-P agent writes the PREDECESSOR's
+        // ack_word, which lives on the predecessor's link-S agent — so it
+        // loads `pred.md`.
+        let load = |agent: &Agent, e: &RankEntry, md: &[u8]| -> Result<Remote, RingError> {
             Ok(Remote {
                 name: agent
-                    .load_remote_md(&e.md)
+                    .load_remote_md(md)
                     .map_err(|err| RingError(format!("load remote md rank {}: {err:?}", e.rank)))?,
                 data_addr: e.data_addr,
                 stage_addr: e.stage_addr,
@@ -183,15 +277,16 @@ impl NixlWire {
         };
         let succ_e = find(successor(cfg.rank, cfg.world))?;
         let pred_e = find(predecessor(cfg.rank, cfg.world))?;
-        let succ = load(succ_e)?;
+        let succ = load(&agent, succ_e, &succ_e.md_p)?;
         let pred = if pred_e.rank == succ_e.rank {
             succ.clone()
         } else {
-            load(pred_e)?
+            load(pagent, pred_e, &pred_e.md)?
         };
 
         Ok(NixlWire {
             agent,
+            pred_agent,
             rank: cfg.rank,
             slots: cfg.slots,
             slot_elems,
@@ -241,9 +336,17 @@ impl NixlWire {
     fn drain_notifs_into_arrivals(&mut self) -> Result<(), RingError> {
         {
             let _g = crate::prof::time(crate::prof::GET_NOTIFS);
+            // Both agents: the predecessor's data-write notifications land
+            // on the link-P agent, but the link-S agent's worker must be
+            // progressed too (its AMs, handshakes) — the notif map is keyed
+            // by agent name, so one shared map serves both.
             self.agent
                 .get_notifications(&mut self.notifs, None)
                 .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            if let Some(pa) = &self.pred_agent {
+                pa.get_notifications(&mut self.notifs, None)
+                    .map_err(|e| RingError(format!("get notifs p: {e:?}")))?;
+            }
         }
         let _g = crate::prof::time(crate::prof::TAKE_NOTIFS);
         let drained = self
@@ -317,9 +420,10 @@ impl NixlWire {
             // Drain completed ack writes too: an in-flight ack at forward
             // end would stall the peer's slot backpressure with nobody
             // progressing this agent (the same serving-shape hazard).
+            let pagent = self.pred_agent.as_ref().unwrap_or(&self.agent);
             for r in self.ack_reqs.iter_mut() {
                 if let Some(req) = r {
-                    if let Ok(st) = self.agent.get_xfer_status(req) {
+                    if let Ok(st) = pagent.get_xfer_status(req) {
                         if st == XferStatus::Success {
                             *r = None;
                         }
@@ -478,8 +582,8 @@ impl RingWire for NixlWire {
             let free = match &self.ack_reqs[slot] {
                 None => true,
                 Some(r) => {
-                    let st = self
-                        .agent
+                    let pagent = self.pred_agent.as_ref().unwrap_or(&self.agent);
+                    let st = pagent
                         .get_xfer_status(r)
                         .map_err(|e| RingError(format!("ack status: {e:?}")))?;
                     if st == XferStatus::Success {
@@ -495,13 +599,14 @@ impl RingWire for NixlWire {
             }
             self.ack_pool.v[slot] = value;
             let _g = crate::prof::time(crate::prof::ACK_POST);
+            // The link-P agent owns ack writes (the predecessor-facing ep).
+            let pagent = self.pred_agent.as_ref().unwrap_or(&self.agent);
             let local = Self::dlist(self.ack_pool.addr() + (slot * 8) as u64, 8)?;
             let remote = Self::dlist(self.pred.ack_addr, 8)?;
-            let req = self
-                .agent
+            let req = pagent
                 .create_xfer_req(XferOp::Write, &local, &remote, &self.pred.name, None)
                 .map_err(|e| RingError(format!("rank {}: ack create: {e:?}", self.rank)))?;
-            self.agent
+            pagent
                 .post_xfer_req(&req, None)
                 .map_err(|e| RingError(format!("rank {}: ack post: {e:?}", self.rank)))?;
             self.ack_reqs[slot] = Some(req);
@@ -657,6 +762,27 @@ impl RingWire for NixlWire {
 /// The `--bidi` rest-arg makes BOTH ranks send simultaneously (the ring's
 /// traffic shape: every rank sends and receives over the same ep pair).
 impl NixlWire {
+    /// Diagnostic helper (the `mdsize` subcommand): create one agent with
+    /// the current TEMPURA_RING_SUCC_DEV pin and hand it back for md
+    /// inspection — an unrestricted context packs addresses for ALL mlx5
+    /// devices, a ucx_devices-pinned context only its one.
+    pub fn diag_agent(name: &str) -> Result<Agent, RingError> {
+        let dev = std::env::var("TEMPURA_RING_SUCC_DEV").ok().filter(|s| !s.is_empty());
+        let agent = Agent::new(name).map_err(|e| RingError(format!("agent create: {e:?}")))?;
+        let (_mems, mut params) = agent
+            .get_plugin_params("UCX")
+            .map_err(|e| RingError(format!("ucx params: {e:?}")))?;
+        if let Some(d) = dev {
+            params
+                .set("ucx_devices", d.as_str())
+                .map_err(|e| RingError(format!("set device_list: {e:?}")))?;
+        }
+        agent
+            .create_backend("UCX", &params)
+            .map_err(|e| RingError(format!("ucx backend: {e:?}")))?;
+        Ok(agent)
+    }
+
     pub fn putbw_sender(&mut self, iters: usize) -> Result<(), RingError> {
         let bytes = self.data.v.len() * 4;
         // deterministic pattern in my buffer
@@ -793,6 +919,10 @@ impl NixlWire {
             self.agent
                 .get_notifications(&mut self.notifs, None)
                 .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+            if let Some(pa) = &self.pred_agent {
+                pa.get_notifications(&mut self.notifs, None)
+                    .map_err(|e| RingError(format!("get notifs p: {e:?}")))?;
+            }
             let drained = self
                 .notifs
                 .take_notifs()

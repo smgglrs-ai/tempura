@@ -37,14 +37,14 @@
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma")]
 pub unsafe fn rwkv_wkv6_f32_avx(
-    k_data:          *const f32,
-    v_data:          *const f32,
-    r_data:          *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    r_data: *const f32,
     time_faaaa_data: *const f32,
     time_decay_data: *const f32,
-    state_in_data:   *const f32,
-    dst_data:        *mut f32,
-    state_out:       *mut f32,
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
     t_cap: i64,
     c: i64,
     heads: i64,
@@ -57,17 +57,17 @@ pub unsafe fn rwkv_wkv6_f32_avx(
 
     const VECTOR_SIZE: usize = 8;
 
-    let t_stride    = c as usize;
-    let h_stride    = (c / heads) as usize;
-    let head_size   = h_stride;
+    let t_stride = c as usize;
+    let h_stride = (c / heads) as usize;
+    let head_size = h_stride;
     let h_stride_2d = head_size * head_size;
-    let vec_count   = head_size / VECTOR_SIZE;
-    let seq_len     = t_cap as usize / n_seqs as usize;
+    let vec_count = head_size / VECTOR_SIZE;
+    let seq_len = t_cap as usize / n_seqs as usize;
 
     for t in 0..t_cap as usize {
-        let t_offset     = t * t_stride;
+        let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / seq_len);
-        let state_cur    = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev: *const f32 = if t % seq_len != 0 {
             state_cur
         } else {
@@ -75,39 +75,39 @@ pub unsafe fn rwkv_wkv6_f32_avx(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for i in 0..head_size {
-                let t_h_i_offset  = t_h_offset + i;
-                let h_i_offset    = h_offset + i;
+                let t_h_i_offset = t_h_offset + i;
+                let h_i_offset = h_offset + i;
                 let h_2d_i_offset = h_2d_offset + i * h_stride;
 
-                let k_val          = *k_data.add(t_h_i_offset);
-                let r_val          = *r_data.add(t_h_i_offset);
+                let k_val = *k_data.add(t_h_i_offset);
+                let r_val = *r_data.add(t_h_i_offset);
                 let time_faaaa_val = *time_faaaa_data.add(h_i_offset);
                 let time_decay_val = *time_decay_data.add(t_h_i_offset);
 
-                let k_vec          = _mm256_set1_ps(k_val);
-                let r_vec          = _mm256_set1_ps(r_val);
+                let k_vec = _mm256_set1_ps(k_val);
+                let r_vec = _mm256_set1_ps(r_val);
                 let time_faaaa_vec = _mm256_set1_ps(time_faaaa_val);
                 let time_decay_vec = _mm256_set1_ps(time_decay_val);
 
                 for j in 0..vec_count {
-                    let base_j        = j * VECTOR_SIZE;
-                    let t_h_j         = t_h_offset  + base_j;
-                    let h_2d_i_j      = h_2d_i_offset + base_j;
+                    let base_j = j * VECTOR_SIZE;
+                    let t_h_j = t_h_offset + base_j;
+                    let h_2d_i_j = h_2d_i_offset + base_j;
 
-                    let v_vec         = _mm256_loadu_ps(v_data.add(t_h_j));
-                    let prev_state    = _mm256_loadu_ps(state_prev.add(h_2d_i_j));
-                    let dst_vec       = _mm256_loadu_ps(dst_data.add(t_h_j));
+                    let v_vec = _mm256_loadu_ps(v_data.add(t_h_j));
+                    let prev_state = _mm256_loadu_ps(state_prev.add(h_2d_i_j));
+                    let dst_vec = _mm256_loadu_ps(dst_data.add(t_h_j));
 
                     // kv = v * k
-                    let kv_vec  = _mm256_mul_ps(v_vec, k_vec);
+                    let kv_vec = _mm256_mul_ps(v_vec, k_vec);
 
                     // temp = kv * time_faaaa + prev_state  (FMA: prev_state + kv*time_faaaa)
-                    let temp    = _mm256_fmadd_ps(kv_vec, time_faaaa_vec, prev_state);
+                    let temp = _mm256_fmadd_ps(kv_vec, time_faaaa_vec, prev_state);
 
                     // dst += temp * r  (FMA: dst + temp*r)
                     let dst_new = _mm256_fmadd_ps(temp, r_vec, dst_vec);
@@ -120,13 +120,13 @@ pub unsafe fn rwkv_wkv6_f32_avx(
 
                 // tail (head_size not a multiple of 8)
                 for j in (vec_count * VECTOR_SIZE)..head_size {
-                    let t_h_j    = t_h_offset  + j;
+                    let t_h_j = t_h_offset + j;
                     let h_2d_i_j = h_2d_i_offset + j;
-                    let v_val    = *v_data.add(t_h_j);
-                    let kv_val   = v_val * k_val;
-                    let prev     = *state_prev.add(h_2d_i_j);
-                    let temp     = kv_val * time_faaaa_val + prev;
-                    *dst_data.add(t_h_j)   += temp * r_val;
+                    let v_val = *v_data.add(t_h_j);
+                    let kv_val = v_val * k_val;
+                    let prev = *state_prev.add(h_2d_i_j);
+                    let temp = kv_val * time_faaaa_val + prev;
+                    *dst_data.add(t_h_j) += temp * r_val;
                     *state_cur.add(h_2d_i_j) = prev * time_decay_val + kv_val;
                 }
             }
@@ -139,14 +139,14 @@ pub unsafe fn rwkv_wkv6_f32_avx(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 pub unsafe fn rwkv_wkv6_f32_avx512(
-    k_data:          *const f32,
-    v_data:          *const f32,
-    r_data:          *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    r_data: *const f32,
     time_faaaa_data: *const f32,
     time_decay_data: *const f32,
-    state_in_data:   *const f32,
-    dst_data:        *mut f32,
-    state_out:       *mut f32,
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
     t_cap: i64,
     c: i64,
     heads: i64,
@@ -159,17 +159,17 @@ pub unsafe fn rwkv_wkv6_f32_avx512(
 
     const VECTOR_SIZE: usize = 16;
 
-    let t_stride    = c as usize;
-    let h_stride    = (c / heads) as usize;
-    let head_size   = h_stride;
+    let t_stride = c as usize;
+    let h_stride = (c / heads) as usize;
+    let head_size = h_stride;
     let h_stride_2d = head_size * head_size;
-    let vec_count   = head_size / VECTOR_SIZE;
-    let seq_len     = t_cap as usize / n_seqs as usize;
+    let vec_count = head_size / VECTOR_SIZE;
+    let seq_len = t_cap as usize / n_seqs as usize;
 
     for t in 0..t_cap as usize {
-        let t_offset     = t * t_stride;
+        let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / seq_len);
-        let state_cur    = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev: *const f32 = if t % seq_len != 0 {
             state_cur
         } else {
@@ -177,37 +177,37 @@ pub unsafe fn rwkv_wkv6_f32_avx512(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for i in 0..head_size {
-                let t_h_i_offset  = t_h_offset + i;
-                let h_i_offset    = h_offset + i;
+                let t_h_i_offset = t_h_offset + i;
+                let h_i_offset = h_offset + i;
                 let h_2d_i_offset = h_2d_offset + i * h_stride;
 
-                let k_val          = *k_data.add(t_h_i_offset);
-                let r_val          = *r_data.add(t_h_i_offset);
+                let k_val = *k_data.add(t_h_i_offset);
+                let r_val = *r_data.add(t_h_i_offset);
                 let time_faaaa_val = *time_faaaa_data.add(h_i_offset);
                 let time_decay_val = *time_decay_data.add(t_h_i_offset);
 
-                let k_vec          = _mm512_set1_ps(k_val);
-                let r_vec          = _mm512_set1_ps(r_val);
+                let k_vec = _mm512_set1_ps(k_val);
+                let r_vec = _mm512_set1_ps(r_val);
                 let time_faaaa_vec = _mm512_set1_ps(time_faaaa_val);
                 let time_decay_vec = _mm512_set1_ps(time_decay_val);
 
                 for j in 0..vec_count {
-                    let base_j   = j * VECTOR_SIZE;
-                    let t_h_j    = t_h_offset  + base_j;
+                    let base_j = j * VECTOR_SIZE;
+                    let t_h_j = t_h_offset + base_j;
                     let h_2d_i_j = h_2d_i_offset + base_j;
 
-                    let v_vec      = _mm512_loadu_ps(v_data.add(t_h_j));
+                    let v_vec = _mm512_loadu_ps(v_data.add(t_h_j));
                     let prev_state = _mm512_loadu_ps(state_prev.add(h_2d_i_j));
-                    let dst_vec    = _mm512_loadu_ps(dst_data.add(t_h_j));
+                    let dst_vec = _mm512_loadu_ps(dst_data.add(t_h_j));
 
-                    let kv_vec    = _mm512_mul_ps(v_vec, k_vec);
-                    let temp      = _mm512_fmadd_ps(kv_vec, time_faaaa_vec, prev_state);
-                    let dst_new   = _mm512_fmadd_ps(temp, r_vec, dst_vec);
+                    let kv_vec = _mm512_mul_ps(v_vec, k_vec);
+                    let temp = _mm512_fmadd_ps(kv_vec, time_faaaa_vec, prev_state);
+                    let dst_new = _mm512_fmadd_ps(temp, r_vec, dst_vec);
                     _mm512_storeu_ps(dst_data.add(t_h_j), dst_new);
 
                     let new_state = _mm512_fmadd_ps(prev_state, time_decay_vec, kv_vec);
@@ -215,13 +215,13 @@ pub unsafe fn rwkv_wkv6_f32_avx512(
                 }
 
                 for j in (vec_count * VECTOR_SIZE)..head_size {
-                    let t_h_j    = t_h_offset  + j;
+                    let t_h_j = t_h_offset + j;
                     let h_2d_i_j = h_2d_i_offset + j;
-                    let v_val    = *v_data.add(t_h_j);
-                    let kv_val   = v_val * k_val;
-                    let prev     = *state_prev.add(h_2d_i_j);
-                    let temp     = kv_val * time_faaaa_val + prev;
-                    *dst_data.add(t_h_j)    += temp * r_val;
+                    let v_val = *v_data.add(t_h_j);
+                    let kv_val = v_val * k_val;
+                    let prev = *state_prev.add(h_2d_i_j);
+                    let temp = kv_val * time_faaaa_val + prev;
+                    *dst_data.add(t_h_j) += temp * r_val;
                     *state_cur.add(h_2d_i_j) = prev * time_decay_val + kv_val;
                 }
             }
@@ -251,13 +251,13 @@ pub unsafe fn rwkv_wkv6_f32_avx512(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma")]
 pub unsafe fn gla_f32_avx(
-    k_data:        *const f32,
-    v_data:        *const f32,
-    q_data:        *const f32,
-    g_data:        *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    q_data: *const f32,
+    g_data: *const f32,
     state_in_data: *const f32,
-    dst_data:      *mut f32,
-    state_out:     *mut f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
     t_cap: i64,
     c: i64,
     heads: i64,
@@ -271,17 +271,17 @@ pub unsafe fn gla_f32_avx(
 
     const VECTOR_SIZE: usize = 8;
 
-    let t_stride    = c as usize;
-    let h_stride    = (c / heads) as usize;
-    let head_size   = h_stride;
+    let t_stride = c as usize;
+    let h_stride = (c / heads) as usize;
+    let head_size = h_stride;
     let h_stride_2d = head_size * head_size;
-    let vec_count   = head_size / VECTOR_SIZE;
-    let seq_len     = t_cap as usize / n_seqs as usize;
+    let vec_count = head_size / VECTOR_SIZE;
+    let seq_len = t_cap as usize / n_seqs as usize;
 
     for t in 0..t_cap as usize {
-        let t_offset     = t * t_stride;
+        let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / seq_len);
-        let state_cur    = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev: *const f32 = if t % seq_len != 0 {
             state_cur
         } else {
@@ -289,12 +289,12 @@ pub unsafe fn gla_f32_avx(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for i in 0..head_size {
-                let t_h_i_offset  = t_h_offset + i;
+                let t_h_i_offset = t_h_offset + i;
                 let h_2d_i_offset = h_2d_offset + i * h_stride;
 
                 let k_val = *k_data.add(t_h_i_offset);
@@ -306,19 +306,19 @@ pub unsafe fn gla_f32_avx(
                 let g_vec = _mm256_set1_ps(g_val);
 
                 for j in 0..vec_count {
-                    let base_j   = j * VECTOR_SIZE;
-                    let t_h_j    = t_h_offset  + base_j;
+                    let base_j = j * VECTOR_SIZE;
+                    let t_h_j = t_h_offset + base_j;
                     let h_2d_i_j = h_2d_i_offset + base_j;
 
-                    let v_vec      = _mm256_loadu_ps(v_data.add(t_h_j));
+                    let v_vec = _mm256_loadu_ps(v_data.add(t_h_j));
                     let prev_state = _mm256_loadu_ps(state_prev.add(h_2d_i_j));
-                    let dst_vec    = _mm256_loadu_ps(dst_data.add(t_h_j));
+                    let dst_vec = _mm256_loadu_ps(dst_data.add(t_h_j));
 
                     // kv = v * k
                     let kv_vec = _mm256_mul_ps(v_vec, k_vec);
 
                     // temp = kv + prev_state * g  (FMA: kv + prev_state*g)
-                    let temp   = _mm256_fmadd_ps(prev_state, g_vec, kv_vec);
+                    let temp = _mm256_fmadd_ps(prev_state, g_vec, kv_vec);
 
                     // dst += temp * q  (FMA: dst + temp*q)
                     let dst_new = _mm256_fmadd_ps(temp, q_vec, dst_vec);
@@ -329,13 +329,13 @@ pub unsafe fn gla_f32_avx(
                 }
 
                 for j in (vec_count * VECTOR_SIZE)..head_size {
-                    let t_h_j    = t_h_offset  + j;
+                    let t_h_j = t_h_offset + j;
                     let h_2d_i_j = h_2d_i_offset + j;
-                    let v_val    = *v_data.add(t_h_j);
-                    let kv_val   = v_val * k_val;
-                    let prev     = *state_prev.add(h_2d_i_j);
-                    let temp     = kv_val + prev * g_val;
-                    *dst_data.add(t_h_j)    += temp * q_val;
+                    let v_val = *v_data.add(t_h_j);
+                    let kv_val = v_val * k_val;
+                    let prev = *state_prev.add(h_2d_i_j);
+                    let temp = kv_val + prev * g_val;
+                    *dst_data.add(t_h_j) += temp * q_val;
                     *state_cur.add(h_2d_i_j) = temp;
                 }
             }
@@ -348,13 +348,13 @@ pub unsafe fn gla_f32_avx(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 pub unsafe fn gla_f32_avx512(
-    k_data:        *const f32,
-    v_data:        *const f32,
-    q_data:        *const f32,
-    g_data:        *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    q_data: *const f32,
+    g_data: *const f32,
     state_in_data: *const f32,
-    dst_data:      *mut f32,
-    state_out:     *mut f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
     t_cap: i64,
     c: i64,
     heads: i64,
@@ -368,17 +368,17 @@ pub unsafe fn gla_f32_avx512(
 
     const VECTOR_SIZE: usize = 16;
 
-    let t_stride    = c as usize;
-    let h_stride    = (c / heads) as usize;
-    let head_size   = h_stride;
+    let t_stride = c as usize;
+    let h_stride = (c / heads) as usize;
+    let head_size = h_stride;
     let h_stride_2d = head_size * head_size;
-    let vec_count   = head_size / VECTOR_SIZE;
-    let seq_len     = t_cap as usize / n_seqs as usize;
+    let vec_count = head_size / VECTOR_SIZE;
+    let seq_len = t_cap as usize / n_seqs as usize;
 
     for t in 0..t_cap as usize {
-        let t_offset     = t * t_stride;
+        let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / seq_len);
-        let state_cur    = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev: *const f32 = if t % seq_len != 0 {
             state_cur
         } else {
@@ -386,12 +386,12 @@ pub unsafe fn gla_f32_avx512(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for i in 0..head_size {
-                let t_h_i_offset  = t_h_offset + i;
+                let t_h_i_offset = t_h_offset + i;
                 let h_2d_i_offset = h_2d_offset + i * h_stride;
 
                 let k_val = *k_data.add(t_h_i_offset);
@@ -403,29 +403,29 @@ pub unsafe fn gla_f32_avx512(
                 let g_vec = _mm512_set1_ps(g_val);
 
                 for j in 0..vec_count {
-                    let base_j   = j * VECTOR_SIZE;
-                    let t_h_j    = t_h_offset  + base_j;
+                    let base_j = j * VECTOR_SIZE;
+                    let t_h_j = t_h_offset + base_j;
                     let h_2d_i_j = h_2d_i_offset + base_j;
 
-                    let v_vec      = _mm512_loadu_ps(v_data.add(t_h_j));
+                    let v_vec = _mm512_loadu_ps(v_data.add(t_h_j));
                     let prev_state = _mm512_loadu_ps(state_prev.add(h_2d_i_j));
-                    let dst_vec    = _mm512_loadu_ps(dst_data.add(t_h_j));
+                    let dst_vec = _mm512_loadu_ps(dst_data.add(t_h_j));
 
-                    let kv_vec  = _mm512_mul_ps(v_vec, k_vec);
-                    let temp    = _mm512_fmadd_ps(prev_state, g_vec, kv_vec);
+                    let kv_vec = _mm512_mul_ps(v_vec, k_vec);
+                    let temp = _mm512_fmadd_ps(prev_state, g_vec, kv_vec);
                     let dst_new = _mm512_fmadd_ps(temp, q_vec, dst_vec);
                     _mm512_storeu_ps(dst_data.add(t_h_j), dst_new);
                     _mm512_storeu_ps(state_cur.add(h_2d_i_j), temp);
                 }
 
                 for j in (vec_count * VECTOR_SIZE)..head_size {
-                    let t_h_j    = t_h_offset  + j;
+                    let t_h_j = t_h_offset + j;
                     let h_2d_i_j = h_2d_i_offset + j;
-                    let v_val    = *v_data.add(t_h_j);
-                    let kv_val   = v_val * k_val;
-                    let prev     = *state_prev.add(h_2d_i_j);
-                    let temp     = kv_val + prev * g_val;
-                    *dst_data.add(t_h_j)    += temp * q_val;
+                    let v_val = *v_data.add(t_h_j);
+                    let kv_val = v_val * k_val;
+                    let prev = *state_prev.add(h_2d_i_j);
+                    let temp = kv_val + prev * g_val;
+                    *dst_data.add(t_h_j) += temp * q_val;
                     *state_cur.add(h_2d_i_j) = temp;
                 }
             }
@@ -470,15 +470,15 @@ unsafe fn hsum_avx(v: std::arch::x86_64::__m256) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma")]
 pub unsafe fn rwkv_wkv7_f32_avx2(
-    r_data:          *const f32,
-    w_data:          *const f32,
-    k_data:          *const f32,
-    v_data:          *const f32,
-    a_data:          *const f32,
-    b_data:          *const f32,
-    state_in_data:   *const f32,
-    dst_data:        *mut f32,
-    state_out:       *mut f32,
+    r_data: *const f32,
+    w_data: *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    a_data: *const f32,
+    b_data: *const f32,
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
     t_cap: i64,
     c: i64,
     heads: i64,
@@ -490,20 +490,20 @@ pub unsafe fn rwkv_wkv7_f32_avx2(
     use std::arch::x86_64::*;
 
     // GGML_F32_ARR = 4, GGML_F32_EPR = 8, GGML_F32_STEP = 32
-    const EPR: usize  = 8;
-    const ARR: usize  = 4;
+    const EPR: usize = 8;
+    const ARR: usize = 4;
     const STEP: usize = ARR * EPR; // 32
 
-    let t_stride    = c as usize;
-    let h_stride    = (c / heads) as usize;
-    let head_size   = h_stride;
+    let t_stride = c as usize;
+    let h_stride = (c / heads) as usize;
+    let head_size = h_stride;
     let h_stride_2d = head_size * head_size;
-    let seq_len     = t_cap as usize / n_seqs as usize;
+    let seq_len = t_cap as usize / n_seqs as usize;
 
     for t in 0..t_cap as usize {
-        let t_offset     = t * t_stride;
+        let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / seq_len);
-        let state_cur    = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev: *const f32 = if t % seq_len != 0 {
             state_cur
         } else {
@@ -511,12 +511,12 @@ pub unsafe fn rwkv_wkv7_f32_avx2(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for ii in 0..head_size {
-                let t_h_i_offset  = t_h_offset + ii;
+                let t_h_i_offset = t_h_offset + ii;
                 let h_2d_i_offset = h_2d_offset + ii * h_stride;
 
                 let v_vec = _mm256_set1_ps(*v_data.add(t_h_i_offset));
@@ -527,8 +527,8 @@ pub unsafe fn rwkv_wkv7_f32_avx2(
                 while j + STEP <= head_size {
                     for kk in 0..ARR {
                         let off = t_h_offset + j + kk * EPR;
-                        let ax  = _mm256_loadu_ps(a_data.add(off));
-                        let ay  = _mm256_loadu_ps(state_prev.add(h_2d_i_offset + j + kk * EPR));
+                        let ax = _mm256_loadu_ps(a_data.add(off));
+                        let ay = _mm256_loadu_ps(state_prev.add(h_2d_i_offset + j + kk * EPR));
                         sum[kk] = _mm256_fmadd_ps(ax, ay, sum[kk]);
                     }
                     j += STEP;
@@ -551,13 +551,13 @@ pub unsafe fn rwkv_wkv7_f32_avx2(
                 j = 0;
                 while j + STEP <= head_size {
                     for kk in 0..ARR {
-                        let t_h_j    = t_h_offset    + j + kk * EPR;
+                        let t_h_j = t_h_offset + j + kk * EPR;
                         let h_2d_i_j = h_2d_i_offset + j + kk * EPR;
 
                         let r_vec = _mm256_loadu_ps(r_data.add(t_h_j));
                         let w_vec = _mm256_loadu_ps(w_data.add(t_h_j));
                         // k_vec reused for kv
-                        let kv    = _mm256_mul_ps(v_vec, _mm256_loadu_ps(k_data.add(t_h_j)));
+                        let kv = _mm256_mul_ps(v_vec, _mm256_loadu_ps(k_data.add(t_h_j)));
                         let b_vec = _mm256_loadu_ps(b_data.add(t_h_j));
 
                         let s_prev = _mm256_loadu_ps(state_prev.add(h_2d_i_j));
@@ -580,11 +580,11 @@ pub unsafe fn rwkv_wkv7_f32_avx2(
 
                 // scalar tail
                 for jj in j..head_size {
-                    let t_h_j    = t_h_offset    + jj;
+                    let t_h_j = t_h_offset + jj;
                     let h_2d_i_j = h_2d_i_offset + jj;
-                    let kv_val   = *v_data.add(t_h_i_offset) * *k_data.add(t_h_j);
-                    let prev     = *state_prev.add(h_2d_i_j);
-                    let s        = prev * *w_data.add(t_h_j) + kv_val + sa * *b_data.add(t_h_j);
+                    let kv_val = *v_data.add(t_h_i_offset) * *k_data.add(t_h_j);
+                    let prev = *state_prev.add(h_2d_i_j);
+                    let s = prev * *w_data.add(t_h_j) + kv_val + sa * *b_data.add(t_h_j);
                     *state_cur.add(h_2d_i_j) = s;
                     dst_val += s * *r_data.add(t_h_j);
                 }
@@ -609,15 +609,15 @@ unsafe fn hsum_avx512(v: std::arch::x86_64::__m512) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 pub unsafe fn rwkv_wkv7_f32_avx512(
-    r_data:          *const f32,
-    w_data:          *const f32,
-    k_data:          *const f32,
-    v_data:          *const f32,
-    a_data:          *const f32,
-    b_data:          *const f32,
-    state_in_data:   *const f32,
-    dst_data:        *mut f32,
-    state_out:       *mut f32,
+    r_data: *const f32,
+    w_data: *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    a_data: *const f32,
+    b_data: *const f32,
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
     t_cap: i64,
     c: i64,
     heads: i64,
@@ -628,20 +628,20 @@ pub unsafe fn rwkv_wkv7_f32_avx512(
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    const EPR: usize  = 16;
-    const ARR: usize  = 4;
+    const EPR: usize = 16;
+    const ARR: usize = 4;
     const STEP: usize = ARR * EPR; // 64
 
-    let t_stride    = c as usize;
-    let h_stride    = (c / heads) as usize;
-    let head_size   = h_stride;
+    let t_stride = c as usize;
+    let h_stride = (c / heads) as usize;
+    let head_size = h_stride;
     let h_stride_2d = head_size * head_size;
-    let seq_len     = t_cap as usize / n_seqs as usize;
+    let seq_len = t_cap as usize / n_seqs as usize;
 
     for t in 0..t_cap as usize {
-        let t_offset     = t * t_stride;
+        let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / seq_len);
-        let state_cur    = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev: *const f32 = if t % seq_len != 0 {
             state_cur
         } else {
@@ -649,12 +649,12 @@ pub unsafe fn rwkv_wkv7_f32_avx512(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for ii in 0..head_size {
-                let t_h_i_offset  = t_h_offset + ii;
+                let t_h_i_offset = t_h_offset + ii;
                 let h_2d_i_offset = h_2d_offset + ii * h_stride;
 
                 let v_vec = _mm512_set1_ps(*v_data.add(t_h_i_offset));
@@ -664,8 +664,8 @@ pub unsafe fn rwkv_wkv7_f32_avx512(
                 while j + STEP <= head_size {
                     for kk in 0..ARR {
                         let off = t_h_offset + j + kk * EPR;
-                        let ax  = _mm512_loadu_ps(a_data.add(off));
-                        let ay  = _mm512_loadu_ps(state_prev.add(h_2d_i_offset + j + kk * EPR));
+                        let ax = _mm512_loadu_ps(a_data.add(off));
+                        let ay = _mm512_loadu_ps(state_prev.add(h_2d_i_offset + j + kk * EPR));
                         sum[kk] = _mm512_fmadd_ps(ax, ay, sum[kk]);
                     }
                     j += STEP;
@@ -685,13 +685,13 @@ pub unsafe fn rwkv_wkv7_f32_avx512(
                 j = 0;
                 while j + STEP <= head_size {
                     for kk in 0..ARR {
-                        let t_h_j    = t_h_offset    + j + kk * EPR;
+                        let t_h_j = t_h_offset + j + kk * EPR;
                         let h_2d_i_j = h_2d_i_offset + j + kk * EPR;
 
-                        let r_vec  = _mm512_loadu_ps(r_data.add(t_h_j));
-                        let w_vec  = _mm512_loadu_ps(w_data.add(t_h_j));
-                        let kv     = _mm512_mul_ps(v_vec, _mm512_loadu_ps(k_data.add(t_h_j)));
-                        let b_vec  = _mm512_loadu_ps(b_data.add(t_h_j));
+                        let r_vec = _mm512_loadu_ps(r_data.add(t_h_j));
+                        let w_vec = _mm512_loadu_ps(w_data.add(t_h_j));
+                        let kv = _mm512_mul_ps(v_vec, _mm512_loadu_ps(k_data.add(t_h_j)));
+                        let b_vec = _mm512_loadu_ps(b_data.add(t_h_j));
                         let s_prev = _mm512_loadu_ps(state_prev.add(h_2d_i_j));
 
                         let s = _mm512_fmadd_ps(s_prev, w_vec, kv);
@@ -708,11 +708,11 @@ pub unsafe fn rwkv_wkv7_f32_avx512(
                 let mut dst_val = hsum_avx512(result[0]);
 
                 for jj in j..head_size {
-                    let t_h_j    = t_h_offset    + jj;
+                    let t_h_j = t_h_offset + jj;
                     let h_2d_i_j = h_2d_i_offset + jj;
-                    let kv_val   = *v_data.add(t_h_i_offset) * *k_data.add(t_h_j);
-                    let prev     = *state_prev.add(h_2d_i_j);
-                    let s        = prev * *w_data.add(t_h_j) + kv_val + sa * *b_data.add(t_h_j);
+                    let kv_val = *v_data.add(t_h_i_offset) * *k_data.add(t_h_j);
+                    let prev = *state_prev.add(h_2d_i_j);
+                    let s = prev * *w_data.add(t_h_j) + kv_val + sa * *b_data.add(t_h_j);
                     *state_cur.add(h_2d_i_j) = s;
                     dst_val += s * *r_data.add(t_h_j);
                 }
@@ -736,29 +736,71 @@ pub unsafe fn rwkv_wkv7_f32_avx512(
 /// the `params`/`dst` ggml-tensor types are not yet mirrored in Rust.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn rwkv_wkv6_f32_dispatch(
-    k_data: *const f32, v_data: *const f32, r_data: *const f32,
-    time_faaaa_data: *const f32, time_decay_data: *const f32,
-    state_in_data: *const f32, dst_data: *mut f32, state_out: *mut f32,
-    t_cap: i64, c: i64, heads: i64, n_seqs: i64,
-    h_start: usize, h_end: usize,
+    k_data: *const f32,
+    v_data: *const f32,
+    r_data: *const f32,
+    time_faaaa_data: *const f32,
+    time_decay_data: *const f32,
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
+    t_cap: i64,
+    c: i64,
+    heads: i64,
+    n_seqs: i64,
+    h_start: usize,
+    h_end: usize,
 ) {
     if is_x86_feature_detected!("avx512f") {
         rwkv_wkv6_f32_avx512(
-            k_data, v_data, r_data, time_faaaa_data, time_decay_data,
-            state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, h_start, h_end,
+            k_data,
+            v_data,
+            r_data,
+            time_faaaa_data,
+            time_decay_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            h_start,
+            h_end,
         );
     } else if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
         rwkv_wkv6_f32_avx(
-            k_data, v_data, r_data, time_faaaa_data, time_decay_data,
-            state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, h_start, h_end,
+            k_data,
+            v_data,
+            r_data,
+            time_faaaa_data,
+            time_decay_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            h_start,
+            h_end,
         );
     } else {
         super::ops_llama4::compute_forward_rwkv_wkv6_f32(
-            k_data, v_data, r_data, time_faaaa_data, time_decay_data,
-            state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, h_start, h_end,
+            k_data,
+            v_data,
+            r_data,
+            time_faaaa_data,
+            time_decay_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            h_start,
+            h_end,
         );
     }
 }
@@ -766,25 +808,71 @@ pub unsafe fn rwkv_wkv6_f32_dispatch(
 /// Runtime-dispatching wrapper for the gla inner loop.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn gla_f32_dispatch(
-    k_data: *const f32, v_data: *const f32, q_data: *const f32, g_data: *const f32,
-    state_in_data: *const f32, dst_data: *mut f32, state_out: *mut f32,
-    t_cap: i64, c: i64, heads: i64, n_seqs: i64, scale: f32,
-    h_start: usize, h_end: usize,
+    k_data: *const f32,
+    v_data: *const f32,
+    q_data: *const f32,
+    g_data: *const f32,
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
+    t_cap: i64,
+    c: i64,
+    heads: i64,
+    n_seqs: i64,
+    scale: f32,
+    h_start: usize,
+    h_end: usize,
 ) {
     if is_x86_feature_detected!("avx512f") {
         gla_f32_avx512(
-            k_data, v_data, q_data, g_data, state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, scale, h_start, h_end,
+            k_data,
+            v_data,
+            q_data,
+            g_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            scale,
+            h_start,
+            h_end,
         );
     } else if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
         gla_f32_avx(
-            k_data, v_data, q_data, g_data, state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, scale, h_start, h_end,
+            k_data,
+            v_data,
+            q_data,
+            g_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            scale,
+            h_start,
+            h_end,
         );
     } else {
         super::ops_llama4::compute_forward_gla_f32(
-            k_data, v_data, q_data, g_data, state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, scale, h_start, h_end,
+            k_data,
+            v_data,
+            q_data,
+            g_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            scale,
+            h_start,
+            h_end,
         );
     }
 }
@@ -792,29 +880,75 @@ pub unsafe fn gla_f32_dispatch(
 /// Runtime-dispatching wrapper for the rwkv_wkv7 inner loop.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn rwkv_wkv7_f32_dispatch(
-    r_data: *const f32, w_data: *const f32, k_data: *const f32, v_data: *const f32,
-    a_data: *const f32, b_data: *const f32,
-    state_in_data: *const f32, dst_data: *mut f32, state_out: *mut f32,
-    t_cap: i64, c: i64, heads: i64, n_seqs: i64,
-    h_start: usize, h_end: usize,
+    r_data: *const f32,
+    w_data: *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    a_data: *const f32,
+    b_data: *const f32,
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
+    t_cap: i64,
+    c: i64,
+    heads: i64,
+    n_seqs: i64,
+    h_start: usize,
+    h_end: usize,
 ) {
     if is_x86_feature_detected!("avx512f") {
         rwkv_wkv7_f32_avx512(
-            r_data, w_data, k_data, v_data, a_data, b_data,
-            state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, h_start, h_end,
+            r_data,
+            w_data,
+            k_data,
+            v_data,
+            a_data,
+            b_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            h_start,
+            h_end,
         );
     } else if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
         rwkv_wkv7_f32_avx2(
-            r_data, w_data, k_data, v_data, a_data, b_data,
-            state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, h_start, h_end,
+            r_data,
+            w_data,
+            k_data,
+            v_data,
+            a_data,
+            b_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            h_start,
+            h_end,
         );
     } else {
         super::ops_llama4::compute_forward_rwkv_wkv7_f32(
-            r_data, w_data, k_data, v_data, a_data, b_data,
-            state_in_data, dst_data, state_out,
-            t_cap, c, heads, n_seqs, h_start, h_end,
+            r_data,
+            w_data,
+            k_data,
+            v_data,
+            a_data,
+            b_data,
+            state_in_data,
+            dst_data,
+            state_out,
+            t_cap,
+            c,
+            heads,
+            n_seqs,
+            h_start,
+            h_end,
         );
     }
 }

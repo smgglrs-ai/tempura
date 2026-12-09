@@ -60,17 +60,26 @@ pub fn silu_back_f16(
 /// - `ith`, `nth`: thread index and count
 #[allow(clippy::too_many_arguments)]
 pub fn conv_2d_impl(
-    kernel: &[f32],   // [KW * KH * IC * OC], row-major: kernel[oc * knl_n + ic * knl_h * knl_w + ky * knl_w + kx]
-    src: &[f32],      // [src_w * src_h * c_in * batch_n]
-    dst: &mut [f32],  // [dst_w * dst_h * c_out * batch_n]
-    src_w: usize, src_h: usize,
-    knl_w: usize, knl_h: usize,
-    dst_w: usize, dst_h: usize,
-    c_in: usize, c_out: usize, batch_n: usize,
-    stride_x: i64, stride_y: i64,
-    pad_x: i64, pad_y: i64,
-    dilation_x: i64, dilation_y: i64,
-    ith: usize, nth: usize,
+    kernel: &[f32], // [KW * KH * IC * OC], row-major: kernel[oc * knl_n + ic * knl_h * knl_w + ky * knl_w + kx]
+    src: &[f32],    // [src_w * src_h * c_in * batch_n]
+    dst: &mut [f32], // [dst_w * dst_h * c_out * batch_n]
+    src_w: usize,
+    src_h: usize,
+    knl_w: usize,
+    knl_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    c_in: usize,
+    c_out: usize,
+    batch_n: usize,
+    stride_x: i64,
+    stride_y: i64,
+    pad_x: i64,
+    pad_y: i64,
+    dilation_x: i64,
+    dilation_y: i64,
+    ith: usize,
+    nth: usize,
 ) {
     let knl_n = knl_w * knl_h * c_in; // elements per patch
     let patch_total = batch_n * dst_w * dst_h;
@@ -93,14 +102,15 @@ pub fn conv_2d_impl(
                     for kx in 0..knl_w {
                         let sy = dst_y as i64 * stride_y + ky as i64 * dilation_y - pad_y;
                         let sx = dst_x as i64 * stride_x + kx as i64 * dilation_x - pad_x;
-                        let src_val = if sy < 0 || sy >= src_h as i64 || sx < 0 || sx >= src_w as i64 {
-                            0.0f32
-                        } else {
-                            src[n * (src_w * src_h * c_in)
-                                + sy as usize * src_w * c_in
-                                + sx as usize * c_in
-                                + ic]
-                        };
+                        let src_val =
+                            if sy < 0 || sy >= src_h as i64 || sx < 0 || sx >= src_w as i64 {
+                                0.0f32
+                            } else {
+                                src[n * (src_w * src_h * c_in)
+                                    + sy as usize * src_w * c_in
+                                    + sx as usize * c_in
+                                    + ic]
+                            };
                         let knl_idx = oc * knl_n + ic * (knl_h * knl_w) + ky * knl_w + kx;
                         acc += src_val * kernel[knl_idx];
                     }
@@ -121,14 +131,29 @@ pub fn conv_3d_impl(
     kernel: &[f32],  // [knl_w * knl_h * knl_d * c * oc]
     src: &[f32],     // [src_w * src_h * src_d * c * n_batch]
     dst: &mut [f32], // [dst_w * dst_h * dst_d * oc * n_batch]
-    src_w: usize, src_h: usize, src_d: usize,
-    knl_w: usize, knl_h: usize, knl_d: usize,
-    dst_w: usize, dst_h: usize, dst_d: usize,
-    c: usize, oc: usize, n_batch: usize,
-    s0: i64, s1: i64, s2: i64,
-    p0: i64, p1: i64, p2: i64,
-    d0: i64, d1: i64, d2: i64,
-    ith: usize, nth: usize,
+    src_w: usize,
+    src_h: usize,
+    src_d: usize,
+    knl_w: usize,
+    knl_h: usize,
+    knl_d: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dst_d: usize,
+    c: usize,
+    oc: usize,
+    n_batch: usize,
+    s0: i64,
+    s1: i64,
+    s2: i64,
+    p0: i64,
+    p1: i64,
+    p2: i64,
+    d0: i64,
+    d1: i64,
+    d2: i64,
+    ith: usize,
+    nth: usize,
 ) {
     let patch_total = n_batch * dst_w * dst_h * dst_d;
     let dr = (patch_total + nth - 1) / nth;
@@ -153,9 +178,13 @@ pub fn conv_3d_impl(
                             let sz = dz as i64 * s2 + kz as i64 * d2 - p2;
                             let sy = dy as i64 * s1 + ky as i64 * d1 - p1;
                             let sx = dx as i64 * s0 + kx as i64 * d0 - p0;
-                            let sv = if sz < 0 || sz >= src_d as i64
-                                || sy < 0 || sy >= src_h as i64
-                                || sx < 0 || sx >= src_w as i64 {
+                            let sv = if sz < 0
+                                || sz >= src_d as i64
+                                || sy < 0
+                                || sy >= src_h as i64
+                                || sx < 0
+                                || sx >= src_w as i64
+                            {
                                 0.0f32
                             } else {
                                 let cn_idx = batch_idx * c + ic;
@@ -166,7 +195,9 @@ pub fn conv_3d_impl(
                             };
                             let ki = ioc * (knl_n_per_channel * c)
                                 + ic * knl_n_per_channel
-                                + kz * knl_h * knl_w + ky * knl_w + kx;
+                                + kz * knl_h * knl_w
+                                + ky * knl_w
+                                + kx;
                             acc += sv * kernel[ki];
                         }
                     }
@@ -193,11 +224,21 @@ pub fn conv_transpose_2d_f32(
     kernel: &[f32],  // [ne00 * ne01 * ne02 * ne03] = [Kw, Kh, Cout, Cin]
     src: &[f32],     // [ne10 * ne11 * ne12 * ne13] = [Sw, Sh, Cin, batch]
     dst: &mut [f32], // [ne0 * ne1 * ne2 * ne3]     = [OW, OH, Cout, batch]
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,  // kernel dims
-    ne10: usize, ne11: usize, ne12: usize, ne13: usize,  // src dims
-    ne0: usize, _ne1: usize, ne2: usize, ne3: usize,      // dst dims
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize, // kernel dims
+    ne10: usize,
+    ne11: usize,
+    ne12: usize,
+    ne13: usize, // src dims
+    ne0: usize,
+    _ne1: usize,
+    ne2: usize,
+    ne3: usize, // dst dims
     stride: usize,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     // Thread range over Cout (ne2)
     let dp = (ne2 + nth - 1) / nth;
@@ -215,11 +256,19 @@ pub fn conv_transpose_2d_f32(
                             // dot over Cin (ne03)
                             let mut v = 0.0f32;
                             for cin in 0..ne03 {
-                                let k_idx = cin * ne01 * ne00 * ne02 + i01 * ne00 * ne02 + i00 * ne02 + i2; // permuted kernel [Cin, Kh, Kw, Cout]
-                                let s_idx = i3 * ne12 * ne11 * ne10 + ne12 * i11 * ne10 + ne12 * i10 + cin; // permuted src [batch, Sh, Sw, Cin]
-                                // Use original layout (not pre-permuted for scalar version)
-                                let kernel_val = kernel[i2 * ne01 * ne00 * ne03 + i01 * ne00 * ne03 + i00 * ne03 + cin];
-                                let src_val = src[i3 * ne12 * ne11 * ne10 + i11 * ne10 * ne12 + i10 * ne12 + cin];
+                                let k_idx =
+                                    cin * ne01 * ne00 * ne02 + i01 * ne00 * ne02 + i00 * ne02 + i2; // permuted kernel [Cin, Kh, Kw, Cout]
+                                let s_idx =
+                                    i3 * ne12 * ne11 * ne10 + ne12 * i11 * ne10 + ne12 * i10 + cin; // permuted src [batch, Sh, Sw, Cin]
+                                                                                                    // Use original layout (not pre-permuted for scalar version)
+                                let kernel_val = kernel[i2 * ne01 * ne00 * ne03
+                                    + i01 * ne00 * ne03
+                                    + i00 * ne03
+                                    + cin];
+                                let src_val = src[i3 * ne12 * ne11 * ne10
+                                    + i11 * ne10 * ne12
+                                    + i10 * ne12
+                                    + cin];
                                 let _ = (k_idx, s_idx); // suppress unused
                                 v += kernel_val * src_val;
                             }
@@ -242,10 +291,12 @@ pub fn conv_transpose_2d_f32(
 /// `thread_sums` must have length `nth`; after calling on all threads,
 /// sum `thread_sums` and divide by `-nr` on thread 0.
 pub fn cross_entropy_loss_f32(
-    src0: &[f32],   // logits [nc * nr]
-    src1: &[f32],   // labels [nc * nr]
-    nc: usize, nr: usize,
-    ith: usize, nth: usize,
+    src0: &[f32], // logits [nc * nr]
+    src1: &[f32], // labels [nc * nr]
+    nc: usize,
+    nr: usize,
+    ith: usize,
+    nth: usize,
     thread_sums: &mut [f32], // length >= nth, index ith gets written
 ) {
     let dr = (nr + nth - 1) / nth;
@@ -262,7 +313,7 @@ pub fn cross_entropy_loss_f32(
         let log_sum = exp_sum.ln();
         for i in 0..nc {
             st[i] = (s0[i] - max) - log_sum - log_sum; // log_softmax - log_sum
-            // Actually: log_softmax[i] = s0[i] - max - ln(sum_exp)
+                                                       // Actually: log_softmax[i] = s0[i] - max - ln(sum_exp)
             st[i] = (s0[i] - max) - (exp_sum.ln()) - 0.0; // = log_softmax
         }
         // fix: log_softmax[i] = s0[i] - max - log(sum_exp)
@@ -292,8 +343,10 @@ pub fn cross_entropy_loss_back_f32(
     src0f: &[f32],    // logits [nc * nr]
     src1f: &[f32],    // labels [nc * nr]
     dst: &mut [f32],  // gradient output [nc * nr]
-    nc: usize, nr: usize,
-    ith: usize, nth: usize,
+    nc: usize,
+    nr: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let dr = (nr + nth - 1) / nth;
     let ir0 = dr * ith;
@@ -320,13 +373,21 @@ pub fn cross_entropy_loss_back_f32(
 /// `adamw_params = [alpha, beta1, beta2, eps, wd, beta1h, beta2h]`
 #[allow(clippy::too_many_arguments)]
 pub fn opt_step_adamw_f32(
-    w: &mut [f32],  // weights (modified in place)
-    g: &[f32],      // gradients
-    m: &mut [f32],  // first moment
-    v: &mut [f32],  // second moment
-    ne00: usize, nr: usize,
-    alpha: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, beta1h: f32, beta2h: f32,
-    ith: usize, nth: usize,
+    w: &mut [f32], // weights (modified in place)
+    g: &[f32],     // gradients
+    m: &mut [f32], // first moment
+    v: &mut [f32], // second moment
+    ne00: usize,
+    nr: usize,
+    alpha: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    beta1h: f32,
+    beta2h: f32,
+    ith: usize,
+    nth: usize,
 ) {
     let keep = 1.0 - alpha * wd;
     let dr = (nr + nth - 1) / nth;
@@ -352,9 +413,12 @@ pub fn opt_step_adamw_f32(
 pub fn opt_step_sgd_f32(
     w: &mut [f32], // weights (modified in place)
     g: &[f32],     // gradients
-    ne00: usize, nr: usize,
-    alpha: f32, wd: f32,
-    ith: usize, nth: usize,
+    ne00: usize,
+    nr: usize,
+    alpha: f32,
+    wd: f32,
+    ith: usize,
+    nth: usize,
 ) {
     let keep = 1.0 - alpha * wd;
     let dr = (nr + nth - 1) / nth;
@@ -383,20 +447,21 @@ pub fn opt_step_sgd_f32(
 /// - `masked`: whether to apply causal masking
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attn_back_f32(
-    q: &[f32],       // [N * H * D]
-    k: &[f32],       // [M * H * D]
-    v: &[f32],       // [M * H * D]
-    d: &[f32],       // upstream grad [N * H * D]
-    dq: &mut [f32],  // grad Q
-    dk: &mut [f32],  // grad K
-    dv: &mut [f32],  // grad V
-    n: usize,   // query seq len
-    m: usize,   // key/value seq len (M = P + N)
-    h: usize,   // num heads
+    q: &[f32],      // [N * H * D]
+    k: &[f32],      // [M * H * D]
+    v: &[f32],      // [M * H * D]
+    d: &[f32],      // upstream grad [N * H * D]
+    dq: &mut [f32], // grad Q
+    dk: &mut [f32], // grad K
+    dv: &mut [f32], // grad V
+    n: usize,       // query seq len
+    m: usize,       // key/value seq len (M = P + N)
+    h: usize,       // num heads
     head_dim: usize,
     scale: f32,
     masked: bool,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     // Thread split over query positions (i1 in 0..N * H)
     let total = n * h;
@@ -424,7 +489,11 @@ pub fn flash_attn_back_f32(
         let max = attn.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let exp_sum: f32 = attn.iter().map(|&a| (a - max).exp()).sum();
         for a in attn.iter_mut() {
-            *a = if a.is_finite() { (*a - max).exp() / exp_sum } else { 0.0 };
+            *a = if a.is_finite() {
+                (*a - max).exp() / exp_sum
+            } else {
+                0.0
+            };
         }
 
         let d_off = i1 * h * head_dim + ih * head_dim;

@@ -1,3 +1,12 @@
+use crate::gpu_capabilities::{GpuCapabilities, KernelVariant};
+use crate::q4k_batch_sm120_ptx;
+use crate::q4k_fused_silu_v4_ptx;
+use crate::q4k_gemv_v4_ptx;
+use crate::q4k_mma128_batch_sm120_ptx;
+use crate::q4k_mma128w_batch_sm120_ptx;
+use crate::q4k_mma_batch_sm120_ptx;
+use crate::q4k_mmq_batch_sm120_ptx;
+use crate::q4k_streamk_batch_sm120_ptx;
 /// Host-side wrapper for the oxide-compiled Q4_K GEMV kernel.
 ///
 /// The kernel is compiled with `cargo oxide build` from `tools/oxide-gemv-q4k/`.
@@ -28,18 +37,9 @@
 /// param_6: .u32       -- n (u32)
 /// param_7: .u32       -- k_blocks (u32)
 /// ```
-
 use crate::{KernelError, Result};
-use crate::gpu_capabilities::{GpuCapabilities, KernelVariant};use crate::q4k_gemv_v4_ptx;
-use crate::q4k_fused_silu_v4_ptx;
-use crate::q4k_batch_sm120_ptx;
-use crate::q4k_mma128_batch_sm120_ptx;
-use crate::q4k_mma128w_batch_sm120_ptx;
-use crate::q4k_mmq_batch_sm120_ptx;
-use crate::q4k_mma_batch_sm120_ptx;
-use crate::q4k_streamk_batch_sm120_ptx;
-use cuda_core::{launch_kernel, Stream};
 use cuda_core::sys::{CUfunction, CUmodule};
+use cuda_core::{launch_kernel, Stream};
 use cutile::{api, prelude::DeviceOp, tensor::Tensor};
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
@@ -71,75 +71,74 @@ const BLOCK_DIM: u32 = WARPS_PER_BLOCK * 32; // 128
 const WARPS_PER_BLOCK_KPAR: u32 = 8;
 const BLOCK_DIM_KPAR: u32 = WARPS_PER_BLOCK_KPAR * 32; // 256
 
-
 /// Launches the oxide-compiled Q4_K GEMV kernel for M=1 decode.
 pub struct OxideQ4kGemv {
-    cu_module:      CUmodule,
-    cu_function:    CUfunction,
+    cu_module: CUmodule,
+    cu_function: CUfunction,
     /// Optional Q8_1 quantize kernel (present after `cargo oxide build` with new kernels).
-    cu_q8_quantize:    Option<CUfunction>,
+    cu_q8_quantize: Option<CUfunction>,
     /// Optional Q4K+Q8_1 GEMV kernel (mini-warp only, no K-parallelism).
-    cu_q8_gemv:        Option<CUfunction>,
+    cu_q8_gemv: Option<CUfunction>,
     /// Optional Q4K+Q8_1 GEMV dp4a_kpar4 kernel (K-parallelism + mini-warp dp4a combined).
-    cu_q8_dp4a_kpar4:     Option<CUfunction>,
+    cu_q8_dp4a_kpar4: Option<CUfunction>,
     /// Optional Q4K+Q8_1 GEMV dp4a kernel (VDR=2 double-block K-loop).
-    cu_q8_dp4a:     Option<CUfunction>,
+    cu_q8_dp4a: Option<CUfunction>,
     /// Optional Q4K+Q8_1 GEMV dp4a_raw kernel (dp4a + raw GGUF 36-u32 format, 14% less DRAM).
-    cu_q8_dp4a_raw:    Option<CUfunction>,
+    cu_q8_dp4a_raw: Option<CUfunction>,
     /// Optional Q4K+Q8_1 GEMV dp4a_kpar8 kernel (8 warps/block -> 100% SM occupancy for large N).
     cu_q8_dp4a_kpar8: Option<CUfunction>,
     /// Optional batched Q4K GEMV: grid=(N,M,1), L2-shared weight blocks.
-    cu_batch_gemv:     Option<CUfunction>,
+    cu_batch_gemv: Option<CUfunction>,
     /// Optional colocated GEMM: all M rows in one block, L2 broadcast for weights.
-    cu_colocated:      Option<CUfunction>,
+    cu_colocated: Option<CUfunction>,
     /// Optional smem-tiled GEMM: row-0 loads weights into smem, all M rows compute from smem.
-    cu_smem:           Option<CUfunction>,
+    cu_smem: Option<CUfunction>,
     /// Optional fused gate+up GEMV with inline SiLU: single launch for both FFN projections.
-    cu_fused_silu:     Option<CUfunction>,
+    cu_fused_silu: Option<CUfunction>,
     /// Optional sm_120-native kpar kernel (native 36-u32 GGUF format).
     /// Loaded from a SEPARATE CUDA module (hand-written PTX, not the oxide binary).
-    cu_sm120_module:      Option<CUmodule>,
-    cu_sm120_dp4a_kpar8:        Option<CUfunction>,
+    cu_sm120_module: Option<CUmodule>,
+    cu_sm120_dp4a_kpar8: Option<CUfunction>,
     /// Optional sm_120-native fused gate+up+SiLU kernel (hand-written PTX).
     /// Faster than oxide sm_80 fused silu: direct Blackwell codegen, no JIT overhead.
-    cu_sm120_fused_module:      Option<CUmodule>,
-    cu_sm120_fused_silu:        Option<CUfunction>,
+    cu_sm120_fused_module: Option<CUmodule>,
+    cu_sm120_fused_silu: Option<CUfunction>,
     /// Optional sm_120-native batch GEMV kernel (hand-written PTX, static smem only).
     /// Replaces the oxide sm_80 batch kernels that crash on Blackwell (error 719).
-    cu_sm120_batch_module:      Option<CUmodule>,
-    cu_sm120_batch:             Option<CUfunction>,
+    cu_sm120_batch_module: Option<CUmodule>,
+    cu_sm120_batch: Option<CUfunction>,
     /// Optional sm_120 INT8 tensor-core batch GEMM (mma.sync.aligned.m16n8k32).
     /// Uses ~4000 TOPS INT8 tensor cores vs ~840 TOPS dp4a SIMD.
     /// Grid (N/8, 1, 1), Block (32, 1, 1). Requires sm_120 + uses_raw_gguf.
-    cu_mma_batch_module:        Option<CUmodule>,
-    cu_mma_batch:               Option<CUfunction>,
-    cu_mma128_batch_module:     Option<CUmodule>,
-    cu_mma128_batch:            Option<CUfunction>,
-    cu_mma128w_batch_module:    Option<CUmodule>,
-    cu_mma128w_batch:           Option<CUfunction>,
-    cu_mmq_batch_module:        Option<CUmodule>,
-    cu_mmq_batch:               Option<CUfunction>,
-    cu_mmq_reduce:              Option<CUfunction>,
-    cu_mmq_batch_j64:           Option<CUfunction>,
-    cu_mmq_batch_j128:          Option<CUfunction>,
-    cu_mmq_ffma_j128:           Option<CUfunction>,
-    cu_mmq_h2_j128:             Option<CUfunction>,
-    cu_mmq_glu_j64:             Option<CUfunction>,
-    cu_mmq_glu_j128:            Option<CUfunction>,
-    cu_mmq_glu_reduce:          Option<CUfunction>,
+    cu_mma_batch_module: Option<CUmodule>,
+    cu_mma_batch: Option<CUfunction>,
+    cu_mma128_batch_module: Option<CUmodule>,
+    cu_mma128_batch: Option<CUfunction>,
+    cu_mma128w_batch_module: Option<CUmodule>,
+    cu_mma128w_batch: Option<CUfunction>,
+    cu_mmq_batch_module: Option<CUmodule>,
+    cu_mmq_batch: Option<CUfunction>,
+    cu_mmq_reduce: Option<CUfunction>,
+    cu_mmq_batch_j64: Option<CUfunction>,
+    cu_mmq_batch_j128: Option<CUfunction>,
+    cu_mmq_ffma_j128: Option<CUfunction>,
+    cu_mmq_h2_j128: Option<CUfunction>,
+    cu_mmq_glu_j64: Option<CUfunction>,
+    cu_mmq_glu_j128: Option<CUfunction>,
+    cu_mmq_glu_reduce: Option<CUfunction>,
     /// 0 = scalar epilogue, 1 = ffma, 2 = h2 (TEMPURA_Q4K_MMQ_EPILOGUE).
-    mmq_epilogue:               u8,
+    mmq_epilogue: u8,
     /// Optional sm_120 stream-K batch GEMM (persistent blocks, grid=(SM_COUNT,1,1)).
     /// Each block processes ceil(N_col_tiles/SM_COUNT) output tiles sequentially,
     /// computing the full K-dimension per tile. 100% SM utilisation regardless of N.
-    cu_streamk_module:          Option<CUmodule>,
-    cu_streamk:                 Option<CUfunction>,
+    cu_streamk_module: Option<CUmodule>,
+    cu_streamk: Option<CUfunction>,
     /// Optional sm_120 M-row batch kpar8 GEMV (own hand-written PTX module).
     /// Reads each weight block ONCE for all m rows; per-row math bit-identical
     /// to the per-row kpar8 kernel (the no-graph ragged batch decode path's
     /// Q4K projection kernel).
     cu_sm120_kpar_batch_module: Option<CUmodule>,
-    cu_sm120_kpar_batch:        Option<CUfunction>,
+    cu_sm120_kpar_batch: Option<CUfunction>,
     /// Rows-parallel variant of the M-row batch kpar8 GEMV (grid (m, n)):
     /// each CTA runs the single-row kpar8 structure for its row; sibling
     /// CTAs share the weight row through L2.  Per-row math bit-identical
@@ -147,23 +146,23 @@ pub struct OxideQ4kGemv {
     /// faster at small m where the m-loop kernel goes compute-bound
     /// (the EAGLE spec-verify wall, 2026-11-27).
     cu_sm120_kpar_batch_rp_module: Option<CUmodule>,
-    cu_sm120_kpar_batch_rp:        Option<CUfunction>,
-    cu_kpar_moe_module:            Option<CUmodule>,
-    cu_kpar_moe:                   Option<CUfunction>,
+    cu_sm120_kpar_batch_rp: Option<CUfunction>,
+    cu_kpar_moe_module: Option<CUmodule>,
+    cu_kpar_moe: Option<CUfunction>,
     /// SM count stored at load time (from CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).
-    sm_count:                   u32,
+    sm_count: u32,
     /// Selected Q4K+Q8_1 kpar dispatch function: sm120 or dp4a_kpar8 (sm_80) fallback.
     /// Populated by the KernelVariant selection at construction time.  Always Some when
     /// at least one kpar variant loaded.  None only when no kpar kernel is available at all.
     pub kpar_dispatch: Option<KernelVariant>,
-    stream:         Arc<Stream>,
+    stream: Arc<Stream>,
     /// True when the raw-GGUF 36-u32 kernel is active (needs matching upload format).
     pub uses_raw_gguf: bool,
     /// Pre-allocated Q8_1 scratch buffers (set by pre_allocate_q8_scratch before graph capture).
     /// These avoid device allocation on a capturing stream (CUDA error 900).
-    q8_qs_scratch:     std::cell::RefCell<Option<Arc<Tensor<u32>>>>,  // [max_k / 4]
-    q8_ds_scratch:     std::cell::RefCell<Option<Arc<Tensor<u32>>>>,  // [max_k / 32]
-    q8_out_scratch:    std::cell::RefCell<Option<Arc<Tensor<f32>>>>,  // [max_n]
+    q8_qs_scratch: std::cell::RefCell<Option<Arc<Tensor<u32>>>>, // [max_k / 4]
+    q8_ds_scratch: std::cell::RefCell<Option<Arc<Tensor<u32>>>>, // [max_k / 32]
+    q8_out_scratch: std::cell::RefCell<Option<Arc<Tensor<f32>>>>, // [max_n]
     /// Pre-allocated output for the fused gate+up SiLU kernel.
     fused_silu_scratch: std::cell::RefCell<Option<Arc<Tensor<f32>>>>, // [max_n]
     /// Separate Q8_1 activation scratch for the KV stream (stream_kv).
@@ -298,85 +297,111 @@ impl OxideQ4kGemv {
                 let entry = CString::new(name).ok()?;
                 let mut func = std::mem::MaybeUninit::uninit();
                 let ret = unsafe {
-                    cuda_core::sys::cuModuleGetFunction(func.as_mut_ptr(), cu_module, entry.as_ptr())
+                    cuda_core::sys::cuModuleGetFunction(
+                        func.as_mut_ptr(),
+                        cu_module,
+                        entry.as_ptr(),
+                    )
                 };
-                if ret != CUDA_SUCCESS { None } else { Some(unsafe { func.assume_init() }) }
+                if ret != CUDA_SUCCESS {
+                    None
+                } else {
+                    Some(unsafe { func.assume_init() })
+                }
             };
             let cu_q8_quantize = load_fn(KERNEL_Q8_QUANTIZE);
-            let cu_q8_gemv     = load_fn(KERNEL_Q8_GEMV);
-            let cu_q8_dp4a_kpar4  = load_fn(KERNEL_Q8_GEMV_V2);
-            let cu_q8_dp4a      = load_fn(KERNEL_Q8_GEMV_V3);
-            let cu_q8_dp4a_raw     = load_fn(KERNEL_Q8_GEMV_V3R);
+            let cu_q8_gemv = load_fn(KERNEL_Q8_GEMV);
+            let cu_q8_dp4a_kpar4 = load_fn(KERNEL_Q8_GEMV_V2);
+            let cu_q8_dp4a = load_fn(KERNEL_Q8_GEMV_V3);
+            let cu_q8_dp4a_raw = load_fn(KERNEL_Q8_GEMV_V3R);
             let cu_q8_dp4a_kpar8 = load_fn(KERNEL_Q8_GEMV_V3_KPAR);
-            let cu_batch_gemv  = load_fn(KERNEL_BATCH);
-            let cu_colocated   = load_fn(KERNEL_COLOCATED);
-            let cu_smem        = load_fn(KERNEL_SMEM);
-            let cu_fused_silu  = load_fn(KERNEL_FUSED_SILU);
+            let cu_batch_gemv = load_fn(KERNEL_BATCH);
+            let cu_colocated = load_fn(KERNEL_COLOCATED);
+            let cu_smem = load_fn(KERNEL_SMEM);
+            let cu_fused_silu = load_fn(KERNEL_FUSED_SILU);
 
             // -- Try to load sm_120 v4 PTX (Blackwell-native, native GGUF format) ---
             // Query device compute capability. Only attempt the sm_120 PTX when the
             // device is Blackwell (cc >= 1200); other GPUs get the sm_80 oxide fallback.
             let caps = GpuCapabilities::query(stream.context().device().cu_device());
             // TEMPURA_NO_SM120_KPAR=1 disables sm120 for debugging (uses dp4a_kpar8 fallback).
-            let sm120_disabled = std::env::var("TEMPURA_NO_SM120_KPAR").map(|v| v == "1").unwrap_or(false);
-            let (cu_sm120_module, cu_sm120_dp4a_kpar8, cu_sm120_dp4a_kpar8_dual_block) = if !sm120_disabled && caps.cc() >= q4k_gemv_v4_ptx::MIN_CC {
-                let ptx_cstr = CString::new(q4k_gemv_v4_ptx::PTX).unwrap_or_default();
-                let mut v4_mod = std::mem::MaybeUninit::uninit();
-                let rc = unsafe {
-                    cuda_core::sys::cuModuleLoadData(
-                        v4_mod.as_mut_ptr(),
-                        ptx_cstr.as_ptr() as *const _,
-                    )
-                };
-                if rc == CUDA_SUCCESS {
-                    let v4_mod = unsafe { v4_mod.assume_init() };
-                    let entry = CString::new(q4k_gemv_v4_ptx::ENTRY).unwrap_or_default();
-                    let mut v4_fn = std::mem::MaybeUninit::uninit();
-                    let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(v4_fn.as_mut_ptr(), v4_mod, entry.as_ptr())
+            let sm120_disabled = std::env::var("TEMPURA_NO_SM120_KPAR")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            let (cu_sm120_module, cu_sm120_dp4a_kpar8, cu_sm120_dp4a_kpar8_dual_block) =
+                if !sm120_disabled && caps.cc() >= q4k_gemv_v4_ptx::MIN_CC {
+                    let ptx_cstr = CString::new(q4k_gemv_v4_ptx::PTX).unwrap_or_default();
+                    let mut v4_mod = std::mem::MaybeUninit::uninit();
+                    let rc = unsafe {
+                        cuda_core::sys::cuModuleLoadData(
+                            v4_mod.as_mut_ptr(),
+                            ptx_cstr.as_ptr() as *const _,
+                        )
                     };
-                    if rc2 == CUDA_SUCCESS {
-                        // Two-block-per-iteration unroll of kpar8 (same ABI,
-                        // bitwise-equal output). Optional: absent -> kpar8.
-                        let entry_db = CString::new(q4k_gemv_v4_ptx::ENTRY_DUAL_BLOCK).unwrap_or_default();
-                        let mut db_fn = std::mem::MaybeUninit::uninit();
-                        let rc3 = unsafe {
-                            cuda_core::sys::cuModuleGetFunction(db_fn.as_mut_ptr(), v4_mod, entry_db.as_ptr())
+                    if rc == CUDA_SUCCESS {
+                        let v4_mod = unsafe { v4_mod.assume_init() };
+                        let entry = CString::new(q4k_gemv_v4_ptx::ENTRY).unwrap_or_default();
+                        let mut v4_fn = std::mem::MaybeUninit::uninit();
+                        let rc2 = unsafe {
+                            cuda_core::sys::cuModuleGetFunction(
+                                v4_fn.as_mut_ptr(),
+                                v4_mod,
+                                entry.as_ptr(),
+                            )
                         };
-                        let dual_block = if rc3 == CUDA_SUCCESS {
-                            Some(unsafe { db_fn.assume_init() })
-                        } else {
-                            eprintln!("oxide-gemv-q4k: cuModuleGetFunction(dual_block) failed (rc={rc3}), using single-block kpar8");
-                            None
-                        };
-                        eprintln!(
+                        if rc2 == CUDA_SUCCESS {
+                            // Two-block-per-iteration unroll of kpar8 (same ABI,
+                            // bitwise-equal output). Optional: absent -> kpar8.
+                            let entry_db =
+                                CString::new(q4k_gemv_v4_ptx::ENTRY_DUAL_BLOCK).unwrap_or_default();
+                            let mut db_fn = std::mem::MaybeUninit::uninit();
+                            let rc3 = unsafe {
+                                cuda_core::sys::cuModuleGetFunction(
+                                    db_fn.as_mut_ptr(),
+                                    v4_mod,
+                                    entry_db.as_ptr(),
+                                )
+                            };
+                            let dual_block = if rc3 == CUDA_SUCCESS {
+                                Some(unsafe { db_fn.assume_init() })
+                            } else {
+                                eprintln!("oxide-gemv-q4k: cuModuleGetFunction(dual_block) failed (rc={rc3}), using single-block kpar8");
+                                None
+                            };
+                            eprintln!(
                             "oxide-gemv-q4k: loaded sm_120 v4 PTX ({} bytes) -- native GGUF format, direct Blackwell codegen, dual_block={}",
                             q4k_gemv_v4_ptx::PTX.len(),
                             dual_block.is_some(),
                         );
-                        (Some(v4_mod), Some(unsafe { v4_fn.assume_init() }), dual_block)
+                            (
+                                Some(v4_mod),
+                                Some(unsafe { v4_fn.assume_init() }),
+                                dual_block,
+                            )
+                        } else {
+                            let _ = unsafe { cuda_core::sys::cuModuleUnload(v4_mod) };
+                            eprintln!("oxide-gemv-q4k: cuModuleGetFunction(sm120_dp4a_kpar8) failed (rc={rc2}), using dp4a_kpar8");
+                            (None, None, None)
+                        }
                     } else {
-                        let _ = unsafe { cuda_core::sys::cuModuleUnload(v4_mod) };
-                        eprintln!("oxide-gemv-q4k: cuModuleGetFunction(sm120_dp4a_kpar8) failed (rc={rc2}), using dp4a_kpar8");
-                        (None, None, None)
-                    }
-                } else {
-                    eprintln!(
+                        eprintln!(
                         "oxide-gemv-q4k: cuModuleLoadData(sm_120 PTX) failed (rc={rc}), cc={}, using dp4a_kpar8",
                         caps.cc(),
                     );
+                        (None, None, None)
+                    }
+                } else {
+                    // Non-Blackwell GPU: skip sm120 entirely, use oxide sm_80 dp4a_kpar8.
                     (None, None, None)
-                }
-            } else {
-                // Non-Blackwell GPU: skip sm120 entirely, use oxide sm_80 dp4a_kpar8.
-                (None, None, None)
-            };
+                };
 
             // -- Load sm_120 fused gate+up+SiLU PTX (separate module from kpar) -
             // Reuses the same CUDA module as the sm_120 kpar if already loaded,
             // or loads a second module. Currently: separate module, same cc guard.
             let mut cu_sm120_fused_mod: Option<CUmodule> = None;
-            let cu_sm120_fused_silu: Option<CUfunction> = if !sm120_disabled && caps.cc() >= q4k_fused_silu_v4_ptx::MIN_CC {
+            let cu_sm120_fused_silu: Option<CUfunction> = if !sm120_disabled
+                && caps.cc() >= q4k_fused_silu_v4_ptx::MIN_CC
+            {
                 let ptx_cstr = CString::new(q4k_fused_silu_v4_ptx::PTX).unwrap_or_default();
                 let mut fused_mod = std::mem::MaybeUninit::uninit();
                 let rc = unsafe {
@@ -390,7 +415,11 @@ impl OxideQ4kGemv {
                     let entry = CString::new(q4k_fused_silu_v4_ptx::ENTRY).unwrap_or_default();
                     let mut fused_fn = std::mem::MaybeUninit::uninit();
                     let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(fused_fn.as_mut_ptr(), fused_mod, entry.as_ptr())
+                        cuda_core::sys::cuModuleGetFunction(
+                            fused_fn.as_mut_ptr(),
+                            fused_mod,
+                            entry.as_ptr(),
+                        )
                     };
                     if rc2 == CUDA_SUCCESS {
                         eprintln!(
@@ -419,7 +448,9 @@ impl OxideQ4kGemv {
             // crash with CUDA error 719 on Blackwell due to dynamic smem JIT incompatibility.
             // This hand-written sm_120 PTX uses static smem and works correctly on RTX 5090.
             let mut cu_sm120_batch_mod: Option<CUmodule> = None;
-            let cu_sm120_batch: Option<CUfunction> = if !sm120_disabled && caps.cc() >= q4k_batch_sm120_ptx::MIN_CC {
+            let cu_sm120_batch: Option<CUfunction> = if !sm120_disabled
+                && caps.cc() >= q4k_batch_sm120_ptx::MIN_CC
+            {
                 let ptx_cstr = CString::new(q4k_batch_sm120_ptx::PTX).unwrap_or_default();
                 let mut batch_mod = std::mem::MaybeUninit::uninit();
                 let rc = unsafe {
@@ -433,7 +464,11 @@ impl OxideQ4kGemv {
                     let entry = CString::new(q4k_batch_sm120_ptx::ENTRY).unwrap_or_default();
                     let mut batch_fn = std::mem::MaybeUninit::uninit();
                     let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(batch_fn.as_mut_ptr(), batch_mod, entry.as_ptr())
+                        cuda_core::sys::cuModuleGetFunction(
+                            batch_fn.as_mut_ptr(),
+                            batch_mod,
+                            entry.as_ptr(),
+                        )
                     };
                     if rc2 == CUDA_SUCCESS {
                         eprintln!(
@@ -459,7 +494,9 @@ impl OxideQ4kGemv {
 
             // -- Load sm_120 MMA batch GEMM PTX (INT8 tensor cores, m16n8k32) ---
             let mut cu_mma_batch_mod: Option<CUmodule> = None;
-            let cu_mma_batch: Option<CUfunction> = if !sm120_disabled && caps.cc() >= q4k_mma_batch_sm120_ptx::MIN_CC {
+            let cu_mma_batch: Option<CUfunction> = if !sm120_disabled
+                && caps.cc() >= q4k_mma_batch_sm120_ptx::MIN_CC
+            {
                 let ptx_cstr = CString::new(q4k_mma_batch_sm120_ptx::PTX).unwrap_or_default();
                 let mut mma_mod = std::mem::MaybeUninit::uninit();
                 let rc = unsafe {
@@ -473,7 +510,11 @@ impl OxideQ4kGemv {
                     let entry = CString::new(q4k_mma_batch_sm120_ptx::ENTRY).unwrap_or_default();
                     let mut mma_fn = std::mem::MaybeUninit::uninit();
                     let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(mma_fn.as_mut_ptr(), mma_mod, entry.as_ptr())
+                        cuda_core::sys::cuModuleGetFunction(
+                            mma_fn.as_mut_ptr(),
+                            mma_mod,
+                            entry.as_ptr(),
+                        )
                     };
                     if rc2 == CUDA_SUCCESS {
                         eprintln!(
@@ -552,7 +593,8 @@ impl OxideQ4kGemv {
                 };
                 if rc == CUDA_SUCCESS {
                     let m = unsafe { m.assume_init() };
-                    let entry = CString::new(q4k_mma128w_batch_sm120_ptx::ENTRY).unwrap_or_default();
+                    let entry =
+                        CString::new(q4k_mma128w_batch_sm120_ptx::ENTRY).unwrap_or_default();
                     let mut f = std::mem::MaybeUninit::uninit();
                     let rc2 = unsafe {
                         cuda_core::sys::cuModuleGetFunction(f.as_mut_ptr(), m, entry.as_ptr())
@@ -580,7 +622,6 @@ impl OxideQ4kGemv {
             } else {
                 None
             };
-
 
             // -- Load sm_120 MMQ-structured batch PTX (128 neurons x 32
             // tokens/block, full smem staging, f16 scale pre-extraction) --
@@ -652,7 +693,11 @@ impl OxideQ4kGemv {
                             CString::new(q4k_mmq_batch_sm120_ptx::ENTRY_REDUCE).unwrap_or_default();
                         let mut rf = std::mem::MaybeUninit::uninit();
                         let rc3 = unsafe {
-                            cuda_core::sys::cuModuleGetFunction(rf.as_mut_ptr(), m, reduce_entry.as_ptr())
+                            cuda_core::sys::cuModuleGetFunction(
+                                rf.as_mut_ptr(),
+                                m,
+                                reduce_entry.as_ptr(),
+                            )
                         };
                         let cu_mmq_reduce = if rc3 == CUDA_SUCCESS {
                             Some(unsafe { rf.assume_init() })
@@ -671,9 +716,7 @@ impl OxideQ4kGemv {
                         (None, None)
                     }
                 } else {
-                    eprintln!(
-                        "oxide-gemv-q4k: cuModuleLoadData(mmq_batch PTX) failed (rc={rc})"
-                    );
+                    eprintln!("oxide-gemv-q4k: cuModuleLoadData(mmq_batch PTX) failed (rc={rc})");
                     (None, None)
                 }
             } else {
@@ -688,54 +731,54 @@ impl OxideQ4kGemv {
             // Missing entries just disable the variants.
             let (cu_mmq_batch_j64, cu_mmq_batch_j128, cu_mmq_ffma_j128, cu_mmq_h2_j128) =
                 match cu_mmq_mod {
-                Some(m) => {
-                    let mut get = |entry: &str, smem: usize| -> Option<CUfunction> {
-                        let c = CString::new(entry).unwrap_or_default();
-                        let mut f = std::mem::MaybeUninit::uninit();
-                        let rc = unsafe {
-                            cuda_core::sys::cuModuleGetFunction(f.as_mut_ptr(), m, c.as_ptr())
-                        };
-                        if rc != CUDA_SUCCESS {
-                            return None;
-                        }
-                        let f = unsafe { f.assume_init() };
-                        let rc_attr = unsafe {
-                            cuda_core::sys::cuFuncSetAttribute(
+                    Some(m) => {
+                        let mut get = |entry: &str, smem: usize| -> Option<CUfunction> {
+                            let c = CString::new(entry).unwrap_or_default();
+                            let mut f = std::mem::MaybeUninit::uninit();
+                            let rc = unsafe {
+                                cuda_core::sys::cuModuleGetFunction(f.as_mut_ptr(), m, c.as_ptr())
+                            };
+                            if rc != CUDA_SUCCESS {
+                                return None;
+                            }
+                            let f = unsafe { f.assume_init() };
+                            let rc_attr = unsafe {
+                                cuda_core::sys::cuFuncSetAttribute(
                                 f,
                                 cuda_core::sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                 smem as i32,
                             )
-                        };
-                        if rc_attr != CUDA_SUCCESS {
-                            eprintln!(
-                                "oxide-gemv-q4k: cuFuncSetAttribute(smem {smem}) failed for \
+                            };
+                            if rc_attr != CUDA_SUCCESS {
+                                eprintln!(
+                                    "oxide-gemv-q4k: cuFuncSetAttribute(smem {smem}) failed for \
                                   {entry} (rc={rc_attr})"
-                            );
-                            return None;
-                        }
-                        Some(f)
-                    };
-                    (
-                        get(
-                            q4k_mmq_batch_sm120_ptx::ENTRY_J64,
-                            q4k_mmq_batch_sm120_ptx::dynamic_smem(64),
-                        ),
-                        get(
-                            q4k_mmq_batch_sm120_ptx::ENTRY_J128,
-                            q4k_mmq_batch_sm120_ptx::dynamic_smem(128),
-                        ),
-                        get(
-                            q4k_mmq_batch_sm120_ptx::ENTRY_FFMA_J128,
-                            q4k_mmq_batch_sm120_ptx::dynamic_smem(128),
-                        ),
-                        get(
-                            q4k_mmq_batch_sm120_ptx::ENTRY_H2_J128,
-                            q4k_mmq_batch_sm120_ptx::dynamic_smem(128),
-                        ),
-                    )
-                }
+                                );
+                                return None;
+                            }
+                            Some(f)
+                        };
+                        (
+                            get(
+                                q4k_mmq_batch_sm120_ptx::ENTRY_J64,
+                                q4k_mmq_batch_sm120_ptx::dynamic_smem(64),
+                            ),
+                            get(
+                                q4k_mmq_batch_sm120_ptx::ENTRY_J128,
+                                q4k_mmq_batch_sm120_ptx::dynamic_smem(128),
+                            ),
+                            get(
+                                q4k_mmq_batch_sm120_ptx::ENTRY_FFMA_J128,
+                                q4k_mmq_batch_sm120_ptx::dynamic_smem(128),
+                            ),
+                            get(
+                                q4k_mmq_batch_sm120_ptx::ENTRY_H2_J128,
+                                q4k_mmq_batch_sm120_ptx::dynamic_smem(128),
+                            ),
+                        )
+                    }
                     None => (None, None, None, None),
-            };
+                };
 
             // -- GLU-fused mmq variants (2026-11-30) live in the same module.
             let (cu_mmq_glu_j64, cu_mmq_glu_j128, cu_mmq_glu_reduce) = match cu_mmq_mod {
@@ -786,7 +829,9 @@ impl OxideQ4kGemv {
             // ceil(N_col_tiles/SM_COUNT) output column tiles sequentially.
             // Avoids wave fragmentation of the (N/8,1,1) mma_batch grid.
             let mut cu_streamk_mod: Option<CUmodule> = None;
-            let cu_streamk: Option<CUfunction> = if !sm120_disabled && caps.cc() >= q4k_streamk_batch_sm120_ptx::MIN_CC {
+            let cu_streamk: Option<CUfunction> = if !sm120_disabled
+                && caps.cc() >= q4k_streamk_batch_sm120_ptx::MIN_CC
+            {
                 let ptx_cstr = CString::new(q4k_streamk_batch_sm120_ptx::PTX).unwrap_or_default();
                 let mut sk_mod = std::mem::MaybeUninit::uninit();
                 let rc = unsafe {
@@ -797,10 +842,15 @@ impl OxideQ4kGemv {
                 };
                 if rc == CUDA_SUCCESS {
                     let sk_mod = unsafe { sk_mod.assume_init() };
-                    let entry = CString::new(q4k_streamk_batch_sm120_ptx::ENTRY).unwrap_or_default();
+                    let entry =
+                        CString::new(q4k_streamk_batch_sm120_ptx::ENTRY).unwrap_or_default();
                     let mut sk_fn = std::mem::MaybeUninit::uninit();
                     let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(sk_fn.as_mut_ptr(), sk_mod, entry.as_ptr())
+                        cuda_core::sys::cuModuleGetFunction(
+                            sk_fn.as_mut_ptr(),
+                            sk_mod,
+                            entry.as_ptr(),
+                        )
                     };
                     if rc2 == CUDA_SUCCESS {
                         eprintln!(
@@ -827,7 +877,9 @@ impl OxideQ4kGemv {
             // block for all m rows, per-row math bit-identical to the per-row
             // kernel. Used by the no-graph ragged batch decode path.
             let mut cu_kpar_batch_mod: Option<CUmodule> = None;
-            let cu_sm120_kpar_batch: Option<CUfunction> = if !sm120_disabled && caps.cc() >= q4k_gemv_v4_ptx::MIN_CC {
+            let cu_sm120_kpar_batch: Option<CUfunction> = if !sm120_disabled
+                && caps.cc() >= q4k_gemv_v4_ptx::MIN_CC
+            {
                 let ptx_cstr = CString::new(q4k_gemv_v4_ptx::PTX_BATCH).unwrap_or_default();
                 let mut kb_mod = std::mem::MaybeUninit::uninit();
                 let rc = unsafe {
@@ -841,7 +893,11 @@ impl OxideQ4kGemv {
                     let entry = CString::new(q4k_gemv_v4_ptx::ENTRY_BATCH).unwrap_or_default();
                     let mut kb_fn = std::mem::MaybeUninit::uninit();
                     let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(kb_fn.as_mut_ptr(), kb_mod, entry.as_ptr())
+                        cuda_core::sys::cuModuleGetFunction(
+                            kb_fn.as_mut_ptr(),
+                            kb_mod,
+                            entry.as_ptr(),
+                        )
                     };
                     if rc2 == CUDA_SUCCESS {
                         eprintln!(
@@ -852,7 +908,9 @@ impl OxideQ4kGemv {
                         Some(unsafe { kb_fn.assume_init() })
                     } else {
                         let _ = unsafe { cuda_core::sys::cuModuleUnload(kb_mod) };
-                        eprintln!("oxide-gemv-q4k: cuModuleGetFunction(kpar8_batch) failed (rc={rc2})");
+                        eprintln!(
+                            "oxide-gemv-q4k: cuModuleGetFunction(kpar8_batch) failed (rc={rc2})"
+                        );
                         None
                     }
                 } else {
@@ -867,7 +925,9 @@ impl OxideQ4kGemv {
             // per-row numerics, rows spread across CTAs -- the m-loop
             // kernel is compute-bound at small m (EAGLE verify, 2026-11-27).
             let mut cu_kpar_batch_rp_mod: Option<CUmodule> = None;
-            let cu_sm120_kpar_batch_rp: Option<CUfunction> = if !sm120_disabled && caps.cc() >= q4k_gemv_v4_ptx::MIN_CC {
+            let cu_sm120_kpar_batch_rp: Option<CUfunction> = if !sm120_disabled
+                && caps.cc() >= q4k_gemv_v4_ptx::MIN_CC
+            {
                 let ptx_cstr = CString::new(q4k_gemv_v4_ptx::PTX_BATCH_RP).unwrap_or_default();
                 let mut kb_mod = std::mem::MaybeUninit::uninit();
                 let rc = unsafe {
@@ -881,18 +941,26 @@ impl OxideQ4kGemv {
                     let entry = CString::new(q4k_gemv_v4_ptx::ENTRY_BATCH_RP).unwrap_or_default();
                     let mut kb_fn = std::mem::MaybeUninit::uninit();
                     let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(kb_fn.as_mut_ptr(), kb_mod, entry.as_ptr())
+                        cuda_core::sys::cuModuleGetFunction(
+                            kb_fn.as_mut_ptr(),
+                            kb_mod,
+                            entry.as_ptr(),
+                        )
                     };
                     if rc2 == CUDA_SUCCESS {
                         cu_kpar_batch_rp_mod = Some(kb_mod);
                         Some(unsafe { kb_fn.assume_init() })
                     } else {
                         let _ = unsafe { cuda_core::sys::cuModuleUnload(kb_mod) };
-                        eprintln!("oxide-gemv-q4k: cuModuleGetFunction(kpar8_batch_rp) failed (rc={rc2})");
+                        eprintln!(
+                            "oxide-gemv-q4k: cuModuleGetFunction(kpar8_batch_rp) failed (rc={rc2})"
+                        );
                         None
                     }
                 } else {
-                    eprintln!("oxide-gemv-q4k: cuModuleLoadData(kpar8_batch_rp PTX) failed (rc={rc})");
+                    eprintln!(
+                        "oxide-gemv-q4k: cuModuleLoadData(kpar8_batch_rp PTX) failed (rc={rc})"
+                    );
                     None
                 }
             } else {
@@ -902,7 +970,9 @@ impl OxideQ4kGemv {
             // Grouped MoE variant (grid (n_slots, n), expert id read from
             // a device i32 tensor): the MLA decode MoE wall.
             let mut cu_kpar_moe_mod: Option<CUmodule> = None;
-            let cu_kpar_moe: Option<CUfunction> = if !sm120_disabled && caps.cc() >= q4k_gemv_v4_ptx::MIN_CC {
+            let cu_kpar_moe: Option<CUfunction> = if !sm120_disabled
+                && caps.cc() >= q4k_gemv_v4_ptx::MIN_CC
+            {
                 let ptx_cstr = CString::new(q4k_gemv_v4_ptx::PTX_MOE).unwrap_or_default();
                 let mut kb_mod = std::mem::MaybeUninit::uninit();
                 let rc = unsafe {
@@ -916,14 +986,20 @@ impl OxideQ4kGemv {
                     let entry = CString::new(q4k_gemv_v4_ptx::ENTRY_MOE).unwrap_or_default();
                     let mut kb_fn = std::mem::MaybeUninit::uninit();
                     let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(kb_fn.as_mut_ptr(), kb_mod, entry.as_ptr())
+                        cuda_core::sys::cuModuleGetFunction(
+                            kb_fn.as_mut_ptr(),
+                            kb_mod,
+                            entry.as_ptr(),
+                        )
                     };
                     if rc2 == CUDA_SUCCESS {
                         cu_kpar_moe_mod = Some(kb_mod);
                         Some(unsafe { kb_fn.assume_init() })
                     } else {
                         let _ = unsafe { cuda_core::sys::cuModuleUnload(kb_mod) };
-                        eprintln!("oxide-gemv-q4k: cuModuleGetFunction(kpar8_moe) failed (rc={rc2})");
+                        eprintln!(
+                            "oxide-gemv-q4k: cuModuleGetFunction(kpar8_moe) failed (rc={rc2})"
+                        );
                         None
                     }
                 } else {
@@ -939,19 +1015,32 @@ impl OxideQ4kGemv {
             // so the dual-block unroll wins over single-block kpar8 on sm_120.)
             let mut kpar_variants: Vec<KernelVariant> = Vec::new();
             if let Some(f) = cu_q8_dp4a_kpar8 {
-                kpar_variants.push(KernelVariant { cu_fn: f, min_cc: 800, name: "q4k_gemv_dp4a_kpar8" });
+                kpar_variants.push(KernelVariant {
+                    cu_fn: f,
+                    min_cc: 800,
+                    name: "q4k_gemv_dp4a_kpar8",
+                });
             }
             if let Some(f) = cu_sm120_dp4a_kpar8 {
-                kpar_variants.push(KernelVariant { cu_fn: f, min_cc: 1200, name: "q4k_gemv_sm120_dp4a_kpar8" });
+                kpar_variants.push(KernelVariant {
+                    cu_fn: f,
+                    min_cc: 1200,
+                    name: "q4k_gemv_sm120_dp4a_kpar8",
+                });
             }
             // TEMPURA_NO_DUAL_BLOCK=1 selects single-block kpar8 (A/B testing
             // and numerical cross-check: both kernels are bitwise-equal by
             // construction, so logits checksums must match exactly).
-            let dual_block_disabled =
-                std::env::var("TEMPURA_NO_DUAL_BLOCK").map(|v| v == "1").unwrap_or(false);
+            let dual_block_disabled = std::env::var("TEMPURA_NO_DUAL_BLOCK")
+                .map(|v| v == "1")
+                .unwrap_or(false);
             if let Some(f) = cu_sm120_dp4a_kpar8_dual_block {
                 if !dual_block_disabled {
-                    kpar_variants.push(KernelVariant { cu_fn: f, min_cc: 1200, name: "q4k_gemv_sm120_dp4a_kpar8_dual_block" });
+                    kpar_variants.push(KernelVariant {
+                        cu_fn: f,
+                        min_cc: 1200,
+                        name: "q4k_gemv_sm120_dp4a_kpar8_dual_block",
+                    });
                 }
             }
             let kpar_dispatch = KernelVariant::select_best(&kpar_variants, &caps).cloned();
@@ -961,7 +1050,10 @@ impl OxideQ4kGemv {
             // K/V dispatch (submit_sm120_kpar_kv_into_slot via dispatch_kv_on_stream)
             // and the sm120 fused-silu path all read native format directly.
             // Non-sm120 dispatch (dp4a_kpar8) requires the repacked 42-u32 format.
-            let uses_sm120 = kpar_dispatch.as_ref().map(|v| v.min_cc >= 1200).unwrap_or(false);
+            let uses_sm120 = kpar_dispatch
+                .as_ref()
+                .map(|v| v.min_cc >= 1200)
+                .unwrap_or(false);
 
             eprintln!(
                 "oxide-gemv-q4k: loaded (oxide PTX {} bytes, entry={}, q8={}, q8_dp4a_kpar4={}, q8_dp4a={}, q8_dp4a_raw={}, q8_dp4a_kpar8={}, sm120_dp4a_kpar8={}, kpar_dispatch={}, fused_silu={}, sm120_fused_silu={}, batch={}, sm120_batch={}, mma_batch={}, mma128_batch={}, mma128w_batch={}, mmq_batch={}, streamk={}, kpar8_batch={}, sm_count={})",
@@ -992,13 +1084,65 @@ impl OxideQ4kGemv {
             // Q8_1 scratch) when uses_raw_gguf=true, so K/V weights can also be native.
             let uses_raw_gguf = uses_sm120;
             Some(Self {
-                cu_module, cu_function, cu_q8_quantize, cu_q8_gemv, cu_q8_dp4a_kpar4, cu_q8_dp4a, cu_q8_dp4a_raw, cu_q8_dp4a_kpar8, cu_batch_gemv, cu_colocated, cu_smem, cu_fused_silu, cu_sm120_module, cu_sm120_dp4a_kpar8, cu_sm120_fused_module: cu_sm120_fused_mod, cu_sm120_fused_silu, cu_sm120_batch_module: cu_sm120_batch_mod, cu_sm120_batch, cu_mma_batch_module: cu_mma_batch_mod, cu_mma_batch, cu_mma128_batch_module: cu_mma128_mod, cu_mma128_batch, cu_mma128w_batch_module: cu_mma128w_mod, cu_mma128w_batch, cu_mmq_batch_module: cu_mmq_mod, cu_mmq_batch, cu_mmq_reduce, cu_mmq_batch_j64, cu_mmq_batch_j128, cu_mmq_ffma_j128, cu_mmq_h2_j128, cu_mmq_glu_j64, cu_mmq_glu_j128, cu_mmq_glu_reduce, mmq_epilogue: if epilogue_sel == "ffma" { 1 } else if epilogue_sel == "h2" { 2 } else { 0 }, cu_streamk_module: cu_streamk_mod, cu_streamk, cu_sm120_kpar_batch_module: cu_kpar_batch_mod, cu_sm120_kpar_batch, cu_sm120_kpar_batch_rp_module: cu_kpar_batch_rp_mod, cu_sm120_kpar_batch_rp, cu_kpar_moe_module: cu_kpar_moe_mod, cu_kpar_moe, sm_count: caps.sm_count, kpar_dispatch, uses_raw_gguf, stream,
-                q8_qs_scratch:      std::cell::RefCell::new(None),
-                q8_ds_scratch:      std::cell::RefCell::new(None),
-                q8_out_scratch:     std::cell::RefCell::new(None),
+                cu_module,
+                cu_function,
+                cu_q8_quantize,
+                cu_q8_gemv,
+                cu_q8_dp4a_kpar4,
+                cu_q8_dp4a,
+                cu_q8_dp4a_raw,
+                cu_q8_dp4a_kpar8,
+                cu_batch_gemv,
+                cu_colocated,
+                cu_smem,
+                cu_fused_silu,
+                cu_sm120_module,
+                cu_sm120_dp4a_kpar8,
+                cu_sm120_fused_module: cu_sm120_fused_mod,
+                cu_sm120_fused_silu,
+                cu_sm120_batch_module: cu_sm120_batch_mod,
+                cu_sm120_batch,
+                cu_mma_batch_module: cu_mma_batch_mod,
+                cu_mma_batch,
+                cu_mma128_batch_module: cu_mma128_mod,
+                cu_mma128_batch,
+                cu_mma128w_batch_module: cu_mma128w_mod,
+                cu_mma128w_batch,
+                cu_mmq_batch_module: cu_mmq_mod,
+                cu_mmq_batch,
+                cu_mmq_reduce,
+                cu_mmq_batch_j64,
+                cu_mmq_batch_j128,
+                cu_mmq_ffma_j128,
+                cu_mmq_h2_j128,
+                cu_mmq_glu_j64,
+                cu_mmq_glu_j128,
+                cu_mmq_glu_reduce,
+                mmq_epilogue: if epilogue_sel == "ffma" {
+                    1
+                } else if epilogue_sel == "h2" {
+                    2
+                } else {
+                    0
+                },
+                cu_streamk_module: cu_streamk_mod,
+                cu_streamk,
+                cu_sm120_kpar_batch_module: cu_kpar_batch_mod,
+                cu_sm120_kpar_batch,
+                cu_sm120_kpar_batch_rp_module: cu_kpar_batch_rp_mod,
+                cu_sm120_kpar_batch_rp,
+                cu_kpar_moe_module: cu_kpar_moe_mod,
+                cu_kpar_moe,
+                sm_count: caps.sm_count,
+                kpar_dispatch,
+                uses_raw_gguf,
+                stream,
+                q8_qs_scratch: std::cell::RefCell::new(None),
+                q8_ds_scratch: std::cell::RefCell::new(None),
+                q8_out_scratch: std::cell::RefCell::new(None),
                 fused_silu_scratch: std::cell::RefCell::new(None),
-                kv_q8_qs_scratch:   std::cell::RefCell::new(None),
-                kv_q8_ds_scratch:   std::cell::RefCell::new(None),
+                kv_q8_qs_scratch: std::cell::RefCell::new(None),
+                kv_q8_ds_scratch: std::cell::RefCell::new(None),
             })
         }
     }
@@ -1037,8 +1181,8 @@ impl OxideQ4kGemv {
     /// L2-cache reuse: M blocks for the same n_out share the weight data.
     pub fn forward_batch_d2d(
         &self,
-        x: &Arc<Tensor<f32>>,        // [m, k] activations (flat m*k elements)
-        packed: &Arc<Tensor<u32>>,    // [n, k_blocks, 42] packed Q4K weights
+        x: &Arc<Tensor<f32>>,      // [m, k] activations (flat m*k elements)
+        packed: &Arc<Tensor<u32>>, // [n, k_blocks, 42] packed Q4K weights
         m: usize,
         n: usize,
         k_blocks: usize,
@@ -1063,20 +1207,19 @@ impl OxideQ4kGemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params: [*mut c_void; 9] = [
-            &out_ptr     as *const _ as *mut c_void,
-            &out_len     as *const _ as *mut c_void,
-            &x_ptr       as *const _ as *mut c_void,  // *const f32 raw pointer
-            &packed_ptr  as *const _ as *mut c_void,
-            &packed_len  as *const _ as *mut c_void,
-            &m_u32       as *const _ as *mut c_void,
-            &n_u32       as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void, // *const f32 raw pointer
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
-            std::ptr::null_mut(),  // sentinel (no extra param)
+            std::ptr::null_mut(), // sentinel (no extra param)
         ];
         // Trim to 8 params (drop the sentinel).
         let mut params8: [*mut c_void; 8] = [
-            params[0], params[1], params[2], params[3],
-            params[4], params[5], params[6], params[7],
+            params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7],
         ];
 
         let cu_stream = self.stream.cu_stream();
@@ -1089,10 +1232,12 @@ impl OxideQ4kGemv {
                 cu_stream,
                 &mut params8,
             )
-        }.map_err(|e| KernelError::InvalidConfig(format!("batch q4k gemv: {e}")))?;
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("batch q4k gemv: {e}")))?;
 
         unsafe {
-            self.stream.synchronize()
+            self.stream
+                .synchronize()
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         }
         Ok(Arc::new(out))
@@ -1105,22 +1250,26 @@ impl OxideQ4kGemv {
     /// smem = M * WARPS_PER_BLOCK * 4 bytes
     pub fn forward_colocated_d2d(
         &self,
-        x: &Arc<Tensor<f32>>,        // [m, k] activations
-        packed: &Arc<Tensor<u32>>,    // [n, k_blocks, 42]
+        x: &Arc<Tensor<f32>>,      // [m, k] activations
+        packed: &Arc<Tensor<u32>>, // [n, k_blocks, 42]
         m: usize,
         n: usize,
         k_blocks: usize,
     ) -> Result<Arc<Tensor<f32>>> {
         let func = match &self.cu_colocated {
             Some(f) => *f,
-            None => return Err(KernelError::InvalidConfig("colocated GEMM not compiled".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "colocated GEMM not compiled".into(),
+                ))
+            }
         };
         // Max block size check: WARPS_PER_BLOCK * 32 * m <= 1024
         let block_x = (WARPS_PER_BLOCK * 32) as usize * m;
         if block_x > 1024 {
-            return Err(KernelError::InvalidConfig(
-                format!("colocated GEMM: block_dim_x={block_x} > 1024 for m={m}")
-            ));
+            return Err(KernelError::InvalidConfig(format!(
+                "colocated GEMM: block_dim_x={block_x} > 1024 for m={m}"
+            )));
         }
 
         let out = api::zeros::<f32>(&[m * n])
@@ -1137,13 +1286,13 @@ impl OxideQ4kGemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params8: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &m_u32        as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
@@ -1159,23 +1308,27 @@ impl OxideQ4kGemv {
                 cu_stream,
                 &mut params8,
             )
-        }.map_err(|e| KernelError::InvalidConfig(format!("colocated q4k gemm: {e}")))?;
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("colocated q4k gemm: {e}")))?;
 
         unsafe {
-            self.stream.synchronize()
+            self.stream
+                .synchronize()
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         }
         Ok(Arc::new(out))
     }
 
-    pub fn has_smem_gemm(&self) -> bool { self.cu_smem.is_some() }
+    pub fn has_smem_gemm(&self) -> bool {
+        self.cu_smem.is_some()
+    }
 
     /// Smem-tiled GEMM: row-0 warps load 42 u32s of weight data into smem, all M rows
     /// then compute FMAs from smem -- eliminating (M-1)/M of weight DRAM traffic.
     pub fn forward_smem_d2d(
         &self,
-        x: &Arc<Tensor<f32>>,        // [m, k] activations
-        packed: &Arc<Tensor<u32>>,    // [n, k_blocks, 42]
+        x: &Arc<Tensor<f32>>,      // [m, k] activations
+        packed: &Arc<Tensor<u32>>, // [n, k_blocks, 42]
         m: usize,
         n: usize,
         k_blocks: usize,
@@ -1186,9 +1339,9 @@ impl OxideQ4kGemv {
         };
         let block_x = (WARPS_PER_BLOCK * 32) as usize * m;
         if block_x > 1024 {
-            return Err(KernelError::InvalidConfig(
-                format!("smem GEMM: block_dim_x={block_x} > 1024 for m={m}")
-            ));
+            return Err(KernelError::InvalidConfig(format!(
+                "smem GEMM: block_dim_x={block_x} > 1024 for m={m}"
+            )));
         }
 
         let out = api::zeros::<f32>(&[m * n])
@@ -1205,13 +1358,13 @@ impl OxideQ4kGemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params8: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &m_u32        as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
@@ -1228,10 +1381,12 @@ impl OxideQ4kGemv {
                 cu_stream,
                 &mut params8,
             )
-        }.map_err(|e| KernelError::InvalidConfig(format!("smem q4k gemm: {e}")))?;
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("smem q4k gemm: {e}")))?;
 
         unsafe {
-            self.stream.synchronize()
+            self.stream
+                .synchronize()
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         }
         Ok(Arc::new(out))
@@ -1271,11 +1426,19 @@ impl OxideQ4kGemv {
     ) -> Result<Arc<Tensor<f32>>> {
         let kpar_fn = match &self.kpar_dispatch {
             Some(v) if v.min_cc >= 1200 => v.cu_fn,
-            _ => return Err(KernelError::InvalidConfig("sm120_dp4a_kpar8 not available for KV dispatch".into())),
+            _ => {
+                return Err(KernelError::InvalidConfig(
+                    "sm120_dp4a_kpar8 not available for KV dispatch".into(),
+                ))
+            }
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -1284,15 +1447,19 @@ impl OxideQ4kGemv {
         // Use KV-specific activation scratch (separate from main-stream Q8 scratch).
         let x_qs = match &*self.kv_q8_qs_scratch.borrow() {
             Some(t) if t.size() >= k / 4 => t.clone(),
-            _ => return Err(KernelError::InvalidConfig(
-                "kv_q8_qs_scratch not pre-allocated or too small".into(),
-            )),
+            _ => {
+                return Err(KernelError::InvalidConfig(
+                    "kv_q8_qs_scratch not pre-allocated or too small".into(),
+                ))
+            }
         };
         let x_ds = match &*self.kv_q8_ds_scratch.borrow() {
             Some(t) if t.size() >= k_q8_blocks => t.clone(),
-            _ => return Err(KernelError::InvalidConfig(
-                "kv_q8_ds_scratch not pre-allocated or too small".into(),
-            )),
+            _ => {
+                return Err(KernelError::InvalidConfig(
+                    "kv_q8_ds_scratch not pre-allocated or too small".into(),
+                ))
+            }
         };
 
         // -- quantize_q8_1 on cu_kv_stream --------------------------------------
@@ -1301,21 +1468,30 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k / 4) as u64;
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k as u32;
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
-            launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_kv_stream, &mut params)
-                .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 (kv stream v4): {e}")))?;
+            launch_kernel(
+                q8_quant_fn,
+                (grid_x, 1, 1),
+                (BLOCK_DIM, 1, 1),
+                0,
+                cu_kv_stream,
+                &mut params,
+            )
+            .map_err(|e| {
+                KernelError::InvalidConfig(format!("quantize_q8_1 (kv stream v4): {e}"))
+            })?;
         }
 
         // -- sm120_dp4a_kpar8 on cu_kv_stream, writing into `out` ----------------------
@@ -1324,18 +1500,25 @@ impl OxideQ4kGemv {
             let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ou_ptr: u64 = out.device_pointer().cu_deviceptr();
-            let n_u32:  u32 = n as u32;
+            let n_u32: u32 = n as u32;
             let kb_u32: u32 = k_blocks as u32;
             let mut params: [*mut c_void; 6] = [
                 &wt_ptr as *const _ as *mut c_void,
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
             ];
-            launch_kernel(kpar_fn, (n as u32, 1, 1), (BLOCK_DIM_KPAR, 1, 1), 128, cu_kv_stream, &mut params)
-                .map_err(|e| KernelError::InvalidConfig(format!("sm120_dp4a_kpar8 KV slot: {e}")))?;
+            launch_kernel(
+                kpar_fn,
+                (n as u32, 1, 1),
+                (BLOCK_DIM_KPAR, 1, 1),
+                128,
+                cu_kv_stream,
+                &mut params,
+            )
+            .map_err(|e| KernelError::InvalidConfig(format!("sm120_dp4a_kpar8 KV slot: {e}")))?;
         }
 
         Ok(Arc::new(out))
@@ -1382,13 +1565,13 @@ impl OxideQ4kGemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
@@ -1403,7 +1586,9 @@ impl OxideQ4kGemv {
                 &mut params,
             )
         }
-        .map_err(|e| KernelError::InvalidConfig(format!("oxide q4k_gemv_decode_v2 (kv stream): {e}")))?;
+        .map_err(|e| {
+            KernelError::InvalidConfig(format!("oxide q4k_gemv_decode_v2 (kv stream): {e}"))
+        })?;
         Ok(())
     }
 
@@ -1428,13 +1613,13 @@ impl OxideQ4kGemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
@@ -1448,7 +1633,7 @@ impl OxideQ4kGemv {
                 self.cu_function,
                 (grid_x, 1, 1),
                 (BLOCK_DIM, 1, 1),
-                32 * 4,  // 128 bytes: 32 smem f32 slots needed on Blackwell (all warp-0 lanes read smem[lane])
+                32 * 4, // 128 bytes: 32 smem f32 slots needed on Blackwell (all warp-0 lanes read smem[lane])
                 cu_stream,
                 &mut params,
             )
@@ -1483,11 +1668,19 @@ impl OxideQ4kGemv {
     ) -> Result<Arc<Tensor<f32>>> {
         let kpar_fn = match &self.kpar_dispatch {
             Some(v) if v.min_cc >= 1200 => v.cu_fn,
-            _ => return Err(KernelError::InvalidConfig("sm120_dp4a_kpar8 not available".into())),
+            _ => {
+                return Err(KernelError::InvalidConfig(
+                    "sm120_dp4a_kpar8 not available".into(),
+                ))
+            }
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -1495,15 +1688,19 @@ impl OxideQ4kGemv {
 
         let x_qs = match &*self.q8_qs_scratch.borrow() {
             Some(t) if t.size() >= k / 4 => t.clone(),
-            _ => return Err(KernelError::InvalidConfig(
-                "q8_qs_scratch not pre-allocated or too small".into(),
-            )),
+            _ => {
+                return Err(KernelError::InvalidConfig(
+                    "q8_qs_scratch not pre-allocated or too small".into(),
+                ))
+            }
         };
         let x_ds = match &*self.q8_ds_scratch.borrow() {
             Some(t) if t.size() >= k_q8_blocks => t.clone(),
-            _ => return Err(KernelError::InvalidConfig(
-                "q8_ds_scratch not pre-allocated or too small".into(),
-            )),
+            _ => {
+                return Err(KernelError::InvalidConfig(
+                    "q8_ds_scratch not pre-allocated or too small".into(),
+                ))
+            }
         };
 
         let cu_stream = self.stream.cu_stream();
@@ -1514,21 +1711,28 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k / 4) as u64;
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k as u32;
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
-            launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-                .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 (slot): {e}")))?;
+            launch_kernel(
+                q8_quant_fn,
+                (grid_x, 1, 1),
+                (BLOCK_DIM, 1, 1),
+                0,
+                cu_stream,
+                &mut params,
+            )
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 (slot): {e}")))?;
         }
 
         // -- sm120_dp4a_kpar8 writing into the slot tensor ------------------------
@@ -1537,18 +1741,25 @@ impl OxideQ4kGemv {
             let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ou_ptr: u64 = out.device_pointer().cu_deviceptr();
-            let n_u32:  u32 = n as u32;
+            let n_u32: u32 = n as u32;
             let kb_u32: u32 = k_blocks as u32;
             let mut params: [*mut c_void; 6] = [
                 &wt_ptr as *const _ as *mut c_void,
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
             ];
-            launch_kernel(kpar_fn, (n as u32, 1, 1), (BLOCK_DIM_KPAR, 1, 1), 128, cu_stream, &mut params)
-                .map_err(|e| KernelError::InvalidConfig(format!("sm120_dp4a_kpar8 slot: {e}")))?;
+            launch_kernel(
+                kpar_fn,
+                (n as u32, 1, 1),
+                (BLOCK_DIM_KPAR, 1, 1),
+                128,
+                cu_stream,
+                &mut params,
+            )
+            .map_err(|e| KernelError::InvalidConfig(format!("sm120_dp4a_kpar8 slot: {e}")))?;
         }
 
         Ok(out.clone())
@@ -1575,7 +1786,11 @@ impl OxideQ4kGemv {
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -1583,15 +1798,19 @@ impl OxideQ4kGemv {
 
         let x_qs = match &*self.q8_qs_scratch.borrow() {
             Some(t) if t.size() >= k / 4 => t.clone(),
-            _ => return Err(KernelError::InvalidConfig(
-                "q8_qs_scratch not pre-allocated or too small".into(),
-            )),
+            _ => {
+                return Err(KernelError::InvalidConfig(
+                    "q8_qs_scratch not pre-allocated or too small".into(),
+                ))
+            }
         };
         let x_ds = match &*self.q8_ds_scratch.borrow() {
             Some(t) if t.size() >= k_q8_blocks => t.clone(),
-            _ => return Err(KernelError::InvalidConfig(
-                "q8_ds_scratch not pre-allocated or too small".into(),
-            )),
+            _ => {
+                return Err(KernelError::InvalidConfig(
+                    "q8_ds_scratch not pre-allocated or too small".into(),
+                ))
+            }
         };
 
         let cu_stream = self.stream.cu_stream();
@@ -1602,49 +1821,63 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k / 4) as u64;
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k as u32;
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
-            launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-                .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 (dp4a slot): {e}")))?;
+            launch_kernel(
+                q8_quant_fn,
+                (grid_x, 1, 1),
+                (BLOCK_DIM, 1, 1),
+                0,
+                cu_stream,
+                &mut params,
+            )
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 (dp4a slot): {e}")))?;
         }
 
         // dp4a_kpar8 into the slot tensor
         {
             let out_ptr: u64 = out.device_pointer().cu_deviceptr();
             let out_len: u64 = n as u64;
-            let qs_ptr:  u64 = x_qs.device_pointer().cu_deviceptr();
-            let qs_len:  u64 = (k / 4) as u64;
-            let ds_ptr:  u64 = x_ds.device_pointer().cu_deviceptr();
-            let ds_len:  u64 = k_q8_blocks as u64;
-            let pk_ptr:  u64 = packed.device_pointer().cu_deviceptr();
-            let pk_len:  u64 = packed.size() as u64;
-            let n_u32:   u32 = n as u32;
-            let kb_u32:  u32 = k_blocks as u32;
+            let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+            let qs_len: u64 = (k / 4) as u64;
+            let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+            let ds_len: u64 = k_q8_blocks as u64;
+            let pk_ptr: u64 = packed.device_pointer().cu_deviceptr();
+            let pk_len: u64 = packed.size() as u64;
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
             let mut params: [*mut c_void; 10] = [
                 &out_ptr as *const _ as *mut c_void,
                 &out_len as *const _ as *mut c_void,
-                &qs_ptr  as *const _ as *mut c_void,
-                &qs_len  as *const _ as *mut c_void,
-                &ds_ptr  as *const _ as *mut c_void,
-                &ds_len  as *const _ as *mut c_void,
-                &pk_ptr  as *const _ as *mut c_void,
-                &pk_len  as *const _ as *mut c_void,
-                &n_u32   as *const _ as *mut c_void,
-                &kb_u32  as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &qs_len as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &ds_len as *const _ as *mut c_void,
+                &pk_ptr as *const _ as *mut c_void,
+                &pk_len as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
+                &kb_u32 as *const _ as *mut c_void,
             ];
-            launch_kernel(kpar_fn, (n as u32, 1, 1), (BLOCK_DIM_KPAR, 1, 1), 128, cu_stream, &mut params)
-                .map_err(|e| KernelError::InvalidConfig(format!("dp4a_kpar8 slot: {e}")))?;
+            launch_kernel(
+                kpar_fn,
+                (n as u32, 1, 1),
+                (BLOCK_DIM_KPAR, 1, 1),
+                128,
+                cu_stream,
+                &mut params,
+            )
+            .map_err(|e| KernelError::InvalidConfig(format!("dp4a_kpar8 slot: {e}")))?;
         }
 
         Ok(out.clone())
@@ -1656,7 +1889,9 @@ impl OxideQ4kGemv {
     /// a capturing stream are not permitted (CUDA error 900).  The buffers are
     /// sized for the largest K and N seen across all Q4K projections in the model.
     pub fn pre_allocate_q8_scratch(&self, max_k: usize, max_n: usize) -> Result<()> {
-        if self.cu_q8_quantize.is_none() { return Ok(()); }
+        if self.cu_q8_quantize.is_none() {
+            return Ok(());
+        }
         let k_q8_blocks = max_k.div_ceil(32);
         *self.q8_qs_scratch.borrow_mut() = Some(Arc::new(
             api::zeros::<u32>(&[max_k / 4])
@@ -1725,13 +1960,19 @@ impl OxideQ4kGemv {
     /// Returns true when the Q8_1 quantize + integer GEMV path is compiled into the PTX.
     pub fn has_q8_path(&self) -> bool {
         self.cu_q8_quantize.is_some()
-            && (self.cu_q8_dp4a.is_some() || self.cu_q8_dp4a_kpar4.is_some() || self.cu_q8_gemv.is_some())
+            && (self.cu_q8_dp4a.is_some()
+                || self.cu_q8_dp4a_kpar4.is_some()
+                || self.cu_q8_gemv.is_some())
     }
 
     /// Returns true when the sm_120 kpar kernel is loaded and selected.
     pub fn has_sm120_kpar(&self) -> bool {
         self.cu_sm120_dp4a_kpar8.is_some()
-            && self.kpar_dispatch.as_ref().map(|v| v.min_cc >= 1200).unwrap_or(false)
+            && self
+                .kpar_dispatch
+                .as_ref()
+                .map(|v| v.min_cc >= 1200)
+                .unwrap_or(false)
     }
 
     /// Returns true when the sm_120 batch GEMV kernel is loaded (static smem, Blackwell-safe).
@@ -1824,8 +2065,8 @@ impl OxideQ4kGemv {
     /// `x` must be a flat [m * k] f32 tensor (row-major, k = k_blocks * 256).
     pub fn forward_sm120_batch_d2d(
         &self,
-        x: &Arc<Tensor<f32>>,         // [m * k] row-major activations
-        packed: &Arc<Tensor<u32>>,     // [n * k_blocks * 36] native GGUF Q4K weights
+        x: &Arc<Tensor<f32>>,      // [m * k] row-major activations
+        packed: &Arc<Tensor<u32>>, // [n * k_blocks * 36] native GGUF Q4K weights
         m: usize,
         n: usize,
         k_blocks: usize,
@@ -1853,7 +2094,11 @@ impl OxideQ4kGemv {
         }
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -1885,22 +2130,30 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k_total / 4) as u64;
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks_total as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k_total as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k_total as u32;
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 batch: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 batch: {e}")))?;
         }
 
         // Launch sm120 batch kernel v2: grid=(n, 1, 1) -- one block per output
@@ -1910,17 +2163,17 @@ impl OxideQ4kGemv {
             let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ou_ptr: u64 = out.device_pointer().cu_deviceptr();
-            let n_u32:  u32 = n as u32;
+            let n_u32: u32 = n as u32;
             let kb_u32: u32 = k_blocks as u32;
-            let m_u32:  u32 = m as u32;
+            let m_u32: u32 = m as u32;
             let mut params: [*mut c_void; 7] = [
                 &wt_ptr as *const _ as *mut c_void,
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
             ];
             unsafe {
                 launch_kernel(
@@ -1931,11 +2184,13 @@ impl OxideQ4kGemv {
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("sm120_batch q4k gemv: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("sm120_batch q4k gemv: {e}")))?;
         }
 
         unsafe {
-            self.stream.synchronize()
+            self.stream
+                .synchronize()
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
         }
         Ok(out)
@@ -1955,14 +2210,14 @@ impl OxideQ4kGemv {
     /// `out`    -- pre-allocated `[m * n]` f32 output tensor (written in-place).
     pub fn forward_sm120_batch_d2d_into(
         &self,
-        x:       &Arc<Tensor<f32>>,
-        packed:  &Arc<Tensor<u32>>,
-        m:       usize,
-        n:       usize,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        m: usize,
+        n: usize,
         k_blocks: usize,
-        x_qs:    &Arc<Tensor<u32>>,
-        x_ds:    &Arc<Tensor<u32>>,
-        out:     &Arc<Tensor<f32>>,
+        x_qs: &Arc<Tensor<u32>>,
+        x_ds: &Arc<Tensor<u32>>,
+        out: &Arc<Tensor<f32>>,
     ) -> Result<()> {
         let batch_fn = match self.cu_sm120_batch {
             Some(f) => f,
@@ -1978,7 +2233,11 @@ impl OxideQ4kGemv {
         }
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -1993,22 +2252,30 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k_total / 4) as u64;
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks_total as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k_total as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k_total as u32;
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 batch _into: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 batch _into: {e}")))?;
         }
 
         // Launch sm120 batch kernel v2: grid=(n, 1, 1) -- one block per output
@@ -2018,17 +2285,17 @@ impl OxideQ4kGemv {
             let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ou_ptr: u64 = out.device_pointer().cu_deviceptr();
-            let n_u32:  u32 = n as u32;
+            let n_u32: u32 = n as u32;
             let kb_u32: u32 = k_blocks as u32;
-            let m_u32:  u32 = m as u32;
+            let m_u32: u32 = m as u32;
             let mut params: [*mut c_void; 7] = [
                 &wt_ptr as *const _ as *mut c_void,
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
             ];
             unsafe {
                 launch_kernel(
@@ -2039,7 +2306,8 @@ impl OxideQ4kGemv {
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("sm120_batch q4k gemv _into: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("sm120_batch q4k gemv _into: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync (graph launch or explicit sync).
@@ -2059,14 +2327,14 @@ impl OxideQ4kGemv {
     ///              graph capture since the kernel accumulates via smem, not direct global write).
     pub fn forward_mma_batch_d2d_into(
         &self,
-        x:        &Arc<Tensor<f32>>,
-        packed:   &Arc<Tensor<u32>>,
-        m:        usize,
-        n:        usize,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        m: usize,
+        n: usize,
         k_blocks: usize,
-        x_qs:     &Arc<Tensor<u32>>,
-        x_ds:     &Arc<Tensor<u32>>,
-        out:      &Arc<Tensor<f32>>,
+        x_qs: &Arc<Tensor<u32>>,
+        x_ds: &Arc<Tensor<u32>>,
+        out: &Arc<Tensor<f32>>,
     ) -> Result<()> {
         let mma_fn = match self.cu_mma_batch {
             Some(f) => f,
@@ -2074,7 +2342,11 @@ impl OxideQ4kGemv {
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -2089,22 +2361,30 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k_total / 4) as u64;
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks_total as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k_total as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k_total as u32;
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 mma_batch: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 mma_batch: {e}")))?;
         }
 
         // Launch MMA batch kernel:
@@ -2114,17 +2394,17 @@ impl OxideQ4kGemv {
             let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ou_ptr: u64 = out.device_pointer().cu_deviceptr();
-            let n_u32:  u32 = n as u32;
+            let n_u32: u32 = n as u32;
             let kb_u32: u32 = k_blocks as u32;
-            let m_u32:  u32 = m as u32;
+            let m_u32: u32 = m as u32;
             let mut params: [*mut c_void; 7] = [
                 &wt_ptr as *const _ as *mut c_void,
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
             ];
             let grid_x = n_u32.div_ceil(8);
             // Warp count: largest divisor of k_blocks*8 that maximises sm_120 occupancy.
@@ -2139,11 +2419,12 @@ impl OxideQ4kGemv {
                     mma_fn,
                     (grid_x, 1, 1),
                     (block_dim, 1, 1),
-                    0,            // no dynamic smem (uses static smem in PTX)
+                    0, // no dynamic smem (uses static smem in PTX)
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("mma_batch q4k gemm: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("mma_batch q4k gemm: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -2204,7 +2485,11 @@ impl OxideQ4kGemv {
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k_total = m * k;
@@ -2232,8 +2517,18 @@ impl OxideQ4kGemv {
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 mma_batch rows: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| {
+                KernelError::InvalidConfig(format!("quantize_q8_1 mma_batch rows: {e}"))
+            })?;
         }
 
         // Launch MMA batch kernel: grid (ceil(n/8), 1, 1), block (warps*32, 1, 1).
@@ -2264,11 +2559,12 @@ impl OxideQ4kGemv {
                     mma_fn,
                     (grid_x, 1, 1),
                     (block_dim, 1, 1),
-                    0,            // static smem in PTX
+                    0, // static smem in PTX
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("mma_batch q4k gemm rows: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("mma_batch q4k gemm rows: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -2305,7 +2601,11 @@ impl OxideQ4kGemv {
     ) -> Result<()> {
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
         let k_total = rows * k;
         let k_q8_blocks_total = k_total.div_ceil(32);
@@ -2331,8 +2631,16 @@ impl OxideQ4kGemv {
         // elements per lane) -- see the quantize_q8_1 kernel doc comment.
         let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize * 4) as u32;
         unsafe {
-            launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-        }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1_window: {e}")))?;
+            launch_kernel(
+                q8_quant_fn,
+                (grid_x, 1, 1),
+                (BLOCK_DIM, 1, 1),
+                0,
+                cu_stream,
+                &mut params,
+            )
+        }
+        .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1_window: {e}")))?;
         Ok(())
     }
 
@@ -2395,9 +2703,9 @@ impl OxideQ4kGemv {
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
             ];
             let grid_x = n_u32.div_ceil(8);
             // 8 warps, 256 threads: the PTX stripes the 8 sub-blocks per
@@ -2408,11 +2716,12 @@ impl OxideQ4kGemv {
                     mma_fn,
                     (grid_x, 1, 1),
                     (block_dim, 1, 1),
-                    0,            // static smem in PTX
+                    0, // static smem in PTX
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("mma128_batch q4k gemm rows: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("mma128_batch q4k gemm rows: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -2475,7 +2784,11 @@ impl OxideQ4kGemv {
         }
         let mma_fn = match self.cu_mma128w_batch {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("mma128w_batch not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "mma128w_batch not loaded".into(),
+                ))
+            }
         };
         let cu_stream = self.stream.cu_stream();
         self.quantize_q8_1_window(x, x_row, x_qs, x_ds, m, k)?;
@@ -2509,9 +2822,9 @@ impl OxideQ4kGemv {
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
                 &rs_u32 as *const _ as *mut c_void,
             ];
             let grid_x = n_u32 / 64;
@@ -2521,11 +2834,12 @@ impl OxideQ4kGemv {
                     mma_fn,
                     (grid_x, grid_y, 1),
                     (block_dim, 1, 1),
-                    0,            // static smem in PTX
+                    0, // static smem in PTX
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("mma128w_batch q4k gemm rows: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("mma128w_batch q4k gemm rows: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -2549,9 +2863,7 @@ impl OxideQ4kGemv {
             }
         };
         f.ok_or_else(|| {
-            KernelError::InvalidConfig(format!(
-                "mmq_fn_for_j: J={j} variant not loaded"
-            ))
+            KernelError::InvalidConfig(format!("mmq_fn_for_j: J={j} variant not loaded"))
         })
     }
 
@@ -2671,9 +2983,9 @@ impl OxideQ4kGemv {
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
                 &splits_u32 as *const _ as *mut c_void,
                 &partials_ptr as *const _ as *mut c_void,
             ];
@@ -2689,7 +3001,8 @@ impl OxideQ4kGemv {
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("mmq_batch q4k gemm rows: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("mmq_batch q4k gemm rows: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -2847,9 +3160,9 @@ impl OxideQ4kGemv {
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
                 &splits_u32 as *const _ as *mut c_void,
                 &pt_ptr as *const _ as *mut c_void,
             ];
@@ -2925,8 +3238,22 @@ impl OxideQ4kGemv {
         j: usize,
     ) -> Result<()> {
         self.forward_mmq_glu_batch_d2d_rows_inner(
-            x, x_row, packed_gate, packed_up, out, out_row, m, n, k_blocks, x_qs, x_ds,
-            splits, partials_gate, partials_up, j, true,
+            x,
+            x_row,
+            packed_gate,
+            packed_up,
+            out,
+            out_row,
+            m,
+            n,
+            k_blocks,
+            x_qs,
+            x_ds,
+            splits,
+            partials_gate,
+            partials_up,
+            j,
+            true,
         )
     }
 
@@ -2953,8 +3280,22 @@ impl OxideQ4kGemv {
         j: usize,
     ) -> Result<()> {
         self.forward_mmq_glu_batch_d2d_rows_inner(
-            x, x_row, packed_gate, packed_up, out, out_row, m, n, k_blocks, x_qs, x_ds,
-            splits, partials_gate, partials_up, j, false,
+            x,
+            x_row,
+            packed_gate,
+            packed_up,
+            out,
+            out_row,
+            m,
+            n,
+            k_blocks,
+            x_qs,
+            x_ds,
+            splits,
+            partials_gate,
+            partials_up,
+            j,
+            false,
         )
     }
 
@@ -3054,9 +3395,9 @@ impl OxideQ4kGemv {
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
                 &splits_u32 as *const _ as *mut c_void,
                 &pg_ptr as *const _ as *mut c_void,
                 &pu_ptr as *const _ as *mut c_void,
@@ -3133,14 +3474,14 @@ impl OxideQ4kGemv {
     /// `out`    must be pre-allocated [m * n] f32 (zeroed by the kernel per tile).
     pub fn forward_streamk_batch_d2d_into(
         &self,
-        x:        &Arc<Tensor<f32>>,
-        packed:   &Arc<Tensor<u32>>,
-        m:        usize,
-        n:        usize,
+        x: &Arc<Tensor<f32>>,
+        packed: &Arc<Tensor<u32>>,
+        m: usize,
+        n: usize,
         k_blocks: usize,
-        x_qs:     &Arc<Tensor<u32>>,
-        x_ds:     &Arc<Tensor<u32>>,
-        out:      &Arc<Tensor<f32>>,
+        x_qs: &Arc<Tensor<u32>>,
+        x_ds: &Arc<Tensor<u32>>,
+        out: &Arc<Tensor<f32>>,
     ) -> Result<()> {
         let sk_fn = match self.cu_streamk {
             Some(f) => f,
@@ -3148,7 +3489,11 @@ impl OxideQ4kGemv {
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -3164,54 +3509,63 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k_total / 4) as u64;
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks_total as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k_total as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k_total as u32;
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 streamk: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 streamk: {e}")))?;
         }
 
         // Launch stream-K kernel: grid=(SM_COUNT,1,1), block=(256,1,1) -- 8 warps.
         {
-            let wt_ptr:  u64 = packed.device_pointer().cu_deviceptr();
-            let qs_ptr:  u64 = x_qs.device_pointer().cu_deviceptr();
-            let ds_ptr:  u64 = x_ds.device_pointer().cu_deviceptr();
-            let ou_ptr:  u64 = out.device_pointer().cu_deviceptr();
-            let n_u32:   u32 = n as u32;
-            let kb_u32:  u32 = k_blocks as u32;
-            let m_u32:   u32 = m as u32;
-            let sm_u32:  u32 = sm_count;
+            let wt_ptr: u64 = packed.device_pointer().cu_deviceptr();
+            let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+            let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+            let ou_ptr: u64 = out.device_pointer().cu_deviceptr();
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
+            let m_u32: u32 = m as u32;
+            let sm_u32: u32 = sm_count;
             let mut params: [*mut c_void; 8] = [
                 &wt_ptr as *const _ as *mut c_void,
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
-                &m_u32  as *const _ as *mut c_void,
+                &m_u32 as *const _ as *mut c_void,
                 &sm_u32 as *const _ as *mut c_void,
             ];
             unsafe {
                 launch_kernel(
                     sk_fn,
                     (sm_count, 1, 1),
-                    (256, 1, 1),   // 8 warps
-                    0,             // static smem in PTX (5120 bytes)
+                    (256, 1, 1), // 8 warps
+                    0,           // static smem in PTX (5120 bytes)
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("streamk q4k gemm: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("streamk q4k gemm: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -3277,7 +3631,11 @@ impl OxideQ4kGemv {
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k_total = m * k;
@@ -3306,8 +3664,16 @@ impl OxideQ4kGemv {
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 streamk rows: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 streamk rows: {e}")))?;
         }
 
         // Launch stream-K kernel: grid=(SM_COUNT,1,1), block=(256,1,1) -- 8 warps.
@@ -3334,12 +3700,13 @@ impl OxideQ4kGemv {
                 launch_kernel(
                     sk_fn,
                     (sm_count, 1, 1),
-                    (256, 1, 1),   // 8 warps
-                    0,             // static smem in PTX (5120 bytes)
+                    (256, 1, 1), // 8 warps
+                    0,           // static smem in PTX (5120 bytes)
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("streamk q4k gemm rows: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("streamk q4k gemm rows: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -3402,11 +3769,19 @@ impl OxideQ4kGemv {
 
         let batch_fn = match self.cu_sm120_kpar_batch {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("sm120 kpar8 batch not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "sm120 kpar8 batch not loaded".into(),
+                ))
+            }
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k_total = m * k;
@@ -3436,8 +3811,16 @@ impl OxideQ4kGemv {
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 kpar8_batch: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 kpar8_batch: {e}")))?;
         }
 
         // Launch the batch kpar8 kernel: grid (n, 1, 1), block (256, 1, 1),
@@ -3463,12 +3846,13 @@ impl OxideQ4kGemv {
                 launch_kernel(
                     batch_fn,
                     (n_u32, 1, 1),
-                    (256, 1, 1),  // 8 warps (kpar8 structure)
-                    0,            // static smem in PTX (2048 bytes)
+                    (256, 1, 1), // 8 warps (kpar8 structure)
+                    0,           // static smem in PTX (2048 bytes)
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("kpar8_batch q4k gemv: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("kpar8_batch q4k gemv: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -3523,11 +3907,19 @@ impl OxideQ4kGemv {
         }
         let batch_fn = match self.cu_sm120_kpar_batch_rp {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("sm120 kpar8 batch_rp not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "sm120 kpar8 batch_rp not loaded".into(),
+                ))
+            }
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
         let k_total = m * k;
         let k_q8_blocks_total = k_total.div_ceil(32);
@@ -3555,8 +3947,18 @@ impl OxideQ4kGemv {
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 kpar8_batch_rp: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| {
+                KernelError::InvalidConfig(format!("quantize_q8_1 kpar8_batch_rp: {e}"))
+            })?;
         }
 
         // Launch the rows-parallel batch kpar8 kernel: grid (m, n) --
@@ -3582,12 +3984,13 @@ impl OxideQ4kGemv {
                 launch_kernel(
                     batch_fn,
                     (m as u32, n_u32, 1),
-                    (256, 1, 1),  // 8 warps (kpar8 structure)
-                    0,            // static smem in PTX (128 bytes)
+                    (256, 1, 1), // 8 warps (kpar8 structure)
+                    0,           // static smem in PTX (128 bytes)
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("kpar8_batch_rp q4k gemv: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("kpar8_batch_rp q4k gemv: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -3642,7 +4045,11 @@ impl OxideQ4kGemv {
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
         let k = k_blocks * 256;
         let m = if x_row_stride == 0 { 1 } else { n_slots };
@@ -3691,8 +4098,16 @@ impl OxideQ4kGemv {
             ];
             let grid_x = k_q8_blocks_total.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 moe: {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 moe: {e}")))?;
         }
 
         // grid (n_slots, n): blockIdx.x = slot, blockIdx.y = neuron.
@@ -3719,12 +4134,13 @@ impl OxideQ4kGemv {
                 launch_kernel(
                     moe_fn,
                     (n_slots as u32, n_u32, 1),
-                    (256, 1, 1),  // 8 warps (kpar8 structure)
-                    0,            // static smem in PTX (128 bytes)
+                    (256, 1, 1), // 8 warps (kpar8 structure)
+                    0,           // static smem in PTX (128 bytes)
                     cu_stream,
                     &mut params,
                 )
-            }.map_err(|e| KernelError::InvalidConfig(format!("kpar8_moe q4k gemv: {e}")))?;
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("kpar8_moe q4k gemv: {e}")))?;
         }
 
         // No stream.synchronize() -- caller owns the sync.
@@ -3756,11 +4172,19 @@ impl OxideQ4kGemv {
     ) -> Result<Arc<Tensor<f32>>> {
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
         let kpar_fn = match self.cu_q8_dp4a_kpar8 {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("dp4a_kpar8 kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "dp4a_kpar8 kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -3782,42 +4206,48 @@ impl OxideQ4kGemv {
         if use_scratch {
             x_qs_arc = self.q8_qs_scratch.borrow().as_ref().unwrap().clone();
             x_ds_arc = self.q8_ds_scratch.borrow().as_ref().unwrap().clone();
-            out_arc  = self.q8_out_scratch.borrow().as_ref().unwrap().clone();
+            out_arc = self.q8_out_scratch.borrow().as_ref().unwrap().clone();
         } else {
-            x_qs_arc = Arc::new(api::zeros::<u32>(&[k / 4])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            x_ds_arc = Arc::new(api::zeros::<u32>(&[k_q8_blocks])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            out_arc  = Arc::new(api::zeros::<f32>(&[n])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+            x_qs_arc = Arc::new(
+                api::zeros::<u32>(&[k / 4])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            x_ds_arc = Arc::new(
+                api::zeros::<u32>(&[k_q8_blocks])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            out_arc = Arc::new(
+                api::zeros::<f32>(&[n])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
         }
         let x_qs = x_qs_arc.as_ref();
         let x_ds = x_ds_arc.as_ref();
-        let out  = out_arc.as_ref();
+        let out = out_arc.as_ref();
 
         let cu_stream = self.stream.cu_stream();
 
         // -- Launch quantize_q8_1 --------------------------------------------
         {
-            let qs_ptr:  u64 = x_qs.device_pointer().cu_deviceptr();
-            let qs_len:  u64 = (k / 4) as u64;
-            let ds_ptr:  u64 = x_ds.device_pointer().cu_deviceptr();
-            let ds_len:  u64 = k_q8_blocks as u64;
-            let x_ptr:   u64 = x.device_pointer().cu_deviceptr();
-            let x_len:   u64 = x.size() as u64;
-            let k_u32:   u32 = k as u32;
+            let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+            let qs_len: u64 = (k / 4) as u64;
+            let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+            let ds_len: u64 = k_q8_blocks as u64;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k as u32;
 
             let mut params: [*mut c_void; 7] = [
-                &qs_ptr  as *const _ as *mut c_void,
-                &qs_len  as *const _ as *mut c_void,
-                &ds_ptr  as *const _ as *mut c_void,
-                &ds_len  as *const _ as *mut c_void,
-                &x_ptr   as *const _ as *mut c_void,
-                &x_len   as *const _ as *mut c_void,
-                &k_u32   as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &qs_len as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &ds_len as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
@@ -3835,28 +4265,28 @@ impl OxideQ4kGemv {
 
         // -- Launch q4k_gemv_dp4a_kpar8 (PTX: q4k_gemv_decode_q8_v3_kpar) -------------------------------
         {
-            let out_ptr:  u64 = out.device_pointer().cu_deviceptr();
-            let out_len:  u64 = n as u64;
-            let qs_ptr:   u64 = x_qs.device_pointer().cu_deviceptr();
-            let qs_len:   u64 = (k / 4) as u64;
-            let ds_ptr:   u64 = x_ds.device_pointer().cu_deviceptr();
-            let ds_len:   u64 = k_q8_blocks as u64;
-            let pk_ptr:   u64 = packed.device_pointer().cu_deviceptr();
-            let pk_len:   u64 = packed.size() as u64;
-            let n_u32:    u32 = n as u32;
-            let kb_u32:   u32 = k_blocks as u32;
+            let out_ptr: u64 = out.device_pointer().cu_deviceptr();
+            let out_len: u64 = n as u64;
+            let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+            let qs_len: u64 = (k / 4) as u64;
+            let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+            let ds_len: u64 = k_q8_blocks as u64;
+            let pk_ptr: u64 = packed.device_pointer().cu_deviceptr();
+            let pk_len: u64 = packed.size() as u64;
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
 
             let mut params: [*mut c_void; 10] = [
                 &out_ptr as *const _ as *mut c_void,
                 &out_len as *const _ as *mut c_void,
-                &qs_ptr  as *const _ as *mut c_void,
-                &qs_len  as *const _ as *mut c_void,
-                &ds_ptr  as *const _ as *mut c_void,
-                &ds_len  as *const _ as *mut c_void,
-                &pk_ptr  as *const _ as *mut c_void,
-                &pk_len  as *const _ as *mut c_void,
-                &n_u32   as *const _ as *mut c_void,
-                &kb_u32  as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &qs_len as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &ds_len as *const _ as *mut c_void,
+                &pk_ptr as *const _ as *mut c_void,
+                &pk_len as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
+                &kb_u32 as *const _ as *mut c_void,
             ];
             // smem: 32 f32 slots = 128 bytes (8 warps x 4 mw slots; Blackwell predicated-smem safe).
             let smem_bytes: u32 = 32 * 4;
@@ -3892,11 +4322,19 @@ impl OxideQ4kGemv {
     ) -> Result<Arc<Tensor<f32>>> {
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
         let kv = match &self.kpar_dispatch {
             Some(v) => v,
-            None => return Err(KernelError::InvalidConfig("no kpar kernel available".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "no kpar kernel available".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -3919,21 +4357,27 @@ impl OxideQ4kGemv {
         if use_scratch {
             x_qs_arc = self.q8_qs_scratch.borrow().as_ref().unwrap().clone();
             x_ds_arc = self.q8_ds_scratch.borrow().as_ref().unwrap().clone();
-            out_arc  = self.q8_out_scratch.borrow().as_ref().unwrap().clone();
+            out_arc = self.q8_out_scratch.borrow().as_ref().unwrap().clone();
         } else {
-            x_qs_arc = Arc::new(api::zeros::<u32>(&[k / 4])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            x_ds_arc = Arc::new(api::zeros::<u32>(&[k_q8_blocks])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            out_arc  = Arc::new(api::zeros::<f32>(&[n])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+            x_qs_arc = Arc::new(
+                api::zeros::<u32>(&[k / 4])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            x_ds_arc = Arc::new(
+                api::zeros::<u32>(&[k_q8_blocks])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            out_arc = Arc::new(
+                api::zeros::<f32>(&[n])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
         }
         let x_qs = x_qs_arc.as_ref();
         let x_ds = x_ds_arc.as_ref();
-        let out  = out_arc.as_ref();
+        let out = out_arc.as_ref();
         let cu_stream = self.stream.cu_stream();
 
         // -- quantize_q8_1 ---------------------------------------------------
@@ -3942,22 +4386,30 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k / 4) as u64;
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k as u32;
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 (best_kpar): {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("quantize_q8_1 (best_kpar): {e}")))?;
         }
 
         // -- Dispatch: sm120_dp4a_kpar8 (6 raw-ptr params) or dp4a_kpar8 (10 slice params) ----
@@ -3967,49 +4419,67 @@ impl OxideQ4kGemv {
             let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
             let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
             let ou_ptr: u64 = out.device_pointer().cu_deviceptr();
-            let n_u32:  u32 = n as u32;
+            let n_u32: u32 = n as u32;
             let kb_u32: u32 = k_blocks as u32;
             let mut params: [*mut c_void; 6] = [
                 &wt_ptr as *const _ as *mut c_void,
                 &qs_ptr as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ou_ptr as *const _ as *mut c_void,
-                &n_u32  as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
                 &kb_u32 as *const _ as *mut c_void,
             ];
             // sm120_dp4a_kpar8 uses STATIC shared memory (.shared .align 4 .b8 smem_buf[128]).
             // Pass sharedMemBytes=128 to match dp4a_kpar8 and ensure CUDA graph captures
             // the correct smem footprint (static+dynamic = 128+128 = 256 total, all OK).
             unsafe {
-                launch_kernel(kv.cu_fn, (n as u32, 1, 1), (BLOCK_DIM_KPAR, 1, 1), 128, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("q4k_gemv_sm120_dp4a_kpar8: {e}")))?;
+                launch_kernel(
+                    kv.cu_fn,
+                    (n as u32, 1, 1),
+                    (BLOCK_DIM_KPAR, 1, 1),
+                    128,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("q4k_gemv_sm120_dp4a_kpar8: {e}")))?;
         } else {
             // dp4a_kpar8: out (ptr+len), x_qs (ptr+len), x_ds (ptr+len), packed (ptr+len), n, k_blocks
             let out_ptr: u64 = out.device_pointer().cu_deviceptr();
             let out_len: u64 = n as u64;
-            let qs_ptr:  u64 = x_qs.device_pointer().cu_deviceptr();
-            let qs_len:  u64 = (k / 4) as u64;
-            let ds_ptr:  u64 = x_ds.device_pointer().cu_deviceptr();
-            let ds_len:  u64 = k_q8_blocks as u64;
-            let pk_ptr:  u64 = packed.device_pointer().cu_deviceptr();
-            let pk_len:  u64 = packed.size() as u64;
-            let n_u32:   u32 = n as u32;
-            let kb_u32:  u32 = k_blocks as u32;
+            let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+            let qs_len: u64 = (k / 4) as u64;
+            let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+            let ds_len: u64 = k_q8_blocks as u64;
+            let pk_ptr: u64 = packed.device_pointer().cu_deviceptr();
+            let pk_len: u64 = packed.size() as u64;
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
             let mut params: [*mut c_void; 10] = [
                 &out_ptr as *const _ as *mut c_void,
                 &out_len as *const _ as *mut c_void,
-                &qs_ptr  as *const _ as *mut c_void,
-                &qs_len  as *const _ as *mut c_void,
-                &ds_ptr  as *const _ as *mut c_void,
-                &ds_len  as *const _ as *mut c_void,
-                &pk_ptr  as *const _ as *mut c_void,
-                &pk_len  as *const _ as *mut c_void,
-                &n_u32   as *const _ as *mut c_void,
-                &kb_u32  as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &qs_len as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &ds_len as *const _ as *mut c_void,
+                &pk_ptr as *const _ as *mut c_void,
+                &pk_len as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
+                &kb_u32 as *const _ as *mut c_void,
             ];
             unsafe {
-                launch_kernel(kv.cu_fn, (n as u32, 1, 1), (BLOCK_DIM_KPAR, 1, 1), 128, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("q4k_gemv_dp4a_kpar8 (fallback): {e}")))?;
+                launch_kernel(
+                    kv.cu_fn,
+                    (n as u32, 1, 1),
+                    (BLOCK_DIM_KPAR, 1, 1),
+                    128,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| {
+                KernelError::InvalidConfig(format!("q4k_gemv_dp4a_kpar8 (fallback): {e}"))
+            })?;
         }
 
         Ok(out_arc)
@@ -4039,7 +4509,9 @@ impl OxideQ4kGemv {
                     } else if let Some(g) = &self.cu_q8_gemv {
                         (*q, *g, 1u8)
                     } else {
-                        return Err(KernelError::InvalidConfig("Q8 GEMV kernel not loaded".into()));
+                        return Err(KernelError::InvalidConfig(
+                            "Q8 GEMV kernel not loaded".into(),
+                        ));
                     }
                 } else if let Some(g3) = &self.cu_q8_dp4a {
                     (*q, *g3, 3u8)
@@ -4048,15 +4520,17 @@ impl OxideQ4kGemv {
                 } else if let Some(g) = &self.cu_q8_gemv {
                     (*q, *g, 1u8)
                 } else {
-                    return Err(KernelError::InvalidConfig("Q8 GEMV kernel not loaded".into()));
+                    return Err(KernelError::InvalidConfig(
+                        "Q8 GEMV kernel not loaded".into(),
+                    ));
                 }
             }
             _ => return Err(KernelError::InvalidConfig("Q8 kernels not loaded".into())),
         };
         let use_v2 = kernel_variant >= 2;
 
-        let k = k_blocks * 256;  // total activation elements
-        let k_q8_blocks = k.div_ceil(32);  // number of Q8_1 blocks
+        let k = k_blocks * 256; // total activation elements
+        let k_q8_blocks = k.div_ceil(32); // number of Q8_1 blocks
 
         // Use pre-allocated scratch when available (required during CUDA graph capture --
         // allocating on a capturing stream causes CUDA error 900).  Fall back to fresh
@@ -4077,42 +4551,48 @@ impl OxideQ4kGemv {
         if use_scratch {
             x_qs_arc = self.q8_qs_scratch.borrow().as_ref().unwrap().clone();
             x_ds_arc = self.q8_ds_scratch.borrow().as_ref().unwrap().clone();
-            out_arc  = self.q8_out_scratch.borrow().as_ref().unwrap().clone();
+            out_arc = self.q8_out_scratch.borrow().as_ref().unwrap().clone();
         } else {
-            x_qs_arc = Arc::new(api::zeros::<u32>(&[k / 4])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            x_ds_arc = Arc::new(api::zeros::<u32>(&[k_q8_blocks])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            out_arc  = Arc::new(api::zeros::<f32>(&[n])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+            x_qs_arc = Arc::new(
+                api::zeros::<u32>(&[k / 4])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            x_ds_arc = Arc::new(
+                api::zeros::<u32>(&[k_q8_blocks])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            out_arc = Arc::new(
+                api::zeros::<f32>(&[n])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
         }
         let x_qs = x_qs_arc.as_ref();
         let x_ds = x_ds_arc.as_ref();
-        let out  = out_arc.as_ref();
+        let out = out_arc.as_ref();
 
         let cu_stream = self.stream.cu_stream();
 
         // -- Launch quantize_q8_1 --------------------------------------------
         {
-            let qs_ptr:  u64 = x_qs.device_pointer().cu_deviceptr();
-            let qs_len:  u64 = (k / 4) as u64;
-            let ds_ptr:  u64 = x_ds.device_pointer().cu_deviceptr();
-            let ds_len:  u64 = k_q8_blocks as u64;
-            let x_ptr:   u64 = x.device_pointer().cu_deviceptr();
-            let x_len:   u64 = x.size() as u64;
-            let k_u32:   u32 = k as u32;
+            let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+            let qs_len: u64 = (k / 4) as u64;
+            let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+            let ds_len: u64 = k_q8_blocks as u64;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k as u32;
 
             let mut params: [*mut c_void; 7] = [
-                &qs_ptr  as *const _ as *mut c_void,
-                &qs_len  as *const _ as *mut c_void,
-                &ds_ptr  as *const _ as *mut c_void,
-                &ds_len  as *const _ as *mut c_void,
-                &x_ptr   as *const _ as *mut c_void,
-                &x_len   as *const _ as *mut c_void,
-                &k_u32   as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &qs_len as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &ds_len as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
 
             let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
@@ -4131,28 +4611,28 @@ impl OxideQ4kGemv {
 
         // -- Launch q4k_gemv_decode_q8 ---------------------------------------
         {
-            let out_ptr:  u64 = out.device_pointer().cu_deviceptr();
-            let out_len:  u64 = n as u64;
-            let qs_ptr:   u64 = x_qs.device_pointer().cu_deviceptr();
-            let qs_len:   u64 = (k / 4) as u64;
-            let ds_ptr:   u64 = x_ds.device_pointer().cu_deviceptr();
-            let ds_len:   u64 = k_q8_blocks as u64;
-            let pk_ptr:   u64 = packed.device_pointer().cu_deviceptr();
-            let pk_len:   u64 = packed.size() as u64;
-            let n_u32:    u32 = n as u32;
-            let kb_u32:   u32 = k_blocks as u32;
+            let out_ptr: u64 = out.device_pointer().cu_deviceptr();
+            let out_len: u64 = n as u64;
+            let qs_ptr: u64 = x_qs.device_pointer().cu_deviceptr();
+            let qs_len: u64 = (k / 4) as u64;
+            let ds_ptr: u64 = x_ds.device_pointer().cu_deviceptr();
+            let ds_len: u64 = k_q8_blocks as u64;
+            let pk_ptr: u64 = packed.device_pointer().cu_deviceptr();
+            let pk_len: u64 = packed.size() as u64;
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
 
             let mut params: [*mut c_void; 10] = [
                 &out_ptr as *const _ as *mut c_void,
                 &out_len as *const _ as *mut c_void,
-                &qs_ptr  as *const _ as *mut c_void,
-                &qs_len  as *const _ as *mut c_void,
-                &ds_ptr  as *const _ as *mut c_void,
-                &ds_len  as *const _ as *mut c_void,
-                &pk_ptr  as *const _ as *mut c_void,
-                &pk_len  as *const _ as *mut c_void,
-                &n_u32   as *const _ as *mut c_void,
-                &kb_u32  as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &qs_len as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &ds_len as *const _ as *mut c_void,
+                &pk_ptr as *const _ as *mut c_void,
+                &pk_len as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
+                &kb_u32 as *const _ as *mut c_void,
             ];
 
             // v2: one block per output neuron (all WARPS_PER_BLOCK warps cooperate on K).
@@ -4164,7 +4644,7 @@ impl OxideQ4kGemv {
             // bytes to avoid trapping on OOB shared-memory access. Use 128 bytes for all
             // v2/v3/v3r kernels to be safe on Blackwell hardware.
             let (grid_x, smem_bytes) = if use_v2 {
-                (n as u32, 32 * 4)  // 128 bytes: 32 f32 slots (Blackwell predicated-smem safety)
+                (n as u32, 32 * 4) // 128 bytes: 32 f32 slots (Blackwell predicated-smem safety)
             } else {
                 (n.div_ceil(WARPS_PER_BLOCK as usize) as u32, 0)
             };
@@ -4205,17 +4685,25 @@ impl OxideQ4kGemv {
         &self,
         x: &Arc<Tensor<f32>>,
         gate_packed: &Arc<Tensor<u32>>,
-        up_packed:   &Arc<Tensor<u32>>,
+        up_packed: &Arc<Tensor<u32>>,
         n: usize,
         k_blocks: usize,
     ) -> Result<Arc<Tensor<f32>>> {
         let fused_fn = match self.cu_fused_silu {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("fused silu kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "fused silu kernel not loaded".into(),
+                ))
+            }
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -4226,10 +4714,16 @@ impl OxideQ4kGemv {
         // scratch made the kernel write past the tensor (compute-sanitizer,
         // 2026-11-17 -- the engine sizes it to max_n, but nothing enforced
         // that at the reuse site).
-        let use_scratch = self.q8_qs_scratch.borrow().as_ref()
+        let use_scratch = self
+            .q8_qs_scratch
+            .borrow()
+            .as_ref()
             .map(|t| t.size() >= k / 4)
             .unwrap_or(false)
-            && self.fused_silu_scratch.borrow().as_ref()
+            && self
+                .fused_silu_scratch
+                .borrow()
+                .as_ref()
                 .map(|t| t.size() >= n)
                 .unwrap_or(false);
 
@@ -4240,17 +4734,23 @@ impl OxideQ4kGemv {
         if use_scratch && self.fused_silu_scratch.borrow().is_some() {
             x_qs_arc = self.q8_qs_scratch.borrow().as_ref().unwrap().clone();
             x_ds_arc = self.q8_ds_scratch.borrow().as_ref().unwrap().clone();
-            out_arc  = self.fused_silu_scratch.borrow().as_ref().unwrap().clone();
+            out_arc = self.fused_silu_scratch.borrow().as_ref().unwrap().clone();
         } else {
-            x_qs_arc = Arc::new(api::zeros::<u32>(&[k / 4])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            x_ds_arc = Arc::new(api::zeros::<u32>(&[k_q8_blocks])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            out_arc  = Arc::new(api::zeros::<f32>(&[n])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+            x_qs_arc = Arc::new(
+                api::zeros::<u32>(&[k / 4])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            x_ds_arc = Arc::new(
+                api::zeros::<u32>(&[k_q8_blocks])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            out_arc = Arc::new(
+                api::zeros::<f32>(&[n])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
         }
 
         let cu_stream = self.stream.cu_stream();
@@ -4261,59 +4761,77 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k / 4) as u64;
             let ds_ptr: u64 = x_ds_arc.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k as u32;
 
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("oxide quantize_q8_1 (fused): {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("oxide quantize_q8_1 (fused): {e}")))?;
         }
 
         // -- Launch q4k_gemv_fused_silu_mul ----------------------------------
         {
-            let out_ptr:  u64 = out_arc.device_pointer().cu_deviceptr();
-            let out_len:  u64 = n as u64;
+            let out_ptr: u64 = out_arc.device_pointer().cu_deviceptr();
+            let out_len: u64 = n as u64;
             let gate_ptr: u64 = gate_packed.device_pointer().cu_deviceptr();
             let gate_len: u64 = gate_packed.size() as u64;
-            let up_ptr:   u64 = up_packed.device_pointer().cu_deviceptr();
-            let up_len:   u64 = up_packed.size() as u64;
-            let qs_ptr:   u64 = x_qs_arc.device_pointer().cu_deviceptr();
-            let qs_len:   u64 = (k / 4) as u64;
-            let ds_ptr:   u64 = x_ds_arc.device_pointer().cu_deviceptr();
-            let ds_len:   u64 = k_q8_blocks as u64;
-            let n_u32:    u32 = n as u32;
-            let kb_u32:   u32 = k_blocks as u32;
+            let up_ptr: u64 = up_packed.device_pointer().cu_deviceptr();
+            let up_len: u64 = up_packed.size() as u64;
+            let qs_ptr: u64 = x_qs_arc.device_pointer().cu_deviceptr();
+            let qs_len: u64 = (k / 4) as u64;
+            let ds_ptr: u64 = x_ds_arc.device_pointer().cu_deviceptr();
+            let ds_len: u64 = k_q8_blocks as u64;
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
 
             let mut params: [*mut c_void; 12] = [
-                &out_ptr  as *const _ as *mut c_void,
-                &out_len  as *const _ as *mut c_void,
+                &out_ptr as *const _ as *mut c_void,
+                &out_len as *const _ as *mut c_void,
                 &gate_ptr as *const _ as *mut c_void,
                 &gate_len as *const _ as *mut c_void,
-                &up_ptr   as *const _ as *mut c_void,
-                &up_len   as *const _ as *mut c_void,
-                &qs_ptr   as *const _ as *mut c_void,
-                &qs_len   as *const _ as *mut c_void,
-                &ds_ptr   as *const _ as *mut c_void,
-                &ds_len   as *const _ as *mut c_void,
-                &n_u32    as *const _ as *mut c_void,
-                &kb_u32   as *const _ as *mut c_void,
+                &up_ptr as *const _ as *mut c_void,
+                &up_len as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &qs_len as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &ds_len as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
+                &kb_u32 as *const _ as *mut c_void,
             ];
             // 32 f32 smem slots = 128 bytes (Blackwell predicated-smem safety, same as v3)
             let smem_bytes: u32 = 32 * 4;
             unsafe {
-                launch_kernel(fused_fn, (n as u32, 1, 1), (BLOCK_DIM, 1, 1), smem_bytes, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("oxide q4k_gemv_fused_silu_mul: {e}")))?;
+                launch_kernel(
+                    fused_fn,
+                    (n as u32, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    smem_bytes,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| {
+                KernelError::InvalidConfig(format!("oxide q4k_gemv_fused_silu_mul: {e}"))
+            })?;
         }
 
         Ok(out_arc)
@@ -4328,17 +4846,25 @@ impl OxideQ4kGemv {
         &self,
         x: &Arc<Tensor<f32>>,
         gate_packed: &Arc<Tensor<u32>>,
-        up_packed:   &Arc<Tensor<u32>>,
+        up_packed: &Arc<Tensor<u32>>,
         n: usize,
         k_blocks: usize,
     ) -> Result<Arc<Tensor<f32>>> {
         let fused_fn = match self.cu_sm120_fused_silu {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("sm120_fused_silu not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "sm120_fused_silu not loaded".into(),
+                ))
+            }
         };
         let q8_quant_fn = match self.cu_q8_quantize {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q8 quantize kernel not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q8 quantize kernel not loaded".into(),
+                ))
+            }
         };
 
         let k = k_blocks * 256;
@@ -4349,10 +4875,16 @@ impl OxideQ4kGemv {
         // scratch made the kernel write past the tensor (compute-sanitizer,
         // 2026-11-17 -- the engine sizes it to max_n, but nothing enforced
         // that at the reuse site).
-        let use_scratch = self.q8_qs_scratch.borrow().as_ref()
+        let use_scratch = self
+            .q8_qs_scratch
+            .borrow()
+            .as_ref()
             .map(|t| t.size() >= k / 4)
             .unwrap_or(false)
-            && self.fused_silu_scratch.borrow().as_ref()
+            && self
+                .fused_silu_scratch
+                .borrow()
+                .as_ref()
                 .map(|t| t.size() >= n)
                 .unwrap_or(false);
 
@@ -4363,17 +4895,23 @@ impl OxideQ4kGemv {
         if use_scratch && self.fused_silu_scratch.borrow().is_some() {
             x_qs_arc = self.q8_qs_scratch.borrow().as_ref().unwrap().clone();
             x_ds_arc = self.q8_ds_scratch.borrow().as_ref().unwrap().clone();
-            out_arc  = self.fused_silu_scratch.borrow().as_ref().unwrap().clone();
+            out_arc = self.fused_silu_scratch.borrow().as_ref().unwrap().clone();
         } else {
-            x_qs_arc = Arc::new(api::zeros::<u32>(&[k / 4])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            x_ds_arc = Arc::new(api::zeros::<u32>(&[k_q8_blocks])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
-            out_arc  = Arc::new(api::zeros::<f32>(&[n])
-                .sync_on(&self.stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+            x_qs_arc = Arc::new(
+                api::zeros::<u32>(&[k / 4])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            x_ds_arc = Arc::new(
+                api::zeros::<u32>(&[k_q8_blocks])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
+            out_arc = Arc::new(
+                api::zeros::<f32>(&[n])
+                    .sync_on(&self.stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?,
+            );
         }
 
         let cu_stream = self.stream.cu_stream();
@@ -4384,50 +4922,68 @@ impl OxideQ4kGemv {
             let qs_len: u64 = (k / 4) as u64;
             let ds_ptr: u64 = x_ds_arc.device_pointer().cu_deviceptr();
             let ds_len: u64 = k_q8_blocks as u64;
-            let x_ptr:  u64 = x.device_pointer().cu_deviceptr();
-            let x_len:  u64 = x.size() as u64;
-            let k_u32:  u32 = k as u32;
+            let x_ptr: u64 = x.device_pointer().cu_deviceptr();
+            let x_len: u64 = x.size() as u64;
+            let k_u32: u32 = k as u32;
 
             let mut params: [*mut c_void; 7] = [
                 &qs_ptr as *const _ as *mut c_void,
                 &qs_len as *const _ as *mut c_void,
                 &ds_ptr as *const _ as *mut c_void,
                 &ds_len as *const _ as *mut c_void,
-                &x_ptr  as *const _ as *mut c_void,
-                &x_len  as *const _ as *mut c_void,
-                &k_u32  as *const _ as *mut c_void,
+                &x_ptr as *const _ as *mut c_void,
+                &x_len as *const _ as *mut c_void,
+                &k_u32 as *const _ as *mut c_void,
             ];
             let grid_x = k_q8_blocks.div_ceil(WARPS_PER_BLOCK as usize) as u32;
             unsafe {
-                launch_kernel(q8_quant_fn, (grid_x, 1, 1), (BLOCK_DIM, 1, 1), 0, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("oxide quantize_q8_1 (sm120_fused): {e}")))?;
+                launch_kernel(
+                    q8_quant_fn,
+                    (grid_x, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    0,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| {
+                KernelError::InvalidConfig(format!("oxide quantize_q8_1 (sm120_fused): {e}"))
+            })?;
         }
 
         // -- Launch q4k_fused_silu_sm120_dp4a --------------------------------
         // Parameters: gate, up, act_qs, act_ds, out, n, k_blocks (7 params, no lengths).
         {
             let gate_ptr: u64 = gate_packed.device_pointer().cu_deviceptr();
-            let up_ptr:   u64 = up_packed.device_pointer().cu_deviceptr();
-            let qs_ptr:   u64 = x_qs_arc.device_pointer().cu_deviceptr();
-            let ds_ptr:   u64 = x_ds_arc.device_pointer().cu_deviceptr();
-            let out_ptr:  u64 = out_arc.device_pointer().cu_deviceptr();
-            let n_u32:    u32 = n as u32;
-            let kb_u32:   u32 = k_blocks as u32;
+            let up_ptr: u64 = up_packed.device_pointer().cu_deviceptr();
+            let qs_ptr: u64 = x_qs_arc.device_pointer().cu_deviceptr();
+            let ds_ptr: u64 = x_ds_arc.device_pointer().cu_deviceptr();
+            let out_ptr: u64 = out_arc.device_pointer().cu_deviceptr();
+            let n_u32: u32 = n as u32;
+            let kb_u32: u32 = k_blocks as u32;
 
             let mut params: [*mut c_void; 7] = [
                 &gate_ptr as *const _ as *mut c_void,
-                &up_ptr   as *const _ as *mut c_void,
-                &qs_ptr   as *const _ as *mut c_void,
-                &ds_ptr   as *const _ as *mut c_void,
-                &out_ptr  as *const _ as *mut c_void,
-                &n_u32    as *const _ as *mut c_void,
-                &kb_u32   as *const _ as *mut c_void,
+                &up_ptr as *const _ as *mut c_void,
+                &qs_ptr as *const _ as *mut c_void,
+                &ds_ptr as *const _ as *mut c_void,
+                &out_ptr as *const _ as *mut c_void,
+                &n_u32 as *const _ as *mut c_void,
+                &kb_u32 as *const _ as *mut c_void,
             ];
             // smem: 32 f32 slots = 128 bytes (gate[16] + up[16])
             let smem_bytes: u32 = 32 * 4;
             unsafe {
-                launch_kernel(fused_fn, (n as u32, 1, 1), (BLOCK_DIM, 1, 1), smem_bytes, cu_stream, &mut params)
-            }.map_err(|e| KernelError::InvalidConfig(format!("sm120_fused_silu: {e}")))?;
+                launch_kernel(
+                    fused_fn,
+                    (n as u32, 1, 1),
+                    (BLOCK_DIM, 1, 1),
+                    smem_bytes,
+                    cu_stream,
+                    &mut params,
+                )
+            }
+            .map_err(|e| KernelError::InvalidConfig(format!("sm120_fused_silu: {e}")))?;
         }
 
         Ok(out_arc)

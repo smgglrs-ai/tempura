@@ -536,7 +536,10 @@ mod tests {
                 let fused = sampler
                     .sample_from_logits(&logits, &params, Some(&mut r2))
                     .expect("fused path should cover this config");
-                assert_eq!(ref_tok, fused, "temp={temp} k={top_k} p={top_p} trial={trial}");
+                assert_eq!(
+                    ref_tok, fused,
+                    "temp={temp} k={top_k} p={top_p} trial={trial}"
+                );
             }
         }
     }

@@ -34,7 +34,7 @@
 //!   - `ggml_cpu_has_sve`            -> [`has_sve`]
 //!   - `ggml_cpu_has_matmul_int8`    -> [`has_matmul_int8`]
 
-use super::cpu_llama::{GgmlOp, GgmlCplan, DEFAULT_N_THREADS};
+use super::cpu_llama::{GgmlCplan, GgmlOp, DEFAULT_N_THREADS};
 use super::GgmlType;
 
 // ---------------------------------------------------------------------------
@@ -94,9 +94,15 @@ pub struct PlanNode {
 }
 
 impl PlanNode {
-    fn src0(&self) -> Option<PlanSrc> { self.src[0] }
-    fn src1(&self) -> Option<PlanSrc> { self.src[1] }
-    fn src2(&self) -> Option<PlanSrc> { self.src[2] }
+    fn src0(&self) -> Option<PlanSrc> {
+        self.src[0]
+    }
+    fn src1(&self) -> Option<PlanSrc> {
+        self.src[1]
+    }
+    fn src2(&self) -> Option<PlanSrc> {
+        self.src[2]
+    }
 }
 
 /// Minimal graph view for planning -- just the node slice.
@@ -105,7 +111,9 @@ pub struct PlanGraph<'a> {
 }
 
 impl<'a> PlanGraph<'a> {
-    pub fn n_nodes(&self) -> usize { self.nodes.len() }
+    pub fn n_nodes(&self) -> usize {
+        self.nodes.len()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -238,8 +246,7 @@ pub fn graph_plan(cgraph: &PlanGraph<'_>, n_threads_hint: usize) -> GgmlCplan {
                     let ids_ne1 = node.src2().map(|s| s.ne[1]).unwrap_or(0) as usize;
 
                     if src1.typ != vdt {
-                        cur += row_size(vdt, nelements(&src1.ne))
-                            + core::mem::size_of::<i64>();
+                        cur += row_size(vdt, nelements(&src1.ne)) + core::mem::size_of::<i64>();
                     }
                     // matrix_row_counts + padding
                     cur += n_as * core::mem::size_of::<i64>() + core::mem::size_of::<i64>();
@@ -321,11 +328,12 @@ pub fn graph_plan(cgraph: &PlanGraph<'_>, n_threads_hint: usize) -> GgmlCplan {
                     let _neq2 = src0.ne[2] as usize;
 
                     // Prefill: Q_q + KQ + mask + VKQ32 + V32 + K_f32 per thread.
-                    let prefill = 4 * (FA_TILE_Q * dk
-                        + 2 * FA_TILE_Q * FA_TILE_KV
-                        + FA_TILE_Q * dv
-                        + FA_TILE_KV * dv
-                        + FA_TILE_KV * dk)
+                    let prefill = 4
+                        * (FA_TILE_Q * dk
+                            + 2 * FA_TILE_Q * FA_TILE_KV
+                            + FA_TILE_Q * dv
+                            + FA_TILE_KV * dv
+                            + FA_TILE_KV * dk)
                         * n_tasks;
 
                     // Decode: VKQ accumulator + partial M/S + intra-thread scratch.
@@ -396,11 +404,11 @@ pub fn graph_plan(cgraph: &PlanGraph<'_>, n_threads_hint: usize) -> GgmlCplan {
     };
 
     GgmlCplan {
-        n_threads:           effective_threads,
+        n_threads: effective_threads,
         work_data,
-        abort_callback:      None,
+        abort_callback: None,
         abort_callback_data: core::ptr::null_mut(),
-        use_ref:             false,
+        use_ref: false,
     }
 }
 
@@ -475,17 +483,12 @@ fn get_n_tasks_for_plan(node: &PlanNode, n_threads: usize) -> usize {
 
         GgmlOp::SoftMax => n_threads.min(node.ne[1] as usize),
 
-        GgmlOp::RwkvWkv6
-        | GgmlOp::GatedLinearAttn
-        | GgmlOp::RwkvWkv7 => {
+        GgmlOp::RwkvWkv6 | GgmlOp::GatedLinearAttn | GgmlOp::RwkvWkv7 => {
             let src1_ne1 = node.src1().map(|s| s.ne[1] as usize).unwrap_or(1);
             n_threads.min(src1_ne1)
         }
 
-        GgmlOp::MapCustom1
-        | GgmlOp::MapCustom2
-        | GgmlOp::MapCustom3
-        | GgmlOp::Custom => {
+        GgmlOp::MapCustom1 | GgmlOp::MapCustom2 | GgmlOp::MapCustom3 | GgmlOp::Custom => {
             // op_param0 == -1 (GGML_N_TASKS_MAX) -> n_threads; else min(param, n_threads)
             if node.op_param0 == -1 {
                 n_threads
@@ -530,8 +533,7 @@ pub trait FusedDispatch<P> {
 
 /// Global fusion disable flag (mirrors `ggml_cpu_disable_fusion`).
 /// Set to `true` to bypass all fusion (e.g. for reference implementations).
-static DISABLE_FUSION: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static DISABLE_FUSION: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn set_fusion_disabled(disabled: bool) {
     DISABLE_FUSION.store(disabled, core::sync::atomic::Ordering::Relaxed);
@@ -624,7 +626,11 @@ pub fn fp32_to_fp16(src: &[f32], dst: &mut [u16]) {
     let n = src.len();
     let mut i = 0usize;
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "f16c"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "f16c"
+    ))]
     {
         use std::arch::x86_64::*;
         unsafe {
@@ -649,7 +655,11 @@ pub fn fp32_to_fp16(src: &[f32], dst: &mut [u16]) {
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512f"), target_feature = "f16c"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(target_feature = "avx512f"),
+        target_feature = "f16c"
+    ))]
     {
         use std::arch::x86_64::*;
         unsafe {
@@ -683,7 +693,11 @@ pub fn fp16_to_fp32(src: &[u16], dst: &mut [f32]) {
     let n = src.len();
     let mut i = 0usize;
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "f16c"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "f16c"
+    ))]
     {
         use std::arch::x86_64::*;
         unsafe {
@@ -708,7 +722,11 @@ pub fn fp16_to_fp32(src: &[u16], dst: &mut [f32]) {
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512f"), target_feature = "f16c"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(target_feature = "avx512f"),
+        target_feature = "f16c"
+    ))]
     {
         use std::arch::x86_64::*;
         unsafe {
@@ -762,7 +780,11 @@ pub fn bf16_to_fp32(src: &[u16], dst: &mut [f32]) {
     let n = src.len();
     let mut i = 0usize;
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx2"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx2"
+    ))]
     {
         use std::arch::x86_64::*;
         unsafe {
@@ -1020,7 +1042,11 @@ mod tests {
 
     #[test]
     fn graph_plan_softmax_scratch() {
-        let nodes = [make_plan_node(GgmlOp::SoftMax, GgmlType::F32, [128, 4, 1, 1])];
+        let nodes = [make_plan_node(
+            GgmlOp::SoftMax,
+            GgmlType::F32,
+            [128, 4, 1, 1],
+        )];
         let g = PlanGraph { nodes: &nodes };
         let plan = graph_plan(&g, 4);
         // SOFT_MAX needs F32 * ne[0] * n_tasks scratch + alignment padding.

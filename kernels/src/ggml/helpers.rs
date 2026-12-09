@@ -60,8 +60,10 @@ struct AlignedGELUTable([u8; 65536 * 2]);
 static GELU_TABLE_BYTES: AlignedGELUTable =
     AlignedGELUTable(*include_bytes!(concat!(env!("OUT_DIR"), "/gelu_table.bin")));
 
-static GELU_QUICK_TABLE_BYTES: AlignedGELUTable =
-    AlignedGELUTable(*include_bytes!(concat!(env!("OUT_DIR"), "/gelu_quick_table.bin")));
+static GELU_QUICK_TABLE_BYTES: AlignedGELUTable = AlignedGELUTable(*include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/gelu_quick_table.bin"
+)));
 
 /// GELU via f16 lookup table -- f32->f16 index + one load, zero tanh/exp.
 /// Matches llama.cpp ggml_vec_gelu_f32 table approach.
@@ -93,8 +95,10 @@ pub fn gelu_quick_f32_lut(x: f32) -> f32 {
 #[repr(align(4))]
 struct AlignedE8M0HalfTable([u8; 256 * 4]);
 
-static E8M0_HALF_TABLE: AlignedE8M0HalfTable =
-    AlignedE8M0HalfTable(*include_bytes!(concat!(env!("OUT_DIR"), "/e8m0_half_table.bin")));
+static E8M0_HALF_TABLE: AlignedE8M0HalfTable = AlignedE8M0HalfTable(*include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/e8m0_half_table.bin"
+)));
 
 /// Convert E8M0 exponent byte to f32, divided by 2: 2^(x-128).
 /// Matches llama.cpp GGML_CPU_E8M0_TO_FP32_HALF table lookup.
@@ -113,8 +117,10 @@ pub fn e8m0_to_f32_half(x: u8) -> f32 {
 #[repr(align(4))]
 struct AlignedUE4M3Table([u8; 256 * 4]);
 
-static UE4M3_TABLE: AlignedUE4M3Table =
-    AlignedUE4M3Table(*include_bytes!(concat!(env!("OUT_DIR"), "/ue4m3_table.bin")));
+static UE4M3_TABLE: AlignedUE4M3Table = AlignedUE4M3Table(*include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/ue4m3_table.bin"
+)));
 
 /// Convert UE4M3 byte to f32 via lookup table.
 /// Matches llama.cpp GGML_CPU_UE4M3_TO_FP32 table lookup.
@@ -278,7 +284,10 @@ mod tests {
             } else if byte >= 0x78 {
                 assert_eq!(re, 0x7E, "byte {byte:#04x} must saturate");
             } else {
-                assert_eq!(re, byte, "byte {byte:#04x}: decoded {v}, re-encoded {re:#04x}");
+                assert_eq!(
+                    re, byte,
+                    "byte {byte:#04x}: decoded {v}, re-encoded {re:#04x}"
+                );
             }
         }
         // ggml quirk: 0xFF is NOT the NaN slot (only 0x7F is), so it decodes
@@ -422,8 +431,7 @@ mod tests {
     #[test]
     fn gelu_lut_accuracy() {
         let test_vals = [
-            -10.0f32, -5.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0,
-            10.0,
+            -10.0f32, -5.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0,
         ];
         for &x in &test_vals {
             let lut = gelu_f32_lut(x);
@@ -444,8 +452,7 @@ mod tests {
     #[test]
     fn gelu_quick_lut_accuracy() {
         let test_vals = [
-            -10.0f32, -5.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0,
-            10.0,
+            -10.0f32, -5.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0,
         ];
         for &x in &test_vals {
             let lut = gelu_quick_f32_lut(x);

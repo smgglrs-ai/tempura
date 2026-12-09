@@ -12,15 +12,16 @@
 /// src1: conv1d.weight {d_conv, d_inner}
 /// dst:  {d_inner, n_t, n_seqs}
 pub fn ssm_conv_f32(
-    src0: &[f32], // {ncs, nr, n_s} row-major
-    src1: &[f32], // {nc, nr} row-major (weights)
-    dst:  &mut [f32], // {nr, n_t, n_s}
-    nc: usize,  // d_conv
-    ncs: usize, // d_conv - 1 + n_t
-    nr: usize,  // d_inner
-    n_t: usize, // tokens per sequence
-    n_s: usize, // number of sequences
-    ith: usize, nth: usize,
+    src0: &[f32],    // {ncs, nr, n_s} row-major
+    src1: &[f32],    // {nc, nr} row-major (weights)
+    dst: &mut [f32], // {nr, n_t, n_s}
+    nc: usize,       // d_conv
+    ncs: usize,      // d_conv - 1 + n_t
+    nr: usize,       // d_inner
+    n_t: usize,      // tokens per sequence
+    n_s: usize,      // number of sequences
+    ith: usize,
+    nth: usize,
 ) {
     let dr = (nr + nth - 1) / nth;
     let ir0 = dr * ith;
@@ -52,7 +53,11 @@ pub fn ssm_conv_f32(
 /// Softplus: log(1 + exp(x)), numerically stable version.
 #[inline]
 fn softplus(x: f32) -> f32 {
-    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + x.exp()).ln()
+    }
 }
 
 /// Translation of ggml_compute_forward_ssm_scan_f32 (scalar branch, Mamba-1 and Mamba-2).
@@ -73,12 +78,25 @@ fn softplus(x: f32) -> f32 {
 ///   y:   output attention [dim, n_head, n_seq_tokens, n_seqs]
 #[allow(clippy::too_many_arguments)]
 pub fn ssm_scan_f32(
-    s0_data: &[f32], s_data: &mut [f32], y_data: &mut [f32],
-    x_data:  &[f32], dt_data: &[f32],  a_data: &[f32],
-    b_data:  &[f32], c_data:  &[f32],  ids:    &[i32],
-    nc: i64, nr: i64, nh: i64, ng: i64, nt: i64, ns: i64,
-    k_param: i64, a_is_scalar: bool,
-    ith: usize, nth: usize,
+    s0_data: &[f32],
+    s_data: &mut [f32],
+    y_data: &mut [f32],
+    x_data: &[f32],
+    dt_data: &[f32],
+    a_data: &[f32],
+    b_data: &[f32],
+    c_data: &[f32],
+    ids: &[i32],
+    nc: i64,
+    nr: i64,
+    nh: i64,
+    ng: i64,
+    nt: i64,
+    ns: i64,
+    k_param: i64,
+    a_is_scalar: bool,
+    ith: usize,
+    nth: usize,
 ) {
     let dh = ((nh as usize) + nth - 1) / nth;
     let ih0 = (dh * ith) as i64;
@@ -86,17 +104,22 @@ pub fn ssm_scan_f32(
     let ih1 = ih1.min(nh);
 
     let s_off = (x_data.len()) as i64; // offset in floats into s_data
-    let nh = nh as usize; let nr = nr as usize; let nc = nc as usize;
-    let ng = ng as usize; let nt = nt as usize; let ns = ns as usize;
+    let nh = nh as usize;
+    let nr = nr as usize;
+    let nc = nc as usize;
+    let ng = ng as usize;
+    let nt = nt as usize;
+    let ns = ns as usize;
     let k_param = k_param as usize;
-    let ih0 = ih0 as usize; let ih1 = ih1 as usize;
+    let ih0 = ih0 as usize;
+    let ih1 = ih1 as usize;
 
     // stride in floats: nc * nr * nh per sequence slot
     let seq_stride = nc * nr * nh;
 
     for i3 in 0..ns {
         let s0_seq_base = ids[i3] as usize * seq_stride;
-        let s_seq_base  = i3 * seq_stride + s_off as usize;
+        let s_seq_base = i3 * seq_stride + s_off as usize;
 
         let s0_seq = &s0_data[s0_seq_base..s0_seq_base + seq_stride];
         // copy s0 -> s for this sequence slot (will be updated in-place below)
@@ -104,11 +127,11 @@ pub fn ssm_scan_f32(
 
         for i2 in 0..nt {
             // pointers into x, dt, B, C for token i2, seq i3
-            let x_base  = i2 * nr * nh + i3 * nt * nr * nh;
+            let x_base = i2 * nr * nh + i3 * nt * nr * nh;
             let dt_base = i2 * nh + i3 * nt * nh;
-            let b_base  = i2 * nc * ng + i3 * nt * nc * ng;
-            let c_base  = i2 * nc * ng + i3 * nt * nc * ng;
-            let y_base  = i2 * nh * nr + i3 * nt * nh * nr;
+            let b_base = i2 * nc * ng + i3 * nt * nc * ng;
+            let c_base = i2 * nc * ng + i3 * nt * nc * ng;
+            let y_base = i2 * nh * nr + i3 * nt * nh * nr;
 
             if a_is_scalar {
                 for h in ih0..ih1 {
@@ -175,10 +198,18 @@ pub fn ssm_scan_f32(
 ///   ne00, ne01, ne02: src0 shape (d_embd, width, height)
 ///   ne0, ne1, ne2, ne3: dst shape (d_embd, w, w, n_windows)
 pub fn win_part_f32(
-    src0: &[f32], dst: &mut [f32],
-    ne00: i64, ne01: i64, ne02: i64,
-    ne0: i64, ne1: i64, ne2: i64, ne3: i64,
-    nep0: i32, nep1: i32, w: i32,
+    src0: &[f32],
+    dst: &mut [f32],
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    ne3: i64,
+    nep0: i32,
+    nep1: i32,
+    w: i32,
 ) {
     assert_eq!(ne00, ne0);
     assert_eq!(ne3, (nep0 * nep1) as i64);
@@ -190,7 +221,8 @@ pub fn win_part_f32(
                     for i0 in 0..ne0 {
                         let i02 = py as i64 * w as i64 + i2;
                         let i01 = px as i64 * w as i64 + i1;
-                        let dst_idx = (i3 * ne2 * ne1 * ne0 + i2 * ne1 * ne0 + i1 * ne0 + i0) as usize;
+                        let dst_idx =
+                            (i3 * ne2 * ne1 * ne0 + i2 * ne1 * ne0 + i1 * ne0 + i0) as usize;
                         if i02 >= ne02 || i01 >= ne01 {
                             dst[dst_idx] = 0.0;
                         } else {
@@ -206,10 +238,14 @@ pub fn win_part_f32(
 
 /// Translation of ggml_compute_forward_win_unpart_f32.
 pub fn win_unpart_f32(
-    src0: &[f32], dst: &mut [f32],
+    src0: &[f32],
+    dst: &mut [f32],
     ne00: i64,
-    ne0: i64, ne1: i64, ne2: i64,
-    ne01: i64, ne02: i64,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    ne01: i64,
+    ne02: i64,
     w: i32,
 ) {
     assert_eq!(ne0, ne00);
@@ -222,7 +258,9 @@ pub fn win_unpart_f32(
                 let ip1 = i1 / w as i64;
                 let i02 = i2 % w as i64;
                 let i01 = i1 % w as i64;
-                let src_idx = ((ip2 * npx + ip1) * ne02 * ne01 * ne00 + i02 * ne01 * ne00 + i01 * ne00 + i0) as usize;
+                let src_idx =
+                    ((ip2 * npx + ip1) * ne02 * ne01 * ne00 + i02 * ne01 * ne00 + i01 * ne00 + i0)
+                        as usize;
                 let dst_idx = (i2 * ne1 * ne0 + i1 * ne0 + i0) as usize;
                 dst[dst_idx] = src0[src_idx];
             }
@@ -238,13 +276,20 @@ pub fn win_unpart_f32(
 /// state_init: initial state from src[5]
 #[allow(clippy::too_many_arguments)]
 pub fn rwkv_wkv6_f32(
-    k: &[f32], v: &[f32], r: &[f32],
-    time_faaaa: &[f32], time_decay: &[f32],
+    k: &[f32],
+    v: &[f32],
+    r: &[f32],
+    time_faaaa: &[f32],
+    time_decay: &[f32],
     state_init: &[f32],
     dst_data: &mut [f32],
     // state is written after the dst_data block
-    t_val: usize, c_val: usize, heads: usize, n_seqs: usize,
-    ith: usize, nth: usize,
+    t_val: usize,
+    c_val: usize,
+    heads: usize,
+    n_seqs: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let head_size = c_val / heads;
     let t_stride = heads * head_size; // == c_val
@@ -256,7 +301,9 @@ pub fn rwkv_wkv6_f32(
 
     // zero dst_data for token outputs
     if ith == 0 {
-        for x in dst_data[..t_val * c_val].iter_mut() { *x = 0.0; }
+        for x in dst_data[..t_val * c_val].iter_mut() {
+            *x = 0.0;
+        }
     }
 
     let state_base = t_val * c_val;
@@ -307,11 +354,20 @@ pub fn rwkv_wkv6_f32(
 /// Translation of ggml_compute_forward_rwkv_wkv7_f32 (scalar path).
 #[allow(clippy::too_many_arguments)]
 pub fn rwkv_wkv7_f32(
-    r: &[f32], w: &[f32], k: &[f32], v: &[f32], a: &[f32], b: &[f32],
+    r: &[f32],
+    w: &[f32],
+    k: &[f32],
+    v: &[f32],
+    a: &[f32],
+    b: &[f32],
     state_init: &[f32],
     dst_data: &mut [f32],
-    t_val: usize, c_val: usize, heads: usize, n_seqs: usize,
-    ith: usize, nth: usize,
+    t_val: usize,
+    c_val: usize,
+    heads: usize,
+    n_seqs: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let head_size = c_val / heads;
     let t_stride = heads * head_size;
@@ -360,7 +416,8 @@ pub fn rwkv_wkv7_f32(
                     } else {
                         dst_data[state_base + state_offset + h_2d_i_j_offset]
                     };
-                    let new_state = prev * w[t_h_j_offset] + v_val_s * k[t_h_j_offset] + sa * b[t_h_j_offset];
+                    let new_state =
+                        prev * w[t_h_j_offset] + v_val_s * k[t_h_j_offset] + sa * b[t_h_j_offset];
                     dst_data[state_base + state_offset + h_2d_i_j_offset] = new_state;
                     result += new_state * r[t_h_j_offset];
                 }
@@ -375,12 +432,19 @@ pub fn rwkv_wkv7_f32(
 /// Translation of ggml_compute_forward_gla_f32 (scalar #else path).
 #[allow(clippy::too_many_arguments)]
 pub fn gla_f32(
-    k: &[f32], v: &[f32], q: &[f32], g: &[f32],
+    k: &[f32],
+    v: &[f32],
+    q: &[f32],
+    g: &[f32],
     state_init: &[f32],
     dst_data: &mut [f32],
     scale: f32,
-    t_val: usize, c_val: usize, heads: usize, n_seqs: usize,
-    ith: usize, nth: usize,
+    t_val: usize,
+    c_val: usize,
+    heads: usize,
+    n_seqs: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let head_size = c_val / heads;
     let t_stride = heads * head_size;
@@ -391,7 +455,9 @@ pub fn gla_f32(
     let h_end = ((heads * (ith + 1)) / nth).min(heads);
 
     if ith == 0 {
-        for x in dst_data[..t_val * c_val].iter_mut() { *x = 0.0; }
+        for x in dst_data[..t_val * c_val].iter_mut() {
+            *x = 0.0;
+        }
     }
 
     let state_base = t_val * c_val;
@@ -441,11 +507,22 @@ pub fn gla_f32(
 /// `delta` and `state_work` are scratch buffers (per-thread).
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_net_one_chunk(
-    q: &[f32], k: &[f32], v: &[f32], g: &[f32], beta: &[f32], state_in: &[f32],
-    attn_out: &mut [f32], state_out: &mut [f32],
-    s_v: usize, h: usize, n_tokens: usize, n_seqs: usize,
-    k_param: usize, kda: bool, // kda = g.len() == S_v per token
-    ir0: usize, ir1: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    state_in: &[f32],
+    attn_out: &mut [f32],
+    state_out: &mut [f32],
+    s_v: usize,
+    h: usize,
+    n_tokens: usize,
+    n_seqs: usize,
+    k_param: usize,
+    kda: bool, // kda = g.len() == S_v per token
+    ir0: usize,
+    ir1: usize,
     scale: f32,
 ) {
     let h_sv = s_v; // dimension per head
@@ -466,15 +543,17 @@ pub fn gated_delta_net_one_chunk(
         let s_out_slice = &mut state_work[..];
 
         for t in 0..n_tokens {
-            let q_base   = iv3 * n_tokens * h * h_sv + t * h * h_sv + iv1 * h_sv;
-            let k_base   = iv3 * n_tokens * h * h_sv + t * h * h_sv + iv1 * h_sv;
-            let v_base   = iv3 * n_tokens * h * h_sv + t * h * h_sv + iv1 * h_sv;
+            let q_base = iv3 * n_tokens * h * h_sv + t * h * h_sv + iv1 * h_sv;
+            let k_base = iv3 * n_tokens * h * h_sv + t * h * h_sv + iv1 * h_sv;
+            let v_base = iv3 * n_tokens * h * h_sv + t * h * h_sv + iv1 * h_sv;
             let beta_val = beta[iv3 * n_tokens * h + t * h + iv1];
 
             if kda {
                 // exp(g) element-wise into delta
                 let g_base = iv3 * n_tokens * h * h_sv + t * h * h_sv + iv1 * h_sv;
-                for i in 0..h_sv { delta[i] = g[g_base + i].exp(); }
+                for i in 0..h_sv {
+                    delta[i] = g[g_base + i].exp();
+                }
                 // S[i][:] *= exp(g[i]) -- for each col j of M: M[j][i] *= delta[i]
                 for j in 0..h_sv {
                     for i in 0..h_sv {
@@ -484,13 +563,17 @@ pub fn gated_delta_net_one_chunk(
             } else {
                 let g_base = iv3 * n_tokens * h + t * h + iv1;
                 let eg = g[g_base].exp();
-                for x in s_out_slice.iter_mut() { *x *= eg; }
+                for x in s_out_slice.iter_mut() {
+                    *x *= eg;
+                }
             }
 
             // delta[j] = dot(row j of M, k) -- then delta[j] = (v[j] - delta[j]) * beta
             for j in 0..h_sv {
                 let mut sum = 0.0f32;
-                for i in 0..h_sv { sum += s_out_slice[j * h_sv + i] * k[k_base + i]; }
+                for i in 0..h_sv {
+                    sum += s_out_slice[j * h_sv + i] * k[k_base + i];
+                }
                 delta[j] = (v[v_base + j] - sum) * beta_val;
             }
 
@@ -508,7 +591,9 @@ pub fn gated_delta_net_one_chunk(
             let ao_base = (iv3 * n_tokens * h + t * h + iv1) * h_sv;
             for j in 0..h_sv {
                 let mut sum = 0.0f32;
-                for i in 0..h_sv { sum += s_out_slice[j * h_sv + i] * q[q_base + i]; }
+                for i in 0..h_sv {
+                    sum += s_out_slice[j * h_sv + i] * q[q_base + i];
+                }
                 attn_out[ao_base + j] = sum * scale;
             }
 
@@ -537,9 +622,13 @@ fn dsv4_hc_comb_norm_cols(comb: &mut [f32], eps: f32) {
     const HC: usize = 4;
     for idst in 0..HC {
         let mut sum = eps;
-        for isrc in 0..HC { sum += comb[idst + HC * isrc]; }
+        for isrc in 0..HC {
+            sum += comb[idst + HC * isrc];
+        }
         let inv = 1.0 / sum;
-        for isrc in 0..HC { comb[idst + HC * isrc] *= inv; }
+        for isrc in 0..HC {
+            comb[idst + HC * isrc] *= inv;
+        }
     }
 }
 
@@ -547,9 +636,13 @@ fn dsv4_hc_comb_norm_rows(comb: &mut [f32], eps: f32) {
     const HC: usize = 4;
     for isrc in 0..HC {
         let mut sum = eps;
-        for idst in 0..HC { sum += comb[idst + HC * isrc]; }
+        for idst in 0..HC {
+            sum += comb[idst + HC * isrc];
+        }
         let inv = 1.0 / sum;
-        for idst in 0..HC { comb[idst + HC * isrc] *= inv; }
+        for idst in 0..HC {
+            comb[idst + HC * isrc] *= inv;
+        }
     }
 }
 
@@ -560,9 +653,15 @@ fn dsv4_hc_comb_norm_rows(comb: &mut [f32], eps: f32) {
 /// dst: [hc, hc, n_tokens]
 #[allow(clippy::too_many_arguments)]
 pub fn dsv4_hc_comb_f32(
-    mixes: &[f32], scale: &[f32], base: &[f32], dst: &mut [f32],
-    n_tokens: usize, eps: f32, n_iter: i32,
-    ith: usize, nth: usize,
+    mixes: &[f32],
+    scale: &[f32],
+    base: &[f32],
+    dst: &mut [f32],
+    n_tokens: usize,
+    eps: f32,
+    n_iter: i32,
+    ith: usize,
+    nth: usize,
 ) {
     const HC: usize = 4;
     const COMB_OFFSET: usize = 2 * HC;
@@ -584,7 +683,9 @@ pub fn dsv4_hc_comb_f32(
                 let bv = base[COMB_OFFSET + idx];
                 let v = xv * scale_comb + bv;
                 comb[idx] = v;
-                if v > mx { mx = v; }
+                if v > mx {
+                    mx = v;
+                }
             }
             let mut sum = 0.0f32;
             for idst in 0..HC {
@@ -622,10 +723,16 @@ pub fn dsv4_hc_comb_f32(
 /// dst: [n_embd, n_tokens]
 #[allow(clippy::too_many_arguments)]
 pub fn dsv4_hc_pre_f32(
-    x: &[f32], weights: &[f32], dst: &mut [f32],
-    n_embd: usize, hc: usize, n_tokens: usize,
-    scale: f32, gated: bool,
-    ith: usize, nth: usize,
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+    n_embd: usize,
+    hc: usize,
+    n_tokens: usize,
+    scale: f32,
+    gated: bool,
+    ith: usize,
+    nth: usize,
 ) {
     let nr = n_embd * n_tokens;
     let dr = (nr + nth - 1) / nth;
@@ -659,10 +766,16 @@ pub fn dsv4_hc_pre_f32(
 /// dst: [n_embd, hc, n_tokens]
 #[allow(clippy::too_many_arguments)]
 pub fn dsv4_hc_post_f32(
-    x: &[f32], residual: &[f32], post: &[f32], comb: Option<&[f32]>,
+    x: &[f32],
+    residual: &[f32],
+    post: &[f32],
+    comb: Option<&[f32]>,
     dst: &mut [f32],
-    n_embd: usize, hc: usize, n_tokens: usize,
-    ith: usize, nth: usize,
+    n_embd: usize,
+    hc: usize,
+    n_tokens: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let nr = n_embd * hc * n_tokens;
     let dr = (nr + nth - 1) / nth;
@@ -670,9 +783,9 @@ pub fn dsv4_hc_post_f32(
     let ir1 = (ir0 + dr).min(nr);
 
     for ir in ir0..ir1 {
-        let i0   = ir % n_embd;
+        let i0 = ir % n_embd;
         let idst = (ir / n_embd) % hc;
-        let it   = ir / (n_embd * hc);
+        let it = ir / (n_embd * hc);
 
         let xv = x[i0 + it * n_embd];
         let pv = post[idst + it * hc];
@@ -697,10 +810,12 @@ pub fn dsv4_hc_post_f32(
 /// Translation of ggml_compute_forward_fwht_impl (f32 specialization, scalar path).
 /// src: flat contiguous [ne13 * ne12 * ne11 * n], dst: same shape
 pub fn fwht_f32(
-    src: &[f32], dst: &mut [f32],
-    n: usize, // must be power of 2
+    src: &[f32],
+    dst: &mut [f32],
+    n: usize,  // must be power of 2
     nr: usize, // ne11 * ne12 * ne13
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     assert!(n.is_power_of_two());
     let scale = 1.0 / (n as f32).sqrt();
@@ -722,7 +837,7 @@ pub fn fwht_f32(
                 for j in 0..len {
                     let u = dst[row_base + i + j];
                     let v = dst[row_base + i + len + j];
-                    dst[row_base + i + j]       = u + v;
+                    dst[row_base + i + j] = u + v;
                     dst[row_base + i + len + j] = u - v;
                 }
                 i += 2 * len;

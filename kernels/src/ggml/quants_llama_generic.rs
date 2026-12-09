@@ -3,7 +3,7 @@
 //! Algorithm identical to llama.cpp; no SIMD, no optimization.
 
 use super::blocks::*;
-use super::helpers::{f16_to_f32, e8m0_to_f32_half, ue4m3_to_f32};
+use super::helpers::{e8m0_to_f32_half, f16_to_f32, ue4m3_to_f32};
 use super::iq_tables::*;
 
 const QK_K: usize = 256;
@@ -38,14 +38,46 @@ pub fn ggml_vec_dot_q1_0_q8_0_generic(n: usize, x: &[BlockQ1_0], y: &[BlockQ8_0]
             for b in 0..4usize {
                 let mask = bits[b] as u32;
                 let base = b * 8;
-                sumi_block += if mask & 0x01 != 0 { qy[base + 0] as i32 } else { -(qy[base + 0] as i32) };
-                sumi_block += if mask & 0x02 != 0 { qy[base + 1] as i32 } else { -(qy[base + 1] as i32) };
-                sumi_block += if mask & 0x04 != 0 { qy[base + 2] as i32 } else { -(qy[base + 2] as i32) };
-                sumi_block += if mask & 0x08 != 0 { qy[base + 3] as i32 } else { -(qy[base + 3] as i32) };
-                sumi_block += if mask & 0x10 != 0 { qy[base + 4] as i32 } else { -(qy[base + 4] as i32) };
-                sumi_block += if mask & 0x20 != 0 { qy[base + 5] as i32 } else { -(qy[base + 5] as i32) };
-                sumi_block += if mask & 0x40 != 0 { qy[base + 6] as i32 } else { -(qy[base + 6] as i32) };
-                sumi_block += if mask & 0x80 != 0 { qy[base + 7] as i32 } else { -(qy[base + 7] as i32) };
+                sumi_block += if mask & 0x01 != 0 {
+                    qy[base + 0] as i32
+                } else {
+                    -(qy[base + 0] as i32)
+                };
+                sumi_block += if mask & 0x02 != 0 {
+                    qy[base + 1] as i32
+                } else {
+                    -(qy[base + 1] as i32)
+                };
+                sumi_block += if mask & 0x04 != 0 {
+                    qy[base + 2] as i32
+                } else {
+                    -(qy[base + 2] as i32)
+                };
+                sumi_block += if mask & 0x08 != 0 {
+                    qy[base + 3] as i32
+                } else {
+                    -(qy[base + 3] as i32)
+                };
+                sumi_block += if mask & 0x10 != 0 {
+                    qy[base + 4] as i32
+                } else {
+                    -(qy[base + 4] as i32)
+                };
+                sumi_block += if mask & 0x20 != 0 {
+                    qy[base + 5] as i32
+                } else {
+                    -(qy[base + 5] as i32)
+                };
+                sumi_block += if mask & 0x40 != 0 {
+                    qy[base + 6] as i32
+                } else {
+                    -(qy[base + 6] as i32)
+                };
+                sumi_block += if mask & 0x80 != 0 {
+                    qy[base + 7] as i32
+                } else {
+                    -(qy[base + 7] as i32)
+                };
             }
 
             sumi += d1 * sumi_block as f32;
@@ -137,7 +169,7 @@ pub fn ggml_vec_dot_q4_1_q8_1_generic(n: usize, x: &[BlockQ4_1], y: &[BlockQ8_1]
 
         let sumi = sumi0 + sumi1;
         sumf += (f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d)) * sumi as f32
-              + f16_to_f32(x[ib].m) * f16_to_f32(y[ib].s);
+            + f16_to_f32(x[ib].m) * f16_to_f32(y[ib].s);
     }
 
     sumf
@@ -155,7 +187,8 @@ pub fn ggml_vec_dot_mxfp4_q8_0_generic(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_
         let mut sumi2 = 0i32;
         for j in 0..QK_MXFP4 / 2 {
             sumi1 += y[ib].qs[j] as i32 * KVALUES_MXFP4[(x[ib].qs[j] & 0xf) as usize] as i32;
-            sumi2 += y[ib].qs[j + QK_MXFP4 / 2] as i32 * KVALUES_MXFP4[(x[ib].qs[j] >> 4) as usize] as i32;
+            sumi2 += y[ib].qs[j + QK_MXFP4 / 2] as i32
+                * KVALUES_MXFP4[(x[ib].qs[j] >> 4) as usize] as i32;
         }
         sumf += d * (sumi1 + sumi2) as f32;
     }
@@ -181,9 +214,9 @@ pub fn ggml_vec_dot_nvfp4_q8_0_generic(n: usize, x: &[BlockNvfp4], y: &[BlockQ8_
             for j in 0..QK_NVFP4_SUB / 2 {
                 let qv = x[ib].qs[s_idx * (QK_NVFP4_SUB / 2) + j];
                 sumi_lo += y[2 * ib + q8_block].qs[q8_off + j] as i32
-                         * KVALUES_MXFP4[(qv & 0xf) as usize] as i32;
+                    * KVALUES_MXFP4[(qv & 0xf) as usize] as i32;
                 sumi_hi += y[2 * ib + q8_block].qs[q8_off + j + QK_NVFP4_SUB / 2] as i32
-                         * KVALUES_MXFP4[(qv >> 4) as usize] as i32;
+                    * KVALUES_MXFP4[(qv >> 4) as usize] as i32;
             }
 
             sumf += dy * d * (sumi_lo + sumi_hi) as f32;
@@ -210,7 +243,7 @@ pub fn ggml_vec_dot_q5_0_q8_0_generic(n: usize, x: &[BlockQ5_0], y: &[BlockQ8_0]
 
         for j in 0..qk / 2 {
             let xh_0 = (((qh & (1u32 << (j + 0))) >> (j + 0)) << 4) as u8;
-            let xh_1 = (((qh & (1u32 << (j + 16))) >> (j + 12))) as u8;
+            let xh_1 = ((qh & (1u32 << (j + 16))) >> (j + 12)) as u8;
 
             let x0 = (((x[ib].qs[j] & 0x0F) | xh_0) as i8 as i32) - 16;
             let x1 = (((x[ib].qs[j] >> 4) | xh_1) as i8 as i32) - 16;
@@ -241,7 +274,7 @@ pub fn ggml_vec_dot_q5_1_q8_1_generic(n: usize, x: &[BlockQ5_1], y: &[BlockQ8_1]
 
         for j in 0..qk / 2 {
             let xh_0 = (((qh >> (j + 0)) << 4) & 0x10) as u8;
-            let xh_1 = (((qh >> (j + 12))) & 0x10) as u8;
+            let xh_1 = ((qh >> (j + 12)) & 0x10) as u8;
 
             let x0 = ((x[ib].qs[j] & 0xF) | xh_0) as i32;
             let x1 = ((x[ib].qs[j] >> 4) | xh_1) as i32;
@@ -252,7 +285,7 @@ pub fn ggml_vec_dot_q5_1_q8_1_generic(n: usize, x: &[BlockQ5_1], y: &[BlockQ8_1]
 
         let sumi = sumi0 + sumi1;
         sumf += (f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d)) * sumi as f32
-              + f16_to_f32(x[ib].m) * f16_to_f32(y[ib].s);
+            + f16_to_f32(x[ib].m) * f16_to_f32(y[ib].s);
     }
 
     sumf
@@ -343,7 +376,7 @@ pub fn ggml_vec_dot_tq2_0_q8_k_generic(n: usize, x: &[BlockTQ2_0], y: &[BlockQ8K
             for l in 0..4usize {
                 for k in 0..32usize {
                     sumi += y[i].qs[j * 4 + l * 32 + k] as i32
-                          * (((x[i].qs[j + k] >> (l * 2)) & 3) as i32 - 1);
+                        * (((x[i].qs[j + k] >> (l * 2)) & 3) as i32 - 1);
                 }
             }
             j += 32;
@@ -429,35 +462,57 @@ pub fn ggml_vec_dot_q3_k_q8_k_generic(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) 
         let hm = &x[i].hmask;
         let q8 = &y[i].qs;
 
-        for v in aux32.iter_mut() { *v = 0; }
+        for v in aux32.iter_mut() {
+            *v = 0;
+        }
 
         let mut a_off = 0usize;
         let mut m = 1u8;
         let mut j = 0usize;
         while j < QK_K {
-            for l in 0..32usize { aux8[a_off + l] = (q3[l + j / 4] & 3) as i8; }
             for l in 0..32usize {
-                if hm[l] & m == 0 { aux8[a_off + l] -= 4; }
+                aux8[a_off + l] = (q3[l + j / 4] & 3) as i8;
             }
-            a_off += 32; m <<= 1;
+            for l in 0..32usize {
+                if hm[l] & m == 0 {
+                    aux8[a_off + l] -= 4;
+                }
+            }
+            a_off += 32;
+            m <<= 1;
 
-            for l in 0..32usize { aux8[a_off + l] = ((q3[l + j / 4] >> 2) & 3) as i8; }
             for l in 0..32usize {
-                if hm[l] & m == 0 { aux8[a_off + l] -= 4; }
+                aux8[a_off + l] = ((q3[l + j / 4] >> 2) & 3) as i8;
             }
-            a_off += 32; m <<= 1;
+            for l in 0..32usize {
+                if hm[l] & m == 0 {
+                    aux8[a_off + l] -= 4;
+                }
+            }
+            a_off += 32;
+            m <<= 1;
 
-            for l in 0..32usize { aux8[a_off + l] = ((q3[l + j / 4] >> 4) & 3) as i8; }
             for l in 0..32usize {
-                if hm[l] & m == 0 { aux8[a_off + l] -= 4; }
+                aux8[a_off + l] = ((q3[l + j / 4] >> 4) & 3) as i8;
             }
-            a_off += 32; m <<= 1;
+            for l in 0..32usize {
+                if hm[l] & m == 0 {
+                    aux8[a_off + l] -= 4;
+                }
+            }
+            a_off += 32;
+            m <<= 1;
 
-            for l in 0..32usize { aux8[a_off + l] = ((q3[l + j / 4] >> 6) & 3) as i8; }
             for l in 0..32usize {
-                if hm[l] & m == 0 { aux8[a_off + l] -= 4; }
+                aux8[a_off + l] = ((q3[l + j / 4] >> 6) & 3) as i8;
             }
-            a_off += 32; m <<= 1;
+            for l in 0..32usize {
+                if hm[l] & m == 0 {
+                    aux8[a_off + l] -= 4;
+                }
+            }
+            a_off += 32;
+            m <<= 1;
 
             j += 128;
         }
@@ -474,28 +529,40 @@ pub fn ggml_vec_dot_q3_k_q8_k_generic(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) 
         auxs[1] = (auxs[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
 
         // scales is reinterpretation of auxs as [i8] (little-endian bytes)
-        let scale_byte = |idx: usize| -> i8 {
-            ((auxs[idx / 4] >> (8 * (idx % 4))) & 0xff) as i8
-        };
+        let scale_byte = |idx: usize| -> i8 { ((auxs[idx / 4] >> (8 * (idx % 4))) & 0xff) as i8 };
 
         a_off = 0;
         let mut q8_off = 0usize;
         for jj in 0..QK_K / 16 {
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
             let sc_j = scale_byte(jj) as i32 - 32;
-            for l in 0..8usize { aux32[l] += sc_j * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux32[l] += sc_j * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += sc_j * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += sc_j * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
         }
 
         let d = f16_to_f32(x[i].d) * y[i].d;
-        for l in 0..8usize { sums[l] += d * aux32[l] as f32; }
+        for l in 0..8usize {
+            sums[l] += d * aux32[l] as f32;
+        }
     }
 
-    for l in 0..8usize { sumf += sums[l]; }
+    for l in 0..8usize {
+        sumf += sums[l];
+    }
     sumf
 }
 
@@ -519,16 +586,22 @@ pub fn ggml_vec_dot_q4_k_q8_k_generic(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) 
         let q4 = &x[i].qs;
         let q8 = &y[i].qs;
 
-        for v in aux32.iter_mut() { *v = 0; }
+        for v in aux32.iter_mut() {
+            *v = 0;
+        }
 
         // Unpack nibbles
         let mut a_off = 0usize;
         let mut q4_off = 0usize;
         let mut _jj = 0usize;
         while _jj < QK_K / 64 {
-            for l in 0..32usize { aux8[a_off + l] = (q4[q4_off + l] & 0xF) as i8; }
+            for l in 0..32usize {
+                aux8[a_off + l] = (q4[q4_off + l] & 0xF) as i8;
+            }
             a_off += 32;
-            for l in 0..32usize { aux8[a_off + l] = (q4[q4_off + l] >> 4) as i8; }
+            for l in 0..32usize {
+                aux8[a_off + l] = (q4[q4_off + l] >> 4) as i8;
+            }
             a_off += 32;
             q4_off += 32;
             _jj += 1;
@@ -547,9 +620,7 @@ pub fn ggml_vec_dot_q4_k_q8_k_generic(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) 
         utmp[0] &= kmask1;
 
         // scales = (const uint8_t*)&utmp[0], mins = (const uint8_t*)&utmp[2]
-        let scale_byte = |idx: usize| -> u8 {
-            ((utmp[idx / 4] >> (8 * (idx % 4))) & 0xff) as u8
-        };
+        let scale_byte = |idx: usize| -> u8 { ((utmp[idx / 4] >> (8 * (idx % 4))) & 0xff) as u8 };
         let min_byte = |idx: usize| -> u8 {
             // mins starts at utmp[2], so base offset is 8
             ((utmp[(idx + 8) / 4] >> (8 * ((idx + 8) % 4))) & 0xff) as u8
@@ -567,31 +638,55 @@ pub fn ggml_vec_dot_q4_k_q8_k_generic(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) 
             let scale = scale_byte(is) as i32;
             is += 1;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
         }
 
         let d = f16_to_f32(x[i].d) * y[i].d;
-        for l in 0..8usize { sums[l] += d * aux32[l] as f32; }
+        for l in 0..8usize {
+            sums[l] += d * aux32[l] as f32;
+        }
 
         let dmin = f16_to_f32(x[i].dmin) * y[i].d;
         sumf -= dmin * sumi as f32;
     }
 
-    for l in 0..8usize { sumf += sums[l]; }
+    for l in 0..8usize {
+        sumf += sums[l];
+    }
     sumf
 }
 
@@ -616,20 +711,36 @@ pub fn ggml_vec_dot_q5_k_q8_k_generic(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) 
         let hm = &x[i].qh;
         let q8 = &y[i].qs;
 
-        for v in aux32.iter_mut() { *v = 0; }
+        for v in aux32.iter_mut() {
+            *v = 0;
+        }
 
         let mut a_off = 0usize;
         let mut q4_off = 0usize;
         let mut m = 1u8;
         let mut _jj = 0usize;
         while _jj < QK_K / 64 {
-            for l in 0..32usize { aux8[a_off + l] = (q4[q4_off + l] & 0xF) as i8; }
-            for l in 0..32usize { if hm[l] & m != 0 { aux8[a_off + l] += 16; } }
-            a_off += 32; m <<= 1;
+            for l in 0..32usize {
+                aux8[a_off + l] = (q4[q4_off + l] & 0xF) as i8;
+            }
+            for l in 0..32usize {
+                if hm[l] & m != 0 {
+                    aux8[a_off + l] += 16;
+                }
+            }
+            a_off += 32;
+            m <<= 1;
 
-            for l in 0..32usize { aux8[a_off + l] = (q4[q4_off + l] >> 4) as i8; }
-            for l in 0..32usize { if hm[l] & m != 0 { aux8[a_off + l] += 16; } }
-            a_off += 32; m <<= 1;
+            for l in 0..32usize {
+                aux8[a_off + l] = (q4[q4_off + l] >> 4) as i8;
+            }
+            for l in 0..32usize {
+                if hm[l] & m != 0 {
+                    aux8[a_off + l] += 16;
+                }
+            }
+            a_off += 32;
+            m <<= 1;
 
             q4_off += 32;
             _jj += 1;
@@ -646,12 +757,9 @@ pub fn ggml_vec_dot_q5_k_q8_k_generic(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) 
         utmp[2] = uaux;
         utmp[0] &= kmask1;
 
-        let scale_byte = |idx: usize| -> u8 {
-            ((utmp[idx / 4] >> (8 * (idx % 4))) & 0xff) as u8
-        };
-        let min_byte = |idx: usize| -> u8 {
-            ((utmp[(idx + 8) / 4] >> (8 * ((idx + 8) % 4))) & 0xff) as u8
-        };
+        let scale_byte = |idx: usize| -> u8 { ((utmp[idx / 4] >> (8 * (idx % 4))) & 0xff) as u8 };
+        let min_byte =
+            |idx: usize| -> u8 { ((utmp[(idx + 8) / 4] >> (8 * ((idx + 8) % 4))) & 0xff) as u8 };
 
         let mut sumi = 0i32;
         for jj in 0..QK_K / 16 {
@@ -665,31 +773,55 @@ pub fn ggml_vec_dot_q5_k_q8_k_generic(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) 
             let scale = scale_byte(is) as i32;
             is += 1;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
         }
 
         let d = f16_to_f32(x[i].d) * y[i].d;
-        for l in 0..8usize { sums[l] += d * aux32[l] as f32; }
+        for l in 0..8usize {
+            sums[l] += d * aux32[l] as f32;
+        }
 
         let dmin = f16_to_f32(x[i].dmin) * y[i].d;
         sumf -= dmin * sumi as f32;
     }
 
-    for l in 0..8usize { sumf += sums[l]; }
+    for l in 0..8usize {
+        sumf += sums[l];
+    }
     sumf
 }
 
@@ -708,7 +840,9 @@ pub fn ggml_vec_dot_q6_k_q8_k_generic(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) 
         let qh = &x[i].qh;
         let q8 = &y[i].qs;
 
-        for v in aux32.iter_mut() { *v = 0; }
+        for v in aux32.iter_mut() {
+            *v = 0;
+        }
 
         let mut a_off = 0usize;
         let mut q4_off = 0usize;
@@ -716,10 +850,14 @@ pub fn ggml_vec_dot_q6_k_q8_k_generic(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) 
         let mut j = 0usize;
         while j < QK_K {
             for l in 0..32usize {
-                aux8[a_off + l + 0]  = (((q4[q4_off + l + 0]  & 0xF) | (((qh[qh_off + l] >> 0) & 3) << 4)) as i8) - 32;
-                aux8[a_off + l + 32] = (((q4[q4_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i8) - 32;
-                aux8[a_off + l + 64] = (((q4[q4_off + l + 0]  >> 4)  | (((qh[qh_off + l] >> 4) & 3) << 4)) as i8) - 32;
-                aux8[a_off + l + 96] = (((q4[q4_off + l + 32] >> 4)  | (((qh[qh_off + l] >> 6) & 3) << 4)) as i8) - 32;
+                aux8[a_off + l + 0] =
+                    (((q4[q4_off + l + 0] & 0xF) | (((qh[qh_off + l] >> 0) & 3) << 4)) as i8) - 32;
+                aux8[a_off + l + 32] =
+                    (((q4[q4_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i8) - 32;
+                aux8[a_off + l + 64] =
+                    (((q4[q4_off + l + 0] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i8) - 32;
+                aux8[a_off + l + 96] =
+                    (((q4[q4_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i8) - 32;
             }
             a_off += 128;
             q4_off += 64;
@@ -734,20 +872,34 @@ pub fn ggml_vec_dot_q6_k_q8_k_generic(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) 
             let scale = x[i].scales[is] as i32;
             is += 1;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
 
-            for l in 0..8usize { aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16; }
-            for l in 0..8usize { aux32[l] += scale * aux16[l] as i32; }
-            q8_off += 8; a_off += 8;
+            for l in 0..8usize {
+                aux16[l] = q8[q8_off + l] as i16 * aux8[a_off + l] as i16;
+            }
+            for l in 0..8usize {
+                aux32[l] += scale * aux16[l] as i32;
+            }
+            q8_off += 8;
+            a_off += 8;
         }
 
         let d = f16_to_f32(x[i].d) * y[i].d;
-        for l in 0..8usize { sums[l] += d * aux32[l] as f32; }
+        for l in 0..8usize {
+            sums[l] += d * aux32[l] as f32;
+        }
     }
 
-    for l in 0..8usize { sumf += sums[l]; }
+    for l in 0..8usize {
+        sumf += sums[l];
+    }
     sumf
 }
 
@@ -780,7 +932,11 @@ pub fn ggml_vec_dot_iq2_xxs_q8_k_generic(n: usize, x: &[BlockIQ2XXS], y: &[Block
                 let grid = IQ2XXS_GRID[aux8_bytes[l] as usize].to_le_bytes();
                 let signs = KSIGNS_IQ2XS[((aux32_1 >> (7 * l)) & 127) as usize];
                 for j in 0..8usize {
-                    let sign = if signs & KMASK_IQ2XS[j] != 0 { -1i32 } else { 1i32 };
+                    let sign = if signs & KMASK_IQ2XS[j] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
                     sumi += grid[j] as i32 * q8[q8_off + j] as i32 * sign;
                 }
                 q8_off += 8;
@@ -814,7 +970,11 @@ pub fn ggml_vec_dot_iq2_xs_q8_k_generic(n: usize, x: &[BlockIQ2XS], y: &[BlockQ8
                 let grid = IQ2XS_GRID[(q2[q2_off + l] & 511) as usize].to_le_bytes();
                 let signs = KSIGNS_IQ2XS[(q2[q2_off + l] >> 9) as usize];
                 for j in 0..8usize {
-                    let sign = if signs & KMASK_IQ2XS[j] != 0 { -1i32 } else { 1i32 };
+                    let sign = if signs & KMASK_IQ2XS[j] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
                     sumi += grid[j] as i32 * q8[q8_off + j] as i32 * sign;
                 }
                 q8_off += 8;
@@ -825,7 +985,11 @@ pub fn ggml_vec_dot_iq2_xs_q8_k_generic(n: usize, x: &[BlockIQ2XS], y: &[BlockQ8
                 let grid = IQ2XS_GRID[(q2[q2_off + l] & 511) as usize].to_le_bytes();
                 let signs = KSIGNS_IQ2XS[(q2[q2_off + l] >> 9) as usize];
                 for j in 0..8usize {
-                    let sign = if signs & KMASK_IQ2XS[j] != 0 { -1i32 } else { 1i32 };
+                    let sign = if signs & KMASK_IQ2XS[j] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
                     sumi += grid[j] as i32 * q8[q8_off + j] as i32 * sign;
                 }
                 q8_off += 8;
@@ -862,21 +1026,29 @@ pub fn ggml_vec_dot_iq2_s_q8_k_generic(n: usize, x: &[BlockIQ2S], y: &[BlockQ8K]
             let mut sumi2 = 0i32;
 
             for l in 0..2usize {
-                let grid_idx = (qs[qs_off + l] as usize)
-                             | ((qh[ib32] as usize) << (8 - 2 * l) & 0x300);
+                let grid_idx =
+                    (qs[qs_off + l] as usize) | ((qh[ib32] as usize) << (8 - 2 * l) & 0x300);
                 let grid = IQ2S_GRID[grid_idx].to_le_bytes();
                 for j in 0..8usize {
-                    let sign = if qs[signs_off + l] & KMASK_IQ2XS[j] != 0 { -1i32 } else { 1i32 };
+                    let sign = if qs[signs_off + l] & KMASK_IQ2XS[j] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
                     sumi1 += q8[q8_off + j] as i32 * grid[j] as i32 * sign;
                 }
                 q8_off += 8;
             }
             for l in 2..4usize {
-                let grid_idx = (qs[qs_off + l] as usize)
-                             | ((qh[ib32] as usize) << (8 - 2 * l) & 0x300);
+                let grid_idx =
+                    (qs[qs_off + l] as usize) | ((qh[ib32] as usize) << (8 - 2 * l) & 0x300);
                 let grid = IQ2S_GRID[grid_idx].to_le_bytes();
                 for j in 0..8usize {
-                    let sign = if qs[signs_off + l] & KMASK_IQ2XS[j] != 0 { -1i32 } else { 1i32 };
+                    let sign = if qs[signs_off + l] & KMASK_IQ2XS[j] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
                     sumi2 += q8[q8_off + j] as i32 * grid[j] as i32 * sign;
                 }
                 q8_off += 8;
@@ -923,8 +1095,16 @@ pub fn ggml_vec_dot_iq3_xxs_q8_k_generic(n: usize, x: &[BlockIQ3XXS], y: &[Block
                 let grid2 = IQ3XXS_GRID[q3[q3_off + 2 * l + 1] as usize].to_le_bytes();
                 let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
                 for j in 0..4usize {
-                    let s0 = if signs & KMASK_IQ2XS[j + 0] != 0 { -1i32 } else { 1i32 };
-                    let s4 = if signs & KMASK_IQ2XS[j + 4] != 0 { -1i32 } else { 1i32 };
+                    let s0 = if signs & KMASK_IQ2XS[j + 0] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
+                    let s4 = if signs & KMASK_IQ2XS[j + 4] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
                     sumi += grid1[j] as i32 * q8[q8_off + j + 0] as i32 * s0;
                     sumi += grid2[j] as i32 * q8[q8_off + j + 4] as i32 * s4;
                 }
@@ -946,8 +1126,8 @@ pub fn ggml_vec_dot_iq3_s_q8_k_generic(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]
     let mut sumf = 0.0f32;
     for i in 0..nb {
         let d = f16_to_f32(x[i].d) * y[i].d;
-        let qs = &x[i].qs;     // [u8; 64]
-        let qh = &x[i].qh;     // [u8; 8]
+        let qs = &x[i].qs; // [u8; 64]
+        let qh = &x[i].qh; // [u8; 8]
         let signs = &x[i].signs; // [u8; 32]
         let q8 = &y[i].qs;
         let mut bsum = 0i32;
@@ -962,14 +1142,22 @@ pub fn ggml_vec_dot_iq3_s_q8_k_generic(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]
             let mut sumi = 0i32;
             for l in 0..4usize {
                 let g1_idx = (qs[qs_off + 2 * l + 0] as usize)
-                           | (((qh[ib32 + 0] as usize) << (8 - 2 * l)) & 256);
+                    | (((qh[ib32 + 0] as usize) << (8 - 2 * l)) & 256);
                 let g2_idx = (qs[qs_off + 2 * l + 1] as usize)
-                           | (((qh[ib32 + 0] as usize) << (7 - 2 * l)) & 256);
+                    | (((qh[ib32 + 0] as usize) << (7 - 2 * l)) & 256);
                 let grid1 = IQ3S_GRID[g1_idx].to_le_bytes();
                 let grid2 = IQ3S_GRID[g2_idx].to_le_bytes();
                 for j in 0..4usize {
-                    let s0 = if signs[signs_off + l] & KMASK_IQ2XS[j + 0] != 0 { -1i32 } else { 1i32 };
-                    let s4 = if signs[signs_off + l] & KMASK_IQ2XS[j + 4] != 0 { -1i32 } else { 1i32 };
+                    let s0 = if signs[signs_off + l] & KMASK_IQ2XS[j + 0] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
+                    let s4 = if signs[signs_off + l] & KMASK_IQ2XS[j + 4] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
                     sumi += grid1[j] as i32 * q8[q8_off + j + 0] as i32 * s0;
                     sumi += grid2[j] as i32 * q8[q8_off + j + 4] as i32 * s4;
                 }
@@ -982,14 +1170,22 @@ pub fn ggml_vec_dot_iq3_s_q8_k_generic(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]
             sumi = 0;
             for l in 0..4usize {
                 let g1_idx = (qs[qs_off + 2 * l + 0] as usize)
-                           | (((qh[ib32 + 1] as usize) << (8 - 2 * l)) & 256);
+                    | (((qh[ib32 + 1] as usize) << (8 - 2 * l)) & 256);
                 let g2_idx = (qs[qs_off + 2 * l + 1] as usize)
-                           | (((qh[ib32 + 1] as usize) << (7 - 2 * l)) & 256);
+                    | (((qh[ib32 + 1] as usize) << (7 - 2 * l)) & 256);
                 let grid1 = IQ3S_GRID[g1_idx].to_le_bytes();
                 let grid2 = IQ3S_GRID[g2_idx].to_le_bytes();
                 for j in 0..4usize {
-                    let s0 = if signs[signs_off + l] & KMASK_IQ2XS[j + 0] != 0 { -1i32 } else { 1i32 };
-                    let s4 = if signs[signs_off + l] & KMASK_IQ2XS[j + 4] != 0 { -1i32 } else { 1i32 };
+                    let s0 = if signs[signs_off + l] & KMASK_IQ2XS[j + 0] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
+                    let s4 = if signs[signs_off + l] & KMASK_IQ2XS[j + 4] != 0 {
+                        -1i32
+                    } else {
+                        1i32
+                    };
                     sumi += grid1[j] as i32 * q8[q8_off + j + 0] as i32 * s0;
                     sumi += grid2[j] as i32 * q8[q8_off + j + 4] as i32 * s4;
                 }
@@ -1026,8 +1222,8 @@ pub fn ggml_vec_dot_iq1_s_q8_k_generic(n: usize, x: &[BlockIQ1S], y: &[BlockQ8K]
             let delta: i32 = if qh[ib] & 0x8000 != 0 { -1 } else { 1 };
             let mut lsum = 0i32;
             for l in 0..4usize {
-                let grid_idx = (qs[qs_off + l] as usize)
-                             | (((qh[ib] as usize >> (3 * l)) & 7) << 8);
+                let grid_idx =
+                    (qs[qs_off + l] as usize) | (((qh[ib] as usize >> (3 * l)) & 7) << 8);
                 let grid = IQ1S_GRID[grid_idx].to_le_bytes();
                 for j in 0..8usize {
                     lsum += q8[q8_off + j] as i32 * grid[j] as i8 as i32;
@@ -1065,10 +1261,8 @@ pub fn ggml_vec_dot_iq1_m_q8_k_generic(n: usize, x: &[BlockIQ1M], y: &[BlockQ8K]
         ];
 
         // iq1m_scale_t union: scale.u16 = ...; then interpret as f16
-        let scale_u16 = (sc[0] >> 12)
-                      | ((sc[1] >> 8) & 0x00f0)
-                      | ((sc[2] >> 4) & 0x0f00)
-                      | (sc[3] & 0xf000);
+        let scale_u16 =
+            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
         let scale_f = f16_to_f32(scale_u16);
 
         let mut sumi1 = 0i32;
@@ -1088,8 +1282,8 @@ pub fn ggml_vec_dot_iq1_m_q8_k_generic(n: usize, x: &[BlockIQ1M], y: &[BlockQ8K]
 
             for l in 0..4usize {
                 let qh_byte = qh[qh_off + l / 2];
-                let grid_idx = (qs[qs_off + l] as usize)
-                             | (((qh_byte as usize) << (8 - 4 * (l % 2))) & 0x700);
+                let grid_idx =
+                    (qs[qs_off + l] as usize) | (((qh_byte as usize) << (8 - 4 * (l % 2))) & 0x700);
                 let grid = IQ1S_GRID[grid_idx].to_le_bytes();
                 let mut lsum1 = 0i32;
                 let mut lsum2 = 0i32;
@@ -1128,7 +1322,8 @@ pub fn ggml_vec_dot_iq4_nl_q8_0_generic(n: usize, x: &[BlockIQ4NL], y: &[BlockQ8
         let mut sumi2 = 0i32;
         for j in 0..QK4_NL / 2 {
             sumi1 += y[ib].qs[j] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] & 0xf) as usize] as i32;
-            sumi2 += y[ib].qs[j + QK4_NL / 2] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] >> 4) as usize] as i32;
+            sumi2 +=
+                y[ib].qs[j + QK4_NL / 2] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] >> 4) as usize] as i32;
         }
         sumf += d * (sumi1 + sumi2) as f32;
     }
@@ -1159,17 +1354,22 @@ pub fn ggml_vec_dot_iq4_xs_q8_k_generic(n: usize, x: &[BlockIQ4XS], y: &[BlockQ8
             let mut sumi1 = 0i32;
             let mut sumi2 = 0i32;
             for j in 0..16usize {
-                sumi1 += q8[q8_off + j] as i32 * KVALUES_IQ4NL[(qs[qs_off + j] & 0xf) as usize] as i32;
-                sumi2 += q8[q8_off + 16 + j] as i32 * KVALUES_IQ4NL[(qs[qs_off + j] >> 4) as usize] as i32;
+                sumi1 +=
+                    q8[q8_off + j] as i32 * KVALUES_IQ4NL[(qs[qs_off + j] & 0xf) as usize] as i32;
+                sumi2 += q8[q8_off + 16 + j] as i32
+                    * KVALUES_IQ4NL[(qs[qs_off + j] >> 4) as usize] as i32;
             }
             sumf += d1 * (sumi1 + sumi2) as f32;
             qs_off += 16;
             q8_off += 32;
 
-            sumi1 = 0; sumi2 = 0;
+            sumi1 = 0;
+            sumi2 = 0;
             for j in 0..16usize {
-                sumi1 += q8[q8_off + j] as i32 * KVALUES_IQ4NL[(qs[qs_off + j] & 0xf) as usize] as i32;
-                sumi2 += q8[q8_off + 16 + j] as i32 * KVALUES_IQ4NL[(qs[qs_off + j] >> 4) as usize] as i32;
+                sumi1 +=
+                    q8[q8_off + j] as i32 * KVALUES_IQ4NL[(qs[qs_off + j] & 0xf) as usize] as i32;
+                sumi2 += q8[q8_off + 16 + j] as i32
+                    * KVALUES_IQ4NL[(qs[qs_off + j] >> 4) as usize] as i32;
             }
             sumf += d2 * (sumi1 + sumi2) as f32;
             qs_off += 16;
@@ -1234,7 +1434,11 @@ mod tests {
 
         // Q8K: uniform activation of 1 per element
         let acts = vec![1.0f32; QK_K];
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+        let mut y = vec![BlockQ8K {
+            d: 0.0,
+            qs: [0i8; 256],
+            bsums: [0i16; 16],
+        }];
         quantize_row_q8_k(&acts, &mut y);
         (x, y)
     }
@@ -1262,9 +1466,9 @@ mod tests {
                 // Using the 6-bit encoding format from ggml-common.h:
                 // j<4: byte = (sc & 0xf) | ((mn & 0xf) << 4)  -- this is a simplification
                 // We'll just use bytes that produce stable results in both paths.
-                0x11, 0x22, 0x33, 0x44,  // lower nibbles are scales[0..4]
-                0x55, 0x66, 0x77, 0x88,  // upper nibbles encode mins
-                0x00, 0x00, 0x00, 0x00,  // extra scale bits
+                0x11, 0x22, 0x33, 0x44, // lower nibbles are scales[0..4]
+                0x55, 0x66, 0x77, 0x88, // upper nibbles encode mins
+                0x00, 0x00, 0x00, 0x00, // extra scale bits
             ],
             qs: std::array::from_fn(|i| {
                 let lo = (i & 0xf) as u8;
@@ -1274,7 +1478,11 @@ mod tests {
         }];
 
         let acts: Vec<f32> = (0..QK_K).map(|i| (i as f32) * 0.01 - 1.28).collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+        let mut y = vec![BlockQ8K {
+            d: 0.0,
+            qs: [0i8; 256],
+            bsums: [0i16; 16],
+        }];
         quantize_row_q8_k(&acts, &mut y);
 
         let existing = crate::ggml::vec_dot::vec_dot_q4_k_q8_k(n, &x, &y);
@@ -1298,7 +1506,11 @@ mod tests {
         }];
 
         let acts: Vec<f32> = (0..QK_K).map(|i| (i as f32) * 0.005 - 0.64).collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+        let mut y = vec![BlockQ8K {
+            d: 0.0,
+            qs: [0i8; 256],
+            bsums: [0i16; 16],
+        }];
         quantize_row_q8_k(&acts, &mut y);
 
         let existing = crate::ggml::vec_dot::vec_dot_q6_k_q8_k(n, &x, &y);
@@ -1315,8 +1527,12 @@ mod tests {
         let n = QK8_0;
         let floats: Vec<f32> = (0..n).map(|i| (i as f32 - 16.0) * 0.1).collect();
 
-        let scale_f = floats.iter().cloned().fold(0.0f32, f32::max).abs()
-                    .max(floats.iter().cloned().fold(0.0f32, f32::min).abs());
+        let scale_f = floats
+            .iter()
+            .cloned()
+            .fold(0.0f32, f32::max)
+            .abs()
+            .max(floats.iter().cloned().fold(0.0f32, f32::min).abs());
         let d = scale_f / 7.0;
         let d_f16 = f32_to_f16(d);
         let mut qs = [0u8; 16];
@@ -1327,7 +1543,10 @@ mod tests {
         }
         let xb = [BlockQ4_0 { d: d_f16, qs }];
 
-        let mut yb = [BlockQ8_0 { d: 0, qs: [0i8; 32] }];
+        let mut yb = [BlockQ8_0 {
+            d: 0,
+            qs: [0i8; 32],
+        }];
         quantize_row_q8_0(&floats, &mut yb);
 
         let result = ggml_vec_dot_q4_0_q8_0_generic(n, &xb, &yb);
@@ -1358,14 +1577,19 @@ mod tests {
         let n = QK8_0;
         let floats: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
 
-        let mut xb = [BlockQ8_0 { d: 0, qs: [0i8; 32] }];
+        let mut xb = [BlockQ8_0 {
+            d: 0,
+            qs: [0i8; 32],
+        }];
         quantize_row_q8_0(&floats, &mut xb);
 
         let result = ggml_vec_dot_q8_0_q8_0_generic(n, &xb, &xb);
 
         let d = f16_to_f32(xb[0].d);
         let mut x_f = [0.0f32; 32];
-        for j in 0..32 { x_f[j] = xb[0].qs[j] as f32 * d; }
+        for j in 0..32 {
+            x_f[j] = xb[0].qs[j] as f32 * d;
+        }
         let expected = dot_f32(&x_f, &x_f);
 
         let rel_err = ((result - expected) / expected.abs().max(1e-6)).abs();
@@ -1385,12 +1609,19 @@ mod tests {
             d: f32_to_f16(1.0),
         }];
         let acts: Vec<f32> = (0..QK_K).map(|i| i as f32).collect();
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+        let mut y = vec![BlockQ8K {
+            d: 0.0,
+            qs: [0i8; 256],
+            bsums: [0i16; 16],
+        }];
         quantize_row_q8_k(&acts, &mut y);
 
         let result = ggml_vec_dot_tq2_0_q8_k_generic(n, &x, &y);
         // All trits = 0, so sum = 0
-        assert_eq!(result, 0.0, "TQ2_0 midpoint weights should give zero dot product");
+        assert_eq!(
+            result, 0.0,
+            "TQ2_0 midpoint weights should give zero dot product"
+        );
     }
 
     #[test]
@@ -1406,7 +1637,11 @@ mod tests {
             d: f32_to_f16(d_x),
         }];
         let acts = vec![1.0f32; QK_K];
-        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+        let mut y = vec![BlockQ8K {
+            d: 0.0,
+            qs: [0i8; 256],
+            bsums: [0i16; 16],
+        }];
         quantize_row_q8_k(&acts, &mut y);
 
         let result = ggml_vec_dot_tq2_0_q8_k_generic(n, &x, &y);

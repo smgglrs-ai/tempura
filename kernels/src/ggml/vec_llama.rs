@@ -99,7 +99,10 @@ pub unsafe fn expf_avx2(x: __m256) -> __m256 {
         _mm256_castps_si256(_mm256_cmp_ps(n, _mm256_setzero_ps(), _CMP_LE_OQ)),
         _mm256_set1_epi32(0x82000000_u32 as i32),
     );
-    let s1 = _mm256_castsi256_ps(_mm256_add_epi32(g, _mm256_set1_epi32(0x7f000000_u32 as i32)));
+    let s1 = _mm256_castsi256_ps(_mm256_add_epi32(
+        g,
+        _mm256_set1_epi32(0x7f000000_u32 as i32),
+    ));
     let s2 = _mm256_castsi256_ps(_mm256_sub_epi32(e, g));
     let d = _mm256_castps_si256(_mm256_cmp_ps(
         _mm256_andnot_ps(_mm256_set1_ps(-0.0_f32), n),
@@ -456,9 +459,18 @@ pub fn vec_mad_f32_unroll<const UNROLL: usize>(
                 let mut ay3 = _mm256_loadu_ps(y.as_ptr().add(i + 24));
                 for k in 0..UNROLL {
                     ay0 = _mm256_fmadd_ps(_mm256_loadu_ps(x_rows[k].as_ptr().add(i)), vv[k], ay0);
-                    ay1 = _mm256_fmadd_ps(_mm256_loadu_ps(x_rows[k].as_ptr().add(i + 8)), vv[k], ay1);
-                    ay2 = _mm256_fmadd_ps(_mm256_loadu_ps(x_rows[k].as_ptr().add(i + 16)), vv[k], ay2);
-                    ay3 = _mm256_fmadd_ps(_mm256_loadu_ps(x_rows[k].as_ptr().add(i + 24)), vv[k], ay3);
+                    ay1 =
+                        _mm256_fmadd_ps(_mm256_loadu_ps(x_rows[k].as_ptr().add(i + 8)), vv[k], ay1);
+                    ay2 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(x_rows[k].as_ptr().add(i + 16)),
+                        vv[k],
+                        ay2,
+                    );
+                    ay3 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(x_rows[k].as_ptr().add(i + 24)),
+                        vv[k],
+                        ay3,
+                    );
                 }
                 _mm256_storeu_ps(y.as_mut_ptr().add(i), ay0);
                 _mm256_storeu_ps(y.as_mut_ptr().add(i + 8), ay1);
@@ -611,10 +623,34 @@ pub fn vec_dot_bf16(x: &[bf16], y: &[bf16]) -> f32 {
                     let raw = _mm_loadu_si128(ptr as *const __m128i);
                     _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16))
                 };
-                c0 = _mm256_add_ps(_mm256_mul_ps(load_bf16_x8(x.as_ptr().add(i)), load_bf16_x8(y.as_ptr().add(i))), c0);
-                c1 = _mm256_add_ps(_mm256_mul_ps(load_bf16_x8(x.as_ptr().add(i + 8)), load_bf16_x8(y.as_ptr().add(i + 8))), c1);
-                c2 = _mm256_add_ps(_mm256_mul_ps(load_bf16_x8(x.as_ptr().add(i + 16)), load_bf16_x8(y.as_ptr().add(i + 16))), c2);
-                c3 = _mm256_add_ps(_mm256_mul_ps(load_bf16_x8(x.as_ptr().add(i + 24)), load_bf16_x8(y.as_ptr().add(i + 24))), c3);
+                c0 = _mm256_add_ps(
+                    _mm256_mul_ps(
+                        load_bf16_x8(x.as_ptr().add(i)),
+                        load_bf16_x8(y.as_ptr().add(i)),
+                    ),
+                    c0,
+                );
+                c1 = _mm256_add_ps(
+                    _mm256_mul_ps(
+                        load_bf16_x8(x.as_ptr().add(i + 8)),
+                        load_bf16_x8(y.as_ptr().add(i + 8)),
+                    ),
+                    c1,
+                );
+                c2 = _mm256_add_ps(
+                    _mm256_mul_ps(
+                        load_bf16_x8(x.as_ptr().add(i + 16)),
+                        load_bf16_x8(y.as_ptr().add(i + 16)),
+                    ),
+                    c2,
+                );
+                c3 = _mm256_add_ps(
+                    _mm256_mul_ps(
+                        load_bf16_x8(x.as_ptr().add(i + 24)),
+                        load_bf16_x8(y.as_ptr().add(i + 24)),
+                    ),
+                    c3,
+                );
                 i += 32;
             }
             c0 = _mm256_add_ps(_mm256_add_ps(c0, c1), _mm256_add_ps(c2, c3));
@@ -661,19 +697,65 @@ pub fn vec_norm_inv_f32(x: &[f32]) -> f32 {
 //  Elementwise unary -- scalar
 // ?????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
 
-#[inline] pub fn vec_sqr_f32(y: &mut [f32], x: &[f32])  { for i in 0..y.len() { y[i] = x[i]*x[i]; } }
-#[inline] pub fn vec_sqrt_f32(y: &mut [f32], x: &[f32]) { for i in 0..y.len() { y[i] = x[i].sqrt(); } }
-#[inline] pub fn vec_log_f32(y: &mut [f32], x: &[f32])  { for i in 0..y.len() { y[i] = x[i].ln(); } }
-#[inline] pub fn vec_sin_f32(y: &mut [f32], x: &[f32])  { for i in 0..y.len() { y[i] = x[i].sin(); } }
-#[inline] pub fn vec_cos_f32(y: &mut [f32], x: &[f32])  { for i in 0..y.len() { y[i] = x[i].cos(); } }
-#[inline] pub fn vec_abs_f32(y: &mut [f32], x: &[f32])  { for i in 0..y.len() { y[i] = x[i].abs(); } }
-#[inline] pub fn vec_exp_f32(y: &mut [f32], x: &[f32])  { for i in 0..y.len() { y[i] = x[i].exp(); } }
-#[inline] pub fn vec_tanh_f32(y: &mut [f32], x: &[f32]) { for i in 0..y.len() { y[i] = x[i].tanh(); } }
+#[inline]
+pub fn vec_sqr_f32(y: &mut [f32], x: &[f32]) {
+    for i in 0..y.len() {
+        y[i] = x[i] * x[i];
+    }
+}
+#[inline]
+pub fn vec_sqrt_f32(y: &mut [f32], x: &[f32]) {
+    for i in 0..y.len() {
+        y[i] = x[i].sqrt();
+    }
+}
+#[inline]
+pub fn vec_log_f32(y: &mut [f32], x: &[f32]) {
+    for i in 0..y.len() {
+        y[i] = x[i].ln();
+    }
+}
+#[inline]
+pub fn vec_sin_f32(y: &mut [f32], x: &[f32]) {
+    for i in 0..y.len() {
+        y[i] = x[i].sin();
+    }
+}
+#[inline]
+pub fn vec_cos_f32(y: &mut [f32], x: &[f32]) {
+    for i in 0..y.len() {
+        y[i] = x[i].cos();
+    }
+}
+#[inline]
+pub fn vec_abs_f32(y: &mut [f32], x: &[f32]) {
+    for i in 0..y.len() {
+        y[i] = x[i].abs();
+    }
+}
+#[inline]
+pub fn vec_exp_f32(y: &mut [f32], x: &[f32]) {
+    for i in 0..y.len() {
+        y[i] = x[i].exp();
+    }
+}
+#[inline]
+pub fn vec_tanh_f32(y: &mut [f32], x: &[f32]) {
+    for i in 0..y.len() {
+        y[i] = x[i].tanh();
+    }
+}
 
 #[inline]
 pub fn vec_sgn_f32(y: &mut [f32], x: &[f32]) {
     for i in 0..y.len() {
-        y[i] = if x[i] > 0.0 { 1.0 } else if x[i] < 0.0 { -1.0 } else { 0.0 };
+        y[i] = if x[i] > 0.0 {
+            1.0
+        } else if x[i] < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
     }
 }
 
@@ -735,22 +817,116 @@ pub fn vec_hardsigmoid_f32(y: &mut [f32], x: &[f32]) {
 }
 
 // f16 variants (scalar, dequant->compute->quant)
-#[inline] pub fn vec_sqr_f16(y: &mut [f16], x: &[f16])  { for i in 0..y.len() { let v = x[i].to_f32(); y[i] = f16::from_f32(v*v); } }
-#[inline] pub fn vec_sqrt_f16(y: &mut [f16], x: &[f16]) { for i in 0..y.len() { y[i] = f16::from_f32(x[i].to_f32().sqrt()); } }
-#[inline] pub fn vec_log_f16(y: &mut [f16], x: &[f16])  { for i in 0..y.len() { y[i] = f16::from_f32(x[i].to_f32().ln()); } }
-#[inline] pub fn vec_sin_f16(y: &mut [f16], x: &[f16])  { for i in 0..y.len() { y[i] = f16::from_f32(x[i].to_f32().sin()); } }
-#[inline] pub fn vec_cos_f16(y: &mut [f16], x: &[f16])  { for i in 0..y.len() { y[i] = f16::from_f32(x[i].to_f32().cos()); } }
-#[inline] pub fn vec_abs_f16(y: &mut [f16], x: &[f16])  { for i in 0..y.len() { y[i] = f16::from_f32(x[i].to_f32().abs()); } }
-#[inline] pub fn vec_exp_f16(y: &mut [f16], x: &[f16])  { for i in 0..y.len() { y[i] = f16::from_f32(x[i].to_f32().exp()); } }
-#[inline] pub fn vec_tanh_f16(y: &mut [f16], x: &[f16]) { for i in 0..y.len() { y[i] = f16::from_f32(x[i].to_f32().tanh()); } }
-#[inline] pub fn vec_elu_f16(y: &mut [f16], x: &[f16])  { for i in 0..y.len() { let v = x[i].to_f32(); y[i] = f16::from_f32(if v > 0.0 { v } else { v.exp_m1() }); } }
-#[inline] pub fn vec_relu_f16(y: &mut [f16], x: &[f16]) { for i in 0..y.len() { let v = x[i].to_f32(); y[i] = f16::from_f32(if v > 0.0 { v } else { 0.0 }); } }
-#[inline] pub fn vec_sigmoid_f16(y: &mut [f16], x: &[f16]) { for i in 0..y.len() { let v = x[i].to_f32(); y[i] = f16::from_f32(1.0 / (1.0 + (-v).exp())); } }
-#[inline] pub fn vec_hardswish_f16(y: &mut [f16], x: &[f16]) { for i in 0..y.len() { let v = x[i].to_f32(); y[i] = f16::from_f32(v * ((v + 3.0) / 6.0).clamp(0.0, 1.0)); } }
-#[inline] pub fn vec_hardsigmoid_f16(y: &mut [f16], x: &[f16]) { for i in 0..y.len() { y[i] = f16::from_f32(((x[i].to_f32() + 3.0) / 6.0).clamp(0.0, 1.0)); } }
-#[inline] pub fn vec_sgn_f16(y: &mut [f16], x: &[f16]) { for i in 0..y.len() { let v = x[i].to_f32(); y[i] = f16::from_f32(if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }); } }
-#[inline] pub fn vec_step_f16(y: &mut [f16], x: &[f16]) { for i in 0..y.len() { y[i] = f16::from_f32(if x[i].to_f32() > 0.0 { 1.0 } else { 0.0 }); } }
-#[inline] pub fn vec_leaky_relu_f16(y: &mut [f16], x: &[f16], ns: f32) { for i in 0..y.len() { let v = x[i].to_f32(); y[i] = f16::from_f32((if v > 0.0 { v } else { 0.0 }) + ns * (if v < 0.0 { v } else { 0.0 })); } }
+#[inline]
+pub fn vec_sqr_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        let v = x[i].to_f32();
+        y[i] = f16::from_f32(v * v);
+    }
+}
+#[inline]
+pub fn vec_sqrt_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(x[i].to_f32().sqrt());
+    }
+}
+#[inline]
+pub fn vec_log_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(x[i].to_f32().ln());
+    }
+}
+#[inline]
+pub fn vec_sin_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(x[i].to_f32().sin());
+    }
+}
+#[inline]
+pub fn vec_cos_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(x[i].to_f32().cos());
+    }
+}
+#[inline]
+pub fn vec_abs_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(x[i].to_f32().abs());
+    }
+}
+#[inline]
+pub fn vec_exp_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(x[i].to_f32().exp());
+    }
+}
+#[inline]
+pub fn vec_tanh_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(x[i].to_f32().tanh());
+    }
+}
+#[inline]
+pub fn vec_elu_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        let v = x[i].to_f32();
+        y[i] = f16::from_f32(if v > 0.0 { v } else { v.exp_m1() });
+    }
+}
+#[inline]
+pub fn vec_relu_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        let v = x[i].to_f32();
+        y[i] = f16::from_f32(if v > 0.0 { v } else { 0.0 });
+    }
+}
+#[inline]
+pub fn vec_sigmoid_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        let v = x[i].to_f32();
+        y[i] = f16::from_f32(1.0 / (1.0 + (-v).exp()));
+    }
+}
+#[inline]
+pub fn vec_hardswish_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        let v = x[i].to_f32();
+        y[i] = f16::from_f32(v * ((v + 3.0) / 6.0).clamp(0.0, 1.0));
+    }
+}
+#[inline]
+pub fn vec_hardsigmoid_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(((x[i].to_f32() + 3.0) / 6.0).clamp(0.0, 1.0));
+    }
+}
+#[inline]
+pub fn vec_sgn_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        let v = x[i].to_f32();
+        y[i] = f16::from_f32(if v > 0.0 {
+            1.0
+        } else if v < 0.0 {
+            -1.0
+        } else {
+            0.0
+        });
+    }
+}
+#[inline]
+pub fn vec_step_f16(y: &mut [f16], x: &[f16]) {
+    for i in 0..y.len() {
+        y[i] = f16::from_f32(if x[i].to_f32() > 0.0 { 1.0 } else { 0.0 });
+    }
+}
+#[inline]
+pub fn vec_leaky_relu_f16(y: &mut [f16], x: &[f16], ns: f32) {
+    for i in 0..y.len() {
+        let v = x[i].to_f32();
+        y[i] =
+            f16::from_f32((if v > 0.0 { v } else { 0.0 }) + ns * (if v < 0.0 { v } else { 0.0 }));
+    }
+}
 
 // ?????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
 //  GELU
@@ -857,10 +1033,7 @@ pub fn vec_silu_gate_inplace(x: &mut [f32], g: &[f32]) {
                 while i + 15 < n {
                     let xv = _mm512_loadu_ps(x.as_ptr().add(i));
                     let gv = _mm512_loadu_ps(g.as_ptr().add(i));
-                    _mm512_storeu_ps(
-                        x.as_mut_ptr().add(i),
-                        _mm512_mul_ps(silu_avx512(xv), gv),
-                    );
+                    _mm512_storeu_ps(x.as_mut_ptr().add(i), _mm512_mul_ps(silu_avx512(xv), gv));
                     i += 16;
                 }
             }
@@ -869,10 +1042,7 @@ pub fn vec_silu_gate_inplace(x: &mut [f32], g: &[f32]) {
                 while i + 7 < n {
                     let xv = _mm256_loadu_ps(x.as_ptr().add(i));
                     let gv = _mm256_loadu_ps(g.as_ptr().add(i));
-                    _mm256_storeu_ps(
-                        x.as_mut_ptr().add(i),
-                        _mm256_mul_ps(silu_avx2(xv), gv),
-                    );
+                    _mm256_storeu_ps(x.as_mut_ptr().add(i), _mm256_mul_ps(silu_avx2(xv), gv));
                     i += 8;
                 }
             }
@@ -1228,7 +1398,11 @@ mod tests {
         let y_f32 = make_f32(n);
         let x: Vec<f16> = x_f32.iter().map(|&v| f16::from_f32(v)).collect();
         let y: Vec<f16> = y_f32.iter().map(|&v| f16::from_f32(v)).collect();
-        let naive: f32 = x.iter().zip(y.iter()).map(|(a, b)| a.to_f32() * b.to_f32()).sum();
+        let naive: f32 = x
+            .iter()
+            .zip(y.iter())
+            .map(|(a, b)| a.to_f32() * b.to_f32())
+            .sum();
         let got = vec_dot_f16(&x, &y);
         assert_relative_eq!(got, naive, epsilon = 1e-2);
     }
@@ -1240,7 +1414,11 @@ mod tests {
         let y_f32 = make_f32(n);
         let x: Vec<bf16> = x_f32.iter().map(|&v| bf16::from_f32(v)).collect();
         let y: Vec<bf16> = y_f32.iter().map(|&v| bf16::from_f32(v)).collect();
-        let naive: f32 = x.iter().zip(y.iter()).map(|(a, b)| a.to_f32() * b.to_f32()).sum();
+        let naive: f32 = x
+            .iter()
+            .zip(y.iter())
+            .map(|(a, b)| a.to_f32() * b.to_f32())
+            .sum();
         let got = vec_dot_bf16(&x, &y);
         assert_relative_eq!(got, naive, epsilon = 1e-1);
     }
@@ -1331,7 +1509,11 @@ mod tests {
         let n = 17;
         let x = make_f32(n);
         let g = make_f32(n);
-        let expected: Vec<f32> = x.iter().zip(g.iter()).map(|(&xi, &gi)| silu_f32(xi) * gi).collect();
+        let expected: Vec<f32> = x
+            .iter()
+            .zip(g.iter())
+            .map(|(&xi, &gi)| silu_f32(xi) * gi)
+            .collect();
         let mut y = vec![0.0_f32; n];
         vec_swiglu_f32(&mut y, &x, &g);
         for i in 0..n {

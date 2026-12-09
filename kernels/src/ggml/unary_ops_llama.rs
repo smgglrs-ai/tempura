@@ -28,7 +28,11 @@ fn op_neg(x: f32) -> f32 {
 
 #[inline(always)]
 fn op_step(x: f32) -> f32 {
-    if x > 0.0 { 1.0 } else { 0.0 }
+    if x > 0.0 {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 #[inline(always)]
@@ -38,12 +42,20 @@ fn op_tanh(x: f32) -> f32 {
 
 #[inline(always)]
 fn op_elu(x: f32) -> f32 {
-    if x > 0.0 { x } else { x.exp_m1() }
+    if x > 0.0 {
+        x
+    } else {
+        x.exp_m1()
+    }
 }
 
 #[inline(always)]
 fn op_relu(x: f32) -> f32 {
-    if x > 0.0 { x } else { 0.0 }
+    if x > 0.0 {
+        x
+    } else {
+        0.0
+    }
 }
 
 #[inline(always)]
@@ -111,7 +123,11 @@ fn op_expm1(x: f32) -> f32 {
 
 #[inline(always)]
 fn op_softplus(x: f32) -> f32 {
-    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + x.exp()).ln()
+    }
 }
 
 #[inline(always)]
@@ -188,8 +204,7 @@ pub unsafe fn apply_unary_op_f32(
         let dst_ptr =
             dst.add(i03 as usize * nb3 + i02 as usize * nb2 + i01 as usize * nb1) as *mut f32;
         let src0_ptr =
-            src0.add(i03 as usize * nb03 + i02 as usize * nb02 + i01 as usize * nb01)
-                as *const f32;
+            src0.add(i03 as usize * nb03 + i02 as usize * nb02 + i01 as usize * nb01) as *const f32;
 
         let y = std::slice::from_raw_parts_mut(dst_ptr, ne0 as usize);
         let x = std::slice::from_raw_parts(src0_ptr, ne0 as usize);
@@ -223,8 +238,7 @@ pub unsafe fn apply_unary_op_functor_f32<F: Fn(f32) -> f32>(
         let dst_ptr =
             dst.add(i03 as usize * nb3 + i02 as usize * nb2 + i01 as usize * nb1) as *mut f32;
         let src0_ptr =
-            src0.add(i03 as usize * nb03 + i02 as usize * nb02 + i01 as usize * nb01)
-                as *const f32;
+            src0.add(i03 as usize * nb03 + i02 as usize * nb02 + i01 as usize * nb01) as *const f32;
 
         let y = std::slice::from_raw_parts_mut(dst_ptr, ne0 as usize);
         let x = std::slice::from_raw_parts(src0_ptr, ne0 as usize);

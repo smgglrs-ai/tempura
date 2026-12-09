@@ -5,11 +5,11 @@ use crate::{
 // Re-exported (pub use): engine/src/cutile_gpu_forward.rs imports these
 // via tempura_kernels::cutile_quantized_gemm::*, so the move to
 // gpu_block_layout must preserve that path.
-pub use crate::gpu_block_layout::{
-    Q2_0_QK, Q2_0_BLOCK_BYTES, Q2_0_PACKED_U32S, Q4K_PACKED_U32S, Q6K_QK, Q6K_PACKED_U32S,
-};
-use crate::gpu_block_layout::{dequant_q4k_block, dequant_q6k_block, dequant_tq2_block};
 use crate::ggml::helpers::f16_to_f32;
+use crate::gpu_block_layout::{dequant_q4k_block, dequant_q6k_block, dequant_tq2_block};
+pub use crate::gpu_block_layout::{
+    Q2_0_BLOCK_BYTES, Q2_0_PACKED_U32S, Q2_0_QK, Q4K_PACKED_U32S, Q6K_PACKED_U32S, Q6K_QK,
+};
 use cuda_core::{Device, Stream};
 use cutile::api;
 use cutile::prelude::{DeviceOp, TileKernel, ToHostVec};
@@ -180,8 +180,7 @@ pub mod kernels {
                 let scale: Tile<f32, { [1, 1] }> = bitcast(scale_u32);
 
                 for word in 0i32..4 {
-                    let word_data: Tile<u32, { [1, 1] }> =
-                        part_p.load([0, pack_base + 1 + word]);
+                    let word_data: Tile<u32, { [1, 1] }> = part_p.load([0, pack_base + 1 + word]);
                     let x_word_base = x_base + word * 16;
 
                     for bit_pair in 0i32..16 {
@@ -220,14 +219,14 @@ pub mod kernels {
         let part_x = x.partition(shape![1, 1]);
         let part_p = packed.partition(shape![1, 1]);
         // q6 ??? [0,63]: bitcast(q6 | 0x4B000000) ??? 8388640.0 -> q6???32 ??? [???32,31]
-        let magic:     Tile<u32, { [1, 1] }> = broadcast_scalar(0x4B000000_u32, shape![1, 1]);
-        let mask_ff:   Tile<u32, { [1, 1] }> = broadcast_scalar(0xFF_u32, shape![1, 1]);
-        let mask_0f:   Tile<u32, { [1, 1] }> = broadcast_scalar(0x0F_u32, shape![1, 1]);
-        let mask_03:   Tile<u32, { [1, 1] }> = broadcast_scalar(0x03_u32, shape![1, 1]);
-        let center:    Tile<f32, { [1, 1] }> = broadcast_scalar(8388640.0_f32, shape![1, 1]);
+        let magic: Tile<u32, { [1, 1] }> = broadcast_scalar(0x4B000000_u32, shape![1, 1]);
+        let mask_ff: Tile<u32, { [1, 1] }> = broadcast_scalar(0xFF_u32, shape![1, 1]);
+        let mask_0f: Tile<u32, { [1, 1] }> = broadcast_scalar(0x0F_u32, shape![1, 1]);
+        let mask_03: Tile<u32, { [1, 1] }> = broadcast_scalar(0x03_u32, shape![1, 1]);
+        let center: Tile<f32, { [1, 1] }> = broadcast_scalar(8388640.0_f32, shape![1, 1]);
         // scale bias-128 decode: bitcast(sc | 0x4B000000) ??? 8388736.0 -> sc_i8 ??? [???128,127]
         let sc_center: Tile<f32, { [1, 1] }> = broadcast_scalar(8388736.0_f32, shape![1, 1]);
-        let sixteen:   Tile<u32, { [1, 1] }> = broadcast_scalar(16u32, shape![1, 1]);
+        let sixteen: Tile<u32, { [1, 1] }> = broadcast_scalar(16u32, shape![1, 1]);
 
         for index in z.iter_indices() {
             let (_, n) = index.components();
@@ -242,14 +241,16 @@ pub mod kernels {
 
                 for group in 0i32..16 {
                     let half = group / 8;
-                    let sub  = (group % 8) / 2;
+                    let sub = (group % 8) / 2;
 
                     // Scale: bias-128 u8 in u32[1 + group/4], byte (group%4)
                     let sc_word: Tile<u32, { [1, 1] }> =
                         part_p.load([0, pack_base + 1 + group / 4]);
                     let sc_shift = (group % 4 * 8) as u32;
-                    let sc_byte: Tile<u32, { [1, 1] }> =
-                        andi(shri(sc_word, broadcast_scalar(sc_shift, shape![1, 1])), mask_ff);
+                    let sc_byte: Tile<u32, { [1, 1] }> = andi(
+                        shri(sc_word, broadcast_scalar(sc_shift, shape![1, 1])),
+                        mask_ff,
+                    );
                     let sc: Tile<f32, { [1, 1] }> = bitcast(ori(sc_byte, magic)) - sc_center;
                     let d_sc: Tile<f32, { [1, 1] }> = d * sc;
 
@@ -267,10 +268,8 @@ pub mod kernels {
                     let qh_word_start = qh_u32_base + l_base / 4;
 
                     for word in 0i32..4 {
-                        let ql_word: Tile<u32, { [1, 1] }> =
-                            part_p.load([0, ql_word_start + word]);
-                        let qh_word: Tile<u32, { [1, 1] }> =
-                            part_p.load([0, qh_word_start + word]);
+                        let ql_word: Tile<u32, { [1, 1] }> = part_p.load([0, ql_word_start + word]);
+                        let qh_word: Tile<u32, { [1, 1] }> = part_p.load([0, qh_word_start + word]);
                         let x_elem_base = x_base + group * 16 + word * 4;
 
                         for byte_pos in 0i32..4 {
@@ -326,14 +325,14 @@ pub mod kernels {
         let mut acc: Tile<f32, { [1] }> = broadcast_scalar(0.0_f32, shape![1]);
 
         // q6 ??? [0,63]: bitcast(q6 | 0x4B000000) ??? 8388640.0 -> q6???32 ??? [???32,31]
-        let magic:     Tile<u32, { [1] }> = broadcast_scalar(0x4B000000_u32, shape![1]);
-        let mask_ff:   Tile<u32, { [1] }> = broadcast_scalar(0xFF_u32, shape![1]);
-        let mask_0f:   Tile<u32, { [1] }> = broadcast_scalar(0x0F_u32, shape![1]);
-        let mask_03:   Tile<u32, { [1] }> = broadcast_scalar(0x03_u32, shape![1]);
-        let center:    Tile<f32, { [1] }> = broadcast_scalar(8388640.0_f32, shape![1]);
+        let magic: Tile<u32, { [1] }> = broadcast_scalar(0x4B000000_u32, shape![1]);
+        let mask_ff: Tile<u32, { [1] }> = broadcast_scalar(0xFF_u32, shape![1]);
+        let mask_0f: Tile<u32, { [1] }> = broadcast_scalar(0x0F_u32, shape![1]);
+        let mask_03: Tile<u32, { [1] }> = broadcast_scalar(0x03_u32, shape![1]);
+        let center: Tile<f32, { [1] }> = broadcast_scalar(8388640.0_f32, shape![1]);
         // scale bias-128 decode: bitcast(sc | 0x4B000000) ??? 8388736.0 -> sc_i8 ??? [???128,127]
         let sc_center: Tile<f32, { [1] }> = broadcast_scalar(8388736.0_f32, shape![1]);
-        let sixteen:   Tile<u32, { [1] }> = broadcast_scalar(16u32, shape![1]);
+        let sixteen: Tile<u32, { [1] }> = broadcast_scalar(16u32, shape![1]);
 
         for blk in 0i32..K_BLOCKS {
             // pack_base: start of this block's 53-u32 region for neuron pid_n.
@@ -345,14 +344,16 @@ pub mod kernels {
 
             // 16 groups of 16 elements; group index == element_index / 16.
             for group in 0i32..16 {
-                let half = group / 8;    // 0 or 1
-                let sub  = (group % 8) / 2;  // 0..3
+                let half = group / 8; // 0 or 1
+                let sub = (group % 8) / 2; // 0..3
 
                 // Scale: bias-128 encoded u8 in u32[1 + group/4], byte (group%4)
                 let sc_word: Tile<u32, { [1] }> = part_p.load([pack_base + 1 + group / 4]);
                 let sc_shift = (group % 4 * 8) as u32;
-                let sc_byte: Tile<u32, { [1] }> =
-                    andi(shri(sc_word, broadcast_scalar(sc_shift, shape![1])), mask_ff);
+                let sc_byte: Tile<u32, { [1] }> = andi(
+                    shri(sc_word, broadcast_scalar(sc_shift, shape![1])),
+                    mask_ff,
+                );
                 let sc: Tile<f32, { [1] }> = bitcast(ori(sc_byte, magic)) - sc_center;
                 let d_sc: Tile<f32, { [1] }> = d * sc;
 
@@ -447,20 +448,16 @@ pub mod kernels {
                     let m_pair: Tile<u32, { [1, 1] }> = part_p.load([0, base + 6 + j]);
 
                     let sc_lo_u32: Tile<u32, { [1, 1] }> = andi(sc_pair, mask_8);
-                    let sc_hi_u32: Tile<u32, { [1, 1] }> =
-                        andi(shri(sc_pair, shift_8), mask_8);
+                    let sc_hi_u32: Tile<u32, { [1, 1] }> = andi(shri(sc_pair, shift_8), mask_8);
                     let sc_lo_f32: Tile<f32, { [1, 1] }> =
                         bitcast(ori(sc_lo_u32, magic)) - bias_f32;
                     let sc_hi_f32: Tile<f32, { [1, 1] }> =
                         bitcast(ori(sc_hi_u32, magic)) - bias_f32;
 
                     let m_lo_u32: Tile<u32, { [1, 1] }> = andi(m_pair, mask_8);
-                    let m_hi_u32: Tile<u32, { [1, 1] }> =
-                        andi(shri(m_pair, shift_8), mask_8);
-                    let m_lo_f32: Tile<f32, { [1, 1] }> =
-                        bitcast(ori(m_lo_u32, magic)) - bias_f32;
-                    let m_hi_f32: Tile<f32, { [1, 1] }> =
-                        bitcast(ori(m_hi_u32, magic)) - bias_f32;
+                    let m_hi_u32: Tile<u32, { [1, 1] }> = andi(shri(m_pair, shift_8), mask_8);
+                    let m_lo_f32: Tile<f32, { [1, 1] }> = bitcast(ori(m_lo_u32, magic)) - bias_f32;
+                    let m_hi_f32: Tile<f32, { [1, 1] }> = bitcast(ori(m_hi_u32, magic)) - bias_f32;
 
                     let d1: Tile<f32, { [1, 1] }> = d * sc_lo_f32;
                     let m1: Tile<f32, { [1, 1] }> = dmin * m_lo_f32;
@@ -489,8 +486,7 @@ pub mod kernels {
                         let w_lo: Tile<f32, { [1, 1] }> = d1 * lo_f32 - m1;
                         let w_hi: Tile<f32, { [1, 1] }> = d2 * hi_f32 - m2;
 
-                        let x_lo: Tile<f32, { [1, 1] }> =
-                            part_x.load([0, x_base + j * 64 + l]);
+                        let x_lo: Tile<f32, { [1, 1] }> = part_x.load([0, x_base + j * 64 + l]);
                         let x_hi: Tile<f32, { [1, 1] }> =
                             part_x.load([0, x_base + j * 64 + 32 + l]);
 
@@ -570,9 +566,9 @@ pub mod kernels {
                 let m_hi_f32: Tile<f32, { [1] }> = bitcast(ori(m_hi_u32, magic)) - bias_f32;
 
                 // Per-group dequant factors
-                let d1: Tile<f32, { [1] }> = d * sc_lo_f32;   // d * sc[2*j]
+                let d1: Tile<f32, { [1] }> = d * sc_lo_f32; // d * sc[2*j]
                 let m1: Tile<f32, { [1] }> = dmin * m_lo_f32; // dmin * m[2*j]
-                let d2: Tile<f32, { [1] }> = d * sc_hi_f32;   // d * sc[2*j+1]
+                let d2: Tile<f32, { [1] }> = d * sc_hi_f32; // d * sc[2*j+1]
                 let m2: Tile<f32, { [1] }> = dmin * m_hi_f32; // dmin * m[2*j+1]
 
                 // 32 qs bytes for this j-pair: qs[j*32+l], l=0..32.
@@ -585,8 +581,7 @@ pub mod kernels {
                     let qs_word: Tile<u32, { [1] }> = part_p.load([base + 10 + qs_word_idx]);
                     let byte_shift_tile: Tile<u32, { [1] }> =
                         broadcast_scalar(byte_shift as u32, shape![1]);
-                    let byte_val: Tile<u32, { [1] }> =
-                        andi(shri(qs_word, byte_shift_tile), mask_8);
+                    let byte_val: Tile<u32, { [1] }> = andi(shri(qs_word, byte_shift_tile), mask_8);
 
                     let lo_nibble: Tile<u32, { [1] }> = andi(byte_val, mask_4);
                     let hi_nibble: Tile<u32, { [1] }> = shri(byte_val, shift_4);
@@ -651,11 +646,10 @@ impl CutileQ2Gemv {
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             .partition([1]);
 
-        let (z, _x, _p) =
-            kernels::cutile_q2_0_gemv(z, Arc::clone(x), Arc::clone(packed))
-                .generics(vec![k_blocks.to_string()])
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (z, _x, _p) = kernels::cutile_q2_0_gemv(z, Arc::clone(x), Arc::clone(packed))
+            .generics(vec![k_blocks.to_string()])
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
         // reshape(&[n]) collapses the partition-stride metadata that
         // partition([1]).unpartition() leaves behind, producing a true rank-1
@@ -713,12 +707,11 @@ impl CutileQ2Gemv {
             .partition([1, 1])
             .map([1, bn], (n / bn) as u32);
 
-        let (z, _x, _p) =
-            kernels::cutile_q2_0_gemv_bn(z, x_2d, p_2d)
-                // MAP_SHAPE: [i32; 2] -- pass as two generics: MAP_SHAPE[0]=1, MAP_SHAPE[1]=bn
-                .generics(vec![k_blocks.to_string(), "1".to_string(), bn.to_string()])
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (z, _x, _p) = kernels::cutile_q2_0_gemv_bn(z, x_2d, p_2d)
+            // MAP_SHAPE: [i32; 2] -- pass as two generics: MAP_SHAPE[0]=1, MAP_SHAPE[1]=bn
+            .generics(vec![k_blocks.to_string(), "1".to_string(), bn.to_string()])
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
         let out = z
             .unpartition()
@@ -804,11 +797,10 @@ impl CutileQ6kGemv {
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             .partition([1]);
 
-        let (z, _x, _p) =
-            kernels::cutile_q6k_gemv(z, Arc::clone(x), Arc::clone(packed))
-                .generics(vec![k_blocks.to_string()])
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (z, _x, _p) = kernels::cutile_q6k_gemv(z, Arc::clone(x), Arc::clone(packed))
+            .generics(vec![k_blocks.to_string()])
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
         // reshape(&[n]) collapses partition-stride metadata left by
         // partition([1]).unpartition() -- same fix as CutileQ2Gemv::forward_d2d.
@@ -859,11 +851,10 @@ impl CutileQ6kGemv {
             .partition([1, 1])
             .map([1, bn], (n / bn) as u32);
 
-        let (z, _x, _p) =
-            kernels::cutile_q6k_gemv_bn(z, x_2d, p_2d)
-                .generics(vec![k_blocks.to_string(), "1".to_string(), bn.to_string()])
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (z, _x, _p) = kernels::cutile_q6k_gemv_bn(z, x_2d, p_2d)
+            .generics(vec![k_blocks.to_string(), "1".to_string(), bn.to_string()])
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
         let out = z
             .unpartition()
@@ -947,11 +938,10 @@ impl CutileQ4Gemv {
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             .partition([1]);
 
-        let (z, _x, _p) =
-            kernels::cutile_q4k_gemv(z, Arc::clone(x), Arc::clone(packed))
-                .generics(vec![k_blocks.to_string()])
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (z, _x, _p) = kernels::cutile_q4k_gemv(z, Arc::clone(x), Arc::clone(packed))
+            .generics(vec![k_blocks.to_string()])
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
         // reshape(&[n]) collapses partition-stride metadata left by
         // partition([1]).unpartition() -- same fix as CutileQ2Gemv::forward_d2d.
@@ -1002,11 +992,10 @@ impl CutileQ4Gemv {
             .partition([1, 1])
             .map([1, bn], (n / bn) as u32);
 
-        let (z, _x, _p) =
-            kernels::cutile_q4k_gemv_bn(z, x_2d, p_2d)
-                .generics(vec![k_blocks.to_string(), "1".to_string(), bn.to_string()])
-                .sync_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
+        let (z, _x, _p) = kernels::cutile_q4k_gemv_bn(z, x_2d, p_2d)
+            .generics(vec![k_blocks.to_string(), "1".to_string(), bn.to_string()])
+            .sync_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
 
         let out = z
             .unpartition()
@@ -1074,9 +1063,6 @@ const BK: usize = 8;
 //   [64..66] d  (f16)
 //
 // I2S: 2-bit signed, variable layout (handled by existing CPU impl)
-
-
-
 
 // -- Full weight matrix dequantization ----------------------------------------
 // Expands [N, blocks_per_row * BLOCK_BYTES] -> [N, K] f32
@@ -1253,7 +1239,8 @@ impl CutileQuantizedGemm {
     }
 
     pub fn with_device(ordinal: usize) -> Result<Self> {
-        let device = Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+        let device =
+            Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
         let stream = device
             .primary_context()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -1605,7 +1592,7 @@ mod tests {
         //   qh[half*32+l] bits 1:0 for sub=0; bits 3:2 for sub=1; bits 5:4 for sub=2; bits 7:6 for sub=3
         let ql_nibble = q_val & 0xF;
         let qh_2bits = q_val >> 4; // 0..3
-        // For every ql byte: both nibbles = ql_nibble
+                                   // For every ql byte: both nibbles = ql_nibble
         let ql_byte = ql_nibble | (ql_nibble << 4);
         for i in 0..128usize {
             block[i] = ql_byte;
@@ -1643,12 +1630,8 @@ mod tests {
             let b1 = ((scales[w * 4 + 1] as i8) as i32 + 128) as u8;
             let b2 = ((scales[w * 4 + 2] as i8) as i32 + 128) as u8;
             let b3 = ((scales[w * 4 + 3] as i8) as i32 + 128) as u8;
-            packed.push(
-                (b0 as u32)
-                    | ((b1 as u32) << 8)
-                    | ((b2 as u32) << 16)
-                    | ((b3 as u32) << 24),
-            );
+            packed
+                .push((b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24));
         }
 
         // slots 5..37: ql[0..128] packed 4 u8 per u32 (native GGUF order)
@@ -1723,8 +1706,8 @@ mod tests {
         let d_packed = f32::from_bits(packed[0]);
         for within in 0..256usize {
             let half = within / 128;
-            let sub  = (within % 128) / 32;
-            let l    = within % 32;
+            let sub = (within % 128) / 32;
+            let l = within % 32;
             let group = within / 16;
 
             let sc_word = packed[1 + group / 4];
@@ -1790,8 +1773,12 @@ mod tests {
         }
 
         let device = Device::new(0).expect("CUDA device 0 not available");
-        let stream: std::sync::Arc<cuda_core::Stream> =
-            device.primary_context().expect("ctx").new_stream().expect("stream").into();
+        let stream: std::sync::Arc<cuda_core::Stream> = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream")
+            .into();
         let q6k_gemv = CutileQ6kGemv::from_stream(stream);
 
         let x_dev: std::sync::Arc<cutile::tensor::Tensor<f32>> =
@@ -1900,14 +1887,8 @@ mod tests {
         // Validate scale slots.
         let scale_row0 = f32::from_bits(packed[0]);
         let scale_row1 = f32::from_bits(packed[k_blocks * Q2_0_PACKED_U32S]);
-        assert!(
-            (scale_row0 - 2.0).abs() < 1e-4,
-            "row 0 scale: {scale_row0}"
-        );
-        assert!(
-            (scale_row1 - 3.0).abs() < 1e-4,
-            "row 1 scale: {scale_row1}"
-        );
+        assert!((scale_row0 - 2.0).abs() < 1e-4, "row 0 scale: {scale_row0}");
+        assert!((scale_row1 - 3.0).abs() < 1e-4, "row 1 scale: {scale_row1}");
 
         // Validate data words: all q=1 -> packed byte 0b01_01_01_01 = 0x55.
         let word0 = packed[1];
@@ -1984,7 +1965,8 @@ mod tests {
                 sc[i] = packed_scales[i] & 0x3F;
                 sc[i + 4] = ((packed_scales[i + 8] & 0x0F) | ((packed_scales[i] >> 6) << 4)) & 0x3F;
                 m[i] = packed_scales[i + 4] & 0x3F;
-                m[i + 4] = ((packed_scales[i + 8] >> 4) | ((packed_scales[i + 4] >> 6) << 4)) & 0x3F;
+                m[i + 4] =
+                    ((packed_scales[i + 8] >> 4) | ((packed_scales[i + 4] >> 6) << 4)) & 0x3F;
             }
             (sc, m)
         }
@@ -2085,7 +2067,8 @@ mod tests {
                 sc[i] = packed_scales[i] & 0x3F;
                 sc[i + 4] = ((packed_scales[i + 8] & 0x0F) | ((packed_scales[i] >> 6) << 4)) & 0x3F;
                 m[i] = packed_scales[i + 4] & 0x3F;
-                m[i + 4] = ((packed_scales[i + 8] >> 4) | ((packed_scales[i + 4] >> 6) << 4)) & 0x3F;
+                m[i + 4] =
+                    ((packed_scales[i + 8] >> 4) | ((packed_scales[i + 4] >> 6) << 4)) & 0x3F;
             }
             (sc, m)
         }
@@ -2120,8 +2103,12 @@ mod tests {
         }
 
         let device = Device::new(0).expect("CUDA device 0 not available");
-        let stream: std::sync::Arc<cuda_core::Stream> =
-            device.primary_context().expect("ctx").new_stream().expect("stream").into();
+        let stream: std::sync::Arc<cuda_core::Stream> = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream")
+            .into();
         let q4k_gemv = CutileQ4Gemv::from_stream(stream);
 
         let x_dev: std::sync::Arc<cutile::tensor::Tensor<f32>> =
@@ -2209,8 +2196,12 @@ mod tests {
 
         // Upload to GPU and dispatch the kernel.
         let device = Device::new(0).expect("CUDA device 0 not available");
-        let stream: std::sync::Arc<cuda_core::Stream> =
-            device.primary_context().expect("ctx").new_stream().expect("stream").into();
+        let stream: std::sync::Arc<cuda_core::Stream> = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream")
+            .into();
         let q2_gemv = CutileQ2Gemv::from_stream(stream);
 
         let x_dev: std::sync::Arc<cutile::tensor::Tensor<f32>> =
@@ -2260,12 +2251,8 @@ mod tests {
         let k_blocks = 1;
         let bn = 4;
 
-        let test_cases: &[(f32, u8, f32)] = &[
-            (1.0, 2, 1.0),
-            (2.0, 1, 0.0),
-            (1.0, 0, -1.0),
-            (1.0, 3, 2.0),
-        ];
+        let test_cases: &[(f32, u8, f32)] =
+            &[(1.0, 2, 1.0), (2.0, 1, 0.0), (1.0, 0, -1.0), (1.0, 3, 2.0)];
 
         let x_vals = vec![1.0f32; k];
         let mut packed: Vec<u32> = Vec::with_capacity(n * k_blocks * Q2_0_PACKED_U32S);
@@ -2286,8 +2273,12 @@ mod tests {
         }
 
         let device = Device::new(0).expect("CUDA device 0 not available");
-        let stream: std::sync::Arc<cuda_core::Stream> =
-            device.primary_context().expect("ctx").new_stream().expect("stream").into();
+        let stream: std::sync::Arc<cuda_core::Stream> = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream")
+            .into();
         let q2_gemv = CutileQ2Gemv::from_stream(stream);
 
         let x_dev: std::sync::Arc<cutile::tensor::Tensor<f32>> =
@@ -2344,8 +2335,7 @@ mod tests {
             let mut m = [0u8; 8];
             for i in 0..4 {
                 sc[i] = packed_scales[i] & 0x3F;
-                sc[i + 4] =
-                    ((packed_scales[i + 8] & 0x0F) | ((packed_scales[i] >> 6) << 4)) & 0x3F;
+                sc[i + 4] = ((packed_scales[i + 8] & 0x0F) | ((packed_scales[i] >> 6) << 4)) & 0x3F;
                 m[i] = packed_scales[i + 4] & 0x3F;
                 m[i + 4] =
                     ((packed_scales[i + 8] >> 4) | ((packed_scales[i + 4] >> 6) << 4)) & 0x3F;
@@ -2382,8 +2372,12 @@ mod tests {
         }
 
         let device = Device::new(0).expect("CUDA device 0 not available");
-        let stream: std::sync::Arc<cuda_core::Stream> =
-            device.primary_context().expect("ctx").new_stream().expect("stream").into();
+        let stream: std::sync::Arc<cuda_core::Stream> = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream")
+            .into();
         let q4k_gemv = CutileQ4Gemv::from_stream(stream);
 
         let x_dev: std::sync::Arc<cutile::tensor::Tensor<f32>> =
@@ -2444,8 +2438,12 @@ mod tests {
         }
 
         let device = Device::new(0).expect("CUDA device 0 not available");
-        let stream: std::sync::Arc<cuda_core::Stream> =
-            device.primary_context().expect("ctx").new_stream().expect("stream").into();
+        let stream: std::sync::Arc<cuda_core::Stream> = device
+            .primary_context()
+            .expect("ctx")
+            .new_stream()
+            .expect("stream")
+            .into();
         let q6k_gemv = CutileQ6kGemv::from_stream(stream);
 
         let x_dev: std::sync::Arc<cutile::tensor::Tensor<f32>> =
@@ -2476,4 +2474,3 @@ mod tests {
         }
     }
 }
-

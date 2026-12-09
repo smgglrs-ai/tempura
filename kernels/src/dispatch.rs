@@ -3,7 +3,6 @@
 /// `GpuArch` is gone; callers pass `&GpuCapabilities` everywhere so that
 /// `GpuCapabilities::features()` is the single source of truth for GPU ISA
 /// feature checks.
-
 use crate::gpu_capabilities::GpuCapabilities;
 
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
@@ -128,7 +127,10 @@ pub struct CachedDispatch {
 
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
 impl CachedDispatch {
-    pub fn new(caps: &GpuCapabilities, projections: &[(&str, usize, usize)]) -> crate::Result<Self> {
+    pub fn new(
+        caps: &GpuCapabilities,
+        projections: &[(&str, usize, usize)],
+    ) -> crate::Result<Self> {
         let q4k = crate::quantized::CudaMatMulQ4K::new()?;
         let mut nwarps = Vec::with_capacity(projections.len());
         let mut index = std::collections::HashMap::with_capacity(projections.len());

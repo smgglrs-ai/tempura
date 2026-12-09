@@ -77,11 +77,7 @@ unsafe fn mul_sum_us8_pairs_float_vnni(ax: __m256i, sy: __m256i) -> __m256 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512vnni,avx512vl,fma")]
-pub unsafe fn ggml_vec_dot_q4_1_q8_1_vnni(
-    n: usize,
-    x: &[BlockQ4_1],
-    y: &[BlockQ8_1],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q4_1_q8_1_vnni(n: usize, x: &[BlockQ4_1], y: &[BlockQ8_1]) -> f32 {
     let nb = n / 32;
 
     let mut acc = _mm256_setzero_ps();
@@ -111,11 +107,7 @@ pub unsafe fn ggml_vec_dot_q4_1_q8_1_vnni(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512vnni,avx512vl,fma")]
-pub unsafe fn ggml_vec_dot_q5_1_q8_1_vnni(
-    n: usize,
-    x: &[BlockQ5_1],
-    y: &[BlockQ8_1],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q5_1_q8_1_vnni(n: usize, x: &[BlockQ5_1], y: &[BlockQ8_1]) -> f32 {
     let nb = n / 32;
 
     let mut acc = _mm256_setzero_ps();

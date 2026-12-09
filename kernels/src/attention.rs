@@ -68,7 +68,13 @@ fn naive_attention(
                 }
 
                 let scores_in = scores.clone();
-                crate::ggml::ops_llama::soft_max_rows_f32(&scores_in, &mut scores, None, kv_len, 1.0);
+                crate::ggml::ops_llama::soft_max_rows_f32(
+                    &scores_in,
+                    &mut scores,
+                    None,
+                    kv_len,
+                    1.0,
+                );
 
                 let o_offset = ((b * seq_len + s) * num_heads + h) * head_dim;
                 for d in 0..head_dim {
@@ -146,7 +152,8 @@ fn optimized_attention_ggml(
                 }
             }
 
-            let sum = crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
+            let sum =
+                crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
             let inv_sum = (1.0 / sum) as f32;
             for sc in &mut scores[..kv_len] {
                 *sc *= inv_sum;
@@ -557,7 +564,8 @@ fn paged_flash_attention(
                         tile_scores[i] = f32::NEG_INFINITY;
                         continue;
                     }
-                    let k_offset = paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
+                    let k_offset =
+                        paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
                     let k_vec = &k_pages[k_offset..k_offset + head_dim];
                     tile_scores[i] = dot_fn(q_vec, k_vec) * scale;
                     // Gemma-2 logit softcapping: tanh(score/cap)*cap on the
@@ -602,7 +610,8 @@ fn paged_flash_attention(
                     if w == 0.0 {
                         continue;
                     }
-                    let v_base = paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
+                    let v_base =
+                        paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
                     for d in 0..head_dim {
                         o_acc[d] += w * v_pages[v_base + d];
                     }
@@ -867,7 +876,9 @@ pub fn attention_decode_heads(
             let v_row = &v[v_offset..v_offset + head_dim];
             if use_avx2 {
                 #[cfg(target_arch = "x86_64")]
-                unsafe { axpy_avx2(out_row, v_row, score); }
+                unsafe {
+                    axpy_avx2(out_row, v_row, score);
+                }
             } else {
                 for d in 0..head_dim {
                     out_row[d] += score * v_row[d];
@@ -1046,7 +1057,7 @@ pub fn attention_decode_heads_f16kv(
 /// (no aliased &mut across threads). The GQA kv_h mapping uses absolute head
 /// indices (head_start..head_end) against the full num_heads / num_kv_heads.
 pub fn attention_decode_heads_f16kv_offset(
-    q: &[f32],          // full q starting at q[head_start * head_dim]
+    q: &[f32], // full q starting at q[head_start * head_dim]
     k_f16: &[u16],
     v_f16: &[u16],
     output: &mut [f32], // partial: output[0] = attn_out[head_start * head_dim]
@@ -1129,9 +1140,11 @@ fn decode_one_head(
         }
     }
 
-    let max_score = scores[..kv_len].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let sum =
-        crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
+    let max_score = scores[..kv_len]
+        .iter()
+        .cloned()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let sum = crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
     let inv_sum = (1.0 / sum) as f32;
     for s in &mut scores[..kv_len] {
         *s *= inv_sum;
@@ -1292,8 +1305,19 @@ pub fn par_attention_decode(
             let q_head = &q[h * head_dim..(h + 1) * head_dim];
             let out_head = &mut output[h * head_dim..(h + 1) * head_dim];
             // k/v are the full cache slices -- use actual slice length as bound
-            decode_one_head(q_head, k, v, out_head, &mut scores, kv_start, kv_len,
-                num_kv_heads, head_dim, scale, kv_h);
+            decode_one_head(
+                q_head,
+                k,
+                v,
+                out_head,
+                &mut scores,
+                kv_start,
+                kv_len,
+                num_kv_heads,
+                head_dim,
+                scale,
+                kv_h,
+            );
         }
         return;
     }
@@ -1307,28 +1331,39 @@ pub fn par_attention_decode(
     let heads_per_group = num_heads / num_kv_heads;
     // Verify the k/v slices are large enough for the full kv_len.
     let kv_slice_len = kv_len * num_kv_heads * head_dim;
-    assert!(k.len() >= kv_slice_len, "k slice too small: {} < {}", k.len(), kv_slice_len);
-    assert!(v.len() >= kv_slice_len, "v slice too small: {} < {}", v.len(), kv_slice_len);
+    assert!(
+        k.len() >= kv_slice_len,
+        "k slice too small: {} < {}",
+        k.len(),
+        kv_slice_len
+    );
+    assert!(
+        v.len() >= kv_slice_len,
+        "v slice too small: {} < {}",
+        v.len(),
+        kv_slice_len
+    );
     crate::inference_pool::par_run(num_heads, move |start, end| {
         for h in start..end {
             let kv_h = h / heads_per_group;
-            let q_head =
-                unsafe { std::slice::from_raw_parts(q_ptr.add(h * head_dim), head_dim) };
-            let k_sl = unsafe {
-                std::slice::from_raw_parts(k_ptr, kv_slice_len)
-            };
-            let v_sl = unsafe {
-                std::slice::from_raw_parts(v_ptr, kv_slice_len)
-            };
-            let out_head = unsafe {
-                std::slice::from_raw_parts_mut(out_ptr.add(h * head_dim), head_dim)
-            };
-            let sc = unsafe {
-                std::slice::from_raw_parts_mut(scores_ptr.add(h * kv_len), kv_len)
-            };
+            let q_head = unsafe { std::slice::from_raw_parts(q_ptr.add(h * head_dim), head_dim) };
+            let k_sl = unsafe { std::slice::from_raw_parts(k_ptr, kv_slice_len) };
+            let v_sl = unsafe { std::slice::from_raw_parts(v_ptr, kv_slice_len) };
+            let out_head =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.add(h * head_dim), head_dim) };
+            let sc = unsafe { std::slice::from_raw_parts_mut(scores_ptr.add(h * kv_len), kv_len) };
             decode_one_head(
-                q_head, k_sl, v_sl, out_head, sc, kv_start, kv_len, num_kv_heads, head_dim,
-                scale, kv_h,
+                q_head,
+                k_sl,
+                v_sl,
+                out_head,
+                sc,
+                kv_start,
+                kv_len,
+                num_kv_heads,
+                head_dim,
+                scale,
+                kv_h,
             );
         }
     });
@@ -1359,16 +1394,17 @@ fn decode_one_head_paged(
 ) {
     let stride = num_kv_heads * head_dim;
     for kv_s in 0..kv_len {
-        let k_offset =
-            paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
+        let k_offset = paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
         scores[kv_s] =
             crate::ggml::vec_llama::vec_dot_f32(q_head, &k_pages[k_offset..k_offset + head_dim])
                 * scale;
     }
 
-    let max_score = scores[..kv_len].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let sum =
-        crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
+    let max_score = scores[..kv_len]
+        .iter()
+        .cloned()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let sum = crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
     let inv_sum = (1.0 / sum) as f32;
     for s in &mut scores[..kv_len] {
         *s *= inv_sum;
@@ -1384,8 +1420,7 @@ fn decode_one_head_paged(
     let use_avx2 = false;
 
     for (kv_s, &score) in scores[..kv_len].iter().enumerate() {
-        let v_offset =
-            paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
+        let v_offset = paged_row_offset(block_table, block_size, stride, kv_s, kv_h, head_dim);
         let v_row = &v_pages[v_offset..v_offset + head_dim];
         if use_avx2 {
             #[cfg(target_arch = "x86_64")]
@@ -1428,8 +1463,18 @@ pub fn par_attention_decode_paged(
             let q_head = &q[h * head_dim..(h + 1) * head_dim];
             let out_head = &mut output[h * head_dim..(h + 1) * head_dim];
             decode_one_head_paged(
-                q_head, k_pages, v_pages, block_table, block_size, out_head, &mut scores,
-                kv_len, num_kv_heads, head_dim, scale, kv_h,
+                q_head,
+                k_pages,
+                v_pages,
+                block_table,
+                block_size,
+                out_head,
+                &mut scores,
+                kv_len,
+                num_kv_heads,
+                head_dim,
+                scale,
+                kv_h,
             );
         }
         return;
@@ -1448,20 +1493,26 @@ pub fn par_attention_decode_paged(
     crate::inference_pool::par_run(num_heads, move |start, end| {
         for h in start..end {
             let kv_h = h / heads_per_group;
-            let q_head =
-                unsafe { std::slice::from_raw_parts(q_ptr.add(h * head_dim), head_dim) };
+            let q_head = unsafe { std::slice::from_raw_parts(q_ptr.add(h * head_dim), head_dim) };
             let k_sl = unsafe { std::slice::from_raw_parts(k_ptr, k_len) };
             let v_sl = unsafe { std::slice::from_raw_parts(v_ptr, v_len) };
             let bt = unsafe { std::slice::from_raw_parts(bt_ptr, bt_len) };
-            let out_head = unsafe {
-                std::slice::from_raw_parts_mut(out_ptr.add(h * head_dim), head_dim)
-            };
-            let sc = unsafe {
-                std::slice::from_raw_parts_mut(scores_ptr.add(h * kv_len), kv_len)
-            };
+            let out_head =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.add(h * head_dim), head_dim) };
+            let sc = unsafe { std::slice::from_raw_parts_mut(scores_ptr.add(h * kv_len), kv_len) };
             decode_one_head_paged(
-                q_head, k_sl, v_sl, bt, block_size, out_head, sc, kv_len, num_kv_heads,
-                head_dim, scale, kv_h,
+                q_head,
+                k_sl,
+                v_sl,
+                bt,
+                block_size,
+                out_head,
+                sc,
+                kv_len,
+                num_kv_heads,
+                head_dim,
+                scale,
+                kv_h,
             );
         }
     });
@@ -1517,7 +1568,8 @@ pub fn attention_prefill_items(
             }
         }
 
-        let sum = crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
+        let sum =
+            crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
         let inv_sum = (1.0 / sum) as f32;
         for sc in &mut scores[..kv_len] {
             *sc *= inv_sum;
@@ -1583,7 +1635,8 @@ pub fn attention_prefill_items_f16kv(
             }
         }
 
-        let sum = crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
+        let sum =
+            crate::ggml::vec_llama::vec_soft_max_f32_inplace(&mut scores[..kv_len], max_score);
         let inv_sum = (1.0 / sum) as f32;
         for sc in &mut scores[..kv_len] {
             *sc *= inv_sum;
@@ -1645,7 +1698,18 @@ impl Attention for CpuAttentionGgml {
             );
         }
         if seq_len == 1 && batch == 1 {
-            par_attention_decode(q, k, v, output, 0, kv_len, num_heads, num_kv_heads, head_dim, scale);
+            par_attention_decode(
+                q,
+                k,
+                v,
+                output,
+                0,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+            );
             return Ok(());
         }
         naive_attention_ggml(
@@ -1681,7 +1745,18 @@ impl Attention for CpuAttentionGgml {
     ) -> Result<()> {
         if seq_len == 1 && batch == 1 {
             let kv_start = kv_len.saturating_sub(window_size);
-            par_attention_decode(q, k, v, output, kv_start, kv_len, num_heads, num_kv_heads, head_dim, scale);
+            par_attention_decode(
+                q,
+                k,
+                v,
+                output,
+                kv_start,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+            );
             return Ok(());
         }
         naive_attention_ggml(
@@ -2055,7 +2130,18 @@ impl Attention for CpuAttention {
         scale: f32,
     ) -> Result<()> {
         if seq_len == 1 && batch == 1 {
-            par_attention_decode(q, k, v, output, 0, kv_len, num_heads, num_kv_heads, head_dim, scale);
+            par_attention_decode(
+                q,
+                k,
+                v,
+                output,
+                0,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+            );
             return Ok(());
         }
         naive_attention(
@@ -2092,7 +2178,18 @@ impl Attention for CpuAttention {
     ) -> Result<()> {
         if seq_len == 1 && batch == 1 {
             let kv_start = kv_len.saturating_sub(window_size);
-            par_attention_decode(q, k, v, output, kv_start, kv_len, num_heads, num_kv_heads, head_dim, scale);
+            par_attention_decode(
+                q,
+                k,
+                v,
+                output,
+                kv_start,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+            );
             return Ok(());
         }
         naive_attention(
@@ -2721,9 +2818,8 @@ mod kani_proofs {
         let token = page * BLOCK_SIZE + i;
         kani::assume(token < NUM_BLOCKS * BLOCK_SIZE);
 
-        let general = super::paged_row_offset(
-            &block_table, BLOCK_SIZE, stride, token, kv_h, HEAD_DIM,
-        );
+        let general =
+            super::paged_row_offset(&block_table, BLOCK_SIZE, stride, token, kv_h, HEAD_DIM);
         let affine = (page * BLOCK_SIZE + i) * stride + kv_h * HEAD_DIM;
         assert!(general == affine);
     }
@@ -2832,9 +2928,12 @@ mod tests {
         let (num_heads, num_kv_heads, head_dim) = (4usize, 2usize, 8usize);
         let scale = 1.0 / (head_dim as f32).sqrt();
 
-        for &(kv_len, block_size) in
-            &[(37usize, 8usize), (64usize, 16usize), (33usize, 4usize), (5usize, 4usize)]
-        {
+        for &(kv_len, block_size) in &[
+            (37usize, 8usize),
+            (64usize, 16usize),
+            (33usize, 4usize),
+            (5usize, 4usize),
+        ] {
             let stride = num_kv_heads * head_dim;
             let mut s = 0x9E37_79B9u32;
             let mut nxt = || {
@@ -2847,7 +2946,15 @@ mod tests {
 
             let mut contig = vec![0.0f32; num_heads * head_dim];
             par_attention_decode(
-                &q, &k, &v, &mut contig, 0, kv_len, num_heads, num_kv_heads, head_dim,
+                &q,
+                &k,
+                &v,
+                &mut contig,
+                0,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
                 scale,
             );
 
@@ -2858,25 +2965,38 @@ mod tests {
                 for tok in 0..kv_len {
                     let page = table[tok / block_size] as usize;
                     let dst = (page * block_size + tok % block_size) * stride;
-                    pool[dst..dst + stride].copy_from_slice(
-                        &contig[tok * stride..(tok + 1) * stride],
-                    );
+                    pool[dst..dst + stride]
+                        .copy_from_slice(&contig[tok * stride..(tok + 1) * stride]);
                 }
                 pool
             };
 
             for table in [
                 (0..num_blocks as u32).collect::<Vec<u32>>(),
-                (0..num_blocks).map(|i| ((i + 1) % num_blocks) as u32).collect::<Vec<u32>>(),
+                (0..num_blocks)
+                    .map(|i| ((i + 1) % num_blocks) as u32)
+                    .collect::<Vec<u32>>(),
             ] {
                 let mut paged = vec![0.0f32; num_heads * head_dim];
                 par_attention_decode_paged(
-                    &q, &scatter(&k, &table), &scatter(&v, &table), &table, block_size,
-                    &mut paged, kv_len, num_heads, num_kv_heads, head_dim, scale,
+                    &q,
+                    &scatter(&k, &table),
+                    &scatter(&v, &table),
+                    &table,
+                    block_size,
+                    &mut paged,
+                    kv_len,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    scale,
                 );
                 for (i, (a, b)) in paged.iter().zip(&contig).enumerate() {
-                    assert_eq!(a.to_bits(), b.to_bits(),
-                        "kv={kv_len} bs={block_size} table={table:?} elem {i}: {a} vs {b}");
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "kv={kv_len} bs={block_size} table={table:?} elem {i}: {a} vs {b}"
+                    );
                 }
             }
         }
@@ -2893,9 +3013,7 @@ mod tests {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let seq_len = 5usize;
 
-        for &(kv_len, block_size) in
-            &[(37usize, 8usize), (64usize, 16usize), (33usize, 4usize)]
-        {
+        for &(kv_len, block_size) in &[(37usize, 8usize), (64usize, 16usize), (33usize, 4usize)] {
             let stride = num_kv_heads * head_dim;
             // Deterministic LCG data (no RNG dependency).
             let mut s = 0x1234_5678u32;
@@ -2910,8 +3028,18 @@ mod tests {
             // Contiguous reference.
             let mut flash = vec![0.0f32; seq_len * num_heads * head_dim];
             flash_attention(
-                &q, &k, &v, &mut flash, 1, seq_len, kv_len, num_heads, num_kv_heads,
-                head_dim, scale, dot_f32,
+                &q,
+                &k,
+                &v,
+                &mut flash,
+                1,
+                seq_len,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+                dot_f32,
             )
             .unwrap();
 
@@ -2923,9 +3051,8 @@ mod tests {
                 for tok in 0..kv_len {
                     let page = table[tok / block_size] as usize;
                     let dst = (page * block_size + tok % block_size) * stride;
-                    pool[dst..dst + stride].copy_from_slice(
-                        &contig[tok * stride..(tok + 1) * stride],
-                    );
+                    pool[dst..dst + stride]
+                        .copy_from_slice(&contig[tok * stride..(tok + 1) * stride]);
                 }
                 pool
             };
@@ -2935,28 +3062,58 @@ mod tests {
             let mut out = vec![0.0f32; seq_len * num_heads * head_dim];
             CpuPagedAttention
                 .forward_paged(
-                    &q, &scatter(&k, &ident), &scatter(&v, &ident), &ident, block_size,
-                    &mut out, seq_len, kv_len, num_heads, num_kv_heads, head_dim, scale, 0.0,
+                    &q,
+                    &scatter(&k, &ident),
+                    &scatter(&v, &ident),
+                    &ident,
+                    block_size,
+                    &mut out,
+                    seq_len,
+                    kv_len,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    scale,
+                    0.0,
                 )
                 .unwrap();
             for (i, (a, b)) in out.iter().zip(&flash).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(),
-                    "identity table kv={kv_len} bs={block_size} elem {i}: {a} vs {b}");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "identity table kv={kv_len} bs={block_size} elem {i}: {a} vs {b}"
+                );
             }
 
             // Shuffled pages (rotation by 1 mod num_blocks -- a non-trivial
             // permutation that avoids fixed points when num_blocks > 1).
-            let shuf: Vec<u32> = (0..num_blocks).map(|i| ((i + 1) % num_blocks) as u32).collect();
+            let shuf: Vec<u32> = (0..num_blocks)
+                .map(|i| ((i + 1) % num_blocks) as u32)
+                .collect();
             let mut out = vec![0.0f32; seq_len * num_heads * head_dim];
             CpuPagedAttention
                 .forward_paged(
-                    &q, &scatter(&k, &shuf), &scatter(&v, &shuf), &shuf, block_size,
-                    &mut out, seq_len, kv_len, num_heads, num_kv_heads, head_dim, scale, 0.0,
+                    &q,
+                    &scatter(&k, &shuf),
+                    &scatter(&v, &shuf),
+                    &shuf,
+                    block_size,
+                    &mut out,
+                    seq_len,
+                    kv_len,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    scale,
+                    0.0,
                 )
                 .unwrap();
             for (i, (a, b)) in out.iter().zip(&flash).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(),
-                    "shuffled table kv={kv_len} bs={block_size} elem {i}: {a} vs {b}");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "shuffled table kv={kv_len} bs={block_size} elem {i}: {a} vs {b}"
+                );
             }
         }
     }
@@ -2978,15 +3135,28 @@ mod tests {
             ((s >> 8) & 0xFFFF) as f32 / 65535.0 - 0.5
         };
         let q: Vec<f32> = (0..seq_len * num_heads * head_dim).map(|_| nxt()).collect();
-        let k: Vec<f32> = (0..kv_len * num_kv_heads * head_dim).map(|_| nxt()).collect();
-        let v: Vec<f32> = (0..kv_len * num_kv_heads * head_dim).map(|_| nxt()).collect();
+        let k: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+            .map(|_| nxt())
+            .collect();
+        let v: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+            .map(|_| nxt())
+            .collect();
 
         // Contiguous reference with softcapping.
         let mut ref_out = vec![0.0f32; seq_len * num_heads * head_dim];
         CpuAttentionSoftcap::new(cap)
             .forward(
-                &q, &k, &v, &mut ref_out, 1, seq_len, kv_len, num_heads, num_kv_heads,
-                head_dim, scale,
+                &q,
+                &k,
+                &v,
+                &mut ref_out,
+                1,
+                seq_len,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
             )
             .unwrap();
 
@@ -3002,8 +3172,19 @@ mod tests {
         let mut out = vec![0.0f32; seq_len * num_heads * head_dim];
         CpuPagedAttention
             .forward_paged(
-                &q, &pool, &vpool, &ident, block_size, &mut out, seq_len, kv_len,
-                num_heads, num_kv_heads, head_dim, scale, cap,
+                &q,
+                &pool,
+                &vpool,
+                &ident,
+                block_size,
+                &mut out,
+                seq_len,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+                cap,
             )
             .unwrap();
 
@@ -3018,8 +3199,19 @@ mod tests {
         let mut nocap = vec![0.0f32; seq_len * num_heads * head_dim];
         CpuPagedAttention
             .forward_paged(
-                &q, &pool, &vpool, &ident, block_size, &mut nocap, seq_len, kv_len,
-                num_heads, num_kv_heads, head_dim, scale, 0.0,
+                &q,
+                &pool,
+                &vpool,
+                &ident,
+                block_size,
+                &mut nocap,
+                seq_len,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+                0.0,
             )
             .unwrap();
         let nocap_diff = nocap
@@ -3036,8 +3228,19 @@ mod tests {
     #[test]
     fn test_paged_attention_rejects_short_block_table() {
         let r = CpuPagedAttention.forward_paged(
-            &[0.0; 8], &[0.0; 64], &[0.0; 64], &[0, 1], 16, &mut [0.0; 8],
-            1, 33, 1, 1, 8, 1.0, 0.0, // kv_len 33 needs 3 blocks at bs=16
+            &[0.0; 8],
+            &[0.0; 64],
+            &[0.0; 64],
+            &[0, 1],
+            16,
+            &mut [0.0; 8],
+            1,
+            33,
+            1,
+            1,
+            8,
+            1.0,
+            0.0, // kv_len 33 needs 3 blocks at bs=16
         );
         assert!(r.is_err());
     }
@@ -3841,30 +4044,54 @@ pub type CudaAttention = crate::cutile_flash_attention::CutileFlashAttention;
 
 #[cfg(feature = "cuda")]
 impl crate::VerifiedEquivalent<CpuAttention> for CudaAttention {
-    fn max_relative_error() -> f64 { 0.01 }
-    fn proof_name() -> &'static str { "verus:gpu_kernels::lemma_cutile_attention_bounded_error" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.01
+    }
+    fn proof_name() -> &'static str {
+        "verus:gpu_kernels::lemma_cutile_attention_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }
 
 #[cfg(feature = "cpu")]
 impl crate::VerifiedEquivalent<CpuAttention> for CpuFlashAttention {
-    fn max_relative_error() -> f64 { 0.0001 }
-    fn proof_name() -> &'static str { "verus:cpu_attention_variants::lemma_flash_attention_output_identity" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.0001
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_attention_variants::lemma_flash_attention_output_identity"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }
 
 #[cfg(feature = "cpu")]
 impl crate::VerifiedEquivalent<CpuAttention> for CpuAttentionF16 {
-    fn max_relative_error() -> f64 { 0.001 }
-    fn proof_name() -> &'static str { "verus:cpu_attention_variants::lemma_f16_attention_bounded_error" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.001
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_attention_variants::lemma_f16_attention_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }
 
 #[cfg(feature = "cpu")]
 impl crate::VerifiedEquivalent<CpuAttention> for CpuAttentionGgml {
-    fn max_relative_error() -> f64 { 0.0001 }
-    fn proof_name() -> &'static str { "verus:cpu_attention_variants::lemma_ggml_attention_bounded_error" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.0001
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_attention_variants::lemma_ggml_attention_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }
 
 #[cfg(feature = "cpu")]
@@ -3874,7 +4101,13 @@ impl crate::VerifiedEquivalent<CpuAttention> for CpuPagedAttention {
     /// test_paged_attention_identity_and_shuffled_match_flash.  The bound
     /// cites the Kani/Verus coverage of the offset arithmetic, not a
     /// numerical tolerance.
-    fn max_relative_error() -> f64 { 0.0 }
-    fn proof_name() -> &'static str { "verus:paged_attention::lemma_paged_offset_in_bounds" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "verus:paged_attention::lemma_paged_offset_in_bounds"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }

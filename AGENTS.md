@@ -26,30 +26,38 @@ gx10-d33b.local (192.168.1.93); aarch64 Grace-Blackwell (sm_121), 20 cores,
 122 GB UNIFIED memory (device memory IS host memory — no cuda_copy needed in
 UCX for device-adjacent transfers), driver 620.70.10, CUDA 13.5 (nvcc at
 /usr/local/cuda-13.5/bin, OFF PATH), RHEL 10.3, rustc 1.100.1 + the pinned
-nightly-2026-04-03 aarch64. **d33b IS OFF-LIMITS** (a 59 GB vLLM engine runs
-there — read-only checks only; never build/bench/load it). **origin/main does
-NOT build on aarch64** until the aarch64-port branch merges (44+ errors in
-tempura-kernels: unstable f16/NEON stdarch on the pinned nightly, x86-only
-vec_dot/gemm symbols referenced outside their cfg gates, is_x86_feature_
-detected used on aarch64) — the port session owns that fix. Fabric: every
+nightly-2026-04-03 aarch64. d33b WAS off-limits through rounds 21-26
+(a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
+no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes
+are arch-portable; check for foreign processes before loading it, and
+note the whole fleet went through a rolling-reboot cycle that day).
+Fabric: every
 node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);
 9b99↔a772 rides 10.12.0.0/31 (enp1s0f0np0↔enp1s0f1np1) and 10.12.2.0/31
-(enP2p1s0f0np0↔enP2p1s0f1np1); measured TCP ~97-99 Gb/s (4-stream iperf3),
-single-stream ~45 Gb/s. NIXL 1.5.2 + UCX 1.23.0 at ~/.local/{nixl152,ucx123}
-on 9b99+a772 (DRAM stack; a nixl UCX plugin refuses any explicit UCX_TLS
-without cuda_copy when GPUs are visible — pin UCX_NET_DEVICES only, leave
-UCX_TLS unset). **VERBS UCX (2026-12-08, TP round 24): the round-21 stack
-was built --without-verbs — every cross-node RMA rode emulated TCP puts at
-~0.5-0.8 GB/s. A verbs build lives at ~/.local/ucx123ib on 9b99+a772
-(UCX 1.23.0 --with-verbs --enable-mt --without-cuda, no-root; nixl loads
-it via LD_LIBRARY_PATH ordering, same ABI). RDMA devices mlx5_0..3 map
-symmetrically on both nodes to enp1s0f0np0..enP2p1s0f1np1 (PCI-verified);
-the 9b99↔a772 fabric link pins UCX_NET_DEVICES=mlx5_0:1 (9b99) /
-mlx5_1:1 (a772) — UNPINNED selection picks the d33b-facing mlx5_2/3 and
-the ep dies "Destination is unreachable". Raw put ceiling on that stack:
-11.6 GB/s (single 16 MiB put; putbw probe in the tp-ring binary).**
-The GB10s have NO github ssh access — sync via git bundles
-(~/git-bundles) over ssh; gate: scripts/tp-fabric-smoke/run.sh. RING
+(enP2p1s0f0np0↔enP2p1s0f1np1); 9b99↔d33b 10.13.0.0/31 + 10.13.2.0/31;
+a772↔d33b 10.23.0.0/31 + 10.23.2.0/31; measured TCP ~97-99 Gb/s
+(4-stream iperf3), single-stream ~45 Gb/s. NIXL 1.5.2 + UCX 1.23.0 at
+~/.local/{nixl152,ucx123} (DRAM stack) and the VERBS UCX build at
+~/.local/ucx123ib on ALL THREE nodes (UCX 1.23.0 --with-verbs
+--enable-mt --without-cuda, no-root; nixl loads it via LD_LIBRARY_PATH
+ordering, same ABI). RDMA devices mlx5_0..3 map PCI-verified
+SYMMETRICALLY on all three nodes (mlx5_0=enp1s0f0np0, mlx5_1=enp1s0f1np1,
+mlx5_2=enP2p1s0f0np0, mlx5_3=enP2p1s0f1np1); raw single-put ceiling
+~11.6-11.7 GB/s per pair (putbw, all three pairs measured 2026-12-09).
+DEVICE PINNING (round 27): NEVER a multi-device UCX_NET_DEVICES list —
+UCX multi-device ep resolution does NOT pick the reachable device on
+the p2p triangle (verified with raw ucx_perftest, both list orders,
+unpinned), and nixl 1.5.2's `device_list` backend param is a NO-OP (the
+mdsize diagnostic: pinned and unpinned mds are byte-identical). The
+working mechanism is tp-ring's PER-PEER AGENTS: TEMPURA_RING_SUCC_DEV /
+TEMPURA_RING_PRED_DEV name the mlx5 facing each peer; NixlWire creates
+one NIXL agent per link, setenv'ing UCX_NET_DEVICES=<dev>:1 immediately
+before each backend creation (each Agent's ucp_init re-reads the env).
+For the ring order 9b99→a772→d33b every rank's succ rides its mlx5_0
+and pred its mlx5_1 (the symmetric map makes the pin list identical on
+all nodes). The GB10s have NO github ssh access — sync via git bundles
+(scripts/tp-ring/sync-tp3.sh) over ssh; gates: scripts/tp-ring/
+run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   ALLREDUCE (2026-12-08, TP round 22, branch tp-ring): the crate
   `crates/tp-ring` — chunked ring reduce-scatter + allgather over NIXL
   Writes (send_chunk(r,t) = (r-t) mod N over 2N-2 steps; stage slots +
@@ -154,6 +162,31 @@ The GB10s have NO github ssh access — sync via git bundles
   wall) and TEMPURA_POOL_THREADS (each rank pins cores/world workers
   before the OnceLock pool initializes — two full-size spin pools
   contended so badly that TP=2 prefill ran 8x under mono).
+  ROUND 27 (2026-12-09, branch tp3): TP=3, THE THREE-NODE DEMONSTRATION
+  — d33b brought up (verbs stacks scp'd), the ring at N=3 with ONE RANK
+  PER GB10 over the verbs fabric (TP-RING-FABRIC3 gate ×3 bit-exact,
+  checksum d20a63f0dcb8bb23), the sharded engine at world 3 BIT-EXACT
+  vs the order-faithful reference (TP-WIRE3-PIPELINE PASS on
+  SmolLM2-135M — 9 q/3 kv heads split 3/1 per rank; per-rank weights
+  113,239,296 B vs mono 339,436,800 B = the 0.3335x memory split), and
+  the serving demo across all three nodes (TP-SERVE3 PASS — rank 0 HTTP
+  on 9b99, workers on a772+d33b, greedy determinism the hard arm).
+  LOAD-BEARING TRANSPORT FINDING: UCX multi-device NET_DEVICES lists do
+  NOT resolve per-ep on the p2p triangle (raw ucx_perftest hangs) and
+  nixl 1.5.2's device_list param is a no-op — per-PEER NIXL agents with
+  a setenv'd UCX_NET_DEVICES per backend creation are the mechanism
+  (TEMPURA_RING_SUCC_DEV/PRED_DEV; the bootstrap wire now carries TWO
+  mds per rank). VOCAB PADDING landed (V' = ceil(V/world)*world — most
+  vocabs are 2^k-ish and NEVER divisible by 3; pad rows' logits are
+  never read: greedy bounds its scan, the sampled gather truncates).
+  TP=2 CROSS-NODE over the verbs fabric (round-24's queued item):
+  BIT-EXACT on Qwen3-32B-Q4_K_M, prefill 176.8s vs mono 329.7s = 1.85x,
+  10.45 GiB weights/rank (the 0.5x split at scale). The 32B CANNOT run
+  TP=3 (64/8 heads don't split by 3 — the Megatron head-divisibility
+  wall; head padding q 64→72/kv 8→9 is the designed follow-up). Loader
+  fix on the way: Q4K/Q6K shards ride get_q4k/get_q6k, not get_typed
+  (the 32B Q4_K_M's shards were "missing"); tp_gate --quant loads via
+  the mmap-typed loader (the f32 dequant of a 32B is 131 GB — OOM).
 
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
@@ -1071,6 +1104,34 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   ~92 tok/s is now the 10.6 ms forward wall itself (the next lever
   is graph-side again: the replay's stage-download/host-mirror tail).
   See docs/status 2026-12-07e.
+- 2026-12-09 (branch qwen4oom): **THE MULTI-SESSION OOM + RE-CAPTURE
+  STORM FIXED** (the 2026-12-08d GuideLLM findings: "c>=2
+  unmeasurable, wrapper scratch-pool retention OOM-panics within ~6-8
+  sessions; pre-panic ITL 0.4-1.1 s"). TWO root causes, both fixed +
+  gated: (1) `deepen_pool` (all three qwen4 LIFO pools, kernels
+  cutile_qwen4/cutile_qsa/cutile_deltanet) was ADDITIVE per graph
+  capture — ~340 MB/session linear retention, OOM-panic at ~9 sessions
+  (the qwen4pp chunk-21 class); now DEPTH-BOUNDED (top up to `extra`
+  FREE buffers per size class; a take miss past the target falls back
+  to the capture-legal raw cuMemAlloc) — post-fix pools FLAT at
+  ~76 MB total from session 2 onward. (2) the shared `rs.block` cell's
+  POINTER flipped nearly every multi-session step (put-back-only-if-
+  Arc-unwrap-succeeds + the GDN arm stuffing GEMV pool buffers into
+  it), invalidating every live decode graph — 42 re-captures per
+  6x31 tokens; now the PERMANENT block cell (one [h] Arc for the
+  model's lifetime, every producer writes INTO it, no put-backs) —
+  0 re-captures, 6x31 concurrent tokens in 4.5 s. GuideLLM qwen4-35B
+  sweeps (ctx 4096): c=1 ITL 12.0 ms (36/40 + 4 clean 503), c=2
+  35.5 ms (34/40 + 6), c=4 92.1 ms (32/40 + 8 — the livelock round's
+  designed clean queueing at prompt-p95 x c > pool; ctx 8192 does NOT
+  fit the 35B). Instrumentation kept: TEMPURA_Q4_POOL_STATS=1 (pool
+  retentions + live graphs + free VRAM + stale-fp member attribution).
+  Recorded follow-ups: ragged-prefill-m class accumulation (bounded,
+  ~1 GB per few hundred sessions at c=40), an intermittent lost-request
+  shape (one manual-probe hang, unreproduced in the sweeps — engine
+  parked in recv with the request in no queue/payload, invisible to
+  the stall watch; livelock-round territory). See docs/status
+  2026-12-09 (qwen4oom).
 - 2026-12-07 (branch qwen4-graph): **THE m=1 DECODE CUDA GRAPH**
   (forward_qwen4_res_graph, the mla-graph template SEGMENTED around
   the in-step host work: the PLE bridge + every QSA layer's top-k

@@ -34,8 +34,8 @@
 //! All launches async (no sync, no alloc) -- decode-loop safe.
 
 use crate::{KernelError, Result};
-use cuda_core::{launch_kernel, Stream};
 use cuda_core::sys::{CUfunction, CUmodule};
+use cuda_core::{launch_kernel, Stream};
 use cutile::tensor::Tensor;
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
@@ -382,20 +382,18 @@ impl MoeRoutePtx {
     /// hand-written PTX.
     pub fn try_load(stream: Arc<Stream>) -> Option<Self> {
         let _ = stream.context().bind_to_thread().ok()?;
-        let caps = crate::gpu_capabilities::GpuCapabilities::query(
-            stream.context().device().cu_device(),
-        );
+        let caps =
+            crate::gpu_capabilities::GpuCapabilities::query(stream.context().device().cu_device());
         if (caps.cc() as i32) < MIN_CC {
             eprintln!("moe-route-ptx: cc {} < sm_120, skipping", caps.cc());
             return None;
         }
-        let (ptx_bytes, oxide) = if OXIDE_PTX.is_empty()
-            || std::env::var_os("TEMPURA_NO_OXIDE_MOE_ROUTE").is_some()
-        {
-            (PTX.as_bytes().to_vec(), false)
-        } else {
-            (OXIDE_PTX.to_vec(), true)
-        };
+        let (ptx_bytes, oxide) =
+            if OXIDE_PTX.is_empty() || std::env::var_os("TEMPURA_NO_OXIDE_MOE_ROUTE").is_some() {
+                (PTX.as_bytes().to_vec(), false)
+            } else {
+                (OXIDE_PTX.to_vec(), true)
+            };
         let ptx_cstr = CString::new(ptx_bytes).ok()?;
         let mut module = std::mem::MaybeUninit::uninit();
         let rc = unsafe {

@@ -41,7 +41,7 @@ pub struct TinyBlasF16Avx2 {
     a: *const u16, // f16 stored as u16, row-major
     b: *const u16,
     c: *mut f32,
-    k: i64,  // number of f16 elements per row (must be % 8 == 0)
+    k: i64, // number of f16 elements per row (must be % 8 == 0)
     lda: i64,
     ldb: i64,
     ldc: i64,
@@ -58,12 +58,26 @@ impl TinyBlasF16Avx2 {
     /// rows of B). `lda`/`ldb` are element strides in units of `u16`.
     pub fn new(
         k: i64,
-        a: *const u16, lda: i64,
-        b: *const u16, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i64, nth: i64,
+        a: *const u16,
+        lda: i64,
+        b: *const u16,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i64,
+        nth: i64,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// C++ `tinyBLAS::matmul(m, n)`.
@@ -76,7 +90,9 @@ impl TinyBlasF16Avx2 {
         }
         let size_n = block_size(n, 3);
         if m % 4 == 0 {
-            unsafe { self.gemm_dispatch(m, n, size_n); }
+            unsafe {
+                self.gemm_dispatch(m, n, size_n);
+            }
             true
         } else {
             false
@@ -132,14 +148,12 @@ impl TinyBlasF16Avx2 {
             if RM <= RN {
                 let mut av = [_mm256_setzero_ps(); RM];
                 for i in 0..RM {
-                    av[i] = Self::load_f16(
-                        self.a.offset((self.lda * (ii + i as i64) + l) as isize),
-                    );
+                    av[i] =
+                        Self::load_f16(self.a.offset((self.lda * (ii + i as i64) + l) as isize));
                 }
                 for j in 0..RN {
-                    let bv = Self::load_f16(
-                        self.b.offset((self.ldb * (jj + j as i64) + l) as isize),
-                    );
+                    let bv =
+                        Self::load_f16(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
                     for i in 0..RM {
                         cv[j][i] = _mm256_fmadd_ps(av[i], bv, cv[j][i]);
                     }
@@ -147,14 +161,12 @@ impl TinyBlasF16Avx2 {
             } else {
                 let mut bv = [_mm256_setzero_ps(); RN];
                 for j in 0..RN {
-                    bv[j] = Self::load_f16(
-                        self.b.offset((self.ldb * (jj + j as i64) + l) as isize),
-                    );
+                    bv[j] =
+                        Self::load_f16(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
                 }
                 for i in 0..RM {
-                    let av = Self::load_f16(
-                        self.a.offset((self.lda * (ii + i as i64) + l) as isize),
-                    );
+                    let av =
+                        Self::load_f16(self.a.offset((self.lda * (ii + i as i64) + l) as isize));
                     for j in 0..RN {
                         cv[j][i] = _mm256_fmadd_ps(av, bv[j], cv[j][i]);
                     }
@@ -165,9 +177,10 @@ impl TinyBlasF16Avx2 {
 
         for j in 0..RN {
             for i in 0..RM {
-                *self.c.offset(
-                    (self.ldc * (jj + j as i64) + (ii + i as i64)) as isize,
-                ) = Self::hsum256(cv[j][i]);
+                *self
+                    .c
+                    .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
+                    Self::hsum256(cv[j][i]);
             }
         }
     }
@@ -192,8 +205,8 @@ impl TinyBlasF16Avx2 {
             } else {
                 match n - jj {
                     2 if RN >= 2 => self.gemm_bloc::<RM, 2>(ii, jj),
-                    1             => self.gemm_bloc::<RM, 1>(ii, jj),
-                    _             => {}
+                    1 => self.gemm_bloc::<RM, 1>(ii, jj),
+                    _ => {}
                 }
             }
         }
@@ -227,12 +240,26 @@ pub struct TinyBlasF16Avx512 {
 impl TinyBlasF16Avx512 {
     pub fn new(
         k: i64,
-        a: *const u16, lda: i64,
-        b: *const u16, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i64, nth: i64,
+        a: *const u16,
+        lda: i64,
+        b: *const u16,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i64,
+        nth: i64,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// Returns `false` when k is not a multiple of 16 (KN for AVX-512).
@@ -242,7 +269,9 @@ impl TinyBlasF16Avx512 {
         }
         let size_n = block_size(n, 6);
         if m % 4 == 0 {
-            unsafe { self.gemm_dispatch(m, n, size_n); }
+            unsafe {
+                self.gemm_dispatch(m, n, size_n);
+            }
             true
         } else {
             false
@@ -297,14 +326,12 @@ impl TinyBlasF16Avx512 {
             if RM <= RN {
                 let mut av = [_mm512_setzero_ps(); RM];
                 for i in 0..RM {
-                    av[i] = Self::load_f16(
-                        self.a.offset((self.lda * (ii + i as i64) + l) as isize),
-                    );
+                    av[i] =
+                        Self::load_f16(self.a.offset((self.lda * (ii + i as i64) + l) as isize));
                 }
                 for j in 0..RN {
-                    let bv = Self::load_f16(
-                        self.b.offset((self.ldb * (jj + j as i64) + l) as isize),
-                    );
+                    let bv =
+                        Self::load_f16(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
                     for i in 0..RM {
                         cv[j][i] = _mm512_fmadd_ps(av[i], bv, cv[j][i]);
                     }
@@ -312,14 +339,12 @@ impl TinyBlasF16Avx512 {
             } else {
                 let mut bv = [_mm512_setzero_ps(); RN];
                 for j in 0..RN {
-                    bv[j] = Self::load_f16(
-                        self.b.offset((self.ldb * (jj + j as i64) + l) as isize),
-                    );
+                    bv[j] =
+                        Self::load_f16(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
                 }
                 for i in 0..RM {
-                    let av = Self::load_f16(
-                        self.a.offset((self.lda * (ii + i as i64) + l) as isize),
-                    );
+                    let av =
+                        Self::load_f16(self.a.offset((self.lda * (ii + i as i64) + l) as isize));
                     for j in 0..RN {
                         cv[j][i] = _mm512_fmadd_ps(av, bv[j], cv[j][i]);
                     }
@@ -330,9 +355,10 @@ impl TinyBlasF16Avx512 {
 
         for j in 0..RN {
             for i in 0..RM {
-                *self.c.offset(
-                    (self.ldc * (jj + j as i64) + (ii + i as i64)) as isize,
-                ) = Self::hsum512(cv[j][i]);
+                *self
+                    .c
+                    .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
+                    Self::hsum512(cv[j][i]);
             }
         }
     }
@@ -360,8 +386,8 @@ impl TinyBlasF16Avx512 {
                     4 if RN >= 4 => self.gemm_bloc::<RM, 4>(ii, jj),
                     3 if RN >= 3 => self.gemm_bloc::<RM, 3>(ii, jj),
                     2 if RN >= 2 => self.gemm_bloc::<RM, 2>(ii, jj),
-                    1             => self.gemm_bloc::<RM, 1>(ii, jj),
-                    _             => {}
+                    1 => self.gemm_bloc::<RM, 1>(ii, jj),
+                    _ => {}
                 }
             }
         }
@@ -408,19 +434,17 @@ pub unsafe fn llamafile_sgemm_f16(
         // Fall through to AVX2 if k is not a multiple of 16.
         #[cfg(target_feature = "avx512f")]
         if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("f16c") {
-            let tb = TinyBlasF16Avx512::new(
-                k, a_u16, lda, b_u16, ldb, c, ldc, ith, nth,
-            );
+            let tb = TinyBlasF16Avx512::new(k, a_u16, lda, b_u16, ldb, c, ldc, ith, nth);
             let ok = tb.matmul(m, n);
-            if ok { return true; }
+            if ok {
+                return true;
+            }
             // k not multiple of 16 -- try AVX2 (KN=8) below.
         }
 
         // AVX2 + F16C path (KN=8).
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
-            let tb = TinyBlasF16Avx2::new(
-                k, a_u16, lda, b_u16, ldb, c, ldc, ith, nth,
-            );
+            let tb = TinyBlasF16Avx2::new(k, a_u16, lda, b_u16, ldb, c, ldc, ith, nth);
             return tb.matmul(m, n);
         }
     }
@@ -439,12 +463,18 @@ mod tests {
     fn f32_to_f16(x: f32) -> u16 {
         let bits = x.to_bits();
         let sign = (bits >> 31) as u16;
-        let exp  = ((bits >> 23) & 0xff) as i32;
+        let exp = ((bits >> 23) & 0xff) as i32;
         let mant = (bits & 0x7fffff) as u16;
-        if exp == 0 { return sign << 15; }
+        if exp == 0 {
+            return sign << 15;
+        }
         let e16 = exp - 127 + 15;
-        if e16 <= 0 { return sign << 15; }
-        if e16 >= 31 { return (sign << 15) | (31 << 10); }
+        if e16 <= 0 {
+            return sign << 15;
+        }
+        if e16 >= 31 {
+            return (sign << 15) | (31 << 10);
+        }
         (sign << 15) | ((e16 as u16) << 10) | (mant >> 13)
     }
 
@@ -466,23 +496,14 @@ mod tests {
         let b = fill_f16((4 * k) as usize, 1.0);
         let mut c = vec![0.0f32; 4 * 4];
 
-        let tb = TinyBlasF16Avx2::new(
-            k,
-            a.as_ptr(), k,
-            b.as_ptr(), k,
-            c.as_mut_ptr(), 4,
-            0, 1,
-        );
+        let tb = TinyBlasF16Avx2::new(k, a.as_ptr(), k, b.as_ptr(), k, c.as_mut_ptr(), 4, 0, 1);
         let ok = tb.matmul(4, 4);
         assert!(ok, "F16 4x4 matmul should succeed");
 
         for j in 0..4 {
             for i in 0..4 {
                 let v = c[j * 4 + i];
-                assert!(
-                    (v - 8.0).abs() < 0.05,
-                    "C[{j},{i}] = {v}, expected ~= 8.0"
-                );
+                assert!((v - 8.0).abs() < 0.05, "C[{j},{i}] = {v}, expected ~= 8.0");
             }
         }
     }
@@ -499,9 +520,7 @@ mod tests {
         let b = fill_f16((4 * k) as usize, 1.0);
         let mut c = vec![0.0f32; 4 * 4];
 
-        let tb = TinyBlasF16Avx2::new(
-            k, a.as_ptr(), k, b.as_ptr(), k, c.as_mut_ptr(), 4, 0, 1,
-        );
+        let tb = TinyBlasF16Avx2::new(k, a.as_ptr(), k, b.as_ptr(), k, c.as_mut_ptr(), 4, 0, 1);
         assert!(!tb.matmul(4, 4), "should return false for k not % 8");
     }
 
@@ -517,13 +536,7 @@ mod tests {
         let b = fill_f16((2 * k) as usize, 1.0);
         let mut c = vec![0.0f32; 4 * 2];
 
-        let tb = TinyBlasF16Avx2::new(
-            k,
-            a.as_ptr(), k,
-            b.as_ptr(), k,
-            c.as_mut_ptr(), 4,
-            0, 1,
-        );
+        let tb = TinyBlasF16Avx2::new(k, a.as_ptr(), k, b.as_ptr(), k, c.as_mut_ptr(), 4, 0, 1);
         let ok = tb.matmul(4, 2);
         assert!(ok);
 
@@ -546,11 +559,17 @@ mod tests {
 
         let handled = unsafe {
             llamafile_sgemm_f16(
-                4, 4, k,
-                a.as_ptr() as *const u8, k,
-                b.as_ptr() as *const u8, k,
-                c.as_mut_ptr(), 4,
-                0, 1,
+                4,
+                4,
+                k,
+                a.as_ptr() as *const u8,
+                k,
+                b.as_ptr() as *const u8,
+                k,
+                c.as_mut_ptr(),
+                4,
+                0,
+                1,
                 GgmlType::F16,
             )
         };

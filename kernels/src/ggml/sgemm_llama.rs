@@ -74,10 +74,7 @@ mod avx {
         // AVX-512VNNI + AVX-512VL path: use _mm256_dpbusd_epi32
         // We always fall through to the AVX2 maddubs path for portability.
         // AVX2 fallback: maddubs (u8xi8->i16) then madd (i16x1->i32)
-        let res = _mm256_madd_epi16(
-            _mm256_set1_epi16(1),
-            _mm256_maddubs_epi16(u, s),
-        );
+        let res = _mm256_madd_epi16(_mm256_set1_epi16(1), _mm256_maddubs_epi16(u, s));
         _mm256_cvtepi32_ps(res)
     }
 
@@ -90,11 +87,7 @@ mod avx {
         let x = _mm_loadu_si128(p as *const __m128i);
         _mm256_and_si256(
             _mm256_set1_epi8(15i8),
-            _mm256_insertf128_si256(
-                _mm256_castsi128_si256(x),
-                _mm_srli_epi16(x, 4),
-                1,
-            ),
+            _mm256_insertf128_si256(_mm256_castsi128_si256(x), _mm_srli_epi16(x, 4), 1),
         )
     }
 
@@ -149,10 +142,7 @@ mod avx {
     #[inline(always)]
     pub unsafe fn q4_0_load0(b: &BlockQ4_0) -> __m128i {
         let x = _mm_loadu_si128(b.qs.as_ptr() as *const __m128i);
-        _mm_sub_epi8(
-            _mm_and_si128(_mm_set1_epi8(15), x),
-            _mm_set1_epi8(8),
-        )
+        _mm_sub_epi8(_mm_and_si128(_mm_set1_epi8(15), x), _mm_set1_epi8(8))
     }
     #[inline(always)]
     pub unsafe fn q4_0_load1(b: &BlockQ4_0) -> __m128i {
@@ -166,10 +156,7 @@ mod avx {
     // block_q5_0 load: denibble OR bittobyte.
     #[inline(always)]
     pub unsafe fn q5_0_load(b: &BlockQ5_0) -> __m256i {
-        _mm256_or_si256(
-            denibble(b.qs.as_ptr()),
-            bittobyte(b.qh.as_ptr()),
-        )
+        _mm256_or_si256(denibble(b.qs.as_ptr()), bittobyte(b.qh.as_ptr()))
     }
     #[inline(always)]
     pub unsafe fn q5_0_load0(b: &BlockQ5_0) -> __m128i {
@@ -183,10 +170,7 @@ mod avx {
                 _mm_set1_epi64x(0x7fbfdfeff7fbfdfe_u64 as i64),
                 _mm_shuffle_epi8(
                     _mm_set1_epi32(x32 as i32),
-                    _mm_set_epi64x(
-                        0x0101010101010101_u64 as i64,
-                        0x0000000000000000_u64 as i64,
-                    ),
+                    _mm_set_epi64x(0x0101010101010101_u64 as i64, 0x0000000000000000_u64 as i64),
                 ),
             ),
         );
@@ -205,10 +189,7 @@ mod avx {
                 _mm_set1_epi64x(0x7fbfdfeff7fbfdfe_u64 as i64),
                 _mm_shuffle_epi8(
                     _mm_set1_epi32(x32 as i32),
-                    _mm_set_epi64x(
-                        0x0303030303030303_u64 as i64,
-                        0x0202020202020202_u64 as i64,
-                    ),
+                    _mm_set_epi64x(0x0303030303030303_u64 as i64, 0x0202020202020202_u64 as i64),
                 ),
             ),
         );
@@ -226,7 +207,10 @@ mod avx {
     #[inline(always)]
     pub unsafe fn iq4nl_load1(b: &BlockIQ4NL, iq4nlt: __m128i) -> __m128i {
         let x = _mm_loadu_si128(b.qs.as_ptr() as *const __m128i);
-        _mm_shuffle_epi8(iq4nlt, _mm_and_si128(_mm_set1_epi8(15), _mm_srli_epi16(x, 4)))
+        _mm_shuffle_epi8(
+            iq4nlt,
+            _mm_and_si128(_mm_set1_epi8(15), _mm_srli_epi16(x, 4)),
+        )
     }
     #[inline(always)]
     pub unsafe fn iq4nl_load(b: &BlockIQ4NL, iq4nlt: __m128i) -> __m256i {
@@ -265,7 +249,9 @@ impl Q0BlockAvx for BlockQ8_0 {
         avx::q8_0_load1(self)
     }
     #[inline(always)]
-    fn scale(&self) -> u16 { self.d }
+    fn scale(&self) -> u16 {
+        self.d
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -283,7 +269,9 @@ impl Q0BlockAvx for BlockQ4_0 {
         avx::q4_0_load1(self)
     }
     #[inline(always)]
-    fn scale(&self) -> u16 { self.d }
+    fn scale(&self) -> u16 {
+        self.d
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -301,7 +289,9 @@ impl Q0BlockAvx for BlockQ5_0 {
         avx::q5_0_load1(self)
     }
     #[inline(always)]
-    fn scale(&self) -> u16 { self.d }
+    fn scale(&self) -> u16 {
+        self.d
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -319,7 +309,9 @@ impl Q0BlockAvx for BlockIQ4NL {
         avx::iq4nl_load1(self, iq4nlt)
     }
     #[inline(always)]
-    fn scale(&self) -> u16 { self.d }
+    fn scale(&self) -> u16 {
+        self.d
+    }
 }
 
 // --- tinyBLAS_Q0_AVX ---------------------------------------------------------
@@ -372,7 +364,18 @@ impl<'a, A: Q0BlockAvx, B: Q0BlockAvx> TinyBlasQ0Avx<'a, A, B> {
             -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
         ];
         let iq4nlt = unsafe { _mm_loadu_si128(kvalues.as_ptr() as *const __m128i) };
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth, iq4nlt }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+            iq4nlt,
+        }
     }
 
     /// C++ `matmul(m, n)` -- entry point (line 1371).
@@ -403,41 +406,215 @@ impl<'a, A: Q0BlockAvx, B: Q0BlockAvx> TinyBlasQ0Avx<'a, A, B> {
 
         #[cfg(target_feature = "avx512f")]
         match key {
-            0x44 => { mc = 4; nc = 4; unsafe { self.gemm4x_n::<4>(m0, m, n0, n); } }
-            0x43 => { mc = 4; nc = 3; unsafe { self.gemm4x_n::<3>(m0, m, n0, n); } }
-            0x34 => { mc = 3; nc = 4; unsafe { self.gemmm_x4::<3>(m0, m, n0, n); } }
-            0x33 => { mc = 3; nc = 3; unsafe { self.gemm::<3, 3>(m0, m, n0, n); } }
-            0x42 => { mc = 4; nc = 2; unsafe { self.gemm4x_n::<2>(m0, m, n0, n); } }
-            0x24 => { mc = 2; nc = 4; unsafe { self.gemmm_x4::<2>(m0, m, n0, n); } }
-            0x32 => { mc = 3; nc = 2; unsafe { self.gemm::<3, 2>(m0, m, n0, n); } }
-            0x23 => { mc = 2; nc = 3; unsafe { self.gemm::<2, 3>(m0, m, n0, n); } }
-            0x41 => { mc = 4; nc = 1; unsafe { self.gemm4x_n::<1>(m0, m, n0, n); } }
-            0x22 => { mc = 2; nc = 2; unsafe { self.gemm::<2, 2>(m0, m, n0, n); } }
-            0x14 => { mc = 1; nc = 4; unsafe { self.gemmm_x4::<1>(m0, m, n0, n); } }
-            0x31 => { mc = 3; nc = 1; unsafe { self.gemm::<3, 1>(m0, m, n0, n); } }
-            0x13 => { mc = 1; nc = 3; unsafe { self.gemm::<1, 3>(m0, m, n0, n); } }
-            0x21 => { mc = 2; nc = 1; unsafe { self.gemm::<2, 1>(m0, m, n0, n); } }
-            0x12 => { mc = 1; nc = 2; unsafe { self.gemm::<1, 2>(m0, m, n0, n); } }
-            0x11 => { mc = 1; nc = 1; unsafe { self.gemm::<1, 1>(m0, m, n0, n); } }
+            0x44 => {
+                mc = 4;
+                nc = 4;
+                unsafe {
+                    self.gemm4x_n::<4>(m0, m, n0, n);
+                }
+            }
+            0x43 => {
+                mc = 4;
+                nc = 3;
+                unsafe {
+                    self.gemm4x_n::<3>(m0, m, n0, n);
+                }
+            }
+            0x34 => {
+                mc = 3;
+                nc = 4;
+                unsafe {
+                    self.gemmm_x4::<3>(m0, m, n0, n);
+                }
+            }
+            0x33 => {
+                mc = 3;
+                nc = 3;
+                unsafe {
+                    self.gemm::<3, 3>(m0, m, n0, n);
+                }
+            }
+            0x42 => {
+                mc = 4;
+                nc = 2;
+                unsafe {
+                    self.gemm4x_n::<2>(m0, m, n0, n);
+                }
+            }
+            0x24 => {
+                mc = 2;
+                nc = 4;
+                unsafe {
+                    self.gemmm_x4::<2>(m0, m, n0, n);
+                }
+            }
+            0x32 => {
+                mc = 3;
+                nc = 2;
+                unsafe {
+                    self.gemm::<3, 2>(m0, m, n0, n);
+                }
+            }
+            0x23 => {
+                mc = 2;
+                nc = 3;
+                unsafe {
+                    self.gemm::<2, 3>(m0, m, n0, n);
+                }
+            }
+            0x41 => {
+                mc = 4;
+                nc = 1;
+                unsafe {
+                    self.gemm4x_n::<1>(m0, m, n0, n);
+                }
+            }
+            0x22 => {
+                mc = 2;
+                nc = 2;
+                unsafe {
+                    self.gemm::<2, 2>(m0, m, n0, n);
+                }
+            }
+            0x14 => {
+                mc = 1;
+                nc = 4;
+                unsafe {
+                    self.gemmm_x4::<1>(m0, m, n0, n);
+                }
+            }
+            0x31 => {
+                mc = 3;
+                nc = 1;
+                unsafe {
+                    self.gemm::<3, 1>(m0, m, n0, n);
+                }
+            }
+            0x13 => {
+                mc = 1;
+                nc = 3;
+                unsafe {
+                    self.gemm::<1, 3>(m0, m, n0, n);
+                }
+            }
+            0x21 => {
+                mc = 2;
+                nc = 1;
+                unsafe {
+                    self.gemm::<2, 1>(m0, m, n0, n);
+                }
+            }
+            0x12 => {
+                mc = 1;
+                nc = 2;
+                unsafe {
+                    self.gemm::<1, 2>(m0, m, n0, n);
+                }
+            }
+            0x11 => {
+                mc = 1;
+                nc = 1;
+                unsafe {
+                    self.gemm::<1, 1>(m0, m, n0, n);
+                }
+            }
             _ => return,
         }
 
         // AVX2 (16-register) path collapses 4x4/4x3/4x2 -> 4x2, 3x4/2x4 -> 2x4
         #[cfg(not(target_feature = "avx512f"))]
         match key {
-            0x44 | 0x43 | 0x42 => { mc = 4; nc = 2; unsafe { self.gemm4x_n::<2>(m0, m, n0, n); } }
-            0x34 | 0x24 => { mc = 2; nc = 4; unsafe { self.gemmm_x4::<2>(m0, m, n0, n); } }
-            0x33 => { mc = 3; nc = 3; unsafe { self.gemm::<3, 3>(m0, m, n0, n); } }  // fallthrough in original; 16-reg
-            0x32 => { mc = 3; nc = 2; unsafe { self.gemm::<3, 2>(m0, m, n0, n); } }
-            0x23 => { mc = 2; nc = 3; unsafe { self.gemm::<2, 3>(m0, m, n0, n); } }
-            0x41 => { mc = 4; nc = 1; unsafe { self.gemm4x_n::<1>(m0, m, n0, n); } }
-            0x22 => { mc = 2; nc = 2; unsafe { self.gemm::<2, 2>(m0, m, n0, n); } }
-            0x14 => { mc = 1; nc = 4; unsafe { self.gemmm_x4::<1>(m0, m, n0, n); } }
-            0x31 => { mc = 3; nc = 1; unsafe { self.gemm::<3, 1>(m0, m, n0, n); } }
-            0x13 => { mc = 1; nc = 3; unsafe { self.gemm::<1, 3>(m0, m, n0, n); } }
-            0x21 => { mc = 2; nc = 1; unsafe { self.gemm::<2, 1>(m0, m, n0, n); } }
-            0x12 => { mc = 1; nc = 2; unsafe { self.gemm::<1, 2>(m0, m, n0, n); } }
-            0x11 => { mc = 1; nc = 1; unsafe { self.gemm::<1, 1>(m0, m, n0, n); } }
+            0x44 | 0x43 | 0x42 => {
+                mc = 4;
+                nc = 2;
+                unsafe {
+                    self.gemm4x_n::<2>(m0, m, n0, n);
+                }
+            }
+            0x34 | 0x24 => {
+                mc = 2;
+                nc = 4;
+                unsafe {
+                    self.gemmm_x4::<2>(m0, m, n0, n);
+                }
+            }
+            0x33 => {
+                mc = 3;
+                nc = 3;
+                unsafe {
+                    self.gemm::<3, 3>(m0, m, n0, n);
+                }
+            } // fallthrough in original; 16-reg
+            0x32 => {
+                mc = 3;
+                nc = 2;
+                unsafe {
+                    self.gemm::<3, 2>(m0, m, n0, n);
+                }
+            }
+            0x23 => {
+                mc = 2;
+                nc = 3;
+                unsafe {
+                    self.gemm::<2, 3>(m0, m, n0, n);
+                }
+            }
+            0x41 => {
+                mc = 4;
+                nc = 1;
+                unsafe {
+                    self.gemm4x_n::<1>(m0, m, n0, n);
+                }
+            }
+            0x22 => {
+                mc = 2;
+                nc = 2;
+                unsafe {
+                    self.gemm::<2, 2>(m0, m, n0, n);
+                }
+            }
+            0x14 => {
+                mc = 1;
+                nc = 4;
+                unsafe {
+                    self.gemmm_x4::<1>(m0, m, n0, n);
+                }
+            }
+            0x31 => {
+                mc = 3;
+                nc = 1;
+                unsafe {
+                    self.gemm::<3, 1>(m0, m, n0, n);
+                }
+            }
+            0x13 => {
+                mc = 1;
+                nc = 3;
+                unsafe {
+                    self.gemm::<1, 3>(m0, m, n0, n);
+                }
+            }
+            0x21 => {
+                mc = 2;
+                nc = 1;
+                unsafe {
+                    self.gemm::<2, 1>(m0, m, n0, n);
+                }
+            }
+            0x12 => {
+                mc = 1;
+                nc = 2;
+                unsafe {
+                    self.gemm::<1, 2>(m0, m, n0, n);
+                }
+            }
+            0x11 => {
+                mc = 1;
+                nc = 1;
+                unsafe {
+                    self.gemm::<1, 1>(m0, m, n0, n);
+                }
+            }
             _ => return,
         }
 
@@ -506,22 +683,34 @@ impl<'a, A: Q0BlockAvx, B: Q0BlockAvx> TinyBlasQ0Avx<'a, A, B> {
                     // _mm256_shuffle_ps(dvec, dvec, imm8) broadcasts lane imm8/85/170/255.
                     cv[j][0] = avx::madd256(
                         _mm256_shuffle_ps(dvec, dvec, 0x00),
-                        avx::updot(_mm256_sign_epi8(avec0, avec0), _mm256_sign_epi8(bvec, avec0)),
+                        avx::updot(
+                            _mm256_sign_epi8(avec0, avec0),
+                            _mm256_sign_epi8(bvec, avec0),
+                        ),
                         cv[j][0],
                     );
                     cv[j][1] = avx::madd256(
                         _mm256_shuffle_ps(dvec, dvec, 0x55),
-                        avx::updot(_mm256_sign_epi8(avec1, avec1), _mm256_sign_epi8(bvec, avec1)),
+                        avx::updot(
+                            _mm256_sign_epi8(avec1, avec1),
+                            _mm256_sign_epi8(bvec, avec1),
+                        ),
                         cv[j][1],
                     );
                     cv[j][2] = avx::madd256(
                         _mm256_shuffle_ps(dvec, dvec, 0xaa),
-                        avx::updot(_mm256_sign_epi8(avec2, avec2), _mm256_sign_epi8(bvec, avec2)),
+                        avx::updot(
+                            _mm256_sign_epi8(avec2, avec2),
+                            _mm256_sign_epi8(bvec, avec2),
+                        ),
                         cv[j][2],
                     );
                     cv[j][3] = avx::madd256(
                         _mm256_shuffle_ps(dvec, dvec, 0xff),
-                        avx::updot(_mm256_sign_epi8(avec3, avec3), _mm256_sign_epi8(bvec, avec3)),
+                        avx::updot(
+                            _mm256_sign_epi8(avec3, avec3),
+                            _mm256_sign_epi8(bvec, avec3),
+                        ),
                         cv[j][3],
                     );
                 }
@@ -529,7 +718,9 @@ impl<'a, A: Q0BlockAvx, B: Q0BlockAvx> TinyBlasQ0Avx<'a, A, B> {
 
             for j in 0..RN {
                 for i in 0..4i64 {
-                    *self.c.offset((self.ldc * (jj + j as i64) + (ii + i)) as isize) =
+                    *self
+                        .c
+                        .offset((self.ldc * (jj + j as i64) + (ii + i)) as isize) =
                         avx::hsum256(cv[j][i as usize]);
                 }
             }
@@ -610,7 +801,9 @@ impl<'a, A: Q0BlockAvx, B: Q0BlockAvx> TinyBlasQ0Avx<'a, A, B> {
 
             for j in 0..4i64 {
                 for i in 0..RM {
-                    *self.c.offset((self.ldc * (jj + j) + (ii + i as i64)) as isize) =
+                    *self
+                        .c
+                        .offset((self.ldc * (jj + j) + (ii + i as i64)) as isize) =
                         avx::hsum256(cv[j as usize][i]);
                 }
             }
@@ -647,14 +840,10 @@ impl<'a, A: Q0BlockAvx, B: Q0BlockAvx> TinyBlasQ0Avx<'a, A, B> {
                         let ai = &self.a[(self.lda * (ii + i as i64) + l) as usize];
                         let avec = ai.load_avx2(self.iq4nlt);
                         let bvec = bj.load_avx2(self.iq4nlt);
-                        let ud = avx::updot(
-                            _mm256_sign_epi8(avec, avec),
-                            _mm256_sign_epi8(bvec, avec),
-                        );
+                        let ud =
+                            avx::updot(_mm256_sign_epi8(avec, avec), _mm256_sign_epi8(bvec, avec));
                         cv[j][i] = avx::madd256(
-                            _mm256_set1_ps(
-                                f16_to_f32(ai.scale()) * f16_to_f32(bj.scale()),
-                            ),
+                            _mm256_set1_ps(f16_to_f32(ai.scale()) * f16_to_f32(bj.scale())),
                             ud,
                             cv[j][i],
                         );
@@ -664,9 +853,10 @@ impl<'a, A: Q0BlockAvx, B: Q0BlockAvx> TinyBlasQ0Avx<'a, A, B> {
 
             for j in 0..RN {
                 for i in 0..RM {
-                    *self.c.offset(
-                        (self.ldc * (jj + j as i64) + (ii + i as i64)) as isize,
-                    ) = avx::hsum256(cv[j][i]);
+                    *self
+                        .c
+                        .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
+                        avx::hsum256(cv[j][i]);
                 }
             }
         }
@@ -697,7 +887,11 @@ impl<'a, A: Q0BlockAvx, B: Q0BlockAvx> TinyBlasQ0Avx<'a, A, B> {
 /// C++ lines 474-478.
 pub(super) fn block_size(m: i64, cap: i64) -> i64 {
     let nb = (m + cap - 1) / cap;
-    if m % nb == 0 { m / nb } else { m / nb + 1 }
+    if m % nb == 0 {
+        m / nb
+    } else {
+        m / nb + 1
+    }
 }
 
 /// F32 x F32 GEMM using AVX2 intrinsics.
@@ -725,12 +919,26 @@ impl TinyBlasF32Avx2 {
     /// C++ tinyBLAS constructor (line 487).
     pub fn new(
         k: i64,
-        a: *const f32, lda: i64,
-        b: *const f32, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i64, nth: i64,
+        a: *const f32,
+        lda: i64,
+        b: *const f32,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i64,
+        nth: i64,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// C++ `matmul(m, n)` -- entry point (line 494).
@@ -738,12 +946,16 @@ impl TinyBlasF32Avx2 {
     /// Chooses tile sizes based on m and register count.
     /// Returns false if k is not a multiple of the vector width (8 for AVX2).
     pub fn matmul(&self, m: i64, n: i64) -> bool {
-        if self.k % 8 != 0 { return false; }
+        if self.k % 8 != 0 {
+            return false;
+        }
         // AVX2: 16 registers -> max RN=3 per C++ source (lines 514-530).
         // For simplicity we use the 4x3 tile across all cases.
         let size_n = block_size(n, 3);
         if m % 4 == 0 {
-            unsafe { self.gemm_dispatch(m, n, size_n, 3); }
+            unsafe {
+                self.gemm_dispatch(m, n, size_n, 3);
+            }
             true
         } else {
             false
@@ -781,10 +993,12 @@ impl TinyBlasF32Avx2 {
             if RM <= RN {
                 let mut av = [_mm256_setzero_ps(); RM];
                 for i in 0..RM {
-                    av[i] = _mm256_loadu_ps(self.a.offset((self.lda * (ii + i as i64) + l) as isize));
+                    av[i] =
+                        _mm256_loadu_ps(self.a.offset((self.lda * (ii + i as i64) + l) as isize));
                 }
                 for j in 0..RN {
-                    let bv = _mm256_loadu_ps(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
+                    let bv =
+                        _mm256_loadu_ps(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
                     for i in 0..RM {
                         cv[j][i] = _mm256_fmadd_ps(av[i], bv, cv[j][i]);
                     }
@@ -792,10 +1006,12 @@ impl TinyBlasF32Avx2 {
             } else {
                 let mut bv = [_mm256_setzero_ps(); RN];
                 for j in 0..RN {
-                    bv[j] = _mm256_loadu_ps(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
+                    bv[j] =
+                        _mm256_loadu_ps(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
                 }
                 for i in 0..RM {
-                    let av = _mm256_loadu_ps(self.a.offset((self.lda * (ii + i as i64) + l) as isize));
+                    let av =
+                        _mm256_loadu_ps(self.a.offset((self.lda * (ii + i as i64) + l) as isize));
                     for j in 0..RN {
                         cv[j][i] = _mm256_fmadd_ps(av, bv[j], cv[j][i]);
                     }
@@ -806,7 +1022,9 @@ impl TinyBlasF32Avx2 {
 
         for j in 0..RN {
             for i in 0..RM {
-                *self.c.offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
+                *self
+                    .c
+                    .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
                     avx::hsum256(cv[j][i]);
             }
         }
@@ -920,10 +1138,14 @@ pub unsafe fn llamafile_sgemm(
                 {
                     let tb = TinyBlasF32Avx2::new(
                         k,
-                        a as *const f32, lda,
-                        b as *const f32, ldb,
-                        c, ldc,
-                        ith, nth,
+                        a as *const f32,
+                        lda,
+                        b as *const f32,
+                        ldb,
+                        c,
+                        ldc,
+                        ith,
+                        nth,
                     );
                     return tb.matmul(m, n);
                 }
@@ -953,17 +1175,12 @@ pub unsafe fn llamafile_sgemm(
             GgmlType::Q8_0 if b_type == GgmlType::Q8_0 => {
                 #[cfg(target_feature = "avx2")]
                 {
-                    let a_slice = std::slice::from_raw_parts(
-                        a as *const BlockQ8_0,
-                        (lda * m) as usize,
-                    );
-                    let b_slice = std::slice::from_raw_parts(
-                        b as *const BlockQ8_0,
-                        (ldb * n) as usize,
-                    );
-                    let mut tb = TinyBlasQ0Avx::new(
-                        k, a_slice, lda, b_slice, ldb, c, ldc, ith, nth,
-                    );
+                    let a_slice =
+                        std::slice::from_raw_parts(a as *const BlockQ8_0, (lda * m) as usize);
+                    let b_slice =
+                        std::slice::from_raw_parts(b as *const BlockQ8_0, (ldb * n) as usize);
+                    let mut tb =
+                        TinyBlasQ0Avx::new(k, a_slice, lda, b_slice, ldb, c, ldc, ith, nth);
                     tb.matmul(m, n);
                     return true;
                 }
@@ -976,17 +1193,12 @@ pub unsafe fn llamafile_sgemm(
             GgmlType::Q4_0 if b_type == GgmlType::Q8_0 => {
                 #[cfg(target_feature = "avx2")]
                 {
-                    let a_slice = std::slice::from_raw_parts(
-                        a as *const BlockQ4_0,
-                        (lda * m) as usize,
-                    );
-                    let b_slice = std::slice::from_raw_parts(
-                        b as *const BlockQ8_0,
-                        (ldb * n) as usize,
-                    );
-                    let mut tb = TinyBlasQ0Avx::new(
-                        k, a_slice, lda, b_slice, ldb, c, ldc, ith, nth,
-                    );
+                    let a_slice =
+                        std::slice::from_raw_parts(a as *const BlockQ4_0, (lda * m) as usize);
+                    let b_slice =
+                        std::slice::from_raw_parts(b as *const BlockQ8_0, (ldb * n) as usize);
+                    let mut tb =
+                        TinyBlasQ0Avx::new(k, a_slice, lda, b_slice, ldb, c, ldc, ith, nth);
                     tb.matmul(m, n);
                     return true;
                 }
@@ -999,17 +1211,12 @@ pub unsafe fn llamafile_sgemm(
             GgmlType::Q5_0 if b_type == GgmlType::Q8_0 => {
                 #[cfg(target_feature = "avx2")]
                 {
-                    let a_slice = std::slice::from_raw_parts(
-                        a as *const BlockQ5_0,
-                        (lda * m) as usize,
-                    );
-                    let b_slice = std::slice::from_raw_parts(
-                        b as *const BlockQ8_0,
-                        (ldb * n) as usize,
-                    );
-                    let mut tb = TinyBlasQ0Avx::new(
-                        k, a_slice, lda, b_slice, ldb, c, ldc, ith, nth,
-                    );
+                    let a_slice =
+                        std::slice::from_raw_parts(a as *const BlockQ5_0, (lda * m) as usize);
+                    let b_slice =
+                        std::slice::from_raw_parts(b as *const BlockQ8_0, (ldb * n) as usize);
+                    let mut tb =
+                        TinyBlasQ0Avx::new(k, a_slice, lda, b_slice, ldb, c, ldc, ith, nth);
                     tb.matmul(m, n);
                     return true;
                 }
@@ -1022,17 +1229,12 @@ pub unsafe fn llamafile_sgemm(
             GgmlType::IQ4NL if b_type == GgmlType::Q8_0 => {
                 #[cfg(target_feature = "avx2")]
                 {
-                    let a_slice = std::slice::from_raw_parts(
-                        a as *const BlockIQ4NL,
-                        (lda * m) as usize,
-                    );
-                    let b_slice = std::slice::from_raw_parts(
-                        b as *const BlockQ8_0,
-                        (ldb * n) as usize,
-                    );
-                    let mut tb = TinyBlasQ0Avx::new(
-                        k, a_slice, lda, b_slice, ldb, c, ldc, ith, nth,
-                    );
+                    let a_slice =
+                        std::slice::from_raw_parts(a as *const BlockIQ4NL, (lda * m) as usize);
+                    let b_slice =
+                        std::slice::from_raw_parts(b as *const BlockQ8_0, (ldb * n) as usize);
+                    let mut tb =
+                        TinyBlasQ0Avx::new(k, a_slice, lda, b_slice, ldb, c, ldc, ith, nth);
                     tb.matmul(m, n);
                     return true;
                 }
@@ -1052,7 +1254,6 @@ pub unsafe fn llamafile_sgemm(
             // -- PowerPC MMA paths: tinyBLAS_PPC / tinyBLAS_Q0_PPC ------------
             // C++ lines 1797-3775: complex MMA outer-product kernels for IBM POWER.
             // TODO: translate to __builtin_mma_* intrinsics via asm.
-
             _ => {}
         }
     }
@@ -1073,19 +1274,31 @@ mod tests {
         let sign = (bits >> 31) as u16;
         let exp = ((bits >> 23) & 0xff) as i32;
         let mant = (bits & 0x7fffff) as u16;
-        if exp == 0 { return sign << 15; }
+        if exp == 0 {
+            return sign << 15;
+        }
         let e16 = exp - 127 + 15;
-        if e16 <= 0 { return sign << 15; }
-        if e16 >= 31 { return (sign << 15) | (31 << 10); }
+        if e16 <= 0 {
+            return sign << 15;
+        }
+        if e16 >= 31 {
+            return (sign << 15) | (31 << 10);
+        }
         (sign << 15) | ((e16 as u16) << 10) | (mant >> 13)
     }
 
     fn make_q8_0(scale: f32, qs: [i8; 32]) -> BlockQ8_0 {
-        BlockQ8_0 { d: f32_to_f16(scale), qs }
+        BlockQ8_0 {
+            d: f32_to_f16(scale),
+            qs,
+        }
     }
 
     fn make_q4_0(scale: f32, qs: [u8; 16]) -> BlockQ4_0 {
-        BlockQ4_0 { d: f32_to_f16(scale), qs }
+        BlockQ4_0 {
+            d: f32_to_f16(scale),
+            qs,
+        }
     }
 
     // Basic smoke test: 1x1 GEMM with one block. Q8_0 x Q8_0 dot product.
@@ -1106,9 +1319,7 @@ mod tests {
         let b = [make_q8_0(1.0, qs_b)];
         let mut c = [0.0f32];
 
-        let mut tb = TinyBlasQ0Avx::new(
-            1, &a, 1, &b, 1, c.as_mut_ptr(), 1, 0, 1,
-        );
+        let mut tb = TinyBlasQ0Avx::new(1, &a, 1, &b, 1, c.as_mut_ptr(), 1, 0, 1);
         tb.matmul(1, 1);
         // n=1 < 2, so the sgemm skips (matmul still works internally).
         // The internal gemm<1,1> still runs; we just verify no panic.
@@ -1142,9 +1353,7 @@ mod tests {
         // C layout: ldc=2, C[j*ldc + i] = dot(A[i], B[j])
         let mut c = [0.0f32; 4];
 
-        let mut tb = TinyBlasQ0Avx::new(
-            1, &a, 1, &b, 1, c.as_mut_ptr(), 2, 0, 1,
-        );
+        let mut tb = TinyBlasQ0Avx::new(1, &a, 1, &b, 1, c.as_mut_ptr(), 2, 0, 1);
         tb.matmul(2, 2); // m=2 A-rows, n=2 B-rows
 
         // C[0*2+0] = dot(A[0],B[0]) = 1*1*(2*1) = 2
@@ -1153,19 +1362,23 @@ mod tests {
         // C[1*2+1] = dot(A[1],B[1]) = 1*1*(0*0 + 3*1) = 3
         assert!(
             (c[0] - 2.0).abs() < 1e-5,
-            "C[0,0] expected 2.0, got {}", c[0]
+            "C[0,0] expected 2.0, got {}",
+            c[0]
         );
         assert!(
             (c[1] - 0.0).abs() < 1e-5,
-            "C[0,1] expected 0.0, got {}", c[1]
+            "C[0,1] expected 0.0, got {}",
+            c[1]
         );
         assert!(
             (c[2] - 0.0).abs() < 1e-5,
-            "C[1,0] expected 0.0, got {}", c[2]
+            "C[1,0] expected 0.0, got {}",
+            c[2]
         );
         assert!(
             (c[3] - 3.0).abs() < 1e-5,
-            "C[1,1] expected 3.0, got {}", c[3]
+            "C[1,1] expected 3.0, got {}",
+            c[3]
         );
     }
 
@@ -1188,11 +1401,9 @@ mod tests {
         let b = [make_q8_0(3.0, qs_b)];
         let mut c = [99.0f32; 1];
 
-        let mut tb = TinyBlasQ0Avx::new(
-            1, &a, 1, &b, 1, c.as_mut_ptr(), 1, 0, 1,
-        );
+        let mut tb = TinyBlasQ0Avx::new(1, &a, 1, &b, 1, c.as_mut_ptr(), 1, 0, 1);
         tb.matmul(1, 1); // n=1 degenerate, but internal gemm<1,1> runs
-        // All Q4 nibbles = 0 after -8, so dot = 0.
+                         // All Q4 nibbles = 0 after -8, so dot = 0.
         assert!((c[0]).abs() < 1e-5, "expected 0, got {}", c[0]);
     }
 
@@ -1211,23 +1422,14 @@ mod tests {
         let b: Vec<f32> = vec![1.0f32; 4 * 8];
         let mut c = vec![0.0f32; 4 * 4]; // 4x4 output, ldc=4
 
-        let tb = TinyBlasF32Avx2::new(
-            8,
-            a.as_ptr(), 8,
-            b.as_ptr(), 8,
-            c.as_mut_ptr(), 4,
-            0, 1,
-        );
+        let tb = TinyBlasF32Avx2::new(8, a.as_ptr(), 8, b.as_ptr(), 8, c.as_mut_ptr(), 4, 0, 1);
         let ok = tb.matmul(4, 4);
         assert!(ok, "expected matmul to handle 4x4 f32 case");
 
         for j in 0..4 {
             for i in 0..4 {
                 let val = c[j * 4 + i];
-                assert!(
-                    (val - 8.0).abs() < 1e-4,
-                    "C[{j},{i}] = {val}, expected 8.0"
-                );
+                assert!((val - 8.0).abs() < 1e-4, "C[{j},{i}] = {val}, expected 8.0");
             }
         }
     }

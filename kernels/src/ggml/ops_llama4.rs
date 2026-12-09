@@ -78,12 +78,25 @@ fn wrap_around(i: i64, n: i64) -> i64 {
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn compute_forward_upscale_f32(
     src_data: *const u8,
-    ne00: i64, ne01: i64, ne02: i64, ne03: i64,
-    nb00: usize, nb01: usize, nb02: usize, nb03: usize,
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
+    ne03: i64,
+    nb00: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
     dst_data: *mut u8,
-    ne0: i64, ne1: i64, ne2: i64, ne3: i64,
-    nb0: usize, nb1: usize, nb2: usize, nb3: usize,
-    ith: usize, nth: usize,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    ne3: i64,
+    nb0: usize,
+    nb1: usize,
+    nb2: usize,
+    nb3: usize,
+    ith: usize,
+    nth: usize,
     mode_flags: i32,
 ) {
     let mut sf0 = ne0 as f32 / ne00 as f32;
@@ -96,8 +109,16 @@ pub unsafe fn compute_forward_upscale_f32(
 
     if mode_flags & SCALE_FLAG_ALIGN_CORNERS != 0 {
         pixel_offset = 0.0f32;
-        sf0 = if ne0 > 1 && ne00 > 1 { (ne0 - 1) as f32 / (ne00 - 1) as f32 } else { sf0 };
-        sf1 = if ne1 > 1 && ne01 > 1 { (ne1 - 1) as f32 / (ne01 - 1) as f32 } else { sf1 };
+        sf0 = if ne0 > 1 && ne00 > 1 {
+            (ne0 - 1) as f32 / (ne00 - 1) as f32
+        } else {
+            sf0
+        };
+        sf1 = if ne1 > 1 && ne01 > 1 {
+            (ne1 - 1) as f32 / (ne01 - 1) as f32
+        } else {
+            sf1
+        };
     }
 
     if mode == SCALE_MODE_NEAREST {
@@ -112,15 +133,15 @@ pub unsafe fn compute_forward_upscale_f32(
                         let i00 = (i0 as f32 / sf0) as i64;
                         let src = src_data.add(
                             i00 as usize * nb00
-                            + i01 as usize * nb01
-                            + i02 as usize * nb02
-                            + i03 as usize * nb03,
+                                + i01 as usize * nb01
+                                + i02 as usize * nb02
+                                + i03 as usize * nb03,
                         ) as *const f32;
                         let dst = dst_data.add(
                             i0 as usize * nb0
-                            + i1 as usize * nb1
-                            + i2 as usize * nb2
-                            + i3 as usize * nb3,
+                                + i1 as usize * nb1
+                                + i2 as usize * nb2
+                                + i3 as usize * nb3,
                         ) as *mut f32;
                         *dst = *src;
                     }
@@ -155,30 +176,36 @@ pub unsafe fn compute_forward_upscale_f32(
                         let mut total_weight = 0.0f32;
 
                         for sy in y_min..y_max {
-                            let weight_y = triangle_filter((sy as f32 - y + pixel_offset) * invscale1);
+                            let weight_y =
+                                triangle_filter((sy as f32 - y + pixel_offset) * invscale1);
                             for sx in x_min..x_max {
-                                let weight_x = triangle_filter((sx as f32 - x + pixel_offset) * invscale0);
+                                let weight_x =
+                                    triangle_filter((sx as f32 - x + pixel_offset) * invscale0);
                                 let weight = weight_x * weight_y;
-                                if weight <= 0.0f32 { continue; }
+                                if weight <= 0.0f32 {
+                                    continue;
+                                }
 
                                 let pixel = *(src_data.add(
                                     sx as usize * nb00
-                                    + sy as usize * nb01
-                                    + i02 as usize * nb02
-                                    + i03 as usize * nb03,
+                                        + sy as usize * nb01
+                                        + i02 as usize * nb02
+                                        + i03 as usize * nb03,
                                 ) as *const f32);
                                 val += pixel * weight;
                                 total_weight += weight;
                             }
                         }
 
-                        if total_weight > 0.0f32 { val /= total_weight; }
+                        if total_weight > 0.0f32 {
+                            val /= total_weight;
+                        }
 
                         let dst = dst_data.add(
                             i0 as usize * nb0
-                            + i1 as usize * nb1
-                            + i2 as usize * nb2
-                            + i3 as usize * nb3,
+                                + i1 as usize * nb1
+                                + i2 as usize * nb2
+                                + i3 as usize * nb3,
                         ) as *mut f32;
                         *dst = val;
                     }
@@ -208,14 +235,42 @@ pub unsafe fn compute_forward_upscale_f32(
                         let x1c = x1.max(0).min(ne00 - 1);
                         let dx = (xf - x0 as f32).max(0.0f32).min(1.0f32);
 
-                        let a = *(src_data.add(x0c as usize*nb00 + y0c as usize*nb01 + i02 as usize*nb02 + i03 as usize*nb03) as *const f32);
-                        let b = *(src_data.add(x1c as usize*nb00 + y0c as usize*nb01 + i02 as usize*nb02 + i03 as usize*nb03) as *const f32);
-                        let c = *(src_data.add(x0c as usize*nb00 + y1c as usize*nb01 + i02 as usize*nb02 + i03 as usize*nb03) as *const f32);
-                        let d = *(src_data.add(x1c as usize*nb00 + y1c as usize*nb01 + i02 as usize*nb02 + i03 as usize*nb03) as *const f32);
+                        let a = *(src_data.add(
+                            x0c as usize * nb00
+                                + y0c as usize * nb01
+                                + i02 as usize * nb02
+                                + i03 as usize * nb03,
+                        ) as *const f32);
+                        let b = *(src_data.add(
+                            x1c as usize * nb00
+                                + y0c as usize * nb01
+                                + i02 as usize * nb02
+                                + i03 as usize * nb03,
+                        ) as *const f32);
+                        let c = *(src_data.add(
+                            x0c as usize * nb00
+                                + y1c as usize * nb01
+                                + i02 as usize * nb02
+                                + i03 as usize * nb03,
+                        ) as *const f32);
+                        let d = *(src_data.add(
+                            x1c as usize * nb00
+                                + y1c as usize * nb01
+                                + i02 as usize * nb02
+                                + i03 as usize * nb03,
+                        ) as *const f32);
 
-                        let val = a*(1.0-dx)*(1.0-dy) + b*dx*(1.0-dy) + c*(1.0-dx)*dy + d*dx*dy;
+                        let val = a * (1.0 - dx) * (1.0 - dy)
+                            + b * dx * (1.0 - dy)
+                            + c * (1.0 - dx) * dy
+                            + d * dx * dy;
 
-                        let dst = dst_data.add(i0 as usize*nb0 + i1 as usize*nb1 + i2 as usize*nb2 + i3 as usize*nb3) as *mut f32;
+                        let dst = dst_data.add(
+                            i0 as usize * nb0
+                                + i1 as usize * nb1
+                                + i2 as usize * nb2
+                                + i3 as usize * nb3,
+                        ) as *mut f32;
                         *dst = val;
                     }
                 }
@@ -224,14 +279,14 @@ pub unsafe fn compute_forward_upscale_f32(
         }
     } else if mode == SCALE_MODE_BICUBIC {
         let a = -0.75f32;
-        let weight1 = |x: f32| -> f32 { ((a + 2.0)*x - (a + 3.0))*x*x + 1.0 };
-        let weight2 = |x: f32| -> f32 { ((a*x - 5.0*a)*x + 8.0*a)*x - 4.0*a };
+        let weight1 = |x: f32| -> f32 { ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0 };
+        let weight2 = |x: f32| -> f32 { ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a };
         let bicubic = |p0: f32, p1: f32, p2: f32, p3: f32, x: f32| -> f32 {
             let w0 = weight2(x + 1.0);
             let w1 = weight1(x);
             let w2 = weight1(1.0 - x);
             let w3 = weight2(2.0 - x);
-            p0*w0 + p1*w1 + p2*w2 + p3*w3
+            p0 * w0 + p1 * w1 + p2 * w2 + p3 * w3
         };
 
         for i3 in 0..ne3 {
@@ -252,18 +307,25 @@ pub unsafe fn compute_forward_upscale_f32(
                         let p = |x_off: i64, y_off: i64| -> f32 {
                             let i00 = (x0 + x_off).max(0).min(ne00 - 1) as usize;
                             let i01 = (y0 + y_off).max(0).min(ne01 - 1) as usize;
-                            *(src_data.add(i00*nb00 + i01*nb01 + i02 as usize*nb02 + i03 as usize*nb03) as *const f32)
+                            *(src_data.add(
+                                i00 * nb00 + i01 * nb01 + i02 as usize * nb02 + i03 as usize * nb03,
+                            ) as *const f32)
                         };
 
                         let val = bicubic(
-                            bicubic(p(-1,-1), p(0,-1), p(1,-1), p(2,-1), dx),
+                            bicubic(p(-1, -1), p(0, -1), p(1, -1), p(2, -1), dx),
                             bicubic(p(-1, 0), p(0, 0), p(1, 0), p(2, 0), dx),
                             bicubic(p(-1, 1), p(0, 1), p(1, 1), p(2, 1), dx),
                             bicubic(p(-1, 2), p(0, 2), p(1, 2), p(2, 2), dx),
                             dy,
                         );
 
-                        let dst = dst_data.add(i0 as usize*nb0 + i1 as usize*nb1 + i2 as usize*nb2 + i3 as usize*nb3) as *mut f32;
+                        let dst = dst_data.add(
+                            i0 as usize * nb0
+                                + i1 as usize * nb1
+                                + i2 as usize * nb2
+                                + i3 as usize * nb3,
+                        ) as *mut f32;
                         *dst = val;
                     }
                 }
@@ -281,30 +343,47 @@ pub unsafe fn compute_forward_upscale_f32(
 /// ops.cpp line 8196.
 pub unsafe fn compute_forward_pad_f32(
     src_data: *const u8,
-    ne00: i64, ne01: i64, ne02: i64, ne03: i64,
-    nb00: usize, nb01: usize, nb02: usize, nb03: usize,
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
+    ne03: i64,
+    nb00: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
     dst_data: *mut f32,
-    ne0: i64, ne1: i64, ne2: i64, ne3: i64,
-    lp0: i32, rp0: i32,
-    lp1: i32, rp1: i32,
-    lp2: i32, rp2: i32,
-    lp3: i32, rp3: i32,
-    ith: usize, nth: usize,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    ne3: i64,
+    lp0: i32,
+    rp0: i32,
+    lp1: i32,
+    rp1: i32,
+    lp2: i32,
+    rp2: i32,
+    lp3: i32,
+    rp3: i32,
+    ith: usize,
+    nth: usize,
 ) {
     let mut i1 = ith as i64;
     while i1 < ne1 {
         for i2 in 0..ne2 {
             for i0 in 0..ne0 {
                 for i3 in 0..ne3 {
-                    let dst_idx = (i3*(ne0*ne1*ne2) + i2*(ne0*ne1) + i1*ne0 + i0) as usize;
-                    let in_bounds =
-                        i0 >= lp0 as i64 && i0 < ne0 - rp0 as i64
-                        && i1 >= lp1 as i64 && i1 < ne1 - rp1 as i64
-                        && i2 >= lp2 as i64 && i2 < ne2 - rp2 as i64
-                        && i3 >= lp3 as i64 && i3 < ne3 - rp3 as i64;
+                    let dst_idx =
+                        (i3 * (ne0 * ne1 * ne2) + i2 * (ne0 * ne1) + i1 * ne0 + i0) as usize;
+                    let in_bounds = i0 >= lp0 as i64
+                        && i0 < ne0 - rp0 as i64
+                        && i1 >= lp1 as i64
+                        && i1 < ne1 - rp1 as i64
+                        && i2 >= lp2 as i64
+                        && i2 < ne2 - rp2 as i64
+                        && i3 >= lp3 as i64
+                        && i3 < ne3 - rp3 as i64;
                     if in_bounds {
-                        let src_idx =
-                            (i3 - lp3 as i64) as usize * nb03
+                        let src_idx = (i3 - lp3 as i64) as usize * nb03
                             + (i2 - lp2 as i64) as usize * nb02
                             + (i1 - lp1 as i64) as usize * nb01
                             + (i0 - lp0 as i64) as usize * nb00;
@@ -324,25 +403,38 @@ pub unsafe fn compute_forward_pad_f32(
 /// ops.cpp line 8226.
 pub unsafe fn compute_forward_pad_circular_f32(
     src_data: *const u8,
-    ne00: i64, ne01: i64, ne02: i64, ne03: i64,
-    nb00: usize, nb01: usize, nb02: usize, nb03: usize,
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
+    ne03: i64,
+    nb00: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
     dst_data: *mut f32,
-    ne0: i64, ne1: i64, ne2: i64, ne3: i64,
-    lp0: i32, lp1: i32, lp2: i32, lp3: i32,
-    ith: usize, nth: usize,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    ne3: i64,
+    lp0: i32,
+    lp1: i32,
+    lp2: i32,
+    lp3: i32,
+    ith: usize,
+    nth: usize,
 ) {
     let mut i1 = ith as i64;
     while i1 < ne1 {
         for i2 in 0..ne2 {
             for i0 in 0..ne0 {
                 for i3 in 0..ne3 {
-                    let dst_idx = (i3*(ne0*ne1*ne2) + i2*(ne0*ne1) + i1*ne0 + i0) as usize;
+                    let dst_idx =
+                        (i3 * (ne0 * ne1 * ne2) + i2 * (ne0 * ne1) + i1 * ne0 + i0) as usize;
                     let src_i0 = wrap_around(i0 - lp0 as i64, ne00);
                     let src_i1 = wrap_around(i1 - lp1 as i64, ne01);
                     let src_i2 = wrap_around(i2 - lp2 as i64, ne02);
                     let src_i3 = wrap_around(i3 - lp3 as i64, ne03);
-                    let src_idx =
-                        src_i3 as usize * nb03
+                    let src_idx = src_i3 as usize * nb03
                         + src_i2 as usize * nb02
                         + src_i1 as usize * nb01
                         + src_i0 as usize * nb00;
@@ -360,25 +452,44 @@ pub unsafe fn compute_forward_pad_circular_f32(
 /// Direct translation of `ggml_compute_forward_pad_reflect_1d` (ops.cpp line 8284).
 pub unsafe fn compute_forward_pad_reflect_1d_f32(
     src_data: *const u8,
-    nb01: usize, nb02: usize, nb03: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
     ne00: i64,
     dst_data: *mut u8,
-    nb0: usize, nb1: usize, nb2: usize, nb3: usize,
-    ne0: i64, ne1: i64, ne2: i64, ne3: i64,
-    p0: i32, p1: i32,
-    ith: usize, nth: usize,
+    nb0: usize,
+    nb1: usize,
+    nb2: usize,
+    nb3: usize,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    ne3: i64,
+    p0: i32,
+    p1: i32,
+    ith: usize,
+    nth: usize,
 ) {
     for i3 in 0..ne3 {
         for i2 in 0..ne2 {
             let mut i1 = ith as i64;
             while i1 < ne1 {
                 // left edge of the valid (non-pad) region in dst
-                let left  = dst_data.add(i3 as usize*nb3 + i2 as usize*nb2 + i1 as usize*nb1 + p0 as usize*nb0) as *mut f32;
+                let left = dst_data.add(
+                    i3 as usize * nb3 + i2 as usize * nb2 + i1 as usize * nb1 + p0 as usize * nb0,
+                ) as *mut f32;
                 // right edge (last valid element)
-                let right = dst_data.add(i3 as usize*nb3 + i2 as usize*nb2 + i1 as usize*nb1 + (ne0 - p1 as i64 - 1) as usize*nb0) as *mut f32;
+                let right = dst_data.add(
+                    i3 as usize * nb3
+                        + i2 as usize * nb2
+                        + i1 as usize * nb1
+                        + (ne0 - p1 as i64 - 1) as usize * nb0,
+                ) as *mut f32;
 
                 // copy src into valid region
-                let src_row = src_data.add(i3 as usize*nb03 + i2 as usize*nb02 + i1 as usize*nb01) as *const f32;
+                let src_row = src_data
+                    .add(i3 as usize * nb03 + i2 as usize * nb02 + i1 as usize * nb01)
+                    as *const f32;
                 std::ptr::copy_nonoverlapping(src_row, left, ne00 as usize);
 
                 // reflect left pad: left[-i] = left[i]
@@ -401,19 +512,41 @@ pub unsafe fn compute_forward_pad_reflect_1d_f32(
 /// Direct translation of `ggml_wrap_index` (ops.cpp line 8319).
 #[inline]
 pub fn wrap_index(i: i64, ne: i64) -> i64 {
-    if i < 0 { i + ne } else if i >= ne { i - ne } else { i }
+    if i < 0 {
+        i + ne
+    } else if i >= ne {
+        i - ne
+    } else {
+        i
+    }
 }
 
 /// Direct translation of `ggml_compute_forward_roll_f32` (ops.cpp line 8328).
 pub unsafe fn compute_forward_roll_f32(
     src_data: *const f32,
-    ne00: i64, ne01: i64, ne02: i64, ne03: i64,
-    nb00: usize, nb01: usize, nb02: usize, nb03: usize,
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
+    ne03: i64,
+    nb00: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
     dst_data: *mut f32,
-    ne0: i64, ne1: i64, ne2: i64, ne3: i64,
-    nb0: usize, nb1: usize, nb2: usize, nb3: usize,
-    s0: i32, s1: i32, s2: i32, s3: i32,
-    ith: usize, nth: usize,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    ne3: i64,
+    nb0: usize,
+    nb1: usize,
+    nb2: usize,
+    nb3: usize,
+    s0: i32,
+    s1: i32,
+    s2: i32,
+    s3: i32,
+    ith: usize,
+    nth: usize,
 ) {
     let total = ne1 * ne2 * ne3;
     let per_thread = (total + nth as i64) / nth as i64;
@@ -426,12 +559,16 @@ pub unsafe fn compute_forward_roll_f32(
         let i1 = i % ne1;
         let i2 = (i / ne1) % ne2;
         let i3 = i / (ne2 * ne1);
-        let dst_row = (dst_data as *mut u8).add(i3 as usize*nb3 + i2 as usize*nb2 + i1 as usize*nb1) as *mut f32;
+        let dst_row = (dst_data as *mut u8)
+            .add(i3 as usize * nb3 + i2 as usize * nb2 + i1 as usize * nb1)
+            as *mut f32;
 
         let i01 = wrap_index(i1 - s1 as i64, ne01);
         let i02 = wrap_index(i2 - s2 as i64, ne02);
         let i03 = wrap_index(i3 - s3 as i64, ne03);
-        let src_row = (src_data as *const u8).add(i03 as usize*nb03 + i02 as usize*nb02 + i01 as usize*nb01) as *const f32;
+        let src_row = (src_data as *const u8)
+            .add(i03 as usize * nb03 + i02 as usize * nb02 + i01 as usize * nb01)
+            as *const f32;
 
         let s = wrap_index(-s0 as i64, ne00) as usize;
         let n = ne00 as usize - s;
@@ -445,8 +582,11 @@ pub unsafe fn compute_forward_roll_f32(
 /// Direct translation of `ggml_compute_forward_arange_f32` (ops.cpp line 8386).
 pub fn compute_forward_arange_f32(
     dst: &mut [f32],
-    start: f32, stop: f32, step: f32,
-    ith: usize, nth: usize,
+    start: f32,
+    stop: f32,
+    step: f32,
+    ith: usize,
+    nth: usize,
 ) {
     let steps = ((stop - start) / step).ceil() as usize;
     assert_eq!(dst.len(), steps);
@@ -466,9 +606,11 @@ pub unsafe fn compute_forward_timestep_embedding_f32(
     src: *const f32,
     ne00: i64,
     dst: *mut f32,
-    nb1: usize,  // byte stride between rows
-    dim: i32, max_period: i32,
-    ith: usize, nth: usize,
+    nb1: usize, // byte stride between rows
+    dim: i32,
+    max_period: i32,
+    ith: usize,
+    nth: usize,
 ) {
     let half = dim / 2;
     for i in 0..ne00 as usize {
@@ -499,7 +641,8 @@ pub unsafe fn compute_forward_argsort_f32(
     ne0: i64,
     nr: i64,
     order: i32,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let mut i = ith as i64;
     while i < nr {
@@ -517,11 +660,15 @@ pub unsafe fn compute_forward_argsort_f32(
 
         if order == SORT_ORDER_ASC {
             indices.sort_unstable_by(|&a, &b| {
-                data[a as usize].partial_cmp(&data[b as usize]).unwrap_or(std::cmp::Ordering::Equal)
+                data[a as usize]
+                    .partial_cmp(&data[b as usize])
+                    .unwrap_or(std::cmp::Ordering::Equal)
             });
         } else {
             indices.sort_unstable_by(|&a, &b| {
-                data[b as usize].partial_cmp(&data[a as usize]).unwrap_or(std::cmp::Ordering::Equal)
+                data[b as usize]
+                    .partial_cmp(&data[a as usize])
+                    .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
 
@@ -540,8 +687,9 @@ pub unsafe fn compute_forward_top_k_f32(
     ne00: i64,
     nr: i64,
     top_k: usize,
-    tmp: *mut i32,   // scratch: ne00 entries per thread
-    ith: usize, nth: usize,
+    tmp: *mut i32, // scratch: ne00 entries per thread
+    ith: usize,
+    nth: usize,
 ) {
     let mut i = ith as i64;
     while i < nr {
@@ -549,11 +697,15 @@ pub unsafe fn compute_forward_top_k_f32(
         let data = std::slice::from_raw_parts(src_row, ne00 as usize);
         let scratch = std::slice::from_raw_parts_mut(tmp, ne00 as usize);
 
-        for j in 0..ne00 as usize { scratch[j] = j as i32; }
+        for j in 0..ne00 as usize {
+            scratch[j] = j as i32;
+        }
 
         // partial sort: first top_k elements are the largest
         scratch.select_nth_unstable_by(top_k, |&a, &b| {
-            data[b as usize].partial_cmp(&data[a as usize]).unwrap_or(std::cmp::Ordering::Equal)
+            data[b as usize]
+                .partial_cmp(&data[a as usize])
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
 
         let dst_row = dst_data.add(i as usize * nb1) as *mut i32;
@@ -574,25 +726,35 @@ pub unsafe fn compute_forward_top_k_f32(
 
 #[inline]
 fn vec_scale_f32(n: usize, x: &mut [f32], v: f32) {
-    for i in 0..n { x[i] *= v; }
+    for i in 0..n {
+        x[i] *= v;
+    }
 }
 
 #[inline]
 fn vec_mad_f32(n: usize, y: &mut [f32], x: &[f32], v: f32) {
-    for i in 0..n { y[i] += x[i] * v; }
+    for i in 0..n {
+        y[i] += x[i] * v;
+    }
 }
 
 #[inline]
 fn vec_dot_f32(n: usize, a: &[f32], b: &[f32]) -> f32 {
     let mut s = 0.0f32;
-    for i in 0..n { s += a[i] * b[i]; }
+    for i in 0..n {
+        s += a[i] * b[i];
+    }
     s
 }
 
 #[inline]
 fn vec_max_f32(n: usize, x: &[f32]) -> f32 {
     let mut m = f32::NEG_INFINITY;
-    for i in 0..n { if x[i] > m { m = x[i]; } }
+    for i in 0..n {
+        if x[i] > m {
+            m = x[i];
+        }
+    }
     m
 }
 
@@ -617,27 +779,56 @@ fn vec_soft_max_f32(n: usize, dst: &mut [f32], src: &[f32], max: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn flash_attn_ext_one_chunk_f32(
     // Q
-    q_data: *const u8, neq0: i64, neq1: i64, neq2: i64, neq3: i64,
-    nbq1: usize, nbq2: usize, nbq3: usize,
+    q_data: *const u8,
+    neq0: i64,
+    neq1: i64,
+    neq2: i64,
+    neq3: i64,
+    nbq1: usize,
+    nbq2: usize,
+    nbq3: usize,
     // K
-    k_data: *const u8, nek0: i64, nek1: i64, nek2: i64, nek3: i64,
-    nbk1: usize, nbk2: usize, nbk3: usize,
+    k_data: *const u8,
+    nek0: i64,
+    nek1: i64,
+    nek2: i64,
+    nek3: i64,
+    nbk1: usize,
+    nbk2: usize,
+    nbk3: usize,
     // V
-    v_data: *const u8, nev0: i64, _nev2: i64, _nev3: i64,
-    nbv1: usize, nbv2: usize, nbv3: usize,
+    v_data: *const u8,
+    nev0: i64,
+    _nev2: i64,
+    _nev3: i64,
+    nbv1: usize,
+    nbv2: usize,
+    nbv3: usize,
     // mask (optional, F16)
-    mask_data: *const u8, mask_ne2: i64, mask_ne3: i64,
-    mask_nb1: usize, mask_nb2: usize, mask_nb3: usize,
+    mask_data: *const u8,
+    mask_ne2: i64,
+    mask_ne3: i64,
+    mask_nb1: usize,
+    mask_nb2: usize,
+    mask_nb3: usize,
     // sinks (optional, F32 scalar per head)
     sinks_data: *const u8,
     // dst
-    dst_data: *mut u8, ne1: i64, ne2: i64, nb1: usize,
+    dst_data: *mut u8,
+    ne1: i64,
+    ne2: i64,
+    nb1: usize,
     // params
-    scale: f32, max_bias: f32, logit_softcap: f32,
-    ir0: usize, ir1: usize,
-    ic_start: i64, ic_end: i64,
+    scale: f32,
+    max_bias: f32,
+    logit_softcap: f32,
+    ir0: usize,
+    ir1: usize,
+    ic_start: i64,
+    ic_end: i64,
     // partial output buffer (None = write directly to dst)
-    partials: *mut f32, partial_stride: i64,
+    partials: *mut f32,
+    partial_stride: i64,
     // scratch per-thread (must be >= DK + 2*DV + 8 f32)
     scratch: *mut f32,
 ) {
@@ -646,12 +837,16 @@ pub unsafe fn flash_attn_ext_one_chunk_f32(
 
     let write_partials = !partials.is_null();
 
-    let n_head      = neq2 as u32;
+    let n_head = neq2 as u32;
     let n_head_log2 = 1u32 << (n_head as f32).log2().floor() as u32;
-    let m0 = 2.0f32.powf(-(max_bias       ) / n_head_log2 as f32);
+    let m0 = 2.0f32.powf(-(max_bias) / n_head_log2 as f32);
     let m1 = 2.0f32.powf(-(max_bias / 2.0f32) / n_head_log2 as f32);
 
-    let scale_eff = if logit_softcap != 0.0 { scale / logit_softcap } else { scale };
+    let scale_eff = if logit_softcap != 0.0 {
+        scale / logit_softcap
+    } else {
+        scale
+    };
 
     let rk2 = neq2 / nek2;
     let rk3 = neq3 / nek3;
@@ -660,8 +855,8 @@ pub unsafe fn flash_attn_ext_one_chunk_f32(
 
     // VKQ32 / V32 from scratch
     let vkq32 = std::slice::from_raw_parts_mut(scratch, dv);
-    let v32   = std::slice::from_raw_parts_mut(scratch.add(dv), dv);
-    let q_buf = std::slice::from_raw_parts_mut(scratch.add(2*dv), dk);
+    let v32 = std::slice::from_raw_parts_mut(scratch.add(dv), dv);
+    let q_buf = std::slice::from_raw_parts_mut(scratch.add(2 * dv), dk);
 
     for ir in ir0..ir1 {
         let iq3 = ir / (neq2 as usize * neq1 as usize);
@@ -670,7 +865,11 @@ pub unsafe fn flash_attn_ext_one_chunk_f32(
 
         let h = iq2 as u32;
         let slope = if max_bias > 0.0 {
-            if h < n_head_log2 { m0.powf(h as f32 + 1.0) } else { m1.powf(2.0*(h - n_head_log2) as f32 + 1.0) }
+            if h < n_head_log2 {
+                m0.powf(h as f32 + 1.0)
+            } else {
+                m1.powf(2.0 * (h - n_head_log2) as f32 + 1.0)
+            }
         } else {
             1.0f32
         };
@@ -679,7 +878,9 @@ pub unsafe fn flash_attn_ext_one_chunk_f32(
         let mut m_val = f32::NEG_INFINITY;
 
         // zero VKQ accumulator
-        for i in 0..dv { vkq32[i] = 0.0; }
+        for i in 0..dv {
+            vkq32[i] = 0.0;
+        }
 
         // copy Q row into buffer
         let pq = q_data.add(iq1 * nbq1 + iq2 * nbq2 + iq3 * nbq3) as *const f32;
@@ -695,21 +896,25 @@ pub unsafe fn flash_attn_ext_one_chunk_f32(
             let mv = if !mask_data.is_null() {
                 let mp = mask_data.add(
                     iq1 * mask_nb1
-                    + (iq2 % mask_ne2 as usize) * mask_nb2
-                    + (iq3 % mask_ne3 as usize) * mask_nb3,
+                        + (iq2 % mask_ne2 as usize) * mask_nb2
+                        + (iq3 % mask_ne3 as usize) * mask_nb3,
                 ) as *const f16;
                 slope * (*mp.add(ic as usize)).to_f32()
             } else {
                 0.0f32
             };
-            if mv == f32::NEG_INFINITY { continue; }
+            if mv == f32::NEG_INFINITY {
+                continue;
+            }
 
             // KQ dot product
             let k_row = k_data.add(ic as usize * nbk1 + ik2 * nbk2 + ik3 * nbk3) as *const f32;
-            let k_sl  = std::slice::from_raw_parts(k_row, dk);
-            let mut s  = vec_dot_f32(dk, q_buf, k_sl);
+            let k_sl = std::slice::from_raw_parts(k_row, dk);
+            let mut s = vec_dot_f32(dk, q_buf, k_sl);
             s *= scale_eff;
-            if logit_softcap != 0.0 { s = logit_softcap * s.tanh(); }
+            if logit_softcap != 0.0 {
+                s = logit_softcap * s.tanh();
+            }
             s += mv;
 
             let m_old = m_val;
@@ -724,7 +929,7 @@ pub unsafe fn flash_attn_ext_one_chunk_f32(
 
             // V row (assume F32)
             let v_row = v_data.add(ic as usize * nbv1 + iv2 * nbv2 + iv3 * nbv3) as *const f32;
-            let v_sl  = std::slice::from_raw_parts(v_row, dv);
+            let v_sl = std::slice::from_raw_parts(v_row, dv);
             vec_mad_f32(dv, vkq32, v_sl, vs);
 
             s_sum = s_sum * ms + vs;
@@ -756,7 +961,9 @@ pub unsafe fn flash_attn_ext_one_chunk_f32(
             let i1 = iq1;
             let i2 = iq2;
             let i3 = iq3;
-            let dst_ptr = dst_data.add((i3 as usize * ne2 as usize * ne1 as usize + i2 + i1 * ne1 as usize) * nb1) as *mut f32;
+            let dst_ptr = dst_data
+                .add((i3 as usize * ne2 as usize * ne1 as usize + i2 + i1 * ne1 as usize) * nb1)
+                as *mut f32;
             std::ptr::copy_nonoverlapping(vkq32.as_ptr(), dst_ptr, dv);
         }
 
@@ -771,33 +978,47 @@ pub unsafe fn flash_attn_ext_reduce_partials(
     // partials: [n_q_heads][n_chunks][2 + DV]
     partials_base: *const f32,
     partial_size: i64,
-    n_q_heads: i64, n_chunks: i64, nek1: i64, chunk_size: i64,
+    n_q_heads: i64,
+    n_chunks: i64,
+    nek1: i64,
+    chunk_size: i64,
     dv: usize,
     // dst
-    dst_data: *mut u8, ne1: i64, ne2: i64, nb1: usize,
+    dst_data: *mut u8,
+    ne1: i64,
+    ne2: i64,
+    nb1: usize,
     // per-thread scratch (>= DV)
     thread_wdata: *mut f32,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let mut q_head = ith as i64;
     while q_head < n_q_heads {
         let mut m_final = f32::NEG_INFINITY;
         let mut s_final = 0.0f32;
         let vkq_final = std::slice::from_raw_parts_mut(thread_wdata, dv);
-        for i in 0..dv { vkq_final[i] = 0.0; }
+        for i in 0..dv {
+            vkq_final[i] = 0.0;
+        }
 
         for chunk_idx in 0..n_chunks {
             let ic_start = chunk_idx * chunk_size;
-            if ic_start >= nek1 { continue; }
+            if ic_start >= nek1 {
+                continue;
+            }
 
-            let partial = partials_base.add((q_head * n_chunks + chunk_idx) as usize * partial_size as usize);
-            let m_chunk   = *partial;
-            let s_chunk   = *partial.add(1);
+            let partial =
+                partials_base.add((q_head * n_chunks + chunk_idx) as usize * partial_size as usize);
+            let m_chunk = *partial;
+            let s_chunk = *partial.add(1);
             let vkq_chunk = std::slice::from_raw_parts(partial.add(2), dv);
 
-            if s_chunk == 0.0 { continue; }
+            if s_chunk == 0.0 {
+                continue;
+            }
 
-            let m_new     = m_final.max(m_chunk);
+            let m_new = m_final.max(m_chunk);
             let scale_old = f32::exp(m_final - m_new);
             let scale_new = f32::exp(m_chunk - m_new);
 
@@ -814,7 +1035,9 @@ pub unsafe fn flash_attn_ext_reduce_partials(
         }
 
         // iq1=0, iq3=0 for decode
-        let dst_ptr = dst_data.add((0usize * ne2 as usize * ne1 as usize + q_head as usize + 0 * ne1 as usize) * nb1) as *mut f32;
+        let dst_ptr = dst_data
+            .add((0usize * ne2 as usize * ne1 as usize + q_head as usize + 0 * ne1 as usize) * nb1)
+            as *mut f32;
         std::ptr::copy_nonoverlapping(vkq_final.as_ptr(), dst_ptr, dv);
 
         q_head += nth as i64;
@@ -827,27 +1050,34 @@ pub unsafe fn flash_attn_ext_reduce_partials(
 pub unsafe fn compute_forward_ssm_conv_f32(
     // conv_x: {d_conv - 1 + n_t, d_inner, n_s}
     src0: *const f32,
-    src0_nb0: usize, src0_nb1: usize, src0_nb2: usize,
+    src0_nb0: usize,
+    src0_nb1: usize,
+    src0_nb2: usize,
     ne00: usize, // d_conv (= nc)
     // conv weight: {d_conv, d_inner}
     src1: *const f32,
     src1_nb1: usize,
     // dst: {d_inner, n_t, n_s}
     dst: *mut f32,
-    dst_nb0: usize, dst_nb1: usize, dst_nb2: usize,
-    nc: usize,   // d_conv
-    ncs: usize,  // d_conv - 1 + n_t
-    nr: usize,   // d_inner
-    n_t: usize,  // tokens per sequence
-    n_s: usize,  // number of sequences
-    ir0: usize, ir1: usize,  // d_inner row range for this thread
+    dst_nb0: usize,
+    dst_nb1: usize,
+    dst_nb2: usize,
+    nc: usize,  // d_conv
+    ncs: usize, // d_conv - 1 + n_t
+    nr: usize,  // d_inner
+    n_t: usize, // tokens per sequence
+    n_s: usize, // number of sequences
+    ir0: usize,
+    ir1: usize, // d_inner row range for this thread
 ) {
     let ir = ir1 - ir0;
     let _ = (ne00, src0_nb0, ncs);
 
     for i3 in 0..n_s {
         for i2 in 0..n_t {
-            let s = (src0 as *const u8).add(ir0 * src0_nb1 + i2 * std::mem::size_of::<f32>() + i3 * src0_nb2) as *const f32;
+            let s = (src0 as *const u8)
+                .add(ir0 * src0_nb1 + i2 * std::mem::size_of::<f32>() + i3 * src0_nb2)
+                as *const f32;
             let c = (src1 as *const u8).add(ir0 * src1_nb1) as *const f32;
             let x = (dst as *mut u8).add(ir0 * dst_nb0 + i2 * dst_nb1 + i3 * dst_nb2) as *mut f32;
 
@@ -869,46 +1099,68 @@ pub unsafe fn compute_forward_ssm_conv_f32(
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn compute_forward_ssm_scan_f32(
     // s: {d_state, dim, n_head, ns+}   (initial states)
-    src0: *const f32, src0_nb3: usize,
+    src0: *const f32,
+    src0_nb3: usize,
     // x: {dim, n_head, n_seq_tokens, n_seqs}
-    src1: *const f32, src1_nb2: usize, src1_nb3: usize,
+    src1: *const f32,
+    src1_nb2: usize,
+    src1_nb3: usize,
     // dt: {n_head, n_seq_tokens, n_seqs}
-    src2: *const f32, src2_nb1: usize, src2_nb2: usize,
+    src2: *const f32,
+    src2_nb1: usize,
+    src2_nb2: usize,
     // A: {d_state, n_head} or {1, n_head}
     src3: *const f32,
     src3_ne0: i64,
     // B: {d_state, n_group, n_seq_tokens, n_seqs}
-    src4: *const f32, src4_nb2: usize, src4_nb3: usize,
+    src4: *const f32,
+    src4_nb2: usize,
+    src4_nb3: usize,
     // C: {d_state, n_group, n_seq_tokens, n_seqs}
-    src5: *const f32, src5_nb2: usize, src5_nb3: usize,
+    src5: *const f32,
+    src5_nb2: usize,
+    src5_nb3: usize,
     // ids: {n_seqs}
     src6: *const i32,
     // dst: layout x first, then state snapshots
     dst: *mut f32,
-    s_off: usize,      // byte offset to state area (= nelements(src1)*sizeof(f32))
-    nc: i64,  // d_state
-    nr: i64,  // dim
-    nh: i64,  // n_head
-    ng: i64,  // n_group
-    nt: i64,  // tokens per sequence
-    ns: i64,  // n_seqs
-    k_snap: i64, // K op param
-    ih0: usize, ih1: usize, // head range for this thread
+    s_off: usize, // byte offset to state area (= nelements(src1)*sizeof(f32))
+    nc: i64,      // d_state
+    nr: i64,      // dim
+    nh: i64,      // n_head
+    ng: i64,      // n_group
+    nt: i64,      // tokens per sequence
+    ns: i64,      // n_seqs
+    k_snap: i64,  // K op param
+    ih0: usize,
+    ih1: usize, // head range for this thread
 ) {
     for i3 in 0..ns as usize {
         let s0_base = src0.add(*src6.add(i3) as usize * src0_nb3 / std::mem::size_of::<f32>());
-        let s_base  = (dst as *mut u8).add(i3 * src0_nb3 + s_off) as *mut f32;
+        let s_base = (dst as *mut u8).add(i3 * src0_nb3 + s_off) as *mut f32;
 
         let mut s0_ptr = s0_base;
-        let mut s_ptr  = s_base;
+        let mut s_ptr = s_base;
 
         for i2 in 0..nt as usize {
-            let x  = src1.add(i2 * src1_nb2 / std::mem::size_of::<f32>() + i3 * src1_nb3 / std::mem::size_of::<f32>());
-            let dt = src2.add(i2 * src2_nb1 / std::mem::size_of::<f32>() + i3 * src2_nb2 / std::mem::size_of::<f32>());
-            let a  = src3;
-            let bv = src4.add(i2 * src4_nb2 / std::mem::size_of::<f32>() + i3 * src4_nb3 / std::mem::size_of::<f32>());
-            let cv = src5.add(i2 * src5_nb2 / std::mem::size_of::<f32>() + i3 * src5_nb3 / std::mem::size_of::<f32>());
-            let y  = dst.add(i2 * (nh * nr) as usize + i3 * (nt * nh * nr) as usize);
+            let x = src1.add(
+                i2 * src1_nb2 / std::mem::size_of::<f32>()
+                    + i3 * src1_nb3 / std::mem::size_of::<f32>(),
+            );
+            let dt = src2.add(
+                i2 * src2_nb1 / std::mem::size_of::<f32>()
+                    + i3 * src2_nb2 / std::mem::size_of::<f32>(),
+            );
+            let a = src3;
+            let bv = src4.add(
+                i2 * src4_nb2 / std::mem::size_of::<f32>()
+                    + i3 * src4_nb3 / std::mem::size_of::<f32>(),
+            );
+            let cv = src5.add(
+                i2 * src5_nb2 / std::mem::size_of::<f32>()
+                    + i3 * src5_nb3 / std::mem::size_of::<f32>(),
+            );
+            let y = dst.add(i2 * (nh * nr) as usize + i3 * (nt * nh * nr) as usize);
 
             if src3_ne0 == 1 {
                 // Mamba-2: scalar decay per head
@@ -946,7 +1198,9 @@ pub unsafe fn compute_forward_ssm_scan_f32(
                         for i0 in 0..nc as usize {
                             let i = i0 + ii * nc as usize;
                             let ig = i0 + g * nc as usize;
-                            let state = (*s0_ptr.add(i) * (dt_soft * *a.add(i0 + h * nc as usize)).exp()) + (*bv.add(ig) * x_dt);
+                            let state = (*s0_ptr.add(i)
+                                * (dt_soft * *a.add(i0 + h * nc as usize)).exp())
+                                + (*bv.add(ig) * x_dt);
                             sumf += state * *cv.add(ig);
                             *s_ptr.add(i) = state;
                         }
@@ -961,9 +1215,13 @@ pub unsafe fn compute_forward_ssm_scan_f32(
                 if slot > 0 && (slot as i64) < k_snap {
                     // simplified: just write the state for this thread's heads
                     for h in ih0..ih1 {
-                        let snap_off = (slot as usize * ns as usize + i3) * src0_nb3 / std::mem::size_of::<f32>()
+                        let snap_off = (slot as usize * ns as usize + i3) * src0_nb3
+                            / std::mem::size_of::<f32>()
                             + h * nr as usize * nc as usize;
-                        let snap_ptr = (dst as *mut u8).add(s_off).add(snap_off * std::mem::size_of::<f32>()) as *mut f32;
+                        let snap_ptr = (dst as *mut u8)
+                            .add(s_off)
+                            .add(snap_off * std::mem::size_of::<f32>())
+                            as *mut f32;
                         for i0 in 0..(nr * nc) as usize {
                             *snap_ptr.add(i0) = *s_ptr.add(h * nr as usize * nc as usize + i0);
                         }
@@ -980,7 +1238,11 @@ pub unsafe fn compute_forward_ssm_scan_f32(
 
 #[inline]
 fn softplus_f32(x: f32) -> f32 {
-    if x > 20.0 { x } else { (1.0f32 + x.exp()).ln() }
+    if x > 20.0 {
+        x
+    } else {
+        (1.0f32 + x.exp()).ln()
+    }
 }
 
 // --- Win part / unpart (ops.cpp lines 10011-10133) ---------------------------
@@ -988,10 +1250,16 @@ fn softplus_f32(x: f32) -> f32 {
 /// Direct translation of `ggml_compute_forward_win_part_f32` (ops.cpp line 10013).
 pub unsafe fn compute_forward_win_part_f32(
     src_data: *const f32,
-    ne00: i64, ne01: i64, ne02: i64,
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
     dst_data: *mut f32,
-    ne0: i64, ne1: i64, ne2: i64,
-    nep0: i32, nep1: i32, w: i32,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
+    nep0: i32,
+    nep1: i32,
+    w: i32,
 ) {
     for py in 0..nep1 {
         for px in 0..nep0 {
@@ -1003,10 +1271,13 @@ pub unsafe fn compute_forward_win_part_f32(
                         let i01 = px as i64 * w as i64 + i1;
                         let i00 = i0;
 
-                        let dst_idx = (i3 as i64 * ne2 * ne1 * ne0 + i2 * ne1 * ne0 + i1 * ne0 + i0) as usize;
+                        let dst_idx =
+                            (i3 as i64 * ne2 * ne1 * ne0 + i2 * ne1 * ne0 + i1 * ne0 + i0) as usize;
                         let src_idx = (i02 * ne01 * ne00 + i01 * ne00 + i00) as usize;
 
-                        if (py as i64 * w as i64 + i2) >= ne02 || (px as i64 * w as i64 + i1) >= ne01 {
+                        if (py as i64 * w as i64 + i2) >= ne02
+                            || (px as i64 * w as i64 + i1) >= ne01
+                        {
                             *dst_data.add(dst_idx) = 0.0f32;
                         } else {
                             *dst_data.add(dst_idx) = *src_data.add(src_idx);
@@ -1021,9 +1292,13 @@ pub unsafe fn compute_forward_win_part_f32(
 /// Direct translation of `ggml_compute_forward_win_unpart_f32` (ops.cpp line 10076).
 pub unsafe fn compute_forward_win_unpart_f32(
     src_data: *const f32,
-    ne00: i64, ne01: i64, ne02: i64,
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
     dst_data: *mut f32,
-    ne0: i64, ne1: i64, ne2: i64,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
     w: i32,
 ) {
     let px = (w - (ne1 % w as i64) as i32) % w;
@@ -1041,7 +1316,9 @@ pub unsafe fn compute_forward_win_unpart_f32(
                 let i01 = i1 % w as i64;
                 let i00 = i0;
 
-                let src_idx = ((ip2 * npx + ip1) * ne02 * ne01 * ne00 + i02 * ne01 * ne00 + i01 * ne00 + i00) as usize;
+                let src_idx =
+                    ((ip2 * npx + ip1) * ne02 * ne01 * ne00 + i02 * ne01 * ne00 + i01 * ne00 + i00)
+                        as usize;
                 let dst_idx = (i2 * ne1 * ne0 + i1 * ne0 + i0) as usize;
 
                 *dst_data.add(dst_idx) = *src_data.add(src_idx);
@@ -1057,7 +1334,9 @@ pub unsafe fn compute_forward_get_rel_pos_f16(
     src0_data: *const f16,
     ne00: i64,
     dst_data: *mut f16,
-    ne0: i64, ne1: i64, ne2: i64,
+    ne0: i64,
+    ne1: i64,
+    ne2: i64,
 ) {
     let w = ne1;
     for i2 in 0..ne2 {
@@ -1078,9 +1357,13 @@ pub unsafe fn compute_forward_get_rel_pos_f16(
 pub unsafe fn compute_forward_add_rel_pos_f32(
     src1_data: *const f32,
     src2_data: *const f32,
-    dst_data:  *mut f32,
-    ne10: i64, ne11: i64, ne12: i64, ne13: i64,
-    ip0: usize, ip1: usize,
+    dst_data: *mut f32,
+    ne10: i64,
+    ne11: i64,
+    ne12: i64,
+    ne13: i64,
+    ip0: usize,
+    ip1: usize,
 ) {
     for i13 in ip0..ip1 {
         for i12 in 0..ne12 as usize {
@@ -1097,7 +1380,7 @@ pub unsafe fn compute_forward_add_rel_pos_f32(
                     let jdw = jdh - (ne10 as usize - 1) * i10;
 
                     for j in 0..ne10 as usize {
-                        *dst_data.add(jdh + j)      += src2_e;
+                        *dst_data.add(jdh + j) += src2_e;
                         *dst_data.add(jdw + j * ne10 as usize) += src1_e;
                     }
                 }
@@ -1111,30 +1394,30 @@ pub unsafe fn compute_forward_add_rel_pos_f32(
 /// Direct translation of scalar path of `ggml_compute_forward_rwkv_wkv6_f32`.
 /// ops.cpp line 10413.
 pub unsafe fn compute_forward_rwkv_wkv6_f32(
-    k_data:          *const f32,
-    v_data:          *const f32,
-    r_data:          *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    r_data: *const f32,
     time_faaaa_data: *const f32,
     time_decay_data: *const f32,
-    state_in_data:   *const f32,
-    dst_data:        *mut f32,
-    state_out:       *mut f32,
-    t_cap: i64,     // T
-    c: i64,         // C
-    heads: i64,     // HEADS
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
+    t_cap: i64, // T
+    c: i64,     // C
+    heads: i64, // HEADS
     n_seqs: i64,
     h_start: usize,
     h_end: usize,
 ) {
-    let t_stride    = (heads * c / heads) as usize; // == C
-    let h_stride    = (c / heads) as usize;
+    let t_stride = (heads * c / heads) as usize; // == C
+    let h_stride = (c / heads) as usize;
     let h_stride_2d = h_stride * h_stride;
-    let head_size   = h_stride;
+    let head_size = h_stride;
 
     for t in 0..t_cap as usize {
         let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / (t_cap as usize / n_seqs as usize));
-        let state_cur  = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev = if t % (t_cap as usize / n_seqs as usize) != 0 {
             state_cur as *const f32
         } else {
@@ -1142,28 +1425,28 @@ pub unsafe fn compute_forward_rwkv_wkv6_f32(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for i in 0..head_size {
-                let t_h_i_offset  = t_h_offset + i;
-                let h_i_offset    = h * h_stride + i;
+                let t_h_i_offset = t_h_offset + i;
+                let h_i_offset = h * h_stride + i;
                 let h_2d_i_offset = h_2d_offset + i * h_stride;
 
-                let k_val          = *k_data.add(t_h_i_offset);
-                let r_val          = *r_data.add(t_h_i_offset);
+                let k_val = *k_data.add(t_h_i_offset);
+                let r_val = *r_data.add(t_h_i_offset);
                 let time_faaaa_val = *time_faaaa_data.add(h_i_offset);
                 let time_decay_val = *time_decay_data.add(t_h_i_offset);
 
                 for j in 0..head_size {
-                    let t_h_j_offset    = t_h_offset + j;
+                    let t_h_j_offset = t_h_offset + j;
                     let h_2d_i_j_offset = h_2d_i_offset + j;
 
-                    let v_val          = *v_data.add(t_h_j_offset);
-                    let kv_val         = v_val * k_val;
+                    let v_val = *v_data.add(t_h_j_offset);
+                    let kv_val = v_val * k_val;
                     let prev_state_val = *state_prev.add(h_2d_i_j_offset);
-                    let temp_val       = kv_val * time_faaaa_val + prev_state_val;
+                    let temp_val = kv_val * time_faaaa_val + prev_state_val;
                     *dst_data.add(t_h_j_offset) += temp_val * r_val;
                     *state_cur.add(h_2d_i_j_offset) = prev_state_val * time_decay_val + kv_val;
                 }
@@ -1177,26 +1460,30 @@ pub unsafe fn compute_forward_rwkv_wkv6_f32(
 /// Direct translation of scalar path of `ggml_compute_forward_gla_f32`.
 /// ops.cpp line 10625.
 pub unsafe fn compute_forward_gla_f32(
-    k_data:        *const f32,
-    v_data:        *const f32,
-    q_data:        *const f32,
-    g_data:        *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    q_data: *const f32,
+    g_data: *const f32,
     state_in_data: *const f32,
-    dst_data:      *mut f32,
-    state_out:     *mut f32,
-    t_cap: i64, c: i64, heads: i64, n_seqs: i64,
+    dst_data: *mut f32,
+    state_out: *mut f32,
+    t_cap: i64,
+    c: i64,
+    heads: i64,
+    n_seqs: i64,
     scale: f32,
-    h_start: usize, h_end: usize,
+    h_start: usize,
+    h_end: usize,
 ) {
-    let t_stride    = c as usize;
-    let h_stride    = (c / heads) as usize;
-    let head_size   = h_stride;
+    let t_stride = c as usize;
+    let h_stride = (c / heads) as usize;
+    let head_size = h_stride;
     let h_stride_2d = head_size * head_size;
 
     for t in 0..t_cap as usize {
         let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / (t_cap as usize / n_seqs as usize));
-        let state_cur  = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev: *const f32 = if t % (t_cap as usize / n_seqs as usize) != 0 {
             state_cur
         } else {
@@ -1204,12 +1491,12 @@ pub unsafe fn compute_forward_gla_f32(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for i in 0..head_size {
-                let t_h_i_offset  = t_h_offset + i;
+                let t_h_i_offset = t_h_offset + i;
                 let h_2d_i_offset = h_2d_offset + i * h_stride;
 
                 let k_val = *k_data.add(t_h_i_offset);
@@ -1217,13 +1504,13 @@ pub unsafe fn compute_forward_gla_f32(
                 let g_val = *g_data.add(t_h_i_offset);
 
                 for j in 0..head_size {
-                    let t_h_j_offset    = t_h_offset + j;
+                    let t_h_j_offset = t_h_offset + j;
                     let h_2d_i_j_offset = h_2d_i_offset + j;
 
-                    let v_val          = *v_data.add(t_h_j_offset);
-                    let kv_val         = v_val * k_val;
+                    let v_val = *v_data.add(t_h_j_offset);
+                    let kv_val = v_val * k_val;
                     let prev_state_val = *state_prev.add(h_2d_i_j_offset);
-                    let temp_val       = prev_state_val * g_val + kv_val;
+                    let temp_val = prev_state_val * g_val + kv_val;
                     *dst_data.add(t_h_j_offset) += temp_val * q_val;
                     *state_cur.add(h_2d_i_j_offset) = temp_val;
                 }
@@ -1237,13 +1524,19 @@ pub unsafe fn compute_forward_gla_f32(
 /// Direct translation of `ggml_compute_forward_solve_tri_f32` (ops.cpp line 10824).
 pub unsafe fn compute_forward_solve_tri_f32(
     a: *const f32,
-    nb02: usize, nb03: usize,
+    nb02: usize,
+    nb03: usize,
     b: *const f32,
-    nb12: usize, nb13: usize,
+    nb12: usize,
+    nb13: usize,
     x: *mut f32,
-    nb2: usize, nb3: usize,
-    ne10: i64, ne11: i64, ne02: i64,
-    ir0: usize, ir1: usize,
+    nb2: usize,
+    nb3: usize,
+    ne10: i64,
+    ne11: i64,
+    ne02: i64,
+    ir0: usize,
+    ir1: usize,
 ) {
     let k = ne10 as usize;
     let n = ne11 as usize;
@@ -1275,18 +1568,35 @@ pub unsafe fn compute_forward_solve_tri_f32(
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn compute_forward_gated_delta_net_one_chunk(
     // q: {S_v, H, n_tokens, n_seqs}
-    q_data: *const u8, nbq1: usize, nbq2: usize, nbq3: usize,
-    neq1: i64, neq3: i64,
+    q_data: *const u8,
+    nbq1: usize,
+    nbq2: usize,
+    nbq3: usize,
+    neq1: i64,
+    neq3: i64,
     // k: same shape
-    k_data: *const u8, nbk1: usize, nbk2: usize, nbk3: usize,
-    nek1: i64, nek3: i64,
+    k_data: *const u8,
+    nbk1: usize,
+    nbk2: usize,
+    nbk3: usize,
+    nek1: i64,
+    nek3: i64,
     // v
-    v_data: *const u8, nbv1: usize, nbv2: usize, nbv3: usize,
+    v_data: *const u8,
+    nbv1: usize,
+    nbv2: usize,
+    nbv3: usize,
     // g: {1 or S_v, H, n_tokens, n_seqs}
-    g_data: *const u8, nbg1: usize, nbg2: usize, nbg3: usize,
+    g_data: *const u8,
+    nbg1: usize,
+    nbg2: usize,
+    nbg3: usize,
     neg0: i64,
     // beta: scalar per (H, t, seq)
-    beta_data: *const u8, nbb1: usize, nbb2: usize, nbb3: usize,
+    beta_data: *const u8,
+    nbb1: usize,
+    nbb2: usize,
+    nbb3: usize,
     // state: {S_v, S_v, H, n_seqs}
     state_data: *const f32,
     state_seq_stride: usize,
@@ -1294,24 +1604,29 @@ pub unsafe fn compute_forward_gated_delta_net_one_chunk(
     dst_data: *mut u8,
     attn_score_elems: usize,
     state_size_per_snap: usize,
-    s_v: i64, h_cap: i64, n_tokens: i64, n_seqs: i64,
+    s_v: i64,
+    h_cap: i64,
+    n_tokens: i64,
+    n_seqs: i64,
     k_snap: i64,
-    rq3: i64, rk3: i64,
+    rq3: i64,
+    rk3: i64,
     // scratch: [delta: S_v] [state_work: S_v*S_v if K>1]
     delta: *mut f32,
     state_work: *mut f32,
-    ir0: i64, ir1: i64,
+    ir0: i64,
+    ir1: i64,
 ) {
     let sv = s_v as usize;
     let scale = 1.0f32 / (sv as f32).sqrt();
     let kda = neg0 == s_v;
 
-    let attn_out_base  = dst_data as *mut f32;
+    let attn_out_base = dst_data as *mut f32;
     let state_out_base = (dst_data as *mut f32).add(attn_score_elems);
 
     for ir in ir0..ir1 {
-        let iv1 = (ir % h_cap) as usize;  // head index
-        let iv3 = (ir / h_cap) as usize;  // sequence
+        let iv1 = (ir % h_cap) as usize; // head index
+        let iv3 = (ir / h_cap) as usize; // sequence
 
         let iq1 = iv1 % neq1 as usize;
         let ik1 = iv1 % nek1 as usize;
@@ -1345,32 +1660,40 @@ pub unsafe fn compute_forward_gated_delta_net_one_chunk(
 
             // apply gate decay to state columns
             if kda {
-                for i in 0..sv { delta_sl[i] = g_d.add(i).read().exp(); }
+                for i in 0..sv {
+                    delta_sl[i] = g_d.add(i).read().exp();
+                }
                 for j in 0..sv {
-                    let row = &mut s_sl[j*sv..(j+1)*sv];
-                    for i in 0..sv { row[i] *= delta_sl[i]; }
+                    let row = &mut s_sl[j * sv..(j + 1) * sv];
+                    for i in 0..sv {
+                        row[i] *= delta_sl[i];
+                    }
                 }
             } else {
                 let g_exp = g_d.read().exp();
-                for v in s_sl.iter_mut() { *v *= g_exp; }
+                for v in s_sl.iter_mut() {
+                    *v *= g_exp;
+                }
             }
 
             // delta[j] = (v[j] - dot(row j of M, k)) * beta
             for j in 0..sv {
-                let sum = vec_dot_f32(sv, &s_sl[j*sv..(j+1)*sv], kd_sl);
+                let sum = vec_dot_f32(sv, &s_sl[j * sv..(j + 1) * sv], kd_sl);
                 delta_sl[j] = (vd_sl[j] - sum) * beta_val;
             }
 
             // outer product update: M[j][i] += delta[j] * k[i]
             for j in 0..sv {
-                let row = &mut s_sl[j*sv..(j+1)*sv];
-                for i in 0..sv { row[i] += kd_sl[i] * delta_sl[j]; }
+                let row = &mut s_sl[j * sv..(j + 1) * sv];
+                for i in 0..sv {
+                    row[i] += kd_sl[i] * delta_sl[j];
+                }
             }
 
             // attention output
             let attn_t = attn_data.add(t * sv * h_cap as usize);
             for j in 0..sv {
-                let sum = vec_dot_f32(sv, &s_sl[j*sv..(j+1)*sv], qd_sl);
+                let sum = vec_dot_f32(sv, &s_sl[j * sv..(j + 1) * sv], qd_sl);
                 *attn_t.add(j) = sum * scale;
             }
 
@@ -1379,8 +1702,7 @@ pub unsafe fn compute_forward_gated_delta_net_one_chunk(
                 let target_slot = n_tokens as usize - 1 - t;
                 if target_slot < k_snap as usize {
                     let curr_state_o = state_out_base.add(
-                        target_slot * state_size_per_snap
-                        + (iv3 * h_cap as usize + iv1) * sv * sv,
+                        target_slot * state_size_per_snap + (iv3 * h_cap as usize + iv1) * sv * sv,
                     );
                     std::ptr::copy_nonoverlapping(s_out, curr_state_o, sv * sv);
                 }
@@ -1424,13 +1746,21 @@ pub fn dsv4_hc_comb_norm_rows(comb: &mut [f32; 16], eps: f32) {
 /// Direct translation of `ggml_compute_forward_dsv4_hc_comb_f32` (ops.cpp line 11142).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn compute_forward_dsv4_hc_comb_f32(
-    mixes_data: *const u8, nbm0: usize, nbm1: usize,
-    base_data:  *const u8, nbb0: usize,
+    mixes_data: *const u8,
+    nbm0: usize,
+    nbm1: usize,
+    base_data: *const u8,
+    nbb0: usize,
     scale_comb: f32,
-    dst_data:   *mut u8,  nbd0: usize, nbd1: usize, nbd2: usize,
+    dst_data: *mut u8,
+    nbd0: usize,
+    nbd1: usize,
+    nbd2: usize,
     n_tokens: i64,
-    eps: f32, n_iter: i32,
-    it0: i64, it1: i64,
+    eps: f32,
+    n_iter: i32,
+    it0: i64,
+    it1: i64,
 ) {
     let comb_offset: i64 = 2 * DSV4_HC as i64;
 
@@ -1441,11 +1771,14 @@ pub unsafe fn compute_forward_dsv4_hc_comb_f32(
             let mut max = f32::NEG_INFINITY;
             for idst in 0..DSV4_HC {
                 let idx = idst + DSV4_HC * isrc;
-                let xv = *(mixes_data.add((comb_offset as usize + idx) * nbm0 + it as usize * nbm1) as *const f32);
+                let xv = *(mixes_data.add((comb_offset as usize + idx) * nbm0 + it as usize * nbm1)
+                    as *const f32);
                 let bv = *(base_data.add((comb_offset as usize + idx) * nbb0) as *const f32);
                 let v = xv * scale_comb + bv;
                 comb[idx] = v;
-                if v > max { max = v; }
+                if v > max {
+                    max = v;
+                }
             }
 
             let mut sum = 0.0f32;
@@ -1472,7 +1805,8 @@ pub unsafe fn compute_forward_dsv4_hc_comb_f32(
         for isrc in 0..DSV4_HC {
             for idst in 0..DSV4_HC {
                 let idx = idst + DSV4_HC * isrc;
-                let dst_ptr = dst_data.add(idst * nbd0 + isrc * nbd1 + it as usize * nbd2) as *mut f32;
+                let dst_ptr =
+                    dst_data.add(idst * nbd0 + isrc * nbd1 + it as usize * nbd2) as *mut f32;
                 *dst_ptr = comb[idx];
             }
         }
@@ -1484,12 +1818,24 @@ pub unsafe fn compute_forward_dsv4_hc_comb_f32(
 
 /// Direct translation of `ggml_compute_forward_dsv4_hc_pre_f32` (ops.cpp line 11248).
 pub unsafe fn compute_forward_dsv4_hc_pre_f32(
-    x_data:       *const u8, nbx0: usize, nbx1: usize, nbx2: usize,
-    weights_data: *const u8, nbw0: usize, nbw1: usize, nbw2: usize,
-    dst_data:     *mut u8,   nbd0: usize, nbd1: usize,
-    n_embd: i64, hc: i64, n_tokens: i64,
-    scale: f32, gated: bool,
-    ir0: i64, ir1: i64,
+    x_data: *const u8,
+    nbx0: usize,
+    nbx1: usize,
+    nbx2: usize,
+    weights_data: *const u8,
+    nbw0: usize,
+    nbw1: usize,
+    nbw2: usize,
+    dst_data: *mut u8,
+    nbd0: usize,
+    nbd1: usize,
+    n_embd: i64,
+    hc: i64,
+    n_tokens: i64,
+    scale: f32,
+    gated: bool,
+    ir0: i64,
+    ir1: i64,
 ) {
     for ir in ir0..ir1 {
         let i0 = ir % n_embd;
@@ -1497,9 +1843,11 @@ pub unsafe fn compute_forward_dsv4_hc_pre_f32(
 
         let mut sum = 0.0f32;
         for ih in 0..hc as usize {
-            let xv = *(x_data.add(i0 as usize * nbx0 + ih * nbx1 + it as usize * nbx2) as *const f32);
+            let xv =
+                *(x_data.add(i0 as usize * nbx0 + ih * nbx1 + it as usize * nbx2) as *const f32);
             let wv = if gated {
-                let gv = *(weights_data.add(i0 as usize * nbw0 + ih * nbw1 + it as usize * nbw2) as *const f32);
+                let gv = *(weights_data.add(i0 as usize * nbw0 + ih * nbw1 + it as usize * nbw2)
+                    as *const f32);
                 1.0 / (1.0 + (-gv).exp())
             } else {
                 *(weights_data.add(ih * nbw0 + it as usize * nbw1) as *const f32)
@@ -1517,19 +1865,35 @@ pub unsafe fn compute_forward_dsv4_hc_pre_f32(
 /// Direct translation of `ggml_compute_forward_dsv4_hc_post_f32` (ops.cpp line 11328).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn compute_forward_dsv4_hc_post_f32(
-    x_data:       *const u8, nbx0: usize, nbx1: usize,
-    residual:     *const u8, nbr0: usize, nbr1: usize, nbr2: usize,
-    post_data:    *const u8, nbp0: usize, nbp1: usize,
-    comb_data:    *const u8, nbc0: usize, nbc1: usize, nbc2: usize,
+    x_data: *const u8,
+    nbx0: usize,
+    nbx1: usize,
+    residual: *const u8,
+    nbr0: usize,
+    nbr1: usize,
+    nbr2: usize,
+    post_data: *const u8,
+    nbp0: usize,
+    nbp1: usize,
+    comb_data: *const u8,
+    nbc0: usize,
+    nbc1: usize,
+    nbc2: usize,
     has_comb: bool,
-    dst_data:     *mut u8,   nbd0: usize, nbd1: usize, nbd2: usize,
-    n_embd: i64, hc: i64, n_tokens: i64,
-    ir0: i64, ir1: i64,
+    dst_data: *mut u8,
+    nbd0: usize,
+    nbd1: usize,
+    nbd2: usize,
+    n_embd: i64,
+    hc: i64,
+    n_tokens: i64,
+    ir0: i64,
+    ir1: i64,
 ) {
     for ir in ir0..ir1 {
-        let i0   = ir % n_embd;
+        let i0 = ir % n_embd;
         let idst = (ir / n_embd) % hc;
-        let it   = ir / (n_embd * hc);
+        let it = ir / (n_embd * hc);
 
         let xv = *(x_data.add(i0 as usize * nbx0 + it as usize * nbx1) as *const f32);
         let pv = *(post_data.add(idst as usize * nbp0 + it as usize * nbp1) as *const f32);
@@ -1537,15 +1901,19 @@ pub unsafe fn compute_forward_dsv4_hc_post_f32(
         let mut sum = xv * pv;
         if has_comb {
             for isrc in 0..hc as usize {
-                let rv = *(residual.add(i0 as usize * nbr0 + isrc * nbr1 + it as usize * nbr2) as *const f32);
-                let cv = *(comb_data.add(idst as usize * nbc0 + isrc * nbc1 + it as usize * nbc2) as *const f32);
+                let rv = *(residual.add(i0 as usize * nbr0 + isrc * nbr1 + it as usize * nbr2)
+                    as *const f32);
+                let cv = *(comb_data.add(idst as usize * nbc0 + isrc * nbc1 + it as usize * nbc2)
+                    as *const f32);
                 sum += rv * cv;
             }
         } else {
-            sum += *(residual.add(i0 as usize * nbr0 + idst as usize * nbr1 + it as usize * nbr2) as *const f32);
+            sum += *(residual.add(i0 as usize * nbr0 + idst as usize * nbr1 + it as usize * nbr2)
+                as *const f32);
         }
 
-        *(dst_data.add(i0 as usize * nbd0 + idst as usize * nbd1 + it as usize * nbd2) as *mut f32) = sum;
+        *(dst_data.add(i0 as usize * nbd0 + idst as usize * nbd1 + it as usize * nbd2)
+            as *mut f32) = sum;
         let _ = n_tokens;
     }
 }
@@ -1555,27 +1923,31 @@ pub unsafe fn compute_forward_dsv4_hc_post_f32(
 /// Direct translation of scalar path of `ggml_compute_forward_rwkv_wkv7_f32`.
 /// ops.cpp line 11422.
 pub unsafe fn compute_forward_rwkv_wkv7_f32(
-    r_data:          *const f32,
-    w_data:          *const f32,
-    k_data:          *const f32,
-    v_data:          *const f32,
-    a_data:          *const f32,
-    b_data:          *const f32,
-    state_in_data:   *const f32,
-    dst_data:        *mut f32,
-    state_out:       *mut f32,
-    t_cap: i64, c: i64, heads: i64, n_seqs: i64,
-    h_start: usize, h_end: usize,
+    r_data: *const f32,
+    w_data: *const f32,
+    k_data: *const f32,
+    v_data: *const f32,
+    a_data: *const f32,
+    b_data: *const f32,
+    state_in_data: *const f32,
+    dst_data: *mut f32,
+    state_out: *mut f32,
+    t_cap: i64,
+    c: i64,
+    heads: i64,
+    n_seqs: i64,
+    h_start: usize,
+    h_end: usize,
 ) {
-    let t_stride    = c as usize;
-    let h_stride    = (c / heads) as usize;
-    let head_size   = h_stride;
+    let t_stride = c as usize;
+    let h_stride = (c / heads) as usize;
+    let head_size = h_stride;
     let h_stride_2d = head_size * head_size;
 
     for t in 0..t_cap as usize {
         let t_offset = t * t_stride;
         let state_offset = head_size * c as usize * (t / (t_cap as usize / n_seqs as usize));
-        let state_cur  = state_out.add(state_offset);
+        let state_cur = state_out.add(state_offset);
         let state_prev: *const f32 = if t % (t_cap as usize / n_seqs as usize) != 0 {
             state_cur
         } else {
@@ -1583,12 +1955,12 @@ pub unsafe fn compute_forward_rwkv_wkv7_f32(
         };
 
         for h in h_start..h_end {
-            let h_offset    = h * h_stride;
-            let t_h_offset  = t_offset + h_offset;
+            let h_offset = h * h_stride;
+            let t_h_offset = t_offset + h_offset;
             let h_2d_offset = h * h_stride_2d;
 
             for i in 0..head_size {
-                let t_h_i_offset  = t_h_offset + i;
+                let t_h_i_offset = t_h_offset + i;
                 let h_2d_i_offset = h_2d_offset + i * h_stride;
 
                 let v_val = *v_data.add(t_h_i_offset);
@@ -1601,7 +1973,7 @@ pub unsafe fn compute_forward_rwkv_wkv7_f32(
 
                 let mut result = 0.0f32;
                 for j in 0..head_size {
-                    let t_h_j_offset    = t_h_offset + j;
+                    let t_h_j_offset = t_h_offset + j;
                     let h_2d_i_j_offset = h_2d_i_offset + j;
 
                     let r_val = *r_data.add(t_h_j_offset);
@@ -1624,14 +1996,18 @@ pub unsafe fn compute_forward_rwkv_wkv7_f32(
 
 /// Direct translation of `ggml_compute_forward_cross_entropy_loss_f32` (ops.cpp line 11696).
 pub unsafe fn compute_forward_cross_entropy_loss_f32(
-    src0: *const u8, nb1_src0: usize,
-    src1: *const u8, nb1_src1: usize,
-    nc: i64, nr: i64,
+    src0: *const u8,
+    nb1_src0: usize,
+    src1: *const u8,
+    nb1_src1: usize,
+    nc: i64,
+    nr: i64,
     // thread-local scratch: [nc] floats for softmax buffer
     st: *mut f32,
     // per-thread sum output
     sum_out: *mut f32,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let dr = (nr + nth as i64 - 1) / nth as i64;
     let ir0 = dr * ith as i64;
@@ -1647,7 +2023,11 @@ pub unsafe fn compute_forward_cross_entropy_loss_f32(
         let st_sl = std::slice::from_raw_parts_mut(st, nc as usize);
 
         let mut max = f32::NEG_INFINITY;
-        for v in s0_sl { if *v > max { max = *v; } }
+        for v in s0_sl {
+            if *v > max {
+                max = *v;
+            }
+        }
 
         // log-softmax
         let mut sum_softmax = 0.0f64;
@@ -1672,12 +2052,17 @@ pub unsafe fn compute_forward_cross_entropy_loss_f32(
 
 /// Direct translation of `ggml_compute_forward_cross_entropy_loss_back_f32` (ops.cpp line 11792).
 pub unsafe fn compute_forward_cross_entropy_loss_back_f32(
-    src0f: *const u8, nb1_src0f: usize,
-    src1f: *const u8, nb1_src1f: usize,
-    grad_scalar: f32,  // ((f32*)grad->data)[0]
-    nc: i64, nr: i64,
-    dst: *mut u8, nb1_dst: usize,
-    ith: usize, nth: usize,
+    src0f: *const u8,
+    nb1_src0f: usize,
+    src1f: *const u8,
+    nb1_src1f: usize,
+    grad_scalar: f32, // ((f32*)grad->data)[0]
+    nc: i64,
+    nr: i64,
+    dst: *mut u8,
+    nb1_dst: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let dr = (nr + nth as i64 - 1) / nth as i64;
     let ir0 = dr * ith as i64;
@@ -1686,8 +2071,8 @@ pub unsafe fn compute_forward_cross_entropy_loss_back_f32(
 
     for i1 in ir0..ir1 {
         let ds0 = dst.add(i1 as usize * nb1_dst) as *mut f32;
-        let s0  = src0f.add(i1 as usize * nb1_src0f) as *const f32;
-        let s1  = src1f.add(i1 as usize * nb1_src1f) as *const f32;
+        let s0 = src0f.add(i1 as usize * nb1_src0f) as *const f32;
+        let s1 = src1f.add(i1 as usize * nb1_src1f) as *const f32;
 
         let s0_sl = std::slice::from_raw_parts(s0, nc as usize);
         let s1_sl = std::slice::from_raw_parts(s1, nc as usize);
@@ -1695,10 +2080,16 @@ pub unsafe fn compute_forward_cross_entropy_loss_back_f32(
 
         // softmax
         let mut max = f32::NEG_INFINITY;
-        for v in s0_sl { if *v > max { max = *v; } }
+        for v in s0_sl {
+            if *v > max {
+                max = *v;
+            }
+        }
         let sum = vec_soft_max_f32(nc as usize, ds0_sl, s0_sl, max);
         let inv_sum = 1.0 / sum;
-        for v in ds0_sl.iter_mut() { *v *= inv_sum; }
+        for v in ds0_sl.iter_mut() {
+            *v *= inv_sum;
+        }
 
         // grad = (softmax - s1) * d_by_nr
         for i in 0..nc as usize {
@@ -1713,15 +2104,25 @@ pub unsafe fn compute_forward_cross_entropy_loss_back_f32(
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn compute_forward_opt_step_adamw_f32(
     src0: *const u8,
-    nb00: usize, nb01: usize, nb02: usize, nb03: usize,
-    ne00: i64, ne01: i64, ne02: i64,
-    src0_grad:   *const u8,
+    nb00: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
+    src0_grad: *const u8,
     src0_grad_m: *mut u8,
     src0_grad_v: *mut u8,
-    alpha: f32, beta1: f32, beta2: f32, eps: f32,
-    beta1h: f32, beta2h: f32,
-    keep: f32,  // 1 - alpha * wd
-    ir0: usize, ir1: usize,
+    alpha: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    beta1h: f32,
+    beta2h: f32,
+    keep: f32, // 1 - alpha * wd
+    ir0: usize,
+    ir1: usize,
 ) {
     for ir in ir0..ir1 {
         let i03 = ir / (ne02 as usize * ne01 as usize);
@@ -1752,12 +2153,18 @@ pub unsafe fn compute_forward_opt_step_adamw_f32(
 
 /// Direct translation of `ggml_compute_forward_opt_step_sgd_f32` (ops.cpp line 11958).
 pub unsafe fn compute_forward_opt_step_sgd_f32(
-    src0:      *const u8,
+    src0: *const u8,
     src0_grad: *const u8,
-    nb01: usize, nb02: usize, nb03: usize,
-    ne00: i64, ne01: i64, ne02: i64,
-    alpha: f32, keep: f32,   // keep = 1 - alpha * wd
-    ir0: usize, ir1: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
+    ne00: i64,
+    ne01: i64,
+    ne02: i64,
+    alpha: f32,
+    keep: f32, // keep = 1 - alpha * wd
+    ir0: usize,
+    ir1: usize,
 ) {
     for ir in ir0..ir1 {
         let i03 = ir / (ne02 as usize * ne01 as usize);
@@ -1779,10 +2186,20 @@ pub unsafe fn compute_forward_opt_step_sgd_f32(
 
 /// Direct translation of `ggml_compute_forward_fwht_impl` for F32 src (ops.cpp line 12026).
 pub unsafe fn compute_forward_fwht_f32(
-    src1: *const u8, nb11: usize, nb12: usize, nb13: usize,
-    dst:  *mut u8,   nb1:  usize, nb2:  usize, nb3:  usize,
-    ne10: i64, ne11: i64, ne12: i64, ne13: i64,
-    start_row: i64, end_row: i64,
+    src1: *const u8,
+    nb11: usize,
+    nb12: usize,
+    nb13: usize,
+    dst: *mut u8,
+    nb1: usize,
+    nb2: usize,
+    nb3: usize,
+    ne10: i64,
+    ne11: i64,
+    ne12: i64,
+    ne13: i64,
+    start_row: i64,
+    end_row: i64,
 ) {
     let n = ne10 as usize;
     let scale = 1.0f32 / (n as f32).sqrt();
@@ -1792,11 +2209,15 @@ pub unsafe fn compute_forward_fwht_f32(
         let i12 = (r - i13 * ne11 * ne12) / ne11;
         let i11 = r - i13 * ne11 * ne12 - i12 * ne11;
 
-        let src_row = src1.add(i11 as usize * nb11 + i12 as usize * nb12 + i13 as usize * nb13) as *const f32;
-        let dst_row = dst.add(i11 as usize * nb1 + i12 as usize * nb2 + i13 as usize * nb3) as *mut f32;
-        let dst_sl  = std::slice::from_raw_parts_mut(dst_row, n);
+        let src_row =
+            src1.add(i11 as usize * nb11 + i12 as usize * nb12 + i13 as usize * nb13) as *const f32;
+        let dst_row =
+            dst.add(i11 as usize * nb1 + i12 as usize * nb2 + i13 as usize * nb3) as *mut f32;
+        let dst_sl = std::slice::from_raw_parts_mut(dst_row, n);
 
-        for j in 0..n { dst_sl[j] = *src_row.add(j) * scale; }
+        for j in 0..n {
+            dst_sl[j] = *src_row.add(j) * scale;
+        }
 
         let mut len = 1;
         while len < n {
@@ -1805,7 +2226,7 @@ pub unsafe fn compute_forward_fwht_f32(
                 for j in 0..len {
                     let u = dst_sl[i + j];
                     let v = dst_sl[i + len + j];
-                    dst_sl[i + j]       = u + v;
+                    dst_sl[i + j] = u + v;
                     dst_sl[i + len + j] = u - v;
                 }
                 i += 2 * len;
@@ -1817,10 +2238,20 @@ pub unsafe fn compute_forward_fwht_f32(
 
 /// Direct translation of `ggml_compute_forward_fwht_impl` for F16 src (ops.cpp line 12026).
 pub unsafe fn compute_forward_fwht_f16(
-    src1: *const u8, nb11: usize, nb12: usize, nb13: usize,
-    dst:  *mut u8,   nb1:  usize, nb2:  usize, nb3:  usize,
-    ne10: i64, ne11: i64, ne12: i64, ne13: i64,
-    start_row: i64, end_row: i64,
+    src1: *const u8,
+    nb11: usize,
+    nb12: usize,
+    nb13: usize,
+    dst: *mut u8,
+    nb1: usize,
+    nb2: usize,
+    nb3: usize,
+    ne10: i64,
+    ne11: i64,
+    ne12: i64,
+    ne13: i64,
+    start_row: i64,
+    end_row: i64,
 ) {
     let n = ne10 as usize;
     let scale = 1.0f32 / (n as f32).sqrt();
@@ -1830,11 +2261,15 @@ pub unsafe fn compute_forward_fwht_f16(
         let i12 = (r - i13 * ne11 * ne12) / ne11;
         let i11 = r - i13 * ne11 * ne12 - i12 * ne11;
 
-        let src_row = src1.add(i11 as usize * nb11 + i12 as usize * nb12 + i13 as usize * nb13) as *const f16;
-        let dst_row = dst.add(i11 as usize * nb1 + i12 as usize * nb2 + i13 as usize * nb3) as *mut f32;
-        let dst_sl  = std::slice::from_raw_parts_mut(dst_row, n);
+        let src_row =
+            src1.add(i11 as usize * nb11 + i12 as usize * nb12 + i13 as usize * nb13) as *const f16;
+        let dst_row =
+            dst.add(i11 as usize * nb1 + i12 as usize * nb2 + i13 as usize * nb3) as *mut f32;
+        let dst_sl = std::slice::from_raw_parts_mut(dst_row, n);
 
-        for j in 0..n { dst_sl[j] = src_row.add(j).read().to_f32() * scale; }
+        for j in 0..n {
+            dst_sl[j] = src_row.add(j).read().to_f32() * scale;
+        }
 
         let mut len = 1;
         while len < n {
@@ -1843,7 +2278,7 @@ pub unsafe fn compute_forward_fwht_f16(
                 for j in 0..len {
                     let u = dst_sl[i + j];
                     let v = dst_sl[i + len + j];
-                    dst_sl[i + j]       = u + v;
+                    dst_sl[i + j] = u + v;
                     dst_sl[i + len + j] = u - v;
                 }
                 i += 2 * len;
@@ -1859,26 +2294,43 @@ pub unsafe fn compute_forward_fwht_f16(
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn compute_forward_lightning_indexer(
     // q: {n_embd, n_head, n_tokens, n_stream}
-    q_data: *const u8, nbq1: usize, nbq2: usize, nbq3: usize,
+    q_data: *const u8,
+    nbq1: usize,
+    nbq2: usize,
+    nbq3: usize,
     // k: {n_embd, ?, n_kv, n_stream}
-    k_data: *const u8, nbk2: usize, nbk3: usize,
+    k_data: *const u8,
+    nbk2: usize,
+    nbk3: usize,
     // w: {n_head, n_tokens, 1, n_stream}
-    w_data: *const u8, nbw1: usize, nbw3: usize,
+    w_data: *const u8,
+    nbw1: usize,
+    nbw3: usize,
     // m: {n_kv, n_tokens, 1, n_stream%n_stream_m}
-    m_data: *const u8, nbm1: usize, nbm3: usize,
+    m_data: *const u8,
+    nbm1: usize,
+    nbm3: usize,
     nem3: i64,
     // dst: {n_kv, n_tokens, 1, n_stream}
-    dst_data: *mut u8, nb1: usize, nb3: usize,
-    n_embd: i32, n_head: i32, n_tokens: i32, n_stream: i32, n_kv: i32,
+    dst_data: *mut u8,
+    nb1: usize,
+    nb3: usize,
+    n_embd: i32,
+    n_head: i32,
+    n_tokens: i32,
+    n_stream: i32,
+    n_kv: i32,
     // k_to_float: None = k is already F32
     k_is_f32: bool,
-    k_row_f32: *mut f32,  // scratch buffer per thread: n_embd floats
-    ir0: i32, ir1: i32,   // n_kv range for this thread
+    k_row_f32: *mut f32, // scratch buffer per thread: n_embd floats
+    ir0: i32,
+    ir1: i32, // n_kv range for this thread
 ) {
     for s in 0..n_stream {
         for t in 0..n_tokens {
-            let w_row  = w_data.add((t as usize) * nbw1 + (s as usize) * nbw3) as *const f32;
-            let m_row  = m_data.add((t as usize) * nbm1 + (s as usize % nem3 as usize) * nbm3) as *const f16;
+            let w_row = w_data.add((t as usize) * nbw1 + (s as usize) * nbw3) as *const f32;
+            let m_row =
+                m_data.add((t as usize) * nbm1 + (s as usize % nem3 as usize) * nbm3) as *const f16;
             let dst_row = dst_data.add((t as usize) * nb1 + (s as usize) * nb3) as *mut f32;
 
             for ik in ir0..ir1 {
@@ -1897,10 +2349,11 @@ pub unsafe fn compute_forward_lightning_indexer(
 
                 let mut score = 0.0f32;
                 for h in 0..n_head as usize {
-                    let q_row = q_data.add(h * nbq1 + (t as usize) * nbq2 + (s as usize) * nbq3) as *const f32;
-                    let q_sl  = std::slice::from_raw_parts(q_row, n_embd as usize);
-                    let qk    = vec_dot_f32(n_embd as usize, q_sl, k_sl);
-                    score    += qk.max(0.0) * *w_row.add(h);
+                    let q_row = q_data.add(h * nbq1 + (t as usize) * nbq2 + (s as usize) * nbq3)
+                        as *const f32;
+                    let q_sl = std::slice::from_raw_parts(q_row, n_embd as usize);
+                    let qk = vec_dot_f32(n_embd as usize, q_sl, k_sl);
+                    score += qk.max(0.0) * *w_row.add(h);
                 }
                 *dst_row.add(ik as usize) = score + (*m_row.add(ik as usize)).to_f32();
             }

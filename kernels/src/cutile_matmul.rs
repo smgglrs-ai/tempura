@@ -178,7 +178,8 @@ impl CutileMatMul {
     /// Initialize with a specific CUDA device ordinal.
     pub fn with_device(ordinal: usize) -> Result<Self> {
         enable_jit_disk_cache_once();
-        let device = Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+        let device =
+            Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
         let stream = device
             .primary_context()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -221,7 +222,6 @@ fn enable_jit_disk_cache_once() {
         }
     });
 }
-
 
 /// Round up to the next power-of-2 >= x. Required: cuTile JIT on sm_120
 /// rejects non-power-of-2 K const generics in MMA-accumulation loops.
@@ -1002,7 +1002,11 @@ impl CutileMatMul {
         // 512 (the original debug_assert checked 512 and fired on the
         // 128-divisible shapes the fallback exists for -- found by the
         // mla-fast2 tiny-config decode path, k_pad=256).
-        let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128usize };
+        let bk = if k_pad.is_multiple_of(512) {
+            512usize
+        } else {
+            128usize
+        };
         debug_assert!(
             k_pad.is_multiple_of(bk),
             "k_pad={k_pad} must be divisible by bk={bk}"
@@ -1018,7 +1022,11 @@ impl CutileMatMul {
 
         // BK=512 when the shape allows (1475 GB/s vs 709 at 128); fall back
         // to 128 for small-k shapes so the divisibility assert never fires.
-        let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128 };
+        let bk = if k_pad.is_multiple_of(512) {
+            512usize
+        } else {
+            128
+        };
         let generics = vec![bk.to_string(), k_pad.to_string()];
 
         let (z, _a, _b) = kernels::cutile_gemv_coalesced(z, Arc::clone(a), Arc::clone(b))
@@ -1052,7 +1060,11 @@ impl CutileMatMul {
     ) -> Result<Arc<Tensor<f32>>> {
         // See forward_gemv_coalesced_d2d: the kernel's BK falls back to
         // 128 for k_pad not divisible by 512.
-        let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128usize };
+        let bk = if k_pad.is_multiple_of(512) {
+            512usize
+        } else {
+            128usize
+        };
         debug_assert!(
             k_pad.is_multiple_of(bk),
             "k_pad={k_pad} must be divisible by bk={bk}"
@@ -1066,7 +1078,11 @@ impl CutileMatMul {
             .partition([1]);
 
         // BK=512 when the shape allows; fall back to 128 for small-k shapes.
-        let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128 };
+        let bk = if k_pad.is_multiple_of(512) {
+            512usize
+        } else {
+            128
+        };
         let generics = vec![bk.to_string(), k_pad.to_string()];
 
         // Use async_on (not sync_on) so this call is CUDA graph capture-compatible.
@@ -1144,7 +1160,11 @@ impl CutileMatMul {
                 // generic fallback (a distinct site per exotic shape is
                 // not worth the arms; a capture over these thrashes and
                 // fails -- the engine's graph eligibility excludes them)
-                let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128usize };
+                let bk = if k_pad.is_multiple_of(512) {
+                    512usize
+                } else {
+                    128usize
+                };
                 unsafe {
                     kernels::cutile_gemv_coalesced(z, Arc::clone(a), Arc::clone(b))
                         .generics(vec![bk.to_string(), k_pad.to_string()])
@@ -1206,7 +1226,11 @@ impl CutileMatMul {
             .partition([1]);
 
         // BK=512 when the shape allows; fall back to 128 for small-k shapes.
-        let bk = if k_pad.is_multiple_of(512) { 512usize } else { 128 };
+        let bk = if k_pad.is_multiple_of(512) {
+            512usize
+        } else {
+            128
+        };
         let generics = vec![bk.to_string(), k_pad.to_string()];
 
         let (z, _a, _b) = unsafe {

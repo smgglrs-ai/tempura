@@ -41,7 +41,7 @@
 use crate::e4m3::f32_to_e4m3_bits;
 use crate::quantized::{f16_to_f32, q4k_dequant_block, CpuMatMulQ4KOpt};
 use crate::{
-    KernelError, MatMulQ, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, Result,
+    KernelError, MatMulQ, Result, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -124,16 +124,16 @@ pub const FP8_SIM_WSCALE: u16 = 4; // per-tensor scale on the weight side
 pub const FP8_SIM_AROWSCALE: u16 = 8; // per-row scale on the activation side
 pub const FP8_SIM_FTZ: u16 = 16; // KV-style subnormal flush instead of hw semantics
 pub const FP8_SIM_NOOP: u16 = 32; // activate the Sim dispatch WITHOUT any quantization
-// (path-switch control: measures the generic-route vs x8-route divergence)
+                                  // (path-switch control: measures the generic-route vs x8-route divergence)
 pub const FP8_SIM_Q8ACT: u16 = 64; // Q8_1 activations + f32 scale chain (the exact-GPU
-// prefill class; control for the mmq simulation)
+                                   // prefill class; control for the mmq simulation)
 pub const FP8_SIM_MMQF16: u16 = 128; // + llama.cpp-mmq f16 scale class: (d*sc)/(dmin*mv)
-// weight products and the per-group activation f32 sum rounded through f16
+                                     // weight products and the per-group activation f32 sum rounded through f16
 pub const FP8_SIM_WROWSCALE: u16 = 0x100; // per-output-channel (per weight row) scale on
-// the weight side -- the vLLM weight_scale_inv granularity many FP8 checkpoints ship
+                                          // the weight side -- the vLLM weight_scale_inv granularity many FP8 checkpoints ship
 pub const FP8_SIM_AQ8RT: u16 = 0x200; // Q8_1 activation round-trip (quant-dequant per
-// 32-group) with the f32 GEMM -- pairs with e4m3 weights for the
-// "e4m3-weights x Q8-activations" class (2026-12-05 verdict round)
+                                      // 32-group) with the f32 GEMM -- pairs with e4m3 weights for the
+                                      // "e4m3-weights x Q8-activations" class (2026-12-05 verdict round)
 
 static FP8_SIM_MODE: AtomicU16 = AtomicU16::new(u16::MAX); // MAX = not yet parsed
 
@@ -541,11 +541,9 @@ fn q6k_block_ints(block: &[u8]) -> ([i32; Q6K_BLOCK_SIZE], [u8; Q6K_BLOCK_SIZE])
         for l in 0..32usize {
             let is = l / 16;
             let q1 = ((ql[ql_off + l] & 0xF) | ((qh[qh_off + l] & 3) << 4)) as i32 - 32;
-            let q2 = ((ql[ql_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i32
-                - 32;
+            let q2 = ((ql[ql_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i32 - 32;
             let q3 = ((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i32 - 32;
-            let q4 = ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i32
-                - 32;
+            let q4 = ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i32 - 32;
             vals[y_off + l] = q1;
             vals[y_off + l + 32] = q2;
             vals[y_off + l + 64] = q3;
@@ -730,15 +728,7 @@ impl MatMulQ for Fp8SimMatMulQ {
         n: usize,
         k: usize,
     ) -> Result<()> {
-        CpuMatMulQ4KOpt.forward_i2s_preq(
-            preq_q8,
-            preq_scale,
-            preq_sum,
-            b_quantized,
-            output,
-            n,
-            k,
-        )
+        CpuMatMulQ4KOpt.forward_i2s_preq(preq_q8, preq_scale, preq_sum, b_quantized, output, n, k)
     }
 
     fn forward_i2s_lut(
@@ -793,8 +783,12 @@ impl MatMulQ for MatMulQDispatch {
         k: usize,
     ) -> Result<()> {
         match self {
-            MatMulQDispatch::Real(kk) => kk.forward_b_transposed_q4k(a, b_quantized, output, m, n, k),
-            MatMulQDispatch::Sim(kk) => kk.forward_b_transposed_q4k(a, b_quantized, output, m, n, k),
+            MatMulQDispatch::Real(kk) => {
+                kk.forward_b_transposed_q4k(a, b_quantized, output, m, n, k)
+            }
+            MatMulQDispatch::Sim(kk) => {
+                kk.forward_b_transposed_q4k(a, b_quantized, output, m, n, k)
+            }
         }
     }
 
@@ -808,8 +802,12 @@ impl MatMulQ for MatMulQDispatch {
         k: usize,
     ) -> Result<()> {
         match self {
-            MatMulQDispatch::Real(kk) => kk.forward_b_transposed_q6k(a, b_quantized, output, m, n, k),
-            MatMulQDispatch::Sim(kk) => kk.forward_b_transposed_q6k(a, b_quantized, output, m, n, k),
+            MatMulQDispatch::Real(kk) => {
+                kk.forward_b_transposed_q6k(a, b_quantized, output, m, n, k)
+            }
+            MatMulQDispatch::Sim(kk) => {
+                kk.forward_b_transposed_q6k(a, b_quantized, output, m, n, k)
+            }
         }
     }
 
@@ -823,8 +821,12 @@ impl MatMulQ for MatMulQDispatch {
         k: usize,
     ) -> Result<()> {
         match self {
-            MatMulQDispatch::Real(kk) => kk.forward_b_transposed_tq2(a, b_quantized, output, m, n, k),
-            MatMulQDispatch::Sim(kk) => kk.forward_b_transposed_tq2(a, b_quantized, output, m, n, k),
+            MatMulQDispatch::Real(kk) => {
+                kk.forward_b_transposed_tq2(a, b_quantized, output, m, n, k)
+            }
+            MatMulQDispatch::Sim(kk) => {
+                kk.forward_b_transposed_tq2(a, b_quantized, output, m, n, k)
+            }
         }
     }
 
@@ -838,8 +840,12 @@ impl MatMulQ for MatMulQDispatch {
         k: usize,
     ) -> Result<()> {
         match self {
-            MatMulQDispatch::Real(kk) => kk.forward_b_transposed_i2s(a, b_quantized, output, m, n, k),
-            MatMulQDispatch::Sim(kk) => kk.forward_b_transposed_i2s(a, b_quantized, output, m, n, k),
+            MatMulQDispatch::Real(kk) => {
+                kk.forward_b_transposed_i2s(a, b_quantized, output, m, n, k)
+            }
+            MatMulQDispatch::Sim(kk) => {
+                kk.forward_b_transposed_i2s(a, b_quantized, output, m, n, k)
+            }
         }
     }
 
@@ -1029,12 +1035,8 @@ mod tests {
         for blk in b.chunks_mut(Q4K_BLOCK_BYTES) {
             // realistic magnitudes: d=0.01, dmin=0.001 (weights land in
             // roughly +-0.5 like real Llama Q4K tensors)
-            blk[0..2].copy_from_slice(
-                &crate::ggml::helpers::f32_to_f16(0.01).to_le_bytes(),
-            );
-            blk[2..4].copy_from_slice(
-                &crate::ggml::helpers::f32_to_f16(0.001).to_le_bytes(),
-            );
+            blk[0..2].copy_from_slice(&crate::ggml::helpers::f32_to_f16(0.01).to_le_bytes());
+            blk[2..4].copy_from_slice(&crate::ggml::helpers::f32_to_f16(0.001).to_le_bytes());
             for byte in blk[4..].iter_mut() {
                 x = x.wrapping_mul(1664525).wrapping_add(1013904223);
                 *byte = (x >> 24) as u8;
@@ -1112,12 +1114,8 @@ mod tests {
         let mut b = vec![0u8; n * bpr * Q4K_BLOCK_BYTES];
         let mut x = 0xdeadbeefu32;
         for blk in b.chunks_mut(Q4K_BLOCK_BYTES) {
-            blk[0..2].copy_from_slice(
-                &crate::ggml::helpers::f32_to_f16(0.01).to_le_bytes(),
-            );
-            blk[2..4].copy_from_slice(
-                &crate::ggml::helpers::f32_to_f16(0.001).to_le_bytes(),
-            );
+            blk[0..2].copy_from_slice(&crate::ggml::helpers::f32_to_f16(0.01).to_le_bytes());
+            blk[2..4].copy_from_slice(&crate::ggml::helpers::f32_to_f16(0.001).to_le_bytes());
             for byte in blk[4..].iter_mut() {
                 x = x.wrapping_mul(1664525).wrapping_add(1013904223);
                 *byte = (x >> 24) as u8;
@@ -1134,7 +1132,10 @@ mod tests {
             .forward_b_transposed_q4k(&a, &b, &mut ref_out, m, n, k)
             .unwrap();
 
-        for (label, mode) in [("q8act", FP8_SIM_Q8ACT), ("mmq", FP8_SIM_Q8ACT | FP8_SIM_MMQF16)] {
+        for (label, mode) in [
+            ("q8act", FP8_SIM_Q8ACT),
+            ("mmq", FP8_SIM_Q8ACT | FP8_SIM_MMQF16),
+        ] {
             let saved = fp8_sim_mode();
             fp8_sim_set_mode(mode);
             let mut sim_out = vec![0.0f32; m * n];
@@ -1260,4 +1261,3 @@ mod tests {
         assert!(worst <= 0.0625 + 1e-6, "worst rel err {worst}");
     }
 }
-

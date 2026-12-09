@@ -4,12 +4,18 @@
 //! ranks agree on the collective's shape, and broadcasts every entry. Ranks
 //! then load only their successor's and predecessor's metadata.
 //!
-//! Wire format: all integers little-endian, md length-prefixed.
+//! Wire format: all integers little-endian, md length-prefixed. Each rank
+//! carries TWO mds (round 27): `md` is the link-SUCCESSOR agent's md (the
+//! agent pinned toward the successor — the one whose registered buffers
+//! the PREDECESSOR writes), `md_p` the link-PREDECESSOR agent's md (the
+//! agent the rank uses to write its predecessor). Single-agent wires
+//! (loopback, same-device pins) send the same bytes twice.
 //! Client -> coord: [rank u32][world u32][elems u64][seg_elems u32]
-//!                  [slots u32][md_len u32][md][data_addr u64]
-//!                  [stage_addr u64][ack_addr u64]
+//!                  [slots u32][md_len u32][md][md_p_len u32][md_p]
+//!                  [data_addr u64][stage_addr u64][ack_addr u64]
 //! Coord -> client: [count u32] then count * ([rank u32][md_len u32][md]
-//!                  [data_addr u64][stage_addr u64][ack_addr u64])
+//!                  [md_p_len u32][md_p][data_addr u64][stage_addr u64]
+//!                  [ack_addr u64])
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,7 +27,11 @@ pub struct RankEntry {
     pub elems: u64,
     pub seg_elems: u32,
     pub slots: u32,
+    /// Link-successor agent's md (what my predecessor loads to write me).
     pub md: Vec<u8>,
+    /// Link-predecessor agent's md (what my successor loads to write me;
+    /// equal to `md` on single-agent wires).
+    pub md_p: Vec<u8>,
     pub data_addr: u64,
     pub stage_addr: u64,
     pub ack_addr: u64,
@@ -63,6 +73,8 @@ fn encode_client(e: &RankEntry) -> Vec<u8> {
     put_u32(&mut b, e.slots);
     put_u32(&mut b, e.md.len() as u32);
     b.extend_from_slice(&e.md);
+    put_u32(&mut b, e.md_p.len() as u32);
+    b.extend_from_slice(&e.md_p);
     put_u64(&mut b, e.data_addr);
     put_u64(&mut b, e.stage_addr);
     put_u64(&mut b, e.ack_addr);
@@ -79,6 +91,9 @@ fn decode_client(buf: &[u8]) -> RankEntry {
     let md_len = get_u32(buf, &mut o) as usize;
     let md = buf[o..o + md_len].to_vec();
     o += md_len;
+    let md_p_len = get_u32(buf, &mut o) as usize;
+    let md_p = buf[o..o + md_p_len].to_vec();
+    o += md_p_len;
     let data_addr = get_u64(buf, &mut o);
     let stage_addr = get_u64(buf, &mut o);
     let ack_addr = get_u64(buf, &mut o);
@@ -89,6 +104,7 @@ fn decode_client(buf: &[u8]) -> RankEntry {
         seg_elems,
         slots,
         md,
+        md_p,
         data_addr,
         stage_addr,
         ack_addr,
@@ -165,6 +181,8 @@ pub fn coordinator_on(n: usize, listener: TcpListener) -> std::io::Result<()> {
         put_u32(&mut broadcast, e.rank);
         put_u32(&mut broadcast, e.md.len() as u32);
         broadcast.extend_from_slice(&e.md);
+        put_u32(&mut broadcast, e.md_p.len() as u32);
+        broadcast.extend_from_slice(&e.md_p);
         put_u64(&mut broadcast, e.data_addr);
         put_u64(&mut broadcast, e.stage_addr);
         put_u64(&mut broadcast, e.ack_addr);
@@ -190,13 +208,16 @@ pub fn client(coord: &str, mine: &RankEntry) -> std::io::Result<Vec<RankEntry>> 
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         // Matches the coordinator's broadcast: [rank u32][md_len u32][md]
-        // [data_addr u64][stage_addr u64][ack_addr u64] — no per-entry
-        // length prefix.
+        // [md_p_len u32][md_p][data_addr u64][stage_addr u64][ack_addr u64]
+        // — no per-entry length prefix.
         let head = read_exact_or(&mut stream, 8)?;
         let mut o = 0;
         let rank = get_u32(&head, &mut o);
         let md_len = get_u32(&head, &mut o) as usize;
         let md = read_exact_or(&mut stream, md_len)?;
+        let head2 = read_exact_or(&mut stream, 4)?;
+        let md_p_len = u32::from_le_bytes(head2.try_into().unwrap()) as usize;
+        let md_p = read_exact_or(&mut stream, md_p_len)?;
         let addrs = read_exact_or(&mut stream, 24)?;
         let mut o = 0;
         let data_addr = get_u64(&addrs, &mut o);
@@ -209,6 +230,7 @@ pub fn client(coord: &str, mine: &RankEntry) -> std::io::Result<Vec<RankEntry>> 
             seg_elems: mine.seg_elems,
             slots: mine.slots,
             md,
+            md_p,
             data_addr,
             stage_addr,
             ack_addr,

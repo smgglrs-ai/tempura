@@ -35,10 +35,9 @@
 /// scale, u32[1..5] = the 16 raw on-disk qs bytes as 4 little-endian u32
 /// words (16 2-bit codes each; element e of the block is bit-pair e%16 of
 /// word e/16). value = (code - 1) * scale.
-
 use crate::{KernelError, Result};
-use cuda_core::{launch_kernel, Stream};
 use cuda_core::sys::{CUfunction, CUmodule};
+use cuda_core::{launch_kernel, Stream};
 use cutile::{api, prelude::DeviceOp, tensor::Tensor};
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
@@ -66,15 +65,15 @@ const BLOCK_DIM: u32 = WARPS_PER_BLOCK * 32; // 128
 ///
 /// Falls back to `None` when the `oxide-gemv` feature is absent.
 pub struct OxideQ2Gemv {
-    cu_module:       CUmodule,
-    cu_function:     CUfunction,
+    cu_module: CUmodule,
+    cu_function: CUfunction,
     /// `q2_0_gemv_rows` (the prefill M-row variant); None when the loaded
     /// PTX predates the entry (stale PTX in the build dir).
     cu_function_rows: Option<CUfunction>,
     /// Largest dynamic-smem request opted in via cuFuncSetAttribute so far
     /// (the attribute is sticky per function; avoid redundant syscalls).
     smem_optin: std::cell::Cell<u32>,
-    stream:          Arc<Stream>,
+    stream: Arc<Stream>,
 }
 
 // SAFETY: CUDA module/function handles are thread-safe for launching
@@ -304,15 +303,15 @@ impl OxideQ2Gemv {
         let x_stride_u32 = x_stride as u32;
 
         let mut params: [*mut c_void; 10] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
-            &m_u32        as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
             &x_stride_u32 as *const _ as *mut c_void,
         ];
 
@@ -389,13 +388,13 @@ impl OxideQ2Gemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
@@ -418,7 +417,9 @@ impl OxideQ2Gemv {
                 &mut params,
             )
         }
-        .map_err(|e| KernelError::InvalidConfig(format!("oxide q2_0_gemv_decode (kv stream): {e}")))?;
+        .map_err(|e| {
+            KernelError::InvalidConfig(format!("oxide q2_0_gemv_decode (kv stream): {e}"))
+        })?;
         Ok(())
     }
 
@@ -446,13 +447,13 @@ impl OxideQ2Gemv {
         // cuLaunchKernel takes &mut [*mut c_void] where each element points to
         // the actual argument value. The driver reads the values before returning.
         let mut params: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 

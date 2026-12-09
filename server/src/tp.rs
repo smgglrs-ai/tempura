@@ -240,10 +240,12 @@ pub fn build_cluster(
 
     // Wire sizing: the largest single collective is the embedding
     // allgather at a full prefill chunk (world * chunk * hidden) or the
-    // lm_head gather (world * vocab_loc == vocab). Layer allreduces
-    // (chunk * hidden) and the argmax collective (2 * world) sit below.
-    let max_elems = world as usize
-        * (tp_prefill_chunk() * config.hidden_size).max(config.vocab_size);
+    // lm_head gather (world * vocab_loc == the PADDED vocab, round 27).
+    // Layer allreduces (chunk * hidden) and the argmax collective
+    // (2 * world) sit below.
+    let worldu = world as usize;
+    let vocab_padded = worldu * config.vocab_size.div_ceil(worldu);
+    let max_elems = worldu * (tp_prefill_chunk() * config.hidden_size).max(vocab_padded);
     let ring_cfg = tp_ring::schedule::RingConfig {
         rank,
         world,

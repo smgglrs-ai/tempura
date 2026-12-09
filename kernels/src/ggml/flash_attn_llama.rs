@@ -23,12 +23,16 @@ const KV_TILE_SZ: usize = 64;
 
 #[inline(always)]
 fn vec_scale_f32(v: &mut [f32], s: f32) {
-    for x in v { *x *= s; }
+    for x in v {
+        *x *= s;
+    }
 }
 
 #[inline(always)]
 fn vec_mad_f32(acc: &mut [f32], src: &[f32], vs: f32) {
-    for (a, &b) in acc.iter_mut().zip(src) { *a += b * vs; }
+    for (a, &b) in acc.iter_mut().zip(src) {
+        *a += b * vs;
+    }
 }
 
 /// Scalar GEMM: C[mxn] += A[mxk] x B[kxn]
@@ -127,7 +131,11 @@ pub fn flash_attn_ext_f16_one_chunk(
     let rv2 = neq2 / (neq2 / nek2).max(1); // nev2 == nek2 assumed
     let rv3 = neq3 / nek3;
 
-    let effective_scale = if logit_softcap != 0.0 { scale / logit_softcap } else { scale };
+    let effective_scale = if logit_softcap != 0.0 {
+        scale / logit_softcap
+    } else {
+        scale
+    };
 
     // Scratch buffers (C: from wdata; here: stack/heap per call)
     let mut vkq32 = vec![0.0f32; dv];
@@ -274,14 +282,18 @@ pub fn flash_attn_ext_tiled(
     let rv2 = rk2;
     let rv3 = rk3;
 
-    let effective_scale = if logit_softcap != 0.0 { scale / logit_softcap } else { scale };
+    let effective_scale = if logit_softcap != 0.0 {
+        scale / logit_softcap
+    } else {
+        scale
+    };
 
     // Scratch buffers (C: from params->wdata)
     let mut q_tile = vec![0.0f32; Q_TILE_SZ * dk];
-    let mut kq    = vec![0.0f32; Q_TILE_SZ * KV_TILE_SZ];
+    let mut kq = vec![0.0f32; Q_TILE_SZ * KV_TILE_SZ];
     let mut mask32 = vec![0.0f32; Q_TILE_SZ * KV_TILE_SZ];
     let mut vkq32 = vec![0.0f32; Q_TILE_SZ * dv];
-    let mut v32   = vec![0.0f32; KV_TILE_SZ * dv];
+    let mut v32 = vec![0.0f32; KV_TILE_SZ * dv];
     let mut k_f32 = vec![0.0f32; KV_TILE_SZ * dk];
 
     let mut ir = ir0;
@@ -329,10 +341,15 @@ pub fn flash_attn_ext_tiled(
                         let raw = mp[(iq1 + tq) * nek1 + ic + tk];
                         let mv = slope * f16_to_f32(raw);
                         mask32[tq * KV_TILE_SZ + tk] = mv;
-                        if mv != f32::NEG_INFINITY { can_skip = false; }
+                        if mv != f32::NEG_INFINITY {
+                            can_skip = false;
+                        }
                     }
                 }
-                if can_skip { ic += KV_TILE_SZ; continue; }
+                if can_skip {
+                    ic += KV_TILE_SZ;
+                    continue;
+                }
             }
 
             // Pack K tile transposed: K_f32[dk][kv_tile]
@@ -359,7 +376,9 @@ pub fn flash_attn_ext_tiled(
             }
 
             if logit_softcap != 0.0 {
-                for x in kq.iter_mut() { *x = logit_softcap * x.tanh(); }
+                for x in kq.iter_mut() {
+                    *x = logit_softcap * x.tanh();
+                }
             }
 
             if mask.is_some() {
@@ -430,7 +449,11 @@ pub fn flash_attn_ext_tiled(
         }
 
         for tq in 0..tile_rows {
-            let s_inv = if s_arr[tq] == 0.0 { 0.0 } else { 1.0 / s_arr[tq] };
+            let s_inv = if s_arr[tq] == 0.0 {
+                0.0
+            } else {
+                1.0 / s_arr[tq]
+            };
             let base = tq * dv;
             vec_scale_f32(&mut vkq32[base..base + dv], s_inv);
 
@@ -453,15 +476,15 @@ pub fn flash_attn_ext_tiled(
 // Each thread (ith/nth) owns a subset of q_heads.
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attn_ext_reduce_partials(
-    partials: &[f32],   // [n_q_heads * n_chunks, 2 + dv]
+    partials: &[f32], // [n_q_heads * n_chunks, 2 + dv]
     dst: &mut [f32],
     n_q_heads: usize,
     n_chunks: usize,
     n_kv: usize,
     chunk_size: usize,
     dv: usize,
-    neq1: usize,  // n_tokens (N) -- for dst layout
-    neq2: usize,  // n_head
+    neq1: usize, // n_tokens (N) -- for dst layout
+    neq2: usize, // n_head
     ith: usize,
     nth: usize,
 ) {
@@ -476,14 +499,18 @@ pub fn flash_attn_ext_reduce_partials(
 
         for chunk_idx in 0..n_chunks {
             let ic_start = chunk_idx * chunk_size;
-            if ic_start >= n_kv { continue; }
+            if ic_start >= n_kv {
+                continue;
+            }
 
             let base = (q_head * n_chunks + chunk_idx) * partial_size;
             let m_chunk = partials[base];
             let s_chunk = partials[base + 1];
             let vkq_chunk = &partials[base + 2..base + 2 + dv];
 
-            if s_chunk == 0.0 { continue; }
+            if s_chunk == 0.0 {
+                continue;
+            }
 
             let m_new = m_final.max(m_chunk);
             let scale_old = (m_final - m_new).exp();
@@ -551,18 +578,51 @@ pub fn flash_attn_ext_f16(
 
     if use_tiled {
         flash_attn_ext_tiled(
-            q, k, v, mask, sinks, dst,
-            neq1, neq2, neq3, nek1, nek2, nek3,
-            dv, dk, scale, max_bias, logit_softcap,
-            ir0, ir1,
+            q,
+            k,
+            v,
+            mask,
+            sinks,
+            dst,
+            neq1,
+            neq2,
+            neq3,
+            nek1,
+            nek2,
+            nek3,
+            dv,
+            dk,
+            scale,
+            max_bias,
+            logit_softcap,
+            ir0,
+            ir1,
         );
     } else {
         flash_attn_ext_f16_one_chunk(
-            q, k, v, mask, sinks, dst,
-            neq1, neq2, neq3, nek1, nek2, nek3,
-            dv, dk, scale, max_bias, logit_softcap,
-            ir0, ir1, ic_start, ic_end,
-            partials, partial_stride,
+            q,
+            k,
+            v,
+            mask,
+            sinks,
+            dst,
+            neq1,
+            neq2,
+            neq3,
+            nek1,
+            nek2,
+            nek3,
+            dv,
+            dk,
+            scale,
+            max_bias,
+            logit_softcap,
+            ir0,
+            ir1,
+            ic_start,
+            ic_end,
+            partials,
+            partial_stride,
         );
     }
 }
@@ -605,11 +665,29 @@ mod tests {
         let scale = 1.0 / (dk as f32).sqrt();
 
         flash_attn_ext_f16_one_chunk(
-            &q, &k, &v, None, None, &mut dst,
-            neq1, neq2, neq3, nek1, nek2, nek3,
-            dv, dk, scale, 0.0, 0.0,
-            0, neq1 * neq2 * neq3, 0, nek1,
-            None, 0,
+            &q,
+            &k,
+            &v,
+            None,
+            None,
+            &mut dst,
+            neq1,
+            neq2,
+            neq3,
+            nek1,
+            nek2,
+            nek3,
+            dv,
+            dk,
+            scale,
+            0.0,
+            0.0,
+            0,
+            neq1 * neq2 * neq3,
+            0,
+            nek1,
+            None,
+            0,
         );
 
         // Q*K[0] = 1.0 * scale, Q*K[1] = 0.0 * scale
@@ -626,8 +704,18 @@ mod tests {
         let expected_1 = w1 / s; // output[1]
 
         let eps = 1e-4;
-        assert!((dst[0] - expected_0).abs() < eps, "dst[0]={} expected={}", dst[0], expected_0);
-        assert!((dst[1] - expected_1).abs() < eps, "dst[1]={} expected={}", dst[1], expected_1);
+        assert!(
+            (dst[0] - expected_0).abs() < eps,
+            "dst[0]={} expected={}",
+            dst[0],
+            expected_0
+        );
+        assert!(
+            (dst[1] - expected_1).abs() < eps,
+            "dst[1]={} expected={}",
+            dst[1],
+            expected_1
+        );
         assert!(dst[2].abs() < eps);
         assert!(dst[3].abs() < eps);
     }

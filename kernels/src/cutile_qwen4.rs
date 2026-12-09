@@ -46,8 +46,8 @@ pub mod kernels {
         let sq: Tile<f32, { [H] }> = tile_x * tile_x;
         let sum: Tile<f32, { [] }> = reduce_sum(sq, 0i32);
         let sum_tile: Tile<f32, { [1] }> = sum.reshape(shape![1]);
-        let mean_eps = sum_tile * broadcast_scalar(inv_h, shape![1])
-            + broadcast_scalar(eps, shape![1]);
+        let mean_eps =
+            sum_tile * broadcast_scalar(inv_h, shape![1]) + broadcast_scalar(eps, shape![1]);
         let scale_tile: Tile<f32, { [1] }> = rsqrt(mean_eps, ftz::Disabled);
         let s_broad: Tile<f32, { [H] }> =
             broadcast_scalar(tile_to_scalar(reduce_sum(scale_tile, 0i32)), shape![H]);
@@ -362,21 +362,13 @@ impl CutileQwen4 {
             // memory is fine; the view is non-owning and the pool
             // retains it (a bounded permanent scratch buffer).
             let ctx = stream.context();
-            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }
-                .map_err(err)?;
+            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
             let t: Tensor<f32> = unsafe {
-                Tensor::<f32>::borrow_raw_parts(
-                    ptr,
-                    ctx.clone(),
-                    vec![n as i32],
-                    vec![1],
-                )
+                Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
             };
             return Ok(t);
         }
-        Ok(api::zeros::<f32>(&[n])
-            .sync_on(stream)
-            .map_err(err)?)
+        Ok(api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?)
     }
 
     /// An Arc-wrapped pooled output buffer (the qwen4 resident path's
@@ -448,7 +440,10 @@ impl CutileQwen4 {
     ) -> Result<Arc<Tensor<f32>>> {
         let n = hc * h;
         if key.size() < n || query.size() < n || value.size() < h {
-            return Err(KernelError::DimensionMismatch { expected: n, got: key.size() });
+            return Err(KernelError::DimensionMismatch {
+                expected: n,
+                got: key.size(),
+            });
         }
         let out = self.take_buf(stream, n)?;
         let key_f: Arc<Tensor<f32>> = key.reshape(&[n]).map_err(err)?.into();
@@ -529,6 +524,15 @@ impl CutileQwen4 {
         self.bufs.borrow_mut().entry(n).or_default().push(t);
     }
 
+    /// Instrumentation (TEMPURA_Q4_POOL_STATS): (size classes, pooled
+    /// buffers, pooled bytes) currently retained by this LIFO pool.
+    pub fn pool_stats(&self) -> (usize, usize, u64) {
+        let b = self.bufs.borrow();
+        let n: usize = b.values().map(|v| v.len()).sum();
+        let bytes: u64 = b.iter().map(|(k, v)| *k as u64 * v.len() as u64 * 4).sum();
+        (b.len(), n, bytes)
+    }
+
     /// Grouped RMSNorm over the hc streams: `x` [m*hc*h] (rows (t,s)),
     /// `w` [hc*h]. Returns xn [m*hc*h] (pooled).
     pub fn hc_norm(
@@ -543,7 +547,10 @@ impl CutileQwen4 {
     ) -> Result<Arc<Tensor<f32>>> {
         let n = m * hc * h;
         if x.size() < n || w.size() < hc * h {
-            return Err(KernelError::DimensionMismatch { expected: n, got: x.size() });
+            return Err(KernelError::DimensionMismatch {
+                expected: n,
+                got: x.size(),
+            });
         }
         let out = self.take_buf(stream, n)?;
         let xf: Arc<Tensor<f32>> = x.reshape(&[n]).map_err(err)?.into();
@@ -576,10 +583,16 @@ impl CutileQwen4 {
     ) -> Result<Arc<Tensor<f32>>> {
         let n = m * lr;
         if src.size() < m * n_lo {
-            return Err(KernelError::DimensionMismatch { expected: m * n_lo, got: src.size() });
+            return Err(KernelError::DimensionMismatch {
+                expected: m * n_lo,
+                got: src.size(),
+            });
         }
         if n_lo != lr {
-            assert_eq!(m, 1, "q4_hc_lo_silu: merged down_inject rows are m=1 only (stage A)");
+            assert_eq!(
+                m, 1,
+                "q4_hc_lo_silu: merged down_inject rows are m=1 only (stage A)"
+            );
         }
         // block stride between consecutive rows' [LR] prefixes
         let row_stride = if n_lo % lr == 0 {
@@ -693,15 +706,10 @@ impl CutileQwen4 {
         let xnf: Arc<Tensor<f32>> = xn.clone();
         let gf: Arc<Tensor<f32>> = gate.clone();
         let (out_p, _, _, _) = unsafe {
-            kernels::q4_hc_mix(
-                out.partition([h]),
-                xnf.clone(),
-                gf.clone(),
-                1.0 / hc as f32,
-            )
-            .generics(vec![h.to_string(), hc.to_string()])
-            .async_on(stream)
-            .map_err(err)?
+            kernels::q4_hc_mix(out.partition([h]), xnf.clone(), gf.clone(), 1.0 / hc as f32)
+                .generics(vec![h.to_string(), hc.to_string()])
+                .async_on(stream)
+                .map_err(err)?
         };
         Ok(Arc::new(out_p.unpartition()))
     }
@@ -761,14 +769,10 @@ impl CutileQwen4 {
         let shf: Arc<Tensor<f32>> = sh.reshape(&[m * h]).map_err(err)?.into();
         let gatef: Arc<Tensor<f32>> = gate.reshape(&[m]).map_err(err)?.into();
         let (io_p, _, _) = unsafe {
-            kernels::q4_shared_add(
-                io.partition([h]),
-                shf.clone(),
-                gatef.clone(),
-            )
-            .generics(vec![h.to_string()])
-            .async_on(stream)
-            .map_err(err)?
+            kernels::q4_shared_add(io.partition([h]), shf.clone(), gatef.clone())
+                .generics(vec![h.to_string()])
+                .async_on(stream)
+                .map_err(err)?
         };
         Ok(io_p.unpartition())
     }
@@ -796,22 +800,38 @@ impl CutileQwen4 {
         }
     }
 
-    
-    /// Push `extra` fresh buffers for EVERY size class currently in the
-    /// pool (the CUDA-graph capture pass holds some buffers the eager
-    /// ret discipline returns -- a mid-capture take miss is a synced
-    /// alloc, which is capture-illegal). Called before begin_capture.
+    /// Top every size class currently in the pool up to AT LEAST
+    /// `extra` FREE buffers (the CUDA-graph capture pass holds some
+    /// buffers the eager ret discipline returns -- the break-meta
+    /// Arcs, the logits buffer; a mid-capture take miss is a synced
+    /// alloc, which is capture-illegal). DEPTH-BOUNDED, not additive:
+    /// a class already at depth >= `extra` gets NOTHING (the
+    /// 2026-12-09 multi-session OOM: the additive form grew the pools
+    /// ~340 MB per session capture -- sessions dropped, the size
+    /// classes never shrank, the engine OOM-panicked at ~6-8 sessions;
+    /// a take miss past the target still falls back to the
+    /// capture-legal raw alloc, so under-supply degrades, never
+    /// fails). Called before begin_capture.
     pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
         let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
         for n in keys {
-            for _ in 0..extra {
+            loop {
+                let have = self
+                    .bufs
+                    .borrow()
+                    .get(&n)
+                    .map_or(0, |v: &Vec<Tensor<f32>>| v.len());
+                if have >= extra {
+                    break;
+                }
                 let t = api::zeros::<f32>(&[n])
                     .sync_on(stream)
                     .expect("CutileQwen4::deepen_pool: alloc failed");
                 self.put_buf(n, t);
             }
         }
-    }}
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Probes (the standing rule: random data vs the CPU reference in
@@ -855,6 +875,30 @@ mod tests {
                 ((h >> 33) as i32 % 2001) as f32 / 1000.0 - 1.0
             })
             .collect()
+    }
+
+    /// deepen_pool is DEPTH-BOUNDED: repeated captures must not grow
+    /// the pool past the target depth (the multi-session OOM: the
+    /// additive form retained ~340 MB per session capture forever).
+    #[test]
+    fn q4_deepen_pool_is_depth_bounded() {
+        let (_d, stream) = dev_stream();
+        let p = CutileQwen4::new();
+        // seed one size class the way an eager step would
+        p.ret(api::zeros::<f32>(&[64]).sync_on(&stream).unwrap());
+        p.deepen_pool(&stream, 6);
+        let (classes, bufs, _) = p.pool_stats();
+        assert_eq!(classes, 1);
+        assert_eq!(bufs, 6);
+        // a second session's capture: NOTHING added
+        p.deepen_pool(&stream, 6);
+        let (_, bufs2, _) = p.pool_stats();
+        assert_eq!(bufs2, 6);
+        // a failed capture's unwind dropped buffers: re-topped, not
+        // stacked
+        p.deepen_pool(&stream, 6);
+        let (_, bufs3, _) = p.pool_stats();
+        assert_eq!(bufs3, 6);
     }
 
     fn sigmoid(x: f32) -> f32 {

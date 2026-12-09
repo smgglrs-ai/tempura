@@ -162,7 +162,8 @@ impl CutileAttention {
     pub fn with_device(ordinal: usize) -> Result<Self> {
         // cuda-oxide v0.5.0: stream creation moved from Device to Context
         // (Device::primary_context() -> Arc<Context> -> new_stream()).
-        let device = Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+        let device =
+            Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
         let stream = device
             .primary_context()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?

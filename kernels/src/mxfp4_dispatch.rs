@@ -62,8 +62,8 @@ const RB2M32_MIN_BLOCKS: u32 = 128;
 /// GEMM: loaded via cuModuleLoadData from the embedded cubin. Returns `None` on
 /// non-sm_120a hardware. Quant: loaded from inline PTX; available on sm_120+.
 pub struct MxfpGemm {
-    cu_module:     sys::CUmodule,
-    cu_function:   sys::CUfunction,
+    cu_module: sys::CUmodule,
+    cu_function: sys::CUfunction,
     /// Register-blocked variant (m16n32 per warp, 4 MMAs sharing the A
     /// fragment): bit-identical output, preferred on large-n grids.
     /// None when the cubin predates it.
@@ -85,10 +85,10 @@ pub struct MxfpGemm {
     /// Bit-identical to GEMM + vector_add (same elementwise sum).
     cu_function_rb2m32_add: Option<sys::CUfunction>,
     /// GPU activation quantization: f32 -> E2M1+UE8M0 tiled. None if unsupported.
-    cu_quant_mod:  Option<sys::CUmodule>,
-    cu_quant_fn:   Option<sys::CUfunction>,
-    sm_count:      u32,
-    stream:        Arc<Stream>,
+    cu_quant_mod: Option<sys::CUmodule>,
+    cu_quant_fn: Option<sys::CUfunction>,
+    sm_count: u32,
+    stream: Arc<Stream>,
 }
 
 impl MxfpGemm {
@@ -112,9 +112,7 @@ impl MxfpGemm {
 
         let name = CString::new(KERNEL_NAME).unwrap_or_default();
         let mut func = std::mem::MaybeUninit::uninit();
-        let rc = unsafe {
-            sys::cuModuleGetFunction(func.as_mut_ptr(), module, name.as_ptr())
-        };
+        let rc = unsafe { sys::cuModuleGetFunction(func.as_mut_ptr(), module, name.as_ptr()) };
         if rc != 0 {
             eprintln!("[mxfp4] cuModuleGetFunction({KERNEL_NAME}) failed (rc={rc})");
             unsafe { sys::cuModuleUnload(module) };
@@ -127,7 +125,8 @@ impl MxfpGemm {
         let load_entry = |name: &str| -> Option<sys::CUfunction> {
             let cstr = CString::new(name).unwrap_or_default();
             let mut fn_out = std::mem::MaybeUninit::uninit();
-            let rc = unsafe { sys::cuModuleGetFunction(fn_out.as_mut_ptr(), module, cstr.as_ptr()) };
+            let rc =
+                unsafe { sys::cuModuleGetFunction(fn_out.as_mut_ptr(), module, cstr.as_ptr()) };
             if rc == 0 {
                 Some(unsafe { fn_out.assume_init() })
             } else {
@@ -161,16 +160,19 @@ impl MxfpGemm {
             let qmod = unsafe { qmod.assume_init() };
             let qname = CString::new(mxfp4_quant_ptx::ENTRY).unwrap_or_default();
             let mut qfn = std::mem::MaybeUninit::uninit();
-            let qfrc = unsafe {
-                sys::cuModuleGetFunction(qfn.as_mut_ptr(), qmod, qname.as_ptr())
-            };
+            let qfrc = unsafe { sys::cuModuleGetFunction(qfn.as_mut_ptr(), qmod, qname.as_ptr()) };
             if qfrc == 0 {
-                eprintln!("[mxfp4] quant kernel loaded: {} ({} bytes PTX)",
-                    mxfp4_quant_ptx::ENTRY, mxfp4_quant_ptx::PTX.len());
+                eprintln!(
+                    "[mxfp4] quant kernel loaded: {} ({} bytes PTX)",
+                    mxfp4_quant_ptx::ENTRY,
+                    mxfp4_quant_ptx::PTX.len()
+                );
                 (Some(qmod), Some(unsafe { qfn.assume_init() }))
             } else {
-                eprintln!("[mxfp4] cuModuleGetFunction({}) failed (rc={qfrc}), GPU quant unavailable",
-                    mxfp4_quant_ptx::ENTRY);
+                eprintln!(
+                    "[mxfp4] cuModuleGetFunction({}) failed (rc={qfrc}), GPU quant unavailable",
+                    mxfp4_quant_ptx::ENTRY
+                );
                 unsafe { sys::cuModuleUnload(qmod) };
                 (None, None)
             }
@@ -183,7 +185,19 @@ impl MxfpGemm {
             "[mxfp4] MxfpGemm loaded: {KERNEL_NAME} ({} bytes cubin, sm_count={sm_count})",
             MXFP4_CUBIN.len()
         );
-        Some(Self { cu_module: module, cu_function: func, cu_function_rb4, cu_function_rb4m32, cu_function_rb2m32, cu_function_rb4m32_silu, cu_function_rb2m32_add, cu_quant_mod, cu_quant_fn, sm_count, stream })
+        Some(Self {
+            cu_module: module,
+            cu_function: func,
+            cu_function_rb4,
+            cu_function_rb4m32,
+            cu_function_rb2m32,
+            cu_function_rb4m32_silu,
+            cu_function_rb2m32_add,
+            cu_quant_mod,
+            cu_quant_fn,
+            sm_count,
+            stream,
+        })
     }
 
     /// rb4m32-tier eligibility (used by forward_silu and the engine's
@@ -210,14 +224,14 @@ impl MxfpGemm {
     /// NOT bit-identical to that path (ex2 approx exp vs cutile's exp).
     pub fn forward_silu(
         &self,
-        a_packed:  &Arc<Tensor<u8>>,
-        a_scales:  &Arc<Tensor<u8>>,
-        b_packed:  &Arc<Tensor<u8>>,
-        b_scales:  &Arc<Tensor<u8>>,
-        c_gate:    &Arc<Tensor<f32>>,
-        c:         &Arc<Tensor<f32>>,
-        m:         u32,
-        n:         u32,
+        a_packed: &Arc<Tensor<u8>>,
+        a_scales: &Arc<Tensor<u8>>,
+        b_packed: &Arc<Tensor<u8>>,
+        b_scales: &Arc<Tensor<u8>>,
+        c_gate: &Arc<Tensor<f32>>,
+        c: &Arc<Tensor<f32>>,
+        m: u32,
+        n: u32,
         k64_tiles: u32,
     ) -> Option<Result<()>> {
         let func = self.cu_function_rb4m32_silu?;
@@ -226,8 +240,19 @@ impl MxfpGemm {
         }
         let grid_x = (n / 8).div_ceil(16);
         self.launch_epilogue(
-            func, grid_x, m / 32, KERNEL_NAME_RB4M32_SILU,
-            a_packed, a_scales, b_packed, b_scales, c_gate, c, m, n, k64_tiles,
+            func,
+            grid_x,
+            m / 32,
+            KERNEL_NAME_RB4M32_SILU,
+            a_packed,
+            a_scales,
+            b_packed,
+            b_scales,
+            c_gate,
+            c,
+            m,
+            n,
+            k64_tiles,
         );
         Some(Ok(()))
     }
@@ -238,14 +263,14 @@ impl MxfpGemm {
     /// Bit-identical to the plain GEMM followed by vector_add.
     pub fn forward_add(
         &self,
-        a_packed:  &Arc<Tensor<u8>>,
-        a_scales:  &Arc<Tensor<u8>>,
-        b_packed:  &Arc<Tensor<u8>>,
-        b_scales:  &Arc<Tensor<u8>>,
-        c_res:     &Arc<Tensor<f32>>,
-        c:         &Arc<Tensor<f32>>,
-        m:         u32,
-        n:         u32,
+        a_packed: &Arc<Tensor<u8>>,
+        a_scales: &Arc<Tensor<u8>>,
+        b_packed: &Arc<Tensor<u8>>,
+        b_scales: &Arc<Tensor<u8>>,
+        c_res: &Arc<Tensor<f32>>,
+        c: &Arc<Tensor<f32>>,
+        m: u32,
+        n: u32,
         k64_tiles: u32,
     ) -> Option<Result<()>> {
         let func = self.cu_function_rb2m32_add?;
@@ -254,8 +279,19 @@ impl MxfpGemm {
         }
         let grid_x = (n / 8).div_ceil(8);
         self.launch_epilogue(
-            func, grid_x, m / 32, KERNEL_NAME_RB2M32_ADD,
-            a_packed, a_scales, b_packed, b_scales, c_res, c, m, n, k64_tiles,
+            func,
+            grid_x,
+            m / 32,
+            KERNEL_NAME_RB2M32_ADD,
+            a_packed,
+            a_scales,
+            b_packed,
+            b_scales,
+            c_res,
+            c,
+            m,
+            n,
+            k64_tiles,
         );
         Some(Ok(()))
     }
@@ -263,18 +299,18 @@ impl MxfpGemm {
     /// Shared 9-parameter launch for the epilogue variants.
     fn launch_epilogue(
         &self,
-        func:      sys::CUfunction,
-        grid_x:    u32,
-        grid_y:    u32,
-        name:      &str,
-        a_packed:  &Arc<Tensor<u8>>,
-        a_scales:  &Arc<Tensor<u8>>,
-        b_packed:  &Arc<Tensor<u8>>,
-        b_scales:  &Arc<Tensor<u8>>,
-        c_aux:     &Arc<Tensor<f32>>,
-        c:         &Arc<Tensor<f32>>,
-        m:         u32,
-        n:         u32,
+        func: sys::CUfunction,
+        grid_x: u32,
+        grid_y: u32,
+        name: &str,
+        a_packed: &Arc<Tensor<u8>>,
+        a_scales: &Arc<Tensor<u8>>,
+        b_packed: &Arc<Tensor<u8>>,
+        b_scales: &Arc<Tensor<u8>>,
+        c_aux: &Arc<Tensor<f32>>,
+        c: &Arc<Tensor<f32>>,
+        m: u32,
+        n: u32,
         k64_tiles: u32,
     ) {
         let cu_stream = self.stream.cu_stream();
@@ -301,8 +337,12 @@ impl MxfpGemm {
         let rc = unsafe {
             sys::cuLaunchKernel(
                 func,
-                grid_x, grid_y, 1,
-                128, 1, 1,
+                grid_x,
+                grid_y,
+                1,
+                128,
+                1,
+                1,
                 0,
                 cu_stream,
                 params.as_mut_ptr(),
@@ -325,16 +365,16 @@ impl MxfpGemm {
     /// against a random-data CPU reference in tools/mxf4-gemv.
     pub fn forward_offset(
         &self,
-        a_packed:  &Arc<Tensor<u8>>,
-        a_scales:  &Arc<Tensor<u8>>,
-        b_packed:  &Arc<Tensor<u8>>,
-        b_scales:  &Arc<Tensor<u8>>,
-        c:         &Arc<Tensor<f32>>,
-        m:         u32,
-        n:         u32,
+        a_packed: &Arc<Tensor<u8>>,
+        a_scales: &Arc<Tensor<u8>>,
+        b_packed: &Arc<Tensor<u8>>,
+        b_scales: &Arc<Tensor<u8>>,
+        c: &Arc<Tensor<f32>>,
+        m: u32,
+        n: u32,
         k64_tiles: u32,
-        a_row:     u32,
-        c_row:     u32,
+        a_row: u32,
+        c_row: u32,
     ) -> Result<()> {
         let cu_stream = self.stream.cu_stream();
 
@@ -358,11 +398,7 @@ impl MxfpGemm {
         //     (down/q/o class),
         //   rb4 (m16n32/warp) when m % 32 != 0 but large-n,
         //   m16n8 otherwise (small n and the m=16 batch decode).
-        let launch = |func: sys::CUfunction,
-                      grid_x: u32,
-                      grid_y: u32,
-                      name: &str|
-         -> Result<()> {
+        let launch = |func: sys::CUfunction, grid_x: u32, grid_y: u32, name: &str| -> Result<()> {
             let mut p_ap = a_packed.device_pointer().cu_deviceptr() as u64 + a_row_bytes;
             let mut p_as = a_scales.device_pointer().cu_deviceptr() as u64 + a_scales_bytes;
             let mut p_bp = b_packed.device_pointer().cu_deviceptr() as u64;
@@ -384,8 +420,12 @@ impl MxfpGemm {
             let rc = unsafe {
                 sys::cuLaunchKernel(
                     func,
-                    grid_x, grid_y, 1,
-                    128, 1, 1,
+                    grid_x,
+                    grid_y,
+                    1,
+                    128,
+                    1,
+                    1,
                     0,
                     cu_stream,
                     params.as_mut_ptr(),
@@ -426,27 +466,31 @@ impl MxfpGemm {
         let mut p_as = a_scales.device_pointer().cu_deviceptr() as u64 + a_scales_bytes;
         let mut p_bp = b_packed.device_pointer().cu_deviceptr() as u64;
         let mut p_bs = b_scales.device_pointer().cu_deviceptr() as u64;
-        let mut p_c  = c.device_pointer().cu_deviceptr() as u64 + c_row_bytes;
-        let mut pm   = m;
-        let mut pn   = n;
-        let mut pk   = k64_tiles;
+        let mut p_c = c.device_pointer().cu_deviceptr() as u64 + c_row_bytes;
+        let mut pm = m;
+        let mut pn = n;
+        let mut pk = k64_tiles;
 
         let mut params: [*mut std::ffi::c_void; 8] = [
             &mut p_ap as *mut _ as *mut std::ffi::c_void,
             &mut p_as as *mut _ as *mut std::ffi::c_void,
             &mut p_bp as *mut _ as *mut std::ffi::c_void,
             &mut p_bs as *mut _ as *mut std::ffi::c_void,
-            &mut p_c  as *mut _ as *mut std::ffi::c_void,
-            &mut pm   as *mut _ as *mut std::ffi::c_void,
-            &mut pn   as *mut _ as *mut std::ffi::c_void,
-            &mut pk   as *mut _ as *mut std::ffi::c_void,
+            &mut p_c as *mut _ as *mut std::ffi::c_void,
+            &mut pm as *mut _ as *mut std::ffi::c_void,
+            &mut pn as *mut _ as *mut std::ffi::c_void,
+            &mut pk as *mut _ as *mut std::ffi::c_void,
         ];
 
         let rc = unsafe {
             sys::cuLaunchKernel(
                 self.cu_function,
-                grid_x, m_tiles, 1,
-                128, 1, 1,
+                grid_x,
+                m_tiles,
+                1,
+                128,
+                1,
+                1,
                 0,
                 cu_stream,
                 params.as_mut_ptr(),
@@ -478,16 +522,18 @@ impl MxfpGemm {
     /// Launch is async on the stored stream; caller syncs if needed.
     pub fn forward(
         &self,
-        a_packed:  &Arc<Tensor<u8>>,
-        a_scales:  &Arc<Tensor<u8>>,
-        b_packed:  &Arc<Tensor<u8>>,
-        b_scales:  &Arc<Tensor<u8>>,
-        c:         &Arc<Tensor<f32>>,
-        m:         u32,
-        n:         u32,
+        a_packed: &Arc<Tensor<u8>>,
+        a_scales: &Arc<Tensor<u8>>,
+        b_packed: &Arc<Tensor<u8>>,
+        b_scales: &Arc<Tensor<u8>>,
+        c: &Arc<Tensor<f32>>,
+        m: u32,
+        n: u32,
         k64_tiles: u32,
     ) -> Result<()> {
-        self.forward_offset(a_packed, a_scales, b_packed, b_scales, c, m, n, k64_tiles, 0, 0)
+        self.forward_offset(
+            a_packed, a_scales, b_packed, b_scales, c, m, n, k64_tiles, 0, 0,
+        )
     }
 
     /// GPU-side activation quantization: f32[M*K] -> (packed_e2m1, scales_ue8m0).
@@ -508,49 +554,53 @@ impl MxfpGemm {
     /// load failure). Caller must sync the stream before reading `packed`/`scales`.
     pub fn quantize_activation(
         &self,
-        src:    &Arc<Tensor<f32>>,
+        src: &Arc<Tensor<f32>>,
         packed: &Arc<Tensor<u8>>,
         scales: &Arc<Tensor<u8>>,
-        m:      u32,
-        k:      u32,
+        m: u32,
+        k: u32,
         m_valid: u32,
         stream: sys::CUstream,
     ) -> Result<()> {
-        let qfn = self.cu_quant_fn.ok_or_else(|| {
-            KernelError::InvalidConfig("mxfp4 quant kernel not loaded".into())
-        })?;
+        let qfn = self
+            .cu_quant_fn
+            .ok_or_else(|| KernelError::InvalidConfig("mxfp4 quant kernel not loaded".into()))?;
 
         debug_assert_eq!(m % 16, 0, "m must be multiple of 16");
         debug_assert_eq!(k % 32, 0, "k must be multiple of 32");
         debug_assert!(m_valid <= m, "m_valid={m_valid} must be <= m={m}");
 
         let k32_blocks = k / 32;
-        let m16_tiles  = m / 16;
-        let grid_x     = m16_tiles * k32_blocks;  // one block per tile
+        let m16_tiles = m / 16;
+        let grid_x = m16_tiles * k32_blocks; // one block per tile
 
-        let mut p_src    = src.device_pointer().cu_deviceptr() as u64;
+        let mut p_src = src.device_pointer().cu_deviceptr() as u64;
         let mut p_packed = packed.device_pointer().cu_deviceptr() as u64;
         let mut p_scales = scales.device_pointer().cu_deviceptr() as u64;
-        let mut pm       = m;
-        let mut pk       = k;
-        let mut pk32     = k32_blocks;
-        let mut pmv      = m_valid;
+        let mut pm = m;
+        let mut pk = k;
+        let mut pk32 = k32_blocks;
+        let mut pmv = m_valid;
 
         let mut params: [*mut std::ffi::c_void; 7] = [
-            &mut p_src    as *mut _ as *mut std::ffi::c_void,
+            &mut p_src as *mut _ as *mut std::ffi::c_void,
             &mut p_packed as *mut _ as *mut std::ffi::c_void,
             &mut p_scales as *mut _ as *mut std::ffi::c_void,
-            &mut pm       as *mut _ as *mut std::ffi::c_void,
-            &mut pk       as *mut _ as *mut std::ffi::c_void,
-            &mut pk32     as *mut _ as *mut std::ffi::c_void,
-            &mut pmv      as *mut _ as *mut std::ffi::c_void,
+            &mut pm as *mut _ as *mut std::ffi::c_void,
+            &mut pk as *mut _ as *mut std::ffi::c_void,
+            &mut pk32 as *mut _ as *mut std::ffi::c_void,
+            &mut pmv as *mut _ as *mut std::ffi::c_void,
         ];
 
         let rc = unsafe {
             sys::cuLaunchKernel(
                 qfn,
-                grid_x, 1, 1,
-                256, 1, 1,
+                grid_x,
+                1,
+                1,
+                256,
+                1,
+                1,
                 0,
                 stream,
                 params.as_mut_ptr(),

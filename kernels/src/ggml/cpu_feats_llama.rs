@@ -61,7 +61,9 @@ mod inner {
                 buf[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
                 buf[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
                 buf[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
-                String::from_utf8_lossy(&buf).trim_end_matches('\0').to_owned()
+                String::from_utf8_lossy(&buf)
+                    .trim_end_matches('\0')
+                    .to_owned()
             };
             let is_intel = vendor == "GenuineIntel";
             let is_amd = vendor == "AuthenticAMD";
@@ -115,7 +117,9 @@ mod inner {
                     buf[off + 8..off + 12].copy_from_slice(&r.ecx.to_le_bytes());
                     buf[off + 12..off + 16].copy_from_slice(&r.edx.to_le_bytes());
                 }
-                String::from_utf8_lossy(&buf).trim_end_matches('\0').to_owned()
+                String::from_utf8_lossy(&buf)
+                    .trim_end_matches('\0')
+                    .to_owned()
             } else {
                 String::new()
             };
@@ -142,84 +146,212 @@ mod inner {
         }
 
         // ---- Leaf 1 ECX ----
-        pub fn SSE3(&self) -> bool { Self::bit(self.f_1_ecx, 0) }
-        pub fn PCLMULQDQ(&self) -> bool { Self::bit(self.f_1_ecx, 1) }
-        pub fn MONITOR(&self) -> bool { Self::bit(self.f_1_ecx, 3) }
-        pub fn SSSE3(&self) -> bool { Self::bit(self.f_1_ecx, 9) }
-        pub fn FMA(&self) -> bool { Self::bit(self.f_1_ecx, 12) }
-        pub fn CMPXCHG16B(&self) -> bool { Self::bit(self.f_1_ecx, 13) }
-        pub fn SSE41(&self) -> bool { Self::bit(self.f_1_ecx, 19) }
-        pub fn SSE42(&self) -> bool { Self::bit(self.f_1_ecx, 20) }
-        pub fn MOVBE(&self) -> bool { Self::bit(self.f_1_ecx, 22) }
-        pub fn POPCNT(&self) -> bool { Self::bit(self.f_1_ecx, 23) }
-        pub fn AES(&self) -> bool { Self::bit(self.f_1_ecx, 25) }
-        pub fn XSAVE(&self) -> bool { Self::bit(self.f_1_ecx, 26) }
-        pub fn OSXSAVE(&self) -> bool { Self::bit(self.f_1_ecx, 27) }
-        pub fn AVX(&self) -> bool { Self::bit(self.f_1_ecx, 28) }
-        pub fn F16C(&self) -> bool { Self::bit(self.f_1_ecx, 29) }
-        pub fn RDRAND(&self) -> bool { Self::bit(self.f_1_ecx, 30) }
+        pub fn SSE3(&self) -> bool {
+            Self::bit(self.f_1_ecx, 0)
+        }
+        pub fn PCLMULQDQ(&self) -> bool {
+            Self::bit(self.f_1_ecx, 1)
+        }
+        pub fn MONITOR(&self) -> bool {
+            Self::bit(self.f_1_ecx, 3)
+        }
+        pub fn SSSE3(&self) -> bool {
+            Self::bit(self.f_1_ecx, 9)
+        }
+        pub fn FMA(&self) -> bool {
+            Self::bit(self.f_1_ecx, 12)
+        }
+        pub fn CMPXCHG16B(&self) -> bool {
+            Self::bit(self.f_1_ecx, 13)
+        }
+        pub fn SSE41(&self) -> bool {
+            Self::bit(self.f_1_ecx, 19)
+        }
+        pub fn SSE42(&self) -> bool {
+            Self::bit(self.f_1_ecx, 20)
+        }
+        pub fn MOVBE(&self) -> bool {
+            Self::bit(self.f_1_ecx, 22)
+        }
+        pub fn POPCNT(&self) -> bool {
+            Self::bit(self.f_1_ecx, 23)
+        }
+        pub fn AES(&self) -> bool {
+            Self::bit(self.f_1_ecx, 25)
+        }
+        pub fn XSAVE(&self) -> bool {
+            Self::bit(self.f_1_ecx, 26)
+        }
+        pub fn OSXSAVE(&self) -> bool {
+            Self::bit(self.f_1_ecx, 27)
+        }
+        pub fn AVX(&self) -> bool {
+            Self::bit(self.f_1_ecx, 28)
+        }
+        pub fn F16C(&self) -> bool {
+            Self::bit(self.f_1_ecx, 29)
+        }
+        pub fn RDRAND(&self) -> bool {
+            Self::bit(self.f_1_ecx, 30)
+        }
 
         // ---- Leaf 1 EDX ----
-        pub fn MSR(&self) -> bool { Self::bit(self.f_1_edx, 5) }
-        pub fn CX8(&self) -> bool { Self::bit(self.f_1_edx, 8) }
-        pub fn SEP(&self) -> bool { Self::bit(self.f_1_edx, 11) }
-        pub fn CMOV(&self) -> bool { Self::bit(self.f_1_edx, 15) }
-        pub fn CLFSH(&self) -> bool { Self::bit(self.f_1_edx, 19) }
-        pub fn MMX(&self) -> bool { Self::bit(self.f_1_edx, 23) }
-        pub fn FXSR(&self) -> bool { Self::bit(self.f_1_edx, 24) }
-        pub fn SSE(&self) -> bool { Self::bit(self.f_1_edx, 25) }
-        pub fn SSE2(&self) -> bool { Self::bit(self.f_1_edx, 26) }
+        pub fn MSR(&self) -> bool {
+            Self::bit(self.f_1_edx, 5)
+        }
+        pub fn CX8(&self) -> bool {
+            Self::bit(self.f_1_edx, 8)
+        }
+        pub fn SEP(&self) -> bool {
+            Self::bit(self.f_1_edx, 11)
+        }
+        pub fn CMOV(&self) -> bool {
+            Self::bit(self.f_1_edx, 15)
+        }
+        pub fn CLFSH(&self) -> bool {
+            Self::bit(self.f_1_edx, 19)
+        }
+        pub fn MMX(&self) -> bool {
+            Self::bit(self.f_1_edx, 23)
+        }
+        pub fn FXSR(&self) -> bool {
+            Self::bit(self.f_1_edx, 24)
+        }
+        pub fn SSE(&self) -> bool {
+            Self::bit(self.f_1_edx, 25)
+        }
+        pub fn SSE2(&self) -> bool {
+            Self::bit(self.f_1_edx, 26)
+        }
 
         // ---- Leaf 7:0 EBX ----
-        pub fn FSGSBASE(&self) -> bool { Self::bit(self.f_7_ebx, 0) }
-        pub fn BMI1(&self) -> bool { Self::bit(self.f_7_ebx, 3) }
-        pub fn HLE(&self) -> bool { self.is_intel && Self::bit(self.f_7_ebx, 4) }
-        pub fn AVX2(&self) -> bool { Self::bit(self.f_7_ebx, 5) }
-        pub fn BMI2(&self) -> bool { Self::bit(self.f_7_ebx, 8) }
-        pub fn ERMS(&self) -> bool { Self::bit(self.f_7_ebx, 9) }
-        pub fn INVPCID(&self) -> bool { Self::bit(self.f_7_ebx, 10) }
-        pub fn RTM(&self) -> bool { self.is_intel && Self::bit(self.f_7_ebx, 11) }
-        pub fn AVX512F(&self) -> bool { Self::bit(self.f_7_ebx, 16) }
-        pub fn AVX512DQ(&self) -> bool { Self::bit(self.f_7_ebx, 17) }
-        pub fn RDSEED(&self) -> bool { Self::bit(self.f_7_ebx, 18) }
-        pub fn ADX(&self) -> bool { Self::bit(self.f_7_ebx, 19) }
-        pub fn AVX512PF(&self) -> bool { Self::bit(self.f_7_ebx, 26) }
-        pub fn AVX512ER(&self) -> bool { Self::bit(self.f_7_ebx, 27) }
-        pub fn AVX512CD(&self) -> bool { Self::bit(self.f_7_ebx, 28) }
-        pub fn SHA(&self) -> bool { Self::bit(self.f_7_ebx, 29) }
-        pub fn AVX512BW(&self) -> bool { Self::bit(self.f_7_ebx, 30) }
-        pub fn AVX512VL(&self) -> bool { Self::bit(self.f_7_ebx, 31) }
+        pub fn FSGSBASE(&self) -> bool {
+            Self::bit(self.f_7_ebx, 0)
+        }
+        pub fn BMI1(&self) -> bool {
+            Self::bit(self.f_7_ebx, 3)
+        }
+        pub fn HLE(&self) -> bool {
+            self.is_intel && Self::bit(self.f_7_ebx, 4)
+        }
+        pub fn AVX2(&self) -> bool {
+            Self::bit(self.f_7_ebx, 5)
+        }
+        pub fn BMI2(&self) -> bool {
+            Self::bit(self.f_7_ebx, 8)
+        }
+        pub fn ERMS(&self) -> bool {
+            Self::bit(self.f_7_ebx, 9)
+        }
+        pub fn INVPCID(&self) -> bool {
+            Self::bit(self.f_7_ebx, 10)
+        }
+        pub fn RTM(&self) -> bool {
+            self.is_intel && Self::bit(self.f_7_ebx, 11)
+        }
+        pub fn AVX512F(&self) -> bool {
+            Self::bit(self.f_7_ebx, 16)
+        }
+        pub fn AVX512DQ(&self) -> bool {
+            Self::bit(self.f_7_ebx, 17)
+        }
+        pub fn RDSEED(&self) -> bool {
+            Self::bit(self.f_7_ebx, 18)
+        }
+        pub fn ADX(&self) -> bool {
+            Self::bit(self.f_7_ebx, 19)
+        }
+        pub fn AVX512PF(&self) -> bool {
+            Self::bit(self.f_7_ebx, 26)
+        }
+        pub fn AVX512ER(&self) -> bool {
+            Self::bit(self.f_7_ebx, 27)
+        }
+        pub fn AVX512CD(&self) -> bool {
+            Self::bit(self.f_7_ebx, 28)
+        }
+        pub fn SHA(&self) -> bool {
+            Self::bit(self.f_7_ebx, 29)
+        }
+        pub fn AVX512BW(&self) -> bool {
+            Self::bit(self.f_7_ebx, 30)
+        }
+        pub fn AVX512VL(&self) -> bool {
+            Self::bit(self.f_7_ebx, 31)
+        }
 
         // ---- Leaf 7:0 ECX ----
-        pub fn PREFETCHWT1(&self) -> bool { Self::bit(self.f_7_ecx, 0) }
-        pub fn AVX512_VBMI(&self) -> bool { Self::bit(self.f_7_ecx, 1) }
-        pub fn AVX512_VNNI(&self) -> bool { Self::bit(self.f_7_ecx, 11) }
+        pub fn PREFETCHWT1(&self) -> bool {
+            Self::bit(self.f_7_ecx, 0)
+        }
+        pub fn AVX512_VBMI(&self) -> bool {
+            Self::bit(self.f_7_ecx, 1)
+        }
+        pub fn AVX512_VNNI(&self) -> bool {
+            Self::bit(self.f_7_ecx, 11)
+        }
 
         // ---- Leaf 7:0 EDX ----
-        pub fn AMX_BF16(&self) -> bool { Self::bit(self.f_7_edx, 22) }
-        pub fn AVX512_FP16(&self) -> bool { Self::bit(self.f_7_edx, 23) }
-        pub fn AMX_TILE(&self) -> bool { Self::bit(self.f_7_edx, 24) }
-        pub fn AMX_INT8(&self) -> bool { Self::bit(self.f_7_edx, 25) }
+        pub fn AMX_BF16(&self) -> bool {
+            Self::bit(self.f_7_edx, 22)
+        }
+        pub fn AVX512_FP16(&self) -> bool {
+            Self::bit(self.f_7_edx, 23)
+        }
+        pub fn AMX_TILE(&self) -> bool {
+            Self::bit(self.f_7_edx, 24)
+        }
+        pub fn AMX_INT8(&self) -> bool {
+            Self::bit(self.f_7_edx, 25)
+        }
 
         // ---- Leaf 7:1 EAX ----
-        pub fn AVX_VNNI(&self) -> bool { Self::bit(self.f_7_1_eax, 4) }
-        pub fn AVX512_BF16(&self) -> bool { Self::bit(self.f_7_1_eax, 5) }
-        pub fn AMX_FP16(&self) -> bool { Self::bit(self.f_7_1_eax, 21) }
+        pub fn AVX_VNNI(&self) -> bool {
+            Self::bit(self.f_7_1_eax, 4)
+        }
+        pub fn AVX512_BF16(&self) -> bool {
+            Self::bit(self.f_7_1_eax, 5)
+        }
+        pub fn AMX_FP16(&self) -> bool {
+            Self::bit(self.f_7_1_eax, 21)
+        }
 
         // ---- Extended leaf 0x80000001 ECX ----
-        pub fn LAHF(&self) -> bool { Self::bit(self.f_81_ecx, 0) }
-        pub fn LZCNT(&self) -> bool { self.is_intel && Self::bit(self.f_81_ecx, 5) }
-        pub fn ABM(&self) -> bool { self.is_amd && Self::bit(self.f_81_ecx, 5) }
-        pub fn SSE4a(&self) -> bool { self.is_amd && Self::bit(self.f_81_ecx, 6) }
-        pub fn XOP(&self) -> bool { self.is_amd && Self::bit(self.f_81_ecx, 11) }
-        pub fn TBM(&self) -> bool { self.is_amd && Self::bit(self.f_81_ecx, 21) }
+        pub fn LAHF(&self) -> bool {
+            Self::bit(self.f_81_ecx, 0)
+        }
+        pub fn LZCNT(&self) -> bool {
+            self.is_intel && Self::bit(self.f_81_ecx, 5)
+        }
+        pub fn ABM(&self) -> bool {
+            self.is_amd && Self::bit(self.f_81_ecx, 5)
+        }
+        pub fn SSE4a(&self) -> bool {
+            self.is_amd && Self::bit(self.f_81_ecx, 6)
+        }
+        pub fn XOP(&self) -> bool {
+            self.is_amd && Self::bit(self.f_81_ecx, 11)
+        }
+        pub fn TBM(&self) -> bool {
+            self.is_amd && Self::bit(self.f_81_ecx, 21)
+        }
 
         // ---- Extended leaf 0x80000001 EDX ----
-        pub fn SYSCALL(&self) -> bool { self.is_intel && Self::bit(self.f_81_edx, 11) }
-        pub fn MMXEXT(&self) -> bool { self.is_amd && Self::bit(self.f_81_edx, 22) }
-        pub fn RDTSCP(&self) -> bool { self.is_intel && Self::bit(self.f_81_edx, 27) }
-        pub fn _3DNOWEXT(&self) -> bool { self.is_amd && Self::bit(self.f_81_edx, 30) }
-        pub fn _3DNOW(&self) -> bool { self.is_amd && Self::bit(self.f_81_edx, 31) }
+        pub fn SYSCALL(&self) -> bool {
+            self.is_intel && Self::bit(self.f_81_edx, 11)
+        }
+        pub fn MMXEXT(&self) -> bool {
+            self.is_amd && Self::bit(self.f_81_edx, 22)
+        }
+        pub fn RDTSCP(&self) -> bool {
+            self.is_intel && Self::bit(self.f_81_edx, 27)
+        }
+        pub fn _3DNOWEXT(&self) -> bool {
+            self.is_amd && Self::bit(self.f_81_edx, 30)
+        }
+        pub fn _3DNOW(&self) -> bool {
+            self.is_amd && Self::bit(self.f_81_edx, 31)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -312,7 +444,8 @@ mod inner {
             target_feature = "avx512bw"
         ))]
         {
-            if !is.AVX512F() || !is.AVX512CD() || !is.AVX512VL() || !is.AVX512DQ() || !is.AVX512BW() {
+            if !is.AVX512F() || !is.AVX512CD() || !is.AVX512VL() || !is.AVX512DQ() || !is.AVX512BW()
+            {
                 return 0;
             }
             score += 1 << 7;
@@ -418,4 +551,4 @@ mod inner {
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub use inner::{CpuidX86, cpu_score};
+pub use inner::{cpu_score, CpuidX86};

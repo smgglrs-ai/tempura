@@ -336,8 +336,13 @@ mod tests {
     fn ring_allreduce_world_one_is_noop() {
         use tp_ring::mem::MemWorld;
         let mem = MemWorld::new(1, 8, 4, 2);
-        let cfg =
-            tp_ring::schedule::RingConfig { rank: 0, world: 1, elems: 8, seg_elems: 4, slots: 2 };
+        let cfg = tp_ring::schedule::RingConfig {
+            rank: 0,
+            world: 1,
+            elems: 8,
+            seg_elems: 4,
+            slots: 2,
+        };
         let ar = RingAllReduce::new(mem.wire(0), cfg);
         let mut data = vec![1.0f32, 2.0, 3.0];
         ar.sum_in_place(&mut data).unwrap();
@@ -402,10 +407,7 @@ mod tests {
                     for c in 0..world as usize {
                         expected.extend_from_slice(&contribs[c]);
                     }
-                    assert_eq!(
-                        buf, &expected,
-                        "AG world {world} elems {elems} rank {r}"
-                    );
+                    assert_eq!(buf, &expected, "AG world {world} elems {elems} rank {r}");
                 }
             }
         }
@@ -440,8 +442,13 @@ mod tests {
         CpuAllReduce.allgather_in_place(&mut data).unwrap();
         assert_eq!(data, vec![1.0, 2.0, 3.0]);
         let mem1 = MemWorld::new(1, 8, 4, 2);
-        let cfg1 =
-            tp_ring::schedule::RingConfig { rank: 0, world: 1, elems: 8, seg_elems: 4, slots: 2 };
+        let cfg1 = tp_ring::schedule::RingConfig {
+            rank: 0,
+            world: 1,
+            elems: 8,
+            seg_elems: 4,
+            slots: 2,
+        };
         let ar1 = RingAllReduce::new(mem1.wire(0), cfg1);
         ar1.allgather_in_place(&mut data).unwrap();
         assert_eq!(data, vec![1.0, 2.0, 3.0]);

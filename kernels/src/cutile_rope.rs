@@ -187,11 +187,7 @@ pub mod kernels {
     /// Power-of-two halves only (the `[HALF_DIM]` partition); callers gate
     /// on `CutileRoPE::tile_geometry(head_dim).is_none()`.
     #[cutile::entry()]
-    pub fn cutile_rope_rows_batch<
-        const HALF_DIM: i32,
-        const N_HEADS: i32,
-        const SRC_TILES: i32,
-    >(
+    pub fn cutile_rope_rows_batch<const HALF_DIM: i32, const N_HEADS: i32, const SRC_TILES: i32>(
         z: &mut Tensor<f32, { [HALF_DIM] }>,
         x: &Tensor<f32, { [-1] }>,
         cos_rows: &Tensor<f32, { [-1] }>,
@@ -335,7 +331,6 @@ pub mod kernels {
             z.store(second.partition(shape![HALF_DIM]).load([sh]));
         }
     }
-
 }
 
 /// Pre-allocated device buffers for zero-allocation RoPE calls.
@@ -478,7 +473,8 @@ impl CutileRoPE {
 
     /// Initialise with a specific CUDA device ordinal.
     pub fn with_device(ordinal: usize) -> Result<Self> {
-        let device = Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+        let device =
+            Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
         let stream = device
             .primary_context()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -575,7 +571,12 @@ impl CutileRoPE {
     /// Returns `None` when no table has been precomputed.
     pub fn table_ptrs(
         &self,
-    ) -> Option<(cuda_core::sys::CUdeviceptr, cuda_core::sys::CUdeviceptr, usize, usize)> {
+    ) -> Option<(
+        cuda_core::sys::CUdeviceptr,
+        cuda_core::sys::CUdeviceptr,
+        usize,
+        usize,
+    )> {
         let cos = self.cos_table.as_ref()?;
         let sin = self.sin_table.as_ref()?;
         Some((
@@ -982,7 +983,8 @@ impl CutileRoPE {
     ) -> Result<Arc<Tensor<f32>>> {
         let num_sh = seq_len * n_heads;
         if head_dim != scratch.head_dim {
-            return self.forward_device(x_dev, positions, seq_len, n_heads, head_dim, theta, stream);
+            return self
+                .forward_device(x_dev, positions, seq_len, n_heads, head_dim, theta, stream);
         }
         if !head_dim.is_multiple_of(2) {
             return Err(KernelError::InvalidConfig(format!(
@@ -1006,14 +1008,7 @@ impl CutileRoPE {
                     let pos = positions[0] as usize;
                     if pos < self.table_max_pos {
                         return self.forward_device_scratch_from_table(
-                            x_dev,
-                            pos as i32,
-                            n_heads,
-                            head_dim,
-                            half,
-                            cos_t,
-                            sin_t,
-                            scratch,
+                            x_dev, pos as i32, n_heads, head_dim, half, cos_t, sin_t, scratch,
                             stream,
                         );
                     }
@@ -1160,9 +1155,18 @@ impl CutileRoPE {
         // cap_num_sh = n_heads and num_sh = seq_len*n_heads = n_heads. They are equal
         // so the scratch tensors already have exactly the right number of elements.
         let x_first_flat = scratch.x_first.take().expect("RopeScratch x_first missing");
-        let x_second_flat = scratch.x_second.take().expect("RopeScratch x_second missing");
-        let out_first_flat = scratch.out_first.take().expect("RopeScratch out_first missing");
-        let out_second_flat = scratch.out_second.take().expect("RopeScratch out_second missing");
+        let x_second_flat = scratch
+            .x_second
+            .take()
+            .expect("RopeScratch x_second missing");
+        let out_first_flat = scratch
+            .out_first
+            .take()
+            .expect("RopeScratch out_first missing");
+        let out_second_flat = scratch
+            .out_second
+            .take()
+            .expect("RopeScratch out_second missing");
 
         // SAFETY: tensors are read/written only after the final stream.synchronize().
         let (x_first_dev, x_second_dev, _x) = unsafe {
@@ -1199,8 +1203,7 @@ impl CutileRoPE {
         let first_arc: Arc<Tensor<f32>> = Arc::new(out_f.unpartition());
         let second_arc: Arc<Tensor<f32>> = Arc::new(out_s.unpartition());
 
-        let z_tensor_part = z_tensor
-            .partition([half]);
+        let z_tensor_part = z_tensor.partition([half]);
 
         let (z_t, of_ret, os_ret) = unsafe {
             kernels::cutile_interleave(z_tensor_part, first_arc, second_arc)
@@ -1588,15 +1591,10 @@ impl CutileRoPE {
             (z_t, c_ret, s_ret)
         } else {
             let (z_t, _x, c_ret, s_ret) = unsafe {
-                kernels::cutile_rope_interleaved(
-                    z_tensor.partition([half]),
-                    x_flat,
-                    cos_t,
-                    sin_t,
-                )
-                .generics(vec![half.to_string()])
-                .async_on(stream)
-                .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+                kernels::cutile_rope_interleaved(z_tensor.partition([half]), x_flat, cos_t, sin_t)
+                    .generics(vec![half.to_string()])
+                    .async_on(stream)
+                    .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             };
             (z_t, c_ret, s_ret)
         };
@@ -1666,10 +1664,20 @@ impl CutileRoPE {
                 "head_dim must be even, got {head_dim}"
             )));
         }
-        debug_assert_eq!(self.table_half_dim, half,
-            "row buffers must match the precomputed table's half dim");
-        debug_assert_eq!(cos_row.size(), half, "cos_row must hold exactly one table row");
-        debug_assert_eq!(sin_row.size(), half, "sin_row must hold exactly one table row");
+        debug_assert_eq!(
+            self.table_half_dim, half,
+            "row buffers must match the precomputed table's half dim"
+        );
+        debug_assert_eq!(
+            cos_row.size(),
+            half,
+            "cos_row must hold exactly one table row"
+        );
+        debug_assert_eq!(
+            sin_row.size(),
+            half,
+            "sin_row must hold exactly one table row"
+        );
         self.rope_launch_from_table(x_dev, 0, head_dim, half, cos_row, sin_row, scratch, stream)
     }
 
@@ -1823,9 +1831,18 @@ impl CutileRoPE {
             });
 
         let x_first_flat = scratch.x_first.take().expect("RopeScratch x_first missing");
-        let x_second_flat = scratch.x_second.take().expect("RopeScratch x_second missing");
-        let out_first_flat = scratch.out_first.take().expect("RopeScratch out_first missing");
-        let out_second_flat = scratch.out_second.take().expect("RopeScratch out_second missing");
+        let x_second_flat = scratch
+            .x_second
+            .take()
+            .expect("RopeScratch x_second missing");
+        let out_first_flat = scratch
+            .out_first
+            .take()
+            .expect("RopeScratch out_first missing");
+        let out_second_flat = scratch
+            .out_second
+            .take()
+            .expect("RopeScratch out_second missing");
 
         let (x_first_dev, x_second_dev, _x) = unsafe {
             kernels::cutile_deinterleave(
@@ -1859,8 +1876,7 @@ impl CutileRoPE {
         let first_arc: Arc<Tensor<f32>> = Arc::new(out_f.unpartition());
         let second_arc: Arc<Tensor<f32>> = Arc::new(out_s.unpartition());
 
-        let z_tensor_part = z_tensor
-            .partition([half]);
+        let z_tensor_part = z_tensor.partition([half]);
 
         let (z_t, of_ret, os_ret) = unsafe {
             kernels::cutile_interleave(z_tensor_part, first_arc, second_arc)
@@ -1963,7 +1979,6 @@ impl CutileRoPE {
     }
 }
 
-
 #[cfg(test)]
 mod partial_tests {
     use super::*;
@@ -2047,10 +2062,7 @@ mod partial_tests {
                 &stream,
             )
             .expect("partial rope");
-        let got = out
-            .to_host_vec()
-            .sync_on(&stream)
-            .expect("download");
+        let got = out.to_host_vec().sync_on(&stream).expect("download");
         let want = partial_rope_ref(&x, m, heads, head_dim, rope_dim, &positions, theta);
         for i in 0..want.len() {
             assert!(

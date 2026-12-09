@@ -303,7 +303,7 @@ unsafe impl Send for ComputeParams {}
 pub struct ThreadpoolShared {
     // Condition variable + mutex for worker sleep/wake (cond + mutex).
     pub mutex: Mutex<()>,
-    pub cond:  Condvar,
+    pub cond: Condvar,
 
     // Atomic scheduling state.
     /// Encodes (graph_gen << N_THREADS_BITS) | n_active_threads.
@@ -315,7 +315,7 @@ pub struct ThreadpoolShared {
     /// Next matmul chunk to claim (shared work-stealing counter).
     pub current_chunk: AtomicI32,
 
-    pub stop:  AtomicBool,
+    pub stop: AtomicBool,
     pub pause: AtomicBool,
     /// Abort marker: -1 = none, else = node index that triggered abort.
     pub abort: AtomicI32,
@@ -356,11 +356,11 @@ pub struct Threadpool {
 /// Parameters for creating a new threadpool (ggml_threadpool_params).
 pub struct ThreadpoolParams {
     pub n_threads: usize,
-    pub prio:      SchedPrio,
-    pub poll:      u32,
-    pub cpumask:   [bool; MAX_N_THREADS],
+    pub prio: SchedPrio,
+    pub poll: u32,
+    pub cpumask: [bool; MAX_N_THREADS],
     pub strict_cpu: bool,
-    pub paused:    bool,
+    pub paused: bool,
 }
 
 impl ThreadpoolParams {
@@ -383,18 +383,18 @@ impl Threadpool {
     /// (the caller will assign them before each `graph_compute` call).
     pub fn new(params: &ThreadpoolParams) -> Arc<Self> {
         let shared = Arc::new(ThreadpoolShared {
-            mutex:           Mutex::new(()),
-            cond:            Condvar::new(),
-            n_graph:         AtomicI32::new(0),
-            n_barrier:       AtomicI32::new(0),
+            mutex: Mutex::new(()),
+            cond: Condvar::new(),
+            n_graph: AtomicI32::new(0),
+            n_barrier: AtomicI32::new(0),
             n_barrier_passed: AtomicI32::new(0),
-            current_chunk:   AtomicI32::new(0),
-            stop:            AtomicBool::new(false),
-            pause:           AtomicBool::new(params.paused),
-            abort:           AtomicI32::new(-1),
-            prio:            params.prio,
-            poll:            params.poll,
-            n_threads:       params.n_threads,
+            current_chunk: AtomicI32::new(0),
+            stop: AtomicBool::new(false),
+            pause: AtomicBool::new(params.paused),
+            abort: AtomicI32::new(-1),
+            prio: params.prio,
+            poll: params.poll,
+            n_threads: params.n_threads,
         });
 
         let mut handles = Vec::with_capacity(params.n_threads.saturating_sub(1));
@@ -406,7 +406,7 @@ impl Threadpool {
                 cpumask: [false; MAX_N_THREADS],
                 threadpool: Arc::clone(&shared),
                 last_graph: 0,
-                pending:    false,
+                pending: false,
             };
             let handle = thread::spawn(move || {
                 graph_compute_secondary_thread(state);
@@ -698,109 +698,109 @@ pub fn get_n_tasks(node: &GgmlTensor, n_threads: usize) -> usize {
 /// The concrete implementation is provided by higher-level modules.
 pub trait OpDispatch {
     // element-wise / reduction
-    fn forward_dup         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_add         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_add_id      (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_add1        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_acc         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_sub         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_mul         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_div         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_sqr         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_sqrt        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_log         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_sin         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_cos         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_sum         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_sum_rows    (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_cumsum      (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_mean        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_argmax      (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_count_equal (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_repeat      (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_repeat_back (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_concat      (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_silu_back   (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_dup(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_add(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_add_id(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_add1(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_acc(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_sub(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_mul(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_div(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_sqr(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_sqrt(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_log(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_sin(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_cos(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_sum(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_sum_rows(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_cumsum(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_mean(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_argmax(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_count_equal(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_repeat(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_repeat_back(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_concat(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_silu_back(&self, params: &ComputeParams, node: &GgmlTensor);
     // normalization
-    fn forward_norm            (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_rms_norm        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_rms_norm_back   (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_group_norm      (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_l2_norm         (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_norm(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_rms_norm(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_rms_norm_back(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_group_norm(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_l2_norm(&self, params: &ComputeParams, node: &GgmlTensor);
     // matmul (routes to mul_mat_llama.rs)
-    fn forward_mul_mat    (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_mul_mat_id (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_out_prod   (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_mul_mat(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_mul_mat_id(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_out_prod(&self, params: &ComputeParams, node: &GgmlTensor);
     // linear algebra
-    fn forward_scale           (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_set             (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_cpy             (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_cont            (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_get_rows        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_get_rows_back   (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_set_rows        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_diag            (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_diag_mask_inf   (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_diag_mask_zero  (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_soft_max        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_soft_max_back   (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_rope            (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_rope_back       (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_clamp           (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_scale(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_set(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_cpy(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_cont(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_get_rows(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_get_rows_back(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_set_rows(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_diag(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_diag_mask_inf(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_diag_mask_zero(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_soft_max(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_soft_max_back(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_rope(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_rope_back(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_clamp(&self, params: &ComputeParams, node: &GgmlTensor);
     // conv / pool / spatial
-    fn forward_conv_transpose_1d (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_im2col            (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_im2col_back       (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_im2col_3d         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_col2im_1d         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_conv_2d           (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_conv_3d           (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_conv_2d_dw        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_conv_transpose_2d (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_pool_1d           (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_pool_2d           (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_pool_2d_back      (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_upscale           (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_pad               (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_pad_reflect_1d    (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_roll              (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_arange            (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_conv_transpose_1d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_im2col(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_im2col_back(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_im2col_3d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_col2im_1d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_conv_2d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_conv_3d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_conv_2d_dw(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_conv_transpose_2d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_pool_1d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_pool_2d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_pool_2d_back(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_upscale(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_pad(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_pad_reflect_1d(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_roll(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_arange(&self, params: &ComputeParams, node: &GgmlTensor);
     fn forward_timestep_embedding(&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_argsort           (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_top_k             (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_leaky_relu        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_tri               (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_fill              (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_argsort(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_top_k(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_leaky_relu(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_tri(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_fill(&self, params: &ComputeParams, node: &GgmlTensor);
     // attention / ssm / rwkv
-    fn forward_flash_attn_ext    (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_flash_attn_back   (&self, params: &ComputeParams, node: &GgmlTensor, masked: bool);
-    fn forward_ssm_conv          (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_ssm_scan          (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_win_part          (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_win_unpart        (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_unary             (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_glu               (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_get_rel_pos       (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_add_rel_pos       (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_rwkv_wkv6         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_gla               (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_rwkv_wkv7         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_solve_tri         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_gated_delta_net   (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_lightning_indexer (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_dsv4_hc_comb      (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_dsv4_hc_pre       (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_dsv4_hc_post      (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_flash_attn_ext(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_flash_attn_back(&self, params: &ComputeParams, node: &GgmlTensor, masked: bool);
+    fn forward_ssm_conv(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_ssm_scan(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_win_part(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_win_unpart(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_unary(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_glu(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_get_rel_pos(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_add_rel_pos(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_rwkv_wkv6(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_gla(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_rwkv_wkv7(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_solve_tri(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_gated_delta_net(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_lightning_indexer(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_dsv4_hc_comb(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_dsv4_hc_pre(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_dsv4_hc_post(&self, params: &ComputeParams, node: &GgmlTensor);
     // custom
-    fn forward_map_custom1       (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_map_custom2       (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_map_custom3       (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_custom            (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_map_custom1(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_map_custom2(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_map_custom3(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_custom(&self, params: &ComputeParams, node: &GgmlTensor);
     // loss / opt
-    fn forward_cross_entropy_loss     (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_cross_entropy_loss(&self, params: &ComputeParams, node: &GgmlTensor);
     fn forward_cross_entropy_loss_back(&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_opt_step_adamw         (&self, params: &ComputeParams, node: &GgmlTensor);
-    fn forward_opt_step_sgd           (&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_opt_step_adamw(&self, params: &ComputeParams, node: &GgmlTensor);
+    fn forward_opt_step_sgd(&self, params: &ComputeParams, node: &GgmlTensor);
 }
 
 /// Translated from `ggml_compute_forward` (ggml-cpu.c lines 1744-2177).
@@ -808,116 +808,112 @@ pub trait OpDispatch {
 /// Dispatches `params` and `node` to the concrete operator implementation
 /// via the `OpDispatch` trait.  GGML_OP_NONE / RESHAPE / PERMUTE / VIEW /
 /// TRANSPOSE are no-ops (return immediately).
-pub fn compute_forward<D: OpDispatch>(
-    dispatch: &D,
-    params:   &ComputeParams,
-    node:     &GgmlTensor,
-) {
+pub fn compute_forward<D: OpDispatch>(dispatch: &D, params: &ComputeParams, node: &GgmlTensor) {
     if node.op.is_nop() || node.is_empty() {
         return;
     }
 
     match node.op {
-        GgmlOp::Dup            => dispatch.forward_dup(params, node),
-        GgmlOp::Add            => dispatch.forward_add(params, node),
-        GgmlOp::AddId          => dispatch.forward_add_id(params, node),
-        GgmlOp::Add1           => dispatch.forward_add1(params, node),
-        GgmlOp::Acc            => dispatch.forward_acc(params, node),
-        GgmlOp::Sub            => dispatch.forward_sub(params, node),
-        GgmlOp::Mul            => dispatch.forward_mul(params, node),
-        GgmlOp::Div            => dispatch.forward_div(params, node),
-        GgmlOp::Sqr            => dispatch.forward_sqr(params, node),
-        GgmlOp::Sqrt           => dispatch.forward_sqrt(params, node),
-        GgmlOp::Log            => dispatch.forward_log(params, node),
-        GgmlOp::Sin            => dispatch.forward_sin(params, node),
-        GgmlOp::Cos            => dispatch.forward_cos(params, node),
-        GgmlOp::Sum            => dispatch.forward_sum(params, node),
-        GgmlOp::SumRows        => dispatch.forward_sum_rows(params, node),
-        GgmlOp::Cumsum         => dispatch.forward_cumsum(params, node),
-        GgmlOp::Mean           => dispatch.forward_mean(params, node),
-        GgmlOp::Argmax         => dispatch.forward_argmax(params, node),
-        GgmlOp::CountEqual     => dispatch.forward_count_equal(params, node),
-        GgmlOp::Repeat         => dispatch.forward_repeat(params, node),
-        GgmlOp::RepeatBack     => dispatch.forward_repeat_back(params, node),
-        GgmlOp::Concat         => dispatch.forward_concat(params, node),
-        GgmlOp::SiluBack       => dispatch.forward_silu_back(params, node),
-        GgmlOp::Norm           => dispatch.forward_norm(params, node),
-        GgmlOp::RmsNorm        => dispatch.forward_rms_norm(params, node),
-        GgmlOp::RmsNormBack    => dispatch.forward_rms_norm_back(params, node),
-        GgmlOp::GroupNorm      => dispatch.forward_group_norm(params, node),
-        GgmlOp::L2Norm         => dispatch.forward_l2_norm(params, node),
-        GgmlOp::MulMat         => dispatch.forward_mul_mat(params, node),
-        GgmlOp::MulMatId       => dispatch.forward_mul_mat_id(params, node),
-        GgmlOp::OutProd        => dispatch.forward_out_prod(params, node),
-        GgmlOp::Scale          => dispatch.forward_scale(params, node),
-        GgmlOp::Set            => dispatch.forward_set(params, node),
-        GgmlOp::Cpy            => dispatch.forward_cpy(params, node),
-        GgmlOp::Cont           => dispatch.forward_cont(params, node),
-        GgmlOp::GetRows        => dispatch.forward_get_rows(params, node),
-        GgmlOp::GetRowsBack    => dispatch.forward_get_rows_back(params, node),
-        GgmlOp::SetRows        => dispatch.forward_set_rows(params, node),
-        GgmlOp::Diag           => dispatch.forward_diag(params, node),
-        GgmlOp::DiagMaskInf    => dispatch.forward_diag_mask_inf(params, node),
-        GgmlOp::DiagMaskZero   => dispatch.forward_diag_mask_zero(params, node),
-        GgmlOp::SoftMax        => dispatch.forward_soft_max(params, node),
-        GgmlOp::SoftMaxBack    => dispatch.forward_soft_max_back(params, node),
-        GgmlOp::Rope           => dispatch.forward_rope(params, node),
-        GgmlOp::RopeBack       => dispatch.forward_rope_back(params, node),
-        GgmlOp::Clamp          => dispatch.forward_clamp(params, node),
+        GgmlOp::Dup => dispatch.forward_dup(params, node),
+        GgmlOp::Add => dispatch.forward_add(params, node),
+        GgmlOp::AddId => dispatch.forward_add_id(params, node),
+        GgmlOp::Add1 => dispatch.forward_add1(params, node),
+        GgmlOp::Acc => dispatch.forward_acc(params, node),
+        GgmlOp::Sub => dispatch.forward_sub(params, node),
+        GgmlOp::Mul => dispatch.forward_mul(params, node),
+        GgmlOp::Div => dispatch.forward_div(params, node),
+        GgmlOp::Sqr => dispatch.forward_sqr(params, node),
+        GgmlOp::Sqrt => dispatch.forward_sqrt(params, node),
+        GgmlOp::Log => dispatch.forward_log(params, node),
+        GgmlOp::Sin => dispatch.forward_sin(params, node),
+        GgmlOp::Cos => dispatch.forward_cos(params, node),
+        GgmlOp::Sum => dispatch.forward_sum(params, node),
+        GgmlOp::SumRows => dispatch.forward_sum_rows(params, node),
+        GgmlOp::Cumsum => dispatch.forward_cumsum(params, node),
+        GgmlOp::Mean => dispatch.forward_mean(params, node),
+        GgmlOp::Argmax => dispatch.forward_argmax(params, node),
+        GgmlOp::CountEqual => dispatch.forward_count_equal(params, node),
+        GgmlOp::Repeat => dispatch.forward_repeat(params, node),
+        GgmlOp::RepeatBack => dispatch.forward_repeat_back(params, node),
+        GgmlOp::Concat => dispatch.forward_concat(params, node),
+        GgmlOp::SiluBack => dispatch.forward_silu_back(params, node),
+        GgmlOp::Norm => dispatch.forward_norm(params, node),
+        GgmlOp::RmsNorm => dispatch.forward_rms_norm(params, node),
+        GgmlOp::RmsNormBack => dispatch.forward_rms_norm_back(params, node),
+        GgmlOp::GroupNorm => dispatch.forward_group_norm(params, node),
+        GgmlOp::L2Norm => dispatch.forward_l2_norm(params, node),
+        GgmlOp::MulMat => dispatch.forward_mul_mat(params, node),
+        GgmlOp::MulMatId => dispatch.forward_mul_mat_id(params, node),
+        GgmlOp::OutProd => dispatch.forward_out_prod(params, node),
+        GgmlOp::Scale => dispatch.forward_scale(params, node),
+        GgmlOp::Set => dispatch.forward_set(params, node),
+        GgmlOp::Cpy => dispatch.forward_cpy(params, node),
+        GgmlOp::Cont => dispatch.forward_cont(params, node),
+        GgmlOp::GetRows => dispatch.forward_get_rows(params, node),
+        GgmlOp::GetRowsBack => dispatch.forward_get_rows_back(params, node),
+        GgmlOp::SetRows => dispatch.forward_set_rows(params, node),
+        GgmlOp::Diag => dispatch.forward_diag(params, node),
+        GgmlOp::DiagMaskInf => dispatch.forward_diag_mask_inf(params, node),
+        GgmlOp::DiagMaskZero => dispatch.forward_diag_mask_zero(params, node),
+        GgmlOp::SoftMax => dispatch.forward_soft_max(params, node),
+        GgmlOp::SoftMaxBack => dispatch.forward_soft_max_back(params, node),
+        GgmlOp::Rope => dispatch.forward_rope(params, node),
+        GgmlOp::RopeBack => dispatch.forward_rope_back(params, node),
+        GgmlOp::Clamp => dispatch.forward_clamp(params, node),
         GgmlOp::ConvTranspose1d => dispatch.forward_conv_transpose_1d(params, node),
-        GgmlOp::Im2col         => dispatch.forward_im2col(params, node),
-        GgmlOp::Im2colBack     => dispatch.forward_im2col_back(params, node),
-        GgmlOp::Im2col3d       => dispatch.forward_im2col_3d(params, node),
-        GgmlOp::Col2im1d       => dispatch.forward_col2im_1d(params, node),
-        GgmlOp::Conv2d         => dispatch.forward_conv_2d(params, node),
-        GgmlOp::Conv3d         => dispatch.forward_conv_3d(params, node),
-        GgmlOp::Conv2dDw       => dispatch.forward_conv_2d_dw(params, node),
+        GgmlOp::Im2col => dispatch.forward_im2col(params, node),
+        GgmlOp::Im2colBack => dispatch.forward_im2col_back(params, node),
+        GgmlOp::Im2col3d => dispatch.forward_im2col_3d(params, node),
+        GgmlOp::Col2im1d => dispatch.forward_col2im_1d(params, node),
+        GgmlOp::Conv2d => dispatch.forward_conv_2d(params, node),
+        GgmlOp::Conv3d => dispatch.forward_conv_3d(params, node),
+        GgmlOp::Conv2dDw => dispatch.forward_conv_2d_dw(params, node),
         GgmlOp::ConvTranspose2d => dispatch.forward_conv_transpose_2d(params, node),
-        GgmlOp::Pool1d         => dispatch.forward_pool_1d(params, node),
-        GgmlOp::Pool2d         => dispatch.forward_pool_2d(params, node),
-        GgmlOp::Pool2dBack     => dispatch.forward_pool_2d_back(params, node),
-        GgmlOp::Upscale        => dispatch.forward_upscale(params, node),
-        GgmlOp::Pad            => dispatch.forward_pad(params, node),
-        GgmlOp::PadReflect1d   => dispatch.forward_pad_reflect_1d(params, node),
-        GgmlOp::Roll           => dispatch.forward_roll(params, node),
-        GgmlOp::Arange         => dispatch.forward_arange(params, node),
+        GgmlOp::Pool1d => dispatch.forward_pool_1d(params, node),
+        GgmlOp::Pool2d => dispatch.forward_pool_2d(params, node),
+        GgmlOp::Pool2dBack => dispatch.forward_pool_2d_back(params, node),
+        GgmlOp::Upscale => dispatch.forward_upscale(params, node),
+        GgmlOp::Pad => dispatch.forward_pad(params, node),
+        GgmlOp::PadReflect1d => dispatch.forward_pad_reflect_1d(params, node),
+        GgmlOp::Roll => dispatch.forward_roll(params, node),
+        GgmlOp::Arange => dispatch.forward_arange(params, node),
         GgmlOp::TimestepEmbedding => dispatch.forward_timestep_embedding(params, node),
-        GgmlOp::Argsort        => dispatch.forward_argsort(params, node),
-        GgmlOp::TopK           => dispatch.forward_top_k(params, node),
-        GgmlOp::LeakyRelu      => dispatch.forward_leaky_relu(params, node),
-        GgmlOp::Tri            => dispatch.forward_tri(params, node),
-        GgmlOp::Fill           => dispatch.forward_fill(params, node),
-        GgmlOp::FlashAttnExt   => dispatch.forward_flash_attn_ext(params, node),
-        GgmlOp::FlashAttnBack  => {
+        GgmlOp::Argsort => dispatch.forward_argsort(params, node),
+        GgmlOp::TopK => dispatch.forward_top_k(params, node),
+        GgmlOp::LeakyRelu => dispatch.forward_leaky_relu(params, node),
+        GgmlOp::Tri => dispatch.forward_tri(params, node),
+        GgmlOp::Fill => dispatch.forward_fill(params, node),
+        GgmlOp::FlashAttnExt => dispatch.forward_flash_attn_ext(params, node),
+        GgmlOp::FlashAttnBack => {
             // masked = op_params[0] != 0  (C: t != 0, where t is i32 from op_params[0])
             let masked = node.op_param0 != 0;
             dispatch.forward_flash_attn_back(params, node, masked);
         }
-        GgmlOp::SsmConv        => dispatch.forward_ssm_conv(params, node),
-        GgmlOp::SsmScan        => dispatch.forward_ssm_scan(params, node),
-        GgmlOp::WinPart        => dispatch.forward_win_part(params, node),
-        GgmlOp::WinUnpart      => dispatch.forward_win_unpart(params, node),
-        GgmlOp::Unary          => dispatch.forward_unary(params, node),
-        GgmlOp::Glu            => dispatch.forward_glu(params, node),
-        GgmlOp::GetRelPos      => dispatch.forward_get_rel_pos(params, node),
-        GgmlOp::AddRelPos      => dispatch.forward_add_rel_pos(params, node),
-        GgmlOp::RwkvWkv6       => dispatch.forward_rwkv_wkv6(params, node),
+        GgmlOp::SsmConv => dispatch.forward_ssm_conv(params, node),
+        GgmlOp::SsmScan => dispatch.forward_ssm_scan(params, node),
+        GgmlOp::WinPart => dispatch.forward_win_part(params, node),
+        GgmlOp::WinUnpart => dispatch.forward_win_unpart(params, node),
+        GgmlOp::Unary => dispatch.forward_unary(params, node),
+        GgmlOp::Glu => dispatch.forward_glu(params, node),
+        GgmlOp::GetRelPos => dispatch.forward_get_rel_pos(params, node),
+        GgmlOp::AddRelPos => dispatch.forward_add_rel_pos(params, node),
+        GgmlOp::RwkvWkv6 => dispatch.forward_rwkv_wkv6(params, node),
         GgmlOp::GatedLinearAttn => dispatch.forward_gla(params, node),
-        GgmlOp::RwkvWkv7       => dispatch.forward_rwkv_wkv7(params, node),
-        GgmlOp::SolveTri       => dispatch.forward_solve_tri(params, node),
-        GgmlOp::GatedDeltaNet  => dispatch.forward_gated_delta_net(params, node),
+        GgmlOp::RwkvWkv7 => dispatch.forward_rwkv_wkv7(params, node),
+        GgmlOp::SolveTri => dispatch.forward_solve_tri(params, node),
+        GgmlOp::GatedDeltaNet => dispatch.forward_gated_delta_net(params, node),
         GgmlOp::LightningIndexer => dispatch.forward_lightning_indexer(params, node),
-        GgmlOp::Dsv4HcComb     => dispatch.forward_dsv4_hc_comb(params, node),
-        GgmlOp::Dsv4HcPre      => dispatch.forward_dsv4_hc_pre(params, node),
-        GgmlOp::Dsv4HcPost     => dispatch.forward_dsv4_hc_post(params, node),
-        GgmlOp::MapCustom1     => dispatch.forward_map_custom1(params, node),
-        GgmlOp::MapCustom2     => dispatch.forward_map_custom2(params, node),
-        GgmlOp::MapCustom3     => dispatch.forward_map_custom3(params, node),
-        GgmlOp::Custom         => dispatch.forward_custom(params, node),
-        GgmlOp::CrossEntropyLoss      => dispatch.forward_cross_entropy_loss(params, node),
-        GgmlOp::CrossEntropyLossBack  => dispatch.forward_cross_entropy_loss_back(params, node),
-        GgmlOp::OptStepAdamW   => dispatch.forward_opt_step_adamw(params, node),
-        GgmlOp::OptStepSgd     => dispatch.forward_opt_step_sgd(params, node),
+        GgmlOp::Dsv4HcComb => dispatch.forward_dsv4_hc_comb(params, node),
+        GgmlOp::Dsv4HcPre => dispatch.forward_dsv4_hc_pre(params, node),
+        GgmlOp::Dsv4HcPost => dispatch.forward_dsv4_hc_post(params, node),
+        GgmlOp::MapCustom1 => dispatch.forward_map_custom1(params, node),
+        GgmlOp::MapCustom2 => dispatch.forward_map_custom2(params, node),
+        GgmlOp::MapCustom3 => dispatch.forward_map_custom3(params, node),
+        GgmlOp::Custom => dispatch.forward_custom(params, node),
+        GgmlOp::CrossEntropyLoss => dispatch.forward_cross_entropy_loss(params, node),
+        GgmlOp::CrossEntropyLossBack => dispatch.forward_cross_entropy_loss_back(params, node),
+        GgmlOp::OptStepAdamW => dispatch.forward_opt_step_adamw(params, node),
+        GgmlOp::OptStepSgd => dispatch.forward_opt_step_sgd(params, node),
         // Explicit no-ops (already handled by is_nop() above, listed for exhaustiveness).
         GgmlOp::None | GgmlOp::Reshape | GgmlOp::Permute | GgmlOp::View | GgmlOp::Transpose => {}
         GgmlOp::Count => panic!("GgmlOp::Count is not a valid compute op"),
@@ -940,9 +936,9 @@ pub fn compute_forward<D: OpDispatch>(
 /// `cplan`    -- the compute plan (work buffer, abort callback, etc.).
 /// `dispatch` -- operator implementations.
 pub fn graph_compute_thread<D: OpDispatch>(
-    state:    &ComputeState,
-    cgraph:   &GgmlCgraph<'_>,
-    cplan:    &GgmlCplan,
+    state: &ComputeState,
+    cgraph: &GgmlCgraph<'_>,
+    cplan: &GgmlCplan,
     dispatch: &D,
 ) {
     let tp = &state.threadpool;
@@ -950,12 +946,12 @@ pub fn graph_compute_thread<D: OpDispatch>(
     let n_threads = (tp.n_graph.load(Ordering::Relaxed) & N_THREADS_MASK) as usize;
 
     let mut params = ComputeParams {
-        ith:        state.ith,
-        nth:        n_threads,
-        wsize:      cplan.work_data.len(),
-        wdata:      cplan.work_data.as_ptr() as *mut u8,
+        ith: state.ith,
+        nth: n_threads,
+        wsize: cplan.work_data.len(),
+        wdata: cplan.work_data.as_ptr() as *mut u8,
         threadpool: Arc::clone(tp),
-        use_ref:    cplan.use_ref,
+        use_ref: cplan.use_ref,
     };
 
     let abort_at = tp.abort.load(Ordering::Relaxed);
@@ -1015,7 +1011,7 @@ fn thread_ready(state: &ComputeState) -> bool {
     if state.pending || tp.stop.load(Ordering::Relaxed) || tp.pause.load(Ordering::Relaxed) {
         return true;
     }
-    let n_graph   = tp.n_graph.load(Ordering::Relaxed);
+    let n_graph = tp.n_graph.load(Ordering::Relaxed);
     let n_threads = n_graph & N_THREADS_MASK;
     if n_graph != state.last_graph {
         return true;
@@ -1042,10 +1038,10 @@ fn check_for_work(state: &mut ComputeState) -> bool {
         // Sync with seq-cst fence (ggml_graph_compute_thread_sync).
         std::sync::atomic::fence(Ordering::SeqCst);
         // Update pending flag.
-        let n_graph   = tp.n_graph.load(Ordering::Relaxed);
+        let n_graph = tp.n_graph.load(Ordering::Relaxed);
         let n_threads = (n_graph & N_THREADS_MASK) as usize;
         if n_graph != state.last_graph {
-            state.pending    = state.ith < n_threads;
+            state.pending = state.ith < n_threads;
             state.last_graph = n_graph;
         }
         return state.pending;
@@ -1056,10 +1052,10 @@ fn check_for_work(state: &mut ComputeState) -> bool {
     drop(tp.cond.wait_while(guard, |_| !thread_ready(state)).unwrap());
 
     // Recheck pending.
-    let n_graph   = tp.n_graph.load(Ordering::Relaxed);
+    let n_graph = tp.n_graph.load(Ordering::Relaxed);
     let n_threads = (n_graph & N_THREADS_MASK) as usize;
     if n_graph != state.last_graph {
-        state.pending    = state.ith < n_threads;
+        state.pending = state.ith < n_threads;
         state.last_graph = n_graph;
     }
     state.pending
@@ -1159,10 +1155,10 @@ pub enum GgmlStatus {
 /// The `dispatch` object provides the actual operator implementations and
 /// must be `Send + Sync` so that worker threads can call it concurrently.
 pub fn graph_compute<D>(
-    cgraph:     &GgmlCgraph<'_>,
-    cplan:      &mut GgmlCplan,
+    cgraph: &GgmlCgraph<'_>,
+    cplan: &mut GgmlCplan,
     threadpool: Option<Arc<ThreadpoolShared>>,
-    dispatch:   &D,
+    dispatch: &D,
 ) -> GgmlStatus
 where
     D: OpDispatch + Send + Sync,
@@ -1183,18 +1179,18 @@ where
             disposable = true;
             let params = ThreadpoolParams::default(n_threads);
             Arc::new(ThreadpoolShared {
-                mutex:            Mutex::new(()),
-                cond:             Condvar::new(),
-                n_graph:          AtomicI32::new(0),
-                n_barrier:        AtomicI32::new(0),
+                mutex: Mutex::new(()),
+                cond: Condvar::new(),
+                n_graph: AtomicI32::new(0),
+                n_barrier: AtomicI32::new(0),
                 n_barrier_passed: AtomicI32::new(0),
-                current_chunk:    AtomicI32::new(0),
-                stop:             AtomicBool::new(false),
-                pause:            AtomicBool::new(false),
-                abort:            AtomicI32::new(-1),
-                prio:             params.prio,
-                poll:             params.poll,
-                n_threads:        params.n_threads,
+                current_chunk: AtomicI32::new(0),
+                stop: AtomicBool::new(false),
+                pause: AtomicBool::new(false),
+                abort: AtomicI32::new(-1),
+                prio: params.prio,
+                poll: params.poll,
+                n_threads: params.n_threads,
             })
         }
     };
@@ -1211,11 +1207,11 @@ where
 
     // Thread 0 runs the compute loop directly.
     let state0 = ComputeState {
-        ith:        0,
-        cpumask:    [false; MAX_N_THREADS],
+        ith: 0,
+        cpumask: [false; MAX_N_THREADS],
         threadpool: Arc::clone(&tp),
         last_graph: 0,
-        pending:    true,
+        pending: true,
     };
     graph_compute_thread(&state0, cgraph, cplan, dispatch);
 
@@ -1245,18 +1241,18 @@ mod tests {
     #[test]
     fn barrier_single_thread() {
         let shared = ThreadpoolShared {
-            mutex:            Mutex::new(()),
-            cond:             Condvar::new(),
-            n_graph:          AtomicI32::new(1), // 1 thread
-            n_barrier:        AtomicI32::new(0),
+            mutex: Mutex::new(()),
+            cond: Condvar::new(),
+            n_graph: AtomicI32::new(1), // 1 thread
+            n_barrier: AtomicI32::new(0),
             n_barrier_passed: AtomicI32::new(0),
-            current_chunk:    AtomicI32::new(0),
-            stop:             AtomicBool::new(false),
-            pause:            AtomicBool::new(false),
-            abort:            AtomicI32::new(-1),
-            prio:             SchedPrio::Normal,
-            poll:             0,
-            n_threads:        1,
+            current_chunk: AtomicI32::new(0),
+            stop: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            abort: AtomicI32::new(-1),
+            prio: SchedPrio::Normal,
+            poll: 0,
+            n_threads: 1,
         };
         // Should return immediately without spinning.
         barrier(&shared);
@@ -1268,18 +1264,18 @@ mod tests {
     fn barrier_two_threads() {
         use std::sync::Arc;
         let shared = Arc::new(ThreadpoolShared {
-            mutex:            Mutex::new(()),
-            cond:             Condvar::new(),
-            n_graph:          AtomicI32::new(2), // 2 threads
-            n_barrier:        AtomicI32::new(0),
+            mutex: Mutex::new(()),
+            cond: Condvar::new(),
+            n_graph: AtomicI32::new(2), // 2 threads
+            n_barrier: AtomicI32::new(0),
             n_barrier_passed: AtomicI32::new(0),
-            current_chunk:    AtomicI32::new(0),
-            stop:             AtomicBool::new(false),
-            pause:            AtomicBool::new(false),
-            abort:            AtomicI32::new(-1),
-            prio:             SchedPrio::Normal,
-            poll:             0,
-            n_threads:        2,
+            current_chunk: AtomicI32::new(0),
+            stop: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            abort: AtomicI32::new(-1),
+            prio: SchedPrio::Normal,
+            poll: 0,
+            n_threads: 2,
         });
         let s2 = Arc::clone(&shared);
         let t = thread::spawn(move || {
@@ -1293,20 +1289,27 @@ mod tests {
     #[test]
     fn get_n_tasks_basic() {
         let node = GgmlTensor {
-            op:        GgmlOp::Add,
-            flags:     tensor_flags::COMPUTE,
-            ne:        [128, 1, 1, 1],
-            n_src:     2,
-            src1_ne1:  0,
+            op: GgmlOp::Add,
+            flags: tensor_flags::COMPUTE,
+            ne: [128, 1, 1, 1],
+            n_src: 2,
+            src1_ne1: 0,
             op_param0: 0,
             op_param1: 0,
         };
         assert_eq!(get_n_tasks(&node, 4), 4);
 
-        let node2 = GgmlTensor { op: GgmlOp::Sum, ..node };
+        let node2 = GgmlTensor {
+            op: GgmlOp::Sum,
+            ..node
+        };
         assert_eq!(get_n_tasks(&node2, 4), 1);
 
-        let node3 = GgmlTensor { op: GgmlOp::SoftMax, ne: [128, 3, 1, 1], ..node };
+        let node3 = GgmlTensor {
+            op: GgmlOp::SoftMax,
+            ne: [128, 3, 1, 1],
+            ..node
+        };
         assert_eq!(get_n_tasks(&node3, 8), 3); // capped by ne[1]
     }
 
@@ -1324,18 +1327,18 @@ mod tests {
     #[test]
     fn chunk_helpers() {
         let shared = ThreadpoolShared {
-            mutex:            Mutex::new(()),
-            cond:             Condvar::new(),
-            n_graph:          AtomicI32::new(1),
-            n_barrier:        AtomicI32::new(0),
+            mutex: Mutex::new(()),
+            cond: Condvar::new(),
+            n_graph: AtomicI32::new(1),
+            n_barrier: AtomicI32::new(0),
             n_barrier_passed: AtomicI32::new(0),
-            current_chunk:    AtomicI32::new(0),
-            stop:             AtomicBool::new(false),
-            pause:            AtomicBool::new(false),
-            abort:            AtomicI32::new(-1),
-            prio:             SchedPrio::Normal,
-            poll:             0,
-            n_threads:        1,
+            current_chunk: AtomicI32::new(0),
+            stop: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            abort: AtomicI32::new(-1),
+            prio: SchedPrio::Normal,
+            poll: 0,
+            n_threads: 1,
         };
         chunk_set(&shared, 7);
         assert_eq!(chunk_add(&shared, 3), 7);

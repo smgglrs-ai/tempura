@@ -199,7 +199,10 @@ mod kani_tests {
         let len = scratch_len(n_heads, head_dim, n_splits);
         let base = slot_base(n_heads, head_dim, n_splits, h, s);
         kani::assert(base + head_dim + 1 < len, "m/l slots in bounds");
-        kani::assert(base >= h * n_splits as usize * (head_dim + 2), "no underflow");
+        kani::assert(
+            base >= h * n_splits as usize * (head_dim + 2),
+            "no underflow",
+        );
     }
 
     #[kani::proof]
@@ -213,6 +216,9 @@ mod kani_tests {
         kani::assume(s < n_splits);
         let chunk = chunk_len(kv_len, n_splits);
         let (t0, t1) = split_range(kv_len, n_splits, s);
-        kani::assert((t0 >= t1) == (s as i32 * chunk >= kv_len), "empty iff start past end");
+        kani::assert(
+            (t0 >= t1) == (s as i32 * chunk >= kv_len),
+            "empty iff start past end",
+        );
     }
 }
