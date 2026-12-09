@@ -7,11 +7,17 @@
 //! 1:1 from pinned sources:
 //!
 //! - `oracle/ib_user_verbs.h` — write-ABI core structs (kernel uapi, md5
-//!   f063d32616e5bfdffc1fe69f6e61efef) + the word protocol: `in_words*4`
-//!   includes the 8-byte hdr, UHW in = in_len - req_size rides after the
-//!   core req, the response is copied to the req's `response` user pointer
-//!   and the UHW resp follows `resp_size` (kernel uverbs_main.c
-//!   ib_uverbs_write).
+//!   f063d32616e5bfdffc1fe69f6e61efef) + the word protocol, transcribed from
+//!   kernel v6.12 uverbs_main.c ib_uverbs_write/verify_hdr (the GB10s run
+//!   6.12.0-264.el10_3; rdma-core itself has moved to the ioctl ABI — the
+//!   oracle's strace shows RDMA_VERBS_IOCTL, so the kernel source, not the
+//!   oracle, is the ground truth here): `hdr.in_words * 4` MUST equal the
+//!   FULL write() length INCLUDING the 8-byte hdr (else EINVAL); core req
+//!   follows the hdr, UHW in follows the core req; the core resp is copied
+//!   to the req's `response` user pointer, the UHW resp follows it
+//!   (driver_udata.outbuf = response + resp_size); out_words*4 >= resp_size
+//!   (else ENOSPC); command dispatch is uapi_get_method against the
+//!   consecutive-from-zero enum ib_uverbs_write_cmds.
 //! - `oracle/mlx5-abi.h` — mlx5 UHW structs + the fixed-offset mmap command
 //!   enum (kernel uapi, md5 62b1409c523ff8d0481ed35068d5b874).
 //! - kernel drivers/infiniband/hw/mlx5/{main.c,cq.c,qp.c} — UHW validation,
@@ -57,21 +63,24 @@ struct CmdHdr {
     out_words: u16,
 }
 
+// enum ib_uverbs_write_cmds (ib_user_verbs.h) — consecutively from 0. The
+// write() dispatch is uapi_get_method(uapi, hdr.command) against exactly
+// these values; any other number returns ENOSYS before validation runs.
 const CMD_GET_CONTEXT: u32 = 0;
 const CMD_QUERY_PORT: u32 = 2;
 const CMD_ALLOC_PD: u32 = 3;
 #[allow(dead_code)]
 const CMD_DEALLOC_PD: u32 = 4;
-const CMD_REG_MR: u32 = 12;
+const CMD_REG_MR: u32 = 9;
 #[allow(dead_code)]
-const CMD_DEREG_MR: u32 = 17;
-const CMD_CREATE_COMP_CHANNEL: u32 = 23;
-const CMD_CREATE_CQ: u32 = 25;
+const CMD_DEREG_MR: u32 = 13;
+const CMD_CREATE_COMP_CHANNEL: u32 = 17;
+const CMD_CREATE_CQ: u32 = 18;
 #[allow(dead_code)]
-const CMD_DESTROY_CQ: u32 = 27;
-const CMD_CREATE_QP: u32 = 31;
-const CMD_MODIFY_QP: u32 = 33;
-const CMD_DESTROY_QP: u32 = 34;
+const CMD_DESTROY_CQ: u32 = 20;
+const CMD_CREATE_QP: u32 = 24;
+const CMD_MODIFY_QP: u32 = 26;
+const CMD_DESTROY_QP: u32 = 27;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -219,11 +228,39 @@ struct CompEventDesc {
 // mlx5 UHW structs (oracle/mlx5-abi.h).
 // ---------------------------------------------------------------------------
 
+// struct mlx5_ib_alloc_ucontext_req_v2 (oracle/mlx5-abi.h). The kernel picks
+// its behavior from the UHW inlen: 8 bytes = v1 (every QP would share the
+// non-blue-flame bfreg 0 — kernel alloc_bfreg's ver<2 fallback), >= 16 = v2
+// (per-QP exclusive high-class bfregs via alloc_high_class_bfreg: the range
+// [1 + med_count, max_bfregs) where med_count = aligned_total - LL - 1).
+// min_req_v2 = offsetof(max_cqe_version) = 16; the full struct is 32 and the
+// kernel copies min(inlen, 32). lib_caps MUST stay 0: MLX5_LIB_CAP_DYN_UAR
+// switches uar_mmap to the dynamic-entry path (read-only sys_pages →
+// uar_mmap returns EINVAL), MLX5_LIB_CAP_4K_UAR changes uars-per-page.
+// max_cqe_version MUST stay 0: our CQE parsing is the V0 64-byte layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Mlx5AllocUcontextReq {
     total_num_bfregs: u32,
     num_low_latency_bfregs: u32,
+    flags: u32,
+    comp_mask: u32,
+    max_cqe_version: u8,
+    reserved0: u8,
+    reserved1: u16,
+    reserved2: u32,
+    lib_caps: u64,
+}
+
+// the kernel writes the core get_context resp at the response pointer and
+// the mlx5 alloc_ucontext UHW resp right after it (driver_udata.outbuf =
+// response + sizeof(ib_uverbs_get_context_resp)) — ONE combined cell so no
+// copy ever reads past the destination.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GetContextFullResp {
+    core: GetContextResp,
+    uhw: Mlx5AllocUcontextResp,
 }
 
 #[repr(C)]
@@ -447,10 +484,11 @@ pub struct UvContext {
     pub dev_name: String,
     pub num_comp_vectors: u32,
     pub uctx: Mlx5AllocUcontextResp,
-    /// static UAR sys page 0 mapping: doorbell space [ CQ arm @ +0x20 (uar
-    /// #0, the kernel's create_cq sys_pages[0] target) | bf windows @
+    /// static UAR sys-page mappings (kernel allocate_uars preallocated one
+    /// UAR per page family): doorbell space per page = [ CQ arm @ +0x20 (sys
+    /// page 0, the kernel create_cq sys_pages[0] target) | bf windows @
     /// uar_j*4096 + 0x800 + k*bf_reg_size ].
-    uar_page0: *mut u8,
+    uar_pages: Vec<*mut u8>,
     sys_page_size: usize,
     bf_reg_size: usize,
     bfregs_per_sys_page: usize,
@@ -511,30 +549,38 @@ impl UvContext {
             .map_err(|e| RingError(format!("uverbs: open {path}: {e}")))?;
 
         let sp = page_size();
-        // 64 bfregs aligns to one 64K sys page (bfregs_per_sys_page = 16*12
-        // = 192; the kernel ALIGNS the request UP — calc_total_bfregs). The
-        // kernel rejects num_low_latency > total - 1 (mlx5_ib_alloc_ucontext).
+        // 64 bfregs → the kernel aligns up to bfregs_per_sys_page
+        // (num_uars_per_page * 12, = 12 on this 64K-page host), giving 72:
+        // bfreg 0 (non-BF) + 9 med (locked) + 62 high-class (exclusive). The
+        // kernel rejects num_low_latency > total - 1 (mlx5_ib_alloc_ucontext
+        // checks BEFORE the alignment, i.e. against the raw 64: 62 < 63).
         let req = Mlx5AllocUcontextReq {
             total_num_bfregs: 64,
             num_low_latency_bfregs: 62,
+            flags: 0,
+            comp_mask: 0,
+            max_cqe_version: 0,
+            reserved0: 0,
+            reserved1: 0,
+            reserved2: 0,
+            lib_caps: 0,
         };
-        let get_resp_cell: std::cell::Cell<GetContextResp> = std::cell::Cell::default();
-        let uctx_cell: std::cell::Cell<Mlx5AllocUcontextResp> = std::cell::Cell::default();
-        let mut buf = vec![0u8; 8 + 8 + 8];
-        buf[8..16].copy_from_slice(&(get_resp_cell.as_ptr() as u64).to_ne_bytes());
-        buf[16..24].copy_from_slice(bytes_of(&req));
-        let out_words = (8 + std::mem::size_of::<Mlx5AllocUcontextResp>() / 4) as u32; // core 8 + uhw 80 bytes
-        Self::cmd(&fd, CMD_GET_CONTEXT, buf.len() as u16 / 4, out_words as u16, &buf)?;
-        let get_resp = get_resp_cell.get();
-        let mut uctx = uctx_cell.get();
-        // UHW resp is copied to response + sizeof(core resp).
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (get_resp_cell.as_ptr() as *const u8).add(8),
-                &mut uctx as *mut Mlx5AllocUcontextResp as *mut u8,
-                std::mem::size_of::<Mlx5AllocUcontextResp>(),
-            );
-        }
+        // write() word protocol (uverbs_main.c verify_hdr + ib_uverbs_write):
+        // in_words*4 must equal the FULL write length INCLUDING the 8-byte
+        // hdr (else EINVAL — the first bring-up bug), and the body is
+        // [core req | UHW in]. driver inlen = in_len - req_size = 32 (v2).
+        let resp_cell: std::cell::Cell<GetContextFullResp> = std::cell::Cell::default();
+        let mut body = vec![0u8; 8 + 32];
+        body[..8].copy_from_slice(&(resp_cell.as_ptr() as u64).to_ne_bytes());
+        body[8..].copy_from_slice(bytes_of(&req));
+        let out_words =
+            (std::mem::size_of::<GetContextResp>() + std::mem::size_of::<Mlx5AllocUcontextResp>())
+                as u16
+                / 4; // core 8 + UHW 72
+        Self::cmd(&fd, CMD_GET_CONTEXT, (8 + 40) as u16 / 4, out_words, &body)?;
+        let full = resp_cell.get();
+        let get_resp = full.core;
+        let uctx = full.uhw;
         if get_resp.num_comp_vectors == 0 {
             return Err(RingError(
                 "uverbs: kernel rejected GET_CONTEXT (write ABI disabled?)".into(),
@@ -544,31 +590,41 @@ impl UvContext {
             File::from(std::os::fd::OwnedFd::from_raw_fd(get_resp.async_fd as i32))
         };
 
-        // Map static UAR sys page 0 (fixed-offset scheme). WC then REGULAR
-        // (best-effort WC per kernel uar_mmap) then NC (provider order).
-        let mut uar_page0: Option<*mut u8> = None;
-        for cmd in [MMAP_WC_PAGE, MMAP_REGULAR_PAGE, MMAP_NC_PAGE] {
-            let offset = (cmd << MMAP_CMD_SHIFT) * sp as u64;
-            let p = unsafe {
-                mmap(
-                    std::ptr::null_mut(),
-                    sp,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED,
-                    fd.as_raw_fd(),
-                    offset as i64,
-                )
-            };
-            if p as isize != MAP_FAILED {
-                uar_page0 = Some(p as *mut u8);
-                break;
-            }
-        }
-        let uar_page0 = uar_page0.ok_or_else(|| RingError("uverbs: UAR sys page mmap failed".into()))?;
-
         let uars_per_page = if uctx.num_uars_per_page > 0 { uctx.num_uars_per_page as usize } else { sp / UAR_BYTES };
         let bf_reg_size = 1usize << uctx.bf_reg_size.clamp(4, 16);
         let bfregs_per_sys_page = uars_per_page * BFREGS_PER_UAR;
+        let aligned_total = 64usize.div_ceil(bfregs_per_sys_page) * bfregs_per_sys_page;
+        let num_static_pages = aligned_total / bfregs_per_sys_page;
+
+        // Map every static UAR sys page: the fixed-offset scheme is
+        // mmap(fd, ((cmd << 8 | idx) * sys_page)) — kernel get_command
+        // decodes vm_pgoff's cmd bits, uar_mmap walks
+        // bfregi->sys_pages[get_index] (a kernel-preallocated UAR per
+        // allocate_uars). WC first (rejected with EPERM without
+        // mlx5_wc_support_get), then REGULAR, then NC — the provider order.
+        let mut uar_pages: Vec<*mut u8> = Vec::with_capacity(num_static_pages);
+        'pages: for idx in 0..num_static_pages {
+            for cmd in [MMAP_WC_PAGE, MMAP_REGULAR_PAGE, MMAP_NC_PAGE] {
+                let offset = (((cmd << MMAP_CMD_SHIFT) | idx as u64) * sp as u64) as i64;
+                let p = unsafe {
+                    mmap(
+                        std::ptr::null_mut(),
+                        sp,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        fd.as_raw_fd(),
+                        offset,
+                    )
+                };
+                if p as isize != MAP_FAILED {
+                    uar_pages.push(p as *mut u8);
+                    continue 'pages;
+                }
+            }
+            return Err(RingError(format!(
+                "uverbs: UAR sys page {idx} mmap failed"
+            )));
+        }
 
         let mut me = UvContext {
             fd,
@@ -576,7 +632,7 @@ impl UvContext {
             dev_name: dev_name.to_string(),
             num_comp_vectors: get_resp.num_comp_vectors,
             uctx,
-            uar_page0,
+            uar_pages,
             sys_page_size: sp,
             bf_reg_size,
             bfregs_per_sys_page,
@@ -585,8 +641,8 @@ impl UvContext {
 
         let resp_cell: std::cell::Cell<AllocPdRespHolder> = std::cell::Cell::default();
         let mut buf = vec![0u8; 8 + 8];
-        buf[8..16].copy_from_slice(&(resp_cell.as_ptr() as u64).to_ne_bytes());
-        Self::cmd(&me.fd, CMD_ALLOC_PD, 4, 4, &buf)?;
+        buf[..8].copy_from_slice(&(resp_cell.as_ptr() as u64).to_ne_bytes());
+        Self::cmd(&me.fd, CMD_ALLOC_PD, (8 + 8) / 4, 1, &buf)?;
         me.pd = resp_cell.get().pd_handle;
         Ok(me)
     }
@@ -689,8 +745,8 @@ impl UvContext {
     pub fn create_comp_channel(&self) -> Result<File, RingError> {
         let cell: std::cell::Cell<CreateCompChannelRespHolder> = std::cell::Cell::default();
         let mut body = vec![0u8; 8];
-        body.copy_from_slice(&(cell.as_ptr() as u64).to_ne_bytes());
-        Self::cmd(&self.fd, CMD_CREATE_COMP_CHANNEL, 4, 4, &body)?;
+        body[..8].copy_from_slice(&(cell.as_ptr() as u64).to_ne_bytes());
+        Self::cmd(&self.fd, CMD_CREATE_COMP_CHANNEL, (8 + 8) / 4, 1, &body)?;
         let f = unsafe { File::from(std::os::fd::OwnedFd::from_raw_fd(cell.get().fd as i32)) };
         Ok(f)
     }
@@ -704,8 +760,15 @@ impl UvContext {
         let n = cqe_count.max(16).next_power_of_two();
         let buf = AlignedBuf::new(n as usize * 64, 4096);
         let dbrec = AlignedBuf::new(4096, 4096);
-        let core_cell: std::cell::Cell<CreateCqCoreResp> = std::cell::Cell::default();
-        let uhw_resp_cell: std::cell::Cell<Mlx5IbCreateCqResp> = std::cell::Cell::default();
+        // combined cell [core resp | mlx5 UHW resp] — the kernel writes the
+        // core resp at the response pointer, the UHW resp right after.
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct CqFullResp {
+            core: CreateCqCoreResp,
+            uhw: Mlx5IbCreateCqResp,
+        }
+        let resp_cell: std::cell::Cell<CqFullResp> = std::cell::Cell::default();
         #[repr(C)]
         #[derive(Default)]
         struct Core {
@@ -717,7 +780,7 @@ impl UvContext {
             reserved: u32,
         }
         let core = Core {
-            response: core_cell.as_ptr() as u64,
+            response: resp_cell.as_ptr() as u64,
             user_handle: 0,
             cqe: n,
             comp_vector,
@@ -740,22 +803,16 @@ impl UvContext {
             (std::mem::size_of::<CreateCqCoreResp>() + std::mem::size_of::<Mlx5IbCreateCqResp>()) as u16 / 4,
             &body,
         )?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (core_cell.as_ptr() as *const u8).add(std::mem::size_of::<CreateCqCoreResp>()),
-                uhw_resp_cell.as_ptr() as *mut u8,
-                std::mem::size_of::<Mlx5IbCreateCqResp>(),
-            );
-        }
+        let resp = resp_cell.get();
         Ok(UvCq {
-            handle: core_cell.get().cq_handle,
-            cqn: uhw_resp_cell.get().cqn,
+            handle: resp.core.cq_handle,
+            cqn: resp.uhw.cqn,
             cqe_count: n,
             cons_index: 0,
             arm_sn: 0,
             buf,
             dbrec,
-            uar_arm_ptr: unsafe { self.uar_page0.add(CQ_DOORBELL) },
+            uar_arm_ptr: unsafe { self.uar_pages[0].add(CQ_DOORBELL) },
             pending_send_tags: Default::default(),
             recv_imm: None,
         })
@@ -970,10 +1027,17 @@ impl UvQp {
             is_srq: u8,
             reserved: u8,
         }
-        let core_cell: std::cell::Cell<CreateQpCoreResp> = std::cell::Cell::default();
-        let uhw_cell: std::cell::Cell<Mlx5IbCreateQpResp> = std::cell::Cell::default();
+        // combined cell [core resp | mlx5 UHW resp {bfreg_index}] — the UHW
+        // resp lands at response + sizeof(core resp).
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct QpFullResp {
+            core: CreateQpCoreResp,
+            uhw: Mlx5IbCreateQpResp,
+        }
+        let uhw_cell: std::cell::Cell<QpFullResp> = std::cell::Cell::default();
         let core = Core {
-            response: core_cell.as_ptr() as u64,
+            response: uhw_cell.as_ptr() as u64,
             user_handle: 0,
             pd_handle: ctx.pd,
             send_cq_handle: cq.handle,
@@ -1014,27 +1078,24 @@ impl UvQp {
             (std::mem::size_of::<CreateQpCoreResp>() + 4) as u16 / 4,
             &body,
         )?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (core_cell.as_ptr() as *const u8)
-                    .add(std::mem::size_of::<CreateQpCoreResp>()),
-                uhw_cell.as_ptr() as *mut u8,
-                4,
-            );
-        }
-        let core = core_cell.get();
-        let bfi = uhw_cell.get().bfreg_index as usize;
-        if bfi >= ctx.bfregs_per_sys_page {
+        let core = uhw_cell.get().core;
+        let bfi = uhw_cell.get().uhw.bfreg_index as usize;
+        // provider bf table walk (providers/mlx5 mlx5.c + kernel
+        // bfregn_to_uar_index): bfreg i → UAR uar = i/12, slot k = i%12 within
+        // the 4K UAR; sys page = uar / uars_per_page, in-UAR-page row j =
+        // uar % uars_per_page; window = page + j*4K + 0x800 + k*bf_reg_size.
+        if bfi >= ctx.bfregs_per_sys_page * ctx.uar_pages.len() {
             return Err(RingError(format!(
-                "uverbs:bfreg {bfi} beyond sys page 0 ({}/page) — raise total_num_bfregs",
+                "uverbs: bfreg {bfi} beyond the static table ({} pages x {}/page)",
+                ctx.uar_pages.len(),
                 ctx.bfregs_per_sys_page
             )));
         }
-        // provider mlx5.c bf table walk: uar j = (bfi % per_sys)/12, k = %12
-        let j = (bfi % ctx.bfregs_per_sys_page) / BFREGS_PER_UAR;
+        let uar = bfi / BFREGS_PER_UAR;
+        let j = uar % (ctx.bfregs_per_sys_page / BFREGS_PER_UAR);
         let k = bfi % BFREGS_PER_UAR;
-        let bf_reg =
-            unsafe { ctx.uar_page0.add(j * UAR_BYTES + BF_OFFSET + k * ctx.bf_reg_size) };
+        let page = ctx.uar_pages[uar / (ctx.bfregs_per_sys_page / BFREGS_PER_UAR)];
+        let bf_reg = unsafe { page.add(j * UAR_BYTES + BF_OFFSET + k * ctx.bf_reg_size) };
         let _ = ctx.sys_page_size;
 
         Ok(UvQp {
@@ -1238,7 +1299,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<RegMrResp>(), 12);
         assert_eq!(std::mem::size_of::<QpDest>(), 32);
         assert_eq!(std::mem::size_of::<ModifyQp>(), 112);
-        assert_eq!(std::mem::size_of::<Mlx5AllocUcontextReq>(), 8);
+        assert_eq!(std::mem::size_of::<Mlx5AllocUcontextReq>(), 32);
         assert_eq!(std::mem::size_of::<Mlx5AllocUcontextResp>(), 72);
         assert_eq!(std::mem::size_of::<Mlx5IbCreateCq>(), 32);
         assert_eq!(std::mem::size_of::<Mlx5IbCreateCqResp>(), 8);
@@ -1247,8 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn qp_attr_mask_bits_match_kernel_enum() {
-        // enum ib_uverbs_qp_attr_mask (ib_user_verbs.h) — bit positions are
+    fn qp_attr_mask_bits_match_kernel_enum() {        // enum ib_uverbs_qp_attr_mask (ib_user_verbs.h) — bit positions are
         // ABI; the ORed masks used by the state machine must compose from
         // exactly these bits.
         assert_eq!(QP_STATE.trailing_zeros(), 0);
@@ -1280,5 +1340,59 @@ mod tests {
                 | QP_MAX_QP_RD_ATOMIC,
             0x003e_0001
         );
+    }
+
+    #[test]
+    fn write_cmd_numbers_match_uapi_enum() {
+        // enum ib_uverbs_write_cmds is consecutive-from-zero — counting the
+        // pinned ib_user_verbs.h entries is the whole proof. The FIRST
+        // bring-up EINVAL class: every other numbering silently hits the
+        // wrong kernel method (uapi_get_method) or ENOSYS.
+        let mut names: Vec<(u32, &str)> = vec![
+            (0, "GET_CONTEXT"),
+            (1, "QUERY_DEVICE"),
+            (2, "QUERY_PORT"),
+            (3, "ALLOC_PD"),
+            (4, "DEALLOC_PD"),
+            (5, "CREATE_AH"),
+            (6, "MODIFY_AH"),
+            (7, "QUERY_AH"),
+            (8, "DESTROY_AH"),
+            (9, "REG_MR"),
+            (10, "REG_SMR"),
+            (11, "REREG_MR"),
+            (12, "QUERY_MR"),
+            (13, "DEREG_MR"),
+            (14, "ALLOC_MW"),
+            (15, "BIND_MW"),
+            (16, "DEALLOC_MW"),
+            (17, "CREATE_COMP_CHANNEL"),
+            (18, "CREATE_CQ"),
+            (19, "RESIZE_CQ"),
+            (20, "DESTROY_CQ"),
+            (21, "POLL_CQ"),
+            (22, "PEEK_CQ"),
+            (23, "REQ_NOTIFY_CQ"),
+            (24, "CREATE_QP"),
+            (25, "QUERY_QP"),
+            (26, "MODIFY_QP"),
+            (27, "DESTROY_QP"),
+            (28, "POST_SEND"),
+            (29, "POST_RECV"),
+        ];
+        names.sort();
+        let lookup = |n: &str| names.iter().find(|(_, s)| *s == n).unwrap().0;
+        assert_eq!(CMD_GET_CONTEXT, lookup("GET_CONTEXT"));
+        assert_eq!(CMD_QUERY_PORT, lookup("QUERY_PORT"));
+        assert_eq!(CMD_ALLOC_PD, lookup("ALLOC_PD"));
+        assert_eq!(CMD_DEALLOC_PD, lookup("DEALLOC_PD"));
+        assert_eq!(CMD_REG_MR, lookup("REG_MR"));
+        assert_eq!(CMD_DEREG_MR, lookup("DEREG_MR"));
+        assert_eq!(CMD_CREATE_COMP_CHANNEL, lookup("CREATE_COMP_CHANNEL"));
+        assert_eq!(CMD_CREATE_CQ, lookup("CREATE_CQ"));
+        assert_eq!(CMD_DESTROY_CQ, lookup("DESTROY_CQ"));
+        assert_eq!(CMD_CREATE_QP, lookup("CREATE_QP"));
+        assert_eq!(CMD_MODIFY_QP, lookup("MODIFY_QP"));
+        assert_eq!(CMD_DESTROY_QP, lookup("DESTROY_QP"));
     }
 }

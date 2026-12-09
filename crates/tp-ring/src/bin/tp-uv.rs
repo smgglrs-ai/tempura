@@ -6,7 +6,7 @@
 
 use std::os::fd::AsRawFd;
 
-use tp_ring::uverbs::{UvContext, UvCq, UvQp, UvWc, ACCESS_LOCAL_WRITE, ACCESS_REMOTE_WRITE};
+use tp_ring::uverbs::{UvContext, UvCq, UvWc, ACCESS_LOCAL_WRITE, ACCESS_REMOTE_WRITE};
 
 const PORT_NUM: u8 = 1;
 
