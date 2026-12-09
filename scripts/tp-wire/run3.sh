@@ -57,7 +57,7 @@ grep -q 'TP-GATE REF' "$WORK/ref.log"
 REF_FP=$(grep 'TP-GATE REF' "$WORK/ref.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')
 
 echo "=== stage 2: plain TP=1 (tolerance-class comparison + perf baseline)"
-(export $ENVV; "$BIN" mono --model "$MODEL" --quant --tokens "$TOKENS") | tee "$WORK/mono.log"
+(export $ENVV; "$BIN" mono --model "$MODEL" --quant --world 1 --tokens "$TOKENS") | tee "$WORK/mono.log"
 MONO_FP=$(grep 'TP-GATE MONO' "$WORK/mono.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')
 MONO_ARGMAX=$(grep 'TP-GATE MONO' "$WORK/mono.log" | sed 's/.*argmax=\([0-9]*\).*/\1/')
 
