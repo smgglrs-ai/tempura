@@ -517,7 +517,7 @@ fn bytes_of<T>(v: &T) -> &[u8] {
 
 pub struct UvContext {
     pub fd: File,
-    async_fd: File,
+    pub async_fd: File,
     #[allow(dead_code)]
     pub dev_name: String,
     pub num_comp_vectors: u32,

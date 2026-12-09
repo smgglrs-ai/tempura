@@ -220,6 +220,23 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
     let mut tcp = TcpStream::connect((ip, tcp_port)).expect("connect");
     let (peer_qpn, peer_rkey, peer_gid) = recv_record(&mut tcp);
     let (own_gid_idx, own_gid) = ctx.pick_gid(PORT_NUM, port.gid_tbl_len).unwrap();
+    // async-event monitor: QP fatal / transport errors land here, never on
+    // the CQ — the maiden cross-node run taught us to watch it.
+    {
+        let f = ctx.async_fd.try_clone().expect("clone async fd");
+        std::thread::spawn(move || {
+            use std::os::fd::AsRawFd;
+            let mut buf = [0u8; 24];
+            loop {
+                if let Ok(n) = (&f).read_exact(&mut buf) {
+                    let _ = n;
+                    eprintln!("[async] {:02x?}", buf);
+                } else {
+                    break;
+                }
+            }
+        });
+    }
     send_record(&mut tcp, qp.qpn, 0, own_gid);
     qp.to_rtr(&ctx, peer_qpn, peer_gid, own_gid_idx as u8, port.active_mtu, PORT_NUM)
         .expect("RTR");
