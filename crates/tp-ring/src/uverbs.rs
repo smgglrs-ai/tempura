@@ -1418,6 +1418,26 @@ impl UvQp {
         Ok(())
     }
 
+    pub fn debug_sq_wqe(&self, n: usize) -> String {
+        let idx = (n & (self.sq_cnt - 1) as usize) * WQE_BB;
+        let wqe = self.sq_offset + idx;
+        let bytes: Vec<u8> = (0..64).map(|i| self.wq.rd8(wqe + i)).collect();
+        format!(
+            "sq wqe[{n}] @+{wqe}: {:02x?}\n  decoded: opmod_idx_opcode={:#010x} qpn_ds={:#010x} sig={:#x} fm_ce_se={:#x} imm={:#010x} raddr={:#018x} rkey={:#010x} dlen={:#010x} lkey={:#010x} daddr={:#018x}",
+            bytes,
+            self.wq.rd32be(wqe),
+            self.wq.rd32be(wqe + 4),
+            self.wq.rd8(wqe + 8),
+            self.wq.rd8(wqe + 11),
+            self.wq.rd32be(wqe + 12),
+            (self.wq.rd32be(wqe + 16) as u64) << 32 | self.wq.rd32be(wqe + 20) as u64,
+            self.wq.rd32be(wqe + 24),
+            self.wq.rd32be(wqe + 32),
+            self.wq.rd32be(wqe + 36),
+            (self.wq.rd32be(wqe + 40) as u64) << 32 | self.wq.rd32be(wqe + 44) as u64,
+        )
+    }
+
     pub fn debug_wq_state(&self) -> (u32, u32, u32, u32) {
         (
             (self.rq_head & 0xffff),
