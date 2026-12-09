@@ -300,8 +300,17 @@ impl TpHub {
             .map_err(|e| format!("invalid --tp-ctrl {ctrl:?}: {e:?}"))?;
         let listener =
             TcpListener::bind(addr).map_err(|e| format!("tp ctrl bind {ctrl}: {e}"))?;
+        Self::join_on(listener, world)
+    }
+
+    /// [`bind_and_join`] over a pre-bound listener (the test shape).
+    pub fn join_on(listener: TcpListener, world: u32) -> Result<Arc<TpHub>, String> {
         eprintln!(
-            "tp: control hub listening on {ctrl}, waiting for {} workers",
+            "tp: control hub listening on {}, waiting for {} workers",
+            listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default(),
             world - 1
         );
         let n_workers = world as usize - 1;
@@ -1237,13 +1246,12 @@ mod tests {
 
     #[test]
     fn hub_worker_hello_and_ack_end_to_end() {
-        // In-process pair: hub accepts one worker, worker HELLOs, hub
-        // broadcasts a FORWARD + DROP, worker ACKs both (with a session
-        // map stub — no engine behind it in this test; the wire-level
-        // engine parity is gated by scripts/tp-server-equivalence.sh).
+        // In-process pair over a PRE-BOUND listener: hub accepts one
+        // worker, worker HELLOs (the wire-level engine parity is gated
+        // by scripts/tp-server-equivalence.sh).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hub = std::thread::spawn(move || TpHub::bind_and_join(&format!("127.0.0.1:{port}"), 2));
+        let hub = std::thread::spawn(move || TpHub::join_on(listener, 2));
         let mut w = TcpStream::connect(("127.0.0.1", port)).unwrap();
         write_all(&mut w, &encode_hello(true)).unwrap();
         let hub = hub.join().unwrap().expect("hub join");
