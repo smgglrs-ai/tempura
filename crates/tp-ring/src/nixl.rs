@@ -231,6 +231,66 @@ impl NixlWire {
         Ok(l)
     }
 
+    /// Drain the notification map into the persistent arrivals queue
+    /// (tags parse exactly as [`RingWire::poll_arrival`] does). Shared by
+    /// poll_arrival and flush_grace — the round-26 serving bug: the
+    /// original flush_grace DISCARDED drained notifications, so a notif
+    /// that arrived while the peer sat in its post-forward flush (rank 0
+    /// already posting the NEXT forward's segments) was dropped on the
+    /// floor and the peer's next collective waited for it forever.
+    fn drain_notifs_into_arrivals(&mut self) -> Result<(), RingError> {
+        {
+            let _g = crate::prof::time(crate::prof::GET_NOTIFS);
+            self.agent
+                .get_notifications(&mut self.notifs, None)
+                .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
+        }
+        let _g = crate::prof::time(crate::prof::TAKE_NOTIFS);
+        let drained = self
+            .notifs
+            .take_notifs()
+            .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
+        drop(_g);
+        for (_agent, msgs) in drained {
+            for m in msgs {
+                if let Some(t) = m.strip_prefix("R#") {
+                    let (lo, hi) = match t.split_once('-') {
+                        Some((a, b)) => (
+                            a.parse::<u64>().map_err(|_| {
+                                RingError(format!(
+                                    "rank {}: malformed tag notification {:?}",
+                                    self.rank, m
+                                ))
+                            })?,
+                            b.parse::<u64>().map_err(|_| {
+                                RingError(format!(
+                                    "rank {}: malformed tag notification {:?}",
+                                    self.rank, m
+                                ))
+                            })?,
+                        ),
+                        None => {
+                            let n = t.parse::<u64>().map_err(|_| {
+                                RingError(format!(
+                                    "rank {}: malformed tag notification {:?}",
+                                    self.rank, m
+                                ))
+                            })?;
+                            (n, n)
+                        }
+                    };
+                    crate::prof::tag_notif_seen(hi);
+                    for tag in lo..=hi {
+                        self.arrivals.push_back(tag);
+                    }
+                }
+                // everything else is a nixl/UCX internal notification
+                // (handshakes etc.) — not ours, skip it
+            }
+        }
+        Ok(())
+    }
+
     /// Drive UCX worker progress, bounded by a grace period. Round 26
     /// serving semantics: progress until NOTHING is in flight (every
     /// posted write completed AND its notification AM had a progress
@@ -249,11 +309,10 @@ impl NixlWire {
         // actually go out.
         let mut clean_pass = false;
         loop {
-            if let Err(e) = self.agent.get_notifications(&mut self.notifs, None) {
-                eprintln!("flush_grace: get_notifications: {e:?}");
+            if let Err(e) = self.drain_notifs_into_arrivals() {
+                eprintln!("flush_grace: {e}");
                 return;
             }
-            let _ = self.notifs.take_notifs();
             let _ = self.poll_completion();
             // Drain completed ack writes too: an in-flight ack at forward
             // end would stall the peer's slot backpressure with nobody
@@ -488,62 +547,10 @@ impl RingWire for NixlWire {
     }
 
     fn poll_arrival(&mut self) -> Result<Option<u64>, RingError> {
-        use crate::prof;
         if self.arrivals.is_empty() {
             // Fill the C map, then DRAIN+clear it — re-reading without
             // draining would re-deliver old notifications forever.
-            {
-                let _g = prof::time(prof::GET_NOTIFS);
-                self.agent
-                    .get_notifications(&mut self.notifs, None)
-                    .map_err(|e| RingError(format!("get notifs: {e:?}")))?;
-            }
-            let _g = prof::time(prof::TAKE_NOTIFS);
-            let drained = self
-                .notifs
-                .take_notifs()
-                .map_err(|e| RingError(format!("take notifs: {e:?}")))?;
-            drop(_g);
-            for (_agent, msgs) in drained {
-                for m in msgs {
-                    if let Some(t) = m.strip_prefix("R#") {
-                        // Round 24: a merged run's notification covers a tag
-                        // RANGE "lo-hi" (one write placed all of them); the
-                        // single-segment form "n" is the v1 protocol.
-                        let (lo, hi) = match t.split_once('-') {
-                            Some((a, b)) => (
-                                a.parse::<u64>().map_err(|_| {
-                                    RingError(format!(
-                                        "rank {}: malformed tag notification {:?}",
-                                        self.rank, m
-                                    ))
-                                })?,
-                                b.parse::<u64>().map_err(|_| {
-                                    RingError(format!(
-                                        "rank {}: malformed tag notification {:?}",
-                                        self.rank, m
-                                    ))
-                                })?,
-                            ),
-                            None => {
-                                let n = t.parse::<u64>().map_err(|_| {
-                                    RingError(format!(
-                                        "rank {}: malformed tag notification {:?}",
-                                        self.rank, m
-                                    ))
-                                })?;
-                                (n, n)
-                            }
-                        };
-                        prof::tag_notif_seen(hi);
-                        for tag in lo..=hi {
-                            self.arrivals.push_back(tag);
-                        }
-                    }
-                    // everything else is a nixl/UCX internal notification
-                    // (handshakes etc.) — not ours, skip it
-                }
-            }
+            self.drain_notifs_into_arrivals()?;
         }
         Ok(self.arrivals.pop_front())
     }
