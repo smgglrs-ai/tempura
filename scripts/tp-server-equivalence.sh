@@ -50,10 +50,11 @@ echo "model: $MODEL"
 
 PROFILE="${PROFILE:-release}"
 BIN="target/$PROFILE/tempura"
-if [ ! -x "$BIN" ]; then
-    export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm20/lib64}"
-    cargo build -p tempura --features nixl $([ "$PROFILE" = release ] && echo --release)
-fi
+# ALWAYS rebuild: a present-but-stale binary after a branch switch is the
+# round-22 documented failure class (a pre-tp-world tempura answered the
+# gate's --tp-world with a usage error).
+export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm20/lib64}"
+cargo build -p tempura --features nixl $([ "$PROFILE" = release ] && echo --release)
 
 PORT_BASE="${PORT_BASE:-9820}"
 MONO_PORT=$((PORT_BASE + 0))

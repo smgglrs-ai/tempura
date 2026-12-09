@@ -8,17 +8,21 @@
 #                  without touching d33b)
 #          bench : N=2 perf sweep at TP message shapes
 #
-# GB10 facts (round 21): fabric link 10.12.0.0/31 (9b99 enp1s0f0np0 =
+# GB10 facts (rounds 21+24): fabric link 10.12.0.0/31 (9b99 enp1s0f0np0 =
 # 10.12.0.0, a772 enp1s0f1np1 = 10.12.0.1); UCX_NET_DEVICES pinned to the
-# fabric interface ONLY, UCX_TLS UNSET; NIXL 1.5.2 + UCX 1.23 at
-# ~/.local/{nixl152,ucx123}; a772's home is ~100% full — build only the
-# tp-ring crate there and clean up if needed; d33b OFF-LIMITS.
+# fabric interface ONLY, UCX_TLS UNSET; NIXL 1.5.2 + the VERBS UCX 1.23
+# build at ~/.local/ucx123ib (round 24: the round-21 ucx123 prefix is
+# --without-verbs — every cross-node put rode emulated TCP at ~0.5-0.8
+# GB/s; ucx123ib loads via LD_LIBRARY_PATH ordering, same 1.23.0 ABI).
+# Pinning per the round-24 map (PCI-verified symmetric on all three
+# nodes): mlx5_0 = enp1s0f0np0, mlx5_1 = enp1s0f1np1, mlx5_2 =
+# enP2p1s0f0np0, mlx5_3 = enP2p1s0f1np1.
 set -euo pipefail
 
-MODE=${1:?mode: gate2|gate3|bench}
+MODE=${1:?mode: gate2|gate3|gate3x|bench}
 PEER=${PEER:-gx10-a772.local}
-MY_IF=${MY_IF:-enp1s0f0np0}
-PEER_IF=${PEER_IF:-enp1s0f1np1}
+MY_DEV=${MY_DEV:-mlx5_0}
+PEER_DEV=${PEER_DEV:-mlx5_1}
 MY_FAB_IP=${MY_FAB_IP:-10.12.0.0}
 PORT=${PORT:-7334}
 PROFILE=${PROFILE:-release}
@@ -26,7 +30,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK=/tmp/opencode/tp-ring
 mkdir -p "$WORK"
 
-ENVV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/nixl152/lib64:$HOME/.local/ucx123/lib NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins"
+ENVV="NIXL_PREFIX=$HOME/.local/nixl152 LD_LIBRARY_PATH=$HOME/.local/ucx123ib/lib:$HOME/.local/nixl152/lib64 NIXL_PLUGIN_DIR=$HOME/.local/nixl152/lib64/plugins"
 BUILD_ENV="$ENVV LIBCLANG_PATH=${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 
 # Build on BOTH nodes (the aarch64 build is a tp-ring-only workspace member
@@ -81,10 +85,10 @@ run_round() {
         local rank=${d%%:*}; local where=${d##*:}
         local common="--rank $rank --world $world --coord $MY_FAB_IP:$PORT --elems $elems --seg-elems ${SEG:-4096} --slots ${SLOTS:-16}"
         if [ "$where" = local ]; then
-            (export $ENVV UCX_NET_DEVICES=$MY_IF; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
+            (export $ENVV TEMPURA_RING_SUCC_DEV=$MY_DEV TEMPURA_RING_PRED_DEV=$MY_DEV; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!)
         else
-            ssh "$PEER" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PEER_IF && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
+            ssh "$PEER" "cd $ROOT && export $ENVV TEMPURA_RING_SUCC_DEV=$PEER_DEV TEMPURA_RING_PRED_DEV=$PEER_DEV && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!)
         fi
     done
