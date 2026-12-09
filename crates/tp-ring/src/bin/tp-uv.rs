@@ -35,7 +35,11 @@ fn main() {
                 .nth(4)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(2 * 1024 * 1024 * 1024);
-            bw_client(&peer, 18515, msg, total);
+            let tcp_port: u16 = std::env::args()
+                .nth(5)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(18515);
+            bw_client(&peer, tcp_port, msg, total);
         }
         _ => probe(&format!("{a1}")), // default: loopback probe (empty = mlx5_0)
     }
