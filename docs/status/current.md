@@ -1,3 +1,174 @@
+**STATUS 2026-12-09i (branch `ggml-displace` — WAVE-1 STEP 4
+COMPLETE: the legacy scalar-only basic quants (Q4_1/Q5_0/Q5_1) AND the
+micro-FP formats (MXFP4/NVFP4) are ADMITTED through the seven-artifact
+template — the oracle found ONE MEASURED ULP (the Q5_1 dot's f32 epilogue
+reassociation, the exact Q2_0 step-3 class), the same class restructured
+pre-emptively in Q4_1/Q5_0, and an e8m0 SUBNORMAL-EDGE decode divergence in
+the MXFP4 dot fixed mirror-exact; NVFP4 is the first format admitted with
+ZERO changes (dot + dequant + weight-quantize all bit/byte-exact vs
+upstream on first exposure — closing the 2026-12-09f follow-up (b)). The
+round also collapsed the vec_dot dispatcher's ~49 raw from_raw_parts casts
+into ONE checked cast helper. All local gates green (crossval 52/52
+STRICT, kernels --lib 552/0, kernel-verify 40/40, workspace 1054/0, Verus
+full suite 1454/0); the fishtank Kani leg is QUEUED — the box never freed
+up (four checks 22:55-23:20: load 9.24/8.71/10.35/7.8, a foreign pd_eval
+at ~9 cores throughout; worktree kani-displace-w1 pre-synced to 8a0c371,
+8 new harnesses enumerated below).)**
+
+- **(0) THE ROUTE + THE FIND TABLE (measured before, fixed after).**
+  Route: FORMALIZE — the five formats' scalar dots were already the right
+  shape; the displacement is admission + the two mirror-exact restructures.
+  The C-vector oracle arms (single-block k=256 AND multi-block k=1024;
+  quantized rows + dequantized rows + the generic-dot results, generated
+  from the pinned checkout 279ba5e9 — LLAMA_SHA unchanged, ZERO drift on
+  every pre-existing vector, 24 new .bin files):
+  - **Q5_1 = 1 MEASURED ULP, sb arm only** (34.66481781 vs ggml
+    34.66482162): tempura's epilogue was the left-assoc
+    `sumi*dx*dy + mx*my` = fl(fl(sumi*dx)*dy) + m*s; ggml computes the
+    scale product first — `(dx*dy)*sumi + mx*my`. The mb arm measured
+    ulps=0 before AND after: the divergence needs the exact sb-arm scale
+    data. Fixed mirror-exact (vec_dot.rs, exact ggml form).
+  - **Q4_1 + Q5_0 = same reassociation CLASS, measured 0 ulps on every
+    arm, restructured anyway** ((dx*dy)*sumi per ggml): the class is
+    data-dependent — the Q2_0 step-3 precedent — and a Tier-A scalar
+    translation carries the reference's op order, not merely its measured
+    value on two vectors. Also restructured to ggml's twin-accumulator
+    form (sumi0/sumi1, `sumi = sumi0 + sumi1`) — integer-exact either way.
+  - **Q5_0/Q5_1 qh layout = CLEAN**: qh bit j is element j's 5th bit and
+    bit (j+16) element (j+16)'s (element-indexed, NOT Q5_K's interleaved
+    2j/2j+1 pairing — the 2026-11-28 loader-bug class). The vec_dot and
+    dequant already agreed; now C-vector-pinned.
+  - **MXFP4 dot = e8m0 SUBNORMAL-EDGE decode divergence** (measured 0
+    ulps on the vectors, e ~ 124 there): the inline decode
+    `from_bits(e << 23) * 0.5` plus a redundant `e==0 -> 0.0` branch
+    reassociates the scale product AND diverges from ggml's
+    `GGML_E8M0_TO_FP32_HALF` at e=0 (ggml decodes the denormal pattern
+    2^-128; the branch returned 0.0). FIXED by routing through the shared
+    `e8m0_to_f32_half` table decode (identical to dequantize_row_mxfp4's
+    and to upstream, denormal patterns included) and the single exact
+    power-of-two product `f16 * half(e)` — the branch is gone.
+  - **Q4_1/Q5_0/Q5_1 DEQUANTS = CLEAN** (256/256 each, first exposure):
+    the 2026-11-28 legacy-nibble bug never lived in the kernels dequants.
+  - **NVFP4 = ALL THREE SIDES CLEAN on first exposure**: dot 0 ulps (tempura's
+    `sumf += dy * d_sub * (sumi_lo+sumi_hi)` is already ggml's exact
+    left-assoc form), dequant 256/256, weight-quantize 0 differing bytes
+    vs `quantize_row_nvfp4_ref` — closing the 2026-12-09f follow-up (b).
+  - **Premise audit (the "scalar-only, no SIMD twin" claim)**: VERIFIED
+    with a caveat — quants_llama.rs and quants_llama_avx.rs DO contain AVX2
+    q4_1/q5_0/q5_1 dot translations, but they are UNREFERENCED (no live
+    caller; the live quants_llama:: users are q4k/q5k/q6k only) — the
+    registry dispatcher is the only live vec_dot for these formats.
+    quants_llama_generic.rs's second scalar copies share the same status
+    (kept reference file — the wave-2 dead-code disposition). No live
+    second arm exists, so no counterexample pinning was needed.
+- **(1) THE SEVEN ARTIFACTS:**
+  1. **Registry rows**: ScalarVecDotRegistry COVERED 10 -> 15
+     (vec_dot.rs +Q4_1/Q5_0/Q5_1/MXFP4/NVFP4, fail-closed assert updated,
+     proof_name now cites 27 crossval dot tests);
+     ScalarDequantRegistry COVERED 11 -> 16 (dequantize.rs, proof_name
+     cites 16 dequant crossvals). Both tier Tested at 0.0, citing
+     bit-exact external evidence.
+  2. **Crossval gates, BIT-EXACT + STRICT-fail-closed**: +10 dot arms
+     (ggml_crossval_dot_{q4_1,q4_1_mb,q5_0,q5_0_mb,q5_1,q5_1_mb,mxfp4,
+     mxfp4_mb,nvfp4,nvfp4_mb}) + 5 dequant arms
+     (ggml_crossval_{q4_1,q5_0,q5_1,mxfp4,nvfp4}_dequantize, 256/256) +
+     the nvfp4 QUANTIZE arm (ggml_crossval_quantize_nvfp4, 0 differing
+     bytes, dequantize.rs crossval mod) — crossval module **52/52** under
+     TEMPURA_CROSSVAL_STRICT=1.
+  3. **Kernel-verify arms**: VecDotFormat + {Q4_1Q8_1, Q5_0Q8_0,
+     Q5_1Q8_1, MXFP4Q8_0, NVFP4Q8_0} (block sizes 32/64, ggml_type,
+     make_vec_dot_weights arms incl. the Q8_1 ACTIVATION side through the
+     real `quantize_row_q8_1`); DequantFormat + the same five; both self
+     bit-exact tests + dequant_row_vs_dequantize_to_f32 extended; the two
+     AVX2-vs-scalar tests fail closed with unreachable! on the new
+     variants (no SIMD twin — the premise audit above). FRICTION NOTE for
+     future arms: the MXFP4 maker's `e` must be constrained (rng
+     100..=150) — a fully random E8M0 byte hits e ~ 254 and the dot
+     overflows f32 to +-inf IDENTICALLY on both impls, but the shared
+     helper's rel-to-ref grader NaNs on (-inf) - (-inf) (hit in the first
+     run; the C-vector + crossval arms are the true numeric gates, the
+     self arm is the dispatch/seam gate).
+  4. **THE SEAM (the round's assigned item 3)**: `cast_blocks<T>` in
+     vec_dot.rs (:~1200) — the `dequantize::cast_blocks_aligned` step-2
+     pattern applied to the vec_dot dispatcher: ONE helper with a
+     length assert + SAFETY comment (assert_block_size! no-padding pin,
+     GGUF/malloc base-alignment argument) replaces the ~49 raw
+     `from_raw_parts` casts. The raw forms previously constructed the
+     typed slice WITHOUT a length check — a short caller buffer was UB,
+     now a clean panic. DECISION recorded: the wrapper was chosen over
+     comments-only because the ~28 arms are pure boilerplate (mechanical
+     regex rewrite, dispatch structure untouched) and it strictly REMOVES
+     an unsoundness rather than documenting it; zero churn in any dot fn.
+  5. **Kani harnesses** (vec_dot.rs kani_proofs, +7):
+     vec_dot_q4_1_q8_1_no_panic, vec_dot_q5_0_q8_0_no_panic,
+     vec_dot_q5_1_q8_1_no_panic, vec_dot_mxfp4_q8_0_no_panic,
+     vec_dot_nvfp4_q8_0_no_panic (fixed dims 32/64, concrete f16 scales
+     per the documented LUT wall, symbolic payloads incl. the full
+     symbolic e/d scale bytes), q4_1_nibble_value_range,
+     q5_x_qh_bit_mapping (the element-indexed qh scheme pinned — the
+     2026-11-28 loader-bug class), mxfp4_kvalue_index_in_bounds. The
+     dequant-side no-panic harnesses for all five formats already existed
+     (dequantize.rs kani_proofs). **FISHTANK VERDICTS: QUEUED** — see (3).
+  6. **Verus** (ggml_quants.rs: 128 verified 0 errors module-local; FULL
+     local suite **1454/0**, drift binding clean): +6 lemmas —
+     q4_x_element_mapping_matches_ggml + q5_x_qh_bit_mapping_matches_ggml
+     (the split-half nibble + element-indexed qh pairings: STRUCTURAL ==
+     SEQUENTIAL, both formulas identical in vec_dot and dequant),
+     q4_1_nibble_range ([0,15] no offset — the min term carries it),
+     q5_1_5bit_reconstruction_range ([0,31], the unsigned twin of the
+     q5_0 lemma), nvfp4_subblock_mapping_matches_ggml (sub-block s owns
+     elements [16s,16s+16); byte j carries 16s+j / 16s+8+j; the q8_0
+     block/offset pairing 2*ib + s/2, (s%2)*16 all in bounds),
+     mxfp4_e8m0_half_decode_bits_positive ((e-1)<<23 has bit 31 clear
+     for e >= 2 — every non-degenerate scale decodes strictly positive).
+     FRICTION (one round lost): Verus rejects `int << literal` in
+     ensures (spec_shl unresolved on int) — state the fact as
+     multiplication by the literal (`(e as int - 1) * 8388608`).
+  7. **Proptest** (vec_dot.rs prop_tests, +5): per-format f32 value-range
+     bounds with real-quantizer activations — prop_q4_1 (|d||dy|*32*15*128
+     + |m||s|), prop_q5_0 (|d||dy|*32*16*128), prop_q5_1 (|d||dy|*32*31*128
+     + |m||s|), prop_mxfp4 (|dy||half(e)|*32*12*128, e constrained to
+     0..=200 — e ~ 254 legitimately rounds the f32 dot to +-inf),
+     prop_nvfp4 (sum|dy| * sum|d_sub| * 16*12*128).
+- **(2) GATES AT THE ROUND'S TIP**: kernels --lib **552/0** (2 ignored;
+  +21 over step 3: 10 dot + 5 dequant + 1 nvfp4-quantize crossvals + 5
+  proptests); crossval **52/52** under STRICT (36 at step 3's tip + 16
+  new arms, all bit-exact); kernel-verify **40/40**; workspace --exclude bench-gpu
+  **1054/0** (26 ignored); Verus full suite **1454/0** (ggml_quants
+  128/0); fishtank Kani **QUEUED** (see (3)). Commits: 8a0c371 (code +
+  vectors, pushed; status pointer below).
+- **(3) THE FISHTANK KANI LEG — QUEUED, occupied, recorded.** Four
+  tenancy checks 22:55-23:20 (load 9.24 -> 8.71 -> 10.35 -> 7.77-1m/8.19-5m,
+  a foreign pd_eval at ~904% CPU throughout, 54 GB VSZ — other agents'
+  active work, never touched): the load never materially dropped below
+  half-core-sustained, so per the deferral protocol the leg ships QUEUED.
+  The warm worktree `~/Code/github.com/smgglrs-ai/kani-displace-w1` is
+  PRE-SYNCED to 8a0c371 (fetched + checked out, warm target/kani cache
+  intact) — the next agent/round runs the 8 harnesses of artifact (5)
+  directly, one at a time under `systemd-run --user --wait --pipe
+  --same-dir -p MemoryMax=32G -p MemorySwapMax=0 timeout 3600`, never
+  piped through head. EXPECTED cheap (pure-integer fixed-dims class — no
+  f16 LUT symbolics anywhere except the concrete anchors); the entire set
+  is seconds-class if the q4_0/q2_0 precedents hold.
+- **(4) RECORDED FOLLOW-UPS**: (a) **MXFP4 WEIGHT-QUANTIZE stays OUT of
+  COVERED**: tempura's native quantizer (kernels/src/mxfp4.rs) emits
+  SEPARATED scale/qs arrays (the tiled GPU-activation layout), not ggml's
+  interleaved 17-byte blocks, so a same-layout Rust twin does not exist;
+  a quantize_row_mxfp4_ref C-vector arm + a block-layout adapter is the
+  gap if a later wave wants the quantize side in COVERED (NVFP4's is
+  closed this round). (b) the type-id-39 conflict (I2S here vs MXFP4
+  upstream) is a LOADER concern, untouched this round — recorded per the
+  round instructions; the crossval keys vectors by FILE NAME, not type
+  id, so the oracle is unaffected. (c) the second scalar copies of the
+  q4_1/q5_0/q5_1 dots in quants_llama_generic.rs + the unreferenced AVX2
+  twins in quants_llama{,_avx}.rs are wave-2 dead-code disposition with
+  their files (the premise audit in (0) is the evidence they are not
+  live). (d) NEXT: wave-1 step 5 per the 2026-12-09c order — the Q4_0/
+  Q8_0 x86 AVX2 FAST PATHS (~200 live lines), the first SIMD Tier-B
+  displacement; the AVX2-vs-scalar arms at rel_tol=1e-4 (measured
+  <= 3.1e-7 band) and the byte tie-break class machinery from steps 1-3
+  are its admission slots.
+
 **STATUS 2026-12-09h (branch `ggml-displace` — WAVE-1 STEP 3
 COMPLETE: the ternary set (`kernels/src/ggml/vec_dot.rs`: Q2_0, TQ2_0,
 TQ1_0, Q1_0 + the dispatcher arms) is ADMITTED through the seven-artifact
