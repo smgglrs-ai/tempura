@@ -271,9 +271,12 @@ fn main() {
             // vocab-parallel gathers need world * max(seq*hidden
             // [embedding gather], vocab [lm_head gather]); the layer
             // allreduces (seq*hidden) and the argmax collective
-            // (2*world) sit below it.
+            // (2*world) sit below it. The lm_head gather is the PADDED
+            // vocab (round 27): world * ceil(vocab/world).
+            let vocab_padded = a.world as usize
+                * (config.vocab_size + a.world as usize - 1) / a.world as usize;
             let max_elems = a.world as usize
-                * (a.tokens.max(1) * config.hidden_size).max(config.vocab_size);
+                * (a.tokens.max(1) * config.hidden_size).max(vocab_padded);
             let cfg = tp_ring::schedule::RingConfig {
                 rank: a.rank,
                 world: a.world,

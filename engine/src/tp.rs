@@ -112,12 +112,18 @@ pub struct TpDims {
     pub q_loc: usize,
     pub kv_loc: usize,
     pub inter_loc: usize,
-    /// Vocab-parallel range (round 25): this rank's rows of the
-    /// `[vocab, hidden]` embedding/lm_head tables (contiguous row range,
-    /// `vocab_lo + vocab_loc == vocab_size`; requires
-    /// `vocab % world == 0` — Megatron's vocab-parallel constraint).
+    /// Vocab-parallel range (round 25 + round 27 padding): this rank's
+    /// rows of the `[vocab, hidden]` embedding/lm_head tables. Megatron's
+    /// uniform-split constraint is `vocab % world == 0`; round 27 relaxes
+    /// it by padding the effective vocab to `V' = ceil(V/world)*world` —
+    /// `vocab_loc == V'/world` on every rank, the tail rank's overflow
+    /// rows are PAD rows (copies of its last real row; their logits are
+    /// never read: greedy bounds its scan to real rows, the sampled
+    /// gather truncates to V before returning). `vocab_pad == V' - V`.
     pub vocab_lo: usize,
     pub vocab_loc: usize,
+    /// Pad rows beyond the real vocab (`V' - V`, 0 when divisible).
+    pub vocab_pad: usize,
     /// MQA replication (round 25, gemma-3 class): when
     /// `n_kv_heads == 1 < world`, the single KV head cannot be split —
     /// every rank holds the FULL k/v projections and caches all kv heads
@@ -142,6 +148,7 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             inter_loc: config.intermediate_size,
             vocab_lo: 0,
             vocab_loc: config.vocab_size,
+            vocab_pad: 0,
             kv_replicated: false,
         });
     }
@@ -202,13 +209,14 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             return err("TP v1 requires full-dim rope (rope_dim == head_dim)");
         }
     }
-    if config.vocab_size % world as usize != 0 {
-        return err(format!(
-            "vocab_size {} not divisible by world {world} (vocab-parallel lm_head/embedding)",
-            config.vocab_size
-        ));
-    }
-    if config.num_attention_heads % world as usize != 0 {
+    // Round 27: the uniform vocab split is PADDED, not required —
+    // V' = ceil(V/world)*world (vocab 151936 % 3 != 0 is the norm: most
+    // vocabs are 2^k-ish and never divisible by 3). Pad rows live only on
+    // the tail rank(s); their logits are never read (greedy bounds its
+    // scan, the sampled gather truncates to V).
+    let worldu = world as usize;
+    let vocab_pad = (worldu - config.vocab_size % worldu) % worldu;
+    if config.num_attention_heads % worldu != 0 {
         return err(format!(
             "n_heads {} not divisible by world {world}",
             config.num_attention_heads
@@ -257,7 +265,8 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
         // Rank-independent here (validate has no rank); the loader stamps
         // its rank's row range into the per-rank copy.
         vocab_lo: 0,
-        vocab_loc: config.vocab_size / world as usize,
+        vocab_loc: (config.vocab_size + vocab_pad) / worldu,
+        vocab_pad,
         kv_replicated,
     })
 }
@@ -388,6 +397,22 @@ fn shard_rows(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32> {
     w[lo * in_dim..(lo + loc) * in_dim].to_vec()
 }
 
+/// [`shard_rows`] for the PADDED vocab tables (round 27): every rank gets
+/// `out_padded / world` rows, where `out_padded = ceil(out/world)*world`;
+/// the tail rank's overflow rows are zero pads (their logits are never
+/// read — see `TpDims::vocab_pad`).
+fn shard_rows_padded(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32> {
+    let out = w.len() / in_dim;
+    let worldu = world as usize;
+    let pad = (worldu - out % worldu) % worldu;
+    let loc = (out + pad) / worldu;
+    let lo = rank as usize * loc;
+    let real_hi = ((lo + loc).min(out)) * in_dim;
+    let mut v = w[lo * in_dim..real_hi].to_vec();
+    v.resize(loc * in_dim, 0.0);
+    v
+}
+
 /// Row-parallel shard: `w` is `[out, in]` row-major; rank `r` owns INPUT
 /// columns `[r*in_loc, (r+1)*in_loc)`. Strided gather into a contiguous
 /// `[out, in_loc]` tensor.
@@ -424,6 +449,34 @@ fn quant_slice_rows(
 ) -> Vec<u8> {
     let rb = quant_row_bytes(k, dtype);
     bytes[row_lo * rb..row_hi * rb].to_vec()
+}
+
+/// [`quant_slice_rows`] for the PADDED vocab tables (round 27): the row
+/// range is `[row_lo, row_hi_padded)` but only `[row_lo, rows_real)` exist
+/// in the file — the overflow is padded with copies of the last real
+/// row's bytes (pad logits are never read; the bytes only need to exist
+/// for the gemm's row count).
+fn quant_slice_rows_padded(
+    bytes: &[u8],
+    dtype: tempura_kernels::ggml::GgmlType,
+    k: usize,
+    row_lo: usize,
+    row_hi_padded: usize,
+    rows_real: usize,
+) -> Vec<u8> {
+    let rb = quant_row_bytes(k, dtype);
+    let real_hi = row_hi_padded.min(rows_real);
+    let mut v = bytes[row_lo * rb..real_hi * rb].to_vec();
+    let needed = (row_hi_padded - row_lo) * rb;
+    if v.len() < needed {
+        // pad with copies of the last real row
+        let last = v[(real_hi - row_lo - 1) * rb..].to_vec();
+        while v.len() < needed {
+            let take = (needed - v.len()).min(last.len());
+            v.extend_from_slice(&last[..take]);
+        }
+    }
+    v
 }
 
 /// Input-column range `[col_lo, col_hi)` of a `[rows, k]` quantized blob
@@ -548,12 +601,13 @@ impl ShardedQuantWeights {
                         name.to_string(),
                         ProjWeight::Quant {
                             dtype,
-                            data: quant_slice_rows(
+                            data: quant_slice_rows_padded(
                                 bytes,
                                 dtype,
                                 h,
                                 dims.vocab_lo,
                                 dims.vocab_lo + dims.vocab_loc,
+                                config.vocab_size,
                             ),
                         },
                     );
@@ -569,7 +623,7 @@ impl ShardedQuantWeights {
                         }
                         map.insert(
                             name.to_string(),
-                            ProjWeight::F32(shard_rows(w, h, shard.rank, shard.world)),
+                            ProjWeight::F32(shard_rows_padded(w, h, shard.rank, shard.world)),
                         );
                     }
                 }
@@ -804,7 +858,7 @@ impl ShardedWeights {
         }
         map.insert(
             "model.embed_tokens.weight".to_string(),
-            ProjWeight::F32(shard_rows(
+            ProjWeight::F32(shard_rows_padded(
                 &embed_full,
                 config.hidden_size,
                 shard.rank,
@@ -822,7 +876,7 @@ impl ShardedWeights {
                         w.len()
                     ));
                 }
-                ProjWeight::F32(shard_rows(&w, config.hidden_size, shard.rank, shard.world))
+                ProjWeight::F32(shard_rows_padded(&w, config.hidden_size, shard.rank, shard.world))
             }
             Err(_) => map
                 .get("model.embed_tokens.weight")
@@ -1258,10 +1312,15 @@ fn final_logits(
     let normed = final_normed_row(config, w, hidden, seq_len)?;
     let mut logits = vec![0.0f32; dims.vocab_loc];
     need_proj(w, "lm_head.weight")?.gemm(&normed, &mut logits, 1, dims.vocab_loc, h)?;
-    logits.resize(config.vocab_size, 0.0);
+    // The gather assembles the PADDED row (world * vocab_loc = V'); the
+    // pad tail is truncated away before returning — pad logits are never
+    // read (round 27).
+    let vocab_padded = token_world(dims) * dims.vocab_loc;
+    logits.resize(vocab_padded, 0.0);
     ar.allgather_in_place(&mut logits)
         .map_err(|e| TpError(format!("allgather (lm_head): {e:?}")))?;
     crate::model::apply_final_logit_softcap(&mut logits, config.final_logit_softcapping);
+    logits.truncate(config.vocab_size);
     Ok(logits)
 }
 
@@ -1286,7 +1345,10 @@ fn greedy_argmax(
     need_proj(w, "lm_head.weight")?.gemm(&normed, &mut local, 1, dims.vocab_loc, h)?;
     let mut best = f32::NEG_INFINITY;
     let mut best_idx = dims.vocab_lo;
-    for (i, &v) in local.iter().enumerate() {
+    // Bound the scan to REAL rows: the tail rank's overflow rows are pads
+    // whose logits are copies of the last real row (round 27).
+    let real_loc = (dims.vocab_lo + dims.vocab_loc).min(config.vocab_size) - dims.vocab_lo;
+    for (i, &v) in local[..real_loc].iter().enumerate() {
         if v > best {
             best = v;
             best_idx = dims.vocab_lo + i;
@@ -1794,10 +1856,76 @@ mod tests {
         }
     }
 
-    /// Plain TP=1 vs TP=2: NOT bit-exact by construction (the row-parallel
+    /// Round 27: a vocab NOT divisible by world (the norm — Qwen3's
+    /// 151936 % 3 != 0) pads to V' = ceil(V/world)*world; the tail rank's
+    /// overflow rows are pads whose logits are never read. TP=3 with
+    /// vocab 50 (V' = 51, 1 pad row on rank 2) must stay bit-exact vs the
+    /// reference AND greedy must never emit a pad index.
+    #[test]
+    fn tp3_padded_vocab_matches_reference_bit_exact() {
+        let mut config = llama_test_config(48, 6, 3, 96, 2, false);
+        config.vocab_size = 50; // NOT divisible by world 3
+        let full = random_full_weights(&config, 13);
+        let world = 3u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        assert_eq!(dims.vocab_loc, 17); // ceil(51/3)
+        assert_eq!(dims.vocab_pad, 1);
+        let lcfg = local_config(&config, &dims, world);
+        let shards: Vec<ShardedWeights> = (0..world)
+            .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut dist_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
+            .collect();
+        let bridges =
+            in_process_ring_bridges(world, world as usize * 8 * config.hidden_size, 16, 4);
+        // tokens span all three ranks' row ranges incl. the last real row
+        let tokens: Vec<u32> = vec![2, 17, 33, 49, 8, 25];
+        let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, &tokens).unwrap();
+        assert_eq!(reference.len(), 50); // truncated to the REAL vocab
+        let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
+        std::thread::scope(|s| {
+            for (((w, sess), ar), out) in shards
+                .iter()
+                .zip(dist_sessions.iter_mut())
+                .zip(bridges.iter())
+                .zip(dist.iter_mut())
+            {
+                let tokens = tokens.clone();
+                let config = &config;
+                s.spawn(move || {
+                    *out = forward_tp(config, w, sess, ar, &tokens).unwrap();
+                });
+            }
+        });
+        for r in 0..world as usize {
+            assert_eq!(dist[r], reference);
+        }
+        // greedy over the padded shards never emits a pad index (>= 50)
+        let mut greedy_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 3))
+            .collect();
+        std::thread::scope(|s| {
+            for ((w, sess), ar) in shards.iter().zip(greedy_sessions.iter_mut()).zip(bridges.iter())
+            {
+                let tokens = tokens.clone();
+                let config = &config;
+                s.spawn(move || {
+                    let g = forward_tp_greedy(config, w, sess, ar, &tokens).unwrap();
+                    assert!(g < 50, "greedy emitted a pad index {g}");
+                });
+            }
+        });
+    }
+
     /// dot products split the k range) — pin the tolerance CLASS instead
     /// (the honest fallback comparison; the real-model number is recorded
     /// in the round's status entry).
+    /// Plain TP=1 vs TP=2: NOT bit-exact by construction (the row-parallel
+    /// partials sum in a different order) — tolerance-class comparison.
     #[test]
     fn tp2_vs_plain_tp1_is_tolerance_class() {
         let config = llama_test_config(64, 4, 2, 128, 3, true);
