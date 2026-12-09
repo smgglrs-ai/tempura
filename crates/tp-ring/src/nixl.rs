@@ -742,6 +742,27 @@ impl RingWire for NixlWire {
 /// The `--bidi` rest-arg makes BOTH ranks send simultaneously (the ring's
 /// traffic shape: every rank sends and receives over the same ep pair).
 impl NixlWire {
+    /// Diagnostic helper (the `mdsize` subcommand): create one agent with
+    /// the current TEMPURA_RING_SUCC_DEV pin and hand it back for md
+    /// inspection — an unrestricted context packs addresses for ALL mlx5
+    /// devices, a ucx_devices-pinned context only its one.
+    pub fn diag_agent(name: &str) -> Result<Agent, RingError> {
+        let dev = std::env::var("TEMPURA_RING_SUCC_DEV").ok().filter(|s| !s.is_empty());
+        let agent = Agent::new(name).map_err(|e| RingError(format!("agent create: {e:?}")))?;
+        let (_mems, mut params) = agent
+            .get_plugin_params("UCX")
+            .map_err(|e| RingError(format!("ucx params: {e:?}")))?;
+        if let Some(d) = dev {
+            params
+                .set("ucx_devices", d)
+                .map_err(|e| RingError(format!("set ucx_devices: {e:?}")))?;
+        }
+        agent
+            .create_backend("UCX", &params)
+            .map_err(|e| RingError(format!("ucx backend: {e:?}")))?;
+        Ok(agent)
+    }
+
     pub fn putbw_sender(&mut self, iters: usize) -> Result<(), RingError> {
         let bytes = self.data.v.len() * 4;
         // deterministic pattern in my buffer
