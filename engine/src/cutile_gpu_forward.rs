@@ -31644,24 +31644,27 @@ impl CutileGpuModel {
                 };
                 let sg = session.q4_graph.as_mut().unwrap();
                 if sg.graph.as_ref().unwrap().fp != fp_now {
-                    if std::env::var("TEMPURA_Q4_POOL_STATS").is_ok() {
-                        let old = &sg.graph.as_ref().unwrap().fp;
+                    let changed = if std::env::var("TEMPURA_Q4_POOL_STATS").is_ok() {
+                        let old = sg.graph.as_ref().unwrap().fp.clone();
                         let names = self.q4_graph_fp_names(session);
-                        let changed: Vec<String> = old
-                            .iter()
+                        old.iter()
                             .zip(fp_now.iter())
                             .enumerate()
                             .filter(|(_, (a, b))| a != b)
                             .map(|(i, _)| {
                                 format!("{}({})", names.get(i).copied().unwrap_or("?"), i)
                             })
-                            .collect();
-                        eprintln!(
-                            "[q4-graph] cached graph stale -- re-capturing (changed: {})",
-                            changed.join(", ")
-                        );
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     } else {
+                        String::new()
+                    };
+                    if changed.is_empty() {
                         eprintln!("[q4-graph] cached graph stale -- re-capturing");
+                    } else {
+                        eprintln!(
+                            "[q4-graph] cached graph stale -- re-capturing (changed: {changed})"
+                        );
                     }
                     sg.graph = None;
                     sg.warmups = 0;
