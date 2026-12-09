@@ -448,7 +448,19 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   arm only (MLA/bitnet configs assert; the fused graph-decode path is
   contiguous-only — untouched).
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
-  preemption-requeue, prefix matching.
+  preemption-requeue, prefix matching.  KV-pool pressure handling
+  (2026-12-09, branch livelock): growth headroom is best-effort
+  (exact-need fallback; the 2x target capped at the pool total), all
+  pool-pressure gates are CONTIGUITY-AWARE (largest free run, not the
+  page count), admission yields to swapped sequences and carries an
+  aggregate oversubscription guard (residents finish before new
+  resumes — queueing, not thrash), runs allocate worst-fit (from the
+  largest free run), un-fittable requests fail fast with a clean
+  error, and a stall timeout (TEMPURA_ENGINE_STALL_TIMEOUT_SECS,
+  default 300) turns any remaining no-progress state into a clean
+  503/SSE-error instead of an infinite hang (EngineEvent::Error).
+  tla/BatchScheduler.tla models the failure edges (Reject /
+  FailWaiting / failed set; AllEventuallyResolved liveness).
 
 - **cli/** (`tempura`) — the `tempura` binary: `serve` (delegates to
   tempura-server's `run_server`), `pull`/`list`/`inspect` (tempura-model).
@@ -465,7 +477,10 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   `run-verus.sh`.
 
 - **tla/** — TLA+ specs checked with TLC: `BatchScheduler.tla` (KV slot
-  conservation, no double-schedule, no starvation liveness),
+  conservation, no double-schedule, no starvation liveness; the
+  2026-12-09 failure edges: Reject/FailWaiting/failed set +
+  AllEventuallyResolved — completes-or-fails, matching the engine's
+  stall timeout + un-fittability fast-fail),
   `SpeculativeDecoding.tla`, and `KvTransfer.tla` (the p24 network KV
   transfer state machine: page conservation, no double-count, no early
   hydration, fail→re-prefill fallback; liveness arm under
