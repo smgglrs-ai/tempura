@@ -1065,7 +1065,7 @@ impl UvQp {
         } else {
             0
         };
-        let rq_shift = 5usize; // RWQE = 16B hdr + 1 data seg
+        let rq_shift = 5usize; // RWQE = 2 x 16B dseg slots
         let rq_bytes = rq_cnt as usize * (1 << rq_shift);
         let sq_bytes = sq_cnt as usize * WQE_BB;
         let wq = AlignedBuf::new(rq_bytes + sq_bytes, 4096);
@@ -1121,7 +1121,9 @@ impl UvQp {
             db_addr: dbrec.addr(),
             sq_wqe_count: sq_cnt,
             rq_wqe_count: rq_cnt,
-            rq_wqe_shift: rq_shift as u32,
+            // has_rq == false ⇒ kernel zeroes qp->rq.wqe_shift and
+            // cross-checks ucmd->rq_wqe_shift — a claimed 5 is EINVAL.
+            rq_wqe_shift: if rq_cnt > 0 { rq_shift as u32 } else { 0 },
             flags: 0, // kernel allocates a bfreg, returns bfreg_index
             // get_qp_user_index: with cqe_version==0 the uidx MUST be
             // MLX5_IB_DEFAULT_UIDX — anything else (incl. 0) is EINVAL.
