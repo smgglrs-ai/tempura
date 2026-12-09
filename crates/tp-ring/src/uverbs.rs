@@ -963,11 +963,18 @@ impl UvCq {
             }
             CQE_REQ => {
                 let wctr = self.buf.rd16be(slot + CQE_WQE_COUNTER);
-                let tag = self.pending_send_tags.remove(&wctr).ok_or_else(|| {
-                    RingError(format!(
-                        "uverbs: CQE REQ for unknown wqe_counter {wctr}"
-                    ))
-                })?;
+                let tag = match self.pending_send_tags.remove(&wctr) {
+                    Some(t) => t,
+                    None => {
+                        let mut hex = String::new();
+                        for i in 0..64 {
+                            hex.push_str(&format!("{:02x}", self.buf.rd8(slot + i)));
+                        }
+                        return Err(RingError(format!(
+                            "uverbs: CQE REQ for unknown wqe_counter {wctr} (cqe {hex})"
+                        )));
+                    }
+                };
                 UvWc::Send(tag)
             }
             CQE_RESP_SEND | CQE_RESP_SEND_IMM => UvWc::RecvRdmaImm(imm),
