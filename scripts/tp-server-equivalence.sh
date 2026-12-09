@@ -172,8 +172,13 @@ for i in $(seq 0 $((CONCURRENCY - 1))); do
 done
 echo "PASS: $CONCURRENCY concurrent TP clients are per-request text-identical"
 
-# ---- streaming completions (STREAM vs STREAM) ---------------------------
-echo "== streaming completions (stream:true, both sides) =="
+# ---- streaming completions (TP stream vs mono non-stream) ---------------
+# /v1/completions STREAMING exists only on the PD/TP paths — the
+# monolithic completions handler ignores `stream` and returns the full
+# JSON. The PD gate's shape: the streamed text must equal the mono
+# NON-STREAM text (chat streams below compare stream-vs-stream, where
+# the mono path does stream).
+echo "== streaming completions (TP stream vs mono non-stream) =="
 stream_text() {
     curl -sfN "http://127.0.0.1:$1/v1/completions" \
         -H 'Content-Type: application/json' \
@@ -181,16 +186,16 @@ stream_text() {
         | grep '^data: ' | grep -v '\[DONE\]' \
         | grep -o '"text":"[^"]*"' | sed 's/"text":"//; s/"$//' | tr -d '\n'
 }
-TP_STREAM=$(stream_text "$TP_PORT")
-MONO_STREAM=$(stream_text "$MONO_PORT")
-if [ -z "$TP_STREAM" ] || ! echo "$TP_STREAM" | grep -q .; then
+TP_STREAM=$(stream_text "$TP_PORT") || {
+    echo "FAIL: TP streaming request errored"; exit 1; }
+if [ -z "$TP_STREAM" ]; then
     echo "FAIL: empty TP stream"; exit 1
 fi
-if [ "$TP_STREAM" != "$MONO_STREAM" ]; then
-    echo "FAIL: TP stream text differs from monolithic stream"
-    echo "  monolithic: $MONO_STREAM"; echo "  tp:         $TP_STREAM"; exit 1
+if [ "$TP_STREAM" != "$MONO_TEXT" ]; then
+    echo "FAIL: TP stream text differs from monolithic text"
+    echo "  monolithic: $MONO_TEXT"; echo "  tp:         $TP_STREAM"; exit 1
 fi
-echo "PASS: TP streaming completion is text-identical to the monolithic stream"
+echo "PASS: TP streaming completion is text-identical to the monolithic server"
 
 # ---- chat completions (non-stream + stream-vs-stream) -------------------
 echo "== chat completions parity =="
