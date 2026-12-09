@@ -141,12 +141,26 @@ impl NixlWire {
         let pred_dev = std::env::var("TEMPURA_RING_PRED_DEV").ok().filter(|s| !s.is_empty());
         let two_agents = succ_dev.is_some() && succ_dev != pred_dev;
 
+        // The pin mechanism: UCX_NET_DEVICES per agent creation. Each
+        // Agent's create_backend runs its own ucp_init, which re-reads the
+        // env — so setenv immediately before each backend creation pins
+        // that context (the VERIFIED mechanism: a pinned context's md is
+        // ~400 bytes vs ~970 unpinned; nixl's `device_list` backend param
+        // (-> ucp_config_modify NET_DEVICES) does NOT restrict — mdsize
+        // diagnostic, round 27). The nixl GPU/TLS gotcha does not apply
+        // (UCX_TLS stays unset).
         let make_agent = |name: &str, dev: Option<&str>| -> Result<Agent, RingError> {
+            match dev {
+                Some(d) => std::env::set_var("UCX_NET_DEVICES", format!("{d}:1")),
+                None => std::env::remove_var("UCX_NET_DEVICES"),
+            }
             let agent = Agent::new(name).map_err(|e| RingError(format!("agent create: {e:?}")))?;
             let (_mems, mut params) = agent
                 .get_plugin_params("UCX")
                 .map_err(|e| RingError(format!("ucx params: {e:?}")))?;
             if let Some(d) = dev {
+                // Belt and braces: the plugin's device_list param (a
+                // no-op on nixl 1.5.2, kept for forward compatibility).
                 params
                     .set("device_list", d)
                     .map_err(|e| RingError(format!("set device_list: {e:?}")))?;
@@ -158,6 +172,8 @@ impl NixlWire {
         };
 
         let pid = std::process::id();
+        // Save/restore the ambient UCX_NET_DEVICES around agent creation.
+        let saved_und = std::env::var("UCX_NET_DEVICES").ok();
         let agent = make_agent(&format!("tp-ring-s{}-{}", cfg.rank, pid), succ_dev.as_deref())?;
         let pred_agent = if two_agents {
             Some(make_agent(
@@ -167,6 +183,10 @@ impl NixlWire {
         } else {
             None
         };
+        match saved_und {
+            Some(v) => std::env::set_var("UCX_NET_DEVICES", v),
+            None => std::env::remove_var("UCX_NET_DEVICES"),
+        }
         // The agent that owns the predecessor-facing link (ack writes,
         // stage/data receives). On single-agent wires this is `agent`.
         let pagent = pred_agent.as_ref().unwrap_or(&agent);
