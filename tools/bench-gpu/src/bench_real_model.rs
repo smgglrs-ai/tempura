@@ -13,8 +13,9 @@
 //   cargo run -p tempura-bench-gpu --release --bin bench-real-model -- /path/to/model.gguf
 
 use std::panic::AssertUnwindSafe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+use tempura_bench_gpu::bench_record::{self, BenchRecord, Fingerprint};
 use tempura_engine::gguf_loader::GgufLoader;
 use tempura_engine::model::{CutileInferenceWrapper, InferenceModel};
 use tempura_engine::session::InferenceSession;
@@ -70,9 +71,27 @@ fn try_forward(
 }
 
 fn main() {
-    let model_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/home/fdupont/.cache/tempura/models/bitnet-2b-4t-tl2.gguf".to_string());
+    // Args: [model.gguf] [--out record.json] -- the record is ADDITIVE: the
+    // text output below is byte-identical either way (the standing batteries
+    // grep it; backcompat is load-bearing).
+    let mut model_path = "/home/fdupont/.cache/tempura/models/bitnet-2b-4t-tl2.gguf".to_string();
+    let mut out_path: Option<PathBuf> = None;
+    {
+        let mut args = std::env::args().skip(1);
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--out" => out_path = Some(PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("--out needs a path");
+                    std::process::exit(2);
+                }))),
+                p if p.starts_with('-') => {
+                    eprintln!("unknown flag {p} (usage: bench-real-model [model.gguf] [--out record.json])");
+                    std::process::exit(2);
+                }
+                p => model_path = p.to_string(),
+            }
+        }
+    }
 
     println!("????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????");
     println!("???  tempura cuTile Real-Model Benchmark                   ???");
@@ -123,6 +142,7 @@ fn main() {
     // this checksum cross-checks kernel swaps (e.g. TEMPURA_NO_DUAL_BLOCK A/B).
     // NaN-tolerant: bit-level sum + total_cmp argmax + explicit NaN count, so
     // broken kernels are DIAGNOSED (how many NaNs) instead of panicking.
+    let mut probe_fp_rec: Option<Fingerprint> = None;
     if let Some(logits) = &probe_result {
         let nan_count = logits.iter().filter(|v| v.is_nan()).count();
         let bits_sum: u64 = logits.iter().map(|v| v.to_bits() as u64).sum();
@@ -136,6 +156,12 @@ fn main() {
             "  Logits fingerprint: bits_sum={bits_sum} argmax={argmax} n={} nan={nan_count}",
             logits.len()
         );
+        probe_fp_rec = Some(Fingerprint {
+            bits_sum,
+            argmax,
+            n: logits.len(),
+            nan: nan_count,
+        });
     }
     if probe_result.is_none() {
         println!("  WARNING: forward pass failed (clean kernel/JIT error -- panics");
@@ -218,6 +244,13 @@ fn main() {
     } else {
         "MISMATCH"
     };
+    let prefill_fp_rec = Fingerprint {
+        bits_sum: bs1,
+        argmax: am1,
+        n: l1.len(),
+        nan: nan1 + nan2,
+    };
+    let prefill_det_ok = det == "OK";
     println!(
         "  Prefill logits fp: bits_sum={bs1} argmax={am1} n={} nan={nan1}/{nan2} det={det}",
         l1.len()
@@ -286,5 +319,52 @@ fn main() {
         "  Decode:   {decode_tok_s:.0} tok/s  (target: 209 tok/s,  gap: {:.1}x)",
         209.0 / decode_tok_s.max(1.0)
     );
+
+    // --- structured record (ADDITIVE: only with --out; text output above is
+    // byte-identical either way) ---
+    if let Some(out) = out_path {
+        println!("\n  Hashing model (sha256) for the record...");
+        let model_sha256 = bench_record::sha256_file(Path::new(&model_path))
+            .expect("failed to hash model for the record");
+        let record = BenchRecord {
+            schema: bench_record::SCHEMA_VERSION,
+            git_sha: bench_record::git_sha(),
+            model_path: model_path.clone(),
+            model_sha256,
+            bench: "real-model".to_string(),
+            device: "cuda".to_string(),
+            prefill_len: Some(PREFILL_LEN),
+            prefill_warmup: Some(prefill_warmup),
+            prefill_iters: Some(prefill_iters),
+            warmup_decode: Some(warmup_decode),
+            bench_decode: Some(bench_decode),
+            batch_sizes: None,
+            only_m: None,
+            probe_fp: probe_fp_rec,
+            prefill_fp: Some(prefill_fp_rec),
+            prefill_det_ok: Some(prefill_det_ok),
+            batch_rows: Vec::new(),
+            prefill_tok_s: Some(pp_tok_s),
+            decode_tok_s: Some(decode_tok_s),
+            ttft_p50_ms: Some(p50_prefill / 1000.0),
+            ttft_p95_ms: Some(p95_prefill / 1000.0),
+            itl_p50_ms: Some(p50_itl / 1000.0),
+            itl_p95_ms: Some(p95_itl / 1000.0),
+            bisect_env: bench_record::collect_bisect_env(&[
+                "TEMPURA_BENCH_WARMUP_DECODE",
+                "TEMPURA_BENCH_DECODE",
+                "TEMPURA_BENCH_PREFILL_WARMUP",
+                "TEMPURA_BENCH_PREFILL_ITERS",
+            ]),
+            timestamp: bench_record::timestamp_utc(),
+        };
+        bench_record::write_record(&record, &out).expect("failed to write the bench record");
+        println!(
+            "  Record written to {} (bench real-model, bisect-env {})",
+            out.display(),
+            if record.bisected() { "SET" } else { "clean" },
+        );
+    }
+
     println!("\nDone.");
 }
