@@ -147,7 +147,7 @@ fn main() {
             );
             // RC-ack discipline: exit only once every send landed (see
             // UvWire::flush_grace — the kernel would flush the SQ on exit).
-            wire.flush_grace(2000);
+            let _ = wire.flush_grace(2000);
         } else {
             eprintln!(
                 "RING_RANK_FAIL rank={} world={} mismatches={}/{} first={:?}",
@@ -180,7 +180,7 @@ fn main() {
             bytes / med.as_secs_f64() / 1e9,
             2.0 * (args.world - 1) as f64 / args.world as f64 * bytes
         );
-        wire.flush_grace(2000);
+        let _ = wire.flush_grace(2000);
         tp_ring::prof::dump(&format!("rank{}", args.rank));
     }
 }
