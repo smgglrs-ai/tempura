@@ -58,8 +58,10 @@ fn main() {
     println!("both QPs RTS");
 
     // recv on qp2 (consumed by the WRITE_WITH_IMM)
+    eprintln!("[dbg] posting recv");
     qp2.post_recv(mem_ptr as u64, lkey).expect("post_recv");
     // the write: 4096 B from mem[0..] to remote mem+8192 (own MR), imm tag
+    eprintln!("[dbg] posting write");
     qp1.post_write(
         &mut cq,
         Some(0x11223344),
@@ -73,7 +75,9 @@ fn main() {
     .expect("post_write");
 
     // arm BEFORE waiting (the CQE may already be there) — the oracle order.
+    eprintln!("[dbg] arming cq");
     cq.arm(false);
+    eprintln!("[dbg] waiting comp event");
     let _ev_cq = UvCq::wait_event(&comp).expect("comp event");
     println!("comp-channel event delivered");
 

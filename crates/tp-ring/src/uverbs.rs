@@ -1117,6 +1117,12 @@ impl UvQp {
         let j = uar_row % uars_per_page;
         let k = bfi % 16;
         let page = ctx.uar_pages[uar_row / uars_per_page];
+        eprintln!(
+            "[dbg] qp bfreg bfi={bfi} page={} j={j} k={k} off={:#x} (bf_reg_size {})",
+            uar_row / uars_per_page,
+            j * UAR_BYTES + BF_OFFSET + k * ctx.bf_reg_size,
+            ctx.bf_reg_size
+        );
         let bf_reg = unsafe { page.add(j * UAR_BYTES + BF_OFFSET + k * ctx.bf_reg_size) };
         let _ = ctx.sys_page_size;
 
