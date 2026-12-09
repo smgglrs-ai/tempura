@@ -286,10 +286,14 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
         });
     }
     send_record(&mut tcp, qp.qpn, 0, mem_ptr as u64, own_gid);
+    eprintln!(
+        "bw: exch qpn={peer_qpn} rkey={peer_rkey:#x} va={peer_va:#x} sgid_idx={own_gid_idx} gid={:02x?}",
+        peer_gid
+    );
     qp.to_rtr(&ctx, peer_qpn, peer_gid, own_gid_idx as u8, port.active_mtu, PORT_NUM)
         .expect("RTR");
     qp.to_rts(&ctx).expect("RTS");
-    eprintln!("bw: RTR/RTS to {peer} (dev {dev}, {msg}-byte msgs, {total} bytes, rkey {peer_rkey:#x})");
+    eprintln!("bw: RTR/RTS to {peer} (dev {dev}, {msg}-byte msgs, {total} bytes)");
 
     let nmsgs = (total / payload as u64).max(1);
     // last 8 bytes of the final write carry the marker into the server tail
