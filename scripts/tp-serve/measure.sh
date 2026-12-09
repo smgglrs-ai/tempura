@@ -64,15 +64,16 @@ echo
 echo "== layer 2: concurrency sweep (N clients x tg32 greedy, aggregate tok/s) =="
 sweep() {
     local port="$1" n="$2"
-    local t0 t1 total=0
+    local t0 t1 total=0 pids=() i ct
     t0=$(date +%s.%N)
     for i in $(seq 1 "$n"); do
         curl -s -m 600 "http://127.0.0.1:$port/v1/chat/completions" \
             -H 'Content-Type: application/json' \
             -d '{"model":"m","messages":[{"role":"user","content":"Describe the history of Paris in detail"}],"max_tokens":32,"temperature":0.0,"seed":7}' \
             -o /tmp/opencode/tp-sweep-$port-$i.json &
+        pids+=($!)
     done
-    wait
+    for p in "${pids[@]}"; do wait "$p"; done
     t1=$(date +%s.%N)
     for i in $(seq 1 "$n"); do
         ct=$(python3 -c "import json;print(json.load(open('/tmp/opencode/tp-sweep-$port-$i.json'))['usage']['completion_tokens'])")

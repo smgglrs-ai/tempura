@@ -418,6 +418,19 @@ pub async fn run_server(args: ServeArgs) {
     // serves HTTP; ranks >0 run the worker loop and never return.
     #[cfg(feature = "nixl")]
     let tp_state: Option<Arc<tp::TpServe>> = if args.tp_world > 1 {
+        // Split the box across ranks BEFORE any kernel pool initializes
+        // (the inference pool is a process-wide OnceLock): each rank
+        // pins cores/world workers unless the operator overrides with
+        // TEMPURA_POOL_THREADS. Without this, world spin-pools of full
+        // size contend on one host (TP=2 prefill ran 8x under mono).
+        if std::env::var("TEMPURA_POOL_THREADS").is_err() {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            let per_rank = (cores / args.tp_world as usize).max(1);
+            std::env::set_var("TEMPURA_POOL_THREADS", per_rank.to_string());
+            eprintln!("tp: pinning inference pool to {per_rank} threads/rank ({cores} cores / world {})", args.tp_world);
+        }
         if pd_wanted {
             eprintln!("Error: --tp-world and --pd-role cannot be combined");
             std::process::exit(1);

@@ -5,9 +5,19 @@ static POOL: OnceLock<StaticPool> = OnceLock::new();
 
 pub fn get() -> &'static StaticPool {
     POOL.get_or_init(|| {
-        let n = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8);
+        // TEMPURA_POOL_THREADS pins the worker count (the TP serving
+        // shape auto-splits the box: each rank process sets it to
+        // cores/world before the pool initializes — two full-size
+        // spin pools on one host contended so badly that TP=2 prefill
+        // ran 8x under the monolithic server, round 26).
+        let n = std::env::var("TEMPURA_POOL_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(8)
+            });
         StaticPool::new(n.saturating_sub(1).max(1))
     })
 }
