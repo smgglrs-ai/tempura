@@ -182,15 +182,38 @@ fn pair_server(dev: &str, tcp_port: u16) {
     qp.to_rts(&ctx).expect("RTS");
     eprintln!("pair-server: RTR/RTS done, accepting writes");
 
-    // busy-wait the end marker at the tail of the buffer
+    // busy-wait the end marker at the tail of the buffer, probing progress
     let tail = unsafe { (mem_ptr.add(SERVER_BUF - 8)) as *const u64 };
     let t0 = std::time::Instant::now();
+    let probe = |high: usize| -> usize {
+        // binary search for the highest written 4KiB region (any nonzero byte)
+        let mut lo = 0usize;
+        let mut hi = high;
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let base = (mid * 4096).min(SERVER_BUF - 8);
+            let mut nonzero = false;
+            for i in (0..4096usize).step_by(64) {
+                if unsafe { *mem_ptr.add(base + i) } != 0 {
+                    nonzero = true;
+                    break;
+                }
+            }
+            if nonzero { lo = mid; } else { hi = mid - 1; }
+        }
+        lo * 4096
+    };
+    let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(10);
     loop {
         let v = unsafe { std::ptr::read_volatile(tail) };
         if v == END_MAGIC.to_be() {
             break;
         }
-        if t0.elapsed() > std::time::Duration::from_secs(120) {
+        if last_report.elapsed() > std::time::Duration::from_secs(2) {
+            last_report = std::time::Instant::now();
+            eprintln!("pair-server: progress ~{} MiB after {:?}", probe(SERVER_BUF / 4096) / (1024 * 1024), t0.elapsed());
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(300) {
             panic!("server: marker timeout");
         }
         std::thread::yield_now();
