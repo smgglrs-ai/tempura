@@ -1417,15 +1417,18 @@ impl UvQp {
         // mlx5_post_send_db: db record first, barrier, then the MMIO ring.
         self.dbrec.wr32be(SND_DBR * 4, self.cur_post & 0xffff);
         mmio_wc_start();
-        // The doorbell = the WQE's first 8 bytes; write the SAME raw bytes as
-        // ONE 64-bit store — the BF/UAR doorbell is consumed as a single
-        // transaction (two 32-bit stores can combine/reorder in WC memory).
-        let db_hi = self.wq.rd32(wqe);
-        let db_lo = self.wq.rd32(wqe + 4);
+        // The provider's PRIMARY path (post_send_db): for a fitting WQE copy
+        // the ENTIRE WQE into the BF window (mlx5_bf_copy, align(size*16,64))
+        // — the first 8 bytes double as the doorbell; the HCA consumes the
+        // WQE from the interface write. The db-only fallback is used when the
+        // WQE exceeds one BF half (none today: our WQEs are 1 BB).
+        let buf64 = unsafe { self.bf_reg.add(self.bf_offset) };
         unsafe {
-            // rd32/LE-store roundtrip reproduces the WQE bytes verbatim.
-            (self.bf_reg.add(self.bf_offset) as *mut u64)
-                .write_unaligned(db_hi as u64 | (db_lo as u64) << 32);
+            for i in (0..64usize).step_by(8) {
+                let v = self.wq.rd32(wqe + i) as u64
+                    | (self.wq.rd32(wqe + i + 4) as u64) << 32;
+                (buf64.add(i) as *mut u64).write_unaligned(v);
+            }
         }
         mmio_flush_writes();
         self.bf_offset ^= self.bf_buf_size; // provider toggle
