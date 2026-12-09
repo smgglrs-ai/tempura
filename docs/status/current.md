@@ -1,3 +1,120 @@
+**STATUS 2026-12-09b (NO BRANCH, NO CODE — strategy session, prompted by
+the Atlas comparison (Avarok-Cybersecurity/atlas: pure-Rust-runtime /
+CUDA-C++-kernels GB10 engine, measurement-gated, zero formal
+verification): THE GGML/ DISPLACEMENT STRATEGY RECORDED. The C-fidelity
+translation is the BOOTSTRAP/ORACLE TIER, not a permanent architectural
+commitment; replacement is by DISPLACEMENT, never in-place rewrite.
+This entry is the plan a future session picks up.)**
+
+- **(0) THE DECISION.** Design decision #7 already says "the llama.cpp
+  translation is the reference, not the product" — this records the
+  endgame that statement implies. ggml/ (~50k lines, file-by-file with C
+  line citations) exists to bootstrap with a known-good baseline and to
+  cross-validate against upstream; nothing in that purpose requires it
+  to remain the SHIPPING path forever. Purity for this layer was
+  C-fidelity DURING BOOTSTRAP; the terminal property is the same as
+  every other layer — PROOF COVERAGE PER UNIT OF TCB.
+- **(1) THE MODEL — displacement, not rewrite.** ggml/ is never
+  rewritten in place; it is DEMOTED from shipping path to oracle, kernel
+  by kernel. Every dispatch site that routes to a translated kernel
+  gains an idiomatic alternative admitted through the EXISTING
+  machinery: `VerifiedEquivalent` impl + the
+  `verified_equivalent_registry` test (kernel-verify), DualPipeline
+  bit-exactness/tolerance vs the ggml arm, C-vector cross-validation
+  where tests-ggml/ covers the op. The ggml arm stays runnable as the
+  reference side of the DualPipeline. Precedent already in the tree:
+  `quants_llama_neon.rs` replacing the generic-scalar aliases one kernel
+  at a time (q4_K/q6_K/q4_0/q8_0 done), and the staticpar /
+  persistent-thread / fused-kernel paths as the divergent-optimized
+  template (decision #7's second half).
+- **(2) WHY — what idiomatic replacement buys, in order.** (a) PROOF
+  TRACTABILITY: the translated code is C-shaped (raw pointers, pointer
+  arithmetic, macro-expanded control flow) — expensive in Kani, nearly
+  hostile to Verus; the same math in slices/iterators/checked indexing
+  is where the 640-proof-function machinery compounds. (b)
+  PORTABILITY: the aarch64 port is paying the translation tax RIGHT NOW
+  (44+ errors: unstable f16/NEON stdarch on the pinned nightly, x86-only
+  vec_dot/gemm symbols outside their cfg gates); C-shaped x86 SIMD does
+  not port. (c) FUSION: the translation's function boundaries are
+  llama.cpp's boundaries — every fused kernel (RMSNorm+q8snap,
+  residual+RMSNorm+q8snap, the GLU-fused mmq epilogue) already departs
+  them.
+- **(3) THE ORACLE CHAIN THAT SURVIVES THE MIRROR.** The mirror's
+  unique contribution is total bit-level coverage of every op —
+  replaceable by EXTENDING tests-ggml/ (C vectors generated from real
+  llama.cpp binaries; today only Q4_0/Q4K/Q6K/IQ4XS/IQ4NL
+  quantize/dequant/dot + RoPE cos/sin) to the ops it lacks, one bounded
+  cost per op. Above it, ppl-gate.sh's llama engine arms are
+  model-level upstream truth that never routed through the Rust mirror.
+  Retirement of the mirror is therefore ENABLED (not forced) by
+  C-vector extension; whether it ever fully retires is an economics
+  call, not a principle.
+- **(4) WHAT TO KEEP FROM THE TRANSLATION.** Upstream tracking while
+  the formats evolve — the IQ* family arrived nearly free, and the
+  PrismML Q2_0 re-upstreaming dropped gen-1 to match current llama.cpp.
+  The mirror keeps tracking upstream as long as it lives;
+  frozen-semantics kernels pinned by C vectors stop needing it.
+- **(5) FIRST WAVE (priority = proof-hostile ∩ portability-blocker ∩
+  fusion-departed).** The vec_dot/GEMV core + the quant dequants
+  qualify on all three counts — and they are exactly what the aarch64
+  port is blocked on, so the displacement and the port SHARE a work
+  queue (one idiomatic-and-proven kernel retires both debts at once).
+  The threadpool/tinyBLAS translation can live as oracle indefinitely
+  (not on the proof or port critical path).
+- **(6) SCOPE NOTE — the same principle governs the GPU PTX tier.**
+  Purity = proof coverage / TCB everywhere: hand-written PTX is the
+  LEAST pure layer (unproven AND still trusting ptxas — PTX is an IR,
+  not x86-style literal bytes; nobody controls SASS). The recorded
+  direction there, when that round comes, is a TYPED-PTX EMBEDDING —
+  the *_ptx.rs files already build PTX via Rust string builders
+  (`push_str`/`format!` entries); formalizing the builder into a typed
+  IR (register classes, typed smem regions, layout descriptors) would
+  let the Lean exporter emit obligations from the structured
+  representation without rewriting the instruction selection. Candidate
+  pilot: moe_route_sm120 (small, one warp, hand-written only because
+  cutile's type inference panicked — a toolchain limit, not a
+  fundamental). NOT a work item yet; recorded so the principle is
+  applied consistently across both CPU and GPU tiers.
+- **(7) ZEOLITE ALIGNMENT — the same strategy is the engine-side half
+  of the zeolite play** (../zeolite, the Rust-native Intel NPU stack;
+  no code dependency by design). Three bridges, checked against
+  zeolite's current tree: (a) THE SHARED PLAYBOOK IS EXPLICIT —
+  zeolite's README says "Translation provenance (the ggml playbook)"
+  and its stage-10 ONNX compiler is ALREADY the displacement phase
+  (derives the DPU descriptors from the compiler's own documented
+  computation, gated BYTE-EXACT vs the golden blob — the C artifact
+  demoted to oracle, same as (1) here; its l0diff + golden-blob chain
+  is the counterpart of our C-vector + ppl-gate chain, so the
+  lifecycle is now validated twice independently); (b) THE VERTICAL
+  STACK — on a Lunar Lake edge deployment the post-displacement tower
+  is Rust HTTP -> Rust engine (TLA+/Verus) -> idiomatic PROVEN kernels
+  (this entry) -> zeolite Rust blob-emitter + submission (Kani on
+  ELF-writer offset arithmetic, Verus on buffer lifetimes — "the
+  tempura discipline", per its roadmap) -> intel_vpu KMD + NPU
+  firmware (the trusted base). Today the kernel tier is the largest
+  Rust-shaped-but-unproven hole in that tower; closing it also makes
+  the `npu-intel` stub cheap to fill (kernel-api traits over zeolite
+  emission+exec vs uniform proven references, not ggml-shaped calling
+  conventions). Edge inference is NPU+CPU CODESIGNED (hybrid layers,
+  prefill, non-offloaded ops run host-side) — the verified CPU tier
+  is part of the edge story, not a separate track. (c) THE
+  TYPED-EMITTER UNIFICATION — scope note (6)'s pattern (formalize the
+  Rust builder that emits an instruction stream so the prover sees
+  structure) is the SAME problem as zeolite's workload emission
+  (Rust emits ELF64+WLM+60 NCE register fields as byte-level layout
+  arithmetic — pure integer/bit, the strongest Kani/Verus class); a
+  typed-PTX embedding and a typed-WLM/DPU-descriptor embedding share
+  the pattern, possibly the machinery. STRATEGIC COMPOUND: ternary
+  models (Kani-decidable weight path) x NCE-native integer MACs x
+  Bonsai's phone-memory edge motivation — a position no competitor
+  contests (llama.cpp reaches the NPU only through OpenVINO; Atlas
+  ignores NPUs entirely). HONEST LIMITS: the displacement advances
+  NONE of zeolite's own blockers (the SHAVE kernel seam, multi-DMA
+  graphs, the submission-latency probe, and the TRANSFORMER GAP —
+  today's DPU envelope is Conv chains, f16, <=16x16 tiles; a decoder
+  layer is far outside it, and that work is zeolite-side regardless);
+  nothing depends on anything yet, by design.
+
 **STATUS 2026-12-09 (branch `qwen4oom`: THE qwen4 MULTI-SESSION
 SCRATCH-POOL OOM + RE-CAPTURE STORM FIXED — two root causes, both
 reproduced with instrumented curves at c4fa056 and gated fixed: (1) the
