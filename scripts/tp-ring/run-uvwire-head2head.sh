@@ -23,13 +23,15 @@ NIXL_PREFIX="$HOME/.local/nixl152"
 NIXL_LD="LD_LIBRARY_PATH=$HOME/.local/ucx123ib/lib:$HOME/.local/nixl152/lib64"
 NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"
 
-echo "=== build BOTH wires on BOTH nodes"
-export NIXL_PREFIX $NIXL_LD NIXL_PLUGIN_DIR
+echo "=== build BOTH wires on BOTH nodes (separate feature sets — feature
+unification would link libnixl into the tp-uvring binary, whose whole
+point is being nixl-FREE at runtime)"
+export NIXL_PREFIX="$NIXL_PREFIX" LD_LIBRARY_PATH="$HOME/.local/ucx123ib/lib:$HOME/.local/nixl152/lib64" NIXL_PLUGIN_DIR="$NIXL_PLUGIN_DIR"
 export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
-BUILD_FLAGS="-p tp-ring --features nixl,uverbs"
-[ "$PROFILE" = release ] && BUILD_FLAGS="$BUILD_FLAGS --release"
-cargo build -q $BUILD_FLAGS
-ssh "$PEER" "cd $ROOT && export NIXL_PREFIX=$NIXL_PREFIX $NIXL_LD NIXL_PLUGIN_DIR=$NIXL_PLUGIN_DIR LIBCLANG_PATH=$LIBCLANG_PATH && cargo build -q $BUILD_FLAGS"
+REL=$([ "$PROFILE" = release ] && echo --release)
+cargo build -q -p tp-ring --features nixl $REL
+cargo build -q -p tp-ring --features uverbs $REL
+ssh "$PEER" "cd $ROOT && export NIXL_PREFIX=$NIXL_PREFIX LD_LIBRARY_PATH=$HOME/.local/ucx123ib/lib:$HOME/.local/nixl152/lib64 NIXL_PLUGIN_DIR=$NIXL_PLUGIN_DIR LIBCLANG_PATH=$LIBCLANG_PATH && cargo build -q -p tp-ring --features nixl $REL && cargo build -q -p tp-ring --features uverbs $REL"
 
 # env for the LOCAL ranks (functions — a packaged 'export ...;' string
 # never gets its semicolon re-parsed after word splitting).
