@@ -31644,20 +31644,23 @@ impl CutileGpuModel {
                 };
                 let sg = session.q4_graph.as_mut().unwrap();
                 if sg.graph.as_ref().unwrap().fp != fp_now {
-                    let changed = if std::env::var("TEMPURA_Q4_POOL_STATS").is_ok() {
+                    let changed = {
                         let old = sg.graph.as_ref().unwrap().fp.clone();
-                        let names = self.q4_graph_fp_names(session);
-                        old.iter()
-                            .zip(fp_now.iter())
-                            .enumerate()
-                            .filter(|(_, (a, b))| a != b)
-                            .map(|(i, _)| {
-                                format!("{}({})", names.get(i).copied().unwrap_or("?"), i)
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    } else {
-                        String::new()
+                        drop(sg);
+                        if std::env::var("TEMPURA_Q4_POOL_STATS").is_ok() {
+                            let names = self.q4_graph_fp_names(session);
+                            old.iter()
+                                .zip(fp_now.iter())
+                                .enumerate()
+                                .filter(|(_, (a, b))| a != b)
+                                .map(|(i, _)| {
+                                    format!("{}({})", names.get(i).copied().unwrap_or("?"), i)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        } else {
+                            String::new()
+                        }
                     };
                     if changed.is_empty() {
                         eprintln!("[q4-graph] cached graph stale -- re-capturing");
@@ -31666,6 +31669,7 @@ impl CutileGpuModel {
                             "[q4-graph] cached graph stale -- re-capturing (changed: {changed})"
                         );
                     }
+                    let sg = session.q4_graph.as_mut().unwrap();
                     sg.graph = None;
                     sg.warmups = 0;
                 }
