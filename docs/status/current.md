@@ -162,19 +162,24 @@ carrying the large-model memory-split evidence.)**
   ep-flush residual is closed (the round-24 queued bidi discriminator
   still hasn't run). Follow-up: striping per-pair traffic across both
   links (two wires or UCX multi-rail) AFTER the protocol residual.
-- **(9) GATES at the final tip** (fishtank x86 + GB10 aarch64):
-  workspace test --exclude tempura-bench-gpu ALL GREEN (1564/0 at the
-  pre-padding tip; final-tip rerun below); tp-ring 14/0 + loopback NIXL
-  N=2/3/4 PASS; TP-RING-PIPELINE PASS (GB10); TP-RING-FABRIC3 ×3 PASS;
-  TP-WIRE-XNODE PASS (32B); TP-WIRE3-PIPELINE PASS (SmolLM2); TP-SERVE3
-  PASS; tp-server-equivalence PASS (Qwen3-0.6B — text-identical all
-  arms, the sampled arm's recorded Rome/Cairo class); pd-quality gemma
-  anchor nll 14548.260667 bits 40cc6a215d8c1ec1 BIT-EXACT (standing
-  value); qwen3 anchor at the final tip (see below). Kani: none added
-  (the round's code is transport plumbing + sharding arithmetic gated
-  by the exhaustive unit + fabric batteries; the padding's schedule
-  math is pure integer, a fixed-dims harness under the cap is the
-  recorded follow-up).
+- **(9) GATES at the final tip** (fishtank x86 + GB10 aarch64; code tip
+  71551ec4 — the two later commits are docs/script-only): workspace
+  test --exclude tempura-bench-gpu ALL GREEN (**1566/0**); tp-ring unit
+  + loopback NIXL N=2/3/4 PASS (fishtank) and TP-RING-PIPELINE PASS
+  (GB10: loopback + fabric gate2 ×3 + gate3 + bench); **TP-RING-FABRIC3
+  ×3 PASS** (three-node ring); **TP-WIRE-XNODE PASS** (32B TP=2
+  cross-node); **TP-WIRE3-PIPELINE PASS** (SmolLM2 TP=3 three-node);
+  **TP-SERVE3 PASS**; tp-server-equivalence PASS (Qwen3-0.6B — greedy/
+  concurrency/streaming/chat all text-identical, the sampled arm's
+  recorded Rome/Cairo class); **pd-quality BOTH ANCHORS EXACT** — gemma
+  nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 16-chunk nll
+  13156.103714 bits 40c9b20d467fc76c, all 5 arms bit-exact vs mono,
+  0 NaN (the standing recorded values, zero regression). Engine tp::
+  suite 10/10 on the GB10 (the new padded-vocab gate included). Kani:
+  none added (the round's code is transport plumbing + sharding
+  arithmetic gated by the exhaustive unit + fabric batteries; the
+  padding's schedule math is pure integer, a fixed-dims harness under
+  the cap is the recorded follow-up).
 - **(10) BRANCH STATE + QUEUED.** origin/tp3, every step committed -s.
   NOTE: origin/main advanced mid-round (the qwen4oom landing) — the
   merge to main is the orchestrator's call. QUEUED (explicit): the
