@@ -1100,21 +1100,23 @@ impl UvQp {
         )?;
         let core = uhw_cell.get().core;
         let bfi = uhw_cell.get().uhw.bfreg_index as usize;
-        // provider bf table walk (providers/mlx5 mlx5.c + kernel
-        // bfregn_to_uar_index): bfreg i → UAR uar = i/12, slot k = i%12 within
-        // the 4K UAR; sys page = uar / uars_per_page, in-UAR-page row j =
-        // uar % uars_per_page; window = page + j*4K + 0x800 + k*bf_reg_size.
-        if bfi >= ctx.bfregs_per_sys_page * ctx.uar_pages.len() {
+        // The kernel returns adjust_bfregn(raw) = raw/12*16 + raw%12 — the
+        // LIB gross numbering (provider mlx5.c builds bfs[] with 16 slots
+        // per UAR). Undo exactly what the provider's walk encodes:
+        // uar_row = bfi/16, page = uar_row/uars_per_page, j = %uars_per_page,
+        // k = bfi%16; window = page + j*4K + MLX5_BF_OFFSET + k*bf_reg_size.
+        let uars_per_page = ctx.bfregs_per_sys_page / BFREGS_PER_UAR;
+        let uar_row = bfi / 16;
+        if uar_row / uars_per_page >= ctx.uar_pages.len() {
             return Err(RingError(format!(
-                "uverbs: bfreg {bfi} beyond the static table ({} pages x {}/page)",
+                "uverbs: bfreg {bfi} beyond the static table ({} pages, {}/page)",
                 ctx.uar_pages.len(),
-                ctx.bfregs_per_sys_page
+                uars_per_page
             )));
         }
-        let uar = bfi / BFREGS_PER_UAR;
-        let j = uar % (ctx.bfregs_per_sys_page / BFREGS_PER_UAR);
-        let k = bfi % BFREGS_PER_UAR;
-        let page = ctx.uar_pages[uar / (ctx.bfregs_per_sys_page / BFREGS_PER_UAR)];
+        let j = uar_row % uars_per_page;
+        let k = bfi % 16;
+        let page = ctx.uar_pages[uar_row / uars_per_page];
         let bf_reg = unsafe { page.add(j * UAR_BYTES + BF_OFFSET + k * ctx.bf_reg_size) };
         let _ = ctx.sys_page_size;
 
