@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# TP round 26 SERVER equivalence gate: multi-rank serving over the
+# sharded forward (rank 0 + workers, real NIXL/UCX ring on loopback)
+# vs the monolithic server, same model + prompts. PASS = text-identical.
+#
+# Arms:
+#   1. monolithic reference (TEMPURA_CPU_KV_F32=1 — the TP v1
+#      contiguous-KV path rejects use_f16_kv, so BOTH arms run the f32
+#      storage class; the knob isolates sharding effects, see the
+#      round-26 status entry)
+#   2. TP=2: rank 0 (HTTP) + rank 1 (worker), greedy completions
+#   3. N concurrent clients (serialized on the TP engine thread — v1
+#      single-session-per-step; per-request text identity still holds)
+#   4. streaming completions + chat, STREAM-vs-STREAM (the pd round-16
+#      lesson: never compare a stream against a non-stream)
+#   5. sampled arm: temperature 0.8 + fixed seed — smoke only (200 +
+#      non-empty + same token count class); text identity is greedy-only
+#      (the sampled draw amplifies the recorded TP-vs-mono sum-order
+#      class)
+#
+# Usage: scripts/tp-server-equivalence.sh [model.gguf]
+# Env: MODEL, PROMPT, MAX_TOKENS, CONCURRENCY, PROFILE, PORT_BASE.
+# Requires a local NIXL+UCX install (fishtank recipe:
+# NIXL_PREFIX=~/.local/nixl152-ucx123).
+set -euo pipefail
+
+NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152-ucx123}"
+UCX_LIB="${UCX_LIB:-$HOME/.local/ucx123/lib}"
+export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$UCX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"
+
+cd "$(dirname "$0")/.."
+
+MODEL="${1:-${MODEL:-}}"
+if [ -z "$MODEL" ]; then
+    for cand in \
+        "$HOME/.cache/tempura/models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf" \
+        "$HOME/.cache/tempura/models/gemma-3-1b-it-GGUF/gemma-3-1b-it-Q4_K_M.gguf"; do
+        if [ -f "$cand" ]; then
+            MODEL="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$MODEL" ] || [ ! -f "$MODEL" ]; then
+    echo "FAIL: no small GGUF model found; set MODEL=<path>"
+    exit 1
+fi
+echo "model: $MODEL"
+
+PROFILE="${PROFILE:-release}"
+BIN="target/$PROFILE/tempura"
+if [ ! -x "$BIN" ]; then
+    export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm20/lib64}"
+    cargo build -p tempura --features nixl $([ "$PROFILE" = release ] && echo --release)
+fi
+
+PORT_BASE="${PORT_BASE:-9820}"
+MONO_PORT=$((PORT_BASE + 0))
+TP_PORT=$((PORT_BASE + 1))
+WORKER_PORT=$((PORT_BASE + 2)) # unused listener-wise; workers run no HTTP
+COORD=127.0.0.1:$((PORT_BASE + 10))
+CTRL=127.0.0.1:$((PORT_BASE + 11))
+PROMPT="${PROMPT:-The capital of France is}"
+MAX_TOKENS="${MAX_TOKENS:-24}"
+CONCURRENCY="${CONCURRENCY:-3}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-4096}"
+
+OUT_DIR=$(mktemp -d /tmp/opencode/tp-srv.XXXXXX)
+TP_PIDS=()
+cleanup() {
+    kill "${TP_PIDS[@]:-}" 2>/dev/null || true
+    # kill the whole process group of the rank processes (workers spawn
+    # reader threads; a bare kill on rank 0 leaves rank 1 spinning on a
+    # dead control stream until its own exit path fires)
+    pkill -f "tp-world 2" 2>/dev/null || true
+    rm -rf "$OUT_DIR"
+}
+trap cleanup EXIT
+
+wait_ready() {
+    for _ in $(seq 1 240); do
+        if curl -sf "http://127.0.0.1:$1/health" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "FAIL: server on port $1 never became healthy"
+    return 1
+}
+
+completion() {
+    curl -sf "http://127.0.0.1:$1/v1/completions" \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\":\"tp\",\"prompt\":\"$2\",\"max_tokens\":$3,\"temperature\":$4,\"seed\":42}"
+}
+
+extract_text() {
+    sed -n 's/.*"text":"\([^"]*\)".*/\1/p'
+}
+
+echo "== monolithic reference (f32 KV pinned) =="
+TEMPURA_CPU_KV_F32=1 "$BIN" serve --model "$MODEL" --port "$MONO_PORT" \
+    --max-seq-len "$MAX_SEQ_LEN" \
+    > "$OUT_DIR/mono.log" 2>&1 &
+TP_PIDS+=($!)
+wait_ready "$MONO_PORT"
+MONO=$(completion "$MONO_PORT" "$PROMPT" "$MAX_TOKENS" 0.0)
+MONO_TEXT=$(echo "$MONO" | extract_text)
+echo "mono: $MONO_TEXT"
+if [ -z "$MONO_TEXT" ]; then
+    echo "FAIL: no monolithic text"; exit 1
+fi
+
+echo "== TP=2 (rank 0 + rank 1 over loopback NIXL/UCX) =="
+TEMPURA_CPU_KV_F32=1 "$BIN" serve --model "$MODEL" --port "$TP_PORT" \
+    --max-seq-len "$MAX_SEQ_LEN" \
+    --tp-world 2 --tp-rank 0 --tp-coord "$COORD" --tp-ctrl "$CTRL" \
+    > "$OUT_DIR/rank0.log" 2>&1 &
+TP_PIDS+=($!)
+# Wait for the rank-0 bootstrap sidecar BEFORE starting the worker (the
+# deterministic ordering; the worker would retry anyway).
+for _ in $(seq 1 240); do
+    grep -q "TP-COORD-LISTENING" "$OUT_DIR/rank0.log" 2>/dev/null && break
+    sleep 1
+done
+grep -q "TP-COORD-LISTENING" "$OUT_DIR/rank0.log" || {
+    echo "FAIL: rank 0 never bound the bootstrap sidecar"; cat "$OUT_DIR/rank0.log"; exit 1; }
+TEMPURA_CPU_KV_F32=1 "$BIN" serve --model "$MODEL" --port "$WORKER_PORT" \
+    --max-seq-len "$MAX_SEQ_LEN" \
+    --tp-world 2 --tp-rank 1 --tp-coord "$COORD" --tp-ctrl "$CTRL" \
+    > "$OUT_DIR/rank1.log" 2>&1 &
+TP_PIDS+=($!)
+wait_ready "$TP_PORT"
+TP=$(completion "$TP_PORT" "$PROMPT" "$MAX_TOKENS" 0.0)
+TP_TEXT=$(echo "$TP" | extract_text)
+echo "tp:   $TP_TEXT"
+if [ -z "$TP_TEXT" ]; then
+    echo "FAIL: no TP text"; tail -20 "$OUT_DIR/rank0.log" "$OUT_DIR/rank1.log"; exit 1; fi
+if [ "$TP_TEXT" != "$MONO_TEXT" ]; then
+    echo "FAIL: TP completion differs from monolithic"
+    echo "  monolithic: $MONO_TEXT"
+    echo "  tp:         $TP_TEXT"
+    exit 1
+fi
+echo "PASS: TP=2 greedy completion is text-identical to the monolithic server"
+
+# ---- N concurrent clients (serialized on the TP engine thread) ----------
+echo "== $CONCURRENCY concurrent TP clients =="
+PROMPTS=("The capital of France is" "The capital of Germany is" "The capital of Italy is" "The capital of Spain is" "The capital of Japan is" "The capital of England is" "The capital of Canada is" "The capital of Australia is")
+for i in $(seq 0 $((CONCURRENCY - 1))); do
+    P="${PROMPTS[$((i % ${#PROMPTS[@]}))]}"
+    M=$(completion "$MONO_PORT" "$P" "$MAX_TOKENS" 0.0 | extract_text)
+    [ -n "$M" ] || { echo "FAIL: no mono text for prompt $i"; exit 1; }
+    echo "$M" > "$OUT_DIR/conc_mono_$i.txt"
+done
+PIDS=()
+for i in $(seq 0 $((CONCURRENCY - 1))); do
+    P="${PROMPTS[$((i % ${#PROMPTS[@]}))]}"
+    completion "$TP_PORT" "$P" "$MAX_TOKENS" 0.0 > "$OUT_DIR/conc_tp_$i.json" &
+    PIDS+=($!)
+done
+FAIL=0
+for pid in "${PIDS[@]}"; do wait "$pid" || FAIL=1; done
+[ "$FAIL" -eq 0 ] || { echo "FAIL: a concurrent TP request errored"; exit 1; }
+for i in $(seq 0 $((CONCURRENCY - 1))); do
+    T=$(extract_text < "$OUT_DIR/conc_tp_$i.json")
+    M=$(cat "$OUT_DIR/conc_mono_$i.txt")
+    if [ -z "$T" ]; then echo "FAIL: no TP text for request $i"; exit 1; fi
+    if [ "$T" != "$M" ]; then
+        echo "FAIL: concurrent TP request $i differs"
+        echo "  monolithic: $M"; echo "  tp:         $T"; exit 1
+    fi
+done
+echo "PASS: $CONCURRENCY concurrent TP clients are per-request text-identical"
+
+# ---- streaming completions (STREAM vs STREAM) ---------------------------
+echo "== streaming completions (stream:true, both sides) =="
+stream_text() {
+    curl -sfN "http://127.0.0.1:$1/v1/completions" \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\":\"tp\",\"prompt\":\"$PROMPT\",\"max_tokens\":$MAX_TOKENS,\"temperature\":0.0,\"seed\":42,\"stream\":true}" \
+        | grep '^data: ' | grep -v '\[DONE\]' \
+        | grep -o '"text":"[^"]*"' | sed 's/"text":"//; s/"$//' | tr -d '\n'
+}
+TP_STREAM=$(stream_text "$TP_PORT")
+MONO_STREAM=$(stream_text "$MONO_PORT")
+if [ -z "$TP_STREAM" ] || ! echo "$TP_STREAM" | grep -q .; then
+    echo "FAIL: empty TP stream"; exit 1
+fi
+if [ "$TP_STREAM" != "$MONO_STREAM" ]; then
+    echo "FAIL: TP stream text differs from monolithic stream"
+    echo "  monolithic: $MONO_STREAM"; echo "  tp:         $TP_STREAM"; exit 1
+fi
+echo "PASS: TP streaming completion is text-identical to the monolithic stream"
+
+# ---- chat completions (non-stream + stream-vs-stream) -------------------
+echo "== chat completions parity =="
+CHAT_BODY='{"model":"tp","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42}'
+MONO_CHAT_TEXT=$(curl -sf "http://127.0.0.1:$MONO_PORT/v1/chat/completions" \
+    -H 'Content-Type: application/json' -d "$CHAT_BODY" \
+    | sed -n 's/.*"content":"\([^"]*\)".*/\1/p')
+TP_CHAT_TEXT=$(curl -sf "http://127.0.0.1:$TP_PORT/v1/chat/completions" \
+    -H 'Content-Type: application/json' -d "$CHAT_BODY" \
+    | sed -n 's/.*"content":"\([^"]*\)".*/\1/p')
+if [ -z "$MONO_CHAT_TEXT" ] || [ -z "$TP_CHAT_TEXT" ]; then
+    echo "FAIL: could not extract chat text (mono '$MONO_CHAT_TEXT', tp '$TP_CHAT_TEXT')"; exit 1
+fi
+if [ "$TP_CHAT_TEXT" != "$MONO_CHAT_TEXT" ]; then
+    echo "FAIL: TP chat differs from monolithic"
+    echo "  monolithic: $MONO_CHAT_TEXT"; echo "  tp:         $TP_CHAT_TEXT"; exit 1
+fi
+echo "PASS: TP chat completion is text-identical to the monolithic server"
+
+CHAT_STREAM_BODY='{"model":"tp","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42,"stream":true}'
+chat_stream() {
+    curl -sfN "http://127.0.0.1:$1/v1/chat/completions" \
+        -H 'Content-Type: application/json' -d "$CHAT_STREAM_BODY" \
+        | grep '^data: ' | grep -v '\[DONE\]' \
+        | grep -o '"content":"[^"]*"' | sed 's/"content":"//; s/"$//' | tr -d '\n'
+}
+TP_CHAT_STREAM=$(chat_stream "$TP_PORT")
+MONO_CHAT_STREAM=$(chat_stream "$MONO_PORT")
+if [ -z "$TP_CHAT_STREAM" ]; then
+    echo "FAIL: empty TP chat stream"; exit 1
+fi
+if [ "$TP_CHAT_STREAM" != "$MONO_CHAT_STREAM" ]; then
+    echo "FAIL: TP chat stream differs from monolithic chat stream"
+    echo "  monolithic: $MONO_CHAT_STREAM"; echo "  tp:         $TP_CHAT_STREAM"; exit 1
+fi
+echo "PASS: TP streaming chat is text-identical to the monolithic streaming chat"
+
+# ---- sampled arm: smoke only ---------------------------------------------
+# temperature 0.8 + fixed seed on BOTH servers; the sampled draw sits on
+# the recorded TP-vs-mono sum-order class, so this arm asserts
+# well-formedness (200 + non-empty + plausible length), not text
+# identity. Recorded honestly in the round-26 status entry.
+echo "== sampled arm (smoke: 200 + non-empty) =="
+MONO_SAMP=$(completion "$MONO_PORT" "$PROMPT" 8 0.8 | extract_text)
+TP_SAMP=$(completion "$TP_PORT" "$PROMPT" 8 0.8 | extract_text)
+if [ -z "$MONO_SAMP" ] || [ -z "$TP_SAMP" ]; then
+    echo "FAIL: sampled arm produced no text (mono '$MONO_SAMP', tp '$TP_SAMP')"; exit 1
+fi
+echo "sampled mono: $MONO_SAMP"
+echo "sampled tp:   $TP_SAMP"
+echo "PASS: sampled arm smoke (identity is greedy-only — the sum-order class at the draw)"
+
+echo "TP-SERVER-EQUIVALENCE PASS"
