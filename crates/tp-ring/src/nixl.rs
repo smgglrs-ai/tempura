@@ -754,7 +754,7 @@ impl NixlWire {
             .map_err(|e| RingError(format!("ucx params: {e:?}")))?;
         if let Some(d) = dev {
             params
-                .set("ucx_devices", d)
+                .set("ucx_devices", d.as_str())
                 .map_err(|e| RingError(format!("set ucx_devices: {e:?}")))?;
         }
         agent
