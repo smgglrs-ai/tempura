@@ -639,7 +639,7 @@ impl UvContext {
                     mmap(
                         std::ptr::null_mut(),
                         sp,
-                        PROT_READ | PROT_WRITE,
+                        PROT_WRITE, // provider parity: mlx5_mmap maps UARs W-only
                         MAP_SHARED,
                         fd.as_raw_fd(),
                         offset,
