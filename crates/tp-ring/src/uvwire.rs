@@ -1009,10 +1009,21 @@ mod tests {
         let coord = format!("127.0.0.1:{port}");
         let max = 64usize;
         let shapes = [64usize, 17, 33, 64, 5];
+        // Bind BOTH wires concurrently: bootstrap::client blocks until the
+        // coordinator has BOTH entries — sequential binds deadlock against
+        // the coordinator (the multi-process gates get this for free).
+        let bind = |r: u32| {
+            let coord = coord.clone();
+            std::thread::spawn(move || {
+                let cfg = RingConfig { rank: r, world: 2, elems: max, seg_elems: 7, slots: 4 };
+                UvWire::bind(&cfg, &coord).map_err(|e| e.to_string())
+            })
+        };
+        let t0 = bind(0);
+        let t1 = bind(1);
         let mut wires: Vec<UvWire> = Vec::new();
-        for r in 0..2u32 {
-            let cfg = RingConfig { rank: r, world: 2, elems: max, seg_elems: 7, slots: 4 };
-            wires.push(UvWire::bind(&cfg, &coord).unwrap());
+        for t in [t0, t1] {
+            wires.push(t.join().unwrap().expect("bind"));
         }
         let mut ctxs = vec![crate::driver::RingCtx::default(); 2];
         for (iter, &elems) in shapes.iter().enumerate() {
