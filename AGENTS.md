@@ -218,14 +218,20 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
 - **kernels/** (`tempura-kernels`, ~94k lines) —
   - CPU reference: `attention.rs`, `rmsnorm.rs`, `rope.rs`, `matmul.rs`,
     `sampling.rs`, `layernorm.rs` — clean, provable versions.
-  - `ggml/` (~50k lines): direct Rust translation of llama.cpp's CPU backend,
+  - `ggml/` (~31k lines): direct Rust translation of llama.cpp's CPU backend,
     file-by-file with C source line references (`ops_llama*.rs` ↔ ops.cpp,
-    `repack_llama*.rs` ↔ repack.cpp, `sgemm_llama*.rs` ↔ llamafile tinyBLAS,
-    `cpu_llama*.rs` ↔ ggml threadpool, `flash_attn_llama.rs`, `iq_tables.rs`;
+    `repack_llama*.rs` ↔ repack.cpp, `flash_attn_llama.rs`, `iq_tables.rs`;
     `quants_llama.rs` ↔ arch/x86/quants.c (AVX2), `quants_llama_neon.rs` ↔
     arch/arm/quants.c (aarch64 NEON+dotprod, runtime-detected; replaces the
     generic-scalar aliases one kernel at a time — q4_K/q6_K/q4_0/q8_0 done)).
     All ggml quant formats incl. IQ* importance-matrix quants.
+    The never-wired completeness-wave translations (~26.8k lines:
+    threadpool `cpu_llama*`, tinyBLAS `sgemm_llama*`, `simd_*`,
+    `ops_llama2..9`, dead repack variants, `mul_mat_llama`,
+    `quants_llama_{scalar,avx512}`) were DELETED 2026-12-09 per the
+    ggml-displace audit (zero references at any commit); `iqp_llama.rs`
+    (IQ panel) + `quants_llama_avx.rs` (IQ/MXFP4/NVFP4 SIMD) are kept as
+    future-wave reference.
   - `tl2.rs` (~3.2k lines): bitnet.cpp TL2 LUT-GEMM translation (ternary
     triplets, AVX2 shuffle lookup, i16 accumulation); I2S packing in
     `quantized.rs` (~10.3k lines, 95 public fns).
