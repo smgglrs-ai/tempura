@@ -372,7 +372,10 @@ const MMAP_CMD_SHIFT: u64 = 8;
 
 // kernel include/linux/mlx5/qp.h
 const WQE_BB: usize = 64; // MLX5_SEND_WQE_BB
-const OPCODE_RDMA_WRITE: u32 = 0x0a;
+const OPCODE_RDMA_WRITE: u32 = 0x08; // providers/mlx5/mlx5dv.h enum: 0x08 is
+// RDMA_WRITE; 0x0a is SEND — the bw stream was silently posting SENDs (the
+// CQE class hung on RNR NAK + rnr_retry=7=infinite with the responder's one
+// RWQE consumed).
 const OPCODE_RDMA_WRITE_WITH_IMM: u32 = 0x09;
 const CTRL_WQE_INDEX_SHIFT: u32 = 8;
 const CTRL_QPN_SHIFT: u32 = 8;
