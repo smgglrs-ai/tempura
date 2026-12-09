@@ -74,7 +74,7 @@ cleanup() {
     # reader threads; a bare kill on rank 0 leaves rank 1 spinning on a
     # dead control stream until its own exit path fires)
     pkill -f "tp-world 2" 2>/dev/null || true
-    rm -rf "$OUT_DIR"
+    if [ "${KEEP:-0}" != "1" ]; then rm -rf "$OUT_DIR"; fi
 }
 trap cleanup EXIT
 
