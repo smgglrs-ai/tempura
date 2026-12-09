@@ -213,10 +213,12 @@ pub fn build_cluster(
 ) -> Result<TpCluster, String> {
     let gguf = GgufLoader::from_file_quantized(model_path).map_err(|e| format!("gguf: {e}"))?;
     let mut config = gguf.config.clone();
-    if config.use_f16_kv {
-        eprintln!("tp: clearing use_f16_kv (TP v1 = f32 contiguous KV)");
-        config.use_f16_kv = false;
-    }
+    // KEEP use_f16_kv as loaded: the monolithic server runs the same
+    // model with the same storage class (f16 KV on x86/F16C, f32
+    // elsewhere — KvCache::new decides), so the TP-vs-mono gate compares
+    // SHARDING effects, not storage-class deltas. (The tp_gate harness
+    // clears it for cross-arch gate uniformity — a different goal.)
+    let _ = &mut config;
     config.max_seq_len = config.max_seq_len.min(max_seq_len);
     let dims = validate_llama_class_tp(&config, world).map_err(|e| format!("{e}"))?;
     let qw = gguf.to_quantized_weights();
