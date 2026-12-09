@@ -1283,19 +1283,27 @@ impl CutileKvCache {
     }
 
     /// Enqueue-only raw snapshot of the live prefix `[0..tokens)`: per
-    /// layer, K then V, D2H-copied AS RAW POOL BITS into `dst` (pinned
-    /// host memory; layout `[2 * n_layers][tokens * kv_dim]` elements of
-    /// the pool dtype, tensor `t` at byte offset `t * tensor_bytes`).
-    /// Returns the per-tensor byte count.  NO synchronize: completion is
-    /// observed by an event the CALLER records on
-    /// [`Self::snapshot_stream`] after this returns.  The copies read
-    /// this run's pages at their CURRENT base -- pool-page reuse is
-    /// stream-ordered behind them, and the caller must keep `dst` alive
-    /// until the event fires.
+    /// layer, K then V, D2D-copied AS RAW POOL BITS into the DEVICE
+    /// staging buffer `dst` (layout `[2 * n_layers][tokens * kv_dim]`
+    /// elements of the pool dtype, tensor `t` at byte offset `t *
+    /// tensor_bytes`).  Returns the per-tensor byte count.  NO
+    /// synchronize: completion is observed by an event the CALLER
+    /// records on [`Self::snapshot_stream`] after this returns.
+    ///
+    /// WHY a device-side staging D2D and not a direct D2H: the copies
+    /// ride the ENGINE stream, so any same-stream work AFTER them --
+    /// including the first decode step of the very request whose
+    /// prefill just completed -- serializes behind the transfer.  An
+    /// on-stream D2H of a ~100 MB snapshot stalls that step by the
+    /// wire time (~6-10 ms -- the measured +2.5% wikitext residual);
+    /// the D2D into a snapshotter-owned staging buffer pins the
+    /// source bytes cheaply (~0.5-1 ms, then the pool pages are free
+    /// for reuse while the background thread drains the D2H from the
+    /// STABLE copy on its own non-blocking stream).
     pub fn enqueue_prefix_snapshot(
         &self,
         tokens: usize,
-        dst: *mut u8,
+        dst: cuda_core::sys::CUdeviceptr,
         dst_bytes: usize,
     ) -> Result<usize, KernelError> {
         if tokens == 0 || tokens > self.seq_len || tokens > self.gpu_max_seq_len {
@@ -1315,15 +1323,15 @@ impl CutileKvCache {
             let (k_src, v_src) = self.kv_device_base_ptrs(layer);
             for (ti, src) in [(2 * layer, k_src), (2 * layer + 1, v_src)] {
                 unsafe {
-                    let rc = cuda_core::sys::cuMemcpyDtoHAsync_v2(
-                        dst.add(ti * tensor_bytes) as *mut _,
+                    let rc = cuda_core::sys::cuMemcpyDtoDAsync_v2(
+                        dst + (ti * tensor_bytes) as cuda_core::sys::CUdeviceptr,
                         src,
                         tensor_bytes,
                         self.stream.cu_stream(),
                     );
                     if rc != 0 {
                         return Err(KernelError::InvalidConfig(format!(
-                            "prefix snapshot D2H rc={rc}"
+                            "prefix snapshot D2D rc={rc}"
                         )));
                     }
                 }
@@ -2100,20 +2108,41 @@ mod tests {
             };
 
             // (a) raw enqueued snapshot == the sync path's mirror.
+            // Device-staged exactly like the server snapshotter: D2D
+            // into a staging buffer on this cache's stream, then a
+            // blocking D2H from the stable copy.
             let elem = match dtype {
                 KvDtype::F32 => 4,
                 KvDtype::F16 => 2,
                 KvDtype::E4M3 => 1,
             };
             let tensor_bytes = elems * elem;
-            let mut dst = vec![0u8; tensor_bytes * 2 * n_layers];
+            let total_bytes = tensor_bytes * 2 * n_layers;
+            let mut stage = 0u64;
+            unsafe {
+                assert_eq!(
+                    cuda_core::sys::cuMemAllocAsync(
+                        &mut stage as *mut cuda_core::sys::CUdeviceptr,
+                        total_bytes,
+                        stream.cu_stream()
+                    ),
+                    0
+                );
+            }
             let tb = cache
-                .enqueue_prefix_snapshot(tokens, dst.as_mut_ptr(), dst.len())
+                .enqueue_prefix_snapshot(tokens, stage, total_bytes)
                 .unwrap();
             assert_eq!(tb, tensor_bytes);
             let event = stream.context().new_event().unwrap();
             event.record(&stream).unwrap();
             event.synchronize().unwrap();
+            let mut dst = vec![0u8; total_bytes];
+            unsafe {
+                assert_eq!(
+                    cuda_core::sys::cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut _, stage, total_bytes),
+                    0
+                );
+            }
 
             cache.sync_host_from_device(tokens).unwrap();
             let mut conv = Vec::new();
@@ -2203,6 +2232,9 @@ mod tests {
                 // reseeded one -- the round-trip claim, end to end.
                 assert_eq!(&reseeded.k_host[l][..elems], &cache.k_host[l][..elems]);
                 assert_eq!(&reseeded.v_host[l][..elems], &cache.v_host[l][..elems]);
+            }
+            unsafe {
+                cuda_core::sys::cuMemFreeAsync(stage, std::ptr::null_mut());
             }
         }
     }

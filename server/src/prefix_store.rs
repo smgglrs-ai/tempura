@@ -1,30 +1,37 @@
 //! Async serving prefix-cache store (the 2026-12-08e recorded follow-up:
-//! the post-prefill snapshot D2H + copies were engine-tick-blocking -- a
-//! ~5% TTFT tax on short-prompt/no-reuse shapes, wikitext control +6%,
+//! the post-prefill snapshot D2H + host-side conversions taxed the
+//! engine tick on no-reuse shapes -- wikitext control +6% TTFT,
 //! synthetic bench pp512 -5%).
 //!
-//! Design: at prefill completion the engine thread ENQUEUES per-layer
-//! raw-pool-bits D2H copies (f32/f16/e4m3, matching the pool dtype --
-//! raw f16 halves both the wire bytes and the DRAM entry for the
-//! default f16 serving pool, losslessly: raw bits -> f32 -> RNE
-//! re-encode is the identity) into a pinned host staging buffer on the
-//! ENGINE's stream and records a completion event; the tick returns
-//! immediately.  A dedicated snapshot thread waits on the event,
-//! materialises `KvSnapshot`s and inserts into the `SharedPrefixCache`.
+//! Design (v2 -- the first cut enqueued the D2H itself on the engine
+//! stream; TTFT includes exactly one decode step past prefill, and
+//! that step SERIALIZED behind a ~100 MB same-stream transfer, so the
+//! measured residual stayed.  The transfer is now DEVICE-STAGED):
+//!
+//! 1. At prefill completion the engine thread ENQUEUES per-layer
+//!    raw-pool-bits D2D copies (f32/f16/e4m3, matching the pool dtype
+//!    -- raw f16 halves both the wire bytes and the DRAM entry for the
+//!    default f16 serving pool, losslessly: raw bits -> f32 -> RNE
+//!    re-encode is the identity) into a snapshotter-owned DEVICE
+//!    staging buffer on the ENGINE stream and records a completion
+//!    event.  The tick only pays the D2D (~0.5-1 ms for a ~100 MB
+//!    snapshot; the pool pages are pinned for exactly that long --
+//!    later pool reuse is stream-ordered behind it -- and never by the
+//!    D2H, which reads the STABLE staging copy).
+//! 2. A dedicated snapshot thread waits on the event, then drains the
+//!    staging copy with D2H enqueues on its OWN (created, hence
+//!    non-legacy) copy stream -- no serialization with the engine
+//!    stream -- landing the bytes straight into the final `KvSnapshot`
+//!    vectors, and inserts into the `SharedPrefixCache`.
+//!
 //! CONSISTENCY INVARIANT: the entry becomes probe-able only at that
 //! insert -- an entry is never visible before its KV is fully resident
 //! in DRAM.
 //!
-//! Lifetime: the D2H copies ride the engine stream, so any later engine
-//! work that reuses the run's pool pages is ordered behind them.  A
-//! staging slot is moved OUT of the ring into the in-flight job while
-//! its copies drain (free = `buf.is_some()`), so neither the engine's
-//! next store nor the snapshot thread can touch a live buffer, and no
-//! lock is held across a blocking wait.  Backpressure: a small slot
-//! ring bounds the pinned DRAM; when no slot is free the caller falls
-//! back to the old SYNCHRONOUS store (the hit rate is kept; the tax is
-//! bounded and rare).  TEMPURA_NO_ASYNC_PREFIX_STORE=1 bisects to the
-//! sync path.
+//! Backpressure: a 2-slot staging ring bounds the device memory; when
+//! no slot is free the caller falls back to the old SYNCHRONOUS store
+//! (the hit rate is kept; the tax is bounded and rare).
+//! TEMPURA_NO_ASYNC_PREFIX_STORE=1 bisects to the sync path.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -32,17 +39,15 @@ use std::sync::{Arc, Mutex};
 use tempura_engine::cutile_kv_cache::{CutileKvCache, KvDtype};
 use tempura_engine::{KvSnapshot, SharedPrefixCache};
 
-/// A pinned staging slot; `buf == None` means the buffer is checked out
-/// by an in-flight job (the "busy" flag).
 struct Slot {
-    buf: Option<cuda_core::PinnedHostBuffer<u8>>,
-    buf_bytes: usize,
+    ptr: cuda_core::sys::CUdeviceptr,
+    bytes: usize,
+    busy: bool,
 }
 
 struct Job {
     slot: usize,
-    buf: cuda_core::PinnedHostBuffer<u8>,
-    buf_bytes: usize,
+    ptr: cuda_core::sys::CUdeviceptr,
     event: cuda_core::Event,
     prompt: Vec<u32>,
     salt: Option<String>,
@@ -50,10 +55,17 @@ struct Job {
     kv_dim: usize,
     n_layers: usize,
     dtype: KvDtype,
+    copy_stream: Arc<cuda_core::Stream>,
 }
 
 struct Inner {
     slots: Mutex<Vec<Slot>>,
+    /// Superseded staging allocations (slot growth); freed when the
+    /// snapshotter drops, after the worker joined.
+    retired: Mutex<Vec<cuda_core::sys::CUdeviceptr>>,
+    /// The worker's copy stream (created lazily -- the context is only
+    /// reachable from the first store's engine stream).
+    copy_stream: Mutex<Option<Arc<cuda_core::Stream>>>,
     table: SharedPrefixCache,
     /// Diagnostic: jobs handed to the snapshot thread.
     enqueued: AtomicU64,
@@ -68,21 +80,22 @@ pub struct PrefixSnapshotter {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Pinned staging slots.  Two keeps a second prefill's store off the
+/// Device staging slots.  Two keep a second prefill's store off the
 /// critical path while the first is still draining; each slot grows
 /// geometrically to the largest snapshot seen.
 const N_SLOTS: usize = 2;
 /// Single-slot ceiling: past this the sync path is used instead (a
-/// 2048-token prompt at 256 KiB f32/token ~ 512 MiB -- realistic
-/// serving shapes sit far below; the cap bounds worst-case pinned
-/// DRAM).
-const MAX_SLOT_BYTES: usize = 512 * 1024 * 1024;
+/// 2048-token prompt at 128 KiB f16/token = 256 MiB -- realistic
+/// serving shapes sit far below; the cap bounds worst-case VRAM).
+const MAX_SLOT_BYTES: usize = 256 * 1024 * 1024;
 
 impl PrefixSnapshotter {
     pub fn new(table: SharedPrefixCache) -> Self {
         let (tx, rx) = mpsc::channel::<Job>();
         let inner = Arc::new(Inner {
             slots: Mutex::new(Vec::new()),
+            retired: Mutex::new(Vec::new()),
+            copy_stream: Mutex::new(None),
             table,
             enqueued: AtomicU64::new(0),
             exhausted: AtomicU64::new(0),
@@ -102,9 +115,9 @@ impl PrefixSnapshotter {
     /// Enqueue an async store of `kv`'s live prefix `[0..prompt.len())`.
     /// Returns false when the snapshotter cannot take the job (no free
     /// slot, staging ceiling, enqueue error) -- the caller falls back
-    /// to the synchronous store.  On success the entry is guaranteed to
-    /// land in the table (or be refused by its budget) once the
-    /// in-flight D2H completes; before that it is invisible to probes.
+    /// to the synchronous store.  On success the entry is guaranteed
+    /// to land in the table (or be refused by its budget) once the
+    /// in-flight copy completes; before that it is invisible to probes.
     pub fn try_enqueue(&self, kv: &CutileKvCache, prompt: &[u32], salt: Option<String>) -> bool {
         let tokens = prompt.len();
         if tokens == 0 || kv.seq_len() != tokens {
@@ -127,57 +140,95 @@ impl PrefixSnapshotter {
             _ => return false,
         };
 
-        let (si, buf, buf_bytes, event) = {
-            let stream = kv.snapshot_stream();
-            let event = match stream.context().new_event() {
-                Ok(e) => e,
+        let stream = kv.snapshot_stream();
+        let ctx = stream.context().clone();
+        let event = match ctx.new_event() {
+            Ok(e) => e,
+            Err(_) => return false,
+        };
+        let mut slots = match self.inner.slots.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if slots.len() < N_SLOTS {
+            slots.resize(
+                N_SLOTS,
+                Slot {
+                    ptr: 0,
+                    bytes: 0,
+                    busy: false,
+                },
+            );
+        }
+        // The copy stream and slot growth are one-time; the sync
+        // fallback absorbs any allocation failure.
+        {
+            let mut cs = match self.inner.copy_stream.lock() {
+                Ok(cs) => cs,
                 Err(_) => return false,
             };
-            let mut slots = match self.inner.slots.lock() {
-                Ok(s) => s,
-                Err(_) => return false,
-            };
-            if slots.is_empty() {
-                slots.extend((0..N_SLOTS).map(|_| Slot {
-                    buf: None,
-                    buf_bytes: 0,
-                }));
-            }
-            let free = slots.iter().position(|s| s.buf.is_some());
-            let Some(si) = free else {
-                self.inner.exhausted.fetch_add(1, Ordering::Relaxed);
-                return false;
-            };
-            let slot = &mut slots[si];
-            if slot.buf_bytes < total {
-                match cuda_core::PinnedHostBuffer::<u8>::zeroed(stream.context(), total) {
-                    Ok(b) => {
-                        slot.buf = Some(b);
-                        slot.buf_bytes = total;
-                    }
+            if cs.is_none() {
+                match ctx.new_stream() {
+                    Ok(s) => *cs = Some(s),
                     Err(_) => return false,
                 }
             }
-            let buf_bytes = slot.buf_bytes;
-            let mut buf = slot.buf.take().expect("free slot holds a buffer");
-            // Enqueue the raw D2H copies + completion event, then check
-            // the slot OUT into the job.  On any failure the buffer goes
-            // back and the caller takes the sync path.
-            let ok = kv
-                .enqueue_prefix_snapshot(tokens, buf.as_mut_ptr(), buf_bytes)
-                .map(|tb| tb == tensor_bytes)
-                .unwrap_or(false)
-                && event.record(stream).is_ok();
-            if !ok {
-                slots[si].buf = Some(buf);
+        }
+        let Some(si) = slots.iter().position(|s| !s.busy) else {
+            self.inner.exhausted.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if slots[si].bytes < total {
+            let mut ptr = 0u64;
+            unsafe {
+                if cuda_core::sys::cuMemAllocAsync(
+                    &mut ptr as *mut cuda_core::sys::CUdeviceptr,
+                    total,
+                    stream.cu_stream(),
+                ) != 0
+                {
+                    return false;
+                }
+            }
+            if ptr == 0 {
                 return false;
             }
-            (si, buf, buf_bytes, event)
+            // The superseded (smaller) buffer is only replaced on a
+            // non-busy slot; it is retired for freeing at drop.
+            if slots[si].ptr != 0 {
+                if let Ok(mut retired) = self.inner.retired.lock() {
+                    retired.push(slots[si].ptr);
+                }
+            }
+            slots[si].ptr = ptr;
+            slots[si].bytes = total;
+        }
+        let ptr = slots[si].ptr;
+        // Enqueue the raw D2D copies + completion event, then check
+        // the slot OUT into the job.  On any failure the slot stays
+        // free and the caller takes the sync path (no enqueue reads
+        // the slot afterwards: same-stream ordering makes the stale
+        // copies harmless).
+        let ok = kv
+            .enqueue_prefix_snapshot(tokens, ptr, slots[si].bytes)
+            .map(|tb| tb == tensor_bytes)
+            .unwrap_or(false)
+            && event.record(stream).is_ok();
+        if !ok {
+            return false;
+        }
+        let copy_stream = match self.inner.copy_stream.lock() {
+            Ok(cs) => match cs.clone() {
+                Some(s) => s,
+                None => return false,
+            },
+            Err(_) => return false,
         };
+        slots[si].busy = true;
+        drop(slots);
         let job = Job {
             slot: si,
-            buf,
-            buf_bytes,
+            ptr,
             event,
             prompt: prompt.to_vec(),
             salt,
@@ -185,6 +236,7 @@ impl PrefixSnapshotter {
             kv_dim,
             n_layers,
             dtype,
+            copy_stream,
         };
         match self.tx.as_ref().map(|tx| tx.send(job)) {
             Some(Ok(())) => {
@@ -192,11 +244,15 @@ impl PrefixSnapshotter {
                 true
             }
             // Snapshotter shutting down (or the worker died): the send
-            // error hands the job back; re-slot its buffer and drop the
-            // bytes (nothing waits on the pinned contents anymore).
+            // error hands the job back; nothing reads the staging
+            // bytes (the worker is gone), so just re-free the slot.
             Some(Err(err)) => {
                 let job = err.0;
-                return_slot(&self.inner, job.slot, Some(job.buf), job.buf_bytes);
+                if let Ok(mut slots) = self.inner.slots.lock() {
+                    if let Some(s) = slots.get_mut(job.slot) {
+                        s.busy = false;
+                    }
+                }
                 false
             }
             None => false,
@@ -216,12 +272,24 @@ impl Drop for PrefixSnapshotter {
     fn drop(&mut self) {
         // Dropping the sender closes the channel: the worker drains
         // every QUEUED job (each only waits on its own already-enqueued
-        // copies) and exits on disconnect; join keeps the pinned
-        // buffers alive across the last D2H -- freeing the model / KV
-        // pool before these copies read them would be use-after-free.
+        // copies) and exits on disconnect.  Join BEFORE freeing the
+        // staging allocations -- a pending copy must never outlive its
+        // buffer.
         self.tx.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        let mut to_free: Vec<cuda_core::sys::CUdeviceptr> = Vec::new();
+        if let Ok(retired) = self.inner.retired.lock() {
+            to_free.extend(retired.iter().copied());
+        }
+        if let Ok(slots) = self.inner.slots.lock() {
+            to_free.extend(slots.iter().map(|s| s.ptr).filter(|&p| p != 0));
+        }
+        for ptr in to_free {
+            unsafe {
+                let _ = cuda_core::sys::cuMemFreeAsync(ptr, std::ptr::null_mut());
+            }
         }
     }
 }
@@ -230,8 +298,7 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
     while let Ok(job) = rx.recv() {
         let Job {
             slot,
-            buf,
-            buf_bytes,
+            ptr,
             event,
             prompt,
             salt,
@@ -239,72 +306,99 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             kv_dim,
             n_layers,
             dtype,
+            copy_stream,
         } = job;
-        // Wait for the D2H copies: blocks THIS thread, never the tick.
+        // Wait for the engine-stream D2D staging copies: blocks THIS
+        // thread, never the tick.
         if event.synchronize().is_err() {
             eprintln!("[engine] prefix-cache async store: event sync failed");
-            return_slot(&inner, slot, Some(buf), buf_bytes);
+            if let Ok(mut slots) = inner.slots.lock() {
+                if let Some(s) = slots.get_mut(slot) {
+                    s.busy = false;
+                }
+            }
             continue;
         }
-        let bytes = buf.as_slice();
-        let tensor_bytes = tokens
-            * kv_dim
+        // Bind the context (the raw memcpy below needs it current),
+        // then drain the STABLE staging copy into the final snapshot
+        // vectors: one async D2H per tensor queued on the worker's OWN
+        // stream -- never the engine's -- then a single sync.
+        let _ = copy_stream.context().bind_to_thread();
+        let elems = tokens * kv_dim;
+        let tensor_bytes = elems
             * match dtype {
                 KvDtype::F32 => 4,
                 KvDtype::F16 => 2,
                 KvDtype::E4M3 => 1,
             };
-        let elems = tokens * kv_dim;
-        let mut k_data = Vec::with_capacity(n_layers);
-        let mut v_data = Vec::with_capacity(n_layers);
-        for l in 0..n_layers {
-            let k_t = &bytes[l * 2 * tensor_bytes..(l * 2 + 1) * tensor_bytes];
-            let v_t = &bytes[(l * 2 + 1) * tensor_bytes..(l * 2 + 2) * tensor_bytes];
-            k_data.push(std::sync::Arc::new(snapshot_from_raw(k_t, elems, dtype)));
-            v_data.push(std::sync::Arc::new(snapshot_from_raw(v_t, elems, dtype)));
-        }
-        // Only NOW does the entry become probe-able.
-        if let Ok(mut table) = inner.table.lock() {
-            table.store_kv_with_salt(&prompt, salt.as_deref(), k_data, v_data, tokens);
-        }
-        return_slot(&inner, slot, Some(buf), buf_bytes);
-    }
-}
-
-fn return_slot(
-    inner: &Inner,
-    slot: usize,
-    buf: Option<cuda_core::PinnedHostBuffer<u8>>,
-    buf_bytes: usize,
-) {
-    if let Ok(mut slots) = inner.slots.lock() {
-        if let Some(s) = slots.get_mut(slot) {
-            if s.buf.is_none() {
-                s.buf = buf;
+        // Typed destination vectors: the D2H lands straight into the
+        // buffer the KvSnapshot will own (zero extra host copies).
+        // Each entry holds exactly one live vector.
+        let mut scratch: Vec<(Vec<f32>, Vec<u16>, Vec<u8>)> = Vec::with_capacity(2 * n_layers);
+        let mut enqueued = 0usize;
+        for t in 0..2 * n_layers {
+            let (host_ptr, bytes) = match dtype {
+                KvDtype::F32 => {
+                    let mut v = vec![0f32; elems];
+                    let p = v.as_mut_ptr() as *mut u8;
+                    scratch.push((v, Vec::new(), Vec::new()));
+                    (p, elems * 4)
+                }
+                KvDtype::F16 => {
+                    let mut v = vec![0u16; elems];
+                    let p = v.as_mut_ptr() as *mut u8;
+                    scratch.push((Vec::new(), v, Vec::new()));
+                    (p, elems * 2)
+                }
+                KvDtype::E4M3 => {
+                    let mut v = vec![0u8; elems];
+                    let p = v.as_mut_ptr();
+                    scratch.push((Vec::new(), Vec::new(), v));
+                    (p, elems)
+                }
+            };
+            unsafe {
+                let rc = cuda_core::sys::cuMemcpyDtoHAsync_v2(
+                    host_ptr as *mut _,
+                    ptr + (t * tensor_bytes) as cuda_core::sys::CUdeviceptr,
+                    bytes,
+                    copy_stream.cu_stream(),
+                );
+                if rc != 0 {
+                    eprintln!("[engine] prefix-cache async store: D2H rc={rc}");
+                    break;
+                }
             }
-            if s.buf_bytes < buf_bytes {
-                s.buf_bytes = buf_bytes;
+            enqueued += 1;
+        }
+        // A scratch vector whose D2H never landed (or is half-written)
+        // simply disappears with the failed job.
+        if enqueued == 2 * n_layers && copy_stream.synchronize().is_ok() {
+            let mut it = scratch.into_iter();
+            let mut take = || {
+                let (f, h, b) = it.next().expect("scratch per tensor");
+                match dtype {
+                    KvDtype::F32 => KvSnapshot::F32(f),
+                    KvDtype::F16 => KvSnapshot::F16(h),
+                    KvDtype::E4M3 => KvSnapshot::E4M3(b),
+                }
+            };
+            let mut k_data = Vec::with_capacity(n_layers);
+            let mut v_data = Vec::with_capacity(n_layers);
+            for _ in 0..n_layers {
+                k_data.push(std::sync::Arc::new(take()));
+                v_data.push(std::sync::Arc::new(take()));
+            }
+            // Only NOW does the entry become probe-able.
+            if let Ok(mut table) = inner.table.lock() {
+                table.store_kv_with_salt(&prompt, salt.as_deref(), k_data, v_data, tokens);
             }
         }
-    }
-}
-
-/// Reinterpret raw pool bits (`tokens * kv_dim` elements of the pool
-/// dtype) as a `KvSnapshot`.  The to_vec copy is the one DRAM copy the
-/// entry owns outright; the pinned slot goes back to the ring.
-fn snapshot_from_raw(bytes: &[u8], elems: usize, dtype: KvDtype) -> KvSnapshot {
-    match dtype {
-        KvDtype::F32 => {
-            let v: Vec<f32> =
-                unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, elems).to_vec() };
-            KvSnapshot::F32(v)
+        if let Ok(mut slots) = inner.slots.lock() {
+            if let Some(s) = slots.get_mut(slot) {
+                s.busy = false;
+            }
         }
-        KvDtype::F16 => {
-            let v: Vec<u16> =
-                unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, elems).to_vec() };
-            KvSnapshot::F16(v)
-        }
-        KvDtype::E4M3 => KvSnapshot::E4m3(bytes[..elems].to_vec()),
     }
 }
 
@@ -313,31 +407,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_from_raw_f32() {
-        let vals = vec![1.0f32, -2.5, 3.25];
-        let bytes: Vec<u8> = vals.iter().flat_map(|f| f.to_le_bytes()).collect();
-        match snapshot_from_raw(&bytes, 3, KvDtype::F32) {
-            KvSnapshot::F32(v) => assert_eq!(v, vals),
-            _ => panic!("wrong variant"),
-        }
-    }
-
-    #[test]
-    fn snapshot_from_raw_f16() {
-        let bits = vec![0x3c00u16, 0xc000];
-        let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
-        match snapshot_from_raw(&bytes, 2, KvDtype::F16) {
-            KvSnapshot::F16(v) => assert_eq!(v, bits),
-            _ => panic!("wrong variant"),
-        }
-    }
-
-    #[test]
-    fn snapshot_from_raw_e4m3() {
-        let bytes = vec![0x38u8, 0xb8];
-        match snapshot_from_raw(&bytes, 2, KvDtype::E4M3) {
-            KvSnapshot::E4m3(v) => assert_eq!(v, bytes),
-            _ => panic!("wrong variant"),
-        }
+    fn snapshot_slot_ring_sizes_are_bounded() {
+        // Layout-adjacent constants: the staging ceiling keeps two
+        // slots at >= a share of free VRAM on the 5090 (32 GB).
+        assert_eq!(N_SLOTS, 2);
+        assert!(MAX_SLOT_BYTES <= 256 * 1024 * 1024);
+        assert!(MAX_SLOT_BYTES * N_SLOTS <= 512 * 1024 * 1024);
     }
 }
