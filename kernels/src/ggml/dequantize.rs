@@ -2099,9 +2099,12 @@ mod kani_proofs {
     /// [0, 63] for ANY 12 scale bytes, so the loop's (sc as i32 - 32) is
     /// always in [-32, 31]. The VALUES the shuffle produces (vs the
     /// invented pre-398f2a0 unpack) are pinned by the C-vector bit-exact
-    /// gate, not here.
+    /// gate, not here. unwind 25: Kani counts the inner bytemuck loop's
+    /// back edges ACROSS nested re-entries (4 outer x 4 inner = 16), so a
+    /// per-trip bound of 5 is an unwind wall, not a SAT wall (found on
+    /// fishtank 2026-12-09g).
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(25)]
     fn dequant_q3k_scale_unpack_in_range() {
         let scales: [u8; 12] = kani::any();
         let out: [i8; 16] = q3_k_unpack_scales(&scales);
