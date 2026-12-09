@@ -2074,6 +2074,31 @@ mod tests {
             cache.advance(tokens);
             cache.upload_host_prefix().unwrap();
 
+            // The quantized reference: the pool holds RNE(f16/src) (or
+            // the e4m3 encode) of the mirror's f32 -- the mirror itself
+            // stays the UNquantized host source right after the upload
+            // (host_stale == false, so sync_host_from_device would
+            // early-return).  Bits-level truth for a pool-dtype cache:
+            // quant(src) bits -> f32.
+            let expected_q: Vec<f32> = match dtype {
+                KvDtype::F32 => src.clone(),
+                KvDtype::F16 => {
+                    let mut bits = vec![0u16; src.len()];
+                    crate::kv_cache::f32_slice_to_f16_bits(&src, &mut bits);
+                    let mut out = vec![0.0f32; src.len()];
+                    crate::kv_cache::f16_bits_to_f32_slice(&bits, &mut out);
+                    out
+                }
+                KvDtype::E4M3 => src
+                    .iter()
+                    .map(|&x| {
+                        tempura_kernels::e4m3::e4m3_bits_to_f32(
+                            tempura_kernels::e4m3::f32_to_e4m3_bits(x),
+                        )
+                    })
+                    .collect(),
+            };
+
             // (a) raw enqueued snapshot == the sync path's mirror.
             let elem = match dtype {
                 KvDtype::F32 => 4,
@@ -2093,13 +2118,10 @@ mod tests {
             cache.sync_host_from_device(tokens).unwrap();
             let mut conv = Vec::new();
             for t in 0..2 * n_layers {
-                let (l, is_v) = (t / 2, t % 2 == 1);
+                let l = t / 2; // t even = K, odd = V (both hold the same source)
                 let raw = &dst[t * tensor_bytes..(t + 1) * tensor_bytes];
-                let mirror = if is_v {
-                    &cache.v_host[l][..elems]
-                } else {
-                    &cache.k_host[l][..elems]
-                };
+                let off = l * elems;
+                let want = &expected_q[off..off + elems];
                 let snap = match dtype {
                     KvDtype::F32 => {
                         let v: Vec<f32> = unsafe {
@@ -2116,7 +2138,7 @@ mod tests {
                     KvDtype::E4M3 => crate::kv_cache::KvSnapshot::E4m3(raw[..elems].to_vec()),
                 };
                 let got = snap.read_f32(&mut conv);
-                assert_eq!(got, mirror, "dtype={dtype:?} tensor {t} bits diverge");
+                assert_eq!(got, want, "dtype={dtype:?} tensor {t} bits diverge");
             }
 
             // (b) reseed a FRESH run from the raw snapshots: the
@@ -2162,14 +2184,25 @@ mod tests {
             )
             .unwrap();
             assert!(reseeded.reseed_prefix(&k_data, &v_data, tokens));
+            // Force a REAL device readback on both caches (the mirrors
+            // are "fresh" after the uploads).
+            reseeded.mark_host_stale();
             reseeded.sync_host_from_device(tokens).unwrap();
+            cache.mark_host_stale();
+            cache.sync_host_from_device(tokens).unwrap();
             for l in 0..n_layers {
+                let off = l * elems;
+                let want = &expected_q[off..off + elems];
                 assert_eq!(
-                    reseeded.k_host[l][..elems],
-                    cache.k_host[l][..elems],
+                    &reseeded.k_host[l][..elems],
+                    want,
                     "dtype={dtype:?} layer {l} K reseed not bit-exact"
                 );
-                assert_eq!(reseeded.v_host[l][..elems], cache.v_host[l][..elems]);
+                assert_eq!(&reseeded.v_host[l][..elems], want);
+                // The ORIGINAL cache's device truth must agree with the
+                // reseeded one -- the round-trip claim, end to end.
+                assert_eq!(&reseeded.k_host[l][..elems], &cache.k_host[l][..elems]);
+                assert_eq!(&reseeded.v_host[l][..elems], &cache.v_host[l][..elems]);
             }
         }
     }
