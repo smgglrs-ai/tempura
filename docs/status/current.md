@@ -116,6 +116,174 @@ the 0.4-1.1 s multi-session ITL.)**
   livelock round's territory); (c) ctx 8192 does not fit the 35B — the
   c=4 503 rate is the honest capacity statement at ctx 4096.
 
+**STATUS 2026-12-09 (TENSOR PARALLELISM PHASE — ROUND 26: MULTI-RANK
+SERVING, branch `tp-serve` off origin/main @ 4445604. THE SERVER NOW
+RUNS THE SHARDED FORWARD: `tempura serve --tp-world 2 --tp-rank R`
+answers OpenAI-compatible requests through the ring, rank 0 + workers
+as separate processes over real NIXL/UCX — GATED TEXT-IDENTICAL vs
+the monolithic server on Qwen3-0.6B-Q8_0 (greedy completions +
+concurrency + streaming + chat, scripts/tp-server-equivalence.sh
+PASS). TP=2 decode WINS (~1.1x mono); prefill stays ring-bound on
+loopback (0.33x mono, attributed). TWO TRANSPORT BUGS found by the
+gate and fixed in tp-ring — one of them a PERMANENT deadlock class
+the gate/bench binaries could never expose.)**
+
+- **(1) THE CLUSTER BOOTSTRAP (the PD-coordinator flag precedent).**
+  `--tp-world N --tp-rank R --tp-coord H:P --tp-ctrl H:P` (feature
+  `nixl`, GGUF, `--device cpu`; every combination that v1 does not
+  cover fails cleanly at startup). Rank 0 pre-binds BOTH TCP sidecars
+  before its wire bind: the RING BOOTSTRAP (the p24 MdExchange
+  pattern — tp-ring gained `coordinator_on` over a pre-bound listener
+  so "listener up" is deterministic instead of a sleep) and the
+  REQUEST-FANOUT CONTROL HUB. Workers join the bootstrap, then connect
+  to the hub and HELLO; rank 0 blocks until the group is complete
+  (fail-fast startup). Rank 0 keeps the tokenizer/queueing and serves
+  HTTP; its generic `InferenceModel` is an UNLOADED STUB (the shard
+  lives in the TP cluster) — the api.rs chat/completions interception
+  runs before the has_weights gate. Workers never start HTTP.
+- **(2) THE FANOUT SHAPE (v1, documented scope).** Rank 0 runs ONE
+  dedicated engine thread fed by an mpsc channel; every request is a
+  full generation job. Before each forward rank 0 broadcasts a
+  FORWARD frame `(session id, tokens, greedy?)`; workers create their
+  own shard-local session and run the SAME engine entry
+  (`forward_tp_greedy` / `forward_tp`) — the ring synchronizes the
+  collectives, the control frames keep both sides in the same
+  collective sequence (the engine thread IS that order:
+  single-session-per-step). Workers ACK after their forward returns
+  (necessarily after rank 0 joined the collectives — the ack can
+  never precede rank 0's participation); rank 0 polls acks per step,
+  and a failed/dead worker fails the in-flight request and poisons
+  the cluster (503s after). Greedy decodes through the round-25
+  ARGMAX COLLECTIVE; sampled/penalized requests run the logits path
+  (the copy-gather allgather assembles the full row on every rank;
+  rank 0 samples with the mono `sample_and_emit` semantics — penalties
+  + CpuSampler + session rng). NON-STREAM + SSE streaming with the
+  PD prefix-delta discipline (stream_tp_sse mirrors pd's
+  stream_decode_sse; the completions pump decodes accumulated text,
+  the chat pump feeds keep-specials per token through the thinking
+  filter). Session cap TEMPURA_TP_MAX_SESSIONS (default 8) with clean
+  503s. WHAT THE TP PATH DOES NOT DO IN v1 (honest): no cross-session
+  batching (concurrent requests QUEUE on the engine thread), no
+  prefix caching, no speculative decoding, no logprobs/tools/guided
+  decoding, n=1 — the monolithic server keeps all of them.
+- **(3) TWO TRANSPORT BUGS, FOUND BY THE SERVER GATE (the gate/bench
+  binaries are back-to-back collectives; the serving shape has GAPS —
+  this is why the loopback gates are not optional).**
+  - **THE SERVING-SHAPE DEADLOCK**: a forward can return with
+    in-flight writes whose NOTIFICATION AMs are only flushed by THIS
+    side's UCX worker (nixl semantics). In the gate binaries the next
+    collective's spin loop progresses the agent; in the server the
+    WORKER blocks on its control socket with nobody progressing it —
+    rank 0's next collective waits forever. Symptom (gdb +
+    TEMPURA_TP_TRACE): worker idle in `read`, rank 0 stuck in
+    `run_allgather`. FIX: `flush_grace` now drains to a CLEAN pass
+    (data writes completed, ack writes completed, one extra progress
+    pass for the final AM) and BOTH serving sides flush after every
+    forward.
+  - **THE FLUSH-INTRODUCED DROP (found fixing the first)**: the v1
+    `flush_grace` DRAINED the notification map and DISCARDED it — a
+    tag that arrived while the peer sat in its post-forward flush
+    (rank 0 already posting the NEXT forward's segments) was lost on
+    the floor; the peer's next collective hung waiting for a tag it
+    had already received (trace-exact: rank 1 pending={1483}
+    expecting 1482 while rank 0 waited for 1483). FIX:
+    `drain_notifs_into_arrivals` — the shared notif parser feeding
+    the persistent arrivals queue, used by BOTH `poll_arrival` and
+    `flush_grace` (identical parse, no drops, future tags still
+    reorder-buffered). After both fixes: 24 concurrent requests
+    across 4 rounds, ZERO stalls.
+- **(4) THE GATE — `scripts/tp-server-equivalence.sh` (FAIL-CLOSED).**
+  Monolithic server vs TP=2 (two processes, loopback NIXL transport
+  for the ring — REAL transport, same host; the GB10 fabric variant
+  queues with the other GB10 items) on Qwen3-0.6B-Q8_0. The mono arm
+  pins the f32-KV storage class via the new `TEMPURA_CPU_KV_F32=1`
+  knob (KvCache::new; TP v1 rejects use_f16_kv at the engine gate —
+  wiring f16 KV into the sharded path is a recorded follow-up) so the
+  comparison isolates SHARDING effects. Arms, all TEXT-IDENTICAL:
+  greedy completion; 3 concurrent clients (per-request identity under
+  queueing); completions streaming — TP stream vs mono NON-STREAM,
+  because the monolithic /v1/completions IGNORES `stream` (the PD
+  gate's shape; found the hard way — the gate died silently on an
+  empty mono stream); chat non-stream — after fixing the TP chat
+  handlers to `decode_keep_special` (decode() strips qwen3's `<think`
+  special token, the model's first generated token); chat
+  stream-vs-stream. The SAMPLED arm (temp 0.8, fixed seed) is
+  smoke-only: mono "Rome" vs TP "Cairo" — the recorded TP-vs-mono
+  sum-order class amplified at the sampling draw; greedy identity is
+  the gate, sampled parity would require bit-exact logits (a
+  non-goal: the order-faithful reference gates THAT class).
+- **(5) MEASURED (fishtank x86, release, under a foreign ~10-load —
+  both arms equally affected; scripts/tp-serve/measure.sh =
+  tools/bench layer + concurrency sweep).**
+  - DECODE: TP=2 13.2-15.3 tok/s vs mono 12.4-12.7 (**TP WINS
+    ~1.06-1.2x**) at every concurrency (1/2/4) — the TP aggregate is
+    FLAT across concurrency (the single-session-per-step queue; mono
+    is flat too at this model size).
+  - PREFILL pp512: TP=2 1098-1211 vs mono 3243-3310 tok/s
+    (**0.33x — ring-bound on loopback**). Attribution chain: the
+    first measurement was 373 tok/s (8x under mono) — TWO fixes
+    landed from it: (a) `TEMPURA_POOL_THREADS` — each rank pins
+    cores/world workers before the inference pool's OnceLock
+    initializes (two full-size staticpar spin pools on one host
+    contended catastrophically); (b) `par_attention_prefill` — the
+    sharded forward ran the SINGLE-THREADED reference attention at
+    prefill (512-token chunk = 9.2s; decode was already parallel via
+    par_attention_decode, which is why decode was never slow). The
+    parallel twin computes EXACTLY the naive body per (batch, head,
+    seq) item — the round-24 f32 fingerprint 5fbf433ef1a48679 is
+    reproduced EXACTLY on the real model (the tp-gen f32 gate with
+    EXPECT_FP). After both: 993 tok/s at chunk 128; the
+    TEMPURA_TP_PREFILL_CHUNK sweep (64/928, 128/993, 256/1211,
+    512/1183 — chunking is numerics-neutral, every token row computes
+    identically) set the default to 256. The remaining 0.33x is the
+    loopback ring's large-collective cost (round-24's recorded ~28ms
+    per 4 MiB loopback collective) + per-collective copy-in/out
+    glue — the cross-node fabric re-measure (where the ring IS the
+    point) queues with the GB10 items.
+- **(6) GATES at the tip (fishtank x86).** engine-nixl 350/0,
+  server-nixl 93/0, kernels 600/0, tp-ring 14/0, workspace
+  (excluding bench-gpu) ALL GREEN; tp-ring loopback NIXL N=2/3/4 PASS;
+  tp-gen f32 (fp 5fbf433ef1a48679, round-24-preserved — the parallel
+  attention's bit-identity proof) + quant (fp 3c82927a23eb6af3,
+  weight-store 0.500x) + gemma (fp 308bad249af466d1) ALL BIT-EXACT
+  PASS; tp-server-equivalence PASS (see (4)); pd-quality BOTH ANCHORS
+  EXACT — gemma-3-1b nll 14548.260667 bits 40cc6a215d8c1ec1 (all 5
+  arms bit-exact vs mono) AND qwen3-0.6B 16-chunk nll 13156.103714
+  (all 5 arms bit-exact vs mono) — the standing recorded values, zero
+  regression. Kani: none added this round (the round's code is server
+  plumbing + one bit-identical kernel twin; the parallel twin's
+  per-item body is the proven naive body verbatim).
+- **(7) BRANCH STATE.** origin/tp-serve, every step committed -s.
+  Hygiene note: a foreign qwen4-35B tempura server appeared on
+  fishtank mid-round (04:16) — nothing was killed by name (the
+  runners kill only recorded PIDs; the gate's pkill-by-pattern was
+  removed for the same reason). QUEUED (explicit): cross-node TP=2
+  serving on the GB10 fabric (the verbs stack + this round's serving
+  layer — the natural next round), f16-KV in the sharded path, the
+  prefill ring-cost levers (notification batching depth, the
+  raw-UCX nbx question), MoE/qwen4 sharding, TP=3+ real-model
+  serving gate.
+- **(8) MERGED to main @ 4e9ed29 (2026-12-09, --no-ff).** SYNC MERGE
+  first: main had absorbed our round-25 via the livelock branch's
+  merge (c4fa056), so origin/main was merged INTO tp-serve (c91fce4)
+  — both sides kept (this round's serving + tp-ring fixes +
+  par_attention_prefill AND the livelock round's KV-pool fixes + TLA+
+  failure edges; one conflict, docs/status only, both 2026-12-09
+  entries retained). Battery RE-RUN at the synced tip (fishtank
+  x86, release): workspace test --exclude tempura-bench-gpu ALL
+  GREEN (kernels 600/0, engine 348/0, server 82/0); engine-nixl
+  353/0; server-nixl 95/0 (both +2-3 tests from the livelock
+  round); tp-ring 14/0 + loopback NIXL N=2/3/4 PASS;
+  scripts/tp-server-equivalence.sh PASS (all arms text-identical
+  on Qwen3-0.6B-Q8_0); pd-quality BOTH ANCHORS EXACT — gemma-3-1b
+  nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3-0.6B 16-chunk
+  nll 13156.103714 (bits 40c9b20d467fc76c), all 5 arms bit-exact
+  vs mono, 0 NaN. A foreign GPU bench-perplexity ran throughout
+  (untouched, CPU gates unaffected). tp-gen fingerprints were
+  recorded at the branch tip pre-sync (f32 5fbf433ef1a48679, quant
+  3c82927a23eb6af3, gemma 308bad249af466d1) and are preserved by
+  the merge unchanged (no tp-gen source touched by the sync).
+
 **STATUS 2026-12-09 (branch `livelock`: THE TWO KV-POOL LIVELOCKS
 FIXED — root-caused against the TLA+ BatchScheduler model, the
 failure path that was missing (clean errors, never hangs) landed, and
@@ -244,6 +412,7 @@ to 39/40 with a 24 KB log.)**
   kernels/build.rs` + rebuild (the `~/bin/livelock-fixptx.sh` helper
   on fishtank).  A loud build-time warning when the PTX embeds empty
   is the recorded follow-up.
+
 **STATUS 2026-12-09 (TENSOR PARALLELISM PHASE — ROUND 25: FAMILY
 GENERALIZATION + SHARDED lm_head, branch `tp-gen` off origin/main @
 4c148a0 (contains the round-24 tip 5dc72c6). THE ROUND'S THREE

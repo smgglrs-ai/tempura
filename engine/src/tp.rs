@@ -325,8 +325,9 @@ fn quant_row_bytes(k: usize, dtype: tempura_kernels::ggml::GgmlType) -> usize {
 
 /// The per-rank weight contract the sharded forward computes over (f32
 /// and quantized stores implement it — the math is identical, only the
-/// GEMM kernel dispatch differs).
-pub trait TpWeights: Sync {
+/// GEMM kernel dispatch differs). `Send`: the serving path (round 26)
+/// moves a rank's store into its engine/worker thread.
+pub trait TpWeights: Sync + Send {
     fn dims(&self) -> &TpDims;
     fn shard(&self) -> TpShard;
     /// A norm/scale vector (always f32 — norms are replicated).
@@ -1038,43 +1039,66 @@ fn attention_partial(
     let kv_len = session.cache.seq_len + seq_len;
     let k_cache = session.cache.k_data(cl, kv_len);
     let v_cache = session.cache.v_data(cl, kv_len);
+    let k_cache: &[f32] = &k_cache[..];
+    let v_cache: &[f32] = &v_cache[..];
 
     let mut attn_out = vec![0.0f32; seq_len * dims.q_loc];
     let scale = config.layer_attn_scale(hd);
     // Gemma-3 5:1 sliding/global interleave: SWA layers run the windowed
-    // kernel (mirroring the mono f32 path).
-    match config.layer_sliding_window(layer) {
-        Some(win) => CpuAttention
-            .forward_windowed(
-                &q,
-                &k_cache,
-                &v_cache,
-                &mut attn_out,
-                1,
-                seq_len,
-                kv_len,
-                dims.heads_loc,
-                dims.kv_heads_loc,
-                hd,
-                scale,
-                win,
-            )
-            .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
-        None => CpuAttention
-            .forward(
-                &q,
-                &k_cache,
-                &v_cache,
-                &mut attn_out,
-                1,
-                seq_len,
-                kv_len,
-                dims.heads_loc,
-                dims.kv_heads_loc,
-                hd,
-                scale,
-            )
-            .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+    // kernel (mirroring the mono f32 path). seq>1 runs the round-26
+    // PARALLEL prefill twin (bit-identical to the reference kernel per
+    // item — the single-threaded naive path was the serving prefill
+    // wall); m=1 keeps the decode kernel.
+    let window = config.layer_sliding_window(layer);
+    if seq_len > 1 {
+        tempura_kernels::attention::par_attention_prefill(
+            &q,
+            k_cache,
+            v_cache,
+            &mut attn_out,
+            1,
+            seq_len,
+            kv_len,
+            dims.heads_loc,
+            dims.kv_heads_loc,
+            hd,
+            scale,
+            window,
+        );
+    } else {
+        match window {
+            Some(win) => CpuAttention
+                .forward_windowed(
+                    &q,
+                    k_cache,
+                    v_cache,
+                    &mut attn_out,
+                    1,
+                    seq_len,
+                    kv_len,
+                    dims.heads_loc,
+                    dims.kv_heads_loc,
+                    hd,
+                    scale,
+                    win,
+                )
+                .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+            None => CpuAttention
+                .forward(
+                    &q,
+                    k_cache,
+                    v_cache,
+                    &mut attn_out,
+                    1,
+                    seq_len,
+                    kv_len,
+                    dims.heads_loc,
+                    dims.kv_heads_loc,
+                    hd,
+                    scale,
+                )
+                .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+        }
     }
 
     let mut partial = vec![0.0f32; seq_len * h];

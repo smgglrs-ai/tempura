@@ -168,7 +168,14 @@ impl KvCache {
         let f16c_ok = is_x86_feature_detected!("f16c");
         #[cfg(not(target_arch = "x86_64"))]
         let f16c_ok = false;
+        // TEMPURA_CPU_KV_F32=1 pins f32 storage (the TP round-26 gate's
+        // mono arm: the sharded forward's v1 contiguous-KV path rejects
+        // use_f16_kv, so the comparison pins BOTH arms to one class —
+        // the same bisect-knob discipline as the GPU pool's
+        // TEMPURA_KV_F32).
+        let kv_f32_pin = std::env::var("TEMPURA_CPU_KV_F32").as_deref() == Ok("1");
         let use_f16 = f16c_ok
+            && !kv_f32_pin
             && (config.use_f16_kv || config.hidden_act == crate::config::HiddenAct::SquaredRelu);
         let k: Vec<Vec<f32>> = (0..num_cache_layers)
             .map(|l| {
