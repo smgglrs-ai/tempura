@@ -1066,7 +1066,9 @@ impl UvQp {
             rq_wqe_count: rq_cnt,
             rq_wqe_shift: rq_shift as u32,
             flags: 0, // kernel allocates a bfreg, returns bfreg_index
-            uidx: 0,
+            // get_qp_user_index: with cqe_version==0 the uidx MUST be
+            // MLX5_IB_DEFAULT_UIDX — anything else (incl. 0) is EINVAL.
+            uidx: 0x00ff_ffff,
             bfreg_index: 0,
             sq_buf_addr: 0,
             ece_options: 0,
