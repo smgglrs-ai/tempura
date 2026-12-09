@@ -1027,6 +1027,34 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
   ~92 tok/s is now the 10.6 ms forward wall itself (the next lever
   is graph-side again: the replay's stage-download/host-mirror tail).
   See docs/status 2026-12-07e.
+- 2026-12-09 (branch qwen4oom): **THE MULTI-SESSION OOM + RE-CAPTURE
+  STORM FIXED** (the 2026-12-08d GuideLLM findings: "c>=2
+  unmeasurable, wrapper scratch-pool retention OOM-panics within ~6-8
+  sessions; pre-panic ITL 0.4-1.1 s"). TWO root causes, both fixed +
+  gated: (1) `deepen_pool` (all three qwen4 LIFO pools, kernels
+  cutile_qwen4/cutile_qsa/cutile_deltanet) was ADDITIVE per graph
+  capture — ~340 MB/session linear retention, OOM-panic at ~9 sessions
+  (the qwen4pp chunk-21 class); now DEPTH-BOUNDED (top up to `extra`
+  FREE buffers per size class; a take miss past the target falls back
+  to the capture-legal raw cuMemAlloc) — post-fix pools FLAT at
+  ~76 MB total from session 2 onward. (2) the shared `rs.block` cell's
+  POINTER flipped nearly every multi-session step (put-back-only-if-
+  Arc-unwrap-succeeds + the GDN arm stuffing GEMV pool buffers into
+  it), invalidating every live decode graph — 42 re-captures per
+  6x31 tokens; now the PERMANENT block cell (one [h] Arc for the
+  model's lifetime, every producer writes INTO it, no put-backs) —
+  0 re-captures, 6x31 concurrent tokens in 4.5 s. GuideLLM qwen4-35B
+  sweeps (ctx 4096): c=1 ITL 12.0 ms (36/40 + 4 clean 503), c=2
+  35.5 ms (34/40 + 6), c=4 92.1 ms (32/40 + 8 — the livelock round's
+  designed clean queueing at prompt-p95 x c > pool; ctx 8192 does NOT
+  fit the 35B). Instrumentation kept: TEMPURA_Q4_POOL_STATS=1 (pool
+  retentions + live graphs + free VRAM + stale-fp member attribution).
+  Recorded follow-ups: ragged-prefill-m class accumulation (bounded,
+  ~1 GB per few hundred sessions at c=40), an intermittent lost-request
+  shape (one manual-probe hang, unreproduced in the sweeps — engine
+  parked in recv with the request in no queue/payload, invisible to
+  the stall watch; livelock-round territory). See docs/status
+  2026-12-09 (qwen4oom).
 - 2026-12-07 (branch qwen4-graph): **THE m=1 DECODE CUDA GRAPH**
   (forward_qwen4_res_graph, the mla-graph template SEGMENTED around
   the in-step host work: the PLE bridge + every QSA layer's top-k

@@ -1,3 +1,103 @@
+**STATUS 2026-12-09 (branch `qwen4oom`: THE qwen4 MULTI-SESSION
+SCRATCH-POOL OOM + RE-CAPTURE STORM FIXED — two root causes, both
+reproduced with instrumented curves at c4fa056 and gated fixed: (1) the
+per-session CUDA-graph capture called deepen_pool ADDITIVELY on the
+three qwen4 LIFO pools (rs.q/rs.qsa/rs.dn) and the pools never shrink —
+linear retention ~340 MB/session, VRAM free 3.3 -> 0.2 GiB over 8
+sessions, CutileDeltaNet::deepen_pool OOM-panics the engine (the
+2026-12-08d GuideLLM finding, the "effectively single-session on 32 GB"
+verdict, and the qwen4pp chunk-21 class); (2) the shared rs.block cell's
+POINTER flipped nearly every multi-session step (take-or-alloc +
+put-back-only-if-Arc-unwrap-succeeds; the GDN arm stuffed GEMV pool
+buffers into it, a failed unwrap left it empty -> fresh alloc),
+invalidating EVERY live decode graph — 42 re-captures for 6x31 tokens,
+the 0.4-1.1 s multi-session ITL.)**
+
+- **(0) THE INSTRUMENTATION (kept, env-gated)**: `TEMPURA_Q4_POOL_STATS=1`
+  logs the three pools' retention (classes/buffers/bytes), the
+  live-graph count, and free VRAM at every capture/replay/drop, and
+  NAMES the changed fingerprint members on every stale re-capture
+  (`q4_graph_fp_names` aligned with the fp push order). The retention
+  curve over session count is the OOM signature; the fp-diff names the
+  churn source. `pool_stats()` on all three kernel pools.
+- **(1) ROOT CAUSE 1 — the additive deepen (the OOM)**: the capture
+  pass runs before every session's graph capture
+  (`rs.q.deepen_pool(&stream, 6); rs.qsa(.., 4); rs.dn(.., 3)`) and the
+  additive form pushed 6/4/3 FRESH buffers for EVERY size class on
+  EVERY capture. Measured (GuideLLM c=2, base c4fa056): q 96 -> 1119
+  buffers (+126/capture, ~204 MB), dn +45/capture (~134 MB), qsa +4
+  MB/capture — ~340 MB/session, sessions drop (graphs drop, live=0) but
+  the size classes never shrink; OOM-panic at session ~9. FIX:
+  deepen_pool is now DEPTH-BOUNDED — each size class is topped up to at
+  least `extra` FREE buffers and a class at target gets NOTHING.
+  Capture supply is constant in session count; a take miss past the
+  target still falls back to the capture-legal raw cuMemAlloc
+  (under-supply degrades, never fails). Post-fix curve: FLAT at
+  q=100-102 bufs/45 MB, qsa=20/4 MB, dn=29/27 MB from session 2 onward,
+  vram_free steady 2.8-2.9 GiB — through 1883 sessions in the
+  accidental c=40 stress run (the pools survived; that run eventually
+  exhausted the 3 GiB budget at 0.0 GiB free through a SECOND, slower
+  retention: ragged-prefill-m class accumulation in the grow-only
+  keyed-by-m maps, ~1 GB per few hundred sessions, bounded by the
+  distinct-m count — recorded follow-up, NOT the 6-8-session bug).
+- **(2) ROOT CAUSE 2 — the block-cell pointer churn (the re-capture
+  storm / the ITL)**: fp-diff attribution printed `block(1)` on every
+  stale line. rs.block was a take-or-alloc cell whose put-back
+  (`if let Ok(t) = Arc::try_unwrap(block)`) silently DROPPED the buffer
+  when a clone was live (the capture pass holds Arcs), and the GDN arm
+  returned its out_proj GEMV pool buffer as "the block" — so the cell's
+  address changed nearly every multi-session step and every live
+  session's graph went stale (fp includes rs.block). Each stale
+  re-capture = 3 eager warm-ups + sync + retirement-quiesce + capture;
+  at c>=2 that dominated ITL (0.4-1.1 s). FIX: the PERMANENT block
+  cell — ONE [h] Arc allocation for the model's lifetime, never
+  replaced (`Qwen4ResGpu::block_cell_arc`/`block_view`); every producer
+  writes INTO it (the QSA o_proj D2D, a new GDN out_proj D2D copy + pool
+  ret, the MoE combine/shared-add via a non-owning view, the host
+  bridge H2D); both put-backs deleted. Values are unchanged (pure
+  copies) — eager numerics bit-identical; the D2Ds are captured stream
+  ops so replays refresh content in-graph exactly as before. Post-fix:
+  **0 re-captures** (6-session probe: 42 -> 0; the sweeps: 1 capture per
+  session), and a 6x31-token concurrent probe completes in 4.5 s.
+- **(3) THE MEASURED SWEEP TABLE** (GuideLLM wikitext-single, qwen4-35B
+  UD-Q4_K_M, ctx 4096 — the 35B leaves ~3.1 GiB free after
+  weights+pools; greedy, SSE, the production /v1/chat/completions
+  path; base = the 2026-12-08d arm):
+
+  | c | base (2026-12-08d) | fixed | ITL p50 | successful/40 |
+  |---|--------------------|-------|---------|----------------|
+  | 1 | ITL 12.7 ms, OOM at ~6 reqs | ok | 12.0 ms | 36 (+4 clean 503) |
+  | 2 | UNMEASURABLE (OOM ~6-8 sessions, ITL 0.4-1.1 s) | ok | 35.5 ms | 34 (+6 clean 503) |
+  | 4 | UNMEASURABLE | ok | 92.1 ms | 32 (+8 clean 503) |
+
+  The 503s are the livelock round's DESIGNED clean queueing under
+  genuine oversubscription (prompt p95 1832 tokens x c=4 vs a
+  4096-token pool; 0 incomplete, 0 hangs, TTFT p50 3.0-3.5 s). A bigger
+  pool does NOT fit the 35B: ctx 8192 OOM'd (qsa_grow_pool at the 2x
+  pool + the serving high-water). c=4 ITL 92 ms = ~23 ms/session-step
+  under full box contention (the GB10/tp session's CPU load) — the
+  c=1 class is 12 ms; multi-session decode is SANE (was 400-1100 ms).
+  VRAM: flat pools + fluctuation inside a ~5 GB band, returns to
+  baseline at teardown; no ratchet.
+- **(4) GATES**: the deepen unit test (idempotence pinned:
+  `q4_deepen_pool_is_depth_bounded`, kernels); the ppl 4x8-chunk arms
+  (below); the single-process 32-chunk arm (the chunk-21 OOM — same
+  additive-deepen class, see the gate note); engine cutile battery;
+  smokes. [GATE RESULTS APPENDED AS RUN — see the run log lines
+  below.]
+- **(5) RECORDED FOLLOW-UPS**: (a) the ragged-prefill-m class
+  accumulation (pad ragged prefill chunks onto a fixed m ladder, the
+  GDN warm-up ladder pattern — the c=40 1883-session exhaustion);
+  (b) an INTERMITTENT lost-request shape seen ONCE in a manual probe
+  (6 curls, 2 admission requeues under pool pressure, one curl hung
+  >15 min while the engine thread sat in blocking_recv — the request
+  was in NO queue and NO payload, so the stall-timeout watch could not
+  see it; unreproduced in 3 full sweeps + 3 probes, all 0 incomplete —
+  evidence: engine thread stack parked on mpsc recv, no "failing
+  request" line with TEMPURA_ENGINE_STALL_TIMEOUT_SECS=60; the
+  livelock round's territory); (c) ctx 8192 does not fit the 35B — the
+  c=4 503 rate is the honest capacity statement at ctx 4096.
+
 **STATUS 2026-12-09 (branch `livelock`: THE TWO KV-POOL LIVELOCKS
 FIXED — root-caused against the TLA+ BatchScheduler model, the
 failure path that was missing (clean errors, never hangs) landed, and
