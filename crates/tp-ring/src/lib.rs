@@ -106,3 +106,6 @@ pub mod schedule;
 
 #[cfg(feature = "nixl")]
 pub mod nixl;
+
+#[cfg(feature = "uverbs")]
+pub mod uverbs;

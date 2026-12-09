@@ -188,6 +188,8 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   (the 32B Q4_K_M's shards were "missing"); tp_gate --quant loads via
   the mmap-typed loader (the f32 dequant of a 32B is 131 GB — OOM).
 
+**tp-uverbs SPIKE — CLOSED (GO) (branch tp-uverbs, 2026-12-09): the pure-Rust /dev/infiniband/uverbs* write-ABI transport in crates/tp-ring (feature `uverbs`, zero deps) — kernel-validated control plane (12 ABI bugs fixed, kernel-source-cited), loopback probe 5/5, the hand-off CQE gap CLOSED as the mlx5 CQ pow2(entries+1) sizing bug, cross-node RUST stream GREEN over WRITE_WITH_IMM: 9.4-12.0 GB/s (best 11.95, C-libibverbs twin 12.09) + small-write completion latency 3.5 µs p50 poll / 13.2 µs event vs the ~65 µs nixl chain (~18x); verdict GO for the full pure-Rust transport round — the report + the two residual anomaly risks (R1 plain-write large-burst, R2 racy withheld tail ≥512KiB) are in docs/status/tp-uverbs-spike.md.**
+
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
 inference the flagship verification showcase.
