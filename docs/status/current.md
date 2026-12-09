@@ -1,3 +1,190 @@
+**STATUS 2026-12-09h (branch `ggml-displace` — WAVE-1 STEP 3
+COMPLETE: the ternary set (`kernels/src/ggml/vec_dot.rs`: Q2_0, TQ2_0,
+TQ1_0, Q1_0 + the dispatcher arms) is ADMITTED through the seven-artifact
+template — and the round is the template's BUG-FIND class realized: the
+oracle extension (gen_test_vectors.c now covers the ternary formats) caught
+TWO LIVE MAPPING BUGS in the TQ dots/dequants and a 1-ULP REASSOCIATION in
+the Q2_0 dot, all fixed bit-exact before the admission. Route decision:
+FORMALIZE for Q2_0/Q1_0 + FIX for TQ (the mapping bugs); all gates green
+incl. fishtank Kani 9/9 and the full local Verus suite 1444/0.)**
+
+- **(0) THE ROUTE + THE ROUND'S FIND (the oracle did its job).** The C
+  vectors first: gen_test_vectors.c gained Q2_0/TQ2_0/TQ1_0 blocks
+  (quantize_row_*_ref + dequantize_row_* + the scalar-generic
+  ggml_vec_dot_*_{q8_0,q8_K}_generic, single-block k=256 AND multi-block
+  k=1024 — the block-stride class; tests-ggml/gen_test_vectors.c:63-160,
+  :347-386). PrismML Q1_0 has NO upstream encoder — SCOPED OUT of the C
+  oracle (recorded); its oracle is the in-tree dequant-vs-dot unit test
+  (vec_dot.rs:2034 q1_0_tests) + the Kani/Verus integer lemmas + the
+  recorded Bonsai engine evidence. Regeneration: ZERO drift on every
+  pre-existing vector (determinism held; 24 new .bin files committed).
+  MEASURED, then fixed bit-exact:
+  - **TQ2_0 = ELEMENT-MAPPING BUG (the Q2_K/Q3_K class, Phase-0 again).**
+    tempura decoded 4-consecutive-per-byte (element = byte*4 + pair);
+    ggml packs x[m + n*32] at bit-pair n of byte m in each 32-byte group
+    (STRIDE geometry; quantize_row_tq2_0_ref) — element = group_base +
+    pair*32 + byte. Measured dot 4.43 vs ggml 40.18 (k=256), 5.50 vs
+    -107.53 (mb). Fixed in vec_dot_tq2_0_q8_k (vec_dot.rs:538) +
+    dequantize_row_tq2_0 (dequantize.rs:357).
+  - **TQ1_0 = MAPPING BUG x2 (decode + geometry).** tempura decoded
+    raw base-3 little-endian (%3//3, 5 trits/byte, consecutive);
+    ggml encodes byte = ceil(q*256/243) (q big-endian, q <= 242) and
+    decodes the FIXED-POINT CASCADE xi = ((byte * 3^l mod 256) * 3) >> 8
+    over STRIDE geometry (qs groups: elements l*32+m / 160+l*16+m; qh:
+    240+l*4+m). Measured dot 6.95 vs ggml -107.53 (mb). Fixed in
+    vec_dot_tq1_0_q8_k (vec_dot.rs:567) + dequantize_row_tq1_0
+    (dequantize.rs:383).
+  - **Q2_0 = 1-ulp reassociation, restructured to the faithful op
+    order.** The element mapping was already correct (consecutive, d
+    FIRST — matches ggml); the f32 accumulation was per-half `sumf +=
+    sumi*d*d1` vs ggml's per-block f32 `sumi += d1*sumi_block` then
+    `sumf += d0*sumi`. Measured 1 ulp on both arms (38.82061386 vs
+    ...86E-6). A Tier-A scalar translation must carry the reference's op
+    order, so the loop was restructured to ggml's exact form
+    (vec_dot.rs:14) — ulps=0 on every arm after. The NEON twin's epilogue
+    restructured IDENTICALLY (vec_dot_neon.rs:79, `sumi += d1 *
+    sumi_block as f32` then `sumf += d0 * sumi`; the bit-identity
+    contract between scalar and NEON preserved — the module doc cites
+    ggml's generic form). No counterexample pinning needed anywhere: the
+    classes COLLAPSED to one bit-exact class per format.
+  - **WHY THE BUGS SURVIVED EVERY PRIOR GATE:** both TQ dots were only
+    ever exercised by internal-consistency tests (all-zero-trits, self
+    dots) — no real llama.cpp-encoded TQ file ever crossed them: the
+    validated BitNet GGUFs carry bitnet.cpp's I2_S (internal id 36), a
+    different format never routed to these fns, and tempura's own engine
+    TQ paths decode the old geometry (see (4a)). Same shape as the
+    Phase-0 finds (twin-vs-twin agreement, no external oracle).
+- **(1) THE SEVEN ARTIFACTS:**
+  1. **Registry rows**: ScalarVecDotRegistry COVERED 7 -> 10
+     (vec_dot.rs:1336; +Q2_0/TQ2_0/TQ1_0, fail-closed assert updated,
+     proof_name cites the 6 new crossval tests — now 17 dot tests);
+     ScalarDequantRegistry COVERED 8 -> 11 (dequantize.rs:1177;
+     +Q2_0/TQ2_0/TQ1_0, proof_name cites the 3 new dequant crossvals —
+     closing the 2026-12-09g (4a) follow-up for the ternary set). Both
+     stay tier Tested at 0.0, citing bit-exact crossval evidence.
+  2. **Crossval gates, BIT-EXACT + STRICT-fail-closed**: dot arms
+     ggml_crossval_dot_{q2_0,q2_0_mb,tq2_0,tq2_0_mb,tq1_0,tq1_0_mb}
+     (vec_dot.rs:2312-2383, check_dot's ulps=0 gate) and dequant arms
+     ggml_crossval_{q2_0,tq2_0,tq1_0}_dequantize (dequantize.rs:1644-1715,
+     256/256 bit-for-bit) — ALL measure ulps=0 / 256-of-256 after the
+     fixes; crossval module 36/36 under TEMPURA_CROSSVAL_STRICT=1.
+  3. **Kernel-verify arms**: VecDotFormat + {Q2_0Q8_0, TQ2_0Q8K,
+     TQ1_0Q8K} (kernel-verify/src/lib.rs:417-421 with block_size 64/256,
+     ggml_type, make_vec_dot_weights/activations arms incl. the
+     real-quantizer activation sides) + the vec_dot_scalar_self_bit_exact
+     loop extended (:1816-1818, rel_tol=0 — also exercises the
+     fail-closed COVERED dispatch per new format); DequantFormat +
+     {Q2_0, TQ2_0, TQ1_0} + both dequant compare tests extended
+     (dequant_scalar_self_bit_exact, dequantize_row_vs_dequantize_to_f32)
+     — the arm a wave-1 idiomatic twin plugs into. The AVX2-vs-scalar
+     lists stay at the 4 original formats (no ternary SIMD twin exists;
+     the match arms fail closed with unreachable! on the new variants).
+  4. **Kani harnesses** (vec_dot.rs kani_proofs :1859-1970,
+     dequantize.rs :2119/:2293/:2311): +5 new — vec_dot_q2_0_q8_0_no_
+     panic, vec_dot_tq1_0_q8_k_no_panic, vec_dot_q1_0_q8_0_no_panic,
+     q2_0_code_value_range, q1_0_sign_value_range; CHANGED (fn-swapped,
+     re-verified) vec_dot_tq2_0_q8_k_no_panic, dequant_tq2_0_no_panic,
+     dequant_tq1_0_no_panic; RETIRED the stale dequant_tq1_0_trit_range
+     (%3//3 models the DEAD decode — the step-2 staleness class) and
+     replaced with dequant_tq1_0_cascade_trit_range (forall byte: the
+     cascade trit in [0,2]). All fixed-dims, f16 scales anchored (the
+     documented SAT wall), payload symbolic — the pure-integer
+     decidability prediction HELD: no wall, no cost fix.
+  5. **Fishtank Kani verdicts** (worktree kani-displace-w1 @ 98df3fc,
+  one harness at a time under `systemd-run --user --same-dir --wait
+  --pipe -p MemoryMax=32G -p MemorySwapMax=0` + timeout 3600, Kani 0.67,
+  coexisting with the concurrent GuideLLM bench, load ~1.0-1.9):
+     vec_dot_tq2_0_q8_k_no_panic **SUCCESS** (2m43s / 1.5G),
+     vec_dot_tq1_0_q8_k_no_panic **SUCCESS** (3m16s / 2.2G),
+     vec_dot_q2_0_q8_0_no_panic **SUCCESS** (8.5s / 1.1G),
+     vec_dot_q1_0_q8_0_no_panic **SUCCESS** (11.1s / 969M),
+     q2_0_code_value_range **SUCCESS** (3.5s / 458M),
+     q1_0_sign_value_range **SUCCESS** (3.0s / 457M),
+     dequant_tq1_0_cascade_trit_range **SUCCESS** (3.3s / 457M),
+     dequant_tq2_0_no_panic **SUCCESS** (7.9s / 971M),
+     dequant_tq1_0_no_panic **SUCCESS** (11.2s / 977M) — **9/9**.
+  6. **Verus** (ggml_quants.rs, 108 -> 118 verified, full local suite
+     **1444/0**, drift binding clean): RETIRED the dead
+     tq1_0_single_trit + tq1_0_base3_decomposition lemmas (they modeled
+     the retired %3//3 decode) and added the live forms: the cascade
+     pair (tq1_0_cascade_trit_in_range :344 — forall q:u8,
+     (q*3)/256 <= 2; tq1_0_cascade_wrap_is_u8 :356), the stride-geometry
+     mapping pins in the step-2 STRUCTURAL == SEQUENTIAL discipline
+     (tq1_0_element_index_in_bounds :365, tq1_0_vecdot_index_is_
+     dequant_position :385, tq1_0_qh_mapping_in_bounds :408,
+     tq2_0_element_mapping_matches_ggml :425 — the vec_dot's y-index
+     formula equals the dequant loop's sequential write position for
+     every loop position, the exact shape that would have caught the
+     mapping bugs pre-oracle), and the Q2_0 pair (q2_0_code_range :446,
+     q2_0_element_mapping_matches_ggml :463). tq2_0_trit_range + the
+     Q1_0 bit lemma survive (mapping-agnostic).
+  7. **Proptest** (vec_dot.rs:1610 NEW prop_tests module): value-range
+     bounds on the f32 scale-multiply path for all four formats
+     (finite-f16 scale strategy, real-quantizer activations, f64 checks):
+     prop_q2_0 (|d0|*Sum|d1|*8192), prop_tq2_0 (|d16*dy|*256*2*127),
+     prop_tq1_0 (|d16*dy|*256*127 — trits in {-1,0,1}),
+     prop_q1_0 (|d0|*Sum|d1|*32*127).
+  (artifact file:line pointers: vec_dot q2_0 fn :14, tq2_0 fn :538,
+  tq1_0 fn :567, q1_0 fn :697; dequant tq2_0 :357 / tq1_0 :383; NEON
+  epilogue vec_dot_neon.rs:49/:79; the rebuilt-as-fix unit test
+  dequant_tq2_0_ternary dequantize.rs:1297 now pins the stride
+  geometry.)
+- **(2) GATES AT THE ROUND'S TIP**: kernels --lib **531/0** (2 ignored;
+  523 + 3 dequant crossvals + 4 proptests + the q1_0 unit oracle);
+  crossval **36/36** under STRICT (30 + 6 dot arms, all wave-1 arms
+  bit-exact); kernel-verify **40/40**; workspace --exclude bench-gpu
+  **1033/0**; Verus **1444/0**; fishtank Kani **9/9**; the aarch64
+  NEON restructure syntax-verified via a synthetic-crate rustc
+  --target aarch64-unknown-linux-gnu --emit=metadata pass (the laptop
+  cross `cargo check` is blocked by the cuda-bindings build script, not
+  by our code). Commits: 98df3fc (code + vectors), this entry (docs).
+- **(3) THE GB10 LEG (a772) — SKIPPED, occupied, recorded.** At 22:36
+  gx10-a772 ran a REAL 2-node torch distributed SFT training job
+  (torchrun --nnodes=2 with gx10-9b99, 117 GB used / 123 GB, load 1.56,
+  ab-fp32-arm tulu pipe-train) — not idle memory or a stale fleet. Per
+  the resource protocol the optional leg was skipped cleanly: the
+  aarch64 kernels battery (which would gate the NEON q2_0 epilogue
+  bit-identity ON DEVICE + serve as the queued GB10 re-gate for
+  everything landed on the branch since the merge) stays QUEUED. The
+  NEON change is mechanical (the module doc + the q2_0_neon_bit_
+  identical_to_scalar device test pin it); the on-x86 evidence is the
+  restructured scalar's crossval ulps=0 + the synthetic aarch64
+  metadata compile.
+- **(4) RECORDED FOLLOW-UPS**: (a) **the engine-side TQ stack is
+  INCOHERENT with the now-fixed kernels decode and with ggml files** —
+  this is the round's biggest spillover, wave-scope (NOT a kernels
+  round): the loader maps real llama.cpp TQ1_0 (id 34, base-3) and
+  bitnet.cpp's I2_S (ids 36/39, 2-bit) onto the SAME internal I2S route
+  (gguf_loader.rs:3115 matches TQ1_0 | I2S | TL1 for build_tl2_from_
+  i2s — a 2-bit decode of base-3 bytes), and its legacy f32 helpers
+  (dequant_tq1 :774 — a 2-bit decoder, dequant_tq2) predate the ggml
+  semantics entirely; quantized.rs's engine TQ2_0 path (tq2_dequant_
+  block / tq2_dot_block / tq2_encode_block :2008+, consecutive
+  geometry, INTERNALLY self-consistent) plus verus-verified/src/
+  tq2_block.rs (whose lemmas model THAT engine geometry, not ggml's)
+  complete the old-geometry island. Consequence: loading a real
+  llama.cpp-converted tq1_0/tq2_0 file in tempura still mis-decodes on
+  the engine paths even though the kernels-side dequant/vec_dot (the
+  force-dequant + mul-mat registry arms) are now ggml-correct; the fix
+  is a dedicated engine alignment round (route id-34 to the fixed
+  kernels decode, retire the legacy helpers, align quantized.rs or
+  route it through the registry, re-point tq2_block.rs) — the evidence
+  chain is this entry + the crossval vectors; (b) the Q1_0 vec_dot's
+  ggml-mirror op-order structure (per-half f32 sumi * d1, one d0
+  multiply) coincidentally matches the ggml generic SHAPE, but as a
+  tempura-only format it cannot join COVERED (no oracle exists by
+  design) — it stays at the unit-test oracle + integer lemmas; (c) the
+  tempura TQ QUANTIZE side does not exist (no quantize_row_tq* in
+  kernels) — if a later wave writes GGUFs it must be the ceil-scale
+  encoder and gets its own crossval arm against quantize_row_tq*_ref;
+  (d) the 2026-12-09g (4a) dequant-vector gap is now closed for the
+  ternary set; the remaining un-listed formats are the micro-FP
+  (MXFP4/NVFP4) + grid-indexed IQ* dequants. Next: wave-1 step 4 per
+  the 2026-12-09c order (vec_dot.rs registry + scalar-only formats
+  Q2_K/Q3_K/Q4_1/Q5_0/Q5_1 rows — Q2_K/Q3_K already bit-exact-covered;
+  the step completes the registry's scalar-only set).
+
+
 **STATUS 2026-12-09g (branch `ggml-displace` — WAVE-1 STEP 2
 COMPLETE: the dequantize path (`kernels/src/ggml/dequantize.rs`, 2.2k
 lines) is ADMITTED through the full seven-artifact template — the
