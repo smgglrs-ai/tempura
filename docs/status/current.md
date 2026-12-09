@@ -1,3 +1,101 @@
+**STATUS 2026-12-09c (branch `oxadopt3`: the cuda-oxide 4f3dfdba4
+UPSTREAM ADOPTION ROUND — OUTPUT-NEUTRAL, gate-green; the q6k moe twin
+re-tried on the #1946 Lean lib: FAILS IDENTICALLY, the LAST racecheck
+allowlist entry STAYS; the v2+v3 capture patch applies cleanly at the
+new upstream; the Lean twins all re-proved at the recorded counts;
+#1937's FP16 split-K GEMM assessed: not a candidate for our mmq
+shapes.)**
+
+- **(1) WHAT WAS ADOPTED.** Upstream cuda-oxide `4f3dfdba4` (12
+  commits past the adopted `32ad24eed`; the load-bearing new one:
+  **#1946** — a Lean Tactic.lean fix that strips `% 2^32`/`% 2^64`
+  word wraparound from GPU coordinates BEFORE the `mir_mul_mono`
+  product probes, prunes `%`- and `/`-bearing equalities from scratch
+  omega probes, and rethrows `maxHeartbeats` through every catch (was:
+  1h+ verification hangs on 2D parity kernels that combined wraparound
+  with `%` guards). **#1937** is cutile-side (reusable-kernel reorg + an
+  FP16 split-K GEMM example — assessed in (5), no tempura path
+  touched); the rest are tests/deps/cutile fixes. ADOPTION GATES
+  (fishtank, worktree tempura-oxadopt2): backend .so rebuilt on BOTH
+  hosts from the patched tree (cross-host md5-identical
+  `9ca515f7ccf0f59361e0418f4c66d950`), the CudaOxide Lean lib CLEANLY
+  rebuilt (`rm -rf .lake && lake build`, 29 jobs, RC=0), cargo-oxide
+  0.5.0 reinstalled from the new tree, ALL SIX oxide crates re-PTX'd
+  (oxide-gemv, -q4k, -q6k, -decode-attn, -argmax, -moe-route) with the
+  inline lean-verifier green at the RECORDED counts — quantize_q8_1
+  6 + the 32-lane twin 3, greedy_argmax_u64 5, kpar8_db 30, db_mbar
+  30, db_batch 186 — the axiom lists unchanged (propext,
+  Classical.choice, Quot.sound, mirFunc_valid). RUNTIME GATES: probes
+  q4k/q6k/decode-ops all rc=0 (0 mismatches, moe blob arms
+  bit-identical), engine cutile suite **367/367**, sanitizer-gate FULL
+  PASS (memcheck 0 x3, racecheck-q4k 0 hazards, racecheck-q6k only the
+  33 documented moe-allowlist handoff hazards, initcheck 0 x2).
+  **FINGERPRINTS HELD EXACTLY (the adoption verdict): decode
+  203820431232949 (argmax 128006, nan=0, 233 tok/s) and prefill
+  170541132943326 (argmax 99, det=OK, 0 NaN, 10115 tok/s pp128)** —
+  4f3dfdba4 changes NO tempura output.
+- **(2) THE CAPTURE PATCH (v2+v3) STATE.** `scripts/
+  cuda-oxide-capture-tolerance.patch` (the combined capture-gate +
+  quiesce diff over cuda-core allocation/completion/runtime) applies
+  CLEANLY at 4f3dfdba4: both hosts' upstream working trees were
+  verified byte-identical to the stored patch, and `git apply --check`
+  passes from a pristine checkout — the 12 new commits (none touch the
+  retirement/completion paths the patch rides) required NO
+  regeneration. The file is unchanged; the standing "re-apply to any
+  fresh checkout" warning continues.
+- **(3) THE MOE TWIN RE-TRIAL ON #1946 — FAILS IDENTICALLY, THE
+  BOUNDARY HOLDS.** The r5 twin (additive strides + ite clamp +
+  dominating guarded body; resurrected reuse of eebbda5, cherry-picked
+  cleanly at c923241) fails `cargo oxide build` on the rebuilt CudaOxide
+  lib with the SAME five-error signature as the 32ad24eed trial:
+  (a) `validSymFunc` (mirFunc_valid declaration type mismatch — the
+  symbolic-tree/inductive-invariant seam, verifier hint unchanged),
+  (b) `no_data_race` on the atomic slice, (c) FOUR omega-unprovable
+  packed-read/clamp assert goals (generated-module lines 251/326/331/
+  336) whose counterexamples are the same 53-stride block atoms and
+  16-row-coefficient atoms — the mono links (e.g. e <= n_experts-1
+  under the ite-clamp path condition) are STILL never injected. The
+  diagnosis is now precise: **#1946 fixed probe HANGS (word-wraparound
+  pollutants choking omega scratch probes), and the moe goals were
+  never hangs** — they fail fast as genuine omega counterexamples, so
+  the wraparound stripping has nothing to strip. The allowlist's moe
+  entry STAYS (production MLA grouped-down route stays the hand-written
+  PTX kernel), the twin is re-removed (revert c9c8cc3, fail-closed
+  build). The boundary is CURRENT as of lib 4f3dfdba4. The recorded
+  upstream levers are unchanged: mir_mul_mono numeral-coefficient
+  products, sreg-read identity through loop joins (sharedInitDominators
+  havoc model), uniformity-checker mod-of-uniform.
+- **(4) THE LEAN TWINS RE-VERIFICATION.** Covered by the (1) crate
+  rebuild: every production `#[verify]` kernel re-proved inline on the
+  new lib at the recorded bounds-elided counts (quantize 8-lane 6 /
+  32-lane 3, argmax 5, kpar8_db 30, db_mbar 30, db_batch 186) and the
+  emitted PTX is what the probes/sanitizer/fingerprint battery ran on —
+  the exact-count match is itself the no-regression evidence.
+- **(5) #1937 FP16 SPLIT-K GEMM ASSESSMENT (record only, not built).**
+  The upstream kernel is a cutile/tileir EXAMPLE family: dense FP16
+  A[M,K]xB[N,K].T with f32 split partials + a finish-reduce, six
+  schedule families (dots/full/grouped/split/resident/wide) over
+  SPLITS {1,2,4,8}, tuned at N=128/K=2048 on B200/DGX Spark, with a
+  cuda-graph-replay checking harness. NOT a candidate for our prefill
+  GEMM shapes: (a) it is dense FP16 (2 B/elem) while our exact-prefill
+  wall is the QUANTIZED mmq class (Q4K/Q6K packed weights + Q8_1
+  activations on int8 mma.sync with per-block f16 scales) — routing our
+  weights through it means f16 dequant, ~4x the weight traffic, and
+  the density advantage that makes the mmq class fast is gone;
+  (b) the SM-fill problem it solves (small-grid K-split with fixed-
+  order partials reduce) is ALREADY solved on our side by the mmq
+  grid.z k-split (q4k/q6k `*_mmq_split_reduce`, S=3..8 at the 128-CTA
+  shapes, probe-gated bit-identical to the split mirrors); (c) its
+  narrow-N focus (N=128) matches none of our projection shapes
+  (n=1024..14336, and the adjacent lm_head n=128256 shape is
+  partials-traffic-bound — the reason q6k lm_head stays unsplit). The
+  reusable-kernel reorg (`cutile_kernels::cutile/tileir`) may simplify
+  future cuTile-side authoring but changes no tempura path. No build.
+- **(6) BRANCH STATE.** oxadopt3 = main @ d433b1c (sync-merged; the
+  branch's own diff is docs-only: this entry + kernels/AGENTS.md) +
+  the preserved resurrect/revert pair (c923241/c9c8cc3 — the re-trial
+  history, content-neutral). Merge to main when free.
+
 **STATUS 2026-12-09b (NO BRANCH, NO CODE — strategy session, prompted by
 the Atlas comparison (Avarok-Cybersecurity/atlas: pure-Rust-runtime /
 CUDA-C++-kernels GB10 engine, measurement-gated, zero formal

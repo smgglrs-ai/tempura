@@ -23,6 +23,25 @@ crates re-PTX'd — BOTH fingerprints held EXACTLY (decode
 203820431232949, prefill 170541132943326, det=OK), engine cutile
 276/276, sanitizer-gate FULL PASS (moe-only allowlist). Output-neutral.
 See docs/status 2026-12-04.
+**Adopted 4f3dfdba4 2026-12-09** (branch `oxadopt3`, 12 commits past
+32ad24eed; the relevant new: #1946 Lean tactic fix — strip word
+wraparound before product probes + heartbeat-timeout rethrow; #1937
+cutile reusable-kernel reorg + an FP16 split-K GEMM example): backend
+.so rebuilt on both hosts (cross-host md5-identical
+9ca515f7ccf0f59361e0418f4c66d950), CudaOxide Lean lib CLEANLY
+rebuilt (rm -rf .lake; 29 jobs), all six oxide crates re-PTX'd with
+the inline lean-verifier green at the recorded counts (quantize 6/3,
+argmax 5, db 30, db_mbar 30, db_batch 186) — BOTH fingerprints held
+EXACTLY (decode 203820431232949, prefill 170541132943326, det=OK),
+probes rc=0, engine cutile 367/367, sanitizer-gate FULL PASS
+(moe-only allowlist). Output-neutral. The capture-tolerance patch
+(v2+v3) applies CLEANLY at 4f3dfdba4 (byte-identical working trees
+on both hosts; `git apply --check` verified from pristine — no
+regeneration needed). The moe twin RE-TRIED on the #1946 lib: FAILS
+with the SAME five-error signature — the packed-read/clamp goals are
+genuine omega counterexamples (missing mono links), not the probe
+hangs #1946 fixed; boundary current as of lib 4f3dfdba4. See
+docs/status 2026-12-09c.
 
 **`cargo oxide build` uses a
 cached backend `.so` from `~/.cargo/cuda-oxide/`** — point it at the local
@@ -349,7 +368,13 @@ uniform branch keys + #1918 mir-lower fixes): FAILS with the SAME
 signature (validSymFunc, no_data_race on the atomic slice, the four
 omega-unprovable packed-read/clamp assert goals) — the failures were
 never uniformity-key collisions; boundary current as of lib 32ad24eed
-(see docs/status 2026-12-04). The host's moe_verified entry probe is
+(see docs/status 2026-12-04). RE-TRIED AGAIN 2026-12-09 on the adopted
+4f3dfdba4 Lean (#1946 word-wraparound stripping before product probes +
+scratch-omega pruning of %-bearing equalities): FAILS IDENTICALLY —
+#1946 fixed probe HANGS, and the moe goals fail fast as genuine omega
+counterexamples (the 53-stride/16-coefficient packed-read atoms with
+the ite-clamp mono links still never injected); boundary current as of
+lib 4f3dfdba4 (see docs/status 2026-12-09c). The host's moe_verified entry probe is
 gated on ptx_str.contains(ENTRY_MOE_VERIFIED) since 2026-12-04 — probing
 for the absent entry made cuModuleGetFunction return CUDA_ERROR_NOT_FOUND,
 which compute-sanitizer counts as a memcheck error.
