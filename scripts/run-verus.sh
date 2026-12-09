@@ -396,6 +396,7 @@ MODULES=(
     q2_lut_tiles
     parallel_accumulator
     ggml_quants
+    ggml_quantize
     nvfp4
     deltanet
     mla

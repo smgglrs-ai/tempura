@@ -308,6 +308,51 @@ impl DualPipelineRunner {
             },
         }
     }
+
+    /// Compare two row-quantize implementations at the (format, n) level.
+    ///
+    /// Both implementations are raw-byte closures in the
+    /// `quantize_activations` convention -- `f(src: &[f32], dst: &mut [u8])`
+    /// writing `quantized_row_size(n, ty)` bytes -- so the scalar path
+    /// (`ggml::quantize::quantize_activations_scalar`), the SIMD fast paths
+    /// (`ggml::vec_dot_avx2::quantize_row_q8_{0,k}_avx2`), and a future
+    /// idiomatic twin all plug in as either side with the same shape. Per
+    /// (format, n), a seeded random f32 row runs through both impls and the
+    /// quantized outputs are graded BYTewise:
+    ///   - `rel_tol = 0.0` demands byte-identity -- meaningful for the
+    ///     Tier-A shape (a bit/byte-exact twin, or the scalar path against
+    ///     itself);
+    ///   - `rel_tol > 0` is the maximum permissible fraction of differing
+    ///     bytes; the graded `max_abs_diff` IS that fraction. The byte-tie
+    ///     classes (roundf vs cvtps RNE; the q8_k signed-max window) are
+    ///     pinned by kernels tests and gate above their measured band.
+    pub fn compare_quantize(
+        &self,
+        name: &str,
+        format: QuantizeFormat,
+        ref_q: &dyn Fn(&[f32], &mut [u8]),
+        opt_q: &dyn Fn(&[f32], &mut [u8]),
+        ns: &[usize],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for &n in ns {
+            results.push(compare_quantize_single(
+                format, ref_q, opt_q, n, rel_tol,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
 }
 
 /// Quantized vec_dot format identifier for `compare_vec_dot`: the
@@ -341,6 +386,38 @@ impl VecDotFormat {
             VecDotFormat::Q8_0Q8_0 => GgmlType::Q8_0,
             VecDotFormat::Q4KQ8K => GgmlType::Q4K,
             VecDotFormat::Q6KQ8K => GgmlType::Q6K,
+        }
+    }
+}
+
+/// Quantized activation format for `compare_quantize`: which row quantizer
+/// the (src, dst) pair runs through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantizeFormat {
+    /// Q8_0 activations (QK = 32, 34-byte blocks)
+    Q8_0,
+    /// Q8_1 activations (QK = 32, 36-byte blocks, the ds rowsum layout)
+    Q8_1,
+    /// Q8_K activations (QK_K = 256, 292-byte blocks, f32 scale + bsums)
+    Q8K,
+}
+
+impl QuantizeFormat {
+    /// Elements per block -- `n` must be a multiple of this.
+    pub fn block_size(&self) -> usize {
+        match self {
+            QuantizeFormat::Q8_0 | QuantizeFormat::Q8_1 => 32,
+            QuantizeFormat::Q8K => 256,
+        }
+    }
+
+    /// The activation-side `GgmlType` tag for this format.
+    pub fn ggml_type(&self) -> tempura_kernels::ggml::GgmlType {
+        use tempura_kernels::ggml::GgmlType;
+        match self {
+            QuantizeFormat::Q8_0 => GgmlType::Q8_0,
+            QuantizeFormat::Q8_1 => GgmlType::Q8_1,
+            QuantizeFormat::Q8K => GgmlType::Q8K,
         }
     }
 }
@@ -737,6 +814,60 @@ fn compare_vec_dot_single(
             format!(
                 "rel_err={rel_err:.3e} exceeds tol={rel_tol:.3e} (ref={out_ref:.6}, opt={out_opt:.6})"
             )
+        },
+    }
+}
+
+fn compare_quantize_single(
+    format: QuantizeFormat,
+    ref_q: &dyn Fn(&[f32], &mut [u8]),
+    opt_q: &dyn Fn(&[f32], &mut [u8]),
+    n: usize,
+    rel_tol: f32,
+) -> KernelTestResult {
+    let test_name = format!("quantize {:?} n={}", format, n);
+    let bs = format.block_size();
+    if n % bs != 0 || n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!("n={n} not a positive multiple of block size {bs}"),
+        };
+    }
+
+    let ty = format.ggml_type();
+    let out_bytes = tempura_kernels::ggml::quantize::quantized_row_size(n, ty);
+    let src: Vec<f32> = {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED);
+        (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
+    };
+
+    let mut a = vec![0u8; out_bytes];
+    let mut b = vec![0u8; out_bytes];
+    ref_q(&src, &mut a);
+    opt_q(&src, &mut b);
+
+    // Both buffers are zero-initialized: bytes neither impl writes match
+    // trivially -- ABSOLUTE drift of a skipped byte is caught by the C-vector
+    // crossval, this arm grades the two impls against each other.
+    let mismatches = a
+        .iter()
+        .zip(b.iter())
+        .filter(|(x, y)| x != y)
+        .count();
+    let fraction = mismatches as f32 / a.len() as f32;
+    let pass = fraction <= rel_tol;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: fraction,
+        l2_distance: 0.0, // byte grading has no l2; the fraction is in max_abs_diff
+        detail: if pass {
+            format!("{mismatches}/{} bytes differ (fraction {fraction:.3e} <= tol {rel_tol:.3e})", a.len())
+        } else {
+            format!("{mismatches}/{} bytes differ (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})", a.len())
         },
     }
 }
@@ -1558,6 +1689,119 @@ mod tests {
         }
     }
 
+    /// The quantize Tier-A shape: the scalar path against itself must be
+    /// BYTE-identical (rel_tol = 0.0). This is the arm a wave-1 idiomatic
+    /// twin plugs into as the second impl when its op sequence matches
+    /// the admitted scalar translation exactly.
+    #[test]
+    fn quantize_scalar_self_byte_exact() {
+        use tempura_kernels::ggml::quantize::quantize_activations_scalar;
+
+        let runner = DualPipelineRunner::new(1e-6);
+        for format in [
+            QuantizeFormat::Q8_0,
+            QuantizeFormat::Q8_1,
+            QuantizeFormat::Q8K,
+        ] {
+            let ty = format.ggml_type();
+            let scalar = |src: &[f32], dst: &mut [u8]| quantize_activations_scalar(src, dst, ty);
+            let bs = format.block_size();
+            let ns = [bs, bs * 4, bs * 16, bs * 64];
+            let report = runner.compare_quantize(
+                "scalar-quantize-self",
+                format,
+                &scalar,
+                &scalar,
+                &ns,
+                0.0,
+            );
+            assert!(report.pass, "{format:?} self: {:?}", report.results);
+            for r in &report.results {
+                assert_eq!(
+                    r.max_abs_diff, 0.0,
+                    "{format:?} self must be byte-identical ({})",
+                    r.detail
+                );
+            }
+        }
+    }
+
+    /// The REAL quantize pair that exists today: the AVX2 fast paths
+    /// (ggml/vec_dot_avx2.rs quantize_row_q8_0_avx2 / quantize_row_q8_k_avx2,
+    /// the shipping arm of `quantize_activations` on x86) vs the scalar
+    /// path.
+    ///
+    /// CLASS: BYTE TIE-BREAK, not byte-exact -- provably, not just measured:
+    /// the scalar path rounds half away from zero (roundf, ggml's ref
+    /// semantics) while cvtps_epi32 rounds half to even, and the q8_k AVX2
+    /// signed-max scan takes the first element within a 1e-10 absolute
+    /// window of amax. Both divergences are PINNED by the kernels tests
+    /// q8_0_avx2_scalar_tie_break_class / q8_k_avx2_scalar_signed_max_window_
+    /// class (constructed counterexamples), which is why the registry's
+    /// byte-exact claim covers only the scalar arm. On seeded random rows the
+    /// measured mismatch fraction is 0 (exact .5 ties and window collisions
+    /// have ~zero probability); the 1e-3 gate here is a regression band two
+    /// orders above the worst plausible measurement, NOT an equivalence
+    /// claim.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn quantize_avx2_vs_scalar_measured_class() {
+        use tempura_kernels::ggml::blocks::{BlockQ8K, BlockQ8_0};
+        use tempura_kernels::ggml::quantize::quantize_activations_scalar;
+        use tempura_kernels::ggml::vec_dot_avx2;
+
+        fn cast_mut<T: Copy>(bytes: &mut [u8], len: usize) -> &mut [T] {
+            assert!(bytes.len() >= len * std::mem::size_of::<T>());
+            unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut T, len) }
+        }
+
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            eprintln!("SKIP: host lacks AVX2+FMA -- avx2-vs-scalar quantize pair cannot run");
+            return;
+        }
+
+        let runner = DualPipelineRunner::new(1e-6);
+        for format in [QuantizeFormat::Q8_0, QuantizeFormat::Q8K] {
+            let ty = format.ggml_type();
+            let scalar = |src: &[f32], dst: &mut [u8]| quantize_activations_scalar(src, dst, ty);
+            // The raw AVX2 fast-path fns (exactly what a wave-1 twin would
+            // displace from the shipping dispatcher).
+            let avx2 = |src: &[f32], dst: &mut [u8]| unsafe {
+                match format {
+                    QuantizeFormat::Q8_0 => vec_dot_avx2::quantize_row_q8_0_avx2(
+                        src,
+                        cast_mut::<BlockQ8_0>(dst, src.len() / 32),
+                    ),
+                    QuantizeFormat::Q8K => vec_dot_avx2::quantize_row_q8_k_avx2(
+                        src,
+                        cast_mut::<BlockQ8K>(dst, src.len() / 256),
+                    ),
+                    QuantizeFormat::Q8_1 => unreachable!("no AVX2 q8_1 variant"),
+                }
+            };
+            let bs = format.block_size();
+            let ns = [bs, bs * 4, bs * 16, bs * 64];
+            let report = runner.compare_quantize(
+                "avx2-fast-path vs scalar-quantize",
+                format,
+                &scalar,
+                &avx2,
+                &ns,
+                1e-3,
+            );
+            for r in &report.results {
+                eprintln!("  {}: {}", r.test_name, r.detail);
+            }
+            assert!(
+                report.pass,
+                "{format:?} avx2 vs scalar (byte tie-break class): {:?}",
+                report.results
+            );
+        }
+    }
+
     #[test]
     fn q6k_cpu_ref_vs_opt() {
         use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
@@ -1605,6 +1849,7 @@ mod tests {
         use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
         use tempura_kernels::rmsnorm::{CpuRMSNorm, CpuRMSNormDet, CpuRMSNormGgml};
         use tempura_kernels::attention::{CpuAttention, CpuAttentionF16, CpuAttentionGgml, CpuFlashAttention};
+        use tempura_kernels::ggml::quantize::{GgmlRefQuantize, ScalarQuantizeRegistry};
         use tempura_kernels::ggml::vec_dot::{GgmlGenericVecDot, ScalarVecDotRegistry};
         use tempura_kernels::VerifiedEquivalent;
 
@@ -1679,6 +1924,20 @@ mod tests {
                 reference: "GgmlGenericVecDot",
                 error_bound: <ScalarVecDotRegistry as VerifiedEquivalent<GgmlGenericVecDot>>::max_relative_error(),
                 proof: <ScalarVecDotRegistry as VerifiedEquivalent<GgmlGenericVecDot>>::proof_name(),
+                tier: "tested",
+            },
+            // The QUANTIZE-path twin of the row above (wave-1 step 1): the
+            // scalar q8 row quantizers are byte-exact vs ggml's own
+            // quantize_row_q8_{0,1,K}_ref on every C-vector (the
+            // *_scalar_byte_exact crossval tests, fail-closed on one byte).
+            // The 0.0 bound cites that byte-exactness evidence; the AVX2
+            // quantize fast paths are a byte tie-break class (pinned by
+            // constructed counterexamples in kernels) and are NOT covered.
+            Row {
+                kernel: "ScalarQuantizeRegistry",
+                reference: "GgmlRefQuantize",
+                error_bound: <ScalarQuantizeRegistry as VerifiedEquivalent<GgmlRefQuantize>>::max_relative_error(),
+                proof: <ScalarQuantizeRegistry as VerifiedEquivalent<GgmlRefQuantize>>::proof_name(),
                 tier: "tested",
             },
         ];

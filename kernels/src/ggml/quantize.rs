@@ -128,26 +128,32 @@ pub fn quantize_row_nvfp4(src: &[f32], dst: &mut [BlockNvfp4]) {
 
 // -- Raw-byte interface -----------------------------------------------------
 
-pub fn quantize_activations(src: &[f32], dst: &mut [u8], ggml_type: super::GgmlType) {
+/// Scalar-only raw-byte quantization (the `quantize_activations` convention
+/// without any SIMD dispatch). This is the crossval-admitted arm: the C
+/// reference vectors (tests-ggml/gen_test_vectors.c) are generated with
+/// ggml's own `quantize_row_q8_{0,1,K}_ref` scalar kernels, so byte-equality
+/// claims are made against THIS path only.
+pub fn quantize_activations_scalar(src: &[f32], dst: &mut [u8], ggml_type: super::GgmlType) {
     use super::GgmlType::*;
     match ggml_type {
         Q8_0 => {
             let nb = src.len() / 32;
             assert_eq!(src.len() % 32, 0);
             assert!(dst.len() >= nb * BLOCK_Q8_0_SIZE);
+            // SAFETY: BlockQ8_0 is #[repr(C)] with no padding (assert_block_size!
+            // pins size_of::<BlockQ8_0>() == BLOCK_Q8_0_SIZE), nb*BLOCK_Q8_0_SIZE is
+            // within dst, and quantize_row_q8_0 initializes every block field.
             let blocks =
                 unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut BlockQ8_0, nb) };
-            #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                unsafe { super::vec_dot_avx2::quantize_row_q8_0_avx2(src, blocks) };
-                return;
-            }
             quantize_row_q8_0(src, blocks);
         }
         Q8_1 => {
             let nb = src.len() / 32;
             assert_eq!(src.len() % 32, 0);
             assert!(dst.len() >= nb * BLOCK_Q8_1_SIZE);
+            // SAFETY: same layout argument as the Q8_0 arm (BLOCK_Q8_1_SIZE is
+            // pinned to size_of::<BlockQ8_1>()), and quantize_row_q8_1 writes
+            // every block field.
             let blocks =
                 unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut BlockQ8_1, nb) };
             quantize_row_q8_1(src, blocks);
@@ -156,17 +162,59 @@ pub fn quantize_activations(src: &[f32], dst: &mut [u8], ggml_type: super::GgmlT
             let nb = src.len() / 256;
             assert_eq!(src.len() % 256, 0);
             assert!(dst.len() >= nb * BLOCK_Q8K_SIZE);
+            // SAFETY: same layout argument as the Q8_0 arm (BLOCK_Q8K_SIZE is
+            // pinned to size_of::<BlockQ8K>()), and quantize_row_q8_k writes
+            // every block field.
             let blocks =
                 unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut BlockQ8K, nb) };
-            #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                unsafe { super::vec_dot_avx2::quantize_row_q8_k_avx2(src, blocks) };
-                return;
-            }
             quantize_row_q8_k(src, blocks);
         }
         _ => unimplemented!("quantize not supported for {}", ggml_type.name()),
     }
+}
+
+pub fn quantize_activations(src: &[f32], dst: &mut [u8], ggml_type: super::GgmlType) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use super::GgmlType::*;
+        // TEMPURA_NO_AVX2_QUANTIZE=1 bisects to the scalar arm -- the path the
+        // byte-exact crossval claims are made for.
+        static NO_AVX2_QUANTIZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if matches!(ggml_type, Q8_0 | Q8K)
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && !*NO_AVX2_QUANTIZE.get_or_init(|| {
+                std::env::var("TEMPURA_NO_AVX2_QUANTIZE")
+                    .map(|v| v != "0")
+                    .unwrap_or(false)
+            })
+        {
+            match ggml_type {
+                Q8_0 => {
+                    let nb = src.len() / 32;
+                    assert_eq!(src.len() % 32, 0);
+                    assert!(dst.len() >= nb * BLOCK_Q8_0_SIZE);
+                    // SAFETY: same layout argument as quantize_activations_scalar;
+                    // the AVX2 kernel writes every block field.
+                    let blocks = unsafe {
+                        std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut BlockQ8_0, nb)
+                    };
+                    unsafe { super::vec_dot_avx2::quantize_row_q8_0_avx2(src, blocks) };
+                }
+                _ => {
+                    let nb = src.len() / 256;
+                    assert_eq!(src.len() % 256, 0);
+                    assert!(dst.len() >= nb * BLOCK_Q8K_SIZE);
+                    let blocks = unsafe {
+                        std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut BlockQ8K, nb)
+                    };
+                    unsafe { super::vec_dot_avx2::quantize_row_q8_k_avx2(src, blocks) };
+                }
+            }
+            return;
+        }
+    }
+    quantize_activations_scalar(src, dst, ggml_type);
 }
 
 pub fn quantized_row_size(k: usize, ggml_type: super::GgmlType) -> usize {
@@ -174,6 +222,73 @@ pub fn quantized_row_size(k: usize, ggml_type: super::GgmlType) -> usize {
     let info_type_size = ggml_type.type_size();
     assert_eq!(k % info_block_size, 0);
     (k / info_block_size) * info_type_size
+}
+
+// -- VerifiedEquivalent: the byte-exact crossval row (the ScalarVecDotRegistry
+// pattern applied to the quantize path). Two classes live here and they are
+// NOT the same claim:
+//   - the SCALAR quantizers are byte-exact against ggml's scalar
+//     `quantize_row_q8_{0,1,K}_ref` kernels on every C-vector (same op
+//     sequence: roundf/nearest_int, identical f32 amax/d/iscale chain, RNE
+//     f16 scale encoding) -- that is the 0.0-class row below;
+//   - the AVX2 fast paths (vec_dot_avx2::quantize_row_q8_{0,k}_avx2, the
+//     shipping arm of quantize_activations on x86) are a TIE-BREAK class:
+//     cvtps rounds half-to-even where the ref rounds half-away-from-zero,
+//     and the Q8_K signed-max scan has a 1e-10 absolute window. Both
+//     divergences are pinned by the q8_0_avx2_scalar_tie_break_class /
+//     q8_k_avx2_scalar_signed_max_window_class tests and measured by the
+//     kernel-verify quantize_avx2_vs_scalar arm; the shipping-path crossval
+//     (ggml_crossval_*_quantize_*) gates them at <= 1 byte.
+
+/// Reference-side marker: ggml's own scalar `quantize_row_q8_{0,1,K}_ref`
+/// kernels (libggml-cpu), executed by tests-ggml/gen_test_vectors.c to
+/// produce the C reference vectors. Not a Rust implementor -- the crossval
+/// vectors carry its outputs.
+pub struct GgmlRefQuantize;
+
+/// The scalar q8 row quantizers behind [`quantize_activations_scalar`],
+/// restricted to the formats with byte-exact C-vector crossval evidence.
+/// Dispatching any other format through this type is outside the admitted
+/// claim and panics (fail-closed).
+pub struct ScalarQuantizeRegistry;
+
+impl ScalarQuantizeRegistry {
+    /// Formats with byte-exact crossval evidence (the
+    /// `ggml_crossval_*_quantize_*_scalar_byte_exact` tests in
+    /// dequantize.rs, fail-closed on any differing byte).
+    pub const COVERED: [super::GgmlType; 3] = [
+        super::GgmlType::Q8_0,
+        super::GgmlType::Q8_1,
+        super::GgmlType::Q8K,
+    ];
+
+    pub fn quantize_row(&self, src: &[f32], dst: &mut [u8], ggml_type: super::GgmlType) {
+        assert!(
+            Self::COVERED.contains(&ggml_type),
+            "ScalarQuantizeRegistry: {ggml_type:?} has no byte-exact crossval evidence \
+             (covered: Q8_0/Q8_1/Q8K)"
+        );
+        quantize_activations_scalar(src, dst, ggml_type)
+    }
+}
+
+impl crate::VerifiedEquivalent<GgmlRefQuantize> for ScalarQuantizeRegistry {
+    /// Byte-exact (measured 0 differing bytes on every C-vector, q8_0/q8_1/
+    /// q8_K) -- the 0.0 bound cites that external byte-exactness evidence,
+    /// NOT a numerical tolerance (the CpuPagedAttention/ScalarVecDotRegistry
+    /// pattern). Scoped to COVERED; the SIMD fast paths are a tie-break
+    /// class and are NOT covered by this claim.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "crossval:ggml_crossval_q4_0_quantize_q8_0_scalar_byte_exact + \
+         crossval:ggml_crossval_q4k_quantize_q8k_scalar_byte_exact + \
+         crossval:ggml_crossval_quantize_q8_1_scalar_byte_exact"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
 }
 
 #[cfg(test)]
@@ -466,6 +581,159 @@ mod tests {
             "scalar {a} vs generic {b}"
         );
     }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q8_0_avx2_scalar_tie_break_class() {
+        use super::super::vec_dot_avx2::quantize_row_q8_0_avx2;
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            eprintln!("SKIP: host lacks AVX2+FMA -- tie-break class cannot be pinned");
+            return;
+        }
+        // Constructed round-half tie: amax = 127.0 -> d = 1.0, id = 1.0, so
+        // x*id = 0.5 exactly. The scalar path rounds half away from zero
+        // (roundf, ggml's ref semantics) -> qs = 1; the AVX2 path rounds via
+        // _mm256_cvtps_epi32 (RNE) -> qs = 0. Both are valid quantizations
+        // (|err| = 0.5 = d/2) -- this PINS the class, it does not find a bug:
+        // the two arms of quantize_activations are provably not byte-equal,
+        // so only the SCALAR arm carries the registry's byte-exact claim.
+        let mut src = [0.0f32; 32];
+        src[0] = 0.5;
+        src[1] = 127.0;
+        let mut scalar = vec![BlockQ8_0 { d: 0, qs: [0; 32] }];
+        let mut avx2 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }];
+        quantize_row_q8_0(&src, &mut scalar);
+        unsafe { quantize_row_q8_0_avx2(&src, &mut avx2) };
+        assert_eq!(scalar[0].qs[0], 1, "scalar roundf(0.5) must round away from zero");
+        assert_eq!(avx2[0].qs[0], 0, "AVX2 cvtps(0.5) must round to even");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q8_k_avx2_scalar_signed_max_window_class() {
+        use super::super::vec_dot_avx2::quantize_row_q8_k_avx2;
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            eprintln!("SKIP: host lacks AVX2+FMA -- signed-max window class cannot be pinned");
+            return;
+        }
+        // The AVX2 signed-max scan takes the FIRST element within 1e-10
+        // (absolute) of amax; the scalar scan takes the strictly-largest |x|.
+        // Two subnormal-range magnitudes inside one 1e-10 window with opposite
+        // signs select different `max` SIGNS -> iscale sign flips -> different
+        // (valid) quantizations. At production activation magnitudes the f32
+        // ulp exceeds the 1e-10 window, so only subnormal-range rows reach it.
+        let mut src = [0.0f32; 256];
+        src[0] = 1.0e-11;
+        src[1] = -2.0e-11;
+        let mk = || BlockQ8K {
+            d: 0.0,
+            qs: [0i8; 256],
+            bsums: [0i16; 16],
+        };
+        let mut scalar = vec![mk()];
+        let mut avx2 = vec![mk()];
+        quantize_row_q8_k(&src, &mut scalar);
+        unsafe { quantize_row_q8_k_avx2(&src, &mut avx2) };
+        // scalar max = -2e-11 -> iscale = +127/2e-11 -> qs[0] = RNE(63.5) = 64
+        assert_eq!(scalar[0].qs[0], 64);
+        // avx2 max = +1e-11 (first within the window) -> iscale negative
+        assert_eq!(avx2[0].qs[0], -127);
+        assert!(
+            scalar[0].qs[0] > 0 && avx2[0].qs[0] < 0,
+            "the iscale sign flip is the pinned class"
+        );
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::super::helpers::f16_to_f32;
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Q8_0 value-range bound: every payload dequantizes within
+        /// half-an-LSB plus the f16 scale-rounding of its source. The
+        /// quantizer targets d = amax/127 with round-half-away
+        /// (|q*d - x| <= d/2 + ulp), but storage encodes d in f16, so the
+        /// dequantization scale d16 can differ from d by up to 2^-11
+        /// relatively (or fall to 0 in the f16-subnormal range) -- the bound
+        /// |d16*q - x| <= |d16 - d|*128 + d*0.51 covers both arms and
+        /// collapses to the honest half-LSB statement when d16 ~ d.
+        #[test]
+        fn prop_q8_0_row_dequant_value_range(src in proptest::collection::vec(-1.0e3f32..1.0e3f32, 32usize)) {
+            let mut amax = 0.0f32;
+            for &v in &src {
+                amax = amax.max(v.abs());
+            }
+            let d = amax / 127.0;
+            let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; src.len() / 32];
+            quantize_row_q8_0(&src, &mut blocks);
+            for blk in &blocks {
+                let d16 = f16_to_f32(blk.d);
+                for j in 0..32 {
+                    let recon = d16 * blk.qs[j] as f32;
+                    let bound = (d16 - d).abs() * 128.0 + d * 0.51 + d * 1e-6;
+                    prop_assert!(
+                        (recon - src[j]).abs() <= bound,
+                        "q8_0: recon={recon} src={} d16={d16} d={d} bound={bound}",
+                        src[j]
+                    );
+                }
+            }
+        }
+
+        /// Q8_K value-range bound: the scale stays in f32 (no f16 step), so
+        /// |d*q - x| = |d|*|q - x*iscale| <= |d|*(0.5 + the product/rounding
+        /// ulps) + |x|*'s iscale-quotient rounding.
+        #[test]
+        fn prop_q8_k_row_dequant_value_range(src in proptest::collection::vec(-1.0e3f32..1.0e3f32, 256usize)) {
+            let mut blocks = vec![
+                BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] };
+                src.len() / 256
+            ];
+            quantize_row_q8_k(&src, &mut blocks);
+            let d = blocks[0].d;
+            for j in 0..256 {
+                let recon = d * blocks[0].qs[j] as f32;
+                let bound = d.abs() * 0.51 + src[j].abs() * 1e-5;
+                prop_assert!(
+                    (recon - src[j]).abs() <= bound,
+                    "q8_k: recon={recon} src={} d={d} bound={bound}",
+                    src[j]
+                );
+            }
+        }
+
+        /// Q8_1 payload carries the same value-range bound as Q8_0 (same
+        /// d/id/roundf chain); the s field's f16 encoding is covered by the
+        /// q8_1_sum_field unit test.
+        #[test]
+        fn prop_q8_1_row_dequant_value_range(src in proptest::collection::vec(-1.0e3f32..1.0e3f32, 32usize)) {
+            let mut amax = 0.0f32;
+            for &v in &src {
+                amax = amax.max(v.abs());
+            }
+            let d = amax / 127.0;
+            let mut blocks = vec![
+                BlockQ8_1 { d: 0, s: 0, qs: [0; 32] };
+                src.len() / 32
+            ];
+            quantize_row_q8_1(&src, &mut blocks);
+            for blk in &blocks {
+                let d16 = f16_to_f32(blk.d);
+                for j in 0..32 {
+                    let recon = d16 * blk.qs[j] as f32;
+                    let bound = (d16 - d).abs() * 128.0 + d * 0.51 + d * 1e-6;
+                    prop_assert!(
+                        (recon - src[j]).abs() <= bound,
+                        "q8_1: recon={recon} src={} d16={d16} d={d} bound={bound}",
+                        src[j]
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -562,6 +830,83 @@ mod kani_proofs {
         // Encoded scales stay in the valid byte range (saturation at 0x7E).
         for s in 0..4 {
             assert!(blocks[0].d[s] <= 0x7E);
+        }
+    }
+
+    // -- Full-row harnesses (wave-1 admission, 2026-12-09f): one per quantize
+    // entry point -- no-panic + in-range outputs + block/index safety, in the
+    // fixed-dims pure-integer/float class. No f16_to_f32 calls (the 65536-entry
+    // LUT with a symbolic index is the documented 12-20 GB SAT wall); the
+    // f32_to_f16 ENCODE side is pure bit manipulation and stays in.
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn q8_0_row_quantize_no_panic() {
+        let src: [f32; 32] = kani::any();
+        for &v in src.iter() {
+            kani::assume(v.is_finite());
+            // Production-plausible fence: activations are bounded and either
+            // zero or far above the subnormal underflow path (see
+            // q8_0_quant_in_range for the float-edge rationale).
+            kani::assume(v == 0.0 || v.abs() >= 1e-6);
+            kani::assume(v.abs() <= 1e4);
+        }
+        let mut blocks = [BlockQ8_0 { d: 0, qs: [0; 32] }];
+        quantize_row_q8_0(&src, &mut blocks);
+        for j in 0..32 {
+            assert!(blocks[0].qs[j] as i32 >= -128 && blocks[0].qs[j] as i32 <= 127);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn q8_1_row_quantize_no_panic() {
+        let src: [f32; 32] = kani::any();
+        for &v in src.iter() {
+            kani::assume(v.is_finite());
+            kani::assume(v == 0.0 || v.abs() >= 1e-6);
+            kani::assume(v.abs() <= 1e4);
+        }
+        let mut blocks = [BlockQ8_1 {
+            d: 0,
+            s: 0,
+            qs: [0; 32],
+        }];
+        quantize_row_q8_1(&src, &mut blocks);
+        for j in 0..32 {
+            assert!(blocks[0].qs[j] as i32 >= -128 && blocks[0].qs[j] as i32 <= 127);
+        }
+    }
+
+    // nearest_int asserts |val| <= 4194303; proving that for a fully
+    // symbolic amax needs the |x| <= |max| correlation through the 256-step
+    // scan (nonlinear float reasoning). Instead the harness ANCHORS the max
+    // element concretely (src[0] = 1.0, |x| <= 1 elsewhere) so iscale =
+    // -127.0 is concrete and the assert reduces to one |fl(-127*x)| <= 127.001
+    // interval bound per element -- the fixed-dims pattern from
+    // dequant_q4_0_no_panic (concrete scale, symbolic payload).
+    #[kani::proof]
+    #[kani::unwind(262)]
+    fn q8_k_row_quantize_no_panic() {
+        let mut src: [f32; 256] = kani::any();
+        src[0] = 1.0;
+        for &v in src[1..].iter() {
+            kani::assume(v.is_finite());
+            kani::assume(v.abs() <= 1.0);
+        }
+        let mut blocks = [BlockQ8K {
+            d: 0.0,
+            qs: [0i8; 256],
+            bsums: [0i16; 16],
+        }];
+        quantize_row_q8_k(&src, &mut blocks);
+        for j in 0..256 {
+            assert!(blocks[0].qs[j] as i32 >= -128 && blocks[0].qs[j] as i32 <= 127);
+        }
+        // The load-bearing i16 cast safety: every group sum of 16 i8 payloads
+        // lands in [-2048, 2032] -- the `as i16` never truncates.
+        for j in 0..16 {
+            assert!(blocks[0].bsums[j] as i32 >= -2048 && blocks[0].bsums[j] as i32 <= 2032);
         }
     }
 }

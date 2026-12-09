@@ -1515,6 +1515,104 @@ mod tests {
         assert!(max_diff <= 1, "Q8_1 quantize mismatch: max_diff={max_diff}");
     }
 
+    // -- Scalar-arm twins (wave-1 admission): the byte-exact evidence for the
+    // ScalarQuantizeRegistry row. The C vectors are generated with ggml's
+    // SCALAR quantize_row_q8_{0,1,K}_ref kernels; the tests above measure the
+    // DISPATCHER (AVX2 on x86) against them at <= 1 byte (the tie-break
+    // class), while these gate the scalar arm at ZERO differing bytes --
+    // fail-closed on any future drift of the admitted translation.
+
+    #[test]
+    fn ggml_crossval_q4_0_quantize_q8_0_scalar_byte_exact() {
+        let Some(src_data) = require_vector_f32("q4_0_src.bin") else {
+            return;
+        };
+        let ggml_q8 = load_test_vector("q4_0_q8_0_activations.bin").unwrap();
+        let k = src_data.len();
+        let nb = k / 32;
+        let mut our_q8 = vec![0u8; nb * 34];
+        super::super::quantize::quantize_activations_scalar(
+            &src_data,
+            &mut our_q8,
+            super::super::GgmlType::Q8_0,
+        );
+        let mut diffs = 0usize;
+        for i in 0..our_q8.len() {
+            if our_q8[i] != ggml_q8[i] {
+                diffs += 1;
+            }
+        }
+        eprintln!(
+            "Q8_0 SCALAR quantize cross-val: {diffs} differing bytes across {} (byte-exact gate)",
+            our_q8.len()
+        );
+        assert_eq!(
+            diffs, 0,
+            "scalar quantize_row_q8_0 must be byte-exact vs ggml quantize_row_q8_0_ref"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_q4k_quantize_q8k_scalar_byte_exact() {
+        let Some(src_data) = require_vector_f32("q4k_src.bin") else {
+            return;
+        };
+        let ggml_q8k = load_test_vector("q4k_q8k_activations.bin").unwrap();
+        let k = src_data.len();
+        let nb = k / 256;
+        let mut our_q8k = vec![0u8; nb * 292];
+        super::super::quantize::quantize_activations_scalar(
+            &src_data,
+            &mut our_q8k,
+            super::super::GgmlType::Q8K,
+        );
+        let mut diffs = 0usize;
+        for i in 0..our_q8k.len() {
+            if our_q8k[i] != ggml_q8k[i] {
+                diffs += 1;
+            }
+        }
+        eprintln!(
+            "Q8_K SCALAR quantize cross-val: {diffs} differing bytes across {} (byte-exact gate)",
+            our_q8k.len()
+        );
+        assert_eq!(
+            diffs, 0,
+            "scalar quantize_row_q8_k must be byte-exact vs ggml quantize_row_q8_K_ref"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_quantize_q8_1_scalar_byte_exact() {
+        let Some(src_data) = require_vector_f32("q8_1_src.bin") else {
+            return;
+        };
+        let ggml_q8 = load_test_vector("q8_1_quantized.bin").unwrap();
+        let k = src_data.len();
+        let nb = k / 32;
+        assert_eq!(ggml_q8.len(), nb * 36);
+        let mut our_q8 = vec![0u8; nb * 36];
+        super::super::quantize::quantize_activations_scalar(
+            &src_data,
+            &mut our_q8,
+            super::super::GgmlType::Q8_1,
+        );
+        let mut diffs = 0usize;
+        for i in 0..our_q8.len() {
+            if our_q8[i] != ggml_q8[i] {
+                diffs += 1;
+            }
+        }
+        eprintln!(
+            "Q8_1 SCALAR quantize cross-val: {diffs} differing bytes across {} (byte-exact gate)",
+            our_q8.len()
+        );
+        assert_eq!(
+            diffs, 0,
+            "scalar quantize_row_q8_1 must be byte-exact vs ggml quantize_row_q8_1_ref"
+        );
+    }
+
     #[test]
     fn dequant_row_dispatch_q4k() {
         let blk = BlockQ4K {
