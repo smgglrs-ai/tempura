@@ -468,7 +468,7 @@ impl UvContext {
     pub fn open(dev_name: &str) -> Result<UvContext, RingError> {
         // udev's by-ibdev symlink names the uverbs node for this HCA
         // (/dev/infiniband/by-ibdev/mlx5_0 -> ../uverbsN).
-        let byname = format!("/dev/infiniband/by-ibdev/{dev_name}");
+        let byname = format!("/dev/infiniband/by-ibdev/uverbs-{dev_name}");
         let path = match std::fs::read_link(&byname) {
             Ok(t) => {
                 let dir = byname.trim_end_matches(&format!("/{dev_name}"));
