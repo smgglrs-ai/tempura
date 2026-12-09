@@ -1273,6 +1273,63 @@ impl CutileKvCache {
         )
     }
 
+    /// The stream every engine-side device op on this cache rides -- the
+    /// async prefix-store enqueues its D2H copies here so pool-page reuse
+    /// later on the same stream cannot overtake them.
+    pub fn snapshot_stream(&self) -> &Arc<Stream> {
+        &self.stream
+    }
+
+    /// Enqueue-only raw snapshot of the live prefix `[0..tokens)`: per
+    /// layer, K then V, D2H-copied AS RAW POOL BITS into `dst` (pinned
+    /// host memory; layout `[2 * n_layers][tokens * kv_dim]` elements of
+    /// the pool dtype, tensor `t` at byte offset `t * tensor_bytes`).
+    /// Returns the per-tensor byte count.  NO synchronize: completion is
+    /// observed by an event the CALLER records on
+    /// [`Self::snapshot_stream`] after this returns.  The copies read
+    /// this run's pages at their CURRENT base -- pool-page reuse is
+    /// stream-ordered behind them, and the caller must keep `dst` alive
+    /// until the event fires.
+    pub fn enqueue_prefix_snapshot(
+        &self,
+        tokens: usize,
+        dst: *mut u8,
+        dst_bytes: usize,
+    ) -> Result<usize, KernelError> {
+        if tokens == 0 || tokens > self.seq_len || tokens > self.gpu_max_seq_len {
+            return Err(KernelError::InvalidConfig(
+                "prefix snapshot: tokens out of range".into(),
+            ));
+        }
+        let elem = self.k_device.elem_size();
+        let tensor_bytes = tokens * self.kv_dim * elem;
+        let total = tensor_bytes * 2 * self.n_layers;
+        if dst_bytes < total {
+            return Err(KernelError::InvalidConfig(format!(
+                "prefix snapshot: dst {dst_bytes} < needed {total}"
+            )));
+        }
+        for layer in 0..self.n_layers {
+            let (k_src, v_src) = self.kv_device_base_ptrs(layer);
+            for (ti, src) in [(2 * layer, k_src), (2 * layer + 1, v_src)] {
+                unsafe {
+                    let rc = cuda_core::sys::cuMemcpyDtoHAsync_v2(
+                        dst.add(ti * tensor_bytes),
+                        src,
+                        tensor_bytes,
+                        self.stream.cu_stream(),
+                    );
+                    if rc != 0 {
+                        return Err(KernelError::InvalidConfig(format!(
+                            "prefix snapshot D2H rc={rc}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(tensor_bytes)
+    }
+
     /// Inputs for the paged prefill attention kernel (p20): zero-copy
     /// rank-2 pool views, the identity block table, and the kv_len device
     /// scalar.  The kv_len VALUE is uploaded via async H2D on this call
@@ -1560,16 +1617,18 @@ impl CutileKvCache {
         Ok(())
     }
 
-    /// Serving prefix-cache reseed: write a cached per-layer f32 KV
-    /// snapshot (`tokens` tokens) into this run's host mirror and upload
-    /// it, making the run's live prefix exactly the cached span (the
-    /// state a full prefill of those tokens would have left behind).
-    /// Returns false -- run untouched, caller falls back to a full
-    /// prefill -- on any shape mismatch or capacity/upload failure.
+    /// Serving prefix-cache reseed: write a cached per-layer KV
+    /// snapshot (`tokens` tokens, in this pool's own dtype -- raw f16/
+    /// e4m3 bits decode to f32 values that the upload cast re-encodes
+    /// to the SAME bits) into this run's host mirror and upload it,
+    /// making the run's live prefix exactly the cached span (the state
+    /// a full prefill of those tokens would have left behind).  Returns
+    /// false -- run untouched, caller falls back to a full prefill --
+    /// on any shape mismatch or capacity/upload failure.
     pub fn reseed_prefix(
         &mut self,
-        k_data: &[std::sync::Arc<Vec<f32>>],
-        v_data: &[std::sync::Arc<Vec<f32>>],
+        k_data: &[std::sync::Arc<crate::kv_cache::KvSnapshot>],
+        v_data: &[std::sync::Arc<crate::kv_cache::KvSnapshot>],
         tokens: usize,
     ) -> bool {
         if tokens == 0 || k_data.len() != self.n_layers || v_data.len() != self.n_layers {
@@ -1582,11 +1641,13 @@ impl CutileKvCache {
         if self.try_ensure_capacity(tokens).is_err() {
             return false;
         }
+        let mut k_scratch = Vec::new();
+        let mut v_scratch = Vec::new();
         for layer in 0..self.n_layers {
             self.append_host(
                 layer,
-                &k_data[layer][..elems],
-                &v_data[layer][..elems],
+                &k_data[layer].read_f32(&mut k_scratch)[..elems],
+                &v_data[layer].read_f32(&mut v_scratch)[..elems],
                 tokens,
             );
         }
@@ -1970,6 +2031,151 @@ mod tests {
 
         cache.reset();
         assert_eq!(cache.seq_len(), 0);
+    }
+
+    /// The async prefix-store machinery's correctness gate, per pool
+    /// dtype: (a) the ENQUEUED raw-bits snapshot equals what the
+    /// blocking sync_host_from_device path produces (converted back
+    /// through the same helpers); (b) a reseed from the raw snapshot
+    /// reproduces the original cache's mirror BIT-EXACTLY (raw bits ->
+    /// f32 -> the upload cast's re-encode is the identity for f16/e4m3,
+    /// trivially so for f32).
+    #[test]
+    fn test_prefix_snapshot_raw_bits_and_reseed_roundtrip() {
+        for dtype in [KvDtype::F32, KvDtype::F16, KvDtype::E4m3] {
+            let config = ModelConfig::tiny_test();
+            let stream = make_stream();
+            let kv_dim = config.num_kv_heads * config.head_dim;
+            let n_layers = config.num_layers;
+            let tokens = 13;
+            let total_pages =
+                CutileKvCache::pages_for_tokens(tokens) + CutileKvCache::GROWTH_HEADROOM_PAGES + 8;
+            let pool = GpuKvPagePool::new_with_dims_dtype(
+                n_layers,
+                kv_dim,
+                total_pages,
+                stream.clone(),
+                dtype,
+            )
+            .unwrap();
+            let pool = std::sync::Arc::new(std::sync::Mutex::new(pool));
+            let mut cache =
+                CutileKvCache::new_pooled(&config, pool.clone(), tokens, stream.clone()).unwrap();
+            let elems = tokens * kv_dim;
+            let src: Vec<f32> = (0..elems * n_layers)
+                .map(|i| ((i * 37) % 211) as f32 * if i % 2 == 0 { 0.01 } else { -0.03 })
+                .collect();
+            for l in 0..n_layers {
+                let s = l * elems;
+                cache.append_host(l, &src[s..s + elems], &src[s..s + elems], tokens);
+            }
+            cache.advance(tokens);
+            cache.upload_host_prefix().unwrap();
+
+            // (a) raw enqueued snapshot == the sync path's mirror.
+            let elem = match dtype {
+                KvDtype::F32 => 4,
+                KvDtype::F16 => 2,
+                KvDtype::E4m3 => 1,
+            };
+            let tensor_bytes = elems * elem;
+            let mut dst = vec![0u8; tensor_bytes * 2 * n_layers];
+            let tb = cache
+                .enqueue_prefix_snapshot(tokens, dst.as_mut_ptr(), dst.len())
+                .unwrap();
+            assert_eq!(tb, tensor_bytes);
+            let event = stream.context().new_event().unwrap();
+            event.record(&stream).unwrap();
+            event.synchronize().unwrap();
+
+            cache.sync_host_from_device(tokens).unwrap();
+            let mut conv = Vec::new();
+            for t in 0..2 * n_layers {
+                let (l, is_v) = (t / 2, t % 2 == 1);
+                let raw = &dst[t * tensor_bytes..(t + 1) * tensor_bytes];
+                let mirror = if is_v {
+                    &cache.v_host[l][..elems]
+                } else {
+                    &cache.k_host[l][..elems]
+                };
+                let snap = match dtype {
+                    KvDtype::F32 => {
+                        let v: Vec<f32> = unsafe {
+                            std::slice::from_raw_parts(raw.as_ptr() as *const f32, elems).to_vec()
+                        };
+                        crate::kv_cache::KvSnapshot::F32(v)
+                    }
+                    KvDtype::F16 => {
+                        let v: Vec<u16> = unsafe {
+                            std::slice::from_raw_parts(raw.as_ptr() as *const u16, elems).to_vec()
+                        };
+                        crate::kv_cache::KvSnapshot::F16(v)
+                    }
+                    KvDtype::E4m3 => {
+                        crate::kv_cache::KvSnapshot::E4m3(raw[..elems].to_vec())
+                    }
+                };
+                let got = snap.read_f32(&mut conv);
+                assert_eq!(got, mirror, "dtype={dtype:?} tensor {t} bits diverge");
+            }
+
+            // (b) reseed a FRESH run from the raw snapshots: the
+            // reseeded cache's device-resident KV must reproduce the
+            // original's mirror bit-for-bit.
+            let mut k_data = Vec::with_capacity(n_layers);
+            let mut v_data = Vec::with_capacity(n_layers);
+            for l in 0..n_layers {
+                let kt = &dst[(2 * l) * tensor_bytes..(2 * l + 1) * tensor_bytes];
+                let vt = &dst[(2 * l + 1) * tensor_bytes..(2 * l + 2) * tensor_bytes];
+                k_data.push(std::sync::Arc::new(match dtype {
+                    KvDtype::F32 => crate::kv_cache::KvSnapshot::F32(unsafe {
+                        std::slice::from_raw_parts(kt.as_ptr() as *const f32, elems).to_vec()
+                    }),
+                    KvDtype::F16 => crate::kv_cache::KvSnapshot::F16(unsafe {
+                        std::slice::from_raw_parts(kt.as_ptr() as *const u16, elems).to_vec()
+                    }),
+                    KvDtype::E4m3 => {
+                        crate::kv_cache::KvSnapshot::E4m3(kt[..elems].to_vec())
+                    }
+                }));
+                v_data.push(std::sync::Arc::new(match dtype {
+                    KvDtype::F32 => crate::kv_cache::KvSnapshot::F32(unsafe {
+                        std::slice::from_raw_parts(vt.as_ptr() as *const f32, elems).to_vec()
+                    }),
+                    KvDtype::F16 => crate::kv_cache::KvSnapshot::F16(unsafe {
+                        std::slice::from_raw_parts(vt.as_ptr() as *const u16, elems).to_vec()
+                    }),
+                    KvDtype::E4m3 => {
+                        crate::kv_cache::KvSnapshot::E4m3(vt[..elems].to_vec())
+                    }
+                }));
+            }
+            let pool2 = GpuKvPagePool::new_with_dims_dtype(
+                n_layers,
+                kv_dim,
+                total_pages,
+                stream.clone(),
+                dtype,
+            )
+            .unwrap();
+            let mut reseeded = CutileKvCache::new_pooled(
+                &config,
+                std::sync::Arc::new(std::sync::Mutex::new(pool2)),
+                tokens,
+                stream.clone(),
+            )
+            .unwrap();
+            assert!(reseeded.reseed_prefix(&k_data, &v_data, tokens));
+            reseeded.sync_host_from_device(tokens).unwrap();
+            for l in 0..n_layers {
+                assert_eq!(
+                    reseeded.k_host[l][..elems],
+                    cache.k_host[l][..elems],
+                    "dtype={dtype:?} layer {l} K reseed not bit-exact"
+                );
+                assert_eq!(reseeded.v_host[l][..elems], cache.v_host[l][..elems]);
+            }
+        }
     }
 
     #[test]
