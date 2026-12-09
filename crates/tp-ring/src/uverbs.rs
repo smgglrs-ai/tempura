@@ -190,24 +190,37 @@ struct ModifyQp {
     reserved: [u8; 2],
 }
 
-// attr-mask bits (ib_uverbs_qp_attr_mask).
+// attr-mask bits: kernel enum ib_qp_attr_mask (include/rdma/ib_verbs.h) —
+// the write handler (uverbs_cmd.c modify_qp) reads cmd.base.attr_mask against
+// EXACTLY these bits (mask & ~IB_QP_ATTR_STANDARD_BITS=GENMASK(20,0) →
+// EOPNOTSUPP, the observed failure when a hallucinated enum sent PORT=1<<24).
+// NOTE these are NOT the userspace IBV_QP_* bits past bit 13 (kernel has
+// ALT_PATH at 14; MIN_RNR_TIMER at 15; SQ_PSN 16; MAX_DEST 17; DEST_QPN 20).
 const QP_STATE: u32 = 1 << 0;
 #[allow(dead_code)]
 const QP_CUR_STATE: u32 = 1 << 1;
+#[allow(dead_code)]
+const QP_EN_SQD_ASYNC_NOTIFY: u32 = 1 << 2;
 const QP_ACCESS_FLAGS: u32 = 1 << 3;
 const QP_PKEY_INDEX: u32 = 1 << 4;
-const QP_AV: u32 = 1 << 6;
-const QP_PATH_MTU: u32 = 1 << 7;
-const QP_DEST_QPN: u32 = 1 << 9;
-const QP_RQ_PSN: u32 = 1 << 10;
-const QP_MAX_DEST_RD_ATOMIC: u32 = 1 << 15;
-const QP_MIN_RNR_TIMER: u32 = 1 << 16;
-const QP_SQ_PSN: u32 = 1 << 17;
-const QP_TIMEOUT: u32 = 1 << 18;
-const QP_RETRY_CNT: u32 = 1 << 19;
-const QP_RNR_RETRY: u32 = 1 << 20;
-const QP_MAX_QP_RD_ATOMIC: u32 = 1 << 21;
-const QP_PORT: u32 = 1 << 24;
+const QP_PORT: u32 = 1 << 5;
+#[allow(dead_code)]
+const QP_QKEY: u32 = 1 << 6;
+const QP_AV: u32 = 1 << 7;
+const QP_PATH_MTU: u32 = 1 << 8;
+const QP_TIMEOUT: u32 = 1 << 9;
+const QP_RETRY_CNT: u32 = 1 << 10;
+const QP_RNR_RETRY: u32 = 1 << 11;
+const QP_RQ_PSN: u32 = 1 << 12;
+const QP_MAX_QP_RD_ATOMIC: u32 = 1 << 13;
+#[allow(dead_code)]
+const QP_ALT_PATH: u32 = 1 << 14;
+const QP_MIN_RNR_TIMER: u32 = 1 << 15;
+const QP_SQ_PSN: u32 = 1 << 16;
+const QP_MAX_DEST_RD_ATOMIC: u32 = 1 << 17;
+#[allow(dead_code)]
+const QP_PATH_MIG_STATE: u32 = 1 << 18; // unused in our transitions
+const QP_DEST_QPN: u32 = 1 << 20;
 
 const QPS_INIT: u8 = 1;
 const QPS_RTR: u8 = 2;
@@ -1315,37 +1328,40 @@ mod tests {
     }
 
     #[test]
-    fn qp_attr_mask_bits_match_kernel_enum() {        // enum ib_uverbs_qp_attr_mask (ib_user_verbs.h) — bit positions are
-        // ABI; the ORed masks used by the state machine must compose from
-        // exactly these bits.
-        assert_eq!(QP_STATE.trailing_zeros(), 0);
-        assert_eq!(QP_ACCESS_FLAGS.trailing_zeros(), 3);
-        assert_eq!(QP_PKEY_INDEX.trailing_zeros(), 4);
-        assert_eq!(QP_AV.trailing_zeros(), 6);
-        assert_eq!(QP_PATH_MTU.trailing_zeros(), 7);
-        assert_eq!(QP_DEST_QPN.trailing_zeros(), 9);
-        assert_eq!(QP_RQ_PSN.trailing_zeros(), 10);
-        assert_eq!(QP_MAX_DEST_RD_ATOMIC.trailing_zeros(), 15);
-        assert_eq!(QP_MIN_RNR_TIMER.trailing_zeros(), 16);
-        assert_eq!(QP_SQ_PSN.trailing_zeros(), 17);
-        assert_eq!(QP_TIMEOUT.trailing_zeros(), 18);
-        assert_eq!(QP_RETRY_CNT.trailing_zeros(), 19);
-        assert_eq!(QP_RNR_RETRY.trailing_zeros(), 20);
-        assert_eq!(QP_MAX_QP_RD_ATOMIC.trailing_zeros(), 21);
-        assert_eq!(QP_PORT.trailing_zeros(), 24);
+    fn qp_attr_mask_bits_match_kernel_enum() {
+        // enum ib_qp_attr_mask (include/rdma/ib_verbs.h) — the write-ABI
+        // modify_qp mask is consumed bit-for-bit by uverbs_cmd.c's handler
+        // (attr & ~IB_QP_ATTR_STANDARD_BITS = GENMASK(20,0) -> EOPNOTSUPP).
+        // Compose the three transition masks and pin the exact wire values.
+        assert_eq!(QP_STATE, 1);
+        assert_eq!(QP_ACCESS_FLAGS, 1 << 3);
+        assert_eq!(QP_PKEY_INDEX, 1 << 4);
+        assert_eq!(QP_PORT, 1 << 5);
+        assert_eq!(QP_AV, 1 << 7);
+        assert_eq!(QP_PATH_MTU, 1 << 8);
+        assert_eq!(QP_TIMEOUT, 1 << 9);
+        assert_eq!(QP_RETRY_CNT, 1 << 10);
+        assert_eq!(QP_RNR_RETRY, 1 << 11);
+        assert_eq!(QP_RQ_PSN, 1 << 12);
+        assert_eq!(QP_MAX_QP_RD_ATOMIC, 1 << 13);
+        assert_eq!(QP_ALT_PATH, 1 << 14);
+        assert_eq!(QP_MIN_RNR_TIMER, 1 << 15);
+        assert_eq!(QP_SQ_PSN, 1 << 16);
+        assert_eq!(QP_MAX_DEST_RD_ATOMIC, 1 << 17);
+        assert_eq!(QP_DEST_QPN, 1 << 20);
         assert_eq!(
             QP_STATE | QP_PKEY_INDEX | QP_PORT | QP_ACCESS_FLAGS,
-            0x0100_0019
+            0x0000_0039
         );
         assert_eq!(
             QP_STATE | QP_AV | QP_PATH_MTU | QP_DEST_QPN | QP_RQ_PSN
                 | QP_MAX_DEST_RD_ATOMIC | QP_MIN_RNR_TIMER,
-            0x0001_86c1
+            0x0012_9181
         );
         assert_eq!(
             QP_STATE | QP_SQ_PSN | QP_TIMEOUT | QP_RETRY_CNT | QP_RNR_RETRY
                 | QP_MAX_QP_RD_ATOMIC,
-            0x003e_0001
+            0x0001_2e01
         );
     }
 
