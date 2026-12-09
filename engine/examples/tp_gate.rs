@@ -183,8 +183,22 @@ fn main() {
         }
     }
 
-    let gguf = GgufLoader::from_file(Path::new(&a.model)).expect("load gguf");
-    let mut config: ModelConfig = gguf.config.clone();
+    // --quant loads via the mmap-typed loader: config + quantized tensor
+    // views, NO f32 dequant (a 32B model's f32 dequant is ~131 GB — the
+    // round-27 OOM on the GB10s). The f32 `gguf` only exists for the
+    // non-quant arms.
+    let gguf = if a.quant {
+        None
+    } else {
+        Some(GgufLoader::from_file(Path::new(&a.model)).expect("load gguf"))
+    };
+    let mut config: ModelConfig = match &gguf {
+        Some(g) => g.config.clone(),
+        None => GgufLoader::from_file_quantized(Path::new(&a.model))
+            .expect("load gguf (quant)")
+            .config
+            .clone(),
+    };
     // TP v1 runs the f32 contiguous KV path; the f16 KV pool's append is
     // x86-only today. Clear the GGUF's flag so ALL arms (ref/rank/mono)
     // share the same storage class — the gate compares arms, and the
@@ -225,7 +239,7 @@ fn main() {
                 (0..a.world)
                     .map(|r| {
                         Box::new(
-                            ShardedWeights::load(&gguf, &config, TpShard::new(r, a.world))
+                            ShardedWeights::load(gguf.as_ref().unwrap(), &config, TpShard::new(r, a.world))
                                 .unwrap(),
                         ) as Box<dyn TpWeights>
                     })
@@ -248,7 +262,7 @@ fn main() {
                         .unwrap(),
                 )
             } else {
-                Box::new(ShardedWeights::load(&gguf, &config, TpShard::new(a.rank, a.world)).unwrap())
+                Box::new(ShardedWeights::load(gguf.as_ref().unwrap(), &config, TpShard::new(a.rank, a.world)).unwrap())
             };
             let lcfg = local_config(&config, &dims, a.world);
             let mut session = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
@@ -257,9 +271,12 @@ fn main() {
             // vocab-parallel gathers need world * max(seq*hidden
             // [embedding gather], vocab [lm_head gather]); the layer
             // allreduces (seq*hidden) and the argmax collective
-            // (2*world) sit below it.
+            // (2*world) sit below it. The lm_head gather is the PADDED
+            // vocab (round 27): world * ceil(vocab/world).
+            let vocab_padded = a.world as usize
+                * (config.vocab_size + a.world as usize - 1) / a.world as usize;
             let max_elems = a.world as usize
-                * (a.tokens.max(1) * config.hidden_size).max(config.vocab_size);
+                * (a.tokens.max(1) * config.hidden_size).max(vocab_padded);
             let cfg = tp_ring::schedule::RingConfig {
                 rank: a.rank,
                 world: a.world,
@@ -380,7 +397,7 @@ fn main() {
                 report_mem("mono-quant");
                 return;
             }
-            model.load_weights(&gguf).expect("load full weights");
+            model.load_weights(gguf.as_ref().unwrap()).expect("load full weights");
             let mut session = InferenceSession::new(&config, TraceLevel::Off, 3);
             let t0 = Instant::now();
             let logits = model.forward(&mut session, &tokens);

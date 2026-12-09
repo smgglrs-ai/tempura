@@ -233,6 +233,199 @@ the 0.4-1.1 s multi-session ITL.)**
   livelock round's territory); (c) ctx 8192 does not fit the 35B — the
   c=4 503 rate is the honest capacity statement at ctx 4096.
 
+**STATUS 2026-12-09 (TENSOR PARALLELISM PHASE — ROUND 27, THE FINALE:
+TP=3 ON THREE PHYSICAL NODES, branch `tp3` off origin/main @ 5ea83b5.
+THE ROUND'S FOUR DELIVERABLES ALL LANDED AND GATED: (1) d33b BROUGHT UP
+(its no-root verbs stacks installed, RDMA map PCI-verified symmetric,
+11.7 GB/s single-put to both peers); (2) the N=3 ring with ONE RANK PER
+GB10 over the verbs fabric — TP-RING-FABRIC3 gate ×3 BIT-EXACT
+(checksum d20a63f0dcb8bb23 identical across ranks and runs); (3) the
+TP=3 ENGINE GATE bit-exact vs the order-faithful reference
+(TP-WIRE3-PIPELINE PASS) with the per-rank weight split measured at
+0.3335x; (4) the three-node SERVING DEMO (TP-SERVE3 PASS). PLUS the
+round-24 queued cross-node TP=2 engine gate: BIT-EXACT on the 32B,
+prefill 1.85x mono. THE ROUND'S TRANSPORT DISCOVERY: UCX multi-device
+ep resolution DOES NOT WORK on the point-to-point triangle — per-peer
+NIXL agents are the mechanism. And an honest MODEL-CHOICE WALL: the
+Qwen3-32B cannot run TP=3 (64/8 heads do not split by 3 — the Megatron
+head-divisibility constraint); the TP=3 engine gate runs SmolLM2-135M
+(9/3 heads, every dimension divisible by 3), with the 32B's TP=2 gate
+carrying the large-model memory-split evidence.)**
+
+- **(0) THE ENVIRONMENT (recorded for everyone): the GB10 fleet went
+  through a ROLLING-REBOOT CYCLE all round** — staggered reboots every
+  ~20-45 min per node (a772, then 9b99, then d33b repeatedly; up-window
+  ~30-45 min, d33b once down ~45 min). Nothing we ran correlates (the
+  first outage began while nodes were idle; looks like fleet
+  maintenance/OS updates). Consequences: the node-sync script gained a
+  retry loop (scripts/tp-ring/sync-tp3.sh), the TP=3 gate runner gained
+  a waits-for-the-fleet retry driver (scripts/tp-ring/tp3-gate-retry.sh,
+  no longer needed but kept), and every number below was measured in
+  up-windows. All gates at the final tip are single clean runs.
+- **(1) d33b BRING-UP (it was off-limits rounds 21-26).** The no-root
+  stacks are BUILT-PREFIX-PORTABLE: `tar | ssh tar` of ~/.local/
+  {ucx123ib,nixl152} from 9b99 to d33b (85 MB, same arch/OS) — no
+  rebuild needed; d33b's verbs stack validated by the round-24 putbw
+  probe (9b99↔d33b single 16 MiB put = 11.70 GB/s, pattern-verified).
+  The RDMA map is PCI-verified SYMMETRIC on all three nodes
+  (mlx5_0..3 = enp1s0f0np0, enp1s0f1np1, enP2p1s0f0np0, enP2p1s0f1np1);
+  the full triangle: 9b99 mlx5_0↔a772, mlx5_1↔d33b; a772 mlx5_0↔d33b,
+  mlx5_1↔9b99; d33b mlx5_0↔9b99, mlx5_1↔a772 (rail 2 on mlx5_2/3).
+  Repo sync via git bundles; fresh `tempura-tp3` clone on each node.
+  All three pairs measured at the ~11.6-11.7 GB/s single-put ceiling.
+- **(2) THE TRANSPORT DISCOVERY (the round's core finding).** At N=3 on
+  the triangle every rank has TWO peers on DIFFERENT mlx5 devices.
+  Three mechanisms tried, in order:
+  - **UCX multi-device NET_DEVICES lists DO NOT RESOLVE PER-EP**: raw
+    `ucx_perftest` 9b99↔d33b with `UCX_NET_DEVICES=mlx5_0:1,mlx5_1:1`
+    on both sides hangs in wireup (BOTH list orders, and unpinned too —
+    the round-24 "Destination is unreachable" trap generalized: UCX
+    picks one device per ep and never falls through to a reachable one
+    on a p2p-only fabric).
+  - **nixl 1.5.2's `device_list` backend param is a NO-OP**: the UCX
+    plugin's engine reads it (nixlUcxEngine → nixlUcxContext →
+    ucp_config_modify NET_DEVICES), but the local md is byte-identical
+    pinned vs unpinned (973 B vs 973 B; the env var gives 399 B) — the
+    new `tp-ring mdsize` diagnostic. (Also: the plugin's ADVERTISED
+    default param is `ucx_devices`, which nothing reads.)
+  - **THE FIX — per-peer NIXL agents**: `NixlWire` creates ONE agent
+    per fabric link when TEMPURA_RING_SUCC_DEV != TEMPURA_RING_PRED_DEV,
+    setenv'ing `UCX_NET_DEVICES=<dev>:1` immediately before each
+    backend creation (each Agent's ucp_init re-reads the env; the
+    ambient var is saved/restored). Buffer ownership per link: data
+    registered on BOTH agents (write source toward succ, allgather
+    target from pred), stage+ack_pool on the link-P agent, ack_word on
+    the link-S agent. THE BOOTSTRAP NOW CARRIES TWO MDS PER RANK (md =
+    link-succ agent, md_p = link-pred agent; equal bytes on
+    single-agent wires) with the cross-link pairing at load time (my
+    link-S agent loads succ's md_p; my link-P agent loads pred's md).
+    Arrivals/ack-status/flush drain BOTH agents (the shared notif map
+    is keyed by agent name). Single-agent wires (loopback, equal pins)
+    are byte-for-byte the old behavior — the full round-22..26 gate
+    battery re-ran green (TP-RING-PIPELINE PASS: loopback N=2/3/4,
+  fabric gate2 ×3, gate3, bench).
+  - The triangle's symmetry makes the pinning TRIVIAL for the ring
+    order 9b99→a772→d33b→9b99: every rank's successor rides its mlx5_0
+    and predecessor its mlx5_1 — the SAME two-device pin on all nodes.
+    (Topology-aware ring construction only becomes real at N>3 or on a
+    heterogeneous fabric — recorded as the design note, not built.)
+- **(3) THE N=3 RING ACROSS THREE NODES** (`scripts/tp-ring/
+  run-fabric3.sh`, coord on the MGMT LAN — the fabric /31s are
+  point-to-point, d33b has no route to 9b99's fabric IP):
+  TP-RING-FABRIC3 gate PASS ×3 (256 KiB collective, bit-exact, checksum
+  d20a63f0dcb8bb23 across ranks and runs). BENCH (seg 65536): 256 KiB
+  ~312-552 µs (0.5-0.8 GB/s app), 1 MiB ~1.4-3.0 ms, **4 MiB ~4.1 ms =
+  1.02 GB/s** vs N=2's 1.21 GB/s at 3.45 ms — per-rank wire volume at
+  N=3 is 2(N-1)/N = 4/3× of N=2's, so the normalized per-volume rate is
+  ~1.36 GB/s (N=3 slightly BETTER — more pipelining across two hops);
+  the honest curve is: the ring stays at the same ~1.0-1.2 GB/s
+  protocol plateau regardless of N, 8-9x under the 11.7 GB/s single-put
+  ceiling (the round-24 attribution stands: the dependency-gated
+  lockstep chain + nixl's per-post ep-flush machinery). Decode-shape
+  (1 KiB) collectives: ~74 µs at N=3 (vs 47 µs N=2) — the notif chain.
+- **(4) THE TP=3 ENGINE GATE — and the model-choice wall.**
+  - **THE WALL (honest)**: Qwen3-32B has 64 q heads / 8 kv heads —
+    NEITHER splits by 3. Unlike the vocab (below), heads CANNOT be
+    trivially padded (the GQA mapping and kv-cache sharding are
+    head-granular; padding q 64→72 + kv 8→9 preserves the ratio 8 but
+    costs ~12% wasted compute/cache and touches every shard slice —
+    designed, NOT built this round; recorded follow-up). The Qwen4-35B
+    (the round's first choice) is qwen4-arch — outside the llama-class
+    sharded path entirely. **The TP=3 model is SmolLM2-135M-Instruct
+    Q8_0** (9 q / 3 kv heads → 3q/1kv per rank, GQA ratio 3; vocab
+    49152 = 3×16384; inter 1536 = 3×512; tied lm_head; llama-class).
+  - **VOCAB PADDING LANDED (a real v1 boundary removed)**: Megatron's
+    vocab-parallel split required `vocab % world == 0`; most vocabs are
+    2^k-ish and NEVER divisible by 3. Now V' = ceil(V/world)*world:
+    every rank holds V'/world rows, the tail rank's overflow rows are
+    pads (quantized: byte-copies of its last real row; f32: zeros)
+    whose logits are NEVER read — greedy_argmax bounds its scan to real
+    rows, final_logits truncates the assembled padded row to V before
+    returning, embed owner math unchanged (real rows are contiguous
+    from each rank's base). Wire sizing covers the padded vocab
+    (tp_gate + server build_cluster). Gated in-process:
+    tp3_padded_vocab_matches_reference_bit_exact (vocab 50 at world 3 —
+    bit-exact + greedy never emits a pad index).
+  - **THE GATE**: `scripts/tp-wire/run3.sh` — TP-WIRE3-PIPELINE PASS:
+    ref (world 3, in-process, fp df530471c914f3c9) == rank0 == rank1 ==
+    rank2 (9b99/a772/d33b over the verbs fabric, per-rank pins),
+    GREEDY ok=1 on every rank (the argmax collective == first-max),
+    greedy decodes clean. **MEMORY SPLIT: per-rank weights 113,239,296
+    bytes vs mono 339,436,800 = 0.3335x** (the ceil-pad makes it
+    marginally over a third; measured on a 135M model — the model
+    choice is head-divisibility-bound, see the wall above).
+  - PERF (honest, 128-token prefills): TP=3 145 tok/s vs mono 128
+    tok/s = 1.13x (the 135M is far below the compute floor where TP
+    pays — the ring's 60 collectives per step dominate; decode
+    ~0.26 s/step ring-bound at this size). The TP=2-on-32B numbers
+    below are the meaningful perf story.
+- **(5) TP=2 CROSS-NODE OVER THE VERBS FABRIC (round-24's queued item
+  (5b) — the engine-level cross-node gate did not exist).**
+  `scripts/tp-wire/run-xnode.sh` on Qwen3-32B-Q4_K_M: TP-WIRE-XNODE
+  PASS — rank0 (9b99) + rank1 (a772), BIT-EXACT vs the order-faithful
+  reference (fp c9875dccd4c97b7e on ref and both ranks), greedy argmax
+  == mono (295). **Prefill 128 tokens: TP=2 median 176.8-180.7 s vs
+  mono 329.7 s = 1.85x; decode ~1.02 s/step; per-rank weights 10.45
+  GiB** (VmHWM 52 GB incl. the mmap'd file). The 19 GB model shipped
+  to all three nodes over the fabric (19 s for 19 GB ≈ 1 GB/s scp).
+- **(6) THE SERVING DEMO** (`scripts/tp-serve/run-triple.sh`):
+  TP-SERVE3 PASS — `tempura serve --tp-world 3` with rank 0's HTTP on
+  9b99 and workers on a772+d33b (mgmt-LAN coord/ctrl; per-rank agent
+  pins). Greedy completions DETERMINISTIC across repeated requests
+  (the hard arm), chat served end-to-end. MONO TEXT PARITY IS NOT A
+  HARD ARM ON THIS MODEL, honestly: SmolLM2-135M's near-tie logits
+  diverge past the first greedy token under the recorded order class
+  (mono's single-matmul sums vs the ring's per-rank partials — the
+  same class round 26 recorded for the sampled arm; the round-26
+  greedy-identity gate ran Qwen3-0.6B, whose heads cannot split by 3).
+  The bit-exactness claim rests on the engine gate (TP=3 vs the
+  order-faithful reference), which is the stronger proof anyway.
+- **(7) TWO LOADER/ENGINE FIXES the 32B forced** (both unit-gated):
+  (a) ShardedQuantWeights::load now finds Q4K/Q6K tensors — they ride
+  the loader's own get_q4k/get_q6k mmap maps, NOT get_typed (the
+  round-25 quant gate's Q8_0 file IS mmap_typed, so the blind spot
+  never fired; the 32B Q4_K_M's shards were "missing tensor q_proj");
+  (b) tp_gate --quant loads via the mmap-typed loader — the example's
+  unconditional GgufLoader::from_file f32-dequants the WHOLE model
+  (131 GB at 32B; the ref arm OOM'd at 59.7 GB on a 122 GB box).
+- **(8) DUAL-RAIL (optional item — measured-first verdict: NOT BUILT,
+  recorded).** The second 200G link per pair (mlx5_2/3) is idle. The
+  ceiling math: 2× per-pair → ~23 GB/s aggregate, but the ring's
+  plateau is protocol-bound (1.0-1.2 GB/s, 8-9x under the SINGLE-rail
+  put ceiling) — dual-rail buys nothing until the lockstep-chain +
+  ep-flush residual is closed (the round-24 queued bidi discriminator
+  still hasn't run). Follow-up: striping per-pair traffic across both
+  links (two wires or UCX multi-rail) AFTER the protocol residual.
+- **(9) GATES at the final tip** (fishtank x86 + GB10 aarch64; code tip
+  71551ec4 — the two later commits are docs/script-only): workspace
+  test --exclude tempura-bench-gpu ALL GREEN (**1566/0**); tp-ring unit
+  + loopback NIXL N=2/3/4 PASS (fishtank) and TP-RING-PIPELINE PASS
+  (GB10: loopback + fabric gate2 ×3 + gate3 + bench); **TP-RING-FABRIC3
+  ×3 PASS** (three-node ring); **TP-WIRE-XNODE PASS** (32B TP=2
+  cross-node); **TP-WIRE3-PIPELINE PASS** (SmolLM2 TP=3 three-node);
+  **TP-SERVE3 PASS**; tp-server-equivalence PASS (Qwen3-0.6B — greedy/
+  concurrency/streaming/chat all text-identical, the sampled arm's
+  recorded Rome/Cairo class); **pd-quality BOTH ANCHORS EXACT** — gemma
+  nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 16-chunk nll
+  13156.103714 bits 40c9b20d467fc76c, all 5 arms bit-exact vs mono,
+  0 NaN (the standing recorded values, zero regression). Engine tp::
+  suite 10/10 on the GB10 (the new padded-vocab gate included). Kani:
+  none added (the round's code is transport plumbing + sharding
+  arithmetic gated by the exhaustive unit + fabric batteries; the
+  padding's schedule math is pure integer, a fixed-dims harness under
+  the cap is the recorded follow-up).
+- **(10) BRANCH STATE + QUEUED.** origin/tp3, every step committed -s.
+  NOTE: origin/main advanced mid-round (the qwen4oom landing) — the
+  merge to main is the orchestrator's call. QUEUED (explicit): the
+  bidi putbw discriminator + dual-rail striping (post-protocol-residual),
+  HEAD PADDING for TP=3 on 8-kv models (q 64→72/kv 8→9, ratio 8
+  preserved — unlocks the 32B at world 3), batch-scheduler/prefix-cache
+  TP (v1 is single-session-per-step), MoE/qwen4 sharding, f16-KV in the
+  sharded path, and the >122 GB model as the procurement-gated final
+  proof (the memory split is now demonstrated at 0.3335x — what's
+  missing is a model that NEEDS it).
+
+
 **STATUS 2026-12-09 (TENSOR PARALLELISM PHASE — ROUND 26: MULTI-RANK
 SERVING, branch `tp-serve` off origin/main @ 4445604. THE SERVER NOW
 RUNS THE SHARDED FORWARD: `tempura serve --tp-world 2 --tp-rank R`
