@@ -195,8 +195,10 @@ fn pair_server(dev: &str, tcp_port: u16) {
     }
     let mut qp = UvQp::create(&ctx, &cq, 16, 64).expect("qp"); // mirror the loopback probe: RQ present (RQ-less responders are the suspected silent-drop)
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
-    // arm one RWQE with a real lkey
-    qp.post_recv(mem_ptr as u64, lkey).expect("post_recv");
+    // arm the full RQ window with real lkeys
+    for _ in 0..64 {
+        qp.post_recv(mem_ptr as u64, lkey).expect("post_recv");
+    }
 
     let listener = std::net::TcpListener::bind(("0.0.0.0", tcp_port)).expect("bind");
     eprintln!("pair-server {dev}: listening on {tcp_port} (qpn {} rkey {rkey:#x})", qp.qpn);
@@ -208,7 +210,8 @@ fn pair_server(dev: &str, tcp_port: u16) {
     qp.to_rts(&ctx).expect("RTS");
     eprintln!("pair-server: RTR/RTS done, accepting writes");
 
-    // busy-wait the end marker at the tail of the buffer, probing progress
+    // busy-wait the end marker at the tail of the buffer; replenish RWQEs as
+    // the imm-writes consume them (WRITE_WITH_IMM carries the piggyback tag)
     let tail = unsafe { (mem_ptr.add(SERVER_BUF - 8)) as *const u64 };
     let t0 = std::time::Instant::now();
     let probe = |high: usize| -> usize {
@@ -255,6 +258,16 @@ fn pair_server(dev: &str, tcp_port: u16) {
                 probe(SERVER_BUF / 4096) / (1024 * 1024),
                 t0.elapsed()
             );
+        }
+        // refill the RQ: each consumed RWQE -> one RecvRdmaImm CQE on cq
+        while let Some(wc) = cq.poll().expect("server poll") {
+            match wc {
+                UvWc::RecvRdmaImm(_) => {
+                    qp.post_recv(mem_ptr as u64, lkey).expect("repost recv");
+                }
+                UvWc::Send(_) => {}
+                UvWc::Err(o, sy) => panic!("server wc err {o} {sy:#x}"),
+            }
         }
         if t0.elapsed() > std::time::Duration::from_secs(300) {
             panic!("server: marker timeout");
@@ -318,7 +331,7 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
     let t0 = std::time::Instant::now();
     let mut outstanding = 0usize;
     let mut posted = 0u64;
-    let window = 128usize;
+    let window = 64usize; // responder RQ arm 64 (imm-writes consume RWQEs)
     while posted < nmsgs {
         while outstanding < window && posted < nmsgs {
             let is_last = posted + 1 == nmsgs;
@@ -330,7 +343,7 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
             }
             qp.post_write(
                 &mut cq,
-                None,
+                Some((posted & 0xffff_ffff) as u32),
                 mem_ptr as u64,
                 lkey,
                 payload as u32,
