@@ -683,6 +683,11 @@ pub trait VerifiedDeltaNetState {
 //   - A Kani harness proving the integer sub-computation is order-invariant
 //   - A Verus lemma bounding the accumulated rounding error
 //   - A DualPipeline runtime comparison at the declared tolerance
+//   - A C-vector cross-validation against ggml/llama.cpp itself
+//     (tests-ggml/, run_crossval.sh) -- cite as "crossval:<test_name>".
+//     Only supports max_relative_error() = 0.0 when the crossval gate is
+//     bit-exact (the oracle shares the impl's op order); a tolerance-based
+//     crossval cites its measured bound instead.
 //
 // Adding a new MatMulQ implementor without this impl will be caught by the
 // registry test in kernel-verify.

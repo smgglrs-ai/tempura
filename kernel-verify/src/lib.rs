@@ -258,6 +258,91 @@ impl DualPipelineRunner {
             },
         }
     }
+
+    /// Compare two vec_dot implementations at the (format, n) level.
+    ///
+    /// Both implementations are supplied as raw-byte closures in the scalar
+    /// registry's convention -- `f(n, weight_bytes, activation_bytes) -> f32`
+    /// -- so the scalar dispatcher (`ggml::vec_dot::vec_dot`), the SIMD fast
+    /// paths (`ggml::vec_dot_avx2`), and a future idiomatic twin all plug in
+    /// as either side with the same shape. Seeded random quantized weights and
+    /// activations are generated per (format, n) and run through both impls;
+    /// the pair is graded like the trait-level arms (max_abs_diff / l2 /
+    /// relative-to-max-reference).
+    ///
+    /// Tolerance classes (the design-decision-#7 divergent-optimized
+    /// discipline -- pick per PAIR, not per format):
+    ///   - bit-exact twin (identical op order): `rel_tol = 0.0` is meaningful
+    ///     here -- the grade compares the raw f32 outputs, so a same-order
+    ///     twin must produce identical bits;
+    ///   - SIMD fast path vs scalar registry: a REASSOCIATION class -- the
+    ///     integer sub-computation (i32 madd) is identical but the f32
+    ///     accumulation order differs (SIMD lane accumulators + FMA vs the
+    ///     sequential per-block sumf). Use a tolerance above the measured
+    ///     ulp-growth band (rel <= ~3e-7 at 16-64 blocks), e.g. 1e-4, and
+    ///     document the class in the calling test.
+    pub fn compare_vec_dot(
+        &self,
+        name: &str,
+        format: VecDotFormat,
+        ref_dot: &dyn Fn(usize, &[u8], &[u8]) -> f32,
+        opt_dot: &dyn Fn(usize, &[u8], &[u8]) -> f32,
+        ns: &[usize],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for &n in ns {
+            results.push(compare_vec_dot_single(
+                format, ref_dot, opt_dot, n, rel_tol,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+}
+
+/// Quantized vec_dot format identifier for `compare_vec_dot`: the
+/// (weight-block, activation-block) pair at ggml's own granularity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecDotFormat {
+    /// Q4_0 weights x Q8_0 activations (QK = 32)
+    Q4_0Q8_0,
+    /// Q8_0 weights x Q8_0 activations (QK = 32)
+    Q8_0Q8_0,
+    /// Q4_K weights x Q8_K activations (QK_K = 256)
+    Q4KQ8K,
+    /// Q6_K weights x Q8_K activations (QK_K = 256)
+    Q6KQ8K,
+}
+
+impl VecDotFormat {
+    /// Elements per weight block -- `n` must be a multiple of this.
+    pub fn block_size(&self) -> usize {
+        match self {
+            VecDotFormat::Q4_0Q8_0 | VecDotFormat::Q8_0Q8_0 => 32,
+            VecDotFormat::Q4KQ8K | VecDotFormat::Q6KQ8K => 256,
+        }
+    }
+
+    /// The scalar registry's `GgmlType` tag for this format.
+    pub fn ggml_type(&self) -> tempura_kernels::ggml::GgmlType {
+        use tempura_kernels::ggml::GgmlType;
+        match self {
+            VecDotFormat::Q4_0Q8_0 => GgmlType::Q4_0,
+            VecDotFormat::Q8_0Q8_0 => GgmlType::Q8_0,
+            VecDotFormat::Q4KQ8K => GgmlType::Q4K,
+            VecDotFormat::Q6KQ8K => GgmlType::Q6K,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -515,6 +600,145 @@ fn make_i2s_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
     let scale_bits = 0.01f32.to_ne_bytes();
     out[packed_bytes..packed_bytes + 4].copy_from_slice(&scale_bits);
     out
+}
+
+// -- vec_dot-granularity data generation --------------------------------------
+//
+// Structurally valid quantized weight bytes + real-quantizer activation bytes
+// for compare_vec_dot. Weights use seeded random block payloads (any bit
+// pattern inside the block is decodable); scales are masked to their valid
+// ranges; activations go through the production scalar quantizers
+// (quantize_row_q8_0 / quantize_row_q8_k) so the values are the class real
+// inference produces.
+
+fn blocks_to_bytes<T: Copy>(blocks: &[T]) -> Vec<u8> {
+    let bytes = blocks.len() * std::mem::size_of::<T>();
+    unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, bytes).to_vec() }
+}
+
+fn make_vec_dot_weights(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
+    use tempura_kernels::ggml::blocks::{BlockQ4_0, BlockQ4K, BlockQ6K, BlockQ8_0};
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let f16_scale = |rng: &mut rand::rngs::StdRng| {
+        half::f16::from_f32(0.01 + rng.random::<f32>() * 0.5).to_bits()
+    };
+    match format {
+        VecDotFormat::Q4_0Q8_0 => {
+            let blocks: Vec<BlockQ4_0> = (0..n / 32)
+                .map(|_| BlockQ4_0 {
+                    d: f16_scale(&mut rng),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        // Q8_0 weights: quantize a second random f32 row (realistic values,
+        // same class the C crossval generates on the activation side).
+        VecDotFormat::Q8_0Q8_0 => {
+            let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+            let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n / 32];
+            tempura_kernels::ggml::quantize::quantize_row_q8_0(&src, &mut blocks);
+            blocks_to_bytes(&blocks)
+        }
+        VecDotFormat::Q4KQ8K => {
+            let blocks: Vec<BlockQ4K> = (0..n / 256)
+                .map(|_| BlockQ4K {
+                    d: f16_scale(&mut rng),
+                    dmin: f16_scale(&mut rng),
+                    scales: std::array::from_fn(|_| rng.random::<u8>() & 0x3F),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        VecDotFormat::Q6KQ8K => {
+            let blocks: Vec<BlockQ6K> = (0..n / 256)
+                .map(|_| BlockQ6K {
+                    ql: std::array::from_fn(|_| rng.random::<u8>()),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
+                    scales: std::array::from_fn(|_| rng.random::<i8>()),
+                    d: f16_scale(&mut rng),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+    }
+}
+
+fn make_vec_dot_activations(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
+    use tempura_kernels::ggml::blocks::{BlockQ8K, BlockQ8_0};
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+    match format {
+        VecDotFormat::Q4_0Q8_0 | VecDotFormat::Q8_0Q8_0 => {
+            let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n / 32];
+            tempura_kernels::ggml::quantize::quantize_row_q8_0(&src, &mut blocks);
+            blocks_to_bytes(&blocks)
+        }
+        VecDotFormat::Q4KQ8K | VecDotFormat::Q6KQ8K => {
+            let mut blocks = vec![
+                BlockQ8K {
+                    d: 0.0,
+                    qs: [0i8; 256],
+                    bsums: [0i16; 16],
+                };
+                n / 256
+            ];
+            tempura_kernels::ggml::quantize::quantize_row_q8_k(&src, &mut blocks);
+            blocks_to_bytes(&blocks)
+        }
+    }
+}
+
+fn compare_vec_dot_single(
+    format: VecDotFormat,
+    ref_dot: &dyn Fn(usize, &[u8], &[u8]) -> f32,
+    opt_dot: &dyn Fn(usize, &[u8], &[u8]) -> f32,
+    n: usize,
+    rel_tol: f32,
+) -> KernelTestResult {
+    let test_name = format!("vec_dot {:?} n={}", format, n);
+    let bs = format.block_size();
+    if n % bs != 0 || n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!("n={n} not a positive multiple of block size {bs}"),
+        };
+    }
+
+    // Distinct seeds per side so a pathological case (both impls reading the
+    // same buffer, aliasing bugs) cannot pass by construction.
+    let weights = make_vec_dot_weights(format, n, 0xC0FFEE);
+    let activations = make_vec_dot_activations(format, n, 0xBADF00D);
+
+    let out_ref = ref_dot(n, &weights, &activations);
+    let out_opt = opt_dot(n, &weights, &activations);
+
+    let mad = (out_ref - out_opt).abs();
+    let l2 = mad; // single output element: l2 == abs diff
+    let rel_err = if out_ref.abs() > 1e-6 {
+        mad / out_ref.abs()
+    } else {
+        mad
+    };
+
+    let pass = rel_err <= rel_tol;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: mad,
+        l2_distance: l2,
+        detail: if pass {
+            format!("rel_err={rel_err:.3e} within tol={rel_tol:.3e}")
+        } else {
+            format!(
+                "rel_err={rel_err:.3e} exceeds tol={rel_tol:.3e} (ref={out_ref:.6}, opt={out_opt:.6})"
+            )
+        },
+    }
 }
 
 fn compare_q6k_single(
@@ -1118,6 +1342,222 @@ mod tests {
         assert!(report.pass, "i2s ref vs opt: {:?}", report.results);
     }
 
+    /// Bit-exact grading path: the scalar registry against itself must be
+    /// bit-identical (rel_tol = 0.0). This is the shape a future idiomatic
+    /// twin plugs into as the second impl when its op order matches the
+    /// scalar registry exactly.
+    #[test]
+    fn vec_dot_scalar_self_bit_exact() {
+        use tempura_kernels::ggml::vec_dot as scalar_registry;
+
+        let runner = DualPipelineRunner::new(1e-6);
+        for format in [
+            VecDotFormat::Q4_0Q8_0,
+            VecDotFormat::Q8_0Q8_0,
+            VecDotFormat::Q4KQ8K,
+            VecDotFormat::Q6KQ8K,
+        ] {
+            let ty = format.ggml_type();
+            let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                let mut r = 0.0f32;
+                scalar_registry::vec_dot(n, &mut r, w, a, ty);
+                r
+            };
+            let bs = format.block_size();
+            let ns = [bs, bs * 4, bs * 16, bs * 64];
+            let report = runner.compare_vec_dot(
+                "scalar-registry-self",
+                format,
+                &scalar,
+                &scalar,
+                &ns,
+                0.0,
+            );
+            assert!(report.pass, "{format:?} self: {:?}", report.results);
+            for r in &report.results {
+                assert_eq!(r.max_abs_diff, 0.0, "{format:?} self must be bit-identical");
+            }
+        }
+    }
+
+    /// The REAL pair that exists today: the AVX2 fast paths
+    /// (ggml/vec_dot_avx2.rs) vs the scalar registry (ggml/vec_dot.rs).
+    ///
+    /// CLASS: REASSOCIATION, not bit-exact. The integer sub-computation
+    /// (i32 madd over the quantized payloads) is identical on both sides;
+    /// the difference is the f32 accumulation order -- the AVX2 paths
+    /// accumulate per-block products into 8 f32 lanes with FMA and
+    /// horizontal-sum once at the end, the scalar registry accumulates
+    /// sequentially into one sumf. Measured band: rel <= 3.1e-7 across all
+    /// four formats at 1-64 blocks. The tolerance (1e-4 rel) is two-plus
+    /// orders above that band, NOT a semantic tolerance. A wave-1 idiomatic
+    /// twin claiming bit-exactness would pin this same arm at rel_tol = 0.0.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vec_dot_avx2_fast_paths_vs_scalar_registry() {
+        use tempura_kernels::ggml::blocks::{BlockQ4K, BlockQ4_0, BlockQ6K, BlockQ8K, BlockQ8_0};
+        use tempura_kernels::ggml::vec_dot as scalar_registry;
+        use tempura_kernels::ggml::vec_dot_avx2;
+
+        fn cast<T: Copy>(bytes: &[u8], len: usize) -> &[T] {
+            assert!(bytes.len() >= len * std::mem::size_of::<T>());
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, len) }
+        }
+
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            eprintln!("SKIP: host lacks AVX2+FMA -- avx2-vs-scalar pair cannot run");
+            return;
+        }
+
+        let runner = DualPipelineRunner::new(1e-6);
+        for format in [
+            VecDotFormat::Q4_0Q8_0,
+            VecDotFormat::Q8_0Q8_0,
+            VecDotFormat::Q4KQ8K,
+            VecDotFormat::Q6KQ8K,
+        ] {
+            let ty = format.ggml_type();
+            let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                let mut r = 0.0f32;
+                scalar_registry::vec_dot(n, &mut r, w, a, ty);
+                r
+            };
+            // The raw AVX2 fast-path fns (not the dispatch wrappers) -- the
+            // exact kernels a wave-1 idiomatic twin would displace.
+            let avx2 = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                unsafe {
+                    match format {
+                        VecDotFormat::Q4_0Q8_0 => vec_dot_avx2::vec_dot_q4_0_q8_0_avx2(
+                            n,
+                            cast::<BlockQ4_0>(w, n / 32),
+                            cast::<BlockQ8_0>(a, n / 32),
+                        ),
+                        VecDotFormat::Q8_0Q8_0 => vec_dot_avx2::vec_dot_q8_0_q8_0_avx2(
+                            n,
+                            cast::<BlockQ8_0>(w, n / 32),
+                            cast::<BlockQ8_0>(a, n / 32),
+                        ),
+                        VecDotFormat::Q4KQ8K => vec_dot_avx2::vec_dot_q4_k_q8_k_avx2(
+                            n,
+                            cast::<BlockQ4K>(w, n / 256),
+                            cast::<BlockQ8K>(a, n / 256),
+                        ),
+                        VecDotFormat::Q6KQ8K => vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(
+                            n,
+                            cast::<BlockQ6K>(w, n / 256),
+                            cast::<BlockQ8K>(a, n / 256),
+                        ),
+                    }
+                }
+            };
+            let bs = format.block_size();
+            let ns = [bs, bs * 4, bs * 16, bs * 64];
+            let report = runner.compare_vec_dot(
+                "avx2-fast-path vs scalar-registry",
+                format,
+                &scalar,
+                &avx2,
+                &ns,
+                1e-4,
+            );
+            for r in &report.results {
+                eprintln!("  {}: {}", r.test_name, r.detail);
+            }
+            assert!(
+                report.pass,
+                "{format:?} avx2 vs scalar (reassociation class): {:?}",
+                report.results
+            );
+        }
+    }
+
+    /// The production dispatch fns (vec_dot_{q4_0_q8_0,q8_0_q8_0,q4_k_q8_k,
+    /// q6_k_q8_k}_dispatch) vs the scalar registry. The dispatch arm is
+    /// compile-time selected (avx512 > vnni > avx2 > scalar by
+    /// target_feature); the cfg! check guarantees at least the AVX2 arm is
+    /// compiled in, so this comparison is never vacuously scalar-vs-scalar.
+    /// Same reassociation class and tolerance as the raw-fn arm above.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vec_dot_dispatch_vs_scalar_registry() {
+        use tempura_kernels::ggml::blocks::{
+            BlockQ4K, BlockQ4_0, BlockQ6K, BlockQ8K, BlockQ8_0,
+        };
+        use tempura_kernels::ggml::vec_dot as scalar_registry;
+        use tempura_kernels::ggml::vec_dot_avx2;
+
+        fn cast<T: Copy>(bytes: &[u8], len: usize) -> &[T] {
+            assert!(bytes.len() >= len * std::mem::size_of::<T>());
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, len) }
+        }
+
+        if !cfg!(all(target_feature = "avx2", target_feature = "fma")) {
+            eprintln!(
+                "SKIP: built without AVX2+FMA codegen -- dispatch would fall back to scalar"
+            );
+            return;
+        }
+
+        let runner = DualPipelineRunner::new(1e-6);
+        for format in [
+            VecDotFormat::Q4_0Q8_0,
+            VecDotFormat::Q8_0Q8_0,
+            VecDotFormat::Q4KQ8K,
+            VecDotFormat::Q6KQ8K,
+        ] {
+            let ty = format.ggml_type();
+            let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                let mut r = 0.0f32;
+                scalar_registry::vec_dot(n, &mut r, w, a, ty);
+                r
+            };
+            let dispatch = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                match format {
+                    VecDotFormat::Q4_0Q8_0 => vec_dot_avx2::vec_dot_q4_0_q8_0_dispatch(
+                        n,
+                        cast::<BlockQ4_0>(w, n / 32),
+                        cast::<BlockQ8_0>(a, n / 32),
+                    ),
+                    VecDotFormat::Q8_0Q8_0 => vec_dot_avx2::vec_dot_q8_0_q8_0_dispatch(
+                        n,
+                        cast::<BlockQ8_0>(w, n / 32),
+                        cast::<BlockQ8_0>(a, n / 32),
+                    ),
+                    VecDotFormat::Q4KQ8K => vec_dot_avx2::vec_dot_q4_k_q8_k_dispatch(
+                        n,
+                        cast::<BlockQ4K>(w, n / 256),
+                        cast::<BlockQ8K>(a, n / 256),
+                    ),
+                    VecDotFormat::Q6KQ8K => vec_dot_avx2::vec_dot_q6_k_q8_k_dispatch(
+                        n,
+                        cast::<BlockQ6K>(w, n / 256),
+                        cast::<BlockQ8K>(a, n / 256),
+                    ),
+                }
+            };
+            let bs = format.block_size();
+            let ns = [bs, bs * 4, bs * 16, bs * 64];
+            let report = runner.compare_vec_dot(
+                "dispatch vs scalar-registry",
+                format,
+                &scalar,
+                &dispatch,
+                &ns,
+                1e-4,
+            );
+            for r in &report.results {
+                eprintln!("  {}: {}", r.test_name, r.detail);
+            }
+            assert!(
+                report.pass,
+                "{format:?} dispatch vs scalar (reassociation class): {:?}",
+                report.results
+            );
+        }
+    }
+
     #[test]
     fn q6k_cpu_ref_vs_opt() {
         use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
@@ -1165,6 +1605,7 @@ mod tests {
         use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
         use tempura_kernels::rmsnorm::{CpuRMSNorm, CpuRMSNormDet, CpuRMSNormGgml};
         use tempura_kernels::attention::{CpuAttention, CpuAttentionF16, CpuAttentionGgml, CpuFlashAttention};
+        use tempura_kernels::ggml::vec_dot::{GgmlGenericVecDot, ScalarVecDotRegistry};
         use tempura_kernels::VerifiedEquivalent;
 
         struct Row {
@@ -1224,6 +1665,21 @@ mod tests {
                 error_bound: <tempura_kernels::attention::CpuPagedAttention as VerifiedEquivalent<CpuAttention>>::max_relative_error(),
                 proof: <tempura_kernels::attention::CpuPagedAttention as VerifiedEquivalent<CpuAttention>>::proof_name(),
                 tier: "proven",
+            },
+            // The first QUANTIZED bit-exact row (the CpuPagedAttention 0.0
+            // pattern applied to a quantized kernel): the scalar registry
+            // vec_dot is measured ulps=0 vs ggml's own scalar generic
+            // kernels on every C-vector for the seven covered formats
+            // (single-block + multi-block). The 0.0 bound cites that
+            // crossval evidence for the deterministic arithmetic, not a
+            // numerical tolerance; the claim is scoped to COVERED and does
+            // NOT extend to the SIMD fast paths (reassociation class).
+            Row {
+                kernel: "ScalarVecDotRegistry",
+                reference: "GgmlGenericVecDot",
+                error_bound: <ScalarVecDotRegistry as VerifiedEquivalent<GgmlGenericVecDot>>::max_relative_error(),
+                proof: <ScalarVecDotRegistry as VerifiedEquivalent<GgmlGenericVecDot>>::proof_name(),
+                tier: "tested",
             },
         ];
 

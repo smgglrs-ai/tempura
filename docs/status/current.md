@@ -1,3 +1,75 @@
+**STATUS 2026-12-09d (branch `ggml-displace`, Phase 0b — VERIFICATION
+INFRASTRUCTURE LANDED: the three deliverables of the 2026-12-09c plan's
+Phase 0b item (2), unblocking wave-1 vec_dot admission at the right
+granularity. Gates: kernel-verify 36/36, kernels crossval 24/24 under a
+TIGHTENED bit-exact-only dot gate, run-verus.sh drift section clean +
+fail-closed negative-tested; no Verus/Kani module changed.)**
+
+- **(a) VEC-DOT-GRANULARITY DUALPIPELINE ARM.**
+  `DualPipelineRunner::compare_vec_dot(name, format, ref_dot, opt_dot,
+  ns, rel_tol)` in kernel-verify/src/lib.rs — the first compare_* below
+  trait level. Both impls are raw-byte closures in the scalar registry's
+  convention (`f(n, weight_bytes, activation_bytes) -> f32`), so the
+  scalar dispatcher (`ggml::vec_dot::vec_dot`), the AVX2 fast paths, and
+  a future idiomatic twin all plug in as either side unchanged. Per
+  (format, n): seeded random quantized weights (valid block payloads,
+  masked scales) + REAL-quantizer activations (quantize_row_q8_0/q8_k),
+  graded like the trait arms (max_abs_diff / l2 / rel-to-max-ref);
+  rel_tol = 0.0 is meaningful for a bit-exact twin. `VecDotFormat`
+  {Q4_0Q8_0, Q8_0Q8_0, Q4KQ8K, Q6KQ8K} carries block_size() +
+  ggml_type(). THREE tests exercise the REAL pair: scalar-self at
+  rel_tol=0 (bit-identical, the shape a wave-1 twin pins), the raw
+  AVX2 fast-path fns vs scalar (reassociation class, rel_tol=1e-4,
+  MEASURED band <= 3.1e-7 across all four formats at 1-64 blocks —
+  documented in the test, NOT a semantic tolerance), and the production
+  dispatch fns vs scalar (cfg!-gated so a no-AVX2 build SKIPs loudly
+  instead of comparing scalar-vs-scalar vacuously).
+- **(b) THE FIRST QUANTIZED BIT-EXACT REGISTRY ROW.**
+  `ScalarVecDotRegistry` (kernels/src/ggml/vec_dot.rs) — the scalar
+  registry dispatcher restricted to the seven crossval-proven formats
+  (Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K; COVERED const + fail-closed
+  assert on dispatch) — implements
+  `VerifiedEquivalent<GgmlGenericVecDot>` with max_relative_error() =
+  0.0, the CpuPagedAttention pattern's first use on a quantized kernel:
+  the 0.0 cites the C-vector crossval evidence (deterministic integer
+  arithmetic + identical f32 accumulation order), NOT a numerical
+  tolerance, and does NOT extend to the SIMD fast paths (reassociation
+  class). proof_name() cites all 11 crossval dot tests
+  ("crossval:ggml_crossval_dot_q4_0 + ..._mb + ..."). The trait doc
+  (kernel-api/src/lib.rs) now names C-vector cross-validation as a
+  FOURTH acceptable proof obligation ("crossval:<test_name>", 0.0 only
+  under a bit-exact gate). To keep the citation mechanically honest,
+  the crossval check_dot gate was TIGHTENED from
+  `bit_exact || abs <= 1e-5*...` to BIT-EXACT-ONLY (all 11 arms
+  measured ulps=0 both before and after; a regenerated vector
+  disagreeing by one ulp now fails). Registry: 8 rows, tier Tested.
+- **(c) QUANT BLOCK-LAYOUT DRIFT BINDING in scripts/run-verus.sh.**
+  New "Quant Block Layout Drift Detection" section binds all 14
+  BLOCK_*_SIZE const pairs (BlockQ4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_1/Q2K/
+  Q3K/Q4K/Q5K/Q6K/Q8K/TQ1_0/TQ2_0 — a superset of the required 8)
+  between kernels/src/ggml/blocks.rs and
+  verus-verified/src/ggml_quants.rs: (1) parsed per-field byte sizes
+  must SUM to the blocks.rs const (with the compile-time
+  assert_block_size! this also forbids repr(C) padding entering a
+  bound layout), (2) that const must equal the Verus spec const, (3)
+  the Verus block_size_constants() "type_size=A+B+...=N" comment
+  decompositions must equal the parsed field sizes IN ORDER (prefix
+  sums = the offsets the proofs reason about). FAIL-CLOSED exit 1 on
+  any mismatch/unparsable field shape/missing struct, plus reverse
+  coverage: any Verus BLOCK_*_SIZE without a binding row fails.
+  Negative-tested all three classes (field-size change, Verus const
+  drift, same-total offset move) — each exits 1 naming both sides.
+  KNOWN LIMIT (inherent to offset-based binding): a same-width
+  adjacent field swap is not distinguishable from the stated offsets.
+  NOTE: the pre-existing struct-field drift section only WARNs
+  (DRIFT_ERRORS does not exit) — left as-is, not this round's scope.
+- Full Verus suite NOT re-run this round (no Verus module or bound
+  struct changed — ggml_quants.rs verified untouched via git); the
+  drift portion ran standalone clean. Follow-ups recorded: wave-1
+  step-5 admission (Q4_0/Q8_0 fast paths as Tier-B divergent-optimized
+  + the idiomatic scalar twins at Tier A) now has all seven-artifact
+  slots available at vec_dot granularity.
+
 **STATUS 2026-12-09c (branch `ggml-displace` off origin/main @ ef44697 —
 THE DISPLACEMENT TRANSITION PLAN: the 2026-12-09b strategy turned into
 an executable plan by a six-agent audit (dispatch inventory, verification

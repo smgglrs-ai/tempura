@@ -2055,6 +2055,19 @@ with `debug_assert!(well_formed())`.
 Vec allocation, not expressible in Verus. Float-dependent harnesses are covered
 by proptest instead.
 
+**vec_dot granularity (2026-12-09, Phase 0b):** `DualPipelineRunner::
+compare_vec_dot` (kernel-verify) compares two vec_dot impls at the
+(format, n) level via raw-byte closures — the scalar registry, the AVX2
+fast paths, and future idiomatic twins all plug in as either side; the
+AVX2-vs-scalar pair is a documented REASSOCIATION class (measured
+<= 3.1e-7 rel, gated 1e-4; NOT bit-exact). The registry's first
+quantized bit-exact row: `ScalarVecDotRegistry` vs `GgmlGenericVecDot`
+(max_relative_error = 0.0 citing the bit-exact-only C-vector crossval
+gate — the CpuPagedAttention 0.0 pattern; scoped to Q4_0/Q8_0/Q4_K/
+Q5_K/Q6_K/Q2_K/Q3_K, NOT the SIMD paths). run-verus.sh binds all 14
+quant BLOCK_*_SIZE layouts (blocks.rs field sums == consts == Verus
+spec consts, + the Verus type_size offset decompositions) fail-closed.
+
 ### Setup
 
 Verus requires a pre-built binary at `~/.local/verus/verus-x86-linux/verus`
