@@ -1,3 +1,71 @@
+**STATUS 2026-12-09e (branch `ggml-displace` — PHASE 0 COMPLETE: the
+transition plan executed end to end — oracle chain live, two live
+translation bugs found + fixed bit-exact, 26.8k never-wired lines
+deleted, verification machinery at vec-dot granularity, and the
+IQ-PREFILL DISCRIMINATOR measured: gap 44.8x — the IQ wave DECISIVELY
+earns a wave-2 slot. Workspace battery 999/0. The branch is ready for
+wave-1 step 1 (quantize.rs).)**
+
+- **(0) THE ROUND'S COMMITS** (all gated, all on the branch): 398f2a0
+  (Phase 0: the oracle — ggml's OWN generic vec_dot kernels wired as
+  the dot oracle via -lggml-cpu, Q5_K/Q2_K/Q3_K/q8_1 + multi-block
+  k=1024 vectors, LLAMA_SHA pinning, TEMPURA_CROSSVAL_STRICT
+  fail-closed; TWO LIVE TRANSLATION BUGS found by the new oracle and
+  FIXED BIT-EXACT — Q2_K (linear qs extraction instead of the 4-shift
+  plane structure) and Q3_K (plane structure + an INVENTED scale
+  unpack where ggml packs 16 six-bit scales via the aux u32 shuffle;
+  hmask bit indexing also wrong) — same class as the 2026-11-28
+  legacy-nibble/Q5_K finds, survived because Q2_K/Q3_K ship
+  scalar-only and no gate model uses those tensors); d0fdb4b (the
+  dead-code disposition: 27 files / 26,757 never-wired lines deleted,
+  iqp_llama.rs + quants_llama_avx.rs kept as IQ-wave reference);
+  f2a9a14 (Phase 0b, see the 2026-12-09d entry); 6a16df7 (the
+  llama.cpp re-pin to 279ba5e9, 317 commits — ZERO vector drift, the
+  pinned-update workflow's first live run).
+- **(1) THE IQ-PREFILL DISCRIMINATOR (fishtank, Ryzen 9 9950X3D, 16
+  threads both sides, same model file)**: Qwen3.6-27B-IQ4_XS (the only
+  PURE-IQ model on fishtank; qwen35 hybrid — IQ4_XS projections
+  dominate the FLOPs), CPU pp512: tempura scalar 2.51 tok/s vs
+  llama.cpp 418f905 default (tiled/panel path ON) 112.40 ± 0.81 —
+  **GAP 44.8x** (bar was >=2x); vs llama's own SIMD-vec_dot fallback
+  (GGML_CPU_TILED_MM=0: 17.17 ± 1.87) still **6.8x**. tempura's output
+  on the measured prompt is factual-correct (greedy continuation
+  verified) — the gap is speed-of-a-working-path, not a broken path.
+  CONTROLS: thread utilization ~11/16 cores observed on the tempura
+  side — even perfect scaling lands ~3.6 tok/s = still a 31x gap;
+  llama-bench stddev <= 2% (quiet box, a sanitizer probe ran
+  symmetrically); the driver verified a 512-token-EXACT prompt via
+  /tokenize round-trip (tools/bench pp units are NOT usable for this
+  class — under-tokenizes ~4x).
+- **(2) WAVE-2 SCHEDULING CONSEQUENCES**: (a) an IQ wave earns its
+  slot — but a wave that only adds SIMD IQ vec_dots lands at llama's
+  tiled-OFF class (6.8x short of parity): the PANEL/TILED mechanism is
+  the lever for IQ4_XS/IQ2*/IQ3*, and the natural oracle is the KEPT
+  iqp_llama.rs translation + upstream's ggml/src/ggml-cpu/tiled/ (NOTE:
+  upstream absorbed iqp.cpp INTO the tiled path 2026-09-26 #27851 —
+  iqp.cpp no longer exists as a file on master; the wave must track
+  the tiled form); (b) IQ4_NL is a DIFFERENT shape: llama's SIMD
+  vec_dot alone hits 79 tok/s (panel-class) on the 27B — for NL the
+  lever is plain SIMD dot, no panel needed; (c) DECODE is separately
+  SIMD-shaped (llama tg128 2.75 vs 2.32 tok/s tiled on/off — panel
+  barely helps; tempura's IQ decode gap closes with SIMD vec_dots,
+  already the wave-1 step-5 class). Artifacts: /data/iqbench/ on
+  fishtank (logs, drivers, the 786 MB throwaway clone) — evidence,
+  safe to rm when cold.
+- **(3) GATES AT THE ROUND'S TIP**: crossval 24/24 BIT-EXACT under
+  STRICT; kernel-verify 36/36 (8 registry rows incl. the first
+  quantized bit-exact row); run-verus.sh drift binding clean (14 block
+  layouts, fail-closed, negative-tested); workspace --exclude
+  bench-gpu **999/0** (the ~115-test delta vs the standing 1090 is
+  the in-file tests that lived only in the deleted files); Kani NOT
+  run (laptop — the standing rule; the harnesses run on fishtank at
+  the wave-1 admission).
+- **(4) NEXT — wave-1 step 1 (quantize.rs, 545 ln, max fan-in)**: the
+  idiomatic twin admitted through the now-live machinery
+  (compare_vec_dot + registry + the bit-exact C vectors as oracle);
+  steps 2-10 per the 2026-12-09c order. The GB10 re-gates (aarch64
+  battery on gx10-a772, NEON vec_dot tests) are queued at the merge.
+
 **STATUS 2026-12-09d (branch `ggml-displace`, Phase 0b — VERIFICATION
 INFRASTRUCTURE LANDED: the three deliverables of the 2026-12-09c plan's
 Phase 0b item (2), unblocking wave-1 vec_dot admission at the right
