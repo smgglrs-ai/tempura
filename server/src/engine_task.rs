@@ -937,7 +937,7 @@ impl EngineTask {
                     tempura_engine::cutile_kv_cache::KvDtype::F16 => {
                         tempura_engine::KvSnapshot::from_f32_as_f16(sl)
                     }
-                    tempura_engine::cutile_kv_cache::KvDtype::E4m3 => {
+                    tempura_engine::cutile_kv_cache::KvDtype::E4M3 => {
                         tempura_engine::KvSnapshot::from_f32_as_e4m3(sl)
                     }
                 })

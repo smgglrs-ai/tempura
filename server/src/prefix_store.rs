@@ -116,7 +116,7 @@ impl PrefixSnapshotter {
         let elem = match dtype {
             KvDtype::F32 => 4,
             KvDtype::F16 => 2,
-            KvDtype::E4m3 => 1,
+            KvDtype::E4M3 => 1,
         };
         let tensor_bytes = match tokens.checked_mul(kv_dim) {
             Some(e) => e * elem,
@@ -251,7 +251,7 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             * match dtype {
                 KvDtype::F32 => 4,
                 KvDtype::F16 => 2,
-                KvDtype::E4m3 => 1,
+                KvDtype::E4M3 => 1,
             };
         let elems = tokens * kv_dim;
         let mut k_data = Vec::with_capacity(n_layers);
@@ -305,7 +305,7 @@ fn snapshot_from_raw(bytes: &[u8], elems: usize, dtype: KvDtype) -> KvSnapshot {
             };
             KvSnapshot::F16(v)
         }
-        KvDtype::E4m3 => KvSnapshot::E4m3(bytes[..elems].to_vec()),
+        KvDtype::E4M3 => KvSnapshot::E4m3(bytes[..elems].to_vec()),
     }
 }
 
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn snapshot_from_raw_e4m3() {
         let bytes = vec![0x38u8, 0xb8];
-        match snapshot_from_raw(&bytes, 2, KvDtype::E4m3) {
+        match snapshot_from_raw(&bytes, 2, KvDtype::E4M3) {
             KvSnapshot::E4m3(v) => assert_eq!(v, bytes),
             _ => panic!("wrong variant"),
         }

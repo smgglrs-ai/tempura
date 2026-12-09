@@ -2042,7 +2042,7 @@ mod tests {
     /// trivially so for f32).
     #[test]
     fn test_prefix_snapshot_raw_bits_and_reseed_roundtrip() {
-        for dtype in [KvDtype::F32, KvDtype::F16, KvDtype::E4m3] {
+        for dtype in [KvDtype::F32, KvDtype::F16, KvDtype::E4M3] {
             let config = ModelConfig::tiny_test();
             let stream = make_stream();
             let kv_dim = config.num_kv_heads * config.head_dim;
@@ -2076,7 +2076,7 @@ mod tests {
             let elem = match dtype {
                 KvDtype::F32 => 4,
                 KvDtype::F16 => 2,
-                KvDtype::E4m3 => 1,
+                KvDtype::E4M3 => 1,
             };
             let tensor_bytes = elems * elem;
             let mut dst = vec![0u8; tensor_bytes * 2 * n_layers];
@@ -2111,7 +2111,7 @@ mod tests {
                         };
                         crate::kv_cache::KvSnapshot::F16(v)
                     }
-                    KvDtype::E4m3 => {
+                    KvDtype::E4M3 => {
                         crate::kv_cache::KvSnapshot::E4m3(raw[..elems].to_vec())
                     }
                 };
@@ -2134,7 +2134,7 @@ mod tests {
                     KvDtype::F16 => crate::kv_cache::KvSnapshot::F16(unsafe {
                         std::slice::from_raw_parts(kt.as_ptr() as *const u16, elems).to_vec()
                     }),
-                    KvDtype::E4m3 => {
+                    KvDtype::E4M3 => {
                         crate::kv_cache::KvSnapshot::E4m3(kt[..elems].to_vec())
                     }
                 }));
@@ -2145,7 +2145,7 @@ mod tests {
                     KvDtype::F16 => crate::kv_cache::KvSnapshot::F16(unsafe {
                         std::slice::from_raw_parts(vt.as_ptr() as *const u16, elems).to_vec()
                     }),
-                    KvDtype::E4m3 => {
+                    KvDtype::E4M3 => {
                         crate::kv_cache::KvSnapshot::E4m3(vt[..elems].to_vec())
                     }
                 }));
