@@ -654,6 +654,22 @@ impl UvContext {
                 "uverbs: UAR sys page {idx} mmap failed"
             )));
         }
+        for (i, p) in uar_pages.iter().enumerate() {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+            let line = maps
+                .lines()
+                .find(|l| {
+                    l.split('-')
+                        .next()
+                        .and_then(|a| u64::from_str_radix(a, 16).ok())
+                        .map(|a| {
+                            (a..a + 0x20000).contains(&(*p as u64))
+                        })
+                        .unwrap_or(false)
+                })
+                .unwrap_or("NO MAPS LINE");
+            eprintln!("[dbg] uar_page[{i}] = {:p}  maps: {}", *p, line);
+        }
 
         let mut me = UvContext {
             fd,
