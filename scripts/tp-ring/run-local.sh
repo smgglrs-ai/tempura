@@ -36,6 +36,13 @@ pids=()
 cleanup() { for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
 
+# A previous run's rank logs in the shared WORK dir inflate the OK count
+# (found 2026-12-09: a stale world-4 rank-2/3.log failed the n=2 gate).
+# Must run BEFORE this run's launches: after them it would delete the
+# current logs and fail every healthy gate 0/N (found at merge time —
+# b343ac9 placed it below the wait loop).
+rm -f "$WORK"/rank-*.log
+
 "$BIN" coord --world "$N" --port "$PORT" > "$WORK/coord.log" 2>&1 &
 pids+=($!)
 sleep 1

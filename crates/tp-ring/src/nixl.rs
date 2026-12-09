@@ -532,10 +532,37 @@ impl RingWire for NixlWire {
         Ok(())
     }
 
+    fn copy_stage_into_data(
+        &mut self,
+        elo: usize,
+        ehi: usize,
+        slot: usize,
+    ) -> Result<(), RingError> {
+        let len = ehi - elo;
+        let base = slot * self.slot_elems;
+        let (d, st) = (&mut self.data.v, &self.stage.v);
+        d[elo..ehi].copy_from_slice(&st[base..base + len]);
+        Ok(())
+    }
+
     fn fill_input(&mut self, f: &dyn Fn(u32, usize) -> f32) -> Result<(), RingError> {
         for (i, x) in self.data.v.iter_mut().enumerate() {
             *x = f(self.rank, i);
         }
+        Ok(())
+    }
+
+    fn write_data_at(&mut self, lo: usize, src: &[f32]) -> Result<(), RingError> {
+        let hi = lo + src.len();
+        if hi > self.data.v.len() {
+            return Err(RingError(format!(
+                "write_data_at: {} elems at {} exceed the {}-elem buffer",
+                src.len(),
+                lo,
+                self.data.v.len()
+            )));
+        }
+        self.data.v[lo..hi].copy_from_slice(src);
         Ok(())
     }
 

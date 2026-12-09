@@ -85,10 +85,31 @@ The GB10s have NO github ssh access — sync via git bundles
   (forward_tp_reference: same per-rank calls, ring_reference combine)
   on Qwen3-0.6B over real NIXL/UCX — two processes on a772,
   scripts/tp-wire/run.sh (TP-WIRE-PIPELINE PASS); TP=2 measured 1.30x
-  mono prefill / 2.0x decode on one node. v1: llama-class dense
-  attention + f32 weights only (validate_llama_class_tp asserts the
-  boundaries); vocab tables replicated; server wiring + more families
-  + notification batching are rounds 24+.
+  mono prefill / 2.0x decode on one node. ROUND 25 (2026-12-09, branch
+  tp-gen): VOCAB-PARALLEL lm_head + embedding (each rank holds only its
+  vocab row range; re-assembled per forward by the new ring ALLGATHER —
+  a COPY-GATHER, bit-exact by construction: the f32 arm reproduces the
+  round-24 fingerprint exactly); greedy decode reduces to the ARGMAX
+  COLLECTIVE (per-rank (max,idx) + a 2*world-elem gather). The ring
+  allgather routes every segment through the STAGE SLOTS with a
+  copy-fold — the naive direct-data write raced a fast rank's tiny
+  gather against a slow peer's unconsumed larger collective (the
+  allreduce's invariant: never write the peer's data unless the peer
+  joined the same collective; found via concurrent-test flakiness,
+  driver-level gates pin the shape). FAMILY GENERALIZATION:
+  ShardedQuantWeights (ggml-typed shards sliced at BLOCK granularity,
+  quantized per rank — ProjWeight/TpWeights make the forward generic
+  over f32/quant) and GEMMA-3 (offset norms, embedding scale, SWA,
+  GeGLU, MQA KV REPLICATION for n_kv==1 < world). REAL-MODEL GATES
+  (fishtank loopback NIXL, scripts/tp-gen/run.sh, all BIT-EXACT):
+  Qwen3-0.6B-Q8_0 f32 (fp 5fbf433ef1a48679, round-24-preserved) +
+  quantized (fp 3c82927a23eb6af3, per-rank weight store 0.500x of mono
+  — the memory-split evidence) + gemma-3-1b (fp 308bad249af466d1).
+  v1 scope now: llama-class (f32 + ggml-quantized) + gemma-3 f32
+  (validate_llama_class_tp asserts the boundaries; quantized gemma
+  blocked by QK_K block alignment); server wiring + TP=3 real-model +
+  MoE/qwen4 sharding are the recorded follow-ups. The raw-UCX bypass
+  is DEFERRED BY DECISION (2026-12-09): keep UCX and NIXL.
 
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
