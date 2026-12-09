@@ -1,3 +1,32 @@
+**STATUS 2026-12-09e (MERGE — THE TP-UVBERS SPIKE LANDED ON MAIN at the
+--no-ff merge after the full sync cycle; the benchport round carried
+through intact): tp-uverbs (46+ commits) sync-merged with main
+(benchport, 2afbea3 — the conflict was docs/status/current.md only;
+both STATUS entries kept, AGENTS.md auto-merged both sides) and
+--no-ff merged with the styled message. TREE-DIFF PASS: the spike's
+content (crates/tp-ring/src/uverbs.rs behind feature `uverbs` — zero
+deps, builds on x86 AND aarch64, RDMA device needed only to RUN;
+tp-uv bin; the oracle/ kernel-source twins; docs/status/
+tp-uverbs-spike.md; scripts/tp-ring/sync-uverbs.sh) AND benchport's
+(BenchRecord + bench-gate-join + scripts/bench-gate.sh + the 8B
+baselines). BATTERY AT THE SYNCED TIP (fishtank, all green): cargo
+build --workspace OK; workspace test --exclude tempura-bench-gpu ALL
+GREEN; tp-ring unit + TP-RING-LOCAL N=2/3/4 PASS (loopback NIXL);
+engine nixl 354 passed (+7 ignored tests run: 7 passed) + server
+nixl 95 green; pd-quality BOTH ANCHORS BIT-EXACT — gemma nll
+14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 16-chunk nll
+13156.103714 bits 40c9b20d467fc76c, 0 NaN, all arms vs mono (the
+standing recorded values, zero regression — the spike is additive
+transport, the engine is untouched). VERDICT (the merge message
+frames it): GO for criterion (c) — RingWire on WRITE_WITH_IMM + the
+N=2 bit-exact ring gates, est. 1-2 rounds; the imm tag is already
+the ring's notification shape; R1 (plain 0x08 >=4 MiB in-flight
+invalid-request) and R2 (racy withheld tail >=512 KiB) stay the two
+named residual risks, both outside the standing 256 KiB/window-64
+shape, both with repro commands in the spike doc. NOT a commitment
+to the full transport replacement — that decision is the user's
+after (c).**
+
 **STATUS 2026-12-09d (branch `benchport`: the BENCH RECORD MIGRATION —
 the recorded benchsplit follow-up "port bench-real-model/bench-batch
 to the same arm-record shape" CLOSED; BenchRecord + bench-gate-join +
