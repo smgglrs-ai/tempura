@@ -995,6 +995,44 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -
     hsum_float_8(acc)
 }
 
+/// Tier-B marker for `ggml_vec_dot_q6_k_q8_k` (the live x86 production arm
+/// for Q6_K dots reached via quantized::q6k_prefill_gemm_range -- the
+/// engine prefill GEMM ranges -- and CpuMatMulQ4KOpt's m=1 decode;
+/// `TEMPURA_NO_AVX2_Q6K=1` bisects both seams to the scalar twin).
+/// Unlike Q5_K, Q6_K has no mins term -- the body's integer stage
+/// (maddubs/madd lanes minus the 32*sum(q8) scale correction) is exact
+/// and identical to the scalar twin's, so there is exactly ONE f32
+/// grouping class: eight per-lane fmadd chains + one hsum vs the
+/// scalar twin's own eight sums[l] chains under a DIFFERENT
+/// lane-to-element assignment (scalar lane l takes elements
+/// {16g+l, 16g+8+l}; this body's sumi lane k takes elements
+/// {32m+4k..32m+4k+3}). Pinned bitwise by the constructed
+/// counterexample below (scalar 1.0 vs AVX2 0.0 on identical bits).
+#[allow(non_camel_case_types)]
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2GgmlVecDotQ6_KQ8_K;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2GgmlVecDotQ6_KQ8_K {
+    /// Regression band on representative seeded-random data (kernel-verify
+    /// vec_dot_q6_k_avx2_vs_scalar_registry: worst 1.0e-5 at the
+    /// prefill-scale k=16384 shape -- the maddubs/correction lane
+    /// magnitudes leave more cancellation room than the family's ~3e-7
+    /// elsewhere), NOT a worst-case tolerance -- the lane-reassociation
+    /// class makes the relative difference unbounded under adversarial
+    /// cancellation and the counterexample below is the proof of the class.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_q6_k_avx2_vs_scalar_registry + \
+         counterexample:kernels ggml::quants_llama avx2_q6_k_lane_reassociation_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 // -- Tests ---------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1423,6 +1461,152 @@ mod tests {
             "q5_k avx2 vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
         );
         eprintln!("q5_k random fixture: rel={rel:.3e}");
+    }
+
+    // -- The Q6_K CONSTRUCTED COUNTEREXAMPLE (wave-1 step 7). Q6_K has NO
+    // mins term: the AVX2 body's integer stage (maddubs/madd lanes minus
+    // the 32*sum(q8) scale correction) is exact and identical to the
+    // scalar twin's, so the ONE f32 grouping class is the lane
+    // assignment. The scalar twin keeps EIGHT sums[l] chains whose lane l
+    // takes elements {16g+l, 16g+8+l} of each group; this AVX2 body's
+    // sumi lane k takes elements {32m+4k..32m+4k+3}. Elements 0 and 8
+    // share the SCALAR lane 0 (integer cancellation aux32[0] = 0) but
+    // land in DIFFERENT AVX2 lanes (0 and 2, via the -32 correction
+    // split: raw 7620 - 8128 = -508 on lane 0, raw 508 on lane 2).
+
+    /// Lane-reassociation counterexample for the raw AVX2 Q6_K dot:
+    /// block A puts weight +28 at element 0 and weight -28 at element 8
+    /// (both x activation +127, sc0 = 1) -- block i32 sum 0, scalar
+    /// per-lane aux32[0] = 3556 - 3556 = 0. The AVX2 lanes get -508
+    /// (lane 0) and +508 (lane 2) because the `sumi -= 32*sum(s*q8)`
+    /// correction subtracts element 8's -32 share in LANE 0 (the
+    /// group-pair madd), not lane 2. Block B adds a single lane-0 term
+    /// of 1 (weight +1 = code 33, activation 1). The scalar keeps block
+    /// B's 1.0; the AVX2 lane-0 chain ABSORBS it -- d_A * 508 =
+    /// 65536*508 = 33292288 sits at [2^25, 2^26) (spacing 4), so the
+    /// fmadd's single rounding of -33292288 + 1 lands strictly nearer
+    /// -33292288 and gives it back -- then lanes 0 and 2 cancel
+    /// exactly. Scalar 1.0, AVX2 0.0, identical bits.
+    #[test]
+    fn avx2_q6_k_lane_reassociation_counterexample() {
+        if !is_x86_avx2() {
+            return;
+        }
+        let f16 = |v: f32| half::f16::from_f32(v).to_bits();
+
+        // Block A: sc0 = 1, everything else decodes 0. Element 0 carries
+        // weight +28 (code 60 = nibble 12 + qh 2-bit field 3), element 8
+        // carries weight -28 (code 4 = nibble 4, no qh bits); both
+        // activations +127. bsums[0] = 254 feeds the -32 correction.
+        // (The Q6_K form of the step-6 friction lesson: the DEQUANT VALUE
+        // is the 6-bit code MINUS 32 -- the qh field of value 28 is 3
+        // (=60>>4), not 1.)
+        let mut a_ql = [0u8; 128];
+        a_ql[0] = 0x0C; // element 0: low nibble 12
+        a_ql[8] = 0x04; // element 8: low nibble 4
+        let mut a_qh = [0u8; 64];
+        a_qh[0] = 0x03; // element 0's high 2 bits (qh[0] bits 0-1)
+        let mut a_scales = [0i8; 16];
+        a_scales[0] = 1;
+        let block_a = BlockQ6K {
+            d: f16(1.0), // d_A = y.d * f16(d) = 65536 * 1 (65536 does not fit f16)
+            ql: a_ql,
+            qh: a_qh,
+            scales: a_scales,
+        };
+        let mut a_act = [0i8; 256];
+        a_act[0] = 127;
+        a_act[8] = 127;
+        let mut a_bsums = [0i16; 16];
+        a_bsums[0] = 254;
+        let act_a = BlockQ8K {
+            d: 65536.0,
+            qs: a_act,
+            bsums: a_bsums,
+        };
+
+        // Block B: single lane-0 term of 1: element 0 weight +1 (code 33
+        // = nibble 1 + qh field 2) x activation 1; the correction
+        // 32*bsums[0] = 32 completes the integer 33 - 32 = 1.
+        let mut b_ql = [0u8; 128];
+        b_ql[0] = 0x01;
+        let mut b_qh = [0u8; 64];
+        b_qh[0] = 0x02; // element 0's high 2 bits: code 33 = 1 + 2<<4
+        let mut b_scales = [0i8; 16];
+        b_scales[0] = 1;
+        let block_b = BlockQ6K {
+            d: f16(1.0), // d_B = 1
+            ql: b_ql,
+            qh: b_qh,
+            scales: b_scales,
+        };
+        let mut b_act = [0i8; 256];
+        b_act[0] = 1;
+        let mut b_bsums = [0i16; 16];
+        b_bsums[0] = 1;
+        let act_b = BlockQ8K {
+            d: 1.0,
+            qs: b_act,
+            bsums: b_bsums,
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot_q6_k_q8_k(512, &x, &y);
+        let avx2 = unsafe { ggml_vec_dot_q6_k_q8_k(512, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes 0/2 cancel exactly"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    /// Seeded-random-fixture arm of the Q6_K AVX2-vs-scalar pair (the
+    /// q5_k fixture template): 8 blocks of random valid bit patterns
+    /// against real-quantizer Q8_K activations, graded at the documented
+    /// 1e-4 regression band (decode/prefill-scale coverage lives in
+    /// kernel-verify's vec_dot_q6_k_avx2_vs_scalar_registry).
+    #[test]
+    fn avx2_q6_k_vs_scalar_random_fixture() {
+        if !is_x86_avx2() {
+            return;
+        }
+        use rand::Rng;
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x6_EED);
+        let f16 = |v: f32| half::f16::from_f32(v).to_bits();
+
+        let x: Vec<BlockQ6K> = (0..8)
+            .map(|_| BlockQ6K {
+                d: f16(0.01 + rng.random::<f32>() * 0.5),
+                ql: std::array::from_fn(|_| rng.random::<u8>()),
+                qh: std::array::from_fn(|_| rng.random::<u8>()),
+                scales: std::array::from_fn(|_| rng.random::<u8>() as i8),
+            })
+            .collect();
+        let src: Vec<f32> = (0..2048)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect();
+        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        crate::ggml::quantize::quantize_row_q8_k(&src, &mut y);
+
+        let scalar = vec_dot_q6_k_q8_k(2048, &x, &y);
+        let avx2 = unsafe { ggml_vec_dot_q6_k_q8_k(2048, &x, &y) };
+
+        let mad = (scalar - avx2).abs();
+        let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+        assert!(
+            rel <= 1e-4,
+            "q6_k avx2 vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
+        );
+        eprintln!("q6_k random fixture: rel={rel:.3e}");
     }
 }
 

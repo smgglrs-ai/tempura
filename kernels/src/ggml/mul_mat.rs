@@ -17,6 +17,16 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                 .map(|v| v != "0")
                 .unwrap_or(false)
         });
+        // TEMPURA_NO_AVX2_Q6K=1 bisects the Q6_K dot (wave-1 step 7, the
+        // per-family env pattern of steps 5/6) -- ONE knob for the whole
+        // Q6_K row-wise surface (this seam, the kernel_table TY_Q6K slot,
+        // and the two quants_llama-body seams in quantized.rs).
+        static NO_AVX2_Q6K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_avx2_q6k = *NO_AVX2_Q6K.get_or_init(|| {
+            std::env::var("TEMPURA_NO_AVX2_Q6K")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+        });
         // AVX2 + FMA (benchmarked faster than VNNI for Q4K due to dequant amortization)
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             match weight_type {
@@ -50,7 +60,7 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                     *result = unsafe { super::vec_dot_avx2::vec_dot_q4_k_q8_k_avx2(n, x, y) };
                     return;
                 }
-                GgmlType::Q6K => {
+                GgmlType::Q6K if !no_avx2_q6k => {
                     let x = unsafe {
                         std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ6K, n / 256)
                     };
@@ -1014,6 +1024,129 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn avx2_dot_bisect_child() {
         bisect_child_check("bisect-child");
+    }
+
+    /// The Q6_K counterexample rows in the MIXED-TWIN form (wave-1 step 7):
+    /// vec_dot_best's Q6K arm calls the raw `vec_dot_q6_k_q8_k_avx2`
+    /// directly (runtime-detected, NOT the compile-time dispatch -- whose
+    /// vnni arm this host would otherwise route), so the scalar/AVX2
+    /// pair discriminates 1.0/0.0 (see
+    /// vec_dot_avx2::tests::avx2_q6_k_lane_reassociation_counterexample).
+    #[cfg(target_arch = "x86_64")]
+    fn q6k_bisect_counterexample_rows() -> (Vec<u8>, Vec<u8>) {
+        let f16 = |v: f32| f32_to_f16(v);
+        // Block A: sc0=1; elements 0/8 carry values +28/-28 against
+        // activations +127 -> the twin's AVX2 lanes 0/4 at +-65536*3556,
+        // the scalar lane 0 cancels exactly.
+        let mut a_ql = [0u8; 128];
+        a_ql[0] = 0x0C;
+        a_ql[8] = 0x04;
+        let mut a_qh = [0u8; 64];
+        a_qh[0] = 0x03;
+        let mut a_scales = [0i8; 16];
+        a_scales[0] = 1;
+        let block_a = BlockQ6K {
+            d: f16(1.0), // d_A = f16(d) * y.d = 65536
+            ql: a_ql,
+            qh: a_qh,
+            scales: a_scales,
+        };
+        let mut a_act = [0i8; 256];
+        a_act[0] = 127;
+        a_act[8] = 127;
+        let act_a = BlockQ8K {
+            d: 65536.0,
+            qs: a_act,
+            bsums: [0i16; 16],
+        };
+        // Block B: single lane-0 term of 1 (element 0 value +1 = code 33).
+        let mut b_ql = [0u8; 128];
+        b_ql[0] = 0x01;
+        let mut b_qh = [0u8; 64];
+        b_qh[0] = 0x02;
+        let mut b_scales = [0i8; 16];
+        b_scales[0] = 1;
+        let block_b = BlockQ6K {
+            d: f16(1.0), // d_B = 1
+            ql: b_ql,
+            qh: b_qh,
+            scales: b_scales,
+        };
+        let mut b_act = [0i8; 256];
+        b_act[0] = 1;
+        let act_b = BlockQ8K {
+            d: 1.0,
+            qs: b_act,
+            bsums: [0i16; 16],
+        };
+        fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
+            unsafe {
+                std::slice::from_raw_parts(
+                    blocks.as_ptr() as *const u8,
+                    blocks.len() * std::mem::size_of::<T>(),
+                )
+                .to_vec()
+            }
+        }
+        (
+            as_bytes(&[block_a, block_b]),
+            as_bytes(&[act_a, act_b]),
+        )
+    }
+
+    /// Child half of `q6k_dot_bisect_reaches_scalar_arm` (the step-5
+    /// pattern): drives the counterexample rows through the PRODUCTION
+    /// vec_dot_best seam (n=512, Q6K). Bisected -> the SCALAR registry
+    /// arm's 1.0; default -> the raw AVX2 twin's 0.0 -- a wrong-arm
+    /// answer cannot pass either child. Under a plain full-suite run it
+    /// asserts the DEFAULT arm -- a live seam regression test.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q6k_dot_bisect_child() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP q6k-bisect-child: host lacks AVX2+FMA");
+            return;
+        }
+        let (w, a) = q6k_bisect_counterexample_rows();
+        let bisected = std::env::var("TEMPURA_NO_AVX2_Q6K")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let expected = if bisected { 1.0f32 } else { 0.0f32 };
+        let mut r = 0.0f32;
+        super::vec_dot_best(512, &mut r, &w, &a, GgmlType::Q6K);
+        assert_eq!(
+            r.to_bits(),
+            expected.to_bits(),
+            "q6k-bisect-child: vec_dot_best Q6K arm got {r} (bisected={bisected})"
+        );
+        eprintln!("q6k-bisect-child: Q6K arm produced {expected} (bisected={bisected})");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q6k_dot_bisect_reaches_scalar_arm() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP: host lacks AVX2+FMA -- q6k bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "ggml::mul_mat::tests::q6k_dot_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q6K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q6K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

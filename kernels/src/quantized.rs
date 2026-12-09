@@ -884,6 +884,56 @@ pub unsafe fn q6k_preq_range_q8k(
     }
 }
 
+/// The TEMPURA_NO_AVX2_Q6K bisect + the runtime AVX2+FMA host probe for the
+/// Q6_K row-wise family (wave-1 step 7, the step-6 init-slot pattern
+/// applied at the fn-pointer-free seams): chosen ONCE per process. The raw
+/// `#[target_feature]` body (quants_llama::ggml_vec_dot_q6_k_q8_k) is the
+/// default on an AVX2+FMA host; the env bisect or a host without AVX2+FMA
+/// routes through the Tier-A scalar registry arm instead -- closing the
+/// latent SIGILL class at the two raw call sites (q6k_prefill_gemm_range
+/// and CpuMatMulQ4KOpt's m=1 decode both called the AVX2 fn
+/// unconditionally; the kernel_table TY_Q6K slot is immune via its
+/// compile-time cfg dispatch, and gets the same treatment at init).
+#[cfg(target_arch = "x86_64")]
+pub fn q6k_avx2_arm_enabled() -> bool {
+    static ARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARM.get_or_init(|| {
+        let bisected = std::env::var("TEMPURA_NO_AVX2_Q6K")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let host_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        !bisected && host_ok
+    })
+}
+
+/// Scalar-arm twin of `q6k_preq_range_q8k` (wave-1 step 7): routes the dot
+/// through the Tier-A registry arm `vec_dot::vec_dot_q6_k_q8_k` instead of
+/// the compile-time AVX2 dispatch. `kernel_table::init` installs this
+/// wrapper when `TEMPURA_NO_AVX2_Q6K=1` (the bisect) or when the host
+/// lacks AVX2+FMA (the moved-binary class the cfg cannot see).
+/// Byte-identical inputs/outputs contract with `q6k_preq_range_q8k` above
+/// (same row loop, same pointers).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn q6k_preq_range_q8k_scalar(
+    b_ptr: *const u8,
+    q8k: *const crate::ggml::blocks::BlockQ8K,
+    bpr: usize,
+    k: usize,
+    out_ptr: *mut f32,
+    start: usize,
+    end: usize,
+) {
+    // (BlockQ8K is only named in the signature's full path -- keep the
+    // import list to what the body uses.)
+    use crate::ggml::blocks::BlockQ6K;
+    let bq_row_bytes = bpr * crate::Q6K_BLOCK_BYTES;
+    let a = std::slice::from_raw_parts(q8k, bpr);
+    for j in start..end {
+        let w = std::slice::from_raw_parts(b_ptr.add(j * bq_row_bytes) as *const BlockQ6K, bpr);
+        *out_ptr.add(j) = crate::ggml::vec_dot::vec_dot_q6_k_q8_k(k, w, a);
+    }
+}
+
 /// Quantize rows `t_start..t_end` of `a_f32` (row-major, each row is `k` elements)
 /// into `q8k_out[t_start*bpr .. t_end*bpr]`. Used for parallel activation
 /// pre-quantization in the prefill graph model (each thread calls with disjoint range).
@@ -1149,6 +1199,13 @@ pub unsafe fn q4k_prefill_gemm_range(
 }
 
 /// Q6K weight matrix x Q8K activation batch GEMM, output rows `j_start..j_end`.
+///
+/// Wave-1 step 7: the dot goes through the `q6k_avx2_arm_enabled` choice
+/// (hoisted once per range -- the OnceLock read is not per dot): default
+/// on an AVX2+FMA host = the raw `ggml_vec_dot_q6_k_q8_k` translation
+/// (unchanged hot path); `TEMPURA_NO_AVX2_Q6K=1` or a non-AVX2 host = the
+/// Tier-A scalar registry arm (the SIGILL-class fix -- this fn called the
+/// `#[target_feature]` body unconditionally before).
 pub unsafe fn q6k_prefill_gemm_range(
     b_q6k: *const u8,
     q8k_act: *const crate::ggml::blocks::BlockQ8K,
@@ -1162,11 +1219,24 @@ pub unsafe fn q6k_prefill_gemm_range(
 ) {
     use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
     let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q6K_SIZE;
+    #[cfg(target_arch = "x86_64")]
+    let avx2_arm = q6k_avx2_arm_enabled();
     for j in j_start..j_end {
         let w = std::slice::from_raw_parts(b_q6k.add(j * bq_row_bytes) as *const BlockQ6K, bpr);
         for i in 0..m {
             let a = std::slice::from_raw_parts(q8k_act.add(i * bpr), bpr);
-            *out.add(i * n + j) = crate::ggml::quants_llama::ggml_vec_dot_q6_k_q8_k(k, w, a);
+            #[cfg(target_arch = "x86_64")]
+            {
+                *out.add(i * n + j) = if avx2_arm {
+                    crate::ggml::quants_llama::ggml_vec_dot_q6_k_q8_k(k, w, a)
+                } else {
+                    crate::ggml::vec_dot::vec_dot_q6_k_q8_k(k, w, a)
+                };
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                *out.add(i * n + j) = crate::ggml::quants_llama::ggml_vec_dot_q6_k_q8_k(k, w, a);
+            }
         }
     }
 }
@@ -5965,7 +6035,9 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         }
 
         // m=1 Q6K decode: ggml_vec_dot_q6_k_q8_k (exact translation of llama.cpp),
-        // parallelized over output neurons.
+        // parallelized over output neurons. Wave-1 step 7: the arm choice is
+        // hoisted ONCE per call (TEMPURA_NO_AVX2_Q6K bisect + the runtime
+        // AVX2+FMA probe -- the raw call was unconditional, the SIGILL class).
         if m == 1 {
             use crate::ggml::blocks::BlockQ6K;
             let w_q6k = unsafe {
@@ -5977,9 +6049,20 @@ impl MatMulQ for CpuMatMulQ4KOpt {
             let act_q8k = unsafe { std::slice::from_raw_parts(q8k_all.as_ptr(), blocks_per_row) };
             let out_ptr = output.as_mut_ptr();
             let bpr = blocks_per_row;
+            #[cfg(target_arch = "x86_64")]
+            let avx2_arm = q6k_avx2_arm_enabled();
             crate::inference_pool::par_run(n, |start, end| {
                 for j in start..end {
                     let w = &w_q6k[j * bpr..(j + 1) * bpr];
+                    #[cfg(target_arch = "x86_64")]
+                    let val = unsafe {
+                        if avx2_arm {
+                            crate::ggml::quants_llama::ggml_vec_dot_q6_k_q8_k(bpr * 256, w, act_q8k)
+                        } else {
+                            crate::ggml::vec_dot::vec_dot_q6_k_q8_k(bpr * 256, w, act_q8k)
+                        }
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
                     let val = unsafe {
                         crate::ggml::quants_llama::ggml_vec_dot_q6_k_q8_k(bpr * 256, w, act_q8k)
                     };
@@ -10599,6 +10682,234 @@ mod gemm_sigsegv_repro {
             all_finite,
             "output contains non-finite values for m={m}, n={n}, k={k}"
         );
+    }
+}
+
+// -- TEMPURA_NO_AVX2_Q6K bisect wiring (wave-1 step 7) ----------------------
+//
+// Both PRODUCTION seams of the quants_llama AVX2 Q6_K translation
+// (q6k_prefill_gemm_range -- the engine prefill GEMM ranges -- and
+// CpuMatMulQ4KOpt's m=1 decode) read the env ONCE per process through
+// q6k_avx2_arm_enabled (an OnceLock), so the reachability proof needs a
+// FRESH process; the parents below re-execute the test binary with
+// --exact, once with the env (child must produce the SCALAR registry
+// value) and once without (the raw AVX2 translation's value). The
+// discriminators are the quants_llama lane-reassociation counterexample
+// rows (see quants_llama::tests::avx2_q6_k_lane_reassociation_counterexample
+// for the derivation): elements 0/8 share the SCALAR twin's lane 0
+// (integer cancellation) but split across the AVX2 body's lanes 0/2
+// (via the group-pair -32 correction), so a wrong-arm answer cannot
+// pass either child.
+#[cfg(all(test, target_arch = "x86_64"))]
+mod q6k_bisect {
+    use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
+    use crate::MatMulQ;
+
+    fn f16(v: f32) -> u16 {
+        half::f16::from_f32(v).to_bits()
+    }
+
+    fn host_avx2_fma() -> bool {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+
+    fn bisected() -> bool {
+        std::env::var("TEMPURA_NO_AVX2_Q6K")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    }
+
+    fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
+        unsafe {
+            std::slice::from_raw_parts(
+                blocks.as_ptr() as *const u8,
+                blocks.len() * std::mem::size_of::<T>(),
+            )
+            .to_vec()
+        }
+    }
+
+    // The counterexample weights, with the block-scale d left free: the
+    // raw-AVX2 discriminator needs d_A = y.d * f16(d) = 65536 and
+    // d_B = 1.0.
+    fn counterexample_weights(d_a: f32, d_b: f32) -> Vec<u8> {
+        let mut a_ql = [0u8; 128];
+        a_ql[0] = 0x0C; // element 0: code 60 (value +28)
+        a_ql[8] = 0x04; // element 8: code 4 (value -28)
+        let mut a_qh = [0u8; 64];
+        a_qh[0] = 0x03;
+        let mut a_scales = [0i8; 16];
+        a_scales[0] = 1;
+        let block_a = BlockQ6K {
+            d: f16(d_a),
+            ql: a_ql,
+            qh: a_qh,
+            scales: a_scales,
+        };
+        let mut b_ql = [0u8; 128];
+        b_ql[0] = 0x01;
+        let mut b_qh = [0u8; 64];
+        b_qh[0] = 0x02; // element 0: code 33 (value +1)
+        let mut b_scales = [0i8; 16];
+        b_scales[0] = 1;
+        let block_b = BlockQ6K {
+            d: f16(d_b),
+            ql: b_ql,
+            qh: b_qh,
+            scales: b_scales,
+        };
+        as_bytes(&[block_a, block_b])
+    }
+
+    /// Child half of `q6k_prefill_gemm_bisect_reaches_scalar_arm`: drives
+    /// the counterexample rows through the PRODUCTION prefill range seam
+    /// (m=1, n=1, the same row loop the engine graph closures call).
+    /// Bisected -> SCALAR 1.0; default -> raw AVX2 0.0.
+    #[test]
+    fn q6k_prefill_gemm_bisect_child() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP q6k-prefill-child: host lacks AVX2+FMA");
+            return;
+        }
+        // Crafted PRE-QUANTIZED Q8K activations (the prefill seam receives
+        // these from quantize_rows_q8k_range): block A d = 65536 with
+        // activations +127 at elements 0/8, block B d = 1 with activation
+        // 1 at element 0.
+        let mut a_act = [0i8; 256];
+        a_act[0] = 127;
+        a_act[8] = 127;
+        let mut a_bsums = [0i16; 16];
+        a_bsums[0] = 254;
+        let act_a = BlockQ8K {
+            d: 65536.0,
+            qs: a_act,
+            bsums: a_bsums,
+        };
+        let mut b_act = [0i8; 256];
+        b_act[0] = 1;
+        let mut b_bsums = [0i16; 16];
+        b_bsums[0] = 1;
+        let act_b = BlockQ8K {
+            d: 1.0,
+            qs: b_act,
+            bsums: b_bsums,
+        };
+        let acts = [act_a, act_b];
+        let w = counterexample_weights(1.0, 1.0);
+
+        let expected = if bisected() { 1.0f32 } else { 0.0f32 };
+        let mut out = [0.0f32; 1];
+        unsafe {
+            super::q6k_prefill_gemm_range(
+                w.as_ptr(),
+                acts.as_ptr(),
+                out.as_mut_ptr(),
+                1, // m
+                1, // n
+                2, // bpr
+                512,
+                0,
+                1,
+            );
+        }
+        assert_eq!(
+            out[0].to_bits(),
+            expected.to_bits(),
+            "q6k-prefill-child: got {} (bisected={})",
+            out[0],
+            bisected()
+        );
+        eprintln!("q6k-prefill-child: produced {expected} (bisected={})", bisected());
+    }
+
+    #[test]
+    fn q6k_prefill_gemm_bisect_reaches_scalar_arm() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA -- prefill bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "quantized::q6k_bisect::q6k_prefill_gemm_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q6K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q6K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// Child half of `q6k_decode_bisect_reaches_scalar_arm`: drives the
+    /// m=1 decode seam (CpuMatMulQ4KOpt::forward_b_transposed_q6k) with
+    /// f32 activations the method quantizes itself. The activations are
+    /// scale-tuned so the quantizer is exact on both arms (amax = 32512
+    /// -> Q8K d = 256.0, q8 = 127): block A d_A = 256 * f16(256) =
+    /// 65536, block B d_B = 256 * f16(1/256) = 1.0. The scalar arm keeps
+    /// block B's full 127.0; the raw AVX2 arm's fmadd rounds the lane-0
+    /// chain (-33292288 + 127) at the spacing-4 region [2^25, 2^26) down
+    /// to -33292160, and the lanes leave the residue 128.0.
+    #[test]
+    fn q6k_decode_bisect_child() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP q6k-decode-child: host lacks AVX2+FMA");
+            return;
+        }
+        let mut a_f32 = [0.0f32; 512];
+        a_f32[0] = 32512.0;
+        a_f32[8] = 32512.0;
+        a_f32[256] = 32512.0;
+        // block A d = f16(256) (d_A = 256 * 256), block B d = f16(1/256)
+        let w = counterexample_weights(256.0, 1.0 / 256.0);
+
+        let expected = if bisected() { 127.0f32 } else { 128.0f32 };
+        let opt_kernel = super::CpuMatMulQ4KOpt;
+        let mut out = [0.0f32; 1];
+        opt_kernel
+            .forward_b_transposed_q6k(&a_f32, &w, &mut out, 1, 1, 512)
+            .unwrap();
+        assert_eq!(
+            out[0].to_bits(),
+            expected.to_bits(),
+            "q6k-decode-child: got {} (bisected={})",
+            out[0],
+            bisected()
+        );
+        eprintln!("q6k-decode-child: produced {expected} (bisected={})", bisected());
+    }
+
+    #[test]
+    fn q6k_decode_bisect_reaches_scalar_arm() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA -- decode bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "quantized::q6k_bisect::q6k_decode_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q6K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q6K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
 
