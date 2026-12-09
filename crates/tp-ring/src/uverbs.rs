@@ -1301,17 +1301,24 @@ impl UvQp {
         Ok(())
     }
 
-    /// Post one receive WQE (consumed by a peer's WRITE_WITH_IMM).
+    /// Post one receive WQE (consumed by a peer's WRITE_WITH_IMM). mlx5 RQ
+    /// WQEs are pure data-segment arrays from offset 0 (NO header —
+    /// providers/mlx5/qp.c writes the dsegs at wqe+0; max_gs = wqe_size/16);
+    /// a garbage first dseg (e.g. lkey 0) makes the responder NAK and the
+    /// requester retry forever — the silent-hang failure mode.
     pub fn post_recv(&mut self, local_addr: u64, lkey: u32) -> Result<(), RingError> {
         if self.rq_cnt == 0 {
             return Err(RingError("uverbs: post_recv on an RQ-less QP".into()));
         }
         let idx = (self.rq_head & (self.rq_cnt - 1)) as usize * 32;
-        // RWQE: 16B reserved + one data seg.
-        self.wq.wr32be(idx + 16 + 0, 0); // byte_count = 0 (oracle's leniency)
-        self.wq.wr32be(idx + 20, lkey);
+        // dseg #0 at +0: byte_count = 0 (the oracle's leniency probe — the
+        // RDMA write lands at its own raddr, the RWQE only carries the tag),
+        // lkey = the real MR, addr = the registered buffer. dseg #1 stays
+        // zeroed (rq_wqe_shift 5 = two 16B slots).
+        self.wq.wr32be(idx + 0, 0);
+        self.wq.wr32be(idx + 4, lkey);
         unsafe {
-            (self.wq.ptr.add(idx + 24) as *mut u64).write_unaligned(local_addr.to_be());
+            (self.wq.ptr.add(idx + 8) as *mut u64).write_unaligned(local_addr.to_be());
         }
         self.rq_head += 1;
         fence(Ordering::Release);
