@@ -59,9 +59,19 @@ use tempura_kernels::sampling::{CpuSampler, SamplingParams};
 use tempura_kernels::{AllReduce, Sampler};
 use tokio::sync::mpsc;
 
-/// Mirror of `engine_task::PREFILL_CHUNK_SIZE` — the TP wire is sized at
-/// `world * max(chunk * hidden, vocab)` elems, NOT max_seq_len.
-pub const TP_PREFILL_CHUNK: usize = 512;
+/// Prefill chunk (mirror of `engine_task::PREFILL_CHUNK_SIZE`; the TP
+/// wire is sized at `world * max(chunk * hidden, vocab)` elems, NOT
+/// max_seq_len). Tunable via TEMPURA_TP_PREFILL_CHUNK — the ring's
+/// loopback throughput at large collectives makes 512-token chunks
+/// ring-bound (round-24's measurement: 4 MiB collectives ~28 ms
+/// loopback); 128 keeps the collectives in the sub-ms class.
+pub fn tp_prefill_chunk() -> usize {
+    std::env::var("TEMPURA_TP_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(128)
+}
 
 const DEFAULT_MAX_SESSIONS: usize = 8;
 
@@ -233,7 +243,7 @@ pub fn build_cluster(
     // lm_head gather (world * vocab_loc == vocab). Layer allreduces
     // (chunk * hidden) and the argmax collective (2 * world) sit below.
     let max_elems = world as usize
-        * (TP_PREFILL_CHUNK * config.hidden_size).max(config.vocab_size);
+        * (tp_prefill_chunk() * config.hidden_size).max(config.vocab_size);
     let ring_cfg = tp_ring::schedule::RingConfig {
         rank,
         world,
@@ -644,7 +654,7 @@ impl TpEngine {
         let mut probs: Vec<f32> = Vec::new();
 
         let session = sessions.get_mut(&sid).unwrap();
-        let chunks: Vec<&[u32]> = token_ids.chunks(TP_PREFILL_CHUNK).collect();
+        let chunks: Vec<&[u32]> = token_ids.chunks(tp_prefill_chunk()).collect();
         let mut finished = false;
         for (ci, chunk) in chunks.iter().enumerate() {
             let is_last = ci == chunks.len() - 1;
