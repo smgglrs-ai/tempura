@@ -1,3 +1,174 @@
+**STATUS 2026-12-09j (branch `ggml-displace` — WAVE-1 STEP 5
+COMPLETE: the FIRST SIMD TIER-B admission — the live Q4_0/Q8_0 x86 AVX2
+dots (`kernels/src/ggml/vec_dot_avx2.rs`) formalized under the
+seven-artifact template's divergent-optimized tier. Route: FORMALIZE —
+fn bodies UNTOUCHED (the AVX2 dots are the shipping hot path for these
+formats; Kani cannot see SIMD bodies regardless, and the proofs ride the
+already-Tier-A scalar twins — the "an unverified port buys nothing"
+discipline cuts BOTH ways here: rewriting the AVX2 bodies would risk
+the serving numbers for zero verification gain). The class work is the
+round's heart: the f32 lane-reassociation divergence is REAL and PINNED
+BY CONSTRUCTED COUNTEREXAMPLES — scalar 1.0 vs AVX2 0.0 on identical
+input bits, both formats — measured <= 2.7e-7 on representative data at
+decode AND prefill scale, and the registry's first NON-ZERO-TOLERANCE
+rows (1e-4 regression band) document it. All local gates green (kernels
+--lib 556/0, crossval 52/52 STRICT, kernel-verify 41/41, workspace
+-bench-gpu 1059/0); the step-4 fishtank Kani batch stays QUEUED — the
+box never freed up (four checks, load 10.6 -> 13.9 -> 12.1, a foreign
+pd_eval at ~10-13 cores throughout).)**
+
+- **(0) THE ROUTE + THE LIVE-SET AUDIT.** FORMALIZE, not rewrite: the
+  two dot bodies (`vec_dot_q4_0_q8_0_avx2` vec_dot_avx2.rs:47,
+  `vec_dot_q8_0_q8_0_avx2` :89) are byte-identical to the pre-round tree;
+  every artifact except the bisect is ADDITIVE (types, tests, rows). The
+  live-set audit findings:
+  - **The production seam is mul_mat::vec_dot_best's RUNTIME dispatch**
+    (mul_mat.rs:4, `is_x86_feature_detected!("avx2" && "fma")` matching
+    straight to the raw AVX2 fns) — NOT the compile-time `_dispatch`
+    wrappers. The wrappers (vec_dot_avx2.rs:1255/:1264 pre-round) are
+    consumed only by kernel-verify's comparison arms. Either way the
+    selection is HOST-PINNED: on this laptop (AVX2+FMA, no AVX-512/VNNI)
+    exactly ONE variant per format is reachable at runtime, and the
+    q4_0/q8_0 dispatch wrappers NEVER route vnni/avx512 — the admitted
+    plain-AVX2 arm is the only arm that exists for these formats on ANY
+    x86 host. The bisect therefore lands in vec_dot_best (where
+    production actually routes).
+  - **`vec_dot_q4_0_q8_0_vnni` (vec_dot_avx2.rs:863) is UNREFERENCED** —
+    zero callers anywhere (grep-audited: only its definition). It is not
+    "cfg-gated out" but never-wired/never-validated: NO registry row,
+    its own class measurement required if any host ever wires it;
+    disposition = wave-2 dead-code with its neighbors. (The Q4K/Q6K
+    pair/4x2/4x4 VNNI+AVX-512 micro-tile kernels ARE live — steps 6-8,
+    out of this round's scope.)
+- **(1) THE CLASS WORK — measured, then pinned by construction.**
+  - **Measured through the registry-grade compare, both scales.** The
+    standing 1-64-block arm (kernel-verify
+    `vec_dot_avx2_fast_paths_vs_scalar_registry`, rel_tol 1e-4): <=
+    3.1e-7, unchanged. NEW decode/prefill-scale arm
+    (`vec_dot_avx2_decode_prefill_scale_vs_scalar_registry`
+    kernel-verify/src/lib.rs:2127; ns = 256/1024/4096/16384 = decode
+    k-shapes + a 512-block prefill-scale dot): q4_0 worst 2.126e-7
+    (k=16384), q8_0 worst 2.664e-7 (k=16384) — **the class does NOT
+    grow with k on representative data** (seeded random valid blocks +
+    real-quantizer activations, the compare_vec_dot convention).
+  - **CONSTRUCTED COUNTEREXAMPLES (the quantize.rs:587/613 precedent;
+    the tests are the class's proof of existence).**
+    `avx2_q4_0_lane_reassociation_counterexample`
+    (vec_dot_avx2.rs:2516) + `avx2_q8_0_lane_reassociation_counterexample`
+    (:2581). Mechanism: the scalar arm sums each block's FULL exact-i32
+    dot as ONE f32 term, sequentially; the AVX2 arm keeps EIGHT per-lane
+    f32 chains (fmadd of the lane's i32 partial per block, one hsum at
+    the end) — the integer lanes are exact and identical on both sides,
+    the divergence is purely WHERE the f32 roundings land. Block A
+    cancels WITHIN itself (block sum 0, scalar term 0) but spreads +M /
+    -M across lanes 0/1; block B contributes a single tiny lane-0 term
+    (block sum 1). The scalar sees the cancellation early and keeps
+    block B's 1.0; the AVX2 lane chain ABSORBS it — d_A*M engineered to
+    [2^24, 2^25) with an EVEN significand (q4_0: d_A=8192, M=3556 =
+    29130752; q8_0: d_A=512, M=64516 = 33032192) so the RNE tie of
+    d_A*M + 1 rounds back down to d_A*M — then the lanes cancel
+    exactly: **scalar 1.0 vs AVX2 0.0, bitwise, identical input bits**.
+  - **FRICTION (one probe round, recorded for every later SIMD
+    admission): derive lane partials from the DEQUANT VALUE, never from
+    the raw nibble. The first q4_0 cut used nibble 0x7 (= value -1
+    after the -8 offset — the forgotten offset) and the probe measured
+    lane0 = -508 instead of +3556; fixed to nibble 0xF (value +7). The
+    probe discipline that caught it: single-block A-alone / B-alone /
+    A-then-B runs printing the lane decomposition before pinning
+    expected values.**
+  - **HONEST BOUND SEMANTICS.** Adversarial cancellation makes the
+    relative difference UNBOUNDED (the counterexample IS 100%) — the
+    registry rows' 1e-4 is a measured REGRESSION band on representative
+    data (two-plus orders above the 2.7e-7 worst), the same convention
+    as the standing compare-arm tolerance; the row doc comments state
+    exactly this, so nobody can read 1e-4 as a worst-case guarantee.
+    0.0 is NOT claimed — the template's "no 0.0 without a pinned class"
+    rule applied in reverse.
+- **(2) THE REGISTRY ROWS + THE BISECT.**
+  - **Rows**: `Avx2VecDotQ4_0Q8_0` / `Avx2VecDotQ8_0Q8_0` (new
+    cfg(x86_64) unit structs, vec_dot_avx2.rs:1304/:1309) implement
+    `VerifiedEquivalent<ScalarVecDotRegistry>` at 1e-4, tier Tested;
+    kernel-verify's `verified_equivalent_registry` grows 10 -> **12**
+    (x86_64-gated `rows.extend`, :2683). The Tier-B chain is explicit in
+    the row comments: AVX2 ~= scalar (measured band + the
+    counterexamples pin the class), scalar == ggml (the bit-exact
+    crossval — which routes through the SCALAR registry dispatcher, so
+    the SIMD arm's ggml relationship is VIA the scalar twin; verified
+    the crossval gates call `super::vec_dot` directly and never the
+    SIMD seam).
+  - **Bisect**: `TEMPURA_NO_AVX2_DOT=1` in mul_mat::vec_dot_best — the
+    TEMPURA_NO_NEON_DOT OnceLock pattern (env read ONCE per process,
+    per-dot atomic load; both Q4_0/Q8_0 match arms guarded, Q4K/Q6K
+    untouched). **Wiring proof = a child-process test** (mul_mat.rs
+    :926/:1015/:1021): the parent re-executes the test binary with
+    `--exact`, once with the env (child must produce the SCALAR value
+    1.0 through the production seam) and once without (AVX2 0.0) — the
+    counterexample doubles as the arm discriminator, so a wrong-arm
+    answer cannot pass either child; under a plain full-suite run the
+    child asserts the DEFAULT (AVX2) arm — a live seam regression test.
+    The fresh process is REQUIRED: an in-process env mutation would
+    race the OnceLock against every other test (recorded — the natural
+    first design fails silently under --test-threads>1).
+  - **PERF-NEUTRALITY (release, measured; a temporary #[ignore] probe,
+    since removed)**: raw AVX2 k=256 dot 18.25 ns/dot;
+    vec_dot_best 20.45 ns/dot (wrapper delta 2.20 ns — the PRE-EXISTING
+    detection+match+cast cost); the added OnceLock read **0.297 ns/dot
+    isolated** — sub-noise: rep-to-rep jitter of the raw dot itself
+    measured 7.6 -> 18.3 ns (frequency scaling, 2.4x). Verdict:
+    neutral; the body is untouched and the dispatch change is a cached
+    branch.
+- **(3) KANI / VERUS / PROPTEST — NOTHING NEW FOR THE SIMD BODIES, BY
+  DESIGN.** Kani cannot see SIMD bodies; the proofs ride the scalar
+  twins: the q4_0/q8_0 scalar no-panic harnesses (vec_dot.rs:1984/:2002,
+  standing fishtank-verified set), the bit-exact C-vector crossval, and
+  the existing Verus module/proptests that cover the scalar arms. The
+  round AUDITED the touched surface for non-SIMD support code (the
+  dispatch wrappers + the bisect): pure routing, no index arithmetic —
+  no harness ordered (conservative call per the round instructions).
+  The in-file q4_0/q8_0 AVX2-vs-scalar unit tests were strengthened
+  from a loose abs-0.01 gate to the registry-grade band (rel 1e-4, the
+  compare arm's grader convention; measured 0 at those fixtures).
+- **(4) GATES AT THE ROUND'S TIP**: kernels --lib **556/0** (2 ignored;
+  552 + 2 counterexamples + 2 bisect tests); crossval **52/52** under
+  TEMPURA_CROSSVAL_STRICT=1 (UNCHANGED — this round adds no
+  scalar-semantics change and no new C vectors: the C-vector oracle
+  encodes ggml's SCALAR kernels, and the SIMD relationship is carried
+  by the Tier-B rows, not by crossval); kernel-verify **41/41** (40 +
+  the decode/prefill-scale arm); workspace --exclude bench-gpu
+  **1059/0** (26 ignored; 1054 + 5). Verus NOT re-run (no Verus module
+  or drift-bound struct changed — kernels edits are additive tests +
+  new untracked unit structs; the block-layout drift binding is
+  untouched). Commit: 18ae14c (code, pushed), this entry (docs).
+- **(5) THE FISHTANK STEP-4 KANI LEG — STILL QUEUED, occupied,
+  recorded.** Four checks across the round (23:22/23:27/23:35/23:39):
+  load 10.6 -> 10.49 -> 13.91 -> 12.10-12.55; a foreign pd_eval
+  (Qwen3-0.6B-Q8_0 wikitext, same process throughout, ~1000-1280% CPU)
+  — never below ~half the 20 cores, so per the deferral protocol the
+  QUEUED step-4 batch (8 harnesses at 8a0c371) ships still-QUEUED and
+  this round's Kani needs are EMPTY by design (SIMD bodies get none).
+  The warm worktree `kani-displace-w1` stays PRE-SYNCED to 8a0c371 —
+  nothing this round adds harnesses, so the step-4 batch runs there
+  unchanged; run it one harness at a time under the systemd-run cap
+  when a round observes sustained load < ~10.
+- **(6) RECORDED FOLLOW-UPS**: (a) **NEXT: wave-1 steps 6-8** per the
+  2026-12-09c order — the Q5_K/Q6_K/Q4_K row-wise AVX2 families (same
+  recipe, bigger surface: the live pair/4x2/4x4 VNNI + AVX-512
+  micro-tile GEMV kernels + gemv_q4k_8x8 each get their own class
+  measurement + counterexample per kernel family, and the AVX-512 arms
+  are the first variants NOT reachable on this laptop — fishtank-class
+  hosts reach them); (b) vec_dot_q4_0_q8_0_vnni is never-wired —
+  wave-2 dead-code disposition, own measurement if ever wired; (c) the
+  AVX2 dot fns are `#[target_feature(enable = "avx2")]` WITHOUT "fma"
+  yet call `_mm256_fmadd_ps` — a latent portability wart (compiles only
+  because every build host has FMA behind target-cpu=native; an
+  avx2-without-fma target would fail the build). Changing the enable
+  list touches the kernel fn attributes — deferred to the steps 6-8
+  round that owns the file's kernel set; (d) the strengthened in-file
+  fixture tests still run tiny single-block inputs — the decode-scale
+  coverage lives in kernel-verify (fine as-is; noted so the next reader
+  knows where the real band gates live).
+
+
 **STATUS 2026-12-09i (branch `ggml-displace` — WAVE-1 STEP 4
 COMPLETE: the legacy scalar-only basic quants (Q4_1/Q5_0/Q5_1) AND the
 micro-FP formats (MXFP4/NVFP4) are ADMITTED through the seven-artifact
