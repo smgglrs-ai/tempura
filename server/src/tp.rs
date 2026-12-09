@@ -61,16 +61,16 @@ use tokio::sync::mpsc;
 
 /// Prefill chunk (mirror of `engine_task::PREFILL_CHUNK_SIZE`; the TP
 /// wire is sized at `world * max(chunk * hidden, vocab)` elems, NOT
-/// max_seq_len). Tunable via TEMPURA_TP_PREFILL_CHUNK — the ring's
-/// loopback throughput at large collectives makes 512-token chunks
-/// ring-bound (round-24's measurement: 4 MiB collectives ~28 ms
-/// loopback); 128 keeps the collectives in the sub-ms class.
+/// max_seq_len). Tunable via TEMPURA_TP_PREFILL_CHUNK. Chunking is
+/// numerics-neutral (every token's rows compute identically); 256 is
+/// the measured loopback optimum (64/928, 128/993, 256/1211, 512/1183
+/// tok/s at pp512, round 26).
 pub fn tp_prefill_chunk() -> usize {
     std::env::var("TEMPURA_TP_PREFILL_CHUNK")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(128)
+        .unwrap_or(256)
 }
 
 const DEFAULT_MAX_SESSIONS: usize = 8;
