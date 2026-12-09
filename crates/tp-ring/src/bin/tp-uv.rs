@@ -203,6 +203,18 @@ fn pair_server(dev: &str, tcp_port: u16) {
         }
         lo * 4096
     };
+    // every write targets the same tail window — probe it directly.
+    let tail_region = SERVER_BUF - 4 * 1024 * 1024;
+    let tail_nonzero = |buf_from: usize| -> usize {
+        let mut c = 0usize;
+        let base = buf_from.min(tail_region);
+        for i in (0..SERVER_BUF - base).step_by(4096) {
+            if unsafe { *mem_ptr.add(base + i) } != 0 {
+                c += 1;
+            }
+        }
+        c
+    };
     let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(10);
     loop {
         let v = unsafe { std::ptr::read_volatile(tail) };
@@ -211,7 +223,12 @@ fn pair_server(dev: &str, tcp_port: u16) {
         }
         if last_report.elapsed() > std::time::Duration::from_secs(2) {
             last_report = std::time::Instant::now();
-            eprintln!("pair-server: progress ~{} MiB after {:?}", probe(SERVER_BUF / 4096) / (1024 * 1024), t0.elapsed());
+            eprintln!(
+                "pair-server: tail 4MiB pages hit={} prefix~{}MiB after {:?}",
+                tail_nonzero(tail_region),
+                probe(SERVER_BUF / 4096) / (1024 * 1024),
+                t0.elapsed()
+            );
         }
         if t0.elapsed() > std::time::Duration::from_secs(300) {
             panic!("server: marker timeout");
