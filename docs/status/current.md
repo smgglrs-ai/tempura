@@ -1,3 +1,23 @@
+**STATUS 2026-12-09c (branch tp-uverbs): THE PURE-RUST UVERBS SPIKE —
+write-ABI bring-up COMPLETE + loopback GREEN + the cross-node reference
+measured. Full entry: docs/status/tp-uverbs-spike.md (the commit messages
+on tp-uverbs are the debug log — eight distinct write-ABI bugs found+fixed
+against kernel source v6.12: in_words includes the hdr, the cmd enum,
+the v2 alloc_ucontext + 4K_UAR lib cap, bytewise bf_reg_size, the alloc_pd
+UHW-out pdn, create_qp uidx=0xffffff, the kernel-numbers modify_qp mask,
+RDMA_WRITE=0x08; plus PROT_WRITE=0x2, RQ WQEs are dseg arrays, the
+ctrl->raddr->dseg WQE, CQE slot init/owner-phase, the bfreg gross decode).
+GREEN: `tp-uv` loopback oracle twin (write-ABI context→QP dance, imm-write,
+comp-channel event, both CQEs, bit-verified payload) 5/5 stable. GREEN:
+oracle/uvpair.c (libibverbs twin) = 12.09 GB/s 9b99↔a772 (over UCX's
+11.6 ceiling) — and it exposed the mandatory exchange of the responder's
+buffer VA. OPEN: our Rust pair's imm-write DATA LANDS cross-process
+(tail-verified) but the responder's RecvRdmaImm CQE never surfaces →
+RNR/infinite-retry stall after ~1 message; responder CQEs DO poll for
+error classes. Next: the responder imm-CQE gap, then the GB/s + latency
+head-to-head, then the tp-ring RingWire on WRITE_WITH_IMM (the imm tag is
+already the ring's notif shape) and the N=2 bit-exact gates.**
+
 **STATUS 2026-12-09b (NO BRANCH, NO CODE — strategy session, prompted by
 the Atlas comparison (Avarok-Cybersecurity/atlas: pure-Rust-runtime /
 CUDA-C++-kernels GB10 engine, measurement-gated, zero formal

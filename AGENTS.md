@@ -188,6 +188,8 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   (the 32B Q4_K_M's shards were "missing"); tp_gate --quant loads via
   the mmap-typed loader (the f32 dequant of a 32B is 131 GB — OOM).
 
+**tp-uverbs SPIKE (branch tp-uverbs, 2026-12-09): the pure-Rust /dev/infiniband/uverbs* write-ABI transport in crates/tp-ring (feature `uverbs`, zero deps) — kernel-validated control plane, loopback two-QP dance GREEN (tp-uv probe), cross-node libibverbs twin (oracle/uvpair.c) 12.09 GB/s 9b99↔a772; status: docs/status/tp-uverbs-spike.md.**
+
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
 inference the flagship verification showcase.
