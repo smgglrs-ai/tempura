@@ -54,10 +54,8 @@ fn main() {
     println!("both QPs RTS");
 
     // recv on qp2 (consumed by the WRITE_WITH_IMM)
-    eprintln!("[dbg] posting recv");
     qp2.post_recv(mem_ptr as u64, lkey).expect("post_recv");
     // the write: 4096 B from mem[0..] to remote mem+8192 (own MR), imm tag
-    eprintln!("[dbg] posting write");
     qp1.post_write(
         &mut cq,
         Some(0x11223344),
@@ -71,44 +69,31 @@ fn main() {
     .expect("post_write");
 
     // arm BEFORE waiting (the CQE may already be there) — the oracle order.
-    eprintln!("[dbg] arming cq");
     cq.arm(false);
-    // [dbg] poll loop: any CQE (incl. error syndromes) in the first 10s?
-    for i in 0..1_000_000u64 {
-        match cq.poll().expect("poll") {
-            Some(wc) => println!("[dbg] wc after {i} spins: {wc:?}"),
-            None => {
-                if i % 200_000 == 0 {
-                    eprintln!("[dbg] poll {i}: empty (cons_index {})", 0);
-                }
-                std::thread::yield_now();
-            }
-        }
-        if i > 600_000 {
-            break;
-        }
-    }
-    eprintln!("[dbg] waiting comp event");
     let _ev_cq = UvCq::wait_event(&comp).expect("comp event");
     println!("comp-channel event delivered");
 
-    for expected in 0..2u32 {
-        let mut got = 0;
-        while got < expected + 1 {
-            match cq.poll().expect("poll") {
-                Some(UvWc::Send(tag)) => {
-                    println!("wc: send tag={tag:#x}");
-                    got += 1;
-                }
-                Some(UvWc::RecvRdmaImm(imm)) => {
-                    println!("wc: recv write-imm imm={imm:#x}");
-                    got += 1;
-                }
-                Some(UvWc::Err(op, syn)) => panic!("wc error op={op} syndrome={syn:#x}"),
-                None => std::thread::yield_now(),
+    // drain exactly the two completions (send + write-imm recv).
+    let mut got_send = false;
+    let mut got_recv: Option<u32> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while (!got_send || got_recv.is_none()) && std::time::Instant::now() < deadline {
+        match cq.poll().expect("poll") {
+            Some(UvWc::Send(tag)) => {
+                println!("wc: send tag={tag:#x}");
+                got_send = true;
             }
+            Some(UvWc::RecvRdmaImm(imm)) => {
+                println!("wc: recv write-imm imm={imm:#x}");
+                got_recv = Some(imm);
+            }
+            Some(UvWc::Err(op, syn)) => panic!("wc error op={op} syndrome={syn:#x}"),
+            None => std::thread::yield_now(),
         }
     }
+    assert!(got_send, "no send completion");
+    let imm = got_recv.expect("no recv completion");
+    assert_eq!(imm, 0x1122_3344, "immediate tag mismatch");
 
     let mut bad = 0;
     for i in 0..4096usize {
