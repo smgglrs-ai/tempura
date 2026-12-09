@@ -987,7 +987,11 @@ impl UvCq {
         if (op_own & CQE_OWNER_MASK) != phase || opcode == CQE_INVALID {
             return Ok(None);
         }
-        let syndrome = self.buf.rd32be(slot);
+        // error CQE layout: struct mlx5_err_cqe — vendor_err_synd@0x32,
+        // syndrome@0x33, s_wqe_opcode_qpn@0x34 (mlx5dv.h)
+        let syndrome = self.buf.rd8(slot + 0x33) as u32
+            | (self.buf.rd8(slot + 0x32) as u32) << 8
+            | (self.buf.rd32be(slot + 0x34) as u32) << 16;
         let imm = self.buf.rd32be(slot + CQE_IMM);
         let wc = match opcode {
             CQE_RESP_WR_IMM => {
@@ -1043,7 +1047,7 @@ impl UvCq {
             let op_own = self.buf.rd8(slot + CQE_OP_OWN);
             let phase_would_match = (op_own & 1) as u32 == (((i as u32) >> log2) & 1);
             s.push_str(&format!(
-                "  slot {:3}: op_own={:#04x} opcode={:#x} own={} phase_here={}_MATCH qpn={:#x} wctr={:#x} byte_cnt={:#x} imm={:#x} hdr={:02x?}\n",
+                "  slot {:3}: op_own={:#04x} opcode={:#x} own={} phase_here={}_MATCH qpn={:#x} wctr={:#x} byte_cnt={:#x} imm={:#x} err[32..36]={:02x?} hdr={:02x?}\n",
                 i,
                 op_own,
                 op_own >> 4,
@@ -1053,6 +1057,9 @@ impl UvCq {
                 self.buf.rd16be(slot + CQE_WQE_COUNTER),
                 self.buf.rd32be(slot + CQE_BYTE_CNT),
                 self.buf.rd32be(slot + CQE_IMM),
+                (0x30..0x38)
+                    .map(|j| self.buf.rd8(slot + j))
+                    .collect::<Vec<u8>>(),
                 (0..8)
                     .map(|j| self.buf.rd8(slot + j))
                     .collect::<Vec<u8>>()
