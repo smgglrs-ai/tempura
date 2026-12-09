@@ -336,7 +336,7 @@ fn pair_server(dev: &str, tcp_port: u16) {
                     qp.post_recv(mem_ptr as u64, lkey, rwqe_len).expect("repost recv");
                 }
                 UvWc::Send(_) => {}
-                UvWc::Err(o, sy) => panic!("server wc err {o} {sy:#x}"),
+                UvWc::Err(o, sy) => panic!("server wc err {o} {sy:#x}\n{}", cq.debug_slots(8)),
             }
         }
         if t0.elapsed() > std::time::Duration::from_secs(stall_secs) {
