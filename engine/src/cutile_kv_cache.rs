@@ -1314,7 +1314,7 @@ impl CutileKvCache {
             for (ti, src) in [(2 * layer, k_src), (2 * layer + 1, v_src)] {
                 unsafe {
                     let rc = cuda_core::sys::cuMemcpyDtoHAsync_v2(
-                        dst.add(ti * tensor_bytes),
+                        dst.add(ti * tensor_bytes) as *mut _,
                         src,
                         tensor_bytes,
                         self.stream.cu_stream(),
