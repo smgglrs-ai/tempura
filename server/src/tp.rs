@@ -317,6 +317,9 @@ impl TpHub {
                 Ok(WorkerFrame::Hello(false)) => {
                     return Err(format!("tp worker {peer} reported a failed startup"));
                 }
+                Ok(WorkerFrame::Ack { .. }) => {
+                    return Err(format!("tp worker {peer}: unexpected ACK at hello"));
+                }
                 Err(e) => return Err(format!("tp worker {peer} hello: {e}")),
             }
             eprintln!("tp: worker {i} ({peer}) joined");
