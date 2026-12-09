@@ -1,3 +1,108 @@
+**STATUS 2026-12-09c (branch `ggml-displace` off origin/main @ ef44697 —
+THE DISPLACEMENT TRANSITION PLAN: the 2026-12-09b strategy turned into
+an executable plan by a six-agent audit (dispatch inventory, verification
+perimeter, aarch64/NEON precedent, oracle-chain coverage, rustpure
+grammar-reach, dead-code supersession archaeology). The 2026-12-09b
+entry is AMENDED IN PLACE above (three stale claims corrected); this
+entry is the plan the branch executes.)**
+
+- **(0) THE AUDIT'S HEADLINE FINDINGS.** (a) ORACLE CHAIN NOT READY:
+  vec_dot — the first wave's core — has ZERO live C-vector coverage
+  (the only dot vector ever generated is a re-derived f32 loop,
+  unconsumed; q4_0/q4k/q6k_dot_result.bin are orphans), the crossval
+  tests FAIL OPEN (missing .bin = SKIP = vacuous pass), and existing
+  gates are tolerance-based where dequant/q8-quantize are deterministic
+  and could be bit-exact. (b) NO GGML-LEVEL KERNEL HAS EVER BEEN
+  ADMITTED at vec_dot granularity — the verified_equivalent_registry's
+  7 rows are all trait-level (MatMulQ/Attention/RMSNorm); kernel-verify
+  has no compare_\* method below that. (c) Verus drift detection does
+  NOT bind quant block layouts (a BlockQ4K change in blocks.rs is
+  mechanically caught by nothing). (d) The difficulty ladder: dequant
+  rows friendliest (30 existing Kani harnesses, C vectors for 5
+  formats) -> quantize rows (7 harnesses) -> scalar-generic vec_dots
+  (slice-based already; the rewrite kills the Vec-collect grind shape
+  + the from_raw_parts seam) -> SIMD bodies (NEVER proof-touched — no
+  harness anywhere runs SIMD under Kani; the admission strategy is the
+  established one: prove the scalar twin + integer-algebra lemmas,
+  admit the SIMD arm as divergent-optimized per design decision #7).
+  (e) rustpure's two admission tiers: Tier A = Lean-verified swap
+  (kpar8_db/db_batch twins are PRODUCTION, bit-identical and FASTER
+  than PTX); Tier B = unverified-oxide port admitted by
+  output-identity (the moe_route template: same entry name + same
+  raw-pointer ABI, loader preference + bisect env, crate self-test,
+  wiring test proving the oxide module loaded, ppl-identical model
+  gate). Discipline: "an unverified port buys nothing" — port for
+  proof, portability, or fusion headroom, never for stable
+  probe-gated kernels.
+- **(1) PHASE 0 — ORACLE HARDENING + PRIZE-SIZING (prerequisite,
+  ~1-2 days; laptop for generation, fishtank for nothing heavy).**
+  (a) Wire -lggml-cpu + the ggml_vec_dot_\*_generic SCALAR symbols
+  into tests-ggml/gen_test_vectors.c (the single highest-leverage
+  change: ~10 lines C + ~25 lines Rust per op; the oracle is the
+  scalar semantics, SIMD variants admitted against scalar + documented
+  ulp class — the NEON precedent's model); (b) clone the existing
+  blocks for q8_1 / Q5_K / Q2_K / Q3_K vectors (+ the IQ family after
+  an export audit — the IQ2_XXS/XS/IQ1\* quantize refs may carry
+  imatrix/grid prerequisites); (c) a multi-block arm (k>=1024) for
+  block-stride bugs; (d) TEMPURA_CROSSVAL_STRICT=1 fail-closed mode +
+  bit-exact tightening where deterministic; (e) pin the llama.cpp
+  checkout (checked-in tests-ggml/LLAMA_SHA + mismatch failure) and
+  fix the build/ vs build-laptop/ path breakage; (f) delete the three
+  orphan dot-result bins; (g) THE IQ-PREFILL DISCRIMINATOR — bench an
+  IQ-quantized model's CPU pp512 vs llama.cpp with its iqp path
+  engaged (fishtank, one afternoon): gap >= ~2x earns a wave-2 IQ
+  slot (iqp_llama.rs + upstream as oracle, idiomatic kernels as the
+  shipping path); ~20% means scalar is fine.
+- **(2) PHASE 0b — VERIFICATION INFRASTRUCTURE (~1 round).** (a) a
+  new kernel-verify compare_\* method for vec-dot-level pairs (the
+  existing arms are all forward_b_transposed-shaped); (b) a
+  bit-exact/integer-exact tolerance-class precedent row (the
+  CpuPagedAttention max_relative_error()=0.0 pattern, first use on a
+  quantized kernel); (c) extend run-verus.sh check_struct_fields to
+  bind the quant block layouts.
+- **(3) PHASE 1 — THE FIRST WAVE, in dependency order** (each kernel
+  carries the SEVEN-ARTIFACT admission: VerifiedEquivalent impl +
+  DualPipeline arm + registry row + Kani harness + Verus module in
+  the run-verus.sh MODULES list + proptest + crossval/unit gates; two
+  tiers per kernel — the proven scalar twin is Tier A, the SIMD arm
+  above it is Tier B output-identity):
+  1. quantize.rs (545 ln, LOW hostility, max fan-in — every mul_mat
+     quantizes activations through it);
+  2. dequantize.rs per-format rows (friendliest; C vectors exist for
+     Q4_0/Q4K/Q6K/IQ4XS/IQ4NL — admit where covered first);
+  3. ternary refs (q2_0/q1_0/tq1/tq2 + vec_dot_neon.rs — the
+     Kani-decidable showcase; the GB10 decode path runs this);
+  4. vec_dot.rs registry + scalar-only formats (Q2_K/Q3_K/Q4_1/Q5_0/
+     Q5_1 — pure win, no optimized twin to bit-match);
+  5. Q4_0/Q8_0 x86 fast paths (~200 ln live — the first SIMD
+     displacement, proves the Tier-B recipe);
+  6. Q5_K (one live kernel_table slot, 105-ln AVX2 fn);
+  7. Q6_K row-wise (narrower than Q4_K; repack x8 arms stay oracle);
+  8. Q4_K row-wise (largest, highest caller count; repack_llama2 x8
+     GEMM arms stay oracle — the one cross-cutting coupling);
+  9. IQ\* family (mark/dispose the dead translations per the audit);
+  10. mul_mat.rs driver (structural unsafe — parallelism, not
+      numerics; last).
+  The quantized.rs GEMV/prefill-dot core (q4k_dot_q8_scalar,
+  q6k_dot_block — the named aarch64 pp512 bottleneck) is IN SCOPE as
+  the co-benefit carrier: wave-1 steps 3-8 create the proven scalar
+  twins those arms route through, the NEON tiers above them close the
+  perf debt, and the f16-KV re-enable on aarch64 rides the same work
+  (integer-domain + boundary f16 conversion per the vec_dot_neon.rs
+  Q2_0 precedent).
+- **(4) RESOURCE PROTOCOL (shared hosts, standing rules).** Kani on
+  fishtank ONLY under systemd-run MemoryMax=32G + timeout; NEON
+  benches + aarch64 test runs on gx10-a772; d33b OFF-LIMITS; check
+  whether the foreign vLLM fleet still occupies the GB10s before
+  scheduling; git-bundle sync for the GB10s; single-instance +
+  memory pre-flight before every shared-host run; the laptop carries
+  crossval generation + Verus + light tests.
+- **(5) SUCCESS CRITERIA per kernel (non-negotiable).** Seven
+  artifacts complete; bit-exact or documented-ulp-class under strict
+  crossval; DualPipeline arm green; registry row compiles + asserts;
+  x86 perf unchanged; NEON bench where applicable; the standing
+  battery (ppl-gate anchors, workspace tests) unchanged.
+
 **STATUS 2026-12-09b (NO BRANCH, NO CODE — strategy session, prompted by
 the Atlas comparison (Avarok-Cybersecurity/atlas: pure-Rust-runtime /
 CUDA-C++-kernels GB10 engine, measurement-gated, zero formal
@@ -32,10 +137,17 @@ This entry is the plan a future session picks up.)**
   arithmetic, macro-expanded control flow) — expensive in Kani, nearly
   hostile to Verus; the same math in slices/iterators/checked indexing
   is where the 640-proof-function machinery compounds. (b)
-  PORTABILITY: the aarch64 port is paying the translation tax RIGHT NOW
-  (44+ errors: unstable f16/NEON stdarch on the pinned nightly, x86-only
-  vec_dot/gemm symbols outside their cfg gates); C-shaped x86 SIMD does
-  not port. (c) FUSION: the translation's function boundaries are
+  PORTABILITY (CORRECTED 2026-12-09c — the round-21-era "44+ errors"
+  text was STALE): the aarch64 port MERGED into main at 33875ca
+  (2026-12-08d; builds clean, kernels 536/0 on gx10-a772 dotprod
+  hardware) — the residual debt is PERF + PROOF, not build errors:
+  scalar fallbacks where x86 has AVX2, NEON for only 5 of ~12 vec_dot
+  families, the aarch64 build bound to nightly for unstable f16
+  stdarch, f16 KV disabled (2x KV memory). C-shaped x86 SIMD still
+  does not port; displacement retires exactly this debt (integer-
+  domain idiomatic kernels + boundary f16 conversion are stable-
+  toolchain and provable — the vec_dot_neon.rs Q2_0 precedent,
+  bit-identical on real hardware). (c) FUSION: the translation's function boundaries are
   llama.cpp's boundaries — every fused kernel (RMSNorm+q8snap,
   residual+RMSNorm+q8snap, the GLU-fused mmq epilogue) already departs
   them.
@@ -56,11 +168,40 @@ This entry is the plan a future session picks up.)**
   frozen-semantics kernels pinned by C vectors stop needing it.
 - **(5) FIRST WAVE (priority = proof-hostile ∩ portability-blocker ∩
   fusion-departed).** The vec_dot/GEMV core + the quant dequants
-  qualify on all three counts — and they are exactly what the aarch64
-  port is blocked on, so the displacement and the port SHARE a work
-  queue (one idiomatic-and-proven kernel retires both debts at once).
-  The threadpool/tinyBLAS translation can live as oracle indefinitely
-  (not on the proof or port critical path).
+  qualify on all three counts — and they carry the aarch64 PERF+PROOF
+  debt (per the (2b) correction), so the displacement and the port
+  SHARE a work queue (one idiomatic-and-proven kernel + its NEON tier
+  retires both debts at once).
+- **(5b) LIVE-SURFACE CORRECTION (2026-12-09c, six-agent audit).** The
+  first wave is SMALLER than this entry assumed: only ~45% of ggml/ is
+  live. On the shipping path only the q4_K/q5_K/q6_K AVX2 kernels in
+  quants_llama.rs are live; Q2_K/Q3_K/Q4_1/Q5_0/Q5_1 and ALL IQ\* serve
+  through the scalar registry (the AVX2 translations for them exist but
+  were never wired). ~28k of 51.4k lines (the threadpool, tinyBLAS
+  sgemm, simd_\*, ops_llama2..9, dead repack variants, iqp_llama,
+  quants_llama_avx/avx512/scalar, mul_mat_llama) have ZERO non-test
+  external references — and the audit's git archaeology shows they are
+  NOT displaced code but NEVER-WIRED surplus from the single
+  completeness wave (llama-cpu-translation, merged 7f035e1 2026-10-07,
+  "all 137 ops"): staticpar PREDATES the threadpool translation by four
+  days; the engine's elementwise predates ops_llama2..9; mul_mat.rs
+  predates mul_mat_llama by three months. DISPOSITION (revising (5)'s
+  original "threadpool/tinyBLAS can live as oracle indefinitely" —
+  they cannot be oracles for anything, nothing routes through them):
+  DELETE ~25k (never referenced at any commit, aarch64 compile tax
+  already paid once fixing simd_llama_remaining, duplicates the
+  C-vector + upstream-C oracle chain), KEEP iqp_llama.rs (the only
+  IQ-panel implementation; upstream iqp.cpp is CURRENT and targets
+  batched-IQ prefill, a real gap since IQ\* is scalar-only today) +
+  quants_llama_avx.rs (the only IQ/MXFP4/NVFP4 SIMD in the tree,
+  plain-AVX class — reference for a future IQ-SIMD wave). Wiring the
+  never-wired set was considered and REJECTED: never-wired =
+  never-validated (the live translation's own Q5_K/legacy-nibble bugs
+  survived months OF WORKLOAD exposure), wiring sgemm would flip the
+  prefill numerics class, and the admission cost of wiring equals the
+  admission cost of displacing — but leaves oracle-tier debt instead
+  of proven code. The IQ-prefill gap itself gets a MEASUREMENT before
+  any wave is scheduled (see the 2026-12-09c plan).
 - **(6) SCOPE NOTE — the same principle governs the GPU PTX tier.**
   Purity = proof coverage / TCB everywhere: hand-written PTX is the
   LEAST pure layer (unproven AND still trusting ptxas — PTX is an IR,
@@ -70,11 +211,21 @@ This entry is the plan a future session picks up.)**
   (`push_str`/`format!` entries); formalizing the builder into a typed
   IR (register classes, typed smem regions, layout descriptors) would
   let the Lean exporter emit obligations from the structured
-  representation without rewriting the instruction selection. Candidate
-  pilot: moe_route_sm120 (small, one warp, hand-written only because
-  cutile's type inference panicked — a toolchain limit, not a
-  fundamental). NOT a work item yet; recorded so the principle is
-  applied consistently across both CPU and GPU tiers.
+  representation without rewriting the instruction selection. Pilot
+  CORRECTION (2026-12-09c): rustpure (merged 2554bb3) ALREADY ported
+  moe_route_sm120 as an UNVERIFIED oxide kernel (output-identical via
+  the same-entry-name + same-9-param-raw-pointer ABI, loader
+  preference + TEMPURA_NO_OXIDE_MOE_ROUTE bisect, ppl IDENTICAL to the
+  PTX-route baseline) — the pilot's remaining value is CLOSING THE
+  PROOF GAP the port left open (the smem knock-out-round class = the
+  moe-twin Lean boundary), not the port itself. The grammar-reach
+  verdicts from that branch: qsa_topk_sm120 is the next cheap
+  moe_route-shaped port (host oracle + fallback in-tree); the mmq
+  tensor-core families and kv_scatter_write_rows twins are
+  structurally barred (mma fragments, cp.async edges, loaded-pointer
+  dereference outside mir-lower) — that barred set is the typed-PTX
+  embedding's constituency. NOT a work item yet; recorded so the
+  principle is applied consistently across both CPU and GPU tiers.
 - **(7) ZEOLITE ALIGNMENT — the same strategy is the engine-side half
   of the zeolite play** (../zeolite, the Rust-native Intel NPU stack;
   no code dependency by design). Three bridges, checked against

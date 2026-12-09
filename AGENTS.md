@@ -27,11 +27,13 @@ gx10-d33b.local (192.168.1.93); aarch64 Grace-Blackwell (sm_121), 20 cores,
 UCX for device-adjacent transfers), driver 620.70.10, CUDA 13.5 (nvcc at
 /usr/local/cuda-13.5/bin, OFF PATH), RHEL 10.3, rustc 1.100.1 + the pinned
 nightly-2026-04-03 aarch64. **d33b IS OFF-LIMITS** (a 59 GB vLLM engine runs
-there — read-only checks only; never build/bench/load it). **origin/main does
-NOT build on aarch64** until the aarch64-port branch merges (44+ errors in
-tempura-kernels: unstable f16/NEON stdarch on the pinned nightly, x86-only
-vec_dot/gemm symbols referenced outside their cfg gates, is_x86_feature_
-detected used on aarch64) — the port session owns that fix. Fabric: every
+there — read-only checks only; never build/bench/load it). **aarch64
+BUILDS GREEN since the port merge 33875ca (2026-12-08d)** — workspace
+0 errors, kernels 536/0 on gx10-a772 dotprod hardware; the residual
+aarch64 debt is PERF + PROOF (scalar fallbacks where x86 has AVX2,
+NEON for only 5 of ~12 vec_dot families, nightly-bound f16 stdarch,
+f16 KV disabled) — the ggml-displace branch owns that (see
+docs/status 2026-12-09b/c). Fabric: every
 node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);
 9b99↔a772 rides 10.12.0.0/31 (enp1s0f0np0↔enp1s0f1np1) and 10.12.2.0/31
 (enP2p1s0f0np0↔enP2p1s0f1np1); measured TCP ~97-99 Gb/s (4-stream iperf3),
