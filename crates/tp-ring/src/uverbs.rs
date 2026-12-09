@@ -404,8 +404,15 @@ const CQE_RESP_SEND_IMM: u8 = 3;
 const CQE_REQ_ERR: u8 = 13;
 const CQE_RESP_ERR: u8 = 14;
 
-// provider mlx5.h: MLX5_NON_FP_BFREGS_PER_UAR / MLX5_BF_OFFSET.
-const BFREGS_PER_UAR: usize = 12;
+// provider bf table geometry: MLX5_BFREGS_PER_UAR=4 gross slots per UAR
+// (include/linux/mlx5/device.h enum + providers/mlx5/mlx5-abi.h), of which
+// MLX5_NON_FP_BFREGS_PER_UAR=2 are real; the 4 x bf_reg_size slots fill the
+// 2048-byte BF area at UAR+0x800 exactly (512 B x 4 on GB10). The kernel
+// returns adjust_bfregn(raw) = raw/2*4 + raw%2 = the LIB gross numbering,
+// and lays out its bfreg TABLE in NON- FP units (bfregs_per_sys_page =
+// uars_per_page * 2).
+const BFREGS_PER_UAR: usize = 4;
+const NON_FP_BFREGS_PER_UAR: usize = 2;
 const BF_OFFSET: usize = 0x800;
 const UAR_BYTES: usize = 4096; // MLX5_ADAPTER_PAGE_SIZE
 
@@ -577,11 +584,11 @@ impl UvContext {
             .map_err(|e| RingError(format!("uverbs: open {path}: {e}")))?;
 
         let sp = page_size();
-        // 64 bfregs → the kernel aligns up to bfregs_per_sys_page
-        // (num_uars_per_page * 12 = 192 with the 4K_UAR lib cap on GB10):
-        // bfreg 0 (non-BF) + 129 med (locked) + 62 high-class (exclusive,
-        // per-QP — alloc_high_class_bfreg hands out [130,192)). The kernel
-        // rejects num_low_latency > total - 1 (checked against the raw 64).
+        // 64 bfregs → the kernel aligns to bfregs_per_sys_page (uars/page * 2
+        // = 32 with the 4K_UAR lib cap on GB10) = 64 exactly = 2 sys pages:
+        // bfreg 0 (non-BF) + 1 med (locked) + 62 high-class (exclusive, the
+        // range [2,64) — alloc_high_class_bfreg). The kernel rejects
+        // num_low_latency > total - 1 (checked against the raw 64).
         let req = Mlx5AllocUcontextReq {
             total_num_bfregs: 64,
             num_low_latency_bfregs: 62,
@@ -620,11 +627,10 @@ impl UvContext {
 
         let uars_per_page = if uctx.num_uars_per_page > 0 { uctx.num_uars_per_page as usize } else { sp / UAR_BYTES };
         // kernel set_ucontext_resp: bf_reg_size = 1 << log_bf_reg_size —
-        // already a BYTE size (512 on GB10), NOT a shift (the observed SEGV
-        // was 1 << 512.clamp()). Fallback 512 if the kernel left it 0 (no
-        // WC support).
+        // already a BYTE size (512 on GB10), NOT a shift. Fallback 512 if
+        // the kernel left it 0 (no WC support).
         let bf_reg_size = if uctx.bf_reg_size > 0 { uctx.bf_reg_size as usize } else { 512 };
-        let bfregs_per_sys_page = uars_per_page * BFREGS_PER_UAR;
+        let bfregs_per_sys_page = uars_per_page * NON_FP_BFREGS_PER_UAR;
         let aligned_total = 64usize.div_ceil(bfregs_per_sys_page) * bfregs_per_sys_page;
         let num_static_pages = aligned_total / bfregs_per_sys_page;
 
@@ -1119,13 +1125,15 @@ impl UvQp {
         )?;
         let core = uhw_cell.get().core;
         let bfi = uhw_cell.get().uhw.bfreg_index as usize;
-        // The kernel returns adjust_bfregn(raw) = raw/12*16 + raw%12 — the
-        // LIB gross numbering (provider mlx5.c builds bfs[] with 16 slots
-        // per UAR). Undo exactly what the provider's walk encodes:
-        // uar_row = bfi/16, page = uar_row/uars_per_page, j = %uars_per_page,
-        // k = bfi%16; window = page + j*4K + MLX5_BF_OFFSET + k*bf_reg_size.
-        let uars_per_page = ctx.bfregs_per_sys_page / BFREGS_PER_UAR;
-        let uar_row = bfi / 16;
+        // The kernel returns adjust_bfregn(raw) = raw/2*4 + raw%2 — the LIB
+        // gross numbering. Undo exactly as the provider walks bfs[]: with
+        // BFREGS_PER_UAR=4 gross slots per (4K) UAR row,
+        // uar_row = bfi/4, page = uar_row/uars_per_page, j = %uars_per_page,
+        // k = bfi%4; window = page + j*4K + MLX5_BF_OFFSET + k*bf_reg_size
+        // (k in {0,1} for real bfregs — adjust keeps bfi%4 < 2 for non-FP
+        // regs; the pair of FP slots is only gross padding).
+        let uars_per_page = ctx.bfregs_per_sys_page / NON_FP_BFREGS_PER_UAR;
+        let uar_row = bfi / BFREGS_PER_UAR;
         if uar_row / uars_per_page >= ctx.uar_pages.len() {
             return Err(RingError(format!(
                 "uverbs: bfreg {bfi} beyond the static table ({} pages, {}/page)",
@@ -1134,7 +1142,7 @@ impl UvQp {
             )));
         }
         let j = uar_row % uars_per_page;
-        let k = bfi % 16;
+        let k = bfi % BFREGS_PER_UAR;
         let page = ctx.uar_pages[uar_row / uars_per_page];
         let bf_reg = unsafe { page.add(j * UAR_BYTES + BF_OFFSET + k * ctx.bf_reg_size) };
         let _ = ctx.sys_page_size;
