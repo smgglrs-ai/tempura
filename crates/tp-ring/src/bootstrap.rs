@@ -100,6 +100,13 @@ fn decode_client(buf: &[u8]) -> RankEntry {
 /// disagreement between ranks.
 pub fn coordinator(n: usize, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port))?;
+    coordinator_on(n, listener)
+}
+
+/// [`coordinator`] over a PRE-BOUND listener — the serving shape (TP
+/// round 26): rank 0 binds the sidecar socket itself so it can order
+/// "listener up" before its own wire bind, instead of sleeping.
+pub fn coordinator_on(n: usize, listener: TcpListener) -> std::io::Result<()> {
     let mut entries: Vec<RankEntry> = Vec::with_capacity(n);
     let mut streams: Vec<TcpStream> = Vec::with_capacity(n);
     while entries.len() < n {

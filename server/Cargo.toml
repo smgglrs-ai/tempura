@@ -7,6 +7,7 @@ description = "OpenAI-compatible HTTP server library for tempura"
 
 [dependencies]
 tempura-engine = { path = "../engine" }
+tp-ring = { path = "../crates/tp-ring" }
 rand = "0.9"
 tempura-kernels = { path = "../kernels" }
 tempura-model = { path = "../model" }
@@ -42,7 +43,7 @@ cuda = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "cutile"]
 cutile = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "dep:cutile"]
 otlp = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
 openmp = ["tempura-engine/openmp"]
-nixl = ["tempura-engine/nixl"]
+nixl = ["tempura-engine/nixl", "tp-ring/nixl"]
 # round 13: the VRAM arrival arena in the server hydrator (--pd-vram-arena)
 nixl-vram = ["nixl", "tempura-engine/nixl-vram"]
 

@@ -392,8 +392,18 @@ async fn release_slot(state: &AppState, request_id: &str) {
     record_scheduler_gauges(&scheduler);
 }
 
-fn resolve_timeout(state: &AppState, timeout_secs: Option<u64>) -> std::time::Duration {
-    match timeout_secs {
+/// TP rank 0 serves through the sharded forward: the generic model is
+/// an unloaded stub there, so the has_weights gate must not fire.
+#[cfg(feature = "nixl")]
+fn tp_active(state: &AppState) -> bool {
+    state.tp.is_some()
+}
+#[cfg(not(feature = "nixl"))]
+fn tp_active(_state: &AppState) -> bool {
+    false
+}
+
+fn resolve_timeout(state: &AppState, timeout_secs: Option<u64>) -> std::time::Duration {    match timeout_secs {
         Some(secs) => std::time::Duration::from_secs(secs),
         None => state.request_timeout,
     }
@@ -417,7 +427,7 @@ async fn chat_completions(
         "No tokenizer loaded".into(),
     ))?;
 
-    if !state.model.has_weights() {
+    if !state.model.has_weights() && !tp_active(&state) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "No model weights loaded".into(),
@@ -503,6 +513,15 @@ async fn chat_completions(
     #[cfg(feature = "nixl")]
     if let Some(pd) = state.pd.as_ref() {
         return crate::pd::chat_completions_pd(&state, pd, req, token_ids, params, expect_thinking)
+            .await;
+    }
+
+    // TP round 26: the sharded-forward serving path (rank 0 broadcasts,
+    // the ring collects, this rank samples/responds). Checked AFTER pd
+    // (the two modes are mutually exclusive at startup).
+    #[cfg(feature = "nixl")]
+    if let Some(tp) = state.tp.as_ref() {
+        return crate::tp::chat_completions_tp(&state, tp, req, token_ids, params, expect_thinking)
             .await;
     }
 
@@ -1066,7 +1085,7 @@ async fn completions(
         "No tokenizer loaded".into(),
     ))?;
 
-    if !state.model.has_weights() {
+    if !state.model.has_weights() && !tp_active(&state) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "No model weights loaded".into(),
@@ -1093,6 +1112,26 @@ async fn completions(
         return match crate::pd::completions_pd(&state, pd, req, token_ids, params).await {
             Ok(crate::pd::PdCompletion::Json(json)) => Ok(json.into_response()),
             Ok(crate::pd::PdCompletion::Stream(resp)) => Ok(resp),
+            Err(e) => Err(e),
+        };
+    }
+
+    #[cfg(feature = "nixl")]
+    if let Some(tp) = state.tp.as_ref() {
+        let params = SamplingParams {
+            temperature: req.temperature,
+            top_k: req.top_k.unwrap_or(50),
+            top_p: req.top_p.unwrap_or(1.0),
+            min_p: req.min_p.unwrap_or(0.0),
+            typical_p: req.typical_p.unwrap_or(1.0),
+            repeat_penalty: req.repeat_penalty.unwrap_or(1.0),
+            penalty_last_n: req.penalty_last_n.unwrap_or(64),
+            presence_penalty: req.presence_penalty.unwrap_or(0.0),
+            frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+        };
+        return match crate::tp::completions_tp(&state, tp, req, token_ids, params).await {
+            Ok(crate::tp::TpCompletion::Json(json)) => Ok(json.into_response()),
+            Ok(crate::tp::TpCompletion::Stream(resp)) => Ok(resp),
             Err(e) => Err(e),
         };
     }
@@ -2002,6 +2041,8 @@ mod tests {
             engine_tx: std::sync::Arc::new(engine_tx),
             #[cfg(feature = "nixl")]
             pd: None,
+            #[cfg(feature = "nixl")]
+            tp: None,
         }
     }
 
@@ -2103,6 +2144,8 @@ mod tests {
             engine_tx: std::sync::Arc::new(engine_tx2),
             #[cfg(feature = "nixl")]
             pd: None,
+            #[cfg(feature = "nixl")]
+            tp: None,
         };
 
         // First request acquires the only slot

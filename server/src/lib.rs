@@ -8,6 +8,8 @@ pub mod pd;
 pub mod replay;
 pub mod sse;
 pub mod thinking;
+#[cfg(feature = "nixl")]
+pub mod tp;
 pub mod trace_store;
 
 use clap::Args;
@@ -45,6 +47,10 @@ pub struct AppState {
     pub engine_tx: Arc<tokio::sync::mpsc::Sender<engine_task::EngineRequest>>,
     #[cfg(feature = "nixl")]
     pub pd: Option<Arc<pd::PdCoordinator>>,
+    /// TP round 26: multi-rank serving over the sharded forward. Present
+    /// on rank 0 only (workers never start the HTTP stack).
+    #[cfg(feature = "nixl")]
+    pub tp: Option<Arc<tp::TpServe>>,
 }
 
 #[derive(Args, Debug)]
@@ -175,6 +181,61 @@ pub struct ServeArgs {
                 decoder)."
     )]
     pd_vram_arena: bool,
+
+    #[arg(
+        long,
+        default_value_t = 1,
+        help = "Tensor-parallel world size (TP round 26). >1 runs this \
+                process as one rank of a sharded serving group over the \
+                NIXL/UCX ring: rank 0 owns the HTTP listener + tokenizer \
+                and broadcasts every forward; the other ranks are workers. \
+                Requires --features nixl, a GGUF model, --device cpu, and \
+                a llama-class (Llama/Gemma-arch) dense config. All ranks \
+                must agree on --tp-world and use distinct --tp-rank."
+    )]
+    tp_world: u32,
+
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "This process's tensor-parallel rank (0..tp-world-1). \
+                Rank 0 serves HTTP; ranks >0 are workers (no listener). \
+                The bootstrap coordinator rejects duplicate ranks loudly."
+    )]
+    tp_rank: u32,
+
+    #[arg(
+        long,
+        default_value = "127.0.0.1:29531",
+        help = "TP ring bootstrap coordinator (host:port). Rank 0 binds \
+                this sidecar (the p24 MdExchange pattern); every rank \
+                (including rank 0) joins it to exchange ring metadata."
+    )]
+    tp_coord: String,
+
+    #[arg(
+        long,
+        default_value = "127.0.0.1:29541",
+        help = "TP control hub (host:port), rank 0 binds: the request \
+                fanout sidecar (workers connect and receive FORWARD/DROP \
+                frames)."
+    )]
+    tp_ctrl: String,
+
+    #[arg(
+        long,
+        default_value_t = 65536,
+        help = "TP ring max elements per pipelining segment (the \
+                round-24 sweep optimum)."
+    )]
+    tp_seg_elems: usize,
+
+    #[arg(
+        long,
+        default_value_t = 16,
+        help = "TP ring stage slots per link (reduce-scatter backpressure)."
+    )]
+    tp_slots: usize,
 }
 
 /// Round 20: the PD coordinator drives the CPU `CpuModel` forward
@@ -190,6 +251,43 @@ fn pd_requires_cpu_model() -> ! {
          a recorded follow-up."
     );
     std::process::exit(1);
+}
+
+/// The GGUF model construction shared by the plain/PD serving paths (the
+/// TP rank-0 path builds an unloaded stub instead — its shard lives in
+/// the tp cluster).
+fn build_gguf_model(
+    use_gpu: bool,
+    config: ModelConfig,
+    qweights: tempura_engine::weights::QuantizedWeights,
+    pd_wanted: bool,
+    #[cfg(feature = "nixl")] pd_typed: &mut Option<Arc<CpuModel>>,
+    #[cfg(not(feature = "nixl"))] _pd_typed: &mut Option<Arc<CpuModel>>,
+) -> Arc<dyn tempura_engine::InferenceModel> {
+    #[cfg(feature = "cutile")]
+    if use_gpu {
+        let mut wrapper = tempura_engine::CutileInferenceWrapper::new(config);
+        wrapper.model.quantized_weights = Some(qweights);
+        // Weights were injected without a loader -- build the GPU model
+        // explicitly.  Without this the wrapper silently runs CPU
+        // forwards (found during p24-kv-swap validation: the server had
+        // NEVER done GPU inference on GGUF).
+        wrapper.try_upload_gpu();
+        tracing::info!("cuTile GPU quantized inference ready");
+        return Arc::new(wrapper);
+    }
+    let pipeline = KernelPipeline::cpu_native();
+    let mut model = TransformerModel::new(config, pipeline);
+    model.quantized_weights = Some(qweights);
+    tracing::info!("Using CPU quantized weights");
+    let typed: Arc<CpuModel> = Arc::new(model);
+    #[cfg(feature = "nixl")]
+    if pd_wanted {
+        *pd_typed = Some(Arc::clone(&typed));
+    }
+    #[cfg(not(feature = "nixl"))]
+    let _ = pd_wanted;
+    typed
 }
 
 pub async fn run_server(args: ServeArgs) {
@@ -315,6 +413,97 @@ pub async fn run_server(args: ServeArgs) {
         false
     });
 
+    // -- TP round 26: multi-rank serving over the sharded forward ------
+    // rank 0 binds BOTH sidecars (ring bootstrap + request fanout) and
+    // serves HTTP; ranks >0 run the worker loop and never return.
+    #[cfg(feature = "nixl")]
+    let tp_state: Option<Arc<tp::TpServe>> = if args.tp_world > 1 {
+        if pd_wanted {
+            eprintln!("Error: --tp-world and --pd-role cannot be combined");
+            std::process::exit(1);
+        }
+        if use_gpu {
+            eprintln!("Error: --tp-world requires --device cpu (the sharded forward is the CPU path)");
+            std::process::exit(1);
+        }
+        if args.tp_rank >= args.tp_world {
+            eprintln!(
+                "Error: --tp-rank {} must be < --tp-world {}",
+                args.tp_rank, args.tp_world
+            );
+            std::process::exit(1);
+        }
+        if !is_gguf {
+            eprintln!("Error: --tp-world requires a GGUF model (the sharded loader reads typed blobs)");
+            std::process::exit(1);
+        }
+        let model_p = model_path.unwrap();
+        if args.tp_rank == 0 {
+            // Pre-bind the bootstrap sidecar so the "listener up" point
+            // is deterministic (workers retry their wire bind, but a
+            // clean ordering beats a retry storm on the happy path).
+            let listener = parse_socket_addr(&args.tp_coord)
+                .and_then(|a| std::net::TcpListener::bind(a).ok())
+                .unwrap_or_else(|| {
+                    eprintln!("Error: cannot bind --tp-coord {:?}", args.tp_coord);
+                    std::process::exit(1);
+                });
+            eprintln!("TP-COORD-LISTENING {}", args.tp_coord);
+            let world = args.tp_world as usize;
+            std::thread::Builder::new()
+                .name("tp-bootstrap-coord".to_string())
+                .spawn(move || {
+                    if let Err(e) = tp_ring::bootstrap::coordinator_on(world, listener) {
+                        eprintln!("tp bootstrap coordinator failed: {e}");
+                        std::process::exit(1);
+                    }
+                })
+                .expect("spawn tp bootstrap coordinator");
+        }
+        let cluster = tp::build_cluster(
+            model_p,
+            args.tp_rank,
+            args.tp_world,
+            args.max_seq_len,
+            &args.tp_coord,
+            args.tp_seg_elems,
+            args.tp_slots,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Error: --tp-world rank {} failed to start: {e}", args.tp_rank);
+            std::process::exit(1);
+        });
+        tracing::info!(
+            "TP cluster ready: rank {}/{} over the NIXL/UCX ring ({} shards)",
+            args.tp_rank,
+            args.tp_world,
+            args.tp_world
+        );
+        if args.tp_rank > 0 {
+            match tp::run_tp_worker(cluster, &args.tp_ctrl) {
+                Ok(()) => unreachable!("worker loop never returns on success"),
+                Err(e) => {
+                    eprintln!("Error: tp worker failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let hub = tp::TpHub::bind_and_join(&args.tp_ctrl, args.tp_world).unwrap_or_else(|e| {
+            eprintln!("Error: tp control hub failed: {e}");
+            std::process::exit(1);
+        });
+        Some(Arc::new(tp::spawn_tp_engine(cluster, hub)))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "nixl"))]
+    if args.tp_world > 1 {
+        eprintln!("Error: --tp-world requires building with --features nixl");
+        std::process::exit(1);
+    }
+    #[cfg(not(feature = "nixl"))]
+    let tp_state: Option<()> = None;
+
     let build_model = |config: &ModelConfig,
                        loader: &dyn tempura_engine::loader::WeightLoader|
      -> Arc<dyn tempura_engine::InferenceModel> {
@@ -362,42 +551,21 @@ pub async fn run_server(args: ServeArgs) {
 
         #[allow(unused_mut)]
         let mut model: Arc<dyn tempura_engine::InferenceModel> = {
-            #[cfg(feature = "cutile")]
-            if use_gpu {
-                let mut wrapper = tempura_engine::CutileInferenceWrapper::new(config.clone());
-                wrapper.model.quantized_weights = Some(qweights);
-                // Weights were injected without a loader -- build the GPU
-                // model explicitly.  Without this the wrapper silently
-                // runs CPU forwards (found during p24-kv-swap validation:
-                // the server had NEVER done GPU inference on GGUF).
-                wrapper.try_upload_gpu();
-                tracing::info!("cuTile GPU quantized inference ready");
-                Arc::new(wrapper)
+            // TP rank 0: the SHARD lives in the tp cluster; the generic
+            // model is an unloaded stub (generation routes through the
+            // tp coordinator before any has_weights check).
+            #[cfg(feature = "nixl")]
+            if tp_state.is_some() {
+                let pipeline = KernelPipeline::cpu_native();
+                tracing::info!("TP rank 0: serving through the sharded forward");
+                Arc::new(TransformerModel::new(config.clone(), pipeline))
             } else {
-                let pipeline = KernelPipeline::cpu_native();
-                let mut model = TransformerModel::new(config.clone(), pipeline);
-                model.quantized_weights = Some(qweights);
-                tracing::info!("Using CPU quantized weights");
-                let typed: Arc<CpuModel> = Arc::new(model);
-                #[cfg(feature = "nixl")]
-                if pd_wanted {
-                    pd_typed = Some(Arc::clone(&typed));
-                }
-                typed
+                build_gguf_model(use_gpu, config.clone(), qweights, pd_wanted, &mut pd_typed)
             }
-
-            #[cfg(not(feature = "cutile"))]
+            #[cfg(not(feature = "nixl"))]
             {
-                let pipeline = KernelPipeline::cpu_native();
-                let mut model = TransformerModel::new(config.clone(), pipeline);
-                model.quantized_weights = Some(qweights);
-                tracing::info!("Using CPU quantized weights");
-                let typed: Arc<CpuModel> = Arc::new(model);
-                #[cfg(feature = "nixl")]
-                if pd_wanted {
-                    pd_typed = Some(Arc::clone(&typed));
-                }
-                typed
+                let mut pd_typed: Option<Arc<CpuModel>> = None;
+                build_gguf_model(use_gpu, config.clone(), qweights, pd_wanted, &mut pd_typed)
             }
         };
 
@@ -508,6 +676,8 @@ pub async fn run_server(args: ServeArgs) {
                     vram_arena,
                 ))
             }),
+            #[cfg(feature = "nixl")]
+            tp: tp_state.clone(),
         };
 
         #[cfg(feature = "nixl")]
@@ -662,6 +832,10 @@ pub async fn run_server(args: ServeArgs) {
                 vram_arena,
             ))
         }),
+        // Unreachable with --tp-world > 1 (the TP startup rejects
+        // non-GGUF models before this point).
+        #[cfg(feature = "nixl")]
+        tp: None,
     };
 
     #[cfg(feature = "nixl")]
