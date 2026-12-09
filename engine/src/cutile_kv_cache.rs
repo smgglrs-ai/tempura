@@ -29,10 +29,17 @@ use crate::config::ModelConfig;
 /// picks a swap victim ([`CutileKvCache::swap_out`]) and retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolExhausted {
-    /// Pages the failing growth needed.
+    /// Pages the failing growth NEEDED (raw need, page-granular).
     pub need_pages: usize,
-    /// Pages free in the pool at failure time.
+    /// Pages free in the pool at failure time (the COUNT -- may exceed
+    /// `need_pages` when the pool is fragmented).
     pub free_pages: usize,
+    /// Largest CONTIGUOUS free run at failure time -- what an
+    /// allocation could actually use.  `free_pages >= need_pages >
+    /// largest_free_run` is the fragmentation signature (the
+    /// 2026-12-08d swap-thrash livelock printed "need 320, 368 free"
+    /// while no contiguous 320-page run existed).
+    pub largest_free_run: usize,
 }
 
 /// [`CutileKvCache::try_ensure_capacity`] error: pool exhaustion is
@@ -377,7 +384,7 @@ impl CutileKvCache {
                 .lock()
                 .map_err(|_| KernelError::InvalidConfig("pool mutex poisoned".into()))?;
             let run = p
-                .alloc_pages(alloc_pages)
+                .alloc_pages_from_largest(alloc_pages)
                 .ok_or_else(|| KernelError::InvalidConfig("KV pool exhausted".into()))?;
             let (k_device, v_device) = match p.dtype() {
                 KvDtype::F16 => (
@@ -490,15 +497,32 @@ impl CutileKvCache {
             EnsureCapacityError::Exhausted(PoolExhausted {
                 need_pages,
                 free_pages: 0,
+                largest_free_run: 0,
             })
         })?;
-        // Headroom: 2x the current run, at least +256 tokens.
+        // Headroom: 2x the current run, at least +256 tokens --
+        // BEST-EFFORT.  The target is capped at the whole pool and, on
+        // allocation failure, retried at the EXACT need: the 2x policy
+        // alone livelocked (a run past half the pool demanded more
+        // pages than the pool HAS -- no number of evictions could ever
+        // satisfy it; the 2026-12-08d swap-thrash, 3943 deferrals with
+        // zero progress).
         let target_pages = need_pages
             .max(self.run_pages * 2)
-            .max(need_pages + 256 / block_size);
-        if pool.try_extend_run(self.base_page, self.run_pages, target_pages) {
-            self.run_pages = target_pages;
-            self.gpu_max_seq_len = target_pages * block_size;
+            .max(need_pages + 256 / block_size)
+            .min(pool.total_pages().max(need_pages));
+        let extended = if pool.try_extend_run(self.base_page, self.run_pages, target_pages) {
+            Some(target_pages)
+        } else if target_pages > need_pages
+            && pool.try_extend_run(self.base_page, self.run_pages, need_pages)
+        {
+            Some(need_pages)
+        } else {
+            None
+        };
+        if let Some(new_pages) = extended {
+            self.run_pages = new_pages;
+            self.gpu_max_seq_len = new_pages * block_size;
             self.capacity_gen += 1;
             // The cached block table covers the OLD capacity (it is
             // built lazily from gpu_max_seq_len at first use) -- drop
@@ -509,11 +533,23 @@ impl CutileKvCache {
             return Ok(());
         }
         // Reallocate: alloc a bigger run, copy the live prefix, free old.
+        // Target first (amortized growth), then the EXACT need -- the
+        // headroom is best-effort, only the raw page count is required.
+        // Worst-fit placement (from the largest free run): anti-
+        // fragmentation for the serving pool.
         let new_run = pool
-            .alloc_pages(target_pages)
-            .ok_or(EnsureCapacityError::Exhausted(PoolExhausted {
-                need_pages: target_pages,
+            .alloc_pages_from_largest(target_pages)
+            .or_else(|| {
+                if target_pages > need_pages {
+                    pool.alloc_pages_from_largest(need_pages)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| EnsureCapacityError::Exhausted(PoolExhausted {
+                need_pages,
                 free_pages: pool.free_pages(),
+                largest_free_run: pool.largest_free_run(),
             }))?;
         let old_base = self.base_page;
         let elem = self.k_device.elem_size() as u64;
@@ -1636,7 +1672,7 @@ impl CutileKvCache {
             .lock()
             .map_err(|_| KernelError::InvalidConfig("pool mutex poisoned".into()))?;
         let run = pool
-            .alloc_pages(need_pages)
+            .alloc_pages_from_largest(need_pages)
             .ok_or_else(|| KernelError::InvalidConfig("KV pool exhausted on swap-in".into()))?;
         drop(pool);
         self.upload_mirror_into_run(run.start)?;
@@ -2192,6 +2228,21 @@ impl GpuKvPagePool {
         self.alloc.free_pages()
     }
 
+    /// Total pages in the pool (the whole universe -- the largest run
+    /// any allocation could ever receive, i.e. the un-fittability
+    /// bound).
+    pub fn total_pages(&self) -> usize {
+        self.alloc.total_pages()
+    }
+
+    /// Largest CONTIGUOUS free run -- what an allocation can actually
+    /// use (vs [`Self::free_pages`], the count).  Pool-pressure gates
+    /// must use this (the 2026-12-08d admission-requeue storm: the
+    /// count-based gate passed while the contiguous alloc failed).
+    pub fn largest_free_run(&self) -> usize {
+        self.alloc.largest_free_run()
+    }
+
     pub fn allocated_pages(&self) -> usize {
         self.alloc.allocated_pages()
     }
@@ -2199,6 +2250,14 @@ impl GpuKvPagePool {
     /// Allocate `pages` contiguous pages (raw allocator access).
     pub fn alloc_pages(&mut self, pages: usize) -> Option<crate::gpu_page_pool::Run> {
         self.alloc.alloc(pages)
+    }
+
+    /// [`Self::alloc_pages`] with worst-fit placement (from the largest
+    /// free run) -- the serving paths' allocator: keeps large
+    /// contiguous space large (anti-fragmentation; see
+    /// [`crate::gpu_page_pool::PageRunAllocator::alloc_from_largest`]).
+    pub fn alloc_pages_from_largest(&mut self, pages: usize) -> Option<crate::gpu_page_pool::Run> {
+        self.alloc.alloc_from_largest(pages)
     }
 
     /// Free a raw run (coalescing).
@@ -2238,10 +2297,6 @@ impl GpuKvPagePool {
 
     pub fn v_pool_tensors_e4m3(&self) -> Vec<Arc<Tensor<u8>>> {
         self.v_pools_e4m3.clone()
-    }
-
-    pub fn total_pages(&self) -> usize {
-        self.alloc.total_pages()
     }
 
     /// Allocate a contiguous run of `pages` pages and build its attention

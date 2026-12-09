@@ -126,6 +126,45 @@ impl PageRunAllocator {
         Some(run)
     }
 
+    /// Allocate a contiguous run of `pages` pages from the LARGEST free
+    /// run (ties: earliest scanned).  Worst-fit placement for the
+    /// serving pool: it keeps small holes available for small runs and
+    /// leaves large remainders contiguous, where best-fit shards the
+    /// big tail run into unusable slivers (the 2026-12-08d thrash:
+    /// 82 pages free, largest contiguous run 48).
+    pub fn alloc_from_largest(&mut self, pages: usize) -> Option<Run> {
+        if pages == 0 {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        let mut i = 0;
+        while i < self.free_len {
+            if self.free[i].pages >= pages
+                && best.is_none_or(|b| self.free[i].pages > self.free[b].pages)
+            {
+                best = Some(i);
+            }
+            i += 1;
+        }
+        let idx = best?;
+        let run = Run {
+            start: self.free[idx].start,
+            pages,
+        };
+        let remainder = self.free[idx].pages - pages;
+        if remainder == 0 {
+            self.free[idx] = self.free[self.free_len - 1];
+            self.free_len -= 1;
+        } else {
+            self.free[idx] = Run {
+                start: self.free[idx].start + pages,
+                pages: remainder,
+            };
+        }
+        self.allocated += pages;
+        Some(run)
+    }
+
     /// Free a previously allocated run, coalescing with adjacent free
     /// runs until none remain adjacent (maximal coalescing).
     pub fn free(&mut self, mut run: Run) {
@@ -182,6 +221,24 @@ impl PageRunAllocator {
     /// Free-list state (for tests/verification).
     pub fn free_runs(&self) -> &[Run] {
         &self.free[..self.free_len]
+    }
+
+    /// Largest CONTIGUOUS free run (pages).  `free_pages()` counts pages;
+    /// this is what an allocation can actually use -- the two diverge
+    /// under fragmentation, and every pool-pressure decision that gates
+    /// an allocation must use THIS one (the 2026-12-08d livelocks: the
+    /// admission gate passed on `free_pages` while the contiguous alloc
+    /// failed, spinning admit/requeue forever).
+    pub fn largest_free_run(&self) -> usize {
+        let mut largest = 0usize;
+        let mut i = 0;
+        while i < self.free_len {
+            if self.free[i].pages > largest {
+                largest = self.free[i].pages;
+            }
+            i += 1;
+        }
+        largest
     }
 
     /// Extend the run `[start, start + pages)` to `target_pages` pages IN
@@ -273,6 +330,72 @@ mod tests {
         let mut a = PageRunAllocator::new(10);
         assert!(a.alloc(11).is_none());
         assert_eq!(a.free_pages(), 10);
+    }
+
+    #[test]
+    fn largest_free_run_tracks_fragmentation() {
+        // The 2026-12-08d livelock signature: free-page COUNT is large
+        // while the largest CONTIGUOUS run is small -- a count-based
+        // gate passes where an allocation cannot succeed.
+        let mut a = PageRunAllocator::new(64);
+        // Allocate 4 x 16, then free the even ones: two 16-page holes
+        // plus nothing else (odd ones hold [16,32) and [48,64)).
+        let r0 = a.alloc(16).unwrap();
+        let r1 = a.alloc(16).unwrap();
+        let r2 = a.alloc(16).unwrap();
+        let r3 = a.alloc(16).unwrap();
+        a.free(r0);
+        a.free(r2);
+        assert_eq!(a.free_pages(), 32);
+        assert_eq!(a.largest_free_run(), 16, "two scattered 16-page holes");
+        // A 32-page alloc fails despite 32 free pages.
+        assert!(a.alloc(32).is_none());
+        // Free r1: [0,32) and [32,48) coalesce -> one 48-page run.
+        a.free(r1);
+        assert_eq!(a.free_pages(), 48);
+        assert_eq!(a.largest_free_run(), 48);
+        // Free r3: the whole universe coalesces.
+        a.free(r3);
+        assert_eq!(a.largest_free_run(), 64);
+        assert_eq!(a.free_pages(), 64);
+    }
+
+    #[test]
+    fn largest_free_run_empty_and_full() {
+        let mut a = PageRunAllocator::new(8);
+        assert_eq!(a.largest_free_run(), 8);
+        let r = a.alloc(8).unwrap();
+        assert_eq!(a.largest_free_run(), 0);
+        assert_eq!(a.free_pages(), 0);
+        a.free(r);
+        assert_eq!(a.largest_free_run(), 8);
+    }
+
+    #[test]
+    fn alloc_from_largest_preserves_small_holes() {
+        // Worst-fit serving placement: a small run is carved from the
+        // LARGEST free run, leaving the small holes intact for small
+        // allocations -- best-fit would shard the big tail run.
+        let mut a = PageRunAllocator::new(64);
+        let r0 = a.alloc(16).unwrap(); // [0,16)
+        let r1 = a.alloc(16).unwrap(); // [16,32)
+        let r2 = a.alloc(16).unwrap(); // [32,48)
+        a.free(r0); // hole [0,16)
+        a.free(r2); // hole [32,48); tail [48,64) free
+        // 8 pages from the largest run: the tail (16) ties with the
+        // holes; from_largest picks a 16-page run (any tie) -- carve 8.
+        let r3 = a.alloc_from_largest(8).unwrap();
+        assert_eq!(r3.pages, 8);
+        // The other 16-page runs remain whole: a 16-page allocation
+        // still succeeds (best-fit would also, but from_largest must
+        // not have consumed a hole without leaving 16 contiguous).
+        let r4 = a.alloc(16).unwrap();
+        assert_eq!(r4.pages, 16);
+        a.free(r1);
+        a.free(r3);
+        a.free(r4);
+        assert_eq!(a.largest_free_run(), 64);
+        assert_eq!(a.free_pages(), 64);
     }
 
     #[test]
@@ -379,6 +502,40 @@ mod kani_proofs {
         assert!(a.free_runs().len() == 1);
         assert!(a.free_runs()[0].start == 0);
         assert!(a.free_runs()[0].pages == total);
+    }
+
+    /// The contiguity gate's core bound: the largest contiguous free
+    /// run never exceeds the free-page count nor the universe, and an
+    /// allocation of `largest_free_run()` pages always succeeds (the
+    /// 2026-12-08d livelocks were exactly a gate that assumed the
+    /// count implied allocability).
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn largest_free_run_bounded_and_allocable() {
+        let total: usize = 16;
+        let mut a = PageRunAllocator::new(total);
+        let want1: usize = kani::any();
+        kani::assume(want1 >= 1 && want1 <= total);
+        let r1 = a.alloc(want1).unwrap();
+        let want2: usize = kani::any();
+        kani::assume(want2 >= 1 && want2 <= total);
+        if let Some(r2) = a.alloc(want2) {
+            a.free(r2);
+        }
+        bounded(&a);
+        assert!(well_formed(&a));
+        assert!(a.largest_free_run() <= a.free_pages());
+        assert!(a.largest_free_run() <= total);
+        // Best-fit can always satisfy the largest run's size.
+        let largest = a.largest_free_run();
+        if largest > 0 {
+            let r = a.alloc(largest).expect("largest run is allocatable");
+            assert_eq!(r.pages, largest);
+            assert!(a.largest_free_run() <= largest);
+            a.free(r);
+        }
+        a.free(r1);
+        assert_eq!(a.largest_free_run(), total);
     }
 
     #[kani::proof]

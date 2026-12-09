@@ -1,3 +1,4 @@
+
 **STATUS 2026-12-09 (TENSOR PARALLELISM PHASE — ROUND 26: MULTI-RANK
 SERVING, branch `tp-serve` off origin/main @ 4445604. THE SERVER NOW
 RUNS THE SHARDED FORWARD: `tempura serve --tp-world 2 --tp-rank R`
@@ -145,6 +146,135 @@ the gate/bench binaries could never expose.)**
   prefill ring-cost levers (notification batching depth, the
   raw-UCX nbx question), MoE/qwen4 sharding, TP=3+ real-model
   serving gate.
+**STATUS 2026-12-09 (branch `livelock`: THE TWO KV-POOL LIVELOCKS
+FIXED — root-caused against the TLA+ BatchScheduler model, the
+failure path that was missing (clean errors, never hangs) landed, and
+the spec extended with the failure edges (TLC-clean). Reproduced both
+livelocks at full scale on the correct base build, then ran the same
+GuideLLM configs clean: the hybrid went 6.7 GB of thrash log /
+6-of-14 hung to 24/24 completed with a 4 KB log; the 8B at the
+ctx-8192 c=8 pressure point went 22.9M deferral lines / 8-of-26 hung
+to 39/40 with a 24 KB log.)**
+
+- **(0) THE DEFECT CLASS (the 2026-12-08d GuideLLM findings, both
+  shapes)**: under KV-pool pressure, requests hang INDEFINITELY with
+  no error and no progress — neither the deferring loop nor the
+  requeue loop has an exit. No isolation, no error, no progress.
+- **(1) ROOT CAUSES vs the TLA+ model** (`tla/BatchScheduler.tla` —
+  the model proves no-starvation liveness under its assumptions; both
+  livelocks are assumption violations):
+  - **Swap-thrash** (Llama-8B, ctx-8192 pool = 528 pages, c=8, real
+    contexts): the model's KV slots are FUNGIBLE counters
+    (`FreeSlots = KV_SLOTS_MAX - kv_slots_used`; SwapOut frees a slot
+    the grower can use). The implementation allocates CONTIGUOUS page
+    runs (`PageRunAllocator`) with a 2x growth headroom
+    (`target = max(need, run*2, need+16)`), so (a) "free pages ≥
+    need" does not imply allocability — the printed "need 320, 368
+    free" was a fragmentation signature with no contiguous 320-page
+    run — and (b) once a run passed half the pool, the 2x target
+    EXCEEDED THE ENTIRE POOL: no number of evictions could ever
+    satisfy growth. The model has no state where a request's demand
+    exceeds total capacity; the implementation created one silently
+    and deferred forever (22,921,123 "no eviction candidate" lines in
+    a 7-minute base-build reproduction; 547 swaps; 8/26 requests
+    hung with zero errors).
+  - **Requeue storm** (Bonsai-4B hybrid, c=4): the model's `Admit` is
+    ATOMIC (queue → running, slot granted) and guarded by
+    `FreeSlots > 0 /\ swapped = {}`. The implementation's admission is
+    two-phase (scheduler admit, then the engine's contiguous run
+    allocation) and can fail downstream — a `Requeue` action the model
+    does not have — behind a free-page-COUNT gate that passes while
+    the contiguous alloc fails. Admit "fires" every tick (WF(Admit)
+    met in letter) while making zero progress: the base reproduction
+    on the hybrid printed 35,016,073 deferral/requeue lines (6.7 GB)
+    with 6/14 requests hung and mean concurrency 0.92.
+- **(2) THE FIXES** (server/src/engine_task.rs, engine/src/
+  cutile_kv_cache.rs, engine/src/gpu_page_pool.rs):
+  - **Growth headroom is BEST-EFFORT**: `try_ensure_capacity` retries
+    at the EXACT page need (both in-place extend and realloc) and caps
+    the 2x target at the pool total — the demand-exceeds-the-world
+    state is gone; after evicting everything the pool fully coalesces
+    and growth succeeds (progress guaranteed for fittable requests).
+  - **Contiguity-aware gates**: `PageRunAllocator::largest_free_run` +
+    pool accessors; the admission headroom gate and the swap-in gate
+    use the LARGEST CONTIGUOUS RUN, not the free-page count.
+  - **Swapped-first admission** (the model's `swapped = {}` Admit
+    guard): new admissions yield while swapped sequences wait.
+  - **Aggregate oversubscription guard** (the thrash cure): a swapped
+    sequence resumes only when projected resident demand + growth
+    headroom fits the pool — the excess waits queued while residents
+    FINISH (queueing instead of swap-out-all/swap-in-all thrash).
+  - **Worst-fit run placement**: fresh runs, growth reallocs, and
+    swap-ins allocate from the LARGEST free run
+    (`alloc_from_largest`) — best-fit sharded the big tail run into
+    unusable slivers (82 pages free, largest contiguous run 48).
+  - **Un-fittability fast-fail**: a prompt or growth need exceeding
+    the whole pool fails the request NOW with a clean error naming
+    the knobs (was: defer forever).
+  - **THE FAILURE PATH** (`EngineEvent::Error`): a request whose
+    progress marker (prefill offset + emitted tokens) has not moved
+    for `TEMPURA_ENGINE_STALL_TIMEOUT_SECS` (default 300, 0 =
+    disabled) gets a clean error — 503 on the non-streaming path, an
+    OpenAI-style SSE error object on the streaming path — and full
+    retirement.  Requests can no longer hang indefinitely.  Stall/
+    requeue diagnostics are rate-limited (10 s per id — a livelock
+    must not also drown the log).
+- **(3) THE TLA+ EXTENSION** (`tla/BatchScheduler.tla`): the model
+  now has the failure edges the implementation lacked — `Reject(r)`
+  (un-fittable demand, the DEMAND > pool class), `FailWaiting(r)`
+  (the stall timeout, enabled while admission is blocked), a `failed`
+  absorbing set + `FailedTerminal` invariant, and the honest liveness
+  contract `AllEventuallyResolved` (completes-OR-fails; the original
+  completes-only property assumed admission could always eventually
+  succeed).  TLC-checked clean on the 3-request/2-slot model (211
+  states; the failure edges proven reachable — an `failed = {}`
+  probe invariant VIOLATES).
+- **(4) THE GATES** (fishtank, correct-PTX release builds — see (6)):
+  - Reproductions on the base (4c148a0): 8B wikitext c=8 ctx-8192 —
+    22.9M deferral lines, 547 swaps, 8/26 hung, 24 successful; hybrid
+    wikitext c=4 — 35.0M deferral lines (6.7 GB log), 6/14 hung.
+  - SAME configs on the fix: 8B — 39/40 successful, 0 errored, 24 KB
+    log, TTFT p50 583 ms (base: 593 ms — the fix costs nothing when
+    not under pressure); hybrid — **24/24 successful, 0 errors, 4 KB
+    log**, ITL p50 83 ms.
+  - Sweeps: 8B sharegpt c=4 — **40/40 successful, 0 errors** with 41
+    prefix-cache hits (the prefix-cache interaction gate: reuse ON
+    under concurrency, no new thrash); c=8 — 24/31 + 7 cut at
+    max_duration, 0 hard errors, bounded waits (the stall timeout
+    failed 5-7 queued requests cleanly rather than hanging them).
+  - `scripts/pd-timeout-regression.sh` — ALL PATHS PASS (unchanged
+    machinery).
+  - Suites: server 82/0 + engine 363/0 with cutile (fishtank,
+    release); laptop default-feature engine 343/0 + server 82/0.
+  - Kani: `largest_run_bounded_and_allocable` harness (the
+    contiguity gate's core bound: largest ≤ free count, largest
+    always allocatable).
+  - TLC: BatchScheduler.cfg — clean (invariants + both liveness
+    properties).
+- **(5) HONEST RESIDUALS**: under heavy oversubscription (c=8,
+  1.4k-token prompts on an 8192-token pool) the engine now QUEUES —
+  late requests can hit the 300 s stall timeout and get a clean 503
+  (5-7 per c=8 sweep) rather than waiting indefinitely; a bigger pool
+  (the 2026-12-08d workaround, ctx 32768) remains the right
+  configuration for that load.  Fragmentation still occasionally
+  defers a growth (exact-need + worst-fit mitigate; a compaction pass
+  is the structural follow-up if it ever matters).  The requeue path
+  still loses sampling params (temperature → 0 on re-admission —
+  pre-existing, benign for greedy workloads).
+- **(6) A BUILD HAZARD THIS ROUND HIT (documented for everyone)**: a
+  FRESH worktree or branch switch builds `tempura-kernels` with a new
+  fingerprinted OUT_DIR whose oxide PTX embed EMPTY (0 bytes) — the
+  Q4K/Q6K/Q2 kernels then silently fall back to the slow cuTile/host
+  paths (the 8B served at 100 ms/step, 15% GPU util, ~19x slower) and
+  `guidellm-bench.sh`'s copy_ptx only runs when the binary is MISSING
+  (a branch-switch rebuild keeps it present).  Symptom line:
+  `oxide-gemv-q4k:` family absent from the server log (compare a
+  healthy start: 9 "oxide-gemv-q4k: loaded" lines).  Fix: copy the
+  real PTX into `target/release/build/tempura-kernels-*/out` + `touch
+  kernels/build.rs` + rebuild (the `~/bin/livelock-fixptx.sh` helper
+  on fishtank).  A loud build-time warning when the PTX embeds empty
+  is the recorded follow-up.
+
 **STATUS 2026-12-09 (TENSOR PARALLELISM PHASE — ROUND 25: FAMILY
 GENERALIZATION + SHARDED lm_head, branch `tp-gen` off origin/main @
 4c148a0 (contains the round-24 tip 5dc72c6). THE ROUND'S THREE
@@ -314,6 +444,7 @@ MQA KV REPLICATION for gemma-3-1b's n_kv_heads==1).**
 **STATUS 2026-12-08e (branch `prefix-cache`: THE SHARED PREFIX CACHE
 IS WIRED — multi-turn KV reuse lands in the serving path, ShareGPT
 TTFT p50 -16% / p95 -33% at c=1, bit-exact by gate)**
+
 
 - **(0) THE DIAGNOSIS — never worked, not a regression**: commit
   752ede0 (2026-06-16) landed `PrefixCacheTable` + `SharedPrefixCache`

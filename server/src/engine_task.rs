@@ -15,9 +15,48 @@ const PREFILL_CHUNK_SIZE: usize = 512;
 #[cfg(feature = "cutile")]
 const ADMISSION_HEADROOM_TOKENS: usize = 768;
 
+/// How long a request may sit WITHOUT PROGRESS (never admitted, or its
+/// prefill/decode step deferred by pool pressure) before the engine
+/// fails it with a clean 503-class error instead of hanging the client
+/// forever (the 2026-12-08d livelock defect class: no isolation, no
+/// error, no progress).  TEMPURA_ENGINE_STALL_TIMEOUT_SECS overrides
+/// (0 disables).  Progress = prefill offset or emitted tokens advanced.
+const DEFAULT_STALL_TIMEOUT_SECS: u64 = 300;
+
+fn stall_timeout() -> std::time::Duration {
+    let secs = std::env::var("TEMPURA_ENGINE_STALL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_STALL_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Ids of live requests whose progress marker has not changed within
+/// `timeout` (the stall-watch core, extracted for unit tests).  A
+/// marker that never moved since arrival (never admitted) counts from
+/// the arrival timestamp.
+fn stalled_ids(
+    progress_watch: &HashMap<String, (usize, std::time::Instant)>,
+    payloads: &HashMap<String, EngineRequest>,
+    now: std::time::Instant,
+    timeout: std::time::Duration,
+) -> Vec<String> {
+    if timeout.is_zero() {
+        return Vec::new(); // disabled (TEMPURA_ENGINE_STALL_TIMEOUT_SECS=0)
+    }
+    progress_watch
+        .iter()
+        .filter(|(id, (_, t))| payloads.contains_key(*id) && now.duration_since(*t) >= timeout)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 #[derive(Debug)]
 pub enum EngineEvent {
     Token(u32),
+    /// The request failed server-side (pool pressure, un-fittable
+    /// context): the client gets a clean error, never a hang.
+    Error(String),
     Done,
 }
 
@@ -283,6 +322,23 @@ pub struct EngineTask {
     eagle_kv_pool_tried: bool,
     #[cfg(feature = "cutile")]
     spec_stats: SpecStats,
+    /// Stall-watch bookkeeping (the livelock failure path): per request
+    /// id, the last observed progress marker (prefill_offset +
+    /// generated.len()) and when it last CHANGED.  A request whose
+    /// marker has not moved for `stall_timeout()` fails with a clean
+    /// error instead of hanging (covers never-admitted payloads too --
+    /// their marker stays 0 from arrival).
+    progress_watch: HashMap<String, (usize, std::time::Instant)>,
+    /// Last time the (rate-limited) stall/requeue diagnostic fired per
+    /// id -- keeps a livelock from generating millions of log lines
+    /// (3.1M "requeued" lines at c=4 on the hybrid, 2026-12-08d).
+    last_stall_log: HashMap<String, std::time::Instant>,
+    /// Requests the step paths marked for terminal failure this tick:
+    /// (id, error message).  Un-fittable growth (need > the whole pool)
+    /// and stall-timeout expiries land here; the run loop drains it
+    /// into `EngineEvent::Error` + retirement -- the failure path that
+    /// was missing (requests used to hang forever).
+    doomed: Vec<(String, String)>,
 }
 
 impl EngineTask {
@@ -361,6 +417,9 @@ impl EngineTask {
             eagle_kv_pool_tried: false,
             #[cfg(feature = "cutile")]
             spec_stats: SpecStats::default(),
+            progress_watch: HashMap::new(),
+            last_stall_log: HashMap::new(),
+            doomed: Vec::new(),
         }
     }
 
@@ -431,6 +490,117 @@ impl EngineTask {
             .unwrap_or(0)
     }
 
+    /// Largest CONTIGUOUS free run in the pool -- what an allocation
+    /// can actually use.  Every admission/growth gate must use this,
+    /// NOT `pool_free_pages` (the count): under fragmentation the count
+    /// can be large while no contiguous run fits a fresh session (the
+    /// 2026-12-08d admission-requeue storm -- 3.1M requeue lines with
+    /// the count-based gate green).
+    #[cfg(feature = "cutile")]
+    fn pool_largest_free_run(&self) -> usize {
+        self.kv_pool
+            .as_ref()
+            .and_then(|p| p.lock().ok().map(|p| p.largest_free_run()))
+            .unwrap_or(0)
+    }
+
+    /// Total pool pages -- the un-fittability bound: a request whose
+    /// page need exceeds this can NEVER be resident, no matter how
+    /// many victims are evicted.
+    #[cfg(feature = "cutile")]
+    fn pool_total_pages(&self) -> usize {
+        self.kv_pool
+            .as_ref()
+            .and_then(|p| p.lock().ok().map(|p| p.total_pages()))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Rate-limited stall diagnostic (at most one line per id per 10 s):
+    /// a livelock must not also drown the log (3.1M lines measured).
+    fn stall_log(&mut self, id: &str, msg: String) {
+        let now = std::time::Instant::now();
+        let due = self
+            .last_stall_log
+            .get(id)
+            .is_none_or(|t| now.duration_since(*t).as_secs() >= 10);
+        if due {
+            self.last_stall_log.insert(id.to_string(), now);
+            eprintln!("[engine] {msg}");
+        }
+    }
+
+    /// TEMPURA_SCHED_DEBUG=1: a 5 s-rate-limited scheduler-state dump
+    /// (the livelock hunts' instrument -- pool pages accounted per
+    /// session: where the pool's pages actually are).
+    fn sched_debug_dump(&mut self, sessions: &HashMap<String, ActiveSession>) {
+        if std::env::var("TEMPURA_SCHED_DEBUG").as_deref() != Ok("1") {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_stall_log
+            .get("__sched_debug__")
+            .is_some_and(|t| now.duration_since(*t).as_secs() < 5)
+        {
+            return;
+        }
+        self.last_stall_log
+            .insert("__sched_debug__".to_string(), now);
+        #[cfg(feature = "cutile")]
+        {
+            let (free, largest, total) = match self.kv_pool.as_ref().and_then(|p| p.lock().ok()) {
+                Some(p) => (p.free_pages(), p.largest_free_run(), p.total_pages()),
+                None => (0, 0, 0),
+            };
+            let mut sched_state = String::new();
+            if let Ok(sched) = self.scheduler.lock() {
+                sched_state = format!(
+                    "active={} swapped={} pending={} preempted={}",
+                    sched.active_count(),
+                    sched.swapped_count(),
+                    sched.pending_count(),
+                    sched.preempted_count()
+                );
+                for s in sched.active_sequences() {
+                    let run = self
+                        .kv_caches
+                        .get(&s.request_id)
+                        .map(|kv| format!("run={}base={}", kv.run_pages(), kv.base_page()))
+                        .unwrap_or_else(|| "run=-".into());
+                    sched_state.push_str(&format!(
+                        " | {}[{:?} kvt={} {} sess={}]",
+                        &s.request_id[s.request_id.len().saturating_sub(6)..],
+                        s.state,
+                        s.kv_tokens,
+                        run,
+                        sessions.contains_key(&s.request_id)
+                    ));
+                }
+            }
+            // Orphaned engine-side runs: kv_caches entries whose id is
+            // nowhere in the scheduler (leak signature).
+            let orphaned: Vec<String> = self
+                .kv_caches
+                .keys()
+                .filter(|id| match self.scheduler.lock() {
+                    Ok(s) => !s.in_system(id),
+                    Err(_) => false,
+                })
+                .cloned()
+                .collect();
+            let orphan_pages: usize = orphaned
+                .iter()
+                .filter_map(|id| self.kv_caches.get(id).map(|kv| kv.run_pages()))
+                .sum();
+            eprintln!(
+                "[sched-debug] pool free={free} largest={largest} total={total} {sched_state} \
+                 | orphans={} ({} pages)",
+                orphaned.len(),
+                orphan_pages
+            );
+        }
+    }
+
     #[cfg(feature = "cutile")]
     fn pages_for(tokens: usize) -> usize {
         tempura_engine::cutile_kv_cache::CutileKvCache::pages_for_tokens(tokens)
@@ -486,7 +656,10 @@ impl EngineTask {
     /// Ensure the run for `id` can hold `tokens`; on pool exhaustion,
     /// swap out a scheduler-selected victim (never one of `protect`) and
     /// retry.  Returns false when no victim can satisfy the growth (the
-    /// caller defers this sequence to a later tick).
+    /// caller defers this sequence to a later tick).  A need that
+    /// exceeds the WHOLE pool is terminal: the request can never be
+    /// resident at this length, so it is doomed (clean error) instead
+    /// of deferred forever.
     #[cfg(feature = "cutile")]
     fn ensure_capacity_with_eviction(
         &mut self,
@@ -505,11 +678,27 @@ impl EngineTask {
                     return false;
                 }
                 Err(tempura_engine::cutile_kv_cache::EnsureCapacityError::Exhausted(info)) => {
+                    if info.need_pages > self.pool_total_pages() {
+                        self.doomed.push((
+                            id.to_string(),
+                            format!(
+                                "context length needs {} KV pages but the pool holds {} \
+                                 -- request can never fit; reduce the context or raise \
+                                 TEMPURA_KV_POOL_TOKENS",
+                                info.need_pages,
+                                self.pool_total_pages()
+                            ),
+                        ));
+                        return false;
+                    }
                     if !self.evict_one(protect) {
-                        eprintln!(
-                            "[engine] KV pool exhausted (need {} pages, {} free) and no \
-                             eviction candidate -- deferring {id}",
-                            info.need_pages, info.free_pages
+                        self.stall_log(
+                            id,
+                            format!(
+                                "KV pool exhausted (need {} pages, {} free, largest \
+                                 contiguous run {}) and no eviction candidate -- deferring {id}",
+                                info.need_pages, info.free_pages, info.largest_free_run
+                            ),
                         );
                         return false;
                     }
@@ -521,6 +710,16 @@ impl EngineTask {
     /// Resume swapped sequences while the pool has headroom (priority
     /// order).  The +256-token margin matches the fresh-run headroom so
     /// a resumed sequence does not immediately re-exhaust the pool.
+    ///
+    /// OVERSUBSCRIPTION GUARD (the 2026-12-08d thrash cure): a swapped
+    /// sequence is resumed only when the PROJECTED resident demand
+    /// (current residents + the candidate + growth headroom) fits the
+    /// pool.  Resuming everything that fits by page count put the
+    /// engine in a swap-out-all / swap-in-all cycle per prefill chunk
+    /// (aggregate demand > pool): nobody finished, clients hung at
+    /// 0.3 tok/s.  Under the guard the excess waits queued (bounded by
+    /// the stall timeout) while the residents FINISH and free their
+    /// runs -- queueing instead of thrashing.
     #[cfg(feature = "cutile")]
     fn try_swap_ins(&mut self, sessions: &HashMap<String, ActiveSession>) {
         let candidates = {
@@ -539,8 +738,24 @@ impl EngineTask {
                 };
                 entry.session.position.max(kv.seq_len()) + 256
             };
-            if self.pool_free_pages() < Self::pages_for(want) {
+            // Contiguity-aware headroom: the swap-in allocates a
+            // contiguous run, so the COUNT of free pages is not the
+            // relevant quantity (fragmentation signature).
+            if self.pool_largest_free_run() < Self::pages_for(want) {
                 break; // pool still tight; higher-priority candidates first
+            }
+            // Aggregate oversubscription guard: projected resident
+            // demand must leave growth headroom inside the pool.
+            let resident_pages = {
+                match self.scheduler.lock() {
+                    Ok(sched) => Self::pages_for(sched.resident_kv_tokens()),
+                    Err(_) => break,
+                }
+            };
+            if resident_pages + Self::pages_for(want) + Self::pages_for(ADMISSION_HEADROOM_TOKENS)
+                > self.pool_total_pages()
+            {
+                break; // let the current residents finish first
             }
             let Some(kv) = self.kv_caches.get_mut(&id) else {
                 continue;
@@ -1904,27 +2119,51 @@ impl EngineTask {
             //        session yet (covers both api-side acquire_slot
             //        admissions and the admit call above).
             {
+                // The gate is CONTIGUITY-AWARE (largest free run, not the
+                // free-page count) and yields to swapped sequences --
+                // the TLA+ Admit guard `swapped = {}` (starvation-freedom
+                // for the DRAM tier).  The old count-based gate passed
+                // while the contiguous fresh-run alloc failed: the
+                // admit/requeue span ran millions of times per minute
+                // with zero progress (2026-12-08d, Bonsai-4B at c=4).
                 let headroom_ok = {
                     #[cfg(feature = "cutile")]
                     {
                         self.kv_pool.is_none()
-                            || self.pool_free_pages()
-                                >= Self::pages_for(ADMISSION_HEADROOM_TOKENS)
-                            // Idle-pool floor: a pool SMALLER than the
-                            // headroom constant (e.g. 700 tokens) would
-                            // otherwise never admit anything -- requeued
-                            // requests livelock because eviction only
-                            // triggers on growth exhaustion, never on
-                            // admission.  With no active sequences the
-                            // only requirement is room for one fresh
-                            // initial run (256 tokens + the +16-page
-                            // growth margin = 32 pages).
                             || (self
                                 .scheduler
                                 .lock()
-                                .map(|s| s.active_count() == 0)
-                                .unwrap_or(false)
-                                && self.pool_free_pages() >= Self::pages_for(512))
+                                .map(|s| s.swapped_count() == 0)
+                                .unwrap_or(true)
+                                && (self.pool_largest_free_run()
+                                    >= Self::pages_for(ADMISSION_HEADROOM_TOKENS)
+                                    // Aggregate oversubscription guard (the
+                                    // thrash cure, same as try_swap_ins):
+                                    // projected resident demand must leave
+                                    // growth headroom inside the pool.
+                                    && {
+                                        let resident = self
+                                            .scheduler
+                                            .lock()
+                                            .map(|s| Self::pages_for(s.resident_kv_tokens()))
+                                            .unwrap_or(0);
+                                        resident
+                                            + Self::pages_for(ADMISSION_HEADROOM_TOKENS)
+                                            <= self.pool_total_pages()
+                                    }
+                                    // Idle-pool floor: a pool SMALLER than the
+                                    // headroom constant (e.g. 700 tokens) would
+                                    // otherwise never admit anything.  With no
+                                    // active sequences the only requirement is
+                                    // room for one fresh initial run (256 tokens
+                                    // + the +16-page growth margin = 32 pages).
+                                    || (self
+                                        .scheduler
+                                        .lock()
+                                        .map(|s| s.active_count() == 0)
+                                        .unwrap_or(false)
+                                        && self.pool_largest_free_run()
+                                            >= Self::pages_for(512))))
                     }
                     #[cfg(not(feature = "cutile"))]
                     {
@@ -1977,6 +2216,27 @@ impl EngineTask {
                 );
                 #[cfg(feature = "cutile")]
                 if self.kv_pool.is_some() {
+                    // Un-fittability fast-fail: a prompt that can never
+                    // hold in the pool (even with every other sequence
+                    // evicted) fails NOW with a clean error instead of
+                    // deferring forever (the swap-thrash livelock's
+                    // terminal state).
+                    let prompt_pages = Self::pages_for(req.token_ids.len() + 1);
+                    if prompt_pages > self.pool_total_pages() {
+                        self.doomed.push((
+                            id.clone(),
+                            format!(
+                                "prompt ({} tokens, {} KV pages) exceeds the KV pool \
+                                 capacity ({} pages); reduce the context or raise \
+                                 TEMPURA_KV_POOL_TOKENS",
+                                req.token_ids.len(),
+                                prompt_pages,
+                                self.pool_total_pages()
+                            ),
+                        ));
+                        sessions.remove(&id);
+                        continue;
+                    }
                     // 256-token initial runs (32 pages incl. margin): small
                     // enough that pool pressure forces growth -> eviction
                     // (512-token initial runs already hold prompt+512
@@ -2003,8 +2263,17 @@ impl EngineTask {
                         }
                         None => {
                             // Still too tight -- requeue (the
-                            // payload stays parked until a later admit).
-                            eprintln!("[engine] KV pool full at admission of {id}; requeued");
+                            // payload stays parked until a later admit;
+                            // the stall timeout fails it if this ever
+                            // becomes permanent).
+                            self.stall_log(
+                                &id,
+                                format!(
+                                    "KV pool full at admission of {id} (largest \
+                                     contiguous run {} pages); requeued",
+                                    self.pool_largest_free_run()
+                                ),
+                            );
                             sessions.remove(&id);
                             if let Ok(mut sched) = self.scheduler.lock() {
                                 sched.requeue_active(&id);
@@ -2035,6 +2304,7 @@ impl EngineTask {
                 // -- 3a. GPU multi-session path (p24-kv-swap). -------------
                 #[cfg(feature = "cutile")]
                 {
+                    self.sched_debug_dump(&sessions);
                     self.try_swap_ins(&sessions);
 
                     // Prefill chunks (per session; the batch API is
@@ -2080,6 +2350,74 @@ impl EngineTask {
             }
 
             // -- 4. Retire finished requests. ------------------------------
+            //
+            // 4a. Stall watch + terminal failures (the livelock failure
+            // path): a request whose progress marker (prefill offset +
+            // emitted tokens) has not moved for the stall timeout, or
+            // that a step path marked un-fittable, fails with a clean
+            // error event -- never an infinite hang.  This is the
+            // implementation of the TLA+ model's FailWaiting edge (the
+            // model's no-starvation proof assumed it; the impl lacked
+            // any exit from the deferral/requeue loops).
+            {
+                let timeout = stall_timeout();
+                if !timeout.is_zero() {
+                    let now = std::time::Instant::now();
+                    for (id, e) in sessions.iter() {
+                        let marker = e.prefill_offset + e.generated.len();
+                        match self.progress_watch.get_mut(id) {
+                            Some((m, t)) if *m != marker => {
+                                *m = marker;
+                                *t = now;
+                            }
+                            Some(_) => {}
+                            None => {
+                                self.progress_watch.insert(id.clone(), (marker, now));
+                            }
+                        }
+                    }
+                    // Payloads still waiting for admission: watched from
+                    // arrival (marker stays 0 until prefill starts).
+                    for id in self.payloads.keys() {
+                        self.progress_watch.entry(id.clone()).or_insert((0, now));
+                    }
+                    let stalled = stalled_ids(&self.progress_watch, &self.payloads, now, timeout);
+                    for id in stalled {
+                        self.doomed.push((
+                            id.clone(),
+                            "request stalled: no prefill/decode progress within the \
+                             stall timeout (KV pool pressure)"
+                                .into(),
+                        ));
+                    }
+                }
+                let doomed = std::mem::take(&mut self.doomed);
+                for (id, msg) in doomed {
+                    eprintln!("[engine] failing request {id}: {msg}");
+                    let tx = sessions
+                        .get(&id)
+                        .map(|e| e.response_tx.clone())
+                        .or_else(|| self.payloads.get(&id).map(|p| p.response_tx.clone()));
+                    if let Some(tx) = tx {
+                        let _ = tx.try_send(EngineEvent::Error(msg));
+                        let _ = tx.try_send(EngineEvent::Done);
+                    }
+                    sessions.remove(&id);
+                    #[cfg(feature = "cutile")]
+                    {
+                        self.kv_caches.remove(&id);
+                        self.draft_caches.remove(&id);
+                        self.eagle_states.remove(&id);
+                    }
+                    self.payloads.remove(&id);
+                    self.progress_watch.remove(&id);
+                    self.last_stall_log.remove(&id);
+                    if let Ok(mut sched) = self.scheduler.lock() {
+                        sched.complete_sequence(&id);
+                        sched.withdraw_pending(&id);
+                    }
+                }
+            }
             if debug_ticks && tick % 50 == 0 {
                 #[cfg(feature = "cutile")]
                 let free = self.pool_free_pages();
@@ -2152,6 +2490,8 @@ impl EngineTask {
                     self.eagle_states.remove(id); // Drop frees the head run
                 }
                 self.payloads.remove(id);
+                self.progress_watch.remove(id);
+                self.last_stall_log.remove(id);
                 if let Ok(mut sched) = self.scheduler.lock() {
                     sched.complete_sequence(id);
                 }
@@ -2326,6 +2666,7 @@ mod tests {
                         assert!((t as usize) < vocab, "token {t} out of vocab range {vocab}");
                         tokens.push(t);
                     }
+                    EngineEvent::Error(e) => panic!("unexpected engine error: {e}"),
                     EngineEvent::Done => break,
                 }
             }
@@ -2368,6 +2709,7 @@ mod tests {
         while let Some(ev) = resp_rx.recv().await {
             match ev {
                 EngineEvent::Token(t) => token_from_engine = Some(t),
+                EngineEvent::Error(e) => panic!("unexpected engine error: {e}"),
                 EngineEvent::Done => break,
             }
         }
@@ -2420,6 +2762,7 @@ mod tests {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     EngineEvent::Token(_) => tokens += 1,
+                    EngineEvent::Error(e) => panic!("unexpected engine error: {e}"),
                     EngineEvent::Done => break,
                 }
             }
@@ -2534,6 +2877,7 @@ mod tests {
         while let Some(ev) = resp_rx.recv().await {
             match ev {
                 EngineEvent::Token(t) => tokens.push(t),
+                EngineEvent::Error(e) => panic!("unexpected engine error: {e}"),
                 EngineEvent::Done => break,
             }
         }
@@ -2578,9 +2922,72 @@ mod tests {
         while let Some(ev) = resp_rx.recv().await {
             match ev {
                 EngineEvent::Token(_) => tokens += 1,
+                EngineEvent::Error(e) => panic!("unexpected engine error: {e}"),
                 EngineEvent::Done => break,
             }
         }
         assert_eq!(tokens, 2);
+    }
+
+    #[test]
+    fn stalled_ids_detects_frozen_requests() {
+        // The livelock failure path: a request whose progress marker
+        // froze (never admitted, or its prefill/decode deferred by
+        // pool pressure) is detected once the timeout elapses; a
+        // progressing request and a retired one are not.
+        let now = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(10);
+        let mk = |secs_ago: u64| now - std::time::Duration::from_secs(secs_ago);
+
+        let mut progress = HashMap::new();
+        progress.insert("hung".to_string(), (0, mk(60))); // frozen since arrival
+        progress.insert("moving".to_string(), (5, mk(60))); // marker CHANGED at mk(60)? no --
+        // "moving" progressed recently: marker 5, last change 1s ago.
+        progress.insert("moving".to_string(), (5, mk(1)));
+        progress.insert("retired".to_string(), (3, mk(60))); // no payload anymore
+
+        let (tx, _rx) = mpsc::channel::<EngineEvent>(1);
+        let mut payloads = HashMap::new();
+        for id in ["hung", "moving"] {
+            payloads.insert(
+                id.to_string(),
+                EngineRequest {
+                    id: id.to_string(),
+                    token_ids: vec![1],
+                    max_new_tokens: 1,
+                    params: SamplingParams::default(),
+                    eos_token: None,
+                    seed: 0,
+                    cache_salt: None,
+                    response_tx: tx.clone(),
+                },
+            );
+        }
+
+        let stalled = stalled_ids(&progress, &payloads, now, timeout);
+        assert_eq!(stalled, vec!["hung".to_string()]);
+    }
+
+    #[test]
+    fn zero_stall_timeout_disables_detection() {
+        let now = std::time::Instant::now();
+        let mut progress = HashMap::new();
+        progress.insert("hung".to_string(), (0, now - std::time::Duration::from_secs(9999)));
+        let (tx, _rx) = mpsc::channel::<EngineEvent>(1);
+        let mut payloads = HashMap::new();
+        payloads.insert(
+            "hung".to_string(),
+            EngineRequest {
+                id: "hung".to_string(),
+                token_ids: vec![1],
+                max_new_tokens: 1,
+                params: SamplingParams::default(),
+                eos_token: None,
+                seed: 0,
+                cache_salt: None,
+                response_tx: tx,
+            },
+        );
+        assert!(stalled_ids(&progress, &payloads, now, std::time::Duration::ZERO).is_empty());
     }
 }
