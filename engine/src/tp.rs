@@ -1565,7 +1565,18 @@ pub fn forward_tp_reference<W: TpWeights>(
     }
     let normed = final_normed_row(config, &shards[0], &hidden, seq_len)?;
     let mut logits = vec![0.0f32; config.vocab_size];
-    full_lm_head.gemm(&normed, &mut logits, 1, config.vocab_size, h)?;
+    // The concatenated table is the PADDED vocab (round 27): the pad tail
+    // rows' dot products are computed into scratch and discarded —
+    // identical to the distributed gather-then-truncate.
+    let vocab_padded = world as usize * dims.vocab_loc;
+    if vocab_padded != config.vocab_size {
+        let mut padded = vec![0.0f32; vocab_padded];
+        full_lm_head.gemm(&normed, &mut padded, 1, vocab_padded, h)?;
+        padded.truncate(config.vocab_size);
+        logits.copy_from_slice(&padded);
+    } else {
+        full_lm_head.gemm(&normed, &mut logits, 1, config.vocab_size, h)?;
+    }
     crate::model::apply_final_logit_softcap(&mut logits, config.final_logit_softcapping);
     Ok(logits)
 }
