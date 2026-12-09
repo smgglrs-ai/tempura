@@ -1235,6 +1235,34 @@ pub unsafe fn f16_preq_range(
     }
 }
 
+/// Scalar-arm twin of `q5k_preq_range_q8k` (wave-1 step 6): routes the dot
+/// through the Tier-A registry arm `vec_dot::vec_dot_q5_k_q8_k` instead of
+/// the raw AVX2 body. `kernel_table::init` installs this wrapper when
+/// `TEMPURA_NO_AVX2_Q5K=1` (the bisect) or when the host lacks AVX2+FMA --
+/// the gap this closes: the Q4K/Q6K table slots get that guard for free via
+/// their `vec_dot_avx2::*_dispatch` wrappers, but the Q5K slot called the
+/// `#[target_feature(enable = "avx2,fma")]` fn unconditionally (SIGILL class
+/// on a non-AVX2 x86 host). Byte-identical inputs/outputs contract with
+/// `q5k_preq_range_q8k` above (same row loop, same pointers).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn q5k_preq_range_q8k_scalar(
+    b_ptr: *const u8,
+    q8k: *const crate::ggml::blocks::BlockQ8K,
+    bpr: usize,
+    k: usize,
+    out_ptr: *mut f32,
+    start: usize,
+    end: usize,
+) {
+    use crate::ggml::blocks::{BlockQ5K, BlockQ8K};
+    let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q5K_SIZE;
+    let a = std::slice::from_raw_parts(q8k, bpr);
+    for j in start..end {
+        let w = std::slice::from_raw_parts(b_ptr.add(j * bq_row_bytes) as *const BlockQ5K, bpr);
+        *out_ptr.add(j) = crate::ggml::vec_dot::vec_dot_q5_k_q8_k(k, w, a);
+    }
+}
+
 /// Like `q4k_preq_range_q8k` but for Q5K weights, using `ggml_vec_dot_q5_k_q8_k`.
 pub unsafe fn q5k_preq_range_q8k(
     b_ptr: *const u8,

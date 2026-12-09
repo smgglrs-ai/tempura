@@ -410,6 +410,9 @@ pub enum VecDotFormat {
     Q8_0Q8_0,
     /// Q4_K weights x Q8_K activations (QK_K = 256)
     Q4KQ8K,
+    /// Q5_K weights x Q8_K activations (QK_K = 256, the qh bit plane +
+    /// the mins chain) -- wave-1 step 6
+    Q5KQ8K,
     /// Q6_K weights x Q8_K activations (QK_K = 256)
     Q6KQ8K,
     /// Upstream Q2_0 weights x Q8_0 activations (QK = 64, the Bonsai
@@ -442,7 +445,7 @@ impl VecDotFormat {
             | VecDotFormat::Q5_0Q8_0
             | VecDotFormat::Q5_1Q8_1
             | VecDotFormat::MXFP4Q8_0 => 32,
-            VecDotFormat::Q4KQ8K | VecDotFormat::Q6KQ8K => 256,
+            VecDotFormat::Q4KQ8K | VecDotFormat::Q5KQ8K | VecDotFormat::Q6KQ8K => 256,
             VecDotFormat::Q2_0Q8_0 => 64,
             VecDotFormat::TQ2_0Q8K | VecDotFormat::TQ1_0Q8K => 256,
             VecDotFormat::NVFP4Q8_0 => 64,
@@ -456,6 +459,7 @@ impl VecDotFormat {
             VecDotFormat::Q4_0Q8_0 => GgmlType::Q4_0,
             VecDotFormat::Q8_0Q8_0 => GgmlType::Q8_0,
             VecDotFormat::Q4KQ8K => GgmlType::Q4K,
+            VecDotFormat::Q5KQ8K => GgmlType::Q5K,
             VecDotFormat::Q6KQ8K => GgmlType::Q6K,
             VecDotFormat::Q2_0Q8_0 => GgmlType::Q2_0,
             VecDotFormat::TQ2_0Q8K => GgmlType::TQ2_0,
@@ -851,7 +855,7 @@ fn blocks_to_bytes<T: Copy>(blocks: &[T]) -> Vec<u8> {
 fn make_vec_dot_weights(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
     use tempura_kernels::ggml::blocks::{
         BlockMxfp4, BlockNvfp4, BlockQ2_0, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0, BlockQ5_1,
-        BlockQ6K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
+        BlockQ5K, BlockQ6K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
     };
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let f16_scale = |rng: &mut rand::rngs::StdRng| {
@@ -881,6 +885,22 @@ fn make_vec_dot_weights(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
                     d: f16_scale(&mut rng),
                     dmin: f16_scale(&mut rng),
                     scales: std::array::from_fn(|_| rng.random::<u8>() & 0x3F),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        // Q5_K (wave-1 step 6): decodable-anywhere payload like the Q4K
+        // arm -- random 6-bit scale bytes decode to scales AND mins on
+        // both sides identically, so the mins chain participates in the
+        // measured band; qh bits make every value 0..31.
+        VecDotFormat::Q5KQ8K => {
+            let blocks: Vec<BlockQ5K> = (0..n / 256)
+                .map(|_| BlockQ5K {
+                    d: f16_scale(&mut rng),
+                    dmin: f16_scale(&mut rng),
+                    scales: std::array::from_fn(|_| rng.random::<u8>() & 0x3F),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
                     qs: std::array::from_fn(|_| rng.random::<u8>()),
                 })
                 .collect();
@@ -1005,7 +1025,8 @@ fn make_vec_dot_activations(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8
             tempura_kernels::ggml::quantize::quantize_row_q8_1(&src, &mut blocks);
             blocks_to_bytes(&blocks)
         }
-        VecDotFormat::Q4KQ8K | VecDotFormat::Q6KQ8K | VecDotFormat::TQ2_0Q8K
+        VecDotFormat::Q4KQ8K | VecDotFormat::Q5KQ8K | VecDotFormat::Q6KQ8K
+        | VecDotFormat::TQ2_0Q8K
         | VecDotFormat::TQ1_0Q8K => {
             let mut blocks = vec![
                 BlockQ8K {
@@ -2011,14 +2032,18 @@ mod tests {
     /// the difference is the f32 accumulation order -- the AVX2 paths
     /// accumulate per-block products into 8 f32 lanes with FMA and
     /// horizontal-sum once at the end, the scalar registry accumulates
-    /// sequentially into one sumf. Measured band: rel <= 3.1e-7 across all
-    /// four formats at 1-64 blocks. The tolerance (1e-4 rel) is two-plus
+    /// sequentially into one sumf. Measured band: rel <= 3.2e-7 across all
+    /// five formats at 1-64 blocks (worst: Q5_K at 64 blocks, the
+    /// lane+mins reassociation classes pinned in quants_llama's tests).
+    /// The tolerance (1e-4 rel) is two-plus
     /// orders above that band, NOT a semantic tolerance. A wave-1 idiomatic
     /// twin claiming bit-exactness would pin this same arm at rel_tol = 0.0.
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn vec_dot_avx2_fast_paths_vs_scalar_registry() {
-        use tempura_kernels::ggml::blocks::{BlockQ4K, BlockQ4_0, BlockQ6K, BlockQ8K, BlockQ8_0};
+        use tempura_kernels::ggml::blocks::{
+            BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0,
+        };
         use tempura_kernels::ggml::vec_dot as scalar_registry;
         use tempura_kernels::ggml::vec_dot_avx2;
 
@@ -2039,6 +2064,7 @@ mod tests {
             VecDotFormat::Q4_0Q8_0,
             VecDotFormat::Q8_0Q8_0,
             VecDotFormat::Q4KQ8K,
+            VecDotFormat::Q5KQ8K,
             VecDotFormat::Q6KQ8K,
         ] {
             let ty = format.ggml_type();
@@ -2067,6 +2093,16 @@ mod tests {
                             cast::<BlockQ4K>(w, n / 256),
                             cast::<BlockQ8K>(a, n / 256),
                         ),
+                        // The Q5_K twin is the quants_llama raw AVX2 body
+                        // (the live kernel_table TY_Q5K path -- no
+                        // vec_dot_avx2.rs variant exists).
+                        VecDotFormat::Q5KQ8K => {
+                            tempura_kernels::ggml::quants_llama::ggml_vec_dot_q5_k_q8_k(
+                                n,
+                                cast::<BlockQ5K>(w, n / 256),
+                                cast::<BlockQ8K>(a, n / 256),
+                            )
+                        }
                         VecDotFormat::Q6KQ8K => vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(
                             n,
                             cast::<BlockQ6K>(w, n / 256),
@@ -2187,6 +2223,74 @@ mod tests {
         }
     }
 
+    /// Wave-1 step 6: the Q5_K AVX2-vs-scalar class MEASURED at
+    /// decode/prefill scale through the registry-grade compare. The live
+    /// Q5_K production arm is `quants_llama::ggml_vec_dot_q5_k_q8_k` (the
+    /// raw AVX2 body behind the decode-graph kernel_table TY_Q5K slot),
+    /// measured here against the Tier-A scalar registry at
+    /// `vec_dot::vec_dot`'s own granularity. TWO grouping classes ride
+    /// this pair (see the Tier-B row in quants_llama.rs): the step-5
+    /// lane-fmadd reassociation of the main term, plus the mins term
+    /// riding a separate accumulator on the AVX2 side -- both are PINNED
+    /// bitwise by constructed counterexamples in kernels; this arm pins
+    /// that representative data sits far below the documented 1e-4
+    /// regression band (two-plus orders above the measured worst).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vec_dot_q5_k_avx2_vs_scalar_registry() {
+        use tempura_kernels::ggml::blocks::{BlockQ5K, BlockQ8K};
+        use tempura_kernels::ggml::quants_llama;
+        use tempura_kernels::ggml::vec_dot as scalar_registry;
+
+        fn cast<T: Copy>(bytes: &[u8], len: usize) -> &[T] {
+            assert!(bytes.len() >= len * std::mem::size_of::<T>());
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, len) }
+        }
+
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            eprintln!("SKIP: host lacks AVX2+FMA -- avx2-vs-scalar pair cannot run");
+            return;
+        }
+
+        let runner = DualPipelineRunner::new(1e-6);
+        // decode k 256/1024/4096 + prefill-scale k 16384 (block = 256)
+        let ns = [256, 1024, 4096, 16384];
+        let format = VecDotFormat::Q5KQ8K;
+        let ty = format.ggml_type();
+        let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+            let mut r = 0.0f32;
+            scalar_registry::vec_dot(n, &mut r, w, a, ty);
+            r
+        };
+        let avx2 = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+            unsafe {
+                quants_llama::ggml_vec_dot_q5_k_q8_k(
+                    n,
+                    cast::<BlockQ5K>(w, n / 256),
+                    cast::<BlockQ8K>(a, n / 256),
+                )
+            }
+        };
+        let report = runner.compare_vec_dot(
+            "q5_k avx2-vs-scalar decode/prefill scale",
+            format,
+            &scalar,
+            &avx2,
+            &ns,
+            1e-4,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(
+            report.pass,
+            "Q5KQ8K avx2 vs scalar at decode/prefill scale: {:?}",
+            report.results
+        );
+    }
+
     /// The production dispatch fns (vec_dot_{q4_0_q8_0,q8_0_q8_0,q4_k_q8_k,
     /// q6_k_q8_k}_dispatch) vs the scalar registry. The dispatch arm is
     /// compile-time selected (avx512 > vnni > avx2 > scalar by
@@ -2250,14 +2354,17 @@ mod tests {
                         cast::<BlockQ8K>(a, n / 256),
                     ),
                     // No AVX2 dispatch wrapper exists for the ternary
-                    // formats or the wave-1 step-4 scalar-only set; the
-                    // loop list never selects them.
+                    // formats, the wave-1 step-4 scalar-only set, or Q5_K
+                    // (whose live seam is the decode-graph kernel_table
+                    // slot, gated by kernel_table tests in tempura-kernels);
+                    // the loop list never selects them.
                     scalar_only @ (VecDotFormat::Q2_0Q8_0
                     | VecDotFormat::TQ2_0Q8K
                     | VecDotFormat::TQ1_0Q8K
                     | VecDotFormat::Q4_1Q8_1
                     | VecDotFormat::Q5_0Q8_0
                     | VecDotFormat::Q5_1Q8_1
+                    | VecDotFormat::Q5KQ8K
                     | VecDotFormat::MXFP4Q8_0
                     | VecDotFormat::NVFP4Q8_0) => {
                         unreachable!("no AVX2 dispatch for {scalar_only:?}")
@@ -2693,6 +2800,24 @@ mod tests {
                 reference: "ScalarVecDotRegistry",
                 error_bound: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotQ8_0Q8_0 as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
                 proof: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotQ8_0Q8_0 as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            // Wave-1 step 6: the Q5_K live AVX2 arm (the decode-graph
+            // kernel_table TY_Q5K slot -> quantized::q5k_preq_range_q8k ->
+            // quants_llama::ggml_vec_dot_q5_k_q8_k). Two grouping classes
+            // vs the scalar twin, both PINNED bitwise by constructed
+            // counterexamples in kernels (lane-fmadd reassociation of the
+            // main term: scalar 1.0 vs avx2 0.0; the mins term's separate
+            // accumulator: scalar 33554432 vs avx2 33554430) -- the bound
+            // is a measured REGRESSION band on representative data, not a
+            // worst-case tolerance. TEMPURA_NO_AVX2_Q5K=1 bisects the
+            // table slot to the scalar twin (wiring gated by a
+            // child-process test in kernels).
+            Row {
+                kernel: "Avx2VecDotQ5_KQ8_K",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::quants_llama::Avx2VecDotQ5_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::quants_llama::Avx2VecDotQ5_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
                 tier: "tested",
             },
         ]);
