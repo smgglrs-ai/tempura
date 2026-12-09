@@ -148,8 +148,8 @@ impl NixlWire {
                 .map_err(|e| RingError(format!("ucx params: {e:?}")))?;
             if let Some(d) = dev {
                 params
-                    .set("ucx_devices", d)
-                    .map_err(|e| RingError(format!("set ucx_devices: {e:?}")))?;
+                    .set("device_list", d)
+                    .map_err(|e| RingError(format!("set device_list: {e:?}")))?;
             }
             agent
                 .create_backend("UCX", &params)
@@ -755,7 +755,7 @@ impl NixlWire {
         if let Some(d) = dev {
             params
                 .set("ucx_devices", d.as_str())
-                .map_err(|e| RingError(format!("set ucx_devices: {e:?}")))?;
+                .map_err(|e| RingError(format!("set device_list: {e:?}")))?;
         }
         agent
             .create_backend("UCX", &params)
