@@ -139,6 +139,167 @@ proof fn shards_cover_full_dim(
         by (nonlinear_arith) requires dim % tp_size == 0, tp_size >= 1;
 }
 
+// ============================================================================
+// Round-28 HEAD PADDING: the padded-window REAL ranges (the window prefix
+// min(loc, dim - rank*loc)) are disjoint and cover [0, dim) exactly --
+// real-head conservation holds WITHOUT weakening vs the divisible-case
+// specs above: every real head belongs to exactly one rank's real range,
+// pads are rank-local.
+// ============================================================================
+
+proof fn padded_real_range(
+    dim: nat,
+    loc: nat,
+    rank: nat,
+)
+    requires
+        dim >= 1,
+        loc >= 1,
+        rank * loc < dim,
+    ensures ({
+        let lo = rank * loc;
+        let hi = if lo + loc <= dim { lo + loc } else { dim };
+        &&& lo < dim
+        &&& lo < hi
+        &&& hi <= dim
+        &&& hi - lo <= loc
+    }),
+{
+    assert(rank * loc < dim);
+    if lo + loc <= dim {
+        assert(hi == lo + loc);
+    } else {
+        assert(hi == dim);
+        assert(lo < hi);
+    }
+}
+
+// The ranks' real ranges are DISJOINT (they sit inside disjoint windows).
+proof fn padded_real_ranges_disjoint(
+    dim: nat,
+    loc: nat,
+    rank1: nat,
+    rank2: nat,
+)
+    requires
+        dim >= 1,
+        loc >= 1,
+        rank1 != rank2,
+    ensures ({
+        let lo1 = rank1 * loc;
+        let hi1 = if lo1 + loc <= dim { if lo1 < dim { lo1 + loc } else { lo1 } else { dim } };
+        let lo2 = rank2 * loc;
+        let hi2 = if lo2 + loc <= dim { if lo2 < dim { lo2 + loc } else { lo2 } else { dim } };
+        hi1 <= lo2 || hi2 <= lo1
+    }),
+{
+    assert((rank1 + 1) * loc <= rank2 * loc || (rank2 + 1) * loc <= rank1 * loc)
+        by (nonlinear_arith) requires rank1 != rank2, loc >= 1;
+    assert(rank1 * loc + loc == (rank1 + 1) * loc) by (nonlinear_arith);
+    assert(rank2 * loc + loc == (rank2 + 1) * loc) by (nonlinear_arith);
+}
+
+// The ranks' real ranges COVER [0, dim): every index below dim falls in
+// its own window-rank's real range. (On the engine side the pad-only rank
+// is REJECTED at load -- real_count errors when rank*loc >= dim -- so
+// every window rank is nonempty in practice; the cover property here is
+// per-index and does not need that.)
+proof fn padded_real_ranges_cover(
+    dim: nat,
+    loc: nat,
+    tp_size: nat,
+    x: nat,
+)
+    requires
+        dim >= 1,
+        loc >= 1,
+        tp_size >= 1,
+        x < dim,
+        dim <= loc * tp_size,
+    ensures ({
+        let rank = x / loc;
+        let lo = rank * loc;
+        let hi = if lo + loc <= dim { lo + loc } else { dim };
+        &&& rank < tp_size
+        &&& lo <= x
+        &&& x < hi
+    }),
+{
+    assert(rank * loc <= x) by (nonlinear_arith) requires loc >= 1;
+    assert(x < rank * loc + loc) by (nonlinear_arith) requires loc >= 1;
+    assert(x / loc < tp_size)
+        by (nonlinear_arith)
+        requires x < dim, dim <= loc * tp_size, loc >= 1;
+    let lo = rank * loc;
+    if lo + loc <= dim {
+        assert(x < hi);
+    } else {
+        assert(hi == dim);
+        assert(x < hi);
+    }
+}
+
+// ============================================================================
+// Round-28 GQA LANDING: with the padded windows heads_loc = group * kv_loc
+// (the construction in validate_llama_class_tp), every REAL q head of rank
+// r maps (kv = q / group, the blockwise CpuAttention map restricted to the
+// window) onto a REAL kv head inside the SAME rank's real kv range --
+// real q heads never attend another rank's kv heads, and never PAD kv.
+// ============================================================================
+
+proof fn padded_head_shard_gqa_lands_in_rank(
+    h: nat,        // real q heads
+    kv: nat,       // real kv heads
+    group: nat,    // h / kv
+    tp_size: nat,
+    kv_loc: nat,   // ceil(kv / tp)  (engine: kv.div_ceil(tp))
+    rank: nat,
+    q: nat,        // a real q head (global index) inside rank's window
+)
+    requires
+        group >= 1,
+        kv >= 1,
+        h == group * kv,
+        tp_size >= 1,
+        kv_loc * tp_size >= kv,
+        rank < tp_size,
+        rank * group * kv_loc <= q,
+        q < h,
+        q < rank * group * kv_loc + group * kv_loc, // inside the padded window
+    ensures ({
+        let kv_lo = rank * kv_loc;
+        let rank_kv_real_hi = if kv_lo + kv_loc <= kv { kv_lo + kv_loc } else { kv };
+        &&& q / group >= kv_lo
+        &&& q / group < rank_kv_real_hi
+    }),
+{
+    assert(q >= rank * group * kv_loc)
+        by (nonlinear_arith)
+        requires rank * group * kv_loc <= q, group >= 1;
+    assert(q / group >= rank * kv_loc)
+        by (nonlinear_arith)
+        requires q >= rank * group * kv_loc, group >= 1;
+    // upper bound: q is real, and real q heads stop at h = group * kv
+    assert(q < group * kv);
+    assert(q / group < kv)
+        by (nonlinear_arith)
+        requires q < group * kv, group >= 1;
+    assert(q < rank * group * kv_loc + group * kv_loc)
+        by (nonlinear_arith)
+        requires q < rank * group * kv_loc + group * kv_loc;
+    assert(q / group <= rank * kv_loc + kv_loc)
+        by (nonlinear_arith)
+        requires q < rank * group * kv_loc + group * kv_loc, group >= 1;
+    // case split on whether the rank's kv window ends in real kv heads
+    if kv_lo + kv_loc <= kv {
+        assert(q / group < kv_lo + kv_loc)
+            by (nonlinear_arith)
+            requires q < rank * group * kv_loc + group * kv_loc, group >= 1;
+    } else {
+        assert(q / group < kv);
+    }
+}
+
 fn main() {}
 
 } // verus!

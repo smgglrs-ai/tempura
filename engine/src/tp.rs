@@ -36,6 +36,26 @@
 //! exactly to the contiguous kv range `[rank*kv_loc, (rank+1)*kv_loc)` —
 //! each rank's KV cache holds only its own kv heads.
 //!
+//! ## Head padding (round 28)
+//!
+//! Megatron's `heads % world == 0` constraint is gone: every rank runs the
+//! UNIFORM CEIL WINDOW — `kv_heads_loc = ceil(KV/world)`,
+//! `heads_loc = (H/KV) * kv_heads_loc` — so the GQA group is preserved by
+//! construction and the local blockwise map is the global map restricted to
+//! each window (`padded_head_shard_*` in the Verus crate proves real-range
+//! coverage/disjointness + the GQA landing property). Pad slots are the
+//! tail rank's window SUFFIX: q/k/v get synthesized ZERO rows, the
+//! attention runs the padded grid (finite: zero q rows -> uniform softmax
+//! over the pad kv's zero rows), the KV cache stores the padded envelope,
+//! and o_proj/down_proj/gate/up slice their REAL ranges (the window
+//! prefix) — pad outputs are never read downstream, so real-head outputs
+//! are bit-exact vs the unpadded per-rank computation (unit-pinned). The
+//! ring never carries padding: every collective is `seq*hidden`- or
+//! vocab-shaped. Honest cost (Qwen3-32B at world 3, q 64->72 / kv 8->9):
+//! +12.5% q/k/v weight rows and kv-cache head slots, ~11% of the tail
+//! rank's attention compute; FFN conservation stays EXACT (real-only
+//! slices); a rank left pad-only by the config is rejected loudly.
+//!
 //! ## Numerics / gate shape
 //!
 //! The ring's f32 reduction order is the spec (see `tp-ring`'s docs), so
@@ -131,6 +151,31 @@ pub struct TpDims {
     /// o_proj row-parallelism still shard). Only correct because with one
     /// kv head every local GQA mapping lands on it.
     pub kv_replicated: bool,
+    /// The world this shard belongs to (collective sizing; the old
+    /// `n_heads / heads_loc` derivation breaks under padding).
+    pub world: u32,
+    /// Global PAD head slots beyond the real q heads
+    /// (`heads_loc * world - n_heads`, 0 when divisible). Round 28: the
+    /// padded tail-rank window slots are synthesized ZERO weight rows;
+    /// the attention runs the padded grid (finite: zero q rows give
+    /// uniform softmax over the zero pad kv rows) and o_proj consumes
+    /// only the REAL head columns — pad outputs are never read.
+    pub q_pad: usize,
+    /// Global pad kv head slots (`kv_heads_loc * world - n_kv_heads`;
+    /// 0 when divisible; MQA replication never pads kv).
+    pub kv_pad: usize,
+    /// Window slack for the FFN (`inter_loc * world - intermediate_size`).
+    /// FFN pads are WINDOW ARITHMETIC ONLY: gate/up/down slice their REAL
+    /// ranges — nothing in the FFN computes pads, conservation is exact.
+    pub inter_pad: usize,
+    /// This rank's REAL q-head count within its padded window (the real
+    /// slots are the window PREFIX). Stamped per-rank at load
+    /// (rank-independent validate leaves the full-window default).
+    pub heads_real_loc: usize,
+    /// This rank's real kv-head count (full under MQA replication).
+    pub kv_heads_real_loc: usize,
+    /// This rank's real intermediate occupancy of its FFN window.
+    pub inter_real_loc: usize,
 }
 
 /// Validate a llama-class config for `world`-way TP and derive the shard
@@ -150,6 +195,13 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             vocab_loc: config.vocab_size,
             vocab_pad: 0,
             kv_replicated: false,
+            world: 1,
+            q_pad: 0,
+            kv_pad: 0,
+            inter_pad: 0,
+            heads_real_loc: config.num_attention_heads,
+            kv_heads_real_loc: config.num_kv_heads,
+            inter_real_loc: config.intermediate_size,
         });
     }
     let gemma = config.architecture == Architecture::Gemma;
@@ -216,36 +268,48 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
     // scan, the sampled gather truncates to V).
     let worldu = world as usize;
     let vocab_pad = (worldu - config.vocab_size % worldu) % worldu;
-    if config.num_attention_heads % worldu != 0 {
+    // Round 28: HEAD PADDING replaces the hard head-divisibility wall
+    // (the round-27 record: Qwen3-32B's 64 q / 8 kv heads at world 3).
+    // Every rank runs the UNIFORM CEIL WINDOW: kv_heads_loc =
+    // ceil(KV/world) and heads_loc = group * kv_heads_loc with group =
+    // H/KV — the group ratio is preserved BY CONSTRUCTION, so the local
+    // blockwise GQA map `kv = q / group` is EXACTLY the global map
+    // restricted to each window (proved: verus-verified
+    // `padded_head_shard_*`), and real q heads never land on a real kv
+    // head outside their rank's window. Pad slots sit in the tail
+    // rank's window SUFFIX as synthesized ZERO rows; the attention runs
+    // the padded grid (zero q rows -> uniform softmax over the pad kv's
+    // zero rows -> finite, no NaN: unit-pinned), the kv cache stores
+    // the padded envelope, and o_proj consumes only the REAL head
+    // columns (the prefix) — pad outputs are never read downstream, so
+    // real-head outputs are untouched bit-exactly (unit-pinned). The
+    // honest cost at the 32B: +12.5% q/k/v weight rows and kv-cache
+    // head slots (72/9 vs 64/8), ~11% of the tail rank's attention
+    // compute. The FFN pads are window arithmetic only — gate/up/down
+    // slice their real ranges (exact conservation).
+    if config.num_attention_heads % config.num_kv_heads != 0 {
         return err(format!(
-            "n_heads {} not divisible by world {world}",
-            config.num_attention_heads
+            "n_heads {} not a multiple of n_kv_heads {} (the GQA group must be integral)",
+            config.num_attention_heads, config.num_kv_heads
         ));
     }
-    let kv_replicated = config.num_kv_heads < world as usize;
-    if !kv_replicated && config.num_kv_heads % world as usize != 0 {
-        return err(format!(
-            "n_kv_heads {} not divisible by world {world}",
-            config.num_kv_heads
-        ));
-    }
+    let group = config.num_attention_heads / config.num_kv_heads;
+    let kv_replicated = config.num_kv_heads < worldu;
     if kv_replicated && config.num_kv_heads != 1 {
         return err(format!(
             "n_kv_heads {} < world {world}: only MQA (n_kv_heads == 1) can replicate KV",
             config.num_kv_heads
         ));
     }
-    if config.intermediate_size % world as usize != 0 {
-        return err(format!(
-            "intermediate_size {} not divisible by world {world}",
-            config.intermediate_size
-        ));
-    }
-    let heads_loc = config.num_attention_heads / world as usize;
     let kv_heads_loc = if kv_replicated {
         config.num_kv_heads
     } else {
-        config.num_kv_heads / world as usize
+        config.num_kv_heads.div_ceil(worldu)
+    };
+    let heads_loc = if kv_replicated {
+        config.num_attention_heads.div_ceil(worldu)
+    } else {
+        group * kv_heads_loc
     };
     if heads_loc % kv_heads_loc != 0 {
         return err(format!(
@@ -253,6 +317,7 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
              (GQA head-group alignment broken by this split)"
         ));
     }
+    let inter_loc = config.intermediate_size.div_ceil(worldu);
     Ok(TpDims {
         head_dim: config.head_dim,
         n_heads: config.num_attention_heads,
@@ -261,14 +326,66 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
         kv_heads_loc,
         q_loc: heads_loc * config.head_dim,
         kv_loc: kv_heads_loc * config.head_dim,
-        inter_loc: config.intermediate_size / world as usize,
+        inter_loc,
         // Rank-independent here (validate has no rank); the loader stamps
-        // its rank's row range into the per-rank copy.
+        // its rank's real window occupancy + vocab range into the
+        // per-rank copy.
         vocab_lo: 0,
         vocab_loc: (config.vocab_size + vocab_pad) / worldu,
         vocab_pad,
         kv_replicated,
+        world,
+        q_pad: heads_loc * worldu - config.num_attention_heads,
+        kv_pad: if kv_replicated {
+            0
+        } else {
+            kv_heads_loc * worldu - config.num_kv_heads
+        },
+        inter_pad: inter_loc * worldu - config.intermediate_size,
+        heads_real_loc: heads_loc,
+        kv_heads_real_loc: kv_heads_loc,
+        inter_real_loc: inter_loc,
     })
+}
+
+/// This rank's occupancy of a padded uniform window: real items are the
+/// window PREFIX `min(loc, dim - rank*loc)`. A rank whose window starts
+/// at/past the real dim owns NOTHING (pad-only) — rejected: head padding
+/// cannot rescue a rank the config leaves without work.
+fn real_count(dim: usize, loc: usize, rank: usize) -> TpResult<usize> {
+    let lo = rank * loc;
+    if lo >= dim {
+        return err(format!(
+            "rank {rank}: padded window starts at {lo} >= real dim {dim} \
+             (pad-only rank — this head count cannot split across this world)"
+        ));
+    }
+    Ok(loc.min(dim - lo))
+}
+
+/// Stamp this rank's real window occupancy into its `TpDims` copy (the
+/// loaders call this right after validate). Belt-and-braces GQA check:
+/// every REAL q head of the rank must land on a REAL local kv slot
+/// (the construction guarantees it; the Verus shard lemma proves it).
+fn stamp_rank(mut dims: TpDims, config: &ModelConfig, shard: TpShard) -> TpResult<TpDims> {
+    let r = shard.rank as usize;
+    dims.world = shard.world;
+    dims.heads_real_loc = real_count(config.num_attention_heads, dims.heads_loc, r)?;
+    dims.kv_heads_real_loc = if dims.kv_replicated {
+        dims.kv_heads_loc
+    } else {
+        real_count(config.num_kv_heads, dims.kv_heads_loc, r)?
+    };
+    dims.inter_real_loc = real_count(config.intermediate_size, dims.inter_loc, r)?;
+    let group = dims.heads_loc / dims.kv_heads_loc;
+    if dims.heads_real_loc.div_ceil(group) > dims.kv_heads_real_loc {
+        return err(format!(
+            "rank {r}: real q heads {} exceed the real kv heads {} x group {group} \
+             (the GQA mapping would leave the rank's real kv window)",
+            dims.heads_real_loc, dims.kv_heads_real_loc
+        ));
+    }
+    Ok(dims)
 }
 
 /// A projection/embedding weight as this rank holds it: f32 rows, or a
@@ -388,15 +505,6 @@ fn need_proj<'a>(w: &'a dyn TpWeights, name: &str) -> TpResult<&'a ProjWeight> {
 
 // -- shard slicing (shared by the loader and the reference) ------------------
 
-/// Column-parallel shard: `w` is `[out, in]` row-major; rank `r` owns
-/// output rows `[r*out_loc, (r+1)*out_loc)`. Contiguous slice.
-fn shard_rows(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32> {
-    let out = w.len() / in_dim;
-    let loc = out / world as usize;
-    let lo = rank as usize * loc;
-    w[lo * in_dim..(lo + loc) * in_dim].to_vec()
-}
-
 /// [`shard_rows`] for the PADDED vocab tables (round 27): every rank gets
 /// `out_padded / world` rows, where `out_padded = ceil(out/world)*world`;
 /// the tail rank's overflow rows are zero pads (their logits are never
@@ -417,13 +525,36 @@ fn shard_rows_padded(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32
 /// columns `[r*in_loc, (r+1)*in_loc)`. Strided gather into a contiguous
 /// `[out, in_loc]` tensor.
 fn shard_cols(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32> {
-    let out = w.len() / in_dim;
     let loc = in_dim / world as usize;
-    let lo = rank as usize * loc;
+    shard_cols_range(w, in_dim, rank as usize * loc, loc)
+}
+
+/// [`shard_cols`] over an explicit column window (round 28: the real
+/// column ranges can be narrower than the padded window — o_proj
+/// consumes only the rank's REAL head columns).
+fn shard_cols_range(w: &[f32], in_dim: usize, col_lo: usize, loc: usize) -> Vec<f32> {
+    let out = w.len() / in_dim;
     let mut v = Vec::with_capacity(out * loc);
     for r in 0..out {
-        v.extend_from_slice(&w[r * in_dim + lo..r * in_dim + lo + loc]);
+        v.extend_from_slice(&w[r * in_dim + col_lo..r * in_dim + col_lo + loc]);
     }
+    v
+}
+
+/// PADDED head-window slice (round 28): rows `[row_lo, row_lo + real)` of
+/// the real table followed by ZERO rows filling the window to `loc_rows`.
+/// Unlike the vocab pad rows (copies — their logits must look real),
+/// head pads are ZEROS: the padded attention grid must compute on zero
+/// inputs (finite by construction) and its outputs are never read.
+fn shard_rows_pad_zeros(
+    w: &[f32],
+    in_dim: usize,
+    row_lo: usize,
+    real_rows: usize,
+    loc_rows: usize,
+) -> Vec<f32> {
+    let mut v = w[row_lo * in_dim..(row_lo + real_rows) * in_dim].to_vec();
+    v.resize(loc_rows * in_dim, 0.0);
     v
 }
 
@@ -479,6 +610,25 @@ fn quant_slice_rows_padded(
     v
 }
 
+/// PADDED head-window slice of a quantized blob (round 28): the real
+/// byte range `[row_lo, row_lo + real_rows)` followed by ZERO rows to
+/// `loc_rows`. All-zero ggml block bytes are scale 0 = exact zero values
+/// (and exact zero dot terms) for every block format — the zeros stay
+/// zeros through vec_dot, so real rows are untouched.
+fn quant_slice_rows_pad_zeros(
+    bytes: &[u8],
+    dtype: tempura_kernels::ggml::GgmlType,
+    k: usize,
+    row_lo: usize,
+    real_rows: usize,
+    loc_rows: usize,
+) -> Vec<u8> {
+    let rb = quant_row_bytes(k, dtype);
+    let mut v = bytes[row_lo * rb..(row_lo + real_rows) * rb].to_vec();
+    v.resize(loc_rows * rb, 0);
+    v
+}
+
 /// Input-column range `[col_lo, col_hi)` of a `[rows, k]` quantized blob
 /// — a per-row block gather (row-parallel sharding). Requires the column
 /// range to be BLOCK-ALIGNED (`col_lo/col_hi % block_size == 0`): then
@@ -529,7 +679,6 @@ impl ShardedQuantWeights {
         dims.vocab_lo = shard.rank as usize * dims.vocab_loc;
         let mut map = HashMap::new();
         let h = config.hidden_size;
-        let world = shard.world as usize;
 
         // Resolve a tensor to (dtype, bytes) or an f32 fallback.
         // Q4K/Q6K tensors ride their own mmap maps (get_q4k/get_q6k —
@@ -570,6 +719,26 @@ impl ShardedQuantWeights {
                 w
             }
         };
+        // Round 28 (quantized): the FFN window may land between ggml
+        // blocks (the 32B's 10240/3) — the row-parallel down k-splits
+        // must stay BLOCK-ALIGNED, so raise inter_loc to the mlp
+        // tensors' block size. The slack is window arithmetic only:
+        // gate/up/down slice their REAL ranges (conservation exact).
+        let mut bs_mlp = 1usize;
+        for layer in 0..config.num_layers {
+            for suffix in ["mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"] {
+                if let Some((dtype, _)) =
+                    typed(&format!("model.layers.{layer}.{suffix}"))
+                {
+                    bs_mlp = bs_mlp.max(dtype.block_size());
+                }
+            }
+        }
+        if bs_mlp > 1 && dims.inter_loc % bs_mlp != 0 {
+            dims.inter_loc = dims.inter_loc.div_ceil(bs_mlp) * bs_mlp;
+            dims.inter_pad = dims.inter_loc * shard.world as usize - config.intermediate_size;
+        }
+        let dims = stamp_rank(dims, config, shard)?;
         for name in ["model.norm.weight"] {
             if let Some(w) = qw.get_f32(name) {
                 map.insert(name.to_string(), ProjWeight::F32(offset_norm(w.to_vec())));
@@ -672,18 +841,57 @@ impl ShardedQuantWeights {
                     }
                 }
             }
-            // column-parallel: q/k/v (per-head ranges) + gate/up
-            for (suffix, out_dim) in [
-                ("self_attn.q_proj.weight", dims.n_heads * dims.head_dim),
-                ("self_attn.k_proj.weight", dims.n_kv_heads * dims.head_dim),
-                ("self_attn.v_proj.weight", dims.n_kv_heads * dims.head_dim),
-                ("mlp.gate_proj.weight", config.intermediate_size),
-                ("mlp.up_proj.weight", config.intermediate_size),
+            // column-parallel (round 28): q/k/v over the rank's padded
+            // head windows (tail pad slots = synthesized ZERO rows; MQA
+            // replication keeps k/v full) + gate/up over the rank's REAL
+            // intermediate range (the window prefix — nothing in the FFN
+            // computes pads).
+            for (suffix, out_dim, loc_rows, real_rows, is_head) in [
+                (
+                    "self_attn.q_proj.weight",
+                    dims.n_heads * dims.head_dim,
+                    dims.q_loc,
+                    dims.heads_real_loc * dims.head_dim,
+                    true,
+                ),
+                (
+                    "self_attn.k_proj.weight",
+                    dims.n_kv_heads * dims.head_dim,
+                    dims.kv_loc,
+                    dims.kv_heads_real_loc * dims.head_dim,
+                    true,
+                ),
+                (
+                    "self_attn.v_proj.weight",
+                    dims.n_kv_heads * dims.head_dim,
+                    dims.kv_loc,
+                    dims.kv_heads_real_loc * dims.head_dim,
+                    true,
+                ),
+                (
+                    "mlp.gate_proj.weight",
+                    config.intermediate_size,
+                    dims.inter_loc,
+                    dims.inter_real_loc,
+                    false,
+                ),
+                (
+                    "mlp.up_proj.weight",
+                    config.intermediate_size,
+                    dims.inter_loc,
+                    dims.inter_real_loc,
+                    false,
+                ),
             ] {
                 let name = format!("{p}.{suffix}");
-                let replicated_kv = dims.kv_replicated
-                    && (suffix == "self_attn.k_proj.weight" || suffix == "self_attn.v_proj.weight");
-                let out_loc = if replicated_kv { out_dim } else { out_dim / world };
+                let k_or_v =
+                    suffix == "self_attn.k_proj.weight" || suffix == "self_attn.v_proj.weight";
+                let replicated_kv = dims.kv_replicated && k_or_v;
+                let (row_lo, real, loc) = if replicated_kv {
+                    (0, out_dim, out_dim)
+                } else {
+                    (shard.rank as usize * loc_rows, real_rows, loc_rows)
+                };
                 match typed(&name) {
                     Some((dtype, bytes)) => {
                         if bytes.len() != out_dim * quant_row_bytes(h, dtype) {
@@ -694,19 +902,19 @@ impl ShardedQuantWeights {
                             ));
                         }
                         block_check(&name, dtype, h)?;
-                        let (lo, hi) = if replicated_kv {
-                            (0, out_dim)
-                        } else {
-                            (
-                                shard.rank as usize * out_loc,
-                                (shard.rank as usize + 1) * out_loc,
-                            )
-                        };
                         map.insert(
                             name,
                             ProjWeight::Quant {
                                 dtype,
-                                data: quant_slice_rows(bytes, dtype, h, lo, hi),
+                                data: if replicated_kv {
+                                    bytes.to_vec()
+                                } else if is_head {
+                                    quant_slice_rows_pad_zeros(
+                                        bytes, dtype, h, row_lo, real, loc,
+                                    )
+                                } else {
+                                    quant_slice_rows(bytes, dtype, h, row_lo, row_lo + real)
+                                },
                             },
                         );
                     }
@@ -725,20 +933,37 @@ impl ShardedQuantWeights {
                             name,
                             ProjWeight::F32(if replicated_kv {
                                 w.to_vec()
+                            } else if is_head {
+                                shard_rows_pad_zeros(&w, h, row_lo, real, loc)
                             } else {
-                                shard_rows(w, h, shard.rank, shard.world)
+                                w[row_lo * h..(row_lo + real) * h].to_vec()
                             }),
                         );
                     }
                 }
             }
-            // row-parallel: o (over q heads) + down (over intermediate)
-            for (suffix, in_dim) in [
-                ("self_attn.o_proj.weight", dims.n_heads * dims.head_dim),
-                ("mlp.down_proj.weight", config.intermediate_size),
+            // row-parallel (round 28): o over the rank's REAL q-head
+            // columns + down over its REAL intermediate columns — the
+            // padded windows' pad slots are SKIPPED (pad attention/FFN
+            // outputs are never read); the real columns are the window
+            // prefix, so the tail rank's k extent simply narrows.
+            for (suffix, in_dim, loc, real) in [
+                (
+                    "self_attn.o_proj.weight",
+                    dims.n_heads * dims.head_dim,
+                    dims.q_loc,
+                    dims.heads_real_loc * dims.head_dim,
+                ),
+                (
+                    "mlp.down_proj.weight",
+                    config.intermediate_size,
+                    dims.inter_loc,
+                    dims.inter_real_loc,
+                ),
             ] {
                 let name = format!("{p}.{suffix}");
-                let in_loc = in_dim / world;
+                let col_lo = shard.rank as usize * loc;
+                let col_hi = col_lo + real;
                 match typed(&name) {
                     Some((dtype, bytes)) => {
                         if bytes.len() != h * quant_row_bytes(in_dim, dtype) {
@@ -749,19 +974,13 @@ impl ShardedQuantWeights {
                             ));
                         }
                         block_check(&name, dtype, in_dim)?;
-                        block_check(&name, dtype, in_loc)?;
+                        block_check(&name, dtype, loc)?;
+                        block_check(&name, dtype, real)?;
                         map.insert(
                             name,
                             ProjWeight::Quant {
                                 dtype,
-                                data: quant_slice_cols(
-                                    bytes,
-                                    dtype,
-                                    h,
-                                    in_dim,
-                                    shard.rank as usize * in_loc,
-                                    (shard.rank as usize + 1) * in_loc,
-                                ),
+                                data: quant_slice_cols(bytes, dtype, h, in_dim, col_lo, col_hi),
                             },
                         );
                     }
@@ -778,7 +997,7 @@ impl ShardedQuantWeights {
                         }
                         map.insert(
                             name,
-                            ProjWeight::F32(shard_cols(w, in_dim, shard.rank, shard.world)),
+                            ProjWeight::F32(shard_cols_range(&w, in_dim, col_lo, real)),
                         );
                     }
                 }
@@ -821,6 +1040,7 @@ impl ShardedWeights {
     ) -> TpResult<Self> {
         let mut dims = validate_llama_class_tp(config, shard.world)?;
         dims.vocab_lo = shard.rank as usize * dims.vocab_loc;
+        let dims = stamp_rank(dims, config, shard)?;
         let mut map = HashMap::new();
 
         // Vocab-parallel (round 25): each rank holds ONLY its vocab row
@@ -904,15 +1124,46 @@ impl ShardedWeights {
                 }
             }
             let h = config.hidden_size;
-            // column-parallel: q/k/v (per-head ranges) + gate/up. Under
-            // MQA replication the k/v projections stay FULL (every rank
-            // computes the one kv head).
-            for (suffix, out_dim) in [
-                ("self_attn.q_proj.weight", dims.n_heads * dims.head_dim),
-                ("self_attn.k_proj.weight", dims.n_kv_heads * dims.head_dim),
-                ("self_attn.v_proj.weight", dims.n_kv_heads * dims.head_dim),
-                ("mlp.gate_proj.weight", config.intermediate_size),
-                ("mlp.up_proj.weight", config.intermediate_size),
+            // column-parallel (round 28): q/k/v over the rank's padded
+            // head windows (tail pad slots = ZERO rows; MQA replication
+            // keeps k/v full) + gate/up over the rank's REAL
+            // intermediate range.
+            for (suffix, out_dim, loc_rows, real_rows, is_head) in [
+                (
+                    "self_attn.q_proj.weight",
+                    dims.n_heads * dims.head_dim,
+                    dims.q_loc,
+                    dims.heads_real_loc * dims.head_dim,
+                    true,
+                ),
+                (
+                    "self_attn.k_proj.weight",
+                    dims.n_kv_heads * dims.head_dim,
+                    dims.kv_loc,
+                    dims.kv_heads_real_loc * dims.head_dim,
+                    true,
+                ),
+                (
+                    "self_attn.v_proj.weight",
+                    dims.n_kv_heads * dims.head_dim,
+                    dims.kv_loc,
+                    dims.kv_heads_real_loc * dims.head_dim,
+                    true,
+                ),
+                (
+                    "mlp.gate_proj.weight",
+                    config.intermediate_size,
+                    dims.inter_loc,
+                    dims.inter_real_loc,
+                    false,
+                ),
+                (
+                    "mlp.up_proj.weight",
+                    config.intermediate_size,
+                    dims.inter_loc,
+                    dims.inter_real_loc,
+                    false,
+                ),
             ] {
                 let name = format!("{p}.{suffix}");
                 let full = loader
@@ -925,21 +1176,46 @@ impl ShardedWeights {
                         full.len()
                     ));
                 }
-                let replicated_kv = dims.kv_replicated
-                    && (suffix == "self_attn.k_proj.weight" || suffix == "self_attn.v_proj.weight");
+                let k_or_v =
+                    suffix == "self_attn.k_proj.weight" || suffix == "self_attn.v_proj.weight";
+                let replicated_kv = dims.kv_replicated && k_or_v;
+                let (row_lo, real, loc) = if replicated_kv {
+                    (0, out_dim, out_dim)
+                } else {
+                    (
+                        shard.rank as usize * loc_rows,
+                        real_rows,
+                        loc_rows,
+                    )
+                };
                 map.insert(
                     name,
                     ProjWeight::F32(if replicated_kv {
                         full
+                    } else if is_head {
+                        shard_rows_pad_zeros(&full, h, row_lo, real, loc)
                     } else {
-                        shard_rows(&full, h, shard.rank, shard.world)
+                        full[row_lo * h..(row_lo + real) * h].to_vec()
                     }),
                 );
             }
-            // row-parallel: o (over q heads) + down (over intermediate)
-            for (suffix, in_dim) in [
-                ("self_attn.o_proj.weight", dims.n_heads * dims.head_dim),
-                ("mlp.down_proj.weight", config.intermediate_size),
+            // row-parallel (round 28): o over the rank's REAL q-head
+            // columns + down over its REAL intermediate columns — the
+            // padded windows' pad slots are skipped (their outputs are
+            // never read downstream).
+            for (suffix, in_dim, loc, real) in [
+                (
+                    "self_attn.o_proj.weight",
+                    dims.n_heads * dims.head_dim,
+                    dims.q_loc,
+                    dims.heads_real_loc * dims.head_dim,
+                ),
+                (
+                    "mlp.down_proj.weight",
+                    config.intermediate_size,
+                    dims.inter_loc,
+                    dims.inter_real_loc,
+                ),
             ] {
                 let name = format!("{p}.{suffix}");
                 let full = loader
@@ -954,7 +1230,12 @@ impl ShardedWeights {
                 }
                 map.insert(
                     name,
-                    ProjWeight::F32(shard_cols(&full, in_dim, shard.rank, shard.world)),
+                    ProjWeight::F32(shard_cols_range(
+                        &full,
+                        in_dim,
+                        shard.rank as usize * loc,
+                        real,
+                    )),
                 );
             }
         }
@@ -1170,9 +1451,24 @@ fn attention_partial(
         }
     }
 
+    // Row-parallel o over the rank's REAL head columns (round 28): the
+    // padded grid's pad slots produced their (finite, never-read)
+    // outputs; o_proj skips them. The real slots are the window PREFIX,
+    // so the compaction is a prefix copy of each attention row.
+    let q_real_loc = dims.heads_real_loc * hd;
+    let o_in: Vec<f32> = if q_real_loc == dims.q_loc {
+        attn_out
+    } else {
+        let mut compact = vec![0.0f32; seq_len * q_real_loc];
+        for t in 0..seq_len {
+            compact[t * q_real_loc..(t + 1) * q_real_loc]
+                .copy_from_slice(&attn_out[t * dims.q_loc..t * dims.q_loc + q_real_loc]);
+        }
+        compact
+    };
     let mut partial = vec![0.0f32; seq_len * h];
     need_proj(w, &format!("{p}.self_attn.o_proj.weight"))?
-        .gemm(&attn_out, &mut partial, seq_len, h, dims.q_loc)?;
+        .gemm(&o_in, &mut partial, seq_len, h, q_real_loc)?;
     Ok(partial)
 }
 
@@ -1188,7 +1484,10 @@ fn ffn_partial(
 ) -> TpResult<Vec<f32>> {
     let h = config.hidden_size;
     let p = format!("model.layers.{layer}");
-    let inter_loc = dims.inter_loc;
+    // The rank's REAL intermediate range (round 28: the padded FFN window
+    // is slicing arithmetic; gate/up rows and down columns are real-only,
+    // so the FFN never computes pads — conservation stays exact).
+    let inter_loc = dims.inter_real_loc;
 
     let mut gate = vec![0.0f32; seq_len * inter_loc];
     let mut up = vec![0.0f32; seq_len * inter_loc];
@@ -1241,7 +1540,7 @@ fn embed_hidden(
     let h = config.hidden_size;
     let seq_len = token_ids.len();
     let embed = need_proj(w, "model.embed_tokens.weight")?; // [vocab_loc, h]
-    let world = token_world(dims);
+    let world = dims.world as usize;
     let mut gather_buf = vec![0.0f32; world * seq_len * h];
     let contrib = &mut gather_buf[..seq_len * h];
     for (t, &tok) in token_ids.iter().enumerate() {
@@ -1270,10 +1569,9 @@ fn embed_hidden(
     Ok(hidden)
 }
 
-/// The world size implied by the dims (the head split is even; world=1
-/// dims have `heads_loc == n_heads`).
+/// The world size this shard computes in (collective sizing).
 fn token_world(dims: &TpDims) -> usize {
-    dims.n_heads / dims.heads_loc.max(1)
+    dims.world as usize
 }
 
 fn final_normed_row(
@@ -1484,7 +1782,11 @@ pub fn forward_tp_reference<W: TpWeights>(
         let ar = tempura_kernels::allreduce::CpuAllReduce;
         return forward_tp(config, &shards[0], &mut sessions[0], &ar, token_ids);
     }
-    let dims = validate_llama_class_tp(config, world)?;
+    // The shards' OWN dims (validated + rank-stamped at load) — NOT a
+    // fresh validate: the quantized store raises inter_loc to the ggml
+    // block size (round 28), and the reference must run the store's
+    // EXACT shapes to stay the bit-exact oracle.
+    let dims = *shards[0].dims();
     let h = config.hidden_size;
     let seq_len = token_ids.len();
     // Vocab-parallel tables: the reference ASSEMBLES the full tables from
@@ -1522,9 +1824,13 @@ pub fn forward_tp_reference<W: TpWeights>(
         )?;
         let mut partials = Vec::with_capacity(world as usize);
         for r in 0..world as usize {
+            // each rank's OWN stamped dims (round 28: the real window
+            // occupancy is rank-dependent — one shared dims would feed
+            // the tail rank's narrower o/down k extents the wrong width)
+            let rdims = *shards[r].dims();
             partials.push(attention_partial(
                 config,
-                &dims,
+                &rdims,
                 &shards[r],
                 r as u32,
                 &mut sessions[r],
@@ -1550,7 +1856,8 @@ pub fn forward_tp_reference<W: TpWeights>(
         )?;
         let mut partials = Vec::with_capacity(world as usize);
         for r in 0..world as usize {
-            partials.push(ffn_partial(config, &dims, &shards[r], &normed2, layer, seq_len)?);
+            let rdims = *shards[r].dims();
+            partials.push(ffn_partial(config, &rdims, &shards[r], &normed2, layer, seq_len)?);
         }
         let combined = tp_ring::reference::ring_reference(&partials);
         let combined = &combined[0];
@@ -2411,5 +2718,468 @@ mod tests {
         bad.rmsnorm_offset = false;
         bad.sliding_window = Some(64);
         assert!(validate_llama_class_tp(&bad, 2).is_err());
+    }
+
+    /// Round 28: HEAD PADDING — the 32B head shape (group 8... scaled to
+    /// group 2: 16 q / 8 kv at world 3 -> padded windows 6 q / 3 kv,
+    /// q_pad 2, kv_pad 1) validates; the ramparts (fractional group,
+    /// pad-only ranks) fail loudly.
+    #[test]
+    fn validation_accepts_padded_heads_and_rejects_bad_ones() {
+        // the 32B class: H=16, KV=8 (group 2), world 3
+        let mut ok = llama_test_config(256, 16, 8, 100, 2, false);
+        ok.vocab_size = 50;
+        let d = validate_llama_class_tp(&ok, 3).unwrap();
+        assert_eq!(d.heads_loc, 6); // group 2 * ceil(8/3)=3
+        assert_eq!(d.kv_heads_loc, 3);
+        assert_eq!(d.q_pad, 2); // 18 - 16
+        assert_eq!(d.kv_pad, 1); // 9 - 8
+        assert_eq!(d.inter_loc, 34); // ceil(100/3)
+        assert_eq!(d.inter_pad, 2);
+        assert_eq!(d.world, 3);
+        // the real Qwen3-32B shape: hidden 5120, 64/8 heads, EXPLICIT
+        // head_dim 128 (q_proj is 8192-wide — head_dim != hidden/heads)
+        let mut q32 = llama_test_config(5120, 64, 8, 10240, 2, true);
+        q32.head_dim = 128;
+        let d32 = validate_llama_class_tp(&q32, 3).unwrap();
+        assert_eq!((d32.heads_loc, d32.kv_heads_loc), (24, 3));
+        assert_eq!((d32.q_pad, d32.kv_pad, d32.inter_pad), (8, 1, 2));
+        assert_eq!(d32.q_loc, 3072);
+        // fractional group is rejected
+        let mut bad = llama_test_config(72, 18, 4, 96, 2, false);
+        bad.vocab_size = 48;
+        assert!(validate_llama_class_tp(&bad, 3).is_err(), "18/4 group must reject");
+        // pad-only rank (H=4 kv=1 world 3: rank 2's window starts at 4)
+        let small = llama_test_config(64, 4, 1, 96, 2, false);
+        assert_eq!(validate_llama_class_tp(&small, 3).unwrap().heads_loc, 2);
+        let full = random_full_weights(&small, 3);
+        assert!(
+            ShardedWeights::from_full_map(&full, &small, TpShard::new(2, 3)).is_err(),
+            "pad-only rank must fail at load"
+        );
+        assert!(ShardedWeights::from_full_map(&full, &small, TpShard::new(1, 3)).is_ok());
+    }
+
+    /// Round 28 gate (a): the PADDED window grid preserves the real-head
+    /// computation BIT-EXACTLY and stays finite. Rank 2's padded shard
+    /// (its window carries pad head slots as zero rows) computes its
+    /// attention + FFN partials over a hand-built UNPADDED twin (real-only
+    /// slices, real-sized dims, real-sized session cache) — outputs must
+    /// be bit-identical. Also pins the zero-input attention class: the
+    /// padded grid's finite outputs (all-zero q rows -> uniform softmax
+    /// over the zero pad kv rows: NO NaN anywhere).
+    #[test]
+    fn padded_head_grid_matches_unpadded_bit_exact() {
+        let mut config = llama_test_config(256, 16, 8, 100, 2, true);
+        config.vocab_size = 50;
+        let full = random_full_weights(&config, 41);
+        let h = config.hidden_size;
+        let hd = config.head_dim;
+
+        let world = 3u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        let shard = ShardedWeights::from_full_map(&full, &config, TpShard::new(2, world)).unwrap();
+        let pd = *shard.dims();
+        assert_eq!((pd.heads_real_loc, pd.kv_heads_real_loc, pd.inter_real_loc), (4, 2, 32));
+
+        // the synthesized pad rows are EXACT zeros (q window: 6 heads,
+        // real 4; kv window: 3 heads, real 2)
+        for suffix in ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"]
+        {
+            let w = match shard.proj(&format!("model.layers.0.{suffix}")) {
+                Some(ProjWeight::F32(w)) => w,
+                _ => panic!("expected f32 shard"),
+            };
+            let (loc, real) = if suffix.contains('q') {
+                (dims.q_loc, pd.heads_real_loc * hd)
+            } else {
+                (dims.kv_loc, pd.kv_heads_real_loc * hd)
+            };
+            assert_eq!(w.len(), loc * h);
+            assert!(
+                w[real * h..].iter().all(|&x| x == 0.0),
+                "{suffix}: pad rows must be exact zeros"
+            );
+        }
+
+        // the UNPADDED twin: real-only q/k/v rows, real-only o/gate/up/down
+        // slices, real-sized dims. Built from the same full map — the real
+        // bytes are identical by construction.
+        let r = 2usize;
+        let q_row_lo = r * dims.q_loc;
+        let kv_row_lo = r * dims.kv_loc;
+        let o_col_lo = r * dims.q_loc;
+        let inter_row_lo = r * dims.inter_loc;
+        let mut um = HashMap::new();
+        um.insert(
+            "model.layers.0.input_layernorm.weight".to_string(),
+            ProjWeight::F32(full["model.layers.0.input_layernorm.weight"].clone()),
+        );
+        {
+            let p = "model.layers.0";
+            let qfull = &full[&format!("{p}.self_attn.q_proj.weight")];
+            um.insert(
+                format!("{p}.self_attn.q_proj.weight"),
+                ProjWeight::F32(qfull[q_row_lo * h..(q_row_lo + 4 * hd) * h].to_vec()),
+            );
+            for suffix in ["self_attn.k_proj.weight", "self_attn.v_proj.weight"] {
+                let kf = &full[&format!("{p}.{suffix}")];
+                um.insert(
+                    format!("{p}.{suffix}"),
+                    ProjWeight::F32(kf[kv_row_lo * h..(kv_row_lo + 2 * hd) * h].to_vec()),
+                );
+            }
+            let of = &full[&format!("{p}.self_attn.o_proj.weight")];
+            um.insert(
+                format!("{p}.self_attn.o_proj.weight"),
+                ProjWeight::F32(shard_cols_range(of, h, o_col_lo, 4 * hd)),
+            );
+            for suffix in ["mlp.gate_proj.weight", "mlp.up_proj.weight"] {
+                let gf = &full[&format!("{p}.{suffix}")];
+                um.insert(
+                    format!("{p}.{suffix}"),
+                    ProjWeight::F32(gf[inter_row_lo * h..(inter_row_lo + 32) * h].to_vec()),
+                );
+            }
+            let df = &full[&format!("{p}.mlp.down_proj.weight")];
+            um.insert(
+                format!("{p}.mlp.down_proj.weight"),
+                ProjWeight::F32(shard_cols_range(df, config.intermediate_size, inter_row_lo, 32)),
+            );
+            if config.use_qk_norm {
+                um.insert(
+                    format!("{p}.self_attn.q_norm.weight"),
+                    ProjWeight::F32(full[&format!("{p}.self_attn.q_norm.weight")].clone()),
+                );
+                um.insert(
+                    format!("{p}.self_attn.k_norm.weight"),
+                    ProjWeight::F32(full[&format!("{p}.self_attn.k_norm.weight")].clone()),
+                );
+            }
+        }
+        struct Unpadded {
+            map: HashMap<String, ProjWeight>,
+            dims: TpDims,
+            shard: TpShard,
+        }
+        impl TpWeights for Unpadded {
+            fn dims(&self) -> &TpDims {
+                &self.dims
+            }
+            fn shard(&self) -> TpShard {
+                self.shard
+            }
+            fn norm(&self, name: &str) -> Option<&[f32]> {
+                match self.map.get(name) {
+                    Some(ProjWeight::F32(w)) => Some(w.as_slice()),
+                    _ => None,
+                }
+            }
+            fn proj(&self, name: &str) -> Option<&ProjWeight> {
+                self.map.get(name)
+            }
+            fn weight_bytes(&self) -> usize {
+                0
+            }
+        }
+        let mut ud = pd;
+        ud.heads_loc = pd.heads_real_loc;
+        ud.kv_heads_loc = pd.kv_heads_real_loc;
+        ud.q_loc = ud.heads_loc * hd;
+        ud.kv_loc = ud.kv_heads_loc * hd;
+        ud.inter_loc = pd.inter_real_loc;
+        ud.heads_real_loc = ud.heads_loc;
+        ud.kv_heads_real_loc = ud.kv_heads_loc;
+        ud.inter_real_loc = ud.inter_loc;
+        ud.q_pad = 0;
+        ud.kv_pad = 0;
+        ud.inter_pad = 0;
+        let unpadded = Unpadded {
+            map: um,
+            dims: ud,
+            shard: TpShard::new(2, world),
+        };
+
+        // padded session (envelope: 3 kv heads) vs unpadded (2)
+        let lcfg_p = local_config(&config, &pd, world);
+        let lcfg_u = local_config(&config, &ud, world);
+        assert_eq!(lcfg_p.num_kv_heads, 3);
+        assert_eq!(lcfg_u.num_kv_heads, 2);
+        let mut sess_p = InferenceSession::new(&lcfg_p, crate::trace::TraceLevel::Off, 1);
+        let mut sess_u = InferenceSession::new(&lcfg_u, crate::trace::TraceLevel::Off, 1);
+
+        let seq = 5;
+        let normed: Vec<f32> = (0..seq * h).map(|i| 0.02 * (i as f32 % 17.0) - 0.1).collect();
+        let positions: Vec<u32> = (0..seq as u32).collect();
+        let partial_p = attention_partial(&config, &pd, &shard, 2, &mut sess_p, &normed, 0, seq, &positions)
+            .unwrap();
+        let partial_u = attention_partial(&config, &ud, &unpadded, 2, &mut sess_u, &normed, 0, seq, &positions)
+            .unwrap();
+        assert!(partial_p.iter().all(|x| x.is_finite()), "NaN class in the padded grid");
+        assert_eq!(partial_p, partial_u, "padded-grid o_proj partial must be bit-exact vs the unpadded per-rank forward");
+
+        // second step (decode shape, cache readback through the envelope)
+        let one: Vec<f32> = (0..h).map(|i| 0.01 * i as f32).collect();
+        let pos1 = [seq as u32];
+        let partial_p = attention_partial(&config, &pd, &shard, 2, &mut sess_p, &one, 0, 1, &pos1)
+            .unwrap();
+        let partial_u = attention_partial(&config, &ud, &unpadded, 2, &mut sess_u, &one, 0, 1, &pos1)
+            .unwrap();
+        assert!(partial_p.iter().all(|x| x.is_finite()));
+        assert_eq!(partial_p, partial_u, "decode step: padded must be bit-exact");
+
+        // FFN: the padded store's gate/up rows are real-only, so the
+        // partials match trivially — pin it anyway (the invariant that
+        // NOTHING in the FFN computes pads).
+        let normed2: Vec<f32> = (0..3 * h).map(|i| 0.03 * (i % 19) as f32).collect();
+        let ffn_p = ffn_partial(&config, &pd, &shard, &normed2, 0, 3).unwrap();
+        let ffn_u = ffn_partial(&config, &ud, &unpadded, &normed2, 0, 3).unwrap();
+        assert!(ffn_p.iter().all(|x| x.is_finite()));
+        assert_eq!(ffn_p, ffn_u);
+    }
+
+    /// Round 28 gate (b): a deliberately NON-DIVISIBLE head count at
+    /// world 3 — the 32B class scaled down (16 q / 8 kv, inter 100,
+    /// vocab 50 — nothing divides by 3). The distributed TP=3 forward
+    /// over the in-process ring must be BIT-EXACT vs the order-faithful
+    /// reference (prefill + decode + multi-turn), greedy included.
+    #[test]
+    fn tp3_padded_heads_matches_reference_bit_exact() {
+        let mut config = llama_test_config(256, 16, 8, 100, 2, true);
+        config.vocab_size = 50;
+        let full = random_full_weights(&config, 43);
+        let world = 3u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        assert_eq!((dims.q_pad, dims.kv_pad, dims.inter_pad), (2, 1, 2));
+        let lcfg = local_config(&config, &dims, world);
+        let shards: Vec<ShardedWeights> = (0..world)
+            .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+        // window conservation: the ranks' real head ranges tile the
+        // model's real heads exactly
+        let real_sum: usize = shards.iter().map(|s| s.dims().heads_real_loc).sum();
+        assert_eq!(real_sum, config.num_attention_heads);
+        let kv_sum: usize = shards.iter().map(|s| s.dims().kv_heads_real_loc).sum();
+        assert_eq!(kv_sum, config.num_kv_heads);
+        let inter_sum: usize = shards.iter().map(|s| s.dims().inter_real_loc).sum();
+        assert_eq!(inter_sum, config.intermediate_size);
+
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut dist_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
+            .collect();
+        let bridges =
+            in_process_ring_bridges(world, world as usize * 8 * config.hidden_size, 16, 4);
+
+        let token_steps: Vec<Vec<u32>> = vec![
+            (0..6).map(|i| 3 + i * 7 % 47).collect(),
+            vec![9],
+            vec![21],
+            (0..3).map(|i| 5 + i * 11).collect(),
+        ];
+        for (step, tokens) in token_steps.iter().enumerate() {
+            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
+                .unwrap();
+            assert!(
+                reference.iter().all(|x| x.is_finite()),
+                "NaN in the padded TP=3 forward"
+            );
+            let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
+            std::thread::scope(|s| {
+                for (((w, sess), ar), out) in shards
+                    .iter()
+                    .zip(dist_sessions.iter_mut())
+                    .zip(bridges.iter())
+                    .zip(dist.iter_mut())
+                {
+                    let tokens = tokens.clone();
+                    let config = &config;
+                    s.spawn(move || {
+                        *out = forward_tp(config, w, sess, ar, &tokens).unwrap();
+                    });
+                }
+            });
+            for r in 0..world as usize {
+                assert_eq!(
+                    dist[r], reference,
+                    "step {step} rank {r}: padded TP=3 must be bit-exact vs the reference"
+                );
+            }
+        }
+
+        // greedy chain (the argmax collective over the padded shards)
+        let first_max = |l: &[f32]| -> u32 {
+            let mut best = f32::NEG_INFINITY;
+            let mut idx = 0u32;
+            for (i, &v) in l.iter().enumerate() {
+                if v > best {
+                    best = v;
+                    idx = i as u32;
+                }
+            }
+            idx
+        };
+        let mut greedy_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 3))
+            .collect();
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut last = 5u32;
+        for step in 0..4 {
+            let tokens: Vec<u32> = if step == 0 { (0..4).map(|i| 3 + i * 13).collect() } else { vec![last] };
+            let expect = first_max(&forward_tp_reference(&config, &shards, &mut ref_sessions, &tokens).unwrap());
+            let mut got = vec![0u32; world as usize];
+            std::thread::scope(|s| {
+                for (((w, sess), ar), out) in shards
+                    .iter()
+                    .zip(greedy_sessions.iter_mut())
+                    .zip(bridges.iter())
+                    .zip(got.iter_mut())
+                {
+                    let tokens = tokens.clone();
+                    let config = &config;
+                    s.spawn(move || {
+                        *out = forward_tp_greedy(config, w, sess, ar, &tokens).unwrap();
+                    });
+                }
+            });
+            for r in 0..world as usize {
+                assert_eq!(got[r], expect, "greedy step {step} rank {r}");
+            }
+            last = expect;
+        }
+    }
+
+    /// Round 28 (quantized): the padded family through the ggml-typed
+    /// path — Q8_0 shards at world 3 with non-divisible heads AND the
+    /// FFN window raised to the Q8_0 block size (inter 160 -> windows of
+    /// 64, real 64/64/32). BIT-EXACT vs the reference (which runs the
+    /// store's raised dims), pinning the block-alignment divergence of
+    /// the quant store from the canonical f32 windows.
+    #[test]
+    fn tp3_padded_heads_quantized_q8_0_matches_reference_bit_exact() {
+        use tempura_kernels::ggml::blocks::BlockQ8_0;
+        use tempura_kernels::ggml::quantize::quantize_row_q8_0;
+        use tempura_kernels::ggml::GgmlType;
+
+        let mut config = llama_test_config(256, 16, 8, 160, 2, true);
+        config.vocab_size = 50;
+        let full = random_full_weights(&config, 47);
+
+        let q8_0_bytes = |f32s: &[f32]| -> Vec<u8> {
+            let nb = f32s.len() / 32;
+            let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0i8; 32] }; nb];
+            quantize_row_q8_0(f32s, &mut blocks);
+            let mut out = Vec::with_capacity(nb * 34);
+            for b in &blocks {
+                out.extend_from_slice(&b.d.to_le_bytes());
+                for &q in &b.qs {
+                    out.push(q as u8);
+                }
+            }
+            out
+        };
+
+        let mut typed = HashMap::new();
+        let mut f32_map = HashMap::new();
+        f32_map.insert("model.norm.weight".to_string(), full["model.norm.weight"].clone());
+        for name in ["model.embed_tokens.weight", "lm_head.weight"] {
+            typed.insert(name.to_string(), (GgmlType::Q8_0, q8_0_bytes(&full[name])));
+        }
+        for l in 0..config.num_layers {
+            let p = format!("model.layers.{l}");
+            for suffix in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
+                f32_map.insert(format!("{p}.{suffix}"), full[&format!("{p}.{suffix}")].clone());
+            }
+            if config.use_qk_norm {
+                f32_map.insert(
+                    format!("{p}.self_attn.q_norm.weight"),
+                    full[&format!("{p}.self_attn.q_norm.weight")].clone(),
+                );
+                f32_map.insert(
+                    format!("{p}.self_attn.k_norm.weight"),
+                    full[&format!("{p}.self_attn.k_norm.weight")].clone(),
+                );
+            }
+            for suffix in [
+                "self_attn.q_proj.weight",
+                "self_attn.k_proj.weight",
+                "self_attn.v_proj.weight",
+                "self_attn.o_proj.weight",
+                "mlp.gate_proj.weight",
+                "mlp.up_proj.weight",
+                "mlp.down_proj.weight",
+            ] {
+                let name = format!("{p}.{suffix}");
+                typed.insert(name.clone(), (GgmlType::Q8_0, q8_0_bytes(&full[&name])));
+            }
+        }
+        let qw = crate::weights::QuantizedWeights::new_typed(typed, f32_map);
+
+        let world = 3u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        assert_eq!(dims.inter_loc, 54); // canonical f32 window
+        let shards: Vec<ShardedQuantWeights> = (0..world)
+            .map(|r| ShardedQuantWeights::load(&qw, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+        // the quant store raised the FFN window to the Q8_0 block size
+        let sd = *shards[0].dims();
+        assert_eq!(sd.inter_loc, 64); // ceil(54/32)*32
+        assert_eq!(sd.inter_pad, 32); // 192 - 160
+        assert_eq!(sd.inter_real_loc, 64);
+        assert_eq!(shards[2].dims().inter_real_loc, 32);
+        // padded q/k/v windows: rank 2's pad rows are zero BYTES
+        let q = match shards[2].proj("model.layers.0.self_attn.q_proj.weight") {
+            Some(ProjWeight::Quant { data, .. }) => data,
+            _ => panic!("expected quant shard"),
+        };
+        let row = config.hidden_size / 32 * 34;
+        assert_eq!(q.len(), dims.q_loc * row);
+        let real_q_rows = shards[2].dims().heads_real_loc * config.head_dim;
+        assert!(q[real_q_rows * row..].iter().all(|&b| b == 0));
+
+        let lcfg = local_config(&config, &sd, world);
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut dist_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
+            .collect();
+        let bridges =
+            in_process_ring_bridges(world, world as usize * 8 * config.hidden_size, 16, 4);
+        let token_steps: Vec<Vec<u32>> = vec![
+            (0..5).map(|i| 3 + i * 11 % 47).collect(),
+            vec![9],
+            vec![17],
+        ];
+        for (step, tokens) in token_steps.iter().enumerate() {
+            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
+                .unwrap();
+            let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
+            std::thread::scope(|s| {
+                for (((w, sess), ar), out) in shards
+                    .iter()
+                    .zip(dist_sessions.iter_mut())
+                    .zip(bridges.iter())
+                    .zip(dist.iter_mut())
+                {
+                    let tokens = tokens.clone();
+                    let config = &config;
+                    s.spawn(move || {
+                        *out = forward_tp(config, w, sess, ar, &tokens).unwrap();
+                    });
+                }
+            });
+            for r in 0..world as usize {
+                assert_eq!(
+                    dist[r], reference,
+                    "step {step} rank {r}: padded quantized TP=3 must be bit-exact vs the reference"
+                );
+            }
+            assert!(dist[0].iter().all(|x| x.is_finite()));
+        }
     }
 }

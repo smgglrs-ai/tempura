@@ -209,7 +209,7 @@ fn main() {
     }
     let dims = validate_llama_class_tp(&config, a.world).expect("validate llama-class TP");
     println!(
-        "model: layers={} h={} heads={}/{} inter={} vocab={} | tp world {} (heads_loc={} kv_loc={} inter_loc={})",
+        "model: layers={} h={} heads={}/{} inter={} vocab={} | tp world {} (heads_loc={} kv_loc={} inter_loc={} | pads q={} kv={} inter={}, round-28 head padding)",
         config.num_layers,
         config.hidden_size,
         config.num_attention_heads,
@@ -219,7 +219,10 @@ fn main() {
         a.world,
         dims.heads_loc,
         dims.kv_heads_loc,
-        dims.inter_loc
+        dims.inter_loc,
+        dims.q_pad,
+        dims.kv_pad,
+        dims.inter_pad
     );
     let tokens = pseudo_tokens(a.tokens, config.vocab_size as u32);
 
@@ -309,6 +312,17 @@ fn main() {
                 a.rank,
                 shard.weight_bytes(),
                 shard.weight_bytes() as f64 / (1 << 30) as f64
+            );
+            let sd = shard.dims();
+            println!(
+                "TP-GATE WINDOW rank{} heads {}/{} kv {}/{} inter {}/{} (real/padded)",
+                a.rank,
+                sd.heads_real_loc,
+                sd.heads_loc,
+                sd.kv_heads_real_loc,
+                sd.kv_heads_loc,
+                sd.inter_real_loc,
+                sd.inter_loc
             );
             // First-max argmax (the greedy collective's reference rule).
             let first_max = |l: &[f32]| -> u32 {
