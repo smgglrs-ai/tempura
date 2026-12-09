@@ -42,6 +42,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::response::IntoResponse;
+
+use crate::AppState;
+
 use tempura_engine::config::ModelConfig;
 use tempura_engine::gguf_loader::GgufLoader;
 use tempura_engine::session::InferenceSession;
@@ -100,7 +104,7 @@ fn encode_forward(seq: u64, sid: u64, greedy: bool, tokens: &[u32]) -> Vec<u8> {
     put_u32(&mut p, greedy as u32);
     put_u32(&mut p, tokens.len() as u32);
     for t in tokens {
-        put_u32(&mut p, t);
+        put_u32(&mut p, *t);
     }
     let mut f = Vec::with_capacity(4 + p.len());
     put_u32(&mut f, p.len() as u32);
@@ -291,11 +295,11 @@ impl TpHub {
     /// aborts startup), spawn the reader threads. BLOCKS until the group
     /// is complete — the deterministic startup barrier.
     pub fn bind_and_join(ctrl: &str, world: u32) -> Result<Arc<TpHub>, String> {
-        let listener = ctrl
+        let addr: std::net::SocketAddr = ctrl
             .parse()
             .map_err(|e| format!("invalid --tp-ctrl {ctrl:?}: {e:?}"))?;
         let listener =
-            TcpListener::bind(listener).map_err(|e| format!("tp ctrl bind {ctrl}: {e}"))?;
+            TcpListener::bind(addr).map_err(|e| format!("tp ctrl bind {ctrl}: {e}"))?;
         eprintln!(
             "tp: control hub listening on {ctrl}, waiting for {} workers",
             world - 1
@@ -757,6 +761,7 @@ pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
                         });
                     if greedy {
                         forward_tp_greedy(&config, weights.as_ref(), session, &ring, &tokens)
+                            .map(|_| ())
                             .map_err(|e| format!("{e}"))
                     } else {
                         forward_tp(&config, weights.as_ref(), session, &ring, &tokens)

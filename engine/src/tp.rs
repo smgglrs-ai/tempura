@@ -325,8 +325,9 @@ fn quant_row_bytes(k: usize, dtype: tempura_kernels::ggml::GgmlType) -> usize {
 
 /// The per-rank weight contract the sharded forward computes over (f32
 /// and quantized stores implement it — the math is identical, only the
-/// GEMM kernel dispatch differs).
-pub trait TpWeights: Sync {
+/// GEMM kernel dispatch differs). `Send`: the serving path (round 26)
+/// moves a rank's store into its engine/worker thread.
+pub trait TpWeights: Sync + Send {
     fn dims(&self) -> &TpDims;
     fn shard(&self) -> TpShard;
     /// A norm/scale vector (always f32 — norms are replicated).
