@@ -1039,6 +1039,8 @@ fn attention_partial(
     let kv_len = session.cache.seq_len + seq_len;
     let k_cache = session.cache.k_data(cl, kv_len);
     let v_cache = session.cache.v_data(cl, kv_len);
+    let k_cache: &[f32] = &k_cache[..];
+    let v_cache: &[f32] = &v_cache[..];
 
     let mut attn_out = vec![0.0f32; seq_len * dims.q_loc];
     let scale = config.layer_attn_scale(hd);
