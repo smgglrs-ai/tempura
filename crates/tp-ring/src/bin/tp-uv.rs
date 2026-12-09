@@ -42,13 +42,15 @@ fn main() {
             bw_client(&peer, tcp_port, msg, total);
         }
         "t" => {
-            // one-shot field lab: t <ip> <imm|plain> <len> [port] — one write
-            // against a pair-server, WQE bytes dumped, every CQE printed.
+            // one-shot field lab: t <ip> <imm|plain> <len> [count] [port] — a
+            // back-to-back burst of writes against a pair-server, WQE bytes
+            // dumped, every CQE printed.
             let peer = std::env::args().nth(2).expect("peer");
             let plain = std::env::args().nth(3).map(|s| s == "plain").unwrap_or(false);
             let len: usize = std::env::args().nth(4).and_then(|s| s.parse().ok()).unwrap_or(4096);
-            let port: u16 = std::env::args().nth(5).and_then(|s| s.parse().ok()).unwrap_or(18515);
-            one_shot(&peer, port, plain, len);
+            let count: u32 = std::env::args().nth(5).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let port: u16 = std::env::args().nth(6).and_then(|s| s.parse().ok()).unwrap_or(18515);
+            one_shot(&peer, port, plain, len, count);
         }
         _ => probe(&format!("{a1}")), // default: loopback probe (empty = mlx5_0)
     }
@@ -155,7 +157,7 @@ fn probe(dev: &str) {
 /// one-shot field lab mode (see "t" in main): connect to a pair-server, post
 /// ONE write (plain or imm), dump the WQE bytes, print every CQE.
 
-fn one_shot(peer: &str, tcp_port: u16, plain: bool, len: usize) {
+fn one_shot(peer: &str, tcp_port: u16, plain: bool, len: usize, count: u32) {
     let ip: std::net::Ipv4Addr = peer.parse().expect("peer must be an IPv4 addr");
     let dev = match route_dev(&ip) { Some(d) => d, None => { eprintln!("route_dev miss; defaulting mlx5_0"); "mlx5_0".into() } };
     let ctx = UvContext::open(&dev).expect("open ctx");
@@ -165,7 +167,7 @@ fn one_shot(peer: &str, tcp_port: u16, plain: bool, len: usize) {
     let payload = mem.len();
     let (_mr, lkey, _rk) = ctx.reg_mr(mem_ptr, payload, ACCESS_LOCAL_WRITE).expect("reg_mr");
     let mut cq = ctx.create_cq(64, None, 0).expect("cq");
-    let mut qp = UvQp::create(&ctx, &cq, 16, 0).expect("qp");
+    let mut qp = UvQp::create(&ctx, &cq, 64, 0).expect("qp");
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
     let mut tcp = TcpStream::connect((ip, tcp_port)).expect("connect");
     let (peer_qpn, peer_rkey, peer_va, peer_gid) = recv_record(&mut tcp);
@@ -173,33 +175,45 @@ fn one_shot(peer: &str, tcp_port: u16, plain: bool, len: usize) {
     send_record(&mut tcp, qp.qpn, 0, mem_ptr as u64, own_gid);
     qp.to_rtr(&ctx, peer_qpn, peer_gid, own_gid_idx as u8, port.active_mtu, PORT_NUM).expect("RTR");
     qp.to_rts(&ctx).expect("RTS");
-    eprintln!("t: qpn={} -> {peer_qpn} rkey={peer_rkey:#x} va={peer_va:#x} plain={plain} len={payload}", qp.qpn);
-    qp.post_write(
-        &mut cq,
-        if plain { None } else { Some(0xa11ce) },
-        mem_ptr as u64,
-        lkey,
-        payload as u32,
-        peer_va + (SERVER_BUF - payload) as u64,
-        peer_rkey,
-        0,
-    )
-    .expect("post");
+    eprintln!("t: qpn={} -> {peer_qpn} rkey={peer_rkey:#x} va={peer_va:#x} plain={plain} len={payload} count={count}", qp.qpn);
+    let t_post = std::time::Instant::now();
+    for i in 0..count {
+        qp.post_write(
+            &mut cq,
+            if plain { None } else { Some(i) },
+            mem_ptr as u64,
+            lkey,
+            payload as u32,
+            peer_va + (SERVER_BUF - payload) as u64,
+            peer_rkey,
+            i as u64,
+        )
+        .expect("post");
+    }
+    eprintln!("t: burst of {count} posted in {:?}", t_post.elapsed());
     eprintln!("{}", qp.debug_sq_wqe(0));
-    eprintln!("t: posted; polling for completions:");
+    eprintln!("t: polling for completions:");
     let t0 = std::time::Instant::now();
+    let mut seen = 0u32;
     loop {
         match cq.poll().expect("poll") {
-            Some(UvWc::Send(tag)) => eprintln!("t: Send CQE tag={tag} after {:?}", t0.elapsed()),
+            Some(UvWc::Send(tag)) => {
+                seen += 1;
+                eprintln!("t: Send CQE tag={tag} after {:?}", t0.elapsed());
+            }
             Some(UvWc::RecvRdmaImm(imm)) => eprintln!("t: RecvRdmaImm imm={imm:#x} after {:?}", t0.elapsed()),
             Some(UvWc::Err(o, s)) => {
-                eprintln!("t: ERR CQE op={o} synd={s:#x} after {:?}\n{}", t0.elapsed(), cq.debug_slots(4));
+                eprintln!("t: ERR CQE op={o} synd={s:#x} after {:?} (seen={seen} ok first)\n{}", t0.elapsed(), cq.debug_slots(4));
                 break;
             }
             None => {}
         }
+        if seen >= count {
+            eprintln!("t: all {count} completed after {:?}", t0.elapsed());
+            break;
+        }
         if t0.elapsed() > std::time::Duration::from_secs(20) {
-            eprintln!("t: 20s elapsed, no completions. CQ:\n{}", cq.debug_slots(4));
+            eprintln!("t: 20s elapsed, seen={seen}/{count}. CQ:\n{}", cq.debug_slots(4));
             break;
         }
         std::thread::yield_now();
