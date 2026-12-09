@@ -1278,8 +1278,13 @@ impl UvQp {
         cq.note_send_tag(wqe_counter, tag);
 
         // mlx5_post_send_db: db record first, barrier, then the MMIO ring.
-        eprintln!("[dbg] wqe built @+{wqe:#x} (wq {:p} bf {:p} off {:#x})",
-            wqe, self.wq.ptr, self.bf_reg, self.bf_offset);
+        eprintln!(
+            "[dbg] wqe built @+{:#x} (wq {:p} bf {:p} off {:#x})",
+            wqe,
+            self.wq.ptr,
+            self.bf_reg,
+            self.bf_offset
+        );
         fence(Ordering::Release);
         self.dbrec.wr32be(SND_DBR * 4, self.cur_post & 0xffff);
         eprintln!("[dbg] dbrec written");
