@@ -62,6 +62,10 @@ if (( alive > 0 )); then
     exit 1
 fi
 
+# A previous run's rank logs in the shared WORK dir inflate the OK count
+# (found 2026-12-09: a stale world-4 rank-2/3.log failed the n=2 gate).
+rm -f "$WORK"/rank-*.log
+
 fail=0
 for ((r = 0; r < N; r++)); do
     if ! wait "${pids[$((r + 1))]}"; then

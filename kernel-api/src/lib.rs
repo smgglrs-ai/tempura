@@ -358,6 +358,20 @@ pub trait LayerNorm: Send + Sync {
 pub trait AllReduce: Send + Sync {
     fn sum_in_place(&self, data: &mut [f32]) -> Result<()>;
 
+    /// Ring ALLGATHER (round 25): on entry `data[..contrib]` holds THIS
+    /// rank's contribution, where `contrib = data.len() / world`; on
+    /// return `data` holds ALL ranks' contributions concatenated in rank
+    /// order (`data[r*contrib..(r+1)*contrib]` = rank `r`'s bytes).
+    /// Pure movement — the assembled buffer is a bit-exact copy-gather of
+    /// the contributions (no summation, no rounding): the vocab-parallel
+    /// lm_head/embedding primitive. Requires `data.len() % world == 0`;
+    /// `world == 1` is the identity.
+    fn allgather_in_place(&self, _data: &mut [f32]) -> Result<()> {
+        Err(KernelError::InvalidConfig(
+            "allgather_in_place not supported by this AllReduce".into(),
+        ))
+    }
+
     fn verification_tier(&self) -> VerificationTier {
         VerificationTier::Compiled
     }

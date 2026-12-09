@@ -15,9 +15,15 @@
 //!   rank computes a PARTIAL `[seq, hidden]` output; the partials are
 //!   summed by ONE ring allreduce per sublayer boundary, at the residual
 //!   add (the two-chunk-per-layer classic).
-//! - **replicated**: embeddings, `lm_head`, all norms, qk-norms. v1
-//!   memory story: the vocab tables are NOT sharded (row-parallel
-//!   `lm_head` + embedding allgather is a recorded follow-up).
+//! - **vocab-parallel** (round 25): the embedding and `lm_head` tables
+//!   are sharded along the vocab dim (contiguous row ranges; requires
+//!   `vocab % world == 0`). The tables are re-assembled per forward by
+//!   the ring ALLGATHER — a COPY-GATHER, not a sum, so the assembled
+//!   logits row is bit-exact vs the replicated-lm_head computation
+//!   (gated). Greedy decode skips the full-vocab gather entirely: each
+//!   rank's local argmax + a `2 * world`-element (max, idx) gather —
+//!   the argmax collective.
+//! - **replicated**: all norms, qk-norms.
 //!
 //! ## Sharding invariants (reference: `verus-verified/src/tensor_parallel.rs`)
 //!
@@ -106,6 +112,19 @@ pub struct TpDims {
     pub q_loc: usize,
     pub kv_loc: usize,
     pub inter_loc: usize,
+    /// Vocab-parallel range (round 25): this rank's rows of the
+    /// `[vocab, hidden]` embedding/lm_head tables (contiguous row range,
+    /// `vocab_lo + vocab_loc == vocab_size`; requires
+    /// `vocab % world == 0` — Megatron's vocab-parallel constraint).
+    pub vocab_lo: usize,
+    pub vocab_loc: usize,
+    /// MQA replication (round 25, gemma-3 class): when
+    /// `n_kv_heads == 1 < world`, the single KV head cannot be split —
+    /// every rank holds the FULL k/v projections and caches all kv heads
+    /// (memory duplication on the smallest tensors; the q-head split and
+    /// o_proj row-parallelism still shard). Only correct because with one
+    /// kv head every local GQA mapping lands on it.
+    pub kv_replicated: bool,
 }
 
 /// Validate a llama-class config for `world`-way TP and derive the shard
@@ -121,11 +140,15 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             q_loc: config.num_attention_heads * config.head_dim,
             kv_loc: config.num_kv_heads * config.head_dim,
             inter_loc: config.intermediate_size,
+            vocab_lo: 0,
+            vocab_loc: config.vocab_size,
+            kv_replicated: false,
         });
     }
-    if config.architecture != Architecture::Llama {
+    let gemma = config.architecture == Architecture::Gemma;
+    if !gemma && config.architecture != Architecture::Llama {
         return err(format!(
-            "TP v1 is llama-class only (Llama arch); got {:?}",
+            "TP v1 is llama-class only (Llama/Gemma arch); got {:?}",
             config.architecture
         ));
     }
@@ -134,23 +157,39 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             return err("TP v1 does not cover hybrid (DeltaNet) layers");
         }
     }
-    if config.hidden_act != HiddenAct::SiluGate {
-        return err("TP v1 covers SiluGate FFNs only");
+    if !matches!(config.hidden_act, HiddenAct::SiluGate | HiddenAct::GeGLU) {
+        return err("TP v1 covers SiluGate/GeGLU FFNs only");
+    }
+    if config.hidden_act == HiddenAct::GeGLU && !gemma {
+        return err("TP v1 covers GeGLU on the Gemma arch only");
     }
     for (flag, name) in [
         (config.parallel_attn_ffn, "parallel_attn_ffn"),
         (config.use_layernorm, "use_layernorm"),
-        (config.rmsnorm_offset, "rmsnorm_offset"),
         (config.use_alibi, "use_alibi"),
-        (config.embedding_scale, "embedding_scale"),
         (config.use_f16_kv, "use_f16_kv"),
     ] {
         if flag {
             return err(format!("TP v1 does not cover {name}"));
         }
     }
-    if config.attn_logit_softcapping.is_some() || config.sliding_window.is_some() {
-        return err("TP v1 does not cover softcapped / sliding-window attention");
+    // Gemma-3 quirks (round 25): offset-RMSNorm, embedding scale, and the
+    // 5:1 sliding/global interleave are wired (mirroring the mono f32
+    // path: offset applied to the stored norm weights, scale after the
+    // embedding gather, windowed attention per layer).
+    for (flag, name) in [
+        (config.rmsnorm_offset, "rmsnorm_offset"),
+        (config.embedding_scale, "embedding_scale"),
+    ] {
+        if flag && !gemma {
+            return err(format!("TP v1 covers {name} on the Gemma arch only"));
+        }
+    }
+    if config.attn_logit_softcapping.is_some() {
+        return err("TP v1 does not cover softcapped attention");
+    }
+    if config.sliding_window.is_some() && !gemma {
+        return err("TP v1 covers sliding-window attention on the Gemma arch only");
     }
     if config.n_experts != 0 || config.mla.is_some() || config.gemma4.is_some() || config.qwen4.is_some() {
         return err("TP v1 is dense-attention only");
@@ -163,15 +202,28 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
             return err("TP v1 requires full-dim rope (rope_dim == head_dim)");
         }
     }
+    if config.vocab_size % world as usize != 0 {
+        return err(format!(
+            "vocab_size {} not divisible by world {world} (vocab-parallel lm_head/embedding)",
+            config.vocab_size
+        ));
+    }
     if config.num_attention_heads % world as usize != 0 {
         return err(format!(
             "n_heads {} not divisible by world {world}",
             config.num_attention_heads
         ));
     }
-    if config.num_kv_heads % world as usize != 0 {
+    let kv_replicated = config.num_kv_heads < world as usize;
+    if !kv_replicated && config.num_kv_heads % world as usize != 0 {
         return err(format!(
             "n_kv_heads {} not divisible by world {world}",
+            config.num_kv_heads
+        ));
+    }
+    if kv_replicated && config.num_kv_heads != 1 {
+        return err(format!(
+            "n_kv_heads {} < world {world}: only MQA (n_kv_heads == 1) can replicate KV",
             config.num_kv_heads
         ));
     }
@@ -182,7 +234,11 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
         ));
     }
     let heads_loc = config.num_attention_heads / world as usize;
-    let kv_heads_loc = config.num_kv_heads / world as usize;
+    let kv_heads_loc = if kv_replicated {
+        config.num_kv_heads
+    } else {
+        config.num_kv_heads / world as usize
+    };
     if heads_loc % kv_heads_loc != 0 {
         return err(format!(
             "local heads {heads_loc} not a multiple of local kv heads {kv_heads_loc} \
@@ -198,14 +254,126 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
         q_loc: heads_loc * config.head_dim,
         kv_loc: kv_heads_loc * config.head_dim,
         inter_loc: config.intermediate_size / world as usize,
+        // Rank-independent here (validate has no rank); the loader stamps
+        // its rank's row range into the per-rank copy.
+        vocab_lo: 0,
+        vocab_loc: config.vocab_size / world as usize,
+        kv_replicated,
     })
 }
 
-/// A model's weights as `name -> tensor` — the per-rank sublayer
-/// computation is generic over it so the sharded store (pre-sliced) and
-/// any future source share the math.
-pub trait WeightGet {
-    fn weight(&self, name: &str) -> Option<&[f32]>;
+/// A projection/embedding weight as this rank holds it: f32 rows, or a
+/// raw ggml-quantized blob (round 25's quantized family — the shard
+/// stays QUANTIZED, so per-rank weight memory genuinely scales down).
+#[derive(Clone)]
+pub enum ProjWeight {
+    F32(Vec<f32>),
+    Quant {
+        dtype: tempura_kernels::ggml::GgmlType,
+        data: Vec<u8>,
+    },
+}
+
+impl ProjWeight {
+    /// `out[m, n] = a[m, k] * w[n, k]^T` — f32 through the CPU matmul,
+    /// quantized through the ggml registry (`mul_mat_q`, the llama.cpp
+    /// kernel family: per-row Q8 activation quant + typed vec_dot). The
+    /// activation quantization is PER `m`-ROW over the k range handed in,
+    /// independent of `n` — so a vocab-parallel / row-range slice of the
+    /// weight produces EXACTLY the full matmul's corresponding rows.
+    fn gemm(&self, a: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) -> TpResult<()> {
+        match self {
+            ProjWeight::F32(w) => CpuMatMul
+                .forward_b_transposed(a, w, out, m, n, k)
+                .map_err(|e| TpError(format!("f32 gemm: {e}"))),
+            ProjWeight::Quant { dtype, data } => {
+                tempura_kernels::ggml::mul_mat::mul_mat_q(*dtype, data, a, out, m, n, k);
+                Ok(())
+            }
+        }
+    }
+
+    /// Row `idx` of a `[rows, h]` table, dequantized (the embedding
+    /// lookup). F32: a copy; Quant: `dequantize_to_f32` of the row's
+    /// byte range.
+    fn row_f32(&self, idx: usize, h: usize) -> Vec<f32> {
+        match self {
+            ProjWeight::F32(w) => w[idx * h..(idx + 1) * h].to_vec(),
+            ProjWeight::Quant { dtype, data } => {
+                let row_bytes = quant_row_bytes(h, *dtype);
+                tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                    *dtype,
+                    &data[idx * row_bytes..(idx + 1) * row_bytes],
+                    h,
+                )
+            }
+        }
+    }
+
+    fn quant_meta(&self) -> Option<(tempura_kernels::ggml::GgmlType, usize)> {
+        match self {
+            ProjWeight::Quant { dtype, data } => Some((*dtype, data.len())),
+            ProjWeight::F32(_) => None,
+        }
+    }
+}
+
+/// Bytes per row of a `[_, k]` quantized blob.
+fn quant_row_bytes(k: usize, dtype: tempura_kernels::ggml::GgmlType) -> usize {
+    k / dtype.block_size() * dtype.type_size()
+}
+
+/// The per-rank weight contract the sharded forward computes over (f32
+/// and quantized stores implement it — the math is identical, only the
+/// GEMM kernel dispatch differs).
+pub trait TpWeights: Sync {
+    fn dims(&self) -> &TpDims;
+    fn shard(&self) -> TpShard;
+    /// A norm/scale vector (always f32 — norms are replicated).
+    fn norm(&self, name: &str) -> Option<&[f32]>;
+    /// A projection / embedding / lm_head table.
+    fn proj(&self, name: &str) -> Option<&ProjWeight>;
+    /// Total bytes of THIS rank's weight store — the per-rank memory
+    /// split evidence (quantized shards stay quantized, so this scales
+    /// with 1/world up to the replicated norms).
+    fn weight_bytes(&self) -> usize;
+}
+
+impl TpWeights for Box<dyn TpWeights> {
+    fn dims(&self) -> &TpDims {
+        (**self).dims()
+    }
+    fn shard(&self) -> TpShard {
+        (**self).shard()
+    }
+    fn norm(&self, name: &str) -> Option<&[f32]> {
+        (**self).norm(name)
+    }
+    fn proj(&self, name: &str) -> Option<&ProjWeight> {
+        (**self).proj(name)
+    }
+    fn weight_bytes(&self) -> usize {
+        (**self).weight_bytes()
+    }
+}
+
+fn map_weight_bytes(map: &HashMap<String, ProjWeight>) -> usize {
+    map.values()
+        .map(|w| match w {
+            ProjWeight::F32(v) => v.len() * 4,
+            ProjWeight::Quant { data, .. } => data.len(),
+        })
+        .sum()
+}
+
+fn need_norm<'a>(w: &'a dyn TpWeights, name: &str) -> TpResult<&'a [f32]> {
+    w.norm(name)
+        .ok_or_else(|| TpError(format!("missing norm tensor {name}")))
+}
+
+fn need_proj<'a>(w: &'a dyn TpWeights, name: &str) -> TpResult<&'a ProjWeight> {
+    w.proj(name)
+        .ok_or_else(|| TpError(format!("missing projection tensor {name}")))
 }
 
 // -- shard slicing (shared by the loader and the reference) ------------------
@@ -235,9 +403,340 @@ fn shard_cols(w: &[f32], in_dim: usize, rank: u32, world: u32) -> Vec<f32> {
 
 /// The per-rank weight store: pre-sliced shards + replicated tensors.
 pub struct ShardedWeights {
-    map: HashMap<String, Vec<f32>>,
+    map: HashMap<String, ProjWeight>,
     dims: TpDims,
     shard: TpShard,
+}
+
+// -- quantized shards (round 25: the quantized llama-class family) ------------
+
+/// Output-row range `[row_lo, row_hi)` of a `[rows, k]` quantized blob —
+/// a CONTIGUOUS byte range (ggml stores blocks along the input dim
+/// inside each row), so column-parallel sharding of quantized tensors is
+/// a byte slice. Requires `k % block_size == 0`.
+fn quant_slice_rows(
+    bytes: &[u8],
+    dtype: tempura_kernels::ggml::GgmlType,
+    k: usize,
+    row_lo: usize,
+    row_hi: usize,
+) -> Vec<u8> {
+    let rb = quant_row_bytes(k, dtype);
+    bytes[row_lo * rb..row_hi * rb].to_vec()
+}
+
+/// Input-column range `[col_lo, col_hi)` of a `[rows, k]` quantized blob
+/// — a per-row block gather (row-parallel sharding). Requires the column
+/// range to be BLOCK-ALIGNED (`col_lo/col_hi % block_size == 0`): then
+/// each row's slice is the same block range and the per-rank Q8
+/// activation quantization (whose blocks tile the k range) sees EXACTLY
+/// the full tensor's blocks for this range — the per-block dots are
+/// bit-exact slices of the mono computation.
+fn quant_slice_cols(
+    bytes: &[u8],
+    dtype: tempura_kernels::ggml::GgmlType,
+    rows: usize,
+    k: usize,
+    col_lo: usize,
+    col_hi: usize,
+) -> Vec<u8> {
+    let bs = dtype.block_size();
+    let rb = quant_row_bytes(k, dtype);
+    let blo = col_lo / bs;
+    let bhi = col_hi / bs;
+    let mut out = Vec::with_capacity(rows * (bhi - blo) * dtype.type_size());
+    for r in 0..rows {
+        let row = &bytes[r * rb..(r + 1) * rb];
+        out.extend_from_slice(&row[blo * dtype.type_size()..bhi * dtype.type_size()]);
+    }
+    out
+}
+
+/// The per-rank QUANTIZED weight store: ggml-typed blobs sliced at block
+/// granularity (column-parallel = contiguous byte ranges, row-parallel =
+/// per-row block gathers; vocab tables = row ranges). The shards stay
+/// QUANTIZED — per-rank weight memory genuinely scales with `1/world`.
+pub struct ShardedQuantWeights {
+    map: HashMap<String, ProjWeight>,
+    dims: TpDims,
+    shard: TpShard,
+}
+
+impl ShardedQuantWeights {
+    /// Load a rank's shards from a typed store (`QuantizedWeights` — the
+    /// GGUF serving path's store; mmap-typed blobs are sliced in place).
+    pub fn load(
+        qw: &crate::weights::QuantizedWeights,
+        config: &ModelConfig,
+        shard: TpShard,
+    ) -> TpResult<Self> {
+        use tempura_kernels::ggml::GgmlType;
+        let mut dims = validate_llama_class_tp(config, shard.world)?;
+        dims.vocab_lo = shard.rank as usize * dims.vocab_loc;
+        let mut map = HashMap::new();
+        let h = config.hidden_size;
+        let world = shard.world as usize;
+
+        // Resolve a tensor to (dtype, bytes) or an f32 fallback.
+        let typed = |name: &str| -> Option<(GgmlType, &[u8])> { qw.get_typed(name) };
+        let block_check = |name: &str, dtype: GgmlType, span: usize| -> TpResult<()> {
+            if span % dtype.block_size() != 0 {
+                return err(format!(
+                    "{name}: {span} elems not divisible by the {} block size {} \
+                     (quantized TP requires block-aligned splits)",
+                    format!("{dtype:?}"),
+                    dtype.block_size()
+                ));
+            }
+            Ok(())
+        };
+
+        // norms: f32 (dequantize a typed norm if the file quantized it);
+        // gemma offset applied at store (the same 1+w op the mono path
+        // computes at runtime).
+        let offset_norm = |w: Vec<f32>| -> Vec<f32> {
+            if config.rmsnorm_offset {
+                w.iter().map(|x| 1.0 + x).collect()
+            } else {
+                w
+            }
+        };
+        for name in ["model.norm.weight"] {
+            if let Some(w) = qw.get_f32(name) {
+                map.insert(name.to_string(), ProjWeight::F32(offset_norm(w.to_vec())));
+            } else if let Some((dtype, bytes)) = typed(name) {
+                map.insert(
+                    name.to_string(),
+                    ProjWeight::F32(offset_norm(
+                        tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, h),
+                    )),
+                );
+            } else {
+                return err(format!("missing norm tensor {name}"));
+            }
+        }
+
+        // vocab tables: row ranges (quantized or f32)
+        for name in ["model.embed_tokens.weight", "lm_head.weight"] {
+            match typed(name) {
+                Some((dtype, bytes)) => {
+                    if bytes.len() != config.vocab_size * quant_row_bytes(h, dtype) {
+                        return err(format!(
+                            "{name}: expected {} bytes, got {}",
+                            config.vocab_size * quant_row_bytes(h, dtype),
+                            bytes.len()
+                        ));
+                    }
+                    block_check(name, dtype, h)?;
+                    map.insert(
+                        name.to_string(),
+                        ProjWeight::Quant {
+                            dtype,
+                            data: quant_slice_rows(
+                                bytes,
+                                dtype,
+                                h,
+                                dims.vocab_lo,
+                                dims.vocab_lo + dims.vocab_loc,
+                            ),
+                        },
+                    );
+                }
+                None => {
+                    if let Some(w) = qw.get_f32(name) {
+                        if w.len() != config.vocab_size * h {
+                            return err(format!(
+                                "{name}: expected {} elems, got {}",
+                                config.vocab_size * h,
+                                w.len()
+                            ));
+                        }
+                        map.insert(
+                            name.to_string(),
+                            ProjWeight::F32(shard_rows(w, h, shard.rank, shard.world)),
+                        );
+                    }
+                }
+            }
+        }
+        // tied lm_head fallback = the embedding shard
+        if !map.contains_key("lm_head.weight") {
+            let embed = map
+                .get("model.embed_tokens.weight")
+                .cloned()
+                .ok_or_else(|| TpError("lm_head.weight missing and no tied embedding".into()))?;
+            map.insert("lm_head.weight".to_string(), embed);
+        }
+
+        for layer in 0..config.num_layers {
+            let p = format!("model.layers.{layer}");
+            for suffix in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
+                let name = format!("{p}.{suffix}");
+                if let Some(w) = qw.get_f32(&name) {
+                    map.insert(name, ProjWeight::F32(offset_norm(w.to_vec())));
+                } else if let Some((dtype, bytes)) = typed(&name) {
+                    map.insert(
+                        name,
+                        ProjWeight::F32(offset_norm(
+                            tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, bytes, h),
+                        )),
+                    );
+                } else {
+                    return err(format!("missing tensor {name}"));
+                }
+            }
+            if config.use_qk_norm {
+                for suffix in ["self_attn.q_norm.weight", "self_attn.k_norm.weight"] {
+                    let name = format!("{p}.{suffix}");
+                    if let Some(w) = qw.get_f32(&name) {
+                        map.insert(name, ProjWeight::F32(w.to_vec()));
+                    } else if let Some((dtype, bytes)) = typed(&name) {
+                        map.insert(
+                            name,
+                            ProjWeight::F32(tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                                dtype, bytes, config.head_dim,
+                            )),
+                        );
+                    } else {
+                        return err(format!("missing tensor {name}"));
+                    }
+                }
+            }
+            // column-parallel: q/k/v (per-head ranges) + gate/up
+            for (suffix, out_dim) in [
+                ("self_attn.q_proj.weight", dims.n_heads * dims.head_dim),
+                ("self_attn.k_proj.weight", dims.n_kv_heads * dims.head_dim),
+                ("self_attn.v_proj.weight", dims.n_kv_heads * dims.head_dim),
+                ("mlp.gate_proj.weight", config.intermediate_size),
+                ("mlp.up_proj.weight", config.intermediate_size),
+            ] {
+                let name = format!("{p}.{suffix}");
+                let replicated_kv = dims.kv_replicated
+                    && (suffix == "self_attn.k_proj.weight" || suffix == "self_attn.v_proj.weight");
+                let out_loc = if replicated_kv { out_dim } else { out_dim / world };
+                match typed(&name) {
+                    Some((dtype, bytes)) => {
+                        if bytes.len() != out_dim * quant_row_bytes(h, dtype) {
+                            return err(format!(
+                                "{name}: expected {} bytes, got {}",
+                                out_dim * quant_row_bytes(h, dtype),
+                                bytes.len()
+                            ));
+                        }
+                        block_check(&name, dtype, h)?;
+                        let (lo, hi) = if replicated_kv {
+                            (0, out_dim)
+                        } else {
+                            (
+                                shard.rank as usize * out_loc,
+                                (shard.rank as usize + 1) * out_loc,
+                            )
+                        };
+                        map.insert(
+                            name,
+                            ProjWeight::Quant {
+                                dtype,
+                                data: quant_slice_rows(bytes, dtype, h, lo, hi),
+                            },
+                        );
+                    }
+                    None => {
+                        let w = qw
+                            .get_f32(&name)
+                            .ok_or_else(|| TpError(format!("missing tensor {name}")))?;
+                        if w.len() != out_dim * h {
+                            return err(format!(
+                                "{name}: expected {} elems, got {}",
+                                out_dim * h,
+                                w.len()
+                            ));
+                        }
+                        map.insert(
+                            name,
+                            ProjWeight::F32(if replicated_kv {
+                                w.to_vec()
+                            } else {
+                                shard_rows(w, h, shard.rank, shard.world)
+                            }),
+                        );
+                    }
+                }
+            }
+            // row-parallel: o (over q heads) + down (over intermediate)
+            for (suffix, in_dim) in [
+                ("self_attn.o_proj.weight", dims.n_heads * dims.head_dim),
+                ("mlp.down_proj.weight", config.intermediate_size),
+            ] {
+                let name = format!("{p}.{suffix}");
+                let in_loc = in_dim / world;
+                match typed(&name) {
+                    Some((dtype, bytes)) => {
+                        if bytes.len() != h * quant_row_bytes(in_dim, dtype) {
+                            return err(format!(
+                                "{name}: expected {} bytes, got {}",
+                                h * quant_row_bytes(in_dim, dtype),
+                                bytes.len()
+                            ));
+                        }
+                        block_check(&name, dtype, in_dim)?;
+                        block_check(&name, dtype, in_loc)?;
+                        map.insert(
+                            name,
+                            ProjWeight::Quant {
+                                dtype,
+                                data: quant_slice_cols(
+                                    bytes,
+                                    dtype,
+                                    h,
+                                    in_dim,
+                                    shard.rank as usize * in_loc,
+                                    (shard.rank as usize + 1) * in_loc,
+                                ),
+                            },
+                        );
+                    }
+                    None => {
+                        let w = qw
+                            .get_f32(&name)
+                            .ok_or_else(|| TpError(format!("missing tensor {name}")))?;
+                        if w.len() != h * in_dim {
+                            return err(format!(
+                                "{name}: expected {} elems, got {}",
+                                h * in_dim,
+                                w.len()
+                            ));
+                        }
+                        map.insert(
+                            name,
+                            ProjWeight::F32(shard_cols(w, in_dim, shard.rank, shard.world)),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(Self { map, dims, shard })
+    }
+}
+
+impl TpWeights for ShardedQuantWeights {
+    fn dims(&self) -> &TpDims {
+        &self.dims
+    }
+    fn shard(&self) -> TpShard {
+        self.shard
+    }
+    fn norm(&self, name: &str) -> Option<&[f32]> {
+        match self.map.get(name) {
+            Some(ProjWeight::F32(w)) => Some(w.as_slice()),
+            _ => None,
+        }
+    }
+    fn proj(&self, name: &str) -> Option<&ProjWeight> {
+        self.map.get(name)
+    }
+    fn weight_bytes(&self) -> usize {
+        map_weight_bytes(&self.map)
+    }
 }
 
 impl ShardedWeights {
@@ -250,19 +749,65 @@ impl ShardedWeights {
         config: &ModelConfig,
         shard: TpShard,
     ) -> TpResult<Self> {
-        let dims = validate_llama_class_tp(config, shard.world)?;
+        let mut dims = validate_llama_class_tp(config, shard.world)?;
+        dims.vocab_lo = shard.rank as usize * dims.vocab_loc;
         let mut map = HashMap::new();
 
-        let replicated: &[&str] = &["model.embed_tokens.weight", "model.norm.weight"];
-        for name in replicated {
-            let w = loader
-                .load_tensor(name)
-                .map_err(|e| TpError(format!("load {name}: {e:?}")))?;
-            map.insert((*name).to_string(), w);
+        // Vocab-parallel (round 25): each rank holds ONLY its vocab row
+        // range of the embedding and lm_head tables — the memory-scaling
+        // fix for "model bigger than one box" (the vocab tables are the
+        // largest single tensors of most models). The tables are
+        // re-assembled at runtime by the allgather (copy, not sum — see
+        // embed_hidden/final_logits).
+        // Gemma-3 offset-RMSNorm: the mono path computes (1 + w) at
+        // runtime; storing the offset weights here is the same f32 op,
+        // applied once.
+        let offset_norm = |w: Vec<f32>| -> Vec<f32> {
+            if config.rmsnorm_offset {
+                w.iter().map(|x| 1.0 + x).collect()
+            } else {
+                w
+            }
+        };
+        let w = loader
+            .load_tensor("model.norm.weight")
+            .map_err(|e| TpError(format!("load model.norm.weight: {e:?}")))?;
+        map.insert(
+            "model.norm.weight".to_string(),
+            ProjWeight::F32(offset_norm(w)),
+        );
+        let embed_full = loader
+            .load_tensor("model.embed_tokens.weight")
+            .map_err(|e| TpError("load model.embed_tokens.weight".to_string() + &format!(": {e:?}")))?;
+        if embed_full.len() != config.vocab_size * config.hidden_size {
+            return err(format!(
+                "model.embed_tokens.weight: expected {} elems, got {}",
+                config.vocab_size * config.hidden_size,
+                embed_full.len()
+            ));
         }
-        // lm_head: tied fallback mirrors ModelWeights::load.
+        map.insert(
+            "model.embed_tokens.weight".to_string(),
+            ProjWeight::F32(shard_rows(
+                &embed_full,
+                config.hidden_size,
+                shard.rank,
+                shard.world,
+            )),
+        );
+        // lm_head: tied fallback mirrors ModelWeights::load (tied = the
+        // same vocab-parallel rows as the embedding).
         let lm_head = match loader.load_tensor("lm_head.weight") {
-            Ok(w) => w,
+            Ok(w) => {
+                if w.len() != config.vocab_size * config.hidden_size {
+                    return err(format!(
+                        "lm_head.weight: expected {} elems, got {}",
+                        config.vocab_size * config.hidden_size,
+                        w.len()
+                    ));
+                }
+                ProjWeight::F32(shard_rows(&w, config.hidden_size, shard.rank, shard.world))
+            }
             Err(_) => map
                 .get("model.embed_tokens.weight")
                 .cloned()
@@ -277,7 +822,7 @@ impl ShardedWeights {
                 let w = loader
                     .load_tensor(&name)
                     .map_err(|e| TpError(format!("load {name}: {e:?}")))?;
-                map.insert(name, w);
+                map.insert(name, ProjWeight::F32(offset_norm(w)));
             }
             if config.use_qk_norm {
                 for suffix in ["self_attn.q_norm.weight", "self_attn.k_norm.weight"] {
@@ -285,11 +830,13 @@ impl ShardedWeights {
                     let w = loader
                         .load_tensor(&name)
                         .map_err(|e| TpError(format!("load {name}: {e:?}")))?;
-                    map.insert(name, w);
+                    map.insert(name, ProjWeight::F32(w));
                 }
             }
             let h = config.hidden_size;
-            // column-parallel: q/k/v (per-head ranges) + gate/up
+            // column-parallel: q/k/v (per-head ranges) + gate/up. Under
+            // MQA replication the k/v projections stay FULL (every rank
+            // computes the one kv head).
             for (suffix, out_dim) in [
                 ("self_attn.q_proj.weight", dims.n_heads * dims.head_dim),
                 ("self_attn.k_proj.weight", dims.n_kv_heads * dims.head_dim),
@@ -308,7 +855,16 @@ impl ShardedWeights {
                         full.len()
                     ));
                 }
-                map.insert(name, shard_rows(&full, h, shard.rank, shard.world));
+                let replicated_kv = dims.kv_replicated
+                    && (suffix == "self_attn.k_proj.weight" || suffix == "self_attn.v_proj.weight");
+                map.insert(
+                    name,
+                    ProjWeight::F32(if replicated_kv {
+                        full
+                    } else {
+                        shard_rows(&full, h, shard.rank, shard.world)
+                    }),
+                );
             }
             // row-parallel: o (over q heads) + down (over intermediate)
             for (suffix, in_dim) in [
@@ -326,7 +882,10 @@ impl ShardedWeights {
                         full.len()
                     ));
                 }
-                map.insert(name, shard_cols(&full, in_dim, shard.rank, shard.world));
+                map.insert(
+                    name,
+                    ProjWeight::F32(shard_cols(&full, in_dim, shard.rank, shard.world)),
+                );
             }
         }
         Ok(Self { map, dims, shard })
@@ -364,9 +923,24 @@ impl ShardedWeights {
     }
 }
 
-impl WeightGet for ShardedWeights {
-    fn weight(&self, name: &str) -> Option<&[f32]> {
-        self.map.get(name).map(|v| v.as_slice())
+impl TpWeights for ShardedWeights {
+    fn dims(&self) -> &TpDims {
+        &self.dims
+    }
+    fn shard(&self) -> TpShard {
+        self.shard
+    }
+    fn norm(&self, name: &str) -> Option<&[f32]> {
+        match self.map.get(name) {
+            Some(ProjWeight::F32(w)) => Some(w.as_slice()),
+            _ => None,
+        }
+    }
+    fn proj(&self, name: &str) -> Option<&ProjWeight> {
+        self.map.get(name)
+    }
+    fn weight_bytes(&self) -> usize {
+        map_weight_bytes(&self.map)
     }
 }
 
@@ -382,11 +956,6 @@ pub fn local_config(config: &ModelConfig, dims: &TpDims, world: u32) -> ModelCon
     c
 }
 
-fn need<'a>(w: &'a dyn WeightGet, name: &str) -> TpResult<&'a [f32]> {
-    w.weight(name)
-        .ok_or_else(|| TpError(format!("missing tensor {name}")))
-}
-
 // -- the per-rank sublayer partials ------------------------------------------
 
 /// One rank's ATTENTION sublayer partial: `normed` (replicated, rmsnormed
@@ -397,7 +966,7 @@ fn need<'a>(w: &'a dyn WeightGet, name: &str) -> TpResult<&'a [f32]> {
 fn attention_partial(
     config: &ModelConfig,
     dims: &TpDims,
-    w: &dyn WeightGet,
+    w: &dyn TpWeights,
     rank: u32,
     session: &mut InferenceSession,
     normed: &[f32],
@@ -412,41 +981,17 @@ fn attention_partial(
     let mut q = vec![0.0f32; seq_len * dims.q_loc];
     let mut k = vec![0.0f32; seq_len * dims.kv_loc];
     let mut v = vec![0.0f32; seq_len * dims.kv_loc];
-    CpuMatMul
-        .forward_b_transposed(
-            normed,
-            need(w, &format!("{p}.self_attn.q_proj.weight"))?,
-            &mut q,
-            seq_len,
-            dims.q_loc,
-            h,
-        )
-        .map_err(|e| TpError(format!("q_proj: {e}")))?;
-    CpuMatMul
-        .forward_b_transposed(
-            normed,
-            need(w, &format!("{p}.self_attn.k_proj.weight"))?,
-            &mut k,
-            seq_len,
-            dims.kv_loc,
-            h,
-        )
-        .map_err(|e| TpError(format!("k_proj: {e}")))?;
-    CpuMatMul
-        .forward_b_transposed(
-            normed,
-            need(w, &format!("{p}.self_attn.v_proj.weight"))?,
-            &mut v,
-            seq_len,
-            dims.kv_loc,
-            h,
-        )
-        .map_err(|e| TpError(format!("v_proj: {e}")))?;
+    need_proj(w, &format!("{p}.self_attn.q_proj.weight"))?
+        .gemm(normed, &mut q, seq_len, dims.q_loc, h)?;
+    need_proj(w, &format!("{p}.self_attn.k_proj.weight"))?
+        .gemm(normed, &mut k, seq_len, dims.kv_loc, h)?;
+    need_proj(w, &format!("{p}.self_attn.v_proj.weight"))?
+        .gemm(normed, &mut v, seq_len, dims.kv_loc, h)?;
 
     if config.use_qk_norm {
         apply_head_rmsnorm(
             &mut q,
-            need(w, &format!("{p}.self_attn.q_norm.weight"))?,
+            need_norm(w, &format!("{p}.self_attn.q_norm.weight"))?,
             seq_len,
             dims.heads_loc,
             hd,
@@ -454,7 +999,7 @@ fn attention_partial(
         );
         apply_head_rmsnorm(
             &mut k,
-            need(w, &format!("{p}.self_attn.k_norm.weight"))?,
+            need_norm(w, &format!("{p}.self_attn.k_norm.weight"))?,
             seq_len,
             dims.kv_heads_loc,
             hd,
@@ -496,33 +1041,45 @@ fn attention_partial(
 
     let mut attn_out = vec![0.0f32; seq_len * dims.q_loc];
     let scale = config.layer_attn_scale(hd);
-    CpuAttention
-        .forward(
-            &q,
-            &k_cache,
-            &v_cache,
-            &mut attn_out,
-            1,
-            seq_len,
-            kv_len,
-            dims.heads_loc,
-            dims.kv_heads_loc,
-            hd,
-            scale,
-        )
-        .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?;
+    // Gemma-3 5:1 sliding/global interleave: SWA layers run the windowed
+    // kernel (mirroring the mono f32 path).
+    match config.layer_sliding_window(layer) {
+        Some(win) => CpuAttention
+            .forward_windowed(
+                &q,
+                &k_cache,
+                &v_cache,
+                &mut attn_out,
+                1,
+                seq_len,
+                kv_len,
+                dims.heads_loc,
+                dims.kv_heads_loc,
+                hd,
+                scale,
+                win,
+            )
+            .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+        None => CpuAttention
+            .forward(
+                &q,
+                &k_cache,
+                &v_cache,
+                &mut attn_out,
+                1,
+                seq_len,
+                kv_len,
+                dims.heads_loc,
+                dims.kv_heads_loc,
+                hd,
+                scale,
+            )
+            .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+    }
 
     let mut partial = vec![0.0f32; seq_len * h];
-    CpuMatMul
-        .forward_b_transposed(
-            &attn_out,
-            need(w, &format!("{p}.self_attn.o_proj.weight"))?,
-            &mut partial,
-            seq_len,
-            h,
-            dims.q_loc,
-        )
-        .map_err(|e| TpError(format!("o_proj: {e}")))?;
+    need_proj(w, &format!("{p}.self_attn.o_proj.weight"))?
+        .gemm(&attn_out, &mut partial, seq_len, h, dims.q_loc)?;
     Ok(partial)
 }
 
@@ -531,7 +1088,7 @@ fn attention_partial(
 fn ffn_partial(
     config: &ModelConfig,
     dims: &TpDims,
-    w: &dyn WeightGet,
+    w: &dyn TpWeights,
     normed2: &[f32],
     layer: usize,
     seq_len: usize,
@@ -542,39 +1099,27 @@ fn ffn_partial(
 
     let mut gate = vec![0.0f32; seq_len * inter_loc];
     let mut up = vec![0.0f32; seq_len * inter_loc];
-    CpuMatMul
-        .forward_b_transposed(
-            normed2,
-            need(w, &format!("{p}.mlp.gate_proj.weight"))?,
-            &mut gate,
-            seq_len,
-            inter_loc,
-            h,
-        )
-        .map_err(|e| TpError(format!("gate_proj: {e}")))?;
-    CpuMatMul
-        .forward_b_transposed(
-            normed2,
-            need(w, &format!("{p}.mlp.up_proj.weight"))?,
-            &mut up,
-            seq_len,
-            inter_loc,
-            h,
-        )
-        .map_err(|e| TpError(format!("up_proj: {e}")))?;
-    tempura_kernels::ggml::vec_llama::vec_silu_gate_inplace(&mut gate, &up);
+    need_proj(w, &format!("{p}.mlp.gate_proj.weight"))?
+        .gemm(normed2, &mut gate, seq_len, inter_loc, h)?;
+    need_proj(w, &format!("{p}.mlp.up_proj.weight"))?
+        .gemm(normed2, &mut up, seq_len, inter_loc, h)?;
+    // Activation dispatch (gemma's GeGLU mirrors the mono path's
+    // elementwise gelu_f32 * up).
+    match config.hidden_act {
+        HiddenAct::SiluGate => {
+            tempura_kernels::ggml::vec_llama::vec_silu_gate_inplace(&mut gate, &up)
+        }
+        HiddenAct::GeGLU => {
+            for i in 0..gate.len() {
+                gate[i] = tempura_kernels::ggml::ops_llama::gelu_f32(gate[i]) * up[i];
+            }
+        }
+        _ => unreachable!("validated"),
+    }
 
     let mut partial = vec![0.0f32; seq_len * h];
-    CpuMatMul
-        .forward_b_transposed(
-            &gate,
-            need(w, &format!("{p}.mlp.down_proj.weight"))?,
-            &mut partial,
-            seq_len,
-            h,
-            inter_loc,
-        )
-        .map_err(|e| TpError(format!("down_proj: {e}")))?;
+    need_proj(w, &format!("{p}.mlp.down_proj.weight"))?
+        .gemm(&gate, &mut partial, seq_len, h, inter_loc)?;
     Ok(partial)
 }
 
@@ -586,46 +1131,145 @@ fn rmsnorm_into(x: &[f32], weight: &[f32], out: &mut [f32], h: usize, eps: f32) 
 
 // -- the forwards -------------------------------------------------------------
 
-/// Shared layer-loop prologue/epilogue for both the distributed forward
-/// and the reference: embedding + final norm/lm_head.
+/// Vocab-parallel embedding (round 25): each rank contributes a
+/// `[seq, hidden]` block whose row `t` is its embedding row for token `t`
+/// when the token falls in this rank's vocab range (zeros otherwise); the
+/// ring allgather assembles every rank's block and each rank picks, per
+/// token, the owning rank's row. COPY-GATHER — bit-exact by construction:
+/// the assembly never sums (the zero-padded-allreduce alternative would
+/// flip a `-0.0` embedding weight to `+0.0`).
 fn embed_hidden(
     config: &ModelConfig,
-    w: &dyn WeightGet,
+    w: &dyn TpWeights,
+    dims: &TpDims,
+    ar: &dyn AllReduce,
     token_ids: &[u32],
 ) -> TpResult<Vec<f32>> {
     let h = config.hidden_size;
-    let embed = need(w, "model.embed_tokens.weight")?;
-    let mut hidden = vec![0.0f32; token_ids.len() * h];
+    let seq_len = token_ids.len();
+    let embed = need_proj(w, "model.embed_tokens.weight")?; // [vocab_loc, h]
+    let world = token_world(dims);
+    let mut gather_buf = vec![0.0f32; world * seq_len * h];
+    let contrib = &mut gather_buf[..seq_len * h];
     for (t, &tok) in token_ids.iter().enumerate() {
-        let src = &embed[tok as usize * h..(tok as usize + 1) * h];
-        hidden[t * h..(t + 1) * h].copy_from_slice(src);
+        let tok = tok as usize;
+        if tok >= dims.vocab_lo && tok < dims.vocab_lo + dims.vocab_loc {
+            let local = tok - dims.vocab_lo;
+            contrib[t * h..(t + 1) * h].copy_from_slice(&embed.row_f32(local, h));
+        }
+    }
+    ar.allgather_in_place(&mut gather_buf)
+        .map_err(|e| TpError(format!("allgather (embedding): {e:?}")))?;
+    let mut hidden = vec![0.0f32; seq_len * h];
+    for (t, &tok) in token_ids.iter().enumerate() {
+        let owner = tok as usize / dims.vocab_loc;
+        let base = owner * seq_len * h + t * h;
+        hidden[t * h..(t + 1) * h].copy_from_slice(&gather_buf[base..base + h]);
+    }
+    // Gemma embedding scale (mono applies sqrt(hidden) right after the
+    // lookup — same op, same place).
+    if config.embedding_scale {
+        let scale = (h as f32).sqrt();
+        for v in &mut hidden {
+            *v *= scale;
+        }
     }
     Ok(hidden)
 }
 
-fn final_logits(
+/// The world size implied by the dims (the head split is even; world=1
+/// dims have `heads_loc == n_heads`).
+fn token_world(dims: &TpDims) -> usize {
+    dims.n_heads / dims.heads_loc.max(1)
+}
+
+fn final_normed_row(
     config: &ModelConfig,
-    w: &dyn WeightGet,
+    w: &dyn TpWeights,
     hidden: &[f32],
     seq_len: usize,
 ) -> TpResult<Vec<f32>> {
     let h = config.hidden_size;
-    let final_norm_w = need(w, "model.norm.weight")?;
+    let final_norm_w = need_norm(w, "model.norm.weight")?;
     let mut normed = vec![0.0f32; h];
-    rmsnorm_into(&hidden[(seq_len - 1) * h..seq_len * h], final_norm_w, &mut normed, h, config.layer_norm_eps)?;
-    let mut logits = vec![0.0f32; config.vocab_size];
-    CpuMatMul
-        .forward_b_transposed(
-            &normed,
-            need(w, "lm_head.weight")?,
-            &mut logits,
-            1,
-            config.vocab_size,
-            h,
-        )
-        .map_err(|e| TpError(format!("lm_head: {e}")))?;
+    rmsnorm_into(
+        &hidden[(seq_len - 1) * h..seq_len * h],
+        final_norm_w,
+        &mut normed,
+        h,
+        config.layer_norm_eps,
+    )?;
+    Ok(normed)
+}
+
+/// Vocab-parallel lm_head (round 25): each rank computes ITS `vocab_loc`
+/// logits rows (row-local dot products — identical to the full matmul's
+/// rows), the allgather assembles the full row in rank order (copy, so
+/// bit-exact vs the replicated lm_head), then the softcap applies to the
+/// assembled row exactly as the mono forward does.
+fn final_logits(
+    config: &ModelConfig,
+    w: &dyn TpWeights,
+    dims: &TpDims,
+    ar: &dyn AllReduce,
+    hidden: &[f32],
+    seq_len: usize,
+) -> TpResult<Vec<f32>> {
+    let h = config.hidden_size;
+    let normed = final_normed_row(config, w, hidden, seq_len)?;
+    let mut logits = vec![0.0f32; dims.vocab_loc];
+    need_proj(w, "lm_head.weight")?.gemm(&normed, &mut logits, 1, dims.vocab_loc, h)?;
+    logits.resize(config.vocab_size, 0.0);
+    ar.allgather_in_place(&mut logits)
+        .map_err(|e| TpError(format!("allgather (lm_head): {e:?}")))?;
     crate::model::apply_final_logit_softcap(&mut logits, config.final_logit_softcapping);
     Ok(logits)
+}
+
+/// The greedy-decode collective (round 25): each rank reduces its local
+/// logits rows to ONE `(max, global idx)` pair — the argmax collective, a
+/// tiny `2 * world`-element allgather (the idx rides the f32 buffer as raw
+/// bits; the allgather is pure movement, so the round-trip is exact).
+/// FIRST-MAX tie-break (lowest vocab index), matching the reference
+/// argmax rule this module gates against. Saves the full-vocab gather of
+/// [`final_logits`] — decode never materializes the assembled row.
+fn greedy_argmax(
+    config: &ModelConfig,
+    w: &dyn TpWeights,
+    dims: &TpDims,
+    ar: &dyn AllReduce,
+    hidden: &[f32],
+    seq_len: usize,
+) -> TpResult<u32> {
+    let h = config.hidden_size;
+    let normed = final_normed_row(config, w, hidden, seq_len)?;
+    let mut local = vec![0.0f32; dims.vocab_loc];
+    need_proj(w, "lm_head.weight")?.gemm(&normed, &mut local, 1, dims.vocab_loc, h)?;
+    let mut best = f32::NEG_INFINITY;
+    let mut best_idx = dims.vocab_lo;
+    for (i, &v) in local.iter().enumerate() {
+        if v > best {
+            best = v;
+            best_idx = dims.vocab_lo + i;
+        }
+    }
+    let world = token_world(dims);
+    let mut pairs = vec![0.0f32; 2 * world];
+    pairs[0] = best;
+    pairs[1] = f32::from_bits(best_idx as u32);
+    ar.allgather_in_place(&mut pairs)
+        .map_err(|e| TpError(format!("allgather (argmax): {e:?}")))?;
+    let mut gmax = f32::NEG_INFINITY;
+    let mut gidx = 0u32;
+    for r in 0..world {
+        let m = pairs[r * 2];
+        let idx = pairs[r * 2 + 1].to_bits();
+        if m > gmax || (m == gmax && idx < gidx) {
+            gmax = m;
+            gidx = idx;
+        }
+    }
+    Ok(gidx)
 }
 
 /// The DISTRIBUTED sharded forward (one rank). `ar` is the ring bridge
@@ -635,16 +1279,46 @@ fn final_logits(
 /// were loaded for it).
 pub fn forward_tp(
     config: &ModelConfig,
-    w: &ShardedWeights,
+    w: &dyn TpWeights,
     session: &mut InferenceSession,
     ar: &dyn AllReduce,
     token_ids: &[u32],
 ) -> TpResult<Vec<f32>> {
-    let dims = w.dims();
+    let dims = *w.dims();
+    let hidden = forward_hidden_tp(config, w, &dims, session, ar, token_ids)?;
+    final_logits(config, w, &dims, ar, &hidden, token_ids.len())
+}
+
+/// Greedy decode through the argmax collective (round 25): the layer loop
+/// is identical; the head reduces to the token WITHOUT materializing the
+/// assembled logits row (a `2 * world`-element gather instead of
+/// `vocab`). First-max tie-break — gate against the reference's.
+pub fn forward_tp_greedy(
+    config: &ModelConfig,
+    w: &dyn TpWeights,
+    session: &mut InferenceSession,
+    ar: &dyn AllReduce,
+    token_ids: &[u32],
+) -> TpResult<u32> {
+    let dims = *w.dims();
+    let hidden = forward_hidden_tp(config, w, &dims, session, ar, token_ids)?;
+    greedy_argmax(config, w, &dims, ar, &hidden, token_ids.len())
+}
+
+/// The shared layer loop (embedding gather + sharded layers + session
+/// advance) — the body under both the logits and greedy heads.
+fn forward_hidden_tp(
+    config: &ModelConfig,
+    w: &dyn TpWeights,
+    dims: &TpDims,
+    session: &mut InferenceSession,
+    ar: &dyn AllReduce,
+    token_ids: &[u32],
+) -> TpResult<Vec<f32>> {
     let rank = w.shard().rank;
     let h = config.hidden_size;
     let seq_len = token_ids.len();
-    let mut hidden = embed_hidden(config, w, token_ids)?;
+    let mut hidden = embed_hidden(config, w, dims, ar, token_ids)?;
     let positions: Vec<u32> = (session.position..session.position + seq_len)
         .map(|p| p as u32)
         .collect();
@@ -655,7 +1329,7 @@ pub fn forward_tp(
         let mut normed = vec![0.0f32; seq_len * h];
         rmsnorm_into(
             &hidden,
-            need(w, &format!("{p}.input_layernorm.weight"))?,
+            need_norm(w, &format!("{p}.input_layernorm.weight"))?,
             &mut normed,
             h,
             config.layer_norm_eps,
@@ -672,7 +1346,7 @@ pub fn forward_tp(
         let mut normed2 = vec![0.0f32; seq_len * h];
         rmsnorm_into(
             &hidden,
-            need(w, &format!("{p}.post_attention_layernorm.weight"))?,
+            need_norm(w, &format!("{p}.post_attention_layernorm.weight"))?,
             &mut normed2,
             h,
             config.layer_norm_eps,
@@ -687,7 +1361,7 @@ pub fn forward_tp(
 
     session.cache.advance(seq_len);
     session.position += seq_len;
-    final_logits(config, w, &hidden, seq_len)
+    Ok(hidden)
 }
 
 /// The order-faithful REFERENCE forward (in-process oracle): runs each
@@ -697,9 +1371,9 @@ pub fn forward_tp(
 /// distributed ring matches this BIT-EXACTLY (gated by test + the fabric
 /// gate); plain TP=1 does not (different summation order in the
 /// row-parallel dot products).
-pub fn forward_tp_reference(
+pub fn forward_tp_reference<W: TpWeights>(
     config: &ModelConfig,
-    shards: &[ShardedWeights],
+    shards: &[W],
     sessions: &mut [InferenceSession],
     token_ids: &[u32],
 ) -> TpResult<Vec<f32>> {
@@ -712,7 +1386,25 @@ pub fn forward_tp_reference(
     let dims = validate_llama_class_tp(config, world)?;
     let h = config.hidden_size;
     let seq_len = token_ids.len();
-    let mut hidden = embed_hidden(config, &shards[0], token_ids)?;
+    // Vocab-parallel tables: the reference ASSEMBLES the full tables from
+    // the shards (rank-order concatenation of the row ranges — the same
+    // copy the distributed allgather performs), then embeds and projects
+    // against the assembled tables. The embedding lookup and the
+    // per-row lm_head dot products are identical to the distributed
+    // path's per-rank computations, so this stays the bit-exact oracle.
+    let full_embed = concat_shard_table(shards, "model.embed_tokens.weight")?;
+    let full_lm_head = concat_shard_table(shards, "lm_head.weight")?;
+    let mut hidden = vec![0.0f32; seq_len * h];
+    for (t, &tok) in token_ids.iter().enumerate() {
+        let src = full_embed.row_f32(tok as usize, h);
+        hidden[t * h..(t + 1) * h].copy_from_slice(&src);
+    }
+    if config.embedding_scale {
+        let scale = (h as f32).sqrt();
+        for v in &mut hidden {
+            *v *= scale;
+        }
+    }
     let positions: Vec<u32> = (sessions[0].position..sessions[0].position + seq_len)
         .map(|p| p as u32)
         .collect();
@@ -722,7 +1414,7 @@ pub fn forward_tp_reference(
         let mut normed = vec![0.0f32; seq_len * h];
         rmsnorm_into(
             &hidden,
-            need(&shards[0], &format!("{p}.input_layernorm.weight"))?,
+            need_norm(&shards[0], &format!("{p}.input_layernorm.weight"))?,
             &mut normed,
             h,
             config.layer_norm_eps,
@@ -750,7 +1442,7 @@ pub fn forward_tp_reference(
         let mut normed2 = vec![0.0f32; seq_len * h];
         rmsnorm_into(
             &hidden,
-            need(&shards[0], &format!("{p}.post_attention_layernorm.weight"))?,
+            need_norm(&shards[0], &format!("{p}.post_attention_layernorm.weight"))?,
             &mut normed2,
             h,
             config.layer_norm_eps,
@@ -770,7 +1462,43 @@ pub fn forward_tp_reference(
         s.cache.advance(seq_len);
         s.position += seq_len;
     }
-    final_logits(config, &shards[0], &hidden, seq_len)
+    let normed = final_normed_row(config, &shards[0], &hidden, seq_len)?;
+    let mut logits = vec![0.0f32; config.vocab_size];
+    full_lm_head.gemm(&normed, &mut logits, 1, config.vocab_size, h)?;
+    crate::model::apply_final_logit_softcap(&mut logits, config.final_logit_softcapping);
+    Ok(logits)
+}
+
+/// Rank-order concatenation of the shards' vocab-parallel row ranges —
+/// the reference-side assembly of a sharded `[vocab, h]` table (the copy
+/// the distributed allgather performs). Quantized shards concatenate at
+/// the BYTE level: a row range of a quantized blob is a contiguous byte
+/// range, so rank-order byte concatenation IS the full blob's row range
+/// — the same copy the allgather performs on the wire.
+fn concat_shard_table<W: TpWeights>(shards: &[W], name: &str) -> TpResult<ProjWeight> {
+    let first = need_proj(&shards[0], name)?;
+    match first.quant_meta() {
+        Some((dtype, _)) => {
+            let mut data = Vec::new();
+            for s in shards {
+                match need_proj(s, name)? {
+                    ProjWeight::Quant { data: d, .. } => data.extend_from_slice(d),
+                    ProjWeight::F32(_) => return err("mixed quant/f32 shards for {name}"),
+                }
+            }
+            Ok(ProjWeight::Quant { dtype, data })
+        }
+        None => {
+            let mut w = Vec::new();
+            for s in shards {
+                match need_proj(s, name)? {
+                    ProjWeight::F32(v) => w.extend_from_slice(v),
+                    ProjWeight::Quant { .. } => return err("mixed quant/f32 shards for {name}"),
+                }
+            }
+            Ok(ProjWeight::F32(w))
+        }
+    }
 }
 
 // -- shard plumbing for tests / launchers -------------------------------------
@@ -826,7 +1554,7 @@ mod tests {
             head_dim,
             intermediate_size: inter,
             num_layers: layers,
-            vocab_size: 33,
+            vocab_size: 32,
             max_seq_len: 64,
             rope_theta: 10000.0,
             rope_attn_factor: 1.0,
@@ -942,7 +1670,10 @@ mod tests {
         let mut dist_sessions: Vec<InferenceSession> = (0..world)
             .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
             .collect();
-        let max_elems = 8 * config.hidden_size;
+        // max_elems covers the largest collective: the embedding gather
+        // (world * max_seq * hidden) — bigger than the layer allreduce
+        // (max_seq * hidden) and the lm_head/argmax gathers (vocab / 2).
+        let max_elems = world as usize * 8 * config.hidden_size;
         let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
 
         let token_steps: Vec<Vec<u32>> = vec![
@@ -985,7 +1716,8 @@ mod tests {
     /// TP=3 generality (uneven GQA splits still contiguous) — same gate.
     #[test]
     fn tp3_matches_ring_order_reference_bit_exact() {
-        let config = llama_test_config(48, 6, 3, 96, 2, false);
+        let mut config = llama_test_config(48, 6, 3, 96, 2, false);
+        config.vocab_size = 48; // divisible by world 3 (vocab-parallel)
         let full = random_full_weights(&config, 11);
         let world = 3u32;
         let dims = validate_llama_class_tp(&config, world).unwrap();
@@ -999,7 +1731,8 @@ mod tests {
         let mut dist_sessions: Vec<InferenceSession> = (0..world)
             .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
             .collect();
-        let bridges = in_process_ring_bridges(world, 8 * config.hidden_size, 16, 4);
+        let bridges =
+            in_process_ring_bridges(world, world as usize * 8 * config.hidden_size, 16, 4);
         let tokens: Vec<u32> = (0..7).map(|i| 2 + i * 5 % 31).collect();
         let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, &tokens).unwrap();
         let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
@@ -1107,5 +1840,398 @@ mod tests {
         let a = forward_tp(&config, &shard, &mut s1, &ar, &tokens).unwrap();
         let b = forward_tp_reference(&config, &[shard], &mut [s2], &tokens).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// The greedy ARGMAX COLLECTIVE (round 25): TP=2 through the
+    /// in-process ring must return the FIRST-MAX token of the reference
+    /// logits, across a prefill + decode chain (the tiny 2*world gather
+    /// interleaved with the layer allreduces on one wire).
+    #[test]
+    fn tp2_greedy_argmax_collective_matches_reference() {
+        let config = llama_test_config(64, 4, 2, 128, 3, true);
+        let full = random_full_weights(&config, 23);
+        let world = 2u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        let lcfg = local_config(&config, &dims, world);
+        let shards: Vec<ShardedWeights> = (0..world)
+            .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut dist_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
+            .collect();
+        let max_elems = world as usize * 8 * config.hidden_size;
+        let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
+
+        let first_max = |logits: &[f32]| -> u32 {
+            let mut best = f32::NEG_INFINITY;
+            let mut idx = 0u32;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best {
+                    best = v;
+                    idx = i as u32;
+                }
+            }
+            idx
+        };
+
+        let token_steps: Vec<Vec<u32>> = vec![
+            (0..5).map(|i| 3 + i * 11 % 30).collect(),
+            vec![9],
+            vec![17],
+        ];
+        for (step, tokens) in token_steps.iter().enumerate() {
+            let ref_logits = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
+                .unwrap();
+            let expect = first_max(&ref_logits);
+            let mut got = vec![0u32; world as usize];
+            std::thread::scope(|s| {
+                for (((w, sess), ar), out) in shards
+                    .iter()
+                    .zip(dist_sessions.iter_mut())
+                    .zip(bridges.iter())
+                    .zip(got.iter_mut())
+                {
+                    let tokens = tokens.clone();
+                    let config = &config;
+                    s.spawn(move || {
+                        *out = forward_tp_greedy(config, w, sess, ar, &tokens).unwrap();
+                    });
+                }
+            });
+            for r in 0..world as usize {
+                assert_eq!(
+                    got[r], expect,
+                    "step {step} rank {r}: greedy collective must be the reference first-max"
+                );
+            }
+        }
+    }
+
+    /// VOCAB-PARALLEL ASSEMBLY IS COPY (round 25): the gathered embedding
+    /// equals the full-table lookup, and the gathered lm_head row equals
+    /// the full-table matmul row — BIT-EXACT (no summation anywhere in
+    /// the assembly; this is the property that keeps the real-model TP
+    /// gate fingerprint identical to the replicated-lm_head rounds).
+    #[test]
+    fn vocab_parallel_assembly_is_copy_exact() {
+        let config = llama_test_config(64, 4, 2, 128, 2, false);
+        let full = random_full_weights(&config, 29);
+        let world = 2u32;
+        let shards: Vec<ShardedWeights> = (0..world)
+            .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+        let dims = *shards[1].dims(); // rank 1's stamped vocab range
+        let max_elems = world as usize * 8 * config.hidden_size;
+        let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
+
+        // embedding: rank 1's gather vs the full-table lookup
+        let tokens: Vec<u32> = (0..6).map(|i| 1 + i * 5).collect();
+        let h = config.hidden_size;
+        let mut expect = vec![0f32; tokens.len() * h];
+        for (t, &tok) in tokens.iter().enumerate() {
+            expect[t * h..(t + 1) * h]
+                .copy_from_slice(&full["model.embed_tokens.weight"][tok as usize * h..(tok as usize + 1) * h]);
+        }
+        // BOTH ranks must run the collective (a one-rank allgather
+        // deadlocks by definition).
+        let mut got = vec![Vec::new(), Vec::new()];
+        std::thread::scope(|s| {
+            for (((w, ar), out), r) in shards
+                .iter()
+                .zip(bridges.iter())
+                .zip(got.iter_mut())
+                .zip(0..world as usize)
+            {
+                let tokens = tokens.clone();
+                let config = &config;
+                let dims = *shards[r].dims();
+                s.spawn(move || {
+                    *out = embed_hidden(config, w, &dims, ar, &tokens).unwrap();
+                });
+            }
+        });
+        assert_eq!(got[1], expect, "embedding gather must be the full-table lookup");
+        assert_eq!(got[0], expect, "ranks agree (allgather property)");
+
+        // lm_head: rank 1's gathered row vs the full-table matmul (through
+        // the same final RMSNorm final_logits applies).
+        let hidden: Vec<f32> = (0..h).map(|i| 0.01 * i as f32).collect();
+        let mut normed = vec![0f32; h];
+        rmsnorm_into(&hidden, &full["model.norm.weight"], &mut normed, h, config.layer_norm_eps)
+            .unwrap();
+        let mut expect = vec![0f32; config.vocab_size];
+        CpuMatMul
+            .forward_b_transposed(
+                &normed,
+                &full["lm_head.weight"],
+                &mut expect,
+                1,
+                config.vocab_size,
+                h,
+            )
+            .unwrap();
+        let mut got = vec![Vec::new(), Vec::new()];
+        std::thread::scope(|s| {
+            for (((w, ar), out), r) in shards
+                .iter()
+                .zip(bridges.iter())
+                .zip(got.iter_mut())
+                .zip(0..world as usize)
+            {
+                let config = &config;
+                let dims = *shards[r].dims();
+                let hidden = hidden.clone();
+                s.spawn(move || {
+                    *out = final_logits(config, w, &dims, ar, &hidden, 1).unwrap();
+                });
+            }
+        });
+        assert_eq!(got[1], expect, "lm_head gather must be the full-table matmul");
+        assert_eq!(got[0], expect, "ranks agree (allgather property)");
+    }
+
+    /// The QUANTIZED family (round 25): Q8_0-sharded TP=2 over the
+    /// in-process ring vs the order-faithful reference — BIT-EXACT (the
+    /// reference runs the same per-rank mul_mat_q calls). Column shards
+    /// are byte-range slices, row shards per-row block gathers; the
+    /// per-rank Q8 activation quantization tiles the k range in the same
+    /// blocks as the full tensor, so the partials are exact slices of the
+    /// mono dots. Also pinned: the class vs the mono `forward_quantized`
+    /// (row-parallel block-sum split — tolerance, not bit-exact).
+    #[test]
+    fn tp2_quantized_q8_0_matches_ring_order_reference_bit_exact() {
+        use tempura_kernels::ggml::blocks::BlockQ8_0;
+        use tempura_kernels::ggml::quantize::quantize_row_q8_0;
+        use tempura_kernels::ggml::GgmlType;
+
+        let config = llama_test_config(64, 4, 2, 128, 2, true);
+        let full = random_full_weights(&config, 31);
+
+        let q8_0_bytes = |f32s: &[f32]| -> Vec<u8> {
+            let nb = f32s.len() / 32;
+            let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0i8; 32] }; nb];
+            quantize_row_q8_0(f32s, &mut blocks);
+            let mut out = Vec::with_capacity(nb * 34);
+            for b in &blocks {
+                out.extend_from_slice(&b.d.to_le_bytes());
+                for &q in &b.qs {
+                    out.push(q as u8);
+                }
+            }
+            out
+        };
+
+        let build_qw = || {
+            let mut typed = HashMap::new();
+            let mut f32_map = HashMap::new();
+            f32_map.insert("model.norm.weight".to_string(), full["model.norm.weight"].clone());
+            for name in ["model.embed_tokens.weight", "lm_head.weight"] {
+                typed.insert(name.to_string(), (GgmlType::Q8_0, q8_0_bytes(&full[name])));
+            }
+            for l in 0..config.num_layers {
+                let p = format!("model.layers.{l}");
+                f32_map.insert(
+                    format!("{p}.input_layernorm.weight"),
+                    full[&format!("{p}.input_layernorm.weight")].clone(),
+                );
+                f32_map.insert(
+                    format!("{p}.post_attention_layernorm.weight"),
+                    full[&format!("{p}.post_attention_layernorm.weight")].clone(),
+                );
+                if config.use_qk_norm {
+                    f32_map.insert(
+                        format!("{p}.self_attn.q_norm.weight"),
+                        full[&format!("{p}.self_attn.q_norm.weight")].clone(),
+                    );
+                    f32_map.insert(
+                        format!("{p}.self_attn.k_norm.weight"),
+                        full[&format!("{p}.self_attn.k_norm.weight")].clone(),
+                    );
+                }
+                for suffix in [
+                    "self_attn.q_proj.weight",
+                    "self_attn.k_proj.weight",
+                    "self_attn.v_proj.weight",
+                    "self_attn.o_proj.weight",
+                    "mlp.gate_proj.weight",
+                    "mlp.up_proj.weight",
+                    "mlp.down_proj.weight",
+                ] {
+                    let name = format!("{p}.{suffix}");
+                    typed.insert(name.clone(), (GgmlType::Q8_0, q8_0_bytes(&full[&name])));
+                }
+            }
+            crate::weights::QuantizedWeights::new_typed(typed, f32_map)
+        };
+        let qw = build_qw();
+
+        let world = 2u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        let lcfg = local_config(&config, &dims, world);
+        let shards: Vec<ShardedQuantWeights> = (0..world)
+            .map(|r| ShardedQuantWeights::load(&qw, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+        // the quant shards really are sub-model: projections + vocab
+        // tables are half-size byte blobs
+        let full_q_proj = q8_0_bytes(&full["model.layers.0.self_attn.q_proj.weight"]);
+        let shard_q_proj = match shards[1].proj("model.layers.0.self_attn.q_proj.weight") {
+            Some(ProjWeight::Quant { data, .. }) => data.len(),
+            _ => panic!("expected quant shard"),
+        };
+        assert_eq!(shard_q_proj, full_q_proj.len() / 2);
+
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut dist_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
+            .collect();
+        let max_elems = world as usize * 8 * config.hidden_size;
+        let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
+
+        let token_steps: Vec<Vec<u32>> = vec![
+            (0..5).map(|i| 3 + i * 11 % 30).collect(),
+            vec![9],
+            vec![17],
+        ];
+        for (step, tokens) in token_steps.iter().enumerate() {
+            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
+                .unwrap();
+            let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
+            std::thread::scope(|s| {
+                for (((w, sess), ar), out) in shards
+                    .iter()
+                    .zip(dist_sessions.iter_mut())
+                    .zip(bridges.iter())
+                    .zip(dist.iter_mut())
+                {
+                    let tokens = tokens.clone();
+                    let config = &config;
+                    s.spawn(move || {
+                        *out = forward_tp(config, w, sess, ar, &tokens).unwrap();
+                    });
+                }
+            });
+            for r in 0..world as usize {
+                assert_eq!(
+                    dist[r], reference,
+                    "step {step} rank {r}: quantized TP=2 must be bit-exact vs the reference"
+                );
+            }
+            assert_eq!(dist[0], dist[1], "step {step}: ranks disagree");
+        }
+
+        // Class vs TP=1 through the SAME quantized path (the honest
+        // apples-to-apples: `forward_quantized` runs different norm/
+        // attention kernel families, so it is not a sharding gate). The
+        // row-parallel k split changes only the f32 partial-sum order —
+        // tolerance class, tiny.
+        let tokens: Vec<u32> = (0..6).map(|i| 1 + i * 3).collect();
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let tp2 = forward_tp_reference(&config, &shards, &mut ref_sessions, &tokens).unwrap();
+        let shard1 = ShardedQuantWeights::load(&qw, &config, TpShard::new(0, 1)).unwrap();
+        let mut s1 = InferenceSession::new(&config, crate::trace::TraceLevel::Off, 4);
+        let ar1 = tempura_kernels::allreduce::CpuAllReduce;
+        let tp1 = forward_tp(&config, &shard1, &mut s1, &ar1, &tokens).unwrap();
+        let mut max_abs = 0f32;
+        for (a, b) in tp2.iter().zip(tp1.iter()) {
+            max_abs = max_abs.max((a - b).abs());
+        }
+        assert!(
+            max_abs < 1e-3,
+            "quantized TP=2 vs TP=1 (same path) exceeded the sum-order class: {max_abs}"
+        );
+    }
+
+    /// The GEMMA-3 family (round 25): offset-RMSNorm (stored as 1+w),
+    /// embedding scale, 5:1 sliding/global interleave (windowed attention
+    /// per layer, per-layer rope theta), and MQA KV REPLICATION
+    /// (n_kv_heads == 1 < world: full k/v on every rank, q/o still
+    /// sharded). TP=2 bit-exact vs the order-faithful reference, with a
+    /// decode chain long enough to cross the sliding window.
+    #[test]
+    fn tp2_gemma3_quirks_mqa_replication_bit_exact() {
+        let mut config = llama_test_config(64, 4, 1, 128, 3, false);
+        config.architecture = Architecture::Gemma;
+        config.hidden_act = HiddenAct::GeGLU;
+        config.rmsnorm_offset = true;
+        config.embedding_scale = true;
+        config.sliding_window = Some(4);
+        config.sliding_window_pattern = Some(3); // 5:1-ish interleave
+        config.rope_theta_swa = Some(10000.0);
+        let full = random_full_weights(&config, 37);
+
+        let world = 2u32;
+        let dims = validate_llama_class_tp(&config, world).unwrap();
+        assert!(dims.kv_replicated);
+        assert_eq!(dims.kv_heads_loc, 1);
+        assert_eq!(dims.kv_loc, config.num_kv_heads * config.head_dim);
+        let lcfg = local_config(&config, &dims, world);
+        assert_eq!(lcfg.num_kv_heads, 1);
+        let shards: Vec<ShardedWeights> = (0..world)
+            .map(|r| ShardedWeights::from_full_map(&full, &config, TpShard::new(r, world)).unwrap())
+            .collect();
+
+        let mut ref_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 1))
+            .collect();
+        let mut dist_sessions: Vec<InferenceSession> = (0..world)
+            .map(|_| InferenceSession::new(&lcfg, crate::trace::TraceLevel::Off, 2))
+            .collect();
+        let max_elems = world as usize * 12 * config.hidden_size;
+        let bridges = in_process_ring_bridges(world, max_elems, 16, 4);
+
+        let token_steps: Vec<Vec<u32>> = vec![
+            (0..5).map(|i| 3 + i * 11 % 30).collect(),
+            vec![9],
+            vec![17],
+            vec![4],
+            vec![28],
+            vec![11],
+        ];
+        for (step, tokens) in token_steps.iter().enumerate() {
+            let reference = forward_tp_reference(&config, &shards, &mut ref_sessions, tokens)
+                .unwrap();
+            let mut dist: Vec<Vec<f32>> = (0..world as usize).map(|_| Vec::new()).collect();
+            std::thread::scope(|s| {
+                for (((w, sess), ar), out) in shards
+                    .iter()
+                    .zip(dist_sessions.iter_mut())
+                    .zip(bridges.iter())
+                    .zip(dist.iter_mut())
+                {
+                    let tokens = tokens.clone();
+                    let config = &config;
+                    s.spawn(move || {
+                        *out = forward_tp(config, w, sess, ar, &tokens).unwrap();
+                    });
+                }
+            });
+            for r in 0..world as usize {
+                assert_eq!(
+                    dist[r], reference,
+                    "step {step} rank {r}: gemma TP=2 must be bit-exact vs the reference"
+                );
+            }
+        }
+
+        // validation: non-MQA sub-world replication is rejected
+        let mut mqa2 = llama_test_config(64, 4, 2, 128, 2, false);
+        mqa2.architecture = Architecture::Gemma;
+        mqa2.rmsnorm_offset = true;
+        mqa2.embedding_scale = true;
+        assert!(validate_llama_class_tp(&mqa2, 4).is_err(), "n_kv=2 < world=4 must reject");
+        // llama-class quirks stay rejected on the Llama arch
+        let mut bad = llama_test_config(64, 4, 2, 128, 2, false);
+        bad.rmsnorm_offset = true;
+        assert!(validate_llama_class_tp(&bad, 2).is_err());
+        bad.rmsnorm_offset = false;
+        bad.sliding_window = Some(64);
+        assert!(validate_llama_class_tp(&bad, 2).is_err());
     }
 }
