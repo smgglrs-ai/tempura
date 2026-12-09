@@ -137,23 +137,29 @@ fn probe(dev: &str) {
     println!("UV PROBE OK");
 }
 
-/// wire record: [qpn u32 BE][rkey u32 BE][gid 16 raw]
-fn send_record(s: &mut TcpStream, qpn: u32, rkey: u32, gid: [u8; 16]) {
-    let mut rec = [0u8; 24];
+/// wire record: [qpn u32 BE][rkey u32 BE][mem_va u64 BE][gid 16 raw] — the
+/// VA is MANDATORY: remote_addr on an RDMA WRITE is checked against the
+/// responder's MR registration VA, not any offset of the WRITER's buffer
+/// (the silent REM_ACCESS_ERR class — loopback hides it because both VAs
+/// are the same process's).
+fn send_record(s: &mut TcpStream, qpn: u32, rkey: u32, va: u64, gid: [u8; 16]) {
+    let mut rec = [0u8; 32];
     rec[0..4].copy_from_slice(&qpn.to_be_bytes());
     rec[4..8].copy_from_slice(&rkey.to_be_bytes());
-    rec[8..24].copy_from_slice(&gid);
+    rec[8..16].copy_from_slice(&va.to_be_bytes());
+    rec[16..32].copy_from_slice(&gid);
     s.write_all(&rec).expect("tcp send record");
 }
 
-fn recv_record(s: &mut TcpStream) -> (u32, u32, [u8; 16]) {
-    let mut rec = [0u8; 24];
+fn recv_record(s: &mut TcpStream) -> (u32, u32, u64, [u8; 16]) {
+    let mut rec = [0u8; 32];
     s.read_exact(&mut rec).expect("tcp recv record");
     let qpn = u32::from_be_bytes(rec[0..4].try_into().unwrap());
     let rkey = u32::from_be_bytes(rec[4..8].try_into().unwrap());
+    let va = u64::from_be_bytes(rec[8..16].try_into().unwrap());
     let mut gid = [0u8; 16];
-    gid.copy_from_slice(&rec[8..24]);
-    (qpn, rkey, gid)
+    gid.copy_from_slice(&rec[16..32]);
+    (qpn, rkey, va, gid)
 }
 
 const SERVER_BUF: usize = 256 * 1024 * 1024;
@@ -177,8 +183,8 @@ fn pair_server(dev: &str, tcp_port: u16) {
     let listener = std::net::TcpListener::bind(("0.0.0.0", tcp_port)).expect("bind");
     eprintln!("pair-server {dev}: listening on {tcp_port} (qpn {} rkey {rkey:#x})", qp.qpn);
     let (mut tcp, _a) = listener.accept().expect("accept");
-    send_record(&mut tcp, qp.qpn, rkey, gid);
-    let (cq_qpn, _rkey2, peer_gid) = recv_record(&mut tcp);
+    send_record(&mut tcp, qp.qpn, rkey, mem_ptr as u64, gid);
+    let (cq_qpn, _rkey2, _peer_va, peer_gid) = recv_record(&mut tcp);
     qp.to_rtr(&ctx, cq_qpn, peer_gid, gid_idx as u8, port.active_mtu, PORT_NUM)
         .expect("RTR");
     qp.to_rts(&ctx).expect("RTS");
@@ -260,7 +266,7 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
 
     let mut tcp = TcpStream::connect((ip, tcp_port)).expect("connect");
-    let (peer_qpn, peer_rkey, peer_gid) = recv_record(&mut tcp);
+    let (peer_qpn, peer_rkey, peer_va, peer_gid) = recv_record(&mut tcp);
     let (own_gid_idx, own_gid) = ctx.pick_gid(PORT_NUM, port.gid_tbl_len).unwrap();
     // async-event monitor: QP fatal / transport errors land here, never on
     // the CQ — the maiden cross-node run taught us to watch it.
@@ -279,7 +285,7 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
             }
         });
     }
-    send_record(&mut tcp, qp.qpn, 0, own_gid);
+    send_record(&mut tcp, qp.qpn, 0, mem_ptr as u64, own_gid);
     qp.to_rtr(&ctx, peer_qpn, peer_gid, own_gid_idx as u8, port.active_mtu, PORT_NUM)
         .expect("RTR");
     qp.to_rts(&ctx).expect("RTS");
@@ -306,7 +312,7 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
                 mem_ptr as u64,
                 lkey,
                 payload as u32,
-                (SERVER_BUF as u64) - payload as u64,
+                peer_va + (SERVER_BUF - payload) as u64,
                 peer_rkey,
                 posted,
             )
