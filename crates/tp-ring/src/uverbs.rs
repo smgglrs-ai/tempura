@@ -577,7 +577,7 @@ impl UvContext {
             (std::mem::size_of::<GetContextResp>() + std::mem::size_of::<Mlx5AllocUcontextResp>())
                 as u16
                 / 4; // core 8 + UHW 72
-        Self::cmd(&fd, CMD_GET_CONTEXT, (8 + 40) as u16 / 4, out_words, &body)?;
+        Self::cmd(&fd, CMD_GET_CONTEXT, out_words, &body)?;
         let full = resp_cell.get();
         let get_resp = full.core;
         let uctx = full.uhw;
@@ -642,17 +642,19 @@ impl UvContext {
         let resp_cell: std::cell::Cell<AllocPdRespHolder> = std::cell::Cell::default();
         let mut buf = vec![0u8; 8 + 8];
         buf[..8].copy_from_slice(&(resp_cell.as_ptr() as u64).to_ne_bytes());
-        Self::cmd(&me.fd, CMD_ALLOC_PD, (8 + 8) / 4, 1, &buf)?;
+        Self::cmd(&me.fd, CMD_ALLOC_PD, 1, &buf)?;
         me.pd = resp_cell.get().pd_handle;
         Ok(me)
     }
 
-    /// The write-ABI driver: one write() per verb.
-    fn cmd(fd: &File, command: u32, in_words: u16, out_words: u16, body: &[u8]) -> Result<(), RingError> {
+    /// The write-ABI driver: one write() per verb. in_words counts the FULL
+    /// buffer including this 8-byte hdr (verify_hdr: in_words*4 == write
+    /// length, else EINVAL) — derived from the body, never passed by hand.
+    fn cmd(fd: &File, command: u32, out_words: u16, body: &[u8]) -> Result<(), RingError> {
         if command >= CMD_THRESHOLD {
             return Err(RingError(format!("uverbs: bad command {command}")));
         }
-        let hdr = CmdHdr { command, in_words, out_words };
+        let hdr = CmdHdr { command, in_words: (8 + body.len() as u16) / 4, out_words };
         let mut full = Vec::with_capacity(8 + body.len());
         full.extend_from_slice(bytes_of(&hdr));
         full.extend_from_slice(body);
@@ -674,7 +676,6 @@ impl UvContext {
         Self::cmd(
             &self.fd,
             CMD_QUERY_PORT,
-            (8 + 16) / 4,
             std::mem::size_of::<QueryPortResp>() as u16 / 4,
             &body,
         )?;
@@ -737,7 +738,7 @@ impl UvContext {
             access_flags: access,
         };
         let body = bytes_of(&req).to_vec();
-        Self::cmd(&self.fd, CMD_REG_MR, (8 + 40) / 4, 3, &body)?;
+        Self::cmd(&self.fd, CMD_REG_MR, 3, &body)?;
         let r = cell.get();
         Ok((r.mr_handle, r.lkey, r.rkey))
     }
@@ -746,7 +747,7 @@ impl UvContext {
         let cell: std::cell::Cell<CreateCompChannelRespHolder> = std::cell::Cell::default();
         let mut body = vec![0u8; 8];
         body[..8].copy_from_slice(&(cell.as_ptr() as u64).to_ne_bytes());
-        Self::cmd(&self.fd, CMD_CREATE_COMP_CHANNEL, (8 + 8) / 4, 1, &body)?;
+        Self::cmd(&self.fd, CMD_CREATE_COMP_CHANNEL, 1, &body)?;
         let f = unsafe { File::from(std::os::fd::OwnedFd::from_raw_fd(cell.get().fd as i32)) };
         Ok(f)
     }
@@ -799,7 +800,6 @@ impl UvContext {
         Self::cmd(
             &self.fd,
             CMD_CREATE_CQ,
-            (8 + 64) / 4,
             (std::mem::size_of::<CreateCqCoreResp>() + std::mem::size_of::<Mlx5IbCreateCqResp>()) as u16 / 4,
             &body,
         )?;
@@ -1074,7 +1074,6 @@ impl UvQp {
         UvContext::cmd(
             &ctx.fd,
             CMD_CREATE_QP,
-            (8 + 112) / 4,
             (std::mem::size_of::<CreateQpCoreResp>() + 4) as u16 / 4,
             &body,
         )?;
@@ -1282,7 +1281,7 @@ impl UvQp {
             reserved: 0,
         };
         let body = bytes_of(&req).to_vec();
-        UvContext::cmd(&ctx.fd, CMD_DESTROY_QP, (8 + 16) / 4, 2, &body)
+        UvContext::cmd(&ctx.fd, CMD_DESTROY_QP, 2, &body)
     }
 }
 
