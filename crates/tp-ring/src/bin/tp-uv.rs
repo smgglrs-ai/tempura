@@ -22,7 +22,8 @@ fn main() {
     match a1.as_str() {
         "pair-server" => {
             let dev = std::env::args().nth(2).unwrap_or_else(|| "mlx5_0".into());
-            pair_server(&dev, 18515);
+            let port: u16 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(18515);
+            pair_server(&dev, port);
         }
         "bw" => {
             let peer = std::env::args().nth(2).expect("peer host/ip");
