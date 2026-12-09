@@ -909,6 +909,20 @@ impl EngineTask {
         entry.prefix_stored = true;
         let prompt = entry.prefill_tokens.clone();
 
+        // Skip PROVABLY-USELESS stores before copying anything: an
+        // entry that would be refused by the budget, immediately
+        // evicted, or that replaces an identical entry is pure
+        // snapshot churn (~100 MB of host writes per waste on the
+        // no-reuse control shapes -- the wikitext residual tax).
+        {
+            let salt = self.prefix_salt(id);
+            if let Ok(table) = self.prefix_cache.as_ref().unwrap().lock() {
+                if !table.would_accept(prompt.len(), &prompt, salt.as_deref()) {
+                    return;
+                }
+            }
+        }
+
         #[cfg(feature = "cutile")]
         {
             let salt = self.prefix_salt(id);

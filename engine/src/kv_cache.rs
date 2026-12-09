@@ -969,6 +969,49 @@ impl PrefixCacheTable {
         );
     }
 
+    /// Admission forecast for [`Self::store_kv_with_salt`]: whether an
+    /// insert of `seq_len` tokens would actually SURVIVE -- enough
+    /// budget/entry headroom exists after (simulated) LRU eviction, OR
+    /// an identical entry already exists (a same-size replacement is
+    /// pure churn: the snapshot work would be wasted).  The serving
+    /// store consults this BEFORE copying any KV (a snapshot whose
+    /// entry is refused or immediately evicted is ~100 MB of wasted
+    /// host writes -- the wikitext control's residual tax).
+    pub fn would_accept(&self, seq_len: usize, token_ids: &[u32], salt: Option<&str>) -> bool {
+        if token_ids.is_empty() || seq_len == 0 || token_ids.len() != seq_len {
+            return false;
+        }
+        let hash = Self::hash_tokens(token_ids, salt);
+        if let Some(e) = self.entries.get(&hash) {
+            return e.seq_len != seq_len;
+        }
+        if self.entries.len() < self.max_entries
+            && self.cached_tokens + seq_len <= self.max_total_tokens
+        {
+            return true;
+        }
+        // Simulate the store's LRU eviction without mutating: any
+        // ref_count==0 entry may go (serving reuse never pins), oldest
+        // first, freeing its real token footprint.
+        let mut tokens = self.cached_tokens;
+        let mut count = self.entries.len();
+        let mut lv: Vec<(u64, usize)> = self
+            .entries
+            .values()
+            .filter(|e| e.ref_count == 0)
+            .map(|e| (e.last_used, e.seq_len))
+            .collect();
+        lv.sort_unstable();
+        for (_, freed) in lv {
+            if count < self.max_entries && tokens + seq_len <= self.max_total_tokens {
+                return true;
+            }
+            count -= 1;
+            tokens = tokens.saturating_sub(freed);
+        }
+        count < self.max_entries && tokens + seq_len <= self.max_total_tokens
+    }
+
     pub fn release(&mut self, token_ids: &[u32]) {
         self.release_with_salt(token_ids, None);
     }
@@ -2581,6 +2624,42 @@ mod tests {
             .probe_with_salt(&[1, 2, 3], Some("tenant-c"))
             .is_none());
         assert!(table.probe_with_salt(&[1, 2, 3], None).is_none());
+    }
+
+    #[test]
+    fn test_prefix_cache_would_accept_skips_churn() {
+        let config = ModelConfig::tiny_test();
+        let stride = config.num_kv_heads * config.head_dim;
+
+        let mk_cache = |fill: f32| {
+            let mut c = KvCache::new(&config);
+            let k = vec![fill; stride * 4];
+            c.append_kv(0, &k, &k, 4);
+            c.advance(4);
+            c
+        };
+
+        // A table at budget: a NEW entry only fits by evicting the LRU.
+        let mut table = PrefixCacheTable::with_budget(16, 10);
+        let c0 = mk_cache(0.5);
+        table.store(&[1, 2, 3, 4], &c0);
+        let c1 = mk_cache(0.6);
+        table.store(&[5, 6, 7, 8], &c1);
+        // Replacing an identical entry is churn -> NOT accepted.
+        assert!(!table.would_accept(4, &[5, 6, 7, 8], None));
+        // A same-hash different-size mismatch is refused by
+        // token_ids.len() != seq_len.
+        assert!(!table.would_accept(3, &[5, 6, 7, 8], None));
+        // A new 4-token entry fits by evicting the oldest.
+        assert!(table.would_accept(4, &[9, 10, 11, 12], None));
+        // An over-budget entry: never accepted.
+        assert!(!table.would_accept(11, &[9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19], None));
+        // Everything pinned -> eviction impossible -> refused.
+        let mut pinned = PrefixCacheTable::with_budget(16, 6);
+        let c = mk_cache(0.7);
+        pinned.store(&[1, 2, 3, 4], &c);
+        pinned.probe_with_salt(&[1, 2, 3, 4], None); // pins
+        assert!(!pinned.would_accept(4, &[9, 10, 11, 12], None));
     }
 
     #[test]
