@@ -60,25 +60,39 @@ pub fn vec_dot_q4_0_q8_0(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     sumf
 }
 
+/// Upstream ggml Q4_1 x Q8_1 dot, matching llama.cpp's
+/// `ggml_vec_dot_q4_1_q8_1_generic` op order EXACTLY (quants.c @ 279ba5e9):
+/// two i32 accumulators (lo/hi nibble planes), `sumi = sumi0 + sumi1`, and
+/// the epilogue `(dx*dy)*sumi + mx*my` -- the scale product rounds BEFORE
+/// the sumi multiply (a `sumi*dx*dy` left-assoc form is a reassociation
+/// class vs ggml, fixed 2026-12-10, wave-1 step 4; the Q2_0 precedent).
+/// Gated bit-exact by the C-vector crossval.
 pub fn vec_dot_q4_1_q8_1(n: usize, x: &[BlockQ4_1], y: &[BlockQ8_1]) -> f32 {
     const QK: usize = 32;
     let nb = n / QK;
     assert_eq!(n % QK, 0);
     let mut sumf = 0.0f32;
     for ib in 0..nb {
-        let mut sumi = 0i32;
+        let mut sumi0 = 0i32;
+        let mut sumi1 = 0i32;
         for j in 0..QK / 2 {
             let v0 = (x[ib].qs[j] & 0x0F) as i32;
             let v1 = (x[ib].qs[j] >> 4) as i32;
-            sumi += v0 * y[ib].qs[j] as i32;
-            sumi += v1 * y[ib].qs[j + QK / 2] as i32;
+            sumi0 += v0 * y[ib].qs[j] as i32;
+            sumi1 += v1 * y[ib].qs[j + QK / 2] as i32;
         }
-        sumf += sumi as f32 * f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d)
+        let sumi = sumi0 + sumi1;
+        sumf += (f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d)) * sumi as f32
             + f16_to_f32(x[ib].m) * f16_to_f32(y[ib].s);
     }
     sumf
 }
 
+/// Upstream ggml Q5_0 x Q8_0 dot, matching `ggml_vec_dot_q5_0_q8_0_generic`
+/// op order EXACTLY: qh bit j is element j's 5th bit, qh bit (j+16) is
+/// element (j+16)'s, and the epilogue `(dx*dy)*sumi` (restructured 2026-12-10,
+/// wave-1 step 4 -- the left-assoc `sumi*dx*dy` form reassociates the f32
+/// products vs ggml). Gated bit-exact by the C-vector crossval.
 pub fn vec_dot_q5_0_q8_0(n: usize, x: &[BlockQ5_0], y: &[BlockQ8_0]) -> f32 {
     const QK: usize = 32;
     let nb = n / QK;
@@ -86,20 +100,29 @@ pub fn vec_dot_q5_0_q8_0(n: usize, x: &[BlockQ5_0], y: &[BlockQ8_0]) -> f32 {
     let mut sumf = 0.0f32;
     for ib in 0..nb {
         let qh = u32::from_le_bytes(x[ib].qh);
-        let mut sumi = 0i32;
+        let mut sumi0 = 0i32;
+        let mut sumi1 = 0i32;
         for j in 0..QK / 2 {
             let xh_0 = ((qh >> j) & 1) as i32;
             let xh_1 = ((qh >> (j + 16)) & 1) as i32;
             let v0 = ((x[ib].qs[j] & 0x0F) as i32 | (xh_0 << 4)) - 16;
             let v1 = ((x[ib].qs[j] >> 4) as i32 | (xh_1 << 4)) - 16;
-            sumi += v0 * y[ib].qs[j] as i32;
-            sumi += v1 * y[ib].qs[j + QK / 2] as i32;
+            sumi0 += v0 * y[ib].qs[j] as i32;
+            sumi1 += v1 * y[ib].qs[j + QK / 2] as i32;
         }
-        sumf += sumi as f32 * f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d);
+        let sumi = sumi0 + sumi1;
+        sumf += (f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d)) * sumi as f32;
     }
     sumf
 }
 
+/// Upstream ggml Q5_1 x Q8_1 dot, matching `ggml_vec_dot_q5_1_q8_1_generic`
+/// op order EXACTLY. MEASURED 1 ulp on the C-vector single-block arm before
+/// the 2026-12-10 restructure (34.66481781 vs ggml 34.66482162): the epilogue
+/// was the left-assoc `sumi*dx*dy + mx*my` reassociation; ggml computes the
+/// scale product first (`(dx*dy)*sumi + mx*my`). The multi-block arm measured
+/// ulps=0 before AND after -- the divergence needed the exact sb-scale data.
+/// Gated bit-exact by the C-vector crossval.
 pub fn vec_dot_q5_1_q8_1(n: usize, x: &[BlockQ5_1], y: &[BlockQ8_1]) -> f32 {
     const QK: usize = 32;
     let nb = n / QK;
@@ -107,16 +130,18 @@ pub fn vec_dot_q5_1_q8_1(n: usize, x: &[BlockQ5_1], y: &[BlockQ8_1]) -> f32 {
     let mut sumf = 0.0f32;
     for ib in 0..nb {
         let qh = u32::from_le_bytes(x[ib].qh);
-        let mut sumi = 0i32;
+        let mut sumi0 = 0i32;
+        let mut sumi1 = 0i32;
         for j in 0..QK / 2 {
             let xh_0 = ((qh >> j) & 1) as i32;
             let xh_1 = ((qh >> (j + 16)) & 1) as i32;
             let v0 = (x[ib].qs[j] & 0x0F) as i32 | (xh_0 << 4);
             let v1 = (x[ib].qs[j] >> 4) as i32 | (xh_1 << 4);
-            sumi += v0 * y[ib].qs[j] as i32;
-            sumi += v1 * y[ib].qs[j + QK / 2] as i32;
+            sumi0 += v0 * y[ib].qs[j] as i32;
+            sumi1 += v1 * y[ib].qs[j + QK / 2] as i32;
         }
-        sumf += sumi as f32 * f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d)
+        let sumi = sumi0 + sumi1;
+        sumf += (f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d)) * sumi as f32
             + f16_to_f32(x[ib].m) * f16_to_f32(y[ib].s);
     }
     sumf
@@ -637,21 +662,26 @@ pub fn vec_dot_iq4_nl_q8_0(n: usize, x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
     sumf
 }
 
+/// MXFP4 x Q8_0 dot, matching `ggml_vec_dot_mxfp4_q8_0_generic` op order
+/// EXACTLY (quants.c @ 279ba5e9): `d = fp16(y.d) *
+/// GGML_E8M0_TO_FP32_HALF(e)` -- ONE exact power-of-two product -- then
+/// `sumf += d * (sumi1 + sumi2)`. Restructured 2026-12-10 (wave-1 step 4):
+/// the old inline decode `from_bits(e << 23) * 0.5` plus a redundant
+/// `e == 0 -> 0.0` branch reassociated the scale product and diverged from
+/// ggml's half decode at the subnormal edge (ggml decodes e=0 as the
+/// denormal pattern 2^-128; the old branch returned 0.0). The table decode
+/// is the same `e8m0_to_f32_half` `dequantize_row_mxfp4` uses -- measured
+/// 0 ulps on the C vectors both before (e ~ 124, no subnormal edge) and
+/// after the restructure.
 pub fn vec_dot_mxfp4_q8_0(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
+    use super::helpers::e8m0_to_f32_half;
     use super::iq_tables::KVALUES_MXFP4;
     const QK: usize = 32;
     let nb = n / QK;
     assert_eq!(n % QK, 0);
     let mut sumf = 0.0f32;
     for ib in 0..nb {
-        // E8M0 shared exponent -> scale
-        let e8m0 = x[ib].e;
-        let scale = if e8m0 == 0 {
-            0.0f32
-        } else {
-            f32::from_bits((e8m0 as u32) << 23)
-        };
-        let d = f16_to_f32(y[ib].d) * scale * 0.5; // kvalues are doubled (int representation)
+        let d = f16_to_f32(y[ib].d) * e8m0_to_f32_half(x[ib].e);
         let mut sumi1 = 0i32;
         let mut sumi2 = 0i32;
         for j in 0..QK / 2 {
@@ -1167,138 +1197,158 @@ pub fn vec_dot_iq4_xs_q8_k(n: usize, x: &[BlockIQ4XS], y: &[BlockQ8K]) -> f32 {
 
 // -- Raw-byte interface for type-erased dispatch ----------------------------
 
+/// Cast the first `nb` blocks' worth of a raw byte buffer to a typed block
+/// slice -- the ONE unsafe location of the dispatcher (the seam a Tier-A
+/// idiomatic twin must preserve). The `dequantize::cast_blocks_aligned`
+/// pattern (wave-1 step 2) applied to the vec_dot side (wave-1 step 4).
+fn cast_blocks<T: Copy>(bytes: &[u8], nb: usize) -> &[T] {
+    assert!(bytes.len() >= nb * std::mem::size_of::<T>());
+    // SAFETY: every Block* type is #[repr(C)] with no padding (blocks.rs
+    // assert_block_size! pins size_of::<Block>() == BLOCK_*_SIZE at compile
+    // time, so a padding hole would fail the build), the assert above proves
+    // nb * size_of::<T>() bytes are in bounds (the raw from_raw_parts forms
+    // previously constructed the slice WITHOUT this check -- a short buffer
+    // was UB, now it is a clean panic), and callers pass GGUF tensor data or
+    // heap row buffers whose base pointers are at least align_of::<T>()-
+    // aligned (GGUF tensors are >= 32-byte aligned; Vec/malloc buffers are
+    // >= 16-byte aligned at offset 0 of the passed slice; every Block*'s
+    // alignment is <= 4). Every byte inside a block is covered by the dot
+    // loops' fixed-size field reads.
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, nb) }
+}
+
 pub fn vec_dot(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: super::GgmlType) {
     use super::GgmlType::*;
     match weight_type {
         Q4_0 => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ4_0, n / 32) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            let x = cast_blocks::<BlockQ4_0>(vx, n / 32);
+            let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
             *result = vec_dot_q4_0_q8_0(n, x, y);
         }
         Q4_1 => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ4_1, n / 32) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_1, n / 32) };
+            let x = cast_blocks::<BlockQ4_1>(vx, n / 32);
+            let y = cast_blocks::<BlockQ8_1>(vy, n / 32);
             *result = vec_dot_q4_1_q8_1(n, x, y);
         }
         Q5_0 => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ5_0, n / 32) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            let x = cast_blocks::<BlockQ5_0>(vx, n / 32);
+            let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
             *result = vec_dot_q5_0_q8_0(n, x, y);
         }
         Q5_1 => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ5_1, n / 32) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_1, n / 32) };
+            let x = cast_blocks::<BlockQ5_1>(vx, n / 32);
+            let y = cast_blocks::<BlockQ8_1>(vy, n / 32);
             *result = vec_dot_q5_1_q8_1(n, x, y);
         }
         Q8_0 => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ8_0, n / 32) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            let x = cast_blocks::<BlockQ8_0>(vx, n / 32);
+            let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
             *result = vec_dot_q8_0_q8_0(n, x, y);
         }
         Q4K => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ4K, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockQ4K>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_q4_k_q8_k(n, x, y);
         }
         Q6K => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ6K, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockQ6K>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_q6_k_q8_k(n, x, y);
         }
         Q2K => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ2K, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockQ2K>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_q2_k_q8_k(n, x, y);
         }
         Q2_0 => {
             // activations are Q8_0: n/32 blocks (two per Q2_0 block)
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
             *result = vec_dot_q2_0_q8_0(n, vx, y);
         }
         Q3K => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ3K, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockQ3K>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_q3_k_q8_k(n, x, y);
         }
         Q5K => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ5K, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockQ5K>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_q5_k_q8_k(n, x, y);
         }
         TQ2_0 => {
             let x =
-                unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockTQ2_0, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+                cast_blocks::<BlockTQ2_0>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_tq2_0_q8_k(n, x, y);
         }
         TQ1_0 => {
             let x =
-                unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockTQ1_0, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+                cast_blocks::<BlockTQ1_0>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_tq1_0_q8_k(n, x, y);
         }
         IQ4NL => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ4NL, n / 32) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            let x = cast_blocks::<BlockIQ4NL>(vx, n / 32);
+            let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
             *result = vec_dot_iq4_nl_q8_0(n, x, y);
         }
         IQ4XS => {
             let x =
-                unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ4XS, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+                cast_blocks::<BlockIQ4XS>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq4_xs_q8_k(n, x, y);
         }
         IQ2XXS => {
             let x =
-                unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ2XXS, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+                cast_blocks::<BlockIQ2XXS>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq2_xxs_q8_k(n, x, y);
         }
         IQ2XS => {
             let x =
-                unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ2XS, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+                cast_blocks::<BlockIQ2XS>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq2_xs_q8_k(n, x, y);
         }
         IQ2S => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ2S, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockIQ2S>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq2_s_q8_k(n, x, y);
         }
         IQ3XXS => {
             let x =
-                unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ3XXS, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+                cast_blocks::<BlockIQ3XXS>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq3_xxs_q8_k(n, x, y);
         }
         IQ3S => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ3S, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockIQ3S>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq3_s_q8_k(n, x, y);
         }
         IQ1S => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ1S, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockIQ1S>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq1_s_q8_k(n, x, y);
         }
         IQ1M => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockIQ1M, n / 256) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256) };
+            let x = cast_blocks::<BlockIQ1M>(vx, n / 256);
+            let y = cast_blocks::<BlockQ8K>(vy, n / 256);
             *result = vec_dot_iq1_m_q8_k(n, x, y);
         }
         MXFP4 => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockMxfp4, n / 32) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            let x = cast_blocks::<BlockMxfp4>(vx, n / 32);
+            let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
             *result = vec_dot_mxfp4_q8_0(n, x, y);
         }
         NVFP4 => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockNvfp4, n / 64) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            let x = cast_blocks::<BlockNvfp4>(vx, n / 64);
+            let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
             *result = vec_dot_nvfp4_q8_0(n, x, y);
         }
         Q1_0 => {
-            let x = unsafe { std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ1_0, n / 128) };
-            let y = unsafe { std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32) };
+            let x = cast_blocks::<BlockQ1_0>(vx, n / 128);
+            let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
             *result = vec_dot_q1_0_q8_0(n, x, y);
         }
         _ => unimplemented!("vec_dot not implemented for {}", weight_type.name()),
@@ -1333,7 +1383,7 @@ pub struct ScalarVecDotRegistry;
 impl ScalarVecDotRegistry {
     /// Formats with bit-exact C-vector crossval evidence
     /// (tests-ggml vectors + the `crossval` test module in this file).
-    pub const COVERED: [super::GgmlType; 10] = [
+    pub const COVERED: [super::GgmlType; 15] = [
         super::GgmlType::Q4_0,
         super::GgmlType::Q8_0,
         super::GgmlType::Q4K,
@@ -1348,6 +1398,17 @@ impl ScalarVecDotRegistry {
         super::GgmlType::Q2_0,
         super::GgmlType::TQ2_0,
         super::GgmlType::TQ1_0,
+        // Legacy scalar-only basic quants + micro-FP (wave-1 step 4,
+        // 2026-12-10): Q5_1 measured 1 ulp before the epilogue
+        // restructure (the `(dx*dy)*sumi` reassociation class); Q4_1/Q5_0
+        // measured 0 ulps but carried the same class and were restructured
+        // for Tier-A faithfulness; MXFP4/NVFP4 required only the
+        // e8m0-decode mirror fix / no change at all.
+        super::GgmlType::Q4_1,
+        super::GgmlType::Q5_0,
+        super::GgmlType::Q5_1,
+        super::GgmlType::MXFP4,
+        super::GgmlType::NVFP4,
     ];
 
     pub fn vec_dot(
@@ -1361,7 +1422,8 @@ impl ScalarVecDotRegistry {
         assert!(
             Self::COVERED.contains(&weight_type),
             "ScalarVecDotRegistry: {weight_type:?} has no bit-exact crossval evidence \
-             (covered: Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q2_0/TQ2_0/TQ1_0)"
+             (covered: Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q2_0/TQ2_0/TQ1_0/\
+             Q4_1/Q5_0/Q5_1/MXFP4/NVFP4)"
         );
         vec_dot(n, result, vx, vy, weight_type)
     }
@@ -1386,7 +1448,12 @@ impl crate::VerifiedEquivalent<GgmlGenericVecDot> for ScalarVecDotRegistry {
          crossval:ggml_crossval_dot_q3k + crossval:ggml_crossval_dot_q2_0 + \
          crossval:ggml_crossval_dot_q2_0_mb + crossval:ggml_crossval_dot_tq2_0 + \
          crossval:ggml_crossval_dot_tq2_0_mb + crossval:ggml_crossval_dot_tq1_0 + \
-         crossval:ggml_crossval_dot_tq1_0_mb"
+         crossval:ggml_crossval_dot_tq1_0_mb + crossval:ggml_crossval_dot_q4_1 + \
+         crossval:ggml_crossval_dot_q4_1_mb + crossval:ggml_crossval_dot_q5_0 + \
+         crossval:ggml_crossval_dot_q5_0_mb + crossval:ggml_crossval_dot_q5_1 + \
+         crossval:ggml_crossval_dot_q5_1_mb + crossval:ggml_crossval_dot_mxfp4 + \
+         crossval:ggml_crossval_dot_mxfp4_mb + crossval:ggml_crossval_dot_nvfp4 + \
+         crossval:ggml_crossval_dot_nvfp4_mb"
     }
     fn verification_tier() -> crate::VerificationTier {
         crate::VerificationTier::Tested
@@ -1703,6 +1770,96 @@ mod prop_tests {
             prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
             prop_assert!(dot.is_finite());
         }
+
+        /// Q4_1 value range: nibbles in [0,15] -> |sumi| <= 32*15*128; the
+        /// two-term epilogue adds |m * s| (both f16-decodable exactly).
+        #[test]
+        fn prop_q4_1_dot_value_range(d0 in finite_f16_bits(), m0 in finite_f16_bits(), payload in [any::<u8>(); 16]) {
+            let x = [BlockQ4_1 { d: d0, m: m0, qs: payload }];
+            let act = act_row(32, 0x4141);
+            let mut q8 = vec![BlockQ8_1 { d: 0, s: 0, qs: [0; 32] }];
+            super::super::quantize::quantize_row_q8_1(&act, &mut q8);
+            let dy = f16_to_f32(q8[0].d) as f64;
+            let sy = f16_to_f32(q8[0].s) as f64;
+            let dot = vec_dot_q4_1_q8_1(32, &x, &q8) as f64;
+            let bound = (f16_to_f32(d0) as f64).abs() * dy.abs() * 32.0 * 15.0 * 128.0
+                + (f16_to_f32(m0) as f64).abs() * sy.abs();
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
+
+        /// Q5_0 value range: 5-bit values in [-16, 15] -> |sumi| <=
+        /// 32 * 16 * 128.
+        #[test]
+        fn prop_q5_0_dot_value_range(d0 in finite_f16_bits(), qh in [any::<u8>(); 4], payload in [any::<u8>(); 16]) {
+            let x = [BlockQ5_0 { d: d0, qh, qs: payload }];
+            let act = act_row(32, 0x5150);
+            let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }];
+            quantize_row_q8_0(&act, &mut q8);
+            let dy = f16_to_f32(q8[0].d) as f64;
+            let dot = vec_dot_q5_0_q8_0(32, &x, &q8) as f64;
+            let bound = (f16_to_f32(d0) as f64).abs() * dy.abs() * 32.0 * 16.0 * 128.0;
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
+
+        /// Q5_1 value range: 5-bit values in [0, 31] + the m*s term.
+        #[test]
+        fn prop_q5_1_dot_value_range(d0 in finite_f16_bits(), m0 in finite_f16_bits(), qh in [any::<u8>(); 4], payload in [any::<u8>(); 16]) {
+            let x = [BlockQ5_1 { d: d0, m: m0, qh, qs: payload }];
+            let act = act_row(32, 0x6161);
+            let mut q8 = vec![BlockQ8_1 { d: 0, s: 0, qs: [0; 32] }];
+            super::super::quantize::quantize_row_q8_1(&act, &mut q8);
+            let dy = f16_to_f32(q8[0].d) as f64;
+            let sy = f16_to_f32(q8[0].s) as f64;
+            let dot = vec_dot_q5_1_q8_1(32, &x, &q8) as f64;
+            let bound = (f16_to_f32(d0) as f64).abs() * dy.abs() * 32.0 * 31.0 * 128.0
+                + (f16_to_f32(m0) as f64).abs() * sy.abs();
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
+
+        /// MXFP4 value range: |kvalues| <= 12 -> |sumi| <= 32*12*128; the
+        /// block scale is the f16 activation scale times the exact
+        /// E8M0 half decode 2^(e-128). e is constrained to <= 200 (the
+        /// decode-valid non-overflow range: e ~ 254 legitimately rounds the
+        /// f32 dot to +-inf, which is not an is_finite violation of the
+        /// kernel; real quantizers emit e ~ 124 for ~0.5-magnitude blocks).
+        #[test]
+        fn prop_mxfp4_dot_value_range(e8m0 in 0u8..=200, payload in [any::<u8>(); 16]) {
+            let x = [BlockMxfp4 { e: e8m0, qs: payload }];
+            let act = act_row(32, 0x7170);
+            let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }];
+            quantize_row_q8_0(&act, &mut q8);
+            let dy = f16_to_f32(q8[0].d) as f64;
+            let half = super::super::helpers::e8m0_to_f32_half(e8m0) as f64;
+            let dot = vec_dot_mxfp4_q8_0(32, &x, &q8) as f64;
+            let bound = dy.abs() * half.abs() * 32.0 * 12.0 * 128.0;
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
+
+        /// NVFP4 value range: per 16-element sub-block |sumi| <=
+        /// 16*12*128; the sub-block scale is the UE4M3 half-convention
+        /// decode (0x7F decodes to 0.0).
+        #[test]
+        fn prop_nvfp4_dot_value_range(scales in [any::<u8>(); 4], payload in [any::<u8>(); 32]) {
+            let x = [BlockNvfp4 { d: scales, qs: payload }];
+            let act = act_row(64, 0x8180);
+            let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; 2];
+            quantize_row_q8_0(&act, &mut q8);
+            let dy_abs: f64 = q8
+                .iter()
+                .map(|blk| (f16_to_f32(blk.d) as f64).abs())
+                .sum();
+            let d_sub_abs: f64 = (0..4)
+                .map(|s| (super::super::helpers::ue4m3_to_f32(scales[s]) as f64).abs())
+                .sum();
+            let dot = vec_dot_nvfp4_q8_0(64, &x, &q8) as f64;
+            let bound = dy_abs * d_sub_abs * 16.0 * 12.0 * 128.0;
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
     }
 }
 
@@ -1969,6 +2126,141 @@ mod kani_proofs {
         kani::assume(bit < 8);
         let sign = if (byte >> bit) & 1 == 1 { 1i32 } else { -1 };
         assert!(sign == -1 || sign == 1);
+    }
+
+    // -- Legacy scalar-only basic quants (wave-1 step 4) -------------------
+    // Fixed-dims, concrete f16 scales (the documented 12-20 GB LUT wall for
+    // symbolic u16 indices), fully symbolic payloads: 4/5-bit nibble + qh-bit
+    // extractions -- the pure-integer decidability class.
+
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn vec_dot_q4_1_q8_1_no_panic() {
+        let x = BlockQ4_1 {
+            d: 0x3C00,
+            m: 0x3C00,
+            qs: kani::any(),
+        };
+        let y = BlockQ8_1 {
+            d: 0x3C00,
+            s: 0x3C00,
+            qs: kani::any(),
+        };
+        let _ = vec_dot_q4_1_q8_1(32, &[x], &[y]);
+    }
+
+    #[kani::proof]
+    fn q4_1_nibble_value_range() {
+        // Q4_1 element decode: nibble value in [0, 15] -- no offset (the
+        // min term carries the shift).
+        let byte: u8 = kani::any();
+        let v0 = (byte & 0x0F) as i32;
+        let v1 = (byte >> 4) as i32;
+        assert!(v0 >= 0 && v0 <= 15);
+        assert!(v1 >= 0 && v1 <= 15);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn vec_dot_q5_0_q8_0_no_panic() {
+        let x = BlockQ5_0 {
+            d: 0x3C00,
+            qh: kani::any(),
+            qs: kani::any(),
+        };
+        let y = BlockQ8_0 {
+            d: 0x3C00,
+            qs: kani::any(),
+        };
+        let _ = vec_dot_q5_0_q8_0(32, &[x], &[y]);
+    }
+
+    #[kani::proof]
+    fn q5_x_qh_bit_mapping() {
+        // Q5_0/Q5_1 element mapping: qh bit j is element j's 5th bit, qh
+        // bit (j + 16) is element (j + 16)'s -- the element-indexed scheme
+        // (NOT Q5_K's interleaved pairing; the 2026-11-28 loader-bug class
+        // lives in confusing the two).
+        let qh: u32 = kani::any();
+        let j: usize = kani::any();
+        kani::assume(j < 16);
+        let xh_0 = ((qh >> j) & 1) as i32;
+        let xh_1 = ((qh >> (j + 16)) & 1) as i32;
+        assert!(xh_0 == 0 || xh_0 == 1);
+        assert!(xh_1 == 0 || xh_1 == 1);
+        // reconstruct value <= 31 for either format's formula
+        let byte: u8 = kani::any();
+        let v_q5_0 = (((byte & 0x0F) as i32 | (xh_0 << 4)) - 16);
+        assert!(v_q5_0 >= -16 && v_q5_0 <= 15);
+        let v_q5_1 = (byte & 0x0F) as i32 | (xh_0 << 4);
+        assert!(v_q5_1 >= 0 && v_q5_1 <= 31);
+        assert!(j + 16 < 32);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn vec_dot_q5_1_q8_1_no_panic() {
+        let x = BlockQ5_1 {
+            d: 0x3C00,
+            m: 0x3C00,
+            qh: kani::any(),
+            qs: kani::any(),
+        };
+        let y = BlockQ8_1 {
+            d: 0x3C00,
+            s: 0x3C00,
+            qs: kani::any(),
+        };
+        let _ = vec_dot_q5_1_q8_1(32, &[x], &[y]);
+    }
+
+    // -- Micro-FP (wave-1 step 4) -----------------------------------------
+
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn vec_dot_mxfp4_q8_0_no_panic() {
+        // e symbolic: every u8 decodes through the e8m0 half table (the
+        // bound-dim harness keeps the f16 scale concrete per the LUT wall).
+        let x = BlockMxfp4 {
+            e: kani::any(),
+            qs: kani::any(),
+        };
+        let y = BlockQ8_0 {
+            d: 0x3C00,
+            qs: kani::any(),
+        };
+        let _ = vec_dot_mxfp4_q8_0(32, &[x], &[y]);
+    }
+
+    #[kani::proof]
+    fn mxfp4_kvalue_index_in_bounds() {
+        // Any nibble indexes the 16-entry kvalues table.
+        let nibble: u8 = kani::any();
+        let idx = (nibble & 0x0F) as usize;
+        assert!(idx < 16);
+        let hi = (nibble >> 4) as usize;
+        assert!(hi < 16);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(81)]
+    fn vec_dot_nvfp4_q8_0_no_panic() {
+        // One 64-element weight block (4 sub-blocks) x two Q8_0 halves.
+        let x = BlockNvfp4 {
+            d: kani::any(),
+            qs: kani::any(),
+        };
+        let ys = [
+            BlockQ8_0 {
+                d: 0x3C00,
+                qs: kani::any(),
+            },
+            BlockQ8_0 {
+                d: 0x3C00,
+                qs: kani::any(),
+            },
+        ];
+        let _ = vec_dot_nvfp4_q8_0(64, &[x], &ys);
     }
 }
 
@@ -2377,6 +2669,132 @@ mod crossval {
             "tq1_0_mb_weights.bin",
             "tq1_0_mb_activations.bin",
             "tq1_0_mb_ggml_dot.bin",
+        );
+    }
+
+    // Legacy scalar-only basic quants (wave-1 step 4): these vec_dot refs
+    // ship scalar-only (no SIMD twin) and were never exercised by a real
+    // model before this oracle.
+    #[test]
+    fn ggml_crossval_dot_q4_1() {
+        check_dot(
+            "Q4_1 x Q8_1 dot",
+            GgmlType::Q4_1,
+            256,
+            "q4_1_quantized.bin",
+            "q4_1_q8_1_activations.bin",
+            "q4_1_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q4_1_mb() {
+        check_dot(
+            "Q4_1 x Q8_1 mb dot",
+            GgmlType::Q4_1,
+            1024,
+            "q4_1_mb_weights.bin",
+            "q4_1_mb_activations.bin",
+            "q4_1_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q5_0() {
+        check_dot(
+            "Q5_0 x Q8_0 dot",
+            GgmlType::Q5_0,
+            256,
+            "q5_0_quantized.bin",
+            "q5_0_q8_0_activations.bin",
+            "q5_0_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q5_0_mb() {
+        check_dot(
+            "Q5_0 x Q8_0 mb dot",
+            GgmlType::Q5_0,
+            1024,
+            "q5_0_mb_weights.bin",
+            "q5_0_mb_activations.bin",
+            "q5_0_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q5_1() {
+        check_dot(
+            "Q5_1 x Q8_1 dot",
+            GgmlType::Q5_1,
+            256,
+            "q5_1_quantized.bin",
+            "q5_1_q8_1_activations.bin",
+            "q5_1_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q5_1_mb() {
+        check_dot(
+            "Q5_1 x Q8_1 mb dot",
+            GgmlType::Q5_1,
+            1024,
+            "q5_1_mb_weights.bin",
+            "q5_1_mb_activations.bin",
+            "q5_1_mb_ggml_dot.bin",
+        );
+    }
+
+    // Micro-FP arms (wave-1 step 4): layouts verified byte-level against
+    // ggml-common.h (BlockMxfp4 == block_mxfp4 17 B, BlockNvfp4 ==
+    // block_nvfp4 36 B) before the vectors were added.
+    #[test]
+    fn ggml_crossval_dot_mxfp4() {
+        check_dot(
+            "MXFP4 x Q8_0 dot",
+            GgmlType::MXFP4,
+            256,
+            "mxfp4_quantized.bin",
+            "mxfp4_q8_0_activations.bin",
+            "mxfp4_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_mxfp4_mb() {
+        check_dot(
+            "MXFP4 x Q8_0 mb dot",
+            GgmlType::MXFP4,
+            1024,
+            "mxfp4_mb_weights.bin",
+            "mxfp4_mb_activations.bin",
+            "mxfp4_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_nvfp4() {
+        check_dot(
+            "NVFP4 x Q8_0 dot",
+            GgmlType::NVFP4,
+            256,
+            "nvfp4_quantized.bin",
+            "nvfp4_q8_0_activations.bin",
+            "nvfp4_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_nvfp4_mb() {
+        check_dot(
+            "NVFP4 x Q8_0 mb dot",
+            GgmlType::NVFP4,
+            1024,
+            "nvfp4_mb_weights.bin",
+            "nvfp4_mb_activations.bin",
+            "nvfp4_mb_ggml_dot.bin",
         );
     }
 }

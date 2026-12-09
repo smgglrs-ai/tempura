@@ -1174,7 +1174,7 @@ impl ScalarDequantRegistry {
     /// (Q2_0/TQ2_0/TQ1_0) joined 2026-12-10, wave-1 step 3: 256/256 after
     /// the TQ2_0 stride-geometry + TQ1_0 fixed-point-cascade mapping
     /// fixes (the oracle vectors).
-    pub const COVERED: [super::GgmlType; 11] = [
+    pub const COVERED: [super::GgmlType; 16] = [
         super::GgmlType::Q4_0,
         super::GgmlType::Q4K,
         super::GgmlType::Q6K,
@@ -1186,6 +1186,15 @@ impl ScalarDequantRegistry {
         super::GgmlType::Q2_0,
         super::GgmlType::TQ2_0,
         super::GgmlType::TQ1_0,
+        // Legacy scalar-only basic quants + micro-FP (wave-1 step 4,
+        // 2026-12-10): all five measured 256/256 on their first oracle
+        // exposure -- the kernels-side dequants never carried the loader's
+        // 2026-11-28 legacy-nibble bug.
+        super::GgmlType::Q4_1,
+        super::GgmlType::Q5_0,
+        super::GgmlType::Q5_1,
+        super::GgmlType::MXFP4,
+        super::GgmlType::NVFP4,
     ];
 
     pub fn dequantize_row(
@@ -1198,7 +1207,8 @@ impl ScalarDequantRegistry {
         assert!(
             Self::COVERED.contains(&ggml_type),
             "ScalarDequantRegistry: {ggml_type:?} has no bit-exact crossval evidence \
-             (covered: Q4_0/Q4_K/Q6_K/Q5_K/Q2_K/Q3_K/IQ4XS/IQ4NL/Q2_0/TQ2_0/TQ1_0)"
+             (covered: Q4_0/Q4_K/Q6_K/Q5_K/Q2_K/Q3_K/IQ4XS/IQ4NL/Q2_0/TQ2_0/TQ1_0/\
+             Q4_1/Q5_0/Q5_1/MXFP4/NVFP4)"
         );
         dequantize_row(data, output, ggml_type, num_elements)
     }
@@ -1223,7 +1233,9 @@ impl crate::VerifiedEquivalent<GgmlRefDequant> for ScalarDequantRegistry {
          crossval:ggml_crossval_q2k_dequantize + crossval:ggml_crossval_q3k_dequantize + \
          crossval:ggml_crossval_iq4xs_dequantize + crossval:ggml_crossval_iq4nl_dequantize + \
          crossval:ggml_crossval_q2_0_dequantize + crossval:ggml_crossval_tq2_0_dequantize + \
-         crossval:ggml_crossval_tq1_0_dequantize"
+         crossval:ggml_crossval_tq1_0_dequantize + crossval:ggml_crossval_q4_1_dequantize + \
+         crossval:ggml_crossval_q5_0_dequantize + crossval:ggml_crossval_q5_1_dequantize + \
+         crossval:ggml_crossval_mxfp4_dequantize + crossval:ggml_crossval_nvfp4_dequantize"
     }
     fn verification_tier() -> crate::VerificationTier {
         crate::VerificationTier::Tested
@@ -1708,6 +1720,158 @@ mod tests {
             exact, k,
             "scalar dequantize_row_tq1_0 must be bit-exact vs ggml dequantize_row_tq1_0 \
              (the 2026-12-10 fixed-point-cascade fix)"
+        );
+    }
+
+    // Legacy scalar-only basic quants (wave-1 step 4): the dequant arms for
+    // Q4_1/Q5_0/Q5_1 -- the loader's legacy dequants were fixed 2026-11-28
+    // (split-half nibble permutation), these are the first C-vector gates.
+    #[test]
+    fn ggml_crossval_q4_1_dequantize() {
+        let Some(data) = require_vector("q4_1_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("q4_1_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&data, &mut our_deq, super::super::GgmlType::Q4_1, k);
+
+        let mut exact = 0usize;
+        for i in 0..k {
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+        }
+        eprintln!("Q4_1 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q4_1 must be bit-exact vs ggml dequantize_row_q4_1"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_q5_0_dequantize() {
+        let Some(data) = require_vector("q5_0_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("q5_0_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&data, &mut our_deq, super::super::GgmlType::Q5_0, k);
+
+        let mut exact = 0usize;
+        for i in 0..k {
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+        }
+        eprintln!("Q5_0 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q5_0 must be bit-exact vs ggml dequantize_row_q5_0 \
+             (the 2026-11-28 loader-bug class: Q5_x high bits are split nibbles)"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_q5_1_dequantize() {
+        let Some(data) = require_vector("q5_1_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("q5_1_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&data, &mut our_deq, super::super::GgmlType::Q5_1, k);
+
+        let mut exact = 0usize;
+        for i in 0..k {
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+        }
+        eprintln!("Q5_1 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q5_1 must be bit-exact vs ggml dequantize_row_q5_1"
+        );
+    }
+
+    // Micro-FP dequant arms (wave-1 step 4; layouts verified byte-level vs
+    // ggml-common.h before the vectors were added).
+    #[test]
+    fn ggml_crossval_mxfp4_dequantize() {
+        let Some(data) = require_vector("mxfp4_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("mxfp4_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&data, &mut our_deq, super::super::GgmlType::MXFP4, k);
+
+        let mut exact = 0usize;
+        for i in 0..k {
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+        }
+        eprintln!("MXFP4 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_mxfp4 must be bit-exact vs ggml dequantize_row_mxfp4"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_nvfp4_dequantize() {
+        let Some(data) = require_vector("nvfp4_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("nvfp4_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&data, &mut our_deq, super::super::GgmlType::NVFP4, k);
+
+        let mut exact = 0usize;
+        for i in 0..k {
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+        }
+        eprintln!("NVFP4 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_nvfp4 must be bit-exact vs ggml dequantize_row_nvfp4"
+        );
+    }
+
+    // NVFP4 weight-quantize byte gate (wave-1 step 4; closes the 2026-12-09f
+    // follow-up (b)): ggml's quantize_row_nvfp4_ref vs tempura's
+    // quantize_row_nvfp4 -- the same-block-layout twin.
+    #[test]
+    fn ggml_crossval_quantize_nvfp4() {
+        let Some(src_data) = require_vector_f32("nvfp4_src.bin") else {
+            return;
+        };
+        let ggml_q = load_test_vector("nvfp4_quantized.bin").unwrap();
+        let k = src_data.len();
+        let nb = k / 64;
+        assert_eq!(ggml_q.len(), nb * 36);
+        let mut our_q = vec![0u8; nb * 36];
+        let blocks = unsafe {
+            std::slice::from_raw_parts_mut(our_q.as_mut_ptr() as *mut super::BlockNvfp4, nb)
+        };
+        super::super::quantize::quantize_row_nvfp4(&src_data, blocks);
+
+        let mut diffs = 0usize;
+        for i in 0..our_q.len() {
+            if our_q[i] != ggml_q[i] {
+                diffs += 1;
+            }
+        }
+        eprintln!("NVFP4 quantize cross-val: {diffs} differing bytes across {} (byte-exact gate)", our_q.len());
+        assert_eq!(
+            diffs, 0,
+            "quantize_row_nvfp4 must be byte-exact vs ggml quantize_row_nvfp4_ref"
         );
     }
 

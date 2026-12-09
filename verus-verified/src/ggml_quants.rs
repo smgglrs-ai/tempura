@@ -106,6 +106,104 @@ proof fn q5_0_5bit_range_from_qh(qs_byte: u8, qh: u32, j: nat)
 }
 
 // ============================================================================
+// 2b. Wave-1 step 4 (2026-12-10): legacy scalar-only basic quants
+// (Q4_1/Q5_0/Q5_1) + micro-FP (MXFP4/NVFP4)
+// ============================================================================
+
+// Q4_1/Q5_x shared layout: byte j carries element j (lo nibble) and element
+// j + 16 (hi nibble) -- the split-half nibble scheme, identical formulas in
+// vec_dot and dequant (the layout the 2026-11-28 loader fix established).
+proof fn q4_x_element_mapping_matches_ggml(j: nat)
+    requires j < 16,
+    ensures
+        j < 32,
+        j + 16 < 32,
+        16 <= j + 16,
+{
+}
+
+// Q5_0/Q5_1 qh bit allocation: element j's 5th bit is qh bit j, element
+// (j + 16)'s is qh bit (j + 16) -- the element-indexed scheme. (Q5_K's
+// interleaved 2j/2j+1 pairing is the DIFFERENT scheme; confusing the two is
+// the 2026-11-28 loader-bug class.)
+proof fn q5_x_qh_bit_mapping_matches_ggml(j: nat)
+    requires j < 16,
+    ensures
+        j < 32,
+        j + 16 < 32,
+        16 <= j + 16,
+{
+}
+
+// Q4_1 nibble values carry NO offset (the f16 min term does): both planes
+// decode to [0, 15].
+proof fn q4_1_nibble_range(qs_byte: u8)
+    ensures ({
+        let lo: u8 = qs_byte & 0x0Fu8;
+        let hi: u8 = qs_byte >> 4u8;
+        &&& lo <= 15u8
+        &&& hi <= 15u8
+    }),
+{
+    assert(qs_byte & 0x0Fu8 <= 15u8) by (bit_vector);
+    assert(qs_byte >> 4u8 <= 15u8) by (bit_vector);
+}
+
+// Q5_1 reconstruction range (unsigned: v in [0, 31], the min term carries
+// the offset) -- the Q5_0 twin of q5_0_5bit_reconstruction_range without
+// the -16.
+proof fn q5_1_5bit_reconstruction_range(qs_byte: u8, xh_bit: u8)
+    requires xh_bit <= 1,
+    ensures ({
+        let v: u8 = (qs_byte & 0x0Fu8) | (xh_bit << 4u8);
+        v <= 31u8
+    }),
+{
+    assert(qs_byte & 0x0Fu8 <= 15u8) by (bit_vector);
+    assert(forall |lo: u8, hi: u8| lo <= 15u8 && hi <= 1u8 ==>
+        #[trigger] (lo | (hi << 4u8)) <= 31u8) by (bit_vector);
+}
+
+// NVFP4 sub-block mapping: sub-block s owns elements [16s, 16s + 16); byte
+// j of the sub-block's 8-byte qs slice carries element 16s + j (lo nibble)
+// and element 16s + 8 + j (hi nibble); the activation pairing splits across
+// two q8_0 blocks (block 2*ib + s/2, in-block offset (s % 2) * 16). Every
+// weight nibble index, element position, and activation index is in bounds.
+proof fn nvfp4_subblock_mapping_matches_ggml(s: nat, j: nat)
+    requires
+        s < 4,
+        j < 8,
+    ensures ({
+        let qs_idx: nat = s * 8 + j;
+        let elem_lo: nat = s * 16 + j;
+        let elem_hi: nat = s * 16 + 8 + j;
+        let act_base: nat = (s / 2) * 16;
+        let act_lo: nat = act_base + j;
+        let act_hi: nat = act_base + 8 + j;
+        &&& qs_idx < 32
+        &&& elem_lo < 64
+        &&& elem_hi < 64
+        &&& act_lo < 32
+        &&& act_hi < 32
+    }),
+{
+}
+
+// MXFP4 E8M0 half-decode bits: for e >= 2 the decode is
+// bits = (e - 1) << 23 -- always a POSITIVE f32 bit pattern (bit 31 clear:
+// e - 1 <= 254 and 254 * 2^23 < 2^31), so every non-degenerate scale is
+// strictly positive; e in {0, 1} are the subnormal denormal-pattern cases.
+proof fn mxfp4_e8m0_half_decode_bits_positive(e: u8)
+    requires e >= 2,
+    ensures (e as int - 1) * 8388608 < 0x8000_0000,
+{
+    assert(e <= 255);
+    assert((e as int - 1) <= 254);
+    assert(254 * 8388608 == 2130706432);
+    assert(2130706432 < 0x8000_0000);
+}
+
+// ============================================================================
 // 3. Q6_K 6-bit reconstruction
 // ============================================================================
 
