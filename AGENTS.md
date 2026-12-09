@@ -662,9 +662,13 @@ Ternary-Bonsai-2-4B/27B, ppl-gated vs llama.cpp, see docs/status):
 
 The hybrid attention+DeltaNet pipeline (Qwen3.6-style: in_proj → conv1d →
 SiLU → L2-norm → beta/alpha → recurrence → ssm_norm → z-gating → out_proj)
-**is validated against real Qwen3.5-0.8B (ppl 1.0017x llama.cpp) and
-Bonsai 2 4B (0.925x) weights** — 2026-11-28, after fixing four bugs incl.
-the GDN GQA ROUND-ROBIN head mapping (ggml `iq1 = iv1 % neq1`, NOT block).
+**is validated against real Qwen3.5-0.8B (ppl 1.0001x llama.cpp) and
+Bonsai 2 4B (0.9996x) weights** — 2026-11-28, after fixing five bugs incl.
+the GDN GQA ROUND-ROBIN head mapping (ggml `iq1 = iv1 % neq1`, NOT block)
+and a bench-perplexity BOS-substitution eval bug (the first 4B reading of
+0.925x was that eval bug, not model error — see docs/status 2026-11-28).
+Final gates: 0.8B 1.0001x, 4B 0.9996x, Bonsai 2 27B 1.0005x, Qwen3.8-27B
+1.0030x.
 Qwen3.8-27B = same qwen35 arch (16×[3×(GDN→FFN)+1×(GatedAttn→FFN)],
 IMROPE = split-half over the first 64 of 256 head dims, QK-norm,
 fused Q+sigmoid-gate projection).
