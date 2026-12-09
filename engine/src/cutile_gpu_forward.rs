@@ -31213,7 +31213,7 @@ impl CutileGpuModel {
         let (free, _total) = unsafe {
             let mut free: cuda_core::sys::CUdeviceptr = 0;
             let mut total: cuda_core::sys::CUdeviceptr = 0;
-            if cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total).result().is_err() {
+            if cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) != 0 {
                 (0, 0)
             } else {
                 (free as usize, total as usize)
