@@ -982,7 +982,7 @@ pub async fn completions_tp(
 
     let generated = collect_tp(rx, state.request_timeout).await?;
     let full_text = tokenizer
-        .decode(&generated)
+        .decode_keep_special(&generated)
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let (text, finish_reason) = crate::api::check_stop_sequences(&full_text, &stop_sequences);
@@ -1215,7 +1215,7 @@ pub async fn chat_completions_tp(
 
     let generated = collect_tp(rx, state.request_timeout).await?;
     let full_text = tokenizer
-        .decode(&generated)
+        .decode_keep_special(&generated)
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let (reasoning, body) = crate::thinking::split_thinking(&full_text, expect_thinking);
