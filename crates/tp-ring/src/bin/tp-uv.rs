@@ -44,15 +44,18 @@ fn main() {
                 if p as isize == -1 {
                     eprintln!("[dbg] mmap {name} {pname}: FAIL");
                 } else {
-                    unsafe {
-                        let w = p as *mut u8;
-                        tp_ring::uverbs::raw_munmap(w, sp);
-                    }
                     let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
                     for l in maps.lines().filter(|l| l.contains("uverbs0")) {
                         eprintln!("[dbg] maps: {l}");
                     }
-                    eprintln!("[dbg] mmap {name} {pname}: OK at {p:p} (maps above)");
+                    eprintln!("[dbg] mmap {name} {pname}: OK at {p:p} — writing +0x800 next", p = p);
+                    let w = p as *mut u8;
+                    unsafe {
+                        eprintln!("[dbg] about to write");
+                        (w.add(0x800) as *mut u32).write_unaligned(0x1234);
+                        eprintln!("[dbg] WRITE SURVIVED");
+                        tp_ring::uverbs::raw_munmap(w, sp);
+                    }
                 }
             }
         }
