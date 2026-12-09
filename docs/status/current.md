@@ -79,12 +79,30 @@ the 0.4-1.1 s multi-session ITL.)**
   c=1 class is 12 ms; multi-session decode is SANE (was 400-1100 ms).
   VRAM: flat pools + fluctuation inside a ~5 GB band, returns to
   baseline at teardown; no ratchet.
-- **(4) GATES**: the deepen unit test (idempotence pinned:
-  `q4_deepen_pool_is_depth_bounded`, kernels); the ppl 4x8-chunk arms
-  (below); the single-process 32-chunk arm (the chunk-21 OOM — same
-  additive-deepen class, see the gate note); engine cutile battery;
-  smokes. [GATE RESULTS APPENDED AS RUN — see the run log lines
-  below.]
+- **(4) GATES** (all fishtank, release, correct-PTX builds): the
+  deepen idempotence unit test (`q4_deepen_pool_is_depth_bounded`,
+  kernels); GuideLLM sweeps above; the 6-session probe (0 re-captures,
+  4.5 s); **the ppl gate** — 4x8-chunk arms total nll 14854.25/8160 ->
+  ppl **6.1742 = 1.0236x the same-build llama/cpu 6.0318 (PASS at the
+  1.10 gate, 0 NaN, bisect-env clean)** — honestly +0.28% above the
+  qwen4pp 6.1566 (1.0207x): the A/B against the c4fa056 base on the
+  same arm shows MIXED-SIGN per-arm deltas (off0: base 4061.21 vs this
+  tree 4056.33 — LOWER; pooled higher) and the single-process 32-chunk
+  total equals the 4x8-chunk sum EXACTLY (14854.2479 — deterministic
+  within-tree), so it is a near-tie token-flip class, not a numerics
+  regression (the qwen4 rounds themselves moved 1.0145 -> 1.0213
+  between rounds); **the single-process 32-chunk arm COMPLETED —
+  chunks 32, 0 NaN, VRAM flat at 29.7 GB through chunk 32 — THE
+  CHUNK-21 OOM IS THE SAME ADDITIVE-DEEPEN BUG AND IS GONE** (the
+  qwen4pp round's recorded 4x8-split workaround is no longer needed
+  for correctness); the engine cutile battery **367/367** (incl.
+  test_qwen4_decode_graph_matches_eager — the graph-vs-eager EXACT
+  logits bit-identity with the new block cell); smokes — chat
+  nonstream + stream + 4 CONCURRENT greedy sessions all coherent and
+  byte-identical ("Red, blue, and green.", finish stop), 0 re-captures,
+  0 panics. The c=40 accidental stress run (1883 sessions before the
+  3 GiB budget exhausted through the SECOND, slower retention) is the
+  recorded bound for follow-up (a).
 - **(5) RECORDED FOLLOW-UPS**: (a) the ragged-prefill-m class
   accumulation (pad ragged prefill chunks onto a fixed m ladder, the
   GDN warm-up ladder pattern — the c=40 1883-session exhaustion);
