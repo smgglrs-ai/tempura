@@ -157,20 +157,147 @@ proof fn q2k_2bit_extraction(byte: u8, shift: nat)
 }
 
 // ============================================================================
-// 5. Q3_K 3-bit reconstruction
+// 5. Q3_K 3-bit reconstruction -- RETIRED 2026-12-09g
 // ============================================================================
 
-proof fn q3k_3bit_reconstruction(low2: u8, high_bit: u8)
-    requires
-        low2 <= 3,
-        high_bit <= 1,
+// The old q3k_3bit_reconstruction lemma (low2 | (high_bit << 2)) modeled
+// the PRE-398f2a0 Q3_K decode, which reconstructed 3-bit values from
+// 2-bit qs pairs plus a sequential hmask bit. That reconstruction is DEAD:
+// the 398f2a0 fix replaced it with the ggml plane structure (2-bit code,
+// minus 4 when the shared per-pass hmask bit is clear). It was the one
+// stale proof the wave-1 step-2 audit found -- a bounds-only lemma
+// silently outliving its code. The live value op is proven below.
+
+// The LIVE Q3_K value op (kernels dequantize.rs dequantize_row_q3_k):
+// code in [0, 3], minus 4 when the hmask bit is CLEAR -> value in [-4, 3].
+proof fn q3k_2bit_hmask_value_range(low2: u8, hmask_bit_set: bool)
+    requires low2 <= 3,
     ensures ({
-        let q3: u8 = low2 | (high_bit << 2u8);
-        q3 <= 7u8
+        let qv: int = (low2 as int) - (if hmask_bit_set { 0int } else { 4int });
+        &&& qv >= -4int
+        &&& qv <= 3int
     }),
 {
-    assert(forall |lo: u8, hi: u8| lo <= 3u8 && hi <= 1u8 ==>
-        #[trigger] (lo | (hi << 2u8)) <= 7u8) by (bit_vector);
+}
+
+// ============================================================================
+// 5b. Q2_K / Q3_K dequant element mapping (wave-1 step 2)
+// ============================================================================
+
+// The corrected mappings (kernels dequantize.rs q2_k_elem_map /
+// q3_k_elem_map, the pure helpers the shipping loops call). The load-bearing
+// conjunct is STRUCTURAL == SEQUENTIAL: the ggml C loop consumes y/scales
+// via post-increment counters (sequential linearization
+// ((half*4+pass)*2+sub)*16 + l), while the plane structure assigns each
+// element its position structurally (half*128 + pass*64 + sub*16 + l);
+// they agree for ALL inputs iff the mapping is the ggml plane form. The
+// pre-398f2a0 linear j/4 extraction violates the half-window conjuncts.
+
+proof fn q2k_dequant_element_mapping_matches_ggml(half: nat, pass: nat, sub: nat, l: nat)
+    requires half < 2, pass < 4, sub < 2, l < 16,
+    ensures ({
+        let y_seq = ((half * 4 + pass) * 2 + sub) * 16 + l;
+        let y_struct = half * 128 + pass * 32 + sub * 16 + l;
+        let qs_idx = half * 32 + sub * 16 + l;
+        let shift = pass * 2;
+        let scale_idx = half * 8 + pass * 2 + sub;
+        &&& y_seq == y_struct
+        &&& y_seq < 256
+        &&& qs_idx >= half * 32
+        &&& qs_idx < half * 32 + 32
+        &&& shift < 8
+        &&& scale_idx >= half * 8
+        &&& scale_idx < half * 8 + 8
+    }),
+{
+    assert(half * 128 + pass * 32 + sub * 16 + l
+        == ((half * 4 + pass) * 2 + sub) * 16 + l) by (nonlinear_arith);
+}
+
+proof fn q3k_dequant_element_mapping_matches_ggml(half: nat, pass: nat, sub: nat, l: nat)
+    requires half < 2, pass < 4, sub < 2, l < 16,
+    ensures ({
+        let y_seq = ((half * 4 + pass) * 2 + sub) * 16 + l;
+        let y_struct = half * 128 + pass * 32 + sub * 16 + l;
+        let qs_idx = half * 32 + sub * 16 + l;
+        let shift = pass * 2;
+        let hmask_idx = sub * 16 + l;
+        let hmask_bit = half * 4 + pass;
+        let scale_idx = half * 8 + pass * 2 + sub;
+        &&& y_seq == y_struct
+        &&& y_seq < 256
+        // qs plane reads stay in the half's 32-byte window
+        &&& qs_idx >= half * 32
+        &&& qs_idx < half * 32 + 32
+        &&& shift < 8
+        // hmask bytes are SHARED by both halves (no half offset): the
+        // per-pass bit is half*4+pass, so half 0 owns bits 0-3 and
+        // half 1 bits 4-7 of the same byte -- the indexing the pre-fix
+        // sequential j%8 form got wrong
+        &&& hmask_idx < 32
+        &&& hmask_bit >= half * 4
+        &&& hmask_bit < half * 4 + 4
+        &&& (hmask_bit < 4 <==> half == 0)
+        // scales consume sequentially, 2 per pass, 8 per half
+        &&& scale_idx >= half * 8
+        &&& scale_idx < half * 8 + 8
+    }),
+{
+    assert(half * 128 + pass * 32 + sub * 16 + l
+        == ((half * 4 + pass) * 2 + sub) * 16 + l) by (nonlinear_arith);
+}
+
+// The Q3_K scale unpack (kernels dequantize.rs q3_k_unpack_scales): the aux
+// u32 shuffle turns any three input words into four output words whose every
+// BYTE is <= 0x3F (low nibble through KMASK2 0x0f0f0f0f, high bits through
+// KMASK1 0x03030303 << 4), so every unpacked scale is a valid six-bit value
+// in [0, 63] and the loop's (sc as i32 - 32) stays in [-32, 31].
+//
+// NOTE on the proof shape: the bit_vector tactic proves TAUTOLOGIES ONLY --
+// it ignores the enclosing context (a word-level w <= 0x3f3f3f3f bound does
+// NOT propagate to per-byte bounds in arithmetic: e.g. 0x123456FF is under
+// the word bound with a 0xFF low byte), and it does not unfold let
+// bindings. So each byte bound is proven as a quantified bit-vector
+// tautology over the fully-inlined expression, and the ensures clause's
+// lets (transparent to SMT) are matched by instantiation.
+proof fn q3k_aux_shuffle_byte_range(a0: u32, a1: u32, tmp: u32)
+    ensures ({
+        let k1: u32 = 0x0303_0303;
+        let k2: u32 = 0x0f0f_0f0f;
+        let w0 = (a0 & k2) | ((tmp & k1) << 4u32);
+        let w1 = (a1 & k2) | (((tmp >> 2u32) & k1) << 4u32);
+        let w2 = ((a0 >> 4u32) & k2) | (((tmp >> 4u32) & k1) << 4u32);
+        let w3 = ((a1 >> 4u32) & k2) | (((tmp >> 6u32) & k1) << 4u32);
+        &&& (w0 & 0xFFu32) <= 0x3F
+        &&& ((w0 >> 8u32) & 0xFFu32) <= 0x3F
+        &&& ((w0 >> 16u32) & 0xFFu32) <= 0x3F
+        &&& ((w0 >> 24u32) & 0xFFu32) <= 0x3F
+        &&& (w1 & 0xFFu32) <= 0x3F
+        &&& ((w1 >> 8u32) & 0xFFu32) <= 0x3F
+        &&& ((w1 >> 16u32) & 0xFFu32) <= 0x3F
+        &&& ((w1 >> 24u32) & 0xFFu32) <= 0x3F
+        &&& (w2 & 0xFFu32) <= 0x3F
+        &&& ((w2 >> 8u32) & 0xFFu32) <= 0x3F
+        &&& ((w2 >> 16u32) & 0xFFu32) <= 0x3F
+        &&& ((w2 >> 24u32) & 0xFFu32) <= 0x3F
+        &&& (w3 & 0xFFu32) <= 0x3F
+        &&& ((w3 >> 8u32) & 0xFFu32) <= 0x3F
+        &&& ((w3 >> 16u32) & 0xFFu32) <= 0x3F
+        &&& ((w3 >> 24u32) & 0xFFu32) <= 0x3F
+    }),
+{
+    assert(forall |a: u32, b: u32|
+        (((a & 0x0f0f0f0fu32) | ((b & 0x03030303u32) << 4u32)) & 0xFFu32) <= 0x3Fu32
+    ) by (bit_vector);
+    assert(forall |a: u32, b: u32|
+        ((((a & 0x0f0f0f0fu32) | ((b & 0x03030303u32) << 4u32)) >> 8u32) & 0xFFu32) <= 0x3Fu32
+    ) by (bit_vector);
+    assert(forall |a: u32, b: u32|
+        ((((a & 0x0f0f0f0fu32) | ((b & 0x03030303u32) << 4u32)) >> 16u32) & 0xFFu32) <= 0x3Fu32
+    ) by (bit_vector);
+    assert(forall |a: u32, b: u32|
+        ((((a & 0x0f0f0f0fu32) | ((b & 0x03030303u32) << 4u32)) >> 24u32) & 0xFFu32) <= 0x3Fu32
+    ) by (bit_vector);
 }
 
 // ============================================================================

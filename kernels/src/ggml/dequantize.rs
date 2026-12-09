@@ -105,6 +105,22 @@ pub fn dequantize_row_q1_0(data: &[u8], output: &mut [f32], num_elements: usize)
 
 // -- K-quants (QK_K = 256) --------------------------------------------------
 
+/// Pure element mapping of the ggml Q2_K dequant loop
+/// (ggml-quants.c dequantize_row_q2_K): block element (half, pass, sub, l)
+/// writes output slot `y`, reads qs byte `qs` shifted by `shift` bit-pairs,
+/// under scale byte `scale`. Extracted so Kani/Verus pin the PLANE
+/// STRUCTURE itself — the pre-398f2a0 linear j/4 extraction was a silent
+/// per-element permutation that no bounds-only proof can catch.
+#[inline(always)]
+fn q2_k_elem_map(half: usize, pass: usize, sub: usize, l: usize) -> (usize, usize, u32, usize) {
+    (
+        ((half * 4 + pass) * 2 + sub) * 16 + l, // y
+        half * 32 + sub * 16 + l,               // qs byte
+        (pass * 2) as u32,                      // bit-pair shift within the byte
+        half * 8 + pass * 2 + sub,              // scale byte
+    )
+}
+
 pub fn dequantize_row_q2_k(blocks: &[BlockQ2K], output: &mut [f32]) {
     const QK: usize = 256;
     assert_eq!(output.len(), blocks.len() * QK);
@@ -117,32 +133,66 @@ pub fn dequantize_row_q2_k(blocks: &[BlockQ2K], output: &mut [f32]) {
         // consumed 2 per pass (8 per half). The OLD sequential j/4 extraction
         // was a silent per-element permutation (found by the ggml-dot
         // crossval, 2026-12-09e).
-        let mut yi = 0usize;
-        let mut is = 0usize;
         for half in 0..2 {
-            let q = &blk.qs[half * 32..half * 32 + 32];
-            let mut shift = 0u32;
-            for _j in 0..4 {
-                let sc = blk.scales[is];
-                is += 1;
-                let dl = d * (sc & 0xF) as f32;
-                let ml = min * (sc >> 4) as f32;
-                for l in 0..16 {
-                    y[yi] = dl * ((q[l] >> shift) & 3) as f32 - ml;
-                    yi += 1;
+            for pass in 0..4 {
+                for sub in 0..2 {
+                    let sc = blk.scales[q2_k_elem_map(half, pass, sub, 0).3];
+                    let dl = d * (sc & 0xF) as f32;
+                    let ml = min * (sc >> 4) as f32;
+                    for l in 0..16 {
+                        let (yi, qs_idx, shift, _) = q2_k_elem_map(half, pass, sub, l);
+                        y[yi] = dl * ((blk.qs[qs_idx] >> shift) & 3) as f32 - ml;
+                    }
                 }
-                let sc = blk.scales[is];
-                is += 1;
-                let dl = d * (sc & 0xF) as f32;
-                let ml = min * (sc >> 4) as f32;
-                for l in 0..16 {
-                    y[yi] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
-                    yi += 1;
-                }
-                shift += 2;
             }
         }
     }
+}
+
+/// Pure element mapping of the ggml Q3_K dequant loop
+/// (ggml-quants.c dequantize_row_q3_K): element (half, pass, sub, l) writes
+/// output slot `y`, reads qs byte `qs` shifted by `shift` bit-pairs, reads
+/// hmask byte `hmask_byte` at bit `hmask_bit`, under unpacked scale slot
+/// `scale`. The hmask bytes are SHARED by both halves (bit = half*4+pass);
+/// qs/y/shift/scale follow the same plane structure as Q2_K. Extracted so
+/// Kani/Verus pin the mapping + hmask indexing the pre-398f2a0 code got
+/// wrong (sequential j%8 bits).
+#[inline(always)]
+fn q3_k_elem_map(
+    half: usize,
+    pass: usize,
+    sub: usize,
+    l: usize,
+) -> (usize, usize, u32, usize, usize, usize) {
+    (
+        ((half * 4 + pass) * 2 + sub) * 16 + l, // y
+        half * 32 + sub * 16 + l,               // qs byte
+        (pass * 2) as u32,                      // bit-pair shift
+        sub * 16 + l,                           // hmask byte (no half offset)
+        half * 4 + pass,                        // hmask bit within the byte
+        half * 8 + pass * 2 + sub,              // scale slot (of the 16 unpacked)
+    )
+}
+
+/// The ggml Q3_K scale unpack (ggml-quants.c dequantize_row_q3_K): 16
+/// six-bit scales packed into 12 bytes via the aux u32 shuffle, then read
+/// back as i8 on [-32, 31] after the -32 offset. Replaces the INVENTED
+/// nibble/correction unpack that lived here before the 398f2a0 fix; pure
+/// so Kani/Verus pin the exact bit shuffle.
+#[inline(always)]
+fn q3_k_unpack_scales(scales: &[u8; 12]) -> [i8; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    let mut aux = [0u32; 4];
+    aux[0] = u32::from_le_bytes(scales[0..4].try_into().unwrap());
+    aux[1] = u32::from_le_bytes(scales[4..8].try_into().unwrap());
+    aux[2] = u32::from_le_bytes(scales[8..12].try_into().unwrap());
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+    aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    bytemuck_aux_to_scales(&aux)
 }
 
 pub fn dequantize_row_q3_k(blocks: &[BlockQ3K], output: &mut [f32]) {
@@ -155,47 +205,26 @@ pub fn dequantize_row_q3_k(blocks: &[BlockQ3K], output: &mut [f32]) {
     // the first, 4-7 for the second). The old sequential j/4 extraction +
     // invented nibble/correction scale unpack was a silent permutation
     // (found by the ggml-dot crossval, 2026-12-09e).
-    const KMASK1: u32 = 0x0303_0303;
-    const KMASK2: u32 = 0x0f0f_0f0f;
     for (i, blk) in blocks.iter().enumerate() {
         let d = f16_to_f32(blk.d);
         let y = &mut output[i * QK..][..QK];
 
-        let mut aux = [0u32; 4];
-        aux[0] = u32::from_le_bytes(blk.scales[0..4].try_into().unwrap());
-        aux[1] = u32::from_le_bytes(blk.scales[4..8].try_into().unwrap());
-        aux[2] = u32::from_le_bytes(blk.scales[8..12].try_into().unwrap());
-        let tmp = aux[2];
-        aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
-        aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
-        aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
-        aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
-        let scales: [i8; 16] = bytemuck_aux_to_scales(&aux);
+        let scales: [i8; 16] = q3_k_unpack_scales(&blk.scales);
 
-        let mut yi = 0usize;
-        let mut is = 0usize;
-        let mut m = 1u8;
         for half in 0..2 {
-            let q = &blk.qs[half * 32..half * 32 + 32];
-            let mut shift = 0u32;
-            for _j in 0..4 {
-                let dl = d * (scales[is] as i32 - 32) as f32;
-                is += 1;
-                for l in 0..16 {
-                    let qv = ((q[l] >> shift) & 3) as i32 - if blk.hmask[l] & m != 0 { 0 } else { 4 };
-                    y[yi] = dl * qv as f32;
-                    yi += 1;
+            for pass in 0..4 {
+                for sub in 0..2 {
+                    let sc = scales[q3_k_elem_map(half, pass, sub, 0).5] as i32;
+                    let dl = d * (sc - 32) as f32;
+                    for l in 0..16 {
+                        let (yi, qs_idx, shift, hm_idx, hm_bit, _) =
+                            q3_k_elem_map(half, pass, sub, l);
+                        let qv = (blk.qs[qs_idx] >> shift) & 3;
+                        let qv = qv as i32
+                            - if blk.hmask[hm_idx] & (1u8 << hm_bit) != 0 { 0 } else { 4 };
+                        y[yi] = dl * qv as f32;
+                    }
                 }
-                let dl = d * (scales[is] as i32 - 32) as f32;
-                is += 1;
-                for l in 0..16 {
-                    let qv =
-                        ((q[l + 16] >> shift) & 3) as i32 - if blk.hmask[l + 16] & m != 0 { 0 } else { 4 };
-                    y[yi] = dl * qv as f32;
-                    yi += 1;
-                }
-                shift += 2;
-                m <<= 1;
             }
         }
     }
@@ -961,6 +990,14 @@ fn cast_blocks_aligned<T: Copy>(data: &[u8], num_elements: usize, block_elems: u
     let nb = num_elements / block_elems;
     assert_eq!(num_elements % block_elems, 0);
     assert!(data.len() >= nb * type_size);
+    // SAFETY: every Block* type is #[repr(C)] with no padding (blocks.rs
+    // assert_block_size! pins size_of::<Block>() == BLOCK_*_SIZE at compile
+    // time, so a padding hole would fail the build), the assert above proves
+    // nb * size_of::<T>() bytes are in bounds, and callers pass GGUF tensor
+    // data or heap row buffers whose base pointers are at least
+    // align_of::<T>()-aligned (GGUF tensors are >= 32-byte aligned; Vec/mmap
+    // buffers are malloc/page-aligned). Every byte inside a block is covered
+    // by the dequant loops' fixed-size field reads.
     unsafe { std::slice::from_raw_parts(data.as_ptr() as *const T, nb) }
 }
 
@@ -1079,6 +1116,85 @@ pub fn dequantize_to_f32(dtype: super::GgmlType, bytes: &[u8], n_elements: usize
         other => panic!("dequantize_to_f32: unsupported dtype {:?}", other),
     }
     out
+}
+
+// ----------------------------------------------------------------------------
+// Displacement admission (wave-1 step 2): the dequant equivalence class
+//
+// The scalar dequantize_row_* set above is the ONLY dequant implementation
+// on any shipping path -- the engine loaders, the model forward, the GPU
+// upload bridges and the typed registries all call these fns, and ggml
+// itself ships dequantize as a single scalar function per format (no
+// dispatched SIMD dequant exists in libggml, unlike the quantize/vec_dot
+// sides). Deterministic pure-f32 op order on both sides of the C vectors =>
+// a SINGLE bit-exact class: a one-class row, no counterexample pinning
+// needed (there is no second arm to diverge).
+
+/// Reference-side marker: ggml's own scalar dequantize_row_* kernels
+/// (ggml-quants.c), executed by tests-ggml/gen_test_vectors.c to produce the
+/// C reference vectors. Not a Rust implementor -- the crossval vectors carry
+/// its outputs.
+pub struct GgmlRefDequant;
+
+/// The scalar dequantize_row_* set behind [`dequantize_row`] /
+/// [`dequantize_to_f32`], restricted to the formats with bit-exact C-vector
+/// crossval evidence. Dispatching any other format through this type is
+/// outside the admitted claim and panics (fail-closed).
+pub struct ScalarDequantRegistry;
+
+impl ScalarDequantRegistry {
+    /// Formats with bit-exact C-vector crossval evidence (the
+    /// `ggml_crossval_*_dequantize` tests above, fail-closed on any
+    /// differing bit). IQ4_XS/IQ4_NL measured 256/256 bit-exact too
+    /// (2026-12-09g) -- the pre-existing 1e-4/1e-5 tolerance gates were
+    /// measuring zero and are now bit-exact gates.
+    pub const COVERED: [super::GgmlType; 8] = [
+        super::GgmlType::Q4_0,
+        super::GgmlType::Q4K,
+        super::GgmlType::Q6K,
+        super::GgmlType::Q5K,
+        super::GgmlType::Q2K,
+        super::GgmlType::Q3K,
+        super::GgmlType::IQ4XS,
+        super::GgmlType::IQ4NL,
+    ];
+
+    pub fn dequantize_row(
+        &self,
+        data: &[u8],
+        output: &mut [f32],
+        ggml_type: super::GgmlType,
+        num_elements: usize,
+    ) {
+        assert!(
+            Self::COVERED.contains(&ggml_type),
+            "ScalarDequantRegistry: {ggml_type:?} has no bit-exact crossval evidence \
+             (covered: Q4_0/Q4_K/Q6_K/Q5_K/Q2_K/Q3_K/IQ4XS/IQ4NL)"
+        );
+        dequantize_row(data, output, ggml_type, num_elements)
+    }
+}
+
+impl crate::VerifiedEquivalent<GgmlRefDequant> for ScalarDequantRegistry {
+    /// Bit-exact (measured 0 differing bits on every C-vector for every
+    /// COVERED format -- scalar-only deterministic op order on both sides;
+    /// the phase-0 Q2_K/Q3_K fixes were gated in at 256/256). The 0.0 bound
+    /// cites that external crossval evidence, NOT a numerical tolerance
+    /// (the ScalarVecDotRegistry/ScalarQuantizeRegistry pattern). Scoped to
+    /// COVERED; the un-listed formats (ternary, micro-FP, grid-indexed IQ*)
+    /// have no dequant C-vectors and are outside this claim.
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "crossval:ggml_crossval_q4_0_dequantize + crossval:ggml_crossval_q4k_dequantize + \
+         crossval:ggml_crossval_q6k_dequantize + crossval:ggml_crossval_q5k_dequantize + \
+         crossval:ggml_crossval_q2k_dequantize + crossval:ggml_crossval_q3k_dequantize + \
+         crossval:ggml_crossval_iq4xs_dequantize + crossval:ggml_crossval_iq4nl_dequantize"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
 }
 
 #[cfg(test)]
@@ -1211,15 +1327,16 @@ mod tests {
         let mut our_deq = vec![0.0f32; k];
         dequantize_row(&q4_data, &mut our_deq, super::super::GgmlType::Q4_0, k);
 
-        let mut max_diff = 0.0f32;
+        let mut exact = 0usize;
         for i in 0..k {
-            let diff = (our_deq[i] - ggml_deq[i]).abs();
-            max_diff = max_diff.max(diff);
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
         }
-        eprintln!("Q4_0 dequant cross-val: max_abs_diff={max_diff:.6e} across {k} elements");
-        assert!(
-            max_diff < 1e-5,
-            "Q4_0 dequant mismatch: max_diff={max_diff}"
+        eprintln!("Q4_0 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q4_0 must be bit-exact vs ggml dequantize_row_q4_0"
         );
     }
 
@@ -1231,15 +1348,16 @@ mod tests {
         let mut our_deq = vec![0.0f32; k];
         dequantize_row(&q4k_data, &mut our_deq, super::super::GgmlType::Q4K, k);
 
-        let mut max_diff = 0.0f32;
+        let mut exact = 0usize;
         for i in 0..k {
-            let diff = (our_deq[i] - ggml_deq[i]).abs();
-            max_diff = max_diff.max(diff);
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
         }
-        eprintln!("Q4_K dequant cross-val: max_abs_diff={max_diff:.6e} across {k} elements");
-        assert!(
-            max_diff < 1e-5,
-            "Q4_K dequant mismatch: max_diff={max_diff}"
+        eprintln!("Q4_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q4_K must be bit-exact vs ggml dequantize_row_q4_K"
         );
     }
 
@@ -1251,15 +1369,16 @@ mod tests {
         let mut our_deq = vec![0.0f32; k];
         dequantize_row(&q6k_data, &mut our_deq, super::super::GgmlType::Q6K, k);
 
-        let mut max_diff = 0.0f32;
+        let mut exact = 0usize;
         for i in 0..k {
-            let diff = (our_deq[i] - ggml_deq[i]).abs();
-            max_diff = max_diff.max(diff);
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
         }
-        eprintln!("Q6_K dequant cross-val: max_abs_diff={max_diff:.6e} across {k} elements");
-        assert!(
-            max_diff < 1e-5,
-            "Q6_K dequant mismatch: max_diff={max_diff}"
+        eprintln!("Q6_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q6_K must be bit-exact vs ggml dequantize_row_q6_K"
         );
     }
 
@@ -1367,15 +1486,17 @@ mod tests {
         let mut our_deq = vec![0.0f32; k];
         dequantize_row(&iq4nl_data, &mut our_deq, super::super::GgmlType::IQ4NL, k);
 
-        let mut max_diff = 0.0f32;
+        let mut exact = 0usize;
         for i in 0..k {
-            let diff = (our_deq[i] - ggml_deq[i]).abs();
-            max_diff = max_diff.max(diff);
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
         }
-        eprintln!("IQ4_NL dequant cross-val: max_abs_diff={max_diff:.6e} across {k} elements");
-        assert!(
-            max_diff < 1e-4,
-            "IQ4_NL dequant mismatch: max_diff={max_diff}"
+        eprintln!("IQ4_NL dequant cross-val: {exact}/{k} bit-exact");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_iq4_nl must be bit-exact vs ggml dequantize_row_iq4_nl \
+             (measured 256/256, 2026-12-09g -- the old 1e-4 tolerance gate was measuring zero)"
         );
     }
 
@@ -1387,15 +1508,17 @@ mod tests {
         let mut our_deq = vec![0.0f32; k];
         dequantize_row(&iq4xs_data, &mut our_deq, super::super::GgmlType::IQ4XS, k);
 
-        let mut max_diff = 0.0f32;
+        let mut exact = 0usize;
         for i in 0..k {
-            let diff = (our_deq[i] - ggml_deq[i]).abs();
-            max_diff = max_diff.max(diff);
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
         }
-        eprintln!("IQ4_XS dequant cross-val: max_abs_diff={max_diff:.6e} across {k} elements");
-        assert!(
-            max_diff < 1e-4,
-            "IQ4_XS dequant mismatch: max_diff={max_diff}"
+        eprintln!("IQ4_XS dequant cross-val: {exact}/{k} bit-exact");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_iq4_xs must be bit-exact vs ggml dequantize_row_iq4_xs \
+             (measured 256/256, 2026-12-09g -- the old 1e-4 tolerance gate was measuring zero)"
         );
     }
 
@@ -1409,21 +1532,18 @@ mod tests {
         let mut our_deq = vec![0.0f32; k];
         dequantize_row(&q5k_data, &mut our_deq, super::super::GgmlType::Q5K, k);
 
-        let mut max_diff = 0.0f32;
         let mut exact = 0usize;
         for i in 0..k {
-            let diff = (our_deq[i] - ggml_deq[i]).abs();
             if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
                 exact += 1;
             }
-            max_diff = max_diff.max(diff);
         }
         eprintln!(
-            "Q5_K dequant cross-val: max_abs_diff={max_diff:.6e}, {exact}/{k} bit-exact"
+            "Q5_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)"
         );
-        assert!(
-            max_diff < 1e-5,
-            "Q5_K dequant mismatch: max_diff={max_diff}"
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q5_K must be bit-exact vs ggml dequantize_row_q5_K"
         );
     }
 
@@ -1437,21 +1557,19 @@ mod tests {
         let mut our_deq = vec![0.0f32; k];
         dequantize_row(&q2k_data, &mut our_deq, super::super::GgmlType::Q2K, k);
 
-        let mut max_diff = 0.0f32;
         let mut exact = 0usize;
         for i in 0..k {
-            let diff = (our_deq[i] - ggml_deq[i]).abs();
             if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
                 exact += 1;
             }
-            max_diff = max_diff.max(diff);
         }
         eprintln!(
-            "Q2_K dequant cross-val: max_abs_diff={max_diff:.6e}, {exact}/{k} bit-exact"
+            "Q2_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)"
         );
-        assert!(
-            max_diff < 1e-5,
-            "Q2_K dequant mismatch: max_diff={max_diff}"
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q2_K must be bit-exact vs ggml dequantize_row_q2_K \
+             (the 398f2a0 plane-structure fix)"
         );
     }
 
@@ -1465,21 +1583,19 @@ mod tests {
         let mut our_deq = vec![0.0f32; k];
         dequantize_row(&q3k_data, &mut our_deq, super::super::GgmlType::Q3K, k);
 
-        let mut max_diff = 0.0f32;
         let mut exact = 0usize;
         for i in 0..k {
-            let diff = (our_deq[i] - ggml_deq[i]).abs();
             if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
                 exact += 1;
             }
-            max_diff = max_diff.max(diff);
         }
         eprintln!(
-            "Q3_K dequant cross-val: max_abs_diff={max_diff:.6e}, {exact}/{k} bit-exact"
+            "Q3_K dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)"
         );
-        assert!(
-            max_diff < 1e-5,
-            "Q3_K dequant mismatch: max_diff={max_diff}"
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q3_K must be bit-exact vs ggml dequantize_row_q3_K \
+             (the 398f2a0 aux-shuffle + hmask fix)"
         );
     }
 
@@ -1635,6 +1751,192 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod prop_tests {
+    use super::super::helpers::f16_to_f32;
+    use super::super::iq_tables::KVALUES_IQ4NL;
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Any finite f16 bit pattern (magnitude < 0x7C00), random sign. The
+    /// dequant scales are decoded by f16_to_f32, so generating the raw bits
+    /// makes d16 exact and the value-range bound checkable in f64.
+    fn finite_f16_bits() -> impl Strategy<Value = u16> {
+        (0u16..0x7C00, any::<bool>()).prop_map(|(m, neg)| if neg { m | 0x8000 } else { m })
+    }
+
+    proptest! {
+        /// Q4_0: codes in [-8, 7] -> |y| <= |d16| * 8 (one f32 multiply).
+        #[test]
+        fn prop_q4_0_dequant_value_range(d_bits in finite_f16_bits(), qs in proptest::collection::vec(any::<u8>(), 16usize)) {
+            let mut blk = BlockQ4_0 { d: d_bits, qs: [0; 16] };
+            blk.qs.copy_from_slice(&qs);
+            let d16 = f16_to_f32(blk.d);
+            let mut out = [0.0f32; 32];
+            dequantize_row_q4_0(&[blk], &mut out);
+            let bound = (d16 as f64).abs() * 8.0 * (1.0 + 1e-6) + 1e-30;
+            for y in out {
+                prop_assert!((y as f64).abs() <= bound, "q4_0: y={y} d16={d16}");
+            }
+        }
+
+        /// Q4_K: sc/m in [0, 63], codes in [0, 15] ->
+        /// |y| <= |d16|*63*15 + |dmin16|*63 (f16 exact scales, two products
+        /// per element).
+        #[test]
+        fn prop_q4_k_dequant_value_range(
+            d_bits in finite_f16_bits(),
+            dmin_bits in finite_f16_bits(),
+            scales in proptest::collection::vec(any::<u8>(), 12usize),
+            qs in proptest::collection::vec(any::<u8>(), 128usize),
+        ) {
+            let mut blk = BlockQ4K { d: d_bits, dmin: dmin_bits, scales: [0; 12], qs: [0; 128] };
+            blk.scales.copy_from_slice(&scales);
+            blk.qs.copy_from_slice(&qs);
+            let d16 = f16_to_f32(blk.d);
+            let dm16 = f16_to_f32(blk.dmin);
+            let mut out = [0.0f32; 256];
+            dequantize_row_q4_k(&[blk], &mut out);
+            let bound = ((d16 as f64).abs() * 63.0 * 15.0 + (dm16 as f64).abs() * 63.0)
+                * (1.0 + 1e-6) + 1e-30;
+            for y in out {
+                prop_assert!((y as f64).abs() <= bound, "q4_k: y={y} d16={d16} dmin16={dm16}");
+            }
+        }
+
+        /// Q5_K: codes in [0, 31] (5th bit via qh), sc/m in [0, 63] ->
+        /// |y| <= |d16|*63*31 + |dmin16|*63.
+        #[test]
+        fn prop_q5_k_dequant_value_range(
+            d_bits in finite_f16_bits(),
+            dmin_bits in finite_f16_bits(),
+            scales in proptest::collection::vec(any::<u8>(), 12usize),
+            qh in proptest::collection::vec(any::<u8>(), 32usize),
+            qs in proptest::collection::vec(any::<u8>(), 128usize),
+        ) {
+            let mut blk = BlockQ5K {
+                d: d_bits, dmin: dmin_bits, scales: [0; 12], qh: [0; 32], qs: [0; 128],
+            };
+            blk.scales.copy_from_slice(&scales);
+            blk.qh.copy_from_slice(&qh);
+            blk.qs.copy_from_slice(&qs);
+            let d16 = f16_to_f32(blk.d);
+            let dm16 = f16_to_f32(blk.dmin);
+            let mut out = [0.0f32; 256];
+            dequantize_row_q5_k(&[blk], &mut out);
+            let bound = ((d16 as f64).abs() * 63.0 * 31.0 + (dm16 as f64).abs() * 63.0)
+                * (1.0 + 1e-6) + 1e-30;
+            for y in out {
+                prop_assert!((y as f64).abs() <= bound, "q5_k: y={y} d16={d16} dmin16={dm16}");
+            }
+        }
+
+        /// Q6_K: raw i8 scales in [-128, 127], codes in [-32, 31] ->
+        /// |y| <= |d16|*128*32.
+        #[test]
+        fn prop_q6_k_dequant_value_range(
+            d_bits in finite_f16_bits(),
+            scales in proptest::collection::vec(any::<i8>(), 16usize),
+            ql in proptest::collection::vec(any::<u8>(), 128usize),
+            qh in proptest::collection::vec(any::<u8>(), 64usize),
+        ) {
+            let mut blk = BlockQ6K { ql: [0; 128], qh: [0; 64], scales: [0; 16], d: d_bits };
+            blk.ql.copy_from_slice(&ql);
+            blk.qh.copy_from_slice(&qh);
+            blk.scales.copy_from_slice(&scales);
+            let d16 = f16_to_f32(blk.d);
+            let mut out = [0.0f32; 256];
+            dequantize_row_q6_k(&[blk], &mut out);
+            let bound = (d16 as f64).abs() * 128.0 * 32.0 * (1.0 + 1e-6) + 1e-30;
+            for y in out {
+                prop_assert!((y as f64).abs() <= bound, "q6_k: y={y} d16={d16}");
+            }
+        }
+
+        /// Q2_K: scale/min nibbles in [0, 15], codes in [0, 3] ->
+        /// |y| <= |d16|*15*3 + |dmin16|*15.
+        #[test]
+        fn prop_q2_k_dequant_value_range(
+            d_bits in finite_f16_bits(),
+            dmin_bits in finite_f16_bits(),
+            scales in proptest::collection::vec(any::<u8>(), 16usize),
+            qs in proptest::collection::vec(any::<u8>(), 64usize),
+        ) {
+            let mut blk = BlockQ2K { scales: [0; 16], qs: [0; 64], d: d_bits, dmin: dmin_bits };
+            blk.scales.copy_from_slice(&scales);
+            blk.qs.copy_from_slice(&qs);
+            let d16 = f16_to_f32(blk.d);
+            let dm16 = f16_to_f32(blk.dmin);
+            let mut out = [0.0f32; 256];
+            dequantize_row_q2_k(&[blk], &mut out);
+            let bound = ((d16 as f64).abs() * 15.0 * 3.0 + (dm16 as f64).abs() * 15.0)
+                * (1.0 + 1e-6) + 1e-30;
+            for y in out {
+                prop_assert!((y as f64).abs() <= bound, "q2_k: y={y} d16={d16} dmin16={dm16}");
+            }
+        }
+
+        /// Q3_K: unpacked six-bit scales in [0, 63] -> dl in [-32d16, 31d16],
+        /// codes in [-4, 3] (hmask) -> |y| <= |d16|*32*4.
+        #[test]
+        fn prop_q3_k_dequant_value_range(
+            d_bits in finite_f16_bits(),
+            hmask in proptest::collection::vec(any::<u8>(), 32usize),
+            qs in proptest::collection::vec(any::<u8>(), 64usize),
+            scales in proptest::collection::vec(any::<u8>(), 12usize),
+        ) {
+            let mut blk = BlockQ3K { hmask: [0; 32], qs: [0; 64], scales: [0; 12], d: d_bits };
+            blk.hmask.copy_from_slice(&hmask);
+            blk.qs.copy_from_slice(&qs);
+            blk.scales.copy_from_slice(&scales);
+            let d16 = f16_to_f32(blk.d);
+            let mut out = [0.0f32; 256];
+            dequantize_row_q3_k(&[blk], &mut out);
+            let bound = (d16 as f64).abs() * 32.0 * 4.0 * (1.0 + 1e-6) + 1e-30;
+            for y in out {
+                prop_assert!((y as f64).abs() <= bound, "q3_k: y={y} d16={d16}");
+            }
+        }
+
+        /// IQ4_NL: non-linear kvalues decode -> |y| <= |d16| * max|KVALUES|.
+        #[test]
+        fn prop_iq4_nl_dequant_value_range(d_bits in finite_f16_bits(), qs in proptest::collection::vec(any::<u8>(), 16usize)) {
+            let mut blk = BlockIQ4NL { d: d_bits, qs: [0; 16] };
+            blk.qs.copy_from_slice(&qs);
+            let d16 = f16_to_f32(blk.d);
+            let kmax = KVALUES_IQ4NL.iter().map(|&v| v as i32).map(|v| v.abs()).max().unwrap() as f64;
+            let mut out = [0.0f32; 32];
+            dequantize_row_iq4_nl(&[blk], &mut out);
+            let bound = (d16 as f64).abs() * kmax * (1.0 + 1e-6) + 1e-30;
+            for y in out {
+                prop_assert!((y as f64).abs() <= bound, "iq4nl: y={y} d16={d16}");
+            }
+        }
+
+        /// IQ4_XS: 6-bit sub-block scales in [0, 63] -> dl in [-32d16, 31d16],
+        /// non-linear codes -> |y| <= |d16|*32*max|KVALUES|.
+        #[test]
+        fn prop_iq4_xs_dequant_value_range(
+            d_bits in finite_f16_bits(),
+            scales_h in any::<u16>(),
+            scales_l in proptest::collection::vec(any::<u8>(), 4usize),
+            qs in proptest::collection::vec(any::<u8>(), 128usize),
+        ) {
+            let mut blk = BlockIQ4XS { d: d_bits, scales_h, scales_l: [0; 4], qs: [0; 128] };
+            blk.scales_l.copy_from_slice(&scales_l);
+            blk.qs.copy_from_slice(&qs);
+            let d16 = f16_to_f32(blk.d);
+            let kmax = KVALUES_IQ4NL.iter().map(|&v| v as i32).map(|v| v.abs()).max().unwrap() as f64;
+            let mut out = [0.0f32; 256];
+            dequantize_row_iq4_xs(&[blk], &mut out);
+            let bound = (d16 as f64).abs() * 32.0 * kmax * (1.0 + 1e-6) + 1e-30;
+            for y in out {
+                prop_assert!((y as f64).abs() <= bound, "iq4xs: y={y} d16={d16}");
+            }
+        }
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -1748,6 +2050,65 @@ mod kani_proofs {
         let (s, m) = get_scale_min_k4(j, &scales);
         assert!(s <= 63);
         assert!(m <= 63);
+    }
+
+    // -- Q2_K/Q3_K element-mapping pins (wave-1 step 2) ---------------------
+    // The 398f2a0 fixes were ELEMENT-MAPPING bugs (silent per-element
+    // permutations) that every bounds-only proof survives; these harnesses
+    // pin the extracted mapping helpers the shipping loops now call --
+    // q2_k_elem_map / q3_k_elem_map -- so a regression to the old linear
+    // extraction changes the helper and these together with it.
+
+    #[kani::proof]
+    fn dequant_q2k_elem_map_in_bounds() {
+        let half: usize = kani::any();
+        let pass: usize = kani::any();
+        let sub: usize = kani::any();
+        let l: usize = kani::any();
+        kani::assume(half < 2);
+        kani::assume(pass < 4);
+        kani::assume(sub < 2);
+        kani::assume(l < 16);
+        let (y, qs_idx, shift, scale_idx) = q2_k_elem_map(half, pass, sub, l);
+        assert!(y < 256);
+        assert!(qs_idx < 64);
+        assert!(shift < 8);
+        assert!(scale_idx < 16);
+    }
+
+    #[kani::proof]
+    fn dequant_q3k_elem_map_in_bounds() {
+        let half: usize = kani::any();
+        let pass: usize = kani::any();
+        let sub: usize = kani::any();
+        let l: usize = kani::any();
+        kani::assume(half < 2);
+        kani::assume(pass < 4);
+        kani::assume(sub < 2);
+        kani::assume(l < 16);
+        let (y, qs_idx, shift, hmask_idx, hmask_bit, scale_idx) = q3_k_elem_map(half, pass, sub, l);
+        assert!(y < 256);
+        assert!(qs_idx < 64);
+        assert!(shift < 8);
+        assert!(hmask_idx < 32);
+        assert!(hmask_bit < 8);
+        assert!(scale_idx < 16);
+    }
+
+    /// The aux u32 shuffle unpack: every one of the 16 scales lands in
+    /// [0, 63] for ANY 12 scale bytes, so the loop's (sc as i32 - 32) is
+    /// always in [-32, 31]. The VALUES the shuffle produces (vs the
+    /// invented pre-398f2a0 unpack) are pinned by the C-vector bit-exact
+    /// gate, not here.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn dequant_q3k_scale_unpack_in_range() {
+        let scales: [u8; 12] = kani::any();
+        let out: [i8; 16] = q3_k_unpack_scales(&scales);
+        for v in out {
+            let vi = v as i32;
+            assert!(vi >= 0 && vi <= 63);
+        }
     }
 
     #[kani::proof]

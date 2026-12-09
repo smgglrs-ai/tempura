@@ -353,6 +353,51 @@ impl DualPipelineRunner {
             },
         }
     }
+
+    /// Compare two dequantize implementations at the (format, n) level.
+    ///
+    /// Both implementations are raw-byte closures in the `dequantize_row`
+    /// convention -- `f(weight_bytes: &[u8], out: &mut [f32], n: usize)` --
+    /// so the type-erased dispatcher (`ggml::dequantize::dequantize_row`),
+    /// the alloc wrapper (`dequantize_to_f32`), the fail-closed
+    /// `ScalarDequantRegistry`, and a future idiomatic twin all plug in as
+    /// either side with the same shape. Per (format, n), a seeded random
+    /// quantized weight row runs through both impls and the f32 outputs are
+    /// graded ELEMENTwise by bits:
+    ///   - `rel_tol = 0.0` demands bit-identity -- the dequant class is a
+    ///     single bit-exact scalar arm (no SIMD dequant exists on any
+    ///     shipping path, tempura or ggml), so the meaningful gate is
+    ///     exact -- rel_tol=0 stays meaningful as the arm a wave-1 twin
+    ///     plugs into;
+    ///   - `rel_tol > 0` is the maximum permissible fraction of differing
+    ///     elements; the graded `max_abs_diff` IS that fraction.
+    pub fn compare_dequant(
+        &self,
+        name: &str,
+        format: DequantFormat,
+        ref_d: &dyn Fn(&[u8], &mut [f32], usize),
+        opt_d: &dyn Fn(&[u8], &mut [f32], usize),
+        ns: &[usize],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for &n in ns {
+            results.push(compare_dequant_single(
+                format, ref_d, opt_d, n, rel_tol,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
 }
 
 /// Quantized vec_dot format identifier for `compare_vec_dot`: the
@@ -418,6 +463,55 @@ impl QuantizeFormat {
             QuantizeFormat::Q8_0 => GgmlType::Q8_0,
             QuantizeFormat::Q8_1 => GgmlType::Q8_1,
             QuantizeFormat::Q8K => GgmlType::Q8K,
+        }
+    }
+}
+
+/// Quantized weight format for `compare_dequant`: which row dequantizer the
+/// (bytes, out, n) triple runs through. The set mirrors
+/// `ScalarDequantRegistry::COVERED` -- the formats with bit-exact C-vector
+/// crossval evidence (kernels/src/ggml/dequantize.rs, wave-1 step 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DequantFormat {
+    /// Q4_0 weights (QK = 32, 18-byte blocks)
+    Q4_0,
+    /// IQ4_NL weights (QK = 32, 18-byte blocks, non-linear kvalues)
+    IQ4NL,
+    /// Q4_K weights (QK_K = 256)
+    Q4K,
+    /// Q6_K weights (QK_K = 256)
+    Q6K,
+    /// Q5_K weights (QK_K = 256)
+    Q5K,
+    /// Q2_K weights (QK_K = 256)
+    Q2K,
+    /// Q3_K weights (QK_K = 256)
+    Q3K,
+    /// IQ4_XS weights (QK_K = 256)
+    IQ4XS,
+}
+
+impl DequantFormat {
+    /// Elements per weight block -- `n` must be a multiple of this.
+    pub fn block_size(&self) -> usize {
+        match self {
+            DequantFormat::Q4_0 | DequantFormat::IQ4NL => 32,
+            _ => 256,
+        }
+    }
+
+    /// The weight-side `GgmlType` tag for this format.
+    pub fn ggml_type(&self) -> tempura_kernels::ggml::GgmlType {
+        use tempura_kernels::ggml::GgmlType;
+        match self {
+            DequantFormat::Q4_0 => GgmlType::Q4_0,
+            DequantFormat::IQ4NL => GgmlType::IQ4NL,
+            DequantFormat::Q4K => GgmlType::Q4K,
+            DequantFormat::Q6K => GgmlType::Q6K,
+            DequantFormat::Q5K => GgmlType::Q5K,
+            DequantFormat::Q2K => GgmlType::Q2K,
+            DequantFormat::Q3K => GgmlType::Q3K,
+            DequantFormat::IQ4XS => GgmlType::IQ4XS,
         }
     }
 }
@@ -868,6 +962,150 @@ fn compare_quantize_single(
             format!("{mismatches}/{} bytes differ (fraction {fraction:.3e} <= tol {rel_tol:.3e})", a.len())
         } else {
             format!("{mismatches}/{} bytes differ (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})", a.len())
+        },
+    }
+}
+
+fn make_dequant_weights(format: DequantFormat, n: usize, seed: u64) -> Vec<u8> {
+    use tempura_kernels::ggml::blocks::*;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let f16_scale = |rng: &mut rand::rngs::StdRng| {
+        half::f16::from_f32(0.01 + rng.random::<f32>() * 0.5).to_bits()
+    };
+    match format {
+        DequantFormat::Q4_0 => {
+            let blocks: Vec<BlockQ4_0> = (0..n / 32)
+                .map(|_| BlockQ4_0 {
+                    d: f16_scale(&mut rng),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::IQ4NL => {
+            let blocks: Vec<BlockIQ4NL> = (0..n / 32)
+                .map(|_| BlockIQ4NL {
+                    d: f16_scale(&mut rng),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::Q4K => {
+            let blocks: Vec<BlockQ4K> = (0..n / 256)
+                .map(|_| BlockQ4K {
+                    d: f16_scale(&mut rng),
+                    dmin: f16_scale(&mut rng),
+                    scales: std::array::from_fn(|_| rng.random::<u8>() & 0x3F),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::Q6K => {
+            let blocks: Vec<BlockQ6K> = (0..n / 256)
+                .map(|_| BlockQ6K {
+                    ql: std::array::from_fn(|_| rng.random::<u8>()),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
+                    scales: std::array::from_fn(|_| rng.random::<i8>()),
+                    d: f16_scale(&mut rng),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::Q5K => {
+            let blocks: Vec<BlockQ5K> = (0..n / 256)
+                .map(|_| BlockQ5K {
+                    d: f16_scale(&mut rng),
+                    dmin: f16_scale(&mut rng),
+                    scales: std::array::from_fn(|_| rng.random::<u8>() & 0x3F),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::Q2K => {
+            let blocks: Vec<BlockQ2K> = (0..n / 256)
+                .map(|_| BlockQ2K {
+                    scales: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                    d: f16_scale(&mut rng),
+                    dmin: f16_scale(&mut rng),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::Q3K => {
+            let blocks: Vec<BlockQ3K> = (0..n / 256)
+                .map(|_| BlockQ3K {
+                    hmask: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                    scales: std::array::from_fn(|_| rng.random::<u8>()),
+                    d: f16_scale(&mut rng),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::IQ4XS => {
+            let blocks: Vec<BlockIQ4XS> = (0..n / 256)
+                .map(|_| BlockIQ4XS {
+                    d: f16_scale(&mut rng),
+                    scales_h: rng.random::<u16>(),
+                    scales_l: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+    }
+}
+
+fn compare_dequant_single(
+    format: DequantFormat,
+    ref_d: &dyn Fn(&[u8], &mut [f32], usize),
+    opt_d: &dyn Fn(&[u8], &mut [f32], usize),
+    n: usize,
+    rel_tol: f32,
+) -> KernelTestResult {
+    let test_name = format!("dequant {:?} n={}", format, n);
+    let bs = format.block_size();
+    if n % bs != 0 || n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!("n={n} not a positive multiple of block size {bs}"),
+        };
+    }
+
+    let weights = make_dequant_weights(format, n, 0xB0B5EED);
+    let mut out_ref = vec![0.0f32; n];
+    let mut out_opt = vec![0.0f32; n];
+    ref_d(&weights, &mut out_ref, n);
+    opt_d(&weights, &mut out_opt, n);
+
+    // Zero-initialized outs: elements neither impl writes match trivially --
+    // absolute drift of a skipped element is caught by the C-vector crossval
+    // (every dequantize_row_* writes all n elements); this arm grades the
+    // two impls against each other.
+    let mismatches = out_ref
+        .iter()
+        .zip(out_opt.iter())
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let fraction = mismatches as f32 / n as f32;
+    let pass = fraction <= rel_tol;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: fraction,
+        l2_distance: 0.0, // bitwise grading has no l2; the fraction is in max_abs_diff
+        detail: if pass {
+            format!("{mismatches}/{n} elements differ in bits (fraction {fraction:.3e} <= tol {rel_tol:.3e})")
+        } else {
+            format!("{mismatches}/{n} elements differ in bits (fraction {fraction:.3e} EXCEEDS tol {rel_tol:.3e})")
         },
     }
 }
@@ -1802,6 +2040,98 @@ mod tests {
         }
     }
 
+    /// The dequant Tier-A shape (wave-1 step 2): the scalar registry path
+    /// against itself must be BIT-identical (rel_tol = 0.0) on every COVERED
+    /// format -- the single-class arm a wave-1 idiomatic twin plugs into as
+    /// the second impl when its op sequence matches the admitted scalar
+    /// translation exactly. Also exercises the registry's fail-closed
+    /// COVERED assert on every COVERED format.
+    #[test]
+    fn dequant_scalar_self_bit_exact() {
+        use tempura_kernels::ggml::dequantize::ScalarDequantRegistry;
+
+        let runner = DualPipelineRunner::new(1e-6);
+        let registry = ScalarDequantRegistry;
+        for format in [
+            DequantFormat::Q4_0,
+            DequantFormat::IQ4NL,
+            DequantFormat::Q4K,
+            DequantFormat::Q6K,
+            DequantFormat::Q5K,
+            DequantFormat::Q2K,
+            DequantFormat::Q3K,
+            DequantFormat::IQ4XS,
+        ] {
+            let ty = format.ggml_type();
+            let scalar =
+                |w: &[u8], out: &mut [f32], n: usize| registry.dequantize_row(w, out, ty, n);
+            let bs = format.block_size();
+            let ns = [bs, bs * 4, bs * 16, bs * 64];
+            let report = runner.compare_dequant(
+                "scalar-dequant-self",
+                format,
+                &scalar,
+                &scalar,
+                &ns,
+                0.0,
+            );
+            assert!(report.pass, "{format:?} self: {:?}", report.results);
+            for r in &report.results {
+                assert_eq!(
+                    r.max_abs_diff, 0.0,
+                    "{format:?} self must be bit-identical ({})",
+                    r.detail
+                );
+            }
+        }
+    }
+
+    /// The two raw-byte shipping entries against each other: the
+    /// type-erased dispatcher `dequantize_row` (match + cast_blocks_aligned)
+    /// vs the alloc wrapper `dequantize_to_f32` (its own match + the same
+    /// casts). Same inner scalar fns => bit-identical at every shape; this
+    /// gates the dispatch/cast seam a future twin would have to preserve.
+    #[test]
+    fn dequant_row_vs_dequantize_to_f32_bit_exact() {
+        use tempura_kernels::ggml::dequantize::{dequantize_row, dequantize_to_f32};
+
+        let runner = DualPipelineRunner::new(1e-6);
+        for format in [
+            DequantFormat::Q4_0,
+            DequantFormat::IQ4NL,
+            DequantFormat::Q4K,
+            DequantFormat::Q6K,
+            DequantFormat::Q5K,
+            DequantFormat::Q2K,
+            DequantFormat::Q3K,
+            DequantFormat::IQ4XS,
+        ] {
+            let ty = format.ggml_type();
+            let via_row = |w: &[u8], out: &mut [f32], n: usize| dequantize_row(w, out, ty, n);
+            let via_to_f32 = |w: &[u8], out: &mut [f32], n: usize| {
+                out.copy_from_slice(&dequantize_to_f32(ty, w, n))
+            };
+            let bs = format.block_size();
+            let ns = [bs, bs * 4, bs * 16, bs * 64];
+            let report = runner.compare_dequant(
+                "dequantize_row vs dequantize_to_f32",
+                format,
+                &via_row,
+                &via_to_f32,
+                &ns,
+                0.0,
+            );
+            for r in &report.results {
+                eprintln!("  {}: {}", r.test_name, r.detail);
+            }
+            assert!(
+                report.pass,
+                "{format:?} dequantize_row vs dequantize_to_f32: {:?}",
+                report.results
+            );
+        }
+    }
+
     #[test]
     fn q6k_cpu_ref_vs_opt() {
         use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
@@ -1849,6 +2179,7 @@ mod tests {
         use tempura_kernels::quantized::{CpuMatMulQ4K, CpuMatMulQ4KOpt};
         use tempura_kernels::rmsnorm::{CpuRMSNorm, CpuRMSNormDet, CpuRMSNormGgml};
         use tempura_kernels::attention::{CpuAttention, CpuAttentionF16, CpuAttentionGgml, CpuFlashAttention};
+        use tempura_kernels::ggml::dequantize::{GgmlRefDequant, ScalarDequantRegistry};
         use tempura_kernels::ggml::quantize::{GgmlRefQuantize, ScalarQuantizeRegistry};
         use tempura_kernels::ggml::vec_dot::{GgmlGenericVecDot, ScalarVecDotRegistry};
         use tempura_kernels::VerifiedEquivalent;
@@ -1938,6 +2269,22 @@ mod tests {
                 reference: "GgmlRefQuantize",
                 error_bound: <ScalarQuantizeRegistry as VerifiedEquivalent<GgmlRefQuantize>>::max_relative_error(),
                 proof: <ScalarQuantizeRegistry as VerifiedEquivalent<GgmlRefQuantize>>::proof_name(),
+                tier: "tested",
+            },
+            // The DEQUANT-path twin of the rows above (wave-1 step 2): the
+            // scalar dequantize_row_* set is bit-exact vs ggml's own scalar
+            // dequantize kernels on every C-vector for the eight covered
+            // formats (the ggml_crossval_*_dequantize tests, fail-closed on
+            // one differing BIT; the phase-0 Q2_K/Q3_K fixes were gated in
+            // at 256/256, and IQ4_XS/IQ4_NL measured 256/256 too -- the old
+            // 1e-4 tolerance gates were measuring zero). Single-class claim:
+            // no SIMD dequant arm exists on any shipping path, tempura or
+            // ggml, so no counterexample pinning is needed.
+            Row {
+                kernel: "ScalarDequantRegistry",
+                reference: "GgmlRefDequant",
+                error_bound: <ScalarDequantRegistry as VerifiedEquivalent<GgmlRefDequant>>::max_relative_error(),
+                proof: <ScalarDequantRegistry as VerifiedEquivalent<GgmlRefDequant>>::proof_name(),
                 tier: "tested",
             },
         ];
