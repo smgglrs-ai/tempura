@@ -96,7 +96,7 @@ fn main() {
         // Diagnostic: print the local md sizes for the current pin env —
         // an unrestricted context packs addresses for ALL four mlx5
         // devices (large md); a ucx_devices-pinned context only its one.
-        let agent = tp_ring::nixl::diag_agent("mdsize").expect("agent");
+        let agent = tp_ring::nixl::NixlWire::diag_agent("mdsize").expect("agent");
         let md = agent.get_local_md().expect("md");
         println!("MDSIZE pinned-env bytes={}", md.len());
         return;
