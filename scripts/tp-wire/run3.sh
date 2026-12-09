@@ -52,12 +52,12 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== stage 1: order-faithful reference (in-process, world 3, this node)"
-(export $ENVV; "$BIN" ref --model "$MODEL" --world 3 --tokens "$TOKENS" --bench 0) | tee "$WORK/ref.log"
+(export $ENVV; "$BIN" ref --model "$MODEL" --quant --world 3 --tokens "$TOKENS" --bench 0) | tee "$WORK/ref.log"
 grep -q 'TP-GATE REF' "$WORK/ref.log"
 REF_FP=$(grep 'TP-GATE REF' "$WORK/ref.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')
 
 echo "=== stage 2: plain TP=1 (tolerance-class comparison + perf baseline)"
-(export $ENVV; "$BIN" mono --model "$MODEL" --tokens "$TOKENS") | tee "$WORK/mono.log"
+(export $ENVV; "$BIN" mono --model "$MODEL" --quant --tokens "$TOKENS") | tee "$WORK/mono.log"
 MONO_FP=$(grep 'TP-GATE MONO' "$WORK/mono.log" | sed 's/.*fp=\([0-9a-f]*\).*/\1/')
 MONO_ARGMAX=$(grep 'TP-GATE MONO' "$WORK/mono.log" | sed 's/.*argmax=\([0-9]*\).*/\1/')
 
@@ -68,7 +68,7 @@ pids+=($!)
 sleep 1
 run_rank() {
     local rank=$1 host=$2
-    local common="--rank $rank --world 3 --coord $COORD_IP:$PORT --model $MODEL --tokens $TOKENS --decode $DECODE --bench 3 --seg-elems $SEG --slots $SLOTS"
+    local common="--rank $rank --world 3 --coord $COORD_IP:$PORT --model $MODEL --quant --tokens $TOKENS --decode $DECODE --bench 3 --seg-elems $SEG --slots $SLOTS"
     if [ "$host" = local ]; then
         (export $ENVV $PINS; exec "$BIN" rank $common) > "$WORK/rank-$rank.log" 2>&1 &
     else
