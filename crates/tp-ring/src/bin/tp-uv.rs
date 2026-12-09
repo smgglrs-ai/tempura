@@ -73,6 +73,21 @@ fn main() {
     // arm BEFORE waiting (the CQE may already be there) — the oracle order.
     eprintln!("[dbg] arming cq");
     cq.arm(false);
+    // [dbg] poll loop: any CQE (incl. error syndromes) in the first 10s?
+    for i in 0..1_000_000u64 {
+        match cq.poll().expect("poll") {
+            Some(wc) => println!("[dbg] wc after {i} spins: {wc:?}"),
+            None => {
+                if i % 200_000 == 0 {
+                    eprintln!("[dbg] poll {i}: empty (cons_index {})", 0);
+                }
+                std::thread::yield_now();
+            }
+        }
+        if i > 600_000 {
+            break;
+        }
+    }
     eprintln!("[dbg] waiting comp event");
     let _ev_cq = UvCq::wait_event(&comp).expect("comp event");
     println!("comp-channel event delivered");
