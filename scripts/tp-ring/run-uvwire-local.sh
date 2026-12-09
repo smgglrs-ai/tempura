@@ -13,7 +13,7 @@ N=${1:-0}
 PROFILE=${PROFILE:-release}
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK=/tmp/opencode/uvwire-local
-PORT=${PORT:-7393}
+PORT=${PORT:-41793}
 mkdir -p "$WORK"
 
 echo "=== build tp-ring --features uverbs (no NIXL prefix needed)"

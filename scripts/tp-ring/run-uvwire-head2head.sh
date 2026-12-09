@@ -48,9 +48,9 @@ env_uv() {
 bench_pair() {
     local wire=$1 elems=$2 bin port remote_bin
     if [ "$wire" = nixl ]; then
-        bin=$ROOT/target/$PROFILE/tp-ring; remote_bin=tp-ring; port=7395
+        bin=$ROOT/target/$PROFILE/tp-ring; remote_bin=tp-ring; port=41795
     else
-        bin=$ROOT/target/$PROFILE/tp-uvring; remote_bin=tp-uvring; port=7396
+        bin=$ROOT/target/$PROFILE/tp-uvring; remote_bin=tp-uvring; port=41796
     fi
     local common="--elems $elems --seg-elems ${SEG:-4096} --slots ${SLOTS:-16}"
     rm -f "$WORK"/rank-*.log
