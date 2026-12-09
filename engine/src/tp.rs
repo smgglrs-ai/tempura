@@ -479,7 +479,22 @@ impl ShardedQuantWeights {
         let world = shard.world as usize;
 
         // Resolve a tensor to (dtype, bytes) or an f32 fallback.
-        let typed = |name: &str| -> Option<(GgmlType, &[u8])> { qw.get_typed(name) };
+        // Q4K/Q6K tensors ride their own mmap maps (get_q4k/get_q6k —
+        // the loader's repack registries), everything else mmap_typed;
+        // get_typed alone misses them (the round-25 gates used a Q8_0
+        // file, which IS mmap_typed — the 32B Q4_K_M exposed it).
+        let typed = |name: &str| -> Option<(GgmlType, &[u8])> {
+            if let Some(r) = qw.get_typed(name) {
+                return Some(r);
+            }
+            if let Some(b) = qw.get_q4k(name) {
+                return Some((GgmlType::Q4K, b));
+            }
+            if let Some(b) = qw.get_q6k(name) {
+                return Some((GgmlType::Q6K, b));
+            }
+            None
+        };
         let block_check = |name: &str, dtype: GgmlType, span: usize| -> TpResult<()> {
             if span % dtype.block_size() != 0 {
                 return err(format!(
