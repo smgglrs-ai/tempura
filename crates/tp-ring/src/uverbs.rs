@@ -859,6 +859,7 @@ impl UvContext {
             handle: resp.core.cq_handle,
             cqn: resp.uhw.cqn,
             cqe_count: n,
+            kernel_cqe: resp.core.cqe,
             cons_index: 0,
             arm_sn: 0,
             buf,
@@ -922,6 +923,10 @@ pub struct UvCq {
     pub handle: u32,
     cqn: u32,
     cqe_count: u32,
+    /// the kernel's ACTUAL cqe count from the create resp (mlx5 computes its
+    /// own pow2 sizing — driver rounds up; if this disagrees with our
+    /// cqe_count the HW wrap/log2 mismatches our decode).
+    pub kernel_cqe: u32,
     cons_index: u32,
     arm_sn: u32,
     buf: AlignedBuf,
@@ -1006,9 +1011,10 @@ impl UvCq {
     pub fn debug_slots(&self, n: usize) -> String {
         let log2 = self.cqe_count.trailing_zeros();
         let mut s = format!(
-            "cq cons_index={} cqe_count={} phase[cons]={} dbr_ci={:#x} arm_sn={}\n",
+            "cq cons_index={} cqe_count={} kernel_cqe={} phase[cons]={} dbr_ci={:#x} arm_sn={}\n",
             self.cons_index,
             self.cqe_count,
+            self.kernel_cqe,
             (self.cons_index >> log2) & 1,
             self.dbrec.rd32be(CQ_SET_CI_DBR * 4),
             self.arm_sn

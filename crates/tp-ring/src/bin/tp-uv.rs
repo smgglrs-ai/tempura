@@ -296,6 +296,9 @@ fn pair_server(dev: &str, tcp_port: u16) {
     };
     let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(10);
     let mut imm_seen = 0usize;
+    let mut first_imms: Vec<u32> = Vec::new();
+    let mut max_imm: Option<u32> = None;
+    let mut dup_imms = 0usize;
     loop {
         let v = unsafe { std::ptr::read_volatile(tail) };
         if v == END_MAGIC.to_be() {
@@ -304,18 +307,32 @@ fn pair_server(dev: &str, tcp_port: u16) {
         if last_report.elapsed() > std::time::Duration::from_secs(2) {
             last_report = std::time::Instant::now();
             eprintln!(
-                "pair-server: tail 4MiB pages hit={} prefix~{}MiB imm_cqes={} after {:?}",
+                "pair-server: tail 4MiB pages hit={} prefix~{}MiB imm_cqes={} first_imms={:x?} max_imm={:?} dups={} after {:?}",
                 tail_nonzero(tail_region),
                 probe(SERVER_BUF / 4096) / (1024 * 1024),
                 imm_seen,
+                first_imms,
+                max_imm,
+                dup_imms,
                 t0.elapsed()
             );
         }
         // refill the RQ: each consumed RWQE -> one RecvRdmaImm CQE on cq
         while let Some(wc) = cq.poll().expect("server poll") {
             match wc {
-                UvWc::RecvRdmaImm(_) => {
+                UvWc::RecvRdmaImm(imm) => {
                     imm_seen += 1;
+                    if first_imms.len() < 8 {
+                        first_imms.push(imm);
+                    }
+                    match max_imm {
+                        Some(m) if m >= imm => dup_imms += 1,
+                        Some(_) => {}
+                        None => {}
+                    }
+                    if imm > *max_imm.get_or_insert(0) {
+                        max_imm = Some(imm);
+                    }
                     qp.post_recv(mem_ptr as u64, lkey, rwqe_len).expect("repost recv");
                 }
                 UvWc::Send(_) => {}
@@ -394,6 +411,11 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
     let mut outstanding = 0usize;
     let mut posted = 0u64;
     let window = 64usize; // responder RQ arm 64 (imm-writes consume RWQEs)
+    let stall_secs: u64 = std::env::var("UV_STALL_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(90);
+    let t_last = std::time::Instant::now();
     while posted < nmsgs {
         while outstanding < window && posted < nmsgs {
             let is_last = posted + 1 == nmsgs;
@@ -421,8 +443,22 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
             match cq.poll().expect("poll") {
                 Some(UvWc::Send(_)) => outstanding -= 1,
                 Some(UvWc::Err(o, s)) => panic!("bw: wc err {o} {s:#x}"),
-                _ => std::thread::yield_now(),
+                _ => {}
             }
+            if t_last.elapsed() > std::time::Duration::from_secs(2) {
+                eprintln!(
+                    "bw: stalled posted={posted}/{} outstanding={outstanding} after {:?}",
+                    nmsgs,
+                    t0.elapsed()
+                );
+            }
+            if t0.elapsed() > std::time::Duration::from_secs(stall_secs) {
+                panic!(
+                    "bw: STALL after {stall_secs}s posted={posted} outstanding={outstanding}\n{}",
+                    cq.debug_slots(16)
+                );
+            }
+            std::thread::yield_now();
         }
     }
     // drain
@@ -430,8 +466,15 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
         match cq.poll().expect("poll") {
             Some(UvWc::Send(_)) => outstanding -= 1,
             Some(UvWc::Err(o, s)) => panic!("bw: wc err {o} {s:#x}"),
-            _ => std::thread::yield_now(),
+            _ => {}
         }
+        if t0.elapsed() > std::time::Duration::from_secs(stall_secs) {
+            panic!(
+                "bw: STALL in drain after {stall_secs}s outstanding={outstanding}\n{}",
+                cq.debug_slots(16)
+            );
+        }
+        std::thread::yield_now();
     }
     let tpost = t0.elapsed();
     let mut fin = [0u8; 1];
