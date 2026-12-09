@@ -2111,6 +2111,82 @@ mod tests {
         }
     }
 
+    /// Wave-1 step 5: the Q4_0/Q8_0 AVX2-vs-scalar reassociation class
+    /// MEASURED at the sizes that matter on the real dispatch path --
+    /// decode (k = 256..4096: the GEMV k of serving decode shapes) and
+    /// prefill-scale k = 16384 (512 blocks -- the sequential-vs-lane f32
+    /// accumulation has maximal room to drift). Extends the 1-64-block
+    /// band of `vec_dot_avx2_fast_paths_vs_scalar_registry`; the gate is
+    /// the SAME documented class band (1e-4, two-plus orders above the
+    /// measured worst). The class itself is pinned bitwise by the
+    /// constructed counterexamples in kernels (scalar 1.0 vs AVX2 0.0 on
+    /// identical bits) -- this arm pins that representative data sits
+    /// far below it.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vec_dot_avx2_decode_prefill_scale_vs_scalar_registry() {
+        use tempura_kernels::ggml::blocks::{BlockQ4_0, BlockQ8_0};
+        use tempura_kernels::ggml::vec_dot as scalar_registry;
+        use tempura_kernels::ggml::vec_dot_avx2;
+
+        fn cast<T: Copy>(bytes: &[u8], len: usize) -> &[T] {
+            assert!(bytes.len() >= len * std::mem::size_of::<T>());
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, len) }
+        }
+
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            eprintln!("SKIP: host lacks AVX2+FMA -- avx2-vs-scalar pair cannot run");
+            return;
+        }
+
+        let runner = DualPipelineRunner::new(1e-6);
+        // decode k 256/1024/4096 + prefill-scale k 16384 (block = 32)
+        let ns = [256, 1024, 4096, 16384];
+        for format in [VecDotFormat::Q4_0Q8_0, VecDotFormat::Q8_0Q8_0] {
+            let ty = format.ggml_type();
+            let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                let mut r = 0.0f32;
+                scalar_registry::vec_dot(n, &mut r, w, a, ty);
+                r
+            };
+            let avx2 = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                unsafe {
+                    match format {
+                        VecDotFormat::Q4_0Q8_0 => vec_dot_avx2::vec_dot_q4_0_q8_0_avx2(
+                            n,
+                            cast::<BlockQ4_0>(w, n / 32),
+                            cast::<BlockQ8_0>(a, n / 32),
+                        ),
+                        VecDotFormat::Q8_0Q8_0 => vec_dot_avx2::vec_dot_q8_0_q8_0_avx2(
+                            n,
+                            cast::<BlockQ8_0>(w, n / 32),
+                            cast::<BlockQ8_0>(a, n / 32),
+                        ),
+                        _ => unreachable!("loop list is the step-5 pair only"),
+                    }
+                }
+            };
+            let report = runner.compare_vec_dot(
+                "avx2-vs-scalar decode/prefill scale",
+                format,
+                &scalar,
+                &avx2,
+                &ns,
+                1e-4,
+            );
+            for r in &report.results {
+                eprintln!("  {}: {}", r.test_name, r.detail);
+            }
+            assert!(
+                report.pass,
+                "{format:?} avx2 vs scalar at decode/prefill scale: {:?}",
+                report.results
+            );
+        }
+    }
+
     /// The production dispatch fns (vec_dot_{q4_0_q8_0,q8_0_q8_0,q4_k_q8_k,
     /// q6_k_q8_k}_dispatch) vs the scalar registry. The dispatch arm is
     /// compile-time selected (avx512 > vnni > avx2 > scalar by
@@ -2494,7 +2570,7 @@ mod tests {
             tier: &'static str,
         }
 
-        let rows = vec![
+        let mut rows = vec![
             Row {
                 kernel: "CpuMatMulQ4KOpt",
                 reference: "CpuMatMulQ4K",
@@ -2590,6 +2666,36 @@ mod tests {
                 tier: "tested",
             },
         ];
+
+        // The first SIMD TIER-B rows (wave-1 step 5): the live Q4_0/Q8_0
+        // AVX2 dots vs the scalar registry arm. NOT 0.0 -- the class is f32
+        // lane-accumulation reassociation (identical exact-integer madd on
+        // both sides), PINNED bitwise by constructed counterexamples in
+        // kernels (avx2_q4_0/q8_0_lane_reassociation_counterexample:
+        // scalar 1.0 vs AVX2 0.0 on identical input bits -- so the bound
+        // below is a measured REGRESSION band on representative data, not
+        // a worst-case tolerance). Scoped to the arm REACHABLE on the
+        // build host (compile-time cfg in the dispatch wrappers; runtime
+        // detection in mut_mat::vec_dot_best): the avx512/vnni variants
+        // are cfg-gated out on hosts without them and need their own
+        // measurement when a host reaches them.
+        #[cfg(target_arch = "x86_64")]
+        rows.extend(vec![
+            Row {
+                kernel: "Avx2VecDotQ4_0Q8_0",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotQ4_0Q8_0 as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotQ4_0Q8_0 as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "Avx2VecDotQ8_0Q8_0",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotQ8_0Q8_0 as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotQ8_0Q8_0 as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+        ]);
 
         println!("\n{:<22} {:<16} {:>12} {}", "Kernel", "Reference", "Error bound", "Proof");
         println!("{}", "-".repeat(90));

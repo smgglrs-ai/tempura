@@ -1435,7 +1435,9 @@ impl crate::VerifiedEquivalent<GgmlGenericVecDot> for ScalarVecDotRegistry {
     /// crossval evidence for the deterministic arithmetic, NOT a numerical
     /// tolerance -- the CpuPagedAttention pattern. It is scoped to COVERED;
     /// the SIMD fast paths (vec_dot_avx2) are a different, reassociation
-    /// class and are NOT covered by this claim.
+    /// class and are NOT covered by this claim -- they carry their own
+    /// Tier-B rows there (Avx2VecDotQ4_0Q8_0 / Avx2VecDotQ8_0Q8_0,
+    /// regression-band bounds + constructed counterexamples).
     fn max_relative_error() -> f64 {
         0.0
     }

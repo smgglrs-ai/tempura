@@ -1269,6 +1269,80 @@ pub fn vec_dot_q8_0_q8_0_dispatch(n: usize, x: &[BlockQ8_0], y: &[BlockQ8_0]) ->
     super::vec_dot::vec_dot_q8_0_q8_0(n, x, y)
 }
 
+// -- VerifiedEquivalent: the Tier-B AVX2 rows (wave-1 step 5) ------------------
+//
+// The scalar registry dots (vec_dot.rs ScalarVecDotRegistry) are Tier A:
+// bit-exact vs ggml's own scalar generics on every C-vector (ulps=0,
+// single-block and multi-block), with Kani no-panic harnesses
+// (vec_dot_q4_0_q8_0_no_panic / vec_dot_q8_0_q8_0_no_panic) and Verus
+// coverage. These rows are the SIMD arms ABOVE that tier: same integer
+// sub-computation (the i32 madd over the quantized payloads is exact on
+// both sides), different f32 accumulation -- the AVX2 kernels keep EIGHT
+// per-lane f32 chains (fmadd per block, one horizontal sum at the end),
+// the scalar accumulates one sumf sequentially. That reassociation class
+// is REAL and pinned by constructed counterexamples
+// (avx2_q4_0_lane_reassociation_counterexample /
+// avx2_q8_0_lane_reassociation_counterexample in the tests below: a
+// two-block input where the scalar sees the block-level cancellation
+// early and the lanes carry the cancelled magnitudes to the end --
+// scalar 1.0 vs AVX2 0.0, same bits in, different bits out).
+//
+// The bound below is therefore NOT a worst-case guarantee (under
+// adversarial cancellation the relative difference is unbounded -- the
+// counterexample shows 100%); it is the measured REGRESSION BAND on
+// representative data (seeded random valid blocks, real-quantizer
+// activations), two-plus orders above the measured worst case
+// (<= 3.1e-7 at 1-64 blocks, kernel-verify
+// vec_dot_avx2_fast_paths_vs_scalar_registry; decode/prefill-scale
+// extension in vec_dot_avx2_decode_prefill_scale_vs_scalar_registry).
+// Kani cannot see SIMD bodies (the step-5 route decision: the proofs
+// ride the scalar twins; the fn bodies are untouched).
+
+/// Tier-B marker for `vec_dot_q4_0_q8_0_avx2` (the live x86 production arm
+/// for Q4_0 dots, runtime-dispatched by mul_mat::vec_dot_best).
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotQ4_0Q8_0;
+
+/// Tier-B marker for `vec_dot_q8_0_q8_0_avx2` (the live x86 production arm
+/// for Q8_0 dots).
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotQ8_0Q8_0;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotQ4_0Q8_0 {
+    /// Regression band (two-plus orders above the measured <= 3.1e-7 random-
+    /// data band), NOT a worst-case tolerance -- see the module comment.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_avx2_fast_paths_vs_scalar_registry + \
+         dual:kernel-verify vec_dot_avx2_decode_prefill_scale_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_q4_0_lane_reassociation_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotQ8_0Q8_0 {
+    /// Regression band (two-plus orders above the measured <= 3.1e-7 random-
+    /// data band), NOT a worst-case tolerance -- see the module comment.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_avx2_fast_paths_vs_scalar_registry + \
+         dual:kernel-verify vec_dot_avx2_decode_prefill_scale_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_q8_0_lane_reassociation_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+
 #[allow(unreachable_code)]
 #[inline(always)]
 pub fn vec_dot_q4_k_q8_k_dispatch(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
@@ -2385,8 +2459,19 @@ mod tests {
         let scalar = vec_dot::vec_dot_q4_0_q8_0(32, &[w], &act_q8);
         let avx2 = unsafe { vec_dot_q4_0_q8_0_avx2(32, &[w], &act_q8) };
 
-        let diff = (scalar - avx2).abs();
-        assert!(diff < 0.01, "scalar={scalar}, avx2={avx2}, diff={diff}");
+        // Registry-grade band (wave-1 step 5): the grader convention of
+        // kernel-verify's compare_vec_dot at the documented class tolerance
+        // (measured <= 3.1e-7 on random data; 1e-4 = the regression band,
+        // two-plus orders above). Was a loose abs 0.01 before.
+        let rel_err = if scalar.abs() > 1e-6 {
+            (scalar - avx2).abs() / scalar.abs()
+        } else {
+            (scalar - avx2).abs()
+        };
+        assert!(
+            rel_err <= 1e-4,
+            "scalar={scalar}, avx2={avx2}, rel_err={rel_err}"
+        );
     }
 
     #[test]
@@ -2402,8 +2487,155 @@ mod tests {
         let scalar = vec_dot::vec_dot_q8_0_q8_0(32, &blocks, &blocks);
         let avx2 = unsafe { vec_dot_q8_0_q8_0_avx2(32, &blocks, &blocks) };
 
-        let diff = (scalar - avx2).abs();
-        assert!(diff < 0.01, "scalar={scalar}, avx2={avx2}, diff={diff}");
+        // Registry-grade band (wave-1 step 5) -- see avx2_q4_0_matches_scalar.
+        let rel_err = if scalar.abs() > 1e-6 {
+            (scalar - avx2).abs() / scalar.abs()
+        } else {
+            (scalar - avx2).abs()
+        };
+        assert!(
+            rel_err <= 1e-4,
+            "scalar={scalar}, avx2={avx2}, rel_err={rel_err}"
+        );
+    }
+
+    // -- The CONSTRUCTED COUNTEREXAMPLES (wave-1 step 5, the quantize.rs:587
+    // precedent): the AVX2-vs-scalar reassociation class is REAL, not merely
+    // measured-small. Mechanism: the scalar arm sums each block's FULL i32
+    // dot (exact) and accumulates per-block f32 terms sequentially; the
+    // AVX2 arm keeps EIGHT per-lane f32 chains (fmadd of the lane's i32
+    // partial per block) and only combines lanes at the final hsum. Block A
+    // below cancels WITHIN itself (S_A = 0) but spreads +M / -M across
+    // lanes 0 / 1; block B adds a tiny lane-0 term. The scalar sees the
+    // cancellation early (t_A = 0) and keeps block B's term; the AVX2 lane
+    // chain absorbs it by rounding (d_A*M sits at [2^24, 2^25) where the
+    // ulp is 2 and RNE ties d_A*M + 1 back to d_A*M), then the lanes
+    // cancel EXACTLY -- scalar 1.0, AVX2 0.0, identical input bits.
+
+    #[test]
+    fn avx2_q4_0_lane_reassociation_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+
+        // Block A: bytes 0-3 = 0xFF -> elements 0,1,16,17 (nibble 15 =
+        // value +7) hit lane 0 against act +127s, elements 2,3,18,19 hit
+        // lane 1 against act -127s: lane partials +3556 / -3556, block sum
+        // 0. d_A = 8192 makes lane 0 exactly 8192*3556 = 29130752 (sig
+        // 14565376, EVEN -- the RNE tie in block B rounds back down to it).
+        let mut a_qs = [0u8; 16];
+        a_qs[0] = 0xFF;
+        a_qs[1] = 0xFF;
+        a_qs[2] = 0xFF;
+        a_qs[3] = 0xFF;
+        let block_a = BlockQ4_0 {
+            d: f32_to_f16(8192.0),
+            qs: a_qs,
+        };
+        let mut a_act = [0i8; 32];
+        for j in [0, 1, 16, 17] {
+            a_act[j] = 127;
+        }
+        for j in [2, 3, 18, 19] {
+            a_act[j] = -127;
+        }
+        let act_a = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: a_act,
+        };
+
+        // Block B: element 0 = nibble 9 -> value 1, act element 0 = 1:
+        // block sum 1, all in lane 0. Scale product 1.
+        let mut b_qs = [0x88u8; 16];
+        b_qs[0] = 0x89; // el0 = 9 (value 1), el16 = 8 (value 0)
+        let block_b = BlockQ4_0 {
+            d: f32_to_f16(1.0),
+            qs: b_qs,
+        };
+        let mut b_act = [0i8; 32];
+        b_act[0] = 1;
+        let act_b = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: b_act,
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_q4_0_q8_0(64, &x, &y);
+        let avx2 = unsafe { vec_dot_q4_0_q8_0_avx2(64, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes cancel exactly"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    #[test]
+    fn avx2_q8_0_lane_reassociation_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+
+        // Block A: weight 127 at elements 0,1,16,17 vs act 127 (lane 0 =
+        // +64516) and at elements 2,3,18,19 vs act -127 (lane 1 = -64516);
+        // block sum 0. d_A = 512 -> lane 0 exactly 512*64516 = 33032192
+        // (sig 16516096, EVEN).
+        let mut w_qs = [0i8; 32];
+        let mut a_qs = [0i8; 32];
+        for j in [0, 1, 16, 17] {
+            w_qs[j] = 127;
+            a_qs[j] = 127;
+        }
+        for j in [2, 3, 18, 19] {
+            w_qs[j] = 127;
+            a_qs[j] = -127;
+        }
+        let block_a = BlockQ8_0 {
+            d: f32_to_f16(512.0),
+            qs: w_qs,
+        };
+        let act_a = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: a_qs,
+        };
+
+        // Block B: weight[0] = 1, act[0] = 1: block sum 1 in lane 0.
+        let mut w2_qs = [0i8; 32];
+        w2_qs[0] = 1;
+        let block_b = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: w2_qs,
+        };
+        let mut a2_qs = [0i8; 32];
+        a2_qs[0] = 1;
+        let act_b = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: a2_qs,
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_q8_0_q8_0(64, &x, &y);
+        let avx2 = unsafe { vec_dot_q8_0_q8_0_avx2(64, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes cancel exactly"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
     }
 
     #[test]

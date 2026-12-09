@@ -6,10 +6,21 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
 
     #[cfg(target_arch = "x86_64")]
     {
+        // TEMPURA_NO_AVX2_DOT=1 bisects the Q4_0/Q8_0 dots to the scalar
+        // registry arm (wave-1 step 5) -- the arm the bit-exact crossval
+        // claims are made for. OnceLock-cached like the NEON bisect below:
+        // vec_dot_best runs PER OUTPUT ROW, and a per-dot env read holds the
+        // global environ lock and serializes the whole pool.
+        static NO_AVX2_DOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_avx2_dot = *NO_AVX2_DOT.get_or_init(|| {
+            std::env::var("TEMPURA_NO_AVX2_DOT")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+        });
         // AVX2 + FMA (benchmarked faster than VNNI for Q4K due to dequant amortization)
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             match weight_type {
-                GgmlType::Q4_0 => {
+                GgmlType::Q4_0 if !no_avx2_dot => {
                     let x = unsafe {
                         std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ4_0, n / 32)
                     };
@@ -19,7 +30,7 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                     *result = unsafe { super::vec_dot_avx2::vec_dot_q4_0_q8_0_avx2(n, x, y) };
                     return;
                 }
-                GgmlType::Q8_0 => {
+                GgmlType::Q8_0 if !no_avx2_dot => {
                     let x = unsafe {
                         std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ8_0, n / 32)
                     };
@@ -900,7 +911,139 @@ mod tests {
         );
         eprintln!("Q4K batch dual_pipeline: max_abs_diff={max_diff:.6e} across {} outputs (m={m}, n={n}, k={k})", m * n);
     }
+
+    // -- TEMPURA_NO_AVX2_DOT bisect wiring (wave-1 step 5) ----------------------
+    //
+    // The env is read through a OnceLock in vec_dot_best, so the reachability
+    // proof needs a FRESH process (an in-process env mutation would race the
+    // cache against every other test). The parent below re-executes the test
+    // binary with --exact, once with the env set (must produce the SCALAR
+    // registry arm) and once without (must produce the AVX2 arm); the
+    // discriminator is the lane-reassociation counterexample from
+    // vec_dot_avx2's tests -- scalar 1.0, AVX2 0.0, so a wrong-arm answer
+    // cannot pass either child.
+
+    fn bisect_counterexample_rows() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        use super::super::helpers::f32_to_f16;
+        // q4_0 weights x q8_0 activations, n = 64 (see the counterexample
+        // test in vec_dot_avx2.rs for the derivation).
+        let x4 = [
+            BlockQ4_0 {
+                d: f32_to_f16(8192.0),
+                qs: [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            },
+            BlockQ4_0 {
+                d: f32_to_f16(1.0),
+                qs: [0x89, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
+                     0x88, 0x88, 0x88, 0x88, 0x88],
+            },
+        ];
+        let mut y4a = [0i8; 32];
+        for j in [0usize, 1, 16, 17] {
+            y4a[j] = 127;
+        }
+        for j in [2usize, 3, 18, 19] {
+            y4a[j] = -127;
+        }
+        let mut y4b = [0i8; 32];
+        y4b[0] = 1;
+        let y4 = [
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: y4a },
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: y4b },
+        ];
+        let mut x8_a = [0i8; 32];
+        let mut y8_a = [0i8; 32];
+        for j in [0usize, 1, 16, 17] {
+            x8_a[j] = 127;
+            y8_a[j] = 127;
+        }
+        for j in [2usize, 3, 18, 19] {
+            x8_a[j] = 127;
+            y8_a[j] = -127;
+        }
+        let mut x8_b = [0i8; 32];
+        x8_b[0] = 1;
+        let mut y8_b = [0i8; 32];
+        y8_b[0] = 1;
+        let x8 = [
+            BlockQ8_0 { d: f32_to_f16(512.0), qs: x8_a },
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: x8_b },
+        ];
+        let y8 = [
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: y8_a },
+            BlockQ8_0 { d: f32_to_f16(1.0), qs: y8_b },
+        ];
+        fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
+            unsafe {
+                std::slice::from_raw_parts(
+                    blocks.as_ptr() as *const u8,
+                    blocks.len() * std::mem::size_of::<T>(),
+                )
+                .to_vec()
+            }
+        }
+        (as_bytes(&x4), as_bytes(&y4), as_bytes(&x8), as_bytes(&y8))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn bisect_child_check(tag: &str) {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP {tag}: host lacks AVX2+FMA");
+            return;
+        }
+        let (x4, y4, x8, y8) = bisect_counterexample_rows();
+        let bisected = std::env::var("TEMPURA_NO_AVX2_DOT")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        // The counterexample: scalar arm 1.0, AVX2 arm 0.0 (bitwise).
+        let expected = if bisected { 1.0f32 } else { 0.0f32 };
+        let mut r = 0.0f32;
+        super::vec_dot_best(64, &mut r, &x4, &y4, GgmlType::Q4_0);
+        assert_eq!(r.to_bits(), expected.to_bits(), "{tag}: Q4_0 arm got {r}");
+        super::vec_dot_best(64, &mut r, &x8, &y8, GgmlType::Q8_0);
+        assert_eq!(r.to_bits(), expected.to_bits(), "{tag}: Q8_0 arm got {r}");
+        eprintln!("{tag}: both arms produced {expected} (bisected={bisected})");
+    }
+
+    /// Child half of `avx2_dot_bisect_reaches_scalar_arm`: run by the parent
+    /// via `--exact` in a fresh process so the OnceLock initializes with the
+    /// parent-chosen environment. Under a plain full-suite run (no env) it
+    /// asserts the DEFAULT arm (AVX2) instead -- a live regression test of
+    /// the production seam.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx2_dot_bisect_child() {
+        bisect_child_check("bisect-child");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx2_dot_bisect_reaches_scalar_arm() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP: host lacks AVX2+FMA -- bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "ggml::mul_mat::tests::avx2_dot_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_DOT", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_DOT");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
+
 
 #[cfg(kani)]
 mod kani_proofs {
