@@ -546,11 +546,13 @@ impl CutileKvCache {
                     None
                 }
             })
-            .ok_or_else(|| EnsureCapacityError::Exhausted(PoolExhausted {
-                need_pages,
-                free_pages: pool.free_pages(),
-                largest_free_run: pool.largest_free_run(),
-            }))?;
+            .ok_or_else(|| {
+                EnsureCapacityError::Exhausted(PoolExhausted {
+                    need_pages,
+                    free_pages: pool.free_pages(),
+                    largest_free_run: pool.largest_free_run(),
+                })
+            })?;
         let old_base = self.base_page;
         let elem = self.k_device.elem_size() as u64;
         let live_elems = self.seq_len * self.kv_dim;
@@ -2111,9 +2113,7 @@ mod tests {
                         };
                         crate::kv_cache::KvSnapshot::F16(v)
                     }
-                    KvDtype::E4M3 => {
-                        crate::kv_cache::KvSnapshot::E4m3(raw[..elems].to_vec())
-                    }
+                    KvDtype::E4M3 => crate::kv_cache::KvSnapshot::E4m3(raw[..elems].to_vec()),
                 };
                 let got = snap.read_f32(&mut conv);
                 assert_eq!(got, mirror, "dtype={dtype:?} tensor {t} bits diverge");
@@ -2134,9 +2134,7 @@ mod tests {
                     KvDtype::F16 => crate::kv_cache::KvSnapshot::F16(unsafe {
                         std::slice::from_raw_parts(kt.as_ptr() as *const u16, elems).to_vec()
                     }),
-                    KvDtype::E4M3 => {
-                        crate::kv_cache::KvSnapshot::E4m3(kt[..elems].to_vec())
-                    }
+                    KvDtype::E4M3 => crate::kv_cache::KvSnapshot::E4m3(kt[..elems].to_vec()),
                 }));
                 v_data.push(std::sync::Arc::new(match dtype {
                     KvDtype::F32 => crate::kv_cache::KvSnapshot::F32(unsafe {
@@ -2145,9 +2143,7 @@ mod tests {
                     KvDtype::F16 => crate::kv_cache::KvSnapshot::F16(unsafe {
                         std::slice::from_raw_parts(vt.as_ptr() as *const u16, elems).to_vec()
                     }),
-                    KvDtype::E4M3 => {
-                        crate::kv_cache::KvSnapshot::E4m3(vt[..elems].to_vec())
-                    }
+                    KvDtype::E4M3 => crate::kv_cache::KvSnapshot::E4m3(vt[..elems].to_vec()),
                 }));
             }
             let pool2 = GpuKvPagePool::new_with_dims_dtype(

@@ -401,9 +401,7 @@ impl EngineTask {
         #[cfg(feature = "cutile")]
         let prefix_store = prefix_cache
             .as_ref()
-            .filter(|_| {
-                std::env::var("TEMPURA_NO_ASYNC_PREFIX_STORE").as_deref() != Ok("1")
-            })
+            .filter(|_| std::env::var("TEMPURA_NO_ASYNC_PREFIX_STORE").as_deref() != Ok("1"))
             .map(|t| crate::prefix_store::PrefixSnapshotter::new(t.clone()));
         Self {
             model,
@@ -452,13 +450,12 @@ impl EngineTask {
         // drains on drop).
         #[cfg(feature = "cutile")]
         {
-            self.prefix_store = if std::env::var("TEMPURA_NO_ASYNC_PREFIX_STORE").as_deref()
-                == Ok("1")
-            {
-                None
-            } else {
-                Some(crate::prefix_store::PrefixSnapshotter::new(cache))
-            };
+            self.prefix_store =
+                if std::env::var("TEMPURA_NO_ASYNC_PREFIX_STORE").as_deref() == Ok("1") {
+                    None
+                } else {
+                    Some(crate::prefix_store::PrefixSnapshotter::new(cache))
+                };
         }
         self
     }
@@ -909,49 +906,51 @@ impl EngineTask {
         let prompt = entry.prefill_tokens.clone();
 
         #[cfg(feature = "cutile")]
-        if let Some(kv) = self.kv_caches.get_mut(id) {
-            let len = prompt.len();
-            if len == 0 || kv.seq_len() != len {
-                return; // decode already advanced past the prompt
-            }
+        {
             let salt = self.prefix_salt(id);
-            if let Some(store) = self.prefix_store.as_ref() {
-                if store.try_enqueue(kv, &prompt, salt) {
-                    return; // the snapshot thread completes the store
+            if let Some(kv) = self.kv_caches.get_mut(id) {
+                let len = prompt.len();
+                if len == 0 || kv.seq_len() != len {
+                    return; // decode already advanced past the prompt
                 }
-            }
-            // Synchronous fallback: sync the host mirror, then snapshot
-            // in the POOL'S OWN dtype (raw f16/e4m3 bits -- identity
-            // roundtrip through the reseed cast; f32 pools keep f32).
-            if let Err(e) = kv.sync_host_from_device(len) {
-                eprintln!("[engine] prefix-cache store skipped for {id}: sync failed: {e}");
+                if let Some(store) = self.prefix_store.as_ref() {
+                    if store.try_enqueue(kv, &prompt, salt.clone()) {
+                        return; // the snapshot thread completes the store
+                    }
+                }
+                // Synchronous fallback: sync the host mirror, then snapshot
+                // in the POOL'S OWN dtype (raw f16/e4m3 bits -- identity
+                // roundtrip through the reseed cast; f32 pools keep f32).
+                if let Err(e) = kv.sync_host_from_device(len) {
+                    eprintln!("[engine] prefix-cache store skipped for {id}: sync failed: {e}");
+                    return;
+                }
+                let n_layers = kv.n_layers();
+                let dtype = kv.kv_dtype();
+                let make = |sl: &[f32]| -> std::sync::Arc<tempura_engine::KvSnapshot> {
+                    std::sync::Arc::new(match dtype {
+                        tempura_engine::cutile_kv_cache::KvDtype::F32 => {
+                            tempura_engine::KvSnapshot::from_f32(sl)
+                        }
+                        tempura_engine::cutile_kv_cache::KvDtype::F16 => {
+                            tempura_engine::KvSnapshot::from_f32_as_f16(sl)
+                        }
+                        tempura_engine::cutile_kv_cache::KvDtype::E4M3 => {
+                            tempura_engine::KvSnapshot::from_f32_as_e4m3(sl)
+                        }
+                    })
+                };
+                let k_data = (0..n_layers)
+                    .map(|l| make(kv.get_kv_host_slices(l, len).0))
+                    .collect();
+                let v_data = (0..n_layers)
+                    .map(|l| make(kv.get_kv_host_slices(l, len).1))
+                    .collect();
+                if let Ok(mut table) = self.prefix_cache.as_ref().unwrap().lock() {
+                    table.store_kv_with_salt(&prompt, salt.as_deref(), k_data, v_data, len);
+                }
                 return;
             }
-            let n_layers = kv.n_layers();
-            let dtype = kv.kv_dtype();
-            let make = |sl: &[f32]| -> std::sync::Arc<tempura_engine::KvSnapshot> {
-                std::sync::Arc::new(match dtype {
-                    tempura_engine::cutile_kv_cache::KvDtype::F32 => {
-                        tempura_engine::KvSnapshot::from_f32(sl)
-                    }
-                    tempura_engine::cutile_kv_cache::KvDtype::F16 => {
-                        tempura_engine::KvSnapshot::from_f32_as_f16(sl)
-                    }
-                    tempura_engine::cutile_kv_cache::KvDtype::E4M3 => {
-                        tempura_engine::KvSnapshot::from_f32_as_e4m3(sl)
-                    }
-                })
-            };
-            let k_data = (0..n_layers)
-                .map(|l| make(kv.get_kv_host_slices(l, len).0))
-                .collect();
-            let v_data = (0..n_layers)
-                .map(|l| make(kv.get_kv_host_slices(l, len).1))
-                .collect();
-            if let Ok(mut table) = self.prefix_cache.as_ref().unwrap().lock() {
-                table.store_kv_with_salt(&prompt, salt.as_deref(), k_data, v_data, len);
-            }
-            return;
         }
 
         let entry = sessions.get_mut(id).expect("prompt session");
@@ -3002,7 +3001,7 @@ mod tests {
         let mut progress = HashMap::new();
         progress.insert("hung".to_string(), (0, mk(60))); // frozen since arrival
         progress.insert("moving".to_string(), (5, mk(60))); // marker CHANGED at mk(60)? no --
-        // "moving" progressed recently: marker 5, last change 1s ago.
+                                                            // "moving" progressed recently: marker 5, last change 1s ago.
         progress.insert("moving".to_string(), (5, mk(1)));
         progress.insert("retired".to_string(), (3, mk(60))); // no payload anymore
 
@@ -3032,7 +3031,10 @@ mod tests {
     fn zero_stall_timeout_disables_detection() {
         let now = std::time::Instant::now();
         let mut progress = HashMap::new();
-        progress.insert("hung".to_string(), (0, now - std::time::Duration::from_secs(9999)));
+        progress.insert(
+            "hung".to_string(),
+            (0, now - std::time::Duration::from_secs(9999)),
+        );
         let (tx, _rx) = mpsc::channel::<EngineEvent>(1);
         let mut payloads = HashMap::new();
         payloads.insert(

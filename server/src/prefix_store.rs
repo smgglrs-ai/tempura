@@ -247,7 +247,8 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
             continue;
         }
         let bytes = buf.as_slice();
-        let tensor_bytes = tokens * kv_dim
+        let tensor_bytes = tokens
+            * kv_dim
             * match dtype {
                 KvDtype::F32 => 4,
                 KvDtype::F16 => 2,
@@ -294,15 +295,13 @@ fn return_slot(
 fn snapshot_from_raw(bytes: &[u8], elems: usize, dtype: KvDtype) -> KvSnapshot {
     match dtype {
         KvDtype::F32 => {
-            let v: Vec<f32> = unsafe {
-                std::slice::from_raw_parts(bytes.as_ptr() as *const f32, elems).to_vec()
-            };
+            let v: Vec<f32> =
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, elems).to_vec() };
             KvSnapshot::F32(v)
         }
         KvDtype::F16 => {
-            let v: Vec<u16> = unsafe {
-                std::slice::from_raw_parts(bytes.as_ptr() as *const u16, elems).to_vec()
-            };
+            let v: Vec<u16> =
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, elems).to_vec() };
             KvSnapshot::F16(v)
         }
         KvDtype::E4M3 => KvSnapshot::E4m3(bytes[..elems].to_vec()),

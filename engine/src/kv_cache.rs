@@ -756,7 +756,10 @@ impl KvSnapshot {
             }
             KvSnapshot::E4m3(v) => {
                 scratch.clear();
-                scratch.extend(v.iter().map(|&b| tempura_kernels::e4m3::e4m3_bits_to_f32(b)));
+                scratch.extend(
+                    v.iter()
+                        .map(|&b| tempura_kernels::e4m3::e4m3_bits_to_f32(b)),
+                );
                 scratch.as_slice()
             }
         }
@@ -906,16 +909,12 @@ impl PrefixCacheTable {
         }
         let k_data: Vec<std::sync::Arc<KvSnapshot>> = (0..cache.num_layers)
             .map(|layer| {
-                std::sync::Arc::new(KvSnapshot::from_f32(
-                    &cache.k_data(layer, cache.seq_len),
-                ))
+                std::sync::Arc::new(KvSnapshot::from_f32(&cache.k_data(layer, cache.seq_len)))
             })
             .collect();
         let v_data: Vec<std::sync::Arc<KvSnapshot>> = (0..cache.num_layers)
             .map(|layer| {
-                std::sync::Arc::new(KvSnapshot::from_f32(
-                    &cache.v_data(layer, cache.seq_len),
-                ))
+                std::sync::Arc::new(KvSnapshot::from_f32(&cache.v_data(layer, cache.seq_len)))
             })
             .collect();
         self.store_kv_with_salt(token_ids, salt, k_data, v_data, cache.seq_len);
