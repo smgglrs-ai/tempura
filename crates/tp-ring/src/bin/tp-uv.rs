@@ -444,8 +444,35 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
     let (_mr, lkey, _rk) = ctx
         .reg_mr(mem_ptr, payload, ACCESS_LOCAL_WRITE)
         .expect("reg_mr");
-    let mut cq = ctx.create_cq(256, None, 0).expect("cq");
+    // criterion (b) probe: UV_CQ_CHAN=1 creates the CQ WITH a comp channel,
+    // arms it after RTR, and logs events — if HW is withholding poll-only
+    // completions, the event path may force them out.
+    let use_chan = std::env::var("UV_CQ_CHAN").map(|v| v == "1").unwrap_or(false);
+    let cq_entries: u32 = std::env::var("UV_BW_CQ")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256);
+    let comp = if use_chan { Some(ctx.create_comp_channel().expect("chan")) } else { None };
+    let mut cq = ctx
+        .create_cq(cq_entries, comp.as_ref().map(|f| f.as_raw_fd()), 0)
+        .expect("cq");
     let mut qp = UvQp::create(&ctx, &cq, 256, 0).expect("qp");
+    if let Some(cf) = &comp {
+        let f = cf.try_clone().expect("clone chan");
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 8];
+            let mut n = 0usize;
+            loop {
+                if (&f).read_exact(&mut buf).is_ok() {
+                    n += 1;
+                    eprintln!("[bw comp event #{n}]");
+                } else {
+                    break;
+                }
+            }
+        });
+    }
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
 
     // UV_IMM=0: plain RDMA_WRITE (consumes no RWQEs — the independent
@@ -480,6 +507,9 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
     qp.to_rtr(&ctx, peer_qpn, peer_gid, own_gid_idx as u8, port.active_mtu, PORT_NUM)
         .expect("RTR");
     qp.to_rts(&ctx).expect("RTS");
+    if use_chan {
+        cq.arm(false);
+    }
     eprintln!("bw: RTR/RTS to {peer} (dev {dev}, {msg}-byte msgs, {total} bytes)");
 
     let nmsgs = (total / payload as u64).max(1);
