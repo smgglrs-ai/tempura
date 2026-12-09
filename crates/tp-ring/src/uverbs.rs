@@ -640,9 +640,10 @@ impl UvContext {
         };
 
         let resp_cell: std::cell::Cell<AllocPdRespHolder> = std::cell::Cell::default();
-        let mut buf = vec![0u8; 8 + 8];
+        let mut buf = vec![0u8; 8];
         buf[..8].copy_from_slice(&(resp_cell.as_ptr() as u64).to_ne_bytes());
-        Self::cmd(&me.fd, CMD_ALLOC_PD, 1, &buf)?;
+        // out = [core pd_handle (4) | mlx5 pdn UHW (4)] = 2 words.
+        Self::cmd(&me.fd, CMD_ALLOC_PD, 2, &buf)?;
         me.pd = resp_cell.get().pd_handle;
         Ok(me)
     }
@@ -823,6 +824,11 @@ impl UvContext {
 #[derive(Clone, Copy, Default)]
 struct AllocPdRespHolder {
     pd_handle: u32,
+    /// struct mlx5_ib_alloc_pd_resp — mlx5_ib_alloc_pd writes the pdn
+    /// UNCONDITIONALLY via ib_copy_to_udata (which copies len bytes, no
+    /// outlen clamping) → the UHW out area is MANDATORY for every mlx5
+    /// alloc_pd, else EFAULT.
+    pdn: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
