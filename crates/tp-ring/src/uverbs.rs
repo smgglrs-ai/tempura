@@ -396,6 +396,9 @@ const CQE_BYTE_CNT: usize = 0x2c;
 const CQE_WQE_COUNTER: usize = 0x3c;
 const CQE_OP_OWN: usize = 0x3f;
 const CQE_OWNER_MASK: u8 = 1;
+// kernel include/linux/mlx5/cq.h: MLX5_CQE_INVALID — the init opcode of a
+// fresh CQE slot (init_cq_frag_buf).
+const CQE_INVALID: u8 = 0xf;
 // opcode enum (kernel include/linux/mlx5/mlx5_ifc.h:6079).
 const CQE_REQ: u8 = 0;
 const CQE_RESP_WR_IMM: u8 = 1;
@@ -937,17 +940,20 @@ impl UvCq {
         self.pending_send_tags.insert(wqe_counter, tag);
     }
 
-    /// Poll one CQE (provider mlx5_poll_one owner-bit + opcode dispatch).
-    /// Returns None when empty.
+    /// Poll one CQE (provider mlx5 get_sw_cqe: present iff
+    /// `(op_own & 1) == (cons_index >> log2) & 1` AND opcode != INVALID=0xf
+    /// — the empty check is `owner ^ phase` INVERTED from what you'd guess:
+    /// the kernel's init_cq_frag_buf writes opcode 0xf with owner 0, and HW
+    /// completions carry owner == the CURRENT phase). Returns None when empty.
     pub fn poll(&mut self) -> Result<Option<UvWc>, RingError> {
         let slot = (self.cons_index & (self.cqe_count - 1)) as usize * 64;
         let op_own = self.buf.rd8(slot + CQE_OP_OWN);
         let log2 = self.cqe_count.trailing_zeros();
-        let want_owner = ((self.cons_index >> log2) as u8) & 1;
-        if (op_own & CQE_OWNER_MASK) == want_owner {
+        let phase = ((self.cons_index >> log2) as u8) & 1;
+        let opcode = op_own >> 4;
+        if (op_own & CQE_OWNER_MASK) != phase || opcode == CQE_INVALID {
             return Ok(None);
         }
-        let opcode = op_own >> 4;
         let syndrome = self.buf.rd32be(slot);
         let imm = self.buf.rd32be(slot + CQE_IMM);
         let wc = match opcode {
