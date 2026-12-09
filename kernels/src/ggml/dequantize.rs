@@ -360,13 +360,22 @@ pub fn dequantize_row_tq2_0(blocks: &[BlockTQ2_0], output: &mut [f32]) {
     for (i, blk) in blocks.iter().enumerate() {
         let d = f16_to_f32(blk.d);
         let y = &mut output[i * QK..][..QK];
-        for j in 0..64 {
-            let byte = blk.qs[j];
-            for b in 0..4 {
-                let trit = ((byte >> (b * 2)) & 3) as i32;
-                // 0 -> -1, 1 -> 0, 2 -> +1
-                y[j * 4 + b] = d * (trit - 1) as f32;
+        // ggml geometry (dequantize_row_tq2_0, ggml-quants.c): byte m of
+        // each 32-byte group holds elements group_base + l*32 + m at
+        // bit-pair l -- STRIDE, not 4-consecutive-per-byte (the old
+        // consecutive mapping was a translation bug found by the C-vector
+        // oracle 2026-12-10, wave-1 step 3).
+        let mut idx = 0usize;
+        let mut j = 0;
+        while j < 64 {
+            for l in 0..4 {
+                for m in 0..32 {
+                    let trit = ((blk.qs[j + m] >> (l * 2)) & 3) as i32 - 1;
+                    y[idx] = trit as f32 * d;
+                    idx += 1;
+                }
             }
+            j += 32;
         }
     }
 }
@@ -374,33 +383,47 @@ pub fn dequantize_row_tq2_0(blocks: &[BlockTQ2_0], output: &mut [f32]) {
 pub fn dequantize_row_tq1_0(blocks: &[BlockTQ1_0], output: &mut [f32]) {
     const QK: usize = 256;
     assert_eq!(output.len(), blocks.len() * QK);
+    const POW3: [u8; 6] = [1, 3, 9, 27, 81, 243];
     for (i, blk) in blocks.iter().enumerate() {
         let d = f16_to_f32(blk.d);
         let y = &mut output[i * QK..][..QK];
+        // ggml decode (dequantize_row_tq1_0, ggml-quants.c): 5 trits per
+        // qs byte via the fixed-point cascade xi = ((byte * 3^l mod 256)
+        // * 3) >> 8 (encoder: byte = ceil(q*256/243), most-significant
+        // trit first) -- NOT a raw %3//3 base-3 decomposition (the old
+        // decode was a translation bug found by the C-vector oracle
+        // 2026-12-10). Geometry: qs byte m covers elements l*32+m (first
+        // 32-byte group) then 160+l*16+m (16-byte group); qh byte m
+        // covers 240+l*4+m.
         let mut idx = 0usize;
-        // qs: 48 bytes, 5 trits per byte (base-3)
-        for j in 0..48 {
-            let mut byte = blk.qs[j] as u32;
-            for _b in 0..5 {
-                if idx >= QK {
-                    break;
+        let mut j = 0;
+        while j < 32 {
+            for l in 0..5 {
+                for m in 0..32 {
+                    let q = blk.qs[j + m].wrapping_mul(POW3[l]);
+                    let xi = ((q as u16 * 3) >> 8) as i32;
+                    y[idx] = (xi - 1) as f32 * d;
+                    idx += 1;
                 }
-                let trit = (byte % 3) as i32;
-                byte /= 3;
-                y[idx] = d * (trit - 1) as f32;
-                idx += 1;
             }
+            j += 32;
         }
-        // qh: 4 bytes, 4 trits per byte
-        for j in 0..4 {
-            let mut byte = blk.qh[j] as u32;
-            for _b in 0..4 {
-                if idx >= QK {
-                    break;
+        while j < 48 {
+            for l in 0..5 {
+                for m in 0..16 {
+                    let q = blk.qs[j + m].wrapping_mul(POW3[l]);
+                    let xi = ((q as u16 * 3) >> 8) as i32;
+                    y[idx] = (xi - 1) as f32 * d;
+                    idx += 1;
                 }
-                let trit = (byte % 3) as i32;
-                byte /= 3;
-                y[idx] = d * (trit - 1) as f32;
+            }
+            j += 16;
+        }
+        for l in 0..4 {
+            for m in 0..4 {
+                let q = blk.qh[m].wrapping_mul(POW3[l]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                y[idx] = (xi - 1) as f32 * d;
                 idx += 1;
             }
         }
@@ -1147,8 +1170,11 @@ impl ScalarDequantRegistry {
     /// `ggml_crossval_*_dequantize` tests above, fail-closed on any
     /// differing bit). IQ4_XS/IQ4_NL measured 256/256 bit-exact too
     /// (2026-12-09g) -- the pre-existing 1e-4/1e-5 tolerance gates were
-    /// measuring zero and are now bit-exact gates.
-    pub const COVERED: [super::GgmlType; 8] = [
+    /// measuring zero and are now bit-exact gates. The ternary set
+    /// (Q2_0/TQ2_0/TQ1_0) joined 2026-12-10, wave-1 step 3: 256/256 after
+    /// the TQ2_0 stride-geometry + TQ1_0 fixed-point-cascade mapping
+    /// fixes (the oracle vectors).
+    pub const COVERED: [super::GgmlType; 11] = [
         super::GgmlType::Q4_0,
         super::GgmlType::Q4K,
         super::GgmlType::Q6K,
@@ -1157,6 +1183,9 @@ impl ScalarDequantRegistry {
         super::GgmlType::Q3K,
         super::GgmlType::IQ4XS,
         super::GgmlType::IQ4NL,
+        super::GgmlType::Q2_0,
+        super::GgmlType::TQ2_0,
+        super::GgmlType::TQ1_0,
     ];
 
     pub fn dequantize_row(
@@ -1169,7 +1198,7 @@ impl ScalarDequantRegistry {
         assert!(
             Self::COVERED.contains(&ggml_type),
             "ScalarDequantRegistry: {ggml_type:?} has no bit-exact crossval evidence \
-             (covered: Q4_0/Q4_K/Q6_K/Q5_K/Q2_K/Q3_K/IQ4XS/IQ4NL)"
+             (covered: Q4_0/Q4_K/Q6_K/Q5_K/Q2_K/Q3_K/IQ4XS/IQ4NL/Q2_0/TQ2_0/TQ1_0)"
         );
         dequantize_row(data, output, ggml_type, num_elements)
     }
@@ -1178,11 +1207,13 @@ impl ScalarDequantRegistry {
 impl crate::VerifiedEquivalent<GgmlRefDequant> for ScalarDequantRegistry {
     /// Bit-exact (measured 0 differing bits on every C-vector for every
     /// COVERED format -- scalar-only deterministic op order on both sides;
-    /// the phase-0 Q2_K/Q3_K fixes were gated in at 256/256). The 0.0 bound
+    /// the phase-0 Q2_K/Q3_K fixes were gated in at 256/256, and the
+    /// ternary set at the 2026-12-10 mapping fixes). The 0.0 bound
     /// cites that external crossval evidence, NOT a numerical tolerance
     /// (the ScalarVecDotRegistry/ScalarQuantizeRegistry pattern). Scoped to
-    /// COVERED; the un-listed formats (ternary, micro-FP, grid-indexed IQ*)
-    /// have no dequant C-vectors and are outside this claim.
+    /// COVERED; the un-listed formats (micro-FP, grid-indexed IQ*) have no
+    /// dequant C-vectors and are outside this claim. PrismML Q1_0 is
+    /// tempura-only (no upstream encoder) and stays oracle-less.
     fn max_relative_error() -> f64 {
         0.0
     }
@@ -1190,7 +1221,9 @@ impl crate::VerifiedEquivalent<GgmlRefDequant> for ScalarDequantRegistry {
         "crossval:ggml_crossval_q4_0_dequantize + crossval:ggml_crossval_q4k_dequantize + \
          crossval:ggml_crossval_q6k_dequantize + crossval:ggml_crossval_q5k_dequantize + \
          crossval:ggml_crossval_q2k_dequantize + crossval:ggml_crossval_q3k_dequantize + \
-         crossval:ggml_crossval_iq4xs_dequantize + crossval:ggml_crossval_iq4nl_dequantize"
+         crossval:ggml_crossval_iq4xs_dequantize + crossval:ggml_crossval_iq4nl_dequantize + \
+         crossval:ggml_crossval_q2_0_dequantize + crossval:ggml_crossval_tq2_0_dequantize + \
+         crossval:ggml_crossval_tq1_0_dequantize"
     }
     fn verification_tier() -> crate::VerificationTier {
         crate::VerificationTier::Tested
@@ -1266,14 +1299,19 @@ mod tests {
             qs: [0; 64],
             d: f32_to_f16(1.0),
         };
-        // byte 0: 0b00_01_10_00 = trits [0,2,1,0] = values [-1,+1,0,-1]
+        // byte 0: pairs [0,2,1,0] (LSB pair first) = values [-1,+1,0,-1].
+        // ggml stride geometry: pair l of byte m -> element l*32 + m.
         blk.qs[0] = 0b00_01_10_00;
         let mut out = [0.0f32; 256];
         dequantize_row_tq2_0(&[blk], &mut out);
         assert!((out[0] - (-1.0)).abs() < 0.01);
-        assert!((out[1] - (1.0)).abs() < 0.01);
-        assert!((out[2] - (0.0)).abs() < 0.01);
-        assert!((out[3] - (-1.0)).abs() < 0.01);
+        assert!((out[32] - (1.0)).abs() < 0.01);
+        assert!((out[64] - (0.0)).abs() < 0.01);
+        assert!((out[96] - (-1.0)).abs() < 0.01);
+        // every other element: pair 0 of bytes 1..31 -> trit 0 -> -1
+        for m in 1..32 {
+            assert!((out[m] - (-1.0)).abs() < 0.01);
+        }
     }
 
     fn load_test_vector(name: &str) -> Option<Vec<u8>> {
@@ -1596,6 +1634,80 @@ mod tests {
             exact, k,
             "scalar dequantize_row_q3_K must be bit-exact vs ggml dequantize_row_q3_K \
              (the 398f2a0 aux-shuffle + hmask fix)"
+        );
+    }
+
+    // Ternary dequant crossvals (wave-1 step 3; the vectors gate the
+    // 2026-12-10 mapping fixes: TQ2_0 stride geometry, TQ1_0 fixed-point
+    // cascade -- both were translation bugs vs the ggml encoder).
+    #[test]
+    fn ggml_crossval_q2_0_dequantize() {
+        let Some(q2_0_data) = require_vector("q2_0_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("q2_0_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&q2_0_data, &mut our_deq, super::super::GgmlType::Q2_0, k);
+
+        let mut exact = 0usize;
+        for i in 0..k {
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+        }
+        eprintln!("Q2_0 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_q2_0 must be bit-exact vs ggml dequantize_row_q2_0"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_tq2_0_dequantize() {
+        let Some(tq2_0_data) = require_vector("tq2_0_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("tq2_0_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&tq2_0_data, &mut our_deq, super::super::GgmlType::TQ2_0, k);
+
+        let mut exact = 0usize;
+        for i in 0..k {
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+        }
+        eprintln!("TQ2_0 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_tq2_0 must be bit-exact vs ggml dequantize_row_tq2_0 \
+             (the 2026-12-10 stride-geometry fix)"
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_tq1_0_dequantize() {
+        let Some(tq1_0_data) = require_vector("tq1_0_quantized.bin") else {
+            return;
+        };
+        let ggml_deq = load_f32_vector("tq1_0_dequantized.bin").unwrap();
+        let k = ggml_deq.len();
+        let mut our_deq = vec![0.0f32; k];
+        dequantize_row(&tq1_0_data, &mut our_deq, super::super::GgmlType::TQ1_0, k);
+
+        let mut exact = 0usize;
+        for i in 0..k {
+            if our_deq[i].to_bits() == ggml_deq[i].to_bits() {
+                exact += 1;
+            }
+        }
+        eprintln!("TQ1_0 dequant cross-val: {exact}/{k} bit-exact (bit-exact gate)");
+        assert_eq!(
+            exact, k,
+            "scalar dequantize_row_tq1_0 must be bit-exact vs ggml dequantize_row_tq1_0 \
+             (the 2026-12-10 fixed-point-cascade fix)"
         );
     }
 
@@ -2196,14 +2308,18 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    fn dequant_tq1_0_trit_range() {
+    fn dequant_tq1_0_cascade_trit_range() {
+        // ggml TQ1_0 fixed-point decode: xi = ((byte * 3^l mod 256) * 3)
+        // >> 8 is in [0, 2] for ANY byte and any level l < 5 (the old
+        // harness modeled the dead %3//3 decode, retired with the
+        // mapping fix 2026-12-10).
+        const POW3: [u8; 6] = [1, 3, 9, 27, 81, 243];
         let byte: u8 = kani::any();
-        let mut val = byte as u32;
-        for _i in 0..5u32 {
-            let trit = val % 3;
-            assert!(trit <= 2);
-            val /= 3;
-        }
+        let l: usize = kani::any();
+        kani::assume(l < 5);
+        let q = byte.wrapping_mul(POW3[l]);
+        let xi = ((q as u16 * 3) >> 8) as i32;
+        assert!(xi >= 0 && xi <= 2);
     }
 
     #[kani::proof]

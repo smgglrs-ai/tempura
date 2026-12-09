@@ -4,31 +4,39 @@ use super::helpers::f16_to_f32;
 // -- Q8_0 family (basic quants, QK = 32) ------------------------------------
 
 /// Upstream ggml Q2_0 x Q8_0 dot (QK=64, 18 B/block weight layout; value
-/// = (code-1)*d). Matches llama.cpp's ggml_vec_dot_q2_0_q8_0 reference
-/// class: per-block i32 accumulation of (code-1)*q8, scaled by d*d8 in f32.
+/// = (code-1)*d). Matches llama.cpp's ggml_vec_dot_q2_0_q8_0_generic op
+/// order EXACTLY: per Q8_0 half an i32 accumulation of (code-1)*q8, the
+/// half products accumulated in an f32 per-block sumi (`sumi += d1 *
+/// sumi_block`), scaled once by d0 -- gated bit-exact by the C-vector
+/// crossval. (Was `sumf += sumi * d * d1` per half: semantically the same
+/// dot, a 1-ulp reassociation class vs ggml -- fixed 2026-12-10, wave-1
+/// step 3.)
 pub fn vec_dot_q2_0_q8_0(n: usize, x: &[u8], y: &[BlockQ8_0]) -> f32 {
     const QK: usize = 64;
     const BLOCK_BYTES: usize = 2 + QK / 4;
     assert_eq!(n % QK, 0);
     let nb = n / QK;
     assert!(x.len() >= nb * BLOCK_BYTES);
-    assert!(y.len() >= nb);
+    assert!(y.len() >= nb * 2);
     // Two Q8_0 blocks (32 el) per Q2_0 block (64 el), each with its own scale.
     let mut sumf = 0.0f32;
     for i in 0..nb {
         let off = i * BLOCK_BYTES;
-        let d = f16_to_f32(u16::from_le_bytes([x[off], x[off + 1]]));
+        let d0 = f16_to_f32(u16::from_le_bytes([x[off], x[off + 1]]));
         let qs = &x[off + 2..off + BLOCK_BYTES];
+        let mut sumi = 0.0f32;
         for half in 0..2 {
             let yb = &y[i * 2 + half];
-            let mut sumi: i32 = 0;
+            let d1 = f16_to_f32(yb.d);
+            let mut sumi_block: i32 = 0;
             for j in 0..QK / 2 {
                 let jj = half * (QK / 2) + j;
                 let q = (qs[jj / 4] >> ((jj % 4) * 2)) & 0x03;
-                sumi += (q as i32 - 1) * yb.qs[j] as i32;
+                sumi_block += (q as i32 - 1) * yb.qs[j] as i32;
             }
-            sumf += sumi as f32 * d * f16_to_f32(yb.d);
+            sumi += d1 * sumi_block as f32;
         }
+        sumf += d0 * sumi;
     }
     sumf
 }
@@ -533,16 +541,25 @@ pub fn vec_dot_tq2_0_q8_k(n: usize, x: &[BlockTQ2_0], y: &[BlockQ8K]) -> f32 {
     assert_eq!(n % QK, 0);
     let mut sumf = 0.0f32;
     for i in 0..nb {
-        let d = f16_to_f32(x[i].d) * y[i].d;
         let mut isum = 0i32;
-        for j in 0..64 {
-            let byte = x[i].qs[j];
-            for b in 0..4 {
-                let trit = ((byte >> (b * 2)) & 3) as i32 - 1;
-                isum += trit * y[i].qs[j * 4 + b] as i32;
+        // ggml geometry (quantize_row_tq2_0_ref packs x[m + n*32] at
+        // bit-pair n of byte m): byte m of each 32-byte group holds
+        // elements group_base + l*32 + m at bit-pair l -- a STRIDE
+        // mapping, not 4-consecutive-per-byte. The old consecutive
+        // mapping was a translation bug (found by the C-vector oracle
+        // 2026-12-10, wave-1 step 3: dot 4.43 vs ggml 40.18).
+        let mut j = 0;
+        while j < 64 {
+            for l in 0..4 {
+                for m in 0..32 {
+                    let trit = ((x[i].qs[j + m] >> (l * 2)) & 3) as i32 - 1;
+                    isum += trit * y[i].qs[j * 4 + l * 32 + m] as i32;
+                }
             }
+            j += 32;
         }
-        sumf += d * isum as f32;
+        let d = y[i].d * f16_to_f32(x[i].d);
+        sumf += isum as f32 * d;
     }
     sumf
 }
@@ -551,36 +568,49 @@ pub fn vec_dot_tq1_0_q8_k(n: usize, x: &[BlockTQ1_0], y: &[BlockQ8K]) -> f32 {
     const QK: usize = 256;
     let nb = n / QK;
     assert_eq!(n % QK, 0);
+    const POW3: [u8; 6] = [1, 3, 9, 27, 81, 243];
     let mut sumf = 0.0f32;
     for i in 0..nb {
-        let d = f16_to_f32(x[i].d) * y[i].d;
         let mut isum = 0i32;
-        let mut idx = 0usize;
-        for j in 0..48 {
-            let mut byte = x[i].qs[j] as u32;
-            for _b in 0..5 {
-                if idx >= QK {
-                    break;
+        // ggml decode (ggml-cpu/quants.c ggml_vec_dot_tq1_0_q8_K_generic):
+        // the encoder packs 5 trits per qs byte in the fixed-point form
+        // byte = ceil(q * 256 / 243), q <= 242 -- the decode is the
+        // cascade xi = ((byte * 3^l mod 256) * 3) >> 8 (l-th trit,
+        // most-significant first), NOT a raw base-3 %3//3 decomposition.
+        // qs geometry: byte m of the 32-byte group covers elements
+        // l*32 + m (group 0), then 160 + l*16 + m (16-byte group);
+        // qh byte m covers elements 240 + l*4 + m. The old %3//3
+        // little-endian consecutive decode was a translation bug (dot
+        // 6.64 vs ggml -107.53; found by the C-vector oracle 2026-12-10).
+        let mut j = 0;
+        while j < 32 {
+            for l in 0..5 {
+                for m in 0..32 {
+                    let q = x[i].qs[j + m].wrapping_mul(POW3[l]);
+                    let xi = ((q as u16 * 3) >> 8) as i32;
+                    isum += (xi - 1) * y[i].qs[j * 5 + l * 32 + m] as i32;
                 }
-                let trit = (byte % 3) as i32 - 1;
-                byte /= 3;
-                isum += trit * y[i].qs[idx] as i32;
-                idx += 1;
+            }
+            j += 32;
+        }
+        while j < 48 {
+            for l in 0..5 {
+                for m in 0..16 {
+                    let q = x[i].qs[j + m].wrapping_mul(POW3[l]);
+                    let xi = ((q as u16 * 3) >> 8) as i32;
+                    isum += (xi - 1) * y[i].qs[j * 5 + l * 16 + m] as i32;
+                }
+            }
+            j += 16;
+        }
+        for l in 0..4 {
+            for m in 0..4 {
+                let q = x[i].qh[m].wrapping_mul(POW3[l]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                isum += (xi - 1) * y[i].qs[240 + l * 4 + m] as i32;
             }
         }
-        for j in 0..4 {
-            let mut byte = x[i].qh[j] as u32;
-            for _b in 0..4 {
-                if idx >= QK {
-                    break;
-                }
-                let trit = (byte % 3) as i32 - 1;
-                byte /= 3;
-                isum += trit * y[i].qs[idx] as i32;
-                idx += 1;
-            }
-        }
-        sumf += d * isum as f32;
+        sumf += isum as f32 * (f16_to_f32(x[i].d) * y[i].d);
     }
     sumf
 }
@@ -1303,7 +1333,7 @@ pub struct ScalarVecDotRegistry;
 impl ScalarVecDotRegistry {
     /// Formats with bit-exact C-vector crossval evidence
     /// (tests-ggml vectors + the `crossval` test module in this file).
-    pub const COVERED: [super::GgmlType; 7] = [
+    pub const COVERED: [super::GgmlType; 10] = [
         super::GgmlType::Q4_0,
         super::GgmlType::Q8_0,
         super::GgmlType::Q4K,
@@ -1311,6 +1341,13 @@ impl ScalarVecDotRegistry {
         super::GgmlType::Q6K,
         super::GgmlType::Q2K,
         super::GgmlType::Q3K,
+        // Ternary set (wave-1 step 3, 2026-12-10): the TQ2_0/TQ1_0 dots
+        // were mapping bugs and the Q2_0 dot a 1-ulp reassociation until
+        // the oracle landed -- all three now measure ulps=0 single-block
+        // AND multi-block vs the ggml scalar generics.
+        super::GgmlType::Q2_0,
+        super::GgmlType::TQ2_0,
+        super::GgmlType::TQ1_0,
     ];
 
     pub fn vec_dot(
@@ -1324,7 +1361,7 @@ impl ScalarVecDotRegistry {
         assert!(
             Self::COVERED.contains(&weight_type),
             "ScalarVecDotRegistry: {weight_type:?} has no bit-exact crossval evidence \
-             (covered: Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K)"
+             (covered: Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q2_0/TQ2_0/TQ1_0)"
         );
         vec_dot(n, result, vx, vy, weight_type)
     }
@@ -1346,7 +1383,10 @@ impl crate::VerifiedEquivalent<GgmlGenericVecDot> for ScalarVecDotRegistry {
          crossval:ggml_crossval_dot_q4k_mb + crossval:ggml_crossval_dot_q5k + \
          crossval:ggml_crossval_dot_q5k_mb + crossval:ggml_crossval_dot_q6k + \
          crossval:ggml_crossval_dot_q6k_mb + crossval:ggml_crossval_dot_q2k + \
-         crossval:ggml_crossval_dot_q3k"
+         crossval:ggml_crossval_dot_q3k + crossval:ggml_crossval_dot_q2_0 + \
+         crossval:ggml_crossval_dot_q2_0_mb + crossval:ggml_crossval_dot_tq2_0 + \
+         crossval:ggml_crossval_dot_tq2_0_mb + crossval:ggml_crossval_dot_tq1_0 + \
+         crossval:ggml_crossval_dot_tq1_0_mb"
     }
     fn verification_tier() -> crate::VerificationTier {
         crate::VerificationTier::Tested
@@ -1566,6 +1606,106 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod prop_tests {
+    use super::super::helpers::f16_to_f32;
+    use super::super::quantize::{quantize_row_q8_0, quantize_row_q8_k};
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Any finite f16 bit pattern (magnitude < 0x7C00), random sign: the
+    /// scale decode is exact and the value-range bound checkable in f64.
+    fn finite_f16_bits() -> impl Strategy<Value = u16> {
+        (0u16..0x7C00, any::<bool>()).prop_map(|(m, neg)| if neg { m | 0x8000 } else { m })
+    }
+
+    fn act_row(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    proptest! {
+        /// Q2_0 value range: |dot| <= |d0| * (|d1_lo| + |d1_hi|) * 8192 --
+        /// per half |sumi_block| <= 32 * 2 * 128 (code value <= 2, |q8| <=
+        /// 127) -- the f32 scale-multiply property the integer provers
+        /// cannot take. The activation scales come from the REAL
+        /// quantizer (quantize overwrites d), read back after.
+        #[test]
+        fn prop_q2_0_dot_value_range(d0 in finite_f16_bits(), payload in [any::<u8>(); 16]) {
+            let mut x = Vec::with_capacity(18);
+            x.extend_from_slice(&d0.to_le_bytes());
+            x.extend_from_slice(&payload);
+            let act = act_row(64, 0xABCD);
+            let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; 2];
+            quantize_row_q8_0(&act, &mut q8);
+            let d1_abs: f64 = q8
+                .iter()
+                .map(|blk| (f16_to_f32(blk.d) as f64).abs())
+                .sum();
+            let dot = vec_dot_q2_0_q8_0(64, &x, &q8) as f64;
+            let bound = (f16_to_f32(d0) as f64).abs() * d1_abs * 8192.0;
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
+
+        /// TQ2_0 value range: per 256-block |isum| <= 256 * 2 * 127, one
+        /// f32 scale product d16 * dy per block (dy = the real quantizer's
+        /// super-block scale).
+        #[test]
+        fn prop_tq2_0_dot_value_range(d16 in finite_f16_bits(), payload in [any::<u8>(); 64]) {
+            let x = [BlockTQ2_0 { qs: payload, d: d16 }];
+            let act = act_row(256, 0x1234);
+            let mut q8k = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+            quantize_row_q8_k(&act, &mut q8k);
+            let dy = q8k[0].d as f64;
+            let dot = vec_dot_tq2_0_q8_k(256, &x, &q8k) as f64;
+            let bound = (f16_to_f32(d16) as f64).abs() * dy.abs() * 256.0 * 2.0 * 127.0;
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
+
+        /// TQ1_0 value range: trits in {-1, 0, +1} -> per 256-block
+        /// |isum| <= 256 * 127 (codes decoding to 0 contribute nothing).
+        #[test]
+        fn prop_tq1_0_dot_value_range(d16 in finite_f16_bits(), qs in [any::<u8>(); 48], qh in [any::<u8>(); 4]) {
+            let x = [BlockTQ1_0 { qs, qh, d: d16 }];
+            let act = act_row(256, 0x5678);
+            let mut q8k = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+            quantize_row_q8_k(&act, &mut q8k);
+            let dy = q8k[0].d as f64;
+            let dot = vec_dot_tq1_0_q8_k(256, &x, &q8k) as f64;
+            let bound = (f16_to_f32(d16) as f64).abs() * dy.abs() * 256.0 * 127.0;
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
+
+        /// Q1_0 value range: signs +-1 -> per 32-element half
+        /// |sumi_block| <= 32 * 127; four halves per weight block.
+        #[test]
+        fn prop_q1_0_dot_value_range(d0 in finite_f16_bits(), payload in [any::<u8>(); 16]) {
+            let x = [BlockQ1_0 { qs: payload, d: d0 }];
+            let act = act_row(128, 0x9ABC);
+            let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; 4];
+            quantize_row_q8_0(&act, &mut q8);
+            let d1_abs: f64 = q8
+                .iter()
+                .map(|blk| (f16_to_f32(blk.d) as f64).abs())
+                .sum();
+            let dot = vec_dot_q1_0_q8_0(128, &x, &q8) as f64;
+            let bound = (f16_to_f32(d0) as f64).abs() * d1_abs * 32.0 * 127.0;
+            prop_assert!(dot.abs() <= bound, "dot {dot} exceeds bound {bound}");
+            prop_assert!(dot.is_finite());
+        }
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -1728,6 +1868,108 @@ mod kani_proofs {
         };
         let _ = vec_dot_tq2_0_q8_k(256, &[x], &[y]);
     }
+
+    #[kani::proof]
+    #[kani::unwind(65)]
+    fn vec_dot_tq1_0_q8_k_no_panic() {
+        let x = BlockTQ1_0 {
+            // Concrete f16 scale (1.0): a symbolic u16 index into the
+            // 65536-entry f16_to_f32 table is the documented 12-20 GB SAT
+            // wall; the payload stays fully symbolic (the indexing safety
+            // of the fixed-point cascade decode + the stride geometry).
+            qs: kani::any(),
+            qh: kani::any(),
+            d: 0x3C00,
+        };
+        let y = BlockQ8K {
+            d: 0.5,
+            qs: kani::any(),
+            bsums: kani::any(),
+        };
+        let _ = vec_dot_tq1_0_q8_k(256, &[x], &[y]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn vec_dot_q2_0_q8_0_no_panic() {
+        // One 18-byte Q2_0 block (concrete f16 scale 1.0 in the first two
+        // bytes, symbolic payload) x two Q8_0 halves (concrete scales).
+        let mut x = [0u8; 18];
+        x[0] = 0x00;
+        x[1] = 0x3C;
+        x[2..].fill_with(|| kani::any());
+        let ys = [
+            BlockQ8_0 {
+                d: 0x3C00,
+                qs: kani::any(),
+            },
+            BlockQ8_0 {
+                d: 0x3C00,
+                qs: kani::any(),
+            },
+        ];
+        let _ = vec_dot_q2_0_q8_0(64, &x, &ys);
+    }
+
+    #[kani::proof]
+    fn q2_0_code_value_range() {
+        // Q2_0 element decode: 2-bit code c from any byte/pair offset,
+        // value = c - 1 in [-1, 2] (the {-1, 0, +1} ternary subset plus
+        // ggml's +2 level -- code 3 is a legal encoding).
+        let byte: u8 = kani::any();
+        let pair: usize = kani::any();
+        kani::assume(pair < 4);
+        let code = ((byte >> (pair * 2)) & 0x03) as i32;
+        assert!(code >= 0 && code <= 3);
+        let value = code - 1;
+        assert!(value >= -1 && value <= 2);
+        // element jj lives in byte jj/4 (<= 15) at bit-pair (jj%4)*2 (< 8)
+        let jj: usize = kani::any();
+        kani::assume(jj < 64);
+        assert!(jj / 4 < 16);
+        assert!((jj % 4) * 2 < 8);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(48)]
+    fn vec_dot_q1_0_q8_0_no_panic() {
+        // PrismML Q1_0 (tempura-only): one 128-element block = 16 payload
+        // bytes + f16 scale, x four Q8_0 halves (concrete scales).
+        let x = BlockQ1_0 {
+            qs: kani::any(),
+            d: 0x3C00,
+        };
+        let ys = [
+            BlockQ8_0 {
+                d: 0x3C00,
+                qs: kani::any(),
+            },
+            BlockQ8_0 {
+                d: 0x3C00,
+                qs: kani::any(),
+            },
+            BlockQ8_0 {
+                d: 0x3C00,
+                qs: kani::any(),
+            },
+            BlockQ8_0 {
+                d: 0x3C00,
+                qs: kani::any(),
+            },
+        ];
+        let _ = vec_dot_q1_0_q8_0(128, &[x], &ys);
+    }
+
+    #[kani::proof]
+    fn q1_0_sign_value_range() {
+        // Q1_0 element decode: the weight is sign(bit) * 1, in {-1, +1}
+        // -- the pure ternary-bipolar case (no zero level).
+        let byte: u8 = kani::any();
+        let bit: usize = kani::any();
+        kani::assume(bit < 8);
+        let sign = if (byte >> bit) & 1 == 1 { 1i32 } else { -1 };
+        assert!(sign == -1 || sign == 1);
+    }
 }
 
 #[cfg(test)]
@@ -1783,6 +2025,75 @@ mod q2_0_tests {
         let got = vec_dot_q2_0_q8_0(k, &w, &q8);
         assert!(
             (got - ref_dot).abs() < 1e-3 * ref_dot.abs().max(1.0),
+            "got {got} vs ref {ref_dot}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod q1_0_tests {
+    use super::*;
+
+    /// PrismML Q1_0 (tempura-only format, no upstream encoder): the
+    /// in-tree oracle is internal consistency — vec_dot vs the dequant
+    /// reference on random blocks. The element mapping (byte*8 + bit,
+    /// value sign(bit)) is pinned here + by the Kani/Verus range lemmas;
+    /// real-model evidence is the recorded Bonsai ppl validation via the
+    /// engine's typed paths.
+    #[test]
+    fn vec_dot_q1_0_q8_0_matches_dequant_reference() {
+        use super::super::blocks::{BlockQ1_0, BlockQ8_0};
+        use super::super::quantize::quantize_row_q8_0;
+        let k = 512usize; // 4 blocks of 128
+        fn next(rng: &mut u64) -> u64 {
+            *rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *rng
+        }
+        fn rand_f32(rng: &mut u64) -> f32 {
+            ((next(rng) >> 33) as f64 / u32::MAX as f64 - 0.5) as f32 * 2.0
+        }
+        let mut rng = 2718281828u64;
+        let nb = k / 128;
+        let mut w = vec![BlockQ1_0 {
+            d: 0,
+            qs: [0; 16],
+        }; nb];
+        for blk in w.iter_mut() {
+            blk.d = super::super::helpers::f32_to_f16(0.5 + rand_f32(&mut rng).abs() * 2.0);
+            for j in 0..16 {
+                blk.qs[j] = (next(&mut rng) >> 33) as u8;
+            }
+        }
+        let act: Vec<f32> = (0..k).map(|_| rand_f32(&mut rng)).collect();
+        let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; k / 32];
+        quantize_row_q8_0(&act, &mut q8);
+
+        // reference: dequantized weights dotted with the Q8_0-dequantized
+        // activations in f64 (the vec_dot's exact integer part makes the
+        // f32 gap tiny; the 1e-3 band is the q2_0-test class).
+        let mut w_f32 = vec![0.0f32; k];
+        super::super::dequantize::dequantize_row_q1_0(
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, nb * 18) },
+            &mut w_f32,
+            k,
+        );
+        let mut a_f32 = vec![0.0f32; k];
+        for (i, blk) in q8.iter().enumerate() {
+            let d = super::super::helpers::f16_to_f32(blk.d);
+            for j in 0..32 {
+                a_f32[i * 32 + j] = blk.qs[j] as f32 * d;
+            }
+        }
+        let ref_dot: f64 = w_f32
+            .iter()
+            .zip(a_f32.iter())
+            .map(|(a, b)| *a as f64 * *b as f64)
+            .sum();
+        let got = vec_dot_q1_0_q8_0(k, &w, &q8);
+        assert!(
+            (got as f64 - ref_dot).abs() < 1e-3 * ref_dot.abs().max(1.0),
             "got {got} vs ref {ref_dot}"
         );
     }
@@ -1992,6 +2303,80 @@ mod crossval {
             "q4_0_mb_weights.bin",
             "q4_0_mb_activations.bin",
             "q4_0_mb_ggml_dot.bin",
+        );
+    }
+
+    // Ternary arms (wave-1 step 3; vectors generated by the extended
+    // gen_test_vectors.c against the pinned llama.cpp checkout).
+    #[test]
+    fn ggml_crossval_dot_q2_0() {
+        check_dot(
+            "Q2_0 x Q8_0 dot",
+            GgmlType::Q2_0,
+            256,
+            "q2_0_quantized.bin",
+            "q2_0_q8_0_activations.bin",
+            "q2_0_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_q2_0_mb() {
+        check_dot(
+            "Q2_0 x Q8_0 mb dot",
+            GgmlType::Q2_0,
+            1024,
+            "q2_0_mb_weights.bin",
+            "q2_0_mb_activations.bin",
+            "q2_0_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_tq2_0() {
+        check_dot(
+            "TQ2_0 x Q8_K dot",
+            GgmlType::TQ2_0,
+            256,
+            "tq2_0_quantized.bin",
+            "tq2_0_q8k_activations.bin",
+            "tq2_0_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_tq2_0_mb() {
+        check_dot(
+            "TQ2_0 x Q8_K mb dot",
+            GgmlType::TQ2_0,
+            1024,
+            "tq2_0_mb_weights.bin",
+            "tq2_0_mb_activations.bin",
+            "tq2_0_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_tq1_0() {
+        check_dot(
+            "TQ1_0 x Q8_K dot",
+            GgmlType::TQ1_0,
+            256,
+            "tq1_0_quantized.bin",
+            "tq1_0_q8k_activations.bin",
+            "tq1_0_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_tq1_0_mb() {
+        check_dot(
+            "TQ1_0 x Q8_K mb dot",
+            GgmlType::TQ1_0,
+            1024,
+            "tq1_0_mb_weights.bin",
+            "tq1_0_mb_activations.bin",
+            "tq1_0_mb_ggml_dot.bin",
         );
     }
 }

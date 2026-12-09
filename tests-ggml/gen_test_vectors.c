@@ -27,6 +27,16 @@ void quantize_row_iq4_nl_ref(const float *x, void *y, int64_t k);
 void quantize_row_iq4_xs_ref(const float *x, void *y, int64_t k);
 void dequantize_row_iq4_nl(const void *x, float *y, int64_t k);
 void dequantize_row_iq4_xs(const void *x, float *y, int64_t k);
+// Ternary formats (upstream ggml: TQ1_0/TQ2_0 from the TriLM/BitNet
+// ternary-packing PR; upstream Q2_0 = the group-64 2-bit format the
+// PrismML Bonsai models use). NOTE: PrismML Q1_0 has NO upstream
+// counterpart -- it is tempura-only and stays OUT of this oracle.
+void quantize_row_q2_0_ref(const float *x, void *y, int64_t k);
+void dequantize_row_q2_0(const void *x, float *y, int64_t k);
+void quantize_row_tq2_0_ref(const float *x, void *y, int64_t k);
+void dequantize_row_tq2_0(const void *x, float *y, int64_t k);
+void quantize_row_tq1_0_ref(const float *x, void *y, int64_t k);
+void dequantize_row_tq1_0(const void *x, float *y, int64_t k);
 
 // ggml's CPU backend requires one-time init before its vec_dot kernels
 // produce values (without it they silently return 0 — found 2026-12-09).
@@ -42,6 +52,9 @@ void ggml_vec_dot_q5_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, 
 void ggml_vec_dot_q6_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 void ggml_vec_dot_q2_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 void ggml_vec_dot_q3_K_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_q2_0_q8_0_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_tq2_0_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_tq1_0_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 
 static void write_file(const char *name, const void *data, size_t len) {
     FILE *f = fopen(name, "wb");
@@ -279,6 +292,102 @@ int main() {
         free(q3k_data); free(q8k_data);
     }
 
+    // -- Ternary quants (wave-1 step 3 oracle extension) -----------------
+    // Upstream Q2_0: QK=64, 18 B/block ({ f16 d; u8 qs[16] }, d FIRST).
+    // Values are (code-1)*d with code = 2 bits/element, x Q8_0 activations.
+    {
+        const int k = 256;
+        float src[256];
+        gen_activations(src, k, 61);
+
+        size_t q2_0_bytes = (k / 64) * 18;
+        void *q2_0_data = calloc(1, q2_0_bytes);
+        quantize_row_q2_0_ref(src, q2_0_data, k);
+
+        float deq[256];
+        dequantize_row_q2_0(q2_0_data, deq, k);
+
+        size_t q8_bytes = (k / 32) * 34;
+        void *q8_data = calloc(1, q8_bytes);
+        quantize_row_q8_0_ref(src, q8_data, k);
+
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_q2_0_q8_0_generic(k, &ggml_dot, sizeof(float), q2_0_data, 18, q8_data, 34, 1);
+
+        write_file("q2_0_src.bin", src, k * sizeof(float));
+        write_file("q2_0_quantized.bin", q2_0_data, q2_0_bytes);
+        write_file("q2_0_dequantized.bin", deq, k * sizeof(float));
+        write_file("q2_0_q8_0_activations.bin", q8_data, q8_bytes);
+        write_file("q2_0_ggml_dot.bin", &ggml_dot, sizeof(float));
+        printf("  Q2_0 ggml_dot = %.6f\n", ggml_dot);
+
+        free(q2_0_data); free(q8_data);
+    }
+
+    // -- TQ2_0: QK_K=256, 66 B/block ({ u8 qs[64]; f16 d }, d LAST).
+    // 2 bits/trit, byte m of each 32-byte group holds elements m + n*32
+    // (bit-pair n). x Q8_K activations.
+    {
+        const int k = 256;
+        float src[256];
+        gen_activations(src, k, 71);
+
+        size_t tq2_0_bytes = 66;
+        void *tq2_0_data = calloc(1, tq2_0_bytes);
+        quantize_row_tq2_0_ref(src, tq2_0_data, k);
+
+        float deq[256];
+        dequantize_row_tq2_0(tq2_0_data, deq, k);
+
+        size_t q8k_bytes = 292;
+        void *q8k_data = calloc(1, q8k_bytes);
+        quantize_row_q8_K_ref(src, q8k_data, k);
+
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_tq2_0_q8_K_generic(k, &ggml_dot, sizeof(float), tq2_0_data, 66, q8k_data, 292, 1);
+
+        write_file("tq2_0_src.bin", src, k * sizeof(float));
+        write_file("tq2_0_quantized.bin", tq2_0_data, tq2_0_bytes);
+        write_file("tq2_0_dequantized.bin", deq, k * sizeof(float));
+        write_file("tq2_0_q8k_activations.bin", q8k_data, q8k_bytes);
+        write_file("tq2_0_ggml_dot.bin", &ggml_dot, sizeof(float));
+        printf("  TQ2_0 ggml_dot = %.6f\n", ggml_dot);
+
+        free(tq2_0_data); free(q8k_data);
+    }
+
+    // -- TQ1_0: QK_K=256, 54 B/block ({ u8 qs[48]; u8 qh[4]; f16 d }).
+    // 5 trits/byte (qs) + 4 trits/byte (qh), base-3 with the 243->256
+    // fixed-point scaling; the decode is the pow3 cascade. x Q8_K.
+    {
+        const int k = 256;
+        float src[256];
+        gen_activations(src, k, 83);
+
+        size_t tq1_0_bytes = 54;
+        void *tq1_0_data = calloc(1, tq1_0_bytes);
+        quantize_row_tq1_0_ref(src, tq1_0_data, k);
+
+        float deq[256];
+        dequantize_row_tq1_0(tq1_0_data, deq, k);
+
+        size_t q8k_bytes = 292;
+        void *q8k_data = calloc(1, q8k_bytes);
+        quantize_row_q8_K_ref(src, q8k_data, k);
+
+        float ggml_dot = 0.0f;
+        ggml_vec_dot_tq1_0_q8_K_generic(k, &ggml_dot, sizeof(float), tq1_0_data, 54, q8k_data, 292, 1);
+
+        write_file("tq1_0_src.bin", src, k * sizeof(float));
+        write_file("tq1_0_quantized.bin", tq1_0_data, tq1_0_bytes);
+        write_file("tq1_0_dequantized.bin", deq, k * sizeof(float));
+        write_file("tq1_0_q8k_activations.bin", q8k_data, q8k_bytes);
+        write_file("tq1_0_ggml_dot.bin", &ggml_dot, sizeof(float));
+        printf("  TQ1_0 ggml_dot = %.6f\n", ggml_dot);
+
+        free(tq1_0_data); free(q8k_data);
+    }
+
     // -- Multi-block arms (k = 1024; catches block-stride bugs) ---------
     {
         const int k = 1024;
@@ -340,6 +449,48 @@ int main() {
             write_file("q4_0_mb_activations.bin", a, a_bytes);
             write_file("q4_0_mb_ggml_dot.bin", &dot, sizeof(float));
             printf("  Q4_0 mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
+        // Q2_0 x Q8_0, 16 blocks
+        {
+            size_t w_bytes = 16 * 18, a_bytes = 32 * 34;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_q2_0_ref(src, w, k);
+            quantize_row_q8_0_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_q2_0_q8_0_generic(k, &dot, sizeof(float), w, 18, a, 34, 1);
+            write_file("q2_0_mb_weights.bin", w, w_bytes);
+            write_file("q2_0_mb_activations.bin", a, a_bytes);
+            write_file("q2_0_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  Q2_0 mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
+        // TQ2_0 x Q8_K, 4 blocks
+        {
+            size_t w_bytes = 4 * 66, a_bytes = 4 * 292;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_tq2_0_ref(src, w, k);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_tq2_0_q8_K_generic(k, &dot, sizeof(float), w, 66, a, 292, 1);
+            write_file("tq2_0_mb_weights.bin", w, w_bytes);
+            write_file("tq2_0_mb_activations.bin", a, a_bytes);
+            write_file("tq2_0_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  TQ2_0 mb ggml_dot = %.6f\n", dot);
+            free(w); free(a);
+        }
+        // TQ1_0 x Q8_K, 4 blocks
+        {
+            size_t w_bytes = 4 * 54, a_bytes = 4 * 292;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_tq1_0_ref(src, w, k);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f;
+            ggml_vec_dot_tq1_0_q8_K_generic(k, &dot, sizeof(float), w, 54, a, 292, 1);
+            write_file("tq1_0_mb_weights.bin", w, w_bytes);
+            write_file("tq1_0_mb_activations.bin", a, a_bytes);
+            write_file("tq1_0_mb_ggml_dot.bin", &dot, sizeof(float));
+            printf("  TQ1_0 mb ggml_dot = %.6f\n", dot);
             free(w); free(a);
         }
     }

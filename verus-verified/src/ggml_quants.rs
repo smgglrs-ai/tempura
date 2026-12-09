@@ -320,46 +320,152 @@ proof fn tq2_0_trit_range(byte: u8, shift: nat)
 }
 
 // ============================================================================
-// 7. TQ1_0 base-3 decomposition
+// 7. TQ1_0 fixed-point cascade decode (the ggml form)
 // ============================================================================
+//
+// ggml encodes 5 trits per qs byte as byte = ceil(q * 256 / 243), q <= 242
+// (q big-endian in base 3); the decode extracts the l-th trit (l = 0 most
+// significant) via the cascade xi = ((byte * 3^l mod 256) * 3) >> 8.
+// The OLD lemmas here modeled a raw %3//3 little-endian decomposition -- a
+// decode that no live code performs since the wave-1 step 3 mapping fix
+// (the C-vector oracle caught it: dot 6.95 vs ggml -107.53); retired with
+// the fix.
 
-// Each step of the base-3 decomposition produces a trit in [0, 2]
-proof fn tq1_0_single_trit(val: nat)
-    ensures (val % 3) <= 2,
+spec fn pow3(level: nat) -> nat
+    decreases level,
+{
+    if level == 0 { 1 } else { 3 * pow3((level - 1) as nat) }
+}
+
+// The cascade step: for ANY u8 q (including any wrapped product
+// byte * 3^l mod 256), the fixed-point trit extraction
+// ((q * 3) >> 8) is in [0, 2]. A per-byte tautology over a fully-inlined
+// expression (the hint sees no ambient context).
+proof fn tq1_0_cascade_trit_in_range(q: u8)
+    ensures ((q as nat) * 3) / 256 <= 2,
+{
+    assert((q as nat) * 3 <= 765) by (nonlinear_arith)
+        requires (q as nat) <= 255;
+    assert(((q as nat) * 3) / 256 <= 2) by (nonlinear_arith)
+        requires (q as nat) * 3 <= 765;
+}
+
+// The wrap: byte * 3^level mod 256 lands in the u8 range for ANY level
+// (the pow3 value is irrelevant to the range claim -- the mod bounds are
+// native division axioms).
+proof fn tq1_0_cascade_wrap_is_u8(byte: u8, level: nat)
+    ensures ((byte as nat) * pow3(level)) % 256 <= 255,
 {
 }
 
-// Full 5-trit decomposition: for any byte < 243, all 5 extracted trits are in [0, 2]
-proof fn tq1_0_base3_decomposition(byte: nat)
-    requires byte < 243,
+// The stride-geometry y-index formulas of vec_dot_tq1_0_q8_k stay inside a
+// 256-element block for every loop position. NOTE the per-group stride:
+// the 32-byte group levels cover 32 elements (l*32), the 16-byte group
+// levels cover 16 (l*16) -- the y-index is j*5 + stride(j)*l + m.
+proof fn tq1_0_element_index_in_bounds(j: nat, l: nat, m: nat)
+    requires
+        j == 0 || j == 32,
+        l < 5,
+        (if j == 0 { m < 32 } else { m < 16 }),
+    ensures
+        j * 5 + (if j == 0 { l * 32 } else { l * 16 }) + m < 256,
+{
+    if j == 0 {
+        assert(j * 5 + l * 32 + m < 256) by (nonlinear_arith)
+            requires j == 0, l < 5, m < 32;
+    } else {
+        assert(j * 5 + l * 16 + m < 256) by (nonlinear_arith)
+            requires j == 32, l < 5, m < 16;
+    }
+}
+
+// The vec_dot's y-index equals the dequant's SEQUENTIAL write position for
+// the same (group, level, byte) -- the mapping pin of the 2026-12-10 fix
+// (the structural == sequential discipline of the Q2_K/Q3_K lemmas).
+proof fn tq1_0_vecdot_index_is_dequant_position(j: nat, l: nat, m: nat)
+    requires
+        j == 0 || j == 32,
+        l < 5,
+        (if j == 0 { m < 32 } else { m < 16 }),
     ensures ({
-        let t0 = byte % 3;
-        let v1 = byte / 3;
-        let t1 = v1 % 3;
-        let v2 = v1 / 3;
-        let t2 = v2 % 3;
-        let v3 = v2 / 3;
-        let t3 = v3 % 3;
-        let v4 = v3 / 3;
-        let t4 = v4 % 3;
-        &&& t0 <= 2
-        &&& t1 <= 2
-        &&& t2 <= 2
-        &&& t3 <= 2
-        &&& t4 <= 2
-        // 3^5 = 243, so v4/3 < 3 means t4 < 3
-        &&& v4 < 81
+        let idx: nat = j * 5 + (if j == 0 { l * 32 } else { l * 16 }) + m;
+        let seq: nat = if j == 0 { l * 32 + m } else { 160 + l * 16 + m };
+        &&& idx < 256
+        &&& seq == idx
     }),
 {
-    // byte < 243 = 3^5
-    // v1 = byte / 3 < 81 = 3^4
-    // v2 = v1 / 3 < 27 = 3^3
-    // v3 = v2 / 3 < 9 = 3^2
-    // v4 = v3 / 3 < 3 = 3^1
-    assert(byte / 3 < 81) by (nonlinear_arith) requires byte < 243;
-    assert(byte / 3 / 3 < 27) by (nonlinear_arith) requires byte < 243;
-    assert(byte / 3 / 3 / 3 < 9) by (nonlinear_arith) requires byte < 243;
-    assert(byte / 3 / 3 / 3 / 3 < 3) by (nonlinear_arith) requires byte < 243;
+    if j == 0 {
+        assert(j * 5 + l * 32 + m < 256) by (nonlinear_arith)
+            requires j == 0, l < 5, m < 32;
+    } else {
+        assert(j * 5 + l * 16 + m < 256) by (nonlinear_arith)
+            requires j == 32, l < 5, m < 16;
+    }
+}
+
+// The qh tail: 4 bytes x 4 levels, y-index 240 + l*4 + m (240 == 48*5,
+// the elements past the qs groups). Linear in l, m from the requires.
+proof fn tq1_0_qh_mapping_in_bounds(l: nat, m: nat)
+    requires l < 4 && m < 4,
+    ensures
+        240 + l * 4 + m < 256,
+        48 * 5 + l * 4 + m == 240 + l * 4 + m,
+{
+}
+
+// ============================================================================
+// 7b. TQ2_0 stride geometry (the 2026-12-10 mapping pin)
+// ============================================================================
+
+// ggml packs x[m + n*32] at bit-pair n of byte m in each 32-byte group:
+// pair l of byte m in group j (j in {0, 32}) multiplies/lands at element
+// j*4 + l*32 + m -- which equals the dequant loop's SEQUENTIAL write
+// position for the same (j, l, m). The old consecutive mapping
+// (byte*4 + pair) was the translation bug (dot 4.43 vs ggml 40.18).
+proof fn tq2_0_element_mapping_matches_ggml(j: nat, l: nat, m: nat)
+    requires
+        j == 0 || j == 32,
+        l < 4,
+        m < 32,
+    ensures ({
+        let idx: nat = j * 4 + l * 32 + m;
+        let seq: nat = if j == 0 { l * 32 + m } else { 128 + l * 32 + m };
+        &&& idx < 256
+        &&& seq == idx
+    }),
+{
+}
+
+// ============================================================================
+// 7c. Q2_0 (upstream group-64) code range + element mapping
+// ============================================================================
+
+// Q2_0: 2-bit code per element, value = code - 1 in [-1, 2] ({-1, 0, +1}
+// ternary plus ggml's +2 level); element jj lives at byte jj/4, bit-pair
+// (jj%4)*2 -- identical formulas in vec_dot and dequant.
+proof fn q2_0_code_range(byte: u8, pair: nat)
+    requires pair < 4,
+    ensures ({
+        let shift: u8 = (pair * 2) as u8;
+        let code: u8 = (byte >> shift) & 0x03u8;
+        let value: int = (code as int) - 1;
+        &&& code <= 3
+        &&& value >= -1int
+        &&& value <= 2int
+    }),
+{
+    assert(forall |b: u8, s: u8| s < 8 ==>
+        #[trigger] ((b >> s) & 0x03u8) <= 3u8) by (bit_vector);
+}
+
+// Structural (where the byte stream stores the element) equals the
+// sequential position: byte jj/4 covers exactly elements [4*(jj/4), 4*(jj/4)+4)
+proof fn q2_0_element_mapping_matches_ggml(jj: nat)
+    requires jj < 64,
+    ensures
+        jj / 4 < 16,
+        4 * (jj / 4) <= jj < 4 * (jj / 4) + 4,
+{
 }
 
 // ============================================================================

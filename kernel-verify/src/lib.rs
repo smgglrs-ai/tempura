@@ -412,6 +412,13 @@ pub enum VecDotFormat {
     Q4KQ8K,
     /// Q6_K weights x Q8_K activations (QK_K = 256)
     Q6KQ8K,
+    /// Upstream Q2_0 weights x Q8_0 activations (QK = 64, the Bonsai
+    /// format; two Q8_0 halves per weight block) -- wave-1 step 3
+    Q2_0Q8_0,
+    /// TQ2_0 weights x Q8_K activations (QK_K = 256, stride geometry)
+    TQ2_0Q8K,
+    /// TQ1_0 weights x Q8_K activations (QK_K = 256, fixed-point cascade)
+    TQ1_0Q8K,
 }
 
 impl VecDotFormat {
@@ -420,6 +427,8 @@ impl VecDotFormat {
         match self {
             VecDotFormat::Q4_0Q8_0 | VecDotFormat::Q8_0Q8_0 => 32,
             VecDotFormat::Q4KQ8K | VecDotFormat::Q6KQ8K => 256,
+            VecDotFormat::Q2_0Q8_0 => 64,
+            VecDotFormat::TQ2_0Q8K | VecDotFormat::TQ1_0Q8K => 256,
         }
     }
 
@@ -431,6 +440,9 @@ impl VecDotFormat {
             VecDotFormat::Q8_0Q8_0 => GgmlType::Q8_0,
             VecDotFormat::Q4KQ8K => GgmlType::Q4K,
             VecDotFormat::Q6KQ8K => GgmlType::Q6K,
+            VecDotFormat::Q2_0Q8_0 => GgmlType::Q2_0,
+            VecDotFormat::TQ2_0Q8K => GgmlType::TQ2_0,
+            VecDotFormat::TQ1_0Q8K => GgmlType::TQ1_0,
         }
     }
 }
@@ -489,6 +501,12 @@ pub enum DequantFormat {
     Q3K,
     /// IQ4_XS weights (QK_K = 256)
     IQ4XS,
+    /// Upstream Q2_0 weights (QK = 64, 18-byte blocks, the Bonsai format)
+    Q2_0,
+    /// TQ2_0 weights (QK_K = 256, stride geometry)
+    TQ2_0,
+    /// TQ1_0 weights (QK_K = 256, fixed-point cascade)
+    TQ1_0,
 }
 
 impl DequantFormat {
@@ -496,6 +514,7 @@ impl DequantFormat {
     pub fn block_size(&self) -> usize {
         match self {
             DequantFormat::Q4_0 | DequantFormat::IQ4NL => 32,
+            DequantFormat::Q2_0 => 64,
             _ => 256,
         }
     }
@@ -512,6 +531,9 @@ impl DequantFormat {
             DequantFormat::Q2K => GgmlType::Q2K,
             DequantFormat::Q3K => GgmlType::Q3K,
             DequantFormat::IQ4XS => GgmlType::IQ4XS,
+            DequantFormat::Q2_0 => GgmlType::Q2_0,
+            DequantFormat::TQ2_0 => GgmlType::TQ2_0,
+            DequantFormat::TQ1_0 => GgmlType::TQ1_0,
         }
     }
 }
@@ -788,7 +810,9 @@ fn blocks_to_bytes<T: Copy>(blocks: &[T]) -> Vec<u8> {
 }
 
 fn make_vec_dot_weights(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
-    use tempura_kernels::ggml::blocks::{BlockQ4_0, BlockQ4K, BlockQ6K, BlockQ8_0};
+    use tempura_kernels::ggml::blocks::{
+        BlockQ2_0, BlockQ4_0, BlockQ4K, BlockQ6K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
+    };
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let f16_scale = |rng: &mut rand::rngs::StdRng| {
         half::f16::from_f32(0.01 + rng.random::<f32>() * 0.5).to_bits()
@@ -833,6 +857,36 @@ fn make_vec_dot_weights(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
                 .collect();
             blocks_to_bytes(&blocks)
         }
+        // Upstream Q2_0 (the Bonsai format): any payload bit pattern is a
+        // decodable 2-bit code; d lives in the first two bytes.
+        VecDotFormat::Q2_0Q8_0 => {
+            let blocks: Vec<BlockQ2_0> = (0..n / 64)
+                .map(|_| BlockQ2_0 {
+                    d: f16_scale(&mut rng),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        VecDotFormat::TQ2_0Q8K => {
+            let blocks: Vec<BlockTQ2_0> = (0..n / 256)
+                .map(|_| BlockTQ2_0 {
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                    d: f16_scale(&mut rng),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        VecDotFormat::TQ1_0Q8K => {
+            let blocks: Vec<BlockTQ1_0> = (0..n / 256)
+                .map(|_| BlockTQ1_0 {
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
+                    d: f16_scale(&mut rng),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
     }
 }
 
@@ -841,12 +895,13 @@ fn make_vec_dot_activations(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
     match format {
-        VecDotFormat::Q4_0Q8_0 | VecDotFormat::Q8_0Q8_0 => {
+        VecDotFormat::Q4_0Q8_0 | VecDotFormat::Q8_0Q8_0 | VecDotFormat::Q2_0Q8_0 => {
             let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n / 32];
             tempura_kernels::ggml::quantize::quantize_row_q8_0(&src, &mut blocks);
             blocks_to_bytes(&blocks)
         }
-        VecDotFormat::Q4KQ8K | VecDotFormat::Q6KQ8K => {
+        VecDotFormat::Q4KQ8K | VecDotFormat::Q6KQ8K | VecDotFormat::TQ2_0Q8K
+        | VecDotFormat::TQ1_0Q8K => {
             let mut blocks = vec![
                 BlockQ8K {
                     d: 0.0,
@@ -1054,6 +1109,34 @@ fn make_dequant_weights(format: DequantFormat, n: usize, seed: u64) -> Vec<u8> {
                     scales_h: rng.random::<u16>(),
                     scales_l: std::array::from_fn(|_| rng.random::<u8>()),
                     qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::Q2_0 => {
+            let blocks: Vec<BlockQ2_0> = (0..n / 64)
+                .map(|_| BlockQ2_0 {
+                    d: f16_scale(&mut rng),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::TQ2_0 => {
+            let blocks: Vec<BlockTQ2_0> = (0..n / 256)
+                .map(|_| BlockTQ2_0 {
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                    d: f16_scale(&mut rng),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        DequantFormat::TQ1_0 => {
+            let blocks: Vec<BlockTQ1_0> = (0..n / 256)
+                .map(|_| BlockTQ1_0 {
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
+                    d: f16_scale(&mut rng),
                 })
                 .collect();
             blocks_to_bytes(&blocks)
@@ -1725,6 +1808,14 @@ mod tests {
             VecDotFormat::Q8_0Q8_0,
             VecDotFormat::Q4KQ8K,
             VecDotFormat::Q6KQ8K,
+            // Ternary set (wave-1 step 3): the formats whose crossval arms
+            // are now bit-exact vs the ggml scalar generics. No AVX2 twin
+            // exists for these -- the registry arm is the ONLY x86 impl,
+            // so the self arm also exercises the dispatch for each new
+            // format.
+            VecDotFormat::Q2_0Q8_0,
+            VecDotFormat::TQ2_0Q8K,
+            VecDotFormat::TQ1_0Q8K,
         ] {
             let ty = format.ggml_type();
             let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
@@ -1818,6 +1909,16 @@ mod tests {
                             cast::<BlockQ6K>(w, n / 256),
                             cast::<BlockQ8K>(a, n / 256),
                         ),
+                        // No AVX2 twin exists for the ternary formats
+                        // (the scalar registry arm is the only x86 impl);
+                        // the loop list never selects them -- fail closed
+                        // if that ever changes without a kernel to
+                        // compare against.
+                        ternary @ (VecDotFormat::Q2_0Q8_0
+                        | VecDotFormat::TQ2_0Q8K
+                        | VecDotFormat::TQ1_0Q8K) => {
+                            unreachable!("no AVX2 fast path for {ternary:?}")
+                        }
                     }
                 }
             };
@@ -1904,6 +2005,13 @@ mod tests {
                         cast::<BlockQ6K>(w, n / 256),
                         cast::<BlockQ8K>(a, n / 256),
                     ),
+                    // No AVX2 dispatch wrapper exists for the ternary
+                    // formats; the loop list never selects them.
+                    ternary @ (VecDotFormat::Q2_0Q8_0
+                    | VecDotFormat::TQ2_0Q8K
+                    | VecDotFormat::TQ1_0Q8K) => {
+                        unreachable!("no AVX2 dispatch for {ternary:?}")
+                    }
                 }
             };
             let bs = format.block_size();
@@ -2061,6 +2169,12 @@ mod tests {
             DequantFormat::Q2K,
             DequantFormat::Q3K,
             DequantFormat::IQ4XS,
+            // Ternary set (wave-1 step 3): COVERED since the 2026-12-10
+            // mapping fixes; the self arm exercises the fail-closed
+            // registry dispatch for each.
+            DequantFormat::Q2_0,
+            DequantFormat::TQ2_0,
+            DequantFormat::TQ1_0,
         ] {
             let ty = format.ggml_type();
             let scalar =
@@ -2105,6 +2219,9 @@ mod tests {
             DequantFormat::Q2K,
             DequantFormat::Q3K,
             DequantFormat::IQ4XS,
+            DequantFormat::Q2_0,
+            DequantFormat::TQ2_0,
+            DequantFormat::TQ1_0,
         ] {
             let ty = format.ggml_type();
             let via_row = |w: &[u8], out: &mut [f32], n: usize| dequantize_row(w, out, ty, n);
