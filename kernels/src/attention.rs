@@ -1168,6 +1168,107 @@ fn decode_one_head(
 /// kv_start: first KV step to attend to (0 = full cache, kv_len-w = sliding window of size w).
 #[cfg(feature = "cpu")]
 #[allow(clippy::too_many_arguments)]
+/// Bit-identical PARALLEL twin of `naive_attention` (TP round 26): the
+/// (batch, head, seq) items are fully independent, so the inference
+/// pool partitions them; each item computes EXACTLY the naive body —
+/// same scores vector including the masked NEG_INF entries, same
+/// softmax call, same V accumulation order — so every gate fingerprint
+/// computed through `naive_attention` is preserved by construction.
+/// WHY: the sharded TP forward ran the single-threaded reference at
+/// prefill shapes and a 512-token chunk took ~9s (the dominant serving
+/// wall; found in round 26's measurement — decode was already parallel
+/// via `par_attention_decode`).
+pub fn par_attention_prefill(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    output: &mut [f32],
+    batch: usize,
+    seq_len: usize,
+    kv_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    window: Option<usize>,
+) {
+    let heads_per_group = num_heads / num_kv_heads;
+    let items = batch * num_heads * seq_len;
+    if items <= 1 || kv_len < 64 {
+        // Not worth the pool round-trip; run the original single-threaded
+        // body (identical numerics).
+        naive_attention(
+            q,
+            k,
+            v,
+            output,
+            batch,
+            seq_len,
+            kv_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            window,
+            dot_f32,
+        )
+        .ok();
+        return;
+    }
+    let q_ptr = q.as_ptr();
+    let k_ptr = k.as_ptr();
+    let v_ptr = v.as_ptr();
+    let out_ptr = output.as_mut_ptr();
+    crate::inference_pool::par_run(items, move |start, end| {
+        // Per-item scratch, allocated once per pool worker range.
+        let mut scores = vec![0.0f32; kv_len];
+        let mut softmax_in = vec![0.0f32; kv_len];
+        for item in start..end {
+            let b = item / (num_heads * seq_len);
+            let rem = item % (num_heads * seq_len);
+            let h = rem / seq_len;
+            let s = rem % seq_len;
+            let kv_h = h / heads_per_group;
+            let q_offset = ((b * seq_len + s) * num_heads + h) * head_dim;
+            let q_vec = unsafe { std::slice::from_raw_parts(q_ptr.add(q_offset), head_dim) };
+            let cache_offset = kv_len - seq_len;
+            let causal_limit = cache_offset + s;
+            let window_start = match window {
+                Some(w) if causal_limit >= w => causal_limit - w + 1,
+                _ => 0,
+            };
+            for (kv_s, score) in scores.iter_mut().enumerate() {
+                if kv_s > causal_limit || kv_s < window_start {
+                    *score = f32::NEG_INFINITY;
+                    continue;
+                }
+                let k_offset = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim;
+                let k_vec = unsafe { std::slice::from_raw_parts(k_ptr.add(k_offset), head_dim) };
+                *score = dot_f32(q_vec, k_vec) * scale;
+            }
+            softmax_in.copy_from_slice(&scores);
+            crate::ggml::ops_llama::soft_max_rows_f32(
+                &softmax_in,
+                &mut scores,
+                None,
+                kv_len,
+                1.0,
+            );
+            let o_offset = ((b * seq_len + s) * num_heads + h) * head_dim;
+            let out_row =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.add(o_offset), head_dim) };
+            for d in 0..head_dim {
+                let mut val = 0.0f32;
+                for (kv_s, &score) in scores.iter().enumerate() {
+                    let v_offset = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim + d;
+                    val += score * unsafe { *v_ptr.add(v_offset) };
+                }
+                out_row[d] = val;
+            }
+        }
+    });
+}
+
 pub fn par_attention_decode(
     q: &[f32],
     k: &[f32],

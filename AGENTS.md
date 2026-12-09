@@ -110,6 +110,50 @@ The GB10s have NO github ssh access — sync via git bundles
   blocked by QK_K block alignment); server wiring + TP=3 real-model +
   MoE/qwen4 sharding are the recorded follow-ups. The raw-UCX bypass
   is DEFERRED BY DECISION (2026-12-09): keep UCX and NIXL.
+  ROUND 26 (2026-12-09, branch tp-serve): MULTI-RANK SERVING —
+  `tempura serve --tp-world N --tp-rank R --tp-coord H:P --tp-ctrl
+  H:P` (feature nixl, GGUF, --device cpu). Rank 0 binds BOTH TCP
+  sidecars (ring bootstrap — the p24 MdExchange pattern via tp-ring's
+  coordinator_on — and the request-fanout control hub), serves HTTP
+  (tokenizer/queueing stay on rank 0; the generic model is an unloaded
+  stub, generation intercepts in api.rs before has_weights); workers
+  connect, HELLO, and execute broadcast FORWARD/DROP frames against
+  their own shard-local sessions (greedy = the argmax collective;
+  sampled/penalized = the logits allgather + rank-0 sampler with the
+  mono emit/penalty semantics). ONE dedicated rank-0 engine thread =
+  the collective issue order (single-session-per-step v1: the batch
+  scheduler, prefix caching, spec decode, logprobs/tools stay
+  monolithic-only; session cap TEMPURA_TP_MAX_SESSIONS=8 with clean
+  503s; SSE prefix-delta streaming per the PD discipline). GATE
+  scripts/tp-server-equivalence.sh: TP=2 (two processes, loopback
+  NIXL) text-identical vs the monolithic server on Qwen3-0.6B-Q8_0 —
+  greedy completions, 3-concurrent, completions streaming (TP stream
+  vs mono non-stream: mono /v1/completions ignores stream — the PD
+  gate's shape), chat non-stream + chat stream-vs-stream; the sampled
+  arm is smoke-only (the sum-order class at the draw, recorded). The
+  mono arm pins the TP v1 f32-KV storage class via TEMPURA_CPU_KV_F32
+  (TP v1 rejects use_f16_kv at the engine gate). TWO TRANSPORT BUGS
+  FOUND+FIXED BY THE GATE (both in tp-ring/nixl.rs): (1) the
+  serving-shape deadlock — a forward returns with in-flight writes
+  whose notification AMs only THIS side's UCX worker flushes, and a
+  worker blocking on its control socket never progresses them
+  (flush_grace now drains to a clean pass, data+ack writes, and both
+  serving sides flush after every forward); (2) the v1 flush_grace
+  DISCARDED drained notifications — a tag arriving while the peer sat
+  in its post-forward flush was lost and its next collective hung
+  (drain_notifs_into_arrivals now feeds the persistent arrivals queue,
+  shared with poll_arrival). PERF (fishtank x86, Qwen3-0.6B Q8_0):
+  TP=2 DECODE 13.2-15.3 vs mono 12.4-12.7 tok/s (TP WINS ~1.1x);
+  prefill pp512 TP=2 1098-1211 vs mono 3243-3310 tok/s — loopback
+  ring-bound (TEMPURA_TP_PREFILL_CHUNK=256 is the sweep optimum; the
+  cross-node fabric re-measure is queued with the GB10 items). The
+  serving fixes that paid: par_attention_prefill (the bit-identical
+  parallel twin of naive_attention — the round-24 fingerprint
+  5fbf433ef1a48679 preserved EXACTLY on the real model; the sharded
+  forward's single-threaded reference attention was a 9.2s/512-token
+  wall) and TEMPURA_POOL_THREADS (each rank pins cores/world workers
+  before the OnceLock pool initializes — two full-size spin pools
+  contended so badly that TP=2 prefill ran 8x under mono).
 
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
@@ -1362,6 +1406,13 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 - [x] Prometheus metrics, OpenTelemetry export (`otlp` feature), readiness,
       black-box /health/inference, API-key auth, timeouts, graceful shutdown
 - [x] Deterministic replay via traces
+- [x] Multi-rank TP serving (round 26): `--tp-world/--tp-rank/--tp-coord/
+      --tp-ctrl` — rank 0 serves OpenAI-compatible HTTP through the sharded
+      forward over the NIXL/UCX ring, workers execute broadcast frames;
+      greedy (argmax collective) + sampled decode, non-streaming + SSE,
+      session cap with 503s; gated text-identical vs the monolithic server
+      (scripts/tp-server-equivalence.sh); v1 single-session-per-step (no
+      batch scheduler/prefix-cache/spec on the TP path — recorded scope)
 
 **CPU inference**
 - [x] llama.cpp ggml CPU backend translation (ops, repack, tinyBLAS sgemm,
