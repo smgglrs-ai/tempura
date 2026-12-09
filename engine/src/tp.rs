@@ -1043,39 +1043,60 @@ fn attention_partial(
     let mut attn_out = vec![0.0f32; seq_len * dims.q_loc];
     let scale = config.layer_attn_scale(hd);
     // Gemma-3 5:1 sliding/global interleave: SWA layers run the windowed
-    // kernel (mirroring the mono f32 path).
-    match config.layer_sliding_window(layer) {
-        Some(win) => CpuAttention
-            .forward_windowed(
-                &q,
-                &k_cache,
-                &v_cache,
-                &mut attn_out,
-                1,
-                seq_len,
-                kv_len,
-                dims.heads_loc,
-                dims.kv_heads_loc,
-                hd,
-                scale,
-                win,
-            )
-            .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
-        None => CpuAttention
-            .forward(
-                &q,
-                &k_cache,
-                &v_cache,
-                &mut attn_out,
-                1,
-                seq_len,
-                kv_len,
-                dims.heads_loc,
-                dims.kv_heads_loc,
-                hd,
-                scale,
-            )
-            .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+    // kernel (mirroring the mono f32 path). seq>1 runs the round-26
+    // PARALLEL prefill twin (bit-identical to the reference kernel per
+    // item — the single-threaded naive path was the serving prefill
+    // wall); m=1 keeps the decode kernel.
+    let window = config.layer_sliding_window(layer);
+    if seq_len > 1 {
+        tempura_kernels::attention::par_attention_prefill(
+            &q,
+            k_cache,
+            v_cache,
+            &mut attn_out,
+            1,
+            seq_len,
+            kv_len,
+            dims.heads_loc,
+            dims.kv_heads_loc,
+            hd,
+            scale,
+            window,
+        );
+    } else {
+        match window {
+            Some(win) => CpuAttention
+                .forward_windowed(
+                    &q,
+                    k_cache,
+                    v_cache,
+                    &mut attn_out,
+                    1,
+                    seq_len,
+                    kv_len,
+                    dims.heads_loc,
+                    dims.kv_heads_loc,
+                    hd,
+                    scale,
+                    win,
+                )
+                .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+            None => CpuAttention
+                .forward(
+                    &q,
+                    k_cache,
+                    v_cache,
+                    &mut attn_out,
+                    1,
+                    seq_len,
+                    kv_len,
+                    dims.heads_loc,
+                    dims.kv_heads_loc,
+                    hd,
+                    scale,
+                )
+                .map_err(|e| TpError(format!("attention rank {rank}: {e}")))?,
+        }
     }
 
     let mut partial = vec![0.0f32; seq_len * h];
