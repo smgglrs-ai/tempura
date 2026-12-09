@@ -935,7 +935,12 @@ impl EngineTask {
                     if store.try_enqueue(kv, &prompt, salt.clone()) {
                         return; // the snapshot thread completes the store
                     }
-                    eprintln!("[engine] prefix-cache store: sync fallback for {id}");
+                    // The ceiling / no-free-slot / seq-already-advanced
+                    // cases all land here by design; the sync store
+                    // below re-checks and stores what it can.
+                    eprintln!(
+                        "[engine] prefix-cache store: sync fallback for {id} (prompt_len={len})"
+                    );
                 }
                 // Synchronous fallback: sync the host mirror, then snapshot
                 // in the POOL'S OWN dtype (raw f16/e4m3 bits -- identity
