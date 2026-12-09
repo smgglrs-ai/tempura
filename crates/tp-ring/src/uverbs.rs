@@ -437,6 +437,42 @@ extern "C" {
     ) -> *mut core::ffi::c_void;
 }
 
+/// mmio_flush_writes() — provider mmio.h: after every WC doorbell the
+/// provider flushes the write-combining buffer OUT to the device. On
+/// aarch64 that is a dsb oshST (OUTER-shareable — Rust's fence(SeqCst) is
+/// only dmb ishSt, which the device may never observe); on x86, sfence.
+/// THE INTERMITTENT PLAIN-WRITE RACE: 64 back-to-back doorbells toggle two
+/// 256B-apart BF windows = two pending WC lines; without the flush the HCA
+/// can consume doorbell N+1 before N (the provider's exact documented race,
+/// their mmio_flush_writes comment) — the mis-ordered WQE stream reads as
+/// req_remote_invalid_request + zero completions, and whether it bites is
+/// a per-run race, which is why the same shape passed single-posted and
+/// failed in bursts, and_FLAKED between identical runs.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn mmio_flush_writes() {
+    unsafe { core::arch::asm!("dsb oshst") }
+}
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn mmio_flush_writes() {
+    unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) }
+}
+
+/// mmio_wc_start() — order the doorbell record store before the MMIO WC
+/// sequence (aarch64: dsb ishst; x86: a compiler-reordering-only compiler
+/// fence which the SeqCst fences surrounding the doorbell already cover).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn mmio_wc_start() {
+    unsafe { core::arch::asm!("dsb ishst") }
+}
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn mmio_wc_start() {
+    std::sync::atomic::fence(Ordering::Release);
+}
+
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2; // Linux PROT_* — 0x4 is PROT_EXEC! The prior
 // 0x4 made every UAR mapping read+exec and the doorbell write SIGSEGV'd.
@@ -1379,9 +1415,8 @@ impl UvQp {
         cq.note_send_tag(wqe_counter, tag);
 
         // mlx5_post_send_db: db record first, barrier, then the MMIO ring.
-        fence(Ordering::Release);
         self.dbrec.wr32be(SND_DBR * 4, self.cur_post & 0xffff);
-        fence(Ordering::SeqCst);
+        mmio_wc_start();
         // The doorbell = the WQE's first 8 bytes; write the SAME raw bytes as
         // ONE 64-bit store — the BF/UAR doorbell is consumed as a single
         // transaction (two 32-bit stores can combine/reorder in WC memory).
@@ -1392,7 +1427,7 @@ impl UvQp {
             (self.bf_reg.add(self.bf_offset) as *mut u64)
                 .write_unaligned(db_hi as u64 | (db_lo as u64) << 32);
         }
-        fence(Ordering::SeqCst);
+        mmio_flush_writes();
         self.bf_offset ^= self.bf_buf_size; // provider toggle
         Ok(())
     }
