@@ -31229,6 +31229,57 @@ impl CutileGpuModel {
         );
     }
 
+    /// Labels aligned with [`Self::q4_graph_fingerprint`]'s push order
+    /// (TEMPURA_Q4_POOL_STATS attribution of stale re-captures).
+    fn q4_graph_fp_names(&self, session: &InferenceSession) -> Vec<&'static str> {
+        let rs_guard = self.q4_res.borrow();
+        let mut names = vec![
+            "res",
+            "block",
+            "zeros_inj",
+            "qsa_cells",
+            "qsa_table",
+            "qsa_stage",
+            "qsa_kraw_stage",
+            "qsa_off",
+            "shared_silu",
+            "qsa_meta",
+            "qsa_pool_a",
+            "qsa_pool_b",
+            "qsa_table_pool",
+            "ple_emb",
+        ];
+        if let Some(rs) = rs_guard.as_ref() {
+            for _ in 0..rs.gdn_geom.len() {
+                names.extend_from_slice(&["gdn_state", "gdn_hist0", "gdn_hist1"]);
+            }
+        }
+        if session.q4_ple_dev.is_some() {
+            names.push("ple_hist0");
+            names.push("ple_hist1");
+        }
+        if let Some(sd) = session.q4_qsa_dev.as_ref() {
+            for _ in &sd.slots {
+                names.extend_from_slice(&["qsa_k", "qsa_v", "qsa_pooled", "qsa_idx_raw"]);
+            }
+        }
+        if self.qwen4s.borrow().is_some() {
+            names.extend_from_slice(&[
+                "st_x",
+                "st_sel_expert",
+                "st_sel_weight",
+                "st_route_bias",
+                "st_g_out",
+                "st_u_out",
+                "st_silu_scratch",
+                "st_down_stage",
+                "st_slots",
+                "st_router_out",
+            ]);
+        }
+        names
+    }
+
     fn q4_graph_fingerprint(&self, rs: &Qwen4ResGpu, session: &InferenceSession) -> Vec<u64> {
         let mut fp = Vec::new();
         let mut push = |p: Option<u64>| fp.push(p.unwrap_or(0));
@@ -31593,7 +31644,25 @@ impl CutileGpuModel {
                 };
                 let sg = session.q4_graph.as_mut().unwrap();
                 if sg.graph.as_ref().unwrap().fp != fp_now {
-                    eprintln!("[q4-graph] cached graph stale -- re-capturing");
+                    if std::env::var("TEMPURA_Q4_POOL_STATS").is_ok() {
+                        let old = &sg.graph.as_ref().unwrap().fp;
+                        let names = self.q4_graph_fp_names(session);
+                        let changed: Vec<String> = old
+                            .iter()
+                            .zip(fp_now.iter())
+                            .enumerate()
+                            .filter(|(_, (a, b))| a != b)
+                            .map(|(i, _)| {
+                                format!("{}({})", names.get(i).copied().unwrap_or("?"), i)
+                            })
+                            .collect();
+                        eprintln!(
+                            "[q4-graph] cached graph stale -- re-capturing (changed: {})",
+                            changed.join(", ")
+                        );
+                    } else {
+                        eprintln!("[q4-graph] cached graph stale -- re-capturing");
+                    }
                     sg.graph = None;
                     sg.warmups = 0;
                 }
