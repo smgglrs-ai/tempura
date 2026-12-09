@@ -540,6 +540,13 @@ impl TpEngine {
                     .map_err(|e| format!("{e}"))?,
             )
         };
+        // THE SERVING-SHAPE FLUSH (round 26): this rank's forward can
+        // return with in-flight writes whose NOTIFICATION AMs are only
+        // flushed by THIS side's UCX worker — between requests the
+        // engine thread blocks on the request channel with nobody
+        // progressing the agent, and the worker's symmetric stall
+        // deadlocks the peer (found by the concurrent-request gate).
+        self.cluster.ring.flush_grace(0);
         if trace {
             eprintln!(
                 "tp-trace r0: seq={seq} sid={sid} DONE fwd in {:.3}s",
@@ -805,6 +812,11 @@ pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
                 if trace {
                     eprintln!("tp-trace w: seq={seq} sid={sid} DONE fwd");
                 }
+                // The serving-shape flush: this worker blocks on the
+                // control socket after the frame — pending notification
+                // AMs / ack writes must be progressed HERE or the peer's
+                // next collective deadlocks (round 26).
+                ring.flush_grace(50);
                 let (ok, err) = match res {
                     Ok(()) => (true, String::new()),
                     Err(e) => (false, e),

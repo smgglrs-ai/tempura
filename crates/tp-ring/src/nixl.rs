@@ -231,19 +231,54 @@ impl NixlWire {
         Ok(l)
     }
 
-    /// Drive UCX worker progress for a grace period before process exit:
-    /// notification AMs for completed writes are flushed by the SENDER's
-    /// worker — exiting immediately after the last collective can drop one
-    /// and deadlock the peer (found on the fabric, 2026-12-08: rank 1
-    /// waited forever for tag 19 of the final iteration).
+    /// Drive UCX worker progress, bounded by a grace period. Round 26
+    /// serving semantics: progress until NOTHING is in flight (every
+    /// posted write completed AND its notification AM had a progress
+    /// pass — the notif AMs are flushed by THIS side's worker), or the
+    /// deadline. The original round-22 fabric bug: exiting right after
+    /// the last collective can drop a pending notif and deadlock the
+    /// peer; the serving shape (a worker blocking on its control socket
+    /// between forwards, with nobody else progressing this agent) makes
+    /// that drop PERMANENT — found by the concurrent-request server
+    /// gate, 2026-12-09. `ms == 0` still performs one full pass.
     fn flush_grace_inner(&mut self, ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-        while std::time::Instant::now() < deadline {
+        // Require one FULL pass with nothing in flight AFTER the drain:
+        // the final write's completion (during poll_completion) releases
+        // its notification AM, which then needs one more progress pass to
+        // actually go out.
+        let mut clean_pass = false;
+        loop {
             if let Err(e) = self.agent.get_notifications(&mut self.notifs, None) {
                 eprintln!("flush_grace: get_notifications: {e:?}");
                 return;
             }
             let _ = self.notifs.take_notifs();
+            let _ = self.poll_completion();
+            // Drain completed ack writes too: an in-flight ack at forward
+            // end would stall the peer's slot backpressure with nobody
+            // progressing this agent (the same serving-shape hazard).
+            for r in self.ack_reqs.iter_mut() {
+                if let Some(req) = r {
+                    if let Ok(st) = self.agent.get_xfer_status(req) {
+                        if st == XferStatus::Success {
+                            *r = None;
+                        }
+                    }
+                }
+            }
+            let acks_busy = self.ack_reqs.iter().any(|r| r.is_some());
+            if self.data_reqs.is_empty() && !acks_busy {
+                if clean_pass {
+                    return;
+                }
+                clean_pass = true;
+                continue;
+            }
+            clean_pass = false;
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
