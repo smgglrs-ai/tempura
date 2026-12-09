@@ -872,14 +872,21 @@ impl CutileDeltaNet {
         }
     }
 
-    /// Push `extra` fresh buffers for EVERY size class currently in the
-    /// pool (the CUDA-graph capture pass holds some buffers the eager
-    /// ret discipline returns -- a mid-capture take miss is a synced
-    /// alloc, which is capture-illegal). Called before begin_capture.
+    /// Top every size class currently in the pool up to AT LEAST
+    /// `extra` FREE buffers. DEPTH-BOUNDED, not additive (the
+    /// 2026-12-09 multi-session OOM -- see CutileQwen4::deepen_pool).
     pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
         let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
         for n in keys {
-            for _ in 0..extra {
+            loop {
+                let have = self
+                    .bufs
+                    .borrow()
+                    .get(&n)
+                    .map_or(0, |v: &Vec<Tensor<f32>>| v.len());
+                if have >= extra {
+                    break;
+                }
                 let t = api::zeros::<f32>(&[n])
                     .sync_on(stream)
                     .expect("CutileDeltaNet::deepen_pool: alloc failed");

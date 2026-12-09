@@ -800,14 +800,30 @@ impl CutileQwen4 {
         }
     }
 
-    /// Push `extra` fresh buffers for EVERY size class currently in the
-    /// pool (the CUDA-graph capture pass holds some buffers the eager
-    /// ret discipline returns -- a mid-capture take miss is a synced
-    /// alloc, which is capture-illegal). Called before begin_capture.
+    /// Top every size class currently in the pool up to AT LEAST
+    /// `extra` FREE buffers (the CUDA-graph capture pass holds some
+    /// buffers the eager ret discipline returns -- the break-meta
+    /// Arcs, the logits buffer; a mid-capture take miss is a synced
+    /// alloc, which is capture-illegal). DEPTH-BOUNDED, not additive:
+    /// a class already at depth >= `extra` gets NOTHING (the
+    /// 2026-12-09 multi-session OOM: the additive form grew the pools
+    /// ~340 MB per session capture -- sessions dropped, the size
+    /// classes never shrank, the engine OOM-panicked at ~6-8 sessions;
+    /// a take miss past the target still falls back to the
+    /// capture-legal raw alloc, so under-supply degrades, never
+    /// fails). Called before begin_capture.
     pub fn deepen_pool(&self, stream: &Arc<Stream>, extra: usize) {
         let keys: Vec<usize> = self.bufs.borrow().keys().copied().collect();
         for n in keys {
-            for _ in 0..extra {
+            loop {
+                let have = self
+                    .bufs
+                    .borrow()
+                    .get(&n)
+                    .map_or(0, |v: &Vec<Tensor<f32>>| v.len());
+                if have >= extra {
+                    break;
+                }
                 let t = api::zeros::<f32>(&[n])
                     .sync_on(stream)
                     .expect("CutileQwen4::deepen_pool: alloc failed");
@@ -859,6 +875,30 @@ mod tests {
                 ((h >> 33) as i32 % 2001) as f32 / 1000.0 - 1.0
             })
             .collect()
+    }
+
+    /// deepen_pool is DEPTH-BOUNDED: repeated captures must not grow
+    /// the pool past the target depth (the multi-session OOM: the
+    /// additive form retained ~340 MB per session capture forever).
+    #[test]
+    fn q4_deepen_pool_is_depth_bounded() {
+        let (_d, stream) = dev_stream();
+        let p = CutileQwen4::new();
+        // seed one size class the way an eager step would
+        p.ret(api::zeros::<f32>(&[64]).sync_on(&stream).unwrap());
+        p.deepen_pool(&stream, 6);
+        let (classes, bufs, _) = p.pool_stats();
+        assert_eq!(classes, 1);
+        assert_eq!(bufs, 6);
+        // a second session's capture: NOTHING added
+        p.deepen_pool(&stream, 6);
+        let (_, bufs2, _) = p.pool_stats();
+        assert_eq!(bufs2, 6);
+        // a failed capture's unwind dropped buffers: re-topped, not
+        // stacked
+        p.deepen_pool(&stream, 6);
+        let (_, bufs3, _) = p.pool_stats();
+        assert_eq!(bufs3, 6);
     }
 
     fn sigmoid(x: f32) -> f32 {
