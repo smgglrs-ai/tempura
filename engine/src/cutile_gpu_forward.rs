@@ -31211,12 +31211,12 @@ impl CutileGpuModel {
         let live = Q4_LIVE_GRAPHS.load(std::sync::atomic::Ordering::Relaxed);
         let replays = self.q4_graph_replays.load(std::sync::atomic::Ordering::Relaxed);
         let (free, _total) = unsafe {
-            let mut free: cuda_core::sys::CUdeviceptr = 0;
-            let mut total: cuda_core::sys::CUdeviceptr = 0;
+            let mut free: usize = 0;
+            let mut total: usize = 0;
             if cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) != 0 {
                 (0, 0)
             } else {
-                (free as usize, total as usize)
+                (free, total)
             }
         };
         eprintln!(
