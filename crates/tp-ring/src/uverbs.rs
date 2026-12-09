@@ -1233,8 +1233,12 @@ impl UvQp {
         Self::modify(ctx, &mq)
     }
 
-    /// Post one signaled RDMA_WRITE(_WITH_IMM), 1 SGE (providers/mlx5/qp.c
-    /// RC branch): ctrl(16)+eseg(16)+raddr(16)+dseg(16) = one 64B WQEBB.
+    /// Post one signaled RDMA_WRITE(_WITH_IMM), 1 SGE — the providers/mlx5
+    /// RC layout: [ctrl 16][raddr 16][dseg 16], NO eseg (the RC branch of
+    /// _mlx5_post_send sets raddr straight after ctrl). ds = 3 sixteen-byte
+    /// units; the WQE pads to one 64B WQEBB. A phantom eseg put the raddr
+    /// at +32: HW read rkey 0 → responder NAK → infinite retries → the
+    /// silent empty-CQ hang.
     pub fn post_write(
         &mut self,
         cq: &mut UvCq,
@@ -1254,10 +1258,10 @@ impl UvQp {
             OPCODE_RDMA_WRITE
         };
         let op = opcode | ((self.cur_post & 0xffff) << CTRL_WQE_INDEX_SHIFT);
-        let ds = 4u32; // ctrl+eseg+raddr+dseg in 16B units
+        let ds = 3u32; // ctrl + raddr + one dseg, in 16-byte units
         // ctrl layout (kernel include/linux/mlx5/qp.h struct mlx5_wqe_ctrl_seg):
         // opmod_idx_opcode@0, qpn_ds@4, signature@8, rsvd@9..11, fm_ce_se@11,
-        // imm@12..16. eseg (+16..+32) stays zero for RC writes.
+        // imm@12..16.
         self.wq.wr32be(wqe, op);
         self.wq.wr32be(wqe + 4, ds | (self.qpn << CTRL_QPN_SHIFT));
         unsafe { *self.wq.ptr.add(wqe + 8) = 0 } // signature
@@ -1265,16 +1269,16 @@ impl UvQp {
         if let Some(imm) = imm {
             self.wq.wr32be(wqe + 12, imm);
         }
-        // raddr segment at +32
+        // raddr segment at +16
         unsafe {
-            (self.wq.ptr.add(wqe + 32) as *mut u64).write_unaligned(remote_addr.to_be());
+            (self.wq.ptr.add(wqe + 16) as *mut u64).write_unaligned(remote_addr.to_be());
         }
-        self.wq.wr32be(wqe + 40, rkey);
-        // data segment at +48
-        self.wq.wr32be(wqe + 48, len);
-        self.wq.wr32be(wqe + 52, lkey);
+        self.wq.wr32be(wqe + 16 + 8, rkey);
+        // data segment at +32
+        self.wq.wr32be(wqe + 32, len);
+        self.wq.wr32be(wqe + 32 + 4, lkey);
         unsafe {
-            (self.wq.ptr.add(wqe + 56) as *mut u64).write_unaligned(local_addr.to_be());
+            (self.wq.ptr.add(wqe + 32 + 8) as *mut u64).write_unaligned(local_addr.to_be());
         }
 
         let wqe_counter = (self.cur_post & 0xffff) as u16;
