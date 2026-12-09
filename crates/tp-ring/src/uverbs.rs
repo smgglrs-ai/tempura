@@ -1278,8 +1278,11 @@ impl UvQp {
         cq.note_send_tag(wqe_counter, tag);
 
         // mlx5_post_send_db: db record first, barrier, then the MMIO ring.
+        eprintln!("[dbg] wqe built @+{wqe:#x} (wq {:p} bf {:p} off {:#x})",
+            wqe, self.wq.ptr, self.bf_reg, self.bf_offset);
         fence(Ordering::Release);
         self.dbrec.wr32be(SND_DBR * 4, self.cur_post & 0xffff);
+        eprintln!("[dbg] dbrec written");
         fence(Ordering::SeqCst);
         // The doorbell = the WQE's first 8 bytes; write the SAME raw bytes.
         let db_hi = self.wq.rd32(wqe);
@@ -1288,6 +1291,7 @@ impl UvQp {
             (self.bf_reg.add(self.bf_offset) as *mut u32).write_unaligned(db_hi);
             (self.bf_reg.add(self.bf_offset + 4) as *mut u32).write_unaligned(db_lo);
         }
+        eprintln!("[dbg] bf doorbell written");
         fence(Ordering::SeqCst);
         self.bf_offset ^= self.bf_buf_size; // provider toggle
         Ok(())
