@@ -165,12 +165,14 @@ fn pair_server(dev: &str, tcp_port: u16) {
     let (gid_idx, gid) = ctx.pick_gid(PORT_NUM, port.gid_tbl_len).expect("gid");
     let mem = vec![0u8; SERVER_BUF].into_boxed_slice();
     let mem_ptr = mem.as_ptr() as *mut u8;
-    let (_mr, _lkey, rkey) = ctx
+    let (_mr, lkey, rkey) = ctx
         .reg_mr(mem_ptr, SERVER_BUF, ACCESS_LOCAL_WRITE | ACCESS_REMOTE_WRITE)
         .expect("reg_mr");
     let mut cq = ctx.create_cq(64, None, 0).expect("cq");
-    let mut qp = UvQp::create(&ctx, &cq, 16, 0).expect("qp"); // RQ-less: plain writes
+    let mut qp = UvQp::create(&ctx, &cq, 16, 64).expect("qp"); // mirror the loopback probe: RQ present (RQ-less responders are the suspected silent-drop)
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
+    // arm one RWQE with a real lkey
+    qp.post_recv(mem_ptr as u64, lkey).expect("post_recv");
 
     let listener = std::net::TcpListener::bind(("0.0.0.0", tcp_port)).expect("bind");
     eprintln!("pair-server {dev}: listening on {tcp_port} (qpn {} rkey {rkey:#x})", qp.qpn);
