@@ -466,32 +466,49 @@ impl UvContext {
     /// found by matching the sysfs `dev` major:minor against
     /// /dev/infiniband/uverbs* (libibverbs' device-list mechanism).
     pub fn open(dev_name: &str) -> Result<UvContext, RingError> {
-        fn linux_major(dev: u64) -> u32 {
-            (((dev >> 8) & 0xfff) | (((dev >> 32) & 0xffff_f000_u64))) as u32
-        }
-        fn linux_minor(dev: u64) -> u32 {
-            (((dev & 0xff) | ((dev >> 12) & 0xffff_f00_u64))) as u32
-        }
-        let sysfs = std::fs::read_to_string(format!("/sys/class/infiniband/{dev_name}/dev"))
-            .map_err(|e| RingError(format!("uverbs: sysfs dev {dev_name}: {e}")))?;
-        let mut it = sysfs.trim().split(':');
-        let major: u32 = it.next().unwrap_or("").parse().unwrap_or(u32::MAX);
-        let minor: u32 = it.next().unwrap_or("").parse().unwrap_or(u32::MAX);
-        let mut path = None;
-        for i in 0..64 {
-            let p = format!("/dev/infiniband/uverbs{i}");
-            if let Ok(st) = std::fs::metadata(&p) {
-                use std::os::unix::fs::MetadataExt;
-                let rdev = st.rdev();
-                if linux_major(rdev) == major && linux_minor(rdev) == minor {
-                    path = Some(p);
-                    break;
-                }
+        // udev's by-ibdev symlink names the uverbs node for this HCA
+        // (/dev/infiniband/by-ibdev/mlx5_0 -> ../uverbsN).
+        let byname = format!("/dev/infiniband/by-ibdev/{dev_name}");
+        let path = match std::fs::read_link(&byname) {
+            Ok(t) => {
+                let dir = byname.trim_end_matches(&format!("/{dev_name}"));
+                let mut p = std::path::PathBuf::from(dir);
+                p.push(t);
+                p.to_string_lossy().into_owned()
             }
-        }
-        let path = path.ok_or_else(|| {
-            RingError(format!("uverbs: no uverbs node for {dev_name} (dev {sysfs:?})"))
-        })?;
+            Err(_) => {
+                fn linux_major(dev: u64) -> u32 {
+                    (((dev >> 8) & 0xfff) | (((dev >> 32) & 0xffff_f000_u64))) as u32
+                }
+                fn linux_minor(dev: u64) -> u32 {
+                    (((dev & 0xff) | ((dev >> 12) & 0xffff_f00_u64))) as u32
+                }
+                let sysfs = std::fs::read_to_string(format!(
+                    "/sys/class/infiniband/{dev_name}/dev"
+                ))
+                .map_err(|e| RingError(format!("uverbs: sysfs dev {dev_name}: {e}")))?;
+                let mut it = sysfs.trim().split(':');
+                let major: u32 = it.next().unwrap_or("").parse().unwrap_or(u32::MAX);
+                let minor: u32 = it.next().unwrap_or("").parse().unwrap_or(u32::MAX);
+                let mut found = None;
+                for i in 0..64 {
+                    let p = format!("/dev/infiniband/uverbs{i}");
+                    if let Ok(st) = std::fs::metadata(&p) {
+                        use std::os::unix::fs::MetadataExt;
+                        let rdev = st.rdev();
+                        if linux_major(rdev) == major && linux_minor(rdev) == minor {
+                            found = Some(p);
+                            break;
+                        }
+                    }
+                }
+                found.ok_or_else(|| {
+                    RingError(format!(
+                        "uverbs: no uverbs node for {dev_name} (sysfs dev {sysfs:?})"
+                    ))
+                })?
+            }
+        };
         let fd = OpenOptions::new()
             .read(true)
             .write(true)
