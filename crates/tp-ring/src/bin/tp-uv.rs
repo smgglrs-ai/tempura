@@ -88,8 +88,9 @@ fn probe(dev: &str) {
     qp2.to_rts(&ctx).expect("qp2 RTS");
     println!("both QPs RTS");
 
-    // recv on qp2 (consumed by the WRITE_WITH_IMM)
-    qp2.post_recv(mem_ptr as u64, lkey).expect("post_recv");
+    // recv on qp2 (consumed by the WRITE_WITH_IMM) — real sink length
+    // (uvpair.c parity: rs.length = MSG)
+    qp2.post_recv(mem_ptr as u64, lkey, 4096).expect("post_recv");
     // the write: 4096 B from mem[0..] to remote mem+8192 (own MR), imm tag
     qp1.post_write(
         &mut cq,
@@ -171,6 +172,25 @@ const SERVER_BUF: usize = 256 * 1024 * 1024;
 const END_MAGIC: u64 = 0x600d_cafe_beef;
 
 fn pair_server(dev: &str, tcp_port: u16) {
+    // debug knobs (the responder-CQE hunt):
+    // - UV_RWQE_LEN: recv-WQE sink byte_count (default 0 = the old leniency
+    //   probe value; libibverbs posts a REAL length — the prime suspect).
+    // - UV_CQ_CHAN=1: create the CQ with a comp channel and ARM it — an
+    //   event at the fd proves HW generated a completion even when our
+    //   poll decode sees none (isolates decode-bug vs HW-suppression).
+    // - UV_NO_ASYNC=1: skip the async-event monitor thread.
+    // - UV_STALL_SECS (default 120): marker timeout -> dump the raw CQ.
+    let rwqe_len: u32 = std::env::var("UV_RWQE_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let use_chan = std::env::var("UV_CQ_CHAN").map(|v| v == "1").unwrap_or(false);
+    let no_async = std::env::var("UV_NO_ASYNC").map(|v| v == "1").unwrap_or(false);
+    let stall_secs: u64 = std::env::var("UV_STALL_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
+
     let ctx = UvContext::open(dev).expect("open ctx");
     let port = ctx.query_port(PORT_NUM).expect("qport");
     let (gid_idx, gid) = ctx.pick_gid(PORT_NUM, port.gid_tbl_len).expect("gid");
@@ -179,8 +199,15 @@ fn pair_server(dev: &str, tcp_port: u16) {
     let (_mr, lkey, rkey) = ctx
         .reg_mr(mem_ptr, SERVER_BUF, ACCESS_LOCAL_WRITE | ACCESS_REMOTE_WRITE)
         .expect("reg_mr");
-    let mut cq = ctx.create_cq(64, None, 0).expect("cq");
-    {
+    let comp = if use_chan {
+        Some(ctx.create_comp_channel().expect("comp channel"))
+    } else {
+        None
+    };
+    let mut cq = ctx
+        .create_cq(64, comp.as_ref().map(|f| f.as_raw_fd()), 0)
+        .expect("cq");
+    if !no_async {
         let f = ctx.async_fd.try_clone().expect("clone async fd");
         std::thread::spawn(move || {
             use std::io::Read;
@@ -197,7 +224,30 @@ fn pair_server(dev: &str, tcp_port: u16) {
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
     // arm the full RQ window with real lkeys
     for _ in 0..64 {
-        qp.post_recv(mem_ptr as u64, lkey).expect("post_recv");
+        qp.post_recv(mem_ptr as u64, lkey, rwqe_len).expect("post_recv");
+    }
+    eprintln!(
+        "pair-server: RWQE sink byte_count={rwqe_len} cq_chan={use_chan} no_async={no_async}",
+    );
+    if let Some(cf) = &comp {
+        // event listener: an event at the fd is HW's own completion signal —
+        // logs how many completions the CQ believes it produced.
+        let f = cf.try_clone().expect("clone comp fd");
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 8];
+            let mut ev = 0usize;
+            loop {
+                match (&f).read_exact(&mut buf) {
+                    Ok(()) => {
+                        ev += 1;
+                        eprintln!("[server comp event #{ev}] cq_handle raw={:02x?}", buf);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        cq.arm(false);
     }
 
     let listener = std::net::TcpListener::bind(("0.0.0.0", tcp_port)).expect("bind");
@@ -245,6 +295,7 @@ fn pair_server(dev: &str, tcp_port: u16) {
         c
     };
     let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    let mut imm_seen = 0usize;
     loop {
         let v = unsafe { std::ptr::read_volatile(tail) };
         if v == END_MAGIC.to_be() {
@@ -253,9 +304,10 @@ fn pair_server(dev: &str, tcp_port: u16) {
         if last_report.elapsed() > std::time::Duration::from_secs(2) {
             last_report = std::time::Instant::now();
             eprintln!(
-                "pair-server: tail 4MiB pages hit={} prefix~{}MiB after {:?}",
+                "pair-server: tail 4MiB pages hit={} prefix~{}MiB imm_cqes={} after {:?}",
                 tail_nonzero(tail_region),
                 probe(SERVER_BUF / 4096) / (1024 * 1024),
+                imm_seen,
                 t0.elapsed()
             );
         }
@@ -263,14 +315,20 @@ fn pair_server(dev: &str, tcp_port: u16) {
         while let Some(wc) = cq.poll().expect("server poll") {
             match wc {
                 UvWc::RecvRdmaImm(_) => {
-                    qp.post_recv(mem_ptr as u64, lkey).expect("repost recv");
+                    imm_seen += 1;
+                    qp.post_recv(mem_ptr as u64, lkey, rwqe_len).expect("repost recv");
                 }
                 UvWc::Send(_) => {}
                 UvWc::Err(o, sy) => panic!("server wc err {o} {sy:#x}"),
             }
         }
-        if t0.elapsed() > std::time::Duration::from_secs(300) {
-            panic!("server: marker timeout");
+        if t0.elapsed() > std::time::Duration::from_secs(stall_secs) {
+            let (rq_posted, rq_dbr, _sq_posted, _sq_dbr) = qp.debug_wq_state();
+            panic!(
+                "server: marker timeout after {stall_secs}s (imm_cqes={imm_seen})\n\
+                 QP: rq_posted={rq_posted} rq_dbr={rq_dbr:#x}\n{}",
+                cq.debug_slots(16)
+            );
         }
         std::thread::yield_now();
     }
@@ -296,15 +354,19 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
     let mut qp = UvQp::create(&ctx, &cq, 256, 0).expect("qp");
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
 
+    // UV_IMM=0: plain RDMA_WRITE (consumes no RWQEs — the independent
+    // control arm for criterion (a): the bulk path without the CQE question).
+    let use_imm = std::env::var("UV_IMM").map(|v| v != "0").unwrap_or(true);
+
     let mut tcp = TcpStream::connect((ip, tcp_port)).expect("connect");
     let (peer_qpn, peer_rkey, peer_va, peer_gid) = recv_record(&mut tcp);
     let (own_gid_idx, own_gid) = ctx.pick_gid(PORT_NUM, port.gid_tbl_len).unwrap();
     // async-event monitor: QP fatal / transport errors land here, never on
-    // the CQ — the maiden cross-node run taught us to watch it.
-    {
+    // the CQ — the maiden cross-node run taught us to watch it. (UV_NO_ASYNC=1
+    // bisects thread interference.)
+    if std::env::var("UV_NO_ASYNC").map(|v| v != "1").unwrap_or(true) {
         let f = ctx.async_fd.try_clone().expect("clone async fd");
         std::thread::spawn(move || {
-            use std::os::fd::AsRawFd;
             let mut buf = [0u8; 24];
             loop {
                 if let Ok(n) = (&f).read_exact(&mut buf) {
@@ -343,7 +405,7 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
             }
             qp.post_write(
                 &mut cq,
-                Some((posted & 0xffff_ffff) as u32),
+                if use_imm { Some((posted & 0xffff_ffff) as u32) } else { None },
                 mem_ptr as u64,
                 lkey,
                 payload as u32,

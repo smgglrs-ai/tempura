@@ -1000,6 +1000,42 @@ impl UvCq {
         Ok(Some(wc))
     }
 
+    /// Debug: the raw CQ state for the stall dumper — every slot's
+    /// op_own/opcode/qpn/wqe_counter, so "HW wrote it but we can't see it"
+    /// is distinguishable from "HW never wrote it".
+    pub fn debug_slots(&self, n: usize) -> String {
+        let log2 = self.cqe_count.trailing_zeros();
+        let mut s = format!(
+            "cq cons_index={} cqe_count={} phase[cons]={} dbr_ci={:#x} arm_sn={}\n",
+            self.cons_index,
+            self.cqe_count,
+            (self.cons_index >> log2) & 1,
+            self.dbrec.rd32be(CQ_SET_CI_DBR * 4),
+            self.arm_sn
+        );
+        for i in 0..n.min(self.cqe_count as usize) {
+            let slot = i * 64;
+            let op_own = self.buf.rd8(slot + CQE_OP_OWN);
+            let phase_would_match = (op_own & 1) as u32 == (((i as u32) >> log2) & 1);
+            s.push_str(&format!(
+                "  slot {:3}: op_own={:#04x} opcode={:#x} own={} phase_here={}_MATCH qpn={:#x} wctr={:#x} byte_cnt={:#x} imm={:#x} hdr={:02x?}\n",
+                i,
+                op_own,
+                op_own >> 4,
+                op_own & 1,
+                if phase_would_match { "PHASE" } else { "NO" },
+                self.buf.rd32be(slot + 0x38),
+                self.buf.rd16be(slot + CQE_WQE_COUNTER),
+                self.buf.rd32be(slot + CQE_BYTE_CNT),
+                self.buf.rd32be(slot + CQE_IMM),
+                (0..8)
+                    .map(|j| self.buf.rd8(slot + j))
+                    .collect::<Vec<u8>>()
+            ));
+        }
+        s
+    }
+
     /// Arm for comp-channel events (mlx5_arm_cq): dbrec[ARM], barrier,
     /// 8-byte doorbell at UAR + MLX5_CQ_DOORBELL.
     pub fn arm(&mut self, solicited_only: bool) {
@@ -1334,16 +1370,19 @@ impl UvQp {
     /// providers/mlx5/qp.c writes the dsegs at wqe+0; max_gs = wqe_size/16);
     /// a garbage first dseg (e.g. lkey 0) makes the responder NAK and the
     /// requester retry forever — the silent-hang failure mode.
-    pub fn post_recv(&mut self, local_addr: u64, lkey: u32) -> Result<(), RingError> {
+    pub fn post_recv(&mut self, local_addr: u64, lkey: u32, byte_count: u32) -> Result<(), RingError> {
         if self.rq_cnt == 0 {
             return Err(RingError("uverbs: post_recv on an RQ-less QP".into()));
         }
         let idx = (self.rq_head & (self.rq_cnt - 1)) as usize * 32;
-        // dseg #0 at +0: byte_count = 0 (the oracle's leniency probe — the
-        // RDMA write lands at its own raddr, the RWQE only carries the tag),
-        // lkey = the real MR, addr = the registered buffer. dseg #1 stays
-        // zeroed (rq_wqe_shift 5 = two 16B slots).
-        self.wq.wr32be(idx + 0, 0);
+        // dseg #0 at +0. byte_count is the SINK buffer size: for
+        // WRITE_WITH_IMM the payload places at its own raddr/rkey, so 0
+        // worked in loopback (the oracle's leniency probe) — but libibverbs
+        // (uvpair.c) always posts a real length, and 0 is the prime suspect
+        // for the cross-process success-CQE suppression. lkey = the real MR,
+        // addr = the registered buffer. dseg #1 stays zeroed (rq_wqe_shift
+        // 5 = two 16B slots).
+        self.wq.wr32be(idx + 0, byte_count);
         self.wq.wr32be(idx + 4, lkey);
         unsafe {
             (self.wq.ptr.add(idx + 8) as *mut u64).write_unaligned(local_addr.to_be());
@@ -1352,6 +1391,15 @@ impl UvQp {
         fence(Ordering::Release);
         self.dbrec.wr32be(RCV_DBR * 4, self.rq_head & 0xffff);
         Ok(())
+    }
+
+    pub fn debug_wq_state(&self) -> (u32, u32, u32, u32) {
+        (
+            (self.rq_head & 0xffff),
+            self.dbrec.rd32be(RCV_DBR * 4),
+            (self.sq_head & 0xffff),
+            self.dbrec.rd32be(SND_DBR * 4),
+        )
     }
 
     pub fn destroy(&self, ctx: &UvContext) -> Result<(), RingError> {
