@@ -175,8 +175,7 @@ pub fn quantize_mat_q8k_4x8(a: &[f32], m: usize, k: usize) -> Vec<BlockQ8Kx4> {
                 let x0 = rows[src_id][blk_start + src_offset] * iscale[src_id];
                 let q = nearest_int(x0).clamp(-128, 127) as i8;
                 dst.qs[j] = q;
-                let bsum_idx =
-                    (((j & 31) >> 3) << 2) + ((j >> 8) << 4) + ((j >> 6) & 3);
+                let bsum_idx = (((j & 31) >> 3) << 2) + ((j >> 8) << 4) + ((j >> 6) & 3);
                 dst.bsums[bsum_idx] += q as i16;
             }
 
@@ -291,7 +290,10 @@ mod tests {
 
     #[test]
     fn repack_size_and_layout() {
-        assert_eq!(std::mem::size_of::<BlockQ4Kx8>(), crate::ggml::blocks::BLOCK_Q4KX8_SIZE);
+        assert_eq!(
+            std::mem::size_of::<BlockQ4Kx8>(),
+            crate::ggml::blocks::BLOCK_Q4KX8_SIZE
+        );
 
         let bpr = 2usize;
         let n_rows = 8usize;
@@ -449,12 +451,16 @@ mod tests {
     #[test]
     fn q8kx4_multi_block() {
         let k = 512usize; // 2 blocks
-        let m = 8usize;   // 2 groups
+        let m = 8usize; // 2 groups
         let a: Vec<f32> = (0..m * k)
             .map(|i| ((i as f32) * 0.001 - 0.5).clamp(-1.0, 1.0))
             .collect();
 
         let blocks = quantize_mat_q8k_4x8(&a, m, k);
-        assert_eq!(blocks.len(), (m / 4) * (k / 256), "expected (m/4)*nb blocks");
+        assert_eq!(
+            blocks.len(),
+            (m / 4) * (k / 256),
+            "expected (m/4)*nb blocks"
+        );
     }
 }

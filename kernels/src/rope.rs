@@ -334,7 +334,13 @@ impl RopeCache {
         let n_dims = half_dim * 2;
         let theta_scale: f32 = freq_base.powf(-2.0 / n_dims as f32);
         let corr_dims = if ext_factor != 0.0 {
-            yarn_corr_dims(n_dims, original_max_position, freq_base, beta_fast, beta_slow)
+            yarn_corr_dims(
+                n_dims,
+                original_max_position,
+                freq_base,
+                beta_fast,
+                beta_slow,
+            )
         } else {
             [0.0, 0.0]
         };
@@ -348,7 +354,14 @@ impl RopeCache {
                 let ff = freq_factors.map_or(1.0, |ff| ff[i]);
                 let theta_extrap = theta / ff;
                 let (cv, sv) = if ext_factor != 0.0 {
-                    rope_yarn(theta_extrap, freq_scale, &corr_dims, i * 2, ext_factor, attn_factor)
+                    rope_yarn(
+                        theta_extrap,
+                        freq_scale,
+                        &corr_dims,
+                        i * 2,
+                        ext_factor,
+                        attn_factor,
+                    )
                 } else if freq_scale != 1.0 {
                     let scaled = freq_scale * theta_extrap;
                     (scaled.cos(), scaled.sin())
@@ -361,7 +374,12 @@ impl RopeCache {
             }
         }
 
-        Self { cos, sin, max_positions, half_dim }
+        Self {
+            cos,
+            sin,
+            max_positions,
+            half_dim,
+        }
     }
 
     #[inline(always)]
@@ -1164,7 +1182,8 @@ mod tests {
             num_heads,
             head_dim,
             &positions,
-            freq_base, 1.0,
+            freq_base,
+            1.0,
         )
         .unwrap();
 
@@ -1177,7 +1196,8 @@ mod tests {
                 num_heads,
                 head_dim,
                 &positions,
-                freq_base, 1.0,
+                freq_base,
+                1.0,
             )
             .unwrap();
 
@@ -1311,7 +1331,8 @@ mod tests {
             num_heads,
             head_dim,
             &positions,
-            freq_base, 1.0,
+            freq_base,
+            1.0,
         )
         .unwrap();
 
@@ -1324,7 +1345,8 @@ mod tests {
                 num_heads,
                 head_dim,
                 &positions,
-                freq_base, 1.0,
+                freq_base,
+                1.0,
             )
             .unwrap();
 
@@ -1712,7 +1734,18 @@ mod tests {
         let head_dim = 8;
         let max_pos = 16;
         let freq_base = 10000.0f32;
-        let cache = RopeCache::new(head_dim / 2, max_pos, freq_base, 1.0, 0.0, 1.0, 32.0, 1.0, max_pos, None);
+        let cache = RopeCache::new(
+            head_dim / 2,
+            max_pos,
+            freq_base,
+            1.0,
+            0.0,
+            1.0,
+            32.0,
+            1.0,
+            max_pos,
+            None,
+        );
 
         let mut rope_cached = CpuRoPEUnified::new(RoPEMode::NeoX, head_dim);
         rope_cached.precomputed = Some(std::sync::Arc::new(cache));
@@ -1724,10 +1757,23 @@ mod tests {
             let positions = vec![pos];
 
             let mut x_cached = orig.clone();
-            rope_cached.forward(&mut x_cached, 1, 1, 1, head_dim, &positions, freq_base, 1.0).unwrap();
+            rope_cached
+                .forward(&mut x_cached, 1, 1, 1, head_dim, &positions, freq_base, 1.0)
+                .unwrap();
 
             let mut x_onthefly = orig.clone();
-            rope_onthefly.forward(&mut x_onthefly, 1, 1, 1, head_dim, &positions, freq_base, 1.0).unwrap();
+            rope_onthefly
+                .forward(
+                    &mut x_onthefly,
+                    1,
+                    1,
+                    1,
+                    head_dim,
+                    &positions,
+                    freq_base,
+                    1.0,
+                )
+                .unwrap();
 
             for (i, (a, b)) in x_cached.iter().zip(x_onthefly.iter()).enumerate() {
                 assert!(
@@ -1743,7 +1789,18 @@ mod tests {
         let head_dim = 8;
         let max_pos = 16;
         let freq_base = 10000.0f32;
-        let cache = RopeCache::new(head_dim / 2, max_pos, freq_base, 1.0, 0.0, 1.0, 32.0, 1.0, max_pos, None);
+        let cache = RopeCache::new(
+            head_dim / 2,
+            max_pos,
+            freq_base,
+            1.0,
+            0.0,
+            1.0,
+            32.0,
+            1.0,
+            max_pos,
+            None,
+        );
 
         let mut rope_cached = CpuRoPEUnified::new(RoPEMode::Normal, head_dim);
         rope_cached.precomputed = Some(std::sync::Arc::new(cache));
@@ -1755,10 +1812,23 @@ mod tests {
             let positions = vec![pos];
 
             let mut x_cached = orig.clone();
-            rope_cached.forward(&mut x_cached, 1, 1, 1, head_dim, &positions, freq_base, 1.0).unwrap();
+            rope_cached
+                .forward(&mut x_cached, 1, 1, 1, head_dim, &positions, freq_base, 1.0)
+                .unwrap();
 
             let mut x_onthefly = orig.clone();
-            rope_onthefly.forward(&mut x_onthefly, 1, 1, 1, head_dim, &positions, freq_base, 1.0).unwrap();
+            rope_onthefly
+                .forward(
+                    &mut x_onthefly,
+                    1,
+                    1,
+                    1,
+                    head_dim,
+                    &positions,
+                    freq_base,
+                    1.0,
+                )
+                .unwrap();
 
             for (i, (a, b)) in x_cached.iter().zip(x_onthefly.iter()).enumerate() {
                 assert!(
@@ -1795,7 +1865,13 @@ pub type CudaRoPE = crate::cutile_rope::CutileRoPE;
 
 #[cfg(feature = "cuda")]
 impl crate::VerifiedEquivalent<CpuRoPE> for CudaRoPE {
-    fn max_relative_error() -> f64 { 0.0001 }
-    fn proof_name() -> &'static str { "verus:gpu_kernels::lemma_cutile_rope_bounded_error" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.0001
+    }
+    fn proof_name() -> &'static str {
+        "verus:gpu_kernels::lemma_cutile_rope_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }

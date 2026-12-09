@@ -360,10 +360,11 @@ mod tests {
         // (the second-level scale real NVFP4 checkpoints carry) and encode
         // to zero by design.
         use super::super::helpers::{f32_to_ue4m3, ue4m3_to_f32};
-        let src: Vec<f32> = (0..64)
-            .map(|i| (i as f32 - 32.0) * 3.0e-3)
-            .collect();
-        let mut blocks = vec![BlockNvfp4 { d: [0; 4], qs: [0; 32] }];
+        let src: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 3.0e-3).collect();
+        let mut blocks = vec![BlockNvfp4 {
+            d: [0; 4],
+            qs: [0; 32],
+        }];
         quantize_row_nvfp4(&src, &mut blocks);
         for s in 0..4 {
             assert_ne!(blocks[0].d[s], 0, "sub-block {s} scale underflowed to 0");
@@ -381,14 +382,20 @@ mod tests {
         assert!(rel_l2 < 0.60, "NVFP4 subnormal-scale L2 error: {rel_l2}");
         // Direct encode/decode of a subnormal-scale value.
         let ue = f32_to_ue4m3(2.0e-3);
-        assert!(ue > 0 && ue < 8, "2e-3 should encode as a subnormal, got {ue}");
+        assert!(
+            ue > 0 && ue < 8,
+            "2e-3 should encode as a subnormal, got {ue}"
+        );
         assert!((ue4m3_to_f32(ue) * 2.0 - 2.0e-3).abs() / 2.0e-3 < 0.2);
     }
 
     #[test]
     fn nvfp4_quantize_all_zeros() {
         let src = [0.0f32; 64];
-        let mut blocks = vec![BlockNvfp4 { d: [0; 4], qs: [0; 32] }];
+        let mut blocks = vec![BlockNvfp4 {
+            d: [0; 4],
+            qs: [0; 32],
+        }];
         quantize_row_nvfp4(&src, &mut blocks);
         assert!(blocks[0].d.iter().all(|&d| d == 0));
         assert!(blocks[0].qs.iter().all(|&q| q == 0));
@@ -396,14 +403,20 @@ mod tests {
 
     #[test]
     fn nvfp4_vec_dot_matches_dequantized_reference() {
-        use rand::Rng;
-        use rand::SeedableRng;
         use super::super::helpers::f16_to_f32;
         use super::super::vec_dot::vec_dot_nvfp4_q8_0;
+        use rand::Rng;
+        use rand::SeedableRng;
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
         let n = 256usize;
         let src: Vec<f32> = (0..n).map(|_| rng.random_range(-1.0f32..=1.0f32)).collect();
-        let mut blocks = vec![BlockNvfp4 { d: [0; 4], qs: [0; 32] }; n / 64];
+        let mut blocks = vec![
+            BlockNvfp4 {
+                d: [0; 4],
+                qs: [0; 32]
+            };
+            n / 64
+        ];
         quantize_row_nvfp4(&src, &mut blocks);
         let mut deq = vec![0.0f32; n];
         super::super::dequantize::dequantize_row_nvfp4(&blocks, &mut deq);
@@ -436,13 +449,22 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(11);
         let n = 128usize;
         let src: Vec<f32> = (0..n).map(|_| rng.random_range(-1.0f32..=1.0f32)).collect();
-        let mut blocks = vec![BlockNvfp4 { d: [0; 4], qs: [0; 32] }; n / 64];
+        let mut blocks = vec![
+            BlockNvfp4 {
+                d: [0; 4],
+                qs: [0; 32]
+            };
+            n / 64
+        ];
         quantize_row_nvfp4(&src, &mut blocks);
         let mut q8 = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n / 32];
         quantize_row_q8_0(&src, &mut q8);
         let a = vec_dot_nvfp4_q8_0(n, &blocks, &q8);
         let b = ggml_vec_dot_nvfp4_q8_0_generic(n, &blocks, &q8);
-        assert!((a - b).abs() < 1e-3 * a.abs().max(1.0), "scalar {a} vs generic {b}");
+        assert!(
+            (a - b).abs() < 1e-3 * a.abs().max(1.0),
+            "scalar {a} vs generic {b}"
+        );
     }
 }
 

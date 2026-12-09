@@ -78,10 +78,7 @@ pub mod kernels {
     /// writes x+y (even) / x-y (odd) at its own tile position in `out`.
     /// `out` MUST NOT alias `x` (see the module doc on the race).
     #[cutile::entry()]
-    pub fn hd_butterfly<const H: i32>(
-        out: &mut Tensor<f32, { [H] }>,
-        x: &Tensor<f32, { [-1] }>,
-    ) {
+    pub fn hd_butterfly<const H: i32>(out: &mut Tensor<f32, { [H] }>, x: &Tensor<f32, { [-1] }>) {
         let pid = program_id(0);
         let g = pid / 2;
         let half = pid % 2;
@@ -121,7 +118,9 @@ pub struct CutileHadamard {
     /// extent (launch check failure -- found on the Bonsai 4B hybrid run:
     /// layer-0 down_proj grew the scratch, layer-1 gate then launched
     /// 8224 blocks over a 2056-tile input).
-    scratch: std::cell::RefCell<std::collections::HashMap<usize, (Option<Tensor<f32>>, Option<Tensor<f32>>)>>,
+    scratch: std::cell::RefCell<
+        std::collections::HashMap<usize, (Option<Tensor<f32>>, Option<Tensor<f32>>)>,
+    >,
 }
 
 unsafe impl Send for CutileHadamard {}
@@ -234,8 +233,8 @@ impl CutileHadamard {
                     .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             };
             cur = out_p.unpartition();
-            other = Arc::try_unwrap(src_ret)
-                .expect("hd_butterfly: scratch Arc reclaim (single ref)");
+            other =
+                Arc::try_unwrap(src_ret).expect("hd_butterfly: scratch Arc reclaim (single ref)");
             h *= 2;
         }
 
@@ -250,8 +249,7 @@ impl CutileHadamard {
         };
 
         // Reclaim both ping-pong buffers for the next same-n transform.
-        let cur_back = Arc::try_unwrap(x_ret)
-            .expect("hd_scale: scratch Arc reclaim (single ref)");
+        let cur_back = Arc::try_unwrap(x_ret).expect("hd_scale: scratch Arc reclaim (single ref)");
         let mut map = self.scratch.borrow_mut();
         let slot = map.entry(n).or_insert((None, None));
         slot.0 = Some(other);
@@ -295,7 +293,13 @@ mod tests {
                 .map(|i| (((i * 2654435761) % 10007) as f32 / 5003.5) - 1.0)
                 .collect();
             let signs_k: Vec<f32> = (0..k)
-                .map(|i| if ((i * 48271) % 65537) % 2 == 0 { 1.0 } else { -1.0 })
+                .map(|i| {
+                    if ((i * 48271) % 65537) % 2 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                })
                 .collect();
             let mut signs = vec![1.0f32; width];
             signs[..k].copy_from_slice(&signs_k);

@@ -16,8 +16,8 @@
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 mod avx2_impl {
-    use std::arch::x86_64::*;
     use super::super::simd_mappings_llama::avx2;
+    use std::arch::x86_64::*;
 
     const EPR: usize = 8; // GGML_F32_EPR for AVX2: 8 f32 per __m256
 
@@ -80,14 +80,7 @@ mod avx2_impl {
     // Outer tiling loop from llama.cpp simd-gemm.h `simd_gemm` function.
     // RM=6, RN=2 for AVX2 as per GEMM_RM/GEMM_RN constants.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn gemm(
-        c: *mut f32,
-        a: *const f32,
-        b: *const f32,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) {
+    pub unsafe fn gemm(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) {
         const RM: usize = 6;
         const RN: usize = 2;
 
@@ -168,8 +161,8 @@ mod avx2_impl {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
 #[allow(dead_code)]
 mod avx512_impl {
-    use std::arch::x86_64::*;
     use super::super::simd_mappings_llama::avx512;
+    use std::arch::x86_64::*;
 
     const EPR: usize = 16; // GGML_F32_EPR for AVX512: 16 f32 per __m512
 
@@ -209,14 +202,7 @@ mod avx512_impl {
     }
 
     #[target_feature(enable = "avx512f")]
-    pub unsafe fn gemm(
-        c: *mut f32,
-        a: *const f32,
-        b: *const f32,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) {
+    pub unsafe fn gemm(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) {
         const RM: usize = 4;
         const RN: usize = 4;
 
@@ -279,14 +265,7 @@ mod avx512_impl {
 // Matches the `#else // scalar path` branch in simd-gemm.h.
 // Used when no SIMD feature is detected at compile time.
 
-fn scalar_gemm(
-    c: *mut f32,
-    a: *const f32,
-    b: *const f32,
-    m: usize,
-    k: usize,
-    n: usize,
-) {
+fn scalar_gemm(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) {
     // for (i=0; i<M; i++) for (j=0; j<N; j++) {
     //   sum = C[i*N+j];
     //   for (kk=0; kk<K; kk++) sum += A[i*K+kk] * B[kk*N+j];
@@ -298,7 +277,9 @@ fn scalar_gemm(
             for kk in 0..k {
                 sum += unsafe { *a.add(i * k + kk) } * unsafe { *b.add(kk * n + j) };
             }
-            unsafe { *c.add(i * n + j) = sum; }
+            unsafe {
+                *c.add(i * n + j) = sum;
+            }
         }
     }
 }
@@ -321,20 +302,17 @@ fn scalar_gemm(
 ///
 /// # Safety
 /// Pointers must be valid for the indicated dimensions and must not alias.
-pub unsafe fn simd_gemm(
-    c: *mut f32,
-    a: *const f32,
-    b: *const f32,
-    m: usize,
-    k: usize,
-    n: usize,
-) {
+pub unsafe fn simd_gemm(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     {
         avx512_impl::gemm(c, a, b, m, k, n);
         return;
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512f")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512f")
+    ))]
     {
         avx2_impl::gemm(c, a, b, m, k, n);
         return;
@@ -346,14 +324,7 @@ pub unsafe fn simd_gemm(
 /// Safe wrapper around `simd_gemm` that accepts slices and validates dims.
 ///
 /// Panics if slice lengths do not match M*K, K*N, and M*N respectively.
-pub fn gemm_slices(
-    c: &mut [f32],
-    a: &[f32],
-    b: &[f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) {
+pub fn gemm_slices(c: &mut [f32], a: &[f32], b: &[f32], m: usize, k: usize, n: usize) {
     assert_eq!(a.len(), m * k, "A must have M*K elements");
     assert_eq!(b.len(), k * n, "B must have K*N elements");
     assert_eq!(c.len(), m * n, "C must have M*N elements");

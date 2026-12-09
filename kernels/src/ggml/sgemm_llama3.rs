@@ -57,12 +57,26 @@ pub struct TinyBlasScalar {
 impl TinyBlasScalar {
     pub fn new(
         k: i64,
-        a: *const f32, lda: i64,
-        b: *const f32, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i64, nth: i64,
+        a: *const f32,
+        lda: i64,
+        b: *const f32,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i64,
+        nth: i64,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// C++: `tinyBLAS::matmul(m, n)` -- scalar specialisation, KN=1.
@@ -73,7 +87,9 @@ impl TinyBlasScalar {
             return false;
         }
         let size_n = block_size(n, 3);
-        unsafe { self.gemm_dispatch(m, n, size_n); }
+        unsafe {
+            self.gemm_dispatch(m, n, size_n);
+        }
         true
     }
 
@@ -120,7 +136,9 @@ impl TinyBlasScalar {
         }
         for j in 0..RN {
             for i in 0..RM {
-                *self.c.offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) = cv[j][i];
+                *self
+                    .c
+                    .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) = cv[j][i];
             }
         }
     }
@@ -158,12 +176,26 @@ pub struct TinyBlasF32Neon {
 impl TinyBlasF32Neon {
     pub fn new(
         k: i64,
-        a: *const f32, lda: i64,
-        b: *const f32, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i64, nth: i64,
+        a: *const f32,
+        lda: i64,
+        b: *const f32,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i64,
+        nth: i64,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// C++: `tinyBLAS::matmul` -- ARM NEON F32 path.
@@ -171,13 +203,21 @@ impl TinyBlasF32Neon {
     /// Returns `false` if k is not a multiple of 4 (vector width) or m not a
     /// multiple of 4, or n < 4.
     pub fn matmul(&self, m: i64, n: i64) -> bool {
-        if n < 4 { return false; }
-        if self.k % 4 != 0 { return false; }
-        if m % 4 != 0 { return false; }
+        if n < 4 {
+            return false;
+        }
+        if self.k % 4 != 0 {
+            return false;
+        }
+        if m % 4 != 0 {
+            return false;
+        }
         // VECTOR_REGISTERS == 32 on NEON (ARM has 32 NEON registers).
         // C++: uses 4x3 tile with BN=12 at the outer level.
         let size_n = block_size(n, 6);
-        unsafe { self.gemm_dispatch(m, n, size_n); }
+        unsafe {
+            self.gemm_dispatch(m, n, size_n);
+        }
         true
     }
 
@@ -229,7 +269,9 @@ impl TinyBlasF32Neon {
         for j in 0..RN {
             for i in 0..RM {
                 let sum = vaddvq_f32(cv[j][i]);
-                *self.c.offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) = sum;
+                *self
+                    .c
+                    .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) = sum;
             }
         }
     }
@@ -264,23 +306,45 @@ pub struct TinyBlasF16Neon {
 impl TinyBlasF16Neon {
     pub fn new(
         k: i64,
-        a: *const u16, lda: i64,
-        b: *const u16, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i64, nth: i64,
+        a: *const u16,
+        lda: i64,
+        b: *const u16,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i64,
+        nth: i64,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// Returns `false` if k is not a multiple of 8 or n < 8.
     ///
     /// C++ source: `sgemm.cpp` line 3975 (`if (n < 8) return false;`).
     pub fn matmul(&self, m: i64, n: i64) -> bool {
-        if n < 8 { return false; }
-        if self.k % 8 != 0 { return false; }
-        if m % 4 != 0 { return false; }
+        if n < 8 {
+            return false;
+        }
+        if self.k % 8 != 0 {
+            return false;
+        }
+        if m % 4 != 0 {
+            return false;
+        }
         let size_n = block_size(n, 6);
-        unsafe { self.gemm_dispatch(m, n, size_n); }
+        unsafe {
+            self.gemm_dispatch(m, n, size_n);
+        }
         true
     }
 
@@ -339,7 +403,8 @@ impl TinyBlasF16Neon {
                 load_wide(self.a.offset((self.lda * (ii + i as i64) + l) as isize))[1]
             });
             for j in 0..RN {
-                let [bv_lo, bv_hi] = load_wide(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
+                let [bv_lo, bv_hi] =
+                    load_wide(self.b.offset((self.ldb * (jj + j as i64) + l) as isize));
                 for i in 0..RM {
                     cv[j][i] = vfmaq_f32(cv[j][i], av_lo[i], bv_lo);
                     cv[j][i] = vfmaq_f32(cv[j][i], av_hi[i], bv_hi);
@@ -349,7 +414,9 @@ impl TinyBlasF16Neon {
         }
         for j in 0..RN {
             for i in 0..RM {
-                *self.c.offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
+                *self
+                    .c
+                    .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
                     vaddvq_f32(cv[j][i]);
             }
         }
@@ -382,20 +449,40 @@ pub struct TinyBlasF16F32Neon {
 impl TinyBlasF16F32Neon {
     pub fn new(
         k: i64,
-        a: *const u16, lda: i64,
-        b: *const f32, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i64, nth: i64,
+        a: *const u16,
+        lda: i64,
+        b: *const f32,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i64,
+        nth: i64,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// Returns `false` if k is not a multiple of 4 or m not a multiple of 4.
     pub fn matmul(&self, m: i64, n: i64) -> bool {
-        if self.k % 4 != 0 { return false; }
-        if m % 4 != 0 { return false; }
+        if self.k % 4 != 0 {
+            return false;
+        }
+        if m % 4 != 0 {
+            return false;
+        }
         let size_n = block_size(n, 6);
-        unsafe { self.gemm_dispatch(m, n, size_n); }
+        unsafe {
+            self.gemm_dispatch(m, n, size_n);
+        }
         true
     }
 
@@ -448,7 +535,9 @@ impl TinyBlasF16F32Neon {
         }
         for j in 0..RN {
             for i in 0..RM {
-                *self.c.offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
+                *self
+                    .c
+                    .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
                     vaddvq_f32(cv[j][i]);
             }
         }
@@ -482,12 +571,26 @@ pub struct TinyBlasQ0Arm<TA> {
 impl<TA: Q0ArmBlock> TinyBlasQ0Arm<TA> {
     pub fn new(
         k: i64,
-        a: *const TA, lda: i64,
-        b: *const BlockQ8_0, ldb: i64,
-        c: *mut f32, ldc: i64,
-        ith: i32, nth: i32,
+        a: *const TA,
+        lda: i64,
+        b: *const BlockQ8_0,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i32,
+        nth: i32,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// C++: `tinyBLAS_Q0_ARM::matmul(m, n)`.
@@ -500,15 +603,42 @@ impl<TA: Q0ArmBlock> TinyBlasQ0Arm<TA> {
         let rm = (m - m0).min(3);
         let rn = (n - n0).min(3);
         let (mc, nc) = match (rm << 4) | rn {
-            0x33 => { unsafe { self.gemm::<3, 3>(m0, m, n0, n) }; (3, 3) }
-            0x32 => { unsafe { self.gemm::<3, 2>(m0, m, n0, n) }; (3, 2) }
-            0x23 => { unsafe { self.gemm::<2, 3>(m0, m, n0, n) }; (2, 3) }
-            0x22 => { unsafe { self.gemm::<2, 2>(m0, m, n0, n) }; (2, 2) }
-            0x31 => { unsafe { self.gemm::<3, 1>(m0, m, n0, n) }; (3, 1) }
-            0x13 => { unsafe { self.gemm::<1, 3>(m0, m, n0, n) }; (1, 3) }
-            0x21 => { unsafe { self.gemm::<2, 1>(m0, m, n0, n) }; (2, 1) }
-            0x12 => { unsafe { self.gemm::<1, 2>(m0, m, n0, n) }; (1, 2) }
-            0x11 => { unsafe { self.gemm::<1, 1>(m0, m, n0, n) }; (1, 1) }
+            0x33 => {
+                unsafe { self.gemm::<3, 3>(m0, m, n0, n) };
+                (3, 3)
+            }
+            0x32 => {
+                unsafe { self.gemm::<3, 2>(m0, m, n0, n) };
+                (3, 2)
+            }
+            0x23 => {
+                unsafe { self.gemm::<2, 3>(m0, m, n0, n) };
+                (2, 3)
+            }
+            0x22 => {
+                unsafe { self.gemm::<2, 2>(m0, m, n0, n) };
+                (2, 2)
+            }
+            0x31 => {
+                unsafe { self.gemm::<3, 1>(m0, m, n0, n) };
+                (3, 1)
+            }
+            0x13 => {
+                unsafe { self.gemm::<1, 3>(m0, m, n0, n) };
+                (1, 3)
+            }
+            0x21 => {
+                unsafe { self.gemm::<2, 1>(m0, m, n0, n) };
+                (2, 1)
+            }
+            0x12 => {
+                unsafe { self.gemm::<1, 2>(m0, m, n0, n) };
+                (1, 2)
+            }
+            0x11 => {
+                unsafe { self.gemm::<1, 1>(m0, m, n0, n) };
+                (1, 1)
+            }
             _ => return,
         };
         let mp = m0 + (m - m0) / mc * mc;
@@ -519,9 +649,7 @@ impl<TA: Q0ArmBlock> TinyBlasQ0Arm<TA> {
 
     // C++: `tinyBLAS_Q0_ARM::gemm<RM, RN>` -- work-stealing tile loop.
     #[target_feature(enable = "neon,dotprod")]
-    unsafe fn gemm<const RM: usize, const RN: usize>(
-        &self, m0: i64, m: i64, n0: i64, n: i64,
-    ) {
+    unsafe fn gemm<const RM: usize, const RN: usize>(&self, m0: i64, m: i64, n0: i64, n: i64) {
         use std::arch::aarch64::*;
         let ytiles = (m - m0) / RM as i64;
         let xtiles = (n - n0) / RN as i64;
@@ -551,11 +679,7 @@ impl<TA: Q0ArmBlock> TinyBlasQ0Arm<TA> {
                         let a_hi = TA::load_hi(ap);
                         let b_lo = load_lo_q8(bp);
                         let b_hi = load_hi_q8(bp);
-                        let dot = vdotq_s32(
-                            vdotq_s32(vdupq_n_s32(0), a_lo, b_lo),
-                            a_hi,
-                            b_hi,
-                        );
+                        let dot = vdotq_s32(vdotq_s32(vdupq_n_s32(0), a_lo, b_lo), a_hi, b_hi);
                         let scale = TA::scale(ap) * scale_q8(bp);
                         cv[j][i] = vmlaq_n_f32(cv[j][i], vcvtq_f32_s32(dot), scale);
                     }
@@ -563,7 +687,9 @@ impl<TA: Q0ArmBlock> TinyBlasQ0Arm<TA> {
             }
             for j in 0..RN {
                 for i in 0..RM {
-                    *self.c.offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
+                    *self
+                        .c
+                        .offset((self.ldc * (jj + j as i64) + (ii + i as i64)) as isize) =
                         vaddvq_f32(cv[j][i]);
                 }
             }
@@ -683,12 +809,26 @@ pub struct TinyBlasPpc {
 impl TinyBlasPpc {
     pub fn new(
         k: i64,
-        a: *const f32, lda: i64,
-        b: *const f32, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i32, nth: i32,
+        a: *const f32,
+        lda: i64,
+        b: *const f32,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i32,
+        nth: i32,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// Falls back to scalar GEMM.  MMA path is not yet implemented in Rust.
@@ -696,10 +836,14 @@ impl TinyBlasPpc {
         // TODO: verify intrinsics -- replace with MMA implementation.
         let scalar = TinyBlasScalar::new(
             self.k,
-            self.a, self.lda,
-            self.b, self.ldb,
-            self.c, self.ldc,
-            self.ith as i64, self.nth as i64,
+            self.a,
+            self.lda,
+            self.b,
+            self.ldb,
+            self.c,
+            self.ldc,
+            self.ith as i64,
+            self.nth as i64,
         );
         scalar.matmul(m, n);
     }
@@ -727,12 +871,26 @@ pub struct TinyBlasHp16Ppc {
 impl TinyBlasHp16Ppc {
     pub fn new(
         k: i64,
-        a: *const u16, lda: i64,
-        b: *const u16, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i32, nth: i32,
+        a: *const u16,
+        lda: i64,
+        b: *const u16,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i32,
+        nth: i32,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// Falls back to scalar GEMM (f16 widened to f32).
@@ -748,12 +906,16 @@ impl TinyBlasHp16Ppc {
         }
         let scalar = TinyBlasScalar::new(
             self.k,
-            a_f32.as_ptr(), self.lda,
+            a_f32.as_ptr(),
+            self.lda,
             // B widening omitted for brevity -- this stub is not performance-critical.
             // TODO: verify intrinsics -- widen B and call proper MMA kernel.
-            a_f32.as_ptr(), self.ldb,
-            self.c, self.ldc,
-            self.ith as i64, self.nth as i64,
+            a_f32.as_ptr(),
+            self.ldb,
+            self.c,
+            self.ldc,
+            self.ith as i64,
+            self.nth as i64,
         );
         let _ = scalar.matmul(m, n);
     }
@@ -781,12 +943,26 @@ pub struct TinyBlasQ0Ppc<TA> {
 impl<TA> TinyBlasQ0Ppc<TA> {
     pub fn new(
         k: i64,
-        a: *const TA, lda: i64,
-        b: *const BlockQ8_0, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i32, nth: i32,
+        a: *const TA,
+        lda: i64,
+        b: *const BlockQ8_0,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i32,
+        nth: i32,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// Stub -- always panics in debug, returns without computing in release.
@@ -794,7 +970,10 @@ impl<TA> TinyBlasQ0Ppc<TA> {
     /// TODO: verify intrinsics -- implement PowerPC MMA quant kernel.
     #[allow(unused_variables)]
     pub fn matmul(&self, m: i64, n: i64) {
-        debug_assert!(false, "TinyBlasQ0Ppc::matmul not yet implemented -- PowerPC MMA intrinsics required");
+        debug_assert!(
+            false,
+            "TinyBlasQ0Ppc::matmul not yet implemented -- PowerPC MMA intrinsics required"
+        );
     }
 }
 
@@ -833,12 +1012,26 @@ pub struct TinyBlasRvv {
 impl TinyBlasRvv {
     pub fn new(
         k: i64,
-        a: *const f32, lda: i64,
-        b: *const f32, ldb: i64,
-        c: *mut f32,   ldc: i64,
-        ith: i64, nth: i64,
+        a: *const f32,
+        lda: i64,
+        b: *const f32,
+        ldb: i64,
+        c: *mut f32,
+        ldc: i64,
+        ith: i64,
+        nth: i64,
     ) -> Self {
-        Self { a, b, c, k, lda, ldb, ldc, ith, nth }
+        Self {
+            a,
+            b,
+            c,
+            k,
+            lda,
+            ldb,
+            ldc,
+            ith,
+            nth,
+        }
     }
 
     /// Falls back to scalar GEMM.
@@ -846,11 +1039,7 @@ impl TinyBlasRvv {
     /// TODO: verify intrinsics -- replace with RVV vfmacc kernel.
     pub fn matmul(&self, m: i64, n: i64) -> bool {
         let scalar = TinyBlasScalar::new(
-            self.k,
-            self.a, self.lda,
-            self.b, self.ldb,
-            self.c, self.ldc,
-            self.ith, self.nth,
+            self.k, self.a, self.lda, self.b, self.ldb, self.c, self.ldc, self.ith, self.nth,
         );
         scalar.matmul(m, n)
     }
@@ -872,33 +1061,50 @@ impl TinyBlasRvv {
 /// case in `llamafile_sgemm` (sgemm.cpp lines 3844-4113).
 #[allow(unused_variables)]
 pub fn llamafile_sgemm_non_x86(
-    m: i64, n: i64, k: i64,
-    a: *const std::ffi::c_void, lda: i64,
-    b: *const std::ffi::c_void, ldb: i64,
-    c: *mut std::ffi::c_void,   ldc: i64,
-    atype: GgmlType, btype: GgmlType,
-    ith: i32, nth: i32,
+    m: i64,
+    n: i64,
+    k: i64,
+    a: *const std::ffi::c_void,
+    lda: i64,
+    b: *const std::ffi::c_void,
+    ldb: i64,
+    c: *mut std::ffi::c_void,
+    ldc: i64,
+    atype: GgmlType,
+    btype: GgmlType,
+    ith: i32,
+    nth: i32,
 ) -> bool {
-    if !matches!(btype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16
-        | GgmlType::Q8_0 | GgmlType::Q4_0) {
+    if !matches!(
+        btype,
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q8_0 | GgmlType::Q4_0
+    ) {
         return false;
     }
 
     match atype {
         // -- F32 x F32 --------------------------------------------------------
         GgmlType::F32 => {
-            if btype != GgmlType::F32 { return false; }
+            if btype != GgmlType::F32 {
+                return false;
+            }
 
             #[cfg(target_arch = "aarch64")]
             {
                 // C++ sgemm.cpp line 3844-3851.
-                if n < 4 { return false; }
+                if n < 4 {
+                    return false;
+                }
                 let tb = TinyBlasF32Neon::new(
                     k,
-                    a as *const f32, lda,
-                    b as *const f32, ldb,
-                    c as *mut f32, ldc,
-                    ith as i64, nth as i64,
+                    a as *const f32,
+                    lda,
+                    b as *const f32,
+                    ldb,
+                    c as *mut f32,
+                    ldc,
+                    ith as i64,
+                    nth as i64,
                 );
                 return tb.matmul(m, n);
             }
@@ -906,13 +1112,19 @@ pub fn llamafile_sgemm_non_x86(
             #[cfg(target_arch = "powerpc64")]
             {
                 // C++ sgemm.cpp line 3860-3869.
-                if k % 8 != 0 { return false; }
+                if k % 8 != 0 {
+                    return false;
+                }
                 let tb = TinyBlasPpc::new(
                     k,
-                    a as *const f32, lda,
-                    b as *const f32, ldb,
-                    c as *mut f32, ldc,
-                    ith, nth,
+                    a as *const f32,
+                    lda,
+                    b as *const f32,
+                    ldb,
+                    c as *mut f32,
+                    ldc,
+                    ith,
+                    nth,
                 );
                 tb.matmul(m, n);
                 return true;
@@ -923,10 +1135,14 @@ pub fn llamafile_sgemm_non_x86(
                 // C++ sgemm.cpp line 3870-3887.
                 let tb = TinyBlasRvv::new(
                     k,
-                    a as *const f32, lda,
-                    b as *const f32, ldb,
-                    c as *mut f32, ldc,
-                    ith as i64, nth as i64,
+                    a as *const f32,
+                    lda,
+                    b as *const f32,
+                    ldb,
+                    c as *mut f32,
+                    ldc,
+                    ith as i64,
+                    nth as i64,
                 );
                 return tb.matmul(m, n);
             }
@@ -948,13 +1164,19 @@ pub fn llamafile_sgemm_non_x86(
                     // accumulation requires `target_feature = "fp16"` which is
                     // nightly-only.  TODO: add #[cfg(target_feature = "fp16")]
                     // branch when stable.
-                    if n < 8 { return false; }
+                    if n < 8 {
+                        return false;
+                    }
                     let tb = TinyBlasF16Neon::new(
                         k,
-                        a as *const u16, lda,
-                        b as *const u16, ldb,
-                        c as *mut f32, ldc,
-                        ith as i64, nth as i64,
+                        a as *const u16,
+                        lda,
+                        b as *const u16,
+                        ldb,
+                        c as *mut f32,
+                        ldc,
+                        ith as i64,
+                        nth as i64,
                     );
                     return tb.matmul(m, n);
                 }
@@ -962,10 +1184,14 @@ pub fn llamafile_sgemm_non_x86(
                     // C++ sgemm.cpp lines 3984-3991: plain NEON, widen F16->F32.
                     let tb = TinyBlasF16F32Neon::new(
                         k,
-                        a as *const u16, lda,
-                        b as *const f32, ldb,
-                        c as *mut f32, ldc,
-                        ith as i64, nth as i64,
+                        a as *const u16,
+                        lda,
+                        b as *const f32,
+                        ldb,
+                        c as *mut f32,
+                        ldc,
+                        ith as i64,
+                        nth as i64,
                     );
                     return tb.matmul(m, n);
                 }
@@ -975,14 +1201,22 @@ pub fn llamafile_sgemm_non_x86(
             #[cfg(target_arch = "powerpc64")]
             {
                 // C++ sgemm.cpp lines 4022-4036.
-                if btype != GgmlType::F16 { return false; }
-                if k % 8 != 0 { return false; }
+                if btype != GgmlType::F16 {
+                    return false;
+                }
+                if k % 8 != 0 {
+                    return false;
+                }
                 let tb = TinyBlasHp16Ppc::new(
                     k,
-                    a as *const u16, lda,
-                    b as *const u16, ldb,
-                    c as *mut f32, ldc,
-                    ith, nth,
+                    a as *const u16,
+                    lda,
+                    b as *const u16,
+                    ldb,
+                    c as *mut f32,
+                    ldc,
+                    ith,
+                    nth,
                 );
                 tb.matmul(m, n);
                 return true;
@@ -994,17 +1228,23 @@ pub fn llamafile_sgemm_non_x86(
 
         // -- Q8_0 x Q8_0 ------------------------------------------------------
         GgmlType::Q8_0 => {
-            if btype != GgmlType::Q8_0 { return false; }
+            if btype != GgmlType::Q8_0 {
+                return false;
+            }
 
             #[cfg(target_arch = "aarch64")]
             {
                 // C++ sgemm.cpp lines 4052-4059.
                 let tb = TinyBlasQ0Arm::<BlockQ8_0>::new(
                     k,
-                    a as *const BlockQ8_0, lda,
-                    b as *const BlockQ8_0, ldb,
-                    c as *mut f32, ldc,
-                    ith, nth,
+                    a as *const BlockQ8_0,
+                    lda,
+                    b as *const BlockQ8_0,
+                    ldb,
+                    c as *mut f32,
+                    ldc,
+                    ith,
+                    nth,
                 );
                 tb.matmul(m, n);
                 return true;
@@ -1013,13 +1253,19 @@ pub fn llamafile_sgemm_non_x86(
             #[cfg(target_arch = "powerpc64")]
             {
                 // C++ sgemm.cpp lines 4060-4072.
-                if (n < 8 && n != 4) || (m < 8 && m != 4) { return false; }
+                if (n < 8 && n != 4) || (m < 8 && m != 4) {
+                    return false;
+                }
                 let tb = TinyBlasQ0Ppc::<BlockQ8_0>::new(
                     k,
-                    a as *const BlockQ8_0, lda,
-                    b as *const BlockQ8_0, ldb,
-                    c as *mut f32, ldc,
-                    ith, nth,
+                    a as *const BlockQ8_0,
+                    lda,
+                    b as *const BlockQ8_0,
+                    ldb,
+                    c as *mut f32,
+                    ldc,
+                    ith,
+                    nth,
                 );
                 tb.matmul(m, n);
                 return true;
@@ -1031,17 +1277,23 @@ pub fn llamafile_sgemm_non_x86(
 
         // -- Q4_0 x Q8_0 ------------------------------------------------------
         GgmlType::Q4_0 => {
-            if btype != GgmlType::Q8_0 { return false; }
+            if btype != GgmlType::Q8_0 {
+                return false;
+            }
 
             #[cfg(target_arch = "aarch64")]
             {
                 // C++ sgemm.cpp lines 4089-4096.
                 let tb = TinyBlasQ0Arm::<BlockQ4_0>::new(
                     k,
-                    a as *const BlockQ4_0, lda,
-                    b as *const BlockQ8_0, ldb,
-                    c as *mut f32, ldc,
-                    ith, nth,
+                    a as *const BlockQ4_0,
+                    lda,
+                    b as *const BlockQ8_0,
+                    ldb,
+                    c as *mut f32,
+                    ldc,
+                    ith,
+                    nth,
                 );
                 tb.matmul(m, n);
                 return true;
@@ -1050,13 +1302,19 @@ pub fn llamafile_sgemm_non_x86(
             #[cfg(target_arch = "powerpc64")]
             {
                 // C++ sgemm.cpp lines 4097-4109.
-                if (n < 8 && n != 4) || (m < 8 && m != 4) { return false; }
+                if (n < 8 && n != 4) || (m < 8 && m != 4) {
+                    return false;
+                }
                 let tb = TinyBlasQ0Ppc::<BlockQ4_0>::new(
                     k,
-                    a as *const BlockQ4_0, lda,
-                    b as *const BlockQ8_0, ldb,
-                    c as *mut f32, ldc,
-                    ith, nth,
+                    a as *const BlockQ4_0,
+                    lda,
+                    b as *const BlockQ8_0,
+                    ldb,
+                    c as *mut f32,
+                    ldc,
+                    ith,
+                    nth,
                 );
                 tb.matmul(m, n);
                 return true;
@@ -1084,21 +1342,13 @@ mod tests {
         // Use k=2, m=2, n=2, lda=ldb=ldc=2.
         // TinyBlasScalar requires m % 4 == 0, so use 4x4 test.
         let a4 = [
-            1.0f32, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
         let b4 = [
-            2.0f32, 0.0, 0.0, 0.0,
-            0.0, 3.0, 0.0, 0.0,
-            0.0, 0.0, 5.0, 0.0,
-            0.0, 0.0, 0.0, 7.0,
+            2.0f32, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 7.0,
         ];
         let mut c4 = [0.0f32; 16];
-        let tb = TinyBlasScalar::new(
-            4, a4.as_ptr(), 4, b4.as_ptr(), 4, c4.as_mut_ptr(), 4, 0, 1,
-        );
+        let tb = TinyBlasScalar::new(4, a4.as_ptr(), 4, b4.as_ptr(), 4, c4.as_mut_ptr(), 4, 0, 1);
         assert!(tb.matmul(4, 4));
         // C = A???*B; A is identity so C should equal B (column-major output).
         // C[ldc*j + i] = sum_l A[lda*i+l] * B[ldb*j+l]
@@ -1116,19 +1366,22 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     fn neon_f32_gemm_smoke() {
         // Smoke test: 4x4 identity matmul on NEON.
-        let a: Vec<f32> = (0..16).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect();
+        let a: Vec<f32> = (0..16)
+            .map(|i| if i % 5 == 0 { 1.0 } else { 0.0 })
+            .collect();
         let b: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
         let mut c = vec![0.0f32; 16];
-        let tb = TinyBlasF32Neon::new(
-            4, a.as_ptr(), 4, b.as_ptr(), 4, c.as_mut_ptr(), 4, 0, 1,
-        );
+        let tb = TinyBlasF32Neon::new(4, a.as_ptr(), 4, b.as_ptr(), 4, c.as_mut_ptr(), 4, 0, 1);
         assert!(tb.matmul(4, 4));
         // A is identity, so C = B (column-major).
         for j in 0..4 {
             for i in 0..4 {
                 let expected = b[4 * j + i];
                 let got = c[4 * j + i];
-                assert!((got - expected).abs() < 1e-4, "C[{j}][{i}] = {got}, expected {expected}");
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "C[{j}][{i}] = {got}, expected {expected}"
+                );
             }
         }
     }

@@ -526,7 +526,11 @@ pub mod kernels {
         // Sliding-window loop start (j_start = 0 when windowed off).
         for j in j_start..tile_count {
             // -- prefetch K(j+1) and V(j+1) (branch-free clamp) -----------
-            let jn: i32 = if j + 1 < tile_count { j + 1 } else { tile_count - 1 };
+            let jn: i32 = if j + 1 < tile_count {
+                j + 1
+            } else {
+                tile_count - 1
+            };
             let page_n_t: Tile<i32, { [1, 1] }> = part_bt.load([jn, 0i32]);
             let page_n: i32 = tile_to_scalar(page_n_t.reshape(shape![]));
             let pool_rows_n: Tile<i32, { [BC] }> =
@@ -626,8 +630,8 @@ pub mod kernels {
         let norm: Tile<f32, { [BR, D] }> = true_div(acc, l_i.broadcast(shape![BR, D]));
         let out_rows: Tile<i32, { [BR] }> =
             iota(shape![BR]) + broadcast_scalar(q_tile_idx * BR, shape![BR]);
-        let elem_rows: Tile<i32, { [BR] }> = out_rows * broadcast_scalar(n_heads, shape![BR])
-            + broadcast_scalar(head, shape![BR]);
+        let elem_rows: Tile<i32, { [BR] }> =
+            out_rows * broadcast_scalar(n_heads, shape![BR]) + broadcast_scalar(head, shape![BR]);
         let out_view: GatherScatterView<f32, { [BR, D] }, 0> =
             make_gather_scatter_view(out, shape![BR, D], padding::Zero);
         let _stored: Token = store_view_raw(
@@ -653,11 +657,7 @@ pub mod kernels {
     /// rounding): gated by the class-band arm in bench-decode-ops and the
     /// end-to-end MMLU/ppl battery, like the mma128 kernels.
     #[cutile::entry()]
-    pub unsafe fn cutile_flash_attn_heads_paged_tc<
-        const BR: i32,
-        const BC: i32,
-        const D: i32,
-    >(
+    pub unsafe fn cutile_flash_attn_heads_paged_tc<const BR: i32, const BC: i32, const D: i32>(
         q: &Tensor<f32, { [-1, D] }>,
         k_pool: &Tensor<f32, { [-1, D] }>,
         v_pool: &Tensor<f32, { [-1, D] }>,
@@ -809,7 +809,11 @@ pub mod kernels {
 
         for j in j_start..tile_count {
             // -- prefetch K(j+1) and V(j+1) (branch-free clamp) -----------
-            let jn: i32 = if j + 1 < tile_count { j + 1 } else { tile_count - 1 };
+            let jn: i32 = if j + 1 < tile_count {
+                j + 1
+            } else {
+                tile_count - 1
+            };
             let page_n_t: Tile<i32, { [1, 1] }> = part_bt.load([jn, 0i32]);
             let page_n: i32 = tile_to_scalar(page_n_t.reshape(shape![]));
             let pool_rows_n: Tile<i32, { [BC] }> =
@@ -903,8 +907,8 @@ pub mod kernels {
         let norm: Tile<f32, { [BR, D] }> = true_div(acc, l_i.broadcast(shape![BR, D]));
         let out_rows: Tile<i32, { [BR] }> =
             iota(shape![BR]) + broadcast_scalar(q_tile_idx * BR, shape![BR]);
-        let elem_rows: Tile<i32, { [BR] }> = out_rows * broadcast_scalar(n_heads, shape![BR])
-            + broadcast_scalar(head, shape![BR]);
+        let elem_rows: Tile<i32, { [BR] }> =
+            out_rows * broadcast_scalar(n_heads, shape![BR]) + broadcast_scalar(head, shape![BR]);
         let out_view: GatherScatterView<f32, { [BR, D] }, 0> =
             make_gather_scatter_view(out, shape![BR, D], padding::Zero);
         let _stored: Token = store_view_raw(
@@ -925,11 +929,7 @@ pub mod kernels {
     /// before the mma (the pool stores half the bytes -- the p24 f16
     /// serving pool).  Q and out stay f32.
     #[cutile::entry()]
-    pub unsafe fn cutile_flash_attn_heads_paged_f16<
-        const BR: i32,
-        const BC: i32,
-        const D: i32,
-    >(
+    pub unsafe fn cutile_flash_attn_heads_paged_f16<const BR: i32, const BC: i32, const D: i32>(
         q: &Tensor<f32, { [-1, D] }>,
         k_pool: &Tensor<half::f16, { [-1, D] }>,
         v_pool: &Tensor<half::f16, { [-1, D] }>,
@@ -1058,7 +1058,11 @@ pub mod kernels {
 
         for j in 0i32..tile_count {
             // -- prefetch K(j+1) and V(j+1) (branch-free clamp) -----------
-            let jn: i32 = if j + 1 < tile_count { j + 1 } else { tile_count - 1 };
+            let jn: i32 = if j + 1 < tile_count {
+                j + 1
+            } else {
+                tile_count - 1
+            };
             let page_n_t: Tile<i32, { [1, 1] }> = part_bt.load([jn, 0i32]);
             let page_n: i32 = tile_to_scalar(page_n_t.reshape(shape![]));
             let pool_rows_n: Tile<i32, { [BC] }> =
@@ -1145,8 +1149,8 @@ pub mod kernels {
         let norm: Tile<f32, { [BR, D] }> = true_div(acc, l_i.broadcast(shape![BR, D]));
         let out_rows: Tile<i32, { [BR] }> =
             iota(shape![BR]) + broadcast_scalar(q_tile_idx * BR, shape![BR]);
-        let elem_rows: Tile<i32, { [BR] }> = out_rows * broadcast_scalar(n_heads, shape![BR])
-            + broadcast_scalar(head, shape![BR]);
+        let elem_rows: Tile<i32, { [BR] }> =
+            out_rows * broadcast_scalar(n_heads, shape![BR]) + broadcast_scalar(head, shape![BR]);
         let out_view: GatherScatterView<f32, { [BR, D] }, 0> =
             make_gather_scatter_view(out, shape![BR, D], padding::Zero);
         let _stored: Token = store_view_raw(
@@ -1170,11 +1174,7 @@ pub mod kernels {
     /// the mma.  Q and out stay f32.  The pool stores a quarter of the
     /// f32 bytes (64 KiB/token for Llama-8B GQA).
     #[cutile::entry()]
-    pub unsafe fn cutile_flash_attn_heads_paged_e4m3<
-        const BR: i32,
-        const BC: i32,
-        const D: i32,
-    >(
+    pub unsafe fn cutile_flash_attn_heads_paged_e4m3<const BR: i32, const BC: i32, const D: i32>(
         q: &Tensor<f32, { [-1, D] }>,
         k_pool: &Tensor<u8, { [-1, D] }>,
         v_pool: &Tensor<u8, { [-1, D] }>,
@@ -1300,11 +1300,18 @@ pub mod kernels {
             shape![BC, D],
         );
         let k0_w: Tile<u32, { [BC, D] }> = exti(k0_t);
-        let k0_sign: Tile<u32, { [BC, D] }> = shli(andi(k0_w, e_c80), e_c24, overflow::NoUnsignedWrap);
+        let k0_sign: Tile<u32, { [BC, D] }> =
+            shli(andi(k0_w, e_c80), e_c24, overflow::NoUnsignedWrap);
         let k0_exp: Tile<u32, { [BC, D] }> = andi(shri(k0_w, e_c3), e_c0f);
-        let k0_man: Tile<u32, { [BC, D] }> = shli(andi(k0_w, e_c07), e_c20, overflow::NoUnsignedWrap);
-        let k0_norm: Tile<u32, { [BC, D] }> =
-            ori(ori(k0_sign, shli(k0_exp + e_c120, e_c23, overflow::NoUnsignedWrap)), k0_man);
+        let k0_man: Tile<u32, { [BC, D] }> =
+            shli(andi(k0_w, e_c07), e_c20, overflow::NoUnsignedWrap);
+        let k0_norm: Tile<u32, { [BC, D] }> = ori(
+            ori(
+                k0_sign,
+                shli(k0_exp + e_c120, e_c23, overflow::NoUnsignedWrap),
+            ),
+            k0_man,
+        );
         let mut k_cur: Tile<f32, { [BC, D] }> =
             bitcast(select(ne_tile(k0_exp, e_c0), k0_norm, k0_sign));
         let (v0_t, _): (Tile<u8, { [BC, D] }>, Token) = load_view_raw(
@@ -1319,17 +1326,28 @@ pub mod kernels {
             shape![BC, D],
         );
         let v0_w: Tile<u32, { [BC, D] }> = exti(v0_t);
-        let v0_sign: Tile<u32, { [BC, D] }> = shli(andi(v0_w, e_c80), e_c24, overflow::NoUnsignedWrap);
+        let v0_sign: Tile<u32, { [BC, D] }> =
+            shli(andi(v0_w, e_c80), e_c24, overflow::NoUnsignedWrap);
         let v0_exp: Tile<u32, { [BC, D] }> = andi(shri(v0_w, e_c3), e_c0f);
-        let v0_man: Tile<u32, { [BC, D] }> = shli(andi(v0_w, e_c07), e_c20, overflow::NoUnsignedWrap);
-        let v0_norm: Tile<u32, { [BC, D] }> =
-            ori(ori(v0_sign, shli(v0_exp + e_c120, e_c23, overflow::NoUnsignedWrap)), v0_man);
+        let v0_man: Tile<u32, { [BC, D] }> =
+            shli(andi(v0_w, e_c07), e_c20, overflow::NoUnsignedWrap);
+        let v0_norm: Tile<u32, { [BC, D] }> = ori(
+            ori(
+                v0_sign,
+                shli(v0_exp + e_c120, e_c23, overflow::NoUnsignedWrap),
+            ),
+            v0_man,
+        );
         let mut v_cur: Tile<f32, { [BC, D] }> =
             bitcast(select(ne_tile(v0_exp, e_c0), v0_norm, v0_sign));
 
         for j in 0i32..tile_count {
             // -- prefetch K(j+1) and V(j+1) (branch-free clamp) -----------
-            let jn: i32 = if j + 1 < tile_count { j + 1 } else { tile_count - 1 };
+            let jn: i32 = if j + 1 < tile_count {
+                j + 1
+            } else {
+                tile_count - 1
+            };
             let page_n_t: Tile<i32, { [1, 1] }> = part_bt.load([jn, 0i32]);
             let page_n: i32 = tile_to_scalar(page_n_t.reshape(shape![]));
             let pool_rows_n: Tile<i32, { [BC] }> =
@@ -1346,11 +1364,18 @@ pub mod kernels {
                 shape![BC, D],
             );
             let kn_w: Tile<u32, { [BC, D] }> = exti(k_next_t);
-            let kn_sign: Tile<u32, { [BC, D] }> = shli(andi(kn_w, e_c80), e_c24, overflow::NoUnsignedWrap);
+            let kn_sign: Tile<u32, { [BC, D] }> =
+                shli(andi(kn_w, e_c80), e_c24, overflow::NoUnsignedWrap);
             let kn_exp: Tile<u32, { [BC, D] }> = andi(shri(kn_w, e_c3), e_c0f);
-            let kn_man: Tile<u32, { [BC, D] }> = shli(andi(kn_w, e_c07), e_c20, overflow::NoUnsignedWrap);
-            let kn_norm: Tile<u32, { [BC, D] }> =
-                ori(ori(kn_sign, shli(kn_exp + e_c120, e_c23, overflow::NoUnsignedWrap)), kn_man);
+            let kn_man: Tile<u32, { [BC, D] }> =
+                shli(andi(kn_w, e_c07), e_c20, overflow::NoUnsignedWrap);
+            let kn_norm: Tile<u32, { [BC, D] }> = ori(
+                ori(
+                    kn_sign,
+                    shli(kn_exp + e_c120, e_c23, overflow::NoUnsignedWrap),
+                ),
+                kn_man,
+            );
             let k_next: Tile<f32, { [BC, D] }> =
                 bitcast(select(ne_tile(kn_exp, e_c0), kn_norm, kn_sign));
             let (v_next_t, _): (Tile<u8, { [BC, D] }>, Token) = load_view_raw(
@@ -1365,11 +1390,18 @@ pub mod kernels {
                 shape![BC, D],
             );
             let vn_w: Tile<u32, { [BC, D] }> = exti(v_next_t);
-            let vn_sign: Tile<u32, { [BC, D] }> = shli(andi(vn_w, e_c80), e_c24, overflow::NoUnsignedWrap);
+            let vn_sign: Tile<u32, { [BC, D] }> =
+                shli(andi(vn_w, e_c80), e_c24, overflow::NoUnsignedWrap);
             let vn_exp: Tile<u32, { [BC, D] }> = andi(shri(vn_w, e_c3), e_c0f);
-            let vn_man: Tile<u32, { [BC, D] }> = shli(andi(vn_w, e_c07), e_c20, overflow::NoUnsignedWrap);
-            let vn_norm: Tile<u32, { [BC, D] }> =
-                ori(ori(vn_sign, shli(vn_exp + e_c120, e_c23, overflow::NoUnsignedWrap)), vn_man);
+            let vn_man: Tile<u32, { [BC, D] }> =
+                shli(andi(vn_w, e_c07), e_c20, overflow::NoUnsignedWrap);
+            let vn_norm: Tile<u32, { [BC, D] }> = ori(
+                ori(
+                    vn_sign,
+                    shli(vn_exp + e_c120, e_c23, overflow::NoUnsignedWrap),
+                ),
+                vn_man,
+            );
             let v_next: Tile<f32, { [BC, D] }> =
                 bitcast(select(ne_tile(vn_exp, e_c0), vn_norm, vn_sign));
             let tile_v = v_cur;
@@ -1430,8 +1462,8 @@ pub mod kernels {
         let norm: Tile<f32, { [BR, D] }> = true_div(acc, l_i.broadcast(shape![BR, D]));
         let out_rows: Tile<i32, { [BR] }> =
             iota(shape![BR]) + broadcast_scalar(q_tile_idx * BR, shape![BR]);
-        let elem_rows: Tile<i32, { [BR] }> = out_rows * broadcast_scalar(n_heads, shape![BR])
-            + broadcast_scalar(head, shape![BR]);
+        let elem_rows: Tile<i32, { [BR] }> =
+            out_rows * broadcast_scalar(n_heads, shape![BR]) + broadcast_scalar(head, shape![BR]);
         let out_view: GatherScatterView<f32, { [BR, D] }, 0> =
             make_gather_scatter_view(out, shape![BR, D], padding::Zero);
         let _stored: Token = store_view_raw(
@@ -1570,8 +1602,7 @@ pub mod kernels {
             // Load V and accumulate weighted sum.
             let v_tile: Tile<f32, { [HEAD_DIM] }> = part_v.load([cache_blk]);
             l = l * alpha + p;
-            acc = acc * alpha.broadcast(shape![HEAD_DIM])
-                + v_tile * p.broadcast(shape![HEAD_DIM]);
+            acc = acc * alpha.broadcast(shape![HEAD_DIM]) + v_tile * p.broadcast(shape![HEAD_DIM]);
             m = m_new;
         }
 
@@ -1605,13 +1636,18 @@ impl CutileFlashAttention {
 
     /// Initialize with a specific CUDA device ordinal.
     pub fn with_device(ordinal: usize) -> Result<Self> {
-        let device = Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+        let device =
+            Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
         let stream = device
             .primary_context()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
             .new_stream()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-        Ok(Self { device, stream, softcap: 0.0 })
+        Ok(Self {
+            device,
+            stream,
+            softcap: 0.0,
+        })
     }
 
     /// Set the attention logit softcap (Gemma-2: 50.0).
@@ -2551,7 +2587,11 @@ impl CutileFlashAttention {
             });
         }
         let num_blocks_needed = kv_len.div_ceil(PAGED_BLOCK_SIZE);
-        let got_blocks = block_table.shape().iter().map(|&d| d as usize).product::<usize>();
+        let got_blocks = block_table
+            .shape()
+            .iter()
+            .map(|&d| d as usize)
+            .product::<usize>();
         if got_blocks < num_blocks_needed {
             return Err(KernelError::InvalidConfig(format!(
                 "prefill_attention_device_paged: block table covers {got_blocks} blocks, kv_len {kv_len} needs {num_blocks_needed}"
@@ -2676,7 +2716,11 @@ impl CutileFlashAttention {
             });
         }
         let num_blocks_needed = kv_len.div_ceil(PAGED_BLOCK_SIZE);
-        let got_blocks = block_table.shape().iter().map(|&d| d as usize).product::<usize>();
+        let got_blocks = block_table
+            .shape()
+            .iter()
+            .map(|&d| d as usize)
+            .product::<usize>();
         if got_blocks < num_blocks_needed {
             return Err(KernelError::InvalidConfig(format!(
                 "prefill_attention_device_paged_tc: block table covers {got_blocks} blocks, kv_len {kv_len} needs {num_blocks_needed}"
@@ -2774,7 +2818,11 @@ impl CutileFlashAttention {
             });
         }
         let num_blocks_needed = kv_len.div_ceil(PAGED_BLOCK_SIZE);
-        let got_blocks = block_table.shape().iter().map(|&d| d as usize).product::<usize>();
+        let got_blocks = block_table
+            .shape()
+            .iter()
+            .map(|&d| d as usize)
+            .product::<usize>();
         if got_blocks < num_blocks_needed {
             return Err(KernelError::InvalidConfig(format!(
                 "prefill_attention_device_paged_f16: block table covers {got_blocks} blocks, kv_len {kv_len} needs {num_blocks_needed}"
@@ -2865,7 +2913,11 @@ impl CutileFlashAttention {
             });
         }
         let num_blocks_needed = kv_len.div_ceil(PAGED_BLOCK_SIZE);
-        let got_blocks = block_table.shape().iter().map(|&d| d as usize).product::<usize>();
+        let got_blocks = block_table
+            .shape()
+            .iter()
+            .map(|&d| d as usize)
+            .product::<usize>();
         if got_blocks < num_blocks_needed {
             return Err(KernelError::InvalidConfig(format!(
                 "prefill_attention_device_paged_e4m3: block table covers {got_blocks} blocks, kv_len {kv_len} needs {num_blocks_needed}"

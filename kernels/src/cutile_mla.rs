@@ -110,15 +110,14 @@ pub mod kernels {
         let out_view: GatherScatterView<f32, { [BM, BN] }, 0> =
             make_gather_scatter_view(q_lat, shape![BM, BN], padding::Zero);
 
-        let q_rows_base: Tile<i32, { [BM] }> =
-            (iota(shape![BM]) + broadcast_scalar(mt * BM, shape![BM]))
-                * broadcast_scalar(q_dim_c, shape![BM])
-                + broadcast_scalar(hd * q_head_c, shape![BM]);
+        let q_rows_base: Tile<i32, { [BM] }> = (iota(shape![BM])
+            + broadcast_scalar(mt * BM, shape![BM]))
+            * broadcast_scalar(q_dim_c, shape![BM])
+            + broadcast_scalar(hd * q_head_c, shape![BM]);
 
         let mut acc: Tile<f32, { [BM, BN] }> = broadcast_scalar(0.0f32, shape![BM, BN]);
         for kh in 0..nope_c {
-            let q_rows: Tile<i32, { [BM] }> =
-                q_rows_base + broadcast_scalar(kh, shape![BM]);
+            let q_rows: Tile<i32, { [BM] }> = q_rows_base + broadcast_scalar(kh, shape![BM]);
             let (tq, _): (Tile<f32, { [BM, BK] }>, Token) = load_view_raw(
                 &q_view,
                 (q_rows, 0i32),
@@ -204,10 +203,10 @@ pub mod kernels {
             make_gather_scatter_view(attn_out, shape![BM, BN], padding::Zero);
 
         // x row for token t: (t*n_heads + hd)*kv_lora_c + kc.
-        let x_rows_base: Tile<i32, { [BM] }> =
-            (iota(shape![BM]) + broadcast_scalar(mt * BM, shape![BM]))
-                * broadcast_scalar(n_heads * kv_lora_c, shape![BM])
-                + broadcast_scalar(hd * kv_lora_c, shape![BM]);
+        let x_rows_base: Tile<i32, { [BM] }> = (iota(shape![BM])
+            + broadcast_scalar(mt * BM, shape![BM]))
+            * broadcast_scalar(n_heads * kv_lora_c, shape![BM])
+            + broadcast_scalar(hd * kv_lora_c, shape![BM]);
 
         let mut acc: Tile<f32, { [BM, BN] }> = broadcast_scalar(0.0f32, shape![BM, BN]);
         for kc in 0..kv_lora_c {
@@ -415,11 +414,9 @@ pub mod kernels {
         let page0: i32 = tile_to_scalar(page0_t.reshape(shape![]));
         let pool_rows0: Tile<i32, { [BC] }> =
             (broadcast_scalar(page0 * BC, shape![BC]) + offs_n_iota) * kvh_mul + kvh_add;
-        let kl_rows0: Tile<i32, { [BC] }> =
-            pool_rows0 * broadcast_scalar(kl_row_mul, shape![BC]);
-        let kr_rows0: Tile<i32, { [BC] }> = pool_rows0
-                * broadcast_scalar(rd_row_mul, shape![BC])
-                + broadcast_scalar(rd_row_off, shape![BC]);
+        let kl_rows0: Tile<i32, { [BC] }> = pool_rows0 * broadcast_scalar(kl_row_mul, shape![BC]);
+        let kr_rows0: Tile<i32, { [BC] }> = pool_rows0 * broadcast_scalar(rd_row_mul, shape![BC])
+            + broadcast_scalar(rd_row_off, shape![BC]);
         let (kl_cur_t, _): (Tile<f32, { [BC, KL] }>, Token) = load_view_raw(
             &kl_view,
             (kl_rows0, 0i32),
@@ -459,7 +456,11 @@ pub mod kernels {
 
         for j in 0..tile_count {
             // -- prefetch K_lat/K_rope/V_lat(j+1) (branch-free clamp) ----
-            let jn: i32 = if j + 1 < tile_count { j + 1 } else { tile_count - 1 };
+            let jn: i32 = if j + 1 < tile_count {
+                j + 1
+            } else {
+                tile_count - 1
+            };
             let page_n_t: Tile<i32, { [1, 1] }> = part_bt.load([jn, 0i32]);
             let page_n: i32 = tile_to_scalar(page_n_t.reshape(shape![]));
             let pool_rows_n: Tile<i32, { [BC] }> =
@@ -542,8 +543,8 @@ pub mod kernels {
         let norm: Tile<f32, { [BR, KL] }> = true_div(acc, l_i.broadcast(shape![BR, KL]));
         let out_rows: Tile<i32, { [BR] }> =
             iota(shape![BR]) + broadcast_scalar(q_tile_idx * BR, shape![BR]);
-        let elem_rows: Tile<i32, { [BR] }> = out_rows * broadcast_scalar(n_heads, shape![BR])
-            + broadcast_scalar(head, shape![BR]);
+        let elem_rows: Tile<i32, { [BR] }> =
+            out_rows * broadcast_scalar(n_heads, shape![BR]) + broadcast_scalar(head, shape![BR]);
         let out_view: GatherScatterView<f32, { [BR, KL] }, 0> =
             make_gather_scatter_view(out, shape![BR, KL], padding::Zero);
         let _stored: Token = store_view_raw(
@@ -699,8 +700,8 @@ pub mod kernels {
         // buffers and are never read by the combine).
         let out_rows: Tile<i32, { [BR] }> =
             iota(shape![BR]) + broadcast_scalar(q_tile_idx * BR, shape![BR]);
-        let elem_rows: Tile<i32, { [BR] }> = out_rows * broadcast_scalar(n_heads, shape![BR])
-            + broadcast_scalar(head, shape![BR]);
+        let elem_rows: Tile<i32, { [BR] }> =
+            out_rows * broadcast_scalar(n_heads, shape![BR]) + broadcast_scalar(head, shape![BR]);
         let part_rows: Tile<i32, { [BR] }> =
             elem_rows + broadcast_scalar(split * r_total, shape![BR]);
 
@@ -720,10 +721,8 @@ pub mod kernels {
         let page0: i32 = tile_to_scalar(page0_t.reshape(shape![]));
         let pool_rows0: Tile<i32, { [BC] }> =
             (broadcast_scalar(page0 * BC, shape![BC]) + offs_n_iota) * kvh_mul + kvh_add;
-        let kl_rows0: Tile<i32, { [BC] }> =
-            pool_rows0 * broadcast_scalar(kl_row_mul, shape![BC]);
-        let kr_rows0: Tile<i32, { [BC] }> = pool_rows0
-            * broadcast_scalar(rd_row_mul, shape![BC])
+        let kl_rows0: Tile<i32, { [BC] }> = pool_rows0 * broadcast_scalar(kl_row_mul, shape![BC]);
+        let kr_rows0: Tile<i32, { [BC] }> = pool_rows0 * broadcast_scalar(rd_row_mul, shape![BC])
             + broadcast_scalar(rd_row_off, shape![BC]);
         let (kl_cur_t, _): (Tile<f32, { [BC, KL] }>, Token) = load_view_raw(
             &kl_view,
@@ -1598,8 +1597,7 @@ mod tests {
         // seq 13 (pad rows in the BR=4 tiling), 4 heads, kv_lora 128,
         // rope 64, pool 256 wide, 20 cached tokens (2 pages + tail) --
         // covers the block-table indirection and the causal boundary.
-        let (seq, nh, kv_lora, rope_d, pool_d) =
-            (13usize, 4usize, 128usize, 64usize, 256usize);
+        let (seq, nh, kv_lora, rope_d, pool_d) = (13usize, 4usize, 128usize, 64usize, 256usize);
         let cache_offset = 7usize;
         let kv_len = cache_offset + seq;
         let scale = 0.08f32;
@@ -1612,8 +1610,18 @@ mod tests {
             .reshape(&[n_pages, 1])
             .expect("bt reshape");
         let want = fa_mla_ref(
-            &q_lat, &q_rope, &pool, &block_table, seq, kv_len, cache_offset, nh, kv_lora,
-            rope_d, pool_d, scale,
+            &q_lat,
+            &q_rope,
+            &pool,
+            &block_table,
+            seq,
+            kv_len,
+            cache_offset,
+            nh,
+            kv_lora,
+            rope_d,
+            pool_d,
+            scale,
         );
         let got = flash_attn_mla_dev(
             &up(&stream, &q_lat),
@@ -1642,8 +1650,7 @@ mod tests {
         // boundaries per q tile), 4 heads, kv 20 (2 pages), S=3 -- the
         // last q tile has only 2 kv tiles so split 2 runs EMPTY (the
         // -inf/0/0 partial path through the combine).
-        let (seq, nh, kv_lora, rope_d, pool_d) =
-            (13usize, 4usize, 128usize, 64usize, 256usize);
+        let (seq, nh, kv_lora, rope_d, pool_d) = (13usize, 4usize, 128usize, 64usize, 256usize);
         let cache_offset = 7usize;
         let kv_len = cache_offset + seq;
         let scale = 0.08f32;
@@ -1657,8 +1664,18 @@ mod tests {
             .reshape(&[n_pages, 1])
             .expect("bt reshape");
         let want = fa_mla_ref(
-            &q_lat, &q_rope, &pool, &block_table, seq, kv_len, cache_offset, nh, kv_lora,
-            rope_d, pool_d, scale,
+            &q_lat,
+            &q_rope,
+            &pool,
+            &block_table,
+            seq,
+            kv_len,
+            cache_offset,
+            nh,
+            kv_lora,
+            rope_d,
+            pool_d,
+            scale,
         );
         let seq_pad = seq.div_ceil(MLA_FA_BR) * MLA_FA_BR;
         let r_total = seq_pad * nh;
@@ -1692,8 +1709,7 @@ mod tests {
         // Decode-shaped: seq 1 over a 100-token cache (6 pages + tail),
         // S=8 -- 7 kv tiles so split 7 runs empty; the m=1 case the
         // engine routes here.
-        let (seq, nh, kv_lora, rope_d, pool_d) =
-            (1usize, 4usize, 128usize, 64usize, 256usize);
+        let (seq, nh, kv_lora, rope_d, pool_d) = (1usize, 4usize, 128usize, 64usize, 256usize);
         let cache_offset = 99usize;
         let kv_len = cache_offset + seq;
         let scale = 0.08f32;
@@ -1707,8 +1723,18 @@ mod tests {
             .reshape(&[n_pages, 1])
             .expect("bt reshape");
         let want = fa_mla_ref(
-            &q_lat, &q_rope, &pool, &block_table, seq, kv_len, cache_offset, nh, kv_lora,
-            rope_d, pool_d, scale,
+            &q_lat,
+            &q_rope,
+            &pool,
+            &block_table,
+            seq,
+            kv_len,
+            cache_offset,
+            nh,
+            kv_lora,
+            rope_d,
+            pool_d,
+            scale,
         );
         let seq_pad = seq.div_ceil(MLA_FA_BR) * MLA_FA_BR;
         let r_total = seq_pad * nh;

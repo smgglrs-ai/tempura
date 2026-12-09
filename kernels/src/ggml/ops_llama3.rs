@@ -155,7 +155,14 @@ pub fn l2_norm_f32(src: &[f32], dst: &mut [f32], ne00: usize, ne01: usize, eps: 
 /// `src0` -- row-major [ne01, ne0]
 /// `src1` -- row-major [ne01, ne1]
 /// `dst`  -- row-major [ne1, ne0], **accumulated** (caller must zero before use)
-pub fn out_prod_f32(src0: &[f32], src1: &[f32], dst: &mut [f32], ne0: usize, ne01: usize, ne1: usize) {
+pub fn out_prod_f32(
+    src0: &[f32],
+    src1: &[f32],
+    dst: &mut [f32],
+    ne0: usize,
+    ne01: usize,
+    ne1: usize,
+) {
     assert_eq!(src0.len(), ne01 * ne0);
     assert_eq!(src1.len(), ne01 * ne1);
     assert_eq!(dst.len(), ne1 * ne0);
@@ -337,7 +344,14 @@ pub fn diag_f32(src: &[f32], dst: &mut [f32], n: usize) {
 /// `n_past` -- columns up to `n_past` (inclusive) are left intact; columns
 ///            `n_past+1..j` (i.e. those above the diagonal + n_past offset)
 ///            are set to `value`
-pub fn diag_mask_inplace_f32(data: &mut [f32], nr: usize, nc: usize, nz: usize, n_past: usize, value: f32) {
+pub fn diag_mask_inplace_f32(
+    data: &mut [f32],
+    nr: usize,
+    nc: usize,
+    nz: usize,
+    n_past: usize,
+    value: f32,
+) {
     assert_eq!(data.len(), nz * nr * nc);
     for k in 0..nz {
         for j in 0..nr {
@@ -592,11 +606,11 @@ pub fn rotate_pairs_f16(
 /// RoPE rotation modes (mirror of `GGML_ROPE_TYPE_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RopeMode {
-    Normal,  // GGML_ROPE_TYPE_NORMAL = 0
-    NeoX,    // GGML_ROPE_TYPE_NEOX   = 2
-    MRope,   // GGML_ROPE_TYPE_MROPE  = 8
-    Vision,  // GGML_ROPE_TYPE_VISION = 24
-    IMRope,  // GGML_ROPE_TYPE_IMROPE = 25 (qwen3vl)
+    Normal, // GGML_ROPE_TYPE_NORMAL = 0
+    NeoX,   // GGML_ROPE_TYPE_NEOX   = 2
+    MRope,  // GGML_ROPE_TYPE_MROPE  = 8
+    Vision, // GGML_ROPE_TYPE_VISION = 24
+    IMRope, // GGML_ROPE_TYPE_IMROPE = 25 (qwen3vl)
 }
 
 // -- 1-D transposed convolution ------------------------------------------------
@@ -616,8 +630,8 @@ pub enum RopeMode {
 /// `ne11`       -- source channels (must equal ne02)
 /// `s0`         -- output stride
 pub fn conv_transpose_1d_row_f32(
-    kernel: &[f32],  // shape [ne00, ne02] (row i1 slice)
-    src: &[f32],     // shape [ne10, ne11]
+    kernel: &[f32], // shape [ne00, ne02] (row i1 slice)
+    src: &[f32],    // shape [ne10, ne11]
     dst_row: &mut [f32],
     ne00: usize,
     ne02: usize,
@@ -652,20 +666,20 @@ pub fn conv_transpose_1d_row_f32(
 pub fn im2col_f32(
     src: &[f32],
     dst: &mut [f32],
-    n: usize,    // batch
-    ic: usize,   // input channels
-    ih: usize,   // input height
-    iw: usize,   // input width
-    kh: usize,   // kernel height
-    kw: usize,   // kernel width
-    oh: usize,   // output height
-    ow: usize,   // output width
-    s0: i32,     // stride width
-    s1: i32,     // stride height
-    p0: i32,     // padding width
-    p1: i32,     // padding height
-    d0: i32,     // dilation width
-    d1: i32,     // dilation height
+    n: usize,  // batch
+    ic: usize, // input channels
+    ih: usize, // input height
+    iw: usize, // input width
+    kh: usize, // kernel height
+    kw: usize, // kernel width
+    oh: usize, // output height
+    ow: usize, // output width
+    s0: i32,   // stride width
+    s1: i32,   // stride height
+    p0: i32,   // padding width
+    p1: i32,   // padding height
+    d0: i32,   // dilation width
+    d1: i32,   // dilation height
 ) {
     assert_eq!(src.len(), n * ic * ih * iw);
     assert_eq!(dst.len(), n * oh * ow * (ic * kh * kw));
@@ -684,7 +698,8 @@ pub fn im2col_f32(
                             if iih < 0 || iih >= ih as i32 || iiw < 0 || iiw >= iw as i32 {
                                 dst[dst_idx] = 0.0;
                             } else {
-                                dst[dst_idx] = src[src_plane_base + iih as usize * iw + iiw as usize];
+                                dst[dst_idx] =
+                                    src[src_plane_base + iih as usize * iw + iiw as usize];
                             }
                         }
                     }
@@ -857,7 +872,8 @@ pub fn im2col_3d_f32(
                                     let siw = iow as i32 * s0 + ikw as i32 * d0 - p0;
                                     let sih = ioh as i32 * s1 + ikh as i32 * d1 - p1;
                                     let sid = iod as i32 * s2 + ikd as i32 * d2 - p2;
-                                    let dst_idx = dst_base + iic * kd_kh_kw + ikd * kh_kw + ikh * kw + ikw;
+                                    let dst_idx =
+                                        dst_base + iic * kd_kh_kw + ikd * kh_kw + ikh * kw + ikw;
                                     if sid < 0
                                         || sid >= id as i32
                                         || sih < 0
@@ -1050,7 +1066,9 @@ pub fn conv_2d_dw_cwhn(
                             continue;
                         }
                         let k = kernel[(knl_y * knl_w + knl_x) * channels + c_i];
-                        let s = src[src_data_batch + (src_y as usize * src_w + src_x as usize) * channels + c_i];
+                        let s = src[src_data_batch
+                            + (src_y as usize * src_w + src_x as usize) * channels
+                            + c_i];
                         sum += k * s;
                     }
                 }
@@ -1133,8 +1151,8 @@ pub fn pool_2d_plane_f32(
     dst_plane: &mut [f32],
     iw: usize,
     ih: usize,
-    pw: usize,  // output width
-    ph: usize,  // output height
+    pw: usize, // output width
+    ph: usize, // output height
     k0: usize,
     k1: usize,
     s0: i32,
@@ -1332,7 +1350,10 @@ mod tests {
         let mut y = vec![0.0_f32; 4];
         softmax_row_f32(&x, None, &mut y, 1.0, 0.0, 1, 0);
         let sum: f32 = y.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-6, "softmax should sum to 1, got {sum}");
+        assert!(
+            (sum - 1.0).abs() < 1e-6,
+            "softmax should sum to 1, got {sum}"
+        );
     }
 
     #[test]
@@ -1358,9 +1379,7 @@ mod tests {
     fn test_get_rows_f32_basic() {
         // 3 vocab, 4 dims
         let table = vec![
-            1.0_f32, 2.0, 3.0, 4.0,
-            5.0, 6.0, 7.0, 8.0,
-            9.0, 10.0, 11.0, 12.0,
+            1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
         ];
         let indices = vec![2_i32, 0];
         let mut dst = vec![0.0_f32; 8];

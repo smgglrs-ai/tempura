@@ -337,9 +337,7 @@ mod tests {
         let result = router.route(&[], 0);
         assert!(result.is_err());
     }
-
 }
-
 
 #[cfg(kani)]
 mod kani_proofs {

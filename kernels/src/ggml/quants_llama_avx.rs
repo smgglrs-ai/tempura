@@ -8,8 +8,8 @@ use std::arch::x86_64::*;
 
 use super::blocks::*;
 use super::helpers::f16_to_f32;
-use super::iq_tables::*;
 use super::helpers::ue4m3_to_f32;
+use super::iq_tables::*;
 
 const QK_K: usize = 256;
 const QK4_NL: usize = 32;
@@ -17,44 +17,54 @@ const QK4_NL: usize = 32;
 // keven_signs_q2xs[1024]: recast as u64[128], indexed by 7-bit sign pattern.
 // Copied verbatim from quants.c lines 2624-2656.
 static KEVEN_SIGNS_Q2XS: [i8; 1024] = [
-     1,  1,  1,  1,  1,  1,  1,  1, -1,  1,  1,  1,  1,  1,  1, -1,  1, -1,  1,  1,  1,  1,  1, -1, -1, -1,  1,  1,  1,  1,  1,  1,
-     1,  1, -1,  1,  1,  1,  1, -1, -1,  1, -1,  1,  1,  1,  1,  1,  1, -1, -1,  1,  1,  1,  1,  1, -1, -1, -1,  1,  1,  1,  1, -1,
-     1,  1,  1, -1,  1,  1,  1, -1, -1,  1,  1, -1,  1,  1,  1,  1,  1, -1,  1, -1,  1,  1,  1,  1, -1, -1,  1, -1,  1,  1,  1, -1,
-     1,  1, -1, -1,  1,  1,  1,  1, -1,  1, -1, -1,  1,  1,  1, -1,  1, -1, -1, -1,  1,  1,  1, -1, -1, -1, -1, -1,  1,  1,  1,  1,
-     1,  1,  1,  1, -1,  1,  1, -1, -1,  1,  1,  1, -1,  1,  1,  1,  1, -1,  1,  1, -1,  1,  1,  1, -1, -1,  1,  1, -1,  1,  1, -1,
-     1,  1, -1,  1, -1,  1,  1,  1, -1,  1, -1,  1, -1,  1,  1, -1,  1, -1, -1,  1, -1,  1,  1, -1, -1, -1, -1,  1, -1,  1,  1,  1,
-     1,  1,  1, -1, -1,  1,  1,  1, -1,  1,  1, -1, -1,  1,  1, -1,  1, -1,  1, -1, -1,  1,  1, -1, -1, -1,  1, -1, -1,  1,  1,  1,
-     1,  1, -1, -1, -1,  1,  1, -1, -1,  1, -1, -1, -1,  1,  1,  1,  1, -1, -1, -1, -1,  1,  1,  1, -1, -1, -1, -1, -1,  1,  1, -1,
-     1,  1,  1,  1,  1, -1,  1, -1, -1,  1,  1,  1,  1, -1,  1,  1,  1, -1,  1,  1,  1, -1,  1,  1, -1, -1,  1,  1,  1, -1,  1, -1,
-     1,  1, -1,  1,  1, -1,  1,  1, -1,  1, -1,  1,  1, -1,  1, -1,  1, -1, -1,  1,  1, -1,  1, -1, -1, -1, -1,  1,  1, -1,  1,  1,
-     1,  1,  1, -1,  1, -1,  1,  1, -1,  1,  1, -1,  1, -1,  1, -1,  1, -1,  1, -1,  1, -1,  1, -1, -1, -1,  1, -1,  1, -1,  1,  1,
-     1,  1, -1, -1,  1, -1,  1, -1, -1,  1, -1, -1,  1, -1,  1,  1,  1, -1, -1, -1,  1, -1,  1,  1, -1, -1, -1, -1,  1, -1,  1, -1,
-     1,  1,  1,  1, -1, -1,  1,  1, -1,  1,  1,  1, -1, -1,  1, -1,  1, -1,  1,  1, -1, -1,  1, -1, -1, -1,  1,  1, -1, -1,  1,  1,
-     1,  1, -1,  1, -1, -1,  1, -1, -1,  1, -1,  1, -1, -1,  1,  1,  1, -1, -1,  1, -1, -1,  1,  1, -1, -1, -1,  1, -1, -1,  1, -1,
-     1,  1,  1, -1, -1, -1,  1, -1, -1,  1,  1, -1, -1, -1,  1,  1,  1, -1,  1, -1, -1, -1,  1,  1, -1, -1,  1, -1, -1, -1,  1, -1,
-     1,  1, -1, -1, -1, -1,  1,  1, -1,  1, -1, -1, -1, -1,  1, -1,  1, -1, -1, -1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1,  1,  1,
-     1,  1,  1,  1,  1,  1, -1, -1, -1,  1,  1,  1,  1,  1, -1,  1,  1, -1,  1,  1,  1,  1, -1,  1, -1, -1,  1,  1,  1,  1, -1, -1,
-     1,  1, -1,  1,  1,  1, -1,  1, -1,  1, -1,  1,  1,  1, -1, -1,  1, -1, -1,  1,  1,  1, -1, -1, -1, -1, -1,  1,  1,  1, -1,  1,
-     1,  1,  1, -1,  1,  1, -1,  1, -1,  1,  1, -1,  1,  1, -1, -1,  1, -1,  1, -1,  1,  1, -1, -1, -1, -1,  1, -1,  1,  1, -1,  1,
-     1,  1, -1, -1,  1,  1, -1, -1, -1,  1, -1, -1,  1,  1, -1,  1,  1, -1, -1, -1,  1,  1, -1,  1, -1, -1, -1, -1,  1,  1, -1, -1,
-     1,  1,  1,  1, -1,  1, -1,  1, -1,  1,  1,  1, -1,  1, -1, -1,  1, -1,  1,  1, -1,  1, -1, -1, -1, -1,  1,  1, -1,  1, -1,  1,
-     1,  1, -1,  1, -1,  1, -1, -1, -1,  1, -1,  1, -1,  1, -1,  1,  1, -1, -1,  1, -1,  1, -1,  1, -1, -1, -1,  1, -1,  1, -1, -1,
-     1,  1,  1, -1, -1,  1, -1, -1, -1,  1,  1, -1, -1,  1, -1,  1,  1, -1,  1, -1, -1,  1, -1,  1, -1, -1,  1, -1, -1,  1, -1, -1,
-     1,  1, -1, -1, -1,  1, -1,  1, -1,  1, -1, -1, -1,  1, -1, -1,  1, -1, -1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1,  1, -1,  1,
-     1,  1,  1,  1,  1, -1, -1,  1, -1,  1,  1,  1,  1, -1, -1, -1,  1, -1,  1,  1,  1, -1, -1, -1, -1, -1,  1,  1,  1, -1, -1,  1,
-     1,  1, -1,  1,  1, -1, -1, -1, -1,  1, -1,  1,  1, -1, -1,  1,  1, -1, -1,  1,  1, -1, -1,  1, -1, -1, -1,  1,  1, -1, -1, -1,
-     1,  1,  1, -1,  1, -1, -1, -1, -1,  1,  1, -1,  1, -1, -1,  1,  1, -1,  1, -1,  1, -1, -1,  1, -1, -1,  1, -1,  1, -1, -1, -1,
-     1,  1, -1, -1,  1, -1, -1,  1, -1,  1, -1, -1,  1, -1, -1, -1,  1, -1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1,  1, -1, -1,  1,
-     1,  1,  1,  1, -1, -1, -1, -1, -1,  1,  1,  1, -1, -1, -1,  1,  1, -1,  1,  1, -1, -1, -1,  1, -1, -1,  1,  1, -1, -1, -1, -1,
-     1,  1, -1,  1, -1, -1, -1,  1, -1,  1, -1,  1, -1, -1, -1, -1,  1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1,  1, -1, -1, -1,  1,
-     1,  1,  1, -1, -1, -1, -1,  1, -1,  1,  1, -1, -1, -1, -1, -1,  1, -1,  1, -1, -1, -1, -1, -1, -1, -1,  1, -1, -1, -1, -1,  1,
-     1,  1, -1, -1, -1, -1, -1, -1, -1,  1, -1, -1, -1, -1, -1,  1,  1, -1, -1, -1, -1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1, -1,
+    1, 1, 1, 1, 1, 1, 1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1, -1, -1, -1, 1, 1, 1, 1,
+    1, 1, 1, 1, -1, 1, 1, 1, 1, -1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, 1, 1, 1, 1, -1, -1, -1,
+    1, 1, 1, 1, -1, 1, 1, 1, -1, 1, 1, 1, -1, -1, 1, 1, -1, 1, 1, 1, 1, 1, -1, 1, -1, 1, 1, 1, 1,
+    -1, -1, 1, -1, 1, 1, 1, -1, 1, 1, -1, -1, 1, 1, 1, 1, -1, 1, -1, -1, 1, 1, 1, -1, 1, -1, -1,
+    -1, 1, 1, 1, -1, -1, -1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1, -1, 1, 1, -1, -1, 1, 1, 1, -1, 1, 1,
+    1, 1, -1, 1, 1, -1, 1, 1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, -1, 1, 1, 1, -1, 1, -1,
+    1, -1, 1, 1, -1, 1, -1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, 1,
+    1, -1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, -1, -1, 1, 1, -1, -1, -1, 1, -1, -1, 1, 1, 1, 1, 1,
+    -1, -1, -1, 1, 1, -1, -1, 1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1, 1, 1, 1, -1, -1, -1, -1,
+    -1, 1, 1, -1, 1, 1, 1, 1, 1, -1, 1, -1, -1, 1, 1, 1, 1, -1, 1, 1, 1, -1, 1, 1, 1, -1, 1, 1, -1,
+    -1, 1, 1, 1, -1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, -1, 1, 1, -1, 1, -1, 1, -1, -1, 1, 1,
+    -1, 1, -1, -1, -1, -1, 1, 1, -1, 1, 1, 1, 1, 1, -1, 1, -1, 1, 1, -1, 1, 1, -1, 1, -1, 1, -1, 1,
+    -1, 1, -1, 1, -1, 1, -1, -1, -1, 1, -1, 1, -1, 1, 1, 1, 1, -1, -1, 1, -1, 1, -1, -1, 1, -1, -1,
+    1, -1, 1, 1, 1, -1, -1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, -1, 1, -1, 1, 1, 1, 1, -1, -1, 1,
+    1, -1, 1, 1, 1, -1, -1, 1, -1, 1, -1, 1, 1, -1, -1, 1, -1, -1, -1, 1, 1, -1, -1, 1, 1, 1, 1,
+    -1, 1, -1, -1, 1, -1, -1, 1, -1, 1, -1, -1, 1, 1, 1, -1, -1, 1, -1, -1, 1, 1, -1, -1, -1, 1,
+    -1, -1, 1, -1, 1, 1, 1, -1, -1, -1, 1, -1, -1, 1, 1, -1, -1, -1, 1, 1, 1, -1, 1, -1, -1, -1, 1,
+    1, -1, -1, 1, -1, -1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, -1, -1, -1, 1, -1, 1,
+    -1, -1, -1, -1, -1, 1, -1, -1, -1, -1, -1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, 1, 1, 1,
+    1, 1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, -1, -1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, 1, 1, -1, 1,
+    -1, 1, -1, 1, 1, 1, -1, -1, 1, -1, -1, 1, 1, 1, -1, -1, -1, -1, -1, 1, 1, 1, -1, 1, 1, 1, 1,
+    -1, 1, 1, -1, 1, -1, 1, 1, -1, 1, 1, -1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, -1, 1, -1, 1, 1,
+    -1, 1, 1, 1, -1, -1, 1, 1, -1, -1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, -1, -1, 1, 1, -1, 1, -1,
+    -1, -1, -1, 1, 1, -1, -1, 1, 1, 1, 1, -1, 1, -1, 1, -1, 1, 1, 1, -1, 1, -1, -1, 1, -1, 1, 1,
+    -1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, -1, 1, -1, 1, -1, -1, -1, 1, -1, 1, -1, 1, -1,
+    1, 1, -1, -1, 1, -1, 1, -1, 1, -1, -1, -1, 1, -1, 1, -1, -1, 1, 1, 1, -1, -1, 1, -1, -1, -1, 1,
+    1, -1, -1, 1, -1, 1, 1, -1, 1, -1, -1, 1, -1, 1, -1, -1, 1, -1, -1, 1, -1, -1, 1, 1, -1, -1,
+    -1, 1, -1, 1, -1, 1, -1, -1, -1, 1, -1, -1, 1, -1, -1, -1, -1, 1, -1, -1, -1, -1, -1, -1, -1,
+    1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, -1, 1, 1, 1, 1, -1, -1, -1, 1, -1, 1, 1, 1, -1, -1, -1, -1,
+    -1, 1, 1, 1, -1, -1, 1, 1, 1, -1, 1, 1, -1, -1, -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 1,
+    1, -1, -1, 1, -1, -1, -1, 1, 1, -1, -1, -1, 1, 1, 1, -1, 1, -1, -1, -1, -1, 1, 1, -1, 1, -1,
+    -1, 1, 1, -1, 1, -1, 1, -1, -1, 1, -1, -1, 1, -1, 1, -1, -1, -1, 1, 1, -1, -1, 1, -1, -1, 1,
+    -1, 1, -1, -1, 1, -1, -1, -1, 1, -1, -1, -1, 1, -1, -1, -1, -1, -1, -1, -1, 1, -1, -1, 1, 1, 1,
+    1, 1, -1, -1, -1, -1, -1, 1, 1, 1, -1, -1, -1, 1, 1, -1, 1, 1, -1, -1, -1, 1, -1, -1, 1, 1, -1,
+    -1, -1, -1, 1, 1, -1, 1, -1, -1, -1, 1, -1, 1, -1, 1, -1, -1, -1, -1, 1, -1, -1, 1, -1, -1, -1,
+    -1, -1, -1, -1, 1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1, 1, -1, 1, 1, -1, -1, -1, -1, -1, 1,
+    -1, 1, -1, -1, -1, -1, -1, -1, -1, 1, -1, -1, -1, -1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, 1,
+    -1, -1, -1, -1, -1, 1, 1, -1, -1, -1, -1, -1, -1, 1, -1, -1, -1, -1, -1, -1, -1, -1,
 ];
 
 // e8m0_to_f32_half: E8M0 byte -> f32, then halved (GGML_CPU_E8M0_TO_FP32_HALF)
 #[inline(always)]
 fn e8m0_to_f32_half(x: u8) -> f32 {
-    let bits: u32 = if x < 2 { 0x00200000u32 << x } else { (x as u32 - 1) << 23 };
+    let bits: u32 = if x < 2 {
+        0x00200000u32 << x
+    } else {
+        (x as u32 - 1) << 23
+    };
     f32::from_bits(bits)
 }
 
@@ -117,7 +127,10 @@ unsafe fn mul_add_epi8_sse(x: __m128i, y: __m128i) -> __m128i {
 #[inline(always)]
 unsafe fn sum_i16_pairs_float(xh: __m128i, xl: __m128i) -> __m256 {
     let ones = _mm_set1_epi16(1);
-    _mm256_cvtepi32_ps(mm256_set_m128i(_mm_madd_epi16(ones, xh), _mm_madd_epi16(ones, xl)))
+    _mm256_cvtepi32_ps(mm256_set_m128i(
+        _mm_madd_epi16(ones, xh),
+        _mm_madd_epi16(ones, xl),
+    ))
 }
 
 // AVX mul_sum_us8_pairs_float: split 256->2x128 (lines 217-226)
@@ -151,15 +164,24 @@ unsafe fn mul_sum_i8_pairs_float(x: __m256i, y: __m256i) -> __m256 {
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn mul_sum_i8_quad_float(
-    x10: __m128i, x11: __m128i, x20: __m128i, x21: __m128i,
-    y10: __m128i, y11: __m128i, y20: __m128i, y21: __m128i,
+    x10: __m128i,
+    x11: __m128i,
+    x20: __m128i,
+    x21: __m128i,
+    y10: __m128i,
+    y11: __m128i,
+    y20: __m128i,
+    y21: __m128i,
 ) -> __m256 {
     let one = _mm_set1_epi16(1);
     let p0 = _mm_madd_epi16(mul_add_epi8_sse(x10, y10), one);
     let p1 = _mm_madd_epi16(mul_add_epi8_sse(x11, y11), one);
     let p2 = _mm_madd_epi16(mul_add_epi8_sse(x20, y20), one);
     let p3 = _mm_madd_epi16(mul_add_epi8_sse(x21, y21), one);
-    _mm256_cvtepi32_ps(mm256_set_m128i(_mm_add_epi32(p2, p3), _mm_add_epi32(p0, p1)))
+    _mm256_cvtepi32_ps(mm256_set_m128i(
+        _mm_add_epi32(p2, p3),
+        _mm_add_epi32(p0, p1),
+    ))
 }
 
 // quad_fp16_delta_float: (x0,y0)->lo, (x1,y1)->hi (lines 265-269)
@@ -184,14 +206,11 @@ unsafe fn quad_mx_delta_float(x0: u8, y0: u16, x1: u8, y1: u16) -> __m256 {
 
 // get_scale_shuffle: K_SHUFFLE table, 128-byte, 16-byte chunks (lines 540-552)
 static K_SHUFFLE: [u8; 128] = [
-     0,  0,  0,  0,  0,  0,  0,  0,  1,  1,  1,  1,  1,  1,  1,  1,
-     2,  2,  2,  2,  2,  2,  2,  2,  3,  3,  3,  3,  3,  3,  3,  3,
-     4,  4,  4,  4,  4,  4,  4,  4,  5,  5,  5,  5,  5,  5,  5,  5,
-     6,  6,  6,  6,  6,  6,  6,  6,  7,  7,  7,  7,  7,  7,  7,  7,
-     8,  8,  8,  8,  8,  8,  8,  8,  9,  9,  9,  9,  9,  9,  9,  9,
-    10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11,
-    12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13,
-    14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+    8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11,
+    11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14,
+    14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
 ];
 
 #[cfg(target_arch = "x86_64")]
@@ -211,11 +230,7 @@ unsafe fn signs64(idx: usize) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q1_0_q8_0_avx(
-    n: usize,
-    x: &[BlockQ1_0],
-    y: &[BlockQ8_0],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q1_0_q8_0_avx(n: usize, x: &[BlockQ1_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 128; // QK1_0 = 128
     let ones8 = _mm_set1_epi8(1);
     let ones16 = _mm_set1_epi16(1);
@@ -253,7 +268,10 @@ pub unsafe fn ggml_vec_dot_q1_0_q8_0_avx(
             let s0 = _mm_madd_epi16(_mm_maddubs_epi16(ones8, sy0), ones16);
             let s1 = _mm_madd_epi16(_mm_maddubs_epi16(ones8, sy1), ones16);
             let q = _mm256_cvtepi32_ps(mm256_set_m128i(s1, s0));
-            acc_block = _mm256_add_ps(acc_block, _mm256_mul_ps(_mm256_set1_ps(f16_to_f32(y[y_base + k].d)), q));
+            acc_block = _mm256_add_ps(
+                acc_block,
+                _mm256_mul_ps(_mm256_set1_ps(f16_to_f32(y[y_base + k].d)), q),
+            );
         }
         acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(d0), acc_block));
     }
@@ -264,11 +282,7 @@ pub unsafe fn ggml_vec_dot_q1_0_q8_0_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(
-    n: usize,
-    x: &[BlockQ4_0],
-    y: &[BlockQ8_0],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut ib = 0usize;
     let mut sumf = 0.0f32;
@@ -283,9 +297,15 @@ pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(
         let q8b_2_1 = _mm_loadu_si128(y[ib + 1].qs.as_ptr().add(16) as *const __m128i);
         let m15 = _mm_set1_epi8(15);
         let q4b_1_0 = _mm_sub_epi8(_mm_and_si128(m15, q4bits_1), _mm_set1_epi8(8));
-        let q4b_1_1 = _mm_sub_epi8(_mm_and_si128(m15, _mm_srli_epi16(q4bits_1, 4)), _mm_set1_epi8(8));
+        let q4b_1_1 = _mm_sub_epi8(
+            _mm_and_si128(m15, _mm_srli_epi16(q4bits_1, 4)),
+            _mm_set1_epi8(8),
+        );
         let q4b_2_0 = _mm_sub_epi8(_mm_and_si128(m15, q4bits_2), _mm_set1_epi8(8));
-        let q4b_2_1 = _mm_sub_epi8(_mm_and_si128(m15, _mm_srli_epi16(q4bits_2, 4)), _mm_set1_epi8(8));
+        let q4b_2_1 = _mm_sub_epi8(
+            _mm_and_si128(m15, _mm_srli_epi16(q4bits_2, 4)),
+            _mm_set1_epi8(8),
+        );
         let p16_1_0 = mul_add_epi8_sse(q4b_1_0, q8b_1_0);
         let p16_1_1 = mul_add_epi8_sse(q4b_1_1, q8b_1_1);
         let p16_2_0 = mul_add_epi8_sse(q4b_2_0, q8b_2_0);
@@ -300,7 +320,8 @@ pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(
     sumf = hsum_float_8(accum);
     // scalar tail
     while ib < nb {
-        let mut s0 = 0i32; let mut s1 = 0i32;
+        let mut s0 = 0i32;
+        let mut s1 = 0i32;
         for j in 0..16 {
             let v0 = (x[ib].qs[j] & 0x0F) as i32 - 8;
             let v1 = (x[ib].qs[j] >> 4) as i32 - 8;
@@ -317,11 +338,7 @@ pub unsafe fn ggml_vec_dot_q4_0_q8_0_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_mxfp4_q8_0_avx(
-    n: usize,
-    x: &[BlockMxfp4],
-    y: &[BlockQ8_0],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_mxfp4_q8_0_avx(n: usize, x: &[BlockMxfp4], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32; // QK_MXFP4 = 32
     let mut ib = 0usize;
     let mut sumf = 0.0f32;
@@ -340,7 +357,9 @@ pub unsafe fn ggml_vec_dot_mxfp4_q8_0_avx(
         let q4b_1_1 = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b));
         let q4b_2_0 = _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b));
         let q4b_2_1 = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b));
-        let p = mul_sum_i8_quad_float(q4b_1_0, q4b_1_1, q4b_2_0, q4b_2_1, q8b_1_0, q8b_1_1, q8b_2_0, q8b_2_1);
+        let p = mul_sum_i8_quad_float(
+            q4b_1_0, q4b_1_1, q4b_2_0, q4b_2_1, q8b_1_0, q8b_1_1, q8b_2_0, q8b_2_1,
+        );
         let deltas = quad_mx_delta_float(x[ib].e, y[ib].d, x[ib + 1].e, y[ib + 1].d);
         accum = _mm256_add_ps(_mm256_mul_ps(deltas, p), accum);
         ib += 2;
@@ -348,7 +367,8 @@ pub unsafe fn ggml_vec_dot_mxfp4_q8_0_avx(
     sumf = hsum_float_8(accum);
     while ib < nb {
         let d = e8m0_to_f32_half(x[ib].e) * f16_to_f32(y[ib].d);
-        let mut s1 = 0i32; let mut s2 = 0i32;
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
         for j in 0..16 {
             s1 += y[ib].qs[j] as i32 * KVALUES_MXFP4[(x[ib].qs[j] & 0xf) as usize] as i32;
             s2 += y[ib].qs[j + 16] as i32 * KVALUES_MXFP4[(x[ib].qs[j] >> 4) as usize] as i32;
@@ -363,11 +383,7 @@ pub unsafe fn ggml_vec_dot_mxfp4_q8_0_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_nvfp4_q8_0_avx(
-    n: usize,
-    x: &[BlockNvfp4],
-    y: &[BlockQ8_0],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_nvfp4_q8_0_avx(n: usize, x: &[BlockNvfp4], y: &[BlockQ8_0]) -> f32 {
     // QK_NVFP4 = 64, each nvfp4 block pairs with 2 q8_0 blocks
     let nb = n / 64;
     let mut ib = 0usize;
@@ -379,14 +395,16 @@ pub unsafe fn ggml_vec_dot_nvfp4_q8_0_avx(
     while ib < nb {
         let q4bits_01 = _mm_loadu_si128(x[ib].qs.as_ptr() as *const __m128i);
         let q4bits_23 = _mm_loadu_si128(x[ib].qs.as_ptr().add(16) as *const __m128i);
-        let q8_0 = _mm_loadu_si128(y[2*ib].qs.as_ptr() as *const __m128i);
-        let q8_1 = _mm_loadu_si128(y[2*ib].qs.as_ptr().add(16) as *const __m128i);
-        let q8_2 = _mm_loadu_si128(y[2*ib+1].qs.as_ptr() as *const __m128i);
-        let q8_3 = _mm_loadu_si128(y[2*ib+1].qs.as_ptr().add(16) as *const __m128i);
+        let q8_0 = _mm_loadu_si128(y[2 * ib].qs.as_ptr() as *const __m128i);
+        let q8_1 = _mm_loadu_si128(y[2 * ib].qs.as_ptr().add(16) as *const __m128i);
+        let q8_2 = _mm_loadu_si128(y[2 * ib + 1].qs.as_ptr() as *const __m128i);
+        let q8_3 = _mm_loadu_si128(y[2 * ib + 1].qs.as_ptr().add(16) as *const __m128i);
         let q4_01_lo = _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_01, m4b));
-        let q4_01_hi = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_01, 4), m4b));
+        let q4_01_hi =
+            _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_01, 4), m4b));
         let q4_23_lo = _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_23, m4b));
-        let q4_23_hi = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_23, 4), m4b));
+        let q4_23_hi =
+            _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_23, 4), m4b));
         let q4_0 = _mm_unpacklo_epi64(q4_01_lo, q4_01_hi);
         let q4_1 = _mm_unpackhi_epi64(q4_01_lo, q4_01_hi);
         let q4_2 = _mm_unpacklo_epi64(q4_23_lo, q4_23_hi);
@@ -395,8 +413,8 @@ pub unsafe fn ggml_vec_dot_nvfp4_q8_0_avx(
         let p1 = _mm_cvtepi32_ps(mul_sum_i8_pairs_128(q4_1, q8_1));
         let p2 = _mm_cvtepi32_ps(mul_sum_i8_pairs_128(q4_2, q8_2));
         let p3 = _mm_cvtepi32_ps(mul_sum_i8_pairs_128(q4_3, q8_3));
-        let dy0 = f16_to_f32(y[2*ib].d);
-        let dy1 = f16_to_f32(y[2*ib+1].d);
+        let dy0 = f16_to_f32(y[2 * ib].d);
+        let dy1 = f16_to_f32(y[2 * ib + 1].d);
         let s0 = ue4m3_to_f32(x[ib].d[0]) * dy0;
         let s1 = ue4m3_to_f32(x[ib].d[1]) * dy0;
         let s2 = ue4m3_to_f32(x[ib].d[2]) * dy1;
@@ -427,11 +445,7 @@ unsafe fn mul_sum_i8_pairs_128(x: __m128i, y: __m128i) -> __m128i {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q5_0_q8_0_avx(
-    n: usize,
-    x: &[BlockQ5_0],
-    y: &[BlockQ8_0],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q5_0_q8_0_avx(n: usize, x: &[BlockQ5_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut acc = _mm256_setzero_ps();
     let mask = _mm_set1_epi8(-16i8); // 0xF0
@@ -456,11 +470,7 @@ pub unsafe fn ggml_vec_dot_q5_0_q8_0_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q5_1_q8_1_avx(
-    n: usize,
-    x: &[BlockQ5_1],
-    y: &[BlockQ8_1],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q5_1_q8_1_avx(n: usize, x: &[BlockQ5_1], y: &[BlockQ8_1]) -> f32 {
     let nb = n / 32;
     let mut acc = _mm256_setzero_ps();
     let mask = _mm_set1_epi8(0x10);
@@ -488,11 +498,7 @@ pub unsafe fn ggml_vec_dot_q5_1_q8_1_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q8_0_q8_0_avx(
-    n: usize,
-    x: &[BlockQ8_0],
-    y: &[BlockQ8_0],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q8_0_q8_0_avx(n: usize, x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut ib = 0usize;
     let mut sumf = 0.0f32;
@@ -501,21 +507,25 @@ pub unsafe fn ggml_vec_dot_q8_0_q8_0_avx(
     while ib + 1 < nb {
         let qx_1_0 = _mm_loadu_si128(x[ib].qs.as_ptr() as *const __m128i);
         let qx_1_1 = _mm_loadu_si128(x[ib].qs.as_ptr().add(16) as *const __m128i);
-        let qx_2_0 = _mm_loadu_si128(x[ib+1].qs.as_ptr() as *const __m128i);
-        let qx_2_1 = _mm_loadu_si128(x[ib+1].qs.as_ptr().add(16) as *const __m128i);
+        let qx_2_0 = _mm_loadu_si128(x[ib + 1].qs.as_ptr() as *const __m128i);
+        let qx_2_1 = _mm_loadu_si128(x[ib + 1].qs.as_ptr().add(16) as *const __m128i);
         let qy_1_0 = _mm_loadu_si128(y[ib].qs.as_ptr() as *const __m128i);
         let qy_1_1 = _mm_loadu_si128(y[ib].qs.as_ptr().add(16) as *const __m128i);
-        let qy_2_0 = _mm_loadu_si128(y[ib+1].qs.as_ptr() as *const __m128i);
-        let qy_2_1 = _mm_loadu_si128(y[ib+1].qs.as_ptr().add(16) as *const __m128i);
-        let p = mul_sum_i8_quad_float(qx_1_0, qx_1_1, qx_2_0, qx_2_1, qy_1_0, qy_1_1, qy_2_0, qy_2_1);
-        let deltas = quad_fp16_delta_float(x[ib].d, y[ib].d, x[ib+1].d, y[ib+1].d);
+        let qy_2_0 = _mm_loadu_si128(y[ib + 1].qs.as_ptr() as *const __m128i);
+        let qy_2_1 = _mm_loadu_si128(y[ib + 1].qs.as_ptr().add(16) as *const __m128i);
+        let p = mul_sum_i8_quad_float(
+            qx_1_0, qx_1_1, qx_2_0, qx_2_1, qy_1_0, qy_1_1, qy_2_0, qy_2_1,
+        );
+        let deltas = quad_fp16_delta_float(x[ib].d, y[ib].d, x[ib + 1].d, y[ib + 1].d);
         accum = _mm256_add_ps(_mm256_mul_ps(deltas, p), accum);
         ib += 2;
     }
     sumf = hsum_float_8(accum);
     while ib < nb {
         let mut s = 0i32;
-        for j in 0..32 { s += x[ib].qs[j] as i32 * y[ib].qs[j] as i32; }
+        for j in 0..32 {
+            s += x[ib].qs[j] as i32 * y[ib].qs[j] as i32;
+        }
         sumf += s as f32 * f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d);
         ib += 1;
     }
@@ -526,11 +536,7 @@ pub unsafe fn ggml_vec_dot_q8_0_q8_0_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q2_k_q8_k_avx(
-    n: usize,
-    x: &[BlockQ2K],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q2_k_q8_k_avx(n: usize, x: &[BlockQ2K], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
     let m3 = _mm_set1_epi8(0x3);
     let m4 = _mm_set1_epi8(0xF);
@@ -550,7 +556,13 @@ pub unsafe fn ggml_vec_dot_q2_k_q8_k_avx(
         let bsums_ptr = y[i].bsums.as_ptr();
         let summs_0 = _mm_madd_epi16(mins_0, _mm_loadu_si128(bsums_ptr as *const __m128i));
         let summs_1 = _mm_madd_epi16(mins_1, _mm_loadu_si128(bsums_ptr.add(8) as *const __m128i));
-        acc = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(dmin), _mm256_cvtepi32_ps(mm256_set_m128i(summs_1, summs_0))), acc);
+        acc = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(dmin),
+                _mm256_cvtepi32_ps(mm256_set_m128i(summs_1, summs_0)),
+            ),
+            acc,
+        );
 
         let scales_0 = _mm_cvtepi8_epi16(scales16);
         let scales_1 = _mm_cvtepi8_epi16(_mm_unpackhi_epi64(scales16, scales16));
@@ -559,20 +571,30 @@ pub unsafe fn ggml_vec_dot_q2_k_q8_k_avx(
         let mut sumi_1 = _mm_setzero_si128();
 
         for j in 0..(QK_K / 128) {
-            let q8_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_3 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_4 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_5 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_6 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_7 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let mut q2bits = _mm_loadu_si128(q2 as *const __m128i); q2 = q2.add(16);
+            let q8_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_3 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_4 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_5 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_6 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_7 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let mut q2bits = _mm_loadu_si128(q2 as *const __m128i);
+            q2 = q2.add(16);
             let q2_0 = _mm_and_si128(q2bits, m3);
             let q2_2 = _mm_and_si128(_mm_srli_epi16(q2bits, 2), m3);
             let q2_4 = _mm_and_si128(_mm_srli_epi16(q2bits, 4), m3);
             let q2_6 = _mm_and_si128(_mm_srli_epi16(q2bits, 6), m3);
-            q2bits = _mm_loadu_si128(q2 as *const __m128i); q2 = q2.add(16);
+            q2bits = _mm_loadu_si128(q2 as *const __m128i);
+            q2 = q2.add(16);
             let q2_1 = _mm_and_si128(q2bits, m3);
             let q2_3 = _mm_and_si128(_mm_srli_epi16(q2bits, 2), m3);
             let q2_5 = _mm_and_si128(_mm_srli_epi16(q2bits, 4), m3);
@@ -587,21 +609,33 @@ pub unsafe fn ggml_vec_dot_q2_k_q8_k_avx(
             let mut p6 = _mm_maddubs_epi16(q2_6, q8_6);
             let mut p7 = _mm_maddubs_epi16(q2_7, q8_7);
             let mut sh = _mm_set1_epi16(0x0100i16);
-            p0 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p0); sh = _mm_add_epi16(sh, m2);
-            p1 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p1); sh = _mm_add_epi16(sh, m2);
-            p2 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p2); sh = _mm_add_epi16(sh, m2);
-            p3 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p3); sh = _mm_add_epi16(sh, m2);
-            p4 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p4); sh = _mm_add_epi16(sh, m2);
-            p5 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p5); sh = _mm_add_epi16(sh, m2);
-            p6 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p6); sh = _mm_add_epi16(sh, m2);
+            p0 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p0);
+            sh = _mm_add_epi16(sh, m2);
+            p1 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p1);
+            sh = _mm_add_epi16(sh, m2);
+            p2 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p2);
+            sh = _mm_add_epi16(sh, m2);
+            p3 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p3);
+            sh = _mm_add_epi16(sh, m2);
+            p4 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p4);
+            sh = _mm_add_epi16(sh, m2);
+            p5 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p5);
+            sh = _mm_add_epi16(sh, m2);
+            p6 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p6);
+            sh = _mm_add_epi16(sh, m2);
             p7 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p7);
-            p0 = _mm_add_epi32(p0, p1); p2 = _mm_add_epi32(p2, p3);
-            p4 = _mm_add_epi32(p4, p5); p6 = _mm_add_epi32(p6, p7);
+            p0 = _mm_add_epi32(p0, p1);
+            p2 = _mm_add_epi32(p2, p3);
+            p4 = _mm_add_epi32(p4, p5);
+            p6 = _mm_add_epi32(p6, p7);
             sumi_0 = _mm_add_epi32(sumi_0, _mm_add_epi32(p0, p2));
             sumi_1 = _mm_add_epi32(sumi_1, _mm_add_epi32(p4, p6));
         }
         let sumi = mm256_set_m128i(sumi_1, sumi_0);
-        acc = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(dall), _mm256_cvtepi32_ps(sumi)), acc);
+        acc = _mm256_add_ps(
+            _mm256_mul_ps(_mm256_set1_ps(dall), _mm256_cvtepi32_ps(sumi)),
+            acc,
+        );
     }
     hsum_float_8(acc)
 }
@@ -610,11 +644,7 @@ pub unsafe fn ggml_vec_dot_q2_k_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q3_k_q8_k_avx(
-    n: usize,
-    x: &[BlockQ3K],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q3_k_q8_k_avx(n: usize, x: &[BlockQ3K], y: &[BlockQ8K]) -> f32 {
     const KMASK1: u32 = 0x03030303;
     const KMASK2: u32 = 0x0f0f0f0f;
     let nb = n / QK_K;
@@ -647,16 +677,25 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k_avx(
 
         for j in 0..(QK_K / 128) {
             let bit = (j * 4) as i32;
-            let q3bits_0 = _mm_loadu_si128(q3 as *const __m128i); q3 = q3.add(16);
-            let q3bits_1 = _mm_loadu_si128(q3 as *const __m128i); q3 = q3.add(16);
+            let q3bits_0 = _mm_loadu_si128(q3 as *const __m128i);
+            q3 = q3.add(16);
+            let q3bits_1 = _mm_loadu_si128(q3 as *const __m128i);
+            q3 = q3.add(16);
             let mk = |h: __m128i, b: i32| {
                 let bv = _mm_cvtsi32_si128(b);
-                _mm_slli_epi16(_mm_srl_epi16(_mm_andnot_si128(h, _mm_sll_epi16(mone, bv)), bv), 2)
+                _mm_slli_epi16(
+                    _mm_srl_epi16(_mm_andnot_si128(h, _mm_sll_epi16(mone, bv)), bv),
+                    2,
+                )
             };
-            let q3h_0 = mk(hbits_0, bit);   let q3h_1 = mk(hbits_1, bit);
-            let q3h_2 = mk(hbits_0, bit+1); let q3h_3 = mk(hbits_1, bit+1);
-            let q3h_4 = mk(hbits_0, bit+2); let q3h_5 = mk(hbits_1, bit+2);
-            let q3h_6 = mk(hbits_0, bit+3); let q3h_7 = mk(hbits_1, bit+3);
+            let q3h_0 = mk(hbits_0, bit);
+            let q3h_1 = mk(hbits_1, bit);
+            let q3h_2 = mk(hbits_0, bit + 1);
+            let q3h_3 = mk(hbits_1, bit + 1);
+            let q3h_4 = mk(hbits_0, bit + 2);
+            let q3h_5 = mk(hbits_1, bit + 2);
+            let q3h_6 = mk(hbits_0, bit + 3);
+            let q3h_7 = mk(hbits_1, bit + 3);
             let q3l_0 = _mm_and_si128(q3bits_0, m3);
             let q3l_1 = _mm_and_si128(q3bits_1, m3);
             let q3l_2 = _mm_and_si128(_mm_srli_epi16(q3bits_0, 2), m3);
@@ -665,38 +704,82 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k_avx(
             let q3l_5 = _mm_and_si128(_mm_srli_epi16(q3bits_1, 4), m3);
             let q3l_6 = _mm_and_si128(_mm_srli_epi16(q3bits_0, 6), m3);
             let q3l_7 = _mm_and_si128(_mm_srli_epi16(q3bits_1, 6), m3);
-            let q8_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_3 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_4 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_5 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_6 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_7 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let mut p16_0 = _mm_sub_epi16(_mm_maddubs_epi16(q3l_0, q8_0), _mm_maddubs_epi16(q3h_0, q8_0));
-            let mut p16_1 = _mm_sub_epi16(_mm_maddubs_epi16(q3l_1, q8_1), _mm_maddubs_epi16(q3h_1, q8_1));
-            let mut p16_2 = _mm_sub_epi16(_mm_maddubs_epi16(q3l_2, q8_2), _mm_maddubs_epi16(q3h_2, q8_2));
-            let mut p16_3 = _mm_sub_epi16(_mm_maddubs_epi16(q3l_3, q8_3), _mm_maddubs_epi16(q3h_3, q8_3));
-            let mut p16_4 = _mm_sub_epi16(_mm_maddubs_epi16(q3l_4, q8_4), _mm_maddubs_epi16(q3h_4, q8_4));
-            let mut p16_5 = _mm_sub_epi16(_mm_maddubs_epi16(q3l_5, q8_5), _mm_maddubs_epi16(q3h_5, q8_5));
-            let mut p16_6 = _mm_sub_epi16(_mm_maddubs_epi16(q3l_6, q8_6), _mm_maddubs_epi16(q3h_6, q8_6));
-            let mut p16_7 = _mm_sub_epi16(_mm_maddubs_epi16(q3l_7, q8_7), _mm_maddubs_epi16(q3h_7, q8_7));
+            let q8_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_3 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_4 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_5 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_6 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_7 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let mut p16_0 = _mm_sub_epi16(
+                _mm_maddubs_epi16(q3l_0, q8_0),
+                _mm_maddubs_epi16(q3h_0, q8_0),
+            );
+            let mut p16_1 = _mm_sub_epi16(
+                _mm_maddubs_epi16(q3l_1, q8_1),
+                _mm_maddubs_epi16(q3h_1, q8_1),
+            );
+            let mut p16_2 = _mm_sub_epi16(
+                _mm_maddubs_epi16(q3l_2, q8_2),
+                _mm_maddubs_epi16(q3h_2, q8_2),
+            );
+            let mut p16_3 = _mm_sub_epi16(
+                _mm_maddubs_epi16(q3l_3, q8_3),
+                _mm_maddubs_epi16(q3h_3, q8_3),
+            );
+            let mut p16_4 = _mm_sub_epi16(
+                _mm_maddubs_epi16(q3l_4, q8_4),
+                _mm_maddubs_epi16(q3h_4, q8_4),
+            );
+            let mut p16_5 = _mm_sub_epi16(
+                _mm_maddubs_epi16(q3l_5, q8_5),
+                _mm_maddubs_epi16(q3h_5, q8_5),
+            );
+            let mut p16_6 = _mm_sub_epi16(
+                _mm_maddubs_epi16(q3l_6, q8_6),
+                _mm_maddubs_epi16(q3h_6, q8_6),
+            );
+            let mut p16_7 = _mm_sub_epi16(
+                _mm_maddubs_epi16(q3l_7, q8_7),
+                _mm_maddubs_epi16(q3h_7, q8_7),
+            );
             let mut sh = _mm_set1_epi16(0x0100i16);
-            p16_0 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_0); sh = _mm_add_epi16(sh, m2);
-            p16_1 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_1); sh = _mm_add_epi16(sh, m2);
-            p16_2 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_2); sh = _mm_add_epi16(sh, m2);
-            p16_3 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_3); sh = _mm_add_epi16(sh, m2);
-            p16_4 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_4); sh = _mm_add_epi16(sh, m2);
-            p16_5 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_5); sh = _mm_add_epi16(sh, m2);
-            p16_6 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_6); sh = _mm_add_epi16(sh, m2);
+            p16_0 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_0);
+            sh = _mm_add_epi16(sh, m2);
+            p16_1 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_1);
+            sh = _mm_add_epi16(sh, m2);
+            p16_2 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_2);
+            sh = _mm_add_epi16(sh, m2);
+            p16_3 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_3);
+            sh = _mm_add_epi16(sh, m2);
+            p16_4 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_4);
+            sh = _mm_add_epi16(sh, m2);
+            p16_5 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_5);
+            sh = _mm_add_epi16(sh, m2);
+            p16_6 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_6);
+            sh = _mm_add_epi16(sh, m2);
             p16_7 = _mm_madd_epi16(_mm_shuffle_epi8(scales[j], sh), p16_7);
-            p16_0 = _mm_add_epi32(p16_0, p16_1); p16_2 = _mm_add_epi32(p16_2, p16_3);
-            p16_4 = _mm_add_epi32(p16_4, p16_5); p16_6 = _mm_add_epi32(p16_6, p16_7);
+            p16_0 = _mm_add_epi32(p16_0, p16_1);
+            p16_2 = _mm_add_epi32(p16_2, p16_3);
+            p16_4 = _mm_add_epi32(p16_4, p16_5);
+            p16_6 = _mm_add_epi32(p16_6, p16_7);
             sumi_0 = _mm_add_epi32(sumi_0, _mm_add_epi32(p16_0, p16_2));
             sumi_1 = _mm_add_epi32(sumi_1, _mm_add_epi32(p16_4, p16_6));
         }
         let sumi = mm256_set_m128i(sumi_1, sumi_0);
-        acc = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)), acc);
+        acc = _mm256_add_ps(
+            _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)),
+            acc,
+        );
     }
     hsum_float_8(acc)
 }
@@ -705,11 +788,7 @@ pub unsafe fn ggml_vec_dot_q3_k_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q4_k_q8_k_avx(
-    n: usize,
-    x: &[BlockQ4K],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q4_k_q8_k_avx(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
     const KMASK1: u32 = 0x3f3f3f3f;
     const KMASK2: u32 = 0x0f0f0f0f;
     const KMASK3: u32 = 0x03030303;
@@ -729,7 +808,12 @@ pub unsafe fn ggml_vec_dot_q4_k_q8_k_avx(
         utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
         utmp[2] = uaux;
         utmp[0] &= KMASK1;
-        let utmps = _mm_set_epi32(utmp[3] as i32, utmp[2] as i32, utmp[1] as i32, utmp[0] as i32);
+        let utmps = _mm_set_epi32(
+            utmp[3] as i32,
+            utmp[2] as i32,
+            utmp[1] as i32,
+            utmp[0] as i32,
+        );
         let scales = _mm_cvtepu8_epi16(utmps);
         let mins = _mm_cvtepu8_epi16(_mm_unpackhi_epi64(utmps, utmps));
         let q8sums_0 = _mm_loadu_si128(y[i].bsums.as_ptr() as *const __m128i);
@@ -743,29 +827,40 @@ pub unsafe fn ggml_vec_dot_q4_k_q8_k_avx(
         let mut sumi_1 = _mm_setzero_si128();
         let mut shuffle = _mm_set1_epi16(0x0100i16);
         for _j in 0..(QK_K / 64) {
-            let scale_l = _mm_shuffle_epi8(scales, shuffle); shuffle = _mm_add_epi16(shuffle, m2);
-            let scale_h = _mm_shuffle_epi8(scales, shuffle); shuffle = _mm_add_epi16(shuffle, m2);
-            let mut q4bits = _mm_loadu_si128(q4 as *const __m128i); q4 = q4.add(16);
+            let scale_l = _mm_shuffle_epi8(scales, shuffle);
+            shuffle = _mm_add_epi16(shuffle, m2);
+            let scale_h = _mm_shuffle_epi8(scales, shuffle);
+            shuffle = _mm_add_epi16(shuffle, m2);
+            let mut q4bits = _mm_loadu_si128(q4 as *const __m128i);
+            q4 = q4.add(16);
             let q4l_0 = _mm_and_si128(q4bits, m4);
             let q4h_0 = _mm_and_si128(_mm_srli_epi16(q4bits, 4), m4);
-            q4bits = _mm_loadu_si128(q4 as *const __m128i); q4 = q4.add(16);
+            q4bits = _mm_loadu_si128(q4 as *const __m128i);
+            q4 = q4.add(16);
             let q4l_1 = _mm_and_si128(q4bits, m4);
             let q4h_1 = _mm_and_si128(_mm_srli_epi16(q4bits, 4), m4);
-            let q8l_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
+            let q8l_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
             let mut p16l = _mm_madd_epi16(scale_l, _mm_maddubs_epi16(q4l_0, q8l_0));
             sumi_0 = _mm_add_epi32(sumi_0, p16l);
-            let q8l_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
+            let q8l_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
             p16l = _mm_madd_epi16(scale_l, _mm_maddubs_epi16(q4l_1, q8l_1));
             sumi_1 = _mm_add_epi32(sumi_1, p16l);
-            let q8h_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
+            let q8h_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
             let mut p16h = _mm_madd_epi16(scale_h, _mm_maddubs_epi16(q4h_0, q8h_0));
             sumi_0 = _mm_add_epi32(sumi_0, p16h);
-            let q8h_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
+            let q8h_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
             p16h = _mm_madd_epi16(scale_h, _mm_maddubs_epi16(q4h_1, q8h_1));
             sumi_1 = _mm_add_epi32(sumi_1, p16h);
         }
         let sumi = mm256_set_m128i(sumi_1, sumi_0);
-        acc = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)), acc);
+        acc = _mm256_add_ps(
+            _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)),
+            acc,
+        );
     }
     acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
     acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
@@ -776,11 +871,7 @@ pub unsafe fn ggml_vec_dot_q4_k_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q5_k_q8_k_avx(
-    n: usize,
-    x: &[BlockQ5K],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q5_k_q8_k_avx(n: usize, x: &[BlockQ5K], y: &[BlockQ8K]) -> f32 {
     const KMASK1: u32 = 0x3f3f3f3f;
     const KMASK2: u32 = 0x0f0f0f0f;
     const KMASK3: u32 = 0x03030303;
@@ -802,7 +893,12 @@ pub unsafe fn ggml_vec_dot_q5_k_q8_k_avx(
         utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
         utmp[2] = uaux;
         utmp[0] &= KMASK1;
-        let utmps = _mm_set_epi32(utmp[3] as i32, utmp[2] as i32, utmp[1] as i32, utmp[0] as i32);
+        let utmps = _mm_set_epi32(
+            utmp[3] as i32,
+            utmp[2] as i32,
+            utmp[1] as i32,
+            utmp[0] as i32,
+        );
         let scales = _mm_cvtepu8_epi16(utmps);
         let mins = _mm_cvtepu8_epi16(_mm_unpackhi_epi64(utmps, utmps));
         let q8sums_0 = _mm_loadu_si128(y[i].bsums.as_ptr() as *const __m128i);
@@ -821,10 +917,14 @@ pub unsafe fn ggml_vec_dot_q5_k_q8_k_avx(
         let mut bit = 0i32;
         let mut shuffle = _mm_set1_epi16(0x0100i16);
         for _j in 0..(QK_K / 64) {
-            let scale_0 = _mm_shuffle_epi8(scales, shuffle); shuffle = _mm_add_epi16(shuffle, m2);
-            let scale_1 = _mm_shuffle_epi8(scales, shuffle); shuffle = _mm_add_epi16(shuffle, m2);
-            let q5bits_0 = _mm_loadu_si128(q5 as *const __m128i); q5 = q5.add(16);
-            let q5bits_1 = _mm_loadu_si128(q5 as *const __m128i); q5 = q5.add(16);
+            let scale_0 = _mm_shuffle_epi8(scales, shuffle);
+            shuffle = _mm_add_epi16(shuffle, m2);
+            let scale_1 = _mm_shuffle_epi8(scales, shuffle);
+            shuffle = _mm_add_epi16(shuffle, m2);
+            let q5bits_0 = _mm_loadu_si128(q5 as *const __m128i);
+            q5 = q5.add(16);
+            let q5bits_1 = _mm_loadu_si128(q5 as *const __m128i);
+            q5 = q5.add(16);
             let q5l_0 = _mm_and_si128(q5bits_0, m4);
             let q5l_1 = _mm_and_si128(q5bits_1, m4);
             let bv = _mm_cvtsi32_si128(bit);
@@ -832,11 +932,20 @@ pub unsafe fn ggml_vec_dot_q5_k_q8_k_avx(
             let q5h_1 = _mm_slli_epi16(_mm_srl_epi16(_mm_and_si128(hbits_1, hmask), bv), 4);
             let q5_0 = _mm_add_epi8(q5l_0, q5h_0);
             let q5_1 = _mm_add_epi8(q5l_1, q5h_1);
-            hmask = _mm_slli_epi16(hmask, 1); bit += 1;
-            let q8_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            sumi_0 = _mm_add_epi32(sumi_0, _mm_madd_epi16(scale_0, _mm_maddubs_epi16(q5_0, q8_0)));
-            sumi_1 = _mm_add_epi32(sumi_1, _mm_madd_epi16(scale_0, _mm_maddubs_epi16(q5_1, q8_1)));
+            hmask = _mm_slli_epi16(hmask, 1);
+            bit += 1;
+            let q8_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            sumi_0 = _mm_add_epi32(
+                sumi_0,
+                _mm_madd_epi16(scale_0, _mm_maddubs_epi16(q5_0, q8_0)),
+            );
+            sumi_1 = _mm_add_epi32(
+                sumi_1,
+                _mm_madd_epi16(scale_0, _mm_maddubs_epi16(q5_1, q8_1)),
+            );
             let q5l_2 = _mm_and_si128(_mm_srli_epi16(q5bits_0, 4), m4);
             let q5l_3 = _mm_and_si128(_mm_srli_epi16(q5bits_1, 4), m4);
             let bv2 = _mm_cvtsi32_si128(bit);
@@ -844,14 +953,26 @@ pub unsafe fn ggml_vec_dot_q5_k_q8_k_avx(
             let q5h_3 = _mm_slli_epi16(_mm_srl_epi16(_mm_and_si128(hbits_1, hmask), bv2), 4);
             let q5_2 = _mm_add_epi8(q5l_2, q5h_2);
             let q5_3 = _mm_add_epi8(q5l_3, q5h_3);
-            hmask = _mm_slli_epi16(hmask, 1); bit += 1;
-            let q8_2 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_3 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            sumi_0 = _mm_add_epi32(sumi_0, _mm_madd_epi16(scale_1, _mm_maddubs_epi16(q5_2, q8_2)));
-            sumi_1 = _mm_add_epi32(sumi_1, _mm_madd_epi16(scale_1, _mm_maddubs_epi16(q5_3, q8_3)));
+            hmask = _mm_slli_epi16(hmask, 1);
+            bit += 1;
+            let q8_2 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_3 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            sumi_0 = _mm_add_epi32(
+                sumi_0,
+                _mm_madd_epi16(scale_1, _mm_maddubs_epi16(q5_2, q8_2)),
+            );
+            sumi_1 = _mm_add_epi32(
+                sumi_1,
+                _mm_madd_epi16(scale_1, _mm_maddubs_epi16(q5_3, q8_3)),
+            );
         }
         let sumi = mm256_set_m128i(sumi_1, sumi_0);
-        acc = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)), acc);
+        acc = _mm256_add_ps(
+            _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)),
+            acc,
+        );
     }
     hsum_float_8(acc) + summs
 }
@@ -860,11 +981,7 @@ pub unsafe fn ggml_vec_dot_q5_k_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_q6_k_q8_k_avx(
-    n: usize,
-    x: &[BlockQ6K],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_q6_k_q8_k_avx(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
     let m3 = _mm_set1_epi8(3);
     let m15 = _mm_set1_epi8(15);
@@ -887,8 +1004,10 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k_avx(
         let mut is = 0usize;
 
         for _j in 0..(QK_K / 128) {
-            let q4bh_0 = _mm_loadu_si128(qh as *const __m128i); qh = qh.add(16);
-            let q4bh_1 = _mm_loadu_si128(qh as *const __m128i); qh = qh.add(16);
+            let q4bh_0 = _mm_loadu_si128(qh as *const __m128i);
+            qh = qh.add(16);
+            let q4bh_1 = _mm_loadu_si128(qh as *const __m128i);
+            qh = qh.add(16);
             let q4h_0 = _mm_slli_epi16(_mm_and_si128(q4bh_0, m3), 4);
             let q4h_1 = _mm_slli_epi16(_mm_and_si128(q4bh_1, m3), 4);
             let q4h_2 = _mm_slli_epi16(_mm_and_si128(q4bh_0, _mm_set1_epi8(12)), 2);
@@ -897,10 +1016,14 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k_avx(
             let q4h_5 = _mm_and_si128(q4bh_1, _mm_set1_epi8(48));
             let q4h_6 = _mm_srli_epi16(_mm_and_si128(q4bh_0, _mm_set1_epi8(-64i8)), 2);
             let q4h_7 = _mm_srli_epi16(_mm_and_si128(q4bh_1, _mm_set1_epi8(-64i8)), 2);
-            let q4b1_0 = _mm_loadu_si128(q4 as *const __m128i); q4 = q4.add(16);
-            let q4b1_1 = _mm_loadu_si128(q4 as *const __m128i); q4 = q4.add(16);
-            let q4b2_0 = _mm_loadu_si128(q4 as *const __m128i); q4 = q4.add(16);
-            let q4b2_1 = _mm_loadu_si128(q4 as *const __m128i); q4 = q4.add(16);
+            let q4b1_0 = _mm_loadu_si128(q4 as *const __m128i);
+            q4 = q4.add(16);
+            let q4b1_1 = _mm_loadu_si128(q4 as *const __m128i);
+            q4 = q4.add(16);
+            let q4b2_0 = _mm_loadu_si128(q4 as *const __m128i);
+            q4 = q4.add(16);
+            let q4b2_1 = _mm_loadu_si128(q4 as *const __m128i);
+            q4 = q4.add(16);
             let q4_0 = _mm_or_si128(_mm_and_si128(q4b1_0, m15), q4h_0);
             let q4_1 = _mm_or_si128(_mm_and_si128(q4b1_1, m15), q4h_1);
             let q4_2 = _mm_or_si128(_mm_and_si128(q4b2_0, m15), q4h_2);
@@ -909,25 +1032,59 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k_avx(
             let q4_5 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q4b1_1, 4), m15), q4h_5);
             let q4_6 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q4b2_0, 4), m15), q4h_6);
             let q4_7 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q4b2_1, 4), m15), q4h_7);
-            let q8_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_3 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_4 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_5 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_6 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_7 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let sc0 = get_scale_shuffle(is+0); let sc1 = get_scale_shuffle(is+1);
-            let sc2 = get_scale_shuffle(is+2); let sc3 = get_scale_shuffle(is+3);
+            let q8_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_3 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_4 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_5 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_6 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_7 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let sc0 = get_scale_shuffle(is + 0);
+            let sc1 = get_scale_shuffle(is + 1);
+            let sc2 = get_scale_shuffle(is + 2);
+            let sc3 = get_scale_shuffle(is + 3);
             is += 4;
-            let p0 = _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc0)), _mm_maddubs_epi16(q4_0, q8_0));
-            let p1 = _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, sc0), 8)), _mm_maddubs_epi16(q4_1, q8_1));
-            let p2 = _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc1)), _mm_maddubs_epi16(q4_2, q8_2));
-            let p3 = _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, sc1), 8)), _mm_maddubs_epi16(q4_3, q8_3));
-            let p4 = _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc2)), _mm_maddubs_epi16(q4_4, q8_4));
-            let p5 = _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, sc2), 8)), _mm_maddubs_epi16(q4_5, q8_5));
-            let p6 = _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc3)), _mm_maddubs_epi16(q4_6, q8_6));
-            let p7 = _mm_madd_epi16(_mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, sc3), 8)), _mm_maddubs_epi16(q4_7, q8_7));
+            let p0 = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc0)),
+                _mm_maddubs_epi16(q4_0, q8_0),
+            );
+            let p1 = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, sc0), 8)),
+                _mm_maddubs_epi16(q4_1, q8_1),
+            );
+            let p2 = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc1)),
+                _mm_maddubs_epi16(q4_2, q8_2),
+            );
+            let p3 = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, sc1), 8)),
+                _mm_maddubs_epi16(q4_3, q8_3),
+            );
+            let p4 = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc2)),
+                _mm_maddubs_epi16(q4_4, q8_4),
+            );
+            let p5 = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, sc2), 8)),
+                _mm_maddubs_epi16(q4_5, q8_5),
+            );
+            let p6 = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, sc3)),
+                _mm_maddubs_epi16(q4_6, q8_6),
+            );
+            let p7 = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, sc3), 8)),
+                _mm_maddubs_epi16(q4_7, q8_7),
+            );
             sumi_0 = _mm_add_epi32(sumi_0, _mm_add_epi32(p0, p2));
             sumi_1 = _mm_add_epi32(sumi_1, _mm_add_epi32(p1, p3));
             sumi_0 = _mm_add_epi32(sumi_0, _mm_add_epi32(p4, p6));
@@ -936,7 +1093,10 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k_avx(
         sumi_0 = _mm_sub_epi32(sumi_0, q8sclsub_0);
         sumi_1 = _mm_sub_epi32(sumi_1, q8sclsub_1);
         let sumi = mm256_set_m128i(sumi_1, sumi_0);
-        acc = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)), acc);
+        acc = _mm256_add_ps(
+            _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)),
+            acc,
+        );
     }
     hsum_float_8(acc)
 }
@@ -945,11 +1105,7 @@ pub unsafe fn ggml_vec_dot_q6_k_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(
-    n: usize,
-    x: &[BlockIQ2XXS],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(n: usize, x: &[BlockIQ2XXS], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
     let mut accumf = _mm256_setzero_ps();
     for i in 0..nb {
@@ -961,21 +1117,53 @@ pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(
         let mut sumi2_0 = _mm_setzero_si128();
         let mut sumi2_1 = _mm_setzero_si128();
         let mut aux32 = [0u32; 4];
-        for ib32 in (0..(QK_K/32)).step_by(2) {
-            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            std::ptr::copy_nonoverlapping(q2.add(ib32 * 2) as *const u8, aux32.as_mut_ptr() as *mut u8, 16);
+        for ib32 in (0..(QK_K / 32)).step_by(2) {
+            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            std::ptr::copy_nonoverlapping(
+                q2.add(ib32 * 2) as *const u8,
+                aux32.as_mut_ptr() as *mut u8,
+                16,
+            );
             let aux8 = aux32.as_ptr() as *const u8;
-            let q2_1_0 = _mm_set_epi64x(IQ2XXS_GRID[*aux8.add(1) as usize] as i64, IQ2XXS_GRID[*aux8 as usize] as i64);
-            let q2_1_1 = _mm_set_epi64x(IQ2XXS_GRID[*aux8.add(3) as usize] as i64, IQ2XXS_GRID[*aux8.add(2) as usize] as i64);
-            let q2_2_0 = _mm_set_epi64x(IQ2XXS_GRID[*aux8.add(9) as usize] as i64, IQ2XXS_GRID[*aux8.add(8) as usize] as i64);
-            let q2_2_1 = _mm_set_epi64x(IQ2XXS_GRID[*aux8.add(11) as usize] as i64, IQ2XXS_GRID[*aux8.add(10) as usize] as i64);
-            let s2_1_0 = _mm_set_epi64x(signs64((aux32[1] >> 7) as usize & 127) as i64, signs64((aux32[1] >> 0) as usize & 127) as i64);
-            let s2_1_1 = _mm_set_epi64x(signs64((aux32[1] >> 21) as usize & 127) as i64, signs64((aux32[1] >> 14) as usize & 127) as i64);
-            let s2_2_0 = _mm_set_epi64x(signs64((aux32[3] >> 7) as usize & 127) as i64, signs64((aux32[3] >> 0) as usize & 127) as i64);
-            let s2_2_1 = _mm_set_epi64x(signs64((aux32[3] >> 21) as usize & 127) as i64, signs64((aux32[3] >> 14) as usize & 127) as i64);
+            let q2_1_0 = _mm_set_epi64x(
+                IQ2XXS_GRID[*aux8.add(1) as usize] as i64,
+                IQ2XXS_GRID[*aux8 as usize] as i64,
+            );
+            let q2_1_1 = _mm_set_epi64x(
+                IQ2XXS_GRID[*aux8.add(3) as usize] as i64,
+                IQ2XXS_GRID[*aux8.add(2) as usize] as i64,
+            );
+            let q2_2_0 = _mm_set_epi64x(
+                IQ2XXS_GRID[*aux8.add(9) as usize] as i64,
+                IQ2XXS_GRID[*aux8.add(8) as usize] as i64,
+            );
+            let q2_2_1 = _mm_set_epi64x(
+                IQ2XXS_GRID[*aux8.add(11) as usize] as i64,
+                IQ2XXS_GRID[*aux8.add(10) as usize] as i64,
+            );
+            let s2_1_0 = _mm_set_epi64x(
+                signs64((aux32[1] >> 7) as usize & 127) as i64,
+                signs64((aux32[1] >> 0) as usize & 127) as i64,
+            );
+            let s2_1_1 = _mm_set_epi64x(
+                signs64((aux32[1] >> 21) as usize & 127) as i64,
+                signs64((aux32[1] >> 14) as usize & 127) as i64,
+            );
+            let s2_2_0 = _mm_set_epi64x(
+                signs64((aux32[3] >> 7) as usize & 127) as i64,
+                signs64((aux32[3] >> 0) as usize & 127) as i64,
+            );
+            let s2_2_1 = _mm_set_epi64x(
+                signs64((aux32[3] >> 21) as usize & 127) as i64,
+                signs64((aux32[3] >> 14) as usize & 127) as i64,
+            );
             let q8s_1_0 = _mm_sign_epi8(q8_1_0, s2_1_0);
             let q8s_1_1 = _mm_sign_epi8(q8_1_1, s2_1_1);
             let q8s_2_0 = _mm_sign_epi8(q8_2_0, s2_2_0);
@@ -997,7 +1185,10 @@ pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(
             _mm_add_epi32(sumi1_1, sumi2_1),
             _mm_add_epi32(sumi1_0, sumi2_0),
         );
-        accumf = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)), accumf);
+        accumf = _mm256_add_ps(
+            _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)),
+            accumf,
+        );
     }
     0.125 * hsum_float_8(accumf)
 }
@@ -1006,30 +1197,30 @@ pub unsafe fn ggml_vec_dot_iq2_xxs_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(
-    n: usize,
-    x: &[BlockIQ2XS],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(n: usize, x: &[BlockIQ2XS], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
     let mone = _mm_set1_epi8(1);
-    let block_sign_shuffle_1: [u8; 16] = [0,0,0,0,0,0,0,0,2,2,2,2,2,2,2,2];
-    let block_sign_shuffle_2: [u8; 16] = [4,4,4,4,4,4,4,4,6,6,6,6,6,6,6,6];
+    let block_sign_shuffle_1: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2];
+    let block_sign_shuffle_2: [u8; 16] = [4, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6];
     let bss1_0 = _mm_loadu_si128(block_sign_shuffle_1.as_ptr() as *const __m128i);
     // The shuffle masks in C are 32 bytes split in two 128-bit halves
     // We use indices 0..15 for first half, 16..31 for second half
-    let bss1_lo: [u8;16] = [0,0,0,0,0,0,0,0,2,2,2,2,2,2,2,2];
-    let bss1_hi: [u8;16] = [4,4,4,4,4,4,4,4,6,6,6,6,6,6,6,6];
-    let bss2_lo: [u8;16] = [8,8,8,8,8,8,8,8,10,10,10,10,10,10,10,10];
-    let bss2_hi: [u8;16] = [12,12,12,12,12,12,12,12,14,14,14,14,14,14,14,14];
+    let bss1_lo: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2];
+    let bss1_hi: [u8; 16] = [4, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6];
+    let bss2_lo: [u8; 16] = [8, 8, 8, 8, 8, 8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10];
+    let bss2_hi: [u8; 16] = [
+        12, 12, 12, 12, 12, 12, 12, 12, 14, 14, 14, 14, 14, 14, 14, 14,
+    ];
     let bss1_0_lo = _mm_loadu_si128(bss1_lo.as_ptr() as *const __m128i);
     let bss1_0_hi = _mm_loadu_si128(bss1_hi.as_ptr() as *const __m128i);
     let bss2_0_lo = _mm_loadu_si128(bss2_lo.as_ptr() as *const __m128i);
     let bss2_0_hi = _mm_loadu_si128(bss2_hi.as_ptr() as *const __m128i);
-    let bit_sel_bytes: [u8; 16] = [1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128];
+    let bit_sel_bytes: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     let bsm0 = _mm_loadu_si128(bit_sel_bytes.as_ptr() as *const __m128i);
     let bsm1 = bsm0;
-    let k_bit_helper: [u8; 16] = [0,128,128,0,128,0,0,128,128,0,0,128,0,128,128,0];
+    let k_bit_helper: [u8; 16] = [
+        0, 128, 128, 0, 128, 0, 0, 128, 128, 0, 0, 128, 0, 128, 128, 0,
+    ];
     let bh0 = _mm_loadu_si128(k_bit_helper.as_ptr() as *const __m128i);
     let bh1 = bh0;
     let m511 = _mm_set1_epi16(511);
@@ -1044,14 +1235,17 @@ pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(
         let mut aux64: u64 = 0;
         std::ptr::copy_nonoverlapping(x[i].scales.as_ptr(), &mut aux64 as *mut u64 as *mut u8, 8);
         let stmp = _mm_set1_epi64x(aux64 as i64);
-        let stmp2 = _mm_unpacklo_epi8(_mm_and_si128(stmp, m4), _mm_and_si128(_mm_srli_epi16(stmp, 4), m4));
+        let stmp2 = _mm_unpacklo_epi8(
+            _mm_and_si128(stmp, m4),
+            _mm_and_si128(_mm_srli_epi16(stmp, 4), m4),
+        );
         let scales = _mm_add_epi8(_mm_slli_epi16(stmp2, 1), m1);
         let mut sumi1_0 = _mm_setzero_si128();
         let mut sumi1_1 = _mm_setzero_si128();
         let mut sumi2_0 = _mm_setzero_si128();
         let mut sumi2_1 = _mm_setzero_si128();
 
-        for ib32 in (0..(QK_K/32)).step_by(4) {
+        for ib32 in (0..(QK_K / 32)).step_by(4) {
             let q2d0 = _mm_loadu_si128(q2 as *const __m128i);
             let q2d1 = _mm_loadu_si128(q2.add(8) as *const __m128i);
             q2 = q2.add(16);
@@ -1061,8 +1255,16 @@ pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(
             // We need 16 u16 gindices total
             let gidx: [u16; 16] = {
                 let mut arr = [0u16; 16];
-                std::ptr::copy_nonoverlapping(&gi0 as *const __m128i as *const u16, arr.as_mut_ptr(), 8);
-                std::ptr::copy_nonoverlapping(&gi1 as *const __m128i as *const u16, arr.as_mut_ptr().add(8), 8);
+                std::ptr::copy_nonoverlapping(
+                    &gi0 as *const __m128i as *const u16,
+                    arr.as_mut_ptr(),
+                    8,
+                );
+                std::ptr::copy_nonoverlapping(
+                    &gi1 as *const __m128i as *const u16,
+                    arr.as_mut_ptr().add(8),
+                    8,
+                );
                 arr
             };
             let psb0 = _mm_srli_epi16(q2d0, 9);
@@ -1075,22 +1277,54 @@ pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(
             let ob1 = _mm_shuffle_epi8(bh1, psfc1);
             let fsb0 = _mm_or_si128(psb0, ob0);
             let fsb1 = _mm_or_si128(psb1, ob1);
-            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_3_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_3_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_4_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_4_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q2_1_0 = _mm_set_epi64x(IQ2XS_GRID[gidx[1] as usize] as i64, IQ2XS_GRID[gidx[0] as usize] as i64);
-            let q2_1_1 = _mm_set_epi64x(IQ2XS_GRID[gidx[3] as usize] as i64, IQ2XS_GRID[gidx[2] as usize] as i64);
-            let q2_2_0 = _mm_set_epi64x(IQ2XS_GRID[gidx[5] as usize] as i64, IQ2XS_GRID[gidx[4] as usize] as i64);
-            let q2_2_1 = _mm_set_epi64x(IQ2XS_GRID[gidx[7] as usize] as i64, IQ2XS_GRID[gidx[6] as usize] as i64);
-            let q2_3_0 = _mm_set_epi64x(IQ2XS_GRID[gidx[9] as usize] as i64, IQ2XS_GRID[gidx[8] as usize] as i64);
-            let q2_3_1 = _mm_set_epi64x(IQ2XS_GRID[gidx[11] as usize] as i64, IQ2XS_GRID[gidx[10] as usize] as i64);
-            let q2_4_0 = _mm_set_epi64x(IQ2XS_GRID[gidx[13] as usize] as i64, IQ2XS_GRID[gidx[12] as usize] as i64);
-            let q2_4_1 = _mm_set_epi64x(IQ2XS_GRID[gidx[15] as usize] as i64, IQ2XS_GRID[gidx[14] as usize] as i64);
+            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_3_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_3_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_4_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_4_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q2_1_0 = _mm_set_epi64x(
+                IQ2XS_GRID[gidx[1] as usize] as i64,
+                IQ2XS_GRID[gidx[0] as usize] as i64,
+            );
+            let q2_1_1 = _mm_set_epi64x(
+                IQ2XS_GRID[gidx[3] as usize] as i64,
+                IQ2XS_GRID[gidx[2] as usize] as i64,
+            );
+            let q2_2_0 = _mm_set_epi64x(
+                IQ2XS_GRID[gidx[5] as usize] as i64,
+                IQ2XS_GRID[gidx[4] as usize] as i64,
+            );
+            let q2_2_1 = _mm_set_epi64x(
+                IQ2XS_GRID[gidx[7] as usize] as i64,
+                IQ2XS_GRID[gidx[6] as usize] as i64,
+            );
+            let q2_3_0 = _mm_set_epi64x(
+                IQ2XS_GRID[gidx[9] as usize] as i64,
+                IQ2XS_GRID[gidx[8] as usize] as i64,
+            );
+            let q2_3_1 = _mm_set_epi64x(
+                IQ2XS_GRID[gidx[11] as usize] as i64,
+                IQ2XS_GRID[gidx[10] as usize] as i64,
+            );
+            let q2_4_0 = _mm_set_epi64x(
+                IQ2XS_GRID[gidx[13] as usize] as i64,
+                IQ2XS_GRID[gidx[12] as usize] as i64,
+            );
+            let q2_4_1 = _mm_set_epi64x(
+                IQ2XS_GRID[gidx[15] as usize] as i64,
+                IQ2XS_GRID[gidx[14] as usize] as i64,
+            );
             let mut s0 = _mm_shuffle_epi8(fsb0, bss1_0_lo);
             let mut s1 = _mm_shuffle_epi8(fsb0, bss1_0_hi);
             s0 = _mm_cmpeq_epi8(_mm_and_si128(s0, bsm0), bsm0);
@@ -1123,14 +1357,26 @@ pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(
             let dot3_1 = _mm_maddubs_epi16(q2_3_1, q8s_3_1);
             let dot4_0 = _mm_maddubs_epi16(q2_4_0, q8s_4_0);
             let dot4_1 = _mm_maddubs_epi16(q2_4_1, q8s_4_1);
-            let sc1_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32+0)));
-            let sc1_1 = _mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32+0)), 8));
-            let sc2_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32+1)));
-            let sc2_1 = _mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32+1)), 8));
-            let sc3_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32+2)));
-            let sc3_1 = _mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32+2)), 8));
-            let sc4_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32+3)));
-            let sc4_1 = _mm_cvtepi8_epi16(_mm_srli_si128(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32+3)), 8));
+            let sc1_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 0)));
+            let sc1_1 = _mm_cvtepi8_epi16(_mm_srli_si128(
+                _mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 0)),
+                8,
+            ));
+            let sc2_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 1)));
+            let sc2_1 = _mm_cvtepi8_epi16(_mm_srli_si128(
+                _mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 1)),
+                8,
+            ));
+            let sc3_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 2)));
+            let sc3_1 = _mm_cvtepi8_epi16(_mm_srli_si128(
+                _mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 2)),
+                8,
+            ));
+            let sc4_0 = _mm_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 3)));
+            let sc4_1 = _mm_cvtepi8_epi16(_mm_srli_si128(
+                _mm_shuffle_epi8(scales, get_scale_shuffle(ib32 + 3)),
+                8,
+            ));
             sumi1_0 = _mm_add_epi32(sumi1_0, _mm_madd_epi16(dot1_0, sc1_0));
             sumi1_1 = _mm_add_epi32(sumi1_1, _mm_madd_epi16(dot1_1, sc1_1));
             sumi2_0 = _mm_add_epi32(sumi2_0, _mm_madd_epi16(dot2_0, sc2_0));
@@ -1140,8 +1386,16 @@ pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(
             sumi2_0 = _mm_add_epi32(sumi2_0, _mm_madd_epi16(dot4_0, sc4_0));
             sumi2_1 = _mm_add_epi32(sumi2_1, _mm_madd_epi16(dot4_1, sc4_1));
         }
-        accumf = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mm256_set_m128i(
-            _mm_add_epi32(sumi1_1, sumi2_1), _mm_add_epi32(sumi1_0, sumi2_0)))), accumf);
+        accumf = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(d),
+                _mm256_cvtepi32_ps(mm256_set_m128i(
+                    _mm_add_epi32(sumi1_1, sumi2_1),
+                    _mm_add_epi32(sumi1_0, sumi2_0),
+                )),
+            ),
+            accumf,
+        );
     }
     0.125 * hsum_float_8(accumf)
 }
@@ -1150,16 +1404,14 @@ pub unsafe fn ggml_vec_dot_iq2_xs_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(
-    n: usize,
-    x: &[BlockIQ2S],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(n: usize, x: &[BlockIQ2S], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
-    let k_mask1: [u8;16] = [0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1];
-    let k_mask2: [u8;16] = [1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128];
+    let k_mask1: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+    let k_mask2: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     let k_mask1_0 = _mm_loadu_si128(k_mask1.as_ptr() as *const __m128i);
-    let k_mask1_1 = _mm_loadu_si128([2u8,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3].as_ptr() as *const __m128i);
+    let k_mask1_1 = _mm_loadu_si128(
+        [2u8, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3].as_ptr() as *const __m128i
+    );
     let k_mask2_0 = _mm_loadu_si128(k_mask2.as_ptr() as *const __m128i);
     let k_mask2_1 = k_mask2_0;
     let m4 = _mm_set1_epi8(0xf);
@@ -1170,7 +1422,7 @@ pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(
         let d = f16_to_f32(x[i].d) * y[i].d;
         let mut qs = x[i].qs.as_ptr();
         let mut qh = x[i].qh.as_ptr();
-        let signs_ptr = x[i].qs.as_ptr().add(QK_K/8) as *const u16;
+        let signs_ptr = x[i].qs.as_ptr().add(QK_K / 8) as *const u16;
         let mut q8 = y[i].qs.as_ptr();
         let mut aux64: u64 = 0;
         std::ptr::copy_nonoverlapping(x[i].scales.as_ptr(), &mut aux64 as *mut u64 as *mut u8, 8);
@@ -1185,31 +1437,51 @@ pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(
 
         // K_SHUFFLE_K4 for scales lookup
         static K_SHUFFLE_K4: [u8; 256] = [
-             0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
-             2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
-             4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,
-             6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
-             8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,
-            10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
-            12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,
-            14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,
+            0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+            1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+            2, 3, 2, 3, 2, 3, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4,
+            5, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+            6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8,
+            9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11,
+            10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11,
+            12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13,
+            12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+            14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
         ];
         let get_k4_shuffle = |i: usize| -> __m128i {
             _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add(i * 32) as *const __m128i)
         };
 
         let mut signs = signs_ptr;
-        for ib32 in (0..(QK_K/32)).step_by(2) {
-            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let qh0 = *qh as usize; let qh1 = *qh.add(1) as usize;
-            let q2_1_0 = _mm_set_epi64x(IQ2S_GRID[*qs.add(1) as usize | ((qh0 << 6) & 0x300)] as i64, IQ2S_GRID[*qs as usize | ((qh0 << 8) & 0x300)] as i64);
-            let q2_1_1 = _mm_set_epi64x(IQ2S_GRID[*qs.add(3) as usize | ((qh0 << 2) & 0x300)] as i64, IQ2S_GRID[*qs.add(2) as usize | ((qh0 << 4) & 0x300)] as i64);
-            let q2_2_0 = _mm_set_epi64x(IQ2S_GRID[*qs.add(5) as usize | ((qh1 << 6) & 0x300)] as i64, IQ2S_GRID[*qs.add(4) as usize | ((qh1 << 8) & 0x300)] as i64);
-            let q2_2_1 = _mm_set_epi64x(IQ2S_GRID[*qs.add(7) as usize | ((qh1 << 2) & 0x300)] as i64, IQ2S_GRID[*qs.add(6) as usize | ((qh1 << 4) & 0x300)] as i64);
-            qs = qs.add(8); qh = qh.add(2);
+        for ib32 in (0..(QK_K / 32)).step_by(2) {
+            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let qh0 = *qh as usize;
+            let qh1 = *qh.add(1) as usize;
+            let q2_1_0 = _mm_set_epi64x(
+                IQ2S_GRID[*qs.add(1) as usize | ((qh0 << 6) & 0x300)] as i64,
+                IQ2S_GRID[*qs as usize | ((qh0 << 8) & 0x300)] as i64,
+            );
+            let q2_1_1 = _mm_set_epi64x(
+                IQ2S_GRID[*qs.add(3) as usize | ((qh0 << 2) & 0x300)] as i64,
+                IQ2S_GRID[*qs.add(2) as usize | ((qh0 << 4) & 0x300)] as i64,
+            );
+            let q2_2_0 = _mm_set_epi64x(
+                IQ2S_GRID[*qs.add(5) as usize | ((qh1 << 6) & 0x300)] as i64,
+                IQ2S_GRID[*qs.add(4) as usize | ((qh1 << 8) & 0x300)] as i64,
+            );
+            let q2_2_1 = _mm_set_epi64x(
+                IQ2S_GRID[*qs.add(7) as usize | ((qh1 << 2) & 0x300)] as i64,
+                IQ2S_GRID[*qs.add(6) as usize | ((qh1 << 4) & 0x300)] as i64,
+            );
+            qs = qs.add(8);
+            qh = qh.add(2);
             let s0 = *signs as u32 | ((*signs.add(1) as u32) << 16);
             let s2 = *signs.add(2) as u32 | ((*signs.add(3) as u32) << 16);
             signs = signs.add(4);
@@ -1234,10 +1506,12 @@ pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(
             let dot2_0 = _mm_maddubs_epi16(q2_2_0, q8s_2_0);
             let dot2_1 = _mm_maddubs_epi16(q2_2_1, q8s_2_1);
             // scales: use get_k4_shuffle but split lo/hi
-            let sh0 = get_k4_shuffle(ib32+0);
-            let sh1 = _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add((ib32+0)*32 + 16) as *const __m128i);
-            let sh2 = get_k4_shuffle(ib32+1);
-            let sh3 = _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add((ib32+1)*32 + 16) as *const __m128i);
+            let sh0 = get_k4_shuffle(ib32 + 0);
+            let sh1 =
+                _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add((ib32 + 0) * 32 + 16) as *const __m128i);
+            let sh2 = get_k4_shuffle(ib32 + 1);
+            let sh3 =
+                _mm_loadu_si128(K_SHUFFLE_K4.as_ptr().add((ib32 + 1) * 32 + 16) as *const __m128i);
             let p1_0 = _mm_madd_epi16(dot1_0, _mm_shuffle_epi8(scales16_0, sh0));
             let p1_1 = _mm_madd_epi16(dot1_1, _mm_shuffle_epi8(scales16_1, sh1));
             let p2_0 = _mm_madd_epi16(dot2_0, _mm_shuffle_epi8(scales16_0, sh2));
@@ -1247,8 +1521,16 @@ pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(
             sumi2_0 = _mm_add_epi32(sumi2_0, p2_0);
             sumi2_1 = _mm_add_epi32(sumi2_1, p2_1);
         }
-        accumf = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mm256_set_m128i(
-            _mm_add_epi32(sumi1_1, sumi2_1), _mm_add_epi32(sumi1_0, sumi2_0)))), accumf);
+        accumf = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(d),
+                _mm256_cvtepi32_ps(mm256_set_m128i(
+                    _mm_add_epi32(sumi1_1, sumi2_1),
+                    _mm_add_epi32(sumi1_0, sumi2_0),
+                )),
+            ),
+            accumf,
+        );
     }
     0.125 * hsum_float_8(accumf)
 }
@@ -1257,11 +1539,7 @@ pub unsafe fn ggml_vec_dot_iq2_s_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(
-    n: usize,
-    x: &[BlockIQ3XXS],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(n: usize, x: &[BlockIQ3XXS], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
     let mut accumf = _mm256_setzero_ps();
 
@@ -1276,22 +1554,58 @@ pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(
         let mut sumi2_1 = _mm_setzero_si128();
         let mut aux32 = [0u32; 2];
 
-        for ib32 in (0..(QK_K/32)).step_by(2) {
-            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q2_1_0 = _mm_set_epi32(IQ3XXS_GRID[*q3.add(3) as usize] as i32, IQ3XXS_GRID[*q3.add(2) as usize] as i32, IQ3XXS_GRID[*q3.add(1) as usize] as i32, IQ3XXS_GRID[*q3 as usize] as i32);
-            let q2_1_1 = _mm_set_epi32(IQ3XXS_GRID[*q3.add(7) as usize] as i32, IQ3XXS_GRID[*q3.add(6) as usize] as i32, IQ3XXS_GRID[*q3.add(5) as usize] as i32, IQ3XXS_GRID[*q3.add(4) as usize] as i32);
+        for ib32 in (0..(QK_K / 32)).step_by(2) {
+            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q2_1_0 = _mm_set_epi32(
+                IQ3XXS_GRID[*q3.add(3) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(2) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(1) as usize] as i32,
+                IQ3XXS_GRID[*q3 as usize] as i32,
+            );
+            let q2_1_1 = _mm_set_epi32(
+                IQ3XXS_GRID[*q3.add(7) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(6) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(5) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(4) as usize] as i32,
+            );
             q3 = q3.add(8);
-            let q2_2_0 = _mm_set_epi32(IQ3XXS_GRID[*q3.add(3) as usize] as i32, IQ3XXS_GRID[*q3.add(2) as usize] as i32, IQ3XXS_GRID[*q3.add(1) as usize] as i32, IQ3XXS_GRID[*q3 as usize] as i32);
-            let q2_2_1 = _mm_set_epi32(IQ3XXS_GRID[*q3.add(7) as usize] as i32, IQ3XXS_GRID[*q3.add(6) as usize] as i32, IQ3XXS_GRID[*q3.add(5) as usize] as i32, IQ3XXS_GRID[*q3.add(4) as usize] as i32);
+            let q2_2_0 = _mm_set_epi32(
+                IQ3XXS_GRID[*q3.add(3) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(2) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(1) as usize] as i32,
+                IQ3XXS_GRID[*q3 as usize] as i32,
+            );
+            let q2_2_1 = _mm_set_epi32(
+                IQ3XXS_GRID[*q3.add(7) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(6) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(5) as usize] as i32,
+                IQ3XXS_GRID[*q3.add(4) as usize] as i32,
+            );
             q3 = q3.add(8);
             std::ptr::copy_nonoverlapping(gas.add(ib32 * 4), aux32.as_mut_ptr() as *mut u8, 8);
-            let s2_1_0 = _mm_set_epi64x(signs64((aux32[0] >> 7) as usize & 127) as i64, signs64((aux32[0] >> 0) as usize & 127) as i64);
-            let s2_1_1 = _mm_set_epi64x(signs64((aux32[0] >> 21) as usize & 127) as i64, signs64((aux32[0] >> 14) as usize & 127) as i64);
-            let s2_2_0 = _mm_set_epi64x(signs64((aux32[1] >> 7) as usize & 127) as i64, signs64((aux32[1] >> 0) as usize & 127) as i64);
-            let s2_2_1 = _mm_set_epi64x(signs64((aux32[1] >> 21) as usize & 127) as i64, signs64((aux32[1] >> 14) as usize & 127) as i64);
+            let s2_1_0 = _mm_set_epi64x(
+                signs64((aux32[0] >> 7) as usize & 127) as i64,
+                signs64((aux32[0] >> 0) as usize & 127) as i64,
+            );
+            let s2_1_1 = _mm_set_epi64x(
+                signs64((aux32[0] >> 21) as usize & 127) as i64,
+                signs64((aux32[0] >> 14) as usize & 127) as i64,
+            );
+            let s2_2_0 = _mm_set_epi64x(
+                signs64((aux32[1] >> 7) as usize & 127) as i64,
+                signs64((aux32[1] >> 0) as usize & 127) as i64,
+            );
+            let s2_2_1 = _mm_set_epi64x(
+                signs64((aux32[1] >> 21) as usize & 127) as i64,
+                signs64((aux32[1] >> 14) as usize & 127) as i64,
+            );
             let q8s_1_0 = _mm_sign_epi8(q8_1_0, s2_1_0);
             let q8s_1_1 = _mm_sign_epi8(q8_1_1, s2_1_1);
             let q8s_2_0 = _mm_sign_epi8(q8_2_0, s2_2_0);
@@ -1309,8 +1623,16 @@ pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(
             sumi2_0 = _mm_add_epi32(sumi2_0, _mm_madd_epi16(dot2_0, ls2v));
             sumi2_1 = _mm_add_epi32(sumi2_1, _mm_madd_epi16(dot2_1, ls2v));
         }
-        accumf = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mm256_set_m128i(
-            _mm_add_epi32(sumi1_1, sumi2_1), _mm_add_epi32(sumi1_0, sumi2_0)))), accumf);
+        accumf = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(d),
+                _mm256_cvtepi32_ps(mm256_set_m128i(
+                    _mm_add_epi32(sumi1_1, sumi2_1),
+                    _mm_add_epi32(sumi1_0, sumi2_0),
+                )),
+            ),
+            accumf,
+        );
     }
     0.25 * hsum_float_8(accumf)
 }
@@ -1319,16 +1641,14 @@ pub unsafe fn ggml_vec_dot_iq3_xxs_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_iq3_s_q8_k_avx(
-    n: usize,
-    x: &[BlockIQ3S],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_iq3_s_q8_k_avx(n: usize, x: &[BlockIQ3S], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
-    let k_mask1: [u8;16] = [0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1];
-    let k_mask2: [u8;16] = [1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128];
+    let k_mask1: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+    let k_mask2: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     let mask1_0 = _mm_loadu_si128(k_mask1.as_ptr() as *const __m128i);
-    let mask1_1 = _mm_loadu_si128([2u8,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3].as_ptr() as *const __m128i);
+    let mask1_1 = _mm_loadu_si128(
+        [2u8, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3].as_ptr() as *const __m128i
+    );
     let mask2_0 = _mm_loadu_si128(k_mask2.as_ptr() as *const __m128i);
     let mask2_1 = mask2_0;
     let idx_mul_0 = _mm_set_epi32(32, 64, 128, 256);
@@ -1348,16 +1668,22 @@ pub unsafe fn ggml_vec_dot_iq3_s_q8_k_avx(
         let mut sumi2_1 = _mm_setzero_si128();
         let mut signs = signs_ptr;
 
-        for ib32 in (0..(QK_K/32)).step_by(2) {
-            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
+        for ib32 in (0..(QK_K / 32)).step_by(2) {
+            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
             let qs_tmp = _mm_loadu_si128(qs as *const __m128i);
             let idx_l_0 = _mm_cvtepu8_epi16(qs_tmp);
             let idx_l_1 = _mm_cvtepu8_epi16(_mm_srli_si128(qs_tmp, 8));
             qs = qs.add(16);
-            let qh0 = *qh as i32; let qh1 = *qh.add(1) as i32; qh = qh.add(2);
+            let qh0 = *qh as i32;
+            let qh1 = *qh.add(1) as i32;
+            qh = qh.add(2);
             let mut iv0 = _mm_set1_epi32(qh0);
             let mut iv1 = _mm_set1_epi32(qh0);
             let mut iv2 = _mm_set1_epi32(qh1);
@@ -1373,26 +1699,60 @@ pub unsafe fn ggml_vec_dot_iq3_s_q8_k_avx(
             let idx: [u32; 16] = {
                 let mut arr = [0u32; 16];
                 std::ptr::copy_nonoverlapping(&iv0 as *const _ as *const u32, arr.as_mut_ptr(), 4);
-                std::ptr::copy_nonoverlapping(&iv1 as *const _ as *const u32, arr.as_mut_ptr().add(4), 4);
-                std::ptr::copy_nonoverlapping(&iv2 as *const _ as *const u32, arr.as_mut_ptr().add(8), 4);
-                std::ptr::copy_nonoverlapping(&iv3 as *const _ as *const u32, arr.as_mut_ptr().add(12), 4);
+                std::ptr::copy_nonoverlapping(
+                    &iv1 as *const _ as *const u32,
+                    arr.as_mut_ptr().add(4),
+                    4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    &iv2 as *const _ as *const u32,
+                    arr.as_mut_ptr().add(8),
+                    4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    &iv3 as *const _ as *const u32,
+                    arr.as_mut_ptr().add(12),
+                    4,
+                );
                 arr
             };
-            let q2_1_0 = _mm_set_epi32(IQ3S_GRID[idx[3] as usize] as i32, IQ3S_GRID[idx[2] as usize] as i32, IQ3S_GRID[idx[1] as usize] as i32, IQ3S_GRID[idx[0] as usize] as i32);
-            let q2_1_1 = _mm_set_epi32(IQ3S_GRID[idx[7] as usize] as i32, IQ3S_GRID[idx[6] as usize] as i32, IQ3S_GRID[idx[5] as usize] as i32, IQ3S_GRID[idx[4] as usize] as i32);
-            let q2_2_0 = _mm_set_epi32(IQ3S_GRID[idx[11] as usize] as i32, IQ3S_GRID[idx[10] as usize] as i32, IQ3S_GRID[idx[9] as usize] as i32, IQ3S_GRID[idx[8] as usize] as i32);
-            let q2_2_1 = _mm_set_epi32(IQ3S_GRID[idx[15] as usize] as i32, IQ3S_GRID[idx[14] as usize] as i32, IQ3S_GRID[idx[13] as usize] as i32, IQ3S_GRID[idx[12] as usize] as i32);
+            let q2_1_0 = _mm_set_epi32(
+                IQ3S_GRID[idx[3] as usize] as i32,
+                IQ3S_GRID[idx[2] as usize] as i32,
+                IQ3S_GRID[idx[1] as usize] as i32,
+                IQ3S_GRID[idx[0] as usize] as i32,
+            );
+            let q2_1_1 = _mm_set_epi32(
+                IQ3S_GRID[idx[7] as usize] as i32,
+                IQ3S_GRID[idx[6] as usize] as i32,
+                IQ3S_GRID[idx[5] as usize] as i32,
+                IQ3S_GRID[idx[4] as usize] as i32,
+            );
+            let q2_2_0 = _mm_set_epi32(
+                IQ3S_GRID[idx[11] as usize] as i32,
+                IQ3S_GRID[idx[10] as usize] as i32,
+                IQ3S_GRID[idx[9] as usize] as i32,
+                IQ3S_GRID[idx[8] as usize] as i32,
+            );
+            let q2_2_1 = _mm_set_epi32(
+                IQ3S_GRID[idx[15] as usize] as i32,
+                IQ3S_GRID[idx[14] as usize] as i32,
+                IQ3S_GRID[idx[13] as usize] as i32,
+                IQ3S_GRID[idx[12] as usize] as i32,
+            );
             let s0 = *signs as u32 | ((*signs.add(1) as u32) << 16);
             let s2 = *signs.add(2) as u32 | ((*signs.add(3) as u32) << 16);
             signs = signs.add(4);
-            let mut a0 = _mm_set1_epi32(s0 as i32); let mut a1 = a0;
+            let mut a0 = _mm_set1_epi32(s0 as i32);
+            let mut a1 = a0;
             a0 = _mm_and_si128(_mm_shuffle_epi8(a0, mask1_0), mask2_0);
             a1 = _mm_and_si128(_mm_shuffle_epi8(a1, mask1_1), mask2_1);
             let s2_1_0 = _mm_cmpeq_epi8(a0, mask2_0);
             let s2_1_1 = _mm_cmpeq_epi8(a1, mask2_1);
             let q8s_1_0 = _mm_sub_epi8(_mm_xor_si128(s2_1_0, q8_1_0), s2_1_0);
             let q8s_1_1 = _mm_sub_epi8(_mm_xor_si128(s2_1_1, q8_1_1), s2_1_1);
-            let mut b0 = _mm_set1_epi32(s2 as i32); let mut b1 = b0;
+            let mut b0 = _mm_set1_epi32(s2 as i32);
+            let mut b1 = b0;
             b0 = _mm_and_si128(_mm_shuffle_epi8(b0, mask1_0), mask2_0);
             b1 = _mm_and_si128(_mm_shuffle_epi8(b1, mask1_1), mask2_1);
             let s2_2_0 = _mm_cmpeq_epi8(b0, mask2_0);
@@ -1403,8 +1763,8 @@ pub unsafe fn ggml_vec_dot_iq3_s_q8_k_avx(
             let dot1_1 = _mm_maddubs_epi16(q2_1_1, q8s_1_1);
             let dot2_0 = _mm_maddubs_epi16(q2_2_0, q8s_2_0);
             let dot2_1 = _mm_maddubs_epi16(q2_2_1, q8s_2_1);
-            let ls1 = (x[i].scales[ib32/2] & 0xf) as i16;
-            let ls2 = (x[i].scales[ib32/2] >> 4) as i16;
+            let ls1 = (x[i].scales[ib32 / 2] & 0xf) as i16;
+            let ls2 = (x[i].scales[ib32 / 2] >> 4) as i16;
             let ls1v = _mm_set1_epi16(2 * ls1 + 1);
             let ls2v = _mm_set1_epi16(2 * ls2 + 1);
             sumi1_0 = _mm_add_epi32(sumi1_0, _mm_madd_epi16(dot1_0, ls1v));
@@ -1412,12 +1772,19 @@ pub unsafe fn ggml_vec_dot_iq3_s_q8_k_avx(
             sumi2_0 = _mm_add_epi32(sumi2_0, _mm_madd_epi16(dot2_0, ls2v));
             sumi2_1 = _mm_add_epi32(sumi2_1, _mm_madd_epi16(dot2_1, ls2v));
         }
-        accumf = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mm256_set_m128i(
-            _mm_add_epi32(sumi1_1, sumi2_1), _mm_add_epi32(sumi1_0, sumi2_0)))), accumf);
+        accumf = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(d),
+                _mm256_cvtepi32_ps(mm256_set_m128i(
+                    _mm_add_epi32(sumi1_1, sumi2_1),
+                    _mm_add_epi32(sumi1_0, sumi2_0),
+                )),
+            ),
+            accumf,
+        );
     }
     hsum_float_8(accumf)
 }
-
 
 // -- ggml_vec_dot_iq1_s_q8_K -- AVX section, line 3657 ------------------------
 
@@ -1434,31 +1801,69 @@ pub unsafe fn ggml_vec_dot_iq1_s_q8_k_avx(n: usize, x: &[BlockIQ1S], y: &[BlockQ
         let mut sumi_0 = _mm_setzero_si128();
         let mut sumi_1 = _mm_setzero_si128();
         let mut sumi_s = 0i32;
-        for ib in (0..(QK_K/32)).step_by(2) {
+        for ib in (0..(QK_K / 32)).step_by(2) {
             let qh0 = *qh.add(ib) as usize & 0xffff;
-            let qh1 = *qh.add(ib+1) as usize & 0xffff;
-            let q1b_1_0 = _mm_set_epi64x(IQ1S_GRID[*qs.add(1) as usize | ((qh0 << 5) & 0x700)] as i64, IQ1S_GRID[*qs as usize | ((qh0 << 8) & 0x700)] as i64);
-            let q1b_1_1 = _mm_set_epi64x(IQ1S_GRID[*qs.add(3) as usize | ((qh0 >> 1) & 0x700)] as i64, IQ1S_GRID[*qs.add(2) as usize | ((qh0 << 2) & 0x700)] as i64);
-            let q1b_2_0 = _mm_set_epi64x(IQ1S_GRID[*qs.add(5) as usize | ((qh1 << 5) & 0x700)] as i64, IQ1S_GRID[*qs.add(4) as usize | ((qh1 << 8) & 0x700)] as i64);
-            let q1b_2_1 = _mm_set_epi64x(IQ1S_GRID[*qs.add(7) as usize | ((qh1 >> 1) & 0x700)] as i64, IQ1S_GRID[*qs.add(6) as usize | ((qh1 << 2) & 0x700)] as i64);
+            let qh1 = *qh.add(ib + 1) as usize & 0xffff;
+            let q1b_1_0 = _mm_set_epi64x(
+                IQ1S_GRID[*qs.add(1) as usize | ((qh0 << 5) & 0x700)] as i64,
+                IQ1S_GRID[*qs as usize | ((qh0 << 8) & 0x700)] as i64,
+            );
+            let q1b_1_1 = _mm_set_epi64x(
+                IQ1S_GRID[*qs.add(3) as usize | ((qh0 >> 1) & 0x700)] as i64,
+                IQ1S_GRID[*qs.add(2) as usize | ((qh0 << 2) & 0x700)] as i64,
+            );
+            let q1b_2_0 = _mm_set_epi64x(
+                IQ1S_GRID[*qs.add(5) as usize | ((qh1 << 5) & 0x700)] as i64,
+                IQ1S_GRID[*qs.add(4) as usize | ((qh1 << 8) & 0x700)] as i64,
+            );
+            let q1b_2_1 = _mm_set_epi64x(
+                IQ1S_GRID[*qs.add(7) as usize | ((qh1 >> 1) & 0x700)] as i64,
+                IQ1S_GRID[*qs.add(6) as usize | ((qh1 << 2) & 0x700)] as i64,
+            );
             qs = qs.add(8);
-            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
+            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
             let d1_0 = mul_add_epi8_sse(q1b_1_0, q8_1_0);
             let d1_1 = mul_add_epi8_sse(q1b_1_1, q8_1_1);
             let d2_0 = mul_add_epi8_sse(q1b_2_0, q8_2_0);
             let d2_1 = mul_add_epi8_sse(q1b_2_1, q8_2_1);
             let ls1 = (2 * ((qh0 >> 12) & 7) + 1) as i16;
             let ls2 = (2 * ((qh1 >> 12) & 7) + 1) as i16;
-            sumi_0 = _mm_add_epi32(sumi_0, _mm_add_epi32(_mm_madd_epi16(d1_0, _mm_set1_epi16(ls1)), _mm_madd_epi16(d2_0, _mm_set1_epi16(ls2))));
-            sumi_1 = _mm_add_epi32(sumi_1, _mm_add_epi32(_mm_madd_epi16(d1_1, _mm_set1_epi16(ls1)), _mm_madd_epi16(d2_1, _mm_set1_epi16(ls2))));
-            sumi_s += (y[i].bsums[2*ib] + y[i].bsums[2*ib+1]) as i32 * (if qh0 & 0x8000 != 0 { -1 } else { 1 }) * ls1 as i32
-                    + (y[i].bsums[2*ib+2] + y[i].bsums[2*ib+3]) as i32 * (if qh1 & 0x8000 != 0 { -1 } else { 1 }) * ls2 as i32;
+            sumi_0 = _mm_add_epi32(
+                sumi_0,
+                _mm_add_epi32(
+                    _mm_madd_epi16(d1_0, _mm_set1_epi16(ls1)),
+                    _mm_madd_epi16(d2_0, _mm_set1_epi16(ls2)),
+                ),
+            );
+            sumi_1 = _mm_add_epi32(
+                sumi_1,
+                _mm_add_epi32(
+                    _mm_madd_epi16(d1_1, _mm_set1_epi16(ls1)),
+                    _mm_madd_epi16(d2_1, _mm_set1_epi16(ls2)),
+                ),
+            );
+            sumi_s += (y[i].bsums[2 * ib] + y[i].bsums[2 * ib + 1]) as i32
+                * (if qh0 & 0x8000 != 0 { -1 } else { 1 })
+                * ls1 as i32
+                + (y[i].bsums[2 * ib + 2] + y[i].bsums[2 * ib + 3]) as i32
+                    * (if qh1 & 0x8000 != 0 { -1 } else { 1 })
+                    * ls2 as i32;
         }
         let d = y[i].d * f16_to_f32(x[i].d);
-        accum = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mm256_set_m128i(sumi_1, sumi_0))), accum);
+        accum = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(d),
+                _mm256_cvtepi32_ps(mm256_set_m128i(sumi_1, sumi_0)),
+            ),
+            accum,
+        );
         accum1 += d * sumi_s as f32;
     }
     hsum_float_8(accum) + IQ1S_DELTA * accum1
@@ -1468,11 +1873,7 @@ pub unsafe fn ggml_vec_dot_iq1_s_q8_k_avx(n: usize, x: &[BlockIQ1S], y: &[BlockQ
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(
-    n: usize,
-    x: &[BlockIQ1M],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(n: usize, x: &[BlockIQ1M], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
     let mask = _mm_set1_epi16(0x7);
     let mone = _mm_set1_epi16(1);
@@ -1483,32 +1884,99 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(
         let mut qs = x[i].qs.as_ptr();
         let mut qh = x[i].qh.as_ptr();
         let sc = x[i].scales.as_ptr() as *const u16;
-        let sc0 = *sc; let sc1 = *sc.add(1); let sc2 = *sc.add(2); let sc3 = *sc.add(3);
-        let scale_u16 = ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000)) as u16;
+        let sc0 = *sc;
+        let sc1 = *sc.add(1);
+        let sc2 = *sc.add(2);
+        let sc3 = *sc.add(3);
+        let scale_u16 =
+            ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000)) as u16;
         let mut sumi1_0 = _mm_setzero_si128();
         let mut sumi1_1 = _mm_setzero_si128();
         let mut sumi2_0 = _mm_setzero_si128();
         let mut sumi2_1 = _mm_setzero_si128();
-        for ib in (0..(QK_K/32)).step_by(2) {
-            let qh0 = *qh as usize; let qh1 = *qh.add(1) as usize;
-            let qh2 = *qh.add(2) as usize; let qh3 = *qh.add(3) as usize; qh = qh.add(4);
-            let q1b_1_0 = _mm_set_epi64x(IQ1S_GRID[*qs.add(1) as usize | ((qh0 << 4) & 0x700)] as i64, IQ1S_GRID[*qs as usize | ((qh0 << 8) & 0x700)] as i64);
-            let q1b_1_1 = _mm_set_epi64x(IQ1S_GRID[*qs.add(3) as usize | ((qh1 << 4) & 0x700)] as i64, IQ1S_GRID[*qs.add(2) as usize | ((qh1 << 8) & 0x700)] as i64);
-            let q1b_2_0 = _mm_set_epi64x(IQ1S_GRID[*qs.add(5) as usize | ((qh2 << 4) & 0x700)] as i64, IQ1S_GRID[*qs.add(4) as usize | ((qh2 << 8) & 0x700)] as i64);
-            let q1b_2_1 = _mm_set_epi64x(IQ1S_GRID[*qs.add(7) as usize | ((qh3 << 4) & 0x700)] as i64, IQ1S_GRID[*qs.add(6) as usize | ((qh3 << 8) & 0x700)] as i64);
+        for ib in (0..(QK_K / 32)).step_by(2) {
+            let qh0 = *qh as usize;
+            let qh1 = *qh.add(1) as usize;
+            let qh2 = *qh.add(2) as usize;
+            let qh3 = *qh.add(3) as usize;
+            qh = qh.add(4);
+            let q1b_1_0 = _mm_set_epi64x(
+                IQ1S_GRID[*qs.add(1) as usize | ((qh0 << 4) & 0x700)] as i64,
+                IQ1S_GRID[*qs as usize | ((qh0 << 8) & 0x700)] as i64,
+            );
+            let q1b_1_1 = _mm_set_epi64x(
+                IQ1S_GRID[*qs.add(3) as usize | ((qh1 << 4) & 0x700)] as i64,
+                IQ1S_GRID[*qs.add(2) as usize | ((qh1 << 8) & 0x700)] as i64,
+            );
+            let q1b_2_0 = _mm_set_epi64x(
+                IQ1S_GRID[*qs.add(5) as usize | ((qh2 << 4) & 0x700)] as i64,
+                IQ1S_GRID[*qs.add(4) as usize | ((qh2 << 8) & 0x700)] as i64,
+            );
+            let q1b_2_1 = _mm_set_epi64x(
+                IQ1S_GRID[*qs.add(7) as usize | ((qh3 << 4) & 0x700)] as i64,
+                IQ1S_GRID[*qs.add(6) as usize | ((qh3 << 8) & 0x700)] as i64,
+            );
             qs = qs.add(8);
-            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
+            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
             let dot1_0 = mul_add_epi8_sse(q1b_1_0, q8_1_0);
             let dot1_1 = mul_add_epi8_sse(q1b_1_1, q8_1_1);
             let dot2_0 = mul_add_epi8_sse(q1b_2_0, q8_2_0);
             let dot2_1 = mul_add_epi8_sse(q1b_2_1, q8_2_1);
-            let delta1_0 = _mm_set_epi64x(if qh0 & 0x80 != 0 { -1i64 } else { 0x0101010101010101i64 }, if qh0 & 0x08 != 0 { -1i64 } else { 0x0101010101010101i64 });
-            let delta1_1 = _mm_set_epi64x(if qh1 & 0x80 != 0 { -1i64 } else { 0x0101010101010101i64 }, if qh1 & 0x08 != 0 { -1i64 } else { 0x0101010101010101i64 });
-            let delta2_0 = _mm_set_epi64x(if qh2 & 0x80 != 0 { -1i64 } else { 0x0101010101010101i64 }, if qh2 & 0x08 != 0 { -1i64 } else { 0x0101010101010101i64 });
-            let delta2_1 = _mm_set_epi64x(if qh3 & 0x80 != 0 { -1i64 } else { 0x0101010101010101i64 }, if qh3 & 0x08 != 0 { -1i64 } else { 0x0101010101010101i64 });
+            let delta1_0 = _mm_set_epi64x(
+                if qh0 & 0x80 != 0 {
+                    -1i64
+                } else {
+                    0x0101010101010101i64
+                },
+                if qh0 & 0x08 != 0 {
+                    -1i64
+                } else {
+                    0x0101010101010101i64
+                },
+            );
+            let delta1_1 = _mm_set_epi64x(
+                if qh1 & 0x80 != 0 {
+                    -1i64
+                } else {
+                    0x0101010101010101i64
+                },
+                if qh1 & 0x08 != 0 {
+                    -1i64
+                } else {
+                    0x0101010101010101i64
+                },
+            );
+            let delta2_0 = _mm_set_epi64x(
+                if qh2 & 0x80 != 0 {
+                    -1i64
+                } else {
+                    0x0101010101010101i64
+                },
+                if qh2 & 0x08 != 0 {
+                    -1i64
+                } else {
+                    0x0101010101010101i64
+                },
+            );
+            let delta2_1 = _mm_set_epi64x(
+                if qh3 & 0x80 != 0 {
+                    -1i64
+                } else {
+                    0x0101010101010101i64
+                },
+                if qh3 & 0x08 != 0 {
+                    -1i64
+                } else {
+                    0x0101010101010101i64
+                },
+            );
             let dot3_0 = mul_add_epi8_sse(delta1_0, q8_1_0);
             let dot3_1 = mul_add_epi8_sse(delta1_1, q8_1_1);
             let dot4_0 = mul_add_epi8_sse(delta2_0, q8_2_0);
@@ -1522,14 +1990,38 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(
             sc1_1 = _mm_add_epi16(_mm_slli_epi16(_mm_and_si128(sc1_1, mask), 1), mone);
             sc2_0 = _mm_add_epi16(_mm_slli_epi16(_mm_and_si128(sc2_0, mask), 1), mone);
             sc2_1 = _mm_add_epi16(_mm_slli_epi16(_mm_and_si128(sc2_1, mask), 1), mone);
-            sumi1_0 = _mm_add_epi32(sumi1_0, _mm_add_epi32(_mm_madd_epi16(dot1_0, sc1_0), _mm_madd_epi16(dot2_0, sc2_0)));
-            sumi1_1 = _mm_add_epi32(sumi1_1, _mm_add_epi32(_mm_madd_epi16(dot1_1, sc1_1), _mm_madd_epi16(dot2_1, sc2_1)));
-            sumi2_0 = _mm_add_epi32(sumi2_0, _mm_add_epi32(_mm_madd_epi16(dot3_0, sc1_0), _mm_madd_epi16(dot4_0, sc2_0)));
-            sumi2_1 = _mm_add_epi32(sumi2_1, _mm_add_epi32(_mm_madd_epi16(dot3_1, sc1_1), _mm_madd_epi16(dot4_1, sc2_1)));
+            sumi1_0 = _mm_add_epi32(
+                sumi1_0,
+                _mm_add_epi32(_mm_madd_epi16(dot1_0, sc1_0), _mm_madd_epi16(dot2_0, sc2_0)),
+            );
+            sumi1_1 = _mm_add_epi32(
+                sumi1_1,
+                _mm_add_epi32(_mm_madd_epi16(dot1_1, sc1_1), _mm_madd_epi16(dot2_1, sc2_1)),
+            );
+            sumi2_0 = _mm_add_epi32(
+                sumi2_0,
+                _mm_add_epi32(_mm_madd_epi16(dot3_0, sc1_0), _mm_madd_epi16(dot4_0, sc2_0)),
+            );
+            sumi2_1 = _mm_add_epi32(
+                sumi2_1,
+                _mm_add_epi32(_mm_madd_epi16(dot3_1, sc1_1), _mm_madd_epi16(dot4_1, sc2_1)),
+            );
         }
         let d = y[i].d * f16_to_f32(scale_u16);
-        accum1 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mm256_set_m128i(sumi1_1, sumi1_0))), accum1);
-        accum2 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(mm256_set_m128i(sumi2_1, sumi2_0))), accum2);
+        accum1 = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(d),
+                _mm256_cvtepi32_ps(mm256_set_m128i(sumi1_1, sumi1_0)),
+            ),
+            accum1,
+        );
+        accum2 = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(d),
+                _mm256_cvtepi32_ps(mm256_set_m128i(sumi2_1, sumi2_0)),
+            ),
+            accum2,
+        );
     }
     hsum_float_8(accum1) + IQ1M_DELTA * hsum_float_8(accum2)
 }
@@ -1538,11 +2030,7 @@ pub unsafe fn ggml_vec_dot_iq1_m_q8_k_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_iq4_nl_q8_0_avx(
-    n: usize,
-    x: &[BlockIQ4NL],
-    y: &[BlockQ8_0],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_iq4_nl_q8_0_avx(n: usize, x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
     let nb = n / QK4_NL;
     let mut ib = 0usize;
     let mut sumf = 0.0f32;
@@ -1560,7 +2048,9 @@ pub unsafe fn ggml_vec_dot_iq4_nl_q8_0_avx(
         let q4b_1_1 = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b));
         let q4b_2_0 = _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b));
         let q4b_2_1 = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b));
-        let p = mul_sum_i8_quad_float(q4b_1_0, q4b_1_1, q4b_2_0, q4b_2_1, q8_1_0, q8_1_1, q8_2_0, q8_2_1);
+        let p = mul_sum_i8_quad_float(
+            q4b_1_0, q4b_1_1, q4b_2_0, q4b_2_1, q8_1_0, q8_1_1, q8_2_0, q8_2_1,
+        );
         let deltas = quad_fp16_delta_float(x[ib].d, y[ib].d, x[ib + 1].d, y[ib + 1].d);
         accum = _mm256_add_ps(_mm256_mul_ps(deltas, p), accum);
         ib += 2;
@@ -1568,7 +2058,8 @@ pub unsafe fn ggml_vec_dot_iq4_nl_q8_0_avx(
     sumf = hsum_float_8(accum);
     while ib < nb {
         let d = f16_to_f32(y[ib].d) * f16_to_f32(x[ib].d);
-        let mut s1 = 0i32; let mut s2 = 0i32;
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
         for j in 0..16 {
             s1 += y[ib].qs[j] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] & 0xf) as usize] as i32;
             s2 += y[ib].qs[j + 16] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] >> 4) as usize] as i32;
@@ -1583,11 +2074,7 @@ pub unsafe fn ggml_vec_dot_iq4_nl_q8_0_avx(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma,ssse3,sse4.1")]
-pub unsafe fn ggml_vec_dot_iq4_xs_q8_k_avx(
-    n: usize,
-    x: &[BlockIQ4XS],
-    y: &[BlockQ8K],
-) -> f32 {
+pub unsafe fn ggml_vec_dot_iq4_xs_q8_k_avx(n: usize, x: &[BlockIQ4XS], y: &[BlockQ8K]) -> f32 {
     let nb = n / QK_K;
     let values128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
     let m4b = _mm_set1_epi8(0x0f);
@@ -1600,23 +2087,31 @@ pub unsafe fn ggml_vec_dot_iq4_xs_q8_k_avx(
         let mut sumi1_1 = _mm_setzero_si128();
         let mut sumi2_0 = _mm_setzero_si128();
         let mut sumi2_1 = _mm_setzero_si128();
-        for ib in (0..(QK_K/32)).step_by(2) {
-            let q4bits_1 = _mm_loadu_si128(qs as *const __m128i); qs = qs.add(16);
-            let q4bits_2 = _mm_loadu_si128(qs as *const __m128i); qs = qs.add(16);
-            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
-            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i); q8 = q8.add(16);
+        for ib in (0..(QK_K / 32)).step_by(2) {
+            let q4bits_1 = _mm_loadu_si128(qs as *const __m128i);
+            qs = qs.add(16);
+            let q4bits_2 = _mm_loadu_si128(qs as *const __m128i);
+            qs = qs.add(16);
+            let q8_1_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_1_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_0 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
+            let q8_2_1 = _mm_loadu_si128(q8 as *const __m128i);
+            q8 = q8.add(16);
             let q4b_1_0 = _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_1, m4b));
-            let q4b_1_1 = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b));
+            let q4b_1_1 =
+                _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b));
             let q4b_2_0 = _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b));
-            let q4b_2_1 = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b));
+            let q4b_2_1 =
+                _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b));
             let p16_1_0 = mul_add_epi8_sse(q4b_1_0, q8_1_0);
             let p16_1_1 = mul_add_epi8_sse(q4b_1_1, q8_1_1);
             let p16_2_0 = mul_add_epi8_sse(q4b_2_0, q8_2_0);
             let p16_2_1 = mul_add_epi8_sse(q4b_2_1, q8_2_1);
-            let ls1 = (((x[ibl].scales_l[ib/2] & 0xf) as i16) | (((sh << 4) as i16) & 0x30)) - 32;
-            let ls2 = (((x[ibl].scales_l[ib/2] >> 4) as i16) | (((sh << 2) as i16) & 0x30)) - 32;
+            let ls1 = (((x[ibl].scales_l[ib / 2] & 0xf) as i16) | (((sh << 4) as i16) & 0x30)) - 32;
+            let ls2 = (((x[ibl].scales_l[ib / 2] >> 4) as i16) | (((sh << 2) as i16) & 0x30)) - 32;
             sh >>= 4;
             sumi1_0 = _mm_add_epi32(_mm_madd_epi16(p16_1_0, _mm_set1_epi16(ls1)), sumi1_0);
             sumi1_1 = _mm_add_epi32(_mm_madd_epi16(p16_1_1, _mm_set1_epi16(ls1)), sumi1_1);
@@ -1625,8 +2120,13 @@ pub unsafe fn ggml_vec_dot_iq4_xs_q8_k_avx(
         }
         let sumi12_0 = _mm_add_epi32(sumi1_0, sumi2_0);
         let sumi12_1 = _mm_add_epi32(sumi1_1, sumi2_1);
-        accum = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(f16_to_f32(x[ibl].d) * y[ibl].d),
-            _mm256_cvtepi32_ps(mm256_set_m128i(sumi12_1, sumi12_0))), accum);
+        accum = _mm256_add_ps(
+            _mm256_mul_ps(
+                _mm256_set1_ps(f16_to_f32(x[ibl].d) * y[ibl].d),
+                _mm256_cvtepi32_ps(mm256_set_m128i(sumi12_1, sumi12_0)),
+            ),
+            accum,
+        );
     }
     hsum_float_8(accum)
 }

@@ -72,7 +72,7 @@
 /// (each row's 32 bytes are spread across the quad's 4 threads).
 
 pub const MIN_CC: u32 = 1200;
-pub const ENTRY: &str  = "q4k_mma_batch_sm120";
+pub const ENTRY: &str = "q4k_mma_batch_sm120";
 
 pub const PTX: &str = r#"
 .version 8.7

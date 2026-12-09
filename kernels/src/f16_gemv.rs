@@ -190,7 +190,8 @@ pub unsafe fn f16_dot_avx512(a: &[f32], b_f16: &[u8], k: usize) -> f32 {
     }
     let mut result = _mm512_reduce_add_ps(acc0);
     while i < k {
-        let bv = half::f16::from_bits(u16::from_le_bytes([b_f16[i*2], b_f16[i*2+1]])).to_f32();
+        let bv =
+            half::f16::from_bits(u16::from_le_bytes([b_f16[i * 2], b_f16[i * 2 + 1]])).to_f32();
         result += a[i] * bv;
         i += 1;
     }

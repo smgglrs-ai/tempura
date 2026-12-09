@@ -217,13 +217,7 @@ pub fn mul_mat_one_chunk(
                     // In tempura we only implement the num_rows_per_vec_dot == 1 path.
                     // The ARM mmla (nrows == 2) path would require a different vec_dot
                     // ABI; see ggml-cpu-impl.h ggml_vec_dot_t signature for details.
-                    super::vec_dot::vec_dot(
-                        k,
-                        &mut tmp[tmp_idx],
-                        src0_row,
-                        src1_col,
-                        weight_type,
-                    );
+                    super::vec_dot::vec_dot(k, &mut tmp[tmp_idx], src0_row, src1_col, weight_type);
 
                     ir0 += num_rows_per_vec_dot;
                 }
@@ -450,8 +444,8 @@ pub fn mul_mat_llama(
 
 #[cfg(test)]
 mod tests {
-    use super::super::GgmlType;
     use super::super::quantize::quantized_row_size;
+    use super::super::GgmlType;
     use super::*;
 
     #[test]
@@ -473,10 +467,18 @@ mod tests {
         // chunk_size=64 for decode (nr1=1). With n=8 < 64, the single chunk
         // covers the entire weight-row axis.
         mul_mat_one_chunk(
-            &src0, &src1_q, &mut dst, n, m, k, weight_type,
-            1,    // num_rows_per_vec_dot
-            0, n, // ir0
-            0, m, // ir1
+            &src0,
+            &src1_q,
+            &mut dst,
+            n,
+            m,
+            k,
+            weight_type,
+            1, // num_rows_per_vec_dot
+            0,
+            n, // ir0
+            0,
+            m, // ir1
         );
         for v in &dst {
             assert_eq!(*v, 0.0);
@@ -510,12 +512,8 @@ mod tests {
         let m = 2;
         let k = 32; // one Q8_0 block
 
-        let weights_f32: Vec<f32> = (0..n * k)
-            .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
-            .collect();
-        let acts_f32: Vec<f32> = (0..m * k)
-            .map(|i| ((i % 5) as f32 - 2.0) * 0.2)
-            .collect();
+        let weights_f32: Vec<f32> = (0..n * k).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        let acts_f32: Vec<f32> = (0..m * k).map(|i| ((i % 5) as f32 - 2.0) * 0.2).collect();
 
         // Quantize weight rows to Q8_0.
         let weight_row_bytes = quantized_row_size(k, GgmlType::Q8_0);
@@ -524,10 +522,7 @@ mod tests {
             let src_row = &weights_f32[row * k..(row + 1) * k];
             let dst_bytes = &mut src0[row * weight_row_bytes..(row + 1) * weight_row_bytes];
             let dst_blocks = unsafe {
-                std::slice::from_raw_parts_mut(
-                    dst_bytes.as_mut_ptr() as *mut BlockQ8_0,
-                    k / 32,
-                )
+                std::slice::from_raw_parts_mut(dst_bytes.as_mut_ptr() as *mut BlockQ8_0, k / 32)
             };
             quantize_row_q8_0(src_row, dst_blocks);
         }
@@ -553,7 +548,9 @@ mod tests {
             assert!(
                 diff < ref_dst[i].abs() * 0.02 + 0.005,
                 "output[{i}]: got={} ref={} diff={}",
-                got_dst[i], ref_dst[i], diff
+                got_dst[i],
+                ref_dst[i],
+                diff
             );
         }
     }
@@ -562,11 +559,15 @@ mod tests {
     fn chunk_size_decode_vs_prefill() {
         // Documents the ggml chunk_size selection logic.
         let chunk_size_for = |nr0: usize, nr1: usize| -> usize {
-            if nr0 == 1 || nr1 == 1 { 64 } else { 16 }
+            if nr0 == 1 || nr1 == 1 {
+                64
+            } else {
+                16
+            }
         };
-        assert_eq!(chunk_size_for(4096, 1), 64);   // decode (single token)
-        assert_eq!(chunk_size_for(1, 4096), 64);   // single-neuron (degenerate)
-        assert_eq!(chunk_size_for(4096, 8), 16);   // prefill 8 tokens
+        assert_eq!(chunk_size_for(4096, 1), 64); // decode (single token)
+        assert_eq!(chunk_size_for(1, 4096), 64); // single-neuron (degenerate)
+        assert_eq!(chunk_size_for(4096, 8), 16); // prefill 8 tokens
         assert_eq!(chunk_size_for(4096, 128), 16); // prefill 128 tokens
     }
 }

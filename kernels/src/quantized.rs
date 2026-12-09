@@ -120,7 +120,7 @@ impl Q6kGemvJob {
 // and the AVX2 8-simultaneous-row kernel matching llama.cpp's gemv_q4_K_8x8_q8_K.
 struct Q4kGemvX8Job {
     packed_ptr: *const u8, // &[BlockQ4Kx8], n/8 groups x bpr entries
-    q8k_ptr: *const u8,   // single activation row, bpr BlockQ8K entries
+    q8k_ptr: *const u8,    // single activation row, bpr BlockQ8K entries
     out_ptr: *mut f32,     // n output floats
     n: usize,              // total output neurons (must be divisible by 8)
     bpr: usize,            // Q4Kx8 blocks per row group
@@ -130,9 +130,7 @@ impl crate::inference_pool::KernelJob for Q4kGemvX8Job {
     #[inline(always)]
     fn exec_range(&self, start: usize, end: usize) {
         use crate::ggml::blocks::{BlockQ4Kx8, BlockQ8K};
-        let q8k = unsafe {
-            std::slice::from_raw_parts(self.q8k_ptr as *const BlockQ8K, self.bpr)
-        };
+        let q8k = unsafe { std::slice::from_raw_parts(self.q8k_ptr as *const BlockQ8K, self.bpr) };
         // start..end are group indices (each group = 8 weight rows).
         // Caller must dispatch par_run_job(n/8, &job).
         let packed_stride = self.bpr;
@@ -144,17 +142,17 @@ impl crate::inference_pool::KernelJob for Q4kGemvX8Job {
                 let pf_grp = grp + 4;
                 if pf_grp < n_groups {
                     use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T1};
-                    let pf_ptr = self.packed_ptr.add(
-                        pf_grp * packed_stride * std::mem::size_of::<BlockQ4Kx8>(),
-                    );
+                    let pf_ptr = self
+                        .packed_ptr
+                        .add(pf_grp * packed_stride * std::mem::size_of::<BlockQ4Kx8>());
                     _mm_prefetch(pf_ptr as *const i8, _MM_HINT_T1);
                 }
             }
             let packed = unsafe {
                 std::slice::from_raw_parts(
-                    self.packed_ptr.add(
-                        grp * packed_stride * std::mem::size_of::<BlockQ4Kx8>(),
-                    ) as *const BlockQ4Kx8,
+                    self.packed_ptr
+                        .add(grp * packed_stride * std::mem::size_of::<BlockQ4Kx8>())
+                        as *const BlockQ4Kx8,
                     self.bpr,
                 )
             };
@@ -173,7 +171,7 @@ impl crate::inference_pool::KernelJob for Q4kGemvX8Job {
 // Uses scalar ggml_gemv_q6_k_8x8_q8_k; parallelizes over n/8 groups.
 struct Q6kGemvX8Job {
     packed_ptr: *const u8, // &[BlockQ6Kx8], n/8 groups x bpr entries
-    q8k_ptr: *const u8,   // single activation row, bpr BlockQ8K entries
+    q8k_ptr: *const u8,    // single activation row, bpr BlockQ8K entries
     out_ptr: *mut f32,     // n output floats
     bpr: usize,            // Q6Kx8 blocks per row group
     k: usize,              // activation dimension
@@ -683,7 +681,10 @@ impl crate::inference_pool::KernelJob for FusedQ4kPreq2Job {
                 })
             };
             let w = unsafe {
-                std::slice::from_raw_parts(b_ptr.add(j * self.bq_row_bytes) as *const BlockQ4K, self.bpr)
+                std::slice::from_raw_parts(
+                    b_ptr.add(j * self.bq_row_bytes) as *const BlockQ4K,
+                    self.bpr,
+                )
             };
             let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
             unsafe {
@@ -726,9 +727,13 @@ impl crate::inference_pool::KernelJob for FusedQ4k2F161PreqJob {
                     })
                 };
                 let w = unsafe {
-                    std::slice::from_raw_parts(b_ptr.add(j * self.bq_row_bytes) as *const BlockQ4K, self.bpr)
+                    std::slice::from_raw_parts(
+                        b_ptr.add(j * self.bq_row_bytes) as *const BlockQ4K,
+                        self.bpr,
+                    )
                 };
-                let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
+                let val =
+                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
                 unsafe {
                     *o_ptr = val;
                 }
@@ -782,7 +787,10 @@ impl crate::inference_pool::KernelJob for FusedQ4kPreq3Job {
                 (self.b3_ptr, i, unsafe { self.out3_ptr.add(i) })
             };
             let w = unsafe {
-                std::slice::from_raw_parts(b_ptr.add(j * self.bq_row_bytes) as *const BlockQ4K, self.bpr)
+                std::slice::from_raw_parts(
+                    b_ptr.add(j * self.bq_row_bytes) as *const BlockQ4K,
+                    self.bpr,
+                )
             };
             let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
             unsafe {
@@ -817,15 +825,9 @@ pub unsafe fn q4k_preq_range_raw(
         for blk in 0..bpr {
             let off = (j * bpr + blk) * Q4K_BLOCK_BYTES;
             let block = std::slice::from_raw_parts(b_ptr.add(off), Q4K_BLOCK_BYTES);
-            let aq = std::slice::from_raw_parts(
-                q8_ptr.add(blk * Q4K_BLOCK_SIZE),
-                Q4K_BLOCK_SIZE,
-            );
+            let aq = std::slice::from_raw_parts(q8_ptr.add(blk * Q4K_BLOCK_SIZE), Q4K_BLOCK_SIZE);
             let a_sc = *scales_ptr.add(blk);
-            let a_gs = std::slice::from_raw_parts(
-                gsums_ptr.add(blk * Q4K_GROUPS),
-                Q4K_GROUPS,
-            );
+            let a_gs = std::slice::from_raw_parts(gsums_ptr.add(blk * Q4K_GROUPS), Q4K_GROUPS);
             #[cfg(target_arch = "x86_64")]
             {
                 sum += if USE_VNNI {
@@ -858,10 +860,7 @@ pub unsafe fn q4k_preq_range_q8k(
     let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
-        let w = std::slice::from_raw_parts(
-            b_ptr.add(j * bq_row_bytes) as *const BlockQ4K,
-            bpr,
-        );
+        let w = std::slice::from_raw_parts(b_ptr.add(j * bq_row_bytes) as *const BlockQ4K, bpr);
         *out_ptr.add(j) = crate::ggml::vec_dot_avx2::vec_dot_q4_k_q8_k_dispatch(k, w, a);
     }
 }
@@ -880,10 +879,7 @@ pub unsafe fn q6k_preq_range_q8k(
     let bq_row_bytes = bpr * crate::Q6K_BLOCK_BYTES;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
-        let w = std::slice::from_raw_parts(
-            b_ptr.add(j * bq_row_bytes) as *const BlockQ6K,
-            bpr,
-        );
+        let w = std::slice::from_raw_parts(b_ptr.add(j * bq_row_bytes) as *const BlockQ6K, bpr);
         *out_ptr.add(j) = crate::ggml::vec_dot_avx2::vec_dot_q6_k_q8_k_dispatch(k, w, a);
     }
 }
@@ -981,20 +977,48 @@ pub unsafe fn q4k_prefill_gemm_x8_range(
     j_end: usize,
 ) {
     use crate::ggml::blocks::BlockQ4Kx8;
-    if j_start >= j_end { return; }
+    if j_start >= j_end {
+        return;
+    }
     let nc = j_end - j_start;
-    if nc == 0 || nc % 8 != 0 || m % 4 != 0 { return; }
+    if nc == 0 || nc % 8 != 0 || m % 4 != 0 {
+        return;
+    }
     let bx8_row_bytes = bpr * std::mem::size_of::<BlockQ4Kx8>();
     let vx = b_q4kx8.add((j_start / 8) * bx8_row_bytes);
     let s = out.add(j_start);
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512vnni") {
-            crate::ggml::repack_llama2::ggml_gemm_q4_k_8x8_q8_k_avx512vnni(k, s, n, vx, q8kx4_act as *const u8, m, nc);
+            crate::ggml::repack_llama2::ggml_gemm_q4_k_8x8_q8_k_avx512vnni(
+                k,
+                s,
+                n,
+                vx,
+                q8kx4_act as *const u8,
+                m,
+                nc,
+            );
         } else if std::arch::is_x86_feature_detected!("avxvnni") {
-            crate::ggml::repack_llama2::ggml_gemm_q4_k_8x8_q8_k_avxvnni(k, s, n, vx, q8kx4_act as *const u8, m, nc);
+            crate::ggml::repack_llama2::ggml_gemm_q4_k_8x8_q8_k_avxvnni(
+                k,
+                s,
+                n,
+                vx,
+                q8kx4_act as *const u8,
+                m,
+                nc,
+            );
         } else {
-            crate::ggml::repack_llama2::ggml_gemm_q4_k_8x8_q8_k(k, s, n, vx, q8kx4_act as *const u8, m, nc);
+            crate::ggml::repack_llama2::ggml_gemm_q4_k_8x8_q8_k(
+                k,
+                s,
+                n,
+                vx,
+                q8kx4_act as *const u8,
+                m,
+                nc,
+            );
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1023,9 +1047,13 @@ pub unsafe fn q6k_prefill_gemm_x8_range(
     j_end: usize,
 ) {
     use crate::ggml::blocks::BlockQ6Kx8;
-    if j_start >= j_end { return; }
+    if j_start >= j_end {
+        return;
+    }
     let nc = j_end - j_start;
-    if nc == 0 || nc % 8 != 0 || m % 4 != 0 { return; }
+    if nc == 0 || nc % 8 != 0 || m % 4 != 0 {
+        return;
+    }
     let bx8_row_bytes = bpr * std::mem::size_of::<BlockQ6Kx8>();
     let vx = b_q6kx8.add((j_start / 8) * bx8_row_bytes);
     let s = out.add(j_start);
@@ -1047,32 +1075,53 @@ pub unsafe fn q4k_prefill_gemm_range(
     j_end: usize,
 ) {
     use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
-    use crate::ggml::vec_dot_avx2::{
-        vec_dot_q4_k_q8_k_dispatch, vec_dot_q4k_q8k_dispatch_4x4,
-    };
+    use crate::ggml::vec_dot_avx2::{vec_dot_q4_k_q8_k_dispatch, vec_dot_q4k_q8k_dispatch_4x4};
     let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
     let q8k_row_bytes = bpr * std::mem::size_of::<BlockQ8K>();
     let mut j = j_start;
     while j + 3 < j_end {
         let w0 = std::slice::from_raw_parts(b_q4k.add(j * bq_row_bytes) as *const BlockQ4K, bpr);
-        let w1 = std::slice::from_raw_parts(b_q4k.add((j+1) * bq_row_bytes) as *const BlockQ4K, bpr);
-        let w2 = std::slice::from_raw_parts(b_q4k.add((j+2) * bq_row_bytes) as *const BlockQ4K, bpr);
-        let w3 = std::slice::from_raw_parts(b_q4k.add((j+3) * bq_row_bytes) as *const BlockQ4K, bpr);
+        let w1 =
+            std::slice::from_raw_parts(b_q4k.add((j + 1) * bq_row_bytes) as *const BlockQ4K, bpr);
+        let w2 =
+            std::slice::from_raw_parts(b_q4k.add((j + 2) * bq_row_bytes) as *const BlockQ4K, bpr);
+        let w3 =
+            std::slice::from_raw_parts(b_q4k.add((j + 3) * bq_row_bytes) as *const BlockQ4K, bpr);
         let mut i = 0;
         while i + 3 < m {
-            let a0 = std::slice::from_raw_parts(q8k_act.add(i * q8k_row_bytes / std::mem::size_of::<BlockQ8K>()), bpr);
-            let a1 = std::slice::from_raw_parts(q8k_act.add((i+1) * q8k_row_bytes / std::mem::size_of::<BlockQ8K>()), bpr);
-            let a2 = std::slice::from_raw_parts(q8k_act.add((i+2) * q8k_row_bytes / std::mem::size_of::<BlockQ8K>()), bpr);
-            let a3 = std::slice::from_raw_parts(q8k_act.add((i+3) * q8k_row_bytes / std::mem::size_of::<BlockQ8K>()), bpr);
+            let a0 = std::slice::from_raw_parts(
+                q8k_act.add(i * q8k_row_bytes / std::mem::size_of::<BlockQ8K>()),
+                bpr,
+            );
+            let a1 = std::slice::from_raw_parts(
+                q8k_act.add((i + 1) * q8k_row_bytes / std::mem::size_of::<BlockQ8K>()),
+                bpr,
+            );
+            let a2 = std::slice::from_raw_parts(
+                q8k_act.add((i + 2) * q8k_row_bytes / std::mem::size_of::<BlockQ8K>()),
+                bpr,
+            );
+            let a3 = std::slice::from_raw_parts(
+                q8k_act.add((i + 3) * q8k_row_bytes / std::mem::size_of::<BlockQ8K>()),
+                bpr,
+            );
             let r = vec_dot_q4k_q8k_dispatch_4x4(k, w0, w1, w2, w3, a0, a1, a2, a3);
-            *out.add(i * n + j)     = r[0][0]; *out.add(i * n + j + 1)     = r[0][1];
-            *out.add(i * n + j + 2) = r[0][2]; *out.add(i * n + j + 3)     = r[0][3];
-            *out.add((i+1) * n + j) = r[1][0]; *out.add((i+1) * n + j + 1) = r[1][1];
-            *out.add((i+1) * n + j + 2) = r[1][2]; *out.add((i+1) * n + j + 3) = r[1][3];
-            *out.add((i+2) * n + j) = r[2][0]; *out.add((i+2) * n + j + 1) = r[2][1];
-            *out.add((i+2) * n + j + 2) = r[2][2]; *out.add((i+2) * n + j + 3) = r[2][3];
-            *out.add((i+3) * n + j) = r[3][0]; *out.add((i+3) * n + j + 1) = r[3][1];
-            *out.add((i+3) * n + j + 2) = r[3][2]; *out.add((i+3) * n + j + 3) = r[3][3];
+            *out.add(i * n + j) = r[0][0];
+            *out.add(i * n + j + 1) = r[0][1];
+            *out.add(i * n + j + 2) = r[0][2];
+            *out.add(i * n + j + 3) = r[0][3];
+            *out.add((i + 1) * n + j) = r[1][0];
+            *out.add((i + 1) * n + j + 1) = r[1][1];
+            *out.add((i + 1) * n + j + 2) = r[1][2];
+            *out.add((i + 1) * n + j + 3) = r[1][3];
+            *out.add((i + 2) * n + j) = r[2][0];
+            *out.add((i + 2) * n + j + 1) = r[2][1];
+            *out.add((i + 2) * n + j + 2) = r[2][2];
+            *out.add((i + 2) * n + j + 3) = r[2][3];
+            *out.add((i + 3) * n + j) = r[3][0];
+            *out.add((i + 3) * n + j + 1) = r[3][1];
+            *out.add((i + 3) * n + j + 2) = r[3][2];
+            *out.add((i + 3) * n + j + 3) = r[3][3];
             i += 4;
         }
         while i < m {
@@ -1081,8 +1130,10 @@ pub unsafe fn q4k_prefill_gemm_range(
             let v1 = vec_dot_q4_k_q8_k_dispatch(k, w1, a);
             let v2 = vec_dot_q4_k_q8_k_dispatch(k, w2, a);
             let v3 = vec_dot_q4_k_q8_k_dispatch(k, w3, a);
-            *out.add(i * n + j) = v0; *out.add(i * n + j + 1) = v1;
-            *out.add(i * n + j + 2) = v2; *out.add(i * n + j + 3) = v3;
+            *out.add(i * n + j) = v0;
+            *out.add(i * n + j + 1) = v1;
+            *out.add(i * n + j + 2) = v2;
+            *out.add(i * n + j + 3) = v3;
             i += 1;
         }
         j += 4;
@@ -1198,10 +1249,7 @@ pub unsafe fn q5k_preq_range_q8k(
     let bq_row_bytes = bpr * crate::ggml::blocks::BLOCK_Q5K_SIZE;
     let a = std::slice::from_raw_parts(q8k, bpr);
     for j in start..end {
-        let w = std::slice::from_raw_parts(
-            b_ptr.add(j * bq_row_bytes) as *const BlockQ5K,
-            bpr,
-        );
+        let w = std::slice::from_raw_parts(b_ptr.add(j * bq_row_bytes) as *const BlockQ5K, bpr);
         *out_ptr.add(j) = crate::ggml::quants_llama::ggml_vec_dot_q5_k_q8_k(k, w, a);
     }
 }
@@ -1247,14 +1295,18 @@ impl crate::inference_pool::KernelJob for FusedQ6kPreq3Job {
                         Q6K_BLOCK_SIZE,
                     )
                 };
-            sum += if use_avx2 {
-                #[cfg(target_arch = "x86_64")]
-                { unsafe { q6k_dot_block_avx2(block, a_sl) } }
-                #[cfg(not(target_arch = "x86_64"))]
-                { unreachable!("use_avx2 is const false on non-x86_64") }
-            } else {
-                q6k_dot_block(block, a_sl)
-            };
+                sum += if use_avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        unsafe { q6k_dot_block_avx2(block, a_sl) }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        unreachable!("use_avx2 is const false on non-x86_64")
+                    }
+                } else {
+                    q6k_dot_block(block, a_sl)
+                };
             }
             unsafe {
                 *o_ptr = sum;
@@ -1300,9 +1352,13 @@ impl crate::inference_pool::KernelJob for FusedQ6kPreq2Job {
                 };
                 sum += if use_avx2 {
                     #[cfg(target_arch = "x86_64")]
-                    { unsafe { q6k_dot_block_avx2(block, a_sl) } }
+                    {
+                        unsafe { q6k_dot_block_avx2(block, a_sl) }
+                    }
                     #[cfg(not(target_arch = "x86_64"))]
-                    { unreachable!("use_avx2 is const false on non-x86_64") }
+                    {
+                        unreachable!("use_avx2 is const false on non-x86_64")
+                    }
                 } else {
                     q6k_dot_block(block, a_sl)
                 };
@@ -3517,7 +3573,8 @@ pub fn q2_0_gemv_preq(
     let row_bytes = (k / Q2_0_BLOCK_SIZE) * Q2_0_BLOCK_BYTES;
     const TILE: usize = 8;
     #[cfg(target_arch = "x86_64")]
-    if !preq.q8_32.is_empty() {        let q8 = &preq.q8_32;
+    if !preq.q8_32.is_empty() {
+        let q8 = &preq.q8_32;
         let scales = &preq.scales_32;
         let asum = &preq.asum_32;
         let n_tiles = n / TILE;
@@ -5057,7 +5114,11 @@ impl PreQuantizedActivations {
                     }
                     bsums[g] = s as i16;
                 }
-                q8k.push(crate::ggml::blocks::BlockQ8K { d: scales[blk], qs, bsums });
+                q8k.push(crate::ggml::blocks::BlockQ8K {
+                    d: scales[blk],
+                    qs,
+                    bsums,
+                });
             }
 
             let n32 = k / 32;
@@ -5164,17 +5225,32 @@ impl PreQuantizedActivations {
                 let mut bsums = [0i16; 16];
                 for g in 0..16 {
                     let mut s = 0i32;
-                    for i in 0..16 { s += qs[g * 16 + i] as i32; }
+                    for i in 0..16 {
+                        s += qs[g * 16 + i] as i32;
+                    }
                     bsums[g] = s as i16;
                 }
-                q8k.push(crate::ggml::blocks::BlockQ8K { d: scales[blk], qs, bsums });
+                q8k.push(crate::ggml::blocks::BlockQ8K {
+                    d: scales[blk],
+                    qs,
+                    bsums,
+                });
             }
             return Self {
-                q8, q16: Vec::new(), scales, scales_i16: Vec::new(),
-                group_sums_q4k: Vec::new(), group_sums_q6k: Vec::new(),
-                i2s_q8: Vec::new(), i2s_scale: 0.0, i2s_sum: 0,
-                q8_32: Vec::new(), scales_32: Vec::new(), asum_32: Vec::new(),
-                q8k, k,
+                q8,
+                q16: Vec::new(),
+                scales,
+                scales_i16: Vec::new(),
+                group_sums_q4k: Vec::new(),
+                group_sums_q6k: Vec::new(),
+                i2s_q8: Vec::new(),
+                i2s_scale: 0.0,
+                i2s_sum: 0,
+                q8_32: Vec::new(),
+                scales_32: Vec::new(),
+                asum_32: Vec::new(),
+                q8k,
+                k,
             };
         }
         Self::from_f32(a)
@@ -5418,7 +5494,9 @@ impl CpuMatMulQ4KOpt {
             matches!(needed, Some(v) if v <= b_quantized.len()),
             "forward_q4k_preq: weight too small: n={n} bpr={blocks_per_row} k={k} \
              need {} bytes, have {}",
-            needed.map(|v| v.to_string()).unwrap_or_else(|| "overflow".into()),
+            needed
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "overflow".into()),
             b_quantized.len()
         );
 
@@ -5428,15 +5506,18 @@ impl CpuMatMulQ4KOpt {
             let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
             let out_ptr = output.as_mut_ptr();
             let bq_ptr = b_quantized.as_ptr();
-            let act_q8k = unsafe {
-                std::slice::from_raw_parts(preq.q8k.as_ptr() as *const BlockQ8K, bpr)
-            };
+            let act_q8k =
+                unsafe { std::slice::from_raw_parts(preq.q8k.as_ptr() as *const BlockQ8K, bpr) };
             crate::inference_pool::par_run(n, |start, end| {
                 for j in start..end {
                     let w = unsafe {
-                        std::slice::from_raw_parts(bq_ptr.add(j * bq_row_bytes) as *const BlockQ4K, bpr)
+                        std::slice::from_raw_parts(
+                            bq_ptr.add(j * bq_row_bytes) as *const BlockQ4K,
+                            bpr,
+                        )
                     };
-                    let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k) };
+                    let val =
+                        unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k) };
                     unsafe {
                         *out_ptr.add(j) = val;
                     }
@@ -5491,7 +5572,9 @@ impl CpuMatMulQ4KOpt {
             matches!(needed, Some(v) if v <= b_quantized.len()),
             "forward_q6k_preq: weight too small: n={n} bpr={blocks_per_row} k={k} \
              need {} bytes, have {}",
-            needed.map(|v| v.to_string()).unwrap_or_else(|| "overflow".into()),
+            needed
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "overflow".into()),
             b_quantized.len()
         );
         assert!(
@@ -5748,19 +5831,24 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         if m == 1 {
             use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
             let w_q4k = unsafe {
-                std::slice::from_raw_parts(b_quantized.as_ptr() as *const BlockQ4K, n * blocks_per_row)
+                std::slice::from_raw_parts(
+                    b_quantized.as_ptr() as *const BlockQ4K,
+                    n * blocks_per_row,
+                )
             };
-            let act_q8k = unsafe {
-                std::slice::from_raw_parts(q8k_all.as_ptr(), blocks_per_row)
-            };
+            let act_q8k = unsafe { std::slice::from_raw_parts(q8k_all.as_ptr(), blocks_per_row) };
             let out_ptr = output.as_mut_ptr();
             let bpr = blocks_per_row;
             // Parallelize over output neurons (j = 0..n) -- same parallelism as Q4kGemvJob
             crate::inference_pool::par_run(n, |start, end| {
                 for j in start..end {
                     let w = &w_q4k[j * bpr..(j + 1) * bpr];
-                    let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(bpr * 256, w, act_q8k) };
-                    unsafe { *out_ptr.add(j) = val; }
+                    let val = unsafe {
+                        crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(bpr * 256, w, act_q8k)
+                    };
+                    unsafe {
+                        *out_ptr.add(j) = val;
+                    }
                 }
             });
             return Ok(());
@@ -5853,18 +5941,23 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         if m == 1 {
             use crate::ggml::blocks::BlockQ6K;
             let w_q6k = unsafe {
-                std::slice::from_raw_parts(b_quantized.as_ptr() as *const BlockQ6K, n * blocks_per_row)
+                std::slice::from_raw_parts(
+                    b_quantized.as_ptr() as *const BlockQ6K,
+                    n * blocks_per_row,
+                )
             };
-            let act_q8k = unsafe {
-                std::slice::from_raw_parts(q8k_all.as_ptr(), blocks_per_row)
-            };
+            let act_q8k = unsafe { std::slice::from_raw_parts(q8k_all.as_ptr(), blocks_per_row) };
             let out_ptr = output.as_mut_ptr();
             let bpr = blocks_per_row;
             crate::inference_pool::par_run(n, |start, end| {
                 for j in start..end {
                     let w = &w_q6k[j * bpr..(j + 1) * bpr];
-                    let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q6_k_q8_k(bpr * 256, w, act_q8k) };
-                    unsafe { *out_ptr.add(j) = val; }
+                    let val = unsafe {
+                        crate::ggml::quants_llama::ggml_vec_dot_q6_k_q8_k(bpr * 256, w, act_q8k)
+                    };
+                    unsafe {
+                        *out_ptr.add(j) = val;
+                    }
                 }
             });
             return Ok(());
@@ -5968,8 +6061,8 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         // Requires m%4==0 and n%8==0.
         if m % 4 == 0 && n % 8 == 0 {
             use crate::ggml::blocks::{BlockQ6K, BlockQ6Kx8};
-            use crate::ggml::repack::{quantize_mat_q8k_4x4};
-            use crate::ggml::repack_llama::{repack_q6_k_to_q6_k_8_bl, ggml_gemm_q6_k_8x4_q8_k};
+            use crate::ggml::repack::quantize_mat_q8k_4x4;
+            use crate::ggml::repack_llama::{ggml_gemm_q6_k_8x4_q8_k, repack_q6_k_to_q6_k_8_bl};
 
             thread_local! {
                 static Q6KX8_GEMM_CACHE: std::cell::RefCell<(usize, usize, usize, Vec<BlockQ6Kx8>)> =
@@ -8830,9 +8923,7 @@ mod tests {
         let m = 4;
         let n = 8;
 
-        let a: Vec<f32> = (0..m * k)
-            .map(|i| ((i % 23) as f32) * 0.03 - 0.3)
-            .collect();
+        let a: Vec<f32> = (0..m * k).map(|i| ((i % 23) as f32) * 0.03 - 0.3).collect();
 
         let blocks_per_row = k / Q6K_BLOCK_SIZE;
         let mut b_q = vec![0u8; n * blocks_per_row * Q6K_BLOCK_BYTES];
@@ -8871,7 +8962,11 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f32::max);
         let max_abs = out_ref.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
-        let rel_tol = if max_abs > 0.0 { max_diff / max_abs } else { max_diff };
+        let rel_tol = if max_abs > 0.0 {
+            max_diff / max_abs
+        } else {
+            max_diff
+        };
         eprintln!("  Q6K prefill: max_diff={max_diff:.6}, max_abs={max_abs:.6}, rel={rel_tol:.4}");
         assert!(rel_tol < 0.05, "Q6K prefill GEMM: rel_tol={rel_tol:.4}");
     }
@@ -9328,8 +9423,12 @@ mod tests {
         let mut out_ref = vec![0.0f32; m * n];
         let mut out_opt = vec![0.0f32; m * n];
 
-        ref_kernel.forward_b_transposed_q4k(&a, &b_q, &mut out_ref, m, n, k).unwrap();
-        opt_kernel.forward_b_transposed_q4k(&a, &b_q, &mut out_opt, m, n, k).unwrap();
+        ref_kernel
+            .forward_b_transposed_q4k(&a, &b_q, &mut out_ref, m, n, k)
+            .unwrap();
+        opt_kernel
+            .forward_b_transposed_q4k(&a, &b_q, &mut out_opt, m, n, k)
+            .unwrap();
 
         for i in 0..m * n {
             let diff = (out_ref[i] - out_opt[i]).abs();
@@ -9337,7 +9436,8 @@ mod tests {
             assert!(
                 diff <= tol,
                 "mismatch at [{i}]: ref={}, opt={}, diff={diff}",
-                out_ref[i], out_opt[i]
+                out_ref[i],
+                out_opt[i]
             );
         }
     }
@@ -9356,7 +9456,9 @@ mod tests {
 
         let opt_kernel = CpuMatMulQ4KOpt;
         let mut out = vec![0.0f32; m * n];
-        opt_kernel.forward_b_transposed_q4k(&a, &b_q, &mut out, m, n, k).unwrap();
+        opt_kernel
+            .forward_b_transposed_q4k(&a, &b_q, &mut out, m, n, k)
+            .unwrap();
 
         assert!(
             out.iter().all(|x| x.is_finite()),
@@ -10465,7 +10567,10 @@ mod gemm_sigsegv_repro {
             .unwrap();
 
         let all_finite = out.iter().all(|x| x.is_finite());
-        assert!(all_finite, "output contains non-finite values for m={m}, n={n}, k={k}");
+        assert!(
+            all_finite,
+            "output contains non-finite values for m={m}, n={n}, k={k}"
+        );
     }
 }
 

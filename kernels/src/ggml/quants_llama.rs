@@ -98,14 +98,11 @@ unsafe fn hsum_float_8(x: __m256) -> f32 {
 
 // get_scale_shuffle_q3k: 128 bytes, loaded as 32-byte chunks via index
 static K_SHUFFLE_Q3K: [u8; 128] = [
-     0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,
-     2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,
-     4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,
-     6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,
-     8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,
-    10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11,
-    12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13,
-    14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+    8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11,
+    10, 11, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 14, 15, 14, 15,
+    14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
 ];
 
 #[cfg(target_arch = "x86_64")]
@@ -116,22 +113,15 @@ unsafe fn get_scale_shuffle_q3k(i: usize) -> __m256i {
 
 // get_scale_shuffle_k4: 256 bytes, loaded as 32-byte chunks via index
 static K_SHUFFLE_K4: [u8; 256] = [
-     0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,
-     0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,  0,  1,
-     2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,
-     2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,  2,  3,
-     4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,
-     4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,  4,  5,
-     6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,
-     6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,  6,  7,
-     8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,
-     8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,  8,  9,
-    10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11,
-    10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11,
-    12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13,
-    12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13,
-    14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
-    14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,
+    6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+    8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,
+    10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11,
+    10, 11, 10, 11, 10, 11, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13,
+    12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 14, 15, 14, 15, 14, 15, 14, 15,
+    14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
 ];
 
 // 32-byte aligned 0x0F mask used as memory operand in the Q4K asm block,
@@ -148,14 +138,11 @@ unsafe fn get_scale_shuffle_k4(i: usize) -> __m256i {
 
 // get_scale_shuffle: 128 bytes, loaded as 16-byte chunks via index
 static K_SHUFFLE: [u8; 128] = [
-     0,  0,  0,  0,  0,  0,  0,  0,  1,  1,  1,  1,  1,  1,  1,  1,
-     2,  2,  2,  2,  2,  2,  2,  2,  3,  3,  3,  3,  3,  3,  3,  3,
-     4,  4,  4,  4,  4,  4,  4,  4,  5,  5,  5,  5,  5,  5,  5,  5,
-     6,  6,  6,  6,  6,  6,  6,  6,  7,  7,  7,  7,  7,  7,  7,  7,
-     8,  8,  8,  8,  8,  8,  8,  8,  9,  9,  9,  9,  9,  9,  9,  9,
-    10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11,
-    12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13,
-    14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+    8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11,
+    11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14,
+    14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
 ];
 
 #[cfg(target_arch = "x86_64")]
@@ -995,8 +982,13 @@ mod tests {
             bsums: [32i16; 16], // sum of 16 elements each = 16*1=16, but we set 32
         };
 
-        let result = unsafe { ggml_vec_dot_q4_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y)) };
-        assert!(result.is_finite(), "Q4K dot product must be finite, got {result}");
+        let result = unsafe {
+            ggml_vec_dot_q4_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y))
+        };
+        assert!(
+            result.is_finite(),
+            "Q4K dot product must be finite, got {result}"
+        );
     }
 
     #[test]
@@ -1016,8 +1008,13 @@ mod tests {
             bsums: [16i16; 16],
         };
 
-        let result = unsafe { ggml_vec_dot_q6_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y)) };
-        assert!(result.is_finite(), "Q6K dot product must be finite, got {result}");
+        let result = unsafe {
+            ggml_vec_dot_q6_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y))
+        };
+        assert!(
+            result.is_finite(),
+            "Q6K dot product must be finite, got {result}"
+        );
     }
 
     #[test]
@@ -1025,9 +1022,17 @@ mod tests {
         if !is_x86_avx2() {
             return;
         }
-        let x = BlockQ4_0 { d: 0u16, qs: [0x88u8; 16] };
-        let y = BlockQ8_0 { d: 0u16, qs: [0i8; 32] };
-        let result = unsafe { ggml_vec_dot_q4_0_q8_0(32, std::slice::from_ref(&x), std::slice::from_ref(&y)) };
+        let x = BlockQ4_0 {
+            d: 0u16,
+            qs: [0x88u8; 16],
+        };
+        let y = BlockQ8_0 {
+            d: 0u16,
+            qs: [0i8; 32],
+        };
+        let result = unsafe {
+            ggml_vec_dot_q4_0_q8_0(32, std::slice::from_ref(&x), std::slice::from_ref(&y))
+        };
         assert_eq!(result, 0.0f32);
     }
 
@@ -1040,12 +1045,23 @@ mod tests {
         // d is the scale factor. Result = sum(x.qs[i] * y.qs[i]) * d_x * d_y
         // With qs = [1; 32], d = f16(1.0): result = 32 * 1.0 * 1.0 = 32
         let one_f16 = half::f16::from_f32(1.0).to_bits();
-        let x = BlockQ8_0 { d: one_f16, qs: [1i8; 32] };
-        let y = BlockQ8_0 { d: one_f16, qs: [1i8; 32] };
-        let result = unsafe { ggml_vec_dot_q8_0_q8_0(32, std::slice::from_ref(&x), std::slice::from_ref(&y)) };
+        let x = BlockQ8_0 {
+            d: one_f16,
+            qs: [1i8; 32],
+        };
+        let y = BlockQ8_0 {
+            d: one_f16,
+            qs: [1i8; 32],
+        };
+        let result = unsafe {
+            ggml_vec_dot_q8_0_q8_0(32, std::slice::from_ref(&x), std::slice::from_ref(&y))
+        };
         let expected = 32.0f32;
         let rel_err = (result - expected).abs() / expected.abs();
-        assert!(rel_err < 1e-4, "expected {expected}, got {result}, rel_err={rel_err}");
+        assert!(
+            rel_err < 1e-4,
+            "expected {expected}, got {result}, rel_err={rel_err}"
+        );
     }
 
     #[test]
@@ -1064,8 +1080,13 @@ mod tests {
             qs: [1i8; 256],
             bsums: [16i16; 16],
         };
-        let result = unsafe { ggml_vec_dot_q2_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y)) };
-        assert!(result.is_finite(), "Q2K result must be finite, got {result}");
+        let result = unsafe {
+            ggml_vec_dot_q2_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y))
+        };
+        assert!(
+            result.is_finite(),
+            "Q2K result must be finite, got {result}"
+        );
     }
 
     #[test]
@@ -1084,8 +1105,13 @@ mod tests {
             qs: [1i8; 256],
             bsums: [16i16; 16],
         };
-        let result = unsafe { ggml_vec_dot_q3_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y)) };
-        assert!(result.is_finite(), "Q3K result must be finite, got {result}");
+        let result = unsafe {
+            ggml_vec_dot_q3_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y))
+        };
+        assert!(
+            result.is_finite(),
+            "Q3K result must be finite, got {result}"
+        );
     }
 
     #[test]
@@ -1105,8 +1131,13 @@ mod tests {
             qs: [1i8; 256],
             bsums: [16i16; 16],
         };
-        let result = unsafe { ggml_vec_dot_q5_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y)) };
-        assert!(result.is_finite(), "Q5K result must be finite, got {result}");
+        let result = unsafe {
+            ggml_vec_dot_q5_k_q8_k(256, std::slice::from_ref(&x), std::slice::from_ref(&y))
+        };
+        assert!(
+            result.is_finite(),
+            "Q5K result must be finite, got {result}"
+        );
     }
 }
 
@@ -1123,33 +1154,32 @@ mod tests {
 pub use super::quants_llama_generic::{
     ggml_vec_dot_q1_0_q8_0_generic as ggml_vec_dot_q1_0_q8_0,
     ggml_vec_dot_q2_0_q8_0_generic as ggml_vec_dot_q2_0_q8_0,
-    ggml_vec_dot_q4_0_q8_0_generic as ggml_vec_dot_q4_0_q8_0,
-    ggml_vec_dot_q4_1_q8_1_generic as ggml_vec_dot_q4_1_q8_1,
-    ggml_vec_dot_q5_0_q8_0_generic as ggml_vec_dot_q5_0_q8_0,
-    ggml_vec_dot_q5_1_q8_1_generic as ggml_vec_dot_q5_1_q8_1,
-    ggml_vec_dot_q8_0_q8_0_generic as ggml_vec_dot_q8_0_q8_0,
     ggml_vec_dot_q2_k_q8_k_generic as ggml_vec_dot_q2_k_q8_k,
     ggml_vec_dot_q3_k_q8_k_generic as ggml_vec_dot_q3_k_q8_k,
+    ggml_vec_dot_q4_0_q8_0_generic as ggml_vec_dot_q4_0_q8_0,
+    ggml_vec_dot_q4_1_q8_1_generic as ggml_vec_dot_q4_1_q8_1,
     ggml_vec_dot_q4_k_q8_k_generic as ggml_vec_dot_q4_k_q8_k,
+    ggml_vec_dot_q5_0_q8_0_generic as ggml_vec_dot_q5_0_q8_0,
+    ggml_vec_dot_q5_1_q8_1_generic as ggml_vec_dot_q5_1_q8_1,
     ggml_vec_dot_q5_k_q8_k_generic as ggml_vec_dot_q5_k_q8_k,
     ggml_vec_dot_q6_k_q8_k_generic as ggml_vec_dot_q6_k_q8_k,
+    ggml_vec_dot_q8_0_q8_0_generic as ggml_vec_dot_q8_0_q8_0,
 };
 // aarch64: kernels with a NEON port (runtime dotprod detection, generic
 // fallback inside quants_llama_neon.rs)
 #[cfg(target_arch = "aarch64")]
 pub use super::quants_llama_neon::{
-    ggml_vec_dot_q4_0_q8_0, ggml_vec_dot_q4_k_q8_k, ggml_vec_dot_q6_k_q8_k,
-    ggml_vec_dot_q8_0_q8_0,
+    ggml_vec_dot_q4_0_q8_0, ggml_vec_dot_q4_k_q8_k, ggml_vec_dot_q6_k_q8_k, ggml_vec_dot_q8_0_q8_0,
 };
 // aarch64: everything not yet ported still aliases the generic scalar impl
 #[cfg(target_arch = "aarch64")]
 pub use super::quants_llama_generic::{
     ggml_vec_dot_q1_0_q8_0_generic as ggml_vec_dot_q1_0_q8_0,
     ggml_vec_dot_q2_0_q8_0_generic as ggml_vec_dot_q2_0_q8_0,
+    ggml_vec_dot_q2_k_q8_k_generic as ggml_vec_dot_q2_k_q8_k,
+    ggml_vec_dot_q3_k_q8_k_generic as ggml_vec_dot_q3_k_q8_k,
     ggml_vec_dot_q4_1_q8_1_generic as ggml_vec_dot_q4_1_q8_1,
     ggml_vec_dot_q5_0_q8_0_generic as ggml_vec_dot_q5_0_q8_0,
     ggml_vec_dot_q5_1_q8_1_generic as ggml_vec_dot_q5_1_q8_1,
-    ggml_vec_dot_q2_k_q8_k_generic as ggml_vec_dot_q2_k_q8_k,
-    ggml_vec_dot_q3_k_q8_k_generic as ggml_vec_dot_q3_k_q8_k,
     ggml_vec_dot_q5_k_q8_k_generic as ggml_vec_dot_q5_k_q8_k,
 };

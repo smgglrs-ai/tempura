@@ -7,8 +7,10 @@
 
 use super::blocks::*;
 use super::helpers::{f16_to_f32, ue4m3_to_f32};
+use super::quantize::{
+    quantize_row_q8_0 as quantize_row_q8_0_ref, quantize_row_q8_1 as quantize_row_q8_1_ref,
+};
 use super::quants_llama_generic::*;
-use super::quantize::{quantize_row_q8_0 as quantize_row_q8_0_ref, quantize_row_q8_1 as quantize_row_q8_1_ref};
 
 const QK8_0: usize = 32;
 const QK8_1: usize = 32;

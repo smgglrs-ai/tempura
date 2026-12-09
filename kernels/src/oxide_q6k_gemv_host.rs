@@ -28,10 +28,9 @@
 /// param_6: .u32       -- n (u32)
 /// param_7: .u32       -- k_blocks (u32)
 /// ```
-
 use crate::{KernelError, Result};
-use cuda_core::{launch_kernel, Stream};
 use cuda_core::sys::{CUfunction, CUmodule};
+use cuda_core::{launch_kernel, Stream};
 use cutile::{api, prelude::DeviceOp, tensor::Tensor};
 use std::cell::RefCell;
 use std::ffi::{c_void, CString};
@@ -61,11 +60,11 @@ const BLOCK_DIM_KPAR: u32 = WARPS_PER_BLOCK_KPAR * 32; // 256
 const SMEM_KPAR: u32 = WARPS_PER_BLOCK_KPAR * 4; // 32 bytes
 /// Launches the oxide-compiled Q6_K GEMV kernel for M=1 or M=2 decode.
 pub struct OxideQ6kGemv {
-    cu_module:              CUmodule,
-    cu_function:            CUfunction,
-    cu_function_kpar:       Option<CUfunction>,
+    cu_module: CUmodule,
+    cu_function: CUfunction,
+    cu_function_kpar: Option<CUfunction>,
     /// sm_120 hand-written PTX module (separate from oxide module).
-    cu_sm120_module:        Option<CUmodule>,
+    cu_sm120_module: Option<CUmodule>,
     /// q6k_gemv_sm120_kpar8: cp.async triple-buffer + register-exchange
     /// variant (sm_120+). Default since 2026-10-29.
     cu_function_sm120_mbar: Option<CUfunction>,
@@ -73,7 +72,7 @@ pub struct OxideQ6kGemv {
     /// second entry) -- no cp.async/smem/barriers in the loop, 2x MLP, L2
     /// prefetch. Preferred over kpar8 for ANY k_blocks since 2026-10-29
     /// (TEMPURA_NO_Q6K_DB=1 bisects back to the cp.async variant).
-    cu_function_sm120_db:   Option<CUfunction>,
+    cu_function_sm120_db: Option<CUfunction>,
     /// q6k_gemv_kpar8_db_verified (oxide module, Lean-verified twin of the
     /// db GEMV -- barrier-ordered cross-warp handoff). The PRODUCTION
     /// decode route since 2026-12-03 (bit-identical to the PTX db kernel
@@ -96,7 +95,7 @@ pub struct OxideQ6kGemv {
     /// the PTX moe since 2026-12-03; TEMPURA_NO_VERIFIED_Q6K=1 bisects.
     cu_function_moe_verified: Option<CUfunction>,
     /// sm_120 batch module: q6k_gemv_sm120_batch (M rows, shared weight reads).
-    cu_sm120_batch_module:  Option<CUmodule>,
+    cu_sm120_batch_module: Option<CUmodule>,
     /// q6k_gemv_sm120_batch: true-batch kernel, one block per output neuron. (sm_120+).
     cu_function_sm120_batch: Option<CUfunction>,
     /// sm_120 db-batch module: q6k_gemv_sm120_kpar8_db_batch (the kpar8_db
@@ -127,7 +126,7 @@ pub struct OxideQ6kGemv {
     /// Pre-allocated kpar output scratch -- avoids allocation during CUDA graph capture.
     /// Set via `pre_allocate_kpar_output_scratch(max_n)` before first graph capture.
     kpar_out_scratch: RefCell<Option<Arc<Tensor<f32>>>>,
-    stream:                 Arc<Stream>,
+    stream: Arc<Stream>,
 }
 
 unsafe impl Send for OxideQ6kGemv {}
@@ -176,17 +175,54 @@ impl OxideQ6kGemv {
 
         // -- Try oxide-compiled PTX (feature-gated) -----------------------------
         #[cfg(not(feature = "oxide-gemv"))]
-        let (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar, cu_function_db_batch_verified, cu_function_moe_verified): (
-            CUmodule, CUfunction, Option<CUfunction>, Option<CUfunction>, Option<CUfunction>,
-            Option<CUfunction>, Option<CUfunction>,
-        ) = (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None, None, None);
+        let (
+            cu_module,
+            cu_function,
+            cu_function_kpar,
+            cu_function_db_verified,
+            cu_function_db_mbar,
+            cu_function_db_batch_verified,
+            cu_function_moe_verified,
+        ): (
+            CUmodule,
+            CUfunction,
+            Option<CUfunction>,
+            Option<CUfunction>,
+            Option<CUfunction>,
+            Option<CUfunction>,
+            Option<CUfunction>,
+        ) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
 
         #[cfg(feature = "oxide-gemv")]
-        let (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar, cu_function_db_batch_verified, cu_function_moe_verified) = {
+        let (
+            cu_module,
+            cu_function,
+            cu_function_kpar,
+            cu_function_db_verified,
+            cu_function_db_mbar,
+            cu_function_db_batch_verified,
+            cu_function_moe_verified,
+        ) = {
             let oxide_ok = !OXIDE_Q6K_PTX.is_empty();
             if !oxide_ok {
                 eprintln!("oxide-gemv-q6k: embedded PTX is empty; oxide variants unavailable");
-                (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None, None, None)
+                (
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             } else {
                 let ptx_str = match std::str::from_utf8(OXIDE_Q6K_PTX) {
                     Ok(s) => s,
@@ -216,7 +252,15 @@ impl OxideQ6kGemv {
                     }
                 };
                 if cu_module.is_null() {
-                    (std::ptr::null_mut(), std::ptr::null_mut(), None, None, None, None, None)
+                    (
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
                 } else {
                     let entry = match CString::new(KERNEL_ENTRY) {
                         Ok(c) => c,
@@ -305,7 +349,15 @@ impl OxideQ6kGemv {
                             "oxide-gemv-q6k: loaded Lean-verified kpar8_moe twin (entry={ENTRY_MOE_VERIFIED})"
                         );
                     }
-                    (cu_module, cu_function, cu_function_kpar, cu_function_db_verified, cu_function_db_mbar, cu_function_db_batch_verified, cu_function_moe_verified)
+                    (
+                        cu_module,
+                        cu_function,
+                        cu_function_kpar,
+                        cu_function_db_verified,
+                        cu_function_db_mbar,
+                        cu_function_db_batch_verified,
+                        cu_function_moe_verified,
+                    )
                 }
             }
         };
@@ -331,16 +383,16 @@ impl OxideQ6kGemv {
 
         let sm120_cc = {
             let caps = crate::gpu_capabilities::GpuCapabilities::query(
-                stream.context().device().cu_device()
+                stream.context().device().cu_device(),
             );
             caps.cc()
         };
         let sm120_cc_ok = sm120_cc >= crate::q6k_gemv_v4_ptx::MIN_CC;
 
-        let (cu_sm120_module, cu_function_sm120_mbar, cu_function_sm120_db_raw) =
-            if !sm120_disabled && sm120_cc_ok {
-            let ptx_cstr = CString::new(crate::q6k_gemv_v4_ptx::PTX)
-                .unwrap_or_default();
+        let (cu_sm120_module, cu_function_sm120_mbar, cu_function_sm120_db_raw) = if !sm120_disabled
+            && sm120_cc_ok
+        {
+            let ptx_cstr = CString::new(crate::q6k_gemv_v4_ptx::PTX).unwrap_or_default();
             let mut sm120_mod = std::mem::MaybeUninit::uninit();
             let rc = unsafe {
                 cuda_core::sys::cuModuleLoadData(
@@ -350,8 +402,7 @@ impl OxideQ6kGemv {
             };
             if rc == CUDA_SUCCESS {
                 let sm120_mod = unsafe { sm120_mod.assume_init() };
-                let entry_cstr = CString::new(crate::q6k_gemv_v4_ptx::ENTRY)
-                    .unwrap_or_default();
+                let entry_cstr = CString::new(crate::q6k_gemv_v4_ptx::ENTRY).unwrap_or_default();
                 let mut fn_out = std::mem::MaybeUninit::uninit();
                 let rc2 = unsafe {
                     cuda_core::sys::cuModuleGetFunction(
@@ -371,8 +422,8 @@ impl OxideQ6kGemv {
                     // direct-load variant. Best-effort -- select_kpar_fn
                     // falls back to the cp.async variant when absent.
                     let db_fn = {
-                        let db_cstr = CString::new(crate::q6k_gemv_v4_ptx::ENTRY_DB)
-                            .unwrap_or_default();
+                        let db_cstr =
+                            CString::new(crate::q6k_gemv_v4_ptx::ENTRY_DB).unwrap_or_default();
                         let mut db_out = std::mem::MaybeUninit::uninit();
                         let rc3 = unsafe {
                             cuda_core::sys::cuModuleGetFunction(
@@ -423,132 +474,129 @@ impl OxideQ6kGemv {
         // Loads independently of the kpar8 GEMV above: the batch kernel is a
         // different code path (two-phase, verified by bench-batch replay) and
         // must stay available even when the kpar8 GEMV is disabled.
-        let (cu_sm120_batch_module, cu_function_sm120_batch) =
-            if !sm120_force_off && sm120_cc_ok {
-                let ptx_cstr = CString::new(crate::q6k_batch_sm120_ptx::PTX)
-                    .unwrap_or_default();
-                let mut batch_mod = std::mem::MaybeUninit::uninit();
-                let rc = unsafe {
-                    cuda_core::sys::cuModuleLoadData(
-                        batch_mod.as_mut_ptr(),
-                        ptx_cstr.as_ptr() as *const _,
+        let (cu_sm120_batch_module, cu_function_sm120_batch) = if !sm120_force_off && sm120_cc_ok {
+            let ptx_cstr = CString::new(crate::q6k_batch_sm120_ptx::PTX).unwrap_or_default();
+            let mut batch_mod = std::mem::MaybeUninit::uninit();
+            let rc = unsafe {
+                cuda_core::sys::cuModuleLoadData(
+                    batch_mod.as_mut_ptr(),
+                    ptx_cstr.as_ptr() as *const _,
+                )
+            };
+            if rc == CUDA_SUCCESS {
+                let batch_mod = unsafe { batch_mod.assume_init() };
+                let entry_cstr =
+                    CString::new(crate::q6k_batch_sm120_ptx::ENTRY).unwrap_or_default();
+                let mut fn_out = std::mem::MaybeUninit::uninit();
+                let rc2 = unsafe {
+                    cuda_core::sys::cuModuleGetFunction(
+                        fn_out.as_mut_ptr(),
+                        batch_mod,
+                        entry_cstr.as_ptr(),
                     )
                 };
-                if rc == CUDA_SUCCESS {
-                    let batch_mod = unsafe { batch_mod.assume_init() };
-                    let entry_cstr = CString::new(crate::q6k_batch_sm120_ptx::ENTRY)
-                        .unwrap_or_default();
-                    let mut fn_out = std::mem::MaybeUninit::uninit();
-                    let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(
-                            fn_out.as_mut_ptr(),
-                            batch_mod,
-                            entry_cstr.as_ptr(),
-                        )
-                    };
-                    if rc2 == CUDA_SUCCESS {
-                        let batch_fn = unsafe { fn_out.assume_init() };
-                        // Raise the dynamic-smem opt-in ceiling for the batch
-                        // kernel (weights + reduction area live in dynamic smem).
-                        // Best-effort: on failure the kernel still works for
-                        // shapes under the default 48 KiB limit.
-                        let rc_attr = unsafe {
-                            cuda_core::sys::cuFuncSetAttribute(
+                if rc2 == CUDA_SUCCESS {
+                    let batch_fn = unsafe { fn_out.assume_init() };
+                    // Raise the dynamic-smem opt-in ceiling for the batch
+                    // kernel (weights + reduction area live in dynamic smem).
+                    // Best-effort: on failure the kernel still works for
+                    // shapes under the default 48 KiB limit.
+                    let rc_attr = unsafe {
+                        cuda_core::sys::cuFuncSetAttribute(
                                 batch_fn,
                                 cuda_core::sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                 Self::MAX_BATCH_DYNAMIC_SMEM as i32,
                             )
-                        };
-                        if rc_attr != CUDA_SUCCESS {
-                            eprintln!(
-                                "oxide-gemv-q6k: cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES) \
+                    };
+                    if rc_attr != CUDA_SUCCESS {
+                        eprintln!(
+                            "oxide-gemv-q6k: cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES) \
                                  failed (rc={rc_attr}); batch kernel limited to 48 KiB smem"
-                            );
-                        }
-                        eprintln!(
-                            "oxide-gemv-q6k: loaded sm120_batch variant (entry={})",
-                            crate::q6k_batch_sm120_ptx::ENTRY,
                         );
-                        (Some(batch_mod), Some(batch_fn))
-                    } else {
-                        eprintln!(
-                            "oxide-gemv-q6k: cuModuleGetFunction(sm120_batch) \
-                             failed (rc={rc2}); batch variant unavailable"
-                        );
-                        let _ = unsafe { cuda_core::sys::cuModuleUnload(batch_mod) };
-                        (None, None)
                     }
+                    eprintln!(
+                        "oxide-gemv-q6k: loaded sm120_batch variant (entry={})",
+                        crate::q6k_batch_sm120_ptx::ENTRY,
+                    );
+                    (Some(batch_mod), Some(batch_fn))
                 } else {
                     eprintln!(
-                        "oxide-gemv-q6k: cuModuleLoadData(sm120_batch PTX) \
-                         failed (rc={rc}); batch variant unavailable"
+                        "oxide-gemv-q6k: cuModuleGetFunction(sm120_batch) \
+                             failed (rc={rc2}); batch variant unavailable"
                     );
+                    let _ = unsafe { cuda_core::sys::cuModuleUnload(batch_mod) };
                     (None, None)
                 }
             } else {
+                eprintln!(
+                    "oxide-gemv-q6k: cuModuleLoadData(sm120_batch PTX) \
+                         failed (rc={rc}); batch variant unavailable"
+                );
                 (None, None)
-            };
+            }
+        } else {
+            (None, None)
+        };
 
         // -- Try sm_120 db-batch PTX (q6k_gemv_sm120_kpar8_db_batch) ----------
         // The kpar8_db warp structure with an m-loop: bit-identical per row
         // to the per-row db GEMV (the no-graph serving batch path; see
         // bench-probe-q6k-batch). Loads independently of the kernels above.
-        let (cu_sm120_db_batch_module, cu_function_sm120_db_batch) =
-            if !sm120_force_off && sm120_cc_ok {
-                let ptx_cstr = CString::new(crate::q6k_gemv_v4_ptx::PTX_DB_BATCH)
-                    .unwrap_or_default();
-                let mut db_batch_mod = std::mem::MaybeUninit::uninit();
-                let rc = unsafe {
-                    cuda_core::sys::cuModuleLoadData(
-                        db_batch_mod.as_mut_ptr(),
-                        ptx_cstr.as_ptr() as *const _,
+        let (cu_sm120_db_batch_module, cu_function_sm120_db_batch) = if !sm120_force_off
+            && sm120_cc_ok
+        {
+            let ptx_cstr = CString::new(crate::q6k_gemv_v4_ptx::PTX_DB_BATCH).unwrap_or_default();
+            let mut db_batch_mod = std::mem::MaybeUninit::uninit();
+            let rc = unsafe {
+                cuda_core::sys::cuModuleLoadData(
+                    db_batch_mod.as_mut_ptr(),
+                    ptx_cstr.as_ptr() as *const _,
+                )
+            };
+            if rc == CUDA_SUCCESS {
+                let db_batch_mod = unsafe { db_batch_mod.assume_init() };
+                let entry_cstr =
+                    CString::new(crate::q6k_gemv_v4_ptx::ENTRY_DB_BATCH).unwrap_or_default();
+                let mut fn_out = std::mem::MaybeUninit::uninit();
+                let rc2 = unsafe {
+                    cuda_core::sys::cuModuleGetFunction(
+                        fn_out.as_mut_ptr(),
+                        db_batch_mod,
+                        entry_cstr.as_ptr(),
                     )
                 };
-                if rc == CUDA_SUCCESS {
-                    let db_batch_mod = unsafe { db_batch_mod.assume_init() };
-                    let entry_cstr = CString::new(crate::q6k_gemv_v4_ptx::ENTRY_DB_BATCH)
-                        .unwrap_or_default();
-                    let mut fn_out = std::mem::MaybeUninit::uninit();
-                    let rc2 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(
-                            fn_out.as_mut_ptr(),
-                            db_batch_mod,
-                            entry_cstr.as_ptr(),
-                        )
-                    };
-                    if rc2 == CUDA_SUCCESS {
-                        let db_batch_fn = unsafe { fn_out.assume_init() };
-                        eprintln!(
-                            "oxide-gemv-q6k: loaded sm120_db_batch variant (entry={})",
-                            crate::q6k_gemv_v4_ptx::ENTRY_DB_BATCH,
-                        );
-                        (Some(db_batch_mod), Some(db_batch_fn))
-                    } else {
-                        eprintln!(
-                            "oxide-gemv-q6k: cuModuleGetFunction(sm120_db_batch) \
-                             failed (rc={rc2}); db_batch variant unavailable"
-                        );
-                        let _ = unsafe { cuda_core::sys::cuModuleUnload(db_batch_mod) };
-                        (None, None)
-                    }
+                if rc2 == CUDA_SUCCESS {
+                    let db_batch_fn = unsafe { fn_out.assume_init() };
+                    eprintln!(
+                        "oxide-gemv-q6k: loaded sm120_db_batch variant (entry={})",
+                        crate::q6k_gemv_v4_ptx::ENTRY_DB_BATCH,
+                    );
+                    (Some(db_batch_mod), Some(db_batch_fn))
                 } else {
                     eprintln!(
-                        "oxide-gemv-q6k: cuModuleLoadData(sm120_db_batch PTX) \
-                         failed (rc={rc}); db_batch variant unavailable"
+                        "oxide-gemv-q6k: cuModuleGetFunction(sm120_db_batch) \
+                             failed (rc={rc2}); db_batch variant unavailable"
                     );
+                    let _ = unsafe { cuda_core::sys::cuModuleUnload(db_batch_mod) };
                     (None, None)
                 }
             } else {
+                eprintln!(
+                    "oxide-gemv-q6k: cuModuleLoadData(sm120_db_batch PTX) \
+                         failed (rc={rc}); db_batch variant unavailable"
+                );
                 (None, None)
-            };
+            }
+        } else {
+            (None, None)
+        };
 
         // -- Try sm_120 LARGE-m MMA batch PTX (q6k_mma128_batch_sm120) --------
         // INT8 tensor cores, m <= 128 rows per launch, weights once, Q8_1
         // activations (llama.cpp Q6_K x Q8_K class -- NOT the f32-activation
         // class of the kernels above; used only by the exact-prefill route).
         let (cu_mma128_module, cu_mma128_batch) = if !sm120_force_off && sm120_cc_ok {
-            let ptx_cstr =
-                CString::new(crate::q6k_mma128_batch_sm120_ptx::PTX).unwrap_or_default();
+            let ptx_cstr = CString::new(crate::q6k_mma128_batch_sm120_ptx::PTX).unwrap_or_default();
             let mut m = std::mem::MaybeUninit::uninit();
             let rc = unsafe {
                 cuda_core::sys::cuModuleLoadData(m.as_mut_ptr(), ptx_cstr.as_ptr() as *const _)
@@ -575,9 +623,7 @@ impl OxideQ6kGemv {
                     (None, None)
                 }
             } else {
-                eprintln!(
-                    "oxide-gemv-q6k: cuModuleLoadData(mma128_batch PTX) failed (rc={rc})"
-                );
+                eprintln!("oxide-gemv-q6k: cuModuleLoadData(mma128_batch PTX) failed (rc={rc})");
                 (None, None)
             }
         } else {
@@ -599,8 +645,8 @@ impl OxideQ6kGemv {
             };
             if rc == CUDA_SUCCESS {
                 let moe_mod = unsafe { moe_mod.assume_init() };
-                let entry_cstr = CString::new(crate::q6k_gemv_v4_ptx::ENTRY_MOE)
-                    .unwrap_or_default();
+                let entry_cstr =
+                    CString::new(crate::q6k_gemv_v4_ptx::ENTRY_MOE).unwrap_or_default();
                 let mut fn_out = std::mem::MaybeUninit::uninit();
                 let rc2 = unsafe {
                     cuda_core::sys::cuModuleGetFunction(
@@ -641,107 +687,110 @@ impl OxideQ6kGemv {
         // gated by the mmq probe arm (CPU mirror + class band) + MMLU/ppl.
         let (cu_mmq_module, cu_mmq_batch, cu_mmq_reduce, cu_mmq_j64, cu_mmq_j128) =
             if !sm120_force_off && sm120_cc_ok {
-            let ptx_cstr =
-                CString::new(crate::q6k_mmq_batch_sm120_ptx::ptx()).unwrap_or_default();
-            let mut m = std::mem::MaybeUninit::uninit();
-            let rc = unsafe {
-                cuda_core::sys::cuModuleLoadData(m.as_mut_ptr(), ptx_cstr.as_ptr() as *const _)
-            };
-            if rc == CUDA_SUCCESS {
-                let m = unsafe { m.assume_init() };
-                let entry = CString::new(crate::q6k_mmq_batch_sm120_ptx::ENTRY).unwrap_or_default();
-                let mut f = std::mem::MaybeUninit::uninit();
-                let rc2 = unsafe {
-                    cuda_core::sys::cuModuleGetFunction(f.as_mut_ptr(), m, entry.as_ptr())
+                let ptx_cstr =
+                    CString::new(crate::q6k_mmq_batch_sm120_ptx::ptx()).unwrap_or_default();
+                let mut m = std::mem::MaybeUninit::uninit();
+                let rc = unsafe {
+                    cuda_core::sys::cuModuleLoadData(m.as_mut_ptr(), ptx_cstr.as_ptr() as *const _)
                 };
-                if rc2 == CUDA_SUCCESS {
-                    let mmq_fn = unsafe { f.assume_init() };
-                    // 37888 B dynamic smem is under the 48 KiB static limit,
-                    // but the opt-in matches the q4k mmq pattern (best-effort;
-                    // on failure the launch errors and callers fall back).
-                    let rc_attr = unsafe {
-                        cuda_core::sys::cuFuncSetAttribute(
+                if rc == CUDA_SUCCESS {
+                    let m = unsafe { m.assume_init() };
+                    let entry =
+                        CString::new(crate::q6k_mmq_batch_sm120_ptx::ENTRY).unwrap_or_default();
+                    let mut f = std::mem::MaybeUninit::uninit();
+                    let rc2 = unsafe {
+                        cuda_core::sys::cuModuleGetFunction(f.as_mut_ptr(), m, entry.as_ptr())
+                    };
+                    if rc2 == CUDA_SUCCESS {
+                        let mmq_fn = unsafe { f.assume_init() };
+                        // 37888 B dynamic smem is under the 48 KiB static limit,
+                        // but the opt-in matches the q4k mmq pattern (best-effort;
+                        // on failure the launch errors and callers fall back).
+                        let rc_attr = unsafe {
+                            cuda_core::sys::cuFuncSetAttribute(
                             mmq_fn,
                             cuda_core::sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                             crate::q6k_mmq_batch_sm120_ptx::DYNAMIC_SMEM as i32,
                         )
-                    };
-                    if rc_attr != CUDA_SUCCESS {
-                        eprintln!(
+                        };
+                        if rc_attr != CUDA_SUCCESS {
+                            eprintln!(
                             "oxide-gemv-q6k: cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES) \
                              failed for mmq_batch (rc={rc_attr})"
                         );
-                    }
-                    eprintln!(
+                        }
+                        eprintln!(
                         "oxide-gemv-q6k: loaded sm_120 MMQ batch PTX ({} bytes) -- INT8 tensor cores, 128 neurons x 32 tokens/block, cp.async staging, f16 scales",
                         ptx_cstr.as_bytes().len(),
                     );
-                    // Fixed-order split-reduce entry (same module; optional --
-                    // has_mmq_split_batch gates the split path on it).
-                    let reduce_entry =
-                        CString::new(crate::q6k_mmq_batch_sm120_ptx::ENTRY_REDUCE)
-                            .unwrap_or_default();
-                    let mut rf = std::mem::MaybeUninit::uninit();
-                    let rc3 = unsafe {
-                        cuda_core::sys::cuModuleGetFunction(rf.as_mut_ptr(), m, reduce_entry.as_ptr())
-                    };
-                    let cu_mmq_reduce = if rc3 == CUDA_SUCCESS {
-                        Some(unsafe { rf.assume_init() })
-                    } else {
-                        eprintln!(
+                        // Fixed-order split-reduce entry (same module; optional --
+                        // has_mmq_split_batch gates the split path on it).
+                        let reduce_entry =
+                            CString::new(crate::q6k_mmq_batch_sm120_ptx::ENTRY_REDUCE)
+                                .unwrap_or_default();
+                        let mut rf = std::mem::MaybeUninit::uninit();
+                        let rc3 = unsafe {
+                            cuda_core::sys::cuModuleGetFunction(
+                                rf.as_mut_ptr(),
+                                m,
+                                reduce_entry.as_ptr(),
+                            )
+                        };
+                        let cu_mmq_reduce = if rc3 == CUDA_SUCCESS {
+                            Some(unsafe { rf.assume_init() })
+                        } else {
+                            eprintln!(
                             "oxide-gemv-q6k: cuModuleGetFunction(mmq_split_reduce) failed (rc={rc3})"
                         );
-                        None
-                    };
-                    // J=64 / J=128 wide-token variants (same module,
-                    // 2026-11-22): missing entries just disable them.
-                    let get_j = |entry: &str, smem: usize| -> Option<CUfunction> {
-                        let c = CString::new(entry).unwrap_or_default();
-                        let mut jf = std::mem::MaybeUninit::uninit();
-                        let rc = unsafe {
-                            cuda_core::sys::cuModuleGetFunction(jf.as_mut_ptr(), m, c.as_ptr())
+                            None
                         };
-                        if rc != CUDA_SUCCESS {
-                            return None;
-                        }
-                        let jf = unsafe { jf.assume_init() };
-                        let rc_attr = unsafe {
-                            cuda_core::sys::cuFuncSetAttribute(
+                        // J=64 / J=128 wide-token variants (same module,
+                        // 2026-11-22): missing entries just disable them.
+                        let get_j = |entry: &str, smem: usize| -> Option<CUfunction> {
+                            let c = CString::new(entry).unwrap_or_default();
+                            let mut jf = std::mem::MaybeUninit::uninit();
+                            let rc = unsafe {
+                                cuda_core::sys::cuModuleGetFunction(jf.as_mut_ptr(), m, c.as_ptr())
+                            };
+                            if rc != CUDA_SUCCESS {
+                                return None;
+                            }
+                            let jf = unsafe { jf.assume_init() };
+                            let rc_attr = unsafe {
+                                cuda_core::sys::cuFuncSetAttribute(
                                 jf,
                                 cuda_core::sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                 smem as i32,
                             )
+                            };
+                            if rc_attr != CUDA_SUCCESS {
+                                return None;
+                            }
+                            Some(jf)
                         };
-                        if rc_attr != CUDA_SUCCESS {
-                            return None;
-                        }
-                        Some(jf)
-                    };
-                    let j64 = get_j(
-                        crate::q6k_mmq_batch_sm120_ptx::ENTRY_J64,
-                        crate::q6k_mmq_batch_sm120_ptx::dynamic_smem(64),
-                    );
-                    let j128 = get_j(
-                        crate::q6k_mmq_batch_sm120_ptx::ENTRY_J128,
-                        crate::q6k_mmq_batch_sm120_ptx::dynamic_smem(128),
-                    );
-                    (Some(m), Some(mmq_fn), cu_mmq_reduce, j64, j128)
+                        let j64 = get_j(
+                            crate::q6k_mmq_batch_sm120_ptx::ENTRY_J64,
+                            crate::q6k_mmq_batch_sm120_ptx::dynamic_smem(64),
+                        );
+                        let j128 = get_j(
+                            crate::q6k_mmq_batch_sm120_ptx::ENTRY_J128,
+                            crate::q6k_mmq_batch_sm120_ptx::dynamic_smem(128),
+                        );
+                        (Some(m), Some(mmq_fn), cu_mmq_reduce, j64, j128)
+                    } else {
+                        let _ = unsafe { cuda_core::sys::cuModuleUnload(m) };
+                        eprintln!(
+                            "oxide-gemv-q6k: cuModuleGetFunction(mmq_batch) failed (rc={rc2})"
+                        );
+                        (None, None, None, None, None)
+                    }
                 } else {
-                    let _ = unsafe { cuda_core::sys::cuModuleUnload(m) };
-                    eprintln!(
-                        "oxide-gemv-q6k: cuModuleGetFunction(mmq_batch) failed (rc={rc2})"
-                    );
+                    eprintln!("oxide-gemv-q6k: cuModuleLoadData(mmq_batch PTX) failed (rc={rc})");
                     (None, None, None, None, None)
                 }
             } else {
-                eprintln!(
-                    "oxide-gemv-q6k: cuModuleLoadData(mmq_batch PTX) failed (rc={rc})"
-                );
                 (None, None, None, None, None)
-            }
-        } else {
-            (None, None, None, None, None)
-        };
+            };
 
         // Return Some only when at least one kernel is available.
         let any_loaded = !cu_function.is_null()
@@ -981,8 +1030,8 @@ impl OxideQ6kGemv {
                 launch_kernel(
                     moe_fn,
                     (n_slots as u32, n_u32, 1),
-                    (256, 1, 1),  // 8 warps (kpar8_db structure)
-                    0,            // static smem only (PARTS)
+                    (256, 1, 1), // 8 warps (kpar8_db structure)
+                    0,           // static smem only (PARTS)
                     cu_stream,
                     &mut params,
                 )
@@ -1012,8 +1061,8 @@ impl OxideQ6kGemv {
             launch_kernel(
                 moe_fn,
                 (n_slots as u32, n_u32, 1),
-                (256, 1, 1),  // 8 warps (kpar8_db structure)
-                0,            // static smem in PTX (5380 bytes)
+                (256, 1, 1), // 8 warps (kpar8_db structure)
+                0,           // static smem in PTX (5380 bytes)
                 cu_stream,
                 &mut params,
             )
@@ -1086,13 +1135,13 @@ impl OxideQ6kGemv {
         let n_u32 = n as u32;
         let k_blocks_u32 = k_blocks as u32;
         let mut params: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
         unsafe {
@@ -1125,7 +1174,14 @@ impl OxideQ6kGemv {
         let f = self
             .cu_function_sm120_db
             .ok_or_else(|| KernelError::InvalidConfig("PTX kpar8_db not loaded".into()))?;
-        self.forward_db_forced_d2d(f, x, packed, n, k_blocks, "q6k_gemv_sm120_kpar8_db (forced)")
+        self.forward_db_forced_d2d(
+            f,
+            x,
+            packed,
+            n,
+            k_blocks,
+            "q6k_gemv_sm120_kpar8_db (forced)",
+        )
     }
 
     /// Forced Lean-verified twin launch (probe arm 0).
@@ -1136,10 +1192,17 @@ impl OxideQ6kGemv {
         n: usize,
         k_blocks: usize,
     ) -> Result<Arc<Tensor<f32>>> {
-        let f = self
-            .cu_function_db_verified
-            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_kpar8_db_verified not loaded".into()))?;
-        self.forward_db_forced_d2d(f, x, packed, n, k_blocks, "q6k_gemv_kpar8_db_verified (forced)")
+        let f = self.cu_function_db_verified.ok_or_else(|| {
+            KernelError::InvalidConfig("q6k_gemv_kpar8_db_verified not loaded".into())
+        })?;
+        self.forward_db_forced_d2d(
+            f,
+            x,
+            packed,
+            n,
+            k_blocks,
+            "q6k_gemv_kpar8_db_verified (forced)",
+        )
     }
 
     /// Forced mbarrier-twin launch (probe arm 0).
@@ -1150,9 +1213,9 @@ impl OxideQ6kGemv {
         n: usize,
         k_blocks: usize,
     ) -> Result<Arc<Tensor<f32>>> {
-        let f = self
-            .cu_function_db_mbar
-            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_kpar8_db_mbar not loaded".into()))?;
+        let f = self.cu_function_db_mbar.ok_or_else(|| {
+            KernelError::InvalidConfig("q6k_gemv_kpar8_db_mbar not loaded".into())
+        })?;
         self.forward_db_forced_d2d(f, x, packed, n, k_blocks, "q6k_gemv_kpar8_db_mbar (forced)")
     }
 
@@ -1189,15 +1252,15 @@ impl OxideQ6kGemv {
         let k_blocks_u32 = k_blocks as u32;
         let m_u32 = m as u32;
         let mut params: [*mut c_void; 9] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
-            &m_u32        as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
         ];
         unsafe {
             launch_kernel(
@@ -1228,10 +1291,18 @@ impl OxideQ6kGemv {
         n: usize,
         k_blocks: usize,
     ) -> Result<Arc<Tensor<f32>>> {
-        let f = self
-            .cu_function_sm120_db_batch
-            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into()))?;
-        self.forward_db_batch_forced_d2d(f, x, packed, m, n, k_blocks, "q6k_gemv_sm120_kpar8_db_batch (forced)")
+        let f = self.cu_function_sm120_db_batch.ok_or_else(|| {
+            KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into())
+        })?;
+        self.forward_db_batch_forced_d2d(
+            f,
+            x,
+            packed,
+            m,
+            n,
+            k_blocks,
+            "q6k_gemv_sm120_kpar8_db_batch (forced)",
+        )
     }
 
     /// Forced Lean-verified db_batch twin launch (probe arm 1a).
@@ -1243,10 +1314,18 @@ impl OxideQ6kGemv {
         n: usize,
         k_blocks: usize,
     ) -> Result<Arc<Tensor<f32>>> {
-        let f = self
-            .cu_function_db_batch_verified
-            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_kpar8_db_batch_verified not loaded".into()))?;
-        self.forward_db_batch_forced_d2d(f, x, packed, m, n, k_blocks, "q6k_gemv_kpar8_db_batch_verified (forced)")
+        let f = self.cu_function_db_batch_verified.ok_or_else(|| {
+            KernelError::InvalidConfig("q6k_gemv_kpar8_db_batch_verified not loaded".into())
+        })?;
+        self.forward_db_batch_forced_d2d(
+            f,
+            x,
+            packed,
+            m,
+            n,
+            k_blocks,
+            "q6k_gemv_kpar8_db_batch_verified (forced)",
+        )
     }
 
     /// Forced PTX `q6k_gemv_sm120_kpar8_moe` launch (probe arm 1b
@@ -1262,9 +1341,9 @@ impl OxideQ6kGemv {
         x_row_stride: usize,
         out_row_stride: usize,
     ) -> Result<Arc<Tensor<f32>>> {
-        let f = self
-            .cu_kpar_moe
-            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_moe not loaded".into()))?;
+        let f = self.cu_kpar_moe.ok_or_else(|| {
+            KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_moe not loaded".into())
+        })?;
         let out = api::zeros::<f32>(&[n_slots * out_row_stride])
             .sync_on(&self.stream)
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
@@ -1279,12 +1358,12 @@ impl OxideQ6kGemv {
         let mut params: [*mut c_void; 8] = [
             &out_ptr as *const _ as *mut c_void,
             &sel_ptr as *const _ as *mut c_void,
-            &x_ptr   as *const _ as *mut c_void,
-            &wt_ptr  as *const _ as *mut c_void,
-            &n_u32   as *const _ as *mut c_void,
-            &kb_u32  as *const _ as *mut c_void,
-            &xs_u32  as *const _ as *mut c_void,
-            &os_u32  as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &wt_ptr as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
+            &kb_u32 as *const _ as *mut c_void,
+            &xs_u32 as *const _ as *mut c_void,
+            &os_u32 as *const _ as *mut c_void,
         ];
         unsafe {
             launch_kernel(
@@ -1296,7 +1375,9 @@ impl OxideQ6kGemv {
                 &mut params,
             )
         }
-        .map_err(|e| KernelError::InvalidConfig(format!("q6k_gemv_sm120_kpar8_moe (forced): {e}")))?;
+        .map_err(|e| {
+            KernelError::InvalidConfig(format!("q6k_gemv_sm120_kpar8_moe (forced): {e}"))
+        })?;
         unsafe {
             self.stream
                 .synchronize()
@@ -1317,9 +1398,9 @@ impl OxideQ6kGemv {
         x_row_stride: usize,
         out_row_stride: usize,
     ) -> Result<Arc<Tensor<f32>>> {
-        let f = self
-            .cu_function_moe_verified
-            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_kpar8_moe_verified not loaded".into()))?;
+        let f = self.cu_function_moe_verified.ok_or_else(|| {
+            KernelError::InvalidConfig("q6k_gemv_kpar8_moe_verified not loaded".into())
+        })?;
         let per_expert = n * k_blocks * 53;
         if per_expert == 0 || blob.size() % per_expert != 0 {
             return Err(KernelError::InvalidConfig(format!(
@@ -1352,16 +1433,16 @@ impl OxideQ6kGemv {
             &out_len as *const _ as *mut c_void,
             &sel_ptr as *const _ as *mut c_void,
             &sel_len as *const _ as *mut c_void,
-            &x_ptr   as *const _ as *mut c_void,
-            &x_len   as *const _ as *mut c_void,
-            &wt_ptr  as *const _ as *mut c_void,
-            &wt_len  as *const _ as *mut c_void,
-            &n_u32   as *const _ as *mut c_void,
-            &kb_u32  as *const _ as *mut c_void,
-            &xs_u32  as *const _ as *mut c_void,
-            &os_u32  as *const _ as *mut c_void,
-            &ns_u32  as *const _ as *mut c_void,
-            &ne_u32  as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &wt_ptr as *const _ as *mut c_void,
+            &wt_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
+            &kb_u32 as *const _ as *mut c_void,
+            &xs_u32 as *const _ as *mut c_void,
+            &os_u32 as *const _ as *mut c_void,
+            &ns_u32 as *const _ as *mut c_void,
+            &ne_u32 as *const _ as *mut c_void,
             &e_stride as *const _ as *mut c_void,
             &row_stride as *const _ as *mut c_void,
         ];
@@ -1375,7 +1456,9 @@ impl OxideQ6kGemv {
                 &mut params,
             )
         }
-        .map_err(|e| KernelError::InvalidConfig(format!("q6k_gemv_kpar8_moe_verified (forced): {e}")))?;
+        .map_err(|e| {
+            KernelError::InvalidConfig(format!("q6k_gemv_kpar8_moe_verified (forced): {e}"))
+        })?;
         unsafe {
             self.stream
                 .synchronize()
@@ -1469,12 +1552,12 @@ impl OxideQ6kGemv {
         // back to the PTX kernel (which needs only rows*n).
         let db_batch_fn = match self.cu_function_db_batch_verified {
             Some(f) if out.size() as u64 - (out_row_bytes / 4) as u64 >= 16 * n as u64 => f,
-            Some(_) => self
-                .cu_function_sm120_db_batch
-                .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into()))?,
-            None => self
-                .cu_function_sm120_db_batch
-                .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into()))?,
+            Some(_) => self.cu_function_sm120_db_batch.ok_or_else(|| {
+                KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into())
+            })?,
+            None => self.cu_function_sm120_db_batch.ok_or_else(|| {
+                KernelError::InvalidConfig("q6k_gemv_sm120_kpar8_db_batch not loaded".into())
+            })?,
         };
 
         let out_ptr: u64 = out.device_pointer().cu_deviceptr() as u64 + out_row_bytes as u64;
@@ -1488,15 +1571,15 @@ impl OxideQ6kGemv {
         let m_u32 = m as u32;
 
         let mut params: [*mut c_void; 9] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
-            &m_u32        as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
         ];
 
         unsafe {
@@ -1550,9 +1633,9 @@ impl OxideQ6kGemv {
                 Self::MAX_BATCH_DYNAMIC_SMEM
             )));
         }
-        let batch_fn = self.cu_function_sm120_batch.ok_or_else(|| {
-            KernelError::InvalidConfig("q6k_gemv_sm120_batch not loaded".into())
-        })?;
+        let batch_fn = self
+            .cu_function_sm120_batch
+            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_batch not loaded".into()))?;
 
         let out_ptr: u64 = out_m.device_pointer().cu_deviceptr();
         let out_len: u64 = out_m.size() as u64;
@@ -1565,15 +1648,15 @@ impl OxideQ6kGemv {
         let m_u32 = m as u32;
 
         let mut params: [*mut c_void; 9] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
-            &m_u32        as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
         ];
 
         unsafe {
@@ -1653,7 +1736,11 @@ impl OxideQ6kGemv {
         }
         let mma_fn = match self.cu_mma128_batch {
             Some(f) => f,
-            None => return Err(KernelError::InvalidConfig("q6k mma128_batch not loaded".into())),
+            None => {
+                return Err(KernelError::InvalidConfig(
+                    "q6k mma128_batch not loaded".into(),
+                ))
+            }
         };
         let cu_stream = self.stream.cu_stream();
         let wt_ptr: u64 = packed.device_pointer().cu_deviceptr();
@@ -1668,16 +1755,16 @@ impl OxideQ6kGemv {
             &qs_ptr as *const _ as *mut c_void,
             &ds_ptr as *const _ as *mut c_void,
             &ou_ptr as *const _ as *mut c_void,
-            &n_u32  as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &kb_u32 as *const _ as *mut c_void,
-            &m_u32  as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
         ];
         let grid_x = n_u32.div_ceil(8);
         unsafe {
             launch_kernel(
                 mma_fn,
                 (grid_x, 1, 1),
-                (256, 1, 1),  // 8 warps, static smem in PTX
+                (256, 1, 1), // 8 warps, static smem in PTX
                 0,
                 cu_stream,
                 &mut params,
@@ -1782,9 +1869,9 @@ impl OxideQ6kGemv {
             &qs_ptr as *const _ as *mut c_void,
             &ds_ptr as *const _ as *mut c_void,
             &ou_ptr as *const _ as *mut c_void,
-            &n_u32  as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &kb_u32 as *const _ as *mut c_void,
-            &m_u32  as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
             &splits_u32 as *const _ as *mut c_void,
             &partials_ptr as *const _ as *mut c_void,
         ];
@@ -1842,7 +1929,7 @@ impl OxideQ6kGemv {
         if splits <= 1 {
             return self.forward_mmq_batch_d2d_rows(
                 x, x_row, packed, out, out_row, m, n, k_blocks, x_qs, x_ds, j,
-                );
+            );
         }
         if m == 0 || m > 128 {
             return Err(KernelError::InvalidConfig(format!(
@@ -1916,9 +2003,9 @@ impl OxideQ6kGemv {
             &qs_ptr as *const _ as *mut c_void,
             &ds_ptr as *const _ as *mut c_void,
             &ou_ptr as *const _ as *mut c_void,
-            &n_u32  as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &kb_u32 as *const _ as *mut c_void,
-            &m_u32  as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
             &splits_u32 as *const _ as *mut c_void,
             &pt_ptr as *const _ as *mut c_void,
         ];
@@ -2010,9 +2097,9 @@ impl OxideQ6kGemv {
                 Self::MAX_BATCH_DYNAMIC_SMEM
             )));
         }
-        let batch_fn = self.cu_function_sm120_batch.ok_or_else(|| {
-            KernelError::InvalidConfig("q6k_gemv_sm120_batch not loaded".into())
-        })?;
+        let batch_fn = self
+            .cu_function_sm120_batch
+            .ok_or_else(|| KernelError::InvalidConfig("q6k_gemv_sm120_batch not loaded".into()))?;
 
         let out_ptr: u64 = out_m.device_pointer().cu_deviceptr() as u64 + out_row_bytes as u64;
         let out_len: u64 = out_m.size() as u64 - (out_row_bytes / 4) as u64;
@@ -2025,15 +2112,15 @@ impl OxideQ6kGemv {
         let m_u32 = m as u32;
 
         let mut params: [*mut c_void; 9] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
-            &m_u32        as *const _ as *mut c_void,
+            &m_u32 as *const _ as *mut c_void,
         ];
 
         unsafe {
@@ -2081,14 +2168,17 @@ impl OxideQ6kGemv {
         n: usize,
         k_blocks: usize,
     ) -> Result<Arc<Tensor<f32>>> {
-        let (kpar_fn, is_sm120) = self.select_kpar_fn(k_blocks)
+        let (kpar_fn, is_sm120) = self
+            .select_kpar_fn(k_blocks)
             .ok_or_else(|| KernelError::InvalidConfig("no kpar variant loaded".into()))?;
 
         // Use pre-allocated scratch to avoid allocation during CUDA graph capture.
         // If scratch is large enough, use it (write to its GPU buffer); the caller
         // gets a clone of the same Arc, pointing to the same GPU memory.
         // This is safe for CUDA graph replay -- the captured write address is constant.
-        let use_scratch = self.kpar_out_scratch.borrow()
+        let use_scratch = self
+            .kpar_out_scratch
+            .borrow()
             .as_ref()
             .map(|t| t.size() >= n)
             .unwrap_or(false);
@@ -2098,15 +2188,31 @@ impl OxideQ6kGemv {
         if use_scratch {
             let scratch = self.kpar_out_scratch.borrow().as_ref().unwrap().clone();
             let out_ref: &Tensor<f32> = &*scratch;
-            self.launch_kpar_on(kpar_fn, is_sm120, x, packed, out_ref, n, k_blocks,
-                                 self.stream.cu_stream())?;
+            self.launch_kpar_on(
+                kpar_fn,
+                is_sm120,
+                x,
+                packed,
+                out_ref,
+                n,
+                k_blocks,
+                self.stream.cu_stream(),
+            )?;
             Ok(scratch)
         } else {
             let out = api::zeros::<f32>(&[n])
                 .sync_on(&self.stream)
                 .map_err(|e| KernelError::InvalidConfig(e.to_string()))?;
-            self.launch_kpar_on(kpar_fn, is_sm120, x, packed, &out, n, k_blocks,
-                                 self.stream.cu_stream())?;
+            self.launch_kpar_on(
+                kpar_fn,
+                is_sm120,
+                x,
+                packed,
+                &out,
+                n,
+                k_blocks,
+                self.stream.cu_stream(),
+            )?;
             unsafe {
                 self.stream
                     .synchronize()
@@ -2217,20 +2323,24 @@ impl OxideQ6kGemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
         // sm120 kpar8 declares 5384 bytes of static shared memory; pass 0 dynamic.
         // dp4a_kpar8 uses SMEM_KPAR (32 bytes) dynamic shared memory.
         let smem = if is_sm120_mbar { 0 } else { SMEM_KPAR };
-        let label = if is_sm120_mbar { "q6k_gemv_sm120_kpar8" } else { "oxide q6k_gemv_dp4a_kpar8" };
+        let label = if is_sm120_mbar {
+            "q6k_gemv_sm120_kpar8"
+        } else {
+            "oxide q6k_gemv_dp4a_kpar8"
+        };
 
         unsafe {
             launch_kernel(
@@ -2362,13 +2472,13 @@ impl OxideQ6kGemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 
@@ -2383,7 +2493,9 @@ impl OxideQ6kGemv {
                 &mut params,
             )
         }
-        .map_err(|e| KernelError::InvalidConfig(format!("oxide q6k_gemv_decode (kv stream): {e}")))?;
+        .map_err(|e| {
+            KernelError::InvalidConfig(format!("oxide q6k_gemv_decode (kv stream): {e}"))
+        })?;
         Ok(())
     }
 
@@ -2413,13 +2525,13 @@ impl OxideQ6kGemv {
         let k_blocks_u32 = k_blocks as u32;
 
         let mut params: [*mut c_void; 8] = [
-            &out_ptr      as *const _ as *mut c_void,
-            &out_len      as *const _ as *mut c_void,
-            &x_ptr        as *const _ as *mut c_void,
-            &x_len        as *const _ as *mut c_void,
-            &packed_ptr   as *const _ as *mut c_void,
-            &packed_len   as *const _ as *mut c_void,
-            &n_u32        as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &out_len as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &x_len as *const _ as *mut c_void,
+            &packed_ptr as *const _ as *mut c_void,
+            &packed_len as *const _ as *mut c_void,
+            &n_u32 as *const _ as *mut c_void,
             &k_blocks_u32 as *const _ as *mut c_void,
         ];
 

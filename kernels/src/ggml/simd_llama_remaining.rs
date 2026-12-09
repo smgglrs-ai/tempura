@@ -266,14 +266,7 @@ pub mod neon {
         }
     }
 
-    pub unsafe fn gemm(
-        c: *mut f32,
-        a: *const f32,
-        b: *const f32,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) {
+    pub unsafe fn gemm(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) {
         const RM: usize = GEMM_RM;
         const RN: usize = GEMM_RN;
 
@@ -409,14 +402,7 @@ pub mod rvv {
     ///
     /// When RVV intrinsics stabilise, replace the inner loop body with
     /// `__riscv_vfmacc_vv_f32m1` over `vlenb`-wide tiles using LMUL=4.
-    pub fn gemm(
-        c: *mut f32,
-        a: *const f32,
-        b: *const f32,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) {
+    pub fn gemm(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) {
         // Scalar fallback -- identical to simd_gemm_llama::scalar_gemm.
         for i in 0..m {
             for j in 0..n {
@@ -424,7 +410,9 @@ pub mod rvv {
                 for kk in 0..k {
                     sum += unsafe { *a.add(i * k + kk) } * unsafe { *b.add(kk * n + j) };
                 }
-                unsafe { *c.add(i * n + j) = sum; }
+                unsafe {
+                    *c.add(i * n + j) = sum;
+                }
             }
         }
     }
@@ -509,8 +497,13 @@ pub mod power9 {
     // GGML_F32x4_REDUCE_4: used in BF16 path.
     // Combines 4 vector_float accumulators and adds into a running scalar.
     #[inline(always)]
-    pub unsafe fn f32x4_reduce_4(acc: &mut f32, s0: vector_float, s1: vector_float,
-                                  s2: vector_float, s3: vector_float) {
+    pub unsafe fn f32x4_reduce_4(
+        acc: &mut f32,
+        s0: vector_float,
+        s1: vector_float,
+        s2: vector_float,
+        s3: vector_float,
+    ) {
         let v = vec_add(vec_add(s0, s1), vec_add(s2, s3));
         let raw: [f32; 4] = std::mem::transmute(v);
         *acc += raw[0] + raw[1] + raw[2] + raw[3];
@@ -636,9 +629,13 @@ pub mod wasm_simd {
     #[inline(always)]
     pub fn f16x4_store(p: *mut u16, x: v128) {
         let mut tmp = [0f32; 4];
-        unsafe { v128_store(tmp.as_mut_ptr() as *mut v128, x); }
+        unsafe {
+            v128_store(tmp.as_mut_ptr() as *mut v128, x);
+        }
         for i in 0..4 {
-            unsafe { *p.add(i) = half::f16::from_f32(tmp[i]).to_bits(); }
+            unsafe {
+                *p.add(i) = half::f16::from_f32(tmp[i]).to_bits();
+            }
         }
     }
 
@@ -675,14 +672,7 @@ pub mod wasm_simd {
         }
     }
 
-    pub unsafe fn gemm(
-        c: *mut f32,
-        a: *const f32,
-        b: *const f32,
-        m: usize,
-        k: usize,
-        n: usize,
-    ) {
+    pub unsafe fn gemm(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) {
         const RM: usize = GEMM_RM;
         const RN: usize = GEMM_RN;
 
@@ -703,7 +693,9 @@ pub mod wasm_simd {
             while jj < n {
                 for i in 0..RM {
                     let mut acc = *c.add(i * n + jj);
-                    for kk in 0..k { acc += *a.add(i * k + kk) * *b.add(kk * n + jj); }
+                    for kk in 0..k {
+                        acc += *a.add(i * k + kk) * *b.add(kk * n + jj);
+                    }
                     *c.add(i * n + jj) = acc;
                 }
                 jj += 1;
@@ -725,7 +717,9 @@ pub mod wasm_simd {
             }
             while jj < n {
                 let mut acc = *c.add(jj);
-                for kk in 0..k { acc += *a.add(kk) * *b.add(kk * n + jj); }
+                for kk in 0..k {
+                    acc += *a.add(kk) * *b.add(kk * n + jj);
+                }
                 *c.add(jj) = acc;
                 jj += 1;
             }
@@ -768,7 +762,9 @@ pub mod lasx {
     // C helper: __lasx_f32cx8_store (lines 1061-1065).
     pub fn f32cx8_store(p: *mut u16, v: [f32; 8]) {
         for i in 0..8 {
-            unsafe { *p.add(i) = half::f16::from_f32(v[i]).to_bits(); }
+            unsafe {
+                *p.add(i) = half::f16::from_f32(v[i]).to_bits();
+            }
         }
     }
 
@@ -780,7 +776,9 @@ pub mod lasx {
                 for kk in 0..k {
                     sum += unsafe { *a.add(i * k + kk) } * unsafe { *b.add(kk * n + j) };
                 }
-                unsafe { *c.add(i * n + j) = sum; }
+                unsafe {
+                    *c.add(i * n + j) = sum;
+                }
             }
         }
     }
@@ -812,7 +810,9 @@ pub mod lsx {
     // __lsx_f16x4_store: __lsx_vfcvt_h_s(y, y) + memcpy.
     pub fn f16x4_store(p: *mut u16, v: [f32; 4]) {
         for i in 0..4 {
-            unsafe { *p.add(i) = half::f16::from_f32(v[i]).to_bits(); }
+            unsafe {
+                *p.add(i) = half::f16::from_f32(v[i]).to_bits();
+            }
         }
     }
 
@@ -823,7 +823,9 @@ pub mod lsx {
                 for kk in 0..k {
                     sum += unsafe { *a.add(i * k + kk) } * unsafe { *b.add(kk * n + j) };
                 }
-                unsafe { *c.add(i * n + j) = sum; }
+                unsafe {
+                    *c.add(i * n + j) = sum;
+                }
             }
         }
     }
@@ -860,7 +862,9 @@ pub mod s390x_vx {
     // Mirrors lines 1238-1248.
     pub fn f16cx4_store(p: *mut u16, v: [f32; 4]) {
         for i in 0..4 {
-            unsafe { *p.add(i) = half::f16::from_f32(v[i]).to_bits(); }
+            unsafe {
+                *p.add(i) = half::f16::from_f32(v[i]).to_bits();
+            }
         }
     }
 
@@ -885,8 +889,7 @@ pub mod s390x_vx {
 
     // GGML_F32x4_REDUCE_4: combine 4 f32x4 accumulators into scalar sum.
     // Mirrors lines 1203-1210 (vec_add tree then vec_extract).
-    pub fn f32x4_reduce_4(acc: &mut f32, s0: [f32; 4], s1: [f32; 4],
-                          s2: [f32; 4], s3: [f32; 4]) {
+    pub fn f32x4_reduce_4(acc: &mut f32, s0: [f32; 4], s1: [f32; 4], s2: [f32; 4], s3: [f32; 4]) {
         for i in 0..4 {
             *acc += s0[i] + s1[i] + s2[i] + s3[i];
         }
@@ -899,7 +902,9 @@ pub mod s390x_vx {
                 for kk in 0..k {
                     sum += unsafe { *a.add(i * k + kk) } * unsafe { *b.add(kk * n + j) };
                 }
-                unsafe { *c.add(i * n + j) = sum; }
+                unsafe {
+                    *c.add(i * n + j) = sum;
+                }
             }
         }
     }
@@ -915,17 +920,17 @@ pub mod s390x_vx {
 
 /// Elements per SIMD register (F32).
 #[cfg(target_arch = "aarch64")]
-pub const F32_EPR: usize = 4;  // NEON float32x4_t
+pub const F32_EPR: usize = 4; // NEON float32x4_t
 #[cfg(target_arch = "wasm32")]
-pub const F32_EPR: usize = 4;  // WASM v128
+pub const F32_EPR: usize = 4; // WASM v128
 #[cfg(target_arch = "powerpc64")]
-pub const F32_EPR: usize = 4;  // AltiVec vector float
+pub const F32_EPR: usize = 4; // AltiVec vector float
 #[cfg(target_arch = "loongarch64")]
-pub const F32_EPR: usize = 8;  // ASX (LASX 256-bit wins over LSX 128-bit)
+pub const F32_EPR: usize = 8; // ASX (LASX 256-bit wins over LSX 128-bit)
 #[cfg(target_arch = "s390x")]
-pub const F32_EPR: usize = 4;  // VXE vector float
+pub const F32_EPR: usize = 4; // VXE vector float
 #[cfg(target_arch = "riscv64")]
-pub const F32_EPR: usize = 4;  // RVV LMUL=1 @ vlen=128
+pub const F32_EPR: usize = 4; // RVV LMUL=1 @ vlen=128
 
 /// Elements per SIMD step (GGML_F32_STEP = 4 * EPR on most arches).
 #[cfg(target_arch = "aarch64")]

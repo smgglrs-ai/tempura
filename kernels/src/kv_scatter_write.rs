@@ -701,11 +701,11 @@ const KERNEL_NAME_ROWS_E4M3: &str = "kv_scatter_write_rows_e4m3";
 /// variants plus the row-gather kernel; all are resolved from the same PTX
 /// module so the module lifetime covers them.
 pub struct KvScatterWrite {
-    cu_module:          sys::CUmodule,
-    cu_function:        sys::CUfunction,
-    cu_function_f16:    sys::CUfunction,
-    cu_function_e4m3:   sys::CUfunction,
-    cu_function_batch:  sys::CUfunction,
+    cu_module: sys::CUmodule,
+    cu_function: sys::CUfunction,
+    cu_function_f16: sys::CUfunction,
+    cu_function_e4m3: sys::CUfunction,
+    cu_function_batch: sys::CUfunction,
     cu_function_gather: sys::CUfunction,
     cu_function_rows: sys::CUfunction,
     cu_function_rows_f16: sys::CUfunction,
@@ -726,10 +726,7 @@ impl KvScatterWrite {
 
         let mut cu_module = std::ptr::null_mut::<sys::CUmod_st>();
         let rc = unsafe {
-            sys::cuModuleLoadData(
-                &mut cu_module,
-                ptx_nul.as_ptr() as *const std::ffi::c_void,
-            )
+            sys::cuModuleLoadData(&mut cu_module, ptx_nul.as_ptr() as *const std::ffi::c_void)
         };
         if rc != 0 {
             return Err(KernelError::InvalidConfig(format!(
@@ -739,9 +736,7 @@ impl KvScatterWrite {
 
         let name = std::ffi::CString::new(KERNEL_NAME).unwrap();
         let mut cu_function = std::ptr::null_mut::<sys::CUfunc_st>();
-        let rc = unsafe {
-            sys::cuModuleGetFunction(&mut cu_function, cu_module, name.as_ptr())
-        };
+        let rc = unsafe { sys::cuModuleGetFunction(&mut cu_function, cu_module, name.as_ptr()) };
         if rc != 0 {
             let _ = unsafe { sys::cuModuleUnload(cu_module) };
             return Err(KernelError::InvalidConfig(format!(
@@ -751,9 +746,8 @@ impl KvScatterWrite {
 
         let name_f16 = std::ffi::CString::new(KERNEL_NAME_F16).unwrap();
         let mut cu_function_f16 = std::ptr::null_mut::<sys::CUfunc_st>();
-        let rc = unsafe {
-            sys::cuModuleGetFunction(&mut cu_function_f16, cu_module, name_f16.as_ptr())
-        };
+        let rc =
+            unsafe { sys::cuModuleGetFunction(&mut cu_function_f16, cu_module, name_f16.as_ptr()) };
         if rc != 0 {
             let _ = unsafe { sys::cuModuleUnload(cu_module) };
             return Err(KernelError::InvalidConfig(format!(
@@ -812,7 +806,17 @@ impl KvScatterWrite {
         let cu_function_rows_f16 = resolve(KERNEL_NAME_ROWS_F16)?;
         let cu_function_rows_e4m3 = resolve(KERNEL_NAME_ROWS_E4M3)?;
 
-        Ok(Self { cu_module, cu_function, cu_function_f16, cu_function_e4m3, cu_function_batch, cu_function_gather, cu_function_rows, cu_function_rows_f16, cu_function_rows_e4m3 })
+        Ok(Self {
+            cu_module,
+            cu_function,
+            cu_function_f16,
+            cu_function_e4m3,
+            cu_function_batch,
+            cu_function_gather,
+            cu_function_rows,
+            cu_function_rows_f16,
+            cu_function_rows_e4m3,
+        })
     }
 
     /// Copy `kv_dim` f32 elements from `src_ptr` into
@@ -821,31 +825,35 @@ impl KvScatterWrite {
     /// All pointers are device addresses.  The call is asynchronous on `cu_stream`.
     pub fn copy_with_device_offset(
         &self,
-        src_ptr:       sys::CUdeviceptr,
-        cache_base:    sys::CUdeviceptr,
+        src_ptr: sys::CUdeviceptr,
+        cache_base: sys::CUdeviceptr,
         write_off_ptr: sys::CUdeviceptr,
-        kv_dim:        u32,
-        cu_stream:     sys::CUstream,
+        kv_dim: u32,
+        cu_stream: sys::CUstream,
     ) -> Result<()> {
         let grid = (kv_dim + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-        let mut p_src   = src_ptr;
+        let mut p_src = src_ptr;
         let mut p_cache = cache_base;
-        let mut p_woff  = write_off_ptr;
-        let mut p_dim   = kv_dim;
+        let mut p_woff = write_off_ptr;
+        let mut p_dim = kv_dim;
 
         let mut params: [*mut std::ffi::c_void; 4] = [
-            &mut p_src   as *mut _ as *mut std::ffi::c_void,
+            &mut p_src as *mut _ as *mut std::ffi::c_void,
             &mut p_cache as *mut _ as *mut std::ffi::c_void,
-            &mut p_woff  as *mut _ as *mut std::ffi::c_void,
-            &mut p_dim   as *mut _ as *mut std::ffi::c_void,
+            &mut p_woff as *mut _ as *mut std::ffi::c_void,
+            &mut p_dim as *mut _ as *mut std::ffi::c_void,
         ];
 
         let rc = unsafe {
             sys::cuLaunchKernel(
                 self.cu_function,
-                grid, 1, 1,
-                BLOCK_SIZE, 1, 1,
+                grid,
+                1,
+                1,
+                BLOCK_SIZE,
+                1,
+                1,
                 0,
                 cu_stream,
                 params.as_mut_ptr(),
@@ -866,31 +874,35 @@ impl KvScatterWrite {
     /// `cache_base[write_off * kv_dim + i]` (u16 elements).
     pub fn copy_with_device_offset_f16(
         &self,
-        src_ptr:       sys::CUdeviceptr,
-        cache_base:    sys::CUdeviceptr,
+        src_ptr: sys::CUdeviceptr,
+        cache_base: sys::CUdeviceptr,
         write_off_ptr: sys::CUdeviceptr,
-        kv_dim:        u32,
-        cu_stream:     sys::CUstream,
+        kv_dim: u32,
+        cu_stream: sys::CUstream,
     ) -> Result<()> {
         let grid = (kv_dim + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-        let mut p_src   = src_ptr;
+        let mut p_src = src_ptr;
         let mut p_cache = cache_base;
-        let mut p_woff  = write_off_ptr;
-        let mut p_dim   = kv_dim;
+        let mut p_woff = write_off_ptr;
+        let mut p_dim = kv_dim;
 
         let mut params: [*mut std::ffi::c_void; 4] = [
-            &mut p_src   as *mut _ as *mut std::ffi::c_void,
+            &mut p_src as *mut _ as *mut std::ffi::c_void,
             &mut p_cache as *mut _ as *mut std::ffi::c_void,
-            &mut p_woff  as *mut _ as *mut std::ffi::c_void,
-            &mut p_dim   as *mut _ as *mut std::ffi::c_void,
+            &mut p_woff as *mut _ as *mut std::ffi::c_void,
+            &mut p_dim as *mut _ as *mut std::ffi::c_void,
         ];
 
         let rc = unsafe {
             sys::cuLaunchKernel(
                 self.cu_function_f16,
-                grid, 1, 1,
-                BLOCK_SIZE, 1, 1,
+                grid,
+                1,
+                1,
+                BLOCK_SIZE,
+                1,
+                1,
                 0,
                 cu_stream,
                 params.as_mut_ptr(),
@@ -912,31 +924,35 @@ impl KvScatterWrite {
     /// at `cache_base[write_off * kv_dim + i]` (u8 elements).
     pub fn copy_with_device_offset_e4m3(
         &self,
-        src_ptr:       sys::CUdeviceptr,
-        cache_base:    sys::CUdeviceptr,
+        src_ptr: sys::CUdeviceptr,
+        cache_base: sys::CUdeviceptr,
         write_off_ptr: sys::CUdeviceptr,
-        kv_dim:        u32,
-        cu_stream:     sys::CUstream,
+        kv_dim: u32,
+        cu_stream: sys::CUstream,
     ) -> Result<()> {
         let grid = (kv_dim + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-        let mut p_src   = src_ptr;
+        let mut p_src = src_ptr;
         let mut p_cache = cache_base;
-        let mut p_woff  = write_off_ptr;
-        let mut p_dim   = kv_dim;
+        let mut p_woff = write_off_ptr;
+        let mut p_dim = kv_dim;
 
         let mut params: [*mut std::ffi::c_void; 4] = [
-            &mut p_src   as *mut _ as *mut std::ffi::c_void,
+            &mut p_src as *mut _ as *mut std::ffi::c_void,
             &mut p_cache as *mut _ as *mut std::ffi::c_void,
-            &mut p_woff  as *mut _ as *mut std::ffi::c_void,
-            &mut p_dim   as *mut _ as *mut std::ffi::c_void,
+            &mut p_woff as *mut _ as *mut std::ffi::c_void,
+            &mut p_dim as *mut _ as *mut std::ffi::c_void,
         ];
 
         let rc = unsafe {
             sys::cuLaunchKernel(
                 self.cu_function_e4m3,
-                grid, 1, 1,
-                BLOCK_SIZE, 1, 1,
+                grid,
+                1,
+                1,
+                BLOCK_SIZE,
+                1,
+                1,
                 0,
                 cu_stream,
                 params.as_mut_ptr(),
@@ -962,34 +978,38 @@ impl KvScatterWrite {
     /// Grid is `(ceil(kv_dim / BLOCK_SIZE), m, 1)`.  The call is asynchronous on `cu_stream`.
     pub fn copy_m_with_device_offsets(
         &self,
-        src_ptrs_dev:    sys::CUdeviceptr,
+        src_ptrs_dev: sys::CUdeviceptr,
         cache_bases_dev: sys::CUdeviceptr,
-        write_off_ptr:   sys::CUdeviceptr,
-        kv_dim:          u32,
-        m:               u32,
-        cu_stream:       sys::CUstream,
+        write_off_ptr: sys::CUdeviceptr,
+        kv_dim: u32,
+        m: u32,
+        cu_stream: sys::CUstream,
     ) -> Result<()> {
         let grid_x = (kv_dim + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-        let mut p_srcs  = src_ptrs_dev;
+        let mut p_srcs = src_ptrs_dev;
         let mut p_bases = cache_bases_dev;
-        let mut p_woff  = write_off_ptr;
-        let mut p_dim   = kv_dim;
-        let mut p_m     = m;
+        let mut p_woff = write_off_ptr;
+        let mut p_dim = kv_dim;
+        let mut p_m = m;
 
         let mut params: [*mut std::ffi::c_void; 5] = [
-            &mut p_srcs  as *mut _ as *mut std::ffi::c_void,
+            &mut p_srcs as *mut _ as *mut std::ffi::c_void,
             &mut p_bases as *mut _ as *mut std::ffi::c_void,
-            &mut p_woff  as *mut _ as *mut std::ffi::c_void,
-            &mut p_dim   as *mut _ as *mut std::ffi::c_void,
-            &mut p_m     as *mut _ as *mut std::ffi::c_void,
+            &mut p_woff as *mut _ as *mut std::ffi::c_void,
+            &mut p_dim as *mut _ as *mut std::ffi::c_void,
+            &mut p_m as *mut _ as *mut std::ffi::c_void,
         ];
 
         let rc = unsafe {
             sys::cuLaunchKernel(
                 self.cu_function_batch,
-                grid_x, m, 1,
-                BLOCK_SIZE, 1, 1,
+                grid_x,
+                m,
+                1,
+                BLOCK_SIZE,
+                1,
+                1,
                 0,
                 cu_stream,
                 params.as_mut_ptr(),
@@ -1015,12 +1035,12 @@ impl KvScatterWrite {
     /// before each replay).  The f32 flavor stores raw f32 elements.
     pub fn copy_m_with_per_row_offsets(
         &self,
-        src_ptrs_dev:    sys::CUdeviceptr,
+        src_ptrs_dev: sys::CUdeviceptr,
         cache_bases_dev: sys::CUdeviceptr,
-        write_offs_dev:  sys::CUdeviceptr,
-        kv_dim:          u32,
-        m:               u32,
-        cu_stream:       sys::CUstream,
+        write_offs_dev: sys::CUdeviceptr,
+        kv_dim: u32,
+        m: u32,
+        cu_stream: sys::CUstream,
     ) -> Result<()> {
         self.launch_rows(
             self.cu_function_rows,
@@ -1039,12 +1059,12 @@ impl KvScatterWrite {
     /// and stored as u16 elements.
     pub fn copy_m_with_per_row_offsets_f16(
         &self,
-        src_ptrs_dev:    sys::CUdeviceptr,
+        src_ptrs_dev: sys::CUdeviceptr,
         cache_bases_dev: sys::CUdeviceptr,
-        write_offs_dev:  sys::CUdeviceptr,
-        kv_dim:          u32,
-        m:               u32,
-        cu_stream:       sys::CUstream,
+        write_offs_dev: sys::CUdeviceptr,
+        kv_dim: u32,
+        m: u32,
+        cu_stream: sys::CUstream,
     ) -> Result<()> {
         self.launch_rows(
             self.cu_function_rows_f16,
@@ -1063,12 +1083,12 @@ impl KvScatterWrite {
     /// as u8 elements.
     pub fn copy_m_with_per_row_offsets_e4m3(
         &self,
-        src_ptrs_dev:    sys::CUdeviceptr,
+        src_ptrs_dev: sys::CUdeviceptr,
         cache_bases_dev: sys::CUdeviceptr,
-        write_offs_dev:  sys::CUdeviceptr,
-        kv_dim:          u32,
-        m:               u32,
-        cu_stream:       sys::CUstream,
+        write_offs_dev: sys::CUdeviceptr,
+        kv_dim: u32,
+        m: u32,
+        cu_stream: sys::CUstream,
     ) -> Result<()> {
         self.launch_rows(
             self.cu_function_rows_e4m3,
@@ -1083,35 +1103,39 @@ impl KvScatterWrite {
 
     fn launch_rows(
         &self,
-        cu_function:     sys::CUfunction,
-        src_ptrs_dev:    sys::CUdeviceptr,
+        cu_function: sys::CUfunction,
+        src_ptrs_dev: sys::CUdeviceptr,
         cache_bases_dev: sys::CUdeviceptr,
-        write_offs_dev:  sys::CUdeviceptr,
-        kv_dim:          u32,
-        m:               u32,
-        cu_stream:       sys::CUstream,
+        write_offs_dev: sys::CUdeviceptr,
+        kv_dim: u32,
+        m: u32,
+        cu_stream: sys::CUstream,
     ) -> Result<()> {
         let grid_x = kv_dim.div_ceil(BLOCK_SIZE);
 
-        let mut p_srcs  = src_ptrs_dev;
+        let mut p_srcs = src_ptrs_dev;
         let mut p_bases = cache_bases_dev;
         let mut p_woffs = write_offs_dev;
-        let mut p_dim   = kv_dim;
-        let mut p_m     = m;
+        let mut p_dim = kv_dim;
+        let mut p_m = m;
 
         let mut params: [*mut std::ffi::c_void; 5] = [
-            &mut p_srcs  as *mut _ as *mut std::ffi::c_void,
+            &mut p_srcs as *mut _ as *mut std::ffi::c_void,
             &mut p_bases as *mut _ as *mut std::ffi::c_void,
             &mut p_woffs as *mut _ as *mut std::ffi::c_void,
-            &mut p_dim   as *mut _ as *mut std::ffi::c_void,
-            &mut p_m     as *mut _ as *mut std::ffi::c_void,
+            &mut p_dim as *mut _ as *mut std::ffi::c_void,
+            &mut p_m as *mut _ as *mut std::ffi::c_void,
         ];
 
         let rc = unsafe {
             sys::cuLaunchKernel(
                 cu_function,
-                grid_x, m, 1,
-                BLOCK_SIZE, 1, 1,
+                grid_x,
+                m,
+                1,
+                BLOCK_SIZE,
+                1,
+                1,
                 0,
                 cu_stream,
                 params.as_mut_ptr(),
@@ -1141,11 +1165,11 @@ impl KvScatterWrite {
     /// kernel launch scalar and replays stale).
     pub fn gather_row_by_device_pos(
         &self,
-        src:       sys::CUdeviceptr,
-        dst:       sys::CUdeviceptr,
-        pos_ptr:   sys::CUdeviceptr,
-        row_len:   u32,
-        max_pos:   u32,
+        src: sys::CUdeviceptr,
+        dst: sys::CUdeviceptr,
+        pos_ptr: sys::CUdeviceptr,
+        row_len: u32,
+        max_pos: u32,
         cu_stream: sys::CUstream,
     ) -> Result<()> {
         if row_len == 0 {
@@ -1170,8 +1194,12 @@ impl KvScatterWrite {
         let rc = unsafe {
             sys::cuLaunchKernel(
                 self.cu_function_gather,
-                grid, 1, 1,
-                BLOCK_SIZE, 1, 1,
+                grid,
+                1,
+                1,
+                BLOCK_SIZE,
+                1,
+                1,
                 0,
                 cu_stream,
                 params.as_mut_ptr(),

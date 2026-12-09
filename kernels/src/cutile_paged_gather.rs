@@ -54,8 +54,7 @@ pub mod kernels {
         let kv_h = blk / num_tiles;
         let j = blk % num_tiles;
 
-        let toks: Tile<i32, { [BC] }> =
-            iota(shape![BC]) + broadcast_scalar(j * BC, shape![BC]);
+        let toks: Tile<i32, { [BC] }> = iota(shape![BC]) + broadcast_scalar(j * BC, shape![BC]);
         let bs: Tile<i32, { [BC] }> = broadcast_scalar(block_size, shape![BC]);
         let bidx: Tile<i32, { [BC] }> = divi(toks, bs, rounding::Zero);
         let off: Tile<i32, { [BC] }> = remi(toks, bs);
@@ -80,8 +79,8 @@ pub mod kernels {
         let page: Tile<i32, { [BC] }> = page2.reshape(shape![BC]);
 
         let row: Tile<i32, { [BC] }> = page * bs + off;
-        let pool_row: Tile<i32, { [BC] }> = row * broadcast_scalar(n_kv_heads, shape![BC])
-            + broadcast_scalar(kv_h, shape![BC]);
+        let pool_row: Tile<i32, { [BC] }> =
+            row * broadcast_scalar(n_kv_heads, shape![BC]) + broadcast_scalar(kv_h, shape![BC]);
 
         let kv_view: GatherScatterView<f32, { [BC, D] }, 0> =
             make_gather_scatter_view(kv_pool, shape![BC, D], padding::None);
@@ -134,8 +133,7 @@ pub mod kernels {
 
         let mut acc: Tile<f32, { [D] }> = constant(0.0f32, shape![D]);
         for j in start..start + tiles_per_prog {
-            let toks: Tile<i32, { [BC] }> =
-                iota(shape![BC]) + broadcast_scalar(j * BC, shape![BC]);
+            let toks: Tile<i32, { [BC] }> = iota(shape![BC]) + broadcast_scalar(j * BC, shape![BC]);
             let bidx: Tile<i32, { [BC] }> = divi(toks, bs, rounding::Zero);
             let off: Tile<i32, { [BC] }> = remi(toks, bs);
             let (page2, _): (Tile<i32, { [BC, 1] }>, Token) = load_view_raw(
@@ -196,8 +194,7 @@ pub mod kernels {
 
         let mut acc: Tile<f32, { [D] }> = constant(0.0f32, shape![D]);
         for j in start..start + tiles_per_prog {
-            let toks: Tile<i32, { [BC] }> =
-                iota(shape![BC]) + broadcast_scalar(j * BC, shape![BC]);
+            let toks: Tile<i32, { [BC] }> = iota(shape![BC]) + broadcast_scalar(j * BC, shape![BC]);
             let bidx: Tile<i32, { [BC] }> = divi(toks, bs, rounding::Zero);
             let off: Tile<i32, { [BC] }> = remi(toks, bs);
             let (page2, _): (Tile<i32, { [BC, 1] }>, Token) = load_view_raw(

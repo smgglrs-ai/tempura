@@ -1,16 +1,16 @@
-
 mod bench;
 pub mod binary_ops_llama;
-pub mod kernel_table;
-pub mod flash_attn_llama;
 pub mod blocks;
 pub mod cpu_feats_llama;
+pub mod cpu_impl_llama;
 pub mod cpu_llama;
 pub mod cpu_llama2;
 pub mod dequantize;
+pub mod flash_attn_llama;
 pub mod helpers;
-pub mod iqp_llama;
 pub mod iq_tables;
+pub mod iqp_llama;
+pub mod kernel_table;
 pub mod mul_mat;
 pub mod mul_mat_llama;
 pub mod ops_llama;
@@ -23,13 +23,12 @@ pub mod ops_llama7;
 pub mod ops_llama9;
 pub mod ops_llama_simd;
 pub mod quantize;
-pub mod cpu_impl_llama;
 pub mod quants_llama;
-#[cfg(target_arch = "aarch64")]
-pub mod quants_llama_neon;
 pub mod quants_llama_avx;
 pub mod quants_llama_avx512;
 pub mod quants_llama_generic;
+#[cfg(target_arch = "aarch64")]
+pub mod quants_llama_neon;
 pub mod quants_llama_scalar;
 pub mod repack;
 pub mod repack_llama;

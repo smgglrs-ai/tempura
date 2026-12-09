@@ -44,7 +44,7 @@ pub unsafe fn vec_dot_q2_0_q8_0_neon(n: usize, x: &[u8], y: &[BlockQ8_0]) -> f32
         let off = i * BLOCK_BYTES;
         let d = f16_to_f32(u16::from_le_bytes([x[off], x[off + 1]]));
         let qs = x.as_ptr().add(off + 2); // 16 bytes: 64 2-bit codes
-        // Two Q8_0 halves per Q2_0 block, each 32 elements.
+                                          // Two Q8_0 halves per Q2_0 block, each 32 elements.
         for half in 0..2 {
             let yb = &y[i * 2 + half];
             // 8 code bytes cover this half's 32 elements; element jj lives
@@ -116,7 +116,9 @@ mod tests {
     fn bench_blocks(n: usize, seed: u64) -> (Vec<u8>, Vec<BlockQ8_0>) {
         let mut s = seed;
         let mut next = move || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 33) as u32
         };
         let nb = n / 64;

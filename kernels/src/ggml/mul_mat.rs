@@ -304,9 +304,8 @@ mod tests {
         crate::ggml::quantize::quantize_row_q8_k(&src, &mut act_scalar);
         let mut act_avx: Vec<BlockQ8K> = vec![unsafe { std::mem::zeroed() }; nb];
         unsafe { crate::ggml::vec_dot_avx2::quantize_row_q8_k_avx2(&src, &mut act_avx) };
-        let mut r_avx = unsafe {
-            crate::ggml::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(k, wx, &act_avx)
-        };
+        let mut r_avx =
+            unsafe { crate::ggml::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(k, wx, &act_avx) };
         let mut r_scalar: f32 = 0.0;
         crate::ggml::vec_dot::vec_dot(
             k,
@@ -328,7 +327,6 @@ mod tests {
         assert!(da < 0.03, "avx2 {r_avx} vs ref {r_ref}");
         assert!(ds < 0.03, "scalar {r_scalar} vs ref {r_ref}");
     }
-
 
     #[test]
     fn test_q8k_quantize_avx2_matches_scalar() {
@@ -369,14 +367,18 @@ mod tests {
         use crate::ggml::blocks::{BlockQ6K, BlockQ8K};
         let mut act: Vec<BlockQ8K> = vec![unsafe { std::mem::zeroed() }; nb];
         crate::ggml::quantize::quantize_row_q8_k(&src, &mut act);
-        let wx: &[BlockQ6K] = unsafe { std::slice::from_raw_parts(wbytes.as_ptr() as *const BlockQ6K, nb) };
+        let wx: &[BlockQ6K] =
+            unsafe { std::slice::from_raw_parts(wbytes.as_ptr() as *const BlockQ6K, nb) };
         let mut r_avx: f32 = 0.0;
         unsafe {
             r_avx = crate::ggml::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(n, wx, &act);
         }
         let mut r_sc: f32 = 0.0;
         let act_bytes = unsafe {
-            std::slice::from_raw_parts(act.as_ptr() as *const u8, nb * std::mem::size_of::<BlockQ8K>())
+            std::slice::from_raw_parts(
+                act.as_ptr() as *const u8,
+                nb * std::mem::size_of::<BlockQ8K>(),
+            )
         };
         crate::ggml::vec_dot::vec_dot(n, &mut r_sc, &wbytes, act_bytes, crate::ggml::GgmlType::Q6K);
         // exact f32 reference over the dequantized weights x raw src
@@ -441,13 +443,13 @@ mod tests {
             );
             for c in 0..n {
                 assert_eq!(
-                    out_batch[probe * n + c], out_row[c],
+                    out_batch[probe * n + c],
+                    out_row[c],
                     "row {probe} col {c}: batched m>1 must match the m=1 path"
                 );
             }
         }
     }
-
 
     use super::super::blocks::*;
     use super::super::dequantize::dequantize_row_q4_k;

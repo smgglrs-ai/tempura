@@ -287,7 +287,8 @@ unsafe fn ggml_vec_dot_q4_0_q8_0_neon(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]
         let sum_q8_hi = vaddvq_s32(vdotq_s32(mzero, q8bytes.1, ones));
 
         let sumi = vaddvq_s32(vdotq_s32(mzero, q4_lo, q8bytes.0)) - 8 * sum_q8_lo
-            + vaddvq_s32(vdotq_s32(mzero, q4_hi, q8bytes.1)) - 8 * sum_q8_hi;
+            + vaddvq_s32(vdotq_s32(mzero, q4_hi, q8bytes.1))
+            - 8 * sum_q8_hi;
 
         sumf += sumi as f32 * d;
     }
@@ -331,7 +332,8 @@ mod tests {
         for k in [256usize, 512, 4096, 11008] {
             let x: Vec<BlockQ4K> = (0..k / 256).map(|_| make_q4k(&mut rng)).collect();
             let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q4_k_q8_k_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q4_k_q8_k(k, &x, &y) };
             check_close(got, want, 1e-5, &format!("q4_K_q8_K k={k}"));
         }
@@ -343,7 +345,8 @@ mod tests {
         for k in [256usize, 512, 4096, 11008] {
             let x: Vec<BlockQ6K> = (0..k / 256).map(|_| make_q6k(&mut rng)).collect();
             let y: Vec<BlockQ8K> = (0..k / 256).map(|_| make_q8k(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q6_k_q8_k_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q6_k_q8_k(k, &x, &y) };
             check_close(got, want, 1e-5, &format!("q6_K_q8_K k={k}"));
         }
@@ -355,7 +358,8 @@ mod tests {
         for k in [32usize, 4096, 11008] {
             let x: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
             let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q8_0_q8_0_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q8_0_q8_0_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q8_0_q8_0(k, &x, &y) };
             // integer-exact in the quantized domain, single f32 mult per block
             assert_eq!(got, want, "q8_0_q8_0 k={k}");
@@ -368,7 +372,8 @@ mod tests {
         for k in [32usize, 4096, 11008] {
             let x: Vec<BlockQ4_0> = (0..k / 32).map(|_| make_q4_0(&mut rng)).collect();
             let y: Vec<BlockQ8_0> = (0..k / 32).map(|_| make_q8_0(&mut rng)).collect();
-            let want = super::super::quants_llama_generic::ggml_vec_dot_q4_0_q8_0_generic(k, &x, &y);
+            let want =
+                super::super::quants_llama_generic::ggml_vec_dot_q4_0_q8_0_generic(k, &x, &y);
             let got = unsafe { ggml_vec_dot_q4_0_q8_0(k, &x, &y) };
             assert_eq!(got, want, "q4_0_q8_0 k={k}");
         }

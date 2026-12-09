@@ -38,9 +38,7 @@ pub const BLOCK_IQP_X8_SIZE: usize =
 // = 32 + 32 + 128 + 2048 = 2240
 
 const _: () = {
-    assert!(
-        std::mem::size_of::<BlockIqpX8>() == BLOCK_IQP_X8_SIZE,
-    );
+    assert!(std::mem::size_of::<BlockIqpX8>() == BLOCK_IQP_X8_SIZE,);
 };
 
 // -- IqType enum for decode dispatch -------------------------------------------
@@ -101,8 +99,8 @@ unsafe fn iqp_sign_mask(sv: __m256i) -> __m256i {
 #[target_feature(enable = "avx2")]
 unsafe fn iqp_sign_bytes(signs: u32) -> __m256i {
     let bcast = _mm256_setr_epi8(
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
-        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
     );
     _mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), bcast)
 }
@@ -118,14 +116,7 @@ unsafe fn iqp_apply_signs(x: __m256i, m: __m256i) -> __m256i {
 
 /// 32 values from four 8-byte grid entries, sign byte l of signs applied to
 /// group l.
-unsafe fn iqp_store_signed_x8(
-    dst: *mut i8,
-    g0: u64,
-    g1: u64,
-    g2: u64,
-    g3: u64,
-    signs: u32,
-) {
+unsafe fn iqp_store_signed_x8(dst: *mut i8, g0: u64, g1: u64, g2: u64, g3: u64, signs: u32) {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") {
@@ -137,27 +128,13 @@ unsafe fn iqp_store_signed_x8(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn iqp_store_signed_x8_avx2(
-    dst: *mut i8,
-    g0: u64,
-    g1: u64,
-    g2: u64,
-    g3: u64,
-    signs: u32,
-) {
+unsafe fn iqp_store_signed_x8_avx2(dst: *mut i8, g0: u64, g1: u64, g2: u64, g3: u64, signs: u32) {
     let g = _mm256_set_epi64x(g3 as i64, g2 as i64, g1 as i64, g0 as i64);
     let m = iqp_sign_mask(iqp_sign_bytes(signs));
     _mm256_storeu_si256(dst as *mut __m256i, iqp_apply_signs(g, m));
 }
 
-unsafe fn iqp_store_signed_x8_scalar(
-    dst: *mut i8,
-    g0: u64,
-    g1: u64,
-    g2: u64,
-    g3: u64,
-    signs: u32,
-) {
+unsafe fn iqp_store_signed_x8_scalar(dst: *mut i8, g0: u64, g1: u64, g2: u64, g3: u64, signs: u32) {
     let g = [g0, g1, g2, g3];
     for l in 0..4 {
         let grid = g[l].to_le_bytes();
@@ -212,8 +189,8 @@ unsafe fn iqp_store_signed_x4_avx2(
     signs: u32,
 ) {
     let g = _mm256_setr_epi32(
-        g0a as i32, g0b as i32, g1a as i32, g1b as i32,
-        g2a as i32, g2b as i32, g3a as i32, g3b as i32,
+        g0a as i32, g0b as i32, g1a as i32, g1b as i32, g2a as i32, g2b as i32, g3a as i32,
+        g3b as i32,
     );
     let m = iqp_sign_mask(iqp_sign_bytes(signs));
     _mm256_storeu_si256(dst as *mut __m256i, iqp_apply_signs(g, m));
@@ -241,9 +218,16 @@ unsafe fn iqp_store_signed_x4_scalar(
         for j in 0..4 {
             let v1 = grid1[j] as i8;
             let v2 = grid2[j] as i8;
-            *dst.add(8 * l + j) = if s & KMASK_IQ2XS[j] != 0 { v1.wrapping_neg() } else { v1 };
-            *dst.add(8 * l + j + 4) =
-                if s & KMASK_IQ2XS[j + 4] != 0 { v2.wrapping_neg() } else { v2 };
+            *dst.add(8 * l + j) = if s & KMASK_IQ2XS[j] != 0 {
+                v1.wrapping_neg()
+            } else {
+                v1
+            };
+            *dst.add(8 * l + j + 4) = if s & KMASK_IQ2XS[j + 4] != 0 {
+                v2.wrapping_neg()
+            } else {
+                v2
+            };
         }
     }
 }
@@ -262,29 +246,18 @@ unsafe fn iqp_store_iq1_x8(dst: *mut i8, g0: u64, g1: u64, g2: u64, g3: u64, del
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn iqp_store_iq1_x8_avx2(
-    dst: *mut i8,
-    g0: u64,
-    g1: u64,
-    g2: u64,
-    g3: u64,
-    deltas: u32,
-) {
+unsafe fn iqp_store_iq1_x8_avx2(dst: *mut i8, g0: u64, g1: u64, g2: u64, g3: u64, deltas: u32) {
     let mut g = _mm256_set_epi64x(g3 as i64, g2 as i64, g1 as i64, g0 as i64);
     g = _mm256_add_epi8(g, g);
     g = _mm256_add_epi8(g, g);
     g = _mm256_add_epi8(g, g);
-    _mm256_storeu_si256(dst as *mut __m256i, _mm256_add_epi8(g, iqp_sign_bytes(deltas)));
+    _mm256_storeu_si256(
+        dst as *mut __m256i,
+        _mm256_add_epi8(g, iqp_sign_bytes(deltas)),
+    );
 }
 
-unsafe fn iqp_store_iq1_x8_scalar(
-    dst: *mut i8,
-    g0: u64,
-    g1: u64,
-    g2: u64,
-    g3: u64,
-    deltas: u32,
-) {
+unsafe fn iqp_store_iq1_x8_scalar(dst: *mut i8, g0: u64, g1: u64, g2: u64, g3: u64, deltas: u32) {
     let g = [g0, g1, g2, g3];
     for l in 0..4 {
         let grid_bytes = g[l].to_le_bytes();
@@ -318,7 +291,10 @@ unsafe fn iqp_store_iq4_x32_avx2(dst: *mut i8, qs: *const u8) {
     let q = _mm_loadu_si128(qs as *const __m128i);
     let lut = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
     let m4 = _mm_set1_epi8(0xf);
-    _mm_storeu_si128(dst as *mut __m128i, _mm_shuffle_epi8(lut, _mm_and_si128(q, m4)));
+    _mm_storeu_si128(
+        dst as *mut __m128i,
+        _mm_shuffle_epi8(lut, _mm_and_si128(q, m4)),
+    );
     _mm_storeu_si128(
         dst.add(16) as *mut __m128i,
         _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m4)),
@@ -327,12 +303,7 @@ unsafe fn iqp_store_iq4_x32_avx2(dst: *mut i8, qs: *const u8) {
 
 // -- Decode functions ----------------------------------------------------------
 
-unsafe fn iqp_decode_iq2_xxs(
-    vx: *const u8,
-    vals: *mut i8,
-    iscales: *mut i8,
-    dfac: *mut f32,
-) {
+unsafe fn iqp_decode_iq2_xxs(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac: *mut f32) {
     let x = &*(vx as *const BlockIQ2XXS);
     *dfac = f16_to_f32(x.d) * 0.125;
 
@@ -371,12 +342,7 @@ unsafe fn iqp_decode_iq2_xxs(
     }
 }
 
-unsafe fn iqp_decode_iq2_xs(
-    vx: *const u8,
-    vals: *mut i8,
-    iscales: *mut i8,
-    dfac: *mut f32,
-) {
+unsafe fn iqp_decode_iq2_xs(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac: *mut f32) {
     let x = &*(vx as *const BlockIQ2XS);
     *dfac = f16_to_f32(x.d) * 0.125;
 
@@ -405,12 +371,7 @@ unsafe fn iqp_decode_iq2_xs(
     }
 }
 
-unsafe fn iqp_decode_iq2_s(
-    vx: *const u8,
-    vals: *mut i8,
-    iscales: *mut i8,
-    dfac: *mut f32,
-) {
+unsafe fn iqp_decode_iq2_s(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac: *mut f32) {
     let x = &*(vx as *const BlockIQ2S);
     *dfac = f16_to_f32(x.d) * 0.125;
 
@@ -444,12 +405,7 @@ unsafe fn iqp_decode_iq2_s(
     }
 }
 
-unsafe fn iqp_decode_iq3_xxs(
-    vx: *const u8,
-    vals: *mut i8,
-    iscales: *mut i8,
-    dfac: *mut f32,
-) {
+unsafe fn iqp_decode_iq3_xxs(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac: *mut f32) {
     let x = &*(vx as *const BlockIQ3XXS);
     *dfac = f16_to_f32(x.d) * 0.25;
 
@@ -486,12 +442,7 @@ unsafe fn iqp_decode_iq3_xxs(
     }
 }
 
-unsafe fn iqp_decode_iq3_s(
-    vx: *const u8,
-    vals: *mut i8,
-    iscales: *mut i8,
-    dfac: *mut f32,
-) {
+unsafe fn iqp_decode_iq3_s(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac: *mut f32) {
     let x = &*(vx as *const BlockIQ3S);
     *dfac = f16_to_f32(x.d);
 
@@ -550,12 +501,7 @@ unsafe fn iqp_decode_iq3_s(
 
 /// dequantize_row_iq1_* computes y = dl * (grid[j] + delta) with delta =
 /// +-1/8, so the panel stores 8 * grid[j] +- 1 and folds the /8 into dfac.
-unsafe fn iqp_decode_iq1_s(
-    vx: *const u8,
-    vals: *mut i8,
-    iscales: *mut i8,
-    dfac: *mut f32,
-) {
+unsafe fn iqp_decode_iq1_s(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac: *mut f32) {
     let x = &*(vx as *const BlockIQ1S);
     *dfac = f16_to_f32(x.d) * 0.125;
 
@@ -591,12 +537,7 @@ unsafe fn iqp_decode_iq1_s(
     }
 }
 
-unsafe fn iqp_decode_iq1_m(
-    vx: *const u8,
-    vals: *mut i8,
-    iscales: *mut i8,
-    dfac: *mut f32,
-) {
+unsafe fn iqp_decode_iq1_m(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac: *mut f32) {
     let x = &*(vx as *const BlockIQ1M);
 
     // block_iq1_m has no d field -- the fp16 super-block scale is spread over
@@ -616,10 +557,8 @@ unsafe fn iqp_decode_iq1_m(
 
     for ib in 0..(QK_K / 32) {
         let sc_ib = sc[ib / 2];
-        *iscales.add(2 * ib) =
-            (2 * ((sc_ib >> (6 * (ib % 2) as u32 + 0)) & 0x7) + 1) as i8;
-        *iscales.add(2 * ib + 1) =
-            (2 * ((sc_ib >> (6 * (ib % 2) as u32 + 3)) & 0x7) + 1) as i8;
+        *iscales.add(2 * ib) = (2 * ((sc_ib >> (6 * (ib % 2) as u32 + 0)) & 0x7) + 1) as i8;
+        *iscales.add(2 * ib + 1) = (2 * ((sc_ib >> (6 * (ib % 2) as u32 + 3)) & 0x7) + 1) as i8;
 
         let qh0 = x.qh[qh_off];
         let qh1 = x.qh[qh_off + 1];
@@ -648,12 +587,7 @@ unsafe fn iqp_decode_iq1_m(
     }
 }
 
-unsafe fn iqp_decode_iq4_xs(
-    vx: *const u8,
-    vals: *mut i8,
-    iscales: *mut i8,
-    dfac: *mut f32,
-) {
+unsafe fn iqp_decode_iq4_xs(vx: *const u8, vals: *mut i8, iscales: *mut i8, dfac: *mut f32) {
     let x = &*(vx as *const BlockIQ4XS);
     *dfac = f16_to_f32(x.d);
 
@@ -697,11 +631,7 @@ pub unsafe fn iqp_decode_superblock(
 /// 8x8 int32 transpose of the 32-column group starting at column `off`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn iqp_interleave_x8(
-    dst: *mut i8,
-    vals: &[[i8; QK_K]; IQP_NB_ROWS],
-    off: usize,
-) {
+unsafe fn iqp_interleave_x8(dst: *mut i8, vals: &[[i8; QK_K]; IQP_NB_ROWS], off: usize) {
     let mut v = [_mm256_setzero_si256(); IQP_NB_ROWS];
     for r in 0..IQP_NB_ROWS {
         v[r] = _mm256_loadu_si256(vals[r][off..].as_ptr() as *const __m256i);
@@ -725,14 +655,38 @@ unsafe fn iqp_interleave_x8(
     let b6 = _mm256_unpacklo_epi64(a5, a7);
     let b7 = _mm256_unpackhi_epi64(a5, a7);
 
-    _mm256_storeu_si256(dst.add(0 * 32) as *mut __m256i, _mm256_permute2x128_si256(b0, b4, 0x20));
-    _mm256_storeu_si256(dst.add(1 * 32) as *mut __m256i, _mm256_permute2x128_si256(b1, b5, 0x20));
-    _mm256_storeu_si256(dst.add(2 * 32) as *mut __m256i, _mm256_permute2x128_si256(b2, b6, 0x20));
-    _mm256_storeu_si256(dst.add(3 * 32) as *mut __m256i, _mm256_permute2x128_si256(b3, b7, 0x20));
-    _mm256_storeu_si256(dst.add(4 * 32) as *mut __m256i, _mm256_permute2x128_si256(b0, b4, 0x31));
-    _mm256_storeu_si256(dst.add(5 * 32) as *mut __m256i, _mm256_permute2x128_si256(b1, b5, 0x31));
-    _mm256_storeu_si256(dst.add(6 * 32) as *mut __m256i, _mm256_permute2x128_si256(b2, b6, 0x31));
-    _mm256_storeu_si256(dst.add(7 * 32) as *mut __m256i, _mm256_permute2x128_si256(b3, b7, 0x31));
+    _mm256_storeu_si256(
+        dst.add(0 * 32) as *mut __m256i,
+        _mm256_permute2x128_si256(b0, b4, 0x20),
+    );
+    _mm256_storeu_si256(
+        dst.add(1 * 32) as *mut __m256i,
+        _mm256_permute2x128_si256(b1, b5, 0x20),
+    );
+    _mm256_storeu_si256(
+        dst.add(2 * 32) as *mut __m256i,
+        _mm256_permute2x128_si256(b2, b6, 0x20),
+    );
+    _mm256_storeu_si256(
+        dst.add(3 * 32) as *mut __m256i,
+        _mm256_permute2x128_si256(b3, b7, 0x20),
+    );
+    _mm256_storeu_si256(
+        dst.add(4 * 32) as *mut __m256i,
+        _mm256_permute2x128_si256(b0, b4, 0x31),
+    );
+    _mm256_storeu_si256(
+        dst.add(5 * 32) as *mut __m256i,
+        _mm256_permute2x128_si256(b1, b5, 0x31),
+    );
+    _mm256_storeu_si256(
+        dst.add(6 * 32) as *mut __m256i,
+        _mm256_permute2x128_si256(b2, b6, 0x31),
+    );
+    _mm256_storeu_si256(
+        dst.add(7 * 32) as *mut __m256i,
+        _mm256_permute2x128_si256(b3, b7, 0x31),
+    );
 }
 
 // -- Panel decode --------------------------------------------------------------
@@ -861,10 +815,26 @@ unsafe fn iqp_acc_block(b: &BlockIqpX8, a: &BlockQ8K) -> __m256i {
         let yv = iqp_load_y(a.qs.as_ptr().add(sb * 16));
         let mut isum = _mm256_setzero_si256();
 
-        isum = iqp_dot4(isum, _mm256_loadu_si256(qs.add(0) as *const __m256i), _mm256_shuffle_epi32(yv, 0x00));
-        isum = iqp_dot4(isum, _mm256_loadu_si256(qs.add(32) as *const __m256i), _mm256_shuffle_epi32(yv, 0x55));
-        isum = iqp_dot4(isum, _mm256_loadu_si256(qs.add(64) as *const __m256i), _mm256_shuffle_epi32(yv, 0xAA));
-        isum = iqp_dot4(isum, _mm256_loadu_si256(qs.add(96) as *const __m256i), _mm256_shuffle_epi32(yv, 0xFF));
+        isum = iqp_dot4(
+            isum,
+            _mm256_loadu_si256(qs.add(0) as *const __m256i),
+            _mm256_shuffle_epi32(yv, 0x00),
+        );
+        isum = iqp_dot4(
+            isum,
+            _mm256_loadu_si256(qs.add(32) as *const __m256i),
+            _mm256_shuffle_epi32(yv, 0x55),
+        );
+        isum = iqp_dot4(
+            isum,
+            _mm256_loadu_si256(qs.add(64) as *const __m256i),
+            _mm256_shuffle_epi32(yv, 0xAA),
+        );
+        isum = iqp_dot4(
+            isum,
+            _mm256_loadu_si256(qs.add(96) as *const __m256i),
+            _mm256_shuffle_epi32(yv, 0xFF),
+        );
 
         sumi = _mm256_add_epi32(
             sumi,
@@ -978,8 +948,8 @@ pub unsafe fn iqp_gemv_8x8_q8_k_generic(
                     }
                 }
                 for j in 0..NCOLS {
-                    sumi[j] = sumi[j]
-                        .wrapping_add(isum[j].wrapping_mul(bl.iscales[sb * 8 + j] as i32));
+                    sumi[j] =
+                        sumi[j].wrapping_add(isum[j].wrapping_mul(bl.iscales[sb * 8 + j] as i32));
                 }
             }
 
@@ -1029,9 +999,8 @@ unsafe fn iqp_gemm_tile_4_generic(
                         }
                     }
                     for j in 0..NCOLS {
-                        sumi[j] = sumi[j].wrapping_add(
-                            isum[j].wrapping_mul(bl.iscales[sb * 8 + j] as i32),
-                        );
+                        sumi[j] = sumi[j]
+                            .wrapping_add(isum[j].wrapping_mul(bl.iscales[sb * 8 + j] as i32));
                     }
                 }
 

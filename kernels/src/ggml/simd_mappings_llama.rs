@@ -95,11 +95,23 @@ pub const F32_STEP: usize = 32;
 ))]
 pub const F32_ARR: usize = 8;
 
-#[cfg(not(any(target_feature = "sse3", target_feature = "avx2", target_feature = "avx512f")))]
+#[cfg(not(any(
+    target_feature = "sse3",
+    target_feature = "avx2",
+    target_feature = "avx512f"
+)))]
 pub const F32_EPR: usize = 1;
-#[cfg(not(any(target_feature = "sse3", target_feature = "avx2", target_feature = "avx512f")))]
+#[cfg(not(any(
+    target_feature = "sse3",
+    target_feature = "avx2",
+    target_feature = "avx512f"
+)))]
 pub const F32_STEP: usize = 1;
-#[cfg(not(any(target_feature = "sse3", target_feature = "avx2", target_feature = "avx512f")))]
+#[cfg(not(any(
+    target_feature = "sse3",
+    target_feature = "avx2",
+    target_feature = "avx512f"
+)))]
 pub const F32_ARR: usize = 1;
 
 // -- GEMM register tile constants -------------------------------------------
@@ -194,10 +206,7 @@ pub mod avx2 {
     //   res = _mm_cvtss_f32(_mm_hadd_ps(t1, t1))
     #[inline(always)]
     pub unsafe fn f32x8_reduce_one(x: __m256) -> f32 {
-        let t0 = _mm_add_ps(
-            _mm256_castps256_ps128(x),
-            _mm256_extractf128_ps(x, 1),
-        );
+        let t0 = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
         let t1 = _mm_hadd_ps(t0, t0);
         _mm_cvtss_f32(_mm_hadd_ps(t1, t1))
     }

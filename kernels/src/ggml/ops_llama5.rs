@@ -10,12 +10,19 @@
 /// Sums all f16 elements across a 4-D tensor (thread 0 only).
 pub fn sum_f16(
     src: &[u16], // f16 bits, row-major
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
     // strides in bytes; nb00 == 2 is assumed
-    nb01: usize, nb02: usize, nb03: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
     ith: usize,
 ) -> f32 {
-    if ith != 0 { return 0.0; }
+    if ith != 0 {
+        return 0.0;
+    }
     let mut sum = 0.0f32;
     for i03 in 0..ne03 {
         for i02 in 0..ne02 {
@@ -34,11 +41,18 @@ pub fn sum_f16(
 /// Same as sum_f16 but for bf16 (bfloat16) represented as u16 bits.
 pub fn sum_bf16(
     src: &[u16], // bf16 bits, row-major
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
-    nb01: usize, nb02: usize, nb03: usize,
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
     ith: usize,
 ) -> f32 {
-    if ith != 0 { return 0.0; }
+    if ith != 0 {
+        return 0.0;
+    }
     let mut sum = 0.0f32;
     for i03 in 0..ne03 {
         for i02 in 0..ne02 {
@@ -63,13 +77,21 @@ pub fn sum_bf16(
 /// Both are contiguous with element size 2 bytes.
 /// Thread 0 only; not parallelised in the original either.
 pub fn repeat_f16(
-    src: &[u16],    // f16/bf16/i16 bits -- treated as opaque 16-bit
+    src: &[u16], // f16/bf16/i16 bits -- treated as opaque 16-bit
     dst: &mut [u16],
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
-    ne0:  usize, ne1:  usize, ne2:  usize, ne3:  usize,
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
+    ne3: usize,
     ith: usize,
 ) {
-    if ith != 0 { return; }
+    if ith != 0 {
+        return;
+    }
     let nr0 = ne0 / ne00;
     let nr1 = ne1 / ne01;
     let nr2 = ne2 / ne02;
@@ -81,13 +103,14 @@ pub fn repeat_f16(
                     for i1 in 0..nr1 {
                         for k1 in 0..ne01 {
                             for i0 in 0..nr0 {
-                                let dst_base = (i3*ne03 + k3)*ne2*ne1*ne0
-                                    + (i2*ne02 + k2)*ne1*ne0
-                                    + (i1*ne01 + k1)*ne0
-                                    + i0*ne00;
-                                let src_base = k3*ne02*ne01*ne00 + k2*ne01*ne00 + k1*ne00;
-                                dst[dst_base..dst_base+ne00]
-                                    .copy_from_slice(&src[src_base..src_base+ne00]);
+                                let dst_base = (i3 * ne03 + k3) * ne2 * ne1 * ne0
+                                    + (i2 * ne02 + k2) * ne1 * ne0
+                                    + (i1 * ne01 + k1) * ne0
+                                    + i0 * ne00;
+                                let src_base =
+                                    k3 * ne02 * ne01 * ne00 + k2 * ne01 * ne00 + k1 * ne00;
+                                dst[dst_base..dst_base + ne00]
+                                    .copy_from_slice(&src[src_base..src_base + ne00]);
                             }
                         }
                     }
@@ -104,16 +127,33 @@ pub fn repeat_f16(
 /// Concatenates src0 and src1 along `dim` into dst (element size 2 bytes).
 /// Parallelised over i2 (dim-2 axis).
 pub fn concat_f16(
-    src0: &[u16], src1: &[u16], dst: &mut [u16],
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
-    ne10: usize, ne11: usize, ne12: usize, ne13: usize,
-    ne0:  usize, ne1:  usize, ne2:  usize, ne3:  usize,
+    src0: &[u16],
+    src1: &[u16],
+    dst: &mut [u16],
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
+    ne10: usize,
+    ne11: usize,
+    ne12: usize,
+    ne13: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
+    ne3: usize,
     dim: usize,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     assert!(dim < 4);
     let mut o = [0usize; 4];
-    o[dim] = match dim { 0 => ne00, 1 => ne01, 2 => ne02, _ => ne03 };
+    o[dim] = match dim {
+        0 => ne00,
+        1 => ne01,
+        2 => ne02,
+        _ => ne03,
+    };
 
     // Copy from src0
     for i3 in 0..ne03 {
@@ -121,10 +161,10 @@ pub fn concat_f16(
         while i2 < ne02 {
             for i1 in 0..ne01 {
                 for i0 in 0..ne00 {
-                    let si = i3*ne02*ne01*ne00 + i2*ne01*ne00 + i1*ne00 + i0;
-                    let di = i3*ne3*ne2*ne1*ne0 / ne3 + i2*ne1*ne0 + i1*ne0 + i0;
+                    let si = i3 * ne02 * ne01 * ne00 + i2 * ne01 * ne00 + i1 * ne00 + i0;
+                    let di = i3 * ne3 * ne2 * ne1 * ne0 / ne3 + i2 * ne1 * ne0 + i1 * ne0 + i0;
                     // simple contiguous index: dst[i3*ne2*ne1*ne0 + i2*ne1*ne0 + i1*ne0 + i0]
-                    let di = i3*(ne2*ne1*ne0) + i2*(ne1*ne0) + i1*ne0 + i0;
+                    let di = i3 * (ne2 * ne1 * ne0) + i2 * (ne1 * ne0) + i1 * ne0 + i0;
                     dst[di] = src0[si];
                 }
             }
@@ -138,10 +178,10 @@ pub fn concat_f16(
         while i2 < ne12 {
             for i1 in 0..ne11 {
                 for i0 in 0..ne10 {
-                    let si = i3*(ne12*ne11*ne10) + i2*(ne11*ne10) + i1*ne10 + i0;
-                    let di = (i3 + o[3])*(ne2*ne1*ne0)
-                        + (i2 + o[2])*(ne1*ne0)
-                        + (i1 + o[1])*ne0
+                    let si = i3 * (ne12 * ne11 * ne10) + i2 * (ne11 * ne10) + i1 * ne10 + i0;
+                    let di = (i3 + o[3]) * (ne2 * ne1 * ne0)
+                        + (i2 + o[2]) * (ne1 * ne0)
+                        + (i1 + o[1]) * ne0
                         + (i0 + o[0]);
                     dst[di] = src1[si];
                 }
@@ -161,13 +201,21 @@ pub fn concat_f16(
 pub fn set_f32(
     src1: &[f32],
     dst: &mut [f32],
-    ne10: usize, ne11: usize, ne12: usize, ne13: usize,
+    ne10: usize,
+    ne11: usize,
+    ne12: usize,
+    ne13: usize,
     // strides for src1 in bytes (nb10 == 4 assumed)
-    nb11: usize, nb12: usize, nb13: usize,
+    nb11: usize,
+    nb12: usize,
+    nb13: usize,
     // strides for dst view in bytes (nb0 == 4 assumed)
-    dst_nb1: usize, dst_nb2: usize, dst_nb3: usize,
+    dst_nb1: usize,
+    dst_nb2: usize,
+    dst_nb3: usize,
     offset_bytes: usize,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let nr = ne13 * ne12 * ne11;
     let dr = (nr + nth - 1) / nth;
@@ -190,11 +238,19 @@ pub fn set_f32(
 pub fn set_i32(
     src1: &[i32],
     dst: &mut [i32],
-    ne10: usize, ne11: usize, ne12: usize, ne13: usize,
-    nb11: usize, nb12: usize, nb13: usize,
-    dst_nb1: usize, dst_nb2: usize, dst_nb3: usize,
+    ne10: usize,
+    ne11: usize,
+    ne12: usize,
+    ne13: usize,
+    nb11: usize,
+    nb12: usize,
+    nb13: usize,
+    dst_nb1: usize,
+    dst_nb2: usize,
+    dst_nb3: usize,
     offset_bytes: usize,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let nr = ne13 * ne12 * ne11;
     let dr = (nr + nth - 1) / nth;
@@ -219,13 +275,21 @@ pub fn get_rows_f16(
     src0: &[u16], // f16 weights [ne01 x ne00] (+batch dims)
     src1: &[i32], // row indices [ne10 x ne11 x ne12]
     dst: &mut [f32],
-    ne00: usize, ne01: usize,
-    ne10: usize, ne11: usize, ne12: usize,
+    ne00: usize,
+    ne01: usize,
+    ne10: usize,
+    ne11: usize,
+    ne12: usize,
     // strides for src0 in bytes (nb00==2 assumed)
-    nb01: usize, nb02: usize, nb03: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
     // strides for dst in bytes (nb0==4 assumed)
-    nb1: usize, nb2: usize, nb3: usize,
-    ith: usize, nth: usize,
+    nb1: usize,
+    nb2: usize,
+    nb3: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let nr = ne12 * ne11 * ne10;
     let dr = (nr + nth - 1) / nth;
@@ -252,11 +316,19 @@ pub fn get_rows_bf16(
     src0: &[u16], // bf16 weights
     src1: &[i32],
     dst: &mut [f32],
-    ne00: usize, ne01: usize,
-    ne10: usize, ne11: usize, ne12: usize,
-    nb01: usize, nb02: usize, nb03: usize,
-    nb1: usize, nb2: usize, nb3: usize,
-    ith: usize, nth: usize,
+    ne00: usize,
+    ne01: usize,
+    ne10: usize,
+    ne11: usize,
+    ne12: usize,
+    nb01: usize,
+    nb02: usize,
+    nb03: usize,
+    nb1: usize,
+    nb2: usize,
+    nb3: usize,
+    ith: usize,
+    nth: usize,
 ) {
     let nr = ne12 * ne11 * ne10;
     let dr = (nr + nth - 1) / nth;
@@ -286,13 +358,24 @@ pub fn get_rows_bf16(
 pub fn pad_f32(
     src: &[f32],
     dst: &mut [f32],
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
-    ne0: usize, ne1: usize, ne2: usize, ne3: usize,
-    lp0: i64, _rp0: i64,
-    lp1: i64, _rp1: i64,
-    lp2: i64, _rp2: i64,
-    lp3: i64, _rp3: i64,
-    ith: usize, nth: usize,
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
+    ne3: usize,
+    lp0: i64,
+    _rp0: i64,
+    lp1: i64,
+    _rp1: i64,
+    lp2: i64,
+    _rp2: i64,
+    lp3: i64,
+    _rp3: i64,
+    ith: usize,
+    nth: usize,
 ) {
     for i2 in 0..ne2 {
         let mut i1 = ith;
@@ -304,10 +387,14 @@ pub fn pad_f32(
                     let s1 = i1 as i64 - lp1;
                     let s2 = i2 as i64 - lp2;
                     let s3 = i3 as i64 - lp3;
-                    if s0 >= 0 && s0 < ne00 as i64
-                        && s1 >= 0 && s1 < ne01 as i64
-                        && s2 >= 0 && s2 < ne02 as i64
-                        && s3 >= 0 && s3 < ne03 as i64
+                    if s0 >= 0
+                        && s0 < ne00 as i64
+                        && s1 >= 0
+                        && s1 < ne01 as i64
+                        && s2 >= 0
+                        && s2 < ne02 as i64
+                        && s3 >= 0
+                        && s3 < ne03 as i64
                     {
                         let src_idx = s3 as usize * (ne02 * ne01 * ne00)
                             + s2 as usize * (ne01 * ne00)
@@ -328,13 +415,24 @@ pub fn pad_f32(
 pub fn pad_circular_f32(
     src: &[f32],
     dst: &mut [f32],
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
-    ne0: usize, ne1: usize, ne2: usize, ne3: usize,
-    lp0: i64, _rp0: i64,
-    lp1: i64, _rp1: i64,
-    lp2: i64, _rp2: i64,
-    lp3: i64, _rp3: i64,
-    ith: usize, nth: usize,
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
+    ne3: usize,
+    lp0: i64,
+    _rp0: i64,
+    lp1: i64,
+    _rp1: i64,
+    lp2: i64,
+    _rp2: i64,
+    lp3: i64,
+    _rp3: i64,
+    ith: usize,
+    nth: usize,
 ) {
     fn wrap(i: i64, n: usize) -> usize {
         let n = n as i64;
@@ -350,7 +448,7 @@ pub fn pad_circular_f32(
                     let s1 = wrap(i1 as i64 - lp1, ne01);
                     let s2 = wrap(i2 as i64 - lp2, ne02);
                     let s3 = wrap(i3 as i64 - lp3, ne03);
-                    let src_idx = s3*(ne02*ne01*ne00) + s2*(ne01*ne00) + s1*ne00 + s0;
+                    let src_idx = s3 * (ne02 * ne01 * ne00) + s2 * (ne01 * ne00) + s1 * ne00 + s0;
                     dst[dst_idx] = src[src_idx];
                 }
             }
@@ -367,12 +465,22 @@ pub fn pad_circular_f32(
 pub fn roll_f32(
     src: &[f32],
     dst: &mut [f32],
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
     // strides in bytes for src (assumed contiguous: nb00=4, nb01=4*ne00, ...)
     // For simplicity we assume contiguous layout matching the strides.
-    ne0: usize, ne1: usize, ne2: usize, ne3: usize,
-    s0: i64, s1: i64, s2: i64, s3: i64,
-    ith: usize, nth: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
+    ne3: usize,
+    s0: i64,
+    s1: i64,
+    s2: i64,
+    s3: i64,
+    ith: usize,
+    nth: usize,
 ) {
     fn wrap_idx(i: i64, n: usize) -> usize {
         let n = n as i64;
@@ -412,10 +520,12 @@ pub fn roll_f32(
 pub fn argsort_f32(
     src: &[f32],
     dst: &mut [i32],
-    ne0: usize, ne01: usize, // ne0=output cols, ne01=src cols (must equal ne0)
-    nr: usize,  // number of rows
+    ne0: usize,
+    ne01: usize, // ne0=output cols, ne01=src cols (must equal ne0)
+    nr: usize,   // number of rows
     ascending: bool,
-    ith: usize, nth: usize,
+    ith: usize,
+    nth: usize,
 ) {
     assert_eq!(ne0, ne01);
     let mut i = ith;
@@ -451,16 +561,19 @@ pub fn argsort_f32(
 pub fn top_k_f32(
     src: &[f32],
     dst: &mut [i32],
-    ne00: usize, // source row length
+    ne00: usize,  // source row length
     top_k: usize, // output row length = top_k
-    nr: usize,   // number of rows
-    ith: usize, nth: usize,
+    nr: usize,    // number of rows
+    ith: usize,
+    nth: usize,
 ) {
     let mut tmp = vec![0i32; ne00];
     let mut i = ith;
     while i < nr {
         let src_row = &src[i * ne00..(i + 1) * ne00];
-        for j in 0..ne00 { tmp[j] = j as i32; }
+        for j in 0..ne00 {
+            tmp[j] = j as i32;
+        }
         // partial sort: top_k largest first (desc by src value)
         tmp[..ne00].sort_by(|&a, &b| {
             src_row[b as usize]
@@ -488,7 +601,9 @@ pub fn get_rel_pos_f16(
     src0: &[u16], // f16 bits
     dst: &mut [u16],
     ne00: usize,
-    ne0: usize, ne1: usize, ne2: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
 ) {
     let w = ne1;
     for i2 in 0..ne2 {
@@ -510,9 +625,14 @@ pub fn pad_reflect_1d_f32(
     src: &[f32],
     dst: &mut [f32],
     ne00: usize, // source row length
-    ne0: usize, ne1: usize, ne2: usize, ne3: usize,
-    p0: usize, p1: usize,
-    ith: usize, nth: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
+    ne3: usize,
+    p0: usize,
+    p1: usize,
+    ith: usize,
+    nth: usize,
 ) {
     for i3 in 0..ne3 {
         for i2 in 0..ne2 {

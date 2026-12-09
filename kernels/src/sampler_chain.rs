@@ -440,8 +440,7 @@ mod tests {
             mirostat.apply(&mut logits2, &[]);
 
             // Repetition penalty: positive logits of repeated tokens shrink.
-            let mut logits3: [f32; 8] =
-                std::array::from_fn(|_| rng.random_range(0.1f32..50.0));
+            let mut logits3: [f32; 8] = std::array::from_fn(|_| rng.random_range(0.1f32..50.0));
             let original = logits3;
             let token_idx = rng.random_range(0u32..8) as usize;
             let mut penalizer = RepetitionPenalizer {

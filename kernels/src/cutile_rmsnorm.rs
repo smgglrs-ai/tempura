@@ -37,7 +37,11 @@ impl RmsnormScratch {
     /// Empty scratch (no buffers yet) -- the no-graph batch decode path
     /// lazily allocates per (norm site, batch size) on first use.
     pub fn empty() -> Self {
-        Self { sum_t: None, scale_t: None, out_t: None }
+        Self {
+            sum_t: None,
+            scale_t: None,
+            out_t: None,
+        }
     }
 
     /// Pre-allocate with a single blocking `sync_on` per buffer -- called once
@@ -96,8 +100,8 @@ pub mod kernels {
 
         // Pass 2: scale = rsqrt(sum/H + eps) -- same formula as
         // cutile_rmsnorm_scale.
-        let mean_eps = sum_tile * broadcast_scalar(inv_h, shape![1])
-            + broadcast_scalar(eps, shape![1]);
+        let mean_eps =
+            sum_tile * broadcast_scalar(inv_h, shape![1]) + broadcast_scalar(eps, shape![1]);
         let scale_tile: Tile<f32, { [1] }> = rsqrt(mean_eps, ftz::Disabled);
 
         // Pass 3: apply (x * scale * w) -- same as rmsnorm_apply.
@@ -187,7 +191,8 @@ impl CutileRmsNorm {
 
     /// Initialise with a specific CUDA device ordinal.
     pub fn with_device(ordinal: usize) -> Result<Self> {
-        let device = Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+        let device =
+            Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
         let stream = device
             .primary_context()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?

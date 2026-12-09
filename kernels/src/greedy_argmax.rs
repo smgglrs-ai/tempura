@@ -13,7 +13,7 @@
 //! -- partial_cmp calls them equal, the ordered-key mapping does not.
 
 use crate::{KernelError, Result};
-use cuda_core::{Stream, launch_kernel};
+use cuda_core::{launch_kernel, Stream};
 use cutile::tensor::Tensor;
 use std::ffi::CString;
 use std::sync::Arc;
@@ -162,7 +162,7 @@ const VERIFY_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oxide_argmax
 /// exact ties the higher index wins.
 pub struct GreedyArgmax {
     module: cuda_core::sys::CUmodule,
-    func:   cuda_core::sys::CUfunction,
+    func: cuda_core::sys::CUfunction,
     stream: Arc<Stream>,
     /// True when the loaded module is the Lean-verified oxide build (the
     /// 5-word slice ABI); false for the hand-written PTX (3 raw pointers).
@@ -178,20 +178,16 @@ impl GreedyArgmax {
         // Verified-module selection (lean-swap8 pattern): the oxide PTX when
         // present, the hand-written PTX otherwise. TEMPURA_NO_VERIFIED_ARGMAX=1
         // bisects back to the hand-written kernel.
-        let (ptx_bytes, verified) = if VERIFY_PTX.is_empty()
-            || std::env::var_os("TEMPURA_NO_VERIFIED_ARGMAX").is_some()
-        {
-            (PTX.as_bytes().to_vec(), false)
-        } else {
-            (VERIFY_PTX.to_vec(), true)
-        };
+        let (ptx_bytes, verified) =
+            if VERIFY_PTX.is_empty() || std::env::var_os("TEMPURA_NO_VERIFIED_ARGMAX").is_some() {
+                (PTX.as_bytes().to_vec(), false)
+            } else {
+                (VERIFY_PTX.to_vec(), true)
+            };
         let ptx = CString::new(ptx_bytes).unwrap_or_default();
         let mut module = std::mem::MaybeUninit::uninit();
         let rc = unsafe {
-            cuda_core::sys::cuModuleLoadData(
-                module.as_mut_ptr(),
-                ptx.as_ptr() as *const _,
-            )
+            cuda_core::sys::cuModuleLoadData(module.as_mut_ptr(), ptx.as_ptr() as *const _)
         };
         if rc != CUDA_SUCCESS {
             eprintln!("[greedy-argmax] cuModuleLoadData failed (rc={rc})");
@@ -210,7 +206,11 @@ impl GreedyArgmax {
         }
         eprintln!(
             "[greedy-argmax] loaded {ENTRY}{}",
-            if verified { " (Lean-verified oxide)" } else { "" }
+            if verified {
+                " (Lean-verified oxide)"
+            } else {
+                ""
+            }
         );
         Some(Self {
             module,

@@ -267,10 +267,12 @@ pub mod kernels {
         let t = pid / heads;
         let hd = pid % heads;
         let one = shape![1];
-        let ar: Tile<f32, { [1] }> =
-            alpha_raw.partition(one).load([t * row_stride + alpha_off + hd]);
-        let br: Tile<f32, { [1] }> =
-            beta_raw.partition(one).load([t * row_stride + beta_off + hd]);
+        let ar: Tile<f32, { [1] }> = alpha_raw
+            .partition(one)
+            .load([t * row_stride + alpha_off + hd]);
+        let br: Tile<f32, { [1] }> = beta_raw
+            .partition(one)
+            .load([t * row_stride + beta_off + hd]);
         let dtb: Tile<f32, { [1] }> = dt_bias.partition(one).load([hd]);
         let sa: Tile<f32, { [1] }> = a_log.partition(one).load([hd]);
         let pos1: Tile<f32, { [1] }> = broadcast_scalar(1.0_f32, one);
@@ -310,7 +312,8 @@ pub mod kernels {
             let xt: Tile<f32, { [C] }> = if src_t >= 0 {
                 x.partition(shape![C]).load([src_t * x_cpc + c])
             } else {
-                hist.partition(shape![C]).load([(hist_rows + src_t) * cpc + c])
+                hist.partition(shape![C])
+                    .load([(hist_rows + src_t) * cpc + c])
             };
             let wt: Tile<f32, { [C] }> = w.partition(shape![C]).load([ki * cpc + c]);
             acc = acc + xt * wt;
@@ -365,8 +368,7 @@ pub mod kernels {
         let kh = vh % nk;
         let qt: Tile<f32, { [HD] }> = conv.partition(shape![HD]).load([t * cpc + kh]);
         let kt: Tile<f32, { [HD] }> = conv.partition(shape![HD]).load([t * cpc + nk + kh]);
-        let vt: Tile<f32, { [HD] }> =
-            conv.partition(shape![HD]).load([t * cpc + 2 * nk + vh]);
+        let vt: Tile<f32, { [HD] }> = conv.partition(shape![HD]).load([t * cpc + 2 * nk + vh]);
         let one: Tile<f32, { [HD] }> = broadcast_scalar(1.0_f32, shape![HD]);
         let neg1: Tile<f32, { [HD] }> = broadcast_scalar(-1.0_f32, shape![HD]);
         let q_s: Tile<f32, { [HD] }> = qt * (one / (one + exp(qt * neg1)));
@@ -435,8 +437,7 @@ pub mod kernels {
             let o0: Tile<f32, { [] }> = reduce_sum(s * q_t, 0i32);
             let o: Tile<f32, { [1] }> = o0.reshape(shape![1]) * broadcast_scalar(scale, shape![1]);
             let idx: Tile<i32, { [M] }> = iota(shape![M]);
-            let mask: Tile<bool, { [M] }> =
-                eq_tile(idx, broadcast_scalar(t, shape![M]));
+            let mask: Tile<bool, { [M] }> = eq_tile(idx, broadcast_scalar(t, shape![M]));
             acc = select(mask, o.broadcast(shape![M]), acc);
             t = t + 1;
         }
@@ -498,8 +499,8 @@ pub mod kernels {
         let x: Tile<f32, { [HD] }> = tile2.reshape(shape![HD]);
         let sum0: Tile<f32, { [] }> = reduce_sum(x * x, 0i32);
         let sum1: Tile<f32, { [1] }> = sum0.reshape(shape![1]);
-        let me: Tile<f32, { [1] }> = sum1 * broadcast_scalar(inv_hd, shape![1])
-            + broadcast_scalar(eps, shape![1]);
+        let me: Tile<f32, { [1] }> =
+            sum1 * broadcast_scalar(inv_hd, shape![1]) + broadcast_scalar(eps, shape![1]);
         let sc: Tile<f32, { [1] }> = rsqrt(me, ftz::Disabled);
         let w: Tile<f32, { [HD] }> = norm_w.partition(shape![HD]).load([0i32]);
         let nx: Tile<f32, { [HD] }> =
@@ -556,8 +557,8 @@ pub mod kernels {
         let x: Tile<f32, { [HD] }> = tile2.reshape(shape![HD]);
         let sum0: Tile<f32, { [] }> = reduce_sum(x * x, 0i32);
         let sum1: Tile<f32, { [1] }> = sum0.reshape(shape![1]);
-        let me: Tile<f32, { [1] }> = sum1 * broadcast_scalar(inv_hd, shape![1])
-            + broadcast_scalar(eps, shape![1]);
+        let me: Tile<f32, { [1] }> =
+            sum1 * broadcast_scalar(inv_hd, shape![1]) + broadcast_scalar(eps, shape![1]);
         let sc: Tile<f32, { [1] }> = rsqrt(me, ftz::Disabled);
         let w: Tile<f32, { [HD] }> = norm_w.partition(shape![HD]).load([0i32]);
         let nx: Tile<f32, { [HD] }> =
@@ -619,29 +620,30 @@ impl CutileDeltaNet {
             // memory is fine; the view is non-owning and the pool
             // retains it (a bounded permanent scratch buffer).
             let ctx = stream.context();
-            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }
-                .map_err(err)?;
+            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
             let t: Tensor<f32> = unsafe {
-                Tensor::<f32>::borrow_raw_parts(
-                    ptr,
-                    ctx.clone(),
-                    vec![n as i32],
-                    vec![1],
-                )
+                Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
             };
             return Ok(t);
         }
         if std::env::var("TEMPURA_GDN_BUF_DEBUG").is_ok() {
             eprintln!("[gdn-buf] MISS n={n} (stack empty)");
         }
-        Ok(api::zeros::<f32>(&[n])
-            .sync_on(stream)
-            .map_err(err)?)
+        Ok(api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?)
     }
 
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
         debug_assert_eq!(t.size(), n);
         self.bufs.borrow_mut().entry(n).or_default().push(t);
+    }
+
+    /// Instrumentation (TEMPURA_Q4_POOL_STATS): (size classes, pooled
+    /// buffers, pooled bytes) currently retained by this LIFO pool.
+    pub fn pool_stats(&self) -> (usize, usize, u64) {
+        let b = self.bufs.borrow();
+        let n: usize = b.values().map(|v| v.len()).sum();
+        let bytes: u64 = b.iter().map(|(k, v)| *k as u64 * v.len() as u64 * 4).sum();
+        (b.len(), n, bytes)
     }
 
     /// Largest power-of-two channel tile dividing `conv_dim` (and the
@@ -673,25 +675,24 @@ impl CutileDeltaNet {
         let n = m * heads;
         let a_out = self.take_buf(stream, n)?;
         let b_out = self.take_buf(stream, n)?;
-        let (a_part, b_part, ar, br, dtb, al, _, _, _, _) = unsafe { kernels::gdn_gates(
-            a_out.partition([1]),
-            b_out.partition([1]),
-            flat(alpha_raw)?,
-            flat(beta_raw)?,
-            dt_bias.clone(),
-            a_log.clone(),
-            row_stride as i32,
-            alpha_off as i32,
-            beta_off as i32,
-            heads as i32,
-        )
-        .async_on(stream)
-        .map_err(err)? };
+        let (a_part, b_part, ar, br, dtb, al, _, _, _, _) = unsafe {
+            kernels::gdn_gates(
+                a_out.partition([1]),
+                b_out.partition([1]),
+                flat(alpha_raw)?,
+                flat(beta_raw)?,
+                dt_bias.clone(),
+                a_log.clone(),
+                row_stride as i32,
+                alpha_off as i32,
+                beta_off as i32,
+                heads as i32,
+            )
+            .async_on(stream)
+            .map_err(err)?
+        };
         let _ = (ar, br, dtb, al);
-        Ok((
-            a_part.unpartition(),
-            b_part.unpartition(),
-        ))
+        Ok((a_part.unpartition(), b_part.unpartition()))
     }
 
     /// conv1d (+bias, with history). `x` is the projection output
@@ -711,21 +712,23 @@ impl CutileDeltaNet {
     ) -> Result<Tensor<f32>> {
         let c = Self::conv_tile(proj_cols, conv_dim);
         let out = self.take_buf(stream, m * conv_dim)?;
-        let (out_part, _x, _w, _h, _b, _, _, _, _, _) = unsafe { kernels::gdn_conv(
-            out.partition([c]),
-            flat(x)?,
-            w_t.clone(),
-            hist.clone(),
-            bias.clone(),
-            m as i32,
-            (proj_cols / c) as i32,
-            (conv_dim / c) as i32,
-            (kernel_size - 1) as i32,
-            kernel_size as i32,
-        )
-        .generics(vec![c.to_string()])
-        .async_on(stream)
-        .map_err(err)? };
+        let (out_part, _x, _w, _h, _b, _, _, _, _, _) = unsafe {
+            kernels::gdn_conv(
+                out.partition([c]),
+                flat(x)?,
+                w_t.clone(),
+                hist.clone(),
+                bias.clone(),
+                m as i32,
+                (proj_cols / c) as i32,
+                (conv_dim / c) as i32,
+                (kernel_size - 1) as i32,
+                kernel_size as i32,
+            )
+            .generics(vec![c.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
         Ok(out_part.unpartition())
     }
 
@@ -746,18 +749,20 @@ impl CutileDeltaNet {
         let c = Self::conv_tile(proj_cols, conv_dim);
         let hist_rows = kernel_size - 1;
         debug_assert_eq!(out.size(), hist_rows * conv_dim);
-        let (out_part, _x, _h, _, _, _, _) = unsafe { kernels::gdn_hist_update(
-            out.partition([c]),
-            flat(x)?,
-            hist_in.clone(),
-            m as i32,
-            (proj_cols / c) as i32,
-            (conv_dim / c) as i32,
-            hist_rows as i32,
-        )
-        .generics(vec![c.to_string()])
-        .async_on(stream)
-        .map_err(err)? };
+        let (out_part, _x, _h, _, _, _, _) = unsafe {
+            kernels::gdn_hist_update(
+                out.partition([c]),
+                flat(x)?,
+                hist_in.clone(),
+                m as i32,
+                (proj_cols / c) as i32,
+                (conv_dim / c) as i32,
+                hist_rows as i32,
+            )
+            .generics(vec![c.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
         Ok(out_part.unpartition())
     }
 
@@ -778,19 +783,21 @@ impl CutileDeltaNet {
         let q_out = self.take_buf(stream, n)?;
         let k_out = self.take_buf(stream, n)?;
         let v_out = self.take_buf(stream, n)?;
-        let (q_part, k_part, v_part, conv_back, _, _, _, _) = unsafe { kernels::gdn_post_conv(
-            q_out.partition([hd]),
-            k_out.partition([hd]),
-            v_out.partition([hd]),
-            Arc::new(conv_out.reshape(&[m * conv_dim]).map_err(err)?),
-            eps,
-            heads as i32,
-            nk_heads as i32,
-            (conv_dim / hd) as i32,
-        )
-        .generics(vec![hd.to_string()])
-        .async_on(stream)
-        .map_err(err)? };
+        let (q_part, k_part, v_part, conv_back, _, _, _, _) = unsafe {
+            kernels::gdn_post_conv(
+                q_out.partition([hd]),
+                k_out.partition([hd]),
+                v_out.partition([hd]),
+                Arc::new(conv_out.reshape(&[m * conv_dim]).map_err(err)?),
+                eps,
+                heads as i32,
+                nk_heads as i32,
+                (conv_dim / hd) as i32,
+            )
+            .generics(vec![hd.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
         let conv_back = Arc::try_unwrap(conv_back).expect("gdn_post_conv: conv Arc reclaim");
         self.put_buf(m * conv_dim, conv_back);
         Ok((
@@ -821,26 +828,31 @@ impl CutileDeltaNet {
         let dn_dim = heads * hd;
         let m_pad = next_pow2(m.max(1));
         let out_t = self.take_buf(stream, dn_dim * m_pad)?;
-        let (state_part, out_part, q, k, v, a, b, _, _, _, _, _) = unsafe { kernels::gdn_recurrent(
-            state.partition([hd]),
-            out_t.partition([m_pad]),
-            Arc::new(q),
-            Arc::new(k),
-            Arc::new(v),
-            Arc::new(alpha_g),
-            Arc::new(beta_g),
-            m as i32,
-            heads as i32,
-            hd as i32,
-            (heads * hd) as i32,
-            1.0 / (hd as f32).sqrt(),
-        )
-        .generics(vec![hd.to_string(), m_pad.to_string()])
-        .async_on(stream)
-        .map_err(err)? };
+        let (state_part, out_part, q, k, v, a, b, _, _, _, _, _) = unsafe {
+            kernels::gdn_recurrent(
+                state.partition([hd]),
+                out_t.partition([m_pad]),
+                Arc::new(q),
+                Arc::new(k),
+                Arc::new(v),
+                Arc::new(alpha_g),
+                Arc::new(beta_g),
+                m as i32,
+                heads as i32,
+                hd as i32,
+                (heads * hd) as i32,
+                1.0 / (hd as f32).sqrt(),
+            )
+            .generics(vec![hd.to_string(), m_pad.to_string()])
+            .async_on(stream)
+            .map_err(err)?
+        };
         let n = m * dn_dim;
         for (t, sz) in [(q, n), (k, n), (v, n), (a, m * heads), (b, m * heads)] {
-            self.put_buf(sz, Arc::try_unwrap(t).expect("gdn_recurrent: input Arc reclaim"));
+            self.put_buf(
+                sz,
+                Arc::try_unwrap(t).expect("gdn_recurrent: input Arc reclaim"),
+            );
         }
         Ok((state_part.unpartition(), out_part.unpartition()))
     }
@@ -860,7 +872,6 @@ impl CutileDeltaNet {
         }
     }
 
-    
     /// Push `extra` fresh buffers for EVERY size class currently in the
     /// pool (the CUDA-graph capture pass holds some buffers the eager
     /// ret discipline returns -- a mid-capture take miss is a synced
@@ -898,30 +909,33 @@ impl CutileDeltaNet {
         let m_pad = next_pow2(m.max(1));
         let out = self.take_buf(stream, m * dn_dim)?;
         let dn_size = dn_out_t.size();
-        let dn_r2: Arc<Tensor<f32>> = dn_out_t
-            .reshape(&[dn_dim * m_pad, 1])
+        let dn_r2: Arc<Tensor<f32>> = dn_out_t.reshape(&[dn_dim * m_pad, 1]).map_err(err)?.into();
+        let (out_part, dn, _z, _w, _, _, _, _, _, _, _, _, _) = unsafe {
+            kernels::gdn_norm_z(
+                out.partition([hd]),
+                dn_r2,
+                flat(z)?,
+                norm_w.clone(),
+                eps,
+                1.0 / hd as f32,
+                heads as i32,
+                hd as i32,
+                m_pad as i32,
+                v_nk as i32,
+                v_rep as i32,
+                (z_cols / hd) as i32,
+                (z_off_elems / hd) as i32,
+            )
+            .generics(vec![hd.to_string(), m_pad.to_string()])
+            .async_on(stream)
             .map_err(err)?
-            .into();
-        let (out_part, dn, _z, _w, _, _, _, _, _, _, _, _, _) = unsafe { kernels::gdn_norm_z(
-            out.partition([hd]),
-            dn_r2,
-            flat(z)?,
-            norm_w.clone(),
-            eps,
-            1.0 / hd as f32,
-            heads as i32,
-            hd as i32,
-            m_pad as i32,
-            v_nk as i32,
-            v_rep as i32,
-            (z_cols / hd) as i32,
-            (z_off_elems / hd) as i32,
-        )
-        .generics(vec![hd.to_string(), m_pad.to_string()])
-        .async_on(stream)
-        .map_err(err)? };
+        };
         let dn_back = Arc::try_unwrap(dn).expect("gdn_norm_z: dn Arc reclaim");
-        self.bufs.borrow_mut().entry(dn_size).or_default().push(dn_back);
+        self.bufs
+            .borrow_mut()
+            .entry(dn_size)
+            .or_default()
+            .push(dn_back);
         Ok(out_part.unpartition())
     }
 
@@ -947,30 +961,33 @@ impl CutileDeltaNet {
         let m_pad = next_pow2(m.max(1));
         let out = self.take_buf(stream, m * dn_dim)?;
         let dn_size = dn_out_t.size();
-        let dn_r2: Arc<Tensor<f32>> = dn_out_t
-            .reshape(&[dn_dim * m_pad, 1])
+        let dn_r2: Arc<Tensor<f32>> = dn_out_t.reshape(&[dn_dim * m_pad, 1]).map_err(err)?.into();
+        let (out_part, dn, _z, _w, _, _, _, _, _, _, _, _, _) = unsafe {
+            kernels::gdn_norm_z_sig(
+                out.partition([hd]),
+                dn_r2,
+                flat(z)?,
+                norm_w.clone(),
+                eps,
+                1.0 / hd as f32,
+                heads as i32,
+                hd as i32,
+                m_pad as i32,
+                v_nk as i32,
+                v_rep as i32,
+                (z_cols / hd) as i32,
+                (z_off_elems / hd) as i32,
+            )
+            .generics(vec![hd.to_string(), m_pad.to_string()])
+            .async_on(stream)
             .map_err(err)?
-            .into();
-        let (out_part, dn, _z, _w, _, _, _, _, _, _, _, _, _) = unsafe { kernels::gdn_norm_z_sig(
-            out.partition([hd]),
-            dn_r2,
-            flat(z)?,
-            norm_w.clone(),
-            eps,
-            1.0 / hd as f32,
-            heads as i32,
-            hd as i32,
-            m_pad as i32,
-            v_nk as i32,
-            v_rep as i32,
-            (z_cols / hd) as i32,
-            (z_off_elems / hd) as i32,
-        )
-        .generics(vec![hd.to_string(), m_pad.to_string()])
-        .async_on(stream)
-        .map_err(err)? };
+        };
         let dn_back = Arc::try_unwrap(dn).expect("gdn_norm_z_sig: dn Arc reclaim");
-        self.bufs.borrow_mut().entry(dn_size).or_default().push(dn_back);
+        self.bufs
+            .borrow_mut()
+            .entry(dn_size)
+            .or_default()
+            .push(dn_back);
         Ok(out_part.unpartition())
     }
 }
@@ -1061,8 +1078,17 @@ mod tests {
                 0,
             )
             .unwrap();
-        let (a_ref, b_ref) =
-            gdn_gates_ref(&alpha_raw, &beta_raw, &dt_bias, &a_log, m, heads, 2 * heads, heads, 0);
+        let (a_ref, b_ref) = gdn_gates_ref(
+            &alpha_raw,
+            &beta_raw,
+            &dt_bias,
+            &a_log,
+            m,
+            heads,
+            2 * heads,
+            heads,
+            0,
+        );
         let a_g = Arc::new(a_g);
         for (g, r) in zip2(&down(&stream, &a_g), &a_ref) {
             assert!((g - r).abs() < 1e-6, "alpha gpu={g} cpu={r}");
@@ -1162,7 +1188,16 @@ mod tests {
         let eps = 1e-6;
         let dn = CutileDeltaNet::new();
         let (q, k, v) = dn
-            .post_conv(&stream, up_owned(&stream, &conv), m, heads, nk, hd, conv_dim, eps)
+            .post_conv(
+                &stream,
+                up_owned(&stream, &conv),
+                m,
+                heads,
+                nk,
+                hd,
+                conv_dim,
+                eps,
+            )
             .unwrap();
         let (q_ref, k_ref, v_ref) = gdn_post_conv_ref(&conv, m, heads, nk, hd, conv_dim, eps);
         let (q, k, v) = (Arc::new(q), Arc::new(k), Arc::new(v));
@@ -1195,8 +1230,9 @@ mod tests {
         let beta_raw = rand_vec(m * heads, 45);
         let dt_bias = rand_vec(heads, 46);
         let a_log = vec![-1.0f32; heads];
-        let (alpha_g, beta_g) =
-            gdn_gates_ref(&alpha_raw, &beta_raw, &dt_bias, &a_log, m, heads, heads, 0, 0);
+        let (alpha_g, beta_g) = gdn_gates_ref(
+            &alpha_raw, &beta_raw, &dt_bias, &a_log, m, heads, heads, 0, 0,
+        );
 
         let dn = CutileDeltaNet::new();
         let (state, out_t) = dn
@@ -1222,7 +1258,17 @@ mod tests {
         let mut cpu_out = vec![0.0f32; m * dn_dim];
         crate::deltanet::CpuDeltaNet
             .forward_chunk(
-                &q, &k, &v, &alpha_g, &beta_g, &mut cpu_state, &mut cpu_out, m, heads, hd, 1.0,
+                &q,
+                &k,
+                &v,
+                &alpha_g,
+                &beta_g,
+                &mut cpu_state,
+                &mut cpu_out,
+                m,
+                heads,
+                hd,
+                1.0,
             )
             .unwrap();
         for j in 0..dn_dim {
@@ -1303,8 +1349,9 @@ mod tests {
                 0,
             )
             .unwrap();
-        let ref_out =
-            gdn_norm_z_ref(&dn_out_t, &z, dn_dim, 0, &norm_w, m, heads, hd, eps, heads, 1);
+        let ref_out = gdn_norm_z_ref(
+            &dn_out_t, &z, dn_dim, 0, &norm_w, m, heads, hd, eps, heads, 1,
+        );
         let out = Arc::new(out);
         for (g, r) in zip2(&down(&stream, &out), &ref_out) {
             assert!((g - r).abs() < 1e-5, "norm_z gpu={g} cpu={r}");

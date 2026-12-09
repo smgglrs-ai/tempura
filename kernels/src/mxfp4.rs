@@ -44,7 +44,11 @@ pub fn f32_to_e2m1(x: f32) -> u8 {
 
 /// Decode a 4-bit E2M1 nibble back to f32.
 pub fn e2m1_to_f32(nibble: u8) -> f32 {
-    let sign = if nibble & 0b1000 != 0 { -1.0f32 } else { 1.0f32 };
+    let sign = if nibble & 0b1000 != 0 {
+        -1.0f32
+    } else {
+        1.0f32
+    };
     let mag_idx = (nibble & 0b0111) as usize;
     sign * E2M1_MAGNITUDES[mag_idx]
 }
@@ -104,8 +108,16 @@ pub fn quantize_row_to_mxfp4(values: &[f32]) -> (Vec<u8>, Vec<u8>) {
         scales.push(scale_u8);
 
         for pair in block.chunks(2) {
-            let scaled0 = if scale_f32 > 0.0 { pair[0] / scale_f32 } else { 0.0 };
-            let scaled1 = if scale_f32 > 0.0 { pair[1] / scale_f32 } else { 0.0 };
+            let scaled0 = if scale_f32 > 0.0 {
+                pair[0] / scale_f32
+            } else {
+                0.0
+            };
+            let scaled1 = if scale_f32 > 0.0 {
+                pair[1] / scale_f32
+            } else {
+                0.0
+            };
             packed.push(pack_e2m1_pair(f32_to_e2m1(scaled0), f32_to_e2m1(scaled1)));
         }
     }
@@ -126,7 +138,13 @@ pub fn quantize_row_to_mxfp4(values: &[f32]) -> (Vec<u8>, Vec<u8>) {
 pub fn quantize_matrix_to_mxfp4_tiled(values: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
     assert_eq!(n % 8, 0, "N={n} must be a multiple of 8 for n8-tiles");
     assert_eq!(k % 64, 0, "K={k} must be a multiple of 64 for k64-tiles");
-    assert_eq!(values.len(), n * k, "values.len()={} != n*k={}", values.len(), n * k);
+    assert_eq!(
+        values.len(),
+        n * k,
+        "values.len()={} != n*k={}",
+        values.len(),
+        n * k
+    );
 
     let n_tiles = n / 8;
     let k32_blocks = k / 32;
@@ -163,10 +181,16 @@ pub fn quantize_matrix_to_mxfp4_tiled(values: &[f32], n: usize, k: usize) -> (Ve
                 let row = n_base + row_off;
                 for pair_idx in 0..16usize {
                     let col = k_base + pair_idx * 2;
-                    let lo_f =
-                        if scale_f32 > 0.0 { values[row * k + col] / scale_f32 } else { 0.0 };
-                    let hi_f =
-                        if scale_f32 > 0.0 { values[row * k + col + 1] / scale_f32 } else { 0.0 };
+                    let lo_f = if scale_f32 > 0.0 {
+                        values[row * k + col] / scale_f32
+                    } else {
+                        0.0
+                    };
+                    let hi_f = if scale_f32 > 0.0 {
+                        values[row * k + col + 1] / scale_f32
+                    } else {
+                        0.0
+                    };
                     packed[row * (k / 2) + col / 2] =
                         pack_e2m1_pair(f32_to_e2m1(lo_f), f32_to_e2m1(hi_f));
                 }
@@ -201,7 +225,13 @@ pub fn quantize_activation_to_mxfp4_tiled(
     assert_eq!(m % 16, 0, "M={m} must be a multiple of 16 for m16-tiles");
     assert_eq!(k % 64, 0, "K={k} must be a multiple of 64 for k64-tiles");
     assert!(m_valid <= m, "m_valid={m_valid} must be <= m={m}");
-    assert_eq!(values.len(), m * k, "values.len()={} != m*k={}", values.len(), m * k);
+    assert_eq!(
+        values.len(),
+        m * k,
+        "values.len()={} != m*k={}",
+        values.len(),
+        m * k
+    );
 
     let m_tiles = m / 16;
     let k32_blocks = k / 32;
@@ -369,7 +399,11 @@ mod kani_proofs {
             let neg = f32_to_e2m1(-mag);
             assert_eq!(pos & 0b1000, 0, "positive value must have sign bit 0");
             assert_eq!(neg & 0b1000, 0b1000, "negative value must have sign bit 1");
-            assert_eq!(pos & 0b0111, neg & 0b0111, "magnitude index must be equal for +/-");
+            assert_eq!(
+                pos & 0b0111,
+                neg & 0b0111,
+                "magnitude index must be equal for +/-"
+            );
         }
     }
 
@@ -502,10 +536,7 @@ mod tests {
             };
             let scale = ue8m0_to_f32(scales[i / MXFP4_BLOCK_SIZE]);
             let decoded = e2m1_to_f32(nibble) * scale;
-            assert!(
-                (decoded - 1.0).abs() < 0.01,
-                "i={i} decoded={decoded}"
-            );
+            assert!((decoded - 1.0).abs() < 0.01, "i={i} decoded={decoded}");
         }
     }
 
@@ -531,7 +562,10 @@ mod tests {
         assert_eq!(a_scales.len(), (m / 16) * (k / 32));
         // All values should be nonzero packed
         for &b in &packed {
-            assert_ne!(b, 0, "uniform nonzero input must produce nonzero packed bytes");
+            assert_ne!(
+                b, 0,
+                "uniform nonzero input must produce nonzero packed bytes"
+            );
         }
     }
 
@@ -569,14 +603,25 @@ mod tests {
         for r in 0..m_valid {
             clean[r * k..(r + 1) * k].copy_from_slice(&poisoned[r * k..(r + 1) * k]);
         }
-        let (clean_packed, clean_scales) = quantize_activation_to_mxfp4_tiled(&clean, m, k, m_valid);
-        assert_eq!(scales, clean_scales, "tile scales must ignore poisoned padding rows");
-        assert_eq!(packed, clean_packed, "packed output must ignore poisoned padding rows");
+        let (clean_packed, clean_scales) =
+            quantize_activation_to_mxfp4_tiled(&clean, m, k, m_valid);
+        assert_eq!(
+            scales, clean_scales,
+            "tile scales must ignore poisoned padding rows"
+        );
+        assert_eq!(
+            packed, clean_packed,
+            "packed output must ignore poisoned padding rows"
+        );
 
         // Padding rows quantize to zero nibbles.
         for r in m_valid..m {
             for b in 0..k / 2 {
-                assert_eq!(packed[r * (k / 2) + b], 0, "padding row {r} byte {b} must be 0");
+                assert_eq!(
+                    packed[r * (k / 2) + b],
+                    0,
+                    "padding row {r} byte {b} must be 0"
+                );
             }
         }
     }
@@ -703,10 +748,8 @@ mod gpu_quant_verification {
         kani::assume(mag_idx > 0 && mag_idx < 8);
         let max_abs = E2M1_MAGNITUDES[mag_idx];
         let e = compute_ue8m0_scale(&[
-            max_abs, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            max_abs, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
         ]);
         if e == 0 {
             // Zero scale only when max_abs == 0.
@@ -715,7 +758,10 @@ mod gpu_quant_verification {
             let scale = ue8m0_to_f32(e);
             // After dividing by scale, max_abs must fit in E2M1 (max representable = 6.0).
             let ratio = max_abs / scale;
-            assert!(ratio <= 6.0 + 1e-5, "scale must cover max_abs within E2M1 range");
+            assert!(
+                ratio <= 6.0 + 1e-5,
+                "scale must cover max_abs within E2M1 range"
+            );
         }
     }
 
@@ -769,9 +815,9 @@ mod dispatch_correctness {
         let m: u32 = kani::any_where(|&x: &u32| x % 16 == 0 && x >= 16 && x <= 256);
         // k must be a multiple of 32 (scale-group requirement) and 64 (tile requirement).
         let k: u32 = kani::any_where(|&x: &u32| x % 64 == 0 && x >= 64 && x <= 65536);
-        let packed_size = m * k / 2;     // E2M1: 2 elements per byte
+        let packed_size = m * k / 2; // E2M1: 2 elements per byte
         let scales_size = (m / 16) * (k / 32); // one UE8M0 per 16-row x 32-col tile
-        // No remainder in packing: m*k is always even (both m>=16 and k>=64 are even).
+                                               // No remainder in packing: m*k is always even (both m>=16 and k>=64 are even).
         assert_eq!(packed_size * 2, m * k);
         // No remainder in scale indexing: k divisible by 32, m divisible by 16.
         assert_eq!(scales_size * 16 * 32, m * k);
@@ -814,8 +860,10 @@ mod dispatch_correctness {
         // Since weights_unchanged is true and eligibility is a pure read of the weights,
         // eligibility cannot change between graph capture and any replay.
         let eligible_at_replay = eligible_at_capture; // same map -> same result
-        assert_eq!(eligible_at_capture, eligible_at_replay,
-            "MXFP4 eligibility must be stable across all graph replays");
+        assert_eq!(
+            eligible_at_capture, eligible_at_replay,
+            "MXFP4 eligibility must be stable across all graph replays"
+        );
     }
 }
 
@@ -839,8 +887,11 @@ mod bf16_conversion_proofs {
         let bits = u16::from_le_bytes([b0, b1]);
         let result = f32::from_bits((bits as u32) << 16);
         // The upper 16 bits of the result's bit pattern equal the BF16 input.
-        assert_eq!((result.to_bits() >> 16) as u16, bits,
-            "BF16 bits must appear verbatim in the upper half of the f32 result");
+        assert_eq!(
+            (result.to_bits() >> 16) as u16,
+            bits,
+            "BF16 bits must appear verbatim in the upper half of the f32 result"
+        );
     }
 
     /// BF16 exponent is preserved exactly in the f32 result.
@@ -851,8 +902,10 @@ mod bf16_conversion_proofs {
         let bf16_exp = (bits >> 7) & 0xFF;
         let f32_val = f32::from_bits((bits as u32) << 16);
         let f32_exp = (f32_val.to_bits() >> 23) & 0xFF;
-        assert_eq!(bf16_exp, f32_exp as u16,
-            "BF16 and f32 exponent fields must match after upcast");
+        assert_eq!(
+            bf16_exp, f32_exp as u16,
+            "BF16 and f32 exponent fields must match after upcast"
+        );
     }
 
     /// BF16 sign is preserved exactly in the f32 result.
@@ -862,8 +915,10 @@ mod bf16_conversion_proofs {
         let bf16_sign = bits >> 15;
         let f32_val = f32::from_bits((bits as u32) << 16);
         let f32_sign = (f32_val.to_bits() >> 31) as u16;
-        assert_eq!(bf16_sign, f32_sign,
-            "BF16 and f32 sign bits must match after upcast");
+        assert_eq!(
+            bf16_sign, f32_sign,
+            "BF16 and f32 sign bits must match after upcast"
+        );
     }
 
     /// BF16->f32 byte length invariant: output has n elements for 2n input bytes.
@@ -886,11 +941,15 @@ mod bf16_conversion_proofs {
         let f32_val = f32::from_bits((bits as u32) << 16);
         // f32 mantissa is 23 bits; BF16 mantissa occupies the top 7 of those 23.
         let f32_mantissa_top7 = (f32_val.to_bits() & 0x007F_0000) >> 16;
-        assert_eq!(bf16_mantissa as u32, f32_mantissa_top7,
-            "BF16 mantissa must appear in the top 7 bits of the f32 mantissa field");
+        assert_eq!(
+            bf16_mantissa as u32, f32_mantissa_top7,
+            "BF16 mantissa must appear in the top 7 bits of the f32 mantissa field"
+        );
         // Lower 16 mantissa bits must be zero (exact upcast, no rounding).
         let f32_mantissa_low16 = f32_val.to_bits() & 0x0000_FFFF;
-        assert_eq!(f32_mantissa_low16, 0,
-            "lower 16 mantissa bits must be zero after BF16 upcast");
+        assert_eq!(
+            f32_mantissa_low16, 0,
+            "lower 16 mantissa bits must be zero after BF16 upcast"
+        );
     }
 }

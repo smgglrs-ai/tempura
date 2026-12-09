@@ -755,8 +755,7 @@ pub unsafe fn vec_dot_q4k_q8k_4x2_vnni(
             )
         });
         let d_ys: [f32; 4] = std::array::from_fn(|r| (*a_ptrs[r].add(i)).d);
-        let q8_ptrs: [*const i8; 4] =
-            std::array::from_fn(|r| (*a_ptrs[r].add(i)).qs.as_ptr());
+        let q8_ptrs: [*const i8; 4] = std::array::from_fn(|r| (*a_ptrs[r].add(i)).qs.as_ptr());
 
         // SIMD mins correction for each activation x weight row pair.
         for r in 0..4 {
@@ -1009,7 +1008,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_avx512(n: usize, x: &[BlockQ4K], y: &[BlockQ8K])
     // The CPU can pipeline block (i+1)'s loads/VNNI while block i's mullo chain drains.
     let mut i = 0;
     while i + 1 < nb {
-        let (d0, sumi0) = block_compute!(i,     mins_total);
+        let (d0, sumi0) = block_compute!(i, mins_total);
         let (d1, sumi1) = block_compute!(i + 1, mins_total);
         acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(sumi0), acc0);
         acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(sumi1), acc1);
@@ -1140,10 +1139,14 @@ pub unsafe fn vec_dot_q4k_q8k_avx512_4x4(
                 let hi0 = _mm512_castsi512_si256(dot_hi);
                 let hi1 = _mm512_extracti64x4_epi64(dot_hi, 1);
 
-                sumi[r][w] = _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(lo0, _mm256_set1_epi32(sc0)));
-                sumi[r][w] = _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(hi0, _mm256_set1_epi32(sc1)));
-                sumi[r][w] = _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(lo1, _mm256_set1_epi32(sc2)));
-                sumi[r][w] = _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(hi1, _mm256_set1_epi32(sc3)));
+                sumi[r][w] =
+                    _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(lo0, _mm256_set1_epi32(sc0)));
+                sumi[r][w] =
+                    _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(hi0, _mm256_set1_epi32(sc1)));
+                sumi[r][w] =
+                    _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(lo1, _mm256_set1_epi32(sc2)));
+                sumi[r][w] =
+                    _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(hi1, _mm256_set1_epi32(sc3)));
             }
         }
 
@@ -1178,10 +1181,14 @@ pub unsafe fn vec_dot_q4k_q8k_avx512_4x4(
                 let hi2 = _mm512_castsi512_si256(dot_hi);
                 let hi3 = _mm512_extracti64x4_epi64(dot_hi, 1);
 
-                sumi[r][w] = _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(lo2, _mm256_set1_epi32(sc4)));
-                sumi[r][w] = _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(hi2, _mm256_set1_epi32(sc5)));
-                sumi[r][w] = _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(lo3, _mm256_set1_epi32(sc6)));
-                sumi[r][w] = _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(hi3, _mm256_set1_epi32(sc7)));
+                sumi[r][w] =
+                    _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(lo2, _mm256_set1_epi32(sc4)));
+                sumi[r][w] =
+                    _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(hi2, _mm256_set1_epi32(sc5)));
+                sumi[r][w] =
+                    _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(lo3, _mm256_set1_epi32(sc6)));
+                sumi[r][w] =
+                    _mm256_add_epi32(sumi[r][w], _mm256_mullo_epi32(hi3, _mm256_set1_epi32(sc7)));
             }
         }
 
@@ -1558,11 +1565,9 @@ pub unsafe fn gemv_q4k_8x8_avx2(
     act: &[BlockQ8K],
 ) -> [f32; 8] {
     // Rearranges [d0,d1,...,d7] -> [d0,d4,d1,d5,d2,d6,d3,d7] to match iacc_b row order.
-    let deltamask =
-        _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0i8);
+    let deltamask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0i8);
     // Duplicates each of the 8 scale bytes for madd_epi16 pairs.
-    let scalemask =
-        _mm_set_epi8(7, 7, 3, 3, 6, 6, 2, 2, 5, 5, 1, 1, 4, 4, 0, 0i8);
+    let scalemask = _mm_set_epi8(7, 7, 3, 3, 6, 6, 2, 2, 5, 5, 1, 1, 4, 4, 0, 0i8);
     // Final permute restores row order [r0,r4,r1,r5,r2,r6,r3,r7] -> [r0..r7].
     let finalpermutemask = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
     let m4b = _mm256_set1_epi8(0x0F_u8 as i8);
@@ -1586,8 +1591,7 @@ pub unsafe fn gemv_q4k_8x8_avx2(
             deltamask,
         ));
         // Load 8 f16 dmin values in natural row order.
-        let col_dmin_f32 =
-            _mm256_cvtph_ps(_mm_loadu_si128(p.dmin.as_ptr() as *const __m128i));
+        let col_dmin_f32 = _mm256_cvtph_ps(_mm_loadu_si128(p.dmin.as_ptr() as *const __m128i));
 
         let mut iacc_b = _mm256_setzero_si256();
         let mut iacc_min_b = _mm256_setzero_si256();
@@ -1702,21 +1706,15 @@ pub unsafe fn gemv_q4k_8x8_avx2(
                 _mm256_permute2f128_si256(v, v, 0) // broadcast lo128 to both halves
             };
             let lhs_01 = {
-                let v = _mm256_castsi128_si256(_mm_loadu_si128(
-                    q8_base.add(16) as *const __m128i,
-                ));
+                let v = _mm256_castsi128_si256(_mm_loadu_si128(q8_base.add(16) as *const __m128i));
                 _mm256_permute2f128_si256(v, v, 0)
             };
             let lhs_10 = {
-                let v = _mm256_castsi128_si256(_mm_loadu_si128(
-                    q8_base.add(32) as *const __m128i,
-                ));
+                let v = _mm256_castsi128_si256(_mm_loadu_si128(q8_base.add(32) as *const __m128i));
                 _mm256_permute2f128_si256(v, v, 0)
             };
             let lhs_11 = {
-                let v = _mm256_castsi128_si256(_mm_loadu_si128(
-                    q8_base.add(48) as *const __m128i,
-                ));
+                let v = _mm256_castsi128_si256(_mm_loadu_si128(q8_base.add(48) as *const __m128i));
                 _mm256_permute2f128_si256(v, v, 0)
             };
 
@@ -1942,8 +1940,7 @@ pub unsafe fn gemv_q4k_8x8_vnni(
             _mm_loadu_si128(p.d.as_ptr() as *const __m128i),
             deltamask,
         ));
-        let col_dmin_f32 =
-            _mm256_cvtph_ps(_mm_loadu_si128(p.dmin.as_ptr() as *const __m128i));
+        let col_dmin_f32 = _mm256_cvtph_ps(_mm_loadu_si128(p.dmin.as_ptr() as *const __m128i));
 
         let mut iacc_b = zero;
         let mut iacc_min_b = zero;
@@ -2064,17 +2061,18 @@ pub unsafe fn gemv_q4k_8x8_vnni(
                 // lo nibble byte j of a row pairs with Q8K[j] = y.qs[sb*64 + i*8 + j%8].
                 let act_lo_xmm =
                     _mm_loadl_epi64(y.qs.as_ptr().add(sb * 64 + i * 8) as *const __m128i);
-                let act_lo_ymm = _mm256_broadcastsi128_si256(_mm_unpacklo_epi32(act_lo_xmm, act_lo_xmm));
+                let act_lo_ymm =
+                    _mm256_broadcastsi128_si256(_mm_unpacklo_epi32(act_lo_xmm, act_lo_xmm));
 
                 acc0_lo = _mm256_dpbusd_epi32(acc0_lo, lo_up0, act_lo_ymm);
                 acc1_lo = _mm256_dpbusd_epi32(acc1_lo, lo_up1, act_lo_ymm);
 
                 // Activation for hi nibbles: hi nibble byte j pairs with Q8K[j+128-sb_base]
                 // = y.qs[sb*64 + 32 + i*8 + j%8].
-                let act_hi_xmm = _mm_loadl_epi64(
-                    y.qs.as_ptr().add(sb * 64 + 32 + i * 8) as *const __m128i,
-                );
-                let act_hi_ymm = _mm256_broadcastsi128_si256(_mm_unpacklo_epi32(act_hi_xmm, act_hi_xmm));
+                let act_hi_xmm =
+                    _mm_loadl_epi64(y.qs.as_ptr().add(sb * 64 + 32 + i * 8) as *const __m128i);
+                let act_hi_ymm =
+                    _mm256_broadcastsi128_si256(_mm_unpacklo_epi32(act_hi_xmm, act_hi_xmm));
 
                 acc0_hi = _mm256_dpbusd_epi32(acc0_hi, hi_up0, act_hi_ymm);
                 acc1_hi = _mm256_dpbusd_epi32(acc1_hi, hi_up1, act_hi_ymm);
@@ -2174,8 +2172,7 @@ pub fn gemv_q4k_8x8_scalar(
             let row = i % 8;
             let byte_off = (i / 8) * 8;
             let src_off = i * 8;
-            row_qs[row][byte_off..byte_off + 8]
-                .copy_from_slice(&p.qs[src_off..src_off + 8]);
+            row_qs[row][byte_off..byte_off + 8].copy_from_slice(&p.qs[src_off..src_off + 8]);
         }
 
         for r in 0..8 {
@@ -2346,8 +2343,7 @@ pub fn gemm_q4k_8x8_scalar(
                     let mins_base = 8 + sb * 16;
                     for m in 0..4usize {
                         let bsum_off = sb * 8 + m * 4 - (sb % 2) * 6;
-                        let bsum =
-                            (a.bsums[bsum_off] as i32 + a.bsums[bsum_off + 1] as i32) as f32;
+                        let bsum = (a.bsums[bsum_off] as i32 + a.bsums[bsum_off + 1] as i32) as f32;
                         for j in 0..8usize {
                             let min = utmp_bytes[mins_base + j] as f32;
                             sum_minf[m][j] += min * bsum * f16_to_f32(b.dmin[j]) * a.d[m];
@@ -2358,8 +2354,7 @@ pub fn gemm_q4k_8x8_scalar(
 
             for m in 0..4usize {
                 for j in 0..8usize {
-                    output[(act_grp * 4 + m) * nc + w_grp * 8 + j] =
-                        sumf[m][j] - sum_minf[m][j];
+                    output[(act_grp * 4 + m) * nc + w_grp * 8 + j] = sumf[m][j] - sum_minf[m][j];
                 }
             }
         }
@@ -2841,11 +2836,19 @@ mod tests {
             }),
         });
         let act_f: Vec<Vec<f32>> = (0..4)
-            .map(|r| (0..256).map(|i| (r as f32 * 64.0 + i as f32 - 128.0) / 128.0).collect())
+            .map(|r| {
+                (0..256)
+                    .map(|i| (r as f32 * 64.0 + i as f32 - 128.0) / 128.0)
+                    .collect()
+            })
             .collect();
         let a_blocks: Vec<Vec<BlockQ8K>> = (0..4)
             .map(|r| {
-                let mut blk = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+                let mut blk = vec![BlockQ8K {
+                    d: 0.0,
+                    qs: [0i8; 256],
+                    bsums: [0i16; 16],
+                }];
                 super::super::quantize::quantize_row_q8_k(&act_f[r], &mut blk);
                 blk
             })
@@ -2855,8 +2858,7 @@ mod tests {
         let mut ref_results = [[0.0f32; 4]; 4];
         for r in 0..4 {
             for w in 0..4 {
-                ref_results[r][w] =
-                    vec_dot_q4_k_q8_k_dispatch(256, &[w_blocks[w]], &a_blocks[r]);
+                ref_results[r][w] = vec_dot_q4_k_q8_k_dispatch(256, &[w_blocks[w]], &a_blocks[r]);
             }
         }
 
@@ -2864,8 +2866,14 @@ mod tests {
         let got = unsafe {
             vec_dot_q4k_q8k_avx512_4x4(
                 256,
-                &[w_blocks[0]], &[w_blocks[1]], &[w_blocks[2]], &[w_blocks[3]],
-                &a_blocks[0], &a_blocks[1], &a_blocks[2], &a_blocks[3],
+                &[w_blocks[0]],
+                &[w_blocks[1]],
+                &[w_blocks[2]],
+                &[w_blocks[3]],
+                &a_blocks[0],
+                &a_blocks[1],
+                &a_blocks[2],
+                &a_blocks[3],
             )
         };
 
@@ -2895,16 +2903,27 @@ mod tests {
             scales: std::array::from_fn(|i| (w * 13 + i * 7) as u8 & 63),
             qs: std::array::from_fn(|i| {
                 let lo = (w as u8).wrapping_add((i as u8).wrapping_mul(5)) & 0x0F;
-                let hi = (w as u8).wrapping_mul(7).wrapping_add((i as u8).wrapping_mul(3)) & 0x0F;
+                let hi = (w as u8)
+                    .wrapping_mul(7)
+                    .wrapping_add((i as u8).wrapping_mul(3))
+                    & 0x0F;
                 lo | (hi << 4)
             }),
         });
         let act_f: Vec<Vec<f32>> = (0..4)
-            .map(|r| (0..256).map(|i| (i as f32 * (r as f32 + 1.0) - 128.0) / 256.0).collect())
+            .map(|r| {
+                (0..256)
+                    .map(|i| (i as f32 * (r as f32 + 1.0) - 128.0) / 256.0)
+                    .collect()
+            })
             .collect();
         let a_blocks: Vec<Vec<BlockQ8K>> = (0..4)
             .map(|r| {
-                let mut blk = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }];
+                let mut blk = vec![BlockQ8K {
+                    d: 0.0,
+                    qs: [0i8; 256],
+                    bsums: [0i16; 16],
+                }];
                 super::super::quantize::quantize_row_q8_k(&act_f[r], &mut blk);
                 blk
             })
@@ -2912,12 +2931,22 @@ mod tests {
 
         // Reference via two 4x2 calls.
         let r01 = vec_dot_q4k_q8k_dispatch_4x2(
-            256, &[w_blocks[0]], &[w_blocks[1]],
-            &a_blocks[0], &a_blocks[1], &a_blocks[2], &a_blocks[3],
+            256,
+            &[w_blocks[0]],
+            &[w_blocks[1]],
+            &a_blocks[0],
+            &a_blocks[1],
+            &a_blocks[2],
+            &a_blocks[3],
         );
         let r23 = vec_dot_q4k_q8k_dispatch_4x2(
-            256, &[w_blocks[2]], &[w_blocks[3]],
-            &a_blocks[0], &a_blocks[1], &a_blocks[2], &a_blocks[3],
+            256,
+            &[w_blocks[2]],
+            &[w_blocks[3]],
+            &a_blocks[0],
+            &a_blocks[1],
+            &a_blocks[2],
+            &a_blocks[3],
         );
         let ref4x4 = [
             [r01[0][0], r01[0][1], r23[0][0], r23[0][1]],
@@ -2928,8 +2957,14 @@ mod tests {
 
         let got = vec_dot_q4k_q8k_dispatch_4x4(
             256,
-            &[w_blocks[0]], &[w_blocks[1]], &[w_blocks[2]], &[w_blocks[3]],
-            &a_blocks[0], &a_blocks[1], &a_blocks[2], &a_blocks[3],
+            &[w_blocks[0]],
+            &[w_blocks[1]],
+            &[w_blocks[2]],
+            &[w_blocks[3]],
+            &a_blocks[0],
+            &a_blocks[1],
+            &a_blocks[2],
+            &a_blocks[3],
         );
 
         for r in 0..4 {
@@ -3029,23 +3064,35 @@ mod tests {
                 for _j in 0..4usize {
                     for l in 0..32usize {
                         let lo = ((chunk[_j * 64 + l] * inv_d + 0.5) as i32).clamp(0, 15) as u8;
-                        let hi = ((chunk[_j * 64 + 32 + l] * inv_d + 0.5) as i32).clamp(0, 15) as u8;
+                        let hi =
+                            ((chunk[_j * 64 + 32 + l] * inv_d + 0.5) as i32).clamp(0, 15) as u8;
                         block.qs[_j * 32 + l] = lo | (hi << 4);
                     }
                 }
                 // Uniform scale=1 for all 8 sub-groups, min=0
                 let sc = 1u8;
-                for i in 0..4 { block.scales[i] = sc; block.scales[i+4] = 0; }
-                block.scales[8] = sc & 0x0F; block.scales[9] = block.scales[8];
-                block.scales[10] = block.scales[8]; block.scales[11] = block.scales[8];
+                for i in 0..4 {
+                    block.scales[i] = sc;
+                    block.scales[i + 4] = 0;
+                }
+                block.scales[8] = sc & 0x0F;
+                block.scales[9] = block.scales[8];
+                block.scales[10] = block.scales[8];
+                block.scales[11] = block.scales[8];
                 src_blocks.push(block);
             }
         }
 
         // Build activation row
-        let act_float: Vec<f32> = (0..k).map(|j| (j as f32 - k as f32 / 2.0) / k as f32).collect();
+        let act_float: Vec<f32> = (0..k)
+            .map(|j| (j as f32 - k as f32 / 2.0) / k as f32)
+            .collect();
         let mut act_q8k: Vec<BlockQ8K> = vec![
-            BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] };
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
             bpr
         ];
         super::super::quantize::quantize_row_q8_k(&act_float, &mut act_q8k);
@@ -3053,8 +3100,7 @@ mod tests {
         // Per-row reference using dispatch
         let ref_results: Vec<f32> = (0..n_rows)
             .map(|r| {
-                let row_blocks: Vec<BlockQ4K> =
-                    (0..bpr).map(|b| src_blocks[r * bpr + b]).collect();
+                let row_blocks: Vec<BlockQ4K> = (0..bpr).map(|b| src_blocks[r * bpr + b]).collect();
                 vec_dot_q4_k_q8_k_dispatch(k, &row_blocks, &act_q8k)
             })
             .collect();
@@ -3101,15 +3147,31 @@ mod tests {
                     qs: [0x44u8; 128], // lo=4, hi=4 for all nibbles
                 };
                 // scales: uniform scale=1, min=0
-                b.scales[0] = 1; b.scales[1] = 1; b.scales[2] = 1; b.scales[3] = 1;
-                b.scales[4] = 0; b.scales[5] = 0; b.scales[6] = 0; b.scales[7] = 0;
-                b.scales[8] = 1; b.scales[9] = 1; b.scales[10] = 1; b.scales[11] = 1;
+                b.scales[0] = 1;
+                b.scales[1] = 1;
+                b.scales[2] = 1;
+                b.scales[3] = 1;
+                b.scales[4] = 0;
+                b.scales[5] = 0;
+                b.scales[6] = 0;
+                b.scales[7] = 0;
+                b.scales[8] = 1;
+                b.scales[9] = 1;
+                b.scales[10] = 1;
+                b.scales[11] = 1;
                 b
             })
             .collect();
 
         let act_float: Vec<f32> = (0..k).map(|j| (j as f32 - 128.0) / 256.0).collect();
-        let mut act_q8k = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; bpr];
+        let mut act_q8k = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            bpr
+        ];
         super::super::quantize::quantize_row_q8_k(&act_float, &mut act_q8k);
 
         let packed = repack_q4k_to_q4kx8(&src_blocks, n_rows, bpr);
@@ -3162,15 +3224,33 @@ mod tests {
                     let hi = ((r * 7 + j * 11) % 16) as u8;
                     b.qs[j] = lo | (hi << 4);
                 }
-                b.scales[0] = 1; b.scales[1] = 1; b.scales[2] = 1; b.scales[3] = 1;
-                b.scales[4] = 0; b.scales[5] = 0; b.scales[6] = 0; b.scales[7] = 0;
-                b.scales[8] = 1; b.scales[9] = 1; b.scales[10] = 1; b.scales[11] = 1;
+                b.scales[0] = 1;
+                b.scales[1] = 1;
+                b.scales[2] = 1;
+                b.scales[3] = 1;
+                b.scales[4] = 0;
+                b.scales[5] = 0;
+                b.scales[6] = 0;
+                b.scales[7] = 0;
+                b.scales[8] = 1;
+                b.scales[9] = 1;
+                b.scales[10] = 1;
+                b.scales[11] = 1;
                 b
             })
             .collect();
 
-        let act_float: Vec<f32> = (0..k).map(|j| (j as f32 - k as f32 / 2.0) / k as f32).collect();
-        let mut act_q8k = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; bpr];
+        let act_float: Vec<f32> = (0..k)
+            .map(|j| (j as f32 - k as f32 / 2.0) / k as f32)
+            .collect();
+        let mut act_q8k = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; 256],
+                bsums: [0i16; 16]
+            };
+            bpr
+        ];
         super::super::quantize::quantize_row_q8_k(&act_float, &mut act_q8k);
 
         let packed = repack_q4k_to_q4kx8(&src_blocks, n_rows, bpr);
@@ -3212,8 +3292,14 @@ mod tests {
                     scales: [0u8; 12],
                     qs: [0x44u8; 128],
                 };
-                b.scales[0] = 1; b.scales[1] = 1; b.scales[2] = 1; b.scales[3] = 1;
-                b.scales[8] = 1; b.scales[9] = 1; b.scales[10] = 1; b.scales[11] = 1;
+                b.scales[0] = 1;
+                b.scales[1] = 1;
+                b.scales[2] = 1;
+                b.scales[3] = 1;
+                b.scales[8] = 1;
+                b.scales[9] = 1;
+                b.scales[10] = 1;
+                b.scales[11] = 1;
                 b
             })
             .collect();
@@ -3257,9 +3343,18 @@ mod tests {
                 for q in b.qs.iter_mut() {
                     *q = ((r * 3 + 7) % 16) as u8 | (((r * 5 + 3) % 16) as u8) << 4;
                 }
-                b.scales[0] = 8; b.scales[1] = 8; b.scales[2] = 8; b.scales[3] = 8;
-                b.scales[4] = 4; b.scales[5] = 4; b.scales[6] = 4; b.scales[7] = 4;
-                b.scales[8] = 8; b.scales[9] = 8; b.scales[10] = 8; b.scales[11] = 8;
+                b.scales[0] = 8;
+                b.scales[1] = 8;
+                b.scales[2] = 8;
+                b.scales[3] = 8;
+                b.scales[4] = 4;
+                b.scales[5] = 4;
+                b.scales[6] = 4;
+                b.scales[7] = 4;
+                b.scales[8] = 8;
+                b.scales[9] = 8;
+                b.scales[10] = 8;
+                b.scales[11] = 8;
                 b
             })
             .collect();
@@ -3296,7 +3391,11 @@ mod tests {
             for j in 0..nc {
                 let r = ref_out[m * nc + j];
                 let g = got_out[m * nc + j];
-                let rel = if r.abs() > 0.001 { ((g - r) / r).abs() } else { (g - r).abs() };
+                let rel = if r.abs() > 0.001 {
+                    ((g - r) / r).abs()
+                } else {
+                    (g - r).abs()
+                };
                 assert!(
                     rel < 0.15,
                     "({m},{j}): ref={r:.4}, got={g:.4}, rel={rel:.4}"

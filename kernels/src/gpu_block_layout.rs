@@ -10,7 +10,10 @@
 //! definition, re-imported by the gated module) makes them verifiable.
 
 use crate::ggml::helpers::f16_to_f32;
-use crate::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, TQ2_BLOCK_BYTES, TQ2_BLOCK_SIZE};
+use crate::{
+    Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, TQ2_BLOCK_BYTES,
+    TQ2_BLOCK_SIZE,
+};
 
 pub const Q6K_QK: usize = 256;
 pub const Q6K_PACKED_U32S: usize = 53; // 1 (d) + 4 (scales) + 32 (ql) + 16 (qh) = 53
@@ -32,7 +35,7 @@ pub const Q6K_PACKED_U32S: usize = 53; // 1 (d) + 4 (scales) + 32 (ql) + 16 (qh)
 //               read as LE u32s, so packing is a byte-copy)
 pub const Q2_0_QK: usize = 64;
 pub const Q2_0_BLOCK_BYTES: usize = 18; // raw on-disk bytes per block
-pub const Q2_0_PACKED_U32S: usize = 5;  // u32 slots per block in GPU format
+pub const Q2_0_PACKED_U32S: usize = 5; // u32 slots per block in GPU format
 
 // Q4_K: 4-bit quantized, 256 elements per block, 144 bytes per block
 //     out[j*64+l]    = d * sc[2*j]   * (qs[j*32+l] & 0xF)  - dmin * m[2*j]

@@ -204,10 +204,10 @@ pub mod kernels {
         let c_8: Tile<u32, { [B] }> = broadcast_scalar(8_u32, shape![B]);
         let carry: Tile<bool, { [B] }> = eq_tile(kept2, c_8);
         let man_f: Tile<u32, { [B] }> = select(carry, c_0, kept2);
-        let e2f: Tile<u32, { [B] }> =
-            (exp - c_120) + select(carry, c_1, c_0); // wraps on flush lanes; discarded
+        let e2f: Tile<u32, { [B] }> = (exp - c_120) + select(carry, c_1, c_0); // wraps on flush lanes; discarded
         let c_3: Tile<u32, { [B] }> = broadcast_scalar(3_u32, shape![B]);
-        let body: Tile<u32, { [B] }> = ori(ori(shli(e2f, c_3, overflow::NoUnsignedWrap), man_f), sign8);
+        let body: Tile<u32, { [B] }> =
+            ori(ori(shli(e2f, c_3, overflow::NoUnsignedWrap), man_f), sign8);
         let res: Tile<u32, { [B] }> = select(is_norm, body, sign8);
         let res: Tile<u32, { [B] }> = select(is_nan, broadcast_scalar(0x7F_u32, shape![B]), res);
         let c_ff: Tile<u32, { [B] }> = broadcast_scalar(0xFF_u32, shape![B]);
@@ -242,8 +242,10 @@ pub mod kernels {
         let man: Tile<u32, { [B] }> = shli(andi(w, c_07), c_20, overflow::NoUnsignedWrap);
         // f32 bits = sign | (exp + 120) << 23 | man << 20; exp == 0
         // (subnormal encodings) -> signed zero.
-        let norm: Tile<u32, { [B] }> =
-            ori(ori(sign, shli(exp + c_120, c_23, overflow::NoUnsignedWrap)), man);
+        let norm: Tile<u32, { [B] }> = ori(
+            ori(sign, shli(exp + c_120, c_23, overflow::NoUnsignedWrap)),
+            man,
+        );
         let bits: Tile<u32, { [B] }> = select(ne_tile(exp, c_0), norm, sign);
         let f: Tile<f32, { [B] }> = bitcast(bits);
         out.store(f);
@@ -264,8 +266,7 @@ pub mod kernels {
         let half: Tile<f32, { [B] }> = broadcast_scalar(0.5_f32, shape![B]);
         let one: Tile<f32, { [B] }> = broadcast_scalar(1.0_f32, shape![B]);
         let two: Tile<f32, { [B] }> = broadcast_scalar(2.0_f32, shape![B]);
-        let sqrt_2_over_pi: Tile<f32, { [B] }> =
-            broadcast_scalar(0.797_884_56_f32, shape![B]);
+        let sqrt_2_over_pi: Tile<f32, { [B] }> = broadcast_scalar(0.797_884_56_f32, shape![B]);
         let gelu_coef: Tile<f32, { [B] }> = broadcast_scalar(0.044_715_f32, shape![B]);
         // x + 0.044715 * x^3, scaled by sqrt(2/pi).
         let y = (tile_g + tile_g * tile_g * tile_g * gelu_coef) * sqrt_2_over_pi;
@@ -332,7 +333,9 @@ pub mod kernels {
         offset_blocks: i32,
     ) {
         let pid = program_id(0);
-        let t = src.partition(shape![C]).load([pid * blocks_per_row + offset_blocks]);
+        let t = src
+            .partition(shape![C])
+            .load([pid * blocks_per_row + offset_blocks]);
         dst.store(t);
     }
 
@@ -353,7 +356,9 @@ pub mod kernels {
         let pid = program_id(0);
         let r = pid / chunks;
         let ch = pid % chunks;
-        let t = src.partition(shape![C]).load([r * src_stride_c + src_off_c + ch]);
+        let t = src
+            .partition(shape![C])
+            .load([r * src_stride_c + src_off_c + ch]);
         dst.store(t);
     }
 
@@ -418,7 +423,8 @@ pub mod kernels {
         let idx: Tile<i32, { [2] }> = iota(shape![2]);
         let zero: i32 = 0;
         let mask: Tile<bool, { [2] }> = eq_tile(idx, broadcast_scalar(zero, shape![2]));
-        let out: Tile<f32, { [2] }> = select(mask, o0.broadcast(shape![2]), o1.broadcast(shape![2]));
+        let out: Tile<f32, { [2] }> =
+            select(mask, o0.broadcast(shape![2]), o1.broadcast(shape![2]));
         z.store(out);
     }
 
@@ -435,9 +441,7 @@ pub mod kernels {
         let pid = program_id(0);
         let r = pid / width_c;
         let c = pid % width_c;
-        let src_row: i32 = tile_to_scalar(
-            idx.partition(shape![1]).load([r]).reshape(shape![]),
-        );
+        let src_row: i32 = tile_to_scalar(idx.partition(shape![1]).load([r]).reshape(shape![]));
         let t = src.partition(shape![C]).load([src_row * width_c + c]);
         dst.store(t);
     }
@@ -460,9 +464,7 @@ pub mod kernels {
         let pid = program_id(0);
         let t = pid / width_c;
         let c = pid % width_c;
-        let r: i32 = tile_to_scalar(
-            inv_idx.partition(shape![1]).load([t]).reshape(shape![]),
-        );
+        let r: i32 = tile_to_scalar(inv_idx.partition(shape![1]).load([t]).reshape(shape![]));
         let cur = acc.partition(shape![C]).load([pid]);
         if r >= 0 {
             let wt: f32 = tile_to_scalar(w.partition(shape![1]).load([t]).reshape(shape![]));
@@ -489,7 +491,10 @@ pub mod kernels {
         let r = pid / width_c;
         let c = pid % width_c;
         let src_row: i32 = tile_to_scalar(
-            idx_all.partition(shape![1]).load([start + r]).reshape(shape![]),
+            idx_all
+                .partition(shape![1])
+                .load([start + r])
+                .reshape(shape![]),
         );
         let t = src.partition(shape![C]).load([src_row * width_c + c]);
         dst.store(t);
@@ -520,14 +525,23 @@ pub mod kernels {
         let mut k: i32 = 0;
         while k < n_used {
             let e_k: i32 = tile_to_scalar(
-                sel_expert.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+                sel_expert
+                    .partition(shape![1])
+                    .load([t * n_used + k])
+                    .reshape(shape![]),
             );
             if e_k == expert {
                 wt = tile_to_scalar(
-                    sel_weight.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+                    sel_weight
+                        .partition(shape![1])
+                        .load([t * n_used + k])
+                        .reshape(shape![]),
                 );
                 row = tile_to_scalar(
-                    sel_row.partition(shape![1]).load([t * n_used + k]).reshape(shape![]),
+                    sel_row
+                        .partition(shape![1])
+                        .load([t * n_used + k])
+                        .reshape(shape![]),
                 );
             }
             k = k + 1;
@@ -559,9 +573,8 @@ pub mod kernels {
         let mut out = acc.partition(shape![C]).load([pid]);
         let mut k: i32 = 0;
         while k < n_slots {
-            let wt: f32 = tile_to_scalar(
-                sel_weight.partition(shape![1]).load([k]).reshape(shape![]),
-            );
+            let wt: f32 =
+                tile_to_scalar(sel_weight.partition(shape![1]).load([k]).reshape(shape![]));
             let add = src.partition(shape![C]).load([k * width_c + c]);
             out = out + add * broadcast_scalar(wt, shape![C]);
             k = k + 1;
@@ -615,10 +628,14 @@ pub mod kernels {
         let mut j: i32 = 0;
         while j < n_used {
             let p: i32 = tile_to_scalar(
-                pos.partition(shape![1]).load([t * n_used + j]).reshape(shape![]),
+                pos.partition(shape![1])
+                    .load([t * n_used + j])
+                    .reshape(shape![]),
             );
             let wt: f32 = tile_to_scalar(
-                wts.partition(shape![1]).load([t * n_used + j]).reshape(shape![]),
+                wts.partition(shape![1])
+                    .load([t * n_used + j])
+                    .reshape(shape![]),
             );
             let add = src.partition(shape![C]).load([p * width_c + c]);
             out = out + add * broadcast_scalar(wt, shape![C]);
@@ -868,15 +885,10 @@ pub fn pad_blocks_dev(
     // SAFETY: tensors are re-Arc'd from the launch return; accessed only
     // after subsequent stream ops.
     let launched = unsafe {
-        kernels::cutile_pad_blocks(
-            dst_part,
-            src.clone(),
-            nblocks as i32,
-            ratio as i32,
-        )
-        .generics(vec![c.to_string()])
-        .async_on(stream)
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        kernels::cutile_pad_blocks(dst_part, src.clone(), nblocks as i32, ratio as i32)
+            .generics(vec![c.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
     let dst_out = launched.0;
     Ok(Arc::new(dst_out.unpartition()))
@@ -909,15 +921,10 @@ pub fn gather_blocks_dev(
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: see pad_blocks_dev.
     let launched = unsafe {
-        kernels::cutile_gather_blocks(
-            dst_part,
-            src.clone(),
-            nblocks as i32,
-            ratio as i32,
-        )
-        .generics(vec![c.to_string()])
-        .async_on(stream)
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        kernels::cutile_gather_blocks(dst_part, src.clone(), nblocks as i32, ratio as i32)
+            .generics(vec![c.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
     let dst_out = launched.0;
     Ok(Arc::new(dst_out.unpartition()))
@@ -1218,15 +1225,10 @@ pub fn gather_rows_dev(
     let dst_part = dst_tensor.partition([c]);
     // SAFETY: see pad_blocks_dev.
     let launched = unsafe {
-        kernels::cutile_gather_rows(
-            dst_part,
-            src.clone(),
-            idx.clone(),
-            (width / c) as i32,
-        )
-        .generics(vec![c.to_string()])
-        .async_on(stream)
-        .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
+        kernels::cutile_gather_rows(dst_part, src.clone(), idx.clone(), (width / c) as i32)
+            .generics(vec![c.to_string()])
+            .async_on(stream)
+            .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
     };
     let dst_out = launched.0;
     Ok(Arc::new(dst_out.unpartition()))
@@ -1645,7 +1647,8 @@ impl CutileElementwise {
 
     /// Initialise with a specific CUDA device ordinal.
     pub fn with_device(ordinal: usize) -> Result<Self> {
-        let device = Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
+        let device =
+            Arc::new(Device::new(ordinal).map_err(|e| KernelError::InvalidConfig(e.to_string()))?);
         let stream = device
             .primary_context()
             .map_err(|e| KernelError::InvalidConfig(e.to_string()))?
@@ -2243,9 +2246,13 @@ mod silu_precision_tests {
         let gate: Vec<f32> = (0..n).map(|_| next(&mut rng)).collect();
         let up: Vec<f32> = (0..n).map(|_| next(&mut rng)).collect();
         let gate_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(gate.clone()))
-            .sync_on(&stream).expect("up").into();
+            .sync_on(&stream)
+            .expect("up")
+            .into();
         let up_t: Arc<Tensor<f32>> = api::copy_host_vec_to_device(&Arc::new(up.clone()))
-            .sync_on(&stream).expect("up").into();
+            .sync_on(&stream)
+            .expect("up")
+            .into();
         let out = el
             .silu_mul_device_scratch(&gate_t, &up_t, 1, n, &mut None, &stream)
             .expect("silu");
@@ -2377,7 +2384,8 @@ mod qwen35_tests {
                         "q[{qi}] (t={t} h={h} d={d})"
                     );
                     assert_eq!(
-                        g_got[qi], fused[src + hd + d],
+                        g_got[qi],
+                        fused[src + hd + d],
                         "g[{qi}] (t={t} h={h} d={d})"
                     );
                 }
@@ -2415,4 +2423,3 @@ mod qwen35_tests {
         }
     }
 }
-

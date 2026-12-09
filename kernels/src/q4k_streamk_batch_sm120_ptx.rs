@@ -48,7 +48,7 @@
 ///       cp.async.wait_group 0 + bar.sync 0 + extraction + bar.sync 0
 
 pub const MIN_CC: u32 = 1200;
-pub const ENTRY: &str  = "q4k_streamk_batch_sm120";
+pub const ENTRY: &str = "q4k_streamk_batch_sm120";
 
 pub const PTX: &str = r#"
 .version 8.7

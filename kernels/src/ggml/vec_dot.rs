@@ -1649,9 +1649,7 @@ mod q2_0_tests {
         quantize_row_q8_0(&act, &mut q8);
         // reference: dequant weights, exact f32 dot with the Q8_0-dequantized act
         let mut w_f32 = vec![0.0f32; k];
-        let blocks = unsafe {
-            std::slice::from_raw_parts(w.as_ptr() as *const BlockQ2_0, k / 64)
-        };
+        let blocks = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const BlockQ2_0, k / 64) };
         super::super::dequantize::dequantize_row_q2_0(blocks, &mut w_f32);
         let mut a_f32 = vec![0.0f32; k];
         for (i, blk) in q8.iter().enumerate() {

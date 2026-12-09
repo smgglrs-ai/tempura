@@ -81,15 +81,19 @@ pub mod neon_compat {
     // vaddvq_s32: horizontal add of all 4 int32 lanes.
     #[inline(always)]
     pub unsafe fn vaddvq_s32_compat(v: int32x4_t) -> i32 {
-        vgetq_lane_s32::<0>(v) + vgetq_lane_s32::<1>(v)
-            + vgetq_lane_s32::<2>(v) + vgetq_lane_s32::<3>(v)
+        vgetq_lane_s32::<0>(v)
+            + vgetq_lane_s32::<1>(v)
+            + vgetq_lane_s32::<2>(v)
+            + vgetq_lane_s32::<3>(v)
     }
 
     // vaddvq_f32: horizontal add of all 4 float32 lanes.
     #[inline(always)]
     pub unsafe fn vaddvq_f32_compat(v: float32x4_t) -> f32 {
-        vgetq_lane_f32::<0>(v) + vgetq_lane_f32::<1>(v)
-            + vgetq_lane_f32::<2>(v) + vgetq_lane_f32::<3>(v)
+        vgetq_lane_f32::<0>(v)
+            + vgetq_lane_f32::<1>(v)
+            + vgetq_lane_f32::<2>(v)
+            + vgetq_lane_f32::<3>(v)
     }
 
     // vmaxvq_f32: horizontal max of all 4 float32 lanes.
@@ -152,7 +156,12 @@ pub mod neon_compat {
 
     // vld1q_u8_x4 compat.
     #[derive(Copy, Clone)]
-    pub struct Uint8x16x4(pub uint8x16_t, pub uint8x16_t, pub uint8x16_t, pub uint8x16_t);
+    pub struct Uint8x16x4(
+        pub uint8x16_t,
+        pub uint8x16_t,
+        pub uint8x16_t,
+        pub uint8x16_t,
+    );
 
     #[inline(always)]
     pub unsafe fn ggml_vld1q_u8_x4(ptr: *const u8) -> Uint8x16x4 {
@@ -382,7 +391,11 @@ pub mod vxe {
             let mut v0 = Int16x8([0i16; 8]);
             let mut v1 = Int16x8([0i16; 8]);
             std::ptr::copy_nonoverlapping(ptr as *const u8, v0.0.as_mut_ptr() as *mut u8, 16);
-            std::ptr::copy_nonoverlapping(ptr.add(8) as *const u8, v1.0.as_mut_ptr() as *mut u8, 16);
+            std::ptr::copy_nonoverlapping(
+                ptr.add(8) as *const u8,
+                v1.0.as_mut_ptr() as *mut u8,
+                16,
+            );
             GgmlInt16x8x2(v0, v1)
         }
     }
@@ -420,15 +433,24 @@ pub mod vxe {
     pub fn vec_hsum_f32x4(v: Float32x4) -> f32 {
         // vec_reve reverses element order: [3,2,1,0]
         let rev = [v.0[3], v.0[2], v.0[1], v.0[0]];
-        let temp = [v.0[0] + rev[0], v.0[1] + rev[1], v.0[2] + rev[2], v.0[3] + rev[3]];
+        let temp = [
+            v.0[0] + rev[0],
+            v.0[1] + rev[1],
+            v.0[2] + rev[2],
+            v.0[3] + rev[3],
+        ];
         temp[0] + temp[1]
     }
 
     // vec_hsum_i32x4: horizontal sum of 4 int32 lanes.
     pub fn vec_hsum_i32x4(v: Int32x4) -> i32 {
         let rev = [v.0[3], v.0[2], v.0[1], v.0[0]];
-        let temp = [v.0[0].wrapping_add(rev[0]), v.0[1].wrapping_add(rev[1]),
-                    v.0[2].wrapping_add(rev[2]), v.0[3].wrapping_add(rev[3])];
+        let temp = [
+            v.0[0].wrapping_add(rev[0]),
+            v.0[1].wrapping_add(rev[1]),
+            v.0[2].wrapping_add(rev[2]),
+            v.0[3].wrapping_add(rev[3]),
+        ];
         temp[0].wrapping_add(temp[1])
     }
 
@@ -458,8 +480,7 @@ pub mod vxe {
         // sum: (unpackh + unpackl) gives element-wise 8->4 sum, then acc+
         let mut res = [0i32; 4];
         for i in 0..4 {
-            res[i] = acc.0[i]
-                .wrapping_add((p[i] as i32).wrapping_add(p[i + 4] as i32));
+            res[i] = acc.0[i].wrapping_add((p[i] as i32).wrapping_add(p[i + 4] as i32));
         }
         Int32x4(res)
     }

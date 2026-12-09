@@ -189,7 +189,11 @@ pub mod kernels {
         let kv_h = h / rep;
         let chunk = (n_cells + splits - 1) / splits;
         let c0 = s * chunk;
-        let c1 = if c0 + chunk < n_cells { c0 + chunk } else { n_cells };
+        let c1 = if c0 + chunk < n_cells {
+            c0 + chunk
+        } else {
+            n_cells
+        };
         let q_tile: Tile<f32, { [HD] }> = q.partition(shape![HD]).load([h]);
         let part_k = k_pool.partition(shape![HD]);
         let part_v = v_pool.partition(shape![HD]);
@@ -322,29 +326,30 @@ impl CutileQsa {
             // memory is fine; the view is non-owning and the pool
             // retains it (a bounded permanent scratch buffer).
             let ctx = stream.context();
-            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }
-                .map_err(err)?;
+            let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
             let t: Tensor<f32> = unsafe {
-                Tensor::<f32>::borrow_raw_parts(
-                    ptr,
-                    ctx.clone(),
-                    vec![n as i32],
-                    vec![1],
-                )
+                Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
             };
             return Ok(t);
         }
         if std::env::var("TEMPURA_QSA_BUF_DEBUG").is_ok() {
             eprintln!("[qsa-buf] MISS n={n} (stack empty)");
         }
-        Ok(api::zeros::<f32>(&[n])
-            .sync_on(stream)
-            .map_err(err)?)
+        Ok(api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?)
     }
 
     fn put_buf(&self, n: usize, t: Tensor<f32>) {
         debug_assert_eq!(t.size(), n);
         self.bufs.borrow_mut().entry(n).or_default().push(t);
+    }
+
+    /// Instrumentation (TEMPURA_Q4_POOL_STATS): (size classes, pooled
+    /// buffers, pooled bytes) currently retained by this LIFO pool.
+    pub fn pool_stats(&self) -> (usize, usize, u64) {
+        let b = self.bufs.borrow();
+        let n: usize = b.values().map(|v| v.len()).sum();
+        let bytes: u64 = b.iter().map(|(k, v)| *k as u64 * v.len() as u64 * 4).sum();
+        (b.len(), n, bytes)
     }
 
     /// Return a pooled buffer once every consumer launch has been
@@ -362,7 +367,7 @@ impl CutileQsa {
             }
         }
     }
-    
+
     /// Push `extra` fresh buffers for EVERY size class currently in the
     /// pool (the CUDA-graph capture pass holds some buffers the eager
     /// ret discipline returns -- a mid-capture take miss is a synced
@@ -399,7 +404,10 @@ impl CutileQsa {
         let n = n_heads * hd;
         let need = src_off + (n_heads - 1) * src_stride * hd + hd;
         if src.size() < need || w.size() < hd {
-            return Err(KernelError::DimensionMismatch { expected: need, got: src.size() });
+            return Err(KernelError::DimensionMismatch {
+                expected: need,
+                got: src.size(),
+            });
         }
         let out = self.take_buf(stream, n)?;
         let srcf: Arc<Tensor<f32>> = src.reshape(&[src.size()]).map_err(err)?.into();
@@ -435,7 +443,10 @@ impl CutileQsa {
     ) -> Result<Arc<Tensor<f32>>> {
         let n = n_heads * head_dim;
         if src.size() < n || table.size() < 2 * pairs {
-            return Err(KernelError::DimensionMismatch { expected: n, got: src.size() });
+            return Err(KernelError::DimensionMismatch {
+                expected: n,
+                got: src.size(),
+            });
         }
         assert!(
             head_dim % pairs == 0 && (head_dim / pairs) >= 2,
@@ -444,14 +455,10 @@ impl CutileQsa {
         let out = self.take_buf(stream, n)?;
         let srcf: Arc<Tensor<f32>> = src.reshape(&[n]).map_err(err)?.into();
         let (out_p, _, _) = unsafe {
-            kernels::qsa_imrope(
-                out.partition([pairs]),
-                srcf.clone(),
-                table.clone(),
-            )
-            .generics(vec![head_dim.to_string(), pairs.to_string()])
-            .async_on(stream)
-            .map_err(err)?
+            kernels::qsa_imrope(out.partition([pairs]), srcf.clone(), table.clone())
+                .generics(vec![head_dim.to_string(), pairs.to_string()])
+                .async_on(stream)
+                .map_err(err)?
         };
         Ok(Arc::new(out_p.unpartition()))
     }
@@ -471,7 +478,10 @@ impl CutileQsa {
     ) -> Result<()> {
         let n = n_heads * head_dim;
         if src.size() < n || table.size() < 2 * pairs || out.size() < n {
-            return Err(KernelError::DimensionMismatch { expected: n, got: src.size() });
+            return Err(KernelError::DimensionMismatch {
+                expected: n,
+                got: src.size(),
+            });
         }
         assert!(
             head_dim % pairs == 0 && (head_dim / pairs) >= 2,
@@ -489,14 +499,10 @@ impl CutileQsa {
             )
         };
         unsafe {
-            kernels::qsa_imrope(
-                out_view.partition([pairs]),
-                srcf.clone(),
-                table.clone(),
-            )
-            .generics(vec![head_dim.to_string(), pairs.to_string()])
-            .async_on(stream)
-            .map_err(err)?;
+            kernels::qsa_imrope(out_view.partition([pairs]), srcf.clone(), table.clone())
+                .generics(vec![head_dim.to_string(), pairs.to_string()])
+                .async_on(stream)
+                .map_err(err)?;
         }
         Ok(())
     }
@@ -610,7 +616,11 @@ impl CutileQsa {
         idx_dim: usize,
         eps: f32,
     ) -> Result<()> {
-        debug_assert_eq!(kpool, kpool.next_power_of_two(), "qsa_pool_mean_norm: kpool pow2 (exact /= kpool)");
+        debug_assert_eq!(
+            kpool,
+            kpool.next_power_of_two(),
+            "qsa_pool_mean_norm: kpool pow2 (exact /= kpool)"
+        );
         if idx_raw.size() < kpool * idx_dim
             || w.size() < idx_dim
             || meta.size() < 3
@@ -702,7 +712,10 @@ impl CutileQsa {
     ) -> Result<Arc<Tensor<f32>>> {
         let n = n_heads * hd;
         if q.size() < n || kv_dim % hd != 0 || n_heads % n_kv_heads != 0 || cells.size() < n_cells {
-            return Err(KernelError::DimensionMismatch { expected: n, got: q.size() });
+            return Err(KernelError::DimensionMismatch {
+                expected: n,
+                got: q.size(),
+            });
         }
         // FIXED split count: the partials sizes (and therefore the
         // pooled buffers) must be step-invariant -- an n_cells-derived
@@ -863,7 +876,16 @@ mod tests {
         }
         let q = CutileQsa::new();
         let out = q
-            .head_rmsnorm(&stream, &up(&stream, &qfull), &up(&stream, &w), n_heads, hd, eps, 2, 0)
+            .head_rmsnorm(
+                &stream,
+                &up(&stream, &qfull),
+                &up(&stream, &w),
+                n_heads,
+                hd,
+                eps,
+                2,
+                0,
+            )
             .unwrap();
         let got = down(&stream, &out);
         let max = got
@@ -888,7 +910,16 @@ mod tests {
             }
         }
         let out = q
-            .head_rmsnorm(&stream, &up(&stream, &src), &up(&stream, &w), n_heads, hd, eps, 1, 0)
+            .head_rmsnorm(
+                &stream,
+                &up(&stream, &src),
+                &up(&stream, &w),
+                n_heads,
+                hd,
+                eps,
+                1,
+                0,
+            )
             .unwrap();
         let got = down(&stream, &out);
         let max = got
@@ -902,7 +933,11 @@ mod tests {
     /// The CPU reference's uses_p derivation (imrope_text) for the
     /// probe tables.
     fn uses_p(sections: &[u32; 4], pairs: usize) -> Vec<bool> {
-        let (s0, s1, s2) = (sections[0] as usize, sections[1] as usize, sections[2] as usize);
+        let (s0, s1, s2) = (
+            sections[0] as usize,
+            sections[1] as usize,
+            sections[2] as usize,
+        );
         (0..pairs)
             .map(|j| {
                 if j % 3 == 0 && j < 3 * s0 {
@@ -1254,8 +1289,7 @@ mod tests {
         let (_d, stream) = dev_stream();
         // 35B shapes: isolate the HOST cost of repeated wrapper calls
         // (the decode-step launch storm attribution).
-        let (n_heads, n_kv, hd, idx_dim, n_idx_h) =
-            (16usize, 2usize, 256usize, 128usize, 4usize);
+        let (n_heads, n_kv, hd, idx_dim, n_idx_h) = (16usize, 2usize, 256usize, 128usize, 4usize);
         let q_dim = n_heads * hd;
         let kv_dim = n_kv * hd;
         let src = rand_vec(2 * q_dim, 51);
@@ -1265,14 +1299,18 @@ mod tests {
         let q = CutileQsa::new();
         // warm-up (site cache + buffer pool)
         for _ in 0..20 {
-            let o = q.head_rmsnorm(&stream, &src_t, &w_t, n_heads, hd, 1e-5, 2, 0).unwrap();
+            let o = q
+                .head_rmsnorm(&stream, &src_t, &w_t, n_heads, hd, 1e-5, 2, 0)
+                .unwrap();
             q.ret_arc(o);
         }
         let _ = stream.synchronize();
         let n = 300usize;
         let t0 = std::time::Instant::now();
         for _ in 0..n {
-            let o = q.head_rmsnorm(&stream, &src_t, &w_t, n_heads, hd, 1e-5, 2, 0).unwrap();
+            let o = q
+                .head_rmsnorm(&stream, &src_t, &w_t, n_heads, hd, 1e-5, 2, 0)
+                .unwrap();
             q.ret_arc(o);
         }
         let host_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
@@ -1293,8 +1331,17 @@ mod tests {
         for _ in 0..20 {
             let o = q
                 .gather_attn(
-                    &stream, &q_t, &k_t, &v_t, &cells_t, n_cells_total, n_heads, hd, kv_dim,
-                    n_kv, scale,
+                    &stream,
+                    &q_t,
+                    &k_t,
+                    &v_t,
+                    &cells_t,
+                    n_cells_total,
+                    n_heads,
+                    hd,
+                    kv_dim,
+                    n_kv,
+                    scale,
                 )
                 .unwrap();
             q.ret_arc(o);
@@ -1304,8 +1351,17 @@ mod tests {
         for _ in 0..n {
             let o = q
                 .gather_attn(
-                    &stream, &q_t, &k_t, &v_t, &cells_t, n_cells_total, n_heads, hd, kv_dim,
-                    n_kv, scale,
+                    &stream,
+                    &q_t,
+                    &k_t,
+                    &v_t,
+                    &cells_t,
+                    n_cells_total,
+                    n_heads,
+                    hd,
+                    kv_dim,
+                    n_kv,
+                    scale,
                 )
                 .unwrap();
             q.ret_arc(o);
@@ -1313,7 +1369,10 @@ mod tests {
         let host_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
         let _ = stream.synchronize();
         let wall_us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
-        eprintln!("[qsa-probe] gather_attn(700 cells) host {:.1}us wall {:.1}us/call", host_us, wall_us);
+        eprintln!(
+            "[qsa-probe] gather_attn(700 cells) host {:.1}us wall {:.1}us/call",
+            host_us, wall_us
+        );
     }
 }
 
@@ -1351,7 +1410,9 @@ mod ple_pool_tests {
     fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
         (0..n)
             .map(|i| {
-                let x = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(seed);
+                let x = (i as u64)
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(seed);
                 ((x >> 33) % 2001) as i32 as f32 / 91.0 - 10.0
             })
             .collect()
@@ -1411,7 +1472,10 @@ mod ple_pool_tests {
                 .zip(&row)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            assert!(max <= 1e-5, "pool_mean_norm (row0={row0}) max diff {max:.3e}");
+            assert!(
+                max <= 1e-5,
+                "pool_mean_norm (row0={row0}) max diff {max:.3e}"
+            );
         }
     }
 }

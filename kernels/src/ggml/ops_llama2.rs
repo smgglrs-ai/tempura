@@ -8,9 +8,7 @@
 //! Half-float (f16/bf16) variants are omitted -- the project's kernel layer
 //! operates in f32; quantized paths are handled in quants_llama.rs.
 
-use super::ops_llama::{
-    gelu_erf_f32, gelu_f32, gelu_quick_f32, leaky_relu_f32, silu_f32,
-};
+use super::ops_llama::{gelu_erf_f32, gelu_f32, gelu_quick_f32, leaky_relu_f32, silu_f32};
 
 // -- dup (copy) --------------------------------------------------------------
 
@@ -52,9 +50,8 @@ pub fn dup_f32_to_cont(
                 let byte_off = i01 * nb01 + i02 * nb02 + i03 * nb03;
                 // Safety: caller guarantees src is a valid f32 byte buffer
                 let row_bytes = &src[byte_off..byte_off + ne00 * 4];
-                let row: &[f32] = unsafe {
-                    std::slice::from_raw_parts(row_bytes.as_ptr() as *const f32, ne00)
-                };
+                let row: &[f32] =
+                    unsafe { std::slice::from_raw_parts(row_bytes.as_ptr() as *const f32, ne00) };
                 dst[id..id + ne00].copy_from_slice(row);
                 id += ne00;
             }
@@ -186,9 +183,8 @@ pub fn acc_f32(
         let i1 = ir - i3 * ne12 * ne11 - i2 * ne11;
 
         let s1_off = i1 * nb11 + i2 * nb12 + i3 * nb13;
-        let s1_row: &[f32] = unsafe {
-            std::slice::from_raw_parts(src1[s1_off..].as_ptr() as *const f32, nc)
-        };
+        let s1_row: &[f32] =
+            unsafe { std::slice::from_raw_parts(src1[s1_off..].as_ptr() as *const f32, nc) };
         let d_row = &mut dst[ir * nc..(ir + 1) * nc];
         let s0_row = &src0[ir * nc..(ir + 1) * nc];
         for k in 0..nc {
@@ -222,9 +218,8 @@ pub fn sum_f32_strided(
         for i02 in 0..ne02 {
             for i01 in 0..ne01 {
                 let off = i01 * nb01 + i02 * nb02 + i03 * nb03;
-                let row: &[f32] = unsafe {
-                    std::slice::from_raw_parts(src[off..].as_ptr() as *const f32, ne00)
-                };
+                let row: &[f32] =
+                    unsafe { std::slice::from_raw_parts(src[off..].as_ptr() as *const f32, ne00) };
                 for &v in row {
                     total += v as f64;
                 }
@@ -378,7 +373,8 @@ pub fn repeat_f32(
                                 let dst_i2 = i2 * ne02 + k2;
                                 let dst_i1 = i1 * ne01 + k1;
                                 let dst_i0 = i0 * ne00;
-                                let dst_off = ((dst_i3 * ne2 + dst_i2) * ne1 + dst_i1) * ne0 + dst_i0;
+                                let dst_off =
+                                    ((dst_i3 * ne2 + dst_i2) * ne1 + dst_i1) * ne0 + dst_i0;
                                 dst[dst_off..dst_off + ne00].copy_from_slice(src_row);
                             }
                         }
@@ -430,7 +426,9 @@ pub fn repeat_back_f32(
                                 let src_i2 = i2 * ne2 + k2;
                                 let src_i1 = i1 * ne1 + k1;
                                 let src_i0 = i0 * ne0;
-                                let src_off = ((src_i3 * src_ne2 + src_i2) * src_ne1 + src_i1) * src_ne0 + src_i0;
+                                let src_off = ((src_i3 * src_ne2 + src_i2) * src_ne1 + src_i1)
+                                    * src_ne0
+                                    + src_i0;
                                 let dst_off = (k3 * ne2 * ne1 + k2 * ne1 + k1) * ne0;
                                 let src_slice = &src[src_off..src_off + ne0];
                                 let dst_slice = &mut dst[dst_off..dst_off + ne0];
@@ -462,9 +460,18 @@ pub fn concat_f32(
     src0: &[f32],
     src1: &[f32],
     dst: &mut [f32],
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
-    ne10: usize, ne11: usize, ne12: usize, ne13: usize,
-    ne0: usize, ne1: usize, ne2: usize, ne3: usize,
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
+    ne10: usize,
+    ne11: usize,
+    ne12: usize,
+    ne13: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
+    ne3: usize,
     dim: usize,
 ) {
     assert!(dim < 4);
@@ -510,9 +517,18 @@ pub fn concat_i8(
     src0: &[i8],
     src1: &[i8],
     dst: &mut [i8],
-    ne00: usize, ne01: usize, ne02: usize, ne03: usize,
-    ne10: usize, ne11: usize, ne12: usize, ne13: usize,
-    ne0: usize, ne1: usize, ne2: usize, ne3: usize,
+    ne00: usize,
+    ne01: usize,
+    ne02: usize,
+    ne03: usize,
+    ne10: usize,
+    ne11: usize,
+    ne12: usize,
+    ne13: usize,
+    ne0: usize,
+    ne1: usize,
+    ne2: usize,
+    ne3: usize,
     dim: usize,
 ) {
     assert!(dim < 4);
@@ -1056,10 +1072,7 @@ pub fn norm_f32_strided(
                     std::slice::from_raw_parts(src[src_off..].as_ptr() as *const f32, ne00)
                 };
                 let yf: &mut [f32] = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        dst[dst_off..].as_mut_ptr() as *mut f32,
-                        ne00,
-                    )
+                    std::slice::from_raw_parts_mut(dst[dst_off..].as_mut_ptr() as *mut f32, ne00)
                 };
 
                 let sum: f32 = xf.iter().sum();
@@ -1316,7 +1329,9 @@ mod tests {
         let src0 = vec![1.0f32, 2.0];
         let src1 = vec![3.0f32, 4.0];
         let mut dst = vec![0.0f32; 4];
-        concat_f32(&src0, &src1, &mut dst, 2, 1, 1, 1, 2, 1, 1, 1, 2, 2, 1, 1, 1);
+        concat_f32(
+            &src0, &src1, &mut dst, 2, 1, 1, 1, 2, 1, 1, 1, 2, 2, 1, 1, 1,
+        );
         assert_eq!(&dst, &[1.0, 2.0, 3.0, 4.0]);
     }
 

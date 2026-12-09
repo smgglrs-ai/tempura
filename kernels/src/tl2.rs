@@ -3158,7 +3158,11 @@ mod kani_proofs {
         let entries = three_lut_entries(a0, a1, a2);
         // max entry value: 3*127 = 381, fits in i16 -- saturation is a no-op
         let lut_val = entries[abs_idx].clamp(-32768, 32767) as i16;
-        let lut_result = if sign { -(lut_val as i32) } else { lut_val as i32 };
+        let lut_result = if sign {
+            -(lut_val as i32)
+        } else {
+            lut_val as i32
+        };
 
         assert!(direct == lut_result);
     }

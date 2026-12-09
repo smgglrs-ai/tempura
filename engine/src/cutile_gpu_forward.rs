@@ -360,6 +360,13 @@ struct Qwen4DecodeGraph {
 
 impl Drop for Qwen4DecodeGraph {
     fn drop(&mut self) {
+        Q4_LIVE_GRAPHS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var("TEMPURA_Q4_POOL_STATS").is_ok() {
+            eprintln!(
+                "[q4-pool] graph drop (live {})",
+                Q4_LIVE_GRAPHS.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
         let _ = self.device.primary_context().and_then(|c| c.bind_to_thread());
         for seg in &self.segs {
             if !seg.cu_exec.is_null() {
@@ -376,6 +383,12 @@ impl Drop for Qwen4DecodeGraph {
 // thread; the Arc<Tensor> handles are cuda-core Send types.
 unsafe impl Send for Qwen4DecodeGraph {}
 unsafe impl Sync for Qwen4DecodeGraph {}
+
+/// Number of live qwen4 decode graphs (instrumentation:
+/// TEMPURA_Q4_POOL_STATS — the per-session capture supply scales with
+/// this, and the retention curve is the OOM signature).
+static Q4_LIVE_GRAPHS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Output of one qwen4 m=1 step: the full logits row (sampled sessions,
 /// host sampling) or the on-device greedy-argmax token (pure-greedy
@@ -31179,6 +31192,43 @@ impl CutileGpuModel {
     /// segments bake: the model-level cells, the per-session GDN
     /// state/history and QSA pools, and the MoE staging cells. A
     /// mismatch on replay = re-capture.
+    /// TEMPURA_Q4_POOL_STATS instrumentation: one stderr line with the
+    /// three qwen4 LIFO pool retentions (classes/buffers/bytes), the
+    /// live-graph count, and free device memory. The retention curve
+    /// over session count is the OOM signature (linear growth = a
+    /// per-session supply that never shrinks).
+    fn q4_pool_note(&self, tag: &str) {
+        if std::env::var("TEMPURA_Q4_POOL_STATS").is_err() {
+            return;
+        }
+        let rs_guard = self.q4_res.borrow();
+        let Some(rs) = rs_guard.as_ref() else {
+            return;
+        };
+        let q = rs.q.pool_stats();
+        let qsa = rs.qsa.pool_stats();
+        let dn = rs.dn.pool_stats();
+        let live = Q4_LIVE_GRAPHS.load(std::sync::atomic::Ordering::Relaxed);
+        let replays = self.q4_graph_replays.load(std::sync::atomic::Ordering::Relaxed);
+        let (free, _total) = unsafe {
+            let mut free: cuda_core::sys::CUdeviceptr = 0;
+            let mut total: cuda_core::sys::CUdeviceptr = 0;
+            if cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total).result().is_err() {
+                (0, 0)
+            } else {
+                (free as usize, total as usize)
+            }
+        };
+        eprintln!(
+            "[q4-pool] {tag} q={}+{}B qsa={}+{}B dn={}+{}B live_graphs={live} replays={replays} vram_free={}.{} GiB",
+            q.1, q.2,
+            qsa.1, qsa.2,
+            dn.1, dn.2,
+            free / (1 << 30),
+            (free % (1 << 30)) * 10 / (1 << 30),
+        );
+    }
+
     fn q4_graph_fingerprint(&self, rs: &Qwen4ResGpu, session: &InferenceSession) -> Vec<u64> {
         let mut fp = Vec::new();
         let mut push = |p: Option<u64>| fp.push(p.unwrap_or(0));
@@ -31606,6 +31656,7 @@ impl CutileGpuModel {
                 rs.qsa.deepen_pool(&stream, 4);
                 rs.dn.deepen_pool(&stream, 3);
             }
+            self.q4_pool_note("pre-capture");
             let jit_before = cutile::tile_kernel::jit_compile_count();
             tempura_kernels::set_q4_capture_active(true);
             // the session state is LENT to the capture pass (a panic
@@ -31695,6 +31746,8 @@ impl CutileGpuModel {
                 logits_buf: cap.logits_buf.unwrap(),
             };
             session.q4_graph.as_mut().unwrap().graph = Some(graph);
+            Q4_LIVE_GRAPHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.q4_pool_note("captured");
             eprintln!(
                 "[q4-graph] decode graph captured ({} segments, {} attempts)",
                 session.q4_graph.as_ref().unwrap().graph.as_ref().unwrap().segs.len(),
@@ -31932,6 +31985,9 @@ impl CutileGpuModel {
             .fetch_add(rs.qsa_geom.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.q4_graph_replays
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.q4_graph_replays.load(std::sync::atomic::Ordering::Relaxed) % 256 == 0 {
+            self.q4_pool_note("replay");
+        }
         drop(rs_guard);
         session.qwen4_state = Some(q4state);
         session.cache.advance(1);

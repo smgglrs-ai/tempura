@@ -15,10 +15,22 @@ unsafe fn scale_mul_avx2(row: &mut [f32], weight: &[f32], scale: f32) {
     let v_scale = _mm256_set1_ps(scale);
     let mut i = 0;
     while i + 32 <= n {
-        let r0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(i)), v_scale), _mm256_loadu_ps(weight.as_ptr().add(i)));
-        let r1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(i + 8)), v_scale), _mm256_loadu_ps(weight.as_ptr().add(i + 8)));
-        let r2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(i + 16)), v_scale), _mm256_loadu_ps(weight.as_ptr().add(i + 16)));
-        let r3 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(i + 24)), v_scale), _mm256_loadu_ps(weight.as_ptr().add(i + 24)));
+        let r0 = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(i)), v_scale),
+            _mm256_loadu_ps(weight.as_ptr().add(i)),
+        );
+        let r1 = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(i + 8)), v_scale),
+            _mm256_loadu_ps(weight.as_ptr().add(i + 8)),
+        );
+        let r2 = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(i + 16)), v_scale),
+            _mm256_loadu_ps(weight.as_ptr().add(i + 16)),
+        );
+        let r3 = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(row.as_ptr().add(i + 24)), v_scale),
+            _mm256_loadu_ps(weight.as_ptr().add(i + 24)),
+        );
         _mm256_storeu_ps(row.as_mut_ptr().add(i), r0);
         _mm256_storeu_ps(row.as_mut_ptr().add(i + 8), r1);
         _mm256_storeu_ps(row.as_mut_ptr().add(i + 16), r2);
@@ -41,10 +53,22 @@ unsafe fn scale_mul_into_avx2(src: &[f32], weight: &[f32], dst: &mut [f32], scal
     let v_scale = _mm256_set1_ps(scale);
     let mut i = 0;
     while i + 32 <= n {
-        let r0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i)), v_scale), _mm256_loadu_ps(weight.as_ptr().add(i)));
-        let r1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i + 8)), v_scale), _mm256_loadu_ps(weight.as_ptr().add(i + 8)));
-        let r2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i + 16)), v_scale), _mm256_loadu_ps(weight.as_ptr().add(i + 16)));
-        let r3 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i + 24)), v_scale), _mm256_loadu_ps(weight.as_ptr().add(i + 24)));
+        let r0 = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i)), v_scale),
+            _mm256_loadu_ps(weight.as_ptr().add(i)),
+        );
+        let r1 = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i + 8)), v_scale),
+            _mm256_loadu_ps(weight.as_ptr().add(i + 8)),
+        );
+        let r2 = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i + 16)), v_scale),
+            _mm256_loadu_ps(weight.as_ptr().add(i + 16)),
+        );
+        let r3 = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i + 24)), v_scale),
+            _mm256_loadu_ps(weight.as_ptr().add(i + 24)),
+        );
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), r0);
         _mm256_storeu_ps(dst.as_mut_ptr().add(i + 8), r1);
         _mm256_storeu_ps(dst.as_mut_ptr().add(i + 16), r2);
@@ -144,7 +168,9 @@ impl RMSNorm for CpuRMSNormGgml {
             // AVX2: 4x8-wide multiply matching llama.cpp's ggml_vec_scale_f32 + ggml_vec_mul_f32
             if use_avx2 {
                 #[cfg(target_arch = "x86_64")]
-                unsafe { scale_mul_avx2(row, weight, scale); }
+                unsafe {
+                    scale_mul_avx2(row, weight, scale);
+                }
             } else {
                 for i in 0..hidden_size {
                     row[i] = row[i] * scale * weight[i];
@@ -190,7 +216,9 @@ impl RMSNorm for CpuRMSNormGgml {
 
             if use_avx2 {
                 #[cfg(target_arch = "x86_64")]
-                unsafe { scale_mul_into_avx2(row, weight, out_row, scale); }
+                unsafe {
+                    scale_mul_into_avx2(row, weight, out_row, scale);
+                }
             } else {
                 for i in 0..hidden_size {
                     out_row[i] = row[i] * scale * weight[i];
@@ -751,21 +779,39 @@ pub type CudaRMSNorm = crate::cutile_rmsnorm::CutileRmsNorm;
 
 #[cfg(feature = "cuda")]
 impl crate::VerifiedEquivalent<CpuRMSNorm> for CudaRMSNorm {
-    fn max_relative_error() -> f64 { 0.001 }
-    fn proof_name() -> &'static str { "verus:gpu_kernels::lemma_cutile_rmsnorm_bounded_error" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.001
+    }
+    fn proof_name() -> &'static str {
+        "verus:gpu_kernels::lemma_cutile_rmsnorm_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }
 
 #[cfg(feature = "cpu")]
 impl crate::VerifiedEquivalent<CpuRMSNorm> for CpuRMSNormGgml {
-    fn max_relative_error() -> f64 { 0.0001 }
-    fn proof_name() -> &'static str { "verus:cpu_rmsnorm_variants::lemma_ggml_rmsnorm_bounded_error" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.0001
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_rmsnorm_variants::lemma_ggml_rmsnorm_bounded_error"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }
 
 #[cfg(feature = "cpu")]
 impl crate::VerifiedEquivalent<CpuRMSNorm> for CpuRMSNormDet {
-    fn max_relative_error() -> f64 { 0.0 }
-    fn proof_name() -> &'static str { "verus:cpu_rmsnorm_variants::lemma_det_rmsnorm_exact" }
-    fn verification_tier() -> crate::VerificationTier { crate::VerificationTier::Proven }
+    fn max_relative_error() -> f64 {
+        0.0
+    }
+    fn proof_name() -> &'static str {
+        "verus:cpu_rmsnorm_variants::lemma_det_rmsnorm_exact"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Proven
+    }
 }
