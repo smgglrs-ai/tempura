@@ -896,6 +896,10 @@ impl EngineTask {
         if !self.prefix_eligible || self.prefix_cache.is_none() {
             return;
         }
+        // Attribution bisect: probe intact, store suppressed.
+        if std::env::var("TEMPURA_NO_PREFIX_STORE").as_deref() == Ok("1") {
+            return;
+        }
         let Some(entry) = sessions.get_mut(id) else {
             return;
         };
@@ -917,6 +921,7 @@ impl EngineTask {
                     if store.try_enqueue(kv, &prompt, salt.clone()) {
                         return; // the snapshot thread completes the store
                     }
+                    eprintln!("[engine] prefix-cache store: sync fallback for {id}");
                 }
                 // Synchronous fallback: sync the host mirror, then snapshot
                 // in the POOL'S OWN dtype (raw f16/e4m3 bits -- identity
