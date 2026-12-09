@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 use tempura_engine::cutile_kv_cache::{CutileKvCache, KvDtype};
 use tempura_engine::{KvSnapshot, SharedPrefixCache};
 
+#[derive(Clone)]
 struct Slot {
     ptr: cuda_core::sys::CUdeviceptr,
     bytes: usize,
@@ -380,7 +381,7 @@ fn worker_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
                 match dtype {
                     KvDtype::F32 => KvSnapshot::F32(f),
                     KvDtype::F16 => KvSnapshot::F16(h),
-                    KvDtype::E4M3 => KvSnapshot::E4M3(b),
+                    KvDtype::E4M3 => KvSnapshot::E4m3(b),
                 }
             };
             let mut k_data = Vec::with_capacity(n_layers);
