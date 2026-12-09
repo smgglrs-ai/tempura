@@ -13,6 +13,12 @@ impl AllReduce for CpuAllReduce {
     fn sum_in_place(&self, _data: &mut [f32]) -> Result<()> {
         Ok(())
     }
+
+    fn allgather_in_place(&self, _data: &mut [f32]) -> Result<()> {
+        // world == 1: the concatenation of one rank's contribution is
+        // itself — the identity, matching sum_in_place's semantics.
+        Ok(())
+    }
 }
 
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
@@ -139,6 +145,57 @@ impl<S: tp_ring::driver::RingWire + Send> AllReduce for RingAllReduce<S> {
         wire.copy_in(data)
             .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
         tp_ring::driver::run_allreduce(&mut *wire, &cfg, &mut ctx)
+            .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
+        wire.copy_out(data)
+            .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Round 25: the ring allgather behind the trait's copy-gather
+    /// contract. The rank's contribution (`data[..contrib]`) is placed at
+    /// ITS chunk range in the wire buffer (the AG schedule's chunk `rank`
+    /// — `fill_input` performs the offset placement), the AG-only ring
+    /// pass moves every chunk to every rank, and `copy_out` returns the
+    /// chunk-ordered assembly (rank `r`'s chunk sits at
+    /// `[r*contrib, (r+1)*contrib)` — exactly the trait's output layout).
+    fn allgather_in_place(&self, data: &mut [f32]) -> Result<()> {
+        if self.base.world == 1 {
+            return Ok(());
+        }
+        if data.is_empty() {
+            return Err(crate::KernelError::InvalidConfig(
+                "RingAllReduce: empty buffer".into(),
+            ));
+        }
+        if data.len() > self.base.elems {
+            return Err(crate::KernelError::InvalidConfig(format!(
+                "RingAllReduce: {} elems exceed the wire's {}-elem capacity",
+                data.len(),
+                self.base.elems
+            )));
+        }
+        let world = self.base.world as usize;
+        if data.len() % world != 0 {
+            return Err(crate::KernelError::InvalidConfig(format!(
+                "RingAllReduce: allgather len {} not divisible by world {}",
+                data.len(),
+                world
+            )));
+        }
+        let mut wire = self.wire.lock().unwrap();
+        let mut ctx = self.ctx.lock().unwrap();
+        let mut cfg = self.base;
+        cfg.elems = data.len();
+        let rank = self.base.rank;
+        let (lo, hi) = tp_ring::schedule::chunk_range(data.len(), rank, self.base.world);
+        let contrib_len = hi - lo;
+        // Targeted own-chunk placement: `fill_input` would rewrite the
+        // WHOLE buffer and race a fast peer's already-delivered foreign
+        // chunks (the ring never writes the receiver's own chunk, so this
+        // range is exclusively mine between collectives).
+        wire.write_data_at(lo, &data[..contrib_len])
+            .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
+        tp_ring::driver::run_allgather(&mut *wire, &cfg, &mut ctx)
             .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
         wire.copy_out(data)
             .map_err(|e| crate::KernelError::InvalidConfig(e.to_string()))?;
@@ -285,5 +342,181 @@ mod tests {
         let mut data = vec![1.0f32, 2.0, 3.0];
         ar.sum_in_place(&mut data).unwrap();
         assert_eq!(data, vec![1.0, 2.0, 3.0]);
+    }
+
+    /// Round 25: the ring allgather must assemble the contributions in
+    /// rank order BIT-EXACTLY (pure movement — copy-gather, the
+    /// vocab-parallel primitive), across world/shape/seg sweeps, with the
+    /// per-call shape re-chunking under the wire's max capacity.
+    #[test]
+    fn ring_allgather_assembles_contributions_bit_exact() {
+        use tp_ring::mem::MemWorld;
+        for world in [2u32, 3, 4] {
+            let max = 300usize;
+            for elems in [300usize, 60, 12] {
+                if elems % world as usize != 0 {
+                    continue; // the trait contract requires divisibility
+                }
+                let mem = MemWorld::new(world as usize, max, 16, 4);
+                let ars: Vec<RingAllReduce<_>> = (0..world)
+                    .map(|r| {
+                        let cfg = tp_ring::schedule::RingConfig {
+                            rank: r,
+                            world,
+                            elems: max,
+                            seg_elems: 16,
+                            slots: 4,
+                        };
+                        RingAllReduce::new(mem.wire(r), cfg)
+                    })
+                    .collect();
+                let contrib = elems / world as usize;
+                // rank r's contribution, passed as the buffer prefix.
+                let contribs: Vec<Vec<f32>> = (0..world)
+                    .map(|r| {
+                        (0..contrib)
+                            .map(|i| tp_ring::schedule::prng_f32(0x5EED_2027, r, i))
+                            .collect()
+                    })
+                    .collect();
+                // The trait contract: the buffer is the ASSEMBLED size
+                // (world * contrib) with this rank's contribution at the
+                // prefix.
+                let mut bufs: Vec<Vec<f32>> = contribs
+                    .iter()
+                    .map(|c| {
+                        let mut v = vec![0f32; elems];
+                        v[..c.len()].copy_from_slice(c);
+                        v
+                    })
+                    .collect();
+                std::thread::scope(|s| {
+                    for (ar, buf) in ars.iter().zip(bufs.iter_mut()) {
+                        s.spawn(move || {
+                            ar.allgather_in_place(buf).unwrap();
+                        });
+                    }
+                });
+                for (r, buf) in bufs.iter().enumerate() {
+                    let mut expected = Vec::with_capacity(elems);
+                    for c in 0..world as usize {
+                        expected.extend_from_slice(&contribs[c]);
+                    }
+                    assert_eq!(
+                        buf, &expected,
+                        "AG world {world} elems {elems} rank {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Allgather guards: capacity, divisibility, empty; and the
+    /// world==1 identity (CpuAllReduce + a world-1 ring).
+    #[test]
+    fn ring_allgather_guards_and_world_one() {
+        use tp_ring::mem::MemWorld;
+        let mem = MemWorld::new(2, 64, 16, 4);
+        let mk = |r: u32| {
+            let cfg = tp_ring::schedule::RingConfig {
+                rank: r,
+                world: 2,
+                elems: 64,
+                seg_elems: 16,
+                slots: 4,
+            };
+            RingAllReduce::new(mem.wire(r), cfg)
+        };
+        let ar = mk(0);
+        let mut odd = vec![0f32; 63];
+        assert!(ar.allgather_in_place(&mut odd).is_err());
+        let mut big = vec![0f32; 65];
+        assert!(ar.allgather_in_place(&mut big).is_err());
+        let mut empty: Vec<f32> = Vec::new();
+        assert!(ar.allgather_in_place(&mut empty).is_err());
+
+        // world == 1: identity through both impls.
+        let mut data = vec![1.0f32, 2.0, 3.0];
+        CpuAllReduce.allgather_in_place(&mut data).unwrap();
+        assert_eq!(data, vec![1.0, 2.0, 3.0]);
+        let mem1 = MemWorld::new(1, 8, 4, 2);
+        let cfg1 =
+            tp_ring::schedule::RingConfig { rank: 0, world: 1, elems: 8, seg_elems: 4, slots: 2 };
+        let ar1 = RingAllReduce::new(mem1.wire(0), cfg1);
+        ar1.allgather_in_place(&mut data).unwrap();
+        assert_eq!(data, vec![1.0, 2.0, 3.0]);
+    }
+
+    /// Mixed sum/allgather sequences through ONE bridge pair (the TP
+    /// forward's collective mix once vocab-parallel lm_head/embedding
+    /// ride the same wire): both collectives stay bit-exact, tags
+    /// monotone.
+    #[test]
+    fn ring_allgather_interleaved_with_sum_on_one_bridge() {
+        use tp_ring::mem::MemWorld;
+        let world = 2u32;
+        let max = 128usize;
+        let mem = MemWorld::new(world as usize, max, 16, 4);
+        let mk = |r: u32| {
+            let cfg = tp_ring::schedule::RingConfig {
+                rank: r,
+                world,
+                elems: max,
+                seg_elems: 16,
+                slots: 4,
+            };
+            RingAllReduce::new(mem.wire(r), cfg)
+        };
+        let ar0 = mk(0);
+        let ar1 = mk(1);
+        for iter in 0..3usize {
+            let elems = [128usize, 20, 128][iter];
+            // sum leg
+            let inputs: Vec<Vec<f32>> = (0..2)
+                .map(|r| {
+                    (0..elems)
+                        .map(|i| tp_ring::schedule::prng_f32(iter as u64 + 41, r, i))
+                        .collect()
+                })
+                .collect();
+            let expected_sum = tp_ring::reference::ring_reference(&inputs);
+            let mut b0 = inputs[0].clone();
+            let mut b1 = inputs[1].clone();
+            std::thread::scope(|s| {
+                let h0 = s.spawn(|| ar0.sum_in_place(&mut b0).unwrap());
+                let h1 = s.spawn(|| ar1.sum_in_place(&mut b1).unwrap());
+                let _ = (h0.join().unwrap(), h1.join().unwrap());
+            });
+            assert_eq!(b0, expected_sum[0]);
+            assert_eq!(b1, expected_sum[1]);
+            // allgather leg
+            let contribs: Vec<Vec<f32>> = (0..2)
+                .map(|r| {
+                    (0..elems / 2)
+                        .map(|i| tp_ring::schedule::prng_f32(iter as u64 + 97, r, i))
+                        .collect()
+                })
+                .collect();
+            let mut g0 = {
+                let mut v = vec![0f32; elems];
+                v[..contribs[0].len()].copy_from_slice(&contribs[0]);
+                v
+            };
+            let mut g1 = {
+                let mut v = vec![0f32; elems];
+                v[..contribs[1].len()].copy_from_slice(&contribs[1]);
+                v
+            };
+            std::thread::scope(|s| {
+                let h0 = s.spawn(|| ar0.allgather_in_place(&mut g0).unwrap());
+                let h1 = s.spawn(|| ar1.allgather_in_place(&mut g1).unwrap());
+                let _ = (h0.join().unwrap(), h1.join().unwrap());
+            });
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&contribs[0]);
+            expected.extend_from_slice(&contribs[1]);
+            assert_eq!(g0, expected);
+            assert_eq!(g1, expected);
+        }
     }
 }

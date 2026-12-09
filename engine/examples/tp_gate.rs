@@ -33,8 +33,8 @@ use tempura_engine::config::ModelConfig;
 use tempura_engine::gguf_loader::GgufLoader;
 use tempura_engine::session::InferenceSession;
 use tempura_engine::tp::{
-    forward_tp, forward_tp_reference, local_config, validate_llama_class_tp, ShardedWeights,
-    TpShard,
+    forward_tp, forward_tp_greedy, forward_tp_reference, local_config, validate_llama_class_tp,
+    ShardedQuantWeights, ShardedWeights, TpShard, TpWeights,
 };
 use tempura_engine::trace::TraceLevel;
 use tempura_kernels::allreduce::RingAllReduce;
@@ -75,6 +75,9 @@ struct Args {
     bench: usize,
     seg_elems: usize,
     slots: usize,
+    /// Round 25: run the QUANTIZED sharded path (ggml-typed blobs stay
+    /// quantized per rank) instead of the f32-dequant path.
+    quant: bool,
 }
 
 fn parse_args() -> Args {
@@ -95,6 +98,7 @@ fn parse_args() -> Args {
         // seg-size-invariant (unit-gated across seg {1,3,1000}).
         seg_elems: 65536,
         slots: 16,
+        quant: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -114,6 +118,7 @@ fn parse_args() -> Args {
             "--bench" => a.bench = take(&mut i).parse().unwrap(),
             "--seg-elems" => a.seg_elems = take(&mut i).parse().unwrap(),
             "--slots" => a.slots = take(&mut i).parse().unwrap(),
+            "--quant" => a.quant = true,
             other => panic!("unknown arg {other}"),
         }
         i += 1;
@@ -132,6 +137,35 @@ fn report(tag: &str, logits: &[f32], t: std::time::Duration, extra: &str) {
         "TP-GATE {tag} fp={:016x} argmax={argmax} t={:.3}s {extra}",
         fnv1a_f32_bits(logits),
         t.as_secs_f32()
+    );
+}
+
+/// Peak resident set size (KiB) from /proc/self/status — the round-25
+/// per-rank memory-split evidence.
+fn vm_hwm_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// QuantizedWeights consumes its loader (mmap ownership); open a fresh
+/// one per arm.
+fn quant_weights(model: &str) -> tempura_engine::weights::QuantizedWeights {
+    // from_file_quantized: the mmap-typed loader (from_file DEQUANTIZES to
+    // f32 — the quant arm would silently run f32 shards).
+    let g = GgufLoader::from_file_quantized(Path::new(model)).expect("load gguf (quant)");
+    g.to_quantized_weights()
+}
+
+fn report_mem(tag: &str) {
+    println!(
+        "TP-GATE VmHWM {tag} {} KiB ({:.2} GiB)",
+        vm_hwm_kib(),
+        vm_hwm_kib() as f64 / (1 << 20) as f64
     );
 }
 
@@ -177,9 +211,26 @@ fn main() {
 
     match a.mode.as_str() {
         "ref" => {
-            let shards: Vec<ShardedWeights> = (0..a.world)
-                .map(|r| ShardedWeights::load(&gguf, &config, TpShard::new(r, a.world)).unwrap())
-                .collect();
+            let shards: Vec<Box<dyn TpWeights>> = if a.quant {
+                let qw = quant_weights(&a.model);
+                (0..a.world)
+                    .map(|r| {
+                        Box::new(
+                            ShardedQuantWeights::load(&qw, &config, TpShard::new(r, a.world))
+                                .unwrap(),
+                        ) as Box<dyn TpWeights>
+                    })
+                    .collect()
+            } else {
+                (0..a.world)
+                    .map(|r| {
+                        Box::new(
+                            ShardedWeights::load(&gguf, &config, TpShard::new(r, a.world))
+                                .unwrap(),
+                        ) as Box<dyn TpWeights>
+                    })
+                    .collect()
+            };
             let lcfg = local_config(&config, &dims, a.world);
             let mut sessions: Vec<InferenceSession> = (0..a.world)
                 .map(|_| InferenceSession::new(&lcfg, TraceLevel::Off, 1))
@@ -187,15 +238,28 @@ fn main() {
             let t0 = Instant::now();
             let logits = forward_tp_reference(&config, &shards, &mut sessions, &tokens).unwrap();
             report("REF", &logits, t0.elapsed(), &format!("world={}", a.world));
+            report_mem("ref");
         }
         "rank" => {
-            let shard = ShardedWeights::load(&gguf, &config, TpShard::new(a.rank, a.world)).unwrap();
+            let shard: Box<dyn TpWeights> = if a.quant {
+                let qw = quant_weights(&a.model);
+                Box::new(
+                    ShardedQuantWeights::load(&qw, &config, TpShard::new(a.rank, a.world))
+                        .unwrap(),
+                )
+            } else {
+                Box::new(ShardedWeights::load(&gguf, &config, TpShard::new(a.rank, a.world)).unwrap())
+            };
             let lcfg = local_config(&config, &dims, a.world);
             let mut session = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
 
-            // The wire is sized at the MAX collective (tokens * hidden);
-            // per-call shapes re-chunk below it.
-            let max_elems = a.tokens.max(1) * config.hidden_size;
+            // The wire is sized at the MAX collective: round 25's
+            // vocab-parallel gathers need world * max(seq*hidden
+            // [embedding gather], vocab [lm_head gather]); the layer
+            // allreduces (seq*hidden) and the argmax collective
+            // (2*world) sit below it.
+            let max_elems = a.world as usize
+                * (a.tokens.max(1) * config.hidden_size).max(config.vocab_size);
             let cfg = tp_ring::schedule::RingConfig {
                 rank: a.rank,
                 world: a.world,
@@ -222,21 +286,42 @@ fn main() {
                 t0.elapsed(),
                 &format!("rank={} world={}", a.rank, a.world),
             );
-            let mut last = logits
-                .iter()
-                .enumerate()
-                .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
-                .unwrap()
-                .0 as u32;
+            report_mem(&format!("rank{}", a.rank));
+            println!(
+                "TP-GATE WEIGHTS rank{} {} bytes ({:.2} GiB)",
+                a.rank,
+                shard.weight_bytes(),
+                shard.weight_bytes() as f64 / (1 << 30) as f64
+            );
+            // First-max argmax (the greedy collective's reference rule).
+            let first_max = |l: &[f32]| -> u32 {
+                let mut best = f32::NEG_INFINITY;
+                let mut idx = 0u32;
+                for (i, &v) in l.iter().enumerate() {
+                    if v > best {
+                        best = v;
+                        idx = i as u32;
+                    }
+                }
+                idx
+            };
+            // Gate the argmax collective end-to-end: greedy over the SAME
+            // prompt on a throwaway session must equal the logits path's
+            // first-max (the unit test pins the multi-step chain).
+            if a.decode > 0 {
+                let mut s_gate = InferenceSession::new(&lcfg, TraceLevel::Off, 2);
+                let g = forward_tp_greedy(&config, &shard, &mut s_gate, &ar, &tokens).unwrap();
+                assert_eq!(
+                    g,
+                    first_max(&logits),
+                    "greedy collective must equal the logits path's first-max"
+                );
+                println!("TP-GATE GREEDY ok=1 (argmax collective == first-max)");
+            }
+            let mut last = first_max(&logits);
             for _ in 0..a.decode {
                 let t1 = Instant::now();
-                let logits = forward_tp(&config, &shard, &mut session, &ar, &[last]).unwrap();
-                last = logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
-                    .unwrap()
-                    .0 as u32;
+                last = forward_tp_greedy(&config, &shard, &mut session, &ar, &[last]).unwrap();
                 println!("TP-GATE DECODE t={:.4}s", t1.elapsed().as_secs_f32());
             }
 
@@ -270,11 +355,37 @@ fn main() {
             let mut model =
                 tempura_engine::model::TransformerModel::new(config.clone(),
                     tempura_engine::pipeline::KernelPipeline::cpu_verified());
+            if a.quant {
+                // the real mono serving path for quantized GGUFs
+                let qw = quant_weights(&a.model);
+                let mono_bytes: usize = qw
+                    .all_typed_names()
+                    .iter()
+                    .filter_map(|n| qw.get_typed(n).map(|(_, d)| d.len()))
+                    .sum::<usize>()
+                    + qw
+                        .f32_tensor_names()
+                        .iter()
+                        .filter_map(|n| qw.get_f32(n).map(|d| d.len() * 4))
+                        .sum::<usize>();
+                println!(
+                    "TP-GATE WEIGHTS mono-typed {} bytes ({:.2} GiB)",
+                    mono_bytes,
+                    mono_bytes as f64 / (1 << 30) as f64
+                );
+                let mut session = InferenceSession::new(&config, TraceLevel::Off, 3);
+                let t0 = Instant::now();
+                let logits = model.forward_quantized(&mut session, &tokens, &qw);
+                report("MONO", &logits, t0.elapsed(), "world=1 quantized");
+                report_mem("mono-quant");
+                return;
+            }
             model.load_weights(&gguf).expect("load full weights");
             let mut session = InferenceSession::new(&config, TraceLevel::Off, 3);
             let t0 = Instant::now();
             let logits = model.forward(&mut session, &tokens);
             report("MONO", &logits, t0.elapsed(), "world=1");
+            report_mem("mono");
             let mut last = logits
                 .iter()
                 .enumerate()

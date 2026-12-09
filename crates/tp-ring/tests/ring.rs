@@ -320,6 +320,17 @@ fn mem_ring_survives_out_of_order_and_future_arrivals() {
         fn outstanding(&self) -> usize {
             self.inner.outstanding()
         }
+        fn write_data_at(&mut self, lo: usize, src: &[f32]) -> Result<(), RingError> {
+            self.inner.write_data_at(lo, src)
+        }
+        fn copy_stage_into_data(
+            &mut self,
+            elo: usize,
+            ehi: usize,
+            slot: usize,
+        ) -> Result<(), RingError> {
+            self.inner.copy_stage_into_data(elo, ehi, slot)
+        }
         fn poll_arrival(&mut self) -> Result<Option<u64>, RingError> {
             if let Some(h) = self.hold.take() {
                 return Ok(Some(h));
