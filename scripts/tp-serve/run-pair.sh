@@ -9,7 +9,11 @@ export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib64/plugins"
 MODEL="${MODEL:-$HOME/.cache/tempura/models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf}"
 LOGDIR=/tmp/opencode/tp-serve
 mkdir -p "$LOGDIR"
-pkill -x tempura 2>/dev/null || true
+# Kill ONLY this pair's recorded PIDs — never pkill by name (other
+# tempura servers may live on this host; a foreign qwen4 server was
+# running during the round).
+if [ -f "$LOGDIR/r0.pid" ]; then kill "$(cat "$LOGDIR/r0.pid")" 2>/dev/null || true; fi
+if [ -f "$LOGDIR/r1.pid" ]; then kill "$(cat "$LOGDIR/r1.pid")" 2>/dev/null || true; fi
 sleep 1
 nohup ./target/release/tempura serve --model "$MODEL" --port 8190 \
     --tp-world 2 --tp-rank 0 --tp-coord 127.0.0.1:29531 --tp-ctrl 127.0.0.1:29541 \

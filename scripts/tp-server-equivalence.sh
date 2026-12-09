@@ -69,11 +69,9 @@ MAX_SEQ_LEN="${MAX_SEQ_LEN:-4096}"
 OUT_DIR=$(mktemp -d /tmp/opencode/tp-srv.XXXXXX)
 TP_PIDS=()
 cleanup() {
+    # Kill ONLY the PIDs this gate started (a foreign tempura server may
+    # live on the host — never pkill by name).
     kill "${TP_PIDS[@]:-}" 2>/dev/null || true
-    # kill the whole process group of the rank processes (workers spawn
-    # reader threads; a bare kill on rank 0 leaves rank 1 spinning on a
-    # dead control stream until its own exit path fires)
-    pkill -f "tp-world 2" 2>/dev/null || true
     if [ "${KEEP:-0}" != "1" ]; then rm -rf "$OUT_DIR"; fi
 }
 trap cleanup EXIT

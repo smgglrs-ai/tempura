@@ -520,6 +520,15 @@ impl TpEngine {
         let seq = self.hub.next_seq();
         let frame = encode_forward(seq, sid, greedy, tokens);
         self.hub.broadcast(&frame)?;
+        let trace = std::env::var("TEMPURA_TP_TRACE").is_ok();
+        if trace {
+            eprintln!(
+                "tp-trace r0: seq={seq} sid={sid} greedy={greedy} ntok={} pos={} SEND",
+                tokens.len(),
+                session.position
+            );
+        }
+        let t0 = std::time::Instant::now();
         let out = if greedy {
             StepOut::Token(
                 forward_tp_greedy(&self.cluster.config, self.cluster.weights.as_ref(), session, &self.cluster.ring, tokens)
@@ -531,6 +540,12 @@ impl TpEngine {
                     .map_err(|e| format!("{e}"))?,
             )
         };
+        if trace {
+            eprintln!(
+                "tp-trace r0: seq={seq} sid={sid} DONE fwd in {:.3}s",
+                t0.elapsed().as_secs_f32()
+            );
+        }
         self.hub.poll_failures()?;
         Ok(out)
     }
@@ -744,6 +759,7 @@ pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
         ..
     } = cluster;
     let mut sessions: HashMap<u64, InferenceSession> = HashMap::new();
+    let trace = std::env::var("TEMPURA_TP_TRACE").is_ok();
     loop {
         let mut hdr = [0u8; 4];
         if let Err(e) = stream.read_exact(&mut hdr) {
@@ -767,6 +783,9 @@ pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
                 for _ in 0..ntok {
                     tokens.push(get_u32(&buf, &mut o));
                 }
+                if trace {
+                    eprintln!("tp-trace w: seq={seq} sid={sid} greedy={greedy} ntok={ntok} RECV");
+                }
                 let res = (|| -> Result<(), String> {
                     let session = sessions
                         .entry(sid)
@@ -783,6 +802,9 @@ pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
                             .map_err(|e| format!("{e}"))
                     }
                 })();
+                if trace {
+                    eprintln!("tp-trace w: seq={seq} sid={sid} DONE fwd");
+                }
                 let (ok, err) = match res {
                     Ok(()) => (true, String::new()),
                     Err(e) => (false, e),
