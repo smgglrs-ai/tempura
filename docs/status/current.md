@@ -145,6 +145,24 @@ MQA KV REPLICATION for gemma-3-1b's n_kv_heads==1).**
   dedicated round); (g) the GB10 re-measures queued from round 24
   (fabric battery, engine TP=2 on the verbs stack, cross-node tp-wire,
   bidi putbw, dual-rail).
+- **(9) MERGED to main 2026-12-09 (a1b762d, --no-ff onto 4c148a0 —
+  clean descendant, tree-diff identical to the branch tip; script-fix
+  follow-up 9bb00fe).** Merge-tip battery re-run on fishtank (the
+  merge's own verification, nixl152-ucx123 + ucx123): workspace
+  --exclude bench-gpu 1090/0 — every named-crate count matches the
+  branch-tip record exactly (kernels 600/0 +2 ignored, engine 345/0
+  default + 350/0 +7 ignored nixl, tp-ring 14/0); the branch's 1161
+  aggregate does not reproduce as a sum under this invocation and is
+  recorded as a counting-scope artifact, not a pass/fail difference.
+  tp-ring loopback NIXL N=2/3/4 PASS bit-exact (matching per-rank
+  checksums) — through the FIXED run-local.sh: b343ac9's stale-log rm
+  sat AFTER the wait loop, deleting the current run's rank logs before
+  the RING_RANK_OK grep, so the gate as committed could never pass
+  (healthy ranks, 0/N verdict; caught at merge time, fixed in 9bb00fe,
+  all three worlds re-gated green). pd-quality BOTH anchors EXACT at
+  the merge tip: gemma-3-1b-it Q4_K_M CHUNKS=16 nll 14548.260667 bits
+  40cc6a215d8c1ec1; Qwen3-0.6B-Q8_0 CHUNKS=16 nll 13156.103714 — all
+  five arms bit-exact vs mono, 0 NaN.
 
 **STATUS 2026-12-08e (branch `prefix-cache`: THE SHARED PREFIX CACHE
 IS WIRED — multi-turn KV reuse lands in the serving path, ShareGPT
