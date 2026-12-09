@@ -234,6 +234,10 @@ the 0.4-1.1 s multi-session ITL.)**
   c=4 503 rate is the honest capacity statement at ctx 4096.
 
 **STATUS 2026-12-09 (TENSOR PARALLELISM PHASE — ROUND 27, THE FINALE:
+MERGED TO MAIN at e5335fc (--no-ff) after the full synced-tip battery
+PASS (fishtank: workspace, tp-ring, engine-nixl 353/0, server-nixl
+95/0, pd-quality both anchors exact — gemma 14548.260667 /
+40cc6a215d8c1ec1 and qwen3 13156.103714, all arms bit-exact).
 TP=3 ON THREE PHYSICAL NODES, branch `tp3` off origin/main @ 5ea83b5.
 THE ROUND'S FOUR DELIVERABLES ALL LANDED AND GATED: (1) d33b BROUGHT UP
 (its no-root verbs stacks installed, RDMA map PCI-verified symmetric,
