@@ -1,3 +1,221 @@
+**STATUS 2026-12-10a (branch `ggml-displace` — WAVE-1 STEP 6
+COMPLETE + THE STEP-4 KANI BATCH CLOSED: the Q5_K family is ADMITTED
+through the now-proven step-5 Tier-B recipe — the live raw-AVX2 dot
+(`quants_llama.rs::ggml_vec_dot_q5_k_q8_k`, reached ONLY through the
+decode-graph kernel_table TY_Q5K slot) FORMALIZED with the fn body
+UNTOUCHED, TWO grouping classes MEASURED through the registry-grade
+compare at decode+prefill scale (worst 3.155e-7 at k=16384) and PINNED
+bitwise by TWO constructed counterexamples (lane-fmadd reassociation:
+scalar 1.0 vs AVX2 0.0; the mins-term separate accumulator: scalar
+33554432 vs AVX2 33554430), the Tier-B registry rows extended 12 -> 13,
+and a bisect at the ACTUAL table seam (TEMPURA_NO_AVX2_Q5K,
+chosen once at `kernel_table::init` — zero per-dot cost by construction)
+wiring-proven by child-process tests. The live-set audit found one REAL
+latent bug on the way (the Q5K slot called the `#[target_feature]` fn
+with NO runtime feature detection — the SIGILL class on a non-AVX2 x86
+host; Q4K/Q6K slots are immune via their dispatch wrappers) — CLOSED by
+the same init slot choice. The fishtank box freed up mid-round (load
+20.1 -> 1.1 once the foreign pd_eval finished) and the QUEUED step-4
+Kani batch ran to completion: **8/8 harnesses SUCCESS** (2.2-6.9 s each,
+~865 MB peak, under the systemd-run 32G cap). All local gates green:
+kernels --lib 561/0 (2 ignored), crossval 52/52 STRICT (unchanged),
+kernel-verify 42/42, workspace --exclude bench-gpu 1065/0 (26
+ignored).)**
+
+- **(0) THE ROUTE + THE LIVE-SET AUDIT (fresh, every fact re-derived on
+  the current tree).** FORMALIZE, not rewrite: the AVX2 body
+  (quants_llama.rs:697 — raw-pointer walks into block slices, the
+  12-byte utmp scale decode, the qh hmask bit-walk, NO asm! block — the
+  literal asm! the audit flagged is the Q4_K body's, untouched by this
+  round) is byte-identical to the pre-round tree; every artifact except
+  the kernel_table init slot choice is ADDITIVE (types, tests, rows,
+  wrappers).
+  - **The production chain**: engine forward_quantized (model.rs:3560)
+    -> `kernel_table::init()` -> `dispatch_qk` (model.rs:3579, the
+    single fn-pointer call at token time) -> table[TY_Q5K] ->
+    `vec_dot_q5k` (kernel_table.rs:42) ->
+    `quantized::q5k_preq_range_q8k` (:1253 … post-round :1272) ->
+    `ggml_vec_dot_q5_k_q8_k` (quants_llama.rs:697). The ONLY other
+    caller of the AVX2 fn is the in-file `test_q5k_finite` smoke. On
+    non-x86_64/aarch64 the arch alias routes the same wrapper to the
+    generic scalar (quants_llama.rs:1236/:1257). Confirmed the audit
+    fact: a DIFFERENT seam from step 5's mul_mat::vec_dot_best — and
+    vec_dot_avx2.rs has NO Q5_K variant at all.
+  - **REAL FIND (closed this round): the missing runtime detection.**
+    `q5k_preq_range_q8k` called the raw `#[target_feature(enable =
+    "avx2,fma")]` fn UNCONDITIONALLY on x86_64 — the Q4K/Q6K table
+    siblings are safe only because they route through their
+    `vec_dot_avx2::*_dispatch` wrappers (compile-time cfg arm selection
+    with the scalar registry fallback); kernel_table.rs's own doc header
+    SAID "populated based on detected CPU features" but init() never
+    detected anything. On a non-AVX2 x86 host the first Q5_K decode GEMV
+    would SIGILL. No shipping host hits it today (target-cpu=native
+    builds run on the host they build for), but the class is real and
+    now CLOSED: `init()` probes AVX2+FMA and installs the scalar arm
+    otherwise. Defense-in-depth AND the documented intent made true.
+  - **Never-wired sibling**: `quants_llama_avx.rs:874
+    ggml_vec_dot_q5_k_q8_k_avx` has ZERO callers (grep-audited; the
+    file itself is the "kept future-wave reference" per AGENTS.md, but
+    this fn is dead even within the live-registry evidence — the
+    step-5 `vec_dot_q4_0_q8_0_vnni` class). Disposition: wave-2
+    dead-code with the file; own class measurement required if any
+    host ever wires it.
+- **(1) THE CLASS WORK — two distinct grouping classes, measured then
+  pinned.** Unlike step 5's Q4_0/Q8_0 pair (one class), the Q5_K body
+  has TWO f32 grouping divergences vs the Tier-A scalar twin (whose
+  integer stage is bit-identical: same utmp scale decode byte-for-byte,
+  same exact i32 products/sums):
+  - **(a) the main term**: the scalar accumulates ONE sequential
+    per-block chain (`sumf += d * isum`); the AVX2 keeps EIGHT per-lane
+    fmadd chains and hsums once at the end — the step-5 class, plus the
+    fmadd's single rounding the scalar does not have.
+  - **(b) the mins term**: the scalar INTERLEAVES `sumf -= dmin*ms`
+    into the same sequential chain between the main terms; the AVX2
+    accumulates a SEPARATE `summs` chain and adds it once after the
+    lane hsum (`hsum_float_8(acc) + summs`).
+  - **MEASURED through the registry-grade compare, both scales**: NEW
+    `vec_dot_q5_k_avx2_vs_scalar_registry` (kernel-verify
+    src/lib.rs:2240; ns = 256/1024/4096/16384) — worst **3.155e-7 at
+    k=16384**, 0.0 at k=256 (the class does not grow with k on
+    representative data); the standing 1-64-block fast-paths arm grew
+    to FIVE formats (the raw AVX2 match arm at :2099) with the same
+    worst. Random Q5_K payload generators added to
+    `make_vec_dot_weights` (:897 — Q4K-style decodable-anywhere 6-bit
+    scale bytes so BOTH scales and mins chains participate, real
+    quantize_row_q8_k activations).
+  - **PINNED BY CONSTRUCTION — the test is each class's proof of
+    existence** (quants_llama.rs:1213 `avx2_q5_k_lane_reassociation_
+    counterexample`, :1301 `avx2_q5_k_mins_chain_reassociation_
+    counterexample`):
+    - **Lane/fmadd**: block A cancels within itself (i32 sum 0) but
+      spreads +3556/-3556 across i32 lanes 0/1 (elements 0/4, weight
+      28, activations +127/-127, sc0=1); block B adds one lane-0 term
+      of 1. The scalar sees the cancellation and keeps B's 1.0; the
+      AVX2 lane-0 chain ABSORBS it — d_A*3556 = 8192*3556 = 29130752
+      at [2^24, 2^25) with an even significand, the fmadd-RNE of
+      29130752+1 ties back down, then the lanes cancel EXACTLY.
+      **Scalar 1.0 vs AVX2 0.0, identical input bits.**
+    - **Mins chain**: block A main term exactly 2^25 on lane 0
+      (512*65536); block B mins term 2.0 (m0=1, bsums[0]=2) — scalar
+      sumf 2^25-2 (exact at spacing-2), AVX2 summs -2.0 with the lane
+      untouched; block C main term +2 — scalar lands back on 2^25
+      EXACTLY, the AVX2 fmadd's single rounding of 2^25+2 ties at the
+      spacing-4 above 2^25 and rounds BACK DOWN (the +2 absorbed),
+      then +summs. **Scalar 33554432 vs AVX2 33554430, bitwise.**
+  - **FRICTION (two probe rounds, both recorded as amendments for the
+    later SIMD admissions):**
+    - **The step-5 nibble friction RECURRED**: the first cut stored
+      weight "28" as a raw qs byte — the low nibble of 0x1C is 12, and
+      without the qh 5th bit the dequant value is 12, not 28 (the lane
+      partials measured 1524, not 3556). Fixed by deriving every lane
+      partial from the DEQUANT value (nibble 12 + qh bit => 28), per
+      the standing lesson — it will bite every Q5_K-family admission.
+    - **NEW lesson — recheck WHICH SIDE of the power-of-two boundary
+      every intermediate lands.** The first mins-CE construction aimed
+      at scalar 33554428 vs AVX2 33554430 around 2^24/2^25 and BOTH
+      chains rounded identically: 33554430 < 2^25=33554432 lives in
+      the spacing-2 region where it is EXACTLY representable, so the
+      "rounding divergence" did not exist. The pin must CROSS the
+      boundary so a term genuinely ties in the spacing-4 region
+      above it. Probe discipline that caught it: single-block P1-P4
+      probe runs printing both arms' values before pinning the
+      expected constants. (Bonus gotcha: a `cargo test` filter of
+      `q5k` does NOT match test names containing `q5_k` — the
+      underscore — so a filtered "all pass" can silently not include
+      the counterexample tests; run them by their full names.)
+  - **HONEST BOUND SEMANTICS** (unchanged from step 5): the registry
+    row's 1e-4 is a REGRESSION band on representative data
+    (two-plus orders above the measured 3.155e-7), not a worst-case
+    tolerance — adversarial cancellation is unbounded and the
+    counterexamples ARE the proof.
+- **(2) THE REGISTRY ROW + THE BISECT AT THE ACTUAL SEAM.**
+  - **Row**: `Avx2VecDotQ5_KQ8_K` (quants_llama.rs:830, cfg x86_64
+    marker) implements `VerifiedEquivalent<ScalarVecDotRegistry>` at
+    1e-4, tier Tested, proof citing the decode/prefill-scale arm +
+    BOTH counterexamples; `verified_equivalent_registry` grows 12 ->
+    **13** (x86_64-gated rows.extend, kernel-verify :2716). The Tier-B
+    chain is explicit: AVX2 ~= scalar (measured band + pins), scalar
+    == ggml (the bit-exact crossval vectors the scalar twin's own row
+    carries: ggml_crossval_dot_q5k + _mb).
+  - **Bisect**: `TEMPURA_NO_AVX2_Q5K` lives at `kernel_table::init`
+    (kernel_table.rs:125) — the env read AND the AVX2+FMA probe run
+    ONCE inside `get_or_init`, and the chosen arm becomes the TY_Q5K
+    slot's fn pointer. **PERF-NEUTRALITY (reasoned, not measured —
+    there is nothing to measure): ZERO per-dot cost by construction;
+    the hot path is the same table fn-pointer call either way** (this
+    is the fn-pointer-table shape's advantage over step 5's
+    once-per-dot OnceLock read, which measured 0.297 ns). Lazy-init
+    ordering: the table caches the first init(); an in-process env
+    flip afterward is a no-op — which is exactly why the wiring proof
+    is a child-process test (kernel_table.rs:289 `q5k_bisect_child` /
+    :294 `q5k_bisect_reaches_scalar_arm`): the parent re-executes the
+    test binary with `--exact`, once with the env (child must produce
+    the SCALAR value 1.0 through the production table slot) and once
+    without (AVX2 0.0) — the lane counterexample doubles as the arm
+    discriminator, so a wrong-arm answer cannot pass either child;
+    under a plain full-suite run the child asserts the DEFAULT (AVX2)
+    arm through the same slot = a live seam regression test. The
+    scalar arm is a new wrapper
+    `quantized::q5k_preq_range_q8k_scalar` (:1248) routing through the
+    Tier-A registry dot — the same wrapper the non-AVX2-host fallback
+    uses, so the bisect and the safety fix are ONE mechanism.
+- **(3) KANI / VERUS / PROPTEST — nothing new, by design; and the
+  step-4 batch CLOSED.** Kani cannot see SIMD bodies; the proofs ride
+  the already-admitted scalar twin (crossval + the standing harnesses).
+  The round audited the touched NON-SIMD surface (the init slot choice,
+  the scalar wrapper, the test constructors): pure routing + literal
+  constants, no index arithmetic — no harness ordered (conservative
+  call, the step-5 precedent). No Verus module or drift-bound struct
+  changed; no proptest added (the f32 classes are pinned by the two
+  constructed counterexamples — stronger than a probabilistic bound;
+  the in-file fixture test below grades the pair at the band). The
+  in-file batteries grew instead: the two counterexamples + the two
+  bisect tests + a seeded 8-block random-fixture arm
+  (`avx2_q5_k_vs_scalar_random_fixture`, measured rel 1.853e-7 — the
+  step-5 "(4) strengthen the in-file fixture tests" shape; Q5_K's
+  prior coverage was an is_finite smoke).
+- **(4) GATES AT THE ROUND'S TIP**: kernels --lib **561/0** (2
+  ignored; 556 + 2 CE + 2 bisect + 1 fixture); crossval **52/52** under
+  TEMPURA_CROSSVAL_STRICT=1 (UNCHANGED — no new C vectors; the SIMD
+  relationship rides the Tier-B row, as at step 5); kernel-verify
+  **42/42** (41 + the decode/prefill-scale q5k arm); workspace
+  --exclude bench-gpu **1065/0** (26 ignored; 1059 + 6).
+- **(5) THE FISHTANK STEP-4 KANI BATCH — CLOSED, ALL 8 SUCCESS.** The
+  box freed mid-round (the foreign pd_eval that had held load 8-20
+  through five rounds of checks exited; 1-min load 20.07 -> 1.13 at
+  00:00). All eight harnesses ran in the pre-synced worktree
+  `kani-displace-w1` @ 8a0c371, one at a time under `systemd-run
+  --user --wait --pipe --same-dir -p MemoryMax=32G -p MemorySwapMax=0
+  timeout 3600`, each with a fresh tenancy check (load 1.1-1.7
+  throughout, always far below the 20 cores):
+  `vec_dot_q4_1_q8_1_no_panic` SUCCESS 3.7 s,
+  `vec_dot_q5_0_q8_0_no_panic` SUCCESS 3.9 s,
+  `vec_dot_q5_1_q8_1_no_panic` SUCCESS 3.8 s,
+  `vec_dot_mxfp4_q8_0_no_panic` SUCCESS 4.0 s,
+  `vec_dot_nvfp4_q8_0_no_panic` SUCCESS 6.9 s,
+  `q4_1_nibble_value_range` SUCCESS 2.2 s,
+  `q5_x_qh_bit_mapping` SUCCESS 2.3 s,
+  `mxfp4_kvalue_index_in_bounds` SUCCESS 2.2 s — peak memory
+  455-868 MB each (nowhere near the cap). The seconds-class prediction
+  held; step 4's queued item is fully discharged and its Kani evidence
+  is now recorded on the branch.
+- **(6) RECORDED FOLLOW-UPS**: (a) **NEXT: wave-1 steps 7-8** per the
+  2026-12-09c order — the Q6_K/Q4_K families, the BIGGER surface (the
+  live pair/4x2/4x4 VNNI + AVX-512 micro-tile GEMV kernels +
+  gemv_q4k_8x8, plus the Q4_K asm! body): same recipe, per-kernel-
+  family class measurement + pins; the AVX-512 arms are the first
+  variants NOT reachable on this laptop (compile-time cfg in the
+  dispatch wrappers — fishtank-class hosts reach them); the Q4_K/Q6_K
+  mins-chain structure means the min-crossing-2^k counterexample
+  construction transfers; (b) `ggml_vec_dot_q5_k_q8_k_avx`
+  (quants_llama_avx.rs:874) — never-wired, wave-2 dead-code
+  disposition; (c) step 5's `#[target_feature]` fma-enable wart does
+  NOT extend here (the quants_llama AVX2 dots enable both avx2 AND
+  fma) — no action; (d) the kernel_table bisect pattern is now the
+  template for any future fn-pointer-table seam (the init-time slot
+  choice is strictly cheaper than a per-dot OnceLock).
+
+
 **STATUS 2026-12-09j (branch `ggml-displace` — WAVE-1 STEP 5
 COMPLETE: the FIRST SIMD TIER-B admission — the live Q4_0/Q8_0 x86 AVX2
 dots (`kernels/src/ggml/vec_dot_avx2.rs`) formalized under the
