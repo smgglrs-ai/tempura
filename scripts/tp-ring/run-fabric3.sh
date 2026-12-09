@@ -8,14 +8,14 @@
 #   mode = bench : N=3 perf sweep at TP message shapes
 #
 # Ring order (rank r's succ = (r+1)%3): 9b99 -> a772 -> d33b -> 9b99.
-# DEVICE PINNING (the round-24 unreachable-endpoint trap, generalized):
-# every rank has TWO peers on DIFFERENT mlx5 devices; the triangle's
-# symmetry (PCI-verified round 27: mlx5_0..3 = enp1s0f0np0, enp1s0f1np1,
+# DEVICE PINNING (round 27, per-peer agents in tp-ring/nixl.rs): every
+# rank has TWO peers on DIFFERENT mlx5 devices; the triangle's symmetry
+# (PCI-verified round 27: mlx5_0..3 = enp1s0f0np0, enp1s0f1np1,
 # enP2p1s0f0np0, enP2p1s0f1np1 on ALL THREE nodes) makes the per-rank
 # pin IDENTICAL for this ring order: successor rides mlx5_0, predecessor
-# rides mlx5_1 on every node. UCX_NET_DEVICES accepts a comma-separated
-# device list; per-ep selection then resolves each remote over a device
-# that can reach it (validated by this gate).
+# rides mlx5_1 on every node. TEMPURA_RING_SUCC_DEV / TEMPURA_RING_PRED_DEV
+# give each rank's two agents one device each (UCX multi-device lists do
+# NOT resolve per-ep on the p2p triangle — round 27 finding).
 #
 #   9b99:  mlx5_0 -> a772 (10.12.0.0/31), mlx5_1 -> d33b (10.13.0.0/31)
 #   a772:  mlx5_0 -> d33b (10.23.0.0/31), mlx5_1 -> 9b99
@@ -32,7 +32,8 @@ D33B=${D33B:-gx10-d33b.local}
 COORD_IP=${COORD_IP:-192.168.1.91}
 PORT=${PORT:-7336}
 PROFILE=${PROFILE:-release}
-PIN=${PIN:-mlx5_0:1,mlx5_1:1}
+SUCC_DEV=${SUCC_DEV:-mlx5_0}
+PRED_DEV=${PRED_DEV:-mlx5_1}
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK=/tmp/opencode/tp-ring3
 mkdir -p "$WORK"
@@ -92,13 +93,13 @@ run_round() {
         local common="--rank $rank --world 3 --coord $COORD_IP:$PORT --elems $elems --seg-elems ${SEG:-4096} --slots ${SLOTS:-16}"
         case "$node" in
         local)
-            (export $ENVV UCX_NET_DEVICES=$PIN; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
+            (export $ENVV TEMPURA_RING_SUCC_DEV=$SUCC_DEV TEMPURA_RING_PRED_DEV=$PRED_DEV; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!);;
         a772)
-            ssh "$A772" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PIN && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
+            ssh "$A772" "cd $ROOT && export $ENVV TEMPURA_RING_SUCC_DEV=$SUCC_DEV TEMPURA_RING_PRED_DEV=$PRED_DEV && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!);;
         d33b)
-            ssh "$D33B" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PIN && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
+            ssh "$D33B" "cd $ROOT && export $ENVV TEMPURA_RING_SUCC_DEV=$SUCC_DEV TEMPURA_RING_PRED_DEV=$PRED_DEV && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!);;
         esac
     done

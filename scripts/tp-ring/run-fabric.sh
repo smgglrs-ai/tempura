@@ -21,8 +21,8 @@ set -euo pipefail
 
 MODE=${1:?mode: gate2|gate3|gate3x|bench}
 PEER=${PEER:-gx10-a772.local}
-MY_IF=${MY_IF:-enp1s0f0np0}
-PEER_IF=${PEER_IF:-enp1s0f1np1}
+MY_DEV=${MY_DEV:-mlx5_0}
+PEER_DEV=${PEER_DEV:-mlx5_1}
 MY_FAB_IP=${MY_FAB_IP:-10.12.0.0}
 PORT=${PORT:-7334}
 PROFILE=${PROFILE:-release}
@@ -85,10 +85,10 @@ run_round() {
         local rank=${d%%:*}; local where=${d##*:}
         local common="--rank $rank --world $world --coord $MY_FAB_IP:$PORT --elems $elems --seg-elems ${SEG:-4096} --slots ${SLOTS:-16}"
         if [ "$where" = local ]; then
-            (export $ENVV UCX_NET_DEVICES=$MY_IF; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
+            (export $ENVV TEMPURA_RING_SUCC_DEV=$MY_DEV TEMPURA_RING_PRED_DEV=$MY_DEV; exec "$BIN" rank "$mode" $common) > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!)
         else
-            ssh "$PEER" "cd $ROOT && export $ENVV UCX_NET_DEVICES=$PEER_IF && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
+            ssh "$PEER" "cd $ROOT && export $ENVV TEMPURA_RING_SUCC_DEV=$PEER_DEV TEMPURA_RING_PRED_DEV=$PEER_DEV && exec $ROOT/target/$PROFILE/tp-ring rank $mode $common" > "$WORK/rank-$rank.log" 2>&1 &
             rpids+=($!)
         fi
     done
