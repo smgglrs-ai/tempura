@@ -1,3 +1,76 @@
+**STATUS 2026-12-09d (branch `benchport`: the BENCH RECORD MIGRATION —
+the recorded benchsplit follow-up "port bench-real-model/bench-batch
+to the same arm-record shape" CLOSED; BenchRecord + bench-gate-join +
+scripts/bench-gate.sh; validated bit-EXACT against the standing
+fingerprints on the 8B, with the fail-closed evidence (tamper,
+uncovered-baseline, missing-PTX) all FAILING as designed; a fresh-
+checkout oxide-PTX trap found and fail-closed in the runner.)**
+
+- **(1) WHAT LANDED.** `tools/bench-gpu/src/bench_record.rs`: the
+  structured BenchRecord (the PplRecord discipline — git sha
+  (baseline-wildcardable), model sha256 REQUIRED everywhere, bench
+  kind, device, shape fields, the active bisect env so a BISECTED
+  pass is visible) for bench-real-model (probe/decode fingerprint +
+  prefill fingerprint + det + NaN counts + tok/s + TTFT/ITL) and
+  bench-batch (per-M rows: tok_s, bits_sum, argmax, n_logits,
+  nan_run1/2, det_ok, verified). Both benches gained `--out
+  <record.json>` — ADDITIVE: the monolithic text output the standing
+  batteries grep (kv-swap, ab-repro, sanitizer-gate, the qwen4 gates)
+  is byte-identical without the flag; nothing else in those binaries
+  changed. Join runner `bench-gate-join` (bin) + `scripts/bench-gate.sh
+  <model.gguf>` (runner): records vs baselines at
+  tools/bench-gpu/baselines/<model-stem>.{real-model,batch}.json.
+- **(2) THE BAND POLICY (the recorded contract).** Fingerprints,
+  argmax, NaN counts, det and verified flags are EXACT-OR-FAIL —
+  deterministic by design, no tolerance. tok/s are
+  INFORMATIONAL-WITH-THRESHOLD-WARN: outside BENCH_GATE_WARN_RATIO
+  (default 1.40) they WARN and the gate still passes — speeds swing
+  with box load (the recorded 9860→10115 pp128 / 216→233 decode were
+  both environment), so correctness is carried entirely by the
+  fingerprints. Fail-closed set: a baseline pinning NO fingerprint
+  (REFUSED — the 2026-12-01 GLU vacuous-PASS lesson), a record with
+  no baseline for its bench kind, a --baseline with no record this
+  run (UNCOVERED — pins nothing), a missing record/baseline file, a
+  model-sha256 disagreement, a shape mismatch.
+- **(3) VALIDATION (fishtank, RTX 5090, Llama-3.1-8B Q4_K_M, the same
+  model bytes as every recorded fingerprint round, sha256
+  7b064f58..3033557c).** Library tests 31/31 (17 new bench_record
+  unit tests: tamper/nan/det/shape/vacuous/uncovered/band classes).
+  bench-real-model gate arm: probe/decode fp **203820431232949
+  argmax 128006 nan 0** and prefill fp **170541132943326 argmax 99
+  det=OK 0 NaN EXACTLY the standing oxadopt3 verdict**, tok/s in band
+  (10233 pp128 / 233 decode), join rc=0. bench-batch: two fully
+  independent runs ALL SIX M (1,2,4,5,8,16) bit-identical bits_sums
+  (221610425684170 / 708352263642636 / 1416704527285272 /
+  1770880659106590 / 2833409054570544 / 5666818109141088), every row
+  verified + det_ok + 0 NaN; run 1 seeded the batch baseline (no
+  standing per-M fingerprints existed — the seed is the baseline of
+  record), run 2 joined PASS rc=0 against it.
+- **(4) THE FAIL-CLOSED EVIDENCE.** Deliberately tampered records
+  (probe_fp.bits_sum +1; batch[M=5].bits_sum +1) both FAIL the join
+  rc=1 naming the exact field; an uncovered baseline (batch baseline,
+  real-model record only) FAILs rc=1 "pins nothing this run". And the
+  gate caught a REAL environment regression unprompted: the first
+  worktree run produced probe fp 205894584520219 — argmax/NaN intact,
+  bits_sum wrong — because the q4k/q6k/gemv oxide PTX are UNTRACKED
+  build artifacts absent from a fresh checkout, and the runner's
+  `cp || true` silently skipped them (decode fell back to cuTile;
+  prefill fell to the 8 tok/s host-dequant class). The runner now
+  REFUSES to run when a crate-root oxide PTX is missing (oxide-argmax
+  exempt — kernels/build.rs generates it into OUT_DIR and the build
+  hard-fails without it). Root-cause note for future worktrees: the
+  Q4K PTX is include_bytes!-embedded at COMPILE time, so the out-dir
+  copy cannot fix a stub post-hoc — copy the built oxide binaries
+  (tools/oxide-*/target/release/*) into the worktree and force a
+  tempura-kernels rebuild, or run scripts/gpu-remote.sh oxide.
+- **(5) MIGRATION STATE (recorded).** The standing batteries keep
+  their CURRENT invocations this round — the record path is additive
+  and no battery script changed. Follow-ups recorded: migrate the
+  batteries to join via bench-gate-join; seed baselines for the other
+  fingerprint models (qwen4 35B, gemma classes) as validated runs
+  produce them; port bench-ab-repro/bench-decode-ops to the same
+  record shape.
+
 **STATUS 2026-12-09c (branch `oxadopt3`: the cuda-oxide 4f3dfdba4
 UPSTREAM ADOPTION ROUND — OUTPUT-NEUTRAL, gate-green; the q6k moe twin
 re-tried on the #1946 Lean lib: FAILS IDENTICALLY, the LAST racecheck
