@@ -146,6 +146,26 @@ the gate/bench binaries could never expose.)**
   prefill ring-cost levers (notification batching depth, the
   raw-UCX nbx question), MoE/qwen4 sharding, TP=3+ real-model
   serving gate.
+- **(8) MERGED to main @ 4e9ed29 (2026-12-09, --no-ff).** SYNC MERGE
+  first: main had absorbed our round-25 via the livelock branch's
+  merge (c4fa056), so origin/main was merged INTO tp-serve (c91fce4)
+  — both sides kept (this round's serving + tp-ring fixes +
+  par_attention_prefill AND the livelock round's KV-pool fixes + TLA+
+  failure edges; one conflict, docs/status only, both 2026-12-09
+  entries retained). Battery RE-RUN at the synced tip (fishtank
+  x86, release): workspace test --exclude tempura-bench-gpu ALL
+  GREEN (kernels 600/0, engine 348/0, server 82/0); engine-nixl
+  353/0; server-nixl 95/0 (both +2-3 tests from the livelock
+  round); tp-ring 14/0 + loopback NIXL N=2/3/4 PASS;
+  scripts/tp-server-equivalence.sh PASS (all arms text-identical
+  on Qwen3-0.6B-Q8_0); pd-quality BOTH ANCHORS EXACT — gemma-3-1b
+  nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3-0.6B 16-chunk
+  nll 13156.103714 (bits 40c9b20d467fc76c), all 5 arms bit-exact
+  vs mono, 0 NaN. A foreign GPU bench-perplexity ran throughout
+  (untouched, CPU gates unaffected). tp-gen fingerprints were
+  recorded at the branch tip pre-sync (f32 5fbf433ef1a48679, quant
+  3c82927a23eb6af3, gemma 308bad249af466d1) and are preserved by
+  the merge unchanged (no tp-gen source touched by the sync).
 **STATUS 2026-12-09 (branch `livelock`: THE TWO KV-POOL LIVELOCKS
 FIXED — root-caused against the TLA+ BatchScheduler model, the
 failure path that was missing (clean errors, never hangs) landed, and
