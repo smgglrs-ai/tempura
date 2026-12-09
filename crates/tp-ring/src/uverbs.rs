@@ -469,13 +469,8 @@ impl UvContext {
         // udev's by-ibdev symlink names the uverbs node for this HCA
         // (/dev/infiniband/by-ibdev/mlx5_0 -> ../uverbsN).
         let byname = format!("/dev/infiniband/by-ibdev/uverbs-{dev_name}");
-        let path = match std::fs::read_link(&byname) {
-            Ok(t) => {
-                let dir = byname.trim_end_matches(&format!("/{dev_name}"));
-                let mut p = std::path::PathBuf::from(dir);
-                p.push(t);
-                p.to_string_lossy().into_owned()
-            }
+        let path = match std::fs::canonicalize(&byname) {
+            Ok(p) => p.to_string_lossy().into_owned(),
             Err(_) => {
                 fn linux_major(dev: u64) -> u32 {
                     (((dev >> 8) & 0xfff) | (((dev >> 32) & 0xffff_f000_u64))) as u32
