@@ -128,11 +128,13 @@ the gate/bench binaries could never expose.)**
   tp-gen f32 (fp 5fbf433ef1a48679, round-24-preserved — the parallel
   attention's bit-identity proof) + quant (fp 3c82927a23eb6af3,
   weight-store 0.500x) + gemma (fp 308bad249af466d1) ALL BIT-EXACT
-  PASS; tp-server-equivalence PASS (see (4)); pd-quality both anchors
-  (see the gate log lines in the round's commit trail). Kani: none
-  added this round (the round's code is server plumbing + one
-  bit-identical kernel twin; the parallel twin's per-item body is the
-  proven naive body verbatim).
+  PASS; tp-server-equivalence PASS (see (4)); pd-quality BOTH ANCHORS
+  EXACT — gemma-3-1b nll 14548.260667 bits 40cc6a215d8c1ec1 (all 5
+  arms bit-exact vs mono) AND qwen3-0.6B 16-chunk nll 13156.103714
+  (all 5 arms bit-exact vs mono) — the standing recorded values, zero
+  regression. Kani: none added this round (the round's code is server
+  plumbing + one bit-identical kernel twin; the parallel twin's
+  per-item body is the proven naive body verbatim).
 - **(7) BRANCH STATE.** origin/tp-serve, every step committed -s.
   Hygiene note: a foreign qwen4-35B tempura server appeared on
   fishtank mid-round (04:16) — nothing was killed by name (the
