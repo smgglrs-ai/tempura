@@ -23,6 +23,40 @@ fn main() {
         "port: state={} max_mtu={} active_mtu={} gid_tbl_len={}",
         port.state, port.max_mtu, port.active_mtu, port.gid_tbl_len
     );
+
+    // [dbg] static-UAR mapping prot matrix: which (cmd, prot) yields a
+    // writable VMA on this kernel/platform?
+    {
+        use std::os::fd::AsRawFd;
+        let sp = tp_ring::uverbs::page_size();
+        for (cmd, name) in [(2u64, "wc"), (0u64, "reg"), (3u64, "nc")] {
+            for (prot, pname) in [
+                (2i32, "r"),
+                (4i32, "w"),
+                (6i32, "rw"),
+                (3i32, "rx"),
+                (7i32, "rwx"),
+            ] {
+                let off = ((cmd << 24) & 0xff_000000) as i64;
+                let p = unsafe {
+                    tp_ring::uverbs::raw_mmap(std::ptr::null_mut(), sp, prot, 1, ctx.fd.as_raw_fd(), off)
+                };
+                if p as isize == -1 {
+                    eprintln!("[dbg] mmap {name} {pname}: FAIL");
+                } else {
+                    unsafe {
+                        let w = p as *mut u8;
+                        tp_ring::uverbs::raw_munmap(w, sp);
+                    }
+                    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+                    for l in maps.lines().filter(|l| l.contains("uverbs0")) {
+                        eprintln!("[dbg] maps: {l}");
+                    }
+                    eprintln!("[dbg] mmap {name} {pname}: OK at {p:p} (maps above)");
+                }
+            }
+        }
+    }
     let (gid_idx, gid) = ctx.pick_gid(PORT_NUM, port.gid_tbl_len).expect("gid");
     println!("using gid index {gid_idx}");
 

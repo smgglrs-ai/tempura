@@ -439,6 +439,27 @@ pub fn page_size() -> usize {
     if v == 0 { 4096 } else { v }
 }
 
+/// raw mmap for the debug probes (the UAR prot matrix).
+pub unsafe fn raw_mmap(
+    addr: *mut core::ffi::c_void,
+    len: usize,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+    off: i64,
+) -> *mut core::ffi::c_void {
+    mmap(addr, len, prot, flags, fd, off)
+}
+
+extern "C" {
+    fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+}
+
+/// raw munmap for the debug probes.
+pub unsafe fn raw_munmap(addr: *mut u8, len: usize) {
+    munmap(addr as *mut core::ffi::c_void, len);
+}
+
 /// Page-aligned, zero-initialized heap block, freed on Drop. The kernel pins
 /// these via umem at CREATE time (UHW buf_addr/db_addr).
 struct AlignedBuf {
