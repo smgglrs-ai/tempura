@@ -180,6 +180,19 @@ fn pair_server(dev: &str, tcp_port: u16) {
         .reg_mr(mem_ptr, SERVER_BUF, ACCESS_LOCAL_WRITE | ACCESS_REMOTE_WRITE)
         .expect("reg_mr");
     let mut cq = ctx.create_cq(64, None, 0).expect("cq");
+    {
+        let f = ctx.async_fd.try_clone().expect("clone async fd");
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 24];
+            loop {
+                match (&f).read_exact(&mut buf) {
+                    Ok(()) => eprintln!("[server async] {:02x?}", buf),
+                    Err(_) => break,
+                }
+            }
+        });
+    }
     let mut qp = UvQp::create(&ctx, &cq, 16, 64).expect("qp"); // mirror the loopback probe: RQ present (RQ-less responders are the suspected silent-drop)
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
     // arm one RWQE with a real lkey
