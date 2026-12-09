@@ -512,10 +512,11 @@ impl UvContext {
 
         let sp = page_size();
         // 64 bfregs aligns to one 64K sys page (bfregs_per_sys_page = 16*12
-        // = 192; the kernel ALIGNS the request UP — calc_total_bfregs).
+        // = 192; the kernel ALIGNS the request UP — calc_total_bfregs). The
+        // kernel rejects num_low_latency > total - 1 (mlx5_ib_alloc_ucontext).
         let req = Mlx5AllocUcontextReq {
             total_num_bfregs: 64,
-            num_low_latency_bfregs: 64,
+            num_low_latency_bfregs: 62,
         };
         let get_resp_cell: std::cell::Cell<GetContextResp> = std::cell::Cell::default();
         let uctx_cell: std::cell::Cell<Mlx5AllocUcontextResp> = std::cell::Cell::default();
