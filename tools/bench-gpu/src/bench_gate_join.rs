@@ -169,7 +169,21 @@ fn main() {
         });
     }
 
-    let all_passed = arms.iter().all(|a| a.passed);
+    // FAIL CLOSED on uncovered baselines: a --baseline whose bench kind has
+    // no record in the set pins nothing this run -- the vacuous-PASS class.
+    let mut uncovered: Vec<String> = Vec::new();
+    for (bpath, b) in &baselines {
+        if !records.iter().any(|(_, r)| r.bench == b.bench) {
+            uncovered.push(format!("{} (bench {})", bpath.display(), b.bench));
+        }
+    }
+    let all_passed = arms.iter().all(|a| a.passed) && uncovered.is_empty();
+    if !uncovered.is_empty() {
+        println!(
+            "\nUNCOVERED BASELINES (fail-closed -- pins nothing this run): {}",
+            uncovered.join(", ")
+        );
+    }
     let summary = serde_json::json!({
         "warn_ratio": warn_ratio,
         "passed": all_passed,
