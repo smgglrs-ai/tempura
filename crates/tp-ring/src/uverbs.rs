@@ -802,6 +802,12 @@ impl UvContext {
     ) -> Result<UvCq, RingError> {
         let n = cqe_count.max(16).next_power_of_two();
         let buf = AlignedBuf::new(n as usize * 64, 4096);
+        // USERSPACE must init every CQE slot: op_own = MLX5_CQE_INVALID << 4
+        // (providers/mlx5/cq.c mlx5_alloc_cq_buf — the kernel only inits
+        // KERNEL-side CQs). Zeroed slots read as opcode-0 CQEs.
+        for i in 0..n as usize {
+            unsafe { *buf.ptr.add(i * 64 + CQE_OP_OWN) = CQE_INVALID << 4 };
+        }
         let dbrec = AlignedBuf::new(4096, 4096);
         // combined cell [core resp | mlx5 UHW resp] — the kernel writes the
         // core resp at the response pointer, the UHW resp right after.
