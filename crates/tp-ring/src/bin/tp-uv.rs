@@ -52,6 +52,15 @@ fn main() {
             let port: u16 = std::env::args().nth(6).and_then(|s| s.parse().ok()).unwrap_or(18515);
             one_shot(&peer, port, plain, len, count);
         }
+        "lat" => {
+            // criterion (b): small-write completion latency, poll-driven vs
+            // comp-channel-driven. lat <ip> [len] [iters] [port]
+            let peer = std::env::args().nth(2).expect("peer");
+            let len: usize = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(64);
+            let iters: usize = std::env::args().nth(4).and_then(|s| s.parse().ok()).unwrap_or(1000);
+            let port: u16 = std::env::args().nth(5).and_then(|s| s.parse().ok()).unwrap_or(18515);
+            latency(&peer, port, len, iters);
+        }
         _ => probe(&format!("{a1}")), // default: loopback probe (empty = mlx5_0)
     }
 }
@@ -154,9 +163,74 @@ fn probe(dev: &str) {
     println!("UV PROBE OK");
 }
 
-/// one-shot field lab mode (see "t" in main): connect to a pair-server, post
-/// ONE write (plain or imm), dump the WQE bytes, print every CQE.
+/// criterion (b): sequential small imm-writes; per-write completion latency
+/// under busy-polling and under comp-channel events (arm -> write -> event
+/// -> poll). Reports p50/p99 for both paths.
+fn latency(peer: &str, tcp_port: u16, len: usize, iters: usize) {
+    let ip: std::net::Ipv4Addr = peer.parse().expect("peer must be an IPv4 addr");
+    let dev = route_dev(&ip).unwrap_or_else(|| "mlx5_0".into());
+    let ctx = UvContext::open(&dev).expect("open ctx");
+    let port = ctx.query_port(PORT_NUM).expect("qport");
+    let mem = vec![0x5au8; len.max(64)].into_boxed_slice();
+    let mem_ptr = mem.as_ptr() as *mut u8;
+    let payload = mem.len();
+    let (_mr, lkey, _rk) = ctx.reg_mr(mem_ptr, payload, ACCESS_LOCAL_WRITE).expect("reg_mr");
+    let comp = ctx.create_comp_channel().expect("chan");
+    let mut cq = ctx.create_cq(128, Some(comp.as_raw_fd()), 0).expect("cq");
+    let mut qp = UvQp::create(&ctx, &cq, 64, 0).expect("qp");
+    qp.to_init(&ctx, PORT_NUM).expect("INIT");
+    let mut tcp = TcpStream::connect((ip, tcp_port)).expect("connect");
+    let (peer_qpn, peer_rkey, peer_va, peer_gid) = recv_record(&mut tcp);
+    let (gi, gid) = ctx.pick_gid(PORT_NUM, port.gid_tbl_len).unwrap();
+    send_record(&mut tcp, qp.qpn, 0, mem_ptr as u64, gid);
+    qp.to_rtr(&ctx, peer_qpn, peer_gid, gi as u8, port.active_mtu, PORT_NUM).expect("RTR");
+    qp.to_rts(&ctx).expect("RTS");
 
+    // warm-up (JIT-free path, first-touch effects)
+    for i in 0..5 {
+        qp.post_write(&mut cq, Some(i as u32), mem_ptr as u64, lkey, payload as u32,
+                      peer_va + (SERVER_BUF - payload) as u64, peer_rkey, i).expect("post");
+        while cq.poll().expect("poll").is_none() { std::thread::yield_now(); }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // (1) poll-driven: post -> busy-poll the Send CQE
+    let mut poll_us: Vec<f64> = Vec::with_capacity(iters);
+    for i in 0..iters as u64 {
+        let t0 = std::time::Instant::now();
+        qp.post_write(&mut cq, Some((5 + i) as u32), mem_ptr as u64, lkey, payload as u32,
+                      peer_va + (SERVER_BUF - payload) as u64, peer_rkey, 5 + i).expect("post");
+        while let None = cq.poll().expect("poll") { }
+        poll_us.push(t0.elapsed().as_nanos() as f64 / 1000.0);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // (2) event-driven: arm -> post -> wait_event -> poll
+    let mut ev_us: Vec<f64> = Vec::with_capacity(iters);
+    for i in 0..iters as u64 {
+        cq.arm(false);
+        let t0 = std::time::Instant::now();
+        qp.post_write(&mut cq, Some((5 + iters as u64 + i) as u32), mem_ptr as u64, lkey, payload as u32,
+                      peer_va + (SERVER_BUF - payload) as u64, peer_rkey, 5 + iters as u64 + i).expect("post");
+        let _e = UvCq::wait_event(&comp).expect("event");
+        while let None = cq.poll().expect("poll") { }
+        ev_us.push(t0.elapsed().as_nanos() as f64 / 1000.0);
+    }
+    let stats = |v: &Vec<f64>, name: &str| {
+        let mut s = v.clone();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = s[s.len() / 2];
+        let p99 = s[(s.len() * 99) / 100];
+        println!("LAT {name}: n={} p50={p50:.1}us p99={p99:.1}us min={:.1}us max={:.1}us",
+            s.len(), s[0], s[s.len() - 1]);
+    };
+    stats(&poll_us, "poll");
+    stats(&ev_us, "comp-event");
+    println!("LAT DONE: {payload}-byte imm writes, cross-node, zero syscalls in the poll path");
+}
+
+/// one-shot field lab (see "t" in main): connect to a pair-server, post a
+/// back-to-back burst of writes, dump WQE bytes, print every CQE.
 fn one_shot(peer: &str, tcp_port: u16, plain: bool, len: usize, count: u32) {
     let ip: std::net::Ipv4Addr = peer.parse().expect("peer must be an IPv4 addr");
     let dev = match route_dev(&ip) { Some(d) => d, None => { eprintln!("route_dev miss; defaulting mlx5_0"); "mlx5_0".into() } };
