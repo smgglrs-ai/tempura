@@ -165,9 +165,11 @@ proof fn padded_real_range(
         &&& hi - lo <= loc
     }),
 {
-    assert(rank * loc < dim);
+    let lo = rank * loc;
+    let hi = if lo + loc <= dim { lo + loc } else { dim };
+    assert(lo < dim);
     if lo + loc <= dim {
-        assert(hi == lo + loc);
+        assert(lo < hi);
     } else {
         assert(hi == dim);
         assert(lo < hi);
@@ -187,16 +189,33 @@ proof fn padded_real_ranges_disjoint(
         rank1 != rank2,
     ensures ({
         let lo1 = rank1 * loc;
-        let hi1 = if lo1 + loc <= dim { if lo1 < dim { lo1 + loc } else { lo1 } else { dim } };
+        let hi1 = if lo1 < dim { if lo1 + loc <= dim { lo1 + loc } else { dim } } else { lo1 };
         let lo2 = rank2 * loc;
-        let hi2 = if lo2 + loc <= dim { if lo2 < dim { lo2 + loc } else { lo2 } else { dim } };
+        let hi2 = if lo2 < dim { if lo2 + loc <= dim { lo2 + loc } else { dim } } else { lo2 };
         hi1 <= lo2 || hi2 <= lo1
     }),
 {
+    let lo1 = rank1 * loc;
+    let lo2 = rank2 * loc;
+    let hi1 = if lo1 < dim {
+        if lo1 + loc <= dim { lo1 + loc } else { dim }
+    } else { lo1 };
+    let hi2 = if lo2 < dim {
+        if lo2 + loc <= dim { lo2 + loc } else { dim }
+    } else { lo2 };
     assert((rank1 + 1) * loc <= rank2 * loc || (rank2 + 1) * loc <= rank1 * loc)
         by (nonlinear_arith) requires rank1 != rank2, loc >= 1;
-    assert(rank1 * loc + loc == (rank1 + 1) * loc) by (nonlinear_arith);
-    assert(rank2 * loc + loc == (rank2 + 1) * loc) by (nonlinear_arith);
+    assert(lo1 + loc <= lo2 || lo2 + loc <= lo1)
+        by (nonlinear_arith)
+        requires lo1 == rank1 * loc, lo2 == rank2 * loc,
+                 (rank1 + 1) * loc <= rank2 * loc || (rank2 + 1) * loc <= rank1 * loc;
+    if lo1 + loc <= lo2 {
+        assert(hi1 <= lo1 + loc);
+        assert(hi1 <= lo2);
+    } else {
+        assert(hi2 <= lo2 + loc);
+        assert(hi2 <= lo1);
+    }
 }
 
 // The ranks' real ranges COVER [0, dim): every index below dim falls in
@@ -225,17 +244,20 @@ proof fn padded_real_ranges_cover(
         &&& x < hi
     }),
 {
-    assert(rank * loc <= x) by (nonlinear_arith) requires loc >= 1;
-    assert(x < rank * loc + loc) by (nonlinear_arith) requires loc >= 1;
+    let rank = x / loc;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(x as int, loc as int);
+    assert(x == rank * loc + x % loc);
+    assert(x % loc < loc) by (nonlinear_arith) requires loc >= 1;
+    assert(rank * loc <= x);
+    assert(x < rank * loc + loc);
     assert(x / loc < tp_size)
         by (nonlinear_arith)
         requires x < dim, dim <= loc * tp_size, loc >= 1;
     let lo = rank * loc;
     if lo + loc <= dim {
-        assert(x < hi);
+        assert(x < lo + loc);
     } else {
-        assert(hi == dim);
-        assert(x < hi);
+        assert(x < dim);
     }
 }
 
@@ -291,8 +313,8 @@ proof fn padded_head_shard_gqa_lands_in_rank(
         by (nonlinear_arith)
         requires q < rank * group * kv_loc + group * kv_loc, group >= 1;
     // case split on whether the rank's kv window ends in real kv heads
-    if kv_lo + kv_loc <= kv {
-        assert(q / group < kv_lo + kv_loc)
+    if rank * kv_loc + kv_loc <= kv {
+        assert(q / group < rank * kv_loc + kv_loc)
             by (nonlinear_arith)
             requires q < rank * group * kv_loc + group * kv_loc, group >= 1;
     } else {
