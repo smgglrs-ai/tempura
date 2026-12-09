@@ -247,10 +247,15 @@ struct CompEventDesc {
 // (per-QP exclusive high-class bfregs via alloc_high_class_bfreg: the range
 // [1 + med_count, max_bfregs) where med_count = aligned_total - LL - 1).
 // min_req_v2 = offsetof(max_cqe_version) = 16; the full struct is 32 and the
-// kernel copies min(inlen, 32). lib_caps MUST stay 0: MLX5_LIB_CAP_DYN_UAR
-// switches uar_mmap to the dynamic-entry path (read-only sys_pages →
-// uar_mmap returns EINVAL), MLX5_LIB_CAP_4K_UAR changes uars-per-page.
-// max_cqe_version MUST stay 0: our CQE parsing is the V0 64-byte layout.
+// kernel copies min(inlen, 32).
+//  - lib_caps MUST be MLX5_LIB_CAP_4K_UAR (and NOT DYN_UAR): the resp's
+//    num_uars_per_page follows the DEVICE's uar_4k cap (16 on GB10 — 64K
+//    host page, 4K UARs) regardless of the lib request, while the kernel's
+//    bfreg layout follows the LIB flag — without 4K_UAR the two sides
+//    disagree on bfregs_per_sys_page (12 vs 192) and every bfreg window
+//    decodes to the wrong MMIO address. DYN_UAR would make uar_mmap EINVAL on
+//    a read-only dynamic table.
+//  - max_cqe_version MUST stay 0: our CQE parsing is the V0 64-byte layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Mlx5AllocUcontextReq {
@@ -346,9 +351,16 @@ struct Mlx5IbCreateQpResp {
     bfreg_index: u32,
 }
 
-// enum mlx5_ib_mmap_cmd: static UAR sys-page mapping, offset = (cmd << 8 |
-// sys_page_idx) * PAGE_SIZE (kernel get_command/get_index, provider
-// get_uar_mmap_offset).
+// enum mlx5_lib_caps (mlx5-abi.h): 4K_UAR keeps the kernel's bfreg layout
+// equal to the resp-reported uars-per-page (what rdma-core always sends,
+// minus DYN_UAR).
+const MLX5_LIB_CAP_4K_UAR: u64 = 1 << 0;
+
+// enum mlx5_ib_mmap_cmd: static UAR sys-page mapping, offset bytes =
+// ((cmd << 8 | idx) * sys_page_size) — kernel get_command decodes the cmd
+// bits of vm_pgoff (MLX5_IB_MMAP_CMD_SHIFT=8), uar_mmap maps
+// bfregi->sys_pages[idx]. Verified against the oracle's own mmaps:
+// 0x7000000 = CLOCK_INFO||0 (read-only), 0x9000000 = the DYN_UAR entry ns.
 const MMAP_WC_PAGE: u64 = 2;
 const MMAP_NC_PAGE: u64 = 3;
 const MMAP_REGULAR_PAGE: u64 = 0;
@@ -563,10 +575,10 @@ impl UvContext {
 
         let sp = page_size();
         // 64 bfregs → the kernel aligns up to bfregs_per_sys_page
-        // (num_uars_per_page * 12, = 12 on this 64K-page host), giving 72:
-        // bfreg 0 (non-BF) + 9 med (locked) + 62 high-class (exclusive). The
-        // kernel rejects num_low_latency > total - 1 (mlx5_ib_alloc_ucontext
-        // checks BEFORE the alignment, i.e. against the raw 64: 62 < 63).
+        // (num_uars_per_page * 12 = 192 with the 4K_UAR lib cap on GB10):
+        // bfreg 0 (non-BF) + 129 med (locked) + 62 high-class (exclusive,
+        // per-QP — alloc_high_class_bfreg hands out [130,192)). The kernel
+        // rejects num_low_latency > total - 1 (checked against the raw 64).
         let req = Mlx5AllocUcontextReq {
             total_num_bfregs: 64,
             num_low_latency_bfregs: 62,
@@ -576,7 +588,7 @@ impl UvContext {
             reserved0: 0,
             reserved1: 0,
             reserved2: 0,
-            lib_caps: 0,
+            lib_caps: MLX5_LIB_CAP_4K_UAR,
         };
         // write() word protocol (uverbs_main.c verify_hdr + ib_uverbs_write):
         // in_words*4 must equal the FULL write length INCLUDING the 8-byte
@@ -604,7 +616,11 @@ impl UvContext {
         };
 
         let uars_per_page = if uctx.num_uars_per_page > 0 { uctx.num_uars_per_page as usize } else { sp / UAR_BYTES };
-        let bf_reg_size = 1usize << uctx.bf_reg_size.clamp(4, 16);
+        // kernel set_ucontext_resp: bf_reg_size = 1 << log_bf_reg_size —
+        // already a BYTE size (512 on GB10), NOT a shift (the observed SEGV
+        // was 1 << 512.clamp()). Fallback 512 if the kernel left it 0 (no
+        // WC support).
+        let bf_reg_size = if uctx.bf_reg_size > 0 { uctx.bf_reg_size as usize } else { 512 };
         let bfregs_per_sys_page = uars_per_page * BFREGS_PER_UAR;
         let aligned_total = 64usize.div_ceil(bfregs_per_sys_page) * bfregs_per_sys_page;
         let num_static_pages = aligned_total / bfregs_per_sys_page;
