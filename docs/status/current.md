@@ -1,3 +1,163 @@
+**STATUS 2026-12-09g (branch `ggml-displace` — WAVE-1 STEP 2
+COMPLETE: the dequantize path (`kernels/src/ggml/dequantize.rs`, 2.2k
+lines) is ADMITTED through the full seven-artifact template — the
+template's first purely mechanical exercise (no new machinery invented;
+every number below is the template applied as written). Route decision:
+FORMALIZE — the audit's friendliest target confirmed (zero arch code,
+already slice-based, one sound unsafe seam). A SINGLE 0.0-class row: the
+scalar dequantize_row_* set is the ONLY dequant arm on any shipping
+path, tempura OR ggml (no SIMD dequant exists — every engine/loader/
+GPU-bridge consumer calls these fns; the C vectors are ggml's own scalar
+kernels), so there is no second arm to diverge and NO counterexample
+pinning is needed. All gates green incl. fishtank Kani 5/5 (after one
+in-class unwind fix) and the full local Verus suite 1434/0.)**
+
+- **(0) THE ROUTE + THE STALENESS AUDIT (the round's assigned find).**
+  FORMALIZE, not rewrite: the entry points were already the idiomatic
+  form; the one unsafe seam (`cast_blocks_aligned`, the raw-byte type
+  dispatch behind `dequantize_row`/`dequantize_to_f32`) got the step-1
+  treatment — kept, now with a SAFETY comment citing the
+  `assert_block_size!` no-padding pin (compile-time) + the GGUF/malloc
+  alignment argument. The CRITICAL ITEM — audit existing coverage for
+  stale pre-398f2a0 Q2_K/Q3_K models — findings:
+  - **ONE genuinely STALE artifact, found and retired**: the Verus lemma
+    `q3k_3bit_reconstruction` (was ggml_quants.rs) proved
+    `low2 | (high_bit << 2) <= 7` — the exact 3-bit reconstruction of the
+    DEAD pre-fix Q3_K decode. No live code performs that OR-reconstruction
+    since 398f2a0 (the live op is 2-bit code minus 4 when the shared per-
+    pass hmask bit is clear). Replaced by
+    `q3k_2bit_hmask_value_range` proving the live op's [-4, 3] range
+    (verus-verified/src/ggml_quants.rs:173).
+  - The Kani set (30 harnesses) was **clean of stale assertions** — every
+    Q2_K/Q3_K harness is no-panic or mask-range class, mapping-agnostic,
+    surviving both mappings exactly as predicted (the no-panic harnesses
+    pass on garbage mappings by design). The `q2k_2bit_extraction` (Verus)
+    and `dequant_q2k_2bit_range` (Kani) lemmas model the shared inner
+    shift/mask op — NOT stale, kept. `q4k_scale_unpack_byte_range`
+    (0x3F3F3F3F) models the LIVE vec_dot scale unpack (vec_dot.rs:139),
+    not dequant — kept.
+  - The real gap was **absence, not staleness**: NOTHING (Kani, Verus, or
+    test) had ever pinned the corrected Q2_K/Q3_K element mapping — the
+    398f2a0 bugs were mapping bugs no bounds-only proof can catch, and
+    post-fix there was still no machine check of the new form. Closed by
+    (1c) below: the mappings are now pure helpers CALLED BY THE SHIPPING
+    LOOPS, pinned from three sides (Kani bounds, Verus mapping lemmas,
+    the bit-exact crossval).
+- **(1) THE SEVEN ARTIFACTS:**
+  1. **Registry row**: `ScalarDequantRegistry` + `GgmlRefDequant`
+     (kernels/src/ggml/dequantize.rs:1137/:1143) implements
+     `VerifiedEquivalent<GgmlRefDequant>` with `max_relative_error() = 0.0`
+     citing the bit-exact dequant crossval; COVERED =
+     Q4_0/Q4_K/Q6_K/Q5_K/Q2_K/Q3_K/**IQ4_XS/IQ4_NL** (8, :1151) with the
+     fail-closed assert (:1171). Row in `verified_equivalent_registry`
+     (kernel-verify/src/lib.rs:2284) — the third 0.0-class quantized row.
+  2. **Crossval gates promoted to BIT-EXACT, fail-closed on one differing
+     BIT** (dequantize.rs:1323/1344/1365/1526/1551/1577 for the six, plus
+     1482/1504 for the IQ pair): MEASURED 256/256 on every format under
+     TEMPURA_CROSSVAL_STRICT. The PROMOTION DECISION the template asked
+     for: **IQ4_XS and IQ4_NL measured 256/256 bit-exact** — the standing
+     1e-4 tolerance gates were measuring zero, so both were promoted into
+     COVERED and the gates tightened (the 1e-4/1e-5 gates are gone from
+     this path entirely; the six k-quant/basic gates had measured 256/256
+     at Phase 0 and are now asserted, not just measured).
+  3. **Mapping helpers in the shipping path**: the corrected Q2_K/Q3_K
+     loops now call pure inlined helpers — `q2_k_elem_map` (:115),
+     `q3_k_elem_map` (:161, incl. the shared-hmask byte/bit indexing),
+     `q3_k_unpack_scales` (:183, the aux u32 shuffle) — spec/code
+     unification so the pin is of the executed mapping, not a twin.
+     Bit-identity of the refactor is gated by the crossval (256/256 held
+     at every edit; the Q2_K/Q3_K tolerances were already zero so any slip
+     would have failed loud).
+  4. **Kani harnesses** (dequantize.rs kani_proofs; 33 total): +3 new —
+     `dequant_q2k_elem_map_in_bounds` (:2063), `dequant_q3k_elem_map_in_
+     bounds` (:2080, hmask byte < 32 + bit < 8 + the half-window facts),
+     `dequant_q3k_scale_unpack_in_range` (:2108, 6-bit range for any 12
+     scale bytes); the two existing no-panic harnesses (:2211/:2228) are
+     CHANGED (reroute through the helpers) and were re-verified.
+  5. **Fishtank Kani verdicts** (worktree kani-displace-w1 @ 5dcd053, one
+     harness at a time under `systemd-run --user --same-dir --wait --pipe
+     -p MemoryMax=32G -p MemorySwapMax=0` + timeout, Kani 0.67):
+     `dequant_q2k_elem_map_in_bounds` **SUCCESS**,
+     `dequant_q3k_elem_map_in_bounds` **SUCCESS**,
+     `dequant_q3k_scale_unpack_in_range` **SUCCESS after one cost fix** —
+     the first cut `#[kani::unwind(5)]` hit an UNWIND WALL (Kani counts
+     the inner bytemuck loop's back edges ACROSS nested re-entries:
+     4 outer x 4 inner = 16 > 5; NOT a SAT wall — the fix is the correct
+     bound 25, commit 5dcd053, not cutting symbolic count),
+     `dequant_q2k_no_panic` **SUCCESS** (12 s), `dequant_q3k_no_panic`
+     **SUCCESS** (15 s) — the warm per-function goto cache + --harness
+     reachability makes these seconds-class (the 100-min figure is the
+     full 254-harness sweep).
+  6. **Verus** (ggml_quants.rs, **108 verified 0 errors**; full local
+     suite **1434/0**, drift binding clean): retired the stale lemma, and
+     added `q2k_dequant_element_mapping_matches_ggml` (:196) +
+     `q3k_dequant_element_mapping_matches_ggml` (:217) — the load-bearing
+     conjunct is STRUCTURAL == SEQUENTIAL (plane structure
+     `half*128 + pass*32 + sub*16 + l` equals the C loop's sequential
+     linearization for ALL inputs) + the half-window invariants (qs
+     reads stay in the half's 32-byte window; scales in the half's 8)
+     + the hmask bit-half allocation (bits 0-3 iff half==0); and
+     `q3k_aux_shuffle_byte_range` (:263) — every output BYTE of the
+     shuffled words <= 0x3F for all inputs, so (sc-32) lives in [-32,31].
+     NOTE: the first draft of the mapping lemma asserted `pass*64` — the
+     WRONG structural stride (a pass owns 32 elements) — and Verus
+     REJECTED it; the lemma checks the mapping, not just the bound.
+  7. **Proptest**: `prop_tests` (dequantize.rs:1755) — per-format
+     dequant value-range bounds for all 8 COVERED formats (:1771 Q4_0,
+     :1787 Q4_K, :1810 Q5_K, :1837 Q6_K, :1859 Q2_K, :1882 Q3_K,
+     :1903 IQ4_NL, :1919 IQ4_XS): finite-f16-bits scale strategy (so d16
+     is exact and the bound checks in f64), payload fully random, bounds
+     = the format's representable range times scale (e.g. Q4_K:
+     |d|*63*15 + |dmin|*63, Q2_K: |d|*15*3 + |dmin|*15, Q6_K: |d|*128*32).
+  And the kernel-verify arm: **`compare_dequant`** +
+  `DequantFormat` (kernel-verify/src/lib.rs:374/:475, raw-byte closures
+  in the dequantize_row convention, ELEMENTwise bitwise grading,
+  rel_tol=0 demands bit-identity) + `make_dequant_weights` (:969,
+  seeded structurally-valid blocks for all 8) + tests
+  `dequant_scalar_self_bit_exact` (:2050, the Tier-A shape — also
+  exercises the registry's fail-closed COVERED assert per format) and
+  `dequant_row_vs_dequantize_to_f32_bit_exact` (:2095, the two raw-byte
+  shipping entries against each other — gates the match/cast seam a
+  future twin must preserve).
+- **(2) GATES AT THE ROUND'S TIP**: kernel-verify **40/40** (38 + the 2
+  dequant arms); kernels crossval **27/27** under STRICT (unchanged count
+  — the promotion tightened 8 existing dequant gates to bit-exact, no
+  tests added); kernels --lib **517/0** (2 ignored; 509 + the 8
+  proptests); Verus full suite **1434/0** (ggml_quants 108/0); Kani
+  fishtank **5/5**. Commits: 4f35878 (the admission),
+  5dcd053 (the Kani unwind fix), this entry (docs).
+- **(3) TEMPLATE FRICTION — amendments for steps 3-10** (the round's
+  meta-deliverable): (a) Kani UNWIND walls vs SAT walls are different
+  failure classes with different fixes — template item 5 says "cut the
+  symbolic count" for SAT walls, but a nested-loop harness first fails
+  on back-edge COUNTING (an unwind assertion, seconds not minutes);
+  diagnose which wall before cutting proof strength; (b)
+  `systemd-run --user` starts the service in $HOME — the invoking `cd`
+  does not propagate; `--same-dir` is REQUIRED or every run fails at
+  `cargo metadata` in ~70 ms (cost one queue round); ALSO do not pipe a
+  kani run through `head` — it SIGPIPE-kills the build; grep/tail to a
+  file instead; (c) waiter loops over `pgrep -f "<cmd>"` self-match
+  their own bash command line — bracket the pattern
+  (`pgrep -f "[g]uidellm run"`) or the waiter never fires; (d) Verus
+  bit_vector authoring: the tactic proves TAUTOLOGIES ONLY (it ignores
+  requires/context — a word-level `w <= 0x3f3f3f3f` bound does NOT
+  propagate to per-byte bounds in arithmetic, e.g. 0x123456FF is under
+  the word bound with a 0xFF low byte) and does NOT unfold let bindings
+  — state per-byte facts as quantified tautologies over fully-inlined
+  expressions (the shape is recorded in q3k_aux_shuffle_byte_range's
+  body); (e) the 4-6 h/step estimate held with the warm worktree.
+- **(4) RECORDED FOLLOW-UPS**: (a) the un-listed dequant formats
+  (ternary TQ1_0/TQ2_0/Q1_0, micro-FP MXFP4/NVFP4, grid-indexed
+  IQ1*/IQ2*/IQ3*) have NO dequant C-vectors — extending
+  tests-ggml/gen_test_vectors.c is the gap if a later wave wants them
+  in COVERED (they keep the no-panic + grid-index Kani coverage);
+  (b) the Q4_K element-mapping Verus twin lives in quantized.rs while
+  the new Q2_K/Q3_K lemmas live in ggml_quants.rs — consolidation is
+  cosmetic, noted for the wave-2 entry point; (c) IQ4_XS/IQ4_NL WEIGHT
+  quantization (the *_ref quantize side) has no byte-exact gate yet —
+  only dequant; a gen_test_vectors arm would close it if the IQ wave
+  needs it. Next: wave-1 step 3 per the 2026-12-09c order.
+
 **STATUS 2026-12-09f (branch `ggml-displace` — WAVE-1 STEP 1
 COMPLETE: the quantize path (`kernels/src/ggml/quantize.rs`) is ADMITTED
 through the full seven-artifact gauntlet, and the template every later
