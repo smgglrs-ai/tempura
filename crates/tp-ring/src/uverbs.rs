@@ -804,6 +804,15 @@ impl UvContext {
         comp_vector: u32,
     ) -> Result<UvCq, RingError> {
         let n = cqe_count.max(16).next_power_of_two();
+        // CQ SIZING (the ninth ABI bug, found by the A2 stall dump):
+        // kernel mlx5 create_cq computes ncqe = pow2(entries + 1) and reports
+        // ibcq.cqe = ncqe - 1 — we OBSERVED kernel_cqe=511 for a request of
+        // 256. Our buffer + poll wrap were sized `n`, so HW wrote every CQE
+        // past index n-1 BEYOND our allocation: the responder's imm CQEs
+        // 64..127 were invisible (the stream RNR-stalled) and the
+        // out-of-bounds CQE writes corrupted the heap (glibc malloc assert).
+        // Fix: request n-1 entries so ncqe = pow2(n) = EXACTLY n, and assert
+        // the kernel's returned cqe — a mis-sized CQ now fails loudly.
         let buf = AlignedBuf::new(n as usize * 64, 4096);
         // USERSPACE must init every CQE slot: op_own = MLX5_CQE_INVALID << 4
         // (providers/mlx5/cq.c mlx5_alloc_cq_buf — the kernel only inits
@@ -834,7 +843,7 @@ impl UvContext {
         let core = Core {
             response: resp_cell.as_ptr() as u64,
             user_handle: 0,
-            cqe: n,
+            cqe: n - 1,
             comp_vector,
             comp_channel: comp_channel_fd.unwrap_or(-1),
             reserved: 0,
@@ -855,6 +864,16 @@ impl UvContext {
             &body,
         )?;
         let resp = resp_cell.get();
+        if resp.core.cqe + 1 != n {
+            return Err(RingError(format!(
+                "uverbs: CQ sizing mismatch: requested {} -> kernel cqe {} (expected {}); \
+                 the HW wrap is the kernel's pow2(entries+1) — refusing to mis-size the \
+                 buffer/decode",
+                n - 1,
+                resp.core.cqe,
+                n - 1
+            )));
+        }
         Ok(UvCq {
             handle: resp.core.cq_handle,
             cqn: resp.uhw.cqn,

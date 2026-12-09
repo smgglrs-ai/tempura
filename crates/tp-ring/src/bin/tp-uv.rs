@@ -415,7 +415,7 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(90);
-    let t_last = std::time::Instant::now();
+    let mut t_last = std::time::Instant::now();
     while posted < nmsgs {
         while outstanding < window && posted < nmsgs {
             let is_last = posted + 1 == nmsgs;
@@ -446,6 +446,7 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
                 _ => {}
             }
             if t_last.elapsed() > std::time::Duration::from_secs(2) {
+                t_last = std::time::Instant::now();
                 eprintln!(
                     "bw: stalled posted={posted}/{} outstanding={outstanding} after {:?}",
                     nmsgs,
