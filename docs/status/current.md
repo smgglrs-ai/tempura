@@ -116,15 +116,19 @@ MQA KV REPLICATION for gemma-3-1b's n_kv_heads==1).**
   scripts/tp-gen/run.sh (fail-closed, prints TP-GEN-<arm> PASS):
   f32 arm PASS with round-24 fingerprint preservation (5fbf433ef1a48679);
   quant arm PASS (3c82927a23eb6af3, weight-store split 0.500x); gemma
-  arm PASS (308bad249af466d1). Class: tp-ring, kernels lib, engine lib
-  (default + nixl), the tp-ring loopback NIXL gate, pd-quality both
-  anchors (see the gate log lines below — all green at the final tip).
+  arm PASS (308bad249af466d1). Class at the tip: tp-ring 14/0 unit +
+  loopback NIXL N=2/3/4 PASS (a stale-rank-log counting bug in
+  run-local.sh fixed on the way); kernels lib 600/0 (+2 ignored);
+  engine lib 345/0 default + 350/0 (+7 ignored) nixl; workspace 1161/0;
+  Kani tp-ring 65/65 SUCCESSFUL under the 32G cap (incl. the new
+  fixed-dims AG-schedule harness); pd-quality BOTH anchors EXACT —
+  gemma-3-1b nll 14548.260667 bits 40cc6a215d8c1ec1, qwen3-0.6B 16-chunk
+  nll 13156.103714 (the standing 16-chunk reference; the 6270.444003
+  form is the 8-chunk prefix), all arms bit-exact vs mono, 0 NaN.
   Unit: engine tp suite 9 tests (tp2/tp3 f32, greedy collective,
   assembly-is-copy, quantized Q8_0, gemma quirks/MQA, validation
   rejects) — 25/25 consecutive clean runs under full concurrency (the
-  race-fix regression evidence); tp-ring 12 unit + the new AG tests;
-  kernels allreduce 7; fixed-dims Kani harness for the AG schedule
-  (round-9 pattern; the symbolic-size CBMC wall respected).
+  race-fix regression evidence); kernels allreduce 7.
 - **(7) DECISION RECORDED (per the round's brief)**: the raw-UCX bypass
   is DEFERRED BY DECISION — keep UCX and NIXL; do not build it (the
   round-24 ledger entry stands as the design note, not a work item).
