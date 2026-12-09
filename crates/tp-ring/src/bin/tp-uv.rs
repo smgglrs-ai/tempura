@@ -297,10 +297,16 @@ fn pair_server(dev: &str, tcp_port: u16) {
             }
         });
     }
-    let mut qp = UvQp::create(&ctx, &cq, 16, 64).expect("qp"); // mirror the loopback probe: RQ present (RQ-less responders are the suspected silent-drop)
+    // responder depth: the rq arm controls the stream's in-flight window
+    // (one imm-write per RWQE); UV_DEPTH raises it toward line rate.
+    let depth: usize = std::env::var("UV_DEPTH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let mut qp = UvQp::create(&ctx, &cq, 16, depth as u32).expect("qp");
     qp.to_init(&ctx, PORT_NUM).expect("INIT");
     // arm the full RQ window with real lkeys
-    for _ in 0..64 {
+    for _ in 0..depth {
         qp.post_recv(mem_ptr as u64, lkey, rwqe_len).expect("post_recv");
     }
     eprintln!(
@@ -517,7 +523,10 @@ fn bw_client(peer: &str, tcp_port: u16, msg: usize, total: u64) {
     let t0 = std::time::Instant::now();
     let mut outstanding = 0usize;
     let mut posted = 0u64;
-    let window = 64usize; // responder RQ arm 64 (imm-writes consume RWQEs)
+    let window: usize = std::env::var("UV_WINDOW")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64); // in-flight imm-writes (responder RWQE depth)
     let stall_secs: u64 = std::env::var("UV_STALL_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
