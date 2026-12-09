@@ -425,7 +425,9 @@ extern "C" {
 }
 
 const PROT_READ: i32 = 0x1;
-const PROT_WRITE: i32 = 0x4;
+const PROT_WRITE: i32 = 0x2; // Linux PROT_* — 0x4 is PROT_EXEC! The prior
+// 0x4 made every UAR mapping read+exec and the doorbell write SIGSEGV'd.
+const PROT_EXEC: i32 = 0x4;
 const MAP_SHARED: i32 = 0x1;
 const MAP_FAILED: isize = -1;
 
@@ -439,26 +441,6 @@ pub fn page_size() -> usize {
     if v == 0 { 4096 } else { v }
 }
 
-/// raw mmap for the debug probes (the UAR prot matrix).
-pub unsafe fn raw_mmap(
-    addr: *mut core::ffi::c_void,
-    len: usize,
-    prot: i32,
-    flags: i32,
-    fd: i32,
-    off: i64,
-) -> *mut core::ffi::c_void {
-    mmap(addr, len, prot, flags, fd, off)
-}
-
-extern "C" {
-    fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
-}
-
-/// raw munmap for the debug probes.
-pub unsafe fn raw_munmap(addr: *mut u8, len: usize) {
-    munmap(addr as *mut core::ffi::c_void, len);
-}
 
 /// Page-aligned, zero-initialized heap block, freed on Drop. The kernel pins
 /// these via umem at CREATE time (UHW buf_addr/db_addr).
@@ -674,12 +656,6 @@ impl UvContext {
             return Err(RingError(format!(
                 "uverbs: UAR sys page {idx} mmap failed"
             )));
-        }
-        {
-            let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-            for l in maps.lines().filter(|l| l.contains("infiniband") || l.contains("fffc1487")) {
-                eprintln!("[dbg] maps: {l}");
-            }
         }
 
         let mut me = UvContext {
@@ -1160,12 +1136,6 @@ impl UvQp {
         let j = uar_row % uars_per_page;
         let k = bfi % 16;
         let page = ctx.uar_pages[uar_row / uars_per_page];
-        eprintln!(
-            "[dbg] qp bfreg bfi={bfi} page={} j={j} k={k} off={:#x} (bf_reg_size {})",
-            uar_row / uars_per_page,
-            j * UAR_BYTES + BF_OFFSET + k * ctx.bf_reg_size,
-            ctx.bf_reg_size
-        );
         let bf_reg = unsafe { page.add(j * UAR_BYTES + BF_OFFSET + k * ctx.bf_reg_size) };
         let _ = ctx.sys_page_size;
 
@@ -1305,16 +1275,8 @@ impl UvQp {
         cq.note_send_tag(wqe_counter, tag);
 
         // mlx5_post_send_db: db record first, barrier, then the MMIO ring.
-        eprintln!(
-            "[dbg] wqe built @+{:#x} (wq {:p} bf {:p} off {:#x})",
-            wqe,
-            self.wq.ptr,
-            self.bf_reg,
-            self.bf_offset
-        );
         fence(Ordering::Release);
         self.dbrec.wr32be(SND_DBR * 4, self.cur_post & 0xffff);
-        eprintln!("[dbg] dbrec written");
         fence(Ordering::SeqCst);
         // The doorbell = the WQE's first 8 bytes; write the SAME raw bytes.
         let db_hi = self.wq.rd32(wqe);
@@ -1323,7 +1285,6 @@ impl UvQp {
             (self.bf_reg.add(self.bf_offset) as *mut u32).write_unaligned(db_hi);
             (self.bf_reg.add(self.bf_offset + 4) as *mut u32).write_unaligned(db_lo);
         }
-        eprintln!("[dbg] bf doorbell written");
         fence(Ordering::SeqCst);
         self.bf_offset ^= self.bf_buf_size; // provider toggle
         Ok(())
