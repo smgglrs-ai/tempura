@@ -1064,11 +1064,11 @@ impl UvCq {
         Ok(Some(wc))
     }
 
-    /// Debug: the raw CQ state for the stall dumper — every slot's
-    /// op_own/opcode/qpn/wqe_counter, so "HW wrote it but we can't see it"
-    /// is distinguishable from "HW never wrote it".
+    /// Debug: the raw CQ state — the slots AROUND cons_index (where the poll
+    /// is actually looking) plus the head of the buffer.
     pub fn debug_slots(&self, n: usize) -> String {
         let log2 = self.cqe_count.trailing_zeros();
+        let cur = (self.cons_index & (self.cqe_count - 1)) as usize;
         let mut s = format!(
             "cq cons_index={} cqe_count={} kernel_cqe={} phase[cons]={} dbr_ci={:#x} arm_sn={}\n",
             self.cons_index,
@@ -1078,13 +1078,14 @@ impl UvCq {
             self.dbrec.rd32be(CQ_SET_CI_DBR * 4),
             self.arm_sn
         );
-        for i in 0..n.min(self.cqe_count as usize) {
+        let probe = |s: &mut String, i: usize| {
             let slot = i * 64;
             let op_own = self.buf.rd8(slot + CQE_OP_OWN);
             let phase_would_match = (op_own & 1) as u32 == (((i as u32) >> log2) & 1);
             s.push_str(&format!(
-                "  slot {:3}: op_own={:#04x} opcode={:#x} own={} phase_here={}_MATCH qpn={:#x} wctr={:#x} byte_cnt={:#x} imm={:#x} err[32..36]={:02x?} hdr={:02x?}\n",
+                "  slot {:3} (abs {}): op_own={:#04x} opcode={:#x} own={} phase_here={}_MATCH qpn={:#x} wctr={:#x} byte_cnt={:#x} imm={:#x} err[32..36]={:02x?} hdr={:02x?}\n",
                 i,
+                (self.cons_index & !(self.cqe_count - 1)) as usize + i,
                 op_own,
                 op_own >> 4,
                 op_own & 1,
@@ -1100,6 +1101,17 @@ impl UvCq {
                     .map(|j| self.buf.rd8(slot + j))
                     .collect::<Vec<u8>>()
             ));
+        };
+        for i in 0..n.min(self.cqe_count as usize) {
+            probe(&mut s, i);
+        }
+        for k in 0..4usize.min(cur) {
+            probe(&mut s, cur - 1 - k);
+        }
+        for k in 0..4 {
+            if cur + k < self.cqe_count as usize {
+                probe(&mut s, cur + k);
+            }
         }
         s
     }
