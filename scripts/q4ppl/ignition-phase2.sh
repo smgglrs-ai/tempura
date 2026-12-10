@@ -20,6 +20,7 @@ one_run() {
 }
 
 echo "=== phase2 initcheck $(date) ==="
+command -v compute-sanitizer >/dev/null || export PATH=/usr/local/cuda-13.1/bin:$PATH
 command -v compute-sanitizer >/dev/null || { echo "FATAL: no compute-sanitizer"; exit 1; }
 env TEMPURA_PPL_CHUNKS=2 TEMPURA_PPL_OFFSET=17 TEMPURA_NO_LLAMA=1 \
 OMP_NUM_THREADS=8 timeout 5400 compute-sanitizer --tool initcheck \
