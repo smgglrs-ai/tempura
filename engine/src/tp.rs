@@ -352,15 +352,29 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
 /// window PREFIX `min(loc, dim - rank*loc)`. A rank whose window starts
 /// at/past the real dim owns NOTHING (pad-only) — rejected: head padding
 /// cannot rescue a rank the config leaves without work.
+/// (`real_extent` is the pure core — the Kani harness targets it; the
+/// symbolic-String error construction is the documented out-of-class
+/// heap shape and stays out of the harness.)
 fn real_count(dim: usize, loc: usize, rank: usize) -> TpResult<usize> {
+    match real_extent(dim, loc, rank) {
+        Some(real) => Ok(real),
+        None => err(format!(
+            "rank {rank}: padded window starts at {} >= real dim {dim} \
+             (pad-only rank — this head count cannot split across this world)",
+            rank * loc
+        )),
+    }
+}
+
+/// The pure occupancy core of [`real_count`]: `Some(prefix extent)` or
+/// `None` when the window starts at/past the real dim.
+fn real_extent(dim: usize, loc: usize, rank: usize) -> Option<usize> {
     let lo = rank * loc;
     if lo >= dim {
-        return err(format!(
-            "rank {rank}: padded window starts at {lo} >= real dim {dim} \
-             (pad-only rank — this head count cannot split across this world)"
-        ));
+        None
+    } else {
+        Some(loc.min(dim - lo))
     }
-    Ok(loc.min(dim - lo))
 }
 
 /// Stamp this rank's real window occupancy into its `TpDims` copy (the
@@ -3191,9 +3205,12 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// The real occupancy of a padded window: no panics, real in
-    /// [1, loc], prefix containment (lo + real <= dim), and the pad-only
-    /// rank (lo >= dim) is an error exactly.
+    /// The real occupancy of a padded window (the pure `real_extent`
+    /// core — `real_count`'s error arm builds a symbolic String, the
+    /// documented out-of-class heap shape): no panics, real in
+    /// [1, loc], prefix containment (lo + real <= dim), and pad-only
+    /// (lo >= dim) is None exactly. Mirrors the Verus
+    /// padded_real_range lemma.
     #[kani::proof]
     fn real_count_bounded_prefix() {
         let dim: usize = kani::any();
@@ -3203,14 +3220,14 @@ mod kani_proofs {
         kani::assume(loc >= 1 && loc <= 256);
         kani::assume(rank <= 7);
         kani::assume(rank * loc <= 512);
-        match real_count(dim, loc, rank) {
-            Ok(real) => {
+        match real_extent(dim, loc, rank) {
+            Some(real) => {
                 let lo = rank * loc;
                 assert!(lo < dim);
                 assert!(real >= 1 && real <= loc);
                 assert!(lo + real <= dim);
             }
-            Err(_) => {
+            None => {
                 assert!(rank * loc >= dim);
             }
         }
@@ -3239,6 +3256,6 @@ mod kani_proofs {
         kani::assume(r1 < world && r2 < world && r1 != r2);
         assert!(r1 * heads_loc + heads_loc <= r2 * heads_loc
             || r2 * heads_loc + heads_loc <= r1 * heads_loc);
-        assert!(real_count(h, heads_loc, 0).is_ok());
+        assert!(real_extent(h, heads_loc, 0) == Some(heads_loc));
     }
 }
