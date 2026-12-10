@@ -40,6 +40,17 @@ pub spec const BLOCK_Q8K_SIZE: nat = 292;
 pub spec const BLOCK_TQ1_0_SIZE: nat = 54;
 pub spec const BLOCK_TQ2_0_SIZE: nat = 66;
 
+// IQ family (IQ-0, 2026-12-10j): the wave's unpack formats -- bound to
+// blocks.rs by the BLOCK_LAYOUT_BINDS rows in scripts/run-verus.sh (the
+// offset decompositions cover the fields the tiled unpack proofs reason
+// about).
+pub spec const BLOCK_IQ2XXS_SIZE: nat = 66;
+pub spec const BLOCK_IQ2XS_SIZE: nat = 74;
+pub spec const BLOCK_IQ2S_SIZE: nat = 82;
+pub spec const BLOCK_IQ3XXS_SIZE: nat = 98;
+pub spec const BLOCK_IQ3S_SIZE: nat = 110;
+pub spec const BLOCK_IQ4XS_SIZE: nat = 136;
+
 // ============================================================================
 // 1. Q4_0 nibble range
 // ============================================================================
@@ -689,6 +700,18 @@ proof fn block_size_constants()
         BLOCK_Q3K_SIZE == 110,
         // Q5K: 2+2+12+32+128=176
         BLOCK_Q5K_SIZE == 176,
+        // IQ2XXS: type_size=2+64=66
+        BLOCK_IQ2XXS_SIZE == 66,
+        // IQ2XS: type_size=2+64+8=74
+        BLOCK_IQ2XS_SIZE == 74,
+        // IQ2S: type_size=2+64+8+8=82
+        BLOCK_IQ2S_SIZE == 82,
+        // IQ3XXS: type_size=2+96=98
+        BLOCK_IQ3XXS_SIZE == 98,
+        // IQ3S: type_size=2+64+8+32+4=110
+        BLOCK_IQ3S_SIZE == 110,
+        // IQ4XS: type_size=2+2+4+128=136
+        BLOCK_IQ4XS_SIZE == 136,
 {
 }
 

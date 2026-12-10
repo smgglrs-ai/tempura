@@ -235,6 +235,13 @@ BLOCK_LAYOUT_BINDS=(
     "BlockQ8K:BLOCK_Q8K"
     "BlockTQ1_0:BLOCK_TQ1_0"
     "BlockTQ2_0:BLOCK_TQ2_0"
+    # IQ family (IQ-0, 2026-12-10j): the tiled-unpack wave's formats
+    "BlockIQ2XXS:BLOCK_IQ2XXS"
+    "BlockIQ2XS:BLOCK_IQ2XS"
+    "BlockIQ2S:BLOCK_IQ2S"
+    "BlockIQ3XXS:BLOCK_IQ3XXS"
+    "BlockIQ3S:BLOCK_IQ3S"
+    "BlockIQ4XS:BLOCK_IQ4XS"
 )
 
 for bind in "${BLOCK_LAYOUT_BINDS[@]}"; do
@@ -396,6 +403,7 @@ MODULES=(
     parallel_accumulator
     ggml_quants
     ggml_quantize
+    ggml_tiled_unpack
     nvfp4
     deltanet
     mla

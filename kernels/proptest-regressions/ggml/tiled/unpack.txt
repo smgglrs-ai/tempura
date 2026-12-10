@@ -1,0 +1,19 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+#
+# 2026-12-10j (IQ-0): these seeds were captured while the tile identities
+# were being written -- the exposed corner was the negative-zero class
+# (d bits 0x8000 = f16 -0.0, yd = -0.0): the generic vec_dot's
+# `sumf +=` from +0.0 canonicalizes -0.0 to +0.0 (IEEE), so the
+# reconstruction must mirror the accumulation shape exactly. The unpackers
+# themselves were correct; the seeds stay as the regression corpus for
+# that corner.
+cc 0b04594800a0b2aa4ee0d0b88bc68b8982c28615895cba0582fa0b6e45d9af46
+cc 84a97ea22280bcab6e108ea1ae51dae18cba0498b431b7588e059bdd9a7b4bcf
+cc 506fc92466f59859401be303c6707200e91cdbef17ee9819681b8db829a6d175
+cc 3f5c7d95f5db019df974ed827342e4e3324bd4301518a533c227ffe785afd638
+cc 8c65367ecc2f7854dfb4ed85946aea05851e7646f0f1bcb1816cd9d1d59c649b

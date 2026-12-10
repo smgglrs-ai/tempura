@@ -5,6 +5,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+// ggml graph-compute API (the IQ-0 C-tiled-output probe drives a REAL
+// mul_mat through the CPU backend so the tiled path and the stock
+// vec_dot path both run in-process on identical inputs).
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
 
 // Direct function declarations from ggml-quants.h
 void quantize_row_q8_0_ref(const float *x, void *y, int64_t k);
@@ -27,6 +37,13 @@ void quantize_row_iq4_nl_ref(const float *x, void *y, int64_t k);
 void quantize_row_iq4_xs_ref(const float *x, void *y, int64_t k);
 void dequantize_row_iq4_nl(const void *x, float *y, int64_t k);
 void dequantize_row_iq4_xs(const void *x, float *y, int64_t k);
+// Grid family (IQ-0, 2026-12-10j): the dequant oracles closing the format
+// coverage hole for iq2_xxs/iq2_xs/iq2_s/iq3_xxs/iq3_s.
+void dequantize_row_iq2_xxs(const void *x, float *y, int64_t k);
+void dequantize_row_iq2_xs(const void *x, float *y, int64_t k);
+void dequantize_row_iq2_s(const void *x, float *y, int64_t k);
+void dequantize_row_iq3_xxs(const void *x, float *y, int64_t k);
+void dequantize_row_iq3_s(const void *x, float *y, int64_t k);
 // Ternary formats (upstream ggml: TQ1_0/TQ2_0 from the TriLM/BitNet
 // ternary-packing PR; upstream Q2_0 = the group-64 2-bit format the
 // PrismML Bonsai models use). NOTE: PrismML Q1_0 has NO upstream
@@ -90,6 +107,42 @@ static void gen_activations(float *buf, int n, int seed) {
         float phase = (float)(i + seed) * 0.1f;
         buf[i] = sinf(phase) * 0.5f + 0.1f;
     }
+}
+
+// The tiled-probe graph: mul_mat(f32[m,k] x IQ4_XS[n,k]) through the CPU
+// backend at n_threads=1 (fully deterministic: every dst element is computed
+// by exactly one chunk/window in both arms). Returns a malloc'd [m,n] f32
+// copy (dst[j * n + i]: activation row j, weight row i), or NULL on failure.
+static float * probe_compute_mul_mat(const void * weights, const float * acts,
+                                     int n, int k, int m) {
+    struct ggml_init_params ip = { 64 * 1024 * 1024, NULL, false };
+    struct ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return NULL;
+
+    struct ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_IQ4_XS, k, n);
+    struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+    if (!w || !a) { ggml_free(ctx); return NULL; }
+    memcpy(w->data, weights, (size_t)n * ggml_row_size(GGML_TYPE_IQ4_XS, k));
+    memcpy(a->data, acts, (size_t)m * k * sizeof(float));
+
+    struct ggml_tensor * out = ggml_mul_mat(ctx, w, a);
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_t be = ggml_backend_cpu_init();
+    if (!be) { ggml_free(ctx); return NULL; }
+    ggml_backend_cpu_set_n_threads(be, 1);
+    enum ggml_status st = ggml_backend_graph_compute(be, gf);
+    float * copy = NULL;
+    if (st == GGML_STATUS_SUCCESS && out->data) {
+        copy = malloc((size_t)m * n * sizeof(float));
+        memcpy(copy, out->data, (size_t)m * n * sizeof(float));
+    } else {
+        fprintf(stderr, "probe graph compute failed: status=%d\n", (int)st);
+    }
+    ggml_backend_free(be);
+    ggml_free(ctx);
+    return copy;
 }
 
 int main() {
@@ -803,6 +856,155 @@ int main() {
         write_file("rope_cos_ref.bin", rope_cos, sizeof(rope_cos));
         write_file("rope_sin_ref.bin", rope_sin, sizeof(rope_sin));
         printf("  RoPE reference (n_pos=%d, head_dim=%d, base=%.0f)\n", n_pos, head_dim, base);
+    }
+
+    // -- IQ-0 (2026-12-10j): grid-family dequant vectors ------------------
+    // Deterministic hand-built payloads (no imatrix needed -- dequant is a
+    // pure function of the bytes) + ggml's own dequantize_row_* as the
+    // oracle. These close the coverage hole that let the two in-tree
+    // dequant translation bugs survive: until now NO C dequant vector
+    // gated iq2_xxs/iq2_xs/iq2_s/iq3_xxs/iq3_s.
+    {
+        // layouts byte-identical to ggml-common.h (naturally aligned, no
+        // padding; pinned by the static asserts)
+        typedef struct { uint16_t d; uint16_t qs[32]; } P_iq2xxs;
+        typedef struct { uint16_t d; uint16_t qs[32]; uint8_t scales[8]; } P_iq2xs;
+        typedef struct { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t scales[8]; } P_iq2s;
+        typedef struct { uint16_t d; uint8_t qs[96]; } P_iq3xxs;
+        typedef struct { uint16_t d; uint8_t qs[64]; uint8_t qh[8]; uint8_t signs[32]; uint8_t scales[4]; } P_iq3s;
+        _Static_assert(sizeof(P_iq2xxs) == 66, "iq2_xxs block layout");
+        _Static_assert(sizeof(P_iq2xs)  == 74, "iq2_xs block layout");
+        _Static_assert(sizeof(P_iq2s)   == 82, "iq2_s block layout");
+        _Static_assert(sizeof(P_iq3xxs) == 98, "iq3_xxs block layout");
+        _Static_assert(sizeof(P_iq3s)   == 110, "iq3_s block layout");
+
+        P_iq2xxs b2xxs[2]; P_iq2xs b2xs[2]; P_iq2s b2s[2]; P_iq3xxs b3xxs[2]; P_iq3s b3s[2];
+        memset(b2xxs, 0, sizeof(b2xxs)); memset(b2xs, 0, sizeof(b2xs));
+        memset(b2s, 0, sizeof(b2s)); memset(b3xxs, 0, sizeof(b3xxs)); memset(b3s, 0, sizeof(b3s));
+        for (int j = 0; j < 2; j++) {
+            b2xxs[j].d = ggml_fp32_to_fp16(0.5f + 0.25f * j);
+            b2xs[j].d  = ggml_fp32_to_fp16(0.5f + 0.25f * j);
+            b2s[j].d   = ggml_fp32_to_fp16(0.5f + 0.25f * j);
+            b3xxs[j].d = ggml_fp32_to_fp16(0.5f + 0.25f * j);
+            b3s[j].d   = ggml_fp32_to_fp16(0.5f + 0.25f * j);
+            for (int i = 0; i < 32; i++) {
+                b2xxs[j].qs[i] = (uint16_t)((17 * i + 53 * j) * (i + 1) + j);
+                b2xs[j].qs[i]  = (uint16_t)((29 * i + 91 * j) * (i + 3) + 5 * j);
+            }
+            for (int i = 0; i < 64; i++) {
+                b2s[j].qs[i]   = (uint8_t)(i * 43 + 7 * j + i / 3);
+                b3s[j].qs[i]   = (uint8_t)(i * 59 + 13 * j + i / 5);
+            }
+            for (int i = 0; i < 96; i++) {
+                b3xxs[j].qs[i] = (uint8_t)(i * 31 + 11 * j + i / 7);
+            }
+            for (int i = 0; i < 8; i++) {
+                b2xs[j].scales[i] = (uint8_t)(i * 29 + 5 * j);
+                b2s[j].scales[i]  = (uint8_t)(i * 37 + 3 * j);
+                b2s[j].qh[i]      = (uint8_t)(i * 71 + 17 * j);
+                b3s[j].qh[i]      = (uint8_t)(i * 83 + 19 * j);
+            }
+            for (int i = 0; i < 32; i++) {
+                b3s[j].signs[i] = (uint8_t)(i * 61 + 23 * j);
+            }
+            for (int i = 0; i < 4; i++) {
+                b3s[j].scales[i] = (uint8_t)(i * 67 + 29 * j);
+            }
+        }
+
+        float deq[512];
+        dequantize_row_iq2_xxs(b2xxs, deq, 512);
+        write_file("iq2xxs_dq_quantized.bin", b2xxs, sizeof(b2xxs));
+        write_file("iq2xxs_dq_dequantized.bin", deq, sizeof(deq));
+        dequantize_row_iq2_xs(b2xs, deq, 512);
+        write_file("iq2xs_dq_quantized.bin", b2xs, sizeof(b2xs));
+        write_file("iq2xs_dq_dequantized.bin", deq, sizeof(deq));
+        dequantize_row_iq2_s(b2s, deq, 512);
+        write_file("iq2s_dq_quantized.bin", b2s, sizeof(b2s));
+        write_file("iq2s_dq_dequantized.bin", deq, sizeof(deq));
+        dequantize_row_iq3_xxs(b3xxs, deq, 512);
+        write_file("iq3xxs_dq_quantized.bin", b3xxs, sizeof(b3xxs));
+        write_file("iq3xxs_dq_dequantized.bin", deq, sizeof(deq));
+        dequantize_row_iq3_s(b3s, deq, 512);
+        write_file("iq3s_dq_quantized.bin", b3s, sizeof(b3s));
+        write_file("iq3s_dq_dequantized.bin", deq, sizeof(deq));
+        printf("  IQ grid-family dequant vectors (iq2xxs/iq2xs/iq2s/iq3xxs/iq3s) written\n");
+    }
+
+    // -- IQ-0: the C-TILED-OUTPUT probe -----------------------------------
+    // A REAL ggml graph mul_mat(f32[16,256] x IQ4_XS[64,256]), computed
+    // TWICE on identical inputs: GGML_CPU_TILED_MM=1 (the tiled path;
+    // rows 16 >= 8 engages it) and =0 (the stock per-row vec_dot). The
+    // pair dumps the TRUE measured band between the arms on real data and
+    // guards upstream behavior drift on every re-pin. The weight payload
+    // is the kernel-verify-maker-style deterministic pattern the Rust
+    // side reproduces byte-for-byte (the consumer pins the dump).
+    {
+        typedef struct { uint16_t d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; }
+            P_iq4xs;
+        _Static_assert(sizeof(P_iq4xs) == 136, "iq4_xs block layout");
+        const int K = 256, N = 64, M = 16;
+
+        P_iq4xs w[N];
+        float acts[M * K];
+        for (int row = 0; row < N; row++) {
+            uint8_t s = (uint8_t)(row * 7 + 13);
+            w[row].d = ggml_fp32_to_fp16(0.01f + 0.001f * (float)(s % 40));
+            w[row].scales_h = (uint16_t)((uint16_t)s * 3851u);
+            for (int i = 0; i < 4; i++) {
+                w[row].scales_l[i] = (uint8_t)((s * (uint8_t)(3 + 2 * i) + (uint8_t)i) & 0xffu);
+            }
+            for (int i = 0; i < 128; i++) {
+                w[row].qs[i] = (uint8_t)(s + 29 * i);
+            }
+        }
+        for (int row = 0; row < M; row++) {
+            gen_activations(acts + row * K, K, 4242 + row);
+        }
+
+        // ggml's own dequant of the FULL weight matrix (the C-side anchor
+        // for the Rust tile-unpack identity)
+        float * wdq = malloc((size_t)N * K * sizeof(float));
+        for (int row = 0; row < N; row++) {
+            dequantize_row_iq4_xs(&w[row], wdq + (size_t)row * K, K);
+        }
+
+        write_file("iq4xs_tiled_weights.bin", w, sizeof(w));
+        write_file("iq4xs_tiled_activations.bin", acts, sizeof(acts));
+        write_file("iq4xs_tiled_weights_dequant.bin", wdq, (size_t)N * K * sizeof(float));
+
+        // the tiled gate caches on first use per process -> the two arms
+        // must run in separate processes. fork BEFORE any graph compute;
+        // the child's cached gate is unfired, so setenv=0 takes effect.
+        // The switch is read via std::call_once, so a bare fork (no exec)
+        // suffices; the parent keeps env-free state until its own compute.
+        fflush(NULL);
+        pid_t pid = fork();
+        if (pid == 0) {
+            // child: the tiled-OFF arm
+            setenv("GGML_CPU_TILED_MM", "0", 1);
+            float * dst = probe_compute_mul_mat(w, acts, N, K, M);
+            if (!dst) _exit(2);
+            write_file("iq4xs_tiled_dst_off.bin", dst, (size_t)M * N * sizeof(float));
+            _exit(0);
+        }
+        int wst = 0;
+        if (waitpid(pid, &wst, 0) < 0 || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+            fprintf(stderr, "tiled-OFF child failed (wst=%d)\n", wst);
+            exit(1);
+        }
+        // parent: the tiled-ON arm (pinned explicitly -- never rely on the
+        // upstream default)
+        setenv("GGML_CPU_TILED_MM", "1", 1);
+        float * dst = probe_compute_mul_mat(w, acts, N, K, M);
+        if (!dst) {
+            fprintf(stderr, "tiled-ON compute failed\n");
+            exit(1);
+        }
+        write_file("iq4xs_tiled_dst_on.bin", dst, (size_t)M * N * sizeof(float));
+        free(dst);
+        free(wdq);
+        printf("  IQ4_XS tiled-output probe written (weights/activations/dequant + dst ON/OFF pair)\n");
     }
 
     printf("Done.\n");

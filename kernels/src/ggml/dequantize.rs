@@ -488,11 +488,18 @@ pub fn dequantize_row_iq2_xxs(blocks: &[BlockIQ2XXS], output: &mut [f32]) {
         for ib32 in 0..QK / 32 {
             let aux32_0 = q2[ib32 * 4] as u32 | ((q2[ib32 * 4 + 1] as u32) << 16);
             let aux32_1 = q2[ib32 * 4 + 2] as u32 | ((q2[ib32 * 4 + 3] as u32) << 16);
+            // 2026-12-10j fix: the grid-index bytes are the FOUR LE BYTES OF
+            // aux32_0 (the C `memcpy(aux32, q2 + 4*ib32, 8)` convention, same
+            // as ggml_vec_dot_iq2_xxs_q8_K_generic): the first two u16s. The
+            // old form took the low bytes of u16s 0 and 2 -- a silent
+            // mis-index (plausible-value corruption) that survived because no
+            // C dequant vector gated this format; the tiled-unpack identities
+            // caught it.
             let aux8 = [
                 (aux32_0 & 0xFF) as u8,
                 ((aux32_0 >> 8) & 0xFF) as u8,
-                (aux32_1 & 0xFF) as u8,
-                ((aux32_1 >> 8) & 0xFF) as u8,
+                ((aux32_0 >> 16) & 0xFF) as u8,
+                ((aux32_0 >> 24) & 0xFF) as u8,
             ];
             let db = d * (0.5 + (aux32_1 >> 28) as f32) * 0.25;
             for l in 0..4 {
@@ -693,7 +700,13 @@ pub fn dequantize_row_iq3_s(blocks: &[BlockIQ3S], output: &mut [f32]) {
                     } else {
                         1.0
                     };
-                    y[y_idx] = db2 * grid2[j] as f32 * sign2;
+                    // 2026-12-10j fix: ALL 32 elements of the first 32-group
+                    // share db1 (the C dequantize_row_iq3_s / the generic
+                    // vec_dot's `bsum += sumi * ls1`): the old form crossed in
+                    // db2 on the j+4 lanes of each pair -- a silent scale
+                    // mispair on 16 of every 64 elements, un-gated before the
+                    // IQ-0 C-vector consumers.
+                    y[y_idx] = db1 * grid2[j] as f32 * sign2;
                     y_idx += 1;
                 }
             }
@@ -712,7 +725,7 @@ pub fn dequantize_row_iq3_s(blocks: &[BlockIQ3S], output: &mut [f32]) {
                     } else {
                         1.0
                     };
-                    y[y_idx] = db1 * grid1[j] as f32 * sign1;
+                    y[y_idx] = db2 * grid1[j] as f32 * sign1;
                     y_idx += 1;
                 }
                 for j in 0..4 {

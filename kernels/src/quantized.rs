@@ -7963,12 +7963,42 @@ mod kani_proofs {
     /// claim, not an all-symbolic-inputs one). The block bytes stay FULLY
     /// symbolic (the layout arithmetic is the load-bearing content); the
     /// lifted 256-trip init loop needs unwind 262 -- the f80fda4 form.
+    ///
+    /// KANI FIFTH-ATTEMPT STAGING (2026-12-10j, IQ-0): the 12-10i run
+    /// TIMED OUT at the cap, dying in the PROPOSITIONAL REDUCTION of the
+    /// 1.94M-var instance (the preceding SAT solves were 0.15s-class) --
+    /// the recorded fix class is the harness SPLIT: two per-half forms,
+    /// each keeping the block bytes FULLY SYMBOLIC but carrying symbolic
+    /// f32 activations in only ONE 128-element half (the other half folds
+    /// out of the float domain as concrete zeros; the 256-trip loop and
+    /// both halves' layout arithmetic stay under proof). Per the round
+    /// contract: ONE attempt at the next fishtank window.
     #[kani::proof]
     #[kani::unwind(262)]
-    fn q6k_dot_block_no_panic() {
+    fn q6k_dot_block_no_panic_half0() {
         let block: [u8; Q6K_BLOCK_BYTES] = kani::any();
         let mut a: [f32; Q6K_BLOCK_SIZE] = [0.0; Q6K_BLOCK_SIZE];
-        for i in 0..Q6K_BLOCK_SIZE {
+        // symbolic f32s only in the FIRST half, every 4th (the f80fda4
+        // every-4th reduction, halved)
+        for i in 0..128usize {
+            if i % 4 == 0 {
+                let v: f32 = kani::any();
+                kani::assume(v.is_finite());
+                kani::assume(v.abs() <= 1.0);
+                a[i] = v;
+            }
+        }
+        kani::assume(f16_to_f32(u16::from_le_bytes([block[208], block[209]])).is_finite());
+        let _ = q6k_dot_block(&block, &a);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(262)]
+    fn q6k_dot_block_no_panic_half1() {
+        let block: [u8; Q6K_BLOCK_BYTES] = kani::any();
+        let mut a: [f32; Q6K_BLOCK_SIZE] = [0.0; Q6K_BLOCK_SIZE];
+        // symbolic f32s only in the SECOND half, every 4th
+        for i in 128..Q6K_BLOCK_SIZE {
             if i % 4 == 0 {
                 let v: f32 = kani::any();
                 kani::assume(v.is_finite());

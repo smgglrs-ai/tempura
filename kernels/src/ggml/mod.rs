@@ -17,6 +17,7 @@ pub mod quants_llama_neon;
 pub mod repack;
 pub mod repack_llama;
 pub mod repack_llama2;
+pub mod tiled;
 pub mod types;
 pub mod vec_dot;
 pub mod vec_dot_avx2;
