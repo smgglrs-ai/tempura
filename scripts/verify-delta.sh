@@ -101,14 +101,83 @@ declare -A BILL=()
 BILL_REASONS=""
 
 if [ -n "$EXPLICIT" ]; then
-  BILL[$EXPLICIT]="explicit"
+  BILL[$EXPLICIT]="[explicit]"
 else
   [ -z "$RANGE" ] && { echo "usage: verify-delta.sh <diff-range> | -n <harness>"; exit 1; }
 
-  # changed fns (definitions or call-site edits) + changed kani-bearing files
-  CHANGED_FNS=$(git diff "$RANGE" -U0 -- 'kernels/src' 'engine/src' \
-    | grep -E "^[+-]" | grep -vE "^[+-]{3}" \
-    | grep -oE "fn [a-z0-9_]+" | sed 's/fn //' | sort -u || true)
+  # -- changed source fns, by REGION: every fn owning a changed hunk line,
+  # new side mapped against the worktree, deleted side against the old
+  # blob (a body-only edit changes no `fn` signature line, so naive
+  # name extraction misses it -- the hunk-line map is the contract).
+  fn_starts_of() { # $1=file ("-" = stdin); prints "<lineno>\t<fn>"
+    grep -nE "^[[:space:]]*(pub(\(crate\))? )?(unsafe )?fn [a-z0-9_]+(<.*>)?\(" "$1" 2>/dev/null \
+      | sed -E 's/^([0-9]+):[[:space:]]*(pub(\(crate\))? )?(unsafe )?fn ([a-z0-9_]+).*/\1\t\5/' || true
+  }
+  owning_fns() { # stdin: changed line numbers, one per line; $1: fn map file
+    awk -F'\t' -v map="$1" '
+      NR==FNR { n++; starts[n]=$1; names[n]=$2; next }
+      { l=$1+0; owner=""; lo=1; hi=n
+        while (lo<=hi) { mid=int((lo+hi)/2); if (starts[mid]<=l) { owner=names[mid]; lo=mid+1 } else { hi=mid-1 } }
+        if (owner!="") print owner }' "$1" -
+  }
+  # hunk_lines old|new  (stdin: `git diff -- <file>` for ONE file)
+  # Prints changed-line NUMBERS (to be mapped to owning fns) plus "FILE"
+  # markers for changed STRUCTURAL lines (mod/use/impl/struct/const/static/
+  # macros) that belong to no single fn. Comment and attribute lines are
+  # DROPPED: they cannot change what a harness verifies, and dropping them
+  # is what keeps comment-only edits from pulling anything.
+  hunk_lines() {
+    awk -v side="$1" '
+      function consider(ln, text,   body) {
+        body = substr(text, 2)
+        if (body ~ /^[[:space:]]*(\/\/|\/\*|\*(\/|[[:space:]]|$))/) return
+        if (body ~ /^[[:space:]]*#\[/) return
+        if (body ~ /^[[:space:]]*(pub )?(mod|use|impl|struct|enum|trait|type|union)[ (:<]/) { print "FILE"; return }
+        if (body ~ /^[[:space:]]*(pub )?const[ (]/) { print "FILE"; return }
+        if (body ~ /^[[:space:]]*(pub(\([^)]*\))? )?static[ (]/) { print "FILE"; return }
+        if (body ~ /^[[:space:]]*[a-z_]+![:{ ]/) { print "FILE"; return }
+        print ln
+      }
+      /^@@/ {
+        so=$2; sn=$3; sub(/^[-+]/, "", so); sub(/^[-+]/, "", sn)
+        split(so, ao, ","); split(sn, an, ",")
+        lno=ao[1]+0; lnn=an[1]+0
+        inhunk=1; next
+      }
+      inhunk && /^(---|\+\+\+)/ { inhunk=0; next }
+      inhunk {
+        c = substr($0, 1, 1)
+        if (c == "\\") next
+        if (c == " " || c == "") { lno++; lnn++; next }
+        if (c == "+") { if (side=="new") consider(lnn, $0); lnn++; next }
+        if (c == "-") { if (side=="old") consider(lno, $0); lno++; next }
+      }
+    ' 2>/dev/null
+  }
+
+  CHANGED_FNS=""
+  FILE_FALLBACK=""
+  while read -r fl; do
+    [ -f "$fl" ] || continue
+    diff_out=$(git diff "$RANGE" -- "$fl")
+    [ -n "$diff_out" ] || continue
+    cur_map=$(mktemp); old_map=$(mktemp)
+    fn_starts_of "$fl" > "$cur_map"
+    fn_starts_of - <<< "$(git show "$RANGE:$fl" 2>/dev/null)" > "$old_map"
+    new_lines=$(hunk_lines new <<< "$diff_out" || true)
+    old_lines=$(hunk_lines old <<< "$diff_out" || true)
+    if grep -qx 'FILE' <<< "$new_lines" || grep -qx 'FILE' <<< "$old_lines"; then
+      FILE_FALLBACK="$FILE_FALLBACK $fl"
+    fi
+    clean_new=$(grep -vx 'FILE' <<< "$new_lines" || true)
+    clean_old=$(grep -vx 'FILE' <<< "$old_lines" || true)
+    fns=$( { owning_fns "$cur_map" <<< "$clean_new"
+             owning_fns "$old_map" <<< "$clean_old"; } | sort -u)
+    for f in $fns; do CHANGED_FNS="$CHANGED_FNS $f"; done
+    rm -f "$cur_map" "$old_map"
+  done < <(git diff "$RANGE" --name-only -- 'kernels/src' 'engine/src' | sort -u)
+  CHANGED_FNS=$(echo "$CHANGED_FNS" | tr ' ' '\n' | sort -u)
+
   CHANGED_KANI_FILES=$(git diff "$RANGE" --name-only -- 'kernels/src' 'engine/src' \
     | while read -r fl; do
         [ -f "$fl" ] || continue
@@ -131,26 +200,37 @@ else
     exit 1
   }
 
-  # (1a) changed harness bodies pull themselves
+  # (1a)+(1b)+(3): changed harness bodies pull themselves; a changed source
+  # fn pulls every manifest harness naming it; uncovered changed fns fall
+  # back to the conservative same-file pull.
   for f in $CHANGED_FNS; do
+    [ -n "$f" ] || continue
     if [ -n "${MROW[$f]:-}" ]; then
-      BILL[$f]="own body changed"
+      BILL[$f]="${BILL[$f]:-} [own body changed]"
     elif [ -n "${COVERMAP[$f]:-}" ]; then
-      # (1b) a changed source fn pulls every harness whose manifest names it
       for h in ${COVERMAP[$f]}; do
-        BILL[$h]="${BILL[$h]:-} (changed fn: $f)"
+        BILL[$h]="${BILL[$h]:-} [changed fn: $f]"
       done
     else
-      # (3) fallback: a changed fn with no manifest coverage in a
-      # kani-bearing file pulls that file's harnesses (conservative)
       for fl in $CHANGED_KANI_FILES; do
         if grep -qE "fn ${f}\b" "$fl" 2>/dev/null; then
           while read -r h; do
-            [ -n "$h" ] && BILL[$h]="${BILL[$h]:-} (same-file fallback: $f in $fl)"
+            [ -n "$h" ] && BILL[$h]="${BILL[$h]:-} [same-file fallback: $f in $(basename "$fl")]"
           done < <(kani_harnesses_in "$fl")
         fi
       done
     fi
+  done
+  # (3b) file-level regions (mod/struct/const/macro edits) pull the whole
+  # changed kani-bearing file's harnesses -- conservative by construction.
+  for fl in $FILE_FALLBACK; do
+    case " $CHANGED_KANI_FILES " in
+      *" $fl "*) ;;
+      *) continue ;;
+    esac
+    while read -r h; do
+      [ -n "$h" ] && BILL[$h]="${BILL[$h]:-} [file-level region changed: $(basename "$fl")]"
+    done < <(kani_harnesses_in "$fl")
   done
 fi
 
