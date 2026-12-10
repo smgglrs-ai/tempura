@@ -56,8 +56,19 @@ else
 fi
 
 step "6: Kani (the a2a plan-math harnesses, under the cap)"
-systemd-run --user -p MemoryMax=32G -p MemorySwapMax=0 --wait \
-    bash -c "cargo kani --package tp-ring -Z unstable-options --ignore-global-asm" 2>&1 | tail -6
-check $? "kani tp-ring (the 4 a2a harnesses)"
+# --lib: the tp-ring BINS require transport features the kani build does
+# not enable; the harnesses live in the lib. Per-harness: one CBMC process
+# at a time, bounded, output captured once.
+kani_fail=0
+for h in kani_expert_block_partition kani_own_roundtrip kani_frame_roundtrip_bounded kani_dispatch_targets_bounds_fixed; do
+    kout=$(systemd-run --user -p MemoryMax=32G -p MemorySwapMax=0 --wait \
+        bash -c "cd '$PWD' && ulimit -v 33400000 && timeout 3000 cargo kani --package tp-ring --lib -Z unstable-options --ignore-global-asm --harness alltoall::kani_proofs::$h" 2>&1)
+    if echo "$kout" | grep -q "successfully verified 1 harness"; then
+        echo "OK: kani $h"
+    else
+        echo "KANI FAIL: $h"; echo "$kout" | tail -5; kani_fail=1
+    fi
+done
+if [ "$kani_fail" = 0 ]; then echo "OK: kani a2a harnesses (4/4)"; else echo "BATTERY FAIL: kani"; fail=1; fi
 
 if [ "$fail" = 0 ]; then echo "EP29-BATTERY PASS"; else echo "EP29-BATTERY FAIL"; exit 1; fi
