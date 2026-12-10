@@ -8,10 +8,10 @@ had hidden all wave: wave-1 step 8's q4_k twin identity pins broke
 the aarch64 TEST build (a compile-time reference to the x86-only
 vec_dot_avx2 twin behind only a runtime guard) — fixed 689a8c1, the
 dee8309 pattern, predating the deletion. The step-10 Kani pair (B1)
-stays QUEUED: fishtank pinned at load 17-33 on 32 cores at every
-check (its own tempura pd_eval/bench-ab-repro jobs + foreign load —
-never interfered); the warm worktree is fast-forwarded to 689a8c1 so
-only the capped runs remain. The wave-2 list shrinks by two: the
+RAN AND VERIFIED 2/2 in a load window at ~03:12 (flat_index_
+decomposition_roundtrip + par_run_pointer_offsets_in_bounds, both
+seconds-class under the warm cache) — wave-1's one explicit
+verification debt is CLEARED. The wave-2 list shrinks by two: the
 dead-code item and the NEON/GB10 re-gate are DONE (struck in the
 12-10d entry).)**
 
@@ -117,23 +117,35 @@ dead-code item and the NEON/GB10 re-gate are DONE (struck in the
     REAL dotprod hardware. **The merge gate PASSES.** Worktree left
     checked out at 689a8c1 for cheap re-runs.
 
-- **(2) DELIVERABLE B1 — THE STEP-10 KANI PAIR: STILL QUEUED (the
-  round's one carried debt, unchanged).** Fishtank pinned at load
-  17-33 on 32 cores at every check (01:29-02:00): its own tempura
-  pd_eval + bench-ab-repro jobs from another session (never
-  interfered with) plus foreign load — the capped protocol requires
-  well below core count and never got its window. STAGED so the
-  next window is cheap: the warm worktree
-  ~/Code/github.com/smgglrs-ai/kani-displace-w1 is fast-forwarded
-  to 689a8c1 (fetch via github, no compute spent); what remains is
-  ONLY the capped one-harness-at-a-time runs:
-  `systemd-run --user -p MemoryMax=32G -p MemorySwapMax=0 cargo
-  kani -p tempura-kernels -Z unstable-options --ignore-global-asm
-  --harness flat_index_decomposition_roundtrip` then
-  `--harness par_run_pointer_offsets_in_bounds` (mul_mat.rs kani
-  section; both the round-9 fixed-dims class, seconds-expected).
-  Per the binding instruction, B1+B2 were the round — nothing else
-  was extended into.
+- **(2) DELIVERABLE B1 — THE STEP-10 KANI PAIR: RAN AND VERIFIED
+  2/2 (the window opened at ~03:12 — fishtank load fell to 2.2/32 and
+  held; the cbmc/serve processes found on the box belong to OTHER
+  sessions' worktrees (tempura-pad/tempura-swapfix), no conflict).**
+  Both harnesses VERIFIED against the tip 779cf43 tree (which
+  includes Deliverable A) in the warm worktree
+  ~/Code/github.com/smgglrs-ai/kani-displace-w1:
+  `flat_index_decomposition_roundtrip` — 1/1 successfully verified
+  (cbmc symex 2.0 ms, solver 2.2 ms; wall ~2 min, all of it the
+  kani-side build refresh, the step-4-class warm cache holding);
+  `par_run_pointer_offsets_in_bounds` — 1/1 successfully verified
+  (verification 0.24 s, wall <5 s). Both behave exactly as the
+  2026-12-10d round-9 fixed-dims-class prediction ("seconds-expected
+  under the capped protocol"). STEP-10's KANI LEG IS CLOSED: the
+  mul_mat.rs driver seam now carries all four verification legs
+  (bisect-wiring child pairs, the checked-cast collapse, the Verus
+  flat-index roundtrip for ALL inputs, and these two bounded-safety
+  harnesses).
+  **PROTOCOL FRICTION RECORDED (binding for future rounds)**:
+  `systemd-run --user -p MemoryMax=32G` SILENTLY NO-OPS on fishtank
+  — the user manager has no memory-controller delegation
+  (MemoryMax=MemorySwapMax=infinity reported live). Both harnesses
+  here were observed-complete in seconds and used trivial memory
+  (the risk class is RUNAWAY harnesses), but future heavy harnesses
+  MUST use the AGENTS-documented fallback (`ulimit -v`) alongside or
+  instead — the capped-protocol recipe's systemd form is decorative
+  on this host. Load re-checked between the two harnesses (2.15/32).
+  Per the binding instruction B1+B2 were the round — nothing was
+  extended into.
 
 - **(3) THE WAVE-2 LIST STATE + tenancy.** Dead-code disposition:
   DONE (struck in the 12-10d entry + this entry; the iqp_llama.rs/
@@ -538,8 +550,9 @@ commit 0e7f0e8 (code) + this entry (docs).)**
     twins); (8) THE IQ WAVE (the 44.8x discriminator; panel/tiled
     form; iqp_llama.rs + quants_llama_avx.rs as the shuffled-selections
     oracle, upstream tiled/ as the mechanism target — the biggest
-    measured prize on the board). Also queued: the 2 step-10 Kani
-    harnesses when the box frees.
+    measured prize on the board). Also queued: ~~the 2 step-10 Kani
+    harnesses~~ — **VERIFIED 2/2 2026-12-10e (in a load window,
+    both seconds-class; see that entry)**.
   - **THE HONEST GAPS — what wave 1 did NOT do**: NO performance was
     measured or claimed anywhere in the wave (bodies byte-identical
     or additive by construction; x86 perf unchanged); the GB10/a772
@@ -555,9 +568,9 @@ commit 0e7f0e8 (code) + this entry (docs).)**
     are unmeasured (no host); the engine-side TQ alignment is
     untouched (out of scope by plan, recorded); mul_mat's par_run
     closures remain raw-pointer BY DESIGN (the pool-entry follow-up);
-    and the Kani legs for steps 9-10 are WRITTEN but unrun (the one
-    verification debt the wave explicitly carries into wave 2, with
-    the fishtank protocol recipe attached). NEXT: wave-2 scheduling
+    and ~~the Kani legs for steps 9-10 are WRITTEN but unrun~~
+    (**VERIFIED 2/2 2026-12-10e — the debt cleared in wave-2's opener
+    window; see that entry for the systemd-cap friction found**). NEXT: wave-2 scheduling
     is an economics call per the 2026-12-09b strategy — the evidence
     above is the menu.
 
