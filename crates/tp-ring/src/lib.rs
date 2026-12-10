@@ -109,3 +109,5 @@ pub mod nixl;
 
 #[cfg(feature = "uverbs")]
 pub mod uverbs;
+#[cfg(feature = "uverbs")]
+pub mod uvwire;

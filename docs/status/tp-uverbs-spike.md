@@ -115,7 +115,7 @@ R2. **Racy withheld-completions tail at ≥512KiB messages / deep windows**:
 | raw single-put ceiling (putbw class) | 11.6–11.7 GB/s | 12.09 GB/s | 9.4–12.0 GB/s (best 11.95; 256KiB imm, depth 256) |
 | small-write completion latency | ~65 µs (nixl chain class) | n/a | **3.5 µs p50 poll** (64B; 4KiB 5.0 µs), 13.2 µs comp-event |
 | syscalls per post/poll | backend progress machinery (UCX workers) | provider | **zero** |
-| ring collective GB/s (standard shapes) | cross-node decode collective 47 µs; large shapes ~1.2 GB/s (round-24 measured; the dependency-gated lockstep + nixl per-post flush tax) | n/a | **not yet measured** — blocked on (c); the 3.5 µs post→CQE and 11 GB/s stream bound it above the UCX path |
+| ring collective GB/s (standard shapes) | cross-node decode collective 47 µs; large shapes ~1.2 GB/s (round-24 measured; the dependency-gated lockstep + nixl per-post flush tax) | n/a | **CLOSED 2026-12-10 by the UvWire round (docs/status/current.md)**: cross-node N=2 collectives — decode shapes (1-64 KiB) 7.5-21 µs vs nixl's 37-58 (2.7-5.2x); 256 KiB collective 43.7 µs = 6.0 GB/s app vs nixl 0.77-1.07 (6x); 4 MiB 956-1552 µs vs nixl 3213 (2.1-3.4x). Bit-exact gates + cross-wire byte-identical checksums; the flip evidence is complete |
 
 ## Honest cost accounting
 
