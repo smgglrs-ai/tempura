@@ -234,8 +234,11 @@ fn main() {
             let contrib = |t: usize, e: usize| -> Vec<f32> {
                 (0..h)
                     .map(|j| {
-                        let base = tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j);
+                        // NOTE: contributions may hash the row (t) AND the
+                        // expert — any deterministic function works; the
+                        // ORDER is what is gated.
                         let salt = tp_ring::schedule::prng_f32(e as u64 * 77 + 3, t as u32, j);
+                        let base = tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j);
                         base * 0.001 + salt - 0.5
                     })
                     .collect()
@@ -256,8 +259,12 @@ fn main() {
             // distributed run (repeated: the decode cadence)
             for it in 0..iters {
                 let m_i = if iters == 1 { m } else { 1usize };
+                let tok0 = it % 11; // vary the home/expert spread per iter
                 let selected: Vec<Vec<usize>> = (0..m_i)
-                    .map(|t| (0..k).map(|i| (t * 7 + i * 5) % n_experts).collect())
+                    .map(|t| {
+                        let t = t + tok0;
+                        (0..k).map(|i| (t * 7 + i * 5) % n_experts).collect()
+                    })
                     .collect();
             let mut rows = vec![0f32; m_i * h];
             ep.dispatch(&input[..m_i * h], m_i, n_experts, &selected, &mut rows)
@@ -265,7 +272,13 @@ fn main() {
             // dispatch integrity: received rows are the home's bytes
             for t in 0..m_i {
                 let expect: Vec<f32> = (0..h)
-                    .map(|j| tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j))
+                    .map(|j| {
+                        tp_ring::schedule::prng_f32(
+                            0xC0FFEE + a.world as u64,
+                            (t + tok0) as u32,
+                            j,
+                        )
+                    })
                     .collect();
                 assert_eq!(
                     &rows[t * h..(t + 1) * h],
@@ -280,7 +293,7 @@ fn main() {
                     for e in lo..hi {
                         for t in 0..m_i {
                             if selected[t].contains(&e) {
-                                mine.push((t, contrib(t, e)));
+                                mine.push((t, contrib(t + tok0, e)));
                             }
                         }
                     }
@@ -296,7 +309,7 @@ fn main() {
                         for e in lo..hi {
                             for t in 0..m_i {
                                 if selected[t].contains(&e) {
-                                    contributions[r].push((t, contrib(t, e)));
+                                    contributions[r].push((t, contrib(t + tok0, e)));
                                 }
                             }
                         }
