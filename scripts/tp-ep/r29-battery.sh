@@ -60,7 +60,7 @@ step "6: Kani (the a2a plan-math harnesses, under the cap)"
 # not enable; the harnesses live in the lib. Per-harness: one CBMC process
 # at a time, bounded, output captured once.
 kani_fail=0
-for h in kani_expert_block_partition kani_frame_roundtrip_bounded; do
+for h in kani_expert_block_partition kani_own_roundtrip kani_frame_roundtrip_bounded kani_dispatch_targets_bounds_fixed; do
     kout=$(systemd-run --user -p MemoryMax=32G -p MemorySwapMax=0 --wait \
         bash -c "cd '$PWD' && ulimit -v 33400000 && timeout 3000 cargo kani --package tp-ring --lib -Z unstable-options --ignore-global-asm --harness alltoall::kani_proofs::$h" 2>&1)
     if echo "$kout" | grep -q "successfully verified 1 harness"; then
