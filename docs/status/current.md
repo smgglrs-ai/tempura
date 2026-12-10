@@ -172,9 +172,25 @@ b434194 (the attribution probe), + this entry (docs).)**
   1129 + 16); Verus **1586/0** (1485 + 101); kernels warnings **34 ==
   baseline**. Re-verified after the TileAcc<W> churn. FISHTANK: the
   two driver Kani harnesses green + the recorded boundary; the rung
-  arms (1). THE PPL GATE (tempura/cpu vs llama/cpu on the 27B,
-  PPL_GATE_PAIRS='tempura/cpu:llama/cpu:1.10' serial,
-  scripts/ppl-gate.sh): **IN FLIGHT at publish** (started 18:47, chunk 16/32 at 19:51 under a sustained tenant ramp at load 33-35 -- the ratio is deterministic (load affects wall time only); the artifacts live in ppl-gate-runs/20261210-184647 and the join lands autonomously; the ratio + verdict amend in the appendix line at the top of the next entry, or below when this entry is touched again)
+  arms (1). THE PPL LEG (the SCOPE-OVERRIDE CONTRACT, owner directive
+  landed this round: ROUNDS PAY FOR WHAT THEY CHANGED; MERGES PAY FOR
+  EVERYTHING ONCE -- no full-model gates at round time anymore): the
+  **2-CHUNK SMOKE GATE, formal PASS** -- tempura/cpu ppl 6.1604 /
+  llama/cpu ppl 6.1202, **ratio 1.0066** (ppl-gate-join band
+  0.9091..1.10 for the CPU pairing), 0 NaN, bisect-env clean
+  (deterministic values; the runner rode the rung's quiet-window tail
+  -- tempura 413.1s under a settling load, llama 4.6s; artifacts
+  ppl-gate-runs/iq1-smoke/). The ~1.00x-with-fold-class outcome is
+  exactly the prediction (the integer semantics are shared; only the
+  f32 fold shapes moved). The FULL 32-chunk
+  tempura/cpu-vs-llama/cpu gate is **DEFERRED TO THE MERGE BATTERY**
+  per the new contract -- the round's correctness evidence stands on
+  the compare_gemm arms + the C-probe BIT-EXACTNESS + the identity
+  fencing; the aborted full gate's 32-chunk llama/cpu record (ppl
+  5.6094, complete, 0 NaN) stays as merge-battery reference data (the
+  tempura 32-chunk arm was killed mid-run at chunk 22 by the
+  override). MERGE BATTERY DEBT recorded: the full ppl gate + the
+  FULL Kani suite (the new contract's once-per-merge payment).
 - **(6) RECORDED DEVIATIONS (from the design/constitution):** (a)
   scalar corr = direct debiased dot (not raw-128*bsum; equal
   integers, one less input); (b) src0 ragged tail ZEROED (upstream
