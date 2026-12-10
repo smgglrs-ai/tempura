@@ -2786,10 +2786,35 @@ mod tests {
             let vnni = unsafe { vec_dot_q4_k_q8_k_vnni(768, &x, &y) };
             assert_eq!(vnni, 0.0, "vnni shares the lane grouping");
             assert_eq!(vnni.to_bits(), 0.0f32.to_bits());
-            // The dispatch (the kernel_table TY_Q4K slot's arm on
-            // avx-vnni hosts, runtime-probed) routes the same class.
+            // The dispatch (the kernel_table TY_Q4K slot's arm,
+            // runtime-probed on non-avx512 builds) routes the same
+            // class -- EXCEPT on avx512 build hosts, where the
+            // compile-time cfg routes the avx512 SINGLE and CE-1's
+            // parity class applies (avx512 1.0 == scalar, NOT the
+            // vnni 0.0 -- found by the first kernels --lib execution
+            // on avx512 silicon, 2026-12-10i; the dispatch-4x4/pair
+            // forms keep the vnni class there).
             let d = vec_dot_q4_k_q8_k_dispatch(768, &x, &y);
-            assert_eq!(d.to_bits(), vnni.to_bits());
+            #[cfg(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            ))]
+            {
+                let a512 = unsafe { vec_dot_q4_k_q8_k_avx512(768, &x, &y) };
+                assert_eq!(d.to_bits(), a512.to_bits());
+                assert_eq!(a512, 1.0, "the avx512 parity class keeps b out of acc0");
+            }
+            #[cfg(not(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            )))]
+            {
+                assert_eq!(d.to_bits(), vnni.to_bits());
+            }
             // Pair + 4x2 are bit-identical per output to the single.
             let (p0, p1) = unsafe { vec_dot_q4_k_q8_k_vnni_pair(768, &x, &x, &y) };
             assert_eq!(p0.to_bits(), vnni.to_bits());
