@@ -1382,9 +1382,10 @@ mod kani_proofs {
         assert_eq!(t1.d[0][r], 0.0f32);
     }
 
-    /// The window wrapper's index map: stride addressing never leaves the
-    /// rows slice for any (n_rows, row_stride) satisfying the checked-span
-    /// contract, on a window whose middle block is fully symbolic.
+    /// The window wrapper's index map on the concrete worst-case shape
+    /// (3 rows x stride 2, middle block fully symbolic): the addressing
+    /// runs the code path; the forall-(n_rows, stride) span safety is the
+    /// Verus lemma.
     #[kani::proof]
     #[kani::unwind(140)]
     fn iq4xs_window_stride_index_safety() {
