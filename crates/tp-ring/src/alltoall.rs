@@ -1034,7 +1034,11 @@ mod kani_proofs {
     /// and once Stale it stays Stale as the expected meta only grows).
     #[kani::proof]
     fn kani_arrival_classify() {
-        let expected: u64 = kani::any();
+        // the operating range note: the round counter is a runtime u64;
+        // the +delta monotonicity checks below constrain expected away
+        // from the additive wrap edge (the wire's 2^23 tag budget bounds
+        // real rounds far below it anyway).
+        let expected: u64 = kani::any_where(|e| *e <= u64::MAX - 16);
         let found: u64 = kani::any();
         match classify_arrival(expected, found) {
             Arrival::Match => assert_eq!(expected, found),
