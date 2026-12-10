@@ -122,7 +122,7 @@ VARIABLES
     kv_slots_used, \* Integer count of allocated KV slots (= |running|)
     owner          \* 2026-12-10 extension: owner[p] for p in
                    \* 0..PAGE_COUNT-1 is the running request id holding
-                   \* page p, or -1 when the page is free.  Every
+                   \* page p, or the sentinel FREE_PAGE when it is free.  Every
                    \* running sequence holds exactly one CONTIGUOUS
                    \* run of PAGE_RUN pages (PagesWellFormed).
 
@@ -149,8 +149,12 @@ InSystem(r) ==
 -----------------------------------------------------------------------------
 \* Page geometry (2026-12-10 extension): the owner function carves the
 \* PAGE_COUNT universe into one contiguous run per running sequence.
+\* Unowned pages carry the sentinel FREE_PAGE (a string -- TLC's TLA+
+\* frontend cannot parse negative integer literals in all positions).
 
-FreePage(p) == owner[p] = -1
+FREE_PAGE == "FREE"
+
+FreePage(p) == owner[p] = FREE_PAGE
 
 \* [p, p+n) lies inside the universe and every page is free
 IsFreeRun(p, n) ==
@@ -173,7 +177,7 @@ LargestFreeRun ==
 \* Pages owned by r
 Owns(r) == {p \in 0..(PAGE_COUNT-1) : owner[p] = r}
 
-AllocatedPages == Cardinality({p \in 0..(PAGE_COUNT-1) : owner[p] # -1})
+AllocatedPages == Cardinality({p \in 0..(PAGE_COUNT-1) : owner[p] # FREE_PAGE})
 
 \* The unique base page of r's run (PagesWellFormed guarantees it)
 RunStart(r) ==
@@ -187,14 +191,14 @@ GiveRun(r, p) ==
 
 \* owner' when r's pages are all returned to the free universe
 TakeRun(r) ==
-    [q \in 0..(PAGE_COUNT-1) |-> IF owner[q] = r THEN -1 ELSE owner[q]]
+    [q \in 0..(PAGE_COUNT-1) |-> IF owner[q] = r THEN FREE_PAGE ELSE owner[q]]
 
 \* owner' when r relocates from base b to base p (compaction: the
 \* target pages were free, the source pages become free -- exactly
 \* PAGE_RUN pages move, none are created or destroyed)
 MoveRun(r, b, p) ==
     [q \in 0..(PAGE_COUNT-1) |->
-        IF q \in {b + i : i \in 0..(PAGE_RUN-1)} THEN -1
+        IF q \in {b + i : i \in 0..(PAGE_RUN-1)} THEN FREE_PAGE
         ELSE IF q \in {p + i : i \in 0..(PAGE_RUN-1)} THEN r
         ELSE owner[q]]
 
@@ -207,7 +211,7 @@ TypeOK ==
     /\ completed  \subseteq REQ_IDS
     /\ failed     \subseteq REQ_IDS
     /\ kv_slots_used \in 0..KV_SLOTS_MAX
-    /\ owner      \in [0..(PAGE_COUNT-1) -> REQ_IDS \cup {-1}]
+    /\ owner      \in [0..(PAGE_COUNT-1) -> REQ_IDS \cup {FREE_PAGE}]
 
 -----------------------------------------------------------------------------
 \* Safety invariants
@@ -262,7 +266,7 @@ PagesWellFormed ==
     /\ AllocatedPages = Cardinality(running) * PAGE_RUN
     /\ \A r \in running :
            Owns(r) = {RunStart(r) + i : i \in 0..(PAGE_RUN-1)}
-    /\ \A p \in 0..(PAGE_COUNT-1) : owner[p] # -1 => owner[p] \in running
+    /\ \A p \in 0..(PAGE_COUNT-1) : owner[p] # FREE_PAGE => owner[p] \in running
 
 \* Conjunction of all safety properties (checked by TLC as INVARIANT)
 Safety ==
@@ -288,7 +292,7 @@ Init ==
     /\ completed     = {}
     /\ failed        = {}
     /\ kv_slots_used = 0
-    /\ owner         = [p \in 0..(PAGE_COUNT-1) |-> -1]
+    /\ owner         = [p \in 0..(PAGE_COUNT-1) |-> FREE_PAGE]
 
 -----------------------------------------------------------------------------
 \* Actions
