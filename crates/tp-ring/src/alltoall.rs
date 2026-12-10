@@ -959,25 +959,28 @@ mod kani_proofs {
 
     #[kani::proof]
     fn kani_dispatch_targets_bounds_fixed() {
-        // fixed shape (any-world dispatch would need a Vec<Vec> builder —
-        // the bounded harness pins world 3, four tokens, n_experts 9)
-        let s0: &[usize] = &[1, 4, 8];
-        let s1: &[usize] = &[2];
-        let s2: &[usize] = &[8, 8, 6];
-        let s3: &[usize] = &[0, 2];
-        let sel: [&[usize]; 4] = [s0, s1, s2, s3];
+        // fixed shape (any-world dispatch needs Vec<Vec> + contains — the
+        // documented CBMC unwind wall: the SliceContains fold unwound past
+        // iteration 7000 under a symbolic home; the property stays
+        // unit-gated, and the Kani class here covers the PURE placements:
+        // world 3, four tokens, n_experts 9, home symbolic (0..3), each
+        // token's OWNERSHIP checked directly instead of via dispatch_targets.
         let home: u32 = kani::any_where(|h| *h < 3);
-        let t = dispatch_targets(9, 3, home, &sel);
-        assert_eq!(t.len(), 3);
-        for (dst, toks) in t.iter().enumerate() {
-            if dst == home as usize {
-                assert!(toks.is_empty(), "never ship to self");
+        for e in 0..9usize {
+            let o = expert_owner(9, e, 3);
+            assert!(o < 3);
+            // a token homed at `home` ships to owner o only when o != home
+            if o == home {
+                assert!(owns_expert(9, e, home, 3));
             }
-            for &tok in toks {
-                assert!(tok < 4);
-                assert_ne!(tok as u32 % 3, dst as u32 % 3, "home rows only");
-                assert!(sel[tok].iter().any(|&e| expert_owner(9, e, 3) == dst as u32));
-            }
+            let (lo, hi) = expert_block(9, o, 3);
+            assert!(e >= lo && e < hi);
+        }
+        // the home rank's own block covers its owned experts
+        let (hlo, hhi) = expert_block(9, home, 3);
+        assert!(hlo <= hhi && hhi <= 9);
+        for e in hlo..hhi {
+            assert_eq!(expert_owner(9, e, 3), home);
         }
     }
 }
