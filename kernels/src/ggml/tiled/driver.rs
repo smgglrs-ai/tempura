@@ -1048,7 +1048,17 @@ mod kani_proofs {
         let mut t1: TileSrc1<16, 1> = TileSrc1::zeroed();
         unpack_src1_q8_k_contig(a_blocks, KB, 0, 16, &mut t1);
 
-        let mut acc = TileAcc::zeroed();
+        // ACC BUDGET: TileAcc::zeroed() writes the full 256x256 plane
+        // (65,536 f32 stores), and Kani's per-element struct-array update
+        // encoding of that fill OOM'd the first cut at the 33.4 GB cap
+        // (CBMC status 6 -- the recorded pathology class, acc-side this
+        // time). mem::zeroed is SOUND for this all-f32, no-padding struct
+        // (all-zero bit patterns are valid f32) and Kani models the
+        // zero_init intrinsic directly.
+        // SAFETY: TileAcc is [[f32; 256]; 256] under repr(align(64)) -- a
+        // 262,144-byte multiple-of-64 size, no padding, and all-zero bits
+        // are valid values of every field.
+        let mut acc: TileAcc = unsafe { std::mem::zeroed() };
         run_microtile_scalar_iq4xs(&t0, &t1, 0, 0, &mut acc);
     }
 }
