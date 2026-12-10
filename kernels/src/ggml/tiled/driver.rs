@@ -989,17 +989,25 @@ mod kani_proofs {
     /// integer).
     #[kani::proof]
     fn driver_dst_write_range_safety() {
-        // (a) small-cap symbolic shapes: the full law under capacity 128
+        // (a) small-cap symbolic shapes: the full law under capacity 128.
+        // Atomic range assumes FIRST: a relational assume like
+        // `row0 + m_win <= m` itself computes the sum, which panics on
+        // unconstrained atoms before the relation can exclude them (the
+        // first-run "attempt to add with overflow" at these very lines,
+        // found by the reprobe).
         let m: usize = kani::any();
         let n: usize = kani::any();
         let row0: usize = kani::any();
         let m_win: usize = kani::any();
         let col0: usize = kani::any();
         let n_win: usize = kani::any();
+        kani::assume(row0 <= 128);
+        kani::assume(col0 <= 128);
+        kani::assume(m_win <= 128);
+        kani::assume(n_win <= 128);
         kani::assume(1 <= m && m <= 128);
         kani::assume(1 <= n && n <= 128);
-        kani::assume(1 <= m_win && m_win <= TILE_ROWS);
-        kani::assume(1 <= n_win && n_win <= 128);
+        kani::assume(m_win >= 1 && n_win >= 1);
         kani::assume(row0 + m_win <= m);
         kani::assume(col0 + n_win <= n);
         let dst_first = row0 * n + col0;
@@ -1010,13 +1018,15 @@ mod kani_proofs {
         // (b) the production n=4096 scale: constant n, symbolic window
         const N2: usize = 4096;
         let m2: usize = kani::any();
-        kani::assume(8 <= m2 && m2 <= 2048);
         let row0b: usize = kani::any();
         let m_winb: usize = kani::any();
+        kani::assume(row0b <= 2048);
+        kani::assume(8 <= m2 && m2 <= 2048);
         kani::assume(m_winb >= 1 && m_winb <= TILE_ROWS);
         kani::assume(row0b + m_winb <= m2);
         let col0b: usize = kani::any();
         let n_winb: usize = kani::any();
+        kani::assume(col0b <= N2);
         kani::assume(n_winb >= 1 && n_winb <= 256);
         kani::assume(col0b + n_winb <= N2);
         let dst_first_b = row0b * N2 + col0b;
