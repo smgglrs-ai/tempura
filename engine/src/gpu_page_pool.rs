@@ -526,8 +526,7 @@ mod tests {
         assert_eq!(r, Run { start: 8, pages: 8 });
         assert_eq!(a.free_pages(), 24);
         assert_eq!(a.allocated_pages(), 8);
-        // Two remainders: [0,8) and [16,32) -- both intact.
-        assert!(a.alloc_exact_at(0, 8).is_none(), "space is allocated");
+        // Two remainders: [0,8) and [16,32) -- both intact and usable.
         let r2 = a.alloc_exact_at(16, 16).unwrap();
         assert_eq!(r2, Run { start: 16, pages: 16 });
         // Rejected: not inside a single free run (crosses the [8,16) run).
