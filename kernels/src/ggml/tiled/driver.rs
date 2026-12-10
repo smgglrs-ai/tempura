@@ -991,27 +991,39 @@ mod kani_proofs {
     }
 
     /// The scalar microtile on the production MINIMUM window (16x16, one
-    /// slab): fully symbolic biased codes and q8 activations (arbitrary
-    /// bytes are decodable by construction), scales symbolic within the
-    /// unpack-proven [-32, 31] range (the Verus bounds lemma carries the
-    /// all-inputs claim; the Kani leg pins no-panic + index safety on
-    /// live symbolic payload). d concrete (12-10j lesson: the f16-LUT
-    /// select class; the microtile consumes plain f32 but the harness
-    /// budget goes to the payload bytes).
+    /// slab). PAYLOAD BUDGET (the banked cost classes): fully symbolic
+    /// WEIGHT and ACTIVATION content at ONE row each -- the IQ-0-calibrated
+    /// 136+292-byte class -- with the remaining rows concrete zero blocks.
+    /// This is the sampled-row scaling of the "one sampled-element
+    /// identity" discipline: the load-bearing property is that
+    /// UNPACK-derived tiles never overflow the microtile's i32 arithmetic
+    /// (the scale extraction bounds [-32,31] + the biased LUT range make
+    /// corr/scale*corr overflow-free for ALL block bytes -- the unbounded
+    /// Verus bound carries the all-inputs claim), and one fully symbolic
+    /// row exercises exactly that; d is CONCRETE (f16 1.0 / f32 1.0 --
+    /// the 12-10j symbolic-f16 lesson), bsums concrete (the IQ4_XS arms
+    /// never read them). Windows built as RAW BYTE ARRAYS through the
+    /// production cast (the struct-array-literal pathology).
     #[kani::proof]
     #[kani::unwind(280)]
     fn microtile_scalar_driver_window_no_panic() {
         use crate::ggml::blocks::{BlockIQ4XS, BlockQ8K};
         use super::super::unpack::{unpack_iq4_xs, unpack_src1_q8_k_contig};
 
-        // build the windows as RAW BYTE ARRAYS through the production
-        // cast (the 5-element struct-array literal was the 1030s-Symex
-        // pathology -- never construct struct arrays in harness bodies)
         const KB: usize = 1;
-        // 16 weight rows x 1 block, bytes fully symbolic per block
-        let mut w_bytes = [0u8; 16 * std::mem::size_of::<BlockIQ4XS>()];
-        for i in 0..w_bytes.len() {
-            w_bytes[i] = kani::any();
+        const WSZ: usize = std::mem::size_of::<BlockIQ4XS>();
+        const ASZ: usize = std::mem::size_of::<BlockQ8K>();
+        // one symbolic weight row (7) and one symbolic activation row (5)
+        const W_R: usize = 7;
+        const A_R: usize = 5;
+
+        let mut w_bytes = [0u8; 16 * WSZ];
+        // f16 1.0 = 0x3C00 (LE) for the symbolic row's d field; the rest
+        // of the row's bytes fully symbolic
+        w_bytes[W_R * WSZ] = 0x00;
+        w_bytes[W_R * WSZ + 1] = 0x3C;
+        for i in 2..WSZ {
+            w_bytes[W_R * WSZ + i] = kani::any();
         }
         let w_blocks: &[BlockIQ4XS] =
             crate::ggml::blocks::cast_blocks(&w_bytes, std::mem::size_of::<BlockIQ4XS>());
@@ -1019,28 +1031,22 @@ mod kani_proofs {
         let mut t0: TileSrc0<16, 1, NB_IQ4_XS> = TileSrc0::zeroed();
         unpack_iq4_xs(w_blocks, KB, 16, &mut t0);
 
-        let mut a_bytes = [0u8; 16 * std::mem::size_of::<BlockQ8K>()];
-        for i in 0..a_bytes.len() {
-            a_bytes[i] = kani::any();
+        let mut a_bytes = [0u8; 16 * ASZ];
+        // f32 1.0 (LE 0x3F800000) for the symbolic row's d; qs (offset 4,
+        // 256 bytes) fully symbolic; bsums concrete zero (unread by the
+        // IQ4_XS arms)
+        a_bytes[A_R * ASZ] = 0x00;
+        a_bytes[A_R * ASZ + 1] = 0x00;
+        a_bytes[A_R * ASZ + 2] = 0x80;
+        a_bytes[A_R * ASZ + 3] = 0x3F;
+        for i in 0..256 {
+            a_bytes[A_R * ASZ + 4 + i] = kani::any();
         }
         let a_blocks: &[BlockQ8K] =
             crate::ggml::blocks::cast_blocks(&a_bytes, std::mem::size_of::<BlockQ8K>());
 
         let mut t1: TileSrc1<16, 1> = TileSrc1::zeroed();
         unpack_src1_q8_k_contig(a_blocks, KB, 0, 16, &mut t1);
-
-        // production d: plain f32 copy from the q8_K block -- but the
-        // harness keeps both d planes at concrete finite values for the
-        // VCC budget: t0.d comes from f16_to_f32 over SYMBOLIC weight
-        // bytes -- the 65536-way LUT select the 12-10j harness family
-        // cannot afford (the codes/scales above carry the load-bearing
-        // content; the d decode is production-proven by the crossval).
-        for r in 0..16 {
-            t0.d[0][r] = 1.0;
-        }
-        for r in 0..16 {
-            t1.d[0][r] = 1.0;
-        }
 
         let mut acc = TileAcc::zeroed();
         run_microtile_scalar_iq4xs(&t0, &t1, 0, 0, &mut acc);
