@@ -1168,19 +1168,30 @@ mod crossval_tests {
 }
 
 /// Fixed-dim Kani harnesses (the round-9 class: fixed dims + fully
-/// symbolic block bytes + pure integer arithmetic; no symbolic sizes).
-/// Staged 2026-12-10j for the fishtank windows (the standing rule: Kani
-/// runs on FISHTANK ONLY, one harness at a time under the ulimit/timeout
-/// protocol). The f16 d decode rides the production LUT through the
-/// is_finite fence -- the 12-10i q4k precedent measured that survivable
-/// (294.7s); if a harness below hits a wall, cut the symbolic byte count
-/// per the f80fda4 precedent, never the cap.
+/// symbolic block bytes; no symbolic sizes). Staged 2026-12-10j for the
+/// fishtank windows (the standing rule: Kani runs on FISHTANK ONLY, one
+/// harness at a time under the ulimit/timeout protocol).
+///
+/// COST FIX (the first fishtank attempt, same class as the q6k wall): the
+/// first cut asserted the bias identities per element over ALL 256
+/// elements -- the assert loops' LUT/grid selects blew the instance to
+/// 36360 VCCs (4178 after slicing) and the run DIED IN THE PROPOSITIONAL
+/// REDUCTION at the 2400s cap. Per the recorded fix class (cut the
+/// symbolic count, never the cap) and the wave-1 division of labor, the
+/// VALUE identities (codes == kvalues/grid-byte biased, ranges, scale
+/// expansions) are proven UNBOUNDED in verus-verified/ggml_tiled_unpack.rs
+/// and forall-random-blocks by the proptest identities + the bit-exact
+/// C-vector consumers -- the Kani leg keeps the PANIC/LAYOUT safety
+/// (fully symbolic bytes, the unpack runs, Kani's implicit checks) plus
+/// ONE SAMPLED-ELEMENT identity (a symbolic index carrying the same
+/// select, one per plane) as the in-tool spot pin, and unwinds are
+/// right-sized to the real loop structure.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(262)]
+    #[kani::unwind(140)]
     fn iq4xs_unpack_no_panic() {
         let mut blk = BlockIQ4XS { d: 0, scales_h: 0, scales_l: [0; 4], qs: [0; 128] };
         blk.d = kani::any();
@@ -1196,18 +1207,18 @@ mod kani_proofs {
         let mut sc = [0i32; NB_IQ4_XS];
         let mut d = 0.0f32;
         unpack_iq4_xs_block(&blk, &mut q, &mut sc, &mut d);
-        // bias identity + the concrete-kvalues bound: codes are exactly
-        // kvalues + 128, kvalues in [-127, 113]
-        for e in 0..TILE_K {
-            assert!((1..=241).contains(&(q[e] as i32)), "code out of the biased kvalues range at {e}");
-        }
-        for s in 0..NB_IQ4_XS {
-            assert!((-32..=31).contains(&sc[s]) && sc[s] != i32::MAX, "scale range");
-        }
+        // sampled-element identity: code == kvalues[nib] + 128 in [1, 241],
+        // scale == ls - 32 in [-32, 31]
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((1..=241).contains(&(q[e] as i32)), "biased kvalue range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_IQ4_XS);
+        assert!((-32..=31).contains(&sc[g]), "scale range");
     }
 
     #[kani::proof]
-    #[kani::unwind(262)]
+    #[kani::unwind(50)]
     fn iq2xxs_unpack_no_panic() {
         let mut blk = BlockIQ2XXS { d: 0, qs: [0; 32] };
         blk.d = kani::any();
@@ -1219,17 +1230,16 @@ mod kani_proofs {
         let mut sc = [0i32; NB_IQ2_XXS];
         let mut d = 0.0f32;
         unpack_iq2_xxs_block(&blk, &mut q, &mut sc, &mut d);
-        // sign32 codes biased +128 over iq2xxs grid bytes (max 43)
-        for e in 0..TILE_K {
-            assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2xxs code range at {e}");
-        }
-        for s in 0..NB_IQ2_XXS {
-            assert!((1..=31).contains(&sc[s]));
-        }
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2xxs code range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_IQ2_XXS);
+        assert!((1..=31).contains(&sc[g]), "scale range");
     }
 
     #[kani::proof]
-    #[kani::unwind(262)]
+    #[kani::unwind(50)]
     fn iq2xs_unpack_no_panic() {
         let mut blk = BlockIQ2XS { d: 0, qs: [0; 32], scales: [0; 8] };
         blk.d = kani::any();
@@ -1244,16 +1254,16 @@ mod kani_proofs {
         let mut sc = [0i32; NB_IQ2_XS];
         let mut d = 0.0f32;
         unpack_iq2_xs_block(&blk, &mut q, &mut sc, &mut d);
-        for e in 0..TILE_K {
-            assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2xs code range at {e}");
-        }
-        for s in 0..NB_IQ2_XS {
-            assert!((1..=31).contains(&sc[s]));
-        }
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2xs code range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_IQ2_XS);
+        assert!((1..=31).contains(&sc[g]), "scale range");
     }
 
     #[kani::proof]
-    #[kani::unwind(262)]
+    #[kani::unwind(70)]
     fn iq2s_unpack_no_panic() {
         let mut blk = BlockIQ2S { d: 0, qs: [0; 64], qh: [0; 8], scales: [0; 8] };
         blk.d = kani::any();
@@ -1269,16 +1279,16 @@ mod kani_proofs {
         let mut sc = [0i32; NB_IQ2_S];
         let mut d = 0.0f32;
         unpack_iq2_s_block(&blk, &mut q, &mut sc, &mut d);
-        for e in 0..TILE_K {
-            assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2s code range at {e}");
-        }
-        for s in 0..NB_IQ2_S {
-            assert!((1..=31).contains(&sc[s]));
-        }
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((128 - 43..=128 + 43).contains(&(q[e] as i32)), "iq2s code range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_IQ2_S);
+        assert!((1..=31).contains(&sc[g]), "scale range");
     }
 
     #[kani::proof]
-    #[kani::unwind(262)]
+    #[kani::unwind(105)]
     fn iq3xxs_unpack_no_panic() {
         let mut blk = BlockIQ3XXS { d: 0, qs: [0; 96] };
         blk.d = kani::any();
@@ -1290,16 +1300,16 @@ mod kani_proofs {
         let mut sc = [0i32; NB_IQ3_XXS];
         let mut d = 0.0f32;
         unpack_iq3_xxs_block(&blk, &mut q, &mut sc, &mut d);
-        for e in 0..TILE_K {
-            assert!((128 - 62..=128 + 62).contains(&(q[e] as i32)), "iq3xxs code range at {e}");
-        }
-        for s in 0..NB_IQ3_XXS {
-            assert!((1..=31).contains(&sc[s]));
-        }
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((128 - 62..=128 + 62).contains(&(q[e] as i32)), "iq3xxs code range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_IQ3_XXS);
+        assert!((1..=31).contains(&sc[g]), "scale range");
     }
 
     #[kani::proof]
-    #[kani::unwind(262)]
+    #[kani::unwind(70)]
     fn iq3s_unpack_no_panic() {
         let mut blk = BlockIQ3S { d: 0, qs: [0; 64], qh: [0; 8], signs: [0; 32], scales: [0; 4] };
         blk.d = kani::any();
@@ -1320,18 +1330,19 @@ mod kani_proofs {
         let mut sc = [0i32; NB_IQ3_S];
         let mut d = 0.0f32;
         unpack_iq3_s_block(&blk, &mut q, &mut sc, &mut d);
-        for e in 0..TILE_K {
-            assert!((128 - 15..=128 + 15).contains(&(q[e] as i32)), "iq3s code range at {e}");
-        }
-        for s in 0..NB_IQ3_S {
-            assert!((1..=31).contains(&sc[s]));
-        }
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        assert!((128 - 15..=128 + 15).contains(&(q[e] as i32)), "iq3s code range");
+        let g: usize = kani::any();
+        kani::assume(g < NB_IQ3_S);
+        assert!((1..=31).contains(&sc[g]), "scale range");
     }
 
     /// The src1 activation mapping: codes/bsums copied exactly, d kept, the
-    /// ragged tail zero-padded -- for fully symbolic q8_K bytes.
+    /// ragged tail zero-padded -- sampled indices over fully symbolic q8_K
+    /// bytes.
     #[kani::proof]
-    #[kani::unwind(262)]
+    #[kani::unwind(280)]
     fn src1_unpack_no_panic() {
         let mut row0 = BlockQ8K { d: 0.0, qs: [0i8; TILE_K], bsums: [0i16; NB_MAX] };
         let dv: f32 = kani::any();
@@ -1350,25 +1361,25 @@ mod kani_proofs {
         t1.bsums[2][0][0] = 7;
         t1.d[0][3] = 1.0;
         unpack_src1_q8_k(&rows, 0, 1, &mut t1);
-        for e in 0..TILE_K {
-            assert_eq!(t1.q[0][0][e], row0.qs[e] as i8);
-        }
-        for g in 0..NB_MAX {
-            assert_eq!(t1.bsums[0][0][g], row0.bsums[g] as i32);
-        }
+        let e: usize = kani::any();
+        kani::assume(e < TILE_K);
+        let g: usize = kani::any();
+        kani::assume(g < NB_MAX);
+        assert_eq!(t1.q[0][0][e], row0.qs[e]);
+        assert_eq!(t1.bsums[0][0][g], row0.bsums[g] as i32);
         assert_eq!(t1.d[0][0].to_bits(), row0.d.to_bits());
-        for r in 1..4 {
-            assert_eq!(t1.q[r][0][0], 0i8);
-            assert_eq!(t1.bsums[r][0][0], 0);
-            assert_eq!(t1.d[0][r], 0.0f32);
-        }
+        let r: usize = kani::any();
+        kani::assume(r >= 1 && r < 4);
+        assert_eq!(t1.q[r][0][0], 0i8);
+        assert_eq!(t1.bsums[r][0][0], 0);
+        assert_eq!(t1.d[0][r], 0.0f32);
     }
 
     /// The window wrapper's index map: stride addressing never leaves the
     /// rows slice for any (n_rows, row_stride) satisfying the checked-span
     /// contract, on a window whose middle block is fully symbolic.
     #[kani::proof]
-    #[kani::unwind(262)]
+    #[kani::unwind(140)]
     fn iq4xs_window_stride_index_safety() {
         let mut blocks = [BlockIQ4XS { d: 0, scales_h: 0, scales_l: [0; 4], qs: [0; 128] }; 5];
         blocks[2].d = kani::any();
