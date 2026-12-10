@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "git_sha": "d33ea44ca4280fc81b3c825abec510e84cb7045e",
+  "model_path": "/data/models/DeepSeek-V2-Lite-Q4_K_M.gguf",
+  "model_sha256": "029c7f685e17cc68374ce0769d41cf802e7aa29b209ac9bde5420e8f5954b5cf",
+  "bench": "real-model",
+  "device": "cuda",
+  "prefill_len": 128,
+  "prefill_warmup": 5,
+  "prefill_iters": 20,
+  "warmup_decode": 20,
+  "bench_decode": 50,
+  "batch_sizes": null,
+  "only_m": null,
+  "probe_fp": {
+    "bits_sum": 329517464537448,
+    "argmax": 185,
+    "n": 102400,
+    "nan": 0
+  },
+  "prefill_fp": {
+    "bits_sum": 323385572487977,
+    "argmax": 227,
+    "n": 102400,
+    "nan": 0
+  },
+  "prefill_det_ok": true,
+  "batch_rows": [],
+  "ab_scenarios": [],
+  "decode_ops": [],
+  "kv_swap": [],
+  "prefill_tok_s": 604.0824927463307,
+  "decode_tok_s": 159.04848847330595,
+  "ttft_p50_ms": 212.091073,
+  "ttft_p95_ms": 216.06032000000002,
+  "itl_p50_ms": 6.302549999999999,
+  "itl_p95_ms": 6.428217,
+  "bisect_env": {},
+  "timestamp": "2026-12-10T01:07:52Z"
+}
