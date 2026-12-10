@@ -284,36 +284,82 @@ impl PageRunAllocator {
     /// Policy (matches tla/BatchScheduler.tla's Compact action):
     /// - victims are tried SMALLEST FIRST -- the cheapest live KV to
     ///   copy (smallest relocatable set);
-    /// - destinations are tried SMALLEST-FITTING first -- fill a hole
-    ///   that would otherwise stay a sliver, leaving big runs whole
-    ///   for the growth that triggered the compaction;
+    /// - destinations are tried smallest-fitting first and the FIRST
+    ///   plan that delivers the promise wins;
     /// - the move must be a STRICT improvement: the post-move free list
     ///   must offer a `need`-page run (the anti-churn filter -- a
     ///   non-improving move cannot match the TLA+ guard
     ///   LargestFreeRun' > LargestFreeRun and would ping-pong).
     ///
     /// Pure: evaluates each candidate on a CLONE, never mutates.
+    /// VERIFICATION-FRIENDLY (the 2026-11-12 lesson + this round's
+    /// Kani run): NO Vec::sort -- CBMC cannot unwind slice::sort's
+    /// median3_rec recursion (the first harness attempt hung in it);
+    /// the victim and destination orders are plain selection loops
+    /// over the fixed-capacity arrays.
     pub fn plan_compaction(&self, live: &[Run], need: usize) -> Option<(Run, Run)> {
         if need == 0 || need > self.total_pages {
             return None;
         }
-        let mut victims: Vec<Run> = live.iter().copied().filter(|r| r.pages > 0).collect();
-        victims.sort_by_key(|v| v.pages);
-        for v in &victims {
-            let mut dests: Vec<Run> = self.free[..self.free_len]
-                .iter()
-                .copied()
-                .filter(|f| f.pages >= v.pages)
-                .collect();
-            dests.sort_by_key(|f| f.pages);
-            for d in &dests {
+        let n = live.len();
+        if n == 0 {
+            return None;
+        }
+        // Smallest-untried-victim selection (O(n^2) over the tiny live
+        // set, no sort, index-marked instead of reordered).
+        let mut tried = vec![false; n];
+        for _ in 0..n {
+            let mut next = usize::MAX;
+            let mut next_pages = usize::MAX;
+            let mut i = 0;
+            while i < n {
+                if !tried[i] && live[i].pages > 0 && live[i].pages < next_pages {
+                    next = i;
+                    next_pages = live[i].pages;
+                }
+                i += 1;
+            }
+            if next == usize::MAX {
+                break;
+            }
+            tried[next] = true;
+            let victim = live[next];
+            // Destination candidates: current free runs fitting the
+            // whole victim; SMALLEST-FITTING FIRST (selection again --
+            // fill a hole that would otherwise stay a sliver, leaving
+            // big runs whole for the growth that triggered this).  ALL
+            // fitting holes are tried in that order until a plan
+            // delivers the promise.
+            let mut dest_tried = vec![false; self.free_len];
+            for _ in 0..self.free_len {
+                let mut dest = None;
+                let mut dest_pages = usize::MAX;
+                let mut dest_idx = usize::MAX;
+                let mut j = 0;
+                while j < self.free_len {
+                    let f = self.free[j];
+                    if !dest_tried[j]
+                        && f.pages >= victim.pages
+                        && f.pages < dest_pages
+                    {
+                        dest = Some(f);
+                        dest_pages = f.pages;
+                        dest_idx = j;
+                    }
+                    j += 1;
+                }
+                if dest_idx == usize::MAX {
+                    break;
+                }
+                dest_tried[dest_idx] = true;
+                let d = dest.unwrap();
                 let mut sim = self.clone();
-                if sim.alloc_exact_at(d.start, v.pages).is_none() {
+                if sim.alloc_exact_at(d.start, victim.pages).is_none() {
                     continue;
                 }
-                sim.free(*v);
+                sim.free(victim);
                 if sim.largest_free_run() >= need {
-                    return Some((*v, Run { start: d.start, pages: v.pages }));
+                    return Some((victim, Run { start: d.start, pages: victim.pages }));
                 }
             }
         }
