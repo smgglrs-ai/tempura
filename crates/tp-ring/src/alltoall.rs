@@ -413,7 +413,13 @@ impl A2aWire for MemA2a {
 // ---------------------------------------------------------------------------
 
 /// Cross-round monotone counters (the RingCtx discipline: reusing a wire
-/// for several exchanges must never reset anything a peer mirrors).
+/// for several exchanges must never reset anything a peer mirrors) plus
+/// the ARRIVAL REORDER BUFFER — phases legitimately overlap across ranks
+/// (a fast rank's combine posts can arrive while a slow rank is still
+/// draining its dispatch round: there is no barrier between phases), so
+/// every consumer matches by (src, meta) against BOTH the pending buffer
+/// and the wire. Bounded by each peer's in-flight window (the stage
+/// backpressure caps it).
 #[derive(Debug, Clone, Default)]
 pub struct A2aCtx {
     /// my post count per peer (meta base — the peer mirrors arrivals)
@@ -421,6 +427,8 @@ pub struct A2aCtx {
     pub round: u64,
     pub bytes_posted: u64,
     pub bytes_recv: u64,
+    /// future-round groups (src, meta) buffered for later phases
+    pub pending: Vec<A2aMsg>,
 }
 
 impl A2aCtx {
@@ -483,21 +491,32 @@ pub fn run_dispatch<'g>(
     let mut got = Vec::with_capacity(expect);
     let mut stalls = 0u64;
     while got.len() < expect {
-        if let Some(m) = w.poll()? {
+        // pending buffer first (future groups stashed by prior phases),
+        // then the wire
+        let m = if let Some(i) = ctx.pending.iter().position(|m| m.meta == meta) {
+            Some(ctx.pending.remove(i))
+        } else {
+            w.poll()?
+        };
+        if let Some(m) = m {
             if dbg {
                 eprintln!(
-                    "A2A r{} dispatch round {meta}: got group from {} meta {} ({} ids)",
-                    cfg.rank, m.src, m.meta, m.ids.len()
+                    "A2A r{} dispatch round {meta}: got group from {} meta {} ({} ids){}",
+                    cfg.rank, m.src, m.meta, m.ids.len(),
+                    if m.meta == meta { "" } else { " [future, stashing]" }
                 );
             }
-            if m.meta != meta {
+            if m.meta == meta {
+                ctx.bytes_recv += 4; // the transport meters payload; marker
+                got.push(m);
+            } else if m.meta > meta {
+                ctx.pending.push(m);
+            } else {
                 return Err(A2aError(format!(
-                    "dispatch: group from rank {} meta {} != round {meta}",
+                    "dispatch: stale group from rank {} meta {} < round {meta}",
                     m.src, m.meta
                 )));
             }
-            ctx.bytes_recv += 4; // the transport meters payload; marker
-            got.push(m);
             continue;
         }
         let _ = w.poll_completion()?;
@@ -549,7 +568,7 @@ pub fn run_ordered_combine(
         vec![0.0; m * row_elems]
     } else {
         // wait for pred's chain group
-        recv_from(w, pred, meta)?
+        recv_from(w, ctx, pred, meta)?
     };
     fold(&mut acc);
     if n > 1 {
@@ -565,7 +584,7 @@ pub fn run_ordered_combine(
         // already posted the complete sum to succ (rank 0) in the reduce
         // leg — nothing more to do
     } else {
-        let final_acc = recv_from(w, pred, meta)?;
+        let final_acc = recv_from(w, ctx, pred, meta)?;
         out.copy_from_slice(&final_acc);
         if cfg.world > 2 {
             // forward: the last rank (N-1) does not forward again.
@@ -580,33 +599,42 @@ pub fn run_ordered_combine(
     Ok(())
 }
 
-/// Receive the round's group from `src`, ignoring (buffering) groups
-/// from other peers that race ahead (a fast peer's NEXT round may start
-/// before this rank reaches its next phase — the reorder queue is keyed
-/// by (src, meta)).
+/// Receive the round's group from `src`, buffering (in [`A2aCtx::pending`])
+/// groups from other peers or future rounds that race ahead — phases
+/// legitimately overlap (a fast peer's next-phase posts arrive while this
+/// rank is still in an earlier phase; the stage backpressure bounds how
+/// far ahead it can run).
 fn recv_from(
     w: &mut impl A2aWire,
+    ctx: &mut A2aCtx,
     src: u32,
     meta: u64,
 ) -> Result<Vec<f32>, A2aError> {
     let dbg = std::env::var("TEMPURA_A2A_DBG").is_ok();
-    let mut stash: Vec<A2aMsg> = Vec::new();
     let mut stalls = 0u64;
     let got = loop {
-        match w.poll()? {
+        let m = if let Some(i) = ctx
+            .pending
+            .iter()
+            .position(|m| m.src == src && m.meta == meta)
+        {
+            Some(ctx.pending.remove(i))
+        } else {
+            w.poll()?
+        };
+        match m {
             Some(m) if m.src == src && m.meta == meta => break m,
             Some(m) => {
                 if dbg {
                     eprintln!(
-                        "A2A recv_from(src {src}, meta {meta}): non-matching group src {} meta {} — {}",
+                        "A2A recv_from(src {src}, meta {meta}): got src {} meta {} — {}",
                         m.src,
                         m.meta,
-                        if m.meta > meta { "stashed" } else { "STALE" }
+                        if m.meta > meta { "future, buffered" } else { "STALE" }
                     );
                 }
                 if m.meta > meta {
-                    // a future round from this or another peer: stash
-                    stash.push(m);
+                    ctx.pending.push(m);
                 } else {
                     return Err(A2aError(format!(
                         "stale group from rank {} meta {} < {meta}",
@@ -625,9 +653,6 @@ fn recv_from(
             }
         }
     };
-    // re-queue anything stashed (v1 lockstep rounds never stash, but the
-    // discipline mirrors the ring's persistent reorder buffer).
-    drop(stash);
     debug_assert!(got.ids.is_empty(), "chain groups carry no ids");
     Ok(got.rows)
 }
