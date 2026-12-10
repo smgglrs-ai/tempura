@@ -1,0 +1,41 @@
+# kani_manifest: every #[kani::proof] harness -> the source fns/regions
+# it covers. THE HARNESS-SHARD CONTRACT (2026-12-10l, owner directive):
+# the unit of Kani verification is the SHARD (one component per harness);
+# every harness is BORN with its manifest rows, and any monolith harness
+# gets retro-split at the first touch. scripts/verify-delta.sh derives a
+# round's verification bill from CHANGED SOURCE REGIONS through this
+# manifest: a changed fn pulls every harness whose `covers` names it; a
+# changed harness body pulls itself. Regions without rows fall back to the
+# conservative pre-manifest rule (all harnesses in the changed file).
+#
+# GROWTH RULE: harnesses predating 2026-12-10l are seeded row-by-row as
+# their files are touched; a touch of a kani-bearing file with an
+# un-manifested harness REFUSES fail-closed (verify-delta enforces it).
+# Format: harness <TAB> harness source file <TAB> comma-separated covered
+# fn names (a region inside a fn is the fn's name -- conservative by
+# construction).
+#
+# ---- kernels/src/ggml/tiled/unpack.rs ----
+iq4xs_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs_block
+iq2xxs_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq2_xxs_block
+iq2xs_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq2_xs_block
+iq2s_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq2_s_block
+iq3xxs_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq3_xxs_block
+iq3s_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq3_s_block
+src1_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_src1_q8_k
+iq4xs_window_stride_index_safety	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs,cast_blocks
+src0_span_check_accepts_valid_windows	kernels/src/ggml/tiled/unpack.rs	check_src0_span
+# ---- kernels/src/ggml/tiled/driver.rs ----
+driver_macrotile_partition_bounds	kernels/src/ggml/tiled/driver.rs	macrotile_of,choose_win_n
+driver_span_blocks_window_bounds	kernels/src/ggml/tiled/driver.rs	window_span_blocks
+driver_dst_write_range_safety	kernels/src/ggml/tiled/driver.rs	mul_mat_q_tiled_forced
+driver_choose_win_n_shapes	kernels/src/ggml/tiled/driver.rs	choose_win_n
+# ---- kernels/src/ggml/tiled/microtile.rs (the 2026-12-10l retro-split of
+# the deleted five-cut monolith: MAC atom / epilogue compose / per-(i,j)
+# cell carve-up / storeback; the AVX2 arm has NO kani coverage by class --
+# stdarch intrinsics are outside CBMC, its correctness rides compare_gemm
+# + the bit-exact C-tiled dst, recorded in the 2026-12-10k entry) ----
+microtile_corr_subblock_no_overflow	kernels/src/ggml/tiled/microtile.rs	corr_iq4xs_subblock
+microtile_epilogue_term_compose_no_overflow	kernels/src/ggml/tiled/microtile.rs	epilogue_term_iq4xs
+microtile_cell_all_payload_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_iq4xs,corr_iq4xs_subblock,epilogue_term_iq4xs
+microtile_storeback_addressing	kernels/src/ggml/tiled/microtile.rs	run_microtile_scalar_iq4xs,microtile_cell_iq4xs

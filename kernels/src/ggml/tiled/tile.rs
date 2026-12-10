@@ -221,6 +221,9 @@ const _: () = {
     TileSrc0::<4, 1, 16>::spec_asserts(IQ2_S_SPEC);
     // IQ-1 Kani microtile windows (driver-scale at miniature dims)
     TileSrc0::<16, 1, 8>::spec_asserts(IQ4_XS_SPEC);
+    // IQ-2a storeback-shard windows (32-wide anchors for symbolic
+    // (i0, j0) microtile placement)
+    TileSrc0::<32, 1, 8>::spec_asserts(IQ4_XS_SPEC);
 };
 
 /// The driver's macrotile accumulator: src0 (weight) row i, src1

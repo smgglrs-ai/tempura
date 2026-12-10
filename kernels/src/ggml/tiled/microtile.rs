@@ -33,8 +33,61 @@
 //! is the same exact i32 in every arm. Only the f32 epilogue folds
 //! differ (see the driver docs for the band table).
 
-use super::tile::{MICRO, TileAcc, TileSrc0, TileSrc1};
+use super::tile::{MICRO, TILE_K, TileAcc, TileSrc0, TileSrc1};
 use super::unpack::NB_IQ4_XS;
+
+/// The MAC body atom (component 1 of the shard split, 2026-12-10l): the
+/// per-subblock debiased integer dot, `sum_e (q0[e] - 128) * q1[e]`,
+/// exact in i32. For ALL u8 x i8 payloads |term| <= 128*128 and 32
+/// terms give |corr| <= 524,288 << i32::MAX (the raw no-LUT bound this
+/// component's Kani shard pins; the tighter production bound 520,192
+/// through the biased-LUT range is the Verus lemma
+/// iq4xs_slab_sum_no_overflow).
+#[inline]
+fn corr_iq4xs_subblock(q0_sub: &[u8], q1_sub: &[i8]) -> i32 {
+    debug_assert!(q0_sub.len() == 32 && q1_sub.len() == 32);
+    let mut corr = 0i32;
+    for e in 0..32 {
+        corr += (q0_sub[e] as i32 - 128) * q1_sub[e] as i32;
+    }
+    corr
+}
+
+/// The epilogue term (component 2): `d0 * (scale * corr) as f32` --
+/// upstream's per-subblock f32 fold. The i32 product is exact for all
+/// production inputs (|scale| <= 32 pinned by the unpacker's [-32,31]
+/// stored range, |corr| <= 524,288 pinned by the MAC shard -> |product|
+/// <= 16,777,216); the f32 side cannot panic (Rust f32 arithmetic never
+/// panics) and its magnitudes are the Verus/proptest lane (recorded).
+#[inline]
+fn epilogue_term_iq4xs(scale: i32, corr: i32, d0: f32) -> f32 {
+    d0 * (scale * corr) as f32
+}
+
+/// One output element's full fold over the 8 subblocks (the per-(i,j)
+/// cell -- upstream's inner loop body of tiled_run_microtile_scalar).
+/// The function boundary is the Kani shard seam (2a): the deleted 16x16
+/// no-panic monolith's value surface at 1/256th the term count, exactly
+/// the per-(i,j)-column carve-up the recorded consolidation trigger
+/// named.
+#[inline]
+fn microtile_cell_iq4xs(
+    q0: &[u8; TILE_K],
+    scales: &[i32; NB_IQ4_XS],
+    d0: f32,
+    q1: &[i8; TILE_K],
+    d1: f32,
+) -> f32 {
+    // macc accumulates the per-subblock terms in s order -- the
+    // upstream scalar fold, bit-exact against
+    // tiled_run_microtile_scalar's acc[i][j] contribution
+    let mut macc = 0.0f32;
+    for s in 0..NB_IQ4_XS {
+        let corr = corr_iq4xs_subblock(&q0[32 * s..32 * s + 32], &q1[32 * s..32 * s + 32]);
+        macc += epilogue_term_iq4xs(scales[s], corr, d0);
+    }
+    d1 * macc
+}
 
 /// Accumulate one 16x16 microtile (src0 rows [i0, i0+16) x src1 rows
 /// [j0, j0+16)) over ONE 256-element K slab into the macrotile
@@ -66,21 +119,11 @@ pub fn run_microtile_scalar_iq4xs<const R0: usize, const R1: usize, const AW: us
         let d1 = t1.d[0][br];
         for i in 0..MICRO {
             let ar = i0 + i;
-            let d0 = t0.d[0][ar];
-            let q0 = &t0.q[ar][0];
-            let scales = &t0.scales[ar][0];
-            // macc accumulates the per-subblock terms in s order -- the
-            // upstream scalar fold, bit-exact against
-            // tiled_run_microtile_scalar's acc[i][j]
-            let mut macc = 0.0f32;
-            for s in 0..NB_IQ4_XS {
-                let mut corr = 0i32;
-                for e in 0..32 {
-                    corr += (q0[32 * s + e] as i32 - 128) * q1[32 * s + e] as i32;
-                }
-                macc += d0 * (scales[s] * corr) as f32;
-            }
-            acc.v[ar][br] += d1 * macc;
+            // the storeback (component 3): the ONLY write this microtile
+            // makes, to the one anchored cell -- the containment law the
+            // addressing shard pins with sentinel-dirty accumulators
+            acc.v[ar][br] +=
+                microtile_cell_iq4xs(&t0.q[ar][0], &t0.scales[ar][0], t0.d[0][ar], q1, d1);
         }
     }
 }
@@ -253,6 +296,148 @@ mod tests {
                 crate::ggml::iq_tables::KVALUES_IQ4NL[nib as usize],
                 "nibble {nib}"
             );
+        }
+    }
+}
+
+/// The microtile Kani SHARDS (the 2026-12-10l harness-shard contract:
+/// one component per harness -- the retro-split of the deleted 16x16
+/// no-panic monolith whose five-cut boundary is recorded in the
+/// 2026-12-10k status entry and the driver.rs boundary note).
+///
+/// Component map (the manifest rows in scripts/kani_manifest.tsv):
+/// - MAC body (the per-subblock integer dot): `microtile_corr_subblock_no_overflow`
+/// - epilogue fold (the scale*corr compose + f32 term): `microtile_epilogue_term_compose_no_overflow`
+/// - the per-(i,j) cell compose (the recorded consolidation entry
+///   point, now a seam): `microtile_cell_all_payload_no_overflow`
+/// - storeback (the anchored acc write + containment): `microtile_storeback_addressing`
+///
+/// What stays OUTSIDE Kani, per the recorded coverage map: the f32
+/// magnitudes (Verus `iq4xs_slab_sum_no_overflow` + proptest +
+/// compare_gemm) and the AVX2 arm (stdarch intrinsics are outside the
+/// CBMC class; its correctness rides compare_gemm + the BIT-EXACT
+/// C-tiled dst).
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// MAC body shard: the 32-element debiased dot over FULLY symbolic
+    /// bytes -- no panic and the composed bound |corr| <= 32*128*128 =
+    /// 524,288 for ALL u8 x i8 payloads (no LUT assumption: any-byte
+    /// safety, the coverage map's (b)).
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn microtile_corr_subblock_no_overflow() {
+        let mut q0 = [0u8; 32];
+        let mut q1 = [0i8; 32];
+        for e in 0..32 {
+            q0[e] = kani::any();
+            q1[e] = kani::any();
+        }
+        let corr = corr_iq4xs_subblock(&q0, &q1);
+        assert!(corr <= 524_288, "corr upper bound");
+        assert!(corr >= -524_288, "corr lower bound");
+    }
+
+    /// Epilogue-fold shard: the COMPOSE of the two pinned ranges -- scale
+    /// in the unpacker's stored [-32,31] (pinned by
+    /// iq4xs_unpack_no_panic's scale-range assert) times corr in the MAC
+    /// shard's raw bound -- never overflows i32 (<= 32*524,288 =
+    /// 16,777,216), and the f32 term cannot panic for ANY d0 bits
+    /// (including NaN/Inf: f32 arithmetic never panics in Rust).
+    #[kani::proof]
+    fn microtile_epilogue_term_compose_no_overflow() {
+        let scale: i32 = kani::any();
+        let corr: i32 = kani::any();
+        let d0: f32 = kani::any();
+        kani::assume(scale >= -32 && scale <= 31);
+        kani::assume(corr >= -524_288 && corr <= 524_288);
+        let prod = scale * corr;
+        assert!(prod <= 16_777_216 && prod >= -16_777_216);
+        let _term = epilogue_term_iq4xs(scale, corr, d0);
+    }
+
+    /// The per-(i,j)-cell compose: the full cell fold (8 symbolic
+    /// subblock dots + epilogue + the d1 fold) over fully symbolic tile
+    /// rows -- the deleted monolith's value surface at 1/256th the term
+    /// count, i.e. exactly the recorded consolidation entry point, now
+    /// reachable because the cell is a seam. No value assert beyond the
+    /// Kani-checked i32 overflow: the f32 magnitudes are the
+    /// Verus/proptest/compare_gemm lane (recorded division of labor).
+    /// d0/d1 concrete per the 12-10j lesson (the f16 decode lane is
+    /// production-proven crossval-wide; d carries no index arithmetic).
+    #[kani::proof]
+    #[kani::unwind(280)]
+    fn microtile_cell_all_payload_no_overflow() {
+        let mut q0 = [0u8; TILE_K];
+        let mut q1 = [0i8; TILE_K];
+        for e in 0..TILE_K {
+            q0[e] = kani::any();
+            q1[e] = kani::any();
+        }
+        let mut scales = [0i32; NB_IQ4_XS];
+        for s in 0..NB_IQ4_XS {
+            scales[s] = kani::any();
+            kani::assume(scales[s] >= -32 && scales[s] <= 31);
+        }
+        let _r = microtile_cell_iq4xs(
+            &q0,
+            &scales,
+            crate::ggml::helpers::f16_to_f32(0x3C00),
+            &q1,
+            crate::ggml::helpers::f16_to_f32(0x3C00),
+        );
+    }
+
+    /// Storeback shard: run_microtile at SYMBOLIC anchors (i0, j0) over
+    /// sentinel-dirty accumulators -- every acc cell OUTSIDE the
+    /// anchored 16x16 window stays bit-identical to its sentinel (the
+    /// containment law: no stray write), every cell INSIDE is the
+    /// sentinel plus the concrete fold (an observable, correctly
+    /// addressed write). Concrete payload keeps the term surface zero
+    /// (the five-cut lesson: symbolic payload inside the loop body is
+    /// the wall class; the addressing law is position-uniform, so the
+    /// 2x2 anchor set on a 32-wide plane exercises every edge).
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn microtile_storeback_addressing() {
+        let mut t0: TileSrc0<32, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+        let mut t1: TileSrc1<32, 1> = TileSrc1::zeroed();
+        // recognizing concrete payload: code 129 (debiased +1), q8 +1,
+        // scales 1, d 1.0 -> corr = 32 per subblock, macc = 8*32.0,
+        // cell contribution = 256.0 exactly
+        for r in 0..32 {
+            t0.q[r][0] = [129u8; TILE_K];
+            t0.scales[r][0] = [1i32; NB_IQ4_XS];
+            t0.d[0][r] = 1.0;
+            t1.q[r][0] = [1i8; TILE_K];
+            t1.d[0][r] = 1.0;
+        }
+        let mut acc: TileAcc<32> = TileAcc::zeroed();
+        for i in 0..32 {
+            for j in 0..32 {
+                acc.v[i][j] = (i * 32 + j) as f32 + 0.5;
+            }
+        }
+        let a0: usize = kani::any();
+        let b0: usize = kani::any();
+        kani::assume(a0 == 0 || a0 == 16);
+        kani::assume(b0 == 0 || b0 == 16);
+        run_microtile_scalar_iq4xs(&t0, &t1, a0, b0, &mut acc);
+        for i in 0..32 {
+            for j in 0..32 {
+                let sentinel = (i * 32 + j) as f32 + 0.5;
+                let inside = i >= a0 && i < a0 + MICRO && j >= b0 && j < b0 + MICRO;
+                if inside {
+                    assert_eq!(acc.v[i][j], sentinel + 256.0, "in-window cell ({i},{j})");
+                } else {
+                    assert_eq!(
+                        acc.v[i][j].to_bits(),
+                        sentinel.to_bits(),
+                        "out-of-window cell ({i},{j}) must be untouched"
+                    );
+                }
+            }
         }
     }
 }

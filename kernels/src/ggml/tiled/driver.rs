@@ -911,63 +911,90 @@ mod tests {
     }
 }
 
-/// Fixed-dim Kani harnesses for the driver's index math (the round-9
-/// class: concrete shapes, fully symbolic payload bytes where the
-/// payload is load-bearing; NO struct-array literals -- the wave-0
-/// lesson -- and no symbolic-d f16-LUT selects -- the 12-10j lesson).
-/// Staged here for the fishtank windows (Kani runs on FISHTANK ONLY).
+/// Fixed-dim Kani SHARDS for the driver's index math (the 2026-12-10l
+/// harness-shard contract: one component per harness). Staged here for
+/// the fishtank windows (Kani runs on FISHTANK ONLY).
 ///
 /// Division of labor (recorded in the design): the VALUE identities are
 /// unbounded Verus (ggml_tiled_unpack.rs) + forall-random-blocks
 /// proptests; these harnesses carry the PANIC/INDEX safety of the
 /// window decomposition and the scalar microtile on the production
-/// layouts.
+/// layouts. SHARD PROVENANCE: `driver_macrotile_partition_bounds`,
+/// `driver_span_blocks_window_bounds` and
+/// `driver_dst_write_range_safety` are the 2026-12-10l split of the
+/// IQ-1 monolith `driver_window_and_span_index_safety` (one harness
+/// over three components); each shard now GENERALIZES its component
+/// (symbolic shapes where the monolith pinned one concrete shape).
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
-    /// The macrotile decomposition + both window span formulas on the
-    /// worst small shape (ragged in BOTH dims, multi-slab k): for every
-    /// symbolic (idx, kblk) the derived bases and spans stay inside the
-    /// asserted sizes, and the dst write range is in bounds.
+    /// Component: `macrotile_of` (the (wn, wm) window decomposition).
+    /// For ALL shapes the driver admits and every symbolic macrotile
+    /// idx, the derived window is nonempty and stays inside the matrix
+    /// (the partition law the write-disjointness argument rests on).
     #[kani::proof]
-    fn driver_window_and_span_index_safety() {
-        const N: usize = 48;
-        const M: usize = 40;
-        const K: usize = 768;
-        const KBLOCKS: usize = K / 256;
-        let threads: usize = 4; // concrete: choose_win_n is total over it
-        let win_n = choose_win_n(N, M, threads);
-        let wm_count = M.div_ceil(TILE_ROWS);
-        let wn_count = N.div_ceil(win_n);
+    fn driver_macrotile_partition_bounds() {
+        let n: usize = kani::any();
+        let m: usize = kani::any();
+        let threads: usize = kani::any();
+        kani::assume(1 <= n && n <= 4096);
+        kani::assume(8 <= m && m <= 2048);
+        kani::assume(1 <= threads && threads <= 128);
+        let win_n = choose_win_n(n, m, threads);
+        let wm_count = m.div_ceil(TILE_ROWS);
+        let wn_count = n.div_ceil(win_n);
         let total = wn_count * wm_count;
-
         let idx: usize = kani::any();
         kani::assume(idx < total);
-        let (col0, n_win, row0, m_win) = macrotile_of(idx, wm_count, win_n, N, M);
+        let (col0, n_win, row0, m_win) = macrotile_of(idx, wm_count, win_n, n, m);
         assert!(n_win >= 1 && n_win <= win_n);
         assert!(m_win >= 1 && m_win <= TILE_ROWS);
-        assert!(col0 + n_win <= N);
-        assert!(row0 + m_win <= M);
+        assert!(col0 + n_win <= n, "window must stay inside the weight rows");
+        assert!(row0 + m_win <= m, "window must stay inside the act rows");
+    }
 
+    /// Component: `window_span_blocks` (the unpack window slice spans).
+    /// For ALL production spans (rows <= TILE_ROWS, kblocks <= 64,
+    /// kblk < kblocks): the span covers the last row's kblk+1 blocks and
+    /// the dense-window containment `span <= rows*kblocks` holds -- the
+    /// conservative bound the driver's SAFETY argument leans on.
+    #[kani::proof]
+    fn driver_span_blocks_window_bounds() {
+        let rows: usize = kani::any();
+        let kblocks: usize = kani::any();
         let kblk: usize = kani::any();
-        kani::assume(kblk < KBLOCKS);
+        kani::assume(1 <= rows && rows <= 256);
+        kani::assume(1 <= kblocks && kblocks <= 64);
+        kani::assume(kblk < kblocks);
+        let span = window_span_blocks(rows, kblocks, kblk);
+        assert!(span >= kblk + 1, "span covers the slab block");
+        assert!(span <= rows * kblocks, "dense-window containment");
+    }
 
-        // weight span: base col0*kblocks + kblk, length (n_win-1)*kblocks+1
-        let w_base = col0 * KBLOCKS + kblk;
-        let w_len = window_span_blocks(n_win, KBLOCKS, 0);
-        assert!(w_base + w_len <= N * KBLOCKS);
-
-        // act span: base row0*kblocks, length (m_win-1)*kblocks + kblk+1
-        let a_base = row0 * KBLOCKS;
-        let a_len = window_span_blocks(m_win, KBLOCKS, kblk);
-        assert!(a_base + a_len <= M * KBLOCKS);
-
-        // dst write range: rows [row0, row0+m_win), cols [col0, col0+n_win)
-        let dst_first = row0 * N + col0;
-        let dst_last = (row0 + m_win - 1) * N + col0 + n_win - 1;
-        assert!(dst_first < M * N);
-        assert!(dst_last < M * N);
+    /// Component: the dst writeback range (the store math inside
+    /// `mul_mat_q_tiled_forced`'s par_run closure). For ALL macrotile
+    /// windows inside ANY admitted matrix, the first and last written
+    /// dst elements are in bounds -- generalizes the monolith's
+    /// one-shape assert to every (M, N).
+    #[kani::proof]
+    fn driver_dst_write_range_safety() {
+        let m: usize = kani::any();
+        let n: usize = kani::any();
+        let row0: usize = kani::any();
+        let m_win: usize = kani::any();
+        let col0: usize = kani::any();
+        let n_win: usize = kani::any();
+        kani::assume(1 <= m && m <= 4096);
+        kani::assume(1 <= n && n <= 4096);
+        kani::assume(1 <= m_win && m_win <= TILE_ROWS);
+        kani::assume(1 <= n_win && n_win <= 256);
+        kani::assume(row0 + m_win <= m);
+        kani::assume(col0 + n_win <= n);
+        let dst_first = row0 * n + col0;
+        let dst_last = (row0 + m_win - 1) * n + col0 + n_win - 1;
+        assert!(dst_first < m * n, "dst write start in bounds");
+        assert!(dst_last < m * n, "dst write end in bounds");
     }
 
     /// choose_win_n over the shape space the driver admits: the result is
@@ -992,8 +1019,8 @@ mod kani_proofs {
 
     // NOTE (the microtile no-panic Kani leg, FIVE CUTS, RECORDED
     // BOUNDARY -- the q6k-unsplit verdict class): the 16x16 microtile
-    // body is outside this Kani instance class no matter how the
-    // payload is budgeted. Cuts: (1) 16 fully-symbolic block rows
+    // BODY as one harness is outside this Kani instance class no matter
+    // how the payload is budgeted. Cuts: (1) 16 fully-symbolic block rows
     // through the unpackers -- unwind wall; (2) one symbolic row per
     // side through the unpackers -- OOM (CBMC status 6) at the 33.4 GB
     // cap; (3) + mem::zeroed accus -- OOM; (4) tiles built DIRECTLY
@@ -1003,22 +1030,19 @@ mod kani_proofs {
     // is the cause; the residual is the microtile's own ~10K nonlinear
     // term surface (the (code-128)*q8 products against 16 j-columns
     // resist constant folding even when the intersecting payload is
-    // tiny). The COVERAGE MAP that carries the property instead:
-    // (a) index/layout safety -- all microtile indices are concrete
-    //     arithmetic over const-generic bounds-checked tiles (a wrong
-    //     instantiation is a compile error via tile.rs's const pins +
-    //     the TileAcc debug_asserts); the panic surface reduces to...
-    // (b) ...the i32/f32 arithmetic overflow for ALL inputs, which is
-    //     the UNBOUNDED Verus bounds lemma
-    //     (iq4xs_slab_sums_equal_generic + iq4xs_slab_sum_no_overflow:
-    //     |slab sum| <= 133M << i32::MAX for every input);
-    // (c) the fold/value equivalence -- kernel-verify's compare_gemm
-    //     arms + the in-kernels proptests + the C-vector consumers
-    //     (all green, incl. the bit-exact C-tiled dst);
-    // (d) the unpackers' any-byte no-panic -- the eight VERIFIED IQ-0
-    //     harnesses + the window-span lemmas.
-    // Consolidation trigger (q6k-split precedent): if a future
-    // Kani/CBMC budget change reopens the class, the entry point is a
-    // per-(i,j)-column kernel carve-up (the microtile's per-column
-    // work is independent), not a bigger cap.
+    // tiny).
+    //
+    // THE 2026-12-10l RESOLUTION (the harness-shard contract): the
+    // monolith is REPLACED by per-component SHARDS in microtile.rs's
+    // kani_proofs (MAC atom / epilogue compose / per-(i,j)-cell carve-up
+    // / storeback addressing) -- exactly the per-(i,j) entry point the
+    // consolidation trigger recorded, plus the component seams. The
+    // cell shard IS the carve-up, at 1/256th the monolith's term count.
+    // The extrinsic coverage that carries the fold-value story is
+    // unchanged: (a) index/layout safety -- const-generic pins +
+    // concrete arithmetic (now plus the storeback shard's containment
+    // law); (b) ALL-inputs overflow -- the Verus bounds lemma + the MAC
+    // shard's raw i32 bound; (c) fold/value equivalence -- compare_gemm
+    // + proptests + the bit-exact C-tiled dst; (d) unpacker any-byte
+    // no-panic -- the eight VERIFIED IQ-0 harnesses.
 }

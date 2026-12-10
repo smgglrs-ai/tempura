@@ -1487,4 +1487,25 @@ mod kani_proofs {
         let mut t: TileSrc0<4, 1, NB_IQ4_XS> = TileSrc0::zeroed();
         unpack_iq4_xs(rows, 2, 3, &mut t);
     }
+
+    /// The span-precondition shard (2026-12-10l split: this component was
+    /// previously only exercised incidentally, via the concrete window
+    /// shape above): `check_src0_span` ACCEPTS every window the driver
+    /// can legally hand it -- n_rows within the tile ROWS bound,
+    /// row_stride >= slabs, rows_len covering the (rows-1)*stride+slabs
+    /// span -- for ALL such shapes (no panic; the rejection side is the
+    /// assert's own fail-closed text, pinned by the unit tests).
+    #[kani::proof]
+    fn src0_span_check_accepts_valid_windows() {
+        let rows_len: usize = kani::any();
+        let row_stride: usize = kani::any();
+        let n_rows: usize = kani::any();
+        let slabs: usize = kani::any();
+        kani::assume(1 <= n_rows && n_rows <= 256);
+        kani::assume(1 <= slabs && slabs <= 16);
+        kani::assume(row_stride >= slabs && row_stride <= 64);
+        kani::assume(rows_len >= (n_rows - 1) * row_stride + slabs);
+        kani::assume(rows_len <= 1 << 22);
+        check_src0_span(rows_len, row_stride, n_rows, slabs);
+    }
 }
