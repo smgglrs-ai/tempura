@@ -978,24 +978,29 @@ mod kani_proofs {
         assert!(e >= lo && e < hi);
     }
 
-    /// Frame encode/decode roundtrip at bounded sizes (the header/tag
-    /// arithmetic class the wire's receiver trusts).
+    /// Frame encode/decode roundtrip (the header/tag arithmetic class
+    /// the wire's receiver trusts). CONCRETE shapes + the symbolic meta
+    /// word: the earlier symbolic-(n_rows, row_elems) form built the
+    /// inputs with Vec::extend over Range<usize> whose LENGTH was
+    /// symbolic — the same dynamic-Vec/unwind wall class as the
+    /// dispatch harness (documented; length math stays asserted per
+    /// shape + exhaustively unit-gated).
     #[kani::proof]
     fn kani_frame_roundtrip_bounded() {
-        let n_rows: usize = kani::any_where(|n| *n <= 2);
-        let row_elems: usize = kani::any_where(|r| *r >= 1 && *r <= 2);
-        let ids: Vec<u32> = (0..n_rows).map(|i| i as u32 * 3).collect();
-        let rows: Vec<f32> = (0..n_rows * row_elems)
-            .map(|i| crate::schedule::prng_f32(7, 3, i as usize))
-            .collect();
-        let meta: u64 = kani::any();
-        let f = frame_bytes(meta, &ids, &rows, row_elems);
-        assert_eq!(f.len(), frame_len(n_rows, row_elems));
-        let (m2, ids2, rows2, re) = frame_parse(&f);
-        assert_eq!(m2, meta);
-        assert_eq!(ids2, ids);
-        assert_eq!(rows2, rows);
-        assert_eq!(re, row_elems);
+        for (n_rows, row_elems) in [(0usize, 4usize), (1, 1), (2, 2), (3, 4)] {
+            let ids: Vec<u32> = (0..n_rows).map(|i| i as u32 * 3).collect();
+            let rows: Vec<f32> = (0..n_rows * row_elems)
+                .map(|i| crate::schedule::prng_f32(7, 3, i as usize))
+                .collect();
+            let meta: u64 = kani::any();
+            let f = frame_bytes(meta, &ids, &rows, row_elems);
+            assert_eq!(f.len(), frame_len(n_rows, row_elems));
+            let (m2, ids2, rows2, re) = frame_parse(&f);
+            assert_eq!(m2, meta);
+            assert_eq!(ids2, ids);
+            assert_eq!(rows2, rows);
+            assert_eq!(re, row_elems);
+        }
     }
 
     /// SUB-HARNESS: the dispatch-target invariants (never ship to self;
