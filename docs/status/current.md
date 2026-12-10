@@ -288,6 +288,33 @@ Commit 94177ca (code) + this entry (docs).)**
   window's item — NOT executed this round. Fishtank left clean (no
   cbmc/cargo residue, timeout kill propagated; load re-closed to
   ~18 after the window).**
+- **(10) CALIBRATION LANDED (2026-12-10, pre-dawn micro-round): the
+  item-(9) fix class EXECUTED at commit 268fcef — both harnesses
+  calibrated per the recorded recipe, ONE attempt each, staging
+  pushed, NOT yet run (no fishtank window). (a) q4k twin: production
+  assume fences on the f32 layer — a_scale finite |.|<=1, gsums
+  finite |.|<=32 (the quantize_row_q8 derivation at the |a|<=1 seed
+  class), so every epilogue term stays <= ~2.5e11 and the 16-term
+  result <= ~2e12, far under f32::MAX — no intermediate reaches inf,
+  the NaN property class is unreachable; block bytes + a_q8 remain
+  FULLY symbolic (the load-bearing layout content). (b) q6k twin:
+  BOTH halves up front — the f80fda4 every-4th-element
+  symbolic-count reduction (64 of 256 floats symbolic, all four
+  y_off/+32/+64/+96 term streams keep their 1-in-4 share, the lifted
+  256-trip init loop lifting unwind 40 -> 262) PLUS the |a|<=1
+  fence (prop_q6k_dot_block_bounded_inputs_finite: per-term
+  |a*d*sc*q| <= 65504*128*32 ~ 2.7e8). (c) THE WATCHER RAN, NO
+  WINDOW: 8 probes 06:11->07:34 (10-min cadence + one 5-min edge
+  probe); load 15-19 sustained through the night, the one dip
+  (~07-09, the lighter gemma eval) rebounded to 15+ each time a new
+  foreign eval seeded (3 PIDs observed); the <=2 precedent window
+  class never opened. Both harnesses stand STAGED+QUEUED at 268fcef
+  for the next window: sync kani-displace-w1 to the tip and run one
+  at a time under `bash -c 'ulimit -v 33400000; timeout 2400 cargo
+  kani --package tempura-kernels -Z unstable-options
+  --ignore-global-asm --harness <name>'` (2400s cap per harness, the
+  round contract), re-checking load between. Fishtank untouched this
+  round (worktree still at abae552; nothing ran, no residue).**
 
 **STATUS 2026-12-10e (branch `ggml-displace` — THE WAVE-2 OPENER, both
 delivered legs: (A) the DEAD-CODE DISPOSITION EXECUTED — all ten
