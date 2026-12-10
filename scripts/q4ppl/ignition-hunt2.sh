@@ -37,22 +37,23 @@ stop_churn() {
 
 one_run() { # $1=tag  $2..=env
     local tag=$1; shift
-    env TEMPURA_PPL_CHUNKS=2 TEMPURA_PPL_OFFSET=17 TEMPURA_NO_LLAMA=1 \
+    env TEMPURA_PPL_CHUNKS=${CHUNKS:-2} ${PPL_OFFSET:+TEMPURA_PPL_OFFSET=$PPL_OFFSET} TEMPURA_NO_LLAMA=1 \
         TEMPURA_PPL_DUMP_LOGPROBS="$RD/$tag.lp.txt" \
         "$@" "$BIN" "$MODEL" "$CORPUS" > "$RD/$tag.log" 2>&1
 }
 
-diff_pair() { # py: file a, file b -> prints "ndiffs first inflight_pos dlp"
-    python3 - "$1" "$2" <<'PYEOF'
+diff_pair() { # py: file a, file b -> per-chunk-session ignition census
+    python3 - "$1" "$2" "${CHUNKS:-2}" <<'PYEOF'
 import sys
 def lp(p):
     return [float(x) for x in open(p).read().split()]
 a=lp(sys.argv[1]); b=lp(sys.argv[2])
 d=[(i,x,y) for i,(x,y) in enumerate(zip(a,b)) if x!=y]
+chunks=sorted({i//255+1 for i,_,_ in d})
 if d:
-    print(f"{len(d)} {d[0][0]%255} {d[0][2]-d[0][1]:+.6f}")
+    print(f"{len(d)} {','.join(map(str,chunks))} {d[0][2]-d[0][1]:+.6f} {d[0][0]%255}")
 else:
-    print("0 -1 0.000000")
+    print("0 - 0.000000 0")
 PYEOF
 }
 
@@ -68,9 +69,13 @@ churn-repro)
     for p in $(seq 1 "$N_PAIRS"); do
         one_run "c${p}a"
         one_run "c${p}b"
-        R=$(diff_pair "$RD/c${p}a.lp.txt" "$RD/c${p}b.lp.txt")
-        echo "pair $p: ${R%% *} diffs (first in-chunk pos: $(echo $R | cut -d' ' -f2), dlp $(echo $R | cut -d' ' -f3))"
-        [ "${R%% *}" != "0" ] && { ignited=$((ignited+1)); echo "  IGNITED pair $p"; cp "$RD/c${p}a.log" "$RD/ignited-a.log"; cp "$RD/c${p}b.log" "$RD/ignited-b.log"; }
+        R=$(diff_pair "$RD/c${p}a.lp.txt" "$RD/c${p}b.lp.txt"); set -- $R
+        echo "pair $p: diffs=$1 ignited-chunks=$2 first-in-chunk-pos=$4 dlp=$3"
+        if [ "$1" != "0" ]; then
+            ignited=$((ignited+1))
+            echo "  IGNITED pair $p (chunks $2)"
+            cp "$RD/c${p}a.log" "$RD/ignited-a.log"; cp "$RD/c${p}b.log" "$RD/ignited-b.log"
+        fi
     done
     stop_churn
     echo "=== churn-repro done: $ignited/$N_PAIRS pairs ignited ==="
@@ -94,16 +99,16 @@ poison-hunt)
         one_run "p_$pool" TEMPURA_Q4_POISON=1 TEMPURA_Q4_POISON_POOLS="$pool"
         R=$(diff_pair "$RD/ref.lp.txt" "$RD/p_$pool.lp.txt")
         set -- $R
-        echo "pool $pool: diffs=$1 first-in-chunk-pos=$2 dlp=$3"
+        echo "pool $pool: diffs=$1 first-chunks=$2 first-in-chunk-pos=$4 dlp=$3"
     done
     one_run p_fresh TEMPURA_Q4_POISON=1 TEMPURA_Q4_POISON_FRESH=1
     R=$(diff_pair "$RD/ref.lp.txt" "$RD/p_fresh.lp.txt"); set -- $R
-    echo "all-pools+fresh: diffs=$1 first-in-chunk-pos=$2 dlp=$3"
+    echo "all-pools+fresh: diffs=$1 first-chunks=$2 first-in-chunk-pos=$4 dlp=$3"
     echo "--- A/B within a poisoned pool (environmental-stale discriminator):"
     for pool in q4 gdn qsa mla; do
         one_run "pa_$pool" TEMPURA_Q4_POISON=1 TEMPURA_Q4_POISON_POOLS="$pool"
         R=$(diff_pair "$RD/p_$pool.lp.txt" "$RD/pa_$pool.lp.txt"); set -- $R
-        echo "pool $pool A/B: diffs=$1 first-in-chunk-pos=$2"
+        echo "pool $pool A/B: diffs=$1 first-chunks=$2 first-in-chunk-pos=$4"
     done
     echo "=== poison-hunt done ==="
     ;;
