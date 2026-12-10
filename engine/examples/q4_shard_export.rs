@@ -365,9 +365,9 @@ fn main() {
         b[kv_start..o].to_vec()
     };
     let n_kv: u64 = {
+        // header: [magic u32][version u32][tensor_count u64][kv_count u64]
         let b: &[u8] = &shards[0].bytes;
-        let mut o = 8usize;
-        rd_u64(b, &mut o)
+        u64::from_le_bytes(b[16..24].try_into().unwrap())
     };
     let mut hdr: Vec<u8> = Vec::new();
     hdr.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
