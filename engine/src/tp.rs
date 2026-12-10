@@ -3183,3 +3183,62 @@ mod tests {
         }
     }
 }
+
+/// Round 28: the head-padding window schedule is pure integer arithmetic
+/// (the fixed-dims + no-symbolic-heap class). Bounded Kani harnesses for
+/// `real_count` and the group-preserving window construction.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// The real occupancy of a padded window: no panics, real in
+    /// [1, loc], prefix containment (lo + real <= dim), and the pad-only
+    /// rank (lo >= dim) is an error exactly.
+    #[kani::proof]
+    fn real_count_bounded_prefix() {
+        let dim: usize = kani::any();
+        let loc: usize = kani::any();
+        let rank: usize = kani::any();
+        kani::assume(dim >= 1 && dim <= 512);
+        kani::assume(loc >= 1 && loc <= 256);
+        kani::assume(rank <= 7);
+        kani::assume(rank * loc <= 512);
+        match real_count(dim, loc, rank) {
+            Ok(real) => {
+                let lo = rank * loc;
+                assert!(lo < dim);
+                assert!(real >= 1 && real <= loc);
+                assert!(lo + real <= dim);
+            }
+            Err(_) => {
+                assert!(rank * loc >= dim);
+            }
+        }
+    }
+
+    /// The group-preserving construction (kv_loc = ceil(KV/world),
+    /// heads_loc = group * kv_loc): windows cover the real heads, the
+    /// padded count is a world-multiple, distinct ranks' windows are
+    /// disjoint, and rank 0 is never pad-only.
+    #[kani::proof]
+    fn padded_window_construction_bounded() {
+        let kv: usize = kani::any();
+        let group: usize = kani::any();
+        let world: usize = kani::any();
+        kani::assume(kv >= 1 && kv <= 32);
+        kani::assume(group >= 1 && group <= 8);
+        kani::assume(world >= 2 && world <= 8);
+        let h = group * kv;
+        let kv_loc = kv.div_ceil(world);
+        let heads_loc = group * kv_loc;
+        assert!(heads_loc * world >= h);
+        assert!(kv_loc * world >= kv);
+        assert!(heads_loc * world - h < heads_loc);
+        let r1: usize = kani::any();
+        let r2: usize = kani::any();
+        kani::assume(r1 < world && r2 < world && r1 != r2);
+        assert!(r1 * heads_loc + heads_loc <= r2 * heads_loc
+            || r2 * heads_loc + heads_loc <= r1 * heads_loc);
+        assert!(real_count(h, heads_loc, 0).is_ok());
+    }
+}
