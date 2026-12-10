@@ -5,7 +5,8 @@
 use std::path::Path;
 
 fn main() {
-    let path = Path::new(&std::env::args().nth(1).expect("usage: q4_meta <model.gguf>"));
+    let model_path = std::env::args().nth(1).expect("usage: q4_meta <model.gguf>");
+    let path = Path::new(&model_path);
     let gguf =
         tempura_engine::gguf_loader::GgufLoader::from_file_quantized(path).expect("parse gguf");
     let cfg = &gguf.config;
