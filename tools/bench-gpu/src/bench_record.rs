@@ -27,7 +27,13 @@ use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-pub const BENCHES: &[&str] = &["real-model", "batch"];
+pub const BENCHES: &[&str] = &[
+    "real-model",
+    "batch",
+    "ab-repro",
+    "decode-ops",
+    "kv-swap-ab",
+];
 
 /// One NaN-tolerant logits fingerprint, exactly as the benches print it
 /// (bits_sum over f32 bit patterns + total_cmp argmax + explicit NaN count).
@@ -57,6 +63,50 @@ pub struct BatchRow {
     pub verified: bool,
 }
 
+/// One bench-ab-repro scenario: the per-step logits checksums of one run
+/// (or of the S0 comparison target) plus its verdict vs S0.  The A/B
+/// divergence battery is deterministic by design, so checksums are
+/// EXACT-OR-FAIL and `identical` is the standing gate's expectation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct AbScenario {
+    pub name: String,
+    /// per-step u64 wrap-add checksums of the f32 logits bit patterns
+    pub checksums: Vec<u64>,
+    /// checksums == S0's, elementwise (S0 itself records identical=true)
+    pub identical: bool,
+    /// 1-based step of the first divergence (None = identical or length-only)
+    pub first_divergence: Option<usize>,
+}
+
+/// One bench-decode-ops arm: a single bit-exactness / class-band /
+/// determinism comparison against CPU math or a twin kernel.  `ok` is the
+/// arm's verdict (EXACT-OR-FAIL); `bad`/`n` pin the mismatch census;
+/// `bits_sum` (f32 wrap-add bit checksum of the compared GPU buffer where
+/// the arm holds one) pins numerics WITHIN the tolerance band too -- an arm
+/// can pass its band while silently drifting, and the fingerprint catches
+/// that class.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct DecodeOpsArm {
+    pub name: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bad: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits_sum: Option<u64>,
+}
+
+/// One kv-swap A/B battery client: the sha256 of its decoded text.  The
+/// battery compares run A vs run B BY RECORD (A's record becomes the
+/// baseline for B's at the join) in addition to the textual cmp.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct KvSwapArm {
+    pub client: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct BenchRecord {
     pub schema: u32,
@@ -79,6 +129,9 @@ pub struct BenchRecord {
     pub batch_sizes: Option<Vec<usize>>,
     /// bench-batch: TEMPURA_BENCH_ONLY_M, if set (a single-m divergence hunt)
     pub only_m: Option<usize>,
+    /// bench-ab-repro: decode steps per scenario (TEMPURA_AB_STEPS default 12)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_steps: Option<usize>,
     // --- numerics: EXACT-OR-FAIL against the baseline ---
     /// bench-real-model single-token probe fp (the standing "decode" fingerprint)
     pub probe_fp: Option<Fingerprint>,
@@ -89,6 +142,15 @@ pub struct BenchRecord {
     // --- batch rows (per-M fingerprints, exact-or-fail) ---
     #[serde(default)]
     pub batch_rows: Vec<BatchRow>,
+    // --- ab-repro scenarios (exact-or-fail) ---
+    #[serde(default)]
+    pub ab_scenarios: Vec<AbScenario>,
+    // --- decode-ops arms (exact-or-fail) ---
+    #[serde(default)]
+    pub decode_ops: Vec<DecodeOpsArm>,
+    // --- kv-swap A/B per-client output hashes (exact-or-fail) ---
+    #[serde(default)]
+    pub kv_swap: Vec<KvSwapArm>,
     // --- timing: INFORMATIONAL (warn outside the band, never fail) ---
     pub prefill_tok_s: Option<f64>,
     pub decode_tok_s: Option<f64>,
@@ -111,11 +173,15 @@ impl BenchRecord {
     }
 
     /// Number of exact-or-fail checks this record pins (fingerprints +
-    /// batch-row fingerprints).  A baseline must pin at least one.
+    /// batch-row fingerprints + ab-repro scenarios + decode-ops arms +
+    /// kv-swap client hashes).  A baseline must pin at least one.
     pub fn pinned_checks(&self) -> usize {
         self.probe_fp.is_some() as usize
             + self.prefill_fp.is_some() as usize
             + self.batch_rows.len()
+            + self.ab_scenarios.len()
+            + self.decode_ops.len()
+            + self.kv_swap.len()
     }
 }
 
@@ -130,6 +196,7 @@ pub struct ShapeKey {
     pub bench_decode: Option<usize>,
     pub batch_sizes: Option<Vec<usize>>,
     pub only_m: Option<usize>,
+    pub ab_steps: Option<usize>,
 }
 
 impl ShapeKey {
@@ -142,6 +209,7 @@ impl ShapeKey {
             bench_decode: r.bench_decode,
             batch_sizes: r.batch_sizes.clone(),
             only_m: r.only_m,
+            ab_steps: r.ab_steps,
         }
     }
 }
@@ -392,6 +460,12 @@ pub fn evaluate_against_baseline(
                 bshape.only_m, rshape.only_m
             ));
         }
+        if bshape.ab_steps != rshape.ab_steps {
+            reasons.push(format!(
+                "ab_steps {:?} != {:?}",
+                bshape.ab_steps, rshape.ab_steps
+            ));
+        }
         checks.push(check(
             "shape",
             Status::Fail,
@@ -444,6 +518,121 @@ pub fn evaluate_against_baseline(
                 &format!("batch[M={}]", brow.m),
                 Status::Fail,
                 "missing row in record (FAIL-CLOSED: never skipped)".to_string(),
+            )),
+        }
+    }
+
+    // --- ab-repro scenarios: every baseline scenario must be present ------
+    for sar in &baseline.ab_scenarios {
+        let what = format!("ab_scenario[{}]", sar.name);
+        match record.ab_scenarios.iter().find(|r| r.name == sar.name) {
+            Some(r) => {
+                if sar.checksums == r.checksums {
+                    checks.push(check(
+                        &format!("{what}.checksums"),
+                        Status::Pass,
+                        format!("{} steps, exact", r.checksums.len()),
+                    ));
+                } else {
+                    let first = sar
+                        .checksums
+                        .iter()
+                        .zip(&r.checksums)
+                        .position(|(a, b)| a != b);
+                    checks.push(check(
+                        &format!("{what}.checksums"),
+                        Status::Fail,
+                        match first {
+                            Some(i) => format!(
+                                "baseline != record, first divergence at step {} (EXACT-OR-FAIL: deterministic)",
+                                i + 1
+                            ),
+                            None => "baseline != record (length) (EXACT-OR-FAIL)".to_string(),
+                        },
+                    ));
+                }
+                exact_bool(&format!("{what}.identical"), sar.identical, r.identical, &mut checks);
+            }
+            None => checks.push(check(
+                &what,
+                Status::Fail,
+                "missing scenario in record (FAIL-CLOSED: never skipped)".to_string(),
+            )),
+        }
+    }
+
+    // --- decode-ops arms: every baseline arm must be present --------------
+    for oar in &baseline.decode_ops {
+        let what = format!("decode_ops[{}]", oar.name);
+        match record.decode_ops.iter().find(|r| r.name == oar.name) {
+            Some(r) => {
+                exact_bool(&what, oar.ok, r.ok, &mut checks);
+                if let Some(b) = oar.bad {
+                    match r.bad {
+                        Some(g) => exact_u64(&format!("{what}.bad"), b, g, &mut checks),
+                        None => checks.push(check(
+                            &format!("{what}.bad"),
+                            Status::Fail,
+                            "missing in record (FAIL-CLOSED)".to_string(),
+                        )),
+                    }
+                }
+                if let Some(b) = oar.n {
+                    match r.n {
+                        Some(g) => exact_u64(&format!("{what}.n"), b, g, &mut checks),
+                        None => checks.push(check(
+                            &format!("{what}.n"),
+                            Status::Fail,
+                            "missing in record (FAIL-CLOSED)".to_string(),
+                        )),
+                    }
+                }
+                if let Some(b) = oar.bits_sum {
+                    match r.bits_sum {
+                        Some(g) => exact_u64(&format!("{what}.bits_sum"), b, g, &mut checks),
+                        None => checks.push(check(
+                            &format!("{what}.bits_sum"),
+                            Status::Fail,
+                            "missing in record (FAIL-CLOSED)".to_string(),
+                        )),
+                    }
+                }
+            }
+            None => checks.push(check(
+                &what,
+                Status::Fail,
+                "missing arm in record (FAIL-CLOSED: never skipped)".to_string(),
+            )),
+        }
+    }
+
+    // --- kv-swap A/B clients: per-client output hashes exact --------------
+    for kar in &baseline.kv_swap {
+        let what = format!("kv_swap[{}]", kar.client);
+        match record.kv_swap.iter().find(|r| r.client == kar.client) {
+            Some(r) => {
+                if kar.sha256 == r.sha256 {
+                    checks.push(check(
+                        &format!("{what}.sha256"),
+                        Status::Pass,
+                        format!("{}.. (exact)", &r.sha256[..8.min(r.sha256.len())]),
+                    ));
+                } else {
+                    checks.push(check(
+                        &format!("{what}.sha256"),
+                        Status::Fail,
+                        format!(
+                            "baseline {} != record {} (EXACT-OR-FAIL: the A/B byte-identity gate)",
+                            kar.sha256, r.sha256
+                        ),
+                    ));
+                }
+                exact_u64(&format!("{what}.bytes"), kar.bytes, r.bytes, &mut checks);
+            }
+            None => checks.push(check(
+                &what,
+                Status::Fail,
+                "missing client in record (FAIL-CLOSED: never skipped)".to_string(),
             )),
         }
     }
@@ -568,10 +757,14 @@ mod tests {
             bench_decode: Some(50),
             batch_sizes: None,
             only_m: None,
+            ab_steps: Some(12),
             probe_fp: Some(fp(203820431232949)),
             prefill_fp: Some(fp(170541132943326)),
             prefill_det_ok: Some(true),
             batch_rows: Vec::new(),
+            ab_scenarios: Vec::new(),
+            decode_ops: Vec::new(),
+            kv_swap: Vec::new(),
             prefill_tok_s: Some(9860.0),
             decode_tok_s: Some(216.0),
             ttft_p50_ms: Some(51.0),
@@ -827,5 +1020,171 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "batch[M=2].verified" && c.status == Status::Fail));
+    }
+
+    // ---- ab-repro -----------------------------------------------------------
+
+    fn ab(name: &str, checksums: Vec<u64>, identical: bool) -> AbScenario {
+        AbScenario {
+            name: name.into(),
+            checksums,
+            identical,
+            first_divergence: None,
+        }
+    }
+
+    #[test]
+    fn ab_repro_identical_scenarios_pass_and_divergence_fails() {
+        let cs: Vec<u64> = vec![11, 22, 33];
+        let mut b = baseline();
+        b.bench = "ab-repro".into();
+        b.probe_fp = None;
+        b.prefill_fp = None;
+        b.ab_scenarios = vec![ab("S0", cs.clone(), true), ab("S1", cs.clone(), true)];
+
+        let mut r = record();
+        r.bench = "ab-repro".into();
+        r.ab_scenarios = vec![ab("S0", cs.clone(), true), ab("S1", cs.clone(), true)];
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(out.passed, "{:#?}", out.checks);
+
+        r.ab_scenarios[1] = ab("S1", vec![11, 99, 33], false);
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(!out.passed);
+        assert!(out.checks.iter().any(|c| c.name == "ab_scenario[S1].checksums"
+            && c.status == Status::Fail
+            && c.detail.contains("step 2 (1-based)")));
+        // the identical flag mismatch also fails
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "ab_scenario[S1].identical" && c.status == Status::Fail));
+    }
+
+    #[test]
+    fn ab_repro_missing_scenario_fails_closed() {
+        let cs: Vec<u64> = vec![11, 22, 33];
+        let mut b = baseline();
+        b.bench = "ab-repro".into();
+        b.probe_fp = None;
+        b.prefill_fp = None;
+        b.ab_scenarios = vec![ab("S3", cs, true)];
+        let mut r = record();
+        r.bench = "ab-repro".into();
+        r.ab_scenarios = Vec::new();
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(!out.passed);
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "ab_scenario[S3]" && c.detail.contains("FAIL-CLOSED")));
+    }
+
+    // ---- decode-ops ---------------------------------------------------------
+
+    fn op(name: &str, ok: bool, bits_sum: Option<u64>) -> DecodeOpsArm {
+        DecodeOpsArm {
+            name: name.into(),
+            ok,
+            bad: Some(0),
+            n: Some(4096),
+            bits_sum,
+        }
+    }
+
+    #[test]
+    fn decode_ops_arm_pass_fail_and_missing() {
+        let mut b = baseline();
+        b.bench = "decode-ops".into();
+        b.probe_fp = None;
+        b.prefill_fp = None;
+        b.decode_ops = vec![op("rope table path", true, Some(12345)), op("paged attn TC ident", true, None)];
+
+        let mut r = record();
+        r.bench = "decode-ops".into();
+        r.decode_ops = vec![op("rope table path", true, Some(12345)), op("paged attn TC ident", true, None)];
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(out.passed, "{:#?}", out.checks);
+
+        // a silently-drifted-but-in-band arm fails on bits_sum
+        r.decode_ops[0] = op("rope table path", true, Some(999));
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(!out.passed);
+        assert!(out.checks.iter().any(|c| c.name == "decode_ops[rope table path].bits_sum"
+            && c.status == Status::Fail));
+
+        // an arm that failed its own gate
+        r.decode_ops[0] = op("rope table path", false, Some(12345));
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(!out.passed);
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "decode_ops[rope table path]" && c.status == Status::Fail));
+
+        // a record missing an arm the baseline pins
+        r.decode_ops.pop();
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(!out.passed);
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "decode_ops[paged attn TC ident]" && c.detail.contains("FAIL-CLOSED")));
+    }
+
+    // ---- kv-swap-ab ---------------------------------------------------------
+
+    #[test]
+    fn kv_swap_client_hash_exact_or_fail() {
+        let arm = |sha: &str, bytes: u64| KvSwapArm {
+            client: "c0".into(),
+            sha256: sha.into(),
+            bytes,
+        };
+        let mut b = baseline();
+        b.bench = "kv-swap-ab".into();
+        b.probe_fp = None;
+        b.prefill_fp = None;
+        b.kv_swap = vec![arm("aaaa1111", 1024)];
+
+        let mut r = record();
+        r.bench = "kv-swap-ab".into();
+        r.kv_swap = vec![arm("aaaa1111", 1024)];
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(out.passed, "{:#?}", out.checks);
+
+        r.kv_swap = vec![arm("bbbb2222", 2048)];
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(!out.passed);
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "kv_swap[c0].sha256" && c.status == Status::Fail));
+
+        // a missing client = FAIL-CLOSED, never "skipped"
+        r.kv_swap = Vec::new();
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(!out.passed);
+        assert!(out
+            .checks
+            .iter()
+            .any(|c| c.name == "kv_swap[c0]" && c.detail.contains("FAIL-CLOSED")));
+    }
+
+    #[test]
+    fn decode_ops_arms_count_as_pinned_checks() {
+        // a decode-ops baseline with arms but no fingerprints is NOT vacuous
+        let mut b = baseline();
+        b.bench = "decode-ops".into();
+        b.probe_fp = None;
+        b.prefill_fp = None;
+        b.decode_ops = vec![op("rope table path", true, Some(1))];
+        assert_eq!(b.pinned_checks(), 1);
+        let mut r = record();
+        r.bench = "decode-ops".into();
+        r.decode_ops = vec![op("rope table path", true, Some(1))];
+        let out = evaluate_against_baseline(&r, &b, 1.40);
+        assert!(out.join_error.is_none());
+        assert!(out.passed, "{:#?}", out.checks);
     }
 }
