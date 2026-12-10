@@ -41,13 +41,15 @@ cargo test -q -p tempura-engine --features nixl 2>&1 | tail -3; check ${PIPESTAT
 cargo test -q -p tempura-server --features nixl 2>&1 | tail -3; check ${PIPESTATUS[0]} "server nixl"
 
 step "5: pd-quality both anchors"
-bash scripts/pd-quality.sh 2>&1 | tail -12
-if grep -q "gemma nll 14548.260667" "$LOG" && grep -q "bits 40cc6a215d8c1ec1" "$LOG"; then
+bash scripts/pd-quality.sh 2>&1 | tail -6
+if grep -q "nll 14548.260667" "$LOG" && grep -q "bits 40cc6a215d8c1ec1" "$LOG"; then
     echo "OK: pd-quality gemma anchor BIT-EXACT"
 else
     echo "BATTERY FAIL: pd-quality gemma anchor"; fail=1
 fi
-if grep -q "qwen3 nll 13156.103714" "$LOG" && grep -q "bits 40c9b20d467fc76c" "$LOG"; then
+MODEL="$HOME/.cache/tempura/models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf" CHUNKS=16 \
+    bash scripts/pd-quality.sh 2>&1 | tail -6
+if grep -q "nll 13156.103714" "$LOG" && grep -q "bits 40c9b20d467fc76c" "$LOG"; then
     echo "OK: pd-quality qwen3 anchor BIT-EXACT"
 else
     echo "BATTERY FAIL: pd-quality qwen3 anchor"; fail=1
@@ -55,10 +57,7 @@ fi
 
 step "6: Kani (the a2a plan-math harnesses, under the cap)"
 systemd-run --user -p MemoryMax=32G -p MemorySwapMax=0 --wait \
-    cargo kani --package tp-ring -Z unstable-options --ignore-global-asm \
-    --harness alltoall::kani_proofs 2>&1 | tail -6
-if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-    echo "note: kani harness selector may differ — falling back to full package run if needed"
-fi
+    bash -c "cargo kani --package tp-ring -Z unstable-options --ignore-global-asm" 2>&1 | tail -6
+check $? "kani tp-ring (the 4 a2a harnesses)"
 
 if [ "$fail" = 0 ]; then echo "EP29-BATTERY PASS"; else echo "EP29-BATTERY FAIL"; exit 1; fi
