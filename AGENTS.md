@@ -550,12 +550,17 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   contiguous-only — untouched).
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.  KV-pool pressure handling
-  (2026-12-09, branch livelock): growth headroom is best-effort
-  (exact-need fallback; the 2x target capped at the pool total), all
-  pool-pressure gates are CONTIGUITY-AWARE (largest free run, not the
-  page count), admission yields to swapped sequences and carries an
-  aggregate oversubscription guard (residents finish before new
-  resumes — queueing, not thrash), runs allocate worst-fit (from the
+  (2026-12-09, branch livelock + 2026-12-10 swapfix): growth headroom
+  is best-effort (exact-need fallback; the 2x target capped at the
+  pool total), all pool-pressure gates are CONTIGUITY-AWARE (largest
+  free run, not the page count), admission yields to swapped
+  sequences and carries an aggregate oversubscription guard
+  (residents finish before new resumes — queueing, not thrash — with
+  a SOLO FLOOR: no residents ⇒ a swapped session resumes whenever its
+  run fits; without the floor the 768-token headroom term alone
+  starved every swapped session on pools smaller than want+headroom —
+  the 2026-12-10 kv-swap regression, guard extracted pure +
+  unit-pinned), runs allocate worst-fit (from the
   largest free run), un-fittable requests fail fast with a clean
   error, and a stall timeout (TEMPURA_ENGINE_STALL_TIMEOUT_SECS,
   default 300) turns any remaining no-progress state into a clean
@@ -2039,10 +2044,10 @@ fingerprints for gemma-4-E2B-it-Q4_K_M, DeepSeek-V2-Lite-Q4_K_M,
 Ternary-Bonsai-2-4B-Q2_0. NOT seeded: qwen4-35B — its bench-real-model
 probe PANICS (qsa_topk n_visible=0 at the position-0 lone-token shape;
 recorded engine bug, docs/status 2026-12-10 (4)); the kv-swap A/B
-battery is RED on main independent of the migration (the swap-in
-resume path never re-admits swapped sessions with free pages —
-reproduced on main with the pre-migration script; docs/status
-2026-12-10 (5)).
+battery's swap-in starvation (never re-admits swapped sessions on
+pools smaller than want+headroom; docs/status 2026-12-10 (5)) was
+FIXED 2026-12-10b, branch swapfix — both batteries GREEN again
+(mini + full 6-client validate, f16 + e4m3).
 Sanitizer gate (GPU host): `bash scripts/sanitizer-gate.sh` (on fishtank,
 repo root) runs compute-sanitizer memcheck over bench-probe-q4k-batch,
 bench-probe-q6k-batch and bench-decode-ops, plus racecheck/initcheck on

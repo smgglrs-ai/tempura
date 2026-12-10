@@ -1,4 +1,98 @@
-**STATUS 2026-12-10 (branch `benchmig`: the benchport follow-ups CLOSED —
+**STATUS 2026-12-10b (branch `swapfix`: THE kv-swap SWAP-IN STARVATION
+FIXED — the benchmig round's standing-engine-regression finding, closed.
+Root cause: the livelock round's aggregate oversubscription guard
+(round 2, f587a87) demanded resident + want + pages_for(768) ≤ pool
+total with NO floor — on any pool smaller than want+headroom that
+condition is UNSATISFIABLE, so a swapped-out session was NEVER
+re-admitted: the 700-token mini pool is 60 pages, the 768-token
+headroom alone is 48, and serve-B sat at pages=0 with free_pages=60 ==
+total FOREVER while the (correct) swapped-first admission gate held
+everything else back — the whole engine starved until the stall
+timeout failed the clients. The full 6-client kv-swap A/B validate is
+GREEN again on f16 AND e4m3, byte-identical 6/6 each.)**
+
+- **(0) ROOT CAUSE (candidate (b) of the hunt, confirmed; (a)/(c)/(d)
+  dismissed with evidence).** The fix restores the TLA+ SwapIn
+  liveness contract verbatim: the model's SwapIn is enabled whenever a
+  slot is free; the implementation's anti-thrash guard is a STRICTER
+  heuristic (its purpose: resume into a pool where residents+
+  candidate+growth fit, else the c=8 shapes swap-out-all/swap-in-all
+  at 0.3 tok/s) — but a heuristic that isunsatisfiable on small pools
+  is not a heuristic, it is a starvation edge the model does not have.
+  (a) the swapped-first gate worked exactly as designed (it is WHY
+  nothing else was admitted — swapped IDs were populated by
+  mark_swapped on every swap-out); (c) the contiguity gate passed
+  (largest free run == the whole 60-page pool ≥ want 29 pages);
+  (d) swap_in exists and is bit-exact — it simply was never invoked
+  (`[swap] in` count 0 in serve-B). The regression window: the guard
+  was born in f587a87 (2026-12-08 round 2) and its gate list did not
+  include the kv-swap batteries; the last recorded mini PASS was
+  2026-11-22.
+- **(1) THE FIX** (server/src/engine_task.rs, one decision function):
+  `swap_in_admissible(resident, want, headroom, total, largest_run)` —
+  the anti-thrash guard OR a SOLO FLOOR: when the pool has NO
+  residents, "let the residents finish first" is vacuous and the
+  resume proceeds whenever the contiguous run fits (the +256-token
+  resume margin unchanged). Progress guarantee: residents finish by
+  supposition, hence any swapped session with want ≤ total is resumed
+  no later than the first residents-empty tick — the WF(SwapIn) shape.
+  The guard decision is extracted PURE + pinned by a unit test on the
+  exact regression shape (pool 60, want 29, headroom 48: solo resident
+  must resume; residents present + overflow must queue; solo but run
+  too small must wait). Admission's own idle-pool floor (the 700-token
+  note in the r587a87 gate) already had this shape — try_swap_ins
+  simply never got its twin. PRE-EXISTING, RECORDED (not fixed here):
+  the HTTP layer's acquire_slot admits eagerly (batch-slot-capped,
+  pool-blind), bypassing the engine's swapped-first gate — new
+  arrivals can still take capacity before a swapped session resumes;
+  with the floor this delays but can no longer STARVE (the swapped
+  session resumes at the next residents-empty tick, and the battery
+  shapes are fine). Full swapped-first enforcement at acquire_slot is
+  a follow-up if a workload ever needs it.
+- **(2) GATES (fishtank, release builds, the swapfix worktree).**
+  - kv-swap-ab-mini ×2: textual A1==A2==B byte-identical AND the
+    benchmig record join PASS (`record join A1-vs-B: PASS`); run B's
+    serve log shows the fix path firing — the same 74-token/
+    32-page victim that starved pre-fix now logs `[swap] in: ...
+    device_cs=...001 EXACT` instead of sitting at pages=0.
+  - **kv-swap-ab-validate (the standing bar, was RED): PASS on f16
+    AND e4m3** — 6/6 clients byte-identical per arm, 3 swaps exercised
+    per run B, zero stalls.
+  - Server suite 84/0 (cutile, release) + 82/0 (default features);
+    engine suite 370/0 (cutile,oxide-gemv, release, --test-threads=1).
+  - TLC BatchScheduler.cfg: clean (211 distinct states, invariants +
+    AllEventuallyResolved + SwappedEventuallyResumes) — the extended
+    model NEEDED NO CHANGE: it already carried the re-admission edge
+    and liveness property the implementation violated.
+  - Stall-timeout behavior PRESERVED: stalled_ids + the failure path
+    untouched; the un-fittable fast-fail untouched.
+- **(3) THE LIVELOCK DOUBLE-CHECK (the required non-regression of
+  c4fa056's own cures) — within-window pair, contended box, honest
+  reading.** The other session's CPU batteries ran throughout
+  (load avg 8-11), degrading BOTH arms far below the 12-09 quiet-box
+  records (fixed: 15/23 successful, 0 errored, ITL p50 4.9 s; vs the
+  12-09 fixed record 39/40, ITL p50 53 ms). The PRE-FIX CONTROL (main
+  8682bb2, same window, same config): 7/22 successful, 8 ERRORED,
+  TTFT p50 190 s — WORSE than the fixed tree. The livelock cures'
+  invariants hold on the fixed tree in both sweeps: NO requeue/
+  deferral storm (server logs 4-5 KB vs the base's 6.7 GB / 22.9M
+  lines), aggregate swap counts single-digit (7/8B-sweep, 0/hybrid),
+  every unresolved request failed CLEANLY via the stall timeout (the
+  designed failure path, 503/SSE error), zero hard errors. My fix
+  provably never fired in the 8B sweep (0 `[swap] in` lines) and the
+  hybrid had 0 swaps at all — the slowdown is box contention, not
+  reopened thrash. Hybrid c=4 (Bonsai-4B): fixed 14/18 vs pre-fix
+  12-09 base 8/14 and fixed 24/24 quiet-box; not re-run pre-fix in
+  window (the 8B pair carries the discrimination).
+- **(4) Logs / artifacts (fishtank)**: /tmp/opencode/swapfix-{mini,
+  mini2,validate-f16,validate-e4m3,engine-suite2,gllm-8b-c8,gllm-hyb-c4,
+  gllm-8b-c8-PREFIX}.log; mini artifacts /tmp/kv-swap-mini.mQCBMf;
+  validate artifacts /tmp/kv-swap-ab.{ncdv7k f16,hPoSyg e4m3}; the
+  guidellm reports under /data/guidellm-datasets/data/<tag>/reports/
+  (wikitext-c8-20261210-{035735 fixed,043406 prefix}.json — the
+  within-window pair).
+
+
 the record migration extended to bench-ab-repro + bench-decode-ops, the
 kv-swap A/B batteries now join via bench-gate-join, baselines seeded for
 the other fingerprint models (gemma-4-E2B / DeepSeek-V2-Lite / Bonsai-2-4B),
