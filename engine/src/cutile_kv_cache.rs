@@ -2129,6 +2129,72 @@ mod tests {
         pool.lock().unwrap().free_pages_alloc(grown.unwrap());
     }
 
+    /// COMPACTION COST PROBE (run explicitly: `cargo test -- --ignored
+    /// relocate_cost_probe --nocapture`).  Times the real compaction
+    /// relocation (enqueue + device copy, synchronized) at Llama-8B
+    /// serving geometry (f16 pool, 32 layers, kv_dim 1024 = 128
+    /// KiB/token) across victim sizes -- the µs/MB numbers that feed
+    /// the trigger policy's cost accounting (docs/status 2026-12-10).
+    #[test]
+    #[ignore]
+    fn relocate_cost_probe() {
+        let stream = make_stream();
+        let (n_layers, kv_dim) = (32usize, 1024usize);
+        for tokens in [512usize, 2048, 8192] {
+            let mut config = ModelConfig::tiny_test();
+            config.num_layers = n_layers;
+            config.num_kv_heads = 8;
+            config.head_dim = 128;
+            config.max_seq_len = 8192;
+            let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+            // The victim run new_pooled carves: tokens rounded to pages
+            // + the +16-page growth margin.
+            let v_pages =
+                tokens.div_ceil(block_size) + CutileKvCache::GROWTH_HEADROOM_PAGES;
+            // Universe: victim run + a 16-page keeper + an equal hole.
+            let total = 2 * v_pages + 16;
+            let pool = GpuKvPagePool::new_with_dims_dtype(
+                n_layers,
+                kv_dim,
+                total,
+                stream.clone(),
+                KvDtype::F16,
+            )
+            .unwrap();
+            let pool = Arc::new(std::sync::Mutex::new(pool));
+            let mut cache = CutileKvCache::new_pooled(&config, pool.clone(), tokens, stream.clone())
+                .expect("victim run");
+            assert_eq!(cache.run_pages(), v_pages);
+            // Fill the live prefix and upload (the bytes actually moved).
+            for layer in 0..n_layers {
+                for i in 0..tokens * kv_dim {
+                    cache.k_host[layer][i] = i as f32 * 0.25 + layer as f32;
+                    cache.v_host[layer][i] = -(i as f32) * 0.125 - layer as f32;
+                }
+            }
+            cache.advance(tokens);
+            cache.upload_mirror_into_run(cache.base_page()).unwrap();
+            // The hole the plan would pick: reserve the exact target.
+            let target = pool
+                .lock()
+                .unwrap()
+                .alloc_pages_exact(v_pages + 16, v_pages)
+                .expect("hole");
+            let bytes = cache.live_copy_bytes();
+            let t0 = std::time::Instant::now();
+            cache.relocate_to(target).unwrap();
+            let _ = cache.snapshot_stream().synchronize();
+            let us = t0.elapsed().as_micros() as u64;
+            println!(
+                "[cost-probe] victim {tokens} tokens ({v_pages} pages): {bytes} bytes \
+                 in {us} µs = {:.2} GB/s",
+                bytes as f64 / (us.max(1) as f64 * 1e-3)
+            );
+            let cs = cache.device_prefix_bits_checksum(cache.base_page(), tokens);
+            assert_ne!(cs, 0);
+        }
+    }
+
     #[test]
     fn test_gpu_kv_cache_append_and_advance() {
         let config = ModelConfig::tiny_test();
