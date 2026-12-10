@@ -15158,6 +15158,57 @@ mod tests {
         );
     }
 
+    /// Fresh-pool first-token shape (2026-12-10 round): a 1-token
+    /// prompt forwards at position 0 where NO pooled indexer group is
+    /// complete yet (n_visible == 0) -- the device topk kernel and
+    /// pool_scores both refuse n_visible == 0 by contract, so the
+    /// SELECT callers must route to the oracle's tail-only arm. This
+    /// is the bench-real-model position-0 probe / 1-token-prompt
+    /// serving shape (real-model kpool=4: positions 0,1,2).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn test_qwen4_gpu_fresh_pool_first_token() {
+        let run = |kpool: usize| {
+            let cfg = {
+                let mut c = qwen4_tiny_config();
+                c.qwen4.as_mut().unwrap().kpool = kpool;
+                c
+            };
+            let qw = qwen4_random_weights(&cfg, 13);
+            let mut s_cpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+            let mut wrapper = CutileInferenceWrapper::new(cfg.clone());
+            wrapper.load_quantized(qwen4_random_weights(&cfg, 13));
+            assert!(wrapper.gpu_model.is_some(), "GPU model upload failed");
+            let mut s_gpu = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+            // single-token forwards from position 0 through the
+            // n_visible == 0 arm (kpool-1 of them), then past it; the
+            // graph path's warm-up steps ride the same eager arm
+            for tok in [3u32, 9, 5, 7, 1] {
+                let cpu = crate::qwen4::forward_qwen4(
+                    &qw,
+                    &cfg,
+                    cfg.qwen4.as_ref().unwrap(),
+                    &mut s_cpu,
+                    &[tok],
+                );
+                let gpu = wrapper.forward(&mut s_gpu, &[tok]);
+                assert!(gpu.iter().all(|v| v.is_finite()), "NaN/Inf at kpool={kpool}");
+                let max_diff = cpu
+                    .iter()
+                    .zip(gpu.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!("[q4-fresh-pool] kpool={kpool} step logits max |cpu-gpu| = {max_diff:.3e}");
+                assert!(
+                    max_diff <= 1e-3,
+                    "fresh-pool step diverges at kpool={kpool}: {max_diff:.3e}"
+                );
+            }
+        };
+        run(2);
+        run(4);
+    }
+
     /// The GDN prefill device arm (stage 4 round 1): at m>1 the whole
     /// GDN sublayer runs on the device (gates/conv/hist/post-conv/
     /// recurrent/norm_z_sig; the projections ride the bridge's m>1 GEMM
