@@ -33,7 +33,9 @@ PORT=${PORT:-29533}
 W=~/Code/github.com/smgglrs-ai/tempura-tp-ep
 BIN="$W/target/release/examples/ep_gate"
 M=~/models/qwen4
-SPLIT="$M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+# MONO-side full model — the MERGED single file (mmap-typed path; proven
+# bit-identical to the canonical split by q4_shard_export --compare).
+SPLIT=${MODEL:-$M/model.gguf}
 WORK=$(mktemp -d /tmp/opencode/ep-fabric3.XXXX)
 
 [ -f "$M/ep/shard0.gguf" ] || { echo "missing shard0 on 9b99"; exit 1; }
