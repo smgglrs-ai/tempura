@@ -1,4 +1,199 @@
+**STATUS 2026-12-10d (branch `compact`: THE LIVELOCK ROUND'S
+STRUCTURAL FOLLOW-UP LANDED — KV-POOL COMPACTION. Fragmented pools now
+admit/grow VIA A SINGLE-VICTIM RELOCATION instead of deferring: the
+planner picks the smallest relocatable live run with a hole that fits
+it and a strictly-coalescing yield, the engine moves it with one
+stream-ordered D2D pass between forwards. Modeled FIRST (TLA+:
+BatchScheduler gained a concrete page universe, heterogeneous run
+classes, contiguity-gated Admit/SwapIn, the Compact action + the
+FailSwapped stall arm — TLC-clean AND non-vacuous after the coverage
+check caught the uniform-length v1), implemented (plan_compaction /
+alloc_exact_at / relocate_to, cost-aware trigger on the exact
+deferral signature), measured (342-764 GB/s; a worst-case
+serving-shape copy is 167-468 µs = ≤2% of one decode tick — cheaper
+than a SINGLE deferral tick, so the after=1 anti-churn gate is
+strictly conservative), and gated end-to-end (kv-swap A/B f16+e4m3
+byte-identity, the 8B c=8 ctx-8192 sweep with 15 organic compactions
+and a 31 KB log vs the base's 22.9M lines, suites 376/0 + 354/0 +
+85/0 + 82/0, Kani green).)**
+
+- **(0) THE MODEL FIRST (tla/BatchScheduler.tla + .cfg — extended in
+  place, evolved, not scrapped).** The scheduler model now carries a
+  CONCRETE page universe: `owner[p]` per page (sentinel `FREE_PAGE` —
+  the string exists because TLC's frontend cannot parse `-1` in all
+  positions), one contiguous run per running sequence, and
+  HETEROGENEOUS run classes (SMALL_RUNS/{r1,r4} at SMALL_LEN=1 page,
+  LARGE at 2; PAGE_COUNT=10). Admit/SwapIn are CONTIGUITY-gated per
+  the waiter's own class length (the fungible-counter abstraction was
+  the standing model's honest-if-gated fiction; now the count-vs-run
+  gap the livelocks logged is a model STATE). `Compact(r, p)`
+  relocates one live run to a free location with the implementation's
+  exact policy guards: a queued/preempted/swapped waiter blocked by
+  fragmentation, and a STRICTLY-increasing LargestFreeRun (the
+  anti-churn filter; strict increase bounds consecutive compactions,
+  so WF(CompactAction) restores Admit/SwapIn enabledness wherever a
+  compacting move EXISTS — where none does, the new `FailSwapped` arm
+  resolves the wait, honest to the engine: the stall timeout keys on
+  the request payload, not the scheduler state, so SwappedEventually
+  Resumes' resolution set gains `failed`). INVARIANTS:
+  PagesWellFormed (page conservation via the class-sum identity —
+  forces pairwise-disjoint runs = no double-allocation; every running
+  sequence owns exactly one contiguous whole run = no session loses
+  tokens). RESULTS: TLC clean — 274,614 distinct states / depth 17 /
+  all invariants + BOTH liveness properties; action coverage
+  NON-VACUOUS: Compact 4104 firings, FailSwapped 360, FailWaiting
+  35,678. Two model lessons, load-bearing (recorded in the module):
+  (a) the FIRST CUT used one uniform run length and TLC coverage came
+  back Compact 0:0 — with uniform runs every state fragmented enough
+  to block admission has no hole fitting ANY victim; compaction is
+  only meaningful with heterogeneous sizes (the real allocator's
+  victims are smaller runs), (b) TLC cannot evaluate a primed
+  CHOOSE-bearing operator or a primed variable passed as a parameter
+  (`owner'` as `f` → "owner is either undefined") — the geometry
+  operators are parameterized by the PLACEMENT function and Compact's
+  guard evaluates the computable CANDIDATE placement
+  (`LargestRunIn(MoveRun(r, b, p)) > LargestRunIn(owner)`), no primed
+  values in guards at all.
+- **(1) THE IMPLEMENTATION.** `PageRunAllocator::plan_compaction`
+  (pure): smallest-untried-victim selection + smallest-fitting-hole
+  selection, each candidate simulated on a CLONE (alloc_exact_at the
+  destination, free the victim, check largest ≥ need) — NO
+  Vec::sort anywhere: the first Kani attempt hung in CBMC on
+  slice::sort's median3_rec recursion (the standing CBMC-hostility
+  lesson applies to the std sort too), so the policy orders are plain
+  selection loops over fixed-capacity arrays. `alloc_exact_at`
+  carves an exact run (left/right remainders, split-slot handling).
+  `CutileKvCache::relocate_to` moves a run: stream-ordered D2D of the
+  live prefix per layer/K/V (the realloc arm's copy loop, now the
+  shared `d2d_move_live_prefix`), frees the old run, updates
+  base/run/capacity_gen (captured graphs re-capture via the existing
+  capacity-gen check), drops the cached block table. The ENGINE
+  (`server/src/engine_task.rs`): `try_compaction` collects resident
+  victim runs (budget-filtered by `live_copy_bytes`), plans, reserves
+  the EXACT target, relocates, and logs `[compact]` (bytes, µs, GB/s)
+  — then the caller retries. TRIGGER = the exact deferral signature
+  (`need <= free count, largest < need`) on the growth path
+  (ensure_capacity_with_eviction), the admission-requeue path, and
+  the swap-in path; COST-AWARE via `growth_deferrals` (per-id streak:
+  cleared on any success, removed at retirement) — compaction fires
+  only after `TEMPURA_KV_COMPACT_AFTER` (default 1) consecutive
+  deferrals; the requesting session itself may be the victim (its
+  relocation coalesces neighbors — a move the growth-realloc arm
+  cannot express); `TEMPURA_KV_COMPACT_MAX_MB` (default 1024) caps
+  the copy budget; `TEMPURA_NO_KV_COMPACT=1` bisects; the swap-in
+  path skips the streak (a swapped client already paid an eviction
+  and is ITL-stalled — deferral buys nothing there). Swap-in keeps
+  the oversubscription guard + solo floor AFTER a compaction pass,
+  and a failed move releases the reserved target (no page leak).
+- **(2) THE COST ACCOUNTING (fishtank, RTX 5090, f16 pool at
+  Llama-8B serving geometry — 32 layers × kv_dim 1024 = 128
+  KiB/token; `relocate_cost_probe`, engine `--ignored` test,
+  sync-inclusive): 64 MiB in 196 µs (342 GB/s), 256 MiB in 362 µs
+  (741), 1 GiB in 1404 µs (764 — the device's D2D ceiling; small
+  copies are launch-bound). SERVING-SHAPE victims from the 8B sweep
+  logs: 26-137 MB in 167-468 µs per event. THE CROSSOVER: a decode
+  tick is ~21 ms, so ANY realistic compaction copy (≤0.5 ms) costs
+  less than ONE deferral tick — the measured verdict is that
+  compaction pays even at after=0; the shipped default (after=1,
+  spend one cheap deferral first) is therefore strictly
+  conservative anti-churn, not a cost requirement. The first
+  telemetry cut printed enqueue-only µs (165 µs "per 65 MB" = 395
+  TB/s absurdity) — relocated copies are async; the tick's real cost
+  is the device copy, so the telemetry now synchronizes and measures
+  the stream, not the launch loop.
+- **(3) THE GATES (evidence, with the two honest audit notes).**
+  - TLC: clean (above) + coverage non-vacuous. Two intermediate
+    models were REJECTED by the method itself (coverage 0:0; the
+    primed-CHOOSE crash) — recorded so the next extension starts
+    from the right shape.
+  - Suites (fishtank): engine 376/0 (cutile,oxide-gemv, release,
+    --test-threads=1 — includes the NEW GPU test
+    `test_relocate_to_compaction_bit_identity`: fragmented 256-page
+    pool, planning + exact-target reservation + relocation, device
+    bits IDENTICAL before/after, page count conserved, the promised
+    32-run allocable at the end); engine default 354/0; server
+    cutile release 85/0 (includes the compaction_wanted policy pins
+    on the logged signatures); server default 82/0; allocator unit
+    tests 11/11 (carve/split, mid-run exact carve bounds,
+    smallest-victim, smallest-fit, no-move-helps-None).
+  - Kani (`--harness`-targeted, fishtank, MemoryMax=32G caps):
+    `plan_compaction_executable_and_conserving` (the plan allocates,
+    conserves pages, keeps the free list well-formed, delivers its
+    coalescing promise) and `alloc_exact_at_bounds_and_conserving` —
+    both VERIFICATION SUCCESSFUL, real exit 0. **AUDIT NOTE 1
+    (invocation): the first "runs" of these harnesses WERE PHANTOM —
+    plain `systemd-run` does not inherit the working directory (the
+    units died in <1 s in $HOME, "could not find Cargo.toml") and
+    `$?` was the unit START code; the logs held only the unit
+    banner. THE FIX, now the rule for every capped run:
+    `systemd-run --user --pipe --same-dir -p MemoryMax=32G -p
+    MemorySwapMax=0 timeout <T> cargo kani ...` and REQUIRE a
+    "successfully verified harnesses" line (never a bare RC) in the
+    log before recording anything.** AUDIT NOTE 2: the first
+    plan_compaction harness genuinely hung in CBMC on
+    slice::sort's median3_rec — fixed in source (selection loops),
+    not by bounds-fudging.
+  - kv-swap-ab-validate (the standing corruption bar): f16 PASS
+    6/6 clients byte-identical, 3 swaps exercised; e4m3 PASS 6/6,
+    3 swaps. kv-swap-ab-mini ×2: A1==A2==B byte-identical, swap
+    evidence present. The compaction machinery moved KV in these
+    runs and byte-identity held (the mini's serve-B coalesced via a
+    compaction in the v1-era validate logs: `[compact] moved ...
+    32 pages, base 160 -> 0`).
+  - THE LIVELOCK BATTERY: 8B Q4_K_M wikitext c=8 ctx-8192 (the
+    pressure point): **65 successful / 0 errored / 12 cut at
+    max_duration (77 req), TTFT p50 535 ms, ITL p50 29.3 ms** —
+    healthy (the round's fixed-class record: 39/40, TTFT p50 583
+    ms; the base livelock: 22.9M deferral lines, 8/26 hung). The
+    serve log is the discrimination: **15 organic `[compact]`
+    events** (32-to-66-page victims, 26-137 MB, 167-468 µs), a
+    HANDFUL of rate-limited deferral/requeue lines (10 requeue + 2
+    growth-deferral floors), and the residual no-progress requests
+    failed CLEANLY via the untouched stall timeout (503/SSE-error,
+    full retirement) — 31 KB of log, no storm, no panic. Box
+    contention caveat: load 9-14 through the window (the other
+    session's batteries); a first v1 sweep run under self-inflicted
+    load-20 (cuda kani in parallel) was DISCARDED per the
+    within-window rule.
+  - Hybrid c=4 (Bonsai-2-4B, wikitext): **NOT compaction
+    territory — a PRE-EXISTING v1 assert, NULL-CONTROL PROVEN.**
+    Both the branch and the parent ee32d5d (built and swept
+    identically, same window) panic the engine thread at
+    `forward_batch_decode: hybrid models: batch decode is
+    v1-unsupported` the moment two hybrid sessions are decode-ready
+    in one tick (m=2), 2 successful / 198 errored EACH — byte-for
+    byte the same failure. The livelock round's 24/24 was a
+    24-request mix that never co-scheduled two decodes; the
+    current 200-row wikitext derivation does. No regression from
+    this round; the engine-thread panic-isolation gap (the
+    recorded open item) is what turns it into 198 errors.
+    Re-verified untouched: advice-level panic/repro artifacts at
+    scripts/ remain the same shape as the qwen4oom round's.
+  - Stall-timeout semantics: `stalled_ids`/`doomed`/`stall_log`
+    code untouched; the sweep exercised the failure path end-to-end
+    (clean 503/SSE errors); the swapfix regression's pins
+    (swap_in_admissible tests) pass in the 85/0.
+- **(4) RESIDUALS / FOLLOW-UPS (recorded).** (a) the HTTP layer's
+  `acquire_slot` still admits eagerly (pre-existing, batch-slot-
+  capped, pool-blind — compaction makes the engine-side recovery
+  stronger but the swapped-first enforcement question stands);
+  (b) hybrid m>1 decode + engine-thread panic isolation (pre-
+  existing, this round proved the null control); (c) plan_
+  compaction tries single victims only — a full slide compact that
+  reorders ALL live runs is the lever if a single move ever proves
+  insufficient on a real workload (TLC models it as repeated
+  single moves; fine); (d) a [compact]-event counter on /metrics
+  is a small wiring follow-up. WORKFLOW NOTE (honesty): mid-round
+  an over-broad `pkill -f tempura-compact` on fishtank took down
+  the SHARED tmux server (all sessions, including the other
+  session's) — the rule it broke: kill by PID/unit, never by
+  pattern that can match the server's children; the other session
+  respawned via nohup. ALSO fixed this round: the compaction GB/s
+  telemetry divisor (µs→s is 1e-6, not 1e-3 — first cut printed
+  1000x-inflated bandwidths).
+
 **STATUS 2026-12-10c (branch `qsa0fix`: THE benchmig ROUND'S qwen4
+n_visible=0 BLOCKER FIXED — bench-real-model's position-0 probe and the
 n_visible=0 BLOCKER FIXED — bench-real-model's position-0 probe and the
 1-TOKEN-PROMPT SERVING SHAPE both work; the qwen4-35B bench baseline
 SEEDED + independently validated. The panic was real and user-facing:
