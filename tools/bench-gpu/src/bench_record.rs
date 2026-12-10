@@ -1051,9 +1051,13 @@ mod tests {
         r.ab_scenarios[1] = ab("S1", vec![11, 99, 33], false);
         let out = evaluate_against_baseline(&r, &b, 1.40);
         assert!(!out.passed);
-        assert!(out.checks.iter().any(|c| c.name == "ab_scenario[S1].checksums"
-            && c.status == Status::Fail
-            && c.detail.contains("at step 2 (1-based)")));
+        assert!(
+            out.checks.iter().any(|c| c.name == "ab_scenario[S1].checksums"
+                && c.status == Status::Fail
+                && c.detail.contains("at step 2 (1-based)")),
+            "{:#?}",
+            out.checks
+        );
         // the identical flag mismatch also fails
         assert!(out
             .checks
