@@ -396,52 +396,62 @@ mod kani_proofs {
         );
     }
 
-    /// Storeback shard: run_microtile at SYMBOLIC anchors (i0, j0) over
-    /// sentinel-dirty accumulators -- every acc cell OUTSIDE the
-    /// anchored 16x16 window stays bit-identical to its sentinel (the
-    /// containment law: no stray write), every cell INSIDE is the
-    /// sentinel plus the concrete fold (an observable, correctly
-    /// addressed write). Concrete payload keeps the term surface zero
-    /// (the five-cut lesson: symbolic payload inside the loop body is
-    /// the wall class; the addressing law is position-uniform, so the
-    /// 2x2 anchor set on a 32-wide plane exercises every edge).
+    /// Storeback shard: run_microtile at each corner anchor over
+    /// sentinel-dirty accumulators -- the containment law: a symbolic
+    /// SAMPLED cell (si, sj) must be (sentinel + the concrete fold) iff
+    /// inside the anchored 16x16 window, bit-identical to its sentinel
+    /// outside -- proven for ALL cells by the arbitrary sample.
+    /// PROBE-COST RESHAPE (recorded): the first form (symbolic anchors +
+    /// all-1024-cells concrete asserts) timed out at the 240 s probe --
+    /// run_microtile's 256 writes ACROSS SYMBOLIC (i0, j0) bit-blast into
+    /// 256 x 1024-way ite-trees. The reshaped form pins the anchors to
+    /// the 2x2 corner set {0,16}^2 (every writes becomes concrete-indexed
+    /// and folds) and proves the all-cells claim through ONE symbolic
+    /// sample per case; concrete payload keeps the term surface zero (the
+    /// five-cut lesson). The addressing law is position-uniform, so the
+    /// four corner cases on a 32-wide plane exercise every edge.
     #[kani::proof]
     #[kani::unwind(40)]
     fn microtile_storeback_addressing() {
-        let mut t0: TileSrc0<32, 1, NB_IQ4_XS> = TileSrc0::zeroed();
-        let mut t1: TileSrc1<32, 1> = TileSrc1::zeroed();
-        // recognizing concrete payload: code 129 (debiased +1), q8 +1,
-        // scales 1, d 1.0 -> corr = 32 per subblock, macc = 8*32.0,
-        // cell contribution = 256.0 exactly
-        for r in 0..32 {
-            t0.q[r][0] = [129u8; TILE_K];
-            t0.scales[r][0] = [1i32; NB_IQ4_XS];
-            t0.d[0][r] = 1.0;
-            t1.q[r][0] = [1i8; TILE_K];
-            t1.d[0][r] = 1.0;
-        }
-        let mut acc: TileAcc<32> = TileAcc::zeroed();
-        for i in 0..32 {
-            for j in 0..32 {
-                acc.v[i][j] = (i * 32 + j) as f32 + 0.5;
-            }
-        }
-        let a0: usize = kani::any();
-        let b0: usize = kani::any();
-        kani::assume(a0 == 0 || a0 == 16);
-        kani::assume(b0 == 0 || b0 == 16);
-        run_microtile_scalar_iq4xs(&t0, &t1, a0, b0, &mut acc);
-        for i in 0..32 {
-            for j in 0..32 {
-                let sentinel = (i * 32 + j) as f32 + 0.5;
-                let inside = i >= a0 && i < a0 + MICRO && j >= b0 && j < b0 + MICRO;
+        for a0 in [0usize, 16] {
+            for b0 in [0usize, 16] {
+                let mut t0: TileSrc0<32, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+                let mut t1: TileSrc1<32, 1> = TileSrc1::zeroed();
+                // recognizing concrete payload: code 129 (debiased +1),
+                // q8 +1, scales 1, d 1.0 -> corr = 32 per subblock,
+                // macc = 8*32.0, cell contribution = 256.0 exactly
+                for r in 0..32 {
+                    t0.q[r][0] = [129u8; TILE_K];
+                    t0.scales[r][0] = [1i32; NB_IQ4_XS];
+                    t0.d[0][r] = 1.0;
+                    t1.q[r][0] = [1i8; TILE_K];
+                    t1.d[0][r] = 1.0;
+                }
+                let mut acc: TileAcc<32> = TileAcc::zeroed();
+                for i in 0..32 {
+                    for j in 0..32 {
+                        acc.v[i][j] = (i * 32 + j) as f32 + 0.5;
+                    }
+                }
+                run_microtile_scalar_iq4xs(&t0, &t1, a0, b0, &mut acc);
+                // the arbitrary sampled cell: proves the containment law
+                // for EVERY cell of this anchored case
+                let si: usize = kani::any();
+                let sj: usize = kani::any();
+                kani::assume(si < 32 && sj < 32);
+                let sentinel = (si * 32 + sj) as f32 + 0.5;
+                let inside = si >= a0 && si < a0 + MICRO && sj >= b0 && sj < b0 + MICRO;
                 if inside {
-                    assert_eq!(acc.v[i][j], sentinel + 256.0, "in-window cell ({i},{j})");
+                    assert_eq!(
+                        acc.v[si][sj],
+                        sentinel + 256.0,
+                        "in-window cell ({si},{sj}) at anchor ({a0},{b0})"
+                    );
                 } else {
                     assert_eq!(
-                        acc.v[i][j].to_bits(),
+                        acc.v[si][sj].to_bits(),
                         sentinel.to_bits(),
-                        "out-of-window cell ({i},{j}) must be untouched"
+                        "out-of-window cell ({si},{sj}) must be untouched at anchor ({a0},{b0})"
                     );
                 }
             }
