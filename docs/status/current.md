@@ -1,3 +1,29 @@
+**STATUS 2026-12-10e (MERGE — THE UVWIRE / CRITERION (c) LANDED ON MAIN at
+f34c079, --no-ff after THREE sync cycles + the orchestrator-sequenced wait
+for the parallel tp-pad merge to land first). main moved three times
+mid-round (prefix2 + benchmig, then kv-swap + qsa0fix, then tp-pad head
+padding) — every merge tree-diff-disjoint from the crates/tp-ring surface
+(engine KV-cache/server, tools/bench-gpu, engine/src/tp.rs head padding
+respectively); the only content conflicts were docs/status/current.md,
+resolved by keeping EVERY 2026-12-10 head entry in order. The full r28
+battery re-ran GREEN at the FINAL synced tip 53f5a40 (UVWIRE-BATTERY
+PASS): workspace build + tests (excl bench-gpu), tp-ring default + nixl
++ uverbs unit + combined-feature build, TP-RING-LOCAL NIXL N=2/3/4
+unregressed, engine nixl, server nixl, pd-quality BOTH anchors
+BIT-EXACT vs mono — gemma nll 14548.260667 (bits 40cc6a215d8c1ec1) +
+qwen3 16-chunk nll 13156.103714 (bits 40c9b20d467fc76c), 0 NaN
+everywhere. The cross-wire byte equivalence (7f6a24d2379b08ba N=2 /
+d20a63f0dcb8bb23 N=3 — both wires byte-identical at the same shape) and
+the head-to-head table (uverbs wins every decode-class collective
+2.7-5.2x; 256 KiB ~6.0 GB/s vs nixl 0.77-1.07) are in the merge message
+and the branch entry below. NIXL/UCX STAYS THE DEFAULT; the flip
+mechanism (TEMPURA_RING_WIRE=nixl|uverbs) is designed, not wired — the
+production-flip decision is the user's, with the four recorded
+prerequisites (tag width beyond 2^24, QP reconnect generations,
+comp-channel arm, R1-bounded ack plain-writes). Recorded follow-ups
+from the merged entry: the flip itself, and the v0 limits (2^24 seg
+lifetime, seg <= 256 KiB) if a long-lived TP server adopts the wire.**
+
 **STATUS 2026-12-10 (branch `tp-uverbs-wire`: CRITERION (c) CLOSED — the
 UvWire, RingWire over the pure-Rust uverbs transport, gated bit-exact at
 N=2 one node + the fabric pair; the head-to-head completes the spike's
