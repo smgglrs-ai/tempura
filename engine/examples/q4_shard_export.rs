@@ -50,19 +50,21 @@ fn fused_experts(name: &str, dims: &[u64]) -> Option<(String, &'static str, usiz
         return None;
     }
     let stem = name.strip_suffix(".weight")?;
-    let (proj, e) = stem.split_once("_exps")?;
-    if !e.is_empty() {
-        return None; // pre-split form
+    if !stem.ends_with("_exps") {
+        return None; // pre-split form ("_exps.{e}")
     }
-    let blk = stem.strip_prefix("blk.")?;
-    let blk = blk.split('.').next()?;
-    let p = match proj {
-        "ffn_gate" => "ffn_gate",
-        "ffn_up" => "ffn_up",
-        "ffn_down" => "ffn_down",
-        _ => return None,
+    let tail = stem.strip_prefix("blk.")?;
+    let blk = tail.split('.').next()?.to_string();
+    let p = if stem.ends_with("ffn_gate_exps") {
+        "ffn_gate"
+    } else if stem.ends_with("ffn_up_exps") {
+        "ffn_up"
+    } else if stem.ends_with("ffn_down_exps") {
+        "ffn_down"
+    } else {
+        return None;
     };
-    Some((blk.to_string(), p, dims[2] as usize))
+    Some((blk, p, dims[2] as usize))
 }
 
 struct Args {
