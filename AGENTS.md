@@ -187,8 +187,69 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   fix on the way: Q4K/Q6K shards ride get_q4k/get_q6k, not get_typed
   (the 32B Q4_K_M's shards were "missing"); tp_gate --quant loads via
   the mmap-typed loader (the f32 dequant of a 32B is 131 GB — OOM).
+  ROUND 28 (2026-12-10, branch tp-pad): HEAD PADDING closed the round-27
+  model-choice wall — Megatron's `heads % world == 0` is GONE. Every
+  rank runs GROUP-PRESERVING UNIFORM CEIL WINDOWS: kv_heads_loc =
+  ceil(KV/world), heads_loc = (H/KV) * kv_heads_loc (the GQA ratio
+  preserved by construction — the local blockwise map IS the global
+  map per window; Verus padded_real_ranges_* + gqa_lands_in_rank
+  prove real coverage/disjointness + the landing property). Pad slots
+  are the tail rank's window suffix: q/k/v carry synthesized ZERO rows
+  (all-zero ggml blocks = scale 0 = exact zeros), the attention runs
+  the padded grid (finite: uniform softmax over zero pad kv rows), the
+  kv cache stores the padded envelope, and o_proj/down/gate/up slice
+  their REAL window prefix — pad outputs are never read downstream.
+  The ring carries no padding. The quantized store raises inter_loc to
+  the ggml block size (32B: 8534 -> 8704) so down k-splits stay
+  block-aligned; FFN conservation stays EXACT. The reference threads
+  each shard's OWN stamped dims. GATED: Qwen3-32B-Q4_K_M AT WORLD 3
+  over the three-GB10 verbs fabric BIT-EXACT ×2 (fp
+  a1827d1dd35fa6d2, TP-WIRE3-PIPELINE PASS; greedy 295 == mono;
+  per-rank weights 7.19/7.19/6.73 GiB = +6.8% total vs mono, the
+  +12.5% living only on q/k/v rows + kv-cache slots; prefill TP=3
+  197.4 s vs mono 318.7 s = 1.61x; TP=2 175.9 s = 1.87x — the third
+  node buys MEMORY, not prefill throughput: the ring protocol plateau),
+  + the unit battery (padded==unpadded per-rank bit-exact; world-3
+  non-divisible heads f32+Q8_0 bit-exact; 32B-shape validation +
+  pad-only-rank rejection) + engine-nixl 358/0 + server-nixl 95/0 +
+  tp-server-equivalence PASS + the 135M world-3 and 32B world-2
+  standing gates byte-identical (df530471c914f3c9 / c9875dccd4c97b7e)
+  + pd-quality gemma exact. HONEST: gemma-3-1b stays out at world 3
+  (4 heads -> pad-only rank; the load rejection fires); a d33b
+  world-3 nixl-teardown malloc_consolidate note + a GB10 32B
+  MONO-quantized m=1 decode SIGSEGV (repro'd, outside the sharded
+  path; see docs/status 2026-12-10) are recorded for their owners.
 
 **tp-uverbs SPIKE — CLOSED (GO) (branch tp-uverbs, 2026-12-09): the pure-Rust /dev/infiniband/uverbs* write-ABI transport in crates/tp-ring (feature `uverbs`, zero deps) — kernel-validated control plane (12 ABI bugs fixed, kernel-source-cited), loopback probe 5/5, the hand-off CQE gap CLOSED as the mlx5 CQ pow2(entries+1) sizing bug, cross-node RUST stream GREEN over WRITE_WITH_IMM: 9.4-12.0 GB/s (best 11.95, C-libibverbs twin 12.09) + small-write completion latency 3.5 µs p50 poll / 13.2 µs event vs the ~65 µs nixl chain (~18x); verdict GO for the full pure-Rust transport round — the report + the two residual anomaly risks (R1 plain-write large-burst, R2 racy withheld tail ≥512KiB) are in docs/status/tp-uverbs-spike.md.**
+
+**UVWIRE — criterion (c) CLOSED (branch tp-uverbs-wire, 2026-12-10): the
+RingWire ON the uverbs transport — `crates/tp-ring/src/uvwire.rs` (feature
+`uverbs`, zero new deps) + the gate/bench twin binary `tp-uvring`.
+WRITE_WITH_IMM delivers payload AND the tag in one op: the peer's CQ IS
+the arrival queue, the imm IS the notification (encode imm = (lo<<8) |
+(count-1): one CQE delivers a whole merged run's tag range — round-24
+coalescing natively). One bidirectional RC QP pair per neighbor (succ QP
+sends data; pred QP receives imm + sends the plain 8-B acks; a single RQ
+QP at N=2). The R1/R2 envelope is preserved BY CONSTRUCTION: every imm
+write capped at 256 KiB / 256 segs (runs split at segment boundaries),
+acks are the only plain writes (8 B, ≤16 in flight), window stays
+driver-MAX_OUTSTANDING=64 — bind() fails loudly beyond. No bootstrap or
+engine changes: the RDMA record [qpn|gid|rkeys] rides RankEntry md/md_p
+(mixed-wire peers fail on the magic); TEMPURA_RING_SUCC_DEV/PRED_DEV pin
+devices (raw uverbs routes by dgid+sgid_index, exact the way UCX never
+was). GATED BIT-EXACT: the pure unit gates (imm/split_run/record,
+no-RDMA); the in-process N=2 wire pair on real QPs; multi-process
+loopback N=2/3/4 (UVWIRE-LOCAL PASS); FABRIC gate2 ×3 + gate3
+(UVWIRE-FABRIC PASS — the N=3 checksum d20a63f0dcb8bb23 is
+BYTE-IDENTICAL to the round-27 NIXL wire's, the cross-wire equivalence);
+v0 limits: 2^24 segment lifetime per link (imm width — a long-lived TP
+server would need it widened) and seg_elems*4 ≤ 256 KiB. NIXL stays the
+DEFAULT wire; the flip is the user's call on the head-to-head
+(docs/status/current.md, 2026-12-10). IF THE FLIP COMES, the designed
+follow-ups are: per-peer CQ sizing (512 entries per link), the reconnect
+story (QP rebind on peer restart — the wire trait has flush_grace but no
+generation epochs), and comp-channel arm for blocked-wait serving
+threads.**
 
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary

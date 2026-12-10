@@ -31,3 +31,10 @@ required-features = ["nixl"]
 name = "tp-uv"
 path = "src/bin/tp-uv.rs"
 required-features = ["uverbs"]
+
+# The gate/bench binary over the UvWire (criterion (c)): interface-compatible
+# with `tp-ring` so scripts and the head-to-head treat both wires the same.
+[[bin]]
+name = "tp-uvring"
+path = "src/bin/tp-uvring.rs"
+required-features = ["uverbs"]
