@@ -544,7 +544,7 @@ pub fn evaluate_against_baseline(
                         Status::Fail,
                         match first {
                             Some(i) => format!(
-                                "baseline != record, first divergence at step {} (EXACT-OR-FAIL: deterministic)",
+                                "baseline != record, first divergence at step {} (1-based, EXACT-OR-FAIL: deterministic)",
                                 i + 1
                             ),
                             None => "baseline != record (length) (EXACT-OR-FAIL)".to_string(),
@@ -1053,7 +1053,7 @@ mod tests {
         assert!(!out.passed);
         assert!(out.checks.iter().any(|c| c.name == "ab_scenario[S1].checksums"
             && c.status == Status::Fail
-            && c.detail.contains("step 2 (1-based)")));
+            && c.detail.contains("at step 2 (1-based)")));
         // the identical flag mismatch also fails
         assert!(out
             .checks
