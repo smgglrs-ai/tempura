@@ -74,13 +74,15 @@ cleanup() {
 trap cleanup EXIT
 run_rank() { # rank host coord model log
     local r=$1 host=$2 coord=$3 model=$4 log=$5
+    local dbg=""
+    if [ -n "${TEMPURA_A2A_DBG:-}" ]; then dbg=" TEMPURA_A2A_DBG=1"; fi
     if [ "$host" = localhost ]; then
         env TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 \
-            "$BIN" rank --rank "$r" --world "$N" --coord "$coord" --model "$model" \
+            $dbg "$BIN" rank --rank "$r" --world "$N" --coord "$coord" --model "$model" \
             --tokens "$TOK" --decode "$DEC" --seg-bytes "$SEG" --slots "$SLOTS" > "$log" 2>&1 &
         pids+=($!)
     else
-        ssh "$host" "cd \"$W\" && export TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 && \"$BIN\" rank --rank $r --world $N --coord $coord --model \"$model\" --tokens $TOK --decode $DEC --seg-bytes $SEG --slots $SLOTS" > "$log" 2>&1 &
+        ssh "$host" "cd \"$W\" && export TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1$dbg && \"$BIN\" rank --rank $r --world $N --coord $coord --model \"$model\" --tokens $TOK --decode $DEC --seg-bytes $SEG --slots $SLOTS" > "$log" 2>&1 &
         pids+=($!)
     fi
 }
