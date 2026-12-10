@@ -186,6 +186,9 @@ fn main() {
             // rank comparing the distributed result against the locally
             // computed order-faithful reference (tp_ring::alltoall::
             // ep_reference — mono semantics). No model, no forward.
+            // --bench K repeats the whole exchange K times at m=1 (the
+            // DECODE cadence — round/meta continuity across many steps).
+            let iters = a.bench.max(1);
             let m = a.tokens.max(1);
             let n_experts = 64usize.max(a.world as usize * 9);
             let k = 3usize;
@@ -250,36 +253,78 @@ fn main() {
             }
             let expected = tp_ring::alltoall::ep_reference(m, h, &items);
 
-            // distributed run
-            let mut rows = vec![0f32; m * h];
-            ep.dispatch(&input, m, n_experts, &selected, &mut rows)
+            // distributed run (repeated: the decode cadence)
+            for it in 0..iters {
+                let m_i = if iters == 1 { m } else { 1usize };
+                let selected: Vec<Vec<usize>> = (0..m_i)
+                    .map(|t| (0..k).map(|i| (t * 7 + i * 5) % n_experts).collect())
+                    .collect();
+            let mut rows = vec![0f32; m_i * h];
+            ep.dispatch(&input[..m_i * h], m_i, n_experts, &selected, &mut rows)
                 .unwrap();
             // dispatch integrity: received rows are the home's bytes
-            for t in 0..m {
+            for t in 0..m_i {
                 let expect: Vec<f32> = (0..h)
                     .map(|j| tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j))
                     .collect();
                 assert_eq!(
                     &rows[t * h..(t + 1) * h],
                     &expect[..],
-                    "selftest dispatch must deliver the home row bytes"
+                    "selftest dispatch must deliver the home row bytes (iter {it})"
                 );
             }
-            let mut out = vec![0f32; m * h];
-            let mine = items[a.rank as usize].clone();
-            ep.combine(m, &mine, &mut out).unwrap();
-            for t in 0..m {
-                assert_eq!(
-                    &out[t * h..(t + 1) * h],
-                    &expected[t][..],
-                    "selftest combine must match the order-faithful reference (rank {} token {})",
-                    a.rank,
-                    t
-                );
+                // items for THIS iteration's selection
+                let mut mine: Vec<(usize, Vec<f32>)> = Vec::new();
+                {
+                    let (lo, hi) = ep.block();
+                    for e in lo..hi {
+                        for t in 0..m_i {
+                            if selected[t].contains(&e) {
+                                mine.push((t, contrib(t, e)));
+                            }
+                        }
+                    }
+                }
+                let mut expected_i: Vec<Vec<f32>> = vec![vec![0f32; h]; m_i];
+                {
+                    // fold all ranks' items in (rank, e) order
+                    let mut contributions: Vec<Vec<(usize, Vec<f32>)>> =
+                        vec![Vec::new(); a.world as usize];
+                    for r in 0..a.world as usize {
+                        let (lo, hi) =
+                            tp_ring::alltoall::expert_block(n_experts, r as u32, a.world);
+                        for e in lo..hi {
+                            for t in 0..m_i {
+                                if selected[t].contains(&e) {
+                                    contributions[r].push((t, contrib(t, e)));
+                                }
+                            }
+                        }
+                    }
+                    for rank_items in &contributions {
+                        for (t, row) in rank_items {
+                            for j in 0..h {
+                                expected_i[*t][j] += row[j];
+                            }
+                        }
+                    }
+                }
+                let mut out = vec![0f32; m_i * h];
+                ep.combine(m_i, &mine, &mut out).unwrap();
+                for t in 0..m_i {
+                    assert_eq!(
+                        &out[t * h..(t + 1) * h],
+                        &expected_i[t][..],
+                        "selftest combine mismatch (iter {it}, rank {}, token {})",
+                        a.rank,
+                        t
+                    );
+                }
+                let _ = items;
             }
             let (posted, recv) = ep.wire_bytes();
             println!(
-                "EP-SELFTEST rank {} PASS (m={m} h={h} E={n_experts} k={k}) wire posted={posted} recv={recv} items={}",
+                "EP-SELFTEST rank {} PASS (m={m} iters={iters} h={h} E={n_experts} k={k}) wire posted={posted} recv={recv} items={}",
                 a.rank,
                 ep.rank_items()
             );
