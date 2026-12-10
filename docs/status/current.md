@@ -1,3 +1,161 @@
+**STATUS 2026-12-10e (branch `ggml-displace` — THE WAVE-2 OPENER, both
+delivered legs: (A) the DEAD-CODE DISPOSITION EXECUTED — all ten
+zero-caller items deleted, -1813 lines, every gate green (a881ba0);
+(B) the twice-deferred GB10/a772 RE-GATE RAN — build clean 0 errors,
+--lib 511/0 (1 ignored), NEON vec_dot 4/0, crossval 52/52 STRICT on
+real dotprod hardware, AND it caught a REAL FIND the never-run leg
+had hidden all wave: wave-1 step 8's q4_k twin identity pins broke
+the aarch64 TEST build (a compile-time reference to the x86-only
+vec_dot_avx2 twin behind only a runtime guard) — fixed 689a8c1, the
+dee8309 pattern, predating the deletion. The step-10 Kani pair (B1)
+stays QUEUED: fishtank pinned at load 17-33 on 32 cores at every
+check (its own tempura pd_eval/bench-ab-repro jobs + foreign load —
+never interfered); the warm worktree is fast-forwarded to 689a8c1 so
+only the capped runs remain. The wave-2 list shrinks by two: the
+dead-code item and the NEON/GB10 re-gate are DONE (struck in the
+12-10d entry).)**
+
+- **(0) DELIVERABLE A — THE DEAD-CODE DISPOSITION (commit a881ba0,
+  mechanical, all verification predone; -1813 lines / +2 comment
+  rewrites across three live files; quants_llama_avx.rs the FILE
+  KEPT as the marked IQ-wave reference — only its three dead fns
+  went).**
+  - **Re-verification (the binding rule: check the CURRENT tree
+    before each delete)**: every item re-swept repo-wide
+    (kernels/engine/server/cli/tools/kernel-verify, .rs only)
+    immediately before deletion — ALL TEN zero-caller, and the
+    2026-12-10d line numbers held EXACTLY (no set moved a third
+    time; the earlier rounds' drift did not recur). Re-verification
+    surprises: NONE on the ten themselves — the surprises were the
+    CASCADE items below.
+  - **Deleted (the ten flagged)**: (1) `vec_dot_q4_0_q8_0_vnni`
+    (vec_dot_avx2.rs was :861-895); (2-3)
+    `ggml_vec_dot_{q5,q6}_k_q8_k_avx` + (7)
+    `ggml_vec_dot_q4_k_q8_k_avx` (quants_llama_avx.rs :797-1112, the
+    three contiguous K-quant sections; file header updated to
+    record the deletion); (4-6) the q6k quantized.rs set
+    `q6k_dot_{block_avx2_i16,preq_i16,q8_avx2}` (:1786-1976/:2084-2223);
+    (8) `Q4kGemvJob` (:8-75); (9) `Q4kGemvX8Job` (:118-168); (10)
+    the `gemv_q4k_8x8_{avx2,vnni,dispatch}` micro-tile trio
+    (vec_dot_avx2.rs :1780-2385, the section block).
+  - **CASCADE items the deletions orphaned (deleted as the
+    'now-dead dispatch arms/references' clause)**:
+    `gemv_q4k_8x8_scalar` (the dispatch's fallback arm — zero-caller
+    once trio+tests went); `hsum_i32_128` (quantized.rs, only
+    consumer was q6k_dot_q8_avx2); `make_q4k_from_activation` (an
+    ALREADY-orphan #[allow(dead_code)] test helper inside the gemv
+    test block); the 3 gemv_q4k_8x8 tests; one stale comment
+    ("same parallelism as Q4kGemvJob", quantized.rs, re-pointed).
+  - **KEPT — verifiably at or inside the repack oracle boundary, or
+    not on the list (the 'when in doubt leave it' calls, recorded)**:
+    `gemm_q4k_8x8_scalar` + its 2 tests (the
+    ggml_gemm_q4_K_8x8_q8_K_generic translation — repack-coupled
+    REFERENCE material consumed by the repack tests, NOT the tiled
+    GEMV family); repack.rs `repack_q4k_to_q4kx8`/
+    `quantize_mat_q8k_4x8`; repack_llama/repack_llama2's
+    `ggml_gemm_q4_k_8x8_q8_k*` fns; `q4k_prefill_gemm_x8_range`
+    (the ORACLE boundary itself — the trio's deletion verified
+    disjoint from it: that path routes through repack_llama2, never
+    through vec_dot_avx2's micro-tile fns); the LIVE
+    `q6k_dot_block_avx2` (quantized.rs :1983-class — the wave-2
+    f32-preq admission item, called at three production seams);
+    `vec_dot_q4_k_q8_k_{dispatch,dispatch_pair}` (many live users —
+    Q4kMn jobs, openmp trampolines, the 4x2/4x4 dispatchers).
+  - **Gates at a881ba0**: kernels --lib **590/0** (2 ignored — 593
+    minus the 3 deleted gemv tests, exact); crossval **52/52**
+    STRICT; kernel-verify **44/44**; workspace --exclude bench-gpu
+    **1096/0** (26 ignored — 1099 minus 3, exact); WARNING-NEUTRAL
+    proven by forced-rebuild A/B against HEAD (git-stash cycle,
+    touch lib.rs both arms, identical warning sets — no orphaned
+    helper emitted a new dead-code/unused-import warning). The
+    bisect-wiring child-process tests (TEMPURA_NO_AVX2_{DOT,Q4K,Q6K}
+    / Q5K family pairs) all re-ran green inside --lib — none of the
+    deleted fns sat behind a live dispatch arm.
+
+- **(1) DELIVERABLE B2 — THE GB10/a772 RE-GATE, RUN AT LAST (after
+  three deferred rounds; the queued MERGE GATE for the whole
+  branch).**
+  - **Sync path** (GB10s have no github): bundle from the laptop
+    through ~/git-bundles — 756K full bundle (dee8309..a881ba0:
+    a772's repos carry NO ggml-displace history; tempura-port-merge
+    shares only main ancestry to dee8309) + a 4K incremental
+    (a881ba0..689a8c1 after the find). New worktree
+    ~/Code/github.com/smgglrs-ai/tempura-ggml-displace off
+    tempura-port-merge's object store; resolves the repo's pinned
+    nightly-2026-04-03 aarch64 (the port-round toolchain, verified).
+  - **THE FIND (the re-gate did its job on the first run)**: the
+    aarch64 lib-TEST build FAILED at 689a8c1's parent state with
+    E0425 x2 — quants_llama.rs's wave-1 step-8 twin identity pins
+    (`avx2_q4_k_{lane_reassociation,mins_chain}_counterexample`,
+    923a637) call `vec_dot_avx2::vec_dot_q4_k_q8_k_avx2` with only
+    the RUNTIME guard (`is_x86_avx2` early-return) — on aarch64 the
+    twin is cfg'd out and the compile-time reference breaks.
+    INVISIBLE all wave because this leg never ran (the standing
+    12-10d honest gap). FIXED 689a8c1: both tests gated
+    #[cfg(target_arch = "x86_64")] entirely (the dee8309
+    port-round pattern; the runtime guard kept as the second layer
+    for sub-AVX2 x86 hosts). NOT the deletion's fault — verified
+    the twin (vec_dot_avx2.rs:161) and all deletion ranges are
+    disjoint from the break; the other twin/testing references
+    (bench.rs, mul_mat.rs, vec_dot_avx2's own test mod, kernel-verify)
+    are all x86-gated already (the aarch64 build's complete error
+    list was exactly these two). x86 kernels --lib unchanged
+    **590/0** (2 ignored).
+  - **THE NUMBERS at 689a8c1 on real dotprod hardware (gx10-a772,
+    20-core Grace, load ~0.3 by run time — the 2-node SFT that
+    saturated it all round freed mid-round)**: `cargo build -p
+    tempura-kernels` CLEAN (0 errors); kernels `--lib`
+    **511/0 (1 ignored)** — the aarch64-native test population
+    (the x86-gated tests, the AVX2 class pins, and the deleted gemv
+    tests are absent by design; NOT comparable to the port-round
+    536/0, which was the port-merge TREE); the NEON vec_dot tests
+    **4/0** (q4_0/q4k/q6k/q8_0 neon-vs-generic, + the 1 ignored
+    neon bench); crossval **52/52 STRICT** — the C-vector oracle
+    green on aarch64 too: the wave-1 Q2_K/Q3_K/TQ fixes, the
+    deletions (the deleted fns were never needed on aarch64 —
+    confirmed by build+test), and the wave-1 seams all validated on
+    REAL dotprod hardware. **The merge gate PASSES.** Worktree left
+    checked out at 689a8c1 for cheap re-runs.
+
+- **(2) DELIVERABLE B1 — THE STEP-10 KANI PAIR: STILL QUEUED (the
+  round's one carried debt, unchanged).** Fishtank pinned at load
+  17-33 on 32 cores at every check (01:29-02:00): its own tempura
+  pd_eval + bench-ab-repro jobs from another session (never
+  interfered with) plus foreign load — the capped protocol requires
+  well below core count and never got its window. STAGED so the
+  next window is cheap: the warm worktree
+  ~/Code/github.com/smgglrs-ai/kani-displace-w1 is fast-forwarded
+  to 689a8c1 (fetch via github, no compute spent); what remains is
+  ONLY the capped one-harness-at-a-time runs:
+  `systemd-run --user -p MemoryMax=32G -p MemorySwapMax=0 cargo
+  kani -p tempura-kernels -Z unstable-options --ignore-global-asm
+  --harness flat_index_decomposition_roundtrip` then
+  `--harness par_run_pointer_offsets_in_bounds` (mul_mat.rs kani
+  section; both the round-9 fixed-dims class, seconds-expected).
+  Per the binding instruction, B1+B2 were the round — nothing else
+  was extended into.
+
+- **(3) THE WAVE-2 LIST STATE + tenancy.** Dead-code disposition:
+  DONE (struck in the 12-10d entry + this entry; the iqp_llama.rs/
+  quants_llama_avx.rs reference-file headers stand, the latter now
+  recording the deletion). NEON/GB10 re-gate: DONE (struck; the
+  a772 worktree + bundle trail recorded above). REMAINING wave-2
+  priorities, unchanged order: (1) engine TQ alignment; (2) the
+  f32-activation preq family admission; (3) ~~dead-code~~ done; (4)
+  the par_run safe-chunked-range pool entry; (5) avx-512 arms (no
+  host); (6) ~~NEON re-gate~~ done; (7) the FMA wart; (8) THE IQ
+  WAVE (the biggest measured prize). Plus the 2 step-10 Kani
+  harnesses (staged, above). Tenancy all round: laptop 13-18 GB
+  free at every local cargo, all -j4, no kani/cbmc ever; fishtank
+  untouched beyond git fetch (load 17-33); a772 CPU-only -j8
+  (load 0.3-7.9 during builds), 9b99/d33b never touched. Gates at
+  the round's tip 689a8c1 (x86): kernels --lib 590/0, crossval
+  52/52 STRICT, kernel-verify 44/44, workspace -bench-gpu 1096/0,
+  warning-neutral; (aarch64): build 0 errors, --lib 511/0 (1
+  ignored), NEON vec_dot 4/0, crossval 52/52 STRICT. Commits:
+  a881ba0 (code: the deletion), 689a8c1 (code: the aarch64 test
+  gate), + this entry (docs).
+
 **STATUS 2026-12-10d (branch `ggml-displace` — WAVE-1 STEPS 9+10
 COMPLETE: THE WAVE-1 CLOSER. The two remaining plan items land as one
 round: (9) the IQ/panel dispositions are now WRITTEN DOWN where they
@@ -48,15 +206,15 @@ commit 0e7f0e8 (code) + this entry (docs).)**
     RE-VERIFIED zero-caller against the CURRENT tree** (the step-7
     warning was live: the q6k helpers MOVED — recorded at :1653/:1767/
     :1952 in step 7, now at :1791/:1905/:2090; nothing located at an
-    earlier round's line number was trusted): (1)
-    `vec_dot_q4_0_q8_0_vnni` (vec_dot_avx2:863, step 5); (2)
-    `ggml_vec_dot_q5_k_q8_k_avx` (quants_llama_avx:874, step 6); (3)
-    `ggml_vec_dot_q6_k_q8_k_avx` (quants_llama_avx:984, step 7); (4)
-    `q6k_dot_block_avx2_i16` (quantized.rs:1791, step 7); (5)
-    `q6k_dot_preq_i16` (quantized.rs:1905, step 7); (6)
+    earlier round's line number was trusted): ~(1)
+    `vec_dot_q4_0_q8_0_vnni` (vec_dot_avx2:863, step 5)~; ~(2)
+    `ggml_vec_dot_q5_k_q8_k_avx` (quants_llama_avx:874, step 6)~; ~(3)
+    `ggml_vec_dot_q6_k_q8_k_avx` (quants_llama_avx:984, step 7)~; ~(4)
+    `q6k_dot_block_avx2_i16` (quantized.rs:1791, step 7)~; ~(5)
+    `q6k_dot_preq_i16` (quantized.rs:1905, step 7)~; ~(6)
     `q6k_dot_q8_avx2` (quantized.rs:2090 — its own doc already marked
-    it incorrect-for-multi-layer, step 7); (7)
-    `ggml_vec_dot_q4_k_q8_k_avx` (quants_llama_avx:791, step 8); (8)
+    it incorrect-for-multi-layer, step 7)~; ~(7)
+    `ggml_vec_dot_q4_k_q8_k_avx` (quants_llama_avx:791, step 8)~; ~(8)
     `Q4kGemvJob` (quantized.rs:8 — dispatch_pair user, zero
     instantiation sites; a comment at :6105 cites the name only) +
     `Q4kGemvX8Job` (quantized.rs:121 — zero instantiation; the ONLY
@@ -64,10 +222,12 @@ commit 0e7f0e8 (code) + this entry (docs).)**
     trio (vec_dot_avx2:1793/:2138/:2369) — production-dead AND
     repack-coupled (BlockQ4Kx8); the ORACLE-side
     q4k_prefill_gemm_x8_range -> repack_llama::ggml_gemm_q4_k_8x8_q8_k
-    boundary re-verified UNTOUCHED, re-confirmed this round). Disposition
-    for all eight: DELETION IS WAVE-2'S CALL (they live in live files;
-    each would need its own class measurement if any host ever wires
-    it). `quants_llama_generic`'s second scalar copies keep their
+    boundary re-verified UNTOUCHED, re-confirmed this round~. Disposition
+    for all eight: **DONE 2026-12-10e (commit a881ba0): DELETED -- all ten
+    items (the eight above + the gemv_q4k_8x8 trio) plus the cascade
+    orphans, -1813 lines, every gate green; each item re-verified
+    zero-caller once more immediately before deletion and the 12-10d
+    line numbers held exactly. See the 2026-12-10e entry.** `quants_llama_generic`'s second scalar copies keep their
     step-4 standing (whole file = kept reference).
   - **(c) The step-3 engine TQ incoherence** (loader maps real
     llama.cpp TQ1_0 (id 34, base-3) and bitnet.cpp I2_S (ids 36/39)
@@ -362,17 +522,18 @@ commit 0e7f0e8 (code) + this entry (docs).)**
     admission (q4k_dot_block / q4k_dot_q8_{avx2,vnni} via
     forward_q4k_preq non-quantized + q4k_preq_range_raw + the fused
     qkv jobs + q6k_dot_block_avx2 — live and SIGILL-closed since
-    steps 7-8, own semantics class); (3) the DEAD-CODE DISPOSITION
-    (the eight-item list in (0b) — deletion + the two never-
-    instantiated jobs; each carries its own delete-verify gate);
+    steps 7-8, own semantics class); (3) ~~the DEAD-CODE DISPOSITION~~ **DONE 2026-12-10e (a881ba0) —
+    all ten deleted + cascade orphans, gates green, see that entry**;
     (4) the par_run SAFE-CHUNKED-RANGE POOL ENTRY (the step-10
     judgment call's follow-up: a pool API handing each range a
     pre-split dst subslice, centralizing the last raw casts in the
     pool; worth pairing with a TP-sensitivity gate); (5) the AVX-512
     ARMS (vec_dot_avx2 q4_k avx512/avx512_4x4 — no host today; the
-    table child already skips them loudly); (6) the NEON/GB10
-    RE-GATE still queued at a772 (the aarch64 battery + on-device
-    bit-identity pins — skipped every round on foreign load); (7)
+    table child already skips them loudly); (6) ~~the NEON/GB10
+    RE-GATE~~ **DONE 2026-12-10e on a772: build clean, --lib 511/0
+    (1 ignored), NEON vec_dot 4/0, crossval 52/52 STRICT — plus a
+    REAL FIND (the step-8 twin pins broke aarch64 test-compile, fixed
+    689a8c1; see that entry)**; (7)
     the twice-deferred FMA WART (target_feature on the Q4_K/Q6_K
     twins); (8) THE IQ WAVE (the 44.8x discriminator; panel/tiled
     form; iqp_llama.rs + quants_llama_avx.rs as the shuffled-selections
