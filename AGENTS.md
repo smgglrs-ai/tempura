@@ -940,6 +940,12 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 ## Conventions
 
 - All commits must be signed off (`git commit -s`)
+- **KANI DOES NOT BLOCK ROUNDS (standing policy, EP round 29):** Kani
+  runs in the CI shard under the memory cap, in the tractable
+  pure-integer class only; rounds never wait on Kani. The round gates
+  are the bit-exact order-faithful references, the exhaustive units,
+  Verus (the unbounded pure-integer class), and the real-transport
+  gates.
 - **Push to the branch EVERY COHERENT STEP (the restart-survival rule);
   and NEVER respond to an editing mistake with a rewrite** — an
   editing artifact (duplicated hunks, mangled blocks) is fixed by

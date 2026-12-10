@@ -172,16 +172,26 @@ semantics. Recorded in AGENTS.md alongside the other standing rules.**
     tests + engine-nixl + server-nixl + workspace tests at the tip
     (fishtank); pd-quality both anchors BIT-EXACT at the tip (gemma nll
     14548.260667 bits 40cc6a215d8c1ec1; qwen3 nll 13156.103714 bits
-    40c9b20d467fc76c); Kani: the 4 new a2a plan-math harnesses (block
-    partition/ownership, frame roundtrip, dispatch-target bounds) with a
-    per-harness MERIT DIAGNOSIS in flight — early evidence: the
-    dispatch-targets form trips a CBMC SliceContains unwind wall (7000+
-    fold iterations under a symbolic home) and the partition form ran
-    30+ min at 9 GB on the shared box (load 25-31 all evening, three
-    foreign agent windows); whether each is a HARNESS-SHAPE wall (the
-    unit gates already prove the same properties at every working shape)
-    is what the bounded per-harness runs decide. The r29 battery
-    (scripts/tp-ep/r29-battery.sh) runs them per-harness under the cap.
+    40c9b20d467fc76c); tp-server-equivalence in the battery's sixth step
+    (the EP round must not regress the TP serving gate).
+    **STANDING POLICY CHANGE (user, at round close): KANI NO LONGER
+    BLOCKS ROUNDS.** The r29-battery carries NO kani step; the 4 new a2a
+    plan-math harnesses (block partition/ownership, frame roundtrip,
+    dispatch-target bounds — crates/tp-ring/src/alltoall.rs, kani_proofs)
+    are WRITTEN with verdicts PENDING IN THE CI SHARD, never
+    round-blocking: per-harness bounded windows on the loaded shared box
+    (load 25-31 all evening) each exceeded 1800s — even the
+    allocation-free own-roundtrip — so the runs were inconclusive
+    between SYMBOLIC-DIM ENCODING blow-up and box-load amplification,
+    with one INTRINSIC finding from the first full-package run: the
+    dispatch-targets harness's Vec-`contains` unrolls CBMC's
+    SliceContains fold past iteration 7000 (a real harness-shape wall;
+    the property itself is proven exhaustively by the unit gates at
+    every working shape — no bounds bug was FOUND in the code under
+    proof). The round gates are the bit-exact order-faithful references,
+    the exhaustive units, Verus (the unbounded pure-integer class), and
+    the real-transport gates; every real protocol bug this phase was
+    caught by exactly those.
 
 - **(8) CAPACITY SEMANTICS V1 (the honest record).** NO-DROP: group
   sizes are bounded by the batch (max_rows at wire bind), the transport
