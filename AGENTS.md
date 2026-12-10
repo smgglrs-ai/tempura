@@ -566,7 +566,33 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   default 300) turns any remaining no-progress state into a clean
   503/SSE-error instead of an infinite hang (EngineEvent::Error).
   tla/BatchScheduler.tla models the failure edges (Reject /
-  FailWaiting / failed set; AllEventuallyResolved liveness).
+  FailWaiting / failed set; AllEventuallyResolved liveness) and
+  (2026-12-10, branch compact) the CONCRETE page universe: owner[p]
+  per page, HETEROGENEOUS run classes (a uniform length made every
+  fragmentation state victim-immovable -- TLC action coverage came
+  back Compact 0:0, the vacuity the coverage check exists to catch),
+  contiguity-gated Admit/SwapIn, the COMPACT action (relocate one
+  live run, strictly-increasing LargestFreeRun -- WF(CompactAction)
+  restores Admit/SwapIn enabledness wherever a compacting move
+  exists; FailSwapped is the swapped-tier stall-timeout arm), all
+  TLC-checked (274,614 states, both liveness + conservation
+  invariants clean; Compact 4104 / FailSwapped 360 firings).
+  COMPACTION (2026-12-10, branch compact -- the livelock round's
+  "fragmentation still occasionally defers a growth" follow-up):
+  PageRunAllocator::plan_compaction (pure, unit-pinned, the core
+  Kani-verified) picks the SMALLEST relocatable live run with a hole
+  that fits it and a strictly-coalescing yield (post-move largest
+  run >= need); the engine executes it via alloc_pages_exact +
+  CutileKvCache::relocate_to (stream-ordered D2D of the live prefix,
+  between forwards -- no kernel observes a half-moved run; the
+  capacity_gen bump re-captures graphs).  Trigger: the exact
+  deferral signature (need <= free-page count, largest contiguous
+  run < need) on the growth, admission-requeue, and swap-in paths,
+  COST-AWARE: only after TEMPURA_KV_COMPACT_AFTER (default 1)
+  consecutive deferrals -- one deferral tick is cheaper than a copy;
+  TEMPURA_KV_COMPACT_MAX_MB caps the victim copy budget (default
+  1024); TEMPURA_NO_KV_COMPACT=1 bisects.  Telemetry: [compact] log
+  lines (bytes, us, GB/s) + sched-debug counters.
 
 - **cli/** (`tempura`) — the `tempura` binary: `serve` (delegates to
   tempura-server's `run_server`), `pull`/`list`/`inspect` (tempura-model).
