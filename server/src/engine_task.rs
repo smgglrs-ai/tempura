@@ -873,6 +873,18 @@ impl EngineTask {
             Some(kv) => kv.relocate_to(target).is_ok(),
             None => false,
         };
+        if moved {
+            // The D2D copies are ASYNC -- synchronize so the telemetry
+            // reports the COPY the stream actually performs (what the
+            // next forward waits on), not the enqueue.  This is also
+            // the honest stall: relaunching decode over a half-copied
+            // run would read stale pages (the copies are stream-ordered,
+            // so correctness never depends on this sync -- only the
+            // measurement and the next forward's head do).
+            if let Some(kv) = self.kv_caches.get(&victim_id) {
+                let _ = kv.snapshot_stream().synchronize();
+            }
+        }
         if !moved {
             // Undo the reservation so the failed move cannot leak pages.
             if let Ok(mut pool) = pool_arc.lock() {
