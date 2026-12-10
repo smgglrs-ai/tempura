@@ -74,11 +74,12 @@ struct Args {
     out: String,
     verify: bool,
     dump: bool,
+    compare: Option<String>,
 }
 
 fn parse_args() -> Args {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false, dump: false };
+    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false, dump: false, compare: None };
     let mut i = 0;
     while i < argv.len() {
         let take = |i: &mut usize| -> String {
@@ -92,13 +93,14 @@ fn parse_args() -> Args {
             "--out" => a.out = take(&mut i),
             "--verify" => a.verify = true,
             "--dump" => a.dump = true,
+            "--compare" => a.compare = Some(take(&mut i)),
             other => panic!("unknown arg {other}"),
         }
         i += 1;
     }
     assert!(!a.input.is_empty(), "need --in");
-    if !a.dump {
-        assert!(!a.out.is_empty(), "need --out (or --dump)");
+    if !a.dump && a.compare.is_none() {
+        assert!(!a.out.is_empty(), "need --out (or --dump/--compare)");
     }
     a
 }
@@ -269,6 +271,10 @@ fn main() {
     };
     let (elo, ehi) = tp_ring::alltoall::expert_block(n_experts, a.rank, a.world);
     println!("rank {} of {} owns experts [{elo}, {ehi})", a.rank, a.world);
+    if let Some(other) = &a.compare {
+        compare_models(&files, other);
+        return;
+    }
     if a.dump {
         let mut shown = 0;
         'outer: for (si, f) in files.iter().enumerate() {
@@ -431,8 +437,65 @@ fn main() {
     }
 }
 
-fn verify(src: &str, shard: &str, n_experts: usize, rank: u32, world: u32) {
-    use tempura_engine::gguf_loader::GgufLoader;
+/// RAW-level comparison of two full-model sources (e.g. the merged
+/// single-file vs the canonical split): parse both (\--in and --compare,
+/// either may be a split set), compare the physical tensor tables —
+/// names, dims, dtypes, and the raw bytes — bit-exact. This proves the
+/// two artifacts carry the SAME weights, letting the mono reference arm
+/// run off one while EP runs off shards exported from the other.
+fn compare_models(a_files: &[String], b_path: &str) {
+    let b_files = split_shards(b_path);
+    let b_files: Vec<String> = if b_files.is_empty() { vec![b_path.to_string()] } else { b_files };
+    let mut a_infos: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    for f in a_files {
+        let file = std::fs::File::open(f).expect("open A");
+        let mm = unsafe { memmap2::Mmap::map(&file) }.expect("mmap A");
+        let p = parse_shard(mm);
+        for t in p.infos {
+            let abs = t.src.1;
+            a_infos.push((
+                t.name,
+                t.dims,
+                t.dtype,
+                p.bytes[abs..abs + t.bytes].to_vec(),
+            ));
+        }
+    }
+    let mut b_infos: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    for f in &b_files {
+        let file = std::fs::File::open(f).expect("open B");
+        let mm = unsafe { memmap2::Mmap::map(&file) }.expect("mmap B");
+        let p = parse_shard(mm);
+        for t in p.infos {
+            let abs = t.src.1;
+            b_infos.push((
+                t.name,
+                t.dims,
+                t.dtype,
+                p.bytes[abs..abs + t.bytes].to_vec(),
+            ));
+        }
+    }
+    println!("A: {} physical tensors; B: {}", a_infos.len(), b_infos.len());
+    a_infos.sort_by(|x, y| x.0.cmp(&y.0));
+    b_infos.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(a_infos.len(), b_infos.len(), "physical tensor count mismatch");
+    let mut cmp_bytes = 0u64;
+    for ((an, ad, adt, ab), (bn, bd, bdt, bb)) in a_infos.iter().zip(&b_infos) {
+        assert_eq!(an, bn, "tensor name mismatch: {an} vs {bn}");
+        assert_eq!(ad, bd, "{an}: dims {ad:?} vs {bd:?}");
+        assert_eq!(adt, bdt, "{an}: dtype {adt} vs {bdt}");
+        assert_eq!(ab.len(), bb.len(), "{an}: byte len {} vs {}", ab.len(), bb.len());
+        assert_eq!(ab, bb, "{an}: RAW BYTES DIFFER");
+        cmp_bytes += ab.len() as u64;
+    }
+    println!(
+        "MODELS-IDENTICAL: {cmp_bytes} B across {} physical tensors, bit-exact",
+        a_infos.len()
+    );
+}
+
+fn verify(src: &str, shard: &str, n_experts: usize, rank: u32, world: u32) {    use tempura_engine::gguf_loader::GgufLoader;
     let files = split_shards(src);
     let full = if files.is_empty() {
         GgufLoader::from_file_quantized(Path::new(src)).expect("load full")
