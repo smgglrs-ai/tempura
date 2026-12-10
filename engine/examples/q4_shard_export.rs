@@ -45,7 +45,7 @@ fn expert_id_of(name: &str) -> Option<usize> {
 
 /// A fused expert tensor (`blk.N.ffn_{gate,up,down}_exps.weight`,
 /// dims [.., .., n_experts], expert-major byte parts)?
-fn fused_experts(name: &str, dims: &[u64]) -> Option<(&'static str, &'static str, usize)> {
+fn fused_experts(name: &str, dims: &[u64]) -> Option<(String, &'static str, usize)> {
     if dims.len() != 3 {
         return None;
     }
