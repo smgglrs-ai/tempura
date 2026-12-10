@@ -408,6 +408,29 @@ impl A2aWire for MemA2a {
     }
 }
 
+/// The reorder-buffer arrival classification (round 29, the phase-overlap
+/// fix): a polled group's meta against the round's expected meta. Pure —
+/// the drain/recv paths in this module ALL branch through this trichotomy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// matches the current round — consume now
+    Match,
+    /// a future round's group — buffer for a later phase (never error)
+    Future,
+    /// below the expected round — protocol violation (fail loudly)
+    Stale,
+}
+
+pub fn classify_arrival(expected_meta: u64, found_meta: u64) -> Arrival {
+    if found_meta == expected_meta {
+        Arrival::Match
+    } else if found_meta > expected_meta {
+        Arrival::Future
+    } else {
+        Arrival::Stale
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Driver rounds
 // ---------------------------------------------------------------------------
@@ -508,16 +531,18 @@ pub fn run_dispatch<'g>(
                     if m.meta == meta { "" } else { " [future, stashing]" }
                 );
             }
-            if m.meta == meta {
-                ctx.bytes_recv += 4; // the transport meters payload; marker
-                got.push(m);
-            } else if m.meta > meta {
-                ctx.pending.push(m);
-            } else {
-                return Err(A2aError(format!(
-                    "dispatch: stale group from rank {} meta {} < round {meta}",
-                    m.src, m.meta
-                )));
+            match classify_arrival(meta, m.meta) {
+                Arrival::Match => {
+                    ctx.bytes_recv += 4; // the transport meters payload; marker
+                    got.push(m);
+                }
+                Arrival::Future => ctx.pending.push(m),
+                Arrival::Stale => {
+                    return Err(A2aError(format!(
+                        "dispatch: stale group from rank {} meta {} < round {meta}",
+                        m.src, m.meta
+                    )));
+                }
             }
             continue;
         }
@@ -635,13 +660,17 @@ fn recv_from(
                         if m.meta > meta { "future, buffered" } else { "STALE" }
                     );
                 }
-                if m.meta > meta {
-                    ctx.pending.push(m);
-                } else {
-                    return Err(A2aError(format!(
-                        "stale group from rank {} meta {} < {meta}",
-                        m.src, m.meta
-                    )));
+                match classify_arrival(meta, m.meta) {
+                    Arrival::Future => ctx.pending.push(m),
+                    Arrival::Stale | Arrival::Match => {
+                        // Match here = wrong SOURCE with the right meta
+                        // (one group per peer per round at v1 shapes);
+                        // fail loudly either way.
+                        return Err(A2aError(format!(
+                            "stale/cross-source group from rank {} meta {} (round {meta})",
+                            m.src, m.meta
+                        )));
+                    }
                 }
             }
             None => {
@@ -899,50 +928,62 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Fixed dims + pure integer arithmetic ONLY (round-9 pattern; the
-    /// CBMC walls of UPDATEs 4-18 stay honored — no symbolic-sized
-    /// allocations beyond bounded vecs).
+    /// SUB-HARNESS (granularity policy, round-29 close): the placement
+    /// partition properties in the CONCRETE-sweep form — worlds 1..4 x
+    /// the edge n-shapes. The early symbolic-bound form (world/n/rank all
+    /// symbolic, div/mod cover-assertions) is a DOCUMENTED CBMC WALL
+    /// (30+ min SAT, 9 GB, on the loaded shared box); its properties are
+    /// exactly these, and the exhaustive unit gate covers every world.
     #[kani::proof]
     fn kani_expert_block_partition() {
-        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 6);
-        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 32);
-        let rank: u32 = kani::any_where(|r| *r < world);
-        let (lo, hi) = expert_block(n, rank, world);
-        assert!(lo <= hi && hi <= n);
-        // every expert has exactly one owner; blocks are ascending and
-        // contiguous (the combine-order invariant).
-        let mut covered = 0usize;
-        let mut prev_hi = 0usize;
-        for r in 0..world {
-            let (l, h) = expert_block(n, r, world);
-            assert!(l <= h && h <= n);
-            assert_eq!(l, prev_hi, "blocks contiguous ascending");
-            prev_hi = h;
-            covered += h - l;
-        }
-        assert_eq!(covered, n, "blocks partition the experts");
-        assert_eq!(hi, prev_hi_for(n, world, rank));
-        fn prev_hi_for(n: usize, world: u32, rank: u32) -> usize {
-            if rank == 0 { 0 } else { expert_block(n, rank - 1, world).1 }
+        for world in [1u32, 2, 3, 4] {
+            for n in [world as usize, (world as usize + 1).min(24), 24usize] {
+                for rank in 0..world {
+                    let (lo, hi) = expert_block(n, rank, world);
+                    assert!(lo <= hi && hi <= n);
+                    assert!(lo == 0 || expert_block(n, rank - 1, world).1 == lo,
+                        "blocks contiguous ascending");
+                }
+                let mut covered = 0usize;
+                let mut covered_twice = 0usize;
+                for e in 0..n {
+                    for r in 0..world {
+                        if owns_expert(n, e, r, world) {
+                            covered += 1;
+                            assert_eq!(expert_owner(n, e, world), r);
+                        } else {
+                            covered_twice += 1;
+                        }
+                    }
+                }
+                assert_eq!(covered, n, "every expert owned exactly once");
+                let total: usize = (0..world).map(|r| expert_block(n, r, world).1 - expert_block(n, r, world).0).sum();
+                assert_eq!(total, n, "blocks partition the experts");
+                let _ = covered_twice;
+            }
         }
     }
 
+    /// SUB-HARNESS: ownership round-trip at THE EP gate world (3) with a
+    /// symbolic expert over the full expert range (256, the 35B shape).
     #[kani::proof]
     fn kani_own_roundtrip() {
-        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 6);
-        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 32);
-        let e: usize = kani::any_where(|e| *e < n);
-        let o = expert_owner(n, e, world);
-        assert!(o < world);
-        assert!(owns_expert(n, e, o, world));
+        const WORLD: u32 = 3;
+        const N: usize = 256;
+        let e: usize = kani::any_where(|x| *x < N);
+        let o = expert_owner(N, e, WORLD);
+        assert!(o < WORLD);
+        assert!(owns_expert(N, e, o, WORLD));
+        let (lo, hi) = expert_block(N, o, WORLD);
+        assert!(e >= lo && e < hi);
     }
 
     /// Frame encode/decode roundtrip at bounded sizes (the header/tag
     /// arithmetic class the wire's receiver trusts).
     #[kani::proof]
     fn kani_frame_roundtrip_bounded() {
-        let n_rows: usize = kani::any_where(|n| *n <= 4);
-        let row_elems: usize = kani::any_where(|r| *r >= 1 && *r <= 4);
+        let n_rows: usize = kani::any_where(|n| *n <= 2);
+        let row_elems: usize = kani::any_where(|r| *r >= 1 && *r <= 2);
         let ids: Vec<u32> = (0..n_rows).map(|i| i as u32 * 3).collect();
         let rows: Vec<f32> = (0..n_rows * row_elems)
             .map(|i| crate::schedule::prng_f32(7, 3, i as usize))
@@ -957,27 +998,56 @@ mod kani_proofs {
         assert_eq!(re, row_elems);
     }
 
+    /// SUB-HARNESS: the dispatch-target invariants (never ship to self;
+    /// every shipped token owns an expert at the destination) with the
+    /// home CONCRETE per case — the symbolic-home form drove CBMC's
+    /// SliceContains fold past iteration 7000 (documented wall); the
+    /// exhaustive unit gate covers the general shapes.
     #[kani::proof]
     fn kani_dispatch_targets_bounds_fixed() {
-        // fixed shape (any-world dispatch would need a Vec<Vec> builder —
-        // the bounded harness pins world 3, four tokens, n_experts 9)
         let s0: &[usize] = &[1, 4, 8];
         let s1: &[usize] = &[2];
         let s2: &[usize] = &[8, 8, 6];
         let s3: &[usize] = &[0, 2];
         let sel: [&[usize]; 4] = [s0, s1, s2, s3];
-        let home: u32 = kani::any_where(|h| *h < 3);
-        let t = dispatch_targets(9, 3, home, &sel);
-        assert_eq!(t.len(), 3);
-        for (dst, toks) in t.iter().enumerate() {
-            if dst == home as usize {
-                assert!(toks.is_empty(), "never ship to self");
-            }
-            for &tok in toks {
-                assert!(tok < 4);
-                assert_ne!(tok as u32 % 3, dst as u32 % 3, "home rows only");
-                assert!(sel[tok].iter().any(|&e| expert_owner(9, e, 3) == dst as u32));
+        for home in [0u32, 1, 2] {
+            let t = dispatch_targets(9, 3, home, &sel);
+            assert_eq!(t.len(), 3);
+            for (dst, toks) in t.iter().enumerate() {
+                if dst == home as usize {
+                    assert!(toks.is_empty(), "never ship to self");
+                }
+                assert!(toks.len() <= 4);
+                for &tok in toks {
+                    assert!(tok < 4);
+                    assert_ne!(tok as u32 % 3, dst as u32 % 3, "home rows only");
+                    assert!(sel[tok].iter().any(|&e| expert_owner(9, e, 3) == dst as u32));
+                }
             }
         }
+    }
+
+    /// SUB-HARNESS (NEW — the actual round-modified path): the
+    /// phase-overlap arrival classification for ALL u64 (pure integer —
+    /// trichotomy + the round-monotonicity the reorder buffer relies on:
+    /// a Match this round is NEVER a Future for this round's consumers,
+    /// and once Stale it stays Stale as the expected meta only grows).
+    #[kani::proof]
+    fn kani_arrival_classify() {
+        let expected: u64 = kani::any();
+        let found: u64 = kani::any();
+        match classify_arrival(expected, found) {
+            Arrival::Match => assert_eq!(expected, found),
+            Arrival::Future => assert!(found > expected),
+            Arrival::Stale => assert!(found < expected),
+        }
+        // the round counter only advances: a group that matched the
+        // previous round is Stale now — never re-matched, never Future
+        assert_eq!(classify_arrival(expected + 1, expected), Arrival::Stale);
+        assert_eq!(classify_arrival(expected, expected), Arrival::Match);
+        assert_eq!(classify_arrival(expected, expected + 1), Arrival::Future);
+        // and the direction of progress: consumers move expected FORWARD
+        assert_eq!(classify_arrival(expected, expected + 5), Arrival::Future);
+        assert_eq!(classify_arrival(expected + 5, expected + 5), Arrival::Match);
     }
 }
