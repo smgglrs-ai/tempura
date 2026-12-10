@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "git_sha": "d33ea44ca4280fc81b3c825abec510e84cb7045e",
+  "git_sha": null,
   "model_path": "/data/models/gemma-4-E2B-it-Q4_K_M.gguf",
   "model_sha256": "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
   "bench": "real-model",

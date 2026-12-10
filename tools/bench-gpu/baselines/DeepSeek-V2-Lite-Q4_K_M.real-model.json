@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "git_sha": "d33ea44ca4280fc81b3c825abec510e84cb7045e",
+  "git_sha": null,
   "model_path": "/data/models/DeepSeek-V2-Lite-Q4_K_M.gguf",
   "model_sha256": "029c7f685e17cc68374ce0769d41cf802e7aa29b209ac9bde5420e8f5954b5cf",
   "bench": "real-model",
