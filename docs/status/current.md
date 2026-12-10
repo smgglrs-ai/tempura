@@ -170,10 +170,14 @@ semantics. Recorded in AGENTS.md alongside the other standing rules.**
   - UNREGRESSION: TP-RING-LOCAL n=2/3/4 PASS (NIXL wire, 9b99) — the
     ring is untouched; tp-ring default/nixl/uverbs/combined-feature
     tests + engine-nixl + server-nixl + workspace tests at the tip
-    (fishtank); pd-quality both anchors + Kani (the 4 new a2a
-    plan-math harnesses — block partition/ownership, frame roundtrip,
-    dispatch-target bounds, fixed-dims pure-integer per the CBMC
-    discipline) in the r29 battery (scripts/tp-ep/r29-battery.sh).
+    (fishtank); pd-quality both anchors + Kani (the 4 new a2a plan-math
+    harnesses — block partition/ownership, frame roundtrip, and the
+    placement dispatch bounds in the PURE form: the Vec-`contains`
+    dispatch-targets form hit a CBMC unwind wall (SliceContains fold
+    past iteration 7000 under a symbolic home) and was reworked per the
+    round-9 pattern, the full dispatch invariant staying unit-gated;
+    fixed-dims pure-integer per the CBMC discipline) in the r29 battery
+    (scripts/tp-ep/r29-battery.sh).
 
 - **(8) CAPACITY SEMANTICS V1 (the honest record).** NO-DROP: group
   sizes are bounded by the batch (max_rows at wire bind), the transport
