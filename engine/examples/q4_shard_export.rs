@@ -71,11 +71,12 @@ struct Args {
     rank: u32,
     out: String,
     verify: bool,
+    dump: bool,
 }
 
 fn parse_args() -> Args {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false };
+    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false, dump: false };
     let mut i = 0;
     while i < argv.len() {
         let take = |i: &mut usize| -> String {
@@ -88,11 +89,15 @@ fn parse_args() -> Args {
             "--rank" => a.rank = take(&mut i).parse().unwrap(),
             "--out" => a.out = take(&mut i),
             "--verify" => a.verify = true,
+            "--dump" => a.dump = true,
             other => panic!("unknown arg {other}"),
         }
         i += 1;
     }
-    assert!(!a.input.is_empty() && !a.out.is_empty(), "need --in and --out");
+    assert!(!a.input.is_empty(), "need --in");
+    if !a.dump {
+        assert!(!a.out.is_empty(), "need --out (or --dump)");
+    }
     a
 }
 
@@ -262,6 +267,22 @@ fn main() {
     };
     let (elo, ehi) = tp_ring::alltoall::expert_block(n_experts, a.rank, a.world);
     println!("rank {} of {} owns experts [{elo}, {ehi})", a.rank, a.world);
+    if a.dump {
+        let mut shown = 0;
+        'outer: for (si, f) in files.iter().enumerate() {
+            let file = std::fs::File::open(f).unwrap();
+            let mm = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+            let p = parse_shard(mm);
+            for t in p.infos.iter() {
+                if t.name.contains("ffn_") || t.name.contains("exps") || shown < 5 {
+                    println!("{} {} dims={:?} bytes={}", si, t.name, t.dims, t.bytes);
+                    shown += 1;
+                    if shown > 60 { break 'outer; }
+                }
+            }
+        }
+        return;
+    }
 
     // parse every shard (mmap); build the kept EMIT list with fused-expert
     // expansion (rank block only)
