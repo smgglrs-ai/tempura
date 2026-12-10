@@ -266,7 +266,7 @@ fn main() {
                         (0..k).map(|i| (t * 7 + i * 5) % n_experts).collect()
                     })
                     .collect();
-            let input_i: Vec<f32> = (t0..t0 + m_i)
+            let input_i: Vec<f32> = (tok0..tok0 + m_i)
                 .flat_map(|t| {
                     (0..h).map(move |j| {
                         tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j)
