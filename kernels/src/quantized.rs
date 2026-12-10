@@ -2322,7 +2322,8 @@ pub fn repack_q2_to_q2x4(q2_data: &[u8], n_rows: usize, k: usize) -> Vec<u8> {
     enable = "avx512f",
     enable = "avx512bw",
     enable = "avx512dq",
-    enable = "avx512vnni"
+    enable = "avx512vnni",
+    enable = "f16c"
 )]
 unsafe fn q2x4_gemv_avx512(
     packed_x4: &[u8],

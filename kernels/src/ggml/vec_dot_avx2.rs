@@ -43,7 +43,7 @@ unsafe fn hsum_f32_8(v: __m256) -> f32 {
 // -- Q4_0 x Q8_0 -----------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub unsafe fn vec_dot_q4_0_q8_0_avx2(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut acc = _mm256_setzero_ps();
@@ -85,7 +85,7 @@ pub unsafe fn vec_dot_q4_0_q8_0_avx2(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0])
 // -- Q8_0 x Q8_0 -----------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub unsafe fn vec_dot_q8_0_q8_0_avx2(n: usize, x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut acc = _mm256_setzero_ps();
@@ -156,7 +156,7 @@ static K_SHUFFLE_Q4K: [[u8; 32]; 8] = [
 ];
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4_k_q8_k_avx2(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
     let nb = n / 256;
@@ -257,7 +257,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_avx2(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -
 // -- Q6_K x Q8_K -----------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub unsafe fn vec_dot_q6_k_q8_k_avx2(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -> f32 {
     let nb = n / 256;
     let mut acc = _mm256_setzero_ps();
@@ -461,7 +461,7 @@ pub unsafe fn quantize_row_q8_k_avx2(src: &[f32], dst: &mut [BlockQ8K]) {
 // replacing the maddubs_epi16 + madd_epi16 two-step chain.
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
+#[target_feature(enable = "avx2,avxvnni,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4_k_q8_k_vnni(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
     let nb = n / 256;
@@ -542,7 +542,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -
 /// Shares Q8K loads (activation) and bsums hadd across both rows.
 /// Returns (dot(x0, y), dot(x1, y)).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
+#[target_feature(enable = "avx2,avxvnni,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4_k_q8_k_vnni_pair(
     n: usize,
@@ -719,7 +719,7 @@ pub fn vec_dot_q4_k_q8_k_dispatch_pair(
 /// activation rows, achieving 4x better activation reuse than the pair kernel.
 /// Returns `results[r][w] = dot(a_r, w_w)`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
+#[target_feature(enable = "avx2,avxvnni,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4k_q8k_4x2_vnni(
     n: usize,
@@ -899,7 +899,7 @@ pub fn vec_dot_q4k_q8k_dispatch_4x2(
 // Intel/AMD avx512f CPU in practice; isolated in target_feature + dispatch).
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512dq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512dq,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4_k_q8_k_avx512(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
     let nb = n / 256;
@@ -1025,7 +1025,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_avx512(n: usize, x: &[BlockQ4K], y: &[BlockQ8K])
 // Each 512-bit dpbusd covers two sub-blocks (64 elements) vs one (32) in the
 // 256-bit kernel, halving dot-product instruction count vs the 4x2 VNNI kernel.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512dq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512dq,fma")]
 pub unsafe fn vec_dot_q4k_q8k_avx512_4x4(
     n: usize,
     w0: &[BlockQ4K],

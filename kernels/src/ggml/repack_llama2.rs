@@ -1982,7 +1982,7 @@ pub unsafe fn ggml_gemm_q4_k_8x8_q8_k_avxvnni(
 /// same 4x4=16-cycle critical path -- sp1 and sp2 run in the lower/upper halves
 /// of the same 512-bit pipeline slot simultaneously.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx,avx2,avx512f,avx512bw,avx512vnni")]
+#[target_feature(enable = "avx,avx2,avx512f,avx512bw,avx512vnni,f16c,fma")]
 pub unsafe fn ggml_gemm_q4_k_8x8_q8_k_avx512vnni(
     n: usize,
     s: *mut f32,
