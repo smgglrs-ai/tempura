@@ -196,7 +196,11 @@ fn split_shards(path: &str) -> Vec<String> {
         None => std::path::PathBuf::from("."),
     };
     (1..=total)
-        .map(|i| dir.join(format!("{prefix}-{:05}-of-{total:05}.gguf")).to_string_lossy().into_owned())
+        .map(|i| {
+            dir.join(format!("{prefix}-{:05}-of-{:05}.gguf", i, total))
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect()
 }
 
