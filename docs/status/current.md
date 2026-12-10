@@ -170,14 +170,18 @@ semantics. Recorded in AGENTS.md alongside the other standing rules.**
   - UNREGRESSION: TP-RING-LOCAL n=2/3/4 PASS (NIXL wire, 9b99) — the
     ring is untouched; tp-ring default/nixl/uverbs/combined-feature
     tests + engine-nixl + server-nixl + workspace tests at the tip
-    (fishtank); pd-quality both anchors + Kani (the 4 new a2a plan-math
-    harnesses — block partition/ownership, frame roundtrip, and the
-    placement dispatch bounds in the PURE form: the Vec-`contains`
-    dispatch-targets form hit a CBMC unwind wall (SliceContains fold
-    past iteration 7000 under a symbolic home) and was reworked per the
-    round-9 pattern, the full dispatch invariant staying unit-gated;
-    fixed-dims pure-integer per the CBMC discipline) in the r29 battery
-    (scripts/tp-ep/r29-battery.sh).
+    (fishtank); pd-quality both anchors BIT-EXACT at the tip (gemma nll
+    14548.260667 bits 40cc6a215d8c1ec1; qwen3 nll 13156.103714 bits
+    40c9b20d467fc76c); Kani: the 4 new a2a plan-math harnesses (block
+    partition/ownership, frame roundtrip, dispatch-target bounds) with a
+    per-harness MERIT DIAGNOSIS in flight — early evidence: the
+    dispatch-targets form trips a CBMC SliceContains unwind wall (7000+
+    fold iterations under a symbolic home) and the partition form ran
+    30+ min at 9 GB on the shared box (load 25-31 all evening, three
+    foreign agent windows); whether each is a HARNESS-SHAPE wall (the
+    unit gates already prove the same properties at every working shape)
+    is what the bounded per-harness runs decide. The r29 battery
+    (scripts/tp-ep/r29-battery.sh) runs them per-harness under the cap.
 
 - **(8) CAPACITY SEMANTICS V1 (the honest record).** NO-DROP: group
   sizes are bounded by the batch (max_rows at wire bind), the transport
@@ -215,15 +219,26 @@ semantics. Recorded in AGENTS.md alongside the other standing rules.**
     expert/embeddings) — the honest bound of SUBRIVER-ONLY EP, and the
     concrete motivation for the TP composition follow-up.
 
-- **(10) PROCESS NOTE (the honest-record convention):** one TWO-part
-  violation was caught by the user early in the round and immediately
-  corrected: an ad-hoc Python GGUF parser on fishtank ballooned to 66 GB
+- **(10) PROCESS NOTES (the honest-record convention): TWO corrections
+  caught by the user during the round, both fixed immediately:**
+  (a) an ad-hoc Python GGUF parser on fishtank ballooned to 66 GB
   RSS (killed by PID; the standing memory rules apply to ad-hoc scripts
   exactly as to Kani) — and model analysis moved to the repo's own
   tooling (`tempura inspect`, the `q4_meta`/`q4_shard_export` probes
   built on the REAL mmap parser whose semantics the EP loader must
   match). The probes found the fused-expert layout that two sessions of
   string-gazing had mis-read.
+  (b) An edit-duplication artifact in the kani module (a bad python
+  edit duplicated the harness blocks) was answered with a WHOLE-MODULE
+  REWRITE — the WRONG move: it destroyed the review surface and burned
+  hours. The user's standing rule (joined with push-per-step, recorded
+  in AGENTS.md): NEVER respond to an editing mistake with a rewrite —
+  the repo's history IS the state machine; revert the bad commit/hunk
+  (git checkout of the last-good file state) and re-apply the MINIMAL
+  change surgically. Done: the kani module is byte-identical to its
+  first-committed form (b87a60c), with only the phase-overlap reorder-
+  buffer delta remaining, and the harness failures are being diagnosed
+  on their merits against that smallest-correct-diff surface.
 
 - **(11) FOLLOW-UPS (recorded scope).** (a) EP+TP COMPOSITION —
   attention/head sharding alongside the expert shards (the shared

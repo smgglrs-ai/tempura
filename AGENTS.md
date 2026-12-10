@@ -940,6 +940,14 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 ## Conventions
 
 - All commits must be signed off (`git commit -s`)
+- **Push to the branch EVERY COHERENT STEP (the restart-survival rule);
+  and NEVER respond to an editing mistake with a rewrite** — an
+  editing artifact (duplicated hunks, mangled blocks) is fixed by
+  REVERTING the bad edit (`git checkout <last-good> -- <file>` or
+  `git revert`) and re-applying the minimal change surgically; the
+  repo's history IS the state machine. Whole-file/module rewrites after
+  an editing slip destroy the review surface and are a standing
+  violation (EP round 29, user correction 2026-12-10).
 - Rust edition 2021, resolver v2 (standalone oxide tool crates may use 2024)
 - No comments unless the WHY is non-obvious
 - Tests go in `#[cfg(test)] mod tests` at bottom of each file
