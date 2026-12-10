@@ -990,47 +990,35 @@ mod kani_proofs {
         assert!((wn_count - 1) * win_n < n || wn_count == 1);
     }
 
-    /// The scalar microtile on the production MINIMUM window (16x16, one
-    /// slab), tiles built DIRECTLY: the unpackers' panic safety is
-    /// compositionally covered by the IQ-0 harnesses (per-block
-    /// any-bytes + 3-row windows + the span lemmas), while BOTH
-    /// through-the-unpack cuts here OOM'd at the 33.4 GB cap (CBMC
-    /// status 6) -- the 16-row nested-struct destinations are ~5x the
-    /// 3-row class that verified in IQ-0, the recorded struct-array
-    /// update pathology. The microtile's own load-bearing Kani content:
-    /// index/layout safety at the production window shape and no-panic
-    /// with live symbolic arithmetic through the (scale x corr)
-    /// products. The ALL-inputs overflow claim is the Verus bounds
-    /// lemma (unpacked scales in [-32,31] -- the harness ASSUMES that
-    /// unpack-proven range on its direct writes; codes span the full u8
-    /// range, so the debias [-128,127] x q8 [-128,127] products stay
-    /// inside the proven bound). BUDGET: one full symbolic code row
-    /// (256 bytes) + one symbolic q8 32-subblock + 8 bounded scales; d
-    /// concrete (the 12-10j lesson); the rest zero via mem::zeroed
-    /// (all-zero bits are valid for every field of all three structs).
-    #[kani::proof]
-    #[kani::unwind(280)]
-    fn microtile_scalar_driver_window_no_panic() {
-        // SAFETY: TileSrc0<16,1,8>/TileSrc1<16,1>/TileAcc<16> contain only
-        // u8/i8/i32/f32 arrays (no padding, all-zero bits valid values).
-        let mut t0: TileSrc0<16, 1, NB_IQ4_XS> = unsafe { std::mem::zeroed() };
-        let mut t1: TileSrc1<16, 1> = unsafe { std::mem::zeroed() };
-
-        for e in 0..256 {
-            t0.q[7][0][e] = kani::any();
-        }
-        for e in 0..32 {
-            t1.q[5][0][e] = kani::any();
-        }
-        for s in 0..NB_IQ4_XS {
-            let sc: i32 = kani::any();
-            kani::assume(sc >= -32 && sc <= 31); // the unpack-proven range
-            t0.scales[7][0][s] = sc;
-        }
-        t0.d[0][7] = 1.0;
-        t1.d[0][5] = 1.0;
-
-        let mut acc: TileAcc<16> = unsafe { std::mem::zeroed() };
-        run_microtile_scalar_iq4xs(&t0, &t1, 0, 0, &mut acc);
-    }
+    // NOTE (the microtile no-panic Kani leg, FIVE CUTS, RECORDED
+    // BOUNDARY -- the q6k-unsplit verdict class): the 16x16 microtile
+    // body is outside this Kani instance class no matter how the
+    // payload is budgeted. Cuts: (1) 16 fully-symbolic block rows
+    // through the unpackers -- unwind wall; (2) one symbolic row per
+    // side through the unpackers -- OOM (CBMC status 6) at the 33.4 GB
+    // cap; (3) + mem::zeroed accus -- OOM; (4) tiles built DIRECTLY
+    // (no unpackers, ~300 symbolic bytes) -- OOM; (5) const-generic
+    // TileAcc<16> (this commit) -- OOM on a QUIET box (load 2.08), so
+    // neither foreign load nor the 65K-cell acc nor the unpacker path
+    // is the cause; the residual is the microtile's own ~10K nonlinear
+    // term surface (the (code-128)*q8 products against 16 j-columns
+    // resist constant folding even when the intersecting payload is
+    // tiny). The COVERAGE MAP that carries the property instead:
+    // (a) index/layout safety -- all microtile indices are concrete
+    //     arithmetic over const-generic bounds-checked tiles (a wrong
+    //     instantiation is a compile error via tile.rs's const pins +
+    //     the TileAcc debug_asserts); the panic surface reduces to...
+    // (b) ...the i32/f32 arithmetic overflow for ALL inputs, which is
+    //     the UNBOUNDED Verus bounds lemma
+    //     (iq4xs_slab_sums_equal_generic + iq4xs_slab_sum_no_overflow:
+    //     |slab sum| <= 133M << i32::MAX for every input);
+    // (c) the fold/value equivalence -- kernel-verify's compare_gemm
+    //     arms + the in-kernels proptests + the C-vector consumers
+    //     (all green, incl. the bit-exact C-tiled dst);
+    // (d) the unpackers' any-byte no-panic -- the eight VERIFIED IQ-0
+    //     harnesses + the window-span lemmas.
+    // Consolidation trigger (q6k-split precedent): if a future
+    // Kani/CBMC budget change reopens the class, the entry point is a
+    // per-(i,j)-column kernel carve-up (the microtile's per-column
+    // work is independent), not a bigger cap.
 }
