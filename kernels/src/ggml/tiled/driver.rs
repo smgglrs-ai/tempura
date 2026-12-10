@@ -778,6 +778,16 @@ mod tests {
             eprintln!("SKIP {tag}: host lacks AVX2+FMA");
             return;
         }
+        // The IQ decode leg (2026-12-10) put an AVX2 arm on the STOCK
+        // per-row path (mul_mat::vec_dot_best's IQ4XS arm), so the
+        // MM-bisected seam's bit-identity below needs the dot arm
+        // bisected TOO -- set BEFORE any vec_dot_best call initializes
+        // its OnceLock. The assertion's proof content is unchanged: with
+        // both envs off/forced the seam must equal the scalar stock
+        // bit-exactly, i.e. NO_TILED_MM really routes around the driver.
+        // (The default-arm arm-bisect cases below never reach the
+        // per-row path, so this is scoped to the MM-bisected child only.)
+        std::env::set_var("TEMPURA_NO_AVX2_IQ4", "1");
         let (w, acts, m, n, k) = bisect_input();
         let preq = PreQuantizedQ8::from_f32(&acts, k, GgmlType::IQ4XS);
 

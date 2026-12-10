@@ -1384,7 +1384,7 @@ pub struct ScalarVecDotRegistry;
 impl ScalarVecDotRegistry {
     /// Formats with bit-exact C-vector crossval evidence
     /// (tests-ggml vectors + the `crossval` test module in this file).
-    pub const COVERED: [super::GgmlType; 15] = [
+    pub const COVERED: [super::GgmlType; 17] = [
         super::GgmlType::Q4_0,
         super::GgmlType::Q8_0,
         super::GgmlType::Q4K,
@@ -1410,6 +1410,13 @@ impl ScalarVecDotRegistry {
         super::GgmlType::Q5_1,
         super::GgmlType::MXFP4,
         super::GgmlType::NVFP4,
+        // The IQ LUT formats (the decode leg, 2026-12-10): the dot vectors
+        // landed with this round (single-block + mb, the oracle extension
+        // the IQ-0 spike deferred) and measure ulps=0 vs ggml's scalar
+        // generics -- the same admission the dequant vectors carried since
+        // phase-0, now on the dot side.
+        super::GgmlType::IQ4NL,
+        super::GgmlType::IQ4XS,
     ];
 
     pub fn vec_dot(
@@ -1424,7 +1431,7 @@ impl ScalarVecDotRegistry {
             Self::COVERED.contains(&weight_type),
             "ScalarVecDotRegistry: {weight_type:?} has no bit-exact crossval evidence \
              (covered: Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q2_0/TQ2_0/TQ1_0/\
-             Q4_1/Q5_0/Q5_1/MXFP4/NVFP4)"
+             Q4_1/Q5_0/Q5_1/MXFP4/NVFP4/IQ4_NL/IQ4_XS)"
         );
         vec_dot(n, result, vx, vy, weight_type)
     }
@@ -1456,7 +1463,9 @@ impl crate::VerifiedEquivalent<GgmlGenericVecDot> for ScalarVecDotRegistry {
          crossval:ggml_crossval_dot_q5_0_mb + crossval:ggml_crossval_dot_q5_1 + \
          crossval:ggml_crossval_dot_q5_1_mb + crossval:ggml_crossval_dot_mxfp4 + \
          crossval:ggml_crossval_dot_mxfp4_mb + crossval:ggml_crossval_dot_nvfp4 + \
-         crossval:ggml_crossval_dot_nvfp4_mb"
+         crossval:ggml_crossval_dot_nvfp4_mb + crossval:ggml_crossval_dot_iq4nl + \
+         crossval:ggml_crossval_dot_iq4nl_mb + crossval:ggml_crossval_dot_iq4xs + \
+         crossval:ggml_crossval_dot_iq4xs_mb"
     }
     fn verification_tier() -> crate::VerificationTier {
         crate::VerificationTier::Tested
@@ -2799,5 +2808,157 @@ mod crossval {
             "nvfp4_mb_activations.bin",
             "nvfp4_mb_ggml_dot.bin",
         );
+    }
+
+    // -- The IQ-format dot arms (the decode leg oracle extension,
+    // docs/iq-tiled-design.md oracle item 2) ------------------------------
+    //
+    // Two consumers per fixture pair: (a) the SCALAR REGISTRY arm vs the
+    // ggml scalar-generic dot (bit-exact -- the ScalarVecDotRegistry 0.0
+    // admission for IQ4NL/IQ4XS, mirroring every other format); (b) the
+    // Rust AVX2 decode kernels vs ggml's own ARCH arm value (the pin
+    // build is AVX2-only, so the vector carries upstream's AVX2 fold --
+    // the mla-graph-class fold pin). As regenerated (2026-12-10) this is
+    // the full FOUR-CORNER identity: both Rust arms match their ggml
+    // counterparts ulps=0 on every fixture, and the mb fixtures
+    // legitimately WITNESS the reassociation class (ggml's own generic
+    // and arch folds differ there: iq4nl mb -90.49271393 vs
+    // -90.49272919) -- the single-block fixtures happen to fold to
+    // identical bits. The kernels counterexamples pin the class
+    // constructively.
+
+    #[test]
+    fn ggml_crossval_dot_iq4nl() {
+        check_dot(
+            "IQ4_NL x Q8_0 dot",
+            GgmlType::IQ4NL,
+            256,
+            "iq4nl_quantized.bin",
+            "iq4nl_q8_0_activations.bin",
+            "iq4nl_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq4nl_mb() {
+        check_dot(
+            "IQ4_NL x Q8_0 mb dot",
+            GgmlType::IQ4NL,
+            1024,
+            "iq4nl_mb_weights.bin",
+            "iq4nl_mb_activations.bin",
+            "iq4nl_mb_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq4xs() {
+        check_dot(
+            "IQ4_XS x Q8_K dot",
+            GgmlType::IQ4XS,
+            256,
+            "iq4xs_quantized.bin",
+            "iq4xs_q8k_activations.bin",
+            "iq4xs_ggml_dot.bin",
+        );
+    }
+
+    #[test]
+    fn ggml_crossval_dot_iq4xs_mb() {
+        check_dot(
+            "IQ4_XS x Q8_K mb dot",
+            GgmlType::IQ4XS,
+            1024,
+            "iq4xs_mb_weights.bin",
+            "iq4xs_mb_activations.bin",
+            "iq4xs_mb_ggml_dot.bin",
+        );
+    }
+
+    /// The Rust AVX2 decode kernels vs ggml's own AVX2 fold (the arch-arm
+    /// dump of the fixtures above). BIT-EXACT gated: both sides are the
+    /// same fold tree term for term (explicit intrinsics, no reordering
+    /// room), so a single differing bit is translation drift.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn ggml_crossval_iq4_avx2_fold() {
+        use super::super::blocks::{BlockIQ4NL, BlockIQ4XS, BlockQ8K, BlockQ8_0};
+
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            eprintln!("SKIP: host lacks AVX2+FMA -- the avx2 fold pin cannot run");
+            if strict() {
+                panic!("STRICT: the IQ4 avx2 fold pin requires avx2+fma hardware");
+            }
+            return;
+        }
+        for (case, ty, n, weights_file, acts_file, dot_file) in [
+            (
+                "IQ4_NL avx2 fold",
+                GgmlType::IQ4NL,
+                256usize,
+                "iq4nl_quantized.bin",
+                "iq4nl_q8_0_activations.bin",
+                "iq4nl_ggml_avx_dot.bin",
+            ),
+            (
+                "IQ4_NL avx2 fold mb",
+                GgmlType::IQ4NL,
+                1024,
+                "iq4nl_mb_weights.bin",
+                "iq4nl_mb_activations.bin",
+                "iq4nl_mb_ggml_avx_dot.bin",
+            ),
+            (
+                "IQ4_XS avx2 fold",
+                GgmlType::IQ4XS,
+                256,
+                "iq4xs_quantized.bin",
+                "iq4xs_q8k_activations.bin",
+                "iq4xs_ggml_avx_dot.bin",
+            ),
+            (
+                "IQ4_XS avx2 fold mb",
+                GgmlType::IQ4XS,
+                1024,
+                "iq4xs_mb_weights.bin",
+                "iq4xs_mb_activations.bin",
+                "iq4xs_mb_ggml_avx_dot.bin",
+            ),
+        ] {
+            let (Some(w), Some(a)) = (load_bin(weights_file), load_bin(acts_file)) else {
+                skip_or_fail(case);
+                continue;
+            };
+            let Some(expected) = load_f32(dot_file) else {
+                skip_or_fail(case);
+                continue;
+            };
+            let got = unsafe {
+                match ty {
+                    GgmlType::IQ4NL => super::super::vec_dot_avx2::vec_dot_iq4_nl_q8_0_avx2(
+                        n,
+                        super::cast_blocks::<BlockIQ4NL>(&w, n / 32),
+                        super::cast_blocks::<BlockQ8_0>(&a, n / 32),
+                    ),
+                    GgmlType::IQ4XS => super::super::vec_dot_avx2::vec_dot_iq4_xs_q8_k_avx2(
+                        n,
+                        super::cast_blocks::<BlockIQ4XS>(&w, n / 256),
+                        super::cast_blocks::<BlockQ8K>(&a, n / 256),
+                    ),
+                    _ => unreachable!("loop list is the IQ4 pair only"),
+                }
+            };
+            let bit_exact = got.to_bits() == expected.to_bits();
+            let ulps = (got.to_bits() as i64 - expected.to_bits() as i64).unsigned_abs();
+            eprintln!(
+                "{case}: got={got:.8} arch={expected:.8} bit_exact={bit_exact} ulps={ulps}"
+            );
+            assert!(
+                bit_exact,
+                "{case}: got {got:.8} ({:#x}) vs ggml arch {expected:.8} ({:#x}), ulps={ulps}",
+                got.to_bits(),
+                expected.to_bits()
+            );
+        }
     }
 }

@@ -73,6 +73,16 @@ void quantize_row_mxfp4_ref(const float *x, void *y, int64_t k);
 void dequantize_row_mxfp4(const void *x, float *y, int64_t k);
 void quantize_row_nvfp4_ref(const float *x, void *y, int64_t k);
 void dequantize_row_nvfp4(const void *x, float *y, int64_t k);
+// The IQ-format vec_dot oracles (the decode/SIMD leg, docs/iq-tiled-design.md
+// oracle item 2): the SCALAR GENERIC symbols are the bit-exact admission for
+// the Rust scalar registry arms; the ARCH symbols (ggml_vec_dot_iq4_*) carry
+// whatever SIMD fold the pinned build compiled -- on the AVX2-only pin build
+// that is upstream's own AVX2 arm, the bit-exact fold pin for the Rust AVX2
+// decode kernels.
+void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq4_nl_q8_0(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+void ggml_vec_dot_iq4_xs_q8_K(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 
 // ggml's CPU backend requires one-time init before its vec_dot kernels
 // produce values (without it they silently return 0 — found 2026-12-09).
@@ -786,6 +796,41 @@ int main() {
             printf("  NVFP4 mb ggml_dot = %.6f\n", dot);
             free(w); free(a);
         }
+        // IQ4_NL x Q8_0, 32 blocks (the decode/SIMD leg: the multi-block
+        // dot arms catch block-stride + accumulator-chain bugs; both the
+        // generic and the arch value are dumped per the single-block
+        // contract).
+        {
+            size_t w_bytes = 32 * 18, a_bytes = 32 * 34;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_iq4_nl_ref(src, w, k);
+            quantize_row_q8_0_ref(act, a, k);
+            float dot = 0.0f, dot_arch = 0.0f;
+            ggml_vec_dot_iq4_nl_q8_0_generic(k, &dot, sizeof(float), w, 18, a, 34, 1);
+            ggml_vec_dot_iq4_nl_q8_0(k, &dot_arch, sizeof(float), w, 18, a, 34, 1);
+            write_file("iq4nl_mb_weights.bin", w, w_bytes);
+            write_file("iq4nl_mb_activations.bin", a, a_bytes);
+            write_file("iq4nl_mb_ggml_dot.bin", &dot, sizeof(float));
+            write_file("iq4nl_mb_ggml_avx_dot.bin", &dot_arch, sizeof(float));
+            printf("  IQ4_NL mb ggml_dot = %.6f (generic) / %.6f (arch)\n", dot, dot_arch);
+            free(w); free(a);
+        }
+        // IQ4_XS x Q8_K, 4 blocks
+        {
+            size_t w_bytes = 4 * 136, a_bytes = 4 * 292;
+            void *w = calloc(1, w_bytes), *a = calloc(1, a_bytes);
+            quantize_row_iq4_xs_ref(src, w, k);
+            quantize_row_q8_K_ref(act, a, k);
+            float dot = 0.0f, dot_arch = 0.0f;
+            ggml_vec_dot_iq4_xs_q8_K_generic(k, &dot, sizeof(float), w, 136, a, 292, 1);
+            ggml_vec_dot_iq4_xs_q8_K(k, &dot_arch, sizeof(float), w, 136, a, 292, 1);
+            write_file("iq4xs_mb_weights.bin", w, w_bytes);
+            write_file("iq4xs_mb_activations.bin", a, a_bytes);
+            write_file("iq4xs_mb_ggml_dot.bin", &dot, sizeof(float));
+            write_file("iq4xs_mb_ggml_avx_dot.bin", &dot_arch, sizeof(float));
+            printf("  IQ4_XS mb ggml_dot = %.6f (generic) / %.6f (arch)\n", dot, dot_arch);
+            free(w); free(a);
+        }
     }
 
     // -- IQ4_NL ---------------------------------------------------------
@@ -804,12 +849,26 @@ int main() {
         float deq[256];
         dequantize_row_iq4_nl(iq4nl_data, deq, k);
 
+        // ggml's own kernel dots (the decode-leg oracle): the SCALAR
+        // GENERIC (bit-exact admission for the Rust scalar registry arm)
+        // and the ARCH arm (upstream's AVX2 fold on this pin build -- the
+        // bit-exact fold pin for the Rust AVX2 kernel).
+        size_t q8_bytes = 8 * 34;
+        void *q8_data = calloc(1, q8_bytes);
+        quantize_row_q8_0_ref(src, q8_data, k);
+        float ggml_dot = 0.0f, ggml_dot_arch = 0.0f;
+        ggml_vec_dot_iq4_nl_q8_0_generic(k, &ggml_dot, sizeof(float), iq4nl_data, 18, q8_data, 34, 1);
+        ggml_vec_dot_iq4_nl_q8_0(k, &ggml_dot_arch, sizeof(float), iq4nl_data, 18, q8_data, 34, 1);
+
         write_file("iq4nl_src.bin", src, k * sizeof(float));
         write_file("iq4nl_quantized.bin", iq4nl_data, iq4nl_bytes);
         write_file("iq4nl_dequantized.bin", deq, k * sizeof(float));
-        printf("  IQ4_NL written\n");
+        write_file("iq4nl_q8_0_activations.bin", q8_data, q8_bytes);
+        write_file("iq4nl_ggml_dot.bin", &ggml_dot, sizeof(float));
+        write_file("iq4nl_ggml_avx_dot.bin", &ggml_dot_arch, sizeof(float));
+        printf("  IQ4_NL ggml_dot = %.6f (generic) / %.6f (arch)\n", ggml_dot, ggml_dot_arch);
 
-        free(iq4nl_data);
+        free(iq4nl_data); free(q8_data);
     }
 
     // -- IQ4_XS ---------------------------------------------------------
@@ -829,12 +888,24 @@ int main() {
         float deq[256];
         dequantize_row_iq4_xs(iq4xs_data, deq, k);
 
+        // ggml's own kernel dots (the decode-leg oracle): scalar generic +
+        // arch arm, same contract as the IQ4_NL section above.
+        size_t q8k_bytes = 292;
+        void *q8k_data = calloc(1, q8k_bytes);
+        quantize_row_q8_K_ref(src, q8k_data, k);
+        float ggml_dot = 0.0f, ggml_dot_arch = 0.0f;
+        ggml_vec_dot_iq4_xs_q8_K_generic(k, &ggml_dot, sizeof(float), iq4xs_data, 136, q8k_data, 292, 1);
+        ggml_vec_dot_iq4_xs_q8_K(k, &ggml_dot_arch, sizeof(float), iq4xs_data, 136, q8k_data, 292, 1);
+
         write_file("iq4xs_src.bin", src, k * sizeof(float));
         write_file("iq4xs_quantized.bin", iq4xs_data, iq4xs_bytes);
         write_file("iq4xs_dequantized.bin", deq, k * sizeof(float));
-        printf("  IQ4_XS written\n");
+        write_file("iq4xs_q8k_activations.bin", q8k_data, q8k_bytes);
+        write_file("iq4xs_ggml_dot.bin", &ggml_dot, sizeof(float));
+        write_file("iq4xs_ggml_avx_dot.bin", &ggml_dot_arch, sizeof(float));
+        printf("  IQ4_XS ggml_dot = %.6f (generic) / %.6f (arch)\n", ggml_dot, ggml_dot_arch);
 
-        free(iq4xs_data);
+        free(iq4xs_data); free(q8k_data);
     }
 
     // -- RoPE reference values -------------------------------------------

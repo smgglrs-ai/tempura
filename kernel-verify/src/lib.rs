@@ -536,6 +536,12 @@ pub enum VecDotFormat {
     /// NVFP4 weights x Q8_0 activations (QK = 64, UE4M3 per-16 scales;
     /// two Q8_0 blocks per weight block)
     NVFP4Q8_0,
+    /// IQ4_NL weights x Q8_0 activations (QK = 32, the non-linear
+    /// kvalues LUT; the decode leg of the IQ wave, 2026-12-10)
+    IQ4NLQ8_0,
+    /// IQ4_XS weights x Q8_K activations (QK_K = 256, kvalues LUT +
+    /// per-32 sub-block scales)
+    IQ4XSQ8K,
 }
 
 impl VecDotFormat {
@@ -552,6 +558,8 @@ impl VecDotFormat {
             VecDotFormat::Q2_0Q8_0 => 64,
             VecDotFormat::TQ2_0Q8K | VecDotFormat::TQ1_0Q8K => 256,
             VecDotFormat::NVFP4Q8_0 => 64,
+            VecDotFormat::IQ4NLQ8_0 => 32,
+            VecDotFormat::IQ4XSQ8K => 256,
         }
     }
 
@@ -572,6 +580,8 @@ impl VecDotFormat {
             VecDotFormat::Q5_1Q8_1 => GgmlType::Q5_1,
             VecDotFormat::MXFP4Q8_0 => GgmlType::MXFP4,
             VecDotFormat::NVFP4Q8_0 => GgmlType::NVFP4,
+            VecDotFormat::IQ4NLQ8_0 => GgmlType::IQ4NL,
+            VecDotFormat::IQ4XSQ8K => GgmlType::IQ4XS,
         }
     }
 }
@@ -928,8 +938,8 @@ fn blocks_to_bytes<T: Copy>(blocks: &[T]) -> Vec<u8> {
 
 fn make_vec_dot_weights(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
     use tempura_kernels::ggml::blocks::{
-        BlockMxfp4, BlockNvfp4, BlockQ2_0, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0, BlockQ5_1,
-        BlockQ5K, BlockQ6K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
+        BlockIQ4NL, BlockIQ4XS, BlockMxfp4, BlockNvfp4, BlockQ2_0, BlockQ4_0, BlockQ4_1, BlockQ4K,
+        BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, BlockTQ1_0, BlockTQ2_0,
     };
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let f16_scale = |rng: &mut rand::rngs::StdRng| {
@@ -1078,6 +1088,30 @@ fn make_vec_dot_weights(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8> {
                 .collect();
             blocks_to_bytes(&blocks)
         }
+        // The IQ LUT formats (the decode leg): structurally valid blocks --
+        // every qs nibble and every scale bit pattern decodes on both sides
+        // (the kvalues LUT is total; the iq4xs ls extraction folds any 6-bit
+        // scale identically in both arms).
+        VecDotFormat::IQ4NLQ8_0 => {
+            let blocks: Vec<BlockIQ4NL> = (0..n / 32)
+                .map(|_| BlockIQ4NL {
+                    d: f16_scale(&mut rng),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
+        VecDotFormat::IQ4XSQ8K => {
+            let blocks: Vec<BlockIQ4XS> = (0..n / 256)
+                .map(|_| BlockIQ4XS {
+                    d: f16_scale(&mut rng),
+                    scales_h: rng.random::<u16>(),
+                    scales_l: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            blocks_to_bytes(&blocks)
+        }
     }
 }
 
@@ -1087,7 +1121,8 @@ fn make_vec_dot_activations(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8
     let src: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
     match format {
         VecDotFormat::Q4_0Q8_0 | VecDotFormat::Q8_0Q8_0 | VecDotFormat::Q2_0Q8_0
-        | VecDotFormat::Q5_0Q8_0 | VecDotFormat::MXFP4Q8_0 | VecDotFormat::NVFP4Q8_0 => {
+        | VecDotFormat::Q5_0Q8_0 | VecDotFormat::MXFP4Q8_0 | VecDotFormat::NVFP4Q8_0
+        | VecDotFormat::IQ4NLQ8_0 => {
             let mut blocks = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; n / 32];
             tempura_kernels::ggml::quantize::quantize_row_q8_0(&src, &mut blocks);
             blocks_to_bytes(&blocks)
@@ -1101,7 +1136,8 @@ fn make_vec_dot_activations(format: VecDotFormat, n: usize, seed: u64) -> Vec<u8
         }
         VecDotFormat::Q4KQ8K | VecDotFormat::Q5KQ8K | VecDotFormat::Q6KQ8K
         | VecDotFormat::TQ2_0Q8K
-        | VecDotFormat::TQ1_0Q8K => {
+        | VecDotFormat::TQ1_0Q8K
+        | VecDotFormat::IQ4XSQ8K => {
             let mut blocks = vec![
                 BlockQ8K {
                     d: 0.0,
@@ -2249,6 +2285,10 @@ mod tests {
             VecDotFormat::Q5_1Q8_1,
             VecDotFormat::MXFP4Q8_0,
             VecDotFormat::NVFP4Q8_0,
+            // The IQ LUT formats (the decode leg): crossval-admitted scalar
+            // arms as of the iq4nl/iq4xs dot vectors (ulps=0 single + mb).
+            VecDotFormat::IQ4NLQ8_0,
+            VecDotFormat::IQ4XSQ8K,
         ] {
             let ty = format.ggml_type();
             let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
@@ -2357,11 +2397,12 @@ mod tests {
                             cast::<BlockQ6K>(w, n / 256),
                             cast::<BlockQ8K>(a, n / 256),
                         ),
-                        // No AVX2 twin exists for the ternary formats
-                        // (the scalar registry arm is the only x86 impl);
-                        // the loop list never selects them -- fail closed
-                        // if that ever changes without a kernel to
-                        // compare against.
+                        // Ternary/legacy/micro-FP formats: no AVX2 twin (the
+                        // scalar registry arm is the only x86 impl). The IQ4
+                        // pair HAS AVX2 twins but rides its own dedicated
+                        // ladder test below (the loop list here never
+                        // selects any of these) -- fail closed if that
+                        // ever changes without a kernel to compare against.
                         scalar_only @ (VecDotFormat::Q2_0Q8_0
                         | VecDotFormat::TQ2_0Q8K
                         | VecDotFormat::TQ1_0Q8K
@@ -2369,8 +2410,10 @@ mod tests {
                         | VecDotFormat::Q5_0Q8_0
                         | VecDotFormat::Q5_1Q8_1
                         | VecDotFormat::MXFP4Q8_0
-                        | VecDotFormat::NVFP4Q8_0) => {
-                            unreachable!("no AVX2 fast path for {scalar_only:?}")
+                        | VecDotFormat::NVFP4Q8_0
+                        | VecDotFormat::IQ4NLQ8_0
+                        | VecDotFormat::IQ4XSQ8K) => {
+                            unreachable!("no AVX2 fast path in this loop for {scalar_only:?}")
                         }
                     }
                 }
@@ -2467,6 +2510,84 @@ mod tests {
             assert!(
                 report.pass,
                 "{format:?} avx2 vs scalar at decode/prefill scale: {:?}",
+                report.results
+            );
+        }
+    }
+
+    /// The IQ decode leg (2026-12-10): the IQ4_NL / IQ4_XS AVX2 decode
+    /// kernels vs the scalar registry at the standard k ladder (decode k
+    /// 256/1024/4096 + prefill-scale 16384). CLASS: REASSOCIATION/fold
+    /// shape -- the integer stage is exact on both sides (the
+    /// mul_add_epi8 pair bound 2*127*128 = 32512 < 2^15), the difference
+    /// is the f32 fold: eight per-lane chains with per-32[-pair] i32
+    /// partials + one horizontal sum vs the sequential per-group sumf
+    /// (iq4_xs additionally folds the sub-block scale product per group
+    /// on the scalar side while the AVX2 body keeps ls integer-exact).
+    /// Pinned bitwise by the constructed counterexamples in kernels
+    /// (scalar 1.0 vs AVX2 0.0); this arm pins that representative data
+    /// sits far below the documented 1e-4 regression band.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vec_dot_iq4_avx2dots_vs_scalar_registry() {
+        use tempura_kernels::ggml::blocks::{BlockIQ4NL, BlockIQ4XS, BlockQ8K, BlockQ8_0};
+        use tempura_kernels::ggml::vec_dot as scalar_registry;
+        use tempura_kernels::ggml::vec_dot_avx2;
+
+        fn cast<T: Copy>(bytes: &[u8], len: usize) -> &[T] {
+            assert!(bytes.len() >= len * std::mem::size_of::<T>());
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, len) }
+        }
+
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            eprintln!("SKIP: host lacks AVX2+FMA -- the IQ4 avx2 pair cannot run");
+            return;
+        }
+
+        let runner = DualPipelineRunner::new(1e-6);
+        // The standard k ladder: iq4_nl consumes 8..512 blocks,
+        // iq4_xs 1..64 superblocks.
+        let ns = [256, 1024, 4096, 16384];
+        for format in [VecDotFormat::IQ4NLQ8_0, VecDotFormat::IQ4XSQ8K] {
+            let ty = format.ggml_type();
+            let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                let mut r = 0.0f32;
+                scalar_registry::vec_dot(n, &mut r, w, a, ty);
+                r
+            };
+            let avx2 = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                unsafe {
+                    match format {
+                        VecDotFormat::IQ4NLQ8_0 => vec_dot_avx2::vec_dot_iq4_nl_q8_0_avx2(
+                            n,
+                            cast::<BlockIQ4NL>(w, n / 32),
+                            cast::<BlockQ8_0>(a, n / 32),
+                        ),
+                        VecDotFormat::IQ4XSQ8K => vec_dot_avx2::vec_dot_iq4_xs_q8_k_avx2(
+                            n,
+                            cast::<BlockIQ4XS>(w, n / 256),
+                            cast::<BlockQ8K>(a, n / 256),
+                        ),
+                        _ => unreachable!("loop list is the IQ4 pair only"),
+                    }
+                }
+            };
+            let report = runner.compare_vec_dot(
+                "iq4 avx2 dot vs scalar-registry",
+                format,
+                &scalar,
+                &avx2,
+                &ns,
+                1e-4,
+            );
+            for r in &report.results {
+                eprintln!("  {}: {}", r.test_name, r.detail);
+            }
+            assert!(
+                report.pass,
+                "{format:?} avx2 vs scalar (reassociation class): {:?}",
                 report.results
             );
         }
@@ -3084,10 +3205,13 @@ mod tests {
                         cast::<BlockQ8K>(a, n / 256),
                     ),
                     // No AVX2 dispatch wrapper exists for the ternary
-                    // formats, the wave-1 step-4 scalar-only set, or Q5_K
+                    // formats, the wave-1 step-4 scalar-only set, Q5_K
                     // (whose live seam is the decode-graph kernel_table
-                    // slot, gated by kernel_table tests in tempura-kernels);
-                    // the loop list never selects them.
+                    // slot, gated by kernel_table tests in
+                    // tempura-kernels), or the IQ4 pair whose live seam
+                    // is mul_mat::vec_dot_best (gated by the
+                    // TEMPURA_NO_AVX2_IQ4 bisect children in
+                    // tempura-kernels); the loop list never selects them.
                     scalar_only @ (VecDotFormat::Q2_0Q8_0
                     | VecDotFormat::TQ2_0Q8K
                     | VecDotFormat::TQ1_0Q8K
@@ -3096,7 +3220,9 @@ mod tests {
                     | VecDotFormat::Q5_1Q8_1
                     | VecDotFormat::Q5KQ8K
                     | VecDotFormat::MXFP4Q8_0
-                    | VecDotFormat::NVFP4Q8_0) => {
+                    | VecDotFormat::NVFP4Q8_0
+                    | VecDotFormat::IQ4NLQ8_0
+                    | VecDotFormat::IQ4XSQ8K) => {
                         unreachable!("no AVX2 dispatch for {scalar_only:?}")
                     }
                 }
@@ -3667,6 +3793,31 @@ mod tests {
                 reference: "ScalarVecDotRegistry",
                 error_bound: <tempura_kernels::ggml::vec_dot_avx2::VnniVecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
                 proof: <tempura_kernels::ggml::vec_dot_avx2::VnniVecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            // The IQ decode leg (2026-12-10): the two LUT-format AVX2 dots,
+            // live via mul_mat::vec_dot_best's runtime avx2+fma arms
+            // (TEMPURA_NO_AVX2_IQ4 bisects); exact integer stage, the f32
+            // FOLD is the class -- pinned bitwise by the kernels
+            // counterexamples (scalar 1.0 vs avx2 0.0), measured by the
+            // kernel-verify ladder, and pinned against ggml's own AVX2
+            // fold by the arch-arm C crossval (the mb fixtures witness the
+            // class: ggml's generic and arch folds differ there, and the
+            // Rust arms reproduce BOTH sides ulps=0).
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "Avx2VecDotIQ4NLQ8_0",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotIQ4NLQ8_0 as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotIQ4NLQ8_0 as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(target_arch = "x86_64")]
+            Row {
+                kernel: "Avx2VecDotIQ4XSQ8K",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotIQ4XSQ8K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotIQ4XSQ8K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
                 tier: "tested",
             },
             // Wave-2 (2026-12-10f): the TEMPURA-NATIVE preq dot families

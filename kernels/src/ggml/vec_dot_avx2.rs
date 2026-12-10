@@ -1332,6 +1332,72 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2Vec
     }
 }
 
+// The IQ decode-leg rows (2026-12-10, docs/iq-tiled-design.md's parallel
+// decode leg): the two LUT-format AVX2 dots, live via
+// mul_mat::vec_dot_best's runtime avx2+fma-detected arms (the decoded
+// per-row path: the tiled driver owns IQ4_XS at m >= 8, decode is
+// tg-bound; IQ4_NL never tiles). Integer stages are exact on both sides
+// (the mul_add_epi8 pair bound 2*127*128 = 32512 < 2^15 -- no i16
+// saturation), so the class is the f32 FOLD: both AVX2 bodies keep eight
+// per-lane f32 chains (per-32[-pair] i32 partials, fmadd per block; the
+// iq4_nl body additionally splits even/odd blocks into two accumulators);
+// the scalar registry folds per 32-element group sequentially (iq4_xs per
+// SUB-BLOCK with a pre-rounded d*(ls-32) scale product, the AVX2 body
+// keeps ls integer-exact and folds once per 256-block). Both classes are
+// PINNED bitwise by the constructed counterexamples below (scalar 1.0 vs
+// AVX2 0.0 on identical bits) and EXTRA-pinned against ggml's own AVX2
+// fold by the C arch-arm crossval (ggml_crossval_iq4_avx2_fold -- the
+// translation is the same fold tree term for term). NEON twins are the
+// recorded IQ-5 follow-up (the aarch64 legs ride the GB10 windows).
+
+/// Tier-B marker for `vec_dot_iq4_nl_q8_0_avx2` (the live x86 production
+/// arm for IQ4_NL dots).
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotIQ4NLQ8_0;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotIQ4NLQ8_0 {
+    /// Regression band (two-plus orders above the measured random-data
+    /// band, kernel-verify vec_dot_iq4_avx2dots_vs_scalar_registry), NOT a
+    /// worst-case tolerance -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_iq4_avx2dots_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_iq4_nl_lane_reassociation_counterexample + \
+         crossval:ggml_crossval_iq4_avx2_fold + \
+         bisect-child:kernels ggml::mul_mat iq4_bisect_child"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_iq4_xs_q8_k_avx2` (the live x86 production
+/// arm for IQ4_XS decode dots).
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotIQ4XSQ8K;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotIQ4XSQ8K {
+    /// Regression band (two-plus orders above the measured random-data
+    /// band, kernel-verify vec_dot_iq4_avx2dots_vs_scalar_registry), NOT a
+    /// worst-case tolerance -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_iq4_avx2dots_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_iq4_xs_subblock_fold_counterexample + \
+         crossval:ggml_crossval_iq4_avx2_fold + \
+         bisect-child:kernels ggml::mul_mat iq4_bisect_child"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 /// Tier-B marker for `vec_dot_q6_k_q8_k_avx2` (an x86 production arm for
 /// Q6_K dots -- BUT reachability is seam-specific, wave-1 step-7 finding:
 /// it is reached ONLY by mul_mat::vec_dot_best's runtime-detected Q6K arm
@@ -1881,6 +1947,151 @@ pub fn vec_dot_q6_k_q8_k_dispatch_pair(
     )
 }
 
+// -- IQ4_NL / IQ4_XS decode dots (the IQ decode leg, 2026-12-10) --------------
+//
+// Direct translations of ggml's own AVX2 arms (arch/x86/quants.c at the
+// 279ba5e9 pin): ggml_vec_dot_iq4_nl_q8_0 `#if defined __AVX2__` and
+// ggml_vec_dot_iq4_xs_q8_K `#if defined __AVX2__` -- the kvalues-shuffle +
+// packed-dequant chains. The kept quants_llama_avx.rs holds the plain-AVX
+// (128-bit split) arms as the never-wired reference; these are the
+// production 256-bit arms for the DECODE path (mul_mat::vec_dot_best --
+// the tiled driver owns IQ4_XS prefill at m >= 8, decode is tg-bound and
+// needs no panels per docs/iq-tiled-design.md's decode-leg section).
+//
+// Integer stage is EXACT: mul_add_epi8 = maddubs(|x|, sign(y,x)) with
+// KVALUES_IQ4NL's range |v| <= 127 bounds the i16 pairs at
+// 2*127*128 = 32512 < 2^15 (no saturation), and the madd widening is
+// exact -- so like every admitted vec_dot family the class is the f32
+// FOLD only: the AVX2 arms keep eight per-lane f32 chains (fmadd per
+// block[s]) with one horizontal sum at the end, the scalar registry
+// accumulates one sumf sequentially per 32[-pair] fold.
+
+#[inline(always)]
+#[cfg(target_arch = "x86_64")]
+unsafe fn mul_add_epi8(x: __m256i, y: __m256i) -> __m256i {
+    // quants.c:69: this exact helper body. abs(x) fits u8 (kvalues range),
+    // sign(y, x) keeps i8, and the pair bound above stays unsaturated.
+    _mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(y, x))
+}
+
+// ggml_vec_dot_iq4_nl_q8_0, quants.c:4071-4098 (AVX2 section) at the pin.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_iq4_nl_q8_0_avx2(n: usize, x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
+    use super::iq_tables::KVALUES_IQ4NL;
+    let nb = n / 32;
+    let mut ib = 0usize;
+    let mut sumf;
+    let values128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let m4b = _mm_set1_epi8(0x0f);
+    let mone = _mm256_set1_epi16(1);
+
+    let mut accum1 = _mm256_setzero_ps();
+    let mut accum2 = _mm256_setzero_ps();
+    while ib + 1 < nb {
+        let q4bits_1 = _mm_loadu_si128(x[ib].qs.as_ptr() as *const __m128i);
+        let q4bits_2 = _mm_loadu_si128(x[ib + 1].qs.as_ptr() as *const __m128i);
+        let q8b_1 = _mm256_loadu_si256(y[ib].qs.as_ptr() as *const __m256i);
+        let q8b_2 = _mm256_loadu_si256(y[ib + 1].qs.as_ptr() as *const __m256i);
+        let q4b_1 = _mm256_set_m128i(
+            _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b)),
+            _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_1, m4b)),
+        );
+        let q4b_2 = _mm256_set_m128i(
+            _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b)),
+            _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b)),
+        );
+        let p16_1 = mul_add_epi8(q4b_1, q8b_1);
+        let p16_2 = mul_add_epi8(q4b_2, q8b_2);
+        let p_1 = _mm256_madd_epi16(p16_1, mone);
+        let p_2 = _mm256_madd_epi16(p16_2, mone);
+        accum1 = _mm256_fmadd_ps(
+            _mm256_set1_ps(f16_to_f32(y[ib].d) * f16_to_f32(x[ib].d)),
+            _mm256_cvtepi32_ps(p_1),
+            accum1,
+        );
+        accum2 = _mm256_fmadd_ps(
+            _mm256_set1_ps(f16_to_f32(y[ib + 1].d) * f16_to_f32(x[ib + 1].d)),
+            _mm256_cvtepi32_ps(p_2),
+            accum2,
+        );
+        ib += 2;
+    }
+    sumf = hsum_f32_8(_mm256_add_ps(accum1, accum2));
+
+    // Upstream's scalar tail loop (the shared #endif block): the odd block.
+    while ib < nb {
+        let d = f16_to_f32(y[ib].d) * f16_to_f32(x[ib].d);
+        let mut sumi1 = 0i32;
+        let mut sumi2 = 0i32;
+        for j in 0..16 {
+            sumi1 += y[ib].qs[j] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] & 0xf) as usize] as i32;
+            sumi2 += y[ib].qs[j + 16] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] >> 4) as usize] as i32;
+        }
+        sumf += d * (sumi1 + sumi2) as f32;
+        ib += 1;
+    }
+    sumf
+}
+
+// ggml_vec_dot_iq4_xs_q8_K, quants.c:4146-4181 (AVX2 section) at the pin.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_iq4_xs_q8_k_avx2(n: usize, x: &[BlockIQ4XS], y: &[BlockQ8K]) -> f32 {
+    use super::iq_tables::KVALUES_IQ4NL;
+    let nb = n / 256;
+    let values128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let m4b = _mm_set1_epi8(0x0f);
+
+    let mut accum = _mm256_setzero_ps();
+    for ibl in 0..nb {
+        let mut qs = x[ibl].qs.as_ptr();
+        let mut q8 = y[ibl].qs.as_ptr();
+        let mut sh = x[ibl].scales_h;
+        let mut sumi1 = _mm256_setzero_si256();
+        let mut sumi2 = _mm256_setzero_si256();
+        for ib in (0..8usize).step_by(2) {
+            let q4bits_1 = _mm_loadu_si128(qs as *const __m128i);
+            qs = qs.add(16);
+            let q4bits_2 = _mm_loadu_si128(qs as *const __m128i);
+            qs = qs.add(16);
+            let q8b_1 = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let q8b_2 = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let q4b_1 = _mm256_set_m128i(
+                _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b)),
+                _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_1, m4b)),
+            );
+            let q4b_2 = _mm256_set_m128i(
+                _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b)),
+                _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b)),
+            );
+            let p16_1 = mul_add_epi8(q4b_1, q8b_1);
+            let p16_2 = mul_add_epi8(q4b_2, q8b_2);
+            // The exact int16 scale extraction upstream uses ((...) | ((sh << k) & 0x30)) - 32:
+            // sh's consumed bits are its low 2 per sub-block, so the u16
+            // wrap of the shift never reaches the 0x30 mask (C's int
+            // promotion and this form agree on bits 4-5).
+            let ls1 = ((((x[ibl].scales_l[ib / 2] & 0xf) as i32) | (((sh as i32) << 4) & 0x30))
+                - 32) as i16;
+            let ls2 = ((((x[ibl].scales_l[ib / 2] >> 4) as i32) | (((sh as i32) << 2) & 0x30))
+                - 32) as i16;
+            sh >>= 4;
+            let p_1 = _mm256_madd_epi16(p16_1, _mm256_set1_epi16(ls1));
+            let p_2 = _mm256_madd_epi16(p16_2, _mm256_set1_epi16(ls2));
+            sumi1 = _mm256_add_epi32(p_1, sumi1);
+            sumi2 = _mm256_add_epi32(p_2, sumi2);
+        }
+        accum = _mm256_fmadd_ps(
+            _mm256_set1_ps(f16_to_f32(x[ibl].d) * y[ibl].d),
+            _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)),
+            accum,
+        );
+    }
+    hsum_f32_8(accum)
+}
+
 /// Scalar 4-activation x 8-weight-row GEMM for Q4Kx8 weights and Q8Kx4 activations.
 ///
 /// Translates `ggml_gemm_q4_K_8x8_q8_K_generic` (blocklen=8) from llama.cpp exactly.
@@ -2190,6 +2401,233 @@ mod tests {
             0.0f32.to_bits(),
             "the class is bitwise, not tolerance-small"
         );
+    }
+
+    // -- The IQ decode-leg tests (2026-12-10) --------------------------------
+    //
+    // CEs: the steps-5-8 construction applied to the LUT formats. Block A
+    // cancels WITHIN the scalar's integer fold (block sum 0 exact) while
+    // spreading +K/-K across AVX2 lanes 0/1 (K = 113*100 = 11300, the
+    // kvalues[15]=113 x act 100 pair; 8192*K = 92569600 sits in [2^26,
+    // 2^27) where the f32 ulp is 8, so block B's lane-0 term of 1.0 --
+    // 1/8 ulp -- rounds BACK into the lane magnitude); the lanes then
+    // cancel exactly while the scalar kept block B's 1.0. IQ4_XS's block
+    // A additionally exercises the integer ls path (raw scale 33 -> ls-32
+    // = +1) where the scalar rounds d*(ls-32) per sub-block and the AVX2
+    // body keeps ls exact -- both produce 0 for the cancelled block.
+
+    #[test]
+    fn avx2_iq4_nl_lane_reassociation_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        use super::super::iq_tables::KVALUES_IQ4NL;
+
+        // Block A: element 0 = kvalue 113 x act 100 (lane 0), element 4 =
+        // kvalue 113 x act -100 (lane 1); block integer sum 0, d_A = 8192.
+        let mut a_qs = [0u8; 16];
+        a_qs[0] = 0x0F; // element 0 low nibble -> kvalues[15] = 113
+        a_qs[4] = 0x0F; // element 4 low nibble -> kvalues[15] = 113
+        let block_a = BlockIQ4NL {
+            d: f32_to_f16(8192.0),
+            qs: a_qs,
+        };
+        let mut a_act = [0i8; 32];
+        a_act[0] = 100;
+        a_act[4] = -100;
+        let act_a = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: a_act,
+        };
+
+        // Block B: element 0 = kvalue 1 (nibble 8) x act 1: block sum 1,
+        // all in lane 0. Scale product 1.
+        let mut b_qs = [0u8; 16];
+        b_qs[0] = 0x08;
+        let block_b = BlockIQ4NL {
+            d: f32_to_f16(1.0),
+            qs: b_qs,
+        };
+        let mut b_act = [0i8; 32];
+        b_act[0] = 1;
+        let act_b = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: b_act,
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_iq4_nl_q8_0(64, &x, &y);
+        let avx2 = unsafe { vec_dot_iq4_nl_q8_0_avx2(64, &x, &y) };
+
+        // Construction sanity: the block-A cancellation is integer-exact
+        // per the scalar's own fold (both CE halves depend on it).
+        let mut k_sum = 0i32;
+        for j in 0..16 {
+            k_sum += a_act[j] as i32 * KVALUES_IQ4NL[(a_qs[j] & 0xf) as usize] as i32;
+            k_sum += a_act[j + 16] as i32 * KVALUES_IQ4NL[(a_qs[j] >> 4) as usize] as i32;
+        }
+        assert_eq!(k_sum, 0, "CE construction: block A must cancel exactly");
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes cancel exactly"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    #[test]
+    fn avx2_iq4_xs_subblock_fold_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+
+        let a_scales_l = [0x01u8, 0, 0, 0];
+        let a_scales_h = 0x0002u16; // raw ls1 = 0x21 = 33 -> (ls1 - 32) = +1
+        let mut a_qs = [0u8; 128];
+        a_qs[0] = 0x0F; // sub-block 0 element 0 -> kvalues[15] = 113
+        a_qs[4] = 0x0F; // sub-block 0 element 4 -> kvalues[15] = 113
+        let block_a = BlockIQ4XS {
+            d: f32_to_f16(8192.0),
+            scales_h: a_scales_h,
+            scales_l: a_scales_l,
+            qs: a_qs,
+        };
+        let mut a_act = [0i8; 256];
+        a_act[0] = 100;
+        a_act[4] = -100;
+        let act_a = BlockQ8K {
+            d: 1.0,
+            qs: a_act,
+            bsums: [0i16; 16],
+        };
+
+        let mut b_qs = [0u8; 128];
+        b_qs[0] = 0x08; // sub-block 0 element 0 -> kvalues[8] = +1
+        let block_b = BlockIQ4XS {
+            d: f32_to_f16(1.0),
+            scales_h: a_scales_h,
+            scales_l: a_scales_l,
+            qs: b_qs,
+        };
+        let mut b_act = [0i8; 256];
+        b_act[0] = 1;
+        let act_b = BlockQ8K {
+            d: 1.0,
+            qs: b_act,
+            bsums: [0i16; 16],
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_iq4_xs_q8_k(512, &x, &y);
+        let avx2 = unsafe { vec_dot_iq4_xs_q8_k_avx2(512, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0 across blocks, lanes cancel"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    fn iq4_band_check(
+        scalar: f32,
+        avx2: f32,
+        tag: &str,
+    ) {
+        let rel_err = if scalar.abs() > 1e-6 {
+            (scalar - avx2).abs() / scalar.abs()
+        } else {
+            (scalar - avx2).abs()
+        };
+        assert!(
+            rel_err <= 1e-4,
+            "{tag}: scalar={scalar}, avx2={avx2}, rel_err={rel_err}"
+        );
+    }
+
+    /// Deterministic random-ish IQ4_NL data at EVEN and ODD block counts
+    /// (the odd count exercises the upstream scalar-tail block of the
+    /// AVX2 body -- a region the CEs never reach).
+    #[test]
+    fn avx2_iq4_nl_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        for nb in [16usize, 5] {
+            let n = nb * 32;
+            let x: Vec<BlockIQ4NL> = (0..nb)
+                .map(|b| {
+                    let d = f32_to_f16(0.01 + ((b * 37) % 99) as f32 / 200.0);
+                    let qs = std::array::from_fn(|j| (b * 31 + j * 7 + 5) as u8);
+                    BlockIQ4NL { d, qs }
+                })
+                .collect();
+            let src: Vec<f32> = (0..n)
+                .map(|i| ((i as i32 * 13 % 251 - 125) as f32) / 125.0)
+                .collect();
+            let mut y = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; nb];
+            quantize_row_q8_0(&src, &mut y);
+
+            let scalar = vec_dot::vec_dot_iq4_nl_q8_0(n, &x, &y);
+            let avx2 = unsafe { vec_dot_iq4_nl_q8_0_avx2(n, &x, &y) };
+            iq4_band_check(scalar, avx2, &format!("iq4_nl nb={nb}"));
+        }
+    }
+
+    /// Deterministic random-ish IQ4_XS data at 1 and 4 superblocks (the
+    /// single-block shape exercises one full 8-sub-block sweep).
+    #[test]
+    fn avx2_iq4_xs_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        for nb in [1usize, 4] {
+            let n = nb * 256;
+            let x: Vec<BlockIQ4XS> = (0..nb)
+                .map(|b| {
+                    let d = f32_to_f16(0.01 + ((b * 41) % 97) as f32 / 200.0);
+                    let scales_h = ((b * 131 + 17) & 0xFFFF) as u16;
+                    let scales_l =
+                        [(b * 29 + 3) as u8, (b * 43 + 11) as u8, (b * 17 + 1) as u8, 0];
+                    let qs = std::array::from_fn(|j| (b * 251 + j * 5 + 3) as u8);
+                    BlockIQ4XS {
+                        d,
+                        scales_h,
+                        scales_l,
+                        qs,
+                    }
+                })
+                .collect();
+            let src: Vec<f32> = (0..n)
+                .map(|i| ((i as i32 * 29 % 249 - 124) as f32) / 124.0)
+                .collect();
+            let mut y = vec![
+                BlockQ8K {
+                    d: 0.0,
+                    qs: [0i8; 256],
+                    bsums: [0i16; 16],
+                };
+                nb
+            ];
+            quantize_row_q8_k(&src, &mut y);
+
+            let scalar = vec_dot::vec_dot_iq4_xs_q8_k(n, &x, &y);
+            let avx2 = unsafe { vec_dot_iq4_xs_q8_k_avx2(n, &x, &y) };
+            iq4_band_check(scalar, avx2, &format!("iq4_xs nb={nb}"));
+        }
     }
 
     #[test]
