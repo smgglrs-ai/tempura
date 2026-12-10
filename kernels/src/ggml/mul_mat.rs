@@ -51,14 +51,28 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                     return;
                 }
                 GgmlType::Q4K => {
-                    let x = unsafe {
-                        std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ4K, n / 256)
-                    };
-                    let y = unsafe {
-                        std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256)
-                    };
-                    *result = unsafe { super::vec_dot_avx2::vec_dot_q4_k_q8_k_avx2(n, x, y) };
-                    return;
+                    // TEMPURA_NO_AVX2_Q4K=1 bisects the Q4_K dot to the
+                    // scalar registry arm (wave-1 step 8, the per-family
+                    // env pattern of steps 5/6/7) -- once-per-process
+                    // OnceLock, ~0.3 ns/row cached read (the step-5
+                    // measurement: sub-noise next to the detection
+                    // guard below it).
+                    static NO_AVX2_Q4K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let no_avx2_q4k = *NO_AVX2_Q4K.get_or_init(|| {
+                        std::env::var("TEMPURA_NO_AVX2_Q4K")
+                            .map(|v| v != "0")
+                            .unwrap_or(false)
+                    });
+                    if !no_avx2_q4k {
+                        let x = unsafe {
+                            std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ4K, n / 256)
+                        };
+                        let y = unsafe {
+                            std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256)
+                        };
+                        *result = unsafe { super::vec_dot_avx2::vec_dot_q4_k_q8_k_avx2(n, x, y) };
+                        return;
+                    }
                 }
                 GgmlType::Q6K if !no_avx2_q6k => {
                     let x = unsafe {
@@ -1120,6 +1134,116 @@ mod tests {
             "q6k-bisect-child: vec_dot_best Q6K arm got {r} (bisected={bisected})"
         );
         eprintln!("q6k-bisect-child: Q6K arm produced {expected} (bisected={bisected})");
+    }
+
+    // -- Wave-1 step 8: the Q4K arm (vec_dot_best) child pair ----------------
+
+    /// The Q4_K lane-CE rows in the raw-twin form (vec_dot_best's Q4K
+    /// arm calls the raw `vec_dot_q4_k_q8_k_avx2` directly,
+    /// runtime-detected -- NOT the compile-time dispatch whose vnni
+    /// arm this host would otherwise route): scalar 1.0, twin 0.0.
+    #[cfg(target_arch = "x86_64")]
+    fn q4k_bisect_counterexample_rows() -> (Vec<u8>, Vec<u8>) {
+        let mk_w = |nib0: u8, nib8: u8| {
+            let mut qs = [0u8; 128];
+            qs[0] = nib0; // element 0: low nibble
+            qs[8] = nib8; // element 8: low nibble of byte 8
+            BlockQ4K {
+                d: f32_to_f16(1.0),
+                dmin: f32_to_f16(0.0),
+                scales: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                qs,
+            }
+        };
+        let mk_a = |d: f32, s0: i8, s8: i8| {
+            let mut act = [0i8; 256];
+            act[0] = 127 * s0;
+            act[8] = 127 * s8;
+            let mut bsums = [0i16; 16];
+            bsums[0] = (127 * (s0 as i32 + s8 as i32)) as i16;
+            BlockQ8K {
+                d,
+                qs: act,
+                bsums,
+            }
+        };
+        let mut mk_a1 = || {
+            let mut act = [0i8; 256];
+            act[0] = 1;
+            let mut bsums = [0i16; 16];
+            bsums[0] = 1;
+            BlockQ8K {
+                d: 1.0,
+                qs: act,
+                bsums,
+            }
+        };
+        let w = [mk_w(7, 7), mk_w(1, 0), mk_w(7, 7)];
+        let a = [mk_a(18944.0, 1, -1), mk_a1(), mk_a(18944.0, -1, 1)];
+        fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
+            unsafe {
+                std::slice::from_raw_parts(
+                    blocks.as_ptr() as *const u8,
+                    blocks.len() * std::mem::size_of::<T>(),
+                )
+                .to_vec()
+            }
+        }
+        (as_bytes(&w), as_bytes(&a))
+    }
+
+    /// Child half of `q4k_dot_bisect_reaches_scalar_arm` (the step-5/7
+    /// pattern): drives the CE rows through the PRODUCTION vec_dot_best
+    /// seam (n=768, Q4K). Bisected -> the SCALAR registry arm's 1.0;
+    /// default -> the raw AVX2 twin's 0.0. Under a plain full-suite run
+    /// it asserts the DEFAULT arm -- a live seam regression test.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q4k_dot_bisect_child() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP q4k-bisect-child: host lacks AVX2+FMA");
+            return;
+        }
+        let (w, a) = q4k_bisect_counterexample_rows();
+        let bisected = std::env::var("TEMPURA_NO_AVX2_Q4K")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let expected = if bisected { 1.0f32 } else { 0.0f32 };
+        let mut r = 0.0f32;
+        super::vec_dot_best(768, &mut r, &w, &a, GgmlType::Q4K);
+        assert_eq!(
+            r.to_bits(),
+            expected.to_bits(),
+            "q4k-bisect-child: vec_dot_best Q4K arm got {r} (bisected={bisected})"
+        );
+        eprintln!("q4k-bisect-child: Q4K arm produced {expected} (bisected={bisected})");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q4k_dot_bisect_reaches_scalar_arm() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            eprintln!("SKIP: host lacks AVX2+FMA -- q4k bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "ggml::mul_mat::tests::q4k_dot_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q4K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q4K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

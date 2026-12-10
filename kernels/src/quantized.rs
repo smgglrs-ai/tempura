@@ -672,6 +672,13 @@ impl crate::inference_pool::KernelJob for FusedQ4kPreq2Job {
     fn exec_range(&self, start: usize, end: usize) {
         use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
         let a = unsafe { std::slice::from_raw_parts(self.q8k_ptr as *const BlockQ8K, self.bpr) };
+        // Wave-1 step 8: the dot choice is hoisted ONCE per exec_range
+        // -- default on an AVX2+FMA host = the raw translation (the
+        // unchanged hot path; the fused jobs called it unconditionally
+        // before, the latent SIGILL class), TEMPURA_NO_AVX2_Q4K=1 or a
+        // non-AVX2 host = the Tier-A scalar registry arm.
+        #[cfg(target_arch = "x86_64")]
+        let avx2_arm = q4k_avx2_arm_enabled();
         for idx in start..end {
             let (b_ptr, j, o_ptr) = if idx < self.n1 {
                 (self.b1_ptr, idx, unsafe { self.out1_ptr.add(idx) })
@@ -686,9 +693,23 @@ impl crate::inference_pool::KernelJob for FusedQ4kPreq2Job {
                     self.bpr,
                 )
             };
-            let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
-            unsafe {
-                *o_ptr = val;
+            #[cfg(target_arch = "x86_64")]
+            {
+                let val = if avx2_arm {
+                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) }
+                } else {
+                    crate::ggml::vec_dot::vec_dot_q4_k_q8_k(self.k, w, a)
+                };
+                unsafe {
+                    *o_ptr = val;
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
+                unsafe {
+                    *o_ptr = val;
+                }
             }
         }
     }
@@ -717,6 +738,11 @@ impl crate::inference_pool::KernelJob for FusedQ4k2F161PreqJob {
     fn exec_range(&self, start: usize, end: usize) {
         use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
         let a = unsafe { std::slice::from_raw_parts(self.q8k_ptr as *const BlockQ8K, self.bpr) };
+        // Wave-1 step 8: hoisted ONCE per exec_range (the OnceLock read
+        // is not per row) -- this job called the raw AVX2 translation
+        // unconditionally before (the latent SIGILL class).
+        #[cfg(target_arch = "x86_64")]
+        let avx2_arm = q4k_avx2_arm_enabled();
         for idx in start..end {
             if idx < self.n1 + self.n2 {
                 let (b_ptr, j, o_ptr) = if idx < self.n1 {
@@ -732,10 +758,24 @@ impl crate::inference_pool::KernelJob for FusedQ4k2F161PreqJob {
                         self.bpr,
                     )
                 };
-                let val =
-                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
-                unsafe {
-                    *o_ptr = val;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let val = if avx2_arm {
+                        unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) }
+                    } else {
+                        crate::ggml::vec_dot::vec_dot_q4_k_q8_k(self.k, w, a)
+                    };
+                    unsafe {
+                        *o_ptr = val;
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let val =
+                        unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
+                    unsafe {
+                        *o_ptr = val;
+                    }
                 }
             } else {
                 let j = idx - self.n1 - self.n2;
@@ -776,6 +816,11 @@ impl crate::inference_pool::KernelJob for FusedQ4kPreq3Job {
     fn exec_range(&self, start: usize, end: usize) {
         use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
         let a = unsafe { std::slice::from_raw_parts(self.q8k_ptr as *const BlockQ8K, self.bpr) };
+        // Wave-1 step 8: hoisted ONCE per exec_range (the OnceLock read
+        // is not per row) -- this job called the raw AVX2 translation
+        // unconditionally before (the latent SIGILL class).
+        #[cfg(target_arch = "x86_64")]
+        let avx2_arm = q4k_avx2_arm_enabled();
         for idx in start..end {
             let (b_ptr, j, o_ptr) = if idx < self.n1 {
                 (self.b1_ptr, idx, unsafe { self.out1_ptr.add(idx) })
@@ -792,9 +837,23 @@ impl crate::inference_pool::KernelJob for FusedQ4kPreq3Job {
                     self.bpr,
                 )
             };
-            let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
-            unsafe {
-                *o_ptr = val;
+            #[cfg(target_arch = "x86_64")]
+            {
+                let val = if avx2_arm {
+                    unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) }
+                } else {
+                    crate::ggml::vec_dot::vec_dot_q4_k_q8_k(self.k, w, a)
+                };
+                unsafe {
+                    *o_ptr = val;
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let val = unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(self.k, w, a) };
+                unsafe {
+                    *o_ptr = val;
+                }
             }
         }
     }
@@ -820,6 +879,17 @@ pub unsafe fn q4k_preq_range_raw(
         target_feature = "avxvnni",
         target_feature = "avx512vnni"
     ));
+    // Wave-1 step 8 SIGILL-class find, CLOSED: the arm choice was
+    // compile-time-only (cfg! USE_VNNI + the arch cfg), so a
+    // target-cpu=native binary carried to a host without the built
+    // features would fault here (and an x86 host without AVX2 had NO
+    // scalar arm at all -- q4k_dot_q8_scalar was cfg'd to
+    // non-x86_64). The runtime probe + the TEMPURA_NO_AVX2_Q4K
+    // bisect now choose the arm, hoisted ONCE per range; the scalar
+    // twin compiles everywhere.
+    #[cfg(target_arch = "x86_64")]
+    let simd_arm = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+        && q4k_avx2_arm_enabled();
     for j in start..end {
         let mut sum = 0.0f32;
         for blk in 0..bpr {
@@ -830,10 +900,14 @@ pub unsafe fn q4k_preq_range_raw(
             let a_gs = std::slice::from_raw_parts(gsums_ptr.add(blk * Q4K_GROUPS), Q4K_GROUPS);
             #[cfg(target_arch = "x86_64")]
             {
-                sum += if USE_VNNI {
-                    q4k_dot_q8_vnni(block, aq, a_sc, a_gs)
+                sum += if simd_arm {
+                    if USE_VNNI {
+                        q4k_dot_q8_vnni(block, aq, a_sc, a_gs)
+                    } else {
+                        q4k_dot_q8_avx2(block, aq, a_sc, a_gs)
+                    }
                 } else {
-                    q4k_dot_q8_avx2(block, aq, a_sc, a_gs)
+                    q4k_dot_q8_scalar(block, aq, a_sc, a_gs)
                 };
             }
             #[cfg(not(target_arch = "x86_64"))]
@@ -862,6 +936,34 @@ pub unsafe fn q4k_preq_range_q8k(
     for j in start..end {
         let w = std::slice::from_raw_parts(b_ptr.add(j * bq_row_bytes) as *const BlockQ4K, bpr);
         *out_ptr.add(j) = crate::ggml::vec_dot_avx2::vec_dot_q4_k_q8_k_dispatch(k, w, a);
+    }
+}
+
+/// Scalar-arm twin of `q4k_preq_range_q8k` (wave-1 step 8): routes the dot
+/// through the Tier-A registry arm `vec_dot::vec_dot_q4_k_q8_k` instead of
+/// the compile-time AVX/VNNI dispatch. `kernel_table::init` installs this
+/// wrapper when `TEMPURA_NO_AVX2_Q4K=1` (the bisect) or when the host lacks
+/// AVX2+FMA — closing the moved-binary class a compile-time cfg dispatch
+/// cannot see (a target-cpu=native binary carried to a non-AVX2 host would
+/// fault inside the dispatch's vnni/avx2 arm).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn q4k_preq_range_q8k_scalar(
+    b_ptr: *const u8,
+    q8k: *const crate::ggml::blocks::BlockQ8K,
+    bpr: usize,
+    k: usize,
+    out_ptr: *mut f32,
+    start: usize,
+    end: usize,
+) {
+    // (BlockQ8K is only named in the signature's full path -- keep the
+    // import list to what the body uses.)
+    use crate::ggml::blocks::BlockQ4K;
+    let bq_row_bytes = bpr * Q4K_BLOCK_BYTES;
+    let a = std::slice::from_raw_parts(q8k, bpr);
+    for j in start..end {
+        let w = std::slice::from_raw_parts(b_ptr.add(j * bq_row_bytes) as *const BlockQ4K, bpr);
+        *out_ptr.add(j) = crate::ggml::vec_dot::vec_dot_q4_k_q8_k(k, w, a);
     }
 }
 
@@ -904,6 +1006,37 @@ pub fn q6k_avx2_arm_enabled() -> bool {
         let host_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
         !bisected && host_ok
     })
+}
+
+/// The TEMPURA_NO_AVX2_Q4K bisect + the runtime AVX2+FMA host probe for
+/// the Q4_K row-wise family (wave-1 step 8, the step-7 pattern for the
+/// much larger Q4_K surface): chosen ONCE per process. The raw
+/// `#[target_feature(enable = "avx2,fma")]` translation body
+/// (quants_llama::ggml_vec_dot_q4_k_q8_k) is the default on an AVX2+FMA
+/// host; the env bisect or a host without AVX2+FMA routes through the
+/// Tier-A scalar registry arm instead -- closing the latent SIGILL
+/// class at FIVE raw call sites (the three fused preq jobs,
+/// forward_q4k_preq's quantized arm, and the m=1 decode -- all five
+/// called the AVX2 fn unconditionally on x86_64; the kernel_table
+/// TY_Q4K slot is immune via its compile-time cfg dispatch, and gets
+/// the same treatment at init for the bisect + the moved-binary class).
+pub fn q4k_avx2_arm_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    static ARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        *ARM.get_or_init(|| {
+            let bisected = std::env::var("TEMPURA_NO_AVX2_Q4K")
+                .map(|v| v != "0")
+                .unwrap_or(false);
+            let host_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            !bisected && host_ok
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// Scalar-arm twin of `q6k_preq_range_q8k` (wave-1 step 7): routes the dot
@@ -982,9 +1115,12 @@ pub unsafe fn quantize_rows_q8kx4_range(
 }
 
 /// Scalar (portable) Q4K-block x pre-quantized-Q8 dot product — identical math
-/// to `q4k_dot_q8_avx2` above, for non-x86_64 targets until the NEON port
-/// lands. Used by `q4k_preq_range_raw` (prefill with pre-quantized activations).
-#[cfg(not(target_arch = "x86_64"))]
+/// to `q4k_dot_q8_avx2` above. Used by `q4k_preq_range_raw` (prefill with
+/// pre-quantized activations) on non-x86_64 targets AND as the x86 fallback
+/// when the host lacks AVX2+FMA or `TEMPURA_NO_AVX2_Q4K=1` (wave-1 step 8:
+/// previously this fn was cfg'd to non-x86 only, leaving the x86
+/// compile-time-selected AVX2/VNNI arms with no runtime escape -- the
+/// moved-binary SIGILL class).
 fn q4k_dot_q8_scalar(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums: &[f32]) -> f32 {
     let d = q4k_block_d(block);
     let dmin = q4k_block_dmin(block);
@@ -5606,6 +5742,14 @@ impl CpuMatMulQ4KOpt {
             let bq_ptr = b_quantized.as_ptr();
             let act_q8k =
                 unsafe { std::slice::from_raw_parts(preq.q8k.as_ptr() as *const BlockQ8K, bpr) };
+            // Wave-1 step 8: the dot choice is hoisted ONCE (the
+            // OnceLock read is not per row) -- default on an AVX2+FMA
+            // host = the raw translation (the unchanged hot path;
+            // this arm called it unconditionally before, the latent
+            // SIGILL class), TEMPURA_NO_AVX2_Q4K=1 or a non-AVX2 host
+            // = the Tier-A scalar registry arm.
+            #[cfg(target_arch = "x86_64")]
+            let avx2_arm = q4k_avx2_arm_enabled();
             crate::inference_pool::par_run(n, |start, end| {
                 for j in start..end {
                     let w = unsafe {
@@ -5614,10 +5758,24 @@ impl CpuMatMulQ4KOpt {
                             bpr,
                         )
                     };
-                    let val =
-                        unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k) };
-                    unsafe {
-                        *out_ptr.add(j) = val;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let val = if avx2_arm {
+                            unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k) }
+                        } else {
+                            crate::ggml::vec_dot::vec_dot_q4_k_q8_k(k, w, act_q8k)
+                        };
+                        unsafe {
+                            *out_ptr.add(j) = val;
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let val =
+                            unsafe { crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(k, w, act_q8k) };
+                        unsafe {
+                            *out_ptr.add(j) = val;
+                        }
                     }
                 }
             });
@@ -5937,15 +6095,38 @@ impl MatMulQ for CpuMatMulQ4KOpt {
             let act_q8k = unsafe { std::slice::from_raw_parts(q8k_all.as_ptr(), blocks_per_row) };
             let out_ptr = output.as_mut_ptr();
             let bpr = blocks_per_row;
+            // Wave-1 step 8: hoisted ONCE per call (the OnceLock read
+            // is not per row) -- the m=1 decode called the raw
+            // `#[target_feature]` translation unconditionally before
+            // (the latent SIGILL class, the step-7 q6k find
+            // generalized).
+            #[cfg(target_arch = "x86_64")]
+            let avx2_arm = q4k_avx2_arm_enabled();
             // Parallelize over output neurons (j = 0..n) -- same parallelism as Q4kGemvJob
             crate::inference_pool::par_run(n, |start, end| {
                 for j in start..end {
                     let w = &w_q4k[j * bpr..(j + 1) * bpr];
-                    let val = unsafe {
-                        crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(bpr * 256, w, act_q8k)
-                    };
-                    unsafe {
-                        *out_ptr.add(j) = val;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let val = if avx2_arm {
+                            unsafe {
+                                crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(bpr * 256, w, act_q8k)
+                            }
+                        } else {
+                            crate::ggml::vec_dot::vec_dot_q4_k_q8_k(bpr * 256, w, act_q8k)
+                        };
+                        unsafe {
+                            *out_ptr.add(j) = val;
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let val = unsafe {
+                            crate::ggml::quants_llama::ggml_vec_dot_q4_k_q8_k(bpr * 256, w, act_q8k)
+                        };
+                        unsafe {
+                            *out_ptr.add(j) = val;
+                        }
                     }
                 }
             });
@@ -10901,6 +11082,321 @@ mod q6k_bisect {
                 cmd.env("TEMPURA_NO_AVX2_Q6K", "1");
             } else {
                 cmd.env_remove("TEMPURA_NO_AVX2_Q6K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+// -- Wave-1 step 8: the Q4_K bisect wiring proofs ----------------------------
+// (the step-7 q6k_bisect template: fresh child processes are REQUIRED --
+// the OnceLock/env reads and the kernel_table cache make in-process env
+// flips unreliable).
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod q4k_bisect {
+    use crate::ggml::blocks::{BlockQ4K, BlockQ8K};
+    use crate::MatMulQ;
+
+    fn f16b(v: f32) -> u16 {
+        half::f16::from_f32(v).to_bits()
+    }
+
+    fn host_avx2_fma() -> bool {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+
+    fn bisected() -> bool {
+        std::env::var("TEMPURA_NO_AVX2_Q4K")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    }
+
+    fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
+        unsafe {
+            std::slice::from_raw_parts(
+                blocks.as_ptr() as *const u8,
+                blocks.len() * std::mem::size_of::<T>(),
+            )
+            .to_vec()
+        }
+    }
+
+    /// The lane counterexample weight blocks (sc0 = 1): block A nibble 7
+    /// at elements 0/8, block B nibble 1 at element 0, block C nibble 7
+    /// at elements 0/8. The activation pair (18944.0 / 1.0 / 18944.0
+    /// with the element-8 sign mirroring) is the CE of
+    /// quants_llama::avx2_q4_k_lane_reassociation_counterexample.
+    fn ce_weight(nib0: u8, nib8: u8) -> BlockQ4K {
+        let mut qs = [0u8; 128];
+        qs[0] = nib0; // element 0: low nibble
+        qs[8] = nib8; // element 8: low nibble of byte 8
+        BlockQ4K {
+            d: f16b(1.0),
+            dmin: f16b(0.0),
+            scales: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            qs,
+        }
+    }
+
+    fn ce_act(d: f32, sign0: i8, sign8: i8) -> BlockQ8K {
+        let mut a_act = [0i8; 256];
+        a_act[0] = 127 * sign0;
+        a_act[8] = 127 * sign8;
+        let mut bsums = [0i16; 16];
+        bsums[0] = (127 * (sign0 as i32 + sign8 as i32)) as i16;
+        BlockQ8K {
+            d,
+            qs: a_act,
+            bsums,
+        }
+    }
+
+    fn lane_ce_row_bytes() -> Vec<u8> {
+        as_bytes(&[ce_weight(7, 7), ce_weight(1, 0), ce_weight(7, 7)])
+    }
+
+    fn lane_ce_acts() -> Vec<BlockQ8K> {
+        let mut mid_act = [0i8; 256];
+        mid_act[0] = 1;
+        let mut mid_bsums = [0i16; 16];
+        mid_bsums[0] = 1;
+        vec![
+            ce_act(18944.0, 1, -1),
+            BlockQ8K {
+                d: 1.0,
+                qs: mid_act,
+                bsums: mid_bsums,
+            },
+            ce_act(18944.0, -1, 1),
+        ]
+    }
+
+    /// Child half of `q4k_preq_bisect_reaches_scalar_arm`: drives the
+    /// PRODUCTION forward_q4k_preq quantized arm (one weight row = the
+    /// lane CE, m=1) with a directly-constructed PreQuantizedActivations
+    /// carrying the CE activation blocks. Bisected -> SCALAR 1.0;
+    /// default -> the raw translation 0.0.
+    #[test]
+    fn q4k_preq_bisect_child() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP q4k-preq-child: host lacks AVX2+FMA");
+            return;
+        }
+        let w = lane_ce_row_bytes();
+        let preq = crate::quantized::PreQuantizedActivations {
+            q8: vec![0i8; 32], // is_quantized() reads q8
+            q16: Vec::new(),
+            scales: Vec::new(),
+            scales_i16: Vec::new(),
+            group_sums_q4k: Vec::new(),
+            group_sums_q6k: Vec::new(),
+            i2s_q8: Vec::new(),
+            i2s_scale: 0.0,
+            i2s_sum: 0,
+            q8_32: Vec::new(),
+            scales_32: Vec::new(),
+            asum_32: Vec::new(),
+            q8k: lane_ce_acts(),
+            k: 768,
+        };
+        let a_f32 = [0.0f32; 768];
+        let mut out = [0.0f32; 1];
+        crate::quantized::CpuMatMulQ4KOpt
+            .forward_q4k_preq(&preq, &a_f32, &w, &mut out, 1)
+            .unwrap();
+        let expected = if bisected() { 1.0f32 } else { 0.0f32 };
+        assert_eq!(
+            out[0].to_bits(),
+            expected.to_bits(),
+            "q4k-preq-child: got {} (bisected={})",
+            out[0],
+            bisected()
+        );
+        eprintln!("q4k-preq-child: produced {expected} (bisected={})", bisected());
+    }
+
+    #[test]
+    fn q4k_preq_bisect_reaches_scalar_arm() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA -- preq bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "quantized::q4k_bisect::q4k_preq_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q4K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q4K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// Child half of `q4k_fused_preq_bisect_reaches_scalar_arm`: drives
+    /// fused_q4k_preq_2 (the FusedQ4kPreq2Job seam) with the SAME
+    /// directly-constructed preq and both weight matrices = the CE row.
+    /// Bisected -> SCALAR 1.0 both outputs; default -> 0.0.
+    #[test]
+    fn q4k_fused_preq_bisect_child() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP q4k-fused-child: host lacks AVX2+FMA");
+            return;
+        }
+        let w = lane_ce_row_bytes();
+        let preq = crate::quantized::PreQuantizedActivations {
+            q8: vec![0i8; 32],
+            q16: Vec::new(),
+            scales: Vec::new(),
+            scales_i16: Vec::new(),
+            group_sums_q4k: Vec::new(),
+            group_sums_q6k: Vec::new(),
+            i2s_q8: Vec::new(),
+            i2s_scale: 0.0,
+            i2s_sum: 0,
+            q8_32: Vec::new(),
+            scales_32: Vec::new(),
+            asum_32: Vec::new(),
+            q8k: lane_ce_acts(),
+            k: 768,
+        };
+        let mut out1 = [0.0f32; 1];
+        let mut out2 = [0.0f32; 1];
+        crate::quantized::CpuMatMulQ4KOpt
+            .fused_q4k_preq_2(&preq, &w, &mut out1, 1, &w, &mut out2, 1);
+        let expected = if bisected() { 1.0f32 } else { 0.0f32 };
+        assert_eq!(out1[0].to_bits(), expected.to_bits(), "fused out1 (bisected={})", bisected());
+        assert_eq!(out2[0].to_bits(), expected.to_bits(), "fused out2 (bisected={})", bisected());
+        eprintln!("q4k-fused-child: produced {expected} x2 (bisected={})", bisected());
+    }
+
+    #[test]
+    fn q4k_fused_preq_bisect_reaches_scalar_arm() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA -- fused bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "quantized::q4k_bisect::q4k_fused_preq_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q4K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q4K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// Child half of `q4k_decode_bisect_reaches_scalar_arm`: drives the
+    /// m=1 decode seam (CpuMatMulQ4KOpt::forward_b_transposed_q4k) with
+    /// f32 activations the method quantizes itself. The activations
+    /// are amax-calibrated so the production Q8_K quantizer is exact
+    /// on both arms (iscale = +-1/256 -> y.d = +-256.0 exactly; the
+    /// 127-element values quantize to +-127, the -256.0 element to +1):
+    ///  - block A (amax 32512, signed max -32512): y.d = +256, q8[0] =
+    ///    -127 / q8[8] = +127, nibble 7 at both -> dword0 = -889,
+    ///    dword2 = +889, scalar lane 0 = 0; weight d = f16(74) ->
+    ///    d_A = 18944.
+    ///  - block B (signed max +32512 at element 0, nibble 0;
+    ///    element 2 a = -256.0 -> q8 = +1, nibble 1): dword0 = +1
+    ///    (SIMD lane 0), scalar lane 2 = +1; weight d = f16(-2^-8),
+    ///    y.d = -256 -> d_B = +1.0.
+    ///  - block C (mirror of A with the signs flipped so y.d = -256,
+    ///    d_C = -18944).
+    /// The scalar arm keeps block B's 1.0 (sums[2] = 1.0); the raw
+    /// AVX2 arm ABSORBS it (fmadd(-16841216 + 1) ties back down at the
+    /// spacing-2 region [2^24, 2^25)) and the lanes cancel: bisected
+    /// 1.0, default 0.0.
+    #[test]
+    fn q4k_decode_bisect_child() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP q4k-decode-child: host lacks AVX2+FMA");
+            return;
+        }
+        let mut a_f32 = [0.0f32; 768];
+        a_f32[0] = -32512.0; // block A: signed max (negative) -> d = +256
+        a_f32[8] = 32512.0;
+        a_f32[256] = 32512.0; // block B: signed max (positive) -> d = -256
+        a_f32[258] = -256.0; // -> q8 = +1
+        a_f32[512] = 32512.0; // block C: signed max (positive) -> d = -256
+        a_f32[520] = -32512.0;
+
+        // Weight row: nibble 7@els 0/8 (A), nibble 0@el0 + nibble 1@el2
+        // (B), nibble 7@els 0/8 (C); d = f16(74), f16(-2^-8), f16(74).
+        let mut mk = |d: f32, n0: u8, n2: u8, n8: u8| {
+            let mut qs = [0u8; 128];
+            qs[0] = n0;
+            qs[2] = n2 << 0; // element 2 = low nibble of byte 2
+            qs[8] = n8; // element 8 = low nibble of byte 8
+            BlockQ4K {
+                d: f16b(d),
+                dmin: f16b(0.0),
+                scales: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                qs,
+            }
+        };
+        let blocks = [
+            mk(74.0, 7, 0, 7),  // A
+            mk(-0.00390625, 0, 1, 0), // B (d = -2^-8)
+            mk(74.0, 7, 0, 7),  // C (d_C = -256 * 74 = -18944)
+        ];
+        let w = as_bytes(&blocks);
+
+        let expected = if bisected() { 1.0f32 } else { 0.0f32 };
+        let opt_kernel = crate::quantized::CpuMatMulQ4KOpt;
+        let mut out = [0.0f32; 1];
+        opt_kernel
+            .forward_b_transposed_q4k(&a_f32, &w, &mut out, 1, 1, 768)
+            .unwrap();
+        assert_eq!(
+            out[0].to_bits(),
+            expected.to_bits(),
+            "q4k-decode-child: got {} (bisected={})",
+            out[0],
+            bisected()
+        );
+        eprintln!("q4k-decode-child: produced {expected} (bisected={})", bisected());
+    }
+
+    #[test]
+    fn q4k_decode_bisect_reaches_scalar_arm() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA -- decode bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "quantized::q4k_bisect::q4k_decode_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q4K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q4K");
             }
             let out = cmd.output().expect("spawn test binary");
             assert!(

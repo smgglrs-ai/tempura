@@ -2384,6 +2384,103 @@ mod tests {
         }
     }
 
+    /// Wave-1 step 8: the THREE reachable Q4_K AVX2-class bodies vs the
+    /// scalar registry at the sizes that matter -- decode k =
+    /// 256/1024/4096 + prefill-scale k = 16384 (64 blocks):
+    ///  - the quants_llama file-by-file translation (the literal asm!
+    ///    body, live via the fused preq jobs + forward_q4k_preq + the
+    ///    m=1 decode),
+    ///  - the vec_dot_avx2 twin (bit-identical to the translation;
+    ///    vec_dot_best's arm),
+    ///  - the vnni dp-busd body (the compile-time dispatch target on
+    ///    avx_vnni builds -- the kernel_table TY_Q4K slot's arm).
+    /// Gate = the documented 1e-4 class band (two-plus orders above the
+    /// measured worst). The TWO grouping classes (lane assignment +
+    /// separate acc_m mins) and the vnni mins sub-class are pinned
+    /// BITWISE by the constructed counterexamples in kernels (scalar
+    /// 1.0 vs SIMD 0.0; scalar -4.0 vs SIMD -2.0; twin 0.0 vs vnni -4.0)
+    /// -- this arm pins that representative data sits far below the
+    /// band. The pair/4x2 siblings are additionally gated bit-identical
+    /// per output to the vnni single at every n.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn vec_dot_q4_k_avx2_vs_scalar_registry() {
+        use tempura_kernels::ggml::blocks::{BlockQ4K, BlockQ8K};
+        use tempura_kernels::ggml::quants_llama;
+        use tempura_kernels::ggml::vec_dot as scalar_registry;
+        use tempura_kernels::ggml::vec_dot_avx2;
+
+        fn cast<T: Copy>(bytes: &[u8], len: usize) -> &[T] {
+            assert!(bytes.len() >= len * std::mem::size_of::<T>());
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, len) }
+        }
+
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            eprintln!("SKIP: host lacks AVX2+FMA -- avx2-vs-scalar pair cannot run");
+            return;
+        }
+
+        let runner = DualPipelineRunner::new(1e-6);
+        // decode k 256/1024/4096 + prefill-scale k 16384 (block = 256)
+        let ns = [256, 1024, 4096, 16384];
+        let format = VecDotFormat::Q4KQ8K;
+        let ty = format.ggml_type();
+        let scalar = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+            let mut r = 0.0f32;
+            scalar_registry::vec_dot(n, &mut r, w, a, ty);
+            r
+        };
+        let translation = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+            unsafe {
+                quants_llama::ggml_vec_dot_q4_k_q8_k(
+                    n,
+                    cast::<BlockQ4K>(w, n / 256),
+                    cast::<BlockQ8K>(a, n / 256),
+                )
+            }
+        };
+        let twin = |n: usize, w: &[u8], a: &[u8]| -> f32 {
+            unsafe {
+                vec_dot_avx2::vec_dot_q4_k_q8_k_avx2(
+                    n,
+                    cast::<BlockQ4K>(w, n / 256),
+                    cast::<BlockQ8K>(a, n / 256),
+                )
+            }
+        };
+        type DotFn = fn(usize, &[u8], &[u8]) -> f32;
+        let mut arms: Vec<(&str, DotFn)> = vec![
+            ("q4_k quants_llama translation", translation),
+            ("q4_k twin", twin),
+        ];
+        #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+        arms.push((
+            "q4_k vnni dp-busd",
+            |n: usize, w: &[u8], a: &[u8]| -> f32 {
+                unsafe {
+                    vec_dot_avx2::vec_dot_q4_k_q8_k_vnni(
+                        n,
+                        cast::<BlockQ4K>(w, n / 256),
+                        cast::<BlockQ8K>(a, n / 256),
+                    )
+                }
+            },
+        ));
+        for (name, avx2) in arms {
+            let report = runner.compare_vec_dot(name, format, &scalar, &avx2, &ns, 1e-4);
+            for r in &report.results {
+                eprintln!("  {}: {}", r.test_name, r.detail);
+            }
+            assert!(
+                report.pass,
+                "{name}: q4_k avx2 vs scalar at decode/prefill scale: {:?}",
+                report.results
+            );
+        }
+    }
+
     /// The production dispatch fns (vec_dot_{q4_0_q8_0,q8_0_q8_0,q4_k_q8_k,
     /// q6_k_q8_k}_dispatch) vs the scalar registry. The dispatch arm is
     /// compile-time selected (avx512 > vnni > avx2 > scalar by
@@ -2955,6 +3052,61 @@ mod tests {
                 reference: "ScalarVecDotRegistry",
                 error_bound: <tempura_kernels::ggml::vec_dot_avx2::VnniVecDotQ6_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
                 proof: <tempura_kernels::ggml::vec_dot_avx2::VnniVecDotQ6_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            // Wave-1 step 8: the Q4_K row-wise family -- the BIGGEST
+            // Tier-B surface. THREE reachable x86 bodies carrying TWO
+            // shared classes + one sub-class, all PINNED bitwise by
+            // constructed counterexamples in kernels:
+            //  - Avx2GgmlVecDotQ4_KQ8_K: the llama.cpp file-by-file
+            //    translation WITH the literal asm! block (never touched)
+            //    -- live via the fused preq jobs, forward_q4k_preq and
+            //    the m=1 decode (the runtime probe +
+            //    TEMPURA_NO_AVX2_Q4K bisect close the latent SIGILL
+            //    class at all FIVE raw call sites);
+            //  - Avx2VecDotQ4_KQ8_K: the vec_dot_avx2 twin --
+            //    BIT-IDENTICAL to the translation (same lane mapping,
+            //    same epilogue -- pinned by an identity test on random
+            //    fixtures), live via mul_mat::vec_dot_best's
+            //    runtime-detected arm; both share the TWO classes (lane
+            //    assignment: scalar 1.0 vs avx2 0.0; separate acc_m
+            //    mins: scalar -4.0 vs avx2 -2.0);
+            //  - VnniVecDotQ4_KQ8_K: the dp-busd body (the
+            //    compile-time dispatch target on avx_vnni builds: the
+            //    kernel_table TY_Q4K slot, the Q4kMnBlock/Tiled batch
+            //    arms, the q4k_prefill_gemm_range dispatch arms; the
+            //    pair + 4x2 siblings are bit-identical per output by
+            //    test) -- same MAIN-lane class (vnni 0.0 on the lane
+            //    CE), a THIRD mins epilogue grouping (sequential
+            //    mins_total + one final subtract), separated from the
+            //    twin's 4-lane acc_m by the mins sub-class
+            //    counterexample (twin 0.0 vs vnni -4.0 on the same
+            //    input).
+            // The bounds are measured REGRESSION bands on representative
+            // data, not worst-case tolerances. The avx512/avx512_4x4
+            // dispatch arms are OUTSIDE these rows (compile-time
+            // avx512* feature builds -- unreachable on the development
+            // hosts; own admission if an AVX-512 host is wired).
+            Row {
+                kernel: "Avx2GgmlVecDotQ4_KQ8_K",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::quants_llama::Avx2GgmlVecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::quants_llama::Avx2GgmlVecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            Row {
+                kernel: "Avx2VecDotQ4_KQ8_K",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_dot_avx2::Avx2VecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+            Row {
+                kernel: "VnniVecDotQ4_KQ8_K",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::vec_dot_avx2::VnniVecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_dot_avx2::VnniVecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
                 tier: "tested",
             },
         ]);

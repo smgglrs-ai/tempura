@@ -39,6 +39,22 @@ unsafe fn vec_dot_q4k(
     crate::quantized::q4k_preq_range_q8k(b, q8k, bpr, k, out, s, e)
 }
 
+/// Scalar-arm twin of `vec_dot_q4k` (wave-1 step 8 bisect target --
+/// mirrors the step-6 Q5K slot shape).
+#[cfg(target_arch = "x86_64")]
+unsafe fn vec_dot_q4k_scalar(
+    b: *const u8,
+    q8k: *const BlockQ8K,
+    _f32: *const f32,
+    bpr: usize,
+    k: usize,
+    out: *mut f32,
+    s: usize,
+    e: usize,
+) {
+    crate::quantized::q4k_preq_range_q8k_scalar(b, q8k, bpr, k, out, s, e)
+}
+
 unsafe fn vec_dot_q5k(
     b: *const u8,
     q8k: *const BlockQ8K,
@@ -123,10 +139,11 @@ static TABLE: OnceLock<[TypeKernels; N_TYPES]> = OnceLock::new();
 /// Initialise and return the kernel dispatch table.
 /// Safe to call from multiple threads; the table is populated exactly once.
 ///
-/// The Q5K and Q6K slots are chosen HERE, once per process (wave-1 steps
-/// 6/7):
+/// The Q4K, Q5K and Q6K slots are chosen HERE, once per process (wave-1
+/// steps 6/7/8):
 ///  - default on an AVX2+FMA host: the AVX2 dot routes (unchanged hot
-///    path -- Q5K's raw `ggml_vec_dot_q5_k_q8_k`, Q6K's
+///    path -- Q4K's compile-time `vec_dot_avx2` dispatch whose arm this
+///    host selects, Q5K's raw `ggml_vec_dot_q5_k_q8_k`, Q6K's
 ///    `vec_dot_avx2` compile-time dispatch);
 ///  - `TEMPURA_NO_AVX2_Q5K=1` / `TEMPURA_NO_AVX2_Q6K=1`: the scalar
 ///    registry arm (the per-family bisect);
@@ -144,6 +161,17 @@ static TABLE: OnceLock<[TypeKernels; N_TYPES]> = OnceLock::new();
 /// fresh processes.
 pub fn init() -> &'static [TypeKernels; N_TYPES] {
     TABLE.get_or_init(|| {
+        #[allow(unused_mut)]
+        let mut vec_dot_q4k_slot: unsafe fn(
+            *const u8,
+            *const BlockQ8K,
+            *const f32,
+            usize,
+            usize,
+            *mut f32,
+            usize,
+            usize,
+        ) = vec_dot_q4k;
         #[allow(unused_mut)]
         let mut vec_dot_q5k_slot: unsafe fn(
             *const u8,
@@ -170,6 +198,19 @@ pub fn init() -> &'static [TypeKernels; N_TYPES] {
         {
             let host_has_avx2_fma =
                 is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            // Wave-1 step 8: the Q4K slot gets the same init-time
+            // env+probe choice as Q5K/Q6K (steps 6/7) -- the bisect
+            // (TEMPURA_NO_AVX2_Q4K) AND the moved-binary class a
+            // compile-time cfg dispatch cannot see (a native-target
+            // binary carried to a non-AVX2 host would fault inside
+            // the dispatch's vnni/avx2 arm).
+            if std::env::var("TEMPURA_NO_AVX2_Q4K")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+                || !host_has_avx2_fma
+            {
+                vec_dot_q4k_slot = vec_dot_q4k_scalar;
+            }
             if std::env::var("TEMPURA_NO_AVX2_Q5K")
                 .map(|v| v != "0")
                 .unwrap_or(false)
@@ -187,7 +228,7 @@ pub fn init() -> &'static [TypeKernels; N_TYPES] {
         }
         [
             TypeKernels {
-                vec_dot_q8k: vec_dot_q4k,
+                vec_dot_q8k: vec_dot_q4k_slot,
             }, // TY_Q4K
             TypeKernels {
                 vec_dot_q8k: vec_dot_q5k_slot,
@@ -509,6 +550,162 @@ mod tests {
                 cmd.env("TEMPURA_NO_AVX2_Q6K", "1");
             } else {
                 cmd.env_remove("TEMPURA_NO_AVX2_Q6K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // -- Wave-1 step 8: the Q4_K slot (TY_Q4K) child pair -------------------
+
+    /// The lane CE rows for Q4_K (the transposed activation form the
+    /// table slot receives): block A d = 18944 with activations +127/-127
+    /// at elements 0/8, weight nibble 7 at both -> dword0 = -889,
+    /// dword2 = +889, scalar lane 0 = 0; block B d = 1.0 with a single
+    /// +1 element-0 term; block C mirrors A on the flipped activation.
+    /// Scalar registry 1.0; every AVX2/VNNI arm 0.0 (block B absorbed
+    /// into the dword-0 chain at [2^24, 2^25), lanes cancel).
+    fn q4k_counterexample_rows() -> (Vec<u8>, Vec<u8>) {
+        use crate::ggml::blocks::BlockQ4K;
+        let mk_w = |nib0: u8, nib8: u8| {
+            let mut qs = [0u8; 128];
+            qs[0] = nib0; // element 0: low nibble
+            qs[8] = nib8; // element 8: low nibble of byte 8
+            BlockQ4K {
+                d: half::f16::from_f32(1.0).to_bits(),
+                dmin: half::f16::from_f32(0.0).to_bits(),
+                scales: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                qs,
+            }
+        };
+        let mk_a = |d: f32, s0: i8, s8: i8| {
+            let mut act = [0i8; 256];
+            act[0] = 127 * s0;
+            act[8] = 127 * s8;
+            let mut bsums = [0i16; 16];
+            bsums[0] = (127 * (s0 as i32 + s8 as i32)) as i16;
+            BlockQ8K {
+                d,
+                qs: act,
+                bsums,
+            }
+        };
+        let mut mk_a1 = || {
+            let mut act = [0i8; 256];
+            act[0] = 1;
+            let mut bsums = [0i16; 16];
+            bsums[0] = 1;
+            BlockQ8K {
+                d: 1.0,
+                qs: act,
+                bsums,
+            }
+        };
+        let w = [mk_w(7, 7), mk_w(1, 0), mk_w(7, 7)];
+        let a = [mk_a(18944.0, 1, -1), mk_a1(), mk_a(18944.0, -1, 1)];
+        fn as_bytes<T>(blocks: &[T]) -> Vec<u8> {
+            unsafe {
+                std::slice::from_raw_parts(
+                    blocks.as_ptr() as *const u8,
+                    blocks.len() * std::mem::size_of::<T>(),
+                )
+                .to_vec()
+            }
+        }
+        (as_bytes(&w), as_bytes(&a))
+    }
+
+    /// Runs the CE rows through the TY_Q4K table slot and asserts the
+    /// arm the env selected: bisected -> SCALAR 1.0; default -> the
+    /// compile-time dispatch value 0.0 (BOTH the avxvnni arm and the
+    /// plain avx2 twin absorb-and-cancel on this input -- the lane
+    /// grouping is shared -- so a wrong-arm answer cannot pass either
+    /// child; the avx512 dispatch arm is OUT of the step-8 scope on
+    /// avx512-feature builds and gets skipped pending its own
+    /// admission on an AVX-512 host).
+    #[allow(dead_code)]
+    fn q4k_bisect_child_check(tag: &str) {
+        if !is_x86_avx2_fma() {
+            eprintln!("SKIP {tag}: host lacks AVX2+FMA");
+            return;
+        }
+        let (w, a) = q4k_counterexample_rows();
+        let bisected = std::env::var("TEMPURA_NO_AVX2_Q4K")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if !bisected
+            && cfg!(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            ))
+        {
+            eprintln!(
+                "SKIP {tag}: avx512-feature build routes the out-of-scope \
+                 vec_dot_q4_k_q8_k_avx512 dispatch arm"
+            );
+            return;
+        }
+        // Both the vnni and avx2 dispatch arms give 0.0; the scalar
+        // arm gives 1.0.
+        let expected = if bisected { 1.0f32 } else { 0.0 };
+        let bpr = 3usize;
+        let k = 768usize;
+        let mut out = [0.0f32; 1];
+        let table = init();
+        unsafe {
+            (table[TY_Q4K].vec_dot_q8k)(
+                w.as_ptr(),
+                a.as_ptr() as *const BlockQ8K,
+                std::ptr::null(),
+                bpr,
+                k,
+                out.as_mut_ptr(),
+                0,
+                1,
+            );
+        }
+        assert_eq!(
+            out[0].to_bits(),
+            expected.to_bits(),
+            "{tag}: Q4K table slot produced {} (bisected={bisected})",
+            out[0]
+        );
+        eprintln!("{tag}: Q4K table slot produced {expected} (bisected={bisected})");
+    }
+
+    /// Child half of `q4k_bisect_reaches_scalar_arm` (wave-1 step 8):
+    /// fresh process so the table initializes with the parent-chosen
+    /// environment. Under a plain full-suite run it asserts the DEFAULT
+    /// arm (the AVX/VNNI dispatch) -- a live seam regression test.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q4k_bisect_child() {
+        q4k_bisect_child_check("q4k-bisect-child");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q4k_bisect_reaches_scalar_arm() {
+        if !is_x86_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA -- q4k bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "ggml::kernel_table::tests::q4k_bisect_child";
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q4K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q4K");
             }
             let out = cmd.output().expect("spawn test binary");
             assert!(

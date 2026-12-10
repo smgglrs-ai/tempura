@@ -1033,6 +1033,49 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2Ggm
     }
 }
 
+/// Tier-B marker for `ggml_vec_dot_q4_k_q8_k` (the live x86 production
+/// arm for Q4_K dots reached via the fused preq jobs, the
+/// `forward_q4k_preq` quantized arm and CpuMatMulQ4KOpt's m=1 decode;
+/// `TEMPURA_NO_AVX2_Q4K=1` bisects all five seams to the scalar twin).
+/// Q4_K is a min-offset encoding (no -8 nibble offset): the integer
+/// stage is exact and identical to the scalar twin's, and the f32
+/// grouping divergences are exactly two: (a) the MAIN-term lane
+/// assignment -- the scalar twin's aux32[l] chain takes elements
+/// {32s+l, l+8, l+16, l+24} while this body's sumi lane m takes the
+/// four consecutive elements {4m..4m+3} of each 32-element window, and
+/// (b) the MINS chain -- the scalar interleaves `sumf -= dmin*sumi`
+/// into ONE sequential accumulator that then absorbs the eight lane
+/// sums one by one, while this body keeps a separate 4-lane acc_m
+/// (fmadd chains + tree join) added once after the lane hsum. Both
+/// classes are pinned bitwise by the constructed counterexamples below
+/// (lane: scalar 1.0 vs AVX2 0.0; mins: scalar -4.0 vs AVX2 -2.0).
+/// This body is bit-identical to the vec_dot_avx2 twin
+/// (same lane mapping, same integer content, same epilogue ops) --
+/// pinned by the identity test below.
+#[allow(non_camel_case_types)]
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2GgmlVecDotQ4_KQ8_K;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2GgmlVecDotQ4_KQ8_K {
+    /// Regression band on representative seeded-random data (kernel-verify
+    /// vec_dot_q4_k_avx2_vs_scalar_registry), NOT a worst-case tolerance --
+    /// the two grouping classes make the relative difference unbounded
+    /// under adversarial cancellation and the counterexamples below are
+    /// the proof of the classes.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_q4_k_avx2_vs_scalar_registry + \
+         counterexample:kernels ggml::quants_llama avx2_q4_k_lane_reassociation_counterexample \
+         + avx2_q4_k_mins_chain_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 // -- Tests ---------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1566,6 +1609,223 @@ mod tests {
             0.0f32.to_bits(),
             "the class is bitwise, not tolerance-small"
         );
+    }
+
+    // -- The Q4_K CONSTRUCTED COUNTEREXAMPLES (wave-1 step 8). Q4_K is a
+    // min-offset encoding: the dequant value is d*sc*nibble -
+    // dmin*min (no -8 nibble offset), so BOTH the main integer term
+    // (nibble x q8 x sc, exact i32 on both arms) and the mins integer
+    // term (bsums x min, exact i32 on both arms) agree exactly; the
+    // divergences are purely WHERE the f32 roundings land.
+
+    /// Shared builder: a Q4_K weight block with sc0 = 1, all other
+    /// scales and all mins decoding to 0, and element nibbles placed
+    /// per the caller's closure (aux8-order element e: each 64-element
+    /// group packs 32 low nibbles then 32 high nibbles over 32
+    /// consecutive bytes, matching the scalar twin's decode loop).
+    fn q4k_ce_block(d_weight: f32, nib: impl Fn(usize) -> u8) -> BlockQ4K {
+        let mut qs = [0u8; 128];
+        for e in 0..256 {
+            let group = e / 64;
+            let l = e % 64;
+            let (byte, low) = if l < 32 {
+                (group * 32 + l, true)
+            } else {
+                (group * 32 + l - 32, false)
+            };
+            let v = nib(e) & 0xF;
+            qs[byte] = if low {
+                qs[byte] | v
+            } else {
+                qs[byte] | (v << 4)
+            };
+        }
+        BlockQ4K {
+            d: half::f16::from_f32(d_weight).to_bits(),
+            dmin: half::f16::from_f32(0.0).to_bits(),
+            scales: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            qs,
+        }
+    }
+
+    fn q4k_ce_act(d: f32, act: impl Fn(usize) -> i8) -> BlockQ8K {
+        let mut a_act = [0i8; 256];
+        for e in 0..256 {
+            a_act[e] = act(e);
+        }
+        let mut bsums = [0i16; 16];
+        for g in 0..16 {
+            let s: i32 = a_act[g * 16..g * 16 + 16]
+                .iter()
+                .map(|&v| v as i32)
+                .sum();
+            bsums[g] = s as i16;
+        }
+        BlockQ8K {
+            d,
+            qs: a_act,
+            bsums,
+        }
+    }
+
+    /// MAIN-TERM lane-reassociation counterexample for the raw AVX2 Q4_K
+    /// dot. The scalar twin's aux32[l] chain takes elements {l, l+8,
+    /// l+16, l+24} of each sub-block; the AVX2 sumi lane m takes the
+    /// four consecutive elements {4m..4m+3}. Elements 0 and 8 share the
+    /// SCALAR lane 0 (aux32[0] = 889 - 889 = 0) but land in DIFFERENT
+    /// AVX2 lanes (0 and 2). Block A: element 0 nibble 7 x activation
+    /// +127, element 8 nibble 7 x activation -127, d_A = y.d * f16(1.0)
+    /// = 18944 -- AVX2 lane 0 = +889, lane 2 = -889, block sum 0. Block
+    /// B: a single lane-0 term of 1 (nibble 1 x activation 1, d_B =
+    /// 1.0). The scalar keeps block B's 1.0; the AVX2 lane-0 chain
+    /// ABSORBS it -- d_A * 889 = 16841216 sits at [2^24, 2^25)
+    /// (spacing 2) with an even significand multiple (16841216/2 =
+    /// 8420608), so the fmadd's single rounding of 16841216 + 1 ties
+    /// back down. Block C mirrors A on the negated activation and the
+    /// lanes cancel EXACTLY: scalar 1.0, AVX2 0.0, identical input
+    /// bits. The vec_dot_avx2 twin (bit-identical to this body, same
+    /// lane grouping + epilogue -- pinned by the identity tests in
+    /// vec_dot_avx2) gets the SAME input pinned in its file.
+    #[test]
+    fn avx2_q4_k_lane_reassociation_counterexample() {
+        if !is_x86_avx2() {
+            return;
+        }
+
+        // Block A: sc0 = 1; element 0 nibble 7 x +127, element 8
+        // nibble 7 x -127. d_A = 18944.0 * f16(1.0) -- the engineered
+        // scale rides the activation's f32 d (f16 maxes at 65504, the
+        // step-7 friction lesson).
+        let block_a = q4k_ce_block(1.0, |e| match e {
+            0 => 7,
+            8 => 7,
+            _ => 0,
+        });
+        let act_a = q4k_ce_act(18944.0, |e| match e {
+            0 => 127,
+            8 => -127,
+            _ => 0,
+        });
+
+        // Block B: single lane-0 term of 1.
+        let block_b = q4k_ce_block(1.0, |e| match e {
+            0 => 1,
+            _ => 0,
+        });
+        let act_b = q4k_ce_act(1.0, |e| match e {
+            0 => 1,
+            _ => 0,
+        });
+
+        // Block C: same weight as A, mirrored activation.
+        let block_c = q4k_ce_block(1.0, |e| match e {
+            0 => 7,
+            8 => 7,
+            _ => 0,
+        });
+        let act_c = q4k_ce_act(18944.0, |e| match e {
+            0 => -127,
+            8 => 127,
+            _ => 0,
+        });
+
+        let x = [block_a, block_b, block_c];
+        let y = [act_a, act_b, act_c];
+
+        let scalar = vec_dot_q4_k_q8_k(768, &x, &y);
+        let avx2 = unsafe { ggml_vec_dot_q4_k_q8_k(768, &x, &y) };
+        // The vec_dot_avx2 twin (vec_dot_best's arm) shares the class.
+        let twin = unsafe { crate::ggml::vec_dot_avx2::vec_dot_q4_k_q8_k_avx2(768, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: A/C cancel per lane, B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes 0/2 cancel exactly"
+        );
+        assert_eq!(twin, 0.0);
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+        assert_eq!(avx2.to_bits(), twin.to_bits(), "translation == twin");
+    }
+
+    /// MINS-CHAIN counterexample for the raw AVX2 Q4_K dot (the step-6
+    /// Q5_K mins class in Q4_K's shape). The scalar twin's `sumf -=
+    /// dmin*sumi` runs INSIDE the block loop and then absorbs the
+    /// eight lane sums one at a time; the AVX2 body accumulates the
+    /// mins in a SEPARATE 4-lane acc_m (fmadd chains + one tree join)
+    /// added after the lane hsum. Construction: block M (mins = 2.0,
+    /// main zero, FIRST); block A puts d_A * 4 = +33554436 (= 2^25 + 4,
+    /// spacing-4 region) on lane 0 via element 0 (nibble 1 x activation
+    /// 4, sc0 = 1, d_A = 8388609); block B puts -33554436 on lane 1 via
+    /// element 4 (nibble 1 x activation 4, d_B = -8388609). Scalar:
+    /// sumf = -2.0, then -2 + 33554436 = 33554434 sits EXACTLY halfway
+    /// in the spacing-4 region and ties to the even 33554432, and
+    /// -33554436 afterwards leaves -4.0 -- the mins disappeared into
+    /// the boundary. AVX2: the lane tree cancels 33554436 - 33554436
+    /// EXACTLY (lanes 0 and 1 pair up in the hsum's sum64 step) and
+    /// the separate acc_m keeps the -2.0: scalar -4.0, AVX2 -2.0,
+    /// identical input bits.
+    #[test]
+    fn avx2_q4_k_mins_chain_counterexample() {
+        if !is_x86_avx2() {
+            return;
+        }
+
+        // Block M: mins-only. mn0 = 1 (mins[0..4] decode from
+        // scales[4..8] & 0x3F), bsums[0] = 2 -> scalar sumi = 2, dmin =
+        // 1.0 -> sumf -= 2.0. Main zero.
+        let mut m_scales = [0u8; 12];
+        m_scales[4] = 1;
+        let mut block_m = q4k_ce_block(1.0, |_| 0);
+        block_m.dmin = half::f16::from_f32(1.0).to_bits();
+        block_m.scales = m_scales;
+        let mut act_m = q4k_ce_act(1.0, |_| 0);
+        act_m.bsums[0] = 2;
+
+        // Block A: main-only, lane 0 = +33554436 (element 0).
+        let block_a = q4k_ce_block(1.0, |e| match e {
+            0 => 1,
+            _ => 0,
+        });
+        let act_a = q4k_ce_act(8388609.0, |e| match e {
+            0 => 4,
+            _ => 0,
+        });
+
+        // Block B: main-only, lane 1 = -33554436 (element 4).
+        let block_b = q4k_ce_block(1.0, |e| match e {
+            4 => 1,
+            _ => 0,
+        });
+        let act_b = q4k_ce_act(-8388609.0, |e| match e {
+            4 => 4,
+            _ => 0,
+        });
+
+        let x = [block_m, block_a, block_b];
+        let y = [act_m, act_a, act_b];
+
+        let scalar = vec_dot_q4_k_q8_k(768, &x, &y);
+        let avx2 = unsafe { ggml_vec_dot_q4_k_q8_k(768, &x, &y) };
+        // The twin (vec_dot_best's arm) shares the acc_m structure and
+        // the class; the vnni body (sequential mins + one final
+        // subtract) is pinned in vec_dot_avx2 with the SAME input.
+        let twin = unsafe { crate::ggml::vec_dot_avx2::vec_dot_q4_k_q8_k_avx2(768, &x, &y) };
+
+        assert_eq!(scalar, -4.0, "scalar arm: mins absorbed into the boundary");
+        assert_eq!(avx2, -2.0, "avx2 arm: separate acc_m keeps the mins");
+        assert_eq!(twin, -2.0);
+        assert_eq!(
+            avx2.to_bits(),
+            twin.to_bits(),
+            "mins class: translation == twin"
+        );
+        // And the class is bitwise, not tolerance-small.
+        assert_eq!(scalar.to_bits(), (-4.0f32).to_bits());
+        assert_eq!(avx2.to_bits(), (-2.0f32).to_bits());
     }
 
     /// Seeded-random-fixture arm of the Q6_K AVX2-vs-scalar pair (the
