@@ -449,6 +449,8 @@ pub struct DispatchGroup<'g> {
     pub rows: &'g [f32],
 }
 
+/// Per-round transport counters (the engine's `EpRun` aggregates its own
+/// wire-volume + rank-item telemetry; this is the raw round shape).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct A2aStats {
     pub posted_groups: usize,
