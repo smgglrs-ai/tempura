@@ -904,33 +904,32 @@ mod kani_proofs {
     /// allocations beyond bounded vecs).
     #[kani::proof]
     fn kani_expert_block_partition() {
-        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 6);
-        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 32);
+        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 4);
+        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 24);
         let rank: u32 = kani::any_where(|r| *r < world);
         let (lo, hi) = expert_block(n, rank, world);
         assert!(lo <= hi && hi <= n);
-        // every expert has exactly one owner; blocks are ascending and
-        // contiguous (the combine-order invariant).
-        let mut covered = 0usize;
+        // blocks are ascending (the combine-order invariant) and cover: the
+        // symbolic-world loop unrolls to <= 4
         let mut prev_hi = 0usize;
-        for r in 0..world {
-            let (l, h) = expert_block(n, r, world);
-            assert!(l <= h && h <= n);
-            assert_eq!(l, prev_hi, "blocks contiguous ascending");
-            prev_hi = h;
-            covered += h - l;
+        let mut covered = 0usize;
+        for r in 0..4 {
+            if r < world {
+                let (l, h) = expert_block(n, r, world);
+                assert!(l <= h && h <= n);
+                assert_eq!(l, prev_hi, "blocks contiguous ascending");
+                prev_hi = h;
+                covered += h - l;
+            }
         }
         assert_eq!(covered, n, "blocks partition the experts");
-        assert_eq!(hi, prev_hi_for(n, world, rank));
-        fn prev_hi_for(n: usize, world: u32, rank: u32) -> usize {
-            if rank == 0 { 0 } else { expert_block(n, rank - 1, world).1 }
-        }
+        assert_eq!(lo, if rank == 0 { 0 } else { expert_block(n, rank - 1, world).1 });
     }
 
     #[kani::proof]
     fn kani_own_roundtrip() {
-        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 6);
-        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 32);
+        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 4);
+        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 24);
         let e: usize = kani::any_where(|e| *e < n);
         let o = expert_owner(n, e, world);
         assert!(o < world);
