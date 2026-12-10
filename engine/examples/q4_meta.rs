@@ -26,7 +26,7 @@ fn main() {
         cfg.deepseek_moe
     );
     if let Some(q4) = cfg.qwen4.as_ref() {
-        println!("qwen4 extras: hc={} full_attn_interval={}", q4.hc, q4.full_attn_interval);
+        println!("qwen4 extras: hc={} indexer={}/{} topk={}", q4.hc, q4.indexer_n_heads, q4.indexer_head_dim, q4.indexer_top_k);
     }
     let qw = gguf.to_quantized_weights();
     let names = qw.typed_tensor_names();
