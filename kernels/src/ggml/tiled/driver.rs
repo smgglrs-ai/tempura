@@ -974,27 +974,55 @@ mod kani_proofs {
 
     /// Component: the dst writeback range (the store math inside
     /// `mul_mat_q_tiled_forced`'s par_run closure). For ALL macrotile
-    /// windows inside ANY admitted matrix, the first and last written
-    /// dst elements are in bounds -- generalizes the monolith's
-    /// one-shape assert to every (M, N).
+    /// windows inside the admitted matrices, the first and last written
+    /// dst elements are in bounds. PROBE-COST RESHAPE (recorded): the
+    /// first form (fully symbolic m,n <= 4096) timed out at the 240 s
+    /// probe — the (row+m_win-1)*n assert bit-blasts symbolic x symbolic
+    /// 13-bit multipliers and CBMC burned >2:50 on ONE check's formula
+    /// (single core, quiet of foreign starvation). The reshaped form
+    /// keeps every multiplier CONSTANT on one side (the production form:
+    /// n is a per-call constant): (a) a fully symbolic window over
+    /// matrices capped at 128 (the scale-invariant algebra with small
+    /// multipliers) and (b) the production n=4096 scale concretely with
+    /// a symbolic window (constant multiply = shift/adds, cheap). The
+    /// all-shapes unbounded generalization is the Verus lane (pure
+    /// integer).
     #[kani::proof]
     fn driver_dst_write_range_safety() {
+        // (a) small-cap symbolic shapes: the full law under capacity 128
         let m: usize = kani::any();
         let n: usize = kani::any();
         let row0: usize = kani::any();
         let m_win: usize = kani::any();
         let col0: usize = kani::any();
         let n_win: usize = kani::any();
-        kani::assume(1 <= m && m <= 4096);
-        kani::assume(1 <= n && n <= 4096);
+        kani::assume(1 <= m && m <= 128);
+        kani::assume(1 <= n && n <= 128);
         kani::assume(1 <= m_win && m_win <= TILE_ROWS);
-        kani::assume(1 <= n_win && n_win <= 256);
+        kani::assume(1 <= n_win && n_win <= 128);
         kani::assume(row0 + m_win <= m);
         kani::assume(col0 + n_win <= n);
         let dst_first = row0 * n + col0;
         let dst_last = (row0 + m_win - 1) * n + col0 + n_win - 1;
         assert!(dst_first < m * n, "dst write start in bounds");
         assert!(dst_last < m * n, "dst write end in bounds");
+
+        // (b) the production n=4096 scale: constant n, symbolic window
+        const N2: usize = 4096;
+        let m2: usize = kani::any();
+        kani::assume(8 <= m2 && m2 <= 2048);
+        let row0b: usize = kani::any();
+        let m_winb: usize = kani::any();
+        kani::assume(m_winb >= 1 && m_winb <= TILE_ROWS);
+        kani::assume(row0b + m_winb <= m2);
+        let col0b: usize = kani::any();
+        let n_winb: usize = kani::any();
+        kani::assume(n_winb >= 1 && n_winb <= 256);
+        kani::assume(col0b + n_winb <= N2);
+        let dst_first_b = row0b * N2 + col0b;
+        let dst_last_b = (row0b + m_winb - 1) * N2 + col0b + n_winb - 1;
+        assert!(dst_first_b < m2 * N2);
+        assert!(dst_last_b < m2 * N2);
     }
 
     /// choose_win_n over the shape space the driver admits: the result is
