@@ -1,3 +1,200 @@
+**STATUS 2026-12-10m (branch `ggml-displace` — THE IQ DECODE LEG: the
+IQ4_NL x Q8_0 and IQ4_XS x Q8_K AVX2 vec_dot ADMISSIONS, delivered per
+docs/iq-tiled-design.md's parallel decode leg with the six-rounds-mature
+steps-5-8 recipe: line-faithful translations of upstream's own AVX2 arms
+at the pin 279ba5e9 (the kvalues-shuffle + packed-dequant chains;
+quants.c:4071/:4146), wired through `mul_mat::vec_dot_best` behind the
+runtime avx2+fma probe + the TEMPURA_NO_AVX2_IQ4 OnceLock bisect
+(constructor-generated child-process proofs, both directions verified),
+the decode-leg oracle the brief assumed existed FOUND MISSING and LANDED
+(the iq4nl/iq4xs ggml DOT vectors + mb arms never shipped in IQ-0/IQ-2 --
+only the dequant vectors did; extended + regenerated at the pin with ZERO
+byte-drift on every pre-existing vector), the scalar registry arms
+admitted into ScalarVecDotRegistry::COVERED at 0.0 (now 17 formats,
+ulps=0 on every dot vector), and the AVX2 kernels pinned BIT-EXACT vs
+ggml's own AVX2 fold — THE FOUR-CORNER IDENTITY: both Rust arms reproduce
+their ggml counterparts exactly, scalar-vs-generic AND avx2-vs-arch, and
+the mb fixtures WITNESS the reassociation class inside ggml itself
+(generic -90.49271393 vs arch -90.49272919 on iq4nl mb). ONE live find by
+a pre-existing gate: the tiled driver's MM-bisect child failed on the
+first full-suite run because the STOCK path under it moved from scalar to
+the new AVX2 arm — fixed conservatively (the child forces NO_AVX2_IQ4
+before any OnceLock init; the bit-exact fall-through assertion keeps its
+exact strength). Commit 746041a (code + vectors + manifest) + this entry
+(docs).)**
+
+- **(0) WHAT LANDED.**
+  - **THE KERNELS** (kernels/src/ggml/vec_dot_avx2.rs):
+    `vec_dot_iq4_nl_q8_0_avx2` (the kvalues LUT shuffle, `mul_add_epi8` =
+    maddubs(|x|, sign(y,x)) — the quants.c:69 helper body, pair bound
+    2*127*128 = 32512 < 2^15: exact, no saturation — two parity-split
+    accumulators over ib pairs + upstream's scalar tail block for the odd
+    block) and `vec_dot_iq4_xs_q8_k_avx2` (per-256-block: 8 sub-blocks
+    step 2, i16 ls extraction identical to upstream incl. the u16-shift
+    semantics (`(sh as i32) << 4` — bits 4-5 only, C's int promotion and
+    the wrapping u16 form agree), sumi1/sumi2 integer lanes, ONE f32
+    fmadd fold per block). The kept quants_llama_avx.rs remains the
+    plain-AVX never-wired reference (untouched).
+  - **THE WIRING** (mul_mat::vec_dot_best): two arms inside the existing
+    runtime `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`
+    block, behind the hoisted TEMPURA_NO_AVX2_IQ4 OnceLock (the
+    steps-6/7/8 family-env pattern; per-row seam => OnceLock, zero
+    per-dot cost). The decode reachability shape: IQ4_XS prefill at
+    m>=8 rides the tiled driver (never sees these arms); m<8 + all of
+    IQ4_NL = the per-row path these arms own.
+  - **THE ADMISSION SET**: construct-pinned counterexamples both formats
+    (scalar 1.0 vs AVX2 0.0, bitwise, identical input bits; the iq4_nl
+    one the steps-5-8 lane construction adapted to the LUT geometry
+    — block A cancels exactly as an integer while spreading
+    ±8192*11300 across lanes 0/1, block B's lane-0 1.0 at 1/8 ulp
+    rounds back — and the iq4_xs one ALSO exercises the integer ls
+    path, raw scale 33 -> ls-32 = +1, where the scalar rounds d*(ls-32)
+    per sub-block and the AVX2 body keeps ls exact); the kernel-verify
+    k-ladder arm `vec_dot_iq4_avx2dots_vs_scalar_registry`
+    (VecDotFormat grew IQ4NLQ8_0 + IQ4XSQ8K + makers; ns
+    {256,1024,4096,16384}); the two Tier-B registry rows
+    (Avx2VecDotIQ4NLQ8_0 / Avx2VecDotIQ4XSQ8K, banded 1e-4, never 0.0,
+    citing the ladder + the CE + the crossval fold pin + the bisect
+    children); the self-bit-exact loop + the exhaustive-match updates.
+- **(1) THE CLASS TABLE (as landed and measured; laptop avx2+fma,
+  debug/test unless noted).**
+  | arm vs arm | class | measured | gate |
+  |---|---|---|---|
+  | scalar registry vs ggml scalar generic (dot + mb, both formats) | bit-exact | **ulps=0 all four fixtures** | 0 (the COVERED admission) |
+  | Rust AVX2 vs ggml own AVX2 arch arm (dot + mb, both formats) | fold identity | **ulps=0 all four fixtures** | bit-exact |
+  | ggml generic vs ggml arch (C-internal, mb fixtures) | reassociation | differs (-90.49271393 vs -90.49272919 iq4nl mb) — the class is REAL inside the oracle |
+  | IQ4NLQ8_0 avx2 vs scalar, k = 256/1024/4096/16384 | reassociation (8 lanes + parity-split accumulators) | 0.0 / 2.031e-7 / 1.350e-6 / 2.261e-7 | 1e-4 |
+  | IQ4XSQ8K avx2 vs scalar, k = 256/1024/4096/16384 | fold shape (lane chains + integer ls vs per-sub-block scale rounding) | 6.936e-8 / 0.0 / 4.900e-7 / 1.029e-6 | 1e-4 |
+  | iq4_nl lane CE | constructed counterexample | scalar 1.0 / avx2 0.0 (bits) | bitwise |
+  | iq4_xs subblock-fold CE | constructed counterexample | scalar 1.0 / avx2 0.0 (bits) | bitwise |
+  | bisect wiring (TEMPURA_NO_AVX2_IQ4) | reachability | 1.0 bisected / 0.0 default both arms, non-vacuity asserted | bits |
+  | decode GEMV 1x4096x4096 (release, the ignored bench) | perf | **IQ4_NL 4.76x (0.72 vs 3.45 ms) / IQ4_XS 6.44x (0.53 vs 3.41 ms)** over the scalar registry | — |
+  ZERO probe rounds on every construction: both CEs discriminated bitwise
+  on the first run (the power-of-two/rounding discipline transfers; the
+  kvalues[15]=113 x act 100 pair gives the even-significand 11300 lane
+  magnitude whose 8192x product sits in the ulp-8 band).
+- **(2) THE ORACLE — the brief's premise was FALSE and this round closed
+  the hole.** Verified on the tree before any Rust edit: NO iq4nl/iq4xs
+  DOT C-vectors existed (only src/quantized/dequantized + the IQ-1 tiled
+  probe; the design doc's oracle item (2) — "iq4xs/iq4nl ggml DOT vectors
+  + mb arms (the missing inputs for the decode/SIMD leg)" — never
+  landed in IQ-0/IQ-2). Per the brief's own instruction ("extend
+  gen_test_vectors.c ONLY if a shape is missing"): the dot + mb arms
+  added, and each fixture dumps BOTH the scalar-generic value (the 0.0
+  admission oracle — the generator calls `*_generic` symbols directly,
+  host-arch-independent) AND the ARCH value
+  (`ggml_vec_dot_iq4_nl_q8_0`/`ggml_vec_dot_iq4_xs_q8_K` — disassembly
+  confirms the pin build's arch symbols ARE the ymm/vpsignb AVX2 bodies,
+  the IQ-1 "AVX2-only build" record confirmed empirically). Regenerated
+  at the pin (checkout verified at 279ba5e9): **ZERO byte-drift on every
+  pre-existing .bin**, 16 new vectors. Rust consumers:
+  ggml_crossval_dot_{iq4nl,iq4xs}[,_mb] (bit-exact, STRICT-fail-closed)
+  + ggml_crossval_iq4_avx2_fold (the AVX2-vs-arch pin, bit-exact gated,
+  avx2-strict under STRICT). The crossval gate grew 60 -> 65.
+- **(3) THE FIND — the tiled MM-bisect child caught the stock-path
+  semantics change.** First full `kernels --lib` run after wiring:
+  `tiled_mm_bisect_child` FAILED ("MM-bisected seam must equal stock",
+  1 element in 768, 1 bit). ROOT CAUSE: the child's fall-through
+  contract asserts `mul_mat_q == mul_mat_q_scalar` bit-exactly under
+  TEMPURA_NO_TILED_MM=1 — trivially true only while the stock per-row
+  path was scalar-only; the new AVX2 arm legitimately reassociates it.
+  THE FIX (conservative, proof-strength preserved): the child sets
+  TEMPURA_NO_AVX2_IQ4=1 via set_var BEFORE any vec_dot_best call
+  initializes its OnceLock, so both sides are the scalar arm and the
+  bit-exact assertion keeps proving exactly what it always proved (the
+  MM env routes around the driver). The default/AVX2-bisect children
+  never reach the per-row path (the driver engages) — untouched. The
+  scalar-registry stock comparisons in driver_band_table are
+  banded-vs-scalar and unaffected. This is the admission doing what it
+  is designed to do: a pre-existing gate, not a new one, caught a real
+  cross-subsystem semantics interaction on the first run.
+- **(4) THE SIGILL-AUDIT RESULT (steps-6/7/8 pattern, MANDATORY per the
+  brief): CLEAN.** Enable set "avx2,fma" == the dispatch gate's runtime
+  probe pair EXACTLY (the wave-1 shape; the 2026-12-10h stdarch-map
+  audit class re-checked by hand against the intrinsic set:
+  _mm256_sign_epi8 / _mm256_maddubs_epi16 / _mm_shuffle_epi8 = ssse3,
+  _mm256_madd_epi16 / _mm256_srli_epi16 / _mm_and_si128 = sse2,
+  _mm256_set_m128i / _mm256_and_si256 / vinsert-family = avx2 — all
+  inside the avx2 closure; _mm256_fmadd_ps = fma, enabled + probed).
+  NO interior sub-choices exist (no vnni, no avx512, no compile-time
+  arm inside the kernels) — the moved-binary class the q4k-preq round
+  fixed has no analogue here. The odd-block tail is scalar Rust. A
+  baseline-build binary on avx2-less silicon never reaches the arms
+  (the probe gates the match), and the `#[cfg(x86_64)]` structure
+  keeps aarch64 clean of any compile-time reference (the 689a8c1
+  class audited: every new struct/impl/test/cfg-gated).
+- **(5) THE SHARD BILL + KANI/VERUS.**
+  - NO new harnesses (the brief's expectation held): the AVX2 bodies
+    are stdarch = outside CBMC (the wave-1 route decision, recorded in
+    the module comment); the dispatch arms reuse cast_blocks + the
+    step-10 harness classes; the scalar arms are untouched this round.
+  - MANIFEST SEEDING per the first-touch growth rule:
+    scripts/kani_manifest.tsv grew vec_dot.rs's 22 rows + mul_mat.rs's
+    4 rows (the storeback-boundary comment pattern preserved; the
+    AVX2-twin coverage map recorded in the sections' headers).
+  - THE BILL (scripts/verify-delta.sh da4dc03..HEAD): **30 harnesses**
+    — the seeded 26 + the 4 tiled-driver harnesses (the driver.rs
+    child fix) — all previously-green, all lints ok, reasons printed
+    (vec_dot.rs's file-level fallback fired via the impl-const
+    COVERED/proof_name edits + the new test fns; mul_mat.rs via the
+    changed vec_dot_best + test fns; driver.rs via run_bisect_child).
+  - FISHTANK: window CLOSED at run time (load 23-26 sustained through
+    the round's end, the foreign eval-fleet pattern). The bill stands
+    **STAGED+QUEUED at 746041a** (the 12-10j (10) precedent): sync
+    kani-displace-w1 to origin/ggml-displace, run one at a time under
+    `bash -c 'ulimit -v 33400000; timeout 2400 cargo kani --package
+    tempura-kernels -Z unstable-options --ignore-global-asm --harness
+    <name>'` (probe-first per the script's recipe), re-checking load
+    between. All 30 are re-verifications of standing-green harnesses;
+    the contract's once-per-merge full-suite payment is unaffected.
+  - VERUS: deliberately NOTHING new (the 12-10f precedent applied):
+    the dot arms' integer/index content IS the block-layout arithmetic
+    already bound fail-closed by run-verus.sh's BLOCK_LAYOUT_BINDS (the
+    12-10j six-IQ-layout rows include BLOCK_IQ4NL_SIZE/BLOCK_IQ4XS_SIZE)
+    + the ggml_tiled_unpack proofs of the iq4_xs nibble source map and
+    the concrete kvalues bounds — the dots consume the same LUT and
+    the same cone; generalizing the f32 folds is out of Verus class by
+    the wave-1 route decision.
+- **(6) GATES.** kernels --lib **642/0 (3 ignored** = 631 baseline + 11
+  (2 CEs + 2 value tests incl. the odd-block tail + 4 dot crossval + 1
+  fold pin + 2 bisect) + the new ignored bench); crossval STRICT
+  **65/65** (60 + 4 dot + 1 fold); kernel-verify **50/50** (49 + 1; the
+  registry table prints the 2 new rows); warning-NEUTRAL proven by
+  stash-A/B (42 == 42; the one new dead-store warning in the iq4nl tail
+  init fixed by deferred init before commit). Workspace -bench-gpu:
+  **DEFERRED, recorded** — available memory held at 10 Gi across the
+  gate window, below the round brief's 11-GB bar (the brief's own
+  escape clause: kernels + kernel-verify subset only, which ran green);
+  the deferred run rides the merge battery with the a772 re-gate (the
+  12-10e port class: my new refs are all #[cfg(x86_64)]-file-gated, the
+  crossval dot arms + VecDotFormat makers are portable and will
+  exercise the SCALAR arms on NEON — a772 carries the vectors).
+- **(7) RECORDED FRICTION.** (a) the blocks::cast_blocks (type_size
+  semantics) vs vec_dot::cast_blocks (nb semantics) signature trap —
+  one probe round on the fold test (the blocks.rs assert fired
+  cleanly, no silent wrong answer); (b) the brief's dot-vector
+  existence claim was FALSE — verified before building on it, the
+  extension clause executed instead; (c) the tiled-child interaction
+  (item 3) — the round's one live find, fixed same-round; (d) the edit
+  tool's whitespace-fidelity friction on the proof_name string
+  continuation (backslash-line continuations) — resolved via scripted
+  replace, no content consequence.
+- **(8) RECORDED FOLLOW-UPS.** (a) the rest of the decode-leg item:
+  the IQ2_XXS/XS/S + IQ3_XXS/S AVX2 dots (the grid machinery —
+  keven_signs + the packed sign/gather chains — the quants_llama_avx
+  reference file carries the plain-AVX bodies to translate from, and
+  the design doc's sign32/tern8 expansion stack is IQ-3's fence);
+  (b) the NEON twins: OUT OF SCOPE this round by the brief — the
+  aarch64 legs ride IQ-5 / the GB10 windows, recorded; (c) the staged
+  30-harness bill (above); (d) the decode rung on a real IQ4_XS model
+  (tg-class llama A/B on fishtank at quiet — the design doc's 79-class
+  plain-SIMD claim; the local GEMV probe's 4.8-6.4x is the mechanism
+  evidence, the composite tg number needs the box); (e) the workspace
+  + a772 merge-battery legs; (f) the gen_test_vectors BINARY is
+  untracked build output (the standing 12-10j note: consider
+  .gitignore).
+
+
 **STATUS 2026-12-10k (branch `ggml-displace` — IQ WAVE ROUND IQ-1: THE
 DRIVER + AVX2 SIGN-TRICK MICROTILE, delivered per docs/iq-tiled-design.md:
 `tiled::driver::mul_mat_q_tiled` engages from `ggml::mul_mat::
