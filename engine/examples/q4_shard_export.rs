@@ -274,7 +274,7 @@ fn main() {
             let mm = unsafe { memmap2::Mmap::map(&file) }.unwrap();
             let p = parse_shard(mm);
             for t in p.infos.iter() {
-                if t.name.contains("ffn_") || t.name.contains("exps") || shown < 5 {
+                if t.name.contains("_exps.weight") || shown < 3 {
                     println!("{} {} dims={:?} bytes={}", si, t.name, t.dims, t.bytes);
                     shown += 1;
                     if shown > 60 { break 'outer; }
