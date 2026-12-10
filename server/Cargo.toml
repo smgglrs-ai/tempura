@@ -39,8 +39,8 @@ default = []
 # GPU time) while bench-gpu (feature-unified with oxide-gemv) ran the
 # oxide kernels.  The kernels' build.rs falls back to the crate-root PTX
 # or an empty file, so this stays buildable on hosts without cargo oxide.
-cuda = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "cutile"]
-cutile = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "dep:cutile"]
+cuda = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "cutile", "dep:cuda-core"]
+cutile = ["tempura-engine/cutile", "tempura-engine/oxide-gemv", "dep:cutile", "dep:cuda-core"]
 otlp = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
 openmp = ["tempura-engine/openmp"]
 nixl = ["tempura-engine/nixl", "tp-ring/nixl"]
