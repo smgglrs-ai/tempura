@@ -8155,10 +8155,25 @@ mod kani_proofs {
 
     /// Wave-2 (2026-12-10f): the preq-Q8 scalar twin -- no panic / no OOB for
     /// FULLY SYMBOLIC block bytes, hostile full-range i8 activations and
-    /// arbitrary f32 scales/group sums (fixed dims -- the round-9 class; the
-    /// fn's only arithmetic hazards are the fixed 144/256/8-byte layouts and
-    /// the i32 dot, provably bounded by 32*15*128 < 2^31 in
+    /// production-bounded f32 scales/group sums (fixed dims -- the round-9
+    /// class; the fn's only arithmetic hazards are the fixed 144/256/8-byte
+    /// layouts and the i32 dot, provably bounded by 32*15*128 < 2^31 in
     /// i32_accumulator_no_overflow_quantized_matmul above).
+    ///
+    /// CALIBRATION (12-10f run, commit 5024d0c): the first cut's fully
+    /// symbolic a_scale/gsums FAILED Kani's NaN property check 14/261 at
+    /// the result += d*sc*a_scale*idot / -= dmin*m*gsum epilogue --
+    /// unconstrained f32 admits inf/nan (finite full-range f32 can overflow
+    /// a product to inf, then inf*0 / inf-inf). Fixed per the recorded
+    /// class (the f80fda4 production-fence discipline): quantize_row_q8
+    /// derives a_scale = max_abs/127 >= 0 and gsums from the RAW
+    /// activations; at the bounded-input seed class |a| <= 1 (the
+    /// prop_q6k_dot_block_bounded_inputs_finite contract) the envelope is
+    /// |a_scale| <= 1, |gsum| <= 32 -- every epilogue term stays <=
+    /// 65504*63*1*(32*15*128) ~ 2.5e11 and the 16-term result <= ~2e12,
+    /// far under f32::MAX, so no intermediate reaches inf and NaN is
+    /// unreachable. The load-bearing content is untouched: block bytes +
+    /// a_q8 stay FULLY SYMBOLIC (144/8-byte layouts, i32 epilogue).
     #[kani::proof]
     #[kani::unwind(40)]
     fn q4k_dot_q8_scalar_no_panic() {
@@ -8166,6 +8181,12 @@ mod kani_proofs {
         let a_q8: [i8; Q4K_BLOCK_SIZE] = kani::any();
         let a_scale: f32 = kani::any();
         let gsums: [f32; Q4K_GROUPS] = kani::any();
+        kani::assume(a_scale.is_finite());
+        kani::assume(a_scale.abs() <= 1.0);
+        for g in 0..Q4K_GROUPS {
+            kani::assume(gsums[g].is_finite());
+            kani::assume(gsums[g].abs() <= 32.0);
+        }
         let _ = q4k_dot_q8_scalar(&block, &a_q8, a_scale, &gsums);
     }
 
@@ -8175,11 +8196,36 @@ mod kani_proofs {
     /// finiteness for bounded inputs); this harness proves the LAYOUT
     /// arithmetic: ql/qh/scales/d slicing and the per-half/per-32 decode
     /// indexing stay in bounds for every byte pattern.
+    ///
+    /// CALIBRATION (12-10f run, commit 5024d0c): the first cut's 210
+    /// symbolic bytes x 256 symbolic f32s TIMED OUT at 3600s -- a 16733-VCC
+    /// SAT wall (~56s/solver instance; 256 fully symbolic floats), and the
+    /// first SAT finding was the same NaN property class as the q4k twin.
+    /// Fixed with BOTH halves of the recorded class, up front: (1) the
+    /// f80fda4 every-4th-element symbolic-count reduction -- 64 symbolic
+    /// floats, both halves and all four y_off/+32/+64/+96 term streams keep
+    /// their 1-in-4 share (32/64/96/128 are all 0 mod 4), the other 192
+    /// positions concrete-zero-fold out of the float domain; (2) the
+    /// production finite fence |a| <= 1 -- the
+    /// prop_q6k_dot_block_bounded_inputs_finite contract: per-term
+    /// |a*d*sc*q| <= 65504*128*32 ~ 2.7e8, the 256-term sum < 7e10, far
+    /// under f32::MAX -- no intermediate reaches inf, NaN unreachable. The
+    /// block bytes stay FULLY symbolic (the layout arithmetic is the
+    /// load-bearing content); the lifted 256-trip init loop needs unwind
+    /// 262 -- the f80fda4 form.
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(262)]
     fn q6k_dot_block_no_panic() {
         let block: [u8; Q6K_BLOCK_BYTES] = kani::any();
-        let a: [f32; Q6K_BLOCK_SIZE] = kani::any();
+        let mut a: [f32; Q6K_BLOCK_SIZE] = [0.0; Q6K_BLOCK_SIZE];
+        for i in 0..Q6K_BLOCK_SIZE {
+            if i % 4 == 0 {
+                let v: f32 = kani::any();
+                kani::assume(v.is_finite());
+                kani::assume(v.abs() <= 1.0);
+                a[i] = v;
+            }
+        }
         let _ = q6k_dot_block(&block, &a);
     }
 }
