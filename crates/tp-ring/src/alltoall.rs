@@ -201,7 +201,12 @@ pub fn frame_bytes(meta: u64, ids: &[u32], rows: &[f32], row_elems: usize) -> Ve
 }
 
 /// Parse a framed group. Panics on malformed input (a protocol
-/// violation — transports deliver whole frames only).
+/// violation — transports deliver whole frames only). CONTRACT: a
+/// ZERO-ROW frame's `row_elems` is 0 — the row width is information-
+/// theoretically absent from an empty payload (found by the round-29
+/// frame sub-harness), so consumers must use their own configured row
+/// width for zero-row groups (every dispatch consumer already does:
+/// it reads rows only per non-empty `ids`).
 pub fn frame_parse(b: &[u8]) -> (u64, Vec<u32>, Vec<f32>, usize) {
     assert!(b.len() >= FRAME_HEAD, "frame underrun");
     let rd64 = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
@@ -999,7 +1004,11 @@ mod kani_proofs {
             assert_eq!(m2, meta);
             assert_eq!(ids2, ids);
             assert_eq!(rows2, rows);
-            assert_eq!(re, row_elems);
+            if n_rows == 0 {
+                assert_eq!(re, 0, "zero-row frames carry no row width"); // the contract
+            } else {
+                assert_eq!(re, row_elems);
+            }
         }
     }
 
