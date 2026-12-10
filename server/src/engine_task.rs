@@ -904,7 +904,7 @@ impl EngineTask {
             victim_run.start,
             target.start,
             if us > 0 {
-                copy_bytes as f64 / (us as f64 * 1e-3)
+                copy_bytes as f64 / (us as f64 * 1e-6)
             } else {
                 0.0
             }

@@ -2188,7 +2188,7 @@ mod tests {
             println!(
                 "[cost-probe] victim {tokens} tokens ({v_pages} pages): {bytes} bytes \
                  in {us} µs = {:.2} GB/s",
-                bytes as f64 / (us.max(1) as f64 * 1e-3)
+                bytes as f64 / (us.max(1) as f64 * 1e-6)
             );
             let cs = cache.device_prefix_bits_checksum(cache.base_page(), tokens);
             assert_ne!(cs, 0);
