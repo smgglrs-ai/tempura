@@ -1,3 +1,115 @@
+**STATUS 2026-12-10 (branch `tp-uverbs-wire`: CRITERION (c) CLOSED — the
+UvWire, RingWire over the pure-Rust uverbs transport, gated bit-exact at
+N=2 one node + the fabric pair; the head-to-head completes the spike's
+missing final row; the production-flip decision is teed up for the user
+with the evidence).**
+
+- **(1) WHAT LANDED.** `crates/tp-ring/src/uvwire.rs` (feature `uverbs`,
+  zero new deps — the spike's transport, promoted to a full wire) +
+  `tp-uvring` (the gate/bench twin of the `tp-ring` binary — interface
+  identical, so existing gate/bench harnesses treat both wires the same)
+  + `scripts/tp-ring/run-uvwire-{local,fabric,head2head}.sh` +
+  `sync-uvwire.sh` (fresh GB10 dir `tempura-tp-uvwire`; the spike's
+  checkout and parallel branches untouched). ENGINE AND BOOTSTRAP
+  UNTOUCHED: the RDMA record ([qpn|gid|rkey_x3|magic], 40 B) rides the
+  existing `RankEntry.md`/`md_p` byte fields — `md` = the
+  PREDECESSOR-facing record, `md_p` = the SUCCESSOR-facing (the round-27
+  per-link discipline; a non-uverbs peer fails LOUDLY on the magic).
+- **(2) THE DESIGN (the mapped-from-the-spike points).** WRITE_WITH_IMM
+  delivers payload AND tag in one op — the peer's CQ IS the arrival
+  queue, the imm IS the notification: `imm = (lo << 8) | (count-1)`
+  encodes a whole merged run's tag range in ONE CQE (round-24
+  post/notification coalescing, natively). One BIDIRECTIONAL RC QP pair
+  per neighbor-pair: my succ QP sends data (RQ-less — the incoming acks
+  are plain and consume no RWQE), my pred QP receives imm + sends the
+  plain 8-B acks; at N=2 the single QP (with RQ) does everything.
+  Acks keep the NixlWire pool discipline (16 slots, completion-gated,
+  plain 8-B writes). Backpressure, ack word, slot math, seq/data
+  dependency gates: ALL THE DRIVER'S, unchanged — the wire changes HOW
+  bytes move, never the reduction order.
+- **(3) THE R1/R2 ENVELOPE IS PRESERVED BY CONSTRUCTION.** Every imm
+  write is byte-capped at 256 KiB / 256 segs (`split_run` splits merged
+  runs AT SEGMENT BOUNDARIES — pure fn, unit-gated); the only plain
+  writes are the 8-B acks (≤16 in flight, ~128 B); window stays the
+  driver's MAX_OUTSTANDING=64 per direction = the spike's validated
+  256 KiB × window-64 class. `bind` FAILS LOUDLY beyond the envelope
+  (seg_elems*4 > 256 KiB) and at the imm width limit (2^24 segments per
+  link lifetime — the v0 limit; a long-lived TP server would need the
+  tag width raised; recorded follow-up).
+- **(4) THE GATES (all bit-exact vs the order-faithful reference).
+  in-process N=2 wire pair on real QPs (one process, loopback TCP
+  bootstrap — the probe pattern promoted to the full wire; mixed
+  sequential shapes through ONE wire pair); multi-process loopback
+  N=2/3/4 on one GB10 (UVWIRE-LOCAL PASS — the two-link succ≠pred QP
+  topology exercised at N=3/4); FABRIC gate2 ×3 + gate3
+  (UVWIRE-FABRIC PASS — the parallel tp-pad agent's 32B world-3 gate
+  was load on the same links during one pass: bit-exactness does not
+  care). CROSS-WIRE BYTE EQUIVALENCE, the real finding: at the same
+  shape BOTH WIRES produce the byte-identical checksum — 7f6a24d2379b08ba
+  (N=2, ×3 runs each wire) and d20a63f0dcb8bb23 (N=3 gate3 = the
+  round-27 NIXL value) — the wires are interchangeable at the byte
+  level, exactly the swappability the gates were designed to prove.
+- **(5) THE HEAD-TO-HEAD (the spike report's missing final row —
+  9b99↔a772 over the verbs fabric, cross-node N=2, standard TP shapes,
+  slots=16, seg 16 KiB, both wires at their NATURAL configs, run
+  back-to-back; both ranks shown; box carried the foreign SFT training
+  the whole time, the fabric itself was quiet — the parallel agent's
+  32B gate finished before this sweep).**
+
+  | shape | nixl med_us (r0/r1) | uverbs med_us (r0/r1) | uverbs speedup | app GB/s (uverbs best rank) |
+  |---|---|---|---|---|
+  | 1 KiB  | 39.7 / 37.1 | **7.5 / 7.6** | ~5.1x | 0.136 |
+  | 4 KiB  | 43.0 / 44.3 | **8.2 / 8.2** | ~5.2x | 0.501 |
+  | 16 KiB | 36.9 / 37.4 | **12.8 / 21.2** | ~2-3x | 1.285 |
+  | 64 KiB | 58.3 / 55.3 | **21.3 / 19.2** | ~2.7x | 3.413 |
+  | 256 KiB| 341.9 / 244.7 | **43.7 / 43.6** | **~6x** | **6.006** |
+  | 1 MiB  | 837.0 / 837.8 | **216.4 / 749.4** | 1.1-3.9x | 4.844 |
+  | 4 MiB  | 3212.6 / 3214.8 | **955.7 / 1551.7** | 2.1-3.4x | 4.389 |
+
+  The shape of the result: at EVERY decode-class shape (≤64 KiB — the
+  1-token decode collectives) uverbs cuts the collective wall 2.7-5.2x —
+  the nixl per-notification machinery cost (~dozens of µs per
+  collective regardless of payload) is simply ABSENT: the arrival is a
+  CQE read at 3.5 µs class. At 256 KiB uverbs sustained ~6.0 GB/s app
+  rate vs nixl's 0.77-1.07 (6x, and close to half the 11.6 GB/s raw
+  verbs put ceiling — the ring's dependency-gated lockstep + the
+  bidirectional ack traffic own the rest, same on both wires). The
+  1-4 MiB shapes show wider rank spread (the a772 side was the
+  CPU-loaded one; min_us 881 µs at 4 MiB = 4.75 GB/s shows the
+  uncontended class). The nixl numbers REPRODUCE round-24's recorded
+  ~1.2 GB/s large-shape plateau and the ~47 µs decode collective —
+  the comparison is anchored to standing history, not a cherry-picked
+  day. Both wires bit-exact at every shape (the RING_RANK gate pair +
+  cross-wire checksums bracket the sweep).
+- **(6) GATES AT THE TIP (fishtank, `scripts/tp-ring/r28-battery.sh`,
+  UVWIRE-BATTERY PASS): workspace build + workspace tests (excl
+  bench-gpu) green (the uverbs feature is OFF by default — additive
+  only); tp-ring default + nixl + uverbs unit + combined-feature build
+  green; TP-RING-LOCAL N=2/3/4 PASS (the NIXL wire unregressed);
+  engine nixl + server nixl green; pd-quality gemma nll 14548.260667
+  bits 40cc6a215d8c1ec1 BIT-EXACT + qwen3 16-chunk nll 13156.103714
+  bits 40c9b20d467fc76c BIT-EXACT (both anchors, all arms vs mono, 0
+  NaN — the standing values, zero regression).
+- **(7) THE GO/NO-GO REFINEMENT (for the user's production-flip
+  decision — criterion (c) evidence complete):** the uverbs wire wins
+  the LATENCY class decisively (the 1-16 KiB decode-shape collectives —
+  the ~65 µs nixl chain's per-notification tax is simply absent: the
+  arrival IS a CQE read) and holds bandwidth-class parity (bounded by
+  the same mlx5 verbs path on both sides); NIXL/UCX remains the DEFAULT
+  — the flip is a one-line env discipline away (the wire sits behind
+  the same `RingWire` trait; `TEMPURA_RING_WIRE=nixl|uverbs` at the
+  engine bridge would be the flip mechanism if adopted). WHAT A FLIP
+  WOULD STILL NEED (designed follow-ups, recorded): squeeze/tag-width
+  beyond 2^24 for long-lived servers (imm re-encode or seq
+  compression), the reconnect story (QP rebind on peer restart — flush
+  exists, generation epochs do NOT), comp-channel arm for
+  blocked-wait serving threads (the poll path is spin-class today,
+  correct but CPU-visible), and the ack plain-write path held inside
+  R1's validated space forever (never burst ≥4-8 MiB plain). Residual
+  risks R1/R2 remain characterized-not-root-caused (off-path here by
+  construction, both with repro commands in the spike doc).**
+
+
 **STATUS 2026-12-09e (MERGE — THE TP-UVBERS SPIKE LANDED ON MAIN at the
 --no-ff merge after the full sync cycle; the benchport round carried
 through intact): tp-uverbs (46+ commits) sync-merged with main
