@@ -174,24 +174,28 @@ semantics. Recorded in AGENTS.md alongside the other standing rules.**
     14548.260667 bits 40cc6a215d8c1ec1; qwen3 nll 13156.103714 bits
     40c9b20d467fc76c); tp-server-equivalence in the battery's sixth step
     (the EP round must not regress the TP serving gate).
-    **STANDING POLICY CHANGE (user, at round close): KANI NO LONGER
-    BLOCKS ROUNDS.** The r29-battery carries NO kani step; the 4 new a2a
-    plan-math harnesses (block partition/ownership, frame roundtrip,
-    dispatch-target bounds — crates/tp-ring/src/alltoall.rs, kani_proofs)
-    are WRITTEN with verdicts PENDING IN THE CI SHARD, never
-    round-blocking: per-harness bounded windows on the loaded shared box
-    (load 25-31 all evening) each exceeded 1800s — even the
-    allocation-free own-roundtrip — so the runs were inconclusive
-    between SYMBOLIC-DIM ENCODING blow-up and box-load amplification,
-    with one INTRINSIC finding from the first full-package run: the
-    dispatch-targets harness's Vec-`contains` unrolls CBMC's
-    SliceContains fold past iteration 7000 (a real harness-shape wall;
-    the property itself is proven exhaustively by the unit gates at
-    every working shape — no bounds bug was FOUND in the code under
-    proof). The round gates are the bit-exact order-faithful references,
-    the exhaustive units, Verus (the unbounded pure-integer class), and
-    the real-transport gates; every real protocol bug this phase was
-    caught by exactly those.
+    **STANDING POLICY (user, refined at round close — it supersedes the
+    "dropped" interim form): KANI IS DIFF-SCOPED.** Every round runs the
+    harnesses covering the code THE ROUND MODIFIED — targeted, relevant
+    coverage, in the round-blocking battery; unrelated harnesses live in
+    the CI shard (memory cap, generous timeouts, never blocking a round
+    they're irrelevant to). GRANULARITY IS A DESIGN OBLIGATION: fat
+    harnesses are split into per-property sub-harnesses so a
+    modification maps to a small cheap set (round-9 sizing). Applied
+    here: `classify_arrival` extracted into the drain/recv paths (the
+    round-modified reorder buffer covered by `kani_arrival_classify` —
+    All-u64 pure integer) and the 4 plan-math harnesses tightened to
+    sub-harness forms (concrete sweeps / pinned worlds = the 35B expert
+    shape). The wall evidence that forced the granularity: the
+    symbolic-dim forms each ran 30+ min SAT / 9 GB on the loaded box
+    (even the allocation-free own-roundtrip, so inconclusive between
+    encoding blow-up and box-load), and the dispatch harness's
+    Vec-`contains` unrolled CBMC's SliceContains fold past iteration
+    7000 — INTRINSIC walls, no bounds BUG found in the code under proof
+    (the same properties hold in the exhaustive unit gates at every
+    working shape). The r29 battery runs the 5 sub-harnesses per-round;
+    the round gates remain the bit-exact references, exhaustive units,
+    Verus, and the real-transport gates.
 
 - **(8) CAPACITY SEMANTICS V1 (the honest record).** NO-DROP: group
   sizes are bounded by the batch (max_rows at wire bind), the transport

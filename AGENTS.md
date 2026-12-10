@@ -940,12 +940,15 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 ## Conventions
 
 - All commits must be signed off (`git commit -s`)
-- **KANI DOES NOT BLOCK ROUNDS (standing policy, EP round 29):** Kani
-  runs in the CI shard under the memory cap, in the tractable
-  pure-integer class only; rounds never wait on Kani. The round gates
-  are the bit-exact order-faithful references, the exhaustive units,
-  Verus (the unbounded pure-integer class), and the real-transport
-  gates.
+- **KANI IS DIFF-SCOPED (standing policy, EP round 29):** every round's
+  battery runs the Kani harnesses covering the code THE ROUND MODIFIED;
+  unrelated harnesses live in the CI shard (memory cap, never blocking a
+  round they're irrelevant to). GRANULARITY IS A DESIGN OBLIGATION:
+  harnesses split into per-property sub-harnesses sized so a
+  modification maps to a small cheap set (round-9 sizing: concrete dims,
+  pure integer, seconds, VERIFIED). The round gates are the bit-exact
+  order-faithful references, the exhaustive units, Verus (unbounded
+  pure-integer), and the real-transport gates.
 - **Push to the branch EVERY COHERENT STEP (the restart-survival rule);
   and NEVER respond to an editing mistake with a rewrite** — an
   editing artifact (duplicated hunks, mangled blocks) is fixed by
