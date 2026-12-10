@@ -3250,7 +3250,12 @@ mod kani_proofs {
         let heads_loc = group * kv_loc;
         assert!(heads_loc * world >= h);
         assert!(kv_loc * world >= kv);
-        assert!(heads_loc * world - h < heads_loc);
+        // the global pad is the group-granular window slack:
+        // w*ceil(kv/w) - kv <= w-1, so the pad <= group*(world-1)
+        // (it can EXCEED one window when kv rounds up hard — the
+        // engine handles that via the per-rank stamp: pad-only ranks
+        // reject at load, real ranks pass the GQA landing check)
+        assert!(heads_loc * world - h <= group * (world - 1));
         let r1: usize = kani::any();
         let r2: usize = kani::any();
         kani::assume(r1 < world && r2 < world && r1 != r2);
