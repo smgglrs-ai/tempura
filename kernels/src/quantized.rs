@@ -1524,7 +1524,7 @@ impl crate::inference_pool::KernelJob for FusedQ6kPreq2Job {
 pub use crate::{
     Dequantize, MatMulQ, QuantDtype, I2S_BLOCK_BYTES, I2S_BLOCK_SIZE, Q4K_BLOCK_BYTES,
     Q4K_BLOCK_SIZE, Q4K_GROUPS, Q4K_GROUP_SIZE, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, Q6K_GROUPS,
-    Q6K_GROUP_SIZE, TQ2_BLOCK_BYTES, TQ2_BLOCK_SIZE,
+    Q6K_GROUP_SIZE,
 };
 
 pub(crate) fn f16_to_f32(bits: u16) -> f32 {
@@ -1810,99 +1810,15 @@ pub unsafe fn q6k_dot_block_avx2(block: &[u8], a: &[f32]) -> f32 {
     _mm_cvtss_f32(sum32)
 }
 
-// -- TQ2_0 ternary (2-bit packing, 2.0625 bpw) -----------------------------
-
-pub fn tq2_block_d(block: &[u8]) -> f32 {
-    f16_to_f32(u16::from_le_bytes([block[64], block[65]]))
-}
-
-pub fn tq2_dequant_block(block: &[u8], output: &mut [f32; TQ2_BLOCK_SIZE]) {
-    let d = tq2_block_d(block);
-    let qs = &block[0..64];
-    let mut idx = 0;
-    for &byte in qs {
-        for shift in (0..8).step_by(2) {
-            let bits = (byte >> shift) & 0x03;
-            output[idx] = d * (bits as f32 - 1.0);
-            idx += 1;
-        }
-    }
-}
-
-pub fn tq2_dot_block(block: &[u8], a: &[f32]) -> f32 {
-    let d = tq2_block_d(block);
-    let qs = &block[0..64];
-    let mut sum = 0.0f32;
-    let mut idx = 0;
-    for &byte in qs {
-        for shift in (0..8).step_by(2) {
-            let trit = ((byte >> shift) & 0x03) as i8 - 1;
-            match trit {
-                1 => sum += a[idx],
-                -1 => sum -= a[idx],
-                _ => {}
-            }
-            idx += 1;
-        }
-    }
-    sum * d
-}
-
-pub fn tq2_encode_block(values: &[f32; TQ2_BLOCK_SIZE]) -> [u8; TQ2_BLOCK_BYTES] {
-    let mut block = [0u8; TQ2_BLOCK_BYTES];
-    let mut amax = 0.0f32;
-    for &v in values {
-        let av = v.abs();
-        if av > amax {
-            amax = av;
-        }
-    }
-    let id = if amax > 0.0 { 1.0 / amax } else { 0.0 };
-
-    let mut idx = 0;
-    for byte_idx in 0..64 {
-        let mut packed = 0u8;
-        for shift in (0..8).step_by(2) {
-            let v = values[idx];
-            let q = (v * id).round().clamp(-1.0, 1.0) as i8;
-            let encoded = (q + 1) as u8;
-            packed |= encoded << shift;
-            idx += 1;
-        }
-        block[byte_idx] = packed;
-    }
-
-    let d_bits = f32_to_f16(amax);
-    block[64] = d_bits as u8;
-    block[65] = (d_bits >> 8) as u8;
-    block
-}
-
-fn f32_to_f16(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = (bits >> 31) & 1;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let frac = bits & 0x7fffff;
-
-    if exp == 0 {
-        return (sign << 15) as u16;
-    }
-    if exp == 0xff {
-        if frac == 0 {
-            return ((sign << 15) | 0x7c00) as u16;
-        }
-        return ((sign << 15) | 0x7c00 | (frac >> 13).max(1)) as u16;
-    }
-
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return ((sign << 15) | 0x7c00) as u16;
-    }
-    if new_exp <= 0 {
-        return (sign << 15) as u16;
-    }
-    ((sign << 15) | ((new_exp as u32) << 10) | (frac >> 13)) as u16
-}
+// TQ1_0/TQ2_0 NOTE (2026-12-10, the engine TQ alignment round): the
+// tempura-native TQ2_0 island that used to live here (tq2_dequant_block /
+// tq2_dot_block / tq2_encode_block + the MatMulQ::forward_b_transposed_tq2
+// trait method) decoded ggml TQ2_0 bytes with the WRONG (4-consecutive-
+// per-byte) element mapping and was deleted, not fixed: the engine now
+// routes every TQ1_0/TQ2_0 tensor through the ggml-translation registry
+// (kernels/src/ggml/{vec_dot,dequantize}.rs), which is C-vector-gated
+// bit-exact against llama.cpp (tests-ggml tq1_0/tq2_0 vectors). There is
+// exactly ONE TQ decode implementation, and it is the corrected one.
 
 // -- I2_S ternary (bitnet.cpp format: 2-bit packed + per-tensor f32 scale) --
 //
@@ -4278,59 +4194,6 @@ impl MatMulQ for CpuMatMulQ4K {
         Ok(())
     }
 
-    fn forward_b_transposed_tq2(
-        &self,
-        a: &[f32],
-        b_quantized: &[u8],
-        output: &mut [f32],
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<()> {
-        if a.len() != m * k {
-            return Err(crate::KernelError::DimensionMismatch {
-                expected: m * k,
-                got: a.len(),
-            });
-        }
-        if output.len() != m * n {
-            return Err(crate::KernelError::DimensionMismatch {
-                expected: m * n,
-                got: output.len(),
-            });
-        }
-        if !k.is_multiple_of(TQ2_BLOCK_SIZE) {
-            return Err(crate::KernelError::InvalidConfig(format!(
-                "k={k} must be divisible by TQ2 block size {TQ2_BLOCK_SIZE}"
-            )));
-        }
-
-        let blocks_per_row = k / TQ2_BLOCK_SIZE;
-        let expected_b_bytes = n * blocks_per_row * TQ2_BLOCK_BYTES;
-        if b_quantized.len() != expected_b_bytes {
-            return Err(crate::KernelError::DimensionMismatch {
-                expected: expected_b_bytes,
-                got: b_quantized.len(),
-            });
-        }
-
-        for i in 0..m {
-            let a_row = &a[i * k..(i + 1) * k];
-            for j in 0..n {
-                let mut sum = 0.0f32;
-                for blk in 0..blocks_per_row {
-                    let block_offset = (j * blocks_per_row + blk) * TQ2_BLOCK_BYTES;
-                    let block = &b_quantized[block_offset..block_offset + TQ2_BLOCK_BYTES];
-                    let a_slice = &a_row[blk * TQ2_BLOCK_SIZE..(blk + 1) * TQ2_BLOCK_SIZE];
-                    sum += tq2_dot_block(block, a_slice);
-                }
-                output[i * n + j] = sum;
-            }
-        }
-
-        Ok(())
-    }
-
     fn forward_b_transposed_i2s(
         &self,
         a: &[f32],
@@ -5953,66 +5816,6 @@ impl MatMulQ for CpuMatMulQ4KOpt {
         Ok(())
     }
 
-    fn forward_b_transposed_tq2(
-        &self,
-        a: &[f32],
-        b_quantized: &[u8],
-        output: &mut [f32],
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<()> {
-        if a.len() != m * k {
-            return Err(crate::KernelError::DimensionMismatch {
-                expected: m * k,
-                got: a.len(),
-            });
-        }
-        if output.len() != m * n {
-            return Err(crate::KernelError::DimensionMismatch {
-                expected: m * n,
-                got: output.len(),
-            });
-        }
-        if !k.is_multiple_of(TQ2_BLOCK_SIZE) {
-            return Err(crate::KernelError::InvalidConfig(format!(
-                "k={k} not divisible by {TQ2_BLOCK_SIZE}"
-            )));
-        }
-
-        let blocks_per_row = k / TQ2_BLOCK_SIZE;
-        let expected_b_bytes = n * blocks_per_row * TQ2_BLOCK_BYTES;
-        if b_quantized.len() != expected_b_bytes {
-            return Err(crate::KernelError::DimensionMismatch {
-                expected: expected_b_bytes,
-                got: b_quantized.len(),
-            });
-        }
-
-        let out_ptr = output.as_mut_ptr();
-        let bq_ptr = b_quantized.as_ptr();
-        let a_ptr = a.as_ptr();
-        crate::inference_pool::par_run(m * n, |start, end| {
-            for idx in start..end {
-                let i = idx / n;
-                let j = idx % n;
-                let a_row = unsafe { std::slice::from_raw_parts(a_ptr.add(i * k), k) };
-                let mut sum = 0.0f32;
-                for blk in 0..blocks_per_row {
-                    let bo = (j * blocks_per_row + blk) * TQ2_BLOCK_BYTES;
-                    let block =
-                        unsafe { std::slice::from_raw_parts(bq_ptr.add(bo), TQ2_BLOCK_BYTES) };
-                    let a_sl = &a_row[blk * TQ2_BLOCK_SIZE..(blk + 1) * TQ2_BLOCK_SIZE];
-                    sum += tq2_dot_block(block, a_sl);
-                }
-                unsafe {
-                    *out_ptr.add(i * n + j) = sum;
-                }
-            }
-        });
-        Ok(())
-    }
-
     fn forward_b_transposed_i2s(
         &self,
         a: &[f32],
@@ -7170,19 +6973,6 @@ impl MatMulQ for CudaMatMulQ4K {
         Ok(())
     }
 
-    fn forward_b_transposed_tq2(
-        &self,
-        a: &[f32],
-        b_quantized: &[u8],
-        output: &mut [f32],
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> crate::Result<()> {
-        let cpu = CpuMatMulQ4K;
-        cpu.forward_b_transposed_tq2(a, b_quantized, output, m, n, k)
-    }
-
     fn forward_b_transposed_i2s(
         &self,
         a: &[f32],
@@ -7587,70 +7377,6 @@ mod kani_proofs {
 
         // scale index
         assert!(group < 16);
-    }
-
-    #[kani::proof]
-    fn tq2_block_access_in_bounds() {
-        let idx: usize = kani::any();
-        kani::assume(idx < TQ2_BLOCK_SIZE);
-
-        // qs occupies bytes 0..63
-        let byte_idx = idx / 4;
-        assert!(byte_idx < 64);
-        // d occupies bytes 64..65
-        assert!(64 + 2 <= TQ2_BLOCK_BYTES);
-    }
-
-    #[kani::proof]
-    fn tq2_decode_value_in_range() {
-        let byte_val: u8 = kani::any();
-        let shift: u32 = kani::any();
-        kani::assume(shift < 4);
-        let bits = (byte_val >> (shift * 2)) & 0x03;
-        let trit = bits as i8 - 1;
-        // Arbitrary bytes decode to {-1, 0, +1, +2}; encoder-produced data
-        // never uses the +2 code (covered by tq2_encode_decode_roundtrip).
-        assert!(trit >= -1);
-        assert!(trit <= 2);
-    }
-
-    #[kani::proof]
-    fn tq2_encode_decode_roundtrip() {
-        let trit: i8 = kani::any();
-        kani::assume(trit >= -1 && trit <= 1);
-        let encoded = (trit + 1) as u8;
-        assert!(encoded <= 2);
-        let decoded = encoded as i8 - 1;
-        assert!(decoded == trit);
-    }
-
-    #[kani::proof]
-    fn tq2_matmul_index_safety() {
-        let m: usize = kani::any();
-        let n: usize = kani::any();
-        let k: usize = kani::any();
-
-        kani::assume(m >= 1 && m <= 4);
-        kani::assume(n >= 1 && n <= 4);
-        kani::assume(k == 256 || k == 512);
-
-        let blocks_per_row = k / TQ2_BLOCK_SIZE;
-        let i: usize = kani::any();
-        let j: usize = kani::any();
-        let blk: usize = kani::any();
-
-        kani::assume(i < m);
-        kani::assume(j < n);
-        kani::assume(blk < blocks_per_row);
-
-        let a_offset = i * k + blk * TQ2_BLOCK_SIZE;
-        assert!(a_offset + TQ2_BLOCK_SIZE <= m * k);
-
-        let block_offset = (j * blocks_per_row + blk) * TQ2_BLOCK_BYTES;
-        assert!(block_offset + TQ2_BLOCK_BYTES <= n * blocks_per_row * TQ2_BLOCK_BYTES);
-
-        let out_idx = i * n + j;
-        assert!(out_idx < m * n);
     }
 
     #[kani::proof]
@@ -8905,90 +8631,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tq2_encode_decode_roundtrip() {
-        let mut values = [0.0f32; TQ2_BLOCK_SIZE];
-        for i in 0..TQ2_BLOCK_SIZE {
-            values[i] = match i % 3 {
-                0 => -1.0,
-                1 => 0.0,
-                _ => 1.0,
-            };
-        }
-        let block = tq2_encode_block(&values);
-        let mut decoded = [0.0f32; TQ2_BLOCK_SIZE];
-        tq2_dequant_block(&block, &mut decoded);
-        for i in 0..TQ2_BLOCK_SIZE {
-            assert!(
-                (decoded[i] - values[i]).abs() < 1e-3,
-                "tq2 roundtrip mismatch at [{i}]: got {}, expected {}",
-                decoded[i],
-                values[i]
-            );
-        }
-    }
-
-    #[test]
-    fn test_tq2_dot_block_manual() {
-        let mut values = [0.0f32; TQ2_BLOCK_SIZE];
-        values[0] = 1.0;
-        values[1] = -1.0;
-        values[2] = 0.0;
-        values[3] = 1.0;
-        let block = tq2_encode_block(&values);
-
-        let mut a = [0.0f32; TQ2_BLOCK_SIZE];
-        a[0] = 2.0;
-        a[1] = 3.0;
-        a[2] = 5.0;
-        a[3] = 7.0;
-
-        let dot = tq2_dot_block(&block, &a);
-        // Expected: 1*2 + (-1)*3 + 0*5 + 1*7 = 2 - 3 + 0 + 7 = 6
-        // Scale d = max(|values|) = 1.0, so d~=1.0 (fp16 roundtrip)
-        assert!((dot - 6.0).abs() < 0.1, "tq2 dot expected ~6.0, got {dot}");
-    }
-
-    #[test]
-    fn test_tq2_matmul_identity_like() {
-        let k = 256;
-        let n = 2;
-        let m = 1;
-
-        let mut row0_vals = [0.0f32; 256];
-        row0_vals[0] = 1.0;
-        let mut row1_vals = [0.0f32; 256];
-        row1_vals[1] = 1.0;
-
-        let block0 = tq2_encode_block(&row0_vals);
-        let block1 = tq2_encode_block(&row1_vals);
-
-        let mut b_quantized = Vec::with_capacity(n * TQ2_BLOCK_BYTES);
-        b_quantized.extend_from_slice(&block0);
-        b_quantized.extend_from_slice(&block1);
-
-        let mut a = vec![0.0f32; k];
-        a[0] = 10.0;
-        a[1] = 20.0;
-
-        let mut output = vec![0.0f32; n];
-        let matmul = CpuMatMulQ4K;
-        matmul
-            .forward_b_transposed_tq2(&a, &b_quantized, &mut output, m, n, k)
-            .unwrap();
-
-        assert!(
-            (output[0] - 10.0).abs() < 0.5,
-            "row 0: expected ~10.0, got {}",
-            output[0]
-        );
-        assert!(
-            (output[1] - 20.0).abs() < 0.5,
-            "row 1: expected ~20.0, got {}",
-            output[1]
-        );
-    }
-
-    #[test]
     fn test_squared_relu() {
         let inputs = [-2.0f32, -0.5, 0.0, 0.5, 1.0, 3.0];
         let expected = [0.0, 0.0, 0.0, 0.25, 1.0, 9.0];
@@ -9403,9 +9045,9 @@ mod tests {
 #[cfg(feature = "cuda")]
 pub type CudaMatMulQ4K = crate::cutile_quantized_gemm::CutileQuantizedGemm;
 
-// CutileQuantizedGemm handles Q4K, Q6K, TQ2, and I2S formats.  The Q4K path
+// CutileQuantizedGemm handles Q4K, Q6K, and I2S formats.  The Q4K path
 // dequantizes to f32 identically to CpuMatMulQ4K (same formula, provably
-// ??? reference).  Q6K/TQ2/I2S use activation quantization paths with slightly
+// ??? reference).  Q6K/I2S use activation quantization paths with slightly
 // looser bounds.  max_relative_error is the conservative multi-format ceiling.
 #[cfg(feature = "cuda")]
 impl crate::VerifiedEquivalent<CpuMatMulQ4K> for CudaMatMulQ4K {

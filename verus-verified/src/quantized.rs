@@ -1,7 +1,9 @@
 //! Verus-verified quantization proofs -- unbounded
 //!
 //! Proves indexing, bit-manipulation, and integer arithmetic properties
-//! of Q4K, Q6K, TQ2, and INT8 quantization formats.
+//! of Q4K, Q6K, and INT8 quantization formats. (TQ2 proofs retired 2026-12-10
+//! with the old-geometry engine island they modeled; live TQ1_0/TQ2_0
+//! semantics are proved in ggml_quants.rs against the C-gated kernels.)
 //!
 //! Excluded from Verus (require f32/f64 reasoning):
 //!   - q4k_dequant_value_bounded (f32 range)
@@ -23,9 +25,6 @@ pub spec const Q6K_BLOCK_SIZE: nat = 256;
 pub spec const Q6K_BLOCK_BYTES: nat = 210;
 pub spec const Q6K_GROUPS: nat = 16;
 pub spec const Q6K_GROUP_SIZE: nat = 16;
-
-pub spec const TQ2_BLOCK_SIZE: nat = 256;
-pub spec const TQ2_BLOCK_BYTES: nat = 66;
 
 // ============================================================================
 // Q4K proofs
@@ -338,98 +337,6 @@ proof fn q4k_accumulator_no_overflow(k: nat)
 {
     assert(94500int * 12288 <= 2147483647int) by (nonlinear_arith);
     assert(94500 * k <= 94500 * 12288) by (nonlinear_arith) requires k <= 12288;
-}
-
-// ============================================================================
-// TQ2 (ternary) proofs
-// ============================================================================
-
-proof fn tq2_block_access_in_bounds(idx: nat)
-    requires idx < TQ2_BLOCK_SIZE,
-    ensures ({
-        let byte_idx = idx / 4;
-        &&& byte_idx < 64
-        &&& 64 + 2 <= TQ2_BLOCK_BYTES
-    }),
-{
-    // 256/4 = 64
-    assert(idx / 4 < 64) by (nonlinear_arith) requires idx < 256;
-}
-
-// Note: the Kani harness asserts trit <= 1, which only holds for well-formed TQ2
-// data (valid trits encode as 0,1,2 -- never 3). For arbitrary bytes, the provable
-// bound is trit <= 2. The well-formedness constraint is enforced by tq2_encode_block.
-proof fn tq2_decode_value_in_range(byte_val: u8, shift: u32)
-    requires shift < 4,
-    ensures ({
-        let shift_amount = (shift * 2) as u8;
-        let bits: u8 = (byte_val >> shift_amount) & 0x03u8;
-        let trit: int = bits as int - 1;
-        &&& trit >= -1int
-        &&& trit <= 2int
-    }),
-{
-    let shift_amount = (shift * 2) as u8;
-    assert((byte_val >> shift_amount) & 0x03u8 <= 3u8) by (bit_vector);
-}
-
-proof fn tq2_encode_decode_roundtrip(trit: int)
-    requires trit >= -1, trit <= 1,
-    ensures ({
-        let encoded: u8 = (trit + 1) as u8;
-        let decoded: int = encoded as int - 1;
-        &&& encoded <= 2
-        &&& decoded == trit
-    }),
-{
-}
-
-proof fn tq2_matmul_index_safety(
-    m: nat,
-    n: nat,
-    k: nat,
-    i: nat,
-    j: nat,
-    blk: nat,
-)
-    requires
-        m >= 1, n >= 1,
-        k % TQ2_BLOCK_SIZE == 0,
-        k >= TQ2_BLOCK_SIZE,
-        i < m, j < n,
-        blk < k / TQ2_BLOCK_SIZE,
-    ensures ({
-        let blocks_per_row = k / TQ2_BLOCK_SIZE;
-        let a_offset = i * k + blk * TQ2_BLOCK_SIZE;
-        let block_offset = (j * blocks_per_row + blk) * TQ2_BLOCK_BYTES;
-        let out_idx = i * n + j;
-        &&& a_offset + TQ2_BLOCK_SIZE <= m * k
-        &&& block_offset + TQ2_BLOCK_BYTES <= n * blocks_per_row * TQ2_BLOCK_BYTES
-        &&& out_idx < m * n
-    }),
-{
-    let blocks_per_row = k / TQ2_BLOCK_SIZE;
-
-    assert((blk + 1) * TQ2_BLOCK_SIZE <= k)
-        by (nonlinear_arith)
-        requires blk < blocks_per_row, blocks_per_row == k / TQ2_BLOCK_SIZE,
-                 k % TQ2_BLOCK_SIZE == 0;
-    assert((i + 1) * k <= m * k) by (nonlinear_arith) requires i < m;
-    assert(i * k + k == (i + 1) * k) by (nonlinear_arith);
-
-    assert(j * blocks_per_row + blk + 1 <= n * blocks_per_row)
-        by (nonlinear_arith)
-        requires j < n, blk < blocks_per_row;
-    assert((j * blocks_per_row + blk + 1) * TQ2_BLOCK_BYTES
-        <= n * blocks_per_row * TQ2_BLOCK_BYTES)
-        by (nonlinear_arith)
-        requires j * blocks_per_row + blk + 1 <= n * blocks_per_row;
-    assert((j * blocks_per_row + blk) * TQ2_BLOCK_BYTES + TQ2_BLOCK_BYTES
-        == (j * blocks_per_row + blk + 1) * TQ2_BLOCK_BYTES)
-        by (nonlinear_arith);
-
-    assert(i * n + j < m * n)
-        by (nonlinear_arith) requires i < m, j < n, n >= 1;
 }
 
 fn main() {}

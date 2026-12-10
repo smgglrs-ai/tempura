@@ -92,6 +92,10 @@ proof fn q6k_tensor_bytes(num_elements: nat)
 
 // ============================================================================
 // Proof: TQ2 tensor byte count = num_blocks * TQ2_BLOCK_BYTES
+// (models the GGUF loader's tensor_data_size entry for GgmlType::TQ2_0 =
+// ggml TQ2_0, QK_K=256 / 66 B blocks -- byte-count arithmetic only; the
+// element MAPPING facts are proved in ggml_quants.rs against the
+// C-vector-gated kernels)
 // ============================================================================
 
 proof fn tq2_tensor_bytes(num_elements: nat)
@@ -108,6 +112,30 @@ proof fn tq2_tensor_bytes(num_elements: nat)
     assert(num_elements / 256 >= 1)
         by (nonlinear_arith) requires num_elements >= 256;
     assert((num_elements / 256) * 66 >= 66)
+        by (nonlinear_arith) requires num_elements / 256 >= 1;
+}
+
+// ============================================================================
+// Proof: TQ1_0 tensor byte count = num_blocks * 54 (added 2026-12-10 with
+// the loader fix: the pre-alignment entry modeled the bitnet.cpp I2_S
+// layout -- ne/4 + 4 bytes -- and under-read every real ggml TQ1_0 row;
+// ggml block_tq1_0 = f16 d + qs[48] + qh[4] = 54 B per QK_K=256 block)
+// ============================================================================
+
+proof fn tq1_0_tensor_bytes(num_elements: nat)
+    requires
+        num_elements >= 256,
+        num_elements % 256 == 0,
+    ensures ({
+        let num_blocks = num_elements / 256;
+        let total_bytes = num_blocks * 54;
+        &&& num_blocks >= 1
+        &&& total_bytes >= 54
+    }),
+{
+    assert(num_elements / 256 >= 1)
+        by (nonlinear_arith) requires num_elements >= 256;
+    assert((num_elements / 256) * 54 >= 54)
         by (nonlinear_arith) requires num_elements / 256 >= 1;
 }
 

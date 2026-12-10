@@ -1001,8 +1001,9 @@ pub fn dequantize_row(
             let blocks = cast_blocks_aligned::<BlockIQ1M>(data, num_elements, 256);
             dequantize_row_iq1_m(blocks, output);
         }
-        // intermediate / non-quantized types
-        Q8_1 | Q8K | I8 | I16 | I32 | I64 | F64 => {
+        // intermediate / non-quantized types + the tempura-internal bitnet
+        // I2_S transport tag (never carries ggml block semantics)
+        Q8_1 | Q8K | I8 | I16 | I32 | I64 | F64 | I2S => {
             unimplemented!("dequantize not applicable for {}", ggml_type.name())
         }
     }

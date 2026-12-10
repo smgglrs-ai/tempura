@@ -379,7 +379,6 @@ MODULES=(
     end_to_end
     i2s_bitnet
     i2s_vec_dot
-    tq2_block
     bitnet_forward
     layer_graph
     gpu_elementwise

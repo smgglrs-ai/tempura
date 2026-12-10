@@ -77,7 +77,6 @@ pub mod i2s_vec_dot;
 pub mod i2s_multi_row;
 pub mod f16_kv_cache;
 pub mod kv_rollback;
-pub mod tq2_block;
 pub mod layer_graph;
 pub mod mma_fragments;
 pub mod config_validation;

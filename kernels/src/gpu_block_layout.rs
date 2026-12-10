@@ -11,8 +11,7 @@
 
 use crate::ggml::helpers::f16_to_f32;
 use crate::{
-    Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, TQ2_BLOCK_BYTES,
-    TQ2_BLOCK_SIZE,
+    Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE,
 };
 
 pub const Q6K_QK: usize = 256;
@@ -98,23 +97,6 @@ pub(crate) fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
             out[y_off + l + 32] = d * sc1 * q2 as f32;
             out[y_off + l + 64] = d * sc2 * q3 as f32;
             out[y_off + l + 96] = d * sc3 * q4 as f32;
-        }
-    }
-}
-
-// -- Dequantize a single TQ2 block to 256 f32 values -------------------------
-// TODO: GPU dequant -- currently runs on CPU before GEMM
-pub(crate) fn dequant_tq2_block(block: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(block.len(), TQ2_BLOCK_BYTES);
-    debug_assert_eq!(out.len(), TQ2_BLOCK_SIZE);
-    let d = f16_to_f32(u16::from_le_bytes([block[64], block[65]]));
-    let qs = &block[0..64];
-    let mut idx = 0;
-    for &byte in qs {
-        for shift in (0..8).step_by(2) {
-            let trit = ((byte >> shift) & 0x03) as i32 - 1;
-            out[idx] = d * trit as f32;
-            idx += 1;
         }
     }
 }
@@ -226,20 +208,6 @@ mod kani_proofs {
         assert!(q_signed >= -32 && q_signed <= 31);
     }
 
-    // -- TQ2 ternary bit extraction --------------------------------------------
-
-    /// TQ2 2-bit trit extraction: value in 0..=3, centered (trit-1) in {-1,0,1,2}.
-    #[kani::proof]
-    fn tq2_block_upload_no_oob() {
-        let byte: u8 = kani::any();
-        let shift: u32 = kani::any();
-        kani::assume(shift < 4);
-        let trit = ((byte >> (shift * 2)) & 0x03) as i32;
-        assert!(trit >= 0 && trit <= 3);
-        let centered = trit - 1;
-        assert!(centered >= -1 && centered <= 2);
-    }
-
     // -- Full-block dequant no-panic harnesses ---------------------------------
     //
     // The scale bytes are constrained to finite f16: for arbitrary bytes the
@@ -270,12 +238,4 @@ mod kani_proofs {
         dequant_q6k_block(&block, &mut out);
     }
 
-    #[kani::proof]
-    #[kani::unwind(65)]
-    fn dequant_tq2_block_no_panic() {
-        let block: [u8; 66] = kani::any();
-        assume_f16_finite(block[64], block[65]); // d
-        let mut out = [0.0f32; 256];
-        dequant_tq2_block(&block, &mut out);
-    }
 }

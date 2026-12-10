@@ -13,7 +13,6 @@ pub use tempura_kernel_api::{
     RMSNorm, Result, RoPE, Sampler, SamplingParams, VerificationTier, VerifiedEquivalent,
     I2S_BLOCK_BYTES, I2S_BLOCK_SIZE, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q4K_GROUP_SIZE,
     Q5K_BLOCK_BYTES, Q5K_BLOCK_SIZE, Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, Q6K_GROUPS, Q6K_GROUP_SIZE,
-    TQ2_BLOCK_BYTES, TQ2_BLOCK_SIZE,
 };
 
 pub use ggml::kernel_table;

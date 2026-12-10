@@ -818,7 +818,19 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       nibble layout (were sequential 2j/2j+1 -- silent per-block
       weight permutation on every legacy-quant tensor; found via
       gemma-3-1b's Q5_0 mix, pinned bit-exact to the kernels
-      reference by test)
+      reference by test);
+      2026-12-10 (engine TQ alignment): TQ1_0 (id 34) / TQ2_0 (id 35)
+      are FIRST-CLASS ggml types end to end -- typed mmap + f32 routes
+      decode through the C-vector-gated ggml registry (mul_mat_q) +
+      the corrected kernels dequant; the old-geometry quantized.rs
+      island + kernel-api's MatMulQ::forward_b_transposed_tq2 are
+      DELETED (one decode implementation); bitnet.cpp I2S/TL1 bytes
+      ride the typed map under a NEW tempura-internal
+      kernels GgmlType::I2S transport tag (previously aliased ONTO
+      TQ1_0 -- one tag, two layouts); id-34 bytes are base-3 and the
+      byte-count fix (54 B/block) landed in tensor_data_size;
+      engine gate: gguf_loader::tq_gate_tests (crafted-GGUF both
+      routes + encoder pin bit-exact vs the tests-ggml C vectors)
 - [x] Safetensors (F32/BF16→MXFP4 tiling), HF config.json auto-detection
 - [x] Tokenizer: HF tokenizer.json, GGUF-metadata extraction, chat templates
       (Jinja2/HF), special-token registration

@@ -2,7 +2,7 @@ use rand::{Rng, SeedableRng};
 use serde::Serialize;
 use tempura_kernel_api::{
     Attention, MatMul, MatMulQ, RMSNorm, RoPE, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE,
-    Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, TQ2_BLOCK_BYTES, TQ2_BLOCK_SIZE, I2S_BLOCK_SIZE,
+    Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, I2S_BLOCK_SIZE,
 };
 
 pub mod bitnet;
@@ -192,32 +192,6 @@ impl DualPipelineRunner {
         let mut results = Vec::new();
         for cfg in configs {
             let result = compare_rope_single(impl_a, impl_b, cfg, self.epsilon);
-            results.push(result);
-        }
-        let pass = results.iter().all(|r| r.pass);
-        VerificationReport {
-            kernel_name: name.into(),
-            results,
-            pass,
-            tier: if pass {
-                VerificationTier::Tested
-            } else {
-                VerificationTier::Compiled
-            },
-        }
-    }
-
-    pub fn compare_tq2(
-        &self,
-        name: &str,
-        ref_impl: &dyn MatMulQ,
-        opt_impl: &dyn MatMulQ,
-        configs: &[TQ2Config],
-        rel_tol: f32,
-    ) -> VerificationReport {
-        let mut results = Vec::new();
-        for cfg in configs {
-            let result = compare_tq2_single(ref_impl, opt_impl, cfg, rel_tol);
             results.push(result);
         }
         let pass = results.iter().all(|r| r.pass);
@@ -822,13 +796,6 @@ pub struct Q6kConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct TQ2Config {
-    pub m: usize,
-    pub n: usize,
-    pub k: usize,
-}
-
-#[derive(Debug, Clone)]
 pub struct I2SConfig {
     pub m: usize,
     pub n: usize,
@@ -874,28 +841,6 @@ fn make_q6k_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
     weights
 }
 
-fn make_tq2_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
-    let blocks_per_row = k / TQ2_BLOCK_SIZE;
-    let mut out = vec![0u8; n * blocks_per_row * TQ2_BLOCK_BYTES];
-    for row in 0..n {
-        for blk in 0..blocks_per_row {
-            let s = seed.wrapping_add(row as u8).wrapping_add(blk as u8);
-            let base = (row * blocks_per_row + blk) * TQ2_BLOCK_BYTES;
-            for i in 0..64 {
-                let mut packed = 0u8;
-                for shift in (0u8..8).step_by(2) {
-                    let raw = s.wrapping_add(i as u8).wrapping_add(shift) % 3;
-                    packed |= raw << shift;
-                }
-                out[base + i] = packed;
-            }
-            let d_bits = half::f16::from_f32(0.01 + 0.001 * s as f32).to_bits();
-            out[base + 64] = d_bits as u8;
-            out[base + 65] = (d_bits >> 8) as u8;
-        }
-    }
-    out
-}
 
 fn make_i2s_weights(n: usize, k: usize, seed: u8) -> Vec<u8> {
     // Layout: n*(k/4) bytes of packed 2-bit weights, then 4 bytes of f32 w_scale.
@@ -1627,77 +1572,6 @@ fn compare_q6k_single(
     }
 }
 
-fn compare_tq2_single(
-    ref_impl: &dyn MatMulQ,
-    opt_impl: &dyn MatMulQ,
-    cfg: &TQ2Config,
-    rel_tol: f32,
-) -> KernelTestResult {
-    let test_name = format!("tq2 m={} n={} k={}", cfg.m, cfg.n, cfg.k);
-
-    if cfg.k % TQ2_BLOCK_SIZE != 0 {
-        return KernelTestResult {
-            test_name,
-            pass: false,
-            max_abs_diff: f32::NAN,
-            l2_distance: f32::NAN,
-            detail: format!("k={} not divisible by TQ2_BLOCK_SIZE={}", cfg.k, TQ2_BLOCK_SIZE),
-        };
-    }
-
-    let weights = make_tq2_weights(cfg.n, cfg.k, 42);
-    let activations: Vec<f32> = {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(17);
-        (0..cfg.m * cfg.k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect()
-    };
-
-    let mut out_ref = vec![0.0f32; cfg.m * cfg.n];
-    let mut out_opt = vec![0.0f32; cfg.m * cfg.n];
-
-    let res_ref = ref_impl.forward_b_transposed_tq2(
-        &activations, &weights, &mut out_ref, cfg.m, cfg.n, cfg.k,
-    );
-    let res_opt = opt_impl.forward_b_transposed_tq2(
-        &activations, &weights, &mut out_opt, cfg.m, cfg.n, cfg.k,
-    );
-
-    match (res_ref, res_opt) {
-        (Ok(()), Ok(())) => {
-            let mad = max_abs_diff(&out_ref, &out_opt);
-            let l2 = l2_distance(&out_ref, &out_opt);
-            let max_ref = out_ref.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
-            let rel_err = if max_ref > 1e-6 { mad / max_ref } else { mad };
-            let pass = rel_err <= rel_tol;
-            KernelTestResult {
-                test_name,
-                pass,
-                max_abs_diff: mad,
-                l2_distance: l2,
-                detail: if pass {
-                    format!("rel_err={rel_err:.4} within tol={rel_tol:.3}")
-                } else {
-                    format!(
-                        "rel_err={rel_err:.4} exceeds tol={rel_tol:.3} (mad={mad:.6}, max_ref={max_ref:.6})"
-                    )
-                },
-            }
-        }
-        (Err(e), _) => KernelTestResult {
-            test_name,
-            pass: false,
-            max_abs_diff: f32::NAN,
-            l2_distance: f32::NAN,
-            detail: format!("ref_impl error: {e}"),
-        },
-        (_, Err(e)) => KernelTestResult {
-            test_name,
-            pass: false,
-            max_abs_diff: f32::NAN,
-            l2_distance: f32::NAN,
-            detail: format!("opt_impl error: {e}"),
-        },
-    }
-}
 
 fn compare_i2s_single(
     ref_impl: &dyn MatMulQ,
@@ -2134,16 +2008,6 @@ mod tests {
         let configs = test_generators::q4k_configs();
         let report = runner.compare_q4k("Q4K ref vs opt", &ref_k, &opt_k, &configs, 0.02);
         assert!(report.pass, "q4k ref vs opt: {:?}", report.results);
-    }
-
-    #[test]
-    fn tq2_cpu_ref_vs_opt() {
-        let runner = DualPipelineRunner::new(1e-6);
-        let ref_k = CpuMatMulQ4K;
-        let opt_k = CpuMatMulQ4KOpt;
-        let configs = test_generators::tq2_configs();
-        let report = runner.compare_tq2("TQ2 ref vs opt", &ref_k, &opt_k, &configs, 0.01);
-        assert!(report.pass, "tq2 ref vs opt: {:?}", report.results);
     }
 
     #[test]
@@ -3611,19 +3475,6 @@ mod gpu_tests {
             eprintln!("  {}: {}", r.test_name, r.detail);
         }
         assert!(report.pass, "q6k cpu vs gpu failed");
-    }
-
-    #[test]
-    fn tq2_cpu_vs_gpu() {
-        let gpu = CutileQuantizedGemm::new().unwrap();
-        let cpu = CpuMatMulQ4K;
-        let runner = DualPipelineRunner::new(1e-6);
-        let configs = test_generators::tq2_configs();
-        let report = runner.compare_tq2("CpuMatMulQ4K vs CutileQuantizedGemm (TQ2)", &cpu, &gpu, &configs, 0.01);
-        for r in &report.results {
-            eprintln!("  {}: {}", r.test_name, r.detail);
-        }
-        assert!(report.pass, "tq2 cpu vs gpu failed");
     }
 
     #[test]

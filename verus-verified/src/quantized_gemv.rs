@@ -1,7 +1,7 @@
 //! Verus-verified Q2_0 GPU GEMV dequantization proofs -- unbounded
 //!
 //! Proves integer arithmetic, bit-manipulation, and block-layout properties
-//! of the Q2_0 packed GPU format and the related Q4K/Q6K/TQ2 CPU dequant
+//! of the Q2_0 packed GPU format and the related Q4K/Q6K CPU dequant
 //! functions in cutile_quantized_gemm.rs.
 //!
 //! Excluded from Verus (require f32/f64 or runtime alloc reasoning):
@@ -27,8 +27,6 @@ pub spec const Q4K_BLOCK_SIZE: nat = 256;
 pub spec const Q6K_BLOCK_BYTES: nat = 210;
 pub spec const Q6K_BLOCK_SIZE: nat = 256;
 
-pub spec const TQ2_BLOCK_BYTES: nat = 66;
-pub spec const TQ2_BLOCK_SIZE: nat = 256;
 
 // ============================================================================
 // Q2_0 -- block layout and bit-field proofs
@@ -257,50 +255,6 @@ proof fn q6k_signed_value_in_range(q6: u32)
         &&& q_signed <= 31int
     }),
 {
-}
-
-// ============================================================================
-// TQ2 -- ternary bit extraction
-// ============================================================================
-
-/// TQ2 block field layout: qs at bytes 0-63, scale at bytes 64-65.
-proof fn tq2_block_layout_in_bounds()
-    ensures
-        64 <= TQ2_BLOCK_BYTES,
-        66 <= TQ2_BLOCK_BYTES,
-        TQ2_BLOCK_BYTES == 66,
-{
-}
-
-/// TQ2 2-bit trit extraction: (byte >> shift*2) & 3 ??? {0,1,2,3}.
-proof fn tq2_trit_extraction_range(byte: u8, shift: u32)
-    requires shift < 4,
-    ensures ({
-        let trit: u32 = ((byte >> (shift * 2u32)) & 0x03u8) as u32;
-        trit <= 3
-    }),
-{
-    assert(((byte >> (shift * 2u32)) & 0x03u8) <= 3) by (bit_vector)
-        requires shift < 4u32;
-}
-
-/// TQ2 centering: (trit as int) - 1 ??? {-1, 0, 1, 2} for trit in 0..=3.
-proof fn tq2_centering_in_range(trit: u32)
-    requires trit <= 3,
-    ensures ({
-        let centered: int = trit as int - 1int;
-        &&& centered >= -1int
-        &&& centered <= 2int
-    }),
-{
-}
-
-/// TQ2 byte index: for element idx < 256, the byte index `idx / 4` < 64.
-proof fn tq2_byte_index_in_bounds(idx: nat)
-    requires idx < TQ2_BLOCK_SIZE,
-    ensures idx / 4 < 64,
-{
-    assert(idx / 4 < 64) by (nonlinear_arith) requires idx < 256;
 }
 
 fn main() {}

@@ -694,18 +694,6 @@ impl MatMulQ for Fp8SimMatMulQ {
         sim_gemm(a, b_quantized, output, m, n, k, true, fp8_sim_mode())
     }
 
-    fn forward_b_transposed_tq2(
-        &self,
-        a: &[f32],
-        b_quantized: &[u8],
-        output: &mut [f32],
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<()> {
-        CpuMatMulQ4KOpt.forward_b_transposed_tq2(a, b_quantized, output, m, n, k)
-    }
-
     fn forward_b_transposed_i2s(
         &self,
         a: &[f32],
@@ -807,25 +795,6 @@ impl MatMulQ for MatMulQDispatch {
             }
             MatMulQDispatch::Sim(kk) => {
                 kk.forward_b_transposed_q6k(a, b_quantized, output, m, n, k)
-            }
-        }
-    }
-
-    fn forward_b_transposed_tq2(
-        &self,
-        a: &[f32],
-        b_quantized: &[u8],
-        output: &mut [f32],
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<()> {
-        match self {
-            MatMulQDispatch::Real(kk) => {
-                kk.forward_b_transposed_tq2(a, b_quantized, output, m, n, k)
-            }
-            MatMulQDispatch::Sim(kk) => {
-                kk.forward_b_transposed_tq2(a, b_quantized, output, m, n, k)
             }
         }
     }
