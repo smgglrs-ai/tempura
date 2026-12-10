@@ -1,0 +1,855 @@
+{
+  "schema": 1,
+  "git_sha": null,
+  "model_path": "/home/fdupont/.cache/tempura/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+  "model_sha256": "7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c",
+  "bench": "decode-ops",
+  "device": "cuda",
+  "prefill_len": null,
+  "prefill_warmup": null,
+  "prefill_iters": null,
+  "warmup_decode": null,
+  "bench_decode": null,
+  "batch_sizes": null,
+  "only_m": null,
+  "probe_fp": null,
+  "prefill_fp": null,
+  "prefill_det_ok": null,
+  "batch_rows": [],
+  "ab_scenarios": [],
+  "decode_ops": [
+    {
+      "name": "micro sm120_kpar8",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "micro sm120_kpar8_db",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "rope table path (pos=85, 32 heads) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8771734294501
+    },
+    {
+      "name": "rope standard path (pos=85, 32 heads) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8771734294501
+    },
+    {
+      "name": "rope prefill scratch (seq=128, grow) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1110494342506799
+    },
+    {
+      "name": "rope prefill scratch (seq=128, cache hit) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1110494342506799
+    },
+    {
+      "name": "rope prefill scratch (seq=128, cache miss) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1109608231089700
+    },
+    {
+      "name": "rope prefill scratch (seq=64, shrink) n=262144",
+      "ok": true,
+      "bad": 0,
+      "n": 262144,
+      "bits_sum": 554227358777788
+    },
+    {
+      "name": "rope graph path (gather+from_table) n=1024",
+      "ok": true,
+      "bad": 0,
+      "n": 1024,
+      "bits_sum": 2220023617438
+    },
+    {
+      "name": "batched rope q z reclaim",
+      "ok": true
+    },
+    {
+      "name": "batched rope q repeat",
+      "ok": true
+    },
+    {
+      "name": "batched rope q (m=4)",
+      "ok": true,
+      "bad": 0,
+      "n": 16384,
+      "bits_sum": 34466205047477
+    },
+    {
+      "name": "batched rope k z reclaim",
+      "ok": true
+    },
+    {
+      "name": "batched rope k repeat",
+      "ok": true
+    },
+    {
+      "name": "batched rope k (m=4)",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8601983771518
+    },
+    {
+      "name": "kv scatter write (row 7 of 16) n=16384",
+      "ok": true,
+      "bad": 0,
+      "n": 16384,
+      "bits_sum": 2095807772576
+    },
+    {
+      "name": "kv scatter write f16 twin",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "kv scatter write e4m3 twin",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "kv scatter write rows f32 (m=4)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "kv scatter write rows f16 (m=4)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "kv scatter write rows e4m3 (m=4)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "prefill attn dev (seq=13 kv=13 call0) n=53248",
+      "ok": true,
+      "bad": 0,
+      "n": 53248,
+      "bits_sum": 108456899743242
+    },
+    {
+      "name": "prefill attn dev (seq=13 kv=13 call1) n=53248",
+      "ok": true,
+      "bad": 0,
+      "n": 53248,
+      "bits_sum": 108456899743242
+    },
+    {
+      "name": "prefill attn dev (seq=64 kv=149 call0) n=262144",
+      "ok": true,
+      "bad": 0,
+      "n": 262144,
+      "bits_sum": 549434298172356
+    },
+    {
+      "name": "prefill attn dev (seq=64 kv=149 call1) n=262144",
+      "ok": true,
+      "bad": 0,
+      "n": 262144,
+      "bits_sum": 549434298172356
+    },
+    {
+      "name": "prefill attn dev (seq=128 kv=128 call0) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1080251192322104
+    },
+    {
+      "name": "prefill attn dev (seq=128 kv=128 call1) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1080251192322104
+    },
+    {
+      "name": "prefill attn dev (seq=33 kv=65 call0) n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 284260841094294
+    },
+    {
+      "name": "prefill attn dev (seq=33 kv=65 call1) n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 284260841094294
+    },
+    {
+      "name": "paged attn ident (seq=13 kv=13) n=53248",
+      "ok": true,
+      "bad": 0,
+      "n": 53248,
+      "bits_sum": 111221741202380
+    },
+    {
+      "name": "paged attn determinism (ident seq=13 kv=13)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn TC ident (seq=13 kv=13)",
+      "ok": true,
+      "bad": 0,
+      "n": 53248,
+      "bits_sum": 111217404529961
+    },
+    {
+      "name": "paged attn TC determinism (ident seq=13 kv=13)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn shuf (seq=13 kv=13) n=53248",
+      "ok": true,
+      "bad": 0,
+      "n": 53248,
+      "bits_sum": 111221741202380
+    },
+    {
+      "name": "paged attn determinism (shuf seq=13 kv=13)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn TC shuf (seq=13 kv=13)",
+      "ok": true,
+      "bad": 0,
+      "n": 53248,
+      "bits_sum": 111217404529961
+    },
+    {
+      "name": "paged attn TC determinism (shuf seq=13 kv=13)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn ident (seq=64 kv=149) n=262144",
+      "ok": true,
+      "bad": 0,
+      "n": 262144,
+      "bits_sum": 542663044719009
+    },
+    {
+      "name": "paged attn determinism (ident seq=64 kv=149)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn TC ident (seq=64 kv=149)",
+      "ok": true,
+      "bad": 0,
+      "n": 262144,
+      "bits_sum": 542661307959759
+    },
+    {
+      "name": "paged attn TC determinism (ident seq=64 kv=149)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn shuf (seq=64 kv=149) n=262144",
+      "ok": true,
+      "bad": 0,
+      "n": 262144,
+      "bits_sum": 542663044719009
+    },
+    {
+      "name": "paged attn determinism (shuf seq=64 kv=149)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn TC shuf (seq=64 kv=149)",
+      "ok": true,
+      "bad": 0,
+      "n": 262144,
+      "bits_sum": 542661307959759
+    },
+    {
+      "name": "paged attn TC determinism (shuf seq=64 kv=149)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn ident (seq=128 kv=128) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1102755200601726
+    },
+    {
+      "name": "paged attn determinism (ident seq=128 kv=128)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn TC ident (seq=128 kv=128)",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1102737766764533
+    },
+    {
+      "name": "paged attn TC determinism (ident seq=128 kv=128)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn shuf (seq=128 kv=128) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1102755200601726
+    },
+    {
+      "name": "paged attn determinism (shuf seq=128 kv=128)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn TC shuf (seq=128 kv=128)",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1102737766764533
+    },
+    {
+      "name": "paged attn TC determinism (shuf seq=128 kv=128)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn ident (seq=33 kv=65) n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 282562011804511
+    },
+    {
+      "name": "paged attn determinism (ident seq=33 kv=65)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn TC ident (seq=33 kv=65)",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 282568479365159
+    },
+    {
+      "name": "paged attn TC determinism (ident seq=33 kv=65)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn shuf (seq=33 kv=65) n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 282562011804511
+    },
+    {
+      "name": "paged attn determinism (shuf seq=33 kv=65)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged attn TC shuf (seq=33 kv=65)",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 282568479365159
+    },
+    {
+      "name": "paged attn TC determinism (shuf seq=33 kv=65)",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "flash BR=8   BC=32  n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845444295
+    },
+    {
+      "name": "flash BR=16  BC=32  n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845436258
+    },
+    {
+      "name": "flash BR=16  BC=64  n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845275598
+    },
+    {
+      "name": "flash BR=32  BC=32  n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845436258
+    },
+    {
+      "name": "flash BR=32  BC=64  n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845256481
+    },
+    {
+      "name": "flash BR=64  BC=32  n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845432646
+    },
+    {
+      "name": "flash BR=64  BC=64  n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845256481
+    },
+    {
+      "name": "flash BR=32  BC=128 n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845237076
+    },
+    {
+      "name": "flash BR=64  BC=128 n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1086776845242325
+    },
+    {
+      "name": "flash BR=8   BC=32  n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336892152454
+    },
+    {
+      "name": "flash BR=16  BC=32  n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336892136950
+    },
+    {
+      "name": "flash BR=16  BC=64  n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336892215653
+    },
+    {
+      "name": "flash BR=32  BC=32  n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336892136950
+    },
+    {
+      "name": "flash BR=32  BC=64  n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336892450852
+    },
+    {
+      "name": "flash BR=64  BC=32  n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336892135743
+    },
+    {
+      "name": "flash BR=64  BC=64  n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336892450852
+    },
+    {
+      "name": "flash BR=32  BC=128 n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336861233499
+    },
+    {
+      "name": "flash BR=64  BC=128 n=2097152",
+      "ok": true,
+      "bad": 0,
+      "n": 2097152,
+      "bits_sum": 4308336861226907
+    },
+    {
+      "name": "q6k kpar GEMV (real down_proj) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8792785658831
+    },
+    {
+      "name": "q6k baseline GEMV (real down_proj) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8792785641221
+    },
+    {
+      "name": "q4k sm120 kpar GEMV (real q_proj)",
+      "ok": true,
+      "n": 4096,
+      "bits_sum": 8604615846488
+    },
+    {
+      "name": "q4k best-kpar GEMV (real q_proj)",
+      "ok": true,
+      "n": 4096,
+      "bits_sum": 8604615846488
+    },
+    {
+      "name": "q4k q8_raw GEMV (real q_proj)",
+      "ok": true,
+      "n": 4096,
+      "bits_sum": 8604615775943
+    },
+    {
+      "name": "silu_mul scratch (decode FFN) n=14336",
+      "ok": true,
+      "bad": 0,
+      "n": 14336,
+      "bits_sum": 29920188305284
+    },
+    {
+      "name": "q4k sm120 fused silu (real gate/up)",
+      "ok": true,
+      "n": 14336,
+      "bits_sum": 29938292367727
+    },
+    {
+      "name": "oxide decode attention (splitk) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8442158504227
+    },
+    {
+      "name": "oxide decode attention (kpar) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8442158481716
+    },
+    {
+      "name": "oxide decode attn splitk kv=4097 n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8436485319074
+    },
+    {
+      "name": "oxide decode attn kpar kv=4097 n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8436485131236
+    },
+    {
+      "name": "oxide decode attn splitk kv=8192 n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8425700593998
+    },
+    {
+      "name": "oxide decode attn kpar kv=8192 n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8425700563244
+    },
+    {
+      "name": "oxide attn splitk (dirty 4096-row cache) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8442158504227
+    },
+    {
+      "name": "oxide attn kpar (dirty 4096-row cache) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8442158481716
+    },
+    {
+      "name": "rmsnorm fused scratch (real ln weight) n=4096",
+      "ok": true,
+      "bad": 0,
+      "n": 4096,
+      "bits_sum": 8569126115442
+    },
+    {
+      "name": "rmsnorm prefill scratch (seq=128) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1090650762885576
+    },
+    {
+      "name": "rmsnorm prefill scratch (seq=128) n=524288",
+      "ok": true,
+      "bad": 0,
+      "n": 524288,
+      "bits_sum": 1090650762885576
+    },
+    {
+      "name": "rmsnorm prefill scratch (seq=64) n=262144",
+      "ok": true,
+      "bad": 0,
+      "n": 262144,
+      "bits_sum": 545449727789090
+    },
+    {
+      "name": "rmsnorm prefill scratch (seq=33) n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 281569731237989
+    },
+    {
+      "name": "lm_head gemv BK=64",
+      "ok": true,
+      "n": 128256,
+      "bits_sum": 237918366262517
+    },
+    {
+      "name": "lm_head gemv BK=128",
+      "ok": true,
+      "n": 128256,
+      "bits_sum": 237918365895264
+    },
+    {
+      "name": "lm_head gemv BK=256",
+      "ok": true,
+      "n": 128256,
+      "bits_sum": 237918365867907
+    },
+    {
+      "name": "lm_head gemv BK=512",
+      "ok": true,
+      "n": 128256,
+      "bits_sum": 237918365860114
+    },
+    {
+      "name": "lm_head gemv BK=1024",
+      "ok": true,
+      "n": 128256,
+      "bits_sum": 237918365833014
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=128 m_pad=128 a_real=true b_real=true",
+      "ok": true,
+      "n": 65536,
+      "bits_sum": 141061049227264
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=128 m_pad=128 a_real=true b_real=false",
+      "ok": true,
+      "n": 65536,
+      "bits_sum": 142709863684096
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=128 m_pad=128 a_real=false b_real=true",
+      "ok": true,
+      "n": 65536,
+      "bits_sum": 140882118230016
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=86 m_pad=96 a_real=true b_real=true",
+      "ok": true,
+      "n": 49152,
+      "bits_sum": 94809334650880
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=86 m_pad=96 a_real=true b_real=false",
+      "ok": true,
+      "n": 49152,
+      "bits_sum": 95917083891712
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=86 m_pad=96 a_real=false b_real=true",
+      "ok": true,
+      "n": 49152,
+      "bits_sum": 94622494048256
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=117 m_pad=128 a_real=true b_real=true",
+      "ok": true,
+      "n": 65536,
+      "bits_sum": 128999918491648
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=117 m_pad=128 a_real=true b_real=false",
+      "ok": true,
+      "n": 65536,
+      "bits_sum": 130506999027712
+    },
+    {
+      "name": "mxfp4 quant+gemm composition m=117 m_pad=128 a_real=false b_real=true",
+      "ok": true,
+      "n": 65536,
+      "bits_sum": 128771150888960
+    },
+    {
+      "name": "q6k sm120_kpar8 determinism",
+      "ok": true,
+      "bad": 0
+    },
+    {
+      "name": "paged gather d=128 nkv=8  bs=16 bc=32 n=1048576",
+      "ok": true,
+      "bad": 0,
+      "n": 1048576,
+      "bits_sum": 2168343567712731
+    },
+    {
+      "name": "paged gather d=128 nkv=8  bs=32 bc=32 n=1048576",
+      "ok": true,
+      "bad": 0,
+      "n": 1048576,
+      "bits_sum": 2168381808893769
+    },
+    {
+      "name": "paged gather d=64  nkv=32 bs=16 bc=32 n=1048576",
+      "ok": true,
+      "bad": 0,
+      "n": 1048576,
+      "bits_sum": 2220212120908362
+    },
+    {
+      "name": "paged gather d=128 nkv=8  bs=16 bc=64 n=4194304",
+      "ok": true,
+      "bad": 0,
+      "n": 4194304,
+      "bits_sum": 8880183539797431
+    },
+    {
+      "name": "checksum gather vs dense n=32768",
+      "ok": true,
+      "bad": 0,
+      "n": 32768,
+      "bits_sum": 69766882964058
+    },
+    {
+      "name": "checksum gather+lat4 vs dense n=32768",
+      "ok": true,
+      "bad": 0,
+      "n": 32768,
+      "bits_sum": 69766882964058
+    },
+    {
+      "name": "checksum gather vs dense n=131072",
+      "ok": true,
+      "bad": 0,
+      "n": 131072,
+      "bits_sum": 279494093090804
+    },
+    {
+      "name": "checksum gather+lat4 vs dense n=131072",
+      "ok": true,
+      "bad": 0,
+      "n": 131072,
+      "bits_sum": 279494093090804
+    },
+    {
+      "name": "pool alloc B base=8",
+      "ok": true
+    },
+    {
+      "name": "pool alloc C hole-reuse base=0",
+      "ok": true
+    },
+    {
+      "name": "pool alloc conservation",
+      "ok": true
+    },
+    {
+      "name": "pool run B (base=8, kv=121) n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 285342147022391
+    },
+    {
+      "name": "pool run C (base=0, kv=57) n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 284525403733068
+    },
+    {
+      "name": "tier B before swap n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 279307559783899
+    },
+    {
+      "name": "tier pages freed after swap_out",
+      "ok": true
+    },
+    {
+      "name": "tiering D allocation (disjoint or conserved)",
+      "ok": true
+    },
+    {
+      "name": "tier B after swap-in n=135168",
+      "ok": true,
+      "bad": 0,
+      "n": 135168,
+      "bits_sum": 279307559783899
+    }
+  ],
+  "kv_swap": [],
+  "prefill_tok_s": null,
+  "decode_tok_s": null,
+  "ttft_p50_ms": null,
+  "ttft_p95_ms": null,
+  "itl_p50_ms": null,
+  "itl_p95_ms": null,
+  "bisect_env": {},
+  "timestamp": "2026-12-10T01:02:05Z"
+}

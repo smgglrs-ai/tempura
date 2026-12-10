@@ -35,6 +35,30 @@ fn stall_timeout() -> std::time::Duration {
 /// `timeout` (the stall-watch core, extracted for unit tests).  A
 /// marker that never moved since arrival (never admitted) counts from
 /// the arrival timestamp.
+/// Swap-in admission decision (the 2026-12-10 kv-swap regression's
+/// extracted core, pure for unit tests).  Two ways a swapped sequence
+/// may resume:
+///  - the ANTI-THRASH guard: projected resident demand (residents +
+///    the candidate + growth headroom) fits the pool, or
+///  - the SOLO floor: the pool has no residents -- "let the residents
+///    finish first" is vacuous, and the headroom constant alone can
+///    exceed a small pool (a 700-token pool is 60 pages; the 768-token
+///    headroom is 48 -- the guard as written disabled swap-in
+///    permanently while `free_pages == total`).  The TLA+ SwapIn is
+///    enabled whenever a slot is free; this floor restores that
+///    liveness (SwappedEventuallyResumes).
+#[cfg(feature = "cutile")]
+fn swap_in_admissible(
+    resident_pages: usize,
+    want_pages: usize,
+    headroom_pages: usize,
+    total_pages: usize,
+    largest_free_run: usize,
+) -> bool {
+    (resident_pages + want_pages + headroom_pages <= total_pages)
+        || (resident_pages == 0 && largest_free_run >= want_pages)
+}
+
 fn stalled_ids(
     progress_watch: &HashMap<String, (usize, std::time::Instant)>,
     payloads: &HashMap<String, EngineRequest>,
@@ -284,6 +308,16 @@ pub struct EngineTask {
     prefix_cache: Option<tempura_engine::SharedPrefixCache>,
     /// Cached eligibility verdict for `prefix_cache` (family check).
     prefix_eligible: bool,
+    /// Async post-prefill KV snapshotter (the 2026-12-08e store-tax
+    /// fix): enqueues the raw-dtype D2H on the engine stream and hands
+    /// the wait + materialise + table-insert to a background thread --
+    /// the entry becomes probe-able only when its KV is resident.
+    /// None = CPU build or TEMPURA_NO_ASYNC_PREFIX_STORE=1 (the sync
+    /// store fallback runs).  Declared BEFORE the KV pool fields: the
+    /// Drop join must drain every in-flight copy before the pool runs
+    /// drop.
+    #[cfg(feature = "cutile")]
+    prefix_store: Option<crate::prefix_store::PrefixSnapshotter>,
     /// Process-shared GPU KV page pool (p24-kv-swap).  None = CPU model,
     /// pool creation failed, or TEMPURA_NO_KV_POOL=1 -- the engine runs
     /// the per-session CPU path.
@@ -388,6 +422,11 @@ impl EngineTask {
         #[cfg(not(feature = "cutile"))]
         let eagle_active = false;
         let prefix_eligible = prefix_eligible && !eagle_active;
+        #[cfg(feature = "cutile")]
+        let prefix_store = prefix_cache
+            .as_ref()
+            .filter(|_| std::env::var("TEMPURA_NO_ASYNC_PREFIX_STORE").as_deref() != Ok("1"))
+            .map(|t| crate::prefix_store::PrefixSnapshotter::new(t.clone()));
         Self {
             model,
             #[cfg(feature = "cutile")]
@@ -397,6 +436,8 @@ impl EngineTask {
             payloads: HashMap::new(),
             prefix_cache,
             prefix_eligible,
+            #[cfg(feature = "cutile")]
+            prefix_store,
             #[cfg(feature = "cutile")]
             kv_pool: None,
             #[cfg(feature = "cutile")]
@@ -427,7 +468,19 @@ impl EngineTask {
     /// counters; a future extension can share it with AppState for
     /// /metrics).
     pub fn with_prefix_cache(mut self, cache: tempura_engine::SharedPrefixCache) -> Self {
-        self.prefix_cache = Some(cache);
+        self.prefix_cache = Some(cache.clone());
+        // The snapshotter binds the table at construction -- rebind so
+        // async stores land in the overridden table (the old worker
+        // drains on drop).
+        #[cfg(feature = "cutile")]
+        {
+            self.prefix_store =
+                if std::env::var("TEMPURA_NO_ASYNC_PREFIX_STORE").as_deref() == Ok("1") {
+                    None
+                } else {
+                    Some(crate::prefix_store::PrefixSnapshotter::new(cache))
+                };
+        }
         self
     }
 
@@ -744,17 +797,26 @@ impl EngineTask {
             if self.pool_largest_free_run() < Self::pages_for(want) {
                 break; // pool still tight; higher-priority candidates first
             }
-            // Aggregate oversubscription guard: projected resident
-            // demand must leave growth headroom inside the pool.
-            let resident_pages = {
-                match self.scheduler.lock() {
-                    Ok(sched) => Self::pages_for(sched.resident_kv_tokens()),
-                    Err(_) => break,
-                }
+            // Aggregate oversubscription guard (anti-thrash) with the
+            // solo floor: see swap_in_admissible -- the headroom term
+            // must never permanently disable re-admission (the TLA+
+            // SwapIn liveness contract).
+            let admissible = {
+                let resident_pages = {
+                    match self.scheduler.lock() {
+                        Ok(sched) => Self::pages_for(sched.resident_kv_tokens()),
+                        Err(_) => break,
+                    }
+                };
+                swap_in_admissible(
+                    resident_pages,
+                    Self::pages_for(want),
+                    Self::pages_for(ADMISSION_HEADROOM_TOKENS),
+                    self.pool_total_pages(),
+                    self.pool_largest_free_run(),
+                )
             };
-            if resident_pages + Self::pages_for(want) + Self::pages_for(ADMISSION_HEADROOM_TOKENS)
-                > self.pool_total_pages()
-            {
+            if !admissible {
                 break; // let the current residents finish first
             }
             let Some(kv) = self.kv_caches.get_mut(&id) else {
@@ -855,10 +917,20 @@ impl EngineTask {
     }
 
     /// Offer the completed prompt's KV to the prefix cache.  GPU path:
-    /// sync the pooled run's host mirror and store the per-layer
-    /// slices; CPU path: store straight from the session's cache.
+    /// ASYNC by default -- enqueue the raw-dtype per-layer D2H on the
+    /// engine stream and hand the wait + store to the snapshotter's
+    /// background thread (the entry becomes probe-able only once its
+    /// KV is resident in DRAM; the 2026-12-08e post-prefill D2H was
+    /// tick-blocking, a ~5% TTFT tax on no-reuse shapes).  Fallbacks,
+    /// each keeping the hit rate: no free staging slot / enqueue error
+    /// / TEMPURA_NO_ASYNC_PREFIX_STORE=1 -> the old SYNCHRONOUS store.
+    /// CPU path: store straight from the session's cache.
     fn store_prompt_prefix(&mut self, sessions: &mut HashMap<String, ActiveSession>, id: &str) {
         if !self.prefix_eligible || self.prefix_cache.is_none() {
+            return;
+        }
+        // Attribution bisect: probe intact, store suppressed.
+        if std::env::var("TEMPURA_NO_PREFIX_STORE").as_deref() == Ok("1") {
             return;
         }
         let Some(entry) = sessions.get_mut(id) else {
@@ -870,28 +942,72 @@ impl EngineTask {
         entry.prefix_stored = true;
         let prompt = entry.prefill_tokens.clone();
 
-        #[cfg(feature = "cutile")]
-        if let Some(kv) = self.kv_caches.get_mut(id) {
-            let len = prompt.len();
-            if len == 0 || kv.seq_len() != len {
-                return; // decode already advanced past the prompt
+        // Skip PROVABLY-USELESS stores before copying anything: an
+        // entry that would be refused by the budget, immediately
+        // evicted, or that replaces an identical entry is pure
+        // snapshot churn (~100 MB of host writes per waste on the
+        // no-reuse control shapes -- the wikitext residual tax).
+        {
+            let salt = self.prefix_salt(id);
+            if let Ok(table) = self.prefix_cache.as_ref().unwrap().lock() {
+                if !table.would_accept(prompt.len(), &prompt, salt.as_deref()) {
+                    return;
+                }
             }
-            if let Err(e) = kv.sync_host_from_device(len) {
-                eprintln!("[engine] prefix-cache store skipped for {id}: sync failed: {e}");
+        }
+
+        #[cfg(feature = "cutile")]
+        {
+            let salt = self.prefix_salt(id);
+            if let Some(kv) = self.kv_caches.get_mut(id) {
+                let len = prompt.len();
+                if len == 0 || kv.seq_len() != len {
+                    return; // decode already advanced past the prompt
+                }
+                if let Some(store) = self.prefix_store.as_ref() {
+                    if store.try_enqueue(kv, &prompt, salt.clone()) {
+                        return; // the snapshot thread completes the store
+                    }
+                    // The ceiling / no-free-slot / seq-already-advanced
+                    // cases all land here by design; the sync store
+                    // below re-checks and stores what it can.
+                    eprintln!(
+                        "[engine] prefix-cache store: sync fallback for {id} (prompt_len={len})"
+                    );
+                }
+                // Synchronous fallback: sync the host mirror, then snapshot
+                // in the POOL'S OWN dtype (raw f16/e4m3 bits -- identity
+                // roundtrip through the reseed cast; f32 pools keep f32).
+                if let Err(e) = kv.sync_host_from_device(len) {
+                    eprintln!("[engine] prefix-cache store skipped for {id}: sync failed: {e}");
+                    return;
+                }
+                let n_layers = kv.n_layers();
+                let dtype = kv.kv_dtype();
+                let make = |sl: &[f32]| -> std::sync::Arc<tempura_engine::KvSnapshot> {
+                    std::sync::Arc::new(match dtype {
+                        tempura_engine::cutile_kv_cache::KvDtype::F32 => {
+                            tempura_engine::KvSnapshot::from_f32(sl)
+                        }
+                        tempura_engine::cutile_kv_cache::KvDtype::F16 => {
+                            tempura_engine::KvSnapshot::from_f32_as_f16(sl)
+                        }
+                        tempura_engine::cutile_kv_cache::KvDtype::E4M3 => {
+                            tempura_engine::KvSnapshot::from_f32_as_e4m3(sl)
+                        }
+                    })
+                };
+                let k_data = (0..n_layers)
+                    .map(|l| make(kv.get_kv_host_slices(l, len).0))
+                    .collect();
+                let v_data = (0..n_layers)
+                    .map(|l| make(kv.get_kv_host_slices(l, len).1))
+                    .collect();
+                if let Ok(mut table) = self.prefix_cache.as_ref().unwrap().lock() {
+                    table.store_kv_with_salt(&prompt, salt.as_deref(), k_data, v_data, len);
+                }
                 return;
             }
-            let n_layers = kv.n_layers();
-            let k_data = (0..n_layers)
-                .map(|l| std::sync::Arc::new(kv.get_kv_host_slices(l, len).0.to_vec()))
-                .collect();
-            let v_data = (0..n_layers)
-                .map(|l| std::sync::Arc::new(kv.get_kv_host_slices(l, len).1.to_vec()))
-                .collect();
-            let salt = self.prefix_salt(id);
-            if let Ok(mut table) = self.prefix_cache.as_ref().unwrap().lock() {
-                table.store_kv_with_salt(&prompt, salt.as_deref(), k_data, v_data, len);
-            }
-            return;
         }
 
         let entry = sessions.get_mut(id).expect("prompt session");
@@ -2942,7 +3058,7 @@ mod tests {
         let mut progress = HashMap::new();
         progress.insert("hung".to_string(), (0, mk(60))); // frozen since arrival
         progress.insert("moving".to_string(), (5, mk(60))); // marker CHANGED at mk(60)? no --
-        // "moving" progressed recently: marker 5, last change 1s ago.
+                                                            // "moving" progressed recently: marker 5, last change 1s ago.
         progress.insert("moving".to_string(), (5, mk(1)));
         progress.insert("retired".to_string(), (3, mk(60))); // no payload anymore
 
@@ -2972,7 +3088,10 @@ mod tests {
     fn zero_stall_timeout_disables_detection() {
         let now = std::time::Instant::now();
         let mut progress = HashMap::new();
-        progress.insert("hung".to_string(), (0, now - std::time::Duration::from_secs(9999)));
+        progress.insert(
+            "hung".to_string(),
+            (0, now - std::time::Duration::from_secs(9999)),
+        );
         let (tx, _rx) = mpsc::channel::<EngineEvent>(1);
         let mut payloads = HashMap::new();
         payloads.insert(
@@ -2989,5 +3108,27 @@ mod tests {
             },
         );
         assert!(stalled_ids(&progress, &payloads, now, std::time::Duration::ZERO).is_empty());
+    }
+
+    /// The 2026-12-10 kv-swap regression, pinned: a 700-token pool is
+    /// 60 pages, the 768-token headroom is 48 -- a swapped session
+    /// (want 29 pages) must resume once no residents remain, even
+    /// though want+headroom alone exceed the pool (the pre-fix guard
+    /// starved it forever; serve-B log: pages=0, free_pages=60).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn swap_in_resumes_solo_when_headroom_exceeds_pool() {
+        // Anti-thrash guard: residents + want + headroom fits -> OK.
+        assert!(swap_in_admissible(10, 29, 48, 100, 60));
+        // The regression shape: pool fully free, headroom > headroom
+        // budget -- must still resume (solo floor).
+        assert!(swap_in_admissible(0, 29, 48, 60, 60));
+        // Residents present and the projected demand overflows the
+        // pool -> waits (queueing, not thrashing).
+        assert!(!swap_in_admissible(30, 29, 48, 60, 30));
+        // Solo but the contiguous run is too small -> waits.
+        assert!(!swap_in_admissible(0, 29, 48, 60, 28));
+        // Headroom fits with a resident: resumes even mid-load.
+        assert!(swap_in_admissible(1, 29, 48, 100, 70));
     }
 }

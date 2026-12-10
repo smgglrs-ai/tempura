@@ -1,3 +1,363 @@
+**STATUS 2026-12-10b (branch `swapfix`: THE kv-swap SWAP-IN STARVATION
+FIXED — the benchmig round's standing-engine-regression finding, closed.
+Root cause: the livelock round's aggregate oversubscription guard
+(round 2, f587a87) demanded resident + want + pages_for(768) ≤ pool
+total with NO floor — on any pool smaller than want+headroom that
+condition is UNSATISFIABLE, so a swapped-out session was NEVER
+re-admitted: the 700-token mini pool is 60 pages, the 768-token
+headroom alone is 48, and serve-B sat at pages=0 with free_pages=60 ==
+total FOREVER while the (correct) swapped-first admission gate held
+everything else back — the whole engine starved until the stall
+timeout failed the clients. The full 6-client kv-swap A/B validate is
+GREEN again on f16 AND e4m3, byte-identical 6/6 each.)**
+
+- **(0) ROOT CAUSE (candidate (b) of the hunt, confirmed; (a)/(c)/(d)
+  dismissed with evidence).** The fix restores the TLA+ SwapIn
+  liveness contract verbatim: the model's SwapIn is enabled whenever a
+  slot is free; the implementation's anti-thrash guard is a STRICTER
+  heuristic (its purpose: resume into a pool where residents+
+  candidate+growth fit, else the c=8 shapes swap-out-all/swap-in-all
+  at 0.3 tok/s) — but a heuristic that isunsatisfiable on small pools
+  is not a heuristic, it is a starvation edge the model does not have.
+  (a) the swapped-first gate worked exactly as designed (it is WHY
+  nothing else was admitted — swapped IDs were populated by
+  mark_swapped on every swap-out); (c) the contiguity gate passed
+  (largest free run == the whole 60-page pool ≥ want 29 pages);
+  (d) swap_in exists and is bit-exact — it simply was never invoked
+  (`[swap] in` count 0 in serve-B). The regression window: the guard
+  was born in f587a87 (2026-12-08 round 2) and its gate list did not
+  include the kv-swap batteries; the last recorded mini PASS was
+  2026-11-22.
+- **(1) THE FIX** (server/src/engine_task.rs, one decision function):
+  `swap_in_admissible(resident, want, headroom, total, largest_run)` —
+  the anti-thrash guard OR a SOLO FLOOR: when the pool has NO
+  residents, "let the residents finish first" is vacuous and the
+  resume proceeds whenever the contiguous run fits (the +256-token
+  resume margin unchanged). Progress guarantee: residents finish by
+  supposition, hence any swapped session with want ≤ total is resumed
+  no later than the first residents-empty tick — the WF(SwapIn) shape.
+  The guard decision is extracted PURE + pinned by a unit test on the
+  exact regression shape (pool 60, want 29, headroom 48: solo resident
+  must resume; residents present + overflow must queue; solo but run
+  too small must wait). Admission's own idle-pool floor (the 700-token
+  note in the r587a87 gate) already had this shape — try_swap_ins
+  simply never got its twin. PRE-EXISTING, RECORDED (not fixed here):
+  the HTTP layer's acquire_slot admits eagerly (batch-slot-capped,
+  pool-blind), bypassing the engine's swapped-first gate — new
+  arrivals can still take capacity before a swapped session resumes;
+  with the floor this delays but can no longer STARVE (the swapped
+  session resumes at the next residents-empty tick, and the battery
+  shapes are fine). Full swapped-first enforcement at acquire_slot is
+  a follow-up if a workload ever needs it.
+- **(2) GATES (fishtank, release builds, the swapfix worktree).**
+  - kv-swap-ab-mini ×2: textual A1==A2==B byte-identical AND the
+    benchmig record join PASS (`record join A1-vs-B: PASS`); run B's
+    serve log shows the fix path firing — the same 74-token/
+    32-page victim that starved pre-fix now logs `[swap] in: ...
+    device_cs=...001 EXACT` instead of sitting at pages=0.
+  - **kv-swap-ab-validate (the standing bar, was RED): PASS on f16
+    AND e4m3** — 6/6 clients byte-identical per arm, 3 swaps exercised
+    per run B, zero stalls.
+  - Server suite 84/0 (cutile, release) + 82/0 (default features);
+    engine suite 370/0 (cutile,oxide-gemv, release, --test-threads=1).
+  - TLC BatchScheduler.cfg: clean (211 distinct states, invariants +
+    AllEventuallyResolved + SwappedEventuallyResumes) — the extended
+    model NEEDED NO CHANGE: it already carried the re-admission edge
+    and liveness property the implementation violated.
+  - Stall-timeout behavior PRESERVED: stalled_ids + the failure path
+    untouched; the un-fittable fast-fail untouched.
+- **(3) THE LIVELOCK DOUBLE-CHECK (the required non-regression of
+  c4fa056's own cures) — within-window pair, contended box, honest
+  reading.** The other session's CPU batteries ran throughout
+  (load avg 8-11), degrading BOTH arms far below the 12-09 quiet-box
+  records (fixed: 15/23 successful, 0 errored, ITL p50 4.9 s; vs the
+  12-09 fixed record 39/40, ITL p50 53 ms). The PRE-FIX CONTROL (main
+  8682bb2, same window, same config): 7/22 successful, 8 ERRORED,
+  TTFT p50 190 s — WORSE than the fixed tree. The livelock cures'
+  invariants hold on the fixed tree in both sweeps: NO requeue/
+  deferral storm (server logs 4-5 KB vs the base's 6.7 GB / 22.9M
+  lines), aggregate swap counts single-digit (7/8B-sweep, 0/hybrid),
+  every unresolved request failed CLEANLY via the stall timeout (the
+  designed failure path, 503/SSE error), zero hard errors. My fix
+  provably never fired in the 8B sweep (0 `[swap] in` lines) and the
+  hybrid had 0 swaps at all — the slowdown is box contention, not
+  reopened thrash. Hybrid c=4 (Bonsai-4B): fixed 14/18 vs pre-fix
+  12-09 base 8/14 and fixed 24/24 quiet-box; not re-run pre-fix in
+  window (the 8B pair carries the discrimination).
+- **(4) Logs / artifacts (fishtank)**: /tmp/opencode/swapfix-{mini,
+  mini2,validate-f16,validate-e4m3,engine-suite2,gllm-8b-c8,gllm-hyb-c4,
+  gllm-8b-c8-PREFIX}.log; mini artifacts /tmp/kv-swap-mini.mQCBMf;
+  validate artifacts /tmp/kv-swap-ab.{ncdv7k f16,hPoSyg e4m3}; the
+  guidellm reports under /data/guidellm-datasets/data/<tag>/reports/
+  (wikitext-c8-20261210-{035735 fixed,043406 prefix}.json — the
+  within-window pair).
+
+
+the record migration extended to bench-ab-repro + bench-decode-ops, the
+kv-swap A/B batteries now join via bench-gate-join, baselines seeded for
+the other fingerprint models (gemma-4-E2B / DeepSeek-V2-Lite / Bonsai-2-4B),
+the stub-PTX compile-time guard LANDED + validated — and the first
+post-migration battery run caught a REAL standing engine regression in the
+KV swap-in path, plus a qwen4 forward bug that blocks its
+bench-real-model baseline.)**
+
+- **(1) WHAT LANDED (all ADDITIVE; no existing text output changed).**
+  `bench_record.rs`: three new bench kinds — `ab-repro`
+  (`AbScenario`: per-step u64 logits checksums, identical flag, first
+  divergence; EXACT-OR-FAIL), `decode-ops` (`DecodeOpsArm`: ok, bad/n
+  census, and a bits fingerprint of the compared GPU buffer — a
+  band-passing arm that silently drifted still fails on bits_sum), and
+  `kv-swap-ab` (`KvSwapArm`: per-client output sha256 + bytes, the A/B
+  byte-identity as a record). Fail-closed everywhere: a missing
+  scenario/arm/client is a FAIL, never a skip; `pinned_checks()` counts
+  all five families so a decode-ops/kv-swap baseline is never "vacuous".
+  bench-ab-repro + bench-decode-ops gained `--out` (the standing text
+  output the batteries read is byte-identical without the flag; ab-repro
+  additionally exits nonzero on divergence when recording). Two real
+  record-shape bugs caught during seeding: decode-ops arm names must be
+  UNIQUE for the join's by-name matching (the flash tile sweep and
+  paged-gather checksums repeat labels across shape loops — the recorded
+  name now embeds the compared length; timing-bearing labels strip the
+  "(... us/iter)" suffix) — found by the seed join failing 22 arms on the
+  tile-sweep's seq=512 rows, fixed, reseeded.
+- **(2) MIGRATION MATRIX (the battery state after this round).**
+  - bench-real-model / bench-batch: RECORD-JOINED (benchport round,
+    unchanged).
+  - bench-ab-repro: RECORD-JOINED — `BENCH_GATE_WITH_AB=1
+    scripts/bench-gate.sh <model>` joins the 5 scenario checksum vectors
+    (S0/S0b/S1/S2/S3) against `<stem>.ab-repro.json`; baseline seeded for
+    the 8B.
+  - bench-decode-ops: RECORD-JOINED — `BENCH_GATE_WITH_OPS=1` joins its
+    131 arms (ok/bad/bits_sum) against `<stem>.decode-ops.json`; baseline
+    seeded for the 8B. The SANITIZER-GATE decode-ops leg STAYS TEXTUAL
+    (rc=application-FAIL under compute-sanitizer): the join tooling is
+    not built by that script and sanitizer conditions are not a
+    fingerprint-baseline environment (the standing oxadopt3
+    sanitizer-gate FULL PASS covers the kernel state this round did not
+    touch).
+  - kv-swap-ab-mini / kv-swap-ab-validate: TEXTUAL cmp (unchanged,
+    load-bearing) PLUS the record join — each run's per-client output
+    sha256 becomes a kv-swap-ab record, run A (A1 for the mini) is the
+    baseline, B (and A2) join; fallback to textual-only when
+    bench-gate-join or python3 is missing (fresh checkouts).
+  - the qwen4 gates (ppl-gate, pd-server-equivalence-qwen4): ALREADY
+    record-joined via PplRecord (benchsplit round) — untouched.
+- **(3) BASELINES SEEDED (tools/bench-gpu/baselines/, every seed
+  validated by a SECOND independent join run — bit-identical, det=OK,
+  0 NaN; the 8B real-model/batch pair is UNCHANGED at the standing
+  203820431232949 decode / 170541132943326 prefill).** 8B:
+  `.ab-repro.json` (5 scenarios, all IDENTICAL — the interleave/
+  composition determinism battery green on current main) and
+  `.decode-ops.json` (432/432 checks exact on the join run). NEW
+  real-model fingerprints (no prior bench fingerprints existed; the
+  per-family literature values live in the ppl gates — these baselines
+  pin the bench's own deterministic probe): gemma-4-E2B-it-Q4_K_M
+  (probe 851455427427822/argmax 1018, prefill 524507504164124/det OK,
+  pp 1593 / dec 66 tok/s), DeepSeek-V2-Lite-Q4_K_M (probe
+  329517464537448/185, prefill 323385572487977, det OK, pp 604 / dec
+  159), Ternary-Bonsai-2-4B-Q2_0 (probe 766869620116126/5328, prefill
+  631340930081387, det OK, pp 187 / dec 74 — the hybrid forward through
+  bench-real-model works and is deterministic). `BENCH_GATE_STEM` added
+  for generically-named files (/data/qwen4/model.gguf would collide as
+  `model`).
+- **(4) qwen4-35B NOT SEEDED — a REAL forward bug, recorded.**
+  bench-real-model's position-0 single-token probe PANICS on the 35B:
+  `q4_qsa_select_dev: topk failed: InvalidConfig("qsa_topk: n_visible
+  must be in 1..=8192; got 0")` — the wrapper prints "FORWARD PANIC
+  (this is a bug, NOT an unsupported model shape)". n_visible==0 is the
+  position-0 lone-token shape (production prefills always forward the
+  last prompt token at position >= 1, so the serving path may never see
+  it — but a ONE-TOKEN prompt would forward exactly this shape; that
+  serving exposure is UNVERIFIED). The gate failed CLOSED (no record, no
+  baseline). qwen4's fingerprint-class artifact remains the ppl gate;
+  the bench baseline is blocked until the qsa_topk n_visible=0 shape is
+  handled (engine/qwen4 ownership — not fixed in this round).
+- **(5) THE FIRST POST-MIGRATION BATTERY RUN CAUGHT A STANDING ENGINE
+  REGRESSION (pre-existing on main; NOT this tree).** kv-swap-ab-mini on
+  the benchmig worktree: A1==A2 byte-identical (cross-restart
+  determinism intact) but run B (forced eviction) DIVERGED — c1
+  truncated to 5 bytes, c2 to 813/1093 — and the NEW RECORD JOIN named
+  the clients and hashes (`kv_swap[c1].sha256 baseline c1fd81a7... !=
+  record 9c62dbf6...`). serve-B.log evidence: two sessions swapped out
+  (`193 tokens, 32 pages` / `74 tokens, 32 pages` to the DRAM tier),
+  then sat `pages=0` with free_pages=60 FOREVER — swap-in NEVER resumes
+  them — until the 2026-12-09 livelock round's stall timeout fails the
+  request ("request stalled: no prefill/decode progress within the
+  stall timeout (KV pool pressure)"). Reproduced ON MAIN's own checkout
+  (fishtank cc2b7445) with the OLD textual script and the IDENTICAL
+  signature (c1=5 bytes, c2 short, c3 match): the swapped-out session
+  RESUME path is broken on main. The last recorded kv-swap-ab-mini PASS
+  is 2026-11-22 — the regression window includes the 2026-12-09
+  livelock round's contiguity-aware admission rewrite (its gate list
+  did not include the kv-swap battery). The MIGRATION is validated
+  end-to-end by this run (textual cmp + record join agree; the join
+  adds per-client attribution); the ENGINE FIX is the livelock
+  ownership follow-up, after which the full 6-client
+  kv-swap-ab-validate should re-run (it will FAIL identically until
+  then). Logs: /tmp/opencode/benchmig-kvswap.log +
+  benchmig-kvswap-main.log + benchmig-kvswap-main-serveB.log on
+  fishtank.
+- **(6) STUB-PTX COMPILE-TIME GUARD (the benchport root-cause follow-up)
+  LANDED + VALIDATED.** kernels/build.rs now fails the build when an
+  oxide PTX scheduled for include_bytes! embedding is present-but-
+  trivial (0 < size < 4096) in OUT_DIR, with the remediation in the
+  panic (empty files stay the documented non-fatal try_load=None
+  fallback). Validated by driving the compiled build script with a
+  planted 200-byte stub: feature-off path panics rc=101 with the
+  message; feature-on self-heals first (build_oxide_* re-extracts the
+  cached oxide binary over the stub — the guard covers the case where
+  that cache is ALSO absent, the actual fresh-worktree trap). NOTE: the
+  same OUT_DIR can carry multiple build fingerprints (bench-gpu feature
+  unification) — the guard checks the OUT_DIR each script invocation
+  writes, which is the one include_bytes! embeds.
+- **(7) VALIDATION LEDGER.** bench_record unit tests 22/22 (the new
+  kind classes: ab divergence/missing-scenario, decode-ops
+  ok/bits_sum/missing-arm/pins-not-vacuous, kv-swap
+  hash/bytes/missing-client). Full gate runs on fishtank, quiet-ish
+  window (GPU 532 MiB idle, the standing CPU pd_eval batteries from the
+  other session ran concurrently — fingerprints unaffected, they are
+  load-independent; tok/s are informational band): 8B seed+join
+  (ab-repro 11 checks, decode-ops 432 checks, PASS twice), gemma-4 /
+  DS-Lite / Bonsai seed+join PASS (12 checks each, bit-identical
+  second runs).
+
+**STATUS 2026-12-10 (branch `prefix2`: THE PREFIX-CACHE STORE TAX
+CLOSED — the 2026-12-08e recorded follow-up landed as THREE stacked
+levers (async store, raw-dtype snapshots, a would-accept admission
+check) with the tax ladder measured at each step; the wikitext no-reuse
+control is back to parity with the cache OFF, the ShareGPT multi-turn
+win is preserved, and the block-granular follow-up is ASSESSED with
+numbers rather than built — verdict: real but mid-sized, recorded.)**
+
+- **(0) THE LADDER (GuideLLM wikitext c=1, 8B Q4_K_M, the 0-reuse
+  negative control; clean-window runs only — a PEER session's
+  pd_eval/pd-quality batteries contended the box across most of the
+  measurement window; the OFF arm REPRODUCES the recorded
+  baseline wherever the box was quiet, and contaminated passes swing
+  BOTH arms ±18% and are discarded).  OFF mean TTFT 242.5-244.0 ms
+  (recorded class  240.3) — then:**
+  - recorded sync store: **+6%** (the 2026-12-08e wikitext control).
+  - v1 async store (raw-dtype D2H enqueued on the ENGINE stream,
+    pinned staging, bg thread): **+2.5%** — and the diagnosis this
+    round: TTFT includes EXACTLY ONE decode step past prefill, and
+    that step SERIALIZED behind the ~100 MB same-stream D2H
+    (~6-10 ms).  (Finding: the sync store's own D2H was ALREADY
+    elided in the common case — `sync_host_from_device` early-returns
+    on a fresh mirror — so the recorded "+D2H" attribution was wrong;
+    the real sync cost is the mirror to_vec on-tick.  This was
+    measured with a TEMPURA_NO_PREFIX_STORE probe-only arm: probe ==
+    OFF (241.1 vs 244.0) — the probe/reseed/admission path is free;
+    the ENTIRE tax was the store.)
+  - v2 async store (DEVICE-STAGED: D2D pool→staging enqueued on the
+    engine stream — the page-lifetime pin, ~1 ms for ~100 MB — then
+    the D2H drains from the STABLE staging copy on the snapshotter's
+    OWN non-legacy copy stream, straight into the final snapshot
+    vectors): **+2.5%** still — because the residual was never the
+    transfer at all: the wikitext arm makes ~90 stores but the
+    8192-token budget only holds ~8, so most snapshots were copied
+    (a full ~100 MB host write each) and then REFUSED/INSTANTLY
+    EVICTED at insert.
+  - + would_accept (PrefixCacheTable pre-check: would this insert
+    actually SURVIVE — budget headroom after simulated LRU eviction,
+    or an identical-entry replacement?  Identical replacements are
+    pure churn (the synthetic bench's -5% was largely THIS: every
+    repeated identical prompt re-stored a same-hash same-size entry);
+    over-budget/immediately-evicted entries are pure waste):
+    **±0.5% (242.9 vs 242.5) — PARITY.  THE TAX IS GONE.**
+  - synthetic bench pp512 (tools/bench, repeated identical prompts —
+    "bench units", in-window relative comparison only; the OFF arm's
+    absolute value swung 6469→4988 across the contention windows):
+    recorded sync **-5%**; this round, in-window async vs OFF:
+    **+2.4%/-2%/±2% across passes = no measurable loss** (was -4.2%
+    for v1, -4.5% sync).  tg128 unchanged (164.5-166.3 everywhere).
+- **(1) WHAT LANDED** (10 commits, every step gated):
+  - `KvSnapshot` (engine/kv_cache.rs): prefix-cache entries hold KV
+    in the POOL'S OWN DTYPE — raw f16/e4m3 bits (f32 pools keep f32:
+    RNE-downcycling arbitrary f32 would not round-trip and
+    warm-vs-cold equivalence is the hard gate).  Halves the D2H wire
+    bytes AND the DRAM entry for the default f16 serving pool;
+    lossless by construction (bits→f32→RNE re-encode is the identity,
+    pinned per dtype by the new GPU test
+    test_prefix_snapshot_raw_bits_and_reseed_roundtrip — snapshot
+    bits == the sync-path mirror's quantized truth AND a reseed from
+    the raw snapshot reproduces the original cache's device-resident
+    KV bit-for-bit, f32 + f16 + e4m3 pools).
+  - `PrefixSnapshotter` (server/src/prefix_store.rs, cutile): at
+    prefill completion the engine ENQUEUES the raw-dtype per-layer
+    D2D into a snapshotter-owned DEVICE staging slot on the engine
+    stream (2 slots, 256 MiB/slot ceiling, geometric growth,
+    stream-ordered against pool-page reuse) + records an event; the
+    tick pays only the D2D.  A dedicated thread waits the event,
+    drains the staging copy with D2Hs on its OWN copy stream
+    (created, hence non-legacy — no implicit serialization with the
+    engine stream) landing straight into the final snapshot vectors,
+    and inserts.  CONSISTENCY INVARIANT: the entry becomes probe-able
+    ONLY at that insert — never visible before its KV is resident in
+    DRAM.  Backpressure = sync fallback (keeps the hit rate; the
+    12/97 ShareGPT fallbacks are the >2048-token prompts above the 256
+    MiB staging ceiling — the designed arm, they store through the
+    pool-dtype sync path).  Dropping EngineTask JOINS the worker
+    before the KV pool can drop (in-flight copies must drain).
+  - `CutileKvCache::enqueue_prefix_snapshot` + `snapshot_stream`:
+    enqueue-only raw D2D of the live prefix, `[2L][tokens*kv_dim]`
+    raw elems layout, K before V per layer; reseed takes KvSnapshot.
+  - `PrefixCacheTable::would_accept` + unit tests; the store consults
+    it BEFORE copying anything (both arms).
+  - Bisects: TEMPURA_NO_ASYNC_PREFIX_STORE=1 (sync store),
+    TEMPURA_NO_PREFIX_STORE=1 (probe-only attribution arm),
+    TEMPURA_NO_PREFIX_CACHE=1 (everything off).
+- **(2) THE SHAREGPT WIN (c=1, the reuse shape)** — OFF clean-window
+  mean 346.6 / p50 344.7 / p95 715.1 (reproduces the recorded OFF
+  344.7/344.1/711.8 EXACTLY); within-window async pairs (both arms
+  equally peer-contended, identical request mixes): battery-6 p50
+  368.7 vs 429.0 (**-14%**), the FINAL tip pair p50 316.9 vs 396.0 /
+  mean 314.7 vs 386.8 / p95 608.8 vs 760.8 (all **~-20%**, n=98 both
+  arms, 86 hits).  The recorded -16%/-33% claim is PRESERVED and if
+  anything exceeded; the contention inflation of the OFF arm makes
+  across-window comparisons dishonest, so the within-window pair
+  deltas are the portable numbers.  0 errors everywhere, ITL
+  unchanged (21.0 vs 20.9 ms).  Measured per-hit depth: 90078/112280
+  = **80.2%** of hit-request prompt tokens reused.
+- **(3) BLOCK-GRANULAR — ASSESSED, NOT BUILT** (the recorded
+  follow-up; scripts/prefix-block-assess.py over the REAL derived
+  ShareGPT profile).  The finding: today's full-prompt design covers a
+  **65.1% static ceiling** of turn>=1 prompt tokens (the hit matches
+  the previous turn's PROMPT span only); a 16-token block scheme
+  reaches **88.5%** (x1.36 deeper) — and the delta is the GENERATED
+  REPLY spans, whose KV is NEVER STORED today (only the prompt span
+  is snapshotted; GuideLLM fixes replies at up to 512 tokens, so
+  turn-2 prompts are typically ~2/3 reply).  Second argument: the
+  full-prompt scheme re-stores the shared prefix per turn (O(N^2):
+  731k tokens stored for the 400-conv set vs a radix's 445k — the
+  same 8192-token budget holds ~1.65x more DISTINCT useful prefix
+  under blocks).  Honest verdict on the WIN, though: on the measured
+  run the matched-80.2% residual is reply+wrapper+new-user-message,
+  of which block-granularity recovers only the reply share — a
+  projected further p50 single-digit-% TTFT on reply-heavy profiles
+  (bigger on the p95.  Storage efficiency, not TTFT, is the stronger
+  argument).  It requires storing DECODE-span KV (not just the
+  prompt), probe-time block reassembly, and block-level budget
+  accounting — RECORDED FOLLOW-UP with these numbers, not built this
+  round.
+- **(4) GATES.** prefix-equivalence.sh PASS on every store revision
+  (v1 direct-D2H, v2 device-staged, v2+would_accept) — warm turn-2
+  byte-identical to cold full prefill + the observed hit + the
+  repeat-prompt rewind arm.  fishtank cutile suites: engine 369/0
+  (incl. the new per-dtype snapshot/reseed GPU test), server 85/0;
+  laptop CPU suites: engine 350/0, server 82/0.  ppl gates unaffected
+  by construction (bench-perplexity never routes through the engine
+  task / prefix cache).  Kani/Verus: no new harness-relevant surface
+  beyond `would_accept` (pure integer/borrow logic over the existing
+  budget fields, unit-tested; the Verus prefix proofs (capacity/
+  ref_count/token-budget) are unchanged and un-drifted —
+  `would_accept` mutates nothing).
+- **(5) RECORDED FOLLOW-UPS**: block-granular entries (the numbers
+  above; the reply-span store is the core of it); prefix reuse for
+  the DRAFT model and for non-plain families (stateful); an
+  occasional-slot-exhaustion sweep at high c (the 2-slot ring held at
+  c=1 everywhere; c>=4 with the GuideLLM profiler is the natural
+  next measurement once the box can be kept quiet).
+
 **STATUS 2026-12-10 (TENSOR PARALLELISM PHASE — ROUND 28: HEAD PADDING,
 branch `tp-pad` off origin/main @ dcf3bcf. THE ROUND-27 ONE HONEST
 LIMITATION IS CLOSED: Qwen3-32B-Q4_K_M RUNS AT WORLD 3 — BIT-EXACT vs

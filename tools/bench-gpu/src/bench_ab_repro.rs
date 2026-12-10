@@ -22,6 +22,11 @@
 // Env knobs (bisect switches pass through to the engine):
 //   TEMPURA_AB_STEPS   decode steps per scenario (default 12)
 //   + all TEMPURA_NO_* kernel bisect switches.
+//
+// --out record.json (ADDITIVE, 2026-12-10 benchmig): writes a BenchRecord
+// (bench "ab-repro") whose ab_scenarios pin the per-step checksums
+// EXACT-OR-FAIL -- joinable against a baseline with bench-gate-join.  The
+// text output above is byte-identical without the flag.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -123,7 +128,27 @@ fn decode(
 }
 
 fn main() {
-    let model_path = resolve_model_path(std::env::args().nth(1));
+    // Args: [model.gguf] [--out record.json] -- the record is ADDITIVE: the
+    // text output the divergence battery reads is unchanged.
+    let mut model_arg: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--out" => out_path = Some(PathBuf::from(
+                args.next().unwrap_or_else(|| {
+                    eprintln!("--out needs a path");
+                    std::process::exit(2);
+                }),
+            )),
+            p if p.starts_with('-') => {
+                eprintln!("unknown flag {p} (usage: bench-ab-repro [model.gguf] [--out record.json])");
+                std::process::exit(2);
+            }
+            p => model_arg = Some(p.to_string()),
+        }
+    }
+    let model_path = resolve_model_path(model_arg);
     let steps: usize = std::env::var("TEMPURA_AB_STEPS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -132,6 +157,8 @@ fn main() {
     println!("=== bench-ab-repro: prefill/decode interleave determinism ===");
     println!("  Model: {}", model_path.display());
     println!("  Steps: {steps}");
+
+    let mut scenarios: Vec<tempura_bench_gpu::bench_record::AbScenario> = Vec::new();
 
     let t0 = Instant::now();
     let loader = GgufLoader::from_file_quantized(&model_path).expect("failed to open GGUF");
@@ -160,13 +187,27 @@ fn main() {
     let first0 = argmax(&logits0) as u32;
     let (cs0, _, lg0) = decode(&model, &mut s0, kv0, first0, steps);
     println!("\nS0 (no interleave):   {:?}", cs0);
+    scenarios.push(tempura_bench_gpu::bench_record::AbScenario {
+        name: "S0".into(),
+        checksums: cs0.clone(),
+        identical: true,
+        first_divergence: None,
+    });
 
     // -- S0b: repeat (intra-process determinism) ---------------------------
     let (mut s0b, kv0b, logits0b) = prefill(&model, &pool, &config, &tok_a);
     let first0b = argmax(&logits0b) as u32;
     let (cs0b, _, _) = decode(&model, &mut s0b, kv0b, first0b, steps);
     println!("S0b (repeat):         {:?}", cs0b);
-    report("S0 vs S0b (repeat)", &cs0, &cs0b);
+    {
+        let (identical, first_div) = report("S0 vs S0b (repeat)", &cs0, &cs0b);
+        scenarios.push(tempura_bench_gpu::bench_record::AbScenario {
+            name: "S0b".into(),
+            checksums: cs0b.clone(),
+            identical,
+            first_divergence: first_div.map(|i| i + 1),
+        });
+    }
 
     // -- S1: interleave B's prefill after A's FIRST decode step ------------
     // -- S1: interleave B's prefill after A's FIRST decode step ------------
@@ -190,7 +231,15 @@ fn main() {
         let mut full = vec![cs(&rows[0])];
         full.append(&mut all);
         println!("S1 (B prefilled after step 1): {:?}", full);
-        report("S0 vs S1 (interleave)", &cs0, &full);
+        {
+            let (identical, first_div) = report("S0 vs S1 (interleave)", &cs0, &full);
+            scenarios.push(tempura_bench_gpu::bench_record::AbScenario {
+                name: "S1".into(),
+                checksums: full.clone(),
+                identical,
+                first_divergence: first_div.map(|i| i + 1),
+            });
+        }
     }
 
     // -- S2/S3: batch-composition dependence -------------------------------
@@ -252,19 +301,86 @@ fn main() {
             }
         }
         println!("S{} (m={} batch):      {:?}", m, m, out);
-        report(&format!("S0 vs S{} (composition)", m), &cs0, &out);
+        {
+            let (identical, first_div) = report(&format!("S0 vs S{} (composition)", m), &cs0, &out);
+            scenarios.push(tempura_bench_gpu::bench_record::AbScenario {
+                name: format!("S{m}"),
+                checksums: out.clone(),
+                identical,
+                first_divergence: first_div.map(|i| i + 1),
+            });
+        }
+    }
+
+    // --- structured record (ADDITIVE: only with --out) ----------------------
+    if let Some(out) = out_path {
+        use tempura_bench_gpu::bench_record::{self, BenchRecord};
+        if !model_path.is_file() {
+            eprintln!("--out requires a GGUF FILE for the model sha256 (got '{}')", model_path.display());
+            std::process::exit(2);
+        }
+        println!("  Hashing model (sha256) for the record...");
+        let model_sha256 = bench_record::sha256_file(&model_path)
+            .expect("failed to hash model for the record");
+        let record = BenchRecord {
+            schema: bench_record::SCHEMA_VERSION,
+            git_sha: bench_record::git_sha(),
+            model_path: model_path.display().to_string(),
+            model_sha256,
+            bench: "ab-repro".to_string(),
+            device: "cuda".to_string(),
+            prefill_len: None,
+            prefill_warmup: None,
+            prefill_iters: None,
+            warmup_decode: None,
+            bench_decode: None,
+            batch_sizes: None,
+            only_m: None,
+            ab_steps: Some(steps),
+            probe_fp: None,
+            prefill_fp: None,
+            prefill_det_ok: None,
+            batch_rows: Vec::new(),
+            ab_scenarios: scenarios,
+            decode_ops: Vec::new(),
+            kv_swap: Vec::new(),
+            prefill_tok_s: None,
+            decode_tok_s: None,
+            ttft_p50_ms: None,
+            ttft_p95_ms: None,
+            itl_p50_ms: None,
+            itl_p95_ms: None,
+            bisect_env: bench_record::collect_bisect_env(&["TEMPURA_AB_STEPS"]),
+            timestamp: bench_record::timestamp_utc(),
+        };
+        bench_record::write_record(&record, &out).expect("failed to write the bench record");
+        // divergence is a GATE FAILURE, not just a printed line -- the exit
+        // code now fails closed when any scenario diverged (the textual
+        // battery grep prints the same verdict; the rc only ADDS teeth)
+        let any_diverged = record.ab_scenarios.iter().any(|s| !s.identical);
+        println!(
+            "  Record written to {} (bench ab-repro, {} scenarios, verdict {})",
+            out.display(),
+            record.ab_scenarios.len(),
+            if any_diverged { "DIVERGED" } else { "IDENTICAL" },
+        );
+        if any_diverged {
+            std::process::exit(1);
+        }
     }
 }
 
-fn report(name: &str, cs0: &[u64], other: &[u64]) {
+fn report(name: &str, cs0: &[u64], other: &[u64]) -> (bool, Option<usize>) {
     if cs0 == other {
         println!("  {name}: IDENTICAL");
+        (true, None)
     } else {
         let first = cs0.iter().zip(other).position(|(a, b)| a != b);
         match first {
             Some(i) => println!("  {name}: DIVERGED at step {} (1-based)", i + 1),
             None => println!("  {name}: DIVERGED (length)"),
         }
+        (false, first)
     }
 }
 

@@ -19,6 +19,12 @@
 # Usage (ON fishtank, from the repo root):
 #   scripts/bench-gate.sh <model.gguf>
 #
+# Optional arms (the benchmig migration, 2026-12-10):
+#   BENCH_GATE_WITH_AB=1    also run bench-ab-repro (record + join; the
+#                           A/B interleave divergence battery)
+#   BENCH_GATE_WITH_OPS=1   also run bench-decode-ops (record + join; the
+#                           decode-only kernel bit-exactness arms)
+#
 # Baselines: tools/bench-gpu/baselines/<model-stem>.real-model.json and
 # <model-stem>.batch.json (BenchRecord JSONs whose fingerprint fields the
 # gate pins -- everything absent is not pinned; at least one fingerprint
@@ -29,9 +35,15 @@
 #
 # Env:
 #   BENCH_GATE_BASELINES     custom baseline dir (default tools/bench-gpu/baselines)
+#   BENCH_GATE_STEM          override the baseline-file stem (default:
+#                            basename of the model, minus .gguf -- pass an
+#                            explicit name for models whose filename is
+#                            generic, e.g. /data/qwen4/model.gguf)
 #   BENCH_GATE_WARN_RATIO    tok/s informational band (default 1.40)
 #   BENCH_GATE_SKIP_BATCH=1  run only bench-real-model
 #   BENCH_GATE_SKIP_RM=1     run only bench-batch
+#   BENCH_GATE_WITH_AB=1     + bench-ab-repro (records its scenario checksums)
+#   BENCH_GATE_WITH_OPS=1    + bench-decode-ops (records its per-op arms)
 #   BENCH_GATE_SEED=1        seed baselines from this run's records (see above)
 #   TEMPURA_BENCH_*          shape knobs, recorded in the record's shape
 #                            fields and bisect_env; a bisected PASS is
@@ -42,17 +54,21 @@ cd "$(dirname "$0")/.."
 MODEL="${1:?usage: bench-gate.sh <model.gguf>}"
 BASELINES="${BENCH_GATE_BASELINES:-tools/bench-gpu/baselines}"
 RATIO="${BENCH_GATE_WARN_RATIO:-1.40}"
+WITH_AB="${BENCH_GATE_WITH_AB:-0}"
+WITH_OPS="${BENCH_GATE_WITH_OPS:-0}"
 
-STEM="$(basename "$MODEL" .gguf)"
+STEM="${BENCH_GATE_STEM:-$(basename "$MODEL" .gguf)}"
 RUNDIR="bench-gate-runs/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$RUNDIR" "$BASELINES"
 
 log() { echo "[bench-gate] $*"; }
 
 # --- build -------------------------------------------------------------------
-log "building bench-real-model + bench-batch + bench-gate-join (release)..."
-cargo build --manifest-path tools/bench-gpu/Cargo.toml --release \
-    --bin bench-real-model --bin bench-batch --bin bench-gate-join || exit 1
+log "building bench binaries (release)..."
+BINS=(--bin bench-real-model --bin bench-batch --bin bench-gate-join)
+[ "$WITH_AB" = "1" ]  && BINS+=(--bin bench-ab-repro)
+[ "$WITH_OPS" = "1" ] && BINS+=(--bin bench-decode-ops)
+cargo build --manifest-path tools/bench-gpu/Cargo.toml --release "${BINS[@]}" || exit 1
 # WHY: a rebuild lands tempura-kernels in a new fingerprinted out dir; the
 # oxide PTX must be copied there again or the loader silently falls back to
 # cuTile and the fingerprints/numbers are WRONG (e.g. the missing-q4k/q6k-PTX
@@ -115,6 +131,36 @@ if [ "${BENCH_GATE_SKIP_BATCH:-0}" != "1" ]; then
     fi
 fi
 
+if [ "$WITH_AB" = "1" ]; then
+    AB="target/release/bench-ab-repro"
+    AB_REC="$RUNDIR/ab-repro.json"
+    log "running bench-ab-repro (record -> $AB_REC)..."
+    "$AB" "$MODEL" --out "$AB_REC" >"$RUNDIR/ab-repro.log" 2>&1
+    if [ $? -ne 0 ] || [ ! -f "$AB_REC" ]; then
+        log "bench-ab-repro FAILED (exit $?) -- tail of $RUNDIR/ab-repro.log:"
+        tail -5 "$RUNDIR/ab-repro.log" | sed 's/^/    /'
+        FAILED+=(ab-repro)
+    else
+        RECORDS+=("$AB_REC")
+        log "bench-ab-repro done"
+    fi
+fi
+
+if [ "$WITH_OPS" = "1" ]; then
+    OPS="target/release/bench-decode-ops"
+    OPS_REC="$RUNDIR/decode-ops.json"
+    log "running bench-decode-ops (record -> $OPS_REC)..."
+    "$OPS" "$MODEL" --out "$OPS_REC" >"$RUNDIR/decode-ops.log" 2>&1
+    if [ $? -ne 0 ] || [ ! -f "$OPS_REC" ]; then
+        log "bench-decode-ops FAILED (exit $?) -- tail of $RUNDIR/decode-ops.log:"
+        tail -5 "$RUNDIR/decode-ops.log" | sed 's/^/    /'
+        FAILED+=(decode-ops)
+    else
+        RECORDS+=("$OPS_REC")
+        log "bench-decode-ops done"
+    fi
+fi
+
 # --- baselines (fail closed when absent) --------------------------------------
 BASELINE_ARGS=()
 if [ "${BENCH_GATE_SEED:-0}" = "1" ]; then
@@ -126,8 +172,10 @@ if [ "${BENCH_GATE_SEED:-0}" = "1" ]; then
     done
 fi
 WANT_KINDS=()
-[ "${BENCH_GATE_SKIP_RM:-0}" != "1" ]    && WANT_KINDS+=(real-model)
-[ "${BENCH_GATE_SKIP_BATCH:-0}" != "1" ] && WANT_KINDS+=(batch)
+[ "${BENCH_GATE_SKIP_RM:-0}" != "1" ]     && WANT_KINDS+=(real-model)
+[ "${BENCH_GATE_SKIP_BATCH:-0}" != "1" ]  && WANT_KINDS+=(batch)
+[ "$WITH_AB" = "1" ]                      && WANT_KINDS+=(ab-repro)
+[ "$WITH_OPS" = "1" ]                     && WANT_KINDS+=(decode-ops)
 for kind in "${WANT_KINDS[@]}"; do
     b="$BASELINES/$STEM.$kind.json"
     if [ -f "$b" ]; then
