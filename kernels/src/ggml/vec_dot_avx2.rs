@@ -3890,7 +3890,8 @@ mod tests {
                 _ => 0,
             });
 
-            // CE-5's four mins-only blocks.
+            // CE-5's four mins-only blocks. b1's mn0=2 (scales[4]) rides in
+            // the tuple; the probe's INPUT BYTES 5 w[0] is the calibration.
             let mins_only = |(s_bytes, bsum_g, bsum_v, act_d): ([u8; 12], usize, i16, f32)| {
                 let mut blk = q4k_ce_block(1.0, |_| 0);
                 blk.dmin = f32_to_f16(1.0);
@@ -3899,7 +3900,9 @@ mod tests {
                 act.bsums[bsum_g] = bsum_v;
                 (blk, act)
             };
-            let (b1, a1) = mins_only(([0u8; 12], 0, 2, 8388609.0));
+            let mut s1 = [0u8; 12];
+            s1[4] = 2; // mn0 = 2
+            let (b1, a1) = mins_only((s1, 0, 2, 8388609.0));
             let mut s2 = [0u8; 12];
             s2[6] = 1; // mn2 = 1
             let (b2, a2) = mins_only((s2, 4, 2, 1.0));
