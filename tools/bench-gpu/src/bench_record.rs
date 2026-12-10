@@ -1054,7 +1054,7 @@ mod tests {
         assert!(
             out.checks.iter().any(|c| c.name == "ab_scenario[S1].checksums"
                 && c.status == Status::Fail
-                && c.detail.contains("at step 2 (1-based)")),
+                && c.detail.contains("at step 2 (1-based,")),
             "{:#?}",
             out.checks
         );
