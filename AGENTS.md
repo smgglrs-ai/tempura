@@ -1049,6 +1049,29 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
     issue). Open: stage-5 full residency (res_hc on device), the
     batched QSA kernels, ppl-gate VRAM mode. See docs/status
     2026-12-08c.
+  - 2026-12-10f (branch q4ppl): **THE ppl DRIFT ROOT-CAUSED — there
+    is NO monotone drift.** The recorded ratio climb 1.0145x → 1.0207x
+    → 1.0236x → 1.0256x = ONE real class shift (the 08c
+    device-resident prefill arms, ~+0.25% nll — no_all_pf reproduces
+    the 12-07 6.1430 and no_res the 12-05d 6.1553 EXACTLY; the
+    resident-decode + device-prefill classes are the ladder's real
+    movers, strongly overlapping through shared state carriers) plus a
+    NOISY GPU measurement recorded one draw per round: per-run
+    PREFILL-IGNITION events (rare chunk-sessions whose m=257 prefill
+    logits differ by Δlp ~0.1 at one token and poison that session's
+    whole state; ±5-10 nll spread) and day-to-day central shifts of
+    the SAME tree (the qwen4oom tree: nll 14854.25 twice-exactly on
+    12-09, 14866-14873 today; the qsa0fix-era tree now measures BELOW
+    it — the recorded +15.9 "drift" between those rounds does not
+    exist as a code effect). CPU anchor EXACT: tempura/cpu and the
+    NO_Q4_GPU fallback both nll 14783.4942 = the standing 6.1209 —
+    the drift was never CPU-side. The ppl gate is ~99.6% m=1 DECODE
+    (eval.rs: 254 decode steps per 511-token chunk) — "near-tie token
+    flip" attributions were incoherent for a teacher-forced gate.
+    Until the ignition nondeterminism is fixed (the recorded
+    follow-up; repro + hunt scripts in scripts/q4ppl/), record the
+    qwen4 cuda ppl arm as N>=3-run mean ± spread, never single-draw.
+    See docs/status 2026-12-10f.
 - 2026-12-05 (branch qwen4-gpu2, stage-2 round 1): the bridge
   slot-drain fix (capacity-aware reuse + dtype-filtered drain + the
   preallocated SLOT_Q4_BRIDGE; 98.7k -> 941 synced allocs per 2-chunk
@@ -2090,7 +2113,12 @@ the standing 0.9977 class), missing-arm and model-hash-tamper runs FAIL
 closed. The legacy monolithic bench-perplexity invocation (no
 --engine/--device) still works (deprecated) for one-shot debugging incl.
 the TEMPURA_PPL_PROBE bisect modes; its side-skip knobs
-(TEMPURA_PPL_NO_CPU etc.) only apply there.
+(TEMPURA_PPL_NO_CPU etc.) only apply there. **QWEN4 CUDA-ARM ERROR BAR
+(2026-12-10f q4ppl): the tempura/cuda qwen4 arm is RUN-TO-RUN
+NONDETERMINISTIC (rare prefill-ignition events, ±5-10 nll per 32-chunk
+draw, ±15 nll day-to-day on the same tree) — record N>=3 runs mean ±
+spread; never compare single draws across rounds. The tempura/cpu
+anchor is exact (nll 14783.4942 reproducible).**
 BENCH FINGERPRINT GATE (2026-12-09 benchport, EXTENDED 2026-12-10
 branch benchmig): bench-real-model and bench-batch ALSO write structured
 BenchRecords (`--out <record.json>` — ADDITIVE; the monolithic text

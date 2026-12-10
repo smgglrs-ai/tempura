@@ -619,3 +619,31 @@ extending the list. Any new PTX kernel or oxide host scratch-reuse
 path should land with this gate green -- and check scratch reuse sites
 against the ACTUAL n/k of every caller, not just the engine's
 (oxide_q4k_gemv_host.rs now enforces out-scratch >= n at every reuse).
+
+FRESH-WORKTREE PTX TRAP (2026-12-10f, q4ppl round — cost one discarded
+ppl build): `tools/oxide-gemv-q4k/oxide_gemv_q4k.ptx` is UNTRACKED
+(regenerable, cargo oxide build). In a fresh checkout with no
+cargo-oxide in PATH, kernels/build.rs's `ensure_ptx_file` writes an
+EMPTY `OUT_DIR/oxide_q4k_gemv.ptx`, `include_bytes!` bakes the empty
+embed into tempura-kernels, and — the load-bearing part —
+`OxideQ4kGemv::try_load` (kernels/src/oxide_q4k_gemv_host.rs,
+~line 250) returns None at the empty-embed gate BEFORE ever attempting
+the HAND-WRITTEN sm120 modules (q4k_gemv_v4_ptx etc.), so ALL q4k GPU
+kernels vanish silently: the qwen4 upload drops to `q4k=12288 /
+38.68 GB` (the healthy line is `q4k=12336 / 50.06 GB`), the m>1
+prefill falls to per-GEMM cuTile-JIT tile kernels, and the run is ~40x
+slower IN A DIFFERENT NUMERICS CLASS with zero warnings. The out-dir
+file is STICKY once written empty (ensure_ptx_file returns early while
+it exists; include_bytes! content changes never trigger recompiles) —
+copying the crate-root PTX after the first build does NOT fix it. Fix
+protocol: copy the crate-root PTX (from a host that ran `cargo oxide
+build`, byte-identical across hosts), `rm -f target/release/build/
+tempura-kernels-*/out/oxide_*.ptx` + remove the kernels fingerprints
+(`rm -rf target/release/build/tempura-kernels-*
+target/release/.fingerprint/tempura-kernels-*`), rebuild, then VERIFY
+the runtime log shows `oxide-gemv-q4k: loaded sm_120 v4 PTX` (the q6k
+module has an independent file path and survives the empty embed; q4k
+does not). Any arm-gate script should assert that line before
+accepting a record (see scripts/q4ppl/ladder.sh). The structural fix —
+attempting the hand-written sm120 modules even when the oxide core
+embed is empty — is the recorded q4ppl follow-up.

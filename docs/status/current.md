@@ -1,3 +1,180 @@
+**STATUS 2026-12-10f (branch `q4ppl`: THE qwen4 GPU ppl DRIFT ROOT-CAUSED —
+the open question of the GPU/llama ratio's round-to-round climb
+(1.0145x → 1.0207x → 1.0236x → 1.0256x, each recorded round attributing
+its delta to "near-tie flips" without a whole-story) is CLOSED. The
+verdict: THERE IS NO MONOTONE DRIFT. The recorded progression is ONE
+real class shift (the 2026-12-08c device-resident PREFILL-arms class,
+~+0.25% nll — the ladder reproduces the surrounding eras' recorded
+values EXACTLY) plus a NOISY MEASUREMENT PROCESS recorded as one draw
+per round: rare PREFILL-IGNITION events make the qwen4 cuda arm a
+random variable (±5-10 nll per 32-chunk run today) and the same tree's
+mean shifts ±15 nll between days. The CPU reference is EXACTLY stable
+on this tree (nll 14783.4942 = the standing 6.1209, reproduced
+bit-identically by BOTH the tempura/cpu arm and the wrapper's
+TEMPURA_NO_Q4_GPU CPU fallback) — the drift was never CPU-side.)**
+
+- **(0) THE INSTRUMENT (`scripts/q4ppl/` — ladder.sh, era.sh,
+  logprob-diff.sh, chunk18-repro.sh, ignition-hunt.sh; all fishtank,
+  tmux q4ppl*).** Standing eval shape: n_ctx 512, 32 chunks, wikitext-2
+  test, 35B UD-Q4_K_M sha 735bd421; llama/cpu 6.0318 and tempura/cpu
+  6.1209 fixed references. Ladder arms (each a separate process,
+  bisect-env recorded): base ×2, NO_Q4_{GRAPH, RES, SEL_DEV, PLE_GPU,
+  MOE_ROUTE}, NO_SITED_GEMV, NO_Q4_{GDN,QSA,HC,MOE_PF_FULL}_PREFILL
+  (each + all four together), NO_Q4_MOE_GROUPED, NO_Q4_GPU, and the
+  tempura/cpu arm. Every arm's log is GUARDED on the qwen4 oxide-module
+  load line (see (5): one discarded build taught that guard).
+- **(1) THE LOAD-BEARING EVAL FACT the round started from: the ppl
+  gate is NOT prefill-only — it is ~99.6% m=1 DECODE.**
+  `engine/src/eval.rs` perplexity(): per 512-token chunk = ONE
+  257-token prefill + 254 individual m=1 decode forwards; the
+  prefill's logits score the chunk's first position, the 254 decode
+  steps score the rest. Every decode-residency round since 2026-12-05e
+  moves the ppl gate DIRECTLY through logits — and teacher-forced
+  scoring has NO argmax, so the rounds' recorded "near-tie token
+  flip" attributions could never explain nll movement as recorded
+  (a flip flips nothing when the label is fixed; nll moves only when
+  LOGITS move).
+- **(2) THE LADDER (nll/8160, single run per arm; CPU anchor
+  14783.4942; "base band" = the all-arms-on class).**
+
+  | arm | nll | delta vs base band | reading |
+  |---|---|---|---|
+  | base1 (clean) | 14865.39 | — | ignition draw, low |
+  | base2 (clean) | 14875.80 | +10.41 vs base1 | ignition draw, high |
+  | no_graph | 14873.98 | in-band | the decode graph is clean (bit-identity held) |
+  | no_res (bridge decode) | 14829.31 | −36..−47 | **resident decode ≈ +0.25% vs bridge** |
+  | no_sel_dev | 14853.46 | −12..−22 | marginal (≥ noise) |
+  | no_ple_gpu | 14883.97 | in-band | ≈ neutral at this resolution |
+  | no_moe_route | 14868.98 | in-band | routing ulp class below noise |
+  | no_sited | 14864.03 | in-band | sited-GEMV bit-identity held |
+  | no_gdn_pf | 14831.47 | −34..−44 | **device GDN prefill real at scale** |
+  | no_qsa_pf | 14852.11 | −16 | marginal |
+  | no_hc_pf | 14807.92 | −57..−68 | largest single prefill arm |
+  | no_moe_pf | 14830.64 | −35..−45 | real |
+  | no_all_pf (4 off) | 14812.96 | −53..−63 | **ppl 6.1430 = the 12-07 qwen4fin record EXACTLY** |
+  | no_moe_grouped | 14825.84 | −41..−51 | grouped decode arm real |
+  | no_q4_gpu (CPU fallback) | 14783.4942 | −82..−92 | **EXACTLY the CPU arm, same digits** |
+  | tempura/cpu | 14783.4942 | — | **the standing 6.1209 anchor, EXACT** |
+
+  NOT additive: peeling all four prefill arms ≈ peeling HC alone —
+  the arms share the resident state carrier; single-run noise
+  (±5-10, see (3)) bounds the resolution. REPRODUCIBILITY ANCHORS:
+  no_res reproduces the 12-05d record 6.1553 EXACTLY, no_all_pf the
+  12-07 record 6.1430 EXACTLY — the ladder re-walks the recorded
+  history and MEASURES the fixed classes behind it: the most-host GPU
+  stack sits ≈ +13 nll over CPU (the 12-05b 6.1237 class = the
+  Q6K-requant + Q8_1-vs-registry activation classes, 12-05b's own
+  "per-expert-vs-CPU 1.6e-2" note), and the all-arms-on class sits
+  ≈ +88 over CPU (+0.6%/token) — the stacked 12-05e→08c residency
+  classes. The tiny-config on-vs-off gates (logits ≤1e-3) documented
+  at each residency round are NOT contradicted: they pin correctness;
+  a 1e-3-band logit class accumulated over 8128 decode steps IS a
+  +0.1-0.3% nll class — the gates measure the wrong scale for nll,
+  which is why every round's "honestly above the standing class"
+  note kept being surprised.
+- **(3) THE NOISE — the mechanism behind every unattributed round
+  delta: the cuda arm is RUN-TO-RUN NONDETERMINISTIC.** Same tree,
+  same binary, clean env, back-to-back: base1 14865.39 vs base2
+  14875.80 (+10.41). Per-chunk trajectories show it is NOT gradual:
+  31/32 chunks agree bit-exactly (to printed precision); exactly 4
+  chunk-SESSIONS (1, 3, 18, 30) contribute discrete deltas (+4.65
+  +3.94, +2.47, −0.64). A per-position logprob dump pair localized
+  THE IGNITION: it starts at the session's STEP 0 — the PREFILL
+  forward's logits differ by Δlp +0.134 at one position, and all 255
+  subsequent decode steps of that session ripple with decaying
+  deltas (state poisoning: the divergent prefill wrote a subtly
+  different session state). Runs 2 and 3 of the same serial batch
+  SHARED chunks 1+3 identically vs run 1, then owned different
+  later chunks — the stale-device-memory signature (buffers
+  inherited from the previous process while allocation histories
+  coincide, then diverging). A reduced chunk-18 setting (offset 17,
+  2 chunks) reproduced the same signature on the 6th pair (509/510
+  positions, Δlp +0.081 at step 0) — under GPU contention from a
+  concurrent bench; 13 quiet pairs (5 plain + 8 instrumented with
+  NO_Q4_GRAPH=1 + TEMPURA_Q4_RES_CMP's eager per-stage ladder) were
+  all clean. The 2026-12-09 qwen4oom round measured 4x8-sum ==
+  single-process EXACTLY (zero ignitions over 5 solo runs and
+  recorded as "deterministic within-tree"); today the same tree
+  ignites — the trigger is ENVIRONMENTAL (allocation/driver memory
+  recycling state, plausibly incl. other processes' GPU churn),
+  which is exactly why same-day bit-identity gates kept passing
+  while between-day records moved. THE DAY-SHIFT, the decisive era
+  evidence: worktrees of the two RECORDED trees re-measured today
+  flip the recorded order — qwen4oom f4f2752 (recorded 14854.25
+  twice-exactly): 14873.23 / 14873.40 / 14865.98; qsa0fix ee32d5d
+  (recorded 14870.14): 14858.68 / 14868.80 / 14877.15 — the
+  distributions fully overlap; the recorded +15.9 "near-tie
+  token-flip class" progression between those rounds does not exist
+  as a code effect (their diff — a server admission guard + a
+  position-0 panic fix — was claimed disjoint correctly at the time;
+  the BOX moved ±15 nll under them).
+- **(4) THE VERDICT on the recorded question ("converged ~1.025x or
+  open-ended?"). FALSE PREMISE — the deceleration was
+  regression-to-noise.** The all-arms-on class measures 6.180-6.190
+  on today's box (≈1.025x llama stays the honest number; the 1.10
+  gate passes) and its composition is now measured: +13 fixed
+  requant/act-quant floor, the resident-decode + device-prefill
+  classes ~+75 combined (strongly overlapping through shared state
+  carriers), plus the ±5-10 draw noise and ±15 day-shift. No
+  CPU-path change: the CPU arm and the NO_Q4_GPU fallback both
+  reproduce 14783.4942 EXACTLY. As a by-product the whole recorded
+  12-04→12-08 swing (6.1607 → 6.1237 → 6.1440 → 6.1553 → 6.131 →
+  6.1430 → 6.138) is now readable as one real laye- class per
+  residency step plus draws — each single-run record carried an
+  unstated ±5-15 nll (±0.03-0.1%) error bar.
+- **(5) THE FRESH-WORKTREE PTX TRAP (cost one discarded build; now
+  documented + guarded).** In a fresh checkout
+  `tools/oxide-gemv-q4k/oxide_gemv_q4k.ptx` is ABSENT (untracked,
+  regenerable via cargo oxide build) — kernels/build.rs's
+  ensure_ptx_file writes an EMPTY out-dir file, include_bytes! bakes
+  it in, and `OxideQ4kGemv::try_load` (kernels/src/
+  oxide_q4k_gemv_host.rs ~line 250) returns None at the empty-embed
+  gate BEFORE attempting the HAND-WRITTEN sm120 modules — ALL q4k
+  GPU kernels silently vanish: the qwen4 upload drops to q4k=12288 /
+  38.68 GB device (healthy: 12336 / 50.06 GB), m>1 prefill falls to
+  per-GEMM cuTile-JIT tile kernels, and the arm runs ~40x slower IN
+  A DIFFERENT NUMERICS CLASS with zero warnings (caught only via a
+  gdb backtrace in cuStreamSynchronize + the upload-count diff). The
+  out-dir file is STICKY once written empty (ensure_ptx_file returns
+  early; include_bytes! changes never trigger recompiles) — copying
+  the crate-root PTX afterwards does NOT fix it; the kernels
+  fingerprints must be cleared. q6k has an independent file-load
+  path and survives the empty embed; q4k's hand-written sm120 set
+  does NOT. MITIGATIONS THIS ROUND: (a) every scripts/q4ppl/ run
+  asserts the `oxide-gemv-q4k: loaded sm_120 v4 PTX` line on every
+  arm (missing = INVALID arm); (b) the trap + fix protocol recorded
+  in kernels/AGENTS.md; (c) recorded follow-ups: the
+  loader-independence fix (attempt the hand-written sm120 modules
+  even when the oxide core embed is empty — needs restructuring
+  try_load's non-optional core fields, not a safe quick edit) and
+  ppl-gate.sh failing closed on the missing line for cuda arms.
+- **(6) RECORDED FOLLOW-UPS (priority order): (a) THE PREFILL
+  IGNITION — the round's real bug find; it violates the
+  determinism-by-design principle (the qwen4 cuda ppl arm is
+  currently a draw, not a measurement) and every recorded qwen4 GPU
+  ppl number before today carries an unstated ±5-15 nll error bar.
+  Signature + kit: run-pair per-position logprob dumps
+  (scripts/q4ppl/logprob-diff.sh), first diff at the session's
+  step 0 (prefill logits, Δlp ~0.1 on ONE token), an
+  all-255-positions ripple in that session, rate 0-4 events per
+  32-session run depending on environment (zero under the 12-09
+  solo box, present today under other-session load, reproduced once
+  under deliberate concurrent GPU churn in scripts/q4ppl/
+  chunk18-repro.sh pair 6); the instrumented capture is
+  scripts/q4ppl/ignition-hunt.sh (eager + TEMPURA_Q4_RES_CMP
+  per-stage ladder + full prefill-logits dump, ready to diff the
+  two sides' stage norms at the first igniting pair). Primary
+  suspects: pooled-buffer pad-tail/prefix reuse relying on
+  creation-time zero-fills (q4_pad_operand is keyed by PAD only,
+  with a >16-sizes clear() that DROPS buffers live captured graphs
+  may still reference) and any read of recycled cudaMallocAsync
+  memory zero-filled only at creation. (b) The (5c)
+  loader-independence fix. (c) A ppl-gate error-bar protocol:
+  until (a) is fixed, record the qwen4 cuda arm as an N≥3-run mean
+  ± spread, never single-draw — the standing "4x8 == single exact"
+  pair checks were same-day draws and say nothing about across-day
+  stability.**
+
 **STATUS 2026-12-10d (branch `compact`: THE LIVELOCK ROUND'S
 STRUCTURAL FOLLOW-UP LANDED — KV-POOL COMPACTION. Fragmented pools now
 admit/grow VIA A SINGLE-VICTIM RELOCATION instead of deferring: the
