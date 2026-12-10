@@ -1,0 +1,68 @@
+//! Qwen4 GGUF metadata + expert-tensor inventory probe (EP round 29).
+//!
+//! Uses the REAL parser (`GgufLoader`, mmap zero-copy) — the semantics the
+//! expert-sharded loader must match. Usage: q4_meta <model.gguf>
+use std::path::Path;
+
+fn main() {
+    let path = Path::new(&std::env::args().nth(1).expect("usage: q4_meta <model.gguf>"));
+    let gguf =
+        tempura_engine::gguf_loader::GgufLoader::from_file_quantized(path).expect("parse gguf");
+    let cfg = &gguf.config;
+    println!(
+        "arch={:?} layers={} h={} vocab={} heads={}/{} inter={}",
+        cfg.architecture,
+        cfg.num_layers,
+        cfg.hidden_size,
+        cfg.vocab_size,
+        cfg.num_attention_heads,
+        cfg.num_kv_heads,
+        cfg.intermediate_size
+    );
+    println!(
+        "n_experts={} n_experts_used={} deepseek_moe={:?}",
+        cfg.n_experts,
+        cfg.n_experts_used,
+        cfg.deepseek_moe
+    );
+    if let Some(q4) = cfg.qwen4.as_ref() {
+        println!("qwen4 extras: hc={} full_attn_interval={}", q4.hc, q4.full_attn_interval);
+    }
+    let qw = gguf.to_quantized_weights();
+    let names = qw.typed_tensor_names();
+    let f32_names = qw.f32_tensor_names();
+    println!("typed tensors: {} f32 tensors: {}", names.len(), f32_names.len());
+    // expert inventory: per-layer count of expert-tensor naming shapes
+    let mut expert_shapes: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut max_e = 0usize;
+    for n in names.iter().chain(f32_names.iter()) {
+        if let Some(rest) = n.strip_prefix("model.layers.0.mlp.") {
+            if rest.starts_with("experts.") || rest.contains("experts.") {
+                *expert_shapes.entry(n.clone()).or_default() += 1;
+            }
+        }
+        if let Some(e) = n.split(".mlp.experts.").nth(1).and_then(|s| s.split('.').next()) {
+            if let Ok(e) = e.parse::<usize>() {
+                max_e = max_e.max(e);
+            }
+        }
+    }
+    println!("layer-0 expert tensor names (sample):");
+    for (n, _) in expert_shapes.iter().take(12) {
+        println!("  {n}");
+    }
+    println!("max expert id seen in names: {max_e}");
+    for probe in [
+        "model.layers.0.mlp.gate.weight",
+        "model.layers.0.mlp.gate_inp_shexp.weight",
+        "model.layers.0.mlp.shared_experts.gate_proj.weight",
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.layers.0.mlp.experts.127.gate_proj.weight",
+    ] {
+        let hit = names.iter().chain(f32_names.iter()).find(|n| n.as_str() == probe);
+        println!(
+            "probe {probe}: {}",
+            if hit.is_some() { "present" } else { "ABSENT" }
+        );
+    }
+}
