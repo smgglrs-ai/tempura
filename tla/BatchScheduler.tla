@@ -168,25 +168,37 @@ InSystem(r) ==
 
 FREE_PAGE == "FREE"
 
-FreePage(p) == owner[p] = FREE_PAGE
+\* The geometry operators are parameterized by the PLACEMENT FUNCTION
+\* f (not the bare variable): Compact's guard compares the primed and
+\* unprimed largest run, and TLC chokes on priming a CHOOSE-bearing
+\* definition (owner' does not flow into it -- "owner is undefined").
+\* f-in-parameter form evaluates both directions cleanly.
 
-\* [p, p+n) lies inside the universe and every page is free
-IsFreeRun(p, n) ==
+\* [p, p+n) lies inside the universe and every page of f is free
+IsFreeRunIn(f, p, n) ==
     /\ p + n <= PAGE_COUNT
-    /\ \A i \in 0..(n-1) : FreePage(p + i)
+    /\ \A i \in 0..(n-1) : f[p + i] = FREE_PAGE
 
 \* Some contiguous free run of n pages exists -- what an allocation
-\* (admit / swap-in / growth) actually needs.  HasRun(n) can be FALSE
-\* while enough TOTAL free pages exist: the fragmentation signature
-\* the 2026-12-08d livelocks logged ("need 320 pages, 368 free").
-HasRun(n) ==
+\* (admit / swap-in / growth) actually needs.  HasRunIn(f, n) can be
+\* FALSE while enough TOTAL free pages exist: the fragmentation
+\* signature the 2026-12-08d livelocks logged ("need 320, 368 free").
+HasRunIn(f, n) ==
     /\ n <= PAGE_COUNT
-    /\ \E p \in 0..(PAGE_COUNT - n) : IsFreeRun(p, n)
+    /\ \E p \in 0..(PAGE_COUNT - n) : IsFreeRunIn(f, p, n)
 
-\* The largest contiguous free run (deterministic: exactly one n
-\* satisfies the conjunct for any owner).
-LargestFreeRun ==
-    CHOOSE n \in 0..PAGE_COUNT : HasRun(n) /\ ~HasRun(n + 1)
+\* The largest contiguous free run in placement f (deterministic:
+\* exactly one n satisfies the conjunct for any f).
+LargestRunIn(f) ==
+    CHOOSE n \in 0..PAGE_COUNT : HasRunIn(f, n) /\ ~HasRunIn(f, n + 1)
+
+FreePage(p) == owner[p] = FREE_PAGE
+
+IsFreeRun(p, n) == IsFreeRunIn(owner, p, n)
+
+HasRun(n) == HasRunIn(owner, n)
+
+LargestFreeRun == LargestRunIn(owner)
 
 \* Pages owned by r
 Owns(r) == {p \in 0..(PAGE_COUNT-1) : owner[p] = r}
@@ -469,7 +481,7 @@ Compact(r, p) ==
     /\ IsFreeRun(p, RunLen(r))
     /\ LET b == RunStart(r)
        IN /\ p # b
-          /\ LargestFreeRun' > LargestFreeRun
+          /\ LargestRunIn(owner') > LargestRunIn(owner)
           /\ owner' = MoveRun(r, b, p)
           /\ UNCHANGED <<queue, preempted, running, swapped, completed,
                           failed, kv_slots_used>>
