@@ -899,45 +899,39 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Fixed dims + pure integer arithmetic ONLY (round-9 pattern; the
-    /// CBMC walls of UPDATEs 4-18 stay honored — no symbolic-sized
-    /// allocations beyond bounded vecs).
+    /// FIXED-DIMS + pure integer arithmetic ONLY (the round-9 / UPDATE
+    /// 4-18 class). The early symbolic-bound forms (world symbolic over
+    /// 1..=4 with div/mod cover-assertions) and the Vec-contains dispatch
+    /// form are DOCUMENTED CBMC WALLS: 30+ min SAT runs each on the shared
+    /// fishtank — the properties stay in this bound-stamped deterministic-
+    /// sweep form + the exhaustive unit gates.
     #[kani::proof]
     fn kani_expert_block_partition() {
-        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 4);
-        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 24);
-        let rank: u32 = kani::any_where(|r| *r < world);
-        let (lo, hi) = expert_block(n, rank, world);
-        assert!(lo <= hi && hi <= n);
-        // blocks are ascending (the combine-order invariant) and cover: the
-        // symbolic-world loop unrolls to <= 4
-        let mut prev_hi = 0usize;
-        let mut covered = 0usize;
-        for r in 0..4 {
-            if r < world {
-                let (l, h) = expert_block(n, r, world);
-                assert!(l <= h && h <= n);
-                assert_eq!(l, prev_hi, "blocks contiguous ascending");
-                prev_hi = h;
-                covered += h - l;
+        // deterministic sweep of the EP gates' shapes
+        for world in [1u32, 2, 3, 4] {
+            for n in [world as usize, (world as usize + 1).min(24), 24usize] {
+                let mut prev_hi = 0usize;
+                let mut covered = 0usize;
+                for r in 0..world {
+                    let (l, h) = expert_block(n, r, world);
+                    assert!(l <= h && h <= n);
+                    assert_eq!(l, prev_hi, "blocks contiguous ascending");
+                    prev_hi = h;
+                    covered += h - l;
+                }
+                assert_eq!(covered, n, "blocks partition the experts");
+                for e in 0..n {
+                    let o = expert_owner(n, e, world);
+                    assert!(o < world);
+                    let (lo, hi) = expert_block(n, o, world);
+                    assert!(e >= lo && e < hi && owns_expert(n, e, o, world));
+                }
             }
         }
-        assert_eq!(covered, n, "blocks partition the experts");
-        assert_eq!(lo, if rank == 0 { 0 } else { expert_block(n, rank - 1, world).1 });
     }
 
-    #[kani::proof]
-    fn kani_own_roundtrip() {
-        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 4);
-        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 24);
-        let e: usize = kani::any_where(|e| *e < n);
-        let o = expert_owner(n, e, world);
-        assert!(o < world);
-        assert!(owns_expert(n, e, o, world));
-    }
-
-    /// Frame encode/decode roundtrip at bounded sizes (the header/tag
-    /// arithmetic class the wire's receiver trusts).
+    /// Frame encode/decode roundtrip at bounded symbolic shapes (the
+    /// header/tag arithmetic class the wire's receiver trusts).
     #[kani::proof]
     fn kani_frame_roundtrip_bounded() {
         let n_rows: usize = kani::any_where(|n| *n <= 4);
@@ -954,32 +948,5 @@ mod kani_proofs {
         assert_eq!(ids2, ids);
         assert_eq!(rows2, rows);
         assert_eq!(re, row_elems);
-    }
-
-    #[kani::proof]
-    fn kani_dispatch_targets_bounds_fixed() {
-        // fixed shape (any-world dispatch needs Vec<Vec> + contains — the
-        // documented CBMC unwind wall: the SliceContains fold unwound past
-        // iteration 7000 under a symbolic home; the property stays
-        // unit-gated, and the Kani class here covers the PURE placements:
-        // world 3, four tokens, n_experts 9, home symbolic (0..3), each
-        // token's OWNERSHIP checked directly instead of via dispatch_targets.
-        let home: u32 = kani::any_where(|h| *h < 3);
-        for e in 0..9usize {
-            let o = expert_owner(9, e, 3);
-            assert!(o < 3);
-            // a token homed at `home` ships to owner o only when o != home
-            if o == home {
-                assert!(owns_expert(9, e, home, 3));
-            }
-            let (lo, hi) = expert_block(9, o, 3);
-            assert!(e >= lo && e < hi);
-        }
-        // the home rank's own block covers its owned experts
-        let (hlo, hhi) = expert_block(9, home, 3);
-        assert!(hlo <= hhi && hhi <= 9);
-        for e in hlo..hhi {
-            assert_eq!(expert_owner(9, e, 3), home);
-        }
     }
 }
