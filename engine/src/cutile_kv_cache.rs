@@ -2082,7 +2082,7 @@ mod tests {
         {
             let mut p = pool.lock().unwrap();
             let k1 = p.alloc_pages_exact(36, 20).unwrap(); // keeper [36,56)
-            p.free_pages_alloc(Run { start: 20, pages: 16 }); // sliver [20,36)
+            // (the carve leaves the [20,36) sliver free naturally)
             let r2 = p.alloc_pages_exact(56, 20).unwrap(); // (will be freed: hole)
             let k2 = p.alloc_pages_exact(76, 168).unwrap(); // keeper [76,244)
             p.free_pages_alloc(r2); // free the [56,76) hole -> 16+20+12 free
