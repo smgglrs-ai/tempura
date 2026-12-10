@@ -838,3 +838,90 @@ mod tests {
         assert_eq!(t1[2], vec![4usize]);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Fixed dims + pure integer arithmetic ONLY (round-9 pattern; the
+    /// CBMC walls of UPDATEs 4-18 stay honored — no symbolic-sized
+    /// allocations beyond bounded vecs).
+    #[kani::proof]
+    fn kani_expert_block_partition() {
+        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 6);
+        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 32);
+        let rank: u32 = kani::any_where(|r| *r < world);
+        let (lo, hi) = expert_block(n, rank, world);
+        assert!(lo <= hi && hi <= n);
+        // every expert has exactly one owner; blocks are ascending and
+        // contiguous (the combine-order invariant).
+        let mut covered = 0usize;
+        let mut prev_hi = 0usize;
+        for r in 0..world {
+            let (l, h) = expert_block(n, r, world);
+            assert!(l <= h && h <= n);
+            assert_eq!(l, prev_hi, "blocks contiguous ascending");
+            prev_hi = h;
+            covered += h - l;
+        }
+        assert_eq!(covered, n, "blocks partition the experts");
+        assert_eq!(hi, prev_hi_for(n, world, rank));
+        fn prev_hi_for(n: usize, world: u32, rank: u32) -> usize {
+            if rank == 0 { 0 } else { expert_block(n, rank - 1, world).1 }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_own_roundtrip() {
+        let world: u32 = kani::any_where(|w| *w >= 1 && *w <= 6);
+        let n: usize = kani::any_where(|n| *n >= world as usize && *n <= 32);
+        let e: usize = kani::any_where(|e| *e < n);
+        let o = expert_owner(n, e, world);
+        assert!(o < world);
+        assert!(owns_expert(n, e, o, world));
+    }
+
+    /// Frame encode/decode roundtrip at bounded sizes (the header/tag
+    /// arithmetic class the wire's receiver trusts).
+    #[kani::proof]
+    fn kani_frame_roundtrip_bounded() {
+        let n_rows: usize = kani::any_where(|n| *n <= 4);
+        let row_elems: usize = kani::any_where(|r| *r >= 1 && *r <= 4);
+        let ids: Vec<u32> = (0..n_rows).map(|i| i as u32 * 3).collect();
+        let rows: Vec<f32> = (0..n_rows * row_elems)
+            .map(|i| crate::schedule::prng_f32(7, 3, i as usize))
+            .collect();
+        let meta: u64 = kani::any();
+        let f = frame_bytes(meta, &ids, &rows, row_elems);
+        assert_eq!(f.len(), frame_len(n_rows, row_elems));
+        let (m2, ids2, rows2, re) = frame_parse(&f);
+        assert_eq!(m2, meta);
+        assert_eq!(ids2, ids);
+        assert_eq!(rows2, rows);
+        assert_eq!(re, row_elems);
+    }
+
+    #[kani::proof]
+    fn kani_dispatch_targets_bounds_fixed() {
+        // fixed shape (any-world dispatch would need a Vec<Vec> builder —
+        // the bounded harness pins world 3, four tokens, n_experts 9)
+        let s0: &[usize] = &[1, 4, 8];
+        let s1: &[usize] = &[2];
+        let s2: &[usize] = &[8, 8, 6];
+        let s3: &[usize] = &[0, 2];
+        let sel: [&[usize]; 4] = [s0, s1, s2, s3];
+        let home: u32 = kani::any_where(|h| *h < 3);
+        let t = dispatch_targets(9, 3, home, &sel);
+        assert_eq!(t.len(), 3);
+        for (dst, toks) in t.iter().enumerate() {
+            if dst == home as usize {
+                assert!(toks.is_empty(), "never ship to self");
+            }
+            for &tok in toks {
+                assert!(tok < 4);
+                assert_ne!(tok as u32 % 3, dst as u32 % 3, "home rows only");
+                assert!(sel[tok].iter().any(|&e| expert_owner(9, e, 3) == dst as u32));
+            }
+        }
+    }
+}
