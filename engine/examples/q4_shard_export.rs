@@ -4,18 +4,23 @@
 //! writes each rank's EXPERT SHARD as its own loadable GGUF: the rank's
 //! block of experts (block placement — `tp_ring::alltoall::expert_block`)
 //! plus every replicated tensor (attention/GDN/HC/PLE/router/shared
-//! expert). It splices at the RAW FILE level (the KV section copied
-//! verbatim, the kept tensor infos rewritten with fresh offsets, the raw
-//! quantized bytes copied extent-for-extent) — no dequant/requant, no
-//! format drift; the shard loads through the ordinary
-//! `GgufLoader::from_file_quantized` path.
+//! expert). It splices at the RAW FILE level (the metadata section copied
+//! verbatim from shard 1, the kept tensor infos rewritten with fresh
+//! offsets, the raw quantized bytes copied extent-for-extent) — no
+//! dequant/requant, no format drift; the shard loads through the ordinary
+//! `GgufLoader::from_file_quantized` path. Handles SINGLE-GGUF and
+//! SPLIT (`prefix-NNNNN-of-MMMMM.gguf`) inputs alike (split inputs are
+//! the canonical Qwen4-35B-A3B-UD-Q4_K_M: ~17.6k per-expert tensors —
+//! the merged `model.gguf` variant FUSES experts into per-layer tensors
+//! and cannot be expert-sliced by name; the split form is required).
 //!
 //! `--verify` gates the export the way the round demands: shard-vs-full
 //! equality ON THE LOADER PATH (both loaded mmap-typed, every replicated
-//! + owned tensor bit-exact, every foreign expert ABSENT in the shard).
+//! + owned tensor bit-exact, every foreign expert ABSENT).
 //!
 //! Usage:
 //!   q4_shard_export --in model.gguf --world 3 --rank R --out shard.gguf [--verify]
+use std::io::Write as _;
 use std::path::Path;
 
 fn expert_id_of(name: &str) -> Option<usize> {
@@ -39,15 +44,19 @@ fn parse_args() -> Args {
     let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false };
     let mut i = 0;
     while i < argv.len() {
+        let take = |i: &mut usize| -> String {
+            *i += 1;
+            argv[*i].clone()
+        };
         match argv[i].as_str() {
-            "--in" => a.input = argv[i + 1].clone(),
-            "--world" => a.world = argv[i + 1].parse().unwrap(),
-            "--rank" => a.rank = argv[i + 1].parse().unwrap(),
-            "--out" => a.out = argv[i + 1].clone(),
+            "--in" => a.input = take(&mut i),
+            "--world" => a.world = take(&mut i).parse().unwrap(),
+            "--rank" => a.rank = take(&mut i).parse().unwrap(),
+            "--out" => a.out = take(&mut i),
             "--verify" => a.verify = true,
             other => panic!("unknown arg {other}"),
         }
-        i += 2.min(argv.len() - i);
+        i += 1;
     }
     assert!(!a.input.is_empty() && !a.out.is_empty(), "need --in and --out");
     a
@@ -73,7 +82,7 @@ fn rd_str(b: &[u8], o: &mut usize) -> String {
     s
 }
 
-/// GGUF value-type byte size (advances `o` past the value).
+/// GGUF value skipper (advances `o` past the value).
 fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     match t {
         0 | 1 | 7 => *o += 1,               // u8, i8, bool
@@ -100,146 +109,239 @@ fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     }
 }
 
-struct Info {
+struct ShardInfo {
     name: String,
     dims: Vec<u64>,
     dtype: u32,
-    offset: u64,
     bytes: usize,
+    /// (shard index, absolute byte offset within that shard's file)
+    src: (usize, usize),
 }
 
-fn main() {
-    let a = parse_args();
-    let (lo, hi) = tp_ring::alltoall::expert_block(usize::MAX, a.rank, a.world);
-    let _ = (lo, hi);
-    // block over n_experts: parsed below
-    let src = std::fs::read(std::path::PathBuf::from(&a.input))
-        .map_err(|e| format!("read {}: {e}", a.input))
-        .unwrap_or_else(|e| panic!("{e}"));
-    eprintln!("source {} loaded ({} B)", a.input, src.len());
+/// One parsed GGUF shard (header + tensor-infos; data accessed by slice).
+struct ParsedShard {
+    bytes: memmap2::Mmap,
+    infos: Vec<ShardInfo>,
+}
 
-    // header
+fn parse_shard(bytes: memmap2::Mmap) -> ParsedShard {
+    let b: &[u8] = &bytes;
     let mut o = 0usize;
-    assert_eq!(rd_u32(&src, &mut o), GGUF_MAGIC, "not a gguf");
-    let ver = rd_u32(&src, &mut o);
+    assert_eq!(rd_u32(b, &mut o), GGUF_MAGIC, "not a gguf");
+    let ver = rd_u32(b, &mut o);
     assert_eq!(ver, 3, "gguf v3 only");
-    let n_tensors = rd_u64(&src, &mut o) as usize;
-    let n_kv = rd_u64(&src, &mut o) as usize;
-    let kv_start = o;
+    let n_tensors = rd_u64(b, &mut o) as usize;
+    let n_kv = rd_u64(b, &mut o) as usize;
+    let _ = n_kv;
     for _ in 0..n_kv {
-        rd_str(&src, &mut o);
-        let t = rd_u32(&src, &mut o);
-        skip_value(&src, &mut o, t);
+        rd_str(b, &mut o);
+        let t = rd_u32(b, &mut o);
+        skip_value(b, &mut o, t);
     }
-    let kv_bytes = src[kv_start..o].to_vec();
-
     let mut infos = Vec::with_capacity(n_tensors);
+    let mut offsets = Vec::with_capacity(n_tensors);
     for _ in 0..n_tensors {
-        let name = rd_str(&src, &mut o);
-        let n_dims = rd_u32(&src, &mut o) as usize;
+        let name = rd_str(b, &mut o);
+        let n_dims = rd_u32(b, &mut o) as usize;
         let mut dims = Vec::with_capacity(n_dims);
         for _ in 0..n_dims {
-            dims.push(rd_u64(&src, &mut o));
+            dims.push(rd_u64(b, &mut o));
         }
-        let dtype = rd_u32(&src, &mut o);
-        let offset = rd_u64(&src, &mut o);
-        infos.push(Info { name, dims, dtype, offset, bytes: 0 });
+        let dtype = rd_u32(b, &mut o);
+        let offset = rd_u64(b, &mut o) as usize;
+        offsets.push(offset);
+        infos.push(ShardInfo { name, dims, dtype, bytes: 0, src: (0, 0) });
     }
     let data_start = o.div_ceil(ALIGNMENT) * ALIGNMENT;
     // extents by offset adjacency (the loader's own robustness trick)
     let mut order: Vec<usize> = (0..infos.len()).collect();
-    order.sort_by_key(|&i| infos[i].offset);
+    order.sort_by_key(|&i| offsets[i]);
     for k in 0..order.len() {
         let idx = order[k];
         let end = if k + 1 < order.len() {
-            infos[order[k + 1]].offset as usize
+            offsets[order[k + 1]]
         } else {
-            src.len() - data_start
+            b.len() - data_start
         };
-        infos[idx].bytes = end - infos[idx].offset as usize;
+        infos[idx].bytes = end - offsets[idx];
+        infos[idx].src = (0, data_start + offsets[idx]);
     }
+    ParsedShard { bytes, infos }
+}
 
-    // n_experts (from the KV via the config parser)
-    let gguf =
-        tempura_engine::gguf_loader::GgufLoader::from_file_quantized(Path::new(&a.input))
-            .expect("parse source (config)");
-    let n_experts = gguf.config.n_experts;
-    println!(
-        "source: {} tensors, {} kv, n_experts={}, h={}",
-        infos.len(),
-        n_kv,
-        n_experts,
-        gguf.config.hidden_size
-    );
+/// Detect `-NNNNN-of-MMMMM.gguf` and return the shard paths (empty = not
+/// split).
+fn split_shards(path: &str) -> Vec<String> {
+    let p = std::path::Path::new(path);
+    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some(stem) = fname.strip_suffix(".gguf") else { return vec![] };
+    let Some(of_idx) = stem.rfind("-of-") else { return vec![] };
+    if stem[..of_idx]
+        .rsplit('-')
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_none()
+    {
+        return vec![];
+    }
+    let Ok(total): Result<usize, _> = stem[of_idx + 4..].parse() else {
+        return vec![];
+    };
+    let Some(last_dash) = stem[..of_idx].rfind('-') else {
+        return vec![];
+    };
+    let prefix = &stem[..last_dash];
+    let dir = match p.parent() {
+        Some(d) => d.to_path_buf(),
+        None => std::path::PathBuf::from("."),
+    };
+    (1..=total)
+        .map(|i| dir.join(format!("{prefix}-{:05}-of-{total:05}.gguf")).to_string_lossy().into_owned())
+        .collect()
+}
+
+fn main() {
+    let a = parse_args();
+    let files = split_shards(&a.input);
+    let files: Vec<String> = if files.is_empty() { vec![a.input.clone()] } else { files };
+    eprintln!("source shards: {:?}", files);
+
+    // the n_experts from the config (shard 1's KV is complete)
+    let n_experts = {
+        let g = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(
+            Path::new(files.first().unwrap()),
+        )
+        .expect("parse source (config)");
+        println!(
+            "source: arch={:?} layers={} h={} n_experts={} k={}",
+            g.config.architecture,
+            g.config.num_layers,
+            g.config.hidden_size,
+            g.config.n_experts,
+            g.config.n_experts_used
+        );
+        g.config.n_experts
+    };
     let (elo, ehi) = tp_ring::alltoall::expert_block(n_experts, a.rank, a.world);
     println!("rank {} of {} owns experts [{elo}, {ehi})", a.rank, a.world);
 
-    // filter
-    let kept: Vec<&Info> = infos
-        .iter()
-        .filter(|t| match expert_id_of(&t.name) {
-            Some(e) => e >= elo && e < ehi,
-            None => true,
-        })
-        .collect();
-    let dropped = infos.len() - kept.len();
+    // parse every shard (mmap); keep-list across all of them
+    let mut shards: Vec<ParsedShard> = Vec::with_capacity(files.len());
+    let mut total_infos = 0usize;
+    let mut kept: Vec<(usize, usize)> = Vec::new(); // (shard idx, info idx)
+    for (si, f) in files.iter().enumerate() {
+        let file = std::fs::File::open(f).expect("open shard");
+        let mm = unsafe { memmap2::Mmap::map(&file) }.expect("mmap shard");
+        let mut p = parse_shard(mm);
+        for (ii, t) in p.infos.iter().enumerate() {
+            total_infos += 1;
+            let keep = match expert_id_of(&t.name) {
+                Some(e) => e >= elo && e < ehi,
+                None => true,
+            };
+            if keep {
+                kept.push((si, ii));
+            }
+        }
+        shards.push(p);
+    }
+    let dropped = total_infos - kept.len();
+    println!(
+        "{} tensors in source, keeping {} (dropping {} foreign-expert)",
+        total_infos,
+        kept.len(),
+        dropped
+    );
+
     // layout
+    let kv_bytes: Vec<u8> = {
+        // shard 1's entire metadata section, verbatim
+        let b: &[u8] = &shards[0].bytes;
+        let mut o = 0usize;
+        assert_eq!(rd_u32(b, &mut o), GGUF_MAGIC);
+        rd_u32(b, &mut o);
+        let _n_tensors = rd_u64(b, &mut o);
+        let n_kv = rd_u64(b, &mut o) as usize;
+        let kv_start = o;
+        for _ in 0..n_kv {
+            rd_str(b, &mut o);
+            let t = rd_u32(b, &mut o);
+            skip_value(b, &mut o, t);
+        }
+        b[kv_start..o].to_vec()
+    };
+    let n_kv: u64 = {
+        let b: &[u8] = &shards[0].bytes;
+        let mut o = 8usize;
+        rd_u64(b, &mut o)
+    };
+    let mut hdr: Vec<u8> = Vec::new();
+    hdr.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(kept.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&n_kv.to_le_bytes());
+    hdr.extend_from_slice(&kv_bytes);
+    // infos with fresh relative offsets
     let mut rel = 0usize;
-    let mut laid: Vec<(&Info, usize, usize)> = Vec::with_capacity(kept.len()); // (info, rel, src_abs)
-    for t in &kept {
+    let mut rels = Vec::with_capacity(kept.len());
+    for &(si, ii) in &kept {
+        let t = &shards[si].infos[ii];
         let base = rel.div_ceil(ALIGNMENT) * ALIGNMENT;
-        laid.push((t, base, data_start + t.offset as usize));
+        rels.push(base);
         rel = base + t.bytes;
     }
-    let total_data = rel;
-
-    // write
-    let mut out: Vec<u8> = Vec::with_capacity(kv_bytes.len() + 64 * laid.len() + total_data);
-    out.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
-    out.extend_from_slice(&3u32.to_le_bytes());
-    out.extend_from_slice(&(laid.len() as u64).to_le_bytes());
-    out.extend_from_slice(&(n_kv as u64).to_le_bytes());
-    out.extend_from_slice(&kv_bytes);
-    for (t, rel_off, _) in &laid {
-        out.extend_from_slice(&(t.name.len() as u64).to_le_bytes());
-        out.extend_from_slice(t.name.as_bytes());
-        out.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+    for (k, &(si, ii)) in kept.iter().enumerate() {
+        let t = &shards[si].infos[ii];
+        hdr.extend_from_slice(&(t.name.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(t.name.as_bytes());
+        hdr.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
         for d in &t.dims {
-            out.extend_from_slice(&d.to_le_bytes());
+            hdr.extend_from_slice(&d.to_le_bytes());
         }
-        out.extend_from_slice(&t.dtype.to_le_bytes());
-        out.extend_from_slice(&(*rel_off as u64).to_le_bytes());
+        hdr.extend_from_slice(&t.dtype.to_le_bytes());
+        hdr.extend_from_slice(&(rels[k] as u64).to_le_bytes());
     }
-    // data_start in THIS file: aligned up from the end of the infos — the
-    // loader's own formula (so its data_start == hdr_len here)
-    while out.len() % ALIGNMENT != 0 {
-        out.push(0);
+    while hdr.len() % ALIGNMENT != 0 {
+        hdr.push(0);
     }
-    let hdr_len = out.len();
-    use std::io::Write as _;
+    let hdr_len = hdr.len();
+
+    // stream-write
     let mut f = std::fs::File::create(&a.out).expect("create out");
-    f.write_all(&out).expect("write header");
+    f.write_all(&hdr).expect("write header");
     let mut pos = hdr_len as u64;
     let pad = [0u8; ALIGNMENT];
-    for (t, rel_off, src_abs) in &laid {
-        let want = hdr_len as u64 + *rel_off as u64;
+    let mut copied: u64 = 0;
+    for (k, &(si, ii)) in kept.iter().enumerate() {
+        let t = &shards[si].infos[ii];
+        let want = hdr_len as u64 + rels[k] as u64;
         while pos < want {
             let n = (want - pos).min(ALIGNMENT as u64) as usize;
             f.write_all(&pad[..n]).unwrap();
             pos += n as u64;
         }
-        f.write_all(&src[*src_abs..*src_abs + t.bytes])
-            .expect("write tensor");
-        pos += t.bytes as u64;
+        let (abs, len) = (t.src.1, t.bytes);
+        let src: &[u8] = &shards[si].bytes[abs..abs + len];
+        // stream in 64 MiB chunks (write_all on huge slices is fine, but
+        // keep the mmap read window bounded)
+        let mut off = 0usize;
+        while off < len {
+            let n = (len - off).min(64 << 20);
+            f.write_all(&src[off..off + n]).expect("write tensor data");
+            off += n;
+        }
+        pos += len as u64;
+        copied += len as u64;
     }
+    let _ = &mut copied;
     println!(
-        "wrote {}: {} of {} tensors (dropped {} foreign-expert tensors), {:.2} GiB",
+        "wrote {}: {} tensors, {:.2} GiB (experts [{elo},{ehi}) of {n_experts}, world {})",
         a.out,
-        laid.len(),
-        infos.len(),
-        dropped,
-        pos as f64 / (1 << 30) as f64
+        kept.len(),
+        pos as f64 / (1 << 30) as f64,
+        a.world
     );
+    drop(shards); // close mmaps
     drop(f);
 
     if a.verify {
@@ -249,7 +351,13 @@ fn main() {
 
 fn verify(src: &str, shard: &str, n_experts: usize, rank: u32, world: u32) {
     use tempura_engine::gguf_loader::GgufLoader;
-    let full = GgufLoader::from_file_quantized(Path::new(src)).expect("load full");
+    let files = split_shards(src);
+    let full = if files.is_empty() {
+        GgufLoader::from_file_quantized(Path::new(src)).expect("load full")
+    } else {
+        GgufLoader::from_path_quantized(Path::new(files.first().unwrap()))
+            .expect("load full (split)")
+    };
     let sh = GgufLoader::from_file_quantized(Path::new(shard)).expect("load shard");
     let fq = full.to_quantized_weights();
     let sq = sh.to_quantized_weights();
@@ -257,12 +365,11 @@ fn verify(src: &str, shard: &str, n_experts: usize, rank: u32, world: u32) {
     let mut n_typed = 0usize;
     let mut n_f32 = 0usize;
     for name in fq.all_typed_names() {
-        let e = expert_id_of(&name);
-        match e {
+        match expert_id_of(&name) {
             Some(exp) if !(exp >= elo && exp < ehi) => continue, // foreign
             _ => {}
         }
-        let (fdt, fb) = fq.get_typed(&name).expect("full typed");
+        let (fdt, fb) = fq.get_typed(&name).unwrap_or_else(|| panic!("full typed {name}"));
         match sq.get_typed(&name) {
             Some((sdt, sb)) => {
                 assert_eq!(fdt, sdt, "{name}: dtype");
@@ -273,8 +380,7 @@ fn verify(src: &str, shard: &str, n_experts: usize, rank: u32, world: u32) {
         }
     }
     for name in fq.f32_tensor_names() {
-        let e = expert_id_of(&name);
-        match e {
+        match expert_id_of(&name) {
             Some(exp) if !(exp >= elo && exp < ehi) => continue,
             _ => {}
         }
@@ -287,19 +393,18 @@ fn verify(src: &str, shard: &str, n_experts: usize, rank: u32, world: u32) {
             None => panic!("shard missing f32 tensor {name}"),
         }
     }
-    // foreign experts must be ABSENT
-    let mut n_absent = 0usize;
+    let mut n_mine = 0usize;
     for name in sq.all_typed_names() {
         if let Some(exp) = expert_id_of(&name) {
             assert!(
                 exp >= elo && exp < ehi,
                 "shard contains FOREIGN expert tensor {name}"
             );
-            n_absent += 1;
+            n_mine += 1;
         }
     }
     println!(
         "EXPORT-VERIFY rank {rank}: {n_typed} typed + {n_f32} f32 tensors bit-exact vs full; \
-         shard holds {n_absent} expert tensors, all in block [{elo}, {ehi})"
+         shard holds {n_mine} expert tensors, all in block [{elo}, {ehi})"
     );
 }
