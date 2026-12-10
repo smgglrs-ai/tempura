@@ -142,9 +142,9 @@ static TABLE: OnceLock<[TypeKernels; N_TYPES]> = OnceLock::new();
 /// The Q4K, Q5K and Q6K slots are chosen HERE, once per process (wave-1
 /// steps 6/7/8):
 ///  - default on an AVX2+FMA host: the AVX2 dot routes (unchanged hot
-///    path -- Q4K's compile-time `vec_dot_avx2` dispatch whose arm this
-///    host selects, Q5K's raw `ggml_vec_dot_q5_k_q8_k`, Q6K's
-///    `vec_dot_avx2` compile-time dispatch);
+///    path -- Q4K's `vec_dot_avx2` dispatch whose arm this host selects
+///    (the vnni sub-choice is the runtime avxvnni probe), Q5K's raw
+///    `ggml_vec_dot_q5_k_q8_k`, Q6K's `vec_dot_avx2` dispatch);
 ///  - `TEMPURA_NO_AVX2_Q5K=1` / `TEMPURA_NO_AVX2_Q6K=1`: the scalar
 ///    registry arm (the per-family bisect);
 ///  - host without AVX2+FMA: the scalar registry arm. This closes the
@@ -398,7 +398,7 @@ mod tests {
 
     /// The wave-1 step-7 Q6_K lane-reassociation counterexample, in the
     /// VNNI-DISCRIMINATING form: the table slot's default arm is the
-    /// compile-time `vec_dot_q6_k_q8_k_dispatch`, and on this build
+    /// vnni-probed `vec_dot_q6_k_q8_k_dispatch`, and on this host
     /// (target-cpu=native Lunar Lake, avx_vnni) that resolves to
     /// `vec_dot_q6_k_q8_k_vnni` -- whose f32 structure is the INVERSE
     /// class (one fully sequential per-block chain vs the scalar twin's
@@ -622,7 +622,7 @@ mod tests {
 
     /// Runs the CE rows through the TY_Q4K table slot and asserts the
     /// arm the env selected: bisected -> SCALAR 1.0; default -> the
-    /// compile-time dispatch value 0.0 (BOTH the avxvnni arm and the
+    /// vnni-probed dispatch value 0.0 (BOTH the avxvnni arm and the
     /// plain avx2 twin absorb-and-cancel on this input -- the lane
     /// grouping is shared -- so a wrong-arm answer cannot pass either
     /// child; the avx512 dispatch arm is OUT of the step-8 scope on

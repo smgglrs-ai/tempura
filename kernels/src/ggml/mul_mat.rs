@@ -1047,7 +1047,7 @@ mod tests {
 
     /// The Q6_K counterexample rows in the MIXED-TWIN form (wave-1 step 7):
     /// vec_dot_best's Q6K arm calls the raw `vec_dot_q6_k_q8_k_avx2`
-    /// directly (runtime-detected, NOT the compile-time dispatch -- whose
+    /// directly (runtime-detected, NOT the vnni-probed dispatch -- whose
     /// vnni arm this host would otherwise route), so the scalar/AVX2
     /// pair discriminates 1.0/0.0 (see
     /// vec_dot_avx2::tests::avx2_q6_k_lane_reassociation_counterexample).
@@ -1145,7 +1145,7 @@ mod tests {
 
     /// The Q4_K lane-CE rows in the raw-twin form (vec_dot_best's Q4K
     /// arm calls the raw `vec_dot_q4_k_q8_k_avx2` directly,
-    /// runtime-detected -- NOT the compile-time dispatch whose vnni
+    /// runtime-detected -- NOT the vnni-probed dispatch whose vnni
     /// arm this host would otherwise route): scalar 1.0, twin 0.0.
     #[cfg(target_arch = "x86_64")]
     fn q4k_bisect_counterexample_rows() -> (Vec<u8>, Vec<u8>) {

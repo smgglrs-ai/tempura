@@ -671,7 +671,29 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni_pair(
     )
 }
 
-/// Dispatch pair dot product -- uses VNNI when available, falls back to two scalar calls.
+/// The runtime avx-vnni probe governing the VEX-vnni sub-choices inside
+/// the translation `*dispatch*` wrappers below (the moved-binary SIGILL
+/// class -- the 94177ca precedent on the tempura-native side, applied
+/// here to the interiors wave-1 step 8 left compile-time): a
+/// target-cpu=native binary built on an avx_vnni host and carried to an
+/// avx2+fma host WITHOUT vnni passes every outer runtime probe and would
+/// fault at the first VEX-encoded vpdpbusd. Only "avxvnni" gates the
+/// arm: avx512vnni does NOT imply the VEX form (Cooper Lake class), so
+/// the old `any(avxvnni, avx512vnni)` cfg sub-choice was an overgrant.
+/// The vnni variants compile on every x86_64 build (`#[target_feature(
+/// enable)]` does not require the build feature), so the probe alone
+/// routes them. Hoisted OnceLock -- the wrappers are per-dot calls (the
+/// q6k_avx2_arm_enabled shape, zero per-dot cost). The avx-512 (EVEX)
+/// arms stay compile-time-selected: no fleet host builds avx512, so no
+/// moved-binary realization exists for them (recorded).
+#[cfg(target_arch = "x86_64")]
+fn avxvnni_detected() -> bool {
+    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| is_x86_feature_detected!("avxvnni"))
+}
+
+/// Dispatch pair dot product -- uses VNNI when the runtime probe fires,
+/// falls back to two scalar/dispatch calls otherwise.
 #[inline(always)]
 #[allow(unreachable_code)]
 pub fn vec_dot_q4_k_q8_k_dispatch_pair(
@@ -680,9 +702,11 @@ pub fn vec_dot_q4_k_q8_k_dispatch_pair(
     x1: &[BlockQ4K],
     y: &[BlockQ8K],
 ) -> (f32, f32) {
-    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        return unsafe { vec_dot_q4_k_q8_k_vnni_pair(n, x0, x1, y) };
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q4_k_q8_k_vnni_pair(n, x0, x1, y) };
+        }
     }
     (
         vec_dot_q4_k_q8_k_dispatch(n, x0, y),
@@ -847,9 +871,11 @@ pub fn vec_dot_q4k_q8k_dispatch_4x2(
     a2: &[BlockQ8K],
     a3: &[BlockQ8K],
 ) -> [[f32; 2]; 4] {
-    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        return unsafe { vec_dot_q4k_q8k_4x2_vnni(n, w0, w1, a0, a1, a2, a3) };
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q4k_q8k_4x2_vnni(n, w0, w1, a0, a1, a2, a3) };
+        }
     }
     let p0 = vec_dot_q4_k_q8_k_dispatch_pair(n, w0, w1, a0);
     let p1 = vec_dot_q4_k_q8_k_dispatch_pair(n, w0, w1, a1);
@@ -1309,11 +1335,11 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2Vec
 /// Tier-B marker for `vec_dot_q6_k_q8_k_avx2` (an x86 production arm for
 /// Q6_K dots -- BUT reachability is seam-specific, wave-1 step-7 finding:
 /// it is reached ONLY by mul_mat::vec_dot_best's runtime-detected Q6K arm
-/// on any AVX2+FMA host; the compile-time `vec_dot_q6_k_q8_k_dispatch`
-/// prefers the `avxvnni`/`avx512vnni` variants whenever the build carries
-/// those target features -- a target-cpu=native Lunar Lake build has
-/// avx_vnni, so the kernel_table TY_Q6K slot routes `*_vnni`, NOT this
-/// fn; see VnniVecDotQ6_KQ8_K below). Same deal as the Q4_0/Q8_0 rows
+/// on any AVX2+FMA host; the vnni-probed `vec_dot_q6_k_q8_k_dispatch`
+/// prefers the `avxvnni` variant whenever the HOST has avx-vnni (any
+/// x86_64 build -- a target-cpu=native Lunar Lake host among them), so
+/// the kernel_table TY_Q6K slot routes `*_vnni`, NOT this fn; see
+/// VnniVecDotQ6_KQ8_K below). Same deal as the Q4_0/Q8_0 rows
 /// above: exact integer stage, DIFFERENT f32 lane assignment than both
 /// the scalar twin (lane l takes elements {16g+l, 16g+8+l}) and the
 /// quants_llama Q6_K translation (sumi lane k takes elements
@@ -1344,9 +1370,10 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2Vec
 
 /// Tier-B marker for `vec_dot_q6_k_q8_k_vnni` (and its two-output
 /// `vec_dot_q6_k_q8_k_vnni_pair` sibling -- bit-identical per output to
-/// the single by test): the dispatch-preferred Q6_K dot on every
-/// avx_vnni-capable build (a target-cpu=native Lunar Lake host among
-/// them), reached via the kernel_table TY_Q6K slot ->
+/// the single by test): the dispatch-preferred Q6_K dot on every host
+/// the runtime avxvnni probe accepts (any x86_64 build; a
+/// target-cpu=native Lunar Lake host among them), reached via the
+/// kernel_table TY_Q6K slot ->
 /// quantized::q6k_preq_range_q8k -> vec_dot_q6_k_q8_k_dispatch _
 /// `TEMPURA_NO_AVX2_Q6K=1` bisects that seam to the scalar twin). The
 /// f32 structure is the INVERSE of the other two AVX2 bodies: a fully
@@ -1390,8 +1417,8 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for VnniVec
 /// per-block fmadd epilogue, same separate 4-lane acc_m mins chain;
 /// pinned by the identity tests below). Reachability is seam-specific:
 /// vec_dot_best's runtime-detected Q4K arm on any AVX2+FMA host, while
-/// the compile-time dispatch prefers vnni (see VnniVecDotQ4_KQ8_K) on
-/// avx_vnni builds. TWO f32 grouping classes vs the scalar twin (both
+/// the vnni-probed dispatch prefers vnni (see VnniVecDotQ4_KQ8_K) on
+/// avx-vnni hosts. TWO f32 grouping classes vs the scalar twin (both
 /// shared with the translation): the main-term lane assignment (scalar
 /// aux32[l] takes {l, l+8, l+16, l+24}; pinned scalar 1.0 vs AVX2 0.0)
 /// and the separate mins accumulator vs the scalar's interleaved
@@ -1422,7 +1449,8 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2Vec
 
 /// Tier-B marker for `vec_dot_q4_k_q8_k_vnni` (plus its pair and 4x2
 /// siblings -- bit-identical per output to the single by test): the
-/// dispatch-preferred Q4_K dot on every avx_vnni build (the
+/// dispatch-preferred Q4_K dot on every host the runtime avxvnni probe
+/// accepts (the
 /// kernel_table TY_Q4K slot via quantized::q4k_preq_range_q8k, the
 /// Q4kMnBlockJob/Q4kMnTiledJob batch arms, the q4k_prefill_gemm_range
 /// dispatch arms; `TEMPURA_NO_AVX2_Q4K=1` bisects the table seam to
@@ -1483,16 +1511,16 @@ pub fn vec_dot_q4_k_q8_k_dispatch(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f
             target_feature = "avx512vnni",
             target_feature = "avx512dq"
         )),
-        any(target_feature = "avxvnni", target_feature = "avx512vnni")
-    ))]
-    {
-        return unsafe { vec_dot_q4_k_q8_k_vnni(n, x, y) };
-    }
-    #[cfg(all(
-        not(any(target_feature = "avxvnni", target_feature = "avx512vnni")),
+        target_arch = "x86_64",
         all(target_feature = "avx2", target_feature = "fma")
     ))]
     {
+        // The vnni-vs-avx2 sub-choice is the runtime avxvnni probe (see
+        // avxvnni_detected) -- a vnni-feature build carried to a
+        // probe-false host falls to the avx2 arm instead of faulting.
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q4_k_q8_k_vnni(n, x, y) };
+        }
         return unsafe { vec_dot_q4_k_q8_k_avx2(n, x, y) };
     }
     super::vec_dot::vec_dot_q4_k_q8_k(n, x, y)
@@ -1709,15 +1737,16 @@ pub unsafe fn vec_dot_q6_k_q8_k_vnni_pair(
 #[inline(always)]
 #[allow(unreachable_code)]
 pub fn vec_dot_q6_k_q8_k_dispatch(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -> f32 {
-    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
-    {
-        return unsafe { vec_dot_q6_k_q8_k_vnni(n, x, y) };
-    }
     #[cfg(all(
-        not(any(target_feature = "avxvnni", target_feature = "avx512vnni")),
+        target_arch = "x86_64",
         all(target_feature = "avx2", target_feature = "fma")
     ))]
     {
+        // The vnni-vs-avx2 sub-choice is the runtime avxvnni probe (see
+        // avxvnni_detected) -- not the compile-time vnni feature.
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q6_k_q8_k_vnni(n, x, y) };
+        }
         return unsafe { vec_dot_q6_k_q8_k_avx2(n, x, y) };
     }
     super::vec_dot::vec_dot_q6_k_q8_k(n, x, y)
@@ -1731,9 +1760,11 @@ pub fn vec_dot_q6_k_q8_k_dispatch_pair(
     x1: &[BlockQ6K],
     y: &[BlockQ8K],
 ) -> (f32, f32) {
-    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        return unsafe { vec_dot_q6_k_q8_k_vnni_pair(n, x0, x1, y) };
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q6_k_q8_k_vnni_pair(n, x0, x1, y) };
+        }
     }
     (
         vec_dot_q6_k_q8_k_dispatch(n, x0, y),
@@ -2360,8 +2391,9 @@ mod tests {
         );
         eprintln!("q6_k mixed-twin random fixture: rel={rel:.3e}");
 
-        // The vnni body (the dispatch-preferred arm on avx_vnni builds)
-        // at the same band -- covered by vec_dot_dispatch_vs_scalar_
+        // The vnni body (the dispatch-preferred arm on avx-vnni hosts,
+        // runtime-probed) at the same band -- covered by
+        // vec_dot_dispatch_vs_scalar_
         // registry at 1-64 blocks; this pins the 8-block shape locally.
         #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
         {
@@ -2455,7 +2487,7 @@ mod tests {
     }
 
     /// The two-output `vec_dot_q6_k_q8_k_vnni_pair` sibling (the live
-    /// Q6kMnTiledJob batch arm on avx_vnni builds) must be BIT-IDENTICAL
+    /// Q6kMnTiledJob batch arm on avx-vnni hosts) must be BIT-IDENTICAL
     /// per output to running the single twice -- the pair keeps the two
     /// sequential chains independent, so no cross-row reassociation
     /// exists. Checked on the vnni counterexample rows AND a seeded
@@ -2646,7 +2678,7 @@ mod tests {
             assert_eq!(vnni, 0.0, "vnni shares the lane grouping");
             assert_eq!(vnni.to_bits(), 0.0f32.to_bits());
             // The dispatch (the kernel_table TY_Q4K slot's arm on
-            // avx_vnni builds) routes the same class.
+            // avx-vnni hosts, runtime-probed) routes the same class.
             let d = vec_dot_q4_k_q8_k_dispatch(768, &x, &y);
             assert_eq!(d.to_bits(), vnni.to_bits());
             // Pair + 4x2 are bit-identical per output to the single.
@@ -2842,7 +2874,7 @@ mod tests {
     }
 
     /// The pair + 4x2 siblings (the Q4kMnTiledJob/Q4kMnBlockJob batch
-    /// arms on avx_vnni builds) must be BIT-IDENTICAL per output to
+    /// arms on avx-vnni hosts) must be BIT-IDENTICAL per output to
     /// running the vnni single: both keep per-output accumulator /
     /// mins chains independent (integer adds are exact regardless of
     /// order). Checked on both counterexample inputs AND seeded random
@@ -2957,6 +2989,109 @@ mod tests {
                     "dispatch_4x4 mismatch at r={rr} w={ww}"
                 );
             }
+        }
+    }
+
+    /// The dispatch interiors' vnni sub-choice is the RUNTIME avxvnni
+    /// probe (the moved-binary class closed per the 94177ca pattern; see
+    /// avxvnni_detected): whenever the probe fires -- on ANY x86_64
+    /// build, not merely builds carrying the avxvnni target feature --
+    /// every dispatch form must route the vnni arm BIT-EXACTLY. The
+    /// cfg-gated asserts above cover only vnni-feature builds; this pins
+    /// the probe-true route build-independently (the routing change the
+    /// probe introduces: a non-vnni build on a vnni host now routes
+    /// vnni, which cfg alone could never select). Probe-false routing
+    /// is BY CONSTRUCTION only: no fleet host can flip CPUID in
+    /// process, so the false arm is unexercisable here -- it falls to
+    /// the avx2/scalar arms, the value-proven side of kernel-verify's
+    /// registry (the range_raw precedent's vacuity recording).
+    #[test]
+    fn dispatch_vnni_subchoice_is_runtime_probed() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !avxvnni_detected() {
+                eprintln!("SKIP: host lacks avx-vnni (probe-false arm by-construction)");
+                return;
+            }
+            if cfg!(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            )) || !cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            {
+                // An avx512-feature build routes the compile-time EVEX
+                // arm; an avx2/fma-less build has no SIMD subtree.
+                eprintln!("SKIP: build routes outside the VEX-vnni sub-choice");
+                return;
+            }
+            use rand::Rng;
+            use rand::SeedableRng;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x51B11010);
+
+            // Q4K side: 8 seeded random weight blocks + two
+            // production-quantized activation rows.
+            let w4: Vec<BlockQ4K> = (0..8)
+                .map(|_| BlockQ4K {
+                    d: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                    dmin: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                    scales: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            let mk_act = |rng: &mut rand::rngs::StdRng| -> Vec<BlockQ8K> {
+                let src: Vec<f32> = (0..2048)
+                    .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                    .collect();
+                let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+                quantize_row_q8_k(&src, &mut y);
+                y
+            };
+            let a0 = mk_act(&mut rng);
+            let a1 = mk_act(&mut rng);
+
+            let v = unsafe { vec_dot_q4_k_q8_k_vnni(2048, &w4, &a0) };
+            assert_eq!(
+                vec_dot_q4_k_q8_k_dispatch(2048, &w4, &a0).to_bits(),
+                v.to_bits(),
+                "q4_k dispatch did not route the vnni arm under the probe"
+            );
+            let (p0, p1) = unsafe { vec_dot_q4_k_q8_k_vnni_pair(2048, &w4, &w4, &a0) };
+            let (d0, d1) = vec_dot_q4_k_q8_k_dispatch_pair(2048, &w4, &w4, &a0);
+            assert_eq!(d0.to_bits(), p0.to_bits());
+            assert_eq!(d1.to_bits(), p1.to_bits());
+            let r = unsafe { vec_dot_q4k_q8k_4x2_vnni(2048, &w4, &w4, &a0, &a1, &a1, &a1) };
+            let rd = vec_dot_q4k_q8k_dispatch_4x2(2048, &w4, &w4, &a0, &a1, &a1, &a1);
+            for rr in 0..4 {
+                for ww in 0..2 {
+                    assert_eq!(
+                        rd[rr][ww].to_bits(),
+                        r[rr][ww].to_bits(),
+                        "dispatch_4x2 did not route the vnni arm at r={rr} w={ww}"
+                    );
+                }
+            }
+
+            // Q6K side: 8 seeded random weight blocks (any byte pattern
+            // is a valid Q6K block) over the same activations.
+            let w6: Vec<BlockQ6K> = (0..8)
+                .map(|_| BlockQ6K {
+                    d: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                    ql: std::array::from_fn(|_| rng.random::<u8>()),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
+                    scales: std::array::from_fn(|_| rng.random::<i8>()),
+                })
+                .collect();
+            let v = unsafe { vec_dot_q6_k_q8_k_vnni(2048, &w6, &a0) };
+            assert_eq!(
+                vec_dot_q6_k_q8_k_dispatch(2048, &w6, &a0).to_bits(),
+                v.to_bits(),
+                "q6_k dispatch did not route the vnni arm under the probe"
+            );
+            let (p0, p1) = unsafe { vec_dot_q6_k_q8_k_vnni_pair(2048, &w6, &w6, &a0) };
+            let (d0, d1) = vec_dot_q6_k_q8_k_dispatch_pair(2048, &w6, &w6, &a0);
+            assert_eq!(d0.to_bits(), p0.to_bits());
+            assert_eq!(d1.to_bits(), p1.to_bits());
         }
     }
 
