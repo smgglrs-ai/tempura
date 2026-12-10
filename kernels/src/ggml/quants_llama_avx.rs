@@ -1,3 +1,13 @@
+//! REFERENCE-ONLY, NEVER-WIRED (the 2026-12-09 Phase 0 disposition): this
+//! file is the only IQ/MXFP4/NVFP4 SIMD in the tree (plain-AVX class) and
+//! the reference for a future IQ-SIMD wave -- zero production callers (the
+//! wave-1 step-6/7/8 audits re-verified the q4_k/q5_k/q6_k _avx vec_dots
+//! dead within it; they sit on the wave-2 dead-code list). Any fn wired
+//! later needs its own Tier-B admission (class measurement + counterexample
+//! pins, the wave-1 recipe) -- the 2026-12-09e IQ discriminator (44.8x
+//! pure-IQ prefill gap; SIMD alone still 6.8x short) sizes that wave: the
+//! lever is the panel/tiled mechanism, not dot kernels alone.
+//!
 //! Direct Rust translation of llama.cpp ggml/src/ggml-cpu/arch/x86/quants.c
 //! Plain AVX paths (#elif defined(__AVX__)) -- 128-bit split operations.
 

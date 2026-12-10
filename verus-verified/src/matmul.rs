@@ -1,8 +1,10 @@
 //! Verus-verified matrix multiply indexing -- unbounded proofs
 //!
-//! Proves standard GEMM indexing (A[i,p], B[p,j], O[i,j]) and tiled
-//! GEMM shared memory indexing for any valid matrix dimensions.
+//! Proves standard GEMM indexing (A[i,p], B[p,j], O[i,j]), tiled
+//! GEMM shared memory indexing, and the flat-index decomposition
+//! roundtrip (idx -> (idx/n, idx%n)) for any valid matrix dimensions.
 
+use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_bound};
 use vstd::prelude::*;
 
 verus! {
@@ -95,6 +97,51 @@ proof fn gpu_tiled_gemm_smem_index_in_bounds(
         assert(row * k_size + a_col < m_size * k_size)
             by (nonlinear_arith) requires row < m_size, a_col < k_size, k_size >= 1;
     }
+}
+
+// ============================================================================
+// Proof: flat-index decomposition roundtrip -- the mul_mat par_run closures
+// decompose the work index as row = idx/n, col = idx%n (wave-1 step 10).
+// For ALL m>=1, n>=1, idx < m*n: row < m, col < n, row*n + col == idx.
+// ============================================================================
+
+proof fn flat_index_decomposition_roundtrip(
+    m: nat,
+    n: nat,
+    idx: nat,
+)
+    requires
+        m >= 1,
+        n >= 1,
+        idx < m * n,
+    ensures ({
+        let row = idx / n;
+        let col = idx % n;
+        &&& row < m
+        &&& col < n
+        &&& row * n + col == idx
+    }),
+{
+    let row = idx / n;
+    let col = idx % n;
+
+    // Fundamental div/mod: idx == n * row + col and col < n.
+    lemma_fundamental_div_mod(idx as int, n as int);
+    lemma_mod_bound(idx as int, n as int);
+
+    // row < m: n*row <= idx < m*n, so n*row < m*n; with n >= 1 this
+    // forces row < m (row >= m would give idx >= m*n).
+    assert((n as int) * (row as int) < (m as int) * (n as int)) by (nonlinear_arith)
+        requires
+            (idx as int) == (n as int) * (row as int) + (col as int),
+            (idx as int) < (m as int) * (n as int);
+    assert(row < m) by (nonlinear_arith)
+        requires
+            (n as int) * (row as int) < (m as int) * (n as int),
+            (n as int) >= 1;
+    assert(row * n + col == idx) by (nonlinear_arith)
+        requires
+            (idx as int) == (n as int) * (row as int) + (col as int);
 }
 
 fn main() {}

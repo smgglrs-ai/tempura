@@ -3,6 +3,7 @@ use super::GgmlType;
 
 fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: GgmlType) {
     use super::blocks::*;
+    use super::vec_dot::cast_blocks;
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -31,22 +32,14 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             match weight_type {
                 GgmlType::Q4_0 if !no_avx2_dot => {
-                    let x = unsafe {
-                        std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ4_0, n / 32)
-                    };
-                    let y = unsafe {
-                        std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32)
-                    };
+                    let x = cast_blocks::<BlockQ4_0>(vx, n / 32);
+                    let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
                     *result = unsafe { super::vec_dot_avx2::vec_dot_q4_0_q8_0_avx2(n, x, y) };
                     return;
                 }
                 GgmlType::Q8_0 if !no_avx2_dot => {
-                    let x = unsafe {
-                        std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ8_0, n / 32)
-                    };
-                    let y = unsafe {
-                        std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32)
-                    };
+                    let x = cast_blocks::<BlockQ8_0>(vx, n / 32);
+                    let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
                     *result = unsafe { super::vec_dot_avx2::vec_dot_q8_0_q8_0_avx2(n, x, y) };
                     return;
                 }
@@ -64,23 +57,15 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
                             .unwrap_or(false)
                     });
                     if !no_avx2_q4k {
-                        let x = unsafe {
-                            std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ4K, n / 256)
-                        };
-                        let y = unsafe {
-                            std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256)
-                        };
+                        let x = cast_blocks::<BlockQ4K>(vx, n / 256);
+                        let y = cast_blocks::<BlockQ8K>(vy, n / 256);
                         *result = unsafe { super::vec_dot_avx2::vec_dot_q4_k_q8_k_avx2(n, x, y) };
                         return;
                     }
                 }
                 GgmlType::Q6K if !no_avx2_q6k => {
-                    let x = unsafe {
-                        std::slice::from_raw_parts(vx.as_ptr() as *const BlockQ6K, n / 256)
-                    };
-                    let y = unsafe {
-                        std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8K, n / 256)
-                    };
+                    let x = cast_blocks::<BlockQ6K>(vx, n / 256);
+                    let y = cast_blocks::<BlockQ8K>(vy, n / 256);
                     *result = unsafe { super::vec_dot_avx2::vec_dot_q6_k_q8_k_avx2(n, x, y) };
                     return;
                 }
@@ -107,9 +92,7 @@ fn vec_dot_best(n: usize, result: &mut f32, vx: &[u8], vy: &[u8], weight_type: G
         if use_neon {
             match weight_type {
                 GgmlType::Q2_0 => {
-                    let y = unsafe {
-                        std::slice::from_raw_parts(vy.as_ptr() as *const BlockQ8_0, n / 32)
-                    };
+                    let y = cast_blocks::<BlockQ8_0>(vy, n / 32);
                     *result = unsafe { super::vec_dot_neon::vec_dot_q2_0_q8_0_neon(n, vx, y) };
                     return;
                 }
@@ -158,6 +141,20 @@ pub fn mul_mat_q(
         quantize_activations(src_row, dst_row, vdt);
     }
 
+    // SAFETY (the step-10 structural-unsafe map): the raw pointers below feed
+    // par_run's closures, which the pool executes on multiple worker threads
+    // and which therefore CANNOT borrow src0/act_quantized/dst directly (a
+    // &mut cannot be shared across the Fn's concurrent invocations; par_run's
+    // run_raw deliberately bypasses the Sync bound -- changing that would
+    // churn the job-dispatch architecture, so the safe-chunked-range form is
+    // RECORDED as a wave-2 follow-up: a pool entry handing each range a
+    // pre-split dst subslice). Soundness here rests on (1) the three
+    // assert_eq!s above: src0.len() == n*weight_row_bytes pins every
+    // col*weight_row_bytes offset, act_quantized.len() == m*act_row_bytes
+    // pins every row*act_row_bytes offset, dst.len() == m*n pins every write
+    // index; (2) par_run's contract: [0, total) is partitioned into disjoint
+    // [start, end) ranges, so each output element is written by exactly one
+    // range and the &mut derefs never alias across workers.
     let dst_ptr = dst.as_mut_ptr();
     let src0_ptr = src0.as_ptr();
     let act_ptr = act_quantized.as_ptr();
@@ -181,6 +178,9 @@ pub fn mul_mat_q(
             }
         });
     } else {
+        // The flat idx = row*n + col decomposition: dst[idx] writes are the
+        // contiguous range [start, end) the pool handed this closure, and
+        // row = idx/n, col = idx%n (bounds: idx < m*n, per the dst assert).
         crate::inference_pool::par_run(m * n, |start, end| {
             for idx in start..end {
                 let row = idx / n;
@@ -255,6 +255,11 @@ pub fn mul_mat_q_preq(
     assert_eq!(src0.len(), n * weight_row_bytes, "src0 size mismatch");
     assert_eq!(dst.len(), m * n, "dst size mismatch");
 
+    // SAFETY: same shape as mul_mat_q's par_run block (see the SAFETY comment
+    // there -- the asserts above pin every offset: src0.len() ==
+    // n*weight_row_bytes, dst.len() == m*n, and preq.data.len() ==
+    // m*act_row_bytes by PreQuantizedQ8::from_f32 construction); the
+    // disjoint-range contract pins write exclusivity.
     let dst_ptr = dst.as_mut_ptr();
     let src0_ptr = src0.as_ptr();
     let data_ptr = preq.data.as_ptr();
@@ -1331,5 +1336,44 @@ mod kani_proofs {
         kani::assume(row < m && col < n);
         let idx = row * n + col;
         assert!(idx < total);
+    }
+
+    // Wave-1 step 10: the flat-index decomposition the m>1 / preq par_run
+    // closures use (row = idx/n, col = idx%n) -- the INVERSE direction of
+    // dst_index_in_bounds, and the bounded twin of the Verus proof
+    // flat_index_decomposition_roundtrip (verus-verified/src/matmul.rs).
+    #[kani::proof]
+    fn flat_index_decomposition_roundtrip() {
+        let m: usize = 8;
+        let n: usize = 8;
+        let idx: usize = kani::any();
+        kani::assume(idx < m * n);
+        let row = idx / n;
+        let col = idx % n;
+        assert!(row < m);
+        assert!(col < n);
+        assert!(row * n + col == idx);
+    }
+
+    // Every raw offset expression in the par_run closures stays inside the
+    // slice lengths the entry asserts pin (src0 == n*weight_row_bytes,
+    // act_quantized == m*act_row_bytes, dst == m*n), fixed k=256 with the
+    // Q4K/Q8_K row geometry.
+    #[kani::proof]
+    fn par_run_pointer_offsets_in_bounds() {
+        let k: usize = 256;
+        let weight_row_bytes: usize = (k / 256) * 144; // Q4K
+        let act_row_bytes: usize = (k / 256) * 292; // Q8_K
+        let m: usize = kani::any();
+        let n: usize = kani::any();
+        kani::assume(m > 0 && m <= 4);
+        kani::assume(n > 0 && n <= 4);
+        let idx: usize = kani::any();
+        kani::assume(idx < m * n);
+        let row = idx / n;
+        let col = idx % n;
+        assert!(col * weight_row_bytes + weight_row_bytes <= n * weight_row_bytes);
+        assert!(row * act_row_bytes + act_row_bytes <= m * act_row_bytes);
+        assert!(row * n + col < m * n);
     }
 }

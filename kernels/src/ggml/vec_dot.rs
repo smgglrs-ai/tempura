@@ -1200,8 +1200,9 @@ pub fn vec_dot_iq4_xs_q8_k(n: usize, x: &[BlockIQ4XS], y: &[BlockQ8K]) -> f32 {
 /// Cast the first `nb` blocks' worth of a raw byte buffer to a typed block
 /// slice -- the ONE unsafe location of the dispatcher (the seam a Tier-A
 /// idiomatic twin must preserve). The `dequantize::cast_blocks_aligned`
-/// pattern (wave-1 step 2) applied to the vec_dot side (wave-1 step 4).
-fn cast_blocks<T: Copy>(bytes: &[u8], nb: usize) -> &[T] {
+/// pattern (wave-1 step 2) applied to the vec_dot side (wave-1 step 4);
+/// shared with mul_mat's `vec_dot_best` seam since wave-1 step 10.
+pub(super) fn cast_blocks<T: Copy>(bytes: &[u8], nb: usize) -> &[T] {
     assert!(bytes.len() >= nb * std::mem::size_of::<T>());
     // SAFETY: every Block* type is #[repr(C)] with no padding (blocks.rs
     // assert_block_size! pins size_of::<Block>() == BLOCK_*_SIZE at compile
