@@ -991,73 +991,45 @@ mod kani_proofs {
     }
 
     /// The scalar microtile on the production MINIMUM window (16x16, one
-    /// slab). PAYLOAD BUDGET (the banked cost classes): fully symbolic
-    /// WEIGHT and ACTIVATION content at ONE row each -- the IQ-0-calibrated
-    /// 136+292-byte class -- with the remaining rows concrete zero blocks.
-    /// This is the sampled-row scaling of the "one sampled-element
-    /// identity" discipline: the load-bearing property is that
-    /// UNPACK-derived tiles never overflow the microtile's i32 arithmetic
-    /// (the scale extraction bounds [-32,31] + the biased LUT range make
-    /// corr/scale*corr overflow-free for ALL block bytes -- the unbounded
-    /// Verus bound carries the all-inputs claim), and one fully symbolic
-    /// row exercises exactly that; d is CONCRETE (f16 1.0 / f32 1.0 --
-    /// the 12-10j symbolic-f16 lesson), bsums concrete (the IQ4_XS arms
-    /// never read them). Windows built as RAW BYTE ARRAYS through the
-    /// production cast (the struct-array-literal pathology).
+    /// slab), tiles built DIRECTLY: the unpackers' panic safety is
+    /// compositionally covered by the IQ-0 harnesses (per-block
+    /// any-bytes + 3-row windows + the span lemmas), while BOTH
+    /// through-the-unpack cuts here OOM'd at the 33.4 GB cap (CBMC
+    /// status 6) -- the 16-row nested-struct destinations are ~5x the
+    /// 3-row class that verified in IQ-0, the recorded struct-array
+    /// update pathology. The microtile's own load-bearing Kani content:
+    /// index/layout safety at the production window shape and no-panic
+    /// with live symbolic arithmetic through the (scale x corr)
+    /// products. The ALL-inputs overflow claim is the Verus bounds
+    /// lemma (unpacked scales in [-32,31] -- the harness ASSUMES that
+    /// unpack-proven range on its direct writes; codes span the full u8
+    /// range, so the debias [-128,127] x q8 [-128,127] products stay
+    /// inside the proven bound). BUDGET: one full symbolic code row
+    /// (256 bytes) + one symbolic q8 32-subblock + 8 bounded scales; d
+    /// concrete (the 12-10j lesson); the rest zero via mem::zeroed
+    /// (all-zero bits are valid for every field of all three structs).
     #[kani::proof]
     #[kani::unwind(280)]
     fn microtile_scalar_driver_window_no_panic() {
-        use crate::ggml::blocks::{BlockIQ4XS, BlockQ8K};
-        use super::super::unpack::{unpack_iq4_xs, unpack_src1_q8_k_contig};
+        // SAFETY: TileSrc0<16,1,8>/TileSrc1<16,1>/TileAcc contain only
+        // u8/i8/i32/f32 arrays (no padding, all-zero bits valid values).
+        let mut t0: TileSrc0<16, 1, NB_IQ4_XS> = unsafe { std::mem::zeroed() };
+        let mut t1: TileSrc1<16, 1> = unsafe { std::mem::zeroed() };
 
-        const KB: usize = 1;
-        const WSZ: usize = std::mem::size_of::<BlockIQ4XS>();
-        const ASZ: usize = std::mem::size_of::<BlockQ8K>();
-        // one symbolic weight row (7) and one symbolic activation row (5)
-        const W_R: usize = 7;
-        const A_R: usize = 5;
-
-        let mut w_bytes = [0u8; 16 * WSZ];
-        // f16 1.0 = 0x3C00 (LE) for the symbolic row's d field; the rest
-        // of the row's bytes fully symbolic
-        w_bytes[W_R * WSZ] = 0x00;
-        w_bytes[W_R * WSZ + 1] = 0x3C;
-        for i in 2..WSZ {
-            w_bytes[W_R * WSZ + i] = kani::any();
+        for e in 0..256 {
+            t0.q[7][0][e] = kani::any();
         }
-        let w_blocks: &[BlockIQ4XS] =
-            crate::ggml::blocks::cast_blocks(&w_bytes, std::mem::size_of::<BlockIQ4XS>());
-
-        let mut t0: TileSrc0<16, 1, NB_IQ4_XS> = TileSrc0::zeroed();
-        unpack_iq4_xs(w_blocks, KB, 16, &mut t0);
-
-        let mut a_bytes = [0u8; 16 * ASZ];
-        // f32 1.0 (LE 0x3F800000) for the symbolic row's d; qs (offset 4,
-        // 256 bytes) fully symbolic; bsums concrete zero (unread by the
-        // IQ4_XS arms)
-        a_bytes[A_R * ASZ] = 0x00;
-        a_bytes[A_R * ASZ + 1] = 0x00;
-        a_bytes[A_R * ASZ + 2] = 0x80;
-        a_bytes[A_R * ASZ + 3] = 0x3F;
-        for i in 0..256 {
-            a_bytes[A_R * ASZ + 4 + i] = kani::any();
+        for e in 0..32 {
+            t1.q[5][0][e] = kani::any();
         }
-        let a_blocks: &[BlockQ8K] =
-            crate::ggml::blocks::cast_blocks(&a_bytes, std::mem::size_of::<BlockQ8K>());
+        for s in 0..NB_IQ4_XS {
+            let sc: i32 = kani::any();
+            kani::assume(sc >= -32 && sc <= 31); // the unpack-proven range
+            t0.scales[7][0][s] = sc;
+        }
+        t0.d[0][7] = 1.0;
+        t1.d[0][5] = 1.0;
 
-        let mut t1: TileSrc1<16, 1> = TileSrc1::zeroed();
-        unpack_src1_q8_k_contig(a_blocks, KB, 0, 16, &mut t1);
-
-        // ACC BUDGET: TileAcc::zeroed() writes the full 256x256 plane
-        // (65,536 f32 stores), and Kani's per-element struct-array update
-        // encoding of that fill OOM'd the first cut at the 33.4 GB cap
-        // (CBMC status 6 -- the recorded pathology class, acc-side this
-        // time). mem::zeroed is SOUND for this all-f32, no-padding struct
-        // (all-zero bit patterns are valid f32) and Kani models the
-        // zero_init intrinsic directly.
-        // SAFETY: TileAcc is [[f32; 256]; 256] under repr(align(64)) -- a
-        // 262,144-byte multiple-of-64 size, no padding, and all-zero bits
-        // are valid values of every field.
         let mut acc: TileAcc = unsafe { std::mem::zeroed() };
         run_microtile_scalar_iq4xs(&t0, &t1, 0, 0, &mut acc);
     }
