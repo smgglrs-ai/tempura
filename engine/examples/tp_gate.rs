@@ -209,7 +209,7 @@ fn main() {
     }
     let dims = validate_llama_class_tp(&config, a.world).expect("validate llama-class TP");
     println!(
-        "model: layers={} h={} heads={}/{} inter={} vocab={} | tp world {} (heads_loc={} kv_loc={} inter_loc={})",
+        "model: layers={} h={} heads={}/{} inter={} vocab={} | tp world {} (heads_loc={} kv_loc={} inter_loc={} | pads q={} kv={} inter={}, round-28 head padding)",
         config.num_layers,
         config.hidden_size,
         config.num_attention_heads,
@@ -219,7 +219,10 @@ fn main() {
         a.world,
         dims.heads_loc,
         dims.kv_heads_loc,
-        dims.inter_loc
+        dims.inter_loc,
+        dims.q_pad,
+        dims.kv_pad,
+        dims.inter_pad
     );
     let tokens = pseudo_tokens(a.tokens, config.vocab_size as u32);
 
@@ -310,6 +313,17 @@ fn main() {
                 shard.weight_bytes(),
                 shard.weight_bytes() as f64 / (1 << 30) as f64
             );
+            let sd = shard.dims();
+            println!(
+                "TP-GATE WINDOW rank{} heads {}/{} kv {}/{} inter {}/{} (real/padded)",
+                a.rank,
+                sd.heads_real_loc,
+                sd.heads_loc,
+                sd.kv_heads_real_loc,
+                sd.kv_heads_loc,
+                sd.inter_real_loc,
+                sd.inter_loc
+            );
             // First-max argmax (the greedy collective's reference rule).
             let first_max = |l: &[f32]| -> u32 {
                 let mut best = f32::NEG_INFINITY;
@@ -395,6 +409,45 @@ fn main() {
                 let logits = model.forward_quantized(&mut session, &tokens, &qw);
                 report("MONO", &logits, t0.elapsed(), "world=1 quantized");
                 report_mem("mono-quant");
+                // Round 28: the quantized mono arm honors --decode/--bench
+                // too (the 32B's f32-dequant mono OOMs — the scaling curve
+                // needs mono decode on the quant path).
+                let mut last = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                    .unwrap()
+                    .0 as u32;
+                for _ in 0..a.decode {
+                    let t1 = Instant::now();
+                    let logits = model.forward_quantized(&mut session, &[last], &qw);
+                    last = logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                        .unwrap()
+                        .0 as u32;
+                    println!("TP-GATE DECODE-MONO t={:.4}s", t1.elapsed().as_secs_f32());
+                }
+                if a.bench > 0 {
+                    let mut times = Vec::with_capacity(a.bench);
+                    for _ in 0..a.bench {
+                        let mut s = InferenceSession::new(&config, TraceLevel::Off, 3);
+                        let t = Instant::now();
+                        model.forward_quantized(&mut s, &tokens, &qw);
+                        times.push(t.elapsed().as_secs_f32());
+                    }
+                    times.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                    let med = times[times.len() / 2];
+                    println!(
+                        "TP-GATE BENCH mono prefill {} tokens: median {:.3}s = {:.1} tok/s ({} runs: {:?})",
+                        a.tokens,
+                        med,
+                        a.tokens as f32 / med,
+                        times.len(),
+                        times
+                    );
+                }
                 return;
             }
             model.load_weights(gguf.as_ref().unwrap()).expect("load full weights");

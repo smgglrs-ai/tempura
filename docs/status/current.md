@@ -438,6 +438,200 @@ numbers rather than built — verdict: real but mid-sized, recorded.)**
   c=1 everywhere; c>=4 with the GuideLLM profiler is the natural
   next measurement once the box can be kept quiet).
 
+**STATUS 2026-12-10 (TENSOR PARALLELISM PHASE — ROUND 28: HEAD PADDING,
+branch `tp-pad` off origin/main @ dcf3bcf. THE ROUND-27 ONE HONEST
+LIMITATION IS CLOSED: Qwen3-32B-Q4_K_M RUNS AT WORLD 3 — BIT-EXACT vs
+the order-faithful reference over the three-GB10 verbs fabric, ×2
+(fp a1827d1dd35fa6d2 on ref == rank0 == rank1 == rank2, greedy argmax
+295 == mono, TP-WIRE3-PIPELINE PASS twice). THE DESIGN: Megatron's
+`heads % world == 0` wall is replaced by GROUP-PRESERVING UNIFORM
+CEIL WINDOWS — `kv_heads_loc = ceil(KV/world)`, `heads_loc =
+(H/KV) * kv_heads_loc` (32B: q 64→72 = 3×24, kv 8→9 = 3×3, group 8
+preserved BY CONSTRUCTION, so the local blockwise GQA map `kv = q/group`
+is exactly the global map per window). Pad slots are the tail rank's
+window SUFFIX: q/k/v get synthesized ZERO rows (f32 zeros / all-zero
+ggml blocks = scale 0 = exact zeros), the attention runs the PADDED
+GRID (zero q rows → uniform softmax over the pad kv's zero rows —
+finite, no NaN, unit-pinned), the KV cache stores the padded envelope,
+and o_proj/down_proj/gate/up slice their REAL window prefix (pad
+outputs are never read downstream). THE RING NEVER CARRIES PADDING —
+every collective stays seq*hidden/vocab-shaped. FFN pads are WINDOW
+ARITHMETIC ONLY (real-only slices — conservation EXACT: the 32B quant
+windows raised inter to the QK_K block: f32 8534 → quant 8704, ranks
+real 8704/8704/8192 = exactly 25600).)**
+
+- **(1) WHERE THE PADDING LIVES (the design, landed).**
+  - `TpDims` gains `world`, `q_pad/kv_pad/inter_pad` (global pad
+    counts), and per-rank stamped `heads_real_loc/kv_heads_real_loc/
+    inter_real_loc` (the loaders stamp at load; validate leaves
+    full-window defaults). A rank left PAD-ONLY by its config
+    (window start ≥ real dim) is REJECTED loudly at stamp time —
+    honest boundary (previously `validate_llama_class_tp` hard-failed
+    `n_heads % world != 0`; the new rule keeps the GQA-group check
+    integral-group + the MQA replication rule unchanged).
+  - VERUS (extended `tensor_parallel.rs`, 30 verified / 0 errors in the
+    module): `padded_real_range` / `padded_real_ranges_disjoint` /
+    `padded_real_ranges_cover` — the REAL ranges (window prefix
+    `min(loc, dim - rank*loc)`) are disjoint and cover `[0, dim)`
+    exactly, WITHOUT weakening the divisible-case conservation specs;
+    `padded_head_shard_gqa_lands_in_rank` — with heads_loc =
+    group*kv_loc, every REAL q head of rank r maps
+    (`q/group`) onto a REAL kv head inside rank r's real kv window
+    (real heads never attend another rank's kv or a pad slot). Full
+    suite 1426 verified / 0 errors, drift clean. KANI: 2 bounded
+    fixed-dims harnesses VERIFIED (fishtank, Kani 0.67 under the
+    24G cap) — `real_count_bounded_prefix` (harnesses the PURE
+    `real_extent` core; real in [1, loc], prefix containment,
+    pad-only == None) and `padded_window_construction_bounded`
+    (coverage, pad <= group*(world-1), pairwise window disjointness,
+    rank 0 never pad-only — the over-strong "pad < one window" claim
+    was KILLED BY THE SOLVER and corrected: pad can exceed a window
+    when kv rounds up hard, kv=5/w=4; the per-rank stamp rejection +
+    GQA landing check own those ranks). The round-27 recorded
+    follow-up (padding schedule Kani) is CLOSED.
+    NOTE (battery tip-honesty): the fishtank workspace/nixl/pd-quality
+    batteries ran at 0517c02; the final tip's only engine delta since
+    is the pure `real_count -> real_extent` extraction (behavior-
+    identical, message-only error text; 14/14 tp units at the tip + the
+    Kani verification of the changed core) — the 32B world-3 and 135M
+    world-3 fabric gates WERE re-run at the final tip (below).
+  - The QUANTIZED store raises the FFN window to its ggml block size
+    (`bs` of the mlp tensors) so the row-parallel down k-splits stay
+    BLOCK-ALIGNED (the 32B: 10240-class arithmetic lands at
+    25600/3 = 8533.33 — 8534 % 256 ≠ 0 → 8704). The reference
+    (`forward_tp_reference`) now uses the SHARDS' OWN stamped dims
+    (per-rank in the partial loops) — the tail rank's narrower o/down
+    k extents are mirrored exactly in the oracle, which keeps the
+    dist-vs-reference gate BIT-EXACT.
+- **(2) THE GATES (all green).**
+  - UNIT (fishtank): engine tp:: **14/14** — the 4 new: (a)
+    `padded_head_grid_matches_unpadded_bit_exact` — the tail rank's
+    PADDED partials == a hand-built UNPADDED twin (real-only slices,
+    real-sized dims/session) BIT-EXACTLY, on prefill and decode steps,
+    with all-finite outputs and EXACT-ZERO pad weight rows pinned;
+    (b) `tp3_padded_heads_matches_reference_bit_exact` — the 32B head
+    shape scaled down (16 q / 8 kv, inter 100, vocab 50 — NOTHING
+    divides by 3) at world 3: full dist-vs-reference chain bit-exact
+    (prefill/decode/multi-turn) + greedy;
+    `tp3_padded_heads_quantized_q8_0_matches_reference_bit_exact` —
+    the padded Q8_0 family incl. the block-raised inter windows
+    (160 → 64-wide, real 64/64/32);
+    `validation_accepts_padded_heads_and_rejects_bad_ones` — the REAL
+    32B shape validates (24/3, pads 8/1), fractional groups reject,
+    pad-only ranks reject AT LOAD. Window conservation pinned: the
+    ranks' real q/kv/inter counts sum EXACTLY to the model's.
+  - BATTERY (fishtank): workspace --exclude tempura-bench-gpu 1100/0
+    EXIT 0; engine-nixl **358/0**; server-nixl **95/0**;
+    **TP-SERVER-EQUIVALENCE PASS** (TP=2 greedy/concurrency/streaming/
+    chat text-identical — the world-2 mono-parity re-green); Verus
+    1426/0 + drift clean.
+  - THE BIG ONE (GB10s, three-process world 3 over the verbs fabric,
+    one rank per node, 9b99/a772/d33b): **TP-WIRE3-PIPELINE PASS ×3**
+    (twice mid-round, once RE-RUN AT THE FINAL TIP after the
+    `real_extent` pure refactor) — ref (in-process world 3, 42.1 GiB)
+    == all three ranks BIT-EXACT (fp a1827d1dd35fa6d2, tip run:
+    ranks 197.42/197.43/197.43 s median), greedy collective ok=1 on
+    every rank, greedy token 295 == mono argmax. WINDOW evidence in
+    the gate's own print: rank 2 `heads 16/24 kv 2/3 inter 8192/8704
+    (real/padded)`, ranks 0/1 full windows. The in-process world-3 ref
+    also ran CLEAN on d33b itself (same fp, EXIT 0) — padded math,
+    no transport.
+  - MONO-PARITY of the standing gates: the 135M world-3 fabric gate
+    re-ran on this tree BYTE-IDENTICAL at the FINAL TIP — fp
+    **df530471c914f3c9** == the round-27 recorded value (SmolLM2's
+    9/3 heads split exactly — zero pads, identical dims/slices); the
+    32B world-2 cross-node gate over 9b99↔d33b:
+    **TP-WIRE-XNODE PASS**, fp c9875dccd4c97b7e == the round-27
+    recorded 32B TP=2 fingerprint (no pads at world 2 — divisibility
+    path byte-identical).
+  - pd-quality anchors at this tip: **gemma EXACT** — nll 14548.260667
+    bits 40cc6a215d8c1ec1, all 5 arms, 0 NaN, PASS; **qwen3 16-chunk
+    EXACT** — nll 13156.103714 bits 40c9b20d467fc76c, all 5 arms,
+    0 NaN, PASS (both the standing recorded values, zero regression).
+
+- **(3) MEASURED (GB10s, quiet boxes — the honest scaling curve at the
+  largest model we have; 128-token prefills, release, --quant).**
+  - PREFILL 128 tokens: mono (one GB10) **318.7 s** (bench median,
+    final-tip run; 328.6-331.1 s mid-round); TP=2 (9b99+a772,
+    round-27) 176.8 s = **1.85x**; TP=2 (9b99+d33b, this round)
+    **175.9 s** = **1.87x**; **TP=3 (three nodes) 197.4-198.1 s**
+    (ranks within 10 ms of each other; quiet tip 197.42 s) =
+    **1.61x mono**. Adding the third node does NOT speed prefill up — per-rank wire
+    volume is 2(N-1)/N larger and the ring's per-collective wall is
+    the standing PROTOCOL PLATEAU (~1 GB/s, 8-9x under the 11.7 GB/s
+    single-put; the round-24/27 attribution unchanged: the
+    dependency-gated lockstep + nixl per-post ep-flush). The world-3
+    win is the MEMORY SPLIT, not prefill throughput at this shape.
+  - DECODE (128-ctx steps): TP=2 **~1.02-1.05 s/step**; **TP=3
+    ~1.68-1.81 s/step** (the decoded collective rides 128 layer
+    allreduces through TWO fabric hops per rank at N=3 vs one; the
+    same protocol plateau). MONO-QUANT DECODE ON GB10 = **N/A —
+    SEGFAULT discovered** (see honest notes): the tp_gate fix exposed
+    that `forward_quantized`'s m=1 decode step core-dumps (SIGSEGV,
+    RC=139) on the 32B at aarch64 AFTER a clean prefill (16 or 128
+    tokens); the 135M decodes fine (14 ms/step) — a pre-existing
+    mono-path bug no prior gate ran (all mono arms were prefill-only
+    until this round's tp_gate fix); the SHARDED decode (forward_tp
+    over the same ggml kernels) is bit-exact and clean on the same
+    machine. Repro: `tp_gate mono --model Qwen3-32B-Q4_K_M.gguf
+    --quant --world 1 --tokens 16 --decode 1` on any GB10.
+  - MEMORY (the padded split table, per-rank weight bytes):
+    mono typed = 19.76 GB file; TP=3 ranks **7.19 / 7.19 / 6.73 GiB**
+    (ranks 0/1 = +10.1% over the exact third — the q/k/v pad rows +
+    vocab pads + replicated norms; rank 2 pays LESS because its FFN/o/
+    down real slice is the narrow tail window). Exact thirds would be
+    6.53 GiB; total across ranks 21.11 GiB = +6.8% over mono — the
+    honest cost of head padding at 64/8-by-3 (+12.5% ONLY on q/k/v
+    rows and kv-cache head slots; gate/up/down/o and the FFN
+    split EXACT, no pad rows stored or computed in the FFN). KV-cache
+    envelope: 3 kv heads/rank vs the exact 8/3 = +12.5% cache. VmHWM:
+    ref (three shards, one box) 42.1 GiB; mono 42.3-42.5 GiB; ranks
+    32.1 / 44.8 / 46.1 GiB (incl. the mmap'd 19 GB file's resident
+    pages — one active file map per rank process).
+
+- **(4) HONEST NOTES.**
+  - A `malloc_consolidate(): unaligned fastbin chunk detected` message
+    appeared at PROCESS EXIT (after all gate prints) on the
+    DISTRIBUTED world-3 rank-2 process on d33b, in 2 of 2 mid-round
+    runs — and was ABSENT in the final-tip run (0/3 rank logs): it is
+    INTERMITTENT. The discriminator chain: (i) the same gate's
+    rank-2/135M run — CLEAN; (ii) 32B world-2 over 9b99↔d33b (no
+    pads) — CLEAN; (iii) the FULL padded world-3 forward IN-PROCESS
+    on d33b (all padded math, no transport) — CLEAN, EXIT 0, same
+    fingerprint. Attribution: the per-peer TWO-AGENT nixl/UCX
+    teardown at world-3/32B scale on d33b (crates/tp-ring transport
+    territory — the tp-uverbs-wire agent's surface; NOT the padding,
+    which is Vec-bounded Rust + asserted kernel shapes). Recorded for
+    the transport owner; the gate itself is unaffected (everything
+    printed before teardown, bit-exact all three runs).
+  - The tp_gate mono-quant arm now honors --decode/--bench (the 32B's
+    f32-dequant mono OOMs — the scaling curve needs mono decode on
+    the quant path) — and the fix EXPOSED the mono-quant 32B decode
+    SIGSEGV above (the arm is the discovery vehicle, not the cause:
+    `forward_quantized` is untouched by this round; the crash
+    reproduces with `--decode 1` on a clean tree build).
+  - gemma-3-1b at world 3 remains OUT (4 q heads: ceil windows of 2
+    leave rank 2 pad-only → the load-time rejection fires; needs
+    q-pad-tolerant MQA replication changes — recorded follow-up,
+    same class as before).
+  - FAILED-THEN-FIXED during the round: (a) the reference initially
+    threaded ONE rank-0 dims through all partials — the rank-dependent
+    real window occupancies made the tail rank's o/down gemm widths
+    wrong (caught by the unit gate); (b) a first 32B xnode
+    discriminator run died in `allgather BackendError` — MY runner
+    error (run-xnode.sh hardcodes the 9b99↔a772 device pins; pointing
+    it at d33b needs mlx5_1↔mlx5_0 — fixed via scripts/tp-wire/
+    run-xnode-d33b.sh on the node, NOT committed; the pins are
+    topology, not code).
+
+- **(5) BRANCH STATE + RECORDED FOLLOW-UPS.** origin/tp-pad, every
+  step committed -s and pushed. The standing round-27 queue items
+  remain (batch-scheduler/prefix-cache TP, MoE/qwen4 sharding, f16-KV
+  in the sharded path, the >122 GB procurement model); head padding
+  CLOSED. New recorded: the d33b world-3 teardown message (transport
+  owner), mono-decode tuned-malloc headroom, gemma world 3.
+
+
 **STATUS 2026-12-09e (MERGE — THE TP-UVBERS SPIKE LANDED ON MAIN at the
 --no-ff merge after the full sync cycle; the benchport round carried
 through intact): tp-uverbs (46+ commits) sync-merged with main
