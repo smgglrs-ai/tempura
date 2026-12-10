@@ -11,6 +11,10 @@ description = "Chunked ring reduce-scatter + allgather over NIXL/UCX (TP phase, 
 # everywhere with no NIXL install. The NIXL/UCX transport + multi-process
 # binary need a local NIXL prefix (same pattern as tempura-engine's `nixl`).
 nixl = ["dep:nixl-sys"]
+# The pure-Rust /dev/infiniband/uverbs* transport (the tp-uverbs SPIKE): no
+# libibverbs, no UCX, no NIXL, zero new deps (mmap via the system libc that
+# std already links). Needs an RDMA device to RUN; builds everywhere.
+uverbs = []
 
 [dependencies]
 nixl-sys = { path = "../../vendor/nixl-sys", optional = true }
@@ -22,3 +26,8 @@ workspace = true
 name = "tp-ring"
 path = "src/bin/tp-ring.rs"
 required-features = ["nixl"]
+
+[[bin]]
+name = "tp-uv"
+path = "src/bin/tp-uv.rs"
+required-features = ["uverbs"]

@@ -127,6 +127,172 @@ bench-real-model baseline.)**
   DS-Lite / Bonsai seed+join PASS (12 checks each, bit-identical
   second runs).
 
+**STATUS 2026-12-10 (branch `prefix2`: THE PREFIX-CACHE STORE TAX
+CLOSED — the 2026-12-08e recorded follow-up landed as THREE stacked
+levers (async store, raw-dtype snapshots, a would-accept admission
+check) with the tax ladder measured at each step; the wikitext no-reuse
+control is back to parity with the cache OFF, the ShareGPT multi-turn
+win is preserved, and the block-granular follow-up is ASSESSED with
+numbers rather than built — verdict: real but mid-sized, recorded.)**
+
+- **(0) THE LADDER (GuideLLM wikitext c=1, 8B Q4_K_M, the 0-reuse
+  negative control; clean-window runs only — a PEER session's
+  pd_eval/pd-quality batteries contended the box across most of the
+  measurement window; the OFF arm REPRODUCES the recorded
+  baseline wherever the box was quiet, and contaminated passes swing
+  BOTH arms ±18% and are discarded).  OFF mean TTFT 242.5-244.0 ms
+  (recorded class  240.3) — then:**
+  - recorded sync store: **+6%** (the 2026-12-08e wikitext control).
+  - v1 async store (raw-dtype D2H enqueued on the ENGINE stream,
+    pinned staging, bg thread): **+2.5%** — and the diagnosis this
+    round: TTFT includes EXACTLY ONE decode step past prefill, and
+    that step SERIALIZED behind the ~100 MB same-stream D2H
+    (~6-10 ms).  (Finding: the sync store's own D2H was ALREADY
+    elided in the common case — `sync_host_from_device` early-returns
+    on a fresh mirror — so the recorded "+D2H" attribution was wrong;
+    the real sync cost is the mirror to_vec on-tick.  This was
+    measured with a TEMPURA_NO_PREFIX_STORE probe-only arm: probe ==
+    OFF (241.1 vs 244.0) — the probe/reseed/admission path is free;
+    the ENTIRE tax was the store.)
+  - v2 async store (DEVICE-STAGED: D2D pool→staging enqueued on the
+    engine stream — the page-lifetime pin, ~1 ms for ~100 MB — then
+    the D2H drains from the STABLE staging copy on the snapshotter's
+    OWN non-legacy copy stream, straight into the final snapshot
+    vectors): **+2.5%** still — because the residual was never the
+    transfer at all: the wikitext arm makes ~90 stores but the
+    8192-token budget only holds ~8, so most snapshots were copied
+    (a full ~100 MB host write each) and then REFUSED/INSTANTLY
+    EVICTED at insert.
+  - + would_accept (PrefixCacheTable pre-check: would this insert
+    actually SURVIVE — budget headroom after simulated LRU eviction,
+    or an identical-entry replacement?  Identical replacements are
+    pure churn (the synthetic bench's -5% was largely THIS: every
+    repeated identical prompt re-stored a same-hash same-size entry);
+    over-budget/immediately-evicted entries are pure waste):
+    **±0.5% (242.9 vs 242.5) — PARITY.  THE TAX IS GONE.**
+  - synthetic bench pp512 (tools/bench, repeated identical prompts —
+    "bench units", in-window relative comparison only; the OFF arm's
+    absolute value swung 6469→4988 across the contention windows):
+    recorded sync **-5%**; this round, in-window async vs OFF:
+    **+2.4%/-2%/±2% across passes = no measurable loss** (was -4.2%
+    for v1, -4.5% sync).  tg128 unchanged (164.5-166.3 everywhere).
+- **(1) WHAT LANDED** (10 commits, every step gated):
+  - `KvSnapshot` (engine/kv_cache.rs): prefix-cache entries hold KV
+    in the POOL'S OWN DTYPE — raw f16/e4m3 bits (f32 pools keep f32:
+    RNE-downcycling arbitrary f32 would not round-trip and
+    warm-vs-cold equivalence is the hard gate).  Halves the D2H wire
+    bytes AND the DRAM entry for the default f16 serving pool;
+    lossless by construction (bits→f32→RNE re-encode is the identity,
+    pinned per dtype by the new GPU test
+    test_prefix_snapshot_raw_bits_and_reseed_roundtrip — snapshot
+    bits == the sync-path mirror's quantized truth AND a reseed from
+    the raw snapshot reproduces the original cache's device-resident
+    KV bit-for-bit, f32 + f16 + e4m3 pools).
+  - `PrefixSnapshotter` (server/src/prefix_store.rs, cutile): at
+    prefill completion the engine ENQUEUES the raw-dtype per-layer
+    D2D into a snapshotter-owned DEVICE staging slot on the engine
+    stream (2 slots, 256 MiB/slot ceiling, geometric growth,
+    stream-ordered against pool-page reuse) + records an event; the
+    tick pays only the D2D.  A dedicated thread waits the event,
+    drains the staging copy with D2Hs on its OWN copy stream
+    (created, hence non-legacy — no implicit serialization with the
+    engine stream) landing straight into the final snapshot vectors,
+    and inserts.  CONSISTENCY INVARIANT: the entry becomes probe-able
+    ONLY at that insert — never visible before its KV is resident in
+    DRAM.  Backpressure = sync fallback (keeps the hit rate; the
+    12/97 ShareGPT fallbacks are the >2048-token prompts above the 256
+    MiB staging ceiling — the designed arm, they store through the
+    pool-dtype sync path).  Dropping EngineTask JOINS the worker
+    before the KV pool can drop (in-flight copies must drain).
+  - `CutileKvCache::enqueue_prefix_snapshot` + `snapshot_stream`:
+    enqueue-only raw D2D of the live prefix, `[2L][tokens*kv_dim]`
+    raw elems layout, K before V per layer; reseed takes KvSnapshot.
+  - `PrefixCacheTable::would_accept` + unit tests; the store consults
+    it BEFORE copying anything (both arms).
+  - Bisects: TEMPURA_NO_ASYNC_PREFIX_STORE=1 (sync store),
+    TEMPURA_NO_PREFIX_STORE=1 (probe-only attribution arm),
+    TEMPURA_NO_PREFIX_CACHE=1 (everything off).
+- **(2) THE SHAREGPT WIN (c=1, the reuse shape)** — OFF clean-window
+  mean 346.6 / p50 344.7 / p95 715.1 (reproduces the recorded OFF
+  344.7/344.1/711.8 EXACTLY); within-window async pairs (both arms
+  equally peer-contended, identical request mixes): battery-6 p50
+  368.7 vs 429.0 (**-14%**), the FINAL tip pair p50 316.9 vs 396.0 /
+  mean 314.7 vs 386.8 / p95 608.8 vs 760.8 (all **~-20%**, n=98 both
+  arms, 86 hits).  The recorded -16%/-33% claim is PRESERVED and if
+  anything exceeded; the contention inflation of the OFF arm makes
+  across-window comparisons dishonest, so the within-window pair
+  deltas are the portable numbers.  0 errors everywhere, ITL
+  unchanged (21.0 vs 20.9 ms).  Measured per-hit depth: 90078/112280
+  = **80.2%** of hit-request prompt tokens reused.
+- **(3) BLOCK-GRANULAR — ASSESSED, NOT BUILT** (the recorded
+  follow-up; scripts/prefix-block-assess.py over the REAL derived
+  ShareGPT profile).  The finding: today's full-prompt design covers a
+  **65.1% static ceiling** of turn>=1 prompt tokens (the hit matches
+  the previous turn's PROMPT span only); a 16-token block scheme
+  reaches **88.5%** (x1.36 deeper) — and the delta is the GENERATED
+  REPLY spans, whose KV is NEVER STORED today (only the prompt span
+  is snapshotted; GuideLLM fixes replies at up to 512 tokens, so
+  turn-2 prompts are typically ~2/3 reply).  Second argument: the
+  full-prompt scheme re-stores the shared prefix per turn (O(N^2):
+  731k tokens stored for the 400-conv set vs a radix's 445k — the
+  same 8192-token budget holds ~1.65x more DISTINCT useful prefix
+  under blocks).  Honest verdict on the WIN, though: on the measured
+  run the matched-80.2% residual is reply+wrapper+new-user-message,
+  of which block-granularity recovers only the reply share — a
+  projected further p50 single-digit-% TTFT on reply-heavy profiles
+  (bigger on the p95.  Storage efficiency, not TTFT, is the stronger
+  argument).  It requires storing DECODE-span KV (not just the
+  prompt), probe-time block reassembly, and block-level budget
+  accounting — RECORDED FOLLOW-UP with these numbers, not built this
+  round.
+- **(4) GATES.** prefix-equivalence.sh PASS on every store revision
+  (v1 direct-D2H, v2 device-staged, v2+would_accept) — warm turn-2
+  byte-identical to cold full prefill + the observed hit + the
+  repeat-prompt rewind arm.  fishtank cutile suites: engine 369/0
+  (incl. the new per-dtype snapshot/reseed GPU test), server 85/0;
+  laptop CPU suites: engine 350/0, server 82/0.  ppl gates unaffected
+  by construction (bench-perplexity never routes through the engine
+  task / prefix cache).  Kani/Verus: no new harness-relevant surface
+  beyond `would_accept` (pure integer/borrow logic over the existing
+  budget fields, unit-tested; the Verus prefix proofs (capacity/
+  ref_count/token-budget) are unchanged and un-drifted —
+  `would_accept` mutates nothing).
+- **(5) RECORDED FOLLOW-UPS**: block-granular entries (the numbers
+  above; the reply-span store is the core of it); prefix reuse for
+  the DRAFT model and for non-plain families (stateful); an
+  occasional-slot-exhaustion sweep at high c (the 2-slot ring held at
+  c=1 everywhere; c>=4 with the GuideLLM profiler is the natural
+  next measurement once the box can be kept quiet).
+
+**STATUS 2026-12-09e (MERGE — THE TP-UVBERS SPIKE LANDED ON MAIN at the
+--no-ff merge after the full sync cycle; the benchport round carried
+through intact): tp-uverbs (46+ commits) sync-merged with main
+(benchport, 2afbea3 — the conflict was docs/status/current.md only;
+both STATUS entries kept, AGENTS.md auto-merged both sides) and
+--no-ff merged with the styled message. TREE-DIFF PASS: the spike's
+content (crates/tp-ring/src/uverbs.rs behind feature `uverbs` — zero
+deps, builds on x86 AND aarch64, RDMA device needed only to RUN;
+tp-uv bin; the oracle/ kernel-source twins; docs/status/
+tp-uverbs-spike.md; scripts/tp-ring/sync-uverbs.sh) AND benchport's
+(BenchRecord + bench-gate-join + scripts/bench-gate.sh + the 8B
+baselines). BATTERY AT THE SYNCED TIP (fishtank, all green): cargo
+build --workspace OK; workspace test --exclude tempura-bench-gpu ALL
+GREEN; tp-ring unit + TP-RING-LOCAL N=2/3/4 PASS (loopback NIXL);
+engine nixl 354 passed (+7 ignored tests run: 7 passed) + server
+nixl 95 green; pd-quality BOTH ANCHORS BIT-EXACT — gemma nll
+14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 16-chunk nll
+13156.103714 bits 40c9b20d467fc76c, 0 NaN, all arms vs mono (the
+standing recorded values, zero regression — the spike is additive
+transport, the engine is untouched). VERDICT (the merge message
+frames it): GO for criterion (c) — RingWire on WRITE_WITH_IMM + the
+N=2 bit-exact ring gates, est. 1-2 rounds; the imm tag is already
+the ring's notification shape; R1 (plain 0x08 >=4 MiB in-flight
+invalid-request) and R2 (racy withheld tail >=512 KiB) stay the two
+named residual risks, both outside the standing 256 KiB/window-64
+shape, both with repro commands in the spike doc. NOT a commitment
+to the full transport replacement — that decision is the user's
+after (c).**
+
 **STATUS 2026-12-09d (branch `benchport`: the BENCH RECORD MIGRATION —
 the recorded benchsplit follow-up "port bench-real-model/bench-batch
 to the same arm-record shape" CLOSED; BenchRecord + bench-gate-join +
@@ -297,6 +463,27 @@ shapes.)**
   branch's own diff is docs-only: this entry + kernels/AGENTS.md) +
   the preserved resurrect/revert pair (c923241/c9c8cc3 — the re-trial
   history, content-neutral). Merge to main when free.
+
+**STATUS 2026-12-09c (branch tp-uverbs): THE PURE-RUST UVERBS SPIKE —
+write-ABI bring-up COMPLETE + loopback GREEN + the cross-node reference
+measured. Full entry: docs/status/tp-uverbs-spike.md (the commit messages
+on tp-uverbs are the debug log — eight distinct write-ABI bugs found+fixed
+against kernel source v6.12: in_words includes the hdr, the cmd enum,
+the v2 alloc_ucontext + 4K_UAR lib cap, bytewise bf_reg_size, the alloc_pd
+UHW-out pdn, create_qp uidx=0xffffff, the kernel-numbers modify_qp mask,
+RDMA_WRITE=0x08; plus PROT_WRITE=0x2, RQ WQEs are dseg arrays, the
+ctrl->raddr->dseg WQE, CQE slot init/owner-phase, the bfreg gross decode).
+GREEN: `tp-uv` loopback oracle twin (write-ABI context→QP dance, imm-write,
+comp-channel event, both CQEs, bit-verified payload) 5/5 stable. GREEN:
+oracle/uvpair.c (libibverbs twin) = 12.09 GB/s 9b99↔a772 (over UCX's
+11.6 ceiling) — and it exposed the mandatory exchange of the responder's
+buffer VA. OPEN: our Rust pair's imm-write DATA LANDS cross-process
+(tail-verified) but the responder's RecvRdmaImm CQE never surfaces →
+RNR/infinite-retry stall after ~1 message; responder CQEs DO poll for
+error classes. Next: the responder imm-CQE gap, then the GB/s + latency
+head-to-head, then the tp-ring RingWire on WRITE_WITH_IMM (the imm tag is
+already the ring's notif shape) and the N=2 bit-exact gates.**
+
 
 **STATUS 2026-12-09b (NO BRANCH, NO CODE — strategy session, prompted by
 the Atlas comparison (Avarok-Cybersecurity/atlas: pure-Rust-runtime /

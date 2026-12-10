@@ -3,6 +3,8 @@ pub mod api;
 pub mod auth;
 pub mod batch;
 pub mod engine_task;
+#[cfg(feature = "cutile")]
+pub mod prefix_store;
 #[cfg(feature = "nixl")]
 pub mod pd;
 pub mod replay;

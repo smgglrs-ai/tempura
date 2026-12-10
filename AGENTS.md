@@ -188,6 +188,8 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   (the 32B Q4_K_M's shards were "missing"); tp_gate --quant loads via
   the mmap-typed loader (the f32 dequant of a 32B is 131 GB — OOM).
 
+**tp-uverbs SPIKE — CLOSED (GO) (branch tp-uverbs, 2026-12-09): the pure-Rust /dev/infiniband/uverbs* write-ABI transport in crates/tp-ring (feature `uverbs`, zero deps) — kernel-validated control plane (12 ABI bugs fixed, kernel-source-cited), loopback probe 5/5, the hand-off CQE gap CLOSED as the mlx5 CQ pow2(entries+1) sizing bug, cross-node RUST stream GREEN over WRITE_WITH_IMM: 9.4-12.0 GB/s (best 11.95, C-libibverbs twin 12.09) + small-write completion latency 3.5 µs p50 poll / 13.2 µs event vs the ~65 µs nixl chain (~18x); verdict GO for the full pure-Rust transport round — the report + the two residual anomaly risks (R1 plain-write large-burst, R2 racy withheld tail ≥512KiB) are in docs/status/tp-uverbs-spike.md.**
+
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
 inference the flagship verification showcase.
@@ -1402,8 +1404,8 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       the GuideLLM round found multi-turn TTFT scaling with the FULL
       prompt length because of it).  Design: at admission the engine
       probes the SharedPrefixCache (hashed FULL-prompt entries keyed
-      with cache_salt; DRAM-side f32 KV snapshots synced from the
-      device at prefill completion — the p24-kv-swap mirror machinery)
+      with the request's cache_salt; DRAM-side per-layer KV snapshots
+      in the POOL'S OWN dtype, taken ASYNC after prefill — see below)
       for the longest token-id prefix match, reseeds the session's KV
       run with the matched span (CutileKvCache::reseed_prefix — the
       same dtype-cast upload swap_in uses, so f16/e4m3 pools round-trip
@@ -1418,15 +1420,51 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       disable reuse (the head conditions on per-chunk taps).  Bisect:
       TEMPURA_NO_PREFIX_CACHE=1.  MEASURED (GuideLLM ShareGPT multi-turn, c=1, 8B Q4_K_M): TTFT
       p50 344->289 ms (-16%), p95 712->479 ms (-33%), 0 errors, decode
-      unchanged; the store's post-prefill D2H is a ~5% tax on
-      short-prompt/no-reuse shapes (wikitext control, synthetic bench)
-      — the async-store follow-up.  GATES: multi-turn warm-vs-cold
-      equivalence (engine test + scripts/prefix-equivalence.sh on the
-      8B: byte-identical completions + an observed hit + the
+      unchanged.  THE STORE IS ASYNC + RAW-DTYPE + WOULD-ACCEPT
+      (2026-12-09/10, branch prefix2 — the 2026-12-08e recorded
+      follow-up CLOSED, see docs/status 2026-12-10): entries hold the
+      KV in the POOL'S OWN dtype (`KvSnapshot`: raw f16/e4m3 bits, f32
+      for f32 pools — halves D2H wire bytes + DRAM for the default
+      f16 pool, lossless: bits->f32->RNE re-encode is the identity,
+      GPU-pinned per dtype by
+      test_prefix_snapshot_raw_bits_and_reseed_roundtrip); the
+      post-prefill snapshot is DEVICE-STAGED (D2D into a
+      snapshotter-owned staging slot on the engine stream THEN the D2H
+      on the snapshot thread's own copy stream — TTFT includes one
+      decode step past prefill and an on-stream D2H serializes behind
+      it, the measured v1 residual; server/src/prefix_store.rs);
+      `PrefixCacheTable::would_accept` skips provably-useless stores
+      (over-budget / immediately-evicted / identical-replacement
+      churn) BEFORE copying anything.  CONSISTENCY INVARIANT: the
+      table insert happens only after the copy completes — an entry
+      is never probe-able before its KV is resident in DRAM.  Slot
+      ring (2 device staging slots, 256 MiB ceiling) with a sync
+      fallback keeps the hit rate under backpressure; bisects
+      TEMPURA_NO_ASYNC_PREFIX_STORE=1 (sync store) and
+      TEMPURA_NO_PREFIX_STORE=1 (probe-only).  MEASURED: the wikitext
+      no-reuse control is at PARITY with the cache OFF (+6% sync ->
+      +2.5% v1-async -> ±0.5% final; probe-only == OFF), pp512 sheds
+      its -5%, and ShareGPT keeps the multi-turn win (p50 -14..-20%
+      across the within-window pairs, the final tip pair -20% on
+      mean/p50/p95 with n=98 both arms; 86/98 hits, 80.2% of
+      hit-request prompt tokens reused, ITL unchanged).  GATES: multi-turn
+      warm-vs-cold equivalence (engine test + scripts/
+      prefix-equivalence.sh on the 8B, PASS on every store revision:
+      byte-identical completions + an observed hit + the
       repeat-prompt rewind arm), salt isolation, Verus token-budget
       proofs.  The draft-model spec path composes (the draft prefills
-      its own cache); prefix reuse for the DRAFT and for non-plain
-      families are recorded follow-ups)
+      its own cache); BLOCK-GRANULAR ENTRIES ASSESSED 2026-12-10
+      (scripts/prefix-block-assess.py, the real derived ShareGPT
+      profile): the full-prompt design covers a 65.1% static ceiling
+      of turn>=1 prompt tokens while a 16-token block scheme reaches
+      88.5% (x1.36 deeper — the delta is the GENERATED-REPLY spans,
+      KV never stored today since only the prompt span is
+      snapshotted) and stores each shared prefix ONCE (today O(N^2)
+      re-storage: 731k vs 445k tokens for the 400-conv set) —
+      recorded follow-up (requires storing decode-span KV; its
+      storage-efficiency argument is stronger than its TTFT one);
+      prefix reuse for the DRAFT and for non-plain families are
+      recorded follow-ups)
 - [x] Serving KV pool stores f16 by default (128 KiB/token GQA; ppl-gated
       2026-11-15: f16/f32 ratio 1.0003 on WikiText-2; TEMPURA_KV_F32=1
       restores f32).  e4m3 (FP8, 64 KiB/token, vLLM's production density)
