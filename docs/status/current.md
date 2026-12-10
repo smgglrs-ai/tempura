@@ -1,3 +1,406 @@
+**STATUS 2026-12-10d (branch `ggml-displace` — WAVE-1 STEPS 9+10
+COMPLETE: THE WAVE-1 CLOSER. The two remaining plan items land as one
+round: (9) the IQ/panel dispositions are now WRITTEN DOWN where they
+live — module-level REFERENCE-ONLY/never-wired status headers on the
+two kept files (iqp_llama.rs, quants_llama_avx.rs), citing the
+2026-12-09e IQ discriminator (44.8x pure-IQ prefill gap; SIMD alone
+still 6.8x short; the panel/tiled mechanism is the lever; upstream
+absorbed iqp.cpp INTO the tiled path #27851, so the wave tracks the
+tiled form) — and the WAVE-2 DEAD-CODE LIST is consolidated from the
+four consecutive per-round finds with every item RE-VERIFIED zero-
+caller against the current tree. (10) the mul_mat.rs driver seam
+(~1.4k ln, the plan's "last: structural unsafe — parallelism, not
+numerics") is mapped and treated: the 9 unchecked typed-block
+reinterprets at the vec_dot_best seam collapsed onto the ONE checked
+cast (vec_dot::cast_blocks, pub(super) since this round — short-
+buffer UB → clean panic), the par_run raw-pointer closures are the
+round's explicit CONSERVATIVE CALL (safe chunked ranges need a NEW
+POOL API — par_run's run_raw exists precisely to bypass the Sync
+bound; SAFETY comments + the entry asserts instead, follow-up
+recorded), the bisect surface verified COMPLETE (every optimized arm
+in the file behind its family env — no un-bisected seam, no latent
+SIGILL class), +2 Kani harnesses WRITTEN (run queued: fishtank at
+load ~22 all round) and the div/mod flat-index roundtrip proven for
+ALL inputs in Verus (matmul.rs 15 -> 17). All gates green: kernels
+--lib 593/0 (2 ignored), crossval 52/52 STRICT, kernel-verify 44/44,
+workspace -bench-gpu 1099/0 (26 ignored), Verus full suite **1458/0**
+across 85 modules (drift + the 14-layout block binding clean),
+warning-neutral. THE TEN-STEP WAVE IS CLOSED — the full ledger, the
+consolidated FIND LEDGER, the registry's final state, the template
+v2, the wave-2 priority list, and the honest gaps are in section (3);
+commit 0e7f0e8 (code) + this entry (docs).)**
+
+- **(0) STEP 9 — THE IQ/PANEL DISPOSITIONS (documentation + marking,
+  small).**
+  - **(a) The reference-file headers** (kernels/src/ggml/iqp_llama.rs:1,
+    quants_llama_avx.rs:1): both now state their status explicitly —
+    REFERENCE-ONLY, NEVER-WIRED, the IQ-panel oracle for a future IQ
+    wave; any fn wired later needs its own Tier-B admission (class
+    measurement + counterexample pins, the wave-1 recipe). Both cite the
+    2026-12-09e discriminator verdict (44.8x/6.8x; the panel/tiled
+    lever); iqp_llama additionally records that upstream absorbed
+    iqp.cpp into ggml/src/ggml-cpu/tiled/ (2026-09-26, #27851 — the
+    wave must track the tiled form with this translation as the
+    semantics anchor); quants_llama_avx records its niche (the only
+    IQ/MXFP4/NVFP4 SIMD in the tree, plain-AVX class) and that its
+    q4_k/q5_k/q6_k _avx vec_dots sit on the wave-2 dead-code list.
+  - **(b) The WAVE-2 DEAD-CODE LIST consolidated, all eight items
+    RE-VERIFIED zero-caller against the CURRENT tree** (the step-7
+    warning was live: the q6k helpers MOVED — recorded at :1653/:1767/
+    :1952 in step 7, now at :1791/:1905/:2090; nothing located at an
+    earlier round's line number was trusted): (1)
+    `vec_dot_q4_0_q8_0_vnni` (vec_dot_avx2:863, step 5); (2)
+    `ggml_vec_dot_q5_k_q8_k_avx` (quants_llama_avx:874, step 6); (3)
+    `ggml_vec_dot_q6_k_q8_k_avx` (quants_llama_avx:984, step 7); (4)
+    `q6k_dot_block_avx2_i16` (quantized.rs:1791, step 7); (5)
+    `q6k_dot_preq_i16` (quantized.rs:1905, step 7); (6)
+    `q6k_dot_q8_avx2` (quantized.rs:2090 — its own doc already marked
+    it incorrect-for-multi-layer, step 7); (7)
+    `ggml_vec_dot_q4_k_q8_k_avx` (quants_llama_avx:791, step 8); (8)
+    `Q4kGemvJob` (quantized.rs:8 — dispatch_pair user, zero
+    instantiation sites; a comment at :6105 cites the name only) +
+    `Q4kGemvX8Job` (quantized.rs:121 — zero instantiation; the ONLY
+    consumer of the `gemv_q4k_8x8_{avx2,vnni,dispatch}` micro-tile
+    trio (vec_dot_avx2:1793/:2138/:2369) — production-dead AND
+    repack-coupled (BlockQ4Kx8); the ORACLE-side
+    q4k_prefill_gemm_x8_range -> repack_llama::ggml_gemm_q4_k_8x8_q8_k
+    boundary re-verified UNTOUCHED, re-confirmed this round). Disposition
+    for all eight: DELETION IS WAVE-2'S CALL (they live in live files;
+    each would need its own class measurement if any host ever wires
+    it). `quants_llama_generic`'s second scalar copies keep their
+    step-4 standing (whole file = kept reference).
+  - **(c) The step-3 engine TQ incoherence** (loader maps real
+    llama.cpp TQ1_0 (id 34, base-3) and bitnet.cpp I2_S (ids 36/39)
+    onto the SAME internal I2S route; legacy f32 helpers predate the
+    ggml semantics; quantized.rs tq2_* + tq2_block.rs form an
+    internally-consistent old-geometry island): re-confirmed STILL
+    ACCURATELY RECORDED at the 2026-12-09h entry (4a) — an
+    engine-alignment-wave item, NOT touched (out of wave-1 scope, per
+    the plan; the kernels-side decode/dot are ggml-correct since
+    98df3fc).
+- **(1) STEP 10 — THE mul_mat.rs DRIVER SEAM.** FORMALIZE, per the
+  plan: no dispatch behavior changed, no fn body rewritten; the work
+  is the unsafe-surface MAP, the checked-cast treatment, the par_run
+  judgment call, and the bisect/kani/verus legs.
+  - **The precise unsafe map (production lines 1-330, pre-round 23
+    unsafe constructs)**: (a) `vec_dot_best` (:4) — 9 unchecked
+    typed-block `from_raw_parts` reinterprets (the vec_dot-registry
+    cast class: Q4_0/Q8_0/Q4K/Q6K weight+activation pairs + the
+    aarch64 NEON Q8_0 activation side) + 5 unsafe calls to
+    `#[target_feature]` fns (runtime-guarded by
+    is_x86_feature_detected!("avx2"/"fma") / dotprod); (b) the three
+    par_run closures (`mul_mat_q` m=1 :163-, m>1 :184-, and
+    `mul_mat_q_preq` :266-) — 3 raw pointer captures each (dst mut +
+    src0 + act/preq.data), 6 unchecked `from_raw_parts` row slices,
+    3 raw `&mut *dst_ptr.add(...)` derefs. The test module's unsafe
+    (~21 occurrences: the as_bytes/block-cast fixture helpers) is
+    out of treatment scope — same class as the steps 5-8 in-file
+    CE constructors.
+  - **Treatment (a) — the checked-cast helper**: the 9 seam casts now
+    route through `vec_dot::cast_blocks` (vec_dot.rs:1205), made
+    pub(super) this round with its doc updated — ONE copy of the
+    SAFETY argument (assert_block_size! no-padding pin + bounds
+    assert; a short buffer was UB before, now a clean panic), shared
+    by the registry dispatcher (step 4) and the vec_dot_best seam
+    (step 10). The 5 target_feature calls keep their adjacent
+    runtime-detection guards (idiomatic; the guard is the safety
+    argument).
+  - **Treatment (b) — the par_run judgment call (the round's
+    explicit decision, recorded with reasoning)**: safe chunked
+    ranges are NOT mechanically reachable without restructuring the
+    parallel dispatch. `par_run` is documented as "for closures that
+    capture raw pointers" — it calls run_raw precisely to bypass the
+    Sync bound; a `&mut [f32]` cannot be shared across the closure's
+    concurrent per-range invocations. The STRUCTURAL FACT that makes
+    a future fix cheap is now documented at the closures: dst writes
+    are the CONTIGUOUS range [start,end) in all three closures (m=1:
+    dst[col] over the col range; m>1 and preq: dst[idx] with
+    idx = row*n+col), so a NEW POOL ENTRY (a par_run_chunked(total,
+    dst: &mut [f32], |start, end, chunk| ...) handing each range a
+    pre-split subslice) would centralize the one remaining unsafe
+    split INSIDE the pool — but that is a new API on the
+    staticpar-backed dispatch machinery (TEMPURA_POOL_THREADS/
+    TP-sensitive), i.e. a churn of the job-dispatch architecture the
+    plan told this round to weigh. CONSERVATIVE CALL: the closures
+    keep raw pointers, each now carries a SAFETY comment pinning the
+    argument — the three entry assert_eq!s bound every offset
+    expression (src0.len == n*weight_row_bytes, act.len ==
+    m*act_row_bytes, dst.len == m*n), and par_run's partition
+    contract (disjoint [start,end) ranges over [0,total)) pins write
+    exclusivity. The pool-entry follow-up is recorded in (3).
+  - **(c) The bisect surface — verified COMPLETE, a clean
+    verification (the finding would have been a missed seam)**: every
+    optimized dispatch arm in this file sits behind its family env —
+    Q4_0/Q8_0 -> TEMPURA_NO_AVX2_DOT (step 5), Q4_K ->
+    TEMPURA_NO_AVX2_Q4K (step 8), Q6_K -> TEMPURA_NO_AVX2_Q6K
+    (step 7), aarch64 NEON Q2_0 -> TEMPURA_NO_NEON_DOT (step 3); the
+    scalar fallback is the Tier-A registry dispatcher; the activation
+    quantize rides the step-1 TEMPURA_NO_AVX2_QUANTIZE inside
+    quantize_activations (orthogonal by design). NO un-bisected seam
+    exists — and NO latent SIGILL class either: every
+    #[target_feature] call in the file sits inside its
+    runtime-detection guard, so mul_mat was never in the step-6/7/8
+    bug class (those raw-call finds lived in quantized.rs/
+    kernel_table.rs; steps 6-8 verified and closed them there — the
+    m=1 decode seams that route through forward_b_transposed_* are
+    quantized.rs's, covered by those rounds' child pairs).
+  - **(d) Kani — +2 harnesses WRITTEN, run QUEUED** (mul_mat.rs
+    kani_proofs:1346/:1363; the laptop rule held, and fishtank was
+    pinned at load ~17-22 by foreign jobs at every check — the capped
+    protocol requires well below cores): `flat_index_decomposition_
+    roundtrip` (the INVERSE direction of the standing
+    dst_index_in_bounds: symbolic idx < m*n, fixed m=n=8, asserts
+    row < m, col < n, row*n+col == idx) and
+    `par_run_pointer_offsets_in_bounds` (fixed k=256 with the
+    Q4K/Q8_K row geometry; symbolic m,n <= 4; every raw offset
+    expression stays inside the entry-asserted slice lengths). Both
+    are the round-9 fixed-dims pure-integer class — seconds-expected
+    under the capped protocol when the box frees (the kani-displace-w1
+    worktree makes the build cheap; sync it to 0e7f0e8 first).
+  - **(e) Verus — the clean unbounded property existed, and is
+    landed** (`flat_index_decomposition_roundtrip`,
+    verus-verified/src/matmul.rs:108): for ALL m >= 1, n >= 1,
+    idx < m*n — row = idx/n < m, col = idx%n < n, row*n+col == idx,
+    via lemma_fundamental_div_mod + lemma_mod_bound + two
+    nonlinear_arith steps (the paged_attention proof pattern). This
+    generalizes BOTH the new Kani roundtrip harness and the standing
+    dst_index_in_bounds for all inputs. ONE authoring lesson folded
+    into the template: verus `by (nonlinear_arith)` requires clauses
+    with cast-comparisons MUST be parenthesized (`(idx as int) < ...`
+    — bare `idx as int < ...` is a parse error, "expected `,`");
+    caught by the module's own run, never reached the suite gate.
+    matmul module 15 -> 17 verified; full suite **1458/0** (85
+    modules, drift + struct-field + the 14-layout block binding all
+    clean, EXIT=0).
+- **(2) GATES AT THE ROUND'S TIP**: kernels --lib **593/0** (2
+  ignored — no test-count change: the round is treatment, not new
+  arms); crossval **52/52** under TEMPURA_CROSSVAL_STRICT=1
+  (unchanged); kernel-verify **44/44**; workspace --exclude
+  bench-gpu **1099/0** (26 ignored — the standing tip); Verus full
+  suite **1458/0**; warning-neutral (7 unused-import warnings before
+  and after — all pre-existing, none in mul_mat). Tenancy: fishtank
+  NOT touched (load 17-22 foreign throughout, no Kani run — the leg
+  is queued with the harnesses written per the binding rule);
+  laptop 13-18 GB available at every local cargo, all -j4. The
+  untracked tests-ggml/gen_test_vectors binary left alone.
+- **(3) THE WAVE-1 CLOSE — the ten-step ledger, the finds, the
+  registry, the template, the follow-ups, the gaps.**
+  - **THE TEN-STEP LEDGER** (route / class work / gates; all commits
+    on this branch, all gates green at each round's tip):
+    1. **quantize.rs** (a3c85f1 + f80fda4): FORMALIZE; the ADMISSION
+       SPLITS IN TWO CLASSES discovery — shipping = AVX2 quantizers,
+       C vectors = ggml scalar ref; byte tie-break + subnormal-window
+       classes PINNED by constructed CEs; registry's first quantize
+       row (0.0, scalar arm); Kani 3/3 on fishtank (one SAT-wall cost
+       fix); Verus ggml_quantize.rs +14.
+    2. **dequantize.rs** (4f35878 + 5dcd053): FORMALIZE; SINGLE 0.0
+       class (no SIMD dequant exists on any shipping path); the
+       staleness audit retired ONE genuinely stale Verus lemma
+       (Q3_K pre-fix reconstruction) and closed the real gap —
+       mappings pinned three-sided (Kani/Verus/crossval) as helpers
+       in the shipping loops; crossval promoted bit-exact
+       fail-closed; fishtank Kani 5/5 (one unwind fix).
+    3. **ternary set** (98df3fc): FORMALIZE + FIX — the oracle caught
+       TWO LIVE MAPPING BUGS (TQ2_0 stride geometry; TQ1_0 decode+geometry)
+       + the Q2_0 1-ulp reassociation, all fixed bit-exact; NEON twin
+       restructured identically; the engine TQ incoherence recorded;
+       fishtank Kani 9/9.
+    4. **legacy + micro-FP vec_dots** (8a0c371): FORMALIZE; Q5_1 1
+       measured ulp fixed mirror-exact (+ pre-emptive Q4_1/Q5_0
+       restructures); MXFP4 e8m0 subnormal-edge decode fixed; NVFP4
+       first format admitted ZERO-change; dispatcher's ~49 unchecked
+       casts collapsed to ONE checked cast; fishtank leg queued
+       (closed 8/8 in step 6's window).
+    5. **Q4_0/Q8_0 AVX2** (18ae14c): the FIRST SIMD Tier-B — bodies
+       byte-identical; lane-reassociation class pinned bitwise
+       (scalar 1.0 vs AVX2 0.0, both formats); first non-zero-
+       tolerance registry rows (1e-4 REGRESSION band, honest bound
+       semantics); TEMPURA_NO_AVX2_DOT at the vec_dot_best seam,
+       child-pair-proven.
+    6. **Q5_K** (34b61b2): TWO classes pinned (lane-fmadd; mins
+       separate-accumulator, 2^25 crossing); REAL latent find — the
+       kernel_table Q5K slot called the #[target_feature] fn with NO
+       runtime detection (SIGILL class) — CLOSED at init; + the
+       step-4 Kani batch 8/8.
+    7. **Q6_K** (89566f3): THREE reachable bodies (the
+       target-cpu=native sets cfg(target_feature) discovery — the
+       table slot routes VNNI on this avx_vnni host); three classes
+       pinned (two familiar scalar-vs-SIMD, one INVERTED through the
+       scalar twin's own lanes); BOTH translation raw-call seams
+       SIGILL-closed; measured 1.0e-5 @ k=16384 honestly in-row.
+    8. **Q4_K** (923a637): the LARGEST surface — translation ≡ twin
+       BITWISE (class duplication collapsed); THREE classes pinned;
+       SIX SIGILL sites closed (five translation seams +
+       q4k_preq_range_raw whose scalar fallback was cfg'd out of x86
+       — closing a class sometimes means ADDING the arm); ONE env
+       at five seams, five child pairs.
+    9. **IQ dispositions** (this round): the two kept files marked;
+       eight dead-code items re-verified zero-caller; the engine TQ
+       item re-confirmed recorded.
+    10. **mul_mat.rs driver seam** (this round): the structural-
+        unsafe map + checked-cast treatment + the par_run
+        conservative call + completed bisect surface + 2 Kani
+        harnesses (queued) + the Verus roundtrip.
+  - **THE FIND LEDGER — consolidated** (every wave-1 find, with
+    commits; re-verified in this round's dead-code pass where
+    applicable):
+    - **LIVE TRANSLATION BUGS, all found by the C-vector oracle, all
+      fixed bit-exact**: (1) Q2_K vec_dot/dequant — linear qs
+      extraction instead of the 4-shift plane (398f2a0, Phase 0);
+      (2) Q3_K — plane structure + INVENTED scale unpack (aux u32
+      shuffle) + hmask bit indexing (398f2a0); (3) TQ2_0 — element
+      mapping: 4-consecutive-per-byte vs ggml stride geometry
+      (98df3fc); (4) TQ1_0 — mapping x2: fixed-point cascade decode
+      + stride geometry (98df3fc); (5) Q2_0 — 1-ulp f32
+      reassociation, restructured to ggml's per-block two-scale
+      form, NEON twin identically (98df3fc); (6) Q5_1 — 1 measured
+      ulp, epilogue left-assoc vs ggml's scale-product-first
+      (8a0c371); (7) Q4_1/Q5_0 — same class at 0 measured ulps,
+      restructured pre-emptively (8a0c371); (8) MXFP4 dot — e8m0
+      SUBNORMAL-EDGE decode divergence (e=0: ggml 2^-128, our branch
+      0.0) + scale-product reassociation, routed through the shared
+      table decode (8a0c371). CLASS NOTE: (1)/(2)/(3)/(4) are the
+      same class — internal-consistency twins with no external
+      oracle; every one survived months of workload gates.
+    - **SIGILL/UB-CLASS FINDS, all closed in-round**: (9) kernel_table
+      Q5K slot: #[target_feature] call with no runtime detection
+      (34b61b2); (10) Q6_K translation: both raw seams unconditional
+      (89566f3); (11) Q4_K translation: five seams + the cfg!-only
+      arm selection whose scalar fallback did not EXIST on x86
+      (923a637); (12) the dispatcher/seam unchecked-cast UB shape —
+      ~49 casts collapsed to one checked cast (8a0c371), extended to
+      mul_mat's 9 this round (0e7f0e8) and the par_run closures left
+      raw BY JUDGMENT with pinned SAFETY comments (the pool-entry
+      follow-up).
+    - **DEAD SIBLINGS (never-wired, zero-caller, wave-2 disposition;
+      all RE-VERIFIED this round, current line numbers in (0b))**:
+      the eight-item list: vec_dot_q4_0_q8_0_vnni (18ae14c-found);
+      ggml_vec_dot_q5_k_q8_k_avx (34b61b2); the q6k set —
+      ggml_vec_dot_q6_k_q8_k_avx + q6k_dot_block_avx2_i16 +
+      q6k_dot_preq_i16 + q6k_dot_q8_avx2 (89566f3); the q4k set —
+      ggml_vec_dot_q4_k_q8_k_avx + Q4kGemvJob + Q4kGemvX8Job and its
+      gemv_q4k_8x8 trio (923a637); + the quants_llama_generic second
+      copies (file-level, 8a0c371).
+    - **LOAD-BEARING DISCOVERIES (not bugs)**: (13) the AVX quantize
+      byte tie-break class (a3c85f1); (14) target-cpu=native sets
+      cfg(target_feature) — the vnni reachability correction
+      (89566f3); (15) the Q4_K translation ≡ vec_dot_avx2 twin
+      bit-identity (923a637); (16) the engine TQ stack incoherence
+      (98df3fc/2026-12-09h, re-confirmed this round); (17) the
+      vec_dot_avx2 Q4_K/Q6_K fma-enable wart (enable "avx2" yet call
+      fmadd — builds because every host has FMA behind native;
+      deferred twice, conservative call stands).
+    - **PRE-WAVE context (NOT wave-1 finds, cited as class
+      precedent)**: the 2026-11-28 legacy-nibble loader + Q5_K qh
+      layout bug pair.
+  - **THE REGISTRY'S FINAL STATE (19 rows)**: 10 pre-SIMD — 7
+    trait-level (CpuMatMulQ4KOpt proven; CpuPagedAttention proven
+    0.0; CpuRMSNormGgml/Det, CpuFlashAttention/F16/Ggml tested) +
+    the 3 wave-1 Tier-A 0.0-class rows (ScalarVecDotRegistry — 15
+    formats, crossval-pinned; ScalarQuantizeRegistry — 3 q8 formats,
+    byte-exact; ScalarDequantRegistry — 16 formats, bit-exact) — and
+    9 wave-1 Tier-B SIMD rows at the 1e-4 regression band, every one
+    bitwise-pinned by constructed counterexamples and bisect-
+    wired-verified by fresh-process child pairs: Q4_0, Q8_0, Q5_K,
+    Q6_K {translation, twin, vnni}, Q4_K {translation, twin, vnni}.
+    The scalar-vs-SIMD split is explicit in every Tier-B row doc:
+    scalar == ggml bitwise (crossval), SIMD ~= scalar at the
+    measured band with the class pinned; adversarial relative
+    difference is UNBOUNDED and the band is honestly a regression
+    band, not a guarantee.
+  - **THE TEMPLATE v2 (wave-1's seven-artifact recipe with every
+    friction amendment folded in — copy for any wave-2 kernel
+    admission)**: (1) ASSESS route: FORMALIZE if the translation is
+    already idiomatic (the overwhelmingly common verdict); only
+    genuinely un-idiomatic load-bearing code earns a twin; sound
+    unsafe gets SAFETY comments, real bugs get fixed bit-exact.
+    (2) Enumerate the LIVE SET fresh every round — runtime dispatch
+    AND compile-time cfg (target-cpu=native sets cfg(target_feature):
+    vnni arms are reachable on avx_vnni hosts — the step-7 lesson);
+    never-wired siblings go on the dead-code list, never a row.
+    (3) Find ALL classes, pin each non-bit-exact one by a CONSTRUCTED
+    counterexample — "measured equal on random data" is never enough;
+    CONSTRUCTION DISCIPLINE: derive lane partials from DEQUANT
+    VALUES (never raw codes/nibbles — the -8/-32 offsets bite every
+    format), engineer large scales on the f32 activation side (f16
+    ceiling 65504 on weights), CROSS a power-of-two boundary so a
+    term genuinely ties, single-block A-alone/B-alone probes printing
+    both arms before pinning, generate child-builder rows from the
+    SAME constructor fns as the in-file CEs (never hand-copy
+    literals), and Q8_K-quantizer calibration via an amax-driver
+    element. (4) Registry rows: 0.0 ONLY citing bit-exact external
+    evidence; else the measured band two-plus orders above the
+    worst, with honest bound semantics in the doc. (5) A
+    kernel-verify compare arm at registry grade, decode AND prefill
+    scale. (6) Kani per entry point: fixed dims, no f16-LUT symbolic
+    indices, concrete anchors for interior float bounds, capped
+    fishtank protocol one-harness-at-a-time; on a SAT wall CUT
+    SYMBOLIC COUNT/drop vacuous asserts, on an UNWIND wall fix the
+    bound (nested-loop back-edge counting) — never lower the cap.
+    (7) Verus: generalize the integer parts; mapping lemmas check
+    STRUCTURE not just bounds (the pass*64 rejection); #[trigger]
+    for Seq foralls; by(nonlinear_arith) requires conjuncts must be
+    PARENTHESIZED cast-comparisons (this round). (8) Proptest
+    value-range bounds for the f32 properties. (9) The SIGILL-class
+    audit on every SIMD admission: enumerate EVERY raw-call site of
+    every #[target_feature] fn the family touches; a missing escape
+    arm sometimes must be ADDED, not just routed to (923a637). (10)
+    ONE bisect env per family across its ACTUAL seams, OnceLock-
+    hoisted (per-row env reads serialize the pool), wiring proven by
+    FRESH-PROCESS children (OnceLock caching flips in-process
+    unreliably); under plain runs the children assert the default
+    arm. (11) Gates: kernel-verify, crossval STRICT, kernels --lib,
+    workspace; warning-neutral; commits -s, code separate from
+    docs, file:line pointers in the status entry.
+  - **RECORDED FOLLOW-UPS — the wave-2 candidate list in priority
+    order**: (1) the ENGINE TQ ALIGNMENT (the id-34/I2S loader
+    incoherence — real tq1_0/tq2_0 GGUFs still mis-decode on engine
+    paths; evidence chain at 2026-12-09h; the engine-side round:
+    route id-34 to the fixed kernels decode, retire the legacy
+    helpers, align quantized.rs or route through the registry,
+    re-point tq2_block.rs); (2) the f32-ACTIVATION PREQ FAMILY
+    admission (q4k_dot_block / q4k_dot_q8_{avx2,vnni} via
+    forward_q4k_preq non-quantized + q4k_preq_range_raw + the fused
+    qkv jobs + q6k_dot_block_avx2 — live and SIGILL-closed since
+    steps 7-8, own semantics class); (3) the DEAD-CODE DISPOSITION
+    (the eight-item list in (0b) — deletion + the two never-
+    instantiated jobs; each carries its own delete-verify gate);
+    (4) the par_run SAFE-CHUNKED-RANGE POOL ENTRY (the step-10
+    judgment call's follow-up: a pool API handing each range a
+    pre-split dst subslice, centralizing the last raw casts in the
+    pool; worth pairing with a TP-sensitivity gate); (5) the AVX-512
+    ARMS (vec_dot_avx2 q4_k avx512/avx512_4x4 — no host today; the
+    table child already skips them loudly); (6) the NEON/GB10
+    RE-GATE still queued at a772 (the aarch64 battery + on-device
+    bit-identity pins — skipped every round on foreign load); (7)
+    the twice-deferred FMA WART (target_feature on the Q4_K/Q6_K
+    twins); (8) THE IQ WAVE (the 44.8x discriminator; panel/tiled
+    form; iqp_llama.rs + quants_llama_avx.rs as the shuffled-selections
+    oracle, upstream tiled/ as the mechanism target — the biggest
+    measured prize on the board). Also queued: the 2 step-10 Kani
+    harnesses when the box frees.
+  - **THE HONEST GAPS — what wave 1 did NOT do**: NO performance was
+    measured or claimed anywhere in the wave (bodies byte-identical
+    or additive by construction; x86 perf unchanged); the GB10/a772
+    leg NEVER ran (the NEON restructure is gated by x86-side evidence
+    + synthetic compile only — on-device bit-identity unproven); NO
+    NEON arm was Newly admitted (vec_dot_neon.q2_0 predates the
+    wave; the step-3 restructure kept its contract); the IQ* family
+    has NO vec_dot row (its admission IS the wave-2 IQ wave; only
+    the IQ4_XS/IQ4_NL DEQUANT crossvals landed, at step 2); the
+    AVX2 QUANTIZE kernels carry a measured class + band but NO
+    registry row (the row belongs to a future quantize-twin
+    comparison — the step-1 follow-up, unchanged); the avx512 arms
+    are unmeasured (no host); the engine-side TQ alignment is
+    untouched (out of scope by plan, recorded); mul_mat's par_run
+    closures remain raw-pointer BY DESIGN (the pool-entry follow-up);
+    and the Kani legs for steps 9-10 are WRITTEN but unrun (the one
+    verification debt the wave explicitly carries into wave 2, with
+    the fishtank protocol recipe attached). NEXT: wave-2 scheduling
+    is an economics call per the 2026-12-09b strategy — the evidence
+    above is the menu.
+
+
 **STATUS 2026-12-10c (branch `ggml-displace` — WAVE-1 STEP 8
 COMPLETE: the Q4_K ROW-WISE family — the FINAL and LARGEST Tier-B
 surface (the literal `asm!` body, six live production seams, the
