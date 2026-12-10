@@ -268,12 +268,18 @@ fn report(name: &str, gpu: &[f32], cpu: &[f32]) -> bool {    let mut max_abs = 0
         if ok { "PASS" } else { "FAIL" }
     );
     rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
-        // timing-bearing labels (the flash tile sweep prints "(... us/iter)")
-        // are time-UNstable -- pin the arm under the stable prefix only
-        name: if name.contains(" us/iter)") {
-            name.split(" (").next().unwrap_or(name).to_string()
-        } else {
-            name.to_string()
+        // arm names must be UNIQUE for the join's by-name matching: the flash
+        // tile sweep and the paged-gather checksums repeat their label across
+        // shape loops, so pin the compared length into the recorded name; a
+        // timing-bearing label ("(... us/iter)") is also time-UNstable and is
+        // recorded under its stable prefix only.
+        name: {
+            let stable = if name.contains(" us/iter)") {
+                name.split(" (").next().unwrap_or(name)
+            } else {
+                name
+            };
+            format!("{stable} n={}", gpu.len())
         },
         ok,
         bad: Some(bad as u64),
