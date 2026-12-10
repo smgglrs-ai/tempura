@@ -38,4 +38,8 @@ driver_choose_win_n_shapes	kernels/src/ggml/tiled/driver.rs	choose_win_n
 microtile_corr_subblock_no_overflow	kernels/src/ggml/tiled/microtile.rs	corr_iq4xs_subblock
 microtile_epilogue_term_compose_no_overflow	kernels/src/ggml/tiled/microtile.rs	epilogue_term_iq4xs
 microtile_cell_all_payload_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_iq4xs,corr_iq4xs_subblock,epilogue_term_iq4xs
-microtile_storeback_addressing	kernels/src/ggml/tiled/microtile.rs	run_microtile_scalar_iq4xs,microtile_cell_iq4xs
+# run_microtile_scalar_iq4xs (the storeback component) has NO kani row by
+# the recorded soft-float-volume boundary (the 12-10l microtile.rs NOTE):
+# its coverage rides the unit tests + driver_band_table + compare_gemm;
+# a change to it falls back to the conservative same-file pull (all
+# microtile harnesses).

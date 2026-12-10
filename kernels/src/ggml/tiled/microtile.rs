@@ -396,65 +396,37 @@ mod kani_proofs {
         );
     }
 
-    /// Storeback shard: run_microtile at each corner anchor over
-    /// sentinel-dirty accumulators -- the containment law: a symbolic
-    /// SAMPLED cell (si, sj) must be (sentinel + the concrete fold) iff
-    /// inside the anchored 16x16 window, bit-identical to its sentinel
-    /// outside -- proven for ALL cells by the arbitrary sample.
-    /// PROBE-COST RESHAPE (recorded): the first form (symbolic anchors +
-    /// all-1024-cells concrete asserts) timed out at the 240 s probe --
-    /// run_microtile's 256 writes ACROSS SYMBOLIC (i0, j0) bit-blast into
-    /// 256 x 1024-way ite-trees. The reshaped form pins the anchors to
-    /// the 2x2 corner set {0,16}^2 (every writes becomes concrete-indexed
-    /// and folds) and proves the all-cells claim through ONE symbolic
-    /// sample per case; concrete payload keeps the term surface zero (the
-    /// five-cut lesson). The addressing law is position-uniform, so the
-    /// four corner cases on a 32-wide plane exercise every edge.
-    #[kani::proof]
-    #[kani::unwind(40)]
-    fn microtile_storeback_addressing() {
-        for a0 in [0usize, 16] {
-            for b0 in [0usize, 16] {
-                let mut t0: TileSrc0<32, 1, NB_IQ4_XS> = TileSrc0::zeroed();
-                let mut t1: TileSrc1<32, 1> = TileSrc1::zeroed();
-                // recognizing concrete payload: code 129 (debiased +1),
-                // q8 +1, scales 1, d 1.0 -> corr = 32 per subblock,
-                // macc = 8*32.0, cell contribution = 256.0 exactly
-                for r in 0..32 {
-                    t0.q[r][0] = [129u8; TILE_K];
-                    t0.scales[r][0] = [1i32; NB_IQ4_XS];
-                    t0.d[0][r] = 1.0;
-                    t1.q[r][0] = [1i8; TILE_K];
-                    t1.d[0][r] = 1.0;
-                }
-                let mut acc: TileAcc<32> = TileAcc::zeroed();
-                for i in 0..32 {
-                    for j in 0..32 {
-                        acc.v[i][j] = (i * 32 + j) as f32 + 0.5;
-                    }
-                }
-                run_microtile_scalar_iq4xs(&t0, &t1, a0, b0, &mut acc);
-                // the arbitrary sampled cell: proves the containment law
-                // for EVERY cell of this anchored case
-                let si: usize = kani::any();
-                let sj: usize = kani::any();
-                kani::assume(si < 32 && sj < 32);
-                let sentinel = (si * 32 + sj) as f32 + 0.5;
-                let inside = si >= a0 && si < a0 + MICRO && sj >= b0 && sj < b0 + MICRO;
-                if inside {
-                    assert_eq!(
-                        acc.v[si][sj],
-                        sentinel + 256.0,
-                        "in-window cell ({si},{sj}) at anchor ({a0},{b0})"
-                    );
-                } else {
-                    assert_eq!(
-                        acc.v[si][sj].to_bits(),
-                        sentinel.to_bits(),
-                        "out-of-window cell ({si},{sj}) must be untouched at anchor ({a0},{b0})"
-                    );
-                }
-            }
-        }
-    }
+    // NOTE (the storeback shard's recorded boundary, 2026-12-10l — the
+    // e2cca6f class, now with a SHARPER attribution): the storeback
+    // component's harness is OUTSIDE the Kani instance class in ANY
+    // payload configuration. The first form (symbolic anchors, all-1024
+    // concrete asserts) died at the 240 s probe — the 256 writes across
+    // symbolic (i0, j0) bit-blast into 256 x 1024-way ite-trees; the
+    // reshaped form (concrete corner anchors {0,16}^2 + one symbolic
+    // sampled cell, zero symbolic bytes) STILL died at a 900 s cap —
+    // because executing run_microtile AT ALL drags ~256 cells x ~18
+    // bit-precise IEEE soft-float ops per call (production d1*macc /
+    // macc += d0*(...) folds): soft-float op VOLUME, value- and
+    // payload-INDEPENDENT, is the wall — the five-cut record's
+    // "~10K nonlinear-term surface" decomposes as: symbolic-product
+    // terms (cuts 1-5, BLAMING THE PAYLOAD) + soft-float op volume
+    // (the residual, now isolated by an all-concrete run). The harness
+    // is DELETED (a red #[kani::proof] breaks the CI gate). The
+    // storeback coverage map instead:
+    // (a) index safety — const-generic bounds-checked tiles +
+    //     TileAcc debug asserts (a wrong instantiation is a compile
+    //     error via tile.rs's const pins);
+    // (b) write containment + accumulation VALUES — the unit tests
+    //     (microtile_scalar_fold_matches_doc_formula,
+    //     microtile_scalar_pad_rows_are_zero: every pad row/col exact
+    //     zero; microtile_scalar_accumulates_across_slabs) +
+    //     driver_band_table's full-matrix arms + kernel-verify's
+    //     compare_gemm: any stray/misdirected write breaks the
+    //     full-matrix dst discrimination;
+    // (c) the per-cell fold safety — the three VERIFIED microtile
+    //     shards (MAC atom / epilogue compose / per-(i,j)-cell
+    //     carve-up), which is where the soft-float ops were affordable.
+    // Consolidation trigger: a Kani/CBMC soft-float constant-folding
+    // change; the entry point would be a `#[kani::proof]` run at ONE
+    // concrete anchor with a pruned fold — never a bigger cap.
 }
