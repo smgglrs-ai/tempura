@@ -232,6 +232,11 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     ggml-displace audit (zero references at any commit); `iqp_llama.rs`
     (IQ panel) + `quants_llama_avx.rs` (IQ/MXFP4/NVFP4 SIMD) are kept as
     future-wave reference.
+    `tiled/` (2026-12-10, wave IQ-0): the IQ tiled/panel wave's unpack
+    layer — the shared const-generic tile structs + per-format scalar
+    unpackers (IQ4_XS + the grid family), studied at llama.cpp's
+    ggml-cpu/tiled; the design of record is docs/iq-tiled-design.md (no
+    microtile/driver/production wiring in IQ-0; rounds IQ-1.. add them).
   - `tl2.rs` (~3.2k lines): bitnet.cpp TL2 LUT-GEMM translation (ternary
     triplets, AVX2 shuffle lookup, i16 accumulation); I2S packing in
     `quantized.rs` (~10.3k lines, 95 public fns).

@@ -1,3 +1,210 @@
+**STATUS 2026-12-10j (branch `ggml-displace` — IQ WAVE ROUND IQ-0: THE
+UNPACK SPIKE, delivered in full per docs/iq-tiled-design.md's own fence:
+the shared tile structs + per-format scalar unpackers for IQ4_XS complete
+AND the full grid family, identity-pinned five ways (proptest bit-exact
+block identities vs the scalar generics, bit-exact C-vector consumers on
+the EXISTING iq4xs vector, the C-tiled-output probe with the ON/OFF pair
+measuring the true tiled-vs-untiled band on real data, unbounded Verus
+index maps, fixed-dim Kani verdicts), the grid family's C-dequant oracle
+hole closed — and TWO LIVE DEQUANT TRANSLATION BUGS found + fixed
+bit-exact inside it. NO microtile, NO driver, NO production wiring;
+mul_mat_q untouched. Commits: aac18db (the layer) + e51d051/5fb3815/21d979e/551ed1d (the
+Kani harness cost fixes, the last two the window-harness correction) +
+this entry (docs).)**
+
+- **(0) WHAT LANDED.** `kernels/src/ggml/tiled/` (mod/tile/unpack):
+  - **THE TILE** (`tile.rs`): `TileSrc0/TileSrc1` in the ISA-neutral wide
+    layout — u8 codes biased by the format's BIAS (=128 for every IQ
+    format; debias is the microtile MAC contract IQ-1 implements), i32
+    per-subblock scales stored EXPANDED exactly like upstream (iq4_xs
+    `ls-32`, the grid family odd `2*ls+1`/`1+2*ls`), f32 d with the
+    format's fold (iq2* ×0.125, iq3_xxs ×0.25), bsums widened i16→i32,
+    ragged-tail zero-pad at the mapping. **DEVIATION recorded**: upstream's
+    flat pointer arithmetic (runtime num_k strides; `d[slab*MICRO+row]`
+    packing constraining multi-slab windows to ≤16 rows) becomes
+    const-generic NESTED arrays `d[slab][row]` — every access
+    bounds-checked by construction (a wrong index is a Rust panic, which
+    the Kani harnesses then prove unreachable), fixed-dim Kani windows
+    (`TileSrc0<4,1,8>`) with zero symbolic sizes. `spec_asserts` compiles
+    every instantiation against the format contract
+    (SUBBLK/HAS_MIN/BIAS/ACTBIAS from upstream's dispatch table;
+    Wmax MEASURED from the tables: iq2 grids 43, iq3xxs 62, iq3s 15 —
+    the act-bias ≤64 corner — iq4_xs 127, the sign-trick arm).
+  - **THE UNPACKERS** (`unpack.rs`): IQ4_XS complete (biased kvalues LUT
+    `KVALUES_IQ4NL_BIASED`, the nibble map byte(e) =
+    qs[16*(e/32)+(e%32)%16] shift 4*((e%32)/16), ls-32 scales, no fold)
+    + the FULL GRID FAMILY iq2_xxs/iq2_xs/iq2_s/iq3_xxs/iq3_s (sign32
+    codes ±grid-byte+128, the packed e1/e2 u64 entry pairing for the
+    iq3s, nibble-pair scales, packed sign bytes) + the src1 q8_K
+    mapping over the row-pointer indirection. Every arm cites its
+    upstream tiled.cpp line (238/285/318/350/383/418/540 at the pin).
+  - **IDENTITY COVERAGE MAP** (the round's animating fence — upstream
+    calls are where wave-1 bugs lived, and here corruptions are SILENT):
+    (a) SIX proptest identities, one per format, forall-random-blocks ×
+    full-range byte strategies: the tile's integer slab content
+    (debiased codes, stored scales, d fold) reproduces the C-anchored
+    scalar vec_dot generic's one-block result BIT-EXACTLY through the
+    same accumulation shape — including the negative-zero corner the
+    first cut found (the generic's `sumf +=` from +0.0 canonicalizes
+    −0.0 to +0.0 per IEEE; the reconstruction must mirror the op order;
+    5 shrunk seeds committed as the regression corpus
+    kernels/proptest-regressions/ggml/tiled/unpack.txt); (b) the tile
+    reconstructs dequantize_row_iq4_xs per element BIT-EXACTLY on the
+    existing C vector (256/256) AND on the probe's full dumped matrix
+    (16384/16384); (c) the C-vector probe consumers below; (d) Verus
+    unbounded (item 3); (e) the Kani fixed-dim verdicts (item 4).
+- **(1) THE TWO FINDS + THE FIXES (both in the UNGATED dequant paths —
+  the grid family had NO C dequant vectors until this round, exactly the
+  coverage hole the design's oracle-extension item names).**
+  - `dequantize_row_iq2_xxs` read its four grid-index bytes from the LOW
+    bytes of u16s 0 and 2; both C refs (memcpy convention +
+    ggml_vec_dot_iq2_xxs_q8_K_generic) take them from the FOUR LE BYTES of
+    the first u32 (u16s 0 and 1). Fixed; now bit-exact 512/512 vs ggml's
+    dequantizer on the new vector.
+  - `dequantize_row_iq3_s` crossed db1/db2 on the j+4 lanes: 16 of every
+    64 elements carried the WRONG nibble's scale (all 32 elements of a
+    32-group share one scale in both C refs — `bsum += sumi * ls1`).
+    Fixed; 512/512 bit-exact.
+  - CLOSED BY: C dequant vectors for the five grid formats (2
+    deterministic hand-built blocks each — dequant is a pure function of
+    the bytes, no imatrix needed) + STRICT bit-exact consumers. The
+  near-dead status of these paths (IQ tensor weights stay mmap-typed) is
+  WHY the bugs survived; the wave's discipline is the fix.
+- **(2) THE C-TILED-OUTPUT PROBE (the oracle extension).**
+  tests-ggml/gen_test_vectors.c now drives a REAL ggml graph
+  mul_mat(f32[16,256] × IQ4_XS[64,256]) through the CPU backend
+  (n_threads=1, fully deterministic) computed TWICE on identical inputs:
+  GGML_CPU_TILED_MM=1 (the tiled path — rows 16 ≥ 8 engages; pinned via
+  env NEVER the upstream default) and =0 (the stock vec_dot path) — in
+  a FORKED CHILD, because the tiled gate caches per process via
+  std::call_once; the fork precedes any graph compute so both arms' gates
+  fire fresh. Dumps: weights + activations + ggml's own FULL-matrix
+  dequant + the dst pair. THE MEASURED BAND (the design's predicted
+  fold-shape class, gated 1e-4 as the regression band): **max_abs
+  4.578e-5 / max_rel 2.890e-5** on the dumped shape — the true
+  tiled-vs-untiled gap on real data, re-measured at every re-pin.
+  Rust consumers (STRICT-fail-closed): (a) maker PARITY — the dump
+  reproduces byte-for-byte from the identical Rust-side deterministic
+  maker (kernel-verify style; includes the RNE f16 d field), pinning the
+  whole oracle; (b) the full-matrix tile-unpack dequant identity
+  16384/16384 bit-exact; (c) the band measurement + gate. ALL vectors
+  REGENERATED against the pinned 279ba5e9 (checkout verified AT the pin
+  before regenerating): **ZERO drift on every pre-existing .bin**, 17 new
+  files. The dst-LEVEL Rust-vs-C comparison is explicitly DEFERRED to
+  IQ-1's driver (no driver exists in IQ-0 — the round's fence).
+- **(3) VERUS.** NEW `verus-verified/src/ggml_tiled_unpack.rs` — 14 proof
+  fns / **60 verified**: the iq4_xs nibble source map (∀e<256 byte in
+  bounds, shift ∈ {0,4}), the biased-code no-wrap with the CONCRETE
+  kvalues table proven in [-127,113] (code+128 ∈ [1,241] ∀nibble), the
+  6-bit scale extraction bounds (∀bytes ls ∈ [0,63] → stored [-32,31]),
+  the grid-family index maps (iq2xxs sign/scale selectors, iq2xs 9+7-bit
+  u16 split, iq2s qs|qh<1024, iq3xxs selectors, iq3s 9-bit indices +
+  nibble scales), the iq3xxs packed-entry byte map (byte j of
+  `(g_hi<<32)|g_lo` = g_lo[j] for j<4, g_hi[j−4] for j≥4 — the e1/e2
+  placement, via an 8-case literal-split: symbolic shifts by int are
+  outside bit_vector), iq3_s group offsets, sign32 no-wrap under the
+  RECORDED SPLIT (the concrete table Wmax facts are pinned in Rust
+  tests; Verus takes `requires v ≤ 127`), and the window-span addressing
+  lemma (r·stride+slab inside any contract-satisfying window — the
+  multi-block mul_mat_dst_index form). PLUS the six BLOCK_IQ*_SIZE
+  layouts in ggml_quants.rs BOUND fail-closed to blocks.rs via six NEW
+  BLOCK_LAYOUT_BINDS rows in run-verus.sh — field-offset decompositions
+  included (the parser handles the IQ shapes) and NEGATIVE-TESTED (a
+  perturbed IQ4XS decomp fails closed naming both sides; the same-width
+  adjacent-swap limit applies). Verus authoring lessons banked: `let`-
+  bound names are OPAQUE inside `assert … by (bit_vector/nonlinear_arith)`
+  (inline the expression), and every `assert-by…requires` needs its
+  hypotheses RESTATED in the clause. Full local suite grew
+  **1426 → 1485 verified, 0 errors**.
+- **(4) KANI (fishtank, the recorded ulimit/timeout protocol, one at a
+  time, load re-checked every leg; worktree kani-displace-w1 at the
+  round's tip, load 0.2-2.1 across the day's windows).**
+  - **VERDICTS: 9/9 VERIFICATION SUCCESSFUL** —
+    iq4xs/iq2xxs/iq2xs/iq2s/iq3xxs/iq3s_unpack_no_panic,
+    src1_unpack_no_panic (27s-3.5min each once calibrated) and
+    iq4xs_window_stride_index_safety (171 checks, 0 failed, on the
+    THIRD structural form — below). Plus the two q6k halves (the item
+    above): 11 green verdicts total for the round's windows.
+  - **TWO COST-ITERATIONS, recorded honestly (the class the 12-10i entry
+    predicted)**: the first cut asserted the bias identities per element
+    over all 256 elements — the assert loops' LUT selects blew the
+    instance to 36,360 VCCs (4,178 after slicing) and DIED IN THE
+    PROPOSITIONAL REDUCTION at the 2400s (exit 124; the q6k wall's
+    signature, not a SAT wall). Per the recorded fix class (cut the
+    symbolic count, NEVER the cap) + the wave-1 division of labor: the
+    VALUE identities are already proven unbounded (item 3) and
+    forall-random-blocks (item 0) — the Kani leg keeps panic/layout
+    safety (every payload byte stays FULLY symbolic) plus ONE
+    sampled-element identity per plane (a symbolic-index select) and
+    right-sized unwinds (140/50/50/70/105/70/280/140). Second iteration:
+    STILL dead at the cap, and the remaining giant was the 65,536-way
+    f16-LUT select a symbolic d feeds through production f16_to_f32 —
+    d carries NO index arithmetic in the unpack (plain copy/fold), so it
+    is CONCRETE (f16 1.0) in all eight harnesses; every PAYLOAD byte
+    stays fully symbolic (the load-bearing content), the f16 decode is
+    production-proven by the whole crossval suite. Honest boundary: the
+    12-10i q4k precedent survived ONE symbolic-LUT read (294.7s) — THIS
+    harness family's table-select budget does not; a symbolic-d fence is
+    recursive only under a smaller grid-select count. Commits e51d051 +
+    5fb3815.
+  - **THE WINDOW HARNESS, a THIRD cut and an honest correction**: cut 1
+    (symbolic n_rows/row_stride over a [BlockIQ4XS; 5] struct-array
+    literal) OOM'd in the reduction (CBMC status 6 — the cap worked as
+    designed); the "cut 2" commit (21d979e) fixed only the DOC COMMENT —
+    the body replace silently no-op'd against the post-fence source, so
+    its fishtank rerun was the IDENTICAL harness (the same OOM was
+    expected, not new evidence; caught when re-editing). The REAL second
+    form found the actual pathology: Kani's per-element update encoding
+    of the 5-element STRUCT-array literal — 1030s of Symex alone / 18.6M
+    steps / 1.47M VCCs, vs the &[BlockQ8K] slice-route src1 harness
+    verifying fine. Cut 3 (551ed1d): concrete (3 rows x stride 2), the
+    window a RAW BYTE ARRAY cast via the production cast_blocks — Symex
+    1030s -> 5.2s, **VERIFIED**. Lessons banked: (i) struct-array
+    literals are a Kani symex hazard — build windows as byte arrays
+    through the production cast; (ii) script edits to harnesses need an
+    applied-assert (the silent no-op class).
+  - **THE Q6K SPLIT ATTEMPT (the round's ONE opportunistic item, the
+    12-10i recorded fix class): CLEARED — the debt is PAID.** Both
+    `q6k_dot_block_no_panic_half0` and `_half1` **VERIFICATION
+    SUCCESSFUL** (half0's instance: 1,821,035 variables / 7,913,145
+    clauses — the SAME size class as the 12-10i 1.94M-var instance that
+    DIED in the reduction; the HALVED symbolic-float count is what lets
+    the reduction complete; ~23 min/half under a foreign load spike).
+    After five attempts (three 12-10f/i rounds + this split), the
+    q6k scalar twin is fully fenced: block bytes fully symbolic, the
+    256-trip loop and both halves' layout arithmetic under proof, the
+    every-4th activation reduction kept per f80fda4. The UNSPLIT,
+    fully-symbolic-both-halves form remains outside the budget — the
+    split IS the class fix; consolidate only if a future compiler/Kani
+    budget change reopens it.
+- **(5) GATES (laptop, avx2+fma+avx_vnni).** kernels --lib **619/0**
+  (2 ignored; 600 baseline + 19); crossval **59/59 STRICT** (52 + 7
+  new consumers); kernel-verify **45/45** (no rows this round — no
+  optimized arm exists in IQ-0, by scope); workspace −bench-gpu
+  **1129/0 (26 ignored)**; Verus full suite **1485/0** (drift sections
+  + the new binding rows clean); kernels warnings 34 == the standing
+  baseline; `cargo build` green throughout at −j4 with free checks at
+  every leg. Fishtank left WORKING-CLEAN: the kani logs live at
+  /tmp/opencode/kani-*.log, the worktree stays checked out for IQ-1's
+  harnesses; no stray cargo instances (load re-checked at every batch
+  boundary).
+- **(6) AN INCIDENT, RECORDED FOR THE RECORD (mine, no damage):** a
+  cleanup command with a wrong path DELETED the freshly-written (never-
+  committed) kernels/src/ggml/tiled/ tree mid-round; fully reconstructed
+  from the session's own write history and re-verified (all 19 module
+  tests + the full battery green on the rebuilt tree). Argument as old
+  as the wave: verify-after-every-write, commit early.
+- **(7) RECORDED FOLLOW-UPS.** (a) IQ-1's contract list (the design's
+  rounds): the IQ4_XS scalar driver + AVX2 sign-trick microtile behind
+  `mul_mat_q`'s fall-through seam, compare_gemm, the registry row, the
+  slab-sum Verus flagship, the 17.2 tok/s rung-1 bar, ppl gate; (b) the
+  dst-level Rust-vs-C comparison on the probe vectors (needs IQ-1's
+  driver); (c) the gen_test_vectors binary at tests-ggml/ is untracked
+  build output (harmless; consider .gitignore); (d) the Verus counterpart
+  report now lists the 8 new Kani harnesses as informationally-missing
+  (the generalizations live in ggml_tiled_unpack.rs under distinct names
+  — the known soft report, same as the wave-1 precedent).
+
 **STATUS 2026-12-10i (branch `ggml-displace` — THE COMBINED ROUND, three
 legs delivered: (A) the owner-APPROVED dpbusd rename EXECUTED — and the
 assembly A/B found the moved-binary consequence is far bigger than the
