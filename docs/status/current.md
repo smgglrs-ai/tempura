@@ -109,6 +109,135 @@ with the evidence).**
   risks R1/R2 remain characterized-not-root-caused (off-path here by
   construction, both with repro commands in the spike doc).**
 
+**STATUS 2026-12-10 (branch `benchmig`: the benchport follow-ups CLOSED —
+the record migration extended to bench-ab-repro + bench-decode-ops, the
+kv-swap A/B batteries now join via bench-gate-join, baselines seeded for
+the other fingerprint models (gemma-4-E2B / DeepSeek-V2-Lite / Bonsai-2-4B),
+the stub-PTX compile-time guard LANDED + validated — and the first
+post-migration battery run caught a REAL standing engine regression in the
+KV swap-in path, plus a qwen4 forward bug that blocks its
+bench-real-model baseline.)**
+
+- **(1) WHAT LANDED (all ADDITIVE; no existing text output changed).**
+  `bench_record.rs`: three new bench kinds — `ab-repro`
+  (`AbScenario`: per-step u64 logits checksums, identical flag, first
+  divergence; EXACT-OR-FAIL), `decode-ops` (`DecodeOpsArm`: ok, bad/n
+  census, and a bits fingerprint of the compared GPU buffer — a
+  band-passing arm that silently drifted still fails on bits_sum), and
+  `kv-swap-ab` (`KvSwapArm`: per-client output sha256 + bytes, the A/B
+  byte-identity as a record). Fail-closed everywhere: a missing
+  scenario/arm/client is a FAIL, never a skip; `pinned_checks()` counts
+  all five families so a decode-ops/kv-swap baseline is never "vacuous".
+  bench-ab-repro + bench-decode-ops gained `--out` (the standing text
+  output the batteries read is byte-identical without the flag; ab-repro
+  additionally exits nonzero on divergence when recording). Two real
+  record-shape bugs caught during seeding: decode-ops arm names must be
+  UNIQUE for the join's by-name matching (the flash tile sweep and
+  paged-gather checksums repeat labels across shape loops — the recorded
+  name now embeds the compared length; timing-bearing labels strip the
+  "(... us/iter)" suffix) — found by the seed join failing 22 arms on the
+  tile-sweep's seq=512 rows, fixed, reseeded.
+- **(2) MIGRATION MATRIX (the battery state after this round).**
+  - bench-real-model / bench-batch: RECORD-JOINED (benchport round,
+    unchanged).
+  - bench-ab-repro: RECORD-JOINED — `BENCH_GATE_WITH_AB=1
+    scripts/bench-gate.sh <model>` joins the 5 scenario checksum vectors
+    (S0/S0b/S1/S2/S3) against `<stem>.ab-repro.json`; baseline seeded for
+    the 8B.
+  - bench-decode-ops: RECORD-JOINED — `BENCH_GATE_WITH_OPS=1` joins its
+    131 arms (ok/bad/bits_sum) against `<stem>.decode-ops.json`; baseline
+    seeded for the 8B. The SANITIZER-GATE decode-ops leg STAYS TEXTUAL
+    (rc=application-FAIL under compute-sanitizer): the join tooling is
+    not built by that script and sanitizer conditions are not a
+    fingerprint-baseline environment (the standing oxadopt3
+    sanitizer-gate FULL PASS covers the kernel state this round did not
+    touch).
+  - kv-swap-ab-mini / kv-swap-ab-validate: TEXTUAL cmp (unchanged,
+    load-bearing) PLUS the record join — each run's per-client output
+    sha256 becomes a kv-swap-ab record, run A (A1 for the mini) is the
+    baseline, B (and A2) join; fallback to textual-only when
+    bench-gate-join or python3 is missing (fresh checkouts).
+  - the qwen4 gates (ppl-gate, pd-server-equivalence-qwen4): ALREADY
+    record-joined via PplRecord (benchsplit round) — untouched.
+- **(3) BASELINES SEEDED (tools/bench-gpu/baselines/, every seed
+  validated by a SECOND independent join run — bit-identical, det=OK,
+  0 NaN; the 8B real-model/batch pair is UNCHANGED at the standing
+  203820431232949 decode / 170541132943326 prefill).** 8B:
+  `.ab-repro.json` (5 scenarios, all IDENTICAL — the interleave/
+  composition determinism battery green on current main) and
+  `.decode-ops.json` (432/432 checks exact on the join run). NEW
+  real-model fingerprints (no prior bench fingerprints existed; the
+  per-family literature values live in the ppl gates — these baselines
+  pin the bench's own deterministic probe): gemma-4-E2B-it-Q4_K_M
+  (probe 851455427427822/argmax 1018, prefill 524507504164124/det OK,
+  pp 1593 / dec 66 tok/s), DeepSeek-V2-Lite-Q4_K_M (probe
+  329517464537448/185, prefill 323385572487977, det OK, pp 604 / dec
+  159), Ternary-Bonsai-2-4B-Q2_0 (probe 766869620116126/5328, prefill
+  631340930081387, det OK, pp 187 / dec 74 — the hybrid forward through
+  bench-real-model works and is deterministic). `BENCH_GATE_STEM` added
+  for generically-named files (/data/qwen4/model.gguf would collide as
+  `model`).
+- **(4) qwen4-35B NOT SEEDED — a REAL forward bug, recorded.**
+  bench-real-model's position-0 single-token probe PANICS on the 35B:
+  `q4_qsa_select_dev: topk failed: InvalidConfig("qsa_topk: n_visible
+  must be in 1..=8192; got 0")` — the wrapper prints "FORWARD PANIC
+  (this is a bug, NOT an unsupported model shape)". n_visible==0 is the
+  position-0 lone-token shape (production prefills always forward the
+  last prompt token at position >= 1, so the serving path may never see
+  it — but a ONE-TOKEN prompt would forward exactly this shape; that
+  serving exposure is UNVERIFIED). The gate failed CLOSED (no record, no
+  baseline). qwen4's fingerprint-class artifact remains the ppl gate;
+  the bench baseline is blocked until the qsa_topk n_visible=0 shape is
+  handled (engine/qwen4 ownership — not fixed in this round).
+- **(5) THE FIRST POST-MIGRATION BATTERY RUN CAUGHT A STANDING ENGINE
+  REGRESSION (pre-existing on main; NOT this tree).** kv-swap-ab-mini on
+  the benchmig worktree: A1==A2 byte-identical (cross-restart
+  determinism intact) but run B (forced eviction) DIVERGED — c1
+  truncated to 5 bytes, c2 to 813/1093 — and the NEW RECORD JOIN named
+  the clients and hashes (`kv_swap[c1].sha256 baseline c1fd81a7... !=
+  record 9c62dbf6...`). serve-B.log evidence: two sessions swapped out
+  (`193 tokens, 32 pages` / `74 tokens, 32 pages` to the DRAM tier),
+  then sat `pages=0` with free_pages=60 FOREVER — swap-in NEVER resumes
+  them — until the 2026-12-09 livelock round's stall timeout fails the
+  request ("request stalled: no prefill/decode progress within the
+  stall timeout (KV pool pressure)"). Reproduced ON MAIN's own checkout
+  (fishtank cc2b7445) with the OLD textual script and the IDENTICAL
+  signature (c1=5 bytes, c2 short, c3 match): the swapped-out session
+  RESUME path is broken on main. The last recorded kv-swap-ab-mini PASS
+  is 2026-11-22 — the regression window includes the 2026-12-09
+  livelock round's contiguity-aware admission rewrite (its gate list
+  did not include the kv-swap battery). The MIGRATION is validated
+  end-to-end by this run (textual cmp + record join agree; the join
+  adds per-client attribution); the ENGINE FIX is the livelock
+  ownership follow-up, after which the full 6-client
+  kv-swap-ab-validate should re-run (it will FAIL identically until
+  then). Logs: /tmp/opencode/benchmig-kvswap.log +
+  benchmig-kvswap-main.log + benchmig-kvswap-main-serveB.log on
+  fishtank.
+- **(6) STUB-PTX COMPILE-TIME GUARD (the benchport root-cause follow-up)
+  LANDED + VALIDATED.** kernels/build.rs now fails the build when an
+  oxide PTX scheduled for include_bytes! embedding is present-but-
+  trivial (0 < size < 4096) in OUT_DIR, with the remediation in the
+  panic (empty files stay the documented non-fatal try_load=None
+  fallback). Validated by driving the compiled build script with a
+  planted 200-byte stub: feature-off path panics rc=101 with the
+  message; feature-on self-heals first (build_oxide_* re-extracts the
+  cached oxide binary over the stub — the guard covers the case where
+  that cache is ALSO absent, the actual fresh-worktree trap). NOTE: the
+  same OUT_DIR can carry multiple build fingerprints (bench-gpu feature
+  unification) — the guard checks the OUT_DIR each script invocation
+  writes, which is the one include_bytes! embeds.
+- **(7) VALIDATION LEDGER.** bench_record unit tests 22/22 (the new
+  kind classes: ab divergence/missing-scenario, decode-ops
+  ok/bits_sum/missing-arm/pins-not-vacuous, kv-swap
+  hash/bytes/missing-client). Full gate runs on fishtank, quiet-ish
+  window (GPU 532 MiB idle, the standing CPU pd_eval batteries from the
+  other session ran concurrently — fingerprints unaffected, they are
+  load-independent; tok/s are informational band): 8B seed+join
+  (ab-repro 11 checks, decode-ops 432 checks, PASS twice), gemma-4 /
+  DS-Lite / Bonsai seed+join PASS (12 checks each, bit-identical
+  second runs).
+
 **STATUS 2026-12-10 (branch `prefix2`: THE PREFIX-CACHE STORE TAX
 CLOSED — the 2026-12-08e recorded follow-up landed as THREE stacked
 levers (async store, raw-dtype snapshots, a would-accept admission

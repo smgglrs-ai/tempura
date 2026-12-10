@@ -2028,8 +2028,8 @@ closed. The legacy monolithic bench-perplexity invocation (no
 --engine/--device) still works (deprecated) for one-shot debugging incl.
 the TEMPURA_PPL_PROBE bisect modes; its side-skip knobs
 (TEMPURA_PPL_NO_CPU etc.) only apply there.
-BENCH FINGERPRINT GATE (2026-12-09, branch benchport — the follow-up
-CLOSED): bench-real-model and bench-batch ALSO write structured
+BENCH FINGERPRINT GATE (2026-12-09 benchport, EXTENDED 2026-12-10
+branch benchmig): bench-real-model and bench-batch ALSO write structured
 BenchRecords (`--out <record.json>` — ADDITIVE; the monolithic text
 output the standing batteries grep is byte-identical either way;
 tools/bench-gpu/src/bench_record.rs: git sha, model sha256 required
@@ -2046,17 +2046,32 @@ baseline for its bench, a passed baseline with no record (uncovered),
 or a missing record/oxide-PTX file = FAIL-CLOSED (the q4k/q6k/gemv
 oxide PTX are UNTRACKED build artifacts — a fresh checkout that lacks
 them plus cp||true silently fell back to cuTile and produced argmax-
-intact but bits_sum-wrong fingerprints; the script now refuses to run).
+intact but bits_sum-wrong fingerprints; the script now refuses to run;
+kernels/build.rs ADDITIONALLY hard-fails the build on a present-but-
+trivial (<4096 B, non-empty) oxide PTX in OUT_DIR — include_bytes!
+bakes a stub in at COMPILE time and no out-dir copy fixes it).
 BENCH_GATE_SEED=1 registries a newly validated run's records as
 baselines (verify the fingerprints by eye against the standing values).
-Validated 2026-12-09 on Llama-3.1-8B Q4_K_M: decode 203820431232949 /
-prefill 170541132943326 det=OK 0 NaN EXACT (the standing oxadopt3
-verdict), both bench-batch runs all-M bit-identical; tamper tests (+1
-on a single bits_sum), uncovered-baseline and missing-PTX runs all
-FAIL, clean dual join rc=0. The standing batteries (kv-swap, ab-repro,
-sanitizer-gate, qwen4 gates) keep their current invocations unchanged
-this round; migrating them to the record path remains recorded
-follow-up.
+Validated on Llama-3.1-8B Q4_K_M: decode 203820431232949 / prefill
+170541132943326 det=OK 0 NaN EXACT (the standing oxadopt3 verdict);
+tamper/covered/uncovered/missing-PTX runs all FAIL, clean dual join
+rc=0. BENCHMIG EXTENSION (2026-12-10): bench-ab-repro + bench-decode-ops
+write records too (BENCH kinds ab-repro/decode-ops — scenario checksum
+vectors + per-op arms with bits fingerprints; join by name, EXACT-OR-
+FAIL), driven via `BENCH_GATE_WITH_AB=1` / `BENCH_GATE_WITH_OPS=1`;
+the kv-swap-ab-mini/-validate batteries compare per-client output
+sha256 records via bench-gate-join (textual cmp stays the fallback);
+`BENCH_GATE_STEM` overrides the baseline stem for generically-named
+model files. SEEDED BASELINES (each validated by a second independent
+bit-identical join run): 8B .ab-repro + .decode-ops; real-model
+fingerprints for gemma-4-E2B-it-Q4_K_M, DeepSeek-V2-Lite-Q4_K_M,
+Ternary-Bonsai-2-4B-Q2_0. NOT seeded: qwen4-35B — its bench-real-model
+probe PANICS (qsa_topk n_visible=0 at the position-0 lone-token shape;
+recorded engine bug, docs/status 2026-12-10 (4)); the kv-swap A/B
+battery is RED on main independent of the migration (the swap-in
+resume path never re-admits swapped sessions with free pages —
+reproduced on main with the pre-migration script; docs/status
+2026-12-10 (5)).
 Sanitizer gate (GPU host): `bash scripts/sanitizer-gate.sh` (on fishtank,
 repo root) runs compute-sanitizer memcheck over bench-probe-q4k-batch,
 bench-probe-q6k-batch and bench-decode-ops, plus racecheck/initcheck on

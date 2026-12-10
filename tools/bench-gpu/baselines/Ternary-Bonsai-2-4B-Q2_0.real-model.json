@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "git_sha": null,
+  "model_path": "/data/models/Ternary-Bonsai-2-4B-Q2_0.gguf",
+  "model_sha256": "64a5183b44921bdb5ac4a6f5f92007821d6ebe5c66997d3c147fd214ab9433d4",
+  "bench": "real-model",
+  "device": "cuda",
+  "prefill_len": 128,
+  "prefill_warmup": 5,
+  "prefill_iters": 20,
+  "warmup_decode": 20,
+  "bench_decode": 50,
+  "batch_sizes": null,
+  "only_m": null,
+  "probe_fp": {
+    "bits_sum": 766869620116126,
+    "argmax": 5328,
+    "n": 248320,
+    "nan": 0
+  },
+  "prefill_fp": {
+    "bits_sum": 631340930081387,
+    "argmax": 222,
+    "n": 248320,
+    "nan": 0
+  },
+  "prefill_det_ok": true,
+  "batch_rows": [],
+  "ab_scenarios": [],
+  "decode_ops": [],
+  "kv_swap": [],
+  "prefill_tok_s": 186.8230608105215,
+  "decode_tok_s": 73.70872199715174,
+  "ttft_p50_ms": 684.076924,
+  "ttft_p95_ms": 689.18075,
+  "itl_p50_ms": 13.562451,
+  "itl_p95_ms": 13.752287,
+  "bisect_env": {},
+  "timestamp": "2026-12-10T01:10:34Z"
+}

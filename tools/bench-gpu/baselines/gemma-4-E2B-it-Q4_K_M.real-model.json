@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "git_sha": null,
+  "model_path": "/data/models/gemma-4-E2B-it-Q4_K_M.gguf",
+  "model_sha256": "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
+  "bench": "real-model",
+  "device": "cuda",
+  "prefill_len": 128,
+  "prefill_warmup": 5,
+  "prefill_iters": 20,
+  "warmup_decode": 20,
+  "bench_decode": 50,
+  "batch_sizes": null,
+  "only_m": null,
+  "probe_fp": {
+    "bits_sum": 851455427427822,
+    "argmax": 1018,
+    "n": 262144,
+    "nan": 0
+  },
+  "prefill_fp": {
+    "bits_sum": 524507504164124,
+    "argmax": 106,
+    "n": 262144,
+    "nan": 0
+  },
+  "prefill_det_ok": true,
+  "batch_rows": [],
+  "ab_scenarios": [],
+  "decode_ops": [],
+  "kv_swap": [],
+  "prefill_tok_s": 1592.8722808237517,
+  "decode_tok_s": 66.27491643094238,
+  "ttft_p50_ms": 80.297761,
+  "ttft_p95_ms": 80.867541,
+  "itl_p50_ms": 15.052667999999999,
+  "itl_p95_ms": 15.7773,
+  "bisect_env": {},
+  "timestamp": "2026-12-10T01:05:45Z"
+}
