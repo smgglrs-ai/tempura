@@ -65,19 +65,11 @@ step "6: tp-server-equivalence (TP round 26's gate — the EP round must not reg
 bash scripts/tp-server-equivalence.sh 2>&1 | tail -6
 check $? "tp-server-equivalence"
 
-step "7: Kani — DIFF-SCOPED (the standing policy: this round's battery runs
-the harnesses covering the code the round MODIFIED — the a2a plan math +
-the phase-overlap reorder buffer, in their tightened sub-harness forms;
-unrelated/unmapped harnesses live in the CI shard)."
-kani_fail=0
-for h in kani_arrival_classify kani_own_roundtrip kani_frame_roundtrip_bounded kani_expert_block_partition kani_dispatch_targets_bounds_fixed; do
-    kout=$(systemd-run --user -p MemoryMax=32G -p MemorySwapMax=0 --wait \
-        bash -c "cd '$PWD' && ulimit -v 33400000 && timeout 900 cargo kani --package tp-ring --lib -Z unstable-options --ignore-global-asm --harness alltoall::kani_proofs::$h" 2>&1)
-    if echo "$kout" | grep -q "successfully verified 1 harness"; then
-        echo "OK: kani $h"
-    else
-        echo "KANI FAIL: $h"; echo "$kout" | tail -4; kani_fail=1
-    fi
-done
-if [ "$kani_fail" = 0 ]; then echo "OK: kani diff-scoped set (5/5)"; else echo "BATTERY FAIL: kani diff-scoped"; fail=1; fi
+step "7: Kani — DIFF-SCOPED (scripts/tp-ep/r29-kani.sh: the harnesses
+covering the code the round MODIFIED — the a2a plan math + the
+phase-overlap reorder buffer; unrelated/unmapped harnesses in the CI
+shard; walls documented there)"
+bash scripts/tp-ep/r29-kani.sh 2>&1 | tail -6
+check $? "kani diff-scoped set"
 if [ "$fail" = 0 ]; then echo "EP29-BATTERY PASS"; else echo "EP29-BATTERY FAIL"; exit 1; fi
+
