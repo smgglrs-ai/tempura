@@ -1442,9 +1442,10 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       TEMPURA_NO_PREFIX_STORE=1 (probe-only).  MEASURED: the wikitext
       no-reuse control is at PARITY with the cache OFF (+6% sync ->
       +2.5% v1-async -> ±0.5% final; probe-only == OFF), pp512 sheds
-      its -5%, and ShareGPT keeps the multi-turn win (p50 -14% in the
-      cleanest within-window pair; 84/97 hits, 80.2% of hit-request
-      prompt tokens reused, ITL unchanged).  GATES: multi-turn
+      its -5%, and ShareGPT keeps the multi-turn win (p50 -14..-20%
+      across the within-window pairs, the final tip pair -20% on
+      mean/p50/p95 with n=98 both arms; 86/98 hits, 80.2% of
+      hit-request prompt tokens reused, ITL unchanged).  GATES: multi-turn
       warm-vs-cold equivalence (engine test + scripts/
       prefix-equivalence.sh on the 8B, PASS on every store revision:
       byte-identical completions + an observed hit + the

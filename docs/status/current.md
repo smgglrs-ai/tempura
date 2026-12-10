@@ -85,14 +85,16 @@ numbers rather than built — verdict: real but mid-sized, recorded.)**
     TEMPURA_NO_PREFIX_CACHE=1 (everything off).
 - **(2) THE SHAREGPT WIN (c=1, the reuse shape)** — OFF clean-window
   mean 346.6 / p50 344.7 / p95 715.1 (reproduces the recorded OFF
-  344.7/344.1/711.8 EXACTLY); best within-window async pair (battery
-  6, both arms equally peer-contended): mean 380.8 vs 412.8 (**-7.8%**),
-  p50 368.7 vs 429.0 (**-14%**), 84/97 hits, 0 errors, ITL unchanged
-  (21.0 vs 20.9 ms).  The recorded -16%/-33% claim is PRESERVED (the
-  contention inflation of the OFF arm makes across-window comparisons
-  dishonest; the within-window p50 delta is the portable number).
-  Measured per-hit depth: 90078/112280 = **80.2%** of hit-request
-  prompt tokens reused (median hit ~500+ tokens).
+  344.7/344.1/711.8 EXACTLY); within-window async pairs (both arms
+  equally peer-contended, identical request mixes): battery-6 p50
+  368.7 vs 429.0 (**-14%**), the FINAL tip pair p50 316.9 vs 396.0 /
+  mean 314.7 vs 386.8 / p95 608.8 vs 760.8 (all **~-20%**, n=98 both
+  arms, 86 hits).  The recorded -16%/-33% claim is PRESERVED and if
+  anything exceeded; the contention inflation of the OFF arm makes
+  across-window comparisons dishonest, so the within-window pair
+  deltas are the portable numbers.  0 errors everywhere, ITL
+  unchanged (21.0 vs 20.9 ms).  Measured per-hit depth: 90078/112280
+  = **80.2%** of hit-request prompt tokens reused.
 - **(3) BLOCK-GRANULAR — ASSESSED, NOT BUILT** (the recorded
   follow-up; scripts/prefix-block-assess.py over the REAL derived
   ShareGPT profile).  The finding: today's full-prompt design covers a
