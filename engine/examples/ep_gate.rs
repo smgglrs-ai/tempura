@@ -179,9 +179,117 @@ fn main() {
             tp_ring::bootstrap::coordinator(a.world as usize, a.port).unwrap();
             return;
         }
+        "selftest" => {
+            // collective-only multi-process gate: the SYNTHETIC EP
+            // exchange (deterministic routing + contributions hashed from
+            // the RECEIVED dispatch rows) over the real A2A wire, each
+            // rank comparing the distributed result against the locally
+            // computed order-faithful reference (tp_ring::alltoall::
+            // ep_reference — mono semantics). No model, no forward.
+            let m = a.tokens.max(1);
+            let n_experts = 64usize.max(a.world as usize * 9);
+            let k = 3usize;
+            let h = 32usize;
+            let coord = if a.coord.is_empty() {
+                format!("127.0.0.1:{}", a.port)
+            } else {
+                a.coord.clone()
+            };
+            let a2a = tp_ring::alltoall::A2aConfig {
+                rank: a.rank,
+                world: a.world,
+                max_rows: m,
+                row_elems: h,
+                seg_bytes: a.seg_bytes,
+                slots: a.slots,
+            };
+            let ring = tp_ring::schedule::RingConfig {
+                rank: a.rank,
+                world: a.world,
+                elems: h.max(a.world as usize),
+                seg_elems: 1024,
+                slots: 4,
+            };
+            let wire = tp_ring::uvwire::UvWire::bind_a2a(&ring, &a2a, &coord)
+                .unwrap_or_else(|e| panic!("bind: {e}"));
+            let mut ep = EpRun::new(wire, a.rank, a.world, n_experts, h, m, a.seg_bytes, a.slots);
+            use tempura_engine::ep::EpExchange;
+            // deterministic routing: token t selects (t*7 + i*5) % E
+            let selected: Vec<Vec<usize>> = (0..m)
+                .map(|t| (0..k).map(|i| (t * 7 + i * 5) % n_experts).collect())
+                .collect();
+            // rows: home rank's bytes
+            let mut input = vec![0f32; m * h];
+            for t in 0..m {
+                for j in 0..h {
+                    input[t * h + j] = tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j);
+                }
+            }
+            // reference: contributions in (rank, expert asc) order — the
+            // hash reads the HOME row bytes; every rank computes the same
+            // expectation monolithically.
+            let contrib = |t: usize, e: usize| -> Vec<f32> {
+                (0..h)
+                    .map(|j| {
+                        let base = tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j);
+                        let salt = tp_ring::schedule::prng_f32(e as u64 * 77 + 3, t as u32, j);
+                        base * 0.001 + salt - 0.5
+                    })
+                    .collect()
+            };
+            let mut items: Vec<Vec<(usize, Vec<f32>)>> = vec![Vec::new(); a.world as usize];
+            for r in 0..a.world as usize {
+                let (lo, hi) = tp_ring::alltoall::expert_block(n_experts, r as u32, a.world);
+                for e in lo..hi {
+                    for t in 0..m {
+                        if selected[t].contains(&e) {
+                            items[r].push((t, contrib(t, e)));
+                        }
+                    }
+                }
+            }
+            let expected = tp_ring::alltoall::ep_reference(m, h, &items);
+
+            // distributed run
+            let mut rows = vec![0f32; m * h];
+            ep.dispatch(&input, m, n_experts, &selected, &mut rows)
+                .unwrap();
+            // dispatch integrity: received rows are the home's bytes
+            for t in 0..m {
+                let expect: Vec<f32> = (0..h)
+                    .map(|j| tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j))
+                    .collect();
+                assert_eq!(
+                    &rows[t * h..(t + 1) * h],
+                    &expect[..],
+                    "selftest dispatch must deliver the home row bytes"
+                );
+            }
+            let mut out = vec![0f32; m * h];
+            let mine = items[a.rank as usize].clone();
+            ep.combine(m, &mine, &mut out).unwrap();
+            for t in 0..m {
+                assert_eq!(
+                    &out[t * h..(t + 1) * h],
+                    &expected[t][..],
+                    "selftest combine must match the order-faithful reference (rank {} token {})",
+                    a.rank,
+                    t
+                );
+            }
+            let (posted, recv) = ep.wire_bytes();
+            println!(
+                "EP-SELFTEST rank {} PASS (m={m} h={h} E={n_experts} k={k}) wire posted={posted} recv={recv} items={}",
+                a.rank,
+                ep.rank_items()
+            );
+            use tp_ring::alltoall::A2aWire as _;
+            ep.wire.flush_grace(2000).ok();
+            return;
+        }
         "mono" | "rank" => {}
         other => {
-            eprintln!("usage: ep_gate <coord|mono|rank> [--model M] ...");
+            eprintln!("usage: ep_gate <coord|selftest|mono|rank> [--model M] ...");
             panic!("unknown mode {other}");
         }
     }
