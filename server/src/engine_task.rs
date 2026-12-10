@@ -35,6 +35,30 @@ fn stall_timeout() -> std::time::Duration {
 /// `timeout` (the stall-watch core, extracted for unit tests).  A
 /// marker that never moved since arrival (never admitted) counts from
 /// the arrival timestamp.
+/// Swap-in admission decision (the 2026-12-10 kv-swap regression's
+/// extracted core, pure for unit tests).  Two ways a swapped sequence
+/// may resume:
+///  - the ANTI-THRASH guard: projected resident demand (residents +
+///    the candidate + growth headroom) fits the pool, or
+///  - the SOLO floor: the pool has no residents -- "let the residents
+///    finish first" is vacuous, and the headroom constant alone can
+///    exceed a small pool (a 700-token pool is 60 pages; the 768-token
+///    headroom is 48 -- the guard as written disabled swap-in
+///    permanently while `free_pages == total`).  The TLA+ SwapIn is
+///    enabled whenever a slot is free; this floor restores that
+///    liveness (SwappedEventuallyResumes).
+#[cfg(feature = "cutile")]
+fn swap_in_admissible(
+    resident_pages: usize,
+    want_pages: usize,
+    headroom_pages: usize,
+    total_pages: usize,
+    largest_free_run: usize,
+) -> bool {
+    (resident_pages + want_pages + headroom_pages <= total_pages)
+        || (resident_pages == 0 && largest_free_run >= want_pages)
+}
+
 fn stalled_ids(
     progress_watch: &HashMap<String, (usize, std::time::Instant)>,
     payloads: &HashMap<String, EngineRequest>,
@@ -773,17 +797,26 @@ impl EngineTask {
             if self.pool_largest_free_run() < Self::pages_for(want) {
                 break; // pool still tight; higher-priority candidates first
             }
-            // Aggregate oversubscription guard: projected resident
-            // demand must leave growth headroom inside the pool.
-            let resident_pages = {
-                match self.scheduler.lock() {
-                    Ok(sched) => Self::pages_for(sched.resident_kv_tokens()),
-                    Err(_) => break,
-                }
+            // Aggregate oversubscription guard (anti-thrash) with the
+            // solo floor: see swap_in_admissible -- the headroom term
+            // must never permanently disable re-admission (the TLA+
+            // SwapIn liveness contract).
+            let admissible = {
+                let resident_pages = {
+                    match self.scheduler.lock() {
+                        Ok(sched) => Self::pages_for(sched.resident_kv_tokens()),
+                        Err(_) => break,
+                    }
+                };
+                swap_in_admissible(
+                    resident_pages,
+                    Self::pages_for(want),
+                    Self::pages_for(ADMISSION_HEADROOM_TOKENS),
+                    self.pool_total_pages(),
+                    self.pool_largest_free_run(),
+                )
             };
-            if resident_pages + Self::pages_for(want) + Self::pages_for(ADMISSION_HEADROOM_TOKENS)
-                > self.pool_total_pages()
-            {
+            if !admissible {
                 break; // let the current residents finish first
             }
             let Some(kv) = self.kv_caches.get_mut(&id) else {
@@ -3075,5 +3108,27 @@ mod tests {
             },
         );
         assert!(stalled_ids(&progress, &payloads, now, std::time::Duration::ZERO).is_empty());
+    }
+
+    /// The 2026-12-10 kv-swap regression, pinned: a 700-token pool is
+    /// 60 pages, the 768-token headroom is 48 -- a swapped session
+    /// (want 29 pages) must resume once no residents remain, even
+    /// though want+headroom alone exceed the pool (the pre-fix guard
+    /// starved it forever; serve-B log: pages=0, free_pages=60).
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn swap_in_resumes_solo_when_headroom_exceeds_pool() {
+        // Anti-thrash guard: residents + want + headroom fits -> OK.
+        assert!(swap_in_admissible(10, 29, 48, 100, 60));
+        // The regression shape: pool fully free, headroom > headroom
+        // budget -- must still resume (solo floor).
+        assert!(swap_in_admissible(0, 29, 48, 60, 60));
+        // Residents present and the projected demand overflows the
+        // pool -> waits (queueing, not thrashing).
+        assert!(!swap_in_admissible(30, 29, 48, 60, 30));
+        // Solo but the contiguous run is too small -> waits.
+        assert!(!swap_in_admissible(0, 29, 48, 60, 28));
+        // Headroom fits with a resident: resumes even mid-load.
+        assert!(swap_in_admissible(1, 29, 48, 100, 70));
     }
 }

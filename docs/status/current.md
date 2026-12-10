@@ -109,6 +109,210 @@ with the evidence).**
   risks R1/R2 remain characterized-not-root-caused (off-path here by
   construction, both with repro commands in the spike doc).**
 
+**STATUS 2026-12-10d (MERGE — TP ROUND 28 / HEAD PADDING LANDED ON MAIN
+at cae190e, --no-ff after the full sync cycle; drawn from the round-28
+close-out entry below). TWO SYNC CYCLES: main moved twice mid-round
+(prefix2 + benchmig + kv-swap, then qsa0fix) — both merges
+tree-diff-disjoint from the branch surface (engine/src/tp.rs +
+tp_gate.rs + verus tensor_parallel; the kv-swap fix touched
+kv_cache/server swap paths, NOT the sharded kv envelope); the one
+content conflict was docs/status/current.md, resolved by keeping EVERY
+STATUS entry. Deliverable set at the synced tip 07d0539: Qwen3-32B
+world 3 BIT-EXACT x3 over the three-GB10 verbs fabric (fp
+a1827d1dd35fa6d2 == ref == all 3 ranks, greedy 295 == mono), the
+group-preserving uniform-ceil window design (q 64->72 / kv 8->9 at
+world 3, GQA ratio preserved by construction, the ring carries no
+padding), Verus 1426/0 with the divisible-case specs unweakened, Kani
+2/2 with the honest group*(world-1) bound, tp:: 14/14. BATTERY AT THE
+TIP (fishtank): workspace green, tp-ring green, engine-nixl 359/0,
+server-nixl 95/0, TP-SERVER-EQUIVALENCE PASS, pd-quality both anchors
+BIT-EXACT (gemma nll 14548.260667 bits 40cc6a215d8c1ec1; qwen3 nll
+13156.103714 bits 40c9b20d467fc76c; CHUNKS=16, 0 NaN). THE HONEST
+CURVE stands: mono 318.7s -> TP=2 175.9s (1.87x) -> TP=3 197.4s
+(1.61x) — the third node buys memory (7.19/7.19/6.73 GiB/rank vs
+19.76 GB mono), not prefill throughput. THE THREE FINDINGS stay
+routed to their owners: the GB10 32B mono-quant decode SIGSEGV
+(mono-path owner; exposed by the new tp_gate mono decode leg, sharded
+decode bit-exact on the same machine), the intermittent d33b world-3
+teardown malloc_consolidate (tp-ring/UvWire owner), and gemma-3-1b's
+designed world-3 rejection (4 heads -> pad-only rank). NOTE: the
+UvWire criterion-(c) merge (origin/tp-uverbs-wire / tp-uvwire-merge)
+is NOT on main as of this merge — the next merge agent must fold it.**
+
+**STATUS 2026-12-10c (branch `qsa0fix`: THE benchmig ROUND'S qwen4
+n_visible=0 BLOCKER FIXED — bench-real-model's position-0 probe and the
+1-TOKEN-PROMPT SERVING SHAPE both work; the qwen4-35B bench baseline
+SEEDED + independently validated. The panic was real and user-facing:
+`q4_qsa_select_dev: topk failed: InvalidConfig("qsa_topk: n_visible must
+be in 1..=8192; got 0")` — a user sending a single-token prompt to the
+qwen4 server hit it exactly.)**
+
+- **(0) ROOT CAUSE.** `(p0+1)/kpool == 0` on the session's first
+  kpool-1 tokens: no pooled indexer group is complete yet. The m=1
+  device-resident forward (`forward_qwen4_res`) reaches the QSA
+  selection with that 0 through BOTH its arms: the device topk kernel
+  (`qsa_topk_sm120`) and `CutileQsa::pool_scores` both REFUSE
+  n_visible == 0 by contract (correct — an empty grid is not a
+  selection), and the callers passed it anyway. The prefill arm
+  already had the correct host-built tail-cells arm (c3ebc80); the
+  decode arm had only a `debug_assert!(n_visible >= 1)` — compiled out
+  in release, and no bench/test prompt is short enough to reach p0 <
+  kpool-1 on the m=1 path (the recorded probe is the first).
+- **(1) THE FIX (the CPU oracle's exact n_visible==0 semantics
+  mirrored at both callers — `qsa_select_cells` with n_top = 0: the
+  selection is the incomplete TAIL only, ascending, -1-padded to the
+  fixed cells capacity).** (a) `q4_qsa_select_dev`
+  (cutile_gpu_forward.rs): before the scores/topk launches, build the
+  tail cells host-side and H2D them; the pooled maintenance (idx_raw
+  append + the throwaway pooled build/scatter on non-completing steps)
+  stays — it is step-stable and state-correct. Eager-only by
+  construction and now ASSERTED: position-0 steps never graph-capture
+  (the graph path refuses position 0), and capture requires 3 warm-up
+  steps past the prefill, so every captured/replayed step has
+  n_visible >= 1 — the arm CANNOT bake into a graph. (b)
+  `q4_qsa_break_work` (the host arm, sel_dev disarmed): the same
+  branch around pool_scores. Bit-identity on the affected shapes is
+  against the CPU reference directly (the oracle IS the spec).
+- **(2) REPRODUCTION + EVIDENCE (fishtank, tmux qsa0fix).** The new
+  regression test `test_qwen4_gpu_fresh_pool_first_token`
+  (engine/model.rs, cutile) forwards single tokens from position 0 at
+  kpool=2 AND kpool=4 (the real 35B shape: positions 0,1,2) vs the CPU
+  reference per step. Pre-fix tree (the fix file reverted, test kept):
+  PANICS at the recorded message EXACTLY. Post-fix: PASS both arms —
+  the default device arm AND the host arm (TEMPURA_NO_Q4_SEL_DEV=1).
+  SERVING SMOKE (35B, /data/qwen4/model.gguf, --device cuda):
+  /v1/completions with prompt "Hello" reports `"prompt_tokens": 1` and
+  generates a coherent completion — `", I'm trying to use the \"Add to
+  cart\""` — 0 panics in the serve log; a 2-token control runs too.
+  THE BLOCKED GATE IS GREEN: bench-real-model's position-0 probe
+  completes (probe fp 649508981907337/argmax 198, prefill fp
+  473365597977677, det OK, 0/0 NaN, decode 92 tok/s — the recorded
+  ~90-94 class).
+- **(3) NON-REGRESSION GATES.** The qwen4 battery 25/25 (engine,
+  cutile+oxide-gemv, release, serial — the standing 24 + the new
+  test). The 32-chunk tempura/cuda ppl arm on the 35B (wikitext-2
+  test, same model sha 735bd421, single process — the swapfix round's
+  4x8 workaround no longer needed): **ppl 6.1862, total nll
+  14870.14/8160, 0 NaN, bisect-env clean, 154 s** = 1.0256x the
+  standing llama/cpu 6.0318 — PASS at the 1.10 gate. Honest class
+  note: marginally above the last-recorded 1.0236x (swapfix, nll
+  14854.25) and inside the rounds' own drift band (1.0145 -> 1.0236
+  across rounds on the same ppl machinery); this diff CANNOT reach the
+  ppl path (ppl evaluates m>1 prefill chunks; the fix is m=1-only),
+  so the +15.9 nll (0.107%) is the documented near-tie token-flip
+  class, not a numerics regression from this change.
+- **(4) THE qwen4-35B BENCH BASELINE SEEDED (the benchmig round's
+  blocked item — patterned exactly on the round's other families).**
+  `tools/bench-gpu/baselines/Qwen4-35B-A3B-UD-Q4_K_M.real-model.json`
+  (git_sha=null per the standing convention, model_sha256 pinned,
+  probe+prefill fingerprints + det + nan pinned; tok/s informational):
+  seeded from the validated run-1 record and validated by an
+  INDEPENDENT second bench-gate run — verdict PASS, 12 pass / 0 fail,
+  probe_fp AND prefill_fp EXACT bit-identical across the two runs
+  (cross-restart determinism), prefill_tok_s 230 -> 216 (x0.941, in
+  band, box load), decode 92 -> 91. No prior qwen4 bench fingerprint
+  existed (the benchmig round recorded none — the probe panicked);
+  the per-family ppl literature cross-check is (3).
+- **(5) ARTIFACTS (fishtank)**: /tmp/opencode/qsa0fix-*.log
+  (repro-base/test-fixed/test-hostarm/battery/benchlook/ppl/serve/
+  smoke/seed/joinrun); checkout ~/Code/github.com/.../tempura-qsa0fix;
+  bench-gate-runs/{20261210-051149,20261210-053738} +
+  ppl-gate-runs/qsa0fix/tempura-cuda.json there.
+
+**STATUS 2026-12-10b (branch `swapfix`: THE kv-swap SWAP-IN STARVATION
+FIXED — the benchmig round's standing-engine-regression finding, closed.
+Root cause: the livelock round's aggregate oversubscription guard
+(round 2, f587a87) demanded resident + want + pages_for(768) ≤ pool
+total with NO floor — on any pool smaller than want+headroom that
+condition is UNSATISFIABLE, so a swapped-out session was NEVER
+re-admitted: the 700-token mini pool is 60 pages, the 768-token
+headroom alone is 48, and serve-B sat at pages=0 with free_pages=60 ==
+total FOREVER while the (correct) swapped-first admission gate held
+everything else back — the whole engine starved until the stall
+timeout failed the clients. The full 6-client kv-swap A/B validate is
+GREEN again on f16 AND e4m3, byte-identical 6/6 each.)**
+
+- **(0) ROOT CAUSE (candidate (b) of the hunt, confirmed; (a)/(c)/(d)
+  dismissed with evidence).** The fix restores the TLA+ SwapIn
+  liveness contract verbatim: the model's SwapIn is enabled whenever a
+  slot is free; the implementation's anti-thrash guard is a STRICTER
+  heuristic (its purpose: resume into a pool where residents+
+  candidate+growth fit, else the c=8 shapes swap-out-all/swap-in-all
+  at 0.3 tok/s) — but a heuristic that isunsatisfiable on small pools
+  is not a heuristic, it is a starvation edge the model does not have.
+  (a) the swapped-first gate worked exactly as designed (it is WHY
+  nothing else was admitted — swapped IDs were populated by
+  mark_swapped on every swap-out); (c) the contiguity gate passed
+  (largest free run == the whole 60-page pool ≥ want 29 pages);
+  (d) swap_in exists and is bit-exact — it simply was never invoked
+  (`[swap] in` count 0 in serve-B). The regression window: the guard
+  was born in f587a87 (2026-12-08 round 2) and its gate list did not
+  include the kv-swap batteries; the last recorded mini PASS was
+  2026-11-22.
+- **(1) THE FIX** (server/src/engine_task.rs, one decision function):
+  `swap_in_admissible(resident, want, headroom, total, largest_run)` —
+  the anti-thrash guard OR a SOLO FLOOR: when the pool has NO
+  residents, "let the residents finish first" is vacuous and the
+  resume proceeds whenever the contiguous run fits (the +256-token
+  resume margin unchanged). Progress guarantee: residents finish by
+  supposition, hence any swapped session with want ≤ total is resumed
+  no later than the first residents-empty tick — the WF(SwapIn) shape.
+  The guard decision is extracted PURE + pinned by a unit test on the
+  exact regression shape (pool 60, want 29, headroom 48: solo resident
+  must resume; residents present + overflow must queue; solo but run
+  too small must wait). Admission's own idle-pool floor (the 700-token
+  note in the r587a87 gate) already had this shape — try_swap_ins
+  simply never got its twin. PRE-EXISTING, RECORDED (not fixed here):
+  the HTTP layer's acquire_slot admits eagerly (batch-slot-capped,
+  pool-blind), bypassing the engine's swapped-first gate — new
+  arrivals can still take capacity before a swapped session resumes;
+  with the floor this delays but can no longer STARVE (the swapped
+  session resumes at the next residents-empty tick, and the battery
+  shapes are fine). Full swapped-first enforcement at acquire_slot is
+  a follow-up if a workload ever needs it.
+- **(2) GATES (fishtank, release builds, the swapfix worktree).**
+  - kv-swap-ab-mini ×2: textual A1==A2==B byte-identical AND the
+    benchmig record join PASS (`record join A1-vs-B: PASS`); run B's
+    serve log shows the fix path firing — the same 74-token/
+    32-page victim that starved pre-fix now logs `[swap] in: ...
+    device_cs=...001 EXACT` instead of sitting at pages=0.
+  - **kv-swap-ab-validate (the standing bar, was RED): PASS on f16
+    AND e4m3** — 6/6 clients byte-identical per arm, 3 swaps exercised
+    per run B, zero stalls.
+  - Server suite 84/0 (cutile, release) + 82/0 (default features);
+    engine suite 370/0 (cutile,oxide-gemv, release, --test-threads=1).
+  - TLC BatchScheduler.cfg: clean (211 distinct states, invariants +
+    AllEventuallyResolved + SwappedEventuallyResumes) — the extended
+    model NEEDED NO CHANGE: it already carried the re-admission edge
+    and liveness property the implementation violated.
+  - Stall-timeout behavior PRESERVED: stalled_ids + the failure path
+    untouched; the un-fittable fast-fail untouched.
+- **(3) THE LIVELOCK DOUBLE-CHECK (the required non-regression of
+  c4fa056's own cures) — within-window pair, contended box, honest
+  reading.** The other session's CPU batteries ran throughout
+  (load avg 8-11), degrading BOTH arms far below the 12-09 quiet-box
+  records (fixed: 15/23 successful, 0 errored, ITL p50 4.9 s; vs the
+  12-09 fixed record 39/40, ITL p50 53 ms). The PRE-FIX CONTROL (main
+  8682bb2, same window, same config): 7/22 successful, 8 ERRORED,
+  TTFT p50 190 s — WORSE than the fixed tree. The livelock cures'
+  invariants hold on the fixed tree in both sweeps: NO requeue/
+  deferral storm (server logs 4-5 KB vs the base's 6.7 GB / 22.9M
+  lines), aggregate swap counts single-digit (7/8B-sweep, 0/hybrid),
+  every unresolved request failed CLEANLY via the stall timeout (the
+  designed failure path, 503/SSE error), zero hard errors. My fix
+  provably never fired in the 8B sweep (0 `[swap] in` lines) and the
+  hybrid had 0 swaps at all — the slowdown is box contention, not
+  reopened thrash. Hybrid c=4 (Bonsai-4B): fixed 14/18 vs pre-fix
+  12-09 base 8/14 and fixed 24/24 quiet-box; not re-run pre-fix in
+  window (the 8B pair carries the discrimination).
+- **(4) Logs / artifacts (fishtank)**: /tmp/opencode/swapfix-{mini,
+  mini2,validate-f16,validate-e4m3,engine-suite2,gllm-8b-c8,gllm-hyb-c4,
+  gllm-8b-c8-PREFIX}.log; mini artifacts /tmp/kv-swap-mini.mQCBMf;
+  validate artifacts /tmp/kv-swap-ab.{ncdv7k f16,hPoSyg e4m3}; the
+  guidellm reports under /data/guidellm-datasets/data/<tag>/reports/
+  (wikitext-c8-20261210-{035735 fixed,043406 prefix}.json — the
+  within-window pair).
+
 **STATUS 2026-12-10 (branch `benchmig`: the benchport follow-ups CLOSED —
 the record migration extended to bench-ab-repro + bench-decode-ops, the
 kv-swap A/B batteries now join via bench-gate-join, baselines seeded for
@@ -374,6 +578,200 @@ numbers rather than built — verdict: real but mid-sized, recorded.)**
   occasional-slot-exhaustion sweep at high c (the 2-slot ring held at
   c=1 everywhere; c>=4 with the GuideLLM profiler is the natural
   next measurement once the box can be kept quiet).
+
+**STATUS 2026-12-10 (TENSOR PARALLELISM PHASE — ROUND 28: HEAD PADDING,
+branch `tp-pad` off origin/main @ dcf3bcf. THE ROUND-27 ONE HONEST
+LIMITATION IS CLOSED: Qwen3-32B-Q4_K_M RUNS AT WORLD 3 — BIT-EXACT vs
+the order-faithful reference over the three-GB10 verbs fabric, ×2
+(fp a1827d1dd35fa6d2 on ref == rank0 == rank1 == rank2, greedy argmax
+295 == mono, TP-WIRE3-PIPELINE PASS twice). THE DESIGN: Megatron's
+`heads % world == 0` wall is replaced by GROUP-PRESERVING UNIFORM
+CEIL WINDOWS — `kv_heads_loc = ceil(KV/world)`, `heads_loc =
+(H/KV) * kv_heads_loc` (32B: q 64→72 = 3×24, kv 8→9 = 3×3, group 8
+preserved BY CONSTRUCTION, so the local blockwise GQA map `kv = q/group`
+is exactly the global map per window). Pad slots are the tail rank's
+window SUFFIX: q/k/v get synthesized ZERO rows (f32 zeros / all-zero
+ggml blocks = scale 0 = exact zeros), the attention runs the PADDED
+GRID (zero q rows → uniform softmax over the pad kv's zero rows —
+finite, no NaN, unit-pinned), the KV cache stores the padded envelope,
+and o_proj/down_proj/gate/up slice their REAL window prefix (pad
+outputs are never read downstream). THE RING NEVER CARRIES PADDING —
+every collective stays seq*hidden/vocab-shaped. FFN pads are WINDOW
+ARITHMETIC ONLY (real-only slices — conservation EXACT: the 32B quant
+windows raised inter to the QK_K block: f32 8534 → quant 8704, ranks
+real 8704/8704/8192 = exactly 25600).)**
+
+- **(1) WHERE THE PADDING LIVES (the design, landed).**
+  - `TpDims` gains `world`, `q_pad/kv_pad/inter_pad` (global pad
+    counts), and per-rank stamped `heads_real_loc/kv_heads_real_loc/
+    inter_real_loc` (the loaders stamp at load; validate leaves
+    full-window defaults). A rank left PAD-ONLY by its config
+    (window start ≥ real dim) is REJECTED loudly at stamp time —
+    honest boundary (previously `validate_llama_class_tp` hard-failed
+    `n_heads % world != 0`; the new rule keeps the GQA-group check
+    integral-group + the MQA replication rule unchanged).
+  - VERUS (extended `tensor_parallel.rs`, 30 verified / 0 errors in the
+    module): `padded_real_range` / `padded_real_ranges_disjoint` /
+    `padded_real_ranges_cover` — the REAL ranges (window prefix
+    `min(loc, dim - rank*loc)`) are disjoint and cover `[0, dim)`
+    exactly, WITHOUT weakening the divisible-case conservation specs;
+    `padded_head_shard_gqa_lands_in_rank` — with heads_loc =
+    group*kv_loc, every REAL q head of rank r maps
+    (`q/group`) onto a REAL kv head inside rank r's real kv window
+    (real heads never attend another rank's kv or a pad slot). Full
+    suite 1426 verified / 0 errors, drift clean. KANI: 2 bounded
+    fixed-dims harnesses VERIFIED (fishtank, Kani 0.67 under the
+    24G cap) — `real_count_bounded_prefix` (harnesses the PURE
+    `real_extent` core; real in [1, loc], prefix containment,
+    pad-only == None) and `padded_window_construction_bounded`
+    (coverage, pad <= group*(world-1), pairwise window disjointness,
+    rank 0 never pad-only — the over-strong "pad < one window" claim
+    was KILLED BY THE SOLVER and corrected: pad can exceed a window
+    when kv rounds up hard, kv=5/w=4; the per-rank stamp rejection +
+    GQA landing check own those ranks). The round-27 recorded
+    follow-up (padding schedule Kani) is CLOSED.
+    NOTE (battery tip-honesty): the fishtank workspace/nixl/pd-quality
+    batteries ran at 0517c02; the final tip's only engine delta since
+    is the pure `real_count -> real_extent` extraction (behavior-
+    identical, message-only error text; 14/14 tp units at the tip + the
+    Kani verification of the changed core) — the 32B world-3 and 135M
+    world-3 fabric gates WERE re-run at the final tip (below).
+  - The QUANTIZED store raises the FFN window to its ggml block size
+    (`bs` of the mlp tensors) so the row-parallel down k-splits stay
+    BLOCK-ALIGNED (the 32B: 10240-class arithmetic lands at
+    25600/3 = 8533.33 — 8534 % 256 ≠ 0 → 8704). The reference
+    (`forward_tp_reference`) now uses the SHARDS' OWN stamped dims
+    (per-rank in the partial loops) — the tail rank's narrower o/down
+    k extents are mirrored exactly in the oracle, which keeps the
+    dist-vs-reference gate BIT-EXACT.
+- **(2) THE GATES (all green).**
+  - UNIT (fishtank): engine tp:: **14/14** — the 4 new: (a)
+    `padded_head_grid_matches_unpadded_bit_exact` — the tail rank's
+    PADDED partials == a hand-built UNPADDED twin (real-only slices,
+    real-sized dims/session) BIT-EXACTLY, on prefill and decode steps,
+    with all-finite outputs and EXACT-ZERO pad weight rows pinned;
+    (b) `tp3_padded_heads_matches_reference_bit_exact` — the 32B head
+    shape scaled down (16 q / 8 kv, inter 100, vocab 50 — NOTHING
+    divides by 3) at world 3: full dist-vs-reference chain bit-exact
+    (prefill/decode/multi-turn) + greedy;
+    `tp3_padded_heads_quantized_q8_0_matches_reference_bit_exact` —
+    the padded Q8_0 family incl. the block-raised inter windows
+    (160 → 64-wide, real 64/64/32);
+    `validation_accepts_padded_heads_and_rejects_bad_ones` — the REAL
+    32B shape validates (24/3, pads 8/1), fractional groups reject,
+    pad-only ranks reject AT LOAD. Window conservation pinned: the
+    ranks' real q/kv/inter counts sum EXACTLY to the model's.
+  - BATTERY (fishtank): workspace --exclude tempura-bench-gpu 1100/0
+    EXIT 0; engine-nixl **358/0**; server-nixl **95/0**;
+    **TP-SERVER-EQUIVALENCE PASS** (TP=2 greedy/concurrency/streaming/
+    chat text-identical — the world-2 mono-parity re-green); Verus
+    1426/0 + drift clean.
+  - THE BIG ONE (GB10s, three-process world 3 over the verbs fabric,
+    one rank per node, 9b99/a772/d33b): **TP-WIRE3-PIPELINE PASS ×3**
+    (twice mid-round, once RE-RUN AT THE FINAL TIP after the
+    `real_extent` pure refactor) — ref (in-process world 3, 42.1 GiB)
+    == all three ranks BIT-EXACT (fp a1827d1dd35fa6d2, tip run:
+    ranks 197.42/197.43/197.43 s median), greedy collective ok=1 on
+    every rank, greedy token 295 == mono argmax. WINDOW evidence in
+    the gate's own print: rank 2 `heads 16/24 kv 2/3 inter 8192/8704
+    (real/padded)`, ranks 0/1 full windows. The in-process world-3 ref
+    also ran CLEAN on d33b itself (same fp, EXIT 0) — padded math,
+    no transport.
+  - MONO-PARITY of the standing gates: the 135M world-3 fabric gate
+    re-ran on this tree BYTE-IDENTICAL at the FINAL TIP — fp
+    **df530471c914f3c9** == the round-27 recorded value (SmolLM2's
+    9/3 heads split exactly — zero pads, identical dims/slices); the
+    32B world-2 cross-node gate over 9b99↔d33b:
+    **TP-WIRE-XNODE PASS**, fp c9875dccd4c97b7e == the round-27
+    recorded 32B TP=2 fingerprint (no pads at world 2 — divisibility
+    path byte-identical).
+  - pd-quality anchors at this tip: **gemma EXACT** — nll 14548.260667
+    bits 40cc6a215d8c1ec1, all 5 arms, 0 NaN, PASS; **qwen3 16-chunk
+    EXACT** — nll 13156.103714 bits 40c9b20d467fc76c, all 5 arms,
+    0 NaN, PASS (both the standing recorded values, zero regression).
+
+- **(3) MEASURED (GB10s, quiet boxes — the honest scaling curve at the
+  largest model we have; 128-token prefills, release, --quant).**
+  - PREFILL 128 tokens: mono (one GB10) **318.7 s** (bench median,
+    final-tip run; 328.6-331.1 s mid-round); TP=2 (9b99+a772,
+    round-27) 176.8 s = **1.85x**; TP=2 (9b99+d33b, this round)
+    **175.9 s** = **1.87x**; **TP=3 (three nodes) 197.4-198.1 s**
+    (ranks within 10 ms of each other; quiet tip 197.42 s) =
+    **1.61x mono**. Adding the third node does NOT speed prefill up — per-rank wire
+    volume is 2(N-1)/N larger and the ring's per-collective wall is
+    the standing PROTOCOL PLATEAU (~1 GB/s, 8-9x under the 11.7 GB/s
+    single-put; the round-24/27 attribution unchanged: the
+    dependency-gated lockstep + nixl per-post ep-flush). The world-3
+    win is the MEMORY SPLIT, not prefill throughput at this shape.
+  - DECODE (128-ctx steps): TP=2 **~1.02-1.05 s/step**; **TP=3
+    ~1.68-1.81 s/step** (the decoded collective rides 128 layer
+    allreduces through TWO fabric hops per rank at N=3 vs one; the
+    same protocol plateau). MONO-QUANT DECODE ON GB10 = **N/A —
+    SEGFAULT discovered** (see honest notes): the tp_gate fix exposed
+    that `forward_quantized`'s m=1 decode step core-dumps (SIGSEGV,
+    RC=139) on the 32B at aarch64 AFTER a clean prefill (16 or 128
+    tokens); the 135M decodes fine (14 ms/step) — a pre-existing
+    mono-path bug no prior gate ran (all mono arms were prefill-only
+    until this round's tp_gate fix); the SHARDED decode (forward_tp
+    over the same ggml kernels) is bit-exact and clean on the same
+    machine. Repro: `tp_gate mono --model Qwen3-32B-Q4_K_M.gguf
+    --quant --world 1 --tokens 16 --decode 1` on any GB10.
+  - MEMORY (the padded split table, per-rank weight bytes):
+    mono typed = 19.76 GB file; TP=3 ranks **7.19 / 7.19 / 6.73 GiB**
+    (ranks 0/1 = +10.1% over the exact third — the q/k/v pad rows +
+    vocab pads + replicated norms; rank 2 pays LESS because its FFN/o/
+    down real slice is the narrow tail window). Exact thirds would be
+    6.53 GiB; total across ranks 21.11 GiB = +6.8% over mono — the
+    honest cost of head padding at 64/8-by-3 (+12.5% ONLY on q/k/v
+    rows and kv-cache head slots; gate/up/down/o and the FFN
+    split EXACT, no pad rows stored or computed in the FFN). KV-cache
+    envelope: 3 kv heads/rank vs the exact 8/3 = +12.5% cache. VmHWM:
+    ref (three shards, one box) 42.1 GiB; mono 42.3-42.5 GiB; ranks
+    32.1 / 44.8 / 46.1 GiB (incl. the mmap'd 19 GB file's resident
+    pages — one active file map per rank process).
+
+- **(4) HONEST NOTES.**
+  - A `malloc_consolidate(): unaligned fastbin chunk detected` message
+    appeared at PROCESS EXIT (after all gate prints) on the
+    DISTRIBUTED world-3 rank-2 process on d33b, in 2 of 2 mid-round
+    runs — and was ABSENT in the final-tip run (0/3 rank logs): it is
+    INTERMITTENT. The discriminator chain: (i) the same gate's
+    rank-2/135M run — CLEAN; (ii) 32B world-2 over 9b99↔d33b (no
+    pads) — CLEAN; (iii) the FULL padded world-3 forward IN-PROCESS
+    on d33b (all padded math, no transport) — CLEAN, EXIT 0, same
+    fingerprint. Attribution: the per-peer TWO-AGENT nixl/UCX
+    teardown at world-3/32B scale on d33b (crates/tp-ring transport
+    territory — the tp-uverbs-wire agent's surface; NOT the padding,
+    which is Vec-bounded Rust + asserted kernel shapes). Recorded for
+    the transport owner; the gate itself is unaffected (everything
+    printed before teardown, bit-exact all three runs).
+  - The tp_gate mono-quant arm now honors --decode/--bench (the 32B's
+    f32-dequant mono OOMs — the scaling curve needs mono decode on
+    the quant path) — and the fix EXPOSED the mono-quant 32B decode
+    SIGSEGV above (the arm is the discovery vehicle, not the cause:
+    `forward_quantized` is untouched by this round; the crash
+    reproduces with `--decode 1` on a clean tree build).
+  - gemma-3-1b at world 3 remains OUT (4 q heads: ceil windows of 2
+    leave rank 2 pad-only → the load-time rejection fires; needs
+    q-pad-tolerant MQA replication changes — recorded follow-up,
+    same class as before).
+  - FAILED-THEN-FIXED during the round: (a) the reference initially
+    threaded ONE rank-0 dims through all partials — the rank-dependent
+    real window occupancies made the tail rank's o/down gemm widths
+    wrong (caught by the unit gate); (b) a first 32B xnode
+    discriminator run died in `allgather BackendError` — MY runner
+    error (run-xnode.sh hardcodes the 9b99↔a772 device pins; pointing
+    it at d33b needs mlx5_1↔mlx5_0 — fixed via scripts/tp-wire/
+    run-xnode-d33b.sh on the node, NOT committed; the pins are
+    topology, not code).
+
+- **(5) BRANCH STATE + RECORDED FOLLOW-UPS.** origin/tp-pad, every
+  step committed -s and pushed. The standing round-27 queue items
+  remain (batch-scheduler/prefix-cache TP, MoE/qwen4 sharding, f16-KV
+  in the sharded path, the >122 GB procurement model); head padding
+  CLOSED. New recorded: the d33b world-3 teardown message (transport
+  owner), mono-decode tuned-malloc headroom, gemma world 3.
+
 
 **STATUS 2026-12-09e (MERGE — THE TP-UVBERS SPIKE LANDED ON MAIN at the
 --no-ff merge after the full sync cycle; the benchport round carried
