@@ -207,8 +207,8 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   a1827d1dd35fa6d2, TP-WIRE3-PIPELINE PASS; greedy 295 == mono;
   per-rank weights 7.19/7.19/6.73 GiB = +6.8% total vs mono, the
   +12.5% living only on q/k/v rows + kv-cache slots; prefill TP=3
-  198 s vs mono 331 s = 1.66x; TP=2 176 s = 1.87x — the third node
-  buys MEMORY, not prefill throughput: the ring protocol plateau),
+  197.4 s vs mono 318.7 s = 1.61x; TP=2 175.9 s = 1.87x — the third
+  node buys MEMORY, not prefill throughput: the ring protocol plateau),
   + the unit battery (padded==unpadded per-rank bit-exact; world-3
   non-divisible heads f32+Q8_0 bit-exact; 32B-shape validation +
   pad-only-rank rejection) + engine-nixl 358/0 + server-nixl 95/0 +
