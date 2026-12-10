@@ -36,10 +36,10 @@ M=~/models/qwen4
 SPLIT="$M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 WORK=$(mktemp -d /tmp/opencode/ep-fabric3.XXXX)
 
-for r in 0 1 2; do
-    [ -f "$M/ep/shard$r.gguf" ] || { echo "missing shard$r on 9b99"; exit 1; }
-done
-[ -f "$SPLIT" ] || { echo "missing the full split on 9b99 ($SPLIT)"; exit 1; }
+[ -f "$M/ep/shard0.gguf" ] || { echo "missing shard0 on 9b99"; exit 1; }
+[ -f "$SPLIT" ] || { echo "missing the full model on 9b99 ($SPLIT)"; exit 1; }
+ssh $R1 "[ -f ~/models/qwen4/ep/shard1.gguf ]" 2>/dev/null || { echo "missing shard1 on $R1"; exit 1; }
+ssh $R2 "[ -f ~/models/qwen4/ep/shard2.gguf ]" 2>/dev/null || { echo "missing shard2 on $R2"; exit 1; }
 
 echo "== build"
 if [ -z "${SKIP_BUILD:-}" ]; then
