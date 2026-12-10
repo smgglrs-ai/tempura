@@ -409,6 +409,45 @@ fn main() {
                 let logits = model.forward_quantized(&mut session, &tokens, &qw);
                 report("MONO", &logits, t0.elapsed(), "world=1 quantized");
                 report_mem("mono-quant");
+                // Round 28: the quantized mono arm honors --decode/--bench
+                // too (the 32B's f32-dequant mono OOMs — the scaling curve
+                // needs mono decode on the quant path).
+                let mut last = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                    .unwrap()
+                    .0 as u32;
+                for _ in 0..a.decode {
+                    let t1 = Instant::now();
+                    let logits = model.forward_quantized(&mut session, &[last], &qw);
+                    last = logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                        .unwrap()
+                        .0 as u32;
+                    println!("TP-GATE DECODE-MONO t={:.4}s", t1.elapsed().as_secs_f32());
+                }
+                if a.bench > 0 {
+                    let mut times = Vec::with_capacity(a.bench);
+                    for _ in 0..a.bench {
+                        let mut s = InferenceSession::new(&config, TraceLevel::Off, 3);
+                        let t = Instant::now();
+                        model.forward_quantized(&mut s, &tokens, &qw);
+                        times.push(t.elapsed().as_secs_f32());
+                    }
+                    times.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                    let med = times[times.len() / 2];
+                    println!(
+                        "TP-GATE BENCH mono prefill {} tokens: median {:.3}s = {:.1} tok/s ({} runs: {:?})",
+                        a.tokens,
+                        med,
+                        a.tokens as f32 / med,
+                        times.len(),
+                        times
+                    );
+                }
                 return;
             }
             model.load_weights(gguf.as_ref().unwrap()).expect("load full weights");
