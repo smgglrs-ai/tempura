@@ -14840,6 +14840,130 @@ mod tests {
         assert!(l3.iter().all(|v| v.is_finite()));
     }
 
+    /// ROUND 29 — EP on the crafted tiny qwen4 config (n_experts=4, k=2,
+    /// qwen4-semantics routing — NO DeepSeek anywhere in this round per
+    /// the standing ban): the MoE sublayers run EXPERT-PARALLEL over the
+    /// in-process A2A mesh, everything else replicated. Bit-exact vs the
+    /// monolithic forward at every prefill + decode step, all ranks
+    /// identical (the combine-order discipline), worlds 2 and 3 (uneven
+    /// blocks 2/1/1 at world 3).
+    #[test]
+    fn test_qwen4_ep_bit_exact_tiny() {
+        use crate::ep::{EpExchange, EpRun};
+        use tp_ring::alltoall::MemA2aWorld;
+
+        let cfg = qwen4_tiny_config();
+        let qw = qwen4_random_weights(&cfg, 7);
+        let prompt: Vec<u32> = (0..12).collect();
+        let decode_tokens: Vec<u32> = vec![5, 9, 2, 200, 7];
+        let h = cfg.hidden_size;
+        let n_experts = cfg.n_experts;
+        let q4 = cfg.qwen4.clone().unwrap();
+
+        for world in [2u32, 3] {
+            // monolithic reference chain
+            let mut mono = InferenceSession::new(&cfg, TraceLevel::Off, 1);
+            let mut mono_logits = Vec::new();
+            mono_logits.push(crate::qwen4::forward_qwen4(
+                &qw,
+                &cfg,
+                &q4,
+                &mut mono,
+                &prompt,
+            ));
+            for tok in &decode_tokens {
+                mono_logits.push(crate::qwen4::forward_qwen4(
+                    &qw,
+                    &cfg,
+                    &q4,
+                    &mut mono,
+                    &[*tok],
+                ));
+            }
+
+            // EP: one thread per rank, each with its own session + wire
+            let wires = MemA2aWorld::new(world).split();
+            let results = std::thread::scope(|s| {
+                let handles: Vec<_> = wires
+                    .into_iter()
+                    .enumerate()
+                    .map(|(r, wire)| {
+                        let qw = &qw;
+                        let cfg = &cfg;
+                        let q4 = &q4;
+                        let prompt = &prompt;
+                        let decode_tokens = &decode_tokens;
+                        s.spawn(move || {
+                            let mut ep: EpRun<_> = EpRun::new(
+                                wire,
+                                r as u32,
+                                world,
+                                n_experts,
+                                h,
+                                16,    // max_rows
+                                1024,  // seg_bytes
+                                16,    // slots
+                            );
+                            let block = ep.block();
+                            let mut sess = InferenceSession::new(cfg, TraceLevel::Off, 1);
+                            let mut out = Vec::new();
+                            out.push(crate::qwen4::forward_qwen4_ep(
+                                qw, cfg, q4, &mut sess, prompt, &mut ep,
+                            ));
+                            for tok in decode_tokens {
+                                out.push(crate::qwen4::forward_qwen4_ep(
+                                    qw,
+                                    cfg,
+                                    q4,
+                                    &mut sess,
+                                    &[*tok],
+                                    &mut ep,
+                                ));
+                            }
+                            let (posted, _recv) = ep.wire_bytes();
+                            (out, block, posted, ep.rank_items())
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            for (r, (logits, block, posted, items)) in results.iter().enumerate() {
+                for (step, lm) in logits.iter().enumerate() {
+                    assert_eq!(
+                        lm.len(),
+                        cfg.vocab_size,
+                        "ep logits shape rank {r} step {step}"
+                    );
+                    assert!(
+                        lm.iter().all(|v| v.is_finite()),
+                        "EP rank {r} step {step}: NaN/Inf"
+                    );
+                    assert_eq!(
+                        lm, &mono_logits[step],
+                        "EP world {world} rank {r} step {step} must be BIT-EXACT vs mono"
+                    );
+                }
+                let _ = (block, posted, items);
+            }
+            let (p0, _, i0, _) = (
+                results[0].2, results[0].2, results[0].3, results[0].3,
+            );
+            let _ = p0;
+            let _ = i0;
+            println!(
+                "EP world {world}: block {:?}, {:?}, {:?}, wire posted {:?} B, rank items {:?}",
+                results.iter().map(|x| x.1).collect::<Vec<_>>(),
+                results.iter().map(|x| x.2).collect::<Vec<_>>(),
+                results.iter().map(|x| x.3).collect::<Vec<_>>(),
+                results[0].2,
+                results.iter().map(|x| x.3).collect::<Vec<_>>()
+            );
+        }
+    }
+
     /// ROUND 20 — qwen4 on the PD path: a tiny-config qwen4 session's KV
     /// + QSA pools + GDN state cross the transfer boundary (loopback
     /// wire, pages REVERSED + one duplicate — the assembler contract)

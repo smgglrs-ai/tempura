@@ -981,7 +981,22 @@ pub fn forward_qwen4(
     session: &mut InferenceSession,
     token_ids: &[u32],
 ) -> Vec<f32> {
-    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids)
+    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, None)
+}
+
+/// EP round 29 — the expert-parallel CPU forward (v1: MoE sublayers run
+/// EP over [`crate::ep::EpExchange`]; every non-MoE sublayer runs
+/// replicated on every rank). The MoE routed sum is bit-exact vs
+/// [`forward_qwen4`] by construction (see [`moe_ffn_ep`]).
+pub fn forward_qwen4_ep(
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    q4: &Qwen4Extras,
+    session: &mut InferenceSession,
+    token_ids: &[u32],
+    ep: &mut dyn crate::ep::EpExchange,
+) -> Vec<f32> {
+    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep))
 }
 
 /// Stage-1 GPU entry (TEMPURA_NO_Q4_GPU=1 bisects to the CPU forward):
@@ -1027,6 +1042,7 @@ pub fn forward_qwen4_on_gpu(
         q4,
         session,
         token_ids,
+        None,
     )
 }
 
@@ -1083,6 +1099,7 @@ fn forward_qwen4_exec(
     q4: &Qwen4Extras,
     session: &mut InferenceSession,
     token_ids: &[u32],
+    mut ep: Option<&mut dyn crate::ep::EpExchange>,
 ) -> Vec<f32> {
     let h = cfg.hidden_size;
     let hc = q4.hc;
@@ -1278,7 +1295,7 @@ fn forward_qwen4_exec(
             q4prof::add(q4prof::HC_MIX, t0);
         }
         let t0 = std::time::Instant::now();
-        moe_ffn(exec, qw, cfg, layer, &fcur, m, &mut block_out);
+        moe_ffn(exec, qw, cfg, layer, &fcur, m, &mut block_out, ep.as_deref_mut());
         if q4prof::enabled() {
             q4prof::add(q4prof::MOE_HOST, t0);
         }
@@ -1600,6 +1617,12 @@ pub(crate) fn qsa_sublayer(
 
 /// MoE FFN with sigmoid-gated shared expert (build_layer_ffn: softmax
 /// gating, norm weights, llama.cpp clamps the weight sum to F16_MIN).
+///
+/// EP round 29: `ep` Some ⇒ the EXPERT-PARALLEL sublayer execution —
+/// replicated routing, home dispatch, per-rank block compute, ordered
+/// combine (bit-exact vs this function; see [`moe_ffn_ep`]); the local
+/// per-expert loop + shared-expert blocks below are SKIPPED.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_ffn(
     exec: &Q4Exec,
     qw: &QuantizedWeights,
@@ -1608,6 +1631,7 @@ pub(crate) fn moe_ffn(
     input: &[f32],
     m: usize,
     out: &mut [f32],
+    ep: Option<&mut (dyn crate::ep::EpExchange + '_)>,
 ) {    let h = cfg.hidden_size;
     let prefix = format!("model.layers.{layer}");
     let n_experts = cfg.n_experts;
@@ -1644,6 +1668,12 @@ pub(crate) fn moe_ffn(
         return;
     }
     let e_inter = e_inter.unwrap();
+
+    // EP round 29: the expert-parallel execution path.
+    if let Some(ep) = ep {
+        moe_ffn_ep(exec, qw, cfg, layer, input, m, out, e_inter, ep);
+        return;
+    }
 
     // Grouped GPU arms (stage-2 rounds 2+3): ONE bridge-crossing set
     // per layer instead of 3 x n_used individually-bridged expert GEMMs.
@@ -1857,6 +1887,150 @@ pub(crate) fn moe_ffn(
     if !shared_done
         && (qw.get_f32(&sh_gate_name).is_some() || qw.get_typed(&sh_gate_name).is_some())
     {
+        let s_inter = qw
+            .typed_out_cols(&format!("{prefix}.mlp.shared_experts.up_proj.weight"), h)
+            .or_else(|| {
+                qw.get_f32(&format!("{prefix}.mlp.shared_experts.up_proj.weight"))
+                    .map(|w| w.len() / h)
+            })
+            .unwrap_or(e_inter);
+        let mut s_gate = vec![0.0f32; m * s_inter];
+        let mut s_up = vec![0.0f32; m * s_inter];
+        let mut s_mid = vec![0.0f32; m * s_inter];
+        let mut s_out = vec![0.0f32; m * h];
+        let mut shared_gate = vec![0.0f32; m];
+        exec.qmm(qw, input, &format!("{prefix}.mlp.shared_experts.gate_proj.weight"), &mut s_gate, m, s_inter, h);
+        exec.qmm(qw, input, &format!("{prefix}.mlp.shared_experts.up_proj.weight"), &mut s_up, m, s_inter, h);
+        for i in 0..s_mid.len() {
+            s_mid[i] = silu(s_gate[i]) * s_up[i];
+        }
+        exec.qmm(qw, &s_mid, &format!("{prefix}.mlp.shared_experts.down_proj.weight"), &mut s_out, m, h, s_inter);
+        exec.qmm(qw, input, &sh_gate_name, &mut shared_gate, m, 1, h);
+        for t in 0..m {
+            let g = sigmoid(shared_gate[t]);
+            for j in 0..h {
+                out[t * h + j] += s_out[t * h + j] * g;
+            }
+        }
+    }
+}
+
+/// The shared expert never separates from the routed sum's tail (mono
+/// adds shared AFTER the routed accumulation — the EP combine preserves
+/// that, so the shared add below is the common tail of both paths).
+
+/// EP round 29 — the expert-parallel MoE sublayer (CPU forward, v1):
+/// replicated routing (identical math to the `!grouped` arm — every rank
+/// derives the SAME sel table from the same router bytes), home-rank
+/// dispatch of token rows to their experts' owners, per-rank compute over
+/// the rank-local expert BLOCK (block placement ⇒ ascending expert ids),
+/// and the ordered combine — one f32 add per (token, expert) in mono's
+/// exact sequence, so the routed sum is BIT-EXACT vs [`moe_ffn`]. The
+/// sigmoid-gated shared expert is replicated on every rank and adds
+/// last, as in mono. Attention/TP composition is the recorded follow-up.
+#[allow(clippy::too_many_arguments)]
+fn moe_ffn_ep(
+    exec: &Q4Exec,
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    layer: usize,
+    input: &[f32],
+    m: usize,
+    out: &mut [f32],
+    e_inter: usize,
+    ep: &mut (dyn crate::ep::EpExchange + '_),
+) {
+    #[cfg(feature = "cutile")]
+    debug_assert!(exec.gpu.is_none(), "EP is the CPU forward in v1");
+    let h = cfg.hidden_size;
+    let prefix = format!("model.layers.{layer}");
+    let n_experts = cfg.n_experts;
+    let n_used = cfg.n_experts_used.max(1);
+    let (blo, bhi) = ep.block();
+
+    // -- routing (the mono `!grouped` math, verbatim) ----------------------
+    let mut router = vec![0.0f32; m * n_experts];
+    exec.qmm(qw, input, &format!("{prefix}.mlp.gate.weight"), &mut router, m, n_experts, h);
+    let mut sel: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+    let mut selected: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for t in 0..m {
+        let logits = &router[t * n_experts..(t + 1) * n_experts];
+        let mut probs = vec![0.0f32; n_experts];
+        let mut max_l = f32::NEG_INFINITY;
+        for l in logits {
+            max_l = max_l.max(*l);
+        }
+        let mut denom = 0.0;
+        for (p, l) in probs.iter_mut().zip(logits) {
+            *p = (l - max_l).exp();
+            denom += *p;
+        }
+        for p in probs.iter_mut() {
+            *p /= denom;
+        }
+        let mut order: Vec<usize> = (0..n_experts).collect();
+        order.sort_by(|a, b| {
+            probs[*b]
+                .partial_cmp(&probs[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(b))
+        });
+        order.truncate(n_used);
+        let mut wsum = 0.0;
+        for &e in &order {
+            wsum += probs[e];
+        }
+        wsum = wsum.max(6.103515625e-5);
+        let w_scale = cfg
+            .deepseek_moe
+            .as_ref()
+            .and_then(|d| d.routed_scaling_factor)
+            .unwrap_or(1.0);
+        for e in order {
+            sel[e].push((t, probs[e] / wsum * w_scale));
+            selected[t].push(e);
+        }
+    }
+
+    // -- dispatch: home rows to the owners --------------------------------
+    let mut rows = vec![0.0f32; m * h];
+    ep.dispatch(input, m, n_experts, &selected, &mut rows)
+        .unwrap_or_else(|e| panic!("ep dispatch (layer {layer}): {e}"));
+
+    // -- my block's contributions, ASCENDING e (the combine contract) -----
+    let mut items: Vec<(usize, Vec<f32>)> = Vec::new();
+    for e in blo..bhi {
+        if sel[e].is_empty() {
+            continue;
+        }
+        let toks: Vec<usize> = sel[e].iter().map(|(t, _)| *t).collect();
+        let mut xin = vec![0.0f32; toks.len() * h];
+        for (i, &t) in toks.iter().enumerate() {
+            xin[i * h..(i + 1) * h].copy_from_slice(&rows[t * h..(t + 1) * h]);
+        }
+        let mut gate = vec![0.0f32; toks.len() * e_inter];
+        let mut up = vec![0.0f32; toks.len() * e_inter];
+        let mut mid = vec![0.0f32; toks.len() * e_inter];
+        let mut eout = vec![0.0f32; toks.len() * h];
+        exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.gate_proj.weight"), &mut gate, toks.len(), e_inter, h);
+        exec.qmm(qw, &xin, &format!("{prefix}.mlp.experts.{e}.up_proj.weight"), &mut up, toks.len(), e_inter, h);
+        for i in 0..mid.len() {
+            mid[i] = silu(gate[i]) * up[i];
+        }
+        exec.qmm(qw, &mid, &format!("{prefix}.mlp.experts.{e}.down_proj.weight"), &mut eout, toks.len(), h, e_inter);
+        for (i, &(t, w)) in sel[e].iter().enumerate() {
+            let row: Vec<f32> = eout[i * h..(i + 1) * h].iter().map(|v| w * *v).collect();
+            items.push((t, row));
+        }
+    }
+
+    // -- ordered combine: the routed sum, bit-exact vs mono ---------------
+    ep.combine(m, &items, out)
+        .unwrap_or_else(|e| panic!("ep combine (layer {layer}): {e}"));
+
+    // -- shared expert (replicated; adds LAST — mono order) ---------------
+    let sh_gate_name = format!("{prefix}.mlp.gate_inp_shexp.weight");
+    if qw.get_f32(&sh_gate_name).is_some() || qw.get_typed(&sh_gate_name).is_some() {
         let s_inter = qw
             .typed_out_cols(&format!("{prefix}.mlp.shared_experts.up_proj.weight"), h)
             .or_else(|| {
