@@ -80,7 +80,7 @@ fn main() {
                 cuda_core::memset_d8_async(ptr, byte, bytes, stream).expect("churn: dirty fill");
             }
             held_mb += mb;
-            held.push((ptr.0, bytes));
+            held.push((ptr, bytes));
         }
         if (r >> 13) & 1 == 1 {
             // occasional order perturbation: free in reverse
