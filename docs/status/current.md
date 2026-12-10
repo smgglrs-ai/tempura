@@ -1,3 +1,267 @@
+**STATUS 2026-12-10f (branch `ggml-displace` — WAVE-2, LIST ITEM 2: THE
+f32-PREQ FAMILY ADMISSION — the tempura-NATIVE preq dot kernels
+(`q4k_dot_q8_*`, `q6k_dot_block*`) admitted through the six-rounds-mature
+Tier-B recipe, and the recipe's pins did their job on the FIRST RUN: the
+family's scalar reference twin — ADDED BY WAVE-1 STEP 8 as the
+moved-binary escape — PANICKED ON EVERY CALL (it read `qs[j*64+i]` off a
+128-byte nibble plane; the index overran for j>=2), and NO GATE HAD EVER
+NOTICED because nothing value-calibrates this family (the SIMD arms are
+bit-identical on avx2 hosts, and the engine seam is unreachable on
+non-avx2 hosts because `PreQuantizedActivations::from_f32` leaves q8
+empty there). FIXED this round (the AVX2 pairing qs[j*32+i]) and now
+bit-pinned at decode+prefill scale. The rest of the round: q4k family =
+BIT-IDENTITY FOR ALL INPUTS (exact integer stage on every lane grouping
++ the shared f32 epilogue expression — kernel-verify arm gate 0.0,
+graded 0.000e0 at every k; the maddubs i16-pair bound |pair| <= 2*15*128
+= 3840 < 2^15 pins no-saturation even for hostile -128 activations);
+q6k f32 family = a REAL reassociation class (per-element double rounding
++ eight-lane FMA tree vs the sequential sumf), pinned bitwise by the
+constructed single-element grid (24/128 candidates differ in bits, worst
+rel 1.135e-7), measured band worst 3.120e-7 at k=16384, gate 1e-4. The
+family's SIGILL audit found TWO open classes, both closed: the
+q4k_preq_range_raw VNNI SUB-choice was still compile-time `cfg!` (the
+moved-binary class one feature set over from the step-8 fix — a native
+vnni build carried to an avx2-without-vnni host faults at vpdpbusd; now
+the runtime avxvnni probe, and only avxvnni gates it — the emitted
+vpdpbusd is VEX-encoded, avx512vnni does not imply it, the old cfg! was
+an overgrant), and the THREE live q6k f32-preq seams
+(FusedQ6kPreq2Job/FusedQ6kPreq3Job/forward_q6k_preq) were
+runtime-probed but had NO bisect escape — TEMPURA_NO_AVX2_Q6K now
+governs all three via q6k_avx2_arm_enabled (hoisted OnceLock, zero
+per-dot cost), wiring-proven by three child-process pairs GENERATED
+from the class-witness constructors (never hand-copied calibrations).
+Registry 19 -> 22 (a new TEMPURA-NATIVE reference tier:
+PreqDotScalarRegistry — no ggml counterpart exists, so unlike
+ScalarVecDotRegistry there is no C-vector row FOR the reference; its
+evidence is the pins + the DualPipeline arms). Gates all green: kernels
+--lib 601/0 (2 ignored; +11 exact), crossval 52/52 STRICT, kernel-verify
+46/46 (+2 arms + the 3 registry rows), workspace -bench-gpu 1096 ->
+1109/0 (26 ignored; +13 exact), AND the a772 aarch64 re-gate re-run for
+free insurance (the 12-10e find class: build 0 errors, --lib 512/0 (1
+ignored; the +1 = the new portable proptest) — no x86-only compile-time
+ref escaped). Kani: 2 fixed-dims harnesses WRITTEN (symbolic-bytes
+no-panic for both scalar twins); the fishtank window CLOSED at run time
+(pd_eval foreign job, load 15 -> 22.7 across the round) — STAGED for
+the next window, the harnesses are seconds-class under the ulimit
+protocol. Never-wired 5th consecutive find: `q4k_dot_block_avx2` +
+`q4k_dot_block_avx2_int8` (zero callers, re-verified against the
+current tree) — RECORDED for the next disposition round, not deleted.
+Commit 94177ca (code) + this entry (docs).)**
+
+- **(0) THE FRESH LIVE-SET MAP (every line re-derived on the current
+  tree; host re-confirmed avx2+fma+avx_vnni, NO avx-512).**
+  - **The preq-Q8 family** (pre-quantized i8 activations + f32 scales +
+    8 f32 group sums per 256-block; weights = raw Q4K 144-byte blocks
+    int-domain): `q4k_dot_q8_avx2` (:4539, avx2), `q4k_dot_q8_vnni`
+    (:4592, avx2+avxvnni — both pub since this round, the arms
+    kernel-verify drives), `q4k_dot_q8_scalar` (:1037, pub since this
+    round). THE ONLY production caller is `q4k_preq_range_raw` (:747;
+    engine model.rs:7304-class — the BitNet single-token fused
+    O/gate/up/down prefill, engine-reachable ONLY on hosts where
+    from_f32 fills q8, i.e. avx2+fma: `pq.is_quantized()` reads q8 and
+    the non-avx2 from_f32 branch leaves it EMPTY — the family is
+    engine-UNREACHABLE on non-avx2 hosts by construction, which is why
+    the broken scalar twin survived every gate). bench.rs:143 holds a
+    runtime-guarded micro-bench reference (not production).
+  - **The q6k f32 family** (f32 activations, per-256-block):
+    `q6k_dot_block_avx2` (:1712, avx2+fma, pub since this round) live at
+    THREE production seams — FusedQ6kPreq3Job (:1422, engine
+    model.rs:6490-class fused QKV), FusedQ6kPreq2Job (:1481, model.rs
+    7887-class fused gate+up), forward_q6k_preq's AVX2 arm (:5520 — the
+    fn consumes ONLY a_f32; preq is the k-carrier); `q6k_dot_block`
+    (:1670, pub scalar twin) is the fallback at all three + the
+    forward_b_transposed_q6k reference + the cutile/fp8_sim oracles.
+  - **The q4k f32 dot** (`q4k_dot_block` :1641, scalar): live at
+    forward_q4k_preq's f32 arm + the TEMPURA_DETERMINISTIC arm + the
+    vec_dot_avx2 test oracle — SCALAR-ONLY by design (the Q4K path
+    prefers the Q8K-quantized family); its would-be SIMD twins are the
+    never-wired pair below. `q4k_dot_block_avx2` (:4870) and
+    `q4k_dot_block_avx2_int8` (:4762): ZERO callers repo-wide
+    (re-verified against the current tree immediately before this
+    recording), both #[allow(dead_code)] — the 5th consecutive
+    never-wired per-round find (steps 5/6/7/8 + the 12-10e ten). NOT
+    deleted (the binding rule); recorded for the next disposition
+    round. They carry NO admission, NO bisect, NO pins — if ever wired,
+    they need their own (the class model would be the q6k f32 shape:
+    int-quantized activations + lane trees).
+  - **The deleted i16/vnni forms** (12-10e's ten:
+    q6k_dot_{block_avx2_i16,preq_i16,q8_avx2} et al.): confirmed still
+    gone; no disposition change.
+  - **Adjacent but NOT this family** (the map's boundary): the
+    BlockQ8K-form range fns (q4k/q5k/q6k_preq_range_q8k + their scalar
+    twins, kernel_table TY_* slots) route through the ggml TRANSLATION
+    vec_dot dispatch — wave-1 steps 6/7/8 territory, already admitted.
+- **(1) THE BUG OF THE ROUND — `q4k_dot_q8_scalar` PANICKED ON EVERY
+  CALL (found by the round's FIRST value pin, fixed the same round).**
+  The wave-1 step-8 round ADDED this twin as the x86 escape for the
+  moved-binary class (the 12-10c friction note: "closing a SIGILL class
+  sometimes means ADDING the fallback arm") — and wrote
+  `qs[j*64 + i]` where qs = block[16..144] (128 bytes, the nibble
+  plane): for j>=2 the read runs off the slice and panics (debug AND
+  release — Rust slice bounds checks). The doc comment documented the
+  same wrong ranges. WHY NO GATE CAUGHT IT FOR FIVE ROUNDS: (a) the
+  translation-family bisect children (the only q4k children) calibrate
+  the ggml vec_dot seams, not this fn; (b) the family is bit-identical
+  on avx2 hosts (the SIMD arms run; the scalar arm is dead until
+  bisected), and TEMPURA_NO_AVX2_Q4K=1 was never combined with a value
+  check on THIS seam — value-calibration is IMPOSSIBLE here for
+  arithmetic reasons (bit-identical arms: any expected value passes on
+  both); (c) on non-avx2 hosts + aarch64 the fn compiles but the engine
+  never routes to it (is_quantized() false on empty q8) — the a772
+  --lib green runs proved nothing about its body. THE LESSON (extends
+  the 12-10c amendment): a fallback twin added for a safety class is
+  UNVERIFIED CODE until a value pin exercises it — the pin must be
+  part of the same round that adds the arm, or the seam must carry an
+  explicit "unexercised" marker. FIX: the AVX2 pairing (qs[j*32+i], low
+  nibble x a_q8[j*64+i], high x a_q8[j*64+32+i]) = the
+  q4k_dequant_block mapping exactly; now gated by four bit pins + the
+  kernel-verify 0.0-gated arm at decode+prefill scale (values below).
+- **(2) THE CLASS WORK — measured, then pinned (the step-5..8 recipe,
+  adapted to the preq forms).**
+  - **q4k preq-Q8: BIT-IDENTITY FOR ALL INPUTS** — the scalar i32 chain
+    (|partial| <= 32*15*128 < 2^31, sequential, exact), the maddubs
+    i16-pair tree (|pair| <= 2*15*128 = 3840 < 2^15 — no saturation,
+    even for hostile -128 activations the nibble-AND bounds it), and
+    the dpbusd chain are ALL exact integers and provably equal; the f32
+    epilogue (d*sc*a_scale*idot, two dmin*m*gsum subtractions, per
+    sub-block, one order) is the SAME expression in all three bodies —
+    Rust does not contract a*b+c, so the three compilations are
+    bit-equal. PINS: `q4k_dot_q8_family_bit_identical_random` (64 seeded
+    random valid blocks x full-range i8 x arbitrary f32 tails; all
+    three arms to_bits-equal), `..._adversarial` (all-0xF nibbles,
+    0x3F scales, +-128/127 mixes, extreme d/dmin+gsums — the
+    i16-saturation edge), `q4k_preq_range_raw_bit_identical_e2e` (the
+    RANGE fn over a 64-block row (k=16384) == the manual scalar sum,
+    bit-for-bit — the outer loop offsets + accumulation pinned WITH the
+    runtime-vnni sub-choice live). MEASURED: kernel-verify
+    `q4k_dot_q8_family_vs_scalar_preq` (:2687) — ns 256/1024/4096/16384
+    over the PRODUCTION quantizer's inputs
+    (PreQuantizedActivations::from_f32; the makers reuse the Q4KQ8K
+    weight generator), gate 0.0: **rel_err = 0.000e0 at EVERY k on BOTH
+    SIMD arms** (this arm's first run is what exposed the (1) panic —
+    the twin could not even run).
+  - **q6k f32: a REAL reassociation class** — the scalar rounds per
+    element (((a*d)*sc)*q — up to two inexact integer products) into
+    ONE sequential sumf; the AVX2 body computes the exact-integer
+    w = sc*(q6-32) per chunk (sc is an i8 scale, q-32 an integer — w is
+    exact by construction), FMADDs a*w into EIGHT lane accumulators
+    (single rounding per chunk per lane) and folds them in a fixed
+    horizontal tree. PIN: `q6k_dot_block_avx2_reassociation_class_pinned`
+    — the constructed single-element grid (4 scales x 4 codes x 8
+    inexact a-candidates): **24/128 candidates differ in BITS, worst
+    rel 1.135e-7** (the double-rounding class is visible on a single
+    nonzero element — no multi-block machinery needed). MEASURED:
+    kernel-verify `q6k_dot_block_avx2_vs_scalar_preq` (:2775), ns
+    256/1024/4096/16384: 8.146e-8 / 1.532e-7 / 2.531e-7 / **3.120e-7 at
+    k=16384** — the same reassociation-band class as every wave-1
+    family; gate 1e-4 (two-plus orders above).
+  - **FRICTION: ZERO probe rounds** — the q6k grid witnessed first-try
+    (the power-of-two/rounding discipline from steps 5-8 transfers),
+    and the bisect children are constructor-generated end to end (the
+    12-10c amendment held): `q6k_class_witness()` returns the first
+    grid candidate whose arms differ in bits, the children assert
+    seam-out == the DIRECT per-block-twin sum for whichever arm the
+    env selects, and assert the two expectations differ (non-vacuous)
+    — no calibrated literals anywhere in the mod.
+- **(3) THE SIGILL AUDIT + THE BISECT SURFACE.**
+  - **q4k_preq_range_raw's VNNI SUB-choice was compile-time**
+    (`const USE_VNNI = cfg!(any(avxvnni, avx512vnni))` — step 8 closed
+    the OUTER seam's compile-time scalar/SIMD choice but the SIMD arm's
+    INTERNAL sub-choice stayed cfg-fixed): a target-cpu=native binary
+    built on an avx_vnni host (the .cargo/config.toml default!) carried
+    to an avx2+fma-without-vnni host passes the avx2+fma probe and
+    faults at the first vpdpbusd. CLOSED: the runtime
+    `is_x86_feature_detected!("avxvnni")` probe, hoisted once per range
+    alongside simd_arm. NOTE the runtime probe gates on avxvnni ONLY:
+    the executed instruction is the VEX-encoded vpdpbusd, which
+    avx512vnni-without-avxvnni CPUs (Cooper Lake class) do not decode
+    — the old cfg! treated avx512vnni builds as vnni-capable, an
+    overgrant (no such host in the fleet; recorded). Residual recorded
+    as the wave-2 follow-up of the same shape: the TRANSLATION
+    `vec_dot_{q4_k,q6_k}_q8_k_dispatch` keeps its compile-time
+    vnni-vs-avx2 sub-choice (vec_dot_avx2.rs:1469-class; the outer
+    seams are runtime-probed per wave-1, the interior is cfg) — same
+    moved-binary hole, the translation family's own round.
+  - **The three q6k f32-preq seams had NO bisect**: the fused jobs +
+    forward_q6k_preq took the AVX2 arm on the bare runtime probe. All
+    three now choose via `q6k_avx2_arm_enabled()` (:895 — made
+    cross-arch, the q4k twin's shape: non-x86 returns false), i.e.
+    TEMPURA_NO_AVX2_Q6K=1 or a non-AVX2 host routes to q6k_dot_block.
+    WIRING-PROVEN: `quantized::q6k_f32_preq_bisect` — three child
+    pairs (forward_q6k_preq, fused_q6k_preq_2, fused_q6k_preq_3), each
+    child asserts the seam output's BITS equal the directly-computed
+    arm expectation (scalar when bisected, AVX2 when default) on the
+    class-witness fixture (which provably differs in bits between
+    arms — the assertions are non-vacuous).
+  - **The range_raw seam's bisect wiring is BY CONSTRUCTION ONLY,
+    recorded as the family's one vacuity**: the arms are bit-identical,
+    so no value-calibrated child can exist (any expected value passes
+    on both env states). The TEMPURA_NO_AVX2_Q4K choice at that seam is
+    the SAME OnceLock read as the value-proven translation seams; the
+    e2e pin exercises the range fn in its default arm.
+- **(4) THE REGISTRY — 19 -> 22, a NEW REFERENCE TIER.** The
+  tempura-native families have NO ggml counterpart (they predate the
+  translation), so the reference side is a new marker,
+  `PreqDotScalarRegistry` (:4687 — q4k_dot_q8_scalar / q6k_dot_block /
+  q4k_dot_block), and there is NO C-vector crossval row FOR the
+  reference itself (unlike ScalarVecDotRegistry); its evidence is the
+  in-file pins + the DualPipeline arms. Rows (all 1e-4 per the standing
+  SIMD-row discipline — never 0.0, banded even where the pins carry the
+  stronger bit-identity claim): `Q4kDotQ8Avx2`, `Q4kDotQ8Vnni` (proof:
+  the kernel-verify arm + the kernels bit pins), `Q6kDotBlockAvx2`
+  (proof: the arm + the class pin + the 3-seam bisect). The registry
+  table prints 22 rows; the checklist test asserts bounds + proof names
+  non-empty fail-closed. Comparators: `compare_preq_dot_q8` (:328) +
+  `compare_f32_dot_q6k` (:366) — siblings of compare_vec_dot with the
+  preq shapes (the q8 arm generates activations through the PRODUCTION
+  quantizer; the f32 arm through the normalized-activation seed class;
+  weights reuse the Q4KQ8K/Q6KQ8K makers).
+- **(5) KANI / VERUS / PROPTEST.** Kani: 2 harnesses WRITTEN
+  (kani_proofs: `q4k_dot_q8_scalar_no_panic` :8340,
+  `q6k_dot_block_no_panic` :8356 — fixed dims, FULLY SYMBOLIC block
+  bytes + activation elements, the round-9 class; the q4k one's
+  integer-bounding facts are already proven by the existing
+  i32_accumulator harness). The fishtank window CLOSED at run time —
+  load 2.0 at 03:20, 15-22.7 from 03:33 on (a foreign pd_eval at
+    1672% CPU; the 12-10e window pattern exactly). The
+  kani-displace-w1 worktree is CHECKED OUT at the round's tip 94177ca
+  and both harnesses are seconds-class under the ulimit protocol
+  (`bash -c 'ulimit -v 33400000; timeout 3600 cargo kani ...'`, one at
+  a time — the 12-10e amendment): run them at the next window, they are
+  the round's one staged debt. VERUS: deliberately NOTHING new — the
+  twins' integer/index content IS the Q4K/Q6K block-layout arithmetic
+  already bound fail-closed by run-verus.sh's 14-layout block binding,
+  and generalizing the float semantics is out of Verus class by the
+  wave-1 route decision (a new module would duplicate existing
+  lemmas); revisit only if the family grows a new layout. Proptest:
+  `prop_q6k_dot_block_bounded_inputs_finite` (bounded-input finiteness
+  for the scalar twin — the float property Kani cannot take; 256 terms
+  x |a*d*sc*q| <= 65504*128*32 stays far under f32::MAX).
+- **(6) GATES + TENANCY.** kernels --lib **601/0** (2 ignored; 590 +
+  11 exact); crossval **52/52 STRICT**; kernel-verify **46/46** (44 +
+  2 arms; the registry prints 22 rows); workspace --exclude bench-gpu
+  **1109/0** (26 ignored; 1096 + 13 exact); warning-neutral proven by
+  forced-rebuild A/B (43 warnings both arms); aarch64 re-gate (a772,
+  free at load 0.24, CPU-only -j8; the 12-10e worktree, bundle
+  ~/git-bundles/ggml-displace-8a772w2.bundle): build 0 errors, --lib
+  **512/0 (1 ignored** = the 12-10e 511 + the new portable proptest —
+  no GB10-class x86-only compile-time ref escaped this round's new
+  surface). Laptop 14-18 GB available at every local cargo, all -j4,
+  no kani/cbmc ever; fishtank: git fetch + the closed-window checks
+  only; a772 CPU-only; 9b99/d33b never touched.
+- **(7) THE WAVE-2 LIST STATE.** ~~the f32-activation preq family
+  admission~~ **DONE (this entry)**. Remaining, order unchanged: (1)
+  engine TQ alignment; (2) the par_run safe-chunked-range pool entry;
+  (3) avx-512 arms (no host); (4) the FMA wart; (5) THE IQ WAVE (the
+  biggest measured prize); plus NEW items recorded by this round: (a)
+  the next dead-code disposition round should sweep
+  `q4k_dot_block_avx2` + `q4k_dot_block_avx2_int8` (zero-caller,
+  re-verified this round — NOT deleted); (b) the translation
+  vec_dot_{q4_k,q6_k}_q8_k_dispatch interior vnni sub-choice is the
+  same moved-binary class this round closed on the native side (outer
+  seams are probed; the interior cfg remains) — small, its own round;
+  (c) the 2 staged Kani harnesses above.
+
 **STATUS 2026-12-10e (branch `ggml-displace` — THE WAVE-2 OPENER, both
 delivered legs: (A) the DEAD-CODE DISPOSITION EXECUTED — all ten
 zero-caller items deleted, -1813 lines, every gate green (a881ba0);
@@ -152,12 +416,15 @@ dead-code item and the NEON/GB10 re-gate are DONE (struck in the
   quants_llama_avx.rs reference-file headers stand, the latter now
   recording the deletion). NEON/GB10 re-gate: DONE (struck; the
   a772 worktree + bundle trail recorded above). REMAINING wave-2
-  priorities, unchanged order: (1) engine TQ alignment; (2) the
-  f32-activation preq family admission; (3) ~~dead-code~~ done; (4)
-  the par_run safe-chunked-range pool entry; (5) avx-512 arms (no
-  host); (6) ~~NEON re-gate~~ done; (7) the FMA wart; (8) THE IQ
-  WAVE (the biggest measured prize). Plus the 2 step-10 Kani
-  harnesses (staged, above). Tenancy all round: laptop 13-18 GB
+  priorities, order otherwise unchanged: (1) engine TQ alignment; (2)
+  ~~the f32-activation preq family admission~~ **DONE 2026-12-10f
+  (commit 94177ca + that entry: the tempura-native preq dots admitted,
+  the step-8 scalar twin's OOB panic FOUND+FIXED by the first value
+  pin, the vnni sub-choice + three q6k seams bisect-wired, registry
+  19->22)**; (3) ~~dead-code~~ done; (4) the par_run safe-chunked-range
+  pool entry; (5) avx-512 arms (no host); (6) ~~NEON re-gate~~ done;
+  (7) the FMA wart; (8) THE IQ WAVE (the biggest measured prize). Plus
+  the 2 step-10 Kani harnesses (staged, above). Tenancy all round: laptop 13-18 GB
   free at every local cargo, all -j4, no kani/cbmc ever; fishtank
   untouched beyond git fetch (load 17-33); a772 CPU-only -j8
   (load 0.3-7.9 during builds), 9b99/d33b never touched. Gates at
