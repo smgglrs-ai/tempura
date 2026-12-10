@@ -7,6 +7,13 @@ differentiator is verification-first architecture: every layer — from
 quantization bit-packing to the batch scheduler — carries machine-checked
 proofs (Kani, Verus, TLA+) alongside the production code.
 
+**STANDING CONSTRAINT (EP phase, from the user, 2026-12-10): DEEPSEEK IS
+BANNED — no DeepSeek models (V2-Lite or otherwise) in any gate, test,
+bench, or example of the expert-parallelism phase. Qwen4-35B-A3B is the EP
+flagship; the qwen4 MoE config class (softmax-topk, sigmoid-gated shared
+expert) is the target semantics. The MLA/DeepSeek code paths stand but are
+out of EP scope.**
+
 
 **STATUS lives in `docs/status/current.md` (the `status` reference) — read it
 before planning work. It lists verified gaps and open items; do not assume they
@@ -187,6 +194,40 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   fix on the way: Q4K/Q6K shards ride get_q4k/get_q6k, not get_typed
   (the 32B Q4_K_M's shards were "missing"); tp_gate --quant loads via
   the mmap-typed loader (the f32 dequant of a 32B is 131 GB — OOM).
+  **EXPERT PARALLELISM (EP round 29, 2026-12-10, branch tp-ep): the MoE
+  SUBRVIERS of the qwen4exp CPU forward run EXPERT-PARALLEL over the NEW
+  all-to-all collective (`crates/tp-ring/src/alltoall.rs` — the wire
+  family's second protocol member; `A2aWire` over MemA2a in-process and
+  the UvWire A2A extension, header+payload segments, per-direction stage
+  rings + consumed acks, NO-DROP slot backpressure). BLOCK expert
+  placement (NOT round-robin — the fold's f32 association breaks),
+  home-rank DISPATCH with token-id headers riding the same framed
+  writes, ordered-chain COMBINE with the fold INSIDE the collective
+  (one f32 += per (token,expert) in ascending expert-id order — mono
+  moe_ffn's exact sequence, so EP ≡ mono BIT-EXACT by construction;
+  mono IS the reference), shared expert replicated, adding last. The
+  persistent `A2aCtx::pending` arrival reorder buffer is LOAD-BEARING:
+  phases legitimately overlap across ranks (a fast rank's combine posts
+  arrive while a slow rank drains its dispatch round) — future metas
+  are BUFFERED, never errored/dropped (root cause of the one fabric
+  desync; found+fixed on the 35B gate). GATED on Qwen4-35B-A3B
+  (UD-Q4_K_M — the ONLY EP model class per the standing DEEPSEEK BAN):
+  EP=3 across the three GB10s over the verbs fabric BIT-EXACT vs mono
+  at TOK=16 AND TOK=64 with greedy-chain parity
+  (scripts/tp-ep/run-fabric3.sh, EP-SELFTEST-FABRIC3 for the collective,
+  the tiny-config engine test for small scales). Per-rank EXPERT SHARDS
+  (engine/examples/q4_shard_export): production EP ships ONE shard per
+  node — the exporter expands the physical FUSED expert tensors
+  (llama.cpp `blk.N.ffn_*_exps.weight` 3-D expert-major form) into
+  per-expert pre-split names with GLOBAL ids, --verify gates the export
+  on the loader path, --compare proved merged≡split bit-identical
+  (35.17 GB / 912 tensors). Measured: prefill ~1.8x mono at TOK=16;
+  VmHWM 12.0 GiB/rank vs 25.9 mono (the expert third only — the
+  replicated non-MoE stack bounds subriver-only EP); load skew ±1%;
+  wire ~8.4 MB/prefill-rank at TOK=16 (the m×h chain frames dominate at
+  large m). EP+TP composition, EP serving, N-generic dispatch (full
+  mesh only at N<=3 today), the RAM-split typed-loader fix, and
+  drop/capacity semantics are the recorded follow-ups.**
   ROUND 28 (2026-12-10, branch tp-pad): HEAD PADDING closed the round-27
   model-choice wall — Megatron's `heads % world == 0` is GONE. Every
   rank runs GROUP-PRESERVING UNIFORM CEIL WINDOWS: kv_heads_loc =
@@ -269,7 +310,12 @@ cross-validation vectors, and a Zola docs site.
 kernel-api ──── traits only, zero impls (the verification contract)
     │
 kernels ─────── all kernel implementations (CPU ref + optimized + GPU)
-    │             └─ crates/staticpar: static-partition thread pool
+    │             ├─ crates/staticpar: static-partition thread pool
+    │             └─ crates/tp-ring: the collectives — chunked ring
+                  allreduce/allgather (TP) + the EP all-to-all
+                  (dispatch + ordered combine) over NIXL/UCX and the
+                  pure-Rust uverbs UvWire; drivers are transport-agnostic
+                  (RingWire / A2aWire traits)
     │
 kernel-verify ─ DualPipeline numerical comparison of kernel impls
     │
@@ -348,6 +394,16 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   spin-then-condvar hybrid (llama.cpp `ggml_graph_compute_poll_for_work`
   pattern), epoch GraphBarrier, raw-pointer graph dispatch. Used by kernels
   for decode GEMV parallelism.
+
+- **crates/tp-ring/** (`tp-ring`) — the collective engine: the chunked
+  ring allreduce/allgather (TP, rounds 22-28, `RingWire` over
+  NIXL/UCX + the pure-Rust uverbs UvWire) AND the EP all-to-all
+  (`alltoall.rs`, round 29: block expert placement, framed dispatch
+  groups, the ordered-chain combine, `A2aWire` + MemA2a in-process
+  transport; the `A2aCtx::pending` arrival reorder buffer is
+  load-bearing — phases overlap). Gate/bench binaries: `tp-ring`,
+  `tp-uv`, `tp-uvring`; the engine rides these wires behind
+  `engine::ep::EpRun<W>` (all A2aWire) and kernels' `RingAllReduce<S>`.
 
 - **kernel-verify/** (`tempura-kernel-verify`, ~2.3k lines) —
   `DualPipelineRunner`: runs two kernel implementations on identical inputs,
@@ -472,7 +528,10 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     parses each notified slot after a D2H copy (cuda-core — the v1
     limit; zero-copy device-resident parsing is the follow-up); the
     same gate runs VRAM→DRAM, DRAM→VRAM, VRAM→VRAM, all bit-exact),
-    `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
+    `dual_pipeline.rs`, `prefix_cache.rs`, `ep.rs` (the EP run bridge:
+    `EpExchange`/`EpRun<W: A2aWire>` over the tp-ring all-to-all —
+    dispatch/combine for `qwen4::moe_ffn_ep`, the bit-exact EP MoE
+    sublayer), `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),
     `tokenizer.rs` (HF tokenizers + GGUF-metadata extraction + chat
     templates), `trace.rs`/`trace_diff.rs` (first-class traces),
