@@ -1,3 +1,210 @@
+**STATUS 2026-12-10g (branch `ggml-displace` — WAVE-2 LIST ITEM (1)
+COMPLETE: THE ENGINE TQ ALIGNMENT — TQ1_0 (id 34) and TQ2_0 (id 35) are
+first-class ggml types on EVERY engine route, every TQ decode site
+converged onto the ONE corrected implementation (the step-3 C-vector-
+gated ggml registry), the old-geometry island DELETED rather than
+fixed, bitnet.cpp I2S/TL1 behavior preserved bit-for-bit under a new
+internal transport tag — and the round's new engine-level gate EARNED
+ITS KEEP by catching a real PRE-EXISTING rope_type asymmetry between
+the two loader routes. Real-model leg: llama-quantize (the pinned
+checkout supports TQ1_0/TQ2_0 ftypes) converted Qwen2.5-0.5B-F16 to
+genuine TQ files and PPL-GATED them vs llama.cpp (numbers in (5)).
+Commit b406aab (code + AGENTS.md) + this entry (docs).)**
+
+- **(0) THE FRESH AUDIT MAP (re-derived on the current tree before any
+  edit; the load-bearing incoherence was one dtype tag, two byte
+  layouts).** gguf_loader's own enum maps file ids 34→TQ1_0,
+  35→TQ2_0, 36/39→I2S, 38→TL1 (the 36/39 split vs MXFP4 unchanged,
+  per the AGENTS warning). But DOWNSTREAM of the id table:
+  - `convert_ggml_type` mapped BOTH GgmlType::I2S and TL1 onto the
+    kernels `GgmlType::TQ1_0` — so I2S 2-bit bytes rode the typed
+    weights map TAGGED TQ1_0, and model.rs's `GgmlType::TQ1_0 =>
+    forward_b_transposed_i2s` dispatch arm (qmm_inner + the indexed
+    twin + as_i2s's `Typed(TQ1_0)` arm) actually served I2S bytes —
+    real llama.cpp TQ1_0 never reached it (id-34 tensors were mmap'd
+    via `register_mmap_i2s` and repacked by `build_tl2_from_i2s`,
+    matching `TQ1_0 | I2S | TL1`).
+  - `tensor_data_size` computed TQ1_0 as `ne/4 + 4` — the bitnet I2_S
+    layout, not ggml's 54-B/base-3 block (used for the embed-vocab
+    heuristic; a latent mis-size for every id-34 file).
+  - TQ2_0 mmap ranges were never registered AT ALL (`use_mmap` omitted
+    it; the to_quantized_weights match fell in `_ => {}`); raw TQ2_0
+    buckets fed `tq2_tensors` → `get_tq2` → the old-geometry island
+    `forward_b_transposed_tq2` (quantized.rs `tq2_dequant_block` /
+    `tq2_dot_block` / `tq2_encode_block`: 4-consecutive-per-byte
+    mapping — the exact mapping bug the step-3 oracle fixed on the
+    kernels side; internally self-consistent, so its own round-trip
+    tests could never see it). The island was mirrored in
+    CutileQuantizedGemm (GPU dequant→f32: `dequant_weights_tq2` +
+    gpu_block_layout `dequant_tq2_block`), in kernel-verify
+    (`compare_tq2`/`TQ2Config`), and in Verus (`tq2_block.rs` + the
+    tq2 sections of verus-verified/{quantized,quantized_gemv}.rs —
+    the 12-09h (4a) "old-geometry island" recording, confirmed
+    accurate).
+- **(1) THE REROUTE (conservative: the upstream-Q2_0 pattern, applied
+  verbatim; `I2S/TL1` routes untouched byte-for-byte).**
+  - Loader: TQ1_0 size = `(ne/256)*54` (ggml block_tq1_0; new Verus
+    proof `tq1_0_tensor_bytes` in gguf_alignment.rs — the sibling
+    `tq2_tensor_bytes` re-pointed to the same loader-semantics doc);
+    `dequant_tq1`/`dequant_tq2` (BOTH loader routes, f32 arms) now
+    call the corrected kernels `dequantize_to_f32` with the REAL ggml
+    types; the 2-bit decode survives only as `dequant_tl1` (id 38);
+    `use_mmap` + the registration match now cover TQ1_0|TQ2_0 via
+    `register_mmap_typed` (get_typed → mul_mat_q); TL1 keeps
+    `register_mmap_i2s`; `build_tl2_from_i2s` matches I2S|TL1 only.
+  - The transport-tag call (the round's key judgment): rather than
+    pulling I2S bytes OUT of the typed map — which would silently
+    change which BitNet persistent-path branches resolve
+    (`resolve_weight` checks get_typed first; Tl2-vs-as_i2s order) —
+    the bitnet 2-bit layout now rides the typed map under a NEW
+    tempura-internal kernels `GgmlType::I2S = 50` transport tag
+    (`from_u32` deliberately does NOT accept 36: the raw ggml id table
+    stays ggml-canonical, the fail-closed from_u32 test keeps
+    asserting 36→None; the loader maps 36/38→I2S explicitly).
+    `block_size`/`type_size`/`vec_dot_type` PANIC fail-closed (the
+    tag must never reach registry machinery); `new_typed`'s i2s
+    bucket, `as_i2s`, `qmm`'s `GgmlType::I2S => forward_b_transposed_
+    i2s` arms and the `TEMPURA_QMM_F32` debug bisect are re-keyed to
+    it. One tag, one layout; the validated BitNet I2S files keep
+    their exact resolution semantics (existing engine I2S tests
+    green, unchanged).
+  - model.rs: both typed dispatch tables + the lm_head chain route
+    TQ1_0/TQ2_0 through `mul_mat_q` (the registry: Q8K activations ×
+    the C-vector-gated exact trit dots); `get_tq2` and its lm_head arm
+    are gone with the bucket.
+- **(2) THE ISLAND DELETED, NOT FIXED** (the stated invariant: no code
+  path decodes TQ with the old geometry; every TQ decode site routes
+  to one corrected implementation): kernel-api `MatMulQ::
+  forward_b_transposed_tq2` + the `TQ2_BLOCK_*` consts (5 impls:
+  CpuMatMulQ4K, CpuMatMulQ4KOpt, CudaMatMulQ4K, Fp8Sim,
+  MatMulQDispatch, plus CutileQuantizedGemm), quantized.rs
+  `tq2_{block_d,dequant_block,dot_block,encode_block}` + local
+  `f32_to_f16` + 3 unit tests + 4 Kani harnesses, cutile's
+  `dequant_weights_tq2` + trait arm + its internal-consistency test,
+  gpu_block_layout `dequant_tq2_block` + its Kani harness,
+  kernel-verify `compare_tq2`/`TQ2Config`/`make_tq2_weights`/
+  `compare_tq2_single` + `tq2_cpu_ref_vs_opt` (46→45; the cutile-gated
+  `tq2_cpu_vs_gpu` too), Verus `tq2_block.rs` (module + run-verus.sh
+  entry; 9 proofs) + the island tq2 sections of verus-verified/
+  {quantized,quantized_gemv}.rs (4+4 proofs, 2+2 spec consts) —
+  REPLACED-by-registry, with the disposition comment at the old site
+  in quantized.rs. The LIVE TQ1_0/TQ2_0 proof surface is untouched:
+  step-3's ggml_quants.rs cascade/stride/mapping lemmas, the 9/9
+  fishtank Kani verdicts (vec_dot/dequant harnesses in ggml/), and
+  kernel-verify's `VecDotFormat::{TQ2_0Q8K,TQ1_0Q8K}` /
+  `DequantFormat::{TQ2_0,TQ1_0}` corrected-side arms.
+- **(3) BUG OF THE ROUND — found by the new gate, not by reading: the
+  ternary-attention rope_type flip existed ONLY in
+  `from_bytes_quantized`.** The "converter did not permute Q/K → NeoX
+  pairing" accommodation (`q_proj` dtype Q2_0|TQ2_0 → rope Norm→Neox)
+  is content-derived, but `from_bytes` (the f32 route) never applied
+  it — the two arms of ONE TQ2_0 GGUF ran different RoPE and the
+  gate's class band read 0.71 (vs 0.036 after the fix; TQ1_0 files
+  don't trip the detector so their arms agreed). The detection is
+  now in both loaders, side by side. This was PRE-EXISTING and latent
+  for Bonsai Q2_0 files too (any f32-route load of a ternary-attention
+  model silently ran Norm rope).
+- **(4) THE ENGINE GATE (`gguf_loader::tq_gate_tests`, in-tree,
+  deterministic, no network):** (a) the ENCODER PIN — a line-faithful
+  port of llama.cpp `quantize_row_tq{1,2}_0_ref` (ggml-quants.c:2332/
+  :2398, pinned 279ba5e9; RNE f32→f16 via the kernels helper ==
+  GGML_FP32_TO_FP16, lround == f32::round) reproduces the committed
+  tests-ggml `tq{1,2}_0_quantized.bin` bytes BIT-EXACTLY from
+  `tq{1,2}_0_src.bin` (real ggml-encoder output is what the crafted
+  files carry); (b) the crafted-GGUF gate — a tiny llama-arch GGUF
+  (h=256 so every k is TQ-block-divisible, 2×9 TQ-typed projections +
+  TQ lm_head, f32 norms/embed) BUILT and loaded through BOTH
+  production routes: mmap-quantized (register_mmap_typed → mul_mat_q)
+  and f32-dequant, with ROUTE WIRING ASSERTIONS (get_typed dtype is a
+  real TQ type; get_i2s/get_tl2 must NOT resolve; bit-deterministic
+  across reload), a PROJECTION-LEVEL seam check (mul_mat_q on the
+  mmap-registered bytes vs exact-f32 dots on the same bytes —
+  measured class band 0.002426, gate 1e-2; immune to layer
+  amplification: a mapping bug lands ≥10× above this seam), and the
+  end-to-end logits band (MAD/class-band: TQ1_0 0.031777/0.014428,
+  TQ2_0 0.100692/0.036122 — the depth-amplified Q8K-activation class;
+  gate 5e-2, zero NaN, top-2-gap-aware greedy agreement). The
+  pre-alignment code fails this gate at the wiring asserts (id-34
+  registered i2s) and at the band (old-geometry island = different
+  weights).
+- **(5) THE REAL-MODEL LEG (fishtank, the strongest oracle): NO
+  TQ1_0/TQ2_0 files exist anywhere in the stores (checked
+  ~/.cache/tempura/models + /data/models: bitnet files are I2S/TL2
+  (id 36), Bonsai is upstream Q2_0 — which is WHY the engine stack
+  could rot incoherently without any gate noticing; llama-quantize
+  itself only gained TQ ftypes recently) — so REAL files were
+  PRODUCED with the pinned checkout's own converter:
+  `llama-quantize qwen2.5-0.5b-instruct-f16.gguf … TQ1_0|TQ2_0`
+  (bartowski F16 source pulled to /data/models, 994 MB; outputs
+  315383104 B @1.69 bpw / 320286016 B @2.06 bpw; 144/290 tensors
+  correctly fall back to f32/f16 norms+embed) and PPL-GATED on
+  fishtank via `scripts/ppl-gate.sh` (CPU arms, 8 chunks, wikitext-2,
+  tempura/cpu vs llama/cpu @1.10; run dirs ppl-gate-runs/
+  20261210-083552 + -084324): **TQ1_0 (sha 6b3af141): tempura/cpu
+  ppl 52521.197 (per-token nll 10.868) vs llama/cpu ppl 55833.910
+  (nll 10.9301), ratio 0.9407 PASS; TQ2_0 (sha bae4ad90): same
+  verdict, ratio 0.9407 PASS; 0 NaN on every arm.** Two honest
+  caveats recorded: (a) Qwen2.5-0.5B is DENSE-trained — ternarizing
+  it at 1.69/2.06 bpw destroys it by construction (ppl ~5e4), so
+  this gate proves CROSS-ENGINE DECODE AGREEMENT on real
+  llama.cpp-written TQ bytes (a mapping bug = 100x, NaN, or loader
+  failure; pre-alignment tempura could not even LOAD id-34 tensors
+  at the right byte counts), NOT usable model quality; the 0.94
+  ratio is the recorded CPU class (activation-quantization + rope/
+  attention sum-order) amplified in this near-degenerate regime.
+  (b) BONUS EVIDENCE: the two files carry DIFFERENT hashes but both
+  engines produce BIT-IDENTICAL nll on them (tempura sum 22172.
+  703105571585, llama 10.930136673466073, both arms) — direct
+  0.5B-scale proof that ggml's TQ1_0 base-3 cascade round-trip is
+  EXACT for encoder-produced trits (both encoders emit the same
+  trits at the same d; the TQ1_0 byte layers recover them
+  losslessly), matching the gate's encoder-pin finding.
+- **(6) GATES AT THE ROUND'S TIP**: kernels --lib **599/0** (2
+  ignored; 602 − 3 island tests), crossval **52/52** STRICT
+  (TEMPURA_CROSSVAL_STRICT=1), kernel-verify **45/45** (46 − island
+  arm), workspace −bench-gpu **1109/0** ((26 ignored) — baseline
+  1109: −4 deleted tests, +4-5 gate tests), the fishtank bench-gpu
+  release build is green (the ppl-gate build), Verus full local
+  suite **1419/0** (drift + quant-block-layout binding clean; the
+  suite count moved with the island deletions + the new tq1_0
+  proof), warning-neutral-or-better (kernels 43→42 under the same
+  feature unification; zero warnings in every touched file).
+- **(7) KANI** (the fishtank machinery): −5 island harnesses (4
+  quantized.rs tq2_* + 1 gpu_block_layout dequant_tq2_block_no_
+  panic), NONE added — the wiring routes through the covered
+  registry kernels, the only new arithmetic is the loader's
+  TQ1_0 byte-count formula and it is bound by the NEW Verus proof,
+  and the encoders/GGUF-writer live in cfg(test) — so no fishtank
+  Kani window was consumed; the two staged 12-10f preq harnesses
+  are untouched (:7905/:7944).
+- **(8) JUDGMENT CALLS SURFACED (owner visibility)**: (a) id-34
+  SEMANTICS CHANGED — a hypothetical pre-existing file that encoded
+  2-bit I2S data as id 34 would now decode as base-3; no such
+  producer exists (bitnet.cpp writes 36/39; llama.cpp writes real
+  base-3 34), and ids 36/38/39 are untouched per the AGENTS
+  warning; (b) the GT::I2S transport tag grows the kernels enum by
+  one non-ggml variant (discriminant 50, from_u32-refused) — chosen
+  over removing I2S from the typed map to keep BitNet resolution
+  order bit-identical; (c) the island was DELETED, not
+  geometry-fixed (one decode implementation; if tempura ever wants
+  a TQ2 SIMD kernel, it plugs into the ggml side against the
+  existing C oracle); (d) no real-world TQ GGUFs exist in the wild
+  stores — the real-model gate USES llama-quantize-produced files,
+  which is the production-faithful producer; (e) the rope_type
+  asymmetry fix changes FROM_BYTES behavior for Q2_0|TQ2_0-attention
+  files (previously silently wrong Norm-rope on the f32 route) —
+  this is a behavior change for the better, gated by the new
+  end-to-end gate + all existing suites green.
+- **(9) RECORDED FOLLOW-UPS**: (a) a TQ GPU path does not exist
+  (the deleted cutile tq2 arm was never wired; the AGENTS
+  "TQ1_0 GPU kernel (CPU-only today)" open-work line stands); (b)
+  the pre-alignment bitnet.cpp files whose I2S tensors were fed
+  through `new_typed`'s TQ1_0 bucket keep working via the I2S tag —
+  but a later audit should record which real files exercise the
+  typed-map I2S route vs mmap_i2s; (c) the ppl-gate arm records
+  (port of bench-real-model/bench-batch to the PPL_GATE arm-record
+  shape) remain the standing benchsplit follow-up, untouched.
+
 **STATUS 2026-12-10f (branch `ggml-displace` — WAVE-2, LIST ITEM 2: THE
 f32-PREQ FAMILY ADMISSION — the tempura-NATIVE preq dot kernels
 (`q4k_dot_q8_*`, `q6k_dot_block*`) admitted through the six-rounds-mature
