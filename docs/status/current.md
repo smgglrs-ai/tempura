@@ -1,3 +1,191 @@
+**STATUS 2026-12-10i (branch `ggml-displace` — THE COMBINED ROUND, three
+legs delivered: (A) the owner-APPROVED dpbusd rename EXECUTED — and the
+assembly A/B found the moved-binary consequence is far bigger than the
+FMA entry recorded: on avx_vnni-without-avx512 hosts the legacy name
+forced ONE OUT-OF-LINE CALL PER dp-busd SITE (rustc cannot inline an
+intrinsic whose stdarch features the caller does not enable), so the
+renamed kernels were carrying call+memcpy-vzeroupper overhead all
+along — vnni ran 1.67x UNDER the identical avx2 twin, now at parity,
+i2s ~4x, AND the baseline-build variant of the wrapper emits EVEX and
+SIGILLs on this very host (3/3 crashes; closed by the rename); (B) the
+AVX-512 codification — two DISTINCT registry rows (the parity-split
+single, the 4x4 = VNNI class), the fishtank measurements consumed as
+data, the pin tests landed as in-code constructions cfg-gated to
+avx512-feature builds and EXECUTED ON REAL AVX-512 SILICON (the
+battery caught TWO real transcription/assert bugs — the discipline
+pays), and the byte-dump cross-check is BYTE-IDENTICAL; (C) THE KANI
+FOURTH ATTEMPT: the f16-decode fence LANDED and `q4k_dot_q8_scalar_
+no_panic` is FINALLY VERIFIED (SUCCESSFUL, 294.7s — after three failed
+rounds), `q6k_dot_block_no_panic` still times out at the 2400s cap
+(died in the PROPOSITIONAL REDUCTION of the 1.94M-var instance, not
+the solver — the harness split is the recorded next fix class). Commits
+c16f779 + 6303009 + 9b48579 (code) + this entry (docs).)**
+
+- **(A) THE RENAME — 19 call sites across the 7 avx-vnni fns**
+  (`vec_dot_q4_k_q8_k_vnni` x2, `..._vnni_pair` x4,
+  `vec_dot_q4k_q8k_4x2_vnni` x4, `vec_dot_q6_k_q8_k_vnni` x1,
+  `vec_dot_q6_k_q8_k_vnni_pair` x2 in vec_dot_avx2.rs;
+  `vec_dot_i2_i8_s_avx_vnni` x4, `q4k_dot_q8_vnni` x2 in
+  quantized.rs; the FMA entry's "x7 call sites" had recorded the FN
+  count) → the stdarch avx_vnni-contract spelling
+  `_mm256_dpbusd_avx_epi32`, doc lines moved with them.
+  - **THE MOVING MECHANISM, measured**: the callers enable
+    "avx2,avxvnni"; the legacy name is stdarch-tagged
+    avx512vnni+avx512vl — rustc CANNOT inline an intrinsic whose
+    feature set the caller lacks, so every call site compiled to
+    `call core::core_arch::x86::avx512vnni::__mm256_dpbusd_epi32`
+    — a wrapper holding `vpdpbusd` + `vmovdqa` (sret return THROUGH
+    MEMORY) + `vzeroupper` + `ret`. The BEFORE tree's rlib shows the
+    kernels as call chains; the AFTER tree shows `{vex} vpdpbusd`
+    INLINE (112 inlines in the probe binary, zero wrapper symbols).
+  - **THE BASELINE-BUILD SIGILL CLASS (closed, with the victim)**:
+    at `target-cpu=baseline` the legacy wrapper emits `62 f2 7d 28 50
+    d1` — EVEX — and this avx_vnni-without-avx512 host FAULTS: 3/3
+    SIGILL crashes at `__mm256_dpbusd_epi32` (gdb-located). The FMA
+    entry's "no known runtime victim" held ONLY because production
+    builds use target-cpu=native, where LLVM legalizes the wrapper to
+    VEX (`c4 e2 75 50 c2`). A portable/release-for-distribution build
+    of the pre-rename tree was a live SIGILL bomb on every
+    avx_vnni-only silicon; after the rename the instruction is inline
+    VEX `c4 e2` at BOTH configs (verified by disassembly + clean run).
+  - **NEUTRALITY, proven twice**: (1) value fingerprints (q4k vnni
+    single, preq q4k vnni, q6k vnni, i2s vnni on fixed seeds) are
+    BIT-IDENTICAL before/after at native AND baseline builds; (2) the
+    FISHTANK BYTE-DUMP CROSS-CHECK: the probe re-run on the post-
+    rename tree reproduces all 6 canonical INPUT-BYTES sections AND
+    every arm value of /tmp/q4k512-pins-bytes.txt BYTE-IDENTICALLY —
+    the vnni/avx512/dispatch/4x4 columns included. Assembly A/B
+    (native rlibs): the UNTOUCHED control symbol
+    `ggml_gemm_q4_k_8x8_q8_k_avxvnni` (already `_avx`-named) is
+    byte-identical (824 instructions) between builds; only the 7
+    renamed fns + their inline cascades (Q4kMnBlockJob trampoline,
+    q4k_prefill_gemm_range, CpuMatMulQ4KOpt i2s arms, ...) changed,
+    structurally (call sites -> inline instructions).
+  - **PERF, control-calibrated (taskset-pinned, same session, load
+    7-8 — the control drifted +22-25% ACROSS windows, so the RATIO
+    statements are the honest form)**: vnni_q4k_single ran 1.67x
+    UNDER the unchanged avx2 twin BEFORE (1331 ns vs control 798) ->
+    PARITY after (977 ns = control 977); `vec_dot_i2_i8_s_avx_vnni`
+    1590 -> 337 ns (~4x — its loop held FOUR calls per iteration);
+    4x2 per-dot 397 -> 226 ns; q6k pair ~parity (1-2 sites/block);
+    preq 1-blk 34 -> 24 ns. CONSEQUENCE FOR THE RECORD: every local
+    vnni perf number recorded before 2026-12-10i is PESSIMISTIC by
+    the wrapper-call structure — the step-5-style local baselines
+    that cite the vnni arms as the fast path were measuring a
+    call-per-block pilgrimage.
+- **(B) THE AVX-512 CODIFICATION.** Two DISTINCT rows
+  (`VerifiedEquivalent<ScalarVecDotRegistry>`, cfg'd to the compile-
+  time avx512f/bw/vnni/dq feature set — the dispatch cfg sets; the
+  table prints 24 rows on fishtank, 22 locally):
+  - **`Avx512VecDotQ4_KQ8_K`** — the single's DISTINCT fold shape
+    (per-block sumi fmadd'd into TWO PARITY-SPLIT accumulators over
+    the 2-way-unrolled loop, odd tail into acc0, hsum epilogue; the
+    MINS epilogue is the vnni class). BOTH-DIRECTION pins codified:
+    CE-1/CE-2 (scalar 1.0 / twin+translation+vnni 0.0 / avx512
+    1.0 — same VALUE as scalar by a DIFFERENT mechanism) and CE-3
+    INVERTED (scalar 1.0 / twin+translation+vnni 1.0 / avx512+dispatch
+    0.0 — the parity absorption kills the epsilon). Band 1e-4 per the
+    step-5..8 discipline with the honest numbers in the row doc:
+    canonical kernel-verify pair <= 3.07e-7 at EVERY k in
+    {256,1024,4096,16384}; the 512-random-trial low-denominator sweep
+    hit 4.83e-4 at k=16384 (the unbounded-cancellation registry
+    caveat — the CE pins are the class proof, the band is a
+    regression band on representative data).
+  - **`Avx512VecDotQ4kQ8k4x4`** — the VNNI class: BIT-IDENTICAL per
+    output to the vnni single (0/2048 measured flips at
+    k={256,4096}; all 16 padded-row outputs == per-pair vnni bits
+    asserted on every CE-1..6 input). DISTINCT row: the single's
+    parity fold claims nothing about the micro-tile and vice versa.
+  - **THE PIN TESTS** (`avx512_q4_k_parity_class_pins` +
+    `avx512_q4_k_mins_interplay_pins`) are in-code constructions via
+    the in-tree `q4k_ce_block`/`q4k_ce_act` helpers — cfg-gated to
+    avx512-feature builds ONLY (the 689a8c1 lesson; a loud-skip
+    companion prints on x86_64 hosts without the features; nothing
+    on aarch64). **EXECUTED ON FISHTANK (Zen 5, target-cpu=native):
+    dead code locally, LIVE there — and the first execution caught
+    TWO real bugs: (1) the CE-5 b1 transcription (scales[4]=2/mn0=2
+    dropped from the hand-written tuple; scalar arm 1275068417 vs the
+    pinned -4.0 bits — fix 6303009), (2) the in-tree CE-1 test's
+    `dispatch == vnni` assert was avx512-host-INVALID (under the
+    avx512 cfg the single dispatch routes the AVX512 kernel where the
+    parity class applies: avx512 1.0 == scalar, NOT vnni 0.0 —
+    latent since the test was written, never executed on avx512
+    silicon until now; fix 9b48579, cfg-split: the avx512 branch
+    pins dispatch == avx512 single == 1.0, every other vnni-capable
+    build keeps dispatch == vnni).** The two finds are the
+    executed-not-dead-code discipline paying for itself.
+  - **MIXED-DISPATCH REACHABILITY (the doc note)**: on an avx512
+    host the single-row dispatch + dispatch_4x4 route the 512-bit
+    EVEX kernels (COMPILE-TIME cfg arms) while dispatch_pair +
+    dispatch_4x2 keep the VEX-vnni bodies (runtime avxvnni probe, NO
+    avx512 arms exist for those shapes) — one process, two encodings
+    per shape class. The single dispatch's runtime avxvnni probe is
+    DEAD CODE under the avx512 cfg (mutually exclusive arms), and the
+    single dispatch has NO runtime avx512 arm at all (a non-native
+    binary on avx512 silicon runs vnni, not avx512 — recorded as the
+    dispatch's reachability hole, no action).
+  - **PERF VERDICT, recorded as DATA** (the measurements report):
+    avx512 buys NOTHING on the latency-bound decode shapes and 4x4
+    runs 1.13x SLOWER per dot than 4x2 vnni — the lanes' keep/retire
+    question goes on the wave-2 list WITH EVIDENCE (the closure
+    today means retiring is now a cfg-flip + row-removal, not a
+    measurement project). No action this round.
+- **(C) THE KANI FOURTH ATTEMPT — one Verdict each, honestly.**
+  Window OPEN at 09:45 (load 1.04 — the foreign eval fleet rotated
+  out; a foreign engine harness ran benignly beside it under
+  MemoryMax=32G). Worktree kani-displace-w1 synced to c16f779, the
+  recorded recipe (ulimit -v 33400000, timeout 2400, one at a time,
+  load re-checked between):
+  - **`q4k_dot_q8_scalar_no_panic`: VERIFICATION SUCCESSFUL, 294.74s**
+    — the FIRST green verdict after three failed rounds (the NaN
+    property class, the epilogue fence, and now the f16-decode fence:
+    `kani::assume(q4k_block_d(&block).is_finite())` +
+    q4k_block_dmin, computed IN-HARNESS from the same symbolic block
+    bytes — every other byte stays fully symbolic). The 12-10f "NaN
+    unreachable" claim is REFUTED-and-corrected in the harness doc:
+    bits 0x7C00/0xFC00 decode +/-inf and 0x7E00+ NaN from fully
+    symbolic bytes (sc==0 x d=inf -> NaN, inf-inf -> NaN); the
+    corrected claim is the production-bounded-inputs one.
+  - **`q6k_dot_block_no_panic`: TIMED OUT at the 2400s cap** — died
+    inside the PROPOSITIONAL REDUCTION of the big instance
+    (1,939,021 vars / 4,594,559 clauses; the preceding SAT solves
+    were 0.15s-class, so the barrier is the REDUCTION/symexec, NOT
+    the solver — a different wall than the 12-10f SAT explosion).
+    Per the round contract: recorded honestly; the NEXT fix class
+    is the harness split (e.g. per-half harnesses for the two
+    128-element halves, or a further every-8th symbolic reduction)
+    — NOT attempted this round (one attempt per window).
+- **(4) GATES.** LOCAL (laptop, avx2+fma+avx_vnni, no avx512):
+  kernels --lib **600/0 (2 ignored** = 599 baseline + 1 loud-skip);
+  crossval **52/52 STRICT**; kernel-verify **45/45** (registry prints
+  22 rows — the avx512 rows compile out); workspace --exclude
+  bench-gpu **1110/0 (26 ignored** = 1109 + 1); x86-64-v4 forced-
+  feature `cargo check --tests` clean (the cfg-gated rows + pins
+  typecheck on feature sets the laptop cannot run). FISHTANK (Zen 5,
+  avx512+avx512vnni build): kernels --lib **601/0 (2 ignored** = 599
+  + 2 pins, no loud-skip); the avx512-filter suite 7/7 (2 new pins +
+  5 pre-existing); crossval **52/52 STRICT** against the committed
+  vectors — the run_crossval REGENERATION guard refuses because the
+  fishtank llama.cpp checkout is at 786da859 vs the pinned 279ba5e9
+  (the documented 11-28 re-measure; recorded follow-up: regenerate
+  vectors or record the dual-checkout state); kernel-verify 45/45
+  with the **24-row** registry; the probe BYTE-DUMP cross-check
+  BYTE-IDENTICAL. Scratch artifacts: /tmp/opencode/ab-rename (the
+  rlib dumps + perf logs), /tmp/opencode/ab-perf (the session probe
+  crate), fishtank logs /tmp/opencode/kani4-*.log +
+  ce-new-tree.txt — nothing committed. Fishtank left clean (no
+  cargo/kani residue; load re-checked at every leg; the q6k kill
+  propagated at the cap).
+- **(5) RECORDED FOLLOW-UPS**: (a) the q6k harness split (the
+  reduction wall, above); (b) the avx512 lanes keep/retire — wave-2
+  list item with the perf evidence attached; (c) the vnni perf
+  baselines in the older entry tables are call-structure-pessimistic
+  (re-baseline lazily, wherever a decision cites them); (d) the
+  single dispatch's missing runtime-avx512 arm (non-native binaries
+  on avx512 silicon run the vnni arm) — cosmetic while
+  target-cpu=native is the only production build; (e) the moved
+  llama.cpp checkout vs the LLAMA_SHA pin on fishtank.
+
 **STATUS 2026-12-10h (branch `ggml-displace` — THE FMA WART CLOSED:
 the under-grant audit generalized, 11 enable sets corrected, the pin
 battery bit-identical, the dpbusd-name class dispositioned to the
