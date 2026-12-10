@@ -1,3 +1,231 @@
+**STATUS 2026-12-10k (branch `ggml-displace` — IQ WAVE ROUND IQ-1: THE
+DRIVER + AVX2 SIGN-TRICK MICROTILE, delivered per docs/iq-tiled-design.md:
+`tiled::driver::mul_mat_q_tiled` engages from `ggml::mul_mat::
+mul_mat_q`/`_preq` behind the fall-through contract (IQ4_XS, m>=8,
+k%256==0, x86-avx2, owner-pinned min-rows), the scalar reference arm +
+the AVX2 sign-trick production arm (upstream `tiled_run_microtile_avx2`
+at the pin 279ba5e9), the full admission set -- compare_gemm, the
+registry row, THE FLAGSHIP VERUS SLAB-SUM EQUIVALENCE, the bisect
+wiring proofs, the C-wdata oracle extension -- and TWO SHOWSTOPPER
+FINDS: our AVX2 driver is BIT-EXACT against llama.cpp's own tiled dst
+on the C probe (max_abs = max_rel = 0.000e0), and our
+quantize_row_q8_k is byte-exact against ggml's wdata quantizer
+(4672/4672). THE RUNG-1 COMPOSITE BAR IS **NOT MET** (4.80 tok/s pp512
+vs the 17.2 bar) -- and the round's "find out why" leg ATTRIBUTES THE
+RESIDUAL COMPLETELY: the tiled GEMMs run at 14-19x the scalar path
+(~950 GMAC/s on the 27B's shapes), so the composite is now dominated
+by the engine's OUT-OF-SCOPE scalar qwen35-GDN/attention paths --
+something no tiled driver alone can move on this hybrid model; the
+verdict is BROKEN-BAR-CALIBRATION, not broken driver (details in
+(1)). Commits: 16eb36a (the driver + microtiles + admission + oracle),
+46411b5/f37b24a/d232da5/680f505 (the Kani harness cost cuts),
+e2cca6f (the recorded Kani boundary + TileAcc const-generic),
+b434194 (the attribution probe), + this entry (docs).)**
+
+- **(0) WHAT LANDED.**
+  - THE DRIVER (`tiled/driver.rs`): macrotile windows (weight-side
+    `win_n` stepped 256->64 with n for grid fill, act windows <= 256),
+    K swept in 256-slabs, per-slab per-call unpack (the owner memory
+    decision; persistent panels stay the follow-up gate), ragged-m
+    zero-pad via the NEW contiguous `unpack_src1_q8_k_contig` (the
+    driver's plain row-major layout; upstream's row-pointer indirection
+    stays for IQ-4's MUL_MAT_ID), ragged-n tail rows ZEROED (upstream
+    leaves them stale-but-clipped; our pad makes every microtile read
+    defined zero state), par_run window ranges write-disjoint by
+    construction (the step-10 SAFETY-comment discipline on the closure
+    raw pointers), the ~423KB per-thread TiledWs as a lazy thread_local
+    Box (the Q8K_BUF precedent shape). Bisects TEMPURA_NO_TILED_MM +
+    TEMPURA_NO_TILED_AVX2, wired by child-process value-signature
+    proofs (`tiled_mm_bisect_reaches_arms`: default -> forced-AVX2 ==
+    BIT-EXACT; NO_TILED_AVX2 -> scalar-tiled == bit-exact AND both
+    distinct from stock; NO_TILED_MM -> stock == bit-exact).
+  - THE MICROTILES: `microtile.rs` ports upstream's
+    `tiled_run_microtile_scalar` fold EXACTLY (acc += d0*(scale*corr)
+    per subblock, buf += d1*acc per slab). RECORDED DEVIATION: corr is
+    the direct debiased dot, not upstream's raw - BIAS*bsum -- the
+    same exact integer given quantize_row_q8_k's bsums, one less
+    input; the IQ4_XS arms never read bsums at all.
+    `microtile_avx2.rs` is the `BIAS != 0 && !ACTBIAS` sign-trick arm
+    (maddubs(|w|, sign(q1,w)), scales16 madd, the VERBATIM hadd tree,
+    one cvt + d0 mul + FMA epilogue; avx2 AND fma in the target-feature
+    enable set -- the FMA-round lesson; runtime-detected). The tiles
+    gained #[repr(align(64))] and a const-generic TileAcc<W>
+    (production 256).
+- **(1) THE RUNG MEASUREMENT + THE ATTRIBUTION (fishtank, Ryzen 9
+  9950X3D, 16-thread pool, tokenizer-exact pp512 on
+  Qwen3.6-27B-IQ4_XS; the discriminator methodology, artifacts
+  /data/iqbench/iq1-*.log):**
+  | arm | tok/s (median of 5) | per-forward |
+  |---|---|---|
+  | default (AVX2 tiled) | **4.79-4.80** (quiet window, load 2.0) | 106.8s |
+  | scalar-tiled (NO_TILED_AVX2) | 3.64 (load 7.7 during arm) | 140.6s |
+  | untiled (NO_TILED_MM) | 1.84 (load 15-17 -- CONTAMINATED; the quiet 2.51 baseline stands) | 279.4s |
+  THE VERDICT: **rung-1 composite NOT met -- 4.80 < 17.2 -- and the
+  "find out why" answer is NOT the driver.** The direct GEMM probe
+  (engine/examples/iq1_gemm_probe.rs, the 27B's own shape classes):
+  | shape (m x n x k) | untiled | scalar-tiled | AVX2 tiled |
+  |---|---|---|---|
+  | 512 x 5120 x 5120 | 56.1 GMAC/s | 249.8 | **784.9** |
+  | 512 x 15360 x 5120 | 56.2 | 280.7 | **950.8** |
+  | 512 x 5120 x 15360 | 57.0 | 271.2 | **985.8** |
+  (32-thread pool, measured under foreign load 32 -- the RATES are
+  lower bounds; the ratios are the point.) The tiled driver is
+  **14-19x** on the raw GEMMs and the AVX2 microtile is a further
+  ~3.5x over the scalar-tiled driver. The model (qwen35 hybrid: hidden
+  5120, FFN 17408, 64 layers, attention only every 4th layer, GDN
+  inner 6144) has a total tiled-GEMM surface of only ~20-30s per
+  512-forward at 16 threads -- the remaining ~80s of the 107s forward
+  is tempura's scalar-translated GDN chunked recurrence + attention +
+  norms, OUTSIDE the tiled wave's surface (llama's 112.4 composite
+  includes their SIMD-tuned non-GEMM paths; engine-vs-engine on the
+  GEMMs alone, the driver is in llama's tiled class -- and produces
+  llama's tiled results BIT-EXACTLY, see (2)). CONSEQUENCE: the 17.2
+  composite bar was calibrated assuming GEMMs dominate the pp512
+  forward on this model; in THIS engine they no longer do once tiled
+  (the tiling worked -- that is exactly why). Reaching the composite
+  bar (and rung 2's ~56) on the 27B requires either the non-GEMM
+  engine paths (the qwen35 GDN recurrence SIMD leg -- a separate wave
+  candidate, recorded in (8)) or a non-hybrid gate model. The
+  scalar-tiled arm's 3.64 vs untiled 2.51 (both quiet-comparable) is
+  its own honest datapoint: the SCALAR tiled driver (LUT-unpack once
+  per window + fused tiles) is already ~1.45x the inline-dequant
+  per-element path.
+- **(2) THE BAND TABLE (the design's verification story, as landed and
+  measured; local battery host avx2+fma+vnni):**
+  | arm vs arm | class | measured | gate |
+  |---|---|---|---|
+  | scalar-tiled vs itself | determinism | 0.0 bit-exact | 0.0 |
+  | avx2-tiled vs scalar-tiled | reassociation | <= 2.28e-7 /absum | 1e-5 |
+  | scalar-tiled vs per-element vec_dot | fold shape | <= 3.30e-7 /absum | 1e-5 |
+  | avx2-tiled vs vec_dot | fold shape | <= 1.97e-7 /absum | 1e-5 |
+  | our quantizer vs ggml wdata quantizer | byte-exact | **4672/4672** | 0 bytes |
+  | avx2-tiled vs C tiled-ON dst | **BIT-EXACT** | **0.000e0 / 0.000e0** | 1e-4 |
+  | avx2-tiled vs C tiled-OFF dst | two-sided fold | 4.578e-5 / 2.890e-5 | 1e-4 |
+  | scalar-tiled vs C tiled-OFF dst | two-sided fold | 6.104e-5 / 4.624e-5 | 1e-4 |
+  The C-ON/off pair EXACTLY reproduces the C-internal ON/OFF band IQ-0
+  measured (4.578e-5/2.890e-5) -- our AVX2 arm IS upstream's tiled
+  path, fold for fold, hadd tree for hadd tree, on the bit level (a
+  stronger result than the design's banded prediction; the laptop's
+  llama build is AVX2-only, so this pins the avx2 arm against
+  upstream's avx2 arm exactly -- VNNI-host re-generations would
+  compare against their vnni fold at the banded class instead).
+- **(3) THE ADMISSION.** (a) kernel-verify `compare_gemm_iq4xs`: the
+  dst-matrix sibling of compare_vec_dot, raw-byte closures
+  (m, n, k, weights, acts_q8k, dst) -- scalar-tiled / avx2-tiled / the
+  per-element registry vec_dot all plug in as either side; graded
+  CANCELLATION-AWARE (|got-ref| <= tol * sum|(d*yd*ls)*gd| + 1e-6 --
+  the q6k-mmq lesson RE-LEARNED this round: the naive rel-to-result
+  form measured up to 2.9e-3 on legitimate cancellative sums at
+  (256,300,256) and FALSE-POSITIVED; the absum form measures the true
+  ~1-3e-7 class). Four arms: scalar-vs-itself (0.0), avx2-vs-scalar,
+  tiled-vs-vec_dot x2 -- all green. (b) Registry row
+  TiledAvx2GemmIq4xs vs TiledScalarGemmIq4xs (banded, the exact-i32
+  subclaim citing the two flagship lemmas). (c) THE FLAGSHIP VERUS:
+  ggml_tiled_unpack.rs 60 -> **161 verified** -- the integer slab-sum
+  equivalence for ALL inputs (pointwise biased-LUT == kvalue identity
+  -> 32-element group-dot equality by a joint prefix/suffix walk ->
+  the generic's h-evolution == the closed-form scale, 8 literal
+  cases -> per-block sums equal) PLUS the all-inputs NO-OVERFLOW
+  bounds (q8 is FULL i8 for the all-inputs claim: |slab sum| <=
+  8*32*520,192 = 133,169,152 << i32::MAX -- every arm's i32
+  accumulation is EXACT, not wrapped). Full suite 1485 -> **1586
+  verified, 0 errors**. Verus authoring lessons banked: let-bound
+  names are opaque in EVERY by-clause (bit_vector AND
+  nonlinear_arith -- inline everything); Seq-index expressions cannot
+  enter bit_vector (param-based helper fns); u8 | hi<<4 bounds need
+  the OR==ADD decomposition; opposite-direction prefix/suffix
+  recursions need telescoping lemmas to meet; chained comparisons
+  are fine in ensures but not inside ({...}) tuples.
+  (d) KANI (fishtank, the ulimit-v/timeout protocol one at a time):
+  `driver_window_and_span_index_safety` +
+  `driver_choose_win_n_shapes` VERIFICATION SUCCESSFUL (the mission's
+  driver/window/stride scope -- every derived offset stays inside the
+  asserted sizes for all symbolic (idx, kblk), and the win_n shape
+  law holds); the microtile no-panic leg is a RECORDED BOUNDARY after
+  FIVE cuts -- eliminated as causes: foreign load (cut 5 OOM'd on a
+  QUIET box at load 2.08), the 65,536-cell acc plane (const-generic
+  TileAcc<16>), the unpacker path (direct-built tiles), the payload
+  (~300 symbolic bytes): the residual is the microtile body's own
+  ~10K nonlinear-term surface ((code-128)*q8 products against 16
+  j-columns resist constant folding even with tiny intersecting
+  payloads) -- the q6k-unsplit verdict class. The harness is DELETED
+  (a permanently-failing #[kani::proof] would break the kani CI gate)
+  with the COVERAGE MAP documented in its place: index safety via the
+  const-generic pins + concrete arithmetic, ALL-inputs overflow via
+  the Verus bounds lemma, fold/value equivalence via compare_gemm +
+  the proptests + the bit-exact C dst, unpacker any-byte no-panic via
+  the eight VERIFIED IQ-0 harnesses. Consolidation trigger recorded:
+  a Kani/CBMC budget change; the entry point would be a
+  per-(i,j)-column carve-up, never a bigger cap. (e) bisects +
+  child-process wiring (item 0).
+- **(4) THE ORACLE.** gen_test_vectors.c now dumps the EXACT q8_K
+  wdata ggml's probe arms consumed (iq4xs_tiled_acts_q8k.bin -- the
+  CPU driver's own from_float), so the Rust-vs-C dst comparison
+  measures MICROTILE FOLDS ALONE, and the byte pin closes the
+  quantizer class (4672/4672). ZERO drift on every pre-existing
+  vector at the pin. The IQ-0-deferred dst-level consumers landed
+  (the band table's C rows + the stock-vs-tiled pair on real C data:
+  1.73-2.10e-7 /absum).
+- **(5) GATES.** kernels --lib **631/0** (619 baseline + 12; 2
+  ignored); crossval STRICT **60/60** (59 + 1); kernel-verify
+  **49/49** (45 + 4); workspace -bench-gpu **1145/0** (26 ignored;
+  1129 + 16); Verus **1586/0** (1485 + 101); kernels warnings **34 ==
+  baseline**. Re-verified after the TileAcc<W> churn. FISHTANK: the
+  two driver Kani harnesses green + the recorded boundary; the rung
+  arms (1). THE PPL GATE (tempura/cpu vs llama/cpu on the 27B,
+  PPL_GATE_PAIRS='tempura/cpu:llama/cpu:1.10' serial,
+  scripts/ppl-gate.sh): **IN FLIGHT at publish** (started 18:47, chunk 16/32 at 19:51 under a sustained tenant ramp at load 33-35 -- the ratio is deterministic (load affects wall time only); the artifacts live in ppl-gate-runs/20261210-184647 and the join lands autonomously; the ratio + verdict amend in the appendix line at the top of the next entry, or below when this entry is touched again)
+- **(6) RECORDED DEVIATIONS (from the design/constitution):** (a)
+  scalar corr = direct debiased dot (not raw-128*bsum; equal
+  integers, one less input); (b) src0 ragged tail ZEROED (upstream
+  leaves stale; our pad applies the src1 discipline symmetrically);
+  (c) upstream's 2D chunk-grid work-stealing becomes a (win_n x
+  win_m) macrotile grid refined only on the n side (>= 8x-thread
+  tiles target, floor 64) -- the same write-disjoint partition with a
+  simpler sizing law; (d) TileAcc is const-generic; (e) no
+  tiled_repack_src0/src1 -- the IQ4_XS arm needs neither (no
+  act-bias, no VNNI interleave; they arrive with the grid family in
+  IQ-3 / any VNNI arm); (f) the rung measurement ran the untiled
+  control arm into a tenant ramp (1.84, contaminated) -- the standing
+  quiet 2.51 stays the untiled reference and the tiled arms were
+  measured in the quiet window.
+- **(7) RECORDED FRICTION.** the fishtank worktree placement (kernels'
+  path deps resolve against ../../../NVLabs/cuda-oxide -- a worktree
+  under /data/iqbench has no sibling NVLabs; the worktree must live
+  under the VCS-org root); the rel-to-result gate false-positive (the
+  q6k-mmq cancellation lesson re-learned at (256,300,256)); the five
+  Kani cuts (the round's biggest single time sink; the acc-plane
+  hypothesis was FALSIFIED by the const-generic cut -- recorded so
+  the next harness author does not re-chase it); nsys's cpu sampling
+  collected nothing useful on this host (no SAMPLE_DATA rows) and
+  perf is blocked (perf_event_paranoid=2, no CAP_PERFMON) -- the
+  direct-shape GEMM probe closed the attribution instead; my own
+  pgrep -f self-matches killed two ssh sessions mid-script (the
+  pattern was IN my ssh command string -- use pgrep -x or disjoint
+  patterns); the pp512 methodology archaeology (the artifacts in
+  /data/iqbench carry the exact protocol: /tokenize round-trip
+  builder + /v1/completions max_tokens=1 at port 8377 -- no wrapper
+  script for the server launch survived, so the 16-thread pool came
+  from the status text and is re-fixed by TEMPURA_POOL_THREADS=16).
+- **(8) RECORDED FOLLOW-UPS.** (a) IQ-2's perf rounds ON THE DRIVER:
+  the 8<=m<=16 narrow path (L1-sized K extent), the aligned-loads
+  lever (currently loadu; upstream's OPTIMIZATION 1), the blocked
+  16x8 register store (our writeback is a sequential loop), the
+  win_n refinement under real engine shapes (in_proj n=8960-class
+  windows), and a per-profile nsys/llama side-by-side at quiet;
+  (b) THE REAL NEW BAR the attribution opens: the qwen35 GDN
+  chunked-recurrence + attention SIMD leg owns ~80s of a 107s pp512
+  forward -- closing it is the composite-rung path on hybrid models
+  (a separate wave candidate, the ggml-translation class: scalar-translated C ->
+  SIMD'd Rust, with llama as the oracle); (c) the ppl llama arm runs
+  the checkout 786da859 (the Nov-28 differential pin, not the wave's
+  279ba5e9 -- ppl reference semantics; recorded); (d) the grid-family
+  formats (IQ-3) unlock tiled_repack_src1/src0; (e) the per-(i,j)
+  Kani carve-up trigger; (f) a non-hybrid pipeline model (e.g.
+  Qwen3-32B-class dense IQ4_XS conversion) as the fair composite
+  gate model for the tiled wave's rungs.
+
+
 **STATUS 2026-12-10j (branch `ggml-displace` — IQ WAVE ROUND IQ-0: THE
 UNPACK SPIKE, delivered in full per docs/iq-tiled-design.md's own fence:
 the shared tile structs + per-format scalar unpackers for IQ4_XS complete

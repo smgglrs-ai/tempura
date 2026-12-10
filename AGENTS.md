@@ -232,11 +232,19 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     ggml-displace audit (zero references at any commit); `iqp_llama.rs`
     (IQ panel) + `quants_llama_avx.rs` (IQ/MXFP4/NVFP4 SIMD) are kept as
     future-wave reference.
-    `tiled/` (2026-12-10, wave IQ-0): the IQ tiled/panel wave's unpack
-    layer — the shared const-generic tile structs + per-format scalar
-    unpackers (IQ4_XS + the grid family), studied at llama.cpp's
-    ggml-cpu/tiled; the design of record is docs/iq-tiled-design.md (no
-    microtile/driver/production wiring in IQ-0; rounds IQ-1.. add them).
+     `tiled/` (2026-12-10, waves IQ-0+IQ-1): the IQ tiled/panel wave —
+     the shared const-generic tile structs + per-format scalar unpackers
+     (IQ4_XS + the grid family, IQ-0), and since IQ-1 the DRIVER +
+     MICROTILES: `driver::mul_mat_q_tiled` engages from
+     `ggml::mul_mat::mul_mat_q`/`_preq` behind the fall-through contract
+     (IQ4_XS, m>=8, k%256==0, x86-avx2; bisects TEMPURA_NO_TILED_MM /
+     TEMPURA_NO_TILED_AVX2), macrotile windows in par_run, per-thread
+     thread_local TiledWs; the scalar reference microtile
+     (`microtile.rs`, upstream's exact fold) + the AVX2 sign-trick
+     production arm (`microtile_avx2.rs`, bit-exact vs llama.cpp's own
+     tiled dst on the C probe); the flagship Verus slab-sum equivalence
+     + `kernel-verify`'s compare_gemm carry the verification story
+     (docs/iq-tiled-design.md is the constitution).
   - `tl2.rs` (~3.2k lines): bitnet.cpp TL2 LUT-GEMM translation (ternary
     triplets, AVX2 shuffle lookup, i16 accumulation); I2S packing in
     `quantized.rs` (~10.3k lines, 95 public fns).
