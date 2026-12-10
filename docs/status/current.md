@@ -1,3 +1,83 @@
+**STATUS 2026-12-10c (branch `qsa0fix`: THE benchmig ROUND'S qwen4
+n_visible=0 BLOCKER FIXED — bench-real-model's position-0 probe and the
+1-TOKEN-PROMPT SERVING SHAPE both work; the qwen4-35B bench baseline
+SEEDED + independently validated. The panic was real and user-facing:
+`q4_qsa_select_dev: topk failed: InvalidConfig("qsa_topk: n_visible must
+be in 1..=8192; got 0")` — a user sending a single-token prompt to the
+qwen4 server hit it exactly.)**
+
+- **(0) ROOT CAUSE.** `(p0+1)/kpool == 0` on the session's first
+  kpool-1 tokens: no pooled indexer group is complete yet. The m=1
+  device-resident forward (`forward_qwen4_res`) reaches the QSA
+  selection with that 0 through BOTH its arms: the device topk kernel
+  (`qsa_topk_sm120`) and `CutileQsa::pool_scores` both REFUSE
+  n_visible == 0 by contract (correct — an empty grid is not a
+  selection), and the callers passed it anyway. The prefill arm
+  already had the correct host-built tail-cells arm (c3ebc80); the
+  decode arm had only a `debug_assert!(n_visible >= 1)` — compiled out
+  in release, and no bench/test prompt is short enough to reach p0 <
+  kpool-1 on the m=1 path (the recorded probe is the first).
+- **(1) THE FIX (the CPU oracle's exact n_visible==0 semantics
+  mirrored at both callers — `qsa_select_cells` with n_top = 0: the
+  selection is the incomplete TAIL only, ascending, -1-padded to the
+  fixed cells capacity).** (a) `q4_qsa_select_dev`
+  (cutile_gpu_forward.rs): before the scores/topk launches, build the
+  tail cells host-side and H2D them; the pooled maintenance (idx_raw
+  append + the throwaway pooled build/scatter on non-completing steps)
+  stays — it is step-stable and state-correct. Eager-only by
+  construction and now ASSERTED: position-0 steps never graph-capture
+  (the graph path refuses position 0), and capture requires 3 warm-up
+  steps past the prefill, so every captured/replayed step has
+  n_visible >= 1 — the arm CANNOT bake into a graph. (b)
+  `q4_qsa_break_work` (the host arm, sel_dev disarmed): the same
+  branch around pool_scores. Bit-identity on the affected shapes is
+  against the CPU reference directly (the oracle IS the spec).
+- **(2) REPRODUCTION + EVIDENCE (fishtank, tmux qsa0fix).** The new
+  regression test `test_qwen4_gpu_fresh_pool_first_token`
+  (engine/model.rs, cutile) forwards single tokens from position 0 at
+  kpool=2 AND kpool=4 (the real 35B shape: positions 0,1,2) vs the CPU
+  reference per step. Pre-fix tree (the fix file reverted, test kept):
+  PANICS at the recorded message EXACTLY. Post-fix: PASS both arms —
+  the default device arm AND the host arm (TEMPURA_NO_Q4_SEL_DEV=1).
+  SERVING SMOKE (35B, /data/qwen4/model.gguf, --device cuda):
+  /v1/completions with prompt "Hello" reports `"prompt_tokens": 1` and
+  generates a coherent completion — `", I'm trying to use the \"Add to
+  cart\""` — 0 panics in the serve log; a 2-token control runs too.
+  THE BLOCKED GATE IS GREEN: bench-real-model's position-0 probe
+  completes (probe fp 649508981907337/argmax 198, prefill fp
+  473365597977677, det OK, 0/0 NaN, decode 92 tok/s — the recorded
+  ~90-94 class).
+- **(3) NON-REGRESSION GATES.** The qwen4 battery 25/25 (engine,
+  cutile+oxide-gemv, release, serial — the standing 24 + the new
+  test). The 32-chunk tempura/cuda ppl arm on the 35B (wikitext-2
+  test, same model sha 735bd421, single process — the swapfix round's
+  4x8 workaround no longer needed): **ppl 6.1862, total nll
+  14870.14/8160, 0 NaN, bisect-env clean, 154 s** = 1.0256x the
+  standing llama/cpu 6.0318 — PASS at the 1.10 gate. Honest class
+  note: marginally above the last-recorded 1.0236x (swapfix, nll
+  14854.25) and inside the rounds' own drift band (1.0145 -> 1.0236
+  across rounds on the same ppl machinery); this diff CANNOT reach the
+  ppl path (ppl evaluates m>1 prefill chunks; the fix is m=1-only),
+  so the +15.9 nll (0.107%) is the documented near-tie token-flip
+  class, not a numerics regression from this change.
+- **(4) THE qwen4-35B BENCH BASELINE SEEDED (the benchmig round's
+  blocked item — patterned exactly on the round's other families).**
+  `tools/bench-gpu/baselines/Qwen4-35B-A3B-UD-Q4_K_M.real-model.json`
+  (git_sha=null per the standing convention, model_sha256 pinned,
+  probe+prefill fingerprints + det + nan pinned; tok/s informational):
+  seeded from the validated run-1 record and validated by an
+  INDEPENDENT second bench-gate run — verdict PASS, 12 pass / 0 fail,
+  probe_fp AND prefill_fp EXACT bit-identical across the two runs
+  (cross-restart determinism), prefill_tok_s 230 -> 216 (x0.941, in
+  band, box load), decode 92 -> 91. No prior qwen4 bench fingerprint
+  existed (the benchmig round recorded none — the probe panicked);
+  the per-family ppl literature cross-check is (3).
+- **(5) ARTIFACTS (fishtank)**: /tmp/opencode/qsa0fix-*.log
+  (repro-base/test-fixed/test-hostarm/battery/benchlook/ppl/serve/
+  smoke/seed/joinrun); checkout ~/Code/github.com/.../tempura-qsa0fix;
+  bench-gate-runs/{20261210-051149,20261210-053738} +
+  ppl-gate-runs/qsa0fix/tempura-cuda.json there.
+
 **STATUS 2026-12-10b (branch `swapfix`: THE kv-swap SWAP-IN STARVATION
 FIXED — the benchmig round's standing-engine-regression finding, closed.
 Root cause: the livelock round's aggregate oversubscription guard
