@@ -35,6 +35,10 @@
 #
 # Env:
 #   BENCH_GATE_BASELINES     custom baseline dir (default tools/bench-gpu/baselines)
+#   BENCH_GATE_STEM          override the baseline-file stem (default:
+#                            basename of the model, minus .gguf -- pass an
+#                            explicit name for models whose filename is
+#                            generic, e.g. /data/qwen4/model.gguf)
 #   BENCH_GATE_WARN_RATIO    tok/s informational band (default 1.40)
 #   BENCH_GATE_SKIP_BATCH=1  run only bench-real-model
 #   BENCH_GATE_SKIP_RM=1     run only bench-batch
@@ -53,7 +57,7 @@ RATIO="${BENCH_GATE_WARN_RATIO:-1.40}"
 WITH_AB="${BENCH_GATE_WITH_AB:-0}"
 WITH_OPS="${BENCH_GATE_WITH_OPS:-0}"
 
-STEM="$(basename "$MODEL" .gguf)"
+STEM="${BENCH_GATE_STEM:-$(basename "$MODEL" .gguf)}"
 RUNDIR="bench-gate-runs/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$RUNDIR" "$BASELINES"
 
