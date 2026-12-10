@@ -7,6 +7,10 @@
 # scheduling perturbation from co-resident kernels), both nice-19, both
 # stop-file yielding.
 set -uo pipefail
+# SUPERSEDED (2026-12-10): the arm bisect is moot -- racecheck named the
+# q6k lock-free reduce handoff and the fix landed; see ignition-phase5.sh
+echo "phase4 superseded by the racecheck root cause; see phase5"
+exit 0
 RD=ppl-gate-runs/q4ppl/hunt4
 BIN=target/release/bench-perplexity
 CHURN_BIN=target/release/examples/vram_churn
