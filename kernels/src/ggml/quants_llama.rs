@@ -1687,6 +1687,7 @@ mod tests {
     /// lane grouping + epilogue -- pinned by the identity tests in
     /// vec_dot_avx2) gets the SAME input pinned in its file.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn avx2_q4_k_lane_reassociation_counterexample() {
         if !is_x86_avx2() {
             return;
@@ -1769,6 +1770,7 @@ mod tests {
     /// the separate acc_m keeps the -2.0: scalar -4.0, AVX2 -2.0,
     /// identical input bits.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn avx2_q4_k_mins_chain_counterexample() {
         if !is_x86_avx2() {
             return;
