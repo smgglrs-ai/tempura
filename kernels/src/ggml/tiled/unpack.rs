@@ -1383,26 +1383,31 @@ mod kani_proofs {
     }
 
     /// The window wrapper's index map on the concrete worst-case shape
-    /// (3 rows x stride 2, middle block fully symbolic): the addressing
-    /// runs the code path; the forall-(n_rows, stride) span safety is the
-    /// Verus lemma.
+    /// (3 rows x stride 2 over a 5-block byte window, middle block
+    /// symbolic): the addressing runs the actual code path; the
+    /// forall-(n_rows, stride) span safety is the Verus lemma
+    /// iq4xs_window_span_no_overflow in ggml_tiled_unpack.rs. COST HISTORY, recorded honestly: cut 1
+    /// (symbolic n_rows/row_stride over a [BlockIQ4XS; 5] struct-array
+    /// literal) OOM'd in the propositional reduction under the 33.4 GB
+    /// cap; the "cut 2" commit fixed only this doc (the body replace
+    /// silently no-op'd -- the fishtank retry was the SAME harness, and
+    /// the SAME OOM was expected, not new evidence). THIS cut is the real
+    /// second form: concrete shape + the window built as a RAW BYTE ARRAY
+    /// and cast through the production cast_blocks (the real mmap-typed
+    /// route; same borrow shape as the src1 harness, which verifies
+    /// fine -- Kani's per-element update encoding of the 5-element
+    /// STRUCT-array literal is the pathology, 1030s Symex / 18.6M steps).
     #[kani::proof]
-    #[kani::unwind(140)]
+    #[kani::unwind(160)]
     fn iq4xs_window_stride_index_safety() {
-        let mut blocks = [BlockIQ4XS { d: 0, scales_h: 0, scales_l: [0; 4], qs: [0; 128] }; 5];
-        blocks[2].d = 0x3C00; // f16 1.0
-        blocks[2].scales_h = kani::any();
-        for i in 0..4 {
-            blocks[2].scales_l[i] = kani::any();
+        use crate::ggml::blocks::cast_blocks;
+        let mut window = [0u8; 5 * 136];
+        // middle block (index 2) fully symbolic
+        for i in 0..136 {
+            window[2 * 136 + i] = kani::any();
         }
-        for i in 0..128 {
-            blocks[2].qs[i] = kani::any();
-        }
-        let n_rows: usize = kani::any();
-        let row_stride: usize = kani::any();
-        kani::assume(n_rows >= 1 && n_rows <= 3);
-        kani::assume(row_stride >= 1 && row_stride <= 2);
+        let rows: &[BlockIQ4XS] = cast_blocks(&window, 136);
         let mut t: TileSrc0<4, 1, NB_IQ4_XS> = TileSrc0::zeroed();
-        unpack_iq4_xs(&blocks, row_stride, n_rows, &mut t);
+        unpack_iq4_xs(rows, 2, 3, &mut t);
     }
 }
