@@ -261,6 +261,16 @@ Commit 94177ca (code) + this entry (docs).)**
   same moved-binary class this round closed on the native side (outer
   seams are probed; the interior cfg remains) — small, its own round;
   (c) the 2 staged Kani harnesses above.
+- **(8) NIGHT ADDENDUM (2026-12-10, post-3b80a7a): item (b) above
+  CLOSED at commit 3213c5b — all five VEX-vnni dispatch interiors
+  (q4_k/q6_k singles + both _pair twins + dispatch_4x2) now route by
+  the hoisted runtime avxvnni probe (only avxvnni gates it; the
+  avx-512 EVEX selections stay compile-time — no fleet host builds
+  avx512), in-process wiring test added (child-process pattern
+  inapplicable: CPUID unflippable in a child), stale build-cfg
+  routing docs re-pointed; gates kernels --lib 602/0 (+1 wiring
+  test), crossval 52/52 STRICT, kernel-verify 46/46, warning-neutral
+  (35 baseline).**
 
 **STATUS 2026-12-10e (branch `ggml-displace` — THE WAVE-2 OPENER, both
 delivered legs: (A) the DEAD-CODE DISPOSITION EXECUTED — all ten
