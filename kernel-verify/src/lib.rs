@@ -3368,6 +3368,56 @@ mod tests {
                 proof: <tempura_kernels::quantized::Q6kDotBlockAvx2 as VerifiedEquivalent<tempura_kernels::quantized::PreqDotScalarRegistry>>::proof_name(),
                 tier: "tested",
             },
+            // 2026-12-10i: THE AVX-512 ADMISSION -- the deferred rows the
+            // step-7/8 comments below foreshadowed ("own admission if an
+            // AVX-512 host is wired"). Rows exist ONLY on compile-time
+            // avx512f/bw/vnni/dq builds (the dispatch cfg set); on every
+            // other host they compile out and the table prints its
+            // pre-2026-12-10i length. Evidence = the fishtank probe
+            // measurements consumed as data + the in-kernels
+            // avx512-gated pin tests (both executed on avx512 hardware):
+            //  - the SINGLE is a DISTINCT fold (parity-split acc0/acc1
+            //    over the 2x-unrolled block loop, hsum epilogue; vnni-
+            //    class sequential mins), pinned BOTH DIRECTIONS by
+            //    constructed counterexamples: CE-1/2 (scalar 1.0, every
+            //    other SIMD arm 0.0, avx512 1.0) and CE-3 INVERTED
+            //    (scalar/twin/translation/vnni 1.0, avx512 0.0). Honest
+            //    bound: canonical kernel-verify pair <= 3.07e-7 at every
+            //    k; the 512-trial low-denominator sweep hit 4.83e-4 at
+            //    k=16384 (the unbounded-cancellation registry caveat --
+            //    the CE pins are the class proof, the band is a
+            //    regression band on representative data).
+            //  - the 4x4 micro-tile is the VNNI class, BIT-IDENTICAL per
+            //    output (0/2048 measured flips; all-16 == vnni asserted
+            //    on every CE input) -- a DISTINCT row.
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            ))]
+            Row {
+                kernel: "Avx512VecDotQ4_KQ8_K",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::vec_dot_avx2::Avx512VecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_dot_avx2::Avx512VecDotQ4_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            ))]
+            Row {
+                kernel: "Avx512VecDotQ4kQ8k4x4",
+                reference: "ScalarVecDotRegistry",
+                error_bound: <tempura_kernels::ggml::vec_dot_avx2::Avx512VecDotQ4kQ8k4x4 as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::vec_dot_avx2::Avx512VecDotQ4kQ8k4x4 as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
         ]);
 
         println!("\n{:<22} {:<16} {:>12} {}", "Kernel", "Reference", "Error bound", "Proof");

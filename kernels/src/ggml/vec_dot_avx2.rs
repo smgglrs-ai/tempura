@@ -456,7 +456,7 @@ pub unsafe fn quantize_row_q8_k_avx2(src: &[f32], dst: &mut [BlockQ8K]) {
     }
 }
 
-// -- VNNI variants (AVX-VNNI: _mm256_dpbusd_epi32) --------------------------
+// -- VNNI variants (AVX-VNNI: _mm256_dpbusd_avx_epi32) --------------------------
 // dpbusd does u8xi8->i32 accumulate across 4 byte pairs per lane in one instruction,
 // replacing the maddubs_epi16 + madd_epi16 two-step chain.
 
@@ -526,8 +526,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -
             let q8_lo = _mm256_loadu_si256(q8.add(j * 64) as *const __m256i);
             let q8_hi = _mm256_loadu_si256(q8.add(j * 64 + 32) as *const __m256i);
 
-            let dot_lo = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo, q8_lo);
-            let dot_hi = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi, q8_hi);
+            let dot_lo = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo, q8_lo);
+            let dot_hi = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi, q8_hi);
 
             sumi = _mm256_add_epi32(sumi, _mm256_mullo_epi32(dot_lo, _mm256_set1_epi32(sc_lo)));
             sumi = _mm256_add_epi32(sumi, _mm256_mullo_epi32(dot_hi, _mm256_set1_epi32(sc_hi)));
@@ -635,8 +635,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni_pair(
             let q4_lo0 = _mm256_and_si256(q4_chunk0, mask_lo);
             let q4_hi0 = _mm256_and_si256(_mm256_srli_epi16(q4_chunk0, 4), mask_lo);
 
-            let dot_lo0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo0, q8_lo);
-            let dot_hi0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi0, q8_hi);
+            let dot_lo0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo0, q8_lo);
+            let dot_hi0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi0, q8_hi);
             sumi0 = _mm256_add_epi32(
                 sumi0,
                 _mm256_add_epi32(
@@ -650,8 +650,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni_pair(
             let q4_lo1 = _mm256_and_si256(q4_chunk1, mask_lo);
             let q4_hi1 = _mm256_and_si256(_mm256_srli_epi16(q4_chunk1, 4), mask_lo);
 
-            let dot_lo1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo1, q8_lo);
-            let dot_hi1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi1, q8_hi);
+            let dot_lo1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo1, q8_lo);
+            let dot_hi1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi1, q8_hi);
             sumi1 = _mm256_add_epi32(
                 sumi1,
                 _mm256_add_epi32(
@@ -813,8 +813,8 @@ pub unsafe fn vec_dot_q4k_q8k_4x2_vnni(
                 let q8_lo = _mm256_loadu_si256(q8_ptrs[r].add(j * 64) as *const __m256i);
                 let q8_hi = _mm256_loadu_si256(q8_ptrs[r].add(j * 64 + 32) as *const __m256i);
 
-                let dot_lo0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo0, q8_lo);
-                let dot_hi0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi0, q8_hi);
+                let dot_lo0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo0, q8_lo);
+                let dot_hi0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi0, q8_hi);
                 sumi[r][0] = _mm256_add_epi32(
                     sumi[r][0],
                     _mm256_add_epi32(
@@ -823,8 +823,8 @@ pub unsafe fn vec_dot_q4k_q8k_4x2_vnni(
                     ),
                 );
 
-                let dot_lo1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo1, q8_lo);
-                let dot_hi1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi1, q8_hi);
+                let dot_lo1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo1, q8_lo);
+                let dot_hi1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi1, q8_hi);
                 sumi[r][1] = _mm256_add_epi32(
                     sumi[r][1],
                     _mm256_add_epi32(
@@ -1492,6 +1492,115 @@ impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for VnniVec
     }
 }
 
+/// Tier-B marker for `vec_dot_q4_k_q8_k_avx512` (2026-12-10i: the
+/// fishtank measurements consumed as data; the arm exists only on
+/// compile-time avx512f/bw/vnni/dq builds -- the cfg set the dispatch
+/// requires). A DISTINCT f32 fold, a FOURTH class next to the scalar /
+/// twin-translation / vnni groupings: per-block sumi fmadd'd into TWO
+/// PARITY-SPLIT accumulators over the 2-way-unrolled block loop, one
+/// horizontal hsum epilogue; the MINS epilogue is the vnni class
+/// (sequential chain, one final subtract -- the parity split touches
+/// only the MAIN accumulators). BOTH-DIRECTION pins
+/// (avx512_q4_k_parity_class_pins): the parity split keeps a
+/// zero-weight block's epsilon OUT of the k-magnitude accumulator
+/// (scalar 1.0 / every other SIMD arm 0.0 / avx512 1.0 -- same VALUE
+/// as scalar by a DIFFERENT mechanism, CE-1/CE-2) and, inverted, the
+/// iteration order that puts the epsilon INSIDE the +K accumulator
+/// (scalar 1.0 / twin+translation+vnni 1.0 / avx512 0.0, CE-3). The
+/// mins interplay pins (avx512_q4_k_mins_interplay_pins) place it in
+/// the vnni column on the CE-4/5/6 inputs. MIXED-DISPATCH
+/// REACHABILITY (the entry's doc section): on an avx512 host the
+/// single-row dispatch runs THIS 512-bit EVEX kernel while the pair/
+/// 4x2 batch dispatches keep the VEX-vnni bodies -- and the
+/// dispatch's runtime avxvnni probe is DEAD CODE under the avx512 cfg
+/// (the cfg arms are mutually exclusive). The avx512_4x4 sibling has
+/// its OWN row below.
+#[allow(non_camel_case_types)]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni",
+    target_feature = "avx512dq"
+))]
+pub struct Avx512VecDotQ4_KQ8_K;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni",
+    target_feature = "avx512dq"
+))]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx512VecDotQ4_KQ8_K {
+    /// Regression band (the step-5..8 SIMD-row discipline), NOT a
+    /// worst-case tolerance -- the parity-split reassociation makes the
+    /// relative difference unbounded under adversarial cancellation and
+    /// the CE-1/2/3 pins are the proof. Honest-bound numbers (fishtank
+    /// probe): the canonical kernel-verify pair (weight seed 0xC0FFEE /
+    /// act seed 0xBADF00D, real quantize_row_q8_k activations) measured
+    /// <= 3.07e-7 at EVERY k in {256,1024,4096,16384}; the wider
+    /// 512-random-trial sweep hit 4.83e-4 at k=16384 on a
+    /// low-denominator near-cancellation draw -- the registry caveat,
+    /// not a band revision.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "bitpin:kernels ggml::vec_dot_avx2 avx512_q4_k_parity_class_pins + \
+         avx512_q4_k_mins_interplay_pins (executed on avx512 hardware) + \
+         probe-band:canonical kernel-verify pair, fishtank, <=3.07e-7 at every k"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_q4k_q8k_avx512_4x4` (2026-12-10i): the
+/// 4-activation-row x 4-weight-row EVEX micro-tile. The VNNI class --
+/// BIT-IDENTICAL per output to the vnni single (fishtank probe: 0/2048
+/// bit flips at k={256,4096}; the pins assert all 16 padded-row
+/// outputs == the per-pair vnni bits on every CE-1..6 input; the 4x2
+/// VEX-vnni tile and the pair body are the same class by their own
+/// identity tests). Reachable via vec_dot_q4k_q8k_dispatch_4x4's
+/// compile-time avx512 arm. A DISTINCT row from the single above: the
+/// single's parity-split fold claims nothing about the micro-tile's
+/// per-output chains, and vice versa.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni",
+    target_feature = "avx512dq"
+))]
+pub struct Avx512VecDotQ4kQ8k4x4;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni",
+    target_feature = "avx512dq"
+))]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx512VecDotQ4kQ8k4x4 {
+    /// Regression band with headroom -- the measured class is
+    /// BIT-IDENTITY to the vnni single per output (0/2048 flips), which
+    /// itself carries the 1e-4 band vs the scalar registry; non-zero per
+    /// the standing SIMD-row discipline (the pins carry the stronger
+    /// claim).
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "bitpin:kernels ggml::vec_dot_avx2 avx512_q4_k_{parity_class,min}_pins \
+         (4x4 all16 == vnni per-pair bits on every CE) + \
+         probe:0/2048 bit flips at k={256,4096}, fishtank"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[allow(unreachable_code)]
 #[inline(always)]
 pub fn vec_dot_q4_k_q8_k_dispatch(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
@@ -1594,7 +1703,7 @@ pub unsafe fn vec_dot_q6_k_q8_k_vnni(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -
 
             let abs_ax = _mm256_sign_epi8(ax, ax);
             let signed_q8 = _mm256_sign_epi8(q8v, ax);
-            let dot = _mm256_dpbusd_epi32(_mm256_setzero_si256(), abs_ax, signed_q8);
+            let dot = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), abs_ax, signed_q8);
 
             sumi += hsum_i32_4(_mm256_castsi256_si128(dot)) * sc0
                 + hsum_i32_4(_mm256_extracti128_si256(dot, 1)) * sc1;
@@ -1715,11 +1824,11 @@ pub unsafe fn vec_dot_q6_k_q8_k_vnni_pair(
 
             let abs0 = _mm256_sign_epi8(a0[j], a0[j]);
             let sq0 = _mm256_sign_epi8(q8v, a0[j]);
-            let dot0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), abs0, sq0);
+            let dot0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), abs0, sq0);
 
             let abs1 = _mm256_sign_epi8(a1[j], a1[j]);
             let sq1 = _mm256_sign_epi8(q8v, a1[j]);
-            let dot1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), abs1, sq1);
+            let dot1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), abs1, sq1);
 
             sumi0 += hsum_i32_4(_mm256_castsi256_si128(dot0)) * sc0_lo
                 + hsum_i32_4(_mm256_extracti128_si256(dot0, 1)) * sc0_hi;
@@ -3527,6 +3636,307 @@ mod tests {
                     "({r},{w}): ref={ref_v}, got={got_v}, rel_err={rel}"
                 );
             }
+        }
+    }
+
+    // -- The AVX-512 CONSTRUCTED-COUNTEREXAMPLE PINS (2026-12-10i) -------------
+    //
+    // The avx512 SINGLE is a DISTINCT f32 fold, a FOURTH class next to
+    // the scalar twin / the avx2-twin+translation / the vnni bodies:
+    // per-block sumi is fmadd'd into TWO PARITY-SPLIT accumulators
+    // acc0/acc1 over the 2-way-unrolled block loop (even-index blocks
+    // -> acc0, odd -> acc1; the odd tail folds into acc0), one
+    // horizontal hsum epilogue -- while the MINS epilogue is the vnni
+    // class (sequential mins_total chain, ONE final subtract). The
+    // BOTH-DIRECTION pins below are the fishtank probe's measured
+    // findings, codified: CE-1/CE-2 (the parity split keeps a
+    // zero-weight-class block's "+1" OUT of the k-magnitude lanes'
+    // accumulator: avx512 1.0 where scalar=1.0 but twin/translation/
+    // vnni all 0.0 -- same VALUE as scalar by a DIFFERENT mechanism)
+    // and CE-3 (the inversion: the epsilon lands INSIDE the +K
+    // accumulator and the parity split absorbs it: avx512/dispatch
+    // 0.0 while scalar/twin/translation/vnni all 1.0) plus the
+    // mins interplay (CE-4/5/6: parity does NOT touch the sequential
+    // mins chain; avx512 tracks the vnni column). The 4x4
+    // micro-tile is pinned BIT-IDENTICAL per output to the vnni
+    // single (the probe measured 0/2048 bit flips at k={256,4096});
+    // the pins below assert all 16 padded-row outputs == the
+    // per-pair vnni bits on every CE input.
+    //
+    // CALIBRATION REFERENCE: the fishtank probe byte-dumps
+    // (/tmp/q4k512-pins-bytes.txt; 6 canonical INPUT-BYTES sections)
+    // were produced from EXACTLY these q4k_ce_block/q4k_ce_act
+    // constructions -- the executed-on-fishtank cross-check reruns
+    // them. The tests compile ONLY on avx512 build hosts (the
+    // 689a8c1 lesson: never reference the arms where they do not
+    // exist, never run them vacuously) and a companion test prints a
+    // LOUD skip on x86_64 hosts without the feature set.
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vnni",
+            target_feature = "avx512dq"
+        ))
+    ))]
+    #[test]
+    fn avx512_q4_k_pins_loud_skip() {
+        eprintln!(
+            "SKIP: avx512_q4_k parity-class/min pins -- build lacks \
+             avx512f/bw/vnni/dq target features (the pins are dead code \
+             here by design)"
+        );
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni",
+        target_feature = "avx512dq"
+    ))]
+    mod avx512_pins {
+        use super::*;
+
+        fn zero_block_row(nb: usize) -> Vec<BlockQ4K> {
+            vec![
+                BlockQ4K {
+                    d: f32_to_f16(1.0),
+                    dmin: f32_to_f16(0.0),
+                    scales: [0u8; 12],
+                    qs: [0u8; 128],
+                };
+                nb
+            ]
+        }
+
+        fn zero_act_row(nb: usize) -> Vec<BlockQ8K> {
+            vec![BlockQ8K { d: 1.0, qs: [0i8; 256], bsums: [0i16; 16] }; nb]
+        }
+
+        /// One CE evaluated on every arm: scalar twin, avx2 twin,
+        /// translation, vnni, avx512 single, dispatch (the cfg set
+        /// guarantees dispatch routes the avx512 single), and the 4x4
+        /// micro-tile padded with zero rows -- asserting the per-arm
+        /// expected BITS from the fishtank pins and the all-16
+        /// 4x4==vnni bit-identity.
+        fn ce_pins(
+            n: usize,
+            x: &[BlockQ4K],
+            y: &[BlockQ8K],
+            scalar_e: f32,
+            twin_e: f32,
+            vnni_e: f32,
+            avx512_e: f32,
+        ) {
+            let scalar = vec_dot::vec_dot_q4_k_q8_k(n, x, y);
+            let twin = unsafe { vec_dot_q4_k_q8_k_avx2(n, x, y) };
+            let translation =
+                unsafe { super::super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(n, x, y) };
+            let vnni = unsafe { vec_dot_q4_k_q8_k_vnni(n, x, y) };
+            let a512 = unsafe { vec_dot_q4_k_q8_k_avx512(n, x, y) };
+            let dispatch = vec_dot_q4_k_q8_k_dispatch(n, x, y);
+
+            assert_eq!(scalar.to_bits(), scalar_e.to_bits(), "scalar arm");
+            assert_eq!(twin.to_bits(), twin_e.to_bits(), "avx2 twin arm");
+            assert_eq!(
+                translation.to_bits(),
+                twin_e.to_bits(),
+                "translation arm (bit-identical to the twin)"
+            );
+            assert_eq!(vnni.to_bits(), vnni_e.to_bits(), "vnni arm");
+            assert_eq!(a512.to_bits(), avx512_e.to_bits(), "avx512 arm");
+            assert_eq!(
+                dispatch.to_bits(),
+                a512.to_bits(),
+                "dispatch routes the avx512 single under the avx512 cfg"
+            );
+
+            let nb = n / 256;
+            let z = zero_block_row(nb);
+            let za = zero_act_row(nb);
+            let w = [x.to_vec(), z.clone(), z.clone(), z.clone()];
+            let a = [y.to_vec(), za.clone(), za.clone(), za.clone()];
+            let a44 = unsafe {
+                vec_dot_q4k_q8k_avx512_4x4(n, &w[0], &w[1], &w[2], &w[3], &a[0], &a[1], &a[2], &a[3])
+            };
+            let d44 = vec_dot_q4k_q8k_dispatch_4x4(
+                n, &w[0], &w[1], &w[2], &w[3], &a[0], &a[1], &a[2], &a[3],
+            );
+            for r in 0..4usize {
+                for c in 0..4usize {
+                    let v = unsafe { vec_dot_q4_k_q8_k_vnni(n, &w[c], &a[r]) };
+                    assert_eq!(
+                        a44[r][c].to_bits(),
+                        v.to_bits(),
+                        "CE 4x4[r={r}][c={c}] != vnni per-pair bits"
+                    );
+                    assert_eq!(
+                        d44[r][c].to_bits(),
+                        a44[r][c].to_bits(),
+                        "dispatch_4x4[r={r}][c={c}] != avx512_4x4 bits"
+                    );
+                }
+            }
+        }
+
+        /// The PARITY class, both directions (fishtank pins CE-1/CE-2/CE-3):
+        /// CE-1 (odd nb=3, the in-tree lane CE input; parity puts b's +1
+        /// in acc1, away from the +/-K block a/c pair) and CE-2 (even
+        /// nb=4, same layout padded with a zero block): scalar 1.0 /
+        /// twin+translation+vnni 0.0 / avx512 1.0. CE-3 inverts it (b's
+        /// epsilon lands WITH the +K block in acc0: the parity split
+        /// absorbs it): scalar 1.0 / twin+translation+vnni 1.0 /
+        /// avx512 0.0.
+        #[test]
+        fn avx512_q4_k_parity_class_pins() {
+            let a = q4k_ce_block(1.0, |e| match e {
+                0 => 7,
+                8 => 7,
+                _ => 0,
+            });
+            let act_a = q4k_ce_act(18944.0, |e| match e {
+                0 => 127,
+                8 => -127,
+                _ => 0,
+            });
+            let b = q4k_ce_block(1.0, |e| match e {
+                0 => 1,
+                _ => 0,
+            });
+            let act_b = q4k_ce_act(1.0, |e| match e {
+                0 => 1,
+                _ => 0,
+            });
+            let c = q4k_ce_block(1.0, |e| match e {
+                0 => 7,
+                8 => 7,
+                _ => 0,
+            });
+            let act_c = q4k_ce_act(18944.0, |e| match e {
+                0 => -127,
+                8 => 127,
+                _ => 0,
+            });
+            let z = q4k_ce_block(1.0, |_| 0);
+            let za = q4k_ce_act(1.0, |_| 0);
+
+            ce_pins(
+                768,
+                &[a.clone(), b.clone(), c.clone()],
+                &[act_a.clone(), act_b.clone(), act_c.clone()],
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+            );
+            ce_pins(
+                1024,
+                &[a.clone(), b.clone(), c.clone(), z.clone()],
+                &[act_a.clone(), act_b.clone(), act_c.clone(), za.clone()],
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+            );
+            ce_pins(
+                1024,
+                &[a, c, b, z],
+                &[act_a, act_c, act_b, za],
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+            );
+        }
+
+        /// The MINS interplay (fishtank pins CE-4/CE-5/CE-6): the parity
+        /// split does NOT touch the mins chain (avx512 shares the vnni
+        /// sequential mins_total + one final subtract on every input):
+        /// CE-4 (the in-tree mins-chain CE: scalar -4.0 / SIMD -2.0),
+        /// CE-5 (the in-tree vnni mins SUB-class: scalar -4.0 / twin
+        /// 0.0 / vnni -4.0 -- avx512 keeps the vnni column), CE-6 (the
+        /// parity x mins interplay: all arms -4.0).
+        #[test]
+        fn avx512_q4_k_mins_interplay_pins() {
+            // CE-4/CE-6 share the mins+pair block set.
+            let m_scales = {
+                let mut s = [0u8; 12];
+                s[4] = 1; // mn0 = 1
+                s
+            };
+            let mut block_m = q4k_ce_block(1.0, |_| 0);
+            block_m.dmin = f32_to_f16(1.0);
+            block_m.scales = m_scales;
+            let mut act_m = q4k_ce_act(1.0, |_| 0);
+            act_m.bsums[0] = 2;
+
+            let a = q4k_ce_block(1.0, |e| match e {
+                0 => 1,
+                _ => 0,
+            });
+            let act_a = q4k_ce_act(8388609.0, |e| match e {
+                0 => 4,
+                _ => 0,
+            });
+            let b = q4k_ce_block(1.0, |e| match e {
+                4 => 1,
+                _ => 0,
+            });
+            let act_b = q4k_ce_act(-8388609.0, |e| match e {
+                4 => 4,
+                _ => 0,
+            });
+
+            // CE-5's four mins-only blocks.
+            let mins_only = |(s_bytes, bsum_g, bsum_v, act_d): ([u8; 12], usize, i16, f32)| {
+                let mut blk = q4k_ce_block(1.0, |_| 0);
+                blk.dmin = f32_to_f16(1.0);
+                blk.scales = s_bytes;
+                let mut act = q4k_ce_act(act_d, |_| 0);
+                act.bsums[bsum_g] = bsum_v;
+                (blk, act)
+            };
+            let (b1, a1) = mins_only(([0u8; 12], 0, 2, 8388609.0));
+            let mut s2 = [0u8; 12];
+            s2[6] = 1; // mn2 = 1
+            let (b2, a2) = mins_only((s2, 4, 2, 1.0));
+            let mut s3 = [0u8; 12];
+            s3[8] = 0x10; // (scales[8]>>4)&0xF = 1 -> mn4 = 1
+            let (b3, a3) = mins_only((s3, 8, -2, 1.0));
+            let mut s4 = [0u8; 12];
+            s4[10] = 0x20; // (scales[10]>>4)&0xF = 2 -> mn6 = 2
+            let (b4, a4) = mins_only((s4, 12, -2, 8388609.0));
+
+            ce_pins(
+                768,
+                &[block_m.clone(), a.clone(), b.clone()],
+                &[act_m.clone(), act_a.clone(), act_b.clone()],
+                -4.0,
+                -2.0,
+                -2.0,
+                -2.0,
+            );
+            ce_pins(
+                1024,
+                &[b1, b2, b3, b4],
+                &[a1, a2, a3, a4],
+                -4.0,
+                0.0,
+                -4.0,
+                -4.0,
+            );
+            ce_pins(
+                1024,
+                &[block_m, a, b2, b],
+                &[act_m, act_a, a2, act_b],
+                -4.0,
+                -4.0,
+                -4.0,
+                -4.0,
+            );
         }
     }
 

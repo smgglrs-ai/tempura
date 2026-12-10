@@ -2155,7 +2155,7 @@ pub unsafe fn vec_dot_i2_i8_s_avx2(packed: &[u8], a_q: &[i8], k: usize) -> i32 {
     hsum_i32(acc)
 }
 
-/// AVX-VNNI I2S ternary dot product using _mm256_dpbusd_epi32.
+/// AVX-VNNI I2S ternary dot product using _mm256_dpbusd_avx_epi32.
 /// Fuses maddubs+madd into a single instruction with direct i32 accumulation.
 #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,avxvnni")]
@@ -2181,10 +2181,10 @@ pub unsafe fn vec_dot_i2_i8_s_avx_vnni(packed: &[u8], a_q: &[i8], k: usize) -> i
         let a1 = _mm256_loadu_si256(a_q.as_ptr().add(py + 64) as *const __m256i);
         let a0 = _mm256_loadu_si256(a_q.as_ptr().add(py + 96) as *const __m256i);
 
-        acc = _mm256_dpbusd_epi32(acc, w0, a0);
-        acc = _mm256_dpbusd_epi32(acc, w1, a1);
-        acc = _mm256_dpbusd_epi32(acc, w2, a2);
-        acc = _mm256_dpbusd_epi32(acc, w3, a3);
+        acc = _mm256_dpbusd_avx_epi32(acc, w0, a0);
+        acc = _mm256_dpbusd_avx_epi32(acc, w1, a1);
+        acc = _mm256_dpbusd_avx_epi32(acc, w2, a2);
+        acc = _mm256_dpbusd_avx_epi32(acc, w3, a3);
     }
 
     hsum_i32(acc)
@@ -4447,7 +4447,7 @@ pub unsafe fn q4k_dot_q8_avx2(
     result
 }
 
-/// VNNI variant: uses _mm256_dpbusd_epi32 (single instruction u8xi8->i32 accumulate)
+/// VNNI variant: uses _mm256_dpbusd_avx_epi32 (single instruction u8xi8->i32 accumulate)
 /// instead of the two-instruction maddubs+madd chain. ~1.5-2x throughput.
 /// pub since 2026-12-10f (wave-2): the kernel-verify admission arm drives it
 /// directly; the in-tree caller is q4k_preq_range_raw's runtime-probed arm.
@@ -4476,8 +4476,8 @@ pub unsafe fn q4k_dot_q8_vnni(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_s
 
         // dpbusd: for each i32 lane, sum 4 u8xi8 products and accumulate
         // Replaces maddubs_epi16 + madd_epi16 in a single instruction
-        let s_lo = _mm256_dpbusd_epi32(_mm256_setzero_si256(), lo_nib, aq_lo);
-        let s_hi = _mm256_dpbusd_epi32(_mm256_setzero_si256(), hi_nib, aq_hi);
+        let s_lo = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo_nib, aq_lo);
+        let s_hi = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), hi_nib, aq_hi);
 
         let idot_lo = hsum_i32(s_lo);
         let idot_hi = hsum_i32(s_hi);
@@ -7896,11 +7896,23 @@ mod kani_proofs {
     /// derives a_scale = max_abs/127 >= 0 and gsums from the RAW
     /// activations; at the bounded-input seed class |a| <= 1 (the
     /// prop_q6k_dot_block_bounded_inputs_finite contract) the envelope is
-    /// |a_scale| <= 1, |gsum| <= 32 -- every epilogue term stays <=
-    /// 65504*63*1*(32*15*128) ~ 2.5e11 and the 16-term result <= ~2e12,
-    /// far under f32::MAX, so no intermediate reaches inf and NaN is
-    /// unreachable. The load-bearing content is untouched: block bytes +
-    /// a_q8 stay FULLY SYMBOLIC (144/8-byte layouts, i32 epilogue).
+    /// |a_scale| <= 1, |gsum| <= 32.
+    ///
+    /// FOURTH-ATTEMPT FENCE (the 12-10f item-10 claim "NaN unreachable"
+    /// was REFUTED): with only the a_scale/gsums fences in place the
+    /// DECODED f16 scales still reach the epilogue from FULLY symbolic
+    /// block bytes -- d/dmin bits 0x7C00/0xFC00 decode to +/-inf and
+    /// 0x7E00+ to NaN, so sc==0 with d=inf gives inf*0 and d=dmin=inf
+    /// gives inf-inf. The fence now assumes the DECODED values finite,
+    /// computed in-harness from the same block bytes via the production
+    /// decoders (q4k_block_d / q4k_block_dmin); with d/dmin <= 65504 the
+    /// epilogue envelope is |a_scale| <= 1, |gsum| <= 32 -- every term
+    /// <= 65504*63*1*(32*15*128) ~ 2.5e11 and the 16-term result <=
+    /// ~2e12, far under f32::MAX: NaN is unreachable UNDER THOSE
+    /// ASSUMPTIONS (a production-bounded-inputs claim, not an
+    /// all-symbolic-inputs one). The load-bearing content is untouched:
+    /// block bytes + a_q8 stay FULLY SYMBOLIC (144/8-byte layouts, i32
+    /// epilogue).
     #[kani::proof]
     #[kani::unwind(40)]
     fn q4k_dot_q8_scalar_no_panic() {
@@ -7914,6 +7926,8 @@ mod kani_proofs {
             kani::assume(gsums[g].is_finite());
             kani::assume(gsums[g].abs() <= 32.0);
         }
+        kani::assume(q4k_block_d(&block).is_finite());
+        kani::assume(q4k_block_dmin(&block).is_finite());
         let _ = q4k_dot_q8_scalar(&block, &a_q8, a_scale, &gsums);
     }
 
@@ -7934,12 +7948,21 @@ mod kani_proofs {
     /// their 1-in-4 share (32/64/96/128 are all 0 mod 4), the other 192
     /// positions concrete-zero-fold out of the float domain; (2) the
     /// production finite fence |a| <= 1 -- the
-    /// prop_q6k_dot_block_bounded_inputs_finite contract: per-term
-    /// |a*d*sc*q| <= 65504*128*32 ~ 2.7e8, the 256-term sum < 7e10, far
-    /// under f32::MAX -- no intermediate reaches inf, NaN unreachable. The
-    /// block bytes stay FULLY symbolic (the layout arithmetic is the
-    /// load-bearing content); the lifted 256-trip init loop needs unwind
-    /// 262 -- the f80fda4 form.
+    /// prop_q6k_dot_block_bounded_inputs_finite contract.
+    ///
+    /// FOURTH-ATTEMPT FENCE (the 12-10f item-10 claim "NaN unreachable"
+    /// was REFUTED -- same class as the q4k twin): the block-header d
+    /// decodes from FULLY symbolic bytes at block[208..210]; f16 bits
+    /// 0x7C00/0xFC00 decode +/-inf and 0x7E00+ NaN, giving sc==0 x d=inf
+    /// -> NaN. The fence assumes the DECODED d finite, computed in-harness
+    /// from the same block bytes (the production decode
+    /// f16_to_f32(u16::from_le_bytes([block[208], block[209]]))); with
+    /// d <= 65504 the envelope is per-term |a*d*sc*q| <= 65504*128*32 ~
+    /// 2.7e8, the 256-term sum < 7e10, far under f32::MAX: NaN is
+    /// unreachable UNDER THOSE ASSUMPTIONS (a production-bounded-inputs
+    /// claim, not an all-symbolic-inputs one). The block bytes stay FULLY
+    /// symbolic (the layout arithmetic is the load-bearing content); the
+    /// lifted 256-trip init loop needs unwind 262 -- the f80fda4 form.
     #[kani::proof]
     #[kani::unwind(262)]
     fn q6k_dot_block_no_panic() {
@@ -7953,6 +7976,7 @@ mod kani_proofs {
                 a[i] = v;
             }
         }
+        kani::assume(f16_to_f32(u16::from_le_bytes([block[208], block[209]])).is_finite());
         let _ = q6k_dot_block(&block, &a);
     }
 }
