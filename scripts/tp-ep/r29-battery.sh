@@ -9,9 +9,12 @@
 #   5. pd-quality BOTH anchors (gemma 14548.260667 bits 40cc6a215d8c1ec1,
 #      qwen3 16-chunk nll 13156.103714 bits 40c9b20d467fc76c)
 #   6. tp-server-equivalence (must not regress)
-# STANDING POLICY (round 29): KANI DOES NOT BLOCK ROUNDS (CI-shard, pure-
-# integer class only). FAIL-CLOSED on the above. Grep EP29-BATTERY PASS.
-# NO DeepSeek anywhere (the round's standing ban).
+#   7. Kani DIFF-SCOPED — the round-modified code's harnesses only (the
+#      a2a sub-harness set), tightened per-property forms
+# STANDING POLICY: Kani is DIFF-SCOPED per round (granularity is a design
+# obligation: sub-harnesses one property class each); unrelated harnesses
+# live in the CI shard under the memory cap. FAIL-CLOSED on the above.
+# Grep EP29-BATTERY PASS. NO DeepSeek anywhere (the round's ban).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
@@ -62,11 +65,19 @@ step "6: tp-server-equivalence (TP round 26's gate — the EP round must not reg
 bash scripts/tp-server-equivalence.sh 2>&1 | tail -6
 check $? "tp-server-equivalence"
 
-# NOTE (standing policy, EP round 29): KANI NO LONGER BLOCKS ROUNDS. The
-# r29 a2a harnesses (4, crates/tp-ring/src/alltoall.rs kani_proofs) run in
-# the CI shard under the memory cap, in the tractable pure-integer class
-# only; verdicts async, never round-blocking (per-harness windows on the
-# loaded shared box all exceeded 1800s; see docs/status 2026-12-10f for
-# the merit diagnosis).
-
+step "7: Kani — DIFF-SCOPED (the standing policy: this round's battery runs
+the harnesses covering the code the round MODIFIED — the a2a plan math +
+the phase-overlap reorder buffer, in their tightened sub-harness forms;
+unrelated/unmapped harnesses live in the CI shard)."
+kani_fail=0
+for h in kani_arrival_classify kani_own_roundtrip kani_frame_roundtrip_bounded kani_expert_block_partition kani_dispatch_targets_bounds_fixed; do
+    kout=$(systemd-run --user -p MemoryMax=32G -p MemorySwapMax=0 --wait \
+        bash -c "cd '$PWD' && ulimit -v 33400000 && timeout 900 cargo kani --package tp-ring --lib -Z unstable-options --ignore-global-asm --harness alltoall::kani_proofs::$h" 2>&1)
+    if echo "$kout" | grep -q "successfully verified 1 harness"; then
+        echo "OK: kani $h"
+    else
+        echo "KANI FAIL: $h"; echo "$kout" | tail -4; kani_fail=1
+    fi
+done
+if [ "$kani_fail" = 0 ]; then echo "OK: kani diff-scoped set (5/5)"; else echo "BATTERY FAIL: kani diff-scoped"; fail=1; fi
 if [ "$fail" = 0 ]; then echo "EP29-BATTERY PASS"; else echo "EP29-BATTERY FAIL"; exit 1; fi
