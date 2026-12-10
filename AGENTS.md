@@ -2008,6 +2008,20 @@ code:
 
 1. **Add Kani harnesses** for bounded safety (no panics, no OOB) — any function
    with indexing arithmetic, buffer slicing, or integer overflow risk.
+   **THE HARNESS-SHARD CONTRACT (owner directive, standing from 2026-12-10l):
+   the unit of Kani verification is the SHARD — one component per harness
+   (e.g. unpack/iq4xs, window, src1, driver-macrotile, microtile-MAC,
+   microtile-epilogue, storeback). New harnesses are BORN split, and any
+   monolith harness gets retro-split at the first touch of its file, so
+   quick verifications run only on modified code. Every harness carries a
+   row in `scripts/kani_manifest.tsv` (harness -> the source fns/regions
+   it covers); `scripts/verify-delta.sh` derives a round's verification
+   bill from CHANGED SOURCE REGIONS through the manifest (a changed fn
+   pulls every harness whose row names it; a changed harness body pulls
+   itself; uncovered changed fns fall back to the conservative same-file
+   pull), and REFUSES fail-closed when a changed kani-bearing file holds
+   a harness without a manifest row. Harnesses predating the contract are
+   seeded row-by-row at first touch of their file.**
 2. **Add Verus proofs** for unbounded deductive properties — struct invariants,
    loop termination, state machine transitions, resource conservation, and all
    Kani harnesses that can be generalized (pure integer/bit, no f32/f64).
@@ -2025,7 +2039,12 @@ code:
 
 ```sh
 cargo test                            # unit + property tests (907 tests)
+./scripts/verify-delta.sh HEAD~1     # the round's Kani bill: changed regions
+                                      # -> harnesses via scripts/kani_manifest.tsv
+                                      # (prints the fishtank probe/solve recipe;
+                                      # NEVER runs CBMC/Kani locally)
 cargo kani --package tempura-kernels  # Kani: bounded model checking (254 harnesses)
+                                      # -- full suite at the MERGE boundary only
 ./scripts/run-verus.sh               # Verus: deductive unbounded proofs (640 proof fns, 84 modules)
 ```
 

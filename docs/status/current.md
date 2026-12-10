@@ -242,7 +242,249 @@ b434194 (the attribution probe), + this entry (docs).)**
   gate model for the tiled wave's rungs.
 
 
-**STATUS 2026-12-10j (branch `ggml-displace` — IQ WAVE ROUND IQ-0: THE
+**STATUS 2026-12-10l (branch `ggml-displace` — IQ-2a, three deliverables:
+(1) THE COMPOSITE RUNG DEMONSTRATION on NON-HYBRID models — the rung
+decision's option 3, decisive: llama-3.1-8B-IQ4_XS (converted from the
+/data/models BF16 safetensors + llama-quantize at the WAVE PIN
+279ba5e9) measured tokenizer-exact pp512 all arms: tempura
+tiled/untiled AND llama tiled/SIMD-only (both at the pin, both arms),
+plus the qwen2.5-0.5B-IQ4_XS control (all five arms; mostly-fallback
+shape, recorded with the size caveat).
+THE VERDICT: the composite does NOT reach the 17.2-class even when the
+model is not GDN-bound — 8.17 tok/s tiled vs llama's SIMD-ONLY 74.08
+(9.1x under), llama tiled 370.07 — and the measurement DECOMPOSES the
+rung-1 residual cleanly (below; the scaffold owns ~95% of the dense
+arch's forward); (2) THE HARNESS-SHARD CONTRACT made mechanical — the
+IQ-1 microtile five-cut monolith SPLIT per component (the per-(i,j)
+cell carve-up the recorded consolidation trigger named now VERIFIES,
+60 s), the driver monolith split+generalized, the COVERAGE MANIFEST
+(scripts/kani_manifest.tsv) + verify-delta region-mapping upgrade, the
+bill run per the new logic as the proof (9/10 shards green on
+fishtank, 1 recorded boundary with a SHARPENED attribution); (3) the
+decomposition entry + the wave-2 list update. Commits: 7de25db (the
+shard split + manifest + verify-delta), 9911376 (region-correct
+derivation), e11a161 (NaN fence), 7eadc75 + 661f7f9 (the two dst
+reshapes: constant-side multipliers, atomic-before-relational
+assumes), 53df14c (storeback reshape) + 9747a88 (the storeback
+boundary + manifest row removal), + this entry (docs).)**
+
+- **(0) THE DEMONSTRATION SETUP (fishtank Ryzen 9 9950X3D, 16-thread
+  pool / -t 16, TEMPURA_POOL_THREADS=16, the IQ-1 protocol verbatim:
+  /tokenize round-trip builder + /v1/completions max_tokens=1, 3 reps
+  per arm; artifacts /data/iqbench/iq2a-8b-remaining-*.log +
+  iq2a-llama-3.1-8b-IQ4_XS-*.log + iq2a-0.5b-*.log).** The models:
+  - **llama-3.1-8B IQ4_XS 4.46 BPW, 4.17 GiB** (LLAMA's own default
+    IQ4_XS recipe: of the 226 non-norm tensors — 189 IQ4_XS (the
+    gate/up/down bulk + most q/k/o + token_embd), 36 Q5_K (the
+    attn_v family), 1 Q6_K (the 128256-row lm_head); the honest
+    untiled-by-recipe fraction = lm_head + attn_v) —
+    the plain-attention + dense-FFN arch where EVERY k in
+    {4096, 14336} is 256-divisible, the fair composite gate model
+    the IQ-1 follow-up (f) named. llama-quantize ran at the wave pin;
+    the oracle A/B ran llama-bench AT THE PIN (build banner
+    "279ba5e9 (3387)", CPU, GGML_CPU_TILED_MM 1/0).
+  - qwen2.5-0.5B IQ4_XS (351 MB): recorded with the SIZE + SHAPE
+    caveat — hidden 896 is not QK_K-divisible, so llama-quantize
+    fell back 144/290 tensors (IQ4_NL/Q5_1/Q5_K at k=896); only the
+    21 IQ4_XS ffn_down tensors (k=4864) are tiled-eligible. A weak
+    datapoint by construction — the 8B is the demonstration.
+- **(1) THE 8B RATIO TABLE (median of 3, quiet windows, load recorded
+  per arm in the artifacts — ambient 3.3-3.9 at every measure):**
+  | arm | tok/s pp512 | per-forward |
+  |---|---|---|
+  | tempura untiled (NO_TILED_MM=1) | 4.55 | 112.5 s |
+  | tempura scalar-tiled (NO_TILED_AVX2=1) | 7.51 | 68.2 s |
+  | tempura default (AVX2 tiled) | **8.17** | 62.6 s |
+  | llama SIMD-only (tiled OFF, at the pin) | **74.08 ± 0.12** | ~6.9 s |
+  | llama TILED (at the pin) | **370.07 ± 1.29** | ~1.4 s |
+  READINGS: (a) tempura's tiled-vs-untiled composite = **1.80x** on a
+  GEMM-eligible arch — TILING WORKS but moves ~50 s of a 112 s
+  forward, and the probe's 14-19x tile speedup pins the surviving
+  tiled-GEMM slice at only ~2.8-3.7 s of the 62.6 s tiled forward:
+  **the non-tiled surface owns ~95%** (scaffolding + the untiled
+  Q6_K lm_head/Q5_K v fraction); (b) llama's own composite fold =
+  5.0x (74.08 -> 370.07) — their non-tiled surface is already
+  AVX512-SIMD-tuned, ours is scalar-translated C: the ISA lane note
+  for the wave-2 (3) item — fishtank IS an AVX512 host (Zen 5); (c)
+  the scalar-tiled-vs-AVX2 composite delta is only 1.09x — even a
+  3.5x microtile-arm difference barely registers when the GEMM slice
+  is ~5%: composite bars cannot calibrate GEMM work in this engine,
+  the rung-1 calibration lesson now measured on a dense arch.
+- **(1b) THE 0.5B TABLE (median of 3, same protocol, load recorded —
+  ambient 3.86-3.99 at every measure; the SIZE + SHAPE caveats from
+  (0) apply and the numbers SHOW it):**
+  | arm | tok/s pp512 |
+  |---|---|
+  | tempura untiled | 72.80 |
+  | tempura scalar-tiled | 79.30 |
+  | tempura default (AVX2 tiled) | **81.80** |
+  | llama SIMD-only (tiled OFF, at the pin) | 2294.85 ± 9.69 |
+  | llama TILED (at the pin) | 3160.60 ± 30.88 |
+  READINGS: tempura's tiled-vs-untiled composite = **1.12x** — with
+  only 21 of 290 tensors tile-eligible the tile slice is a rounding
+  error on the composite (llama's own tiled/off ratio is 1.38x for
+  the same reason — their file is equally mostly-fallback); the
+  tempura-vs-llama composite gap ~38.6x at this scale = the 0.5B's
+  forward is ~ALL scaffolding + server-protocol overhead for tempura
+  (6.3 s per request round-trip on a 0.5B: the measured composite at
+  this size is dominated by the engine's per-token scalar paths and
+  fixed costs, not GEMM work of any kind). The honest conclusion:
+  the 0.5B cannot demonstrate the composite rung in EITHER engine —
+  it demonstrates the scaffold-dominance floor instead, which is the
+  same decomposition conclusion reached with far better resolution
+  by the 8B.
+
+- **(2) THE RUNG-1 VERDICT DECOMPOSITION (the deliverable's core
+  record).** The 4.80-vs-17.2 miss decomposes into exactly two gaps:
+  - **THE GEMM GAP: CLOSED** — evidenced three ways: the raw-shape
+    probe (14-19x, ~950 GMAC/s vs 57 scalar, IQ-1 (1)); the
+    BIT-EXACT C-tiled-dst identity (our AVX2 arm IS upstream's tiled
+    path, fold for fold — IQ-1 (2)); and now the 8B composite's own
+    +50 s tilt (the untiled control arm) at the probe's predicted
+    14-19x. No further GEMM work is owed for the composite bar.
+  - **THE SCAFFOLDING GAP: THE NEW WAVE CANDIDATE — the non-GEMM x86
+    SIMD leg (GDN/attention/norms/rope).** Sized by measurement on
+    BOTH archs: ~75% of the 107 s hybrid-27B forward (GDN chunked
+    recurrence + attention, IQ-1 (8b)) and ~95% of the 62.6 s dense
+    8B forward (the scalar-translated attention/norm/rope CPU
+    reference paths + the untiled-by-recipe weight fraction). THE
+    WAVE-2 LIST GAINS THE ITEM: "the non-GEMM x86 SIMD leg — the
+    ggml-translation class (scalar-translated C -> SIMD'd Rust,
+    llama as the oracle) over the CPU reference kernels
+    (kernels/src/attention.rs, rmsnorm.rs, layernorm.rs, rope.rs) +
+    the mla/hybrid/qwen4 HOST PATHS the GPU rounds left scalar on
+    the CPU side (engine/src/deltanet_host.rs, engine/src/mla.rs,
+    engine/src/qwen4.rs)".
+    Sizing: closing the scaffold to llama-class efficiency moves the
+    8B composite from 8.17 toward llama's tiled 370 (their
+    non-GEMM surface fits alongside ~1 s of GEMM at the same tile
+    arithmetic: a >10x composite lever, the biggest remaining
+    measured prize — the same class the wave-2 (5) IQ item held
+    pre-IQ-1).
+  - one honest caveat: part of the scaffold delta is the
+    AVX512 lane choice (llama's build is native-Zen5; tempura has no
+    AVX512 lanes) — that fraction is the standing wave-2 (3) item,
+    folded INTO this candidate's scoping, not separate from it.
+- **(3) THE HARNESS-SHARD CONTRACT (owner directive, now
+  mechanical).** (a) THE SPLIT: the IQ-1 microtile five-cut monolith
+  is retro-split per component via bit-identical #[inline] component
+  seams (`corr_iq4xs_subblock` MAC atom / `epilogue_term_iq4xs` /
+  `microtile_cell_iq4xs` per-(i,j) cell — the fold/band gates pinned
+  bit-identity: kernels --lib 631/0): four shards born
+  (corr/epilogue/cell/storeback); the 3-component driver monolith
+  (`driver_window_and_span_index_safety`) split AND generalized to
+  symbolic shapes (macrotile partition / span bounds / dst write
+  range); `check_src0_span` split out of the window harness.
+  (b) THE COVERAGE MANIFEST: scripts/kani_manifest.tsv — the
+  SINGLE-FILE option (machine-parseable + completeness-checkable;
+  the per-module header-block alternative cannot fail closed),
+  mapping every tiled-module harness to the source fns it covers,
+  with the growth rule (harnesses born with rows; retro-fill at
+  first touch; verify-delta refuses a changed kani file with an
+  unmanifested harness). (c) verify-delta.sh upgrades: the bill now
+  derives from CHANGED SOURCE REGIONS — a hunk-line state machine
+  maps changed lines to owning fns on BOTH diff sides (generic-fn
+  signatures included; comments/attrs dropped — comment-only edits
+  pull nothing; mod/struct/const/macro lines route to a file-level
+  fallback), a changed fn pulls every manifest harness naming it, a
+  changed harness body pulls itself, uncovered fns keep the
+  conservative same-file pull. (d) THE PROOF-IT-WORKS: the round's
+  own HEAD~1 derivation produced the bill with per-harness reasons —
+  10 harnesses (the 8 new shards + 2 conservative over-pulls from
+  comment-region/brace realignment attribution, both previously
+  green, both cheap; `run_microtile_scalar_iq4xs`'s body-only edit
+  correctly pulled via the region map where name-grep would have
+  missed it).
+- **(4) THE KANI BILL RESULT (fishtank, ulimit -v 33400000, probe-first
+  one at a time, load recorded in the probe logs). 9/10 VERIFICATION
+  SUCCESSFUL:**
+  - microtile_corr_subblock_no_overflow (the MAC atom: |corr| <=
+    524,288 for ALL u8 x i8), microtile_epilogue_term_compose (the
+    scale*corr compose <= 16,777,216 at the PRODUCTION seam),
+    **microtile_cell_all_payload_no_overflow — the per-(i,j)-cell
+    carve-up VERIFIED (~60 s under load 28, 512 fully-symbolic
+    payload bytes): the recorded consolidation-trigger conjecture is
+    PROVEN, the e2cca6f five-cut boundary is broken exactly as its
+    own entry point predicted**, driver_macrotile_partition_bounds,
+    driver_span_blocks_window_bounds, src0_span_check_accepts_valid_
+    windows, driver_choose_win_n_shapes + iq4xs_window_stride_index_
+    safety (the two over-pulls), and — after two reshapes —
+    driver_dst_write_range_safety (6 s final form).
+  - THREE harness-calibration finds, all recorded in the harness
+    docs: (i) the epilogue shard's fully-symbolic d0 trips Kani's
+    NaN-on-multiplication property check — fenced to FINITE d0
+    (production d0 is f16_to_f32 of a weight scale; NaN payload
+    weights are out of contract); (ii) RELATIONAL assumes compute
+    their sums on unconstrained atoms and overflow BEFORE the
+    relation can exclude them — atomic range assumes FIRST (the
+    dst shard's "attempt to add with overflow" at its own assume
+    lines); (iii) symbolic x symbolic usize multipliers in asserts
+    bit-blast to 13-bit multiplier circuits — keep one multiply
+    side CONSTANT (the production form: n is a per-call constant).
+  - **THE ONE BOUNDARY: the storeback component (run_microtile's
+    acc write-back), SHARPENED.** The symbolic-anchor form died at
+    the 240 s probe (256 writes across symbolic anchors = 256 x
+    1024-way ite-trees); the reshaped all-CONCRETE corner-anchor
+    form STILL died at a 900 s cap — isolating the wall as
+    soft-float op VOLUME (~256 cells x ~18 bit-precise IEEE ops per
+    call, value- and payload-INDEPENDENT), which retroactively
+    decomposes the five-cut "~10K nonlinear-term surface" into
+    symbolic-product terms (cuts 1-5) + this residual. The harness
+    is DELETED (a red #[kani::proof] breaks the CI gate; the
+    e2cca6f precedent) with the coverage map in the microtile.rs
+    NOTE + the manifest comment: index safety via const-generic
+    pins, write containment + accumulation values via the unit
+    tests (pad-zero, fold-mirror) + driver_band_table's full-matrix
+    arms + compare_gemm (any stray write breaks the dst
+    discrimination), the cell-level fold safety via the three
+    VERIFIED shards. Consolidation trigger: a Kani/CBMC soft-float
+    constant-folding change.
+- **(5) GATES.** kernels --lib **631/0** (2 ignored) at the
+  seam-extraction commit, the tiled subset 31/0 re-verified at the
+  final tip — the bit-identity gates
+  microtile_scalar_fold_matches_doc_formula + driver_band_table pin
+  the seam extraction); the manifest completeness check +
+  negative-tested (a removed row REFUSES naming the harness); the
+  verify-delta derivation run per (3d); the 8B + 0.5B benches per
+  (0)-(1b), ALL arms measured at recorded quiet windows (ambient
+  3.3-4.0). FISHTANK: 9/10 harnesses
+  VERIFIED + the recorded boundary (4).
+  Workspace -bench-gpu and the full kani suite remain MERGE-BATTERY
+  debt per the standing scope-override contract.
+- **(6) RECORDED FRICTIONS.** (a) the loadavg guard: /proc/loadavg is
+  space-separated (no commas) AND load is a decimal — `[ x -gt 4 ]`
+  is doubly broken (whole-line cut + integer compare); the fix is
+  awk '{exit !($1 > 4)}'; the first benched arm ran unguarded at a
+  de-facto quiet 4.16 and was superseded by the clean rerun; (b) I
+  REPEATED the IQ-1-recorded pgrep/pkill self-match class (the
+  pattern in my own ssh command killed my session) — use pgrep -x or
+  PID-exact kills; (c) the warmup of the first clean default arm was
+  contaminated by my own dying graceful-shutdown server (63.4 s
+  warmup vs 62.6 s steady reps — the reps are the measurement);
+  (d) between-arm load: a 16-thread arm needs ~1-2 min to decay out
+  of the 1-min average — 5 s of settle skipped four arms at 6.76 of
+  mostly SELF-load; the wait_quiet(15-min-cap) pattern is the
+  recorded fix; (e) the HF->GGUF converter lives at the repo ROOT in
+  current llama.cpp and needs a torch+gguf+transformers+
+  sentencepiece venv (/data/iqbench/venv-convert, recorded);
+  (f) the 0.5B quantization's 144/290 fallback (hidden 896 not
+  QK_K-divisible) — llama-quantize's WARNING line is the tell.
+- **(7) RECORDED FOLLOW-UPS.** (a) a fully-IQ4_XS
+  0.5B is NOT worth re-quantizing (hidden 896 blocks it top to
+  bottom — the shape caveat is the model's, not the recipe's);
+  (b) a
+  fully-IQ4_XS 8B re-quant (--output-tensor-type IQ4_XS etc.) to
+  move the untiled lm_head fraction INTO the tiled surface — the
+  cleanest single lever the decomposition names (~+9 s of scalar
+  GEMM per forward at stake); (c) the scaffolding wave candidate's
+  own design round (the wave-2 item (2) above); (d) the avx-512
+  lane decision now has a measured host (fishtank); (e) the
+  17.2/56/112 rung-bar calibration note LANDED in the design doc's
+  perf-ladder section (composite bars read via the bisected
+  GEMM-slice arm triple; absolute composites calibrate the scaffold
+  until the wave-2 leg lands).
+
+
 UNPACK SPIKE, delivered in full per docs/iq-tiled-design.md's own fence:
 the shared tile structs + per-format scalar unpackers for IQ4_XS complete
 AND the full grid family, identity-pinned five ways (proptest bit-exact

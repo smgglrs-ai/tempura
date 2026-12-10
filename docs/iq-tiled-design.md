@@ -87,6 +87,21 @@ STRETCH: approach 112 (narrow path, unroll tuning, VNNI band arm).
 Gates per round: the seven artifacts + ppl-gate on Qwen3.6-27B-IQ4_XS
 tempura/cpu vs llama/cpu.
 
+CALIBRATION NOTE (2026-12-10l, the composite-rung demonstration): the
+17.2/56/112 bars are COMPOSITE pp512 bars, but the composite is
+scaffold-dominated in this engine on BOTH archs measured (75% of the
+hybrid-27B forward, ~95% of the dense-8B forward — the non-GEMM
+attention/norm/rope CPU-reference paths + the untiled weight fraction;
+tempura tiled 8.17 vs llama SIMD-only 74.08 vs llama tiled 370.07
+pp512 on llama-3.1-8B-IQ4_XS). The GEMM slice the tiled wave owns is
+CLOSED (verified bit-exact, 14-19x) and can move the composite only
+by its ~5-25% share; composite bars therefore CALIBRATE THE GEMM WORK
+ONLY via the bisected GEMM-slice deltas (the untiled/scalar-tiled/
+tiled arm triple), never as absolute tok/s. Reaching the composite
+class itself requires the non-GEMM x86 SIMD leg (the wave-2
+scaffolding candidate, the 2026-12-10l decomposition). The bars stay
+as written for the GEMM-slice reading of the discriminator A/B.
+
 ## Format coverage (owner-approved)
 
 IQ4_XS first (simplest op: 4-bit LUT, no grid/sign machinery, Wmax=127 ->
