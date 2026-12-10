@@ -476,12 +476,17 @@ SwapIn ==
   no double-allocation (the target was free, becomes owned; the
   source was owned, becomes free).
 *)
+\* The CANDIDATE placement after moving r from b to p is computable
+\* in the CURRENT state (the move is deterministic given (r, p)) -- so
+\* the strict-improvement guard never needs a primed value as a
+\* parameter (TLC cannot pass owner' to an operator; found the hard
+\* way, "owner is either undefined or not an operator").
 Compact(r, p) ==
     /\ r \in running
     /\ IsFreeRun(p, RunLen(r))
     /\ LET b == RunStart(r)
        IN /\ p # b
-          /\ LargestRunIn(owner') > LargestRunIn(owner)
+          /\ LargestRunIn(MoveRun(r, b, p)) > LargestRunIn(owner)
           /\ owner' = MoveRun(r, b, p)
           /\ UNCHANGED <<queue, preempted, running, swapped, completed,
                           failed, kv_slots_used>>
