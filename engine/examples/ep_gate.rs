@@ -266,8 +266,15 @@ fn main() {
                         (0..k).map(|i| (t * 7 + i * 5) % n_experts).collect()
                     })
                     .collect();
+            let input_i: Vec<f32> = (t0..t0 + m_i)
+                .flat_map(|t| {
+                    (0..h).map(move |j| {
+                        tp_ring::schedule::prng_f32(0xC0FFEE + a.world as u64, t as u32, j)
+                    })
+                })
+                .collect();
             let mut rows = vec![0f32; m_i * h];
-            ep.dispatch(&input[..m_i * h], m_i, n_experts, &selected, &mut rows)
+            ep.dispatch(&input_i, m_i, n_experts, &selected, &mut rows)
                 .unwrap();
             // dispatch integrity: received rows are the home's bytes
             for t in 0..m_i {
