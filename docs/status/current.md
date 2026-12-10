@@ -271,6 +271,23 @@ Commit 94177ca (code) + this entry (docs).)**
   routing docs re-pointed; gates kernels --lib 602/0 (+1 wiring
   test), crossval 52/52 STRICT, kernel-verify 46/46, warning-neutral
   (35 baseline).**
+- **(9) ITEM-B RUN RECORD (2026-12-10, the 04:04Z window, load 1.19,
+  worktree synced to abae552): the 2 staged harnesses RAN under the
+  ulimit protocol and BOTH FAILED TO VERIFY — a harness-calibration
+  find, NOT a production bug. (a) `q4k_dot_q8_scalar_no_panic` FAIL in
+  38s: 14/261 checks, ALL the Kani NaN property class at
+  quantized.rs:1060-1063 (the d*sc*a_scale*idot / dmin*m*gsum
+  epilogue) — the unconstrained `kani::any()` f32 a_scale+gsums admit
+  inf/nan (even finite full-range f32 can overflow then inf-inf); the
+  production contract is the proptest bound (|a*d*sc*q| <=
+  65504*128*32). (b) `q6k_dot_block_no_panic` TIMED OUT at 3600s:
+  the 256-element symbolic-f32 VCC explosion (16733 VCCs, ~56s per
+  solver instance, first SAT = the same NaN class). Both stay
+  staged+UNVERIFIED; the recorded fix class (production-bounded
+  `kani::assume` inputs, the 12-10c CBMC-wall discipline) is the next
+  window's item — NOT executed this round. Fishtank left clean (no
+  cbmc/cargo residue, timeout kill propagated; load re-closed to
+  ~18 after the window).**
 
 **STATUS 2026-12-10e (branch `ggml-displace` — THE WAVE-2 OPENER, both
 delivered legs: (A) the DEAD-CODE DISPOSITION EXECUTED — all ten
