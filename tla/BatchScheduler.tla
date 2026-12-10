@@ -7,9 +7,16 @@
     - preempted: evicted requests waiting for re-admission (higher priority)
     - running:   active sequences holding a KV-cache slot
 
-  Each running sequence holds exactly one CONTIGUOUS page run of
-  PAGE_RUN pages inside a PAGE_COUNT-page universe (owner[p]);
-  swapped and queued sequences own no pages.
+  Each running sequence holds exactly one CONTIGUOUS page run inside a
+  PAGE_COUNT-page universe (the owner function); swapped and queued
+  sequences own no pages.  Run lengths are HETEROGENEOUS (SMALL_LEN /
+  LARGE_LEN classes, SMALL_RUNS carries the class assignment): the
+  2026-12-10 first cut used one uniform length and TLC action coverage
+  came back Compact 0:0 -- with uniform runs every fragmentation state
+  that blocks admission (no run of need-length) also has no hole that
+  fits ANY victim, so compaction was unreachable in the model.  The
+  real allocator relocates SMALLER runs into holes; the two-class
+  geometry reproduces exactly that.
 
   Invariants proved:
     KvUsageInvariant    -- kv_slots_used tracks Cardinality(running) exactly
@@ -20,11 +27,11 @@
     CompletedNeverRunning -- completed requests never re-appear in queues
     FailedTerminal      -- failed requests never re-appear anywhere
     PagesWellFormed     -- every running sequence owns EXACTLY one
-                           contiguous PAGE_RUN-page run; free pages are
-                           owned by nobody; allocated pages are conserved
-                           (allocated == |running| * PAGE_RUN -- page
-                           conservation + no double-allocation: the count
-                           identity forces pairwise-disjoint runs)
+                           contiguous run of its class length; free pages
+                           are owned by nobody; allocated pages are
+                           conserved (the class-sum identity forces the
+                           runs pairwise disjoint: an overlap would shrink
+                           the distinct-page count below the sum)
 
   Liveness properties:
     AllEventuallyResolved -- with fairness, every enqueued request
@@ -46,25 +53,22 @@
                              no compacting move cannot resume a swapped
                              sequence, so the honest resolution set adds
                              `failed` -- the engine's stall timeout
-                             covers swapped ids exactly the same way.)
+                             covers swapped ids exactly the same way,
+                             server/src/engine_task.rs stalled_ids keys
+                             on the request payload, not the state.)
 
   Implementation divergences documented by earlier rounds
   (2026-12-08d GuideLLM livelocks, fixed in server/src/engine_task.rs):
     1. The original model's KV slots were FUNGIBLE counters.  This
        extension replaces the abstraction with the real structure:
-       CONTIGUOUS page runs, so "free pages >= PAGE_RUN" (the count)
-       does NOT imply HasRun(PAGE_RUN) (an allocation can succeed).
-       The Admit/SwapIn guards are contiguity-gated exactly like the
+       CONTIGUOUS page runs, so "free pages >= run length" (the count)
+       does NOT imply HasRun (an allocation can succeed).  The
+       Admit/SwapIn guards are contiguity-gated exactly like the
        implementation's largest-free-run gates.
     2. The model's Admit is ATOMIC (queue -> running, run granted);
        the implementation's admission is two-phase (scheduler admit ->
        engine run allocation) and can fail downstream.  The FailWaiting
-       edge bounds the retry (the stall timeout).  The 2026-12-10
-       compaction round adds the third leg the implementation gained:
-       COMPACT -- relocate one running sequence's pages to coalesce
-       free space (the deferral signature: enough total free pages, no
-       contiguous run; a strictly-coalescing move restores Admit/SwapIn
-       enabledness without evicting anyone).
+       edge bounds the retry (the stall timeout).
 
   Compaction (2026-12-10, the livelock round's structural follow-up --
   server/src/engine_task.rs try_compaction / engine/src/gpu_page_pool.rs
@@ -72,19 +76,18 @@
     - Moves ONE running sequence's run to a free location; running
       sets, kv_slots_used, and every queue are UNCHANGED (no session
       loses tokens, no slot accounting changes -- only the physical
-      placement).
-    - Guarded by the exact deferral signature: the count suffices but
-      no contiguous run fits (~HasRun(PAGE_RUN)) AND somebody needs
-      the space (a queued, preempted, or swapped request exists).
+      placement; page conservation is PagesWellFormed).
+    - Guarded by the exact deferral signature: a queued, preempted or
+      swapped WAITER exists whose run length has no contiguous run,
+      while some free pages exist (the 2026-12-08d log shape: "need 320
+      pages, 368 free, largest contiguous run 48").
     - Policy: a move must STRICTLY increase LargestFreeRun (the
       implementation's best-coalescing-yield / anti-churn filter --
-      a non-improving move is churn, and strict increase bounds
-      consecutive compactions at PAGE_COUNT, so WF(COMPACT) restores
-      HasRun(PAGE_RUN) -- and with it Admit/SwapIn enabledness --
-      whenever a compacting move EXISTS.  Where none exists, the
-      failure edges (FailWaiting / FailSwapped) resolve the wait,
-      matching the engine (compaction is only attempted where
-      plan_compaction returns a victim).
+      strict increase bounds consecutive compactions, so WF(COMPACT)
+      restores a serviceable run whenever a compacting move EXISTS at
+      all; where none exists, FailWaiting / FailSwapped resolve the
+      wait, matching the engine: plan_compaction returns None and the
+      deferral/stall path stands).
 *)
 
 EXTENDS Naturals, Sequences, FiniteSets
@@ -98,14 +101,24 @@ CONSTANTS
                     \* modeled as a set -- TLC's cfg format cannot
                     \* assign function values)
     PAGE_COUNT,     \* 2026-12-10 extension: total pages in the universe
-    PAGE_RUN        \* pages in one running sequence's contiguous run
+    SMALL_RUNS,     \* requests whose KV run is the SMALL class
+    SMALL_LEN,      \* pages in a SMALL run
+    LARGE_LEN       \* pages in a LARGE run
 
 ASSUME KV_SLOTS_MAX \in Nat /\ KV_SLOTS_MAX >= 1
 ASSUME MAX_BATCH_SIZE \in Nat /\ MAX_BATCH_SIZE >= 1
 ASSUME IsFiniteSet(REQ_IDS) /\ REQ_IDS # {}
 ASSUME UNFITTABLE \subseteq REQ_IDS
-ASSUME PAGE_RUN \in Nat /\ PAGE_RUN >= 1
-ASSUME PAGE_COUNT \in Nat /\ PAGE_COUNT >= KV_SLOTS_MAX * PAGE_RUN
+ASSUME SMALL_LEN \in Nat /\ SMALL_LEN >= 1
+ASSUME LARGE_LEN \in Nat /\ LARGE_LEN >= SMALL_LEN
+ASSUME SMALL_RUNS \subseteq REQ_IDS
+ASSUME PAGE_COUNT \in Nat /\ PAGE_COUNT >= KV_SLOTS_MAX * LARGE_LEN
+
+\* A request's KV run length (page class).
+RunLen(r) == IF r \in SMALL_RUNS THEN SMALL_LEN ELSE LARGE_LEN
+
+\* The largest run any request could need.
+MaxRunLen == LARGE_LEN
 
 -----------------------------------------------------------------------------
 VARIABLES
@@ -122,9 +135,10 @@ VARIABLES
     kv_slots_used, \* Integer count of allocated KV slots (= |running|)
     owner          \* 2026-12-10 extension: owner[p] for p in
                    \* 0..PAGE_COUNT-1 is the running request id holding
-                   \* page p, or the sentinel FREE_PAGE when it is free.  Every
-                   \* running sequence holds exactly one CONTIGUOUS
-                   \* run of PAGE_RUN pages (PagesWellFormed).
+                   \* page p, or the sentinel FREE_PAGE when it is free.
+                   \* Every running sequence holds exactly one
+                   \* contiguous run of RunLen(r) pages
+                   \* (PagesWellFormed).
 
 vars == <<queue, preempted, running, swapped, completed, failed, kv_slots_used, owner>>
 
@@ -181,13 +195,13 @@ AllocatedPages == Cardinality({p \in 0..(PAGE_COUNT-1) : owner[p] # FREE_PAGE})
 
 \* The unique base page of r's run (PagesWellFormed guarantees it)
 RunStart(r) ==
-    CHOOSE p \in 0..(PAGE_COUNT - PAGE_RUN) :
-        \A i \in 0..(PAGE_RUN-1) : owner[p + i] = r
+    CHOOSE p \in 0..(PAGE_COUNT - RunLen(r)) :
+        \A i \in 0..(RunLen(r)-1) : owner[p + i] = r
 
-\* owner' when r takes the fresh run at [p, p+PAGE_RUN)
+\* owner' when r takes the fresh run at [p, p+RunLen(r))
 GiveRun(r, p) ==
     [q \in 0..(PAGE_COUNT-1) |->
-        IF q \in {p + i : i \in 0..(PAGE_RUN-1)} THEN r ELSE owner[q]]
+        IF q \in {p + i : i \in 0..(RunLen(r)-1)} THEN r ELSE owner[q]]
 
 \* owner' when r's pages are all returned to the free universe
 TakeRun(r) ==
@@ -195,11 +209,11 @@ TakeRun(r) ==
 
 \* owner' when r relocates from base b to base p (compaction: the
 \* target pages were free, the source pages become free -- exactly
-\* PAGE_RUN pages move, none are created or destroyed)
+\* RunLen(r) pages move, none are created or destroyed)
 MoveRun(r, b, p) ==
     [q \in 0..(PAGE_COUNT-1) |->
-        IF q \in {b + i : i \in 0..(PAGE_RUN-1)} THEN FREE_PAGE
-        ELSE IF q \in {p + i : i \in 0..(PAGE_RUN-1)} THEN r
+        IF q \in {b + i : i \in 0..(RunLen(r)-1)} THEN FREE_PAGE
+        ELSE IF q \in {p + i : i \in 0..(RunLen(r)-1)} THEN r
         ELSE owner[q]]
 
 -----------------------------------------------------------------------------
@@ -257,15 +271,18 @@ BatchSizeBound ==
     Cardinality(running) <= MAX_BATCH_SIZE
 
 \* Page conservation + no double-allocation + no session loses pages:
-\* every running sequence owns EXACTLY one contiguous PAGE_RUN-page
-\* run, only running sequences own pages, and the allocated total is
-\* conserved (the cardinality identity forces pairwise-disjoint runs --
-\* an overlap would shrink the distinct-page count below
-\* |running| * PAGE_RUN).
+\* every running sequence owns EXACTLY one contiguous run of its class
+\* length, only running sequences own pages, and the allocated total is
+\* the sum of the class lengths (TLC-expressible integer arithmetic --
+\* the cardinality identity forces pairwise-disjoint runs: an overlap
+\* would shrink the distinct-page count below the sum).
 PagesWellFormed ==
-    /\ AllocatedPages = Cardinality(running) * PAGE_RUN
+    /\ AllocatedPages =
+           Cardinality(running \cap SMALL_RUNS) * SMALL_LEN
+           + (Cardinality(running) - Cardinality(running \cap SMALL_RUNS))
+             * LARGE_LEN
     /\ \A r \in running :
-           Owns(r) = {RunStart(r) + i : i \in 0..(PAGE_RUN-1)}
+           Owns(r) = {RunStart(r) + i : i \in 0..(RunLen(r)-1)}
     /\ \A p \in 0..(PAGE_COUNT-1) : owner[p] # FREE_PAGE => owner[p] \in running
 
 \* Conjunction of all safety properties (checked by TLC as INVARIANT)
@@ -312,10 +329,11 @@ Enqueue(r) ==
 (*
   Admit: move the head of preempted (if non-empty) or queue into running,
   provided a KV slot is free, the batch is not full, AND a CONTIGUOUS
-  free run exists (the contiguity gate: free-page count alone does not
-  imply an allocation can succeed -- the 2026-12-08d admission-requeue
-  storm; a blocked admit with sufficient total pages is exactly the
-  deferral signature that triggers compaction).
+  free run of THE REQUEST'S class length exists (the contiguity gate:
+  free-page count alone does not imply an allocation can succeed -- the
+  2026-12-08d admission-requeue storm; a blocked admit with sufficient
+  total pages is exactly the deferral signature that triggers
+  compaction).
 
   Models admit_new_requests: preempted is drained before pending.
   Swapped sequences take precedence over NEW admissions -- the guard
@@ -325,32 +343,32 @@ AdmitFromPreempted ==
     /\ preempted # <<>>
     /\ Cardinality(running) < MAX_BATCH_SIZE
     /\ FreeSlots > 0
-    /\ HasRun(PAGE_RUN)
     /\ swapped = {}
     /\ LET r == Head(preempted)
-       IN /\ \E p \in 0..(PAGE_COUNT - PAGE_RUN) :
-               IsFreeRun(p, PAGE_RUN)
+       IN /\ HasRun(RunLen(r))
+          /\ \E p \in 0..(PAGE_COUNT - RunLen(r)) :
+               IsFreeRun(p, RunLen(r))
                /\ running'       = running \cup {r}
                /\ preempted'     = Tail(preempted)
                /\ kv_slots_used' = kv_slots_used + 1
                /\ owner'         = GiveRun(r, p)
-           /\ UNCHANGED <<queue, swapped, completed, failed>>
+          /\ UNCHANGED <<queue, swapped, completed, failed>>
 
 AdmitFromQueue ==
     /\ preempted = <<>>
     /\ queue # <<>>
     /\ Cardinality(running) < MAX_BATCH_SIZE
     /\ FreeSlots > 0
-    /\ HasRun(PAGE_RUN)
     /\ swapped = {}
     /\ LET r == Head(queue)
-       IN /\ \E p \in 0..(PAGE_COUNT - PAGE_RUN) :
-               IsFreeRun(p, PAGE_RUN)
+       IN /\ HasRun(RunLen(r))
+          /\ \E p \in 0..(PAGE_COUNT - RunLen(r)) :
+               IsFreeRun(p, RunLen(r))
                /\ running'       = running \cup {r}
                /\ queue'         = Tail(queue)
                /\ kv_slots_used' = kv_slots_used + 1
                /\ owner'         = GiveRun(r, p)
-           /\ UNCHANGED <<preempted, swapped, completed, failed>>
+          /\ UNCHANGED <<preempted, swapped, completed, failed>>
 
 Admit == AdmitFromPreempted \/ AdmitFromQueue
 
@@ -401,11 +419,11 @@ SwapOut ==
            /\ UNCHANGED <<queue, preempted, completed, failed>>
 
 (*
-  SwapIn: resume a swapped sequence into a free CONTIGUOUS run.
-  The contiguity gate is the 2026-12-10 change: the implementation's
-  swap-in allocates a contiguous page run, so the count-based
-  "slot free" guard the original model used can hold while the
-  resume is impossible (fragmentation).  Compaction (below) is the
+  SwapIn: resume a swapped sequence into a free CONTIGUOUS run of its
+  class length.  The contiguity gate is the 2026-12-10 change: the
+  implementation's swap-in allocates a contiguous page run, so the
+  count-based "slot free" guard the original model used can hold while
+  the resume is impossible (fragmentation).  Compaction (below) is the
   restoration mechanism; where no compacting move exists the stall
   timeout resolves the swapped sequence (FailSwapped).
 *)
@@ -413,10 +431,10 @@ SwapIn ==
     /\ swapped # {}
     /\ Cardinality(running) < MAX_BATCH_SIZE
     /\ FreeSlots > 0
-    /\ HasRun(PAGE_RUN)
     /\ \E r \in swapped :
-           /\ \E p \in 0..(PAGE_COUNT - PAGE_RUN) :
-               IsFreeRun(p, PAGE_RUN)
+           /\ HasRun(RunLen(r))
+           /\ \E p \in 0..(PAGE_COUNT - RunLen(r)) :
+               IsFreeRun(p, RunLen(r))
                /\ running'       = running \cup {r}
                /\ swapped'       = swapped \ {r}
                /\ kv_slots_used' = kv_slots_used + 1
@@ -430,28 +448,25 @@ SwapIn ==
   the request keeps running from its (moved) pages.
 
   Guards (the implementation's trigger policy, abstracted):
-    - ~HasRun(PAGE_RUN): admission is FRAGMENTATION-blocked (the
-      deferral signature -- free pages may well suffice by count);
-    - somebody needs the space: a queued, preempted, or swapped
-      request exists;
+    - a queued, preempted, or swapped WAITER exists whose run length
+      has NO contiguous run (the deferral signature -- free pages may
+      well suffice by count);
     - the move strictly increases LargestFreeRun: the
       best-coalescing-yield filter.  A non-improving move is pure
-      churn, and strict increase bounds consecutive compactions
-      (at most PAGE_COUNT), so WF(COMPACT) eventually restores
-      HasRun(PAGE_RUN) -- and with it Admit/SwapIn enabledness --
-      whenever a compacting move EXISTS at all.
+      churn, and strict increase bounds consecutive compactions, so
+      WF(COMPACT) eventually restores a serviceable run -- and with it
+      Admit/SwapIn enabledness -- whenever a compacting move EXISTS
+      at all.
 
   Invariants carried by PagesWellFormed: page conservation (exactly
-  PAGE_RUN pages move, none created/destroyed), no session loses
+  RunLen(r) pages move, none created/destroyed), no session loses
   tokens (running/queues/slot counts UNCHANGED, the run stays whole),
   no double-allocation (the target was free, becomes owned; the
   source was owned, becomes free).
 *)
 Compact(r, p) ==
     /\ r \in running
-    /\ ~HasRun(PAGE_RUN)
-    /\ (queue # <<>> \/ preempted # <<>> \/ swapped # {})
-    /\ IsFreeRun(p, PAGE_RUN)
+    /\ IsFreeRun(p, RunLen(r))
     /\ LET b == RunStart(r)
        IN /\ p # b
           /\ LargestFreeRun' > LargestFreeRun
@@ -459,7 +474,16 @@ Compact(r, p) ==
           /\ UNCHANGED <<queue, preempted, running, swapped, completed,
                           failed, kv_slots_used>>
 
-CompactAction == \E r \in running, p \in 0..(PAGE_COUNT - PAGE_RUN) : Compact(r, p)
+\* Somebody waiting whose run length has no contiguous run (the
+\* two-class generalization of the uniform model's ~HasRun(PAGE_RUN)):
+\* the exact deferral signature the engine logs.
+WaiterBlockedByFragmentation ==
+    \E w \in (SeqToSet(queue) \cup SeqToSet(preempted) \cup swapped) :
+        ~HasRun(RunLen(w))
+
+CompactAction ==
+    /\ WaiterBlockedByFragmentation
+    /\ \E r \in running, p \in 0..(PAGE_COUNT - MaxRunLen) : Compact(r, p)
 
 (*
   Reject (2026-12-08 extension): a WAITING request whose peak demand
@@ -485,24 +509,24 @@ Reject(r) ==
   FailWaiting (2026-12-08 extension): a waiting request whose
   admission is currently blocked (pool saturated, batch full, the
   swapped-first guard holding, or -- 2026-12-10 -- fragmentation with
-  no compacting move) may FAIL after waiting too long: the engine's
-  stall timeout (TEMPURA_ENGINE_STALL_TIMEOUT_SECS).  This edge is
-  what makes the resolves-never-hangs contract true in the real
-  system: the implementation's admission is two-phase and CAN fail
-  downstream.  Without a bound, a saturated pool admit/requeue-spins
-  forever meeting WF(Admit) in letter while making zero progress
-  (the 3.1M-line requeue storm).
+  no compacting move for its class) may FAIL after waiting too long:
+  the engine's stall timeout (TEMPURA_ENGINE_STALL_TIMEOUT_SECS).
+  This edge is what makes the resolves-never-hangs contract true in
+  the real system: the implementation's admission is two-phase and
+  CAN fail downstream.  Without a bound, a saturated pool
+  admit/requeue-spins forever meeting WF(Admit) in letter while
+  making zero progress (the 3.1M-line requeue storm).
 *)
-AdmissionBlocked ==
+AdmissionBlocked(r) ==
     \/ Cardinality(running) >= MAX_BATCH_SIZE
     \/ FreeSlots = 0
     \/ swapped # {}
-    \/ ~HasRun(PAGE_RUN)
+    \/ ~HasRun(RunLen(r))
 
 FailWaiting(r) ==
     /\ Fittable(r)
     /\ (InSeq(r, queue) \/ InSeq(r, preempted))
-    /\ AdmissionBlocked
+    /\ AdmissionBlocked(r)
     /\ queue'     = RemoveFromSeq(r, queue)
     /\ preempted' = RemoveFromSeq(r, preempted)
     /\ failed'    = failed \cup {r}
@@ -519,16 +543,14 @@ FailWaiting(r) ==
   request's progress marker stopped moving when it was swapped out),
   and the model must say so or SwappedEventuallyResumes is false.
 *)
-\* Is SwapIn enabled (for any swapped member)?  FailSwapped fires when
-\* a swapped sequence is held out by the negation of this.
-SwapInEnabled ==
+SwapInEnabled(r) ==
     /\ Cardinality(running) < MAX_BATCH_SIZE
     /\ FreeSlots > 0
-    /\ HasRun(PAGE_RUN)
+    /\ HasRun(RunLen(r))
 
 FailSwapped(r) ==
     /\ r \in swapped
-    /\ ~SwapInEnabled
+    /\ ~SwapInEnabled(r)
     \* The action: r fails out of the swapped tier.
     /\ swapped' = swapped \ {r}
     /\ failed'  = failed \cup {r}
