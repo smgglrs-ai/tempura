@@ -80,7 +80,7 @@ run_rank() { # rank host coord model log
             --tokens "$TOK" --decode "$DEC" --seg-bytes "$SEG" --slots "$SLOTS" > "$log" 2>&1 &
         pids+=($!)
     else
-        ssh "$host" "cd $W && mkdir -p $M/ep && BIN=$BIN r=$r n=$N coord=$coord model=$model tok=$TOK dec=$DEC seg=$SEG slots=$SLOTS env TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 \$BIN rank --rank \$r --world \$n --coord \$coord --model \$model --tokens \$tok --decode \$dec --seg-bytes \$seg --slots \$slots" > "$log" 2>&1 &
+        ssh "$host" "cd \"$W\" && export TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 && \"$BIN\" rank --rank $r --world $N --coord $coord --model \"$model\" --tokens $TOK --decode $DEC --seg-bytes $SEG --slots $SLOTS" > "$log" 2>&1 &
         pids+=($!)
     fi
 }
