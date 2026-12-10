@@ -1,0 +1,235 @@
+//! The IQ-1 AVX2 microtile -- the PRODUCTION arm of the tiled matmul,
+//! the sign-trick form of upstream `tiled_run_microtile_avx2` at the pin
+//! 279ba5e9 (ggml/src/ggml-cpu/tiled/tiled-kernel.cpp:226, the
+//! `BIAS != 0 && !ACTBIAS` arm -- IQ4_XS is the format whose Wmax=127
+//! overflows the act-bias correction, hence `maddubs(|w|, sign(q1, w))`).
+//!
+//! Integer content: IDENTICAL to the scalar arm, exactly (the flagship
+//! Verus equivalence): per subblock s,
+//!   maddubs(|w|, sign(q1, w)) pairs = |w_e| * (q1_e * sgn(w_e))
+//!   which sums pairwise to the exact i32 dot sum w_e * q1_e over the
+//!   32-element subblock (both operands <= 127 so the i16 pair products
+//!   never overflow: 2*127*127 < 32767), and
+//!   madd(scales16, pairsums) = scales[s] * (pair sums) exact in i32
+//!   (|scale| <= 32 -> |scaled dot| <= 32 * 32 * 2*127*127 * ... well
+//!   under i32; the bounds are proven in ggml_tiled_unpack.rs).
+//!
+//! Fold vs the scalar arm (the reassociation class the registry row
+//! gates): the s-loop accumulates the scaled dots in EXACT i32 and the
+//! f32 conversion happens ONCE per slab (`d0 * cvt(s1)`), versus the
+//! scalar arm's per-subblock `d0 * (scale*corr) as f32` f32
+//! accumulation. Both then `buf += d1 * partial` (FMA here).
+//!
+//! `fma` is in the target-feature enable set on purpose (the FMA-round
+//! lesson: without it rustc cannot fuse the epilogue and emits call+
+//! vzeroupper overhead; the family precedent is vec_dot_avx2).
+
+use super::tile::{MICRO, TileAcc, TileSrc0, TileSrc1};
+use super::unpack::NB_IQ4_XS;
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
+/// Runtime gate (the family precedent: runtime detection + forced pub
+/// entries for the verification arms). Cached by the driver's OnceLock.
+#[cfg(target_arch = "x86_64")]
+pub fn tiled_avx2_supported() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
+/// The AVX2 sign-trick microtile. See the module docs for the arithmetic
+/// contract; the loop structure mirrors upstream (i-outer over the 16
+/// src0 rows, then two 8-column groups, then the 8-subblock sweep, then
+/// the hadd-tree epilogue).
+///
+/// # Safety
+/// AVX2+FMA must be available at runtime (the caller gates on
+/// [`tiled_avx2_supported`]); the intrinsics are `#[target_feature]`-gated.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub unsafe fn run_microtile_avx2_iq4xs(
+    t0: &TileSrc0<256, 1, NB_IQ4_XS>,
+    t1: &TileSrc1<256, 1>,
+    i0: usize,
+    j0: usize,
+    acc: &mut TileAcc,
+) {
+    const GROUP: usize = 8; // src1 rows per group (one YMM per accumulator)
+
+    // The 16 src1 row base pointers (hoisted: upstream recomputes them
+    // per (i, g); the loads must see the same bytes either way).
+    let mut q1_row: [*const i8; MICRO] = [std::ptr::null(); MICRO];
+    for t in 0..MICRO {
+        q1_row[t] = t1.q[j0 + t][0].as_ptr();
+    }
+
+    for i in 0..MICRO {
+        let ar = i0 + i;
+        let d0 = t0.d[0][ar];
+        let q0 = t0.q[ar][0].as_ptr();
+        let scales = &t0.scales[ar][0];
+        let acc_row = acc.v[ar].as_mut_ptr();
+
+        for g in (0..MICRO).step_by(GROUP) {
+            // eight column accumulators, per upstream's acc[GROUP]
+            let mut accv = [_mm256_setzero_si256(); GROUP];
+            for s in 0..NB_IQ4_XS {
+                // SAFETY: q0 + s*32 is 32B-aligned (the tile is
+                // #[repr(align(64))] and every q row offset is a
+                // multiple of 256), but we use unaligned loads -- the
+                // guarantees make them alignment-preferring, and no UB
+                // either way.
+                let q0_32 = _mm256_loadu_si256(q0.add(s * 32) as *const __m256i);
+                // debiased weight w = q0 - 128, then the sign trick:
+                // ax = |w| (unsigned, fits maddubs' u8 operand),
+                // sign(q1, w) = q1 * sgn(w) lane-wise; their maddubs
+                // product sums to sum w*q1 exactly (see module docs).
+                let w = _mm256_sub_epi8(q0_32, _mm256_set1_epi8(-128));
+                let ax = _mm256_sign_epi8(w, w);
+                let scales16 = _mm256_set1_epi16(scales[s] as i16);
+                for t in 0..GROUP {
+                    let q1_32 =
+                        _mm256_loadu_si256(q1_row[g + t].add(s * 32) as *const __m256i);
+                    let product = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(q1_32, w));
+                    accv[t] = _mm256_add_epi32(accv[t], _mm256_madd_epi16(scales16, product));
+                }
+            }
+
+            // Reduce the eight accumulators to column sums in
+            // acc[0]..acc[7] order, with additions modulo 2^32 -- the
+            // upstream hadd tree verbatim.
+            let ab = _mm256_hadd_epi32(accv[0], accv[1]);
+            let cd = _mm256_hadd_epi32(accv[2], accv[3]);
+            let ef = _mm256_hadd_epi32(accv[4], accv[5]);
+            let gh = _mm256_hadd_epi32(accv[6], accv[7]);
+            let abcd = _mm256_hadd_epi32(ab, cd);
+            let efgh = _mm256_hadd_epi32(ef, gh);
+            let lo = _mm256_permute2x128_si256::<0x20>(abcd, efgh);
+            let hi = _mm256_permute2x128_si256::<0x31>(abcd, efgh);
+            let s1_vec = _mm256_add_epi32(lo, hi);
+
+            // epilogue: one i32 -> f32 per column, d0 once, d1-folded FMA
+            // into the accumulator
+            let src1_d_vec = _mm256_loadu_ps(t1.d[0][j0 + g..].as_ptr());
+            let res_vec = _mm256_mul_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(s1_vec));
+            let buf_ptr = acc_row.add(j0 + g);
+            let current = _mm256_loadu_ps(buf_ptr);
+            // SAFETY: 8 f32 at (j0+g) multiple of 8 inside a 256-wide row
+            let updated = _mm256_fmadd_ps(res_vec, src1_d_vec, current);
+            _mm256_storeu_ps(buf_ptr, updated);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::microtile::run_microtile_scalar_iq4xs;
+    use super::super::tile::TileAcc;
+    use super::super::unpack::{unpack_iq4_xs, unpack_src1_q8_k};
+    use super::*;
+    use crate::ggml::blocks::{BlockIQ4XS, BlockQ8K};
+    use crate::ggml::helpers::f32_to_f16;
+
+    fn make_blocks(seed: u64, n_blocks: usize) -> Vec<BlockIQ4XS> {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        (0..n_blocks)
+            .map(|_| BlockIQ4XS {
+                d: f32_to_f16(0.05 + rng.random::<f32>() * 0.5),
+                scales_h: rng.random::<u16>(),
+                scales_l: std::array::from_fn(|_| rng.random::<u8>()),
+                qs: std::array::from_fn(|_| rng.random::<u8>()),
+            })
+            .collect()
+    }
+
+    /// avx2-vs-scalar-tiled over full 16x16 microtiles: the reassociation
+    /// class (identical exact-i32 slab content; f32 fold differences only).
+    /// Prints the measured band at this shape (the deterministic seed keeps
+    /// the printed number stable for the status entry).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn microtile_avx2_vs_scalar_band() {
+        if !tiled_avx2_supported() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let weights = make_blocks(4242, 256);
+        let acts: Vec<f32> = (0..64 * 256)
+            .map(|i| ((i as i64 * 2654435761).rem_euclid(65521) as f32 / 65521.0) - 0.5)
+            .collect();
+        let mut q8rows: Vec<Vec<BlockQ8K>> = Vec::new();
+        for r in 0..64 {
+            let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }]; // 1 slab
+            crate::ggml::quantize::quantize_row_q8_k(&acts[r * 256..(r + 1) * 256], &mut blocks);
+            q8rows.push(blocks);
+        }
+        let row_refs: Vec<&[BlockQ8K]> = q8rows.iter().map(|r| r.as_slice()).collect();
+
+        let mut t0: TileSrc0<256, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+        unpack_iq4_xs(&weights, 1, 256, &mut t0);
+        let mut t1: TileSrc1<256, 1> = TileSrc1::zeroed();
+        unpack_src1_q8_k(&row_refs, 0, 64, &mut t1);
+
+        // four 16x16 microtile positions incl. non-zero bases
+        for (i0, j0) in [(0usize, 0usize), (16, 16), (128, 32), (240, 48)] {
+            let mut a_s = TileAcc::zeroed();
+            let mut a_x = TileAcc::zeroed();
+            run_microtile_scalar_iq4xs(&t0, &t1, i0, j0, &mut a_s);
+            unsafe { run_microtile_avx2_iq4xs(&t0, &t1, i0, j0, &mut a_x) };
+            let mut max_rel = 0.0f32;
+            let mut max_abs = 0.0f32;
+            for i in 0..MICRO {
+                for j in 0..MICRO {
+                    let r = a_s.v[i0 + i][j0 + j];
+                    let o = a_x.v[i0 + i][j0 + j];
+                    let d = (r - o).abs();
+                    max_abs = max_abs.max(d);
+                    let rel = d / r.abs().max(1e-3);
+                    max_rel = max_rel.max(rel);
+                }
+            }
+            eprintln!(
+                "avx2 microtile @({i0},{j0}): max_abs={max_abs:.3e} max_rel={max_rel:.3e}"
+            );
+            assert!(max_rel <= 1e-4, "reassociation band exceeded: {max_rel:.3e}");
+        }
+    }
+
+    /// Determinism: the AVX2 arm is bit-stable across calls (the loads read
+    /// only the tiles; the hadd tree is fixed).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn microtile_avx2_deterministic() {
+        if !tiled_avx2_supported() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let weights = make_blocks(77, 16);
+        let acts: Vec<f32> = (0..16 * 256)
+            .map(|i| ((i as i64 * 48271).rem_euclid(8191) as f32 / 8191.0) - 0.3)
+            .collect();
+        let mut q8rows: Vec<Vec<BlockQ8K>> = Vec::new();
+        for r in 0..16 {
+            let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }];
+            crate::ggml::quantize::quantize_row_q8_k(&acts[r * 256..(r + 1) * 256], &mut blocks);
+            q8rows.push(blocks);
+        }
+        let row_refs: Vec<&[BlockQ8K]> = q8rows.iter().map(|r| r.as_slice()).collect();
+
+        let mut t0: TileSrc0<256, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+        let mut t1: TileSrc1<256, 1> = TileSrc1::zeroed();
+        unpack_iq4_xs(&weights, 1, 16, &mut t0);
+        unpack_src1_q8_k(&row_refs, 0, 16, &mut t1);
+
+        let mut a1 = TileAcc::zeroed();
+        let mut a2 = TileAcc::zeroed();
+        unsafe { run_microtile_avx2_iq4xs(&t0, &t1, 0, 0, &mut a1) };
+        unsafe { run_microtile_avx2_iq4xs(&t0, &t1, 0, 0, &mut a2) };
+        for i in 0..MICRO {
+            for j in 0..MICRO {
+                assert_eq!(a1.v[i][j].to_bits(), a2.v[i][j].to_bits());
+            }
+        }
+    }
+}

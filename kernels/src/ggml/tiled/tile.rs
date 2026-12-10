@@ -130,6 +130,14 @@ pub const IQ3_S_SPEC: TiledFormatSpec = TiledFormatSpec {
 ///
 /// Codes `q[r][s][e]` are the biased u8 plane; the debiased weight is
 /// `q - BIAS` (i32). `d` carries the format's fold (see the module docs).
+///
+/// `repr(align(64))` (IQ-1): upstream aligns the tile fields to 64B in the
+/// per-thread workspace (tiled-kernel.h's static_asserts); the nested
+/// arrays keep every 256-byte q row at a 32B-multiple offset, so the
+/// microtile's 32B vector loads/strokes are alignment-sound by
+/// construction. The 64-alignment is also the SIMD-friendly case for the
+/// unpack vectorization later rounds may add.
+#[repr(align(64))]
 pub struct TileSrc0<const ROWS: usize, const SLABS: usize, const NB: usize> {
     pub q: [[[u8; TILE_K]; SLABS]; ROWS],
     pub d: [[f32; ROWS]; SLABS],
@@ -173,6 +181,7 @@ impl<const ROWS: usize, const SLABS: usize, const NB: usize>
 /// `q[r][s][e]`: i8 q8_K codes; `bsums[r][s][g]`: the per-16 code sums
 /// widened to i32 (q8_K stores i16; the microtile loads them directly);
 /// `d[s][r]`: the q8_K f32 row scale.
+#[repr(align(64))]
 pub struct TileSrc1<const ROWS: usize, const SLABS: usize> {
     pub q: [[[i8; TILE_K]; SLABS]; ROWS],
     pub bsums: [[[i32; NB_MAX]; SLABS]; ROWS],
@@ -210,7 +219,41 @@ const _: () = {
     TileSrc0::<4, 1, 8>::spec_asserts(IQ3_S_SPEC);
     TileSrc0::<4, 1, 16>::spec_asserts(IQ2_XS_SPEC);
     TileSrc0::<4, 1, 16>::spec_asserts(IQ2_S_SPEC);
+    // IQ-1 Kani microtile windows (driver-scale at miniature dims)
+    TileSrc0::<16, 1, 8>::spec_asserts(IQ4_XS_SPEC);
 };
+
+/// The driver's macrotile accumulator: src0 (weight) row i, src1
+/// (activation) row j -- `acc[i][j]` accumulates the per-slab microtile
+/// partials in K-slab order; the writeback stores `dst[(j)*n + (i)]`
+/// (upstream `ws->acc` with `TILED_TILE_ROWS` stride; the j-major
+/// orientation is upstream tiled_store_window's transpose-on-store).
+#[repr(align(64))]
+pub struct TileAcc {
+    pub v: [[f32; TILE_ROWS]; TILE_ROWS],
+}
+
+/// Macrotile edge in the dst dimension (upstream TILED_TILE_ROWS).
+pub const TILE_ROWS: usize = 256;
+
+impl TileAcc {
+    #[inline]
+    pub fn zeroed() -> Self {
+        Self { v: [[0.0f32; TILE_ROWS]; TILE_ROWS] }
+    }
+
+    /// Zero the used rows (`n0` weight rows, full width). Columns past a
+    /// ragged m edge and rows past a ragged n edge are clipped at the
+    /// store; zeroing the used rows makes every stored cell start from
+    /// +0.0 (the pad rows the microtiles may touch read defined state or
+    /// are never emitted).
+    #[inline]
+    pub fn zero_window(&mut self, n0: usize) {
+        for i in 0..n0 {
+            self.v[i].fill(0.0);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

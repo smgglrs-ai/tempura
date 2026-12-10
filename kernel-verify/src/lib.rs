@@ -364,6 +364,54 @@ impl DualPipelineRunner {
         }
     }
 
+    /// Compare two IQ4_XS GEMM implementations at DST-MATRIX granularity
+    /// (the IQ-1 tiled driver's compare leg -- extends compare_vec_dot's
+    /// shape to the mul_mat surface): sides are raw-byte closures
+    /// `f(m, n, k, weights_bytes, acts_q8k_bytes, dst: &mut [f32])`
+    /// filling `dst[m*n]`, so the scalar-tiled driver, the AVX2-tiled
+    /// driver, and the per-element vec_dot reference all plug in as
+    /// either side (all three consume the SAME pre-quantized q8_K
+    /// activation bytes -- the quantizer is out of the measured class).
+    ///
+    /// Payload per shape: IQ4_XS weights (seeded random blocks, any bit
+    /// pattern decodable -- C0FFEE seed) and q8_K activations from the
+    /// PRODUCTION quantizer over seeded random f32 rows (BADF00D).
+    ///
+    /// Grading: per element `|got - ref| <= rel_tol * absum + 1e-6` where
+    /// `absum` is the per-element sum of |(d*yd*ls)*gd| over the generic
+    /// integer stage's 32-element groups -- the CANCELLATION-AWARE bound
+    /// (the q6k-mmq lesson: rel-to-result false-positives on
+    /// cancellative sums; the fold arms agree to ulps OF THE TERMS). The
+    /// report's `max_abs_diff` is the measured max |got-ref| and the
+    /// detail line carries the worst |diff|/absum ratio. `rel_tol = 0.0`
+    /// demands bit-identity per element.
+    pub fn compare_gemm_iq4xs(
+        &self,
+        name: &str,
+        ref_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+        opt_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+        shapes: &[(usize, usize, usize)],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for &(m, n, k) in shapes {
+            results.push(compare_gemm_iq4xs_single(
+                ref_gemm, opt_gemm, m, n, k, rel_tol,
+            ));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
     /// Compare two row-quantize implementations at the (format, n) level.
     ///
     /// Both implementations are raw-byte closures in the
@@ -1196,6 +1244,157 @@ fn compare_f32_dot_q6k_single(
         mad
     };
     grade_single_output(&test_name, out_ref, out_opt, rel_err, rel_tol)
+}
+
+/// IQ-1 (tiled driver): one shape of the compare_gemm_iq4xs arms. The
+/// absum grader mirrors the generic integer stage's term magnitudes (the
+/// cancellation-aware denominator -- see the method docs).
+fn compare_gemm_iq4xs_single(
+    ref_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+    opt_gemm: &dyn Fn(usize, usize, usize, &[u8], &[u8], &mut [f32]),
+    m: usize,
+    n: usize,
+    k: usize,
+    rel_tol: f32,
+) -> KernelTestResult {
+    let test_name = format!("gemm_iq4xs m={m} n={n} k={k}");
+    if m < 8 || k == 0 || k % 256 != 0 || n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: format!("shape ({m},{n},{k}) outside the tiled surface (m>=8, n>=1, k%256==0)"),
+        };
+    }
+    let weights = make_gemm_iq4xs_weights(n, k, 0xC0FFEE);
+    let acts_q8k = make_gemm_iq4xs_acts(m, k, 0xBADF00D);
+
+    let mut out_ref = vec![0.0f32; m * n];
+    let mut out_opt = vec![0.0f32; m * n];
+    ref_gemm(m, n, k, &weights, &acts_q8k, &mut out_ref);
+    opt_gemm(m, n, k, &weights, &acts_q8k, &mut out_opt);
+
+    let absum = gemm_iq4xs_absum(&weights, &acts_q8k, m, n, k);
+    let mut max_abs = 0.0f32;
+    let mut max_ratio = 0.0f32;
+    let mut worst = usize::MAX;
+    let mut bad: Option<(usize, f32, f32, f32)> = None;
+    for i in 0..m * n {
+        let d = (out_ref[i] - out_opt[i]).abs();
+        if rel_tol == 0.0 {
+            if out_ref[i].to_bits() != out_opt[i].to_bits() && bad.is_none() {
+                bad = Some((i, out_ref[i], out_opt[i], absum[i]));
+            }
+        } else if d > rel_tol * absum[i] + 1e-6 && bad.is_none() {
+            bad = Some((i, out_ref[i], out_opt[i], absum[i]));
+        }
+        max_abs = max_abs.max(d);
+        let ratio = d / absum[i].max(1e-6);
+        if ratio > max_ratio {
+            max_ratio = ratio;
+            worst = i;
+        }
+    }
+    let pass = bad.is_none();
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: max_abs,
+        l2_distance: max_abs, // dst-matrix grade: max_abs is the l-inf distance
+        detail: if pass {
+            format!(
+                "max_|got-ref|/absum={max_ratio:.3e} (worst idx {worst}) within tol={rel_tol:.3e}"
+            )
+        } else {
+            format!(
+                "exceeds {rel_tol:.3e}*absum at idx {:?} (ref={:?} opt={:?} absum={:?})",
+                bad.map(|b| b.0),
+                bad.map(|b| b.1),
+                bad.map(|b| b.2),
+                bad.map(|b| b.3)
+            )
+        },
+    }
+}
+
+/// Seeded random IQ4_XS weight blocks for the gemm arms: any payload bit
+/// pattern inside a block is decodable (scales_h random u16, scales_l/qs
+/// random bytes), d a positive f16 scale.
+fn make_gemm_iq4xs_weights(n: usize, k: usize, seed: u64) -> Vec<u8> {
+    use tempura_kernels::ggml::blocks::BlockIQ4XS;
+    use tempura_kernels::ggml::helpers::f32_to_f16;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let blocks: Vec<BlockIQ4XS> = (0..n * (k / 256))
+        .map(|_| BlockIQ4XS {
+            d: f32_to_f16(0.05 + rng.random::<f32>() * 0.5),
+            scales_h: rng.random::<u16>(),
+            scales_l: std::array::from_fn(|_| rng.random::<u8>()),
+            qs: std::array::from_fn(|_| rng.random::<u8>()),
+        })
+        .collect();
+    let bytes = blocks.len() * std::mem::size_of::<BlockIQ4XS>();
+    unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, bytes).to_vec() }
+}
+
+/// The PRE-QUANTIZED q8_K activation bytes via the production scalar
+/// quantizer over seeded random f32 rows: [m, k] ROW-MAJOR q8_K blocks
+/// (the PreQuantizedQ8/mul_mat_q format both tiled arms consume).
+fn make_gemm_iq4xs_acts(m: usize, k: usize, seed: u64) -> Vec<u8> {
+    use tempura_kernels::ggml::blocks::BlockQ8K;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let src: Vec<f32> = (0..m * k).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+    let kblocks = k / 256;
+    let mut blocks = vec![unsafe { std::mem::zeroed::<BlockQ8K>() }; m * kblocks];
+    for r in 0..m {
+        let mut row = &mut blocks[r * kblocks..(r + 1) * kblocks];
+        tempura_kernels::ggml::quantize::quantize_row_q8_k(&src[r * k..(r + 1) * k], &mut row);
+    }
+    let bytes = blocks.len() * std::mem::size_of::<BlockQ8K>();
+    unsafe { std::slice::from_raw_parts(blocks.as_ptr() as *const u8, bytes).to_vec() }
+}
+
+/// Per-element sum of |(d*yd*ls)*gd| over the generic integer stage -- the
+/// cancellation-aware band denominator (mirrors
+/// ggml_vec_dot_iq4_xs_q8_k_generic's extraction exactly).
+fn gemm_iq4xs_absum(w: &[u8], aq: &[u8], m: usize, n: usize, k: usize) -> Vec<f32> {
+    use tempura_kernels::ggml::blocks::{cast_blocks, BlockIQ4XS, BlockQ8K};
+    use tempura_kernels::ggml::helpers::f16_to_f32;
+    use tempura_kernels::ggml::iq_tables::KVALUES_IQ4NL;
+    let kblocks = k / 256;
+    let w_blocks: &[BlockIQ4XS] = cast_blocks(w, std::mem::size_of::<BlockIQ4XS>());
+    let a_blocks: &[BlockQ8K] = cast_blocks(aq, std::mem::size_of::<BlockQ8K>());
+    let mut out = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut absum = 0.0f32;
+            for b in 0..kblocks {
+                let x = &w_blocks[col * kblocks + b];
+                let y = &a_blocks[row * kblocks + b];
+                let d4d8 = f16_to_f32(x.d) * y.d;
+                let mut h = x.scales_h;
+                for ib in (0..8usize).step_by(2) {
+                    let l1 = (((x.scales_l[ib / 2] & 0xF) | (((h << 4) as u8 & 0x30))) as i32)
+                        - 32;
+                    let l2 = (((x.scales_l[ib / 2] >> 4) | (((h << 2) as u8 & 0x30))) as i32)
+                        - 32;
+                    h >>= 4;
+                    for (g, ls) in [(ib, l1), (ib + 1, l2)] {
+                        let mut gd = 0i32;
+                        for j in 0..16 {
+                            gd += y.qs[32 * g + j] as i32
+                                * KVALUES_IQ4NL[(x.qs[16 * g + j] & 0xF) as usize] as i32;
+                            gd += y.qs[32 * g + 16 + j] as i32
+                                * KVALUES_IQ4NL[(x.qs[16 * g + j] >> 4) as usize] as i32;
+                        }
+                        absum += (d4d8 * ls as f32).abs() * gd.abs() as f32;
+                    }
+                }
+            }
+            out[row * n + col] = absum;
+        }
+    }
+    out
 }
 
 /// Shared tail of the single-output compare arms (the compare_vec_dot
@@ -2341,6 +2540,143 @@ mod tests {
         );
     }
 
+    // -- IQ-1: the tiled-driver compare_gemm arms (docs/iq-tiled-design.md) --
+
+    use tempura_kernels::ggml::tiled::{mul_mat_q_tiled_forced, TiledArm};
+
+    fn tiled_scalar_gemm(m: usize, n: usize, k: usize, w: &[u8], aq: &[u8], dst: &mut [f32]) {
+        mul_mat_q_tiled_forced(TiledArm::ScalarTiled, w, aq, dst, m, n, k);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn tiled_avx2_gemm(m: usize, n: usize, k: usize, w: &[u8], aq: &[u8], dst: &mut [f32]) {
+        mul_mat_q_tiled_forced(TiledArm::Avx2, w, aq, dst, m, n, k);
+    }
+
+    /// Per-element registry vec_dot reference: the stock mul_mat path's
+    /// arithmetic (the raw registry dispatcher over the SAME quantized
+    /// activation rows -- the pluggable vec_dot side of the design).
+    fn vec_dot_reference_gemm(m: usize, n: usize, k: usize, w: &[u8], aq: &[u8], dst: &mut [f32]) {
+        use tempura_kernels::ggml::GgmlType;
+        let kblocks = k / 256;
+        let w_row = kblocks * 136;
+        let a_row = kblocks * 292;
+        for row in 0..m {
+            let act = &aq[row * a_row..(row + 1) * a_row];
+            for col in 0..n {
+                let wcol = &w[col * w_row..(col + 1) * w_row];
+                let mut r = 0.0f32;
+                tempura_kernels::ggml::vec_dot::vec_dot(
+                    k,
+                    &mut r,
+                    wcol,
+                    act,
+                    GgmlType::IQ4XS,
+                );
+                dst[row * n + col] = r;
+            }
+        }
+    }
+
+    /// Arm 0 (the sanity pivot): scalar-tiled vs ITSELF gates 0.0 -- any
+    /// nonzero bit means the driver is not deterministic (workspace
+    /// contamination across workers/windows).
+    #[test]
+    fn gemm_iq4xs_scalar_tiled_vs_itself() {
+        let runner = DualPipelineRunner::new(0.0);
+        let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (256, 72, 256)];
+        let report = runner.compare_gemm_iq4xs(
+            "iq4xs scalar-tiled vs itself (determinism)",
+            &tiled_scalar_gemm,
+            &tiled_scalar_gemm,
+            &shapes,
+            0.0,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+    }
+
+    /// Arm 1 (the registry row's evidence): avx2-tiled vs scalar-tiled --
+    /// the REASSOCIATION class (identical exact-i32 slab content for all
+    /// inputs per the Verus flagship; only the f32 epilogue folds
+    /// differ). Gate 1e-5 on the absum denominator -- two-plus orders
+    /// above the measured worst.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_iq4xs_avx2_vs_scalar_tiled() {
+        if !tempura_kernels::ggml::tiled::tiled_avx2_supported() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let runner = DualPipelineRunner::new(1e-5);
+        let shapes = [
+            (8usize, 48usize, 256usize),
+            (24, 40, 512),
+            (32, 64, 768),
+            (256, 72, 256),
+        ];
+        let report = runner.compare_gemm_iq4xs(
+            "iq4xs avx2-tiled vs scalar-tiled (reassociation)",
+            &tiled_scalar_gemm,
+            &tiled_avx2_gemm,
+            &shapes,
+            1e-5,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+    }
+
+    /// Arm 2 (the folded class): both tiled arms vs the per-element
+    /// registry vec_dot -- the FOLD-SHAPE class (the design's
+    /// never-bit-exact pair: the generic folds (d*yd*ls)*gd per 32-group
+    /// per block into sumf; the tiled arms fold d0*(ls*corr) per
+    /// subblock / once per slab -- same exact integers, different f32
+    /// rounding chain). The C-tiled-vector leg of this class lives in
+    /// kernels (the ggml_crossval_iq4xs_tiled_dst consumer: real C
+    /// data, both C dsts, plus the quantizer byte-pin).
+    #[test]
+    fn gemm_iq4xs_tiled_vs_vec_dot_reference() {
+        let runner = DualPipelineRunner::new(1e-5);
+        let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
+        let report = runner.compare_gemm_iq4xs(
+            "iq4xs scalar-tiled vs per-element vec_dot (fold shape)",
+            &vec_dot_reference_gemm,
+            &tiled_scalar_gemm,
+            &shapes,
+            1e-5,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gemm_iq4xs_avx2_vs_vec_dot_reference() {
+        if !tempura_kernels::ggml::tiled::tiled_avx2_supported() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let runner = DualPipelineRunner::new(1e-5);
+        let shapes = [(8usize, 48usize, 256usize), (24, 40, 512), (32, 64, 768)];
+        let report = runner.compare_gemm_iq4xs(
+            "iq4xs avx2-tiled vs per-element vec_dot (fold shape)",
+            &vec_dot_reference_gemm,
+            &tiled_avx2_gemm,
+            &shapes,
+            1e-5,
+        );
+        for r in &report.results {
+            eprintln!("  {}: {}", r.test_name, r.detail);
+        }
+        assert!(report.pass, "{:?}", report.results);
+    }
+
     /// Wave-1 step 7: the THREE reachable Q6_K AVX2-class bodies vs the
     /// scalar registry at the sizes that matter -- decode k =
     /// 256/1024/4096 + prefill-scale k = 16384 (64 blocks):
@@ -3212,6 +3548,26 @@ mod tests {
                 reference: "ScalarVecDotRegistry",
                 error_bound: <tempura_kernels::ggml::quants_llama::Avx2VecDotQ5_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::max_relative_error(),
                 proof: <tempura_kernels::ggml::quants_llama::Avx2VecDotQ5_KQ8_K as VerifiedEquivalent<ScalarVecDotRegistry>>::proof_name(),
+                tier: "tested",
+            },
+            // IQ-1 (2026-12-10, the tiled wave): the AVX2 sign-trick
+            // tiled driver vs its scalar-tiled reference. The integer
+            // slab content is IDENTICAL for ALL inputs (the flagship
+            // Verus proofs iq4xs_group_dot_equal_generic +
+            // iq4xs_slab_sums_equal_generic -- exact-i32 per-subblock
+            // equality); only the f32 epilogue folds differ, so the band
+            // is a measured reassociation class (gated on the
+            // cancellation-aware absum denominator by compare_gemm_iq4xs,
+            // measured <= ~3e-7). EXTRA evidence: the AVX2 driver is
+            // BIT-EXACT vs llama.cpp's own tiled dst on the C probe
+            // (ggml_crossval_iq4xs_tiled_dst -- a 0.000e0 arm), and
+            // TEMPURA_NO_TILED_AVX2/NO_TILED_MM bisect wiring is gated by
+            // child-process value-signature tests in kernels.
+            Row {
+                kernel: "TiledAvx2GemmIq4xs",
+                reference: "TiledScalarGemmIq4xs",
+                error_bound: <tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmIq4xs>>::max_relative_error(),
+                proof: <tempura_kernels::ggml::tiled::TiledAvx2GemmIq4xs as VerifiedEquivalent<tempura_kernels::ggml::tiled::TiledScalarGemmIq4xs>>::proof_name(),
                 tier: "tested",
             },
             // Wave-1 step 7: the Q6_K row-wise family -- THREE reachable

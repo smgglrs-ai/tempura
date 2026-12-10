@@ -451,6 +451,43 @@ pub fn unpack_src1_q8_k<const ROWS: usize, const SLABS: usize>(
     }
 }
 
+/// CONTIGUOUS-rows variant (IQ-1 driver route): row r's blocks live at
+/// `rows[r * row_stride + k]` -- the plain mul_mat activation layout
+/// (upstream's `&[&[Block]]` indirection exists for MUL_MAT_ID's gathered
+/// rows, which is IQ-4 scope). Same pad contract: rows `n_rows..ROWS`
+/// are zero-filled.
+pub fn unpack_src1_q8_k_contig<const ROWS: usize, const SLABS: usize>(
+    rows: &[BlockQ8K],
+    row_stride: usize,
+    kblk: usize,
+    n_rows: usize,
+    tile: &mut TileSrc1<ROWS, SLABS>,
+) {
+    assert!(n_rows <= ROWS);
+    assert!(row_stride >= SLABS, "row_stride {row_stride} < SLABS {SLABS}");
+    let needed = row_stride
+        .saturating_mul(n_rows.saturating_sub(1))
+        .saturating_add(kblk.saturating_add(SLABS));
+    assert!(rows.len() >= needed, "src1 window too small: {} < {needed}", rows.len());
+    for r in 0..n_rows {
+        for slab in 0..SLABS {
+            let blk = &rows[r * row_stride + kblk + slab];
+            tile.q[r][slab] = blk.qs;
+            for s in 0..NB_MAX {
+                tile.bsums[r][slab][s] = blk.bsums[s] as i32;
+            }
+            tile.d[slab][r] = blk.d;
+        }
+    }
+    for r in n_rows..ROWS {
+        for slab in 0..SLABS {
+            tile.q[r][slab] = [0i8; TILE_K];
+            tile.bsums[r][slab] = [0i32; NB_MAX];
+            tile.d[slab][r] = 0.0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,9 +638,49 @@ mod tests {
         }
     }
 
+    /// The CONTIGUOUS variant must reproduce the indirection variant exactly
+    /// on the same (shared, contiguous) rows -- the driver's route is
+    /// behavior-identical to upstream's layout.
     #[test]
-    fn tile_src1_mapping_and_pad() {
+    fn tile_src1_contig_matches_indirection() {
         let row0: Vec<BlockQ8K> = (0..2)
+            .map(|b| BlockQ8K {
+                d: 0.5 + b as f32,
+                qs: std::array::from_fn(|i| (((i + b * 37) % 251) as i32 - 125) as i8),
+                bsums: std::array::from_fn(|g| (g as i16 * 7 + b as i16) - 40),
+            })
+            .collect();
+        let row1: Vec<BlockQ8K> = (0..2)
+            .map(|b| BlockQ8K {
+                d: 1.5 + b as f32,
+                qs: std::array::from_fn(|i| (((i * 3 + b * 11) % 199) as i32 - 99) as i8),
+                bsums: std::array::from_fn(|g| (g as i16 * -3 + b as i16) + 20),
+            })
+            .collect();
+        let rows: [&[BlockQ8K]; 2] = [&row0, &row1];
+        let mut t_ind: TileSrc1<4, 1> = TileSrc1::zeroed();
+        unpack_src1_q8_k(&rows, 0, 2, &mut t_ind);
+
+        let flat: Vec<BlockQ8K> = row0.iter().chain(row1.iter()).cloned().collect();
+        let mut t_ct: TileSrc1<4, 1> = TileSrc1::zeroed();
+        // pre-dirty the pad region: the pad contract must hold here too
+        t_ct.q[2][0][0] = 77;
+        t_ct.bsums[3][0][15] = 999;
+        unpack_src1_q8_k_contig(&flat, 2, 0, 2, &mut t_ct);
+
+        for r in 0..4 {
+            assert_eq!(t_ct.d[0][r], t_ind.d[0][r]);
+            for g in 0..NB_MAX {
+                assert_eq!(t_ct.bsums[r][0][g], t_ind.bsums[r][0][g]);
+            }
+            for e in 0..TILE_K {
+                assert_eq!(t_ct.q[r][0][e], t_ind.q[r][0][e]);
+            }
+        }
+    }
+
+    #[test]
+    fn tile_src1_mapping_and_pad() {        let row0: Vec<BlockQ8K> = (0..2)
             .map(|b| BlockQ8K {
                 d: 0.5 + b as f32,
                 qs: std::array::from_fn(|i| (((i + b * 37) % 251) as i32 - 125) as i8),

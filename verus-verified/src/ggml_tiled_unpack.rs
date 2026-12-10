@@ -391,7 +391,708 @@ proof fn iq4xs_window_span_no_overflow(
         requires r < n_rows, 1 <= row_stride, slab < slabs;
 }
 
+// ============================================================================
+// IQ-1 FLAGSHIP: the integer slab-sum equivalence, for ALL inputs
+// ============================================================================
+//
+// The tiled microtiles (the scalar debiased dot AND the AVX2 sign-trick
+// arm) and the scalar vec_dot generic share the same exact integer
+// content per 256-K slab: for every subblock (32-element group) g,
+//     tile_scale(g) * tile_corr(g)  ==  (generic_ls(g) - 32) * generic_gd(g)
+// as exact integers. The chain:
+//   - POINTWISE (iq4xs_tile_code_eq_kvalue): the tile's biased code at
+//     element e minus 128 equals kvalues(nibble(qs, e)) -- the biased
+//     LUT is CONSTRUCTED from KVALUES_IQ4NL (the Rust test
+//     tile_iq4xs_biased_lut_matches_kvalues pins the source table), and
+//     the nibble map is the shared extraction (IQ-0's
+//     iq4xs_element_source_byte proved the map's bounds; here it is at
+//     value level).
+//   - GROUP (iq4xs_group_dot_equal_generic): the tile's 32-element
+//     debiased dot equals the generic's 16+16 kvalue dot by sum
+//     congruence (a joint walk over the shared products).
+//   - SCALE (iq4xs_scale_equal_generic): the generic vec_dot's
+//     h-evolution (h >>= 4 per PAIR of groups, ls bit-packing via
+//     (h<<4)&0x30 / (h<<2)&0x30) selects exactly bits [2s, 2s+2) of
+//     scales_h -- the closed form the tile's unpacker uses. Proved by an
+//     8-way literal case split (symbolic shifts are outside bit_vector --
+//     the banked authoring lesson).
+//   - SLAB (iq4xs_slab_sums_equal_generic): chaining the two, per-block
+//     sums are equal for ALL inputs, with the NO-OVERFLOW bounds
+//     (|q8| <= 127 by type, |kvalues| <= 127, |scales| <= 32 ->
+//     |slab sum| <= 8 * 32 * 32 * 127 * 127 = 132_128_768 < i32::MAX)
+//     that make every arm's i32 accumulation EXACT, not wrapped.
+
+spec fn iq4xs_tile_term(qs: Seq<u8>, q8: Seq<i8>, g: int, e: int) -> int
+    recommends qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= e < 32,
+{
+    (iq4xs_tile_code(qs, 32 * g + e) as int - 128) * q8[32 * g + e] as int
+}
+
+/// The tile's corr over group g from element e (suffix sum): the scalar
+/// microtile's inner loop value.
+spec fn iq4xs_tile_group_sum(qs: Seq<u8>, q8: Seq<i8>, g: int, e: int) -> int
+    recommends qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= e <= 32,
+    decreases 32 - e,
+{
+    if e >= 32 { 0 } else {
+        iq4xs_tile_term(qs, q8, g, e) + iq4xs_tile_group_sum(qs, q8, g, e + 1)
+    }
+}
+
+/// The generic's low-nibble half (sumi1): 16 products
+/// q8[32g+j] * kvalues(qs[16g+j] & 0xF), suffix from j.
+spec fn iq4xs_gdot_lo_sum(qs: Seq<u8>, q8: Seq<i8>, g: int, j: int) -> int
+    recommends qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= j <= 16,
+    decreases 16 - j,
+{
+    if j >= 16 { 0 } else {
+        q8[32 * g + j] as int * kvalues_iq4nl((qs[16 * g + j] & 0x0F) as int)
+            + iq4xs_gdot_lo_sum(qs, q8, g, j + 1)
+    }
+}
+
+/// The generic's high-nibble half (sumi2): 16 products
+/// q8[32g+16+j] * kvalues(qs[16g+j] >> 4), suffix from j.
+spec fn iq4xs_gdot_hi_sum(qs: Seq<u8>, q8: Seq<i8>, g: int, j: int) -> int
+    recommends qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= j <= 16,
+    decreases 16 - j,
+{
+    if j >= 16 { 0 } else {
+        q8[32 * g + 16 + j] as int * kvalues_iq4nl((qs[16 * g + j] >> 4) as int)
+            + iq4xs_gdot_hi_sum(qs, q8, g, j + 1)
+    }
+}
+
+/// Prefix sums (increasing recursion) for the joint walk.
+spec fn imin(a: int, b: int) -> int
+{
+    if a <= b { a } else { b }
+}
+
+spec fn imax(a: int, b: int) -> int
+{
+    if a >= b { a } else { b }
+}
+
+spec fn iq4xs_tile_prefix(qs: Seq<u8>, q8: Seq<i8>, g: int, e: int) -> int
+    recommends qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= e <= 32,
+    decreases e,
+{
+    if e <= 0 { 0 } else {
+        iq4xs_tile_prefix(qs, q8, g, e - 1) + iq4xs_tile_term(qs, q8, g, e - 1)
+    }
+}
+
+spec fn iq4xs_lo_prefix(qs: Seq<u8>, q8: Seq<i8>, g: int, j: int) -> int
+    recommends 0 <= j <= 16,
+    decreases j,
+{
+    if j <= 0 { 0 } else {
+        iq4xs_lo_prefix(qs, q8, g, j - 1)
+            + q8[32 * g + j - 1] as int * kvalues_iq4nl((qs[16 * g + (j - 1)] & 0x0F) as int)
+    }
+}
+
+spec fn iq4xs_hi_prefix(qs: Seq<u8>, q8: Seq<i8>, g: int, j: int) -> int
+    recommends 0 <= j <= 16,
+    decreases j,
+{
+    if j <= 0 { 0 } else {
+        iq4xs_hi_prefix(qs, q8, g, j - 1)
+            + q8[32 * g + 16 + (j - 1)] as int * kvalues_iq4nl((qs[16 * g + (j - 1)] >> 4) as int)
+    }
+}
+
+spec fn iq4xs_generic_group_dot(qs: Seq<u8>, q8: Seq<i8>, g: int) -> int
+    recommends qs.len() == 128, q8.len() == 256, 0 <= g < 8,
+{
+    iq4xs_gdot_lo_sum(qs, q8, g, 0) + iq4xs_gdot_hi_sum(qs, q8, g, 0)
+}
+
+// -- the pointwise code identity ------------------------------------------------
+
+/// The tile's biased code at element e (the unpack's LUT write; the LUT
+/// is kvalues + 128 by construction).
+spec fn iq4xs_tile_code(qs: Seq<u8>, e: int) -> u8
+    recommends qs.len() == 128, 0 <= e < 256,
+    decreases if 0 <= e < 256 { 256 - e } else { 0 },
+{
+    if e < 0 || e >= 256 { 0 }
+    else if (e % 32) < 16 {
+        biased_code(qs[16 * (e / 32) + (e % 32)] & 0x0F)
+    } else {
+        biased_code(qs[16 * (e / 32) + (e % 32) - 16] >> 4)
+    }
+}
+
+spec fn biased_code(nib: u8) -> u8
+{
+    (kvalues_iq4nl((nib & 0x0F) as int) + 128) as u8
+}
+
+proof fn biased_code_eq_kvalue_bytes(nib: u8)
+    ensures
+        0 <= kvalues_iq4nl((nib & 0x0F) as int) + 128,
+        kvalues_iq4nl((nib & 0x0F) as int) + 128 <= 255,
+        (biased_code(nib) as int)
+            == kvalues_iq4nl((nib & 0x0F) as int) + 128,
+{
+    assert((nib & 0x0F) <= 15u8) by (bit_vector);
+    kvalues_iq4nl_range((nib & 0x0F) as int);
+    assert((biased_code(nib) as int) == (kvalues_iq4nl((nib & 0x0F) as int) + 128) as u8 as int);
+    assert((kvalues_iq4nl((nib & 0x0F) as int) + 128) as u8 as int
+        == kvalues_iq4nl((nib & 0x0F) as int) + 128);
+}
+
+/// The masked-byte form of the pointwise identity (the arg is the RAW
+/// source byte; avoids the tactic hazards of Seq-index expressions and
+/// the biased LUT's double mask -- the idempotence is proven here).
+proof fn biased_code_of_masked_byte(b: u8)
+    ensures
+        (biased_code(b & 0x0Fu8) as int - 128)
+            == kvalues_iq4nl((b & 0x0Fu8) as int),
+{
+    assert(((b & 0x0Fu8) & 0x0Fu8) == (b & 0x0Fu8)) by (bit_vector);
+    biased_code_eq_kvalue_bytes(b & 0x0Fu8);
+}
+
+proof fn biased_code_of_high_nibble(b: u8)
+    ensures
+        (biased_code(b >> 4u8) as int - 128)
+            == kvalues_iq4nl((b >> 4u8) as int),
+{
+    assert(((b >> 4u8) & 0x0Fu8) == (b >> 4u8)) by (bit_vector);
+    biased_code_eq_kvalue_bytes(b >> 4u8);
+}
+
+/// POINTWISE, low half: for group g element j < 16, the tile's biased
+/// code minus 128 equals the generic's kvalue of qs[16g+j]'s low nibble.
+proof fn iq4xs_tile_code_eq_kvalue_lo(qs: Seq<u8>, g: int, j: int)
+    requires qs.len() == 128, 0 <= g < 8, 0 <= j < 16,
+    ensures
+        (iq4xs_tile_code(qs, 32 * g + j) as int - 128)
+            == kvalues_iq4nl((qs[16 * g + j] & 0x0Fu8) as int),
+{
+    assert(32 * g <= 32 * g + j) by (nonlinear_arith) requires 0 <= g, 0 <= j;
+    assert(32 * g + j < 32 * (g + 1)) by (nonlinear_arith)
+        requires 0 <= g < 8, 0 <= j < 16;
+    assert((32 * g + j) % 32 == j) by (nonlinear_arith)
+        requires 32 * g <= 32 * g + j, 32 * g + j < 32 * g + 32, 0 <= j < 16;
+    assert((32 * g + j) / 32 == g) by (nonlinear_arith)
+        requires 32 * g <= 32 * g + j, 32 * g + j < 32 * g + 32, 0 <= g;
+    assert((32 * g + j) % 32 % 16 == j) by (nonlinear_arith) requires 0 <= j < 16;
+    assert(32 * g + j < 256) by (nonlinear_arith) requires 0 <= g < 8, j < 16;
+    assert(16 * g + j < 128) by (nonlinear_arith) requires 0 <= g < 8, j < 16;
+    assert(iq4xs_tile_code(qs, 32 * g + j) == biased_code(qs[16 * g + j] & 0x0Fu8));
+    biased_code_of_masked_byte(qs[16 * g + j]);
+}
+
+/// POINTWISE, high half: for group g element 16+j, the tile's biased
+/// code minus 128 equals the generic's kvalue of qs[16g+j]'s high
+/// nibble.
+proof fn iq4xs_tile_code_eq_kvalue_hi(qs: Seq<u8>, g: int, j: int)
+    requires qs.len() == 128, 0 <= g < 8, 0 <= j < 16,
+    ensures
+        (iq4xs_tile_code(qs, 32 * g + 16 + j) as int - 128)
+            == kvalues_iq4nl((qs[16 * g + j] >> 4u8) as int),
+{
+    assert(32 * g + 16 <= 32 * g + 16 + j) by (nonlinear_arith) requires 0 <= g, 0 <= j;
+    assert(32 * g + 16 + j < 32 * (g + 1)) by (nonlinear_arith)
+        requires 0 <= g < 8, j < 16;
+    assert((32 * g + 16 + j) % 32 == 16 + j) by (nonlinear_arith)
+        requires 32 * g + 16 <= 32 * g + 16 + j, 32 * g + 16 + j < 32 * g + 32, 0 <= j < 16;
+    assert((32 * g + 16 + j) / 32 == g) by (nonlinear_arith)
+        requires 32 * g <= 32 * g + 16 + j, 32 * g + 16 + j < 32 * g + 32, 0 <= g;
+    assert((32 * g + 16 + j) % 32 % 16 == j) by (nonlinear_arith) requires 0 <= j < 16;
+    assert(32 * g + 16 + j < 256) by (nonlinear_arith) requires 0 <= g < 8, j < 16;
+    assert(16 * g + j < 128) by (nonlinear_arith) requires 0 <= g < 8, j < 16;
+    assert(iq4xs_tile_code(qs, 32 * g + 16 + j)
+        == biased_code(qs[16 * g + j] >> 4u8));
+    biased_code_of_high_nibble(qs[16 * g + j]);
+}
+
+// -- the group-dot equality -----------------------------------------------------
+
+/// Telescoping: prefix(e) + suffix(e) == suffix(0) (prefix ascends by
+/// term e-1, the suffix descends from e -- the joint induction below is
+/// one step each).
+proof fn tile_prefix_suffix_telescope(qs: Seq<u8>, q8: Seq<i8>, g: int, e: int)
+    requires qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= e <= 32,
+    ensures
+        iq4xs_tile_prefix(qs, q8, g, e) + iq4xs_tile_group_sum(qs, q8, g, e)
+            == iq4xs_tile_group_sum(qs, q8, g, 0),
+    decreases e,
+{
+    if e > 0 {
+        tile_prefix_suffix_telescope(qs, q8, g, e - 1);
+    }
+}
+
+proof fn lo_prefix_suffix_telescope(qs: Seq<u8>, q8: Seq<i8>, g: int, j: int)
+    requires qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= j <= 16,
+    ensures
+        iq4xs_lo_prefix(qs, q8, g, j) + iq4xs_gdot_lo_sum(qs, q8, g, j)
+            == iq4xs_gdot_lo_sum(qs, q8, g, 0),
+    decreases j,
+{
+    if j > 0 {
+        lo_prefix_suffix_telescope(qs, q8, g, j - 1);
+    }
+}
+
+proof fn hi_prefix_suffix_telescope(qs: Seq<u8>, q8: Seq<i8>, g: int, j: int)
+    requires qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= j <= 16,
+    ensures
+        iq4xs_hi_prefix(qs, q8, g, j) + iq4xs_gdot_hi_sum(qs, q8, g, j)
+            == iq4xs_gdot_hi_sum(qs, q8, g, 0),
+    decreases j,
+{
+    if j > 0 {
+        hi_prefix_suffix_telescope(qs, q8, g, j - 1);
+    }
+}
+
+/// Equality of the group dots for ALL inputs (the shared exact integer,
+/// per group). The joint walk ties the tile's 32-element prefix to the
+/// generic's 16+16 prefixes; the telescopes tie prefixes to the
+/// suffix-sum specs both sides' public forms use.
+proof fn iq4xs_group_dot_equal_generic(qs: Seq<u8>, q8: Seq<i8>, g: int)
+    requires qs.len() == 128, q8.len() == 256, 0 <= g < 8,
+    ensures
+        iq4xs_tile_group_sum(qs, q8, g, 0) == iq4xs_generic_group_dot(qs, q8, g),
+{
+    tile_prefix_suffix_telescope(qs, q8, g, 32);
+    assert(iq4xs_tile_group_sum(qs, q8, g, 32) == 0);
+    assert(iq4xs_tile_prefix(qs, q8, g, 32) == iq4xs_tile_group_sum(qs, q8, g, 0));
+    lo_prefix_suffix_telescope(qs, q8, g, 16);
+    assert(iq4xs_gdot_lo_sum(qs, q8, g, 16) == 0);
+    assert(iq4xs_lo_prefix(qs, q8, g, 16) == iq4xs_gdot_lo_sum(qs, q8, g, 0));
+    hi_prefix_suffix_telescope(qs, q8, g, 16);
+    assert(iq4xs_gdot_hi_sum(qs, q8, g, 16) == 0);
+    assert(iq4xs_hi_prefix(qs, q8, g, 16) == iq4xs_gdot_hi_sum(qs, q8, g, 0));
+    assert(iq4xs_tile_prefix(qs, q8, g, 0) == 0);
+    assert(iq4xs_lo_prefix(qs, q8, g, 0) == 0);
+    assert(iq4xs_hi_prefix(qs, q8, g, 0) == 0);
+    assert(imin(0, 16) == 0);
+    assert(imax(0 - 16, 0) == 0);
+    joint_walk(qs, q8, g, 0);
+}
+
+/// Invariant at e (0 <= e <= 32):
+///   tile_prefix(e) == lo_prefix(min(e,16)) + hi_prefix(max(0, e-16))
+/// Base e=0: all zero. Step: the tile's element e equals the generic's
+/// element (e mod 16) of its respective half.
+proof fn joint_walk(qs: Seq<u8>, q8: Seq<i8>, g: int, e: int)
+    requires
+        qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= e <= 32,
+        iq4xs_tile_prefix(qs, q8, g, e)
+            == iq4xs_lo_prefix(qs, q8, g, imin(e, 16))
+                + iq4xs_hi_prefix(qs, q8, g, imax(e - 16, 0)),
+    ensures
+        iq4xs_tile_prefix(qs, q8, g, 32)
+            == iq4xs_lo_prefix(qs, q8, g, 16) + iq4xs_hi_prefix(qs, q8, g, 16),
+    decreases 32 - e,
+{
+    if e < 16 {
+        // element e = the generic's lo term j=e
+        let byte = 16 * g + e;
+        assert(32 * g + e < 256) by (nonlinear_arith) requires 0 <= g < 8, 0 <= e < 16;
+        iq4xs_tile_code_eq_kvalue_lo(qs, g, e);
+        assert((iq4xs_tile_code(qs, 32 * g + e) as int - 128)
+            == kvalues_iq4nl((qs[byte] & 0x0F) as int));
+        assert(iq4xs_tile_term(qs, q8, g, e)
+            == (iq4xs_tile_code(qs, 32 * g + e) as int - 128)
+                * (q8[32 * g + e] as int));
+        assert(iq4xs_tile_term(qs, q8, g, e)
+            == q8[32 * g + e] as int * kvalues_iq4nl((qs[byte] & 0x0F) as int));
+        assert(iq4xs_lo_prefix(qs, q8, g, e + 1)
+            == iq4xs_lo_prefix(qs, q8, g, e)
+                + q8[32 * g + e] as int * kvalues_iq4nl((qs[byte] & 0x0F) as int));
+        assert(imin(e + 1, 16) == e + 1);
+        assert(imax(e + 1 - 16, 0) == 0);
+        joint_walk(qs, q8, g, e + 1);
+    } else if e < 32 {
+        // element e = the generic's hi term j=e-16
+        let j = e - 16;
+        let byte = 16 * g + j;
+        assert(32 * g + e < 256) by (nonlinear_arith) requires 0 <= g < 8, 16 <= e < 32;
+        iq4xs_tile_code_eq_kvalue_hi(qs, g, j);
+        assert((iq4xs_tile_code(qs, 32 * g + 16 + j) as int - 128)
+            == kvalues_iq4nl((qs[byte] >> 4) as int));
+        assert(iq4xs_tile_term(qs, q8, g, e)
+            == (iq4xs_tile_code(qs, 32 * g + 16 + j) as int - 128)
+                * (q8[32 * g + 16 + j] as int));
+        assert(iq4xs_tile_term(qs, q8, g, e)
+            == q8[32 * g + 16 + j] as int * kvalues_iq4nl((qs[byte] >> 4) as int));
+        assert(iq4xs_hi_prefix(qs, q8, g, j + 1)
+            == iq4xs_hi_prefix(qs, q8, g, j)
+                + q8[32 * g + 16 + j] as int * kvalues_iq4nl((qs[byte] >> 4) as int));
+        assert(imin(e + 1, 16) == 16);
+        assert(imax(e + 1 - 16, 0) == j + 1);
+        joint_walk(qs, q8, g, e + 1);
+    }
+    // e == 32: the invariant IS the claim (imin/imax collapse)
+    assert(imin(32, 16) == 16);
+    assert(imax(32 - 16, 0) == 16);
+}
+
+// -- the scale equality ---------------------------------------------------------
+
+/// The tile's stored scale for slot s (the closed form BOTH our unpacker
+/// and dequantize_row_iq4_xs use): nibble from scales_l, two bits from
+/// scales_h at [2s, 2s+2), minus 32.
+spec fn iq4xs_tile_scale(s: int, slb: u8, sh: u16) -> int
+    recommends 0 <= s < 8,
+{
+    let nib = (slb >> ((4 * (s % 2)) as u8)) & 0x0F;
+    let hi = ((sh >> ((2 * s) as u16)) & 3u16) as u8;
+    ((nib | (hi << 4)) as int) - 32
+}
+
+/// The generic vec_dot's ls before the -32 (the h-evolution closed
+/// form): iteration k = s/2 holds h = scales_h >> 4k; ls1 (s even) packs
+/// (h << 4) & 0x30, ls2 (s odd) packs (h << 2) & 0x30.
+spec fn iq4xs_generic_ls(s: int, slb: u8, sh: u16) -> int
+    recommends 0 <= s < 8,
+{
+    let h = sh >> ((4 * (s / 2)) as u16);
+    if s % 2 == 0 {
+        ((slb & 0x0Fu8) | (((h << 4u16) & 0x30u16) as u8)) as int
+    } else {
+        ((slb >> 4u8) | (((h << 2u16) & 0x30u16) as u8)) as int
+    }
+}
+
+/// SCALE equality for ALL bytes: the two extractions agree on every slot
+/// -- the h-evolution selects exactly bits [2s, 2s+2). Eight literal
+/// cases (no symbolic shifts -- the banked bit_vector lesson).
+proof fn iq4xs_scale_equal_generic(s: int, slb: u8, sh: u16)
+    requires 0 <= s < 8,
+    ensures
+        iq4xs_tile_scale(s, slb, sh) == iq4xs_generic_ls(s, slb, sh) - 32,
+{
+    if s == 0 {
+        assert(2 * s == 0) by (nonlinear_arith) requires s == 0;
+        assert(4 * (s / 2) == 0) by (nonlinear_arith) requires s == 0;
+        assert(((sh >> 0u16) << 4u16) & 0x30u16 == ((sh >> 0u16) & 3u16) << 4u16) by (bit_vector);
+        assert((((sh >> 0u16) << 4u16) & 0x30u16) as u8 == (((sh >> 0u16) & 3u16) as u8) << 4) by (bit_vector);
+        assert((slb >> 0u8) == slb) by (bit_vector);
+        assert((slb & 0x0Fu8) == (slb & 0x0Fu8));
+    } else if s == 1 {
+        assert(2 * s == 2) by (nonlinear_arith) requires s == 1;
+        assert(4 * (s / 2) == 0) by (nonlinear_arith) requires s == 1;
+        assert(((sh >> 0u16) << 2u16) & 0x30u16 == ((sh >> 2u16) & 3u16) << 4u16) by (bit_vector);
+        assert((((sh >> 0u16) << 2u16) & 0x30u16) as u8 == (((sh >> 2u16) & 3u16) as u8) << 4) by (bit_vector);
+        assert(((slb >> 4u8) & 0x0Fu8) == (slb >> 4u8)) by (bit_vector);
+    } else if s == 2 {
+        assert(2 * s == 4) by (nonlinear_arith) requires s == 2;
+        assert(4 * (s / 2) == 4) by (nonlinear_arith) requires s == 2;
+        assert(((sh >> 4u16) << 4u16) & 0x30u16 == ((sh >> 4u16) & 3u16) << 4u16) by (bit_vector);
+        assert((((sh >> 4u16) << 4u16) & 0x30u16) as u8 == (((sh >> 4u16) & 3u16) as u8) << 4) by (bit_vector);
+        assert((slb >> 0u8) == slb) by (bit_vector);
+    } else if s == 3 {
+        assert(2 * s == 6) by (nonlinear_arith) requires s == 3;
+        assert(4 * (s / 2) == 4) by (nonlinear_arith) requires s == 3;
+        assert(((sh >> 4u16) << 2u16) & 0x30u16 == ((sh >> 6u16) & 3u16) << 4u16) by (bit_vector);
+        assert((((sh >> 4u16) << 2u16) & 0x30u16) as u8 == (((sh >> 6u16) & 3u16) as u8) << 4) by (bit_vector);
+        assert(((slb >> 4u8) & 0x0Fu8) == (slb >> 4u8)) by (bit_vector);
+    } else if s == 4 {
+        assert(2 * s == 8) by (nonlinear_arith) requires s == 4;
+        assert(4 * (s / 2) == 8) by (nonlinear_arith) requires s == 4;
+        assert(((sh >> 8u16) << 4u16) & 0x30u16 == ((sh >> 8u16) & 3u16) << 4u16) by (bit_vector);
+        assert((((sh >> 8u16) << 4u16) & 0x30u16) as u8 == (((sh >> 8u16) & 3u16) as u8) << 4) by (bit_vector);
+        assert((slb >> 0u8) == slb) by (bit_vector);
+    } else if s == 5 {
+        assert(2 * s == 10) by (nonlinear_arith) requires s == 5;
+        assert(4 * (s / 2) == 8) by (nonlinear_arith) requires s == 5;
+        assert(((sh >> 8u16) << 2u16) & 0x30u16 == ((sh >> 10u16) & 3u16) << 4u16) by (bit_vector);
+        assert((((sh >> 8u16) << 2u16) & 0x30u16) as u8 == (((sh >> 10u16) & 3u16) as u8) << 4) by (bit_vector);
+        assert(((slb >> 4u8) & 0x0Fu8) == (slb >> 4u8)) by (bit_vector);
+    } else if s == 6 {
+        assert(2 * s == 12) by (nonlinear_arith) requires s == 6;
+        assert(4 * (s / 2) == 12) by (nonlinear_arith) requires s == 6;
+        assert(((sh >> 12u16) << 4u16) & 0x30u16 == ((sh >> 12u16) & 3u16) << 4u16) by (bit_vector);
+        assert((((sh >> 12u16) << 4u16) & 0x30u16) as u8 == (((sh >> 12u16) & 3u16) as u8) << 4) by (bit_vector);
+        assert((slb >> 0u8) == slb) by (bit_vector);
+    } else {
+        assert(s == 7);
+        assert(2 * s == 14) by (nonlinear_arith) requires s == 7;
+        assert(4 * (s / 2) == 12) by (nonlinear_arith) requires s == 7;
+        assert(((sh >> 12u16) << 2u16) & 0x30u16 == ((sh >> 14u16) & 3u16) << 4u16) by (bit_vector);
+        assert((((sh >> 12u16) << 2u16) & 0x30u16) as u8 == (((sh >> 14u16) & 3u16) as u8) << 4) by (bit_vector);
+        assert(((slb >> 4u8) & 0x0Fu8) == (slb >> 4u8)) by (bit_vector);
+    }
+}
+
+// -- bounds + the full slab-sum equivalence --------------------------------------
+
+/// kvalues range facts on the two nibble forms (param-based so the
+/// bit_vector tactic never sees a Seq index -- the recorded hazard).
+proof fn kv_masked_bound(b: u8)
+    ensures
+        -127 <= kvalues_iq4nl((b & 0x0F) as int) <= 113,
+{
+    assert((b & 0x0F) <= 15u8) by (bit_vector);
+    kvalues_iq4nl_range((b & 0x0F) as int);
+}
+
+proof fn kv_high_nibble_bound(b: u8)
+    ensures
+        -127 <= kvalues_iq4nl((b >> 4) as int) <= 113,
+{
+    assert((b >> 4) <= 15u8) by (bit_vector);
+    kvalues_iq4nl_range((b >> 4) as int);
+}
+
+/// Per-group bound for ALL inputs: the exact 32-element debiased dot is
+/// within +-(32 * 127 * 128) (|kvalue| <= 127; q8 is FULL i8, so |q8|
+/// <= 128 -- the all-inputs bound, not the quantizer's 127).
+proof fn iq4xs_group_dot_bound(qs: Seq<u8>, q8: Seq<i8>, g: int)
+    requires qs.len() == 128, q8.len() == 256, 0 <= g < 8,
+    ensures
+        -520_192 <= iq4xs_tile_group_sum(qs, q8, g, 0) <= 520_192,
+{
+    group_bound_walk(qs, q8, g, 0);
+    assert(32 * 16256 == 520_192) by (nonlinear_arith);
+}
+
+proof fn group_bound_walk(qs: Seq<u8>, q8: Seq<i8>, g: int, e: int)
+    requires qs.len() == 128, q8.len() == 256, 0 <= g < 8, 0 <= e <= 32,
+    ensures
+        -((32 - e) * 16256) <= iq4xs_tile_group_sum(qs, q8, g, e),
+        iq4xs_tile_group_sum(qs, q8, g, e) <= (32 - e) * 16256,
+    decreases 32 - e,
+{
+    if e < 32 {
+        group_bound_walk(qs, q8, g, e + 1);
+        // the term: |code - 128| <= 127 for the element (the biased LUT
+        // value is a kvalues entry), |q8| <= 128 (full i8 range)
+        if e < 16 {
+            iq4xs_tile_code_eq_kvalue_lo(qs, g, e);
+            kv_masked_bound(qs[16 * g + e]);
+        } else {
+            iq4xs_tile_code_eq_kvalue_hi(qs, g, e - 16);
+            kv_high_nibble_bound(qs[16 * g + (e - 16)]);
+        }
+        assert(-127 <= iq4xs_tile_code(qs, 32 * g + e) as int - 128 <= 127);
+        assert(-(127 * 128) <= iq4xs_tile_term(qs, q8, g, e) <= 127 * 128)
+            by (nonlinear_arith)
+            requires -127 <= iq4xs_tile_code(qs, 32 * g + e) as int - 128 <= 127,
+                -128 <= q8[32 * g + e] as int <= 127;
+        assert(-((31 - e) * 16256) <= iq4xs_tile_group_sum(qs, q8, g, e + 1)
+            <= (31 - e) * 16256);
+        assert(-((32 - e) * 16256)
+            <= iq4xs_tile_group_sum(qs, q8, g, e + 1) + iq4xs_tile_term(qs, q8, g, e)
+            <= (32 - e) * 16256)
+            by (nonlinear_arith)
+            requires -(127 * 128) <= iq4xs_tile_term(qs, q8, g, e) <= 127 * 128,
+                -((31 - e) * 16256) <= iq4xs_tile_group_sum(qs, q8, g, e + 1)
+                <= (31 - e) * 16256;
+    }
+}
+
+/// The packed 6-bit scale byte bound (param-based: the bit_vector
+/// tactic must never see the symbolic shifts inside the caller).
+proof fn packed_scale_byte_bound(nib: u8, hi: u8)
+    requires nib <= 15u8, hi <= 3u8,
+    ensures
+        (nib | (hi << 4u8)) as int <= 63,
+{
+    assert((hi << 4u8) <= 48u8) by (bit_vector)
+        requires hi <= 3u8;
+    assert((nib | (hi << 4u8)) == (nib + (hi << 4u8))) by (bit_vector)
+        requires nib <= 15u8, hi <= 3u8;
+    assert((nib + (hi << 4u8)) <= 63u8) by (nonlinear_arith)
+        requires nib <= 15u8, (hi << 4u8) <= 48u8;
+    assert((nib | (hi << 4u8)) as int <= 63);
+}
+
+/// The tile scale magnitude for ALL bytes: |ls - 32| <= 32.
+proof fn iq4xs_tile_scale_bound(s: int, slb: u8, sh: u16)
+    requires 0 <= s < 8,
+    ensures
+        -32 <= iq4xs_tile_scale(s, slb, sh) <= 31,
+{
+    assert(forall |x: u8| (x & 0x0Fu8) <= 15u8) by (bit_vector);
+    assert(forall |x: u16| (x & 3u16) <= 3u16) by (bit_vector);
+    assert(((slb >> ((4 * (s % 2)) as u8)) & 0x0Fu8) <= 15u8);
+    assert((((sh >> ((2 * s) as u16)) & 3u16) as u8) <= 3u8);
+    packed_scale_byte_bound(
+        ((slb >> ((4 * (s % 2)) as u8)) & 0x0Fu8),
+        (((sh >> ((2 * s) as u16)) & 3u16) as u8),
+    );
+}
+
+/// The tile's per-slab folded integer suffix (what both microtiles
+/// accumulate, exactly, before any f32 conversion).
+spec fn iq4xs_tile_slab_sum(
+    qs: Seq<u8>,
+    sl4: Seq<u8>,
+    sh: u16,
+    q8: Seq<i8>,
+    g: int,
+) -> int
+    recommends qs.len() == 128, sl4.len() == 4, q8.len() == 256, 0 <= g <= 8,
+    decreases 8 - g,
+{
+    if g >= 8 { 0 } else {
+        iq4xs_tile_scale(g, sl4[g / 2], sh)
+            * iq4xs_tile_group_sum(qs, q8, g, 0)
+            + iq4xs_tile_slab_sum(qs, sl4, sh, q8, g + 1)
+    }
+}
+
+/// The generic's per-slab folded integer suffix (its per-group
+/// ((d4d8*ls)*gd) terms carry ls-32 times the same exact group dot).
+spec fn iq4xs_generic_slab_sum(
+    qs: Seq<u8>,
+    sl4: Seq<u8>,
+    sh: u16,
+    q8: Seq<i8>,
+    g: int,
+) -> int
+    recommends qs.len() == 128, sl4.len() == 4, q8.len() == 256, 0 <= g <= 8,
+    decreases 8 - g,
+{
+    if g >= 8 { 0 } else {
+        (iq4xs_generic_ls(g, sl4[g / 2], sh) - 32)
+            * iq4xs_generic_group_dot(qs, q8, g)
+            + iq4xs_generic_slab_sum(qs, sl4, sh, q8, g + 1)
+    }
+}
+
+/// THE FLAGSHIP: for ALL inputs (any block bytes, any q8 bytes), the
+/// tiled microtile's per-slab integer content equals the scalar
+/// vec_dot generic's -- per group, scale * corr == (ls - 32) * gd, all
+/// exact -- and both fit i32 with huge margin, so every arm's
+/// accumulation is EXACT for all inputs.
+proof fn iq4xs_slab_sums_equal_generic(
+    qs: Seq<u8>,
+    sl4: Seq<u8>,
+    sh: u16,
+    q8: Seq<i8>,
+)
+    requires qs.len() == 128, sl4.len() == 4, q8.len() == 256,
+    ensures
+        (forall |g: int| 0 <= g < 8 ==>
+            #[trigger] iq4xs_tile_scale(g, sl4[g / 2], sh)
+                * iq4xs_tile_group_sum(qs, q8, g, 0)
+            == (iq4xs_generic_ls(g, sl4[g / 2], sh) - 32)
+                * iq4xs_generic_group_dot(qs, q8, g)),
+        iq4xs_tile_slab_sum(qs, sl4, sh, q8, 0)
+            == iq4xs_generic_slab_sum(qs, sl4, sh, q8, 0),
+{
+    assert forall |g: int| 0 <= g < 8 implies
+        iq4xs_tile_scale(g, sl4[g / 2], sh)
+            * iq4xs_tile_group_sum(qs, q8, g, 0)
+        == (iq4xs_generic_ls(g, sl4[g / 2], sh) - 32)
+            * iq4xs_generic_group_dot(qs, q8, g) by {
+        iq4xs_scale_equal_generic(g, sl4[g / 2], sh);
+        iq4xs_group_dot_equal_generic(qs, q8, g);
+    };
+    slab_walk(qs, sl4, sh, q8, 0);
+}
+
+proof fn slab_walk(qs: Seq<u8>, sl4: Seq<u8>, sh: u16, q8: Seq<i8>, g: int)
+    requires
+        qs.len() == 128, sl4.len() == 4, q8.len() == 256, 0 <= g <= 8,
+        (forall |h: int| g <= h < 8 ==>
+            #[trigger] iq4xs_tile_scale(h, sl4[h / 2], sh)
+                * iq4xs_tile_group_sum(qs, q8, h, 0)
+            == (iq4xs_generic_ls(h, sl4[h / 2], sh) - 32)
+                * iq4xs_generic_group_dot(qs, q8, h)),
+    ensures
+        iq4xs_tile_slab_sum(qs, sl4, sh, q8, g)
+            == iq4xs_generic_slab_sum(qs, sl4, sh, q8, g),
+    decreases 8 - g,
+{
+    if g < 8 {
+        slab_walk(qs, sl4, sh, q8, g + 1);
+    }
+}
+
+spec fn iq4xs_group_fold_bounded(
+    qs: Seq<u8>,
+    sl4: Seq<u8>,
+    sh: u16,
+    q8: Seq<i8>,
+    g: int,
+) -> bool
+    recommends qs.len() == 128, sl4.len() == 4, q8.len() == 256, 0 <= g < 8,
+{
+    -16_646_144 <= iq4xs_group_fold(qs, sl4, sh, q8, g)
+    && iq4xs_group_fold(qs, sl4, sh, q8, g) <= 16_646_144
+}
+
+/// The per-group folded integer (the microtiles' per-subblock content).
+spec fn iq4xs_group_fold(
+    qs: Seq<u8>,
+    sl4: Seq<u8>,
+    sh: u16,
+    q8: Seq<i8>,
+    g: int,
+) -> int
+    recommends qs.len() == 128, sl4.len() == 4, q8.len() == 256, 0 <= g < 8,
+{
+    iq4xs_tile_scale(g, sl4[g / 2], sh)
+        * iq4xs_tile_group_sum(qs, q8, g, 0)
+}
+
+/// The no-overflow leg: the slab sum's magnitude for ALL inputs is
+/// <= 8 groups * |scale| <= 32 * |group dot| <= 520_192 = 16_646_144 per
+/// group, 133_169_152 per slab -- comfortably inside i32, so every
+/// arm's i32 accumulation is EXACT (not wrapped) for all inputs (q8
+/// covers the FULL i8 range; the honest all-inputs bound).
+proof fn iq4xs_slab_sum_no_overflow(
+    qs: Seq<u8>,
+    sl4: Seq<u8>,
+    sh: u16,
+    q8: Seq<i8>,
+)
+    requires qs.len() == 128, sl4.len() == 4, q8.len() == 256,
+    ensures
+        -133_169_152 <= iq4xs_tile_slab_sum(qs, sl4, sh, q8, 0) <= 133_169_152,
+        (forall |h: int| 0 <= h < 8 ==>
+            #[trigger] iq4xs_group_fold_bounded(qs, sl4, sh, q8, h)),
+{
+    assert forall |g: int| 0 <= g < 8 implies
+        iq4xs_group_fold_bounded(qs, sl4, sh, q8, g) by {
+        iq4xs_tile_scale_bound(g, sl4[g / 2], sh);
+        iq4xs_group_dot_bound(qs, q8, g);
+        assert(-16_646_144 <= iq4xs_tile_scale(g, sl4[g / 2], sh)
+            * iq4xs_tile_group_sum(qs, q8, g, 0)
+        &&  iq4xs_tile_scale(g, sl4[g / 2], sh)
+            * iq4xs_tile_group_sum(qs, q8, g, 0) <= 16_646_144) by (nonlinear_arith)
+            requires -32 <= iq4xs_tile_scale(g, sl4[g / 2], sh) <= 31,
+                -520_192 <= iq4xs_tile_group_sum(qs, q8, g, 0) <= 520_192;
+    };
+    assert(8 * 16_646_144 == 133_169_152) by (nonlinear_arith);
+    slab_bound_walk(qs, sl4, sh, q8, 0);
+}
+
+proof fn slab_bound_walk(qs: Seq<u8>, sl4: Seq<u8>, sh: u16, q8: Seq<i8>, g: int)
+    requires
+        qs.len() == 128, sl4.len() == 4, q8.len() == 256, 0 <= g <= 8,
+        (forall |h: int| g <= h < 8 ==>
+            #[trigger] iq4xs_group_fold_bounded(qs, sl4, sh, q8, h)),
+    ensures
+        -((8 - g) * 16_646_144) <= iq4xs_tile_slab_sum(qs, sl4, sh, q8, g),
+        iq4xs_tile_slab_sum(qs, sl4, sh, q8, g) <= (8 - g) * 16_646_144,
+    decreases 8 - g,
+{
+    if g < 8 {
+        slab_bound_walk(qs, sl4, sh, q8, g + 1);
+        let sg = iq4xs_group_fold(qs, sl4, sh, q8, g);
+        assert(iq4xs_group_fold_bounded(qs, sl4, sh, q8, g));
+        let rest = iq4xs_tile_slab_sum(qs, sl4, sh, q8, g + 1);
+        assert(-((7 - g) * 16_646_144) <= rest <= (7 - g) * 16_646_144);
+        assert(-((8 - g) * 16_646_144) <= sg + rest <= (8 - g) * 16_646_144)
+            by (nonlinear_arith)
+            requires -16_646_144 <= sg <= 16_646_144,
+                -((7 - g) * 16_646_144) <= rest <= (7 - g) * 16_646_144;
+    }
+}
+
 } // verus!
 
 fn main() {}
-

@@ -141,6 +141,14 @@ pub fn mul_mat_q(
         quantize_activations(src_row, dst_row, vdt);
     }
 
+    // The IQ tiled driver's fall-through seam (IQ-1): engages behind the
+    // eligibility gate (IQ4_XS, m >= 8, k % 256 == 0, x86-avx2 +
+    // TEMPURA_NO_TILED_MM off); returns false -> the stock per-element
+    // path below runs unchanged.
+    if super::tiled::mul_mat_q_tiled(src0_type, src0, &act_quantized, dst, m, n, k) {
+        return;
+    }
+
     // SAFETY (the step-10 structural-unsafe map): the raw pointers below feed
     // par_run's closures, which the pool executes on multiple worker threads
     // and which therefore CANNOT borrow src0/act_quantized/dst directly (a
@@ -254,6 +262,12 @@ pub fn mul_mat_q_preq(
 
     assert_eq!(src0.len(), n * weight_row_bytes, "src0 size mismatch");
     assert_eq!(dst.len(), m * n, "dst size mismatch");
+
+    // The IQ tiled driver's fall-through seam (IQ-1) -- same gate as
+    // mul_mat_q's; the preq buffer is the same q8_K row format.
+    if super::tiled::mul_mat_q_tiled(src0_type, src0, &preq.data, dst, m, n, k) {
+        return;
+    }
 
     // SAFETY: same shape as mul_mat_q's par_run block (see the SAFETY comment
     // there -- the asserts above pin every offset: src0.len() ==

@@ -43,6 +43,9 @@ void dequantize_row_iq2_xxs(const void *x, float *y, int64_t k);
 void dequantize_row_iq2_xs(const void *x, float *y, int64_t k);
 void dequantize_row_iq2_s(const void *x, float *y, int64_t k);
 void dequantize_row_iq3_xxs(const void *x, float *y, int64_t k);
+// IQ-1: the CPU mul_mat driver's from_float for Q8_K (the wdata both
+// tiled-probe arms consume).
+void quantize_row_q8_K(const float *x, void *y, int64_t k);
 void dequantize_row_iq3_s(const void *x, float *y, int64_t k);
 // Ternary formats (upstream ggml: TQ1_0/TQ2_0 from the TriLM/BitNet
 // ternary-packing PR; upstream Q2_0 = the group-64 2-bit format the
@@ -972,6 +975,22 @@ int main() {
         write_file("iq4xs_tiled_weights.bin", w, sizeof(w));
         write_file("iq4xs_tiled_activations.bin", acts, sizeof(acts));
         write_file("iq4xs_tiled_weights_dequant.bin", wdq, (size_t)N * K * sizeof(float));
+
+        // IQ-1: the EXACT q8_K wdata both graph arms consumed (the CPU
+        // mul_mat driver's from_float = quantize_row_q8_K on the f32
+        // acts). The Rust drivers can consume these bytes directly, so
+        // the Rust-vs-C dst comparisons measure the MICROTILE folds
+        // alone (no quantizer class), and a byte-exact consumer pins
+        // our quantize_row_q8_k against ggml's.
+        {
+            typedef struct { float d; int8_t qs[256]; int16_t bsums[16]; } P_q8k;
+            _Static_assert(sizeof(P_q8k) == 292, "q8_K block layout");
+            P_q8k aq[M];
+            for (int row = 0; row < M; row++) {
+                quantize_row_q8_K(acts + (size_t)row * K, aq + row, K);
+            }
+            write_file("iq4xs_tiled_acts_q8k.bin", aq, sizeof(aq));
+        }
 
         // the tiled gate caches on first use per process -> the two arms
         // must run in separate processes. fork BEFORE any graph compute;
