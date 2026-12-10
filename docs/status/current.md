@@ -1,3 +1,33 @@
+**STATUS 2026-12-10d (MERGE — TP ROUND 28 / HEAD PADDING LANDED ON MAIN
+at cae190e, --no-ff after the full sync cycle; drawn from the round-28
+close-out entry below). TWO SYNC CYCLES: main moved twice mid-round
+(prefix2 + benchmig + kv-swap, then qsa0fix) — both merges
+tree-diff-disjoint from the branch surface (engine/src/tp.rs +
+tp_gate.rs + verus tensor_parallel; the kv-swap fix touched
+kv_cache/server swap paths, NOT the sharded kv envelope); the one
+content conflict was docs/status/current.md, resolved by keeping EVERY
+STATUS entry. Deliverable set at the synced tip 07d0539: Qwen3-32B
+world 3 BIT-EXACT x3 over the three-GB10 verbs fabric (fp
+a1827d1dd35fa6d2 == ref == all 3 ranks, greedy 295 == mono), the
+group-preserving uniform-ceil window design (q 64->72 / kv 8->9 at
+world 3, GQA ratio preserved by construction, the ring carries no
+padding), Verus 1426/0 with the divisible-case specs unweakened, Kani
+2/2 with the honest group*(world-1) bound, tp:: 14/14. BATTERY AT THE
+TIP (fishtank): workspace green, tp-ring green, engine-nixl 359/0,
+server-nixl 95/0, TP-SERVER-EQUIVALENCE PASS, pd-quality both anchors
+BIT-EXACT (gemma nll 14548.260667 bits 40cc6a215d8c1ec1; qwen3 nll
+13156.103714 bits 40c9b20d467fc76c; CHUNKS=16, 0 NaN). THE HONEST
+CURVE stands: mono 318.7s -> TP=2 175.9s (1.87x) -> TP=3 197.4s
+(1.61x) — the third node buys memory (7.19/7.19/6.73 GiB/rank vs
+19.76 GB mono), not prefill throughput. THE THREE FINDINGS stay
+routed to their owners: the GB10 32B mono-quant decode SIGSEGV
+(mono-path owner; exposed by the new tp_gate mono decode leg, sharded
+decode bit-exact on the same machine), the intermittent d33b world-3
+teardown malloc_consolidate (tp-ring/UvWire owner), and gemma-3-1b's
+designed world-3 rejection (4 heads -> pad-only rank). NOTE: the
+UvWire criterion-(c) merge (origin/tp-uverbs-wire / tp-uvwire-merge)
+is NOT on main as of this merge — the next merge agent must fold it.**
+
 **STATUS 2026-12-10c (branch `qsa0fix`: THE benchmig ROUND'S qwen4
 n_visible=0 BLOCKER FIXED — bench-real-model's position-0 probe and the
 1-TOKEN-PROMPT SERVING SHAPE both work; the qwen4-35B bench baseline
