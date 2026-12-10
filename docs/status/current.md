@@ -135,6 +135,35 @@ numbers rather than built — verdict: real but mid-sized, recorded.)**
   c=1 everywhere; c>=4 with the GuideLLM profiler is the natural
   next measurement once the box can be kept quiet).
 
+**STATUS 2026-12-09e (MERGE — THE TP-UVBERS SPIKE LANDED ON MAIN at the
+--no-ff merge after the full sync cycle; the benchport round carried
+through intact): tp-uverbs (46+ commits) sync-merged with main
+(benchport, 2afbea3 — the conflict was docs/status/current.md only;
+both STATUS entries kept, AGENTS.md auto-merged both sides) and
+--no-ff merged with the styled message. TREE-DIFF PASS: the spike's
+content (crates/tp-ring/src/uverbs.rs behind feature `uverbs` — zero
+deps, builds on x86 AND aarch64, RDMA device needed only to RUN;
+tp-uv bin; the oracle/ kernel-source twins; docs/status/
+tp-uverbs-spike.md; scripts/tp-ring/sync-uverbs.sh) AND benchport's
+(BenchRecord + bench-gate-join + scripts/bench-gate.sh + the 8B
+baselines). BATTERY AT THE SYNCED TIP (fishtank, all green): cargo
+build --workspace OK; workspace test --exclude tempura-bench-gpu ALL
+GREEN; tp-ring unit + TP-RING-LOCAL N=2/3/4 PASS (loopback NIXL);
+engine nixl 354 passed (+7 ignored tests run: 7 passed) + server
+nixl 95 green; pd-quality BOTH ANCHORS BIT-EXACT — gemma nll
+14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 16-chunk nll
+13156.103714 bits 40c9b20d467fc76c, 0 NaN, all arms vs mono (the
+standing recorded values, zero regression — the spike is additive
+transport, the engine is untouched). VERDICT (the merge message
+frames it): GO for criterion (c) — RingWire on WRITE_WITH_IMM + the
+N=2 bit-exact ring gates, est. 1-2 rounds; the imm tag is already
+the ring's notification shape; R1 (plain 0x08 >=4 MiB in-flight
+invalid-request) and R2 (racy withheld tail >=512 KiB) stay the two
+named residual risks, both outside the standing 256 KiB/window-64
+shape, both with repro commands in the spike doc. NOT a commitment
+to the full transport replacement — that decision is the user's
+after (c).**
+
 **STATUS 2026-12-09d (branch `benchport`: the BENCH RECORD MIGRATION —
 the recorded benchsplit follow-up "port bench-real-model/bench-batch
 to the same arm-record shape" CLOSED; BenchRecord + bench-gate-join +
@@ -305,6 +334,27 @@ shapes.)**
   branch's own diff is docs-only: this entry + kernels/AGENTS.md) +
   the preserved resurrect/revert pair (c923241/c9c8cc3 — the re-trial
   history, content-neutral). Merge to main when free.
+
+**STATUS 2026-12-09c (branch tp-uverbs): THE PURE-RUST UVERBS SPIKE —
+write-ABI bring-up COMPLETE + loopback GREEN + the cross-node reference
+measured. Full entry: docs/status/tp-uverbs-spike.md (the commit messages
+on tp-uverbs are the debug log — eight distinct write-ABI bugs found+fixed
+against kernel source v6.12: in_words includes the hdr, the cmd enum,
+the v2 alloc_ucontext + 4K_UAR lib cap, bytewise bf_reg_size, the alloc_pd
+UHW-out pdn, create_qp uidx=0xffffff, the kernel-numbers modify_qp mask,
+RDMA_WRITE=0x08; plus PROT_WRITE=0x2, RQ WQEs are dseg arrays, the
+ctrl->raddr->dseg WQE, CQE slot init/owner-phase, the bfreg gross decode).
+GREEN: `tp-uv` loopback oracle twin (write-ABI context→QP dance, imm-write,
+comp-channel event, both CQEs, bit-verified payload) 5/5 stable. GREEN:
+oracle/uvpair.c (libibverbs twin) = 12.09 GB/s 9b99↔a772 (over UCX's
+11.6 ceiling) — and it exposed the mandatory exchange of the responder's
+buffer VA. OPEN: our Rust pair's imm-write DATA LANDS cross-process
+(tail-verified) but the responder's RecvRdmaImm CQE never surfaces →
+RNR/infinite-retry stall after ~1 message; responder CQEs DO poll for
+error classes. Next: the responder imm-CQE gap, then the GB/s + latency
+head-to-head, then the tp-ring RingWire on WRITE_WITH_IMM (the imm tag is
+already the ring's notif shape) and the N=2 bit-exact gates.**
+
 
 **STATUS 2026-12-09b (NO BRANCH, NO CODE — strategy session, prompted by
 the Atlas comparison (Avarok-Cybersecurity/atlas: pure-Rust-runtime /
