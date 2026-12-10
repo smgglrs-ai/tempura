@@ -218,6 +218,108 @@ impl PageRunAllocator {
         self.free_len += 1;
     }
 
+    /// Allocate a contiguous run of EXACTLY `pages` pages starting at
+    /// `start` (the compaction path's destination: the plan computed the
+    /// exact relocation target and the engine must take precisely that
+    /// run, not any-fit's choice).  Returns `None` when [start,
+    /// start+pages) is not inside a single free run.  Consumed runs
+    /// shrink in place or swap-remove, exactly like `alloc`.
+    pub fn alloc_exact_at(&mut self, start: usize, pages: usize) -> Option<Run> {
+        if pages == 0 || start + pages > self.total_pages {
+            return None;
+        }
+        let mut i = 0;
+        while i < self.free_len {
+            let f = self.free[i];
+            if f.start <= start && f.start + f.pages >= start + pages {
+                // Carve [start, start+pages) out of this free run.  Both
+                // sides of the carve may be non-empty (a mid-run
+                // destination) -- split into (left, right) and keep both.
+                let left = Run {
+                    start: f.start,
+                    pages: start - f.start,
+                };
+                let right = Run {
+                    start: start + pages,
+                    pages: f.start + f.pages - (start + pages),
+                };
+                // Swap-remove the carved run, then re-add the remainders.
+                // A mid-run carve needs BOTH sides back: assert room for
+                // two entries (the list lost one slot to the swap-remove
+                // and gains up to two).
+                self.free[i] = self.free[self.free_len - 1];
+                self.free_len -= 1;
+                assert!(
+                    left.pages == 0 || right.pages == 0 || self.free_len + 1 < MAX_FREE_RUNS,
+                    "PageRunAllocator free-list overflow: mid-run carve with no free slot"
+                );
+                if left.pages > 0 {
+                    self.free[self.free_len] = left;
+                    self.free_len += 1;
+                }
+                if right.pages > 0 {
+                    self.free[self.free_len] = right;
+                    self.free_len += 1;
+                }
+                self.allocated += pages;
+                return Some(Run { start, pages });
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Plan a SINGLE-VICTIM compaction that makes a `need`-page
+    /// contiguous allocation possible where the free-page count already
+    /// suffices (the deferral signature the 2026-12-08d livelocks
+    /// logged: "need 320 pages, 368 free" with no contiguous 320).
+    ///
+    /// The plan relocates ONE live run (the victim) into a hole that
+    /// already fits it, so the pages it vacates coalesce with adjacent
+    /// free space.  Returns `(victim, target)` -- the victim's CURRENT
+    /// run and the EXACT destination run (allocate it with
+    /// [`Self::alloc_exact_at`], copy the live KV stream-ordered, then
+    /// `free(victim)`).
+    ///
+    /// Policy (matches tla/BatchScheduler.tla's Compact action):
+    /// - victims are tried SMALLEST FIRST -- the cheapest live KV to
+    ///   copy (smallest relocatable set);
+    /// - destinations are tried SMALLEST-FITTING first -- fill a hole
+    ///   that would otherwise stay a sliver, leaving big runs whole
+    ///   for the growth that triggered the compaction;
+    /// - the move must be a STRICT improvement: the post-move free list
+    ///   must offer a `need`-page run (the anti-churn filter -- a
+    ///   non-improving move cannot match the TLA+ guard
+    ///   LargestFreeRun' > LargestFreeRun and would ping-pong).
+    ///
+    /// Pure: evaluates each candidate on a CLONE, never mutates.
+    pub fn plan_compaction(&self, live: &[Run], need: usize) -> Option<(Run, Run)> {
+        if need == 0 || need > self.total_pages {
+            return None;
+        }
+        let mut victims: Vec<Run> = live.iter().copied().filter(|r| r.pages > 0).collect();
+        victims.sort_by_key(|v| v.pages);
+        for v in &victims {
+            let mut dests: Vec<Run> = self.free[..self.free_len]
+                .iter()
+                .copied()
+                .filter(|f| f.pages >= v.pages)
+                .collect();
+            dests.sort_by_key(|f| f.pages);
+            for d in &dests {
+                let mut sim = self.clone();
+                if sim.alloc_exact_at(d.start, v.pages).is_none() {
+                    continue;
+                }
+                sim.free(*v);
+                if sim.largest_free_run() >= need {
+                    return Some((*v, Run { start: d.start, pages: v.pages }));
+                }
+            }
+        }
+        None
+    }
+
     /// Free-list state (for tests/verification).
     pub fn free_runs(&self) -> &[Run] {
         &self.free[..self.free_len]
@@ -399,8 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn try_extend_in_place_when_adjacent_free() {
-        let mut a = PageRunAllocator::new(32);
+    fn try_extend_in_place_when_adjacent_free() {        let mut a = PageRunAllocator::new(32);
         let r0 = a.alloc(8).unwrap(); // [0,8)
         let r1 = a.alloc(8).unwrap(); // [8,16) blocks extension
         assert!(!a.try_extend(r0.start, r0.pages, 12));
@@ -415,6 +516,115 @@ mod tests {
         let r2 = a.alloc(16).unwrap();
         assert_eq!(r2.start, 12);
         assert_eq!(a.free_pages(), 4);
+    }
+
+    #[test]
+    fn alloc_exact_at_carves_mid_run() {
+        let mut a = PageRunAllocator::new(32);
+        // Free universe [0,32).  Carve [8,16) out of the middle.
+        let r = a.alloc_exact_at(8, 8).unwrap();
+        assert_eq!(r, Run { start: 8, pages: 8 });
+        assert_eq!(a.free_pages(), 24);
+        assert_eq!(a.allocated_pages(), 8);
+        // Two remainders: [0,8) and [16,32) -- both intact.
+        assert!(a.alloc_exact_at(0, 8).is_none(), "space is allocated");
+        let r2 = a.alloc_exact_at(16, 16).unwrap();
+        assert_eq!(r2, Run { start: 16, pages: 16 });
+        // Rejected: not inside a single free run (crosses the [8,16) run).
+        assert!(a.alloc_exact_at(4, 8).is_none());
+        // Out of bounds.
+        assert!(a.alloc_exact_at(28, 8).is_none());
+        assert!(a.alloc_exact_at(0, 0).is_none());
+        // Conservation held through the carves.
+        assert!(a.alloc_exact_at(0, 8).is_some());
+        assert_eq!(a.allocated_pages(), 32);
+        assert_eq!(a.free_pages(), 0);
+    }
+
+    #[test]
+    fn plan_compaction_smallest_victim_coalesces() {
+        // The 2026-12-08d signature, generalized: two live runs with
+        // two free holes, enough TOTAL free pages (32) but no
+        // contiguous 32 -- the deferral state.  Moving the SMALL
+        // victim (8 pages) into the tail hole coalesces its vacated
+        // [24,32) with the [0,24) hole into a 32-page run.
+        let mut a = PageRunAllocator::new(64);
+        let victim = a.alloc_exact_at(24, 8).unwrap(); // [24,32) live
+        let blocker = a.alloc_exact_at(32, 24).unwrap(); // [32,56) live
+        // Free: [0,24) (24 pages) + [56,64) (8 pages) = 32 total,
+        // largest contiguous 24.
+        assert_eq!(a.free_pages(), 32);
+        assert_eq!(a.largest_free_run(), 24);
+        assert!(a.alloc(32).is_none(), "count suffices, contiguity does not");
+        let live = [victim, blocker];
+        let (v, target) = a.plan_compaction(&live, 32).expect("plan exists");
+        assert_eq!(v, victim, "smallest relocatable set first");
+        assert_eq!(target, Run { start: 56, pages: 8 }, "smallest-fitting hole");
+        // Execute the plan: take the exact target, free the victim.
+        assert_eq!(a.alloc_exact_at(target.start, target.pages).unwrap(), target);
+        a.free(v);
+        assert_eq!(a.free_pages(), 32, "conservation: pages moved, not created");
+        assert_eq!(a.largest_free_run(), 32, "coalesced run fits the need");
+        assert!(a.alloc(32).is_some(), "the unblocking condition the plan promised");
+    }
+
+    #[test]
+    fn plan_compaction_prefers_smallest_victim() {
+        // Same signature with a 4-page and an 8-page live run: the
+        // 4-page run is the cheaper copy AND moving it suffices, so the
+        // plan must pick it even though relocating the bigger run
+        // would also coalesce.
+        let mut a = PageRunAllocator::new(48);
+        let small = a.alloc_exact_at(20, 4).unwrap(); // [20,24) live
+        let mid = a.alloc_exact_at(24, 8).unwrap(); // [24,32) live
+        // Free: [0,20) (20) + [32,48) (16) = 36 total, largest 20.
+        assert_eq!(a.free_pages(), 36);
+        assert_eq!(a.largest_free_run(), 20);
+        assert!(a.alloc(24).is_none());
+        let live = [small, mid];
+        let (v, target) = a.plan_compaction(&live, 24).expect("plan exists");
+        assert_eq!(v, small, "smallest relocatable set first (cheapest copy)");
+        assert_eq!(target.pages, 4);
+        // Vacated [20,24) coalesces with the [0,20) hole -> [0,24).
+        assert_eq!(a.alloc_exact_at(target.start, target.pages).unwrap(), target);
+        a.free(v);
+        assert!(a.largest_free_run() >= 24);
+        assert!(a.alloc(24).is_some());
+    }
+
+    #[test]
+    fn plan_compaction_none_when_no_move_helps() {
+        // Slivers smaller than every live run: no destination fits any
+        // victim, so no single relocation can coalesce -- the plan
+        // honestly returns None (the engine defers; the TLA+ model's
+        // FailWaiting edge covers exactly this state).
+        let mut a = PageRunAllocator::new(16);
+        let r0 = a.alloc(4).unwrap(); // [0,4)
+        let r1 = a.alloc(4).unwrap(); // [4,8)
+        let r2 = a.alloc(4).unwrap(); // [8,12)
+        let r3 = a.alloc(4).unwrap(); // [12,16)
+        // Re-carve 1-page holes between the live runs: take page 4 back
+        // from r1, page 8 from r2, page 12 from r3... simpler: free r1
+        // and re-alloc its sub-runs, leaving 1-page slivers.
+        a.free(r1);
+        let x = a.alloc_exact_at(4, 3).unwrap(); // [4,7)
+        a.free(r3);
+        let y = a.alloc_exact_at(12, 3).unwrap(); // [12,15)
+        // Free: [7,8) (1 page) + [15,16) (1 page) = 2 pages... need a
+        // count-sufficient signature: use need 1?  need is one page --
+        // has a run.  Use the sliver geometry instead: free pages are
+        // exactly [7,8) and [15,16); need 2 with count 2 but largest 1.
+        assert_eq!(a.free_pages(), 2);
+        assert_eq!(a.largest_free_run(), 1);
+        assert!(a.alloc(2).is_none(), "count suffices, contiguity does not");
+        let live = [r0, x, r2, y];
+        // Every live run is 3-4 pages; both free runs are 1 page -- no
+        // destination exists at all.
+        assert_eq!(a.plan_compaction(&live, 2), None);
+        // A need a sliver-pair CAN serve via a move: relocate the 1-page
+        // "run" x's neighbor?  Single-victim plans with a fitting
+        // destination: none (all victims > 1 page).  None is the answer.
+        assert_eq!(a.plan_compaction(&live, 1), None);
     }
 }
 
@@ -552,5 +762,60 @@ mod kani_proofs {
         bounded(&a);
         assert!(a.free_pages() + a.allocated_pages() == 8);
         assert!(well_formed(&a));
+    }
+
+    /// alloc_exact_at: any returned run is the exact requested geometry,
+    /// in bounds, and conservation + well-formedness hold regardless of
+    /// the (possibly rejected) request.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn alloc_exact_at_bounds_and_conservation() {
+        let total: usize = 16;
+        let mut a = PageRunAllocator::new(total);
+        bounded(&a);
+        let s: usize = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= total);
+        kani::assume(s <= total);
+        if let Some(r) = a.alloc_exact_at(s, n) {
+            assert!(r.start == s && r.pages == n);
+            assert!(s + n <= total);
+        }
+        bounded(&a);
+        assert!(well_formed(&a));
+        assert!(a.free_pages() + a.allocated_pages() == total);
+    }
+
+    /// plan_compaction: whatever plan comes back is EXECUTABLE (the
+    /// exact target allocates), CONSERVING (free-page count unchanged
+    /// by the move), keeps the allocator well-formed, and delivers its
+    /// promise (a `need`-page contiguous run exists after the victim's
+    /// pages are freed).  Concrete fragmented layout, symbolic need --
+    /// the free-list geometry stays within the `bounded` unwinding
+    /// budget (the 2026-11-12 lesson).
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn plan_compaction_executable_and_conserving() {
+        let mut a = PageRunAllocator::new(16);
+        let v = a.alloc_exact_at(4, 4).unwrap(); // live victim [4,8)
+        let _blocker = a.alloc_exact_at(8, 4).unwrap(); // live [8,12)
+        // Free space: [0,4) and [12,16) -- 8 pages, largest run 4.
+        bounded(&a);
+        let need: usize = kani::any();
+        kani::assume(need >= 1 && need <= 16);
+        if let Some((victim, target)) = a.plan_compaction(&[v], need) {
+            assert_eq!(victim, v, "the only live run");
+            assert_eq!(target.pages, v.pages, "destination holds the whole run");
+            let free_before = a.free_pages();
+            let got = a.alloc_exact_at(target.start, target.pages);
+            assert!(got.is_some(), "the plan's target is allocatable");
+            assert_eq!(got.unwrap(), target);
+            a.free(victim);
+            assert!(a.free_pages() == free_before, "page conservation");
+            assert!(a.largest_free_run() >= need, "the plan's coalescing promise");
+            bounded(&a);
+            assert!(well_formed(&a));
+            assert!(a.free_pages() + a.allocated_pages() == 16);
+        }
     }
 }

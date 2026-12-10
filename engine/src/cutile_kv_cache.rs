@@ -441,6 +441,14 @@ impl CutileKvCache {
         self.run_pages
     }
 
+    /// Bytes a relocation (growth-realloc or compaction move) must copy
+    /// for this cache: the LIVE PREFIX (seq_len tokens) across all
+    /// layers, K and V, at the pool's storage width.  The compaction
+    /// planner's cost metric (the engine's copy budget knob).
+    pub fn live_copy_bytes(&self) -> usize {
+        self.n_layers * 2 * self.seq_len * self.kv_dim * self.k_device.elem_size()
+    }
+
     /// Pages free in the shared pool (None = dedicated mode).  Lets the
     /// scheduler check swap-in headroom before attempting it.
     pub fn pool_free_pages(&self) -> Option<usize> {
@@ -554,43 +562,8 @@ impl CutileKvCache {
                 })
             })?;
         let old_base = self.base_page;
-        let elem = self.k_device.elem_size() as u64;
-        let live_elems = self.seq_len * self.kv_dim;
-        for layer in 0..self.n_layers {
-            let k_src =
-                self.k_device.ptr(layer) + (old_base * block_size * self.kv_dim) as u64 * elem;
-            let v_src =
-                self.v_device.ptr(layer) + (old_base * block_size * self.kv_dim) as u64 * elem;
-            let k_dst =
-                self.k_device.ptr(layer) + (new_run.start * block_size * self.kv_dim) as u64 * elem;
-            let v_dst =
-                self.v_device.ptr(layer) + (new_run.start * block_size * self.kv_dim) as u64 * elem;
-            if live_elems > 0 {
-                let copy = |dst: u64, src: u64| -> Result<(), EnsureCapacityError> {
-                    let r = match self.k_device.kv_dtype() {
-                        KvDtype::F16 => unsafe {
-                            cuda_core::memcpy_dtod_async::<half::f16>(
-                                dst,
-                                src,
-                                live_elems,
-                                &self.stream,
-                            )
-                        },
-                        KvDtype::E4M3 => unsafe {
-                            cuda_core::memcpy_dtod_async::<u8>(dst, src, live_elems, &self.stream)
-                        },
-                        KvDtype::F32 => unsafe {
-                            cuda_core::memcpy_dtod_async::<f32>(dst, src, live_elems, &self.stream)
-                        },
-                    };
-                    r.map_err(|e| {
-                        EnsureCapacityError::Kernel(KernelError::InvalidConfig(e.to_string()))
-                    })
-                };
-                copy(k_dst, k_src)?;
-                copy(v_dst, v_src)?;
-            }
-        }
+        self.d2d_move_live_prefix(old_base, new_run.start)
+            .map_err(EnsureCapacityError::Kernel)?;
         pool.free_pages_alloc(crate::gpu_page_pool::Run {
             start: old_base,
             pages: self.run_pages,
@@ -601,6 +574,93 @@ impl CutileKvCache {
         self.capacity_gen += 1;
         // The block table contents changed (new base) -- drop the cached
         // device table so the next paged attention call rebuilds it.
+        self.block_table_dev = None;
+        Ok(())
+    }
+
+    /// Stream-ordered D2D move of this run's LIVE PREFIX (seq_len
+    /// tokens) from pool offset `from_base` to `to_base` (per layer, K
+    /// and V).  Shared by the growth realloc arm of
+    /// [`Self::try_ensure_capacity`] and the compaction relocation
+    /// [`Self::relocate_to`] -- the bytes are identical, only the
+    /// destination changes.
+    fn d2d_move_live_prefix(&self, from_base: usize, to_base: usize) -> Result<(), KernelError> {
+        let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+        let elem = self.k_device.elem_size() as u64;
+        let live_elems = self.seq_len * self.kv_dim;
+        for layer in 0..self.n_layers {
+            let k_src =
+                self.k_device.ptr(layer) + (from_base * block_size * self.kv_dim) as u64 * elem;
+            let v_src =
+                self.v_device.ptr(layer) + (from_base * block_size * self.kv_dim) as u64 * elem;
+            let k_dst =
+                self.k_device.ptr(layer) + (to_base * block_size * self.kv_dim) as u64 * elem;
+            let v_dst =
+                self.v_device.ptr(layer) + (to_base * block_size * self.kv_dim) as u64 * elem;
+            if live_elems > 0 {
+                let copy = |dst: u64, src: u64| -> Result<(), KernelError> {
+                    let r = match self.k_device.kv_dtype() {
+                        KvDtype::F16 => unsafe {
+                            cuda_core::memcpy_dtod_async::<half::f16>(
+                                dst, src, live_elems, &self.stream,
+                            )
+                        },
+                        KvDtype::E4M3 => unsafe {
+                            cuda_core::memcpy_dtod_async::<u8>(dst, src, live_elems, &self.stream)
+                        },
+                        KvDtype::F32 => unsafe {
+                            cuda_core::memcpy_dtod_async::<f32>(dst, src, live_elems, &self.stream)
+                        },
+                    };
+                    r.map_err(|e| KernelError::InvalidConfig(e.to_string()))
+                };
+                copy(k_dst, k_src)?;
+                copy(v_dst, v_src)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// COMPACTION RELOCATION (2026-12-10, the livelock round's
+    /// structural follow-up): move this run to the already-reserved
+    /// `target` run (allocated from the pool via
+    /// [`GpuKvPagePool::alloc_pages_exact`] from a
+    /// [`GpuKvPagePool::plan_compaction`] plan).  The D2D copies are
+    /// STREAM-ORDERED behind every prior attention/read of the old
+    /// pages and ahead of every later use of the new pages, and the
+    /// engine performs the whole relocation between forwards -- no
+    /// kernel ever observes a half-moved run.  `target.pages` MUST be
+    /// >= the current `run_pages` (the plan only builds such targets:
+    /// the destination hole fit the whole victim).
+    pub fn relocate_to(&mut self, target: crate::gpu_page_pool::Run) -> Result<(), KernelError> {
+        let Some(pool_arc) = self.pool.clone() else {
+            return Err(KernelError::InvalidConfig(
+                "relocate_to on a dedicated (non-pooled) cache".into(),
+            ));
+        };
+        assert!(
+            target.pages >= self.run_pages,
+            "compaction target must hold the whole run"
+        );
+        let old_base = self.base_page;
+        self.d2d_move_live_prefix(old_base, target.start)?;
+        {
+            let mut pool = pool_arc
+                .lock()
+                .map_err(|_| KernelError::InvalidConfig("pool mutex poisoned".into()))?;
+            pool.free_pages_alloc(crate::gpu_page_pool::Run {
+                start: old_base,
+                pages: self.run_pages,
+            });
+        }
+        self.base_page = target.start;
+        self.run_pages = target.pages;
+        self.gpu_max_seq_len = target.pages
+            * tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+        self.capacity_gen += 1;
+        // Same transitions as the growth realloc arm: the block table
+        // contents changed (new base) and captured graphs must
+        // re-capture (capacity_gen).
         self.block_table_dev = None;
         Ok(())
     }
@@ -1939,6 +1999,7 @@ impl Drop for CutileKvCache {
 mod tests {
     use super::*;
     use crate::config::ModelConfig;
+    use crate::gpu_page_pool::Run;
 
     fn make_stream() -> Arc<Stream> {
         use cuda_core::Device;
@@ -1979,6 +2040,93 @@ mod tests {
         assert_eq!(pool.lock().unwrap().free_pages(), free_before);
         drop(cache);
         assert!(pool.lock().unwrap().free_pages() > free_before);
+    }
+
+    /// The compaction relocation is a pure MOVE of the live prefix:
+    /// device bits are IDENTICAL before/after, pool page count is
+    /// conserved, and the coalescing promise (a contiguous
+    /// `need`-page run where none existed) is delivered.  The
+    /// geometry is the deferral signature: 48 free pages total, no
+    /// contiguous 32 (the 2026-12-08d "need 320, 368 free" shape).
+    #[test]
+    fn test_relocate_to_compaction_bit_identity() {
+        let config = ModelConfig::tiny_test();
+        let stream = make_stream();
+        let kv_dim = config.num_kv_heads * config.head_dim;
+        let pool = GpuKvPagePool::new_with_dims(config.num_layers, kv_dim, 256, stream.clone())
+            .unwrap();
+        let pool = Arc::new(std::sync::Mutex::new(pool));
+        let mut cache = CutileKvCache::new_pooled(&config, pool.clone(), 64, stream).unwrap();
+        // The initial run: pages_for(64)=4 pages + 16 margin = 20 at
+        // the largest (whole free) pool -> base 0.
+        assert_eq!(cache.base_page(), 0);
+        assert_eq!(cache.run_pages(), 20);
+
+        // Patterned live prefix (48 tokens) in the host mirror, then
+        // uploaded into the run (the swap_in upload path).
+        let live = 48;
+        for layer in 0..config.num_layers {
+            for i in 0..live * kv_dim {
+                cache.k_host[layer][i] = (i as f32) * 0.25 + layer as f32;
+                cache.v_host[layer][i] = -(i as f32) * 0.125 - layer as f32;
+            }
+        }
+        cache.advance(live);
+        cache.upload_mirror_into_run(0).unwrap();
+        let cs_before = cache.device_prefix_bits_checksum(0, live);
+        assert_ne!(cs_before, 0, "the pattern must be non-trivial");
+        assert_ne!(cs_before, u64::MAX);
+
+        // Fragmentation: keeper runs + free slivers so the pool has 48
+        // free pages but no contiguous 32.
+        {
+            let mut p = pool.lock().unwrap();
+            let k1 = p.alloc_pages_exact(36, 20).unwrap(); // keeper [36,56)
+            p.free_pages_alloc(Run { start: 20, pages: 16 }); // sliver [20,36)
+            let r2 = p.alloc_pages_exact(56, 20).unwrap(); // (will be freed: hole)
+            let k2 = p.alloc_pages_exact(76, 168).unwrap(); // keeper [76,244)
+            p.free_pages_alloc(r2); // free the [56,76) hole -> 16+20+12 free
+            // k1/k2 stay allocated (the other sessions' runs).
+            assert!(k1.pages == 20 && k2.pages == 168);
+            let free = p.free_pages();
+            let largest = p.largest_free_run();
+            assert_eq!(free, 48, "16 + 20 + 12 slivers");
+            assert_eq!(largest, 20, "no contiguous 32 -- the deferral signature");
+        }
+
+        // Plan: the only live cache's run must move into the [56,76)
+        // hole so its vacated [0,20) coalesces with the [20,36) sliver
+        // into a 36-page run.
+        let victim = Run {
+            start: cache.base_page(),
+            pages: cache.run_pages(),
+        };
+        let (v, target) = {
+            let p = pool.lock().unwrap();
+            p.plan_compaction(&[victim], 32).expect("plan exists")
+        };
+        assert_eq!(v, victim);
+        assert_eq!(target, Run { start: 56, pages: 20 });
+        // Execute exactly as the engine does.
+        let reserved = pool
+            .lock()
+            .unwrap()
+            .alloc_pages_exact(target.start, target.pages)
+            .expect("planned target allocates");
+        cache.relocate_to(reserved).unwrap();
+
+        // Bit identity of the moved prefix.
+        let cs_after = cache.device_prefix_bits_checksum(cache.base_page(), live);
+        assert_eq!(cs_after, cs_before, "relocation must not corrupt KV");
+        // Placement + conservation.
+        assert_eq!(cache.base_page(), 56);
+        assert_eq!(cache.run_pages(), 20);
+        assert_eq!(pool.lock().unwrap().free_pages(), 48);
+        assert!(pool.lock().unwrap().largest_free_run() >= 32);
+        // A 32-page allocation now succeeds (the unblocking promise).
+        let grown = pool.lock().unwrap().alloc_pages_from_largest(32);
+        assert!(grown.is_some());
+        pool.lock().unwrap().free_pages_alloc(grown.unwrap());
     }
 
     #[test]
@@ -2536,6 +2684,30 @@ impl GpuKvPagePool {
     /// when the adjacent pages are free.
     pub fn try_extend_run(&mut self, start: usize, pages: usize, target_pages: usize) -> bool {
         self.alloc.try_extend(start, pages, target_pages)
+    }
+
+    /// Allocate an EXACT run `[start, start+pages)` (the compaction
+    /// path's destination -- take precisely the run the plan chose).
+    pub fn alloc_pages_exact(
+        &mut self,
+        start: usize,
+        pages: usize,
+    ) -> Option<crate::gpu_page_pool::Run> {
+        self.alloc.alloc_exact_at(start, pages)
+    }
+
+    /// Plan a single-victim compaction (the 2026-12-10 livelock
+    /// follow-up): pick the live run whose relocation into an existing
+    /// hole coalesces a `need`-page contiguous run.  `live` are the
+    /// currently allocated runs (relocatable victims); pure -- does
+    /// not mutate the pool.  See
+    /// [`crate::gpu_page_pool::PageRunAllocator::plan_compaction`].
+    pub fn plan_compaction(
+        &self,
+        live: &[crate::gpu_page_pool::Run],
+        need: usize,
+    ) -> Option<(crate::gpu_page_pool::Run, crate::gpu_page_pool::Run)> {
+        self.alloc.plan_compaction(live, need)
     }
 
     /// Per-layer pool tensors (Arc clones; the whole pool, NOT the run).
