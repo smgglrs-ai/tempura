@@ -4672,15 +4672,6 @@ pub unsafe fn q4k_dot_q8_vnni(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_s
 // live seams to the scalar twin (child-process pairs in the
 // q6k_f32_preq_bisect mod, generated from the same constructors -- never
 // hand-copied calibrations).
-//
-// NEVER-WIRED SIBLINGS (the dead-code disposition recording, wave-2
-// 2026-12-10f; the 5th consecutive per-round find): `q4k_dot_block_avx2`
-// and `q4k_dot_block_avx2_int8` (below) have ZERO callers repo-wide -- the
-// Q4K f32-activation path ships SCALAR-ONLY by design (its production
-// routes prefer the Q8K-quantized vec_dot family), so no f32 SIMD twin is
-// wired and these two carry NO admission, NO bisect and NO pins. Recorded
-// for the next disposition round; NOT deleted here (the binding rule:
-// re-verify against the current tree immediately before any deletion).
 
 /// Tier-A marker for the tempura-native scalar preq-dot reference twins
 /// (`q4k_dot_q8_scalar`, `q6k_dot_block`, `q4k_dot_block`).
@@ -4757,103 +4748,6 @@ impl crate::VerifiedEquivalent<PreqDotScalarRegistry> for Q6kDotBlockAvx2 {
 }
 
 #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-#[allow(dead_code)]
-unsafe fn q4k_dot_block_avx2_int8(block: &[u8], a: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-
-    let d = q4k_block_d(block);
-    let dmin = q4k_block_dmin(block);
-    let packed_scales = &block[4..16];
-    let qs = &block[16..144];
-    let (sc, m) = q4k_unpack_scales(packed_scales);
-
-    let mask_low = _mm256_set1_epi8(0x0F);
-    let ones_16 = _mm256_set1_epi16(1);
-
-    // Quantize 256 f32 activations to i8
-    let mut max_abs = 0.0f32;
-    for i in 0..Q4K_BLOCK_SIZE {
-        let v = a[i].abs();
-        if v > max_abs {
-            max_abs = v;
-        }
-    }
-    let a_scale = max_abs / 127.0;
-    let inv_scale = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
-
-    let mut a_q8 = [0i8; Q4K_BLOCK_SIZE];
-    let inv_scale_vec = _mm256_set1_ps(inv_scale);
-    for chunk in 0..32 {
-        let base = chunk * 8;
-        let av = _mm256_loadu_ps(a.as_ptr().add(base));
-        let scaled = _mm256_mul_ps(av, inv_scale_vec);
-        let rounded = _mm256_cvtps_epi32(_mm256_round_ps(
-            scaled,
-            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
-        ));
-        // Pack i32 -> i16 -> i8 (with saturation)
-        let lo128 = _mm256_castsi256_si128(rounded);
-        let hi128 = _mm256_extracti128_si256(rounded, 1);
-        let packed16 = _mm_packs_epi32(lo128, hi128);
-        let packed8 = _mm_packs_epi16(packed16, packed16);
-        // Store 8 bytes
-        let ptr = a_q8.as_mut_ptr().add(base) as *mut i64;
-        *ptr = _mm_cvtsi128_si64(packed8);
-    }
-
-    let mut result = 0.0f32;
-
-    for j in 0..4 {
-        // Load 32 qs bytes, extract low and high nibbles
-        let raw = _mm256_loadu_si256(qs.as_ptr().add(j * 32) as *const __m256i);
-        let lo_nib = _mm256_and_si256(raw, mask_low);
-        let hi_nib = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_low);
-
-        // Load 64 quantized activation bytes
-        let aq_lo = _mm256_loadu_si256(a_q8.as_ptr().add(j * 64) as *const __m256i);
-        let aq_hi = _mm256_loadu_si256(a_q8.as_ptr().add(j * 64 + 32) as *const __m256i);
-
-        // Integer dot: u8 x i8 -> i16 paired sums
-        let p_lo = _mm256_maddubs_epi16(lo_nib, aq_lo);
-        let p_hi = _mm256_maddubs_epi16(hi_nib, aq_hi);
-
-        // i16 -> i32 (sum adjacent pairs)
-        let s_lo = _mm256_madd_epi16(p_lo, ones_16);
-        let s_hi = _mm256_madd_epi16(p_hi, ones_16);
-
-        // Horizontal sum each to a single i32
-        let hsum_lo = hsum_i32(s_lo);
-        let hsum_hi = hsum_i32(s_hi);
-
-        // Activation sums per group (for min correction)
-        // sum(a_q8[group]) -- use madd with ones to sum i8 as i16 pairs, then i32
-        let aq_lo_16 =
-            _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(aq_lo)), ones_16);
-        let aq_lo_16b = _mm256_madd_epi16(
-            _mm256_cvtepi8_epi16(_mm256_extracti128_si256(aq_lo, 1)),
-            ones_16,
-        );
-        let asum_lo = hsum_i32(_mm256_add_epi32(aq_lo_16, aq_lo_16b));
-
-        let aq_hi_16 =
-            _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(aq_hi)), ones_16);
-        let aq_hi_16b = _mm256_madd_epi16(
-            _mm256_cvtepi8_epi16(_mm256_extracti128_si256(aq_hi, 1)),
-            ones_16,
-        );
-        let asum_hi = hsum_i32(_mm256_add_epi32(aq_hi_16, aq_hi_16b));
-
-        result +=
-            d * sc[2 * j] * a_scale * hsum_lo as f32 - dmin * m[2 * j] * a_scale * asum_lo as f32;
-        result += d * sc[2 * j + 1] * a_scale * hsum_hi as f32
-            - dmin * m[2 * j + 1] * a_scale * asum_hi as f32;
-    }
-
-    result
-}
-
-#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn hsum_i32(v: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;
@@ -4863,76 +4757,6 @@ unsafe fn hsum_i32(v: std::arch::x86_64::__m256i) -> i32 {
     let sum64 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
     let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
     _mm_cvtsi128_si32(sum32)
-}
-
-#[cfg(all(feature = "cpu", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn q4k_dot_block_avx2(block: &[u8], a: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-
-    let d = q4k_block_d(block);
-    let dmin = q4k_block_dmin(block);
-    let packed_scales = &block[4..16];
-    let qs = &block[16..144];
-    let (sc, m) = q4k_unpack_scales(packed_scales);
-
-    let mut acc = _mm256_setzero_ps();
-
-    for j in 0..4 {
-        let d1 = d * sc[2 * j];
-        let m1 = dmin * m[2 * j];
-        let d2 = d * sc[2 * j + 1];
-        let m2 = dmin * m[2 * j + 1];
-
-        let d1_vec = _mm256_set1_ps(d1);
-        let m1_vec = _mm256_set1_ps(m1);
-        let d2_vec = _mm256_set1_ps(d2);
-        let m2_vec = _mm256_set1_ps(m2);
-
-        // Process low nibbles (elements j*64+0..j*64+31) in chunks of 8
-        for chunk in 0..4 {
-            let base = chunk * 8;
-            let q_f32 = _mm256_set_ps(
-                (qs[j * 32 + base + 7] & 0x0F) as f32,
-                (qs[j * 32 + base + 6] & 0x0F) as f32,
-                (qs[j * 32 + base + 5] & 0x0F) as f32,
-                (qs[j * 32 + base + 4] & 0x0F) as f32,
-                (qs[j * 32 + base + 3] & 0x0F) as f32,
-                (qs[j * 32 + base + 2] & 0x0F) as f32,
-                (qs[j * 32 + base + 1] & 0x0F) as f32,
-                (qs[j * 32 + base] & 0x0F) as f32,
-            );
-            let a_vec = _mm256_loadu_ps(a.as_ptr().add(j * 64 + base));
-            let w = _mm256_fmsub_ps(d1_vec, q_f32, m1_vec);
-            acc = _mm256_fmadd_ps(a_vec, w, acc);
-        }
-
-        // Process high nibbles (elements j*64+32..j*64+63) in chunks of 8
-        for chunk in 0..4 {
-            let base = chunk * 8;
-            let q_f32 = _mm256_set_ps(
-                (qs[j * 32 + base + 7] >> 4) as f32,
-                (qs[j * 32 + base + 6] >> 4) as f32,
-                (qs[j * 32 + base + 5] >> 4) as f32,
-                (qs[j * 32 + base + 4] >> 4) as f32,
-                (qs[j * 32 + base + 3] >> 4) as f32,
-                (qs[j * 32 + base + 2] >> 4) as f32,
-                (qs[j * 32 + base + 1] >> 4) as f32,
-                (qs[j * 32 + base] >> 4) as f32,
-            );
-            let a_vec = _mm256_loadu_ps(a.as_ptr().add(j * 64 + 32 + base));
-            let w = _mm256_fmsub_ps(d2_vec, q_f32, m2_vec);
-            acc = _mm256_fmadd_ps(a_vec, w, acc);
-        }
-    }
-
-    // Horizontal sum
-    let hi = _mm256_extractf128_ps(acc, 1);
-    let lo = _mm256_castps256_ps128(acc);
-    let sum128 = _mm_add_ps(lo, hi);
-    let sum64 = _mm_add_ps(sum128, _mm_movehl_ps(sum128, sum128));
-    let sum32 = _mm_add_ss(sum64, _mm_shuffle_ps(sum64, sum64, 1));
-    _mm_cvtss_f32(sum32)
 }
 
 #[cfg(feature = "cpu")]
