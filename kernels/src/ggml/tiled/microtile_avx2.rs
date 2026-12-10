@@ -47,14 +47,15 @@ pub fn tiled_avx2_supported() -> bool {
 /// [`tiled_avx2_supported`]); the intrinsics are `#[target_feature]`-gated.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-pub unsafe fn run_microtile_avx2_iq4xs(
+pub unsafe fn run_microtile_avx2_iq4xs<const AW: usize>(
     t0: &TileSrc0<256, 1, NB_IQ4_XS>,
     t1: &TileSrc1<256, 1>,
     i0: usize,
     j0: usize,
-    acc: &mut TileAcc,
+    acc: &mut TileAcc<AW>,
 ) {
     const GROUP: usize = 8; // src1 rows per group (one YMM per accumulator)
+    debug_assert!(i0 + MICRO <= AW && j0 + MICRO <= AW);
 
     // The 16 src1 row base pointers (hoisted: upstream recomputes them
     // per (i, g); the loads must see the same bytes either way).
@@ -173,8 +174,8 @@ mod tests {
 
         // four 16x16 microtile positions incl. non-zero bases
         for (i0, j0) in [(0usize, 0usize), (16, 16), (128, 32), (240, 48)] {
-            let mut a_s = TileAcc::zeroed();
-            let mut a_x = TileAcc::zeroed();
+            let mut a_s: TileAcc<256> = TileAcc::zeroed();
+            let mut a_x: TileAcc<256> = TileAcc::zeroed();
             run_microtile_scalar_iq4xs(&t0, &t1, i0, j0, &mut a_s);
             unsafe { run_microtile_avx2_iq4xs(&t0, &t1, i0, j0, &mut a_x) };
             let mut max_rel = 0.0f32;
@@ -222,8 +223,8 @@ mod tests {
         unpack_iq4_xs(&weights, 1, 16, &mut t0);
         unpack_src1_q8_k(&row_refs, 0, 16, &mut t1);
 
-        let mut a1 = TileAcc::zeroed();
-        let mut a2 = TileAcc::zeroed();
+        let mut a1: TileAcc<256> = TileAcc::zeroed();
+        let mut a2: TileAcc<256> = TileAcc::zeroed();
         unsafe { run_microtile_avx2_iq4xs(&t0, &t1, 0, 0, &mut a1) };
         unsafe { run_microtile_avx2_iq4xs(&t0, &t1, 0, 0, &mut a2) };
         for i in 0..MICRO {

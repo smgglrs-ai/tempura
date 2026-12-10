@@ -50,15 +50,16 @@ use super::unpack::NB_IQ4_XS;
 /// tail), so microtiles may run past a ragged window edge and the pad
 /// results are defined zeros the store never emits.
 #[inline]
-pub fn run_microtile_scalar_iq4xs<const R0: usize, const R1: usize>(
+pub fn run_microtile_scalar_iq4xs<const R0: usize, const R1: usize, const AW: usize>(
     t0: &TileSrc0<R0, 1, NB_IQ4_XS>,
     t1: &TileSrc1<R1, 1>,
     i0: usize,
     j0: usize,
-    acc: &mut TileAcc,
+    acc: &mut TileAcc<AW>,
 ) {
     debug_assert!(i0 + MICRO <= R0);
     debug_assert!(j0 + MICRO <= R1);
+    debug_assert!(i0 + MICRO <= AW && j0 + MICRO <= AW);
     for j in 0..MICRO {
         let br = j0 + j;
         let q1 = &t1.q[br][0];
@@ -137,7 +138,7 @@ mod tests {
         let mut t1: TileSrc1<16, 1> = TileSrc1::zeroed();
         unpack_src1_q8_k(&row_refs, 0, 16, &mut t1);
 
-        let mut acc = TileAcc::zeroed();
+        let mut acc: TileAcc<256> = TileAcc::zeroed();
         run_microtile_scalar_iq4xs(&t0, &t1, 0, 0, &mut acc);
 
         // the doc-formula mirror, element by element
@@ -187,7 +188,7 @@ mod tests {
 
         let mut t0: TileSrc0<16, 1, NB_IQ4_XS> = TileSrc0::zeroed();
         let mut t1: TileSrc1<16, 1> = TileSrc1::zeroed();
-        let mut acc = TileAcc::zeroed();
+        let mut acc: TileAcc<256> = TileAcc::zeroed();
 
         unpack_iq4_xs(&w0, 1, 4, &mut t0);
         unpack_src1_q8_k(&row_refs, 0, 4, &mut t1);
@@ -229,7 +230,7 @@ mod tests {
         // n_rows=8: rows 8..16 zero-padded by the unpacker
         unpack_src1_q8_k(&row_refs, 0, 8, &mut t1);
 
-        let mut acc = TileAcc::zeroed();
+        let mut acc: TileAcc<256> = TileAcc::zeroed();
         run_microtile_scalar_iq4xs(&t0, &t1, 0, 0, &mut acc);
         for i in 8..16 {
             assert_eq!(acc.v[i][0].to_bits(), 0, "src0 pad row {i} must be zero");

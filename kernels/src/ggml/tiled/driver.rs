@@ -64,7 +64,7 @@ use crate::ggml::GgmlType;
 pub(crate) struct TiledWs {
     pub t0: TileSrc0<TILE_ROWS, 1, NB_IQ4_XS>,
     pub t1: TileSrc1<TILE_ROWS, 1>,
-    pub acc: TileAcc,
+    pub acc: TileAcc<TILE_ROWS>,
 }
 
 impl TiledWs {
@@ -340,12 +340,12 @@ fn run_avx2(
     t1: &TileSrc1<TILE_ROWS, 1>,
     i0: usize,
     j0: usize,
-    acc: &mut TileAcc,
+    acc: &mut TileAcc<TILE_ROWS>,
 ) {
     // SAFETY: tiled_arch_ok()/tiled_eligible() gated the entry on
     // runtime AVX2+FMA detection, and the forced entry asserts the
     // production window dims the kernel is written for.
-    unsafe { super::microtile_avx2::run_microtile_avx2_iq4xs(t0, t1, i0, j0, acc) }
+    unsafe { super::microtile_avx2::run_microtile_avx2_iq4xs::<TILE_ROWS>(t0, t1, i0, j0, acc) }
 }
 
 /// Zero the weight tile's ragged tail rows (upstream leaves them stale
@@ -1011,7 +1011,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(280)]
     fn microtile_scalar_driver_window_no_panic() {
-        // SAFETY: TileSrc0<16,1,8>/TileSrc1<16,1>/TileAcc contain only
+        // SAFETY: TileSrc0<16,1,8>/TileSrc1<16,1>/TileAcc<16> contain only
         // u8/i8/i32/f32 arrays (no padding, all-zero bits valid values).
         let mut t0: TileSrc0<16, 1, NB_IQ4_XS> = unsafe { std::mem::zeroed() };
         let mut t1: TileSrc1<16, 1> = unsafe { std::mem::zeroed() };
@@ -1030,7 +1030,7 @@ mod kani_proofs {
         t0.d[0][7] = 1.0;
         t1.d[0][5] = 1.0;
 
-        let mut acc: TileAcc = unsafe { std::mem::zeroed() };
+        let mut acc: TileAcc<16> = unsafe { std::mem::zeroed() };
         run_microtile_scalar_iq4xs(&t0, &t1, 0, 0, &mut acc);
     }
 }

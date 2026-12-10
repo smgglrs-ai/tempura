@@ -228,18 +228,24 @@ const _: () = {
 /// partials in K-slab order; the writeback stores `dst[(j)*n + (i)]`
 /// (upstream `ws->acc` with `TILED_TILE_ROWS` stride; the j-major
 /// orientation is upstream tiled_store_window's transpose-on-store).
+///
+/// `W` is the plane width (the macrotile edge; production instantiates
+/// [`TILE_ROWS`] = 256). Const-generic by the IQ-0 recorded lesson: a
+/// Kani harness on the microtile needs the 16-wide instantiation -- the
+/// 256x256 plane (65,536 cells) is outside every verified harness class
+/// regardless of payload budget (three cuts OOM'd at the 33.4 GB cap).
 #[repr(align(64))]
-pub struct TileAcc {
-    pub v: [[f32; TILE_ROWS]; TILE_ROWS],
+pub struct TileAcc<const W: usize> {
+    pub v: [[f32; W]; W],
 }
 
 /// Macrotile edge in the dst dimension (upstream TILED_TILE_ROWS).
 pub const TILE_ROWS: usize = 256;
 
-impl TileAcc {
+impl<const W: usize> TileAcc<W> {
     #[inline]
     pub fn zeroed() -> Self {
-        Self { v: [[0.0f32; TILE_ROWS]; TILE_ROWS] }
+        Self { v: [[0.0f32; W]; W] }
     }
 
     /// Zero the used rows (`n0` weight rows, full width). Columns past a
