@@ -1,3 +1,132 @@
+**STATUS 2026-12-10h (branch `ggml-displace` — THE FMA WART CLOSED:
+the under-grant audit generalized, 11 enable sets corrected, the pin
+battery bit-identical, the dpbusd-name class dispositioned to the
+owner. Commit 44f2966 (code) + this entry (docs).)**
+
+- **(0) THE AUDIT (generalized past the recorded hint).** The
+  ground truth was extracted MECHANICALLY, not from memory: the
+  intrinsic→required-feature map built from the toolchain's own
+  stdarch sources (rust-src component, nightly-2026-04-03's
+  `library/stdarch/crates/core_arch/src/{x86,x86_64,aarch64,arm_shared}`
+  — every `pub unsafe fn` intrinsic carries exactly its
+  `#[target_feature(enable = ...)]` set, including the multi-attr and
+  `pub const unsafe fn` spellings; 6161 x86 + 4372 aarch64 entries
+  after fixing three parser traps: `//` comment lines between attrs,
+  const-generic `<const IMM>` defs, and the `pub const unsafe fn`
+  keyword ORDER). All **141 `#[target_feature]` fns** across the 17
+  CPU-SIMD files (quantized.rs, tl2.rs, quants_llama{,_avx,_neon}.rs,
+  iqp_llama.rs, vec_dot_avx2.rs, vec_dot_neon.rs, vec_llama.rs,
+  repack_llama{,2}.rs, f16_gemv.rs, attention.rs, rmsnorm.rs, fused.rs,
+  rope.rs, engine/kv_cache.rs) diffed against the map over the rustc
+  feature-implication closure (avx2→avx→sse4.2→…; fma→avx;
+  avx512f→avx2 but **fma is NOT implied by avx512f**; avx512vl
+  conservatively NOT assumed to imply bw/dq). rustc gives NO static
+  help here (probe on 1.100: `_mm256_fmadd_ps` compiles silently under
+  an avx2-only enable — the stdarch contract is caller-responsibility
+  only), so the stdarch-map diff is the only detector.
+- **(1) THE DECISIVE STDARCH NUANCE vs the recorded expectation.**
+  The brief's suspected class — "avx_vnni missing, VEX dpbusd called"
+  — DOES NOT EXIST in the tree: every dpbusd caller already enables
+  avxvnni. The REAL table, 15 under-granted fns:
+  - **fma missing (9 fns, vec_dot_avx2.rs)**: q4_0_q8_0_avx2,
+    q8_0_q8_0_avx2, q4_k_q8_k_avx2, q6_k_q8_k_avx2 (enable "avx2", call
+    `_mm256_fmadd_ps` — q4_k also `_mm_fmadd_ps`), q4_k_q8_k_vnni,
+    q4_k_q8_k_vnni_pair, q4k_q8k_4x2_vnni (enable "avx2,avxvnni", same
+    epilogue), q4_k_q8_k_avx512, q4k_q8k_avx512_4x4 (enable
+    avx512f/bw/dq/vnni — the 256-bit fmadd needs the fma feature,
+    which avx512f does not imply).
+  - **fma + f16c missing**: repack_llama2.rs
+    `ggml_gemm_q4_k_8x8_q8_k_avx512vnni` (`_mm256_fmadd_ps` +
+    `_mm256_cvtph_ps`); **f16c missing**: quantized.rs
+    `q2x4_gemv_avx512` (`_mm_cvtph_ps`).
+  - **the `_mm256_dpbusd_epi32` class (7 fns)** — see (3).
+- **(2) THE FIX (11 enable-set sites, attributes ONLY — zero body
+  changes), with the dispatch-guarantee audit that makes each add
+  runtime-sound**: the avx2 twins ride
+  `cfg(all(target_feature = "avx2", target_feature = "fma"))`
+  dispatch (build-host features under target-cpu=native — literally
+  the enable set); the vnni twins ride the `avxvnni_detected()`
+  runtime probe (all avx_vnni silicon is post-Haswell, carries fma);
+  the avx512 arms ride cfg(avx512f/bw/dq/vnni) or the avx512vnni
+  runtime probes (the bw/dq/vnni set excludes the KNL-class avx512
+  CPUs that lack fma/f16c by construction — those have f+cd only).
+  The NEON side came out CLEAN (quants_llama_neon + vec_dot_neon
+  enable "neon,dotprod", call nothing outside that set — the
+  v-dot/dotprod intrinsics are covered; verified as-feature, the
+  aarch64 half of the brief). Harmless OVER-GRANTS recorded, no
+  action: quants_llama_avx's "fma" (the `*_avx` names use no fmadd —
+  llama.cpp-faithful), f16_gemv's f16_dot_avx512/f16_dot_ggml
+  "f16c,fma" (their 512-bit fmadd rides avx512f), the iqp/tl2
+  "avx2"-on-128-bit-helper family, silu/expf "avx512dq"
+  (stdarch tags vinsert/vextracti64x4 as avx512f; the in-tree comment
+  says dq — Intel's own guide lists the zmm forms under F, recorded).
+- **(3) THE dpbusd CLASS — NOT fixed, deliberately, owner's call.**
+  stdarch (Rust 1.89+) tags the legacy-named `_mm256_dpbusd_epi32`
+  **avx512vnni+avx512vl**; the avx_vnni VEX spelling
+  is `_mm256_dpbusd_avx_epi32`. Our 7 fns call the legacy name under
+  "avx2,avxvnni" — a stdarch-contract violation by NAME, but LLVM
+  legalizes the intrinsic to VEX `vpdpbusd` whenever only avx_vnni is
+  enabled, and this host is the standing proof: the Lunar Lake laptop
+  has avx_vnni and NO avx512, and its release rlib disassembles to
+  `c4 e2 … vpdpbusd` ({vex}) in every vnni kernel — EVEX appears only
+  in the explicit-avx512 fns — plus the whole local suite executes
+  these kernels green. The two remedies: adding avx512vl+vnni to the
+  enables would be WRONG (the arms dispatch via avx_vnni probes onto
+  avx512-less silicon — the compiler would assume avx512 it can't
+  have); the contract-clean fix is the one-token rename to
+  `_mm256_dpbusd_avx_epi32` (x7 call sites, instruction-identical on
+  this host, but on avx512 BUILD hosts it forces VEX where the legacy
+  name may emit EVEX — a moved-binary question for the Cooper-Lake
+  class the in-tree avxvnni_detected() doc already reasons about).
+  That is a BODY change with a fleet-level encoding consequence →
+  left to the owner per the round's binding boundary. The under-grant
+  is name-level only: no known runtime victim, no build breakage on
+  any current host class (this machine being the harshest case).
+- **(4) THE PIN BATTERY (the anti-climax the wave-1 pins predicted —
+  everything BIT-IDENTICAL, no accept-or-revert needed).** kernels
+  --lib **599/0 (2 ignored) == baseline** — including the class-pin /
+  counterexample / bisect-child pairs (q4k_bisect_*: scalar 1.0 vs
+  dispatch 0.0 values undisturbed); crossval **52/52 STRICT**
+  (bit-exact vs the C vectors); kernel-verify **45/45** (bands
+  unmoved); workspace −bench-gpu **1109/0 == baseline**. The
+  MECHANISM, confirmed at the assembly level (code A/B: HEAD vs fix,
+  probe binaries, release, target-cpu=native): the bodies already
+  used EXPLICIT intrinsics — the compiler's fma assumption changes
+  only scheduling, and Rust never contracts scalar mul+add (vfmadd
+  count 27 == 27 binary-wide, scalar vmul counts equal). 615/617
+  symbols have IDENTICAL normalized instruction streams; the only two
+  changed standalone symbols (q4_0_q8_0_avx2: reordered INDEPENDENT
+  vpaddw chains; q6_k_q8_k_avx2: a commuting vpmulld operand swap —
+  integer multiply, bit-identical either way) — and the six runtime
+  value fingerprints are BIT-EQUAL between the two builds. Numerics
+  moved exactly nowhere.
+- **(5) PERF A/B** (local step-5-pattern probe, k=8192 ns/dot,
+  taskset-pinned, (min+median)/2 over 512 samples; the avx512 fns
+  have no local runtime — no avx512 here — they are fishtank's
+  business): every between-build delta sits inside the machine's
+  thermal/repetition band — the CONTROL kernel
+  (vec_dot_q6_k_q8_k_vnni, byte-identical code between builds)
+  drifted up to ~+10% between rounds on its own, wider than any
+  delta on the code-changed fns. Honest verdict: no signal; the
+  step-5 rep-jitter lesson (calibrate against a same-session
+  identical-code control, not the other build) applied and saved a
+  false alarm. Probe was session-temporary (nothing committed);
+  the before-tree lived in a `git worktree` at HEAD, removed after.
+- **(6) THE THREAT MODEL, before vs after.** Statically: the wart is
+  GONE for the 11 sites — every `#[target_feature]` fn now enables
+  every feature its intrinsics require per the stdarch contract, so
+  "exotic silicon SIGILL" is no longer reachable via the enable
+  lists (a non-fma/non-f16c CPU executing these paths would have to
+  defeat BOTH the corrected attributes and the existing dispatch
+  gates, which it can't — each added feature is guaranteed by its
+  caller's probe). Dynamically: the fleet was ALREADY safe — the
+  round's audit found every dispatch site already guarantees
+  fma/f16c on the hardware that reaches these arms, which is the
+  recorded "no known live victim" explained mechanically. The
+  residual wart is the dpbusd NAME class (3), whose runtime safety
+  is proven on the harshest fleet host class and whose clean fix is
+  one owner-approved rename away. No pin flipped; landed.
+
 **STATUS 2026-12-10g (branch `ggml-displace` — WAVE-2 LIST ITEM (1)
 COMPLETE: THE ENGINE TQ ALIGNMENT — TQ1_0 (id 34) and TQ2_0 (id 35) are
 first-class ggml types on EVERY engine route, every TQ decode site
