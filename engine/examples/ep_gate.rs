@@ -135,11 +135,23 @@ fn vm_hwm_kib() -> u64 {
 }
 
 fn load_config(model: &str, max_seq: usize) -> (ModelConfig, tempura_engine::weights::QuantizedWeights) {
-    let gguf = GgufLoader::from_file_quantized(Path::new(model))
-        .unwrap_or_else(|e| panic!("load {model}: {e}"));
+    // split-GGUF (`-NNNNN-of-MMMMM`) inputs: the canonical Qwen4-35B-A3B
+    // form — from_path_quantized reads all shards (RAM-merged). The EP
+    // rank arm gets a SINGLE exported shard file (not split-named).
+    let p = Path::new(model);
+    let is_split = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.ends_with(".gguf") && n.contains("-of-"))
+        .unwrap_or(false);
+    let gguf = if is_split {
+        GgufLoader::from_path_quantized(p).unwrap_or_else(|e| panic!("load split {model}: {e}"))
+    } else {
+        GgufLoader::from_file_quantized(p).unwrap_or_else(|e| panic!("load {model}: {e}"))
+    };
     let mut config = gguf.config.clone();
     if config.use_f16_kv {
-        println!("note: clearing use_f16_kv (EP v1 = f32 KV, all arms pinned");
+        println!("note: clearing use_f16_kv (EP v1 = f32 KV, all arms pinned)");
         config.use_f16_kv = false;
     }
     config.max_seq_len = config.max_seq_len.min(max_seq);

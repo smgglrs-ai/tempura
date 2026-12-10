@@ -23,12 +23,46 @@
 use std::io::Write as _;
 use std::path::Path;
 
+/// The per-expert id of a PHYSICAL tensor name, handling both the
+/// PRE-SPLIT form (`...ffn_{gate,up,down}_exps.{e}.weight` — GLOBAL id)
+/// and no id for non-expert tensors. Returns None for non-expert names.
+/// (The qwen4 GGUF "mlp.experts.{e}." naming lives in the WEIGHTS-MAP
+/// namespace; the physical GGUF names follow llama.cpp's deepseek fused
+/// convention — both map to `mlp.experts.{e}.{proj}` on load.)
 fn expert_id_of(name: &str) -> Option<usize> {
-    // "...mlp.experts.{e}.{gate,up,down}_proj.weight"
-    let i = name.find(".mlp.experts.")?;
-    let rest = &name[i + ".mlp.experts.".len()..];
-    let e = rest.split('.').next()?;
-    e.parse().ok()
+    // physical GGUF form: `...ffn_{proj}_exps.{e}.weight`
+    if let Some(i) = name.find("_exps.") {
+        let e = name[i + "_exps.".len()..].strip_suffix(".weight")?;
+        return e.parse().ok();
+    }
+    // weights-map form: `...mlp.experts.{e}.{proj}_proj.weight`
+    if let Some(i) = name.find(".mlp.experts.") {
+        let e = name[i + ".mlp.experts.".len()..].split('.').next()?;
+        return e.parse().ok();
+    }
+    None
+}
+
+/// A fused expert tensor (`blk.N.ffn_{gate,up,down}_exps.weight`,
+/// dims [.., .., n_experts], expert-major byte parts)?
+fn fused_experts(name: &str, dims: &[u64]) -> Option<(&'static str, &'static str, usize)> {
+    if dims.len() != 3 {
+        return None;
+    }
+    let stem = name.strip_suffix(".weight")?;
+    let (proj, e) = stem.split_once("_exps")?;
+    if !e.is_empty() {
+        return None; // pre-split form
+    }
+    let blk = stem.strip_prefix("blk.")?;
+    let blk = blk.split('.').next()?;
+    let p = match proj {
+        "ffn_gate" => "ffn_gate",
+        "ffn_up" => "ffn_up",
+        "ffn_down" => "ffn_down",
+        _ => return None,
+    };
+    Some((blk, p, dims[2] as usize))
 }
 
 struct Args {
@@ -229,32 +263,59 @@ fn main() {
     let (elo, ehi) = tp_ring::alltoall::expert_block(n_experts, a.rank, a.world);
     println!("rank {} of {} owns experts [{elo}, {ehi})", a.rank, a.world);
 
-    // parse every shard (mmap); keep-list across all of them
+    // parse every shard (mmap); build the kept EMIT list with fused-expert
+    // expansion (rank block only)
     let mut shards: Vec<ParsedShard> = Vec::with_capacity(files.len());
     let mut total_infos = 0usize;
-    let mut kept: Vec<(usize, usize)> = Vec::new(); // (shard idx, info idx)
+    #[derive(Clone)]
+    struct Out {
+        name: String,
+        dims: Vec<u64>,
+        dtype: u32,
+        bytes: usize,
+        src: (usize, usize),
+    }
+    let mut kept: Vec<Out> = Vec::new();
     for (si, f) in files.iter().enumerate() {
         let file = std::fs::File::open(f).expect("open shard");
         let mm = unsafe { memmap2::Mmap::map(&file) }.expect("mmap shard");
-        let mut p = parse_shard(mm);
-        for (ii, t) in p.infos.iter().enumerate() {
+        let p = parse_shard(mm);
+        for t in p.infos.iter() {
             total_infos += 1;
+            if let Some((blk, proj, n_e)) = fused_experts(&t.name, &t.dims) {
+                assert!(t.bytes % n_e == 0, "fused tensor not expert-divisible: {}", t.name);
+                let part = t.bytes / n_e;
+                for e in elo..ehi {
+                    kept.push(Out {
+                        name: format!("blk.{blk}.{proj}_exps.{e}.weight"),
+                        dims: vec![t.dims[0], t.dims[1]],
+                        dtype: t.dtype,
+                        bytes: part,
+                        src: (si, t.src.1 + e * part),
+                    });
+                }
+                continue;
+            }
             let keep = match expert_id_of(&t.name) {
                 Some(e) => e >= elo && e < ehi,
                 None => true,
             };
             if keep {
-                kept.push((si, ii));
+                kept.push(Out {
+                    name: t.name.clone(),
+                    dims: t.dims.clone(),
+                    dtype: t.dtype,
+                    bytes: t.bytes,
+                    src: t.src,
+                });
             }
         }
         shards.push(p);
     }
-    let dropped = total_infos - kept.len();
     println!(
-        "{} tensors in source, keeping {} (dropping {} foreign-expert)",
+        "{} physical tensors in source, emitting {} (fused experts expanded to the rank block [{elo},{ehi}))",
         total_infos,
-        kept.len(),
-        dropped
+        kept.len()
     );
 
     // layout
@@ -288,14 +349,12 @@ fn main() {
     // infos with fresh relative offsets
     let mut rel = 0usize;
     let mut rels = Vec::with_capacity(kept.len());
-    for &(si, ii) in &kept {
-        let t = &shards[si].infos[ii];
+    for t in &kept {
         let base = rel.div_ceil(ALIGNMENT) * ALIGNMENT;
         rels.push(base);
         rel = base + t.bytes;
     }
-    for (k, &(si, ii)) in kept.iter().enumerate() {
-        let t = &shards[si].infos[ii];
+    for (k, t) in kept.iter().enumerate() {
         hdr.extend_from_slice(&(t.name.len() as u64).to_le_bytes());
         hdr.extend_from_slice(t.name.as_bytes());
         hdr.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
@@ -315,9 +374,7 @@ fn main() {
     f.write_all(&hdr).expect("write header");
     let mut pos = hdr_len as u64;
     let pad = [0u8; ALIGNMENT];
-    let mut copied: u64 = 0;
-    for (k, &(si, ii)) in kept.iter().enumerate() {
-        let t = &shards[si].infos[ii];
+    for (k, t) in kept.iter().enumerate() {
         let want = hdr_len as u64 + rels[k] as u64;
         while pos < want {
             let n = (want - pos).min(ALIGNMENT as u64) as usize;
@@ -325,7 +382,7 @@ fn main() {
             pos += n as u64;
         }
         let (abs, len) = (t.src.1, t.bytes);
-        let src: &[u8] = &shards[si].bytes[abs..abs + len];
+        let src: &[u8] = &shards[t.src.0].bytes[abs..abs + len];
         // stream in 64 MiB chunks (write_all on huge slices is fine, but
         // keep the mmap read window bounded)
         let mut off = 0usize;
@@ -335,9 +392,7 @@ fn main() {
             off += n;
         }
         pos += len as u64;
-        copied += len as u64;
     }
-    let _ = &mut copied;
     println!(
         "wrote {}: {} tensors, {:.2} GiB (experts [{elo},{ehi}) of {n_experts}, world {})",
         a.out,
