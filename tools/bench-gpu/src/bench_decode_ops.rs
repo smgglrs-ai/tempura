@@ -298,7 +298,7 @@ fn main() {
                 eprintln!("unknown flag {p} (usage: bench-decode-ops [model.gguf] [--out record.json])");
                 std::process::exit(2);
             }
-            p => model_arg = Some(p),
+            p => model_arg = Some(p.to_string()),
         }
     }
     println!("=== tempura decode-ops correctness validation (GPU vs CPU math) ===\n");
