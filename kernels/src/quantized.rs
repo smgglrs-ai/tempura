@@ -754,21 +754,31 @@ pub unsafe fn q4k_preq_range_raw(
     start: usize,
     end: usize,
 ) {
-    const USE_VNNI: bool = cfg!(any(
-        target_feature = "avxvnni",
-        target_feature = "avx512vnni"
-    ));
     // Wave-1 step 8 SIGILL-class find, CLOSED: the arm choice was
-    // compile-time-only (cfg! USE_VNNI + the arch cfg), so a
-    // target-cpu=native binary carried to a host without the built
-    // features would fault here (and an x86 host without AVX2 had NO
-    // scalar arm at all -- q4k_dot_q8_scalar was cfg'd to
-    // non-x86_64). The runtime probe + the TEMPURA_NO_AVX2_Q4K
-    // bisect now choose the arm, hoisted ONCE per range; the scalar
-    // twin compiles everywhere.
+    // compile-time-only (the arch cfg), so a target-cpu=native binary
+    // carried to a host without the built features would fault here (and
+    // an x86 host without AVX2 had NO scalar arm at all --
+    // q4k_dot_q8_scalar was cfg'd to non-x86_64). The runtime probe + the
+    // TEMPURA_NO_AVX2_Q4K bisect now choose the arm, hoisted ONCE per
+    // range; the scalar twin compiles everywhere.
+    //
+    // Wave-2 (2026-12-10f) residual in the SAME class, closed: the
+    // vnni-vs-avx2 SUB-choice inside the SIMD arm was still the
+    // compile-time `cfg!` -- a native binary built on an avx_vnni host
+    // would fault at vpdpbusd on an avx2+fma host without vnni (the
+    // moved-binary class the step-8 comment cites, one feature set over).
+    // Runtime probe, hoisted once per range like simd_arm. Only
+    // "avxvnni" gates the arm: the emitted instruction is the
+    // VEX-encoded vpdpbusd, which avx512vnni-without-avxvnni CPUs do not
+    // decode -- the old cfg! treated avx512vnni builds as vnni-capable,
+    // an overgrant (no such host in the fleet; noted for the record).
     #[cfg(target_arch = "x86_64")]
     let simd_arm = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
         && q4k_avx2_arm_enabled();
+    #[cfg(target_arch = "x86_64")]
+    let use_vnni = is_x86_feature_detected!("avxvnni");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_vnni = false;
     for j in start..end {
         let mut sum = 0.0f32;
         for blk in 0..bpr {
@@ -780,7 +790,7 @@ pub unsafe fn q4k_preq_range_raw(
             #[cfg(target_arch = "x86_64")]
             {
                 sum += if simd_arm {
-                    if USE_VNNI {
+                    if use_vnni {
                         q4k_dot_q8_vnni(block, aq, a_sc, a_gs)
                     } else {
                         q4k_dot_q8_avx2(block, aq, a_sc, a_gs)
@@ -875,16 +885,30 @@ pub unsafe fn q6k_preq_range_q8k(
 /// and CpuMatMulQ4KOpt's m=1 decode both called the AVX2 fn
 /// unconditionally; the kernel_table TY_Q6K slot is immune via its
 /// compile-time cfg dispatch, and gets the same treatment at init).
-#[cfg(target_arch = "x86_64")]
+///
+/// Wave-2 (2026-12-10f): the same choice now also governs the THREE live
+/// seams of the tempura-native f32-activation Q6K preq family
+/// (`q6k_dot_block_avx2`: FusedQ6kPreq2Job / FusedQ6kPreq3Job /
+/// forward_q6k_preq's AVX2 arm) -- they were runtime-probed but had no
+/// bisect escape; wiring gated by child-process pairs in the q6k_f32_preq
+/// bisect mod.
 pub fn q6k_avx2_arm_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
     static ARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ARM.get_or_init(|| {
-        let bisected = std::env::var("TEMPURA_NO_AVX2_Q6K")
-            .map(|v| v != "0")
-            .unwrap_or(false);
-        let host_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        !bisected && host_ok
-    })
+    #[cfg(target_arch = "x86_64")]
+    {
+        *ARM.get_or_init(|| {
+            let bisected = std::env::var("TEMPURA_NO_AVX2_Q6K")
+                .map(|v| v != "0")
+                .unwrap_or(false);
+            let host_ok = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            !bisected && host_ok
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// The TEMPURA_NO_AVX2_Q4K bisect + the runtime AVX2+FMA host probe for
@@ -1000,7 +1024,17 @@ pub unsafe fn quantize_rows_q8kx4_range(
 /// previously this fn was cfg'd to non-x86 only, leaving the x86
 /// compile-time-selected AVX2/VNNI arms with no runtime escape -- the
 /// moved-binary SIGILL class).
-fn q4k_dot_q8_scalar(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums: &[f32]) -> f32 {
+///
+/// Wave-2 (2026-12-10f) BUG FIX, found by this round's first value pin: the
+/// body originally read `qs[j*64+i]` off the 128-byte nibble plane -- the
+/// index overran for j>=2 and PANICKED on every call. The twin was added in
+/// step 8 and NEVER exercised by any gate (nothing value-calibrates this
+/// family; the SIMD arms are bit-identical and the engine path never runs
+/// on non-avx2 hosts). Fixed to the AVX2 pairing (qs[j*32+i], low nibble x
+/// a_q8[j*64+i], high x a_q8[j*64+32+i]) and now bit-pinned vs the SIMD
+/// arms (kernels quantized::preq_f32_family). pub since 2026-12-10f: the
+/// kernel-verify admission arm targets it as the family reference.
+pub fn q4k_dot_q8_scalar(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums: &[f32]) -> f32 {
     let d = q4k_block_d(block);
     let dmin = q4k_block_dmin(block);
     let packed_scales = &block[4..16];
@@ -1009,13 +1043,17 @@ fn q4k_dot_q8_scalar(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums: &[f3
 
     let mut result = 0.0f32;
     for j in 0..4 {
-        // Same nibble/activation pairing as the AVX2 path: the low nibbles of
-        // qs[j*64..j*64+32] pair with a_q8[j*64..j*64+32], the high nibbles of
-        // the SAME bytes pair with a_q8[j*64+32..j*64+64].
+        // Same nibble/activation pairing as the AVX2 path: byte qs[j*32+i]
+        // (the 128-byte nibble plane shared with the q4k_dequant layout),
+        // low nibble paired with a_q8[j*64+i], high nibble of the SAME byte
+        // with a_q8[j*64+32+i]. (Wave-2 2026-12-10f: this twin originally
+        // read qs[j*64+i] -- the index ran off the 128-byte plane for j>=2
+        // and PANICKED; it was added in wave-1 step 8 and never exercised
+        // by any gate -- this family's first value pin found it.)
         let mut idot_lo = 0i32;
         let mut idot_hi = 0i32;
         for i in 0..32 {
-            let byte = qs[j * 64 + i] as i32;
+            let byte = qs[j * 32 + i] as i32;
             idot_lo += (byte & 0xF) * a_q8[j * 64 + i] as i32;
             idot_hi += (byte >> 4) * a_q8[j * 64 + 32 + i] as i32;
         }
@@ -1384,10 +1422,11 @@ unsafe impl Sync for FusedQ6kPreq3Job {}
 impl crate::inference_pool::KernelJob for FusedQ6kPreq3Job {
     #[inline(always)]
     fn exec_range(&self, start: usize, end: usize) {
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2 = false;
+        // Wave-2 (2026-12-10f): the OnceLock TEMPURA_NO_AVX2_Q6K bisect + runtime
+        // probe (the step-7 pattern) replaces the bare feature probe -- this
+        // f32-preq seam previously had NO bisect escape; the read is hoisted
+        // once per range, zero per-dot cost.
+        let use_avx2 = q6k_avx2_arm_enabled();
         for idx in start..end {
             let (b_ptr, j, o_ptr) = if idx < self.n1 {
                 (self.b1_ptr, idx, unsafe { self.out1_ptr.add(idx) })
@@ -1442,10 +1481,9 @@ unsafe impl Sync for FusedQ6kPreq2Job {}
 impl crate::inference_pool::KernelJob for FusedQ6kPreq2Job {
     #[inline(always)]
     fn exec_range(&self, start: usize, end: usize) {
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2 = false;
+        // Wave-2 (2026-12-10f): same as FusedQ6kPreq3Job -- the OnceLock
+        // bisect + probe replaces the bare feature check (no escape before).
+        let use_avx2 = q6k_avx2_arm_enabled();
         for idx in start..end {
             let (b_ptr, j, o_ptr) = if idx < self.n1 {
                 (self.b1_ptr, idx, unsafe { self.out1_ptr.add(idx) })
@@ -1665,10 +1703,13 @@ pub fn q6k_dot_block(block: &[u8], a: &[f32]) -> f32 {
 /// F32-domain Q6_K dot product using AVX2 for 6-bit extraction and FMA for accumulation.
 /// Activations stay in f32 -- no quantization, no error accumulation across layers.
 /// Kept as fallback for non-AVX2 or when precision is critical.
+/// pub since 2026-12-10f (wave-2): the kernel-verify admission arm drives it
+/// directly (the q6k_dot_block_avx2_vs_scalar_preq row); the in-tree callers
+/// are the three f32-preq seams (FusedQ6kPreq2Job / FusedQ6kPreq3Job /
+/// forward_q6k_preq), all behind q6k_avx2_arm_enabled().
 #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
-#[allow(dead_code)]
-unsafe fn q6k_dot_block_avx2(block: &[u8], a: &[f32]) -> f32 {
+pub unsafe fn q6k_dot_block_avx2(block: &[u8], a: &[f32]) -> f32 {
     use std::arch::x86_64::*;
 
     let ql = &block[0..128];
@@ -4544,9 +4585,11 @@ pub unsafe fn q4k_dot_q8_avx2(
 
 /// VNNI variant: uses _mm256_dpbusd_epi32 (single instruction u8xi8->i32 accumulate)
 /// instead of the two-instruction maddubs+madd chain. ~1.5-2x throughput.
+/// pub since 2026-12-10f (wave-2): the kernel-verify admission arm drives it
+/// directly; the in-tree caller is q4k_preq_range_raw's runtime-probed arm.
 #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,avxvnni")]
-unsafe fn q4k_dot_q8_vnni(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums: &[f32]) -> f32 {
+pub unsafe fn q4k_dot_q8_vnni(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums: &[f32]) -> f32 {
     use std::arch::x86_64::*;
 
     let d = q4k_block_d(block);
@@ -4582,6 +4625,135 @@ unsafe fn q4k_dot_q8_vnni(block: &[u8], a_q8: &[i8], a_scale: f32, a_group_sums:
     }
 
     result
+}
+
+// -- Tier-B registry rows: the tempura-native preq dot families (wave-2) ------
+//
+// (0) THE REFERENCE TIER. `PreqDotScalarRegistry` marks the tempura-NATIVE
+// scalar preq-dot twins -- `q4k_dot_q8_scalar` (preq-Q8 activations, the
+// step-8 fallback arm) and `q6k_dot_block` / `q4k_dot_block` (f32
+// activations) -- as the reference side of the family's VerifiedEquivalent
+// rows. These have NO llama.cpp counterpart (the family predates the ggml
+// translation and is not a translation), so unlike ScalarVecDotRegistry
+// there is no C-vector crossval row FOR the reference itself; its evidence
+// is the in-file element-wise tests + the DualPipeline rows below.
+//
+// (1) q4k_dot_q8_{avx2,vnni} vs q4k_dot_q8_scalar: BIT-IDENTICAL FOR ALL
+// INPUTS, by construction -- the integer stage is exact on both sides
+// (scalar: sequential i32 products, |partial| <= 32*15*128 < 2^31; SIMD:
+// the maddubs i16-pair tree, |pair| <= 2*15*128 = 3840 < 2^15, all further
+// stages exact i32 -- no saturation is reachable even for hostile -128
+// activations), and the f32 epilogue (d*sc*a_scale*idot, two dmin*m*gsum
+// subtractions, per sub-block, same order) is the SAME expression compiled
+// in all three bodies. Pinned bitwise on seeded-random + adversarial
+// max-magnitude fixtures (kernels quantized::preq_f32_family
+// q4k_dot_q8_family_bit_identical_*); the vnni dpbusd grouping additionally
+// pins vs the maddubs chain on the same fixtures. CONSEQUENCE: no
+// value-calibrated bisect child can exist for the q4k_preq_range_raw seam
+// (both arms produce identical bits -- any assertion passes on both); the
+// TEMPURA_NO_AVX2_Q4K wiring there is by CONSTRUCTION (the same
+// q4k_avx2_arm_enabled OnceLock governs the choice), recorded as the
+// family's one vacuity. The 1e-4 bounds below stay non-zero per the
+// standing SIMD-row discipline (a regression band with headroom, not a
+// measured class -- the pins carry the stronger claim).
+//
+// (2) q6k_dot_block_avx2 vs q6k_dot_block: a REAL reassociation class --
+// the scalar twin rounds per element (((a*d)*sc)*q -- up to two inexact
+// products, integers in [32,127] and [-32,31] domains) and accumulates ONE
+// sequential sumf across all 256 elements; the AVX2 body computes the
+// exact integer w = sc*(q6-32) per chunk (sc integer, q6-32 integer --
+// w is exact by construction), FMADDs a*w into EIGHT lane accumulators,
+// and folds them in a FIXED horizontal tree. The double-rounding +
+// lane-grouping classes are pinned bitwise by the constructed
+// single-element grid (kernels quantized::preq_f32_family
+// q6k_dot_block_avx2_reassociation_class_pinned), and the measured band on
+// representative data is graded by the kernel-verify
+// q6k_dot_block_avx2_vs_scalar arm. TEMPURA_NO_AVX2_Q6K bisects all THREE
+// live seams to the scalar twin (child-process pairs in the
+// q6k_f32_preq_bisect mod, generated from the same constructors -- never
+// hand-copied calibrations).
+//
+// NEVER-WIRED SIBLINGS (the dead-code disposition recording, wave-2
+// 2026-12-10f; the 5th consecutive per-round find): `q4k_dot_block_avx2`
+// and `q4k_dot_block_avx2_int8` (below) have ZERO callers repo-wide -- the
+// Q4K f32-activation path ships SCALAR-ONLY by design (its production
+// routes prefer the Q8K-quantized vec_dot family), so no f32 SIMD twin is
+// wired and these two carry NO admission, NO bisect and NO pins. Recorded
+// for the next disposition round; NOT deleted here (the binding rule:
+// re-verify against the current tree immediately before any deletion).
+
+/// Tier-A marker for the tempura-native scalar preq-dot reference twins
+/// (`q4k_dot_q8_scalar`, `q6k_dot_block`, `q4k_dot_block`).
+pub struct PreqDotScalarRegistry;
+
+/// Tier-B marker for `q4k_dot_q8_avx2` (the maddubs arm of the preq-Q8
+/// family, live via `q4k_preq_range_raw`).
+#[cfg(target_arch = "x86_64")]
+pub struct Q4kDotQ8Avx2;
+
+/// Tier-B marker for `q4k_dot_q8_vnni` (the dpbusd arm of the preq-Q8
+/// family, live via `q4k_preq_range_raw` on avx-vnni hosts).
+#[cfg(target_arch = "x86_64")]
+pub struct Q4kDotQ8Vnni;
+
+/// Tier-B marker for `q6k_dot_block_avx2` (the f32-activation Q6K preq
+/// dot, live at three seams: FusedQ6kPreq2Job / FusedQ6kPreq3Job /
+/// forward_q6k_preq's AVX2 arm).
+#[cfg(target_arch = "x86_64")]
+pub struct Q6kDotBlockAvx2;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<PreqDotScalarRegistry> for Q4kDotQ8Avx2 {
+    /// Regression band with headroom -- the measured class is BIT-IDENTITY
+    /// for all inputs (exact integer stage + identical f32 epilogue); see
+    /// the family block above and the in-kernels bit pins.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify q4k_dot_q8_family_vs_scalar_preq + \
+         bitpin:kernels quantized::preq_f32_family q4k_dot_q8_family_bit_identical"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<PreqDotScalarRegistry> for Q4kDotQ8Vnni {
+    /// Regression band with headroom -- the dpbusd grouping is exact-integer
+    /// like the maddubs chain; the class is BIT-IDENTITY for all inputs (see
+    /// the family block above).
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify q4k_dot_q8_family_vs_scalar_preq + \
+         bitpin:kernels quantized::preq_f32_family q4k_dot_q8_family_bit_identical"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<PreqDotScalarRegistry> for Q6kDotBlockAvx2 {
+    /// Measured REGRESSION band on representative data (two-plus orders above
+    /// the measured worst), NOT a worst-case tolerance -- the reassociation
+    /// classes (per-element double rounding + eight-lane FMA tree vs the
+    /// scalar's sequential sumf) make the relative difference unbounded under
+    /// adversarial cancellation; the constructed class pins are the proof.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify q6k_dot_block_avx2_vs_scalar_preq + \
+         bitpin:kernels quantized::preq_f32_family q6k_dot_block_avx2_reassociation_class_pinned + \
+         bisect:kernels quantized::q6k_f32_preq_bisect (3 seams, child pairs)"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
 }
 
 #[cfg(all(feature = "cpu", target_arch = "x86_64"))]
@@ -5377,8 +5549,11 @@ impl CpuMatMulQ4KOpt {
             a_f32.len()
         );
 
+        // Wave-2 (2026-12-10f): the OnceLock TEMPURA_NO_AVX2_Q6K bisect + probe
+        // (the step-7 pattern) replaces the bare feature check -- the third live
+        // seam of the f32-preq q6k family (wiring gated by a child-process pair).
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        if q6k_avx2_arm_enabled() {
             let out_ptr = output.as_mut_ptr();
             let bq_ptr = b_quantized.as_ptr();
             let af_ptr = a_f32.as_ptr();
@@ -8153,6 +8328,36 @@ mod kani_proofs {
         assert!(pos1 != pos3);
         assert!(pos2 != pos3);
     }
+
+    /// Wave-2 (2026-12-10f): the preq-Q8 scalar twin -- no panic / no OOB for
+    /// FULLY SYMBOLIC block bytes, hostile full-range i8 activations and
+    /// arbitrary f32 scales/group sums (fixed dims -- the round-9 class; the
+    /// fn's only arithmetic hazards are the fixed 144/256/8-byte layouts and
+    /// the i32 dot, provably bounded by 32*15*128 < 2^31 in
+    /// i32_accumulator_no_overflow_quantized_matmul above).
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn q4k_dot_q8_scalar_no_panic() {
+        let block: [u8; Q4K_BLOCK_BYTES] = kani::any();
+        let a_q8: [i8; Q4K_BLOCK_SIZE] = kani::any();
+        let a_scale: f32 = kani::any();
+        let gsums: [f32; Q4K_GROUPS] = kani::any();
+        let _ = q4k_dot_q8_scalar(&block, &a_q8, a_scale, &gsums);
+    }
+
+    /// Wave-2 (2026-12-10f): the q6k f32 scalar twin -- no panic / no OOB for
+    /// fully symbolic block bytes and activation elements (fixed dims). The
+    /// 256-element f32 accumulation is float-domain (proptest covers
+    /// finiteness for bounded inputs); this harness proves the LAYOUT
+    /// arithmetic: ql/qh/scales/d slicing and the per-half/per-32 decode
+    /// indexing stay in bounds for every byte pattern.
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn q6k_dot_block_no_panic() {
+        let block: [u8; Q6K_BLOCK_BYTES] = kani::any();
+        let a: [f32; Q6K_BLOCK_SIZE] = kani::any();
+        let _ = q6k_dot_block(&block, &a);
+    }
 }
 
 #[cfg(test)]
@@ -8309,6 +8514,34 @@ mod prop_tests {
             let acts_zero = vec![0.0f32; Q4K_BLOCK_SIZE];
             let dot = q4k_dot_block(&block, &acts_zero);
             prop_assert_eq!(dot, 0.0f32, "expected 0, got {}", dot);
+        }
+
+        /// Wave-2 (2026-12-10f): the q6k f32 preq scalar twin stays FINITE for
+        /// every bounded-input block -- |a| <= 1, f16-exact d <= 65504, i8
+        /// scales (|sc| <= 128), 6-bit codes (|q| <= 32): per-term
+        /// |a*d*sc*q| <= 65504*128*32 ~ 2.7e8, 256 terms -> < 2^41, far under
+        /// f32::MAX. (The float property Kani/Verus cannot take; the layout
+        /// arithmetic has its own Kani harness.)
+        #[test]
+        fn prop_q6k_dot_block_bounded_inputs_finite(
+            d_mantissa in 1u16..=65504,
+            scale_bytes in proptest::collection::vec(proptest::num::u8::ANY, 16usize),
+            payload in proptest::collection::vec(proptest::num::u8::ANY, 192usize),
+            act in -1.0f32..=1.0,
+        ) {
+            let mut block = [0u8; Q6K_BLOCK_BYTES];
+            let d_bits = half::f16::from_f32(d_mantissa as f32).to_bits();
+            block[208] = d_bits as u8;
+            block[209] = (d_bits >> 8) as u8;
+            block[192..208].copy_from_slice(&scale_bytes);
+            block[0..192].copy_from_slice(&payload);
+            let a = [act; Q6K_BLOCK_SIZE];
+            let dot = q6k_dot_block(&block, &a);
+            prop_assert!(
+                dot.is_finite(),
+                "non-finite dot {} for d={} act={}",
+                dot, d_mantissa, act
+            );
         }
     }
 }
@@ -10935,6 +11168,448 @@ mod q4k_bisect {
                 cmd.env("TEMPURA_NO_AVX2_Q4K", "1");
             } else {
                 cmd.env_remove("TEMPURA_NO_AVX2_Q4K");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+// -- Wave-2 (2026-12-10f): the f32-preq family admission pins -----------------
+// (the step-8 counterexample discipline adapted to the tempura-native
+// preq families; the graded representative-data arms live in kernel-verify)
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod preq_f32_family {
+    use super::{q4k_dot_q8_avx2, q4k_dot_q8_scalar, q4k_dot_q8_vnni, q6k_dot_block, q6k_dot_block_avx2};
+    use super::{Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS, Q6K_BLOCK_BYTES};
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    fn host_avx2_fma() -> bool {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+
+    fn f16b(v: f32) -> u16 {
+        half::f16::from_f32(v).to_bits()
+    }
+
+    /// Valid-domain random Q4K block: f16-exact d/dmin, 6-bit scales, random
+    /// nibble payload (the block-decode contract: scales bytes are 6-bit
+    /// codes, qs are raw nibble planes).
+    fn make_q4k_block(rng: &mut rand::rngs::StdRng) -> [u8; Q4K_BLOCK_BYTES] {
+        let mut b = [0u8; Q4K_BLOCK_BYTES];
+        let d = 0.001 + rng.random::<f32>() * 2.0;
+        b[0..2].copy_from_slice(&f16b(d).to_le_bytes());
+        let dmin = rng.random::<f32>() * 0.5;
+        b[2..4].copy_from_slice(&f16b(dmin).to_le_bytes());
+        for i in 4..16 {
+            b[i] = rng.random::<u8>() & 0x3F;
+        }
+        for i in 16..144 {
+            b[i] = rng.random::<u8>();
+        }
+        b
+    }
+
+    /// The Q4K preq-Q8 family is BIT-IDENTICAL across scalar/avx2/vnni for
+    /// ALL inputs (exact integer stage on every lane grouping + identical
+    /// f32 epilogue -- see the Tier-B block above). Random-domain pin:
+    /// seeded blocks x hostile full-range i8 activations x arbitrary f32
+    /// scales/group sums, 64 blocks; every arm must agree to the BIT.
+    #[test]
+    fn q4k_dot_q8_family_bit_identical_random() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let has_vnni = is_x86_feature_detected!("avxvnni");
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xC0FFEE01);
+        for _ in 0..64 {
+            let block = make_q4k_block(&mut rng);
+            let a_q8: [i8; Q4K_BLOCK_SIZE] = std::array::from_fn(|_| rng.random::<i8>());
+            let a_scale = rng.random::<f32>() * 4.0 - 2.0;
+            let gsums: [f32; Q4K_GROUPS] = std::array::from_fn(|_| rng.random::<f32>() * 2.0 - 1.0);
+            let scalar = q4k_dot_q8_scalar(&block, &a_q8, a_scale, &gsums);
+            let avx2 = unsafe { q4k_dot_q8_avx2(&block, &a_q8, a_scale, &gsums) };
+            assert_eq!(
+                scalar.to_bits(),
+                avx2.to_bits(),
+                "avx2 != scalar: scalar={} avx2={}",
+                scalar,
+                avx2
+            );
+            if has_vnni {
+                let vnni = unsafe { q4k_dot_q8_vnni(&block, &a_q8, a_scale, &gsums) };
+                assert_eq!(
+                    scalar.to_bits(),
+                    vnni.to_bits(),
+                    "vnni != scalar: scalar={} vnni={}",
+                    scalar,
+                    vnni
+                );
+            }
+        }
+    }
+
+    /// Adversarial max-magnitude pin (the i16-pairing bound edges): all-0xF
+    /// nibbles, all-max 6-bit scales, hostile -128/127 activation mixes,
+    /// extreme d/dmin and group sums. The maddubs i16 pairs peak at
+    /// 2*15*128 = 3840 < 2^15 (no saturation), so even HERE the integer
+    /// stage is exact and all arms must stay bit-identical.
+    #[test]
+    fn q4k_dot_q8_family_bit_identical_adversarial() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let has_vnni = is_x86_feature_detected!("avxvnni");
+        let cases: [(f32, f32, f32, f32); 5] = [
+            (65504.0, 65504.0, 1.0e30, -1.0e30),
+            (1.0, 0.0, 1.0, 0.0),
+            (-65504.0, 65504.0, -3.0e30, 3.0e30),
+            (0.001, 65504.0, 1e-30, 1e30),
+            (65504.0, 65504.0, 3.0e30, 3.0e30),
+        ];
+        let a_mixes: [[i8; Q4K_BLOCK_SIZE]; 3] = [
+            std::array::from_fn(|i| if i % 2 == 0 { -128 } else { 127 }),
+            [-128; Q4K_BLOCK_SIZE],
+            [127; Q4K_BLOCK_SIZE],
+        ];
+        for &(d, dmin, sc0, gs0) in &cases {
+            let mut block = [0xFFu8; Q4K_BLOCK_BYTES];
+            block[0..2].copy_from_slice(&f16b(d).to_le_bytes());
+            block[2..4].copy_from_slice(&f16b(dmin).to_le_bytes());
+            for i in 4..16 {
+                block[i] = 0x3F;
+            }
+            for &a_q8 in &a_mixes {
+                let gsums = [gs0; Q4K_GROUPS];
+                let scalar = q4k_dot_q8_scalar(&block, &a_q8, sc0, &gsums);
+                let avx2 = unsafe { q4k_dot_q8_avx2(&block, &a_q8, sc0, &gsums) };
+                assert_eq!(
+                    scalar.to_bits(),
+                    avx2.to_bits(),
+                    "adversarial avx2 != scalar ({},{},{},{}): {} vs {}",
+                    d,
+                    dmin,
+                    sc0,
+                    gs0,
+                    scalar,
+                    avx2
+                );
+                if has_vnni {
+                    let vnni = unsafe { q4k_dot_q8_vnni(&block, &a_q8, sc0, &gsums) };
+                    assert_eq!(scalar.to_bits(), vnni.to_bits());
+                }
+            }
+        }
+    }
+
+    /// The range fn end-to-end pin: `q4k_preq_range_raw` over a 64-block row
+    /// (prefill-scale k=16384) equals a manual sequential sum of the scalar
+    /// twin's per-block dots, bit-for-bit -- with the runtime vnni probe
+    /// selecting the SIMD arm in-process (the wave-2 runtime sub-choice
+    /// must not move a single bit; the outer loop offsets + accumulation
+    /// are pinned with it).
+    #[test]
+    fn q4k_preq_range_raw_bit_identical_e2e() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xBADF00D2);
+        const BPR: usize = 64;
+        let mut weights = [0u8; BPR * Q4K_BLOCK_BYTES];
+        for blk in 0..BPR {
+            let b = make_q4k_block(&mut rng);
+            weights[blk * Q4K_BLOCK_BYTES..(blk + 1) * Q4K_BLOCK_BYTES].copy_from_slice(&b);
+        }
+        let a_q8: Vec<i8> = std::iter::repeat_with(|| rng.random::<i8>()).take(BPR * Q4K_BLOCK_SIZE).collect();
+        let scales: Vec<f32> = std::iter::repeat_with(|| rng.random::<f32>() * 2.0 - 1.0).take(BPR).collect();
+        let gsums: Vec<f32> = std::iter::repeat_with(|| rng.random::<f32>() * 2.0 - 1.0).take(BPR * Q4K_GROUPS).collect();
+
+        let mut out = [0.0f32; 1];
+        unsafe {
+            super::q4k_preq_range_raw(
+                weights.as_ptr(),
+                a_q8.as_ptr(),
+                scales.as_ptr(),
+                gsums.as_ptr(),
+                BPR,
+                out.as_mut_ptr(),
+                0,
+                1,
+            );
+        }
+        let mut manual = 0.0f32;
+        for blk in 0..BPR {
+            let aq = &a_q8[blk * Q4K_BLOCK_SIZE..(blk + 1) * Q4K_BLOCK_SIZE];
+            let ags = &gsums[blk * Q4K_GROUPS..(blk + 1) * Q4K_GROUPS];
+            manual += q4k_dot_q8_scalar(
+                &weights[blk * Q4K_BLOCK_BYTES..(blk + 1) * Q4K_BLOCK_BYTES],
+                aq,
+                scales[blk],
+                ags,
+            );
+        }
+        assert_eq!(out[0].to_bits(), manual.to_bits(), "range_raw e2e: {} vs {}", out[0], manual);
+    }
+
+    // -- the Q6K f32 reassociation class ------------------------------------
+
+    /// Single-element Q6K block: element 0 carries the code, everything
+    /// else zero; scales[0] = sc, d = f16(1.0). The scalar twin rounds
+    /// fl(fl(fl(a*d)*sc)*q1) per element; the AVX2 body computes the exact
+    /// integer w = sc*(q1) once per chunk and FMADDs a*w -- the
+    /// double-rounding class is visible on a single nonzero element.
+    fn q6k_ce_block(sc: i8, code: u8) -> [u8; Q6K_BLOCK_BYTES] {
+        assert!(code <= 63);
+        let mut b = [0u8; Q6K_BLOCK_BYTES];
+        b[0] = code & 0xF; // element 0 low nibble of ql
+        b[128] = code >> 4; // element 0 high 2 bits of qh
+        b[192] = sc as u8; // scales[0]
+        b[208] = 0x00; // d = f16(1.0)
+        b[209] = 0x3C;
+        b
+    }
+
+    /// First (sc, code, a) grid candidate whose two-arm outputs differ in
+    /// BITS -- the class WITNESS for the bisect children (generated from
+    /// the same constructors as this pin, never hand-copied). None means
+    /// the class model is wrong and the pin below fails first.
+    pub(super) fn q6k_class_witness() -> ([u8; Q6K_BLOCK_BYTES], [f32; 256]) {
+        let cands = [
+            0.1f32,
+            1.0 / 3.0,
+            0.7,
+            0.123,
+            1.0 / 7.0,
+            2.0 / 3.0,
+            0.999999,
+            0.31415,
+        ];
+        let mut a = [0.0f32; 256];
+        for &sc in &[3i8, 5, 7, -3] {
+            for &code in &[35u8, 37, 39, 42] {
+                for &c in &cands {
+                    let block = q6k_ce_block(sc, code);
+                    a[0] = c;
+                    let s = q6k_dot_block(&block, &a);
+                    let v = unsafe { q6k_dot_block_avx2(&block, &a) };
+                    if s.to_bits() != v.to_bits() {
+                        return (block, a);
+                    }
+                }
+            }
+        }
+        panic!("q6k reassociation class: no grid candidate differs -- class model wrong");
+    }
+
+    /// The Q6K f32 class PIN: the constructed single-element grid must
+    /// contain at least one bitwise difference (the reassociation classes
+    /// are real), while every candidate stays inside the 1e-4 family band.
+    #[test]
+    fn q6k_dot_block_avx2_reassociation_class_pinned() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        let mut n_diff = 0usize;
+        let mut worst = 0.0f32;
+        let mut a = [0.0f32; 256];
+        for &sc in &[3i8, 5, 7, -3] {
+            for &code in &[35u8, 37, 39, 42] {
+                for &c in &[
+                    0.1f32,
+                    1.0 / 3.0,
+                    0.7,
+                    0.123,
+                    1.0 / 7.0,
+                    2.0 / 3.0,
+                    0.999999,
+                    0.31415,
+                ] {
+                    let block = q6k_ce_block(sc, code);
+                    a[0] = c;
+                    let s = q6k_dot_block(&block, &a);
+                    let v = unsafe { q6k_dot_block_avx2(&block, &a) };
+                    if s.to_bits() != v.to_bits() {
+                        n_diff += 1;
+                        let rel = ((s - v).abs() / s.abs().max(1e-30)) as f32;
+                        worst = worst.max(rel);
+                    }
+                }
+            }
+        }
+        assert!(n_diff > 0, "class witness missing: the grid found no differing pair");
+        assert!(worst <= 1e-4, "class band blown: worst rel diff {worst:.3e}");
+        eprintln!(
+            "q6k f32 class: {n_diff}/128 constructed candidates differ in bits, worst rel {worst:.3e}"
+        );
+    }
+}
+
+// -- Wave-2 (2026-12-10f): the q6k f32-preq bisect wiring proofs --------------
+// (the step-7/8 template: fresh child processes REQUIRED -- the OnceLock/env
+// reads make in-process env flips unreliable; expected values GENERATED from
+// the same constructor/physics as the pins, never hand-copied calibrations)
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod q6k_f32_preq_bisect {
+    use super::preq_f32_family::q6k_class_witness;
+    use super::Q6K_BLOCK_BYTES;
+    use crate::quantized::{CpuMatMulQ4KOpt, PreQuantizedActivations};
+
+    fn host_avx2_fma() -> bool {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+
+    fn bisected() -> bool {
+        std::env::var("TEMPURA_NO_AVX2_Q6K")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    }
+
+    fn empty_preq(k: usize) -> PreQuantizedActivations {
+        PreQuantizedActivations {
+            q8: Vec::new(),
+            q16: Vec::new(),
+            scales: Vec::new(),
+            scales_i16: Vec::new(),
+            group_sums_q4k: Vec::new(),
+            group_sums_q6k: Vec::new(),
+            i2s_q8: Vec::new(),
+            i2s_scale: 0.0,
+            i2s_sum: 0,
+            q8_32: Vec::new(),
+            scales_32: Vec::new(),
+            asum_32: Vec::new(),
+            q8k: Vec::new(),
+            k,
+        }
+    }
+
+    /// Both-arm expected values for the one-row witness fixture, computed
+    /// directly through the per-block twins (the arms the seam must route
+    /// to). The witness block guarantees the two expectations differ in
+    /// bits, so each child assertion is NON-VACUOUS.
+    fn expected_pair() -> (u32, u32, [u8; Q6K_BLOCK_BYTES], [f32; 256]) {
+        let (block, a) = q6k_class_witness();
+        let scalar = crate::quantized::q6k_dot_block(&block, &a);
+        let avx2 = unsafe { crate::quantized::q6k_dot_block_avx2(&block, &a) };
+        assert_ne!(
+            scalar.to_bits(),
+            avx2.to_bits(),
+            "witness fixture degenerate: arms agree in bits"
+        );
+        (scalar.to_bits(), avx2.to_bits(), block, a)
+    }
+
+    /// Child half of `forward_q6k_preq_bisect_reaches_scalar_arm`.
+    #[test]
+    fn forward_q6k_preq_bisect_child() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP q6k-preq-child: host lacks AVX2+FMA");
+            return;
+        }
+        let (scalar_bits, avx2_bits, block, a) = expected_pair();
+        let mut w = [0u8; Q6K_BLOCK_BYTES];
+        w.copy_from_slice(&block);
+        let mut out = [0.0f32; 1];
+        CpuMatMulQ4KOpt
+            .forward_q6k_preq(&empty_preq(256), &a, &w, &mut out, 1)
+            .unwrap();
+        let expected = if bisected() { scalar_bits } else { avx2_bits };
+        assert_eq!(
+            out[0].to_bits(),
+            expected,
+            "forward_q6k_preq child: got {} (bisected={})",
+            out[0],
+            bisected()
+        );
+        eprintln!(
+            "forward_q6k_preq child: {:?} (bisected={})",
+            out[0],
+            bisected()
+        );
+    }
+
+    #[test]
+    fn forward_q6k_preq_bisect_reaches_scalar_arm() {
+        drive_pair("quantized::q6k_f32_preq_bisect::forward_q6k_preq_bisect_child");
+    }
+
+    /// Child half of `fused_q6k_preq_2_bisect_reaches_scalar_arm` (the
+    /// FusedQ6kPreq2Job seam).
+    #[test]
+    fn fused_q6k_preq_2_bisect_child() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP q6k-fused2-child: host lacks AVX2+FMA");
+            return;
+        }
+        let (scalar_bits, avx2_bits, block, a) = expected_pair();
+        let w = Vec::from(block);
+        let mut out1 = [0.0f32; 1];
+        let mut out2 = [0.0f32; 1];
+        CpuMatMulQ4KOpt.fused_q6k_preq_2(&a, &w, &mut out1, 1, &w, &mut out2, 1, 256);
+        let expected = if bisected() { scalar_bits } else { avx2_bits };
+        assert_eq!(out1[0].to_bits(), expected, "fused2 out1 (bisected={})", bisected());
+        assert_eq!(out2[0].to_bits(), expected, "fused2 out2 (bisected={})", bisected());
+        eprintln!("fused_q6k_preq_2 child: {:?} x2 (bisected={})", out1[0], bisected());
+    }
+
+    #[test]
+    fn fused_q6k_preq_2_bisect_reaches_scalar_arm() {
+        drive_pair("quantized::q6k_f32_preq_bisect::fused_q6k_preq_2_bisect_child");
+    }
+
+    /// Child half of `fused_q6k_preq_3_bisect_reaches_scalar_arm` (the
+    /// FusedQ6kPreq3Job seam).
+    #[test]
+    fn fused_q6k_preq_3_bisect_child() {
+        if !host_avx2_fma() {
+            eprintln!("SKIP q6k-fused3-child: host lacks AVX2+FMA");
+            return;
+        }
+        let (scalar_bits, avx2_bits, block, a) = expected_pair();
+        let w = Vec::from(block);
+        let mut out1 = [0.0f32; 1];
+        let mut out2 = [0.0f32; 1];
+        let mut out3 = [0.0f32; 1];
+        CpuMatMulQ4KOpt.fused_q6k_preq_3(
+            &a, &w, &mut out1, 1, &w, &mut out2, 1, &w, &mut out3, 1, 256,
+        );
+        let expected = if bisected() { scalar_bits } else { avx2_bits };
+        assert_eq!(out1[0].to_bits(), expected, "fused3 out1 (bisected={})", bisected());
+        assert_eq!(out2[0].to_bits(), expected, "fused3 out2 (bisected={})", bisected());
+        assert_eq!(out3[0].to_bits(), expected, "fused3 out3 (bisected={})", bisected());
+        eprintln!("fused_q6k_preq_3 child: {:?} x3 (bisected={})", out1[0], bisected());
+    }
+
+    #[test]
+    fn fused_q6k_preq_3_bisect_reaches_scalar_arm() {
+        drive_pair("quantized::q6k_f32_preq_bisect::fused_q6k_preq_3_bisect_child");
+    }
+
+    fn drive_pair(child_name: &str) {
+        if !host_avx2_fma() {
+            eprintln!("SKIP: host lacks AVX2+FMA -- bisect pair cannot run");
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        for (env_set, tag) in [(true, "bisected"), (false, "default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_AVX2_Q6K", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_AVX2_Q6K");
             }
             let out = cmd.output().expect("spawn test binary");
             assert!(
