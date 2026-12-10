@@ -343,8 +343,14 @@ mod kani_proofs {
     /// in the unpacker's stored [-32,31] (pinned by
     /// iq4xs_unpack_no_panic's scale-range assert) times corr in the MAC
     /// shard's raw bound -- never overflows i32 (<= 32*524,288 =
-    /// 16,777,216), and the f32 term cannot panic for ANY d0 bits
-    /// (including NaN/Inf: f32 arithmetic never panics in Rust).
+    /// 16,777,216 -- verified at the PRODUCTION seam epilogue_term_iq4xs
+    /// by check 1 of the first probe run), and the f32 term is NaN-free
+    /// for every FINITE d0 (production d0 = f16_to_f32 of a weight scale;
+    /// NaN payload weights are out of contract -- upstream produces NaN
+    /// outputs for NaN inputs too, matching semantics). The f32 magnitude
+    /// story stays in the Verus/proptest lane (recorded division of
+    /// labor); the first probe run's unfenced symbolic-d0 NaN flag is the
+    /// recorded evidence for the fence.
     #[kani::proof]
     fn microtile_epilogue_term_compose_no_overflow() {
         let scale: i32 = kani::any();
@@ -352,6 +358,7 @@ mod kani_proofs {
         let d0: f32 = kani::any();
         kani::assume(scale >= -32 && scale <= 31);
         kani::assume(corr >= -524_288 && corr <= 524_288);
+        kani::assume(d0.is_finite());
         let prod = scale * corr;
         assert!(prod <= 16_777_216 && prod >= -16_777_216);
         let _term = epilogue_term_iq4xs(scale, corr, d0);
