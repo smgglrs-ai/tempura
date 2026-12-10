@@ -62,7 +62,7 @@ fn fused_experts(name: &str, dims: &[u64]) -> Option<(String, &'static str, usiz
         "ffn_down" => "ffn_down",
         _ => return None,
     };
-    Some((blk, p, dims[2] as usize))
+    Some((blk.to_string(), p, dims[2] as usize))
 }
 
 struct Args {
