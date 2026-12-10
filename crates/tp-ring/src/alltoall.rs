@@ -464,6 +464,15 @@ pub fn run_dispatch<'g>(
     cfg.validate();
     ctx.round += 1;
     let meta = ctx.round;
+    let dbg = std::env::var("TEMPURA_A2A_DBG").is_ok();
+    if dbg {
+        eprintln!(
+            "A2A r{} dispatch round {meta}: posting {} groups ({})",
+            cfg.rank,
+            groups.len(),
+            groups.iter().map(|g| format!("{}:{}", g.dst, g.ids.len())).collect::<Vec<_>>().join(",")
+        );
+    }
     for g in groups {
         let frame = frame_bytes(meta, g.ids, g.rows, cfg.row_elems);
         w.post(g.dst, &frame, meta)?;
@@ -475,6 +484,12 @@ pub fn run_dispatch<'g>(
     let mut stalls = 0u64;
     while got.len() < expect {
         if let Some(m) = w.poll()? {
+            if dbg {
+                eprintln!(
+                    "A2A r{} dispatch round {meta}: got group from {} meta {} ({} ids)",
+                    cfg.rank, m.src, m.meta, m.ids.len()
+                );
+            }
             if m.meta != meta {
                 return Err(A2aError(format!(
                     "dispatch: group from rank {} meta {} != round {meta}",
@@ -519,6 +534,11 @@ pub fn run_ordered_combine(
     debug_assert_eq!(out.len(), m * row_elems);
     ctx.round += 1;
     let meta = ctx.round;
+    let dbg = std::env::var("TEMPURA_A2A_DBG").is_ok();
+    if dbg {
+        eprintln!("A2A r{} combine round {meta} (m={m})", cfg.rank);
+    }
+    let _ = dbg;
     let succ = (cfg.rank + 1) % cfg.world;
     let pred = (cfg.rank + cfg.world - 1) % cfg.world;
     let n = cfg.world as usize;
@@ -569,12 +589,21 @@ fn recv_from(
     src: u32,
     meta: u64,
 ) -> Result<Vec<f32>, A2aError> {
+    let dbg = std::env::var("TEMPURA_A2A_DBG").is_ok();
     let mut stash: Vec<A2aMsg> = Vec::new();
     let mut stalls = 0u64;
     let got = loop {
         match w.poll()? {
             Some(m) if m.src == src && m.meta == meta => break m,
             Some(m) => {
+                if dbg {
+                    eprintln!(
+                        "A2A recv_from(src {src}, meta {meta}): non-matching group src {} meta {} — {}",
+                        m.src,
+                        m.meta,
+                        if m.meta > meta { "stashed" } else { "STALE" }
+                    );
+                }
                 if m.meta > meta {
                     // a future round from this or another peer: stash
                     stash.push(m);
