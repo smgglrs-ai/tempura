@@ -460,7 +460,7 @@ impl Drop for TpGuard {
 }
 
 /// Spawn the rank-0 TP engine thread over the joined cluster.
-pub fn spawn_tp_engine(cluster: TpCluster, hub: Arc<TpHub>) -> TpServe {
+pub fn spawn_tp_engine(engine: Box<dyn TpEngineKind>, hub: Arc<TpHub>, world: u32) -> TpServe {
     let (tx, rx) = mpsc::channel::<TpRequest>(64);
     let in_flight = Arc::new(AtomicUsize::new(0));
     let healthy = Arc::new(AtomicBool::new(true));
@@ -472,32 +472,33 @@ pub fn spawn_tp_engine(cluster: TpCluster, hub: Arc<TpHub>) -> TpServe {
         tx: tx.clone(),
         in_flight: in_flight.clone(),
         max_sessions,
-        world: cluster.world,
+        world,
         healthy: healthy.clone(),
     };
+    eprintln!("tp: engine {}", engine.describe());
     std::thread::Builder::new()
         .name("tempura-tp-engine".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run_tp_engine(cluster, hub, rx, healthy))
+        .spawn(move || run_tp_engine(engine, hub, rx, healthy))
         .expect("spawn tp engine thread");
     serve
 }
 
 struct TpEngine {
-    cluster: TpCluster,
+    engine: Box<dyn TpEngineKind>,
     hub: Arc<TpHub>,
     healthy: Arc<AtomicBool>,
 }
 
 fn run_tp_engine(
-    cluster: TpCluster,
+    engine: Box<dyn TpEngineKind>,
     hub: Arc<TpHub>,
     mut rx: mpsc::Receiver<TpRequest>,
     healthy: Arc<AtomicBool>,
 ) {
     let mut sessions: HashMap<u64, InferenceSession> = HashMap::new();
     let mut next_sid: u64 = 1;
-    let mut eng = TpEngine { cluster, hub, healthy };
+    let mut eng = TpEngine { engine, hub, healthy };
     while let Some(req) = rx.blocking_recv() {
         let sid = next_sid;
         next_sid += 1;
@@ -519,11 +520,11 @@ fn run_tp_engine(
 
 impl TpEngine {
     /// Broadcast a FORWARD frame, then run THIS rank's forward (the same
-    /// engine entry the workers run — the ring synchronizes the
-    /// collectives; the acks are polled afterwards, never awaited: a
-    /// worker's ack can only exist once rank 0 joined the collectives).
+    /// engine entry the workers run — the collectives synchronize; the
+    /// acks are polled afterwards, never awaited: a worker's ack can
+    /// only exist once rank 0 joined the collectives).
     fn step(
-        &self,
+        &mut self,
         sid: u64,
         session: &mut InferenceSession,
         tokens: &[u32],
@@ -541,24 +542,14 @@ impl TpEngine {
             );
         }
         let t0 = std::time::Instant::now();
-        let out = if greedy {
-            StepOut::Token(
-                forward_tp_greedy(&self.cluster.config, self.cluster.weights.as_ref(), session, &self.cluster.ring, tokens)
-                    .map_err(|e| format!("{e}"))?,
-            )
-        } else {
-            StepOut::Logits(
-                forward_tp(&self.cluster.config, self.cluster.weights.as_ref(), session, &self.cluster.ring, tokens)
-                    .map_err(|e| format!("{e}"))?,
-            )
-        };
+        let out = self.engine.forward(session, tokens, greedy)?;
         // THE SERVING-SHAPE FLUSH (round 26): this rank's forward can
         // return with in-flight writes whose NOTIFICATION AMs are only
         // flushed by THIS side's UCX worker — between requests the
         // engine thread blocks on the request channel with nobody
         // progressing the agent, and the worker's symmetric stall
         // deadlocks the peer (found by the concurrent-request gate).
-        self.cluster.ring.flush_grace(0);
+        self.engine.flush();
         if trace {
             eprintln!(
                 "tp-trace r0: seq={seq} sid={sid} DONE fwd in {:.3}s",
@@ -633,15 +624,15 @@ impl TpEngine {
             return Err("empty prompt".into());
         }
         let total = token_ids.len() + max_new_tokens;
-        if total > self.cluster.config.max_seq_len {
+        if total > self.engine.max_seq_len() {
             return Err(format!(
                 "prompt + max_tokens ({total}) exceeds max_seq_len {}",
-                self.cluster.config.max_seq_len
+                self.engine.max_seq_len()
             ));
         }
         sessions.insert(
             sid,
-            InferenceSession::new(&self.cluster.local_config, TraceLevel::Off, seed),
+            InferenceSession::new(self.engine.session_config(), TraceLevel::Off, seed),
         );
 
         // mono's greedy class: temperature 0 AND no presence/frequency
@@ -748,13 +739,306 @@ enum StepOut {
     Logits(Vec<f32>),
 }
 
+/// ROUND 30 — the engine under the serving skeleton. The round-26
+/// skeleton (frames, hub, acks, request lifecycle, sampling) is
+/// ENGINE-AGNOSTIC; the llama-class ring engine and the composed
+/// TP+EP a2a engine implement this surface. `greedy` steps may return
+/// either variant; the caller consumes `Token` on the pure-greedy
+/// path (the run_request contract is unchanged).
+pub trait TpEngineKind: Send {
+    /// One forward over this rank's shard + the collectives.
+    fn forward(
+        &mut self,
+        session: &mut InferenceSession,
+        tokens: &[u32],
+        greedy: bool,
+    ) -> Result<StepOut, String>;
+    /// Progress the wire between requests (the round-26 serving-shape
+    /// flush: a rank blocked on the control socket must not stall the
+    /// peer's notification AMs).
+    fn flush(&mut self);
+    /// The config SESSIONS are built from (the LOCAL windowed config
+    /// in both engines today).
+    fn session_config(&self) -> &ModelConfig;
+    fn max_seq_len(&self) -> usize;
+    fn describe(&self) -> String;
+}
+
+/// The llama-class engine (rounds 23-26): sharded weights + the NIXL
+/// ring.
+pub struct LlamaTpEngine {
+    pub cluster: TpCluster,
+}
+
+impl TpEngineKind for LlamaTpEngine {
+    fn forward(
+        &mut self,
+        session: &mut InferenceSession,
+        tokens: &[u32],
+        greedy: bool,
+    ) -> Result<StepOut, String> {
+        if greedy {
+            Ok(StepOut::Token(
+                forward_tp_greedy(
+                    &self.cluster.config,
+                    self.cluster.weights.as_ref(),
+                    session,
+                    &self.cluster.ring,
+                    tokens,
+                )
+                .map_err(|e| format!("{e}"))?,
+            ))
+        } else {
+            Ok(StepOut::Logits(
+                forward_tp(
+                    &self.cluster.config,
+                    self.cluster.weights.as_ref(),
+                    session,
+                    &self.cluster.ring,
+                    tokens,
+                )
+                .map_err(|e| format!("{e}"))?,
+            ))
+        }
+    }
+    fn flush(&mut self) {
+        self.cluster.ring.flush_grace(0);
+    }
+    fn session_config(&self) -> &ModelConfig {
+        &self.cluster.local_config
+    }
+    fn max_seq_len(&self) -> usize {
+        self.cluster.config.max_seq_len
+    }
+    fn describe(&self) -> String {
+        format!(
+            "llama-class TP rank {}/{} ({} shards, NIXL ring)",
+            self.cluster.rank, self.cluster.world, self.cluster.world
+        )
+    }
+}
+
+/// ROUND 30 — the COMPOSED qwen4 engine: attention TP-windowed +
+/// experts EP, every collective (dispatch, combines, gathers) on the
+/// UvWire A2A extension. Greedy is a local argmax: the composed
+/// lm_head gather already lands the full logits row on EVERY rank.
+#[cfg(feature = "uverbs")]
+pub struct ComposedTpEngine {
+    pub rank: u32,
+    pub world: u32,
+    pub config: ModelConfig,
+    pub local_config: ModelConfig,
+    pub qw: tempura_engine::weights::QuantizedWeights,
+    pub q4: tempura_engine::config::Qwen4Extras,
+    pub dims: tempura_engine::tp::TpDims,
+    pub ep: tempura_engine::ep::EpRun<tp_ring::uvwire::UvWire>,
+}
+
+#[cfg(feature = "uverbs")]
+impl TpEngineKind for ComposedTpEngine {
+    fn forward(
+        &mut self,
+        session: &mut InferenceSession,
+        tokens: &[u32],
+        greedy: bool,
+    ) -> Result<StepOut, String> {
+        let logits = tempura_engine::qwen4::forward_qwen4_ep_tp(
+            &self.qw,
+            &self.local_config,
+            &self.q4,
+            session,
+            tokens,
+            &mut self.ep,
+            &self.dims,
+        );
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err("composed forward: non-finite logits".into());
+        }
+        if greedy {
+            Ok(StepOut::Token(tempura_engine::model::argmax(&logits)))
+        } else {
+            Ok(StepOut::Logits(logits))
+        }
+    }
+    fn flush(&mut self) {
+        use tp_ring::alltoall::A2aWire as _;
+        self.ep.wire.flush_grace(0).ok();
+    }
+    fn session_config(&self) -> &ModelConfig {
+        &self.local_config
+    }
+    fn max_seq_len(&self) -> usize {
+        self.config.max_seq_len
+    }
+    fn describe(&self) -> String {
+        format!(
+            "composed TP+EP rank {}/{} (qwen4: attention windows + expert blocks, UvWire a2a)",
+            self.rank, self.world
+        )
+    }
+}
+
+/// Build this rank's serving engine: the COMPOSED qwen4 engine when the
+/// GGUF carries the round-30 composed-shard marker
+/// (`tempura.tp.embedding_sliced` — the export stamps it), else the
+/// llama-class ring engine. Detection is DATA-driven (production ships
+/// ONE shard per node; the marker is the contract between
+/// q4_shard_export --tp and this dispatcher).
+pub fn build_tp_cluster(
+    model_path: &Path,
+    rank: u32,
+    world: u32,
+    max_seq_len: usize,
+    coord: &str,
+    #[allow(unused_variables)] seg_elems: usize,
+    #[allow(unused_variables)] slots: usize,
+) -> Result<Box<dyn TpEngineKind>, String> {
+    // composed detection needs the raw metadata — peek before the heavy
+    // lift (from_file_quantized mmaps efficiently; the composed branch
+    // reuses the same load).
+    let gguf = GgufLoader::from_file_quantized(model_path).map_err(|e| format!("gguf: {e}"))?;
+    let composed = gguf.metadata.get("tempura.tp.embedding_sliced").is_some()
+        && gguf.config.qwen4.is_some();
+    if composed {
+        #[cfg(feature = "uverbs")]
+        {
+            drop(gguf);
+            return build_composed_engine(model_path, rank, world, max_seq_len, coord);
+        }
+        #[cfg(not(feature = "uverbs"))]
+        {
+            let _ = (rank, world, coord);
+            return Err(
+                "composed shard detected: the composed serving engine requires --features uverbs \
+                 (the UvWire A2A extension)"
+                    .into(),
+            );
+        }
+    }
+    drop(gguf);
+    let cluster = build_cluster(model_path, rank, world, max_seq_len, coord, seg_elems, slots)?;
+    Ok(Box::new(LlamaTpEngine { cluster }))
+}
+
+/// The composed engine's wire sizing: the largest single frame is the
+/// biggest GATHER segment (one row of `seg` f32) — the attention
+/// att window at a full prefill chunk (chunk × q_env) or the lm_head
+/// vocab window — and the dispatch frames (m × h rows + ids). The
+/// a2a stage must hold the worst frame.
+#[cfg(feature = "uverbs")]
+fn build_composed_engine(
+    model_path: &Path,
+    rank: u32,
+    world: u32,
+    max_seq_len: usize,
+    coord: &str,
+) -> Result<Box<dyn TpEngineKind>, String> {
+    let gguf = GgufLoader::from_file_quantized(model_path).map_err(|e| format!("gguf: {e}"))?;
+    let mut config = gguf.config.clone();
+    // the standing pin (ep_gate / the composed validation): f32 KV
+    config.use_f16_kv = false;
+    config.max_seq_len = config.max_seq_len.min(max_seq_len.max(1));
+    let base = tempura_engine::tp::validate_qwen4_composed_tp_ep(&config, world)
+        .map_err(|e| format!("{e}"))?;
+    let dims = tempura_engine::tp::stamp_rank_composed(
+        base,
+        &config,
+        TpShard::new(rank, world),
+    )
+    .map_err(|e| format!("{e}"))?;
+    let q4 = config.qwen4.clone().ok_or("composed: qwen4 extras unset")?;
+    let mut local_config = config.clone();
+    local_config.num_attention_heads = dims.heads_loc;
+    local_config.num_kv_heads = dims.kv_heads_loc;
+    let qw = gguf.to_quantized_weights();
+    let h = config.hidden_size;
+
+    // stage sizing: worst single frame. The lm_head gather is
+    // vocab_loc f32; the attention gather at a full prefill chunk is
+    // chunk × q_env; the dispatch frame is chunk × h + ids. The
+    // q_env == h coincidence on the 35B holds generally per-model, so
+    // size on the max of both and demand the stage hold it.
+    let chunk = tp_prefill_chunk();
+    let q_env = dims.heads_loc * dims.head_dim;
+    let worst_elems = chunk * q_env.max(h) + 4;
+    let seg_bytes: usize = std::env::var("TEMPURA_TP_A2A_SEG_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512 * 1024);
+    let a2a_slots: usize = std::env::var("TEMPURA_TP_A2A_SLOTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let padding_elems = world as usize * chunk * q_env.max(h);
+    let need_bytes = worst_elems * 4 + 1024;
+    assert!(
+        a2a_slots * seg_bytes >= need_bytes,
+        "composed: a2a stage {} B < the worst gather frame {} B — raise TEMPURA_TP_A2A_SLOTS/SEG_BYTES",
+        a2a_slots * seg_bytes,
+        need_bytes
+    );
+    let _ = padding_elems;
+    let a2a_cfg = tp_ring::alltoall::A2aConfig {
+        rank,
+        world,
+        max_rows: chunk.div_ceil(1).max(1),
+        row_elems: h,
+        seg_bytes,
+        slots: a2a_slots,
+    };
+    let ring_cfg = tp_ring::schedule::RingConfig {
+        rank,
+        world,
+        elems: h.max(world as usize),
+        seg_elems: 1024,
+        slots: 4,
+    };
+    // bind with the coordinator retry discipline (rank 0 boots first)
+    let wire = match tp_ring::uvwire::UvWire::bind_a2a(&ring_cfg, &a2a_cfg, coord) {
+        Ok(w) => w,
+        Err(e) => {
+            let mut w = None;
+            for _ in 0..120 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Ok(x) = tp_ring::uvwire::UvWire::bind_a2a(&ring_cfg, &a2a_cfg, coord) {
+                    eprintln!("tp: a2a wire bound after retry");
+                    w = Some(x);
+                    break;
+                }
+            }
+            w.ok_or_else(|| format!("a2a wire bind (coord {coord}): {e}"))?
+        }
+    };
+    let ep = tempura_engine::ep::EpRun::new(
+        wire,
+        rank,
+        world,
+        config.n_experts,
+        h,
+        tp_prefill_chunk().max(8),
+        seg_bytes,
+        a2a_slots,
+    );
+    Ok(Box::new(ComposedTpEngine {
+        rank,
+        world,
+        config,
+        local_config,
+        qw,
+        q4,
+        dims,
+        ep,
+    }))
+}
+
+
 // ---- the worker role --------------------------------------------------------
 
 /// Worker main (rank != 0): connect to the hub (retrying while rank 0
 /// boots), HELLO, then execute every broadcast frame against this rank's
-/// shard + session map. Never returns on success; process exit on a dead
-/// control connection (the group cannot serve without this rank).
-pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
+/// engine + session map. Never returns on success; process exit on a
+/// dead control connection (the group cannot serve without this rank).
+pub fn run_tp_worker(engine: Box<dyn TpEngineKind>, ctrl: &str) -> Result<(), String> {
     let mut stream = None;
     for _ in 0..240 {
         match TcpStream::connect(ctrl) {
@@ -767,22 +1051,15 @@ pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
     }
     let mut stream = stream.ok_or_else(|| format!("tp worker: cannot reach control hub {ctrl}"))?;
     write_all(&mut stream, &encode_hello(true)).map_err(|e| format!("hello: {e}"))?;
-    eprintln!("tp: worker connected to control hub {ctrl}");
+    eprintln!("tp: worker connected to control hub {ctrl} ({})", engine.describe());
 
-    let TpCluster {
-        config,
-        local_config,
-        weights,
-        ring,
-        rank,
-        ..
-    } = cluster;
     let mut sessions: HashMap<u64, InferenceSession> = HashMap::new();
     let trace = std::env::var("TEMPURA_TP_TRACE").is_ok();
+    let mut engine = engine;
     loop {
         let mut hdr = [0u8; 4];
         if let Err(e) = stream.read_exact(&mut hdr) {
-            eprintln!("tp: worker {rank}: control stream closed ({e}); exiting");
+            eprintln!("tp: worker: control stream closed ({e}); exiting");
             std::process::exit(0);
         }
         let len = u32::from_le_bytes(hdr) as usize;
@@ -809,17 +1086,9 @@ pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
                     let session = sessions
                         .entry(sid)
                         .or_insert_with(|| {
-                            InferenceSession::new(&local_config, TraceLevel::Off, 0)
+                            InferenceSession::new(engine.session_config(), TraceLevel::Off, 0)
                         });
-                    if greedy {
-                        forward_tp_greedy(&config, weights.as_ref(), session, &ring, &tokens)
-                            .map(|_| ())
-                            .map_err(|e| format!("{e}"))
-                    } else {
-                        forward_tp(&config, weights.as_ref(), session, &ring, &tokens)
-                            .map(|_| ())
-                            .map_err(|e| format!("{e}"))
-                    }
+                    engine.forward(session, &tokens, greedy).map(|_| ())
                 })();
                 if trace {
                     eprintln!("tp-trace w: seq={seq} sid={sid} DONE fwd");
@@ -828,7 +1097,7 @@ pub fn run_tp_worker(cluster: TpCluster, ctrl: &str) -> Result<(), String> {
                 // control socket after the frame — pending notification
                 // AMs / ack writes must be progressed HERE or the peer's
                 // next collective deadlocks (round 26).
-                ring.flush_grace(50);
+                engine.flush();
                 let (ok, err) = match res {
                     Ok(()) => (true, String::new()),
                     Err(e) => (false, e),
