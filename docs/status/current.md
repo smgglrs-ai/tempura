@@ -1,3 +1,156 @@
+**STATUS 2026-12-11b (ROUND 30, PHASE 1 — TP+EP COMPOSITION, branch
+`tp-compose`: THE COMPOSED 35B ACROSS THE THREE GB10s BIT-EXACT vs MONO.
+Qwen4-35B-A3B UD-Q4_K_M with attention TP-windowed AND experts
+EP-placed over the SAME world-3 ranks — fp e21633c7d65602f0 (TOK=16) and
+b393d71a2f2b657a (TOK=64) equal on mono == all 3 ranks, greedy-chain
+parity 16,15,15... == mono; VmHWM 9.9-10.0 GiB/rank vs mono 25.87 —
+the strongest per-rank memory evidence yet. PLATFORM (user, 2026-12-11):
+VALIDATION ON THE GB10s (aarch64 IS the deployment arch); fishtank =
+x86 compile-check only. TWO aarch64 findings shipped to their owners
+below — one blocks the gemma anchor on that arch, one shifts the qwen3
+anchor's absolute nll; BOTH pre-date this round (proven at the main
+tip).)**
+
+- **(0) THE DESIGN, verified and refined against the actual code and
+  config.** The orchestrator's core hypothesis HOLDS and is now stronger:
+  every sublayer output entering an MoE layer is bit-identical on every
+  rank, so the REPLICATED routers agree with zero extra synchronization.
+  Refined points, each load-bearing:
+  - **THE COMBINE NEEDS NO BROADCAST** — verified in alltoall.rs:
+    `run_ordered_combine` circulates rank N-1's complete sum forward N-1
+    hops, so EVERY rank ends with identical bytes (round 29 built it
+    that way; the phase's open question is closed).
+  - **THE 16/2 DISCOVERY**: the 35B's real attention shape is 16 q / 2
+    kv heads (h=2048, head_dim 256, q_dim 4096, vocab 248320, 41 trunk
+    layers, 10 attention + 31 GDN, hc=4, indexer 4x128, top-k 2048) —
+    NOT the presumed 48/3. KV (2) < world (3) means PURE TP cannot
+    shard this model (round 28's own stamp rejects the pad-only rank);
+    the COMPOSED mode legalizes the EMPTY ATTENTION WINDOW (rank 2
+    carries no attention weights, kv slots, or attention work — only
+    its expert block). `validate_qwen4_composed_tp_ep` +
+    `stamp_rank_composed` (engine/src/tp.rs) reuse the round-28 window
+    math with exactly that one relaxation; the tiny gate runs the class
+    at world 3 (heads_real [4,4,0]).
+  - **THE NO-ALLREDUCE REFINEMENT (mono-exactness first)**: Megatron's
+    row-parallel o_proj + a ring allreduce sums per-window f32 PARTIALS
+    — a different association than mono's k-ascending contraction, NOT
+    bit-exact vs mono. The composed v1 instead gathers attn_out
+    (COPY-GATHER) and runs o_proj REPLICATED on the assembled
+    full-width input: mono's exact GEMM over identical bytes. gdn/hc/
+    PLE/router/shared-expert sublayers stay replicated (identical
+    by construction); the FFN is NOT windowed (every layer is MoE and
+    rides EP). Row-parallel o + allreduce (with an order-faithful
+    reference) is the recorded follow-up.
+  - **THE GATHER RIDES THE A2A WIRE, NOT THE RING**: one UvWire serving
+    ring+a2a CONCURRENTLY has never been gated (round 29 sized the ring
+    on bind_a2a but left it idle). The composed v1 implements
+    `EpExchange::gather` as a DISPATCH ROUND (every rank posts its
+    segment to all peers; `A2aMsg::src` assembles in rank order) —
+    one protocol family, one meta discipline, the pending-reorder
+    buffer already handles overlap. Pure copies => bit-exact by
+    construction.
+  - **THE PLE TABLE IS THE REAL MEMORY PILLAR**: the 35B's
+    `per_layer_token_embd` is a 160,003,584-row IQ4_NL hash table =
+    11.5 GB — 93% of the replicated non-expert weights. It splits
+    EXACTLY into thirds (llama.cpp pads it), the n-gram hash is
+    replicated, and `ple_gather_tp` dequantizes only owned rows + the
+    copy-gather assembles per (token, head) from the owner segment.
+    Vocab-parallel embedding + lm_head ride the same gather (round-25
+    patterns: owner-pick for embedding, rank-ordered assembly +
+    truncate-to-V for lm_head; pad rows zero, never read).
+- **(1) THE COMPOSED FORWARD (engine/src/qwen4.rs + ep.rs + tp.rs).**
+  `qsa_sublayer_tp` (windowed q|gate/k/v column slices — element-wise
+  arithmetic preserved; local GQA map = the global map restricted to
+  the window, round 28; replicated indexer/pools/selection — the
+  identical-input invariant; per-rank KV window sessions built from the
+  local config), `ple_gather_tp`, `forward_qwen4_ep_tp` threading
+  `tp: Option<&TpDims>` through `forward_qwen4_exec` (the mono and EP
+  paths untouched — their bit-exact anchors are the proof). `EpRun`
+  gained `gather` (+ wire-volume metering); `TpDims` gained `rank`.
+- **(2) THE COMPOSED SHARD EXPORT (q4_shard_export --tp)**: the
+  round-29 expert block PLUS the TP windows — attn_q (fused q|gate,
+  2*heads_loc*hd channels), attn_k/v, token_embd + output (V' =
+  ceil(V/w)*w uniform), per_layer_token_embd thirds; pad suffixes are
+  all-zero ggml blocks (round 28), the empty window emits zero bytes.
+  The plan is derived through the ENGINE's own validate+stamp (tool and
+  forward cannot drift). `--verify` gates EVERY window on the loader
+  path: real-prefix bit-exact vs the source range, pads zero (35 typed
+  + 1 f32 TP windows per shard; 6155/6088/6088 typed + 359 f32
+  replicated bit-exact; foreign experts absent). Shards 12.16/12.08/
+  12.08 GiB (vs 19.96/19.89/19.89 EP-only, vs 32.75 GiB mono file).
+- **(3) THREE LOADER/EXPORT FINDINGS (each found by the gate, fixed +
+  gated):** (a) the loader's `vocab_size_from_embed` heuristic
+  CLOBBERS vocab on a sliced embedding — the exporter now stamps
+  `tempura.tp.embedding_sliced` and the loader honors it; (b) the
+  qwen4exp GGUFs carry NO `{arch}.vocab_size` metadata at all (vocab
+  always came from the embedding tensor!) — the composed shard stamps
+  it explicitly; (c) the GB10s' cuda-oxide checkouts were UNPATCHED
+  (the v2+v3 capture-tolerance patch — mandatory per AGENTS) which
+  broke the aarch64 workspace build at `cuda_core::completion::quiesce`
+  — patched on all three.
+- **(4) THE GATES.** THE COMPOSED 35B (scripts/tp-compose/
+  run-fabric3.sh, all three GB10s over the verbs fabric, uverbs a2a
+  wire): TOK=16 AND TOK=64 (the `TOK64=1` arm) PASS — fingerprints
+  equal mono == all 3 ranks, greedy-chain parity, shard-per-node.
+  SMALL-CONFIG: `test_qwen4_ep_tp_bit_exact_tiny` — worlds 2 and 3
+  (world 3 = the 35B's empty-window class in miniature), bit-exact vs
+  the monolithic forward at every prefill + decode step. UNREGRESSION:
+  the TP-RING loopback ring gates untouched this round (the ring is not
+  exercised by the composed path at all).
+- **(5) THE MEASUREMENTS (aarch64, warm cache, medians of 3).** PREFILL
+  16 tokens: composed 2.967-2.970s vs mono 3.699s = 1.24x. DECODE (m=1,
+  from the gate): composed 0.157-0.28s/step vs mono 0.19-0.29 — parity
+  class, latency-bound as EP v1 was (41 layers of dispatch+combine and
+  now + 10 gather rounds). MEMORY (VmHWM): mono 25.87 (TOK=16; 27.36
+  at TOK=64) vs composed 10.03/9.93/9.95 GiB = 0.385x, vs EP-only's
+  12.03/11.94/12.02 — the TP windows and vocab/embd slices shave the
+  next ~2 GiB. HONEST NOTE: the PLE third mostly shaves DISK+mmap
+  footprint, not VmHWM (the table is mmap-only; the touched row set is
+  tiny) — the per-rank weight FILE is 12.1 GiB (+ 1.2 GiB mmap-touched
+  at worst) vs mono's 32.75.
+  WIRE: TOK=16 prefill+8 decodes posted 35.3/21.8/21.7 MB/rank (EP-only
+  was 24.6/8.4/8.4) — the gathers add rank-0 ~44% (it hosts every
+  segment), decode still latency-bound. TOK=64: 86.4/57.0/57.1 MB.
+- **(6) THE BATTERY ON the GB10s (aarch64 — the platform change).**
+  workspace build+tests PASS, tp-ring default/nixl/uverbs/combined
+  PASS, engine-nixl + server-nixl PASS (the nixl env is the GB10
+  layout: nixl152 + ucx123 + ucx123ib, NOT the fishtank
+  nixl152-ucx123 combined prefix — first battery run failed on that,
+  fixed). THE ANCHORS: **qwen3-0.6B-Q8_0 PASSES internally on
+  aarch64 — all four pd-quality arms BIT-EXACT vs the ON-DEVICE mono,
+  0 NaN — but the mono ABSOLUTE nll is 13154.059497 (bits
+  40c9b1079d96493f) ≠ the x86-recorded 13156.103714 (bits
+  40c9b20d467fc76c)** — a REAL cross-arch numerics finding (Δ 1.6e-4
+  relative, a NEON-vs-AVX kernel divergence — sum-order or f16 class),
+  reported per the directive, NOT tolerated: routed to the kernels/
+  aarch64 port owner (the 2026-12-09b displacement round's first-wave
+  work owns it). **gemma-3-1b-it CANNOT RUN on aarch64 at all**:
+  `forward_q4k_preq: preq q8k too small: k=1024 bpr=4 q8k.len()=0`
+  (kernels/src/quantized.rs:5485) — monolithic-arm panic, REPRODUCED
+  AT THE MAIN TIP (3c5c5cc) on a separate worktree, i.e. pre-existing
+  this round and present on main: an aarch64 dispatch gap at the
+  gemma Q4_K_M prequant shape. Routed to the same owner; the gemma
+  anchor stays x86-side until fixed. KANI DIFF-SCOPED (fishtank, the
+  GB10s carry no kani): the round's composed window math —
+  `composed_vocab_pad_split_conserves` VERIFIED (2.5s);
+  `composed_stamp_empty_window_legal` was reworked three times as CBMC
+  walls surfaced (formatted-panic String machinery, then symbolic
+  iterator range-folds) to the PURE-`composed_windows`+`real_extent`
+  form (the round-28 real_count precedent; granularity as obligation —
+  each wall documented in the harness docs). The alltoall/ep
+  sub-harnesses are NOT this round's (the collective code is
+  untouched) — CI-shard.
+- **(7) PROCESS NOTES:** the first tiny-gate run failed on a
+  precedence bug in the TEST slicer (`2*(q_dim - lo)` vs `(2*q_dim) -
+  lo` — found via the q-GEMM-is-zero TD-ladder fingerprint in one
+  bisect round); the battery script initially inherited fishtank env
+  paths, the GB10s needed libclang/llvm22 for bindgen (LIBCLANG_PATH),
+  and the workspace build needed the cuda-oxide patch (see (3c)).
+  sync pending: origin/main moved 15 commits mid-round (the ignition
+  q6k round — tree-diff-disjoint: kernels q6k/sanitizer/q4ppl vs this
+  round's engine tp/qwen4/ep/loader/export/scripts surface); the
+  merge + synced-tip battery re-run is the phase-1 close step.
+
 **STATUS 2026-12-11 (ROUND 29 CLOSED — tp-ep MERGED TO MAIN at e0e976f, one
 sync cycle).** The EP round landed whole: alltoall.rs + ep.rs + the shard-export
 tooling + the three standing rules (DEEPSEEK BANNED / rewrite-never / KANI

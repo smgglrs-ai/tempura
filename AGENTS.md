@@ -228,6 +228,33 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   large m). EP+TP composition, EP serving, N-generic dispatch (full
   mesh only at N<=3 today), the RAM-split typed-loader fix, and
   drop/capacity semantics are the recorded follow-ups.**
+  EXP+TP COMPOSITION (round 30 phase 1, 2026-12-11, branch tp-compose):
+  the SAME world-ranks run attention TP-windowed AND experts EP-placed
+  — `forward_qwen4_ep_tp` (qwen4.rs): windowed q|gate/k/v + per-rank KV
+  + the attn_out COPY-GATHER (EpExchange::gather — a dispatch round on
+  the A2A wire, NOT the ring: ring+a2a concurrency was never gated)
+  with o_proj REPLICATED (mono-exact — Megatron row-parallel + ring
+  allreduce changes f32 association, the documented follow-up), a
+  REPLICATED indexer/routers (the identical-input invariant — no extra
+  sync; the combine already lands identical bytes on every rank),
+  vocab-parallel embedding/lm_head, the 11.5-GB PLE hash table in
+  exact thirds, and the EMPTY ATTENTION WINDOW legalized
+  (`validate_qwen4_composed_tp_ep`/`stamp_rank_composed`: the 35B's
+  16 q / 2 kv heads at world 3 leaves rank 2 attention-empty — legal
+  composed-only, its expert block is its work). Composed shards
+  (q4_shard_export --tp) carry expert block + TP windows + the
+  `tempura.tp.embedding_sliced` + explicit `{arch}.vocab_size` stamps
+  (the loader's vocab_size_from_embed heuristic + the GGUF's missing
+  vocab metadata — both found by the gate). GATED on the 35B across
+  the three GB10s BIT-EXACT vs mono at TOK=16 AND TOK=64
+  (scripts/tp-compose/run-fabric3.sh; fp e21633c7d65602f0 /
+  b393d71a2f2b657a), the tiny composed gate at worlds 2 and 3, VmHWM
+  9.9-10.0 GiB/rank vs mono 25.87. VALIDATION MOVED TO THE GB10s (the
+  deployment arch, user directive 2026-12-11); two aarch64 findings
+  routed to the kernels owner: gemma mono PANICS on aarch64
+  (forward_q4k_preq k=1024, pre-existing at main) and the qwen3-0.6B
+  anchor's absolute nll shifts 13154.0595 vs x86's 13156.1037 (NEON
+  divergence; all four arms stay internally bit-exact).
   ROUND 28 (2026-12-10, branch tp-pad): HEAD PADDING closed the round-27
   model-choice wall — Megatron's `heads % world == 0` is GONE. Every
   rank runs GROUP-PRESERVING UNIFORM CEIL WINDOWS: kv_heads_loc =
