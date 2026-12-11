@@ -122,6 +122,320 @@ surface for the next round.)**
   removed, bit-identical, zero-cost (two bars per CTA at the reduce
   tail only).
 
+**STATUS 2026-12-11 (ROUND 29 CLOSED — tp-ep MERGED TO MAIN at e0e976f, one
+sync cycle).** The EP round landed whole: alltoall.rs + ep.rs + the shard-export
+tooling + the three standing rules (DEEPSEEK BANNED / rewrite-never / KANI
+DIFF-SCOPED) + this status file's 2026-12-10f entries. The sync pulled main's
+compaction round + q4ppl drift work — TREE-DIFF-DISJOINT from the EP surface
+(alltoall/ep.rs/shard-export vs cutile_kv_cache/gpu_page_pool/engine_task/tla);
+both sides' docs entries kept. MERGED-TIP BATTERY (fishtank, coexisting with
+the q4ppl ignition-phase6 session — gates are bit-exact/deterministic,
+load-insensitive): workspace tests --exclude bench-gpu, tp-ring
+default/nixl/uverbs + combined build, engine+server nixl, pd-quality BOTH
+anchors BIT-EXACT at the standing values (gemma 14548.260667/40cc6a215d8c1ec1;
+qwen3 CHUNKS=16 13156.103714/40c9b20d467fc76c), TP-SERVER-EQUIVALENCE PASS.
+KANI per the NEW DIFF-SCOPED POLICY's first merged-tip run: the sync's diff vs
+the branch touched NO a2a surface, so NO solver runs — the diff-scoped a2a
+sub-harness set (arrival_classify / own_roundtrip / expert_block_partition)
+COMPILED 3/3 under the kani-compiler with the memory cap (`--only-codegen`;
+the branch tip's own 3/3 VERIFIED + the zero-row contract finding carries).
+MERGE-AGENT NOTE (process finding, load-bearing for future merge agents): the
+docs/status conflict in this file spans only its TOP ~658 lines — the remaining
+~14.2k lines sit BELOW the closing marker as common merged content; a
+resolution that keeps only the conflict region's two halves silently deletes
+the file's entire shared tail (caught at the --no-ff diffstat: current.md
+"14523 deletions"; redone with the tail preserved, 14895 lines, 67 STATUS
+2026-12 entries). Recorded follow-ups unchanged (docs/status 2026-12-10f
+(h)): EP×TP composition, NIXL a2a twin, group-GEMV MoE EP compute, the a2a
+reorder-buffer kani set (CI-sharded Vec walls documented).
+
+**STATUS 2026-12-10f (EXPERT-PARALLELISM PHASE — ROUND 29, EP ON
+QWEN4-35B-A3B: THE ALL-TO-ALL COLLECTIVE + THE EXPERT-SHARDED ENGINE,
+EP=3 ACROSS THE THREE GB10s BIT-EXACT vs MONO. A STANDING CONSTRAINT
+FROM THE USER, APPLIES THIS ROUND AND FORWARD: **DEEPSEEK IS BANNED** —
+no DeepSeek models (V2-Lite or otherwise) in any gate, test, bench, or
+example of this phase; Qwen4-35B-A3B is the EP flagship and the qwen4
+MoE config class (softmax-topk, sigmoid-gated shared expert) the target
+semantics. Recorded in AGENTS.md alongside the other standing rules.**
+
+- **(0) THE ROUND'S SHAPE.** EP v1 scopes to the MoE SUBRVIERS of the
+  qwen4exp CPU forward: attention and every non-MoE sublayer run
+  REPLICATED on every rank (bit-identical by forward determinism — the
+  class every TP gate already depends on); the MoE sublayer runs
+  EXPERT-PARALLEL. Composition with TP (attention/head sharding) is the
+  recorded follow-up. Everything landed on `tp-ep` (branched off
+  origin/main @ 3f15c12), pushed per coherent step.
+
+- **(1) WHY EP + THE DESIGN REFINEMENTS (two deviations from the round's
+  initial prescription, both load-bearing and both recorded).**
+  - The core claim HOLDS: expert-id-granularity placement needs NO
+    intra-matrix math and NO head padding, and the combine order IS the
+    spec — INCs: mono's per-expert batched loop adds each selected
+    expert's weighted contribution in ASCENDING EXPERT-ID order (one f32
+    `+=` per (token, expert) onto the running accumulator, shared expert
+    added LAST), so an EP combine that reproduces that sequence is
+    BIT-EXACT vs mono by construction, and here mono itself is the
+    order-faithful reference (no tolerance-class gap at all).
+  - **REFINEMENT (a) — BLOCK placement, not round-robin.** Round-robin
+    (rank r owns e ≡ r mod N) was prescribed; it is REJECTED for the
+    combine: with round-robin a token's selected experts interleave
+    ranks, and folding a per-rank PARTIAL at the owner changes f32
+    association — `(a+b)+(c+d)` vs mono's `((a+b)+c)+d`. Contiguous
+    ascending blocks (`tp_ring::alltoall::expert_block`,
+    chunk-range remainder split — 256 experts at world 3 = 86/85/85)
+    make every rank's local fold a CONTIGUOUS RUN of mono's sequence, so
+    the ordered chain reproduces mono exactly. Balance is unaffected
+    (experts are homogeneous).
+  - **REFINEMENT (b) — the fold runs INSIDE the combine.** The chain is:
+    rank 0 starts the accumulator at zero, sends to rank 1; each rank
+    FOLDS its block's contribution rows (one `+=` per item, ascending
+    expert), forwards to its successor; rank N-1 holds the complete sum
+    which circulates FORWARD N-1 hops so every rank ends with identical
+    bytes. Every hop sends to the ring SUCCESSOR, so the combine works
+    on the plain ring topology at any world size; DISPATCH needs the
+    reverse direction and is therefore limited to the worlds where the
+    ring links form a full mesh (N <= 3 on the two-link wires).
+  - Dispatch is exercised FOR REAL in the engine path: tokens are homed
+    round-robin (`t % world`), the home ships each token's hidden row to
+    every owner of its selected experts, and owners compute their
+    experts' contributions from the RECEIVED bytes (the received row is
+    authoritative — bit-equal to the local replicated copy by
+    determinism, which the 35B gate proves end-to-end). The
+    expert-assignment metadata rides an ADJACENT HEADER in the same
+    framed write — `[magic][meta][len][n_rows][token ids][rows]` —
+    carried token ids (the receiver re-derives expert assignments from
+    its own replicated router; ids are the one thing it cannot know).
+
+- **(2) THE ALL-TO-ALL COLLECTIVE (crates/tp-ring/src/alltoall.rs — the
+  wire family's second protocol member).** `A2aConfig` + pure plan math
+  (`expert_block`/`expert_owner`/`dispatch_targets`/framing), the
+  `A2aWire` trait (post/poll of WHOLE framed groups; a receiver that
+  never polls backpressures the sender — NO-DROP by construction), two
+  driver rounds (`run_dispatch`: one group per peer per round, zero-row
+  groups ride for barrier uniformity; `run_ordered_combine`: the chain +
+  forward-circulate with the mid-collective fold), and the
+  order-faithful `ep_reference`. In-process `MemA2a` full-mesh transport
+  gates the complete driver logic in `cargo test` (bit-exact vs the
+  reference at worlds 2/3/4 across shapes, with dispatch-byte integrity
+  checks + contribution hashes over RECEIVED rows).
+
+- **(3) THE UvWire A2A EXTENSION (crates/tp-ring/src/uvwire.rs).** Ring
+  wires keep working unchanged (ring-only binds send the 40-B legacy
+  record; ring gates unregressed); `UvWire::bind_a2a` adds the a2a
+  machinery: per-(link, direction) stage rings (the predecessor's
+  forward posts land on my cp-side stage via cqp; the successor's
+  reverse posts land on my cs-side stage via a NEW RQ on the succ QP at
+  N>2), per-direction consumed-count ack words (peer-reported, pooled
+  8-B plain writes), header+payload segments (one 24-B header segment
+  carries [payload_segs][magic][frame_bytes]; RC ordering per QP makes
+  the group's segments arrive in order), slot-ring backpressure
+  (sender stalls until the peer reports consumed — NO-DROP), a 56-B
+  record (the 4 a2a rkeys), and a disjoint imm-tag space (A2A_TAG_BASE
+  2^23, 2^23 segments per link-direction lifetime — the v0 limit, the
+  ring's tag lifetime halved correspondingly; both fail loudly). The
+  bootstrap entry grew the 4 a2a buffer addresses (appended fields, not
+  a version bump; 0 = ring-only, a2a binds reject ring-only peers
+  loudly).
+
+- **(4) THE FABRIC DESYNC — root-caused + fixed (the round's hardest
+  bug).** The first 35B fabric run died mid-decode ("dispatch: group
+  from rank 0 meta 590 != round 589"). Not a timing race: a PROTOCOL
+  DESIGN FLAW. Phases legitimately OVERLAP across ranks — a fast rank's
+  combine posts can arrive while a slow rank is still DRAINING its
+  dispatch round (no barrier exists between phases) — and the drain
+  treated any future-metas as a hard error (and `recv_from`'s local
+  stash DROPPED them). Fix: the persistent arrival reorder buffer
+  `A2aCtx::pending` (the ring's round-26 discipline, applied to the a2a):
+  both consumers match by (src, meta) against the buffer FIRST, buffer
+  future groups, and error only on genuinely STALE metas. The buffer is
+  bounded by the peer in-flight window (stage backpressure). Local and
+  fabric selftests (600 iterations at the m=1 decode cadence, varied
+  routing) and the full model gate then PASS reproducibly. Also fixed on
+  the hunt: 9b99's known_hosts had stale GB10 keys from the fleet's
+  rolling reboots (the remote rank builds of the first gate runs
+  silently never happened — the recorded-PID/keys discipline note).
+
+- **(5) THE ENGINE (engine/src/ep.rs + qwen4.rs + gguf_loader.rs).**
+  - `EpExchange` (object-safe dispatch/combine surface) + `EpRun<W:
+    A2aWire>` (the run bridge: per-call capacity checks, wire-volume and
+    rank-item counters — the honest measurement telemetry).
+  - `moe_ffn_ep`: verbatim mono routing math (replicated router GEMM ->
+    same sel table on every rank), home dispatch, per-rank block compute
+    with the SAME qmm calls as mono, combine with mid-collective fold,
+    then the sigmoid-gated shared EXPERT replicated on every rank adding
+    LAST (mono order). `forward_qwen4_ep` threads it through
+    `forward_qwen4_exec` (a `+ '_`-bounded `Option<&mut dyn EpExchange>`
+    — the invariance trap needed the explicit object lifetime).
+  - **LOADER FIX (pre-existing gap, now gated):** unsloth-style split
+    GGUFs carry the metadata ONLY in shard 1 — `from_path_quantized`
+    failed on the metadata-less continuation shard
+    ("missing embedding_length"). Continuation shards now parse
+    config-free (need_config flag; shard 1's loader wins the merge);
+    regression test `test_split_gguf_shard2_without_metadata_merges`.
+  - **RECORDED GAP (not fixed this round):** the RAM-merged split path
+    still cannot BACK typed views (`mmap_ranges` into dropped shard
+    buffers — qwen4's PLE table vanishes), so mono on a SPLIT input
+    fails; the mono reference arm therefore uses the MERGED single file
+    (mmap, the battle-tested path), proven BIT-IDENTICAL to the split by
+    the new `q4_shard_export --compare` (35,173,580,288 B across all 912
+    physical tensors, byte-equal). Keeping the shard Vec<u8>s alive in
+    the merged loader is the follow-up.
+
+- **(6) THE EXPERT-SHARDED LOADER + SHARD EXPORT
+  (engine/examples/q4_shard_export.rs — the orchestrator's placement
+  design, landed).** Production EP never ships a full MoE model to every
+  node: the tool writes each rank's EXPERT SHARD as its own loadable
+  GGUF at RAW-FILE level (metadata section copied verbatim, kept tensor
+  infos re-offset, raw quantized bytes extent-for-extent). The physical
+  qwen4exp GGUF FUSES experts (llama.cpp `blk.N.ffn_{gate,up,down}_exps.
+  weight`, 3-D [2048,512,256], expert-major byte parts — the merged
+  912-tensor file AND the 2-shard UD form BOTH; the "17.6k per-expert
+  tensors" of earlier probes were the WEIGHTS-MAP expansion, not the
+  file): the exporter expands each fused tensor into its block's
+  PER-EXPERT pre-split form (`blk.N.ffn_gate_exps.{e}.weight` with
+  GLOBAL ids — the loader's pre-split branch resolves them with NO
+  engine remap). `--verify` gates the export ON THE LOADER PATH:
+  shard-vs-full every owned+replicated tensor BIT-EXACT (6190/6123/6123
+  typed + 360 f32), every foreign expert ABSENT. Shards: 19.96/19.89/
+  19.89 GiB (11,367/11,244/11,244 tensors) — experts are ~35% of the
+  model's bytes; the replicated non-MoE stack bounds v1's memory win
+  (see (9)), and node r ships ONLY its shard.
+
+- **(7) THE GATES (all bit-exact).**
+  - UNIT: the ep exchange on MemA2a vs `ep_reference`, worlds 2/3/4
+    (dispatched bytes == home rows; combine == the spec).
+  - SMALL-CONFIG (crafted tiny qwen4 — softmax-topk routing, NO
+    DeepSeek anything): `test_qwen4_ep_bit_exact_tiny` — EP=2 and EP=3
+    (uneven blocks 2/1/1) bit-exact vs the monolithic forward at every
+    prefill + decode step, all ranks identical.
+  - COLLECTIVE OVER REAL QPs: in-process N=2 (9b99) + multi-process
+    loopback N=3 (600 exchange iterations at the m=1 decode cadence,
+    varied routing) + the FABRIC selftest across all three GB10s ×600
+    iterations — EP-SELFTEST-FABRIC3 PASS.
+  - **THE BIG ONE — EP=3 ON QWEN4-35B-A3B (UD-Q4_K_M) ACROSS 9b99 +
+    a772 + d33b OVER THE VERBS FABRIC (scripts/tp-ep/run-fabric3.sh):
+    EP-FABRIC3 PASS.** Bit-exact: prefill fp e21633c7d65602f0 on mono ==
+    all three ranks; greedy chain parity (16,15,15,15,15,15,15,15 ==
+    mono). 16-token prefill + 8 decode steps, one rank per GB10, rank
+    shards only on their nodes.
+  - UNREGRESSION: TP-RING-LOCAL n=2/3/4 PASS (NIXL wire, 9b99) — the
+    ring is untouched; tp-ring default/nixl/uverbs/combined-feature
+    tests + engine-nixl + server-nixl + workspace tests at the tip
+    (fishtank); **EP29-BATTERY PASS at the tip** — workspace build +
+    tests, tp-ring default/nixl/uverbs/combined, engine-nixl,
+    server-nixl, pd-quality BOTH anchors BIT-EXACT (gemma nll
+    14548.260667 bits 40cc6a215d8c1ec1; qwen3 nll 13156.103714 bits
+    40c9b20d467fc76c), TP-SERVER-EQUIVALENCE PASS (the EP round does not
+    regress the TP serving gate).
+    **STANDING POLICY (user, refined at round close — it supersedes the
+    "dropped" interim form): KANI IS DIFF-SCOPED.** Every round runs the
+    harnesses covering the code THE ROUND MODIFIED — targeted, relevant
+    coverage, in the round-blocking battery; unrelated harnesses live in
+    the CI shard (memory cap, generous timeouts, never blocking a round
+    they're irrelevant to). GRANULARITY IS A DESIGN OBLIGATION: fat
+    harnesses are split into per-property sub-harnesses so a
+    modification maps to a small cheap set (round-9 sizing). Applied
+    here: `classify_arrival` extracted into the drain/recv paths (the
+    round-modified reorder buffer covered by `kani_arrival_classify` —
+    All-u64 pure integer) and the 4 plan-math harnesses tightened to
+    sub-harness forms (concrete sweeps / pinned worlds = the 35B expert
+    shape). The wall evidence that forced the granularity: the
+    symbolic-dim forms each ran 30+ min SAT / 9 GB on the loaded box
+    (even the allocation-free own-roundtrip, so inconclusive between
+    encoding blow-up and box-load), and the dispatch harness's
+    Vec-`contains` unrolled CBMC's SliceContains fold past iteration
+    7000 — INTRINSIC walls, no bounds BUG found in the code under proof
+    (the same properties hold in the exhaustive unit gates at every
+    working shape). The battery ran the set per-round with REAL
+    results: 3/3 VERIFIED IN ROUND (kani_arrival_classify — the
+    round-modified reorder-buffer classification — 0.06s;
+    kani_own_roundtrip at the pinned 35B world shape — 0.08s;
+    kani_expert_block_partition's concrete sweep — 9-10s), and TWO
+    harnesses CI-SHARDED with documented walls (both underlying fns
+    BUILD Vecs — the dynamic-Vec class: CBMC path aborts at
+    same_allocation + multi-thousand unwind iterations even with
+    ALL-CONCRETE inputs). ONE REAL FINDING stands from the process: the
+    frame harness's first verified run exposed the ZERO-ROW ROW_ELEMS
+    CONTRACT (a zero-row group's row width is information-theoretically
+    absent from an empty payload — now documented on frame_parse +
+    asserted; no OOB possible since no consumer reads rows on empty
+    ids). The round gates remain the bit-exact references, exhaustive
+    units, Verus, and the real-transport gates.
+
+- **(8) CAPACITY SEMANTICS V1 (the honest record).** NO-DROP: group
+  sizes are bounded by the batch (max_rows at wire bind), the transport
+  stage is a backpressured slot ring (senders stall on un-consumed
+  slots; nothing is rejected or lost), and one round's receive footprint
+  is one group per peer. Drop/capacity semantics (the vLLM/Megatron
+  `--max-num-tokens` wart and its quality implications) are the recorded
+  follow-up. Per-expert token receive buffering is unbounded ONLY in
+  the sense that the worst case is one full batch crossing to one peer —
+  sized into the stage at bind, verified by the capacity assert.
+
+- **(9) THE MEASUREMENTS (Qwen4-35B-A3B, TOK=16 + 8 decode steps,
+  unless noted).**
+  - PREFILL: mono 11.5s vs EP=3 ~6.3-6.5s per rank (~1.8x) — the
+    expert-third compute dominates and the wire (see below) is small.
+    (TOK=64 measurement pass recorded in the round's logs.)
+  - DECODE (m=1): EP ~0.86-1.4s/step vs mono ~1.1-1.3s/step — parity
+    class: the step is latency-bound (41 layers x dispatch+combine
+    round-trips + the replicated non-MoE forward), not throughput-bound
+    at v1's decode batch 1.
+  - WIRE VOLUME (dispatch+combine, 16-token prefill + 8 decodes):
+    ~8.4 MB posted per rank at prefill rank-1/2 (rank 0: ~24.6 MB total
+    — it hosts the chain's start + broadcast-forward + 6 of 16 homed
+    rows); receive ~3.2-6.0 MB. Top-k wire volume is intrinsically small
+    (8 of 256 experts; ~3% of the layers' contribution traffic a TP
+    allreduce would move at these shapes).
+  - LOAD SKEW: rank_items 2555 / 2541 / 2584 total (token, expert)
+    folds — ±0.8% at the gate shape; per-expert loads balanced because
+    routing is data-dependent uniform at this batch. NO-DROP meant zero
+    rejections; skew was absorbed by the protocol.
+  - MEMORY SPLIT (VmHWM): mono 25.87 GiB vs EP ranks 12.03/11.94/12.02
+    GiB — 0.46x. The split is exactly the EXPERT bytes (~1/3 of the
+    model's weights ~ 8 GiB) off each rank; the rest is the REPLICATED
+    non-MoE stack (attention/GDN/HC/PLE/router/shared
+    expert/embeddings) — the honest bound of SUBRIVER-ONLY EP, and the
+    concrete motivation for the TP composition follow-up.
+
+- **(10) PROCESS NOTES (the honest-record convention): TWO corrections
+  caught by the user during the round, both fixed immediately:**
+  (a) an ad-hoc Python GGUF parser on fishtank ballooned to 66 GB
+  RSS (killed by PID; the standing memory rules apply to ad-hoc scripts
+  exactly as to Kani) — and model analysis moved to the repo's own
+  tooling (`tempura inspect`, the `q4_meta`/`q4_shard_export` probes
+  built on the REAL mmap parser whose semantics the EP loader must
+  match). The probes found the fused-expert layout that two sessions of
+  string-gazing had mis-read.
+  (b) An edit-duplication artifact in the kani module (a bad python
+  edit duplicated the harness blocks) was answered with a WHOLE-MODULE
+  REWRITE — the WRONG move: it destroyed the review surface and burned
+  hours. The user's standing rule (joined with push-per-step, recorded
+  in AGENTS.md): NEVER respond to an editing mistake with a rewrite —
+  the repo's history IS the state machine; revert the bad commit/hunk
+  (git checkout of the last-good file state) and re-apply the MINIMAL
+  change surgically. Done: the kani module is byte-identical to its
+  first-committed form (b87a60c), with only the phase-overlap reorder-
+  buffer delta remaining, and the harness failures are being diagnosed
+  on their merits against that smallest-correct-diff surface.
+
+- **(11) FOLLOW-UPS (recorded scope).** (a) EP+TP COMPOSITION —
+  attention/head sharding alongside the expert shards (the shared
+  weights then shard too; the memory win compounds toward the ~1/world
+  line); (b) batch scheduler + prefix caching + SSE on the EP path (v1
+  is gate-shaped single-session-per-step); (c) N-GENERIC dispatch (full
+  mesh only at N<=3 today — store-and-forward dispatch or per-peer
+  links for larger worlds; the combine is already N-generic);
+  (d) drop/capacity semantics; (e) the RAM-merged split loader
+  typed-path fix (keep shard buffers alive so `from_path_quantized` can
+  back typed views — the PLE table class); (f) the group-GEMV MoE
+  compute over the RANK-LOCAL expert blobs on the GB10s' sm_121 (the
+  AAA-path kernels exist; the EP compute runs the CPU reference's qmm
+  in v1); (g) the tp-ring a2a NIXL-wire twin (the trait makes it
+  mechanical; NIXL/UCX stays the ring default); (h) Kani harnesses for
+  the phase-overlap reorder-buffer invariants.**
+
+
 **STATUS 2026-12-10f (branch `q4ppl`: THE qwen4 GPU ppl DRIFT ROOT-CAUSED —
 the open question of the GPU/llama ratio's round-to-round climb
 (1.0145x → 1.0207x → 1.0236x → 1.0256x, each recorded round attributing
@@ -492,6 +806,8 @@ and a 31 KB log vs the base's 22.9M lines, suites 376/0 + 354/0 +
   respawned via nohup. ALSO fixed this round: the compaction GB/s
   telemetry divisor (µs→s is 1e-6, not 1e-3 — first cut printed
   1000x-inflated bandwidths).
+
+
 
 **STATUS 2026-12-10e (MERGE — THE UVWIRE / CRITERION (c) LANDED ON MAIN at
 f34c079, --no-ff after THREE sync cycles + the orchestrator-sequenced wait

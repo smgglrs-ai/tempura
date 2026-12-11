@@ -241,6 +241,10 @@ impl NixlWire {
             data_addr: data.addr(),
             stage_addr: stage.addr(),
             ack_addr: ack_word.addr(),
+            a2a_stage_fwd_addr: 0,
+            a2a_stage_rev_addr: 0,
+            ack_a2a_fwd_addr: 0,
+            ack_a2a_rev_addr: 0,
         };
         let entries =
             bootstrap::client(coord, &mine).map_err(|e| RingError(format!("bootstrap: {e}")))?;

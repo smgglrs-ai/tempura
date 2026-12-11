@@ -30477,6 +30477,7 @@ impl CutileGpuModel {
                     &fcur_host[..h],
                     m,
                     &mut block_host,
+                    None,
                 );
                 unsafe {
                     cuda_core::memcpy_htod_async::<f32>(

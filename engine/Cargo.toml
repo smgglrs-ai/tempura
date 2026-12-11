@@ -11,6 +11,7 @@ cuda = ["tempura-kernels/cuda"]
 cutile = ["tempura-kernels/cutile", "dep:cutile", "dep:cuda-core"]
 oxide-gemv = ["tempura-kernels/oxide-gemv", "cutile"]
 nixl = ["dep:nixl-sys", "tp-ring/nixl"]
+uverbs = ["tp-ring/uverbs"]
 nixl-vram = ["nixl", "dep:cuda-core"]
 edge-metrics = []
 openmp = ["tempura-kernels/openmp"]
@@ -51,6 +52,10 @@ required-features = ["nixl"]
 [[example]]
 name = "tp_gate"
 required-features = ["nixl"]
+
+[[example]]
+name = "ep_gate"
+required-features = ["uverbs"]
 
 [[bench]]
 name = "inference_bench"

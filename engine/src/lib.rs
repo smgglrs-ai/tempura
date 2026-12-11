@@ -33,6 +33,7 @@ pub mod spm_tokenizer;
 pub mod speculative;
 pub mod tokenizer;
 pub mod tool_call;
+pub mod ep;
 pub mod tp;
 pub mod trace;
 pub mod trace_diff;
