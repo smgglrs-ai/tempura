@@ -15017,7 +15017,7 @@ mod tests {
                 } else if name.ends_with(".self_attn.q_proj.weight") {
                     let lo = dims.rank as usize * q_slice;
                     let mut v = vec![0.0f32; q_slice * h];
-                    let real = q_slice.min(2 * q_dim.saturating_sub(lo));
+                    let real = q_slice.min((2 * q_dim).saturating_sub(lo));
                     v[..real * h].copy_from_slice(&w[lo * h..lo * h + real * h]);
                     eprintln!(
                         "[r30] rank {} q_proj slice lo={lo} real={real} slicesum={:.4} fullsum={:.4}",
