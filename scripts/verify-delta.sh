@@ -260,7 +260,7 @@ ssh -o ConnectTimeout=10 fishtank.home.local 'cd ~/Code/github.com/smgglrs-ai/ka
        bash -c "ulimit -v 33400000; timeout 240 cargo kani --package tempura-kernels \
          -Z unstable-options --ignore-global-asm --harness \$h" > /tmp/opencode/probe-\$h.log 2>&1 \\
          || true
-       vccs=\$(grep -oE "[0-9]+ verification conditions" /tmp/opencode/probe-\$h.log | tail -1)
+       vccs=\$(grep -oE "[0-9]+ VCC(s)" /tmp/opencode/probe-\$h.log | tail -1)
        echo "   \$h: \$vccs  (wall-class if > ~50000 or absent — CUT before solving)"
      done'
 
