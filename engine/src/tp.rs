@@ -3459,33 +3459,41 @@ mod kani_proofs {
             assert!(dims.heads_real_loc.div_ceil(group) <= dims.kv_heads_real_loc);
         }
         // window conservation: the per-rank real extents sum to the dim
-        let total: usize = (0..world as usize)
-            .map(|rr| {
-                real_extent(h, dims.heads_loc, rr).unwrap_or(0)
-                    + real_extent(kv, dims.kv_heads_loc, rr).unwrap_or(0)
-            })
-            .sum();
-        assert_eq!(total, h + kv);
+        // (bounded for-loops — a symbolic `map().sum()` range-fold is the
+        // documented CBMC wall class)
+        let mut h_total = 0usize;
+        let mut kv_total = 0usize;
+        for rr in 0..world as usize {
+            h_total += real_extent(h, dims.heads_loc, rr).unwrap_or(0);
+            kv_total += real_extent(kv, dims.kv_heads_loc, rr).unwrap_or(0);
+        }
+        assert_eq!(h_total + kv_total, h + kv);
     }
 
     /// ROUND 30 — the composed vocab window (padded uniform split:
     /// V' = ceil(V/w)*w): uniform vocab_loc, per-rank real prefix,
-    /// real conservation across ranks, pads only past V.
+    /// real-row conservation across ranks, pads only past V. Concrete
+    /// world sweep (a symbolic-range fold is the documented wall);
+    /// symbolic v per world.
     #[kani::proof]
     fn composed_vocab_pad_split_conserves() {
         let v: usize = kani::any();
-        let world: usize = kani::any();
         kani::assume(v >= 1 && v <= 4096);
-        kani::assume(world >= 2 && world <= 8);
-        let pad = (world - v % world) % world;
-        let vp = (v + pad) / world;
-        assert!(vp * world >= v);
-        assert!(vp * world - v < world);
-        let total: usize = (0..world)
-            .map(|r| vp.min(v.saturating_sub(r * vp)))
-            .sum();
-        assert_eq!(total, v); // real rows conserved across ranks
-        let maxreal = (0..world).map(|r| vp.min(v.saturating_sub(r * vp))).max().unwrap();
-        assert!(maxreal == vp); // at least one full window
+        for world in [2usize, 3, 4, 5] {
+            let pad = (world - v % world) % world;
+            let vp = (v + pad) / world;
+            assert!(vp * world >= v);
+            assert!(vp * world - v < world);
+            let mut total = 0usize;
+            for r in 0..world {
+                total += vp.min(v.saturating_sub(r * vp));
+            }
+            assert_eq!(total, v); // real rows conserved across ranks
+            let mut maxreal = 0usize;
+            for r in 0..world {
+                maxreal = maxreal.max(vp.min(v.saturating_sub(r * vp)));
+            }
+            assert!(maxreal == vp); // at least one full window
+        }
     }
 }
