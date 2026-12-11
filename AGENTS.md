@@ -33,7 +33,17 @@ gx10-d33b.local (192.168.1.93); aarch64 Grace-Blackwell (sm_121), 20 cores,
 122 GB UNIFIED memory (device memory IS host memory — no cuda_copy needed in
 UCX for device-adjacent transfers), driver 620.70.10, CUDA 13.5 (nvcc at
 /usr/local/cuda-13.5/bin, OFF PATH), RHEL 10.3, rustc 1.100.1 + the pinned
-nightly-2026-04-03 aarch64. d33b WAS off-limits through rounds 21-26
+nightly-2026-04-03 aarch64. **BIG.LITTLE TOPOLOGY (verified on all three,
+2026-12-11): Cortex-X925 PERFORMANCE cores = CPUs 5-9 and 15-19 (3.9 GHz);
+Cortex-A725 efficiency = CPUs 0-4 and 10-14 (2.808 GHz)** — the O/S
+scheduler splits threads freely over BOTH, so any unpinned parallel run
+lands half its threads on the efficiency cores. tempura's pools do NO
+affinity pinning (TEMPURA_POOL_THREADS is a worker COUNT, not a core set)
+— pin the perf set via `taskset -c 5-9,15-19` for GB10 benchmarks/gates
+(the r30+ scripts do; affinity is scheduling, not arithmetic); pool-side
+perf-core selection is the recorded follow-up. All GB10 CPU-side perf
+numbers recorded before 2026-12-11 (rounds 27-29 prefill etc) were
+default-affinity — re-measure pinned before comparing. d33b WAS off-limits through rounds 21-26
 (a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
 no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes
 are arch-portable; check for foreign processes before loading it, and

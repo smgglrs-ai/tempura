@@ -17,6 +17,12 @@
 #      64-token arm.
 # STANDING BAN: no DeepSeek anywhere in this gate.
 set -euo pipefail
+# big.LITTLE (verified on all three GB10s, 2026-12-11): X925 perf cores
+# = CPUs 5-9,15-19 (3.9 GHz); A725 = 0-4,10-14 (2.808 GHz). The engine
+# processes pin to the perf set (affinity changes scheduling, not
+# arithmetic — fingerprints unchanged; the pinned-vs-unpinned floor-lift
+# is in docs/status round 30).
+PIN=${PIN:-taskset -c 5-9,15-19}
 N=${N:-3}
 TOK=${TOK:-16}
 if [ -n "${TOK64:-}" ]; then TOK=64; fi
@@ -52,7 +58,7 @@ fi
 
 echo "== mono arm (9b99, the reference)"
 if [ -z "${MONO_FP:-}" ]; then
-    "$BIN" mono --model "$SPLIT" --tokens "$TOK" --decode "$DEC" > "$WORK/mono.log" 2>&1
+    $PIN "$BIN" mono --model "$SPLIT" --tokens "$TOK" --decode "$DEC" > "$WORK/mono.log" 2>&1
     grep -E "EP-GATE (MONO|VmHWM|DECODE-MONO)" "$WORK/mono.log" || true
     MONO_FP=$(grep -oE "fp=[0-9a-f]+" "$WORK/mono.log" | head -1 | cut -d= -f2)
     MONO_CHAIN=$(grep -oE "tok=[0-9]+" "$WORK/mono.log" | tr '\n' ' ')
@@ -78,11 +84,11 @@ run_rank() { # rank host coord model log
     if [ -n "${TEMPURA_A2A_DBG:-}" ]; then dbg=" TEMPURA_A2A_DBG=1"; fi
     if [ "$host" = localhost ]; then
         env TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 \
-            $dbg "$BIN" rank --tp --rank "$r" --world "$N" --coord "$coord" --model "$model" \
+            $dbg $PIN "$BIN" rank --tp --rank "$r" --world "$N" --coord "$coord" --model "$model" \
             --tokens "$TOK" --decode "$DEC" --seg-bytes "$SEG" --slots "$SLOTS" > "$log" 2>&1 &
         pids+=($!)
     else
-        ssh "$host" "cd \"$W\" && export TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1$dbg && \"$BIN\" rank --tp --rank $r --world $N --coord $coord --model \"$model\" --tokens $TOK --decode $DEC --seg-bytes $SEG --slots $SLOTS" > "$log" 2>&1 &
+        ssh "$host" "cd \"$W\" && export TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1$dbg && $PIN \"$BIN\" rank --tp --rank $r --world $N --coord $coord --model \"$model\" --tokens $TOK --decode $DEC --seg-bytes $SEG --slots $SLOTS" > "$log" 2>&1 &
         pids+=($!)
     fi
 }

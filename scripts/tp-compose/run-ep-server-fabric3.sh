@@ -20,6 +20,10 @@
 # CONCURRENCY, PORT_BASE, SKIP_BUILD=1, KEEP=1.
 # STANDING BAN: no DeepSeek anywhere in this gate.
 set -uo pipefail
+# big.LITTLE (verified on all three GB10s): X925 perf = 5-9,15-19
+# (3.9 GHz); A725 = 0-4,10-14 (2.808 GHz). Engine processes pinned;
+# affinity is scheduling, not arithmetic.
+PIN=${PIN:-taskset -c 5-9,15-19}
 W=${W:-$HOME/Code/github.com/smgglrs-ai/tempura-tp-ep}
 cd "$W"
 MODEL=${MODEL:-$HOME/models/qwen4/model.gguf}
@@ -72,7 +76,7 @@ completion() {
 extract_text() { sed -n 's/.*"text":"\([^"]*\)".*/\1/p'; }
 
 echo "== monolithic reference on 9b99 (f32 KV pinned)"
-TEMPURA_CPU_KV_F32=1 "$BIN" serve --model "$MODEL" --port "$MONO_PORT" \
+TEMPURA_CPU_KV_F32=1 $PIN "$BIN" serve --model "$MODEL" --port "$MONO_PORT" \
     --max-seq-len "$MAX_SEQ_LEN" --device cpu > "$OUT_DIR/mono.log" 2>&1 &
 PIDS+=($!)
 wait_ready "$MONO_PORT" || { tail -5 "$OUT_DIR/mono.log"; exit 1; }
@@ -83,7 +87,7 @@ echo "mono: $MONO_TEXT"
 
 echo "== composed rank 0 (HTTP) + workers on $R1/$R2"
 TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 \
-    "$BIN" serve --model "$HOME/models/qwen4/eptp/shard0.gguf" --port "$TP_PORT" \
+    $PIN "$BIN" serve --model "$HOME/models/qwen4/eptp/shard0.gguf" --port "$TP_PORT" \
     --max-seq-len "$MAX_SEQ_LEN" --device cpu \
     --tp-world 3 --tp-rank 0 --tp-coord "$MY_IP:$COORD_PORT" --tp-ctrl "$MY_IP:$CTRL_PORT" \
     > "$OUT_DIR/rank0.log" 2>&1 &
@@ -94,9 +98,9 @@ for _ in $(seq 1 240); do
 done
 grep -q "TP-COORD-LISTENING" "$OUT_DIR/rank0.log" || {
     echo "FAIL: rank 0 never bound the bootstrap sidecar"; cat "$OUT_DIR/rank0.log"; exit 1; }
-ssh $R1 "cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard1.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 1 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank1.log" 2>&1 &
+ssh $R1 "cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 $PIN \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard1.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 1 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank1.log" 2>&1 &
 PIDS+=($!)
-ssh $R2 "cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard2.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 2 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank2.log" 2>&1 &
+ssh $R2 "cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 $PIN \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard2.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 2 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank2.log" 2>&1 &
 PIDS+=($!)
 wait_ready "$TP_PORT" || { tail -20 "$OUT_DIR/rank0.log" "$OUT_DIR/rank1.log" "$OUT_DIR/rank2.log"; exit 1; }
 
