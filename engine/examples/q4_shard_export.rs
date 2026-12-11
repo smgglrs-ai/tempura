@@ -371,6 +371,9 @@ fn main() {
     // own composed validation — tool and forward cannot drift). The
     // PLE hash-row count comes from the physical tensor (shard 1).
     let tp_plan = if a.tp {
+        // the standing round-29 pin: all EP/composed arms run f32 KV
+        // (ep_gate clears the same flag at load).
+        cfg.use_f16_kv = false;
         let (ple_rows, ple_row_elems, q_ne1) = {
             let file = std::fs::File::open(files.first().unwrap()).unwrap();
             let mm = unsafe { memmap2::Mmap::map(&file) }.unwrap();
