@@ -133,6 +133,27 @@ fn rope_neox_partial(
     }
 }
 
+/// Bisect switch for the parallel prefill attention twin
+/// (`par_attention_prefill`, SCAFFOLD SIMD R1): the (batch, head, seq)
+/// items of a plain multi-token attention are independent, so the twin
+/// partitions them over the inference pool and reproduces
+/// `naive_attention` bit-for-bit per item — the fallback's seq>1 plain
+/// arms route through it when eligible. TEMPURA_NO_PAR_PREFILL=1
+/// restores the scalar reference route at every wired call site.
+fn par_prefill_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TEMPURA_NO_PAR_PREFILL").is_err())
+}
+
+// Reachability instrumentation for the two wired arms: the twin is
+// bit-identical to the reference BY CONSTRUCTION, so the bisect
+// child-process tests assert these counters (not output values) to
+// prove the env reaches the dispatch.
+static PAR_PREFILL_F32_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static PAR_PREFILL_QUANT_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Shared single-token attention layer processing (post-GEMV).
 /// Covers: Q-gate extraction, qk_norm, partial RoPE, KV cache append,
 /// attention, sigmoid gating, and attention sub-norm.
@@ -1395,6 +1416,27 @@ where
                                 w,
                             )
                             .unwrap();
+                    } else if seq_len > 1 && par_prefill_enabled() {
+                        // The bit-identical parallel prefill twin (reached
+                        // only past the softcap/windowed arms, so the rows
+                        // are plain full-attention over the contiguous
+                        // cache — the twin's exact TP-side shape).
+                        tempura_kernels::attention::par_attention_prefill(
+                            &q,
+                            &k_cache,
+                            &v_cache,
+                            &mut attn_out,
+                            1,
+                            seq_len,
+                            kv_len,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            attn_scale,
+                            None,
+                        );
+                        PAR_PREFILL_F32_CALLS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
                         self.pipeline
                             .attention(
@@ -7152,6 +7194,33 @@ where
                             0,       // ic_start
                             kv_len,  // ic_end
                         );
+                    } else if seq_len > 1
+                        && session.paged_cache.is_none()
+                        && cfg.layer_sliding_window(layer).is_none()
+                        && par_prefill_enabled()
+                    {
+                        // The bit-identical parallel prefill twin. Guards
+                        // mirror the plain rows' shape: contiguous cache
+                        // only (the paged classes keep their own arms —
+                        // gather twin deferred), no SWA layer (the
+                        // quantized route has no window arm to mirror —
+                        // the recorded gemma-3 gap stays untouched).
+                        tempura_kernels::attention::par_attention_prefill(
+                            &q,
+                            &k_cache,
+                            &v_cache,
+                            &mut attn_out[..seq_len * q_dim],
+                            1,
+                            seq_len,
+                            kv_len,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            1.0 / (head_dim as f32).sqrt(),
+                            None,
+                        );
+                        PAR_PREFILL_QUANT_CALLS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
                         self.pipeline
                             .attention(
@@ -14309,6 +14378,144 @@ mod tests {
         assert_ne!(
             l1, lf,
             "windowed layers must change the output vs full attention"
+        );
+    }
+
+    // -- TEMPURA_NO_PAR_PREFILL bisect wiring (SCAFFOLD SIMD R1) -------
+    //
+    // The parallel prefill twin is bit-identical to the scalar reference
+    // BY CONSTRUCTION, so a child's output alone cannot say which arm
+    // served it: each child asserts the atomic arm counters directly
+    // (0 == bisected, num_layers == default — one hit per attention
+    // layer) and prints a hex fingerprint of its logits bit patterns;
+    // the parent then requires BOTH children rc=0 AND their fingerprints
+    // byte-identical. The 128-token prompt keeps kv_len >= 64 so the
+    // twin's internal naive fallback never engages (non-vacuous
+    // identity). Both wired routes are exercised: the plain-f32 forward
+    // and forward_quantized over typed f32 weights (the fields the R1
+    // fallback serves at seq>1).
+    //
+    // Same child-process contract as kernels' iq4_bisect pair: the env
+    // caches in a OnceLock inside par_prefill_enabled, so cross-arm
+    // proof requires a second process.
+
+    fn par_prefill_child_logits_fp() -> String {
+        fn fp(logits: &[f32]) -> String {
+            logits
+                .iter()
+                .map(|x| format!("{:08x}", x.to_bits()))
+                .collect::<Vec<_>>()
+                .join("")
+        }
+
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.max_seq_len = 256;
+        let prompt: Vec<u32> = (0..128).collect();
+        let loader = RandomWeightLoader::from_config(&cfg, 7);
+
+        // f32 route (TransformerModel::forward, plain contiguous cache).
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.load_weights(&loader).unwrap();
+        let before = PAR_PREFILL_F32_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l_f32 = model.forward(&mut s, &prompt);
+        let n_f32 = PAR_PREFILL_F32_CALLS.load(std::sync::atomic::Ordering::Relaxed) - before;
+
+        // quantized route (forward_quantized over typed f32 weights).
+        let qw = crate::weights::QuantizedWeights::new_typed(std::collections::HashMap::new(), loader.tensors.clone());
+        let mut qmodel = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        qmodel.quantized_weights = Some(qw);
+        let before = PAR_PREFILL_QUANT_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut sq = InferenceSession::new(&cfg, TraceLevel::Off, 42);
+        let l_q = qmodel.forward(&mut sq, &prompt);
+        let n_q = PAR_PREFILL_QUANT_CALLS.load(std::sync::atomic::Ordering::Relaxed) - before;
+
+        let bisected = std::env::var("TEMPURA_NO_PAR_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if bisected {
+            assert_eq!(
+                n_f32, 0,
+                "bisected f32 route must keep the scalar reference arm"
+            );
+            assert_eq!(
+                n_q, 0,
+                "bisected quantized route must keep the scalar reference arm"
+            );
+        } else {
+            // >= (not ==): in a full-suite run other tests share the
+            // process-global counters; the exact-count proof is the
+            // PARENT's isolated child (--exact --test-threads=1).
+            assert!(
+                n_f32 >= cfg.num_layers,
+                "armed f32 route must dispatch every attention layer to the twin"
+            );
+            assert!(
+                n_q >= cfg.num_layers,
+                "armed quantized route must dispatch every attention layer to the twin"
+            );
+        }
+        println!("PAR_PREFILL_F32_FP {}", fp(&l_f32));
+        println!("PAR_PREFILL_F32_N {}", n_f32);
+        println!("PAR_PREFILL_QUANT_FP {}", fp(&l_q));
+        println!("PAR_PREFILL_QUANT_N {}", n_q);
+        format!("{}|{}", fp(&l_f32), fp(&l_q))
+    }
+
+    /// Child half of `par_prefill_bisect_wiring`; also a live regression
+    /// test of the DEFAULT (parallel) arms under a plain suite run.
+    #[test]
+    fn par_prefill_bisect_child() {
+        par_prefill_child_logits_fp();
+    }
+
+    #[test]
+    fn par_prefill_bisect_wiring() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "model::tests::par_prefill_bisect_child";
+        let mut fps = Vec::new();
+        for (env_set, tag) in [(true, "par-prefill-bisected"), (false, "par-prefill-default")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            if env_set {
+                cmd.env("TEMPURA_NO_PAR_PREFILL", "1");
+            } else {
+                cmd.env_remove("TEMPURA_NO_PAR_PREFILL");
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "{tag} child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // contains(), not starts_with(): libtest's --nocapture progress
+            // line ("test <name> ... ") has no newline, so the first
+            // fingerprint lands as its suffix.
+            let marker = "PAR_PREFILL_F32_FP ";
+            let trace = stdout
+                .lines()
+                .find(|l| l.contains(marker))
+                .map(|l| l.split_once(marker).unwrap().1.to_string())
+                .unwrap_or_default();
+            let marker2 = "PAR_PREFILL_QUANT_FP ";
+            let trace2 = stdout
+                .lines()
+                .find(|l| l.contains(marker2))
+                .map(|l| l.split_once(marker2).unwrap().1.to_string())
+                .unwrap_or_default();
+            assert!(!trace.is_empty(), "{tag}: child printed no f32 fingerprint");
+            assert!(!trace2.is_empty(), "{tag}: child printed no quant fingerprint");
+            fps.push((trace, trace2));
+        }
+        assert_eq!(
+            fps[0].0, fps[1].0,
+            "f32 route: bisected and default arms must be bit-identical"
+        );
+        assert_eq!(
+            fps[0].1, fps[1].1,
+            "quantized route: bisected and default arms must be bit-identical"
         );
     }
 

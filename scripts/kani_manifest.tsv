@@ -81,3 +81,36 @@ dst_index_in_bounds	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
 flat_index_decomposition_roundtrip	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
 par_run_pointer_offsets_in_bounds	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
 
+# ---- kernels/src/attention.rs (seeded at first touch, SCAFFOLD SIMD R1
+# 2026-12-11: the three offset/isolation harnesses mirror the (batch,
+# head, seq) item arithmetic shared by the scalar reference and the
+# bit-identical parallel twins (naive_attention / par_attention_prefill);
+# the paged harnesses cover paged_row_offset's div/mod chain;
+# gpu_attention_thread_decomposition_in_bounds mirrors the GPU-side flat
+# thread index decomposition -- no host fn holds that arithmetic today,
+# so its row names no source fn and a change pulls it via the same-file
+# fallback only) ----
+attention_q_offset_in_bounds	kernels/src/attention.rs	naive_attention,par_attention_prefill
+attention_kv_offset_in_bounds	kernels/src/attention.rs	naive_attention,par_attention_prefill
+attention_batch_isolation_no_overlap	kernels/src/attention.rs	naive_attention,par_attention_prefill
+paged_row_offset_in_bounds	kernels/src/attention.rs	paged_row_offset
+paged_row_offset_identity_table	kernels/src/attention.rs	paged_row_offset
+paged_row_offset_affine_one_page_per_tile	kernels/src/attention.rs	paged_row_offset
+alibi_slopes_no_panic	kernels/src/attention.rs	alibi_slopes
+gpu_attention_thread_decomposition_in_bounds	kernels/src/attention.rs	
+paged_decode_row_offset_in_bounds	kernels/src/attention.rs	par_attention_decode_paged
+# ---- engine/src/model.rs (seeded at first touch, SCAFFOLD SIMD R1
+# 2026-12-11: the mirror harnesses document the embedding/lm_head row
+# arithmetic of the two forward paths, the logprob/argmax/greedy-predicate
+# regions, and the two dispatch predicates (use_persistent_thread_path,
+# cache_layer_map identity); layer_attn_scale lives in config.rs -- the
+# row keeps the scale property bound to its mirror site) ----
+embedding_lookup_in_bounds	engine/src/model.rs	forward,forward_quantized
+lm_head_last_token_in_bounds	engine/src/model.rs	forward,forward_quantized
+head_dim_scale_never_zero_division	engine/src/model.rs	layer_attn_scale
+extract_logprob_token_in_bounds	engine/src/model.rs	extract_logprob
+argmax_returns_valid_index	engine/src/model.rs	argmax
+argmax_greedy_skips_sampler	engine/src/model.rs	generate
+path_selection_deterministic	engine/src/model.rs	use_persistent_thread_path
+hybrid_models_avoid_persistent_path_without_sqrelu	engine/src/model.rs	use_persistent_thread_path
+cache_layer_map_identity_for_pure_attention	engine/src/model.rs	cache_layer_map

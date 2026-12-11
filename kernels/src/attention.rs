@@ -3003,6 +3003,54 @@ mod tests {
     }
 
     #[test]
+    fn test_par_attention_prefill_bitexact_vs_naive() {
+        // The parallel prefill twin must be BITWISE-identical to the
+        // scalar reference (`naive_attention`) on the exact shapes the
+        // R1 wiring serves: the fallback's seq>1 plain-attention rows
+        // over the contiguous cache. Shapes cover the dense-8B serving
+        // class (32q/8kv/128hd) with a kv carry, a fresh prefill chunk,
+        // the tiny-test engine class, and the windowed variant the TP
+        // side routes. kv_len >= 64 in every arm so the twin's internal
+        // naive fallback never engages (non-vacuous comparison).
+        let shapes: &[(usize, usize, usize, usize, usize, Option<usize>)] = &[
+            (32, 8, 128, 512, 256, None),
+            (32, 8, 128, 130, 0, None),
+            (32, 8, 128, 512, 256, Some(128)),
+            (4, 4, 16, 128, 0, None),
+        ];
+        for &(nh, nkv, hd, seq, carry, window) in shapes {
+            let kv_len = seq + carry;
+            assert!(kv_len >= 64, "twin's internal fallback must not engage");
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut s = 0x2545_F491u32;
+            let mut nxt = || {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 8) & 0xFFFF) as f32 / 65535.0 - 0.5
+            };
+            let q: Vec<f32> = (0..seq * nh * hd).map(|_| nxt()).collect();
+            let k: Vec<f32> = (0..kv_len * nkv * hd).map(|_| nxt()).collect();
+            let v: Vec<f32> = (0..kv_len * nkv * hd).map(|_| nxt()).collect();
+
+            let mut ref_out = vec![0.0f32; seq * nh * hd];
+            naive_attention(
+                &q, &k, &v, &mut ref_out, 1, seq, kv_len, nh, nkv, hd, scale, window, dot_f32,
+            )
+            .ok();
+            let mut par_out = vec![0.0f32; seq * nh * hd];
+            par_attention_prefill(
+                &q, &k, &v, &mut par_out, 1, seq, kv_len, nh, nkv, hd, scale, window,
+            );
+            for (i, (a, b)) in par_out.iter().zip(&ref_out).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "nh={nh} nkv={nkv} hd={hd} seq={seq} carry={carry} win={window:?} elem {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_paged_attention_identity_and_shuffled_match_flash() {
         // The paged reference must be bitwise-identical to the contiguous
         // flash reference when the pool holds the same values -- both with
