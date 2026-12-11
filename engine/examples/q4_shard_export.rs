@@ -74,6 +74,7 @@ struct Args {
     out: String,
     verify: bool,
     dump: bool,
+    dump_filter: Option<String>,
     compare: Option<String>,
 }
 
@@ -93,6 +94,7 @@ fn parse_args() -> Args {
             "--out" => a.out = take(&mut i),
             "--verify" => a.verify = true,
             "--dump" => a.dump = true,
+            "--dump-filter" => a.dump_filter = Some(take(&mut i)),
             "--compare" => a.compare = Some(take(&mut i)),
             other => panic!("unknown arg {other}"),
         }
@@ -276,16 +278,20 @@ fn main() {
         return;
     }
     if a.dump {
+        let want = |name: &str| match &a.dump_filter {
+            Some(f) => name.contains(f.as_str()),
+            None => true,
+        };
         let mut shown = 0;
         'outer: for (si, f) in files.iter().enumerate() {
             let file = std::fs::File::open(f).unwrap();
             let mm = unsafe { memmap2::Mmap::map(&file) }.unwrap();
             let p = parse_shard(mm);
             for t in p.infos.iter() {
-                if t.name.contains("_exps.weight") || shown < 3 {
+                if want(&t.name) && (t.name.contains("_exps.weight") || shown < 600) {
                     println!("{} {} dims={:?} bytes={}", si, t.name, t.dims, t.bytes);
                     shown += 1;
-                    if shown > 60 { break 'outer; }
+                    if shown > 2000 { break 'outer; }
                 }
             }
         }
