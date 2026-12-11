@@ -80,7 +80,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false, dump: false, compare: None };
+    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false, dump: false, dump_filter: None, compare: None };
     let mut i = 0;
     while i < argv.len() {
         let take = |i: &mut usize| -> String {
