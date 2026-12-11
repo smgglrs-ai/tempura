@@ -232,7 +232,7 @@ fn td_dump(name: &str, x: &[f32]) {
     }
     let n2: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
     eprintln!(
-        "[TQ] {name:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+        "[TQ] {name:<40} n={:<8} norm={:.17e} [0]={:.9e} [1]={:.9e}",
         x.len(),
         n2.sqrt(),
         x.first().copied().unwrap_or(0.0),
