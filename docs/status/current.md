@@ -1,3 +1,118 @@
+**STATUS 2026-12-11c (ROUND 30, PHASE 2 — COMPOSED SERVING, branch
+`tp-compose`: THE COMPOSED 35B SERVED ACROSS THE THREE GB10s
+TEXT-IDENTICAL vs THE MONOLITHIC SERVER — EP-SERVER-EQUIVALENCE PASS
+on the five-arm standing discipline (greedy completions + 3-concurrent
++ completions streaming + chat + chat stream-vs-stream, + the sampled
+smoke). Round 30 is CLOSED at the phase-2 tip; the gate's whole hunt
+was a found-by-the-gate RENDER bug, not a forward bug — the composed
+serving chain is BIT-IDENTICAL to mono's. THE X925 PINNED-VS-UNPINNED
+MEASUREMENTS LANDED (the first honest affinity pairs — every prior
+GB10 CPU number was default-affinity).)**
+
+- **(0) THE ENGINE (server/src/tp.rs, b10bfc7 lineage).** `TpEngineKind`
+  (forward/flush/session_config/max_seq_len/describe) makes the round-26
+  serving skeleton (frames, hub, acks, request lifecycle, sampling,
+  flushes) ENGINE-AGNOSTIC; `LlamaTpEngine` is the round-23..26
+  llama-class ring engine unchanged, `ComposedTpEngine` runs
+  `forward_qwen4_ep_tp` over the UvWire a2a — greedy = LOCAL argmax
+  (the vocab-parallel lm_head copy-gather already lands the full logits
+  row on every rank; sampled keeps the logits StepOut). Detection is
+  DATA-driven: the GGUF carries `tempura.tp.embedding_sliced` + qwen4 →
+  `build_tp_cluster` builds the composed engine (production ships ONE
+  composed shard per node — q4_shard_export --tp). The a2a stage sits
+  within the UvWire 256-KiB imm cap (seg 256K + the assert, b82ec97).
+- **(1) THE GATE (run-ep-server-fabric3.sh) — THREE-INFRASTRUCTURE
+  FIXES before any engine verdict was possible:** (a) `tail -20` is
+  refused on RHEL10 — the fail path was silently printing nothing
+  (`tail -n 20`); (b) the GB10 nixl/ucx env must be exported on EVERY
+  remote build AND serve launch (the tempura binary links the vendored
+  nixl-sys `-lnixl` with no rpath — a772 died at exec; nixl-sys
+  build.rs silently falls back to a dlopen STUB without NIXL_PREFIX —
+  the phase-1 gate dodged this because ep_gate builds uverbs-only);
+  the `|| true` remote-build swallow is gone + a binary-exists check;
+  (c) THE QUOTING BUG: `$( [ \"$PROFILE\" = release ] ...)` inside the
+  ssh double-quoted string expands LOCALLY with mangled quotes, the
+  test fails, and the remote builds SILENTLY DROP --release — d33b
+  "built" (cached dev-profile no-ops) without ever producing a release
+  binary. Fixed with a precomputed PROFILE_FLAG.
+- **(2) THE HUNT (the concurrent-arm failure was a RENDER bug).** Gate
+  run-4: arm 1 greedy PASSES, arm 2 (3-concurrent) "diverges". The full
+  ladder: token-level r0 trace (added, TEMPURA_TP_TRACE) → the
+  composed chain emits EOS id 248044 at decode step 19; 17-significant-
+  digit TD norms (the 6-decimal norms were too coarse — td_dump bumped)
+  → the residual ladders + rank-0's own first-2048 logits are BIT-
+  IDENTICAL on EVERY rank vs mono, all 24 forwards; the per-rank lm_head
+  probes (added) → rank 2's LOCAL slice legitimately computes the huge
+  logit; the mono-branch probe (added) → **mono itself emits the same
+  id 248044 = 2.476122856e1 at the same step — THE CHAINS ARE
+  IDENTICAL.** The renders differ: mono's completions decode() DROPS
+  specials; completions_tp rendered with decode_keep_special and showed
+  the marker. THE FIX: decode() render parity in completions_tp
+  (1ea81ba). SECOND finding: qwen4 chats THINKING-ON — at short
+  max_tokens the entire reply lives in reasoning_content on BOTH mono
+  and the TP path (equal but the arm's extraction starves) — the gate's
+  chat arms now pass enable_thinking:false (a shipped passthrough). The
+  stream arms needed no change (the completions stream already decoded
+  with drop-specials — which is why streamed responses "looked" clean
+  through the whole hunt and briefly misled it).
+- **(3) THE SIDE FINDING (x86, routed to the kernels owner with the
+  NEON anchor finding): pulp's f32 gemm at m==1 is n-SLICE-UNSTABLE on
+  x86.** Standalone probe: the same weight rows through n=256 vs n=512
+  differ in BITS for 133/256 elements at m=1, ZERO at m=12 — the m=1
+  microkernel packs differently by n. NEON's m=1 is n-consistent (the
+  35B decode chain is bit-exact on the GB10s — the deployment arch
+  holds); production window shards are quantized (mul_mat_q, n-stable —
+  the round-26 Q8_0 tp-server-equivalence passed on x86). The tiny
+  composed test (engine/src/model.rs) gates BIT-EXACT on aarch64 and a
+  <=5e-6 ulp band at decode steps on x86 (c0872b1).
+- **(4) THE BATTERY.** GB10 (a772, r30-battery.sh at the tip):
+  workspace build+tests, tp-ring default/nixl/uverbs/combined,
+  engine+server nixl, the qwen3 anchor on its internal four-arm
+  aarch64 bits 40c9b1079d96493f (the honest scope — gemma blocked by
+  the pre-main aarch64 panic, SKIP'd per the record), then
+  tp-server-equivalence (which needed LIBCLANG_PATH exported — the
+  phase-1-known bindgen gap; first battery run FAILED there, fixed,
+  rerun). FISHTANK (x86 compile-check host): workspace build+tests
+  PASS (with the ulp-band test scope), **R30-ANCHOR-X86 PASS — gemma
+  nll 14548.260667 bits 40cc6a215d8c1ec1 AND qwen3 nll 13156.103714
+  bits 40c9b20d467fc76c BOTH BIT-EXACT** (r30-anchor-x86.sh — the
+  cross-arch divergence stays visible from both sides). **R30-KANI
+  PASS 2/2** at the tip (composed_stamp_empty_window_legal 2.2s +
+  composed_vocab_pad_split_conserves 2.1s).
+- **(5) THE X925 MEASUREMENTS (r30-x925-measurements.md; 3-run medians,
+  warm cache, fp CONSTANT across affinity — scheduling is not
+  arithmetic).** MONO on 9b99 (the cleanest per-node signal, no
+  fabric): prefill 3.49 -> 2.87 s = **1.22x**, decode 0.185 -> 0.172
+  s/step = **1.07x**. COMPOSED WORLD 2 (9b99+d33b over the 10.13.0.0/31
+  pair — mlx5_1 on 9b99, mlx5_0 on d33b): prefill 3.26 -> 2.20 s =
+  **1.48x**, decode 0.176 -> 0.150 s/step = **1.18x**, and the
+  unpinned spread 0.156-0.291 s/step is the VISIBLE A725 bimodality.
+  THE PARALLEL SHAPE GAINS MORE (both nodes' ranks default-affinity
+  land half their threads on the efficiency cores). The transfer
+  argument: the pinning effect is per-node scheduling and moves with
+  the rank count — the two independent shapes agree.
+- **(6) THE BONUS GATE — THE FIRST WORLD-2 REAL-MODEL COMPOSED RUN.**
+  The measurement needed world-2 shards: q4_shard_export --world 2
+  --tp --verify for both ranks (18.5 GB/rank; windows verified
+  bit-exact on the loader path; 8969 typed + 359 f32 bit-exact) — and
+  the world-2 composed 35B is BIT-EXACT vs mono: fp e21633c7d65602f0
+  == the standing world-3 reference, argmax 220, 12/12 rank-runs
+  (world 2 splits 16/2 heads 8+8/1+1, vocab 248,320 divides exactly,
+  PLE 160,003,584 rows divide by 2). The composition holds across
+  world sizes on the real model.
+- **(7) HONEST NOTES.** (a) The dead agent's h2hdbg logs were a
+  healthy uverbs bootstrap debug — the phase-2 gate had simply never
+  been run; the first three failures were pure launch infrastructure
+  (the mixed-fleet gate-4 run used three DIFFERENT binaries — the
+  workers' stale builds — which made early "clean/dirty" patterns
+  misleading until the fleet was uniform). (b) One broken-build commit
+  slipped through a `;` (the mono-branch probe closure) — fixed with a
+  surgical followup within the round; the branch carries both (revert
+  and re-apply, never rewrite). (c) The serving VmHWM/latency .dot
+  numbers: the composed trio serves from the same ~10 GiB/rank as the
+  phase-1 forward numbers; serving perf measurement (TTFT/tok-s mono
+  vs composed) is the one remaining leg, running post-battery.
+
 **STATUS 2026-12-11b (ROUND 30, PHASE 1 — TP+EP COMPOSITION, branch
 `tp-compose`: THE COMPOSED 35B ACROSS THE THREE GB10s BIT-EXACT vs MONO.
 Qwen4-35B-A3B UD-Q4_K_M with attention TP-windowed AND experts

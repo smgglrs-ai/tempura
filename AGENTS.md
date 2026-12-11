@@ -265,6 +265,51 @@ run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   (forward_q4k_preq k=1024, pre-existing at main) and the qwen3-0.6B
   anchor's absolute nll shifts 13154.0595 vs x86's 13156.1037 (NEON
   divergence; all four arms stay internally bit-exact).
+  ROUND 30 PHASE 2 (2026-12-11, same branch): COMPOSED SERVING CLOSED —
+  `TpEngineKind` (server/src/tp.rs) makes the round-26 serving
+  skeleton engine-agnostic; `ComposedTpEngine` runs
+  `forward_qwen4_ep_tp` over the UvWire a2a with greedy = LOCAL argmax
+  (the lm_head copy-gather already lands the full logits row on every
+  rank), marker-based composed detection (tempura.tp.embedding_sliced
+  + qwen4 → build_tp_cluster dispatch; production ships ONE shard per
+  node). GATE scripts/tp-compose/run-ep-server-fabric3.sh: the 35B
+  served across the three GB10s (rank-0 HTTP on 9b99, workers on
+  a772+d33b) TEXT-IDENTICAL vs the monolithic server on the five-arm
+  standing discipline (greedy completions + 3-concurrent +
+  completions streaming + chat + chat stream-vs-stream) + the sampled
+  smoke. THE GATE'S FINDING: the "concurrent-arm divergence" was a
+  RENDER artifact — the qwen4 greedy chain legitimately emits a
+  specials-region EOS mid-generation (id 248044 on the 35B; the
+  declared eos_token_id is a DIFFERENT id, so both engines continue
+  past it; mono's completions decode() DROPS the marker, the TP arm
+  rendered with keep_special) — the composed chain is bit-identical
+  to mono's (17-digit TD ladders + identical lm_head top3 on every
+  rank); the fix is decode() render parity in completions_tp (chat/
+  stream arms KEEP specials — the think-block filter + mono-chat
+  parity). The qwen4 chat arm needs enable_thinking:false at short
+  max_tokens (thinking-on ⇒ content lives in reasoning_content on
+  BOTH sides — equal but un-extractable). ALSO FOUND: pulp's f32 gemm
+  at m==1 is n-SLICE-UNSTABLE ON X86 (fixed-dimension probe: the same
+  weight rows through n=256 vs n=512 differ in bits for 133/256
+  elements at m=1, ZERO at m=12 — the m=1 microkernel packs by n;
+  NEON m=1 is n-consistent, which is why the 35B decode chain is
+  bit-exact on the GB10s) — routed to the kernels owner with the
+  NEON anchor finding; production window shards are quantized
+  (mul_mat_q, n-stable). The tiny composed test gates bit-exact on
+  aarch64 + a <=5e-6 ulp band at decode steps on x86. THE X925
+  MEASUREMENTS (scripts/tp-compose/r30-x925-measurements.md; every
+  prior GB10 CPU number was default-affinity — half the threads land
+  on the 2.8-GHz A725s): mono 1.22x prefill / 1.07x decode; the
+  composed WORLD-2 pair (9b99+d33b, the first world-2 real-model
+  composed gate — fp e21633c7d65602f0 == the mono reference, 12/12
+  rank-runs, 18.5-GB/rank shards) 1.48x prefill / 1.18x decode — the
+  parallel shape gains MORE (the unpinned spread 0.156-0.291 s/step is
+  the visible A725 class). The core-pinning effect transfers across
+  world sizes on this evidence. R30-KANI PASS 2/2 at the tip; the
+  x86 anchors on fishtank R30-ANCHOR-X86 PASS (gemma 14548.260667 +
+  qwen3 13156.1037 bit-exact); the GB10 battery gates the qwen3
+  anchor on its internal four-arm bits 40c9b1079d96493f (the honest
+  aarch64 scope) with gemma blocked (the pre-main aarch64 panic).
   ROUND 28 (2026-12-10, branch tp-pad): HEAD PADDING closed the round-27
   model-choice wall — Megatron's `heads % world == 0` is GONE. Every
   rank runs GROUP-PRESERVING UNIFORM CEIL WINDOWS: kv_heads_loc =
