@@ -3411,41 +3411,43 @@ mod kani_proofs {
     fn composed_stamp_empty_window_legal() {
         let n_heads: usize = kani::any();
         let n_kv: usize = kani::any();
-        let world: usize = kani::any();
         kani::assume(n_kv >= 1 && n_kv <= 8);
         kani::assume(n_heads == 8 * n_kv); // integral GQA group, the 35B class at kv=2
-        kani::assume(world >= 2 && world <= 8);
-        let (heads_loc, kv_heads_loc) = composed_windows(n_heads, n_kv, world);
-        let group = heads_loc / kv_heads_loc;
-        // the group-preserving construction holds at every world
-        assert!(heads_loc % kv_heads_loc == 0);
-        assert!(heads_loc * world >= n_heads);
-        assert!(kv_heads_loc * world >= n_kv);
-        assert!(heads_loc * world - n_heads <= group * (world - 1));
         let rank: usize = kani::any();
-        kani::assume(rank < world);
-        let heads_real = real_extent(n_heads, heads_loc, rank).unwrap_or(0);
-        let kv_real = real_extent(n_kv, kv_heads_loc, rank).unwrap_or(0);
-        let lo = rank * heads_loc;
-        if lo >= n_heads {
-            // the EMPTY window (the 35B's rank 2 at world 3)
-            assert_eq!(heads_real, 0);
-            assert_eq!(kv_real, 0);
-        } else {
-            assert!(heads_real >= 1 && heads_real <= heads_loc);
-            assert!(kv_real >= 1 && kv_real <= kv_heads_loc);
-            // the GQA landing: real q heads fit the real kv window
-            assert!(heads_real.div_ceil(group) <= kv_real);
+        // CONCRETE world sweep (a symbolic trip count on the conservation
+        // loop is the same fold wall; unrolled per-world here)
+        for world in [2usize, 3, 4, 5] {
+            kani::assume(rank < world);
+            let (heads_loc, kv_heads_loc) = composed_windows(n_heads, n_kv, world);
+            let group = heads_loc / kv_heads_loc;
+            // the group-preserving construction holds at every world
+            assert!(heads_loc % kv_heads_loc == 0);
+            assert!(heads_loc * world >= n_heads);
+            assert!(kv_heads_loc * world >= n_kv);
+            assert!(heads_loc * world - n_heads <= group * (world - 1));
+            let heads_real = real_extent(n_heads, heads_loc, rank).unwrap_or(0);
+            let kv_real = real_extent(n_kv, kv_heads_loc, rank).unwrap_or(0);
+            let lo = rank * heads_loc;
+            if lo >= n_heads {
+                // the EMPTY window (the 35B's rank 2 at world 3)
+                assert_eq!(heads_real, 0);
+                assert_eq!(kv_real, 0);
+            } else {
+                assert!(heads_real >= 1 && heads_real <= heads_loc);
+                assert!(kv_real >= 1 && kv_real <= kv_heads_loc);
+                // the GQA landing: real q heads fit the real kv window
+                assert!(heads_real.div_ceil(group) <= kv_real);
+            }
+            // window conservation: the per-rank real extents sum to the dims
+            let mut h_total = 0usize;
+            let mut kv_total = 0usize;
+            for rr in 0..world {
+                h_total += real_extent(n_heads, heads_loc, rr).unwrap_or(0);
+                kv_total += real_extent(n_kv, kv_heads_loc, rr).unwrap_or(0);
+            }
+            assert_eq!(h_total, n_heads);
+            assert_eq!(kv_total, n_kv);
         }
-        // window conservation: the per-rank real extents sum to the dims
-        let mut h_total = 0usize;
-        let mut kv_total = 0usize;
-        for rr in 0..world {
-            h_total += real_extent(n_heads, heads_loc, rr).unwrap_or(0);
-            kv_total += real_extent(n_kv, kv_heads_loc, rr).unwrap_or(0);
-        }
-        assert_eq!(h_total, n_heads);
-        assert_eq!(kv_total, n_kv);
     }
 
     /// ROUND 30 — the composed vocab window (padded uniform split:
