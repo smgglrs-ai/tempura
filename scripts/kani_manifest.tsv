@@ -1,0 +1,83 @@
+# kani_manifest: every #[kani::proof] harness -> the source fns/regions
+# it covers. THE HARNESS-SHARD CONTRACT (2026-12-10l, owner directive):
+# the unit of Kani verification is the SHARD (one component per harness);
+# every harness is BORN with its manifest rows, and any monolith harness
+# gets retro-split at the first touch. scripts/verify-delta.sh derives a
+# round's verification bill from CHANGED SOURCE REGIONS through this
+# manifest: a changed fn pulls every harness whose `covers` names it; a
+# changed harness body pulls itself. Regions without rows fall back to the
+# conservative pre-manifest rule (all harnesses in the changed file).
+#
+# GROWTH RULE: harnesses predating 2026-12-10l are seeded row-by-row as
+# their files are touched; a touch of a kani-bearing file with an
+# un-manifested harness REFUSES fail-closed (verify-delta enforces it).
+# Format: harness <TAB> harness source file <TAB> comma-separated covered
+# fn names (a region inside a fn is the fn's name -- conservative by
+# construction).
+#
+# ---- kernels/src/ggml/tiled/unpack.rs ----
+iq4xs_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs_block
+iq2xxs_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq2_xxs_block
+iq2xs_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq2_xs_block
+iq2s_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq2_s_block
+iq3xxs_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq3_xxs_block
+iq3s_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_iq3_s_block
+src1_unpack_no_panic	kernels/src/ggml/tiled/unpack.rs	unpack_src1_q8_k
+iq4xs_window_stride_index_safety	kernels/src/ggml/tiled/unpack.rs	unpack_iq4_xs,cast_blocks
+src0_span_check_accepts_valid_windows	kernels/src/ggml/tiled/unpack.rs	check_src0_span
+# ---- kernels/src/ggml/tiled/driver.rs ----
+driver_macrotile_partition_bounds	kernels/src/ggml/tiled/driver.rs	macrotile_of,choose_win_n
+driver_span_blocks_window_bounds	kernels/src/ggml/tiled/driver.rs	window_span_blocks
+driver_dst_write_range_safety	kernels/src/ggml/tiled/driver.rs	mul_mat_q_tiled_forced
+driver_choose_win_n_shapes	kernels/src/ggml/tiled/driver.rs	choose_win_n
+# ---- kernels/src/ggml/tiled/microtile.rs (the 2026-12-10l retro-split of
+# the deleted five-cut monolith: MAC atom / epilogue compose / per-(i,j)
+# cell carve-up / storeback; the AVX2 arm has NO kani coverage by class --
+# stdarch intrinsics are outside CBMC, its correctness rides compare_gemm
+# + the bit-exact C-tiled dst, recorded in the 2026-12-10k entry) ----
+microtile_corr_subblock_no_overflow	kernels/src/ggml/tiled/microtile.rs	corr_iq4xs_subblock
+microtile_epilogue_term_compose_no_overflow	kernels/src/ggml/tiled/microtile.rs	epilogue_term_iq4xs
+microtile_cell_all_payload_no_overflow	kernels/src/ggml/tiled/microtile.rs	microtile_cell_iq4xs,corr_iq4xs_subblock,epilogue_term_iq4xs
+# run_microtile_scalar_iq4xs (the storeback component) has NO kani row by
+# the recorded soft-float-volume boundary (the 12-10l microtile.rs NOTE):
+# its coverage rides the unit tests + driver_band_table + compare_gemm;
+# a change to it falls back to the conservative same-file pull (all
+# microtile harnesses).
+# ---- kernels/src/ggml/vec_dot.rs (seeded at first touch, the IQ decode
+# leg 2026-12-10: the raw-byte dispatcher + the per-format scalar dots;
+# the AVX2 twins live in vec_dot_avx2.rs which holds NO harnesses by the
+# wave-1 route decision -- SIMD bodies are outside CBMC, their coverage
+# rides compare_vec_dot + the counterexamples + the C crossval) ----
+q4_0_nibble_extraction	kernels/src/ggml/vec_dot.rs	vec_dot_q4_0_q8_0
+q4k_scale_unpack_bounds	kernels/src/ggml/vec_dot.rs	vec_dot_q4_k_q8_k
+q6k_dequant_indices	kernels/src/ggml/vec_dot.rs	vec_dot_q6_k_q8_k
+tq2_trit_range	kernels/src/ggml/vec_dot.rs	vec_dot_tq2_0_q8_k
+q4_0_accumulator_no_i32_overflow	kernels/src/ggml/vec_dot.rs	vec_dot_q4_0_q8_0
+q4k_aux8_and_q8_indices	kernels/src/ggml/vec_dot.rs	vec_dot_q4_k_q8_k
+vec_dot_q4_0_q8_0_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_q4_0_q8_0
+vec_dot_q8_0_q8_0_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_q8_0_q8_0
+vec_dot_tq2_0_q8_k_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_tq2_0_q8_k
+vec_dot_tq1_0_q8_k_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_tq1_0_q8_k
+vec_dot_q2_0_q8_0_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_q2_0_q8_0
+q2_0_code_value_range	kernels/src/ggml/vec_dot.rs	vec_dot_q2_0_q8_0
+vec_dot_q1_0_q8_0_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_q1_0_q8_0
+q1_0_sign_value_range	kernels/src/ggml/vec_dot.rs	vec_dot_q1_0_q8_0
+vec_dot_q4_1_q8_1_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_q4_1_q8_1
+q4_1_nibble_value_range	kernels/src/ggml/vec_dot.rs	vec_dot_q4_1_q8_1
+vec_dot_q5_0_q8_0_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_q5_0_q8_0
+q5_x_qh_bit_mapping	kernels/src/ggml/vec_dot.rs	vec_dot_q5_0_q8_0,vec_dot_q5_1_q8_1
+vec_dot_q5_1_q8_1_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_q5_1_q8_1
+vec_dot_mxfp4_q8_0_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_mxfp4_q8_0
+mxfp4_kvalue_index_in_bounds	kernels/src/ggml/vec_dot.rs	vec_dot_mxfp4_q8_0
+vec_dot_nvfp4_q8_0_no_panic	kernels/src/ggml/vec_dot.rs	vec_dot_nvfp4_q8_0
+# ---- kernels/src/ggml/mul_mat.rs (seeded at first touch, the IQ decode
+# leg 2026-12-10: the four step-10 driver-seam harnesses cover the row/
+# index arithmetic shared by mul_mat_q and mul_mat_q_preq; the
+# vec_dot_best AVX2 dispatch arms carry no harnessable index math beyond
+# the cast_blocks calls -- a change to vec_dot_best falls back to the
+# conservative same-file pull) ----
+weight_row_bytes_no_overflow	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
+dst_index_in_bounds	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
+flat_index_decomposition_roundtrip	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
+par_run_pointer_offsets_in_bounds	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
+

@@ -311,7 +311,10 @@ impl<'a> PreIndexedWeight<'a> {
         use tempura_kernels::ggml::GgmlType;
         match self {
             PreIndexedWeight::I2s(w) => Some(w),
-            PreIndexedWeight::Typed(dtype, w) if *dtype == GgmlType::TQ1_0 => Some(w),
+            // bitnet.cpp I2S/TL1 bytes ride the typed map under the
+            // tempura-internal GgmlType::I2S tag (NOT TQ1_0 -- one tag,
+            // one layout, since the engine TQ alignment round)
+            PreIndexedWeight::Typed(dtype, w) if *dtype == GgmlType::I2S => Some(w),
             _ => None,
         }
     }
@@ -334,7 +337,6 @@ impl<'a> PreIndexedWeight<'a> {
 pub struct QuantizedWeights {
     q4k_tensors: HashMap<String, Vec<u8>>,
     q6k_tensors: HashMap<String, Vec<u8>>,
-    tq2_tensors: HashMap<String, Vec<u8>>,
     i2s_tensors: HashMap<String, Vec<u8>>,
     tl2_tensors: HashMap<String, Tl2Tensor>,
     f16_tensors: HashMap<String, Vec<u8>>,
@@ -369,7 +371,6 @@ impl QuantizedWeights {
         Self {
             q4k_tensors,
             q6k_tensors,
-            tq2_tensors: HashMap::new(),
             i2s_tensors: HashMap::new(),
             tl2_tensors: HashMap::new(),
             f16_tensors: HashMap::new(),
@@ -397,14 +398,12 @@ impl QuantizedWeights {
     pub fn new_with_ternary(
         q4k_tensors: HashMap<String, Vec<u8>>,
         q6k_tensors: HashMap<String, Vec<u8>>,
-        tq2_tensors: HashMap<String, Vec<u8>>,
         i2s_tensors: HashMap<String, Vec<u8>>,
         f32_tensors: HashMap<String, Vec<f32>>,
     ) -> Self {
         Self {
             q4k_tensors,
             q6k_tensors,
-            tq2_tensors,
             tl2_tensors: HashMap::new(),
             f16_tensors: HashMap::new(),
             i2s_tensors,
@@ -436,17 +435,17 @@ impl QuantizedWeights {
         use tempura_kernels::ggml::GgmlType;
         let mut q4k_tensors = HashMap::new();
         let mut q6k_tensors = HashMap::new();
-        let mut tq2_tensors = HashMap::new();
         let mut i2s_tensors = HashMap::new();
         for (name, (dtype, data)) in &typed_tensors {
             match dtype {
                 GgmlType::Q6K => {
                     q6k_tensors.insert(name.clone(), data.clone());
                 }
-                GgmlType::TQ2_0 => {
-                    tq2_tensors.insert(name.clone(), data.clone());
-                }
-                GgmlType::TQ1_0 => {
+                // bitnet.cpp I2S/TL1 2-bit bytes (tagged GgmlType::I2S by
+                // the loader since 2026-12-10; previously aliased onto
+                // TQ1_0). Real TQ1_0/TQ2_0 stay in typed_tensors and are
+                // served by the ggml registry (get_typed -> mul_mat_q).
+                GgmlType::I2S => {
                     i2s_tensors.insert(name.clone(), data.clone());
                 }
                 // The catch-all previously swallowed EVERY other dtype
@@ -469,7 +468,6 @@ impl QuantizedWeights {
         Self {
             q4k_tensors,
             q6k_tensors,
-            tq2_tensors,
             i2s_tensors,
             f32_tensors,
             typed_tensors,
@@ -498,7 +496,6 @@ impl QuantizedWeights {
         Self {
             q4k_tensors: HashMap::new(),
             q6k_tensors: HashMap::new(),
-            tq2_tensors: HashMap::new(),
             i2s_tensors: HashMap::new(),
             tl2_tensors: HashMap::new(),
             f16_tensors: HashMap::new(),
@@ -728,9 +725,7 @@ impl QuantizedWeights {
             .and_then(|&(off, len)| self.mmap.as_ref().map(|m| &m[off..off + len]))
     }
 
-    pub fn get_tq2(&self, name: &str) -> Option<&[u8]> {
-        self.tq2_tensors.get(name).map(|v| v.as_slice())
-    }
+
 
     pub fn get_i2s(&self, name: &str) -> Option<&[u8]> {
         self.i2s_tensors
@@ -882,7 +877,6 @@ impl QuantizedWeights {
     pub fn free_gpu_uploaded_with_pred(&mut self, keep: impl Fn(&str) -> bool) {
         self.q4k_tensors.retain(|k, _| keep(k));
         self.q6k_tensors.retain(|k, _| keep(k));
-        self.tq2_tensors.retain(|k, _| keep(k));
         self.i2s_tensors.retain(|k, _| keep(k));
         self.tl2_tensors.retain(|k, _| keep(k));
         self.f16_tensors.retain(|k, _| keep(k));

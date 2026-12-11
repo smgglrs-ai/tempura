@@ -17,12 +17,11 @@ fn main() {
         None => println!("hadamard: NONE"),
     }
     println!(
-        "embed f32={} f16={} q4k={} q2={} tq2={}",
+        "embed f32={} f16={} q4k={} q2={}",
         qw.get_f32("model.embed_tokens.weight").is_some(),
         qw.get_f16("model.embed_tokens.weight").is_some(),
         qw.get_q4k("model.embed_tokens.weight").is_some(),
-        qw.get_q2("model.embed_tokens.weight").is_some(),
-        qw.get_tq2("model.embed_tokens.weight").is_some()
+        qw.get_q2("model.embed_tokens.weight").is_some()
     );
     // check a folded name resolves to a typed tensor
     for n in [

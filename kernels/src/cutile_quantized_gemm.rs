@@ -1,12 +1,12 @@
 use crate::{
     KernelError, MatMulQ, Result, VerificationTier, Q4K_BLOCK_BYTES, Q4K_BLOCK_SIZE, Q4K_GROUPS,
-    Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE, TQ2_BLOCK_BYTES, TQ2_BLOCK_SIZE,
+    Q6K_BLOCK_BYTES, Q6K_BLOCK_SIZE,
 };
 // Re-exported (pub use): engine/src/cutile_gpu_forward.rs imports these
 // via tempura_kernels::cutile_quantized_gemm::*, so the move to
 // gpu_block_layout must preserve that path.
 use crate::ggml::helpers::f16_to_f32;
-use crate::gpu_block_layout::{dequant_q4k_block, dequant_q6k_block, dequant_tq2_block};
+use crate::gpu_block_layout::{dequant_q4k_block, dequant_q6k_block};
 pub use crate::gpu_block_layout::{
     Q2_0_BLOCK_BYTES, Q2_0_PACKED_U32S, Q2_0_QK, Q4K_PACKED_U32S, Q6K_PACKED_U32S, Q6K_QK,
 };
@@ -1058,7 +1058,8 @@ const BK: usize = 8;
 //   [192..208] scales (16 bytes, i8 per 16-element group)
 //   [208..210] d      (f16)
 //
-// TQ2: ternary {-1,0,1}, 256 elements, 66 bytes
+// TQ2/ternary GPU support retired 2026-12-10 with the old-geometry island; the
+// ggml TQ1_0/TQ2_0 route is the CPU registry (mul_mat_q) today.
 //   [0..64]  qs (2-bit packed: stored as (trit+1) in 2 bits)
 //   [64..66] d  (f16)
 //
@@ -1096,20 +1097,6 @@ fn dequant_weights_q6k(b_quantized: &[u8], n: usize, k: usize) -> Vec<f32> {
     b_f32
 }
 
-fn dequant_weights_tq2(b_quantized: &[u8], n: usize, k: usize) -> Vec<f32> {
-    let blocks_per_row = k / TQ2_BLOCK_SIZE;
-    let mut b_f32 = vec![0.0f32; n * k];
-    for j in 0..n {
-        let row = &mut b_f32[j * k..(j + 1) * k];
-        for blk in 0..blocks_per_row {
-            let block_offset = (j * blocks_per_row + blk) * TQ2_BLOCK_BYTES;
-            let block = &b_quantized[block_offset..block_offset + TQ2_BLOCK_BYTES];
-            let out_slice = &mut row[blk * TQ2_BLOCK_SIZE..(blk + 1) * TQ2_BLOCK_SIZE];
-            dequant_tq2_block(block, out_slice);
-        }
-    }
-    b_f32
-}
 
 // I2S dequantization: 2-bit signed integer packed weights with a single global scale.
 // Layout: packed_bytes = n*k/4 bytes of 2-bit values, then 4 bytes f32 scale.
@@ -1219,7 +1206,7 @@ fn cutile_gemm_bt(
 
 /// GPU-accelerated quantized GEMM using cutile-rs.
 ///
-/// Dequantizes weights on CPU (Q4_K, Q6_K, TQ2, I2S), then executes
+/// Dequantizes weights on CPU (Q4_K, Q6_K, I2S), then executes
 /// f32 GEMM on GPU via cutile. All methods are `forward_b_transposed_*`:
 /// weights are stored transposed ([N, K]) and activations are [M, K].
 ///
@@ -1343,46 +1330,6 @@ impl MatMulQ for CutileQuantizedGemm {
         cutile_gemm_bt(&self.stream, a, &b_f32, output, m, n, k)
     }
 
-    fn forward_b_transposed_tq2(
-        &self,
-        a: &[f32],
-        b_quantized: &[u8],
-        output: &mut [f32],
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<()> {
-        if a.len() != m * k {
-            return Err(KernelError::DimensionMismatch {
-                expected: m * k,
-                got: a.len(),
-            });
-        }
-        if output.len() != m * n {
-            return Err(KernelError::DimensionMismatch {
-                expected: m * n,
-                got: output.len(),
-            });
-        }
-        if !k.is_multiple_of(TQ2_BLOCK_SIZE) {
-            return Err(KernelError::InvalidConfig(format!(
-                "k={k} must be divisible by TQ2 block size {TQ2_BLOCK_SIZE}"
-            )));
-        }
-        let blocks_per_row = k / TQ2_BLOCK_SIZE;
-        let expected_b_bytes = n * blocks_per_row * TQ2_BLOCK_BYTES;
-        if b_quantized.len() != expected_b_bytes {
-            return Err(KernelError::DimensionMismatch {
-                expected: expected_b_bytes,
-                got: b_quantized.len(),
-            });
-        }
-
-        // TODO: GPU dequant -- expand TQ2 ternary weights on GPU (all-add/sub/skip paths)
-        let b_f32 = dequant_weights_tq2(b_quantized, n, k);
-        cutile_gemm_bt(&self.stream, a, &b_f32, output, m, n, k)
-    }
-
     fn forward_b_transposed_i2s(
         &self,
         a: &[f32],
@@ -1469,7 +1416,7 @@ impl MatMulQ for CutileQuantizedGemm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantized::{q4k_dot_block, q6k_dot_block, tq2_dot_block};
+    use crate::quantized::{q4k_dot_block, q6k_dot_block};
 
     fn f32_to_f16_bits(val: f32) -> u16 {
         // Simple f32->f16 for test values that fit in normal f16 range
@@ -1546,28 +1493,6 @@ mod tests {
     }
 
     #[test]
-    fn dequant_tq2_block_matches_dot_block_identity() {
-        let mut block = vec![0u8; TQ2_BLOCK_BYTES];
-        let d_bits = f32_to_f16_bits(1.0);
-        block[64] = d_bits as u8;
-        block[65] = (d_bits >> 8) as u8;
-        // qs: 0b10101010 -> each pair = 0b10 = 2 -> trit = 2-1 = 1
-        for i in 0..64 {
-            block[i] = 0xAA;
-        }
-        let a = vec![1.0f32; TQ2_BLOCK_SIZE];
-        let expected_dot = tq2_dot_block(&block, &a);
-
-        let mut dequanted = vec![0.0f32; TQ2_BLOCK_SIZE];
-        dequant_tq2_block(&block, &mut dequanted);
-        let got_dot: f32 = dequanted.iter().sum();
-
-        assert!(
-            (got_dot - expected_dot).abs() < 1e-3,
-            "dequant dot={got_dot} vs tq2_dot_block={expected_dot}"
-        );
-    }
-
     // -- Q6_K upload format helper ---------------------------------------------
 
     /// Build a synthetic Q6_K block: d=scale, all elements = q_val ??? [0, 63].

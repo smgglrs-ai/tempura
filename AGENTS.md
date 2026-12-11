@@ -38,7 +38,12 @@ nightly-2026-04-03 aarch64. d33b WAS off-limits through rounds 21-26
 no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes
 are arch-portable; check for foreign processes before loading it, and
 note the whole fleet went through a rolling-reboot cycle that day).
-Fabric: every
+**aarch64 BUILDS GREEN since the port merge 33875ca (2026-12-08d)** —
+workspace 0 errors, kernels 536/0 on gx10-a772 dotprod hardware; the
+residual aarch64 debt is PERF + PROOF (scalar fallbacks where x86 has
+AVX2, NEON for only 5 of ~12 vec_dot families, nightly-bound f16
+stdarch, f16 KV disabled) — the open item the ggml-displace line owns
+(see docs/status 2026-12-09b/c). Fabric: every
 node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);
 9b99↔a772 rides 10.12.0.0/31 (enp1s0f0np0↔enp1s0f1np1) and 10.12.2.0/31
 (enP2p1s0f0np0↔enP2p1s0f1np1); 9b99↔d33b 10.13.0.0/31 + 10.13.2.0/31;
@@ -359,14 +364,33 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
 - **kernels/** (`tempura-kernels`, ~94k lines) —
   - CPU reference: `attention.rs`, `rmsnorm.rs`, `rope.rs`, `matmul.rs`,
     `sampling.rs`, `layernorm.rs` — clean, provable versions.
-  - `ggml/` (~50k lines): direct Rust translation of llama.cpp's CPU backend,
+  - `ggml/` (~31k lines): direct Rust translation of llama.cpp's CPU backend,
     file-by-file with C source line references (`ops_llama*.rs` ↔ ops.cpp,
-    `repack_llama*.rs` ↔ repack.cpp, `sgemm_llama*.rs` ↔ llamafile tinyBLAS,
-    `cpu_llama*.rs` ↔ ggml threadpool, `flash_attn_llama.rs`, `iq_tables.rs`;
+    `repack_llama*.rs` ↔ repack.cpp, `flash_attn_llama.rs`, `iq_tables.rs`;
     `quants_llama.rs` ↔ arch/x86/quants.c (AVX2), `quants_llama_neon.rs` ↔
     arch/arm/quants.c (aarch64 NEON+dotprod, runtime-detected; replaces the
     generic-scalar aliases one kernel at a time — q4_K/q6_K/q4_0/q8_0 done)).
     All ggml quant formats incl. IQ* importance-matrix quants.
+    The never-wired completeness-wave translations (~26.8k lines:
+    threadpool `cpu_llama*`, tinyBLAS `sgemm_llama*`, `simd_*`,
+    `ops_llama2..9`, dead repack variants, `mul_mat_llama`,
+    `quants_llama_{scalar,avx512}`) were DELETED 2026-12-09 per the
+    ggml-displace audit (zero references at any commit); `iqp_llama.rs`
+    (IQ panel) + `quants_llama_avx.rs` (IQ/MXFP4/NVFP4 SIMD) are kept as
+    future-wave reference.
+     `tiled/` (2026-12-10, waves IQ-0+IQ-1): the IQ tiled/panel wave —
+     the shared const-generic tile structs + per-format scalar unpackers
+     (IQ4_XS + the grid family, IQ-0), and since IQ-1 the DRIVER +
+     MICROTILES: `driver::mul_mat_q_tiled` engages from
+     `ggml::mul_mat::mul_mat_q`/`_preq` behind the fall-through contract
+     (IQ4_XS, m>=8, k%256==0, x86-avx2; bisects TEMPURA_NO_TILED_MM /
+     TEMPURA_NO_TILED_AVX2), macrotile windows in par_run, per-thread
+     thread_local TiledWs; the scalar reference microtile
+     (`microtile.rs`, upstream's exact fold) + the AVX2 sign-trick
+     production arm (`microtile_avx2.rs`, bit-exact vs llama.cpp's own
+     tiled dst on the C probe); the flagship Verus slab-sum equivalence
+     + `kernel-verify`'s compare_gemm carry the verification story
+     (docs/iq-tiled-design.md is the constitution).
   - `tl2.rs` (~3.2k lines): bitnet.cpp TL2 LUT-GEMM translation (ternary
     triplets, AVX2 shuffle lookup, i16 accumulation); I2S packing in
     `quantized.rs` (~10.3k lines, 95 public fns).
@@ -1022,7 +1046,19 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       nibble layout (were sequential 2j/2j+1 -- silent per-block
       weight permutation on every legacy-quant tensor; found via
       gemma-3-1b's Q5_0 mix, pinned bit-exact to the kernels
-      reference by test)
+      reference by test);
+      2026-12-10 (engine TQ alignment): TQ1_0 (id 34) / TQ2_0 (id 35)
+      are FIRST-CLASS ggml types end to end -- typed mmap + f32 routes
+      decode through the C-vector-gated ggml registry (mul_mat_q) +
+      the corrected kernels dequant; the old-geometry quantized.rs
+      island + kernel-api's MatMulQ::forward_b_transposed_tq2 are
+      DELETED (one decode implementation); bitnet.cpp I2S/TL1 bytes
+      ride the typed map under a NEW tempura-internal
+      kernels GgmlType::I2S transport tag (previously aliased ONTO
+      TQ1_0 -- one tag, two layouts); id-34 bytes are base-3 and the
+      byte-count fix (54 B/block) landed in tensor_data_size;
+      engine gate: gguf_loader::tq_gate_tests (crafted-GGUF both
+      routes + encoder pin bit-exact vs the tests-ggml C vectors)
 - [x] Safetensors (F32/BF16→MXFP4 tiling), HF config.json auto-detection
 - [x] Tokenizer: HF tokenizer.json, GGUF-metadata extraction, chat templates
       (Jinja2/HF), special-token registration
@@ -2294,6 +2330,20 @@ code:
 
 1. **Add Kani harnesses** for bounded safety (no panics, no OOB) — any function
    with indexing arithmetic, buffer slicing, or integer overflow risk.
+   **THE HARNESS-SHARD CONTRACT (owner directive, standing from 2026-12-10l):
+   the unit of Kani verification is the SHARD — one component per harness
+   (e.g. unpack/iq4xs, window, src1, driver-macrotile, microtile-MAC,
+   microtile-epilogue, storeback). New harnesses are BORN split, and any
+   monolith harness gets retro-split at the first touch of its file, so
+   quick verifications run only on modified code. Every harness carries a
+   row in `scripts/kani_manifest.tsv` (harness -> the source fns/regions
+   it covers); `scripts/verify-delta.sh` derives a round's verification
+   bill from CHANGED SOURCE REGIONS through the manifest (a changed fn
+   pulls every harness whose row names it; a changed harness body pulls
+   itself; uncovered changed fns fall back to the conservative same-file
+   pull), and REFUSES fail-closed when a changed kani-bearing file holds
+   a harness without a manifest row. Harnesses predating the contract are
+   seeded row-by-row at first touch of their file.**
 2. **Add Verus proofs** for unbounded deductive properties — struct invariants,
    loop termination, state machine transitions, resource conservation, and all
    Kani harnesses that can be generalized (pure integer/bit, no f32/f64).
@@ -2311,7 +2361,12 @@ code:
 
 ```sh
 cargo test                            # unit + property tests (907 tests)
+./scripts/verify-delta.sh HEAD~1     # the round's Kani bill: changed regions
+                                      # -> harnesses via scripts/kani_manifest.tsv
+                                      # (prints the fishtank probe/solve recipe;
+                                      # NEVER runs CBMC/Kani locally)
 cargo kani --package tempura-kernels  # Kani: bounded model checking (254 harnesses)
+                                      # -- full suite at the MERGE boundary only
 ./scripts/run-verus.sh               # Verus: deductive unbounded proofs (640 proof fns, 84 modules)
 ```
 
@@ -2365,6 +2420,19 @@ with `debug_assert!(well_formed())`.
 **Kani-only:** 1 runtime execution test (`cpu_allreduce_is_identity`) — requires
 Vec allocation, not expressible in Verus. Float-dependent harnesses are covered
 by proptest instead.
+
+**vec_dot granularity (2026-12-09, Phase 0b):** `DualPipelineRunner::
+compare_vec_dot` (kernel-verify) compares two vec_dot impls at the
+(format, n) level via raw-byte closures — the scalar registry, the AVX2
+fast paths, and future idiomatic twins all plug in as either side; the
+AVX2-vs-scalar pair is a documented REASSOCIATION class (measured
+<= 3.1e-7 rel, gated 1e-4; NOT bit-exact). The registry's first
+quantized bit-exact row: `ScalarVecDotRegistry` vs `GgmlGenericVecDot`
+(max_relative_error = 0.0 citing the bit-exact-only C-vector crossval
+gate — the CpuPagedAttention 0.0 pattern; scoped to Q4_0/Q8_0/Q4_K/
+Q5_K/Q6_K/Q2_K/Q3_K, NOT the SIMD paths). run-verus.sh binds all 14
+quant BLOCK_*_SIZE layouts (blocks.rs field sums == consts == Verus
+spec consts, + the Verus type_size offset decompositions) fail-closed.
 
 ### Setup
 

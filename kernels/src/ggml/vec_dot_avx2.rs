@@ -43,7 +43,7 @@ unsafe fn hsum_f32_8(v: __m256) -> f32 {
 // -- Q4_0 x Q8_0 -----------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub unsafe fn vec_dot_q4_0_q8_0_avx2(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut acc = _mm256_setzero_ps();
@@ -85,7 +85,7 @@ pub unsafe fn vec_dot_q4_0_q8_0_avx2(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0])
 // -- Q8_0 x Q8_0 -----------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub unsafe fn vec_dot_q8_0_q8_0_avx2(n: usize, x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     let nb = n / 32;
     let mut acc = _mm256_setzero_ps();
@@ -156,7 +156,7 @@ static K_SHUFFLE_Q4K: [[u8; 32]; 8] = [
 ];
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4_k_q8_k_avx2(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
     let nb = n / 256;
@@ -257,7 +257,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_avx2(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -
 // -- Q6_K x Q8_K -----------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 pub unsafe fn vec_dot_q6_k_q8_k_avx2(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -> f32 {
     let nb = n / 256;
     let mut acc = _mm256_setzero_ps();
@@ -456,12 +456,12 @@ pub unsafe fn quantize_row_q8_k_avx2(src: &[f32], dst: &mut [BlockQ8K]) {
     }
 }
 
-// -- VNNI variants (AVX-VNNI: _mm256_dpbusd_epi32) --------------------------
+// -- VNNI variants (AVX-VNNI: _mm256_dpbusd_avx_epi32) --------------------------
 // dpbusd does u8xi8->i32 accumulate across 4 byte pairs per lane in one instruction,
 // replacing the maddubs_epi16 + madd_epi16 two-step chain.
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
+#[target_feature(enable = "avx2,avxvnni,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4_k_q8_k_vnni(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
     let nb = n / 256;
@@ -526,8 +526,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -
             let q8_lo = _mm256_loadu_si256(q8.add(j * 64) as *const __m256i);
             let q8_hi = _mm256_loadu_si256(q8.add(j * 64 + 32) as *const __m256i);
 
-            let dot_lo = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo, q8_lo);
-            let dot_hi = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi, q8_hi);
+            let dot_lo = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo, q8_lo);
+            let dot_hi = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi, q8_hi);
 
             sumi = _mm256_add_epi32(sumi, _mm256_mullo_epi32(dot_lo, _mm256_set1_epi32(sc_lo)));
             sumi = _mm256_add_epi32(sumi, _mm256_mullo_epi32(dot_hi, _mm256_set1_epi32(sc_hi)));
@@ -542,7 +542,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -
 /// Shares Q8K loads (activation) and bsums hadd across both rows.
 /// Returns (dot(x0, y), dot(x1, y)).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
+#[target_feature(enable = "avx2,avxvnni,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4_k_q8_k_vnni_pair(
     n: usize,
@@ -635,8 +635,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni_pair(
             let q4_lo0 = _mm256_and_si256(q4_chunk0, mask_lo);
             let q4_hi0 = _mm256_and_si256(_mm256_srli_epi16(q4_chunk0, 4), mask_lo);
 
-            let dot_lo0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo0, q8_lo);
-            let dot_hi0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi0, q8_hi);
+            let dot_lo0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo0, q8_lo);
+            let dot_hi0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi0, q8_hi);
             sumi0 = _mm256_add_epi32(
                 sumi0,
                 _mm256_add_epi32(
@@ -650,8 +650,8 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni_pair(
             let q4_lo1 = _mm256_and_si256(q4_chunk1, mask_lo);
             let q4_hi1 = _mm256_and_si256(_mm256_srli_epi16(q4_chunk1, 4), mask_lo);
 
-            let dot_lo1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo1, q8_lo);
-            let dot_hi1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi1, q8_hi);
+            let dot_lo1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo1, q8_lo);
+            let dot_hi1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi1, q8_hi);
             sumi1 = _mm256_add_epi32(
                 sumi1,
                 _mm256_add_epi32(
@@ -671,7 +671,29 @@ pub unsafe fn vec_dot_q4_k_q8_k_vnni_pair(
     )
 }
 
-/// Dispatch pair dot product -- uses VNNI when available, falls back to two scalar calls.
+/// The runtime avx-vnni probe governing the VEX-vnni sub-choices inside
+/// the translation `*dispatch*` wrappers below (the moved-binary SIGILL
+/// class -- the 94177ca precedent on the tempura-native side, applied
+/// here to the interiors wave-1 step 8 left compile-time): a
+/// target-cpu=native binary built on an avx_vnni host and carried to an
+/// avx2+fma host WITHOUT vnni passes every outer runtime probe and would
+/// fault at the first VEX-encoded vpdpbusd. Only "avxvnni" gates the
+/// arm: avx512vnni does NOT imply the VEX form (Cooper Lake class), so
+/// the old `any(avxvnni, avx512vnni)` cfg sub-choice was an overgrant.
+/// The vnni variants compile on every x86_64 build (`#[target_feature(
+/// enable)]` does not require the build feature), so the probe alone
+/// routes them. Hoisted OnceLock -- the wrappers are per-dot calls (the
+/// q6k_avx2_arm_enabled shape, zero per-dot cost). The avx-512 (EVEX)
+/// arms stay compile-time-selected: no fleet host builds avx512, so no
+/// moved-binary realization exists for them (recorded).
+#[cfg(target_arch = "x86_64")]
+fn avxvnni_detected() -> bool {
+    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| is_x86_feature_detected!("avxvnni"))
+}
+
+/// Dispatch pair dot product -- uses VNNI when the runtime probe fires,
+/// falls back to two scalar/dispatch calls otherwise.
 #[inline(always)]
 #[allow(unreachable_code)]
 pub fn vec_dot_q4_k_q8_k_dispatch_pair(
@@ -680,9 +702,11 @@ pub fn vec_dot_q4_k_q8_k_dispatch_pair(
     x1: &[BlockQ4K],
     y: &[BlockQ8K],
 ) -> (f32, f32) {
-    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        return unsafe { vec_dot_q4_k_q8_k_vnni_pair(n, x0, x1, y) };
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q4_k_q8_k_vnni_pair(n, x0, x1, y) };
+        }
     }
     (
         vec_dot_q4_k_q8_k_dispatch(n, x0, y),
@@ -695,7 +719,7 @@ pub fn vec_dot_q4_k_q8_k_dispatch_pair(
 /// activation rows, achieving 4x better activation reuse than the pair kernel.
 /// Returns `results[r][w] = dot(a_r, w_w)`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
+#[target_feature(enable = "avx2,avxvnni,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4k_q8k_4x2_vnni(
     n: usize,
@@ -789,8 +813,8 @@ pub unsafe fn vec_dot_q4k_q8k_4x2_vnni(
                 let q8_lo = _mm256_loadu_si256(q8_ptrs[r].add(j * 64) as *const __m256i);
                 let q8_hi = _mm256_loadu_si256(q8_ptrs[r].add(j * 64 + 32) as *const __m256i);
 
-                let dot_lo0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo0, q8_lo);
-                let dot_hi0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi0, q8_hi);
+                let dot_lo0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo0, q8_lo);
+                let dot_hi0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi0, q8_hi);
                 sumi[r][0] = _mm256_add_epi32(
                     sumi[r][0],
                     _mm256_add_epi32(
@@ -799,8 +823,8 @@ pub unsafe fn vec_dot_q4k_q8k_4x2_vnni(
                     ),
                 );
 
-                let dot_lo1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_lo1, q8_lo);
-                let dot_hi1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_hi1, q8_hi);
+                let dot_lo1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_lo1, q8_lo);
+                let dot_hi1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q4_hi1, q8_hi);
                 sumi[r][1] = _mm256_add_epi32(
                     sumi[r][1],
                     _mm256_add_epi32(
@@ -847,51 +871,17 @@ pub fn vec_dot_q4k_q8k_dispatch_4x2(
     a2: &[BlockQ8K],
     a3: &[BlockQ8K],
 ) -> [[f32; 2]; 4] {
-    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        return unsafe { vec_dot_q4k_q8k_4x2_vnni(n, w0, w1, a0, a1, a2, a3) };
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q4k_q8k_4x2_vnni(n, w0, w1, a0, a1, a2, a3) };
+        }
     }
     let p0 = vec_dot_q4_k_q8_k_dispatch_pair(n, w0, w1, a0);
     let p1 = vec_dot_q4_k_q8_k_dispatch_pair(n, w0, w1, a1);
     let p2 = vec_dot_q4_k_q8_k_dispatch_pair(n, w0, w1, a2);
     let p3 = vec_dot_q4_k_q8_k_dispatch_pair(n, w0, w1, a3);
     [[p0.0, p0.1], [p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1]]
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-pub unsafe fn vec_dot_q4_0_q8_0_vnni(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
-    let nb = n / 32;
-    let mut acc = _mm256_setzero_ps();
-    let off = _mm256_set1_epi8(8);
-
-    for ib in 0..nb {
-        let d = f16_to_f32(x[ib].d) * f16_to_f32(y[ib].d);
-
-        // expand 16 bytes of nibbles to 32 bytes
-        let raw = _mm_loadu_si128(x[ib].qs.as_ptr() as *const __m128i);
-        let lo = _mm256_and_si256(_mm256_cvtepu8_epi16(raw), _mm256_set1_epi16(0x0F));
-        let hi = _mm256_and_si256(
-            _mm256_cvtepu8_epi16(_mm_srli_epi16(raw, 4)),
-            _mm256_set1_epi16(0x0F),
-        );
-
-        // pack back to bytes, subtract offset
-        let packed = _mm256_packs_epi16(lo, hi);
-        let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        let q4_bytes = _mm256_sub_epi8(_mm256_permutevar8x32_epi32(packed, perm), off);
-
-        let q8_bytes = _mm256_loadu_si256(y[ib].qs.as_ptr() as *const __m256i);
-
-        // dpbusd needs unsigned first arg -- but q4_bytes is signed (-8..7).
-        // Use sign trick: abs(q4) * sign(q4) * q8 = abs(q4) * (q8 * sign(q4))
-        let q4_sign = _mm256_sign_epi8(q4_bytes, q4_bytes);
-        let q8_signed = _mm256_sign_epi8(q8_bytes, q4_bytes);
-        let dot = _mm256_dpbusd_epi32(_mm256_setzero_si256(), q4_sign, q8_signed);
-
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot), acc);
-    }
-    hsum_f32_8(acc)
 }
 
 // -- True 512-bit VNNI variant ---------------------------------------------
@@ -909,7 +899,7 @@ pub unsafe fn vec_dot_q4_0_q8_0_vnni(n: usize, x: &[BlockQ4_0], y: &[BlockQ8_0])
 // Intel/AMD avx512f CPU in practice; isolated in target_feature + dispatch).
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512dq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512dq,fma")]
 #[inline]
 pub unsafe fn vec_dot_q4_k_q8_k_avx512(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
     let nb = n / 256;
@@ -1035,7 +1025,7 @@ pub unsafe fn vec_dot_q4_k_q8_k_avx512(n: usize, x: &[BlockQ4K], y: &[BlockQ8K])
 // Each 512-bit dpbusd covers two sub-blocks (64 elements) vs one (32) in the
 // 256-bit kernel, halving dot-product instruction count vs the 4x2 VNNI kernel.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512dq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512dq,fma")]
 pub unsafe fn vec_dot_q4k_q8k_avx512_4x4(
     n: usize,
     w0: &[BlockQ4K],
@@ -1269,6 +1259,414 @@ pub fn vec_dot_q8_0_q8_0_dispatch(n: usize, x: &[BlockQ8_0], y: &[BlockQ8_0]) ->
     super::vec_dot::vec_dot_q8_0_q8_0(n, x, y)
 }
 
+// -- VerifiedEquivalent: the Tier-B AVX2 rows (wave-1 step 5) ------------------
+//
+// The scalar registry dots (vec_dot.rs ScalarVecDotRegistry) are Tier A:
+// bit-exact vs ggml's own scalar generics on every C-vector (ulps=0,
+// single-block and multi-block), with Kani no-panic harnesses
+// (vec_dot_q4_0_q8_0_no_panic / vec_dot_q8_0_q8_0_no_panic) and Verus
+// coverage. These rows are the SIMD arms ABOVE that tier: same integer
+// sub-computation (the i32 madd over the quantized payloads is exact on
+// both sides), different f32 accumulation -- the AVX2 kernels keep EIGHT
+// per-lane f32 chains (fmadd per block, one horizontal sum at the end),
+// the scalar accumulates one sumf sequentially. That reassociation class
+// is REAL and pinned by constructed counterexamples
+// (avx2_q4_0_lane_reassociation_counterexample /
+// avx2_q8_0_lane_reassociation_counterexample in the tests below: a
+// two-block input where the scalar sees the block-level cancellation
+// early and the lanes carry the cancelled magnitudes to the end --
+// scalar 1.0 vs AVX2 0.0, same bits in, different bits out).
+//
+// The bound below is therefore NOT a worst-case guarantee (under
+// adversarial cancellation the relative difference is unbounded -- the
+// counterexample shows 100%); it is the measured REGRESSION BAND on
+// representative data (seeded random valid blocks, real-quantizer
+// activations), two-plus orders above the measured worst case
+// (<= 3.1e-7 at 1-64 blocks, kernel-verify
+// vec_dot_avx2_fast_paths_vs_scalar_registry; decode/prefill-scale
+// extension in vec_dot_avx2_decode_prefill_scale_vs_scalar_registry).
+// Kani cannot see SIMD bodies (the step-5 route decision: the proofs
+// ride the scalar twins; the fn bodies are untouched).
+
+/// Tier-B marker for `vec_dot_q4_0_q8_0_avx2` (the live x86 production arm
+/// for Q4_0 dots, runtime-dispatched by mul_mat::vec_dot_best).
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotQ4_0Q8_0;
+
+/// Tier-B marker for `vec_dot_q8_0_q8_0_avx2` (the live x86 production arm
+/// for Q8_0 dots).
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotQ8_0Q8_0;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotQ4_0Q8_0 {
+    /// Regression band (two-plus orders above the measured <= 3.1e-7 random-
+    /// data band), NOT a worst-case tolerance -- see the module comment.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_avx2_fast_paths_vs_scalar_registry + \
+         dual:kernel-verify vec_dot_avx2_decode_prefill_scale_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_q4_0_lane_reassociation_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotQ8_0Q8_0 {
+    /// Regression band (two-plus orders above the measured <= 3.1e-7 random-
+    /// data band), NOT a worst-case tolerance -- see the module comment.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_avx2_fast_paths_vs_scalar_registry + \
+         dual:kernel-verify vec_dot_avx2_decode_prefill_scale_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_q8_0_lane_reassociation_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+// The IQ decode-leg rows (2026-12-10, docs/iq-tiled-design.md's parallel
+// decode leg): the two LUT-format AVX2 dots, live via
+// mul_mat::vec_dot_best's runtime avx2+fma-detected arms (the decoded
+// per-row path: the tiled driver owns IQ4_XS at m >= 8, decode is
+// tg-bound; IQ4_NL never tiles). Integer stages are exact on both sides
+// (the mul_add_epi8 pair bound 2*127*128 = 32512 < 2^15 -- no i16
+// saturation), so the class is the f32 FOLD: both AVX2 bodies keep eight
+// per-lane f32 chains (per-32[-pair] i32 partials, fmadd per block; the
+// iq4_nl body additionally splits even/odd blocks into two accumulators);
+// the scalar registry folds per 32-element group sequentially (iq4_xs per
+// SUB-BLOCK with a pre-rounded d*(ls-32) scale product, the AVX2 body
+// keeps ls integer-exact and folds once per 256-block). Both classes are
+// PINNED bitwise by the constructed counterexamples below (scalar 1.0 vs
+// AVX2 0.0 on identical bits) and EXTRA-pinned against ggml's own AVX2
+// fold by the C arch-arm crossval (ggml_crossval_iq4_avx2_fold -- the
+// translation is the same fold tree term for term). NEON twins are the
+// recorded IQ-5 follow-up (the aarch64 legs ride the GB10 windows).
+
+/// Tier-B marker for `vec_dot_iq4_nl_q8_0_avx2` (the live x86 production
+/// arm for IQ4_NL dots).
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotIQ4NLQ8_0;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotIQ4NLQ8_0 {
+    /// Regression band (two-plus orders above the measured random-data
+    /// band, kernel-verify vec_dot_iq4_avx2dots_vs_scalar_registry), NOT a
+    /// worst-case tolerance -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_iq4_avx2dots_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_iq4_nl_lane_reassociation_counterexample + \
+         crossval:ggml_crossval_iq4_avx2_fold + \
+         bisect-child:kernels ggml::mul_mat iq4_bisect_child"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_iq4_xs_q8_k_avx2` (the live x86 production
+/// arm for IQ4_XS decode dots).
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotIQ4XSQ8K;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotIQ4XSQ8K {
+    /// Regression band (two-plus orders above the measured random-data
+    /// band, kernel-verify vec_dot_iq4_avx2dots_vs_scalar_registry), NOT a
+    /// worst-case tolerance -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_iq4_avx2dots_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_iq4_xs_subblock_fold_counterexample + \
+         crossval:ggml_crossval_iq4_avx2_fold + \
+         bisect-child:kernels ggml::mul_mat iq4_bisect_child"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_q6_k_q8_k_avx2` (an x86 production arm for
+/// Q6_K dots -- BUT reachability is seam-specific, wave-1 step-7 finding:
+/// it is reached ONLY by mul_mat::vec_dot_best's runtime-detected Q6K arm
+/// on any AVX2+FMA host; the vnni-probed `vec_dot_q6_k_q8_k_dispatch`
+/// prefers the `avxvnni` variant whenever the HOST has avx-vnni (any
+/// x86_64 build -- a target-cpu=native Lunar Lake host among them), so
+/// the kernel_table TY_Q6K slot routes `*_vnni`, NOT this fn; see
+/// VnniVecDotQ6_KQ8_K below). Same deal as the Q4_0/Q8_0 rows
+/// above: exact integer stage, DIFFERENT f32 lane assignment than both
+/// the scalar twin (lane l takes elements {16g+l, 16g+8+l}) and the
+/// quants_llama Q6_K translation (sumi lane k takes elements
+/// {32m+4k..32m+4k+3}) -- this body's sumi lane k takes elements
+/// {16g+2k, 16g+2k+1}. Pinned bitwise by the constructed counterexample
+/// below (scalar 1.0 vs AVX2 0.0 on identical bits).
+#[allow(non_camel_case_types)]
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotQ6_KQ8_K;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotQ6_KQ8_K {
+    /// Regression band (two-plus orders above the measured random-data
+    /// band, kernel-verify vec_dot_q6_k_avx2_vs_scalar_registry), NOT a
+    /// worst-case tolerance -- see the module comment above.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_avx2_fast_paths_vs_scalar_registry + \
+         dual:kernel-verify vec_dot_q6_k_avx2_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_q6_k_lane_reassociation_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_q6_k_q8_k_vnni` (and its two-output
+/// `vec_dot_q6_k_q8_k_vnni_pair` sibling -- bit-identical per output to
+/// the single by test): the dispatch-preferred Q6_K dot on every host
+/// the runtime avxvnni probe accepts (any x86_64 build; a
+/// target-cpu=native Lunar Lake host among them), reached via the
+/// kernel_table TY_Q6K slot ->
+/// quantized::q6k_preq_range_q8k -> vec_dot_q6_k_q8_k_dispatch _
+/// `TEMPURA_NO_AVX2_Q6K=1` bisects that seam to the scalar twin). The
+/// f32 structure is the INVERSE of the other two AVX2 bodies: a fully
+/// SEQUENTIAL per-block chain (`sum += d * sumi`) -- like ggml's scalar
+/// -- while the Tier-A registry twin keeps eight per-lane sums[l]
+/// chains; the class is the scalar twin's lane grouping, pinned bitwise
+/// INVERTED (scalar 0.0 vs vnni 1.0) by the constructed counterexample
+/// below. The avx-512 dp-busd arms are outside this row (compile-time
+/// avx512* feature builds; not reachable on the development hosts).
+#[allow(non_camel_case_types)]
+#[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+pub struct VnniVecDotQ6_KQ8_K;
+
+#[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for VnniVecDotQ6_KQ8_K {
+    /// Regression band (two-plus orders above the measured random-data
+    /// band, kernel-verify vec_dot_dispatch_vs_scalar_registry +
+    /// vec_dot_q6_k_avx2_vs_scalar_registry), NOT a worst-case tolerance
+    /// -- the reassociation class makes the relative difference unbounded
+    /// under adversarial cancellation and the counterexample is the proof.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_dispatch_vs_scalar_registry + \
+         dual:kernel-verify vec_dot_q6_k_avx2_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 vnni_q6_k_single_chain_reassociation_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_q4_k_q8_k_avx2` (wave-1 step 8). Q4_K is a
+/// min-offset encoding (no -8 nibble offset): the integer stage is
+/// exact and matches the scalar twin's, and this body's f32 structure
+/// is BIT-IDENTICAL to the quants_llama translation
+/// `ggml_vec_dot_q4_k_q8_k` (same sumi lane-to-element assignment --
+/// lane m takes the four consecutive elements {4m..4m+3} of each
+/// 32-element window -- same maddubs/madd integer content, same
+/// per-block fmadd epilogue, same separate 4-lane acc_m mins chain;
+/// pinned by the identity tests below). Reachability is seam-specific:
+/// vec_dot_best's runtime-detected Q4K arm on any AVX2+FMA host, while
+/// the vnni-probed dispatch prefers vnni (see VnniVecDotQ4_KQ8_K) on
+/// avx-vnni hosts. TWO f32 grouping classes vs the scalar twin (both
+/// shared with the translation): the main-term lane assignment (scalar
+/// aux32[l] takes {l, l+8, l+16, l+24}; pinned scalar 1.0 vs AVX2 0.0)
+/// and the separate mins accumulator vs the scalar's interleaved
+/// sequential sumf (pinned scalar -4.0 vs AVX2 -2.0).
+#[allow(non_camel_case_types)]
+#[cfg(target_arch = "x86_64")]
+pub struct Avx2VecDotQ4_KQ8_K;
+
+#[cfg(target_arch = "x86_64")]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx2VecDotQ4_KQ8_K {
+    /// Regression band (two-plus orders above the measured random-data
+    /// band, kernel-verify vec_dot_q4_k_avx2_vs_scalar_registry), NOT a
+    /// worst-case tolerance -- the two grouping classes make the
+    /// relative difference unbounded under adversarial cancellation
+    /// and the counterexamples are the proof.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_q4_k_avx2_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_q4_k_lane_reassociation_counterexample + \
+         avx2_q4_k_mins_chain_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_q4_k_q8_k_vnni` (plus its pair and 4x2
+/// siblings -- bit-identical per output to the single by test): the
+/// dispatch-preferred Q4_K dot on every host the runtime avxvnni probe
+/// accepts (the
+/// kernel_table TY_Q4K slot via quantized::q4k_preq_range_q8k, the
+/// Q4kMnBlockJob/Q4kMnTiledJob batch arms, the q4k_prefill_gemm_range
+/// dispatch arms; `TEMPURA_NO_AVX2_Q4K=1` bisects the table seam to
+/// the scalar twin). The MAIN term shares the translation/twin lane
+/// grouping exactly (dpbusd lane m = elements {4m..4m+3}, mullo-by-
+/// scale vs madd = identical exact i32), so it shares the lane
+/// counterexample (scalar 1.0 vs vnni 0.0). The MINS epilogue is the
+/// third distinct grouping: a fully SEQUENTIAL scalar mins_total chain
+/// (`mins_total += dmin * hsum`) with ONE final subtract, vs the
+/// scalar twin's interleaved sumf and the twin's 4-lane acc_m --
+/// pinned by the mins-chain counterexample (scalar -4.0 vs vnni -2.0)
+/// and separated from the twin's acc_m structure by the mins
+/// sub-class counterexample (twin 0.0 vs vnni -4.0-class). The
+/// avx512/avx512_4x4 arms are outside this row (compile-time
+/// avx512* feature builds; unreachable on the development hosts).
+#[allow(non_camel_case_types)]
+#[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+pub struct VnniVecDotQ4_KQ8_K;
+
+#[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for VnniVecDotQ4_KQ8_K {
+    /// Regression band (two-plus orders above the measured random-data
+    /// band, kernel-verify vec_dot_dispatch_vs_scalar_registry +
+    /// vec_dot_q4_k_avx2_vs_scalar_registry), NOT a worst-case tolerance
+    /// -- the reassociation classes make the relative difference
+    /// unbounded under adversarial cancellation and the counterexamples
+    /// are the proof.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "dual:kernel-verify vec_dot_dispatch_vs_scalar_registry + \
+         dual:kernel-verify vec_dot_q4_k_avx2_vs_scalar_registry + \
+         counterexample:kernels ggml::vec_dot_avx2 avx2_q4_k_lane_reassociation_counterexample + \
+         avx2_q4_k_mins_chain_counterexample + vnni_q4_k_mins_subclass_counterexample"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_q4_k_q8_k_avx512` (2026-12-10i: the
+/// fishtank measurements consumed as data; the arm exists only on
+/// compile-time avx512f/bw/vnni/dq builds -- the cfg set the dispatch
+/// requires). A DISTINCT f32 fold, a FOURTH class next to the scalar /
+/// twin-translation / vnni groupings: per-block sumi fmadd'd into TWO
+/// PARITY-SPLIT accumulators over the 2-way-unrolled block loop, one
+/// horizontal hsum epilogue; the MINS epilogue is the vnni class
+/// (sequential chain, one final subtract -- the parity split touches
+/// only the MAIN accumulators). BOTH-DIRECTION pins
+/// (avx512_q4_k_parity_class_pins): the parity split keeps a
+/// zero-weight block's epsilon OUT of the k-magnitude accumulator
+/// (scalar 1.0 / every other SIMD arm 0.0 / avx512 1.0 -- same VALUE
+/// as scalar by a DIFFERENT mechanism, CE-1/CE-2) and, inverted, the
+/// iteration order that puts the epsilon INSIDE the +K accumulator
+/// (scalar 1.0 / twin+translation+vnni 1.0 / avx512 0.0, CE-3). The
+/// mins interplay pins (avx512_q4_k_mins_interplay_pins) place it in
+/// the vnni column on the CE-4/5/6 inputs. MIXED-DISPATCH
+/// REACHABILITY (the entry's doc section): on an avx512 host the
+/// single-row dispatch runs THIS 512-bit EVEX kernel while the pair/
+/// 4x2 batch dispatches keep the VEX-vnni bodies -- and the
+/// dispatch's runtime avxvnni probe is DEAD CODE under the avx512 cfg
+/// (the cfg arms are mutually exclusive). The avx512_4x4 sibling has
+/// its OWN row below.
+#[allow(non_camel_case_types)]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni",
+    target_feature = "avx512dq"
+))]
+pub struct Avx512VecDotQ4_KQ8_K;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni",
+    target_feature = "avx512dq"
+))]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx512VecDotQ4_KQ8_K {
+    /// Regression band (the step-5..8 SIMD-row discipline), NOT a
+    /// worst-case tolerance -- the parity-split reassociation makes the
+    /// relative difference unbounded under adversarial cancellation and
+    /// the CE-1/2/3 pins are the proof. Honest-bound numbers (fishtank
+    /// probe): the canonical kernel-verify pair (weight seed 0xC0FFEE /
+    /// act seed 0xBADF00D, real quantize_row_q8_k activations) measured
+    /// <= 3.07e-7 at EVERY k in {256,1024,4096,16384}; the wider
+    /// 512-random-trial sweep hit 4.83e-4 at k=16384 on a
+    /// low-denominator near-cancellation draw -- the registry caveat,
+    /// not a band revision.
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "bitpin:kernels ggml::vec_dot_avx2 avx512_q4_k_parity_class_pins + \
+         avx512_q4_k_mins_interplay_pins (executed on avx512 hardware) + \
+         probe-band:canonical kernel-verify pair, fishtank, <=3.07e-7 at every k"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
+/// Tier-B marker for `vec_dot_q4k_q8k_avx512_4x4` (2026-12-10i): the
+/// 4-activation-row x 4-weight-row EVEX micro-tile. The VNNI class --
+/// BIT-IDENTICAL per output to the vnni single (fishtank probe: 0/2048
+/// bit flips at k={256,4096}; the pins assert all 16 padded-row
+/// outputs == the per-pair vnni bits on every CE-1..6 input; the 4x2
+/// VEX-vnni tile and the pair body are the same class by their own
+/// identity tests). Reachable via vec_dot_q4k_q8k_dispatch_4x4's
+/// compile-time avx512 arm. A DISTINCT row from the single above: the
+/// single's parity-split fold claims nothing about the micro-tile's
+/// per-output chains, and vice versa.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni",
+    target_feature = "avx512dq"
+))]
+pub struct Avx512VecDotQ4kQ8k4x4;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni",
+    target_feature = "avx512dq"
+))]
+impl crate::VerifiedEquivalent<super::vec_dot::ScalarVecDotRegistry> for Avx512VecDotQ4kQ8k4x4 {
+    /// Regression band with headroom -- the measured class is
+    /// BIT-IDENTITY to the vnni single per output (0/2048 flips), which
+    /// itself carries the 1e-4 band vs the scalar registry; non-zero per
+    /// the standing SIMD-row discipline (the pins carry the stronger
+    /// claim).
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "bitpin:kernels ggml::vec_dot_avx2 avx512_q4_k_{parity_class,min}_pins \
+         (4x4 all16 == vnni per-pair bits on every CE) + \
+         probe:0/2048 bit flips at k={256,4096}, fishtank"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[allow(unreachable_code)]
 #[inline(always)]
 pub fn vec_dot_q4_k_q8_k_dispatch(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f32 {
@@ -1288,16 +1686,16 @@ pub fn vec_dot_q4_k_q8_k_dispatch(n: usize, x: &[BlockQ4K], y: &[BlockQ8K]) -> f
             target_feature = "avx512vnni",
             target_feature = "avx512dq"
         )),
-        any(target_feature = "avxvnni", target_feature = "avx512vnni")
-    ))]
-    {
-        return unsafe { vec_dot_q4_k_q8_k_vnni(n, x, y) };
-    }
-    #[cfg(all(
-        not(any(target_feature = "avxvnni", target_feature = "avx512vnni")),
+        target_arch = "x86_64",
         all(target_feature = "avx2", target_feature = "fma")
     ))]
     {
+        // The vnni-vs-avx2 sub-choice is the runtime avxvnni probe (see
+        // avxvnni_detected) -- a vnni-feature build carried to a
+        // probe-false host falls to the avx2 arm instead of faulting.
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q4_k_q8_k_vnni(n, x, y) };
+        }
         return unsafe { vec_dot_q4_k_q8_k_avx2(n, x, y) };
     }
     super::vec_dot::vec_dot_q4_k_q8_k(n, x, y)
@@ -1371,7 +1769,7 @@ pub unsafe fn vec_dot_q6_k_q8_k_vnni(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -
 
             let abs_ax = _mm256_sign_epi8(ax, ax);
             let signed_q8 = _mm256_sign_epi8(q8v, ax);
-            let dot = _mm256_dpbusd_epi32(_mm256_setzero_si256(), abs_ax, signed_q8);
+            let dot = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), abs_ax, signed_q8);
 
             sumi += hsum_i32_4(_mm256_castsi256_si128(dot)) * sc0
                 + hsum_i32_4(_mm256_extracti128_si256(dot, 1)) * sc1;
@@ -1492,11 +1890,11 @@ pub unsafe fn vec_dot_q6_k_q8_k_vnni_pair(
 
             let abs0 = _mm256_sign_epi8(a0[j], a0[j]);
             let sq0 = _mm256_sign_epi8(q8v, a0[j]);
-            let dot0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), abs0, sq0);
+            let dot0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), abs0, sq0);
 
             let abs1 = _mm256_sign_epi8(a1[j], a1[j]);
             let sq1 = _mm256_sign_epi8(q8v, a1[j]);
-            let dot1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), abs1, sq1);
+            let dot1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), abs1, sq1);
 
             sumi0 += hsum_i32_4(_mm256_castsi256_si128(dot0)) * sc0_lo
                 + hsum_i32_4(_mm256_extracti128_si256(dot0, 1)) * sc0_hi;
@@ -1514,15 +1912,16 @@ pub unsafe fn vec_dot_q6_k_q8_k_vnni_pair(
 #[inline(always)]
 #[allow(unreachable_code)]
 pub fn vec_dot_q6_k_q8_k_dispatch(n: usize, x: &[BlockQ6K], y: &[BlockQ8K]) -> f32 {
-    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
-    {
-        return unsafe { vec_dot_q6_k_q8_k_vnni(n, x, y) };
-    }
     #[cfg(all(
-        not(any(target_feature = "avxvnni", target_feature = "avx512vnni")),
+        target_arch = "x86_64",
         all(target_feature = "avx2", target_feature = "fma")
     ))]
     {
+        // The vnni-vs-avx2 sub-choice is the runtime avxvnni probe (see
+        // avxvnni_detected) -- not the compile-time vnni feature.
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q6_k_q8_k_vnni(n, x, y) };
+        }
         return unsafe { vec_dot_q6_k_q8_k_avx2(n, x, y) };
     }
     super::vec_dot::vec_dot_q6_k_q8_k(n, x, y)
@@ -1536,9 +1935,11 @@ pub fn vec_dot_q6_k_q8_k_dispatch_pair(
     x1: &[BlockQ6K],
     y: &[BlockQ8K],
 ) -> (f32, f32) {
-    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        return unsafe { vec_dot_q6_k_q8_k_vnni_pair(n, x0, x1, y) };
+        if avxvnni_detected() {
+            return unsafe { vec_dot_q6_k_q8_k_vnni_pair(n, x0, x1, y) };
+        }
     }
     (
         vec_dot_q6_k_q8_k_dispatch(n, x0, y),
@@ -1546,711 +1947,149 @@ pub fn vec_dot_q6_k_q8_k_dispatch_pair(
     )
 }
 
-// -- Q4Kx8 8-row GEMV ------------------------------------------------------
+// -- IQ4_NL / IQ4_XS decode dots (the IQ decode leg, 2026-12-10) --------------
+//
+// Direct translations of ggml's own AVX2 arms (arch/x86/quants.c at the
+// 279ba5e9 pin): ggml_vec_dot_iq4_nl_q8_0 `#if defined __AVX2__` and
+// ggml_vec_dot_iq4_xs_q8_K `#if defined __AVX2__` -- the kvalues-shuffle +
+// packed-dequant chains. The kept quants_llama_avx.rs holds the plain-AVX
+// (128-bit split) arms as the never-wired reference; these are the
+// production 256-bit arms for the DECODE path (mul_mat::vec_dot_best --
+// the tiled driver owns IQ4_XS prefill at m >= 8, decode is tg-bound and
+// needs no panels per docs/iq-tiled-design.md's decode-leg section).
+//
+// Integer stage is EXACT: mul_add_epi8 = maddubs(|x|, sign(y,x)) with
+// KVALUES_IQ4NL's range |v| <= 127 bounds the i16 pairs at
+// 2*127*128 = 32512 < 2^15 (no saturation), and the madd widening is
+// exact -- so like every admitted vec_dot family the class is the f32
+// FOLD only: the AVX2 arms keep eight per-lane f32 chains (fmadd per
+// block[s]) with one horizontal sum at the end, the scalar registry
+// accumulates one sumf sequentially per 32[-pair] fold.
 
-/// AVX2 GEMV: one Q8K activation row dotted against 8 Q4K weight rows simultaneously.
-///
-/// `packed` holds `nb` BlockQ4Kx8 blocks (the repacked 8-row group for one K-tile).
-/// `act` holds `nb` BlockQ8K blocks (the single activation row, Q8-quantised).
-///
-/// Returns `[f32; 8]` where output[r] = dot(weight_row[r], activation).
-///
-/// Matches llama.cpp `ggml_gemv_q4_K_8x8_q8_K` -- uses maddubs+blend+shuffle to
-/// compute all 8 rows in one pass, sharing activation loads across the group.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c")]
-pub unsafe fn gemv_q4k_8x8_avx2(
-    nb: usize,
-    packed: &[super::blocks::BlockQ4Kx8],
-    act: &[BlockQ8K],
-) -> [f32; 8] {
-    // Rearranges [d0,d1,...,d7] -> [d0,d4,d1,d5,d2,d6,d3,d7] to match iacc_b row order.
-    let deltamask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0i8);
-    // Duplicates each of the 8 scale bytes for madd_epi16 pairs.
-    let scalemask = _mm_set_epi8(7, 7, 3, 3, 6, 6, 2, 2, 5, 5, 1, 1, 4, 4, 0, 0i8);
-    // Final permute restores row order [r0,r4,r1,r5,r2,r6,r3,r7] -> [r0..r7].
-    let finalpermutemask = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
-    let m4b = _mm256_set1_epi8(0x0F_u8 as i8);
-
-    const KMASK1: u32 = 0x3f3f3f3f;
-    const KMASK2: u32 = 0x0f0f0f0f;
-    const KMASK3: u32 = 0x03030303;
-
-    let mut acc_row = _mm256_setzero_ps();
-    let mut acc_min_rows = _mm256_setzero_ps();
-
-    for b in 0..nb {
-        let p = &packed[b];
-        let y = &act[b];
-
-        let row_scale_f32 = _mm256_set1_ps(y.d);
-
-        // Load 8 f16 d values, rearrange to [d0,d4,d1,d5,d2,d6,d3,d7], convert to f32.
-        let col_scale_f32 = _mm256_cvtph_ps(_mm_shuffle_epi8(
-            _mm_loadu_si128(p.d.as_ptr() as *const __m128i),
-            deltamask,
-        ));
-        // Load 8 f16 dmin values in natural row order.
-        let col_dmin_f32 = _mm256_cvtph_ps(_mm_loadu_si128(p.dmin.as_ptr() as *const __m128i));
-
-        let mut iacc_b = _mm256_setzero_si256();
-        let mut iacc_min_b = _mm256_setzero_si256();
-
-        // Compute hadd of Q8K bsums (16 i16 -> 8 i16 pairwise sums), then broadcast to both
-        // 128-bit halves. This gives 8 i16 sum-of-pairs values used for min correction.
-        let q8sums = _mm256_loadu_si256(y.bsums.as_ptr() as *const __m256i);
-        let q8s_128 = _mm_hadd_epi16(
-            _mm256_castsi256_si128(q8sums),
-            _mm256_extracti128_si256(q8sums, 1),
-        );
-        // Broadcast the 8 i16 sums into both 128-bit halves of a 256-bit register.
-        let mut q8s = _mm256_permute2f128_si256(
-            _mm256_castsi128_si256(q8s_128),
-            _mm256_castsi128_si256(q8s_128),
-            0,
-        );
-
-        // 4 sub-block pair iterations, each handling 64 activation elements.
-        for sb in 0..4usize {
-            // Extract scale/min data for this sb pair from the interleaved scales.
-            // utmp_0 = first sub-block (lo nibbles), utmp_1 = second (hi nibbles).
-            let mut utmp_0 = [0u32; 4];
-            let mut utmp_1 = [0u32; 4];
-            std::ptr::copy_nonoverlapping(
-                p.scales.as_ptr().add(24 * sb),
-                utmp_0.as_mut_ptr() as *mut u8,
-                12,
-            );
-            std::ptr::copy_nonoverlapping(
-                p.scales.as_ptr().add(12 + 24 * sb),
-                utmp_1.as_mut_ptr() as *mut u8,
-                12,
-            );
-
-            // Decode packed 6-bit scales/mins -- same KMASK logic as standard Q4K but
-            // applied across rows: utmp[0]=sc[r0..r3], utmp[1]=sc[r4..r7],
-            // utmp[2]=min[r0..r3], utmp[3]=min[r4..r7].
-            utmp_0[3] = ((utmp_0[2] >> 4) & KMASK2) | (((utmp_0[1] >> 6) & KMASK3) << 4);
-            let uaux_0 = utmp_0[1] & KMASK1;
-            utmp_0[1] = (utmp_0[2] & KMASK2) | (((utmp_0[0] >> 6) & KMASK3) << 4);
-            utmp_0[2] = uaux_0;
-            utmp_0[0] &= KMASK1;
-
-            utmp_1[3] = ((utmp_1[2] >> 4) & KMASK2) | (((utmp_1[1] >> 6) & KMASK3) << 4);
-            let uaux_1 = utmp_1[1] & KMASK1;
-            utmp_1[1] = (utmp_1[2] & KMASK2) | (((utmp_1[0] >> 6) & KMASK3) << 4);
-            utmp_1[2] = uaux_1;
-            utmp_1[0] &= KMASK1;
-
-            // Build 256-bit scale vectors for madd_epi16 (each scale duplicated into i16 pair).
-            let mas0 = _mm_set_epi32(
-                utmp_0[3] as i32,
-                utmp_0[2] as i32,
-                utmp_0[1] as i32,
-                utmp_0[0] as i32,
-            );
-            let scales_0 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mas0, scalemask));
-
-            let mas1 = _mm_set_epi32(
-                utmp_1[3] as i32,
-                utmp_1[2] as i32,
-                utmp_1[1] as i32,
-                utmp_1[0] as i32,
-            );
-            let scales_1 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(mas1, scalemask));
-
-            // Build mins vector for min correction: interleaves sb0 and sb1 mins per row.
-            // mins_01 = [min_r0_sb0, min_r0_sb1, min_r1_sb0, ..., min_r7_sb1] as i16
-            let mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(
-                _mm_shuffle_epi32(mas0, 78), // swap dword pairs: mins come to lo 64 bits
-                _mm_shuffle_epi32(mas1, 78),
-            ));
-
-            // Load 8 weight nibble chunks (32 bytes each) for this sub-block pair.
-            // Layout: [r0123_chunk0, r4567_chunk0, r0123_chunk1, r4567_chunk1, ...]
-            // r0123_chunkN = rows 0-3, nibble bytes N*8..(N+1)*8 each (8 bytes x 4 rows = 32 bytes).
-            let base = p.qs.as_ptr().add(sb * 256);
-            let raw_0 = _mm256_loadu_si256(base as *const __m256i); // r0-3, bytes 0-7
-            let raw_1 = _mm256_loadu_si256(base.add(32) as *const __m256i); // r4-7, bytes 0-7
-            let raw_2 = _mm256_loadu_si256(base.add(64) as *const __m256i); // r0-3, bytes 8-15
-            let raw_3 = _mm256_loadu_si256(base.add(96) as *const __m256i); // r4-7, bytes 8-15
-            let raw_4 = _mm256_loadu_si256(base.add(128) as *const __m256i); // r0-3, bytes 16-23
-            let raw_5 = _mm256_loadu_si256(base.add(160) as *const __m256i); // r4-7, bytes 16-23
-            let raw_6 = _mm256_loadu_si256(base.add(192) as *const __m256i); // r0-3, bytes 24-31
-            let raw_7 = _mm256_loadu_si256(base.add(224) as *const __m256i); // r4-7, bytes 24-31
-
-            // Extract lo nibbles (lower sub-block values) and hi nibbles (upper sub-block).
-            let lo0 = _mm256_and_si256(raw_0, m4b);
-            let lo1 = _mm256_and_si256(raw_1, m4b);
-            let lo2 = _mm256_and_si256(raw_2, m4b);
-            let lo3 = _mm256_and_si256(raw_3, m4b);
-            let lo4 = _mm256_and_si256(raw_4, m4b);
-            let lo5 = _mm256_and_si256(raw_5, m4b);
-            let lo6 = _mm256_and_si256(raw_6, m4b);
-            let lo7 = _mm256_and_si256(raw_7, m4b);
-
-            let hi0 = _mm256_and_si256(_mm256_srli_epi16(raw_0, 4), m4b);
-            let hi1 = _mm256_and_si256(_mm256_srli_epi16(raw_1, 4), m4b);
-            let hi2 = _mm256_and_si256(_mm256_srli_epi16(raw_2, 4), m4b);
-            let hi3 = _mm256_and_si256(_mm256_srli_epi16(raw_3, 4), m4b);
-            let hi4 = _mm256_and_si256(_mm256_srli_epi16(raw_4, 4), m4b);
-            let hi5 = _mm256_and_si256(_mm256_srli_epi16(raw_5, 4), m4b);
-            let hi6 = _mm256_and_si256(_mm256_srli_epi16(raw_6, 4), m4b);
-            let hi7 = _mm256_and_si256(_mm256_srli_epi16(raw_7, 4), m4b);
-
-            // Load activation bytes for this sb (64 bytes total, split into 4 x 16-byte chunks
-            // broadcast to 256 bits each so every row sees the same activation data).
-            let q8_base = y.qs.as_ptr().add(sb * 64) as *const i8;
-            let lhs_00 = {
-                let v = _mm256_castsi128_si256(_mm_loadu_si128(q8_base as *const __m128i));
-                _mm256_permute2f128_si256(v, v, 0) // broadcast lo128 to both halves
-            };
-            let lhs_01 = {
-                let v = _mm256_castsi128_si256(_mm_loadu_si128(q8_base.add(16) as *const __m128i));
-                _mm256_permute2f128_si256(v, v, 0)
-            };
-            let lhs_10 = {
-                let v = _mm256_castsi128_si256(_mm_loadu_si128(q8_base.add(32) as *const __m128i));
-                _mm256_permute2f128_si256(v, v, 0)
-            };
-            let lhs_11 = {
-                let v = _mm256_castsi128_si256(_mm_loadu_si128(q8_base.add(48) as *const __m128i));
-                _mm256_permute2f128_si256(v, v, 0)
-            };
-
-            // Compute iacc_0: lower sub-block (lo nibbles x activation bytes 0..63).
-            //
-            // The blend+shuffle pattern interleaves rows 0-3 with rows 4-7 into the
-            // 8 epi32 slots of the 256-bit register. After madd_epi16 with scales_0,
-            // the result is [r0,r4,r1,r5,r2,r6,r3,r7] scaled sums.
-            //
-            // For each 4-byte chunk of activation (lhs shuffled to broadcast one epi32):
-            //   Blend rows 0-3 at even epi32 slots, rows 4-7 at odd epi32 slots.
-            //   The second call swaps which half-group goes where, covering remaining nibbles.
-            let mut iacc_0 = _mm256_setzero_si256();
-
-            iacc_0 = _mm256_add_epi16(
-                iacc_0,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(lo0, _mm256_shuffle_epi32(lo1, 177), 170),
-                    _mm256_shuffle_epi32(lhs_00, 0),
-                ),
-            );
-            iacc_0 = _mm256_add_epi16(
-                iacc_0,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(_mm256_shuffle_epi32(lo0, 177), lo1, 170),
-                    _mm256_shuffle_epi32(lhs_00, 85),
-                ),
-            );
-            iacc_0 = _mm256_add_epi16(
-                iacc_0,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(lo2, _mm256_shuffle_epi32(lo3, 177), 170),
-                    _mm256_shuffle_epi32(lhs_00, 170),
-                ),
-            );
-            iacc_0 = _mm256_add_epi16(
-                iacc_0,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(_mm256_shuffle_epi32(lo2, 177), lo3, 170),
-                    _mm256_shuffle_epi32(lhs_00, 255),
-                ),
-            );
-            iacc_0 = _mm256_add_epi16(
-                iacc_0,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(lo4, _mm256_shuffle_epi32(lo5, 177), 170),
-                    _mm256_shuffle_epi32(lhs_01, 0),
-                ),
-            );
-            iacc_0 = _mm256_add_epi16(
-                iacc_0,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(_mm256_shuffle_epi32(lo4, 177), lo5, 170),
-                    _mm256_shuffle_epi32(lhs_01, 85),
-                ),
-            );
-            iacc_0 = _mm256_add_epi16(
-                iacc_0,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(lo6, _mm256_shuffle_epi32(lo7, 177), 170),
-                    _mm256_shuffle_epi32(lhs_01, 170),
-                ),
-            );
-            iacc_0 = _mm256_add_epi16(
-                iacc_0,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(_mm256_shuffle_epi32(lo6, 177), lo7, 170),
-                    _mm256_shuffle_epi32(lhs_01, 255),
-                ),
-            );
-            iacc_0 = _mm256_madd_epi16(iacc_0, scales_0);
-
-            // Compute iacc_1: upper sub-block (hi nibbles x activation bytes 32..63).
-            let mut iacc_1 = _mm256_setzero_si256();
-
-            iacc_1 = _mm256_add_epi16(
-                iacc_1,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(hi0, _mm256_shuffle_epi32(hi1, 177), 170),
-                    _mm256_shuffle_epi32(lhs_10, 0),
-                ),
-            );
-            iacc_1 = _mm256_add_epi16(
-                iacc_1,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(_mm256_shuffle_epi32(hi0, 177), hi1, 170),
-                    _mm256_shuffle_epi32(lhs_10, 85),
-                ),
-            );
-            iacc_1 = _mm256_add_epi16(
-                iacc_1,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(hi2, _mm256_shuffle_epi32(hi3, 177), 170),
-                    _mm256_shuffle_epi32(lhs_10, 170),
-                ),
-            );
-            iacc_1 = _mm256_add_epi16(
-                iacc_1,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(_mm256_shuffle_epi32(hi2, 177), hi3, 170),
-                    _mm256_shuffle_epi32(lhs_10, 255),
-                ),
-            );
-            iacc_1 = _mm256_add_epi16(
-                iacc_1,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(hi4, _mm256_shuffle_epi32(hi5, 177), 170),
-                    _mm256_shuffle_epi32(lhs_11, 0),
-                ),
-            );
-            iacc_1 = _mm256_add_epi16(
-                iacc_1,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(_mm256_shuffle_epi32(hi4, 177), hi5, 170),
-                    _mm256_shuffle_epi32(lhs_11, 85),
-                ),
-            );
-            iacc_1 = _mm256_add_epi16(
-                iacc_1,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(hi6, _mm256_shuffle_epi32(hi7, 177), 170),
-                    _mm256_shuffle_epi32(lhs_11, 170),
-                ),
-            );
-            iacc_1 = _mm256_add_epi16(
-                iacc_1,
-                _mm256_maddubs_epi16(
-                    _mm256_blend_epi32(_mm256_shuffle_epi32(hi6, 177), hi7, 170),
-                    _mm256_shuffle_epi32(lhs_11, 255),
-                ),
-            );
-            iacc_1 = _mm256_madd_epi16(iacc_1, scales_1);
-
-            // Accumulate this sub-block pair's contribution.
-            let iacc_sb = _mm256_add_epi32(iacc_0, iacc_1);
-
-            // Min correction: q8s_sb = bsums for this sb pair (broadcast first epi32).
-            // iacc_min_sb has per-row min sums in natural row order [r0..r7].
-            let q8s_sb = _mm256_shuffle_epi32(q8s, 0);
-            let iacc_min_sb = _mm256_madd_epi16(q8s_sb, mins_01);
-            // Advance to the next sb pair's bsums.
-            q8s = _mm256_bsrli_epi128(q8s, 4);
-
-            iacc_b = _mm256_add_epi32(iacc_b, iacc_sb);
-            iacc_min_b = _mm256_add_epi32(iacc_min_b, iacc_min_sb);
-        }
-
-        // Accumulate scaled dot products into acc_row (interleaved order [r0,r4,r1,r5,...]).
-        acc_row = _mm256_fmadd_ps(
-            _mm256_cvtepi32_ps(iacc_b),
-            _mm256_mul_ps(col_scale_f32, row_scale_f32),
-            acc_row,
-        );
-        // Accumulate min corrections into acc_min_rows (natural row order [r0..r7]).
-        acc_min_rows = _mm256_fmadd_ps(
-            _mm256_cvtepi32_ps(iacc_min_b),
-            _mm256_mul_ps(col_dmin_f32, row_scale_f32),
-            acc_min_rows,
-        );
-    }
-
-    // Permute acc_row from [r0,r4,r1,r5,r2,r6,r3,r7] to [r0,r1,r2,r3,r4,r5,r6,r7].
-    acc_row = _mm256_permutevar8x32_ps(acc_row, finalpermutemask);
-    // acc_min_rows is already in [r0..r7] order; same permute brings it to same order as acc_row.
-    acc_min_rows = _mm256_permutevar8x32_ps(acc_min_rows, finalpermutemask);
-
-    let result = _mm256_sub_ps(acc_row, acc_min_rows);
-    let mut out = [0.0f32; 8];
-    _mm256_storeu_ps(out.as_mut_ptr(), result);
-    out
-}
-
-/// 8-simultaneous-row Q4KxQ8K GEMV using AVX-VNNI `dpbusd`.
-///
-/// Replaces the maddubs+madd_epi16 chain of `gemv_q4k_8x8_avx2` with `dpbusd`+`mullo_epi32`,
-/// eliminating intermediate i16 overflow risk and saving one instruction per 4-element group
-/// on VNNI-capable CPUs (Zen 5, Intel Alder Lake+). Uses the same `BlockQ4Kx8` (8-byte
-/// interleave) weight format -- no re-packing required.
-///
-/// Algorithm per block:
-///   For each sub-block (4 per block, each covering 32 nibble bytes per row):
-///     For each raw pair (4 pairs of 32-byte chunks), covering 8 nibble bytes per row:
-///       unpacklo_epi32(raw_lo_0, raw_lo_1) -> interleaves rows [0,4,2,6] in i32 slots
-///       unpackhi_epi32(raw_lo_0, raw_lo_1) -> rows [1,5,3,7]
-///       dpbusd with broadcast activation [a0..3, a0..3, a4..7, a4..7] x both halves
-///     Collapse with permutevar8x32 + hadd_epi32 -> per-row i32 in [r0,r4,r1,r5,...] order
-///     Apply per-row scale via mullo_epi32
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-pub unsafe fn gemv_q4k_8x8_vnni(
-    nb: usize,
-    packed: &[super::blocks::BlockQ4Kx8],
-    act: &[BlockQ8K],
-) -> [f32; 8] {
-    // Permute to collapse paired i32 accumulators: acc = [ra, rb, ra', rb', rc, rd, rc', rd']
-    // -> [ra, ra', rb, rb', rc, rc', rd, rd'] so hadd produces per-row sums.
-    let perm_collapse = _mm256_set_epi32(7, 5, 6, 4, 3, 1, 2, 0);
-    // Reorder min correction from natural [r0..r7] to interleaved [r0,r4,r1,r5,...] order
-    // so the same finalpermutemask correctly produces [r0..r7] for both dot and min.
-    let perm_min_reorder = _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
-    // Final permute: [r0,r4,r1,r5,r2,r6,r3,r7] -> [r0..r7].
-    let finalpermutemask = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
-    let deltamask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0i8);
-
-    let m4b = _mm256_set1_epi8(0x0F_u8 as i8);
-    let zero = _mm256_setzero_si256();
-
-    const KMASK1: u32 = 0x3f3f3f3f;
-    const KMASK2: u32 = 0x0f0f0f0f;
-    const KMASK3: u32 = 0x03030303;
-
-    let mut acc_row = _mm256_setzero_ps();
-    let mut acc_min_rows = _mm256_setzero_ps();
-
-    for b in 0..nb {
-        let p = &packed[b];
-        let y = &act[b];
-
-        let row_scale_f32 = _mm256_set1_ps(y.d);
-
-        // d values: rearrange [d0..d7] to [d0,d4,d1,d5,d2,d6,d3,d7] matching iacc_b row order.
-        let col_scale_f32 = _mm256_cvtph_ps(_mm_shuffle_epi8(
-            _mm_loadu_si128(p.d.as_ptr() as *const __m128i),
-            deltamask,
-        ));
-        let col_dmin_f32 = _mm256_cvtph_ps(_mm_loadu_si128(p.dmin.as_ptr() as *const __m128i));
-
-        let mut iacc_b = zero;
-        let mut iacc_min_b = zero;
-
-        // Hadd bsums for min correction (same as avx2 variant).
-        let q8sums = _mm256_loadu_si256(y.bsums.as_ptr() as *const __m256i);
-        let q8s_128 = _mm_hadd_epi16(
-            _mm256_castsi256_si128(q8sums),
-            _mm256_extracti128_si256(q8sums, 1),
-        );
-        let mut q8s = _mm256_permute2f128_si256(
-            _mm256_castsi128_si256(q8s_128),
-            _mm256_castsi128_si256(q8s_128),
-            0,
-        );
-
-        for sb in 0..4usize {
-            // Extract and decode scale/min bytes for this sub-block pair -- identical to avx2.
-            let mut utmp_0 = [0u32; 4];
-            let mut utmp_1 = [0u32; 4];
-            std::ptr::copy_nonoverlapping(
-                p.scales.as_ptr().add(24 * sb),
-                utmp_0.as_mut_ptr() as *mut u8,
-                12,
-            );
-            std::ptr::copy_nonoverlapping(
-                p.scales.as_ptr().add(12 + 24 * sb),
-                utmp_1.as_mut_ptr() as *mut u8,
-                12,
-            );
-
-            utmp_0[3] = ((utmp_0[2] >> 4) & KMASK2) | (((utmp_0[1] >> 6) & KMASK3) << 4);
-            let uaux_0 = utmp_0[1] & KMASK1;
-            utmp_0[1] = (utmp_0[2] & KMASK2) | (((utmp_0[0] >> 6) & KMASK3) << 4);
-            utmp_0[2] = uaux_0;
-            utmp_0[0] &= KMASK1;
-
-            utmp_1[3] = ((utmp_1[2] >> 4) & KMASK2) | (((utmp_1[1] >> 6) & KMASK3) << 4);
-            let uaux_1 = utmp_1[1] & KMASK1;
-            utmp_1[1] = (utmp_1[2] & KMASK2) | (((utmp_1[0] >> 6) & KMASK3) << 4);
-            utmp_1[2] = uaux_1;
-            utmp_1[0] &= KMASK1;
-
-            // Build per-row scale vectors in [r0,r4,r1,r5,r2,r6,r3,r7] order to match
-            // the hadd output layout produced below. utmp_0[0] = sc[row0..3], [1] = sc[row4..7].
-            let (s0, s1, s2, s3) = (
-                (utmp_0[0] & 0xFF) as i32,
-                ((utmp_0[0] >> 8) & 0xFF) as i32,
-                ((utmp_0[0] >> 16) & 0xFF) as i32,
-                ((utmp_0[0] >> 24) & 0xFF) as i32,
-            );
-            let (s4, s5, s6, s7) = (
-                (utmp_0[1] & 0xFF) as i32,
-                ((utmp_0[1] >> 8) & 0xFF) as i32,
-                ((utmp_0[1] >> 16) & 0xFF) as i32,
-                ((utmp_0[1] >> 24) & 0xFF) as i32,
-            );
-            let scale_lo_vec = _mm256_set_epi32(s7, s3, s6, s2, s5, s1, s4, s0);
-
-            let (m0, m1, m2, m3) = (
-                (utmp_1[0] & 0xFF) as i32,
-                ((utmp_1[0] >> 8) & 0xFF) as i32,
-                ((utmp_1[0] >> 16) & 0xFF) as i32,
-                ((utmp_1[0] >> 24) & 0xFF) as i32,
-            );
-            let (m4, m5, m6, m7) = (
-                (utmp_1[1] & 0xFF) as i32,
-                ((utmp_1[1] >> 8) & 0xFF) as i32,
-                ((utmp_1[1] >> 16) & 0xFF) as i32,
-                ((utmp_1[1] >> 24) & 0xFF) as i32,
-            );
-            let scale_hi_vec = _mm256_set_epi32(m7, m3, m6, m2, m5, m1, m4, m0);
-
-            // Min correction (same structure as avx2 kernel).
-            let mas0 = _mm_set_epi32(
-                utmp_0[3] as i32,
-                utmp_0[2] as i32,
-                utmp_0[1] as i32,
-                utmp_0[0] as i32,
-            );
-            let mas1 = _mm_set_epi32(
-                utmp_1[3] as i32,
-                utmp_1[2] as i32,
-                utmp_1[1] as i32,
-                utmp_1[0] as i32,
-            );
-            let mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(
-                _mm_shuffle_epi32(mas0, 78),
-                _mm_shuffle_epi32(mas1, 78),
-            ));
-
-            // Four raw pairs per sub-block: each covers 8 nibble bytes per row.
-            // raw_0 = rows 0-3 (8 bytes each), raw_1 = rows 4-7 (8 bytes each).
-            let base = p.qs.as_ptr().add(sb * 256);
-
-            let mut acc0_lo = zero;
-            let mut acc1_lo = zero;
-            let mut acc0_hi = zero;
-            let mut acc1_hi = zero;
-
-            for i in 0..4usize {
-                let raw_0 = _mm256_loadu_si256(base.add(i * 64) as *const __m256i);
-                let raw_1 = _mm256_loadu_si256(base.add(i * 64 + 32) as *const __m256i);
-
-                let lo_0 = _mm256_and_si256(raw_0, m4b);
-                let lo_1 = _mm256_and_si256(raw_1, m4b);
-                let hi_0 = _mm256_and_si256(_mm256_srli_epi16(raw_0, 4), m4b);
-                let hi_1 = _mm256_and_si256(_mm256_srli_epi16(raw_1, 4), m4b);
-
-                // unpacklo: [r0_b0..3, r4_b0..3, r0_b4..7, r4_b4..7, r2_b0..3, r6_b0..3, r2_b4..7, r6_b4..7]
-                // unpackhi: [r1_b0..3, r5_b0..3, r1_b4..7, r5_b4..7, r3_b0..3, r7_b0..3, r3_b4..7, r7_b4..7]
-                let lo_up0 = _mm256_unpacklo_epi32(lo_0, lo_1);
-                let lo_up1 = _mm256_unpackhi_epi32(lo_0, lo_1);
-                let hi_up0 = _mm256_unpacklo_epi32(hi_0, hi_1);
-                let hi_up1 = _mm256_unpackhi_epi32(hi_0, hi_1);
-
-                // Activation for lo nibbles: 8 bytes broadcast as [a0..3, a0..3, a4..7, a4..7] x 2.
-                // lo nibble byte j of a row pairs with Q8K[j] = y.qs[sb*64 + i*8 + j%8].
-                let act_lo_xmm =
-                    _mm_loadl_epi64(y.qs.as_ptr().add(sb * 64 + i * 8) as *const __m128i);
-                let act_lo_ymm =
-                    _mm256_broadcastsi128_si256(_mm_unpacklo_epi32(act_lo_xmm, act_lo_xmm));
-
-                acc0_lo = _mm256_dpbusd_epi32(acc0_lo, lo_up0, act_lo_ymm);
-                acc1_lo = _mm256_dpbusd_epi32(acc1_lo, lo_up1, act_lo_ymm);
-
-                // Activation for hi nibbles: hi nibble byte j pairs with Q8K[j+128-sb_base]
-                // = y.qs[sb*64 + 32 + i*8 + j%8].
-                let act_hi_xmm =
-                    _mm_loadl_epi64(y.qs.as_ptr().add(sb * 64 + 32 + i * 8) as *const __m128i);
-                let act_hi_ymm =
-                    _mm256_broadcastsi128_si256(_mm_unpacklo_epi32(act_hi_xmm, act_hi_xmm));
-
-                acc0_hi = _mm256_dpbusd_epi32(acc0_hi, hi_up0, act_hi_ymm);
-                acc1_hi = _mm256_dpbusd_epi32(acc1_hi, hi_up1, act_hi_ymm);
-            }
-
-            // Collapse: acc0_lo = [r0a, r4a, r0b, r4b, r2a, r6a, r2b, r6b] (a=first4 bytes, b=second4).
-            // perm_collapse -> [r0a, r0b, r4a, r4b, r2a, r2b, r6a, r6b].
-            // hadd(perm(acc0), perm(acc1)) -> [r0, r4, r1, r5, r2, r6, r3, r7] (per-row sums).
-            let acc_lo = _mm256_hadd_epi32(
-                _mm256_permutevar8x32_epi32(acc0_lo, perm_collapse),
-                _mm256_permutevar8x32_epi32(acc1_lo, perm_collapse),
-            );
-            let acc_hi = _mm256_hadd_epi32(
-                _mm256_permutevar8x32_epi32(acc0_hi, perm_collapse),
-                _mm256_permutevar8x32_epi32(acc1_hi, perm_collapse),
-            );
-
-            // Apply per-row scale via 32-bit multiply (no i16 saturation risk).
-            let scaled = _mm256_add_epi32(
-                _mm256_mullo_epi32(acc_lo, scale_lo_vec),
-                _mm256_mullo_epi32(acc_hi, scale_hi_vec),
-            );
-            iacc_b = _mm256_add_epi32(iacc_b, scaled);
-
-            // Min correction: madd produces [r0..r7] natural order. Reorder to
-            // [r0,r4,r1,r5,...] so finalpermutemask produces [r0..r7] for both iacc_b and iacc_min_b.
-            let q8s_sb = _mm256_shuffle_epi32(q8s, 0);
-            let iacc_min_sb = _mm256_madd_epi16(q8s_sb, mins_01);
-            q8s = _mm256_bsrli_epi128(q8s, 4);
-            iacc_min_b = _mm256_add_epi32(
-                iacc_min_b,
-                _mm256_permutevar8x32_epi32(iacc_min_sb, perm_min_reorder),
-            );
-        }
-
-        acc_row = _mm256_fmadd_ps(
-            _mm256_cvtepi32_ps(iacc_b),
-            _mm256_mul_ps(col_scale_f32, row_scale_f32),
-            acc_row,
-        );
-        acc_min_rows = _mm256_fmadd_ps(
-            _mm256_cvtepi32_ps(iacc_min_b),
-            _mm256_mul_ps(col_dmin_f32, row_scale_f32),
-            acc_min_rows,
-        );
-    }
-
-    // Both acc_row and acc_min_rows are in [r0,r4,r1,r5,r2,r6,r3,r7] order.
-    // finalpermutemask maps this to [r0..r7].
-    acc_row = _mm256_permutevar8x32_ps(acc_row, finalpermutemask);
-    acc_min_rows = _mm256_permutevar8x32_ps(acc_min_rows, finalpermutemask);
-
-    let result = _mm256_sub_ps(acc_row, acc_min_rows);
-    let mut out = [0.0f32; 8];
-    _mm256_storeu_ps(out.as_mut_ptr(), result);
-    out
-}
-
-/// Dispatch: 8-wide Q4KxQ8K GEMV. Prefers VNNI (dpbusd) on capable CPUs, falls back to
-/// AVX2+F16C (maddubs), then scalar.
 #[inline(always)]
-#[allow(unreachable_code)]
-pub fn gemv_q4k_8x8_dispatch(
-    nb: usize,
-    packed: &[super::blocks::BlockQ4Kx8],
-    act: &[BlockQ8K],
-) -> [f32; 8] {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avxvnni") || is_x86_feature_detected!("avx512vnni") {
-        if is_x86_feature_detected!("avx2") {
-            return unsafe { gemv_q4k_8x8_vnni(nb, packed, act) };
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
-        return unsafe { gemv_q4k_8x8_avx2(nb, packed, act) };
-    }
-    gemv_q4k_8x8_scalar(nb, packed, act)
+#[cfg(target_arch = "x86_64")]
+unsafe fn mul_add_epi8(x: __m256i, y: __m256i) -> __m256i {
+    // quants.c:69: this exact helper body. abs(x) fits u8 (kvalues range),
+    // sign(y, x) keeps i8, and the pair bound above stays unsaturated.
+    _mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(y, x))
 }
 
-/// Scalar fallback for `gemv_q4k_8x8`. Deinterleaves packed data and calls the
-/// standard single-row dot product 8 times. Correct but not optimised.
-pub fn gemv_q4k_8x8_scalar(
-    nb: usize,
-    packed: &[super::blocks::BlockQ4Kx8],
-    act: &[BlockQ8K],
-) -> [f32; 8] {
-    let mut results = [0.0f32; 8];
-    // Deinterleave qs back to per-row, then run the scalar dot product.
-    let mut row_qs = [[0u8; 128]; 8];
-    for b in 0..nb {
-        let p = &packed[b];
-        let y = &act[b];
+// ggml_vec_dot_iq4_nl_q8_0, quants.c:4071-4098 (AVX2 section) at the pin.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_iq4_nl_q8_0_avx2(n: usize, x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
+    use super::iq_tables::KVALUES_IQ4NL;
+    let nb = n / 32;
+    let mut ib = 0usize;
+    let mut sumf;
+    let values128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let m4b = _mm_set1_epi8(0x0f);
+    let mone = _mm256_set1_epi16(1);
 
-        // Deinterleave nibble bytes.
-        for i in 0..128usize {
-            let row = i % 8;
-            let byte_off = (i / 8) * 8;
-            let src_off = i * 8;
-            row_qs[row][byte_off..byte_off + 8].copy_from_slice(&p.qs[src_off..src_off + 8]);
-        }
-
-        for r in 0..8 {
-            let d = f16_to_f32(p.d[r]) * y.d;
-            let dmin = f16_to_f32(p.dmin[r]) * y.d;
-
-            // Extract per-row scales from the interleaved scale format.
-            // Each sub-block sb stores 12 bytes at p.scales[24*sb] (utmp_0) and
-            // p.scales[12+24*sb] (utmp_1). After KMASK decode, byte r%4 of utmp_0[r/4]
-            // is the scale for row r in this sub-block.
-            const KMASK1: u32 = 0x3f3f3f3f;
-            const KMASK2: u32 = 0x0f0f0f0f;
-            const KMASK3: u32 = 0x03030303;
-
-            let mut sumi = 0i32;
-            let mut mins_sum = 0i32;
-
-            // Compute bsums for this block (pair of adjacent bsums -> per-scale-group sum).
-            let bsums: Vec<i32> = (0..8)
-                .map(|k| y.bsums[2 * k] as i32 + y.bsums[2 * k + 1] as i32)
-                .collect();
-
-            for sb in 0..4usize {
-                let mut utmp_0 = [0u32; 4];
-                let mut utmp_1 = [0u32; 4];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        p.scales.as_ptr().add(24 * sb),
-                        utmp_0.as_mut_ptr() as *mut u8,
-                        12,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        p.scales.as_ptr().add(12 + 24 * sb),
-                        utmp_1.as_mut_ptr() as *mut u8,
-                        12,
-                    );
-                }
-                utmp_0[3] = ((utmp_0[2] >> 4) & KMASK2) | (((utmp_0[1] >> 6) & KMASK3) << 4);
-                let uaux_0 = utmp_0[1] & KMASK1;
-                utmp_0[1] = (utmp_0[2] & KMASK2) | (((utmp_0[0] >> 6) & KMASK3) << 4);
-                utmp_0[2] = uaux_0;
-                utmp_0[0] &= KMASK1;
-
-                utmp_1[3] = ((utmp_1[2] >> 4) & KMASK2) | (((utmp_1[1] >> 6) & KMASK3) << 4);
-                let uaux_1 = utmp_1[1] & KMASK1;
-                utmp_1[1] = (utmp_1[2] & KMASK2) | (((utmp_1[0] >> 6) & KMASK3) << 4);
-                utmp_1[2] = uaux_1;
-                utmp_1[0] &= KMASK1;
-
-                // Extract scale and min for row r from the decoded utmp arrays.
-                let sc_lo = ((utmp_0[r / 4] >> (8 * (r % 4))) & 0xFF) as i32;
-                let sc_hi = ((utmp_1[r / 4] >> (8 * (r % 4))) & 0xFF) as i32;
-                let mn_lo = ((utmp_0[2 + r / 4] >> (8 * (r % 4))) & 0xFF) as i32;
-                let mn_hi = ((utmp_1[2 + r / 4] >> (8 * (r % 4))) & 0xFF) as i32;
-
-                // Min correction for this sb pair.
-                mins_sum += mn_lo * bsums[2 * sb] + mn_hi * bsums[2 * sb + 1];
-
-                // Nibble dot product for lower sub-block (lo nibbles x act[sb*64..+32]).
-                let qs_base = sb * 32;
-                let q8_base = sb * 64;
-                for k in 0..32usize {
-                    let nibble = row_qs[r][qs_base + k];
-                    let lo = (nibble & 0x0F) as i32;
-                    sumi += sc_lo * lo * (y.qs[q8_base + k] as i32);
-                }
-                // Upper sub-block (hi nibbles x act[sb*64+32..+64]).
-                for k in 0..32usize {
-                    let nibble = row_qs[r][qs_base + k];
-                    let hi = (nibble >> 4) as i32;
-                    sumi += sc_hi * hi * (y.qs[q8_base + 32 + k] as i32);
-                }
-            }
-
-            results[r] += d * sumi as f32 - dmin * mins_sum as f32;
-        }
+    let mut accum1 = _mm256_setzero_ps();
+    let mut accum2 = _mm256_setzero_ps();
+    while ib + 1 < nb {
+        let q4bits_1 = _mm_loadu_si128(x[ib].qs.as_ptr() as *const __m128i);
+        let q4bits_2 = _mm_loadu_si128(x[ib + 1].qs.as_ptr() as *const __m128i);
+        let q8b_1 = _mm256_loadu_si256(y[ib].qs.as_ptr() as *const __m256i);
+        let q8b_2 = _mm256_loadu_si256(y[ib + 1].qs.as_ptr() as *const __m256i);
+        let q4b_1 = _mm256_set_m128i(
+            _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b)),
+            _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_1, m4b)),
+        );
+        let q4b_2 = _mm256_set_m128i(
+            _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b)),
+            _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b)),
+        );
+        let p16_1 = mul_add_epi8(q4b_1, q8b_1);
+        let p16_2 = mul_add_epi8(q4b_2, q8b_2);
+        let p_1 = _mm256_madd_epi16(p16_1, mone);
+        let p_2 = _mm256_madd_epi16(p16_2, mone);
+        accum1 = _mm256_fmadd_ps(
+            _mm256_set1_ps(f16_to_f32(y[ib].d) * f16_to_f32(x[ib].d)),
+            _mm256_cvtepi32_ps(p_1),
+            accum1,
+        );
+        accum2 = _mm256_fmadd_ps(
+            _mm256_set1_ps(f16_to_f32(y[ib + 1].d) * f16_to_f32(x[ib + 1].d)),
+            _mm256_cvtepi32_ps(p_2),
+            accum2,
+        );
+        ib += 2;
     }
-    results
+    sumf = hsum_f32_8(_mm256_add_ps(accum1, accum2));
+
+    // Upstream's scalar tail loop (the shared #endif block): the odd block.
+    while ib < nb {
+        let d = f16_to_f32(y[ib].d) * f16_to_f32(x[ib].d);
+        let mut sumi1 = 0i32;
+        let mut sumi2 = 0i32;
+        for j in 0..16 {
+            sumi1 += y[ib].qs[j] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] & 0xf) as usize] as i32;
+            sumi2 += y[ib].qs[j + 16] as i32 * KVALUES_IQ4NL[(x[ib].qs[j] >> 4) as usize] as i32;
+        }
+        sumf += d * (sumi1 + sumi2) as f32;
+        ib += 1;
+    }
+    sumf
+}
+
+// ggml_vec_dot_iq4_xs_q8_K, quants.c:4146-4181 (AVX2 section) at the pin.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn vec_dot_iq4_xs_q8_k_avx2(n: usize, x: &[BlockIQ4XS], y: &[BlockQ8K]) -> f32 {
+    use super::iq_tables::KVALUES_IQ4NL;
+    let nb = n / 256;
+    let values128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let m4b = _mm_set1_epi8(0x0f);
+
+    let mut accum = _mm256_setzero_ps();
+    for ibl in 0..nb {
+        let mut qs = x[ibl].qs.as_ptr();
+        let mut q8 = y[ibl].qs.as_ptr();
+        let mut sh = x[ibl].scales_h;
+        let mut sumi1 = _mm256_setzero_si256();
+        let mut sumi2 = _mm256_setzero_si256();
+        for ib in (0..8usize).step_by(2) {
+            let q4bits_1 = _mm_loadu_si128(qs as *const __m128i);
+            qs = qs.add(16);
+            let q4bits_2 = _mm_loadu_si128(qs as *const __m128i);
+            qs = qs.add(16);
+            let q8b_1 = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let q8b_2 = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let q4b_1 = _mm256_set_m128i(
+                _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b)),
+                _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_1, m4b)),
+            );
+            let q4b_2 = _mm256_set_m128i(
+                _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b)),
+                _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_2, m4b)),
+            );
+            let p16_1 = mul_add_epi8(q4b_1, q8b_1);
+            let p16_2 = mul_add_epi8(q4b_2, q8b_2);
+            // The exact int16 scale extraction upstream uses ((...) | ((sh << k) & 0x30)) - 32:
+            // sh's consumed bits are its low 2 per sub-block, so the u16
+            // wrap of the shift never reaches the 0x30 mask (C's int
+            // promotion and this form agree on bits 4-5).
+            let ls1 = ((((x[ibl].scales_l[ib / 2] & 0xf) as i32) | (((sh as i32) << 4) & 0x30))
+                - 32) as i16;
+            let ls2 = ((((x[ibl].scales_l[ib / 2] >> 4) as i32) | (((sh as i32) << 2) & 0x30))
+                - 32) as i16;
+            sh >>= 4;
+            let p_1 = _mm256_madd_epi16(p16_1, _mm256_set1_epi16(ls1));
+            let p_2 = _mm256_madd_epi16(p16_2, _mm256_set1_epi16(ls2));
+            sumi1 = _mm256_add_epi32(p_1, sumi1);
+            sumi2 = _mm256_add_epi32(p_2, sumi2);
+        }
+        accum = _mm256_fmadd_ps(
+            _mm256_set1_ps(f16_to_f32(x[ibl].d) * y[ibl].d),
+            _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)),
+            accum,
+        );
+    }
+    hsum_f32_8(accum)
 }
 
 /// Scalar 4-activation x 8-weight-row GEMM for Q4Kx8 weights and Q8Kx4 activations.
@@ -2385,8 +2224,19 @@ mod tests {
         let scalar = vec_dot::vec_dot_q4_0_q8_0(32, &[w], &act_q8);
         let avx2 = unsafe { vec_dot_q4_0_q8_0_avx2(32, &[w], &act_q8) };
 
-        let diff = (scalar - avx2).abs();
-        assert!(diff < 0.01, "scalar={scalar}, avx2={avx2}, diff={diff}");
+        // Registry-grade band (wave-1 step 5): the grader convention of
+        // kernel-verify's compare_vec_dot at the documented class tolerance
+        // (measured <= 3.1e-7 on random data; 1e-4 = the regression band,
+        // two-plus orders above). Was a loose abs 0.01 before.
+        let rel_err = if scalar.abs() > 1e-6 {
+            (scalar - avx2).abs() / scalar.abs()
+        } else {
+            (scalar - avx2).abs()
+        };
+        assert!(
+            rel_err <= 1e-4,
+            "scalar={scalar}, avx2={avx2}, rel_err={rel_err}"
+        );
     }
 
     #[test]
@@ -2402,8 +2252,382 @@ mod tests {
         let scalar = vec_dot::vec_dot_q8_0_q8_0(32, &blocks, &blocks);
         let avx2 = unsafe { vec_dot_q8_0_q8_0_avx2(32, &blocks, &blocks) };
 
-        let diff = (scalar - avx2).abs();
-        assert!(diff < 0.01, "scalar={scalar}, avx2={avx2}, diff={diff}");
+        // Registry-grade band (wave-1 step 5) -- see avx2_q4_0_matches_scalar.
+        let rel_err = if scalar.abs() > 1e-6 {
+            (scalar - avx2).abs() / scalar.abs()
+        } else {
+            (scalar - avx2).abs()
+        };
+        assert!(
+            rel_err <= 1e-4,
+            "scalar={scalar}, avx2={avx2}, rel_err={rel_err}"
+        );
+    }
+
+    // -- The CONSTRUCTED COUNTEREXAMPLES (wave-1 step 5, the quantize.rs:587
+    // precedent): the AVX2-vs-scalar reassociation class is REAL, not merely
+    // measured-small. Mechanism: the scalar arm sums each block's FULL i32
+    // dot (exact) and accumulates per-block f32 terms sequentially; the
+    // AVX2 arm keeps EIGHT per-lane f32 chains (fmadd of the lane's i32
+    // partial per block) and only combines lanes at the final hsum. Block A
+    // below cancels WITHIN itself (S_A = 0) but spreads +M / -M across
+    // lanes 0 / 1; block B adds a tiny lane-0 term. The scalar sees the
+    // cancellation early (t_A = 0) and keeps block B's term; the AVX2 lane
+    // chain absorbs it by rounding (d_A*M sits at [2^24, 2^25) where the
+    // ulp is 2 and RNE ties d_A*M + 1 back to d_A*M), then the lanes
+    // cancel EXACTLY -- scalar 1.0, AVX2 0.0, identical input bits.
+
+    #[test]
+    fn avx2_q4_0_lane_reassociation_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+
+        // Block A: bytes 0-3 = 0xFF -> elements 0,1,16,17 (nibble 15 =
+        // value +7) hit lane 0 against act +127s, elements 2,3,18,19 hit
+        // lane 1 against act -127s: lane partials +3556 / -3556, block sum
+        // 0. d_A = 8192 makes lane 0 exactly 8192*3556 = 29130752 (sig
+        // 14565376, EVEN -- the RNE tie in block B rounds back down to it).
+        let mut a_qs = [0u8; 16];
+        a_qs[0] = 0xFF;
+        a_qs[1] = 0xFF;
+        a_qs[2] = 0xFF;
+        a_qs[3] = 0xFF;
+        let block_a = BlockQ4_0 {
+            d: f32_to_f16(8192.0),
+            qs: a_qs,
+        };
+        let mut a_act = [0i8; 32];
+        for j in [0, 1, 16, 17] {
+            a_act[j] = 127;
+        }
+        for j in [2, 3, 18, 19] {
+            a_act[j] = -127;
+        }
+        let act_a = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: a_act,
+        };
+
+        // Block B: element 0 = nibble 9 -> value 1, act element 0 = 1:
+        // block sum 1, all in lane 0. Scale product 1.
+        let mut b_qs = [0x88u8; 16];
+        b_qs[0] = 0x89; // el0 = 9 (value 1), el16 = 8 (value 0)
+        let block_b = BlockQ4_0 {
+            d: f32_to_f16(1.0),
+            qs: b_qs,
+        };
+        let mut b_act = [0i8; 32];
+        b_act[0] = 1;
+        let act_b = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: b_act,
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_q4_0_q8_0(64, &x, &y);
+        let avx2 = unsafe { vec_dot_q4_0_q8_0_avx2(64, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes cancel exactly"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    #[test]
+    fn avx2_q8_0_lane_reassociation_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+
+        // Block A: weight 127 at elements 0,1,16,17 vs act 127 (lane 0 =
+        // +64516) and at elements 2,3,18,19 vs act -127 (lane 1 = -64516);
+        // block sum 0. d_A = 512 -> lane 0 exactly 512*64516 = 33032192
+        // (sig 16516096, EVEN).
+        let mut w_qs = [0i8; 32];
+        let mut a_qs = [0i8; 32];
+        for j in [0, 1, 16, 17] {
+            w_qs[j] = 127;
+            a_qs[j] = 127;
+        }
+        for j in [2, 3, 18, 19] {
+            w_qs[j] = 127;
+            a_qs[j] = -127;
+        }
+        let block_a = BlockQ8_0 {
+            d: f32_to_f16(512.0),
+            qs: w_qs,
+        };
+        let act_a = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: a_qs,
+        };
+
+        // Block B: weight[0] = 1, act[0] = 1: block sum 1 in lane 0.
+        let mut w2_qs = [0i8; 32];
+        w2_qs[0] = 1;
+        let block_b = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: w2_qs,
+        };
+        let mut a2_qs = [0i8; 32];
+        a2_qs[0] = 1;
+        let act_b = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: a2_qs,
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_q8_0_q8_0(64, &x, &y);
+        let avx2 = unsafe { vec_dot_q8_0_q8_0_avx2(64, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes cancel exactly"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    // -- The IQ decode-leg tests (2026-12-10) --------------------------------
+    //
+    // CEs: the steps-5-8 construction applied to the LUT formats. Block A
+    // cancels WITHIN the scalar's integer fold (block sum 0 exact) while
+    // spreading +K/-K across AVX2 lanes 0/1 (K = 113*100 = 11300, the
+    // kvalues[15]=113 x act 100 pair; 8192*K = 92569600 sits in [2^26,
+    // 2^27) where the f32 ulp is 8, so block B's lane-0 term of 1.0 --
+    // 1/8 ulp -- rounds BACK into the lane magnitude); the lanes then
+    // cancel exactly while the scalar kept block B's 1.0. IQ4_XS's block
+    // A additionally exercises the integer ls path (raw scale 33 -> ls-32
+    // = +1) where the scalar rounds d*(ls-32) per sub-block and the AVX2
+    // body keeps ls exact -- both produce 0 for the cancelled block.
+
+    #[test]
+    fn avx2_iq4_nl_lane_reassociation_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        use super::super::iq_tables::KVALUES_IQ4NL;
+
+        // Block A: element 0 = kvalue 113 x act 100 (lane 0), element 4 =
+        // kvalue 113 x act -100 (lane 1); block integer sum 0, d_A = 8192.
+        let mut a_qs = [0u8; 16];
+        a_qs[0] = 0x0F; // element 0 low nibble -> kvalues[15] = 113
+        a_qs[4] = 0x0F; // element 4 low nibble -> kvalues[15] = 113
+        let block_a = BlockIQ4NL {
+            d: f32_to_f16(8192.0),
+            qs: a_qs,
+        };
+        let mut a_act = [0i8; 32];
+        a_act[0] = 100;
+        a_act[4] = -100;
+        let act_a = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: a_act,
+        };
+
+        // Block B: element 0 = kvalue 1 (nibble 8) x act 1: block sum 1,
+        // all in lane 0. Scale product 1.
+        let mut b_qs = [0u8; 16];
+        b_qs[0] = 0x08;
+        let block_b = BlockIQ4NL {
+            d: f32_to_f16(1.0),
+            qs: b_qs,
+        };
+        let mut b_act = [0i8; 32];
+        b_act[0] = 1;
+        let act_b = BlockQ8_0 {
+            d: f32_to_f16(1.0),
+            qs: b_act,
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_iq4_nl_q8_0(64, &x, &y);
+        let avx2 = unsafe { vec_dot_iq4_nl_q8_0_avx2(64, &x, &y) };
+
+        // Construction sanity: the block-A cancellation is integer-exact
+        // per the scalar's own fold (both CE halves depend on it).
+        let mut k_sum = 0i32;
+        for j in 0..16 {
+            k_sum += a_act[j] as i32 * KVALUES_IQ4NL[(a_qs[j] & 0xf) as usize] as i32;
+            k_sum += a_act[j + 16] as i32 * KVALUES_IQ4NL[(a_qs[j] >> 4) as usize] as i32;
+        }
+        assert_eq!(k_sum, 0, "CE construction: block A must cancel exactly");
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes cancel exactly"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    #[test]
+    fn avx2_iq4_xs_subblock_fold_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+
+        let a_scales_l = [0x01u8, 0, 0, 0];
+        let a_scales_h = 0x0002u16; // raw ls1 = 0x21 = 33 -> (ls1 - 32) = +1
+        let mut a_qs = [0u8; 128];
+        a_qs[0] = 0x0F; // sub-block 0 element 0 -> kvalues[15] = 113
+        a_qs[4] = 0x0F; // sub-block 0 element 4 -> kvalues[15] = 113
+        let block_a = BlockIQ4XS {
+            d: f32_to_f16(8192.0),
+            scales_h: a_scales_h,
+            scales_l: a_scales_l,
+            qs: a_qs,
+        };
+        let mut a_act = [0i8; 256];
+        a_act[0] = 100;
+        a_act[4] = -100;
+        let act_a = BlockQ8K {
+            d: 1.0,
+            qs: a_act,
+            bsums: [0i16; 16],
+        };
+
+        let mut b_qs = [0u8; 128];
+        b_qs[0] = 0x08; // sub-block 0 element 0 -> kvalues[8] = +1
+        let block_b = BlockIQ4XS {
+            d: f32_to_f16(1.0),
+            scales_h: a_scales_h,
+            scales_l: a_scales_l,
+            qs: b_qs,
+        };
+        let mut b_act = [0i8; 256];
+        b_act[0] = 1;
+        let act_b = BlockQ8K {
+            d: 1.0,
+            qs: b_act,
+            bsums: [0i16; 16],
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_iq4_xs_q8_k(512, &x, &y);
+        let avx2 = unsafe { vec_dot_iq4_xs_q8_k_avx2(512, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0 across blocks, lanes cancel"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    fn iq4_band_check(
+        scalar: f32,
+        avx2: f32,
+        tag: &str,
+    ) {
+        let rel_err = if scalar.abs() > 1e-6 {
+            (scalar - avx2).abs() / scalar.abs()
+        } else {
+            (scalar - avx2).abs()
+        };
+        assert!(
+            rel_err <= 1e-4,
+            "{tag}: scalar={scalar}, avx2={avx2}, rel_err={rel_err}"
+        );
+    }
+
+    /// Deterministic random-ish IQ4_NL data at EVEN and ODD block counts
+    /// (the odd count exercises the upstream scalar-tail block of the
+    /// AVX2 body -- a region the CEs never reach).
+    #[test]
+    fn avx2_iq4_nl_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        for nb in [16usize, 5] {
+            let n = nb * 32;
+            let x: Vec<BlockIQ4NL> = (0..nb)
+                .map(|b| {
+                    let d = f32_to_f16(0.01 + ((b * 37) % 99) as f32 / 200.0);
+                    let qs = std::array::from_fn(|j| (b * 31 + j * 7 + 5) as u8);
+                    BlockIQ4NL { d, qs }
+                })
+                .collect();
+            let src: Vec<f32> = (0..n)
+                .map(|i| ((i as i32 * 13 % 251 - 125) as f32) / 125.0)
+                .collect();
+            let mut y = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; nb];
+            quantize_row_q8_0(&src, &mut y);
+
+            let scalar = vec_dot::vec_dot_iq4_nl_q8_0(n, &x, &y);
+            let avx2 = unsafe { vec_dot_iq4_nl_q8_0_avx2(n, &x, &y) };
+            iq4_band_check(scalar, avx2, &format!("iq4_nl nb={nb}"));
+        }
+    }
+
+    /// Deterministic random-ish IQ4_XS data at 1 and 4 superblocks (the
+    /// single-block shape exercises one full 8-sub-block sweep).
+    #[test]
+    fn avx2_iq4_xs_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        for nb in [1usize, 4] {
+            let n = nb * 256;
+            let x: Vec<BlockIQ4XS> = (0..nb)
+                .map(|b| {
+                    let d = f32_to_f16(0.01 + ((b * 41) % 97) as f32 / 200.0);
+                    let scales_h = ((b * 131 + 17) & 0xFFFF) as u16;
+                    let scales_l =
+                        [(b * 29 + 3) as u8, (b * 43 + 11) as u8, (b * 17 + 1) as u8, 0];
+                    let qs = std::array::from_fn(|j| (b * 251 + j * 5 + 3) as u8);
+                    BlockIQ4XS {
+                        d,
+                        scales_h,
+                        scales_l,
+                        qs,
+                    }
+                })
+                .collect();
+            let src: Vec<f32> = (0..n)
+                .map(|i| ((i as i32 * 29 % 249 - 124) as f32) / 124.0)
+                .collect();
+            let mut y = vec![
+                BlockQ8K {
+                    d: 0.0,
+                    qs: [0i8; 256],
+                    bsums: [0i16; 16],
+                };
+                nb
+            ];
+            quantize_row_q8_k(&src, &mut y);
+
+            let scalar = vec_dot::vec_dot_iq4_xs_q8_k(n, &x, &y);
+            let avx2 = unsafe { vec_dot_iq4_xs_q8_k_avx2(n, &x, &y) };
+            iq4_band_check(scalar, avx2, &format!("iq4_xs nb={nb}"));
+        }
     }
 
     #[test]
@@ -2588,6 +2812,900 @@ mod tests {
         };
         assert!(rel < 0.05, "scalar={scalar}, avx2={avx2}, rel_err={rel}");
     }
+
+    /// The Q6_K lane-reassociation counterexample (wave-1 step 7; the
+    /// step-5 recipe adapted to THIS body's lane assignment -- sumi lane
+    /// k takes elements {16g+2k, 16g+2k+1} of each 16-element scale
+    /// group, while the scalar registry twin's lane l takes elements
+    /// {16g+l, 16g+8+l}). Elements 0 and 8 share the SCALAR lane 0
+    /// (integer cancellation aux32[0] = 0) but land in DIFFERENT AVX2
+    /// lanes (0 and 4: 28*127 = 3556 and -28*127 = -3556). Block A
+    /// (sc0=1, activations +127 at both, d = 65536) leaves the scalar
+    /// untouched and the AVX2 lanes at +-65536*3556 = +-233046016
+    /// ([2^27, 2^28), spacing 16). Block B adds a single lane-0 term
+    /// of 1 (element 0: value +1 = code 33, activation 1, d = 1): the
+    /// scalar keeps 1.0; the AVX2 lane-0 fmadd of 233046016 + 1 rounds
+    /// strictly back to 233046016 (absorbed), and lanes 0/4 cancel at
+    /// the hsum. Scalar 1.0, AVX2 0.0, identical bits. (The Q6_K form
+    /// of the step-6 friction lesson: the DEQUANT VALUE is the 6-bit
+    /// code MINUS 32 -- value +28 is code 60, qh field 3, not field 1.)
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx2_q6_k_lane_reassociation_counterexample() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+
+        // Block A: sc0 = 1, everything else zero.
+        let mut a_ql = [0u8; 128];
+        a_ql[0] = 0x0C; // element 0: low nibble 12 -> code 60 with the qh field
+        a_ql[8] = 0x04; // element 8: low nibble 4 -> code 4 (value -28)
+        let mut a_qh = [0u8; 64];
+        a_qh[0] = 0x03; // element 0's high 2 bits: code 60 -> value +28
+        let mut a_scales = [0i8; 16];
+        a_scales[0] = 1;
+        let block_a = BlockQ6K {
+            d: f32_to_f16(1.0), // d_A = f16(d) * y.d = 65536
+            ql: a_ql,
+            qh: a_qh,
+            scales: a_scales,
+        };
+        let mut a_act = [0i8; 256];
+        a_act[0] = 127;
+        a_act[8] = 127;
+        let act_a = BlockQ8K {
+            d: 65536.0,
+            qs: a_act,
+            bsums: [0i16; 16], // this body never reads bsums
+        };
+
+        // Block B: single lane-0 term of 1.
+        let mut b_ql = [0u8; 128];
+        b_ql[0] = 0x01;
+        let mut b_qh = [0u8; 64];
+        b_qh[0] = 0x02; // element 0: code 33 -> value +1
+        let mut b_scales = [0i8; 16];
+        b_scales[0] = 1;
+        let block_b = BlockQ6K {
+            d: f32_to_f16(1.0), // d_B = 1
+            ql: b_ql,
+            qh: b_qh,
+            scales: b_scales,
+        };
+        let mut b_act = [0i8; 256];
+        b_act[0] = 1;
+        let act_b = BlockQ8K {
+            d: 1.0,
+            qs: b_act,
+            bsums: [0i16; 16],
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_q6_k_q8_k(512, &x, &y);
+        let avx2 = unsafe { vec_dot_q6_k_q8_k_avx2(512, &x, &y) };
+
+        assert_eq!(scalar, 1.0, "scalar arm: block A cancels, block B survives");
+        assert_eq!(
+            avx2, 0.0,
+            "avx2 arm: block B absorbed into lane 0, lanes 0/4 cancel exactly"
+        );
+        assert_eq!(
+            avx2.to_bits(),
+            0.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    /// Seeded-random-fixture arm of the Q6_K pair at the documented 1e-4
+    /// regression band (decode/prefill-scale coverage lives in
+    /// kernel-verify's vec_dot_q6_k_avx2_vs_scalar_registry).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx2_q6_k_vs_scalar_random_fixture() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            eprintln!("SKIP: host lacks AVX2+FMA");
+            return;
+        }
+        use rand::Rng;
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x6_EED);
+
+        let x: Vec<BlockQ6K> = (0..8)
+            .map(|_| BlockQ6K {
+                d: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                ql: std::array::from_fn(|_| rng.random::<u8>()),
+                qh: std::array::from_fn(|_| rng.random::<u8>()),
+                scales: std::array::from_fn(|_| rng.random::<u8>() as i8),
+            })
+            .collect();
+        let src: Vec<f32> = (0..2048)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect();
+        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        quantize_row_q8_k(&src, &mut y);
+
+        let scalar = vec_dot::vec_dot_q6_k_q8_k(2048, &x, &y);
+        let avx2 = unsafe { vec_dot_q6_k_q8_k_avx2(2048, &x, &y) };
+
+        let mad = (scalar - avx2).abs();
+        let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+        assert!(
+            rel <= 1e-4,
+            "q6_k avx2 vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
+        );
+        eprintln!("q6_k mixed-twin random fixture: rel={rel:.3e}");
+
+        // The vnni body (the dispatch-preferred arm on avx-vnni hosts,
+        // runtime-probed) at the same band -- covered by
+        // vec_dot_dispatch_vs_scalar_
+        // registry at 1-64 blocks; this pins the 8-block shape locally.
+        #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+        {
+            let vnni = unsafe { vec_dot_q6_k_q8_k_vnni(2048, &x, &y) };
+            let mad = (scalar - vnni).abs();
+            let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+            assert!(
+                rel <= 1e-4,
+                "q6_k vnni vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
+            );
+            eprintln!("q6_k vnni random fixture: rel={rel:.3e}");
+        }
+    }
+
+    /// The vnni body's INVERTED counterexample (wave-1 step 7): unlike the
+    /// other two Q6_K AVX2 bodies, `vec_dot_q6_k_q8_k_vnni` accumulates
+    /// ONE fully sequential f32 chain (per block: `sum += d * sumi` with
+    /// the whole-block i32) -- the reassociation class vs the Tier-A
+    /// scalar twin is the twin's OWN eight lanes (lane l takes elements
+    /// {16g+l, 16g+8+l}). Block A: element 0 (+28) and element 1 (-28),
+    /// both x activation +127, sc0 = 1 -- block i32 sum 0, so the vnni
+    /// term is exactly 0, but the scalar lanes 0/1 carry
+    /// +-65536*3556 = +-233046016. Block B: a single lane-0 term of 1
+    /// (element 0: value +1, activation 1, d = 1) -- the vnni chain
+    /// keeps it (0.0 + 1.0); the scalar lane-0 chain ABSORBS it
+    /// (233046016 + 1 rounds back to 233046016 at the spacing-16 region
+    /// [2^27, 2^28)), and the lanes cancel at the final hsum. Scalar
+    /// 0.0, vnni 1.0, identical bits.
+    #[test]
+    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    fn vnni_q6_k_single_chain_reassociation_counterexample() {
+        let f16 = |v: f32| f32_to_f16(v);
+
+        // Block A: sc0 = 1.
+        let mut a_ql = [0u8; 128];
+        a_ql[0] = 0x0C; // element 0: low nibble 12 -> code 60 (value +28)
+        a_ql[1] = 0x04; // element 1: low nibble 4 -> code 4 (value -28)
+        let mut a_qh = [0u8; 64];
+        a_qh[0] = 0x03; // element 0's high 2 bits
+        let mut a_scales = [0i8; 16];
+        a_scales[0] = 1;
+        let block_a = BlockQ6K {
+            d: f16(1.0), // d_A = f16(d) * y.d = 65536
+            ql: a_ql,
+            qh: a_qh,
+            scales: a_scales,
+        };
+        let mut a_act = [0i8; 256];
+        a_act[0] = 127;
+        a_act[1] = 127;
+        let act_a = BlockQ8K {
+            d: 65536.0,
+            qs: a_act,
+            bsums: [0i16; 16],
+        };
+
+        // Block B: single lane-0 term of 1.
+        let mut b_ql = [0u8; 128];
+        b_ql[0] = 0x01;
+        let mut b_qh = [0u8; 64];
+        b_qh[0] = 0x02; // element 0: code 33 -> value +1
+        let mut b_scales = [0i8; 16];
+        b_scales[0] = 1;
+        let block_b = BlockQ6K {
+            d: f16(1.0), // d_B = 1
+            ql: b_ql,
+            qh: b_qh,
+            scales: b_scales,
+        };
+        let mut b_act = [0i8; 256];
+        b_act[0] = 1;
+        let act_b = BlockQ8K {
+            d: 1.0,
+            qs: b_act,
+            bsums: [0i16; 16],
+        };
+
+        let x = [block_a, block_b];
+        let y = [act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_q6_k_q8_k(512, &x, &y);
+        let vnni = unsafe { vec_dot_q6_k_q8_k_vnni(512, &x, &y) };
+
+        assert_eq!(scalar, 0.0, "scalar arm: lanes 0/1 carry the magnitude; block B absorbed");
+        assert_eq!(vnni, 1.0, "vnni arm: sequential chain keeps block B's 1.0");
+        assert_eq!(
+            vnni.to_bits(),
+            1.0f32.to_bits(),
+            "the class is bitwise, not tolerance-small"
+        );
+    }
+
+    /// The two-output `vec_dot_q6_k_q8_k_vnni_pair` sibling (the live
+    /// Q6kMnTiledJob batch arm on avx-vnni hosts) must be BIT-IDENTICAL
+    /// per output to running the single twice -- the pair keeps the two
+    /// sequential chains independent, so no cross-row reassociation
+    /// exists. Checked on the vnni counterexample rows AND a seeded
+    /// 8-block random fixture.
+    #[test]
+    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    fn vnni_q6_k_pair_matches_two_singles() {
+        use rand::Rng;
+        use rand::SeedableRng;
+        let f16 = |v: f32| f32_to_f16(v);
+
+        // Counterexample rows (block B of the inverted pin, doubled):
+        // x0 = x1 = [value+1 @ element 0 x act 1], y = same -> 1.0 each.
+        let mk = |v: f32| {
+            let mut ql = [0u8; 128];
+            let mut qh = [0u8; 64];
+            let mut sc = [0i8; 16];
+            let mut act = [0i8; 256];
+            match v as i32 {
+                28 => {
+                    ql[0] = 0x0C;
+                    qh[0] = 0x03;
+                    act[0] = 127;
+                }
+                1 => {
+                    ql[0] = 0x01;
+                    qh[0] = 0x02;
+                    act[0] = 1;
+                }
+                _ => {
+                    ql[4] = 0x08; // code 8 -> -24
+                    act[4] = 7;
+                }
+            }
+            sc[0] = 1;
+            let bsum = act.iter().map(|&q| q as i16).sum::<i16>();
+            let mut bsums = [0i16; 16];
+            bsums[0] = bsum;
+            (
+                BlockQ6K { d: f16(1.0), ql, qh, scales: sc },
+                BlockQ8K { d: 1.0, qs: act, bsums },
+            )
+        };
+        for v in [28.0f32, 1.0, -24.0] {
+            let (w, a) = mk(v);
+            let (p0, p1) =
+                unsafe { vec_dot_q6_k_q8_k_vnni_pair(256, std::slice::from_ref(&w), std::slice::from_ref(&w), std::slice::from_ref(&a)) };
+            let s = unsafe { vec_dot_q6_k_q8_k_vnni(256, std::slice::from_ref(&w), std::slice::from_ref(&a)) };
+            assert_eq!(p0.to_bits(), s.to_bits(), "pair x0 mismatch at v={v}");
+            assert_eq!(p1.to_bits(), s.to_bits(), "pair x1 mismatch at v={v}");
+        }
+
+        // Random fixture: 8 blocks, x0/x1 independently generated.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x6_EED);
+        let mut gen = || -> Vec<BlockQ6K> {
+            (0..8)
+                .map(|_| {
+                    let ql: [u8; 128] = std::array::from_fn(|_| rng.random::<u8>());
+                    let qh: [u8; 64] = std::array::from_fn(|_| rng.random::<u8>());
+                    let scales: [i8; 16] = std::array::from_fn(|_| rng.random::<u8>() as i8);
+                    BlockQ6K { d: f16(0.01 + rng.random::<f32>() * 0.5), ql, qh, scales }
+                })
+                .collect()
+        };
+        let x0 = gen();
+        let x1 = gen();
+        let src: Vec<f32> = (0..2048)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect();
+        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        quantize_row_q8_k(&src, &mut y);
+        let (p0, p1) = unsafe { vec_dot_q6_k_q8_k_vnni_pair(2048, &x0, &x1, &y) };
+        let s0 = unsafe { vec_dot_q6_k_q8_k_vnni(2048, &x0, &y) };
+        let s1 = unsafe { vec_dot_q6_k_q8_k_vnni(2048, &x1, &y) };
+        assert_eq!(p0.to_bits(), s0.to_bits(), "pair x0 mismatch on the fixture");
+        assert_eq!(p1.to_bits(), s1.to_bits(), "pair x1 mismatch on the fixture");
+    }
+
+    // -- The Q4_K CONSTRUCTED COUNTEREXAMPLES + identity gates (wave-1
+    // step 8). Q4_K is a min-offset encoding (no -8 nibble offset): the
+    // integer stage is exact on every arm; the classes are pure f32
+    // grouping. The twin's two classes vs the scalar twin (lane
+    // assignment + separate acc_m mins) are pinned in quants_llama's
+    // avx2_q4_k_{lane,min}_counterexample tests (this body is
+    // bit-identical to the translation); the tests below pin the vnni
+    // bodies and the pair/4x2 identities on the SAME inputs.
+
+    fn q4k_ce_block(d_weight: f32, nib: impl Fn(usize) -> u8) -> BlockQ4K {
+        let mut qs = [0u8; 128];
+        for e in 0..256 {
+            let group = e / 64;
+            let l = e % 64;
+            let (byte, low) = if l < 32 {
+                (group * 32 + l, true)
+            } else {
+                (group * 32 + l - 32, false)
+            };
+            let v = nib(e) & 0xF;
+            qs[byte] = if low {
+                qs[byte] | v
+            } else {
+                qs[byte] | (v << 4)
+            };
+        }
+        BlockQ4K {
+            d: f32_to_f16(d_weight),
+            dmin: f32_to_f16(0.0),
+            scales: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            qs,
+        }
+    }
+
+    fn q4k_ce_act(d: f32, act: impl Fn(usize) -> i8) -> BlockQ8K {
+        let mut a_act = [0i8; 256];
+        for e in 0..256 {
+            a_act[e] = act(e);
+        }
+        let mut bsums = [0i16; 16];
+        for g in 0..16 {
+            let s: i32 = a_act[g * 16..g * 16 + 16]
+                .iter()
+                .map(|&v| v as i32)
+                .sum();
+            bsums[g] = s as i16;
+        }
+        BlockQ8K {
+            d,
+            qs: a_act,
+            bsums,
+        }
+    }
+
+    /// Lane-reassociation counterexample, the vec_dot_avx2/vnni arms:
+    /// same input as quants_llama::avx2_q4_k_lane_reassociation_counter
+    /// example -- scalar 1.0, every SIMD arm 0.0 (the twin and the
+    /// translation share the class bitwise; the vnni dp-busd lane
+    /// mapping {4m..4m+3} is identical to the maddubs->madd chain's).
+    #[test]
+    fn avx2_q4_k_lane_reassociation_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        let block_a = q4k_ce_block(1.0, |e| match e {
+            0 => 7,
+            8 => 7,
+            _ => 0,
+        });
+        let act_a = q4k_ce_act(18944.0, |e| match e {
+            0 => 127,
+            8 => -127,
+            _ => 0,
+        });
+        let block_b = q4k_ce_block(1.0, |e| match e {
+            0 => 1,
+            _ => 0,
+        });
+        let act_b = q4k_ce_act(1.0, |e| match e {
+            0 => 1,
+            _ => 0,
+        });
+        let block_c = q4k_ce_block(1.0, |e| match e {
+            0 => 7,
+            8 => 7,
+            _ => 0,
+        });
+        let act_c = q4k_ce_act(18944.0, |e| match e {
+            0 => -127,
+            8 => 127,
+            _ => 0,
+        });
+        let x = [block_a, block_b, block_c];
+        let y = [act_a, act_b, act_c];
+
+        let scalar = vec_dot::vec_dot_q4_k_q8_k(768, &x, &y);
+        let twin = unsafe { vec_dot_q4_k_q8_k_avx2(768, &x, &y) };
+        // The twin is bit-identical to the quants_llama translation.
+        let translation =
+            unsafe { super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(768, &x, &y) };
+        assert_eq!(scalar, 1.0);
+        assert_eq!(twin, 0.0);
+        assert_eq!(translation, 0.0);
+        assert_eq!(twin.to_bits(), translation.to_bits());
+        assert_eq!(twin.to_bits(), 0.0f32.to_bits());
+
+        #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+        {
+            let vnni = unsafe { vec_dot_q4_k_q8_k_vnni(768, &x, &y) };
+            assert_eq!(vnni, 0.0, "vnni shares the lane grouping");
+            assert_eq!(vnni.to_bits(), 0.0f32.to_bits());
+            // The dispatch (the kernel_table TY_Q4K slot's arm,
+            // runtime-probed on non-avx512 builds) routes the same
+            // class -- EXCEPT on avx512 build hosts, where the
+            // compile-time cfg routes the avx512 SINGLE and CE-1's
+            // parity class applies (avx512 1.0 == scalar, NOT the
+            // vnni 0.0 -- found by the first kernels --lib execution
+            // on avx512 silicon, 2026-12-10i; the dispatch-4x4/pair
+            // forms keep the vnni class there).
+            let d = vec_dot_q4_k_q8_k_dispatch(768, &x, &y);
+            #[cfg(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            ))]
+            {
+                let a512 = unsafe { vec_dot_q4_k_q8_k_avx512(768, &x, &y) };
+                assert_eq!(d.to_bits(), a512.to_bits());
+                assert_eq!(a512, 1.0, "the avx512 parity class keeps b out of acc0");
+            }
+            #[cfg(not(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            )))]
+            {
+                assert_eq!(d.to_bits(), vnni.to_bits());
+            }
+            // Pair + 4x2 are bit-identical per output to the single.
+            let (p0, p1) = unsafe { vec_dot_q4_k_q8_k_vnni_pair(768, &x, &x, &y) };
+            assert_eq!(p0.to_bits(), vnni.to_bits());
+            assert_eq!(p1.to_bits(), vnni.to_bits());
+            let r = unsafe { vec_dot_q4k_q8k_4x2_vnni(768, &x, &x, &y, &y, &y, &y) };
+            for rr in 0..4 {
+                assert_eq!(r[rr][0].to_bits(), vnni.to_bits());
+                assert_eq!(r[rr][1].to_bits(), vnni.to_bits());
+            }
+        }
+    }
+
+    /// Mins-chain counterexample, the vec_dot_avx2/vnni arms: same input
+    /// as quants_llama::avx2_q4_k_mins_chain_counterexample -- scalar
+    /// -4.0 (the mins absorbed into the 2^25 boundary it crosses in the
+    /// interleaved sumf), every SIMD arm -2.0 (the mins live in a
+    /// separate accumulator that survives the exact lane cancellation).
+    #[test]
+    fn avx2_q4_k_mins_chain_counterexample() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        let mut m_scales = [0u8; 12];
+        m_scales[4] = 1; // mn0 = 1
+        let mut block_m = q4k_ce_block(1.0, |_| 0);
+        block_m.dmin = f32_to_f16(1.0);
+        block_m.scales = m_scales;
+        let mut act_m = q4k_ce_act(1.0, |_| 0);
+        act_m.bsums[0] = 2;
+
+        let block_a = q4k_ce_block(1.0, |e| match e {
+            0 => 1,
+            _ => 0,
+        });
+        let act_a = q4k_ce_act(8388609.0, |e| match e {
+            0 => 4,
+            _ => 0,
+        });
+        let block_b = q4k_ce_block(1.0, |e| match e {
+            4 => 1,
+            _ => 0,
+        });
+        let act_b = q4k_ce_act(-8388609.0, |e| match e {
+            4 => 4,
+            _ => 0,
+        });
+
+        let x = [block_m, block_a, block_b];
+        let y = [act_m, act_a, act_b];
+
+        let scalar = vec_dot::vec_dot_q4_k_q8_k(768, &x, &y);
+        let twin = unsafe { vec_dot_q4_k_q8_k_avx2(768, &x, &y) };
+        // The twin is bit-identical to the quants_llama translation.
+        let translation =
+            unsafe { super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(768, &x, &y) };
+        assert_eq!(scalar, -4.0);
+        assert_eq!(twin, -2.0);
+        assert_eq!(translation, -2.0);
+        assert_eq!(twin.to_bits(), translation.to_bits());
+        assert_eq!(twin.to_bits(), (-2.0f32).to_bits());
+
+        #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+        {
+            let vnni = unsafe { vec_dot_q4_k_q8_k_vnni(768, &x, &y) };
+            assert_eq!(
+                vnni, -2.0,
+                "vnni: sequential mins + one final subtract keeps the -2.0"
+            );
+            assert_eq!(vnni.to_bits(), (-2.0f32).to_bits());
+            let d = vec_dot_q4_k_q8_k_dispatch(768, &x, &y);
+            assert_eq!(d.to_bits(), vnni.to_bits());
+        }
+    }
+
+    /// The MINS SUB-CLASS: {twin, translation} vs {vnni} -- the twin's
+    /// 4-lane acc_m (tree join (a0+a2)+(a1+a3)) vs the vnni's fully
+    /// SEQUENTIAL mins chain. Four mins-only blocks spread the SAME
+    /// multiset {+33554436, +2, -2, -33554436} over the four acc_m
+    /// lanes in block order: the vnni chain folds them IN BLOCK ORDER
+    /// (33554436, +2 -> 33554440, -2 -> 33554440, -33554436 -> 4.0),
+    /// and the scalar twin does the same (its interleaved sumf takes
+    /// the minus of that chain, lane adds are all zero) -> both -4.0.
+    /// The twin's acc_m tree instead pairs lane 0 with lane
+    /// 2 (-33554436+2 -> ties to -33554432) and lane 1 with lane
+    /// 3 (-2+33554436 -> ties to +33554432), which cancel to 0.0 --
+    /// the SAME multiset, three different f32 foldings, and the lane
+    /// tree is the structure that drops the mins.
+    #[test]
+    fn vnni_q4_k_mins_subclass_counterexample() {
+        #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+        {
+            if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+                return;
+            }
+            // Four mins-only blocks, all main (qs/scales-sc) zero.
+            // b1: mn0=2, bsums[0]+bsums[1]=2 -> prod lane0 = 4,
+            //     dmin term = 1.0*8388609*4 = +33554436.
+            let mut s1 = [0u8; 12];
+            s1[4] = 2; // mn0 = 2
+            let mut b1 = q4k_ce_block(1.0, |_| 0);
+            b1.dmin = f32_to_f16(1.0);
+            b1.scales = s1;
+            let mut a1 = q4k_ce_act(8388609.0, |_| 0);
+            a1.bsums[0] = 2;
+
+            // b2: mn2=1, bsums[4]=2 -> prod lane1 = +2, term +2.
+            let mut s2 = [0u8; 12];
+            s2[6] = 1; // mn2 = 1
+            let mut b2 = q4k_ce_block(1.0, |_| 0);
+            b2.dmin = f32_to_f16(1.0);
+            b2.scales = s2;
+            let mut a2 = q4k_ce_act(1.0, |_| 0);
+            a2.bsums[4] = 2;
+
+            // b3: mn4=1 (scales[8] high nibble), bsums[8]=-2 -> prod
+            //     lane2 = -2, term -2.
+            let mut s3 = [0u8; 12];
+            s3[8] = 0x10; // (scales[8]>>4)&0xF = 1 -> mn4 = 1
+            let mut b3 = q4k_ce_block(1.0, |_| 0);
+            b3.dmin = f32_to_f16(1.0);
+            b3.scales = s3;
+            let mut a3 = q4k_ce_act(1.0, |_| 0);
+            a3.bsums[8] = -2;
+
+            // b4: mn6=2 (scales[10] high nibble), bsums[12]=-2 -> prod
+            //     lane3 = -4, term -33554436.
+            let mut s4 = [0u8; 12];
+            s4[10] = 0x20; // (scales[10]>>4)&0xF = 2 -> mn6 = 2
+            let mut b4 = q4k_ce_block(1.0, |_| 0);
+            b4.dmin = f32_to_f16(1.0);
+            b4.scales = s4;
+            let mut a4 = q4k_ce_act(8388609.0, |_| 0);
+            a4.bsums[12] = -2;
+
+            let x = [b1, b2, b3, b4];
+            let y = [a1, a2, a3, a4];
+
+            let scalar = vec_dot::vec_dot_q4_k_q8_k(1024, &x, &y);
+            let twin = unsafe { vec_dot_q4_k_q8_k_avx2(1024, &x, &y) };
+            let translation =
+                unsafe { super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(1024, &x, &y) };
+            let vnni = unsafe { vec_dot_q4_k_q8_k_vnni(1024, &x, &y) };
+
+            assert_eq!(scalar, -4.0);
+            assert_eq!(vnni, -4.0);
+            assert_eq!(
+                twin, 0.0,
+                "the acc_m lane tree drops the mins; vnni's sequential chain keeps them"
+            );
+            assert_eq!(translation, 0.0);
+            assert_eq!(twin.to_bits(), translation.to_bits());
+            assert_eq!(twin.to_bits(), 0.0f32.to_bits());
+            assert_eq!(vnni.to_bits(), (-4.0f32).to_bits());
+            assert_eq!(scalar.to_bits(), (-4.0f32).to_bits());
+        }
+        #[cfg(not(any(target_feature = "avxvnni", target_feature = "avx512vnni")))]
+        {
+            eprintln!("SKIP: build lacks the avxvnni target feature");
+        }
+    }
+
+    /// The translation is bit-identical to the twin on random fixtures
+    /// (the two CEs pin it on constructed inputs; this pins it on
+    /// representative data at 8 blocks): same integer content, same
+    /// lane mapping, same epilogue ops.
+    #[test]
+    fn q4_k_translation_bit_identical_to_twin() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        use rand::Rng;
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x51B1100E);
+        let x: Vec<BlockQ4K> = (0..8)
+            .map(|_| BlockQ4K {
+                d: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                dmin: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                scales: std::array::from_fn(|_| rng.random::<u8>()),
+                qs: std::array::from_fn(|_| rng.random::<u8>()),
+            })
+            .collect();
+        let src: Vec<f32> = (0..2048)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect();
+        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        quantize_row_q8_k(&src, &mut y);
+
+        let t = unsafe { super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(2048, &x, &y) };
+        let w = unsafe { vec_dot_q4_k_q8_k_avx2(2048, &x, &y) };
+        assert_eq!(t.to_bits(), w.to_bits(), "translation != twin on fixture");
+    }
+
+    /// The pair + 4x2 siblings (the Q4kMnTiledJob/Q4kMnBlockJob batch
+    /// arms on avx-vnni hosts) must be BIT-IDENTICAL per output to
+    /// running the vnni single: both keep per-output accumulator /
+    /// mins chains independent (integer adds are exact regardless of
+    /// order). Checked on both counterexample inputs AND seeded random
+    /// fixtures.
+    #[test]
+    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    fn vnni_q4_k_pair_and_4x2_match_singles() {
+        use rand::Rng;
+        use rand::SeedableRng;
+
+        // Counterexample rows: a lane-CE weight/activation pair
+        // (spread lanes 0/2, mirrored activation -> nonzero per-lane
+        // magnitudes that all arms see identically per row).
+        let lw = q4k_ce_block(1.0, |e| match e {
+            0 => 7,
+            8 => 7,
+            _ => 0,
+        });
+        let la = q4k_ce_act(18944.0, |e| match e {
+            0 => -127,
+            8 => 127,
+            _ => 0,
+        });
+        let (p0, p1) = unsafe {
+            vec_dot_q4_k_q8_k_vnni_pair(
+                256,
+                std::slice::from_ref(&lw),
+                std::slice::from_ref(&lw),
+                std::slice::from_ref(&la),
+            )
+        };
+        let s = unsafe {
+            vec_dot_q4_k_q8_k_vnni(256, std::slice::from_ref(&lw), std::slice::from_ref(&la))
+        };
+        assert_eq!(p0.to_bits(), s.to_bits());
+        assert_eq!(p1.to_bits(), s.to_bits());
+        let r = unsafe {
+            vec_dot_q4k_q8k_4x2_vnni(
+                256,
+                std::slice::from_ref(&lw),
+                std::slice::from_ref(&lw),
+                std::slice::from_ref(&la),
+                std::slice::from_ref(&la),
+                std::slice::from_ref(&la),
+                std::slice::from_ref(&la),
+            )
+        };
+        for rr in 0..4 {
+            assert_eq!(r[rr][0].to_bits(), s.to_bits());
+            assert_eq!(r[rr][1].to_bits(), s.to_bits());
+        }
+
+        // Random fixture: 8 blocks, independent rows.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x51B1100F);
+        let mut gen = || -> Vec<BlockQ4K> {
+            (0..8)
+                .map(|_| BlockQ4K {
+                    d: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                    dmin: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                    scales: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect()
+        };
+        let w0 = gen();
+        let w1 = gen();
+        let mut mk_act = || -> Vec<BlockQ8K> {
+            let src: Vec<f32> = (0..2048)
+                .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                .collect();
+            let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+            quantize_row_q8_k(&src, &mut y);
+            y
+        };
+        let a0 = mk_act();
+        let a1 = mk_act();
+
+        let (p0, p1) = unsafe { vec_dot_q4_k_q8_k_vnni_pair(2048, &w0, &w1, &a0) };
+        let s00 = unsafe { vec_dot_q4_k_q8_k_vnni(2048, &w0, &a0) };
+        let s10 = unsafe { vec_dot_q4_k_q8_k_vnni(2048, &w1, &a0) };
+        assert_eq!(p0.to_bits(), s00.to_bits());
+        assert_eq!(p1.to_bits(), s10.to_bits());
+
+        let r = unsafe { vec_dot_q4k_q8k_4x2_vnni(2048, &w0, &w1, &a0, &a1, &a1, &a1) };
+        let s01 = unsafe { vec_dot_q4_k_q8_k_vnni(2048, &w0, &a1) };
+        let s11 = unsafe { vec_dot_q4_k_q8_k_vnni(2048, &w1, &a1) };
+        // results[r][w] over activation rows [a0, a1, a1, a1] and
+        // weight rows [w0, w1].
+        let expect = [[s00, s10], [s01, s11], [s01, s11], [s01, s11]];
+        for rr in 0..4 {
+            for ww in 0..2 {
+                assert_eq!(
+                    r[rr][ww].to_bits(),
+                    expect[rr][ww].to_bits(),
+                    "4x2 mismatch at r={rr} w={ww}"
+                );
+            }
+        }
+        // The 4x4 decomposition (dispatch_4x4 falls to two 4x2 calls
+        // on a non-avx512 host) must agree bitwise with the vnni
+        // singles: weights (w0,w1,w1,w0), acts (a0,a1,a1,a1).
+        let d44 = vec_dot_q4k_q8k_dispatch_4x4(2048, &w0, &w1, &w1, &w0, &a0, &a1, &a1, &a1);
+        let acts = [&a0, &a1, &a1, &a1];
+        let wts = [&w0, &w1, &w1, &w0];
+        for (rr, row) in d44.iter().enumerate() {
+            for (ww, got) in row.iter().enumerate() {
+                let single =
+                    unsafe { vec_dot_q4_k_q8_k_vnni(2048, wts[ww], acts[rr]) };
+                assert_eq!(
+                    got.to_bits(),
+                    single.to_bits(),
+                    "dispatch_4x4 mismatch at r={rr} w={ww}"
+                );
+            }
+        }
+    }
+
+    /// The dispatch interiors' vnni sub-choice is the RUNTIME avxvnni
+    /// probe (the moved-binary class closed per the 94177ca pattern; see
+    /// avxvnni_detected): whenever the probe fires -- on ANY x86_64
+    /// build, not merely builds carrying the avxvnni target feature --
+    /// every dispatch form must route the vnni arm BIT-EXACTLY. The
+    /// cfg-gated asserts above cover only vnni-feature builds; this pins
+    /// the probe-true route build-independently (the routing change the
+    /// probe introduces: a non-vnni build on a vnni host now routes
+    /// vnni, which cfg alone could never select). Probe-false routing
+    /// is BY CONSTRUCTION only: no fleet host can flip CPUID in
+    /// process, so the false arm is unexercisable here -- it falls to
+    /// the avx2/scalar arms, the value-proven side of kernel-verify's
+    /// registry (the range_raw precedent's vacuity recording).
+    #[test]
+    fn dispatch_vnni_subchoice_is_runtime_probed() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !avxvnni_detected() {
+                eprintln!("SKIP: host lacks avx-vnni (probe-false arm by-construction)");
+                return;
+            }
+            if cfg!(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni",
+                target_feature = "avx512dq"
+            )) || !cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            {
+                // An avx512-feature build routes the compile-time EVEX
+                // arm; an avx2/fma-less build has no SIMD subtree.
+                eprintln!("SKIP: build routes outside the VEX-vnni sub-choice");
+                return;
+            }
+            use rand::Rng;
+            use rand::SeedableRng;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x51B11010);
+
+            // Q4K side: 8 seeded random weight blocks + two
+            // production-quantized activation rows.
+            let w4: Vec<BlockQ4K> = (0..8)
+                .map(|_| BlockQ4K {
+                    d: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                    dmin: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                    scales: std::array::from_fn(|_| rng.random::<u8>()),
+                    qs: std::array::from_fn(|_| rng.random::<u8>()),
+                })
+                .collect();
+            let mk_act = |rng: &mut rand::rngs::StdRng| -> Vec<BlockQ8K> {
+                let src: Vec<f32> = (0..2048)
+                    .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+                    .collect();
+                let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+                quantize_row_q8_k(&src, &mut y);
+                y
+            };
+            let a0 = mk_act(&mut rng);
+            let a1 = mk_act(&mut rng);
+
+            let v = unsafe { vec_dot_q4_k_q8_k_vnni(2048, &w4, &a0) };
+            assert_eq!(
+                vec_dot_q4_k_q8_k_dispatch(2048, &w4, &a0).to_bits(),
+                v.to_bits(),
+                "q4_k dispatch did not route the vnni arm under the probe"
+            );
+            let (p0, p1) = unsafe { vec_dot_q4_k_q8_k_vnni_pair(2048, &w4, &w4, &a0) };
+            let (d0, d1) = vec_dot_q4_k_q8_k_dispatch_pair(2048, &w4, &w4, &a0);
+            assert_eq!(d0.to_bits(), p0.to_bits());
+            assert_eq!(d1.to_bits(), p1.to_bits());
+            let r = unsafe { vec_dot_q4k_q8k_4x2_vnni(2048, &w4, &w4, &a0, &a1, &a1, &a1) };
+            let rd = vec_dot_q4k_q8k_dispatch_4x2(2048, &w4, &w4, &a0, &a1, &a1, &a1);
+            for rr in 0..4 {
+                for ww in 0..2 {
+                    assert_eq!(
+                        rd[rr][ww].to_bits(),
+                        r[rr][ww].to_bits(),
+                        "dispatch_4x2 did not route the vnni arm at r={rr} w={ww}"
+                    );
+                }
+            }
+
+            // Q6K side: 8 seeded random weight blocks (any byte pattern
+            // is a valid Q6K block) over the same activations.
+            let w6: Vec<BlockQ6K> = (0..8)
+                .map(|_| BlockQ6K {
+                    d: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                    ql: std::array::from_fn(|_| rng.random::<u8>()),
+                    qh: std::array::from_fn(|_| rng.random::<u8>()),
+                    scales: std::array::from_fn(|_| rng.random::<i8>()),
+                })
+                .collect();
+            let v = unsafe { vec_dot_q6_k_q8_k_vnni(2048, &w6, &a0) };
+            assert_eq!(
+                vec_dot_q6_k_q8_k_dispatch(2048, &w6, &a0).to_bits(),
+                v.to_bits(),
+                "q6_k dispatch did not route the vnni arm under the probe"
+            );
+            let (p0, p1) = unsafe { vec_dot_q6_k_q8_k_vnni_pair(2048, &w6, &w6, &a0) };
+            let (d0, d1) = vec_dot_q6_k_q8_k_dispatch_pair(2048, &w6, &w6, &a0);
+            assert_eq!(d0.to_bits(), p0.to_bits());
+            assert_eq!(d1.to_bits(), p1.to_bits());
+        }
+    }
+
+    /// Seeded-random-fixture band arm for the vnni body vs the scalar
+    /// registry twin (the decode/prefill-scale coverage lives in
+    /// kernel-verify's vec_dot_q4_k_avx2_vs_scalar_registry): 8 blocks
+    /// of random valid Q4_K bit patterns against a real-quantizer Q8_K
+    /// activation, graded at the documented 1e-4 regression band.
+    #[test]
+    #[cfg(any(target_feature = "avxvnni", target_feature = "avx512vnni"))]
+    fn vnni_q4_k_vs_scalar_random_fixture() {
+        use rand::Rng;
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x51B11010);
+        let x: Vec<BlockQ4K> = (0..8)
+            .map(|_| BlockQ4K {
+                d: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                dmin: f32_to_f16(0.01 + rng.random::<f32>() * 0.5),
+                scales: std::array::from_fn(|_| rng.random::<u8>()),
+                qs: std::array::from_fn(|_| rng.random::<u8>()),
+            })
+            .collect();
+        let src: Vec<f32> = (0..2048)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect();
+        let mut y = vec![BlockQ8K { d: 0.0, qs: [0i8; 256], bsums: [0i16; 16] }; 8];
+        quantize_row_q8_k(&src, &mut y);
+
+        for k in [256, 1024, 2048] {
+            let nb = k / 256;
+            let scalar = vec_dot::vec_dot_q4_k_q8_k(k, &x[..nb], &y[..nb]);
+            let vnni = unsafe { vec_dot_q4_k_q8_k_vnni(k, &x[..nb], &y[..nb]) };
+            let mad = (scalar - vnni).abs();
+            let rel = if scalar.abs() > 1e-6 { mad / scalar.abs() } else { mad };
+            assert!(
+                rel <= 1e-4,
+                "q4_k vnni vs scalar fixture: rel={rel:.3e} exceeds the 1e-4 band"
+            );
+            eprintln!("q4_k vnni fixture k={k}: rel={rel:.3e}");
+        }
+    }
+
 
     #[test]
     fn avx2_quantize_q8_0_matches_scalar() {
@@ -2984,291 +4102,306 @@ mod tests {
         }
     }
 
-    // -- gemv_q4k_8x8 tests ------------------------------------------------
+    // -- The AVX-512 CONSTRUCTED-COUNTEREXAMPLE PINS (2026-12-10i) -------------
+    //
+    // The avx512 SINGLE is a DISTINCT f32 fold, a FOURTH class next to
+    // the scalar twin / the avx2-twin+translation / the vnni bodies:
+    // per-block sumi is fmadd'd into TWO PARITY-SPLIT accumulators
+    // acc0/acc1 over the 2-way-unrolled block loop (even-index blocks
+    // -> acc0, odd -> acc1; the odd tail folds into acc0), one
+    // horizontal hsum epilogue -- while the MINS epilogue is the vnni
+    // class (sequential mins_total chain, ONE final subtract). The
+    // BOTH-DIRECTION pins below are the fishtank probe's measured
+    // findings, codified: CE-1/CE-2 (the parity split keeps a
+    // zero-weight-class block's "+1" OUT of the k-magnitude lanes'
+    // accumulator: avx512 1.0 where scalar=1.0 but twin/translation/
+    // vnni all 0.0 -- same VALUE as scalar by a DIFFERENT mechanism)
+    // and CE-3 (the inversion: the epsilon lands INSIDE the +K
+    // accumulator and the parity split absorbs it: avx512/dispatch
+    // 0.0 while scalar/twin/translation/vnni all 1.0) plus the
+    // mins interplay (CE-4/5/6: parity does NOT touch the sequential
+    // mins chain; avx512 tracks the vnni column). The 4x4
+    // micro-tile is pinned BIT-IDENTICAL per output to the vnni
+    // single (the probe measured 0/2048 bit flips at k={256,4096});
+    // the pins below assert all 16 padded-row outputs == the
+    // per-pair vnni bits on every CE input.
+    //
+    // CALIBRATION REFERENCE: the fishtank probe byte-dumps
+    // (/tmp/q4k512-pins-bytes.txt; 6 canonical INPUT-BYTES sections)
+    // were produced from EXACTLY these q4k_ce_block/q4k_ce_act
+    // constructions -- the executed-on-fishtank cross-check reruns
+    // them. The tests compile ONLY on avx512 build hosts (the
+    // 689a8c1 lesson: never reference the arms where they do not
+    // exist, never run them vacuously) and a companion test prints a
+    // LOUD skip on x86_64 hosts without the feature set.
 
-    #[allow(dead_code)]
-    fn make_q4k_from_activation(weights: &[f32]) -> BlockQ4K {
-        use crate::ggml::helpers::f32_to_f16;
-        assert_eq!(weights.len(), 256);
-        let amax = weights.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
-        let d = if amax > 0.0 { amax / 7.0 } else { 1.0 };
-        let inv_d = 1.0 / d;
-        let mut qs = [0u8; 128];
-        for k in 0..128 {
-            let lo = ((weights[k] * inv_d + 8.5) as i32).clamp(0, 15) as u8;
-            let hi = ((weights[k + 128] * inv_d + 8.5) as i32).clamp(0, 15) as u8;
-            // Wait, Q4K stores elements differently: lo nibble = element at position k in sub-block
-            // hi nibble = element at position k+32 (the next 32 elements in same byte-chunk)
-            // Actually, we need to match the dequant layout:
-            // qs[k] lo = y[floor(k/32)*64 + (k%32)], hi = y[floor(k/32)*64 + (k%32) + 32]
-            // For this test, just use simple weights (all same value)
-            let _ = lo;
-            let _ = hi;
-            qs[k] = ((weights[k] * inv_d + 8.5) as i32).clamp(0, 15) as u8
-                | ((((weights[k + 128] * inv_d + 8.5) as i32).clamp(0, 15) as u8) << 4);
-        }
-        // Set scales to uniform: all 8 scale groups use d, mins=0
-        // Scale index 0..7 = d, min 0..7 = 0
-        // Pack using Q4K format: scales[0..4] = sc[0..3] with high bits from sc[4..7]
-        let sc = (1u8) & 63; // scale factor 1 (d already encodes the magnitude)
-        let mn = 0u8;
-        let mut scales = [0u8; 12];
-        for i in 0..4 {
-            scales[i] = sc | ((sc & 0x30) << 2);
-            scales[i + 4] = mn;
-        }
-        scales[8] = (sc & 0x0F) | ((mn & 0x0F) << 4);
-        scales[9] = scales[8];
-        scales[10] = scales[8];
-        scales[11] = scales[8];
-        BlockQ4K {
-            d: f32_to_f16(d),
-            dmin: f32_to_f16(0.0),
-            scales,
-            qs,
-        }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vnni",
+            target_feature = "avx512dq"
+        ))
+    ))]
+    #[test]
+    fn avx512_q4_k_pins_loud_skip() {
+        eprintln!(
+            "SKIP: avx512_q4_k parity-class/min pins -- build lacks \
+             avx512f/bw/vnni/dq target features (the pins are dead code \
+             here by design)"
+        );
     }
 
-    #[test]
-    fn gemv_q4k_8x8_scalar_matches_per_row_dispatch() {
-        use crate::ggml::repack::repack_q4k_to_q4kx8;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni",
+        target_feature = "avx512dq"
+    ))]
+    mod avx512_pins {
+        use super::*;
 
-        let bpr = 2usize; // 2 blocks per row -> k=512
-        let n_rows = 8usize;
-        let k = bpr * 256;
-
-        // Build 8 weight rows with distinct values
-        let mut src_blocks: Vec<BlockQ4K> = Vec::with_capacity(n_rows * bpr);
-        let mut weight_vecs: Vec<Vec<f32>> = Vec::with_capacity(n_rows);
-        for r in 0..n_rows {
-            let row_weights: Vec<f32> = (0..k)
-                .map(|j| ((r * k + j) as f32 - (k as f32 / 2.0)) / (k as f32))
-                .collect();
-            weight_vecs.push(row_weights.clone());
-            for blk in 0..bpr {
-                let chunk = &row_weights[blk * 256..(blk + 1) * 256];
-                let mut block = BlockQ4K {
-                    d: 0,
-                    dmin: 0,
+        fn zero_block_row(nb: usize) -> Vec<BlockQ4K> {
+            vec![
+                BlockQ4K {
+                    d: f32_to_f16(1.0),
+                    dmin: f32_to_f16(0.0),
                     scales: [0u8; 12],
                     qs: [0u8; 128],
                 };
-                // Use quantize helper to build a valid Q4K block
-                let amax = chunk.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
-                let d = if amax > 0.0 { amax / 7.0 } else { 1.0 };
-                block.d = crate::ggml::helpers::f32_to_f16(d);
-                block.dmin = 0;
-                let inv_d = 1.0 / d;
-                // Q4K qs layout: qs[k] lo nibble = element k*2, hi = element k*2+1? No.
-                // From dequant: for _j=0..4, qs[_j*32.._j*32+32] lo=y[_j*64.._j*64+32], hi=y[_j*64+32.._j*64+64]
-                for _j in 0..4usize {
-                    for l in 0..32usize {
-                        let lo = ((chunk[_j * 64 + l] * inv_d + 0.5) as i32).clamp(0, 15) as u8;
-                        let hi =
-                            ((chunk[_j * 64 + 32 + l] * inv_d + 0.5) as i32).clamp(0, 15) as u8;
-                        block.qs[_j * 32 + l] = lo | (hi << 4);
-                    }
+                nb
+            ]
+        }
+
+        fn zero_act_row(nb: usize) -> Vec<BlockQ8K> {
+            vec![BlockQ8K { d: 1.0, qs: [0i8; 256], bsums: [0i16; 16] }; nb]
+        }
+
+        /// One CE evaluated on every arm: scalar twin, avx2 twin,
+        /// translation, vnni, avx512 single, dispatch (the cfg set
+        /// guarantees dispatch routes the avx512 single), and the 4x4
+        /// micro-tile padded with zero rows -- asserting the per-arm
+        /// expected BITS from the fishtank pins and the all-16
+        /// 4x4==vnni bit-identity.
+        fn ce_pins(
+            n: usize,
+            x: &[BlockQ4K],
+            y: &[BlockQ8K],
+            scalar_e: f32,
+            twin_e: f32,
+            vnni_e: f32,
+            avx512_e: f32,
+        ) {
+            let scalar = vec_dot::vec_dot_q4_k_q8_k(n, x, y);
+            let twin = unsafe { vec_dot_q4_k_q8_k_avx2(n, x, y) };
+            let translation =
+                unsafe { super::super::super::quants_llama::ggml_vec_dot_q4_k_q8_k(n, x, y) };
+            let vnni = unsafe { vec_dot_q4_k_q8_k_vnni(n, x, y) };
+            let a512 = unsafe { vec_dot_q4_k_q8_k_avx512(n, x, y) };
+            let dispatch = vec_dot_q4_k_q8_k_dispatch(n, x, y);
+
+            assert_eq!(scalar.to_bits(), scalar_e.to_bits(), "scalar arm");
+            assert_eq!(twin.to_bits(), twin_e.to_bits(), "avx2 twin arm");
+            assert_eq!(
+                translation.to_bits(),
+                twin_e.to_bits(),
+                "translation arm (bit-identical to the twin)"
+            );
+            assert_eq!(vnni.to_bits(), vnni_e.to_bits(), "vnni arm");
+            assert_eq!(a512.to_bits(), avx512_e.to_bits(), "avx512 arm");
+            assert_eq!(
+                dispatch.to_bits(),
+                a512.to_bits(),
+                "dispatch routes the avx512 single under the avx512 cfg"
+            );
+
+            let nb = n / 256;
+            let z = zero_block_row(nb);
+            let za = zero_act_row(nb);
+            let w = [x.to_vec(), z.clone(), z.clone(), z.clone()];
+            let a = [y.to_vec(), za.clone(), za.clone(), za.clone()];
+            let a44 = unsafe {
+                vec_dot_q4k_q8k_avx512_4x4(n, &w[0], &w[1], &w[2], &w[3], &a[0], &a[1], &a[2], &a[3])
+            };
+            let d44 = vec_dot_q4k_q8k_dispatch_4x4(
+                n, &w[0], &w[1], &w[2], &w[3], &a[0], &a[1], &a[2], &a[3],
+            );
+            for r in 0..4usize {
+                for c in 0..4usize {
+                    let v = unsafe { vec_dot_q4_k_q8_k_vnni(n, &w[c], &a[r]) };
+                    assert_eq!(
+                        a44[r][c].to_bits(),
+                        v.to_bits(),
+                        "CE 4x4[r={r}][c={c}] != vnni per-pair bits"
+                    );
+                    assert_eq!(
+                        d44[r][c].to_bits(),
+                        a44[r][c].to_bits(),
+                        "dispatch_4x4[r={r}][c={c}] != avx512_4x4 bits"
+                    );
                 }
-                // Uniform scale=1 for all 8 sub-groups, min=0
-                let sc = 1u8;
-                for i in 0..4 {
-                    block.scales[i] = sc;
-                    block.scales[i + 4] = 0;
-                }
-                block.scales[8] = sc & 0x0F;
-                block.scales[9] = block.scales[8];
-                block.scales[10] = block.scales[8];
-                block.scales[11] = block.scales[8];
-                src_blocks.push(block);
             }
         }
 
-        // Build activation row
-        let act_float: Vec<f32> = (0..k)
-            .map(|j| (j as f32 - k as f32 / 2.0) / k as f32)
-            .collect();
-        let mut act_q8k: Vec<BlockQ8K> = vec![
-            BlockQ8K {
-                d: 0.0,
-                qs: [0i8; 256],
-                bsums: [0i16; 16]
-            };
-            bpr
-        ];
-        super::super::quantize::quantize_row_q8_k(&act_float, &mut act_q8k);
+        /// The PARITY class, both directions (fishtank pins CE-1/CE-2/CE-3):
+        /// CE-1 (odd nb=3, the in-tree lane CE input; parity puts b's +1
+        /// in acc1, away from the +/-K block a/c pair) and CE-2 (even
+        /// nb=4, same layout padded with a zero block): scalar 1.0 /
+        /// twin+translation+vnni 0.0 / avx512 1.0. CE-3 inverts it (b's
+        /// epsilon lands WITH the +K block in acc0: the parity split
+        /// absorbs it): scalar 1.0 / twin+translation+vnni 1.0 /
+        /// avx512 0.0.
+        #[test]
+        fn avx512_q4_k_parity_class_pins() {
+            let a = q4k_ce_block(1.0, |e| match e {
+                0 => 7,
+                8 => 7,
+                _ => 0,
+            });
+            let act_a = q4k_ce_act(18944.0, |e| match e {
+                0 => 127,
+                8 => -127,
+                _ => 0,
+            });
+            let b = q4k_ce_block(1.0, |e| match e {
+                0 => 1,
+                _ => 0,
+            });
+            let act_b = q4k_ce_act(1.0, |e| match e {
+                0 => 1,
+                _ => 0,
+            });
+            let c = q4k_ce_block(1.0, |e| match e {
+                0 => 7,
+                8 => 7,
+                _ => 0,
+            });
+            let act_c = q4k_ce_act(18944.0, |e| match e {
+                0 => -127,
+                8 => 127,
+                _ => 0,
+            });
+            let z = q4k_ce_block(1.0, |_| 0);
+            let za = q4k_ce_act(1.0, |_| 0);
 
-        // Per-row reference using dispatch
-        let ref_results: Vec<f32> = (0..n_rows)
-            .map(|r| {
-                let row_blocks: Vec<BlockQ4K> = (0..bpr).map(|b| src_blocks[r * bpr + b]).collect();
-                vec_dot_q4_k_q8_k_dispatch(k, &row_blocks, &act_q8k)
-            })
-            .collect();
-
-        // Repack and run 8x8 scalar
-        let packed = repack_q4k_to_q4kx8(&src_blocks, n_rows, bpr);
-        let result8 = gemv_q4k_8x8_scalar(bpr, &packed, &act_q8k);
-
-        for r in 0..n_rows {
-            let rel = if ref_results[r].abs() > 0.01 {
-                ((result8[r] - ref_results[r]) / ref_results[r]).abs()
-            } else {
-                (result8[r] - ref_results[r]).abs()
-            };
-            assert!(
-                rel < 0.01,
-                "row={r}: scalar8={}, ref={}, rel_err={rel}",
-                result8[r],
-                ref_results[r]
+            ce_pins(
+                768,
+                &[a.clone(), b.clone(), c.clone()],
+                &[act_a.clone(), act_b.clone(), act_c.clone()],
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+            );
+            ce_pins(
+                1024,
+                &[a.clone(), b.clone(), c.clone(), z.clone()],
+                &[act_a.clone(), act_b.clone(), act_c.clone(), za.clone()],
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+            );
+            ce_pins(
+                1024,
+                &[a, c, b, z],
+                &[act_a, act_c, act_b, za],
+                1.0,
+                1.0,
+                1.0,
+                0.0,
             );
         }
-    }
 
-    #[test]
-    fn gemv_q4k_8x8_avx2_matches_scalar() {
-        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("f16c") {
-            return;
-        }
-        use crate::ggml::repack::repack_q4k_to_q4kx8;
-
-        let bpr = 1usize;
-        let k = 256;
-        let n_rows = 8usize;
-
-        // Simple uniform weights: all nibbles = 4 (value 4*d), scale=1, min=0
-        let src_blocks: Vec<BlockQ4K> = (0..n_rows * bpr)
-            .map(|r| {
-                use crate::ggml::helpers::f32_to_f16;
-                let d = 0.5 + (r as f32) * 0.1;
-                let mut b = BlockQ4K {
-                    d: f32_to_f16(d),
-                    dmin: f32_to_f16(0.0),
-                    scales: [0u8; 12],
-                    qs: [0x44u8; 128], // lo=4, hi=4 for all nibbles
-                };
-                // scales: uniform scale=1, min=0
-                b.scales[0] = 1;
-                b.scales[1] = 1;
-                b.scales[2] = 1;
-                b.scales[3] = 1;
-                b.scales[4] = 0;
-                b.scales[5] = 0;
-                b.scales[6] = 0;
-                b.scales[7] = 0;
-                b.scales[8] = 1;
-                b.scales[9] = 1;
-                b.scales[10] = 1;
-                b.scales[11] = 1;
-                b
-            })
-            .collect();
-
-        let act_float: Vec<f32> = (0..k).map(|j| (j as f32 - 128.0) / 256.0).collect();
-        let mut act_q8k = vec![
-            BlockQ8K {
-                d: 0.0,
-                qs: [0i8; 256],
-                bsums: [0i16; 16]
+        /// The MINS interplay (fishtank pins CE-4/CE-5/CE-6): the parity
+        /// split does NOT touch the mins chain (avx512 shares the vnni
+        /// sequential mins_total + one final subtract on every input):
+        /// CE-4 (the in-tree mins-chain CE: scalar -4.0 / SIMD -2.0),
+        /// CE-5 (the in-tree vnni mins SUB-class: scalar -4.0 / twin
+        /// 0.0 / vnni -4.0 -- avx512 keeps the vnni column), CE-6 (the
+        /// parity x mins interplay: all arms -4.0).
+        #[test]
+        fn avx512_q4_k_mins_interplay_pins() {
+            // CE-4/CE-6 share the mins+pair block set.
+            let m_scales = {
+                let mut s = [0u8; 12];
+                s[4] = 1; // mn0 = 1
+                s
             };
-            bpr
-        ];
-        super::super::quantize::quantize_row_q8_k(&act_float, &mut act_q8k);
+            let mut block_m = q4k_ce_block(1.0, |_| 0);
+            block_m.dmin = f32_to_f16(1.0);
+            block_m.scales = m_scales;
+            let mut act_m = q4k_ce_act(1.0, |_| 0);
+            act_m.bsums[0] = 2;
 
-        let packed = repack_q4k_to_q4kx8(&src_blocks, n_rows, bpr);
+            let a = q4k_ce_block(1.0, |e| match e {
+                0 => 1,
+                _ => 0,
+            });
+            let act_a = q4k_ce_act(8388609.0, |e| match e {
+                0 => 4,
+                _ => 0,
+            });
+            let b = q4k_ce_block(1.0, |e| match e {
+                4 => 1,
+                _ => 0,
+            });
+            let act_b = q4k_ce_act(-8388609.0, |e| match e {
+                4 => 4,
+                _ => 0,
+            });
 
-        let scalar_result = gemv_q4k_8x8_scalar(bpr, &packed, &act_q8k);
-        let avx2_result = unsafe { gemv_q4k_8x8_avx2(bpr, &packed, &act_q8k) };
-
-        for r in 0..n_rows {
-            let rel = if scalar_result[r].abs() > 0.001 {
-                ((avx2_result[r] - scalar_result[r]) / scalar_result[r]).abs()
-            } else {
-                (avx2_result[r] - scalar_result[r]).abs()
+            // CE-5's four mins-only blocks. b1's mn0=2 (scales[4]) rides in
+            // the tuple; the probe's INPUT BYTES 5 w[0] is the calibration.
+            let mins_only = |(s_bytes, bsum_g, bsum_v, act_d): ([u8; 12], usize, i16, f32)| {
+                let mut blk = q4k_ce_block(1.0, |_| 0);
+                blk.dmin = f32_to_f16(1.0);
+                blk.scales = s_bytes;
+                let mut act = q4k_ce_act(act_d, |_| 0);
+                act.bsums[bsum_g] = bsum_v;
+                (blk, act)
             };
-            assert!(
-                rel < 0.02,
-                "row={r}: avx2={}, scalar={}, rel_err={rel}",
-                avx2_result[r],
-                scalar_result[r]
+            let mut s1 = [0u8; 12];
+            s1[4] = 2; // mn0 = 2
+            let (b1, a1) = mins_only((s1, 0, 2, 8388609.0));
+            let mut s2 = [0u8; 12];
+            s2[6] = 1; // mn2 = 1
+            let (b2, a2) = mins_only((s2, 4, 2, 1.0));
+            let mut s3 = [0u8; 12];
+            s3[8] = 0x10; // (scales[8]>>4)&0xF = 1 -> mn4 = 1
+            let (b3, a3) = mins_only((s3, 8, -2, 1.0));
+            let mut s4 = [0u8; 12];
+            s4[10] = 0x20; // (scales[10]>>4)&0xF = 2 -> mn6 = 2
+            let (b4, a4) = mins_only((s4, 12, -2, 8388609.0));
+
+            ce_pins(
+                768,
+                &[block_m.clone(), a.clone(), b.clone()],
+                &[act_m.clone(), act_a.clone(), act_b.clone()],
+                -4.0,
+                -2.0,
+                -2.0,
+                -2.0,
             );
-        }
-    }
-
-    #[test]
-    fn gemv_q4k_8x8_vnni_matches_scalar() {
-        if !is_x86_feature_detected!("avxvnni") && !is_x86_feature_detected!("avx512vnni") {
-            return;
-        }
-        if !is_x86_feature_detected!("avx2") {
-            return;
-        }
-        use crate::ggml::repack::repack_q4k_to_q4kx8;
-
-        let bpr = 2usize;
-        let k = bpr * 256;
-        let n_rows = 8usize;
-
-        let src_blocks: Vec<BlockQ4K> = (0..n_rows * bpr)
-            .map(|r| {
-                use crate::ggml::helpers::f32_to_f16;
-                let d = 0.3 + (r as f32) * 0.07;
-                let mut b = BlockQ4K {
-                    d: f32_to_f16(d),
-                    dmin: f32_to_f16(0.0),
-                    scales: [0u8; 12],
-                    qs: [0u8; 128],
-                };
-                // Fill nibbles with row-dependent pattern for better coverage.
-                for j in 0..128 {
-                    let lo = ((r * 3 + j * 5) % 16) as u8;
-                    let hi = ((r * 7 + j * 11) % 16) as u8;
-                    b.qs[j] = lo | (hi << 4);
-                }
-                b.scales[0] = 1;
-                b.scales[1] = 1;
-                b.scales[2] = 1;
-                b.scales[3] = 1;
-                b.scales[4] = 0;
-                b.scales[5] = 0;
-                b.scales[6] = 0;
-                b.scales[7] = 0;
-                b.scales[8] = 1;
-                b.scales[9] = 1;
-                b.scales[10] = 1;
-                b.scales[11] = 1;
-                b
-            })
-            .collect();
-
-        let act_float: Vec<f32> = (0..k)
-            .map(|j| (j as f32 - k as f32 / 2.0) / k as f32)
-            .collect();
-        let mut act_q8k = vec![
-            BlockQ8K {
-                d: 0.0,
-                qs: [0i8; 256],
-                bsums: [0i16; 16]
-            };
-            bpr
-        ];
-        super::super::quantize::quantize_row_q8_k(&act_float, &mut act_q8k);
-
-        let packed = repack_q4k_to_q4kx8(&src_blocks, n_rows, bpr);
-
-        let scalar_result = gemv_q4k_8x8_scalar(bpr, &packed, &act_q8k);
-        let vnni_result = unsafe { gemv_q4k_8x8_vnni(bpr, &packed, &act_q8k) };
-
-        for r in 0..n_rows {
-            let rel = if scalar_result[r].abs() > 0.001 {
-                ((vnni_result[r] - scalar_result[r]) / scalar_result[r]).abs()
-            } else {
-                (vnni_result[r] - scalar_result[r]).abs()
-            };
-            assert!(
-                rel < 1e-4,
-                "row={r}: vnni={}, scalar={}, rel_err={rel}",
-                vnni_result[r],
-                scalar_result[r]
+            ce_pins(
+                1024,
+                &[b1, b2, b3, b4],
+                &[a1, a2, a3, a4],
+                -4.0,
+                0.0,
+                -4.0,
+                -4.0,
+            );
+            ce_pins(
+                1024,
+                &[block_m, a, b2, b],
+                &[act_m, act_a, a2, act_b],
+                -4.0,
+                -4.0,
+                -4.0,
+                -4.0,
             );
         }
     }

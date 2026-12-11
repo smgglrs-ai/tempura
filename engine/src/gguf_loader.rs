@@ -758,20 +758,33 @@ fn dequant_q2_0(data: &[u8], num_elements: usize) -> Vec<f32> {
 }
 
 fn dequant_tq2(data: &[u8], num_elements: usize) -> Vec<f32> {
-    use tempura_kernels::TQ2_BLOCK_SIZE;
-    let block_bytes = 66;
-    let num_blocks = num_elements / TQ2_BLOCK_SIZE;
-    let mut output = vec![0.0f32; num_elements];
-    for blk in 0..num_blocks {
-        let block = &data[blk * block_bytes..(blk + 1) * block_bytes];
-        let mut buf = [0.0f32; 256];
-        tempura_kernels::quantized::tq2_dequant_block(block, &mut buf);
-        output[blk * TQ2_BLOCK_SIZE..(blk + 1) * TQ2_BLOCK_SIZE].copy_from_slice(&buf);
-    }
-    output
+    // Real ggml TQ2_0 (id 35): QK_K=256, 66 B/block, STRIDE element
+    // mapping -- the corrected kernels decode (C-vector-gated bit-exact,
+    // tests-ggml tq2_0 vectors; wave-1 step 3). The OLD call into the
+    // deleted quantized.rs island (consecutive mapping) mis-decoded every
+    // llama.cpp TQ2_0 file.
+    tempura_kernels::ggml::dequantize::dequantize_to_f32(
+        tempura_kernels::ggml::GgmlType::TQ2_0,
+        data,
+        num_elements,
+    )
 }
 
 fn dequant_tq1(data: &[u8], num_elements: usize) -> Vec<f32> {
+    // Real ggml TQ1_0 (id 34): base-3, QK_K=256, 54 B/block, the
+    // fixed-point pow3-cascade decode (C-vector-gated bit-exact). The
+    // old route (TQ1_0 shared with the bitnet 2-bit decoder) applied
+    // I2_S semantics to base-3 bytes.
+    tempura_kernels::ggml::dequantize::dequantize_to_f32(
+        tempura_kernels::ggml::GgmlType::TQ1_0,
+        data,
+        num_elements,
+    )
+}
+
+fn dequant_tl1(data: &[u8], num_elements: usize) -> Vec<f32> {
+    // bitnet.cpp TL1 (id 38): 2-bit packed (ne/4 bytes) + tail f32 scale --
+    // NOT the ggml TQ1_0 layout despite the shared "ternary" family.
     let packed_bytes = num_elements / 4;
     let mut output = vec![0.0f32; num_elements];
     for i in 0..packed_bytes {
@@ -833,10 +846,10 @@ fn tensor_data_size(dtype: GgmlType, num_elements: u64, _dims: &[u64]) -> u64 { 
         GgmlType::IQ4NL => (num_elements / 32) * 18,
         // IQ4_XS: block_iq4_xs = 2 (f16 d) + 2 (scales_h) + 4 (scales_l[4]) + 128 (qs[128]) = 136 bytes per 256
         GgmlType::IQ4XS => (num_elements / 256) * 136,
-        GgmlType::TQ1_0 => {
-            // I2_S in bitnet.cpp: 2-bit packed (ne/4) + one f32 scale per tensor
-            num_elements / 4 + 4
-        }
+        // Real ggml TQ1_0 (QK_K=256, block = f16 d + qs[48] + qh[4] = 54 B;
+        // see ggml-common.h block_tq1_0 -- the pre-2026-12-10 entry modeled
+        // the bitnet.cpp I2_S layout (ne/4+4) and under-read real TQ1_0 rows)
+        GgmlType::TQ1_0 => (num_elements / 256) * 54,
         GgmlType::TQ2_0 => (num_elements / 256) * 66,
         // Upstream ggml Q2_0 (Bonsai 2): QK=64, 2-byte f16 scale + 16 packed
         GgmlType::Q2_0 => (num_elements / 64) * 18,
@@ -2261,8 +2274,13 @@ fn convert_ggml_type(dtype: GgmlType) -> tempura_kernels::ggml::GgmlType {
         GgmlType::BF16 => GT::BF16,
         GgmlType::TQ1_0 => GT::TQ1_0,
         GgmlType::TQ2_0 => GT::TQ2_0,
-        GgmlType::TL1 => GT::TQ1_0,
-        GgmlType::I2S => GT::TQ1_0,
+        // bitnet.cpp 2-bit layouts (ids 36/38, plus 39 as documented in the
+        // loader enum): tagged with the tempura-internal GgmlType::I2S so
+        // the engine's typed-weights dtype can distinguish them from real
+        // ggml TQ1_0 -- the pre-alignment aliasing of I2S onto GT::TQ1_0
+        // made one tag mean two different byte layouts.
+        GgmlType::TL1 => GT::I2S,
+        GgmlType::I2S => GT::I2S,
         GgmlType::NVFP4 => GT::NVFP4,
         GgmlType::Q1_0 => GT::Q1_0,
         GgmlType::Q2_0 => GT::Q2_0,
@@ -2623,7 +2641,11 @@ impl GgufLoader {
             let use_mmap = keep_raw
                 && matches!(
                     tv.dtype,
+                    // TQ1_0/TQ2_0 (real ggml ternary): served through the
+                    // typed registry (mul_mat_q) via register_mmap_typed --
+                    // the corrected decode, NOT the bitnet I2S route
                     GgmlType::TQ1_0
+                        | GgmlType::TQ2_0
                         | GgmlType::TL1
                         | GgmlType::Q4K
                         | GgmlType::Q6K
@@ -2660,7 +2682,9 @@ impl GgufLoader {
                     GgmlType::Q6K => dequant_q6k(tensor_data, ne),
                     GgmlType::TQ2_0 => dequant_tq2(tensor_data, ne),
                     GgmlType::Q2_0 => dequant_q2_0(tensor_data, ne),
-                    GgmlType::TQ1_0 | GgmlType::TL1 => dequant_tq1(tensor_data, ne),
+                    // TQ1_0 = real ggml base-3; TL1 keeps the bitnet 2-bit decode
+                    GgmlType::TQ1_0 => dequant_tq1(tensor_data, ne),
+                    GgmlType::TL1 => dequant_tl1(tensor_data, ne),
                     GgmlType::I2S => {
                         // I2S/TL2 embed/norm should not appear -- fall back to zeros
                         vec![0.0f32; ne]
@@ -2914,7 +2938,9 @@ impl GgufLoader {
                 GgmlType::Q6K => dequant_q6k(tensor_data, ne),
                 GgmlType::TQ2_0 => dequant_tq2(tensor_data, ne),
                 GgmlType::Q2_0 => dequant_q2_0(tensor_data, ne),
-                GgmlType::TQ1_0 | GgmlType::TL1 => dequant_tq1(tensor_data, ne),
+                // TQ1_0 = real ggml base-3; TL1 keeps the bitnet 2-bit decode
+                GgmlType::TQ1_0 => dequant_tq1(tensor_data, ne),
+                GgmlType::TL1 => dequant_tl1(tensor_data, ne),
                 GgmlType::I2S => vec![0.0f32; ne],
                 // Types with no dequant kernel yet -- load raw bytes, return zeros for f32 path
                 GgmlType::Q8_1
@@ -2970,6 +2996,22 @@ impl GgufLoader {
 
         config.use_qk_norm = (0..config.num_layers)
             .any(|l| tensors.contains_key(&format!("model.layers.{l}.self_attn.q_norm.weight")));
+
+        // Ternary attention weights (ternary-converted BitNet/Bonsai class,
+        // e.g. Q2_0/TQ2_0-typed q_proj): the converter did NOT permute Q/K
+        // and the model needs NEOX rope pairing. The quantized loader
+        // (from_bytes_quantized) applies this same content-derived flip --
+        // both loader routes must agree on rope_type for the same file
+        // (the asymmetry was found by the engine TQ gate: the typed and
+        // f32-dequant arms of ONE TQ2_0 GGUF disagreed end-to-end,
+        // 2026-12-10).
+        if tensor_dtypes.iter().any(|(name, dtype)| {
+            name.contains("self_attn.q_proj")
+                && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
+        }) && config.rope_type == crate::config::RopeType::Norm
+        {
+            config.rope_type = crate::config::RopeType::Neox;
+        }
 
         // Gemma-4: the rope_freqs tensor [head_dim_full/2] carries 1.0 for
         // rotating NEOX pairs and 1e30 for frozen ones (llama.cpp's
@@ -3076,7 +3118,15 @@ impl GgufLoader {
                     eprintln!("[gguf] {key} (gguf {name}) dtype {dtype:?}: no registry accessor");
                 }
                 match dtype {
-                    GgmlType::TQ1_0 | GgmlType::TL1 => {
+                    // Real ggml TQ1_0/TQ2_0: the typed registry route (the
+                    // upstream-Q2_0 pattern) -- mul_mat_q dispatches the
+                    // C-vector-gated vec_dot/dequant pair. The pre-alignment
+                    // code sent TQ1_0 bytes to the I2S/TL2 2-bit LUT route
+                    // and left TQ2_0 mmap ranges unregistered.
+                    GgmlType::TQ1_0 | GgmlType::TQ2_0 => {
+                        qw.register_mmap_typed(key, off, len, convert_ggml_type(dtype));
+                    }
+                    GgmlType::TL1 => {
                         qw.register_mmap_i2s(key, off, len);
                     }
                     GgmlType::F16 => {
@@ -3128,10 +3178,13 @@ impl GgufLoader {
             }
         }
 
-        // Build LUT-format (transposed) I2S/TQ1_0 tensors for the shuffle-based kernel
+        // Build LUT-format (transposed) I2S/TL1 tensors for the shuffle-based
+        // kernel. TQ1_0 (id 34) leaves this set: real ggml base-3 blocks are
+        // NOT I2S 2-bit data (the pre-alignment code packed them here anyway
+        // and shovelled base-3 bytes through the 2-bit LUT decoder).
         let mut i2s_shapes = std::collections::HashMap::new();
         for (name, dtype) in &self.tensor_dtypes {
-            if matches!(dtype, GgmlType::TQ1_0 | GgmlType::I2S | GgmlType::TL1) {
+            if matches!(dtype, GgmlType::I2S | GgmlType::TL1) {
                 if let Some(info) = self.raw_tensor_dims.get(name) {
                     if info.len() >= 2 {
                         i2s_shapes.insert(name.clone(), (info[1] as usize, info[0] as usize));
@@ -4274,5 +4327,535 @@ mod tests {
         assert_eq!(cfg.n_experts, 64);
         assert_eq!(cfg.n_experts_used, 6);
         assert_eq!(cfg.rope_dim, Some(64));
+    }
+}
+
+/// The ENGINE-LEVEL TQ GATE (2026-12-10, the engine TQ alignment round).
+///
+/// End-to-end wiring proof for REAL ggml TQ1_0 (id 34) / TQ2_0 (id 35):
+/// a tiny llama-architecture GGUF carrying genuine TQ-typed projection
+/// weights (built with a line-faithful port of llama.cpp's
+/// quantize_row_tq{1,2}_0_ref encoders -- pinned BIT-EXACT against the
+/// committed tests-ggml C vectors, see `tq_gate_encoder_matches_c_vectors`)
+/// is loaded through BOTH production routes and forwarded:
+///   - the mmap-quantized route (from_path_quantized ->
+///     register_mmap_typed -> get_typed -> mul_mat_q, the corrected
+///     C-vector-gated ggml registry kernels), and
+///   - the f32 route (from_path -> dequant_tq{1,2} -> exact f32 matmul).
+/// The two arms must agree within the Q8K-activation band and produce no
+/// NaN; the typed arm must be bit-deterministic across sessions. The
+/// pre-alignment behavior (id-34 bytes decoded as bitnet 2-bit I2S,
+/// TQ2_0 decoded with the old wrong geometry) fails this gate outright.
+#[cfg(test)]
+mod tq_gate_tests {
+    use super::*;
+    use crate::pipeline::KernelPipeline;
+    use crate::session::InferenceSession;
+    use crate::trace::TraceLevel;
+
+    // ---- llama.cpp reference encoders (pinned checkout 279ba5e9,
+    // ggml/src/ggml-quants.c:2332 quantize_row_tq1_0_ref and
+    // :2398 quantize_row_tq2_0_ref). f32->f16 is the kernels' RNE
+    // helper == GGML_FP32_TO_FP16; lroundf == round half away from zero
+    // == f32::round. ----
+
+    /// C: q = ((uint16_t)q * 256 + 243 - 1) / 243 (ceiling division).
+    fn ceil_div_243(q: u16) -> u8 {
+        ((q as u32 * 256 + 242) / 243) as u8
+    }
+
+    fn fp32_to_fp16(v: f32) -> u16 {
+        tempura_kernels::ggml::helpers::f32_to_f16(v)
+    }
+
+    /// Block: { qs[48], qh[4], f16 d } = 54 B per 256 elements. Element
+    /// groups: qs bytes 0..32 cover elements m + n*32 (m<32, n<5), qs
+    /// bytes 32..48 cover 160 + m + n*16 (m<16, n<5), qh bytes cover
+    /// 240 + j + m*4 (j<4, m<4, first trit in the MOST significant
+    /// position -- the q *= 3 shift).
+    fn quantize_row_tq1_0_ref(x: &[f32]) -> Vec<u8> {
+        assert_eq!(x.len() % 256, 0);
+        let nb = x.len() / 256;
+        let mut y = vec![0u8; nb * 54];
+        for i in 0..nb {
+            let xb = &x[i * 256..(i + 1) * 256];
+            let mut amax = 0.0f32;
+            for &v in xb {
+                amax = amax.max(v.abs());
+            }
+            let d = amax;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            let b = &mut y[i * 54..(i + 1) * 54];
+            let d_bits = fp32_to_fp16(d);
+            b[52] = d_bits as u8;
+            b[53] = (d_bits >> 8) as u8;
+            for m in 0..32 {
+                let mut q: u16 = 0;
+                for n in 0..5 {
+                    let xi = (xb[m + n * 32] * id).round() as i32 + 1;
+                    q = q * 3 + xi as u16;
+                }
+                b[m] = ceil_div_243(q);
+            }
+            for m in 0..16 {
+                let mut q: u16 = 0;
+                for n in 0..5 {
+                    let xi = (xb[160 + m + n * 16] * id).round() as i32 + 1;
+                    q = q * 3 + xi as u16;
+                }
+                b[32 + m] = ceil_div_243(q);
+            }
+            for j in 0..4 {
+                let mut q: u16 = 0;
+                for m in 0..4 {
+                    let xi = (xb[240 + j + m * 4] * id).round() as i32 + 1;
+                    q = q * 3 + xi as u16;
+                }
+                q *= 3; // shift the first value to the most significant trit
+                b[48 + j] = ceil_div_243(q);
+            }
+        }
+        y
+    }
+
+    /// Block: { qs[64], f16 d } = 66 B per 256 elements; byte m of each
+    /// 32-byte group holds elements m + n*32 at bit-pair n (the ggml
+    /// STRIDE geometry).
+    fn quantize_row_tq2_0_ref(x: &[f32]) -> Vec<u8> {
+        assert_eq!(x.len() % 256, 0);
+        let nb = x.len() / 256;
+        let mut y = vec![0u8; nb * 66];
+        for i in 0..nb {
+            let xb = &x[i * 256..(i + 1) * 256];
+            let mut amax = 0.0f32;
+            for &v in xb {
+                amax = amax.max(v.abs());
+            }
+            let d = amax;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            let b = &mut y[i * 66..(i + 1) * 66];
+            let d_bits = fp32_to_fp16(d);
+            b[64] = d_bits as u8;
+            b[65] = (d_bits >> 8) as u8;
+            for j in 0..2 {
+                for m in 0..32 {
+                    let mut q: u8 = 0;
+                    for n in 0..4 {
+                        let xi = (xb[j * 128 + m + n * 32] * id).round() as i32 + 1;
+                        q += ((xi as u8) & 3) << (2 * n);
+                    }
+                    b[j * 32 + m] = q;
+                }
+            }
+        }
+        y
+    }
+
+    fn quant_row(src: &[f32], tq: GgmlType) -> Vec<u8> {
+        match tq {
+            GgmlType::TQ1_0 => quantize_row_tq1_0_ref(src),
+            GgmlType::TQ2_0 => quantize_row_tq2_0_ref(src),
+            _ => unreachable!(),
+        }
+    }
+
+    // ---- minimal GGUF v3 writer -------------------------------------------
+
+    fn push_u32(v: &mut Vec<u8>, x: u32) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn push_u64(v: &mut Vec<u8>, x: u64) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn push_str(v: &mut Vec<u8>, s: &str) {
+        push_u64(v, s.len() as u64);
+        v.extend_from_slice(s.as_bytes());
+    }
+
+    /// (name, dtype, ne = [k, n_rows], raw ggml-layout bytes)
+    struct TestTensor {
+        name: String,
+        dtype: GgmlType,
+        ne: [u64; 2],
+        data: Vec<u8>,
+    }
+
+    fn write_gguf(path: &std::path::Path, tensors: &[TestTensor]) {
+        let mut bin = Vec::new();
+        push_u32(&mut bin, GGUF_MAGIC);
+        push_u32(&mut bin, GGUF_VERSION);
+        push_u64(&mut bin, tensors.len() as u64);
+        push_u64(&mut bin, 11); // metadata kv count
+
+        let mut meta_str = |bin: &mut Vec<u8>, key: &str, val: &str| {
+            push_str(bin, key);
+            push_u32(bin, 8); // string
+            push_str(bin, val);
+        };
+        let mut meta_u32 = |bin: &mut Vec<u8>, key: &str, val: u32| {
+            push_str(bin, key);
+            push_u32(bin, 4); // u32
+            push_u32(bin, val);
+        };
+        meta_str(&mut bin, "general.architecture", "llama");
+        meta_str(&mut bin, "general.name", "tempura-tq-gate");
+        meta_u32(&mut bin, "llama.context_length", 64);
+        meta_u32(&mut bin, "llama.embedding_length", 256);
+        meta_u32(&mut bin, "llama.block_count", 2);
+        meta_u32(&mut bin, "llama.feed_forward_length", 512);
+        meta_u32(&mut bin, "llama.attention.head_count", 4);
+        meta_u32(&mut bin, "llama.attention.head_count_kv", 2);
+        meta_u32(&mut bin, "llama.rope.dimension_count", 64);
+        // f32 metadata value (type 6): rms epsilon
+        push_str(&mut bin, "llama.attention.layer_norm_rms_epsilon");
+        push_u32(&mut bin, 6);
+        bin.extend_from_slice(&1e-5f32.to_le_bytes());
+        meta_u32(&mut bin, "llama.vocab_size", 512);
+
+        let mut offset_fixups: Vec<(usize, u64)> = Vec::new();
+        for t in tensors {
+            push_str(&mut bin, &t.name);
+            push_u32(&mut bin, 2); // n_dims
+            push_u64(&mut bin, t.ne[0]);
+            push_u64(&mut bin, t.ne[1]);
+            push_u32(&mut bin, t.dtype as u32);
+            offset_fixups.push((bin.len(), t.data.len() as u64)); // patch slot
+            push_u64(&mut bin, 0);
+        }
+        let data_start = bin.len().div_ceil(ALIGNMENT) * ALIGNMENT;
+        bin.resize(data_start, 0);
+        let mut rel: u64 = 0;
+        for (i, t) in tensors.iter().enumerate() {
+            let (slot, _) = offset_fixups[i];
+            // GGUF tensor `offset` is RELATIVE to the aligned data start
+            // (the loader re-adds data_start when it slices)
+            bin[slot..slot + 8].copy_from_slice(&rel.to_le_bytes());
+            bin.extend_from_slice(&t.data);
+            rel += t.data.len() as u64;
+        }
+        std::fs::write(path, &bin).unwrap();
+    }
+
+    // ---- tiny model + f32 source rows --------------------------------------
+
+    const H: usize = 256;
+    const INTER: usize = 512;
+    const Q_DIM: usize = 256; // 4 heads x 64
+    const KV_DIM: usize = 128; // 2 kv heads x 64
+    const VOCAB: usize = 512;
+    const LAYERS: usize = 2;
+
+    /// Deterministic small f32 row (the C generator's sine shape, so the
+    /// encoder pin uses the exact committed src bytes).
+    fn gen_activations(n: usize, seed: u32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let phase = (i as f32 + seed as f32) * 0.1;
+                (phase.sin() * 0.5 + 0.1) as f32
+            })
+            .collect()
+    }
+
+    /// Build the tiny llama GGUF with every projection (and lm_head)
+    /// quantized to `tq` (TQ1_0 or TQ2_0), norms/embeddings f32.
+    fn build_tq_gguf(path: &std::path::Path, tq: GgmlType, row_seed: u32) {
+        let mut row_seed = row_seed;
+        let mut tensors: Vec<TestTensor> = Vec::new();
+        // f32-source rows for a [n_rows, k] projection, quantized row-wise
+        let mut quant_matrix = |tensors: &mut Vec<TestTensor>,
+                                name: String,
+                                n_rows: usize,
+                                k: usize,
+                                f32_seed: &mut u32| {
+            let mut blob = Vec::new();
+            for r in 0..n_rows {
+                let row: Vec<f32> = (0..k)
+                    .map(|i| {
+                        let phase = ((r * k + i) as f32 + *f32_seed as f32) * 0.07;
+                        (phase.sin() * 0.45).clamp(-0.9, 0.9)
+                    })
+                    .collect();
+                blob.extend_from_slice(&quant_row(&row, tq));
+            }
+            *f32_seed = f32_seed.wrapping_add(39);
+            tensors.push(TestTensor {
+                name,
+                dtype: tq,
+                ne: [k as u64, n_rows as u64],
+                data: blob,
+            });
+        };
+
+        let embed: Vec<f32> = gen_activations(VOCAB * H, row_seed)
+            .into_iter()
+            .map(|v| v * 0.4)
+            .collect();
+        tensors.push(TestTensor {
+            name: "model.embed_tokens.weight".into(),
+            dtype: GgmlType::F32,
+            ne: [H as u64, VOCAB as u64],
+            data: embed.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+        let norm: Vec<f32> = vec![1.0; H];
+        for l in 0..LAYERS {
+            let p = format!("model.layers.{l}");
+            tensors.push(TestTensor {
+                name: format!("{p}.input_layernorm.weight"),
+                dtype: GgmlType::F32,
+                ne: [H as u64, 1],
+                data: norm.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            });
+            tensors.push(TestTensor {
+                name: format!("{p}.post_attention_layernorm.weight"),
+                dtype: GgmlType::F32,
+                ne: [H as u64, 1],
+                data: norm.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            });
+            quant_matrix(&mut tensors, format!("{p}.self_attn.q_proj.weight"), Q_DIM, H, &mut row_seed);
+            quant_matrix(&mut tensors, format!("{p}.self_attn.k_proj.weight"), KV_DIM, H, &mut row_seed);
+            quant_matrix(&mut tensors, format!("{p}.self_attn.v_proj.weight"), KV_DIM, H, &mut row_seed);
+            quant_matrix(&mut tensors, format!("{p}.self_attn.o_proj.weight"), H, Q_DIM, &mut row_seed);
+            quant_matrix(&mut tensors, format!("{p}.mlp.gate_proj.weight"), INTER, H, &mut row_seed);
+            quant_matrix(&mut tensors, format!("{p}.mlp.up_proj.weight"), INTER, H, &mut row_seed);
+            quant_matrix(&mut tensors, format!("{p}.mlp.down_proj.weight"), H, INTER, &mut row_seed);
+        }
+        tensors.push(TestTensor {
+            name: "model.norm.weight".into(),
+            dtype: GgmlType::F32,
+            ne: [H as u64, 1],
+            data: norm.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+        quant_matrix(&mut tensors, "lm_head.weight".into(), VOCAB, H, &mut row_seed);
+        assert_eq!(
+            tensors.len(),
+            3 + (LAYERS as usize) * 9,
+            "unexpected tensor set for the fixed metadata count"
+        );
+        write_gguf(path, &tensors);
+    }
+
+    fn gate_dir() -> std::path::PathBuf {
+        let d = std::path::Path::new("/tmp/opencode").join("tempura-tq-gate");
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn forward_quantized_route(
+        loader: &mut Option<GgufLoader>,
+        tokens: &[u32],
+    ) -> Vec<f32> {
+        let cfg = loader.as_ref().unwrap().config.clone();
+        let qw = loader.take().unwrap().to_quantized_weights();
+        // PROJECTION-LEVEL BAND (immune to layer amplification): the
+        // mmap-registered TQ bytes through mul_mat_q vs the same bytes
+        // f32-dequanted and dotted exactly. Measured 1.7e-3 (the Q8K
+        // activation class); gate 1e-2. A wrong-geometry decode (the
+        // pre-alignment bug class) lands >= 10x above this seam's band
+        // and cannot pass.
+        {
+            use tempura_kernels::ggml::{dequantize::dequantize_to_f32, mul_mat::mul_mat_q};
+            let (dtype, w) = qw
+                .get_typed("model.layers.1.mlp.gate_proj.weight")
+                .expect("gate_proj must be typed");
+            let act: Vec<f32> = (0..H as usize)
+                .map(|i| ((i as f32) * 0.11).sin() * 0.5)
+                .collect();
+            let mut out_q = vec![0.0f32; INTER];
+            let mut out_f = vec![0.0f32; INTER];
+            mul_mat_q(dtype, w, &act, &mut out_q, 1, INTER, H as usize);
+            let deq = dequantize_to_f32(dtype, w, INTER * H as usize);
+            for j in 0..INTER {
+                let mut acc = 0.0f32;
+                for i in 0..H as usize {
+                    acc += act[i] * deq[j * H as usize + i];
+                }
+                out_f[j] = acc;
+            }
+            let (mad_p, band_p) = class_band(&out_q, &out_f);
+            eprintln!("[tq-gate] {dtype:?} projection band = {band_p:.6}");
+            assert!(
+                band_p < 1e-2,
+                "{dtype:?}: projection-level band {band_p:.6} (MAD {mad_p:.6}) blows the Q8K class gate 1e-2"
+            );
+        }
+
+        // ROUTE WIRING PROOFS: the TQ tensors must resolve through the
+        // ggml typed registry, NOT the bitnet I2S buckets
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.1.mlp.down_proj.weight",
+            "lm_head.weight",
+        ] {
+            let (dtype, w) = qw.get_typed(name).unwrap_or_else(|| panic!("{name} not typed"));
+            assert!(
+                dtype == tempura_kernels::ggml::GgmlType::TQ1_0
+                    || dtype == tempura_kernels::ggml::GgmlType::TQ2_0,
+                "{name}: expected a real ggml TQ dtype, got {dtype:?}"
+            );
+            assert!(w.len() > 0);
+            assert!(
+                qw.get_i2s(name).is_none(),
+                "{name} must NOT resolve through the bitnet I2S route"
+            );
+            assert!(
+                qw.get_tl2(name).is_none(),
+                "{name} must NOT resolve through the TL2 LUT route"
+            );
+        }
+        let mut model =
+            crate::model::TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+        let mut session = InferenceSession::new(&cfg, TraceLevel::Off, 4);
+        model.forward(&mut session, tokens)
+    }
+
+    fn forward_f32_route(
+        loader: &mut Option<GgufLoader>,
+        tokens: &[u32],
+    ) -> Vec<f32> {
+        let cfg = loader.as_ref().unwrap().config.clone();
+        let qw = loader.take().unwrap().to_quantized_weights();
+        let mut model =
+            crate::model::TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+        let mut session = InferenceSession::new(&cfg, TraceLevel::Off, 4);
+        model.forward(&mut session, tokens)
+    }
+
+    /// The repo's class-band metric (kernel-verify's compare_*_single):
+    /// max-abs-diff / max-ref over the whole result vector -- robust on
+    /// cancelling small values where per-element rel explodes.
+    fn class_band(a: &[f32], b: &[f32]) -> (f32, f32) {
+        let max_ref = a.iter().chain(b).map(|x| x.abs()).fold(0.0f32, f32::max);
+        let mad = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        (mad, mad / max_ref)
+    }
+
+    /// The encoder port pinned BIT-EXACT against the committed llama.cpp
+    /// C vectors (the crossval oracle data): encoding the REAL src f32
+    /// rows must reproduce ggml's own encoder bytes exactly.
+    #[test]
+    fn tq_gate_encoder_matches_c_vectors() {
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+        let ws = std::path::Path::new(&manifest)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        let src = |name: &str| -> Vec<f32> {
+            let raw = std::fs::read(ws.join("tests-ggml").join(name))
+                .unwrap_or_else(|e| panic!("missing {name}: {e}"));
+            raw.chunks(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let bytes = |name: &str| -> Vec<u8> { std::fs::read(ws.join("tests-ggml").join(name)).unwrap() };
+
+        let tq2_src = src("tq2_0_src.bin");
+        let tq2_enc = quantize_row_tq2_0_ref(&tq2_src);
+        assert_eq!(tq2_enc.len(), 66);
+        assert_eq!(
+            tq2_enc,
+            bytes("tq2_0_quantized.bin"),
+            "TQ2_0 encoder port drifted from the llama.cpp C vector"
+        );
+        let tq1_src = src("tq1_0_src.bin");
+        let tq1_enc = quantize_row_tq1_0_ref(&tq1_src);
+        assert_eq!(tq1_enc.len(), 54);
+        assert_eq!(
+            tq1_enc,
+            bytes("tq1_0_quantized.bin"),
+            "TQ1_0 encoder port drifted from the llama.cpp C vector"
+        );
+    }
+
+    fn run_tq_gate(tq: GgmlType) {
+        let dir = gate_dir();
+        let file = dir.join(match tq {
+            GgmlType::TQ1_0 => "tiny-llama-tq1_0.gguf",
+            GgmlType::TQ2_0 => "tiny-llama-tq2_0.gguf",
+            _ => unreachable!(),
+        });
+        build_tq_gguf(&file, tq, 3);
+
+        // Route 1: the production mmap-quantized loader (typed registry)
+        let qloader =
+            GgufLoader::from_path_quantized(&file).expect("quantized loader must accept the TQ GGUF");
+        // Route 2: the f32 loader (dequant_tq{1,2} -> exact f32)
+        let floader =
+            GgufLoader::from_path(&file).expect("f32 loader must accept the TQ GGUF");
+        assert_eq!(qloader.config.vocab_size, VOCAB);
+        assert_eq!(qloader.config.hidden_size, H);
+        assert_eq!(qloader.config.num_layers as usize, LAYERS);
+
+        let tokens: Vec<u32> = vec![7, 3, 91, 42, 17, 64, 128, 255];
+        let mut q_opt = Some(qloader);
+        let logits_q = forward_quantized_route(&mut q_opt, &tokens);
+        assert_eq!(logits_q.len(), VOCAB);
+        assert!(
+            logits_q.iter().all(|v| v.is_finite()),
+            "NaN/Inf logits on the typed TQ route"
+        );
+        // bit-determinism of the typed route (fresh loader + session)
+        let qloader2 =
+            GgufLoader::from_path_quantized(&file).expect("reload for determinism check");
+        let mut q_opt2 = Some(qloader2);
+        let logits_q2 = forward_quantized_route(&mut q_opt2, &tokens);
+        assert_eq!(logits_q, logits_q2, "typed TQ route must be bit-deterministic");
+
+        let mut f_opt = Some(floader);
+        let logits_f = forward_f32_route(&mut f_opt, &tokens);
+        assert_eq!(logits_f.len(), VOCAB);
+        assert!(
+            logits_f.iter().all(|v| v.is_finite()),
+            "NaN/Inf logits on the f32-dequant TQ route"
+        );
+
+        let (mad, band) = class_band(&logits_q, &logits_f);
+        eprintln!(
+            "[tq-gate] {tq:?}: MAD(typed vs f32-dequant)={mad:.6}, class band={band:.6} (gate 5e-2)"
+        );
+        // End-to-end band: the Q8K activation class amplified through 2
+        // transformer layers + lm_head (measured 0.0144 / 0.0361 for
+        // TQ1_0 / TQ2_0); the mapping class is pinned separately at the
+        // projection seam above.
+        assert!(
+            band < 5e-2,
+            "{tq:?}: typed-vs-f32 logits class band {band:.6} exceeds the depth-amplified Q8K gate 5e-2"
+        );
+
+        // Greedy-token agreement: both routes must pick the same argmax,
+        // or the decision must be a near-tie (top-2 gap inside the band)
+        let argmax2 = |l: &[f32]| {
+            let mut first = (0usize, f32::MIN);
+            let mut second = f32::MIN;
+            for (i, &v) in l.iter().enumerate() {
+                if v > first.1 {
+                    second = first.1;
+                    first = (i, v);
+                } else if v > second {
+                    second = v;
+                }
+            }
+            (first, second)
+        };
+        let ((bi_q, _), _) = argmax2(&logits_q);
+        let ((bi_f, bv_f), second_f) = argmax2(&logits_f);
+        if bi_f != bi_q {
+            let gap = bv_f - second_f;
+            assert!(
+                gap < 10.0 * mad,
+                "{tq:?}: greedy tokens diverged (typed {bi_q} vs f32 {bi_f}) with top-2 gap {gap:.6} >> band {mad:.6}"
+            );
+        }
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn tq_gate_tq2_0_end_to_end() {
+        run_tq_gate(GgmlType::TQ2_0);
+    }
+
+    #[test]
+    fn tq_gate_tq1_0_end_to_end() {
+        run_tq_gate(GgmlType::TQ1_0);
     }
 }

@@ -10,11 +10,11 @@
 //!
 //! Numerics contract: the SDOT accumulations are EXACT integer arithmetic
 //! (`sum c_i * q_i` and `sum q_i` are order-independent in i32), and the
-//! final f32 scaling keeps the scalar path's exact operation order
-//! (per-half `sumf += (sumi as f32) * d * d8`), so the NEON path is
-//! BIT-IDENTICAL to `vec_dot_q2_0_q8_0`. That is what lets it drop in
-//! under the engine's determinism/fingerprint guarantees without a
-//! quality-gate round.
+//! f32 epilogue keeps the scalar path's exact operation order (ggml's
+//! generic form: per-block `sumi += d1 * sumi_block` over the two halves,
+//! then `sumf += d0 * sumi`), so the NEON path is BIT-IDENTICAL to
+//! `vec_dot_q2_0_q8_0`. That is what lets it drop in under the engine's
+//! determinism/fingerprint guarantees without a quality-gate round.
 
 use super::blocks::BlockQ8_0;
 use super::helpers::f16_to_f32;
@@ -42,11 +42,15 @@ pub unsafe fn vec_dot_q2_0_q8_0_neon(n: usize, x: &[u8], y: &[BlockQ8_0]) -> f32
     let mut sumf = 0.0f32;
     for i in 0..nb {
         let off = i * BLOCK_BYTES;
-        let d = f16_to_f32(u16::from_le_bytes([x[off], x[off + 1]]));
+        let d0 = f16_to_f32(u16::from_le_bytes([x[off], x[off + 1]]));
         let qs = x.as_ptr().add(off + 2); // 16 bytes: 64 2-bit codes
-                                          // Two Q8_0 halves per Q2_0 block, each 32 elements.
+                                          // ggml op order: ONE f32 accumulator
+                                          // per block; each Q8_0 half contributes
+                                          // `sumi += d1 * sumi_block`.
+        let mut sumi = 0.0f32;
         for half in 0..2 {
             let yb = &y[i * 2 + half];
+            let d1 = f16_to_f32(yb.d);
             // 8 code bytes cover this half's 32 elements; element jj lives
             // in byte jj/4 at bit-pair (jj%4)*2.
             let codes: uint8x8_t = vld1_u8(qs.add(half * 8));
@@ -69,11 +73,12 @@ pub unsafe fn vec_dot_q2_0_q8_0_neon(n: usize, x: &[u8], y: &[BlockQ8_0]) -> f32
                 acc = vdot_s32(acc, vreinterpret_s8_u8(c), vreinterpret_s8_u8(qv));
                 sumq += vaddlv_s8(vreinterpret_s8_u8(qv)) as i64;
             }
-            // sumi = sum(codes * q8) - sum(q8) == sum((codes-1) * q8),
+            // sumi_block = sum(codes * q8) - sum(q8) == sum((codes-1) * q8),
             // exactly the scalar reference's i32 accumulator.
-            let sumi = vaddv_s32(acc).wrapping_sub(sumq as i32);
-            sumf += sumi as f32 * d * f16_to_f32(yb.d);
+            let sumi_block = vaddv_s32(acc).wrapping_sub(sumq as i32);
+            sumi += d1 * sumi_block as f32;
         }
+        sumf += d0 * sumi;
     }
     sumf
 }

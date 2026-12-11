@@ -242,4 +242,73 @@ mod bench_tests {
         eprintln!("  Scalar: {scalar_ms:.2} ms");
         eprintln!("  Speedup: {:.2}x", scalar_ms / avx2_ms);
     }
+
+    /// The IQ decode leg (2026-12-10): the m=1 GEMV through the production
+    /// seam (mul_mat_q -> vec_dot_best -> the new AVX2 arms; the tiled
+    /// driver never engages below 8 rows) vs the scalar registry path --
+    /// run: ggml_bench_iq4_decode --ignored
+    #[test]
+    #[ignore]
+    fn ggml_bench_iq4_decode_gemv() {
+        let k = 4096;
+        let n = 4096;
+        let m = 1;
+        let iters = 5;
+
+        // IQ4_NL: 128 blocks/row × 18 B; d at block base.
+        let blocks_per_row = k / 32;
+        let mut nl_weights = vec![0u8; n * blocks_per_row * BLOCK_IQ4NL_SIZE];
+        for i in 0..nl_weights.len() {
+            nl_weights[i] = (i as u8).wrapping_mul(13).wrapping_add(5);
+        }
+        for row in 0..n {
+            for blk in 0..blocks_per_row {
+                let base = (row * blocks_per_row + blk) * BLOCK_IQ4NL_SIZE;
+                let d = f32_to_f16(0.01).to_le_bytes();
+                nl_weights[base] = d[0];
+                nl_weights[base + 1] = d[1];
+            }
+        }
+
+        // IQ4_XS: 16 blocks/row × 136 B; d at block base.
+        let blocks_per_row = k / 256;
+        let mut xs_weights = vec![0u8; n * blocks_per_row * BLOCK_IQ4XS_SIZE];
+        for i in 0..xs_weights.len() {
+            xs_weights[i] = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        for row in 0..n {
+            for blk in 0..blocks_per_row {
+                let base = (row * blocks_per_row + blk) * BLOCK_IQ4XS_SIZE;
+                let d = f32_to_f16(0.01).to_le_bytes();
+                xs_weights[base] = d[0];
+                xs_weights[base + 1] = d[1];
+            }
+        }
+
+        let activations = make_activations(m, k);
+        let mut out = vec![0.0f32; m * n];
+
+        for (tag, ty, w) in [
+            ("IQ4_NL", GgmlType::IQ4NL, &nl_weights),
+            ("IQ4_XS", GgmlType::IQ4XS, &xs_weights),
+        ] {
+            mul_mat_q(ty, w, &activations, &mut out, m, n, k);
+            let start = Instant::now();
+            for _ in 0..iters {
+                mul_mat_q(ty, w, &activations, &mut out, m, n, k);
+            }
+            let avx2_ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let start = Instant::now();
+            for _ in 0..iters {
+                mul_mat_q_scalar(ty, w, &activations, &mut out, m, n, k);
+            }
+            let scalar_ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            eprintln!("{tag} decode GEMV {m}x{n}x{k}:");
+            eprintln!("  AVX2:   {avx2_ms:.2} ms");
+            eprintln!("  Scalar: {scalar_ms:.2} ms");
+            eprintln!("  Speedup: {:.2}x", scalar_ms / avx2_ms);
+        }
+    }
 }

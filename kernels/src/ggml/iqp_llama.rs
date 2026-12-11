@@ -1,3 +1,16 @@
+//! REFERENCE-ONLY, NEVER-WIRED (the 2026-12-09 Phase 0 disposition): this
+//! module is the IQ-PANEL oracle for a future IQ wave, NOT shipping code --
+//! zero production callers on x86 (any fn wired later needs its own Tier-B
+//! admission: class measurement + counterexample pins, the wave-1 recipe).
+//! The 2026-12-09e IQ discriminator verdict earned that wave its slot:
+//! pure-IQ CPU prefill gap 44.8x vs llama.cpp (tempura scalar 2.51 vs
+//! 112.40 tok/s on Qwen3.6-27B IQ4_XS pp512), and a SIMD-vec_dots-only wave
+//! still lands 6.8x short (llama's own tiled-OFF class) -- the PANEL/TILED
+//! mechanism is the lever. NOTE upstream absorbed iqp.cpp INTO
+//! ggml/src/ggml-cpu/tiled/ (2026-09-26, #27851): iqp.cpp no longer exists
+//! as a file on master, so the wave must track the TILED form with this
+//! translation as the semantics anchor.
+//!
 //! Direct Rust translation of llama.cpp ggml/src/ggml-cpu/iqp.cpp
 //! IQP: 8-row interleaved panel decode + integer GEMV/GEMM against Q8_K rows.
 //! Pure translation -- no optimization. Algorithm identical to llama.cpp.

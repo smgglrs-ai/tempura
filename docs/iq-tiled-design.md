@@ -1,0 +1,135 @@
+# The IQ Tiled/Panel Prefill Wave — Design of Record
+
+Owner-approved 2026-12-10. Source: the Round-0 read-only design research
+(report condensed to its durable content; the measurements it cites live in
+docs/status/current.md entries 2026-12-09e and 2026-12-10*). This document
+governs the wave; deviations get recorded in the round's status entry.
+
+## The lever
+
+llama.cpp CPU pp512 on Qwen3.6-27B-IQ4_XS (fishtank, 16 threads): tempura
+scalar 2.51 tok/s vs llama SIMD-only 17.17 vs llama TILED 112.40. Decode is
+SEPARATELY SIMD-shaped (llama tg128 2.75 on / 2.32 off — no panel lever at
+m<8). IQ4_NL needs NO panels (16-entry LUT = inline nibble shuffle; llama's
+plain SIMD dot already hits 79-class; it is a steps-5-8-style admission).
+
+## The mechanism (llama's shape, studied at the pin 279ba5e9)
+
+Per-call unpack into per-thread 512 KB tile workspaces; the weights stay
+mmap-typed (NO load-time repack, NO double store — the loader is untouched).
+Macrotile 256 rows x 256 activation cols swept K in 256-element slabs:
+weight window expanded ONCE per call into a wide tile (u8 codes biased by
++BIAS, i32 per-subblock scales, f32 d/mins), then 16x16 microtiles run pure
+integer byte-MACs (maddubs/dotprod) with a 3-4-op f32 epilogue. Per-element
+decode work therefore divides by m (the batch), and weight DRAM traffic by
+min(m,256). The BIAS trick makes LUT formats integer-MAC-able (codes stored
+value+BIAS; activations pre-biased +128 via xor 0x80 when Wmax<=64; the
+sign trick for IQ4_XS: maddubs(|w|, sign(q1,w))). Engagement gate: rows>=8,
+k%256==0, x86 AVX2 first; otherwise transparent fall-through to the existing
+per-element path. Upstream template constants per format (SUBBLK/HAS_MIN/
+BIAS/ACTBIAS) cover 13 formats incl. the K-quants; upstream tiled/ is
+x86-ONLY (the native aarch64 port has no oracle to chase — a differentiator).
+
+## The integration map (decided)
+
+- Seam: the free function `ggml::mul_mat::mul_mat_q` (+`_preq`) — every IQ
+  GEMM call site (model.rs ~10 sites, moe.rs, deltanet_host.rs, tp.rs)
+  routes through it; a fall-through `mul_mat_q_tiled(...)` returns false and
+  the existing path runs unchanged. ZERO engine edits light up hybrid
+  prefill + MoE + TP.
+- PreQuantizedQ8 (already produced by quantize_activations) maps 1:1 onto
+  the activation tile; ragged-m zero-pad + tail writeback from day one
+  (the 512-chunk engine always produces tails).
+- Threading: par_run window-ranges, write-disjoint by construction; the
+  thread_local 512 KB workspace slots follow the Q8K_BUF precedents.
+- Bisects: TEMPURA_NO_TILED_MM (whole) + TEMPURA_NO_TILED_AVX2 (SIMD arm);
+  min-rows PINNED at 8, no knob (owner decision).
+- Memory policy: per-call unpack (owner decision); the persistent-panel
+  escalation (iqp-shaped, ~2.1x expansion) is a measured-decision follow-up
+  ONLY if profiling shows per-call unpack >~15% of tiled prefill time.
+- MoE (mul_mat_id: group-64 windows, per-expert staging, scatter writeback)
+  is DEFERRED to round IQ-4, post-first-merge (owner decision).
+
+## The verification story (stronger than a band)
+
+The i32 slab content is IDENTICAL arithmetic across every arm:
+per-subblock raw i32 dots are exact integers, provably equal to the
+scalar vec_dot's per-block sums FOR ALL INPUTS (unbounded Verus — the
+flagship proof). Only the f32 epilogue folds differ:
+scalar-tiled vs its own unpack: bit-exact. SIMD-tiled vs scalar-tiled:
+reassociation class (wave-1 precedent: <=3.1e-7). Tiled vs per-element
+vec_dot: fold-shape class, predicted <=~1e-5, NEVER bit-exact — the
+registry bounds are class bands with the exact-i32 subclaim where proven.
+Artifacts: registry rows (banded), a NEW kernel-verify compare_gemm
+(extends compare_vec_dot to dst-matrix granularity, raw-byte closures),
+Kani per unpacker (fixed-dim block->tile, no symbolic sizes), Verus
+unpack index maps + the integer slab-sum equivalence + workspace bounds,
+proptest identities (code-128 == kvalues[...], grid-table exactness,
+debias/corr), and the C-vector extension below.
+
+## The oracle (C-vector harness extension)
+
+gen_test_vectors.c already links -lggml-cpu and emits iq4xs/iq4nl dequant
+vectors. Add: (1) the C-TILED-OUTPUT probe — a tiny ggml graph
+mul_mat(f32[>=8,k] x IQ[n,k]) with GGML_CPU_TILED_MM forced, dumped dst +
+inputs; ALSO the tiled-OFF output on identical inputs (the pair measures
+the true band on real data); (2) iq4xs/iq4nl ggml DOT vectors + mb arms
+(the missing inputs for the decode/SIMD leg). All under the pinned-SHA
+fail-closed workflow.
+
+## The perf ladder (owner-approved bars)
+
+Rung 1 ADMISSION: >= 17.2 tok/s pp512 on the discriminator model (mechanism
+proven; below this the driver is broken, not slow). Rung 2 WAVE SUCCESS:
+>= ~56 (within 2x of the 112.4 oracle = ~22x over today; honest first-cut
+expectation for native Rust vs 7-pragma-tuned C is 0.5-0.7x). Rung 3
+STRETCH: approach 112 (narrow path, unroll tuning, VNNI band arm).
+Gates per round: the seven artifacts + ppl-gate on Qwen3.6-27B-IQ4_XS
+tempura/cpu vs llama/cpu.
+
+CALIBRATION NOTE (2026-12-10l, the composite-rung demonstration): the
+17.2/56/112 bars are COMPOSITE pp512 bars, but the composite is
+scaffold-dominated in this engine on BOTH archs measured (75% of the
+hybrid-27B forward, ~95% of the dense-8B forward — the non-GEMM
+attention/norm/rope CPU-reference paths + the untiled weight fraction;
+tempura tiled 8.17 vs llama SIMD-only 74.08 vs llama tiled 370.07
+pp512 on llama-3.1-8B-IQ4_XS). The GEMM slice the tiled wave owns is
+CLOSED (verified bit-exact, 14-19x) and can move the composite only
+by its ~5-25% share; composite bars therefore CALIBRATE THE GEMM WORK
+ONLY via the bisected GEMM-slice deltas (the untiled/scalar-tiled/
+tiled arm triple), never as absolute tok/s. Reaching the composite
+class itself requires the non-GEMM x86 SIMD leg (the wave-2
+scaffolding candidate, the 2026-12-10l decomposition). The bars stay
+as written for the GEMM-slice reading of the discriminator A/B.
+
+## Format coverage (owner-approved)
+
+IQ4_XS first (simplest op: 4-bit LUT, no grid/sign machinery, Wmax=127 ->
+the sign trick). Then the grid family IQ2_XXS/XS/S + IQ3_XXS/S (the
+sign32/tern8 expansion stack — highest semantic density of the wave;
+IQ-0's proptest identities MUST cover them before IQ-3 starts). K-quants
+(Q6K at least; Q4K/Q5K/Q2K/Q3K rows exist upstream) INCLUDED-gated:
+wire only where they beat the existing Q4kMnBlockJob/Q6kMnTiledJob.
+IQ1_S/IQ1_M DEFERRED. Q2_0 (PrismML) NOT in this wave.
+
+## The rounds
+
+- IQ-0 (spike): the unpack layer ONLY — the shared tile struct + per-format
+  scalar unpack from raw blocks, proptest identities forall-random-blocks,
+  the C-tILED-OUTPUT probe + regeneration, Verus index maps. NO microtile,
+  NO production wiring. The wave-1 lesson applies: the unpack is where the
+  bugs live, and here they are silent.
+- IQ-1: the IQ4_XS scalar driver + AVX2 sign-trick microtile (m>=8 gate,
+  fall-through contract at mul_mat_q) + compare_gemm + registry row +
+  fishtank Kani + the slab-sum Verus proof + ppl gate + rung-1 bar.
+- IQ-2: perf rounds (the 8<=m<=16 narrow path — L1-sized K extent — plus
+  measured unroll/alignment passes).
+- IQ-3: the grid-format family (+ optional K-quant rows, gated).
+- IQ-4 (post-merge): MoE/mm, thresholds, eligibility tuning.
+- IQ-5: the aarch64/GB10 port — scalar driver + NEON dotprod microtile
+  (16-col x 4-row bands, exact-i32), scalar unpack; GB10 re-gate on a772.
+  First tiled mechanism on aarch64 anywhere — no oracle, our scalar twin +
+  the ISA-neutral i32 proof are the evidence.
+- Parallel decode leg (any time after IQ-1): IQ4_NL AVX2 dot first (cheap,
+  independent, 79-class), then IQ4_XS/IQ2*/IQ3* AVX2/NEON dots — the
+  steps-5-8 machinery, compare_vec_dot + the new dot C-vectors.

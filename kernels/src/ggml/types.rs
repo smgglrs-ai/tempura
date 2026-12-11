@@ -45,6 +45,20 @@ pub enum GgmlType {
     /// = (code-1)*d). This is the layout Bonsai 2 GGUFs use; the OLD
     /// PrismML fork layout (QK=128, 34 B) is legacy gen-1 only.
     Q2_0 = 42,
+    /// TEMPURA-INTERNAL TRANSPORT TAG (2026-12-10, the engine TQ alignment
+    /// round): the bitnet.cpp I2_S/TL1 2-bit layout (packed ne/4 bytes +
+    /// tail f32 scale) that bitnet.cpp GGUFs carry as ids 36/38 -- NOT a
+    /// ggml type. `from_u32` deliberately does NOT accept 36 (a raw ggml
+    /// id table must stay ggml-canonical; the engine's GGUF loader maps
+    /// file ids to its own enum and tags via `convert_ggml_type`). This
+    /// variant exists so the engine's typed-weights dtype tag can
+    /// distinguish bitnet 2-bit bytes from real ggml TQ1_0 (id 34, base-3)
+    /// -- the pre-alignment loader aliased I2S onto TQ1_0, which made the
+    /// SAME tag mean two different byte layouts. It must NEVER reach the
+    /// ggml registry machinery (mul_mat/vec_dot/dequantize): block_size,
+    /// type_size and vec_dot_type panic fail-closed; the engine routes it
+    /// to the dedicated bitnet I2S kernels instead.
+    I2S = 50,
 }
 
 pub const GGML_TYPE_COUNT: usize = 43;
@@ -127,6 +141,8 @@ impl GgmlType {
             Self::IQ1S | Self::IQ1M => 256,
             Self::IQ4XS => 256,
             Self::TQ1_0 | Self::TQ2_0 => 256,
+            // NOT a ggml type: no block semantics exist (see the variant doc)
+            Self::I2S => panic!("GgmlType::I2S (bitnet.cpp transport tag) has no block size -- route via the engine I2S accessors, not the ggml registry"),
         }
     }
 
@@ -167,6 +183,8 @@ impl GgmlType {
             Self::Q2_0 => 2 + 64 / 4,
             Self::MXFP4 => blocks::BLOCK_MXFP4_SIZE,
             Self::NVFP4 => blocks::BLOCK_NVFP4_SIZE,
+            // NOT a ggml type: no block semantics exist (see the variant doc)
+            Self::I2S => panic!("GgmlType::I2S (bitnet.cpp transport tag) has no ggml type size -- route via the engine I2S accessors, not the ggml registry"),
         }
     }
 
@@ -207,6 +225,7 @@ impl GgmlType {
             Self::Q1_0 => "q1_0",
             Self::MXFP4 => "mxfp4",
             Self::NVFP4 => "nvfp4",
+            Self::I2S => "i2s",
         }
     }
 
@@ -230,6 +249,11 @@ impl GgmlType {
             Self::IQ3XXS | Self::IQ3S => Self::Q8K,
             Self::IQ1S | Self::IQ1M => Self::Q8K,
             Self::IQ4XS => Self::Q8K,
+            // NOT a ggml type; reaching the registry's activation-quantize
+            // machinery would silently produce garbage, so fail closed here.
+            Self::I2S => panic!(
+                "GgmlType::I2S (bitnet.cpp transport tag) has no ggml vec_dot pair -- route via the engine I2S kernels"
+            ),
             _ => Self::F32,
         }
     }

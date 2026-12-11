@@ -2689,7 +2689,11 @@ where
                 // -- the numerics-class bisect for chaos-vs-bug questions
                 // (the GPU hybrid path is f32-class; used to prove the
                 // Bonsai decode divergence is band amplification, 2026-11-29).
-                if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1") {
+                // Bitnet I2S bytes have no ggml f32-dequant (transport tag):
+                // they fall through to their dedicated arm below.
+                if std::env::var("TEMPURA_QMM_F32").as_deref() == Ok("1")
+                    && dtype != GgmlType::I2S
+                {
                     let n_elems = w.len() / dtype.type_size() * dtype.block_size();
                     let w_f32 =
                         tempura_kernels::ggml::dequantize::dequantize_to_f32(dtype, w, n_elems);
@@ -2731,16 +2735,19 @@ where
                         // SIMD path: ggml registry (AVX2/VNNI/AVX-512)
                         tempura_kernels::ggml::mul_mat::mul_mat_q(dtype, w, a_f32, out, m, n, k);
                     }
-                    GgmlType::TQ2_0 => {
-                        q4k.forward_b_transposed_tq2(a_f32, w, out, m, n, k)
-                            .unwrap();
-                    }
-                    GgmlType::TQ1_0 => {
+                    // bitnet.cpp I2S/TL1 2-bit bytes tagged GgmlType::I2S
+                    // (the engine TQ alignment round): same dedicated
+                    // kernel as the get_i2s route below -- the pre-alignment
+                    // code reached this arm with real-TQ1_0 bytes misfiled
+                    // onto the I2S decode.
+                    GgmlType::I2S => {
                         q4k.forward_b_transposed_i2s(a_f32, w, out, m, n, k)
                             .unwrap();
                     }
+                    // TQ1_0/TQ2_0 (real ggml ternary) + every other
+                    // registry-covered format: the ggml registry
+                    // (mul_mat_q -> the C-vector-gated vec_dot pair).
                     _ => {
-                        // All other quantized formats go through ggml registry
                         tempura_kernels::ggml::mul_mat::mul_mat_q(dtype, w, a_f32, out, m, n, k);
                     }
                 }
@@ -3017,14 +3024,13 @@ where
                             q4k.forward_b_transposed_q6k(a_f32, bytes, out, m, n, k)
                                 .unwrap();
                         }
-                        GgmlType::TQ2_0 => {
-                            q4k.forward_b_transposed_tq2(a_f32, bytes, out, m, n, k)
-                                .unwrap();
-                        }
-                        GgmlType::TQ1_0 => {
+                        // bitnet I2S bytes (typed-tagged GgmlType::I2S since
+                        // the TQ alignment round): the dedicated 2-bit kernel
+                        GgmlType::I2S => {
                             q4k.forward_b_transposed_i2s(a_f32, bytes, out, m, n, k)
                                 .unwrap();
                         }
+                        // TQ1_0/TQ2_0 + all other covered formats: the registry
                         _ => {
                             tempura_kernels::ggml::mul_mat::mul_mat_q(
                                 *dtype, bytes, a_f32, out, m, n, k,
@@ -8354,9 +8360,6 @@ where
         } else if let Some(w) = qweights.get_i2s(lm_head_name) {
             q4k.forward_b_transposed_i2s(last_hidden, w, &mut logits, 1, cfg.vocab_size, h)
                 .unwrap();
-        } else if let Some(w) = qweights.get_tq2(lm_head_name) {
-            q4k.forward_b_transposed_tq2(last_hidden, w, &mut logits, 1, cfg.vocab_size, h)
-                .unwrap();
         } else if let Some(w) = qweights.get_q4k(lm_head_name) {
             q4k.forward_b_transposed_q4k(last_hidden, w, &mut logits, 1, cfg.vocab_size, h)
                 .unwrap();
@@ -8366,7 +8369,9 @@ where
         } else if let Some(w) = qweights.get_f16(lm_head_name) {
             tempura_kernels::f16_gemv::f16_gemv(last_hidden, w, &mut logits, cfg.vocab_size, h);
         } else if let Some((dtype, w)) = qweights.get_typed(lm_head_name) {
-            // Upstream Q2_0 (Bonsai 2) and other registry types. The
+            // Upstream Q2_0 (Bonsai 2), ggml TQ1_0/TQ2_0 (the ternary
+            // types route through the registry since the TQ alignment
+            // round) and other registry types. The
             // lm_head is a folded weight when the prism.hadamard runtime
             // is active -- transform the final-normed hidden first.
             let hd_t: Option<Vec<f32>> = match &qweights.hadamard {
@@ -17296,7 +17301,6 @@ mod tests {
         let qw = crate::weights::QuantizedWeights::new_with_ternary(
             HashMap::new(),
             HashMap::new(),
-            HashMap::new(),
             i2s,
             f32_tensors,
         );
@@ -17445,7 +17449,6 @@ mod tests {
             }
             i2s.insert("lm_head.weight".into(), make_i2s_tensor(vocab, h, 100));
             crate::weights::QuantizedWeights::new_with_ternary(
-                HashMap::new(),
                 HashMap::new(),
                 HashMap::new(),
                 i2s,
