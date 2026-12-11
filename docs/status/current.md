@@ -170,10 +170,12 @@ semantics. Recorded in AGENTS.md alongside the other standing rules.**
   - UNREGRESSION: TP-RING-LOCAL n=2/3/4 PASS (NIXL wire, 9b99) — the
     ring is untouched; tp-ring default/nixl/uverbs/combined-feature
     tests + engine-nixl + server-nixl + workspace tests at the tip
-    (fishtank); pd-quality both anchors BIT-EXACT at the tip (gemma nll
+    (fishtank); **EP29-BATTERY PASS at the tip** — workspace build +
+    tests, tp-ring default/nixl/uverbs/combined, engine-nixl,
+    server-nixl, pd-quality BOTH anchors BIT-EXACT (gemma nll
     14548.260667 bits 40cc6a215d8c1ec1; qwen3 nll 13156.103714 bits
-    40c9b20d467fc76c); tp-server-equivalence in the battery's sixth step
-    (the EP round must not regress the TP serving gate).
+    40c9b20d467fc76c), TP-SERVER-EQUIVALENCE PASS (the EP round does not
+    regress the TP serving gate).
     **STANDING POLICY (user, refined at round close — it supersedes the
     "dropped" interim form): KANI IS DIFF-SCOPED.** Every round runs the
     harnesses covering the code THE ROUND MODIFIED — targeted, relevant
@@ -193,9 +195,21 @@ semantics. Recorded in AGENTS.md alongside the other standing rules.**
     Vec-`contains` unrolled CBMC's SliceContains fold past iteration
     7000 — INTRINSIC walls, no bounds BUG found in the code under proof
     (the same properties hold in the exhaustive unit gates at every
-    working shape). The r29 battery runs the 5 sub-harnesses per-round;
-    the round gates remain the bit-exact references, exhaustive units,
-    Verus, and the real-transport gates.
+    working shape). The battery ran the set per-round with REAL
+    results: 3/3 VERIFIED IN ROUND (kani_arrival_classify — the
+    round-modified reorder-buffer classification — 0.06s;
+    kani_own_roundtrip at the pinned 35B world shape — 0.08s;
+    kani_expert_block_partition's concrete sweep — 9-10s), and TWO
+    harnesses CI-SHARDED with documented walls (both underlying fns
+    BUILD Vecs — the dynamic-Vec class: CBMC path aborts at
+    same_allocation + multi-thousand unwind iterations even with
+    ALL-CONCRETE inputs). ONE REAL FINDING stands from the process: the
+    frame harness's first verified run exposed the ZERO-ROW ROW_ELEMS
+    CONTRACT (a zero-row group's row width is information-theoretically
+    absent from an empty payload — now documented on frame_parse +
+    asserted; no OOB possible since no consumer reads rows on empty
+    ids). The round gates remain the bit-exact references, exhaustive
+    units, Verus, and the real-transport gates.
 
 - **(8) CAPACITY SEMANTICS V1 (the honest record).** NO-DROP: group
   sizes are bounded by the batch (max_rows at wire bind), the transport
