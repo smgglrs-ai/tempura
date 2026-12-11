@@ -1966,6 +1966,11 @@ pub(crate) fn qsa_sublayer_tp(
     let mut v = vec![0.0f32; m * kv_env_dim];
     exec.qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_env_dim, h);
     exec.qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_env_dim, h);
+    if td_num3(layer) {
+        td_dump("tp_qfull-3", &qfull);
+        td_dump("tp_q-3", &q);
+        td_dump("tp_k-3", &k);
+    }
 
     // -- per-head QK-norm + partial IMROPE (identical per head) --------
     let qnw = qw.get_f32(&format!("{prefix}.self_attn.q_norm.weight")).unwrap();
@@ -2084,6 +2089,9 @@ pub(crate) fn qsa_sublayer_tp(
             }
         }
     }
+    if td_num3(layer) {
+        td_dump("tp_attn_local-3", &attn_out);
+    }
 
     // sigmoid gate per head + the COPY GATHER + replicated o_proj
     if has_q_gate {
@@ -2116,6 +2124,9 @@ pub(crate) fn qsa_sublayer_tp(
         }
     }
     exec.qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_global);
+    if td_num3(layer) {
+        td_dump("tp_attn_full-3", &full);
+    }
 }
 
 /// MoE FFN with sigmoid-gated shared expert (build_layer_ffn: softmax
