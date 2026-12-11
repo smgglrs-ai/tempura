@@ -118,9 +118,12 @@ impl TpShard {
     }
 }
 
-/// The sharded dimensions (validated against the config).
+/// The sharded dimensions (validated against the config). `rank` is
+/// rank-INDEPENDENT at validate time (0) and stamped by the
+/// `stamp_rank*` loaders.
 #[derive(Debug, Clone, Copy)]
 pub struct TpDims {
+    pub rank: u32,
     pub head_dim: usize,
     /// Global head counts (the config's).
     pub n_heads: usize,
@@ -183,6 +186,7 @@ pub struct TpDims {
 pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpDims> {
     if world == 1 {
         return Ok(TpDims {
+            rank: 0,
             head_dim: config.head_dim,
             n_heads: config.num_attention_heads,
             n_kv_heads: config.num_kv_heads,
@@ -319,6 +323,7 @@ pub fn validate_llama_class_tp(config: &ModelConfig, world: u32) -> TpResult<TpD
     }
     let inter_loc = config.intermediate_size.div_ceil(worldu);
     Ok(TpDims {
+        rank: 0,
         head_dim: config.head_dim,
         n_heads: config.num_attention_heads,
         n_kv_heads: config.num_kv_heads,
@@ -384,6 +389,7 @@ fn real_extent(dim: usize, loc: usize, rank: usize) -> Option<usize> {
 fn stamp_rank(mut dims: TpDims, config: &ModelConfig, shard: TpShard) -> TpResult<TpDims> {
     let r = shard.rank as usize;
     dims.world = shard.world;
+    dims.rank = shard.rank;
     dims.heads_real_loc = real_count(config.num_attention_heads, dims.heads_loc, r)?;
     dims.kv_heads_real_loc = if dims.kv_replicated {
         dims.kv_heads_loc
@@ -400,6 +406,135 @@ fn stamp_rank(mut dims: TpDims, config: &ModelConfig, shard: TpShard) -> TpResul
         ));
     }
     Ok(dims)
+}
+
+/// ROUND 30 — validate the qwen4 (qwen4exp) config for the COMPOSED
+/// TP+EP run: attention sublayers TP-windowed, MoE sublayers
+/// EXPERT-parallel, the same `world` ranks in both roles. Window
+/// semantics identical to [`validate_llama_class_tp`]'s round-28 head
+/// padding with ONE composed-only relaxation: a rank whose window starts
+/// at/past the real kv dim (KV < world, e.g. the 35B's 16 q / 2 kv heads
+/// at world 3) owns an EMPTY attention window — legal here because the
+/// rank still carries its expert block (in PURE TP the pad-only rank is
+/// work-less and rejected; see [`real_count`]). FFN is NOT windowed:
+/// every layer is MoE and rides EP (mono `moe_ffn`'s e_inter comes from
+/// the weights, not the window). Vocab: the round-27 padded uniform
+/// split (embedding + lm_head row-sharded, `V' = ceil(V/world)*world`).
+pub fn validate_qwen4_composed_tp_ep(config: &ModelConfig, world: u32) -> TpResult<TpDims> {
+    if world == 1 {
+        let full = TpDims {
+            rank: 0,
+            head_dim: config.head_dim,
+            n_heads: config.num_attention_heads,
+            n_kv_heads: config.num_kv_heads,
+            heads_loc: config.num_attention_heads,
+            kv_heads_loc: config.num_kv_heads,
+            q_loc: config.num_attention_heads * config.head_dim,
+            kv_loc: config.num_kv_heads * config.head_dim,
+            inter_loc: config.intermediate_size,
+            vocab_lo: 0,
+            vocab_loc: config.vocab_size,
+            vocab_pad: 0,
+            kv_replicated: false,
+            world: 1,
+            q_pad: 0,
+            kv_pad: 0,
+            inter_pad: 0,
+            heads_real_loc: config.num_attention_heads,
+            kv_heads_real_loc: config.num_kv_heads,
+            inter_real_loc: config.intermediate_size,
+        };
+        return Ok(full);
+    }
+    if config.qwen4.is_none() {
+        return err("composed TP+EP v1 is the qwen4exp forward (qwen4 extras unset)");
+    }
+    if config.n_experts == 0 {
+        return err("composed TP+EP requires a MoE config (n_experts == 0)");
+    }
+    if config.n_experts < world as usize {
+        return err(format!(
+            "composed TP+EP: n_experts {} < world {world} leaves empty expert blocks",
+            config.n_experts
+        ));
+    }
+    if config.n_experts_used < 1 {
+        return err("composed TP+EP: n_experts_used must be >= 1");
+    }
+    if config.use_f16_kv {
+        return err("composed TP+EP v1 is f32 KV (use_f16_kv set)");
+    }
+    if config.num_attention_heads % config.num_kv_heads != 0 {
+        return err(format!(
+            "n_heads {} not a multiple of n_kv_heads {} (the GQA group must be integral)",
+            config.num_attention_heads, config.num_kv_heads
+        ));
+    }
+    let worldu = world as usize;
+    let kv_heads_loc = config.num_kv_heads.div_ceil(worldu);
+    let group = config.num_attention_heads / config.num_kv_heads;
+    let heads_loc = group * kv_heads_loc;
+    let vocab_pad = (worldu - config.vocab_size % worldu) % worldu;
+    Ok(TpDims {
+        rank: 0,
+        head_dim: config.head_dim,
+        n_heads: config.num_attention_heads,
+        n_kv_heads: config.num_kv_heads,
+        heads_loc,
+        kv_heads_loc,
+        q_loc: heads_loc * config.head_dim,
+        kv_loc: kv_heads_loc * config.head_dim,
+        inter_loc: config.intermediate_size,
+        vocab_lo: 0,
+        vocab_loc: (config.vocab_size + vocab_pad) / worldu,
+        vocab_pad,
+        kv_replicated: false,
+        world,
+        q_pad: heads_loc * worldu - config.num_attention_heads,
+        kv_pad: kv_heads_loc * worldu - config.num_kv_heads,
+        inter_pad: 0,
+        heads_real_loc: heads_loc,
+        kv_heads_real_loc: kv_heads_loc,
+        inter_real_loc: config.intermediate_size,
+    })
+}
+
+/// Composed twin of [`stamp_rank`]: the EMPTY attention window is legal
+/// (real extent 0 — the rank's expert block is its work). The GQA
+/// landing check is vacuous over an empty window.
+pub fn stamp_rank_composed(
+    mut dims: TpDims,
+    config: &ModelConfig,
+    shard: TpShard,
+) -> TpResult<TpDims> {
+    let r = shard.rank as usize;
+    dims.world = shard.world;
+    dims.rank = shard.rank;
+    dims.heads_real_loc =
+        real_extent(config.num_attention_heads, dims.heads_loc, r).unwrap_or(0);
+    dims.kv_heads_real_loc =
+        real_extent(config.num_kv_heads, dims.kv_heads_loc, r).unwrap_or(0);
+    let group = dims.heads_loc / dims.kv_heads_loc;
+    if dims.heads_real_loc.div_ceil(group) > dims.kv_heads_real_loc {
+        return err(format!(
+            "rank {r}: real q heads {} exceed the real kv heads {} x group {group} \
+             (the GQA mapping would leave the rank's real kv window)",
+            dims.heads_real_loc, dims.kv_heads_real_loc
+        ));
+    }
+    dims.vocab_lo = r * dims.vocab_loc;
+    Ok(dims)
+}
+
+/// The composed window MATH (pure — the Kani harness targets this; the
+/// `format!`-String error arms of [`validate_qwen4_composed_tp_ep`] are
+/// the documented out-of-class heap shape and stay out of the harness,
+/// the round-28 `real_count` precedent).
+pub fn composed_windows(n_heads: usize, n_kv_heads: usize, world: usize) -> (usize, usize) {
+    let kv_heads_loc = n_kv_heads.div_ceil(world);
+    let group = n_heads / n_kv_heads;
+    let heads_loc = group * kv_heads_loc;
+    (heads_loc, kv_heads_loc)
 }
 
 /// A projection/embedding weight as this rank holds it: f32 rows, or a
@@ -3262,5 +3397,83 @@ mod kani_proofs {
         assert!(r1 * heads_loc + heads_loc <= r2 * heads_loc
             || r2 * heads_loc + heads_loc <= r1 * heads_loc);
         assert!(real_extent(h, heads_loc, 0) == Some(heads_loc));
+    }
+
+    /// ROUND 30 (composed TP+EP) — the STAMP over the EMPTY attention
+    /// window (the composed-only relaxation: KV < world leaves a rank
+    /// with no attention work). PURE math only ([`composed_windows`] +
+    /// [`real_extent`]) — the full validate's format!-String error arms
+    /// are the documented out-of-class heap shape (the round-28
+    /// `real_count` precedent). Head geometry pinned to the 35B's 16/2
+    /// (kv < world 3 gives the empty window on rank 2 exactly),
+    /// symbolic rank + symbolic small geometries.
+    #[kani::proof]
+    fn composed_stamp_empty_window_legal() {
+        let n_heads: usize = kani::any();
+        let n_kv: usize = kani::any();
+        kani::assume(n_kv >= 1 && n_kv <= 8);
+        kani::assume(n_heads == 8 * n_kv); // integral GQA group, the 35B class at kv=2
+        let rank: usize = kani::any();
+        // CONCRETE world sweep (a symbolic trip count on the conservation
+        // loop is the same fold wall; unrolled per-world here)
+        for world in [2usize, 3, 4, 5] {
+            kani::assume(rank < world);
+            let (heads_loc, kv_heads_loc) = composed_windows(n_heads, n_kv, world);
+            let group = heads_loc / kv_heads_loc;
+            // the group-preserving construction holds at every world
+            assert!(heads_loc % kv_heads_loc == 0);
+            assert!(heads_loc * world >= n_heads);
+            assert!(kv_heads_loc * world >= n_kv);
+            assert!(heads_loc * world - n_heads <= group * (world - 1));
+            let heads_real = real_extent(n_heads, heads_loc, rank).unwrap_or(0);
+            let kv_real = real_extent(n_kv, kv_heads_loc, rank).unwrap_or(0);
+            let lo = rank * heads_loc;
+            if lo >= n_heads {
+                // the EMPTY window (the 35B's rank 2 at world 3)
+                assert_eq!(heads_real, 0);
+                assert_eq!(kv_real, 0);
+            } else {
+                assert!(heads_real >= 1 && heads_real <= heads_loc);
+                assert!(kv_real >= 1 && kv_real <= kv_heads_loc);
+                // the GQA landing: real q heads fit the real kv window
+                assert!(heads_real.div_ceil(group) <= kv_real);
+            }
+            // window conservation: the per-rank real extents sum to the dims
+            let mut h_total = 0usize;
+            let mut kv_total = 0usize;
+            for rr in 0..world {
+                h_total += real_extent(n_heads, heads_loc, rr).unwrap_or(0);
+                kv_total += real_extent(n_kv, kv_heads_loc, rr).unwrap_or(0);
+            }
+            assert_eq!(h_total, n_heads);
+            assert_eq!(kv_total, n_kv);
+        }
+    }
+
+    /// ROUND 30 — the composed vocab window (padded uniform split:
+    /// V' = ceil(V/w)*w): uniform vocab_loc, per-rank real prefix,
+    /// real-row conservation across ranks, pads only past V. Concrete
+    /// world sweep (a symbolic-range fold is the documented wall);
+    /// symbolic v per world.
+    #[kani::proof]
+    fn composed_vocab_pad_split_conserves() {
+        let v: usize = kani::any();
+        kani::assume(v >= 1 && v <= 4096);
+        for world in [2usize, 3, 4, 5] {
+            let pad = (world - v % world) % world;
+            let vp = (v + pad) / world;
+            assert!(vp * world >= v);
+            assert!(vp * world - v < world);
+            let mut total = 0usize;
+            for r in 0..world {
+                total += vp.min(v.saturating_sub(r * vp));
+            }
+            assert_eq!(total, v); // real rows conserved across ranks
+            let mut maxreal = 0usize;
+            for r in 0..world {
+                maxreal = maxreal.max(vp.min(v.saturating_sub(r * vp)));
+            }
+            assert!(maxreal == vp); // at least one full window
+        }
     }
 }

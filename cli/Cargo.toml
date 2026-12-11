@@ -20,6 +20,7 @@ otlp = ["tempura-server/otlp"]
 openmp = ["tempura-server/openmp"]
 nixl = ["tempura-server/nixl"]
 nixl-vram = ["tempura-server/nixl-vram"]
+uverbs = ["tempura-server/uverbs"]
 
 [lints]
 workspace = true

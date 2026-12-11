@@ -63,6 +63,10 @@ struct Args {
     seg_bytes: usize,
     slots: usize,
     max_seq: usize,
+    /// ROUND 30: the COMPOSED TP+EP rank (attention windows + vocab/PLE
+    /// row shards + the expert block; the fingerpring gate runs
+    /// forward_qwen4_ep_tp).
+    tp: bool,
 }
 
 fn parse_args() -> Args {
@@ -80,6 +84,7 @@ fn parse_args() -> Args {
         seg_bytes: 256 * 1024,
         slots: 16,
         max_seq: 4096,
+        tp: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -100,6 +105,7 @@ fn parse_args() -> Args {
             "--seg-bytes" => a.seg_bytes = take(&mut i).parse().unwrap(),
             "--slots" => a.slots = take(&mut i).parse().unwrap(),
             "--max-seq" => a.max_seq = take(&mut i).parse().unwrap(),
+            "--tp" => a.tp = true,
             other => panic!("unknown arg {other}"),
         }
         i += 1;
@@ -459,20 +465,65 @@ fn main() {
             println!("wire bound in {:.2}s", t_wire.elapsed().as_secs_f32());
             let mut ep: EpRun<_> =
                 EpRun::new(wire, a.rank, a.world, n_experts, h, max_rows, a.seg_bytes, a.slots);
+            // ROUND 30 — the composed arm: validate the qwen4 config for
+            // TP+EP, stamp this rank's window, run the windowed heads on
+            // the LOCAL session config.
+            let (tp_dims, fwd_cfg) = if a.tp {
+                let base = tempura_engine::tp::validate_qwen4_composed_tp_ep(
+                    &config,
+                    a.world,
+                )
+                .unwrap_or_else(|e| panic!("composed validation: {e}"));
+                let dims = tempura_engine::tp::stamp_rank_composed(
+                    base,
+                    &config,
+                    tempura_engine::tp::TpShard::new(a.rank, a.world),
+                )
+                .unwrap_or_else(|e| panic!("composed stamp: {e}"));
+                let mut local = config.clone();
+                local.num_attention_heads = dims.heads_loc;
+                local.num_kv_heads = dims.kv_heads_loc;
+                println!(
+                    "composed rank {}: heads {}/{} (real {}), kv {}/{} (real {}), vocab [{}, {}) loc {}, q_pad {} kv_pad {} vocab_pad {}",
+                    a.rank,
+                    dims.heads_loc,
+                    config.num_attention_heads,
+                    dims.heads_real_loc,
+                    dims.kv_heads_loc,
+                    config.num_kv_heads,
+                    dims.kv_heads_real_loc,
+                    dims.vocab_lo,
+                    dims.vocab_lo + dims.vocab_loc,
+                    dims.vocab_loc,
+                    dims.q_pad,
+                    dims.kv_pad,
+                    dims.vocab_pad,
+                );
+                (Some(dims), local)
+            } else {
+                (None, config.clone())
+            };
             let mut session = tempura_engine::session::InferenceSession::new(
-                &config,
+                &fwd_cfg,
                 tempura_engine::trace::TraceLevel::Off,
                 2,
             );
             let t0 = Instant::now();
-            let logits = tempura_engine::qwen4::forward_qwen4_ep(
-                &qw,
-                &config,
-                &q4,
-                &mut session,
-                &tokens,
-                &mut ep,
-            );
+            let logits = if a.tp && tp_dims.is_some() {
+                let dims = tp_dims.as_ref().unwrap();
+                tempura_engine::qwen4::forward_qwen4_ep_tp(
+                    &qw, &fwd_cfg, &q4, &mut session, &tokens, &mut ep, dims,
+                )
+            } else {
+                tempura_engine::qwen4::forward_qwen4_ep(
+                    &qw,
+                    &fwd_cfg,
+                    &q4,
+                    &mut session,
+                    &tokens,
+                    &mut ep,
+                )
+            };
             let argmax = report(
                 "RANK",
                 &logits,
@@ -489,14 +540,27 @@ fn main() {
             let mut last = argmax;
             for _ in 0..a.decode {
                 let t1 = Instant::now();
-                let logits = tempura_engine::qwen4::forward_qwen4_ep(
-                    &qw,
-                    &config,
-                    &q4,
-                    &mut session,
-                    &[last],
-                    &mut ep,
-                );
+                let logits = if a.tp && tp_dims.is_some() {
+                    let dims = tp_dims.as_ref().unwrap();
+                    tempura_engine::qwen4::forward_qwen4_ep_tp(
+                        &qw,
+                        &fwd_cfg,
+                        &q4,
+                        &mut session,
+                        &[last],
+                        &mut ep,
+                        dims,
+                    )
+                } else {
+                    tempura_engine::qwen4::forward_qwen4_ep(
+                        &qw,
+                        &fwd_cfg,
+                        &q4,
+                        &mut session,
+                        &[last],
+                        &mut ep,
+                    )
+                };
                 let mut best = f32::NEG_INFINITY;
                 for (i, &v) in logits.iter().enumerate() {
                     if v > best {
@@ -520,12 +584,21 @@ fn main() {
                 let mut times = Vec::with_capacity(a.bench);
                 for _ in 0..a.bench {
                     let mut s = tempura_engine::session::InferenceSession::new(
-                        &config,
+                        &fwd_cfg,
                         tempura_engine::trace::TraceLevel::Off,
                         2,
                     );
                     let t = Instant::now();
-                    tempura_engine::qwen4::forward_qwen4_ep(&qw, &config, &q4, &mut s, &tokens, &mut ep);
+                    if a.tp && tp_dims.is_some() {
+                        let dims = tp_dims.as_ref().unwrap();
+                        tempura_engine::qwen4::forward_qwen4_ep_tp(
+                            &qw, &fwd_cfg, &q4, &mut s, &tokens, &mut ep, dims,
+                        );
+                    } else {
+                        tempura_engine::qwen4::forward_qwen4_ep(
+                            &qw, &fwd_cfg, &q4, &mut s, &tokens, &mut ep,
+                        );
+                    }
                     times.push(t.elapsed().as_secs_f32());
                 }
                 times.sort_by(|x, y| x.partial_cmp(y).unwrap());
