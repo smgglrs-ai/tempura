@@ -27,9 +27,13 @@ LOG=/tmp/opencode/r30-battery.log
 mkdir -p /tmp/opencode
 exec > >(tee "$LOG") 2>&1
 
-NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152-ucx123}"
+# GB10 layout (round 27): NIXL 1.5.2 at ~/.local/nixl152, UCX 1.23 at
+# ~/.local/ucx123, the verbs UCX at ~/.local/ucx123ib (nixl picks it up
+# via LD_LIBRARY_PATH ordering). The ~/.local/nixl152-ucx123 form is the
+# FISHTANK recipe path — wrong here.
+NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152}"
 export NIXL_PREFIX
-export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib"
+export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib"
 export NIXL_PLUGIN_DIR="${NIXL_PLUGIN_DIR:-$NIXL_PREFIX/lib64/plugins}"
 
 fail=0
