@@ -76,11 +76,15 @@ struct Args {
     dump: bool,
     dump_filter: Option<String>,
     compare: Option<String>,
+    /// ROUND 30: the COMPOSED TP+EP shard — the round-29 expert block
+    /// PLUS the qwen4-composed TP windows (attn q|gate/k/v channels,
+    /// embedding/lm_head vocab rows, the PLE table's uniform rows).
+    tp: bool,
 }
 
 fn parse_args() -> Args {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false, dump: false, dump_filter: None, compare: None };
+    let mut a = Args { input: String::new(), world: 3, rank: 0, out: String::new(), verify: false, dump: false, dump_filter: None, compare: None, tp: false };
     let mut i = 0;
     while i < argv.len() {
         let take = |i: &mut usize| -> String {
@@ -95,6 +99,7 @@ fn parse_args() -> Args {
             "--verify" => a.verify = true,
             "--dump" => a.dump = true,
             "--dump-filter" => a.dump_filter = Some(take(&mut i)),
+            "--tp" => a.tp = true,
             "--compare" => a.compare = Some(take(&mut i)),
             other => panic!("unknown arg {other}"),
         }
@@ -154,6 +159,97 @@ fn skip_value(b: &[u8], o: &mut usize, t: u32) {
     }
 }
 
+/// ROUND 30 — the composed TP+EP slice plan for one rank (the SAME
+/// window derivation the forward validates: engine
+/// `validate_qwen4_composed_tp_ep` + `stamp_rank_composed`; the tool
+/// re-derives it from the loader's config so tool and forward cannot
+/// drift). All slices are along the tensor's ne1 (the output-channel /
+/// vocab / hash-row dim — the fast dim ne0 is the contraction, whose
+/// quantized blocks stay intact for every ggml type).
+#[derive(Clone, Copy)]
+struct TpPlan {
+    rank: u32,
+    world: u32,
+    /// fused attn_q channels per rank (2 * heads_loc * head_dim)
+    q_env: usize,
+    /// real q channels globally (2 * n_heads * head_dim)
+    q_global: usize,
+    /// attn_k/v channels per rank (kv_heads_loc * head_dim)
+    kv_env: usize,
+    kv_global: usize,
+    /// vocab rows per rank (padded uniform V'/world)
+    vocab_loc: usize,
+    vocab_global: usize,
+    /// PLE hash rows per rank (uniform; must divide exactly)
+    ple_loc: usize,
+    ple_global: usize,
+    ple_row_elems: usize,
+}
+
+impl TpPlan {
+    /// The ne1 (row/channel) slice for `name`: `(lo, env, real)` — the
+    /// rank's envelope starts at global channel `lo`, holds `env`
+    /// channels (uniform across ranks; the loader sees the padded
+    /// envelope), of which `real` are copied from the source (the pad
+    /// suffix is ZERO — all-zero ggml blocks dequantize to exact zeros,
+    /// the round-28 convention; an EMPTY window has real == 0).
+    fn slice(&self, name: &str) -> Option<(usize, usize, usize)> {
+        let r = self.rank as usize;
+        let real_of = |lo: usize, env: usize, global: usize| env.min(global.saturating_sub(lo));
+        if name.ends_with(".attn_q.weight") {
+            let lo = r * self.q_env;
+            Some((lo, self.q_env, real_of(lo, self.q_env, self.q_global)))
+        } else if name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight") {
+            let lo = r * self.kv_env;
+            Some((lo, self.kv_env, real_of(lo, self.kv_env, self.kv_global)))
+        } else if name == "token_embd.weight" || name == "output.weight" {
+            let lo = r * self.vocab_loc;
+            Some((lo, self.vocab_loc, real_of(lo, self.vocab_loc, self.vocab_global)))
+        } else if name == "per_level_token_embd.weight" {
+            let lo = r * self.ple_loc;
+            if self.ple_global % self.world as usize != 0 {
+                panic!("--tp: the PLE hash table ({ } rows) must divide by world", self.ple_global);
+            }
+            Some((lo, self.ple_loc, self.ple_loc))
+        } else {
+            None
+        }
+    }
+}
+
+fn tp_plan_from_config(
+    cfg: &tempura_engine::config::ModelConfig,
+    rank: u32,
+    world: u32,
+    ple_rows: Option<usize>,
+    ple_row_elems: usize,
+) -> TpPlan {
+    let dims = tempura_engine::tp::stamp_rank_composed(
+        tempura_engine::tp::validate_qwen4_composed_tp_ep(cfg, world)
+            .unwrap_or_else(|e| panic!("--tp: composed validation failed: {e}")),
+        cfg,
+        tempura_engine::tp::TpShard::new(rank, world),
+    )
+    .unwrap_or_else(|e| panic!("--tp: rank stamp failed: {e}"));
+    let hd = cfg.head_dim;
+    let ple_global = ple_rows.unwrap_or(0);
+    let ple_loc = if world > 1 { ple_global / world as usize } else { ple_global };
+    TpPlan {
+        rank,
+        world,
+        q_env: 2 * dims.heads_loc * hd,
+        q_global: 2 * cfg.num_attention_heads * hd,
+        kv_env: dims.kv_heads_loc * hd,
+        kv_global: cfg.num_kv_heads * hd,
+        vocab_loc: dims.vocab_loc,
+        vocab_global: cfg.vocab_size,
+        ple_loc,
+        ple_global,
+        ple_row_elems,
+    }
+}
+
+/// One parsed tensor-info.
 struct ShardInfo {
     name: String,
     dims: Vec<u64>,
@@ -256,7 +352,7 @@ fn main() {
     eprintln!("source shards: {:?}", files);
 
     // the n_experts from the config (shard 1's KV is complete)
-    let n_experts = {
+    let (n_experts, cfg) = {
         let g = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(
             Path::new(files.first().unwrap()),
         )
@@ -269,7 +365,43 @@ fn main() {
             g.config.n_experts,
             g.config.n_experts_used
         );
-        g.config.n_experts
+        (g.config.n_experts, g.config.clone())
+    };
+    // ROUND 30: the composed TP plan (validated against the ENGINE's
+    // own composed validation — tool and forward cannot drift). The
+    // PLE hash-row count comes from the physical tensor (shard 1).
+    let tp_plan = if a.tp {
+        let (ple_rows, ple_row_elems, q_ne1) = {
+            let file = std::fs::File::open(files.first().unwrap()).unwrap();
+            let mm = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+            let p = parse_shard(mm);
+            let ple = p
+                .infos
+                .iter()
+                .find(|t| t.name == "per_level_token_embd.weight")
+                .map(|t| (t.dims[1] as usize, t.dims[0] as usize))
+                .unwrap_or((0, 0));
+            let q_ne1 = p
+                .infos
+                .iter()
+                .find(|t| t.name.ends_with(".attn_q.weight"))
+                .map(|t| t.dims[1] as usize);
+            (ple.0, ple.1, q_ne1)
+        };
+        let plan = tp_plan_from_config(&cfg, a.rank, a.world, Some(ple_rows), ple_row_elems);
+        if let Some(q_ne1) = q_ne1 {
+            assert_eq!(
+                q_ne1, plan.q_global,
+                "--tp: attn_q dims disagree with the config's head geometry"
+            );
+        }
+        println!(
+            "--tp composed rank {}: q_env {} (global {}), kv_env {} (global {}), vocab_loc {} (V {}), ple rows {}/{}",
+            a.rank, plan.q_env, plan.q_global, plan.kv_env, plan.kv_global, plan.vocab_loc, plan.vocab_global, plan.ple_loc, plan.ple_global
+        );
+        Some(plan)
+    } else {
+        None
     };
     let (elo, ehi) = tp_ring::alltoall::expert_block(n_experts, a.rank, a.world);
     println!("rank {} of {} owns experts [{elo}, {ehi})", a.rank, a.world);
@@ -309,6 +441,10 @@ fn main() {
         dtype: u32,
         bytes: usize,
         src: (usize, usize),
+        /// ROUND 30: the ZERO-PAD tail within `bytes` (the padded
+        /// envelope's suffix — all-zero ggml blocks; `bytes - pad` is
+        /// the copied-from-source extent, an EMPTY window copies 0).
+        pad: usize,
     }
     let mut kept: Vec<Out> = Vec::new();
     for (si, f) in files.iter().enumerate() {
@@ -327,6 +463,7 @@ fn main() {
                         dtype: t.dtype,
                         bytes: part,
                         src: (si, t.src.1 + e * part),
+                        pad: 0,
                     });
                 }
                 continue;
@@ -336,12 +473,35 @@ fn main() {
                 None => true,
             };
             if keep {
+                // ROUND 30: the composed TP window along ne1 — the kept
+                // tensor carries the rank's PADDED envelope (uniform
+                // ne1 across ranks; the loader's typed_out_cols sees
+                // it) with the real prefix copied and the pad suffix
+                // zeroed.
+                if let Some(plan) = &tp_plan {
+                    if let Some((lo, env, real)) = plan.slice(&t.name) {
+                        assert!(t.dims.len() >= 2, "--tp slice needs 2-D tensor: {}", t.name);
+                        let ne1 = t.dims[1] as usize;
+                        assert!(t.bytes % ne1 == 0, "ne1 not byte-divisible: {}", t.name);
+                        let row_bytes = t.bytes / ne1;
+                        kept.push(Out {
+                            name: t.name.clone(),
+                            dims: vec![t.dims[0], env as u64],
+                            dtype: t.dtype,
+                            bytes: env * row_bytes,
+                            src: (si, t.src.1 + lo * row_bytes),
+                            pad: (env - real) * row_bytes,
+                        });
+                        continue;
+                    }
+                }
                 kept.push(Out {
                     name: t.name.clone(),
                     dims: t.dims.clone(),
                     dtype: t.dtype,
                     bytes: t.bytes,
                     src: t.src,
+                    pad: 0,
                 });
             }
         }
@@ -417,14 +577,29 @@ fn main() {
             pos += n as u64;
         }
         let (abs, len) = (t.src.1, t.bytes);
-        let src: &[u8] = &shards[t.src.0].bytes[abs..abs + len];
-        // stream in 64 MiB chunks (write_all on huge slices is fine, but
-        // keep the mmap read window bounded)
+        // the pad tail writes ZERO bytes (never touches the source mmap;
+        // an EMPTY window has real == 0 and reads nothing — its `abs`
+        // may sit past the source tensor's extent by construction).
+        let real = len - t.pad;
+        let src: &[u8] = if real > 0 {
+            &shards[t.src.0].bytes[abs..abs + real]
+        } else {
+            &[]
+        };
         let mut off = 0usize;
-        while off < len {
-            let n = (len - off).min(64 << 20);
+        while off < real {
+            let n = (real - off).min(64 << 20);
             f.write_all(&src[off..off + n]).expect("write tensor data");
             off += n;
+        }
+        if t.pad > 0 {
+            let zeros = [0u8; 65536];
+            let mut left = t.pad;
+            while left > 0 {
+                let n = left.min(zeros.len());
+                f.write_all(&zeros[..n]).expect("write pad");
+                left -= n;
+            }
         }
         pos += len as u64;
     }
@@ -439,7 +614,7 @@ fn main() {
     drop(f);
 
     if a.verify {
-        verify(&a.input, &a.out, n_experts, a.rank, a.world);
+        verify(&a.input, &a.out, n_experts, a.rank, a.world, tp_plan);
     }
 }
 
@@ -501,7 +676,15 @@ fn compare_models(a_files: &[String], b_path: &str) {
     );
 }
 
-fn verify(src: &str, shard: &str, n_experts: usize, rank: u32, world: u32) {    use tempura_engine::gguf_loader::GgufLoader;
+fn verify(
+    src: &str,
+    shard: &str,
+    n_experts: usize,
+    rank: u32,
+    world: u32,
+    tp_plan: Option<TpPlan>,
+) {
+    use tempura_engine::gguf_loader::GgufLoader;
     let files = split_shards(src);
     let full = if files.is_empty() {
         GgufLoader::from_file_quantized(Path::new(src)).expect("load full")
@@ -515,7 +698,50 @@ fn verify(src: &str, shard: &str, n_experts: usize, rank: u32, world: u32) {    
     let (elo, ehi) = tp_ring::alltoall::expert_block(n_experts, rank, world);
     let mut n_typed = 0usize;
     let mut n_f32 = 0usize;
+    // ROUND 30: the TP-window tensors — real prefix bit-exact vs the
+    // source range, pad suffix ZERO, uniform padded envelope shape.
+    let mut n_tp = 0usize;
+    let mut tp_bytes = 0u64;
+    if let Some(plan) = &tp_plan {
+        for name in fq.all_typed_names() {
+            let Some((lo, env, real)) = plan.slice(&name) else { continue };
+            let (fdt, fb) = fq.get_typed(&name).unwrap_or_else(|| panic!("full typed {name}"));
+            let (sdt, sb) = sq
+                .get_typed(&name)
+                .unwrap_or_else(|| panic!("shard missing typed tensor {name}"));
+            assert_eq!(fdt, sdt, "{name}: dtype");
+            // rB (bytes per ne1 row) recovered from the SHARD's padded
+            // envelope: shard bytes == env * rB exactly.
+            assert_eq!(sb.len() % env, 0, "{name}: shard bytes not env-divisible");
+            let rB = sb.len() / env;
+            assert_eq!(fb.len() % rB, 0, "{name}: full bytes not row-divisible");
+            let real_bytes = real * rB;
+            let src_off = lo * rB;
+            assert!(
+                src_off + real_bytes <= fb.len(),
+                "{name}: slice range exceeds the full tensor"
+            );
+            assert_eq!(
+                &sb[..real_bytes],
+                &fb[src_off..src_off + real_bytes],
+                "{name}: TP real prefix must be bit-exact vs the source range"
+            );
+            assert!(
+                sb[real_bytes..].iter().all(|&b| b == 0),
+                "{name}: TP pad suffix must be all-zero"
+            );
+            n_tp += 1;
+            tp_bytes += sb.len() as u64;
+        }
+        println!(
+            "EXPORT-VERIFY rank {rank}: {n_tp} TP-window tensors (real-prefix bit-exact, pads zero), {} B",
+            tp_bytes
+        );
+    }
     for name in fq.all_typed_names() {
+        if tp_plan.as_ref().map(|p| p.slice(&name).is_some()).unwrap_or(false) {
+            continue; // verified by the TP window block above
+        }
         match expert_id_of(&name) {
             Some(exp) if !(exp >= elo && exp < ehi) => continue, // foreign
             _ => {}
