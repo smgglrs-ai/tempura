@@ -1312,7 +1312,7 @@ fn forward_qwen4_exec(
         q4prof::add(q4prof::EMBED, t0);
     }
 
-    if std::env::var("TEMPURA_Q4_TD").is_ok() && tp.is_none() {
+    if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("model.input_embed", &res_hc[..m * h]);
         td_dump("hc_init", &res_hc);
     }
@@ -1333,7 +1333,7 @@ fn forward_qwen4_exec(
             ),
             None => ple_gather(qw, ple, &mut q4state, token_ids, p0),
         };
-        if std::env::var("TEMPURA_Q4_TD").is_ok() && tp.is_none() {
+        if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump("ple_embd", &emb);
         }
         ple_emb = Some(emb);
@@ -1478,7 +1478,7 @@ fn forward_qwen4_exec(
                 attn_idx += 1;
             }
         }
-        if td_enabled() && tp.is_none() {
+        if td_enabled() {
             td_dump(&format!("block_attn-{layer}"), &block_out);
         }
         let t0 = std::time::Instant::now();
