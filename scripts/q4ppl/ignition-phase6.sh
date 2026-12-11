@@ -33,6 +33,7 @@ stop_churn() { touch "$STOP"; sleep 3; kill $(cat "$RD/churn.pid" 2>/dev/null) $
 start_churn
 for p in $(seq 1 "$N_PAIRS"); do
     for s in a b; do
+        [ -s "$RD/h${p}${s}.lp.txt" ] && continue
         env TEMPURA_PPL_CHUNKS=2 TEMPURA_NO_LLAMA=1 \
             TEMPURA_NO_Q4_GRAPH=1 TEMPURA_Q4_RES_CMP=1 \
             TEMPURA_PPL_DUMP_LOGPROBS="$RD/h${p}${s}.lp.txt" \
@@ -49,11 +50,11 @@ ch=sorted({i//255+1 for i,_,_ in d})
 print(f"{len(d)}|{','.join(map(str,ch))}|{d[0][0]%255 if d else 0}|{d[0][2]-d[0][1] if d else 0:.6f}")
 PYEOF
 )
-    set -- $R
-    echo "inst pair $p: n=$1 chunks=$2 first-pos=$3 dlp=$4"
-    if [ "$1" != "0" ]; then
+    IFS='|' read -r nd chl firstpos dlp <<< "$R"
+    echo "inst pair $p: n=$nd chunks=$chl first-pos=$firstpos dlp=$dlp"
+    if [ "$nd" != "0" ]; then
         echo "IGNITED instrumented pair $p -- stage-ladder localization:"
-        python3 - "$RD" "$p" "$3" <<'PYEOF'
+        python3 - "$RD" "$p" "$firstpos" <<'PYEOF'
 import sys
 rd, p, first_pos = sys.argv[1], sys.argv[2], int(sys.argv[3])
 la = open(f"{rd}/h{p}a.log").read().splitlines()
