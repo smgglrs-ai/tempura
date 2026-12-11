@@ -58,6 +58,17 @@ pub trait EpExchange {
         out: &mut [f32],
     ) -> Result<(), TpError>;
 
+    /// ROUND 30 (composed TP+EP): the COPY-GATHER — every rank posts its
+    /// `segment` (identical content to all peers) as one dispatch round;
+    /// `envelope` (`world * segment.len()`) assembles the segments in
+    /// RANK order (pure copies, no arithmetic — bit-exact by
+    /// construction, the round-25 allgather discipline). This is the
+    /// composed forward's ONLY TP-side collective: it rides the SAME
+    /// A2aWire and the same ordered-meta discipline as dispatch/combine
+    /// (one protocol family, one pending-buffer — the ring machinery is
+    /// NOT exercised concurrently, which no wire has been gated for).
+    fn gather(&mut self, segment: &[f32], envelope: &mut [f32]) -> Result<(), TpError>;
+
     /// Cumulative wire-volume counters (posted, received) — the honest
     /// dispatch/combine byte measurements.
     fn wire_bytes(&self) -> (u64, u64);
@@ -253,6 +264,63 @@ impl<W: A2aWire> EpExchange for EpRun<W> {
     }
     fn rank_world(&self) -> (u32, u32) {
         (self.rank, self.world)
+    }
+
+    fn gather(&mut self, segment: &[f32], envelope: &mut [f32]) -> Result<(), TpError> {
+        let seg = segment.len();
+        let world = self.world as usize;
+        debug_assert_eq!(envelope.len(), world * seg, "gather envelope is world * segment");
+        if world == 1 {
+            envelope.copy_from_slice(segment);
+            return Ok(());
+        }
+        // one row of width `seg` (the dispatch frames' row width is a
+        // per-call framing parameter, not a wire property; the capacity
+        // check below sizes THIS frame against the stage).
+        let cfg = a2a::A2aConfig {
+            rank: self.rank,
+            world: self.world,
+            max_rows: 1,
+            row_elems: seg.max(1),
+            seg_bytes: self.seg_bytes,
+            slots: self.slots,
+        };
+        let need = a2a::frame_len(1, seg);
+        assert!(
+            self.slots * self.seg_bytes >= need,
+            "EP gather: stage ring {} B < the gather frame {} B — raise slots/seg_bytes",
+            self.slots * self.seg_bytes,
+            need
+        );
+        if seg == 0 {
+            return Ok(());
+        }
+        let mut groups: Vec<DispatchGroup> = Vec::with_capacity(world - 1);
+        for dst in 0..world as u32 {
+            if dst == self.rank {
+                continue;
+            }
+            groups.push(DispatchGroup {
+                dst,
+                ids: &[0],
+                rows: segment,
+            });
+        }
+        let arrived =
+            a2a::run_dispatch(&mut self.wire, &cfg, &mut self.ctx, &groups).map_err(tp_err)?;
+        self.bytes_posted += self.ctx.bytes_posted;
+        self.ctx.bytes_posted = 0;
+        // assemble in RANK order: my slot, then each peer's by src
+        envelope[self.rank as usize * seg..(self.rank as usize + 1) * seg]
+            .copy_from_slice(segment);
+        let mut recv = 0u64;
+        for m in &arrived {
+            recv += a2a::frame_len(m.ids.len(), m.row_elems) as u64;
+            let base = m.src as usize * seg;
+            envelope[base..base + seg].copy_from_slice(&m.rows[..seg]);
+        }
+        self.bytes_recv += recv;
+        Ok(())
     }
 }
 
