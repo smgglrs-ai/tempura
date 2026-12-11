@@ -151,6 +151,130 @@ tip).)**
   round's engine tp/qwen4/ep/loader/export/scripts surface); the
   merge + synced-tip battery re-run is the phase-1 close step.
 
+**STATUS 2026-12-11 (branch `ignition` off `q4ppl` dd158cb: THE
+PREFILL-IGNITION HUNT — FIRST CULPRIT FOUND+FIXED AND GATED, SECOND
+CULPRIT CLASS PROVEN AND NARROWED, the round closed at the
+shared-machine budget. The 2026-12-10f bug find is now: (1) the q6k
+kpar8-family PTX cross-warp reduce handoff — a lock-free smem exchange
+with an EMPIRICAL stale-read history on this hw/ptxas lineage — is
+found (compute-sanitizer racecheck: 1.43M hazard pairs on
+`q6k_gemv_sm120_kpar8_moe`), fixed (bar.sync rendezvous, BIT-IDENTICAL
+by construction), and gated (the fixed binary reproduces the pre-fix
+clean reference logprob-for-logprob; bench-probe-q6k-batch PASS; the
+PTX handoff rule recorded in AGENTS.md + kernels/AGENTS.md); (2) a
+DELIBERATE TRIGGER now reproduces the ignition at will — dual churn
+(vram_churn page/allocator churn + a co-resident nice-19 compute loop)
+ignites ~25% of 2-chunk A/B pairs and 6 of 64 session-runs in one
+32-chunk pair, THE RECORDED SIGNATURE EXACTLY (first diff at the
+session's step-0 prefill-scored position, Δlp 0.3-0.8, full-session
+ripple); (3) the post-fix ignition rate is UNCHANGED — the q6k handoff
+was real (a racecheck-named hazard with an incident history) but NOT
+the dominant source — so a SECOND culprit class is proven open, and
+the negative sweep NARROWS it: NOT pooled scratch (the
+TEMPURA_Q4_POISON fill-on-take instrument exonerated q4/gdn/qsa/mla
+pools + creation-zero reliance, 0 diffs with 3,585 live fills), NOT
+never-written reads (initcheck 0 findings), NOT missing barriers
+(synccheck 0), and — the pointer the round ends on — 0/3 EAGER
+instrumented pairs (NO_Q4_GRAPH=1 + RES_CMP ladder) under churn vs 4
+ignitions in 8 default-arm pairs: the m=1 DECODE-GRAPH machinery (its
+capture-legal raw allocs, capture-retry under memory pressure, replay
+interaction with the next session's prefill) is the narrowed suspect
+surface for the next round.)**
+
+- **(0) THE EVIDENCE CHAIN (every step a committed script under
+  scripts/q4ppl/, branch `ignition`; fishtank tmux `ignition`; all
+  against the 35B UD-Q4_K_M at /data/qwen4, wiki.test.raw).**
+  1. **Instrumented negatives first.** `kernels/src/pool_poison.rs` +
+     engine hooks (`TEMPURA_Q4_POISON[_POOLS/_BYTE/_FRESH/_LOG]`):
+     fill-on-take poison of the pooled-scratch checkouts of the qwen4
+     resident paths (q4/gdn/qsa size-keyed LIFO pools; engine
+     mla_take_buf pops; and, under `_FRESH`, the creation `api::zeros`
+     too). ANY read-before-write of pooled/reused scratch reads the
+     pattern. Result: per-pool 2-chunk runs are diffs=0 vs the clean
+     reference on q4, gdn, qsa, mla and in the all-pools+fresh arm,
+     with the instrument proven live (3,585 `[poison]` events in one
+     run). Plus `TEMPURA_Q4_PAD_AUDIT` (the q4_pad_operand
+     pad-collision detector: dirty-tail census on every pad-cell
+     reuse) — shipped for the named 2026-12-10f suspects, no findings
+     on the quiet box. THE NAMED SUSPECTS WERE INNOCENT.
+  2. **initcheck: 0 findings** over the full 2-chunk eval (upload,
+     warmup, capture, prefill, decode, teardown) — the
+     cross-process/recycled-page theory as a plain uninit read is
+     dead. **synccheck: 0 hazards.**
+  3. **racecheck: the find.** `Race reported between Write access at
+     q6k_gemv_sm120_kpar8_moe+0x19a0 and Read access at
+     +0x1ae0..0x1bb0 [1.43M hazards]` — the reduce-tail partial-store
+     vs the thread-0 sum loads. THE PRIOR: the in-tree comment
+     recorded the 2026-10-29 bisect of this handoff family ("the
+     arrive's own release semantics proved insufficient ... the
+     cross-warp handoff read stale partials nondeterministically";
+     the mbarrier and shuffle-butterfly forms raced too). The 12-05b
+     family generalization made this kernel the per-layer MoE
+     workhorse of the qwen4 GPU path — in m=257 PREFILL (one wrong
+     (slot,neuron) row = one token's expert output) and every decode
+     step. A spec-correct release/acquire protocol whose empirical
+     failure mode is EXACTLY the ignition shape (rare
+     scheduling-dependent, quiet-box-deterministic, one-token,
+     state-poisoning ripple).
+- **(1) THE FIX (landed).** All four reduce tails in
+  `kernels/src/q6k_gemv_v4_ptx.rs` (ENTRY kpar8, the cp.async batch,
+  dual-block db, ENTRY_MOE) replace the release/acquire poll with
+  `predicated st.shared → bar.sync 0 ×2 (the in-file DEFER_BLOCKING
+  double-bar discipline) → thread-0 sequential sum` — the q4k
+  family's discipline verbatim, and the only lock-free handoff sites
+  in the tree (grep: no other `red.release`/`ld.acquire` in kernels).
+  Bar-uniformity audited (k_blocks % 8 host gate keeps loop bar counts
+  uniform; CTA-uniform early exits precede the first bar). Gates:
+  **BIT-IDENTITY** (the fixed quiet 2-chunk run reproduces the
+  pre-fix clean reference logprob-for-logprob: n_diff=0), and
+  **bench-probe-q6k-batch PASS** (all arms incl. the forced-PTX moe
+  and CPU mirror classes).
+- **(2) THE TRIGGER — no longer at the mercy of the environment.**
+  `tools/bench-gpu/examples/vram_churn.rs` (random-size async+raw
+  VRAM allocs dirtied with nonzero patterns then freed, nice-19,
+  stop-file yielding, CHURN_MAX_MB cap) plus a nice-19 co-resident
+  `bench-kernels` loop. Dual churn: pre-fix pair 2 IGNITED (session
+  2, in-chunk position 0, Δlp +0.291, 253-position ripple);
+  allocator churn alone: 0 in 6 quiet 2-chunk pairs — matching
+  2026-12-10f's observation that the original trigger rode a
+  concurrent BENCH (SM-scheduling perturbation, not just page
+  recycling).
+- **(3) THE SECOND CLASS — proven open, narrowed, signature
+  identical.** Post-fix 2-chunk pairs under dual churn: pair 3
+  IGNITED (session 1, identical shape); the post-fix 32-chunk pair:
+  SIX session-ignitions (chunks 7, 14, 25, 28, 30, 32; first diff at
+  in-chunk position 0, Δlp −0.795; pair nll delta 1.076 vs the
+  ±5-10 recording class) — no rate reduction from the q6k fix. The
+  narrowing evidence: 0/3 EAGER instrumented pairs
+  (`TEMPURA_NO_Q4_GRAPH=1` + `TEMPURA_Q4_RES_CMP` per-stage ladder)
+  under churn. NAMED SUSPECT SURFACE for the next round: the m=1
+  decode-GRAPH machinery — the capture-legal raw-cuMemAlloc pool
+  misses during capture, capture retries under memory pressure, and
+  the replay's interaction with the next session's eager prefill
+  (phase6's remaining 5 instrumented pairs + a RES_CMP-stage-ladder
+  diff at the first eagerly-caught ignition is the recorded next
+  move; the instrumented-capture script
+  scripts/q4ppl/ignition-phase6.sh is committed and resume-safe).
+  NUMBERS for the record (32-chunk, nll): pre1a 14873.8806, post32a
+  14876.1250, post32b 14877.2007 — same-class overlapping draws; a
+  bit-exact post-fix pair baseline is only meaningful AFTER the
+  second class closes.
+- **(4) ROUND DISCIPLINE NOTE.** Closed at the shared-machine
+  budget: no more full-harness repro loops mid-merge-window; the
+  reduced repro (2-chunk, ~15 min/run) + the RES_CMP eager ladder +
+  the poison tool are enough for the next session to land the second
+  class cheaply. The GPU was released between every measurement
+  (stop-file yielding churn; verified 656 MiB idle at close).
+- **(5) CARRIED FOLLOW-UPS.** (a) the second class (see (3)) — the
+  round's real open bug; (b) the 2026-12-10f (5c) q4k
+  loader-independence fix; (c) the ppl-gate error-bar protocol; (d) a
+  CI-able sanitizer leg (initcheck/synccheck were clean and cheap — a
+  hazard-limited racecheck over the bench suite would have named the
+  handoff class for the cost of one slow run); (e) the q6k bar.sync
+  fix is KEEP-REGARDLESS: a racecheck-clean, history-carrying hazard
+  removed, bit-identical, zero-cost (two bars per CTA at the reduce
+  tail only).
+
 **STATUS 2026-12-11 (ROUND 29 CLOSED — tp-ep MERGED TO MAIN at e0e976f, one
 sync cycle).** The EP round landed whole: alltoall.rs + ep.rs + the shard-export
 tooling + the three standing rules (DEEPSEEK BANNED / rewrite-never / KANI

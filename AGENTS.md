@@ -868,7 +868,15 @@ locally.
 5. **Deterministic by design.** Seeded RNG for sampling, controlled reduction
    order in kernels. Same input + seed = bit-identical output. On GPU,
    cuda-oxide's Rust-level control enables deterministic reduction without
-   post-hoc hacks.
+   post-hoc hacks. DETERMINISM IS CONCURRENT TOO: the contract holds under
+   co-resident GPU load, not just on a quiet box. Hand-written PTX cross-warp
+   shared-memory exchanges MUST use bar.sync rendezvous — the lock-free
+   arrive/poll handoff (membar.cta + red.release counter / ld.acquire poll,
+   however spec-correct) is BANNED on this hw/ptxas lineage: three incidents
+   (2026-10-29 mbarrier + plain-arrive forms, the 2026-12-11 "prefill
+   ignition" release/acquire form — racecheck-nameable, rare
+   scheduling-dependent stale reads that made the qwen4 GPU ppl arm a random
+   variable; see docs/status 2026-12-11 + kernels/AGENTS.md).
 
 6. **Ternary models are both a verification showcase and a deployment
    target.** Ternary weight ops ({-1,0,1} → add/sub/skip) are fully decidable

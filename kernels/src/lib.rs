@@ -23,6 +23,8 @@ pub mod attention;
 #[cfg(feature = "cutile")]
 pub mod cutile_attention;
 #[cfg(feature = "cutile")]
+pub mod pool_poison;
+#[cfg(feature = "cutile")]
 pub mod cutile_deltanet;
 #[cfg(feature = "cutile")]
 pub mod cutile_device_weights;

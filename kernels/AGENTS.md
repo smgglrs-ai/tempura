@@ -197,6 +197,28 @@ Current results (RTX 5090, see `bench-gpu-rtx5090.json`):
 If you see `Symbol cuda_device__mma_sync__... not found`, the backend is stale.
 Rebuild it from upstream and set `CUDA_OXIDE_BACKEND`.
 
+## PTX authoring rule (2026-12-11, the prefill-ignition lesson): cross-warp
+smem handoffs are bar.sync, never lock-free
+
+The q6k kpar8-family GEMVs (kernels/src/q6k_gemv_v4_ptx.rs: kpar8, the
+cp.async batch, dual-block db, kpar8_moe) reduced their 8 warp partials
+through a lock-free smem exchange (predicated st.shared → membar.cta →
+`red.release.cta.shared.add` counter arrive / `ld.acquire` poll → thread-0
+sequential sum). All three attempted forms of that handoff had
+scheduling-dependent STALE-READ incidents on this hw/ptxas lineage — the
+2026-10-29 bisect (mbarrier form, then the plain-arrive form) and the
+2026-12-11 "prefill ignition" (the release/acquire form: 0-4 rare
+one-token corruptions per 32-session qwen4 GPU ppl run under co-resident
+GPU load, deterministic on a quiet box, racecheck-flagged 1.4M hazard
+pairs; scripts/q4ppl/* + docs/status 2026-12-11). The fix (all four
+entries, bit-identical by construction — same partials, same thread-0 sum
+order): predicated `st.shared` → `bar.sync 0` ×2 (the DEFER_BLOCKING
+double-bar) → thread-0 sum — the q4k family's discipline, which
+racecheck does not flag. RULE: any cross-thread visibility in
+hand-written PTX goes through bar.sync (or a formally verified atomic
+protocol with an incident-free record); compute-sanitizer racecheck over
+a real-model run is the audit tool for this class.
+
 ## Lean 4 kernel verification (`#[verify]`, cuda-oxide preview) — the tempura recipe
 
 Upstream cuda-oxide (>= ab2b6738 "compile-time Lean 4 kernel verification

@@ -77,10 +77,13 @@
 /// # Cross-warp reduction
 ///
 /// The final 8 partial sums are exchanged via a smem store ->
-/// membar.cta -> red.release.cta counter bump / ld.acquire.cta poll ->
-/// sequential sum on thread 0 (generic proxy only; the mbarrier and
-/// shuffle-butterfly variants of this handoff raced on this hw, bisected
-/// 2026-10-29).
+/// bar.sync 0 -> sequential sum on thread 0. (The lock-free
+/// membar.cta/red.release/ld.acquire poll this replaced carried rare
+/// scheduling-dependent stale reads on this hw -- the 2026-10-29 bisect
+/// caught its earliest form, and the 2026-12-10f prefill-ignition hunt
+/// implicated the patched form under SM contention; racecheck flagged
+/// the poll pairs. Numerics are unchanged: same 8 partials, same
+/// thread-0 sequential sum order.)
 ///
 /// # Parameters (same layout as oxide q6k_gemv_dp4a_kpar8)
 ///
@@ -179,13 +182,12 @@ pub const PTX: &str = r#"
     add.u32    %r98, %r10, 424;       // %r98 = spare smem address
 
     // -- CTA-wide reduce HANDOFF COUNTER at smem_buf+5376 (u32, zeroed by
-    // thread 0): the cross-warp partial exchange uses the classic
-    // store -> membar.cta -> atomic counter bump / volatile poll ->
-    // membar.cta -> load pattern.  The mbarrier variant of this handoff
-    // raced on this hw/ptxas (warp 0's try_wait passed before the
-    // partials were visible; bisected 2026-10-29 with a synthetic-weights
-    // harness: buffer machinery 0/81920 wrong with the reduce bypassed,
-    // corruption only with the mbarrier cross-warp handoff active).
+    // thread 0): the cross-warp partial exchange stores the 8 warp
+    // partials to smem and meets at bar.sync 0 (the pre-2026-12-10
+    // lock-free counter/poll handoff raced on this hw/ptxas -- the
+    // 2026-10-29 bisect caught its mbarrier form, the 2026-12-10f
+    // ignition hunt implicated the release/acquire form; see the
+    // reduce tail).
     mov.u32 %r99, smem_buf;
     add.u32 %r99, %r99, 5376;
     setp.eq.u32 %p9, %r3, 0;
@@ -604,25 +606,22 @@ REDUCE:
     mov.b32 %f6, %r72; add.f32 %f0, %f0, %f6;
     // lane 0 of each warp holds partial row sum.
 
-    // Lane 0 writes to smem[warp_id * 4] with an explicit RELEASE (the
-    // arrive's own release semantics proved insufficient for the prior
-    // plain store on this hw/ptxas -- the cross-warp handoff read stale
-    // partials nondeterministically; bisected 2026-10-29 via a synthetic-
-    // weights harness that bypassed the reduce and came back 0/81920).
+    // Lane 0 writes its partial to smem[warp_id*4]; ALL threads join
+    // bar.sync 0 before the sum reads. The lock-free protocol this
+    // replaces (the post-2026-10-29 membar.cta + red.release arrive /
+    // ld.acquire poll) still carried rare scheduling-dependent stale
+    // reads on this hw/ptxas (prefill-ignition, docs/status
+    // 2026-12-10f); the barrier handoff is bit-identical (same 8
+    // partials, same thread-0 sequential sum order).
     setp.eq.u32 %p4, %r4, 0;
     mov.u32 %r73, smem_buf;
     mul.lo.u32 %r74, %r5, 4;
     add.u32 %r74, %r73, %r74;
     @%p4 st.shared.f32 [%r74], %f0;
-    @%p4 membar.cta;
-    @%p4 red.release.cta.shared.add.u32 [%r99], 1;
+    bar.sync 0;
+    bar.sync 0;
     setp.eq.u32 %p5, %r5, 0;
     @!%p5 bra DONE;
-REDUCE_WAIT:
-    ld.acquire.cta.shared.u32 %r78, [%r99];
-    setp.lt.u32 %p9, %r78, 8;
-    @%p9 bra REDUCE_WAIT;
-    membar.cta;
 
     // Thread 0 sums the 8 partials sequentially (no shuffles: the
     // 3-step cross-warp butterfly produced nondeterministically wrong
@@ -1231,22 +1230,19 @@ REDUCE:
     shfl.sync.bfly.b32 %r72, %r71, 1, 0x1F, 0xFFFFFFFF;
     mov.b32 %f6, %r72; add.f32 %f0, %f0, %f6;
 
-    // Cross-warp handoff: st.shared + membar.cta + red.release counter bump /
-    // ld.acquire poll; thread 0 sums the 8 partials sequentially.
+    // Cross-warp handoff: predicated partial store + bar.sync 0
+    // (prefill-ignition fix, docs/status 2026-12-10f); thread 0 sums
+    // the 8 partials sequentially -- bit-identical to the lock-free
+    // protocol this replaces.
     setp.eq.u32 %p4, %r4, 0;
     mov.u32 %r73, smem_buf;
     mul.lo.u32 %r74, %r5, 4;
     add.u32 %r74, %r73, %r74;
     @%p4 st.shared.f32 [%r74], %f0;
-    @%p4 membar.cta;
-    @%p4 red.release.cta.shared.add.u32 [%r99], 1;
+    bar.sync 0;
+    bar.sync 0;
     setp.eq.u32 %p5, %r5, 0;
     @!%p5 bra DONE;
-REDUCE_WAIT_DB:
-    ld.acquire.cta.shared.u32 %r78, [%r99];
-    setp.lt.u32 %p9, %r78, 8;
-    @%p9 bra REDUCE_WAIT_DB;
-    membar.cta;
 
     setp.eq.u32 %p4, %r3, 0;
     shl.b32 %r76, %r2, 2;
@@ -1860,7 +1856,7 @@ SKIP_B:
 
     // -- Per-row reduction: 5-step full-warp butterfly (db verbatim), then
     // lane 0 stores the warp partial; the cross-warp handoff is the
-    // st.shared + membar.cta + red.release counter / ld.acquire poll, and
+    // smem store + bar.sync 0 (prefill-ignition fix, 2026-12-10f), and
     // thread 0 sums the 8 partials SEQUENTIALLY (db order: w=0..7).
 REDUCE:
     mov.u32 %r48, 0;
@@ -1898,15 +1894,14 @@ RRED:
     add.u32 %r48, %r48, 1;
     bra RRED;
 RRED_DONE:
-    @%p4 membar.cta;
-    @%p4 red.release.cta.shared.add.u32 [%r99], 1;
+    // bar.sync handoff (prefill-ignition fix, docs/status 2026-12-10f):
+    // replaces the lock-free membar.cta + red.release/ld.acquire poll
+    // whose rare scheduling-dependent stale reads corrupted qwen4
+    // prefill rows under SM contention; numerics unchanged.
+    bar.sync 0;
+    bar.sync 0;
     setp.eq.u32 %p5, %r6, 0;
     @!%p5 bra DONE;
-REDUCE_WAIT:
-    ld.acquire.cta.shared.u32 %r78, [%r99];
-    setp.lt.u32 %p9, %r78, 8;
-    @%p9 bra REDUCE_WAIT;
-    membar.cta;
 
     // Thread 0: per row, sequential sum of the 8 warp partials (db order)
     // -> out[r*n + n_out].
@@ -2567,22 +2562,26 @@ REDUCE:
     shfl.sync.bfly.b32 %r72, %r71, 1, 0x1F, 0xFFFFFFFF;
     mov.b32 %f6, %r72; add.f32 %f0, %f0, %f6;
 
-    // Cross-warp handoff: st.shared + membar.cta + red.release counter bump /
-    // ld.acquire poll; thread 0 sums the 8 partials sequentially.
+    // Cross-warp handoff: predicated partial store + bar.sync 0 (the
+    // 2026-12-10f ignition root-cause fix). The lock-free protocol this
+    // replaces (membar.cta + red.release arrive / ld.acquire poll) had an
+    // empirical history on this hw/ptxas -- the 2026-10-29 bisect found
+    // the pre-patch form reading stale partials nondeterministically,
+    // and the post-patch form still showed 0-4 rare one-row-per-run
+    // corruptions of the qwen4 GPU ppl arm under SM contention
+    // (prefill-ignition, docs/status 2026-12-10f), plus 1.4M racecheck
+    // hazard pairs. bar.sync 0 is the q4k family's discipline;
+    // numerics are UNCHANGED: same 8 partials, same thread-0
+    // sequential sum order, bit-identical outputs.
     setp.eq.u32 %p4, %r4, 0;
     mov.u32 %r73, smem_buf;
     mul.lo.u32 %r74, %r5, 4;
     add.u32 %r74, %r73, %r74;
     @%p4 st.shared.f32 [%r74], %f0;
-    @%p4 membar.cta;
-    @%p4 red.release.cta.shared.add.u32 [%r99], 1;
+    bar.sync 0;
+    bar.sync 0;
     setp.eq.u32 %p5, %r5, 0;
     @!%p5 bra DONE;
-REDUCE_WAIT_DB:
-    ld.acquire.cta.shared.u32 %r78, [%r99];
-    setp.lt.u32 %p9, %r78, 8;
-    @%p9 bra REDUCE_WAIT_DB;
-    membar.cta;
 
     setp.eq.u32 %p4, %r3, 0;
     mov.f32 %f7, 0f00000000;

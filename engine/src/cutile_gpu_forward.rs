@@ -15253,7 +15253,16 @@ impl CutileGpuModel {
             .take()
             .and_then(|arc| Arc::try_unwrap(arc).ok())
             .filter(|t| t.size() == n)
-            .map(Arc::new)
+            .map(|t| {
+                tempura_kernels::pool_poison::poison_fill(
+                    "mla",
+                    "pop",
+                    n,
+                    t.device_pointer().cu_deviceptr(),
+                    stream,
+                );
+                Arc::new(t)
+            })
             .unwrap_or_else(|| {
                 // CAPTURE-LEGAL raw alloc (the CutileQwen4::take_buf
                 // pattern: plain cuMemAlloc, no stream op, no execution
@@ -27029,6 +27038,37 @@ impl CutileGpuModel {
             .or_else(|| self.device_weights_q2.get(name).map(|d| d.n))
     }
 
+    /// Ignition-hunt audit (TEMPURA_Q4_PAD_AUDIT=1): the pad-keyed
+    /// operand cells are creation-zeroed and every use rewrites only its
+    /// [0..valid) prefix, so the tail is load-bearing zero state. Two
+    /// call sites sharing a pad key with DIFFERENT valid widths would
+    /// leak one use's values into the other's tail (the pad-collision
+    /// suspect of 2026-12-10f). On every reuse, download and report a
+    /// dirty tail BEFORE this call's D2D overwrites the prefix.
+    fn q4_pad_audit_tail(&self, cell: &Arc<Tensor<f32>>, valid: usize, pad: usize) {
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("TEMPURA_Q4_PAD_AUDIT").is_ok()) {
+            return;
+        }
+        let host = cell
+            .to_host_vec()
+            .sync_on(self.matmul.stream())
+            .expect("q4_pad_operand audit: download failed");
+        let dirty = (valid..pad)
+            .filter(|&i| host[i].to_bits() != 0)
+            .collect::<Vec<_>>();
+        if !dirty.is_empty() {
+            eprintln!(
+                "[pad-audit] pad={pad} valid={valid} tail DIRTY: {} elems, first {:#x} = {:.6e} (bits {:#x})",
+                dirty.len(),
+                dirty[0],
+                host[dirty[0]],
+                host[dirty[0]].to_bits()
+            );
+        }
+    }
+
     /// Flat [pad] operand cell for the m=1 GEMVs: a keyed pre-zeroed
     /// buffer + one D2D row copy of the valid prefix (the tail stays
     /// zero across steps). Zero-copy clone when no padding is needed.
@@ -27043,13 +27083,17 @@ impl CutileGpuModel {
             return src.clone();
         }
         let stream = self.matmul.stream();
+        let mut reused = false;
         let cell: Arc<Tensor<f32>> = {
             let mut bufs = rs.pad_bufs.borrow_mut();
             if bufs.len() > 16 {
                 bufs.clear();
             }
             match bufs.get(&pad) {
-                Some(buf) => buf.clone(),
+                Some(buf) => {
+                    reused = true;
+                    buf.clone()
+                }
                 None => {
                     // capture-legal raw alloc (the mla_take_buf note:
                     // q4_capture_active() is process-global -- another
@@ -27088,6 +27132,9 @@ impl CutileGpuModel {
                 }
             }
         };
+        if reused {
+            self.q4_pad_audit_tail(&cell, valid, pad);
+        }
         unsafe {
             cuda_core::memcpy_dtod_async::<f32>(
                 cell.device_pointer().cu_deviceptr(),

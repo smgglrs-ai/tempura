@@ -353,6 +353,13 @@ impl CutileQwen4 {
 
     fn take_buf(&self, stream: &Arc<Stream>, n: usize) -> Result<Tensor<f32>> {
         if let Some(t) = self.bufs.borrow_mut().get_mut(&n).and_then(|v| v.pop()) {
+            crate::pool_poison::poison_fill(
+                "q4",
+                "pop",
+                n,
+                t.device_pointer().cu_deviceptr(),
+                stream,
+            );
             return t.reshape(&[n]).map_err(err);
         }
         if crate::q4_capture_active() {
@@ -363,12 +370,23 @@ impl CutileQwen4 {
             // retains it (a bounded permanent scratch buffer).
             let ctx = stream.context();
             let ptr = unsafe { cuda_core::memory::malloc_sync(n * 4) }.map_err(err)?;
+            crate::pool_poison::poison_fill("q4", "raw", n, ptr, stream);
             let t: Tensor<f32> = unsafe {
                 Tensor::<f32>::borrow_raw_parts(ptr, ctx.clone(), vec![n as i32], vec![1])
             };
             return Ok(t);
         }
-        Ok(api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?)
+        {
+            let t = api::zeros::<f32>(&[n]).sync_on(stream).map_err(err)?;
+            crate::pool_poison::poison_fill(
+                "q4",
+                "fresh",
+                n,
+                t.device_pointer().cu_deviceptr(),
+                stream,
+            );
+            Ok(t)
+        }
     }
 
     /// An Arc-wrapped pooled output buffer (the qwen4 resident path's
