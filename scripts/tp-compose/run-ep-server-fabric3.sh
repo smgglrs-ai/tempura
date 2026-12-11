@@ -26,6 +26,17 @@ set -uo pipefail
 PIN=${PIN:-taskset -c 5-9,15-19}
 W=${W:-$HOME/Code/github.com/smgglrs-ai/tempura-tp-ep}
 cd "$W"
+# GB10 nixl/ucx layout (the r30-battery recipe): the tempura binary
+# links the vendored nixl-sys dylibs (-lnixl, no rpath) — BOTH the
+# remote builds and EVERY serve launch (local + worker) need the
+# library paths, or rank0 boots and the workers die at exec
+# (libnixl.so not found; run-1 finding).
+NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152}"
+export NIXL_PREFIX
+export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export NIXL_PLUGIN_DIR="${NIXL_PLUGIN_DIR:-$NIXL_PREFIX/lib64/plugins}"
+# the same exports, quoted for the remote ssh lines below
+RENV="export NIXL_PREFIX=$NIXL_PREFIX LD_LIBRARY_PATH=$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib NIXL_PLUGIN_DIR=$NIXL_PREFIX/lib64/plugins"
 MODEL=${MODEL:-$HOME/models/qwen4/model.gguf}
 R1=${R1:-gx10-a772.local}
 R2=${R2:-gx10-d33b.local}
@@ -48,7 +59,11 @@ FEAT="nixl,uverbs"
 if [ -z "${SKIP_BUILD:-}" ]; then
     cargo build -p tempura --features "$FEAT" $([ "$PROFILE" = release ] && echo --release)
     for h in $R1 $R2; do
-        ssh $h "cd \"$W\" && export LIBCLANG_PATH=$LIBCLANG_PATH && cargo build -p tempura --features $FEAT $([ \"$PROFILE\" = release ] && echo --release)" 2>&1 | tail -1 || true
+        # fail LOUDLY: a swallowed remote build failure left d33b with no
+        # binary and the gate timing out at /health (run-1 finding)
+        ssh $h "cd \"$W\" && export NIXL_PREFIX=$NIXL_PREFIX LD_LIBRARY_PATH=$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib && export LIBCLANG_PATH=$LIBCLANG_PATH && cargo build -p tempura --features $FEAT $([ \"$PROFILE\" = release ] && echo --release)" 2>&1 | tail -n 2 \
+            || { echo "FAIL: remote build on $h"; exit 1; }
+        ssh $h "[ -x \"$W/target/$PROFILE/tempura\" ]" || { echo "FAIL: no tempura binary on $h"; exit 1; }
     done
 fi
 
@@ -98,9 +113,9 @@ for _ in $(seq 1 240); do
 done
 grep -q "TP-COORD-LISTENING" "$OUT_DIR/rank0.log" || {
     echo "FAIL: rank 0 never bound the bootstrap sidecar"; cat "$OUT_DIR/rank0.log"; exit 1; }
-ssh $R1 "cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 $PIN \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard1.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 1 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank1.log" 2>&1 &
+ssh $R1 "$RENV && cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 $PIN \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard1.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 1 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank1.log" 2>&1 &
 PIDS+=($!)
-ssh $R2 "cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 $PIN \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard2.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 2 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank2.log" 2>&1 &
+ssh $R2 "$RENV && cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 $PIN \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard2.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 2 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank2.log" 2>&1 &
 PIDS+=($!)
 wait_ready "$TP_PORT" || { tail -n 20 "$OUT_DIR/rank0.log" "$OUT_DIR/rank1.log" "$OUT_DIR/rank2.log"; exit 1; }
 
