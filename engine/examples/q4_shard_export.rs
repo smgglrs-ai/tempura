@@ -777,7 +777,31 @@ fn verify(
             None => panic!("shard missing typed tensor {name}"),
         }
     }
+    let mut n_tp_f32 = 0usize;
     for name in fq.f32_tensor_names() {
+        if let Some((lo, env, real)) = tp_plan.as_ref().and_then(|p| p.slice(&name)) {
+            // the f32 TP window (e.g. the 35B's embedding, which the
+            // loader keeps f32): real prefix bit-exact + zero pads, rB
+            // recovered from the shard's uniform envelope.
+            let fb = fq.get_f32(&name).expect("full f32");
+            let sb = sq.get_f32(&name).unwrap_or_else(|| panic!("shard missing f32 tensor {name}"));
+            assert_eq!(sb.len() % env, 0, "{name}: f32 shard not env-divisible");
+            let rb = sb.len() / env;
+            let real_n = real * rb;
+            let src_off = lo * rb;
+            assert!(
+                src_off + real_n <= fb.len(),
+                "{name}: f32 slice range exceeds the full tensor"
+            );
+            assert_eq!(
+                &sb[..real_n],
+                &fb[src_off..src_off + real_n],
+                "{name}: f32 TP real prefix must be bit-exact"
+            );
+            assert!(sb[real_n..].iter().all(|&v| v == 0.0), "{name}: f32 TP pads must be 0.0");
+            n_tp_f32 += 1;
+            continue;
+        }
         match expert_id_of(&name) {
             Some(exp) if !(exp >= elo && exp < ehi) => continue,
             _ => {}
@@ -790,6 +814,9 @@ fn verify(
             }
             None => panic!("shard missing f32 tensor {name}"),
         }
+    }
+    if n_tp_f32 > 0 {
+        println!("EXPORT-VERIFY rank {rank}: {n_tp_f32} f32 TP-window tensors (real-prefix bit-exact, pads zero)");
     }
     let mut n_mine = 0usize;
     for name in sq.all_typed_names() {
