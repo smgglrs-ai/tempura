@@ -2722,8 +2722,15 @@ impl GgufLoader {
             ModelConfig::tiny_test()
         };
         if need_config {
+            // ROUND 30: a TP-sliced embedding (the composed shard export
+            // stamps `tempura.tp.embedding_sliced`) must NOT clobber the
+            // verbatim vocab_size metadata — the slice's row count is
+            // vocab/world, not vocab.
+            let tp_embedding_sliced = metadata
+                .get("tempura.tp.embedding_sliced")
+                .is_some();
             if let Some(vs) = vocab_size_from_embed {
-                if vs > 0 {
+                if vs > 0 && !tp_embedding_sliced {
                     config.vocab_size = vs;
                 }
             }
@@ -2962,8 +2969,11 @@ impl GgufLoader {
         });
 
         let mut config = extract_config(&metadata)?;
+        let tp_embedding_sliced = metadata
+            .get("tempura.tp.embedding_sliced")
+            .is_some();
         if let Some(vs) = vocab_size_from_embed {
-            if vs > 0 {
+            if vs > 0 && !tp_embedding_sliced {
                 config.vocab_size = vs;
             }
         }

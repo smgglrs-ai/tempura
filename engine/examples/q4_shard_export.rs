@@ -551,11 +551,25 @@ fn main() {
         }
         b[kv_start..o].to_vec()
     };
+    let mut kv_bytes = kv_bytes;
+    let mut extra_kv: u64 = 0;
+    if a.tp {
+        // ROUND 30: mark the TP-sliced embedding — the loader's
+        // `vocab_size_from_embed` heuristic would otherwise clobber the
+        // (verbatim, correct) vocab_size metadata with the SLICE's row
+        // count. One u32 KV: [name-len u64][name][type u32 = 4][u32 1].
+        const TP_EMBMark_KEY: &str = "tempura.tp.embedding_sliced";
+        kv_bytes.extend_from_slice(&(TP_EMBMark_KEY.len() as u64).to_le_bytes());
+        kv_bytes.extend_from_slice(TP_EMBMark_KEY.as_bytes());
+        kv_bytes.extend_from_slice(&4u32.to_le_bytes());
+        kv_bytes.extend_from_slice(&1u32.to_le_bytes());
+        extra_kv = 1;
+    }
     let n_kv: u64 = {
         // header: [magic u32][version u32][tensor_count u64][kv_count u64]
         let b: &[u8] = &shards[0].bytes;
         u64::from_le_bytes(b[16..24].try_into().unwrap())
-    };
+    } + extra_kv;
     let mut hdr: Vec<u8> = Vec::new();
     hdr.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
     hdr.extend_from_slice(&3u32.to_le_bytes());
