@@ -19,13 +19,20 @@ pushed, hosts clean. RESUME HERE.)
   reassociation class, the C-vector f32-dot oracle gap first per the
   design doc); (3) R1.5 (the Attention trait + DualPipeline switch
   architecture); then R2/R3/R4/R5 per the design doc's ladder.
-- THE STANDING OBLIGATIONS LEDGER: the merged-tip GPU leg (cuda ppl
-  pairings + smoke — never run; the branch's one GPU-adjacent delta is
-  the deleted cutile TQ arm); the a772 NEON re-gate; the real-model tg
-  rung; the q6k-dot-block storeback Kani boundary; the workspace battery
-  re-run on scaffold-r1 post-merge-sync; IQ-3+ (the grid formats) and
-  the IQ-2b narrow path per the IQ design doc's ladder re-prioritized
-  against the scaffold findings.
+- THE STANDING OBLIGATIONS LEDGER: the merged-tip GPU leg RAN (2026-12-11,
+  pre-pause): cuda ppl pairing PASS (tempura/cuda 7.2010 vs llama/cuda
+  7.0838 = 1.0166, gate 1.10, 0 NaN) + the GPU smoke BIT-EXACT vs the
+  standing fingerprints (decode 203820431232949 / prefill 170541132943326
+  exactly, det=OK, pp128 9780/decode 231 tok/s) — the GPU-side merge
+  evidence is PAID; the CI run (github.com/smgglrs-ai/tempura/actions/
+  runs/48803313810, #409, in_progress at the pause) + the ~96 unprocessed
+  kani queue entries + the 4 wall-class TIMEOUT harnesses (pathological-
+  SAT `*_block_no_panic` shape, see /data/iqbench/merge-kani.log's lessons)
+  are the residual verification debt; the a772 NEON re-gate; the
+  real-model tg rung; the q6k-dot-block storeback Kani boundary; the
+  workspace battery re-run on scaffold-r1 post-merge-sync; IQ-3+ (the
+  grid formats) and the IQ-2b narrow path per the IQ design doc's ladder
+  re-prioritized against the scaffold findings.
 - THE RESUME MECHANICS: origin/main is canonical; sync-merge main into
   ggml-displace + scaffold-r1 first (10 days of other-session divergence
   expected); the shard contract + verify-delta (scripts/verify-delta.sh
