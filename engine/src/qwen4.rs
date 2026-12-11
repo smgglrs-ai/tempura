@@ -1967,9 +1967,9 @@ pub(crate) fn qsa_sublayer_tp(
     exec.qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_env_dim, h);
     exec.qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_env_dim, h);
     if td_num3(layer) {
-        td_dump("tp_qfull-3", &qfull);
-        td_dump("tp_q-3", &q);
-        td_dump("tp_k-3", &k);
+        td_dump(&format!("tp_qfull-3 r{}", dims.rank), &qfull);
+        td_dump(&format!("tp_q-3 r{}", dims.rank), &q);
+        td_dump(&format!("tp_k-3 r{}", dims.rank), &k);
     }
 
     // -- per-head QK-norm + partial IMROPE (identical per head) --------
@@ -2090,7 +2090,7 @@ pub(crate) fn qsa_sublayer_tp(
         }
     }
     if td_num3(layer) {
-        td_dump("tp_attn_local-3", &attn_out);
+        td_dump(&format!("tp_attn_local-3 r{}", dims.rank), &attn_out);
     }
 
     // sigmoid gate per head + the COPY GATHER + replicated o_proj
@@ -2125,7 +2125,7 @@ pub(crate) fn qsa_sublayer_tp(
     }
     exec.qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_global);
     if td_num3(layer) {
-        td_dump("tp_attn_full-3", &full);
+        td_dump(&format!("tp_attn_full-3 r{}", dims.rank), &full);
     }
 }
 
