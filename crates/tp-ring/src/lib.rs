@@ -97,6 +97,7 @@
 //! - [`nixl`] (feature `nixl`): the real transport + the multi-process
 //!   `tp-ring` binary (coordinator / rank gate / bench).
 
+pub mod alltoall;
 pub mod bootstrap;
 pub mod driver;
 pub mod mem;

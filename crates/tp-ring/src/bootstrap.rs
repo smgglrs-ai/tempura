@@ -13,9 +13,16 @@
 //! Client -> coord: [rank u32][world u32][elems u64][seg_elems u32]
 //!                  [slots u32][md_len u32][md][md_p_len u32][md_p]
 //!                  [data_addr u64][stage_addr u64][ack_addr u64]
+//!                  [a2a_addrs: 4 × u64]  (round 29: the EP all-to-all
+//!                  buffers — zero when the wire runs ring-only; a2a
+//!                  peers require nonzero)
 //! Coord -> client: [count u32] then count * ([rank u32][md_len u32][md]
 //!                  [md_p_len u32][md_p][data_addr u64][stage_addr u64]
-//!                  [ack_addr u64])
+//!                  [ack_addr u64][a2a_addrs 4 × u64])
+//!
+//! The a2a fields are APPENDED (round 29) rather than a wire-format
+//! version bump: every gate runs matching binaries, and `0` marks
+//! ring-only entries so an a2a bind can fail loudly on a ring-only peer.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -35,6 +42,11 @@ pub struct RankEntry {
     pub data_addr: u64,
     pub stage_addr: u64,
     pub ack_addr: u64,
+    /// Round 29 EP all-to-all buffers (zero = ring-only bind).
+    pub a2a_stage_fwd_addr: u64,
+    pub a2a_stage_rev_addr: u64,
+    pub ack_a2a_fwd_addr: u64,
+    pub ack_a2a_rev_addr: u64,
 }
 
 fn put_u32(buf: &mut Vec<u8>, v: u32) {
@@ -78,6 +90,10 @@ fn encode_client(e: &RankEntry) -> Vec<u8> {
     put_u64(&mut b, e.data_addr);
     put_u64(&mut b, e.stage_addr);
     put_u64(&mut b, e.ack_addr);
+    put_u64(&mut b, e.a2a_stage_fwd_addr);
+    put_u64(&mut b, e.a2a_stage_rev_addr);
+    put_u64(&mut b, e.ack_a2a_fwd_addr);
+    put_u64(&mut b, e.ack_a2a_rev_addr);
     b
 }
 
@@ -108,6 +124,10 @@ fn decode_client(buf: &[u8]) -> RankEntry {
         data_addr,
         stage_addr,
         ack_addr,
+        a2a_stage_fwd_addr: get_u64(buf, &mut o),
+        a2a_stage_rev_addr: get_u64(buf, &mut o),
+        ack_a2a_fwd_addr: get_u64(buf, &mut o),
+        ack_a2a_rev_addr: get_u64(buf, &mut o),
     }
 }
 
@@ -186,6 +206,10 @@ pub fn coordinator_on(n: usize, listener: TcpListener) -> std::io::Result<()> {
         put_u64(&mut broadcast, e.data_addr);
         put_u64(&mut broadcast, e.stage_addr);
         put_u64(&mut broadcast, e.ack_addr);
+        put_u64(&mut broadcast, e.a2a_stage_fwd_addr);
+        put_u64(&mut broadcast, e.a2a_stage_rev_addr);
+        put_u64(&mut broadcast, e.ack_a2a_fwd_addr);
+        put_u64(&mut broadcast, e.ack_a2a_rev_addr);
     }
     for mut s in streams {
         write_all_or(&mut s, &broadcast)?;
@@ -218,11 +242,15 @@ pub fn client(coord: &str, mine: &RankEntry) -> std::io::Result<Vec<RankEntry>> 
         let head2 = read_exact_or(&mut stream, 4)?;
         let md_p_len = u32::from_le_bytes(head2.try_into().unwrap()) as usize;
         let md_p = read_exact_or(&mut stream, md_p_len)?;
-        let addrs = read_exact_or(&mut stream, 24)?;
+        let addrs = read_exact_or(&mut stream, 24 + 32)?;
         let mut o = 0;
         let data_addr = get_u64(&addrs, &mut o);
         let stage_addr = get_u64(&addrs, &mut o);
         let ack_addr = get_u64(&addrs, &mut o);
+        let a2a_stage_fwd_addr = get_u64(&addrs, &mut o);
+        let a2a_stage_rev_addr = get_u64(&addrs, &mut o);
+        let ack_a2a_fwd_addr = get_u64(&addrs, &mut o);
+        let ack_a2a_rev_addr = get_u64(&addrs, &mut o);
         entries.push(RankEntry {
             rank,
             world: mine.world,
@@ -234,6 +262,10 @@ pub fn client(coord: &str, mine: &RankEntry) -> std::io::Result<Vec<RankEntry>> 
             data_addr,
             stage_addr,
             ack_addr,
+            a2a_stage_fwd_addr,
+            a2a_stage_rev_addr,
+            ack_a2a_fwd_addr,
+            ack_a2a_rev_addr,
         });
     }
     Ok(entries)

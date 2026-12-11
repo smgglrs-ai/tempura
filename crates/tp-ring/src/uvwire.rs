@@ -59,8 +59,9 @@
 //! as the NIXL wire (raw uverbs routes exactly by dgid + sgid_index; no UCX
 //! ep-resolution trust involved).
 
+use crate::alltoall::A2aError;
 use crate::bootstrap::{self, RankEntry};
-use crate::driver::{RingError, RingWire, SegmentDest};
+use crate::driver::{MAX_OUTSTANDING, RingError, RingWire, SegmentDest};
 use crate::schedule::{max_seg_elems, predecessor, successor, RingConfig, Seg};
 use crate::uverbs::{UvContext, UvCq, UvQp, UvWc};
 
@@ -164,7 +165,11 @@ fn split_run(segs: &[(Seg, SegmentDest)], rank: u32) -> Result<Vec<(usize, usize
 }
 
 /// The bootstrap record (one per link end): [magic u32][qpn u32][gid_idx
-/// u32][rkey_data u32][rkey_stage u32][rkey_ack u32][gid 16 B], LE.
+/// u32][rkey_data u32][rkey_stage u32][rkey_ack u32][gid 16 B], LE — the
+/// 40-B ring-only form. Round 29 appends the A2A rkeys ([rkey_a2a_stage_fwd
+/// u32][rkey_a2a_stage_rev u32][rkey_ack_a2a_fwd u32][rkey_ack_a2a_rev
+/// u32], 56 B total); `0`-rkey records are ring-only and an a2a bind fails
+/// loudly on them (matched-binary gates make version skew a non-case).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Record {
     qpn: u32,
@@ -172,25 +177,56 @@ struct Record {
     rkey_data: u32,
     rkey_stage: u32,
     rkey_ack: u32,
+    /// MY a2a receive region for the PREDECESSOR's posts (cp side).
+    rkey_a2a_stage_fwd: u32,
+    /// MY a2a receive region for the SUCCESSOR's posts (cs side).
+    rkey_a2a_stage_rev: u32,
+    /// MY consumed-count word for my SQ-posted a2a segments (cs side;
+    /// written by my successor).
+    rkey_ack_a2a_fwd: u32,
+    /// MY consumed-count word for my PQ-posted a2a segments (cp side;
+    /// written by my predecessor).
+    rkey_ack_a2a_rev: u32,
     gid: [u8; 16],
 }
 
+impl Record {
+    fn ring_only(qpn: u32, gid_idx: u32, rkey_data: u32, rkey_stage: u32, rkey_ack: u32, gid: [u8; 16]) -> Self {
+        Record {
+            qpn,
+            gid_idx,
+            rkey_data,
+            rkey_stage,
+            rkey_ack,
+            rkey_a2a_stage_fwd: 0,
+            rkey_a2a_stage_rev: 0,
+            rkey_ack_a2a_fwd: 0,
+            rkey_ack_a2a_rev: 0,
+            gid,
+        }
+    }
+}
+
 fn encode_record(r: &Record) -> Vec<u8> {
-    let mut b = Vec::with_capacity(40);
+    let mut b = Vec::with_capacity(56);
     b.extend_from_slice(&REC_MAGIC.to_le_bytes());
     b.extend_from_slice(&r.qpn.to_le_bytes());
     b.extend_from_slice(&r.gid_idx.to_le_bytes());
     b.extend_from_slice(&r.rkey_data.to_le_bytes());
     b.extend_from_slice(&r.rkey_stage.to_le_bytes());
     b.extend_from_slice(&r.rkey_ack.to_le_bytes());
+    b.extend_from_slice(&r.rkey_a2a_stage_fwd.to_le_bytes());
+    b.extend_from_slice(&r.rkey_a2a_stage_rev.to_le_bytes());
+    b.extend_from_slice(&r.rkey_ack_a2a_fwd.to_le_bytes());
+    b.extend_from_slice(&r.rkey_ack_a2a_rev.to_le_bytes());
     b.extend_from_slice(&r.gid);
     b
 }
 
 fn decode_record(bytes: &[u8]) -> Result<Record, RingError> {
-    if bytes.len() != 40 {
+    if bytes.len() != 40 && bytes.len() != 56 {
         return Err(RingError(format!(
-            "uverbs wire: record len {} (expected 40) — peer is not a uverbs rank?",
+            "uverbs wire: record len {} (expected 40/56) — peer is not a uverbs rank?",
             bytes.len()
         )));
     }
@@ -200,26 +236,35 @@ fn decode_record(bytes: &[u8]) -> Result<Record, RingError> {
         v
     };
     let mut o = 0usize;
-    let r = Record {
-        qpn: {
-            let m = rd32(&mut o);
-            if m != REC_MAGIC {
-                return Err(RingError(format!(
-                    "uverbs wire: record magic {m:#x} != {REC_MAGIC:#x} — peer is not a uverbs rank?"
-                )));
-            }
-            rd32(&mut o)
-        },
+    let m = rd32(&mut o);
+    if m != REC_MAGIC {
+        return Err(RingError(format!(
+            "uverbs wire: record magic {m:#x} != {REC_MAGIC:#x} — peer is not a uverbs rank?"
+        )));
+    }
+    let mut r = Record {
+        qpn: rd32(&mut o),
         gid_idx: rd32(&mut o),
         rkey_data: rd32(&mut o),
         rkey_stage: rd32(&mut o),
         rkey_ack: rd32(&mut o),
-        gid: {
-            let mut g = [0u8; 16];
-            g.copy_from_slice(&bytes[o..o + 16]);
-            g
-        },
+        rkey_a2a_stage_fwd: 0,
+        rkey_a2a_stage_rev: 0,
+        rkey_ack_a2a_fwd: 0,
+        rkey_ack_a2a_rev: 0,
+        gid: [0u8; 16],
     };
+    if bytes.len() == 56 {
+        r.rkey_a2a_stage_fwd = rd32(&mut o);
+        r.rkey_a2a_stage_rev = rd32(&mut o);
+        r.rkey_ack_a2a_fwd = rd32(&mut o);
+        r.rkey_ack_a2a_rev = rd32(&mut o);
+    } else {
+        // align `o` to the gid exactly as the 56-B path would after the
+        // missing words
+    }
+    assert_eq!(o, bytes.len() - 16);
+    r.gid.copy_from_slice(&bytes[o..o + 16]);
     Ok(r)
 }
 
@@ -235,6 +280,97 @@ struct Peer {
     stage_addr: u64,
     ack_addr: u64,
 }
+
+/// ROUND 29 — the all-to-all state (None on ring-only binds).
+///
+/// Endpoint map (two-link wires; single-link collapses everything onto the
+/// `fwd`/`sq` path):
+///
+/// - my SQ posts (dst = successor): FWD flow — peer receives into its
+///   cp-side stage (`e.md.rkey_a2a_stage_fwd` of the PEER + entry
+///   `a2a_stage_fwd_addr`); peer reports consumption into MY cs-side
+///   `csm_fwd` word.
+/// - my PQ posts (dst = predecessor): REV flow — peer receives into its
+///   cs-side stage (`e.md_p.rkey_a2a_stage_rev` + `a2a_stage_rev_addr`);
+///   consumption into MY cp-side `csm_rev`.
+/// - I receive from the predecessor on `stage_fwd` (cp, CQEs on cqp) and
+///   from the successor on `stage_rev` (cs, CQEs on cqs — sq carries an
+///   RQ for a2a binds even at N>2).
+/// - One consumed-count word PER SEND DIRECTION (the sender gates its own
+///   slot reuse on the peer's count; one pool per reporting QP).
+struct A2aState {
+    seg_bytes: usize,
+    slots: usize,
+    world: u32,
+    /// my receive regions (stage_fwd: pred's sq posts; stage_rev: succ's
+    /// pq posts)
+    stage_fwd: Buf<u8>,
+    stage_rev: Buf<u8>,
+    /// my consumed-count words (fwd: for my SQ flow, cs; rev: my PQ flow, cp)
+    csm_fwd: Buf<u64>,
+    csm_rev: Buf<u64>,
+    /// my send mirrors (fwd: sq/lkey cs; rev: pq/lkey cp) — segments post
+    /// from these; a slot is reusable once the peer reports it consumed
+    send_fwd: Buf<u8>,
+    send_rev: Buf<u8>,
+    /// report pools (8-B words, completion-gated): sq-posted reports (to the
+    /// successor's csm_rev) and pq-posted reports (to the predecessor's
+    /// csm_fwd)
+    rep_pool_sq: Buf<u64>,
+    rep_pool_pq: Buf<u64>,
+    rep_busy_sq: [bool; ACK_SLOTS],
+    rep_busy_pq: [bool; ACK_SLOTS],
+    /// per-path last reported values (to-pred via pq; to-succ via sq)
+    rep_last_to_pred: u64,
+    rep_last_to_succ: u64,
+    /// peer endpoints
+    /// dst == successor: sq posts target its stage_fwd; my reports of ITS
+    /// rev-flow land in its csm_rev (sq posts)
+    succ_stage_addr: u64,
+    succ_stage_rkey: u32,
+    succ_csm_rev_addr: u64,
+    succ_csm_rev_rkey: u32,
+    /// dst == predecessor (N>2): pq posts target its stage_rev; reports of
+    /// its fwd-flow land in its csm_fwd (pq posts)
+    pred_stage_addr: u64,
+    pred_stage_rkey: u32,
+    pred_csm_fwd_addr: u64,
+    pred_csm_fwd_rkey: u32,
+    /// per-flow send counters (the imm tag = A2A_TAG_BASE + counter)
+    next_seg_fwd: u64,
+    next_seg_rev: u64,
+    /// receive assembly per source
+    recv_pred: A2aRecv,
+    recv_succ: A2aRecv,
+    /// fully-reassembled frames awaiting the driver
+    ready: std::collections::VecDeque<crate::alltoall::A2aMsg>,
+}
+
+/// Per-source receive assembly. RC ordering per QP delivers the group's
+/// segments in post order (header first, then payload).
+struct A2aRecv {
+    consumed: u64,
+    /// the next expected segment index (mirrors the sender's counter)
+    next_idx: u64,
+    pending: Option<A2aPending>,
+}
+
+struct A2aPending {
+    payload_segs: u32,
+    frame: Vec<u8>,
+    filled: usize,
+    segs_done: u64,
+}
+
+/// imm tag base for A2A segments: per (link, direction) monotone counters,
+/// disjoint from the ring's tag space and fail-loud bounded.
+pub const A2A_TAG_BASE: u64 = 1 << 23;
+
+/// A2A group header segment (one stage slot): [payload_segs u32]
+/// [magic u32][frame_bytes u64][resv u64], LE.
+const A2A_HDR_BYTES: usize = 24;
+const A2A_HDR_MAGIC: u32 = 0xA2A2_0291;
+
 
 struct Buf<T: Copy> {
     v: Vec<T>,
@@ -287,14 +423,93 @@ pub struct UvWire {
     outstanding: usize,
     /// decoded, not-yet-delivered arrival tags.
     arrivals: std::collections::VecDeque<u64>,
+    /// round 29: the all-to-all machinery (None on ring-only binds).
+    a2a: Option<A2aState>,
 }
 
 unsafe impl Send for UvWire {}
+
+impl crate::alltoall::A2aWire for UvWire {
+    fn post(&mut self, dst: u32, frame: &[u8], _meta: u64) -> Result<(), A2aError> {
+        self.a2a_post_frame(dst, frame).map_err(|e| A2aError(e.to_string()))
+    }
+    fn poll(&mut self) -> Result<Option<crate::alltoall::A2aMsg>, A2aError> {
+        self.harvest().map_err(|e| A2aError(e.to_string()))?;
+        self.a2a_post_reports().map_err(|e| A2aError(e.to_string()))?;
+        Ok(self.a2a.as_mut().and_then(|s| s.ready.pop_front()))
+    }
+    fn outstanding(&self) -> usize {
+        self.outstanding
+    }
+    fn poll_completion(&mut self) -> Result<bool, A2aError> {
+        let any = self.harvest().map_err(|e| A2aError(e.to_string()))?;
+        self.a2a_post_reports().map_err(|e| A2aError(e.to_string()))?;
+        Ok(any)
+    }
+    fn flush_grace(&mut self, ms: u64) -> Result<(), A2aError> {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        loop {
+            self.harvest().map_err(|e| A2aError(e.to_string()))?;
+            self.a2a_post_reports().map_err(|e| A2aError(e.to_string()))?;
+            let rep_busy = self.a2a.as_ref().map_or(false, |s| {
+                s.rep_busy_sq.iter().any(|b| *b) || s.rep_busy_pq.iter().any(|b| *b)
+            });
+            let busy = self.outstanding > 0 || self.ack_busy.iter().any(|b| *b) || rep_busy;
+            if !busy {
+                self.harvest().map_err(|e| A2aError(e.to_string()))?;
+                let rep_busy = self.a2a.as_ref().map_or(false, |s| {
+                    s.rep_busy_sq.iter().any(|b| *b) || s.rep_busy_pq.iter().any(|b| *b)
+                });
+                if !(self.outstanding > 0 || self.ack_busy.iter().any(|b| *b) || rep_busy) {
+                    return Ok(());
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
 
 impl UvWire {
     /// Build the contexts/QPs/MRs, bootstrap, wire the QPs. Mirrors
     /// [`crate::nixl::NixlWire::bind`] over the uverbs primitives.
     pub fn bind(cfg: &RingConfig, coord: &str) -> Result<UvWire, RingError> {
+        Self::bind_inner(cfg, None, coord)
+    }
+
+    /// Round 29: the full wire + the A2A machinery (the ring stays usable —
+    /// the two protocols share the QP pairs with disjoint tag spaces).
+    pub fn bind_a2a(
+        cfg: &RingConfig,
+        a2a: &crate::alltoall::A2aConfig,
+        coord: &str,
+    ) -> Result<UvWire, RingError> {
+        a2a.validate();
+        if a2a.rank != cfg.rank || a2a.world != cfg.world {
+            return Err(RingError(
+                "uverbs a2a: rank/world disagree with the ring config".into(),
+            ));
+        }
+        if a2a.slots < 2 {
+            return Err(RingError("uverbs a2a: slots must be >= 2".into()));
+        }
+        if a2a.seg_bytes > MAX_POST_BYTES {
+            return Err(RingError(format!(
+                "uverbs a2a: seg_bytes {} > MAX_POST_BYTES {MAX_POST_BYTES}",
+                a2a.seg_bytes
+            )));
+        }
+        Self::bind_inner(cfg, Some(a2a), coord)
+    }
+
+    fn bind_inner(
+        cfg: &RingConfig,
+        a2a: Option<&crate::alltoall::A2aConfig>,
+        coord: &str,
+    ) -> Result<UvWire, RingError> {
         cfg.validate();
         if cfg.world == 1 {
             return Err(RingError("uverbs wire: world=1 needs no wire".into()));
@@ -340,7 +555,13 @@ impl UvWire {
             mtu_s = port.active_mtu;
         }
         let cqs = cs.create_cq(CQ_ENTRIES, None, 0)?;
-        let mut sq = UvQp::create(&cs, &cqs, SQ_DEPTH, if single_link { RQ_DEPTH } else { 0 })?;
+        let a2a_on = a2a.is_some();
+        let mut sq = UvQp::create(
+            &cs,
+            &cqs,
+            SQ_DEPTH,
+            if single_link || a2a_on { RQ_DEPTH } else { 0 },
+        )?;
         sq.to_init(&cs, PORT_NUM)?;
 
         // ---- pred link (two-link wires only) ----
@@ -385,6 +606,10 @@ impl UvWire {
         let rkey_data_p;
         let rkey_stage;
         let rkey_ack;
+        let mut a2a_rkey_stage_fwd = 0u32;
+        let mut a2a_rkey_stage_rev = 0u32;
+        let mut a2a_rkey_csm_fwd = 0u32;
+        let mut a2a_rkey_csm_rev = 0u32;
         {
             let (l, r_s) = rr(data.v.as_ptr() as *mut u8, cfg.elems * 4, &cs)?;
             data.lkey = l;
@@ -415,6 +640,80 @@ impl UvWire {
             }
         }
 
+        // ---- a2a buffers (round 29; ring-only binds skip the block) ----
+        let mut a2a_state: Option<A2aState> = None;
+        if let Some(ac) = a2a {
+            let ring_bytes = ac.slots * ac.seg_bytes;
+            // single-link wires register everything on cs
+            let mk = |n: usize| Buf { v: vec![0u8; n], lkey: 0 };
+            let mut stage_fwd = mk(ring_bytes);
+            let mut stage_rev = mk(ring_bytes);
+            let mut csm_fwd = Buf { v: vec![0u64; 1], lkey: 0 };
+            let mut csm_rev = Buf { v: vec![0u64; 1], lkey: 0 };
+            let mut send_fwd = mk(ring_bytes);
+            let mut send_rev = mk(ring_bytes);
+            let mut rep_pool_sq = Buf { v: vec![0u64; ACK_SLOTS], lkey: 0 };
+            let mut rep_pool_pq = Buf { v: vec![0u64; ACK_SLOTS], lkey: 0 };
+            // register: per the endpoint map in A2aState's doc —
+            // stage_fwd/csm_rev/rep_pool_pq/send_rev on cp; stage_rev/
+            // csm_fwd/rep_pool_sq/send_fwd on cs.
+            {
+                let ctx = cp.as_ref().unwrap_or(&cs);
+                let (l, r) = rr(stage_fwd.v.as_ptr() as *mut u8, ring_bytes, ctx)?;
+                stage_fwd.lkey = l;
+                a2a_rkey_stage_fwd = r;
+                let (l, r) = rr(csm_rev.v.as_ptr() as *mut u8, 8, ctx)?;
+                csm_rev.lkey = l;
+                a2a_rkey_csm_rev = r;
+                let (l, _r) = rr(rep_pool_pq.v.as_ptr() as *mut u8, ACK_SLOTS * 8, ctx)?;
+                rep_pool_pq.lkey = l;
+                let (l, _r) = rr(send_rev.v.as_ptr() as *mut u8, ring_bytes, ctx)?;
+                send_rev.lkey = l;
+            }
+            {
+                let (l, r) = rr(stage_rev.v.as_ptr() as *mut u8, ring_bytes, &cs)?;
+                stage_rev.lkey = l;
+                a2a_rkey_stage_rev = r;
+                let (l, r) = rr(csm_fwd.v.as_ptr() as *mut u8, 8, &cs)?;
+                csm_fwd.lkey = l;
+                a2a_rkey_csm_fwd = r;
+                let (l, _r) = rr(rep_pool_sq.v.as_ptr() as *mut u8, ACK_SLOTS * 8, &cs)?;
+                rep_pool_sq.lkey = l;
+                let (l, _r) = rr(send_fwd.v.as_ptr() as *mut u8, ring_bytes, &cs)?;
+                send_fwd.lkey = l;
+            }
+            a2a_state = Some(A2aState {
+                seg_bytes: ac.seg_bytes,
+                slots: ac.slots,
+                world: cfg.world,
+                stage_fwd,
+                stage_rev,
+                csm_fwd,
+                csm_rev,
+                send_fwd,
+                send_rev,
+                rep_pool_sq,
+                rep_pool_pq,
+                rep_busy_sq: [false; ACK_SLOTS],
+                rep_busy_pq: [false; ACK_SLOTS],
+                rep_last_to_pred: 0,
+                rep_last_to_succ: 0,
+                succ_stage_addr: u64::MAX,
+                succ_stage_rkey: 0,
+                succ_csm_rev_addr: u64::MAX,
+                succ_csm_rev_rkey: 0,
+                pred_stage_addr: u64::MAX,
+                pred_stage_rkey: 0,
+                pred_csm_fwd_addr: u64::MAX,
+                pred_csm_fwd_rkey: 0,
+                next_seg_fwd: 0,
+                next_seg_rev: 0,
+                recv_pred: A2aRecv { consumed: 0, next_idx: 0, pending: None },
+                recv_succ: A2aRecv { consumed: 0, next_idx: 0, pending: None },
+                ready: Default::default(),
+            });
+        }
+
         // ---- records (`md` = pred-facing, `md_p` = succ-facing) ----
         let rec_pred = Record {
             qpn: pq.as_ref().map_or(sq.qpn, |p| p.qpn),
@@ -422,6 +721,10 @@ impl UvWire {
             rkey_data: rkey_data_p,
             rkey_stage,
             rkey_ack,
+            rkey_a2a_stage_fwd: a2a_rkey_stage_fwd,
+            rkey_a2a_stage_rev: a2a_rkey_stage_rev,
+            rkey_ack_a2a_fwd: a2a_rkey_csm_fwd,
+            rkey_ack_a2a_rev: a2a_rkey_csm_rev,
             gid: pred_gid,
         };
         let rec_succ = Record {
@@ -430,6 +733,10 @@ impl UvWire {
             rkey_data: rkey_data_p,
             rkey_stage,
             rkey_ack,
+            rkey_a2a_stage_fwd: a2a_rkey_stage_fwd,
+            rkey_a2a_stage_rev: a2a_rkey_stage_rev,
+            rkey_ack_a2a_fwd: a2a_rkey_csm_fwd,
+            rkey_ack_a2a_rev: a2a_rkey_csm_rev,
             gid: succ_gid,
         };
         let mine = RankEntry {
@@ -443,6 +750,10 @@ impl UvWire {
             data_addr: data.addr(),
             stage_addr: stage.addr(),
             ack_addr: ack_word.addr(),
+            a2a_stage_fwd_addr: a2a_state.as_ref().map_or(0, |s| s.stage_fwd.addr()),
+            a2a_stage_rev_addr: a2a_state.as_ref().map_or(0, |s| s.stage_rev.addr()),
+            ack_a2a_fwd_addr: a2a_state.as_ref().map_or(0, |s| s.csm_fwd.addr()),
+            ack_a2a_rev_addr: a2a_state.as_ref().map_or(0, |s| s.csm_rev.addr()),
         };
         let entries =
             bootstrap::client(coord, &mine).map_err(|e| RingError(format!("bootstrap: {e}")))?;
@@ -472,6 +783,39 @@ impl UvWire {
             stage_addr: succ_e.stage_addr,
             ack_addr: succ_e.ack_addr,
         };
+        if let (Some(st), Some(_)) = (&mut a2a_state, a2a) {
+            // MY SQ a2a posts (dst = succ) target succ's stage_fwd (its
+            // cp-side region, advertised in its `md`); I report ITS rev-flow
+            // consumption into its csm_rev (its cp side, also from `md`).
+            if s_rec.rkey_a2a_stage_fwd == 0 || s_rec.rkey_ack_a2a_rev == 0 {
+                return Err(RingError(format!(
+                    "rank {}: successor {} is ring-only — a2a needs matched binds",
+                    cfg.rank, succ_rank
+                )));
+            }
+            if succ_e.a2a_stage_fwd_addr == 0 || succ_e.ack_a2a_rev_addr == 0 {
+                return Err(RingError(
+                    "rank {}: successor a2a addrs missing (version skew?)".into(),
+                ));
+            }
+            st.succ_stage_addr = succ_e.a2a_stage_fwd_addr;
+            st.succ_stage_rkey = s_rec.rkey_a2a_stage_fwd;
+            st.succ_csm_rev_addr = succ_e.ack_a2a_rev_addr;
+            st.succ_csm_rev_rkey = s_rec.rkey_ack_a2a_rev;
+            if single_link {
+                // ONE QP: the peer's only send flow is its fwd flow, so my
+                // consumption reports target ITS csm_fwd word (advertised in
+                // its `md_p`, posted via my sq).
+                let rec_sp = decode_record(&succ_e.md_p)?;
+                if rec_sp.rkey_ack_a2a_fwd == 0 || succ_e.ack_a2a_fwd_addr == 0 {
+                    return Err(RingError(
+                        "rank {}: single-link peer a2a csm missing (version skew?)".into(),
+                    ));
+                }
+                st.pred_csm_fwd_addr = succ_e.ack_a2a_fwd_addr;
+                st.pred_csm_fwd_rkey = rec_sp.rkey_ack_a2a_fwd;
+            }
+        }
         let pred = if single_link {
             succ.clone()
         } else {
@@ -479,6 +823,26 @@ impl UvWire {
             // I am pred's SUCCESSOR: I load their `md_p` (their succ-facing
             // QP + gid; their ack-word rkey).
             let p_rec = decode_record(&pred_e.md_p)?;
+            if let Some(st) = &mut a2a_state {
+                // MY PQ a2a posts (dst = pred) target pred's stage_rev (its
+                // cs side, from its `md_p`); I report ITS fwd-flow
+                // consumption into its csm_fwd (cs, from `md_p`).
+                if p_rec.rkey_a2a_stage_rev == 0 || p_rec.rkey_ack_a2a_fwd == 0 {
+                    return Err(RingError(format!(
+                        "rank {}: predecessor {} is ring-only — a2a needs matched binds",
+                        cfg.rank, pred_rank
+                    )));
+                }
+                if pred_e.a2a_stage_rev_addr == 0 || pred_e.ack_a2a_fwd_addr == 0 {
+                    return Err(RingError(
+                        "rank {}: predecessor a2a addrs missing (version skew?)".into(),
+                    ));
+                }
+                st.pred_stage_addr = pred_e.a2a_stage_rev_addr;
+                st.pred_stage_rkey = p_rec.rkey_a2a_stage_rev;
+                st.pred_csm_fwd_addr = pred_e.ack_a2a_fwd_addr;
+                st.pred_csm_fwd_rkey = p_rec.rkey_ack_a2a_fwd;
+            }
             Peer {
                 qpn: p_rec.qpn,
                 rkey_data: p_rec.rkey_data,
@@ -509,6 +873,13 @@ impl UvWire {
                     pq.as_mut().unwrap().post_recv(addr, lkey, 8)?;
                 }
             }
+            // a2a binds at N>2: my sq carries an RQ too (the successor's
+            // reverse-direction a2a posts land there)
+            if !single_link && a2a_on {
+                for _ in 0..RQ_DEPTH {
+                    sq.post_recv(addr, lkey, 8)?;
+                }
+            }
         }
 
         Ok(UvWire {
@@ -531,6 +902,7 @@ impl UvWire {
             pred,
             outstanding: 0,
             arrivals: Default::default(),
+            a2a: a2a_state,
         })
     }
 
@@ -538,7 +910,283 @@ impl UvWire {
         self.pq.is_none()
     }
 
-    /// Decode + queue one imm arrival; re-arm happens at the call sites
+    /// Kind-dispatch a completed 8-B ack/report write: ring acks (kind 0)
+    /// free the ring pool slots; a2a reports free their per-QP pools.
+    fn on_ack_send_cqe(&mut self, tag: u64) {
+        let s = (tag & !ACK_TAG_BASE) as usize;
+        let kind = s >> 6;
+        let slot = s & (ACK_SLOTS - 1);
+        if slot >= ACK_SLOTS {
+            return; // stale/foreign tag; harmless
+        }
+        match kind {
+            0 => self.ack_busy[slot] = false,
+            1 => {
+                if let Some(st) = self.a2a.as_mut() {
+                    st.rep_busy_sq[slot] = false;
+                }
+            }
+            2 => {
+                if let Some(st) = self.a2a.as_mut() {
+                    st.rep_busy_pq[slot] = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- A2A send + report machinery (round 29) ----
+
+    fn a2a_csm(&self, fwd: bool) -> u64 {
+        let st = self.a2a.as_ref().expect("a2a wire");
+        let p = if fwd { &st.csm_fwd } else { &st.csm_rev };
+        unsafe { std::ptr::read_volatile(&p.v[0]) }
+    }
+
+    /// Post one a2a segment: copy into the send-mirror slot, one
+    /// WRITE_WITH_IMM tagged A2A_TAG_BASE + idx.
+    #[allow(clippy::too_many_arguments)]
+    fn a2a_post_seg(
+        &mut self,
+        fwd: bool,
+        idx: u64,
+        src: &[u8],
+        target_addr: u64,
+        target_rkey: u32,
+    ) -> Result<(), RingError> {
+        let slots;
+        let seg_bytes;
+        let slot;
+        let local_addr;
+        let lkey;
+        {
+            let st = self.a2a.as_ref().unwrap();
+            slots = st.slots as u64;
+            seg_bytes = st.seg_bytes;
+            slot = (idx % slots) as usize * seg_bytes;
+            let buf = if fwd { &st.send_fwd } else { &st.send_rev };
+            local_addr = buf.addr() + slot as u64;
+            lkey = buf.lkey;
+        }
+        debug_assert!(src.len() <= seg_bytes);
+        {
+            let st = self.a2a.as_mut().unwrap();
+            let buf = if fwd { &mut st.send_fwd } else { &mut st.send_rev };
+            buf.v[slot..slot + seg_bytes].fill(0);
+            buf.v[slot..slot + src.len()].copy_from_slice(src);
+        }
+        let tag = A2A_TAG_BASE + idx;
+        let imm = imm_encode(tag, 1)?;
+        if fwd {
+            self.sq.post_write(
+                &mut self.cqs,
+                Some(imm),
+                local_addr,
+                lkey,
+                src.len() as u32,
+                target_addr + slot as u64,
+                target_rkey,
+                tag,
+            )?;
+        } else {
+            self.pq
+                .as_mut()
+                .expect("rev a2a post needs a two-link wire")
+                .post_write(
+                    self.cqp.as_mut().unwrap(),
+                    Some(imm),
+                    local_addr,
+                    lkey,
+                    src.len() as u32,
+                    target_addr + slot as u64,
+                    target_rkey,
+                    tag,
+                )?;
+        }
+        self.outstanding += 1;
+        crate::prof::max(crate::prof::MAX_INFLIGHT_POSTS, self.outstanding as u64);
+        crate::prof::tag_posted(tag);
+        Ok(())
+    }
+
+    /// Whole-frame post with slot-ring backpressure (NO-DROP: waits on the
+    /// peer's consumed count, harvesting while waiting). The header segment
+    /// carries [payload_segs u32][magic u32][frame_bytes u64][resv u64].
+    fn a2a_post_frame(&mut self, dst: u32, frame: &[u8]) -> Result<(), RingError> {
+        let single = self.single_link();
+        let (world, rank) = {
+            let st = self.a2a.as_ref().unwrap();
+            (st.world, self.rank)
+        };
+        let succ = crate::schedule::successor(rank, world);
+        let pred = crate::schedule::predecessor(rank, world);
+        if dst >= world || dst == rank {
+            return Err(RingError(format!("a2a: invalid dst {dst} (rank {rank}, world {world})")));
+        }
+        if dst != succ && dst != pred {
+            return Err(RingError(format!(
+                "a2a: dst {dst} is not a ring neighbor (world {world} — the v1 full-mesh limit, \
+                 recorded follow-up)"
+            )));
+        }
+        // single-link: pred == succ — one flow
+        let fwd = single || dst == succ;
+        let (target_addr, target_rkey) = {
+            let st = self.a2a.as_ref().unwrap();
+            if fwd {
+                (st.succ_stage_addr, st.succ_stage_rkey)
+            } else {
+                (st.pred_stage_addr, st.pred_stage_rkey)
+            }
+        };
+        let payload_segs = frame.len().div_ceil({
+            let st = self.a2a.as_ref().unwrap();
+            st.seg_bytes
+        });
+        let total = payload_segs + 1;
+        let base = {
+            let st = self.a2a.as_ref().unwrap();
+            let b = if fwd { st.next_seg_fwd } else { st.next_seg_rev };
+            if b + total as u64 >= 1 << 23 {
+                return Err(RingError(
+                    "a2a: per-link tag space exhausted (2^23 segments) — the v0 limit".into(),
+                ));
+            }
+            b
+        };
+        // header (24 B) then payload segments; per-segment slot gate (the
+        // peer's csm), harvesting while waiting (NO-DROP backpressure).
+        let mut hdr = [0u8; A2A_HDR_BYTES];
+        hdr[0..4].copy_from_slice(&(payload_segs as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&A2A_HDR_MAGIC.to_le_bytes());
+        hdr[8..16].copy_from_slice(&(frame.len() as u64).to_le_bytes());
+        let slots = self.a2a.as_ref().unwrap().slots as u64;
+        let seg_bytes = self.a2a.as_ref().unwrap().seg_bytes;
+        let mut k = 0usize;
+        let mut off = 0usize;
+        while k < total {
+            // slot (base+k) % slots was last written at index base+k-slots;
+            // posting needs that reported consumed: csm >= base+k-slots+1.
+            while self.a2a_csm(fwd) + slots < base + k as u64 + 1
+                || self.outstanding >= MAX_OUTSTANDING
+            {
+                self.harvest()?;
+                self.a2a_post_reports()?;
+                std::hint::spin_loop();
+            }
+            let chunk: Vec<u8> = if k == 0 {
+                hdr.to_vec()
+            } else {
+                let hi = (off + seg_bytes).min(frame.len());
+                frame[off..hi].to_vec()
+            };
+            self.a2a_post_seg(fwd, base + k as u64, &chunk, target_addr, target_rkey)?;
+            if k > 0 {
+                off += chunk.len();
+                debug_assert!(off <= frame.len());
+            }
+            k += 1;
+        }
+        debug_assert_eq!(off, frame.len());
+        let st = self.a2a.as_mut().unwrap();
+        if fwd {
+            st.next_seg_fwd += total as u64;
+        } else {
+            st.next_seg_rev += total as u64;
+        }
+        Ok(())
+    }
+
+    /// Post (or defer) my consumed-count reports. One 8-B write per changed
+    /// value, pooled per posting QP (completion-gated). Send-CQE tags:
+    /// kind bits in [ACK_TAG_BASE + k*0x40 + slot], k=0 ring acks,
+    /// k=1 sq-posted a2a reports, k=2 pq-posted a2a reports.
+    fn a2a_post_reports(&mut self) -> Result<(), RingError> {
+        let vals: [(u8, u64, u64, u32, bool); 2] = {
+            let st = self.a2a.as_ref().unwrap();
+            let single = self.single_link();
+            [
+                // my consumption of the PRED's fwd flow -> pred's csm_fwd
+                // (pq posts at N>2; sq at single-link)
+                (
+                    1,
+                    st.recv_pred.consumed,
+                    st.pred_csm_fwd_addr,
+                    st.pred_csm_fwd_rkey,
+                    !single,
+                ),
+                // my consumption of the SUCC's rev flow -> succ's csm_rev (sq)
+                (
+                    2,
+                    st.recv_succ.consumed,
+                    st.succ_csm_rev_addr,
+                    st.succ_csm_rev_rkey,
+                    false,
+                ),
+            ]
+        };
+        let last = {
+            let st = self.a2a.as_ref().unwrap();
+            (st.rep_last_to_pred, st.rep_last_to_succ)
+        };
+        for (kind, val, addr, rkey, via_pq) in vals {
+            if addr == u64::MAX || val == 0 {
+                continue;
+            }
+            let changed = match kind {
+                1 => val != last.0,
+                _ => val != last.1,
+            };
+            if !changed {
+                continue;
+            }
+            let slot = {
+                let st = self.a2a.as_mut().unwrap();
+                let busy = if via_pq { &mut st.rep_busy_pq } else { &mut st.rep_busy_sq };
+                let mut found = None;
+                for i in 0..ACK_SLOTS {
+                    if !busy[i] {
+                        busy[i] = true;
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found
+            };
+            let Some(slot) = slot else {
+                continue; // pool full; retried next poll
+            };
+            let (pool_addr, pool_lkey) = {
+                let st = self.a2a.as_mut().unwrap();
+                let pool = if via_pq { &mut st.rep_pool_pq } else { &mut st.rep_pool_sq };
+                pool.v[slot] = val;
+                match kind {
+                    1 => st.rep_last_to_pred = val,
+                    _ => st.rep_last_to_succ = val,
+                }
+                (pool.addr(), pool.lkey)
+            };
+            let tag = ACK_TAG_BASE | ((kind as u64) << 6) | slot as u64;
+            let local = pool_addr + (slot * 8) as u64;
+            if via_pq {
+                self.pq.as_mut().unwrap().post_write(
+                    self.cqp.as_mut().unwrap(),
+                    None,
+                    local,
+                    pool_lkey,
+                    8,
+                    addr,
+                    rkey,
+                    tag,
+                )?;
+            } else {
+                self.sq.post_write(&mut self.cqs, None, local, pool_lkey, 8, addr, rkey, tag)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode + queue one RING arrival; re-arm happens at the call sites
     /// (the consumed RWQE belongs to the link the CQE came from).
     fn on_arrival(&mut self, imm: u32) -> Result<(), RingError> {
         let (lo, count) = imm_decode(imm);
@@ -549,13 +1197,105 @@ impl UvWire {
         Ok(())
     }
 
-    fn rearm(&mut self, bytes: usize) -> Result<(), RingError> {
+    fn rearm_sq(&mut self) -> Result<(), RingError> {
         let (addr, lkey) = (self.ack_pool.addr(), self.ack_pool.lkey);
-        let _ = bytes;
-        if self.single_link() {
-            self.sq.post_recv(addr, lkey, 8)?;
-        } else {
-            self.pq.as_mut().unwrap().post_recv(addr, lkey, 8)?;
+        self.sq.post_recv(addr, lkey, 8)
+    }
+
+    fn rearm_pq(&mut self) -> Result<(), RingError> {
+        let (addr, lkey) = (self.ack_pool.addr(), self.ack_pool.lkey);
+        self.pq.as_mut().unwrap().post_recv(addr, lkey, 8)
+    }
+
+    /// One A2A data-segment arrival (imm tag space, one segment per post).
+    /// `from_succ` selects the receiving flow: the successor's reverse
+    /// posts land in `stage_rev` (CQEs on cqs, N>2); the predecessor's
+    /// forward posts land in `stage_fwd` (CQEs on cqp; single-link
+    /// collapses every arrival onto this flow). RC ordering per QP makes
+    /// the group's header arrive first.
+    fn a2a_on_seg(&mut self, from_succ: bool, idx: u64) -> Result<(), RingError> {
+        let single = self.single_link();
+        let from_succ = from_succ && !single;
+        let rank = self.rank;
+        let Some(st) = self.a2a.as_mut() else {
+            return Err(RingError("a2a segment on a ring-only wire".into()));
+        };
+        let slots = st.slots;
+        let seg_bytes = st.seg_bytes;
+        let world = st.world;
+        let slot = (idx % slots as u64) as usize * seg_bytes;
+        let complete_msg;
+        {
+            let (stage_buf, recv) = if from_succ {
+                (&st.stage_rev, &mut st.recv_succ)
+            } else {
+                (&st.stage_fwd, &mut st.recv_pred)
+            };
+            if recv.consumed != idx {
+                return Err(RingError(format!(
+                    "a2a rank {}: out-of-order segment {} (expected {})",
+                    rank, idx, recv.consumed
+                )));
+            }
+            if recv.pending.is_none() {
+                // header segment
+                let hdr = &stage_buf.v[slot..slot + A2A_HDR_BYTES];
+                let payload_segs = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                let magic = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let frame_bytes = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+                if magic != A2A_HDR_MAGIC {
+                    return Err(RingError(format!(
+                        "a2a rank {}: bad header magic {magic:#x} at seg {idx}",
+                        rank
+                    )));
+                }
+                if frame_bytes < crate::alltoall::FRAME_HEAD
+                    || payload_segs * seg_bytes + 1 < frame_bytes
+                    || frame_bytes > payload_segs * seg_bytes + 1
+                {
+                    return Err(RingError(format!(
+                        "a2a rank {}: bad header geometry (segs {payload_segs}, bytes {frame_bytes}, seg {seg_bytes})",
+                        rank
+                    )));
+                }
+                recv.pending = Some(A2aPending {
+                    payload_segs: payload_segs as u32,
+                    frame: vec![0u8; frame_bytes],
+                    filled: 0,
+                    segs_done: 1,
+                });
+                complete_msg = None;
+            } else {
+                let p = recv.pending.as_mut().unwrap();
+                let take = p.frame.len() - p.filled;
+                let take = take.min(seg_bytes);
+                p.frame[p.filled..p.filled + take]
+                    .copy_from_slice(&stage_buf.v[slot..slot + take]);
+                p.filled += take;
+                p.segs_done += 1;
+                if p.filled == p.frame.len() {
+                    let f = recv.pending.take().unwrap().frame;
+                    let (meta, ids, rows, row_elems) = crate::alltoall::frame_parse(&f);
+                    let src = if from_succ {
+                        crate::schedule::successor(rank, world)
+                    } else {
+                        crate::schedule::predecessor(rank, world)
+                    };
+                    complete_msg = Some(crate::alltoall::A2aMsg {
+                        src,
+                        meta,
+                        ids,
+                        rows,
+                        row_elems,
+                    });
+                } else {
+                    complete_msg = None;
+                }
+            }
+            recv.consumed += 1;
+        }
+        if let Some(m) = complete_msg {
+            st.ready.push_back(m);
         }
         Ok(())
     }
@@ -571,7 +1311,7 @@ impl UvWire {
                 Some(UvWc::Send(tag)) => {
                     any = true;
                     if tag >= ACK_TAG_BASE {
-                        self.ack_busy[(tag & !ACK_TAG_BASE) as usize] = false;
+                        self.on_ack_send_cqe(tag);
                     } else {
                         if self.outstanding == 0 {
                             return Err(RingError(format!(
@@ -585,14 +1325,28 @@ impl UvWire {
                 }
                 Some(UvWc::RecvRdmaImm(imm)) => {
                     any = true;
-                    if !self.single_link() {
-                        return Err(RingError(format!(
-                            "rank {}: imm arrival on the RQ-less succ link — protocol violation",
-                            self.rank
-                        )));
+                    let (lo, count) = imm_decode(imm);
+                    if lo >= A2A_TAG_BASE {
+                        // a2a: the successor's reverse-direction data (sq's
+                        // RQ exists on a2a binds; single-link: the peer's
+                        // only flow, treated as the from-pred flow).
+                        if count != 1 {
+                            return Err(RingError(format!(
+                                "rank {}: a2a merged arrival (count {count}) — v1 posts one segment per write",
+                                self.rank
+                            )));
+                        }
+                        self.a2a_on_seg(true, lo - A2A_TAG_BASE)?;
+                    } else {
+                        if !self.single_link() {
+                            return Err(RingError(format!(
+                                "rank {}: imm arrival on the RQ-less succ link — protocol violation",
+                                self.rank
+                            )));
+                        }
+                        self.on_arrival(imm)?;
                     }
-                    self.on_arrival(imm)?;
-                    self.rearm(8)?;
+                    self.rearm_sq()?;
                 }
                 Some(UvWc::Err(op, syn)) => {
                     return Err(RingError(format!(
@@ -610,7 +1364,7 @@ impl UvWire {
                     Some(UvWc::Send(tag)) => {
                         any = true;
                         if tag >= ACK_TAG_BASE {
-                            self.ack_busy[(tag & !ACK_TAG_BASE) as usize] = false;
+                            self.on_ack_send_cqe(tag);
                         } else {
                             if self.outstanding == 0 {
                                 return Err(RingError(format!(
@@ -624,8 +1378,19 @@ impl UvWire {
                     }
                     Some(UvWc::RecvRdmaImm(imm)) => {
                         any = true;
-                        self.on_arrival(imm)?;
-                        self.rearm(8)?;
+                        let (lo, count) = imm_decode(imm);
+                        if lo >= A2A_TAG_BASE {
+                            if count != 1 {
+                                return Err(RingError(format!(
+                                    "rank {}: a2a merged arrival (count {count}) — v1 posts one segment per write",
+                                    self.rank
+                                )));
+                            }
+                            self.a2a_on_seg(false, lo - A2A_TAG_BASE)?;
+                        } else {
+                            self.on_arrival(imm)?;
+                        }
+                        self.rearm_pq()?;
                     }
                     Some(UvWc::Err(op, syn)) => {
                         return Err(RingError(format!(
@@ -980,10 +1745,36 @@ mod tests {
             rkey_data: 0xdead,
             rkey_stage: 0xbeef,
             rkey_ack: 0xcafe,
+            rkey_a2a_stage_fwd: 0xa1,
+            rkey_a2a_stage_rev: 0xa2,
+            rkey_ack_a2a_fwd: 0xa3,
+            rkey_ack_a2a_rev: 0xa4,
             gid: core::array::from_fn(|i| i as u8),
         };
         assert_eq!(decode_record(&encode_record(&r)).unwrap(), r);
-        assert!(decode_record(&encode_record(&r)[..39]).is_err());
+        assert!(decode_record(&encode_record(&r)[..55]).is_err());
+        // legacy 40-B ring record decodes with zeroed a2a rkeys (the gid
+        // slice then holds the sender's a2a-rkey bytes — matched-binary
+        // gates never mix forms; a2a binds reject zero rkeys loudly)
+        let full = encode_record(&r);
+        let dec = decode_record(&full[..40]).unwrap();
+        assert_eq!(
+            (
+                dec.rkey_a2a_stage_fwd,
+                dec.rkey_a2a_stage_rev,
+                dec.rkey_ack_a2a_fwd,
+                dec.rkey_ack_a2a_rev
+            ),
+            (0, 0, 0, 0)
+        );
+        let legacy = Record {
+            rkey_a2a_stage_fwd: 0,
+            rkey_a2a_stage_rev: 0,
+            rkey_ack_a2a_fwd: 0,
+            rkey_ack_a2a_rev: 0,
+            ..r
+        };
+        let _ = legacy;
         let mut bad = encode_record(&r);
         bad[0] ^= 0xff;
         assert!(decode_record(&bad).is_err());
@@ -1052,6 +1843,131 @@ mod tests {
                 let mut out = vec![0f32; elems];
                 wires[r].copy_out(&mut out).unwrap();
                 assert_eq!(out, expected[r], "iter {iter} rank {r}");
+            }
+        }
+        for w in &mut wires {
+            w.flush_grace(2000).unwrap();
+        }
+    }
+
+    /// RDMA-device gate (GB10): the IN-PROCESS N=2 EP exchange over real
+    /// QPs — two a2a-bound UvWires in one process, loopback TCP bootstrap.
+    /// Runs the same driver rounds as the MemA2a unit gate and is bit-exact
+    /// vs the order-faithful [`crate::alltoall::ep_reference`] (mono moe
+    /// semantics). Exercises the full UvWire a2a path: header+payload
+    /// segments, slot gating, consumed reports, reassembly.
+    #[test]
+    #[ignore = "needs an RDMA device (GB10: cargo test -p tp-ring --features uverbs uvwire::tests::in_process -- --ignored)"]
+    fn in_process_n2_a2a_bit_exact() {
+        use crate::alltoall::{
+            ep_reference, run_dispatch, run_ordered_combine, A2aConfig as AC, A2aCtx, DispatchGroup,
+        };
+        const M: usize = 5;
+        const H: usize = 6;
+        const N_EXPERTS: usize = 8;
+        const K: usize = 3;
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                crate::bootstrap::coordinator_on(2, l).unwrap();
+            });
+            p
+        };
+        let coord = format!("127.0.0.1:{port}");
+        let ring = RingConfig { rank: 0, world: 2, elems: 32, seg_elems: 8, slots: 4 };
+        let a2a = AC { rank: 0, world: 2, max_rows: M, row_elems: H, seg_bytes: 64, slots: 4 };
+        a2a.validate();
+        let bind = |r: u32, coord: &str| {
+            let coord = coord.to_string();
+            std::thread::spawn(move || {
+                let rc = RingConfig { rank: r, world: 2, elems: 32, seg_elems: 8, slots: 4 };
+                let ac = AC { rank: r, world: 2, max_rows: M, row_elems: H, seg_bytes: 64, slots: 4 };
+                UvWire::bind_a2a(&rc, &ac, &coord).map_err(|e| e.to_string())
+            })
+        };
+        let t0 = bind(0, &coord);
+        let t1 = bind(1, &coord);
+        let mut wires: Vec<UvWire> = Vec::new();
+        for t in [t0, t1] {
+            wires.push(t.join().unwrap().expect("bind"));
+        }
+        let _ = ring;
+        // routing: deterministic spread
+        let selected: Vec<Vec<usize>> = (0..M)
+            .map(|t| (0..K).map(|i| (t * 7 + i * 3) % N_EXPERTS).collect())
+            .collect();
+        // the reference
+        let contrib = |t: usize, e: usize| -> Vec<f32> {
+            (0..H)
+                .map(|j| crate::schedule::prng_f32((e + 1) as u64 * 77, t as u32, j))
+                .collect()
+        };
+        let mut items: Vec<Vec<(usize, Vec<f32>)>> = vec![Vec::new(); 2];
+        for r in 0..2usize {
+            let (lo, hi) = crate::alltoall::expert_block(N_EXPERTS, r as u32, 2);
+            for e in lo..hi {
+                for t in 0..M {
+                    if selected[t].contains(&e) {
+                        items[r].push((t, contrib(t, e)));
+                    }
+                }
+            }
+        }
+        let expected = ep_reference(M, H, &items);
+        let results = std::thread::scope(|s| {
+            let hs: Vec<_> = wires
+                .iter_mut()
+                .enumerate()
+                .map(|(r, w)| {
+                    let items_r = items[r].clone();
+                    let selected = selected.clone();
+                    s.spawn(move || {
+                        let ac = AC { rank: r as u32, world: 2, max_rows: M, row_elems: H, seg_bytes: 64, slots: 4 };
+                        let mut ctx = A2aCtx::new(2);
+                        // dispatch: home = t % 2 rows to the other owner
+                        let mut ids: Vec<u32> = Vec::new();
+                        let mut rows: Vec<f32> = Vec::new();
+                        for t in 0..M {
+                            if (t % 2) == r && selected[t].iter().any(|&e| crate::alltoall::expert_owner(8, e, 2) as usize != r) {
+                                ids.push(t as u32);
+                                for j in 0..H {
+                                    rows.push(crate::schedule::prng_f32(0x5, t as u32, j));
+                                }
+                            }
+                        }
+                        let dst = 1 - r as u32;
+                        let groups = [DispatchGroup { dst, ids: &ids, rows: &rows }];
+                        let arrived = run_dispatch(w, &ac, &mut ctx, &groups).unwrap();
+                        let _ = arrived;
+                        let fold_items = items_r;
+                        let mut out = vec![0f32; M * H];
+                        run_ordered_combine(
+                            w,
+                            &ac,
+                            &mut ctx,
+                            M,
+                            H,
+                            &mut |acc: &mut [f32]| {
+                                for (t, row) in &fold_items {
+                                    for j in 0..H {
+                                        acc[t * H + j] += row[j];
+                                    }
+                                }
+                            },
+                            &mut out,
+                        )
+                        .unwrap();
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        for r in 0..2 {
+            for t in 0..M {
+                let got: Vec<f32> = results[r][t * H..(t + 1) * H].to_vec();
+                assert_eq!(got, expected[t], "a2a wire rank {r} token {t}");
             }
         }
         for w in &mut wires {

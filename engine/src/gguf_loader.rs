@@ -2369,10 +2369,14 @@ impl GgufLoader {
         // Quantized path uses mmap; for multi-shard we fall back to from_bytes_quantized
         // which loads without mmap so we can merge shards.
         let data0 = std::fs::read(&shards[0])?;
-        let mut loader = Self::from_bytes_quantized(&data0, false)?;
+        let mut loader = Self::from_bytes_quantized(&data0, false, true)?;
         for shard_path in &shards[1..] {
             let data = std::fs::read(shard_path)?;
-            let shard = Self::from_bytes_quantized(&data, false)?;
+            // unsloth-style splitters write the metadata ONLY into shard 1:
+            // continuation shards carry tensors + name table and NO config
+            // keys — extract_config must run for shard 1 only (the merged
+            // loader keeps shard 1's config/metadata).
+            let shard = Self::from_bytes_quantized(&data, false, false)?;
             loader.tensors.extend(shard.tensors);
             loader.raw_tensors.extend(shard.raw_tensors);
             loader.tensor_dtypes.extend(shard.tensor_dtypes);
@@ -2393,12 +2397,16 @@ impl GgufLoader {
     pub fn from_file_quantized(path: &Path) -> Result<Self, LoadError> {
         let file = std::fs::File::open(path)?;
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
-        let mut loader = Self::from_bytes_quantized(&mmap, true)?;
+        let mut loader = Self::from_bytes_quantized(&mmap, true, true)?;
         loader.mmap = Some(mmap);
         Ok(loader)
     }
 
-    fn from_bytes_quantized(data: &[u8], has_mmap: bool) -> Result<Self, LoadError> {
+    fn from_bytes_quantized(
+        data: &[u8],
+        has_mmap: bool,
+        need_config: bool,
+    ) -> Result<Self, LoadError> {
         let mut offset = 0usize;
 
         let magic = read_u32(data, &mut offset)?;
@@ -2705,51 +2713,62 @@ impl GgufLoader {
                     })
             });
 
-        let mut config = extract_config(&metadata)?;
-        if let Some(vs) = vocab_size_from_embed {
-            if vs > 0 {
-                config.vocab_size = vs;
-            }
-        }
-        config.use_qk_norm = (0..config.num_layers)
-            .any(|l| tensors.contains_key(&format!("model.layers.{l}.self_attn.q_norm.weight")));
-
-        // Gemma-4: the rope_freqs tensor [head_dim_full/2] carries 1.0 for
-        // rotating NEOX pairs and 1e30 for frozen ones (llama.cpp's
-        // proportional-rope-on-full-layers trick) -- count the live pairs.
-        if let Some(g4) = &mut config.gemma4 {
-            if let Some(freqs) = tensors.get("model.rope_freqs.weight") {
-                let pairs = freqs.iter().filter(|f| **f < 1e20).count();
-                if pairs > 0 {
-                    g4.rot_pairs_full = pairs;
+        // continuation shards (unsloth-style splits carry metadata ONLY in
+        // shard 1): the placeholder config is DISCARDED by the merge loop —
+        // from_path_quantized returns shard 1's loader.
+        let mut config = if need_config {
+            extract_config(&metadata)?
+        } else {
+            ModelConfig::tiny_test()
+        };
+        if need_config {
+            if let Some(vs) = vocab_size_from_embed {
+                if vs > 0 {
+                    config.vocab_size = vs;
                 }
             }
         }
+        if need_config {
+            config.use_qk_norm = (0..config.num_layers)
+                .any(|l| tensors.contains_key(&format!("model.layers.{l}.self_attn.q_norm.weight")));
 
-        // Detect ternary/BitNet attention weights: if Q uses Q2_0/TQ2_0,
-        // the converter did NOT permute Q/K -> need NeoX RoPE even for qwen35.
-        let has_ternary_attn = tensor_dtypes.iter().any(|(name, dtype)| {
-            name.contains("self_attn.q_proj") && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
-        }) || mmap_ranges.iter().any(|(name, &(_, _, dtype))| {
-            name.contains("self_attn.q_proj") && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
-        });
-        if has_ternary_attn && config.rope_type == crate::config::RopeType::Norm {
-            config.rope_type = crate::config::RopeType::Neox;
-        }
+            // Gemma-4: the rope_freqs tensor [head_dim_full/2] carries 1.0 for
+            // rotating NEOX pairs and 1e30 for frozen ones (llama.cpp's
+            // proportional-rope-on-full-layers trick) -- count the live pairs.
+            if let Some(g4) = &mut config.gemma4 {
+                if let Some(freqs) = tensors.get("model.rope_freqs.weight") {
+                    let pairs = freqs.iter().filter(|f| **f < 1e20).count();
+                    if pairs > 0 {
+                        g4.rot_pairs_full = pairs;
+                    }
+                }
+            }
 
-        {
-            let all_names: Vec<String> = tensors
-                .keys()
-                .chain(raw_tensors.keys())
-                .chain(f16_raw_tensors.keys())
-                .chain(mmap_ranges.keys())
-                .cloned()
-                .collect();
-            detect_and_apply_hybrid_layers(
-                &mut config,
-                &all_names.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                &metadata,
-            );
+            // Detect ternary/BitNet attention weights: if Q uses Q2_0/TQ2_0,
+            // the converter did NOT permute Q/K -> need NeoX RoPE even for qwen35.
+            let has_ternary_attn = tensor_dtypes.iter().any(|(name, dtype)| {
+                name.contains("self_attn.q_proj") && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
+            }) || mmap_ranges.iter().any(|(name, &(_, _, dtype))| {
+                name.contains("self_attn.q_proj") && matches!(dtype, GgmlType::Q2_0 | GgmlType::TQ2_0)
+            });
+            if has_ternary_attn && config.rope_type == crate::config::RopeType::Norm {
+                config.rope_type = crate::config::RopeType::Neox;
+            }
+
+            {
+                let all_names: Vec<String> = tensors
+                    .keys()
+                    .chain(raw_tensors.keys())
+                    .chain(f16_raw_tensors.keys())
+                    .chain(mmap_ranges.keys())
+                    .cloned()
+                    .collect();
+                detect_and_apply_hybrid_layers(
+                    &mut config,
+                    &all_names.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                    &metadata,
+                );
+            }
         }
 
         if !tensors.contains_key("lm_head.weight")
@@ -3845,6 +3864,52 @@ mod tests {
         let new_frac = frac >> 13;
         let h = ((sign << 15) | ((new_exp as u32) << 10) | new_frac) as u16;
         h.to_le_bytes()
+    }
+
+    /// EP round 29 loader fix: unsloth-style split GGUFs carry the metadata
+    /// ONLY in shard 1 — a metadata-less CONTINUATION shard must merge
+    /// (tensors only) instead of failing extract_config.
+    #[test]
+    fn test_split_gguf_shard2_without_metadata_merges() {
+        let hs = u32_metadata_bytes(64);
+        let is = u32_metadata_bytes(128);
+        let hc = u32_metadata_bytes(4);
+        let hckv = u32_metadata_bytes(4);
+        let bc = u32_metadata_bytes(2);
+        let metadata: Vec<(&str, u32, &[u8])> = vec![
+            ("llama.embedding_length", 4, &hs),
+            ("llama.feed_forward_length", 4, &is),
+            ("llama.attention.head_count", 4, &hc),
+            ("llama.attention.head_count_kv", 4, &hckv),
+            ("llama.block_count", 4, &bc),
+        ];
+        let vals: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+        let tbytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let dir = std::env::temp_dir();
+        let p1 = dir.join("tempura-test-split-00001-of-00002.gguf");
+        let p2 = dir.join("tempura-test-split-00002-of-00002.gguf");
+        // shard 1: full metadata + one tensor
+        let s1 = build_minimal_gguf(&metadata, &[("token_embd.weight", [4u64].as_slice(), 0u32, 0u64)], &tbytes);
+        std::fs::write(&p1, &s1).unwrap();
+        // shard 2: NO metadata, second tensor
+        let s2 = build_minimal_gguf(&[], &[("output.weight", [4u64].as_slice(), 0u32, 0u64)], &tbytes);
+        std::fs::write(&p2, &s2).unwrap();
+
+        let loader = GgufLoader::from_path_quantized(&p1)
+            .expect("split merge must tolerate a metadata-less shard 2");
+        let a = loader.load_tensor("model.embed_tokens.weight").unwrap();
+        let b = loader.load_tensor("model.output_norm.weight").map(|_| ());
+        let _ = b; // name mapping details vary; the tensor EXISTS:
+        let qw = loader.to_quantized_weights();
+        assert!(
+            qw.f32_tensor_names().iter().any(|n| n == "lm_head.weight"),
+            "shard-2 tensor must be present (output.weight -> lm_head.weight): {:?}",
+            qw.f32_tensor_names()
+        );
+        assert_eq!(a, vals);
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
     }
 
     #[test]
