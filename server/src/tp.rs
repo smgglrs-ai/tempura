@@ -543,6 +543,18 @@ impl TpEngine {
         }
         let t0 = std::time::Instant::now();
         let out = self.engine.forward(session, tokens, greedy)?;
+        if trace {
+            match &out {
+                StepOut::Token(t) => eprintln!(
+                    "tp-trace r0: seq={seq} sid={sid} TOKEN {t}"
+                ),
+                StepOut::Logits(l) => eprintln!(
+                    "tp-trace r0: seq={seq} sid={sid} LOGITS n={} top={}",
+                    l.len(),
+                    tempura_engine::model::argmax(l)
+                ),
+            }
+        }
         // THE SERVING-SHAPE FLUSH (round 26): this rank's forward can
         // return with in-flight writes whose NOTIFICATION AMs are only
         // flushed by THIS side's UCX worker — between requests the
