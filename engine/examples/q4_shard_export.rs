@@ -535,8 +535,10 @@ fn main() {
     );
 
     // layout
+    let mut arch_str = String::new();
     let kv_bytes: Vec<u8> = {
-        // shard 1's entire metadata section, verbatim
+        // shard 1's entire metadata section, verbatim (capturing the
+        // arch string for the composed metadata stamps below)
         let b: &[u8] = &shards[0].bytes;
         let mut o = 0usize;
         assert_eq!(rd_u32(b, &mut o), GGUF_MAGIC);
@@ -545,12 +547,17 @@ fn main() {
         let n_kv = rd_u64(b, &mut o) as usize;
         let kv_start = o;
         for _ in 0..n_kv {
-            rd_str(b, &mut o);
+            let name = rd_str(b, &mut o);
             let t = rd_u32(b, &mut o);
+            if name == "general.architecture" && t == 8 {
+                arch_str = rd_str(b, &mut o);
+                continue;
+            }
             skip_value(b, &mut o, t);
         }
         b[kv_start..o].to_vec()
     };
+    assert!(!arch_str.is_empty(), "--tp: no general.architecture in source metadata");
     let mut kv_bytes = kv_bytes;
     let mut extra_kv: u64 = 0;
     if a.tp {
@@ -558,12 +565,21 @@ fn main() {
         // `vocab_size_from_embed` heuristic would otherwise clobber the
         // (verbatim, correct) vocab_size metadata with the SLICE's row
         // count. One u32 KV: [name-len u64][name][type u32 = 4][u32 1].
+        // AND stamp the explicit vocab_size: the qwen4exp GGUFs carry
+        // NO `{arch}.vocab_size` key (the loader always derived vocab
+        // from the embedding tensor); a sliced embedding needs the
+        // number in metadata.
         const TP_EMBMark_KEY: &str = "tempura.tp.embedding_sliced";
         kv_bytes.extend_from_slice(&(TP_EMBMark_KEY.len() as u64).to_le_bytes());
         kv_bytes.extend_from_slice(TP_EMBMark_KEY.as_bytes());
         kv_bytes.extend_from_slice(&4u32.to_le_bytes());
         kv_bytes.extend_from_slice(&1u32.to_le_bytes());
-        extra_kv = 1;
+        let vocab_key = format!("{arch_str}.vocab_size");
+        kv_bytes.extend_from_slice(&(vocab_key.len() as u64).to_le_bytes());
+        kv_bytes.extend_from_slice(vocab_key.as_bytes());
+        kv_bytes.extend_from_slice(&4u32.to_le_bytes());
+        kv_bytes.extend_from_slice(&(cfg.vocab_size as u32).to_le_bytes());
+        extra_kv = 2;
     }
     let n_kv: u64 = {
         // header: [magic u32][version u32][tensor_count u64][kv_count u64]
