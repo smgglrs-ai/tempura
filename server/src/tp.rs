@@ -961,15 +961,17 @@ fn build_composed_engine(
     let chunk = tp_prefill_chunk();
     let q_env = dims.heads_loc * dims.head_dim;
     let worst_elems = chunk * q_env.max(h) + 4;
+    // the UvWire A2A per-post cap (every imm write <= 256 KiB — the R1
+    // plain-write large-burst envelope, round 29)
     let seg_bytes: usize = std::env::var("TEMPURA_TP_A2A_SEG_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(512 * 1024);
+        .unwrap_or(256 * 1024);
+    assert!(seg_bytes <= 256 * 1024, "composed: seg_bytes {seg_bytes} exceeds the UvWire imm cap");
     let a2a_slots: usize = std::env::var("TEMPURA_TP_A2A_SLOTS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(16);
-    let padding_elems = world as usize * chunk * q_env.max(h);
     let need_bytes = worst_elems * 4 + 1024;
     assert!(
         a2a_slots * seg_bytes >= need_bytes,
@@ -977,7 +979,6 @@ fn build_composed_engine(
         a2a_slots * seg_bytes,
         need_bytes
     );
-    let _ = padding_elems;
     let a2a_cfg = tp_ring::alltoall::A2aConfig {
         rank,
         world,
