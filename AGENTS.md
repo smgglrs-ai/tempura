@@ -1762,6 +1762,13 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       (203→211 tok/s); Rust PIE forces BOLT lite mode — that is the ceiling
 - [x] PGO workflow (scripts/build-pgo.sh); thin LTO only (fat LTO SIGSEGVs
       unsafe SIMD — see root Cargo.toml)
+- [x] Parallel prefill attention (SCAFFOLD SIMD R1, 2026-12-11): the CPU
+      fallback's seq>1 plain-attention rows (the ~49 s scalar slice of the
+      dense-8B's 62.6 s pp512 forward) route through the bit-identical
+      `par_attention_prefill` twin at both plain arms (f32 forward +
+      forward_quantized; contiguous cache, not-windowed, not-paged guards;
+      TEMPURA_NO_PAR_PREFILL bisect) — dispatch only, twin body untouched;
+      the trait+DualPipeline architecture is the recorded R1.5 follow-up
 
 **GPU inference (RTX 5090, Llama-3.1-8B Q4_K_M)**
 - [x] cuTile forward pass, GPU-resident KV (D→D append), fused RMSNorm,

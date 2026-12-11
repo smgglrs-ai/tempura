@@ -1,3 +1,87 @@
+**STATUS 2026-12-11 (branch `scaffold-r1` off the merged main 75a45f0:
+SCAFFOLD SIMD R1-① — THE PARALLEL PREFILL ATTENTION TWIN WIRED INTO THE
+CPU FALLBACK (dispatch-only, gated, landed before the 15:00 hard bump;
+the SCAFFOLD wave's first rung: the R0 decomposition measured the
+single-threaded scalar `naive_attention` at ~1.53 s/layer x 32 = ~49 s
+of the dense-8B's 62.6 s pp512 forward, the dominant non-GEMM slice of
+the scaffolding gap). `par_attention_prefill` (TP round 26, bit-identical
+twin of naive_attention per (batch, head, seq) item, real-model-gated
+fingerprint 5fbf433ef1a48679) now serves the fallback's seq>1
+plain-attention rows at TWO call sites — `TransformerModel::forward`'s
+f32 plain arm (already not-softcap/not-windowed/not-paged by its arm
+chain) and `forward_quantized`'s generic plain arm (explicit
+`session.paged_cache.is_none()` + `cfg.layer_sliding_window(layer)
+.is_none()` mirrors — the paged classes and the quantized SWA gap keep
+their existing arms untouched) — both behind the TEMPURA_NO_PAR_PREFILL
+OnceLock bisect with process-global atomic reachability counters; THE
+TWIN'S BODY IS UNTOUCHED (dispatch only, per the user-resolved time-
+budget decision: the trait+DualPipeline architecture is the recorded
+R1.5 follow-up; the f16kv twin is deferred; llama3-scaling separate).**
+
+- **(1) THE GATES (all laptop-local; fishtanka legs PARKED — the merge
+  agent owns fishtanka through the stop).** (a) BIT-IDENTITY at real
+  shapes: new `test_par_attention_prefill_bitexact_vs_naive` in
+  kernels (the dense-8B class 32q/8kv/128hd seq512+carry256, a fresh
+  prefill chunk seq130, the WINDOW arm Some(128), the tiny-engine
+  class 4/4/16 seq128 — every arm kv_len>=64 so the twin's internal
+  naive fallback never engages, non-vacuous) — every element
+  bit-equal; PLUS the engine-side A/B: the bisect child pair produces
+  BYTE-IDENTICAL logits fingerprints for BOTH routes with the default
+  child's counters proving the twin served every attention layer. (b)
+  kernels --lib **643/0** (was 642 + the new test), engine --lib
+  **365/0** (363 + the two new bisect tests), kernel-verify
+  **50/50**, warning-neutral (kernels 42 == the standing bar; no new
+  warnings in the touched regions); workspace battery DEFERRED at the
+  memory bar (2.0-2.5 Gi free through the round — the 12-10m
+  precedent). (c) THE BISECT CHILD-PROCESS PROOF, family convention
+  (the iq4 pair's shape): `par_prefill_bisect_child` asserts per-env
+  (armed: counters >= num_layers per route, exact 2 in the parent's
+  isolated --exact child; bisected: counters == 0) and prints
+  fingerprints; `par_prefill_bisect_wiring` spawns BOTH envs and
+  requires the fingerprints byte-identical — TWO wiring-test lessons
+  baked in: libtest's --nocapture progress line ("test <name> ... ")
+  carries NO newline, so the child's first print lands as its SUFFIX
+  (parse with contains(), not starts_with() — cost one debug round);
+  and a standalone in-suite child shares the process-global counters
+  with CONCURRENT armed tests (delta 53 vs expected 2 on the first
+  full-battery run) — the exact-count proof belongs to the isolated
+  child, the in-suite child asserts >=. (d) CROSSVAL STRICT green
+  inside the battery (TEMPURA_CROSSVAL_STRICT=1 over kernels --lib,
+  the 65 fail-closed gates, expected untouched — re-run as its own
+  pass; 643/0).
+- **(2) THE HARNESS-SHARD BILL (verify-delta at the landing commit,
+  `./scripts/verify-delta.sh HEAD~1`): 18 harnesses, all lint-ok, no
+  MANIFEST-REFUSED** — both first-touched kani-bearing files are
+  seeded per the growth rule (kernels/src/attention.rs 9 rows:
+  q/kv/batch-isolation mirrors onto naive_attention +
+  par_attention_prefill, the paged chain onto paged_row_offset,
+  alibi_slopes, par_attention_decode_paged; engine/src/model.rs 9
+  rows: embedding/lm_head onto forward+forward_quantized, the argmax/
+  greedy/logprob predicates, use_persistent_thread_path x2,
+  cache_layer_map, layer_attn_scale). The bill is the conservative
+  same-file pull (the wire fns are dispatch-only, exercised by
+  reasoning = the unit/bisect gates; the bill's kani SOLVE is the
+  fishtanka leg, parked). NOTE for the resume: the recipe prints with
+  origin/ggml-displace baked in — re-derive from the branch the merge
+  lands.
+- **(3) THE RESUME OBLIGATIONS (fishtanka, parked deliberately —
+  fishtanka is the merge agent's until the stop; defensible because
+  the twin is bit-identical BY CONSTRUCTION and its body is
+  unchanged, with the round-26 TP fingerprints standing guard):**
+  (i) the TP RE-GATES (tp-server-equivalence + the tp-gen/tp-wire
+  fingerprint set — the twin's ONLY other consumer is the arm this
+  round did not touch); (ii) the COMPOSITE MEASUREMENT — the dense-8B
+  pp512 re-run of the R0 table (tempura default arm expected to shed
+  ~49 s of the 62.6 s forward; the twin partitions items over the
+  inference pool, so expect a large-N multiple of the scalar arm at
+  8B serving shapes); (iii) the 18-harness kani solve pass behind the
+  probe-first recipe. R1.5 (the Attention-trait + DualPipeline
+  architecture for the twin — VerifiedEquivalent row + the registry
+  entry) is the recorded follow-up, along with the f16kv parallel
+  twin and the paged seq>1 gather arm (both deliberately deferred by
+  the time budget).
+
+
 **STATUS 2026-12-11 (branch `ignition` off `q4ppl` dd158cb: THE
 PREFILL-IGNITION HUNT — FIRST CULPRIT FOUND+FIXED AND GATED, SECOND
 CULPRIT CLASS PROVEN AND NARROWED, the round closed at the
