@@ -1275,8 +1275,17 @@ pub async fn completions_tp(
     }
 
     let generated = collect_tp(rx, state.request_timeout).await?;
+    // RENDER PARITY WITH MONO (r30 phase 2, found by the gate): the
+    // qwen4 greedy chains legitimately emit a specials-region EOS
+    // mid-chain (id 248044 on the 35B; the declared eos_token_id is a
+    // different id, so BOTH engines continue past it - the composed
+    // chain is BIT-IDENTICAL to mono's: 17-digit TD ladders +
+    // identical lm_head top3). mono's completions render is decode()
+    // (specials dropped); the TP chat arm keeps specials (the
+    // think-block filter contract, matching mono's chat).
+
     let full_text = tokenizer
-        .decode_keep_special(&generated)
+        .decode(&generated)
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let stop_sequences: Vec<String> = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let (text, finish_reason) = crate::api::check_stop_sequences(&full_text, &stop_sequences);
