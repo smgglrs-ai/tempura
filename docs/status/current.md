@@ -1,3 +1,37 @@
+**STATUS 2026-12-11n (branch `ggml-displace` — THE 10-DAY PAUSE CLOSE-OUT:
+the merge is ON MAIN (75a45f0 pushed to origin/main; battery green, BYU
+tally 222/301 harnesses at the merged tip + CI's own full-suite payment
+on the push), scaffold-r1 pushed with R1-① landed. Everything committed,
+pushed, hosts clean. RESUME HERE.)
+
+- THE LANDED STATE (the ledger the pause starts from): main carries the
+  ggml displacement through wave 1 + the wave-2 openers (docs/status
+  2026-12-09b..2026-12-11m); `scaffold-r1` = R1-① (the par prefill twin
+  wired into the seq>1 fallback behind TEMPURA_NO_PAR_PREFILL, all local
+  gates green, bit-identity byte-proven); docs/scaffold-simd-design.md =
+  the wave's design of record; docs/iq-tiled-design.md = the IQ wave's.
+- THE FIRST ACTIONS ON RESUME (in order): (1) the scaffold-r1 fishtanka
+  legs — the confirmatory TP re-gates (the twin body never changed; the
+  round-26 fingerprints guard it), the dense-8B pp512 composite
+  measurement (the ~46 s prize number, quiet box, the R1-① agent's
+  recorded protocol), the 18-harness verify-delta Kani pass; (2) R1-②③
+  (the vec_dot_f32 swap + AVX-512 arm; the kv-major V rewrite — both
+  reassociation class, the C-vector f32-dot oracle gap first per the
+  design doc); (3) R1.5 (the Attention trait + DualPipeline switch
+  architecture); then R2/R3/R4/R5 per the design doc's ladder.
+- THE STANDING OBLIGATIONS LEDGER: the merged-tip GPU leg (cuda ppl
+  pairings + smoke — never run; the branch's one GPU-adjacent delta is
+  the deleted cutile TQ arm); the a772 NEON re-gate; the real-model tg
+  rung; the q6k-dot-block storeback Kani boundary; the workspace battery
+  re-run on scaffold-r1 post-merge-sync; IQ-3+ (the grid formats) and
+  the IQ-2b narrow path per the IQ design doc's ladder re-prioritized
+  against the scaffold findings.
+- THE RESUME MECHANICS: origin/main is canonical; sync-merge main into
+  ggml-displace + scaffold-r1 first (10 days of other-session divergence
+  expected); the shard contract + verify-delta (scripts/verify-delta.sh
+  + kani_manifest.tsv) governs every Kani bill; the resource rules
+  stand (Kani on fishtank ONLY, ulimit-v cap, one CBMC, tenancy-checked).
+
 **STATUS 2026-12-10m (branch `ggml-displace` — THE IQ DECODE LEG: the
 IQ4_NL x Q8_0 and IQ4_XS x Q8_K AVX2 vec_dot ADMISSIONS, delivered per
 docs/iq-tiled-design.md's parallel decode leg with the six-rounds-mature
