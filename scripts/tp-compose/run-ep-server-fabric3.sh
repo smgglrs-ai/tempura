@@ -177,7 +177,12 @@ EP_STREAM=$(stream_text "$TP_PORT") || { echo "FAIL: composed streaming request 
 echo "PASS: composed streaming completion is text-identical"
 
 echo "== chat parity (non-stream + stream-vs-stream)"
-CHAT_BODY='{"model":"tp","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42}'
+# qwen4 chats thinking-ON by default - at 24 tokens the whole reply
+# lives in reasoning_content and plain "content" is EMPTY on BOTH
+# sides (gate run-5 finding: equal but un-extractable). The five-arm
+# contract needs non-empty content: disable thinking for the arm
+# (the enable_thinking passthrough the qwen4 chat integration ships).
+CHAT_BODY='{"model":"tp","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42,"enable_thinking":false}'
 MONO_CHAT=$(curl -sf "http://127.0.0.1:$MONO_PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "$CHAT_BODY" | sed -n 's/.*"content":"\([^"]*\)".*/\1/p')
 EP_CHAT=$(curl -sf "http://127.0.0.1:$TP_PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "$CHAT_BODY" | sed -n 's/.*"content":"\([^"]*\)".*/\1/p')
 if [ -z "$MONO_CHAT" ] || [ -z "$EP_CHAT" ]; then
@@ -187,7 +192,7 @@ fi
     echo "FAIL: composed chat differs from monolithic"; echo "  mono: $MONO_CHAT"; echo "  ep:   $EP_CHAT"; exit 1; }
 echo "PASS: composed chat completion is text-identical"
 
-CHAT_STREAM_BODY='{"model":"tp","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42,"stream":true}'
+CHAT_STREAM_BODY='{"model":"tp","messages":[{"role":"user","content":"'"$PROMPT"'"}],"max_tokens":'"$MAX_TOKENS"',"temperature":0.0,"seed":42,"stream":true,"enable_thinking":false}'
 chat_stream() {
     curl -sfN "http://127.0.0.1:$1/v1/chat/completions" \
         -H 'Content-Type: application/json' -d "$CHAT_STREAM_BODY" \
