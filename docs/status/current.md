@@ -284,6 +284,380 @@ semantics. Recorded in AGENTS.md alongside the other standing rules.**
   mechanical; NIXL/UCX stays the ring default); (h) Kani harnesses for
   the phase-overlap reorder-buffer invariants.**
 
+
+**STATUS 2026-12-10f (branch `q4ppl`: THE qwen4 GPU ppl DRIFT ROOT-CAUSED —
+the open question of the GPU/llama ratio's round-to-round climb
+(1.0145x → 1.0207x → 1.0236x → 1.0256x, each recorded round attributing
+its delta to "near-tie flips" without a whole-story) is CLOSED. The
+verdict: THERE IS NO MONOTONE DRIFT. The recorded progression is ONE
+real class shift (the 2026-12-08c device-resident PREFILL-arms class,
+~+0.25% nll — the ladder reproduces the surrounding eras' recorded
+values EXACTLY) plus a NOISY MEASUREMENT PROCESS recorded as one draw
+per round: rare PREFILL-IGNITION events make the qwen4 cuda arm a
+random variable (±5-10 nll per 32-chunk run today) and the same tree's
+mean shifts ±15 nll between days. The CPU reference is EXACTLY stable
+on this tree (nll 14783.4942 = the standing 6.1209, reproduced
+bit-identically by BOTH the tempura/cpu arm and the wrapper's
+TEMPURA_NO_Q4_GPU CPU fallback) — the drift was never CPU-side.)**
+
+- **(0) THE INSTRUMENT (`scripts/q4ppl/` — ladder.sh, era.sh,
+  logprob-diff.sh, chunk18-repro.sh, ignition-hunt.sh; all fishtank,
+  tmux q4ppl*).** Standing eval shape: n_ctx 512, 32 chunks, wikitext-2
+  test, 35B UD-Q4_K_M sha 735bd421; llama/cpu 6.0318 and tempura/cpu
+  6.1209 fixed references. Ladder arms (each a separate process,
+  bisect-env recorded): base ×2, NO_Q4_{GRAPH, RES, SEL_DEV, PLE_GPU,
+  MOE_ROUTE}, NO_SITED_GEMV, NO_Q4_{GDN,QSA,HC,MOE_PF_FULL}_PREFILL
+  (each + all four together), NO_Q4_MOE_GROUPED, NO_Q4_GPU, and the
+  tempura/cpu arm. Every arm's log is GUARDED on the qwen4 oxide-module
+  load line (see (5): one discarded build taught that guard).
+- **(1) THE LOAD-BEARING EVAL FACT the round started from: the ppl
+  gate is NOT prefill-only — it is ~99.6% m=1 DECODE.**
+  `engine/src/eval.rs` perplexity(): per 512-token chunk = ONE
+  257-token prefill + 254 individual m=1 decode forwards; the
+  prefill's logits score the chunk's first position, the 254 decode
+  steps score the rest. Every decode-residency round since 2026-12-05e
+  moves the ppl gate DIRECTLY through logits — and teacher-forced
+  scoring has NO argmax, so the rounds' recorded "near-tie token
+  flip" attributions could never explain nll movement as recorded
+  (a flip flips nothing when the label is fixed; nll moves only when
+  LOGITS move).
+- **(2) THE LADDER (nll/8160, single run per arm; CPU anchor
+  14783.4942; "base band" = the all-arms-on class).**
+
+  | arm | nll | delta vs base band | reading |
+  |---|---|---|---|
+  | base1 (clean) | 14865.39 | — | ignition draw, low |
+  | base2 (clean) | 14875.80 | +10.41 vs base1 | ignition draw, high |
+  | no_graph | 14873.98 | in-band | the decode graph is clean (bit-identity held) |
+  | no_res (bridge decode) | 14829.31 | −36..−47 | **resident decode ≈ +0.25% vs bridge** |
+  | no_sel_dev | 14853.46 | −12..−22 | marginal (≥ noise) |
+  | no_ple_gpu | 14883.97 | in-band | ≈ neutral at this resolution |
+  | no_moe_route | 14868.98 | in-band | routing ulp class below noise |
+  | no_sited | 14864.03 | in-band | sited-GEMV bit-identity held |
+  | no_gdn_pf | 14831.47 | −34..−44 | **device GDN prefill real at scale** |
+  | no_qsa_pf | 14852.11 | −16 | marginal |
+  | no_hc_pf | 14807.92 | −57..−68 | largest single prefill arm |
+  | no_moe_pf | 14830.64 | −35..−45 | real |
+  | no_all_pf (4 off) | 14812.96 | −53..−63 | **ppl 6.1430 = the 12-07 qwen4fin record EXACTLY** |
+  | no_moe_grouped | 14825.84 | −41..−51 | grouped decode arm real |
+  | no_q4_gpu (CPU fallback) | 14783.4942 | −82..−92 | **EXACTLY the CPU arm, same digits** |
+  | tempura/cpu | 14783.4942 | — | **the standing 6.1209 anchor, EXACT** |
+
+  NOT additive: peeling all four prefill arms ≈ peeling HC alone —
+  the arms share the resident state carrier; single-run noise
+  (±5-10, see (3)) bounds the resolution. REPRODUCIBILITY ANCHORS:
+  no_res reproduces the 12-05d record 6.1553 EXACTLY, no_all_pf the
+  12-07 record 6.1430 EXACTLY — the ladder re-walks the recorded
+  history and MEASURES the fixed classes behind it: the most-host GPU
+  stack sits ≈ +13 nll over CPU (the 12-05b 6.1237 class = the
+  Q6K-requant + Q8_1-vs-registry activation classes, 12-05b's own
+  "per-expert-vs-CPU 1.6e-2" note), and the all-arms-on class sits
+  ≈ +88 over CPU (+0.6%/token) — the stacked 12-05e→08c residency
+  classes. The tiny-config on-vs-off gates (logits ≤1e-3) documented
+  at each residency round are NOT contradicted: they pin correctness;
+  a 1e-3-band logit class accumulated over 8128 decode steps IS a
+  +0.1-0.3% nll class — the gates measure the wrong scale for nll,
+  which is why every round's "honestly above the standing class"
+  note kept being surprised.
+- **(3) THE NOISE — the mechanism behind every unattributed round
+  delta: the cuda arm is RUN-TO-RUN NONDETERMINISTIC.** Same tree,
+  same binary, clean env, back-to-back: base1 14865.39 vs base2
+  14875.80 (+10.41). Per-chunk trajectories show it is NOT gradual:
+  31/32 chunks agree bit-exactly (to printed precision); exactly 4
+  chunk-SESSIONS (1, 3, 18, 30) contribute discrete deltas (+4.65
+  +3.94, +2.47, −0.64). A per-position logprob dump pair localized
+  THE IGNITION: it starts at the session's STEP 0 — the PREFILL
+  forward's logits differ by Δlp +0.134 at one position, and all 255
+  subsequent decode steps of that session ripple with decaying
+  deltas (state poisoning: the divergent prefill wrote a subtly
+  different session state). Runs 2 and 3 of the same serial batch
+  SHARED chunks 1+3 identically vs run 1, then owned different
+  later chunks — the stale-device-memory signature (buffers
+  inherited from the previous process while allocation histories
+  coincide, then diverging). A reduced chunk-18 setting (offset 17,
+  2 chunks) reproduced the same signature on the 6th pair (509/510
+  positions, Δlp +0.081 at step 0) — under GPU contention from a
+  concurrent bench; 13 quiet pairs (5 plain + 8 instrumented with
+  NO_Q4_GRAPH=1 + TEMPURA_Q4_RES_CMP's eager per-stage ladder) were
+  all clean. The 2026-12-09 qwen4oom round measured 4x8-sum ==
+  single-process EXACTLY (zero ignitions over 5 solo runs and
+  recorded as "deterministic within-tree"); today the same tree
+  ignites — the trigger is ENVIRONMENTAL (allocation/driver memory
+  recycling state, plausibly incl. other processes' GPU churn),
+  which is exactly why same-day bit-identity gates kept passing
+  while between-day records moved. THE DAY-SHIFT, the decisive era
+  evidence: worktrees of the two RECORDED trees re-measured today
+  flip the recorded order — qwen4oom f4f2752 (recorded 14854.25
+  twice-exactly): 14873.23 / 14873.40 / 14865.98; qsa0fix ee32d5d
+  (recorded 14870.14): 14858.68 / 14868.80 / 14877.15 — the
+  distributions fully overlap; the recorded +15.9 "near-tie
+  token-flip class" progression between those rounds does not exist
+  as a code effect (their diff — a server admission guard + a
+  position-0 panic fix — was claimed disjoint correctly at the time;
+  the BOX moved ±15 nll under them).
+- **(4) THE VERDICT on the recorded question ("converged ~1.025x or
+  open-ended?"). FALSE PREMISE — the deceleration was
+  regression-to-noise.** The all-arms-on class measures 6.180-6.190
+  on today's box (≈1.025x llama stays the honest number; the 1.10
+  gate passes) and its composition is now measured: +13 fixed
+  requant/act-quant floor, the resident-decode + device-prefill
+  classes ~+75 combined (strongly overlapping through shared state
+  carriers), plus the ±5-10 draw noise and ±15 day-shift. No
+  CPU-path change: the CPU arm and the NO_Q4_GPU fallback both
+  reproduce 14783.4942 EXACTLY. As a by-product the whole recorded
+  12-04→12-08 swing (6.1607 → 6.1237 → 6.1440 → 6.1553 → 6.131 →
+  6.1430 → 6.138) is now readable as one real laye- class per
+  residency step plus draws — each single-run record carried an
+  unstated ±5-15 nll (±0.03-0.1%) error bar.
+- **(5) THE FRESH-WORKTREE PTX TRAP (cost one discarded build; now
+  documented + guarded).** In a fresh checkout
+  `tools/oxide-gemv-q4k/oxide_gemv_q4k.ptx` is ABSENT (untracked,
+  regenerable via cargo oxide build) — kernels/build.rs's
+  ensure_ptx_file writes an EMPTY out-dir file, include_bytes! bakes
+  it in, and `OxideQ4kGemv::try_load` (kernels/src/
+  oxide_q4k_gemv_host.rs ~line 250) returns None at the empty-embed
+  gate BEFORE attempting the HAND-WRITTEN sm120 modules — ALL q4k
+  GPU kernels silently vanish: the qwen4 upload drops to q4k=12288 /
+  38.68 GB device (healthy: 12336 / 50.06 GB), m>1 prefill falls to
+  per-GEMM cuTile-JIT tile kernels, and the arm runs ~40x slower IN
+  A DIFFERENT NUMERICS CLASS with zero warnings (caught only via a
+  gdb backtrace in cuStreamSynchronize + the upload-count diff). The
+  out-dir file is STICKY once written empty (ensure_ptx_file returns
+  early; include_bytes! changes never trigger recompiles) — copying
+  the crate-root PTX afterwards does NOT fix it; the kernels
+  fingerprints must be cleared. q6k has an independent file-load
+  path and survives the empty embed; q4k's hand-written sm120 set
+  does NOT. MITIGATIONS THIS ROUND: (a) every scripts/q4ppl/ run
+  asserts the `oxide-gemv-q4k: loaded sm_120 v4 PTX` line on every
+  arm (missing = INVALID arm); (b) the trap + fix protocol recorded
+  in kernels/AGENTS.md; (c) recorded follow-ups: the
+  loader-independence fix (attempt the hand-written sm120 modules
+  even when the oxide core embed is empty — needs restructuring
+  try_load's non-optional core fields, not a safe quick edit) and
+  ppl-gate.sh failing closed on the missing line for cuda arms.
+- **(6) RECORDED FOLLOW-UPS (priority order): (a) THE PREFILL
+  IGNITION — the round's real bug find; it violates the
+  determinism-by-design principle (the qwen4 cuda ppl arm is
+  currently a draw, not a measurement) and every recorded qwen4 GPU
+  ppl number before today carries an unstated ±5-15 nll error bar.
+  Signature + kit: run-pair per-position logprob dumps
+  (scripts/q4ppl/logprob-diff.sh), first diff at the session's
+  step 0 (prefill logits, Δlp ~0.1 on ONE token), an
+  all-255-positions ripple in that session, rate 0-4 events per
+  32-session run depending on environment (zero under the 12-09
+  solo box, present today under other-session load, reproduced once
+  under deliberate concurrent GPU churn in scripts/q4ppl/
+  chunk18-repro.sh pair 6); the instrumented capture is
+  scripts/q4ppl/ignition-hunt.sh (eager + TEMPURA_Q4_RES_CMP
+  per-stage ladder + full prefill-logits dump, ready to diff the
+  two sides' stage norms at the first igniting pair). Primary
+  suspects: pooled-buffer pad-tail/prefix reuse relying on
+  creation-time zero-fills (q4_pad_operand is keyed by PAD only,
+  with a >16-sizes clear() that DROPS buffers live captured graphs
+  may still reference) and any read of recycled cudaMallocAsync
+  memory zero-filled only at creation. (b) The (5c)
+  loader-independence fix. (c) A ppl-gate error-bar protocol:
+  until (a) is fixed, record the qwen4 cuda arm as an N≥3-run mean
+  ± spread, never single-draw — the standing "4x8 == single exact"
+  pair checks were same-day draws and say nothing about across-day
+  stability.**
+
+**STATUS 2026-12-10d (branch `compact`: THE LIVELOCK ROUND'S
+STRUCTURAL FOLLOW-UP LANDED — KV-POOL COMPACTION. Fragmented pools now
+admit/grow VIA A SINGLE-VICTIM RELOCATION instead of deferring: the
+planner picks the smallest relocatable live run with a hole that fits
+it and a strictly-coalescing yield, the engine moves it with one
+stream-ordered D2D pass between forwards. Modeled FIRST (TLA+:
+BatchScheduler gained a concrete page universe, heterogeneous run
+classes, contiguity-gated Admit/SwapIn, the Compact action + the
+FailSwapped stall arm — TLC-clean AND non-vacuous after the coverage
+check caught the uniform-length v1), implemented (plan_compaction /
+alloc_exact_at / relocate_to, cost-aware trigger on the exact
+deferral signature), measured (342-764 GB/s; a worst-case
+serving-shape copy is 167-468 µs = ≤2% of one decode tick — cheaper
+than a SINGLE deferral tick, so the after=1 anti-churn gate is
+strictly conservative), and gated end-to-end (kv-swap A/B f16+e4m3
+byte-identity, the 8B c=8 ctx-8192 sweep with 15 organic compactions
+and a 31 KB log vs the base's 22.9M lines, suites 376/0 + 354/0 +
+85/0 + 82/0, Kani green).)**
+
+- **(0) THE MODEL FIRST (tla/BatchScheduler.tla + .cfg — extended in
+  place, evolved, not scrapped).** The scheduler model now carries a
+  CONCRETE page universe: `owner[p]` per page (sentinel `FREE_PAGE` —
+  the string exists because TLC's frontend cannot parse `-1` in all
+  positions), one contiguous run per running sequence, and
+  HETEROGENEOUS run classes (SMALL_RUNS/{r1,r4} at SMALL_LEN=1 page,
+  LARGE at 2; PAGE_COUNT=10). Admit/SwapIn are CONTIGUITY-gated per
+  the waiter's own class length (the fungible-counter abstraction was
+  the standing model's honest-if-gated fiction; now the count-vs-run
+  gap the livelocks logged is a model STATE). `Compact(r, p)`
+  relocates one live run to a free location with the implementation's
+  exact policy guards: a queued/preempted/swapped waiter blocked by
+  fragmentation, and a STRICTLY-increasing LargestFreeRun (the
+  anti-churn filter; strict increase bounds consecutive compactions,
+  so WF(CompactAction) restores Admit/SwapIn enabledness wherever a
+  compacting move EXISTS — where none does, the new `FailSwapped` arm
+  resolves the wait, honest to the engine: the stall timeout keys on
+  the request payload, not the scheduler state, so SwappedEventually
+  Resumes' resolution set gains `failed`). INVARIANTS:
+  PagesWellFormed (page conservation via the class-sum identity —
+  forces pairwise-disjoint runs = no double-allocation; every running
+  sequence owns exactly one contiguous whole run = no session loses
+  tokens). RESULTS: TLC clean — 274,614 distinct states / depth 17 /
+  all invariants + BOTH liveness properties; action coverage
+  NON-VACUOUS: Compact 4104 firings, FailSwapped 360, FailWaiting
+  35,678. Two model lessons, load-bearing (recorded in the module):
+  (a) the FIRST CUT used one uniform run length and TLC coverage came
+  back Compact 0:0 — with uniform runs every state fragmented enough
+  to block admission has no hole fitting ANY victim; compaction is
+  only meaningful with heterogeneous sizes (the real allocator's
+  victims are smaller runs), (b) TLC cannot evaluate a primed
+  CHOOSE-bearing operator or a primed variable passed as a parameter
+  (`owner'` as `f` → "owner is either undefined") — the geometry
+  operators are parameterized by the PLACEMENT function and Compact's
+  guard evaluates the computable CANDIDATE placement
+  (`LargestRunIn(MoveRun(r, b, p)) > LargestRunIn(owner)`), no primed
+  values in guards at all.
+- **(1) THE IMPLEMENTATION.** `PageRunAllocator::plan_compaction`
+  (pure): smallest-untried-victim selection + smallest-fitting-hole
+  selection, each candidate simulated on a CLONE (alloc_exact_at the
+  destination, free the victim, check largest ≥ need) — NO
+  Vec::sort anywhere: the first Kani attempt hung in CBMC on
+  slice::sort's median3_rec recursion (the standing CBMC-hostility
+  lesson applies to the std sort too), so the policy orders are plain
+  selection loops over fixed-capacity arrays. `alloc_exact_at`
+  carves an exact run (left/right remainders, split-slot handling).
+  `CutileKvCache::relocate_to` moves a run: stream-ordered D2D of the
+  live prefix per layer/K/V (the realloc arm's copy loop, now the
+  shared `d2d_move_live_prefix`), frees the old run, updates
+  base/run/capacity_gen (captured graphs re-capture via the existing
+  capacity-gen check), drops the cached block table. The ENGINE
+  (`server/src/engine_task.rs`): `try_compaction` collects resident
+  victim runs (budget-filtered by `live_copy_bytes`), plans, reserves
+  the EXACT target, relocates, and logs `[compact]` (bytes, µs, GB/s)
+  — then the caller retries. TRIGGER = the exact deferral signature
+  (`need <= free count, largest < need`) on the growth path
+  (ensure_capacity_with_eviction), the admission-requeue path, and
+  the swap-in path; COST-AWARE via `growth_deferrals` (per-id streak:
+  cleared on any success, removed at retirement) — compaction fires
+  only after `TEMPURA_KV_COMPACT_AFTER` (default 1) consecutive
+  deferrals; the requesting session itself may be the victim (its
+  relocation coalesces neighbors — a move the growth-realloc arm
+  cannot express); `TEMPURA_KV_COMPACT_MAX_MB` (default 1024) caps
+  the copy budget; `TEMPURA_NO_KV_COMPACT=1` bisects; the swap-in
+  path skips the streak (a swapped client already paid an eviction
+  and is ITL-stalled — deferral buys nothing there). Swap-in keeps
+  the oversubscription guard + solo floor AFTER a compaction pass,
+  and a failed move releases the reserved target (no page leak).
+- **(2) THE COST ACCOUNTING (fishtank, RTX 5090, f16 pool at
+  Llama-8B serving geometry — 32 layers × kv_dim 1024 = 128
+  KiB/token; `relocate_cost_probe`, engine `--ignored` test,
+  sync-inclusive): 64 MiB in 196 µs (342 GB/s), 256 MiB in 362 µs
+  (741), 1 GiB in 1404 µs (764 — the device's D2D ceiling; small
+  copies are launch-bound). SERVING-SHAPE victims from the 8B sweep
+  logs: 26-137 MB in 167-468 µs per event. THE CROSSOVER: a decode
+  tick is ~21 ms, so ANY realistic compaction copy (≤0.5 ms) costs
+  less than ONE deferral tick — the measured verdict is that
+  compaction pays even at after=0; the shipped default (after=1,
+  spend one cheap deferral first) is therefore strictly
+  conservative anti-churn, not a cost requirement. The first
+  telemetry cut printed enqueue-only µs (165 µs "per 65 MB" = 395
+  TB/s absurdity) — relocated copies are async; the tick's real cost
+  is the device copy, so the telemetry now synchronizes and measures
+  the stream, not the launch loop.
+- **(3) THE GATES (evidence, with the two honest audit notes).**
+  - TLC: clean (above) + coverage non-vacuous. Two intermediate
+    models were REJECTED by the method itself (coverage 0:0; the
+    primed-CHOOSE crash) — recorded so the next extension starts
+    from the right shape.
+  - Suites (fishtank): engine 376/0 (cutile,oxide-gemv, release,
+    --test-threads=1 — includes the NEW GPU test
+    `test_relocate_to_compaction_bit_identity`: fragmented 256-page
+    pool, planning + exact-target reservation + relocation, device
+    bits IDENTICAL before/after, page count conserved, the promised
+    32-run allocable at the end); engine default 354/0; server
+    cutile release 85/0 (includes the compaction_wanted policy pins
+    on the logged signatures); server default 82/0; allocator unit
+    tests 11/11 (carve/split, mid-run exact carve bounds,
+    smallest-victim, smallest-fit, no-move-helps-None).
+  - Kani (`--harness`-targeted, fishtank, MemoryMax=32G caps):
+    `plan_compaction_executable_and_conserving` (the plan allocates,
+    conserves pages, keeps the free list well-formed, delivers its
+    coalescing promise) and `alloc_exact_at_bounds_and_conserving` —
+    both VERIFICATION SUCCESSFUL, real exit 0. **AUDIT NOTE 1
+    (invocation): the first "runs" of these harnesses WERE PHANTOM —
+    plain `systemd-run` does not inherit the working directory (the
+    units died in <1 s in $HOME, "could not find Cargo.toml") and
+    `$?` was the unit START code; the logs held only the unit
+    banner. THE FIX, now the rule for every capped run:
+    `systemd-run --user --pipe --same-dir -p MemoryMax=32G -p
+    MemorySwapMax=0 timeout <T> cargo kani ...` and REQUIRE a
+    "successfully verified harnesses" line (never a bare RC) in the
+    log before recording anything.** AUDIT NOTE 2: the first
+    plan_compaction harness genuinely hung in CBMC on
+    slice::sort's median3_rec — fixed in source (selection loops),
+    not by bounds-fudging.
+  - kv-swap-ab-validate (the standing corruption bar): f16 PASS
+    6/6 clients byte-identical, 3 swaps exercised; e4m3 PASS 6/6,
+    3 swaps. kv-swap-ab-mini ×2: A1==A2==B byte-identical, swap
+    evidence present. The compaction machinery moved KV in these
+    runs and byte-identity held (the mini's serve-B coalesced via a
+    compaction in the v1-era validate logs: `[compact] moved ...
+    32 pages, base 160 -> 0`).
+  - THE LIVELOCK BATTERY: 8B Q4_K_M wikitext c=8 ctx-8192 (the
+    pressure point): **65 successful / 0 errored / 12 cut at
+    max_duration (77 req), TTFT p50 535 ms, ITL p50 29.3 ms** —
+    healthy (the round's fixed-class record: 39/40, TTFT p50 583
+    ms; the base livelock: 22.9M deferral lines, 8/26 hung). The
+    serve log is the discrimination: **15 organic `[compact]`
+    events** (32-to-66-page victims, 26-137 MB, 167-468 µs), a
+    HANDFUL of rate-limited deferral/requeue lines (10 requeue + 2
+    growth-deferral floors), and the residual no-progress requests
+    failed CLEANLY via the untouched stall timeout (503/SSE-error,
+    full retirement) — 31 KB of log, no storm, no panic. Box
+    contention caveat: load 9-14 through the window (the other
+    session's batteries); a first v1 sweep run under self-inflicted
+    load-20 (cuda kani in parallel) was DISCARDED per the
+    within-window rule.
+  - Hybrid c=4 (Bonsai-2-4B, wikitext): **NOT compaction
+    territory — a PRE-EXISTING v1 assert, NULL-CONTROL PROVEN.**
+    Both the branch and the parent ee32d5d (built and swept
+    identically, same window) panic the engine thread at
+    `forward_batch_decode: hybrid models: batch decode is
+    v1-unsupported` the moment two hybrid sessions are decode-ready
+    in one tick (m=2), 2 successful / 198 errored EACH — byte-for
+    byte the same failure. The livelock round's 24/24 was a
+    24-request mix that never co-scheduled two decodes; the
+    current 200-row wikitext derivation does. No regression from
+    this round; the engine-thread panic-isolation gap (the
+    recorded open item) is what turns it into 198 errors.
+    Re-verified untouched: advice-level panic/repro artifacts at
+    scripts/ remain the same shape as the qwen4oom round's.
+  - Stall-timeout semantics: `stalled_ids`/`doomed`/`stall_log`
+    code untouched; the sweep exercised the failure path end-to-end
+    (clean 503/SSE errors); the swapfix regression's pins
+    (swap_in_admissible tests) pass in the 85/0.
+- **(4) RESIDUALS / FOLLOW-UPS (recorded).** (a) the HTTP layer's
+  `acquire_slot` still admits eagerly (pre-existing, batch-slot-
+  capped, pool-blind — compaction makes the engine-side recovery
+  stronger but the swapped-first enforcement question stands);
+  (b) hybrid m>1 decode + engine-thread panic isolation (pre-
+  existing, this round proved the null control); (c) plan_
+  compaction tries single victims only — a full slide compact that
+  reorders ALL live runs is the lever if a single move ever proves
+  insufficient on a real workload (TLC models it as repeated
+  single moves; fine); (d) a [compact]-event counter on /metrics
+  is a small wiring follow-up. WORKFLOW NOTE (honesty): mid-round
+  an over-broad `pkill -f tempura-compact` on fishtank took down
+  the SHARED tmux server (all sessions, including the other
+  session's) — the rule it broke: kill by PID/unit, never by
+  pattern that can match the server's children; the other session
+  respawned via nohup. ALSO fixed this round: the compaction GB/s
+  telemetry divisor (µs→s is 1e-6, not 1e-3 — first cut printed
+  1000x-inflated bandwidths).
+
+
+
 **STATUS 2026-12-10e (MERGE — THE UVWIRE / CRITERION (c) LANDED ON MAIN at
 f34c079, --no-ff after THREE sync cycles + the orchestrator-sequenced wait
 for the parallel tp-pad merge to land first). main moved three times
@@ -452,6 +826,7 @@ UvWire criterion-(c) merge (origin/tp-uverbs-wire / tp-uvwire-merge)
 is NOT on main as of this merge — the next merge agent must fold it.**
 
 **STATUS 2026-12-10c (branch `qsa0fix`: THE benchmig ROUND'S qwen4
+n_visible=0 BLOCKER FIXED — bench-real-model's position-0 probe and the
 n_visible=0 BLOCKER FIXED — bench-real-model's position-0 probe and the
 1-TOKEN-PROMPT SERVING SHAPE both work; the qwen4-35B bench baseline
 SEEDED + independently validated. The panic was real and user-facing:

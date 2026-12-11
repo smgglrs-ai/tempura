@@ -59,6 +59,50 @@ fn swap_in_admissible(
         || (resident_pages == 0 && largest_free_run >= want_pages)
 }
 
+/// KV-pool compaction trigger policy (2026-12-10, the livelock round's
+/// structural follow-up -- "fragmentation still occasionally defers a
+/// growth").  Fire ONLY on the exact deferral signature the livelock
+/// round logged (`need N pages, F free, largest contiguous run L` with
+/// N <= F but L < N: the TOTAL free pages suffice, no contiguous run
+/// does) AND only after `deferrals` consecutive failed attempts >=
+/// `after` -- the cost-aware term: one deferral tick (~ms) is cheaper
+/// than any compaction copy, so the first deferral is free and only a
+/// PERSISTING deferral escalates to compaction (TEMPURA_KV_COMPACT_
+/// AFTER, default 1; 0 = compact on the first signature).  Where no
+/// strictly-coalescing move exists the planner returns None and the
+/// engine defers/stalls exactly as before (the TLA+ model's
+/// FailWaiting edge covers this state).
+#[cfg(feature = "cutile")]
+fn compaction_wanted(
+    need_pages: usize,
+    free_pages: usize,
+    largest_free_run: usize,
+    deferrals: u32,
+    after: u32,
+) -> bool {
+    // The signature: count suffices, contiguity does not.
+    need_pages <= free_pages && largest_free_run < need_pages && deferrals >= after
+}
+
+/// TEMPURA_KV_COMPACT_AFTER: consecutive deferrals before compaction
+/// becomes eligible (0 = first signature).
+#[cfg(feature = "cutile")]
+fn compaction_after_deferrals() -> u32 {
+    std::env::var("TEMPURA_KV_COMPACT_AFTER")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1)
+}
+
+/// Pages a fresh 256-token admission run asks of the pool (256 tokens
+/// + the +16-page growth margin -- mirrors
+/// [`tempura_engine::cutile_kv_cache::CutileKvCache::new_pooled`]).
+#[cfg(feature = "cutile")]
+fn pages_for_256_run() -> usize {
+    tempura_engine::cutile_kv_cache::CutileKvCache::pages_for_tokens(256)
+        + tempura_engine::cutile_kv_cache::CutileKvCache::GROWTH_HEADROOM_PAGES
+}
+
 fn stalled_ids(
     progress_watch: &HashMap<String, (usize, std::time::Instant)>,
     payloads: &HashMap<String, EngineRequest>,
@@ -373,6 +417,22 @@ pub struct EngineTask {
     /// into `EngineEvent::Error` + retirement -- the failure path that
     /// was missing (requests used to hang forever).
     doomed: Vec<(String, String)>,
+    /// CONSECUTIVE failed growth/admission attempts per request id
+    /// (the compaction trigger's cost-accounting: the FIRST deferral
+    /// is cheaper than any compaction copy, so compaction only fires
+    /// once a deferral has actually persisted -- TEMPURA_KV_COMPACT_
+    /// AFTER, default 1).  Cleared the moment a growth/admission
+    /// succeeds.
+    #[cfg(feature = "cutile")]
+    growth_deferrals: HashMap<String, u32>,
+    /// Compaction telemetry (cost accounting): events, copied bytes,
+    /// elapsed µs -- reported in the sched-debug dump.
+    #[cfg(feature = "cutile")]
+    compact_events: u64,
+    #[cfg(feature = "cutile")]
+    compact_bytes: u64,
+    #[cfg(feature = "cutile")]
+    compact_us: u64,
 }
 
 impl EngineTask {
@@ -461,6 +521,14 @@ impl EngineTask {
             progress_watch: HashMap::new(),
             last_stall_log: HashMap::new(),
             doomed: Vec::new(),
+            #[cfg(feature = "cutile")]
+            growth_deferrals: HashMap::new(),
+            #[cfg(feature = "cutile")]
+            compact_events: 0,
+            #[cfg(feature = "cutile")]
+            compact_bytes: 0,
+            #[cfg(feature = "cutile")]
+            compact_us: 0,
         }
     }
 
@@ -647,9 +715,12 @@ impl EngineTask {
                 .sum();
             eprintln!(
                 "[sched-debug] pool free={free} largest={largest} total={total} {sched_state} \
-                 | orphans={} ({} pages)",
+                 | orphans={} ({} pages) | compact events={} bytes={} us={}",
                 orphaned.len(),
-                orphan_pages
+                orphan_pages,
+                self.compact_events,
+                self.compact_bytes,
+                self.compact_us
             );
         }
     }
@@ -706,6 +777,141 @@ impl EngineTask {
         }
     }
 
+    /// Attempt ONE single-victim compaction pass (2026-12-10, the
+    /// livelock round's structural follow-up): ask the pool's planner
+    /// for the live run whose relocation into an existing hole
+    /// coalesces a `need_pages`-contiguous run, then execute it --
+    /// stream-ordered D2D copy of the victim's live prefix, exact-run
+    /// allocation per the plan, atomic run/bookkeeping update on the
+    /// engine thread (between forwards: no kernel ever observes a
+    /// half-moved run; the copies are ordered behind every prior read
+    /// and ahead of every later use on the same stream).
+    ///
+    /// Victims: every RESIDENT session's run except the protected
+    /// ones (the sessions whose growth triggered this); the REQUESTER
+    /// itself may be the chosen victim when allow_requester is set
+    /// (moving the growing session into a hole so its neighbors
+    /// coalesce is a legitimate relocation the growth-realloc arm
+    /// cannot express).  The planner picks the SMALLEST relocatable
+    /// victim (cheapest copy) with a strictly-coalescing yield -- it
+    /// never returns a churn move.  Returns true when a relocation
+    /// happened and the caller should retry its allocation.
+    #[cfg(feature = "cutile")]
+    fn try_compaction(
+        &mut self,
+        need_pages: usize,
+        protect: &[String],
+        allow_requester: Option<&str>,
+    ) -> bool {
+        if std::env::var("TEMPURA_NO_KV_COMPACT").as_deref() == Ok("1") {
+            return false;
+        }
+        let Some(pool_arc) = self.kv_pool.clone() else {
+            return false;
+        };
+        let budget_mb: f64 = std::env::var("TEMPURA_KV_COMPACT_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(1024.0);
+        // Candidate victim runs: resident sessions, not protected (the
+        // requester is allowed through `allow_requester`).
+        let mut candidates: Vec<(String, tempura_engine::gpu_page_pool::Run, u64)> = Vec::new();
+        for (id, kv) in self.kv_caches.iter() {
+            if kv.run_pages() == 0 {
+                continue; // swapped/dedicated: nothing to move
+            }
+            if protect.contains(id) && allow_requester != Some(id.as_str()) {
+                continue;
+            }
+            let bytes = kv.live_copy_bytes() as f64;
+            if budget_mb > 0.0 && bytes > budget_mb * 1_048_576.0 {
+                continue; // over budget: deferral is cheaper than this copy
+            }
+            candidates.push((
+                id.clone(),
+                tempura_engine::gpu_page_pool::Run {
+                    start: kv.base_page(),
+                    pages: kv.run_pages(),
+                },
+                bytes as u64,
+            ));
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        let plan = {
+            let Ok(pool) = pool_arc.lock() else {
+                return false;
+            };
+            let runs: Vec<tempura_engine::gpu_page_pool::Run> =
+                candidates.iter().map(|(_, r, _)| *r).collect();
+            pool.plan_compaction(&runs, need_pages)
+        };
+        let Some((victim_run, target_run)) = plan else {
+            return false; // no strictly-coalescing single move: defer as today
+        };
+        let Some((victim_id, _, copy_bytes)) =
+            candidates.iter().find(|(_, r, _)| *r == victim_run).cloned()
+        else {
+            return false;
+        };
+        // Execute: reserve the EXACT planned destination, then move the
+        // victim's live prefix into it (stream-ordered) and free the old
+        // run.  The engine is single-threaded here; the pool lock cannot
+        // race between plan and alloc.
+        let target = {
+            let Ok(mut pool) = pool_arc.lock() else {
+                return false;
+            };
+            pool.alloc_pages_exact(target_run.start, target_run.pages)
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        let t0 = std::time::Instant::now();
+        let moved = match self.kv_caches.get_mut(&victim_id) {
+            Some(kv) => kv.relocate_to(target).is_ok(),
+            None => false,
+        };
+        if moved {
+            // The D2D copies are ASYNC -- synchronize so the telemetry
+            // reports the COPY the stream actually performs (what the
+            // next forward waits on), not the enqueue.  This is also
+            // the honest stall: relaunching decode over a half-copied
+            // run would read stale pages (the copies are stream-ordered,
+            // so correctness never depends on this sync -- only the
+            // measurement and the next forward's head do).
+            if let Some(kv) = self.kv_caches.get(&victim_id) {
+                let _ = kv.snapshot_stream().synchronize();
+            }
+        }
+        if !moved {
+            // Undo the reservation so the failed move cannot leak pages.
+            if let Ok(mut pool) = pool_arc.lock() {
+                pool.free_pages_alloc(target);
+            }
+            eprintln!("[engine] compaction move failed for {victim_id}; target released");
+            return false;
+        }
+        let us = t0.elapsed().as_micros() as u64;
+        self.compact_events += 1;
+        self.compact_bytes += copy_bytes;
+        self.compact_us += us;
+        eprintln!(
+            "[compact] moved {victim_id} ({} pages, base {} -> {}) to coalesce a \
+             {need_pages}-page run: {copy_bytes} bytes in {us} µs ({:.2} GB/s)",
+            victim_run.pages,
+            victim_run.start,
+            target.start,
+            if us > 0 {
+                copy_bytes as f64 / (us as f64 * 1e-6)
+            } else {
+                0.0
+            }
+        );
+        true
+    }
+
     /// Ensure the run for `id` can hold `tokens`; on pool exhaustion,
     /// swap out a scheduler-selected victim (never one of `protect`) and
     /// retry.  Returns false when no victim can satisfy the growth (the
@@ -725,7 +931,12 @@ impl EngineTask {
                 return false;
             };
             match kv.try_ensure_capacity(tokens) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    // Progress: the consecutive-deferral streak that gates
+                    // compaction resets (2026-12-10).
+                    self.growth_deferrals.remove(id);
+                    return true;
+                }
                 Err(tempura_engine::cutile_kv_cache::EnsureCapacityError::Kernel(e)) => {
                     eprintln!("[engine] KV run growth kernel failure for {id}: {e}");
                     return false;
@@ -743,6 +954,31 @@ impl EngineTask {
                             ),
                         ));
                         return false;
+                    }
+                    // COMPACTION FIRST (2026-12-10, the livelock round's
+                    // structural follow-up): on the fragmentation
+                    // signature -- enough total free pages, no contiguous
+                    // run -- a single relocation can unblock the growth
+                    // WITHOUT evicting anyone (swap-out costs a D2H of the
+                    // whole live prefix + eventually an H2D back; a
+                    // compaction copy stays on-device).  Cost-aware: only
+                    // after the deferral has persisted
+                    // (TEMPURA_KV_COMPACT_AFTER consecutive failures) --
+                    // the first deferral tick is cheaper than a copy.
+                    let deferrals = {
+                        let e = self.growth_deferrals.entry(id.to_string()).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+                    if compaction_wanted(
+                        info.need_pages,
+                        info.free_pages,
+                        info.largest_free_run,
+                        deferrals,
+                        compaction_after_deferrals(),
+                    ) && self.try_compaction(info.need_pages, protect, Some(id))
+                    {
+                        continue; // retry the growth against the coalesced pool
                     }
                     if !self.evict_one(protect) {
                         self.stall_log(
@@ -795,7 +1031,23 @@ impl EngineTask {
             // contiguous run, so the COUNT of free pages is not the
             // relevant quantity (fragmentation signature).
             if self.pool_largest_free_run() < Self::pages_for(want) {
-                break; // pool still tight; higher-priority candidates first
+                // A swapped session is the SLOW path (its client is
+                // already ITL-stalled and a swap-out was already paid) --
+                // so unlike the growth path there is no deferral streak:
+                // when the count suffices but no contiguous run does,
+                // attempt ONE compaction pass immediately, then re-check
+                // before deferring (2026-12-10).  The oversubscription
+                // guard below still applies after a successful pass.
+                let want_pages = Self::pages_for(want);
+                if self.pool_free_pages() >= want_pages
+                    && self.try_compaction(want_pages, &[], None)
+                    && self.pool_largest_free_run() < Self::pages_for(want)
+                {
+                    break;
+                }
+                if self.pool_largest_free_run() < want_pages {
+                    break; // pool still tight; higher-priority candidates first
+                }
             }
             // Aggregate oversubscription guard (anti-thrash) with the
             // solo floor: see swap_in_admissible -- the headroom term
@@ -2376,25 +2628,65 @@ impl EngineTask {
                     match run {
                         Some(kv) => {
                             self.kv_caches.insert(id.clone(), kv);
+                            // Admission succeeded: the deferral streak that
+                            // gates compaction resets (2026-12-10).
+                            self.growth_deferrals.remove(&id);
                         }
                         None => {
-                            // Still too tight -- requeue (the
-                            // payload stays parked until a later admit;
-                            // the stall timeout fails it if this ever
-                            // becomes permanent).
-                            self.stall_log(
-                                &id,
-                                format!(
-                                    "KV pool full at admission of {id} (largest \
-                                     contiguous run {} pages); requeued",
-                                    self.pool_largest_free_run()
-                                ),
-                            );
-                            sessions.remove(&id);
-                            if let Ok(mut sched) = self.scheduler.lock() {
-                                sched.requeue_active(&id);
+                            // COMPACTION before requeue (2026-12-10): when
+                            // the count of free pages SUFFICES for the
+                            // 32-page fresh run but no contiguous run does
+                            // (the fragmentation signature), and this id
+                            // has already requeued once (the cost-aware
+                            // streak), relocate one resident run instead
+                            // of requeueing yet again -- the requeue storm
+                            // shape of the 2026-12-08d hybrid livelock.
+                            let need = pages_for_256_run();
+                            let deferrals = {
+                                let e = self.growth_deferrals.entry(id.clone()).or_insert(0);
+                                *e += 1;
+                                *e
+                            };
+                            let mut admitted = false;
+                            if compaction_wanted(
+                                need,
+                                self.pool_free_pages(),
+                                self.pool_largest_free_run(),
+                                deferrals,
+                                compaction_after_deferrals(),
+                            ) && self.try_compaction(need, &[], None)
+                            {
+                                if let Some(kv) = self
+                                    .model
+                                    .new_session_kv_cache(self.kv_pool.as_ref().unwrap(), 256)
+                                {
+                                    self.kv_caches.insert(id.clone(), kv);
+                                    self.growth_deferrals.remove(&id);
+                                    admitted = true;
+                                }
                             }
-                            continue;
+                            if admitted {
+                                // Fall through to prefix reuse with the
+                                // session (created above) still in place.
+                            } else {
+                                // Still too tight -- requeue (the
+                                // payload stays parked until a later admit;
+                                // the stall timeout fails it if this ever
+                                // becomes permanent).
+                                self.stall_log(
+                                    &id,
+                                    format!(
+                                        "KV pool full at admission of {id} (largest \
+                                         contiguous run {} pages); requeued",
+                                        self.pool_largest_free_run()
+                                    ),
+                                );
+                                sessions.remove(&id);
+                                if let Ok(mut sched) = self.scheduler.lock() {
+                                    sched.requeue_active(&id);
+                                }
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2528,6 +2820,10 @@ impl EngineTask {
                     self.payloads.remove(&id);
                     self.progress_watch.remove(&id);
                     self.last_stall_log.remove(&id);
+                    #[cfg(feature = "cutile")]
+                    {
+                        self.growth_deferrals.remove(&id);
+                    }
                     if let Ok(mut sched) = self.scheduler.lock() {
                         sched.complete_sequence(&id);
                         sched.withdraw_pending(&id);
@@ -2608,6 +2904,10 @@ impl EngineTask {
                 self.payloads.remove(id);
                 self.progress_watch.remove(id);
                 self.last_stall_log.remove(id);
+                #[cfg(feature = "cutile")]
+                {
+                    self.growth_deferrals.remove(id);
+                }
                 if let Ok(mut sched) = self.scheduler.lock() {
                     sched.complete_sequence(id);
                 }
@@ -3130,5 +3430,29 @@ mod tests {
         assert!(!swap_in_admissible(0, 29, 48, 60, 28));
         // Headroom fits with a resident: resumes even mid-load.
         assert!(swap_in_admissible(1, 29, 48, 100, 70));
+    }
+
+    /// The compaction trigger's policy core, pinned on the logged
+    /// signatures (2026-12-10).  The 2026-12-08d swap-thrash shape
+    /// ("need 320 pages, 368 free, largest contiguous 48") IS the
+    /// fragmentation signature; scarcity shapes (count does not
+    /// suffice) are NOT -- eviction is the right tool there.
+    #[test]
+    #[cfg(feature = "cutile")]
+    fn compaction_trigger_signature_and_streak() {
+        // The logged signature: count suffices, contiguity does not --
+        // fires once the deferral persisted (after=1: 2nd attempt).
+        assert!(compaction_wanted(320, 368, 48, 1, 1));
+        // First deferral: the cheap path wins (no copy yet).
+        assert!(!compaction_wanted(320, 368, 48, 0, 1));
+        // after=0: compact on the first signature (opt-in aggression).
+        assert!(compaction_wanted(320, 368, 48, 0, 0));
+        // Scarcity, not fragmentation: the count itself is short --
+        // compaction cannot conjure pages; eviction/deferral stands.
+        assert!(!compaction_wanted(320, 100, 48, 5, 1));
+        // Not fragmented: a contiguous run already fits the need.
+        assert!(!compaction_wanted(320, 368, 330, 5, 1));
+        // No free pages at all.
+        assert!(!compaction_wanted(320, 0, 0, 5, 1));
     }
 }
