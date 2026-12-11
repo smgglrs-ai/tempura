@@ -1600,6 +1600,32 @@ fn forward_qwen4_exec(
                 logits[r * cfg.vocab_size..(r + 1) * cfg.vocab_size]
                     .copy_from_slice(&padded[r * vocab_padded..r * vocab_padded + cfg.vocab_size]);
             }
+            if std::env::var("TEMPURA_Q4_TD").is_ok() {
+                // the near-tie flip hunt: this rank's LOCAL slice max vs
+                // the assembled row's winner + its source rank
+                let top3 = |xs: &[f32]| -> Vec<(usize, f32)> {
+                    let mut v: Vec<(usize, f32)> = xs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| (i, x))
+                        .collect();
+                    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                    v.truncate(3);
+                    v
+                };
+                let loc = top3(&seg);
+                eprintln!(
+                    "[TQ] lm_local r{} top3 {}",
+                    dims.rank,
+                    loc.iter().map(|(i, v)| format!("id{}={:.9e}", dims.vocab_lo + i, v)).collect::<Vec<_>>().join(" ")
+                );
+                let tot = top3(&logits[..cfg.vocab_size]);
+                eprintln!(
+                    "[TQ] lm_total r{} top3 {}",
+                    dims.rank,
+                    tot.iter().map(|(i, v)| format!("id{}(r{})={:.9e}", i, i / vocab_loc, v)).collect::<Vec<_>>().join(" ")
+                );
+            }
         }
     }
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
