@@ -79,7 +79,7 @@ echo "== monolithic reference on 9b99 (f32 KV pinned)"
 TEMPURA_CPU_KV_F32=1 $PIN "$BIN" serve --model "$MODEL" --port "$MONO_PORT" \
     --max-seq-len "$MAX_SEQ_LEN" --device cpu > "$OUT_DIR/mono.log" 2>&1 &
 PIDS+=($!)
-wait_ready "$MONO_PORT" || { tail -5 "$OUT_DIR/mono.log"; exit 1; }
+wait_ready "$MONO_PORT" || { tail -n 5 "$OUT_DIR/mono.log"; exit 1; }
 MONO=$(completion "$MONO_PORT" "$PROMPT" "$MAX_TOKENS" 0.0)
 MONO_TEXT=$(echo "$MONO" | extract_text)
 echo "mono: $MONO_TEXT"
@@ -102,12 +102,12 @@ ssh $R1 "cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 
 PIDS+=($!)
 ssh $R2 "cd \"$W\" && TEMPURA_RING_SUCC_DEV=mlx5_0 TEMPURA_RING_PRED_DEV=mlx5_1 $PIN \"$BIN\" serve --model $HOME/models/qwen4/eptp/shard2.gguf --max-seq-len $MAX_SEQ_LEN --device cpu --tp-world 3 --tp-rank 2 --tp-coord $MY_IP:$COORD_PORT --tp-ctrl $MY_IP:$CTRL_PORT" > "$OUT_DIR/rank2.log" 2>&1 &
 PIDS+=($!)
-wait_ready "$TP_PORT" || { tail -20 "$OUT_DIR/rank0.log" "$OUT_DIR/rank1.log" "$OUT_DIR/rank2.log"; exit 1; }
+wait_ready "$TP_PORT" || { tail -n 20 "$OUT_DIR/rank0.log" "$OUT_DIR/rank1.log" "$OUT_DIR/rank2.log"; exit 1; }
 
 EPC=$(completion "$TP_PORT" "$PROMPT" "$MAX_TOKENS" 0.0)
 EP_TEXT=$(echo "$EPC" | extract_text)
 echo "ep+tp: $EP_TEXT"
-[ -n "$EP_TEXT" ] || { echo "FAIL: no composed text"; tail -20 "$OUT_DIR/rank0.log"; exit 1; }
+[ -n "$EP_TEXT" ] || { echo "FAIL: no composed text"; tail -n 20 "$OUT_DIR/rank0.log"; exit 1; }
 if [ "$EP_TEXT" != "$MONO_TEXT" ]; then
     echo "FAIL: composed greedy completion differs from the monolithic server"
     echo "  mono:    $MONO_TEXT"; echo "  ep+tp:   $EP_TEXT"; exit 1
