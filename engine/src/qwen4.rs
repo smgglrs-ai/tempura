@@ -1571,7 +1571,7 @@ fn forward_qwen4_exec(
                 v.truncate(3);
                 eprintln!(
                     "[TQ] lm_mono top3 {}",
-                    v.iter().map(|(i, &x)| format!("id{i}={x:.9e}")).collect::<Vec<_>>().join(" ")
+                    v.iter().map(|(i, x)| format!("id{i}={x:.9e}")).collect::<Vec<_>>().join(" ")
                 );
             }
         }
