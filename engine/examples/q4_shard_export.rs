@@ -196,19 +196,37 @@ impl TpPlan {
     fn slice(&self, name: &str) -> Option<(usize, usize, usize)> {
         let r = self.rank as usize;
         let real_of = |lo: usize, env: usize, global: usize| env.min(global.saturating_sub(lo));
-        if name.ends_with(".attn_q.weight") {
+        // BOTH namespaces: the export loop matches PHYSICAL GGUF names,
+        // the loader-path verify matches ENGINE names — one matcher
+        // keeps the two from drifting.
+        if name.ends_with(".attn_q.weight") || name.ends_with(".self_attn.q_proj.weight") {
             let lo = r * self.q_env;
             Some((lo, self.q_env, real_of(lo, self.q_env, self.q_global)))
-        } else if name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight") {
+        } else if name.ends_with(".attn_k.weight")
+            || name.ends_with(".self_attn.k_proj.weight")
+            || name.ends_with(".attn_v.weight")
+            || name.ends_with(".self_attn.v_proj.weight")
+        {
             let lo = r * self.kv_env;
             Some((lo, self.kv_env, real_of(lo, self.kv_env, self.kv_global)))
-        } else if name == "token_embd.weight" || name == "output.weight" {
+        } else if name == "token_embd.weight" || name == "model.embed_tokens.weight" {
             let lo = r * self.vocab_loc;
             Some((lo, self.vocab_loc, real_of(lo, self.vocab_loc, self.vocab_global)))
-        } else if name == "per_level_token_embd.weight" {
+        } else if name == "output.weight" || name == "lm_head.weight" {
+            let lo = r * self.vocab_loc;
+            Some((lo, self.vocab_loc, real_of(lo, self.vocab_loc, self.vocab_global)))
+        } else if name == "per_layer_token_embd.weight"
+            || name == "model.per_layer_token_embd.weight"
+        {
             let lo = r * self.ple_loc;
+            if self.ple_global == 0 {
+                return None; // no PLE table in this model
+            }
             if self.ple_global % self.world as usize != 0 {
-                panic!("--tp: the PLE hash table ({ } rows) must divide by world", self.ple_global);
+                panic!(
+                    "--tp: the PLE hash table ({} rows) must divide by world",
+                    self.ple_global
+                );
             }
             Some((lo, self.ple_loc, self.ple_loc))
         } else {
@@ -381,7 +399,7 @@ fn main() {
             let ple = p
                 .infos
                 .iter()
-                .find(|t| t.name == "per_level_token_embd.weight")
+                .find(|t| t.name == "per_layer_token_embd.weight")
                 .map(|t| (t.dims[1] as usize, t.dims[0] as usize))
                 .unwrap_or((0, 0));
             let q_ne1 = p

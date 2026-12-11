@@ -3387,4 +3387,66 @@ mod kani_proofs {
             || r2 * heads_loc + heads_loc <= r1 * heads_loc);
         assert!(real_extent(h, heads_loc, 0) == Some(heads_loc));
     }
+
+    /// ROUND 30 (composed TP+EP) — the STAMP over the EMPTY attention
+    /// window (the composed-only relaxation: KV < world leaves a rank
+    /// with no attention work; `stamp_rank_composed` maps it to 0/0
+    /// while pure TP's `stamp_rank` rejects it). Concrete config shape
+    /// (the round-9 pattern — a full symbolic ModelConfig is out of
+    /// class), symbolic rank at the pinned world. Properties: the
+    /// empty window is a corner exactly at lo >= dim; real ranks keep
+    /// 1 <= real <= loc; the GQA landing check is vacuous over 0.
+    #[kani::proof]
+    fn composed_stamp_empty_window_legal() {
+        let cfg = ModelConfig::tiny_test();
+        let kv = cfg.num_kv_heads;
+        let h = cfg.num_attention_heads;
+        let group = h / kv;
+        let world = 3u32;
+        let base = validate_qwen4_composed_tp_ep(&cfg, world).unwrap();
+        let rank: u32 = kani::any();
+        kani::assume(rank < world);
+        let dims = stamp_rank_composed(base, &cfg, TpShard::new(rank, world)).unwrap();
+        assert_eq!(dims.heads_loc, group * kv.div_ceil(world as usize));
+        let r = rank as usize;
+        if r * dims.heads_loc >= h {
+            // the EMPTY window (the 35B's rank 2 at world 3)
+            assert_eq!(dims.heads_real_loc, 0);
+            assert_eq!(dims.kv_heads_real_loc, 0);
+        } else {
+            assert!(dims.heads_real_loc >= 1 && dims.heads_real_loc <= dims.heads_loc);
+            assert!(dims.kv_heads_real_loc >= 1 && dims.kv_heads_real_loc <= dims.kv_heads_loc);
+            // the GQA landing: real q heads fit the real kv window
+            assert!(dims.heads_real_loc.div_ceil(group) <= dims.kv_heads_real_loc);
+        }
+        // window conservation: the per-rank real extents sum to the dim
+        let total: usize = (0..world as usize)
+            .map(|rr| {
+                real_extent(h, dims.heads_loc, rr).unwrap_or(0)
+                    + real_extent(kv, dims.kv_heads_loc, rr).unwrap_or(0)
+            })
+            .sum();
+        assert_eq!(total, h + kv);
+    }
+
+    /// ROUND 30 — the composed vocab window (padded uniform split:
+    /// V' = ceil(V/w)*w): uniform vocab_loc, per-rank real prefix,
+    /// real conservation across ranks, pads only past V.
+    #[kani::proof]
+    fn composed_vocab_pad_split_conserves() {
+        let v: usize = kani::any();
+        let world: usize = kani::any();
+        kani::assume(v >= 1 && v <= 4096);
+        kani::assume(world >= 2 && world <= 8);
+        let pad = (world - v % world) % world;
+        let vp = (v + pad) / world;
+        assert!(vp * world >= v);
+        assert!(vp * world - v < world);
+        let total: usize = (0..world)
+            .map(|r| vp.min(v.saturating_sub(r * vp)))
+            .sum();
+        assert_eq!(total, v); // real rows conserved across ranks
+        let maxreal = (0..world).map(|r| vp.min(v.saturating_sub(r * vp))).max().unwrap();
+        assert!(maxreal == vp); // at least one full window
+    }
 }
