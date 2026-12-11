@@ -1559,6 +1559,21 @@ fn forward_qwen4_exec(
                     h,
                 );
             }
+            if std::env::var("TEMPURA_Q4_TD").is_ok() {
+                // the same top3 probe as the composed branch — the
+                // near-tie/EOS-flip A/B (mono is the reference chain)
+                let mut v: Vec<(usize, f32)> = logits[..cfg.vocab_size]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| (i, x))
+                    .collect();
+                v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                v.truncate(3);
+                eprintln!(
+                    "[TQ] lm_mono top3 {}",
+                    v.iter().map(|(i, &x)| format!("id{i}={x:.9e}")).collect::<Vec<_>>().join(" ")
+                );
+            }
         }
         Some(dims) => {
             // ROUND 30: vocab-parallel lm_head — the rank's `vocab_loc`
