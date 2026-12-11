@@ -42,6 +42,12 @@ R1=${R1:-gx10-a772.local}
 R2=${R2:-gx10-d33b.local}
 MY_IP=${MY_IP:-192.168.1.91}
 PROFILE=${PROFILE:-release}
+# precomputed — the inline $([ "$PROFILE" = release ]) form inside the
+# ssh double-quoted string expands LOCALLY with mangled quotes, the
+# test fails, and the remote builds silently drop --release (run-3
+# finding: remote "Finished dev profile" no-ops, no release binary)
+PROFILE_FLAG=""
+[ "$PROFILE" = release ] && PROFILE_FLAG="--release"
 BIN="target/$PROFILE/tempura"
 PORT_BASE="${PORT_BASE:-9840}"
 MONO_PORT=$((PORT_BASE + 0))
@@ -57,11 +63,11 @@ export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 
 FEAT="nixl,uverbs"
 if [ -z "${SKIP_BUILD:-}" ]; then
-    cargo build -p tempura --features "$FEAT" $([ "$PROFILE" = release ] && echo --release)
+    cargo build -p tempura --features "$FEAT" $PROFILE_FLAG
     for h in $R1 $R2; do
         # fail LOUDLY: a swallowed remote build failure left d33b with no
         # binary and the gate timing out at /health (run-1 finding)
-        ssh $h "cd \"$W\" && export NIXL_PREFIX=$NIXL_PREFIX LD_LIBRARY_PATH=$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib && export LIBCLANG_PATH=$LIBCLANG_PATH && cargo build -p tempura --features $FEAT $([ \"$PROFILE\" = release ] && echo --release)" 2>&1 | tail -n 2 \
+        ssh $h "cd \"$W\" && export NIXL_PREFIX=$NIXL_PREFIX LD_LIBRARY_PATH=$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib && export LIBCLANG_PATH=$LIBCLANG_PATH && cargo build -p tempura --features $FEAT $PROFILE_FLAG" 2>&1 | tail -n 2 \
             || { echo "FAIL: remote build on $h"; exit 1; }
         ssh $h "[ -x \"$W/target/$PROFILE/tempura\" ]" || { echo "FAIL: no tempura binary on $h"; exit 1; }
     done
