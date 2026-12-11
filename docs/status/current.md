@@ -1,3 +1,30 @@
+**STATUS 2026-12-11 (ROUND 29 CLOSED — tp-ep MERGED TO MAIN at e0e976f, one
+sync cycle).** The EP round landed whole: alltoall.rs + ep.rs + the shard-export
+tooling + the three standing rules (DEEPSEEK BANNED / rewrite-never / KANI
+DIFF-SCOPED) + this status file's 2026-12-10f entries. The sync pulled main's
+compaction round + q4ppl drift work — TREE-DIFF-DISJOINT from the EP surface
+(alltoall/ep.rs/shard-export vs cutile_kv_cache/gpu_page_pool/engine_task/tla);
+both sides' docs entries kept. MERGED-TIP BATTERY (fishtank, coexisting with
+the q4ppl ignition-phase6 session — gates are bit-exact/deterministic,
+load-insensitive): workspace tests --exclude bench-gpu, tp-ring
+default/nixl/uverbs + combined build, engine+server nixl, pd-quality BOTH
+anchors BIT-EXACT at the standing values (gemma 14548.260667/40cc6a215d8c1ec1;
+qwen3 CHUNKS=16 13156.103714/40c9b20d467fc76c), TP-SERVER-EQUIVALENCE PASS.
+KANI per the NEW DIFF-SCOPED POLICY's first merged-tip run: the sync's diff vs
+the branch touched NO a2a surface, so NO solver runs — the diff-scoped a2a
+sub-harness set (arrival_classify / own_roundtrip / expert_block_partition)
+COMPILED 3/3 under the kani-compiler with the memory cap (`--only-codegen`;
+the branch tip's own 3/3 VERIFIED + the zero-row contract finding carries).
+MERGE-AGENT NOTE (process finding, load-bearing for future merge agents): the
+docs/status conflict in this file spans only its TOP ~658 lines — the remaining
+~14.2k lines sit BELOW the closing marker as common merged content; a
+resolution that keeps only the conflict region's two halves silently deletes
+the file's entire shared tail (caught at the --no-ff diffstat: current.md
+"14523 deletions"; redone with the tail preserved, 14895 lines, 67 STATUS
+2026-12 entries). Recorded follow-ups unchanged (docs/status 2026-12-10f
+(h)): EP×TP composition, NIXL a2a twin, group-GEMV MoE EP compute, the a2a
+reorder-buffer kani set (CI-sharded Vec walls documented).
+
 **STATUS 2026-12-10f (EXPERT-PARALLELISM PHASE — ROUND 29, EP ON
 QWEN4-35B-A3B: THE ALL-TO-ALL COLLECTIVE + THE EXPERT-SHARDED ENGINE,
 EP=3 ACROSS THE THREE GB10s BIT-EXACT vs MONO. A STANDING CONSTRAINT
