@@ -352,7 +352,7 @@ fn main() {
     eprintln!("source shards: {:?}", files);
 
     // the n_experts from the config (shard 1's KV is complete)
-    let (n_experts, cfg) = {
+    let (n_experts, mut cfg) = {
         let g = tempura_engine::gguf_loader::GgufLoader::from_file_quantized(
             Path::new(files.first().unwrap()),
         )
