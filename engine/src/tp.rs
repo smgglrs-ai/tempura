@@ -3436,12 +3436,16 @@ mod kani_proofs {
         let h = cfg.num_attention_heads;
         let group = h / kv;
         let world = 3u32;
-        let base = validate_qwen4_composed_tp_ep(&cfg, world)
-            .unwrap_or_else(|e| panic!("composed validate must pass: {e}"));
+        let base = match validate_qwen4_composed_tp_ep(&cfg, world) {
+            Ok(b) => b,
+            Err(_) => panic!("composed validate failed"),
+        };
         let rank: u32 = kani::any();
         kani::assume(rank < world);
-        let dims = stamp_rank_composed(base, &cfg, TpShard::new(rank, world))
-            .unwrap_or_else(|e| panic!("composed stamp must pass: {e}"));
+        let dims = match stamp_rank_composed(base, &cfg, TpShard::new(rank, world)) {
+            Ok(d) => d,
+            Err(_) => panic!("composed stamp failed"),
+        };
         assert_eq!(dims.heads_loc, group * kv.div_ceil(world as usize));
         let r = rank as usize;
         if r * dims.heads_loc >= h {
