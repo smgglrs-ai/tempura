@@ -116,40 +116,54 @@ tip).)**
   PASS, engine-nixl + server-nixl PASS (the nixl env is the GB10
   layout: nixl152 + ucx123 + ucx123ib, NOT the fishtank
   nixl152-ucx123 combined prefix — first battery run failed on that,
-  fixed). THE ANCHORS: **qwen3-0.6B-Q8_0 PASSES internally on
-  aarch64 — all four pd-quality arms BIT-EXACT vs the ON-DEVICE mono,
-  0 NaN — but the mono ABSOLUTE nll is 13154.059497 (bits
-  40c9b1079d96493f) ≠ the x86-recorded 13156.103714 (bits
+  fixed), and TP-SERVER-EQUIVALENCE PASS on aarch64 (needs
+  LIBCLANG_PATH=/usr/lib64/llvm22/lib64 for the bindgen leg — the GB10
+  default PATH lacks it). THE ANCHORS: **qwen3-0.6B-Q8_0 — ALL FOUR
+  pd-quality arms (loopback/paged/nixl/nixlpaged) BIT-EXACT vs the
+  ON-DEVICE mono, 0 NaN, but the mono ABSOLUTE nll is 13154.059497
+  (bits 40c9b1079d96493f) ≠ the x86-recorded 13156.103714 (bits
   40c9b20d467fc76c)** — a REAL cross-arch numerics finding (Δ 1.6e-4
   relative, a NEON-vs-AVX kernel divergence — sum-order or f16 class),
   reported per the directive, NOT tolerated: routed to the kernels/
   aarch64 port owner (the 2026-12-09b displacement round's first-wave
-  work owns it). **gemma-3-1b-it CANNOT RUN on aarch64 at all**:
+  work owns it). The aarch64 anchor record for THIS round is therefore
+  "internal four-arm bit-exactness at nll 13154.059497, 0 NaN" — until
+  the NEON divergence is fixed, the x86 absolute value CANNOT be
+  demanded on aarch64. **gemma-3-1b-it CANNOT RUN on aarch64 at all**:
   `forward_q4k_preq: preq q8k too small: k=1024 bpr=4 q8k.len()=0`
   (kernels/src/quantized.rs:5485) — monolithic-arm panic, REPRODUCED
   AT THE MAIN TIP (3c5c5cc) on a separate worktree, i.e. pre-existing
   this round and present on main: an aarch64 dispatch gap at the
   gemma Q4_K_M prequant shape. Routed to the same owner; the gemma
   anchor stays x86-side until fixed. KANI DIFF-SCOPED (fishtank, the
-  GB10s carry no kani): the round's composed window math —
-  `composed_vocab_pad_split_conserves` VERIFIED (2.5s);
-  `composed_stamp_empty_window_legal` was reworked three times as CBMC
-  walls surfaced (formatted-panic String machinery, then symbolic
-  iterator range-folds) to the PURE-`composed_windows`+`real_extent`
-  form (the round-28 real_count precedent; granularity as obligation —
-  each wall documented in the harness docs). The alltoall/ep
-  sub-harnesses are NOT this round's (the collective code is
-  untouched) — CI-shard.
+  GB10s carry no kani): **R30-KANI PASS 2/2** —
+  `composed_stamp_empty_window_legal` 3.2s +
+  `composed_vocab_pad_split_conserves` 2.3s. The empty-window harness
+  surfaced TWO CBMC walls in-round (formatted-panic String machinery;
+  then the symbolic-trip-count conservation loop — both the r29
+  document classes), and its final form is the pure
+  `composed_windows`+`real_extent` math with a CONCRETE world sweep
+  (the round-28 real_count precedent; granularity as obligation). The
+  alltoall/ep sub-harnesses are NOT this round's (the collective code
+  is untouched) — CI-shard.
+- **(6b) THE SYNC CYCLE + SYNCED-TIP RE-GATES.** origin/main moved 15
+  commits mid-round (the ignition q6k bar.sync round + sanitizer-gate
+  retirement + q4ppl — TREE-DIFF-DISJOINT from this round's
+  engine-composition surface); merged at the phase close, every
+  status entry kept (the conflict-tail discipline). AT THE SYNCED TIP
+  (53559f2): EP+TP-FABRIC3 PASS with the fp e21633c7d65602f0
+  PRESERVED (the ignition round touched GPU PTX only — the 35B CPU
+  forward is untouched), the tiny composed + tiny EP gates PASS,
+  workspace build+tests + tp-ring batteries + engine/server-nixl PASS
+  on aarch64. (The 10-minute machine-local laptop /tmp bundle-disk
+  note: sync.sh's bundle moved to ~/.cache when /tmp hit quota —
+  other sessions' artifacts share the tmpfs.)
 - **(7) PROCESS NOTES:** the first tiny-gate run failed on a
   precedence bug in the TEST slicer (`2*(q_dim - lo)` vs `(2*q_dim) -
   lo` — found via the q-GEMM-is-zero TD-ladder fingerprint in one
   bisect round); the battery script initially inherited fishtank env
   paths, the GB10s needed libclang/llvm22 for bindgen (LIBCLANG_PATH),
   and the workspace build needed the cuda-oxide patch (see (3c)).
-  sync pending: origin/main moved 15 commits mid-round (the ignition
-  q6k round — tree-diff-disjoint: kernels q6k/sanitizer/q4ppl vs this
-  round's engine tp/qwen4/ep/loader/export/scripts surface); the
-  merge + synced-tip battery re-run is the phase-1 close step.
 
 **STATUS 2026-12-11 (branch `ignition` off `q4ppl` dd158cb: THE
 PREFILL-IGNITION HUNT — FIRST CULPRIT FOUND+FIXED AND GATED, SECOND
