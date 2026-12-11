@@ -3391,22 +3391,57 @@ mod kani_proofs {
     /// ROUND 30 (composed TP+EP) — the STAMP over the EMPTY attention
     /// window (the composed-only relaxation: KV < world leaves a rank
     /// with no attention work; `stamp_rank_composed` maps it to 0/0
-    /// while pure TP's `stamp_rank` rejects it). Concrete config shape
-    /// (the round-9 pattern — a full symbolic ModelConfig is out of
-    /// class), symbolic rank at the pinned world. Properties: the
-    /// empty window is a corner exactly at lo >= dim; real ranks keep
-    /// 1 <= real <= loc; the GQA landing check is vacuous over 0.
+    /// while pure TP's `stamp_rank` rejects it). Concrete COMPOSED-VALID
+    /// config shape (the round-9 pattern — a full symbolic ModelConfig
+    /// is out of class); symbolic rank at the pinned world. Properties:
+    /// the empty window is a corner exactly at lo >= dim; real ranks
+    /// keep 1 <= real <= loc; the GQA landing check holds on real
+    /// windows; the per-rank real extents conserve the head dims.
     #[kani::proof]
     fn composed_stamp_empty_window_legal() {
-        let cfg = ModelConfig::tiny_test();
+        use crate::config::{Qwen4Extras, Qwen4Ple};
+        let mut cfg = ModelConfig::tiny_test();
+        // composed-valid: the qwen4exp class (MoE on every layer). Head
+        // geometry pinned to the 35B's 16 q / 2 kv — kv < world 3 gives
+        // the EMPTY attention window on rank 2 exactly.
+        cfg.num_attention_heads = 16;
+        cfg.num_kv_heads = 2;
+        cfg.n_experts = 4;
+        cfg.n_experts_used = 2;
+        cfg.qwen4 = Some(Qwen4Extras {
+            hc: 4,
+            hc_low_rank: 64,
+            indexer_n_heads: 2,
+            indexer_head_dim: 32,
+            indexer_top_k: 8,
+            kpool: 2,
+            gdn_sigmoid_z: true,
+            rope_sections: [2, 2, 1, 0],
+            mtp_layers: 0,
+            ple: Some(Qwen4Ple {
+                layer: 1,
+                ngram_size: 3,
+                heads_per_ngram: 2,
+                conv_kernel: 3,
+                eos_token: 5,
+                image_token: None,
+                head_dim: 32,
+                n_heads: 4,
+                multipliers: vec![1_000_003, 1_000_033, 1_000_037],
+                head_offsets: vec![0, 32, 64, 128],
+                head_vocab_sizes: vec![32, 32, 64, 64],
+            }),
+        });
         let kv = cfg.num_kv_heads;
         let h = cfg.num_attention_heads;
         let group = h / kv;
         let world = 3u32;
-        let base = validate_qwen4_composed_tp_ep(&cfg, world).unwrap();
+        let base = validate_qwen4_composed_tp_ep(&cfg, world)
+            .unwrap_or_else(|e| panic!("composed validate must pass: {e}"));
         let rank: u32 = kani::any();
         kani::assume(rank < world);
-        let dims = stamp_rank_composed(base, &cfg, TpShard::new(rank, world)).unwrap();
+        let dims = stamp_rank_composed(base, &cfg, TpShard::new(rank, world))
+            .unwrap_or_else(|e| panic!("composed stamp must pass: {e}"));
         assert_eq!(dims.heads_loc, group * kv.div_ceil(world as usize));
         let r = rank as usize;
         if r * dims.heads_loc >= h {
