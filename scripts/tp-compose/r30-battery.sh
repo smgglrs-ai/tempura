@@ -35,6 +35,9 @@ NIXL_PREFIX="${NIXL_PREFIX:-$HOME/.local/nixl152}"
 export NIXL_PREFIX
 export LD_LIBRARY_PATH="$NIXL_PREFIX/lib64:$HOME/.local/ucx123/lib:$HOME/.local/ucx123ib/lib"
 export NIXL_PLUGIN_DIR="${NIXL_PLUGIN_DIR:-$NIXL_PREFIX/lib64/plugins}"
+# bindgen leg (the tp-server-equivalence rebuild): the GB10 default PATH
+# lacks libclang — the phase-1 finding
+export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
 
 # big.LITTLE (verified on all three GB10s): X925 perf = 5-9,15-19
 # (3.9 GHz); A725 = 0-4,10-14 (2.808 GHz). The parallel workloads run
