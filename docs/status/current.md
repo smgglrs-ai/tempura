@@ -1,3 +1,164 @@
+**STATUS 2026-12-21c (branch `scaffold-r1` — SCAFFOLD SIMD R1-②③ CLOSED:
+THE DOT SWAP + THE V REWRITE, the two closing levers of the prefill
+attention rung per docs/scaffold-simd-design.md (the design doc the
+branch now carries, 9c4c7cb), landed PREFILL-SCOPED, gated, banded, and
+measured — THE COMPOSITE QUESTION ANSWERED: pp512 **88.22 tok/s median**
+on the dense-8B IQ4_XS (88.45 best), 3.26x the R1-① 27.08 and 1.19x
+llama's SIMD-only 74.08 — EXCEEDING the 65-75 projection, but by a
+MECHANISM THE ROUND ITSELF DISCOVERED: the bulk of the prize is ③'s
+BIT-EXACT memory-locality loop-interchange, not the SIMD arms. Artifacts
+under /data/iqbench/scaffold-r1b-*.)**
+
+- **(0) THE ORACLE CLOSED FIRST (commit b3bf002):** the f32-dot C-vector
+  pair the design doc named. The generator section had landed
+  unadvertised in the IQ-decode-leg commit 746041a with its .bins never
+  committed and no Rust consumer — this round closed the gap building on
+  it rather than duplicating it: the four f32dot .bins COMMITTED, the
+  pin's AVX-512 x16 arm transcribed verbatim into the generator
+  (f32dot_ggml_avx512.bin, host-gated), `vec_dot_f32_generic` (the f64
+  ggml_float mirror) BIT-EXACT on all five k-ladder entries, and the
+  existing AVX2 arm measured at MAX 1 ULP / 7.9e-8 rel vs ggml's own
+  compiled fold (BANDED 1e-5; our (s0+s1)+(s2+s3)+movehl-hsum vs ggml's
+  REDUCE (s0+s2)+(s1+s3)+hadd-chain — the residual fold alignment is
+  recorded for the R1.5 lane; a term-for-term mirror is bit-exact-able,
+  both defensible, banded chosen to keep decode paths untouched). Zero
+  byte-drift on every pre-existing vector at the pin 279ba5e9.
+- **(1) ② THE DOT SWAP + ③ THE V REWRITE (commit b691278):**
+  `par_attention_prefill_forced(dot_arm, v_arm, class, ..)` carries the
+  per-item body; the stock `par_attention_prefill` resolves the arms ONCE
+  per call behind the TEMPURA_NO_ATTN_DOT_SIMD / TEMPURA_NO_ATTN_V_AXPY
+  / TEMPURA_NO_ATTN_AVX512 OnceLock family bisects, bumps four
+  reachability counters (one per arm, per attention call — the R1-①
+  pattern, never per item), and dispatches.
+  - ②: PrefillDotArm::ScalarSeq (the strict f32 chain — the arm every
+    standing prefill fingerprint was computed with) vs Simd (the existing
+    AVX2 4x8 arm + the NEW faithful x16 AVX-512 translation
+    `vec_dot_f32_avx512_raw`: STEP 64/ARR 4, the offset-halving REDUCE
+    fold + _mm512_reduce_add_ps, f32 leftovers; probe avx2+FMA with fma
+    IN the enable set). Class: REASSOCIATION.
+  - ③: the d-major strided V walk became kv-major contiguous axpy (the
+    probe-H2 form, upstream KQV reduction order) — the SCALAR arm is the
+    loop-interchange of the original (bit-identical per element, PINNED
+    at all four standing shapes) and the SIMD arm adds `axpy_avx512`
+    (the ggml_vec_mad_f32 x16 translation) alongside axpy_avx2. Class:
+    FMA fusion alone (per-element order preserved — NARROWER than
+    reassociation).
+  - PREFILL-SCOPED BY DESIGN (the arbitration's mandate): the shared
+    `vec_llama::vec_dot_f32` is UNTOUCHED — decode_one_head +
+    attention_decode_heads + paged decode keep their standing class
+    (pinned byte-identical by the GPU decode graphs + the bench-gate
+    EXACT-OR-FAIL baselines on Zen 5); the 512 arms execute only behind
+    the probe inside the lever. Promoting the 512 arms to the general
+    dispatch is the recorded follow-up (its own re-baselining round).
+  - GATES: bit-exact pin (forced scalar arms == naive_attention at the
+    four standing shapes incl. window); banded per-lever arms measured
+    dot-only 1.8-2.9e-7 / v-only 1.2-1.9e-7 / composed 2.9e-7
+    rel-to-max (gate 1e-4) with whole-tensor value discriminators; the
+    4-child kernels wiring test (each child stock==forced bit-exact +
+    exact counter deltas; each lever independently shifts the
+    fingerprint on SIMD hosts); the ENGINE wiring rewritten class-aware:
+    the R1-①-bisected and lever-bisected children reproduce the STANDING
+    scalar-class fnv64 0xe9fc70e6d144c2e9 EXACTLY (recorded at the
+    pre-②③ tip), the armed child BANDED with threshold-aware
+    non-vacuity (tiny_test's head_dim=16 is below the AVX2 lane width —
+    the armed arms legitimately degenerate to their scalar tails there;
+    the kernels-side hd=128 wiring carries the must-differ proof), and
+    the R1-① OnceLock value convention aligned to env_flag
+    (TEMPURA_NO_PAR_PREFILL=0 now means ARMED). The engine child's
+    exact-count proofs moved behind the PAR_PREFILL_CHILD_EXACT
+    isolation marker (the full-suite counter race).
+- **(2) THE ADMISSION APPARATUS (commit 0d2e550):** kernel-verify 52/52
+  (compare_f32_dot — the cancellation-aware f32-dot sibling — carrying
+  ②'s dot-level arm; attention_ref_vs_prefill_twin — ③'s
+  ATTENTION-TENSOR-LEVEL arm: CpuAttention (the reference marker) vs
+  the new CpuAttentionPrefillTwin at above-gate shapes with a
+  below-gate bit-exact collapse config); CpuAttentionPrefillTwin is the
+  armed twin as an Attention impl (R1.5's first brick) with the BANDED
+  VerifiedEquivalent row (1e-4, never 0.0) in the registry; kani born
+  split + manifested (attention_prefill_v_interchange_address — ③'s
+  address identity; vec_dot_f32_generic_no_panic — vec_llama's first
+  shard; the offset/isolation rows gain par_attention_prefill_forced);
+  Verus attention.rs 35/0 (the kv-major row-slice precondition + the
+  interchange address identity, unbounded); proptest f32 bounds (the
+  absum band + the ulp-based fusion gap; the regressions seeds
+  tracked); the SIGILL audit test (the class probe pinned to the host;
+  the laptop asserts its AVX2-only class). LOCAL BATTERY: kernels
+  652/0, engine 366/0, kernel-verify 52/52, crossval STRICT 68/68,
+  workspace --exclude bench-gpu 27 suites 1188/0 (standing 1177).
+- **(3) THE FISHTANKA LEGS (at the tip 0d2e550; the merge-kani driver
+  parked via the STOP-file protocol for the round and RESUMED at its
+  recorded position 939116d after — two script findings on the box:
+  pp512_driver.py hardcodes port 8377, and the composite's load-gate
+  skip discipline lost five arms on the first run to the post-burst
+  1-min loadavg — a COOLDOWN WAIT replaced the skip):**
+  - THE COMPOSITE RE-MEASUREMENT (6 arms × 3 reps, 16-thread pool,
+    /tokenize round-trip + max_tokens=1, all arms measured at load
+    ≤ 0.88, ambient recorded per arm):
+
+    | arm | tok/s pp512 (median, best) |
+    |---|---|
+    | composed-armed (②+③, AVX-512 class) | **88.22 / 88.45** |
+    | dot-only (②) | 87.86 / 89.41 |
+    | v-only (③ SIMD) | 86.87 / 86.97 |
+    | levers-bisected (bit-exact scalar class) | 85.34 / 87.29 |
+    | avx512-off (composed, AVX2 class) | 88.42 / 89.30 |
+    | no-par-prefill (the pre-R1 control) | 9.22 / 9.22 |
+
+    **THE DECOMPOSITION IS THE ROUND'S HEADLINE:** the levers-BISECTED
+    arm (bit-exact scalar class — ③'s kv-major locality alone) runs
+    85.34, i.e. the R1-① 27.08 was V-WALK-BOUND and the BIT-EXACT
+    loop-interchange delivers 27.08 → 85.34 (3.15x) by itself; the two
+    SIMD levers add only ~3% (85.34 → 88.22, within the run-to-run
+    spread — the R0 probe's single-threaded 65x/45x wins wash out at
+    16-thread item parallelism where the aggregate is memory-bound);
+    and the AVX-512 arms DO NOT beat the AVX2 arms on this Zen 5 at
+    head_dim=128 (88.42 vs 88.22 — the double-pumped 512-bit datapath;
+    honest negative for the 512 class, recorded). The control
+    reproduces the pre-R1 class (9.22 vs the standing 7.85-8.17 — the
+    box-state band: freshly-rebooted quiet box vs the 15-day busy box).
+    The 65-75 projection is EXCEEDED at 88.22 = 1.19x llama's
+    SIMD-only 74.08; the remaining gap to llama tiled (370) belongs to
+    the tiled-GEMM lane + R1.5/R2/R3.
+  - THE TP COUPLING CHECK (tp.rs's seq>1 arm shares the twin via
+    attention_partial — CONFIRMED): the CONSERVATIVE pass (lever
+    bisects forced inside every rank) reproduces EVERY standing
+    fingerprint EXACTLY — TP-WIRE-PIPELINE PASS at 5fbf433ef1a48679,
+    TP-GEN-f32 PASS with the hard-coded EXPECT_FP guard, quant
+    3c82927a23eb6af3, gemma 308bad249af466d1 (the gemma arm + the
+    server-equival both flaked ONCE on the loopback NIXL stack —
+    "ack post: BackendError" — and BOTH passed green on rerun: the
+    flake class, not numerics). The ARMED pass PASSES structurally
+    (ranks + the order-faithful reference shift together — TP-vs-ref
+    BIT-EXACT at the NEW class) and the five-arm TP-SERVER-EQUIVALENCE
+    PASSES on the armed class (greedy text-identity vs mono, both sides
+    armed). **THE EXPLICIT RE-BASELINE (arch-dependent, fishtank
+    AVX-512 class): the tp-wire REF/RANK fp is now 70a4b3a3ea7eb4df
+    (mono be6596943222bde7, the standing recorded order class).**
+    Decode arms (m=1) do NOT shift — the dispatch is prefill-scoped.
+  - THE KANI BILL (the 20-harness verify-delta queue: the R1-① 18 + the
+    two born-split shards): **20/20 SUCCESS** at the tip, every
+    harness probe-solved in 2-4s off the merge battery's compile
+    caches (verdicts in /data/iqbench/scaffold-r1b-kani.log + -logs/).
+  - THE AVX-512 CROSSVAL ON REAL 512-BIT HARDWARE: the standalone
+    transcription replica generated f32dot_ggml_avx512.bin on Zen 5
+    with x/y BYTE-IDENTICAL to the committed laptop vectors (md5
+    08021b41b1c31642 / 5c331f0395ddfda6 — cross-host generation
+    reproducibility), and the Rust x16 translation pinned **BIT-EXACT
+    on all five k-ladder entries** (STRICT green: generic bit-exact,
+    arch 1-ulp band, avx512 bit-exact).
+- **(4) NOTE:** the composite legs ran on fishtank (Zen 5) — the X925
+  taskset pinning caveat is GB10-only and does not apply.
+- **CLOSE-OUT:** R1 is CLOSED — the prefill-attention rung now runs
+  9.22 → 88.22 tok/s pp512 (9.6x) with the numerics story fully
+  admitted (the bit-exact class preserved behind the bisects; the SIMD
+  class banded, manifested, proven where provable). R1.5 (the
+  Attention-trait + DualPipeline architecture — CpuAttentionPrefillTwin
+  is its first brick) + R2 (RoPE) + R3 (elementwise) own the remaining
+  88-vs-370 gap; the AVX-512 arms' promotion to the decode paths is the
+  recorded follow-up (its own re-baselining round). PUSHED:
+  origin/scaffold-r1 b3bf002 + b691278 + 0d2e550 + 71858ac.
+
+
 **STATUS 2026-12-21b (branch `scaffold-r1` — THE FISHTANKA LEGS CLOSED at
 the merged tip 939116d: the R1-① composite prize number, the TP
 confirmatory re-gates (every standing fingerprint preserved EXACTLY), and
