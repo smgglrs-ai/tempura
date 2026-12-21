@@ -347,6 +347,22 @@ fn run_avx2(
     // production window dims the kernel is written for.
     unsafe { super::microtile_avx2::run_microtile_avx2_iq4xs::<TILE_ROWS>(t0, t1, i0, j0, acc) }
 }
+// non-x86 hosts: the AVX2 arm is unreachable in production (tiled_arch_ok()
+// is false, so mul_mat_q_tiled falls through before ever selecting it) and
+// the intrinsics do not exist off x86. Forcing the arm here is an API
+// misuse -- fail loudly rather than silently running a different numerics
+// class (the scalar fold).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn run_avx2(
+    _t0: &TileSrc0<TILE_ROWS, 1, NB_IQ4_XS>,
+    _t1: &TileSrc1<TILE_ROWS, 1>,
+    _i0: usize,
+    _j0: usize,
+    _acc: &mut TileAcc<TILE_ROWS>,
+) {
+    panic!("TiledArm::Avx2 forced on a non-x86_64 host (production never selects it)");
+}
 
 /// Zero the weight tile's ragged tail rows (upstream leaves them stale
 /// and clips at the store; we zero so every microtile read is defined

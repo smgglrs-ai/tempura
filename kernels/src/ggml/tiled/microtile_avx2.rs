@@ -36,6 +36,14 @@ use std::arch::x86_64::*;
 pub fn tiled_avx2_supported() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
 }
+// non-x86 hosts: the AVX2 microtile does not exist (the NEON twin is the
+// ggml-displace open item). The constant-false keeps the driver's runtime
+// skips and its OnceLock gate compiling; the tiled driver never engages
+// (tiled_arch_ok() is false off x86).
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tiled_avx2_supported() -> bool {
+    false
+}
 
 /// The AVX2 sign-trick microtile. See the module docs for the arithmetic
 /// contract; the loop structure mirrors upstream (i-outer over the 16
