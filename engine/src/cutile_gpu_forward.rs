@@ -15253,7 +15253,16 @@ impl CutileGpuModel {
             .take()
             .and_then(|arc| Arc::try_unwrap(arc).ok())
             .filter(|t| t.size() == n)
-            .map(Arc::new)
+            .map(|t| {
+                tempura_kernels::pool_poison::poison_fill(
+                    "mla",
+                    "pop",
+                    n,
+                    t.device_pointer().cu_deviceptr(),
+                    stream,
+                );
+                Arc::new(t)
+            })
             .unwrap_or_else(|| {
                 // CAPTURE-LEGAL raw alloc (the CutileQwen4::take_buf
                 // pattern: plain cuMemAlloc, no stream op, no execution
@@ -27029,6 +27038,37 @@ impl CutileGpuModel {
             .or_else(|| self.device_weights_q2.get(name).map(|d| d.n))
     }
 
+    /// Ignition-hunt audit (TEMPURA_Q4_PAD_AUDIT=1): the pad-keyed
+    /// operand cells are creation-zeroed and every use rewrites only its
+    /// [0..valid) prefix, so the tail is load-bearing zero state. Two
+    /// call sites sharing a pad key with DIFFERENT valid widths would
+    /// leak one use's values into the other's tail (the pad-collision
+    /// suspect of 2026-12-10f). On every reuse, download and report a
+    /// dirty tail BEFORE this call's D2D overwrites the prefix.
+    fn q4_pad_audit_tail(&self, cell: &Arc<Tensor<f32>>, valid: usize, pad: usize) {
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("TEMPURA_Q4_PAD_AUDIT").is_ok()) {
+            return;
+        }
+        let host = cell
+            .to_host_vec()
+            .sync_on(self.matmul.stream())
+            .expect("q4_pad_operand audit: download failed");
+        let dirty = (valid..pad)
+            .filter(|&i| host[i].to_bits() != 0)
+            .collect::<Vec<_>>();
+        if !dirty.is_empty() {
+            eprintln!(
+                "[pad-audit] pad={pad} valid={valid} tail DIRTY: {} elems, first {:#x} = {:.6e} (bits {:#x})",
+                dirty.len(),
+                dirty[0],
+                host[dirty[0]],
+                host[dirty[0]].to_bits()
+            );
+        }
+    }
+
     /// Flat [pad] operand cell for the m=1 GEMVs: a keyed pre-zeroed
     /// buffer + one D2D row copy of the valid prefix (the tail stays
     /// zero across steps). Zero-copy clone when no padding is needed.
@@ -27043,13 +27083,17 @@ impl CutileGpuModel {
             return src.clone();
         }
         let stream = self.matmul.stream();
+        let mut reused = false;
         let cell: Arc<Tensor<f32>> = {
             let mut bufs = rs.pad_bufs.borrow_mut();
             if bufs.len() > 16 {
                 bufs.clear();
             }
             match bufs.get(&pad) {
-                Some(buf) => buf.clone(),
+                Some(buf) => {
+                    reused = true;
+                    buf.clone()
+                }
                 None => {
                     // capture-legal raw alloc (the mla_take_buf note:
                     // q4_capture_active() is process-global -- another
@@ -27088,6 +27132,9 @@ impl CutileGpuModel {
                 }
             }
         };
+        if reused {
+            self.q4_pad_audit_tail(&cell, valid, pad);
+        }
         unsafe {
             cuda_core::memcpy_dtod_async::<f32>(
                 cell.device_pointer().cu_deviceptr(),
@@ -28270,7 +28317,6 @@ impl CutileGpuModel {
         let g_layer = rs.qsa_geom[gi].layer;
         let prefix = format!("model.layers.{g_layer}");
         let n_visible = (p0 + 1) / kpool;
-        debug_assert!(n_visible >= 1, "q4_qsa_select_dev: n_visible >= 1 (decode)");
         let meta = rs.qsa_meta.borrow().clone().expect("q4_qsa_select_dev: meta cell");
         let cells_buf = rs
             .qsa_cells
@@ -28335,6 +28381,42 @@ impl CutileGpuModel {
                 stream.cu_stream(),
             )
             .expect("q4_qsa_select_dev: pooled scatter failed");
+        if n_visible == 0 {
+            // The session's first kpool-1 tokens: NO complete pool is
+            // visible, so the selection is the incomplete TAIL only
+            // (the host oracle qsa_select_cells's n_visible == 0 arm:
+            // n_top = min(top_pools, 0) = 0 pools, tail cells
+            // ascending, -1-padded to the fixed capacity) -- the same
+            // arm the prefill path builds host-side (c3ebc80). The
+            // device topk kernel's n_visible >= 1 bound is correct;
+            // this eager-only branch is why it never sees 0 (graph
+            // capture needs 3 warm-up steps past the prefill, so
+            // every captured/replayed step has n_visible >= 1).
+            assert!(
+                !capturing,
+                "q4_qsa_select_dev: tail-cells arm inside capture (n_visible must be >= 1 there)"
+            );
+            let rank = p0;
+            let n_tail = (rank + 1) % kpool;
+            let mut tail = vec![-1i32; n_cells_fixed];
+            for i in 0..n_tail {
+                // rank+1-n_tail >= 0 always (n_tail == rank+1 when
+                // n_visible == 0); written this way because
+                // `rank - n_tail` underflows usize in debug builds on
+                // this arm (n_tail == rank+1)
+                tail[i] = (rank + 1 - n_tail + i) as i32;
+            }
+            unsafe {
+                cuda_core::memcpy_htod_async::<i32>(
+                    cells_buf.device_pointer().cu_deviceptr(),
+                    tail.as_ptr(),
+                    n_cells_fixed,
+                    stream,
+                )
+                .expect("q4_qsa_select_dev: tail cells H2D failed");
+            }
+            return tempura_kernels::cutile_qsa::CutileQsa::prefix_view_i32(&cells_buf, n_cells_fixed);
+        }
         // 3. pool scores over the FULL pooled-cap grid (step-stable)
         let pooled_cap = {
             let sd = session.q4_qsa_dev.as_ref().unwrap();
@@ -29038,22 +29120,37 @@ impl CutileGpuModel {
         }
 
         // -- indexer pool scores + selection (host top-k, exact) -------
-        let pooled_arc = {
-            let sd = session.q4_qsa_dev.as_ref().unwrap();
-            sd.slots[gi].pooled.clone()
+        // The session's first kpool-1 tokens (n_visible == 0): no
+        // complete pool exists -- the oracle's selection is the
+        // incomplete TAIL only (qsa_select_cells with n_top = 0),
+        // and pool_scores refuses 0 by contract; build the tail
+        // cells directly.
+        let cells: Vec<i32> = if n_visible == 0 {
+            let n_tail = (p0 + 1) % kpool;
+            // p0+1-n_tail >= 0 always (n_tail == p0+1 here); written
+            // this way because `p0 - n_tail` underflows usize in
+            // debug builds on this arm
+            (0..n_tail)
+                .map(|i| (p0 + 1 - n_tail + i) as i32)
+                .collect()
+        } else {
+            let pooled_arc = {
+                let sd = session.q4_qsa_dev.as_ref().unwrap();
+                sd.slots[gi].pooled.clone()
+            };
+            let scores_parent = rs
+                .qsa
+                .pool_scores(stream, qi_r, &pooled_arc, n_visible, n_idx_h, idx_dim)
+                .expect("q4_qsa_break_work: pool scores");
+            let scores_view =
+                tempura_kernels::cutile_qsa::CutileQsa::prefix_view(&scores_parent, n_visible);
+            let scores = self.download_device_tensor(&scores_view);
+            rs.qsa.ret_arc(scores_parent);
+            crate::qwen4::qsa_select_cells(&scores, n_visible, kpool, top_pools, p0)
+                .into_iter()
+                .map(|c| c as i32)
+                .collect()
         };
-        let scores_parent = rs
-            .qsa
-            .pool_scores(stream, qi_r, &pooled_arc, n_visible, n_idx_h, idx_dim)
-            .expect("q4_qsa_break_work: pool scores");
-        let scores_view =
-            tempura_kernels::cutile_qsa::CutileQsa::prefix_view(&scores_parent, n_visible);
-        let scores = self.download_device_tensor(&scores_view);
-        rs.qsa.ret_arc(scores_parent);
-        let cells: Vec<i32> = crate::qwen4::qsa_select_cells(&scores, n_visible, kpool, top_pools, p0)
-            .into_iter()
-            .map(|c| c as i32)
-            .collect();
         assert!(
             cells.len() <= n_cells_fixed,
             "q4_qsa_break_work: selection {} exceeds the fixed cells count {n_cells_fixed}",
@@ -30380,6 +30477,7 @@ impl CutileGpuModel {
                     &fcur_host[..h],
                     m,
                     &mut block_host,
+                    None,
                 );
                 unsafe {
                     cuda_core::memcpy_htod_async::<f32>(

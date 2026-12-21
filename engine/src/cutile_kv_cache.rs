@@ -441,6 +441,14 @@ impl CutileKvCache {
         self.run_pages
     }
 
+    /// Bytes a relocation (growth-realloc or compaction move) must copy
+    /// for this cache: the LIVE PREFIX (seq_len tokens) across all
+    /// layers, K and V, at the pool's storage width.  The compaction
+    /// planner's cost metric (the engine's copy budget knob).
+    pub fn live_copy_bytes(&self) -> usize {
+        self.n_layers * 2 * self.seq_len * self.kv_dim * self.k_device.elem_size()
+    }
+
     /// Pages free in the shared pool (None = dedicated mode).  Lets the
     /// scheduler check swap-in headroom before attempting it.
     pub fn pool_free_pages(&self) -> Option<usize> {
@@ -546,49 +554,16 @@ impl CutileKvCache {
                     None
                 }
             })
-            .ok_or_else(|| EnsureCapacityError::Exhausted(PoolExhausted {
-                need_pages,
-                free_pages: pool.free_pages(),
-                largest_free_run: pool.largest_free_run(),
-            }))?;
+            .ok_or_else(|| {
+                EnsureCapacityError::Exhausted(PoolExhausted {
+                    need_pages,
+                    free_pages: pool.free_pages(),
+                    largest_free_run: pool.largest_free_run(),
+                })
+            })?;
         let old_base = self.base_page;
-        let elem = self.k_device.elem_size() as u64;
-        let live_elems = self.seq_len * self.kv_dim;
-        for layer in 0..self.n_layers {
-            let k_src =
-                self.k_device.ptr(layer) + (old_base * block_size * self.kv_dim) as u64 * elem;
-            let v_src =
-                self.v_device.ptr(layer) + (old_base * block_size * self.kv_dim) as u64 * elem;
-            let k_dst =
-                self.k_device.ptr(layer) + (new_run.start * block_size * self.kv_dim) as u64 * elem;
-            let v_dst =
-                self.v_device.ptr(layer) + (new_run.start * block_size * self.kv_dim) as u64 * elem;
-            if live_elems > 0 {
-                let copy = |dst: u64, src: u64| -> Result<(), EnsureCapacityError> {
-                    let r = match self.k_device.kv_dtype() {
-                        KvDtype::F16 => unsafe {
-                            cuda_core::memcpy_dtod_async::<half::f16>(
-                                dst,
-                                src,
-                                live_elems,
-                                &self.stream,
-                            )
-                        },
-                        KvDtype::E4M3 => unsafe {
-                            cuda_core::memcpy_dtod_async::<u8>(dst, src, live_elems, &self.stream)
-                        },
-                        KvDtype::F32 => unsafe {
-                            cuda_core::memcpy_dtod_async::<f32>(dst, src, live_elems, &self.stream)
-                        },
-                    };
-                    r.map_err(|e| {
-                        EnsureCapacityError::Kernel(KernelError::InvalidConfig(e.to_string()))
-                    })
-                };
-                copy(k_dst, k_src)?;
-                copy(v_dst, v_src)?;
-            }
-        }
+        self.d2d_move_live_prefix(old_base, new_run.start)
+            .map_err(EnsureCapacityError::Kernel)?;
         pool.free_pages_alloc(crate::gpu_page_pool::Run {
             start: old_base,
             pages: self.run_pages,
@@ -599,6 +574,93 @@ impl CutileKvCache {
         self.capacity_gen += 1;
         // The block table contents changed (new base) -- drop the cached
         // device table so the next paged attention call rebuilds it.
+        self.block_table_dev = None;
+        Ok(())
+    }
+
+    /// Stream-ordered D2D move of this run's LIVE PREFIX (seq_len
+    /// tokens) from pool offset `from_base` to `to_base` (per layer, K
+    /// and V).  Shared by the growth realloc arm of
+    /// [`Self::try_ensure_capacity`] and the compaction relocation
+    /// [`Self::relocate_to`] -- the bytes are identical, only the
+    /// destination changes.
+    fn d2d_move_live_prefix(&self, from_base: usize, to_base: usize) -> Result<(), KernelError> {
+        let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+        let elem = self.k_device.elem_size() as u64;
+        let live_elems = self.seq_len * self.kv_dim;
+        for layer in 0..self.n_layers {
+            let k_src =
+                self.k_device.ptr(layer) + (from_base * block_size * self.kv_dim) as u64 * elem;
+            let v_src =
+                self.v_device.ptr(layer) + (from_base * block_size * self.kv_dim) as u64 * elem;
+            let k_dst =
+                self.k_device.ptr(layer) + (to_base * block_size * self.kv_dim) as u64 * elem;
+            let v_dst =
+                self.v_device.ptr(layer) + (to_base * block_size * self.kv_dim) as u64 * elem;
+            if live_elems > 0 {
+                let copy = |dst: u64, src: u64| -> Result<(), KernelError> {
+                    let r = match self.k_device.kv_dtype() {
+                        KvDtype::F16 => unsafe {
+                            cuda_core::memcpy_dtod_async::<half::f16>(
+                                dst, src, live_elems, &self.stream,
+                            )
+                        },
+                        KvDtype::E4M3 => unsafe {
+                            cuda_core::memcpy_dtod_async::<u8>(dst, src, live_elems, &self.stream)
+                        },
+                        KvDtype::F32 => unsafe {
+                            cuda_core::memcpy_dtod_async::<f32>(dst, src, live_elems, &self.stream)
+                        },
+                    };
+                    r.map_err(|e| KernelError::InvalidConfig(e.to_string()))
+                };
+                copy(k_dst, k_src)?;
+                copy(v_dst, v_src)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// COMPACTION RELOCATION (2026-12-10, the livelock round's
+    /// structural follow-up): move this run to the already-reserved
+    /// `target` run (allocated from the pool via
+    /// [`GpuKvPagePool::alloc_pages_exact`] from a
+    /// [`GpuKvPagePool::plan_compaction`] plan).  The D2D copies are
+    /// STREAM-ORDERED behind every prior attention/read of the old
+    /// pages and ahead of every later use of the new pages, and the
+    /// engine performs the whole relocation between forwards -- no
+    /// kernel ever observes a half-moved run.  `target.pages` MUST be
+    /// >= the current `run_pages` (the plan only builds such targets:
+    /// the destination hole fit the whole victim).
+    pub fn relocate_to(&mut self, target: crate::gpu_page_pool::Run) -> Result<(), KernelError> {
+        let Some(pool_arc) = self.pool.clone() else {
+            return Err(KernelError::InvalidConfig(
+                "relocate_to on a dedicated (non-pooled) cache".into(),
+            ));
+        };
+        assert!(
+            target.pages >= self.run_pages,
+            "compaction target must hold the whole run"
+        );
+        let old_base = self.base_page;
+        self.d2d_move_live_prefix(old_base, target.start)?;
+        {
+            let mut pool = pool_arc
+                .lock()
+                .map_err(|_| KernelError::InvalidConfig("pool mutex poisoned".into()))?;
+            pool.free_pages_alloc(crate::gpu_page_pool::Run {
+                start: old_base,
+                pages: self.run_pages,
+            });
+        }
+        self.base_page = target.start;
+        self.run_pages = target.pages;
+        self.gpu_max_seq_len = target.pages
+            * tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+        self.capacity_gen += 1;
+        // Same transitions as the growth realloc arm: the block table
+        // contents changed (new base) and captured graphs must
+        // re-capture (capacity_gen).
         self.block_table_dev = None;
         Ok(())
     }
@@ -1273,6 +1335,71 @@ impl CutileKvCache {
         )
     }
 
+    /// The stream every engine-side device op on this cache rides -- the
+    /// async prefix-store enqueues its D2H copies here so pool-page reuse
+    /// later on the same stream cannot overtake them.
+    pub fn snapshot_stream(&self) -> &Arc<Stream> {
+        &self.stream
+    }
+
+    /// Enqueue-only raw snapshot of the live prefix `[0..tokens)`: per
+    /// layer, K then V, D2D-copied AS RAW POOL BITS into the DEVICE
+    /// staging buffer `dst` (layout `[2 * n_layers][tokens * kv_dim]`
+    /// elements of the pool dtype, tensor `t` at byte offset `t *
+    /// tensor_bytes`).  Returns the per-tensor byte count.  NO
+    /// synchronize: completion is observed by an event the CALLER
+    /// records on [`Self::snapshot_stream`] after this returns.
+    ///
+    /// WHY a device-side staging D2D and not a direct D2H: the copies
+    /// ride the ENGINE stream, so any same-stream work AFTER them --
+    /// including the first decode step of the very request whose
+    /// prefill just completed -- serializes behind the transfer.  An
+    /// on-stream D2H of a ~100 MB snapshot stalls that step by the
+    /// wire time (~6-10 ms -- the measured +2.5% wikitext residual);
+    /// the D2D into a snapshotter-owned staging buffer pins the
+    /// source bytes cheaply (~0.5-1 ms, then the pool pages are free
+    /// for reuse while the background thread drains the D2H from the
+    /// STABLE copy on its own non-blocking stream).
+    pub fn enqueue_prefix_snapshot(
+        &self,
+        tokens: usize,
+        dst: cuda_core::sys::CUdeviceptr,
+        dst_bytes: usize,
+    ) -> Result<usize, KernelError> {
+        if tokens == 0 || tokens > self.seq_len || tokens > self.gpu_max_seq_len {
+            return Err(KernelError::InvalidConfig(
+                "prefix snapshot: tokens out of range".into(),
+            ));
+        }
+        let elem = self.k_device.elem_size();
+        let tensor_bytes = tokens * self.kv_dim * elem;
+        let total = tensor_bytes * 2 * self.n_layers;
+        if dst_bytes < total {
+            return Err(KernelError::InvalidConfig(format!(
+                "prefix snapshot: dst {dst_bytes} < needed {total}"
+            )));
+        }
+        for layer in 0..self.n_layers {
+            let (k_src, v_src) = self.kv_device_base_ptrs(layer);
+            for (ti, src) in [(2 * layer, k_src), (2 * layer + 1, v_src)] {
+                unsafe {
+                    let rc = cuda_core::sys::cuMemcpyDtoDAsync_v2(
+                        dst + (ti * tensor_bytes) as cuda_core::sys::CUdeviceptr,
+                        src,
+                        tensor_bytes,
+                        self.stream.cu_stream(),
+                    );
+                    if rc != 0 {
+                        return Err(KernelError::InvalidConfig(format!(
+                            "prefix snapshot D2D rc={rc}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(tensor_bytes)
+    }
+
     /// Inputs for the paged prefill attention kernel (p20): zero-copy
     /// rank-2 pool views, the identity block table, and the kv_len device
     /// scalar.  The kv_len VALUE is uploaded via async H2D on this call
@@ -1560,16 +1687,18 @@ impl CutileKvCache {
         Ok(())
     }
 
-    /// Serving prefix-cache reseed: write a cached per-layer f32 KV
-    /// snapshot (`tokens` tokens) into this run's host mirror and upload
-    /// it, making the run's live prefix exactly the cached span (the
-    /// state a full prefill of those tokens would have left behind).
-    /// Returns false -- run untouched, caller falls back to a full
-    /// prefill -- on any shape mismatch or capacity/upload failure.
+    /// Serving prefix-cache reseed: write a cached per-layer KV
+    /// snapshot (`tokens` tokens, in this pool's own dtype -- raw f16/
+    /// e4m3 bits decode to f32 values that the upload cast re-encodes
+    /// to the SAME bits) into this run's host mirror and upload it,
+    /// making the run's live prefix exactly the cached span (the state
+    /// a full prefill of those tokens would have left behind).  Returns
+    /// false -- run untouched, caller falls back to a full prefill --
+    /// on any shape mismatch or capacity/upload failure.
     pub fn reseed_prefix(
         &mut self,
-        k_data: &[std::sync::Arc<Vec<f32>>],
-        v_data: &[std::sync::Arc<Vec<f32>>],
+        k_data: &[std::sync::Arc<crate::kv_cache::KvSnapshot>],
+        v_data: &[std::sync::Arc<crate::kv_cache::KvSnapshot>],
         tokens: usize,
     ) -> bool {
         if tokens == 0 || k_data.len() != self.n_layers || v_data.len() != self.n_layers {
@@ -1582,11 +1711,13 @@ impl CutileKvCache {
         if self.try_ensure_capacity(tokens).is_err() {
             return false;
         }
+        let mut k_scratch = Vec::new();
+        let mut v_scratch = Vec::new();
         for layer in 0..self.n_layers {
             self.append_host(
                 layer,
-                &k_data[layer][..elems],
-                &v_data[layer][..elems],
+                &k_data[layer].read_f32(&mut k_scratch)[..elems],
+                &v_data[layer].read_f32(&mut v_scratch)[..elems],
                 tokens,
             );
         }
@@ -1868,6 +1999,7 @@ impl Drop for CutileKvCache {
 mod tests {
     use super::*;
     use crate::config::ModelConfig;
+    use crate::gpu_page_pool::Run;
 
     fn make_stream() -> Arc<Stream> {
         use cuda_core::Device;
@@ -1908,6 +2040,159 @@ mod tests {
         assert_eq!(pool.lock().unwrap().free_pages(), free_before);
         drop(cache);
         assert!(pool.lock().unwrap().free_pages() > free_before);
+    }
+
+    /// The compaction relocation is a pure MOVE of the live prefix:
+    /// device bits are IDENTICAL before/after, pool page count is
+    /// conserved, and the coalescing promise (a contiguous
+    /// `need`-page run where none existed) is delivered.  The
+    /// geometry is the deferral signature: 48 free pages total, no
+    /// contiguous 32 (the 2026-12-08d "need 320, 368 free" shape).
+    #[test]
+    fn test_relocate_to_compaction_bit_identity() {
+        let config = ModelConfig::tiny_test();
+        let stream = make_stream();
+        let kv_dim = config.num_kv_heads * config.head_dim;
+        let pool = GpuKvPagePool::new_with_dims(config.num_layers, kv_dim, 256, stream.clone())
+            .unwrap();
+        let pool = Arc::new(std::sync::Mutex::new(pool));
+        let mut cache = CutileKvCache::new_pooled(&config, pool.clone(), 64, stream).unwrap();
+        // The initial run: pages_for(64)=4 pages + 16 margin = 20 at
+        // the largest (whole free) pool -> base 0.
+        assert_eq!(cache.base_page(), 0);
+        assert_eq!(cache.run_pages(), 20);
+
+        // Patterned live prefix (48 tokens) in the host mirror, then
+        // uploaded into the run (the swap_in upload path).
+        let live = 48;
+        for layer in 0..config.num_layers {
+            for i in 0..live * kv_dim {
+                cache.k_host[layer][i] = (i as f32) * 0.25 + layer as f32;
+                cache.v_host[layer][i] = -(i as f32) * 0.125 - layer as f32;
+            }
+        }
+        cache.advance(live);
+        cache.upload_mirror_into_run(0).unwrap();
+        let cs_before = cache.device_prefix_bits_checksum(0, live);
+        assert_ne!(cs_before, 0, "the pattern must be non-trivial");
+        assert_ne!(cs_before, u64::MAX);
+
+        // Fragmentation: keeper runs + free slivers so the pool has 48
+        // free pages but no contiguous 32.
+        {
+            let mut p = pool.lock().unwrap();
+            let k1 = p.alloc_pages_exact(36, 20).unwrap(); // keeper [36,56)
+            // (the carve leaves the [20,36) sliver free naturally)
+            let r2 = p.alloc_pages_exact(56, 20).unwrap(); // (will be freed: hole)
+            let k2 = p.alloc_pages_exact(76, 168).unwrap(); // keeper [76,244)
+            p.free_pages_alloc(r2); // free the [56,76) hole -> 16+20+12 free
+            // k1/k2 stay allocated (the other sessions' runs).
+            assert!(k1.pages == 20 && k2.pages == 168);
+            let free = p.free_pages();
+            let largest = p.largest_free_run();
+            assert_eq!(free, 48, "16 + 20 + 12 slivers");
+            assert_eq!(largest, 20, "no contiguous 32 -- the deferral signature");
+        }
+
+        // Plan: the only live cache's run must move into the [56,76)
+        // hole so its vacated [0,20) coalesces with the [20,36) sliver
+        // into a 36-page run.
+        let victim = Run {
+            start: cache.base_page(),
+            pages: cache.run_pages(),
+        };
+        let (v, target) = {
+            let p = pool.lock().unwrap();
+            p.plan_compaction(&[victim], 32).expect("plan exists")
+        };
+        assert_eq!(v, victim);
+        assert_eq!(target, Run { start: 56, pages: 20 });
+        // Execute exactly as the engine does.
+        let reserved = pool
+            .lock()
+            .unwrap()
+            .alloc_pages_exact(target.start, target.pages)
+            .expect("planned target allocates");
+        cache.relocate_to(reserved).unwrap();
+
+        // Bit identity of the moved prefix.
+        let cs_after = cache.device_prefix_bits_checksum(cache.base_page(), live);
+        assert_eq!(cs_after, cs_before, "relocation must not corrupt KV");
+        // Placement + conservation.
+        assert_eq!(cache.base_page(), 56);
+        assert_eq!(cache.run_pages(), 20);
+        assert_eq!(pool.lock().unwrap().free_pages(), 48);
+        assert!(pool.lock().unwrap().largest_free_run() >= 32);
+        // A 32-page allocation now succeeds (the unblocking promise).
+        let grown = pool.lock().unwrap().alloc_pages_from_largest(32);
+        assert!(grown.is_some());
+        pool.lock().unwrap().free_pages_alloc(grown.unwrap());
+    }
+
+    /// COMPACTION COST PROBE (run explicitly: `cargo test -- --ignored
+    /// relocate_cost_probe --nocapture`).  Times the real compaction
+    /// relocation (enqueue + device copy, synchronized) at Llama-8B
+    /// serving geometry (f16 pool, 32 layers, kv_dim 1024 = 128
+    /// KiB/token) across victim sizes -- the µs/MB numbers that feed
+    /// the trigger policy's cost accounting (docs/status 2026-12-10).
+    #[test]
+    #[ignore]
+    fn relocate_cost_probe() {
+        let stream = make_stream();
+        let (n_layers, kv_dim) = (32usize, 1024usize);
+        for tokens in [512usize, 2048, 8192] {
+            let mut config = ModelConfig::tiny_test();
+            config.num_layers = n_layers;
+            config.num_kv_heads = 8;
+            config.head_dim = 128;
+            config.max_seq_len = 8192;
+            let block_size = tempura_kernels::cutile_flash_attention::PAGED_BLOCK_SIZE;
+            // The victim run new_pooled carves: tokens rounded to pages
+            // + the +16-page growth margin.
+            let v_pages =
+                tokens.div_ceil(block_size) + CutileKvCache::GROWTH_HEADROOM_PAGES;
+            // Universe: victim run + a 16-page keeper + an equal hole.
+            let total = 2 * v_pages + 16;
+            let pool = GpuKvPagePool::new_with_dims_dtype(
+                n_layers,
+                kv_dim,
+                total,
+                stream.clone(),
+                KvDtype::F16,
+            )
+            .unwrap();
+            let pool = Arc::new(std::sync::Mutex::new(pool));
+            let mut cache = CutileKvCache::new_pooled(&config, pool.clone(), tokens, stream.clone())
+                .expect("victim run");
+            assert_eq!(cache.run_pages(), v_pages);
+            // Fill the live prefix and upload (the bytes actually moved).
+            for layer in 0..n_layers {
+                for i in 0..tokens * kv_dim {
+                    cache.k_host[layer][i] = i as f32 * 0.25 + layer as f32;
+                    cache.v_host[layer][i] = -(i as f32) * 0.125 - layer as f32;
+                }
+            }
+            cache.advance(tokens);
+            cache.upload_mirror_into_run(cache.base_page()).unwrap();
+            // The hole the plan would pick: reserve the exact target.
+            let target = pool
+                .lock()
+                .unwrap()
+                .alloc_pages_exact(v_pages + 16, v_pages)
+                .expect("hole");
+            let bytes = cache.live_copy_bytes();
+            let t0 = std::time::Instant::now();
+            cache.relocate_to(target).unwrap();
+            let _ = cache.snapshot_stream().synchronize();
+            let us = t0.elapsed().as_micros() as u64;
+            println!(
+                "[cost-probe] victim {tokens} tokens ({v_pages} pages): {bytes} bytes \
+                 in {us} µs = {:.2} GB/s",
+                bytes as f64 / (us.max(1) as f64 * 1e-6)
+            );
+            let cs = cache.device_prefix_bits_checksum(cache.base_page(), tokens);
+            assert_ne!(cs, 0);
+        }
     }
 
     #[test]
@@ -1970,6 +2255,202 @@ mod tests {
 
         cache.reset();
         assert_eq!(cache.seq_len(), 0);
+    }
+
+    /// The async prefix-store machinery's correctness gate, per pool
+    /// dtype: (a) the ENQUEUED raw-bits snapshot equals what the
+    /// blocking sync_host_from_device path produces (converted back
+    /// through the same helpers); (b) a reseed from the raw snapshot
+    /// reproduces the original cache's mirror BIT-EXACTLY (raw bits ->
+    /// f32 -> the upload cast's re-encode is the identity for f16/e4m3,
+    /// trivially so for f32).
+    #[test]
+    fn test_prefix_snapshot_raw_bits_and_reseed_roundtrip() {
+        for dtype in [KvDtype::F32, KvDtype::F16, KvDtype::E4M3] {
+            let config = ModelConfig::tiny_test();
+            let stream = make_stream();
+            let kv_dim = config.num_kv_heads * config.head_dim;
+            let n_layers = config.num_layers;
+            let tokens = 13;
+            let total_pages =
+                CutileKvCache::pages_for_tokens(tokens) + CutileKvCache::GROWTH_HEADROOM_PAGES + 8;
+            let pool = GpuKvPagePool::new_with_dims_dtype(
+                n_layers,
+                kv_dim,
+                total_pages,
+                stream.clone(),
+                dtype,
+            )
+            .unwrap();
+            let pool = std::sync::Arc::new(std::sync::Mutex::new(pool));
+            let mut cache =
+                CutileKvCache::new_pooled(&config, pool.clone(), tokens, stream.clone()).unwrap();
+            let elems = tokens * kv_dim;
+            let src: Vec<f32> = (0..elems * n_layers)
+                .map(|i| ((i * 37) % 211) as f32 * if i % 2 == 0 { 0.01 } else { -0.03 })
+                .collect();
+            for l in 0..n_layers {
+                let s = l * elems;
+                cache.append_host(l, &src[s..s + elems], &src[s..s + elems], tokens);
+            }
+            cache.advance(tokens);
+            cache.upload_host_prefix().unwrap();
+
+            // The quantized reference: the pool holds RNE(f16/src) (or
+            // the e4m3 encode) of the mirror's f32 -- the mirror itself
+            // stays the UNquantized host source right after the upload
+            // (host_stale == false, so sync_host_from_device would
+            // early-return).  Bits-level truth for a pool-dtype cache:
+            // quant(src) bits -> f32.
+            let expected_q: Vec<f32> = match dtype {
+                KvDtype::F32 => src.clone(),
+                KvDtype::F16 => {
+                    let mut bits = vec![0u16; src.len()];
+                    crate::kv_cache::f32_slice_to_f16_bits(&src, &mut bits);
+                    let mut out = vec![0.0f32; src.len()];
+                    crate::kv_cache::f16_bits_to_f32_slice(&bits, &mut out);
+                    out
+                }
+                KvDtype::E4M3 => src
+                    .iter()
+                    .map(|&x| {
+                        tempura_kernels::e4m3::e4m3_bits_to_f32(
+                            tempura_kernels::e4m3::f32_to_e4m3_bits(x),
+                        )
+                    })
+                    .collect(),
+            };
+
+            // (a) raw enqueued snapshot == the sync path's mirror.
+            // Device-staged exactly like the server snapshotter: D2D
+            // into a staging buffer on this cache's stream, then a
+            // blocking D2H from the stable copy.
+            let elem = match dtype {
+                KvDtype::F32 => 4,
+                KvDtype::F16 => 2,
+                KvDtype::E4M3 => 1,
+            };
+            let tensor_bytes = elems * elem;
+            let total_bytes = tensor_bytes * 2 * n_layers;
+            let mut stage = 0u64;
+            unsafe {
+                assert_eq!(
+                    cuda_core::sys::cuMemAllocAsync(
+                        &mut stage as *mut cuda_core::sys::CUdeviceptr,
+                        total_bytes,
+                        stream.cu_stream()
+                    ),
+                    0
+                );
+            }
+            let tb = cache
+                .enqueue_prefix_snapshot(tokens, stage, total_bytes)
+                .unwrap();
+            assert_eq!(tb, tensor_bytes);
+            let event = stream.context().new_event().unwrap();
+            event.record(&stream).unwrap();
+            event.synchronize().unwrap();
+            let mut dst = vec![0u8; total_bytes];
+            unsafe {
+                assert_eq!(
+                    cuda_core::sys::cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut _, stage, total_bytes),
+                    0
+                );
+            }
+
+            cache.sync_host_from_device(tokens).unwrap();
+            let mut conv = Vec::new();
+            for t in 0..2 * n_layers {
+                let l = t / 2; // t even = K, odd = V (both hold the same source)
+                let raw = &dst[t * tensor_bytes..(t + 1) * tensor_bytes];
+                let off = l * elems;
+                let want = &expected_q[off..off + elems];
+                let snap = match dtype {
+                    KvDtype::F32 => {
+                        let v: Vec<f32> = unsafe {
+                            std::slice::from_raw_parts(raw.as_ptr() as *const f32, elems).to_vec()
+                        };
+                        crate::kv_cache::KvSnapshot::F32(v)
+                    }
+                    KvDtype::F16 => {
+                        let v: Vec<u16> = unsafe {
+                            std::slice::from_raw_parts(raw.as_ptr() as *const u16, elems).to_vec()
+                        };
+                        crate::kv_cache::KvSnapshot::F16(v)
+                    }
+                    KvDtype::E4M3 => crate::kv_cache::KvSnapshot::E4m3(raw[..elems].to_vec()),
+                };
+                let got = snap.read_f32(&mut conv);
+                assert_eq!(got, want, "dtype={dtype:?} tensor {t} bits diverge");
+            }
+
+            // (b) reseed a FRESH run from the raw snapshots: the
+            // reseeded cache's device-resident KV must reproduce the
+            // original's mirror bit-for-bit.
+            let mut k_data = Vec::with_capacity(n_layers);
+            let mut v_data = Vec::with_capacity(n_layers);
+            for l in 0..n_layers {
+                let kt = &dst[(2 * l) * tensor_bytes..(2 * l + 1) * tensor_bytes];
+                let vt = &dst[(2 * l + 1) * tensor_bytes..(2 * l + 2) * tensor_bytes];
+                k_data.push(std::sync::Arc::new(match dtype {
+                    KvDtype::F32 => crate::kv_cache::KvSnapshot::F32(unsafe {
+                        std::slice::from_raw_parts(kt.as_ptr() as *const f32, elems).to_vec()
+                    }),
+                    KvDtype::F16 => crate::kv_cache::KvSnapshot::F16(unsafe {
+                        std::slice::from_raw_parts(kt.as_ptr() as *const u16, elems).to_vec()
+                    }),
+                    KvDtype::E4M3 => crate::kv_cache::KvSnapshot::E4m3(kt[..elems].to_vec()),
+                }));
+                v_data.push(std::sync::Arc::new(match dtype {
+                    KvDtype::F32 => crate::kv_cache::KvSnapshot::F32(unsafe {
+                        std::slice::from_raw_parts(vt.as_ptr() as *const f32, elems).to_vec()
+                    }),
+                    KvDtype::F16 => crate::kv_cache::KvSnapshot::F16(unsafe {
+                        std::slice::from_raw_parts(vt.as_ptr() as *const u16, elems).to_vec()
+                    }),
+                    KvDtype::E4M3 => crate::kv_cache::KvSnapshot::E4m3(vt[..elems].to_vec()),
+                }));
+            }
+            let pool2 = GpuKvPagePool::new_with_dims_dtype(
+                n_layers,
+                kv_dim,
+                total_pages,
+                stream.clone(),
+                dtype,
+            )
+            .unwrap();
+            let mut reseeded = CutileKvCache::new_pooled(
+                &config,
+                std::sync::Arc::new(std::sync::Mutex::new(pool2)),
+                tokens,
+                stream.clone(),
+            )
+            .unwrap();
+            assert!(reseeded.reseed_prefix(&k_data, &v_data, tokens));
+            // Force a REAL device readback on both caches (the mirrors
+            // are "fresh" after the uploads).
+            reseeded.mark_host_stale();
+            reseeded.sync_host_from_device(tokens).unwrap();
+            cache.mark_host_stale();
+            cache.sync_host_from_device(tokens).unwrap();
+            for l in 0..n_layers {
+                let off = l * elems;
+                let want = &expected_q[off..off + elems];
+                assert_eq!(
+                    &reseeded.k_host[l][..elems],
+                    want,
+                    "dtype={dtype:?} layer {l} K reseed not bit-exact"
+                );
+                assert_eq!(&reseeded.v_host[l][..elems], want);
+                // The ORIGINAL cache's device truth must agree with the
+                // reseeded one -- the round-trip claim, end to end.
+                assert_eq!(&reseeded.k_host[l][..elems], &cache.k_host[l][..elems]);
+                assert_eq!(&reseeded.v_host[l][..elems], &cache.v_host[l][..elems]);
+            }
+            unsafe {
+                cuda_core::sys::cuMemFreeAsync(stage, std::ptr::null_mut());
+            }
+        }
     }
 
     #[test]
@@ -2269,6 +2750,30 @@ impl GpuKvPagePool {
     /// when the adjacent pages are free.
     pub fn try_extend_run(&mut self, start: usize, pages: usize, target_pages: usize) -> bool {
         self.alloc.try_extend(start, pages, target_pages)
+    }
+
+    /// Allocate an EXACT run `[start, start+pages)` (the compaction
+    /// path's destination -- take precisely the run the plan chose).
+    pub fn alloc_pages_exact(
+        &mut self,
+        start: usize,
+        pages: usize,
+    ) -> Option<crate::gpu_page_pool::Run> {
+        self.alloc.alloc_exact_at(start, pages)
+    }
+
+    /// Plan a single-victim compaction (the 2026-12-10 livelock
+    /// follow-up): pick the live run whose relocation into an existing
+    /// hole coalesces a `need`-page contiguous run.  `live` are the
+    /// currently allocated runs (relocatable victims); pure -- does
+    /// not mutate the pool.  See
+    /// [`crate::gpu_page_pool::PageRunAllocator::plan_compaction`].
+    pub fn plan_compaction(
+        &self,
+        live: &[crate::gpu_page_pool::Run],
+        need: usize,
+    ) -> Option<(crate::gpu_page_pool::Run, crate::gpu_page_pool::Run)> {
+        self.alloc.plan_compaction(live, need)
     }
 
     /// Per-layer pool tensors (Arc clones; the whole pool, NOT the run).

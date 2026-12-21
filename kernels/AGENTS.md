@@ -23,6 +23,25 @@ crates re-PTX'd — BOTH fingerprints held EXACTLY (decode
 203820431232949, prefill 170541132943326, det=OK), engine cutile
 276/276, sanitizer-gate FULL PASS (moe-only allowlist). Output-neutral.
 See docs/status 2026-12-04.
+**Adopted 4f3dfdba4 2026-12-09** (branch `oxadopt3`, 12 commits past
+32ad24eed; the relevant new: #1946 Lean tactic fix — strip word
+wraparound before product probes + heartbeat-timeout rethrow; #1937
+cutile reusable-kernel reorg + an FP16 split-K GEMM example): backend
+.so rebuilt on both hosts (cross-host md5-identical
+9ca515f7ccf0f59361e0418f4c66d950), CudaOxide Lean lib CLEANLY
+rebuilt (rm -rf .lake; 29 jobs), all six oxide crates re-PTX'd with
+the inline lean-verifier green at the recorded counts (quantize 6/3,
+argmax 5, db 30, db_mbar 30, db_batch 186) — BOTH fingerprints held
+EXACTLY (decode 203820431232949, prefill 170541132943326, det=OK),
+probes rc=0, engine cutile 367/367, sanitizer-gate FULL PASS
+(moe-only allowlist). Output-neutral. The capture-tolerance patch
+(v2+v3) applies CLEANLY at 4f3dfdba4 (byte-identical working trees
+on both hosts; `git apply --check` verified from pristine — no
+regeneration needed). The moe twin RE-TRIED on the #1946 lib: FAILS
+with the SAME five-error signature — the packed-read/clamp goals are
+genuine omega counterexamples (missing mono links), not the probe
+hangs #1946 fixed; boundary current as of lib 4f3dfdba4. See
+docs/status 2026-12-09c.
 
 **`cargo oxide build` uses a
 cached backend `.so` from `~/.cargo/cuda-oxide/`** — point it at the local
@@ -177,6 +196,28 @@ Current results (RTX 5090, see `bench-gpu-rtx5090.json`):
 
 If you see `Symbol cuda_device__mma_sync__... not found`, the backend is stale.
 Rebuild it from upstream and set `CUDA_OXIDE_BACKEND`.
+
+## PTX authoring rule (2026-12-11, the prefill-ignition lesson): cross-warp
+smem handoffs are bar.sync, never lock-free
+
+The q6k kpar8-family GEMVs (kernels/src/q6k_gemv_v4_ptx.rs: kpar8, the
+cp.async batch, dual-block db, kpar8_moe) reduced their 8 warp partials
+through a lock-free smem exchange (predicated st.shared → membar.cta →
+`red.release.cta.shared.add` counter arrive / `ld.acquire` poll → thread-0
+sequential sum). All three attempted forms of that handoff had
+scheduling-dependent STALE-READ incidents on this hw/ptxas lineage — the
+2026-10-29 bisect (mbarrier form, then the plain-arrive form) and the
+2026-12-11 "prefill ignition" (the release/acquire form: 0-4 rare
+one-token corruptions per 32-session qwen4 GPU ppl run under co-resident
+GPU load, deterministic on a quiet box, racecheck-flagged 1.4M hazard
+pairs; scripts/q4ppl/* + docs/status 2026-12-11). The fix (all four
+entries, bit-identical by construction — same partials, same thread-0 sum
+order): predicated `st.shared` → `bar.sync 0` ×2 (the DEFER_BLOCKING
+double-bar) → thread-0 sum — the q4k family's discipline, which
+racecheck does not flag. RULE: any cross-thread visibility in
+hand-written PTX goes through bar.sync (or a formally verified atomic
+protocol with an incident-free record); compute-sanitizer racecheck over
+a real-model run is the audit tool for this class.
 
 ## Lean 4 kernel verification (`#[verify]`, cuda-oxide preview) — the tempura recipe
 
@@ -349,7 +390,13 @@ uniform branch keys + #1918 mir-lower fixes): FAILS with the SAME
 signature (validSymFunc, no_data_race on the atomic slice, the four
 omega-unprovable packed-read/clamp assert goals) — the failures were
 never uniformity-key collisions; boundary current as of lib 32ad24eed
-(see docs/status 2026-12-04). The host's moe_verified entry probe is
+(see docs/status 2026-12-04). RE-TRIED AGAIN 2026-12-09 on the adopted
+4f3dfdba4 Lean (#1946 word-wraparound stripping before product probes +
+scratch-omega pruning of %-bearing equalities): FAILS IDENTICALLY —
+#1946 fixed probe HANGS, and the moe goals fail fast as genuine omega
+counterexamples (the 53-stride/16-coefficient packed-read atoms with
+the ite-clamp mono links still never injected); boundary current as of
+lib 4f3dfdba4 (see docs/status 2026-12-09c). The host's moe_verified entry probe is
 gated on ptx_str.contains(ENTRY_MOE_VERIFIED) since 2026-12-04 — probing
 for the absent entry made cuModuleGetFunction return CUDA_ERROR_NOT_FOUND,
 which compute-sanitizer counts as a memcheck error.
@@ -594,3 +641,31 @@ extending the list. Any new PTX kernel or oxide host scratch-reuse
 path should land with this gate green -- and check scratch reuse sites
 against the ACTUAL n/k of every caller, not just the engine's
 (oxide_q4k_gemv_host.rs now enforces out-scratch >= n at every reuse).
+
+FRESH-WORKTREE PTX TRAP (2026-12-10f, q4ppl round — cost one discarded
+ppl build): `tools/oxide-gemv-q4k/oxide_gemv_q4k.ptx` is UNTRACKED
+(regenerable, cargo oxide build). In a fresh checkout with no
+cargo-oxide in PATH, kernels/build.rs's `ensure_ptx_file` writes an
+EMPTY `OUT_DIR/oxide_q4k_gemv.ptx`, `include_bytes!` bakes the empty
+embed into tempura-kernels, and — the load-bearing part —
+`OxideQ4kGemv::try_load` (kernels/src/oxide_q4k_gemv_host.rs,
+~line 250) returns None at the empty-embed gate BEFORE ever attempting
+the HAND-WRITTEN sm120 modules (q4k_gemv_v4_ptx etc.), so ALL q4k GPU
+kernels vanish silently: the qwen4 upload drops to `q4k=12288 /
+38.68 GB` (the healthy line is `q4k=12336 / 50.06 GB`), the m>1
+prefill falls to per-GEMM cuTile-JIT tile kernels, and the run is ~40x
+slower IN A DIFFERENT NUMERICS CLASS with zero warnings. The out-dir
+file is STICKY once written empty (ensure_ptx_file returns early while
+it exists; include_bytes! content changes never trigger recompiles) —
+copying the crate-root PTX after the first build does NOT fix it. Fix
+protocol: copy the crate-root PTX (from a host that ran `cargo oxide
+build`, byte-identical across hosts), `rm -f target/release/build/
+tempura-kernels-*/out/oxide_*.ptx` + remove the kernels fingerprints
+(`rm -rf target/release/build/tempura-kernels-*
+target/release/.fingerprint/tempura-kernels-*`), rebuild, then VERIFY
+the runtime log shows `oxide-gemv-q4k: loaded sm_120 v4 PTX` (the q6k
+module has an independent file path and survives the empty embed; q4k
+does not). Any arm-gate script should assert that line before
+accepting a record (see scripts/q4ppl/ladder.sh). The structural fix —
+attempting the hand-written sm120 modules even when the oxide core
+embed is empty — is the recorded q4ppl follow-up.

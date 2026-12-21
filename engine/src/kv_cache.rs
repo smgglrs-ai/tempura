@@ -447,18 +447,19 @@ impl KvCache {
     }
 
     /// Serving prefix-cache reseed (CPU twin of
-    /// `CutileKvCache::reseed_prefix`): write a cached per-layer f32 KV
+    /// `CutileKvCache::reseed_prefix`): write a cached per-layer KV
     /// snapshot (`tokens` tokens) into this cache, leaving exactly the
     /// state a full prefill of those tokens would have.  f16 storage
-    /// converts through the same RNE helper the prefill append uses, so
-    /// a snapshot read back via `k_data`/`v_data` round-trips
-    /// bit-identically.  Returns false (cache untouched) on shape
-    /// mismatch or compressed storage (recompressing a decompressed
-    /// snapshot is not guaranteed lossless).
+    /// converts through the same RNE helper the prefill append uses, and
+    /// raw f16/e4m3 snapshots decode to f32 values that re-encode to the
+    /// SAME bits, so a pool-dtype snapshot round-trips bit-identically.
+    /// Returns false (cache untouched) on shape mismatch or compressed
+    /// storage (recompressing a decompressed snapshot is not guaranteed
+    /// lossless).
     pub fn reseed_prefix(
         &mut self,
-        k_data: &[std::sync::Arc<Vec<f32>>],
-        v_data: &[std::sync::Arc<Vec<f32>>],
+        k_data: &[std::sync::Arc<KvSnapshot>],
+        v_data: &[std::sync::Arc<KvSnapshot>],
         tokens: usize,
     ) -> bool {
         if tokens == 0
@@ -474,12 +475,14 @@ impl KvCache {
                 return false;
             }
         }
+        let mut k_scratch = Vec::new();
+        let mut v_scratch = Vec::new();
         for layer in 0..self.num_layers {
             let elems = tokens * self.num_kv_heads * self.head_dims[layer];
             self.append_kv(
                 layer,
-                &k_data[layer][..elems],
-                &v_data[layer][..elems],
+                &k_data[layer].read_f32(&mut k_scratch)[..elems],
+                &v_data[layer].read_f32(&mut v_scratch)[..elems],
                 tokens,
             );
         }
@@ -710,13 +713,88 @@ impl KvCachePool {
     }
 }
 
+/// A cached per-layer KV snapshot in the POOL'S OWN dtype (raw bits for
+/// f16/e4m3 pools, f32 for f32 pools).  Raw-bit storage halves both the
+/// D2H bytes and the DRAM footprint for the default f16 serving pool and
+/// is lossless by construction: an f16 pool's values routed
+/// f16 bits -> f32 -> RNE f16 re-encode return to the SAME bits (and
+/// likewise for e4m3, pinned by the kernels round-trip tests), so a
+/// reseed from a raw snapshot reproduces the original prefill's KV
+/// bit-for-bit.  f32 pools keep f32 -- RNE-downcycling arbitrary f32 KV
+/// would NOT round-trip, and warm-vs-cold equivalence is the hard gate.
+#[derive(PartialEq, Debug)]
+pub enum KvSnapshot {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+    E4m3(Vec<u8>),
+}
+
+impl KvSnapshot {
+    /// Number of KV elements held (token-major flat layout, any dtype).
+    pub fn len(&self) -> usize {
+        match self {
+            KvSnapshot::F32(v) => v.len(),
+            KvSnapshot::F16(v) => v.len(),
+            KvSnapshot::E4m3(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// f32 view of the snapshot -- borrowed for the f32 arm, converted
+    /// through the exact shared helpers otherwise (identity values for
+    /// raw-bit arms).  `scratch` is reused across layers by callers.
+    pub fn read_f32<'s>(&'s self, scratch: &'s mut Vec<f32>) -> &'s [f32] {
+        match self {
+            KvSnapshot::F32(v) => v.as_slice(),
+            KvSnapshot::F16(v) => {
+                scratch.resize(v.len(), 0.0);
+                f16_bits_to_f32_slice(v, scratch);
+                scratch.as_slice()
+            }
+            KvSnapshot::E4m3(v) => {
+                scratch.clear();
+                scratch.extend(
+                    v.iter()
+                        .map(|&b| tempura_kernels::e4m3::e4m3_bits_to_f32(b)),
+                );
+                scratch.as_slice()
+            }
+        }
+    }
+
+    /// f16 raw-bits arm from an f32 source (the SYNC store fallback for
+    /// an f16 pool: values the pool produced came from f16 bits, so the
+    /// RNE re-encode is the identity).
+    pub fn from_f32_as_f16(src: &[f32]) -> Self {
+        let mut bits = vec![0u16; src.len()];
+        f32_slice_to_f16_bits(src, &mut bits);
+        KvSnapshot::F16(bits)
+    }
+
+    /// e4m3 raw-bits arm from an f32 source (same identity argument).
+    pub fn from_f32_as_e4m3(src: &[f32]) -> Self {
+        KvSnapshot::E4m3(
+            src.iter()
+                .map(|&x| tempura_kernels::e4m3::f32_to_e4m3_bits(x))
+                .collect(),
+        )
+    }
+
+    pub fn from_f32(src: &[f32]) -> Self {
+        KvSnapshot::F32(src.to_vec())
+    }
+}
+
 struct PrefixEntry {
     token_ids: Vec<u32>,
     /// Arc'd per-layer KV snapshots: a probe hands out cheap Arc clones
     /// -- a deep copy of a long prompt's KV (tens to hundreds of MB) on
     /// the admission/TTFT path was a measured p95 regression.
-    k_data: Vec<std::sync::Arc<Vec<f32>>>,
-    v_data: Vec<std::sync::Arc<Vec<f32>>>,
+    k_data: Vec<std::sync::Arc<KvSnapshot>>,
+    v_data: Vec<std::sync::Arc<KvSnapshot>>,
     seq_len: usize,
     ref_count: usize,
     last_used: u64,
@@ -829,24 +907,29 @@ impl PrefixCacheTable {
         if token_ids.is_empty() || cache.seq_len == 0 {
             return;
         }
-        let k_data: Vec<std::sync::Arc<Vec<f32>>> = (0..cache.num_layers)
-            .map(|layer| std::sync::Arc::new(cache.k_data(layer, cache.seq_len).into_owned()))
+        let k_data: Vec<std::sync::Arc<KvSnapshot>> = (0..cache.num_layers)
+            .map(|layer| {
+                std::sync::Arc::new(KvSnapshot::from_f32(&cache.k_data(layer, cache.seq_len)))
+            })
             .collect();
-        let v_data: Vec<std::sync::Arc<Vec<f32>>> = (0..cache.num_layers)
-            .map(|layer| std::sync::Arc::new(cache.v_data(layer, cache.seq_len).into_owned()))
+        let v_data: Vec<std::sync::Arc<KvSnapshot>> = (0..cache.num_layers)
+            .map(|layer| {
+                std::sync::Arc::new(KvSnapshot::from_f32(&cache.v_data(layer, cache.seq_len)))
+            })
             .collect();
         self.store_kv_with_salt(token_ids, salt, k_data, v_data, cache.seq_len);
     }
 
     /// Store an already-extracted per-layer KV snapshot (the serving GPU
-    /// path: the pooled run's host mirror slices).  `seq_len` must equal
-    /// `token_ids.len()` (the prompt's own KV, before any decode).
+    /// path: the pooled run's host mirror slices, in the pool's own
+    /// dtype).  `seq_len` must equal `token_ids.len()` (the prompt's own
+    /// KV, before any decode).
     pub fn store_kv_with_salt(
         &mut self,
         token_ids: &[u32],
         salt: Option<&str>,
-        k_data: Vec<std::sync::Arc<Vec<f32>>>,
-        v_data: Vec<std::sync::Arc<Vec<f32>>>,
+        k_data: Vec<std::sync::Arc<KvSnapshot>>,
+        v_data: Vec<std::sync::Arc<KvSnapshot>>,
         seq_len: usize,
     ) {
         if token_ids.is_empty() || seq_len == 0 || token_ids.len() != seq_len {
@@ -884,6 +967,49 @@ impl PrefixCacheTable {
                 last_used: self.tick,
             },
         );
+    }
+
+    /// Admission forecast for [`Self::store_kv_with_salt`]: whether an
+    /// insert of `seq_len` tokens would actually SURVIVE -- enough
+    /// budget/entry headroom exists after (simulated) LRU eviction, OR
+    /// an identical entry already exists (a same-size replacement is
+    /// pure churn: the snapshot work would be wasted).  The serving
+    /// store consults this BEFORE copying any KV (a snapshot whose
+    /// entry is refused or immediately evicted is ~100 MB of wasted
+    /// host writes -- the wikitext control's residual tax).
+    pub fn would_accept(&self, seq_len: usize, token_ids: &[u32], salt: Option<&str>) -> bool {
+        if token_ids.is_empty() || seq_len == 0 || token_ids.len() != seq_len {
+            return false;
+        }
+        let hash = Self::hash_tokens(token_ids, salt);
+        if let Some(e) = self.entries.get(&hash) {
+            return e.seq_len != seq_len;
+        }
+        if self.entries.len() < self.max_entries
+            && self.cached_tokens + seq_len <= self.max_total_tokens
+        {
+            return true;
+        }
+        // Simulate the store's LRU eviction without mutating: any
+        // ref_count==0 entry may go (serving reuse never pins), oldest
+        // first, freeing its real token footprint.
+        let mut tokens = self.cached_tokens;
+        let mut count = self.entries.len();
+        let mut lv: Vec<(u64, usize)> = self
+            .entries
+            .values()
+            .filter(|e| e.ref_count == 0)
+            .map(|e| (e.last_used, e.seq_len))
+            .collect();
+        lv.sort_unstable();
+        for (_, freed) in lv {
+            if count < self.max_entries && tokens + seq_len <= self.max_total_tokens {
+                return true;
+            }
+            count -= 1;
+            tokens = tokens.saturating_sub(freed);
+        }
+        count < self.max_entries && tokens + seq_len <= self.max_total_tokens
     }
 
     pub fn release(&mut self, token_ids: &[u32]) {
@@ -955,14 +1081,21 @@ impl tempura_kernel_api::VerifiedPrefixCache for PrefixCacheTable {
 
 pub struct PrefixMatch {
     pub matched_len: usize,
-    pub k_data: Vec<std::sync::Arc<Vec<f32>>>,
-    pub v_data: Vec<std::sync::Arc<Vec<f32>>>,
+    pub k_data: Vec<std::sync::Arc<KvSnapshot>>,
+    pub v_data: Vec<std::sync::Arc<KvSnapshot>>,
 }
 
 impl PrefixMatch {
     pub fn populate_cache(&self, cache: &mut KvCache) {
+        let mut k_scratch = Vec::new();
+        let mut v_scratch = Vec::new();
         for (layer, (k, v)) in self.k_data.iter().zip(self.v_data.iter()).enumerate() {
-            cache.append_kv(layer, k, v, self.matched_len);
+            cache.append_kv(
+                layer,
+                k.read_f32(&mut k_scratch),
+                v.read_f32(&mut v_scratch),
+                self.matched_len,
+            );
         }
         cache.advance(self.matched_len);
     }
@@ -2491,6 +2624,42 @@ mod tests {
             .probe_with_salt(&[1, 2, 3], Some("tenant-c"))
             .is_none());
         assert!(table.probe_with_salt(&[1, 2, 3], None).is_none());
+    }
+
+    #[test]
+    fn test_prefix_cache_would_accept_skips_churn() {
+        let config = ModelConfig::tiny_test();
+        let stride = config.num_kv_heads * config.head_dim;
+
+        let mk_cache = |fill: f32| {
+            let mut c = KvCache::new(&config);
+            let k = vec![fill; stride * 4];
+            c.append_kv(0, &k, &k, 4);
+            c.advance(4);
+            c
+        };
+
+        // A table at budget: a NEW entry only fits by evicting the LRU.
+        let mut table = PrefixCacheTable::with_budget(16, 10);
+        let c0 = mk_cache(0.5);
+        table.store(&[1, 2, 3, 4], &c0);
+        let c1 = mk_cache(0.6);
+        table.store(&[5, 6, 7, 8], &c1);
+        // Replacing an identical entry is churn -> NOT accepted.
+        assert!(!table.would_accept(4, &[5, 6, 7, 8], None));
+        // A same-hash different-size mismatch is refused by
+        // token_ids.len() != seq_len.
+        assert!(!table.would_accept(3, &[5, 6, 7, 8], None));
+        // A new 4-token entry fits by evicting the oldest.
+        assert!(table.would_accept(4, &[9, 10, 11, 12], None));
+        // An over-budget entry: never accepted.
+        assert!(!table.would_accept(11, &[9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19], None));
+        // Everything pinned -> eviction impossible -> refused.
+        let mut pinned = PrefixCacheTable::with_budget(16, 6);
+        let c = mk_cache(0.7);
+        pinned.store(&[1, 2, 3, 4], &c);
+        pinned.probe_with_salt(&[1, 2, 3, 4], None); // pins
+        assert!(!pinned.would_accept(4, &[9, 10, 11, 12], None));
     }
 
     #[test]

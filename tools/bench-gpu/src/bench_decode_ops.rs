@@ -21,7 +21,15 @@
 // Run:
 //   scripts/gpu-remote.sh bench decode-ops
 //   cargo run -p tempura-bench-gpu --release --bin bench-decode-ops
+//
+// --out record.json (ADDITIVE, 2026-12-10 benchmig): writes a BenchRecord
+// (bench "decode-ops") whose decode_ops arms pin every gate verdict
+// EXACT-OR-FAIL -- ok flags, mismatch censuses, and a bits fingerprint of
+// the compared GPU buffer where the arm holds one (a band-passing arm that
+// silently drifted still fails on bits_sum).  Joinable with
+// bench-gate-join; text output unchanged without the flag.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use cuda_core::Stream;
 use cutile::api;
@@ -33,6 +41,41 @@ use tempura_kernels::ggml::dequantize::dequantize_to_f32;
 use tempura_kernels::ggml::types::GgmlType;
 use tempura_kernels::kv_scatter_write::KvScatterWrite;
 use tempura_kernels::oxide_q6k_gemv_host::OxideQ6kGemv;
+
+// ---- record plumbing (thread-local: single-threaded main, zero text drift) --
+thread_local! {
+    static ARMS: RefCell<Vec<tempura_bench_gpu::bench_record::DecodeOpsArm>> =
+        RefCell::new(Vec::new());
+}
+
+fn rec(arm: tempura_bench_gpu::bench_record::DecodeOpsArm) {
+    ARMS.with(|a| a.borrow_mut().push(arm));
+}
+
+/// Record a gate arm with no natural buffer fingerprint (counts only).
+fn rec_ok(name: &str, ok: bool) {
+    rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+        name: name.into(),
+        ok,
+        bad: None,
+        n: None,
+        bits_sum: None,
+    });
+}
+
+fn rec_bad(name: &str, ok: bool, bad: u64) {
+    rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+        name: name.into(),
+        ok,
+        bad: Some(bad),
+        n: None,
+        bits_sum: None,
+    });
+}
+
+fn wrap_bits(v: &[f32]) -> u64 {
+    v.iter().fold(0u64, |a, x| a.wrapping_add(x.to_bits() as u64))
+}
 
 const HEAD_DIM: usize = 128;
 const N_HEADS: usize = 32; // Llama-3.1-8B Q heads
@@ -224,10 +267,46 @@ fn report(name: &str, gpu: &[f32], cpu: &[f32]) -> bool {    let mut max_abs = 0
         gpu.len(),
         if ok { "PASS" } else { "FAIL" }
     );
+    rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+        // arm names must be UNIQUE for the join's by-name matching: the flash
+        // tile sweep and the paged-gather checksums repeat their label across
+        // shape loops, so pin the compared length into the recorded name; a
+        // timing-bearing label ("(... us/iter)") is also time-UNstable and is
+        // recorded under its stable prefix only.
+        name: {
+            let stable = if name.contains(" us/iter)") {
+                name.split(" (").next().unwrap_or(name)
+            } else {
+                name
+            };
+            format!("{stable} n={}", gpu.len())
+        },
+        ok,
+        bad: Some(bad as u64),
+        n: Some(gpu.len() as u64),
+        bits_sum: Some(wrap_bits(gpu)),
+    });
     ok
 }
 
 fn main() {
+    // Args: [model.gguf] [--out record.json]
+    let mut model_arg: Option<String> = None;
+    let mut out_path: Option<std::path::PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--out" => out_path = Some(std::path::PathBuf::from(args.next().unwrap_or_else(|| {
+                eprintln!("--out needs a path");
+                std::process::exit(2);
+            }))),
+            p if p.starts_with('-') => {
+                eprintln!("unknown flag {p} (usage: bench-decode-ops [model.gguf] [--out record.json])");
+                std::process::exit(2);
+            }
+            p => model_arg = Some(p.to_string()),
+        }
+    }
     println!("=== tempura decode-ops correctness validation (GPU vs CPU math) ===\n");
     let mut all_ok = true;
 
@@ -351,6 +430,7 @@ fn main() {
             "  {vlabel} micro (REAL kernel, synthetic weights): wrong={mismatches} -> {}",
             if mismatches == 0 { "PASS" } else { "FAIL" }
         );
+        rec_bad(&format!("micro {vlabel}"), mismatches == 0, mismatches as u64);
         all_ok &= mismatches == 0;
         mismatches = 0;
         }
@@ -605,10 +685,12 @@ fn main() {
                 println!("  batched rope rows {label} (z reclaim): FAIL (buffer moved)");
                 all_ok = false;
             }
+            rec_ok(&format!("batched rope {label} z reclaim"), reclaim_ok);
             if batch_bits != batch_bits2 {
                 println!("  batched rope rows {label} (repeat): FAIL");
                 all_ok = false;
             }
+            rec_ok(&format!("batched rope {label} repeat"), batch_bits == batch_bits2);
             // Reference: the per-request table rope, one row at a time.
             let mut ref_bits: Vec<u32> = Vec::with_capacity(m * row_dim);
             let mut r_scratch = RopeScratch::new(&stream, n_heads, HEAD_DIM).unwrap();
@@ -640,6 +722,14 @@ fn main() {
                 "  batched rope rows {label} (m={m}, stride={src_stride}): {} ({mismatches} mismatched elements)",
                 if ok { "PASS" } else { "FAIL" }
             );
+            rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+                name: format!("batched rope {label} (m={m})"),
+                ok,
+                bad: Some(mismatches as u64),
+                n: Some(batch_bits.len() as u64),
+                // u32 bit patterns packed as the fingerprint (wrap-add)
+                bits_sum: Some(batch_bits.iter().fold(0u64, |a, b| a.wrapping_add(*b as u64))),
+            });
             all_ok &= ok;
         }
     }
@@ -778,6 +868,7 @@ fn main() {
              {scat_vs_cpu}, scatter-vs-cast {scat_vs_cast}, other-rows-zero {rest_zero16})",
             if ok16 { "PASS" } else { "FAIL" }
         );
+        rec_bad("kv scatter write f16 twin", ok16, (cast_vs_cpu + scat_vs_cpu + scat_vs_cast) as u64);
         if !ok16 {
             for i in 0..adv.len() {
                 if cast16[i] != cpu_f16[i] || scatter16[i] != cpu_f16[i] {
@@ -841,6 +932,7 @@ fn main() {
              {scat_vs_cpu8}, scatter-vs-cast {scat_vs_cast8}, other-rows-zero {rest_zero8})",
             if ok8 { "PASS" } else { "FAIL" }
         );
+        rec_bad("kv scatter write e4m3 twin", ok8, (cast_vs_cpu8 + scat_vs_cpu8 + scat_vs_cast8) as u64);
         if !ok8 {
             for i in 0..adv.len() {
                 if cast8[i] != cpu_e4m3[i] || scatter8[i] != cpu_e4m3[i] {
@@ -972,6 +1064,7 @@ fn main() {
                 "  kv scatter write rows f32 (m={m}): {} ({mismatches} mismatched elements)",
                 if ok { "PASS" } else { "FAIL" }
             );
+            rec_bad(&format!("kv scatter write rows f32 (m={m})"), ok, mismatches as u64);
             all_ok &= ok;
         }
 
@@ -1041,6 +1134,7 @@ fn main() {
                 "  kv scatter write rows f16 (m={m}): {} ({mismatches} mismatched elements)",
                 if ok { "PASS" } else { "FAIL" }
             );
+            rec_bad(&format!("kv scatter write rows f16 (m={m})"), ok, mismatches as u64);
             all_ok &= ok;
         }
 
@@ -1104,6 +1198,7 @@ fn main() {
                 "  kv scatter write rows e4m3 (m={m}): {} ({mismatches} mismatched elements)",
                 if ok { "PASS" } else { "FAIL" }
             );
+            rec_bad(&format!("kv scatter write rows e4m3 (m={m})"), ok, mismatches as u64);
             all_ok &= ok;
         }
 
@@ -1287,6 +1382,7 @@ fn main() {
                                     gpu.len(),
                                     if bad == 0 { "DETERMINISTIC" } else { "NONDETERMINISTIC" }
                                 );
+                                rec_bad(&format!("paged attn determinism ({label} seq={seq_len} kv={kv_len})"), bad == 0, bad as u64);
                                 all_ok &= bad == 0;
                             }
                         }
@@ -1341,6 +1437,7 @@ fn main() {
                                         gpu.len(),
                                         if bad == 0 { "DETERMINISTIC" } else { "NONDETERMINISTIC" }
                                     );
+                                    rec_bad(&format!("paged attn TC determinism ({label} seq={seq_len} kv={kv_len})"), bad == 0, bad as u64);
                                     all_ok &= bad == 0;
                                 }
                             }
@@ -1369,6 +1466,13 @@ fn main() {
                                     f.len(),
                                     if ok { "PASS" } else { "FAIL" }
                                 );
+                                rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+                                    name: format!("paged attn TC {label} (seq={seq_len} kv={kv_len})"),
+                                    ok,
+                                    bad: Some(bad as u64),
+                                    n: Some(f.len() as u64),
+                                    bits_sum: Some(wrap_bits(f)),
+                                });
                                 all_ok &= ok;
                             }
                         }
@@ -1514,8 +1618,8 @@ fn main() {
     // per layer) through oxide_q6k_gemv.forward_kpar_d2d -- the sm120
     // register-exchange kpar8 variant on Blackwell (dp4a kpar8 elsewhere);
     // TEMPURA_NO_SM120_Q6K=1 bisects back to the dp4a baseline.
-    let model_arg = std::env::args().nth(1);
     let model_path = match model_arg {
+        Some(p) => std::path::PathBuf::from(p),
         Some(p) => std::path::PathBuf::from(p),
         None => {
             let home = std::env::var("HOME").unwrap_or_default();
@@ -1684,6 +1788,13 @@ fn main() {
             "q4k sm120 kpar GEMV (real q_proj)",
             if rel < 0.02 { "PASS" } else { "FAIL" }
         );
+        rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+            name: "q4k sm120 kpar GEMV (real q_proj)".into(),
+            ok: rel < 0.02,
+            bad: None,
+            n: Some(g1.len() as u64),
+            bits_sum: Some(wrap_bits(&g1)),
+        });
         all_ok &= rel < 0.02;
 
         // Non-slot best-kpar path (Q8 dp4a).
@@ -1698,6 +1809,13 @@ fn main() {
             "q4k best-kpar GEMV (real q_proj)",
             if rel2 < 0.02 { "PASS" } else { "FAIL" }
         );
+        rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+            name: "q4k best-kpar GEMV (real q_proj)".into(),
+            ok: rel2 < 0.02,
+            bad: None,
+            n: Some(g2.len() as u64),
+            bits_sum: Some(wrap_bits(&g2)),
+        });
         all_ok &= rel2 < 0.02;
 
         // Rust-codegen raw-format kernel (q4k_gemv_dp4a_q8_raw, sm_80 PTX) --
@@ -1736,6 +1854,13 @@ fn main() {
             "q4k q8_raw GEMV (real q_proj)",
             if rel3 < 0.02 { "PASS" } else { "FAIL" }
         );
+        rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+            name: "q4k q8_raw GEMV (real q_proj)".into(),
+            ok: rel3 < 0.02,
+            bad: None,
+            n: Some(g3.len() as u64),
+            bits_sum: Some(wrap_bits(&g3)),
+        });
         all_ok &= rel3 < 0.02;
 
         // q8_raw per-row error census + one-hot sweeps (tail and main loops).
@@ -2296,6 +2421,13 @@ fn main() {
                 "q4k sm120 fused silu (real gate/up)",
                 if rel_fs < 0.02 { "PASS" } else { "FAIL" }
             );
+            rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+                name: "q4k sm120 fused silu (real gate/up)".into(),
+                ok: rel_fs < 0.02,
+                bad: None,
+                n: Some(gs.len() as u64),
+                bits_sum: Some(wrap_bits(&gs)),
+            });
             all_ok &= rel_fs < 0.02;
         }
 
@@ -2569,6 +2701,13 @@ fn main() {
                 "  BK={bk:<4} {us:8.1} us/iter ({gbps:6.0} GB/s) max_abs={max_abs:.6} -> {}",
                 if max_abs < 1e-2 { "PASS" } else { "FAIL" }
             );
+            rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+                name: format!("lm_head gemv BK={bk}"),
+                ok: max_abs < 1e-2,
+                bad: None,
+                n: Some(z.len() as u64),
+                bits_sum: Some(wrap_bits(&z)),
+            });
             all_ok &= max_abs < 1e-2;
         }
     }
@@ -2752,7 +2891,19 @@ fn main() {
                 "mxfp4 quant+gemm composition",
                 if rel < 0.02 { "PASS" } else { "FAIL" }
             );
-            all_ok &= rel < 0.02 || !a_real || !b_real; // real-real is the engine case
+            {
+                let gate_ok = rel < 0.02 || !a_real || !b_real; // real-real is the engine case
+                rec(tempura_bench_gpu::bench_record::DecodeOpsArm {
+                    name: format!(
+                        "mxfp4 quant+gemm composition m={m} m_pad={m_pad} a_real={a_real} b_real={b_real}"
+                    ),
+                    ok: gate_ok,
+                    bad: None,
+                    n: Some(gpu.len() as u64),
+                    bits_sum: Some(wrap_bits(&gpu)),
+                });
+                all_ok &= gate_ok;
+            }
             }
         }
 
@@ -2990,6 +3141,7 @@ fn main() {
                     "  q6k sm120_kpar8 determinism: {nondet}/8 stress runs bitwise-differ -> {}",
                     if nondet == 0 { "DETERMINISTIC" } else { "NONDETERMINISTIC (race live)" }
                 );
+                rec_bad("q6k sm120_kpar8 determinism", nondet == 0, nondet as u64);
             }
             _ => println!("  (q6k sm120 kpar8 variant not loaded; TEMPURA_NO_SM120_Q6K=1?)"),
         }
@@ -3091,6 +3243,7 @@ fn main() {
                     println!(
                         "  d={d:<3} nkv={nkv:<2} kv={kv_len:<4} bs={bs:<2} bc={bc:<2} SKIP ({e})"
                     );
+                    rec_ok(&format!("paged gather d={d} nkv={nkv} bs={bs} bc={bc}"), false);
                     all_ok = false;
                     continue;
                 }
@@ -3306,8 +3459,12 @@ fn main() {
             pool.total_pages()
         );
         all_ok &= run_b.base_page() == 8;
+        rec_ok("pool alloc B base=8", run_b.base_page() == 8);
         all_ok &= run_c.base_page() == 0;
+        rec_ok("pool alloc C hole-reuse base=0", run_c.base_page() == 0);
         all_ok &= pool.free_pages() + pool.allocated_pages() == pool.total_pages();
+        let pool_conservation = pool.free_pages() + pool.allocated_pages() == pool.total_pages();
+        rec_ok("pool alloc conservation", pool_conservation);
 
         // CPU mirror of the whole pool.
         let pool_tokens = total_pages * BS;
@@ -3474,6 +3631,10 @@ fn main() {
             let p = pool.lock().unwrap();
             all_ok &= p.free_pages() == 32; // everything back
         }
+        {
+            let p = pool.lock().unwrap();
+            rec_ok("tier pages freed after swap_out", p.free_pages() == 32);
+        }
 
         // Client D takes some of the freed pages (multi-client).
         let cache_d =
@@ -3481,11 +3642,13 @@ fn main() {
                 .expect("cache_d alloc failed");
         let d_base = cache_d.base_page();
         println!("  tiering: B was base={b_base}, D now base={d_base}");
-        all_ok &= d_base != b_base || {
+        let d_ok = d_base != b_base || {
             // D may reuse B's freed hole; what matters is conservation.
             let p = pool.lock().unwrap();
             p.free_pages() + p.allocated_pages() == p.total_pages()
         };
+        rec_ok("tiering D allocation (disjoint or conserved)", d_ok);
+        all_ok &= d_ok;
 
         // Swap B back in: fresh run (possibly different base), mirror
         // re-uploaded.  Attention must match the ORIGINAL reference.
@@ -3522,6 +3685,57 @@ fn main() {
     } else {
         println!("FAILURES above -- a decode-only kernel is wrong.");
     }
+
+    // --- structured record (ADDITIVE: only with --out) ----------------------
+    if let Some(out) = out_path {
+        use tempura_bench_gpu::bench_record::{self, BenchRecord};
+        println!("  Hashing model (sha256) for the record...");
+        let model_sha256 = if model_path.is_file() {
+            bench_record::sha256_file(&model_path).expect("failed to hash model for the record")
+        } else {
+            "model-not-found".to_string()
+        };
+        let arms = ARMS.with(|a| std::mem::take(&mut *a.borrow_mut()));
+        let record = BenchRecord {
+            schema: bench_record::SCHEMA_VERSION,
+            git_sha: bench_record::git_sha(),
+            model_path: model_path.display().to_string(),
+            model_sha256,
+            bench: "decode-ops".to_string(),
+            device: "cuda".to_string(),
+            prefill_len: None,
+            prefill_warmup: None,
+            prefill_iters: None,
+            warmup_decode: None,
+            bench_decode: None,
+            batch_sizes: None,
+            only_m: None,
+            ab_steps: None,
+            probe_fp: None,
+            prefill_fp: None,
+            prefill_det_ok: None,
+            batch_rows: Vec::new(),
+            ab_scenarios: Vec::new(),
+            decode_ops: arms,
+            kv_swap: Vec::new(),
+            prefill_tok_s: None,
+            decode_tok_s: None,
+            ttft_p50_ms: None,
+            ttft_p95_ms: None,
+            itl_p50_ms: None,
+            itl_p95_ms: None,
+            bisect_env: bench_record::collect_bisect_env(&[]),
+            timestamp: bench_record::timestamp_utc(),
+        };
+        bench_record::write_record(&record, &out).expect("failed to write the bench record");
+        println!(
+            "  Record written to {} (bench decode-ops, {} arms, verdict {})",
+            out.display(),
+            record.decode_ops.len(),
+            if all_ok { "PASS" } else { "FAIL" },
+        );
+    }
+
     if !all_ok {
         std::process::exit(1);
     }

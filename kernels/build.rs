@@ -128,6 +128,36 @@ fn main() {
                 .join("tools/oxide-moe-route/oxide_moe_route.ptx"),
         );
     }
+
+    // -- stub-PTX guard (2026-12-10 benchmig) ----------------------------------
+    // The oxide kernel PTX files are include_bytes!-embedded at COMPILE time:
+    // a present-but-trivial file (a stray copy of a stub, a truncated write)
+    // is baked in permanently and NO out-dir copy can fix it post-hoc -- the
+    // 2026-12-09 fresh-worktree trap (argmax/NaN intact, bits_sum garbage).
+    // An EMPTY file stays the documented non-fatal fallback (try_load returns
+    // None, cuTile takes over); anything non-empty but implausibly small is a
+    // stub and fails the build with the remediation.
+    const MIN_CREDIBLE_PTX: u64 = 4096;
+    for name in [
+        "oxide_q4k_gemv.ptx",
+        "oxide_q6k_gemv.ptx",
+        "oxide_q2_gemv.ptx",
+        "oxide_decode_attn.ptx",
+    ] {
+        let p = std::path::Path::new(&out_dir).join(name);
+        if let Ok(meta) = std::fs::metadata(&p) {
+            let len = meta.len();
+            if len > 0 && len < MIN_CREDIBLE_PTX {
+                panic!(
+                    "tempura-kernels build.rs: {name} in OUT_DIR is {len} bytes -- a stub PTX \
+                     embedded at COMPILE time bakes in permanently (include_bytes!) and cannot \
+                     be fixed by out-dir copies.  Delete it and regenerate the real PTX with \
+                     `scripts/gpu-remote.sh oxide` (or copy tools/oxide-*/target/release/* \
+                     from a host that built them), then rebuild tempura-kernels."
+                );
+            }
+        }
+    }
 }
 
 /// Ensure `ptx_path` exists so `include_bytes!` in the host wrappers

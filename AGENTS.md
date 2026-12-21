@@ -7,6 +7,13 @@ differentiator is verification-first architecture: every layer — from
 quantization bit-packing to the batch scheduler — carries machine-checked
 proofs (Kani, Verus, TLA+) alongside the production code.
 
+**STANDING CONSTRAINT (EP phase, from the user, 2026-12-10): DEEPSEEK IS
+BANNED — no DeepSeek models (V2-Lite or otherwise) in any gate, test,
+bench, or example of the expert-parallelism phase. Qwen4-35B-A3B is the EP
+flagship; the qwen4 MoE config class (softmax-topk, sigmoid-gated shared
+expert) is the target semantics. The MLA/DeepSeek code paths stand but are
+out of EP scope.**
+
 
 **STATUS lives in `docs/status/current.md` (the `status` reference) — read it
 before planning work. It lists verified gaps and open items; do not assume they
@@ -26,32 +33,53 @@ gx10-d33b.local (192.168.1.93); aarch64 Grace-Blackwell (sm_121), 20 cores,
 122 GB UNIFIED memory (device memory IS host memory — no cuda_copy needed in
 UCX for device-adjacent transfers), driver 620.70.10, CUDA 13.5 (nvcc at
 /usr/local/cuda-13.5/bin, OFF PATH), RHEL 10.3, rustc 1.100.1 + the pinned
-nightly-2026-04-03 aarch64. **d33b IS OFF-LIMITS** (a 59 GB vLLM engine runs
-there — read-only checks only; never build/bench/load it). **aarch64
-BUILDS GREEN since the port merge 33875ca (2026-12-08d)** — workspace
-0 errors, kernels 536/0 on gx10-a772 dotprod hardware; the residual
-aarch64 debt is PERF + PROOF (scalar fallbacks where x86 has AVX2,
-NEON for only 5 of ~12 vec_dot families, nightly-bound f16 stdarch,
-f16 KV disabled) — the ggml-displace branch owns that (see
-docs/status 2026-12-09b/c). Fabric: every
+nightly-2026-04-03 aarch64. **BIG.LITTLE TOPOLOGY (verified on all three,
+2026-12-11): Cortex-X925 PERFORMANCE cores = CPUs 5-9 and 15-19 (3.9 GHz);
+Cortex-A725 efficiency = CPUs 0-4 and 10-14 (2.808 GHz)** — the O/S
+scheduler splits threads freely over BOTH, so any unpinned parallel run
+lands half its threads on the efficiency cores. tempura's pools do NO
+affinity pinning (TEMPURA_POOL_THREADS is a worker COUNT, not a core set)
+— pin the perf set via `taskset -c 5-9,15-19` for GB10 benchmarks/gates
+(the r30+ scripts do; affinity is scheduling, not arithmetic); pool-side
+perf-core selection is the recorded follow-up. All GB10 CPU-side perf
+numbers recorded before 2026-12-11 (rounds 27-29 prefill etc) were
+default-affinity — re-measure pinned before comparing. d33b WAS off-limits through rounds 21-26
+(a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
+no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes
+are arch-portable; check for foreign processes before loading it, and
+note the whole fleet went through a rolling-reboot cycle that day).
+**aarch64 BUILDS GREEN since the port merge 33875ca (2026-12-08d)** —
+workspace 0 errors, kernels 536/0 on gx10-a772 dotprod hardware; the
+residual aarch64 debt is PERF + PROOF (scalar fallbacks where x86 has
+AVX2, NEON for only 5 of ~12 vec_dot families, nightly-bound f16
+stdarch, f16 KV disabled) — the open item the ggml-displace line owns
+(see docs/status 2026-12-09b/c). Fabric: every
 node pair is directly connected by TWO 200 Gb/s mlx5 ports (full triangle);
 9b99↔a772 rides 10.12.0.0/31 (enp1s0f0np0↔enp1s0f1np1) and 10.12.2.0/31
-(enP2p1s0f0np0↔enP2p1s0f1np1); measured TCP ~97-99 Gb/s (4-stream iperf3),
-single-stream ~45 Gb/s. NIXL 1.5.2 + UCX 1.23.0 at ~/.local/{nixl152,ucx123}
-on 9b99+a772 (DRAM stack; a nixl UCX plugin refuses any explicit UCX_TLS
-without cuda_copy when GPUs are visible — pin UCX_NET_DEVICES only, leave
-UCX_TLS unset). **VERBS UCX (2026-12-08, TP round 24): the round-21 stack
-was built --without-verbs — every cross-node RMA rode emulated TCP puts at
-~0.5-0.8 GB/s. A verbs build lives at ~/.local/ucx123ib on 9b99+a772
-(UCX 1.23.0 --with-verbs --enable-mt --without-cuda, no-root; nixl loads
-it via LD_LIBRARY_PATH ordering, same ABI). RDMA devices mlx5_0..3 map
-symmetrically on both nodes to enp1s0f0np0..enP2p1s0f1np1 (PCI-verified);
-the 9b99↔a772 fabric link pins UCX_NET_DEVICES=mlx5_0:1 (9b99) /
-mlx5_1:1 (a772) — UNPINNED selection picks the d33b-facing mlx5_2/3 and
-the ep dies "Destination is unreachable". Raw put ceiling on that stack:
-11.6 GB/s (single 16 MiB put; putbw probe in the tp-ring binary).**
-The GB10s have NO github ssh access — sync via git bundles
-(~/git-bundles) over ssh; gate: scripts/tp-fabric-smoke/run.sh. RING
+(enP2p1s0f0np0↔enP2p1s0f1np1); 9b99↔d33b 10.13.0.0/31 + 10.13.2.0/31;
+a772↔d33b 10.23.0.0/31 + 10.23.2.0/31; measured TCP ~97-99 Gb/s
+(4-stream iperf3), single-stream ~45 Gb/s. NIXL 1.5.2 + UCX 1.23.0 at
+~/.local/{nixl152,ucx123} (DRAM stack) and the VERBS UCX build at
+~/.local/ucx123ib on ALL THREE nodes (UCX 1.23.0 --with-verbs
+--enable-mt --without-cuda, no-root; nixl loads it via LD_LIBRARY_PATH
+ordering, same ABI). RDMA devices mlx5_0..3 map PCI-verified
+SYMMETRICALLY on all three nodes (mlx5_0=enp1s0f0np0, mlx5_1=enp1s0f1np1,
+mlx5_2=enP2p1s0f0np0, mlx5_3=enP2p1s0f1np1); raw single-put ceiling
+~11.6-11.7 GB/s per pair (putbw, all three pairs measured 2026-12-09).
+DEVICE PINNING (round 27): NEVER a multi-device UCX_NET_DEVICES list —
+UCX multi-device ep resolution does NOT pick the reachable device on
+the p2p triangle (verified with raw ucx_perftest, both list orders,
+unpinned), and nixl 1.5.2's `device_list` backend param is a NO-OP (the
+mdsize diagnostic: pinned and unpinned mds are byte-identical). The
+working mechanism is tp-ring's PER-PEER AGENTS: TEMPURA_RING_SUCC_DEV /
+TEMPURA_RING_PRED_DEV name the mlx5 facing each peer; NixlWire creates
+one NIXL agent per link, setenv'ing UCX_NET_DEVICES=<dev>:1 immediately
+before each backend creation (each Agent's ucp_init re-reads the env).
+For the ring order 9b99→a772→d33b every rank's succ rides its mlx5_0
+and pred its mlx5_1 (the symmetric map makes the pin list identical on
+all nodes). The GB10s have NO github ssh access — sync via git bundles
+(scripts/tp-ring/sync-tp3.sh) over ssh; gates: scripts/tp-ring/
+run-gb10-pipeline.sh + run-fabric3.sh (the three-node gate). RING
   ALLREDUCE (2026-12-08, TP round 22, branch tp-ring): the crate
   `crates/tp-ring` — chunked ring reduce-scatter + allgather over NIXL
   Writes (send_chunk(r,t) = (r-t) mod N over 2N-2 steps; stage slots +
@@ -156,6 +184,200 @@ The GB10s have NO github ssh access — sync via git bundles
   wall) and TEMPURA_POOL_THREADS (each rank pins cores/world workers
   before the OnceLock pool initializes — two full-size spin pools
   contended so badly that TP=2 prefill ran 8x under mono).
+  ROUND 27 (2026-12-09, branch tp3): TP=3, THE THREE-NODE DEMONSTRATION
+  — d33b brought up (verbs stacks scp'd), the ring at N=3 with ONE RANK
+  PER GB10 over the verbs fabric (TP-RING-FABRIC3 gate ×3 bit-exact,
+  checksum d20a63f0dcb8bb23), the sharded engine at world 3 BIT-EXACT
+  vs the order-faithful reference (TP-WIRE3-PIPELINE PASS on
+  SmolLM2-135M — 9 q/3 kv heads split 3/1 per rank; per-rank weights
+  113,239,296 B vs mono 339,436,800 B = the 0.3335x memory split), and
+  the serving demo across all three nodes (TP-SERVE3 PASS — rank 0 HTTP
+  on 9b99, workers on a772+d33b, greedy determinism the hard arm).
+  LOAD-BEARING TRANSPORT FINDING: UCX multi-device NET_DEVICES lists do
+  NOT resolve per-ep on the p2p triangle (raw ucx_perftest hangs) and
+  nixl 1.5.2's device_list param is a no-op — per-PEER NIXL agents with
+  a setenv'd UCX_NET_DEVICES per backend creation are the mechanism
+  (TEMPURA_RING_SUCC_DEV/PRED_DEV; the bootstrap wire now carries TWO
+  mds per rank). VOCAB PADDING landed (V' = ceil(V/world)*world — most
+  vocabs are 2^k-ish and NEVER divisible by 3; pad rows' logits are
+  never read: greedy bounds its scan, the sampled gather truncates).
+  TP=2 CROSS-NODE over the verbs fabric (round-24's queued item):
+  BIT-EXACT on Qwen3-32B-Q4_K_M, prefill 176.8s vs mono 329.7s = 1.85x,
+  10.45 GiB weights/rank (the 0.5x split at scale). The 32B CANNOT run
+  TP=3 (64/8 heads don't split by 3 — the Megatron head-divisibility
+  wall; head padding q 64→72/kv 8→9 is the designed follow-up). Loader
+  fix on the way: Q4K/Q6K shards ride get_q4k/get_q6k, not get_typed
+  (the 32B Q4_K_M's shards were "missing"); tp_gate --quant loads via
+  the mmap-typed loader (the f32 dequant of a 32B is 131 GB — OOM).
+  **EXPERT PARALLELISM (EP round 29, 2026-12-10, branch tp-ep): the MoE
+  SUBRVIERS of the qwen4exp CPU forward run EXPERT-PARALLEL over the NEW
+  all-to-all collective (`crates/tp-ring/src/alltoall.rs` — the wire
+  family's second protocol member; `A2aWire` over MemA2a in-process and
+  the UvWire A2A extension, header+payload segments, per-direction stage
+  rings + consumed acks, NO-DROP slot backpressure). BLOCK expert
+  placement (NOT round-robin — the fold's f32 association breaks),
+  home-rank DISPATCH with token-id headers riding the same framed
+  writes, ordered-chain COMBINE with the fold INSIDE the collective
+  (one f32 += per (token,expert) in ascending expert-id order — mono
+  moe_ffn's exact sequence, so EP ≡ mono BIT-EXACT by construction;
+  mono IS the reference), shared expert replicated, adding last. The
+  persistent `A2aCtx::pending` arrival reorder buffer is LOAD-BEARING:
+  phases legitimately overlap across ranks (a fast rank's combine posts
+  arrive while a slow rank drains its dispatch round) — future metas
+  are BUFFERED, never errored/dropped (root cause of the one fabric
+  desync; found+fixed on the 35B gate). GATED on Qwen4-35B-A3B
+  (UD-Q4_K_M — the ONLY EP model class per the standing DEEPSEEK BAN):
+  EP=3 across the three GB10s over the verbs fabric BIT-EXACT vs mono
+  at TOK=16 AND TOK=64 with greedy-chain parity
+  (scripts/tp-ep/run-fabric3.sh, EP-SELFTEST-FABRIC3 for the collective,
+  the tiny-config engine test for small scales). Per-rank EXPERT SHARDS
+  (engine/examples/q4_shard_export): production EP ships ONE shard per
+  node — the exporter expands the physical FUSED expert tensors
+  (llama.cpp `blk.N.ffn_*_exps.weight` 3-D expert-major form) into
+  per-expert pre-split names with GLOBAL ids, --verify gates the export
+  on the loader path, --compare proved merged≡split bit-identical
+  (35.17 GB / 912 tensors). Measured: prefill ~1.8x mono at TOK=16;
+  VmHWM 12.0 GiB/rank vs 25.9 mono (the expert third only — the
+  replicated non-MoE stack bounds subriver-only EP); load skew ±1%;
+  wire ~8.4 MB/prefill-rank at TOK=16 (the m×h chain frames dominate at
+  large m). EP+TP composition, EP serving, N-generic dispatch (full
+  mesh only at N<=3 today), the RAM-split typed-loader fix, and
+  drop/capacity semantics are the recorded follow-ups.**
+  EXP+TP COMPOSITION (round 30 phase 1, 2026-12-11, branch tp-compose):
+  the SAME world-ranks run attention TP-windowed AND experts EP-placed
+  — `forward_qwen4_ep_tp` (qwen4.rs): windowed q|gate/k/v + per-rank KV
+  + the attn_out COPY-GATHER (EpExchange::gather — a dispatch round on
+  the A2A wire, NOT the ring: ring+a2a concurrency was never gated)
+  with o_proj REPLICATED (mono-exact — Megatron row-parallel + ring
+  allreduce changes f32 association, the documented follow-up), a
+  REPLICATED indexer/routers (the identical-input invariant — no extra
+  sync; the combine already lands identical bytes on every rank),
+  vocab-parallel embedding/lm_head, the 11.5-GB PLE hash table in
+  exact thirds, and the EMPTY ATTENTION WINDOW legalized
+  (`validate_qwen4_composed_tp_ep`/`stamp_rank_composed`: the 35B's
+  16 q / 2 kv heads at world 3 leaves rank 2 attention-empty — legal
+  composed-only, its expert block is its work). Composed shards
+  (q4_shard_export --tp) carry expert block + TP windows + the
+  `tempura.tp.embedding_sliced` + explicit `{arch}.vocab_size` stamps
+  (the loader's vocab_size_from_embed heuristic + the GGUF's missing
+  vocab metadata — both found by the gate). GATED on the 35B across
+  the three GB10s BIT-EXACT vs mono at TOK=16 AND TOK=64
+  (scripts/tp-compose/run-fabric3.sh; fp e21633c7d65602f0 /
+  b393d71a2f2b657a), the tiny composed gate at worlds 2 and 3, VmHWM
+  9.9-10.0 GiB/rank vs mono 25.87. VALIDATION MOVED TO THE GB10s (the
+  deployment arch, user directive 2026-12-11); two aarch64 findings
+  routed to the kernels owner: gemma mono PANICS on aarch64
+  (forward_q4k_preq k=1024, pre-existing at main) and the qwen3-0.6B
+  anchor's absolute nll shifts 13154.0595 vs x86's 13156.1037 (NEON
+  divergence; all four arms stay internally bit-exact).
+  ROUND 30 PHASE 2 (2026-12-11, same branch): COMPOSED SERVING CLOSED —
+  `TpEngineKind` (server/src/tp.rs) makes the round-26 serving
+  skeleton engine-agnostic; `ComposedTpEngine` runs
+  `forward_qwen4_ep_tp` over the UvWire a2a with greedy = LOCAL argmax
+  (the lm_head copy-gather already lands the full logits row on every
+  rank), marker-based composed detection (tempura.tp.embedding_sliced
+  + qwen4 → build_tp_cluster dispatch; production ships ONE shard per
+  node). GATE scripts/tp-compose/run-ep-server-fabric3.sh: the 35B
+  served across the three GB10s (rank-0 HTTP on 9b99, workers on
+  a772+d33b) TEXT-IDENTICAL vs the monolithic server on the five-arm
+  standing discipline (greedy completions + 3-concurrent +
+  completions streaming + chat + chat stream-vs-stream) + the sampled
+  smoke. THE GATE'S FINDING: the "concurrent-arm divergence" was a
+  RENDER artifact — the qwen4 greedy chain legitimately emits a
+  specials-region EOS mid-generation (id 248044 on the 35B; the
+  declared eos_token_id is a DIFFERENT id, so both engines continue
+  past it; mono's completions decode() DROPS the marker, the TP arm
+  rendered with keep_special) — the composed chain is bit-identical
+  to mono's (17-digit TD ladders + identical lm_head top3 on every
+  rank); the fix is decode() render parity in completions_tp (chat/
+  stream arms KEEP specials — the think-block filter + mono-chat
+  parity). The qwen4 chat arm needs enable_thinking:false at short
+  max_tokens (thinking-on ⇒ content lives in reasoning_content on
+  BOTH sides — equal but un-extractable). ALSO FOUND: pulp's f32 gemm
+  at m==1 is n-SLICE-UNSTABLE ON X86 (fixed-dimension probe: the same
+  weight rows through n=256 vs n=512 differ in bits for 133/256
+  elements at m=1, ZERO at m=12 — the m=1 microkernel packs by n;
+  NEON m=1 is n-consistent, which is why the 35B decode chain is
+  bit-exact on the GB10s) — routed to the kernels owner with the
+  NEON anchor finding; production window shards are quantized
+  (mul_mat_q, n-stable). The tiny composed test gates bit-exact on
+  aarch64 + a <=5e-6 ulp band at decode steps on x86. THE X925
+  MEASUREMENTS (scripts/tp-compose/r30-x925-measurements.md; every
+  prior GB10 CPU number was default-affinity — half the threads land
+  on the 2.8-GHz A725s): mono 1.22x prefill / 1.07x decode; the
+  composed WORLD-2 pair (9b99+d33b, the first world-2 real-model
+  composed gate — fp e21633c7d65602f0 == the mono reference, 12/12
+  rank-runs, 18.5-GB/rank shards) 1.48x prefill / 1.18x decode — the
+  parallel shape gains MORE (the unpinned spread 0.156-0.291 s/step is
+  the visible A725 class). The core-pinning effect transfers across
+  world sizes on this evidence. R30-KANI PASS 2/2 at the tip; the
+  x86 anchors on fishtank R30-ANCHOR-X86 PASS (gemma 14548.260667 +
+  qwen3 13156.1037 bit-exact); the GB10 battery gates the qwen3
+  anchor on its internal four-arm bits 40c9b1079d96493f (the honest
+  aarch64 scope) with gemma blocked (the pre-main aarch64 panic).
+  ROUND 28 (2026-12-10, branch tp-pad): HEAD PADDING closed the round-27
+  model-choice wall — Megatron's `heads % world == 0` is GONE. Every
+  rank runs GROUP-PRESERVING UNIFORM CEIL WINDOWS: kv_heads_loc =
+  ceil(KV/world), heads_loc = (H/KV) * kv_heads_loc (the GQA ratio
+  preserved by construction — the local blockwise map IS the global
+  map per window; Verus padded_real_ranges_* + gqa_lands_in_rank
+  prove real coverage/disjointness + the landing property). Pad slots
+  are the tail rank's window suffix: q/k/v carry synthesized ZERO rows
+  (all-zero ggml blocks = scale 0 = exact zeros), the attention runs
+  the padded grid (finite: uniform softmax over zero pad kv rows), the
+  kv cache stores the padded envelope, and o_proj/down/gate/up slice
+  their REAL window prefix — pad outputs are never read downstream.
+  The ring carries no padding. The quantized store raises inter_loc to
+  the ggml block size (32B: 8534 -> 8704) so down k-splits stay
+  block-aligned; FFN conservation stays EXACT. The reference threads
+  each shard's OWN stamped dims. GATED: Qwen3-32B-Q4_K_M AT WORLD 3
+  over the three-GB10 verbs fabric BIT-EXACT ×2 (fp
+  a1827d1dd35fa6d2, TP-WIRE3-PIPELINE PASS; greedy 295 == mono;
+  per-rank weights 7.19/7.19/6.73 GiB = +6.8% total vs mono, the
+  +12.5% living only on q/k/v rows + kv-cache slots; prefill TP=3
+  197.4 s vs mono 318.7 s = 1.61x; TP=2 175.9 s = 1.87x — the third
+  node buys MEMORY, not prefill throughput: the ring protocol plateau),
+  + the unit battery (padded==unpadded per-rank bit-exact; world-3
+  non-divisible heads f32+Q8_0 bit-exact; 32B-shape validation +
+  pad-only-rank rejection) + engine-nixl 358/0 + server-nixl 95/0 +
+  tp-server-equivalence PASS + the 135M world-3 and 32B world-2
+  standing gates byte-identical (df530471c914f3c9 / c9875dccd4c97b7e)
+  + pd-quality gemma exact. HONEST: gemma-3-1b stays out at world 3
+  (4 heads -> pad-only rank; the load rejection fires); a d33b
+  world-3 nixl-teardown malloc_consolidate note + a GB10 32B
+  MONO-quantized m=1 decode SIGSEGV (repro'd, outside the sharded
+  path; see docs/status 2026-12-10) are recorded for their owners.
+
+**tp-uverbs SPIKE — CLOSED (GO) (branch tp-uverbs, 2026-12-09): the pure-Rust /dev/infiniband/uverbs* write-ABI transport in crates/tp-ring (feature `uverbs`, zero deps) — kernel-validated control plane (12 ABI bugs fixed, kernel-source-cited), loopback probe 5/5, the hand-off CQE gap CLOSED as the mlx5 CQ pow2(entries+1) sizing bug, cross-node RUST stream GREEN over WRITE_WITH_IMM: 9.4-12.0 GB/s (best 11.95, C-libibverbs twin 12.09) + small-write completion latency 3.5 µs p50 poll / 13.2 µs event vs the ~65 µs nixl chain (~18x); verdict GO for the full pure-Rust transport round — the report + the two residual anomaly risks (R1 plain-write large-burst, R2 racy withheld tail ≥512KiB) are in docs/status/tp-uverbs-spike.md.**
+
+**UVWIRE — criterion (c) CLOSED (branch tp-uverbs-wire, 2026-12-10): the
+RingWire ON the uverbs transport — `crates/tp-ring/src/uvwire.rs` (feature
+`uverbs`, zero new deps) + the gate/bench twin binary `tp-uvring`.
+WRITE_WITH_IMM delivers payload AND the tag in one op: the peer's CQ IS
+the arrival queue, the imm IS the notification (encode imm = (lo<<8) |
+(count-1): one CQE delivers a whole merged run's tag range — round-24
+coalescing natively). One bidirectional RC QP pair per neighbor (succ QP
+sends data; pred QP receives imm + sends the plain 8-B acks; a single RQ
+QP at N=2). The R1/R2 envelope is preserved BY CONSTRUCTION: every imm
+write capped at 256 KiB / 256 segs (runs split at segment boundaries),
+acks are the only plain writes (8 B, ≤16 in flight), window stays
+driver-MAX_OUTSTANDING=64 — bind() fails loudly beyond. No bootstrap or
+engine changes: the RDMA record [qpn|gid|rkeys] rides RankEntry md/md_p
+(mixed-wire peers fail on the magic); TEMPURA_RING_SUCC_DEV/PRED_DEV pin
+devices (raw uverbs routes by dgid+sgid_index, exact the way UCX never
+was). GATED BIT-EXACT: the pure unit gates (imm/split_run/record,
+no-RDMA); the in-process N=2 wire pair on real QPs; multi-process
+loopback N=2/3/4 (UVWIRE-LOCAL PASS); FABRIC gate2 ×3 + gate3
+(UVWIRE-FABRIC PASS — the N=3 checksum d20a63f0dcb8bb23 is
+BYTE-IDENTICAL to the round-27 NIXL wire's, the cross-wire equivalence);
+v0 limits: 2^24 segment lifetime per link (imm width — a long-lived TP
+server would need it widened) and seg_elems*4 ≤ 256 KiB. NIXL stays the
+DEFAULT wire; the flip is the user's call on the head-to-head
+(docs/status/current.md, 2026-12-10). IF THE FLIP COMES, the designed
+follow-ups are: per-peer CQ sizing (512 entries per link), the reconnect
+story (QP rebind on peer restart — the wire trait has flush_grace but no
+generation epochs), and comp-channel arm for blocked-wait serving
+threads.**
 
 Ternary models (BitNet-style, PrismML Bonsai) are a first-class target: the
 weight path {-1,0,1} → add/sub/skip is fully decidable by Kani, making ternary
@@ -175,7 +397,12 @@ cross-validation vectors, and a Zola docs site.
 kernel-api ──── traits only, zero impls (the verification contract)
     │
 kernels ─────── all kernel implementations (CPU ref + optimized + GPU)
-    │             └─ crates/staticpar: static-partition thread pool
+    │             ├─ crates/staticpar: static-partition thread pool
+    │             └─ crates/tp-ring: the collectives — chunked ring
+                  allreduce/allgather (TP) + the EP all-to-all
+                  (dispatch + ordered combine) over NIXL/UCX and the
+                  pure-Rust uverbs UvWire; drivers are transport-agnostic
+                  (RingWire / A2aWire traits)
     │
 kernel-verify ─ DualPipeline numerical comparison of kernel impls
     │
@@ -189,7 +416,8 @@ engine ──────── models, KV caches, loaders, traces, decoding str
 tools/ (workspace): trace-cli (TUI trace viewer), bench (HTTP throughput),
   bench-gpu (12 GPU benchmarks: bench-real-model, bench-batch, bench-mxfp4,
   bench-e2e, bench-attn, bench-kernels, bench-speculative, bench-quality,
-  bench-decode-ops, bench-perplexity, bench-mmlu, ppl-gate-join), compare
+  bench-decode-ops, bench-perplexity, bench-mmlu, ppl-gate-join,
+  bench-gate-join), compare
   (server-vs-server),
   integration, fp8-sim (CPU-side precision-class simulation harness: runs the
   MMLU/logit-band comparison with e4m3 round-trips injected into the real
@@ -272,6 +500,16 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   spin-then-condvar hybrid (llama.cpp `ggml_graph_compute_poll_for_work`
   pattern), epoch GraphBarrier, raw-pointer graph dispatch. Used by kernels
   for decode GEMV parallelism.
+
+- **crates/tp-ring/** (`tp-ring`) — the collective engine: the chunked
+  ring allreduce/allgather (TP, rounds 22-28, `RingWire` over
+  NIXL/UCX + the pure-Rust uverbs UvWire) AND the EP all-to-all
+  (`alltoall.rs`, round 29: block expert placement, framed dispatch
+  groups, the ordered-chain combine, `A2aWire` + MemA2a in-process
+  transport; the `A2aCtx::pending` arrival reorder buffer is
+  load-bearing — phases overlap). Gate/bench binaries: `tp-ring`,
+  `tp-uv`, `tp-uvring`; the engine rides these wires behind
+  `engine::ep::EpRun<W>` (all A2aWire) and kernels' `RingAllReduce<S>`.
 
 - **kernel-verify/** (`tempura-kernel-verify`, ~2.3k lines) —
   `DualPipelineRunner`: runs two kernel implementations on identical inputs,
@@ -396,7 +634,10 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
     parses each notified slot after a D2H copy (cuda-core — the v1
     limit; zero-copy device-resident parsing is the follow-up); the
     same gate runs VRAM→DRAM, DRAM→VRAM, VRAM→VRAM, all bit-exact),
-    `dual_pipeline.rs`, `prefix_cache.rs`, `lora.rs`,
+    `dual_pipeline.rs`, `prefix_cache.rs`, `ep.rs` (the EP run bridge:
+    `EpExchange`/`EpRun<W: A2aWire>` over the tp-ring all-to-all —
+    dispatch/combine for `qwen4::moe_ffn_ep`, the bit-exact EP MoE
+    sublayer), `lora.rs`,
     `eval.rs` (llama.cpp-compatible corpus perplexity), `tool_call.rs` (hermes/mistral/llama3 parsers + template auto-detect),
     `tokenizer.rs` (HF tokenizers + GGUF-metadata extraction + chat
     templates), `trace.rs`/`trace_diff.rs` (first-class traces),
@@ -535,18 +776,49 @@ docs/ (Zola site, deployed by .github/workflows/pages.yml)
   contiguous-only — untouched).
   `batch.rs` `BatchScheduler` does slot allocation, priority preemption,
   preemption-requeue, prefix matching.  KV-pool pressure handling
-  (2026-12-09, branch livelock): growth headroom is best-effort
-  (exact-need fallback; the 2x target capped at the pool total), all
-  pool-pressure gates are CONTIGUITY-AWARE (largest free run, not the
-  page count), admission yields to swapped sequences and carries an
-  aggregate oversubscription guard (residents finish before new
-  resumes — queueing, not thrash), runs allocate worst-fit (from the
+  (2026-12-09, branch livelock + 2026-12-10 swapfix): growth headroom
+  is best-effort (exact-need fallback; the 2x target capped at the
+  pool total), all pool-pressure gates are CONTIGUITY-AWARE (largest
+  free run, not the page count), admission yields to swapped
+  sequences and carries an aggregate oversubscription guard
+  (residents finish before new resumes — queueing, not thrash — with
+  a SOLO FLOOR: no residents ⇒ a swapped session resumes whenever its
+  run fits; without the floor the 768-token headroom term alone
+  starved every swapped session on pools smaller than want+headroom —
+  the 2026-12-10 kv-swap regression, guard extracted pure +
+  unit-pinned), runs allocate worst-fit (from the
   largest free run), un-fittable requests fail fast with a clean
   error, and a stall timeout (TEMPURA_ENGINE_STALL_TIMEOUT_SECS,
   default 300) turns any remaining no-progress state into a clean
   503/SSE-error instead of an infinite hang (EngineEvent::Error).
   tla/BatchScheduler.tla models the failure edges (Reject /
-  FailWaiting / failed set; AllEventuallyResolved liveness).
+  FailWaiting / failed set; AllEventuallyResolved liveness) and
+  (2026-12-10, branch compact) the CONCRETE page universe: owner[p]
+  per page, HETEROGENEOUS run classes (a uniform length made every
+  fragmentation state victim-immovable -- TLC action coverage came
+  back Compact 0:0, the vacuity the coverage check exists to catch),
+  contiguity-gated Admit/SwapIn, the COMPACT action (relocate one
+  live run, strictly-increasing LargestFreeRun -- WF(CompactAction)
+  restores Admit/SwapIn enabledness wherever a compacting move
+  exists; FailSwapped is the swapped-tier stall-timeout arm), all
+  TLC-checked (274,614 states, both liveness + conservation
+  invariants clean; Compact 4104 / FailSwapped 360 firings).
+  COMPACTION (2026-12-10, branch compact -- the livelock round's
+  "fragmentation still occasionally defers a growth" follow-up):
+  PageRunAllocator::plan_compaction (pure, unit-pinned, the core
+  Kani-verified) picks the SMALLEST relocatable live run with a hole
+  that fits it and a strictly-coalescing yield (post-move largest
+  run >= need); the engine executes it via alloc_pages_exact +
+  CutileKvCache::relocate_to (stream-ordered D2D of the live prefix,
+  between forwards -- no kernel observes a half-moved run; the
+  capacity_gen bump re-captures graphs).  Trigger: the exact
+  deferral signature (need <= free-page count, largest contiguous
+  run < need) on the growth, admission-requeue, and swap-in paths,
+  COST-AWARE: only after TEMPURA_KV_COMPACT_AFTER (default 1)
+  consecutive deferrals -- one deferral tick is cheaper than a copy;
+  TEMPURA_KV_COMPACT_MAX_MB caps the victim copy budget (default
+  1024); TEMPURA_NO_KV_COMPACT=1 bisects.  Telemetry: [compact] log
+  lines (bytes, us, GB/s) + sched-debug counters.
 
 - **cli/** (`tempura`) — the `tempura` binary: `serve` (delegates to
   tempura-server's `run_server`), `pull`/`list`/`inspect` (tempura-model).
@@ -675,7 +947,15 @@ locally.
 5. **Deterministic by design.** Seeded RNG for sampling, controlled reduction
    order in kernels. Same input + seed = bit-identical output. On GPU,
    cuda-oxide's Rust-level control enables deterministic reduction without
-   post-hoc hacks.
+   post-hoc hacks. DETERMINISM IS CONCURRENT TOO: the contract holds under
+   co-resident GPU load, not just on a quiet box. Hand-written PTX cross-warp
+   shared-memory exchanges MUST use bar.sync rendezvous — the lock-free
+   arrive/poll handoff (membar.cta + red.release counter / ld.acquire poll,
+   however spec-correct) is BANNED on this hw/ptxas lineage: three incidents
+   (2026-10-29 mbarrier + plain-arrive forms, the 2026-12-11 "prefill
+   ignition" release/acquire form — racecheck-nameable, rare
+   scheduling-dependent stale reads that made the qwen4 GPU ppl arm a random
+   variable; see docs/status 2026-12-11 + kernels/AGENTS.md).
 
 6. **Ternary models are both a verification showcase and a deployment
    target.** Ternary weight ops ({-1,0,1} → add/sub/skip) are fully decidable
@@ -800,6 +1080,23 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
 ## Conventions
 
 - All commits must be signed off (`git commit -s`)
+- **KANI IS DIFF-SCOPED (standing policy, EP round 29):** every round's
+  battery runs the Kani harnesses covering the code THE ROUND MODIFIED;
+  unrelated harnesses live in the CI shard (memory cap, never blocking a
+  round they're irrelevant to). GRANULARITY IS A DESIGN OBLIGATION:
+  harnesses split into per-property sub-harnesses sized so a
+  modification maps to a small cheap set (round-9 sizing: concrete dims,
+  pure integer, seconds, VERIFIED). The round gates are the bit-exact
+  order-faithful references, the exhaustive units, Verus (unbounded
+  pure-integer), and the real-transport gates.
+- **Push to the branch EVERY COHERENT STEP (the restart-survival rule);
+  and NEVER respond to an editing mistake with a rewrite** — an
+  editing artifact (duplicated hunks, mangled blocks) is fixed by
+  REVERTING the bad edit (`git checkout <last-good> -- <file>` or
+  `git revert`) and re-applying the minimal change surgically; the
+  repo's history IS the state machine. Whole-file/module rewrites after
+  an editing slip destroy the review surface and are a standing
+  violation (EP round 29, user correction 2026-12-10).
 - Rust edition 2021, resolver v2 (standalone oxide tool crates may use 2024)
 - No comments unless the WHY is non-obvious
 - Tests go in `#[cfg(test)] mod tests` at bottom of each file
@@ -954,6 +1251,29 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
     issue). Open: stage-5 full residency (res_hc on device), the
     batched QSA kernels, ppl-gate VRAM mode. See docs/status
     2026-12-08c.
+  - 2026-12-10f (branch q4ppl): **THE ppl DRIFT ROOT-CAUSED — there
+    is NO monotone drift.** The recorded ratio climb 1.0145x → 1.0207x
+    → 1.0236x → 1.0256x = ONE real class shift (the 08c
+    device-resident prefill arms, ~+0.25% nll — no_all_pf reproduces
+    the 12-07 6.1430 and no_res the 12-05d 6.1553 EXACTLY; the
+    resident-decode + device-prefill classes are the ladder's real
+    movers, strongly overlapping through shared state carriers) plus a
+    NOISY GPU measurement recorded one draw per round: per-run
+    PREFILL-IGNITION events (rare chunk-sessions whose m=257 prefill
+    logits differ by Δlp ~0.1 at one token and poison that session's
+    whole state; ±5-10 nll spread) and day-to-day central shifts of
+    the SAME tree (the qwen4oom tree: nll 14854.25 twice-exactly on
+    12-09, 14866-14873 today; the qsa0fix-era tree now measures BELOW
+    it — the recorded +15.9 "drift" between those rounds does not
+    exist as a code effect). CPU anchor EXACT: tempura/cpu and the
+    NO_Q4_GPU fallback both nll 14783.4942 = the standing 6.1209 —
+    the drift was never CPU-side. The ppl gate is ~99.6% m=1 DECODE
+    (eval.rs: 254 decode steps per 511-token chunk) — "near-tie token
+    flip" attributions were incoherent for a teacher-forced gate.
+    Until the ignition nondeterminism is fixed (the recorded
+    follow-up; repro + hunt scripts in scripts/q4ppl/), record the
+    qwen4 cuda ppl arm as N>=3-run mean ± spread, never single-draw.
+    See docs/status 2026-12-10f.
 - 2026-12-05 (branch qwen4-gpu2, stage-2 round 1): the bridge
   slot-drain fix (capacity-aware reuse + dtype-filtered drain + the
   preallocated SLOT_Q4_BRIDGE; 98.7k -> 941 synced allocs per 2-chunk
@@ -1401,8 +1721,8 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       the GuideLLM round found multi-turn TTFT scaling with the FULL
       prompt length because of it).  Design: at admission the engine
       probes the SharedPrefixCache (hashed FULL-prompt entries keyed
-      with cache_salt; DRAM-side f32 KV snapshots synced from the
-      device at prefill completion — the p24-kv-swap mirror machinery)
+      with the request's cache_salt; DRAM-side per-layer KV snapshots
+      in the POOL'S OWN dtype, taken ASYNC after prefill — see below)
       for the longest token-id prefix match, reseeds the session's KV
       run with the matched span (CutileKvCache::reseed_prefix — the
       same dtype-cast upload swap_in uses, so f16/e4m3 pools round-trip
@@ -1417,15 +1737,51 @@ CPU ppl, 16.70 -> 665904; fixed + validated 1.00003 vs llama CUDA).
       disable reuse (the head conditions on per-chunk taps).  Bisect:
       TEMPURA_NO_PREFIX_CACHE=1.  MEASURED (GuideLLM ShareGPT multi-turn, c=1, 8B Q4_K_M): TTFT
       p50 344->289 ms (-16%), p95 712->479 ms (-33%), 0 errors, decode
-      unchanged; the store's post-prefill D2H is a ~5% tax on
-      short-prompt/no-reuse shapes (wikitext control, synthetic bench)
-      — the async-store follow-up.  GATES: multi-turn warm-vs-cold
-      equivalence (engine test + scripts/prefix-equivalence.sh on the
-      8B: byte-identical completions + an observed hit + the
+      unchanged.  THE STORE IS ASYNC + RAW-DTYPE + WOULD-ACCEPT
+      (2026-12-09/10, branch prefix2 — the 2026-12-08e recorded
+      follow-up CLOSED, see docs/status 2026-12-10): entries hold the
+      KV in the POOL'S OWN dtype (`KvSnapshot`: raw f16/e4m3 bits, f32
+      for f32 pools — halves D2H wire bytes + DRAM for the default
+      f16 pool, lossless: bits->f32->RNE re-encode is the identity,
+      GPU-pinned per dtype by
+      test_prefix_snapshot_raw_bits_and_reseed_roundtrip); the
+      post-prefill snapshot is DEVICE-STAGED (D2D into a
+      snapshotter-owned staging slot on the engine stream THEN the D2H
+      on the snapshot thread's own copy stream — TTFT includes one
+      decode step past prefill and an on-stream D2H serializes behind
+      it, the measured v1 residual; server/src/prefix_store.rs);
+      `PrefixCacheTable::would_accept` skips provably-useless stores
+      (over-budget / immediately-evicted / identical-replacement
+      churn) BEFORE copying anything.  CONSISTENCY INVARIANT: the
+      table insert happens only after the copy completes — an entry
+      is never probe-able before its KV is resident in DRAM.  Slot
+      ring (2 device staging slots, 256 MiB ceiling) with a sync
+      fallback keeps the hit rate under backpressure; bisects
+      TEMPURA_NO_ASYNC_PREFIX_STORE=1 (sync store) and
+      TEMPURA_NO_PREFIX_STORE=1 (probe-only).  MEASURED: the wikitext
+      no-reuse control is at PARITY with the cache OFF (+6% sync ->
+      +2.5% v1-async -> ±0.5% final; probe-only == OFF), pp512 sheds
+      its -5%, and ShareGPT keeps the multi-turn win (p50 -14..-20%
+      across the within-window pairs, the final tip pair -20% on
+      mean/p50/p95 with n=98 both arms; 86/98 hits, 80.2% of
+      hit-request prompt tokens reused, ITL unchanged).  GATES: multi-turn
+      warm-vs-cold equivalence (engine test + scripts/
+      prefix-equivalence.sh on the 8B, PASS on every store revision:
+      byte-identical completions + an observed hit + the
       repeat-prompt rewind arm), salt isolation, Verus token-budget
       proofs.  The draft-model spec path composes (the draft prefills
-      its own cache); prefix reuse for the DRAFT and for non-plain
-      families are recorded follow-ups)
+      its own cache); BLOCK-GRANULAR ENTRIES ASSESSED 2026-12-10
+      (scripts/prefix-block-assess.py, the real derived ShareGPT
+      profile): the full-prompt design covers a 65.1% static ceiling
+      of turn>=1 prompt tokens while a 16-token block scheme reaches
+      88.5% (x1.36 deeper — the delta is the GENERATED-REPLY spans,
+      KV never stored today since only the prompt span is
+      snapshotted) and stores each shared prefix ONCE (today O(N^2)
+      re-storage: 731k vs 445k tokens for the 400-conv set) —
+      recorded follow-up (requires storing decode-span KV; its
+      storage-efficiency argument is stronger than its TTFT one);
+      prefix reuse for the DRAFT and for non-plain families are
+      recorded follow-ups)
 - [x] Serving KV pool stores f16 by default (128 KiB/token GQA; ppl-gated
       2026-11-15: f16/f32 ratio 1.0003 on WikiText-2; TEMPURA_KV_F32=1
       restores f32).  e4m3 (FP8, 64 KiB/token, vLLM's production density)
@@ -1959,8 +2315,56 @@ the standing 0.9977 class), missing-arm and model-hash-tamper runs FAIL
 closed. The legacy monolithic bench-perplexity invocation (no
 --engine/--device) still works (deprecated) for one-shot debugging incl.
 the TEMPURA_PPL_PROBE bisect modes; its side-skip knobs
-(TEMPURA_PPL_NO_CPU etc.) only apply there. Follow-up (recorded): port
-bench-real-model/bench-batch to the same arm-record shape.
+(TEMPURA_PPL_NO_CPU etc.) only apply there. **QWEN4 CUDA-ARM ERROR BAR
+(2026-12-10f q4ppl): the tempura/cuda qwen4 arm is RUN-TO-RUN
+NONDETERMINISTIC (rare prefill-ignition events, ±5-10 nll per 32-chunk
+draw, ±15 nll day-to-day on the same tree) — record N>=3 runs mean ±
+spread; never compare single draws across rounds. The tempura/cpu
+anchor is exact (nll 14783.4942 reproducible).**
+BENCH FINGERPRINT GATE (2026-12-09 benchport, EXTENDED 2026-12-10
+branch benchmig): bench-real-model and bench-batch ALSO write structured
+BenchRecords (`--out <record.json>` — ADDITIVE; the monolithic text
+output the standing batteries grep is byte-identical either way;
+tools/bench-gpu/src/bench_record.rs: git sha, model sha256 required
+everywhere, device, shape, the active bisect env — a BISECTED pass is
+visible — probe/decode + prefill fingerprints, det, NaN counts, per-M
+batch rows incl. verified/det flags). Join runner `bench-gate-join` +
+`scripts/bench-gate.sh <model.gguf>` compare records against baselines
+in tools/bench-gpu/baselines/<model-stem>.{real-model,batch}.json:
+fingerprints/argmax/NaN/det EXACT-OR-FAIL (deterministic by design);
+tok/s INFORMATIONAL-WITH-THRESHOLD-WARN (outside BENCH_GATE_WARN_RATIO,
+default 1.40, they WARN and never fail — box load; fingerprints carry
+correctness); a baseline pinning NO fingerprint, a record without a
+baseline for its bench, a passed baseline with no record (uncovered),
+or a missing record/oxide-PTX file = FAIL-CLOSED (the q4k/q6k/gemv
+oxide PTX are UNTRACKED build artifacts — a fresh checkout that lacks
+them plus cp||true silently fell back to cuTile and produced argmax-
+intact but bits_sum-wrong fingerprints; the script now refuses to run;
+kernels/build.rs ADDITIONALLY hard-fails the build on a present-but-
+trivial (<4096 B, non-empty) oxide PTX in OUT_DIR — include_bytes!
+bakes a stub in at COMPILE time and no out-dir copy fixes it).
+BENCH_GATE_SEED=1 registries a newly validated run's records as
+baselines (verify the fingerprints by eye against the standing values).
+Validated on Llama-3.1-8B Q4_K_M: decode 203820431232949 / prefill
+170541132943326 det=OK 0 NaN EXACT (the standing oxadopt3 verdict);
+tamper/covered/uncovered/missing-PTX runs all FAIL, clean dual join
+rc=0. BENCHMIG EXTENSION (2026-12-10): bench-ab-repro + bench-decode-ops
+write records too (BENCH kinds ab-repro/decode-ops — scenario checksum
+vectors + per-op arms with bits fingerprints; join by name, EXACT-OR-
+FAIL), driven via `BENCH_GATE_WITH_AB=1` / `BENCH_GATE_WITH_OPS=1`;
+the kv-swap-ab-mini/-validate batteries compare per-client output
+sha256 records via bench-gate-join (textual cmp stays the fallback);
+`BENCH_GATE_STEM` overrides the baseline stem for generically-named
+model files. SEEDED BASELINES (each validated by a second independent
+bit-identical join run): 8B .ab-repro + .decode-ops; real-model
+fingerprints for gemma-4-E2B-it-Q4_K_M, DeepSeek-V2-Lite-Q4_K_M,
+Ternary-Bonsai-2-4B-Q2_0. NOT seeded: qwen4-35B — its bench-real-model
+probe PANICS (qsa_topk n_visible=0 at the position-0 lone-token shape;
+recorded engine bug, docs/status 2026-12-10 (4)); the kv-swap A/B
+battery's swap-in starvation (never re-admits swapped sessions on
+pools smaller than want+headroom; docs/status 2026-12-10 (5)) was
+FIXED 2026-12-10b, branch swapfix — both batteries GREEN again
+(mini + full 6-client validate, f16 + e4m3).
 Sanitizer gate (GPU host): `bash scripts/sanitizer-gate.sh` (on fishtank,
 repo root) runs compute-sanitizer memcheck over bench-probe-q4k-batch,
 bench-probe-q6k-batch and bench-decode-ops, plus racecheck/initcheck on

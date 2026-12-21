@@ -171,6 +171,60 @@ SWAP_B=$(grep -c "swapped out" "$RUN/serve-B.log" || true)
 log "run B 'swapped out' lines: $SWAP_B (required >= 1)"
 [ "$SWAP_B" -lt 1 ] && { log "FAIL: run B shows no swaps"; PASS=0; }
 
+# ---- record comparison (2026-12-10 benchmig) -------------------------------
+# The A/B byte-identity ALSO rides the BenchRecord machinery: each run's
+# per-client output sha256 becomes a kv-swap-ab record, run A1 is the
+# baseline, and A2/B join against it (fail-closed on any hash/byte/model
+# disagreement).  The textual cmp above stays load-bearing as the fallback
+# for fresh checkouts without the join tooling.
+JOIN="target/release/bench-gate-join"
+if [ -x "$JOIN" ] && command -v python3 >/dev/null 2>&1; then
+    MODEL_SHA=$(sha256sum "$MODEL" | cut -d' ' -f1)
+    GIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+    TS=$(date -u +%FT%TZ)
+    for tag in A1 A2 B; do
+        python3 - "$tag" "$CLIENTS" "$RUN" "$MODEL" "$MODEL_SHA" "$GIT_SHA" "$TS" <<'PYEOF'
+import hashlib, json, sys
+tag, clients, run, model, model_sha, git_sha, ts = sys.argv[1:8]
+arms = []
+for i in range(1, int(clients) + 1):
+    data = open(f"{run}/{tag}/c{i}.txt", "rb").read()
+    arms.append({"client": f"c{i}", "sha256": hashlib.sha256(data).hexdigest(),
+                 "bytes": len(data)})
+rec = {
+    "schema": 1, "git_sha": git_sha, "model_path": model,
+    "model_sha256": model_sha, "bench": "kv-swap-ab", "device": "cuda",
+    "prefill_len": None, "prefill_warmup": None, "prefill_iters": None,
+    "warmup_decode": None, "bench_decode": None, "batch_sizes": None,
+    "only_m": None, "ab_steps": None,
+    "probe_fp": None, "prefill_fp": None, "prefill_det_ok": None,
+    "batch_rows": [], "ab_scenarios": [], "decode_ops": [], "kv_swap": arms,
+    "prefill_tok_s": None, "decode_tok_s": None,
+    "ttft_p50_ms": None, "ttft_p95_ms": None, "itl_p50_ms": None, "itl_p95_ms": None,
+    "bisect_env": {}, "timestamp": ts,
+}
+json.dump(rec, open(f"{run}/{tag}.json", "w"), indent=2)
+PYEOF
+    done
+    log "=== record join: A1 (baseline) vs A2 ==="
+    if "$JOIN" --baseline "$RUN/A1.json" "$RUN/A2.json" >"$RUN/join-A2.log" 2>&1 \
+        && grep -q "PASS" "$RUN/join-A2.log"; then
+        log "record join A1-vs-A2: PASS"
+    else
+        log "FAIL: record join A1-vs-A2 (see $RUN/join-A2.log)"; PASS=0
+    fi
+    log "=== record join: A1 (baseline) vs B ==="
+    if "$JOIN" --baseline "$RUN/A1.json" "$RUN/B.json" >"$RUN/join-B.log" 2>&1 \
+        && grep -q "PASS" "$RUN/join-B.log"; then
+        log "record join A1-vs-B: PASS"
+    else
+        log "FAIL: record join A1-vs-B (see $RUN/join-B.log)"; PASS=0
+    fi
+    cp bench-gate.json "$RUN/bench-gate.json" 2>/dev/null || true
+else
+    log "NOTE: bench-gate-join or python3 missing -- textual cmp only (fresh-checkout fallback)"
+fi
+
 echo
 if [ "$PASS" -eq 1 ]; then
     log "RESULT: PASS"

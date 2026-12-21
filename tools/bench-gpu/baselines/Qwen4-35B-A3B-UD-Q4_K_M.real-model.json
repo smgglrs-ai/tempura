@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "git_sha": null,
+  "model_path": "/data/qwen4/model.gguf",
+  "model_sha256": "735bd421b0686b73a8a89398b30690aa7328ed868656b2d29d9655a7626d2ec5",
+  "bench": "real-model",
+  "device": "cuda",
+  "prefill_len": 128,
+  "prefill_warmup": 5,
+  "prefill_iters": 20,
+  "warmup_decode": 20,
+  "bench_decode": 50,
+  "batch_sizes": null,
+  "only_m": null,
+  "probe_fp": {
+    "bits_sum": 649508981907337,
+    "argmax": 198,
+    "n": 248320,
+    "nan": 0
+  },
+  "prefill_fp": {
+    "bits_sum": 473365597977677,
+    "argmax": 222,
+    "n": 248320,
+    "nan": 0
+  },
+  "prefill_det_ok": true,
+  "batch_rows": [],
+  "ab_scenarios": [],
+  "decode_ops": [],
+  "kv_swap": [],
+  "prefill_tok_s": 229.95969795770645,
+  "decode_tok_s": 92.00898606866544,
+  "ttft_p50_ms": 551.170631,
+  "ttft_p95_ms": 578.063125,
+  "itl_p50_ms": 10.833831,
+  "itl_p95_ms": 11.018096,
+  "bisect_env": {},
+  "timestamp": "2026-12-10T04:15:05Z"
+}

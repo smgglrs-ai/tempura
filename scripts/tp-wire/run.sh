@@ -28,10 +28,9 @@ export NIXL_PLUGIN_DIR="${NIXL_PLUGIN_DIR:-$NIXL_PREFIX/lib64/plugins}"
 # cuda_copy when GPUs are visible).
 
 BIN="$ROOT/target/$PROFILE/examples/tp_gate"
-if [ ! -x "$BIN" ]; then
-    export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
-    (cd "$ROOT" && cargo build -q -p tempura-engine --features nixl --example tp_gate $([ "$PROFILE" = release ] && echo --release))
-fi
+# ALWAYS rebuild (the stale-binary-after-reset failure class).
+export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64/llvm22/lib64}"
+(cd "$ROOT" && export $BUILD_ENV && cargo build -q -p tempura-engine --features nixl --example tp_gate $([ "$PROFILE" = release ] && echo --release))
 
 pids=()
 cleanup() { for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; }

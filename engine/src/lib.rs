@@ -33,6 +33,7 @@ pub mod spm_tokenizer;
 pub mod speculative;
 pub mod tokenizer;
 pub mod tool_call;
+pub mod ep;
 pub mod tp;
 pub mod trace;
 pub mod trace_diff;
@@ -42,8 +43,8 @@ pub use config::{ConfigError, ModelConfig, QuantConfig, QuantFormat};
 #[cfg(feature = "cutile")]
 pub use cutile_gpu_forward::CutileGpuModel;
 pub use kv_cache::{
-    BlockTable, Fp8PagedKvCache, HydrateError, KvCache, KvCachePool, PageAllocator, PagedKvCache,
-    PoolError, PrefixCacheTable, PrefixMatch, SharedPrefixCache, DEFAULT_BLOCK_SIZE,
+    BlockTable, Fp8PagedKvCache, HydrateError, KvCache, KvCachePool, KvSnapshot, PageAllocator,
+    PagedKvCache, PoolError, PrefixCacheTable, PrefixMatch, SharedPrefixCache, DEFAULT_BLOCK_SIZE,
     DEFAULT_PREFIX_CACHE_MAX_TOKENS, new_shared_prefix_cache_with_budget,
 };
 #[cfg(feature = "cutile")]
