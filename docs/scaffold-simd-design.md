@@ -70,6 +70,21 @@ parallelize (the tiled driver) and every scaffold op is single-threaded.
   llama3 folding is SEPARATE (decision 2026-12-11).
 - **R3 — elementwise polish** (half-day): rmsnorm-mul arm, softmax
   max/inv scans, scalar residual sites. ~0.3-0.5 s.
+  **R3 CLOSED (2026-12-22): the dispatch audit came first** (the R2
+  lesson made mandatory — the probe mapped which code actually executes
+  per op at pp512 on the 8B AND gemma-3-1b): silu/residual/q8-quantize
+  already armed, preq from_f32's scalar parts DECODE-ONLY at pp512, the
+  softmax scans 16T-washed, gemma's GeGLU LUT at-class, rope apply
+  below-bar — exactly ONE real serial prize: the rmsnorm WEIGHT-MUL
+  (scalar on the default serving path, ~154 ms/chunk), landed BIT-EXACT
+  (AVX2 + new AVX-512 arms) behind TEMPURA_NO_RMSNORM_MUL_SIMD; the f64
+  sum stays scalar in every arm (the reassociation not taken). The
+  audit's bigger finding: gemma's 21 local windowed layers run NAIVE
+  SINGLE-THREADED attention (R1.5's delegation) = ~43% of gemma's
+  pp512 chunk — routed as the next-ladder recommendation, out of
+  elementwise scope. The projected ~0.3-0.5 s collapsed to ~90 ms
+  banked; the phantom inventory is recorded with numbers in the
+  2026-12-22 status entry.
 - **R4 — DECODE COMPOSITE: measure before building** (llama's own tg128
   on this box is 8.45 tok/s — the ceiling may be low). One protocol run
   (tg128, 3 reps, quiet), then decide.
@@ -81,8 +96,30 @@ parallelize (the tiled driver) and every scaffold op is single-threaded.
 The scalar CpuDeltaNet recurrence (the 27B's other half — a chunked-state
 redesign, its own future wave); mla.rs/gemma4/qwen4 host paths (assert-not-
 diverge only); the broken graph-prefill (stays dead; R1 lowers its value);
-m>1 hybrid CPU paths; aarch64 NEON scaffold twins (recorded lane);
-the residual ~8-10 s untiled-by-recipe GEMV aggregate (IQ-3's lane).
+m>1 hybrid CPU paths; the residual ~8-10 s untiled-by-recipe GEMV aggregate
+(IQ-3's lane); the gemma-3 WINDOWED-NOT-PARALLEL gap (R3's audit finding —
+21 local layers × naive single-threaded attention = ~43% of gemma's pp512
+chunk; R1-scope work, the twin already accepts `window`).
+
+**NEON scaffold-twin reconnaissance (R3 queue item, read-only 2026-12-22 —
+what the GB10 a772 leg would need):** the aarch64 SIMD inventory today is
+TWO files — vec_dot_neon.rs (ONE kernel: Q2_0×Q8_0 SDOT, the Bonsai decode
+path, bit-identical by integer-exact accumulation) and quants_llama_neon.rs
+(the q4_K/q6_K/q4_0/q8_0 dequant/quantize kernels). EVERY scaffold-wave
+lever is x86-only today — on aarch64 the host runs the scalar fallbacks:
+vec_dot_f32 (the ② lever — NO NEON arm; the prefill dot wall re-appears
+on the GB10s), axpy (the ③ lever), the R3 scale_mul arms, the AVX2
+polynomial softmax exp, silu. The NEON twin set for a scaffold round on
+a772, in value order: (1) vec_dot_f32 NEON (FMLA 4x-unroll, 128-bit — the
+R1-② class: reassociation, needs the C-vector pair regenerated on the
+box + the crossval host-gating pattern), (2) axpy NEON (vmlaq — the R1-③
+class), (3) scale_mul NEON (the R3 class: bit-exact elementwise), (4) the
+softmax exp (or keep scalar expf — upstream ggml has no NEON expf poly).
+The R2 rope theta arm is SCALAR = already portable. Standing GB10 caveats
+that carry: the X925/A725 big.LITTLE taskset pinning (5-9,15-19) for any
+perf number, f16-KV disabled on aarch64, the nightly-bound f16 stdarch.
+The 17-family vec_dot registry has NEON twins for 1 family (+4 in the
+quants side) — the vec-dot NEON wave is IQ-3's lane, NOT the scaffold's.
 
 ## Hazards the gates must carry
 

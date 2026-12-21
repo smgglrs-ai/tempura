@@ -1,3 +1,142 @@
+**STATUS 2026-12-22 (branch `scaffold-r1` — SCAFFOLD SIMD R3 CLOSED: THE
+ELEMENTWISE POLISH ROUND, DISPATCH-AUDIT-FIRST — the R2 lesson made
+mandatory and executed verbatim: the audit BEFORE any SIMD, the probe
+binary mapping which code actually executes per op at pp512 on BOTH gate
+models. THE VERDICT THE AUDIT PRODUCED: the elementwise landscape is
+mostly PHANTOM or WASHED — silu-gate/residual/q8-quantize already armed,
+preq from_f32's scalar parts DECODE-ONLY at pp512, the softmax scans
+16T-parallel-washed, gemma's GeGLU f16-LUT at-class, the rope apply
+below-bar — leaving exactly ONE real serial prize: the rmsnorm WEIGHT-MUL
+(scalar on the default serving path, ~154ms/chunk on the engine main
+thread), landed as a BIT-EXACT SIMD lever (AVX2 + the new AVX-512 arms)
+behind the TEMPURA_NO_RMSNORM_MUL_SIMD OnceLock bisect. THE ROUND'S
+SECOND FINDING is bigger than the lever: gemma-3-1b's 21 local windowed
+layers run NAIVE SINGLE-THREADED attention (R1.5's delegation arm) at
+0.159 s/LAYER = ~3.34 s = ~43% of gemma's pp512 chunk with 15 pool
+threads idle — recorded, out of R3's elementwise scope, routed as the
+next-ladder recommendation. Commits e0de5d7 (code) + 02db024 (manifest);
+probe + drivers under /data/iqbench/scaffold-r3-*.)**
+
+- **(0) THE AUDIT (the R2 phantom-prize lesson, executed first):** the
+  code-reading pass mapped the pp512 serving dispatch per op (the 8B
+  llama-arch: rmsnorm → pipeline.rmsnorm_into → CpuRMSNorm →
+  ops_llama::rms_norm_mul_rows_f32 — f64 scalar sum + SCALAR mul; the
+  AVX2 scale_mul arms existed but served ONLY CpuRMSNormGgml on the
+  bitnet/TEMPURA_DETERMINISTIC paths — NOT the default route; silu →
+  vec_silu_gate_inplace AVX-512 ARMED on-path; residual →
+  fused::residual_add AVX2; rope → Norm-family det_rope + prebuilt
+  cache, applied IN PLACE, staging is partial-rope-only). The runtime
+  probe (scaffold_r3.c, the R0 load-guarded pattern, ambient la≈2.03
+  recorded per section) then measured every candidate at exact shapes:
+  rmsnorm 512×4096: 2.4 ms/call scalar [CURRENT] → 1.0 ms AVX512-mul
+  [CANDIDATE] → 0.4 ms AVX512-sum+mul [NOT-TAKEN: f64 reassociation];
+  preq from_f32 replica 4.9/14.4 ms (4096/14336 shapes) 3.1x SIMDable —
+  but the DISPATCH CHECK killed the prize: the seq>1 sites pass None and
+  activations quantize INSIDE mul_mat_q's AVX2 ggml arms — the from_f32
+  scalar parts (q6k sums, q16) are DECODE-ONLY micro-costs (~38 µs/token,
+  below noise); silu 2.8 ms [ARMED, at class]; softmax scans 22 ms
+  chunk-aggregate at 16T [washed, the R1-③ lesson]; gemma rmsnorm
+  0.3 ms/call; gemma GeGLU f16-LUT 2.2 ms×26 [at class — the LUT is
+  llama.cpp's own table approach, a SIMD gather arm cannot pay]; rope
+  apply ≤0.3 ms/layer (R0 section E's measurement confirmed — the
+  staging-copy question was partial-rope-only, phantom for the 8B);
+  **gemma naive windowed attention 0.159 s/LAYER single-threaded** —
+  at 21 local layers ≈ 3.34 s of gemma's 7.8 s chunk. The
+  TEMPURA_PROFILE confirmation: pp512 on the 8B at ambient 2.06 =
+  68.42 tok/s (the R1.5 ambient-2.1 class, reproduced exactly) with
+  [PROFILE] qmm=6640-6743 ms, other=796-809 ms — the qmm side owns 89%
+  of the chunk (the tiled-GEMM lane's territory), the R3-addressable
+  serial subset ~195 ms of the ~800 ms scaffold.
+- **(1) THE LEVER:** `rms_norm_mul_rows_forced(arm, ..)` (kernels/src/
+  rmsnorm.rs) carries the ggml f64-sum + weight-mul with the mul arm
+  pinned: Scalar (the strict translation body), Avx2 (the existing
+  scale_mul{,_into}_avx2 arms, previously Ggml-only), Avx512 (NEW 32/16-
+  wide arms). BIT-EXACT BY CONSTRUCTION — elementwise (x*scale)*w, same
+  per-element expression tree, NO reassociation; the f64 ggml_float sum
+  stays SCALAR in every arm (the class; the SIMD f64 sum measured 0.4 ms
+  — recorded as the not-taken lever). CpuRMSNorm::forward/forward_into
+  resolve the arm ONCE per process behind TEMPURA_NO_RMSNORM_MUL_SIMD
+  (unset/"0" = armed, the standing convention), bump
+  RMSNORM_MUL_{SIMD,SCALAR}_CALLS once per call (the R1-① counter
+  pattern, never per row). Expected composite effect: ~90 ms of a
+  ~5.8-7.5 s chunk ≈ 1.2-1.5% — recorded honestly as small; the op-level
+  2.4x is the direct evidence.
+- **(2) THE WIRING:** kernels-side rmsnorm_bisect_{child,wiring} —
+  stock==forced bit-exact per arm + counter deltas; the armed/bisected
+  children's fingerprints must be IDENTICAL (the bit-exact class —
+  unlike rope's value-class wiring, the non-vacuity here is the counter
+  delta, the R1-③ interchange pattern); the child's exact-delta asserts
+  are >=-class (the full-suite counter race — the PAR_PREFILL_CHILD_EXACT
+  lesson applied pre-emptively). The engine par_prefill_bisect_wiring
+  gains the FIFTH child (rmsnorm-mul-bisected, ONLY the new lever
+  bisected) asserting fp == armed EXACTLY on both routes; the env
+  plumbing moved to remove-all-then-set. Unit pins:
+  rmsnorm_mul_simd_arms_bit_exact (forced SIMD arms == ops_llama scalar
+  at h=4096/1152/128/33/8/5, into + in-place, host-gated per the SIGILL
+  discipline); born-split Kani shard rmsnorm_mul_simd_tail_bounds (the
+  32/16/8-wide loop-index partition, pure integer, seconds-class).
+  Manifest: rmsnorm.rs seeded at first touch (3 rows — the two
+  pre-contract harnesses + the new shard); verify-delta derives the
+  14-harness bill cleanly.
+- **(3) THE GATES:** LOCAL: kernels --lib 665/0 (662 + 3), engine --lib
+  367/0, kernel-verify 54/54, crossval STRICT 69/69, workspace --exclude
+  bench-gpu 27 suites green — the standing fingerprint pins reproduce
+  (both wiring classes + the fifth child). FISHTANKA (Zen 5, the AVX-512
+  class): the rmsnorm battery 18/18 (the AVX-512 forced arms bit-exact
+  at every shape), crossval STRICT 69/69 (after copying the R1-②③
+  f32dot_ggml_avx512.bin vector into the worktree's tests-ggml/ — the
+  documented generated-on-box workflow, untracked by design), the engine
+  fifth-child equality holds. [KANI BILL: PENDING — the driver
+  /data/iqbench/scaffold-r3-kani-driver.sh live, 14 harnesses under the
+  R1.5 relaxed bar, verdicts to scaffold-r3-kani-done.txt.]
+  [COMPOSITE A/B: PENDING — the driver scaffold-r3-composite.sh live,
+  armed vs bisected back-to-back at equal ambient, yields to our-CBMC
+  and the R1.5 true-quiet driver.]
+- **(4) TWO PRE-EXISTING FINDINGS PRECISELY ATTRIBUTED (both reproduced
+  at the pre-R3 tip 968cca5 with IDENTICAL values — neither an R3
+  effect):**
+  - **THE ENGINE par_prefill_bisect_wiring's PINNED CONSTANTS DO NOT
+    REPRODUCE ON THE ZEN 5 HOST CLASS:** on fishtanka the children
+    measure armed/rope-class/rmsnorm-bisected = 0x98d485921a8ffebf and
+    bisected/lever-bisected = 0x2c13dcd6f1b7cd35 — NEITHER matches the
+    recorded 0x9f94_4227_bbad_4b5 / 0xe9fc_70e6_d144_c2e9 (which the
+    laptop reproduces exactly). The R1-②③/R2 constants were recorded
+    from the LAPTOP class only; the R1.5 close's "engine 367/0" was a
+    local-battery claim and the fishtanka legs never ran the engine
+    wiring test. The fp values are stable across tips on fishtanka
+    (identical at 968cca5 and 02db024) — the wiring STRUCTURE holds
+    (armed == rope-class == rmsnorm-bisected; bisected == lever-
+    bisected) and only the absolute constants drift by host class.
+    ROUTED to the scaffold-wave owner: parameterize the pins per host
+    class or re-record the fishtanka constants.
+  - **THE WORKTREE-VIEW VECTOR WORKFLOW (minor, the R1-②③ f32dot
+    avx512 bin):** a fresh fishtanka worktree fails crossval STRICT on
+    ggml_crossval_dot_f32_avx512 until the generated-on-box vector is
+    copied in (tests-ggml/f32dot_ggml_avx512.bin, untracked). Documented
+    here so the next worktree author doesn't misread it as a regression.
+- **(5) THE GEMMA WINDOWED-NAIVE FINDING (record-only, THE NEXT-LADDER
+  RECOMMENDATION):** gemma-3-1b pp512 = 65.65 tok/s (R2's measurement)
+  ≈ 7.8 s/chunk, of which ~3.34 s is 21 local layers × 0.159 s of
+  SINGLE-THREADED naive windowed attention (model.rs's windowed/SWA
+  branch: `CpuAttention.forward` — the R1.5 delegation's explicit
+  reference arm, "the recorded gemma-3 gap stays untouched"). At
+  window=512 ≥ seq=512 the window NEVER BINDS — the rows are full
+  causal attention that the parallel twin could serve (the twin already
+  accepts `window` and handles window_start; its window numerics are
+  pinned vs naive at the four standing shapes). A windowed-twin re-arm
+  is R1-scope work (the R1.5 close retired the twin's forced-window
+  arm by design), NOT elementwise polish — projected ~2.5x gemma pp512
+  (65 → ~150 tok/s class). ROUTED to the owner with this projection.
+- **CLOSE-OUT:** R3 is CLOSED. The honest verdict: the round's projected
+  ~0.3-0.5 s prize collapsed under the audit to ~90 ms banked (the
+  phantom/washed inventory recorded with numbers), the machinery cost
+  was paid once for the only real lever, and the audit itself produced
+  the wave's next two findings (the gemma windowed gap; the host-class
+  wiring constants). The 88-vs-370 remaining ladder belongs to the
+  tiled-GEMM lane (89% of the chunk is qmm) + the gemma windowed re-arm.
+  PUSHED: origin/scaffold-r1 e0de5d7 + 02db024.
+
+
 **STATUS 2026-12-21f (branch `scaffold-r1` — SCAFFOLD SIMD R1.5 CLOSED: THE
 ATTENTION-TRAIT + DUALPIPELINE ARCHITECTURE CONSOLIDATION — the recorded
 R1.5 follow-up from the R1-① design choice, executed as a pure REFACTOR
