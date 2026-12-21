@@ -562,15 +562,32 @@ fn selftest() {
         };
         println!("{tag}: va={:#x}", gpu.buf);
         let n = (buf_len / 8) as u64;
-        let expect_fill = expected_sum_wrapping(n, 0x1234_5678_9abc_def0);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            gpu.fill(0x1234_5678_9abc_def0);
-            gpu.sum()
+        // decompose: (1) HtoD pattern -> kernel sum isolates sum64;
+        // (2) kernel fill -> DtoH readback isolates fill64.
+        let cells = buf_len / 8;
+        let mut host = vec![0u64; cells];
+        for (i, v) in host.iter_mut().enumerate() {
+            *v = i as u64;
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cu_check(unsafe { (gpu.cu.memcpy_htod)(gpu.buf, host.as_ptr() as *const u8, buf_len) }, "HtoD");
+            let s1 = gpu.sum();
+            let expect1 = (0..cells as u64).fold(0u64, |a, i| a.wrapping_add(i));
+            let k = 0x1234_5678_9abc_def0u64;
+            gpu.fill(k);
+            let mut back = vec![0u64; cells];
+            cu_check(unsafe { (gpu.cu.memcpy_dtoh)(back.as_mut_ptr() as *mut u8, gpu.buf, buf_len) }, "DtoH");
+            let expect2 = expected_sum_wrapping(n, k);
+            let s2 = back.iter().fold(0u64, |a, v| a.wrapping_add(*v));
+            let cells_ok = back.iter().enumerate().filter(|(i, v)| **v == k.wrapping_add(8 * *i as u64)).count();
+            (s1 == expect1, s2 == expect2, s1, expect1, s2, expect2, cells_ok)
         }));
         match result {
-            Ok(s) => println!(
-                "{tag}: kernel fill+sum got {s} expect {expect_fill} -> {}",
-                if s == expect_fill { "PASS" } else { "FAIL" }
+            Ok((sum_ok, fill_ok, s1, e1, s2, e2, cells_ok)) => println!(
+                "{tag}: sum64({}) got {s1} expect {e1}; fill64({}) got {s2} expect {e2}; fill cells exact {cells_ok}/{}",
+                if sum_ok { "PASS" } else { "FAIL" },
+                if fill_ok { "PASS" } else { "FAIL" },
+                cells
             ),
             Err(_) => println!("{tag}: KERNEL ACCESS FAILED (panic)"),
         }
