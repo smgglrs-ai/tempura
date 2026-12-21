@@ -1869,3 +1869,24 @@ mod tests {
         }
     }
 }
+
+// The file's first kani shard (SCAFFOLD SIMD R1-②, born split per the
+// harness-shard contract): the f64-accumulation generic mirror is pure
+// sequential arithmetic over equal-length slices -- concrete n, bounded
+// symbolic contents, no-panic + finite result. The SIMD arms
+// (vec_dot_f32 / vec_dot_f32_avx512_raw) are probe-gated machine code
+// and stay OUT of kani scope (their evidence is the C-vector crossval +
+// the SIGILL-audit test).
+#[cfg(kani)]
+mod kani_proofs {
+    #[kani::proof]
+    fn vec_dot_f32_generic_no_panic() {
+        const N: usize = 8;
+        let x: [f32; N] = kani::any();
+        let y: [f32; N] = kani::any();
+        kani::assume(x.iter().all(|v| v.is_finite() && v.abs() <= 1e18));
+        kani::assume(y.iter().all(|v| v.is_finite() && v.abs() <= 1e18));
+        let r = super::vec_dot_f32_generic(&x, &y);
+        assert!(r.is_finite());
+    }
+}

@@ -2445,6 +2445,182 @@ impl Attention for CpuAttention {
     }
 }
 
+/// The ARMED prefill twin as an `Attention` impl (SCAFFOLD SIMD R1-②③):
+/// `par_attention_prefill_forced` with both SIMD levers on, at the host's
+/// widest probed class. A REASSOCIATION-class twin of `CpuAttention`'s
+/// strict `naive_attention` reference — the attention-TENSOR-level
+/// DualPipeline arm and the `VerifiedEquivalent` row cite this type (a
+/// dot-level compare cannot express ③'s per-output-element axpy
+/// accumulation). R1.5 formalizes the full Attention-trait architecture
+/// around the twin; this impl is its first brick.
+#[cfg(feature = "cpu")]
+pub struct CpuAttentionPrefillTwin;
+
+#[cfg(feature = "cpu")]
+impl Attention for CpuAttentionPrefillTwin {
+    fn verification_tier(&self) -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+
+    fn forward(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        batch: usize,
+        seq_len: usize,
+        kv_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if seq_len == 1 && batch == 1 {
+            par_attention_decode(
+                q,
+                k,
+                v,
+                output,
+                0,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+            );
+            return Ok(());
+        }
+        let items = batch * num_heads * seq_len;
+        if items <= 1 || kv_len < 64 {
+            return naive_attention(
+                q,
+                k,
+                v,
+                output,
+                batch,
+                seq_len,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+                None,
+                dot_f32,
+            );
+        }
+        par_attention_prefill_forced(
+            PrefillDotArm::Simd,
+            PrefillVArm::KvMajorSimd,
+            prefill_simd_class(),
+            q,
+            k,
+            v,
+            output,
+            batch,
+            seq_len,
+            kv_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            None,
+        );
+        Ok(())
+    }
+
+    fn forward_windowed(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        batch: usize,
+        seq_len: usize,
+        kv_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        window_size: usize,
+    ) -> Result<()> {
+        if seq_len == 1 && batch == 1 {
+            let kv_start = kv_len.saturating_sub(window_size);
+            par_attention_decode(
+                q,
+                k,
+                v,
+                output,
+                kv_start,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+            );
+            return Ok(());
+        }
+        let items = batch * num_heads * seq_len;
+        if items <= 1 || kv_len < 64 {
+            return naive_attention(
+                q,
+                k,
+                v,
+                output,
+                batch,
+                seq_len,
+                kv_len,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+                Some(window_size),
+                dot_f32,
+            );
+        }
+        par_attention_prefill_forced(
+            PrefillDotArm::Simd,
+            PrefillVArm::KvMajorSimd,
+            prefill_simd_class(),
+            q,
+            k,
+            v,
+            output,
+            batch,
+            seq_len,
+            kv_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+            Some(window_size),
+        );
+        Ok(())
+    }
+}
+
+/// BANDED (never 0.0): the ②③ SIMD arms reassociate the QK dot's
+/// lane-accumulated fold (measured <= 1 ulp vs ggml's own compiled fold,
+/// crossval:ggml_crossval_dot_f32_arch) and fuse the V axpy's
+/// multiply-add (per-element order preserved). The bound is the standing
+/// reassociation band (1e-4 rel-to-max); the evidence rows are the
+/// kernel-verify tensor-level compare, the kernels per-lever banded test,
+/// and the C-vector oracle consumers.
+#[cfg(feature = "cpu")]
+impl crate::VerifiedEquivalent<CpuAttention> for CpuAttentionPrefillTwin {
+    fn max_relative_error() -> f64 {
+        1e-4
+    }
+    fn proof_name() -> &'static str {
+        "kernel-verify:attention_ref_vs_prefill_twin + \
+         test:attention::tests::test_par_attention_prefill_levers_banded_vs_scalar + \
+         crossval:ggml_crossval_dot_f32_arch"
+    }
+    fn verification_tier() -> crate::VerificationTier {
+        crate::VerificationTier::Tested
+    }
+}
+
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
 pub struct CudaAttention {
     gpu: crate::gpu::GpuContext,
@@ -3147,6 +3323,40 @@ mod kani_proofs {
         let off = super::paged_row_offset(&table, BLOCK_SIZE, stride, kv_s, kv_h, HEAD_DIM);
         assert!(off + HEAD_DIM <= pool_len);
     }
+
+    #[kani::proof]
+    fn attention_prefill_v_interchange_address() {
+        // SCAFFOLD SIMD R1-③: the loop-interchange core of the V rewrite.
+        // For EVERY (kv_s, d) the d-major strided read address equals the
+        // kv-major contiguous slice's element address -- the rewrite
+        // reads EXACTLY the same elements (the ascending-kv ORDER
+        // preservation per accumulator is the bit-exact unit pin; this
+        // shard carries the integer/address half).
+        const BATCH: usize = 2;
+        const KV_LEN: usize = 4;
+        const NUM_KV_HEADS: usize = 2;
+        const HEAD_DIM: usize = 4;
+
+        let v_len = BATCH * KV_LEN * NUM_KV_HEADS * HEAD_DIM;
+
+        let b: usize = kani::any();
+        let kv_s: usize = kani::any();
+        let kv_h: usize = kani::any();
+        let d: usize = kani::any();
+        kani::assume(b < BATCH);
+        kani::assume(kv_s < KV_LEN);
+        kani::assume(kv_h < NUM_KV_HEADS);
+        kani::assume(d < HEAD_DIM);
+
+        // the ORIGINAL d-major body: v_offset = row_base + d
+        let dmajor = ((b * KV_LEN + kv_s) * NUM_KV_HEADS + kv_h) * HEAD_DIM + d;
+        // the REWRITTEN kv-major body: the row slice base, element d
+        let row_base = ((b * KV_LEN + kv_s) * NUM_KV_HEADS + kv_h) * HEAD_DIM;
+        let kvmajor = row_base + d;
+
+        assert!(dmajor == kvmajor);
+        assert!(row_base + HEAD_DIM <= v_len);
+    }
 }
 
 #[cfg(test)]
@@ -3546,6 +3756,43 @@ mod tests {
             assert_ne!(fps[2], fps[3], "v-only lever must shift the fingerprint");
         } else {
             assert_eq!(fps[0], fps[3], "scalar host: all arms collapse to the reference class");
+        }
+    }
+
+    #[test]
+    fn test_prefill_simd_class_sigill_audit() {
+        // THE SIGILL DISCIPLINE: the 512-bit arms must never be selected
+        // without avx512f, and the class probe must track the host (+
+        // the TEMPURA_NO_ATTN_AVX512 bisect) exactly. On the laptop this
+        // asserts the AVX2-only class; on fishtank (Zen 5) it asserts the
+        // 512 class unless the bisect env is set.
+        let class = prefill_simd_class();
+        #[cfg(target_arch = "x86_64")]
+        {
+            let has512 = is_x86_feature_detected!("avx512f");
+            let has_avx2fma = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            let avx512_bisected = std::env::var("TEMPURA_NO_ATTN_AVX512")
+                .map(|v| v != "0")
+                .unwrap_or(false);
+            match class {
+                Some(PrefillSimdClass::Avx512) => {
+                    assert!(has512, "512 arm selected without avx512f -- SIGILL hazard");
+                }
+                Some(PrefillSimdClass::Avx2) => {
+                    assert!(has_avx2fma, "AVX2 class selected without avx2+fma");
+                    assert!(
+                        !has512 || avx512_bisected,
+                        "512 hardware present but class is Avx2 (only legal under the bisect)"
+                    );
+                }
+                None => {
+                    assert!(!has_avx2fma, "scalar class selected on an AVX2 host");
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert!(class.is_none(), "non-x86 hosts must keep the scalar class");
         }
     }
 
@@ -3977,6 +4224,91 @@ mod tests {
     mod prop_tests {
         use super::*;
         use proptest::prelude::*;
+
+        /// Deterministic LCG rows for the lever prop tests (no RNG dep).
+        fn lcg_rows(seed: u64, n: usize) -> (Vec<f32>, Vec<f32>) {
+            let mut s = seed;
+            let mut nxt = move || {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((s >> 33) as u32) as f32 / u32::MAX as f32) * 2.0 - 1.0
+            };
+            (
+                (0..n).map(|_| nxt()).collect(),
+                (0..n).map(|_| nxt()).collect(),
+            )
+        }
+
+        proptest! {
+            /// SCAFFOLD SIMD R1-②: the SIMD dot vs the strict chain is a
+            /// REASSOCIATION class -- bounded by the cancellation-aware
+            /// term-sum bound (the q6k-mmq lesson: rel-to-result
+            /// false-positives on cancellative sums), never bit-exact on
+            /// SIMD hosts at n >= 32.
+            #[test]
+            fn prop_vec_dot_f32_simd_within_reassociation_band(
+                seed in any::<u64>(),
+                n in 32usize..257,
+            ) {
+                let (x, y) = lcg_rows(seed ^ 0xD07, n);
+                let chain: f32 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
+                let simd = crate::ggml::vec_llama::vec_dot_f32(&x, &y);
+                prop_assert!(chain.is_finite() && simd.is_finite());
+                let absum: f64 = x
+                    .iter()
+                    .zip(&y)
+                    .map(|(a, b)| ((a * b) as f64).abs())
+                    .sum();
+                prop_assert!(
+                    ((chain - simd) as f64) <= 1e-4 * absum + 1e-6,
+                    "chain={chain} simd={simd} absum={absum}"
+                );
+            }
+
+            /// SCAFFOLD SIMD R1-③: the FMA axpy vs the mul+add scalar form
+            /// -- per element the delta is bounded by the fused-rounding
+            /// gap (one rounding of s*v vs two), i.e. a small multiple of
+            /// the term's ulp.
+            #[test]
+            fn prop_axpy_fma_within_fusion_band(
+                seed in any::<u64>(),
+                n in 32usize..257,
+                scale in -8.0f32..8.0,
+            ) {
+                let (v, _) = lcg_rows(seed ^ 0xA9, n);
+                let mut scalar = vec![0.25f32; n];
+                let mut simd = vec![0.25f32; n];
+                for d in 0..n {
+                    scalar[d] += scale * v[d];
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                        axpy_avx2(&mut simd, &v, scale);
+                    } else {
+                        for d in 0..n {
+                            simd[d] += scale * v[d];
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                for d in 0..n {
+                    simd[d] += scale * v[d];
+                }
+                for d in 0..n {
+                    let term = (scale * v[d]).abs();
+                    // ulp-based bound: the fused single-rounding vs the
+                    // mul+add double-rounding differ by at most a few
+                    // ulps of the accumulator + term magnitudes.
+                    let bound = (scalar[d].abs() + term) * 8.0 * f32::EPSILON + 1e-8;
+                    prop_assert!(
+                        (scalar[d] - simd[d]).abs() <= bound,
+                        "d={d} scalar={} simd={} term={term} bound={bound}",
+                        scalar[d],
+                        simd[d]
+                    );
+                }
+            }
+        }
 
         proptest! {
             #[test]

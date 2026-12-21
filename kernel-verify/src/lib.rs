@@ -364,6 +364,44 @@ impl DualPipelineRunner {
         }
     }
 
+    /// SCAFFOLD SIMD R1-②: compare two RAW f32-dot implementations at the
+    /// n level -- the strict f32-sequential chain vs the lever's SIMD
+    /// dispatch (the AVX2 4x8 arm, or the AVX-512 x16 arm on 512-capable
+    /// hosts). Sibling of `compare_f32_dot_q6k` without the quantized
+    /// weight side: both closures take plain `(&[f32], &[f32])` rows.
+    ///
+    /// CLASS: REASSOCIATION, banded (never 0.0 on SIMD hosts at n >= 32):
+    /// same products, lane-accumulated FMA fold + horizontal sum vs the
+    /// sequential chain. Grading is CANCELLATION-AWARE (the q6k-mmq
+    /// lesson): `|got - ref| <= rel_tol * absum + 1e-6` where `absum` is
+    /// the f64 sum of |x_i*y_i| -- rel-to-result false-positives on
+    /// cancellative sums. `rel_tol = 0.0` demands bit-identity (the
+    /// scalar-fallback / degenerate-lane case).
+    pub fn compare_f32_dot(
+        &self,
+        name: &str,
+        ref_dot: &dyn Fn(&[f32], &[f32]) -> f32,
+        opt_dot: &dyn Fn(&[f32], &[f32]) -> f32,
+        ns: &[usize],
+        rel_tol: f32,
+    ) -> VerificationReport {
+        let mut results = Vec::new();
+        for &n in ns {
+            results.push(compare_f32_dot_single(ref_dot, opt_dot, n, rel_tol));
+        }
+        let pass = results.iter().all(|r| r.pass);
+        VerificationReport {
+            kernel_name: name.into(),
+            results,
+            pass,
+            tier: if pass {
+                VerificationTier::Tested
+            } else {
+                VerificationTier::Compiled
+            },
+        }
+    }
+
     /// Compare two IQ4_XS GEMM implementations at DST-MATRIX granularity
     /// (the IQ-1 tiled driver's compare leg -- extends compare_vec_dot's
     /// shape to the mul_mat surface): sides are raw-byte closures
@@ -1280,6 +1318,52 @@ fn compare_f32_dot_q6k_single(
         mad
     };
     grade_single_output(&test_name, out_ref, out_opt, rel_err, rel_tol)
+}
+
+/// SCAFFOLD SIMD R1-②: one shape of the `compare_f32_dot` arms -- raw
+/// f32 rows through both impls, graded CANCELLATION-AWARE against the
+/// f64 sum of |x_i*y_i| (see the method docs).
+fn compare_f32_dot_single(
+    ref_dot: &dyn Fn(&[f32], &[f32]) -> f32,
+    opt_dot: &dyn Fn(&[f32], &[f32]) -> f32,
+    n: usize,
+    rel_tol: f32,
+) -> KernelTestResult {
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+    let test_name = format!("f32_dot n={n}");
+    if n == 0 {
+        return KernelTestResult {
+            test_name,
+            pass: false,
+            max_abs_diff: f32::NAN,
+            l2_distance: f32::NAN,
+            detail: "n=0".to_string(),
+        };
+    }
+    let mut rng = StdRng::seed_from_u64(0x5CAFF01D);
+    let x: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+    let y: Vec<f32> = (0..n).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect();
+    let out_ref = ref_dot(&x, &y);
+    let out_opt = opt_dot(&x, &y);
+    let absum: f64 = x
+        .iter()
+        .zip(&y)
+        .map(|(a, b)| ((a * b) as f64).abs())
+        .sum();
+    let mad = (out_ref - out_opt).abs();
+    let rel_err = (mad as f64 / (absum + 1e-30)) as f32;
+    let detail = format!(
+        "ref={out_ref:.9} opt={out_opt:.9} |diff|={mad:.3e} absum={absum:.3e} rel-to-absum={rel_err:.3e}"
+    );
+    let pass = (mad as f64) <= rel_tol as f64 * absum + 1e-6;
+    KernelTestResult {
+        test_name,
+        pass,
+        max_abs_diff: mad,
+        l2_distance: mad,
+        detail,
+    }
 }
 
 /// IQ-1 (tiled driver): one shape of the compare_gemm_iq4xs arms. The
@@ -2213,6 +2297,102 @@ mod tests {
         let configs = test_generators::attention_configs();
         let report = runner.compare_attention("CpuAttention vs CpuFlashAttention", &ref_k, &opt_k, &configs);
         assert!(report.pass, "attention ref vs flash: {:?}", report.results);
+    }
+
+    /// SCAFFOLD SIMD R1-②: the DOT-LEVEL arm -- the strict f32-sequential
+    /// chain (the bisected reference arm) vs the lever's SIMD dispatch,
+    /// at the attention head-dim classes + tail cases. CLASS:
+    /// REASSOCIATION, BANDED (never 0.0 on SIMD hosts at n >= 32);
+    /// cancellation-aware grading (see compare_f32_dot).
+    #[test]
+    fn attn_prefill_dot_simd_vs_scalar_chain() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let chain = |x: &[f32], y: &[f32]| -> f32 {
+            x.iter().zip(y).map(|(a, b)| a * b).sum()
+        };
+        let simd = |x: &[f32], y: &[f32]| -> f32 {
+            tempura_kernels::ggml::vec_llama::vec_dot_f32(x, y)
+        };
+        let ns = [64usize, 100, 128, 256, 1024];
+        let report = runner.compare_f32_dot(
+            "f32-dot scalar-chain vs SIMD (R1-2)",
+            &chain,
+            &simd,
+            &ns,
+            1e-4,
+        );
+        assert!(report.pass, "dot-level ② arm: {:?}", report.results);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                assert!(
+                    report.results.iter().any(|r| r.max_abs_diff > 0.0),
+                    "the SIMD arm must differ from the chain somewhere (banded, never 0.0)"
+                );
+            }
+        }
+    }
+
+    /// SCAFFOLD SIMD R1-③: the ATTENTION-TENSOR-LEVEL arm -- a dot-level
+    /// compare cannot express the per-output-element axpy accumulation,
+    /// so the ③ evidence rides the full attention tensors:
+    /// CpuAttention (the strict naive_attention + scalar dot_f32
+    /// reference marker) vs CpuAttentionPrefillTwin (both SIMD levers
+    /// armed). Shapes past the twin's pool gate (kv_len >= 64, items > 1)
+    /// with head_dim >= 64 so both levers are live on every SIMD host
+    /// class, plus one below-gate config where the arms must collapse to
+    /// the reference bit-exactly.
+    #[test]
+    fn attention_ref_vs_prefill_twin() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let ref_k = CpuAttention;
+        let opt_k = tempura_kernels::attention::CpuAttentionPrefillTwin;
+        let configs = vec![
+            AttentionConfig {
+                batch: 1,
+                seq_len: 80,
+                kv_len: 80,
+                num_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 128,
+            },
+            AttentionConfig {
+                batch: 2,
+                seq_len: 64,
+                kv_len: 64,
+                num_heads: 2,
+                num_kv_heads: 2,
+                head_dim: 64,
+            },
+            AttentionConfig {
+                batch: 1,
+                seq_len: 4,
+                kv_len: 4,
+                num_heads: 4,
+                num_kv_heads: 4,
+                head_dim: 8,
+            },
+        ];
+        let report = runner.compare_attention(
+            "CpuAttention vs CpuAttentionPrefillTwin (R1-2/3)",
+            &ref_k,
+            &opt_k,
+            &configs,
+        );
+        assert!(report.pass, "tensor-level ③ arm: {:?}", report.results);
+        // Below the gate the twin collapses to the reference: bit-exact.
+        assert_eq!(report.results[2].max_abs_diff, 0.0, "below-gate config must be bit-identical");
+        // On a SIMD host the live-lever configs must differ SOMEWHERE
+        // (the arms are real; banded, never 0.0).
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                assert!(
+                    report.results[0].max_abs_diff > 0.0 || report.results[1].max_abs_diff > 0.0,
+                    "armed twin is bit-identical to the reference on a SIMD host -- vacuous"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3560,6 +3740,15 @@ mod tests {
                 reference: "CpuAttention",
                 error_bound: <CpuFlashAttention as VerifiedEquivalent<CpuAttention>>::max_relative_error(),
                 proof: <CpuFlashAttention as VerifiedEquivalent<CpuAttention>>::proof_name(),
+                tier: "tested",
+            },
+            // SCAFFOLD SIMD R1-②③: the armed prefill twin -- BANDED
+            // (never 0.0: the SIMD arms are a reassociation class).
+            Row {
+                kernel: "CpuAttentionPrefillTwin",
+                reference: "CpuAttention",
+                error_bound: <tempura_kernels::attention::CpuAttentionPrefillTwin as VerifiedEquivalent<CpuAttention>>::max_relative_error(),
+                proof: <tempura_kernels::attention::CpuAttentionPrefillTwin as VerifiedEquivalent<CpuAttention>>::proof_name(),
                 tier: "tested",
             },
             Row {

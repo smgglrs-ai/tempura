@@ -89,16 +89,29 @@ par_run_pointer_offsets_in_bounds	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_
 # gpu_attention_thread_decomposition_in_bounds mirrors the GPU-side flat
 # thread index decomposition -- no host fn holds that arithmetic today,
 # so its row names no source fn and a change pulls it via the same-file
-# fallback only) ----
-attention_q_offset_in_bounds	kernels/src/attention.rs	naive_attention,par_attention_prefill
-attention_kv_offset_in_bounds	kernels/src/attention.rs	naive_attention,par_attention_prefill
-attention_batch_isolation_no_overlap	kernels/src/attention.rs	naive_attention,par_attention_prefill
+# fallback only.
+# 2026-12-21c (R1-②③): the offset/isolation rows gain
+# par_attention_prefill_forced (the per-item body moved there, arms and
+# all); attention_prefill_v_interchange_address is the BORN-SPLIT shard
+# for ③'s kv-major V addressing -- the loop-interchange address identity
+# (same elements, same ascending-kv per-accumulator order; the fp half is
+# the bit-exact unit pin, the unbounded half is the Verus lemma of the
+# same name) ----
+attention_q_offset_in_bounds	kernels/src/attention.rs	naive_attention,par_attention_prefill,par_attention_prefill_forced
+attention_kv_offset_in_bounds	kernels/src/attention.rs	naive_attention,par_attention_prefill,par_attention_prefill_forced
+attention_batch_isolation_no_overlap	kernels/src/attention.rs	naive_attention,par_attention_prefill,par_attention_prefill_forced
+attention_prefill_v_interchange_address	kernels/src/attention.rs	par_attention_prefill_forced,naive_attention
 paged_row_offset_in_bounds	kernels/src/attention.rs	paged_row_offset
 paged_row_offset_identity_table	kernels/src/attention.rs	paged_row_offset
 paged_row_offset_affine_one_page_per_tile	kernels/src/attention.rs	paged_row_offset
 alibi_slopes_no_panic	kernels/src/attention.rs	alibi_slopes
 gpu_attention_thread_decomposition_in_bounds	kernels/src/attention.rs	
 paged_decode_row_offset_in_bounds	kernels/src/attention.rs	par_attention_decode_paged
+# ---- kernels/src/ggml/vec_llama.rs (seeded at first touch, SCAFFOLD SIMD
+# R1-② 2026-12-21c: the file's first shard. The SIMD arms are probe-gated
+# machine code and out of kani scope -- their evidence is the C-vector
+# crossval + the SIGILL audit) ----
+vec_dot_f32_generic_no_panic	kernels/src/ggml/vec_llama.rs	vec_dot_f32_generic
 # ---- engine/src/model.rs (seeded at first touch, SCAFFOLD SIMD R1
 # 2026-12-11: the mirror harnesses document the embedding/lm_head row
 # arithmetic of the two forward paths, the logprob/argmax/greedy-predicate

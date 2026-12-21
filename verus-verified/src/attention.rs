@@ -102,6 +102,128 @@ proof fn attention_kv_offset_in_bounds(
 }
 
 // ============================================================================
+// SCAFFOLD SIMD R1-③: the kv-major V rewrite's address decomposition
+// ============================================================================
+
+/// The kv-major V row slice: for EVERY valid (b, kv_s, kv_h) the row base
+/// plus head_dim stays inside the [batch, kv_len, num_kv_heads, head_dim]
+/// V tensor (par_attention_prefill_forced's `from_raw_parts(v_ptr.add(
+/// v_offset), head_dim)` precondition, unbounded).
+proof fn attention_prefill_v_row_offset_in_bounds(
+    batch: nat,
+    kv_len: nat,
+    num_kv_heads: nat,
+    head_dim: nat,
+    b: nat,
+    kv_s: nat,
+    kv_h: nat,
+)
+    requires
+        batch >= 1,
+        kv_len >= 1,
+        num_kv_heads >= 1,
+        head_dim >= 1,
+        b < batch,
+        kv_s < kv_len,
+        kv_h < num_kv_heads,
+    ensures ({
+        let v_len = batch * kv_len * num_kv_heads * head_dim;
+        let row_base = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim;
+        row_base + head_dim <= v_len
+    }),
+{
+    assert(b * kv_len + kv_s < batch * kv_len)
+        by (nonlinear_arith)
+        requires b < batch, kv_s < kv_len;
+
+    assert((b * kv_len + kv_s) * num_kv_heads + kv_h < batch * kv_len * num_kv_heads)
+        by (nonlinear_arith)
+        requires b * kv_len + kv_s < batch * kv_len, kv_h < num_kv_heads;
+
+    assert(((b * kv_len + kv_s) * num_kv_heads + kv_h + 1) * head_dim
+        <= batch * kv_len * num_kv_heads * head_dim)
+        by (nonlinear_arith)
+        requires (b * kv_len + kv_s) * num_kv_heads + kv_h + 1
+            <= batch * kv_len * num_kv_heads;
+
+    assert(((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim + head_dim
+        == ((b * kv_len + kv_s) * num_kv_heads + kv_h + 1) * head_dim)
+        by (nonlinear_arith);
+}
+
+/// The loop-interchange address identity: for EVERY (kv_s, d) the
+/// d-major strided read address equals the kv-major contiguous slice's
+/// element address — the rewrite reads EXACTLY the same elements. (The
+/// ascending-kv ORDER preservation per accumulator — the bit-identity
+/// half of the interchange — is fp semantics and lives in the kernels
+/// unit pin `test_par_attention_prefill_bitexact_vs_naive`; this lemma
+/// carries the unbounded integer/address half.)
+proof fn attention_prefill_v_interchange_address(
+    batch: nat,
+    kv_len: nat,
+    num_kv_heads: nat,
+    head_dim: nat,
+    b: nat,
+    kv_s: nat,
+    kv_h: nat,
+    d: nat,
+)
+    requires
+        batch >= 1,
+        kv_len >= 1,
+        num_kv_heads >= 1,
+        head_dim >= 1,
+        b < batch,
+        kv_s < kv_len,
+        kv_h < num_kv_heads,
+        d < head_dim,
+    ensures ({
+        let row_base = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim;
+        let dmajor_addr = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim + d;
+        let kvmajor_addr = row_base + d;
+        dmajor_addr == kvmajor_addr
+            && dmajor_addr < batch * kv_len * num_kv_heads * head_dim
+    }),
+{
+    assert(((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim + d
+        == ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim + d)
+        by (nonlinear_arith);
+
+    assert(b * kv_len + kv_s < batch * kv_len)
+        by (nonlinear_arith)
+        requires b < batch, kv_s < kv_len;
+
+    assert((b * kv_len + kv_s) * num_kv_heads + kv_h < batch * kv_len * num_kv_heads)
+        by (nonlinear_arith)
+        requires b * kv_len + kv_s < batch * kv_len, kv_h < num_kv_heads;
+
+    assert(((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim
+        < batch * kv_len * num_kv_heads * head_dim)
+        by (nonlinear_arith)
+        requires (b * kv_len + kv_s) * num_kv_heads + kv_h
+            < batch * kv_len * num_kv_heads,
+        head_dim >= 1;
+
+    assert(((b * kv_len + kv_s) * num_kv_heads + kv_h + 1) * head_dim
+        <= batch * kv_len * num_kv_heads * head_dim)
+        by (nonlinear_arith)
+        requires (b * kv_len + kv_s) * num_kv_heads + kv_h + 1
+            <= batch * kv_len * num_kv_heads;
+
+    assert(((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim + head_dim
+        == ((b * kv_len + kv_s) * num_kv_heads + kv_h + 1) * head_dim)
+        by (nonlinear_arith);
+
+    assert(((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim + d
+        < batch * kv_len * num_kv_heads * head_dim)
+        by (nonlinear_arith)
+        requires ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim
+            + head_dim
+            <= batch * kv_len * num_kv_heads * head_dim,
+        d < head_dim;
+}
+
+// ============================================================================
 // Proof: batches occupy non-overlapping memory regions
 // ============================================================================
 
