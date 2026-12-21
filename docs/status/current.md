@@ -71,19 +71,22 @@ classes AND the fishtanka TP gates — survives EXACTLY. Commits 2cbe4be
   (bisected + lever-bisected children, forcing the pre-R1.5 12-10m
   pattern) and the ARMED/ROPE class 0x9f944227bbad4b5 — bit-for-bit
   the R2 close's pins.
-- **(2) THE KANI BILL:** verify-delta at HEAD~1 derives cleanly — the
-  27-harness bill (the attention.rs family by same-file fallback for
-  the selector body; the model.rs rows for the dispatch-arm edits; the
-  six FIRST-TOUCH seeded rows the contract required for
+- **(2) THE KANI BILL: 27/27 SUCCESS (complete 23:09, zero failures):**
+  verify-delta at HEAD~1 derived the bill cleanly — the 27 harnesses
+  (the attention.rs family by same-file fallback for the selector
+  body; the model.rs rows for the dispatch-arm edits; the six
+  FIRST-TOUCH seeded rows the contract required for
   disaggregated.rs/pipeline.rs/speculative.rs — files touched only in
-  their test-model annotations, seeded at 31e1548). The bill runs in
+  their test-model annotations, seeded at 31e1548). The bill ran in
   the DEDICATED worktree ~/Code/github.com/smgglrs-ai/scaffold-r15-wt
-  (driver /data/iqbench/scaffold-r15-kani-driver.sh: ulimit-capped,
-  probe-first, checkpointed verdicts to
-  /data/iqbench/scaffold-r15-kani{-done.txt,.log}) — FIRED at 23:01
-  under the mid-round owner amendment's relaxed bar (see (6); the
-  original conservative bar had it queued behind the box's CBMC
-  tenants).
+  (driver scaffold-r15-kani-driver.sh: ulimit-capped, probe-first,
+  checkpointed verdicts) — FIRED at 23:01 under the mid-round owner
+  amendment's relaxed bar (our-CBMC one-at-a-time via cwd detection +
+  >=40 GB free, NO load gate — the foreign dashi fleet does not block)
+  and FINISHED in 8.5 minutes of solving: the kernels-package family
+  off the fresh 247s compile (2-40s each), the engine-package family
+  off its compile caches (3-97s each). Verdict list:
+  /data/iqbench/scaffold-r15-kani-done.txt; logs: -logs/.
 - **(3) THE FISHTANKA TP LEGS — THE PRE/POST A/B IS THE ROUND'S OWN
   GUARD, AND IT PASSES PERFECTLY:** all five gates run at BOTH the
   pre-R1.5 tip (2fcebf4, worktree scaffold-r15-pre) and the R1.5 tip
@@ -171,21 +174,25 @@ classes AND the fishtanka TP gates — survives EXACTLY. Commits 2cbe4be
   the loadavg); its result lands in
   /data/iqbench/scaffold-r15-composite-*.log and expects the 88.22
   class.
-- **(6) THE KANI BILL FIRED UNDER THE AMENDED BAR (23:01):** the
-  27-harness driver v2 (scaffold-r15-kani-driver.sh) runs OUR
-  one-CBMC-at-a-time (the foreign dashi fleet does NOT block — cwd
-  detection, unknown treated as ours) with >=40 GB free, NO load gate;
-  first solve started at avail=119 GB alongside the foreign fleet
-  (load ~8), checkpointed verdicts to
-  /data/iqbench/scaffold-r15-kani{-done.txt,.log}. The bill's honest
-  completion horizon is overnight+ (fresh-worktree kani compile + 27
-  harnesses contending with the merge-kani + iqxs-diag drivers for the
-  our-CBMC windows).
-- **CLOSE-OUT:** R1.5 is CLOSED (the two open threads are the recorded
-  PENDING legs, not round blockers: the true-quiet composite re-measure
-  and the kani bill's checkpointed verdicts — both drivers live, both
-  results land in /data/iqbench/scaffold-r15-*, neither can move a
-  bit). The Attention-trait architecture is
+- **(6) THE AMENDED-BAR EXECUTION (the mid-round owner protocol
+  amendment, recorded):** the kani bar relaxed — a CBMC solve fires
+  whenever no other CBMC of OURS is running (the one-at-a-time rule:
+  memory + politeness; the FOREIGN dashi fleet does not block — cwd
+  detection, unknown treated as ours) and free memory >= 40 GB, NO
+  load gate (foreign load 8-15 acceptable, only wall time suffers).
+  Under that bar the whole 27-harness bill ran to completion in one
+  window (23:01-23:09, avail 119 GB throughout, alongside the foreign
+  fleet). THE COMPOSITE's bar stayed quiet per the amendment — and the
+  amendment's "<5 sustained" gate produced the round's measurement
+  note in (5): two reproducible ambient-2.1 samples 23% under the
+  standing class, so the comparable-class re-measure keeps the
+  ORIGINAL <1.0 sustained bar and stays queued (PENDING).
+- **CLOSE-OUT:** R1.5 is CLOSED (the ONE open thread is the recorded
+  PENDING leg: the true-quiet composite re-measure, driver live,
+  result lands in /data/iqbench/scaffold-r15-composite-*.log — it
+  cannot move a bit, and the equal-ambient bench equality + the
+  bit-identity proofs already carry the no-regression verdict). The
+  Attention-trait architecture is
   the shape every later impl plugs into: a new kernel family (R3's
   elementwise SIMD arms, the NEON twins, R5's hybrid share) becomes (a)
   a body inside the selector behind its own OnceLock bisect, (b) a
