@@ -158,3 +158,9 @@ speculative_token_index_in_bounds	engine/src/speculative.rs	generate
 speculative_parallel_arrays_consistent	engine/src/speculative.rs	generate
 residual_distribution_in_bounds_and_normalized	engine/src/speculative.rs	residual_distribution
 acceptance_ratio_bounded	engine/src/speculative.rs	generate
+# ---- kernels/src/rmsnorm.rs (seeded at first touch, SCAFFOLD SIMD R3;
+# the mul-lever round armed the SIMD bodies in CpuRMSNorm -- these
+# harnesses predate the manifest contract)
+rmsnorm_indices_in_bounds	kernels/src/rmsnorm.rs	
+gpu_rmsnorm_pass_indices_in_bounds	kernels/src/rmsnorm.rs	
+rmsnorm_mul_simd_tail_bounds	kernels/src/rmsnorm.rs	scale_mul_avx512,scale_mul_avx2,rms_norm_mul_rows_forced
