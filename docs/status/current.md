@@ -1,3 +1,157 @@
+**STATUS 2026-12-21d (branch `scaffold-r1` — SCAFFOLD SIMD R2 CLOSED: THE
+ROPE THETA-PROGRESSION ARM — CpuRoPE's per-(token,head,pair) powf+cos+sin
+chain replaced by the ggml rope_cache_init shape (ONE cos/sin per
+(pair, token), computed once and reused across every head — upstream's
+per-position cache, the `last_i2 != i2` form) behind the
+TEMPURA_NO_ROPE_CACHE OnceLock bisect; a VALUE-CLASS change by design,
+pinned BIT-EXACT vs the C-transcription oracle, ppl-gated on three
+models — and the round's THREE fishtanka discoveries: the SERVING
+DISPATCH MAP (llama-arch = Norm rope -> det_rope + the prebuilt cache:
+CpuRoPE was never on the 8B serving path, and the R0 probe's "~0.33 s
+pp512 powf" premise never applied to it), the PRE-EXISTING max_seq_len
+BOUNDARY PANIC (found by the tg128 leg; the rope half FIXED + pinned,
+the KV half recorded for the serving owner), and the PRE-EXISTING
+IQ4_XS-8B e2e garbage (bit-identical at both tips — the composite
+benchmark model's forward was never quality-gated). Artifacts under
+/data/iqbench/scaffold-r2-*. Commits c72fc1d + 1b40d22.)**
+
+- **(0) THE ORACLE CORRECTED FIRST:** the design's claim that the
+  existing rope C vectors were "ggml's own cache-init output" was FALSE
+  as committed — gen_test_vectors.c's rope section used per-pair POWF
+  (the OLD class). R2 transcribed ggml's `ggml_rope_cache_init` verbatim
+  (theta *= theta_scale progression, one cosf/sinf per pair, the
+  standard config: freq_scale 1, no freq factors, ext 0, mscale folded)
+  with an 8-position ladder {0,1,7,63,512,4096,32768,262144} ->
+  rope_cache_init_{cos,sin}_ref.bin COMMITTED (zero byte-drift on every
+  pre-existing vector at the pin 279ba5e9; fishtank regeneration
+  BYTE-IDENTICAL to the laptop's, md5 b5b6e6c9...). The armed Rust arm
+  BIT-EXACT on all 8 positions x 32 pairs (crossval STRICT 69/69). The
+  existing powf vectors keep serving the BISECTED arm; its Rust mirror
+  measured 0.0 on both hosts but keeps the 1e-6 band (cross-host libm
+  conservatism — the recorded gate decision: the NEW oracle arm is
+  bit-exact, the old arms stay banded).
+- **(1) THE CLASS:** progressive-multiplied thetas != per-pair powf —
+  157/512 bit-differences at the oracle positions, first counterexample
+  (pos=1, pair=9); the band GROWS with the angle (max_abs 1.7e-3 at pos
+  262144 — model-visible at deep context). kernel-verify 53/53 carries
+  the VALUE-CLASS registry row (CpuRoPETheta vs CpuRoPEPowf) with the
+  INVERTED reference direction — the armed arm IS upstream's class now;
+  the powf arm documents the measured band against it (4.8e-7 at the
+  gated configs, banded 1e-5, never 0.0).
+- **(2) THE BISECT + THE CLASS-AWARE WIRING:** TEMPURA_NO_ROPE_CACHE=1
+  restores the powf body VERBATIM (pinned bit-exact vs the inline
+  pre-round formula); the kernels 2-child wiring test proves
+  stock==forced per arm + exact counter deltas + host-independent
+  must-differ (a value class cannot be absorbed by any SIMD-lane
+  degeneracy). The engine's par_prefill_bisect_wiring gained the rope
+  lever: the CONSERVATIVE children force the rope bisect and reproduce
+  the STANDING fp 0xe9fc70e6d144c2e9 EXACTLY (fingerprints reproducible
+  both ways); the ROPE-CLASS child (scalar attention + armed rope,
+  host-independent at hd=16) pinned at the NEW fp 0x9f944227bbad4b5;
+  rope counter deltas exact (16 calls); armed-vs-standing band 2.9e-7.
+- **(3) THE ROUTING AUDIT (the design's likely-reachable win):**
+  TransformerModel's prebuilt RopeCache == the armed kernel BIT-EXACT
+  (pinned by test) -> routing the Neox fallback through the table saves
+  trig-only ~0.2% composite -> AUDITED-NOT-ROUTED. Also recorded: the
+  cache DROPS attn_factor at ext_factor==0 (a latent divergence vs
+  CpuRoPEUnified's non-precomputed arm, pre-existing, only reachable
+  with mscale != 1 + ext == 0 — routed to the engine owner).
+- **(4) THE PERF LEGS + THE DISPATCH DISCOVERY:** the pp512 A/B on the
+  dense-8B measured FLAT (armed 87.39/90.85 vs bisected 87.68/89.55
+  median/best — inside the R1 arms' ±5% spread) and the tg128 leg
+  CRASHED — one root for both: llama-arch models are NORM-rope in the
+  gguf_loader table, so the 8B serving path (prefill AND m=1 decode)
+  routes det_rope + the prebuilt cache; CpuRoPE was NEVER on it. The R0
+  probe's "10.2 ms/layer powf, ~0.33 s pp512" was a standalone
+  kernel-shape measure, not the serving path — R2's projected composite
+  prize on the 8B did not exist. The Neox-family A/B (gemma-3-1b) also
+  measured FLAT: armed 65.65 vs bisected 65.63 median pp512 (0.05%) —
+  the op-level 34x does not survive the memory-bound composite (the
+  R1-③ lesson again; LLVM hoists the powf out of the head loop, so the
+  in-situ cost was never the naive estimate either). The DECODE-side
+  prize at serving shapes is correspondingly ~1% class (gemma's tg128
+  arm 504'd on the request timeout at the boundary shape before it
+  could measure; the in-bounds protocol is the recorded follow-up).
+- **(4b) THE IQ4_XS-8B FINDING (PRE-EXISTING, routed to the loader/IQ
+  owner):** the first 8B ppl attempt ran the composite's own model
+  (llama-3.1-8b-IQ4_XS) and produced GARBAGE — per-token nll 5.87
+  (ppl ~344; the ppl-record field also broke, printing vocab-size
+  128256 -> a 22991 ratio FAIL). The 2-chunk probe reproduced it
+  BIT-IDENTICALLY at the R2 tip AND the pre-R2 R1 tip (nll 5998.5096
+  at both) — the rope change fully exonerated; the Q4_K_M 8B on the
+  same eval path PASSES. IMPLICATION FOR THE WAVE'S RECORDS: the R0/R1
+  composite measurements (8.17 -> 88.22 tok/s pp512) ran this IQ4_XS
+  file whose forward is broken END-TO-END — the speed comparisons
+  stand (identical workload across arms) but no correctness was ever
+  established for the composite model; every standing ppl gate used
+  Q4_K_M. Root cause NOT diagnosed this round — recorded, routed.
+- **(5) THE BOUNDARY PANIC (PRE-EXISTING at every prior tip):** a
+  /v1/completions request whose prompt is exactly max_seq_len tokens
+  (the server caps max_seq_len, default 4096) decodes its SECOND step
+  at pos == max_seq_len; RopeCache is sized max_positions ==
+  max_seq_len, release builds skip the debug_assert, and
+  RopeCache::get panicked index-out-of-bounds (reproduced with
+  backtrace on the 8B serving path). FIXED rope-side (1b40d22):
+  positions >= max_positions serve the on-the-fly theta progression,
+  BIT-EXACT with the table class (pinned at the boundary and two past
+  it); the fixed binary took the repro PAST the old crash point — and
+  found the NEXT boundary: the KV append at position == max_seq_len
+  panics in kv_cache.rs:296 (range 4195328 > 4194304 = the 4097th row).
+  The rope half is CLOSED; the KV/ADMISSION half (reject/truncate
+  prompt+max_tokens > max_seq_len) is the recorded follow-up for the
+  serving owner — the boundary request class stays crashy end-to-end
+  until then.
+- **(6) THE PPL GATE (the MANDATORY value-class quality arbitration),
+  16-chunk CPU pairs tempura/cpu vs llama/cpu at 1.10, SERIAL:
+  gemma-3-1b-Q4_K_M armed 1.0030 PASS / bisected 1.0020 PASS (the
+  class delta +4.25 nll; armed nll 14547.156 vs the standing
+  powf-class 14548.26); qwen3-0.6B-Q8_0 armed 1.0001 PASS / bisected
+  1.0003 PASS (class delta −1.08 nll — and the armed class is CLOSER
+  to llama's own rope class, as expected: tempura now computes
+  upstream's exact theta-progression values);
+  llama-3.1-8B-Instruct-Q4_K_M 32-chunk armed **1.0210 PASS**
+  (tempura/cpu ppl 7.2265 vs the standing 7.2198 — the
+  precomputed-arm rewrite healthy on the Norm-family path; llama/cpu
+  7.0776).
+- **(7) THE KANI BILL: 16/16 SUCCESS** at the R2 tip (the 7 rope-shard
+  rows + the 9 engine harnesses pulled conservatively by the same-file
+  fallback; probes 2-49s off the merge battery's compile caches;
+  verdicts in /data/iqbench/scaffold-r2-kani.log). Verus rope.rs 15/0
+  (the cache-index decomposition, name-aligned with the kani shard).
+- **(8) THE TP COUPLING (all five gates GREEN on the armed class, both
+  arms shift together so every gate passes STRUCTURALLY — the explicit
+  re-baseline):** TP-WIRE-PIPELINE PASS (rank + order-faithful-reference
+  fp **a1777fcfec1b8425**, mono **5097a53412a15027**, greedy MATCH);
+  TP-GEN-f32 PASS (fp **2c4bb82f1e099355**; the EXPECT_FP guard skipped
+  by design — the standing 5fbf433ef1a48679 is the powf class);
+  TP-GEN-quant PASS (fp **8c15438111574c35**); TP-GEN-gemma PASS (fp
+  **ef1823e030a05b0c**). Decode timings unchanged (0.066-0.073s/step).
+- **(9) THE pd-quality ANCHORS:** the gemma/qwen3 absolute nll anchors
+  shift with the class (the armed values in (6)); the r28/r29/r30
+  battery scripts' absolute greps (14548.260667 / 13156.103714) go
+  stale at the armed tip — the re-record + script update is QUEUED to
+  the box (the gates themselves are internal-consistency and stay
+  green; the anchor values are cross-round continuity, not gate
+  predicates, except in those three battery scripts).
+- **LOCAL BATTERY:** kernels --lib 662/0 (the standing 652 + 10 rope
+  tests), engine --lib 366/0, kernel-verify 53/53, crossval STRICT
+  69/69, workspace --exclude bench-gpu 27 suites green.
+- **CLOSE-OUT:** R2 is CLOSED. The honest verdict: the round's
+  COMPOSITE prize was a phantom (the dispatch discovery — the 8B's
+  serving rope was already the table), and the Neox-family op win is
+  memory-bound-washed at serving shapes; what R2 actually delivered:
+  (a) the CLASS ALIGNMENT with upstream everywhere CpuRoPE serves
+  (Neox serving prefill+decode, tp.rs, deltanet_host, eval — the ppl
+  ratio 1.0001 on qwen3), (b) the boundary crash fix + the KV-boundary
+  discovery, (c) the uniform theta class with the bisect preserving
+  the old powf class bit-exactly (fingerprints reproducible both
+  ways), (d) the born-split verification apparatus, (e) the IQ4_XS e2e
+  finding. R1.5 (the Attention-trait architecture) + R3 (elementwise
+  polish) own the remaining 88-vs-370 ladder; the design's
+  "un-blocks graph-decode for llama-3.1" line stays SEPARATE per the
+  standing decision. PUSHED: origin/scaffold-r1 c72fc1d + 1b40d22.
+
+
 **STATUS 2026-12-21c (branch `scaffold-r1` — SCAFFOLD SIMD R1-②③ CLOSED:
 THE DOT SWAP + THE V REWRITE, the two closing levers of the prefill
 attention rung per docs/scaffold-simd-design.md (the design doc the
