@@ -407,10 +407,15 @@ impl Gpu {
     /// succeeds on RDMA-registered memory, one buffer serves both the SMs
     /// and the NIC — the unified-memory thesis in its strongest form.
     fn host_register_late(&self) -> Result<(), i32> {
-        let mut rc = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, 0x2) };
+        // flags from env (default 0x2 DEVICEMAP); the flags-vs-bandwidth
+        // question is part of the round's matrix.
+        let flags: u32 = std::env::var("TEMPURA_HR_FLAGS")
+            .ok()
+            .and_then(|s| u32::from_str_radix(&s, 0).ok())
+            .unwrap_or(0x2);
+        let rc = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, flags) };
         if rc != 0 {
-            // retry without DEVICEMAP (plain pin)
-            rc = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, 0) };
+            return Err(rc);
         }
         let mut dp = 0u64;
         let rc3 = unsafe { (self.cu.host_get_device_ptr)(&mut dp, self.buf as *mut std::ffi::c_void, 0) };
