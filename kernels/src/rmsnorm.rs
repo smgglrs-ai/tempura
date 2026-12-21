@@ -767,41 +767,39 @@ mod kani_proofs {
     }
 
     /// SCAFFOLD SIMD R3: the SIMD mul arms' loop-index decomposition
-    /// (born-split shard): for every row width the vector blocks and the
-    /// scalar tail partition [0, n) exactly -- no OOB writes, no skipped
-    /// elements. Pure integer arithmetic (the round-9 pattern).
+    /// (born-split shard): for the boundary row widths the vector blocks
+    /// and the scalar tail partition [0, n) exactly -- no OOB writes, no
+    /// skipped elements. CONCRETE dims only (the round-9 pattern: a
+    /// symbolic n with `while i + 31 < n` is a CBMC wall class -- the
+    /// loop never proves terminating and unwinds without bound; hit on
+    /// the first solve 2026-12-22, rewritten concrete).
     #[kani::proof]
     fn rmsnorm_mul_simd_tail_bounds() {
-        let n: usize = kani::any();
-        kani::assume(n >= 1 && n <= 96);
+        for n in [1usize, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96] {
+            // scale_mul_avx512: 32-wide blocks, then 16-wide, then scalar.
+            let mut i = 0usize;
+            while i + 31 < n {
+                assert!(i + 32 <= n, "32-block writes past n");
+                i += 32;
+            }
+            while i + 15 < n {
+                assert!(i + 16 <= n, "16-block writes past n");
+                i += 16;
+            }
+            assert!(i <= n, "avx512 tail start past n");
+            assert!(i + 16 > n, "avx512 tail wider than one 16-block remains");
 
-        // scale_mul_avx512: 32-wide blocks, then 16-wide, then scalar.
-        let mut i = 0usize;
-        while i + 31 < n {
-            assert!(i + 32 <= n, "32-block writes past n");
-            i += 32;
+            // scale_mul_avx2: 32-wide blocks, then scalar.
+            let mut j = 0usize;
+            while j + 31 < n {
+                assert!(j + 32 <= n, "avx2 32-block writes past n");
+                j += 32;
+            }
+            assert!(j <= n, "avx2 tail start past n");
+            assert!(j + 32 > n, "avx2 tail wider than one 32-block remains");
+            // (The arms' tail starts LEGITIMATELY diverge for 16 <= n < 32:
+            // the avx512 arm's 16-wide stage runs where avx2 goes scalar.)
         }
-        while i + 15 < n {
-            assert!(i + 16 <= n, "16-block writes past n");
-            i += 16;
-        }
-        let avx512_tail_start = i;
-
-        // scale_mul_avx2: 32-wide blocks, then scalar.
-        let mut j = 0usize;
-        while j + 31 < n {
-            assert!(j + 32 <= n, "avx2 32-block writes past n");
-            j += 32;
-        }
-        let avx2_tail_start = j;
-
-        // Both tails start after the last full vector block and the
-        // scalar remainder runs to n exactly (every element written
-        // once, none past the end).
-        assert!(avx512_tail_start <= n);
-        assert!(avx2_tail_start <= n);
-        assert!(avx512_tail_start + 16 > n);
-        assert!(avx2_tail_start + 32 > n);
     }
 }
 
