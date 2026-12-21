@@ -59,7 +59,7 @@
 //! as the NIXL wire (raw uverbs routes exactly by dgid + sgid_index; no UCX
 //! ep-resolution trust involved).
 
-use crate::alltoall::{A2aError, A2aWire};
+use crate::alltoall::A2aError;
 use crate::bootstrap::{self, RankEntry};
 use crate::driver::{MAX_OUTSTANDING, RingError, RingWire, SegmentDest};
 use crate::schedule::{max_seg_elems, predecessor, successor, RingConfig, Seg};
@@ -1111,7 +1111,7 @@ impl UvWire {
             {
                 self.harvest()?;
                 self.a2a_post_reports()?;
-                self.stall_hint(0);
+                crate::alltoall::A2aWire::stall_hint(self, 0);
                 std::hint::spin_loop();
             }
             let chunk: Vec<u8> = if k == 0 {
