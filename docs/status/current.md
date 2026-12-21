@@ -1,3 +1,55 @@
+**STATUS 2026-12-21 (branch `scaffold-r1` — THE RESUME SYNC-MERGE:
+origin/main's 48-commit TP-phase divergence (e80cbdb, rounds 27-30)
+merged in per the 2026-12-11n resume plan. Merge 824ba23, --no-ff.
+THE R1-① WIRING SURVIVED THE MERGE INTACT AND FULLY GATED — the
+twin-coupling hazard the design doc flagged did NOT materialize.)**
+
+- THE CONFLICT INVENTORY: (a) docs/status/current.md — the one
+  content conflict, resolved both-kept (our R1-① entry on top of
+  their 2026-12-11c round-30 block, 141 entries, nothing dropped,
+  shared tail preserved); (b) engine/src/model.rs — AUTO-MERGED, and
+  verified semantically: both par_attention_prefill call sites + the
+  guard chains (windowed/softcap arms upstream; the quant arm's
+  paged_cache.is_none() + layer_sliding_window guards) + the bisect
+  child module all byte-identical to ours, and their model.rs delta
+  (210 changed lines — composed-serving context) is DISJOINT from
+  every par_prefill region (zero grep hits); their 48 commits touch
+  ZERO kernels files — par_attention_prefill itself untouched; (c)
+  AGENTS.md auto-merged with both sides (our CPU-inference
+  capability line + their EP/TP blocks).
+- THE TP-30 ANSWER (the design doc's twin-coupling question): the
+  composed serving did NOT touch the fallback arms or the twin —
+  their composed/EP paths live in tp.rs/ep.rs/qwen4.rs and their
+  model.rs additions are elsewhere in the same fns. The R1-① proof
+  obligations stand exactly as recorded.
+- GATES AT THE MERGED TIP: build green; kernels --lib 643/0 (the
+  twin-vs-naive bit-exact test intact); engine --lib 366/0 — the
+  +1 vs our 365 is THEIR test_qwen4_ep_tp_bit_exact_tiny (composed
+  tiny gate), and the R1-① BISECT CHILD PAIR is explicitly green
+  (par_prefill_bisect_child + par_prefill_bisect_wiring — the
+  TEMPURA_NO_PAR_PREFILL proof: default counters 2/route, bisected
+  0/route, byte-identical fingerprints); kernel-verify 50/50;
+  crossval STRICT 65/65; workspace --exclude bench-gpu 27 suites
+  1177/0.
+- THE VERIFY-DELTA STAGING (no kani locally, per the rule): the
+  R1-① bill regenerated at the merged tip EXACTLY as recorded — 18
+  harnesses, all lint-ok, recipe printed (fishtank kani-displace-w1
+  worktree, probe-first with the 240s VCC-count cut, ulimit -v cap).
+  THE FISHTANKA LEG IS STAGED AS RECORDED (the 18-harness solve
+  pass + the TP re-gates + the dense-8B pp512 composite measurement
+  — now with the X925 BIG.LITTLE pinning caveat: taskset -c
+  5-9,15-19, since every pre-2026-12-11 GB10 number was
+  default-affinity per their r30 finding). The incoming-delta
+  derivation REFUSES fail-closed (their changed kani-bearing files
+  hold unseeded harnesses — main never adopted the manifest
+  contract; our 9 model.rs rows clear model.rs, the rest is their
+  debt) — recorded, not blocking our bill.
+- PUSHED: origin/scaffold-r1 78de59c -> this tip. Next per the
+  2026-12-11n ladder: the fishtanka legs, then R1-②③ (the
+  vec_dot_f32 swap — NOTE the r30 pulp m=1 n-slice instability
+  finding routed to the kernels owner, adjacent to that swap —
+  then the kv-major V rewrite), then R1.5.
+
 **STATUS 2026-12-11 (branch `scaffold-r1` off the merged main 75a45f0:
 SCAFFOLD SIMD R1-① — THE PARALLEL PREFILL ATTENTION TWIN WIRED INTO THE
 CPU FALLBACK (dispatch-only, gated, landed before the 15:00 hard bump;
