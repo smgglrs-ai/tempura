@@ -411,7 +411,13 @@ impl Gpu {
         // question is part of the round's matrix.
         let flags: u32 = std::env::var("TEMPURA_HR_FLAGS")
             .ok()
-            .and_then(|s| u32::from_str_radix(&s, 0).ok())
+            .and_then(|s| {
+                if let Some(hex) = s.strip_prefix("0x") {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    s.parse::<u32>().ok()
+                }
+            })
             .unwrap_or(0x2);
         let rc = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, flags) };
         if rc != 0 {
