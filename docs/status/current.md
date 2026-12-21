@@ -1,3 +1,52 @@
+**STATUS 2026-12-21 (branch `ggml-displace` — THE RESUME SYNC-MERGE:
+origin/main's 48-commit TP-phase divergence (e80cbdb, rounds 27-30:
+tp3/tp-pad/tp-ep/tp-compose — EXP+TP composition, composed serving,
+X925 measurements) merged in per the 2026-12-11n resume plan. Merge
+fa0599f, --no-ff.)**
+
+- THE TOPOLOGY CORRECTION (matters for the resume mechanics): 75a45f0
+  is a merge commit ON MAIN (parents 3c5c5cc + our cc58ce8) — this
+  branch never carried it; the true merge-base vs origin/main is
+  cc58ce8 and our delta past it is DOCS-ONLY (the 11n close-out +
+  the scaffold design doc). The merge's incoming code surface is
+  entirely main's; nothing of ours regressed.
+- THE ONE CONFLICT: docs/status/current.md, top-of-file — resolved
+  both-kept, date-ordered (our 2026-12-11n on top of their
+  2026-12-11c round-30 block), 141 STATUS entries, nothing dropped;
+  the shared tail below the marker preserved (their own merge-agent
+  note warns about exactly this hazard). AGENTS.md auto-merged with
+  both sides (their EP/DeepSeek-ban + BIG.LITTLE blocks).
+- GATES AT THE MERGED TIP: build green; kernels --lib 642/0 (their 48
+  commits touch ZERO kernels files — count unchanged); engine --lib
+  364/0; kernel-verify 50/50; crossval STRICT 65/65; workspace
+  --exclude bench-gpu 27 suites 1174/0. NO kani locally (the rule);
+  the verify-delta staging: ours-vs-main bill EMPTY (docs-only delta
+  owes nothing), and the INCOMING-delta derivation REFUSES
+  fail-closed — their changed kani-bearing files (tp.rs, ep.rs,
+  gpu_page_pool.rs, kv_cache.rs, qwen4.rs, gguf_loader.rs, model.rs)
+  hold harnesses with NO kani_manifest.tsv rows (main never adopted
+  the 2026-12-10l shard contract; their 48 commits never touch the
+  manifest). That seeding debt is inherited by the next
+  fishtank-side kani pass; the standing CI red
+  (plan_compaction_executable_and_conserving) sits in that unseeded
+  set — attributed to their side per the brief, not chased.
+- INCOMING ITEMS ROUTED TO THIS LINE'S SURFACES (recorded for the
+  next rounds, from their r29/r30 entries): (1) pulp's f32 gemm at
+  m==1 is n-SLICE-UNSTABLE ON X86 (fixed-dimension probe: n=256 vs
+  n=512 differ in bits for 133/256 elements at m=1, zero at m=12 —
+  the m=1 microkernel packs by n; NEON m=1 is n-consistent) — a
+  kernels-owner item, adjacent to the R1-② vec_dot_f32 swap;
+  (2) gemma mono PANICS on aarch64 (forward_q4k_preq k=1024,
+  pre-existing at main) — the aarch64 debt this branch owns;
+  (3) the qwen3-0.6B anchor's absolute nll shifts on NEON
+  (13154.0595 vs x86 13156.1037, all four arms internally
+  bit-exact) — same owner; (4) all GB10 perf numbers pre-2026-12-11
+  were default-affinity — the X925/A725 BIG.LITTLE topology means
+  every future GB10 measurement pins `taskset -c 5-9,15-19` (the
+  r30+ scripts do).
+- PUSHED: origin/ggml-displace fc1c637 -> fa0599f. The fishtank legs
+  (kani pass + any re-gates) run against this tip.
+
 **STATUS 2026-12-11n (branch `ggml-displace` — THE 10-DAY PAUSE CLOSE-OUT:
 the merge is ON MAIN (75a45f0 pushed to origin/main; battery green, BYU
 tally 222/301 harnesses at the merged tip + CI's own full-suite payment
