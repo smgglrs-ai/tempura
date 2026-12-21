@@ -38,3 +38,10 @@ required-features = ["uverbs"]
 name = "tp-uvring"
 path = "src/bin/tp-uvring.rs"
 required-features = ["uverbs"]
+
+# ROUND 32: the unified-memory RDMA probe — GB10 GPU memory registered as an
+# MR over the pure-Rust uverbs write-ABI (CUDA via runtime dlopen, zero deps).
+[[bin]]
+name = "tp-uv-gpu"
+path = "src/bin/tp_uv_gpu.rs"
+required-features = ["uverbs"]
