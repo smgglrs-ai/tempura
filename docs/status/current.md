@@ -1,3 +1,124 @@
+**STATUS 2026-12-21e (branch `scaffold-r1` — THE IQ4_XS-8B e2e GARBAGE
+ROOT-CAUSED + FIXED (the R2 close's routed finding #3, closed by the
+diagnosis round): the loader's load-time dequant sent the WHOLE ggml IQ
+family to a silent `vec![0.0f32; ne]` fallback, and the one model in the
+fleet whose token_embd was an IQ dtype — the composite benchmark model
+llama-3.1-8b-IQ4_XS — loaded an ALL-ZERO embedding table: every logits
+row exactly uniform, nll = scored * ln(vocab) = 510 * ln(128256) =
+5998.5096 (the R2 probe value, bit-identically reproduced), ppl
+LITERALLY 128256 = the vocab size. The conversion was EXONERATED FIRST
+(llama-perplexity on the same file: ppl 8.19 at 8 chunks, the
+IQ4_XS-class value); the bug was tempura's loader seam, never any kernel
+or wave arm. Commit 71f1d6f; artifacts /data/iqbench/iqxs-diag-*.log.)**
+
+- **(0) THE ORACLE-CHAIN LADDER, END TO END:** (a) the cross-engine
+  fingerprint — llama-perplexity (ggml-org/llama.cpp 786da859, 16
+  threads, wiki.test.raw, n_ctx 512, 8 chunks) on
+  /data/models/llama-3.1-8b-IQ4_XS.gguf: PPL 8.1949 ± 0.45, chunks
+  progressing normally 4.42→8.19 — THE FILE IS FINE, the conversion
+  (llama-quantize default IQ4_XS recipe at the wave pin: 189 IQ4_XS
+  tensors incl. token_embd, 36 Q5_K attn_v/ffn_down, 1 Q6_K lm_head)
+  is EXONERATED; (b) the dtype map of the file (gguf-py dump):
+  token_embd.weight = IQ4_XS — the ONLY model on the box whose
+  embedding is IQ-family (the 0.5B control's token_embd is Q8_0,
+  Qwen3.6-27B's is Q4_K — which is why every OTHER model's gates
+  passed and this seam never fired before); (c) the nll arithmetic:
+  tempura's eval scores positions [n_ctx/2, n_ctx-2] = 255 per chunk,
+  510 over 2 chunks — 5998.5096 / 510 = 11.7618 = ln(128256) EXACTLY:
+  every scored position had EXACTLY uniform logits; (d) the "broken
+  ppl-record field printing vocab-size 128256" in the R2 finding was
+  NOT a record bug — ppl = exp(ln(vocab)) = 128256 is the HONEST ppl
+  of a uniform model (and the join ratio 22991 = 128256 / llama's
+  5.578 2-chunk ppl). Every number in the finding coheres with one
+  mechanism: the all-zero embedding.
+- **(1) THE ROOT CAUSE (engine/src/gguf_loader.rs, BOTH load loops):**
+  `keep_raw` excludes names containing "embed_tokens"/"norm.weight"
+  (projections ride the mmap-typed path; embeddings dequant to f32 at
+  load) — but the load-time dequant match had NO arm for the ggml IQ
+  family: IQ2XXS/IQ2XS/IQ3XXS/IQ1S/IQ4NL/IQ3S/IQ2S/IQ4XS/IQ1M/NVFP4/
+  Q1_0 (and Q8_1/Q8K) all fell into the "Types with no dequant kernel
+  yet" `vec![0.0f32; ne]` fallback — SILENT whole-tensor zeros, while
+  kernels/src/ggml/dequantize.rs has had the full scalar registry
+  (C-vector crossval'd bit-exact, the IQ-0 wave's per-format
+  unpackers) all along, already dispatched by embed_token's
+  get_typed arm. The loader arm was simply never wired. THE SEAM
+  CLASS: a dtype the typed path TRUSTS for projections gets ZEROS the
+  moment it appears in an embed_tokens/norm tensor (both load loops)
+  — or in ANY tensor of a dtype without a typed path (the mmap
+  force_dequant route).
+- **(2) THE FIX (71f1d6f):** both load loops (the mmap from_path
+  loader AND from_bytes) now dequant IQ2XXS/IQ2XS/IQ3XXS/IQ1S/IQ4NL/
+  IQ3S/IQ2S/IQ4XS/IQ1M/NVFP4/Q1_0 through
+  `tempura_kernels::ggml::dequantize::dequantize_row` — the SAME
+  crossval'd registry the typed-embedding path already dispatches
+  (one dequant implementation, the IQ-0 admission's own rule); Q8_1/
+  Q8K now FAIL LOUDLY in the registry (activation-only block formats
+  are never stored weight types) instead of silently zeroing a
+  tensor; the two DELIBERATE I2S zeros arms keep their documented
+  "embed/norm should not appear" semantics. Pin test
+  test_iq4xs_embed_tokens_dequants_not_zeros: a crafted IQ4_XS
+  token_embd GGUF dequants BIT-EXACT vs the registry rows and
+  provably non-zero (the wiring pin; the registry's own bit-exactness
+  is the kernels C-vector crossval). engine --lib 367/0 (366 standing
+  + the pin), kernels 662/0, server 82/0.
+- **(3) THE GATE (the standing protocol, fishtank, serial arms):**
+  2-chunk probe at the fix tip: tempura/cpu ppl 5.9966 (nll 913.5109
+  over 510 scored, 0 NaN) vs llama/cpu ppl 5.5784 — ratio 1.0750
+  PASS (band 0.9091..1.1000); the garbage class GONE (was 5998.5096
+  = uniform). THE 32-CHUNK GATE: tempura/cpu ppl **7.4774** (nll
+  16416.9935 over 8160 scored, 0 NaN, 1454 s) vs llama/cpu ppl
+  **7.2424** (per-token nll 1.9800) — ratio **1.0324 PASS**, the same
+  class as the standing Q4_K_M 8B gate (1.0210); records in
+  kani-displace-w1/ppl-gate-runs/20261221-184515.
+- **(4) THE KANI BILL (diff-scoped via the seeded manifest rows,
+  commit 6006448):** the round's touch of gguf_loader.rs triggered
+  the first-touch seeding of the file's five pre-existing harnesses
+  (scripts/kani_manifest.tsv rows added; verify-delta derives the
+  5-harness bill cleanly). The bill runs in the DEDICATED worktree
+  /data/iqbench/wt-iqxs-diag at 6006448 (driver
+  /data/iqbench/iqxs-diag-kani-wt.sh — one CBMC at a time,
+  foreign-cbmc gated, ulimit-capped, checkpointed verdicts to
+  /data/iqbench/iqxs-diag-kani{-done.txt,.log}) QUEUED behind the
+  box's CBMC tenants (the dashi kani fleet + the merge-kani driver
+  hold every window at round close). These five pre-existing
+  harnesses cover the legacy dequant fns + the from_bytes header
+  parse — the NEW arms are glue into kernels registry fns that carry
+  their own crossval/Kani/Verus coverage, and the fix itself is
+  pinned by the unit test + the 2-chunk probe + the 32-chunk ppl
+  gate. NOTE — a mid-round interference was caught + reverted: the
+  merge-kani driver runs from the SAME shared worktree
+  (kani-displace-w1) and the round's checkout of scaffold-r1 stole
+  its tree for ~8 min (18:39-18:47); NO harness solved in that window
+  (last merge-driver solve 18:31, tree restored 18:53, next solve
+  19:37 on the correct 939116d6 tip) — and the kani bill moved to
+  the dedicated worktree to make the class structurally impossible.
+- **(5) WHAT THIS SAYS ABOUT THE WAVE'S COMPOSITE CLAIMS:** the
+  R0/R1/R2 speed ladder (8.17 → 27.08 → 88.22 tok/s pp512) ran a
+  model whose tempura forward was broken end-to-end — the numbers
+  STAND as workload measurements (identical shapes/dtypes/traffic
+  per arm; the zeros embedding changes no kernel's work), and the
+  R2 close's caveat is now CLOSED: the composite model is
+  quality-gated at the fixed tip and PASSES (1.0324). The wave arms
+  (R1-①②③, R2 rope) are STRUCTURALLY exonerated — the zeroed
+  embedding sat upstream of every kernel, and the garbage was
+  bit-identical across every arm and tip because no wave arm ever
+  touched the load path. The IQ-2a composite-rung demonstration
+  numbers (tempura 8.17 vs llama tiled 370.07) keep their honest
+  reading: tempura's dense-arch scaffold gap is real and unchanged
+  by this fix.
+- **(6) RECORDED FOLLOW-UPS:** (a) a model with an IQ-family
+  token_embd/norm is now CORRECT but pays the full-table f32 dequant
+  at load (the 8B: 2.1 GB) — a row-wise mmap-typed embedding lookup
+  (the get_typed arm embed_token already has) would avoid the RAM
+  copy if it ever matters; (b) the loader-level dequant fns
+  (dequant_q4k etc.) now coexist with the kernels registry —
+  consolidating the loader's legacy arms onto the registry is a
+  cleanup for the loader owner (behavior-identical, gated by the
+  existing crossvals); (c) qwen2.5-0.5b-instruct-IQ4_XS (the IQ-2a
+  control) is UNAFFECTED (token_embd Q8_0) — its speed numbers never
+  had this bug; (d) the shared-worktree checkout hazard (two kani
+  drivers + ppl legs on one tree) is recorded for the box owner.
+
 **STATUS 2026-12-21d (branch `scaffold-r1` — SCAFFOLD SIMD R2 CLOSED: THE
 ROPE THETA-PROGRESSION ARM — CpuRoPE's per-(token,head,pair) powf+cos+sin
 chain replaced by the ggml rope_cache_init shape (ONE cos/sin per
