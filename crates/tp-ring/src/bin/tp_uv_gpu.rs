@@ -402,11 +402,46 @@ impl Gpu {
         Gpu { cu, buf, buf_len, out, f_sum, f_fill, _host: host_store }
     }
 
-    fn sum(&self) -> u64 {
+    /// The composite leg: reg_mr already pinned these pages (mlx5), now ask
+    /// CUDA to make the SAME range device-accessible. If cuMemHostRegister
+    /// succeeds on RDMA-registered memory, one buffer serves both the SMs
+    /// and the NIC — the unified-memory thesis in its strongest form.
+    fn host_register_late(&self) -> Result<(), i32> {
+        let rc = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, 0x2) };
+        if rc != 0 {
+            // retry without DEVICEMAP (plain pin)
+            let rc2 = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, 0) };
+            if rc2 != 0 {
+                return Err(rc2);
+            }
+        }
+        let mut dp = 0u64;
+        let rc3 = unsafe { (self.cu.host_get_device_ptr)(&mut dp, self.buf as *mut std::ffi::c_void, 0) };
+        if rc3 == 0 && dp != 0 && dp != self.buf {
+            println!("HOST-REGISTER: device ptr {dp:#x} != host va {:#x} — using the device ptr", self.buf);
+            // NOTE: can't reassign self.buf (shared with the RDMA side); the
+            // run() flow must use gpu_buf_for_kernel() below.
+        }
+        Ok(rc)
+    }
+
+    /// After host_register_late, kernels must use the device pointer when it
+    /// differs from the host VA.
+    fn buf_for_kernel(&self) -> u64 {
+        let mut dp = 0u64;
+        let rc = unsafe { (self.cu.host_get_device_ptr)(&mut dp, self.buf as *mut std::ffi::c_void, 0) };
+        if rc == 0 && dp != 0 {
+            dp
+        } else {
+            self.buf
+        }
+    }
+
+    fn sum(&self, kbuf: u64) -> u64 {
         // n is the BYTE count: the PTX loop counts %ri in bytes
         let n = self.buf_len as u32;
         let mut params: [*mut u8; 3] = [
-            &self.buf as *const u64 as *mut u8,
+            &kbuf as *const u64 as *mut u8,
             &self.out as *const u64 as *mut u8,
             &n as *const u32 as *mut u8,
         ];
@@ -422,10 +457,10 @@ impl Gpu {
         v
     }
 
-    fn fill(&self, k: u64) {
+    fn fill(&self, kbuf: u64, k: u64) {
         let n = self.buf_len as u32;
         let mut params: [*mut u8; 3] = [
-            &self.buf as *const u64 as *mut u8,
+            &kbuf as *const u64 as *mut u8,
             &n as *const u32 as *mut u8,
             &k as *const u64 as *mut u8,
         ];
@@ -574,10 +609,10 @@ fn selftest() {
         }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cu_check(unsafe { (gpu.cu.memcpy_htod)(gpu.buf, host.as_ptr() as *const u8, buf_len) }, "HtoD");
-            let s1 = gpu.sum();
+            let s1 = gpu.sum(gpu.buf);
             let expect1 = (0..cells as u64).fold(0u64, |a, i| a.wrapping_add(i));
             let k = 0x1234_5678_9abc_def0u64;
-            gpu.fill(k);
+            gpu.fill(gpu.buf, k);
             let mut back = vec![0u64; cells];
             cu_check(unsafe { (gpu.cu.memcpy_dtoh)(back.as_mut_ptr() as *mut u8, gpu.buf, buf_len) }, "DtoH");
             let expect2 = expected_sum_wrapping(n, k);
@@ -622,12 +657,12 @@ fn server(dev: &str, tcp_port: u16, buf_mb: usize, alloc: Alloc) {
         let line = tcp_recv_line(&mut tcp);
         match line.as_str() {
             "SUM" => {
-                let s = gpu.sum();
+                let s = gpu.sum(gpu.buf_for_kernel());
                 tcp_send_u64(&mut tcp, s);
             }
             cmd if cmd.starts_with("FILL") => {
                 let k: u64 = cmd.split_whitespace().nth(1).unwrap().parse().unwrap();
-                gpu.fill(k);
+                gpu.fill(gpu.buf_for_kernel(), k);
                 // fence: cuStreamSynchronize ran inside fill(); the SM-written
                 // data must now be visible to the NIC -> write it to the peer.
                 ship_all(&mut side, peer_va, peer_rkey, buf_len);
@@ -727,7 +762,15 @@ fn run(peer: &str, tcp_port: u16, msg: usize, total_mb: u64, alloc: Alloc) {
 
     // LEG COH-F: the server's SM kernel must observe the RDMA-written bytes.
     {
-        gpu.fill(1);
+        // THE COMPOSITE: the buffer is already RDMA-registered (setup_side);
+        // now make it device-accessible too. This is the load-bearing leg.
+        if alloc == Alloc::Host {
+            match gpu.host_register_late() {
+                Ok(_) => println!("COMPOSITE: cuMemHostRegister on RDMA-registered memory OK — one buffer, NIC + SM"),
+                Err(rc) => println!("COMPOSITE: cuMemHostRegister on RDMA-registered memory FAILED rc={rc}"),
+            }
+        }
+        gpu.fill(gpu.buf_for_kernel(), 1);
         let n = (buf_len / 8) as u64;
         let expect = expected_sum_wrapping(n, 1);
         ship_all(&mut side, peer_va, peer_rkey, buf_len);
@@ -747,7 +790,7 @@ fn run(peer: &str, tcp_port: u16, msg: usize, total_mb: u64, alloc: Alloc) {
         assert_eq!(ack, "FILLED");
         let n = (buf_len / 8) as u64;
         let expect = expected_sum_wrapping(n, k);
-        let s = gpu.sum();
+        let s = gpu.sum(gpu.buf_for_kernel());
         println!(
             "COH-R SM fill -> NIC read -> peer SM sum: got {s} expect {expect} -> {}",
             if s == expect { "PASS" } else { "FAIL" }
