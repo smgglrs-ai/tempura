@@ -58,6 +58,11 @@ fn main() {
             let buf_mb: usize = std::env::args().nth(4).and_then(|s| s.parse().ok()).unwrap_or(BUF_MB);
             server(&dev, port, buf_mb, Alloc::from_args());
         }
+        "selftest" => {
+            // local-only leg: kernel fill+sum over each allocation strategy —
+            // isolates the SM<->host-memory question from the RDMA legs.
+            selftest();
+        }
         "run" => {
             let peer = std::env::args().nth(2).expect("peer ip");
             let port: u16 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(TCP_PORT);
@@ -542,6 +547,35 @@ fn ship_all(side: &mut Side, peer_va: u64, peer_rkey: u32, buf_len: usize) {
         }
         off += chunk as u64;
     }
+}
+
+fn selftest() {
+    let buf_len = 64 * 1024 * 1024;
+    for strat in [Alloc::Device, Alloc::Managed, Alloc::Host, Alloc::HostRegistered] {
+        let tag = format!("SELFTEST {strat:?}");
+        let gpu = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Gpu::new(buf_len, strat))) {
+            Ok(g) => g,
+            Err(_) => {
+                println!("{tag}: ALLOC FAILED");
+                continue;
+            }
+        };
+        println!("{tag}: va={:#x}", gpu.buf);
+        let n = (buf_len / 8) as u64;
+        let expect_fill = expected_sum_wrapping(n, 0x1234_5678_9abc_def0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gpu.fill(0x1234_5678_9abc_def0);
+            gpu.sum()
+        }));
+        match result {
+            Ok(s) => println!(
+                "{tag}: kernel fill+sum got {s} expect {expect_fill} -> {}",
+                if s == expect_fill { "PASS" } else { "FAIL" }
+            ),
+            Err(_) => println!("{tag}: KERNEL ACCESS FAILED (panic)"),
+        }
+    }
+    println!("SELFTEST DONE");
 }
 
 // ---- server ---------------------------------------------------------------------
