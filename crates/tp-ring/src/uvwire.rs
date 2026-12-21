@@ -1206,7 +1206,18 @@ impl UvWire {
                 }
                 (pool.addr(), pool.lkey)
             };
-            let tag = ACK_TAG_BASE | ((kind as u64) << 6) | slot as u64;
+            // THE TAG NAMES THE POOL THE POST DRAWS FROM, not the report
+            // direction: on_ack_send_cqe clears rep_busy_sq for kind 1 and
+            // rep_busy_pq for kind 2 (k=1 sq-posted, k=2 pq-posted). The
+            // v1 code tagged by direction (1=to-pred, 2=to-succ): at
+            // world>2 the to-pred report posts via pq (marks rep_busy_pq)
+            // but its completion cleared rep_busy_sq — the pools
+            // cross-cleared each other and deadlocked the NO-DROP
+            // backpressure once one pool exhausted its slots (the
+            // composed-serving m=256 hang; TOK<=64 gates survived on the
+            // symmetric small-round report rates, N=2 single-link by
+            // accident — both directions post via sq there).
+            let tag = ACK_TAG_BASE | ((if via_pq { 2u64 } else { 1u64 }) << 6) | slot as u64;
             let local = pool_addr + (slot * 8) as u64;
             if via_pq {
                 self.pq.as_mut().unwrap().post_write(
