@@ -407,13 +407,10 @@ impl Gpu {
     /// succeeds on RDMA-registered memory, one buffer serves both the SMs
     /// and the NIC — the unified-memory thesis in its strongest form.
     fn host_register_late(&self) -> Result<(), i32> {
-        let rc = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, 0x2) };
+        let mut rc = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, 0x2) };
         if rc != 0 {
             // retry without DEVICEMAP (plain pin)
-            let rc2 = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, 0) };
-            if rc2 != 0 {
-                return Err(rc2);
-            }
+            rc = unsafe { (self.cu.host_register)(self.buf as *mut std::ffi::c_void, self.buf_len, 0) };
         }
         let mut dp = 0u64;
         let rc3 = unsafe { (self.cu.host_get_device_ptr)(&mut dp, self.buf as *mut std::ffi::c_void, 0) };
@@ -422,7 +419,10 @@ impl Gpu {
             // NOTE: can't reassign self.buf (shared with the RDMA side); the
             // run() flow must use gpu_buf_for_kernel() below.
         }
-        Ok(rc)
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
     }
 
     /// After host_register_late, kernels must use the device pointer when it
