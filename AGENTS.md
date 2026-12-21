@@ -43,7 +43,33 @@ affinity pinning (TEMPURA_POOL_THREADS is a worker COUNT, not a core set)
 (the r30+ scripts do; affinity is scheduling, not arithmetic); pool-side
 perf-core selection is the recorded follow-up. All GB10 CPU-side perf
 numbers recorded before 2026-12-11 (rounds 27-29 prefill etc) were
-default-affinity — re-measure pinned before comparing. d33b WAS off-limits through rounds 21-26
+default-affinity — re-measure pinned before comparing.
+  **GB10 GPU (round 32, 2026-12-22, branch tp-gpu):** the sm_121
+  Blackwells run the ENTIRE kernel stack through PTX JIT — the
+  hand-written sm_120a PTX modules (mma/mmq/kpar8/glu/moe classes;
+  probe-q4k/q6k-batch PASS in full at the recorded gates), the cuTile
+  JIT (bench-kernels green; the ~/.cache/cutile/kernels cache gets
+  sm_121 entries on first run), and the oxide GEMV PTX (target-arch
+  neutral — q2/q4k build natively on aarch64; q6k/argmax/moe-route
+  HIT AN ARCH-DEPENDENT cuda-oxide mir-importer BUG ("launch-bounds
+  marker has 0 generic arguments; expected exactly 2" — the identical
+  tree builds green on fishtank x86; the launch_bounds spelling is
+  the trigger, ROUTED to the cuda-oxide owner; the WORKAROUND is
+  building those on x86 and dropping the .ptx at the crate roots —
+  kernels build.rs picks it up). NO nvidia-peermem on the GB10s means
+  cuMemAlloc/cuMemHostRegister'd memory is NOT RDMA-registrable
+  (reg_mr EFAULT). THE UNIFIED-MEMORY COMPOSITE (the round-32
+  architecture decision, measured on 9b99-a772): plain host malloc ->
+  ibv reg_mr -> THEN cuMemHostRegister(DEVICEMAP) — the SAME pages
+  serve the NIC (9.1 GB/s cross-node RDMA), the SMs (coherent both
+  directions, cuStreamSynchronize is the fence), and the CPU (31
+  GB/s). ORDER MATTERS: registering with CUDA FIRST breaks reg_mr
+  (EFAULT); flags=0 (no DEVICEMAP) gives no SM access; DEVICEMAP
+  costs no bandwidth. cuMemAllocManaged is rc=201-unsupported on
+  GB10. GPU-resident wire buffers for TP/EP = composite host memory
+  (crates/tp-ring/src/bin/tp_uv_gpu.rs is the probe;
+  TEMPURA_HR_FLAGS selects the register flags).
+  d33b WAS off-limits through rounds 21-26
 (a foreign vLLM engine); CLEARED + BROUGHT UP 2026-12-09 (TP round 27:
 no-root nixl152 + ucx123ib prefixes scp'd from 9b99 — built prefixes
 are arch-portable; check for foreign processes before loading it, and
