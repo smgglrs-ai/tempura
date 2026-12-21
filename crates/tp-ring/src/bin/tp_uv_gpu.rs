@@ -116,16 +116,16 @@ fn cu_check(rc: i32, what: &str) {
 fn cu_open() -> Cu {
     unsafe {
         extern "C" {
-            fn dlopen(path: *const i8, flags: i32) -> *mut std::ffi::c_void;
-            fn dlsym(handle: *mut std::ffi::c_void, name: *const i8) -> *mut std::ffi::c_void;
+            fn dlopen(path: *const std::ffi::c_char, flags: i32) -> *mut std::ffi::c_void;
+            fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
         }
-        let lib = dlopen(b"libcuda.so.1\0".as_ptr() as *const i8, 2 /* RTLD_NOW */);
+        let lib = dlopen(b"libcuda.so.1\0".as_ptr().cast(), 2 /* RTLD_NOW */);
         if lib.is_null() {
             panic!("dlopen libcuda.so.1 failed — no NVIDIA driver on this host");
         }
         fn sym(
             lib: *mut std::ffi::c_void,
-            dlsym: unsafe extern "C" fn(*mut std::ffi::c_void, *const i8) -> *mut std::ffi::c_void,
+            dlsym: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> *mut std::ffi::c_void,
             names: &[&str],
         ) -> *mut std::ffi::c_void {
             for n in names {
