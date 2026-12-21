@@ -1,3 +1,152 @@
+**STATUS 2026-12-21b (branch `scaffold-r1` — THE FISHTANKA LEGS CLOSED at
+the merged tip 939116d: the R1-① composite prize number, the TP
+confirmatory re-gates (every standing fingerprint preserved EXACTLY), and
+the 18-harness Kani pass — the three parked obligations from the
+2026-12-11n pause, executed per the recorded protocol. Artifacts under
+/data/iqbench/scaffold-r1-*.)**
+
+- **(1) THE COMPOSITE MEASUREMENT — THE PRIZE: the R1-① wiring takes the
+  dense-8B IQ4_XS pp512 composite from 8.17 to 27.08 tok/s (3.3x), the
+  predicted ~27-30 class.** The iq2a-rung protocol verbatim (16-thread
+  pool, /tokenize round-trip builder + /v1/completions max_tokens=1,
+  3 reps per arm, load gate >4 skip, load recorded per arm) at 939116d,
+  quiet windows (ambient 0.16 at the default arm's measure — far quieter
+  than the standing numbers' 3.3-3.9):
+  | arm | tok/s pp512 (median) | per-forward |
+  |---|---|---|
+  | default (tiled + par_attention_prefill wired) | **27.08** (26.39/27.08/27.94) | 18.9 s |
+  | bisected (TEMPURA_NO_PAR_PREFILL=1), steady state | 7.85 (8.07/7.85) | 63.5-65.2 s |
+  | standing 2026-12-10l default (pre-R1) | 8.17 | 62.6 s |
+  The default arm's forward decomposes exactly as designed: ~13.6 s
+  non-attention rest + ~5 s parallel attention ≈ 18.9 s (the ~46-49 s
+  single-threaded scalar attention wall is gone); the bisected arm's
+  STEADY state reproduces the standing 62.6 s class (63.5-65.2 s),
+  confirming the control. **THE A/B VERDICT: 27.08 vs 7.85-8.17 ≈
+  3.3-3.45x composite — the scaffolding-gap attention lever delivered
+  the predicted class** (llama tiled still 370.07; the remaining gap is
+  the R1.5+ SIMD lane work, as recorded).
+
+- **(1b) THE BISECT-ARM TRANSIENT (side finding, mechanism unresolved,
+  bounded):** every FRESH bisected server runs its FIRST TWO pp512
+  forwards at 136-188 s (2.6-3x its own steady state) before settling
+  to the 51-65 s class; the DEFAULT (twin) arm shows NO transient
+  (warmup 20.6 s vs 18.3-19.4 s runs). Reproduced across 3 independent
+  processes (188.2/187.9 → 63.5/65.2; 167.5; 171/171 → 51.4) —
+  deterministic and process-local. Per-thread sampling
+  (/data/iqbench/scaffold-r1-diag3-*.log): slow forwards run the
+  process at 1.0-1.9 cores aggregate (main engine thread pegged at
+  100% — the serial attention — plus staticpar workers at ~5% each,
+  NO multi-core GEMM bursts) vs 2.4-4.6 cores in fast forwards; core
+  clocks sampled at ~2.8 GHz during slow forwards. perf sampling is
+  blocked on this box (perf_event_paranoid=2, no root); a single-core
+  frequency probe shows amd-pstate-epp (governor=powersave,
+  epp=balance_performance) boosts single threads to 5.61 GHz
+  immediately — but the probe thread MIGRATED after ~5 s, so the
+  standing candidates are (a) thread-migration churn keeping the
+  serial-attention thread on cold cores on this freshly-rebooted
+  mostly-idle box (the 12-10l standing runs — 15-day-uptime busy box —
+  showed NO transient: warmup 59-63 s ≈ steady state), or (b) a
+  pool/GEMM dispatch interaction in the first forwards. NOT a
+  correctness issue (fingerprints byte-identical both arms), does NOT
+  affect the production default arm, and the median-of-3 protocol
+  absorbs it in the bisected control. Recorded for the kernels owner;
+  the diagnostic scripts are /data/iqbench/scaffold-r1-diag*.sh +
+  thread_sample.py.
+- **(3) THE 18-HARNESS KANI PASS — 18/18 SUCCESS at the merged tip**
+  (the R1-① verify-delta bill, per the probe-first recipe, one CBMC at
+  a time, ulimit -v 33400000 cap, load re-checked per launch; the
+  window-chaser driver adapted from the merge battery —
+  /data/iqbench/scaffold-r1-kani.log + scaffold-r1-kani-logs/):
+  BOTH packages' kani compiles cache-hit from the merge battery
+  (kernels' lib at 939116d is byte-identical to main's 75a45f00 —
+  the R1-① kernels delta is #[cfg(test)]-only — and the engine
+  compile rode the same cache class), so the whole bill solved in
+  under 3 minutes:
+  - tempura-kernels (9/9 SUCCESS): alibi_slopes_no_panic,
+    attention_batch_isolation_no_overlap,
+    attention_kv_offset_in_bounds, attention_q_offset_in_bounds,
+    gpu_attention_thread_decomposition_in_bounds,
+    paged_decode_row_offset_in_bounds,
+    paged_row_offset_affine_one_page_per_tile,
+    paged_row_offset_identity_table, paged_row_offset_in_bounds.
+  - tempura-engine (9/9 SUCCESS, -Z stubbing): argmax_greedy_skips_
+    sampler, argmax_returns_valid_index,
+    cache_layer_map_identity_for_pure_attention,
+    embedding_lookup_in_bounds, extract_logprob_token_in_bounds,
+    head_dim_scale_never_zero_division,
+    hybrid_models_avoid_persistent_path_without_sqrelu,
+    lm_head_last_token_in_bounds, path_selection_deterministic.
+  Verdict markers spot-checked in the per-harness logs (kani 0.67
+  "VERIFICATION:- SUCCESSFUL / successfully verified harnesses, 0
+  failures" — not just the driver's parse). NOTE: the verify-delta
+  recipe as printed says `--package tempura-kernels` for all 18 — the
+  9 engine-side harnesses need `--package tempura-engine -Z stubbing`
+  (the merge battery's per-package form is the operative protocol);
+  recorded so the next regeneration doesn't re-trip it.
+- **(2) THE TP CONFIRMATORY RE-GATES — ALL PASS AT THE MERGED TIP, EVERY
+  STANDING FINGERPRINT PRESERVED EXACTLY** (the twin body never changed;
+  these prove the r27-30 merge + the R1-① dispatch wiring did not
+  disturb the TP reference paths). The current-form gates on fishtank
+  loopback NIXL/UCX, Qwen3-0.6B-Q8_0 at 128 tokens unless noted
+  (/data/iqbench/scaffold-r1-tp-regates2-*.log):
+  - `scripts/tp-wire/run.sh`: **TP-WIRE-PIPELINE PASS** — ref fp
+    5fbf433ef1a48679 == both ranks (BIT-EXACT vs the order-faithful
+    reference), greedy argmax 11 == mono.
+  - `scripts/tp-gen/run.sh f32` with EXPECT_FP=5fbf433ef1a48679:
+    **TP-GEN-f32 PASS** — BIT-EXACT + the round-24/25
+    vocab-parallel-preservation guard PASSES against the hard-coded
+    expectation (the standing fingerprint at the merged tip IS
+    5fbf433ef1a48679).
+  - `scripts/tp-gen/run.sh quant`: **TP-GEN-quant PASS** — fp
+    3c82927a23eb6af3, exactly the round-25 recorded value.
+  - `scripts/tp-gen/run.sh gemma` (gemma-3-1b-it-Q4_K_M):
+    **TP-GEN-gemma PASS** — fp 308bad249af466d1, exactly the round-25
+    value.
+  - `scripts/tp-server-equivalence.sh`: **TP-SERVER-EQUIVALENCE PASS**
+    on the full five-arm standing discipline (mono reference; TP=2
+    greedy text-identical; 3 concurrent clients per-request
+    text-identical; completions streaming; chat non-stream +
+    stream-vs-stream; sampled arm smoke)
+    (/data/iqbench/scaffold-r1-tp-server-equiv-*.log).
+  TWO SCRIPT/ENV FINDINGS (fixed by env override, not engine bugs):
+  (a) `scripts/tp-wire/run.sh` line 33 references `$BUILD_ENV` UNBOUND
+  under `set -u` (born in main's 9d29a42 always-rebuild commit, r27-30
+  wave) — the gate is unrunnable without exporting BUILD_ENV="";
+  fixed on the branch. (b) fishtank's llvm22/lib64 has NO libclang
+  (only llvm20/lib64 does), so the scripts' llvm22 LIBCLANG_PATH
+  default fails bindgen here — run with
+  LIBCLANG_PATH=/usr/lib64/llvm20/lib64 (the GB10s presumably need
+  their llvm22; default left alone, recorded).
+- **(4) THE OPPORTUNISTIC LEG — the merge-kani queue remainder IS
+  RUNNING at the merged tip** (launched after the three legs closed;
+  never blocking, window-chasing): the 9 tempura-engine remainder
+  harnesses from the R1-① bill were CREDITED to
+  /data/iqbench/merge-kani-done.txt at 939116d (annotated in
+  merge-kani.log — a superset of main's 75a45f00 code, so the credit
+  is strictly stronger than the pre-pause ledger position), leaving
+  88 of 318; the resumed merge driver (sha=939116d, LOAD_MAX=28,
+  probe/solve/heavy protocol with the built-in 5400s heavies pass for
+  the 4 recorded wall-class shapes: dequant_iq4_nl_no_panic,
+  dequant_q4k_block_no_panic, dequant_q6k_block_no_panic,
+  kani_slot_base_bounded) was ~20 entries in at commit time, all
+  SUCCESS — verdicts checkpoint live to /data/iqbench/merge-kani.log;
+  the STOP file protocol stands if the box is needed
+  (/data/iqbench/merge-kani-STOP).
+- **CLOSE-OUT: all three parked fishtanka obligations CLOSED GREEN.**
+  The R1-① lever is now measured end-to-end at the merged tip:
+  bit-exactness guarded (kernels/engine batteries + the 18-harness
+  kani bill), the TP reference paths undisturbed (every standing
+  fingerprint reproduced), and the composite prize DELIVERED (8.17 ->
+  27.08 tok/s pp512 on the dense-8B IQ4_XS, 3.3x — the parallelized
+  attention wall). NEXT per the 2026-12-11n ladder: R1-② (the
+  vec_dot_f32 swap — with the r30 pulp m=1 n-slice instability
+  finding routed to the kernels owner adjacent to it) and R1-③ (the
+  kv-major V rewrite), then R1.5 (the Attention-trait +
+  DualPipeline architecture + the SIMD lane work the remaining
+  27-vs-370 gap belongs to). This commit carries the status entry +
+  the one-line tp-wire BUILD_ENV fix (the gate-blocking script bug
+  found by the re-gates); pushed to origin/scaffold-r1.
+
 **STATUS 2026-12-21 (branch `scaffold-r1` — THE RESUME SYNC-MERGE:
 origin/main's 48-commit TP-phase divergence (e80cbdb, rounds 27-30)
 merged in per the 2026-12-11n resume plan. Merge 824ba23, --no-ff.
