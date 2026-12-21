@@ -53,6 +53,16 @@ parallelize (the tiled driver) and every scaffold op is single-threaded.
   RESUME OBLIGATIONS from R1-01 (2026-12-11 partial landing or parked):
   the TP confirmatory re-gates (twin body untouched — fingerprints guard
   it), the quiet-box composite measurement, levers (2)+(3), R1.5.
+  **R1.5 CLOSED (2026-12-21f): the Attention-trait architecture** —
+  `CpuAttentionPrefillTwin` is now the DELEGATION-SHAPE selector at the
+  pipeline construction site (seq>1 plain forward = the stock env-bisected
+  twin behind TEMPURA_NO_PAR_PREFILL; windowed/paged/decode DELEGATE to
+  CpuAttention verbatim), the model.rs dispatch arms dissolved into it,
+  and kernel-verify's `compare_attention` grew windowed-row coverage (the
+  API every later Attention impl — AVX-512 arms, NEON twins, the R5
+  hybrid share — plugs its rows into; `AttentionConfig.window`). Refactor
+  round: both fingerprint classes and the TP re-baselined fps EXACT;
+  see the 2026-12-21f status entry.
 - **R2 — RoPE upstream-chain table** (~0.3 s pp512 + real decode latency +
   un-blocks graph-decode for llama-3.1): theta-progression cache. VALUE-
   CLASS change (progressive thetas != powf) — the existing RoPE cos/sin

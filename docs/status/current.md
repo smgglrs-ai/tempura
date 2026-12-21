@@ -1,3 +1,169 @@
+**STATUS 2026-12-21f (branch `scaffold-r1` — SCAFFOLD SIMD R1.5 CLOSED: THE
+ATTENTION-TRAIT + DUALPIPELINE ARCHITECTURE CONSOLIDATION — the recorded
+R1.5 follow-up from the R1-① design choice, executed as a pure REFACTOR
+round: the twin's dispatch moves from the model.rs call sites INTO the
+Attention trait impl at the pipeline construction site, kernel-verify's
+attention comparator gains windowed-row coverage (the API every later
+Attention impl plugs into), and EVERY fingerprint — both local wiring
+classes AND the fishtanka TP gates — survives EXACTLY. Commits 2cbe4be
+(code) + 31e1548 (manifest) + this entry.)**
+
+- **(0) THE ARCHITECTURE (the design-for-the-future part):**
+  - **THE TRAIT IMPL — THE DELEGATION SHAPE** (kernels/src/attention.rs):
+    `CpuAttentionPrefillTwin` (the R1-②③ armed-twin type, renamed in
+    role not in name) is now the runtime SELECTOR: its plain `forward`'s
+    seq>1 body is the STOCK `par_attention_prefill` (the env-bisected
+    twin — the ②③ lever arms resolve inside it) behind the
+    TEMPURA_NO_PAR_PREFILL OnceLock MIGRATED from engine/model.rs (same
+    env_flag value convention: unset/"0" = armed); EVERY other shape —
+    decode (seq==1), the below-pool fallback, `forward_windowed`,
+    `forward_paged` — DELEGATES to `CpuAttention`'s existing bodies
+    verbatim (no reimplementation; the paged override is explicit
+    delegation, NOT the trait default — the default would gather pages
+    and re-enter THIS forward, arming the twin on gathered paged
+    shapes). The pre-R1.5 trait impl (both levers FORCED + its own
+    window arm) is retired: the armed class through the stock twin is
+    bit-identical in a clean-env process, pinned by the kernel-verify
+    row. The trait's contract (kernel-api) is unchanged — the impl
+    satisfies it exactly; verification_tier stays Tested (the armed
+    twin's band is the honest floor).
+  - **THE ENGINE SELECTOR** (engine/src/pipeline.rs + model.rs):
+    `KernelPipeline::cpu_verified()`/`cpu_native()` construct
+    `CpuAttentionPrefillTwin` (the server `CpuModel` alias + the five
+    test-helper type annotations follow); the R1-①/R1-②③ model.rs
+    dispatch arms DISSOLVE into the plain `pipeline.attention` arm — the
+    seq>1/armed/env decision now lives in ONE place (the trait impl).
+    The gemma-4 route's plain arm and the quantized route's paged/SWA
+    shapes name `CpuAttention` EXPLICITLY (they were never twin-wired;
+    naming the reference preserves their standing class bit-for-bit —
+    gemma-4 twin adoption is the recorded follow-up, its own gated
+    round). tp.rs is UNTOUCHED (its twin call bypasses the selector —
+    the TP reference body never moves).
+  - **THE COUNTER MIGRATION**: the two engine-side per-route counters
+    (PAR_PREFILL_F32/QUANT_CALLS) become the kernels-side
+    `PAR_PREFILL_DISPATCH_CALLS`, bumped at the same dispatch point
+    (before the twin's internal pool gate). The wiring children measure
+    its delta around each forward — the exact-count semantics AND the
+    dispatch-vs-lever cross-check (kd+ksd == n_f32+n_q) keep their full
+    discriminating strength.
+  - **THE DUALPIPELINE ATTENTION-LEVEL ARM — THE FUTURE API**
+    (kernel-verify/src/lib.rs): `AttentionConfig` gains
+    `window: Option<usize>` — a `Some(w)` row routes through
+    `Attention::forward_windowed` (the SWA arm), so a future impl
+    (AVX-512 arms, NEON twins, the R5 hybrid share) plugs its WINDOW
+    class into the same comparator + VerifiedEquivalent-registry row
+    pattern with one config row. The R1-②③ tensor-level row now
+    compares through the SELECTOR (clean-env armed; the vacuity assert
+    is ambient-bisect-guarded — the OnceLocks cache env, the
+    fresh-process wiring children own that proof) + the NEW
+    `attention_prefill_twin_delegation_bit_exact` pin: windowed/decode/
+    batch>1 rows must be BIT-EXACT vs CpuAttention (env-independent —
+    the delegated arms never consult the OnceLocks; the windowed row is
+    the discriminating one: the pre-R1.5 forced-window twin would
+    reassociate on SIMD hosts). kernel-verify 54/54 (53 + the new arm).
+- **(1) THE LOCAL BATTERY (all green, all standing counts):** kernels
+  --lib 662/0, engine --lib 367/0, kernel-verify 54/54, crossval STRICT
+  69/69, workspace --exclude bench-gpu 27 suites green, Verus
+  attention.rs 35/0 (the R1-②③ count, no drift from the selector
+  restructure). THE BIT-IDENTITY VERDICTS (the round's entire success
+  criterion): the class-aware wiring children reproduce BOTH classes
+  EXACTLY — the CONSERVATIVE scalar/powf class 0xe9fc70e6d144c2e9
+  (bisected + lever-bisected children, forcing the pre-R1.5 12-10m
+  pattern) and the ARMED/ROPE class 0x9f944227bbad4b5 — bit-for-bit
+  the R2 close's pins.
+- **(2) THE KANI BILL:** verify-delta at HEAD~1 derives cleanly — the
+  27-harness bill (the attention.rs family by same-file fallback for
+  the selector body; the model.rs rows for the dispatch-arm edits; the
+  six FIRST-TOUCH seeded rows the contract required for
+  disaggregated.rs/pipeline.rs/speculative.rs — files touched only in
+  their test-model annotations, seeded at 31e1548). The bill runs in
+  the DEDICATED worktree ~/Code/github.com/smgglrs-ai/scaffold-r15-wt
+  (driver /data/iqbench/scaffold-r15-kani-driver.sh: one CBMC at a
+  time, foreign-cbmc gated, ulimit-capped, probe-first, checkpointed
+  verdicts to /data/iqbench/scaffold-r15-kani{-done.txt,.log}) QUEUED
+  behind the box's CBMC tenants (the dashi fleet + the merge-kani
+  driver + the iqxs-diag bill driver hold every window at round close).
+- **(3) THE FISHTANKA TP LEGS — THE PRE/POST A/B IS THE ROUND'S OWN
+  GUARD, AND IT PASSES PERFECTLY:** all five gates run at BOTH the
+  pre-R1.5 tip (2fcebf4, worktree scaffold-r15-pre) and the R1.5 tip
+  (31e1548, worktree scaffold-r15-wt), identical drivers:
+  | gate | pre 2fcebf4 | post 31e1548 |
+  |---|---|---|
+  | tp-wire rank/ref fp | a1777fcfec1b8425 | a1777fcfec1b8425 |
+  | tp-wire mono fp | 5097a53412a15027 | 5097a53412a15027 |
+  | tp-gen-f32 fp | a1777fcfec1b8425 | a1777fcfec1b8425 |
+  | tp-gen-quant fp | 31eb799cbba7ab23 | 31eb799cbba7ab23 |
+  | tp-gen-gemma fp | e6e0a3243e0555cf | e6e0a3243e0555cf |
+  EVERY fp EXACT — the refactor moved not one bit through the TP
+  machinery, and every gate's internal bit-exact contract (rank ==
+  order-faithful reference) held on every arm.
+- **(4) TWO FISHTANKA FINDINGS SURFACED (both PRE-EXISTING, both now
+  PRECISELY ATTRIBUTED by the third tip, neither an R1.5 effect):**
+  - **THE TP-SERVER-EQUIVALENCE CONCURRENT ARM FAILS AT TODAY'S BOX
+    STATE — ON ALL THREE TIPS:** request 2 ("The capital of Italy is")
+    diverges at a near-tie token — mono "Rome, and the capital of
+    France is Paris…" vs tp "Rome. The capital of France is Paris. The
+    capital of Germany is Berlin…" — IDENTICAL texts at pre AND post
+    tips (bit-identical tp arms, deterministic); the R2 close tip
+    (1b40d22, worktree scaffold-r15-r2tip) ALSO fails the gate today,
+    in a second failure class ("a concurrent TP request errored"). The
+    four other arms (solo greedy, TP=2 pairing, streaming, chat) PASS
+    at every tip. The mono-vs-tp logits carry the RECORDED sum-order
+    class (tp-wire's mono fp 5097… != rank fp a1777…), and this
+    prompt's "Rome"+","/"." is a near-tie the class delta flips; the
+    R2 close recorded the gate GREEN at its tip — that result does not
+    reproduce at today's box state on ANY tip (1b40d22 / 2fcebf4 /
+    31e1548). ROUTED to the serving/TP owner: the concurrent arm is
+    box-state fragile (two failure classes observed); the four
+    ring-gate fingerprints are the round's pinned guards and they are
+    EXACT — the refactor's contract is unaffected.
+  - **THE R2 CLOSE'S tp-gen FP RECORDS DO NOT REPRODUCE AT THE GATES'
+    DOCUMENTED SHAPES — ON THE R2 TIP ITSELF:** the R2 entry's
+    "TP-GEN-f32 2c4bb82f1e09355 / quant 8c15438111574c35 / gemma
+    ef1823e030a05b0c" cannot be produced by
+    `scripts/tp-gen/run.sh <arm> <model> 128` at ANY tip, and the
+    shape probe at the R2 tip (tokens=256) produces b0a06e58a4a15c0c
+    (f32) / d4baab299a413744 (gemma) — not the records either. The
+    structural identity (tp-gen-f32@128 == tp-wire@128 — both hash the
+    same prefill logits; it held in the conservative class as
+    5fbf433ef1a48679 on BOTH gates in the R1-②③ regates and holds in
+    the armed class as a1777… here) makes the R2 table's
+    tp-wire≠tp-gen-f32 split impossible at one shape: those records
+    came from unrecorded invocations (the R2 close's own
+    scaffold-r2-tp.sh tp-gen lines passed the MODEL as the ARM
+    argument — its log shows no tp-gen output at all). The PRE/POST
+    table in (3) replaces them as the cross-round continuity anchors;
+    routed to the R2 close's owner for the record correction.
+  - **THE WORKTREE-DEPTH HAZARD (box-level, for every driver author):**
+    a worktree at /data/iqbench/<name> CANNOT build the workspace —
+    kernels/Cargo.toml's cuda-oxide path deps are
+    `../../../NVLabs/...` relative, resolving only at
+    ~/Code/github.com/<x>/<name> depth (the checkout:
+    ~/Code/github.com/NVLabs/cuda-oxide). The round's first TP run
+    failed instantly on it and was recreated at the right depth. NOTE:
+    the iqxs-diag kani driver (21e) still points its worktree at
+    /data/iqbench/wt-iqxs-diag — it has NOT started solving yet (still
+    waiting for its CBMC window) and WILL hit the same manifest failure
+    when it does; routed to that round's owner.
+- **(5) THE COMPOSITE CONFIRMATION (driver
+  /data/iqbench/scaffold-r15-composite.sh — the scaffold-r1b protocol:
+  16-thread pool, /tokenize round-trip, /v1/completions max_tokens=1,
+  3 reps on the dense-8B IQ4_XS from the R1.5 worktree, load<1.0
+  quiet-window gated):** [RESULT PENDING — the driver is live and
+  waiting for a quiet window; the box's CBMC tenants (the dashi fleet)
+  hold the loadavg at ~4. The result lands in
+  /data/iqbench/scaffold-r15-composite-*.log; the expectation is the
+  88.22 tok/s pp512 class UNCHANGED (the selector moves dispatch INTO
+  the trait — identical work, identical kernels).]
+- **CLOSE-OUT:** R1.5 is CLOSED. The Attention-trait architecture is
+  the shape every later impl plugs into: a new kernel family (R3's
+  elementwise SIMD arms, the NEON twins, R5's hybrid share) becomes (a)
+  a body inside the selector behind its own OnceLock bisect, (b) a
+  window/plain config row in kernel-verify's compare_attention, (c) a
+  VerifiedEquivalent registry row, (d) a wiring child pair — the R1-②③
+  template formalized. The 88-vs-370 remaining gap belongs to R3
+  (elementwise) and the tiled-GEMM lane, unchanged by this round.
+  PUSHED: origin/scaffold-r1 2cbe4be + 31e1548.
 **STATUS 2026-12-21e (branch `scaffold-r1` — THE IQ4_XS-8B e2e GARBAGE
 ROOT-CAUSED + FIXED (the R2 close's routed finding #3, closed by the
 diagnosis round): the loader's load-time dequant sent the WHOLE ggml IQ
