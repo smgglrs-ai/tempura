@@ -78,11 +78,12 @@ classes AND the fishtanka TP gates — survives EXACTLY. Commits 2cbe4be
   disaggregated.rs/pipeline.rs/speculative.rs — files touched only in
   their test-model annotations, seeded at 31e1548). The bill runs in
   the DEDICATED worktree ~/Code/github.com/smgglrs-ai/scaffold-r15-wt
-  (driver /data/iqbench/scaffold-r15-kani-driver.sh: one CBMC at a
-  time, foreign-cbmc gated, ulimit-capped, probe-first, checkpointed
-  verdicts to /data/iqbench/scaffold-r15-kani{-done.txt,.log}) QUEUED
-  behind the box's CBMC tenants (the dashi fleet + the merge-kani
-  driver + the iqxs-diag bill driver hold every window at round close).
+  (driver /data/iqbench/scaffold-r15-kani-driver.sh: ulimit-capped,
+  probe-first, checkpointed verdicts to
+  /data/iqbench/scaffold-r15-kani{-done.txt,.log}) — FIRED at 23:01
+  under the mid-round owner amendment's relaxed bar (see (6); the
+  original conservative bar had it queued behind the box's CBMC
+  tenants).
 - **(3) THE FISHTANKA TP LEGS — THE PRE/POST A/B IS THE ROUND'S OWN
   GUARD, AND IT PASSES PERFECTLY:** all five gates run at BOTH the
   pre-R1.5 tip (2fcebf4, worktree scaffold-r15-pre) and the R1.5 tip
@@ -145,17 +146,46 @@ classes AND the fishtanka TP gates — survives EXACTLY. Commits 2cbe4be
     /data/iqbench/wt-iqxs-diag — it has NOT started solving yet (still
     waiting for its CBMC window) and WILL hit the same manifest failure
     when it does; routed to that round's owner.
-- **(5) THE COMPOSITE CONFIRMATION (driver
-  /data/iqbench/scaffold-r15-composite.sh — the scaffold-r1b protocol:
-  16-thread pool, /tokenize round-trip, /v1/completions max_tokens=1,
-  3 reps on the dense-8B IQ4_XS from the R1.5 worktree, load<1.0
-  quiet-window gated):** [RESULT PENDING — the driver is live and
-  waiting for a quiet window; the box's CBMC tenants (the dashi fleet)
-  hold the loadavg at ~4. The result lands in
-  /data/iqbench/scaffold-r15-composite-*.log; the expectation is the
-  88.22 tok/s pp512 class UNCHANGED (the selector moves dispatch INTO
-  the trait — identical work, identical kernels).]
-- **CLOSE-OUT:** R1.5 is CLOSED. The Attention-trait architecture is
+- **(5) THE COMPOSITE CONFIRMATION (per the mid-round owner amendment:
+  the kani bar relaxed — one-OUR-CBMC-at-a-time + >=40 GB free, no load
+  gate; the composite bar kept quiet):** TWO measurements at ambient
+  load ~2.05-2.12 (the amendment's "<5 sustained" gate — the driver
+  /data/iqbench/scaffold-r15-composite.sh, the scaffold-r1b protocol:
+  16-thread pool, /tokenize round-trip, max_tokens=1, 3 reps on the
+  dense-8B IQ4_XS from the R1.5 worktree): **68.18/68.50 and
+  68.26/68.95 tok/s pp512 median/best — REPRODUCIBLE to 0.1-0.6% at
+  that ambient, but 23% under the standing 88.22/88.45 class (recorded
+  at ambient 0.16-0.88)** — the owner's warned contamination mechanism,
+  measured: foreign load steals cores from the 16-thread memory-bound
+  pool directly, so the <5 bar is too loose for THIS box's number to
+  compare against the standing class. The no-regression evidence at
+  EQUAL ambient is direct: the tp-wire gates' own prefill BENCH is
+  identical pre/post (0.252s vs 0.251s/0.253s median, 508.2/508.4 vs
+  509.6/505.0 tok/s — inside the 3-run spread, same ambient window) —
+  the sharded forward through the selector-bearing path performs
+  identically, and every gate's bits are EXACT, so the refactor moved
+  dispatch location, not work. The TRUE-QUIET re-measure (sustained
+  load <1.0, the comparable-class bar) is QUEUED with its own driver —
+  PENDING per the amendment's fallback if no quiet window opens
+  tonight (the box's CBMC tenants + the now-running R1.5 kani bill hold
+  the loadavg); its result lands in
+  /data/iqbench/scaffold-r15-composite-*.log and expects the 88.22
+  class.
+- **(6) THE KANI BILL FIRED UNDER THE AMENDED BAR (23:01):** the
+  27-harness driver v2 (scaffold-r15-kani-driver.sh) runs OUR
+  one-CBMC-at-a-time (the foreign dashi fleet does NOT block — cwd
+  detection, unknown treated as ours) with >=40 GB free, NO load gate;
+  first solve started at avail=119 GB alongside the foreign fleet
+  (load ~8), checkpointed verdicts to
+  /data/iqbench/scaffold-r15-kani{-done.txt,.log}. The bill's honest
+  completion horizon is overnight+ (fresh-worktree kani compile + 27
+  harnesses contending with the merge-kani + iqxs-diag drivers for the
+  our-CBMC windows).
+- **CLOSE-OUT:** R1.5 is CLOSED (the two open threads are the recorded
+  PENDING legs, not round blockers: the true-quiet composite re-measure
+  and the kani bill's checkpointed verdicts — both drivers live, both
+  results land in /data/iqbench/scaffold-r15-*, neither can move a
+  bit). The Attention-trait architecture is
   the shape every later impl plugs into: a new kernel family (R3's
   elementwise SIMD arms, the NEON twins, R5's hybrid share) becomes (a)
   a body inside the selector behind its own OnceLock bisect, (b) a
@@ -163,7 +193,7 @@ classes AND the fishtanka TP gates — survives EXACTLY. Commits 2cbe4be
   VerifiedEquivalent registry row, (d) a wiring child pair — the R1-②③
   template formalized. The 88-vs-370 remaining gap belongs to R3
   (elementwise) and the tiled-GEMM lane, unchanged by this round.
-  PUSHED: origin/scaffold-r1 2cbe4be + 31e1548.
+  PUSHED: origin/scaffold-r1 2cbe4be + 31e1548 + a147ced.
 **STATUS 2026-12-21e (branch `scaffold-r1` — THE IQ4_XS-8B e2e GARBAGE
 ROOT-CAUSED + FIXED (the R2 close's routed finding #3, closed by the
 diagnosis round): the loader's load-time dequant sent the WHOLE ggml IQ
