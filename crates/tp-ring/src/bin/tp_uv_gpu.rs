@@ -213,7 +213,8 @@ const PTX: &str = r#"
 LOOP:
   setp.ge.u64 %p, %ri, %rn64;
   @%p bra DONE;
-  ld.global.u64 %tmp, [%rb+%ri];
+  ld.global.u64 %tmp, [%rb];
+  add.u64 %rb, %rb, 8;
   add.u64 %rs, %rs, %tmp;
   add.u64 %ri, %ri, 8;
   bra LOOP;
@@ -239,7 +240,8 @@ LOOP:
   setp.ge.u64 %p, %ri, %rn64;
   @%p bra DONE;
   add.u64 %v, %rk, %ri;
-  st.global.u64 [%rb+%ri], %v;
+  st.global.u64 [%rb], %v;
+  add.u64 %rb, %rb, 8;
   add.u64 %ri, %ri, 8;
   bra LOOP;
 DONE:
