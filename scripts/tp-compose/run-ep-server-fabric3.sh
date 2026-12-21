@@ -206,6 +206,18 @@ MONO_CHAT_STREAM=$(chat_stream "$MONO_PORT")
     echo "FAIL: composed chat stream differs from monolithic chat stream"; exit 1; }
 echo "PASS: composed streaming chat is text-identical to the monolithic streaming chat"
 
+echo "== long-prompt arm (the m=256 prefill-chunk regression shape — the round-30-close pool-tag deadlock)"
+# ~530 tokens: two full 256 prefill chunks — the shape that deadlocked the
+# a2a report pools at the merged tip (rep busy pq 16, every rank in-post).
+LONG_PROMPT=$(python3 -c 'print(("The history of artificial intelligence began in antiquity, with myths, stories and rumours of artificial beings endowed with intelligence or consciousness by master craftsmers. " * 14).strip())')
+MONO_LONG=$(completion "$MONO_PORT" "$LONG_PROMPT" "$MAX_TOKENS" 0.0 | extract_text)
+[ -n "$MONO_LONG" ] || { echo "FAIL: no mono long-prompt text"; exit 1; }
+EP_LONG=$(completion "$TP_PORT" "$LONG_PROMPT" "$MAX_TOKENS" 0.0 | extract_text)
+[ -n "$EP_LONG" ] || { echo "FAIL: no composed long-prompt text (the m=256 hang class)"; tail -n 10 "$OUT_DIR/rank0.log"; exit 1; }
+[ "$EP_LONG" = "$MONO_LONG" ] || {
+    echo "FAIL: composed long-prompt differs from monolithic"; exit 1; }
+echo "PASS: long-prompt (~530 tokens, the full m=256 prefill chunk) is text-identical"
+
 echo "== sampled smoke (well-formedness only — the recorded class)"
 SAMP_EP=$(completion "$TP_PORT" "$PROMPT" 8 0.8 | extract_text)
 SAMP_MONO=$(completion "$MONO_PORT" "$PROMPT" 8 0.8 | extract_text)
