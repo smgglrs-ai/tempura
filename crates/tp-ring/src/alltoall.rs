@@ -295,6 +295,11 @@ pub trait A2aWire {
     /// Drain one fully-arrived frame (in link order per peer, arbitrary
     /// order across peers).
     fn poll(&mut self) -> Result<Option<A2aMsg>, A2aError>;
+
+    /// Stall diagnostics: called from the NO-DROP spin loops with the
+    /// spin count; implementations dump their wire state every few
+    /// seconds when TEMPURA_A2A_DBG is set (the m=256 serving-hang hunt).
+    fn stall_hint(&mut self, _spins: u64) {}
     /// Not-yet-completed posts (for MAX_OUTSTANDING-style caps).
     fn outstanding(&self) -> usize;
     fn poll_completion(&mut self) -> Result<bool, A2aError>;
@@ -553,6 +558,7 @@ pub fn run_dispatch<'g>(
         }
         let _ = w.poll_completion()?;
         stalls += 1;
+        w.stall_hint(stalls);
         if stalls & 0xFFF == 0 {
             std::thread::yield_now();
         } else {
@@ -681,6 +687,7 @@ fn recv_from(
             None => {
                 let _ = w.poll_completion()?;
                 stalls += 1;
+                w.stall_hint(stalls);
                 if stalls & 0xFFF == 0 {
                     std::thread::yield_now();
                 } else {

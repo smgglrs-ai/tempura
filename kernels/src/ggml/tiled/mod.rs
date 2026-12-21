@@ -20,7 +20,6 @@ pub use driver::{
     TiledScalarGemmIq4xs,
 };
 pub use microtile::run_microtile_scalar_iq4xs;
-#[cfg(target_arch = "x86_64")]
 pub use microtile_avx2::tiled_avx2_supported;
 pub use tile::{
     NB_MAX, TILE_K, TILE_ROWS, TileAcc, TiledFormatSpec, TileSrc0, TileSrc1, IQ2_S_SPEC,

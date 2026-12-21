@@ -438,6 +438,45 @@ impl crate::alltoall::A2aWire for UvWire {
         self.a2a_post_reports().map_err(|e| A2aError(e.to_string()))?;
         Ok(self.a2a.as_mut().and_then(|s| s.ready.pop_front()))
     }
+
+    fn stall_hint(&mut self, _spins: u64) {
+        if std::env::var_os("TEMPURA_A2A_DBG").is_none() {
+            return;
+        }
+        thread_local! {
+            static N: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let n = N.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        // every ~2^24 spins (~a few seconds): the full wire state
+        if n & ((1 << 24) - 1) != 0 {
+            return;
+        }
+        let (nf, nr, cf, cr, rp, rs, out, rbs, rbp, rlp, rls, rdy, pend) = {
+            let Some(st) = self.a2a.as_ref() else { return };
+            (
+                st.next_seg_fwd,
+                st.next_seg_rev,
+                unsafe { std::ptr::read_volatile(&st.csm_fwd.v[0]) },
+                unsafe { std::ptr::read_volatile(&st.csm_rev.v[0]) },
+                st.recv_pred.consumed,
+                st.recv_succ.consumed,
+                self.outstanding,
+                st.rep_busy_sq.iter().filter(|b| **b).count(),
+                st.rep_busy_pq.iter().filter(|b| **b).count(),
+                st.rep_last_to_pred,
+                st.rep_last_to_succ,
+                st.ready.len(),
+                st.recv_pred.pending.is_some() as usize + st.recv_succ.pending.is_some() as usize,
+            )
+        };
+        eprintln!(
+            "STALL r{} in-post: next_seg fwd {nf} rev {nr} | peer csm fwd {cf} rev {cr} | consumed pred {rp} succ {rs} (mid-frame {pend}) | outstanding {out} | rep busy sq {rbs} pq {rbp} last pred {rlp} succ {rls} | ready {rdy}",
+            self.rank
+        );
+    }
     fn outstanding(&self) -> usize {
         self.outstanding
     }
@@ -1072,6 +1111,7 @@ impl UvWire {
             {
                 self.harvest()?;
                 self.a2a_post_reports()?;
+                crate::alltoall::A2aWire::stall_hint(self, 0);
                 std::hint::spin_loop();
             }
             let chunk: Vec<u8> = if k == 0 {
@@ -1166,7 +1206,18 @@ impl UvWire {
                 }
                 (pool.addr(), pool.lkey)
             };
-            let tag = ACK_TAG_BASE | ((kind as u64) << 6) | slot as u64;
+            // THE TAG NAMES THE POOL THE POST DRAWS FROM, not the report
+            // direction: on_ack_send_cqe clears rep_busy_sq for kind 1 and
+            // rep_busy_pq for kind 2 (k=1 sq-posted, k=2 pq-posted). The
+            // v1 code tagged by direction (1=to-pred, 2=to-succ): at
+            // world>2 the to-pred report posts via pq (marks rep_busy_pq)
+            // but its completion cleared rep_busy_sq — the pools
+            // cross-cleared each other and deadlocked the NO-DROP
+            // backpressure once one pool exhausted its slots (the
+            // composed-serving m=256 hang; TOK<=64 gates survived on the
+            // symmetric small-round report rates, N=2 single-link by
+            // accident — both directions post via sq there).
+            let tag = ACK_TAG_BASE | ((if via_pq { 2u64 } else { 1u64 }) << 6) | slot as u64;
             let local = pool_addr + (slot * 8) as u64;
             if via_pq {
                 self.pq.as_mut().unwrap().post_write(

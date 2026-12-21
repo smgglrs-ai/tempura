@@ -81,3 +81,8 @@ dst_index_in_bounds	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
 flat_index_decomposition_roundtrip	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
 par_run_pointer_offsets_in_bounds	kernels/src/ggml/mul_mat.rs	mul_mat_q,mul_mat_q_preq
 
+kani_expert_block_partition	crates/tp-ring/src/alltoall.rs	expert_block
+kani_own_roundtrip	crates/tp-ring/src/alltoall.rs	own
+kani_frame_roundtrip_bounded	crates/tp-ring/src/alltoall.rs	frame_bytes,frame_parse,frame_len
+kani_dispatch_targets_bounds_fixed	crates/tp-ring/src/alltoall.rs	dispatch_targets,expert_owner
+kani_arrival_classify	crates/tp-ring/src/alltoall.rs	classify_arrival

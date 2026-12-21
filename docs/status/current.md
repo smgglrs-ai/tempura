@@ -1,3 +1,120 @@
+**STATUS 2026-12-21 (ROUND 30 CLOSE-OUT, branch `r30close` off
+e80cbdb — THE TWO RECORDED FOLLOW-UPS CLOSED, PLUS TWO REAL
+FINDINGS AT THE MERGED TIP, both root-caused and fixed: the merged
+main did NOT COMPILE on aarch64 (the ggml-displace tiled IQ4_XS
+driver referenced its x86-only AVX2 arm unconditionally), and the
+UvWire a2a consumed-report pool-tag crossing DEADLOCKED composed
+serving at the m=256 prefill chunk. TP-SERVER-EQUIVALENCE PASS on
+aarch64; the composed five-arm gate + the NEW long-prompt arm PASS
+on the fabric; the composed-vs-mono serving TTFT/tok-s numbers
+landed — the composition buys MEMORY at world 3, not latency.)**
+
+- **(0) THE CONTEXT.** The fleet reboot killed the round-30 battery
+  re-run mid-flight; two items were recorded open at the merge: the
+  tp-server-equivalence arm on a GB10 (the only battery member that
+  never completed on aarch64) and the composed-serving TTFT/tok-s
+  measurement. Both are closed below. The pre-reboot interrupted
+  battery run (a772, Dec 11, log preserved in /tmp) had FAILED at the
+  concurrent arm; that failure did NOT reproduce at the tip.
+- **(1) FINDING ONE — MAIN DID NOT BUILD ON aarch64 (fixed,
+  bf9876c).** The ggml-displace IQ-tiled wave was developed on x86;
+  `kernels/src/ggml/tiled/driver.rs` called `run_avx2` (x86-gated)
+  from the un-gated match, and the driver's own tests referenced the
+  x86-only `tiled_avx2_supported` through a cfg-gated re-export —
+  every GB10 build of the merged tip died with E0425 (found on the
+  first cold build of the rebooted fleet). Fix: `tiled_avx2_supported`
+  is now defined off x86 (constant false), the `tiled/mod.rs`
+  re-export is unconditional, and `run_avx2` off x86 is a loud panic
+  stub (production never selects the arm: `tiled_arch_ok()` is false
+  off x86; the tests runtime-skip). x86 compile checked on fishtank;
+  the NEON tiled twin stays the ggml-displace open item.
+- **(2) FINDING TWO — THE a2a REPORT-POOL TAG CROSSING (fixed,
+  3d79f05). Composed serving hung forever on any prompt at/above the
+  prefill chunk (m=256; ~530-token prompts deadlocked all three
+  ranks in the NO-DROP backpressure spin; the five-arm gate's 6-token
+  prompt and the TOK<=64 ep_gate shapes never tripped it).** Root
+  cause, found via new TEMPURA_A2A_DBG stall dumps (82cc950, kept):
+  `a2a_post_reports` tagged the 8-B consumed-count reports by
+  DIRECTION (1=to-pred, 2=to-succ) but `on_ack_send_cqe` decodes by
+  POSTING QP (1→rep_busy_sq, 2→rep_busy_pq — the k=1-sq/k=2-pq
+  comment). At world>2 the to-pred report posts via pq (marks
+  rep_busy_pq) while its completion cleared rep_busy_sq: the two
+  pools CROSS-CLEARED each other and lived only while both report
+  kinds completed in lockstep. At the m=256 chunk the report rate
+  goes asymmetric, one pool exhausts its 16 slots, reports stop
+  forever, and every rank spins in-post (dump signature: rep busy pq
+  16, outstanding 0, consumed far ahead of last-reported). N=2
+  single-link was accidentally correct (both directions post via sq);
+  TOK<=64 gates survived on symmetric small-round rates — the
+  recorded lesson: a latent wire-protocol bug that gates dodge is NOT
+  covered by them. The tag now names the pool the post draws from.
+  Post-fix: tp-ring unit battery 18x ok / 0 fail on a772 across
+  default/nixl/uverbs/combined. KANI (diff-scoped same-file pull,
+  fishtank, ulimit-capped): 3/5 alltoall harnesses VERIFIED
+  (expert_block_partition, own_roundtrip, arrival_classify);
+  kani_frame_roundtrip_bounded + kani_dispatch_targets_bounds_fixed
+  FAIL AT THE TIP **AND IDENTICALLY AT origin/main e80cbdb** (the
+  baseline run under the same box conditions) — PRE-EXISTING at the
+  merged tip, NOT this round's regression (this branch touches
+  neither frame_bytes/frame_parse nor dispatch_targets; both harness
+  runs sat under a foreign dashi-kernels kani load at ~100% x N CPU,
+  so the 900s timeout class is the likely mechanism — either way
+  ROUTED to the tp-ring owner with the baseline evidence). Per the
+  harness-shard contract, alltoall.rs's five harnesses are now SEEDED
+  in scripts/kani_manifest.tsv (first touch of the file).
+- **(3) THE TP-SERVER-EQUIVALENCE ARM — PASS on aarch64 (a772,
+  X925-pinned, merged tip + the two fixes).** All arms green: greedy,
+  3-concurrent, streaming completions, chat, chat-stream, sampled
+  smoke — text-identical vs the monolithic server on
+  Qwen3-0.6B-Q8_0 over loopback NIXL/UCX. The pre-reboot run's
+  concurrent-arm failure did not reproduce (reboot turbulence class).
+- **(4) THE COMPOSED SERVING GATE — PASS ×2, + THE LONG-PROMPT
+  REGRESSION ARM.** The five-arm gate passed at the tip both before
+  and after the pool-tag fix (its prompt is below the shape that
+  trips). NEW ARM (6d8fa118): a ~530-token prompt (two full m=256
+  prefill chunks — the deadlock shape) compared composed-vs-mono,
+  greedy, text-identical — the regression pin for finding two. Gate
+  run on the fabric: EP-SERVER-EQUIVALENCE PASS, six arms + smoke.
+- **(5) THE MEASUREMENT (the missing leg of 2026-12-11c item 7).
+  Qwen4-35B-A3B UD-Q4_K_M, c=1 (TP v1 single-session-per-step),
+  X925-pinned taskset -c 5-9,15-19 on every rank, f32-KV both arms,
+  streaming /v1/chat/completions (enable_thinking:false — the
+  symmetric shape; mono /v1/completions IGNORES stream), TTFT = first
+  SSE content chunk, decode tok/s = (chunks-1)/(total-TTFT), medians
+  of 3 (scripts/tp-compose/r30-serving-measure.sh; raw logs
+  /tmp/opencode/r30-measure2.log on 9b99):**
+
+  | arm | short ~6-tok prompt | long ~407-tok prompt |
+  |-----|---------------------|---------------------|
+  | mono (9b99 alone) | TTFT 4.63 s; decode 4.62 tok/s | TTFT 65.84 s; decode 4.70 tok/s |
+  | composed (trio) | TTFT 5.65 s; decode 3.83 tok/s | TTFT 83.20 s; decode 4.41 tok/s |
+
+  **THE HONEST VERDICT: at world 3 on the serving shapes the
+  composition buys MEMORY (~10 GiB/rank vs ~33 GiB mono — 3.3x), NOT
+  latency: prefill 0.79x mono (83.2 vs 65.8 s TTFT at 407 tokens),
+  decode 0.93x mono long-shape / 0.83x short.** This does NOT
+  contradict the X925 pairs (world-2, TOK=16, ep_gate — those
+  measured the PINNING effect, and pinned composed prefill beats
+  pinned mono per-step only at tiny m where the collective volume is
+  small); at the m=256 chunks the wire cost scales with m (the m×h
+  chain frames) and the composed rank runs 3 pool threads vs mono's
+  10 on the same silicon. Attribution (top-line; the per-sublayer
+  breakdown stays open — the TP_RING_PROF machinery exists but was
+  not wired into the serving path this round): prefill = per-chunk
+  a2a dispatch+combine+gather volume; decode = per-step collectives
+  at m=1 + the rank0 control-plane ack + SSE tick. The recorded
+  levers if latency ever matters at world 3: world-2 shape (the X925
+  evidence says the small-m win exists there), batching across
+  sessions (kills the per-step collective floor), and the chain-frame
+  compression (the m×h frames dominate at large m).
+- **(6) SCOPE/HYGIENE.** This branch is scripts + tp-ring + docs
+  only: no DeepSeek anywhere, laptop edit-only (fishtank = x86
+  compile-check + Kani host), all GB10 kills were recorded-PID or
+  port-scoped pkill, no models in /tmp, servers drained on every
+  node at close. The battery-exempt proportionate gate per the
+  orchestrator: the tp-server arm itself + workspace compile + the
+  tp-ring batteries + the composed gate with its new arm.
+
 **STATUS 2026-12-11c (ROUND 30, PHASE 2 — COMPOSED SERVING, branch
 `tp-compose`: THE COMPOSED 35B SERVED ACROSS THE THREE GB10s
 TEXT-IDENTICAL vs THE MONOLITHIC SERVER — EP-SERVER-EQUIVALENCE PASS
