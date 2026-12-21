@@ -56,19 +56,17 @@ fn main() {
             let dev = std::env::args().nth(2).unwrap_or_else(|| "mlx5_0".into());
             let port: u16 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(TCP_PORT);
             let buf_mb: usize = std::env::args().nth(4).and_then(|s| s.parse().ok()).unwrap_or(BUF_MB);
-            let managed = std::env::args().any(|a| a == "--managed");
-            server(&dev, port, buf_mb, managed);
+            server(&dev, port, buf_mb, Alloc::from_args());
         }
         "run" => {
             let peer = std::env::args().nth(2).expect("peer ip");
             let port: u16 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(TCP_PORT);
             let msg: usize = std::env::args().nth(4).and_then(|s| s.parse().ok()).unwrap_or(MSG);
             let total_mb: u64 = std::env::args().nth(5).and_then(|s| s.parse().ok()).unwrap_or(TOTAL_MB);
-            let managed = std::env::args().any(|a| a == "--managed");
-            run(&peer, port, msg, total_mb, managed);
+            run(&peer, port, msg, total_mb, Alloc::from_args());
         }
         _ => {
-            eprintln!("usage: tp-uv-gpu server [dev] [port] [buf_mb] [--managed] | run <peer> [port] [msg] [total_mb] [--managed]");
+            eprintln!("usage: tp-uv-gpu server [dev] [port] [buf_mb] [--managed|--host|--host-registered] | run <peer> [port] [msg] [total_mb] [--managed|--host|--host-registered]");
             std::process::exit(2);
         }
     }
@@ -95,6 +93,37 @@ struct Cu {
         u64, u32, u32, u32, u32, u32, u32, u32, u64, *mut *mut u8, *mut *mut u8,
     ) -> i32,
     stream_sync: unsafe extern "C" fn(u64) -> i32,
+    host_register: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+    host_unregister: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
+    host_get_device_ptr: unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
+    pointer_get_attr: unsafe extern "C" fn(*mut u8, i32, u64) -> i32,
+}
+
+/// Allocation strategy for the probe buffer — the round-32 matrix axis.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Alloc {
+    /// cuMemAlloc — CUDA-managed device VA (needs nvidia-peermem for GUP).
+    Device,
+    /// cuMemAllocManaged — UVM-managed, CPU+GPU visible.
+    Managed,
+    /// plain host malloc — the GB10 HMM leg: SMs deref host pages directly.
+    Host,
+    /// host malloc + cuMemHostRegister — pinned, registered both ways.
+    HostRegistered,
+}
+
+impl Alloc {
+    fn from_args() -> Alloc {
+        for a in std::env::args().skip(1) {
+            match a.as_str() {
+                "--managed" => return Alloc::Managed,
+                "--host" => return Alloc::Host,
+                "--host-registered" => return Alloc::HostRegistered,
+                _ => {}
+            }
+        }
+        Alloc::Device
+    }
 }
 
 unsafe impl Send for Cu {}
@@ -183,6 +212,22 @@ fn cu_open() -> Cu {
                 ["cuLaunchKernel"]
             ),
             stream_sync: tfn!(unsafe extern "C" fn(u64) -> i32, ["cuStreamSynchronize"]),
+            host_register: tfn!(
+                unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> i32,
+                ["cuMemHostRegister", "cuMemHostRegister_v2"]
+            ),
+            host_unregister: tfn!(
+                unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
+                ["cuMemHostUnregister", "cuMemHostUnregister_v2"]
+            ),
+            host_get_device_ptr: tfn!(
+                unsafe extern "C" fn(*mut u64, *mut std::ffi::c_void, u32) -> i32,
+                ["cuMemHostGetDevicePointer", "cuMemHostGetDevicePointer_v2"]
+            ),
+            pointer_get_attr: tfn!(
+                unsafe extern "C" fn(*mut u8, i32, u64) -> i32,
+                ["cuPointerGetAttribute", "cuPointerGetAttribute_v2"]
+            ),
         };
         cu_check((cu.init)(0), "cuInit");
         cu
@@ -256,10 +301,11 @@ struct Gpu {
     out: u64,
     f_sum: u64,
     f_fill: u64,
+    _host: Option<Box<[u8]>>,
 }
 
 impl Gpu {
-    fn new(buf_len: usize, managed: bool) -> Gpu {
+    fn new(buf_len: usize, alloc: Alloc) -> Gpu {
         let cu = cu_open();
         let mut dev = 0i32;
         cu_check(unsafe { (cu.device_get)(&mut dev, 0) }, "cuDeviceGet");
@@ -282,12 +328,59 @@ impl Gpu {
         );
         let mut ctx = 0u64;
         cu_check(unsafe { (cu.ctx_create)(&mut ctx, 0, dev) }, "cuCtxCreate");
-        let mut buf = 0u64;
-        if managed {
-            cu_check(unsafe { (cu.mem_alloc_managed)(&mut buf, buf_len, 1) }, "cuMemAllocManaged");
+
+        let mut host_store: Option<Box<[u8]>> = None;
+        let buf: u64 = match alloc {
+            Alloc::Device => {
+                let mut b = 0u64;
+                cu_check(unsafe { (cu.mem_alloc)(&mut b, buf_len) }, "cuMemAlloc");
+                b
+            }
+            Alloc::Managed => {
+                let mut b = 0u64;
+                cu_check(unsafe { (cu.mem_alloc_managed)(&mut b, buf_len, 1) }, "cuMemAllocManaged");
+                b
+            }
+            Alloc::Host | Alloc::HostRegistered => {
+                // page-aligned host allocation (madvise hugepage-friendly)
+                let mut v = vec![0u8; buf_len + 4096].into_boxed_slice();
+                let base = v.as_ptr() as usize;
+                let aligned = (base + 4095) & !4095;
+                let p = aligned as *mut std::ffi::c_void;
+                if alloc == Alloc::HostRegistered {
+                    // flags: CU_MEMHOSTREGISTER_DEVICEMAP(0x2)|PORTABLE(0x1)? —
+                    // 0x2 alone suffices for GPU access.
+                    cu_check(unsafe { (cu.host_register)(p, buf_len, 0x2) }, "cuMemHostRegister");
+                }
+                let mut dp = 0u64;
+                if alloc == Alloc::HostRegistered {
+                    cu_check(unsafe { (cu.host_get_device_ptr)(&mut dp, p, 0) }, "cuMemHostGetDevicePointer");
+                }
+                // leak the box into our holder; kernel uses the VA directly
+                let ret = if alloc == Alloc::HostRegistered { dp } else { p as u64 };
+                host_store = Some(v);
+                ret
+            }
+        };
+        // CU_POINTER_ATTRIBUTE_MEMORY_TYPE: 1=host 2=device 3=managed
+        let mut mtype = 0i32;
+        let rc = unsafe { (cu.pointer_get_attr)(&mut mtype as *mut i32 as *mut u8, 0, buf) };
+        let mtype_str = if rc == 0 {
+            match mtype {
+                1 => "host".to_string(),
+                2 => "device".to_string(),
+                3 => "managed".to_string(),
+                _ => format!("unknown({mtype})"),
+            }
         } else {
-            cu_check(unsafe { (cu.mem_alloc)(&mut buf, buf_len) }, "cuMemAlloc");
-        }
+            format!("attr-rc={rc}")
+        };
+        println!(
+            "ALLOC {:?}: va={buf:#x} len={buf_len} cuda_memory_type={mtype_str}",
+            alloc
+        );
+        // trim the host_store header: keep the box whole (the buffer VA is
+        // inside it); nothing else to do.
         let mut out = 0u64;
         cu_check(unsafe { (cu.mem_alloc)(&mut out, 8) }, "cuMemAlloc(out)");
         let mut module = 0u64;
@@ -299,7 +392,7 @@ impl Gpu {
         let mut f_fill = 0u64;
         cu_check(unsafe { (cu.module_get_function)(&mut f_sum, module, b"sum64\0".as_ptr()) }, "GetFunction(sum64)");
         cu_check(unsafe { (cu.module_get_function)(&mut f_fill, module, b"fill64\0".as_ptr()) }, "GetFunction(fill64)");
-        Gpu { cu, buf, buf_len, out, f_sum, f_fill }
+        Gpu { cu, buf, buf_len, out, f_sum, f_fill, _host: host_store }
     }
 
     fn sum(&self) -> u64 {
@@ -453,15 +546,15 @@ fn ship_all(side: &mut Side, peer_va: u64, peer_rkey: u32, buf_len: usize) {
 
 // ---- server ---------------------------------------------------------------------
 
-fn server(dev: &str, tcp_port: u16, buf_mb: usize, managed: bool) {
+fn server(dev: &str, tcp_port: u16, buf_mb: usize, alloc: Alloc) {
     let buf_len = buf_mb * 1024 * 1024;
-    let gpu = Gpu::new(buf_len, managed);
+    let gpu = Gpu::new(buf_len, alloc);
     let mut side = setup_side(dev, gpu.buf, buf_len);
     let port = side.ctx.query_port(PORT_NUM).unwrap();
     let (_, gid) = side.ctx.pick_gid(PORT_NUM, port.gid_tbl_len).unwrap();
 
     let listener = TcpListener::bind(("0.0.0.0", tcp_port)).expect("bind");
-    eprintln!("gpurdma-server {dev}: listening on {tcp_port}, buf {buf_mb} MiB, managed={managed}");
+    eprintln!("gpurdma-server {dev}: listening on {tcp_port}, buf {buf_mb} MiB, alloc={alloc:?}");
     let (mut tcp, _a) = listener.accept().expect("accept");
     send_record(&mut tcp, side.qp.qpn, side.rkey, side.va, gid);
     let (peer_qpn, peer_rkey, peer_va, peer_gid) = recv_record(&mut tcp);
@@ -498,11 +591,11 @@ fn server(dev: &str, tcp_port: u16, buf_mb: usize, managed: bool) {
 
 // ---- client ---------------------------------------------------------------------
 
-fn run(peer: &str, tcp_port: u16, msg: usize, total_mb: u64, managed: bool) {
+fn run(peer: &str, tcp_port: u16, msg: usize, total_mb: u64, alloc: Alloc) {
     let ip: Ipv4Addr = peer.parse().expect("peer must be an IPv4 addr");
     let dev = route_dev(&ip);
     let buf_len = BUF_MB * 1024 * 1024;
-    let gpu = Gpu::new(buf_len, managed);
+    let gpu = Gpu::new(buf_len, alloc);
     let mut side = setup_side(&dev, gpu.buf, buf_len);
     let port = side.ctx.query_port(PORT_NUM).unwrap();
     let (_, gid) = side.ctx.pick_gid(PORT_NUM, port.gid_tbl_len).unwrap();
