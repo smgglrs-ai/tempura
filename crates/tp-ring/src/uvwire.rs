@@ -59,7 +59,7 @@
 //! as the NIXL wire (raw uverbs routes exactly by dgid + sgid_index; no UCX
 //! ep-resolution trust involved).
 
-use crate::alltoall::A2aError;
+use crate::alltoall::{A2aError, A2aWire};
 use crate::bootstrap::{self, RankEntry};
 use crate::driver::{MAX_OUTSTANDING, RingError, RingWire, SegmentDest};
 use crate::schedule::{max_seg_elems, predecessor, successor, RingConfig, Seg};
