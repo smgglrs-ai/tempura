@@ -114,6 +114,28 @@ landed — the composition buys MEMORY at world 3, not latency.)**
   node at close. The battery-exempt proportionate gate per the
   orchestrator: the tp-server arm itself + workspace compile + the
   tp-ring batteries + the composed gate with its new arm.
+- **(7) THE MERGE (2026-12-21, b63dbc8, --no-ff into main — main was
+  BROKEN ON aarch64 until this landed).** origin/main never moved
+  off e80cbdb through the whole cycle (no reconcile needed; no
+  duplicate aarch64 fix arrived from ggml-displace — the surgical
+  cfg fix here is the only one). Merge-side verification at the
+  synced tip: x86 fishtank workspace + server-nixl + tp-ring-uverbs
+  builds all RC=0; aarch64 GB10 (9b99, pinned nightly) workspace
+  build RC=0 (the point of the fix); tp-ring test battery on
+  aarch64 TEST_RC=0. Kani diff-scoped re-run: the verify-delta
+  tiled-driver bill 4/4 VERIFIED (same-file pull through the new
+  cfg-gated run_avx2; the x86-compiled code is byte-identical to
+  main) + the five seeded alltoall harnesses 3/5 VERIFIED
+  (expert_block_partition, own_roundtrip, arrival_classify);
+  frame_roundtrip_bounded + dispatch_targets_bounds_fixed reproduce
+  the TIMEOUT class (rc=124 at the 1500s cap, co-resident foreign
+  dashi-kernels kani load) IDENTICALLY to the branch's runs and the
+  proven e80cbdb baseline — pre-existing, stands ROUTED to the
+  tp-ring owner. NOTE for future kani rounds: `cargo kani -p tp-ring`
+  needs `--features nixl,uverbs` (the lib demands nixl, the tp-uv
+  bin demands uverbs) and NIXL_PREFIX/LD_LIBRARY_PATH exported on
+  fishtank — featureless invocations die as cargo target errors,
+  not kani failures.
 
 **STATUS 2026-12-11c (ROUND 30, PHASE 2 — COMPOSED SERVING, branch
 `tp-compose`: THE COMPOSED 35B SERVED ACROSS THE THREE GB10s
