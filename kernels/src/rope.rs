@@ -776,20 +776,62 @@ impl RoPE for CpuRoPEUnified {
         };
 
         if let Some(ref cache) = self.precomputed {
+            // Per-token cos/sin rows: the table's strided rows for
+            // in-bounds positions, computed on the fly past the table.
+            let mut cos_row: Vec<f32> = Vec::new();
+            let mut sin_row: Vec<f32> = Vec::new();
             for s in 0..seq_len {
                 let pos = positions[s] as usize;
-                debug_assert!(
-                    pos < cache.max_positions,
-                    "RoPE position {} exceeds cache size {}",
-                    pos,
-                    cache.max_positions
-                );
+                // Positions can legitimately REACH max_positions at the
+                // context boundary (a max_seq_len-token prompt decodes
+                // its second step at pos == max_seq_len; found by the
+                // R2 tg128 leg on the 8B serving path, 2026-12-21 --
+                // previously a PANIC here, release builds skip the
+                // debug_assert). The table has no slot there: compute
+                // the token on the fly, the SAME op sequence as
+                // RopeCache::new's row -- bit-exact with the table
+                // class (pinned by test).
+                let (cos_vals, sin_vals): (&[f32], &[f32]) = if pos < cache.max_positions {
+                    let base = pos * cache.half_dim;
+                    (
+                        &cache.cos[base..base + cache.half_dim],
+                        &cache.sin[base..base + cache.half_dim],
+                    )
+                } else {
+                    cos_row.resize(cache.half_dim, 0.0);
+                    sin_row.resize(cache.half_dim, 0.0);
+                    let mut theta = pos as f32;
+                    for i in 0..cache.half_dim {
+                        let ff = self.freq_factors.as_ref().map_or(1.0, |ff| ff[i]);
+                        let theta_extrap = theta / ff;
+                        let (cv, sv) = if self.ext_factor != 0.0 {
+                            rope_yarn(
+                                theta_extrap,
+                                self.freq_scale,
+                                &corr_dims,
+                                i * 2,
+                                self.ext_factor,
+                                self.attn_factor,
+                            )
+                        } else if self.freq_scale != 1.0 {
+                            let scaled = self.freq_scale * theta_extrap;
+                            (scaled.cos(), scaled.sin())
+                        } else {
+                            (theta_extrap.cos(), theta_extrap.sin())
+                        };
+                        cos_row[i] = cv;
+                        sin_row[i] = sv;
+                        theta *= theta_scale;
+                    }
+                    (&cos_row, &sin_row)
+                };
                 for h in 0..num_heads {
                     let offset = (s * num_heads + h) * head_dim;
                     match self.mode {
                         RoPEMode::Normal => {
                             for i in 0..half_n {
-                                let (cos_val, sin_val) = cache.get(pos, i);
+                                let cos_val = cos_vals[i];
+                                let sin_val = sin_vals[i];
                                 let i0 = i * 2;
                                 let x0 = x[offset + i0];
                                 let x1 = x[offset + i0 + 1];
@@ -799,7 +841,8 @@ impl RoPE for CpuRoPEUnified {
                         }
                         RoPEMode::NeoX => {
                             for i in 0..half_n {
-                                let (cos_val, sin_val) = cache.get(pos, i);
+                                let cos_val = cos_vals[i];
+                                let sin_val = sin_vals[i];
                                 let x0 = x[offset + i];
                                 let x1 = x[offset + i + half_n];
                                 x[offset + i] = x0 * cos_val - x1 * sin_val;
@@ -2525,6 +2568,45 @@ mod tests {
             fps[0], fps[1],
             "armed and bisected fingerprints must differ (the value class is real)"
         );
+    }
+
+    #[test]
+    fn unified_precomputed_boundary_row_matches_larger_table_bitexact() {
+        // THE BOUNDARY FIX'S CLASS PIN (R2, found by the tg128 leg on
+        // the 8B serving path): a position AT/BEYOND max_positions
+        // serves the on-the-fly theta progression, and it must equal --
+        // bit-exactly -- what a bigger table would have served (same op
+        // sequence as RopeCache::new's row).
+        let head_dim = 64usize;
+        let positions = [8u32]; // == max_positions of the small cache
+        let make = |max_pos: usize| {
+            let cache = RopeCache::new(32, max_pos, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0, 4096, None);
+            let mut rope = CpuRoPEUnified::new(RoPEMode::NeoX, head_dim);
+            rope.precomputed = Some(std::sync::Arc::new(cache));
+            let mut x: Vec<f32> = (0..head_dim)
+                .map(|i| ((i as u32).wrapping_mul(2654435761) % 1000) as f32 / 1000.0 - 0.5)
+                .collect();
+            rope.forward(&mut x, 1, 1, 1, head_dim, &positions, 10000.0, 1.0)
+                .unwrap();
+            x
+        };
+        let small = make(8); // pos 8 >= max_positions 8 -> the fallback
+        let large = make(9); // pos 8 < 9 -> the table row
+        assert_eq!(small, large, "boundary fallback diverged from the table class");
+        // Two past the boundary as well (the fallback generalizes).
+        let positions = [9u32];
+        let make2 = |max_pos: usize| {
+            let cache = RopeCache::new(32, max_pos, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0, 4096, None);
+            let mut rope = CpuRoPEUnified::new(RoPEMode::NeoX, head_dim);
+            rope.precomputed = Some(std::sync::Arc::new(cache));
+            let mut x: Vec<f32> = (0..head_dim)
+                .map(|i| ((i as u32).wrapping_mul(2654435761) % 1000) as f32 / 1000.0 - 0.5)
+                .collect();
+            rope.forward(&mut x, 1, 1, 1, head_dim, &positions, 10000.0, 1.0)
+                .unwrap();
+            x
+        };
+        assert_eq!(make2(8), make2(10), "fallback at pos 9 diverged from the table class");
     }
 
     mod prop_tests {
