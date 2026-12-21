@@ -652,6 +652,12 @@ fn server(dev: &str, tcp_port: u16, buf_mb: usize, alloc: Alloc) {
         .expect("RTR");
     side.qp.to_rts(&mut side.ctx).expect("RTS");
     eprintln!("server: RTR/RTS done");
+    if alloc == Alloc::Host {
+        match gpu.host_register_late() {
+            Ok(_) => println!("COMPOSITE(server): cuMemHostRegister on RDMA-registered memory OK"),
+            Err(rc) => println!("COMPOSITE(server): cuMemHostRegister FAILED rc={rc}"),
+        }
+    }
 
     loop {
         let line = tcp_recv_line(&mut tcp);
