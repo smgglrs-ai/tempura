@@ -7,6 +7,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <immintrin.h>
 
 // ggml graph-compute API (the IQ-0 C-tiled-output probe drives a REAL
 // mul_mat through the CPU backend so the tiled path and the stock
@@ -14,7 +15,6 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
-
 
 // Direct function declarations from ggml-quants.h
 void quantize_row_q8_0_ref(const float *x, void *y, int64_t k);
@@ -88,6 +88,12 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float *s, size_t bs, const void *vx, size_t
 // produce values (without it they silently return 0 — found 2026-12-09).
 void ggml_cpu_init(void);
 
+// ggml's own f32 dot (ggml-cpu/vec.cpp:11 at the pin): the ARCH arm of
+// the SCAFFOLD SIMD R1-2 f32dot dump pair -- the SIMD fold the pinned
+// build compiled (the generic #else branch has NO exported symbol, so
+// the generator replicates it inline; see the f32dot section in main).
+void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
+
 // ggml's own vec_dot kernels (the SCALAR generic forms, from
 // ggml-cpu/quants.c -- the numerics oracle for the Rust translation).
 // Strides are unused by the generic kernels at nrc==1; pass block sizes.
@@ -120,6 +126,36 @@ static void gen_activations(float *buf, int n, int seed) {
         float phase = (float)(i + seed) * 0.1f;
         buf[i] = sinf(phase) * 0.5f + 0.1f;
     }
+}
+
+// The pin's AVX-512 ggml_vec_dot_f32 arm, transcribed verbatim from
+// ggml/src/ggml-cpu/vec.cpp (the x86 GGML_SIMD #else branch) with
+// simd-mappings.h's GGML_F32x16 macros expanded: GGML_F32_STEP 64,
+// GGML_F32_EPR 16, GGML_F32_ARR 4; GGML_F32x16_FMA(a,b,c) =
+// _mm512_fmadd_ps(b,c,a); GGML_F32x16_REDUCE = the offset-halving fold
+// (x[0]+=x[2], x[1]+=x[3], x[0]+=x[1]) + _mm512_reduce_add_ps(x[0]);
+// leftovers accumulate into the f32 sumf exactly as the GGML_SIMD arm
+// does. Call ONLY behind __builtin_cpu_supports("avx512f").
+__attribute__((target("avx512f")))
+static float f32_dot_avx512_transcription(int n, const float * x, const float * y) {
+    const int np = (n & ~(64 - 1));
+    __m512 sum[4] = { _mm512_setzero_ps(), _mm512_setzero_ps(),
+                      _mm512_setzero_ps(), _mm512_setzero_ps() };
+    for (int i = 0; i < np; i += 64) {
+        for (int j = 0; j < 4; j++) {
+            __m512 ax = _mm512_loadu_ps(x + i + j*16);
+            __m512 ay = _mm512_loadu_ps(y + i + j*16);
+            sum[j] = _mm512_fmadd_ps(ax, ay, sum[j]);
+        }
+    }
+    sum[0] = _mm512_add_ps(sum[0], sum[2]);
+    sum[1] = _mm512_add_ps(sum[1], sum[3]);
+    sum[0] = _mm512_add_ps(sum[0], sum[1]);
+    float sumf = _mm512_reduce_add_ps(sum[0]);
+    for (int i = np; i < n; ++i) {
+        sumf += x[i]*y[i];
+    }
+    return sumf;
 }
 
 // The tiled-probe graph: mul_mat(f32[m,k] x IQ4_XS[n,k]) through the CPU
@@ -1095,6 +1131,66 @@ int main() {
         free(dst);
         free(wdq);
         printf("  IQ4_XS tiled-output probe written (weights/activations/dequant + dst ON/OFF pair)\n");
+    }
+
+    // -- F32 dot (SCAFFOLD SIMD R1-2: the oracle gap the design doc names) --
+    // No f32-dot C-vector existed; the prefill-attention dot swap needs a
+    // generic-vs-arch dump pair for ggml_vec_dot_f32 at the pin. UPSTREAM
+    // EXPORTS NO _generic SYMBOL for the f32 dot (unlike the quant
+    // kernels): the generic scalar form is the #else branch of
+    // ggml-cpu/vec.cpp:11 (accumulates into ggml_float = DOUBLE,
+    // vec.cpp:127-133 at the pin) -- replicated verbatim below; the ARCH
+    // arm is the pinned build's compiled ggml_vec_dot_f32 (the SIMD fold
+    // the host build selected -- this GGML_NATIVE build picks the
+    // AVX2+FMA 4x8-unroll fold of simd-mappings.h:608-640 on AVX2 hosts).
+    // x/y ride one 1024-f32 buffer each (gen_activations determinism);
+    // the k-ladder probes PREFIXES: 1 (scalar tail only), 100 (np=96 +
+    // 4-element tail), 128 (head_dim class), 256 (block class), 1024
+    // (STEP-multiple full buffer).
+    {
+        const int N_MAX = 1024;
+        const int KS[] = {1, 100, 128, 256, 1024};
+        const int NKS = (int)(sizeof(KS) / sizeof(KS[0]));
+        static float x[1024], y[1024];
+        gen_activations(x, N_MAX, 4242);
+        gen_activations(y, N_MAX, 9797);
+        write_file("f32dot_x.bin", x, sizeof(x));
+        write_file("f32dot_y.bin", y, sizeof(y));
+
+        float generic_out[5], arch_out[5];
+        for (int i = 0; i < NKS; i++) {
+            const int k = KS[i];
+            // generic: upstream vec.cpp #else branch, verbatim (DOUBLE
+            // accumulation of the f32 products, cast once at the end)
+            double sumf = 0.0;
+            for (int j = 0; j < k; j++) {
+                sumf += (double)(x[j] * y[j]);
+            }
+            generic_out[i] = (float)sumf;
+            // arch: the pinned build's own compiled kernel
+            ggml_vec_dot_f32(k, &arch_out[i], sizeof(float), x, 0, y, 0, 1);
+            printf("  f32dot k=%d generic=%.9g arch=%.9g\n", k, generic_out[i], arch_out[i]);
+        }
+        write_file("f32dot_ggml_generic.bin", generic_out, sizeof(generic_out));
+        write_file("f32dot_ggml_arch.bin", arch_out, sizeof(arch_out));
+        printf("  F32 dot generic-vs-arch pair written (x/y + %d k-ladder results)\n", NKS);
+
+        // SCAFFOLD SIMD R1-② (2026-12-21c): the AVX-512 arm of the SAME
+        // pair -- the pin's GGML_F32x16 arm transcribed verbatim
+        // (f32_dot_avx512_transcription above), dumped ONLY on hosts with
+        // avx512f (the laptop is AVX2-only; fishtank is Zen 5). The Rust
+        // x16 translation is pinned BIT-EXACT against this file wherever
+        // both the host and the vector exist.
+        if (__builtin_cpu_supports("avx512f")) {
+            float avx512_out[5];
+            for (int i = 0; i < NKS; i++) {
+                avx512_out[i] = f32_dot_avx512_transcription(KS[i], x, y);
+                printf("  f32dot k=%d avx512=%.9g\n", KS[i], avx512_out[i]);
+            }
+            write_file("f32dot_ggml_avx512.bin", avx512_out, sizeof(avx512_out));
+        } else {
+            printf("  f32dot avx512 arm SKIPPED (host lacks avx512f)\n");
+        }
     }
 
     printf("Done.\n");
