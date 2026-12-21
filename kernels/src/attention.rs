@@ -1,5 +1,7 @@
 pub use crate::Attention;
 use crate::Result;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
 use cuda_core::DeviceBuffer;
@@ -918,6 +920,39 @@ unsafe fn axpy_avx2(out: &mut [f32], src: &[f32], scale: f32) {
     }
 }
 
+/// AVX-512 AXPY (SCAFFOLD SIMD R1-③): out[d] += scale * src[d], the
+/// faithful translation of ggml_vec_mad_f32's GGML_F32x16 arm (vec.h:319
+/// at the pin; STEP 64, ARR 4, fmadd, plain mul+add leftovers). Call ONLY
+/// behind a verified `is_x86_feature_detected!("avx512f")` probe.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_avx512(out: &mut [f32], src: &[f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    debug_assert_eq!(n, src.len());
+    let sv = _mm512_set1_ps(scale);
+    let mut i = 0;
+    while i + 64 <= n {
+        let o0 = _mm512_loadu_ps(out.as_ptr().add(i));
+        let o1 = _mm512_loadu_ps(out.as_ptr().add(i + 16));
+        let o2 = _mm512_loadu_ps(out.as_ptr().add(i + 32));
+        let o3 = _mm512_loadu_ps(out.as_ptr().add(i + 48));
+        let r0 = _mm512_fmadd_ps(sv, _mm512_loadu_ps(src.as_ptr().add(i)), o0);
+        let r1 = _mm512_fmadd_ps(sv, _mm512_loadu_ps(src.as_ptr().add(i + 16)), o1);
+        let r2 = _mm512_fmadd_ps(sv, _mm512_loadu_ps(src.as_ptr().add(i + 32)), o2);
+        let r3 = _mm512_fmadd_ps(sv, _mm512_loadu_ps(src.as_ptr().add(i + 48)), o3);
+        _mm512_storeu_ps(out.as_mut_ptr().add(i), r0);
+        _mm512_storeu_ps(out.as_mut_ptr().add(i + 16), r1);
+        _mm512_storeu_ps(out.as_mut_ptr().add(i + 32), r2);
+        _mm512_storeu_ps(out.as_mut_ptr().add(i + 48), r3);
+        i += 64;
+    }
+    while i < n {
+        out[i] += scale * src[i];
+        i += 1;
+    }
+}
+
 /// SIMD f16->f32 dot product: q[f32] * k[f16], head_dim elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,f16c,fma")]
@@ -1175,12 +1210,6 @@ fn decode_one_head(
     }
 }
 
-/// Parallel decode attention: dispatches `num_heads` heads across the staticpar pool.
-///
-/// Each head gets its own scores scratch region; output regions are non-overlapping.
-/// kv_start: first KV step to attend to (0 = full cache, kv_len-w = sliding window of size w).
-#[cfg(feature = "cpu")]
-#[allow(clippy::too_many_arguments)]
 /// Bit-identical PARALLEL twin of `naive_attention` (TP round 26): the
 /// (batch, head, seq) items are fully independent, so the inference
 /// pool partitions them; each item computes EXACTLY the naive body —
@@ -1191,6 +1220,21 @@ fn decode_one_head(
 /// prefill shapes and a 512-token chunk took ~9s (the dominant serving
 /// wall; found in round 26's measurement — decode was already parallel
 /// via `par_attention_decode`).
+///
+/// SCAFFOLD SIMD R1-②③ (2026-12-21c): the per-item work carries the two
+/// SIMD levers behind their own bisect arms. The BISECTED configuration
+/// (both levers off, or a host without the probed SIMD class) remains
+/// bit-identical to `naive_attention` by construction: ②'s scalar arm is
+/// the same strict `dot_f32`, and ③'s kv-major scalar accumulation is
+/// the loop-interchange of the original d-major form — per element d the
+/// additions happen in the same ascending-kv order with the same
+/// products, so the bits are identical (pinned by test). The ARMED
+/// configuration is a REASSOCIATION class change (lane-accumulated FMA
+/// folds): banded against the scalar reference, never bit-exact, and
+/// every downstream fingerprint computed through the armed path shifts
+/// class — the TP re-baselining discipline covers this.
+#[cfg(feature = "cpu")]
+#[allow(clippy::too_many_arguments)]
 pub fn par_attention_prefill(
     q: &[f32],
     k: &[f32],
@@ -1205,7 +1249,6 @@ pub fn par_attention_prefill(
     scale: f32,
     window: Option<usize>,
 ) {
-    let heads_per_group = num_heads / num_kv_heads;
     let items = batch * num_heads * seq_len;
     if items <= 1 || kv_len < 64 {
         // Not worth the pool round-trip; run the original single-threaded
@@ -1228,6 +1271,161 @@ pub fn par_attention_prefill(
         .ok();
         return;
     }
+    // Resolve the ②③ arms ONCE per call (the OnceLock bisects cache the
+    // env; the CPU probes are host classes), count the arm that serves,
+    // then run the forced body. The counters bump once per attention
+    // call — never per item (millions of items per forward would put
+    // atomics in the hot loop).
+    let simd_class = prefill_simd_class();
+    let dot_arm = if attn_dot_simd_enabled() && simd_class.is_some() {
+        PrefillDotArm::Simd
+    } else {
+        PrefillDotArm::ScalarSeq
+    };
+    let v_arm = if attn_v_axpy_enabled() && simd_class.is_some() {
+        PrefillVArm::KvMajorSimd
+    } else {
+        PrefillVArm::KvMajorScalar
+    };
+    match dot_arm {
+        PrefillDotArm::Simd => PAR_PREFILL_DOT_SIMD_CALLS.fetch_add(1, Ordering::Relaxed),
+        PrefillDotArm::ScalarSeq => PAR_PREFILL_DOT_SCALAR_CALLS.fetch_add(1, Ordering::Relaxed),
+    };
+    match v_arm {
+        PrefillVArm::KvMajorSimd => PAR_PREFILL_V_SIMD_CALLS.fetch_add(1, Ordering::Relaxed),
+        PrefillVArm::KvMajorScalar => PAR_PREFILL_V_SCALAR_CALLS.fetch_add(1, Ordering::Relaxed),
+    };
+    par_attention_prefill_forced(
+        dot_arm,
+        v_arm,
+        simd_class,
+        q,
+        k,
+        v,
+        output,
+        batch,
+        seq_len,
+        kv_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        scale,
+        window,
+    );
+}
+
+/// The ② lever: the per-item QK dot.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PrefillDotArm {
+    /// The strict f32-sequential reference (`dot_f32`) — the arm every
+    /// standing prefill fingerprint was computed with.
+    ScalarSeq,
+    /// `vec_llama`'s SIMD dispatch: the AVX2 4x8-unroll arm, or the
+    /// AVX-512 x16 arm on 512-capable hosts. REASSOCIATION class (same
+    /// products, lane-accumulated fold; the C-vector oracle measures the
+    /// AVX2 arm at <= 1 ulp vs ggml's own compiled fold).
+    Simd,
+}
+
+/// The ③ lever: the V accumulation.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PrefillVArm {
+    /// kv-major contiguous scalar — the loop-interchange of the original
+    /// d-major strided form; bit-identical per element (pinned by test),
+    /// 45x the memory locality of the d-major walk.
+    KvMajorScalar,
+    /// kv-major contiguous axpy through the FMA arms (axpy_avx2 /
+    /// axpy_avx512, the ggml_vec_mad_f32 translations) — REASSOCIATION
+    /// class (fused single-rounding per element vs mul+add).
+    KvMajorSimd,
+}
+
+/// The host's widest admitted SIMD class for the ②③ levers. `None` keeps
+/// the scalar reference arms (non-x86 hosts, or every SIMD probe fails).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PrefillSimdClass {
+    /// AVX-512 x16 arms (fishtank's Zen 5). Opt-out:
+    /// TEMPURA_NO_ATTN_AVX512=1 (isolates the 512-vs-256 sub-class).
+    Avx512,
+    /// AVX2 4x8 arms (the laptop class).
+    Avx2,
+}
+
+static ATTN_DOT_SIMD_ENABLED: OnceLock<bool> = OnceLock::new();
+static ATTN_V_AXPY_ENABLED: OnceLock<bool> = OnceLock::new();
+static ATTN_AVX512_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn attn_env_flag(name: &str) -> bool {
+    std::env::var(name).map(|v| v != "0").unwrap_or(false)
+}
+
+/// TEMPURA_NO_ATTN_DOT_SIMD=1: ② off — the scalar reference dot serves.
+fn attn_dot_simd_enabled() -> bool {
+    *ATTN_DOT_SIMD_ENABLED.get_or_init(|| !attn_env_flag("TEMPURA_NO_ATTN_DOT_SIMD"))
+}
+
+/// TEMPURA_NO_ATTN_V_AXPY=1: ③ off — the kv-major SCALAR accumulation
+/// serves (bit-identical to the original d-major form).
+fn attn_v_axpy_enabled() -> bool {
+    *ATTN_V_AXPY_ENABLED.get_or_init(|| !attn_env_flag("TEMPURA_NO_ATTN_V_AXPY"))
+}
+
+fn attn_avx512_enabled() -> bool {
+    *ATTN_AVX512_ENABLED.get_or_init(|| !attn_env_flag("TEMPURA_NO_ATTN_AVX512"))
+}
+
+/// Runtime-probed SIMD class for the ②③ lever arms (fma IS in the AVX2
+/// enable set — both SIMD arms are FMA folds). SIGILL discipline: the
+/// 512-bit fns only ever execute behind this probe.
+pub fn prefill_simd_class() -> Option<PrefillSimdClass> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if attn_avx512_enabled() && is_x86_feature_detected!("avx512f") {
+            return Some(PrefillSimdClass::Avx512);
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return Some(PrefillSimdClass::Avx2);
+        }
+        None
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        None
+    }
+}
+
+/// Reachability counters (the R1-① pattern), one bump per attention call
+/// past the pool gate. The bisect children assert exact deltas in
+/// isolation (--exact --test-threads=1).
+pub static PAR_PREFILL_DOT_SIMD_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static PAR_PREFILL_DOT_SCALAR_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static PAR_PREFILL_V_SIMD_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static PAR_PREFILL_V_SCALAR_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The forced-arm twin body: the SAME per-item work `par_attention_prefill`
+/// runs, with the ②③ arms pinned by parameter (in-process numerics proofs;
+/// the env wiring proofs live in the child-process tests).
+#[cfg(feature = "cpu")]
+#[allow(clippy::too_many_arguments)]
+pub fn par_attention_prefill_forced(
+    dot_arm: PrefillDotArm,
+    v_arm: PrefillVArm,
+    simd_class: Option<PrefillSimdClass>,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    output: &mut [f32],
+    batch: usize,
+    seq_len: usize,
+    kv_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    window: Option<usize>,
+) {
+    let heads_per_group = num_heads / num_kv_heads;
+    let items = batch * num_heads * seq_len;
     let q_ptr = q.as_ptr();
     let k_ptr = k.as_ptr();
     let v_ptr = v.as_ptr();
@@ -1257,7 +1455,15 @@ pub fn par_attention_prefill(
                 }
                 let k_offset = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim;
                 let k_vec = unsafe { std::slice::from_raw_parts(k_ptr.add(k_offset), head_dim) };
-                *score = dot_f32(q_vec, k_vec) * scale;
+                *score = match dot_arm {
+                    PrefillDotArm::ScalarSeq => dot_f32(q_vec, k_vec),
+                    PrefillDotArm::Simd => match simd_class {
+                        Some(PrefillSimdClass::Avx512) => unsafe {
+                            crate::ggml::vec_llama::vec_dot_f32_avx512_raw(q_vec, k_vec)
+                        },
+                        _ => crate::ggml::vec_llama::vec_dot_f32(q_vec, k_vec),
+                    },
+                } * scale;
             }
             softmax_in.copy_from_slice(&scores);
             crate::ggml::ops_llama::soft_max_rows_f32(
@@ -1270,18 +1476,47 @@ pub fn par_attention_prefill(
             let o_offset = ((b * seq_len + s) * num_heads + h) * head_dim;
             let out_row =
                 unsafe { std::slice::from_raw_parts_mut(out_ptr.add(o_offset), head_dim) };
-            for d in 0..head_dim {
-                let mut val = 0.0f32;
-                for (kv_s, &score) in scores.iter().enumerate() {
-                    let v_offset = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim + d;
-                    val += score * unsafe { *v_ptr.add(v_offset) };
+            // ③: kv-major contiguous — out_row zeroed once, then one
+            // contiguous V row fused in per kv step (the probe-H2 form,
+            // the upstream KQV reduction order).
+            for d in out_row.iter_mut() {
+                *d = 0.0;
+            }
+            for (kv_s, &score) in scores.iter().enumerate() {
+                let v_offset = ((b * kv_len + kv_s) * num_kv_heads + kv_h) * head_dim;
+                let v_row =
+                    unsafe { std::slice::from_raw_parts(v_ptr.add(v_offset), head_dim) };
+                match v_arm {
+                    PrefillVArm::KvMajorScalar => {
+                        for d in 0..head_dim {
+                            out_row[d] += score * v_row[d];
+                        }
+                    }
+                    PrefillVArm::KvMajorSimd => match simd_class {
+                        #[cfg(target_arch = "x86_64")]
+                        Some(PrefillSimdClass::Avx512) => unsafe {
+                            axpy_avx512(out_row, v_row, score)
+                        },
+                        #[cfg(target_arch = "x86_64")]
+                        Some(PrefillSimdClass::Avx2) => unsafe {
+                            axpy_avx2(out_row, v_row, score)
+                        },
+                        _ => {
+                            for d in 0..head_dim {
+                                out_row[d] += score * v_row[d];
+                            }
+                        }
+                    },
                 }
-                out_row[d] = val;
             }
         }
     });
 }
 
+/// Parallel decode attention: dispatches `num_heads` heads across the staticpar pool.
+///
+/// Each head gets its own scores scratch region; output regions are non-overlapping.
+/// kv_start: first KV step to attend to (0 = full cache, kv_len-w = sliding window of size w).
 pub fn par_attention_decode(
     q: &[f32],
     k: &[f32],
@@ -3012,6 +3247,16 @@ mod tests {
         // the tiny-test engine class, and the windowed variant the TP
         // side routes. kv_len >= 64 in every arm so the twin's internal
         // naive fallback never engages (non-vacuous comparison).
+        //
+        // SCAFFOLD SIMD R1-②③: the SCALAR lever arms are forced here
+        // (both levers bisected) — the bit-identity pin for the reference
+        // class, including ③'s kv-major-scalar loop-interchange vs the
+        // original d-major body inside `naive_attention`. The ARMED
+        // (SIMD) arms are a reassociation class: banded in
+        // `test_par_attention_prefill_levers_banded_vs_scalar` below, and
+        // the ENV wiring is proven by the child pair
+        // `par_prefill_lever_bisect_*` (the OnceLock caches the env, so
+        // cross-arm proof needs a second process).
         let shapes: &[(usize, usize, usize, usize, usize, Option<usize>)] = &[
             (32, 8, 128, 512, 256, None),
             (32, 8, 128, 130, 0, None),
@@ -3037,7 +3282,10 @@ mod tests {
             )
             .ok();
             let mut par_out = vec![0.0f32; seq * nh * hd];
-            par_attention_prefill(
+            par_attention_prefill_forced(
+                PrefillDotArm::ScalarSeq,
+                PrefillVArm::KvMajorScalar,
+                None,
                 &q, &k, &v, &mut par_out, 1, seq, kv_len, nh, nkv, hd, scale, window,
             );
             for (i, (a, b)) in par_out.iter().zip(&ref_out).enumerate() {
@@ -3047,6 +3295,257 @@ mod tests {
                     "nh={nh} nkv={nkv} hd={hd} seq={seq} carry={carry} win={window:?} elem {i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_par_attention_prefill_levers_banded_vs_scalar() {
+        // The ②③ SIMD arms are a REASSOCIATION class change vs the scalar
+        // reference: banded, never bit-exact. Per-lever attribution (dot
+        // alone, V alone, composed) against the all-scalar arm, plus the
+        // value discriminator (each lever must differ SOMEWHERE on a SIMD
+        // host — near-cancelling folds round identically on many
+        // elements, so the whole-tensor signature is the honest
+        // non-vacuity proof). On hosts without the probed SIMD class the
+        // armed arms collapse to scalar and the band asserts degrade to
+        // bit-exact (still a live test of the fallback wiring).
+        let simd_class = prefill_simd_class();
+        eprintln!("prefill lever test on simd_class={simd_class:?}");
+        let shapes: &[(usize, usize, usize, usize, usize, Option<usize>)] = &[
+            (32, 8, 128, 130, 0, None),
+            (32, 8, 128, 512, 256, Some(128)),
+        ];
+        for &(nh, nkv, hd, seq, carry, window) in shapes {
+            let kv_len = seq + carry;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut s = 0x5EED_0001u32;
+            let mut nxt = || {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 8) & 0xFFFF) as f32 / 65535.0 - 0.5
+            };
+            let q: Vec<f32> = (0..seq * nh * hd).map(|_| nxt()).collect();
+            let k: Vec<f32> = (0..kv_len * nkv * hd).map(|_| nxt()).collect();
+            let v: Vec<f32> = (0..kv_len * nkv * hd).map(|_| nxt()).collect();
+
+            let mut scalar_out = vec![0.0f32; seq * nh * hd];
+            par_attention_prefill_forced(
+                PrefillDotArm::ScalarSeq,
+                PrefillVArm::KvMajorScalar,
+                None,
+                &q, &k, &v, &mut scalar_out, 1, seq, kv_len, nh, nkv, hd, scale, window,
+            );
+
+            let mut max_ref = 0.0f32;
+            for &x in &scalar_out {
+                max_ref = max_ref.max(x.abs());
+            }
+
+            let arms = [
+                ("dot-only", PrefillDotArm::Simd, PrefillVArm::KvMajorScalar),
+                ("v-only", PrefillDotArm::ScalarSeq, PrefillVArm::KvMajorSimd),
+                ("composed", PrefillDotArm::Simd, PrefillVArm::KvMajorSimd),
+            ];
+            let mut any_diff = vec![false; arms.len()];
+            for (ai, (tag, dot_arm, v_arm)) in arms.iter().enumerate() {
+                let mut out = vec![0.0f32; seq * nh * hd];
+                par_attention_prefill_forced(
+                    *dot_arm,
+                    *v_arm,
+                    simd_class,
+                    &q, &k, &v, &mut out, 1, seq, kv_len, nh, nkv, hd, scale, window,
+                );
+                let mut max_abs = 0.0f32;
+                for (i, (a, b)) in out.iter().zip(&scalar_out).enumerate() {
+                    if a.to_bits() != b.to_bits() {
+                        any_diff[ai] = true;
+                    }
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                let rel = max_abs / max_ref.max(1e-30);
+                eprintln!("{tag}: nh={nh} seq={seq} max_abs={max_abs:.3e} rel-to-max={rel:.3e}");
+                // BAND (reassociation class): the C-vector oracle measures
+                // the dot arms at <= 1 ulp; through softmax the shift is
+                // far below this gate. rel-to-max-reference discipline
+                // (DualPipeline convention).
+                assert!(
+                    rel <= 1e-4,
+                    "{tag}: rel-to-max {rel:.3e} exceeded the 1e-4 reassociation band"
+                );
+            }
+            if simd_class.is_some() {
+                // Value discriminator: with a live SIMD class each lever
+                // must shift SOMETHING (the bisect semantics are real).
+                for (ai, (tag, _, _)) in arms.iter().enumerate() {
+                    assert!(
+                        any_diff[ai],
+                        "{tag}: armed arm is bit-identical to scalar on a SIMD host -- vacuous"
+                    );
+                }
+            }
+        }
+    }
+
+    fn par_prefill_lever_child_body() {
+        // One stock call through `par_attention_prefill` (the env-resolved
+        // arms), asserted bit-exact against the forced arm pair the env
+        // implies, with exact counter deltas (isolated --exact child) and
+        // the naive relation per arm class.
+        let (nh, nkv, hd, seq, carry) = (32usize, 8usize, 128usize, 130usize, 0usize);
+        let kv_len = seq + carry;
+        let window = None;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut s = 0x2545_F491u32;
+        let mut nxt = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((s >> 8) & 0xFFFF) as f32 / 65535.0 - 0.5
+        };
+        let q: Vec<f32> = (0..seq * nh * hd).map(|_| nxt()).collect();
+        let k: Vec<f32> = (0..kv_len * nkv * hd).map(|_| nxt()).collect();
+        let v: Vec<f32> = (0..kv_len * nkv * hd).map(|_| nxt()).collect();
+
+        let dot_bisected =
+            std::env::var("TEMPURA_NO_ATTN_DOT_SIMD").map(|v| v != "0").unwrap_or(false);
+        let v_bisected =
+            std::env::var("TEMPURA_NO_ATTN_V_AXPY").map(|v| v != "0").unwrap_or(false);
+        let simd_class = prefill_simd_class();
+
+        let d0 = PAR_PREFILL_DOT_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let d0s = PAR_PREFILL_DOT_SCALAR_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let v0 = PAR_PREFILL_V_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let v0s = PAR_PREFILL_V_SCALAR_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        let mut stock = vec![0.0f32; seq * nh * hd];
+        par_attention_prefill(
+            &q, &k, &v, &mut stock, 1, seq, kv_len, nh, nkv, hd, scale, window,
+        );
+
+        let d_simd =
+            PAR_PREFILL_DOT_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed) - d0;
+        let d_scalar =
+            PAR_PREFILL_DOT_SCALAR_CALLS.load(std::sync::atomic::Ordering::Relaxed) - d0s;
+        let v_simd = PAR_PREFILL_V_SIMD_CALLS.load(std::sync::atomic::Ordering::Relaxed) - v0;
+        let v_scalar =
+            PAR_PREFILL_V_SCALAR_CALLS.load(std::sync::atomic::Ordering::Relaxed) - v0s;
+
+        // Exactly one call past the pool gate: the serving arm counts 1,
+        // the other 0.
+        let expect_dot_simd = !dot_bisected && simd_class.is_some();
+        let expect_v_simd = !v_bisected && simd_class.is_some();
+        assert_eq!(d_simd, u64::from(expect_dot_simd), "dot simd counter");
+        assert_eq!(d_scalar, u64::from(!expect_dot_simd), "dot scalar counter");
+        assert_eq!(v_simd, u64::from(expect_v_simd), "v simd counter");
+        assert_eq!(v_scalar, u64::from(!expect_v_simd), "v scalar counter");
+
+        // Stock must equal the forced pair the env implies, bit-exact.
+        let forced_dot = if expect_dot_simd { PrefillDotArm::Simd } else { PrefillDotArm::ScalarSeq };
+        let forced_v = if expect_v_simd { PrefillVArm::KvMajorSimd } else { PrefillVArm::KvMajorScalar };
+        let mut forced = vec![0.0f32; seq * nh * hd];
+        par_attention_prefill_forced(
+            forced_dot, forced_v, simd_class,
+            &q, &k, &v, &mut forced, 1, seq, kv_len, nh, nkv, hd, scale, window,
+        );
+        for (i, (a, b)) in stock.iter().zip(&forced).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "stock vs forced elem {i}");
+        }
+
+        // The naive relation: bit-exact on the scalar class (both levers
+        // bisected, or a host without SIMD), banded otherwise.
+        let mut naive_out = vec![0.0f32; seq * nh * hd];
+        naive_attention(
+            &q, &k, &v, &mut naive_out, 1, seq, kv_len, nh, nkv, hd, scale, window, dot_f32,
+        )
+        .ok();
+        let scalar_class = !expect_dot_simd && !expect_v_simd;
+        if scalar_class {
+            for (i, (a, b)) in stock.iter().zip(&naive_out).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "scalar-class stock vs naive elem {i}");
+            }
+        } else {
+            let mut max_abs = 0.0f32;
+            let mut max_ref = 0.0f32;
+            for (a, b) in stock.iter().zip(&naive_out) {
+                max_abs = max_abs.max((a - b).abs());
+                max_ref = max_ref.max(b.abs());
+            }
+            let rel = max_abs / max_ref.max(1e-30);
+            assert!(rel <= 1e-4, "armed stock vs naive rel-to-max {rel:.3e}");
+        }
+        let fp: String = stock.iter().map(|x| format!("{:08x}", x.to_bits())).collect();
+        println!("PAR_PREFILL_LEVER_FP {fp}");
+    }
+
+    /// Child half of `par_prefill_lever_bisect_wiring`; also a live
+    /// regression test of the DEFAULT (armed) arms under a plain suite
+    /// run (counter deltas use >= there only if other tests share the
+    /// process -- the exact-count proof is the parent's isolated child).
+    #[test]
+    fn par_prefill_lever_child() {
+        par_prefill_lever_child_body();
+    }
+
+    #[test]
+    fn par_prefill_lever_bisect_wiring() {
+        // The OnceLock bisects cache the env on first call, so every arm
+        // needs its own process. Four children: default (both armed),
+        // dot-bisected, v-bisected, both-bisected. Each child asserts
+        // its own stock==forced bit-identity, counter deltas, and the
+        // naive relation; the PARENT additionally requires the
+        // both-bisected child's fingerprint to equal the naive
+        // fingerprint's... no -- the child already proved that. The
+        // parent's cross-child check is the LEVER NON-VACUITY: on a SIMD
+        // host the armed and both-bisected fingerprints differ; on a
+        // scalar host they are equal (the arms collapse).
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "attention::tests::par_prefill_lever_child";
+        let envs: [Option<[(&str, &str); 2]>; 4] = [
+            None,
+            Some([("TEMPURA_NO_ATTN_DOT_SIMD", "1"), ("TEMPURA_NO_ATTN_V_AXPY", "0")]),
+            Some([("TEMPURA_NO_ATTN_DOT_SIMD", "0"), ("TEMPURA_NO_ATTN_V_AXPY", "1")]),
+            Some([("TEMPURA_NO_ATTN_DOT_SIMD", "1"), ("TEMPURA_NO_ATTN_V_AXPY", "1")]),
+        ];
+        let mut fps = Vec::new();
+        for env in envs.iter() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            match env {
+                Some(pairs) => {
+                    for (k, v) in pairs {
+                        cmd.env(k, v);
+                    }
+                }
+                None => {
+                    cmd.env_remove("TEMPURA_NO_ATTN_DOT_SIMD");
+                    cmd.env_remove("TEMPURA_NO_ATTN_V_AXPY");
+                }
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "child {:?} failed:\nstdout:\n{}\nstderr:\n{}",
+                env,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let fp = stdout
+                .split("PAR_PREFILL_LEVER_FP ")
+                .nth(1)
+                .map(|s| s.trim().to_string())
+                .expect("child fingerprint line");
+            let fp = fp.split_whitespace().next().unwrap_or(&fp).to_string();
+            fps.push(fp);
+        }
+        let simd_class = prefill_simd_class();
+        eprintln!("lever wiring fps on simd_class={simd_class:?}:");
+        for (i, fp) in fps.iter().enumerate() {
+            eprintln!("  arm[{i}] len={} head={}", fp.len(), &fp[..16.min(fp.len())]);
+        }
+        if simd_class.is_some() {
+            assert_ne!(fps[0], fps[3], "armed and scalar-class fps must differ on a SIMD host");
+            assert_ne!(fps[1], fps[3], "dot-only lever must shift the fingerprint");
+            assert_ne!(fps[2], fps[3], "v-only lever must shift the fingerprint");
+        } else {
+            assert_eq!(fps[0], fps[3], "scalar host: all arms collapse to the reference class");
         }
     }
 

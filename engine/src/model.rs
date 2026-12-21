@@ -142,7 +142,14 @@ fn rope_neox_partial(
 /// restores the scalar reference route at every wired call site.
 fn par_prefill_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("TEMPURA_NO_PAR_PREFILL").is_err())
+    // (2026-12-21c: the value convention is now the kernels-side
+    // `env_flag` form — set to "0" means ARMED — so the ②③ lever-bisect
+    // children can pin the R1-① switch armed while bisecting the levers.)
+    *ENABLED.get_or_init(|| {
+        !std::env::var("TEMPURA_NO_PAR_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
 }
 
 // Reachability instrumentation for the two wired arms: the twin is
@@ -14407,11 +14414,28 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("")
         }
+        fn fnv64(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for c in s.as_bytes() {
+                h = (h ^ u64::from(*c)).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        }
 
         let mut cfg = ModelConfig::tiny_test();
         cfg.max_seq_len = 256;
         let prompt: Vec<u32> = (0..128).collect();
         let loader = RandomWeightLoader::from_config(&cfg, 7);
+
+        // kernels-side lever counters (the ②③ arms inside the twin)
+        let kd0 = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ks0 = tempura_kernels::attention::PAR_PREFILL_DOT_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let kv0 = tempura_kernels::attention::PAR_PREFILL_V_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let kvs0 = tempura_kernels::attention::PAR_PREFILL_V_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
 
         // f32 route (TransformerModel::forward, plain contiguous cache).
         let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
@@ -14430,7 +14454,27 @@ mod tests {
         let l_q = qmodel.forward(&mut sq, &prompt);
         let n_q = PAR_PREFILL_QUANT_CALLS.load(std::sync::atomic::Ordering::Relaxed) - before;
 
+        let kd = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - kd0;
+        let ksd = tempura_kernels::attention::PAR_PREFILL_DOT_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - ks0;
+        let kvd = tempura_kernels::attention::PAR_PREFILL_V_SIMD_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - kv0;
+        let kvsd = tempura_kernels::attention::PAR_PREFILL_V_SCALAR_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - kvs0;
+
         let bisected = std::env::var("TEMPURA_NO_PAR_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        // Exact-count proofs only in the PARENT's isolated child: in a
+        // full-suite run other tests share the process-global counters
+        // and race the before/after reads (the R1-① lesson, now on the
+        // kernels-side counters too).
+        let exact = std::env::var("PAR_PREFILL_CHILD_EXACT")
             .map(|v| v != "0")
             .unwrap_or(false);
         if bisected {
@@ -14442,6 +14486,10 @@ mod tests {
                 n_q, 0,
                 "bisected quantized route must keep the scalar reference arm"
             );
+            if exact {
+                // The twin never runs: no lever-arm counters move either.
+                assert_eq!(kd + ksd, 0, "bisected child: no twin calls");
+            }
         } else {
             // >= (not ==): in a full-suite run other tests share the
             // process-global counters; the exact-count proof is the
@@ -14454,11 +14502,46 @@ mod tests {
                 n_q >= cfg.num_layers,
                 "armed quantized route must dispatch every attention layer to the twin"
             );
+            // The ②③ lever arms: every twin call counted exactly once on
+            // ONE dot arm and ONE v arm (isolated child => exact).
+            let par_calls = (n_f32 + n_q) as u64;
+            if exact {
+                assert_eq!(
+                    kd + ksd, par_calls,
+                    "every twin call must count exactly one dot arm"
+                );
+                assert_eq!(
+                    kvd + kvsd, par_calls,
+                    "every twin call must count exactly one v arm"
+                );
+                let dot_bisected = std::env::var("TEMPURA_NO_ATTN_DOT_SIMD")
+                    .map(|v| v != "0")
+                    .unwrap_or(false);
+                let v_bisected = std::env::var("TEMPURA_NO_ATTN_V_AXPY")
+                    .map(|v| v != "0")
+                    .unwrap_or(false);
+                let simd_class = tempura_kernels::attention::prefill_simd_class();
+                let expect_dot_simd = !dot_bisected && simd_class.is_some();
+                let expect_v_simd = !v_bisected && simd_class.is_some();
+                assert_eq!(kd, if expect_dot_simd { par_calls } else { 0 }, "dot simd arm delta");
+                assert_eq!(ksd, if expect_dot_simd { 0 } else { par_calls }, "dot scalar arm delta");
+                assert_eq!(kvd, if expect_v_simd { par_calls } else { 0 }, "v simd arm delta");
+                assert_eq!(kvsd, if expect_v_simd { 0 } else { par_calls }, "v scalar arm delta");
+            }
         }
         println!("PAR_PREFILL_F32_FP {}", fp(&l_f32));
         println!("PAR_PREFILL_F32_N {}", n_f32);
         println!("PAR_PREFILL_QUANT_FP {}", fp(&l_q));
         println!("PAR_PREFILL_QUANT_N {}", n_q);
+        println!(
+            "PAR_PREFILL_LEVER_N {} {} {} {}",
+            kd, ksd, kvd, kvsd
+        );
+        println!(
+            "PAR_PREFILL_FP_FNV64 {:#x} {:#x}",
+            fnv64(&fp(&l_f32)),
+            fnv64(&fp(&l_q))
+        );
         format!("{}|{}", fp(&l_f32), fp(&l_q))
     }
 
@@ -14471,16 +14554,74 @@ mod tests {
 
     #[test]
     fn par_prefill_bisect_wiring() {
+        // SCAFFOLD SIMD R1-②③ (2026-12-21c): the class-aware rewrite. The
+        // twin is no longer bit-identical to the bisected reference BY
+        // DEFAULT (the ②③ SIMD arms are a reassociation class), so the
+        // v1 default==bisected fingerprint equality is REPLACED by:
+        //   (a) the R1-①-bisected child (TEMPURA_NO_PAR_PREFILL=1) and
+        //       the LEVER-bisected child (②③ env bisects, twin still
+        //       parallel) must BOTH reproduce the STANDING scalar-class
+        //       fingerprint EXACTLY -- the conservative pre-force
+        //       treatment (the fnv64 of the recorded pre-②③ logits,
+        //       host-independent since both run the scalar arms);
+        //   (b) the armed (default) child is BANDED against the standing
+        //       bits (reassociation band on the logits), and on a SIMD
+        //       host its fingerprint must DIFFER (the levers are real)
+        //       with the kernels-side counters proving which arms served.
+        fn fnv64(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for c in s.as_bytes() {
+                h = (h ^ u64::from(*c)).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        }
+        // The standing scalar-class fingerprint (fnv64 over the hex bit
+        // pattern of the 128-token tiny_test logits, recorded at the
+        // pre-②③ tip 0eb9dc7 on this exact child shape; identical for
+        // the f32 and quantized routes -- same model, same data).
+        const STANDING_FP_FNV64: u64 = 0xe9fc_70e6_d144_c2e9;
+        // The reassociation band on the logits (measured ~1e-7
+        // rel-to-max through 4 tiny_test layers; two-plus orders of
+        // headroom).
+        const LOGIT_BAND: f32 = 1e-4;
+
         let exe = std::env::current_exe().expect("test binary path");
         let child_name = "model::tests::par_prefill_bisect_child";
-        let mut fps = Vec::new();
-        for (env_set, tag) in [(true, "par-prefill-bisected"), (false, "par-prefill-default")] {
+        let arms: [(&str, Option<[(&str, &str); 3]>); 3] = [
+            ("par-prefill-armed", None),
+            (
+                "par-prefill-bisected",
+                Some([
+                    ("TEMPURA_NO_PAR_PREFILL", "1"),
+                    ("TEMPURA_NO_ATTN_DOT_SIMD", "0"),
+                    ("TEMPURA_NO_ATTN_V_AXPY", "0"),
+                ]),
+            ),
+            (
+                "par-prefill-lever-bisected",
+                Some([
+                    ("TEMPURA_NO_PAR_PREFILL", "0"),
+                    ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
+                    ("TEMPURA_NO_ATTN_V_AXPY", "1"),
+                ]),
+            ),
+        ];
+        let mut fps: Vec<(String, String)> = Vec::new();
+        for (tag, env) in arms.iter() {
             let mut cmd = std::process::Command::new(&exe);
             cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
-            if env_set {
-                cmd.env("TEMPURA_NO_PAR_PREFILL", "1");
-            } else {
-                cmd.env_remove("TEMPURA_NO_PAR_PREFILL");
+            cmd.env("PAR_PREFILL_CHILD_EXACT", "1");
+            match env {
+                Some(pairs) => {
+                    for (k, v) in pairs {
+                        cmd.env(k, v);
+                    }
+                }
+                None => {
+                    cmd.env_remove("TEMPURA_NO_PAR_PREFILL");
+                    cmd.env_remove("TEMPURA_NO_ATTN_DOT_SIMD");
+                    cmd.env_remove("TEMPURA_NO_ATTN_V_AXPY");
+                }
             }
             let out = cmd.output().expect("spawn test binary");
             assert!(
@@ -14507,16 +14648,84 @@ mod tests {
                 .unwrap_or_default();
             assert!(!trace.is_empty(), "{tag}: child printed no f32 fingerprint");
             assert!(!trace2.is_empty(), "{tag}: child printed no quant fingerprint");
+            eprintln!("{tag}: f32 fp fnv64 = {:#x}", fnv64(&trace));
             fps.push((trace, trace2));
         }
-        assert_eq!(
-            fps[0].0, fps[1].0,
-            "f32 route: bisected and default arms must be bit-identical"
-        );
-        assert_eq!(
-            fps[0].1, fps[1].1,
-            "quantized route: bisected and default arms must be bit-identical"
-        );
+
+        // (a) the scalar-class arms reproduce the STANDING fingerprint.
+        for (i, tag) in [(1usize, "bisected"), (2usize, "lever-bisected")] {
+            assert_eq!(
+                fnv64(&fps[i].0),
+                STANDING_FP_FNV64,
+                "{tag} child: f32 fingerprint drifted from the standing scalar class"
+            );
+            assert_eq!(
+                fnv64(&fps[i].1),
+                STANDING_FP_FNV64,
+                "{tag} child: quant fingerprint drifted from the standing scalar class"
+            );
+        }
+
+        // (b) the armed child: banded vs the standing bits, and shifted
+        // on a SIMD host (non-vacuity).
+        let simd_class = tempura_kernels::attention::prefill_simd_class();
+        let route_fp = |fp: &(String, String), i: usize| -> String {
+            if i == 0 { fp.0.clone() } else { fp.1.clone() }
+        };
+        for route in 0..2 {
+            let armed_hex = route_fp(&fps[0], route);
+            let ref_hex = route_fp(&fps[1], route);
+            let parse = |hex: &str| -> Vec<f32> {
+                hex.as_bytes()
+                    .chunks_exact(8)
+                    .map(|c| {
+                        let bits = u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16)
+                            .expect("hex bits");
+                        f32::from_bits(bits)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let armed = parse(&armed_hex);
+            let reference = parse(&ref_hex);
+            assert_eq!(armed.len(), reference.len());
+            let mut max_abs = 0.0f32;
+            let mut max_ref = 0.0f32;
+            let mut identical = true;
+            for (a, b) in armed.iter().zip(&reference) {
+                if a.to_bits() != b.to_bits() {
+                    identical = false;
+                }
+                max_abs = max_abs.max((a - b).abs());
+                max_ref = max_ref.max(b.abs());
+            }
+            let rel = max_abs / max_ref.max(1e-30);
+            eprintln!(
+                "armed-vs-standing route {route}: max_abs={max_abs:.3e} rel-to-max={rel:.3e} identical={identical} (simd_class={simd_class:?})"
+            );
+            assert!(
+                rel <= LOGIT_BAND,
+                "armed child route {route}: rel-to-max {rel:.3e} exceeded the {LOGIT_BAND} band"
+            );
+            // Non-vacuity is threshold-aware: the SIMD arms degenerate to
+            // their scalar tails below the lane width (AVX2 np = n & !31,
+            // AVX-512 np = n & !63), so a tiny head_dim legitimately
+            // reproduces the standing bits even armed. tiny_test's hd=16
+            // is exactly that case on every host class; the kernels-side
+            // lever wiring test (head_dim=128) carries the full
+            // armed-must-differ proof.
+            let simd_min = match simd_class {
+                Some(tempura_kernels::attention::PrefillSimdClass::Avx512) => 64,
+                Some(tempura_kernels::attention::PrefillSimdClass::Avx2) => 32,
+                None => usize::MAX,
+            };
+            let head_dim = ModelConfig::tiny_test().head_dim;
+            if simd_class.is_some() && head_dim >= simd_min {
+                assert!(
+                    !identical,
+                    "armed child route {route}: fingerprint identical to the scalar class at head_dim={head_dim} on a SIMD host -- the ②③ levers are vacuous"
+                );
+            }
+        }
     }
 
     // ---- Gemma-4 forward (dedicated quantized/f32-weights path) ----

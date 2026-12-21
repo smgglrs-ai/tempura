@@ -607,6 +607,55 @@ pub fn vec_dot_f32_generic(x: &[f32], y: &[f32]) -> f32 {
     sumf as f32
 }
 
+/// The raw AVX-512 x16 arm: the faithful translation of the pin's
+/// GGML_F32x16 fold (simd-mappings.h:473-500 expanded) -- 4x16-unroll,
+/// STEP 64, the offset-halving REDUCE fold (x0+=x2, x1+=x3, x0+=x1) +
+/// _mm512_reduce_add_ps, f32 scalar leftovers. Call ONLY behind a
+/// verified `is_x86_feature_detected!("avx512f")` probe (the SIGILL
+/// discipline); the safe wrapper below asserts it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+pub unsafe fn vec_dot_f32_avx512_raw(x: &[f32], y: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    debug_assert_eq!(n, y.len());
+    let np = n & !63;
+    let mut sumf = 0.0_f32;
+    let mut s0 = _mm512_setzero_ps();
+    let mut s1 = _mm512_setzero_ps();
+    let mut s2 = _mm512_setzero_ps();
+    let mut s3 = _mm512_setzero_ps();
+    let mut i = 0;
+    while i < np {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i)), _mm512_loadu_ps(y.as_ptr().add(i)), s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 16)), _mm512_loadu_ps(y.as_ptr().add(i + 16)), s1);
+        s2 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 32)), _mm512_loadu_ps(y.as_ptr().add(i + 32)), s2);
+        s3 = _mm512_fmadd_ps(_mm512_loadu_ps(x.as_ptr().add(i + 48)), _mm512_loadu_ps(y.as_ptr().add(i + 48)), s3);
+        i += 64;
+    }
+    // GGML_F32x16_REDUCE: the offset-halving fold, then the reduce tree.
+    s0 = _mm512_add_ps(s0, s2);
+    s1 = _mm512_add_ps(s1, s3);
+    s0 = _mm512_add_ps(s0, s1);
+    sumf = _mm512_reduce_add_ps(s0);
+    while i < n {
+        sumf += x[i] * y[i];
+        i += 1;
+    }
+    sumf
+}
+
+/// Safe entry for the x16 arm: asserts the host probe (fail-loud, no
+/// silent fallback -- a missing-capability call is a wiring bug).
+#[cfg(target_arch = "x86_64")]
+pub fn vec_dot_f32_avx512(x: &[f32], y: &[f32]) -> f32 {
+    assert!(
+        is_x86_feature_detected!("avx512f"),
+        "vec_dot_f32_avx512 called on a host without avx512f"
+    );
+    unsafe { vec_dot_f32_avx512_raw(x, y) }
+}
+
 /// Dot product of two f16 slices (scalar via f32 widening).
 pub fn vec_dot_f16(x: &[f16], y: &[f16]) -> f32 {
     let n = x.len();
@@ -1777,6 +1826,46 @@ mod tests {
             eprintln!(
                 "f32dot arch band on this host ({simd_class}): max_ulps={max_ulps} max_rel={max_rel:.3e}"
             );
+        }
+
+        #[test]
+        fn ggml_crossval_dot_f32_avx512() {
+            // Host-gated on both ends: the vector is generated only on
+            // avx512f hosts (the laptop is AVX2-only and SKIPS here), and
+            // the arm itself must not execute without the probe. Where
+            // both exist the pair is BIT-EXACT: the Rust x16 translation
+            // replicates the pin's fold verbatim.
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                eprintln!("SKIP: non-x86 host");
+                return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if !is_x86_feature_detected!("avx512f") {
+                    eprintln!("SKIP: host lacks avx512f (the laptop-asserts-AVX2-only class)");
+                    return;
+                }
+                let (Some(x), Some(y), Some(a)) = (
+                    load_f32s("f32dot_x.bin"),
+                    load_f32s("f32dot_y.bin"),
+                    load_f32s("f32dot_ggml_avx512.bin"),
+                ) else {
+                    skip_or_fail("f32 dot avx512 transcription (generated only on avx512f hosts)");
+                    return;
+                };
+                assert_eq!(a.len(), KS.len(), "avx512 vector k-ladder shape");
+                for (i, &k) in KS.iter().enumerate() {
+                    let got = super::super::vec_dot_f32_avx512(&x[..k], &y[..k]);
+                    assert_eq!(
+                        got.to_bits(),
+                        a[i].to_bits(),
+                        "k={k}: x16 translation {got:.9} vs pin transcription {}",
+                        a[i]
+                    );
+                    eprintln!("f32dot avx512 k={k}: bit-exact ({got:.9})");
+                }
+            }
         }
     }
 }
