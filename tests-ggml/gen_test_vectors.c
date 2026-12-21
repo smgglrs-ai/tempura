@@ -968,6 +968,54 @@ int main() {
         printf("  RoPE reference (n_pos=%d, head_dim=%d, base=%.0f)\n", n_pos, head_dim, base);
     }
 
+    // -- RoPE cache-init reference (SCAFFOLD SIMD R2) ---------------------
+    // ggml's OWN rope_cache_init theta progression, transcribed from
+    // ggml-cpu/ops.cpp (the pin 279ba5e9): theta starts at the position
+    // and multiplies by theta_scale per pair (`theta *= theta_scale`),
+    // ONE cosf/sinf per (pair, position) -- upstream computes this
+    // per-position cache once and serves every head from it. This is a
+    // DIFFERENT VALUE CLASS from the powf section above (progressive
+    // multiplication rounds differently than per-pair powf); the armed
+    // CpuRoPE arm is pinned BIT-EXACT against THESE vectors, while the
+    // powf vectors above stay the reference for the bisected arm.
+    //
+    // Standard config: freq_scale=1, no freq_factors, ext_factor=0,
+    // mscale=1 (rope_yarn degenerates to cosf(theta)/sinf(theta) -- the
+    // ff division by 1.0f and the freq_scale multiply by 1.0f are exact
+    // f32 identities, folded here with the arithmetic shown).
+    {
+        const int head_dim = 64;
+        const float base = 10000.0f;
+        // Positions spanning the serving domain: tiny through 256K
+        // context (the class gap grows with the angle -- at pos<=7 it
+        // is ~1e-6, at 4096+ it is unambiguous).
+        const int n_pos = 8;
+        const int positions_r2[8] = {0, 1, 7, 63, 512, 4096, 32768, 262144};
+        float rope_cos[8 * 64], rope_sin[8 * 64];
+        const int half_dim = head_dim / 2;
+        // ops.cpp: const float theta_scale = powf(freq_base, -2.0f/n_dims);
+        const float theta_scale = powf(base, -2.0f / (float)head_dim);
+        for (int pi = 0; pi < n_pos; pi++) {
+            // ggml_rope_cache_init: float theta = theta_base (= position);
+            float theta = (float)positions_r2[pi];
+            for (int i = 0; i < half_dim; i++) {
+                // rope_yarn(theta/1.0f, 1.0f, ..., ext=0, mscale=1):
+                //   cos_theta = cosf(theta) * 1.0f; sin likewise.
+                float c = cosf(theta), s = sinf(theta);
+                rope_cos[pi * head_dim + i]            = c;
+                rope_cos[pi * head_dim + i + half_dim] = c;
+                rope_sin[pi * head_dim + i]            = s;
+                rope_sin[pi * head_dim + i + half_dim] = s;
+                // ggml_rope_cache_init: theta *= theta_scale;
+                theta *= theta_scale;
+            }
+        }
+        write_file("rope_cache_init_cos_ref.bin", rope_cos, sizeof(rope_cos));
+        write_file("rope_cache_init_sin_ref.bin", rope_sin, sizeof(rope_sin));
+        printf("  RoPE cache-init reference (head_dim=%d, base=%.0f, positions 0..262144)\n",
+               head_dim, base);
+    }
+
     // -- IQ-0 (2026-12-10j): grid-family dequant vectors ------------------
     // Deterministic hand-built payloads (no imatrix needed -- dequant is a
     // pure function of the bytes) + ggml's own dequantize_row_* as the

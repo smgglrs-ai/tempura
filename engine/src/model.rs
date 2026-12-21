@@ -14436,6 +14436,13 @@ mod tests {
             .load(std::sync::atomic::Ordering::Relaxed);
         let kvs0 = tempura_kernels::attention::PAR_PREFILL_V_SCALAR_CALLS
             .load(std::sync::atomic::Ordering::Relaxed);
+        // kernels-side RoPE arm counters (SCAFFOLD SIMD R2: the armed
+        // rope is a VALUE-CLASS change, so the wiring child also pins
+        // which rope arm served).
+        let rt0 = tempura_kernels::rope::ROPE_THETA_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let rp0 = tempura_kernels::rope::ROPE_POWF_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed);
 
         // f32 route (TransformerModel::forward, plain contiguous cache).
         let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
@@ -14466,8 +14473,17 @@ mod tests {
         let kvsd = tempura_kernels::attention::PAR_PREFILL_V_SCALAR_CALLS
             .load(std::sync::atomic::Ordering::Relaxed)
             - kvs0;
+        let rtd = tempura_kernels::rope::ROPE_THETA_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - rt0;
+        let rpd = tempura_kernels::rope::ROPE_POWF_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - rp0;
 
         let bisected = std::env::var("TEMPURA_NO_PAR_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let rope_bisected = std::env::var("TEMPURA_NO_ROPE_CACHE")
             .map(|v| v != "0")
             .unwrap_or(false);
         // Exact-count proofs only in the PARENT's isolated child: in a
@@ -14529,6 +14545,20 @@ mod tests {
                 assert_eq!(kvsd, if expect_v_simd { 0 } else { par_calls }, "v scalar arm delta");
             }
         }
+        // The RoPE arm (R2): exactly one arm serves every call -- the
+        // armed child runs the theta-progression arm, the rope-bisected
+        // child the powf arm. q+k per layer, two routes (f32 + quant):
+        // 2 * 2 * num_layers calls under --exact.
+        if exact {
+            let rope_calls = 2 * 2 * cfg.num_layers;
+            if rope_bisected {
+                assert_eq!(rtd, 0, "rope-bisected child: the theta arm must not serve");
+                assert_eq!(rpd, rope_calls, "rope-bisected child: powf arm call count");
+            } else {
+                assert_eq!(rtd, rope_calls, "rope-armed child: theta arm call count");
+                assert_eq!(rpd, 0, "rope-armed child: the powf arm must not serve");
+            }
+        }
         println!("PAR_PREFILL_F32_FP {}", fp(&l_f32));
         println!("PAR_PREFILL_F32_N {}", n_f32);
         println!("PAR_PREFILL_QUANT_FP {}", fp(&l_q));
@@ -14537,6 +14567,7 @@ mod tests {
             "PAR_PREFILL_LEVER_N {} {} {} {}",
             kd, ksd, kvd, kvsd
         );
+        println!("PAR_PREFILL_ROPE_N {} {}", rtd, rpd);
         println!(
             "PAR_PREFILL_FP_FNV64 {:#x} {:#x}",
             fnv64(&fp(&l_f32)),
@@ -14554,20 +14585,27 @@ mod tests {
 
     #[test]
     fn par_prefill_bisect_wiring() {
-        // SCAFFOLD SIMD R1-②③ (2026-12-21c): the class-aware rewrite. The
-        // twin is no longer bit-identical to the bisected reference BY
-        // DEFAULT (the ②③ SIMD arms are a reassociation class), so the
-        // v1 default==bisected fingerprint equality is REPLACED by:
-        //   (a) the R1-①-bisected child (TEMPURA_NO_PAR_PREFILL=1) and
-        //       the LEVER-bisected child (②③ env bisects, twin still
-        //       parallel) must BOTH reproduce the STANDING scalar-class
-        //       fingerprint EXACTLY -- the conservative pre-force
-        //       treatment (the fnv64 of the recorded pre-②③ logits,
-        //       host-independent since both run the scalar arms);
-        //   (b) the armed (default) child is BANDED against the standing
-        //       bits (reassociation band on the logits), and on a SIMD
-        //       host its fingerprint must DIFFER (the levers are real)
-        //       with the kernels-side counters proving which arms served.
+        // SCAFFOLD SIMD R1-②③ (2026-12-21c) + R2 (the rope round): the
+        // class-aware rewrite, extended one lever deeper. The twin's ②③
+        // SIMD arms are a reassociation class AND the armed rope is a
+        // VALUE-CLASS change (progressive-multiplied thetas != per-pair
+        // powf -- different values in bits), so the arms decompose into:
+        //   (a) the two CONSERVATIVE children (R1-① bisected / levers
+        //       bisected) now ALSO force TEMPURA_NO_ROPE_CACHE=1 and must
+        //       reproduce the STANDING scalar-class fingerprint EXACTLY
+        //       (the powf-rope class every standing fp was recorded
+        //       with -- the bisect contract: fingerprints stay
+        //       reproducible both ways);
+        //   (b) the ROPE-CLASS child (attention levers bisected, rope
+        //       ARMED) is host-independent (scalar attention arms;
+        //       tiny_test's head_dim=16 is below every SIMD lane width,
+        //       so the ②③ arms degenerate on every host class) and is
+        //       pinned EXACTLY at the recorded theta-class fingerprint;
+        //   (c) the fully-armed child equals the rope-class child (the
+        //       ②③ degeneracy at hd=16; the kernels-side hd=128 wiring
+        //       carries the levers' must-differ proof) and is BANDED
+        //       against the conservative class (the class delta at
+        //       tiny positions, plus the ②③ reassociation).
         fn fnv64(s: &str) -> u64 {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for c in s.as_bytes() {
@@ -14578,16 +14616,22 @@ mod tests {
         // The standing scalar-class fingerprint (fnv64 over the hex bit
         // pattern of the 128-token tiny_test logits, recorded at the
         // pre-②③ tip 0eb9dc7 on this exact child shape; identical for
-        // the f32 and quantized routes -- same model, same data).
+        // the f32 and quantized routes -- same model, same data). The
+        // powf-ROPE class: conservative children force the rope bisect.
         const STANDING_FP_FNV64: u64 = 0xe9fc_70e6_d144_c2e9;
-        // The reassociation band on the logits (measured ~1e-7
-        // rel-to-max through 4 tiny_test layers; two-plus orders of
-        // headroom).
+        // The theta-progression ROPE class (SCAFFOLD SIMD R2): recorded
+        // at the R2 tip on this exact child shape, host-independent
+        // (scalar attention arms -- hd=16 degenerates under every SIMD
+        // lane width). The armed-rope fingerprint, both routes.
+        const ROPE_CLASS_FP_FNV64: u64 = 0x9f94_4227_bbad_4b5;
+        // The class band on the logits (the measured rope-class delta
+        // at tiny positions is ~1e-6 on cos/sin, the ②③ reassociation
+        // ~1e-7; two-plus orders of headroom).
         const LOGIT_BAND: f32 = 1e-4;
 
         let exe = std::env::current_exe().expect("test binary path");
         let child_name = "model::tests::par_prefill_bisect_child";
-        let arms: [(&str, Option<[(&str, &str); 3]>); 3] = [
+        let arms: [(&str, Option<[(&str, &str); 4]>); 4] = [
             ("par-prefill-armed", None),
             (
                 "par-prefill-bisected",
@@ -14595,6 +14639,7 @@ mod tests {
                     ("TEMPURA_NO_PAR_PREFILL", "1"),
                     ("TEMPURA_NO_ATTN_DOT_SIMD", "0"),
                     ("TEMPURA_NO_ATTN_V_AXPY", "0"),
+                    ("TEMPURA_NO_ROPE_CACHE", "1"),
                 ]),
             ),
             (
@@ -14603,6 +14648,16 @@ mod tests {
                     ("TEMPURA_NO_PAR_PREFILL", "0"),
                     ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
                     ("TEMPURA_NO_ATTN_V_AXPY", "1"),
+                    ("TEMPURA_NO_ROPE_CACHE", "1"),
+                ]),
+            ),
+            (
+                "rope-class-only",
+                Some([
+                    ("TEMPURA_NO_PAR_PREFILL", "0"),
+                    ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
+                    ("TEMPURA_NO_ATTN_V_AXPY", "1"),
+                    ("TEMPURA_NO_ROPE_CACHE", "0"),
                 ]),
             ),
         ];
@@ -14621,6 +14676,7 @@ mod tests {
                     cmd.env_remove("TEMPURA_NO_PAR_PREFILL");
                     cmd.env_remove("TEMPURA_NO_ATTN_DOT_SIMD");
                     cmd.env_remove("TEMPURA_NO_ATTN_V_AXPY");
+                    cmd.env_remove("TEMPURA_NO_ROPE_CACHE");
                 }
             }
             let out = cmd.output().expect("spawn test binary");
@@ -14652,7 +14708,9 @@ mod tests {
             fps.push((trace, trace2));
         }
 
-        // (a) the scalar-class arms reproduce the STANDING fingerprint.
+        // (a) the scalar-class + powf-rope arms reproduce the STANDING
+        // fingerprint (the conservative class, fingerprints reproducible
+        // both ways).
         for (i, tag) in [(1usize, "bisected"), (2usize, "lever-bisected")] {
             assert_eq!(
                 fnv64(&fps[i].0),
@@ -14666,9 +14724,39 @@ mod tests {
             );
         }
 
-        // (b) the armed child: banded vs the standing bits, and shifted
-        // on a SIMD host (non-vacuity).
-        let simd_class = tempura_kernels::attention::prefill_simd_class();
+        // (b) the rope-class child: pinned EXACTLY at the recorded
+        // theta-class fingerprint, and MUST differ from the standing
+        // powf class -- the value-class change is real (host-independent
+        // non-vacuity: no SIMD-lane degeneracy can absorb it).
+        for route in 0..2 {
+            let rope_fp = if route == 0 { &fps[3].0 } else { &fps[3].1 };
+            assert_eq!(
+                fnv64(rope_fp),
+                ROPE_CLASS_FP_FNV64,
+                "rope-class child route {route}: theta-class fingerprint drifted"
+            );
+            assert_ne!(
+                fnv64(rope_fp),
+                STANDING_FP_FNV64,
+                "rope-class child route {route}: theta class collapsed into the powf class -- vacuous"
+            );
+        }
+        // (c) the fully-armed child equals the rope-class child (the ②③
+        // levers degenerate at hd=16 on every host class; the
+        // kernels-side hd=128 wiring carries their must-differ proof).
+        for route in 0..2 {
+            let armed_fp = if route == 0 { &fps[0].0 } else { &fps[0].1 };
+            let rope_fp = if route == 0 { &fps[3].0 } else { &fps[3].1 };
+            assert_eq!(
+                fnv64(armed_fp),
+                fnv64(rope_fp),
+                "armed child route {route}: diverged from the rope-class child at hd=16 (the ②③ levers must degenerate here)"
+            );
+        }
+
+        // The band between the armed class and the conservative class
+        // (rope value-class delta + ②③ reassociation, both tiny at
+        // these positions).
         let route_fp = |fp: &(String, String), i: usize| -> String {
             if i == 0 { fp.0.clone() } else { fp.1.clone() }
         };
@@ -14690,41 +14778,18 @@ mod tests {
             assert_eq!(armed.len(), reference.len());
             let mut max_abs = 0.0f32;
             let mut max_ref = 0.0f32;
-            let mut identical = true;
             for (a, b) in armed.iter().zip(&reference) {
-                if a.to_bits() != b.to_bits() {
-                    identical = false;
-                }
                 max_abs = max_abs.max((a - b).abs());
                 max_ref = max_ref.max(b.abs());
             }
             let rel = max_abs / max_ref.max(1e-30);
             eprintln!(
-                "armed-vs-standing route {route}: max_abs={max_abs:.3e} rel-to-max={rel:.3e} identical={identical} (simd_class={simd_class:?})"
+                "armed-vs-standing route {route}: max_abs={max_abs:.3e} rel-to-max={rel:.3e}"
             );
             assert!(
                 rel <= LOGIT_BAND,
                 "armed child route {route}: rel-to-max {rel:.3e} exceeded the {LOGIT_BAND} band"
             );
-            // Non-vacuity is threshold-aware: the SIMD arms degenerate to
-            // their scalar tails below the lane width (AVX2 np = n & !31,
-            // AVX-512 np = n & !63), so a tiny head_dim legitimately
-            // reproduces the standing bits even armed. tiny_test's hd=16
-            // is exactly that case on every host class; the kernels-side
-            // lever wiring test (head_dim=128) carries the full
-            // armed-must-differ proof.
-            let simd_min = match simd_class {
-                Some(tempura_kernels::attention::PrefillSimdClass::Avx512) => 64,
-                Some(tempura_kernels::attention::PrefillSimdClass::Avx2) => 32,
-                None => usize::MAX,
-            };
-            let head_dim = ModelConfig::tiny_test().head_dim;
-            if simd_class.is_some() && head_dim >= simd_min {
-                assert!(
-                    !identical,
-                    "armed child route {route}: fingerprint identical to the scalar class at head_dim={head_dim} on a SIMD host -- the ②③ levers are vacuous"
-                );
-            }
         }
     }
 

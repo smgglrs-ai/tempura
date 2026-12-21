@@ -127,3 +127,17 @@ argmax_greedy_skips_sampler	engine/src/model.rs	generate
 path_selection_deterministic	engine/src/model.rs	use_persistent_thread_path
 hybrid_models_avoid_persistent_path_without_sqrelu	engine/src/model.rs	use_persistent_thread_path
 cache_layer_map_identity_for_pure_attention	engine/src/model.rs	cache_layer_map
+# ---- kernels/src/rope.rs (seeded at first touch + the born-split R2
+# shards; SCAFFOLD SIMD R2: the theta-progression arm landed with the
+# per-(pair,token) cache buffer -- the offset arithmetic moved into
+# cpu_rope_forward_forced, so the pre-existing index harness covers it;
+# rope_theta_cache_index_bounds is the BORN-SPLIT shard for the armed
+# arm's cache-index decomposition; rope_theta_arm_no_panic /
+# rope_powf_arm_no_panic are the per-arm no-panic shards) ----
+rope_indices_in_bounds	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
+unified_no_panic	kernels/src/rope.rs	forward
+unified_position_zero_identity	kernels/src/rope.rs	forward
+gpu_rope_thread_decomposition_in_bounds	kernels/src/rope.rs	
+rope_theta_cache_index_bounds	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
+rope_theta_arm_no_panic	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
+rope_powf_arm_no_panic	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced

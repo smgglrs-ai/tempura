@@ -2290,6 +2290,42 @@ mod tests {
     }
 
     #[test]
+    fn rope_theta_vs_powf_class_row() {
+        // SCAFFOLD SIMD R2: the VALUE-CLASS row. The armed
+        // theta-progression arm (the new DEFAULT -- pinned bit-exact vs
+        // ggml's own rope_cache_init through the C-transcription oracle)
+        // vs the historical per-pair powf arm. The classes are
+        // GENUINELY different values (never 0.0), banded at the class
+        // envelope; the roles are inverted vs the usual row -- the
+        // theta arm is the reference class now.
+        let runner = DualPipelineRunner::new(1e-5);
+        let theta_k = tempura_kernels::rope::CpuRoPETheta;
+        let powf_k = tempura_kernels::rope::CpuRoPEPowf;
+        let configs = test_generators::rope_configs();
+        let report = runner.compare_rope("CpuRoPETheta vs CpuRoPEPowf", &theta_k, &powf_k, &configs);
+        assert!(
+            report.pass,
+            "rope theta-vs-powf class band exceeded: {:?}",
+            report.results
+        );
+        // Non-vacuity: the classes differ in bits at these configs.
+        let any_diff = report
+            .results
+            .iter()
+            .any(|r| r.max_abs_diff > 0.0);
+        assert!(
+            any_diff,
+            "theta and powf classes produced identical bits -- vacuous class row"
+        );
+        let max = report
+            .results
+            .iter()
+            .map(|r| r.max_abs_diff)
+            .fold(0.0f32, f32::max);
+        eprintln!("rope class row: max_abs_diff={max:.6e} (band 1e-5)");
+    }
+
+    #[test]
     fn attention_ref_vs_flash() {
         let runner = DualPipelineRunner::new(1e-4);
         let ref_k = CpuAttention;
@@ -3771,6 +3807,20 @@ mod tests {
                 error_bound: <tempura_kernels::attention::CpuPagedAttention as VerifiedEquivalent<CpuAttention>>::max_relative_error(),
                 proof: <tempura_kernels::attention::CpuPagedAttention as VerifiedEquivalent<CpuAttention>>::proof_name(),
                 tier: "proven",
+            },
+            // SCAFFOLD SIMD R2: the rope VALUE-CLASS row -- roles
+            // inverted vs the usual direction: the theta-progression
+            // arm is pinned BIT-EXACT vs ggml's own rope_cache_init
+            // (the C-transcription oracle), so this band documents how
+            // far the historical powf class sits from upstream's own
+            // values. BANDED, never 0.0 (the classes differ in bits:
+            // 157/512 at the oracle positions).
+            Row {
+                kernel: "CpuRoPETheta",
+                reference: "CpuRoPEPowf",
+                error_bound: <tempura_kernels::rope::CpuRoPETheta as VerifiedEquivalent<tempura_kernels::rope::CpuRoPEPowf>>::max_relative_error(),
+                proof: <tempura_kernels::rope::CpuRoPETheta as VerifiedEquivalent<tempura_kernels::rope::CpuRoPEPowf>>::proof_name(),
+                tier: "tested",
             },
             // The first QUANTIZED bit-exact row (the CpuPagedAttention 0.0
             // pattern applied to a quantized kernel): the scalar registry
