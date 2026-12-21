@@ -403,7 +403,8 @@ impl Gpu {
     }
 
     fn sum(&self) -> u64 {
-        let n = (self.buf_len / 8) as u32;
+        // n is the BYTE count: the PTX loop counts %ri in bytes
+        let n = self.buf_len as u32;
         let mut params: [*mut u8; 3] = [
             &self.buf as *const u64 as *mut u8,
             &self.out as *const u64 as *mut u8,
@@ -422,7 +423,7 @@ impl Gpu {
     }
 
     fn fill(&self, k: u64) {
-        let n = (self.buf_len / 8) as u32;
+        let n = self.buf_len as u32;
         let mut params: [*mut u8; 3] = [
             &self.buf as *const u64 as *mut u8,
             &n as *const u32 as *mut u8,
