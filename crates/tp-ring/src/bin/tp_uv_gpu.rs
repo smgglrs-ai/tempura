@@ -291,7 +291,10 @@ impl Gpu {
         let mut out = 0u64;
         cu_check(unsafe { (cu.mem_alloc)(&mut out, 8) }, "cuMemAlloc(out)");
         let mut module = 0u64;
-        cu_check(unsafe { (cu.module_load_data)(&mut module, PTX.as_ptr()) }, "cuModuleLoadData");
+        // cuModuleLoadData parses the image until NUL — a plain &str is NOT
+        // nul-terminated (the rc=218 found on the GB10).
+        let image = format!("{PTX}\0");
+        cu_check(unsafe { (cu.module_load_data)(&mut module, image.as_ptr()) }, "cuModuleLoadData");
         let mut f_sum = 0u64;
         let mut f_fill = 0u64;
         cu_check(unsafe { (cu.module_get_function)(&mut f_sum, module, b"sum64\0".as_ptr()) }, "GetFunction(sum64)");
