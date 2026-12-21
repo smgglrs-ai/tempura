@@ -438,6 +438,45 @@ impl crate::alltoall::A2aWire for UvWire {
         self.a2a_post_reports().map_err(|e| A2aError(e.to_string()))?;
         Ok(self.a2a.as_mut().and_then(|s| s.ready.pop_front()))
     }
+
+    fn stall_hint(&mut self, _spins: u64) {
+        if std::env::var_os("TEMPURA_A2A_DBG").is_none() {
+            return;
+        }
+        thread_local! {
+            static N: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let n = N.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        // every ~2^24 spins (~a few seconds): the full wire state
+        if n & ((1 << 24) - 1) != 0 {
+            return;
+        }
+        let (nf, nr, cf, cr, rp, rs, out, rbs, rbp, rlp, rls, rdy, pend) = {
+            let Some(st) = self.a2a.as_ref() else { return };
+            (
+                st.next_seg_fwd,
+                st.next_seg_rev,
+                unsafe { std::ptr::read_volatile(&st.csm_fwd.v[0]) },
+                unsafe { std::ptr::read_volatile(&st.csm_rev.v[0]) },
+                st.recv_pred.consumed,
+                st.recv_succ.consumed,
+                self.outstanding,
+                st.rep_busy_sq.iter().filter(|b| **b).count(),
+                st.rep_busy_pq.iter().filter(|b| **b).count(),
+                st.rep_last_to_pred,
+                st.rep_last_to_succ,
+                st.ready.len(),
+                st.recv_pred.pending.is_some() as usize + st.recv_succ.pending.is_some() as usize,
+            )
+        };
+        eprintln!(
+            "STALL r{} in-post: next_seg fwd {nf} rev {nr} | peer csm fwd {cf} rev {cr} | consumed pred {rp} succ {rs} (mid-frame {pend}) | outstanding {out} | rep busy sq {rbs} pq {rbp} last pred {rlp} succ {rls} | ready {rdy}",
+            self.rank
+        );
+    }
     fn outstanding(&self) -> usize {
         self.outstanding
     }
@@ -1072,6 +1111,7 @@ impl UvWire {
             {
                 self.harvest()?;
                 self.a2a_post_reports()?;
+                self.stall_hint(0);
                 std::hint::spin_loop();
             }
             let chunk: Vec<u8> = if k == 0 {
