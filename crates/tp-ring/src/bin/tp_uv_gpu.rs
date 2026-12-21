@@ -253,6 +253,7 @@ const PTX: &str = r#"
 {
   .reg .b64 %rb, %ro, %ri, %rs, %rn64, %tmp;
   .reg .u32 %rn;
+.pragma "nounroll";
   .reg .pred %p;
   ld.param.u64 %rb, [buf];
   ld.param.u64 %ro, [out];
@@ -280,6 +281,7 @@ DONE:
 {
   .reg .b64 %rb, %ri, %rn64, %rk, %v;
   .reg .u32 %rn;
+.pragma "nounroll";
   .reg .pred %p;
   ld.param.u64 %rb, [buf];
   ld.param.u32 %rn, [n];
