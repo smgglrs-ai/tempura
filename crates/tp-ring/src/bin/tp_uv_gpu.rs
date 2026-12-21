@@ -582,7 +582,7 @@ fn selftest() {
             let cells_ok = back.iter().enumerate().filter(|(i, v)| **v == k.wrapping_add(8 * *i as u64)).count();
             (s1 == expect1, s2 == expect2, s1, expect1, s2, expect2, cells_ok)
         }));
-        match result {
+        match r {
             Ok((sum_ok, fill_ok, s1, e1, s2, e2, cells_ok)) => println!(
                 "{tag}: sum64({}) got {s1} expect {e1}; fill64({}) got {s2} expect {e2}; fill cells exact {cells_ok}/{}",
                 if sum_ok { "PASS" } else { "FAIL" },
