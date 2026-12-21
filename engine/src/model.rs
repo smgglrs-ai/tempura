@@ -14611,34 +14611,42 @@ mod tests {
 
         let exe = std::env::current_exe().expect("test binary path");
         let child_name = "model::tests::par_prefill_bisect_child";
-        let arms: [(&str, Option<[(&str, &str); 4]>); 4] = [
-            ("par-prefill-armed", None),
+        // SCAFFOLD SIMD R3: the fifth child bisects ONLY the rmsnorm mul
+        // lever (everything else armed). The lever is BIT-EXACT, so the
+        // child's fingerprint must equal the armed child's EXACTLY (the
+        // non-vacuity lives kernels-side: the h=4096 wiring children's
+        // counter deltas prove the arms served different bodies).
+        let all_lever_vars = [
+            "TEMPURA_NO_PAR_PREFILL",
+            "TEMPURA_NO_ATTN_DOT_SIMD",
+            "TEMPURA_NO_ATTN_V_AXPY",
+            "TEMPURA_NO_ROPE_CACHE",
+            "TEMPURA_NO_RMSNORM_MUL_SIMD",
+        ];
+        let arms: [(&str, &[(&str, &str)]); 5] = [
+            ("par-prefill-armed", &[]),
             (
                 "par-prefill-bisected",
-                Some([
-                    ("TEMPURA_NO_PAR_PREFILL", "1"),
-                    ("TEMPURA_NO_ATTN_DOT_SIMD", "0"),
-                    ("TEMPURA_NO_ATTN_V_AXPY", "0"),
-                    ("TEMPURA_NO_ROPE_CACHE", "1"),
-                ]),
+                &[("TEMPURA_NO_PAR_PREFILL", "1"), ("TEMPURA_NO_ROPE_CACHE", "1")],
             ),
             (
                 "par-prefill-lever-bisected",
-                Some([
-                    ("TEMPURA_NO_PAR_PREFILL", "0"),
+                &[
                     ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
                     ("TEMPURA_NO_ATTN_V_AXPY", "1"),
                     ("TEMPURA_NO_ROPE_CACHE", "1"),
-                ]),
+                ],
             ),
             (
                 "rope-class-only",
-                Some([
-                    ("TEMPURA_NO_PAR_PREFILL", "0"),
+                &[
                     ("TEMPURA_NO_ATTN_DOT_SIMD", "1"),
                     ("TEMPURA_NO_ATTN_V_AXPY", "1"),
-                    ("TEMPURA_NO_ROPE_CACHE", "0"),
-                ]),
+                ],
+            ),
+            (
+                "rmsnorm-mul-bisected",
+                &[("TEMPURA_NO_RMSNORM_MUL_SIMD", "1")],
             ),
         ];
         let mut fps: Vec<(String, String)> = Vec::new();
@@ -14646,18 +14654,13 @@ mod tests {
             let mut cmd = std::process::Command::new(&exe);
             cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
             cmd.env("PAR_PREFILL_CHILD_EXACT", "1");
-            match env {
-                Some(pairs) => {
-                    for (k, v) in pairs {
-                        cmd.env(k, v);
-                    }
-                }
-                None => {
-                    cmd.env_remove("TEMPURA_NO_PAR_PREFILL");
-                    cmd.env_remove("TEMPURA_NO_ATTN_DOT_SIMD");
-                    cmd.env_remove("TEMPURA_NO_ATTN_V_AXPY");
-                    cmd.env_remove("TEMPURA_NO_ROPE_CACHE");
-                }
+            // Every lever starts from a clean baseline, then the arm's
+            // pairs pin exactly the bisects it wants.
+            for v in all_lever_vars {
+                cmd.env_remove(v);
+            }
+            for (k, v) in env.iter() {
+                cmd.env(k, v);
             }
             let out = cmd.output().expect("spawn test binary");
             assert!(
@@ -14731,6 +14734,21 @@ mod tests {
                 fnv64(armed_fp),
                 fnv64(rope_fp),
                 "armed child route {route}: diverged from the rope-class child at hd=16 (the ②③ levers must degenerate here)"
+            );
+        }
+
+        // (d) SCAFFOLD SIMD R3: the rmsnorm-mul-bisected child (ONLY the
+        // mul lever bisected, everything else armed) is BIT-EXACT vs the
+        // armed child -- the lever's class contract at the engine forward
+        // level (the arms-served proof lives kernels-side: the h=4096
+        // wiring children's counter deltas).
+        for route in 0..2 {
+            let rms_fp = if route == 0 { &fps[4].0 } else { &fps[4].1 };
+            let armed_fp = if route == 0 { &fps[0].0 } else { &fps[0].1 };
+            assert_eq!(
+                fnv64(rms_fp),
+                fnv64(armed_fp),
+                "rmsnorm-mul-bisected child route {route}: the mul lever is NOT bit-exact"
             );
         }
 

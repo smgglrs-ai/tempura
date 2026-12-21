@@ -1,5 +1,7 @@
 pub use crate::RMSNorm;
 use crate::Result;
+#[cfg(feature = "cpu")]
+use std::sync::atomic::Ordering;
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -84,6 +86,195 @@ unsafe fn scale_mul_into_avx2(src: &[f32], weight: &[f32], dst: &mut [f32], scal
 #[cfg(all(feature = "cuda", not(feature = "cutile")))]
 use cuda_core::DeviceBuffer;
 
+/// AVX-512 scale-and-weight-multiply: `row[i] = row[i] * scale * weight[i]`.
+/// Per-element expression tree identical to the scalar body (`(x*scale)*w`)
+/// -- BIT-EXACT by construction (SCAFFOLD SIMD R3; the mul lever only, the
+/// f64 accumulation stays scalar in every arm).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn scale_mul_avx512(row: &mut [f32], weight: &[f32], scale: f32) {
+    let n = row.len();
+    debug_assert_eq!(n, weight.len());
+    let v_scale = _mm512_set1_ps(scale);
+    let mut i = 0;
+    while i + 31 < n {
+        for j in 0..2 {
+            let o = i + j * 16;
+            let r = _mm512_mul_ps(
+                _mm512_mul_ps(_mm512_loadu_ps(row.as_ptr().add(o)), v_scale),
+                _mm512_loadu_ps(weight.as_ptr().add(o)),
+            );
+            _mm512_storeu_ps(row.as_mut_ptr().add(o), r);
+        }
+        i += 32;
+    }
+    while i + 15 < n {
+        let r = _mm512_mul_ps(
+            _mm512_mul_ps(_mm512_loadu_ps(row.as_ptr().add(i)), v_scale),
+            _mm512_loadu_ps(weight.as_ptr().add(i)),
+        );
+        _mm512_storeu_ps(row.as_mut_ptr().add(i), r);
+        i += 16;
+    }
+    while i < n {
+        row[i] = row[i] * scale * weight[i];
+        i += 1;
+    }
+}
+
+/// AVX-512 scale-and-weight-multiply into dst (the `forward_into` twin of
+/// `scale_mul_avx512`; same bit-exact per-element class).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn scale_mul_into_avx512(src: &[f32], weight: &[f32], dst: &mut [f32], scale: f32) {
+    let n = src.len();
+    debug_assert_eq!(n, weight.len());
+    debug_assert_eq!(n, dst.len());
+    let v_scale = _mm512_set1_ps(scale);
+    let mut i = 0;
+    while i + 31 < n {
+        for j in 0..2 {
+            let o = i + j * 16;
+            let r = _mm512_mul_ps(
+                _mm512_mul_ps(_mm512_loadu_ps(src.as_ptr().add(o)), v_scale),
+                _mm512_loadu_ps(weight.as_ptr().add(o)),
+            );
+            _mm512_storeu_ps(dst.as_mut_ptr().add(o), r);
+        }
+        i += 32;
+    }
+    while i + 15 < n {
+        let r = _mm512_mul_ps(
+            _mm512_mul_ps(_mm512_loadu_ps(src.as_ptr().add(i)), v_scale),
+            _mm512_loadu_ps(weight.as_ptr().add(i)),
+        );
+        _mm512_storeu_ps(dst.as_mut_ptr().add(i), r);
+        i += 16;
+    }
+    while i < n {
+        dst[i] = src[i] * scale * weight[i];
+        i += 1;
+    }
+}
+
+/// The R3 mul lever's dispatch arm. `Scalar` is the strict ggml-translation
+/// body (`yr[i] = xr[i] * scale * w[i]`); the SIMD arms compute the SAME
+/// per-element expression tree -- bit-identical outputs, only the lane
+/// packing differs (unlike the R1-②③ levers there is NO reassociation
+/// here: the f64 sum is scalar in every arm and the mul is elementwise).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RmsNormMulArm {
+    Scalar,
+    Avx2,
+    Avx512,
+}
+
+/// Reachability counters (the R1-① pattern): one bump per CpuRMSNorm
+/// forward/forward_into call, never per row.
+#[cfg(feature = "cpu")]
+pub static RMSNORM_MUL_SIMD_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "cpu")]
+pub static RMSNORM_MUL_SCALAR_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+static RMSNORM_MUL_SIMD_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn rmsnorm_env_flag(name: &str) -> bool {
+    std::env::var(name).map(|v| v != "0").unwrap_or(false)
+}
+
+/// Resolve the mul arm ONCE per process: the TEMPURA_NO_RMSNORM_MUL_SIMD
+/// bisect (unset/"0" = armed, the standing OnceLock convention) gated by
+/// the host's SIMD class.
+#[cfg(feature = "cpu")]
+fn rmsnorm_mul_arm() -> RmsNormMulArm {
+    let enabled = *RMSNORM_MUL_SIMD_ENABLED
+        .get_or_init(|| !rmsnorm_env_flag("TEMPURA_NO_RMSNORM_MUL_SIMD"));
+    if !enabled {
+        return RmsNormMulArm::Scalar;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") {
+            return RmsNormMulArm::Avx512;
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return RmsNormMulArm::Avx2;
+        }
+    }
+    RmsNormMulArm::Scalar
+}
+
+/// The forced-arm body: the ggml f64-sum + weight-mul with the mul arm
+/// pinned by parameter (in-process bit-exactness proofs; the env wiring
+/// proofs live in the child-process tests).
+#[cfg(feature = "cpu")]
+pub fn rms_norm_mul_rows_forced(
+    arm: RmsNormMulArm,
+    x: &[f32],
+    w: &[f32],
+    out: &mut [f32],
+    n: usize,
+    eps: f32,
+) {
+    assert_eq!(w.len(), n);
+    assert_eq!(x.len(), out.len());
+    assert_eq!(x.len() % n, 0);
+    let n_rows = x.len() / n;
+    let in_place = x.as_ptr() == out.as_ptr();
+    for row in 0..n_rows {
+        let xr = &x[row * n..(row + 1) * n];
+        let yr = &mut out[row * n..(row + 1) * n];
+        // ggml's ggml_float (f64) accumulation -- SCALAR in every arm (the
+        // class; a SIMD f64 sum would reassociate).
+        let sum_sq: f64 = xr.iter().map(|&v| (v * v) as f64).sum();
+        let mean = sum_sq as f32 / n as f32;
+        let scale = 1.0 / (mean + eps).sqrt();
+        match arm {
+            RmsNormMulArm::Scalar => {
+                for i in 0..n {
+                    yr[i] = xr[i] * scale * w[i];
+                }
+            }
+            RmsNormMulArm::Avx2 => {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    if in_place {
+                        scale_mul_avx2(yr, w, scale)
+                    } else {
+                        scale_mul_into_avx2(xr, w, yr, scale)
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = in_place;
+                    for i in 0..n {
+                        yr[i] = xr[i] * scale * w[i];
+                    }
+                }
+            }
+            RmsNormMulArm::Avx512 => {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    if in_place {
+                        scale_mul_avx512(yr, w, scale)
+                    } else {
+                        scale_mul_into_avx512(xr, w, yr, scale)
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = in_place;
+                    for i in 0..n {
+                        yr[i] = xr[i] * scale * w[i];
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "cpu")]
 pub struct CpuRMSNorm;
 
@@ -101,7 +292,14 @@ impl RMSNorm for CpuRMSNorm {
             });
         }
         let x_in = x.to_vec();
-        crate::ggml::ops_llama::rms_norm_mul_rows_f32(&x_in, weight, x, hidden_size, eps);
+        // SCAFFOLD SIMD R3: the mul lever (bit-exact SIMD arm behind the
+        // TEMPURA_NO_RMSNORM_MUL_SIMD bisect; one counter bump per call).
+        let arm = rmsnorm_mul_arm();
+        match arm {
+            RmsNormMulArm::Scalar => RMSNORM_MUL_SCALAR_CALLS.fetch_add(1, Ordering::Relaxed),
+            _ => RMSNORM_MUL_SIMD_CALLS.fetch_add(1, Ordering::Relaxed),
+        };
+        rms_norm_mul_rows_forced(arm, &x_in, weight, x, hidden_size, eps);
         Ok(())
     }
 
@@ -120,7 +318,12 @@ impl RMSNorm for CpuRMSNorm {
             });
         }
         debug_assert_eq!(x.len(), out.len());
-        crate::ggml::ops_llama::rms_norm_mul_rows_f32(x, weight, out, hidden_size, eps);
+        let arm = rmsnorm_mul_arm();
+        match arm {
+            RmsNormMulArm::Scalar => RMSNORM_MUL_SCALAR_CALLS.fetch_add(1, Ordering::Relaxed),
+            _ => RMSNORM_MUL_SIMD_CALLS.fetch_add(1, Ordering::Relaxed),
+        };
+        rms_norm_mul_rows_forced(arm, x, weight, out, hidden_size, eps);
         Ok(())
     }
 }
@@ -562,6 +765,44 @@ mod kani_proofs {
         assert!(row2 < ss_len);
         assert!(col < weight_len);
     }
+
+    /// SCAFFOLD SIMD R3: the SIMD mul arms' loop-index decomposition
+    /// (born-split shard): for every row width the vector blocks and the
+    /// scalar tail partition [0, n) exactly -- no OOB writes, no skipped
+    /// elements. Pure integer arithmetic (the round-9 pattern).
+    #[kani::proof]
+    fn rmsnorm_mul_simd_tail_bounds() {
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= 96);
+
+        // scale_mul_avx512: 32-wide blocks, then 16-wide, then scalar.
+        let mut i = 0usize;
+        while i + 31 < n {
+            assert!(i + 32 <= n, "32-block writes past n");
+            i += 32;
+        }
+        while i + 15 < n {
+            assert!(i + 16 <= n, "16-block writes past n");
+            i += 16;
+        }
+        let avx512_tail_start = i;
+
+        // scale_mul_avx2: 32-wide blocks, then scalar.
+        let mut j = 0usize;
+        while j + 31 < n {
+            assert!(j + 32 <= n, "avx2 32-block writes past n");
+            j += 32;
+        }
+        let avx2_tail_start = j;
+
+        // Both tails start after the last full vector block and the
+        // scalar remainder runs to n exactly (every element written
+        // once, none past the end).
+        assert!(avx512_tail_start <= n);
+        assert!(avx2_tail_start <= n);
+        assert!(avx512_tail_start + 16 > n);
+        assert!(avx2_tail_start + 32 > n);
+    }
 }
 
 #[cfg(test)]
@@ -771,6 +1012,202 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- SCAFFOLD SIMD R3: the mul lever (bit-exact SIMD arm) ----
+
+    fn rmsnorm_r3_fixture(rows: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
+        let x: Vec<f32> = (0..rows * h)
+            .map(|i| (((i as i32 % 97) as f32) / 33.0) - 1.5)
+            .collect();
+        let w: Vec<f32> = (0..h).map(|i| 1.0 + 1e-3 * (i as f32)).collect();
+        (x, w)
+    }
+
+    /// The forced SIMD arms are BIT-EXACT vs the ggml-translation scalar
+    /// body at every shape class (the 8B h=4096, gemma h=1152, sub-lane,
+    /// and tail widths), both the into and in-place forms. SIMD arms run
+    /// only on hosts that probe them (SIGILL discipline).
+    #[test]
+    fn rmsnorm_mul_simd_arms_bit_exact() {
+        #[cfg(target_arch = "x86_64")]
+        let host_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let host_avx2 = false;
+        #[cfg(target_arch = "x86_64")]
+        let host_avx512 =
+            is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq");
+        #[cfg(not(target_arch = "x86_64"))]
+        let host_avx512 = false;
+
+        for &h in &[4096usize, 1152, 128, 33, 8, 5] {
+            let rows = 4usize;
+            let (x, w) = rmsnorm_r3_fixture(rows, h);
+            let mut reference = vec![0.0f32; rows * h];
+            crate::ggml::ops_llama::rms_norm_mul_rows_f32(&x, &w, &mut reference, h, 1e-5);
+
+            for arm in [RmsNormMulArm::Scalar, RmsNormMulArm::Avx2, RmsNormMulArm::Avx512] {
+                if arm == RmsNormMulArm::Avx2 && !host_avx2 {
+                    continue;
+                }
+                if arm == RmsNormMulArm::Avx512 && !host_avx512 {
+                    continue;
+                }
+                let mut out = vec![0.0f32; rows * h];
+                rms_norm_mul_rows_forced(arm, &x, &w, &mut out, h, 1e-5);
+                assert_eq!(out, reference, "arm {arm:?} h={h}: not bit-exact vs scalar");
+                let mut in_place = x.clone();
+                let ip_ptr = in_place.as_mut_ptr();
+                // SAFETY: the in-place form aliases src and dst, which the
+                // borrow checker cannot express; the forced body detects
+                // the aliasing and the sum completes before the mul.
+                unsafe {
+                    rms_norm_mul_rows_forced(
+                        arm,
+                        std::slice::from_raw_parts(ip_ptr as *const f32, rows * h),
+                        &w,
+                        std::slice::from_raw_parts_mut(ip_ptr, rows * h),
+                        h,
+                        1e-5,
+                    );
+                }
+                assert_eq!(
+                    in_place, reference,
+                    "arm {arm:?} h={h} in-place: not bit-exact vs scalar"
+                );
+            }
+        }
+    }
+
+    fn rmsnorm_bisect_child_body() {
+        // The stock CpuRMSNorm dispatch at a fixed above-lane shape:
+        // stock==forced bit-identity per arm + exact counter deltas. The
+        // class is BIT-EXACT, so both children produce IDENTICAL values
+        // -- the counter delta is the arm-served proof and the wiring's
+        // discriminating evidence (the R1-③ interchange pattern).
+        let h = 4096usize;
+        let rows = 8usize;
+        let (x, w) = rmsnorm_r3_fixture(rows, h);
+
+        let s0 = RMSNORM_MUL_SIMD_CALLS.load(Ordering::Relaxed);
+        let c0 = RMSNORM_MUL_SCALAR_CALLS.load(Ordering::Relaxed);
+        let mut stock = vec![0.0f32; rows * h];
+        CpuRMSNorm
+            .forward_into(&x, &w, &mut stock, h, 1e-5)
+            .unwrap();
+        let sd = RMSNORM_MUL_SIMD_CALLS.load(Ordering::Relaxed) - s0;
+        let cd = RMSNORM_MUL_SCALAR_CALLS.load(Ordering::Relaxed) - c0;
+
+        let mut forced_scalar = vec![0.0f32; rows * h];
+        rms_norm_mul_rows_forced(
+            RmsNormMulArm::Scalar,
+            &x,
+            &w,
+            &mut forced_scalar,
+            h,
+            1e-5,
+        );
+        assert_eq!(stock, forced_scalar, "stock != forced scalar");
+
+        #[cfg(target_arch = "x86_64")]
+        let host_simd = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let host_simd = false;
+
+        let bisected = std::env::var("TEMPURA_NO_RMSNORM_MUL_SIMD")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if bisected {
+            assert!(cd >= 1, "bisected child: the scalar arm must serve");
+            assert_eq!(sd, 0, "bisected child: the SIMD arm must not serve");
+        } else if host_simd {
+            assert!(sd >= 1, "armed child on a SIMD host: the SIMD arm must serve");
+            assert_eq!(cd, 0, "armed child on a SIMD host: the scalar arm must not serve");
+            let arm = if cfg!(target_arch = "x86_64")
+                && is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512dq")
+            {
+                RmsNormMulArm::Avx512
+            } else {
+                RmsNormMulArm::Avx2
+            };
+            let mut forced_simd = vec![0.0f32; rows * h];
+            rms_norm_mul_rows_forced(arm, &x, &w, &mut forced_simd, h, 1e-5);
+            assert_eq!(stock, forced_simd, "armed stock != forced SIMD arm");
+        }
+
+        let fp: String = stock.iter().map(|v| format!("{:08x}", v.to_bits())).collect();
+        println!("RMSNORM_BISECT_FP {fp}");
+        println!("RMSNORM_BISECT_COUNTS {sd} {cd}");
+    }
+
+    /// Child half of `rmsnorm_bisect_wiring`; also a live regression test
+    /// of the DEFAULT (armed) arm under a plain suite run.
+    #[test]
+    fn rmsnorm_bisect_child() {
+        rmsnorm_bisect_child_body();
+    }
+
+    #[test]
+    fn rmsnorm_bisect_wiring() {
+        // The OnceLock bisect caches the env on first call, so each arm
+        // needs its own process. Both children prove stock==forced
+        // bit-exactness + counter deltas; the PARENT proves the wiring
+        // non-vacuity: the armed child's SIMD counter must be > 0 (on a
+        // SIMD host) while the bisected child's is exactly 0 -- the
+        // arms SERVED different bodies that produced identical values.
+        let exe = std::env::current_exe().expect("test binary path");
+        let child_name = "rmsnorm::tests::rmsnorm_bisect_child";
+        let envs: [Option<[(&str, &str); 1]>; 2] = [None, Some([("TEMPURA_NO_RMSNORM_MUL_SIMD", "1")])];
+        let mut results = Vec::new();
+        for env in envs.iter() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", child_name, "--nocapture", "--test-threads=1"]);
+            match env {
+                Some(pairs) => {
+                    for (k, v) in pairs {
+                        cmd.env(k, v);
+                    }
+                }
+                None => {
+                    cmd.env_remove("TEMPURA_NO_RMSNORM_MUL_SIMD");
+                }
+            }
+            let out = cmd.output().expect("spawn test binary");
+            assert!(
+                out.status.success(),
+                "child {:?} failed:\nstdout:\n{}\nstderr:\n{}",
+                env,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // The child prints FP and COUNTS on separate lines; take the
+            // FP line only (a whole-tail split would swallow the counts
+            // line and make bit-identical children compare unequal).
+            let fp = stdout
+                .lines()
+                .find(|l| l.contains("RMSNORM_BISECT_FP "))
+                .map(|l| l.split_once("RMSNORM_BISECT_FP ").unwrap().1.trim().to_string())
+                .expect("child printed no fingerprint");
+            let counts = stdout
+                .lines()
+                .find(|l| l.contains("RMSNORM_BISECT_COUNTS "))
+                .map(|l| l.split_once("RMSNORM_BISECT_COUNTS ").unwrap().1.trim().to_string())
+                .expect("child printed no counts");
+            results.push((fp, counts));
+        }
+        // BIT-EXACT class: both children produce the same values.
+        assert_eq!(
+            results[0].0, results[1].0,
+            "armed and bisected fingerprints differ -- the mul lever is NOT bit-exact"
+        );
+        // Non-vacuity: the counter deltas differ (the arms really served
+        // different bodies).
+        assert_ne!(
+            results[0].1, results[1].1,
+            "armed and bisected counter deltas identical -- vacuous wiring"
+        );
     }
 }
 
