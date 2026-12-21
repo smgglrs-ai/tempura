@@ -2445,16 +2445,47 @@ impl Attention for CpuAttention {
     }
 }
 
-/// The ARMED prefill twin as an `Attention` impl (SCAFFOLD SIMD R1-②③):
-/// `par_attention_prefill_forced` with both SIMD levers on, at the host's
-/// widest probed class. A REASSOCIATION-class twin of `CpuAttention`'s
-/// strict `naive_attention` reference — the attention-TENSOR-level
-/// DualPipeline arm and the `VerifiedEquivalent` row cite this type (a
-/// dot-level compare cannot express ③'s per-output-element axpy
-/// accumulation). R1.5 formalizes the full Attention-trait architecture
-/// around the twin; this impl is its first brick.
+/// The R1.5 Attention-trait SELECTOR over the par-prefill twin (SCAFFOLD
+/// SIMD R1-②③ built the twin; R1.5 moves the engine's dispatch INTO the
+/// trait impl). The DELEGATION SHAPE: the plain `forward`'s seq>1 body is
+/// the STOCK `par_attention_prefill` (the env-bisected twin — the armed
+/// ②③ lever arms resolve inside it, behind the TEMPURA_NO_PAR_PREFILL
+/// impl switch below); EVERY other shape — decode (seq==1), the
+/// below-gate prefill fallback, windowed, paged — DELEGATES to
+/// `CpuAttention`'s existing bodies verbatim (no reimplementation; the
+/// delegated arms are bit-identical to the reference by construction, the
+/// armed twin arm is the REASSOCIATION-class banded twin — the
+/// attention-TENSOR-level DualPipeline arm and the `VerifiedEquivalent`
+/// row cite this type; a dot-level compare cannot express ③'s
+/// per-output-element axpy accumulation). This is the construction-site
+/// Attention impl the CPU pipeline serves (`KernelPipeline::cpu_verified`);
+/// every later Attention impl (AVX-512 arms, NEON twins, the R5 hybrid
+/// share) plugs into the same trait + comparator + registry pattern.
 #[cfg(feature = "cpu")]
 pub struct CpuAttentionPrefillTwin;
+
+/// The R1.5 impl switch: TEMPURA_NO_PAR_PREFILL=1 keeps the selector on
+/// `CpuAttention`'s reference bodies at every call (the R1-① bisect,
+/// migrated from the engine call sites); unset or "0" = armed (the
+/// kernels `env_flag` value convention). Cached in a OnceLock — the
+/// bisect children prove the wiring in fresh processes.
+#[cfg(feature = "cpu")]
+pub fn par_prefill_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("TEMPURA_NO_PAR_PREFILL")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// The selector's dispatch counter: one bump per seq>1 plain-attention
+/// call routed to the twin, BEFORE the twin's internal pool gate (the
+/// same point the engine call sites counted at, so the wiring children's
+/// exact-delta semantics carry over unchanged). tp.rs's direct twin
+/// calls do NOT pass through the selector and never bump it.
+#[cfg(feature = "cpu")]
+pub static PAR_PREFILL_DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "cpu")]
 impl Attention for CpuAttentionPrefillTwin {
@@ -2476,24 +2507,12 @@ impl Attention for CpuAttentionPrefillTwin {
         head_dim: usize,
         scale: f32,
     ) -> Result<()> {
-        if seq_len == 1 && batch == 1 {
-            par_attention_decode(
-                q,
-                k,
-                v,
-                output,
-                0,
-                kv_len,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                scale,
-            );
-            return Ok(());
-        }
-        let items = batch * num_heads * seq_len;
-        if items <= 1 || kv_len < 64 {
-            return naive_attention(
+        if seq_len > 1 && par_prefill_enabled() {
+            // The R1-① engine dispatch condition, verbatim: the twin
+            // serves the seq>1 plain full-attention shape; its internal
+            // gate keeps the below-pool shapes on naive_attention.
+            PAR_PREFILL_DISPATCH_CALLS.fetch_add(1, Ordering::Relaxed);
+            par_attention_prefill(
                 q,
                 k,
                 v,
@@ -2506,13 +2525,10 @@ impl Attention for CpuAttentionPrefillTwin {
                 head_dim,
                 scale,
                 None,
-                dot_f32,
             );
+            return Ok(());
         }
-        par_attention_prefill_forced(
-            PrefillDotArm::Simd,
-            PrefillVArm::KvMajorSimd,
-            prefill_simd_class(),
+        CpuAttention.forward(
             q,
             k,
             v,
@@ -2524,9 +2540,7 @@ impl Attention for CpuAttentionPrefillTwin {
             num_kv_heads,
             head_dim,
             scale,
-            None,
-        );
-        Ok(())
+        )
     }
 
     fn forward_windowed(
@@ -2544,44 +2558,7 @@ impl Attention for CpuAttentionPrefillTwin {
         scale: f32,
         window_size: usize,
     ) -> Result<()> {
-        if seq_len == 1 && batch == 1 {
-            let kv_start = kv_len.saturating_sub(window_size);
-            par_attention_decode(
-                q,
-                k,
-                v,
-                output,
-                kv_start,
-                kv_len,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                scale,
-            );
-            return Ok(());
-        }
-        let items = batch * num_heads * seq_len;
-        if items <= 1 || kv_len < 64 {
-            return naive_attention(
-                q,
-                k,
-                v,
-                output,
-                batch,
-                seq_len,
-                kv_len,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                scale,
-                Some(window_size),
-                dot_f32,
-            );
-        }
-        par_attention_prefill_forced(
-            PrefillDotArm::Simd,
-            PrefillVArm::KvMajorSimd,
-            prefill_simd_class(),
+        CpuAttention.forward_windowed(
             q,
             k,
             v,
@@ -2593,9 +2570,47 @@ impl Attention for CpuAttentionPrefillTwin {
             num_kv_heads,
             head_dim,
             scale,
-            Some(window_size),
-        );
-        Ok(())
+            window_size,
+        )
+    }
+
+    fn forward_paged(
+        &self,
+        q: &[f32],
+        k_pages: &[f32],
+        v_pages: &[f32],
+        output: &mut [f32],
+        block_table: &[u32],
+        num_blocks: usize,
+        block_size: usize,
+        batch: usize,
+        seq_len: usize,
+        kv_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<()> {
+        // Delegation, NOT the trait default: the default would gather the
+        // pages and re-enter THIS forward (arming the twin on gathered
+        // paged shapes); CpuAttention's own default gathers and runs its
+        // reference body — the pre-R1.5 paged class, preserved exactly.
+        CpuAttention.forward_paged(
+            q,
+            k_pages,
+            v_pages,
+            output,
+            block_table,
+            num_blocks,
+            block_size,
+            batch,
+            seq_len,
+            kv_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            scale,
+        )
     }
 }
 

@@ -740,6 +740,11 @@ pub struct AttentionConfig {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    /// SCAFFOLD SIMD R1.5: `Some(w)` routes the comparison through
+    /// `Attention::forward_windowed` (the SWA arm) instead of `forward` —
+    /// the coverage a future twin (NEON window arms, the R5 hybrid share)
+    /// plugs its window class into. `None` = the plain arm.
+    pub window: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -2002,32 +2007,70 @@ fn compare_attention_single(
     let mut out_a = vec![0.0f32; out_len];
     let mut out_b = vec![0.0f32; out_len];
 
-    let res_a = a.forward(
-        &q,
-        &k,
-        &v,
-        &mut out_a,
-        cfg.batch,
-        cfg.seq_len,
-        cfg.kv_len,
-        cfg.num_heads,
-        cfg.num_kv_heads,
-        cfg.head_dim,
-        scale,
-    );
-    let res_b = b.forward(
-        &q,
-        &k,
-        &v,
-        &mut out_b,
-        cfg.batch,
-        cfg.seq_len,
-        cfg.kv_len,
-        cfg.num_heads,
-        cfg.num_kv_heads,
-        cfg.head_dim,
-        scale,
-    );
+    // R1.5: windowed rows compare through forward_windowed; the buffers
+    // and shapes are identical to the plain arm (the window only changes
+    // which rows each query attends to).
+    let (res_a, res_b) = if let Some(w) = cfg.window {
+        (
+            a.forward_windowed(
+                &q,
+                &k,
+                &v,
+                &mut out_a,
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                scale,
+                w,
+            ),
+            b.forward_windowed(
+                &q,
+                &k,
+                &v,
+                &mut out_b,
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                scale,
+                w,
+            ),
+        )
+    } else {
+        (
+            a.forward(
+                &q,
+                &k,
+                &v,
+                &mut out_a,
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                scale,
+            ),
+            b.forward(
+                &q,
+                &k,
+                &v,
+                &mut out_b,
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.num_kv_heads,
+                cfg.head_dim,
+                scale,
+            ),
+        )
+    };
 
     if let (Ok(()), Ok(())) = (res_a, res_b) {
         let mad = max_abs_diff(&out_a, &out_b);
@@ -2035,8 +2078,13 @@ fn compare_attention_single(
         let pass = mad <= epsilon;
         KernelTestResult {
             test_name: format!(
-                "attention b={} s={} kv={} h={} d={}",
-                cfg.batch, cfg.seq_len, cfg.kv_len, cfg.num_heads, cfg.head_dim
+                "attention b={} s={} kv={} h={} d={} w={}",
+                cfg.batch,
+                cfg.seq_len,
+                cfg.kv_len,
+                cfg.num_heads,
+                cfg.head_dim,
+                cfg.window.map(|w| w.to_string()).unwrap_or_else(|| "-".into())
             ),
             pass,
             max_abs_diff: mad,
@@ -2369,15 +2417,21 @@ mod tests {
         }
     }
 
-    /// SCAFFOLD SIMD R1-③: the ATTENTION-TENSOR-LEVEL arm -- a dot-level
+    /// SCAFFOLD SIMD R1-③/R1.5: the ATTENTION-TENSOR-LEVEL arm -- a dot-level
     /// compare cannot express the per-output-element axpy accumulation,
     /// so the ③ evidence rides the full attention tensors:
     /// CpuAttention (the strict naive_attention + scalar dot_f32
-    /// reference marker) vs CpuAttentionPrefillTwin (both SIMD levers
-    /// armed). Shapes past the twin's pool gate (kv_len >= 64, items > 1)
-    /// with head_dim >= 64 so both levers are live on every SIMD host
-    /// class, plus one below-gate config where the arms must collapse to
-    /// the reference bit-exactly.
+    /// reference marker) vs CpuAttentionPrefillTwin (the R1.5
+    /// construction-site Attention SELECTOR: its seq>1 plain arm is the
+    /// armed twin at the host's probed class in a clean-env process; the
+    /// TEMPURA_NO_* bisects collapse it onto the reference — the
+    /// fresh-process wiring children own that proof). Shapes past the
+    /// twin's pool gate (kv_len >= 64, items > 1) with head_dim >= 64 so
+    /// both levers are live on every SIMD host class, plus one below-gate
+    /// config where the arms must collapse to the reference bit-exactly.
+    /// Every later Attention impl (AVX-512 arms, NEON twins, the R5
+    /// hybrid share) plugs into this comparator + the VerifiedEquivalent
+    /// registry row with the same shape.
     #[test]
     fn attention_ref_vs_prefill_twin() {
         let runner = DualPipelineRunner::new(1e-4);
@@ -2391,6 +2445,7 @@ mod tests {
                 num_heads: 4,
                 num_kv_heads: 2,
                 head_dim: 128,
+                window: None,
             },
             AttentionConfig {
                 batch: 2,
@@ -2399,6 +2454,7 @@ mod tests {
                 num_heads: 2,
                 num_kv_heads: 2,
                 head_dim: 64,
+                window: None,
             },
             AttentionConfig {
                 batch: 1,
@@ -2407,6 +2463,7 @@ mod tests {
                 num_heads: 4,
                 num_kv_heads: 4,
                 head_dim: 8,
+                window: None,
             },
         ];
         let report = runner.compare_attention(
@@ -2419,15 +2476,87 @@ mod tests {
         // Below the gate the twin collapses to the reference: bit-exact.
         assert_eq!(report.results[2].max_abs_diff, 0.0, "below-gate config must be bit-identical");
         // On a SIMD host the live-lever configs must differ SOMEWHERE
-        // (the arms are real; banded, never 0.0).
+        // (the arms are real; banded, never 0.0) — unless an ambient
+        // bisect env armed the reference class (the OnceLocks cache it;
+        // the fresh-process wiring children own that proof).
+        let env_bisected = [
+            "TEMPURA_NO_PAR_PREFILL",
+            "TEMPURA_NO_ATTN_DOT_SIMD",
+            "TEMPURA_NO_ATTN_V_AXPY",
+            "TEMPURA_NO_ATTN_AVX512",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| v != "0").unwrap_or(false));
         #[cfg(target_arch = "x86_64")]
         {
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && !env_bisected {
                 assert!(
                     report.results[0].max_abs_diff > 0.0 || report.results[1].max_abs_diff > 0.0,
                     "armed twin is bit-identical to the reference on a SIMD host -- vacuous"
                 );
             }
+        }
+    }
+
+    /// SCAFFOLD SIMD R1.5: the DELEGATION pin — the selector's
+    /// non-twin arms (windowed, decode, batch>1 seq==1) DELEGATE to
+    /// CpuAttention's bodies verbatim, so through the trait they must be
+    /// BIT-EXACT vs the reference on every host, env-INDEPENDENTLY (the
+    /// delegated arms never consult the bisect OnceLocks). The windowed
+    /// row is the discriminating one: the pre-R1.5 armed twin carried a
+    /// forced window arm that reassociates on SIMD hosts, so a bit-exact
+    /// window row proves the delegation restructure took.
+    #[test]
+    fn attention_prefill_twin_delegation_bit_exact() {
+        let runner = DualPipelineRunner::new(1e-4);
+        let ref_k = CpuAttention;
+        let opt_k = tempura_kernels::attention::CpuAttentionPrefillTwin;
+        let configs = vec![
+            // windowed seq>1 (the SWA arm), window smaller than kv:
+            AttentionConfig {
+                batch: 1,
+                seq_len: 80,
+                kv_len: 80,
+                num_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                window: Some(32),
+            },
+            // windowed decode shape (seq==1): the windowed decode kernel
+            // arm, also delegated.
+            AttentionConfig {
+                batch: 1,
+                seq_len: 1,
+                kv_len: 96,
+                num_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                window: Some(32),
+            },
+            // batch>1 seq==1: the reference's naive body, delegated
+            // (the twin's dispatch condition is seq>1 only).
+            AttentionConfig {
+                batch: 2,
+                seq_len: 1,
+                kv_len: 96,
+                num_heads: 4,
+                num_kv_heads: 4,
+                head_dim: 32,
+                window: None,
+            },
+        ];
+        let report = runner.compare_attention(
+            "CpuAttention vs CpuAttentionPrefillTwin delegation (R1.5)",
+            &ref_k,
+            &opt_k,
+            &configs,
+        );
+        assert!(report.pass, "delegation arm: {:?}", report.results);
+        for r in &report.results {
+            assert_eq!(
+                r.max_abs_diff, 0.0,
+                "delegated arm must be bit-identical to the reference: {r:?}"
+            );
         }
     }
 

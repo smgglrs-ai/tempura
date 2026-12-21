@@ -9,6 +9,7 @@ pub fn attention_configs() -> Vec<AttentionConfig> {
             num_heads: 4,
             num_kv_heads: 4,
             head_dim: 8,
+            window: None,
         },
         AttentionConfig {
             batch: 1,
@@ -17,6 +18,7 @@ pub fn attention_configs() -> Vec<AttentionConfig> {
             num_heads: 8,
             num_kv_heads: 2,
             head_dim: 16,
+            window: None,
         },
         AttentionConfig {
             batch: 2,
@@ -25,6 +27,7 @@ pub fn attention_configs() -> Vec<AttentionConfig> {
             num_heads: 4,
             num_kv_heads: 4,
             head_dim: 32,
+            window: None,
         },
     ]
 }

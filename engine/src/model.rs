@@ -133,33 +133,14 @@ fn rope_neox_partial(
     }
 }
 
-/// Bisect switch for the parallel prefill attention twin
-/// (`par_attention_prefill`, SCAFFOLD SIMD R1): the (batch, head, seq)
-/// items of a plain multi-token attention are independent, so the twin
-/// partitions them over the inference pool and reproduces
-/// `naive_attention` bit-for-bit per item — the fallback's seq>1 plain
-/// arms route through it when eligible. TEMPURA_NO_PAR_PREFILL=1
-/// restores the scalar reference route at every wired call site.
-fn par_prefill_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // (2026-12-21c: the value convention is now the kernels-side
-    // `env_flag` form — set to "0" means ARMED — so the ②③ lever-bisect
-    // children can pin the R1-① switch armed while bisecting the levers.)
-    *ENABLED.get_or_init(|| {
-        !std::env::var("TEMPURA_NO_PAR_PREFILL")
-            .map(|v| v != "0")
-            .unwrap_or(false)
-    })
-}
-
-// Reachability instrumentation for the two wired arms: the twin is
-// bit-identical to the reference BY CONSTRUCTION, so the bisect
-// child-process tests assert these counters (not output values) to
-// prove the env reaches the dispatch.
-static PAR_PREFILL_F32_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-static PAR_PREFILL_QUANT_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+// SCAFFOLD SIMD R1.5: the parallel-prefill twin's dispatch lives in the
+// Attention-trait selector (`CpuAttentionPrefillTwin`, the pipeline's
+// construction-site attention impl) behind the TEMPURA_NO_PAR_PREFILL
+// OnceLock, with the reachability counter
+// (tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS) bumped at the
+// dispatch point. The R1-① engine-side switch and per-route counters
+// migrated there; the wiring children below measure the kernels-side
+// counter's delta around each forward.
 
 /// Shared single-token attention layer processing (post-GEMV).
 /// Covers: Q-gate extraction, qk_norm, partial RoPE, KV cache append,
@@ -1423,28 +1404,12 @@ where
                                 w,
                             )
                             .unwrap();
-                    } else if seq_len > 1 && par_prefill_enabled() {
-                        // The bit-identical parallel prefill twin (reached
-                        // only past the softcap/windowed arms, so the rows
-                        // are plain full-attention over the contiguous
-                        // cache — the twin's exact TP-side shape).
-                        tempura_kernels::attention::par_attention_prefill(
-                            &q,
-                            &k_cache,
-                            &v_cache,
-                            &mut attn_out,
-                            1,
-                            seq_len,
-                            kv_len,
-                            n_heads,
-                            n_kv_heads,
-                            head_dim,
-                            attn_scale,
-                            None,
-                        );
-                        PAR_PREFILL_F32_CALLS
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
+                        // SCAFFOLD SIMD R1.5: the plain full-attention
+                        // arm is the pipeline's Attention selector —
+                        // seq>1 armed dispatches the parallel prefill
+                        // twin (TEMPURA_NO_PAR_PREFILL=1 restores the
+                        // scalar reference), seq==1 the decode kernel.
                         self.pipeline
                             .attention(
                                 &q,
@@ -2228,8 +2193,15 @@ where
                     )
                     .unwrap();
             } else {
-                self.pipeline
-                    .attention(
+                // SCAFFOLD SIMD R1.5: the gemma-4 route stays on the
+                // EXPLICIT reference kernel — it was never wired to the
+                // twin (R1-① scoped the f32/quantized fallback routes),
+                // and the pipeline's plain arm is now the twin-bearing
+                // selector, so naming CpuAttention here preserves this
+                // route's standing class bit-for-bit. Twin adoption for
+                // gemma-4 is a recorded follow-up (its own gated round).
+                tempura_kernels::attention::CpuAttention
+                    .forward(
                         &q[..seq_len * q_dim],
                         &k_cache,
                         &v_cache,
@@ -7201,36 +7173,37 @@ where
                             0,       // ic_start
                             kv_len,  // ic_end
                         );
-                    } else if seq_len > 1
-                        && session.paged_cache.is_none()
+                    } else if session.paged_cache.is_none()
                         && cfg.layer_sliding_window(layer).is_none()
-                        && par_prefill_enabled()
                     {
-                        // The bit-identical parallel prefill twin. Guards
-                        // mirror the plain rows' shape: contiguous cache
-                        // only (the paged classes keep their own arms —
-                        // gather twin deferred), no SWA layer (the
-                        // quantized route has no window arm to mirror —
-                        // the recorded gemma-3 gap stays untouched).
-                        tempura_kernels::attention::par_attention_prefill(
-                            &q,
-                            &k_cache,
-                            &v_cache,
-                            &mut attn_out[..seq_len * q_dim],
-                            1,
-                            seq_len,
-                            kv_len,
-                            n_heads,
-                            n_kv_heads,
-                            head_dim,
-                            1.0 / (head_dim as f32).sqrt(),
-                            None,
-                        );
-                        PAR_PREFILL_QUANT_CALLS
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else {
+                        // SCAFFOLD SIMD R1.5: the plain contiguous
+                        // full-attention arm is the pipeline's Attention
+                        // selector — seq>1 armed dispatches the parallel
+                        // prefill twin (TEMPURA_NO_PAR_PREFILL=1 the
+                        // scalar reference), seq==1 the decode kernel.
                         self.pipeline
                             .attention(
+                                &q,
+                                &k_cache,
+                                &v_cache,
+                                &mut attn_out[..seq_len * q_dim],
+                                1,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                1.0 / (head_dim as f32).sqrt(),
+                            )
+                            .unwrap();
+                    } else {
+                        // Paged / SWA shapes keep the EXPLICIT reference
+                        // kernel: the twin has no paged or window arm on
+                        // this route (the recorded gemma-3 gap stays
+                        // untouched), and the pipeline's plain arm is now
+                        // the twin-bearing selector.
+                        tempura_kernels::attention::CpuAttention
+                            .forward(
                                 &q,
                                 &k_cache,
                                 &v_cache,
@@ -14394,17 +14367,18 @@ mod tests {
     // BY CONSTRUCTION, so a child's output alone cannot say which arm
     // served it: each child asserts the atomic arm counters directly
     // (0 == bisected, num_layers == default — one hit per attention
-    // layer) and prints a hex fingerprint of its logits bit patterns;
-    // the parent then requires BOTH children rc=0 AND their fingerprints
-    // byte-identical. The 128-token prompt keeps kv_len >= 64 so the
-    // twin's internal naive fallback never engages (non-vacuous
-    // identity). Both wired routes are exercised: the plain-f32 forward
-    // and forward_quantized over typed f32 weights (the fields the R1
-    // fallback serves at seq>1).
+    // layer; R1.5 counts the kernels-side selector dispatch counter,
+    // measured around each forward) and prints a hex fingerprint of its
+    // logits bit patterns; the parent then requires BOTH children rc=0
+    // AND their fingerprints byte-identical. The 128-token prompt keeps
+    // kv_len >= 64 so the twin's internal naive fallback never engages
+    // (non-vacuous identity). Both wired routes are exercised: the
+    // plain-f32 forward and forward_quantized over typed f32 weights
+    // (the fields the R1 fallback serves at seq>1).
     //
     // Same child-process contract as kernels' iq4_bisect pair: the env
-    // caches in a OnceLock inside par_prefill_enabled, so cross-arm
-    // proof requires a second process.
+    // caches in a OnceLock inside the kernels-side selector's
+    // par_prefill_enabled, so cross-arm proof requires a second process.
 
     fn par_prefill_child_logits_fp() -> String {
         fn fp(logits: &[f32]) -> String {
@@ -14447,19 +14421,25 @@ mod tests {
         // f32 route (TransformerModel::forward, plain contiguous cache).
         let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         model.load_weights(&loader).unwrap();
-        let before = PAR_PREFILL_F32_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let before =
+            tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 42);
         let l_f32 = model.forward(&mut s, &prompt);
-        let n_f32 = PAR_PREFILL_F32_CALLS.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let n_f32 = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
 
         // quantized route (forward_quantized over typed f32 weights).
         let qw = crate::weights::QuantizedWeights::new_typed(std::collections::HashMap::new(), loader.tensors.clone());
         let mut qmodel = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
         qmodel.quantized_weights = Some(qw);
-        let before = PAR_PREFILL_QUANT_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let before =
+            tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         let mut sq = InferenceSession::new(&cfg, TraceLevel::Off, 42);
         let l_q = qmodel.forward(&mut sq, &prompt);
-        let n_q = PAR_PREFILL_QUANT_CALLS.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let n_q = tempura_kernels::attention::PAR_PREFILL_DISPATCH_CALLS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
 
         let kd = tempura_kernels::attention::PAR_PREFILL_DOT_SIMD_CALLS
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -14511,16 +14491,16 @@ mod tests {
             // process-global counters; the exact-count proof is the
             // PARENT's isolated child (--exact --test-threads=1).
             assert!(
-                n_f32 >= cfg.num_layers,
+                n_f32 >= cfg.num_layers as u64,
                 "armed f32 route must dispatch every attention layer to the twin"
             );
             assert!(
-                n_q >= cfg.num_layers,
+                n_q >= cfg.num_layers as u64,
                 "armed quantized route must dispatch every attention layer to the twin"
             );
             // The ②③ lever arms: every twin call counted exactly once on
             // ONE dot arm and ONE v arm (isolated child => exact).
-            let par_calls = (n_f32 + n_q) as u64;
+            let par_calls = n_f32 + n_q;
             if exact {
                 assert_eq!(
                     kd + ksd, par_calls,
