@@ -23,8 +23,10 @@
 
 use crate::config::{LayerKind, ModelConfig, Qwen4Extras, Qwen4Ple};
 use crate::deltanet_state::DeltaNetState;
+use crate::ep::EpExchange;
 use crate::model::apply_head_rmsnorm;
 use crate::session::InferenceSession;
+use crate::tp::TpDims;
 use crate::weights::QuantizedWeights;
 use tempura_kernels::rmsnorm::CpuRMSNorm;
 use tempura_kernels::{DeltaNet, RMSNorm};
@@ -230,7 +232,7 @@ fn td_dump(name: &str, x: &[f32]) {
     }
     let n2: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
     eprintln!(
-        "[TQ] {name:<40} n={:<8} norm={:.6} [0]={:.6} [1]={:.6}",
+        "[TQ] {name:<40} n={:<8} norm={:.17e} [0]={:.9e} [1]={:.9e}",
         x.len(),
         n2.sqrt(),
         x.first().copied().unwrap_or(0.0),
@@ -972,6 +974,122 @@ pub(crate) fn ple_gather(
     emb
 }
 
+/// ROUND 30 — the PLE n-gram gather over the ROW-SHARDED table. The
+/// hash ([`ple_row_indices`], [`ple_ctx`]) is replicated — identical
+/// indices on every rank — and each rank dequantizes only the rows its
+/// `[ple_lo, ple_lo+rows_loc)` slice owns (zeros elsewhere); the
+/// COPY GATHER assembles everyone's rows and every (token, head) picks
+/// its row's owner segment. Bit-exact vs [`ple_gather`]: rows are
+/// copies, and the FP8 scale applies AFTER assembly exactly as mono
+/// applies it after the local gather (same elementwise multiply).
+///
+/// The slice geometry is derived from the LOCAL table the shard
+/// carries (block-aligned rows required — the flat-blob mid-block-row
+/// form cannot slice at the raw level; the 35B's head_dim 128 over
+/// IQ4_NL blocks of 32 is aligned, and the crafted tiny configs are
+/// f32).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ple_gather_tp(
+    qw: &QuantizedWeights,
+    ple: &Qwen4Ple,
+    q4state: &mut Qwen4State,
+    token_ids: &[u32],
+    p0: usize,
+    dims: &TpDims,
+    ep: &mut dyn EpExchange,
+) -> Vec<f32> {
+    let m = token_ids.len();
+    q4state.tokens.extend_from_slice(token_ids);
+    let row_elems = ple.n_heads * ple.head_dim;
+    let w = ple.head_dim;
+    let name = "model.per_layer_token_embd.weight";
+    // my row range + the local row count
+    let (ple_lo, rows_loc): (usize, usize);
+    let mut emb = vec![0.0f32; m * row_elems];
+    if let Some((dtype, bytes)) = qw.get_typed(name) {
+        use tempura_kernels::ggml::GgmlType;
+        let bs = dtype.block_size();
+        let tsz = dtype.type_size();
+        assert!(w % bs == 0, "ple_gather_tp: the sharded PLE table must be row-block aligned");
+        let row_bytes = (w / bs) * tsz;
+        rows_loc = bytes.len() / row_bytes;
+        ple_lo = dims.rank as usize * rows_loc;
+        let mut seg = vec![0.0f32; m * row_elems];
+        for t in 0..m {
+            let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
+            let rows = ple_row_indices(ple, &ctx);
+            for hh in 0..ple.n_heads {
+                let r = rows[hh] as usize;
+                if r >= ple_lo && r < ple_lo + rows_loc {
+                    let off = (r - ple_lo) * row_bytes;
+                    let row = tempura_kernels::ggml::dequantize::dequantize_to_f32(
+                        dtype,
+                        &bytes[off..off + row_bytes],
+                        w,
+                    );
+                    let dst = (t * ple.n_heads + hh) * w;
+                    seg[dst..dst + w].copy_from_slice(&row);
+                }
+            }
+        }
+        let world = dims.world as usize;
+        let mut envelope = vec![0.0f32; world * m * row_elems];
+        ep.gather(&seg, &mut envelope)
+            .unwrap_or_else(|e| panic!("ep gather (ple): {e}"));
+        for t in 0..m {
+            let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
+            let rows = ple_row_indices(ple, &ctx);
+            for hh in 0..ple.n_heads {
+                let r = rows[hh] as usize;
+                let owner = (r / rows_loc).min(world - 1);
+                let src = owner * m * row_elems + (t * ple.n_heads + hh) * w;
+                let dst = (t * ple.n_heads + hh) * w;
+                emb[dst..dst + w].copy_from_slice(&envelope[src..src + w]);
+            }
+        }
+    } else if let Some(table) = qw.get_f32(name) {
+        rows_loc = table.len() / w;
+        ple_lo = dims.rank as usize * rows_loc;
+        let mut seg = vec![0.0f32; m * row_elems];
+        for t in 0..m {
+            let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
+            let rows = ple_row_indices(ple, &ctx);
+            for hh in 0..ple.n_heads {
+                let r = rows[hh] as usize;
+                if r >= ple_lo && r < ple_lo + rows_loc {
+                    let src = (r - ple_lo) * w;
+                    let dst = (t * ple.n_heads + hh) * w;
+                    seg[dst..dst + w].copy_from_slice(&table[src..src + w]);
+                }
+            }
+        }
+        let world = dims.world as usize;
+        let mut envelope = vec![0.0f32; world * m * row_elems];
+        ep.gather(&seg, &mut envelope)
+            .unwrap_or_else(|e| panic!("ep gather (ple): {e}"));
+        for t in 0..m {
+            let ctx = ple_ctx(ple, &q4state.tokens, p0 + t);
+            let rows = ple_row_indices(ple, &ctx);
+            for hh in 0..ple.n_heads {
+                let r = rows[hh] as usize;
+                let owner = (r / rows_loc).min(world - 1);
+                let src = owner * m * row_elems + (t * ple.n_heads + hh) * w;
+                let dst = (t * ple.n_heads + hh) * w;
+                emb[dst..dst + w].copy_from_slice(&envelope[src..src + w]);
+            }
+        }
+    } else {
+        panic!("qwen4: PLE table missing");
+    }
+    if let Some(scale) = qw.get_f32("model.per_layer_token_embd.scale") {
+        let s = scale[0];
+        for v in emb.iter_mut() {
+            *v *= s;
+        }
+    }
+    emb
+}
+
 /// The full Qwen4 CPU forward. Returns logits [m * vocab].
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 pub fn forward_qwen4(
@@ -981,7 +1099,7 @@ pub fn forward_qwen4(
     session: &mut InferenceSession,
     token_ids: &[u32],
 ) -> Vec<f32> {
-    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, None)
+    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, None, None)
 }
 
 /// EP round 29 — the expert-parallel CPU forward (v1: MoE sublayers run
@@ -996,7 +1114,38 @@ pub fn forward_qwen4_ep(
     token_ids: &[u32],
     ep: &mut dyn crate::ep::EpExchange,
 ) -> Vec<f32> {
-    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep))
+    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep), None)
+}
+
+/// ROUND 30 — the COMPOSED TP+EP CPU forward: attention sublayers
+/// TP-windowed (q|gate/k/v column-sharded, per-rank KV window, the
+/// attn_out COPY GATHER, replicated o_proj — see [`qsa_sublayer_tp`]),
+/// embedding + PLE table + lm_head row-sharded (see
+/// [`ple_gather_tp`]), MoE sublayers EXPERT-parallel ([`moe_ffn_ep`]),
+/// everything else replicated. Bit-exact vs [`forward_qwen4`] by
+/// construction: every sharded site is column/row-sliced (element-wise
+/// arithmetic preserved) and every cross-rank exchange is a COPY.
+///
+/// CONTRACTS (the caller's): `cfg` is the rank's LOCAL session config
+/// (num_attention_heads == dims.heads_loc, num_kv_heads ==
+/// dims.kv_heads_loc — `local_config`-equivalent), `dims` is the
+/// STAMPED per-rank window ([`crate::tp::stamp_rank_composed`]), and
+/// every sub-collective is called in the SAME order on every rank (the
+/// layer kinds are config-global, so the forward is lockstep).
+pub fn forward_qwen4_ep_tp(
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    q4: &Qwen4Extras,
+    session: &mut InferenceSession,
+    token_ids: &[u32],
+    ep: &mut dyn crate::ep::EpExchange,
+    dims: &TpDims,
+) -> Vec<f32> {
+    debug_assert!(
+        cfg.num_attention_heads == dims.heads_loc && cfg.num_kv_heads == dims.kv_heads_loc,
+        "forward_qwen4_ep_tp: build the session with the LOCAL config"
+    );
+    forward_qwen4_exec(&Q4Exec::cpu(), qw, cfg, q4, session, token_ids, Some(ep), Some(dims))
 }
 
 /// Stage-1 GPU entry (TEMPURA_NO_Q4_GPU=1 bisects to the CPU forward):
@@ -1042,6 +1191,7 @@ pub fn forward_qwen4_on_gpu(
         q4,
         session,
         token_ids,
+        None,
         None,
     )
 }
@@ -1100,6 +1250,7 @@ fn forward_qwen4_exec(
     session: &mut InferenceSession,
     token_ids: &[u32],
     mut ep: Option<&mut dyn crate::ep::EpExchange>,
+    tp: Option<&TpDims>,
 ) -> Vec<f32> {
     let h = cfg.hidden_size;
     let hc = q4.hc;
@@ -1119,12 +1270,42 @@ fn forward_qwen4_exec(
     // -- embedding: hc copies of the token embedding ----------------------
     let t0 = std::time::Instant::now();
     let mut res_hc = vec![0.0f32; m * hc_dim];
-    for (t, &tok) in token_ids.iter().enumerate() {
-        let row = &mut res_hc[t * hc_dim..(t + 1) * hc_dim];
-        qw.embed_token(tok, h, &mut row[..h]);
-        for s in 1..hc {
-            let (first, rest) = row.split_at_mut(h);
-            rest[(s - 1) * h..s * h].copy_from_slice(first);
+    if let Some(dims) = tp {
+        // ROUND 30: vocab-parallel embedding — each rank contributes its
+        // OWNED rows (zeros elsewhere), the copy gather assembles every
+        // rank's segment, each token picks its owner's row. Pure copies:
+        // the picked row IS mono's `embed_token` row, bit-exact.
+        let world = dims.world as usize;
+        let mut seg = vec![0.0f32; m * h];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            let tok = tok as usize;
+            if tok >= dims.vocab_lo && tok < dims.vocab_lo + dims.vocab_loc {
+                qw.embed_token((tok - dims.vocab_lo) as u32, h, &mut seg[t * h..(t + 1) * h]);
+            }
+        }
+        let mut envelope = vec![0.0f32; world * m * h];
+        ep.as_deref_mut()
+            .expect("tp mode requires the EP exchange (the gather handle)")
+            .gather(&seg, &mut envelope)
+            .unwrap_or_else(|e| panic!("ep gather (embedding): {e}"));
+        for (t, &tok) in token_ids.iter().enumerate() {
+            let owner = ((tok as usize) / dims.vocab_loc).min(world - 1);
+            let src = owner * m * h + t * h;
+            let row = &mut res_hc[t * hc_dim..(t + 1) * hc_dim];
+            row[..h].copy_from_slice(&envelope[src..src + h]);
+            for s in 1..hc {
+                let (first, rest) = row.split_at_mut(h);
+                rest[(s - 1) * h..s * h].copy_from_slice(first);
+            }
+        }
+    } else {
+        for (t, &tok) in token_ids.iter().enumerate() {
+            let row = &mut res_hc[t * hc_dim..(t + 1) * hc_dim];
+            qw.embed_token(tok, h, &mut row[..h]);
+            for s in 1..hc {
+                let (first, rest) = row.split_at_mut(h);
+                rest[(s - 1) * h..s * h].copy_from_slice(first);
+            }
         }
     }
     if q4prof::enabled() {
@@ -1140,7 +1321,18 @@ fn forward_qwen4_exec(
     let mut ple_emb: Option<Vec<f32>> = None;
     let t0 = std::time::Instant::now();
     if let Some(ple) = &q4.ple {
-        let emb = ple_gather(qw, ple, &mut q4state, token_ids, p0);
+        let emb = match tp {
+            Some(dims) => ple_gather_tp(
+                qw,
+                ple,
+                &mut q4state,
+                token_ids,
+                p0,
+                dims,
+                ep.as_deref_mut().expect("tp mode requires the EP exchange"),
+            ),
+            None => ple_gather(qw, ple, &mut q4state, token_ids, p0),
+        };
         if std::env::var("TEMPURA_Q4_TD").is_ok() {
             td_dump("ple_embd", &emb);
         }
@@ -1248,20 +1440,38 @@ fn forward_qwen4_exec(
             }
             LayerKind::Attention => {
                 let t0 = std::time::Instant::now();
-                qsa_sublayer(
-                    exec,
-                    qw,
-                    cfg,
-                    q4,
-                    layer,
-                    attn_idx,
-                    &cur,
-                    m,
-                    &positions,
-                    session,
-                    &mut q4state,
-                    &mut block_out,
-                );
+                match tp {
+                    Some(dims) => qsa_sublayer_tp(
+                        exec,
+                        qw,
+                        cfg,
+                        q4,
+                        layer,
+                        attn_idx,
+                        &cur,
+                        m,
+                        &positions,
+                        session,
+                        &mut q4state,
+                        dims,
+                        ep.as_deref_mut().expect("tp mode requires the EP exchange"),
+                        &mut block_out,
+                    ),
+                    None => qsa_sublayer(
+                        exec,
+                        qw,
+                        cfg,
+                        q4,
+                        layer,
+                        attn_idx,
+                        &cur,
+                        m,
+                        &positions,
+                        session,
+                        &mut q4state,
+                        &mut block_out,
+                    ),
+                }
                 if q4prof::enabled() {
                     q4prof::add(q4prof::QSA_HOST, t0);
                 }
@@ -1336,16 +1546,102 @@ fn forward_qwen4_exec(
     let rows = if all { m } else { 1 };
     let last = if all { 0 } else { (m - 1) * h };
     let mut logits = vec![0.0f32; rows * cfg.vocab_size];
-    for r in 0..rows {
-        exec.qmm(
-            qw,
-            &mixed[last + r * h..last + (r + 1) * h],
-            "lm_head.weight",
-            &mut logits[r * cfg.vocab_size..(r + 1) * cfg.vocab_size],
-            1,
-            cfg.vocab_size,
-            h,
-        );
+    match tp {
+        None => {
+            for r in 0..rows {
+                exec.qmm(
+                    qw,
+                    &mixed[last + r * h..last + (r + 1) * h],
+                    "lm_head.weight",
+                    &mut logits[r * cfg.vocab_size..(r + 1) * cfg.vocab_size],
+                    1,
+                    cfg.vocab_size,
+                    h,
+                );
+            }
+            if std::env::var("TEMPURA_Q4_TD").is_ok() {
+                // the same top3 probe as the composed branch — the
+                // near-tie/EOS-flip A/B (mono is the reference chain)
+                let mut v: Vec<(usize, f32)> = logits[..cfg.vocab_size]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| (i, x))
+                    .collect();
+                v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                v.truncate(3);
+                eprintln!(
+                    "[TQ] lm_mono top3 {}",
+                    v.iter().map(|(i, x)| format!("id{i}={x:.9e}")).collect::<Vec<_>>().join(" ")
+                );
+            }
+        }
+        Some(dims) => {
+            // ROUND 30: vocab-parallel lm_head — the rank's `vocab_loc`
+            // rows (each logit element an independent dot over `h`, so
+            // row-slicing preserves every element's arithmetic), the
+            // copy gather assembles the padded row V' in RANK order
+            // (rank-major envelope: [rank][row][col]), truncate the
+            // pad tail (its logits are never read — round 27). The
+            // assembled real prefix is mono's row, bit-exact.
+            let world = dims.world as usize;
+            let vocab_loc = dims.vocab_loc;
+            let vocab_padded = world * vocab_loc;
+            let mut seg = vec![0.0f32; rows * vocab_loc];
+            for r in 0..rows {
+                exec.qmm(
+                    qw,
+                    &mixed[last + r * h..last + (r + 1) * h],
+                    "lm_head.weight",
+                    &mut seg[r * vocab_loc..(r + 1) * vocab_loc],
+                    1,
+                    vocab_loc,
+                    h,
+                );
+            }
+            let mut envelope = vec![0.0f32; world * rows * vocab_loc];
+            ep.as_deref_mut()
+                .expect("tp mode requires the EP exchange")
+                .gather(&seg, &mut envelope)
+                .unwrap_or_else(|e| panic!("ep gather (lm_head): {e}"));
+            let mut padded = vec![0.0f32; rows * vocab_padded];
+            for r in 0..rows {
+                for rank in 0..world {
+                    let src = rank * rows * vocab_loc + r * vocab_loc;
+                    let dst = r * vocab_padded + rank * vocab_loc;
+                    padded[dst..dst + vocab_loc].copy_from_slice(&envelope[src..src + vocab_loc]);
+                }
+            }
+            for r in 0..rows {
+                logits[r * cfg.vocab_size..(r + 1) * cfg.vocab_size]
+                    .copy_from_slice(&padded[r * vocab_padded..r * vocab_padded + cfg.vocab_size]);
+            }
+            if std::env::var("TEMPURA_Q4_TD").is_ok() {
+                // the near-tie flip hunt: this rank's LOCAL slice max vs
+                // the assembled row's winner + its source rank
+                let top3 = |xs: &[f32]| -> Vec<(usize, f32)> {
+                    let mut v: Vec<(usize, f32)> = xs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| (i, x))
+                        .collect();
+                    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                    v.truncate(3);
+                    v
+                };
+                let loc = top3(&seg);
+                eprintln!(
+                    "[TQ] lm_local r{} top3 {}",
+                    dims.rank,
+                    loc.iter().map(|(i, v)| format!("id{}={:.9e}", dims.vocab_lo + i, v)).collect::<Vec<_>>().join(" ")
+                );
+                let tot = top3(&logits[..cfg.vocab_size]);
+                eprintln!(
+                    "[TQ] lm_total r{} top3 {}",
+                    dims.rank,
+                    tot.iter().map(|(i, v)| format!("id{}(r{})={:.9e}", i, i / vocab_loc, v)).collect::<Vec<_>>().join(" ")
+                );
+            }
+        }
     }
     if std::env::var("TEMPURA_Q4_TD").is_ok() {
         td_dump("result_output", &logits[..h.min(logits.len())]);
@@ -1612,6 +1908,265 @@ pub(crate) fn qsa_sublayer(
     exec.qmm(qw, &attn_out, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_dim);
     if td_num3(layer) {
         td_dump("attn_output-3", out);
+    }
+}
+
+/// ROUND 30 — the COMPOSED TP+EP attention sublayer. Differences vs
+/// [`qsa_sublayer`] (each one mono-exact by construction, documented at
+/// the site):
+/// - q|gate / k / v projections read the rank's WINDOW-SLICED tensors
+///   (column channels: output elements are independent dots over `h`,
+///   so slicing the output channel range preserves every element's
+///   arithmetic — the round-23 column-parallel argument). Pad channels
+///   in the window are all-zero ggml blocks (round 28) — dequantized
+///   exact zeros, so pad q/k/v rows are zeros and the pad heads' softmax
+///   is finite (uniform over the pad kv's zero rows);
+/// - the attention loop runs over the LOCAL head window (per-head
+///   compute is head-independent: identical dot/softmax sequences per
+///   head; the local GQA map `kh_loc = hh / group` equals the global
+///   map restricted to the window — the round-28 group-preserving
+///   construction);
+/// - the indexer (raw keys, pooled keys, selection) stays REPLICATED:
+///   its tensors are replicated in every shard and its input is the
+///   identical mixed hidden state, so pools/cells agree on all ranks
+///   with NO synchronization (this is the composed round's core
+///   invariant: every replicated sublayer feeds from identical bytes);
+/// - `attn_out` (the local window's per-head slots) rides the COPY
+///   GATHER ([`EpExchange::gather`]) — envelope segments assemble in
+///   rank order, which IS the global channel order for uniform
+///   windows. The assembled REAL prefix is mono's full `attn_out`;
+/// - o_proj is REPLICATED and runs on the assembled full-width input:
+///   mono's exact GEMM over identical bytes. (Megatron row-parallel
+///   o_proj + a ring allreduce would sum per-window PARTIALS — a
+///   different f32 association than mono's k-ascending contraction,
+///   NOT bit-exact vs mono; the composed v1 chooses mono-exactness.
+///   The allreduce variant is the recorded follow-up with an
+///   order-faithful reference of its own.)
+///
+/// `dims` is the stamped per-rank window; `ep` is the gather handle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qsa_sublayer_tp(
+    exec: &Q4Exec,
+    qw: &QuantizedWeights,
+    cfg: &ModelConfig,
+    q4: &Qwen4Extras,
+    layer: usize,
+    attn_idx: usize,
+    input: &[f32],
+    m: usize,
+    positions: &[u32],
+    session: &mut InferenceSession,
+    q4state: &mut Qwen4State,
+    dims: &TpDims,
+    ep: &mut dyn EpExchange,
+    out: &mut [f32],
+) {
+    debug_assert!(
+        cfg.num_attention_heads == dims.heads_loc && cfg.num_kv_heads == dims.kv_heads_loc,
+        "qsa_sublayer_tp: the session config must be the LOCAL one (local_config equivalent)"
+    );
+    let h = cfg.hidden_size;
+    // local window geometry
+    let heads_env = dims.heads_loc;
+    let kv_env = dims.kv_heads_loc;
+    let head_dim = dims.head_dim;
+    let q_env = heads_env * head_dim;
+    let kv_env_dim = kv_env * head_dim;
+    let group = heads_env / kv_env; // == the global GQA ratio (round 28)
+    let prefix = format!("model.layers.{layer}");
+    let idx_dim = q4.indexer_head_dim;
+    let n_idx_h = q4.indexer_n_heads;
+    let kpool = q4.kpool;
+    let top_pools = q4.indexer_top_k / kpool;
+    let p0 = positions[0] as usize;
+    let rope_dim = cfg.rope_dim.unwrap_or(head_dim);
+    let idx_rope_dim = rope_dim.min(idx_dim);
+    let eps = cfg.layer_norm_eps;
+
+    // -- fused [q | gate] + k/v over the LOCAL channel window ---------
+    let q_name = format!("{prefix}.self_attn.q_proj.weight");
+    let q_cols = qw
+        .typed_out_cols(&q_name, h)
+        .or_else(|| qw.get_f32(&q_name).map(|w| w.len() / h))
+        .unwrap_or(2 * q_env);
+    let has_q_gate = q_cols > q_env;
+    let mut qfull = vec![0.0f32; m * q_cols];
+    exec.qmm(qw, input, &q_name, &mut qfull, m, q_cols, h);
+    let mut q = vec![0.0f32; m * q_env];
+    let mut gate = vec![0.0f32; m * q_env];
+    for t in 0..m {
+        for hh in 0..heads_env {
+            let src = t * q_cols + hh * head_dim * 2;
+            q[t * q_env + hh * head_dim..t * q_env + (hh + 1) * head_dim]
+                .copy_from_slice(&qfull[src..src + head_dim]);
+            gate[t * q_env + hh * head_dim..t * q_env + (hh + 1) * head_dim]
+                .copy_from_slice(&qfull[src + head_dim..src + 2 * head_dim]);
+        }
+    }
+    let mut k = vec![0.0f32; m * kv_env_dim];
+    let mut v = vec![0.0f32; m * kv_env_dim];
+    exec.qmm(qw, input, &format!("{prefix}.self_attn.k_proj.weight"), &mut k, m, kv_env_dim, h);
+    exec.qmm(qw, input, &format!("{prefix}.self_attn.v_proj.weight"), &mut v, m, kv_env_dim, h);
+    if td_num3(layer) {
+        td_dump(&format!("tp_qfull-3 r{}", dims.rank), &qfull);
+        td_dump(&format!("tp_q-3 r{}", dims.rank), &q);
+        td_dump(&format!("tp_k-3 r{}", dims.rank), &k);
+    }
+
+    // -- per-head QK-norm + partial IMROPE (identical per head) --------
+    let qnw = qw.get_f32(&format!("{prefix}.self_attn.q_norm.weight")).unwrap();
+    let knw = qw.get_f32(&format!("{prefix}.self_attn.k_norm.weight")).unwrap();
+    apply_head_rmsnorm(&mut q, qnw, m, heads_env, head_dim, eps);
+    apply_head_rmsnorm(&mut k, knw, m, kv_env, head_dim, eps);
+    imrope_text(&mut q, m, heads_env, head_dim, rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    imrope_text(&mut k, m, kv_env, head_dim, rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
+
+    // -- indexer: REPLICATED (its tensors are in every shard; the
+    //    identical input makes the pools identical on all ranks) ------
+    let mut k_raw = vec![0.0f32; m * idx_dim];
+    exec.qmm(qw, input, &format!("{prefix}.self_attn.indexer_k_proj.weight"), &mut k_raw, m, idx_dim, h);
+    let mut q_idx = vec![0.0f32; m * n_idx_h * idx_dim];
+    exec.qmm(qw, input, &format!("{prefix}.self_attn.indexer_q_proj.weight"), &mut q_idx, m, n_idx_h * idx_dim, h);
+    let iqnw = qw
+        .get_f32(&format!("{prefix}.self_attn.indexer_q_norm.weight"))
+        .unwrap();
+    apply_head_rmsnorm(&mut q_idx, iqnw, m, n_idx_h, idx_dim, eps);
+    imrope_text(&mut q_idx, m, n_idx_h, idx_dim, idx_rope_dim, &q4.rope_sections, positions, cfg.rope_theta, cfg.rope_attn_factor);
+    {
+        let raw = &mut q4state.idx_raw[attn_idx];
+        if raw.len() < (p0 + m) * idx_dim {
+            raw.resize((p0 + m) * idx_dim, 0.0);
+        }
+        for t in 0..m {
+            raw[(p0 + t) * idx_dim..(p0 + t + 1) * idx_dim]
+                .copy_from_slice(&k_raw[t * idx_dim..(t + 1) * idx_dim]);
+        }
+        let iknw = qw
+            .get_f32(&format!("{prefix}.self_attn.indexer_k_norm.weight"))
+            .unwrap();
+        let n_complete = (p0 + m) / kpool;
+        let prev = (q4state.idx_pooled[attn_idx].len() / idx_dim).min(n_complete);
+        let _ = qsa_pool_rows(
+            q4state,
+            attn_idx,
+            prev,
+            n_complete,
+            kpool,
+            idx_dim,
+            iknw,
+            eps,
+            idx_rope_dim,
+            &q4.rope_sections,
+            cfg.rope_theta,
+            cfg.rope_attn_factor,
+        );
+    }
+
+    // -- KV append (the LOCAL window; the session cache is local) ------
+    let cl = cfg.cache_layer_map()[layer].expect("qwen4: attention layer cache slot");
+    session.cache.append_kv(cl, &k, &v, m);
+    let kv_len = session.cache.seq_len + m;
+    let k_cache = session.cache.k_data(cl, kv_len).into_owned();
+    let v_cache = session.cache.v_data(cl, kv_len).into_owned();
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let inv_sqrt_idx = 1.0 / (idx_dim as f32).sqrt();
+    let mut attn_out = vec![0.0f32; m * q_env];
+    let pooled = &q4state.idx_pooled[attn_idx];
+
+    // -- per-head attention over the SELECTED cells (identical cells on
+    //    every rank: the replicated selection) -------------------------
+    for t in 0..m {
+        let rank = p0 + t;
+        let n_visible = (rank + 1) / kpool;
+        let mut scores = vec![f32::NEG_INFINITY; n_visible];
+        for j in 0..n_visible {
+            let poff = j * idx_dim;
+            let mut s = 0.0f32;
+            for hh in 0..n_idx_h {
+                let qoff = t * n_idx_h * idx_dim + hh * idx_dim;
+                let mut dot = 0.0f32;
+                for i in 0..idx_dim {
+                    dot += q_idx[qoff + i] * pooled[poff + i];
+                }
+                if dot > 0.0 {
+                    s += dot;
+                }
+            }
+            scores[j] = s * inv_sqrt_idx;
+        }
+        let cells = qsa_select_cells(&scores, n_visible, kpool, top_pools, rank);
+        for hh in 0..heads_env {
+            let kh = hh / group; // local slot == global map restricted
+            let qoff = t * q_env + hh * head_dim;
+            let mut cell_scores = vec![0.0f32; cells.len()];
+            let mut max_s = f32::NEG_INFINITY;
+            for (ci, &c) in cells.iter().enumerate() {
+                let mut dot = 0.0f32;
+                let koff = c * kv_env_dim + kh * head_dim;
+                for i in 0..head_dim {
+                    dot += q[qoff + i] * k_cache[koff + i];
+                }
+                let sc = dot * scale;
+                cell_scores[ci] = sc;
+                if sc > max_s {
+                    max_s = sc;
+                }
+            }
+            let mut denom = 0.0f32;
+            for cs in cell_scores.iter_mut() {
+                *cs = (*cs - max_s).exp();
+                denom += *cs;
+            }
+            let ooff = t * q_env + hh * head_dim;
+            for i in 0..head_dim {
+                attn_out[ooff + i] = 0.0;
+            }
+            for (ci, &c) in cells.iter().enumerate() {
+                let p = cell_scores[ci] / denom;
+                let voff = c * kv_env_dim + kh * head_dim;
+                for i in 0..head_dim {
+                    attn_out[ooff + i] += p * v_cache[voff + i];
+                }
+            }
+        }
+    }
+    if td_num3(layer) {
+        td_dump(&format!("tp_attn_local-3 r{}", dims.rank), &attn_out);
+    }
+
+    // sigmoid gate per head + the COPY GATHER + replicated o_proj
+    if has_q_gate {
+        for t in 0..m {
+            for hh in 0..heads_env {
+                for d in 0..head_dim {
+                    let g = gate[t * q_env + hh * head_dim + d];
+                    attn_out[t * q_env + hh * head_dim + d] *= sigmoid(g);
+                }
+            }
+        }
+    }
+    let world = dims.world as usize;
+    let mut envelope = vec![0.0f32; world * m * q_env];
+    ep.gather(&attn_out, &mut envelope)
+        .unwrap_or_else(|e| panic!("ep gather (attn L{layer}): {e}"));
+    // assemble the REAL full-width attn_out in global channel order:
+    // uniform windows are rank-ordered and each rank contributes its
+    // real prefix (heads_real * head_dim channels) — pads never read.
+    let q_global = dims.n_heads * head_dim;
+    let mut full = vec![0.0f32; m * q_global];
+    for r in 0..world {
+        // the rank's real channel extent (round 28's prefix rule; the
+        // empty window saturates to 0 — its segment is never read)
+        let real_ch = q_env.min(q_global.saturating_sub(r * q_env));
+        for t in 0..m {
+            let src = r * m * q_env + t * q_env;
+            let dst = t * q_global + r * q_env;
+            full[dst..dst + real_ch].copy_from_slice(&envelope[src..src + real_ch]);
+        }
+    }
+    exec.qmm(qw, &full, &format!("{prefix}.self_attn.o_proj.weight"), out, m, h, q_global);
+    if td_num3(layer) {
+        td_dump(&format!("tp_attn_full-3 r{}", dims.rank), &full);
     }
 }
 

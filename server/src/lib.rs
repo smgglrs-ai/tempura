@@ -475,27 +475,28 @@ pub async fn run_server(args: ServeArgs) {
                 })
                 .expect("spawn tp bootstrap coordinator");
         }
-        let cluster = tp::build_cluster(
-            model_p,
-            args.tp_rank,
-            args.tp_world,
-            args.max_seq_len,
-            &args.tp_coord,
-            args.tp_seg_elems,
-            args.tp_slots,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("Error: --tp-world rank {} failed to start: {e}", args.tp_rank);
-            std::process::exit(1);
-        });
+        let engine =
+            tp::build_tp_cluster(
+                model_p,
+                args.tp_rank,
+                args.tp_world,
+                args.max_seq_len,
+                &args.tp_coord,
+                args.tp_seg_elems,
+                args.tp_slots,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Error: --tp-world rank {} failed to start: {e}", args.tp_rank);
+                std::process::exit(1);
+            });
         tracing::info!(
-            "TP cluster ready: rank {}/{} over the NIXL/UCX ring ({} shards)",
+            "TP cluster ready: rank {}/{} ({} shards)",
             args.tp_rank,
             args.tp_world,
             args.tp_world
         );
         if args.tp_rank > 0 {
-            match tp::run_tp_worker(cluster, &args.tp_ctrl) {
+            match tp::run_tp_worker(engine, &args.tp_ctrl) {
                 Ok(()) => unreachable!("worker loop never returns on success"),
                 Err(e) => {
                     eprintln!("Error: tp worker failed: {e}");
@@ -507,7 +508,11 @@ pub async fn run_server(args: ServeArgs) {
             eprintln!("Error: tp control hub failed: {e}");
             std::process::exit(1);
         });
-        Some(Arc::new(tp::spawn_tp_engine(cluster, hub)))
+        Some(Arc::new(tp::spawn_tp_engine(
+            engine,
+            hub,
+            args.tp_world,
+        )))
     } else {
         None
     };
