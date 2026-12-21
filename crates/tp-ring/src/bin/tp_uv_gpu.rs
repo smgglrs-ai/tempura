@@ -648,24 +648,16 @@ fn run(peer: &str, tcp_port: u16, msg: usize, total_mb: u64, alloc: Alloc) {
         let msg = msg.max(64);
         let iters = (total / msg as u64).max(8);
         for i in 0..5u64 {
+            // plain WRITE (no imm): the probe QPs are RQ-less
             side.qp
-                .post_write(&mut side.cq, Some(i as u32), side.va, side.lkey, msg as u32, peer_va, peer_rkey, i)
+                .post_write(&mut side.cq, None, side.va, side.lkey, msg as u32, peer_va, peer_rkey, i)
                 .expect("warm post");
             while side.cq.poll().expect("poll").is_none() {}
         }
         let t0 = Instant::now();
         for i in 0..iters {
             side.qp
-                .post_write(
-                    &mut side.cq,
-                    Some(i as u32),
-                    side.va,
-                    side.lkey,
-                    msg as u32,
-                    peer_va,
-                    peer_rkey,
-                    i,
-                )
+                .post_write(&mut side.cq, None, side.va, side.lkey, msg as u32, peer_va, peer_rkey, i)
                 .expect("post");
             while side.cq.poll().expect("poll").is_none() {}
         }
