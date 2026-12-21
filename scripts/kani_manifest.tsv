@@ -141,3 +141,10 @@ gpu_rope_thread_decomposition_in_bounds	kernels/src/rope.rs
 rope_theta_cache_index_bounds	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
 rope_theta_arm_no_panic	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
 rope_powf_arm_no_panic	kernels/src/rope.rs	rope_theta_body,cpu_rope_forward_forced
+
+# ---- engine/src/gguf_loader.rs (seeded at the IQ-dequant fix round, 2026-12-21) ----
+gguf_header_parse_in_bounds	engine/src/gguf_loader.rs	from_bytes
+gguf_dequant_q4_0_block_size	engine/src/gguf_loader.rs	dequant_q4_0
+gguf_dequant_q8_0_block_size	engine/src/gguf_loader.rs	dequant_q8_0
+gguf_dequant_q6k_covers_all_256	engine/src/gguf_loader.rs	dequant_q6k
+gguf_dequant_q6k_value_in_range	engine/src/gguf_loader.rs	dequant_q6k
