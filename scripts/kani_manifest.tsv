@@ -148,3 +148,13 @@ gguf_dequant_q4_0_block_size	engine/src/gguf_loader.rs	dequant_q4_0
 gguf_dequant_q8_0_block_size	engine/src/gguf_loader.rs	dequant_q8_0
 gguf_dequant_q6k_covers_all_256	engine/src/gguf_loader.rs	dequant_q6k
 gguf_dequant_q6k_value_in_range	engine/src/gguf_loader.rs	dequant_q6k
+# ---- engine/src/disaggregated.rs, engine/src/pipeline.rs, engine/src/
+# speculative.rs (seeded at first touch, SCAFFOLD SIMD R1.5: the
+# Attention-trait selector round touched these files test-model
+# annotations; these harnesses predate the manifest contract)
+from_transfer_dimensions_consistent	engine/src/disaggregated.rs	
+capped_batch_chunks_valid_for_all_totals	engine/src/pipeline.rs	capped_batch_chunks
+speculative_token_index_in_bounds	engine/src/speculative.rs	generate
+speculative_parallel_arrays_consistent	engine/src/speculative.rs	generate
+residual_distribution_in_bounds_and_normalized	engine/src/speculative.rs	residual_distribution
+acceptance_ratio_bounded	engine/src/speculative.rs	generate
