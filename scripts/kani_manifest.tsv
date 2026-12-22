@@ -109,6 +109,7 @@ alibi_slopes_no_panic	kernels/src/attention.rs	alibi_slopes
 gpu_attention_thread_decomposition_in_bounds	kernels/src/attention.rs	
 paged_decode_row_offset_in_bounds	kernels/src/attention.rs	par_attention_decode_paged
 paged_decode_kv_start_mask_in_bounds	kernels/src/attention.rs	par_attention_decode_paged,decode_one_head_paged
+paged_flash_window_mask_in_bounds	kernels/src/attention.rs	paged_flash_attention
 # ---- kernels/src/ggml/vec_llama.rs (seeded at first touch, SCAFFOLD SIMD
 # R1-② 2026-12-21c: the file's first shard. The SIMD arms are probe-gated
 # machine code and out of kani scope -- their evidence is the C-vector
@@ -129,6 +130,22 @@ argmax_greedy_skips_sampler	engine/src/model.rs	generate
 path_selection_deterministic	engine/src/model.rs	use_persistent_thread_path
 hybrid_models_avoid_persistent_path_without_sqrelu	engine/src/model.rs	use_persistent_thread_path
 cache_layer_map_identity_for_pure_attention	engine/src/model.rs	cache_layer_map
+# ---- engine/src/kv_cache.rs (seeded at first touch, the R4b-surfaced
+# pair's close 2026-12-22d: the file gained the poison-test page
+# accessors; its harnesses predate the manifest contract. The first six
+# mirror KvCache/PagedKvCache methods in this file; the four cutile_*
+# harnesses mirror CutileKvCache methods in engine/src/cutile_kv_cache.rs
+# -- the rows keep each property bound to its mirror site) ----
+reseed_prefix_elems_in_bounds	engine/src/kv_cache.rs	reseed_prefix
+append_kv_offsets_in_bounds	engine/src/kv_cache.rs	append_kv
+k_v_slice_in_bounds	engine/src/kv_cache.rs	k_data,v_data
+paged_block_table_offset_in_bounds	engine/src/kv_cache.rs	append_kv,paged_row_offset
+paged_block_index_in_bounds	engine/src/kv_cache.rs	ensure_blocks_for,append_kv
+remaining_capacity_consistent	engine/src/kv_cache.rs	remaining_capacity
+cutile_mla_pool_width_pow2_pad	engine/src/kv_cache.rs	effective_dims
+cutile_pages_for_tokens_covers	engine/src/kv_cache.rs	pages_for_tokens
+cutile_append_host_offset_in_bounds	engine/src/kv_cache.rs	append_host
+cutile_kv_base_offset_in_bounds	engine/src/kv_cache.rs	kv_base_byte_offset
 # ---- kernels/src/rope.rs (seeded at first touch + the born-split R2
 # shards; SCAFFOLD SIMD R2: the theta-progression arm landed with the
 # per-(pair,token) cache buffer -- the offset arithmetic moved into

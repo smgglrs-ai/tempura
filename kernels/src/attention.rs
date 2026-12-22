@@ -514,6 +514,7 @@ fn paged_flash_attention(
     head_dim: usize,
     scale: f32,
     softcap: f32,
+    window: Option<usize>,
     dot_fn: fn(&[f32], &[f32]) -> f32,
 ) -> Result<()> {
     if block_size == 0 || num_kv_heads == 0 || head_dim == 0 {
@@ -548,6 +549,13 @@ fn paged_flash_attention(
 
             let cache_offset = kv_len - seq_len;
             let causal_limit = cache_offset + s;
+            // SWA window (the naive_attention_ggml mask verbatim — the
+            // R4b pattern threaded to the paged f32 twin): rows below
+            // window_start are masked to -inf, never dereferenced.
+            let window_start = match window {
+                Some(w) if causal_limit >= w => causal_limit - w + 1,
+                _ => 0,
+            };
 
             let mut o_acc = vec![0.0f32; head_dim];
             let mut row_max = f32::NEG_INFINITY;
@@ -557,12 +565,19 @@ fn paged_flash_attention(
             for tile in 0..num_tiles {
                 let tile_start = tile * FLASH_BC;
                 let tile_end = (tile_start + FLASH_BC).min(kv_len);
+                // Whole tiles below window_start are all-masked: the
+                // per-row mask below would leave tile_max at -inf and the
+                // existing guard would skip the tile -- skip it here
+                // before the tile buffer is allocated.
+                if window_start >= tile_end {
+                    continue;
+                }
 
                 let mut tile_max = f32::NEG_INFINITY;
                 let mut tile_scores = vec![0.0f32; tile_end - tile_start];
 
                 for (i, kv_s) in (tile_start..tile_end).enumerate() {
-                    if kv_s > causal_limit {
+                    if kv_s > causal_limit || kv_s < window_start {
                         tile_scores[i] = f32::NEG_INFINITY;
                         continue;
                     }
@@ -660,6 +675,7 @@ impl CpuPagedAttention {
         head_dim: usize,
         scale: f32,
         softcap: f32,
+        window: Option<usize>,
     ) -> Result<()> {
         paged_flash_attention(
             q,
@@ -675,6 +691,7 @@ impl CpuPagedAttention {
             head_dim,
             scale,
             softcap,
+            window,
             dot_f32,
         )
     }
@@ -3301,6 +3318,58 @@ mod kani_proofs {
         }
     }
 
+    /// The f32 PAGED twin's SWA window mask (the R4b surfaced item's
+    /// close): the same `window_start` match body the contiguous
+    /// references carry, plus the tile-level skip. Pure integer,
+    /// concrete dims (the round-9 pattern); the shard mirrors
+    /// `attention_window_mask_in_bounds` for the flash-order body:
+    /// `window_start` never underflows and never exceeds
+    /// `causal_limit`; a tile fully below `window_start` takes the
+    /// skip branch (NO pool dereference, no tile buffer); inside a
+    /// live tile the masked branch writes only `scores[kv_s]`, and
+    /// every UNMASKED kv_s satisfies `kv_s < kv_len` (the pool-envelope
+    /// precondition the entry asserts derive).
+    #[kani::proof]
+    fn paged_flash_window_mask_in_bounds() {
+        const FLASH_BC: usize = 32;
+        const KV_LEN: usize = 37; // ragged vs FLASH_BC (the test shape)
+        const SEQ_LEN: usize = 5;
+
+        let s: usize = kani::any();
+        kani::assume(s < SEQ_LEN);
+        let w: usize = kani::any();
+        kani::assume(w >= 1 && w <= 64);
+
+        let cache_offset = KV_LEN - SEQ_LEN;
+        let causal_limit = cache_offset + s;
+        assert!(causal_limit < KV_LEN);
+
+        let window_start = match Some(w) {
+            Some(w) if causal_limit >= w => causal_limit - w + 1,
+            _ => 0,
+        };
+        assert!(window_start <= causal_limit);
+
+        let tile: usize = kani::any();
+        kani::assume(tile < KV_LEN.div_ceil(FLASH_BC));
+        let tile_start = tile * FLASH_BC;
+        let tile_end = (tile_start + FLASH_BC).min(KV_LEN);
+        if window_start >= tile_end {
+            // the skip branch: nothing is touched
+        } else {
+            let kv_s: usize = kani::any();
+            kani::assume(kv_s >= tile_start && kv_s < tile_end);
+            if kv_s > causal_limit || kv_s < window_start {
+                // masked: scores[kv_s] write only
+                assert!(kv_s < KV_LEN);
+            } else {
+                // live: reaches the paged_row_offset address chain
+                assert!(window_start <= kv_s && kv_s <= causal_limit);
+                assert!(kv_s < KV_LEN);
+            }
+        }
+    }
+
     #[kani::proof]
     fn paged_row_offset_in_bounds() {
         // The tile->page->offset arithmetic of the paged attention
@@ -4075,6 +4144,7 @@ mod tests {
                     head_dim,
                     scale,
                     0.0,
+                    None,
                 )
                 .unwrap();
             for (i, (a, b)) in out.iter().zip(&flash).enumerate() {
@@ -4106,6 +4176,7 @@ mod tests {
                     head_dim,
                     scale,
                     0.0,
+                    None,
                 )
                 .unwrap();
             for (i, (a, b)) in out.iter().zip(&flash).enumerate() {
@@ -4185,6 +4256,7 @@ mod tests {
                 head_dim,
                 scale,
                 cap,
+                None,
             )
             .unwrap();
 
@@ -4212,6 +4284,7 @@ mod tests {
                 head_dim,
                 scale,
                 0.0,
+                None,
             )
             .unwrap();
         let nocap_diff = nocap
@@ -4223,6 +4296,142 @@ mod tests {
             nocap_diff > max_abs,
             "softcap inactive: nocap_diff={nocap_diff} capped_diff={max_abs}"
         );
+    }
+
+    #[test]
+    fn test_paged_attention_window_binds_and_matches_reference() {
+        // The f32 PAGED route's SWA window (the R4b surfaced item, closed
+        // here): forward_paged must APPLY the window — the standing
+        // signature had no window param and attended the FULL cache at
+        // every seq. Legs: (a) banded agreement with the contiguous
+        // windowed reference (CpuAttentionSoftcap::forward_windowed —
+        // the same naive body the engine's contiguous softcap arm now
+        // routes), at a shape where the window BINDS and crosses both
+        // FLASH_BC tile and block boundaries; (b) the POISON
+        // discriminator — out-of-window pool rows are INVISIBLE
+        // bit-exactly, an in-window row is NOT (the standing arm fails
+        // both: full attention reads every row); (c) window=None keeps
+        // the standing full-cache class.
+        let (num_heads, num_kv_heads, head_dim) = (2usize, 1usize, 8usize);
+        let seq_len = 5usize;
+        let kv_len = 37usize;
+        let block_size = 4usize;
+        let window = 11usize;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let cap = 5.0f32;
+
+        let mut s = 0x5EED_u32;
+        let mut nxt = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((s >> 8) & 0xFFFF) as f32 / 65535.0 - 0.5
+        };
+        let q: Vec<f32> = (0..seq_len * num_heads * head_dim).map(|_| nxt()).collect();
+        let k: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+            .map(|_| nxt())
+            .collect();
+        let v: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+            .map(|_| nxt())
+            .collect();
+
+        // Contiguous windowed reference (softcap + window together: the
+        // gemma-2 class the engine's fixed softcap arm serves).
+        let mut ref_win = vec![0.0f32; seq_len * num_heads * head_dim];
+        CpuAttentionSoftcap::new(cap)
+            .forward_windowed(
+                &q, &k, &v, &mut ref_win, 1, seq_len, kv_len, num_heads, num_kv_heads,
+                head_dim, scale, window,
+            )
+            .unwrap();
+        // Full-cache reference (the standing paged class).
+        let mut ref_full = vec![0.0f32; seq_len * num_heads * head_dim];
+        CpuAttentionSoftcap::new(cap)
+            .forward(
+                &q, &k, &v, &mut ref_full, 1, seq_len, kv_len, num_heads, num_kv_heads,
+                head_dim, scale,
+            )
+            .unwrap();
+        // The window must actually BIND at this shape (non-vacuity of
+        // leg (a): the two references differ well beyond the band).
+        let mut ref_gap = 0.0f32;
+        for (a, b) in ref_win.iter().zip(&ref_full) {
+            ref_gap = ref_gap.max((a - b).abs());
+        }
+        assert!(
+            ref_gap > 1e-5,
+            "window never binds at this shape (ref_gap={ref_gap}) -- test is vacuous"
+        );
+
+        // Paged pool over the same values (identity table, padded).
+        let stride = num_kv_heads * head_dim;
+        let num_blocks = kv_len.div_ceil(block_size);
+        let pool_len = num_blocks * block_size * stride;
+        let mut pool = vec![0.0f32; pool_len];
+        pool[..kv_len * stride].copy_from_slice(&k);
+        let mut vpool = vec![0.0f32; pool_len];
+        vpool[..kv_len * stride].copy_from_slice(&v);
+        let ident: Vec<u32> = (0..num_blocks as u32).collect();
+
+        let run = |kp: &[f32], vp: &[f32], win: Option<usize>| -> Vec<f32> {
+            let mut out = vec![0.0f32; seq_len * num_heads * head_dim];
+            CpuPagedAttention
+                .forward_paged(
+                    &q, kp, vp, &ident, block_size, &mut out, seq_len, kv_len, num_heads,
+                    num_kv_heads, head_dim, scale, cap, win,
+                )
+                .unwrap();
+            out
+        };
+
+        // (a) windowed paged vs windowed contiguous: the flash-order
+        // tolerance class (the standing paged-vs-contiguous pin's band).
+        let out_win = run(&pool, &vpool, Some(window));
+        for (i, (a, b)) in out_win.iter().zip(&ref_win).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "windowed paged elem {i}: {a} vs {b} (d={})",
+                (a - b).abs()
+            );
+        }
+
+        // (b) POISON: rows 0..=21 are out-of-window for EVERY query row
+        // (window_start(s) = 22 + s); poisoning them must not move the
+        // output by one bit (the masked branch never dereferences them).
+        let mut kp = pool.clone();
+        let mut vp = vpool.clone();
+        for row in 0..22 {
+            kp[row * stride..(row + 1) * stride].fill(1e30);
+            vp[row * stride..(row + 1) * stride].fill(-1e30);
+        }
+        let out_poison = run(&kp, &vp, Some(window));
+        for (i, (a, b)) in out_poison.iter().zip(&out_win).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "out-of-window poison leaked at elem {i} — the paged window is not applied"
+            );
+        }
+        // In-window row 30 is visible at EVERY query row (22 <= 30 <=
+        // 32 + s for all s): poisoning it must move the output.
+        let mut kp2 = pool.clone();
+        for row in 30..31 {
+            kp2[row * stride..(row + 1) * stride].fill(1e30);
+        }
+        let out_inwin = run(&kp2, &vpool, Some(window));
+        assert_ne!(
+            out_inwin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            out_win.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "in-window poison must be visible — the window test is vacuous otherwise"
+        );
+
+        // (c) window=None: the standing full-cache class.
+        let out_none = run(&pool, &vpool, None);
+        for (i, (a, b)) in out_none.iter().zip(&ref_full).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "full-cache paged elem {i}: {a} vs {b} (d={})",
+                (a - b).abs()
+            );
+        }
     }
 
     #[test]
@@ -4240,8 +4449,9 @@ mod tests {
             1,
             8,
             1.0,
-            0.0, // kv_len 33 needs 3 blocks at bs=16
-        );
+            0.0, // softcap
+            None,
+        ); // kv_len 33 needs 3 blocks at bs=16
         assert!(r.is_err());
     }
 

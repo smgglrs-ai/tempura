@@ -1321,9 +1321,11 @@ where
                     // below) runs the bit-exact decode twin
                     // (par_attention_decode_paged — same values, same op
                     // order); everything else keeps the flash-order online
-                    // softmax + Gemma-2 softcapping of forward_paged
-                    // (tolerance-class vs the contiguous arm, pinned by
-                    // test_paged_forward_matches_contiguous).
+                    // softmax + Gemma-2 softcapping + the SWA window (the
+                    // R4b surfaced item's close: forward_paged threads the
+                    // window — the standing arm dropped it at every seq) of
+                    // forward_paged (tolerance-class vs the contiguous arm,
+                    // pinned by test_paged_forward_matches_contiguous).
                     if seq_len == 1
                         && cfg.attn_logit_softcapping.is_none()
                         && cfg.layer_sliding_window(layer).is_none()
@@ -1362,6 +1364,7 @@ where
                                 head_dim,
                                 attn_scale,
                                 cfg.attn_logit_softcapping.unwrap_or(0.0),
+                                cfg.layer_sliding_window(layer),
                             )
                             .unwrap();
                     }
@@ -1375,21 +1378,46 @@ where
                     let k_cache = session.cache.k_data(cl, kv_len);
                     let v_cache = session.cache.v_data(cl, kv_len);
                     if let Some(cap) = cfg.attn_logit_softcapping {
-                        tempura_kernels::attention::CpuAttentionSoftcap::new(cap)
-                            .forward(
-                                &q,
-                                &k_cache,
-                                &v_cache,
-                                &mut attn_out,
-                                1,
-                                seq_len,
-                                kv_len,
-                                n_heads,
-                                n_kv_heads,
-                                head_dim,
-                                attn_scale,
-                            )
-                            .unwrap();
+                        // The gemma-2 class (softcap + SWA on the same
+                        // layer): the softcap arm must APPLY the window —
+                        // the standing arm took precedence and dropped it
+                        // (the R4b surfaced item; CpuAttentionSoftcap::
+                        // forward_windowed is the same naive body with
+                        // Some(w)).
+                        if let Some(w) = cfg.layer_sliding_window(layer) {
+                            tempura_kernels::attention::CpuAttentionSoftcap::new(cap)
+                                .forward_windowed(
+                                    &q,
+                                    &k_cache,
+                                    &v_cache,
+                                    &mut attn_out,
+                                    1,
+                                    seq_len,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    attn_scale,
+                                    w,
+                                )
+                                .unwrap();
+                        } else {
+                            tempura_kernels::attention::CpuAttentionSoftcap::new(cap)
+                                .forward(
+                                    &q,
+                                    &k_cache,
+                                    &v_cache,
+                                    &mut attn_out,
+                                    1,
+                                    seq_len,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    attn_scale,
+                                )
+                                .unwrap();
+                        }
                     } else if let Some(w) = cfg.layer_sliding_window(layer) {
                         // Interleaved-SWA layers (Gemma-3 5:1, Llama-4 3:1):
                         // causal + window mask. SCAFFOLD SIMD R4: the
@@ -7116,20 +7144,46 @@ where
                             )
                             .unwrap();
                     } else if let Some(ref sc) = softcap_attn {
-                        sc.forward(
-                            &q,
-                            &k_cache,
-                            &v_cache,
-                            &mut attn_out[..seq_len * q_dim],
-                            1,
-                            seq_len,
-                            kv_len,
-                            n_heads,
-                            n_kv_heads,
-                            head_dim,
-                            1.0 / (head_dim as f32).sqrt(),
-                        )
-                        .unwrap();
+                        // The gemma-2 class (softcap + SWA on the same
+                        // layer): the softcap arm must APPLY the window —
+                        // the standing arm took precedence over the SWA
+                        // arm below and dropped it at every seq (the R4b
+                        // surfaced item; forward_windowed is the same
+                        // naive softcap body with Some(w)). Class change
+                        // ONLY at kv_len > window; at window >= kv_len
+                        // the bits are the standing class.
+                        if let Some(w) = cfg.layer_sliding_window(layer) {
+                            sc.forward_windowed(
+                                &q,
+                                &k_cache,
+                                &v_cache,
+                                &mut attn_out[..seq_len * q_dim],
+                                1,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                1.0 / (head_dim as f32).sqrt(),
+                                w,
+                            )
+                            .unwrap();
+                        } else {
+                            sc.forward(
+                                &q,
+                                &k_cache,
+                                &v_cache,
+                                &mut attn_out[..seq_len * q_dim],
+                                1,
+                                seq_len,
+                                kv_len,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                1.0 / (head_dim as f32).sqrt(),
+                            )
+                            .unwrap();
+                        }
                     } else if self.config.hidden_act == crate::config::HiddenAct::SquaredRelu {
                         tempura_kernels::attention::CpuAttentionGgml
                             .forward(
@@ -15265,6 +15319,245 @@ mod tests {
             l_paged.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             l_contig.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             "m>1 windowed gather fallback must be bit-identical to contiguous"
+        );
+    }
+
+    // -- The R4b surfaced pair's close (the f32-paged window + the
+    // softcap-arm window) -----------------------------------------------
+
+    #[test]
+    fn swa_window_paged_f32_softcap() {
+        // The f32 PAGED route must APPLY the SWA window (forward_paged
+        // gained the window param -- the standing arm dropped it at every
+        // seq) and the f32 CONTIGUOUS softcap arm must too (the gemma-2
+        // class: softcap + SWA on the same layer -- the standing softcap
+        // branch took precedence and dropped the window). Config: all 4
+        // layers SWA (pattern 5 > num_layers) + softcap, so every layer
+        // exercises both fixed arms. Paged vs contiguous is the
+        // flash-order TOLERANCE class (1e-5, the standing
+        // test_paged_forward_matches_contiguous band); the POISON legs
+        // are bit-exact within each route.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(5);
+        cfg.attn_logit_softcapping = Some(30.0);
+        cfg.use_f16_kv = false;
+        let loader = RandomWeightLoader::from_config(&cfg, 23);
+
+        // Contiguous baseline (the f32 route: no quantized weights).
+        let mut m_contig = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        m_contig.load_weights(&loader).unwrap();
+        let mut s = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let prompt: Vec<u32> = (0..8u32).collect();
+        let _ = m_contig.forward(&mut s, &prompt);
+        let contig: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| m_contig.forward(&mut s, &[t]))
+            .collect();
+
+        // Paged twin (the f32 route's paged arm; the window BINDS at
+        // every step: kv 9 attends rows 7-8, kv 10 rows 8-9).
+        let mut m_paged = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        m_paged.load_weights(&loader).unwrap();
+        let mut sp = InferenceSession::new_paged(&cfg, 64, 4, TraceLevel::Off, 3);
+        let _ = m_paged.forward(&mut sp, &prompt);
+        let paged: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| m_paged.forward(&mut sp, &[t]))
+            .collect();
+        for (i, (a, b)) in paged.iter().zip(&contig).enumerate() {
+            for (j, (x, y)) in a.iter().zip(b).enumerate() {
+                assert!(
+                    (x - y).abs() < 1e-5,
+                    "f32 paged-vs-contiguous step {i} logit {j}: {x} vs {y} (windowed softcap band exceeded)"
+                );
+            }
+        }
+
+        // POISON (paged route, bit-exact): rows 0..=6 are out-of-window
+        // at BOTH decode steps; poisoning them must not move the output
+        // by one bit (the masked branch never dereferences them).
+        let stride = cfg.num_kv_heads * cfg.head_dim;
+        let mut m_poison = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        m_poison.load_weights(&loader).unwrap();
+        let mut sp2 = InferenceSession::new_paged(&cfg, 64, 4, TraceLevel::Off, 3);
+        let _ = m_poison.forward(&mut sp2, &prompt);
+        {
+            let paged_cache = sp2.paged_cache.as_mut().unwrap();
+            let bs = paged_cache.block_size();
+            let page_stride = paged_cache.page_stride();
+            for l in 0..paged_cache.num_layers() {
+                for t in 0..7 {
+                    let phys = paged_cache
+                        .block_table(l)
+                        .get_block(t / bs)
+                        .unwrap() as usize;
+                    let base = phys * page_stride + (t % bs) * stride;
+                    paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
+                    paged_cache.v_pages_mut(l)[base..base + stride].fill(-1e30);
+                }
+            }
+        }
+        let poisoned: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| m_poison.forward(&mut sp2, &[t]))
+            .collect();
+        for (i, (a, b)) in poisoned.iter().zip(&paged).enumerate() {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "f32 paged step {i}: out-of-window poison leaked — the window is not applied on the paged route"
+            );
+        }
+
+        // Vacuity guard: poisoning the IN-WINDOW row 7 (visible at
+        // step 0) must change the logits.
+        let mut m_inwin = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        m_inwin.load_weights(&loader).unwrap();
+        let mut sp3 = InferenceSession::new_paged(&cfg, 64, 4, TraceLevel::Off, 3);
+        let _ = m_inwin.forward(&mut sp3, &prompt);
+        {
+            let paged_cache = sp3.paged_cache.as_mut().unwrap();
+            let bs = paged_cache.block_size();
+            let page_stride = paged_cache.page_stride();
+            for l in 0..paged_cache.num_layers() {
+                let phys = paged_cache.block_table(l).get_block(7 / bs).unwrap() as usize;
+                let base = phys * page_stride + (7 % bs) * stride;
+                paged_cache.k_pages_mut(l)[base..base + stride].fill(1e30);
+            }
+        }
+        let inwin = m_inwin.forward(&mut sp3, &[17]);
+        assert_ne!(
+            paged[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            inwin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "in-window poison must be visible — the paged window test is vacuous otherwise"
+        );
+
+        // CONTIGUOUS-route poison (the softcap-arm fix's own
+        // discriminator): the same out-of-window poison on the
+        // contiguous cache must be invisible bit-exactly (the standing
+        // softcap arm leaked it -- full attention).
+        let mut s_poison = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = m_contig.forward(&mut s_poison, &prompt);
+        for l in 0..s_poison.cache.k.len() {
+            for row in s_poison.cache.k[l].chunks_mut(stride).take(7) {
+                row.fill(1e30);
+            }
+            for row in s_poison.cache.v[l].chunks_mut(stride).take(7) {
+                row.fill(-1e30);
+            }
+        }
+        let contig_poison: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| m_contig.forward(&mut s_poison, &[t]))
+            .collect();
+        for (i, (a, b)) in contig_poison.iter().zip(&contig).enumerate() {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "f32 contiguous step {i}: out-of-window poison leaked — the softcap arm drops the window"
+            );
+        }
+    }
+
+    #[test]
+    fn swa_softcap_window_quantized() {
+        // The QUANTIZED route's softcap arm must APPLY the SWA window
+        // (the gemma-2 class -- the standing dispatch took the softcap
+        // branch before the SWA branch and ran full attention at every
+        // seq). Discriminator: out-of-window K/V rows INVISIBLE
+        // bit-exactly + in-window rows visible; all 4 layers SWA +
+        // softcap so every layer exercises the fixed arm.
+        let mut cfg = ModelConfig::tiny_test();
+        cfg.num_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.sliding_window = Some(2);
+        cfg.sliding_window_pattern = Some(5);
+        cfg.attn_logit_softcapping = Some(30.0);
+        cfg.use_f16_kv = false;
+        let loader = RandomWeightLoader::from_config(&cfg, 29);
+        let qw = crate::weights::QuantizedWeights::new_typed(
+            std::collections::HashMap::new(),
+            loader.tensors.clone(),
+        );
+        let mut model = TransformerModel::new(cfg.clone(), KernelPipeline::cpu_verified());
+        model.quantized_weights = Some(qw);
+
+        let prompt: Vec<u32> = (0..8u32).collect();
+        let stride = cfg.num_kv_heads * cfg.head_dim;
+
+        // Clean baseline: prefill + two m=1 steps (the window BINDS at
+        // every step).
+        let mut s_clean = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_clean, &prompt);
+        let clean: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| model.forward(&mut s_clean, &[t]))
+            .collect();
+
+        // Poisoned twin: identical prefill, then poison rows 0..=6 (out
+        // of window at BOTH decode steps) of every cache layer.
+        let mut s_poison = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_poison, &prompt);
+        for l in 0..s_poison.cache.k.len() {
+            for row in s_poison.cache.k[l].chunks_mut(stride).take(7) {
+                row.fill(1e30);
+            }
+            for row in s_poison.cache.v[l].chunks_mut(stride).take(7) {
+                row.fill(-1e30);
+            }
+        }
+        let poisoned: Vec<Vec<f32>> = [17u32, 4]
+            .iter()
+            .map(|&t| model.forward(&mut s_poison, &[t]))
+            .collect();
+        for (i, (a, b)) in clean.iter().zip(&poisoned).enumerate() {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "m=1 step {i}: out-of-window poison leaked — the softcap arm drops the SWA window"
+            );
+        }
+
+        // Vacuity guard: the in-window row 7 must be visible.
+        let mut s_inwin = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_inwin, &prompt);
+        for l in 0..s_inwin.cache.k.len() {
+            for row in s_inwin.cache.k[l].chunks_mut(stride).skip(7).take(1) {
+                row.fill(1e30);
+            }
+        }
+        let inwin = model.forward(&mut s_inwin, &[17]);
+        assert_ne!(
+            clean[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            inwin.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "in-window poison must be visible — the softcap window test is vacuous otherwise"
+        );
+
+        // The m>1 softcap+window leg (prefill over a poisoned tail): the
+        // softcap arm applies the window at EVERY seq. Rows 0..=6 stay
+        // out-of-window for the WHOLE m=2 step (positions 8-9 attend
+        // rows 7-9 / 8-9).
+        let mut s_m2 = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_m2, &prompt);
+        for l in 0..s_m2.cache.k.len() {
+            for row in s_m2.cache.k[l].chunks_mut(stride).take(7) {
+                row.fill(1e30);
+            }
+            for row in s_m2.cache.v[l].chunks_mut(stride).take(7) {
+                row.fill(-1e30);
+            }
+        }
+        let m2_poison = model.forward(&mut s_m2, &[17u32, 4]);
+        let mut s_m2c = InferenceSession::new(&cfg, TraceLevel::Off, 3);
+        let _ = model.forward(&mut s_m2c, &prompt);
+        let m2_clean = model.forward(&mut s_m2c, &[17u32, 4]);
+        assert_eq!(
+            m2_poison.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            m2_clean.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "m=2 step: out-of-window poison leaked — the softcap arm drops the window at seq>1"
         );
     }
 
