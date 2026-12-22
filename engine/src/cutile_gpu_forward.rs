@@ -1085,17 +1085,17 @@ fn dequant_q4k_packed_parallel(
         return out;
     }
     let rows_per = n.div_ceil(workers);
+    let mut slice = out.as_mut_slice();
+    let mut lo = 0usize;
     std::thread::scope(|s| {
-        for w in 0..workers {
-            let lo = w * rows_per;
+        while lo < n {
             let hi = (lo + rows_per).min(n);
-            if lo >= hi {
-                break;
-            }
-            let out = &mut out[lo * k..hi * k];
+            let (chunk, rest) = slice.split_at_mut((hi - lo) * k);
+            slice = rest;
             s.spawn(move || {
-                dequant_q4k_rows(packed, u32s_per_block, k_blocks, k, lo, hi, out);
+                dequant_q4k_rows(packed, u32s_per_block, k_blocks, k, lo, hi, chunk);
             });
+            lo = hi;
         }
     });
     out
@@ -11444,10 +11444,11 @@ impl CutileGpuModel {
             }
         }
         cache.tick += 1;
+        let tick = cache.tick;
         cache.bytes += bytes;
         cache.map.insert(
             weight_name.to_string(),
-            F32DequantEntry { w, n, k_pad, bytes, last: cache.tick },
+            F32DequantEntry { w, n, k_pad, bytes, last: tick },
         );
     }
 
