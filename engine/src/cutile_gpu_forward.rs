@@ -3800,7 +3800,18 @@ impl CutileGpuModel {
             Self::maybe_upload(matmul, dw, qw, &q_name, qc, h)?;
             Self::maybe_upload(matmul, dw, qw, &k_name, kv_dim, h)?;
             Self::maybe_upload(matmul, dw, qw, &v_name, kv_dim, h)?;
-            Self::maybe_upload(matmul, dw, qw, &o_name, h, q_dim)?;
+            // ROUND 33: a COMPOSED shard's o_proj is replicated
+            // FULL-WIDTH (the CPU composed engine runs it on the
+            // assembled q_global input) — derive k from the tensor, not
+            // the (window-local) config q_dim (the jobs-list fix's twin;
+            // a config-sized upload poisoned the bridge's f32 map).
+            let o_k = qw
+                .get_typed(&o_name)
+                .map(|(dt, bytes)| (bytes.len() / dt.type_size()) * dt.block_size())
+                .or_else(|| qw.get_f32(&o_name).map(|w| w.len()))
+                .map(|elems| elems / h)
+                .unwrap_or(q_dim);
+            Self::maybe_upload(matmul, dw, qw, &o_name, h, o_k)?;
             let ok = dw.contains_key(&q_name)
                 && dw.contains_key(&k_name)
                 && dw.contains_key(&v_name)
