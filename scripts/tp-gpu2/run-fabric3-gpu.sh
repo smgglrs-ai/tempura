@@ -41,7 +41,7 @@ WORK=$(mktemp -d /tmp/opencode/gpu-fabric3.XXXX)
 # MoE + CPU QSA attention + bridged m=1 decode (the mono reference must
 # not diverge into the res-stack/grouped classes the composed arm cannot
 # reach). See forward_qwen4_ep_tp_on_gpu's doc for the contract.
-CLASS_ENV="TEMPURA_NO_Q4_RES=1 TEMPURA_NO_Q4_QSA_PREFILL=1 TEMPURA_NO_Q4_MOE_PF_FULL_PREFILL=1"
+CLASS_ENV="TEMPURA_NO_Q4_RES=1 TEMPURA_NO_Q4_QSA_PREFILL=1 TEMPURA_NO_Q4_MOE_PF_FULL_PREFILL=1 TEMPURA_NO_Q4_MOE_GROUPED=1"
 if [ -n "${NO_COMPOSITE:-}" ]; then
     WIRE_ENV=""
 else
