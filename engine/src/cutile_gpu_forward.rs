@@ -4355,7 +4355,16 @@ impl CutileGpuModel {
         // the packed form instead of 2.1GB of f32 every token (~21% of ITL,
         // nsys 2026-10-29) and saves ~1.6GB VRAM. Unquantized heads keep the
         // f32 dequant path.
-        try_proj("lm_head.weight".to_string(), vocab, h)?;
+        // ROUND 33: a COMPOSED shard carries only this rank's vocab ROW
+        // RANGE (vocab-parallel lm_head, round 30) — derive n from the
+        // tensor itself; the monolithic upload keeps the config's vocab.
+        // (A config-sized read of the sharded tensor was the stage-1
+        // bring-up's dequantize assert.)
+        let lm_n = qw
+            .typed_out_cols("lm_head.weight", h)
+            .or_else(|| qw.get_f32("lm_head.weight").map(|w| w.len() / h))
+            .unwrap_or(vocab);
+        try_proj("lm_head.weight".to_string(), lm_n, h)?;
 
         // TEMPURA_NO_MXFP4=1 skips MXFP4 tiling of the Q4K/BF16 projections so
         // the batch decode graph dispatches the original Q4K/Q6K GEMV kernels
