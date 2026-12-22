@@ -195,6 +195,24 @@ probe + drivers under /data/iqbench/scaffold-r3-*.)**
   tiled-GEMM lane (89% of the chunk is qmm) + the gemma windowed re-arm.
   PUSHED: origin/scaffold-r1 e0de5d7 + 02db024 + 3d9103d + 54feab7 +
   7ee2b13 + this entry.
+- **(7) PROTOCOL-CORRECTION ADDENDUM (appended 2026-12-22b, the owner's
+  direction — history above stays as written):** the "true-quiet" bar
+  (sustained load <1.0) this round's composite A/B chased is WRONG for
+  this hardware — fishtank is 16 cores/32 threads, load 1.0 is ~3%
+  utilization — and it produced an artificially favorable headline
+  across the wave: our 88.22/88.45 pp512 records were measured at
+  ambient 0.16 (empty box) while llama's standing 74.08/370.07 were
+  recorded at ambient 3.3-4.0 (the IQ-2a records). The honest
+  apples-to-apples reading is our ~68-71 tok/s class (reproduced at
+  ambient 2.0-3.8 in R1.5/R3) vs their ~74 — NEAR-PARITY, not 1.19x;
+  the 88-class is the empty-box artifact. The R3 A/B verdict above is
+  UNCHANGED by this (it was arm-vs-arm at comparable ambient); the
+  round's "strict re-pair never got its window" note is hereby MOOT —
+  the window it waited for is the artifact's window. The amended
+  protocol (measure at a recorded ambient, compare at matched ambient,
+  no absolute load bar) + the definitive re-measurement land in the
+  2026-12-22b entry. The R1.5 PENDING leg (the true-quiet composite
+  driver) is CANCELED by the amendment.
 
 
 **STATUS 2026-12-21f (branch `scaffold-r1` — SCAFFOLD SIMD R1.5 CLOSED: THE

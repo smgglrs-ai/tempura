@@ -36,6 +36,31 @@ parallelize (the tiled driver) and every scaffold op is single-threaded.
   construction, TP round-26 reference (fingerprint 5fbf433ef1a48679 preserved
   EXACTLY through it), wired ONLY in tp.rs + the dead graph-prefill.
 
+## The measurement-protocol calibration (AMENDED 2026-12-22, the owner's correction)
+
+The R1-era "true-quiet" bar (sustained load <1.0 before measuring) is WRONG
+for this hardware and produced an artificially favorable headline: fishtank
+is a 16-core/32-thread box, so load 1.0 is ~3% utilization. The wave's
+88.22/88.45 pp512 composite was measured at ambient 0.16 (an empty box),
+while llama's standing 74.08 (SIMD-only) / 370.07 (tiled) were recorded at
+ambient 3.3-4.0 (the IQ-2a entry's records). The honest apples-to-apples
+comparison at MATCHED ambient is our ~68-71 tok/s class (reproduced at
+ambient 2.0-3.8 across R1.5/R3) vs their ~74 — NEAR-PARITY, not 1.19x.
+
+The protocol from here on:
+- **Measure at a recorded ambient — any load, just record it** (1-min
+  loadavg before/at/after each arm). No quiet-window chasing, no absolute
+  load bar: a bar that only an empty box passes selects for the empty-box
+  number.
+- **Compare at matched ambient.** Absolute numbers at ambient ~0.2 and
+  ambient ~3.5 are different measurements of the same code; foreign load
+  steals cores from the 16-thread memory-bound pool directly (measured
+  2026-12-21f: 23% under the standing class at ambient 2.1).
+- The standing honest composite record is **~70 tok/s pp512 at moderate
+  ambient** (the 68.18-70.78 band) vs llama's ~74 at its recorded ambient
+  3.3-4.0; the 88-class stands as the empty-box artifact that overstates
+  the gap.
+
 ## The rounds (measured-prize x admission-easiness)
 
 - **R1 — PREFILL ATTENTION (~47 s prize), three levers:**
@@ -85,9 +110,26 @@ parallelize (the tiled driver) and every scaffold op is single-threaded.
   elementwise scope. The projected ~0.3-0.5 s collapsed to ~90 ms
   banked; the phantom inventory is recorded with numbers in the
   2026-12-22 status entry.
-- **R4 — DECODE COMPOSITE: measure before building** (llama's own tg128
-  on this box is 8.45 tok/s — the ceiling may be low). One protocol run
-  (tg128, 3 reps, quiet), then decide.
+- **R4 — THE GEMMA WINDOWED RE-ARM (2026-12-22, executed; the R3 audit's
+  next-ladder recommendation):** gemma-3-1b's 21 local (SWA) layers ran
+  naive single-threaded attention = ~43% of its pp512 chunk (0.159 s/layer,
+  the R3 probe). The selector's `forward_windowed` seq>1 body now routes
+  through the twin's window path (the SAME armed ②③ levers + window
+  slicing; window >= kv_len never binds, so the pp512 numerics are pure
+  parallelization), behind the SAME TEMPURA_NO_PAR_PREFILL bisect with its
+  own windowed-dispatch counter; the engine's f32 + quantized SWA prefill
+  arms route through the selector. FINDING SURFACED ON THE WAY: the
+  quantized route's SWA prefill DROPPED the window (the recorded
+  "quantized-decode SWA" gap) — the re-arm applies the true window there,
+  a class change at kv_len > window on BOTH arms (see the 2026-12-22b
+  status entry); m=1 decode keeps the standing arms (the recorded gap).
+  Gates: the windowed bisect child pair (counter delta + band), the
+  kernel-verify windowed re-arm comparator row, the born-split window-mask
+  Kani shard, the gemma pp512 before/after A/B at recorded ambient, and
+  the pd-quality gemma four-arm gate with re-recorded anchors.
+- **R4 (original numbering) — DECODE COMPOSITE: measure before building**
+  (llama's own tg128 on this box is 8.45 tok/s — the ceiling may be low).
+  One protocol run (tg128, 3 reps, recorded ambient), then decide.
 - **R5 — hybrid attention share** (the 27B's softmax layers): rides R1's
   twin. Not its own round.
 
@@ -97,9 +139,13 @@ The scalar CpuDeltaNet recurrence (the 27B's other half — a chunked-state
 redesign, its own future wave); mla.rs/gemma4/qwen4 host paths (assert-not-
 diverge only); the broken graph-prefill (stays dead; R1 lowers its value);
 m>1 hybrid CPU paths; the residual ~8-10 s untiled-by-recipe GEMV aggregate
-(IQ-3's lane); the gemma-3 WINDOWED-NOT-PARALLEL gap (R3's audit finding —
+(IQ-3's lane); ~~the gemma-3 WINDOWED-NOT-PARALLEL gap (R3's audit finding —
 21 local layers × naive single-threaded attention = ~43% of gemma's pp512
-chunk; R1-scope work, the twin already accepts `window`).
+chunk; R1-scope work, the twin already accepts `window`)~~ — CLOSED by the
+R4 re-arm above (2026-12-22); the gemma-3 m=1 windowed-DECODE gap (the
+standing recorded gap — the m=1 SWA window is still not applied on the
+quantized route) and the gemma-4 windowed route (explicit CpuAttention per
+R1.5, its own gated round) stay open.
 
 **NEON scaffold-twin reconnaissance (R3 queue item, read-only 2026-12-22 —
 what the GB10 a772 leg would need):** the aarch64 SIMD inventory today is
