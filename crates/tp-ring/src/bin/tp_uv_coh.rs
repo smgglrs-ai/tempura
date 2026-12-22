@@ -107,20 +107,20 @@ const PTX: &str = r#"
 )
 {
   .reg .b64 %rb, %ri, %rn64, %rk, %v, %rr;
-  .reg .u32 %rn;
+  .reg .u32 %rn, %rr32;
   .reg .pred %p;
   ld.param.u64 %rb, [buf];
   ld.param.u32 %rn, [n];
   ld.param.u64 %rk, [k];
-  ld.param.u32 %rr, [rank];
+  ld.param.u32 %rr32, [rank];
+  cvt.u64.u32 %rr, %rr32;
   cvt.u64.u32 %rn64, %rn;
-  shl.u64 %rr, %rr, 48;
+  shl.u64 %rr, %rr, 24;
   mov.u64 %ri, 0;
 LOOP:
   setp.ge.u64 %p, %ri, %rn64;
   @%p bra DONE;
   add.u64 %v, %rk, %ri;
-  shl.u64 %rr, %rr, 24;
   add.u64 %v, %v, %rr;
   st.global.u64 [%rb], %v;
   add.u64 %rb, %rb, 8;
