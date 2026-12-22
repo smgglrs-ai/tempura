@@ -5059,7 +5059,21 @@ impl CutileGpuModel {
                         jobs.push((qn, q_cols, h));
                         jobs.push((format!("{p}.self_attn.k_proj.weight"), kv_dim, h));
                         jobs.push((format!("{p}.self_attn.v_proj.weight"), kv_dim, h));
-                        jobs.push((format!("{p}.self_attn.o_proj.weight"), h, q_dim));
+                        // ROUND 33: o_proj is REPLICATED FULL-WIDTH in a
+                        // composed shard (the CPU composed engine runs it on
+                        // the assembled q_global input — qsa_sublayer_tp) —
+                        // derive k from the TENSOR, not the (window-local)
+                        // config q_dim. A config-sized upload of the
+                        // full-width weight transposed it (the stage-1
+                        // bring-up's to_device_padded panic).
+                        let on = format!("{p}.self_attn.o_proj.weight");
+                        let o_k = qw
+                            .get_typed(&on)
+                            .map(|(dt, bytes)| (bytes / dt.type_size()) * dt.block_size())
+                            .or_else(|| qw.get_f32(&on).map(|w| w.len()))
+                            .map(|elems| elems / h)
+                            .unwrap_or(q_dim);
+                        jobs.push((on, h, o_k));
                         jobs.push((format!("{p}.self_attn.indexer_k_proj.weight"), idx_dim, h));
                         jobs.push((
                             format!("{p}.self_attn.indexer_q_proj.weight"),
