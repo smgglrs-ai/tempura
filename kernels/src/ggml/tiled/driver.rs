@@ -59,7 +59,7 @@
 
 use super::microtile::run_microtile_scalar_iq4xs;
 use super::tile::{MICRO, TILE_K, TILE_ROWS, TileAcc, TileSrc0, TileSrc1};
-use super::unpack::{unpack_iq4_xs, unpack_src1_q8_k_contig, NB_IQ4_XS};
+use super::unpack::{unpack_iq4_xs_best, unpack_src1_q8_k_contig, NB_IQ4_XS};
 use crate::ggml::blocks::{cast_blocks, BlockIQ4XS, BlockQ8K};
 use crate::ggml::GgmlType;
 
@@ -312,7 +312,7 @@ pub fn mul_mat_q_tiled_forced(
                             window_span_blocks(n_win, kblocks, 0),
                         )
                     };
-                    unpack_iq4_xs(w_win, kblocks, n_win, &mut ws.t0);
+                    unpack_iq4_xs_best(w_win, kblocks, n_win, &mut ws.t0);
                     zero_pad_t0_tail(&mut ws.t0, n_win);
 
                     // SAFETY: base row0*kblocks, span (m_win-1)*kblocks +

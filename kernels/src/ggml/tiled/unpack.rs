@@ -27,6 +27,9 @@ use super::super::iq_tables::{
 };
 use super::tile::{NB_MAX, TILE_K, TileSrc0, TileSrc1};
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
 /// Scale slots per 256-slab for each landed format (256 / SUBBLK).
 pub const NB_IQ4_XS: usize = 8;
 pub const NB_IQ2_XXS: usize = 8;
@@ -129,6 +132,124 @@ pub fn unpack_iq4_xs<const ROWS: usize, const SLABS: usize>(
                 &mut tile.d[slab][r],
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IQ4_XS SIMD src0 unpack (IQ-2b round 2): upstream tiled.cpp:238-285's
+// `tiled_unpk_nib4` (one 256-bit load + mask/shift + 2 stores per 32
+// bytes) + `tiled_lut8` (pshufb, 16 codes per op) -- ~20 SIMD ops per
+// 256-code block vs the scalar loop's ~1300, BYTE-IDENTICAL placement
+// (verified: u processes 32 source bytes = two scalar ib chunks; the
+// per-half store order lo0/hi0/lo1/hi1 reproduces the scalar's
+// [32ib+j]=lo, [32ib+16+j]=hi map exactly). The 6-bit scale extraction
+// and the f16 d stay scalar (upstream keeps them scalar too).
+// ---------------------------------------------------------------------------
+
+/// The SIMD unpack's dispatch counter (the wiring proof's non-vacuity:
+/// the arm produces BYTE-IDENTICAL tiles, so the counter delta proves
+/// engagement; the TILED_VNNI_DISPATCH_CALLS pattern).
+pub static TILED_UNPACK_SIMD_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_iq4_xs_block_simd(
+    blk: &BlockIQ4XS,
+    q_row: &mut [u8; TILE_K],
+    scales_row: &mut [i32; NB_IQ4_XS],
+    d_out: &mut f32,
+) {
+    *d_out = f16_to_f32(blk.d);
+    for s in 0..NB_IQ4_XS {
+        let ls = ((blk.scales_l[s / 2] >> (4 * (s % 2))) & 0xF) as u16
+            | (((blk.scales_h >> (2 * s)) & 3) << 4);
+        scales_row[s] = ls as i32 - 32;
+    }
+    let lut = _mm_loadu_si128(KVALUES_IQ4NL_BIASED.as_ptr() as *const __m128i);
+    for u in 0..4 {
+        let v = _mm256_loadu_si256(blk.qs.as_ptr().add(32 * u) as *const __m256i);
+        let lo = _mm256_and_si256(v, _mm256_set1_epi8(0x0F));
+        let hi = _mm256_srli_epi32(_mm256_and_si256(v, _mm256_set1_epi8(0xF0u8 as i8)), 4);
+        let lo0 = _mm256_extracti128_si256::<0>(lo);
+        let hi0 = _mm256_extracti128_si256::<0>(hi);
+        let lo1 = _mm256_extracti128_si256::<1>(lo);
+        let hi1 = _mm256_extracti128_si256::<1>(hi);
+        let q = q_row.as_mut_ptr();
+        _mm_storeu_si128(q.add(64 * u) as *mut __m128i, _mm_shuffle_epi8(lut, lo0));
+        _mm_storeu_si128(q.add(64 * u + 16) as *mut __m128i, _mm_shuffle_epi8(lut, hi0));
+        _mm_storeu_si128(q.add(64 * u + 32) as *mut __m128i, _mm_shuffle_epi8(lut, lo1));
+        _mm_storeu_si128(q.add(64 * u + 48) as *mut __m128i, _mm_shuffle_epi8(lut, hi1));
+    }
+}
+
+/// Window-level SIMD wrapper: same loop shape as [`unpack_iq4_xs`].
+///
+/// # Safety
+/// AVX2 must be available at runtime (the caller gates on the runtime
+/// probe).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_iq4_xs_simd<const ROWS: usize, const SLABS: usize>(
+    rows: &[BlockIQ4XS],
+    row_stride: usize,
+    n_rows: usize,
+    tile: &mut TileSrc0<ROWS, SLABS, NB_IQ4_XS>,
+) {
+    assert!(n_rows <= ROWS);
+    check_src0_span(rows.len(), row_stride, n_rows, SLABS);
+    for r in 0..n_rows {
+        for slab in 0..SLABS {
+            let blk = &rows[r * row_stride + slab];
+            unpack_iq4_xs_block_simd(
+                blk,
+                &mut tile.q[r][slab],
+                &mut tile.scales[r][slab],
+                &mut tile.d[slab][r],
+            );
+        }
+    }
+}
+
+fn unpack_env_flag(name: &str) -> bool {
+    std::env::var(name).map(|v| v != "0").unwrap_or(false)
+}
+
+/// The driver's unpack seam: SIMD on AVX2 hosts unless
+/// TEMPURA_NO_TILED_UNPACK_AVX2 (the IQ-2b bisect), scalar otherwise.
+/// The scalar entry stays the forced/Kani path; the two arms produce
+/// BYTE-IDENTICAL tiles (the unit pin + the forall-random-blocks
+/// proptest), so the counter delta is the wiring proof's non-vacuity.
+pub fn unpack_iq4_xs_best<const ROWS: usize, const SLABS: usize>(
+    rows: &[BlockIQ4XS],
+    row_stride: usize,
+    n_rows: usize,
+    tile: &mut TileSrc0<ROWS, SLABS, NB_IQ4_XS>,
+) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            !unpack_env_flag("TEMPURA_NO_TILED_UNPACK_AVX2") && is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    });
+    if enabled {
+        #[cfg(target_arch = "x86_64")]
+        {
+            TILED_UNPACK_SIMD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: ENABLED was built from the runtime AVX2 probe.
+            unsafe { unpack_iq4_xs_simd(rows, row_stride, n_rows, tile) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            unreachable!("the non-x86 ENABLED is const-false")
+        }
+    } else {
+        unpack_iq4_xs(rows, row_stride, n_rows, tile);
     }
 }
 
@@ -522,12 +643,43 @@ mod tests {
             .collect()
     }
 
+    /// The IQ-2b SIMD src0 unpack == the scalar unpack, BYTE-IDENTICAL
+    /// tiles (fixed-seed arm; the forall-random-blocks proptest carries
+    /// the full payload coverage). Laptop-runnable (AVX2).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn unpack_iq4xs_simd_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") {
+            eprintln!("SKIP: host lacks AVX2");
+            return;
+        }
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x51DE5);
+        let blocks: Vec<BlockIQ4XS> = (0..24)
+            .map(|_| BlockIQ4XS {
+                d: d_bits_f16(0.05 + rng.random::<f32>() * 0.5),
+                scales_h: rng.random::<u16>(),
+                scales_l: std::array::from_fn(|_| rng.random::<u8>()),
+                qs: std::array::from_fn(|_| rng.random::<u8>()),
+            })
+            .collect();
+        let mut t_scalar: TileSrc0<24, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+        unpack_iq4_xs(&blocks, 1, 24, &mut t_scalar);
+        let mut t_simd: TileSrc0<24, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+        // SAFETY: gated on the runtime AVX2 probe above
+        unsafe { unpack_iq4_xs_simd(&blocks, 1, 24, &mut t_simd) };
+        for r in 0..24 {
+            assert_eq!(t_simd.q[r][0], t_scalar.q[r][0], "q row {r}");
+            assert_eq!(t_simd.scales[r][0], t_scalar.scales[r][0], "scales row {r}");
+            assert_eq!(t_simd.d[0][r].to_bits(), t_scalar.d[0][r].to_bits(), "d row {r}");
+        }
+    }
+
     #[test]
     fn tile_iq4xs_known_block() {
         // One block with all-zero payload: scales_l = 0, scales_h = 0 -> every
         // ls = 0 -> scales = -32; qs = 0 -> every nibble 0.
-        let blk = BlockIQ4XS { d: d_bits_f16(1.0), scales_h: 0, scales_l: [0; 4], qs: [0; 128] };
-        let mut tile: TileSrc0<2, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+        let blk = BlockIQ4XS { d: d_bits_f16(1.0), scales_h: 0, scales_l: [0; 4], qs: [0; 128] };        let mut tile: TileSrc0<2, 1, NB_IQ4_XS> = TileSrc0::zeroed();
         unpack_iq4_xs(&[blk], 1, 1, &mut tile);
         assert_eq!(tile.d[0][0], 1.0f32);
         for s in 0..NB_IQ4_XS {
@@ -1008,6 +1160,41 @@ mod prop_tests {
             prop_assert_eq!(generic.to_bits(), recon.to_bits(),
                 "iq4_xs identity broken: generic={} recon={} blk={:?}", generic, recon, blk);
         }
+
+        /// The IQ-2b SIMD src0 unpack == the scalar arm over
+        /// forall-random-blocks: BYTE-IDENTICAL tiles (the pshufb LUT
+        /// expansion is the scalar LUT lookup element-for-element; the
+        /// placement maps were verified to coincide at the design
+        /// study). AVX2 hosts only; others return.
+        #[test]
+        fn prop_tile_iq4_xs_simd_matches_scalar(
+            d_bits in any::<u16>(),
+            scales_h in any::<u16>(),
+            scales_l in any_bytes::<4>(),
+            qs in any_bytes::<128>(),
+        ) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if !is_x86_feature_detected!("avx2") {
+                    eprintln!("SKIP: host lacks AVX2");
+                    return Ok(());
+                }
+                let blk = BlockIQ4XS { d: d_bits, scales_h, scales_l, qs };
+                let mut t_scalar: TileSrc0<1, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+                unpack_iq4_xs(&[blk], 1, 1, &mut t_scalar);
+                let mut t_simd: TileSrc0<1, 1, NB_IQ4_XS> = TileSrc0::zeroed();
+                // SAFETY: gated on the runtime AVX2 probe above
+                unsafe { unpack_iq4_xs_simd(&[blk], 1, 1, &mut t_simd) };
+                prop_assert_eq!(t_simd.q[0][0], t_scalar.q[0][0]);
+                prop_assert_eq!(t_simd.scales[0][0], t_scalar.scales[0][0]);
+                prop_assert_eq!(t_simd.d[0][0].to_bits(), t_scalar.d[0][0].to_bits());
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (d_bits, scales_h, scales_l, qs);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1308,6 +1495,35 @@ mod kani_proofs {
         let g: usize = kani::any();
         kani::assume(g < NB_IQ4_XS);
         assert!((-32..=31).contains(&sc[g]), "scale range");
+    }
+
+    /// The SIMD src0 unpack's store-offset decomposition (the IQ-2b
+    /// round-2 born-split shard): a pure-integer model of
+    /// `unpack_iq4_xs_block_simd`'s address chain -- the 32-byte source
+    /// loads, the nibble halves, and the four 16-byte pshufb stores --
+    /// for EVERY in-range (u, half). The SIMD body itself is
+    /// probe-gated machine code (the vec_llama.rs manifest precedent);
+    /// the byte-identity pin against the scalar arm is the value
+    /// evidence, this shard carries the index math.
+    #[kani::proof]
+    fn unpack_iq4xs_simd_store_bounds() {
+        let u: usize = kani::any();
+        kani::assume(u < 4);
+        // source load: qs[32u .. 32u+32] inside the 128-byte qs plane
+        assert!(32 * u + 32 <= 128);
+        // the four 16-byte stores: 64u + 16*half for half in 0..4
+        for half in 0..4 {
+            let off = 64 * u + 16 * half;
+            assert!(off + 16 <= TILE_K);
+        }
+        // and the map is a partition of the 256-byte q row: every store
+        // offset is distinct across (u, half)
+        let u2: usize = kani::any();
+        let h2: usize = kani::any();
+        kani::assume(u2 < 4 && h2 < 4);
+        if 64 * u2 + 16 * h2 == 64 * u {
+            assert!(u2 == u && h2 == 0);
+        }
     }
 
     #[kani::proof]

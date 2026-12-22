@@ -31,6 +31,6 @@ pub use tile::{
 pub use unpack::{
     unpack_iq2_s, unpack_iq2_s_block, unpack_iq2_xs, unpack_iq2_xs_block, unpack_iq2_xxs,
     unpack_iq2_xxs_block, unpack_iq3_s, unpack_iq3_s_block, unpack_iq3_xxs, unpack_iq3_xxs_block,
-    unpack_iq4_xs, unpack_iq4_xs_block, unpack_src1_q8_k, KVALUES_IQ4NL_BIASED, NB_IQ2_S,
-    NB_IQ2_XS, NB_IQ2_XXS, NB_IQ3_S, NB_IQ3_XXS, NB_IQ4_XS,
+    unpack_iq4_xs, unpack_iq4_xs_best, unpack_iq4_xs_block, unpack_src1_q8_k, KVALUES_IQ4NL_BIASED,
+    NB_IQ2_S, NB_IQ2_XS, NB_IQ2_XXS, NB_IQ3_S, NB_IQ3_XXS, NB_IQ4_XS,
 };
