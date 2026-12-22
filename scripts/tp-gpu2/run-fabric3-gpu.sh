@@ -51,10 +51,14 @@ fi
 check_gpu_free() {
     local host=$1
     local busy
-    busy=$(ssh -o ConnectTimeout=8 "$host" "nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l" 2>/dev/null || echo "?")
+    if [ "$host" = localhost ]; then
+        busy=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l)
+    else
+        busy=$(ssh -o ConnectTimeout=8 "$host" "nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l" 2>/dev/null || echo "?")
+    fi
     [ "$busy" = "0" ] || { echo "GPU on $host has $busy compute processes — standing one-instance rule"; exit 1; }
 }
-check_gpu_free localhost 2>/dev/null || check_gpu_free gx10-9b99.local
+check_gpu_free localhost
 check_gpu_free "$R1"
 check_gpu_free "$R2"
 
