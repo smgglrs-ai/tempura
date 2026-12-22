@@ -47,6 +47,11 @@ if [ -n "${NO_COMPOSITE:-}" ]; then
 else
     WIRE_ENV="TEMPURA_WIRE_COMPOSITE=1"
 fi
+# Panic backtraces passthrough (the shard-geometry hunt).
+if [ -n "${RUST_BACKTRACE:-}" ]; then
+    WIRE_ENV="$WIRE_ENV RUST_BACKTRACE=$RUST_BACKTRACE"
+    CLASS_ENV="$CLASS_ENV RUST_BACKTRACE=$RUST_BACKTRACE"
+fi
 
 check_gpu_free() {
     local host=$1
