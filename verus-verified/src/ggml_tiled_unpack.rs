@@ -725,6 +725,13 @@ proof fn joint_walk(qs: Seq<u8>, q8: Seq<i8>, g: int, e: int)
         let j = e - 16;
         let byte = 16 * g + j;
         assert(32 * g + e < 256) by (nonlinear_arith) requires 0 <= g < 8, 16 <= e < 32;
+        // IQ-3 note: the explicit index equalities below pin the term
+        // unfold's argument equality (e == 16 + j) that the automation
+        // carried implicitly before the dpbusd NS=1 additions shifted the
+        // file's global trigger selection -- the banked authoring lesson
+        // (make the index chain local, don't lean on global automation).
+        assert(e == 16 + j);
+        assert(32 * g + e == 32 * g + 16 + j);
         iq4xs_tile_code_eq_kvalue_hi(qs, g, j);
         assert((iq4xs_tile_code(qs, 32 * g + 16 + j) as int - 128)
             == kvalues_iq4nl((qs[byte] >> 4) as int));
@@ -1110,10 +1117,10 @@ proof fn slab_bound_walk(qs: Seq<u8>, sl4: Seq<u8>, sh: u16, q8: Seq<i8>, g: int
 /// sum of b[e] * q[e] where b holds the BIASED u8 codes (w + 128) and q
 /// the i8 q8_K activations.
 spec fn dpbusd_biased_dot(b: Seq<u8>, q: Seq<i8>, e: int) -> int
-    recommends b.len() == 32, q.len() == 32, 0 <= e <= 32,
-    decreases 32 - e,
+    recommends b.len() == q.len(), b.len() == 32 || b.len() == 16, 0 <= e <= b.len(),
+    decreases b.len() - e,
 {
-    if e >= 32 {
+    if e >= b.len() {
         0
     } else {
         b[e] as int * q[e] as int + dpbusd_biased_dot(b, q, e + 1)
@@ -1123,10 +1130,10 @@ spec fn dpbusd_biased_dot(b: Seq<u8>, q: Seq<i8>, e: int) -> int
 /// The debiased dot (the scalar/AVX2 arms' corr): sum of
 /// (b[e] - 128) * q[e].
 spec fn dpbusd_debiased_dot(b: Seq<u8>, q: Seq<i8>, e: int) -> int
-    recommends b.len() == 32, q.len() == 32, 0 <= e <= 32,
-    decreases 32 - e,
+    recommends b.len() == q.len(), b.len() == 32 || b.len() == 16, 0 <= e <= b.len(),
+    decreases b.len() - e,
 {
-    if e >= 32 {
+    if e >= b.len() {
         0
     } else {
         (b[e] as int - 128) * q[e] as int + dpbusd_debiased_dot(b, q, e + 1)
@@ -1135,7 +1142,7 @@ spec fn dpbusd_debiased_dot(b: Seq<u8>, q: Seq<i8>, e: int) -> int
 
 /// The activation code sum over [lo, hi).
 spec fn q8_sum_range(q: Seq<i8>, lo: int, hi: int) -> int
-    recommends q.len() == 32, 0 <= lo <= hi <= 32,
+    recommends q.len() == 32 || q.len() == 16, 0 <= lo <= hi <= q.len(),
     decreases hi - lo,
 {
     if lo >= hi {
@@ -1148,7 +1155,7 @@ spec fn q8_sum_range(q: Seq<i8>, lo: int, hi: int) -> int
 /// Range additivity: the sum over [lo, hi) splits at mid.
 proof fn q8_sum_range_split(q: Seq<i8>, lo: int, mid: int, hi: int)
     requires
-        q.len() == 32, 0 <= lo <= mid <= hi <= 32,
+        0 <= lo <= mid <= hi <= q.len(),
     ensures
         q8_sum_range(q, lo, hi) == q8_sum_range(q, lo, mid) + q8_sum_range(q, mid, hi),
     decreases mid - lo,
@@ -1162,13 +1169,13 @@ proof fn q8_sum_range_split(q: Seq<i8>, lo: int, mid: int, hi: int)
 
 /// The induction step: the identity at suffix e implies it at e-1 (the
 /// debiased product's distributivity over the leading term).
-proof fn dpbusd_bias_correction_step(b: Seq<u8>, q: Seq<i8>, e: int)
+proof fn dpbusd_bias_correction_step(b: Seq<u8>, q: Seq<i8>, e: int, n: int)
     requires
-        b.len() == 32, q.len() == 32, 1 <= e <= 32,
-        dpbusd_biased_dot(b, q, e) - 128 * q8_sum_range(q, e, 32)
+        b.len() == n, q.len() == n, 1 <= e <= n,
+        dpbusd_biased_dot(b, q, e) - 128 * q8_sum_range(q, e, n)
             == dpbusd_debiased_dot(b, q, e),
     ensures
-        dpbusd_biased_dot(b, q, e - 1) - 128 * q8_sum_range(q, e - 1, 32)
+        dpbusd_biased_dot(b, q, e - 1) - 128 * q8_sum_range(q, e - 1, n)
             == dpbusd_debiased_dot(b, q, e - 1),
     decreases e,
 {
@@ -1179,24 +1186,24 @@ proof fn dpbusd_bias_correction_step(b: Seq<u8>, q: Seq<i8>, e: int)
     let qe = q[e - 1] as int;
     assert(dpbusd_biased_dot(b, q, e - 1) == be * qe + dpbusd_biased_dot(b, q, e));
     assert(dpbusd_debiased_dot(b, q, e - 1) == (be - 128) * qe + dpbusd_debiased_dot(b, q, e));
-    assert(q8_sum_range(q, e - 1, 32) == qe + q8_sum_range(q, e, 32));
+    assert(q8_sum_range(q, e - 1, n) == qe + q8_sum_range(q, e, n));
     assert(be * qe - 128 * qe == (be - 128) * qe) by (nonlinear_arith);
 }
 
 /// The walk driver: the identity at suffix e propagates down to 0.
-proof fn dpbusd_bias_correction_walk(b: Seq<u8>, q: Seq<i8>, e: int)
+proof fn dpbusd_bias_correction_walk(b: Seq<u8>, q: Seq<i8>, e: int, n: int)
     requires
-        b.len() == 32, q.len() == 32, 0 <= e <= 32,
-        dpbusd_biased_dot(b, q, e) - 128 * q8_sum_range(q, e, 32)
+        b.len() == n, q.len() == n, 0 <= e <= n,
+        dpbusd_biased_dot(b, q, e) - 128 * q8_sum_range(q, e, n)
             == dpbusd_debiased_dot(b, q, e),
     ensures
-        dpbusd_biased_dot(b, q, 0) - 128 * q8_sum_range(q, 0, 32)
+        dpbusd_biased_dot(b, q, 0) - 128 * q8_sum_range(q, 0, n)
             == dpbusd_debiased_dot(b, q, 0),
     decreases e,
 {
     if e > 0 {
-        dpbusd_bias_correction_step(b, q, e);
-        dpbusd_bias_correction_walk(b, q, e - 1);
+        dpbusd_bias_correction_step(b, q, e, n);
+        dpbusd_bias_correction_walk(b, q, e - 1, n);
     }
 }
 
@@ -1230,7 +1237,26 @@ proof fn dpbusd_bias_correction(b: Seq<u8>, q: Seq<i8>)
     assert(dpbusd_biased_dot(b, q, 32) == 0);
     assert(dpbusd_debiased_dot(b, q, 32) == 0);
     assert(q8_sum_range(q, 32, 32) == 0);
-    dpbusd_bias_correction_walk(b, q, 32);
+    dpbusd_bias_correction_walk(b, q, 32, 32);
+}
+
+/// The SUBBLK=16 variant (IQ-3, the iq2_xs/iq2_s class): the identity
+/// over a 16-element subblock with ONE per-16 activation sum (NS=1 --
+/// the dpbusd band's bias32 loads a single group's bsums, not two).
+/// The same distributivity; the same exactness bounds (the raw dot
+/// <= 16 * 255 * 128 = 522_240 << i32::MAX).
+proof fn dpbusd_bias_correction_ns1(b: Seq<u8>, q: Seq<i8>)
+    requires
+        b.len() == 16,
+        q.len() == 16,
+    ensures
+        dpbusd_biased_dot(b, q, 0) - 128 * q8_sum_range(q, 0, 16)
+            == dpbusd_debiased_dot(b, q, 0),
+{
+    assert(dpbusd_biased_dot(b, q, 16) == 0);
+    assert(dpbusd_debiased_dot(b, q, 16) == 0);
+    assert(q8_sum_range(q, 16, 16) == 0);
+    dpbusd_bias_correction_walk(b, q, 16, 16);
 }
 
 } // verus!
