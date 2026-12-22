@@ -307,6 +307,30 @@ pub trait A2aWire {
     fn flush_grace(&mut self, _ms: u64) -> Result<(), A2aError> {
         Ok(())
     }
+
+    /// ROUND 34 — the ZERO-COPY frame post: `fill` writes the frame
+    /// bytes ([FRAME_HEAD header][ids][rows] — see [`fill_frame`])
+    /// DIRECTLY into the wire's own send slots (the composite pages the
+    /// NIC DMAs) via a [`FrameWriter`] slot stream — eliminating the
+    /// intermediate frame Vec, the per-segment chunk, and the slot
+    /// memcpy of the copy path. The transport's 24-B segment header is
+    /// written and posted by the IMPLEMENTATION before `fill` runs; the
+    /// wire protocol, segmentation, and tags are UNCHANGED — this is
+    /// where the bytes come FROM, not how they move. Returns Ok(true)
+    /// when the direct path was taken; Ok(false) = unsupported shape
+    /// (the caller falls back to `post` with a materialized frame —
+    /// byte-identical). `frame_len` must equal
+    /// `frame_len(ids.len(), row_elems)`.
+    fn post_direct(
+        &mut self,
+        dst: u32,
+        meta: u64,
+        frame_len: usize,
+        fill: &mut dyn FnMut(&mut FrameWriter) -> Result<(), A2aError>,
+    ) -> Result<bool, A2aError> {
+        let _ = (dst, meta, frame_len, fill);
+        Ok(false)
+    }
 }
 
 /// In-process full-mesh A2A: one mpsc channel per (src, dst) pair, so a
@@ -350,6 +374,7 @@ impl MemA2aWorld {
                     .collect(),
                 cursor: 0,
                 outstanding: 0,
+                direct: false,
                 bytes_posted: 0,
                 bytes_recv: 0,
             })
@@ -364,6 +389,11 @@ pub struct MemA2a {
     rxs: Vec<std::sync::mpsc::Receiver<(u64, Vec<u8>)>>,
     cursor: usize,
     outstanding: usize,
+    /// ROUND 34: exercise the driver's direct arm over a scratch buffer
+    /// (the in-process zero-copy twin — pins the fill-written frame
+    /// byte-identical to frame_bytes end to end). Default false = the
+    /// copy arm keeps its standing coverage.
+    pub direct: bool,
     pub bytes_posted: u64,
     pub bytes_recv: u64,
 }
@@ -374,7 +404,50 @@ impl MemA2a {
     }
 }
 
+/// The in-process slot stream: ONE scratch segment sized to the frame —
+/// `advance` never fires mid-frame, `finish` is a no-op (the assembled
+/// bytes post as one channel message after `fill`).
+struct MemScratch {
+    buf: Vec<u8>,
+}
+
+impl SendSlotStream for MemScratch {
+    fn current(&mut self) -> Result<SendSeg, A2aError> {
+        Ok(SendSeg { host: self.buf.as_mut_ptr(), dev: 0, len: self.buf.len() })
+    }
+    fn advance(&mut self, _written: usize) -> Result<(), A2aError> {
+        unreachable!("MemScratch is a single full-frame segment")
+    }
+    fn finish(&mut self, _pending: usize) -> Result<(), A2aError> {
+        Ok(())
+    }
+}
+
 impl A2aWire for MemA2a {
+    fn post_direct(
+        &mut self,
+        dst: u32,
+        meta: u64,
+        frame_len: usize,
+        fill: &mut dyn FnMut(&mut FrameWriter) -> Result<(), A2aError>,
+    ) -> Result<bool, A2aError> {
+        if !self.direct {
+            return Ok(false);
+        }
+        let mut scratch = MemScratch { buf: vec![0u8; frame_len] };
+        let written = {
+            let mut fw = FrameWriter::new(&mut scratch)?;
+            fill(&mut fw)?;
+            fw.written()
+        };
+        if written != frame_len {
+            return Err(A2aError(format!(
+                "mem a2a direct fill wrote {written} B, expected {frame_len} B"
+            )));
+        }
+        self.post(dst, &scratch.buf, meta)?;
+        Ok(true)
+    }
     fn post(&mut self, dst: u32, frame: &[u8], meta: u64) -> Result<(), A2aError> {
         // channel index = src*world + dst (matches `split`'s receive sets)
         let idx = self.rank as usize * self.world + dst as usize;
@@ -475,11 +548,166 @@ impl A2aCtx {
 }
 
 /// One outbound dispatch group: token ids + their rows (a logical unit;
-/// the driver frames it).
+/// the driver frames it). ROUND 34: `rows` is a [`RowsSource`] — the
+/// classic contiguous buffer, or a GATHER spec the zero-copy post
+/// satisfies straight from the caller's activation slice (the engine's
+/// dispatch no longer materializes a per-peer rows Vec).
 pub struct DispatchGroup<'g> {
     pub dst: u32,
     pub ids: &'g [u32],
-    pub rows: &'g [f32],
+    pub rows: RowsSource<'g>,
+}
+
+/// The payload rows of a dispatch group.
+#[derive(Clone, Copy)]
+pub enum RowsSource<'g> {
+    /// `ids.len() * row_elems` CONTIGUOUS f32 rows (the classic form;
+    /// combine chain groups pass the accumulator, gather passes the
+    /// segment).
+    Contig(&'g [f32]),
+    /// The payload is GATHERED: row i = `input[ids[i] * row_elems ..
+    /// ][.. row_elems]` — the dispatch home-row assembly, satisfied
+    /// in-place by the zero-copy post (no intermediate Vec).
+    Gather { input: &'g [f32], row_elems: usize },
+}
+
+impl<'g> RowsSource<'g> {
+    /// Payload BYTES the frame header must announce (frame_bytes' 
+    /// `rows.len() * 4` term, per source).
+    pub fn payload_bytes(&self, n_ids: usize) -> usize {
+        match self {
+            RowsSource::Contig(rows) => rows.len() * 4,
+            RowsSource::Gather { row_elems, .. } => n_ids * row_elems * 4,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 34 — the zero-copy frame post (the send-path copy elimination)
+// ---------------------------------------------------------------------------
+
+/// One send-slot view: the SAME composite pages the NIC DMAs, in both
+/// accessors — `host` (the CPU's coherent write path) and `dev` (the
+/// SM-facing VA; a kernel may be the writer, fenced by
+/// `cuStreamSynchronize` before the slot posts — the COH-R protocol).
+/// `dev == 0` when the bind is CPU-only (kernels must not touch).
+#[derive(Clone, Copy, Debug)]
+pub struct SendSeg {
+    pub host: *mut u8,
+    pub dev: u64,
+    pub len: usize,
+}
+
+/// The slot sequence [`FrameWriter`] pulls as it fills: `current` is the
+/// slot being written, `advance(written)` posts it (transport-defined)
+/// and gates + exposes the next, `finish()` posts the final partially-
+/// written slot. ONE slot at a time keeps the copy path's streaming
+/// backpressure discipline exactly: a slot is never written before its
+/// previous occupant is reported consumed by the peer, never posted
+/// before it is fully written.
+pub trait SendSlotStream {
+    fn current(&mut self) -> Result<SendSeg, A2aError>;
+    /// Post the slot `written` bytes were just written into; expose the
+    /// next. Only called while MORE frame bytes remain (the next slot
+    /// exists by construction).
+    fn advance(&mut self, written: usize) -> Result<(), A2aError>;
+    /// Post the final partially-written slot (no next slot to expose).
+    /// `pending` = bytes written into the current slot not yet posted
+    /// (zero when the frame ended exactly on a posted slot boundary).
+    fn finish(&mut self, pending: usize) -> Result<(), A2aError>;
+}
+
+/// The frame-layout cursor over a [`SendSlotStream`]: `write` lands the
+/// bytes DIRECTLY in the wire's send slots — no intermediate frame Vec,
+/// no per-segment chunk, no slot memcpy (the copy path's three payload
+/// crossings). The WIRE's own 24-B segment header is NOT part of this
+/// stream (the transport writes and posts it before `fill` runs).
+pub struct FrameWriter<'a> {
+    stream: &'a mut dyn SendSlotStream,
+    seg: SendSeg,
+    off: usize,
+    written: usize,
+}
+
+impl<'a> FrameWriter<'a> {
+    pub fn new(stream: &'a mut dyn SendSlotStream) -> Result<Self, A2aError> {
+        let seg = stream.current()?;
+        Ok(FrameWriter { stream, seg, off: 0, written: 0 })
+    }
+    /// Bytes written so far (the driver asserts `== frame_len` at the
+    /// end of `fill` — a short/long fill is a framing bug, fail loudly).
+    pub fn written(&self) -> usize {
+        self.written
+    }
+    /// Bytes written into the CURRENT slot (the `finish` argument).
+    pub fn pending(&self) -> usize {
+        self.off
+    }
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), A2aError> {
+        let mut bytes = bytes;
+        while !bytes.is_empty() {
+            let room = self.seg.len - self.off;
+            if room == 0 {
+                self.stream.advance(self.off)?;
+                self.seg = self.stream.current()?;
+                self.off = 0;
+                continue;
+            }
+            let n = room.min(bytes.len());
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.seg.host.add(self.off), n)
+            };
+            self.off += n;
+            self.written += n;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+    /// f32 rows as LE bytes — ONE bulk copy on LE hosts (bit-identical
+    /// to frame_bytes' per-element to_le_bytes by construction; the
+    /// per-element arm keeps big-endian parity).
+    pub fn write_f32s_le(&mut self, rows: &[f32]) -> Result<(), A2aError> {
+        if cfg!(target_endian = "little") {
+            let b = unsafe {
+                std::slice::from_raw_parts(rows.as_ptr() as *const u8, rows.len() * 4)
+            };
+            self.write(b)
+        } else {
+            for r in rows {
+                self.write(&r.to_le_bytes())?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Write the a2a frame header + payload per the frame layout (the
+/// zero-copy twin of `frame_bytes` — byte-identical output, pinned by
+/// unit test). Used by the driver's direct arms and the tests.
+pub fn fill_frame(
+    fw: &mut FrameWriter,
+    meta: u64,
+    ids: &[u32],
+    rows: &RowsSource,
+) -> Result<(), A2aError> {
+    fw.write(&A2A_MAGIC.to_le_bytes())?;
+    fw.write(&meta.to_le_bytes())?;
+    fw.write(&(rows.payload_bytes(ids.len()) as u64).to_le_bytes())?;
+    fw.write(&(ids.len() as u32).to_le_bytes())?;
+    for &t in ids {
+        fw.write(&t.to_le_bytes())?;
+    }
+    match rows {
+        RowsSource::Contig(r) => fw.write_f32s_le(r)?,
+        RowsSource::Gather { input, row_elems } => {
+            let (input, row_elems) = (*input, *row_elems);
+            for &t in ids {
+                let t = t as usize;
+                fw.write_f32s_le(&input[t * row_elems..][..row_elems])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Per-round transport counters (the engine's `EpRun` aggregates its own
@@ -517,10 +745,35 @@ pub fn run_dispatch<'g>(
         );
     }
     for g in groups {
-        let frame = frame_bytes(meta, g.ids, g.rows, cfg.row_elems);
-        w.post(g.dst, &frame, meta)?;
+        let flen = frame_len(g.ids.len(), cfg.row_elems);
+        // ROUND 34: the direct arm first — the frame bytes are written
+        // straight into the wire's send slots (zero payload copies on
+        // the supported transports); the copy arm is the byte-identical
+        // fallback (wires without slots, or the TEMPURA_NO_ZCP_A2A
+        // bisect on the real wire).
+        let direct = w
+            .post_direct(g.dst, meta, flen, &mut |fw: &mut FrameWriter| {
+                fill_frame(fw, meta, g.ids, &g.rows)
+            })
+            .map_err(|e| A2aError(format!("dispatch direct post: {e}")))?;
+        let posted_bytes = if direct {
+            flen as u64
+        } else {
+            let frame = match &g.rows {
+                RowsSource::Contig(rows) => frame_bytes(meta, g.ids, rows, cfg.row_elems),
+                RowsSource::Gather { input, row_elems } => {
+                    let mut rows = Vec::with_capacity(g.ids.len() **row_elems);
+                    for &t in g.ids {
+                        rows.extend_from_slice(&input[t as usize **row_elems..][..*row_elems]);
+                    }
+                    frame_bytes(meta, g.ids, &rows, cfg.row_elems)
+                }
+            };
+            w.post(g.dst, &frame, meta)?;
+            frame.len() as u64
+        };
         ctx.out[g.dst as usize] += 1;
-        ctx.bytes_posted += frame.len() as u64;
+        ctx.bytes_posted += posted_bytes;
     }
     let expect = (cfg.world - 1) as usize;
     let mut got = Vec::with_capacity(expect);
@@ -610,10 +863,7 @@ pub fn run_ordered_combine(
     };
     fold(&mut acc);
     if n > 1 {
-        let frame = frame_bytes(meta, &[], &acc, row_elems);
-        w.post(succ, &frame, meta)?;
-        ctx.out[succ as usize] += 1;
-        ctx.bytes_posted += frame.len() as u64;
+        post_chain(w, ctx, succ, meta, m, row_elems, &acc)?;
     }
     // broadcast leg: rank N-1's post above already went to rank 0; every
     // OTHER rank receives the final sum from its pred and forwards it.
@@ -627,13 +877,43 @@ pub fn run_ordered_combine(
         if cfg.world > 2 {
             // forward: the last rank (N-1) does not forward again.
             if succ != n as u32 - 1 {
-                let frame = frame_bytes(meta, &[], &final_acc, row_elems);
-                w.post(succ, &frame, meta)?;
-                ctx.out[succ as usize] += 1;
-                ctx.bytes_posted += frame.len() as u64;
+                post_chain(w, ctx, succ, meta, m, row_elems, &final_acc)?;
             }
         }
     }
+    Ok(())
+}
+
+/// One combine-chain hop post (reduce-leg forward or broadcast-leg
+/// forward): the accumulator rows as a zero-row-id frame, direct arm
+/// first (ROUND 34 — the acc bytes land straight in the wire's send
+/// slots), the copy arm byte-identical fallback.
+fn post_chain(
+    w: &mut impl A2aWire,
+    ctx: &mut A2aCtx,
+    dst: u32,
+    meta: u64,
+    m: usize,
+    row_elems: usize,
+    acc: &[f32],
+) -> Result<(), A2aError> {
+    debug_assert_eq!(acc.len(), m * row_elems);
+    // combine chain frames carry ZERO ids (the receiver derives the row
+    // width) — flen is FRAME_HEAD + payload, NOT frame_len(m, ..) which
+    // budgets m id words (the 52-vs-56 find of the round-34 unit gate).
+    let flen = FRAME_HEAD + acc.len() * 4;
+    let rows = RowsSource::Contig(acc);
+    let direct = w
+        .post_direct(dst, meta, flen, &mut |fw: &mut FrameWriter| {
+            fill_frame(fw, meta, &[], &rows)
+        })
+        .map_err(|e| A2aError(format!("combine direct post: {e}")))?;
+    if !direct {
+        let frame = frame_bytes(meta, &[], acc, row_elems);
+        w.post(dst, &frame, meta)?;
+    }
+    ctx.out[dst as usize] += 1;
+    ctx.bytes_posted += flen as u64;
     Ok(())
 }
 
@@ -712,6 +992,11 @@ mod tests {
     /// [`ep_reference`], which is mono's add order.
     #[test]
     fn ep_exchange_matches_reference_bit_exact() {
+        // ROUND 34: both post arms — the copy arm (today's behavior) and
+        // the DIRECT arm (the fill-written frame must be byte-identical;
+        // MemA2a assembles it into a scratch segment, so the whole
+        // driver round runs the production direct path).
+        for direct in [false, true] {
         for world in [2u32, 3, 4] {
             for m in [1usize, 5, 12] {
                 let row_elems = 6usize;
@@ -758,7 +1043,10 @@ mod tests {
                 let expected = ep_reference(m, row_elems, &items);
 
                 // distributed: run every rank concurrently on the mesh.
-                let wires = MemA2aWorld::new(world).split();
+                let mut wires = MemA2aWorld::new(world).split();
+                for w in wires.iter_mut() {
+                    w.direct = direct;
+                }
                 let results = std::thread::scope(|s| {
                     let handles: Vec<_> = wires
                         .into_iter()
@@ -768,6 +1056,7 @@ mod tests {
                             let home_rows = &home_rows;
                             let sel_refs = &sel_refs;
                             s.spawn(move || {
+                                w.direct = direct;
                                 let cfg = A2aConfig {
                                     rank: r as u32,
                                     world,
@@ -785,34 +1074,39 @@ mod tests {
                                     r as u32,
                                     sel_refs,
                                 );
-                                let mut owned: Vec<(u32, Vec<u32>, Vec<f32>)> = Vec::new();
+                                // ROUND 34: the ENGINE shape — a flat
+                                // activation slice + Gather (no per-peer
+                                // rows Vec); the copy arm regathers the
+                                // same bytes in the driver.
+                                let input: Vec<f32> =
+                                    home_rows.iter().flatten().copied().collect();
+                                let mut owned: Vec<(u32, Vec<u32>)> = Vec::new();
                                 for (dst, toks) in targets.iter().enumerate() {
                                     if toks.is_empty() || dst == r {
                                         continue;
                                     }
-                                    let mut ids = Vec::new();
-                                    let mut rows = Vec::new();
-                                    for &t in toks {
-                                        ids.push(t as u32);
-                                        rows.extend_from_slice(&home_rows[t]);
-                                    }
-                                    owned.push((dst as u32, ids, rows));
+                                    let ids: Vec<u32> =
+                                        toks.iter().map(|&t| t as u32).collect();
+                                    owned.push((dst as u32, ids));
                                 }
                                 // one group per peer (zero-row included)
                                 for dst in 0..world {
                                     if dst == r as u32 {
                                         continue;
                                     }
-                                    if !owned.iter().any(|(d, _, _)| *d == dst) {
-                                        owned.push((dst, Vec::new(), Vec::new()));
+                                    if !owned.iter().any(|(d, _)| *d == dst) {
+                                        owned.push((dst, Vec::new()));
                                     }
                                 }
                                 let groups: Vec<DispatchGroup> = owned
                                     .iter()
-                                    .map(|(dst, ids, rows)| DispatchGroup {
+                                    .map(|(dst, ids)| DispatchGroup {
                                         dst: *dst,
                                         ids,
-                                        rows,
+                                        rows: RowsSource::Gather {
+                                            input: &input,
+                                            row_elems,
+                                        },
                                     })
                                     .collect();
                                 let arrived = run_dispatch(&mut w, &cfg, &mut ctx, &groups).unwrap();
@@ -880,10 +1174,91 @@ mod tests {
                     for t in 0..m {
                         assert_eq!(
                             results[r][t], expected[t],
-                            "world {world} m {m} rank {r} token {t}"
+                            "direct {direct} world {world} m {m} rank {r} token {t}"
                         );
                     }
                 }
+            }
+        }
+        }
+    }
+
+    /// ROUND 34 — the zero-copy frame pin: `fill_frame` through a
+    /// slot-stream (the direct arm's writer) must produce BYTE-IDENTICAL
+    /// frames to `frame_bytes` (the copy arm), across segment boundary
+    /// shapes — the bit-exactness contract of the copy elimination (the
+    /// direct path changes WHERE the bytes are written, never their
+    /// values or order).
+    #[test]
+    fn zcp_fill_frame_matches_frame_bytes() {
+        // a segmented scratch stream: fixed-size slots, "posted" (i.e.
+        // appended to the reassembled frame) on advance — the same
+        // streaming discipline as the wire's send path.
+        struct Segmented {
+            slots: Vec<Vec<u8>>,
+            cur: usize,
+            out: Vec<u8>,
+        }
+        impl SendSlotStream for Segmented {
+            fn current(&mut self) -> Result<SendSeg, A2aError> {
+                Ok(SendSeg {
+                    host: self.slots[self.cur].as_mut_ptr(),
+                    dev: 0,
+                    len: self.slots[self.cur].len(),
+                })
+            }
+            fn advance(&mut self, written: usize) -> Result<(), A2aError> {
+                let cur = self.slots[self.cur].clone();
+                self.out.extend_from_slice(&cur[..written]);
+                self.cur += 1;
+                Ok(())
+            }
+            fn finish(&mut self, pending: usize) -> Result<(), A2aError> {
+                let cur = self.slots[self.cur].clone();
+                self.out.extend_from_slice(&cur[..pending]);
+                Ok(())
+            }
+        }
+        for (n_id, row_elems, seg_len) in
+            [(0usize, 4usize, 16usize), (1, 4, 8), (3, 2, 7), (2, 5, 64), (4, 3, 11)]
+        {
+            // ids must be VALID token indices for the Gather source
+            // (row t = input[t*row_elems..]) — 0..n_id
+            let ids: Vec<u32> = (0..n_id as u32).collect();
+            let rows: Vec<f32> = (0..n_id * row_elems)
+                .map(|i| crate::schedule::prng_f32(11, 5, i))
+                .collect();
+            let input = rows.clone(); // gather source == contig content
+            for src in [
+                RowsSource::Contig(&rows),
+                RowsSource::Gather { input: &input, row_elems },
+            ] {
+                let want = frame_bytes(0x1234_5678, &ids, &rows, row_elems);
+                let flen = frame_len(n_id, row_elems);
+                let total_slots = flen.div_ceil(seg_len).max(1);
+                let mut stream = Segmented {
+                    slots: vec![vec![0u8; seg_len]; total_slots],
+                    cur: 0,
+                    out: Vec::new(),
+                };
+                let pending = {
+                    let mut fw = FrameWriter::new(&mut stream).unwrap();
+                    fill_frame(&mut fw, 0x1234_5678, &ids, &src).unwrap();
+                    assert_eq!(fw.written(), flen);
+                    fw.pending()
+                };
+                stream.finish(pending).unwrap();
+                assert_eq!(
+                    stream.out, want,
+                    "direct-fill frame diverged (n_id {n_id}, re {row_elems}, seg {seg_len})"
+                );
+                // and parses back identically (zero-row frames carry no
+                // row width — the frame_parse contract)
+                let (meta, ids2, rows2, re) = frame_parse(&stream.out);
+                assert_eq!(meta, 0x1234_5678);
+                assert_eq!(ids2, ids);
+                assert_eq!(rows2, rows);
+                assert_eq!(re, if n_id == 0 { 0 } else { row_elems });
             }
         }
     }
@@ -1016,6 +1391,64 @@ mod kani_proofs {
             } else {
                 assert_eq!(re, row_elems);
             }
+        }
+    }
+
+    /// SUB-HARNESS (round 34): the zero-copy frame writer — `fill_frame`
+    /// through a [`FrameWriter`] slot stream must land BYTE-IDENTICAL
+    /// bytes to `frame_bytes` (the copy arm) with exact `written`
+    /// accounting, for CONCRETE frame shapes and a symbolic meta word
+    /// (the same concrete-dims discipline as kani_frame_roundtrip_bounded;
+    /// segment-boundary scatter is exhaustively unit-gated in
+    /// zcp_fill_frame_matches_frame_bytes).
+    #[kani::proof]
+    fn kani_fill_frame_layout() {
+        for (n_id, row_elems, gather) in
+            [(0usize, 4usize, false), (1usize, 2usize, false), (3usize, 1usize, true)]
+        {
+            const CAP: usize = 256;
+            let mut buf = [0u8; CAP];
+            struct One {
+                buf: *mut u8,
+                len: usize,
+            }
+            impl SendSlotStream for One {
+                fn current(&self) -> SendSeg {
+                    SendSeg { host: self.buf, dev: 0, len: self.len }
+                }
+                fn advance(&mut self, _written: usize) -> Result<(), A2aError> {
+                    unreachable!("One is a single full-frame segment")
+                }
+                fn finish(&mut self, _pending: usize) -> Result<(), A2aError> {
+                    Ok(())
+                }
+            }
+            let ids: Vec<u32> = (0..n_id as u32).collect();
+            let rows: Vec<f32> = (0..n_id * row_elems)
+                .map(|i| crate::schedule::prng_f32(7, 3, i))
+                .collect();
+            let meta: u64 = kani::any();
+            let flen = frame_len(n_id, row_elems);
+            assert!(flen <= CAP, "CAP covers the concrete shapes");
+            let src = if gather {
+                RowsSource::Gather { input: &rows, row_elems }
+            } else {
+                RowsSource::Contig(&rows)
+            };
+            let mut stream = One { buf: buf.as_mut_ptr(), len: flen };
+            let written = {
+                let mut fw = FrameWriter::new(&mut stream).unwrap();
+                fill_frame(&mut fw, meta, &ids, &src).unwrap();
+                fw.written()
+            };
+            assert_eq!(written, flen, "fill must write exactly the frame");
+            let want = frame_bytes(meta, &ids, &rows, row_elems);
+            assert_eq!(&buf[..flen], &want[..], "direct-fill == frame_bytes");
+            let (m2, ids2, rows2, re) = frame_parse(&buf[..flen]);
+            assert_eq!(m2, meta);
+            assert_eq!(ids2, ids);
+            assert_eq!(rows2, rows);
+            assert_eq!(re, if n_id == 0 { 0 } else { row_elems });
         }
     }
 

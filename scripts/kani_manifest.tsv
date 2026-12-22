@@ -91,3 +91,4 @@ kani_arrival_classify	crates/tp-ring/src/alltoall.rs	classify_arrival
 # harnesses, rows owed by the growth rule) ----
 ple_row_indices_in_bounds	engine/src/qwen4.rs	ple_row_indices
 ple_ctx_cut_propagates	engine/src/qwen4.rs	ple_ctx
+kani_fill_frame_layout	crates/tp-ring/src/alltoall.rs	fill_frame,FrameWriter::write,RowsSource,frame_bytes,frame_len
