@@ -95,7 +95,7 @@ fn cu_open() -> Cu {
             ),
             ctx_create: tfn2!(
                 unsafe extern "C" fn(*mut u64, u32, i32) -> i32,
-                ["cuCtxCreate_v4", "cuCtxCreate_v2", "cuCtxCreate"]
+                ["cuCtxCreate_v2", "cuCtxCreate"]
             ),
             ctx_set_current: tfn2!(
                 unsafe extern "C" fn(u64) -> i32,
