@@ -7393,6 +7393,15 @@ impl CutileGpuModel {
         if padded_cols == real_cols {
             return self.to_device(data, rows, padded_cols);
         }
+        // ROUND 33 diag: name the caller's exact geometry at the
+        // composed-shard bring-up (release line info is too coarse).
+        if real_cols > padded_cols || data.len() < rows * real_cols {
+            panic!(
+                "to_device_padded: rows={rows} real_cols={real_cols} \
+                 padded_cols={padded_cols} data.len()={}",
+                data.len()
+            );
+        }
         let mut padded = vec![0.0f32; rows * padded_cols];
         for row in 0..rows {
             padded[row * padded_cols..row * padded_cols + real_cols]
